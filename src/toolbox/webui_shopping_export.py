@@ -144,6 +144,8 @@ def _snapshot(platform, models, root, created, is_cancelled):
         count = len(models.items)
         values = asdict(models)
         values["local_dir"] = ""
+        for value in values["items"]:
+            value.update(local_dir="", image_file="")
     else:
         raise ShoppingExportError("该平台暂不支持本次结果导出")
     if count == 0:
@@ -164,14 +166,14 @@ def _snapshot(platform, models, root, created, is_cancelled):
     if size > MAX_MEMORY:
         raise ShoppingExportError("本次商品信息超过 16 MB，无法导出，请减少本次解析数量")
     pictures = []
-    if platform == "douyin":
-        for index, model in enumerate(models):
-            _cancel(is_cancelled)
-            picture = _local_image(model, root, MAX_MEMORY - size)
-            if picture is not None:
-                data, suffix = picture
-                size += len(data)
-                pictures.append((index, data, suffix))
+    image_models = models if platform == "douyin" else models.items
+    for index, model in enumerate(image_models):
+        _cancel(is_cancelled)
+        picture = _local_image(model, root, MAX_MEMORY - size)
+        if picture is not None:
+            data, suffix = picture
+            size += len(data)
+            pictures.append((index, data, suffix))
     return _Snapshot(created, platform, count, raw, tuple(pictures), size)
 
 
@@ -282,12 +284,12 @@ class ShoppingExports:
             if on_progress:
                 on_progress("正在生成完整商品 Excel", 0.1)
             values = json.loads(snapshot.models)
+            image_dir = staging / "images"
+            if snapshot.images:
+                image_dir.mkdir()
             if snapshot.platform == "douyin":
                 from platforms import douyin_shop as ds
                 models = [ds.DouyinProduct(**value) for value in values]
-                image_dir = staging / "images"
-                if snapshot.images:
-                    image_dir.mkdir()
                 for index, raw, suffix in snapshot.images:
                     _cancel(is_cancelled)
                     image = image_dir / f"{index}{suffix}"
@@ -300,8 +302,14 @@ class ShoppingExports:
                 from platforms import bili_shop as bs
                 items = [bs.BiliShopItem(**item) for item in values.pop("items")]
                 model = bs.BiliShop(**values, items=items)
+                for index, raw, suffix in snapshot.images:
+                    _cancel(is_cancelled)
+                    image = image_dir / f"{index}{suffix}"
+                    image.write_bytes(raw)
+                    items[index].local_dir = str(image_dir)
+                    items[index].image_file = image.name
                 _cancel(is_cancelled)
-                generated = bs.export_items_xlsx(model, target)
+                generated = bs.export_items_xlsx(model, target, image_root=image_dir)
             _cancel(is_cancelled)
             if (Path(generated) != target or not stat.S_ISREG(_regular(target).st_mode)
                     or not 0 < target.stat().st_size <= MAX_OUTPUT_BYTES):

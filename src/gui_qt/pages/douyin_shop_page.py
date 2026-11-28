@@ -3,7 +3,7 @@
 - 粘贴分享文案（可一次粘多条，每行一条）→ 解析全部
 - 左侧商品列表（标题/价格区间/销量/商品ID/店铺ID），选中行 → 右侧主图 + 详情
 - 默认解析后自动下载商品主图并保存单商品 JSON 到
-  download/抖音商品/<标题>_<商品ID>/
+  download/抖音商品/<北京时间>_<标题>_<商品ID>/（资料 / 图片分类）
 - 「导出 Excel」→ 整批商品列表 xlsx（已下载的主图会插入表格）
 - 「打开商品页」→ 浏览器打开抖音商城商品页
 
@@ -28,7 +28,6 @@ from gui_qt.common import post_to_main, run_bg
 from gui_qt.pages.base import BasePage
 from gui_qt.toolbox_common import ToolSectionCard
 from platforms import douyin_shop as ds
-from toolbox.image_fetch import fetch_image
 
 _PREVIEW_W = 260
 _PREVIEW_H = 260
@@ -73,7 +72,7 @@ class DouyinShopPage(BasePage):
 
         self.autosave_cb = QCheckBox("解析后自动下载主图并保存 JSON")
         self.autosave_cb.setChecked(True)
-        self.autosave_cb.setToolTip("保存到 download/抖音商品/<标题>_<商品ID>/")
+        self.autosave_cb.setToolTip("按商品 ID 归档到抖音商品目录，资料与主图分类保存，已有旧目录继续复用")
         row.addWidget(self.autosave_cb)
 
         row.addStretch(1)
@@ -195,22 +194,29 @@ class DouyinShopPage(BasePage):
 
         def work():
             products, errs = ds.parse_many(text, progress=prog)
+            save_stats = {"saved": 0, "images": 0, "failed": 0}
             if autosave:
                 for i, p in enumerate(products, 1):
                     prog(f"保存第 {i}/{len(products)} 个商品...")
-                    d = ds.product_dir(p)
-                    img = ds.download_main_image(p, d)
-                    p.local_dir = str(d)
-                    p.image_file = img.name if img else ""
-                    ds.save_product_json(p, d)
-            return products, errs
+                    try:
+                        saved = ds.save_product(p)
+                        save_stats["saved"] += int(saved["saved"])
+                        save_stats["images"] += int(saved["image_saved"])
+                        if saved["failures"]:
+                            save_stats["failed"] += 1
+                            errs.extend((p.title[:60], failure["error"])
+                                        for failure in saved["failures"])
+                    except (OSError, ValueError):
+                        save_stats["failed"] += 1
+                        errs.append((p.title[:60], "商品资料保存失败，请检查保存目录后重试"))
+            return products, errs, save_stats
 
         def done(result, err):
             self._set_busy(False)
             if err:
                 self.status_label.setText(f"解析失败：{err}")
                 return
-            products, errs = result
+            products, errs, save_stats = result
             self._products = products
             self._fill_table()
             if products:
@@ -223,8 +229,10 @@ class DouyinShopPage(BasePage):
                              "；".join(f"{src} → {msg}" for src, msg in errs[:3]))
             self.status_label.setText("".join(parts) or " 没找到抖音链接")
             if products:
-                saved = "，主图与 JSON 已保存" if autosave else ""
-                self.app.toast(f"解析完成：{len(products)} 个商品{saved}", "success")
+                saved = (f"，资料 {save_stats['saved']} 件 / 主图 {save_stats['images']} 张"
+                         if autosave else "")
+                self.app.toast(f"解析完成：{len(products)} 个商品{saved}",
+                               "warning" if save_stats["failed"] else "success")
             else:
                 self.app.toast("没有解析出商品，请检查分享文案", "warning")
 
@@ -301,7 +309,7 @@ class DouyinShopPage(BasePage):
         want = p.product_id or p.main_image
 
         def work():
-            return fetch_image(p.main_image, user_agent=ds.UA_MOBILE)
+            return ds.preview_image(p.main_image)
 
         def done(data, err):
             # 用户可能已经切到别的商品了：只认当前选中的那条
@@ -363,7 +371,7 @@ class DouyinShopPage(BasePage):
         if not p or not p.local_dir:
             return
         try:
-            os.startfile(str(p.local_dir))
+            os.startfile(str(ds.product_dir(p, create=False)))
         except Exception:
             self.app.toast("该商品目录不存在", "info")
 

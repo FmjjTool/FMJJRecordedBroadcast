@@ -351,9 +351,6 @@ class TaobaoExports:
                     raise TaobaoExportError("登录状态已变化，本次任务已停止，请重新解析后重试")
 
             output = _mkdir(Path(self._export_root()).absolute())
-            batch = output / ("网页批次_" + datetime.now(_BEIJING).strftime("%Y%m%d_%H%M%S_") + secrets.token_hex(4))
-            batch.mkdir(exist_ok=False)
-            _plain_chain(batch)
             workspace = _mkdir(Path(workspace).absolute())
             import shopping
 
@@ -376,11 +373,11 @@ class TaobaoExports:
                     detail = _detail(shopping.fetch_taobao_item_detail(item_id, credential, log=None), item_id)
                     identity()
                     download = TaobaoImageDownloader(
-                        batch, checkpoint=identity, max_file_bytes=MAX_IMAGE_BYTES,
+                        output, checkpoint=identity, max_file_bytes=MAX_IMAGE_BYTES,
                         max_total_bytes=MAX_MEDIA_BYTES, max_pixels=MAX_IMAGE_PIXELS)
-                    detail = shopping.download_item_images(detail, batch, log=None, threads=1, downloader=download)
+                    detail = shopping.download_item_images(detail, output, log=None, threads=1, downloader=download)
                     identity()
-                    directory = _below(Path(detail.image_dir), batch)
+                    directory = _below(Path(detail.image_dir), output)
                     if not directory.is_dir():
                         raise TaobaoExportError("商品输出目录无效，本项已停止")
                     for name in ("local_main", "local_sku", "local_desc"):
@@ -390,7 +387,14 @@ class TaobaoExports:
                         for path in paths:
                             validate_picture(_below(Path(path), directory),
                                              max_bytes=MAX_IMAGE_BYTES, max_pixels=MAX_IMAGE_PIXELS)
-                    target = _below(Path(shopping.default_item_xlsx_path(detail, batch)), directory)
+                    target = _below(Path(shopping.default_item_xlsx_path(detail, output)), directory)
+                    if target.exists():
+                        # A new Web export must not replace an earlier desktop
+                        # or Web workbook in the shared stable product archive.
+                        target = _below(target.with_name(
+                            target.stem + "_网页_"
+                            + datetime.now(_BEIJING).strftime("%Y%m%d_%H%M%S_")
+                            + secrets.token_hex(4) + ".xlsx"), directory)
                     if target.exists():
                         raise TaobaoExportError("商品 Excel 已存在，本项未覆盖")
                     temporary = target.with_name("." + secrets.token_hex(8) + ".xlsx")

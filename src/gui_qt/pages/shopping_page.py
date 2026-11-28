@@ -3,9 +3,9 @@
 - 淘宝店铺链接 → 商品列表（店铺信息游客可获取；商品列表需淘宝登录）
 - 左列表选中商品 → 右侧立即显示商品简介（标题/价格/销量/优惠券 + 主图预览）
 - 「获取选中商品详情」→ 主图 / 选购参数(SKU 价) / 参数信息 / 图文详情长图，
-  图片自动下载到 download/淘宝商品/<商品ID>/{main,sku,desc}/
+  图片自动下载到 download/淘宝商品/<首次下载时间>_<标题>_<商品ID>/图片/{主图,规格图,详情图}/
 - 「导出单商品 Excel」→ 单商品 xlsx 五 sheet（商品信息/参数信息/选购参数/
-  主图/图文详情），本地图片直接插入表格
+  主图/图文详情），本地图片直接插入表格；资料与表格分别归入「资料」「导出」
 - 「导出商品 JSON」→ 整店商品列表
 - 淘宝商品链接（item.taobao.com/item.htm?id=xxx）→ 直接解析该商品详情
 """
@@ -155,7 +155,7 @@ class ShoppingPage(BasePage):
         self.export_xlsx_btn = QPushButton("导出单商品 Excel")
         self.export_xlsx_btn.setEnabled(False)
         self.export_xlsx_btn.setToolTip(
-            "导出右侧商品的 xlsx（图片已插入），默认存在商品图片同目录，不弹窗")
+            "导出右侧商品的 xlsx（图片已插入），默认存在商品归档的导出子目录，不弹窗")
         self.export_xlsx_btn.clicked.connect(self._export_xlsx)
         btn_row.addWidget(self.export_xlsx_btn)
         self.link_btn = QPushButton("打开商品页面")

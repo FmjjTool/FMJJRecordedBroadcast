@@ -897,14 +897,26 @@ def _merch_synced(candidate: dict, remote_rows: list[dict],
 
 def _load_sidecars(subdir: str, filename: str, kind: str, days) -> list:
     """读取票务/购物目录下的结构化旁车 JSON，按获取时间窗口筛选。"""
-    from toolbox.config_manager import get_export_dir
-    root = Path(get_export_dir()) / subdir
+    from toolbox.config_manager import get_export_dir, get_export_dir_readonly
+    root = Path(get_export_dir_readonly() if subdir == "淘宝商品" else get_export_dir()) / subdir
     if not root.is_dir():
         return []
     since = _since_date(days)
     records = []
-    for path in sorted(root.glob(f"*/{filename}")):
+    paths = list(root.glob(f"*/{filename}"))
+    if subdir == "淘宝商品" and filename == "item.json":
+        # Shopping archives now keep sidecars in 资料; also read the previous
+        # Web batch layout without moving or rewriting any downloaded files.
+        paths.extend(root.glob(f"*/资料/{filename}"))
+        paths.extend(root.glob(f"网页批次_*/*/{filename}"))
+        paths.extend(root.glob(f"网页批次_*/*/资料/{filename}"))
+    for path in sorted(set(paths)):
         try:
+            if subdir == "淘宝商品":
+                from toolbox.shopping_archive import inside
+                inside(path, root)
+                if path.parent.name != "资料" and (path.parent / "资料" / filename).is_file():
+                    continue
             raw = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             continue
@@ -929,8 +941,8 @@ def _load_sidecars(subdir: str, filename: str, kind: str, days) -> list:
 
 def _load_latest(subdir: str, filename: str, kind: str, days) -> dict:
     """读取页面最近一次解析快照（派生缓存）；无文件或超窗口返回空。"""
-    from toolbox.config_manager import get_export_dir
-    path = Path(get_export_dir()) / subdir / filename
+    from toolbox.config_manager import get_export_dir, get_export_dir_readonly
+    path = Path(get_export_dir_readonly() if subdir == "淘宝商品" else get_export_dir()) / subdir / filename
     if not path.is_file():
         return {}
     try:

@@ -2,7 +2,7 @@
 
 Only public image URLs are accepted. Platform credentials are never passed to
 the HTTP client; redirects are disabled. Files belong to the caller's newly
-allocated batch directory, and only files created by this call are removed.
+allocated product archive, and only files created by this call are removed.
 """
 
 from __future__ import annotations
@@ -110,6 +110,7 @@ class TaobaoImageDownloader:
         self.max_pixels = max_pixels
         self.downloaded = set()
         self.total_bytes = 0
+        self._accounted_paths = set()
 
     def _check(self):
         # Preserve the L3 caller's cancellation/auth exception verbatim without
@@ -119,9 +120,9 @@ class TaobaoImageDownloader:
         except Exception as error:
             raise _CheckpointStop(error) from None
 
-    def __call__(self, urls, folder, prefix, log=None, threads=6):
+    def __call__(self, urls, folder, prefix, log=None, threads=6, *, existing=None):
         import httpx
-        from shopping import UA_PC, _img_ext
+        from shopping import UA_PC, _image_filename
 
         folder = ensure_directory(below(Path(folder), self.root))
         if (type(prefix) is not str or not prefix or Path(prefix).name != prefix
@@ -135,7 +136,19 @@ class TaobaoImageDownloader:
             except _CheckpointStop as error:
                 raise error.error from None
             url = cdn_url(raw_url)
-            path = folder / f"{prefix}{number:02d}{_img_ext(url)}"
+            path = below(folder / _image_filename(prefix, number, url), self.root)
+            candidate = (existing or {}).get(url)
+            cached = below(Path(candidate), self.root) if candidate else path
+            if cached.exists():
+                validate_picture(cached, max_bytes=self.max_file_bytes, max_pixels=self.max_pixels)
+                if cached not in self._accounted_paths:
+                    self.total_bytes += regular(cached).st_size
+                    if self.total_bytes > self.max_total_bytes:
+                        raise TaobaoMediaError("商品图片超过大小上限，本项已停止")
+                    self._accounted_paths.add(cached)
+                paths.append(str(cached))
+                self.downloaded.add(url)
+                continue
             created, complete = False, False
             try:
                 flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -161,6 +174,7 @@ class TaobaoImageDownloader:
                 complete = True
                 paths.append(str(path))
                 self.downloaded.add(url)
+                self._accounted_paths.add(path)
             except _CheckpointStop as error:
                 raise error.error from None
             except TaobaoMediaError:

@@ -235,18 +235,21 @@ def _parse_douyin(text: str, say, is_cancelled, on_models=None) -> dict:
     saved = 0
     for index, product in enumerate(products):
         if is_cancelled and is_cancelled():
-            raise ValueError("任务已取消（未保存商品）")
+            raise ValueError("任务已取消，已保存的商品保留")
         try:
-            folder = ds.product_dir(product)
-            image = ds.download_main_image(product, folder)
+            archived = ds.save_product(product, progress=say, is_cancelled=is_cancelled)
+            image = archived.get("image")
             if image is not None and captured is not None:
                 # Only the downloader's actual return value may authorize a
                 # picture for the private export snapshot, never client fields.
                 image = Path(image)
                 captured[index].local_dir = str(image.parent)
                 captured[index].image_file = image.name
-            ds.save_product_json(product, folder)
             saved += 1
+            for failure in archived.get("failures", []):
+                errors = list(errors or []) + [(product.title, failure.get("error", "图片未保存，可重试"))]
+        except InterruptedError:
+            raise ValueError("任务已取消，已保存的商品保留") from None
         except Exception as exc:  # noqa: BLE001 - 单条失败不影响其它
             errors = list(errors or []) + [(product.title, str(exc)[:120])]
     rows = [{
@@ -273,7 +276,7 @@ def _parse_douyin(text: str, say, is_cancelled, on_models=None) -> dict:
                      for item in (errors or [])][:20],
         "summary": f"抖音商品：解析 {len(rows)} 件，保存 {saved} 件"
                    + (f"，失败 {len(errors)} 条" if errors else ""),
-        "note": "商品目录与 JSON / 主图写入「抖音商品」导出目录。",
+        "note": "商品按下载时间、名称和商品 ID 归档到「抖音商品」，资料与主图分层保存；再次解析复用原目录。",
     }
 
 
@@ -291,6 +294,17 @@ def _parse_bili(text: str, say, is_cancelled, on_models=None) -> dict:
         bs.save_shop_json(shop)
     except Exception as exc:  # noqa: BLE001
         say(f"保存小店信息失败：{exc}")
+    try:
+        archived = bs.save_shop_items(shop, progress=say, is_cancelled=is_cancelled)
+    except InterruptedError:
+        raise ValueError("任务已取消，已保存的商品保留") from None
+    except (OSError, ValueError):
+        message = "商品归档失败，请检查保存目录后重试；解析结果已保留"
+        say(message)
+        archived = {"saved": 0, "images": 0, "failed": len(shop.items or []),
+                    "failures": [{"stage": "save", "error": message}]}
+    if archived.get("cancelled") or (is_cancelled and is_cancelled()):
+        raise ValueError("任务已取消，已保存的商品保留")
     rows = [{
         "item_id": item.item_id,
         "title": item.title,
@@ -300,7 +314,14 @@ def _parse_bili(text: str, say, is_cancelled, on_models=None) -> dict:
         "image": bool(item.cover),
     } for item in (shop.items or [])]
     if on_models is not None:
-        on_models("bili", shop, None)
+        image_root = None
+        try:
+            image_root = bs.shop_dir()
+        except InterruptedError:
+            raise ValueError("任务已取消，已保存的商品保留") from None
+        except (OSError, ValueError):
+            say("商品图片目录不可用，本次 Excel 仍可导出文字资料")
+        on_models("bili", shop, image_root)
     return {
         "platform": "bili",
         "kind": "shop",
@@ -308,6 +329,11 @@ def _parse_bili(text: str, say, is_cancelled, on_models=None) -> dict:
                  "url": shop.space_url or shop.share_url or text},
         "items": rows,
         "total": len(rows),
-        "summary": f"{shop.name or 'B站小店'}：{len(rows)} 件商品",
-        "note": "小店信息写入「B站小店」导出目录；本次完整结果可导出 Excel。",
+        "saved": archived.get("saved", 0),
+        "images": archived.get("images", 0),
+        "failures": archived.get("failures", [])[:20],
+        "summary": (f"{shop.name or 'B站小店'}：{len(rows)} 件商品，"
+                    f"保存 {archived.get('saved', 0)} 件、封面 {archived.get('images', 0)} 张"
+                    + (f"，{archived['failed']} 项未完成" if archived.get("failed") else "")),
+        "note": "逐件商品资料与可取得的封面分层写入「B站小店」，再次解析复用原目录；本次完整结果可导出 Excel。",
     }

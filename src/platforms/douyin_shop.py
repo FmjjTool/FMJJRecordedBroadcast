@@ -11,6 +11,8 @@
 已能拿到：商品标题 / 商品ID / 价格区间 / 销量 / 主图 / 店铺ID / 带货达人ID / 分享来源
 暂拿不到（需登录态或 App）：店铺名称、SKU 规格库存、店铺全部商品列表
 ——商品页对非 App 打开的分享链只返回「商品预览」数据。
+本模块为抖音商品资料归档唯一写入方（schema 1），稳定商品 ID 去重；
+JSON 为主资料，图片为公开主图副本，Excel 为派生导出；旧目录不迁移不删除。
 
 两个坑（已在实现里处理）：
   1. 查询串不能用 urllib.parse.parse_qs：它会把 base64 里的 '+' 转成空格，
@@ -22,11 +24,12 @@ from __future__ import annotations
 
 import base64
 import gzip
+import hashlib
 import json
 import re
 import urllib.parse
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -39,6 +42,9 @@ _SHORT_URL_RE = re.compile(r"https?://v\.douyin\.com/[\w\-]+/?")
 _ANY_DOUYIN_RE = re.compile(r"https?://[\w.\-]*(?:douyin|iesdouyin)\.com/\S+")
 
 DETAIL_PAGE = "https://haohuo.jinritemai.com/ecommerce/trade/detail/index.html"
+IMAGE_DOMAINS = ("byteimg.com", "ecombdimg.com", "pstatp.com",
+                 "douyincdn.com", "ibytedtos.com", "bytecdn.cn")
+_BEIJING = timezone(timedelta(hours=8))
 
 
 # ==================== 数据模型 ====================
@@ -237,47 +243,101 @@ def shop_dir() -> Path:
 
 
 def product_dir(p: DouyinProduct, create: bool = True) -> Path:
-    """单个商品目录：download/抖音商品/<标题>_<商品ID>/。"""
+    """按稳定商品 ID 复用归档；旧标题_ID 目录保留原位。"""
+    from toolbox.shopping_archive import archive_dir
     name = f"{_safe_name(p.title)}_{p.product_id or 'unknown'}"
-    d = shop_dir() / name
-    if create:
-        d.mkdir(parents=True, exist_ok=True)
-    return d
+    return archive_dir(shop_dir(), p.product_id, p.title, create=create,
+                       legacy_names=(name,))
 
 
 def batch_dir(ts: str = "") -> Path:
     """整批列表产物目录：download/抖音商品/批次_<时间戳>/（不与单商品目录混放）。"""
-    ts = ts or datetime.now().strftime("%Y%m%d_%H%M%S")
+    ts = ts or datetime.now(_BEIJING).strftime("%Y%m%d_%H%M%S")
     d = shop_dir() / f"批次_{ts}"
     d.mkdir(parents=True, exist_ok=True)
     return d
 
 
-def download_main_image(p: DouyinProduct, dest_dir: Path | None = None) -> Path | None:
-    """下载商品主图到商品目录，返回文件路径；无图或失败返回 None。"""
-    if not p.main_image:
-        return None
+def download_main_image(p: DouyinProduct, dest_dir: Path | None = None,
+                        *, is_cancelled=None, raise_errors=False) -> Path | None:
+    """限域下载主图；保留旧接口失败返回 None，可显式请求错误。"""
+    from toolbox.shopping_archive import inside, layout, metadata_path
+    from toolbox.shopping_archive_media import download_image
     d = dest_dir or product_dir(p)
-    d.mkdir(parents=True, exist_ok=True)
-    suffix = ".png" if ".png" in p.main_image.lower() else ".jpg"
-    path = d / f"主图{suffix}"
+    d = inside(d, shop_dir())
+    legacy = []
+    old_paths = (layout(d)["main"] / "主图.jpg", d / "主图.jpg", d / "主图.png")
     try:
-        with httpx.Client(timeout=60.0, follow_redirects=True) as cli:
-            r = cli.get(p.main_image, headers={"User-Agent": UA_MOBILE})
-            r.raise_for_status()
-            path.write_bytes(r.content)
-        return path
-    except Exception:
+        previous_path = metadata_path(d, f"商品信息_{p.product_id}.json")
+        if previous_path.is_file() and previous_path.stat().st_size <= 2 * 1024 * 1024:
+            previous = json.loads(previous_path.read_text(encoding="utf-8"))
+            if isinstance(previous, dict) and p.main_image and previous.get("main_image") == p.main_image:
+                legacy = [candidate for candidate in old_paths
+                          if previous.get("schema_version") != 1
+                          or previous.get("image_file") == candidate.name]
+    except (OSError, ValueError):
+        pass
+    digest = hashlib.sha256(p.main_image.encode("utf-8")).hexdigest()[:16]
+    try:
+        return download_image(p.main_image, layout(d)["main"] / f"主图_{digest}.jpg",
+                              root=d, allowed_domains=IMAGE_DOMAINS, user_agent=UA_MOBILE,
+                              is_cancelled=is_cancelled,
+                              legacy_paths=legacy)
+    except InterruptedError:
+        raise
+    except (OSError, ValueError):
+        if raise_errors:
+            raise
         return None
 
 
 def save_product_json(p: DouyinProduct, dest_dir: Path | None = None) -> Path:
     """保存单商品 JSON（含原始字段与展示字段）。"""
+    from toolbox.durable_io import atomic_write_json
+    from toolbox.shopping_archive import inside, item_key, layout
+    key = item_key(p.product_id)
     d = dest_dir or product_dir(p)
-    d.mkdir(parents=True, exist_ok=True)
-    path = d / f"商品信息_{p.product_id or 'unknown'}.json"
-    path.write_text(json.dumps(p.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+    d = inside(d, shop_dir())
+    path = inside(layout(d)["info"] / f"商品信息_{key}.json", d)
+    atomic_write_json(path, dict(p.to_dict(), schema_version=1))
     return path
+
+
+def save_product(p: DouyinProduct, dest_dir: Path | None = None, *,
+                 progress=None, is_cancelled=None) -> dict:
+    """单商品归档唯一完整写入入口；全程持有跨进程商品锁。"""
+    from toolbox.shopping_archive import item_archive
+    if is_cancelled and is_cancelled():
+        raise InterruptedError("已取消商品保存，已完成的文件保留")
+    legacy = f"{_safe_name(p.title)}_{p.product_id or 'unknown'}"
+    failures = []
+    with item_archive(shop_dir(), p.product_id, p.title, legacy_names=(legacy,),
+                      preferred=dest_dir) as folder:
+        if progress:
+            progress("保存商品资料与主图…")
+        image = None
+        try:
+            image = download_main_image(p, folder, is_cancelled=is_cancelled, raise_errors=True)
+        except InterruptedError:
+            raise
+        except (OSError, ValueError) as error:
+            failures.append({"stage": "image", "error": str(error) if isinstance(error, ValueError)
+                             else "商品主图保存失败，请检查保存目录后重试"})
+        p.local_dir = str(image.parent if image else folder)
+        p.image_file = image.name if image else ""
+        if is_cancelled and is_cancelled():
+            raise InterruptedError("已取消商品保存，已完成的文件保留")
+        try:
+            metadata = save_product_json(p, folder)
+        except OSError:
+            raise ValueError("商品资料保存失败，请检查保存目录后重试") from None
+        return {"saved": True, "folder": folder, "metadata": metadata,
+                "image": image, "image_saved": image is not None, "failures": failures}
+
+
+def preview_image(url: str) -> bytes:
+    from toolbox.shopping_archive_media import fetch_image_bytes
+    return fetch_image_bytes(url, allowed_domains=IMAGE_DOMAINS, user_agent=UA_MOBILE)
 
 
 def save_products_json(products: list[DouyinProduct], path: Path | None = None) -> Path:

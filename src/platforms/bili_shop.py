@@ -17,14 +17,17 @@
 
 能拿到：小店名 / 头像 / 粉丝数 / 商品数 + 每件商品的 ID / 标题 / 价格 /
 封面 / 跳转链 / 来源类型。
+本模块为 B站小店商品归档唯一写入方（schema 1），稳定商品 ID 去重；
+逐商品 JSON 为主资料，店铺汇总与 Excel 为派生视图；旧目录不迁移不删除。
 """
 
 from __future__ import annotations
 
 import json
+import hashlib
 import re
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
@@ -36,6 +39,9 @@ UA_MOBILE = ("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
 HOME_API = "https://mall.bilibili.com/community-hub/small_shop/home/info"
 FEED_API = "https://mall.bilibili.com/community-hub/small_shop/feed/item"
 SPI_API = "https://api.bilibili.com/x/frontend/finger/spi"
+IMAGE_DOMAINS = ("hdslb.com", "bilibili.com", "alicdn.com", "byteimg.com",
+                 "ecombdimg.com", "pstatp.com")
+_BEIJING = timezone(timedelta(hours=8))
 
 SORT_LABELS = {
     "total_rank": "综合",
@@ -63,6 +69,8 @@ class BiliShopItem:
     sub_title: str = ""
     content_type: int = 0
     sell_out: bool = False
+    local_dir: str = ""
+    image_file: str = ""
 
     @property
     def price_text(self) -> str:
@@ -295,29 +303,118 @@ def shop_dir() -> Path:
 
 
 def shop_subdir(shop: BiliShop, create: bool = True) -> Path:
-    d = shop_dir() / f"{_safe_name(shop.name or shop.mid)}_{shop.mid or 'unknown'}"
+    """店铺汇总放 _店铺；已有旧店铺目录继续原位使用。"""
+    from toolbox.shopping_archive import inside, item_key
+    root = shop_dir()
+    key = item_key(shop.mid)
+    name = f"{_safe_name(shop.name or key)}_{key}"
+    legacy = inside(root / name, root)
+    d = legacy if legacy.is_dir() else inside(root / "_店铺" / name, root)
     if create:
         d.mkdir(parents=True, exist_ok=True)
     return d
 
 
 def save_shop_json(shop: BiliShop, dest_dir: Path | None = None) -> Path:
+    from toolbox.durable_io import atomic_write_json
+    from toolbox.shopping_archive import inside
     d = dest_dir or shop_subdir(shop)
-    d.mkdir(parents=True, exist_ok=True)
+    d = inside(d, shop_dir())
     shop.local_dir = str(d)
-    path = d / "小店信息.json"
-    path.write_text(json.dumps(shop.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+    path = inside(d / "小店信息.json", d)
+    atomic_write_json(path, dict(shop.to_dict(), schema_version=1))
     return path
 
 
-def export_items_xlsx(shop: BiliShop, path: Path | None = None) -> Path:
+def save_shop_items(shop: BiliShop, progress=None, is_cancelled=None) -> dict:
+    """逐商品归档已有字段与封面；未提供的规格和详情图不生成。
+
+    由本模块唯一写入，schema 1；商品 JSON 为主资料，Excel 为派生导出。
+    取消保留已完成部分并返回 cancelled；单件故障不阻断其他商品。
+    """
+    from toolbox.durable_io import atomic_write_json
+    from toolbox.shopping_archive import inside, item_archive, layout, metadata_path
+    from toolbox.shopping_archive_media import download_image
+    root = shop_dir()
+    result = {"total": len(shop.items), "saved": 0, "images": 0,
+              "failed": 0, "failures": [], "cancelled": False}
+    failed = set()
+    shop_data = shop.to_dict()["shop"]
+    for index, item in enumerate(shop.items, 1):
+        if is_cancelled and is_cancelled():
+            result["cancelled"] = True
+            break
+        if progress:
+            progress(f"保存第 {index}/{len(shop.items)} 件 B站小店商品…")
+        try:
+            legacy = f"{_safe_name(item.title)}_{item.item_id}"
+            with item_archive(root, item.item_id, item.title, legacy_names=(legacy,)) as folder:
+                paths = layout(folder)
+                metadata = inside(paths["info"] / f"商品信息_{item.item_id}.json", folder)
+                legacy_images = []
+                try:
+                    previous_path = metadata_path(folder, f"商品信息_{item.item_id}.json")
+                    if previous_path.is_file() and previous_path.stat().st_size <= 2 * 1024 * 1024:
+                        previous = json.loads(previous_path.read_text(encoding="utf-8"))
+                        old_item = previous.get("item", previous) if isinstance(previous, dict) else {}
+                        if isinstance(old_item, dict) and item.cover and old_item.get("cover") == item.cover:
+                            legacy_images = [candidate for candidate in
+                                (paths["main"] / "封面.jpg", folder / "封面.jpg", folder / "封面.png")
+                                if previous.get("schema_version") != 1
+                                or old_item.get("image_file") == candidate.name]
+                except (OSError, ValueError):
+                    pass
+                digest = hashlib.sha256(item.cover.encode("utf-8")).hexdigest()[:16]
+                image = None
+                try:
+                    image = download_image(item.cover, paths["main"] / f"封面_{digest}.jpg", root=folder,
+                                           allowed_domains=IMAGE_DOMAINS, user_agent=UA_MOBILE,
+                                           referer="https://www.bilibili.com/",
+                                           is_cancelled=is_cancelled,
+                                           legacy_paths=legacy_images)
+                except InterruptedError:
+                    raise
+                except (OSError, ValueError) as error:
+                    failed.add(item.item_id)
+                    result["failures"].append({"item_id": item.item_id, "stage": "image",
+                        "error": str(error) if isinstance(error, ValueError)
+                        else "商品封面保存失败，请检查保存目录后重试"})
+                item.local_dir = str(image.parent if image else folder)
+                item.image_file = image.name if image else ""
+                if is_cancelled and is_cancelled():
+                    raise InterruptedError("已取消商品保存")
+                atomic_write_json(metadata, {"schema_version": 1, "platform": "bili",
+                                             "shop": shop_data, "item": item.to_dict()})
+                result["saved"] += 1
+                result["images"] += int(image is not None)
+        except InterruptedError:
+            result["cancelled"] = True
+            break
+        except (OSError, ValueError) as error:
+            failed.add(item.item_id)
+            result["failures"].append({"item_id": item.item_id, "stage": "save",
+                "error": str(error) if isinstance(error, ValueError)
+                else "商品资料保存失败，请检查保存目录后重试"})
+    result["failed"] = len(failed)
+    return result
+
+
+def preview_image(url: str) -> bytes:
+    from toolbox.shopping_archive_media import fetch_image_bytes
+    return fetch_image_bytes(url, allowed_domains=IMAGE_DOMAINS, user_agent=UA_MOBILE,
+                             referer="https://www.bilibili.com/")
+
+
+def export_items_xlsx(shop: BiliShop, path: Path | None = None, *,
+                      image_root: Path | None = None) -> Path:
     """导出商品列表 Excel（B站小店）。"""
     from openpyxl import Workbook
+    from openpyxl.drawing.image import Image as XLImage
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
 
     if path is None:
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        ts = datetime.now(_BEIJING).strftime("%Y%m%d_%H%M%S")
         path = shop_subdir(shop) / f"商品列表_{ts}.xlsx"
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -325,7 +422,7 @@ def export_items_xlsx(shop: BiliShop, path: Path | None = None) -> Path:
     ws = wb.active
     ws.title = "商品列表"
     headers = ["序号", "商品标题", "价格", "商品ID", "来源", "封面链接",
-               "商品链接", "小店名", "店铺UID", "粉丝数", "采集时间"]
+               "商品链接", "小店名", "店铺UID", "粉丝数", "采集时间", "本地封面"]
     ws.append(headers)
     head_font = Font(bold=True, color="FFFFFF")
     head_fill = PatternFill("solid", fgColor="FB7299")
@@ -335,7 +432,7 @@ def export_items_xlsx(shop: BiliShop, path: Path | None = None) -> Path:
         cell.fill = head_fill
         cell.alignment = Alignment(horizontal="center", vertical="center")
 
-    widths = [6, 46, 10, 16, 14, 50, 50, 24, 14, 12, 18]
+    widths = [6, 46, 10, 16, 14, 50, 50, 24, 14, 12, 18, 20]
     for i, w in enumerate(widths, 1):
         ws.column_dimensions[get_column_letter(i)].width = w
 
@@ -343,5 +440,21 @@ def export_items_xlsx(shop: BiliShop, path: Path | None = None) -> Path:
         ws.append([idx, it.title, it.price_text, it.item_id, it.source,
                    it.cover, it.card_url, shop.name, shop.mid, shop.fans,
                    shop.parsed_at])
+        if it.local_dir and it.image_file and Path(it.image_file).name == it.image_file:
+            try:
+                from toolbox.shopping_archive import inside
+                image_path = inside(Path(it.local_dir) / it.image_file,
+                                    image_root if image_root is not None else shop_dir())
+                if image_path.is_file():
+                    image = XLImage(str(image_path))
+                    ratio = 120.0 / (image.height or 120)
+                    image.height = int(image.height * ratio)
+                    image.width = int(image.width * ratio)
+                    ws.row_dimensions[idx + 1].height = image.height
+                    ws.add_image(image, f"L{idx + 1}")
+            except (OSError, ValueError):
+                pass
+    if any(item.image_file for item in shop.items):
+        ws.column_dimensions["L"].width = 20
     wb.save(str(path))
     return path

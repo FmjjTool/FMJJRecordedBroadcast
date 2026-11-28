@@ -1,6 +1,7 @@
 """闲鱼购物用例与本地商品资料库的唯一写入方（Qt-free）。
 
-存储：统一导出目录/闲鱼商品/<稳定商品ID>/item.json + images/；schema=1。
+存储：统一导出目录/闲鱼商品/<北京时间_标题_稳定ID>/资料/item.json + 图片/主图/。
+schema=1；旧 <稳定ID>/item.json + images/ 原位兼容，不迁移或改名。
 primary 为平台详情的本地资料快照；assets 与 Web 产物列表只是扫描派生视图。
 去重键为 item_id，已有完整资料默认跳过；失败图片允许重试补全，不迁移旧库。
 不写 collected.db / increment.db，不触碰腾讯文档，不保存任何会话或原始响应。
@@ -12,7 +13,6 @@ import io
 import json
 import os
 import tempfile
-from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urljoin
@@ -22,6 +22,8 @@ import httpx
 
 from platforms import xianyu
 from toolbox.durable_io import atomic_write_json
+from toolbox.shopping_archive import (archive_dir, archive_lock, find_archive,
+                                      inside as _inside, layout, metadata_path)
 
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
@@ -128,43 +130,6 @@ def _root(*, readonly=False):
     return root
 
 
-def _inside(path, root):
-    if not path.resolve().is_relative_to(root.resolve()):
-        raise ValueError("商品保存位置不在闲鱼目录内")
-    return path
-
-
-@contextmanager
-def _save_lock(folder):
-    """桌面与 Web 进程共享 OS 文件锁；崩溃退出后锁自动释放。"""
-    path = _inside(folder / ".save.lock", folder)
-    with path.open("a+b") as stream:
-        stream.seek(0)
-        if not stream.read(1):
-            stream.write(b"0")
-            stream.flush()
-        stream.seek(0)
-        try:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise ValueError("该商品正在保存，请稍后重试") from exc
-        try:
-            yield
-        finally:
-            stream.seek(0)
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-
-
 def _image_bytes(url, cancel):
     """无账户头的独立客户端；每次重定向重新检查 CDN 白名单。"""
     with httpx.Client(timeout=httpx.Timeout(20, connect=8), follow_redirects=False) as client:
@@ -201,12 +166,17 @@ def preview_image(item_id, image_url, is_cancelled=None):
         raise ValueError("商品图片来源不受支持")
     xianyu.check_cancel(is_cancelled)
     root = _root(readonly=True)
-    folder = _inside(root / value, root)
-    image_folder = _inside(folder / "images", folder)
     name = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24] + ".jpg"
-    path = _inside(image_folder / name, image_folder)
+    folder = find_archive(root, value)
+    path = None
+    if folder is not None:
+        for image_folder in (layout(folder)["main"], _inside(folder / "images", folder)):
+            candidate = _inside(image_folder / name, folder)
+            if candidate.is_file():
+                path = candidate
+                break
     try:
-        if path.is_file():
+        if path is not None:
             with path.open("rb") as stream:
                 raw = stream.read(MAX_IMAGE_BYTES + 1)
         else:
@@ -230,12 +200,13 @@ def preview_image(item_id, image_url, is_cancelled=None):
         raise ValueError("商品图片损坏，无法预览") from exc
 
 
-def _download_image(url, folder, cancel):
+def _download_image(url, folder, cancel, *, archive_root):
     from PIL import Image
     name = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24] + ".jpg"
     path = _inside(folder / name, folder)
+    relative = _inside(path, archive_root).relative_to(archive_root).as_posix()
     if path.is_file():
-        return "images/" + name
+        return relative
     raw = _image_bytes(url, cancel)
     # 统一转 RGB JPEG，去除元数据；显式像素上限避免解压炸弹。
     try:
@@ -263,17 +234,22 @@ def _download_image(url, folder, cancel):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-    return "images/" + name
+    return relative
 
 
-def _existing(folder):
-    path = _inside(folder / "item.json", folder)
+def _existing(folder, item_id=None):
+    path = metadata_path(folder, "item.json")
     if not path.is_file() or path.stat().st_size > xianyu.MAX_BODY:
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if (not isinstance(data, dict) or data.get("schema_version") != 1
                 or data.get("kind") != "xianyu_item" or not data.get("download_complete")):
+            return None
+        value = xianyu.item_id(data.get("item_id") or "")
+        if item_id is not None and value != item_id:
+            return None
+        if not isinstance(data.get("local_images"), list):
             return None
         if any(not isinstance(rel, str) or not _inside(folder / rel, folder).is_file()
                for rel in data.get("local_images", [])):
@@ -285,16 +261,22 @@ def _existing(folder):
 
 def list_saved(limit=200):
     """本地资料只读列表，不创建闲鱼目录、不发平台请求。"""
-    root = _root()
+    root = _root(readonly=True)
     rows = []
+    seen = set()
     if root.is_dir():
         for folder in sorted(root.iterdir()):
-            if (folder.is_dir() and folder.name.isdigit()
-                    and folder.resolve().is_relative_to(root.resolve())):
-                if record := _existing(folder):
-                    rows.append(_row(record) | {"saved": True})
-                    if len(rows) >= max(1, min(500, int(limit))):
-                        break
+            if not folder.is_dir() or folder.name.startswith("."):
+                continue
+            try:
+                record = _existing(_inside(folder, root))
+            except (ValueError, OSError):
+                continue
+            if record and record["item_id"] not in seen:
+                seen.add(record["item_id"])
+                rows.append(_row(record) | {"saved": True})
+                if len(rows) >= max(1, min(500, int(limit))):
+                    break
     return {"platform": "xianyu", "items": rows, "total": len(rows),
             "summary": f"已读取 {len(rows)} 件本地闲鱼商品资料"}
 
@@ -311,10 +293,10 @@ def _save_items(items, on_log=None, is_cancelled=None, *, details=None, credenti
             credential.check()
             if on_log:
                 on_log(f"保存闲鱼商品 {index}/{len(ids)}")
-            folder = _inside(root / value, root)
-            folder.mkdir(parents=True, exist_ok=True)
-            with _save_lock(folder):
-                if existing := _existing(folder):
+            with archive_lock(root, value):
+                folder = find_archive(root, value)
+                existing = _existing(folder, value) if folder is not None else None
+                if existing:
                     results.append(_row(existing) | {"saved": True, "skipped": True})
                     skipped += 1
                     continue
@@ -325,13 +307,18 @@ def _save_items(items, on_log=None, is_cancelled=None, *, details=None, credenti
                 if not isinstance(detail, dict) or xianyu.item_id(detail.get("item_id") or "") != value:
                     raise ValueError("闲鱼返回了其他商品，已停止保存")
                 credential.check()
-                image_folder = _inside(folder / "images", folder)
+                xianyu.check_cancel(is_cancelled)
+                folder = archive_dir(root, value, detail.get("title") or "")
+                record_path = metadata_path(folder, "item.json")
+                image_folder = (_inside(folder / "images", folder)
+                                if record_path.parent == folder else layout(folder)["main"])
                 image_folder.mkdir(exist_ok=True)
                 local, image_failures = [], 0
                 for url in detail.get("images", [])[:30]:
                     xianyu.check_cancel(is_cancelled)
                     try:
-                        local.append(_download_image(url, image_folder, is_cancelled))
+                        local.append(_download_image(url, image_folder, is_cancelled,
+                                                     archive_root=folder))
                     except xianyu.Cancelled:
                         raise
                     except (ValueError, OSError, httpx.HTTPError):
@@ -343,7 +330,7 @@ def _save_items(items, on_log=None, is_cancelled=None, *, details=None, credenti
                                "images": detail.get("images", [])[:30], "local_images": local,
                                "download_complete": image_failures == 0,
                                "saved_at": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")})
-                atomic_write_json(_inside(folder / "item.json", folder), record)
+                atomic_write_json(record_path, record)
                 results.append(_row(record) | {"saved": not image_failures})
                 if image_failures:
                     failures.append({"item_id": value, "error": f"资料已保存，{image_failures} 张图片下载失败，可重试补全"})

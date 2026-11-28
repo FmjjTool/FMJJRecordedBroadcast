@@ -3,7 +3,7 @@
 - 顶部粘贴 b23.tv 短链、mall.bilibili.com 小店链接、space 主页或纯 UID
 - 可选排序：综合 / 销量 / 价格 / 新品
 - 左侧商品列表，选中行 → 右侧封面 + 详情
-- 查询后自动保存 download/B站小店/<小店名>_<UID>/小店信息.json
+- 查询后逐商品归档资料与封面，店铺汇总保存到 _店铺（复用已有旧店铺目录）
 - 「导出 Excel」→ 商品列表 xlsx；「打开保存目录」直达落盘目录
 
 游客即可查询（仅需 B站访客 buvid，不要求登录）。
@@ -26,7 +26,6 @@ from gui_qt.common import post_to_main, run_bg
 from gui_qt.pages.base import BasePage
 from gui_qt.toolbox_common import ToolSectionCard
 from platforms import bili_shop as bs
-from toolbox.image_fetch import fetch_image
 
 _PREVIEW_W = 240
 _PREVIEW_H = 240
@@ -206,8 +205,9 @@ class BiliShopPage(BasePage):
 
         def work():
             shop = bs.fetch_shop(text, sort=sort, progress=prog)
+            archived = bs.save_shop_items(shop, progress=prog)
             path = bs.save_shop_json(shop)
-            return shop, path
+            return shop, path, archived
 
         def done(result, err):
             self._set_busy(False)
@@ -215,7 +215,7 @@ class BiliShopPage(BasePage):
                 self.status_label.setText(f"解析失败：{err}")
                 self.app.toast(f"解析失败：{err}"[:100], "warning")
                 return
-            shop, path = result
+            shop, path, archived = result
             self._shop = shop
             self._fill_table()
             self._fill_shop_info()
@@ -226,8 +226,10 @@ class BiliShopPage(BasePage):
             if shop.items:
                 self.status_label.setText(
                     f"{shop.name or shop.mid}：{len(shop.items)} 件商品，"
-                    f"已保存 {os.path.basename(str(path))}")
-                self.app.toast(f"解析完成：{len(shop.items)} 件商品", "success")
+                    f"资料 {archived['saved']} 件 / 封面 {archived['images']} 张"
+                    + (f"，部分失败 {archived['failed']} 件" if archived["failed"] else ""))
+                self.app.toast(f"解析完成：{len(shop.items)} 件商品",
+                               "warning" if archived["failed"] else "success")
             else:
                 self.status_label.setText(
                     f"{shop.name or shop.mid}：该排序下没有商品，换「综合」或「价格」再试")
@@ -295,8 +297,15 @@ class BiliShopPage(BasePage):
             f"商品链接：{it.card_url or '-'}",
             "",
             "提示：B站小店商品页可能要求 App 打开，网页端仅作跳转。",
+            "当前来源仅提供封面，未提供 SKU 规格或详情图。",
         ]
         self.detail.setPlainText("\n".join(lines))
+        if it.local_dir and it.image_file:
+            pm = QPixmap(os.path.join(it.local_dir, it.image_file))
+            if not pm.isNull():
+                self.preview.setPixmap(pm.scaled(_PREVIEW_W - 8, _PREVIEW_H - 8,
+                                                Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                return
         if it.cover:
             self._load_image(it.cover, self.preview, f"_item:{it.item_id}", scaled=True)
         else:
@@ -310,8 +319,7 @@ class BiliShopPage(BasePage):
             label.setPixmap(QPixmap())
 
         def work():
-            return fetch_image(url, user_agent=bs.UA_MOBILE,
-                               referer="https://www.bilibili.com/")
+            return bs.preview_image(url)
 
         def done(data, err):
             if scaled:

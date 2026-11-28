@@ -5,9 +5,10 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
-from toolbox.config_manager import get_export_dir, get_export_subdir
+from toolbox.config_manager import get_export_dir, get_export_dir_readonly, get_export_subdir
 
 _KINDS = {
     "comments": ("视频评论区", "评论区"),
@@ -21,6 +22,7 @@ _KINDS = {
 }
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 _MAX_PREVIEW = 20 * 1024 * 1024
+_SHOPPING = {"taobao", "douyin_shop", "bili_shop", "xianyu"}
 
 
 def kind_names() -> list[dict]:
@@ -29,6 +31,10 @@ def kind_names() -> list[dict]:
 
 
 def _root(kind: str) -> Path:
+    if kind in _SHOPPING:
+        from toolbox.shopping_archive import inside
+        export = Path(get_export_dir_readonly())
+        return inside(export / _KINDS[kind][1], export)
     if kind == "comments":
         return Path(get_export_subdir("video_comments"))
     if kind == "wechat":
@@ -37,18 +43,6 @@ def _root(kind: str) -> Path:
         return Path(get_export_subdir("douyin_emoji"))
     if kind == "bili":
         return Path(get_export_dir()) / "B站资源"
-    if kind == "taobao":
-        return Path(get_export_dir()) / "淘宝商品"
-    if kind == "douyin_shop":
-        return Path(get_export_subdir("douyin_shop"))
-    if kind == "bili_shop":
-        return Path(get_export_subdir("bili_shop"))
-    if kind == "xianyu":
-        export = Path(get_export_dir()).resolve()
-        root = export / "闲鱼商品"
-        if root.resolve().parent != export:
-            raise ValueError("闲鱼商品目录不在导出范围内")
-        return root
     raise ValueError("未知产物类型")
 
 
@@ -66,7 +60,9 @@ def _file_row(path: Path, root: Path) -> dict:
     }
 
 
-def _walk_files(folder: Path, root: Path, limit: int) -> list[dict]:
+def _walk_files(folder: Path, root: Path, limit: int, *, shopping=False) -> list[dict]:
+    if shopping:
+        return _shopping_files(folder, root, limit)
     files = []
     try:
         for path in sorted(folder.rglob("*")):
@@ -79,6 +75,41 @@ def _walk_files(folder: Path, root: Path, limit: int) -> list[dict]:
     except OSError:
         pass
     return files
+
+
+def _shopping_files(folder: Path, root: Path, limit: int) -> list[dict]:
+    """Prune private/linked directories before descending, with a hard bound."""
+    from toolbox.shopping_archive import inside
+    files, pending, visited = [], [folder], 0
+    try:
+        while pending:
+            current = inside(pending.pop(), root)
+            entries = []
+            with os.scandir(current) as iterator:
+                for entry in iterator:
+                    visited += 1
+                    if visited > 20000:
+                        return files
+                    entries.append(entry)
+            for entry in sorted(entries, key=lambda item: item.name):
+                if entry.name.startswith("."):
+                    continue
+                path = Path(entry.path)
+                try:
+                    inside(path, root)
+                except ValueError:
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(path)
+                elif entry.is_file(follow_symlinks=False):
+                    row = _file_row(path, root)
+                    if row:
+                        files.append(row)
+                        if len(files) >= limit:
+                            return files
+    except (OSError, ValueError):
+        pass
+    return sorted(files, key=lambda item: item["rel"])
 
 
 def list_artifacts(kind: str, group_limit: int = 200,
@@ -117,7 +148,9 @@ def list_artifacts(kind: str, group_limit: int = 200,
                 break
     else:
         root_files = [row for row in (_file_row(path, root) for path in
-                                      sorted(root.iterdir()) if path.is_file())
+                                      sorted(root.iterdir()) if path.is_file()
+                                      and (kind not in _SHOPPING or
+                                           (not path.name.startswith(".") and not path.is_symlink())))
                       if row]
         if root_files:
             groups.append({"name": "根目录", "rel": "",
@@ -126,9 +159,17 @@ def list_artifacts(kind: str, group_limit: int = 200,
                            "images": sum(1 for item in root_files
                                          if item["is_image"])})
         for folder in sorted(root.iterdir()):
+            if kind in _SHOPPING:
+                if folder.name.startswith("."):
+                    continue
+                from toolbox.shopping_archive import inside
+                try:
+                    inside(folder, root)
+                except ValueError:
+                    continue
             if not folder.is_dir():
                 continue
-            files = _walk_files(folder, root, file_limit)
+            files = _walk_files(folder, root, file_limit, shopping=kind in _SHOPPING)
             groups.append({
                 "name": folder.name,
                 "rel": folder.name,
@@ -153,7 +194,13 @@ def resolve_file(kind: str, rel: str, *, preview: bool = False) -> Path:
         raise ValueError("未知产物类型")
     if not rel:
         raise ValueError("缺少文件路径")
-    root = _root(kind).resolve()
+    root = _root(kind)
+    if kind in _SHOPPING:
+        from toolbox.shopping_archive import inside
+        if any(part.startswith(".") for part in Path(rel).parts):
+            raise ValueError("不支持下载内部归档文件")
+        inside(root / rel, root)
+    root = root.resolve()
     target = (root / rel).resolve()
     try:
         target.relative_to(root)
