@@ -202,7 +202,7 @@ class LivestreamSummaryPage(BasePage):
             "总结方式", "选择模型接口、本地模型或本地规则保底；推理组件完全可选。", icon="compass")
         self._register_icon(card, "compass", "title")
         self.mode_combo = QComboBox()
-        self.mode_combo.addItem("大模型总结（OpenAI 兼容接口）", "ai")
+        self.mode_combo.addItem("大模型总结（兼容接口）", "ai")
         self.mode_combo.addItem("本地规则保底（不联网、不用 Key）", "rule")
         self.mode_combo.addItem("本地模型（CPU / GPU）", "local")
         self.mode_combo.setMinimumContentsLength(8)
@@ -225,6 +225,21 @@ class LivestreamSummaryPage(BasePage):
         self.base_url_edit.setPlaceholderText(ls_config.DEFAULT_BASE_URL)
         base_url_field.addWidget(self.base_url_edit)
         fields.addLayout(base_url_field, 2)
+
+        format_field = QVBoxLayout()
+        format_field.setSpacing(4)
+        format_field.addWidget(QLabel("接口格式"))
+        self.api_format_combo = QComboBox()
+        for value, label in ls_config.API_FORMATS.items():
+            self.api_format_combo.addItem(label, value)
+        self.api_format_combo.setMinimumContentsLength(8)
+        self.api_format_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.api_format_combo.setMinimumWidth(160)
+        self.api_format_combo.setFocusPolicy(Qt.StrongFocus)
+        self.api_format_combo.currentIndexChanged.connect(self._sync_api_format)
+        format_field.addWidget(self.api_format_combo)
+        box.addLayout(format_field)
 
         key_field = QVBoxLayout()
         key_field.setSpacing(4)
@@ -251,7 +266,7 @@ class LivestreamSummaryPage(BasePage):
         fields.addLayout(model_field, 1)
         box.addLayout(fields)
 
-        local_hint = QLabel("也可连接已运行的 Ollama / LM Studio 等兼容接口；本机地址可以不填 Key。")
+        local_hint = QLabel("也可连接 OpenAI 兼容接口或本地 Ollama / LM Studio；本机地址可以不填 Key。")
         local_hint.setProperty("role", "caption")
         local_hint.setWordWrap(True)
         self.key_status = QLabel("")
@@ -373,6 +388,12 @@ class LivestreamSummaryPage(BasePage):
     def _load_settings(self):
         settings = ls_config.load_settings()
         self.base_url_edit.setText(settings.base_url)
+        self._api_format = settings.api_format
+        format_index = self.api_format_combo.findData(settings.api_format)
+        self.api_format_combo.blockSignals(True)
+        self.api_format_combo.setCurrentIndex(max(0, format_index))
+        self.api_format_combo.blockSignals(False)
+        self._sync_api_format(update_default=False)
         self.model_edit.setText(settings.model)
         self.chunk_spin.setValue(settings.chunk_chars)
         self.local_options.set_values(settings.local)
@@ -380,6 +401,37 @@ class LivestreamSummaryPage(BasePage):
         self.mode_combo.setCurrentIndex(max(0, index))
         self._refresh_key_status()
         self._sync_mode()
+
+    def _sync_api_format(self, *_args, update_default: bool = True):
+        api_format = self.api_format_combo.currentData() or \
+            ls_config.API_FORMAT_CHAT_COMPLETIONS
+        previous_default = ls_config.DEFAULT_BASE_URLS.get(
+            getattr(self, "_api_format", api_format), ls_config.DEFAULT_BASE_URL)
+        next_default = ls_config.DEFAULT_BASE_URLS.get(
+            api_format, ls_config.DEFAULT_BASE_URL)
+        current_base = self.base_url_edit.text().strip().rstrip("/")
+        current_base_root = current_base.lower()
+        if current_base_root.endswith("/chat/completions"):
+            current_base_root = current_base_root[:-len("/chat/completions")]
+        elif current_base_root.endswith("/responses"):
+            current_base_root = current_base_root[:-len("/responses")]
+        elif current_base_root.endswith("/v1/messages"):
+            current_base_root = current_base_root[:-len("/v1/messages")]
+        elif current_base_root.endswith("/messages"):
+            current_base_root = current_base_root[:-len("/messages")]
+        default_roots = {
+            default.rstrip("/").lower(): default
+            for default in ls_config.DEFAULT_BASE_URLS.values()}
+        is_default_endpoint = (
+            current_base_root in default_roots and
+            current_base_root == previous_default.rstrip("/").lower())
+        if update_default and (
+                current_base == previous_default.rstrip("/") or is_default_endpoint):
+            self.base_url_edit.setText(next_default)
+        self.base_url_edit.setPlaceholderText(next_default)
+        self.api_format_combo.setToolTip(
+            ls_config.API_FORMATS.get(api_format, "模型接口格式"))
+        self._api_format = api_format
 
     def _sync_mode(self):
         mode = self.mode_combo.currentData()
@@ -423,6 +475,8 @@ class LivestreamSummaryPage(BasePage):
         return ls_config.Settings(
             base_url=(self.base_url_edit.text().strip() or ls_config.DEFAULT_BASE_URL)
             if mode == "ai" else current.base_url,
+            api_format=self.api_format_combo.currentData() if mode == "ai"
+            else current.api_format,
             model=self.model_edit.text().strip() if mode == "ai" else current.model,
             chunk_chars=int(self.chunk_spin.value()), output_dir="", mode=mode,
             local=self.local_options.values() if mode == "local" else current.local,

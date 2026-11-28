@@ -3071,6 +3071,33 @@ function renderLivestreamSummary(root) {
         class: 'input', type: 'text', value: settings.base_url || '',
         placeholder: 'https://api.openai.com/v1'
       });
+      var apiFormatSelect = h('select', { class: 'select' });
+      (settings.api_formats || []).forEach(function (format) {
+        apiFormatSelect.appendChild(h('option', { value: format.value }, format.label));
+      });
+      apiFormatSelect.value = settings.api_format || 'chat_completions';
+      var previousApiFormat = apiFormatSelect.value;
+      function syncApiFormat(updateDefault) {
+        var defaults = settings.default_base_urls || {};
+        var previousDefault = String(defaults[previousApiFormat] || '').replace(/\/+$/, '');
+        var nextDefault = defaults[apiFormatSelect.value] || settings.default_base_url || '';
+        var currentBase = baseInput.value.trim().replace(/\/+$/, '');
+        var currentRoot = currentBase.toLowerCase();
+        ['/chat/completions', '/responses', '/v1/messages', '/messages']
+          .some(function (suffix) {
+            if (!currentRoot.endsWith(suffix)) return false;
+            currentRoot = currentRoot.slice(0, -suffix.length).replace(/\/+$/, '');
+            return true;
+          });
+        if (updateDefault && (currentBase === previousDefault
+            || currentRoot === previousDefault.toLowerCase())) {
+          baseInput.value = nextDefault;
+        }
+        if (nextDefault) baseInput.placeholder = nextDefault;
+        previousApiFormat = apiFormatSelect.value;
+      }
+      syncApiFormat(false);
+      apiFormatSelect.addEventListener('change', function () { syncApiFormat(true); });
       var modelInput = h('input', {
         class: 'input', type: 'text', value: settings.model || '',
         placeholder: '模型名称'
@@ -3096,13 +3123,15 @@ function renderLivestreamSummary(root) {
         h('div', { class: 'muted small', style: 'margin-top:8px' },
           '模块和模型请在全局设置中按需准备；CPU 线程数填 0 表示自动，GPU 层数只在 GPU 模式生效。'));
       var cloudFields = h('div', { class: 'form-grid' },
+        h('label', null, h('span', { class: 'muted small' }, '接口格式'), apiFormatSelect),
         h('label', null, h('span', { class: 'muted small' }, '接口地址'), baseInput),
         h('label', null, h('span', { class: 'muted small' }, '模型名称'), modelInput),
         h('label', null, h('span', { class: 'muted small' }, 'API Key'), keyInput));
 
       function persistSettings() {
         return post('/api/tools/livestream-summary/settings', {
-          base_url: baseInput.value, model: modelInput.value,
+          base_url: baseInput.value, api_format: apiFormatSelect.value,
+          model: modelInput.value,
           chunk_chars: Number(chunkInput.value) || 6000,
           mode: modeSel.value, api_key: modeSel.value === 'ai' ? keyInput.value : '',
           local: localForm.read()
@@ -3115,7 +3144,7 @@ function renderLivestreamSummary(root) {
       function syncMode() {
         cloudFields.hidden = modeSel.value !== 'ai';
         cloudFields.classList.toggle('hidden', modeSel.value !== 'ai');
-        [baseInput, modelInput, keyInput].forEach(function (input) {
+        [apiFormatSelect, baseInput, modelInput, keyInput].forEach(function (input) {
           input.disabled = modeSel.value !== 'ai' || running;
         });
         localBox.hidden = modeSel.value !== 'local';

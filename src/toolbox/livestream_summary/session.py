@@ -26,4 +26,5 @@ def client_session(settings: config.Settings, cancel=None, progress=None):
     if not settings.model:
         raise ValueError("请填写模型名称")
     yield ChatClient(settings.base_url, api_key, settings.model,
-                     allow_empty_key=allow_empty)
+                     allow_empty_key=allow_empty,
+                     api_format=settings.api_format)

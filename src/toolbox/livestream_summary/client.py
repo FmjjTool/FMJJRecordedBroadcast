@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""兼容 OpenAI Chat Completions 与 Responses 的远程模型客户端。
+"""支持 OpenAI Chat Completions、Responses 与 Anthropic Messages 的远程客户端。
 
 只负责一次对话请求与错误翻译；不记录、不打印 API Key。
 """
@@ -12,6 +12,11 @@ from typing import Callable
 from urllib.parse import urlparse
 
 import requests
+
+from .config import (
+    API_FORMAT_ANTHROPIC_MESSAGES, API_FORMAT_CHAT_COMPLETIONS,
+    API_FORMAT_RESPONSES, API_FORMATS,
+)
 
 CHAT_TIMEOUT = 600
 CONNECT_TIMEOUT = 15
@@ -37,16 +42,43 @@ class CancelledError(RuntimeError):
     """用户主动停止。"""
 
 
-def _endpoint(base_url: str) -> tuple[str, str]:
+def _endpoint(base_url: str, api_format: str | None = None) -> tuple[str, str]:
     base = (base_url or "").strip().rstrip("/")
     if not base:
         raise ChatError("还没有填写模型接口地址")
-    normalized = base.lower()
-    if normalized.endswith("/responses"):
-        return base, "responses"
-    if normalized.endswith("/chat/completions"):
-        return base, "chat_completions"
-    return base + "/chat/completions", "chat_completions"
+    try:
+        parsed = urlparse(base)
+        hostname = parsed.hostname
+    except ValueError as exc:
+        raise ChatError("模型接口地址必须是有效的 HTTP 或 HTTPS 地址") from exc
+    if parsed.scheme.lower() not in {"http", "https"} or not hostname:
+        raise ChatError("模型接口地址必须是有效的 HTTP 或 HTTPS 地址")
+    selected = str(api_format or "").strip().lower()
+    if not selected:
+        # Keep direct ChatClient callers compatible with saved full endpoint URLs.
+        normalized = base.lower()
+        if normalized.endswith("/responses"):
+            selected = API_FORMAT_RESPONSES
+        elif normalized.endswith("/chat/completions"):
+            selected = API_FORMAT_CHAT_COMPLETIONS
+        elif normalized.endswith("/v1/messages"):
+            selected = API_FORMAT_ANTHROPIC_MESSAGES
+        else:
+            selected = API_FORMAT_CHAT_COMPLETIONS
+    elif selected not in API_FORMATS:
+        raise ChatError("不支持的模型接口格式")
+    # Strip only the operation path; preserve any version/prefix path (for
+    # example /v1) so switching a full endpoint between formats stays stable.
+    for suffix in ("/chat/completions", "/responses", "/messages"):
+        if base.lower().endswith(suffix):
+            base = base[:-len(suffix)].rstrip("/")
+            break
+    if selected == API_FORMAT_ANTHROPIC_MESSAGES:
+        suffix = "/messages" if base.lower().endswith("/v1") else "/v1/messages"
+        return base + suffix, selected
+    suffix = ("/responses" if selected == API_FORMAT_RESPONSES
+              else "/chat/completions")
+    return base + suffix, selected
 
 
 def _check_cancel(cancel: threading.Event | None) -> None:
@@ -115,14 +147,28 @@ def _responses_content(payload: dict) -> str:
     return _clean_text("".join(text_parts))
 
 
+def _anthropic_content(payload: dict) -> str:
+    if not isinstance(payload, dict):
+        raise ChatError("模型返回格式无法解析（缺少 content）")
+    content = payload.get("content")
+    if not isinstance(content, list):
+        raise ChatError("模型返回格式无法解析（缺少 content 列表）")
+    text_parts = [str(block.get("text") or "")
+                  for block in content
+                  if isinstance(block, dict) and block.get("type") == "text"]
+    return _clean_text("".join(text_parts))
+
+
 class ChatClient:
     def __init__(self, base_url: str, api_key: str, model: str,
-                 timeout: int = CHAT_TIMEOUT, allow_empty_key: bool = False):
+                 timeout: int = CHAT_TIMEOUT, allow_empty_key: bool = False,
+                 api_format: str | None = None):
         self.base_url = base_url
         self.api_key = (api_key or "").strip()
         self.model = (model or "").strip()
         self.timeout = timeout
         self.allow_empty_key = allow_empty_key
+        self.api_format = api_format
         self.requests_made = 0
 
     def _validate(self) -> None:
@@ -136,7 +182,7 @@ class ChatClient:
              cancel: threading.Event | None = None,
              on_wait: Callable[[str], None] | None = None) -> str:
         self._validate()
-        url, api_mode = _endpoint(self.base_url)
+        url, api_mode = _endpoint(self.base_url, self.api_format)
         if api_mode == "responses":
             body = {
                 "model": self.model,
@@ -144,6 +190,13 @@ class ChatClient:
                 "input": user,
                 "temperature": temperature,
                 "max_output_tokens": max_tokens,
+            }
+        elif api_mode == API_FORMAT_ANTHROPIC_MESSAGES:
+            body = {
+                "model": self.model,
+                "system": system,
+                "messages": [{"role": "user", "content": user}],
+                "max_tokens": max_tokens,
             }
         else:
             body = {
@@ -155,17 +208,22 @@ class ChatClient:
                 "temperature": temperature,
                 "max_tokens": max_tokens,
             }
-        headers = {
-            "Authorization": f"Bearer {self.api_key or 'local'}",
-            "Content-Type": "application/json",
-        }
+        headers = {"Content-Type": "application/json"}
+        if api_mode == API_FORMAT_ANTHROPIC_MESSAGES:
+            headers.update({
+                "Authorization": f"Bearer {self.api_key or 'local'}",
+                "anthropic-version": "2026-10-21",
+            })
+        else:
+            headers["Authorization"] = f"Bearer {self.api_key or 'local'}"
         last_error = ""
         for attempt in range(3):
             _check_cancel(cancel)
             try:
                 self.requests_made += 1
                 response = requests.post(url, json=body, headers=headers,
-                                         timeout=(CONNECT_TIMEOUT, self.timeout))
+                                         timeout=(CONNECT_TIMEOUT, self.timeout),
+                                         allow_redirects=False)
             except requests.RequestException as exc:
                 last_error = f"网络请求失败：{exc}"
                 if attempt < 2:
@@ -190,15 +248,22 @@ class ChatClient:
                     self._wait(2.0 * (attempt + 1), cancel, on_wait)
                     continue
                 raise ChatError(last_error)
+            if 300 <= response.status_code < 400:
+                raise ChatError("模型接口发生重定向，请检查接口地址后重试")
             if response.status_code >= 400:
                 detail = (response.text or "").strip()[:300]
+                if self.api_key:
+                    detail = detail.replace(self.api_key, "[已隐藏]")
                 raise ChatError(f"模型接口返回 HTTP {response.status_code}：{detail}")
             try:
                 payload = response.json()
             except ValueError as exc:
                 raise ChatError("模型接口返回的不是 JSON") from exc
-            return (_responses_content(payload) if api_mode == "responses"
-                    else _content(payload))
+            if api_mode == API_FORMAT_RESPONSES:
+                return _responses_content(payload)
+            if api_mode == API_FORMAT_ANTHROPIC_MESSAGES:
+                return _anthropic_content(payload)
+            return _content(payload)
         raise ChatError(last_error or "模型请求失败")
 
     @staticmethod
