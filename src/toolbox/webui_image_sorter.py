@@ -16,6 +16,11 @@ from image_sorter import settings as is_settings
 from image_sorter.constants import (BUILTIN_FOLDERS, SUPPORTED_IMAGE_FORMATS,
                                     SUPPORTED_VIDEO_FORMATS)
 from image_sorter.core.file_processor import FileProcessor
+from image_sorter.core.media_fingerprints import (
+    detect_duplicate_groups,
+    filter_classified_files,
+)
+from image_sorter.core.sqlite_cache import SQLiteCacheStore
 
 _MAX_SCAN_FILES = 20000
 _MAX_PREVIEW = 20 * 1024 * 1024
@@ -70,6 +75,40 @@ def _targets() -> list[dict]:
     return items
 
 
+def _classified_folders() -> list[Path]:
+    root = _work_dir()
+    if root is None:
+        return []
+    result = []
+    seen = set()
+    builtin = list(BUILTIN_FOLDERS.values())
+    configured = []
+    try:
+        configured = is_settings.get_list("classified_target_folders")
+    except Exception:
+        pass
+    for raw in [*(str(root / name) for name in builtin), *configured]:
+        path = Path(raw)
+        if not path.is_dir():
+            continue
+        try:
+            path.resolve().relative_to(root.resolve())
+        except ValueError:
+            continue
+        key = str(path.resolve()).casefold()
+        if key not in seen:
+            seen.add(key)
+            result.append(path)
+    return result
+
+
+def _cache_store():
+    try:
+        return SQLiteCacheStore(is_settings.get_cache_root_dir() / "cache.db")
+    except Exception:
+        return None
+
+
 def _ts(value) -> str:
     try:
         return datetime.fromtimestamp(float(value)).strftime(
@@ -89,7 +128,7 @@ def overview() -> dict:
         "targets": _targets(),
         "can_write": root is not None,
         "note": ("复制 / 移动 / 改名 / 删除已可在网页操作；删除 = 移入分类工作目录的"
-                 "「删除」文件夹，可随时找回。去重（MD5）仍在桌面端。")
+                 "「删除」文件夹，可随时找回。MD5 排除与重复检测可在此页运行。")
         if root else ("复制 / 移动 / 改名 / 删除需要先在桌面端「媒体筛选」设置分类工作目录；"
                       "扫描与预览不受影响。"),
     }
@@ -176,6 +215,32 @@ def scan(kind: str = "all", keyword: str = "", limit: int = 500) -> dict:
     }
 
 
+def md5_filter(refs, *, is_cancelled=None, on_progress=None) -> dict:
+    refs = _analysis_refs(refs)
+    paths = [_resolve_checked(ref)[0] for ref in refs]
+    filtered, excluded = filter_classified_files(
+        paths, _classified_folders(), sqlite_store=_cache_store(),
+        progress_callback=on_progress, is_cancelled=is_cancelled)
+    kept = {str(path) for path in filtered}
+    return {"excluded": excluded, "kept": len(filtered),
+            "refs": [ref for ref, path in zip(refs, paths) if str(path) in kept],
+            "summary": f"已排除 {excluded} 个已分类文件，保留 {len(filtered)} 个文件"}
+
+
+def duplicate_scan(refs, *, keep_rule="latest", is_cancelled=None, on_progress=None) -> dict:
+    refs = _analysis_refs(refs)
+    paths = [_resolve_checked(ref)[0] for ref in refs]
+    groups = detect_duplicate_groups(
+        paths, keep_rule=keep_rule, sqlite_store=_cache_store(),
+        progress_callback=on_progress, is_cancelled=is_cancelled)
+    index_by_path = {str(path): ref for ref, path in zip(refs, paths)}
+    result_groups = [[index_by_path[str(path)] for path in group if str(path) in index_by_path]
+                     for group in groups]
+    result_groups = [group for group in result_groups if len(group) > 1]
+    return {"groups": result_groups, "duplicate_count": sum(len(g) for g in result_groups),
+            "summary": f"检测到 {len(result_groups)} 组重复文件，共 {sum(len(g) for g in result_groups)} 个"}
+
+
 def resolve(ref: str, *, preview: bool = False) -> Path:
     ref = str(ref or "").strip()
     if ":" not in ref:
@@ -238,6 +303,20 @@ def _refs(refs) -> list[str]:
         raise ValueError("请先选择文件")
     if len(refs) > _MAX_BATCH:
         raise ValueError(f"单次最多处理 {_MAX_BATCH} 个文件")
+    cleaned = []
+    for item in refs:
+        text = str(item or "").strip()
+        if not text:
+            raise ValueError("文件标识不正确")
+        cleaned.append(text)
+    return cleaned
+
+
+def _analysis_refs(refs) -> list[str]:
+    if not isinstance(refs, list) or not refs:
+        raise ValueError("请先扫描并选择媒体")
+    if len(refs) > _MAX_SCAN_FILES:
+        raise ValueError(f"单次最多分析 {_MAX_SCAN_FILES} 个文件")
     cleaned = []
     for item in refs:
         text = str(item or "").strip()
