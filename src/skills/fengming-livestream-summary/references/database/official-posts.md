@@ -1,4 +1,4 @@
-# 官方动态索引（5005 条）
+# 官方动态索引（5055 条）
 
 > 来源：腾讯文档「封茗囧菌数据汇总库」·「官方动态」表。
 > 按「年-月」分文件存放；用于核对官宣、新歌、联动、活动等公开信息。
@@ -6,16 +6,16 @@
 
 
 ## 2026 年
-- [2026-11（1 条）](official-posts/2026-11.md)
-- [2026-10（15 条）](official-posts/2026-10.md)
+- [2026-11（17 条）](official-posts/2026-11.md)
+- [2026-10（33 条）](official-posts/2026-10.md)
 - [2026-09（40 条）](official-posts/2026-09.md)
-- [2026-08（48 条）](official-posts/2026-08.md)
-- [2026-07（71 条）](official-posts/2026-07.md)
-- [2026-06（69 条）](official-posts/2026-06.md)
-- [2026-05（58 条）](official-posts/2026-05.md)
+- [2026-08（47 条）](official-posts/2026-08.md)
+- [2026-07（76 条）](official-posts/2026-07.md)
+- [2026-06（75 条）](official-posts/2026-06.md)
+- [2026-05（61 条）](official-posts/2026-05.md)
 - [2026-04（23 条）](official-posts/2026-04.md)
 - [2026-03（33 条）](official-posts/2026-03.md)
-- [2026-02（42 条）](official-posts/2026-02.md)
+- [2026-02（43 条）](official-posts/2026-02.md)
 - [2026-01（56 条）](official-posts/2026-01.md)
 
 ## 2025 年
@@ -145,7 +145,7 @@
 - [2017-01（24 条）](official-posts/2017-01.md)
 
 ## 2016 年
-- [2016-12（31 条）](official-posts/2016-12.md)
+- [2016-12（32 条）](official-posts/2016-12.md)
 - [2016-11（15 条）](official-posts/2016-11.md)
 - [2016-10（26 条）](official-posts/2016-10.md)
 - [2016-09（19 条）](official-posts/2016-09.md)
@@ -155,7 +155,7 @@
 - [2016-05（10 条）](official-posts/2016-05.md)
 - [2016-04（9 条）](official-posts/2016-04.md)
 - [2016-03（20 条）](official-posts/2016-03.md)
-- [2016-02（17 条）](official-posts/2016-02.md)
+- [2016-02（18 条）](official-posts/2016-02.md)
 - [2016-01（24 条）](official-posts/2016-01.md)
 
 ## 2015 年
@@ -173,6 +173,6 @@
 ## 2014 年
 - [2014-11（2 条）](official-posts/2014-11.md)
 - [2014-10（2 条）](official-posts/2014-10.md)
-
-## 日期未知
-- [未知（4 条）](official-posts/未知.md)
+- [2014-09（1 条）](official-posts/2014-09.md)
+- [2014-04（1 条）](official-posts/2014-04.md)
+- [2014-01（2 条）](official-posts/2014-01.md)
