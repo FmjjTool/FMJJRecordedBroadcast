@@ -39,7 +39,7 @@ def _cookie(platform: str) -> str:
 
 
 def parse(payload: dict, on_log=None, is_cancelled=None, on_models=None,
-          on_taobao_models=None) -> dict:
+          on_taobao_models=None, *, on_progress=None) -> dict:
     """解析购物链接 / 分享文案，返回商品行并写入桌面同款产物目录。"""
     payload = prepare_payload(payload)
     plan = plan_shopping_parse(payload["text"], payload["platforms"])
@@ -58,7 +58,7 @@ def parse(payload: dict, on_log=None, is_cancelled=None, on_models=None,
     elif platform == "xianyu":
         from toolbox import xianyu_shopping
         result = xianyu_shopping.parse(text, on_log=say,
-                                       is_cancelled=is_cancelled)
+                                       is_cancelled=is_cancelled, on_progress=on_progress)
     else:
         result = _parse_bili(text, say, is_cancelled, on_models=on_models)
     result["platforms"] = payload["platforms"]
@@ -104,11 +104,11 @@ def prepare_xianyu_save(payload: dict) -> dict:
                       xianyu_shopping.normalize_items(payload.get("items"))]}
 
 
-def save_xianyu(payload: dict, on_log=None, is_cancelled=None) -> dict:
+def save_xianyu(payload: dict, on_log=None, is_cancelled=None, *, on_progress=None) -> dict:
     from toolbox import xianyu_shopping
     prepared = prepare_xianyu_save(payload)
     return xianyu_shopping.save_items(prepared["items"], on_log=on_log,
-                                      is_cancelled=is_cancelled)
+                                      is_cancelled=is_cancelled, on_progress=on_progress)
 
 
 def preview_xianyu(item_id: str, image_url: str) -> bytes:

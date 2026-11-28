@@ -1,6 +1,7 @@
 """购物页中的闲鱼结果面板；网络、落盘与去重全部交给 L3。"""
 from __future__ import annotations
 
+import math
 import threading
 
 from PySide6.QtCore import Qt, QUrl
@@ -24,6 +25,7 @@ class XianyuShopPage(BasePage):
         self._rows = []
         self._checks = set()
         self._busy = False
+        self._task_seq = 0
         self._drawing = False
         self._cancel = threading.Event()
         self._search_keyword = ""
@@ -169,7 +171,8 @@ class XianyuShopPage(BasePage):
         self.parse_btn.hide()
 
     def submit_text(self, text):
-        self._start(lambda: xianyu_shopping.parse(text, on_log=self._log,
+        self._start(lambda: xianyu_shopping.parse(text, on_log=self._task_log,
+                                                on_progress=self._task_progress,
                                                 is_cancelled=self._cancel.is_set))
 
     def submit_auto(self, text):
@@ -180,7 +183,7 @@ class XianyuShopPage(BasePage):
 
     def submit_search(self, text):
         text = str(text or "").strip()
-        self._start(lambda: xianyu_shopping.search(text, on_log=self._log,
+        self._start(lambda: xianyu_shopping.search(text, on_log=self._task_log,
                                                  is_cancelled=self._cancel.is_set, page=1),
                     search=(text, 1, True))
 
@@ -194,7 +197,7 @@ class XianyuShopPage(BasePage):
         if page != self._search_page + 1 or not current.get("has_more"):
             return
         keyword = self._search_keyword
-        self._start(lambda: xianyu_shopping.search(keyword, on_log=self._log,
+        self._start(lambda: xianyu_shopping.search(keyword, on_log=self._task_log,
                                                  is_cancelled=self._cancel.is_set, page=page),
                     search=(keyword, page, False))
 
@@ -216,8 +219,16 @@ class XianyuShopPage(BasePage):
         self._cancel.clear()
         self._retry_action = None
         self._busy = True
+        self._task_seq += 1
+        task_seq = self._task_seq
+        # L3 持有本次任务的回调，排队中的旧反馈不能借用新任务的状态。
+        self._task_log = lambda message: self._log(message, task_seq)
+        self._task_progress = lambda event: self._on_progress(event, task_seq)
         self.parse_btn.setEnabled(False)  # 合并页监听此状态，锁定平台与输入操作。
         self.progress.setRange(0, 0)
+        self.progress.setValue(0)
+        self.progress.setFormat("%p%")
+        self.progress.setTextVisible(False)
         self.progress.show()
         self.status_label.setText(
             "正在保存闲鱼商品资料与图片" if saving else
@@ -225,9 +236,23 @@ class XianyuShopPage(BasePage):
         self._sync_actions()
 
         def done(result, error):
+            if self._disposed or task_seq != self._task_seq or not self._busy:
+                return
             self._busy = False
             self.parse_btn.setEnabled(True)
-            self.progress.hide()
+            cancelled = self._cancel.is_set() or bool((result or {}).get("cancelled"))
+            partial = bool((result or {}).get("failures"))
+            if cancelled or error or partial:
+                state = "已取消" if cancelled else ("未完整保存" if partial else "失败")
+                if self.progress.maximum() == 0:
+                    self.progress.setRange(0, 1)
+                    self.progress.setValue(0)
+                    self.progress.setFormat(state)
+                else:
+                    self.progress.setFormat(f"%p% · {state}")
+                self.progress.setTextVisible(True)
+            else:
+                self.progress.hide()
             self._sync_actions()
             if error:
                 self.status_label.setText(error)
@@ -264,8 +289,45 @@ class XianyuShopPage(BasePage):
 
         run_bg(operation, done, owner=self)
 
-    def _log(self, message):
-        post_to_main(lambda: self.status_label.setText(str(message)))
+    def _feedback_current(self, task_seq):
+        return (not self._disposed and self._busy and task_seq == self._task_seq
+                and not self._cancel.is_set())
+
+    def _log(self, message, task_seq):
+        message = str(message)
+
+        def apply():
+            if self._feedback_current(task_seq):
+                self.status_label.setText(message)
+
+        post_to_main(apply)
+
+    def _on_progress(self, event, task_seq):
+        if not isinstance(event, dict):
+            return
+        # 只复制展示字段；不在 UI 计算商品、图片或字节的业务进度。
+        message = str(event.get("message") or "")
+        progress = event.get("progress")
+        if (isinstance(progress, bool) or not isinstance(progress, (int, float))
+                or not math.isfinite(progress)):
+            progress = None
+        elif progress is not None:
+            progress = max(0.0, min(1.0, progress))
+
+        def apply():
+            if not self._feedback_current(task_seq):
+                return
+            if message:
+                self.status_label.setText(message)
+            if progress is None:
+                self.progress.setRange(0, 0)
+                self.progress.setTextVisible(False)
+            else:
+                self.progress.setRange(0, 1000)
+                self.progress.setValue(round(progress * 1000))
+                self.progress.setTextVisible(True)
+
+        post_to_main(apply)
 
     def _stop(self):
         self._cancel.set()
@@ -474,7 +536,8 @@ class XianyuShopPage(BasePage):
         confirm.exec()
         clicked = confirm.clickedButton()
         if clicked is not None and confirm.buttonRole(clicked) == QMessageBox.ButtonRole.AcceptRole:
-            self._start(lambda: xianyu_shopping.save_items(items, on_log=self._log,
+            self._start(lambda: xianyu_shopping.save_items(items, on_log=self._task_log,
+                                                          on_progress=self._task_progress,
                                                           is_cancelled=self._cancel.is_set), saving=True)
 
     def has_active_tasks(self):

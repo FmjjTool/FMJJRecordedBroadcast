@@ -376,11 +376,22 @@
           return;
         }
         if (job.status === 'cancelled') {
-          bar.firstChild.style.width = '0';
+          var preserveCancelled = typeof options.preserveCancelledProgress === 'function'
+            ? options.preserveCancelledProgress(job) : !!options.preserveCancelledProgress;
+          if (preserveCancelled) {
+            bar.classList.remove('is-indeterminate');
+            if (job.progress == null) bar.firstChild.style.width = '0';
+          } else bar.firstChild.style.width = '0';
           settle(job);
           return;
         }
         if (job.status === 'error') {
+          var preserveError = typeof options.preserveErrorProgress === 'function'
+            ? options.preserveErrorProgress(job) : !!options.preserveErrorProgress;
+          if (preserveError) {
+            bar.classList.remove('is-indeterminate');
+            if (job.progress == null) bar.firstChild.style.width = '0';
+          }
           link.replaceChildren(h('span', { class: 'badge warn' }, job.error || '任务失败'));
           settle(job);
           return;
@@ -10490,6 +10501,10 @@ function renderLivestreamSummary(root) {
       sync();
 
       function runShoppingJob(path, payload, action, done) {
+        function isXianyuJob(job) {
+          return job.kind === 'shopping_xianyu_save' ||
+            !!(job.result && job.result.platform === 'xianyu');
+        }
         running = true;
         jobHost.replaceChildren(h('div', { class: 'muted small', role: 'status' }, action + '任务提交中…'));
         sync();
@@ -10502,6 +10517,8 @@ function renderLivestreamSummary(root) {
           }, {
             cancelable: true,
             indeterminate: true,
+            preserveCancelledProgress: isXianyuJob,
+            preserveErrorProgress: isXianyuJob,
             clearPollErrorOnSuccess: true,
             onPollError: function (_error, retry) { setTimeout(retry, 1000); },
             onSettled: function (job) {
@@ -10509,6 +10526,10 @@ function renderLivestreamSummary(root) {
               sync();
               if (job.status === 'error') {
                 toast(action + '失败：' + (job.error || '请重试'), 'error');
+              }
+              if ((job.status === 'cancelled' || job.status === 'error') &&
+                  isXianyuJob(job) && job.result && job.result.summary) {
+                jobHost.appendChild(h('div', { class: 'muted small', role: 'status' }, job.result.summary));
               }
             }
           });

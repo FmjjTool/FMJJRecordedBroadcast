@@ -222,7 +222,8 @@ class ShoppingExports:
             raise ShoppingExportError("导出参数无效，请重新解析商品后导出")
         return {"result_id": payload["result_id"]}
 
-    def parse(self, payload, on_log=None, is_cancelled=None, on_taobao_models=None):
+    def parse(self, payload, on_log=None, is_cancelled=None, on_taobao_models=None, *,
+              on_progress=None):
         from toolbox import webui_shopping
 
         _cancel(is_cancelled)
@@ -241,7 +242,13 @@ class ShoppingExports:
                 message = "本次商品信息暂不能导出，请重新解析后重试"
 
         result = webui_shopping.parse(payload, on_log=on_log, is_cancelled=is_cancelled,
-                                      on_models=capture, on_taobao_models=on_taobao_models)
+                                      on_models=capture, on_taobao_models=on_taobao_models,
+                                      on_progress=on_progress)
+        if result.get("platform") == "xianyu" and (result.get("cancelled")
+                or is_cancelled and is_cancelled()):
+            # Let the service publish completed files/counts before it marks
+            # cancellation, including a request arriving just as parse returns.
+            return dict(result, cancelled=True)
         _cancel(is_cancelled)
         result.update(export_available=False, export_result_id="",
                       export_message=message, expires_in=TTL_SECONDS)

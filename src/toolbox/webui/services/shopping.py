@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import math
+
 from toolbox import webui_shopping
+from toolbox.shopping_parse import plan_shopping_parse
 from toolbox.webui.jobs import JobCancelled
 
 
@@ -21,12 +24,52 @@ class ShoppingService:
         return webui_shopping.preview_xianyu(item_id, image_url)
 
     @staticmethod
-    def _run_xianyu(task, operation, payload):
+    def _xianyu_log(task):
+        def log(message):
+            if not task.cancel_requested:
+                task.log(message)
+        return log
+
+    @staticmethod
+    def _xianyu_progress(task):
+        """Bridge safe L3 status without appending byte ticks to the job log."""
+        def update(event):
+            if not isinstance(event, dict):
+                return
+            cancelled_event = event.get("phase") == "cancelled"
+            if task.cancel_requested and not cancelled_event:
+                return
+            value = event.get("progress")
+            if (not task.cancel_requested and not cancelled_event
+                    and isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)):
+                # Unknown stages keep the last measurable progress; never step
+                # backwards when the next item's detail size is not known yet.
+                value = max(float(task.progress or 0.0), min(1.0, max(0.0, float(value))))
+                task.update(progress=value)
+            message = event.get("message")
+            if isinstance(message, str) and message.strip():
+                task.message = message.strip()[:500]
+        return update
+
+    @staticmethod
+    def _run_xianyu(task, operation, payload, *, with_progress=False):
         if task.cancel_requested:
             raise JobCancelled()
         try:
-            return operation(payload, on_log=task.log,
-                             is_cancelled=lambda: bool(task.cancel_requested))
+            kwargs = {"on_log": ShoppingService._xianyu_log(task) if with_progress else task.log,
+                      "is_cancelled": lambda: bool(task.cancel_requested)}
+            if with_progress:
+                kwargs["on_progress"] = ShoppingService._xianyu_progress(task)
+            result = operation(payload, **kwargs)
+            if with_progress and (result.get("cancelled") or task.cancel_requested):
+                task.result = dict(result, cancelled=True)
+                raise JobCancelled()
+            if with_progress and result.get("remaining", 0) > 0:
+                task.result = result
+                raise ValueError(
+                    f"闲鱼商品处理已停止：失败 {result.get('failed', 0)} 件，"
+                    f"未处理 {result['remaining']} 件；已完成文件保留")
+            return result
         except Exception:
             if task.cancel_requested:
                 raise JobCancelled() from None
@@ -36,8 +79,11 @@ class ShoppingService:
         if self.jobs is None:
             raise ValueError("任务服务不可用")
         payload = webui_shopping.prepare_payload(payload)
+        xianyu_parse = plan_shopping_parse(payload["text"], payload["platforms"])["platform"] == "xianyu"
         def run(task):
             if task.cancel_requested:
+                if xianyu_parse:
+                    task.result = {"platform": "xianyu", "cancelled": True, "items": []}
                 raise JobCancelled()
             try:
                 taobao = {}
@@ -47,16 +93,24 @@ class ShoppingService:
                         shop, products, is_cancelled=lambda: bool(task.cancel_requested)))
 
                 result = self.exports.parse(
-                    dict(payload), on_log=task.log,
+                    dict(payload), on_log=self._xianyu_log(task) if xianyu_parse else task.log,
                     is_cancelled=lambda: bool(task.cancel_requested),
-                    on_taobao_models=capture_taobao)
+                    on_taobao_models=capture_taobao,
+                    on_progress=self._xianyu_progress(task))
+                if result.get("platform") == "xianyu" and (result.get("cancelled") or task.cancel_requested):
+                    task.result = dict(result, cancelled=True)
+                    raise JobCancelled()
                 if task.cancel_requested:
                     raise JobCancelled()
                 result.update(taobao)
                 return result
             except Exception:
                 if task.cancel_requested:
+                    if xianyu_parse and task.result is None:
+                        task.result = {"platform": "xianyu", "cancelled": True, "items": []}
                     raise JobCancelled() from None
+                if xianyu_parse and task.result is None:
+                    task.result = {"platform": "xianyu", "items": []}
                 raise
 
         job = self.jobs.submit("shopping_parse", run)
@@ -167,5 +221,5 @@ class ShoppingService:
         job = self.jobs.submit(
             "shopping_xianyu_save",
             lambda task: self._run_xianyu(
-                task, webui_shopping.save_xianyu, payload))
+                task, webui_shopping.save_xianyu, payload, with_progress=True))
         return {"job": job.id}
