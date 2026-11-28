@@ -305,7 +305,11 @@ class XianyuShopPage(BasePage):
             lines.append(f"销量：{row['sales']}")
         if row.get("status"):
             lines.append(f"商品状态：{row['status']}")
-        lines.append(f"图片：{row.get('image_count') or 0} 张")
+        image_scope = row.get("image_scope")
+        image_label = {"search": "搜索封面", "detail": "详情图片"}.get(image_scope, "当前预览")
+        lines.append(f"{image_label}：{row.get('image_count') or 0} 张")
+        if image_scope == "search":
+            lines.append("完整图片数量将在入库时获取")
         if row.get("description"):
             lines.extend(("", "商品描述", str(row["description"])))
         if row.get("url"):
@@ -471,7 +475,7 @@ class XianyuShopPage(BasePage):
         clicked = confirm.clickedButton()
         if clicked is not None and confirm.buttonRole(clicked) == QMessageBox.ButtonRole.AcceptRole:
             self._start(lambda: xianyu_shopping.save_items(items, on_log=self._log,
-                                                          is_cancelled=self._cancel.is_set()), saving=True)
+                                                          is_cancelled=self._cancel.is_set), saving=True)
 
     def has_active_tasks(self):
         return self._busy

@@ -10621,7 +10621,7 @@ function renderLivestreamSummary(root) {
           }
           var firstImage = Array.isArray(item.images) ? item.images[0] : '';
           var detailKey = JSON.stringify([item.item_id, item.title, item.price, item.seller,
-            item.location, item.status, item.saved, item.sales, item.description, item.url, item.image_count, firstImage]);
+            item.location, item.status, item.saved, item.sales, item.description, item.url, item.image_count, item.image_scope, firstImage]);
           if (detailKey === renderedDetail) return;
           renderedDetail = detailKey;
           var lines = [
@@ -10632,7 +10632,10 @@ function renderLivestreamSummary(root) {
             '资料状态：' + (item.saved ? '已入库' : '待入库')
           ];
           if (item.sales) lines.push('销量：' + item.sales);
-          lines.push('图片：' + (item.image_count || (Array.isArray(item.images) ? item.images.length : 0)) + ' 张');
+          var imageLabel = item.image_scope === 'search' ? '搜索封面'
+            : (item.image_scope === 'detail' ? '详情图片' : '当前预览');
+          lines.push(imageLabel + '：' + (item.image_count || (Array.isArray(item.images) ? item.images.length : 0)) + ' 张');
+          if (item.image_scope === 'search') lines.push('完整图片数量将在入库时获取');
           lines.push('', '商品描述', item.description || '当前结果尚无详细描述，入库下载后显示详情。');
           var imageHost = h('div', { style: 'min-height:150px;display:flex;align-items:center;justify-content:center;margin-top:12px' });
           if (firstImage) {

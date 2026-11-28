@@ -259,8 +259,11 @@ def parse_detail(payload, expected_id: str) -> dict:
     title = _text(item.get("title") or description.split("\n")[0])
     if not title:
         raise ParseChanged("闲鱼商品缺少标题，请稍后重试")
+    image_infos = item.get("imageInfos")
+    if not isinstance(image_infos, list):
+        raise ParseChanged("闲鱼商品图片结构已变化，请稍后重试")
     images = []
-    for entry in (item.get("imageInfos") or [])[:30]:
+    for entry in image_infos[:30]:
         url = image_url(entry.get("url") if isinstance(entry, dict) else entry)
         if url and url not in images:
             images.append(url)

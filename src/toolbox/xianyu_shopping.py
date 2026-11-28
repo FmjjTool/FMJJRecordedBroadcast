@@ -51,16 +51,21 @@ class _TaskCredential:
             self()
 
 
-def _row(item):
+def _image_urls(item):
     sources = item.get("images")
-    images = list(dict.fromkeys(
+    return list(dict.fromkeys(
         url for source in (sources[:30] if isinstance(sources, list) else [])
         if (url := xianyu.image_url(source))))
+
+
+def _row(item, *, image_scope="detail"):
+    images = _image_urls(item)
     return {key: str(item.get(key) or "") for key in
             ("item_id", "title", "price", "sales", "seller", "location", "url", "status")} | {
                 "description": str(item.get("description") or "")[:30000],
                 "images": images,
                 "image": bool(images),
+                "image_scope": image_scope,
                 "image_count": len(images)}
 
 
@@ -77,7 +82,7 @@ def search(text, limit=30, on_log=None, is_cancelled=None, *, page=1):
                                on_log=on_log, is_cancelled=is_cancelled)
     items = result["items"]
     return result | {"platform": "xianyu", "kind": "search", "keyword": keyword,
-                     "items": [_row(item) for item in items], "total": len(items),
+                     "items": [_row(item, image_scope="search") for item in items], "total": len(items),
                      "summary": f"闲鱼搜索已完成：第 {page} 页 · {len(items)} 件商品"}
 
 
@@ -296,11 +301,17 @@ def _save_items(items, on_log=None, is_cancelled=None, *, details=None, credenti
             with archive_lock(root, value):
                 folder = find_archive(root, value)
                 existing = _existing(folder, value) if folder is not None else None
-                if existing:
+                detail = (details or {}).get(value) if details is not None else None
+                if detail is not None and (not isinstance(detail, dict)
+                        or xianyu.item_id(detail.get("item_id") or "") != value):
+                    raise ValueError("闲鱼返回了其他商品，已停止保存")
+                # 单品解析已取得新详情时，旧完整档案仍可能只有较早的一张图。
+                # 只补存本次详情缺少的图片；仅 ID 批量入库继续沿用完整档案跳过语义。
+                if existing and (detail is None
+                        or set(_image_urls(detail)).issubset(_image_urls(existing))):
                     results.append(_row(existing) | {"saved": True, "skipped": True})
                     skipped += 1
                     continue
-                detail = (details or {}).get(value) if details is not None else None
                 if detail is None:
                     detail = xianyu.fetch_item(value, credential=credential,
                                                on_log=on_log, is_cancelled=is_cancelled)
@@ -314,7 +325,8 @@ def _save_items(items, on_log=None, is_cancelled=None, *, details=None, credenti
                                 if record_path.parent == folder else layout(folder)["main"])
                 image_folder.mkdir(exist_ok=True)
                 local, image_failures = [], 0
-                for url in detail.get("images", [])[:30]:
+                images = _image_urls(detail)
+                for url in images:
                     xianyu.check_cancel(is_cancelled)
                     try:
                         local.append(_download_image(url, image_folder, is_cancelled,
@@ -327,7 +339,7 @@ def _save_items(items, on_log=None, is_cancelled=None, *, details=None, credenti
                 record = {key: detail.get(key, "") for key in (
                     "item_id", "title", "price", "sales", "seller", "location", "status", "url", "description")}
                 record.update({"kind": "xianyu_item", "schema_version": 1, "platform": "xianyu",
-                               "images": detail.get("images", [])[:30], "local_images": local,
+                               "images": images, "local_images": local,
                                "download_complete": image_failures == 0,
                                "saved_at": datetime.now(ZoneInfo("Asia/Shanghai")).isoformat(timespec="seconds")})
                 atomic_write_json(record_path, record)
