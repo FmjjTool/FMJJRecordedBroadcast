@@ -28,7 +28,7 @@ from pathlib import Path
 
 # 与 template.md 保持一致的固定标注
 FIXED_LINE = "【腾讯文档】封茗囧菌数据汇总库"
-FIXED_LINK = "@share-html:https://docs.qq.com/sheet/DRnd3bkhkQUR1aEJr"
+FIXED_LINK = "https://docs.qq.com/sheet/DRnd3bkhkQUR1aEJr"
 
 DIMENSION_TITLES = {
     1: "1 级：待发布内容详情",
