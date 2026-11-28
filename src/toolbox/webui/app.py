@@ -67,7 +67,7 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0) -> WebUIServer
     localwiki = LocalWikiService(jobs)
     livestream_summary = LivestreamSummaryService(jobs)
     local_llm = LocalLLMService(jobs)
-    image_sorter = ImageSorterService()
+    image_sorter = ImageSorterService(jobs)
     rename_batch = RenameBatchService()
     file_time = FileTimeService()
     tickets = TicketsService(jobs)
@@ -533,6 +533,14 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0) -> WebUIServer
     def image_sorter_rename(req):
         return image_sorter.rename(dict(req.json or {}))
     server.post("/api/image-sorter/rename", image_sorter_rename)
+
+    def image_sorter_md5(req):
+        return image_sorter.md5_filter(dict(req.json or {}))
+    server.post("/api/image-sorter/md5-filter", image_sorter_md5)
+
+    def image_sorter_duplicates(req):
+        return image_sorter.duplicates(dict(req.json or {}))
+    server.post("/api/image-sorter/duplicates", image_sorter_duplicates)
 
     server.get("/api/rename-batch", lambda req: rename_batch.overview())
 

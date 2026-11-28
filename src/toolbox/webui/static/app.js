@@ -613,6 +613,7 @@
       var accounts = data.accounts || [];
       var settings = data.settings || {};
       var selected = new Set();
+      var currentItems = [];
       var platformSel = h('select', { class: 'select' });
       platformSel.appendChild(h('option', { value: '' }, '全部平台'));
       (data.by_platform || []).forEach(function (item) {
@@ -2849,6 +2850,7 @@
       });
       var listHost = h('div');
       var failHost = h('div');
+      var analysisHost = h('div');
       var timer = null;
 
       var targetSel = h('select', { class: 'select' });
@@ -2867,6 +2869,8 @@
       var deleteBtn = h('button', {
         class: 'btn danger', type: 'button', disabled: true
       }, '移入删除');
+      var md5Btn = h('button', { class: 'btn', type: 'button', disabled: true }, '排除已分类');
+      var duplicateBtn = h('button', { class: 'btn', type: 'button', disabled: true }, '检测重复');
       var selectedLabel = h('span', { class: 'muted small' }, '已选 0 个');
 
       function syncWrite() {
@@ -2876,7 +2880,66 @@
         copyBtn.disabled = !ready || selected.size === 0;
         deleteBtn.disabled = !ready || selected.size === 0;
         renameBtn.disabled = selected.size !== 1;
+        var analysisReady = currentItems.length > 0;
+        md5Btn.disabled = !analysisReady;
+        duplicateBtn.disabled = !analysisReady;
       }
+
+      function analysisRefs() {
+        return selected.size
+          ? Array.from(selected)
+          : currentItems.map(function (item) { return item.ref; });
+      }
+
+      function itemName(ref) {
+        var item = currentItems.find(function (candidate) { return candidate.ref === ref; });
+        return item ? item.name : ref;
+      }
+
+      function runAnalysis(path, label, button, renderResult) {
+        var refs = analysisRefs();
+        if (!refs.length) {
+          toast('请先扫描媒体文件', 'warning');
+          return;
+        }
+        button.disabled = true;
+        post(path, { refs: refs }).then(function (result) {
+          watchJob(analysisHost, result.job, function (job) {
+            renderResult(job.result || {});
+            toast(label + '已完成', 'success');
+          }, { cancelable: true, preserveCancelledProgress: true,
+            onSettled: function () { syncWrite(); } });
+        }).catch(function (error) {
+          toast(label + '失败：' + error.message, 'error');
+          syncWrite();
+        });
+      }
+
+      md5Btn.addEventListener('click', function () {
+        runAnalysis('/api/image-sorter/md5-filter', 'MD5排除', md5Btn,
+          function (result) {
+            analysisHost.appendChild(h('div', { class: 'muted small', style: 'margin-top:6px' },
+              result.summary || '已完成 MD5 排除'));
+          });
+      });
+      duplicateBtn.addEventListener('click', function () {
+        runAnalysis('/api/image-sorter/duplicates', '重复检测', duplicateBtn,
+          function (result) {
+            var groups = result.groups || [];
+            if (!groups.length) {
+              analysisHost.appendChild(h('div', { class: 'muted small', style: 'margin-top:6px' },
+                result.summary || '未发现重复文件'));
+              return;
+            }
+            var list = h('div', { class: 'artifact-list', style: 'margin-top:6px' });
+            groups.forEach(function (group, index) {
+              list.appendChild(h('div', { class: 'artifact-row' },
+                h('span', { class: 'badge warn' }, '重复组 ' + (index + 1)),
+                h('span', { class: 'artifact-name' }, group.map(itemName).join('、'))));
+            });
+            analysisHost.replaceChildren(h('div', { class: 'muted small' }, result.summary || '重复检测完成'), list);
+          });
+      });
 
       function runWrite(path, body) {
         post(path, body).then(function (result) {
@@ -2969,6 +3032,7 @@
           + '&q=' + encodeURIComponent(state.image_sorter.q)
           + '&limit=500')
           .then(function (result) {
+            currentItems = result.items || [];
             stats.textContent = '共 ' + fmtNumber(result.total_files)
               + ' 个文件（图片 ' + fmtNumber(result.images) + ' / 视频 '
               + fmtNumber(result.videos) + '）· ' + fmtBytes(result.bytes)
@@ -3050,14 +3114,16 @@
       root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
         h('div', { class: 'toolbar' },
           h('span', { class: 'muted small' }, '目标文件夹'), targetSel,
-          moveBtn, copyBtn, renameBtn, deleteBtn,
+          moveBtn, copyBtn, renameBtn, deleteBtn, md5Btn, duplicateBtn,
           h('span', { style: 'flex:1' }), selectedLabel),
         h('div', { class: 'muted small', style: 'margin-top:6px' },
           canWrite
             ? '分类工作目录：' + workDir
-              + '　·　删除 = 移入「删除」文件夹（可找回）；单次最多 200 个文件；MD5 去重仍在桌面端。'
+              + '　·　删除 = 移入「删除」文件夹（可找回）；单次最多 200 个文件；分析默认作用于当前列表。'
             : '复制 / 移动 / 删除需要先在桌面端「媒体筛选」设置分类工作目录；重命名可直接使用。'),
         failHost));
+      root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
+        h('div', { class: 'muted small' }, '分析结果'), analysisHost));
       root.appendChild(stats);
       root.appendChild(listHost);
       load();
