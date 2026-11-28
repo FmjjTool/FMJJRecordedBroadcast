@@ -3101,20 +3101,23 @@ function renderLivestreamSummary(root) {
       apiFormatSelect.addEventListener('change', function () { syncApiFormat(true); });
       var modelInput = h('input', {
         class: 'input grow', type: 'text', value: settings.model || '',
-        list: 'livestream-model-options', autocomplete: 'off',
-        placeholder: '模型名称'
+        autocomplete: 'off', placeholder: '未显示在列表中时，可手动输入模型名称'
       });
-      var modelOptions = h('datalist', { id: 'livestream-model-options' });
+      var modelSelect = h('select', { class: 'select grow',
+        'aria-label': '选择服务商模型' });
+      modelSelect.appendChild(h('option', { value: '', selected: true },
+        '点击“获取模型”读取列表'));
+      var modelIds = new Set();
       var modelStatus = h('div', { class: 'muted small', role: 'status',
         'aria-live': 'polite', style: 'margin-top:6px' },
-        '点击“获取模型”查看可用模型，也可手动输入。');
+        '获取后可展开列表查看并选择；在名称框输入关键词可筛选，也可手动填写。');
       var modelJobHost = h('div');
       var fetchModelsBtn = h('button', { class: 'btn', type: 'button' }, '获取模型');
       var modelField = h('label', null,
         h('span', { class: 'muted small' }, '模型名称'),
         h('div', { class: 'toolbar', style: 'margin-bottom:0' },
-          modelInput, fetchModelsBtn),
-        modelOptions);
+          modelSelect, fetchModelsBtn),
+        modelInput);
       var chunkInput = h('input', {
         class: 'input', type: 'number', value: String(settings.chunk_chars || 6000),
         min: '2000', max: '20000', step: '500'
@@ -3143,25 +3146,50 @@ function renderLivestreamSummary(root) {
       var cloudConfig = h('div', null, cloudFields, modelStatus, modelJobHost);
 
       function clearModelOptions(message) {
-        modelOptions.replaceChildren();
+        modelIds = new Set();
+        modelSelect.replaceChildren(h('option', { value: '', selected: true },
+          '点击“获取模型”读取列表'));
         modelStatus.textContent = message;
       }
       function syncModelOptions(models) {
         var selected = modelInput.value.trim();
         var ids = Array.isArray(models) ? models : [];
         var seen = new Set();
-        modelOptions.replaceChildren();
+        modelSelect.replaceChildren(h('option', { value: '' }, '请选择模型'));
         ids.forEach(function (id) {
           id = String(id || '').trim();
           if (!id || seen.has(id)) return;
           seen.add(id);
-          modelOptions.appendChild(h('option', { value: id }));
+          modelSelect.appendChild(h('option', { value: id }, id));
         });
         if (selected && !seen.has(selected)) {
-          modelOptions.insertBefore(h('option', { value: selected }),
-            modelOptions.firstChild);
+          modelSelect.insertBefore(h('option', { value: selected },
+            selected + '（当前设置）'), modelSelect.firstChild.nextSibling);
         }
+        modelIds = seen;
+        modelSelect.value = selected || '';
       }
+      function filterModelOptions(query) {
+        var needle = String(query || '').trim().toLowerCase();
+        var selected = modelSelect.value;
+        var matches = Array.from(modelIds).filter(function (id) {
+          return !needle || id.toLowerCase().includes(needle);
+        });
+        modelSelect.replaceChildren(h('option', { value: '' },
+          matches.length ? '请选择模型' : '没有匹配模型'));
+        matches.forEach(function (id) {
+          modelSelect.appendChild(h('option', { value: id }, id));
+        });
+        modelSelect.value = matches.indexOf(selected) >= 0 ? selected : '';
+      }
+      modelSelect.addEventListener('change', function () {
+        if (modelSelect.value) modelInput.value = modelSelect.value;
+      });
+      modelInput.addEventListener('input', function () {
+        modelSelect.value = modelIds.has(modelInput.value.trim())
+          ? modelInput.value.trim() : '';
+        filterModelOptions(modelInput.value);
+      });
       baseInput.addEventListener('input', function () {
         clearModelOptions('接口地址已更改，请重新获取模型列表。');
       });
@@ -3185,7 +3213,7 @@ function renderLivestreamSummary(root) {
       function syncMode() {
         cloudConfig.hidden = modeSel.value !== 'ai';
         cloudConfig.classList.toggle('hidden', modeSel.value !== 'ai');
-        [apiFormatSelect, baseInput, modelInput, keyInput].forEach(function (input) {
+        [apiFormatSelect, baseInput, modelSelect, modelInput, keyInput].forEach(function (input) {
           input.disabled = modeSel.value !== 'ai' || running || fetchingModels;
         });
         fetchModelsBtn.disabled = modeSel.value !== 'ai' || running || fetchingModels;

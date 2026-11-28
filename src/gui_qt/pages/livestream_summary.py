@@ -32,7 +32,7 @@ from toolbox import livestream_summary_rule as rule
 from toolbox.config_manager import get_export_subdir
 from toolbox.livestream_summary import config as ls_config
 from toolbox.livestream_summary import pipeline
-from toolbox.livestream_summary.client import is_local_base_url
+from toolbox.livestream_summary.client import CancelledError, is_local_base_url
 from toolbox.livestream_summary.session import client_session, fetch_models
 
 
@@ -41,6 +41,7 @@ class LivestreamSummaryPage(BasePage):
         super().__init__(app)
         self._running = False
         self._fetching_models = False
+        self._models_cancel: threading.Event | None = None
         self._cancel: threading.Event | None = None
         self._local_refreshing = False
         self._source: Path | None = None
@@ -251,11 +252,11 @@ class LivestreamSummaryPage(BasePage):
         self.api_key_edit = QLineEdit()
         self.api_key_edit.setEchoMode(QLineEdit.Password)
         key_row.addWidget(self.api_key_edit, 1)
-        clear_btn = QPushButton("清除")
-        clear_btn.setProperty("variant", "ghost")
-        clear_btn.setToolTip("删除本机保存的 API Key")
-        clear_btn.clicked.connect(self._clear_api_key)
-        key_row.addWidget(clear_btn)
+        self.clear_key_btn = QPushButton("清除")
+        self.clear_key_btn.setProperty("variant", "ghost")
+        self.clear_key_btn.setToolTip("删除本机保存的 API Key")
+        self.clear_key_btn.clicked.connect(self._clear_api_key)
+        key_row.addWidget(self.clear_key_btn)
         key_field.addLayout(key_row)
         fields.addLayout(key_field, 1)
 
@@ -469,7 +470,10 @@ class LivestreamSummaryPage(BasePage):
         self.model_list_status.setText("接口地址或格式已更改，请重新获取模型列表。")
 
     def _fetch_model_list(self):
-        if self._running or self._fetching_models:
+        if self._fetching_models:
+            self._cancel_model_fetch()
+            return
+        if self._running:
             return
         settings = self._collect_settings()
         if settings.mode != "ai":
@@ -480,17 +484,23 @@ class LivestreamSummaryPage(BasePage):
             self.app.toast("请先填写或保存模型接口的 API Key", "warning")
             return
         self._fetching_models = True
-        self.fetch_models_btn.setText("获取中…")
+        cancel_event = threading.Event()
+        self._models_cancel = cancel_event
         self.model_list_status.setText("正在获取模型列表…")
         self._sync_mode(refresh_key=False)
 
         def work():
-            return fetch_models(settings.base_url, settings.api_format, typed_key)
+            return fetch_models(
+                settings.base_url, settings.api_format, typed_key,
+                cancel=cancel_event)
 
         def done(result, err):
             self._fetching_models = False
-            self.fetch_models_btn.setText("获取模型")
+            self._models_cancel = None
             self._sync_mode(refresh_key=False)
+            if cancel_event.is_set() or isinstance(err, CancelledError):
+                self.model_list_status.setText("已取消获取模型列表。")
+                return
             if err:
                 self.model_list_status.setText(f"获取失败：{str(err)[:180]}")
                 return
@@ -512,11 +522,31 @@ class LivestreamSummaryPage(BasePage):
 
         run_bg(work, done, owner=self)
 
+    def _cancel_model_fetch(self):
+        cancel_event = self._models_cancel
+        if cancel_event is None or cancel_event.is_set():
+            return
+        cancel_event.set()
+        self.fetch_models_btn.setText("正在取消…")
+        self.fetch_models_btn.setEnabled(False)
+        self.model_list_status.setText("正在取消模型列表获取…")
+
     def _sync_mode(self, *_args, refresh_key: bool = True):
         mode = self.mode_combo.currentData()
         ai = mode == "ai"
         self.model_box.setVisible(ai)
-        self.model_box.setEnabled(ai and not self._running and not self._fetching_models)
+        self.model_box.setEnabled(ai and not self._running)
+        model_inputs_enabled = ai and not self._running and not self._fetching_models
+        for widget in (
+                self.base_url_edit, self.api_format_combo, self.api_key_edit,
+                self.clear_key_btn, self.model_combo):
+            widget.setEnabled(model_inputs_enabled)
+        canceling_models = bool(
+            self._models_cancel is not None and self._models_cancel.is_set())
+        self.fetch_models_btn.setText(
+            "正在取消…" if canceling_models else
+            "取消获取" if self._fetching_models else "获取模型")
+        self.fetch_models_btn.setEnabled(ai and not self._running and not canceling_models)
         if ai and refresh_key:
             self._refresh_key_status()
         if hasattr(self, "local_card"):
