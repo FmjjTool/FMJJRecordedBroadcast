@@ -27,7 +27,6 @@ from toolbox.config_manager import (
     has_date_subfolders, save_convert_config, set_export_dir, set_ffmpeg_path,
     set_work_dir,
 )
-from toolbox.skills import list_skills, skill_total_size_text
 from toolbox.utils import (find_ffmpeg_exe, find_ffprobe_exe, format_size,
                            invalidate_ffmpeg_cache)
 from toolbox import edition, updater
@@ -262,7 +261,7 @@ class GlobalSettingsPage(BasePage):
         v.addWidget(card)
 
         # ---- WebUI 独立服务 ----
-        card = self._section_card("WebUI 独立服务（浏览器访问）", "globe")
+        card = self._section_card("WebUI 服务与访问", "globe")
         webui_row = QHBoxLayout()
         webui_row.addWidget(QLabel("端口:"))
         self.webui_port = QLineEdit()
@@ -301,10 +300,10 @@ class GlobalSettingsPage(BasePage):
         self.webui_status.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         self.webui_status.setWordWrap(True)
         card.content_layout.addWidget(self.webui_status)
-        v.addWidget(card)
 
-        # ---- WebUI 公网访问（隧道） ----
-        card = self._section_card("WebUI 公网访问（隧道）", "globe")
+        tunnel_title = QLabel("公网隧道")
+        tunnel_title.setProperty("role", "sectionTitle")
+        card.content_layout.addWidget(tunnel_title)
         tunnel_row = QHBoxLayout()
         self.tunnel_mode = QComboBox()
         self.tunnel_mode.addItem("关闭", "none")
@@ -450,12 +449,8 @@ class GlobalSettingsPage(BasePage):
         # ---- AI Skill 下载（内置 Skill 导出到本地，供 AI 助手使用） ----
         card = self._section_card("AI Skill（导出到本地）", "robot")
         skill_row = QHBoxLayout()
-        self._skill_list = list_skills()
-        skill_count = len(self._skill_list)
-        names = "、".join(m["display_name"] for m in self._skill_list) or "无"
         skill_info = QLabel(
-            f"内置 {skill_count} 个 Skill（{skill_total_size_text()}）：{names}\n"
-            "导出后可将 Skill 文件夹放入 AI 助手的 Skill 目录使用（如直播转录总结）")
+            "导出项目 Skill，供 AI 助手读取项目规则与操作说明。")
         skill_info.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         skill_info.setWordWrap(True)
         skill_row.addWidget(skill_info, 1)
