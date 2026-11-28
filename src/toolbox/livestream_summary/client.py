@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import threading
 import time
 from typing import Callable
@@ -20,6 +21,11 @@ from .config import (
 
 CHAT_TIMEOUT = 600
 CONNECT_TIMEOUT = 15
+MODEL_CONNECT_TIMEOUT = 5
+MODEL_READ_TIMEOUT = 10
+MAX_MODEL_RESPONSE_BYTES = 1024 * 1024
+MAX_MODEL_PAGES = 5
+MAX_MODELS = 500
 
 # 本机模型服务（Ollama / LM Studio / llama.cpp）通常不校验 Key
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
@@ -79,6 +85,131 @@ def _endpoint(base_url: str, api_format: str | None = None) -> tuple[str, str]:
     suffix = ("/responses" if selected == API_FORMAT_RESPONSES
               else "/chat/completions")
     return base + suffix, selected
+
+
+def _models_endpoint(base_url: str, api_format: str | None = None) -> tuple[str, str]:
+    endpoint, api_mode = _endpoint(base_url, api_format)
+    operation = {
+        API_FORMAT_CHAT_COMPLETIONS: "/chat/completions",
+        API_FORMAT_RESPONSES: "/responses",
+        API_FORMAT_ANTHROPIC_MESSAGES: "/messages",
+    }[api_mode]
+    root = endpoint[:-len(operation)].rstrip("/")
+    parsed = urlparse(root)
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise ChatError("接口地址不能包含用户名、密码、查询参数或片段")
+    if api_mode == API_FORMAT_ANTHROPIC_MESSAGES:
+        suffix = "/models" if parsed.path.lower().endswith("/v1") else "/v1/models"
+    else:
+        suffix = "/models"
+    return root + suffix, api_mode
+
+
+def _read_model_page(response, cancel=None) -> dict:
+    if response.status_code in (401, 403):
+        raise ChatError(
+            f"模型列表请求未获授权（HTTP {response.status_code}），"
+            "请检查接口地址、API Key 与接口格式")
+    if response.status_code == 429:
+        raise ChatError("模型列表请求过于频繁（HTTP 429），请稍后再试")
+    if 300 <= response.status_code < 400:
+        raise ChatError("模型列表接口发生重定向，请检查接口地址")
+    if response.status_code >= 400:
+        raise ChatError(
+            f"模型列表请求失败（HTTP {response.status_code}），"
+            "请确认服务商支持模型列表接口")
+    content_type = str(response.headers.get("Content-Type") or "").lower()
+    if content_type and "json" not in content_type:
+        raise ChatError("模型列表接口返回的不是 JSON")
+    try:
+        declared_size = int(response.headers.get("Content-Length") or 0)
+    except (TypeError, ValueError):
+        declared_size = 0
+    if declared_size > MAX_MODEL_RESPONSE_BYTES:
+        raise ChatError("模型列表响应超过 1 MB 限制")
+    chunks = []
+    size = 0
+    try:
+        for chunk in response.iter_content(chunk_size=64 * 1024):
+            _check_cancel(cancel)
+            if not chunk:
+                continue
+            size += len(chunk)
+            if size > MAX_MODEL_RESPONSE_BYTES:
+                raise ChatError("模型列表响应超过 1 MB 限制")
+            chunks.append(chunk)
+        payload = json.loads(b"".join(chunks).decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ChatError("模型列表接口返回的 JSON 无法解析") from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get("data"), list):
+        raise ChatError("模型列表响应格式无法解析（缺少 data 列表）")
+    return payload
+
+
+def list_models(base_url: str, api_key: str,
+                api_format: str | None = None, cancel=None) -> dict:
+    """Fetch a bounded list of model IDs without persisting or logging credentials."""
+    url, api_mode = _models_endpoint(base_url, api_format)
+    api_key = str(api_key or "").strip()
+    headers = {"Accept": "application/json"}
+    if api_mode == API_FORMAT_ANTHROPIC_MESSAGES:
+        if api_key:
+            headers["x-api-key"] = api_key
+        else:
+            headers["Authorization"] = "Bearer local"
+        headers["anthropic-version"] = "2026-10-21"
+        params = {"limit": 100}
+    else:
+        headers["Authorization"] = f"Bearer {api_key or 'local'}"
+        params = {}
+    models = []
+    seen = set()
+    cursor = ""
+    truncated = False
+    for page_number in range(MAX_MODEL_PAGES):
+        _check_cancel(cancel)
+        page_params = dict(params)
+        if cursor:
+            page_params["after_id" if api_mode == API_FORMAT_ANTHROPIC_MESSAGES
+                        else "after"] = cursor
+        response = None
+        try:
+            response = requests.get(
+                url, headers=headers, params=page_params or None,
+                timeout=(MODEL_CONNECT_TIMEOUT, MODEL_READ_TIMEOUT),
+                allow_redirects=False, stream=True)
+            payload = _read_model_page(response, cancel=cancel)
+        except requests.RequestException as exc:
+            # requests exceptions can include a complete URL; never expose it.
+            raise ChatError("获取模型列表时网络请求失败") from exc
+        finally:
+            if response is not None:
+                response.close()
+        page = payload["data"]
+        for item_index, item in enumerate(page):
+            if not isinstance(item, dict):
+                continue
+            model_id = str(item.get("id") or "").strip()
+            if model_id and model_id not in seen:
+                seen.add(model_id)
+                models.append(model_id)
+                if len(models) >= MAX_MODELS:
+                    truncated = (bool(payload.get("has_more"))
+                                 or item_index < len(page) - 1)
+                    break
+        if truncated or not payload.get("has_more"):
+            break
+        next_cursor = str(
+            payload.get("last_id") or
+            (page[-1].get("id") if page and isinstance(page[-1], dict) else "") or
+            "").strip()
+        if not next_cursor or next_cursor == cursor:
+            truncated = True
+            break
+        cursor = next_cursor
+        if page_number == MAX_MODEL_PAGES - 1:
+            truncated = True
+    return {"models": models, "truncated": truncated}
 
 
 def _check_cancel(cancel: threading.Event | None) -> None:
@@ -210,10 +341,11 @@ class ChatClient:
             }
         headers = {"Content-Type": "application/json"}
         if api_mode == API_FORMAT_ANTHROPIC_MESSAGES:
-            headers.update({
-                "Authorization": f"Bearer {self.api_key or 'local'}",
-                "anthropic-version": "2026-10-21",
-            })
+            if self.api_key:
+                headers["x-api-key"] = self.api_key
+            else:
+                headers["Authorization"] = "Bearer local"
+            headers["anthropic-version"] = "2026-10-21"
         else:
             headers["Authorization"] = f"Bearer {self.api_key or 'local'}"
         last_error = ""

@@ -33,13 +33,14 @@ from toolbox.config_manager import get_export_subdir
 from toolbox.livestream_summary import config as ls_config
 from toolbox.livestream_summary import pipeline
 from toolbox.livestream_summary.client import is_local_base_url
-from toolbox.livestream_summary.session import client_session
+from toolbox.livestream_summary.session import client_session, fetch_models
 
 
 class LivestreamSummaryPage(BasePage):
     def __init__(self, app):
         super().__init__(app)
         self._running = False
+        self._fetching_models = False
         self._cancel: threading.Event | None = None
         self._local_refreshing = False
         self._source: Path | None = None
@@ -223,6 +224,7 @@ class LivestreamSummaryPage(BasePage):
         base_url_field.addWidget(QLabel("接口地址"))
         self.base_url_edit = QLineEdit()
         self.base_url_edit.setPlaceholderText(ls_config.DEFAULT_BASE_URL)
+        self.base_url_edit.textEdited.connect(self._clear_model_choices)
         base_url_field.addWidget(self.base_url_edit)
         fields.addLayout(base_url_field, 2)
 
@@ -260,9 +262,30 @@ class LivestreamSummaryPage(BasePage):
         model_field = QVBoxLayout()
         model_field.setSpacing(4)
         model_field.addWidget(QLabel("模型名称"))
-        self.model_edit = QLineEdit()
+        self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        self.model_combo.setInsertPolicy(QComboBox.NoInsert)
+        self.model_combo.setMaxVisibleItems(15)
+        self.model_combo.setMinimumContentsLength(12)
+        self.model_combo.setToolTip("获取后可下拉选择；也可输入关键词筛选或手动填写")
+        completer = self.model_combo.completer()
+        completer.setFilterMode(Qt.MatchContains)
+        completer.setCaseSensitivity(Qt.CaseInsensitive)
+        self.model_edit = self.model_combo.lineEdit()
         self.model_edit.setPlaceholderText("服务商或已运行的本地服务提供的模型名称")
-        model_field.addWidget(self.model_edit)
+        model_row = QHBoxLayout()
+        model_row.setSpacing(6)
+        model_row.addWidget(self.model_combo, 1)
+        self.fetch_models_btn = QPushButton("获取模型")
+        self.fetch_models_btn.setProperty("variant", "secondary")
+        self.fetch_models_btn.setToolTip("读取当前接口提供的模型列表")
+        self.fetch_models_btn.clicked.connect(self._fetch_model_list)
+        model_row.addWidget(self.fetch_models_btn)
+        model_field.addLayout(model_row)
+        self.model_list_status = QLabel("点击“获取模型”查看可用模型，也可手动输入。")
+        self.model_list_status.setProperty("role", "caption")
+        self.model_list_status.setWordWrap(True)
+        model_field.addWidget(self.model_list_status)
         fields.addLayout(model_field, 1)
         box.addLayout(fields)
 
@@ -432,21 +455,80 @@ class LivestreamSummaryPage(BasePage):
         self.api_format_combo.setToolTip(
             ls_config.API_FORMATS.get(api_format, "模型接口格式"))
         self._api_format = api_format
+        if update_default:
+            self._clear_model_choices()
 
-    def _sync_mode(self):
+    def _clear_model_choices(self, *_args):
+        if not hasattr(self, "model_combo"):
+            return
+        current = self.model_edit.text()
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        self.model_edit.setText(current)
+        self.model_combo.blockSignals(False)
+        self.model_list_status.setText("接口地址或格式已更改，请重新获取模型列表。")
+
+    def _fetch_model_list(self):
+        if self._running or self._fetching_models:
+            return
+        settings = self._collect_settings()
+        if settings.mode != "ai":
+            return
+        typed_key = self.api_key_edit.text().strip()
+        if (not typed_key and not ls_config.has_api_key()
+                and not is_local_base_url(settings.base_url)):
+            self.app.toast("请先填写或保存模型接口的 API Key", "warning")
+            return
+        self._fetching_models = True
+        self.fetch_models_btn.setText("获取中…")
+        self.model_list_status.setText("正在获取模型列表…")
+        self._sync_mode(refresh_key=False)
+
+        def work():
+            return fetch_models(settings.base_url, settings.api_format, typed_key)
+
+        def done(result, err):
+            self._fetching_models = False
+            self.fetch_models_btn.setText("获取模型")
+            self._sync_mode(refresh_key=False)
+            if err:
+                self.model_list_status.setText(f"获取失败：{str(err)[:180]}")
+                return
+            current = self.model_edit.text()
+            models = list(result.get("models") or [])
+            self.model_combo.blockSignals(True)
+            self.model_combo.clear()
+            for model in models:
+                self.model_combo.addItem(model, model)
+            self.model_edit.setText(current)
+            self.model_combo.blockSignals(False)
+            if not models:
+                self.model_list_status.setText(
+                    "接口未返回模型 ID；仍可手动输入模型名称。")
+            else:
+                suffix = "（当前列表可能不完整）" if result.get("truncated") else ""
+                self.model_list_status.setText(
+                    f"已获取 {len(models)} 个模型，可下拉选择或输入关键词筛选。{suffix}")
+
+        run_bg(work, done, owner=self)
+
+    def _sync_mode(self, *_args, refresh_key: bool = True):
         mode = self.mode_combo.currentData()
         ai = mode == "ai"
         self.model_box.setVisible(ai)
-        self.model_box.setEnabled(ai and not self._running)
-        if ai:
+        self.model_box.setEnabled(ai and not self._running and not self._fetching_models)
+        if ai and refresh_key:
             self._refresh_key_status()
         if hasattr(self, "local_card"):
             self.local_card.setVisible(mode == "local")
             self.local_options.setEnabled(mode == "local" and not self._running)
-        self.mode_combo.setEnabled(not self._running)
+        self.mode_combo.setEnabled(not self._running and not self._fetching_models)
         self.chunk_spin.setEnabled(mode != "rule" and not self._running)
-        self.save_btn.setEnabled(not self._running)
-        self.test_btn.setEnabled(mode != "rule" and not self._running)
+        self.save_btn.setEnabled(not self._running and not self._fetching_models)
+        self.test_btn.setEnabled(
+            mode != "rule" and not self._running and not self._fetching_models)
+        self.start_btn.setEnabled(
+            self._source is not None and not self._running and not self._fetching_models)
         if hasattr(self, "local_detect_btn"):
             self.local_detect_btn.setEnabled(not self._running and not self._local_refreshing)
 
@@ -601,6 +683,8 @@ class LivestreamSummaryPage(BasePage):
         return True
 
     def _start(self):
+        if self._fetching_models:
+            return
         if self._running:
             self.app.toast("总结正在进行中", "info")
             return

@@ -2978,9 +2978,10 @@ function renderLivestreamSummary(root) {
       var jobHost = h('div');
       var resultHost = h('div');
       var running = false;
+      var fetchingModels = false;
 
       startBtn.addEventListener('click', function () {
-        if (running) return;
+        if (running || fetchingModels) return;
         if (!fileSelect.value) {
           toast('请先选择转录文件', 'warning');
           return;
@@ -3099,9 +3100,21 @@ function renderLivestreamSummary(root) {
       syncApiFormat(false);
       apiFormatSelect.addEventListener('change', function () { syncApiFormat(true); });
       var modelInput = h('input', {
-        class: 'input', type: 'text', value: settings.model || '',
+        class: 'input grow', type: 'text', value: settings.model || '',
+        list: 'livestream-model-options', autocomplete: 'off',
         placeholder: '模型名称'
       });
+      var modelOptions = h('datalist', { id: 'livestream-model-options' });
+      var modelStatus = h('div', { class: 'muted small', role: 'status',
+        'aria-live': 'polite', style: 'margin-top:6px' },
+        '点击“获取模型”查看可用模型，也可手动输入。');
+      var modelJobHost = h('div');
+      var fetchModelsBtn = h('button', { class: 'btn', type: 'button' }, '获取模型');
+      var modelField = h('label', null,
+        h('span', { class: 'muted small' }, '模型名称'),
+        h('div', { class: 'toolbar', style: 'margin-bottom:0' },
+          modelInput, fetchModelsBtn),
+        modelOptions);
       var chunkInput = h('input', {
         class: 'input', type: 'number', value: String(settings.chunk_chars || 6000),
         min: '2000', max: '20000', step: '500'
@@ -3125,8 +3138,36 @@ function renderLivestreamSummary(root) {
       var cloudFields = h('div', { class: 'form-grid' },
         h('label', null, h('span', { class: 'muted small' }, '接口格式'), apiFormatSelect),
         h('label', null, h('span', { class: 'muted small' }, '接口地址'), baseInput),
-        h('label', null, h('span', { class: 'muted small' }, '模型名称'), modelInput),
+        modelField,
         h('label', null, h('span', { class: 'muted small' }, 'API Key'), keyInput));
+      var cloudConfig = h('div', null, cloudFields, modelStatus, modelJobHost);
+
+      function clearModelOptions(message) {
+        modelOptions.replaceChildren();
+        modelStatus.textContent = message;
+      }
+      function syncModelOptions(models) {
+        var selected = modelInput.value.trim();
+        var ids = Array.isArray(models) ? models : [];
+        var seen = new Set();
+        modelOptions.replaceChildren();
+        ids.forEach(function (id) {
+          id = String(id || '').trim();
+          if (!id || seen.has(id)) return;
+          seen.add(id);
+          modelOptions.appendChild(h('option', { value: id }));
+        });
+        if (selected && !seen.has(selected)) {
+          modelOptions.insertBefore(h('option', { value: selected }),
+            modelOptions.firstChild);
+        }
+      }
+      baseInput.addEventListener('input', function () {
+        clearModelOptions('接口地址已更改，请重新获取模型列表。');
+      });
+      apiFormatSelect.addEventListener('change', function () {
+        clearModelOptions('接口格式已更改，请重新获取模型列表。');
+      });
 
       function persistSettings() {
         return post('/api/tools/livestream-summary/settings', {
@@ -3142,18 +3183,61 @@ function renderLivestreamSummary(root) {
         });
       }
       function syncMode() {
-        cloudFields.hidden = modeSel.value !== 'ai';
-        cloudFields.classList.toggle('hidden', modeSel.value !== 'ai');
+        cloudConfig.hidden = modeSel.value !== 'ai';
+        cloudConfig.classList.toggle('hidden', modeSel.value !== 'ai');
         [apiFormatSelect, baseInput, modelInput, keyInput].forEach(function (input) {
-          input.disabled = modeSel.value !== 'ai' || running;
+          input.disabled = modeSel.value !== 'ai' || running || fetchingModels;
         });
+        fetchModelsBtn.disabled = modeSel.value !== 'ai' || running || fetchingModels;
         localBox.hidden = modeSel.value !== 'local';
         localBox.classList.toggle('hidden', modeSel.value !== 'local');
         localForm.setDisabled(modeSel.value !== 'local' || running);
         chunkInput.disabled = modeSel.value === 'rule' || running;
-        testBtn.disabled = modeSel.value === 'rule' || running;
+        testBtn.disabled = modeSel.value === 'rule' || running || fetchingModels;
+        saveBtn.disabled = running || fetchingModels;
+        modeSel.disabled = running || fetchingModels;
+        startBtn.disabled = running || fetchingModels;
       }
       modeSel.addEventListener('change', syncMode);
+
+      fetchModelsBtn.addEventListener('click', function () {
+        if (running || fetchingModels) return;
+        fetchingModels = true;
+        fetchModelsBtn.textContent = '获取中…';
+        modelStatus.textContent = '正在获取模型列表…';
+        syncMode();
+        post('/api/tools/livestream-summary/models', {
+          base_url: baseInput.value,
+          api_format: apiFormatSelect.value,
+          api_key: keyInput.value
+        }).then(function (result) {
+          watchJob(modelJobHost, result.job, function (job) {
+            var outcome = job.result || {};
+            var models = outcome.models || [];
+            syncModelOptions(models);
+            modelStatus.textContent = models.length
+              ? '已获取 ' + models.length + ' 个模型，可在输入框中筛选并选择。'
+                + (outcome.truncated ? ' 当前列表可能不完整。' : '')
+              : '接口未返回模型 ID；仍可手动输入模型名称。';
+          }, { cancelable: true, indeterminate: true,
+            onSettled: function (job) {
+              fetchingModels = false;
+              fetchModelsBtn.textContent = '获取模型';
+              if (job.status === 'error') {
+                modelStatus.textContent = '获取失败：' + (job.error || '请检查接口设置。');
+              } else if (job.status === 'cancelled') {
+                modelStatus.textContent = '已取消获取模型列表。';
+              }
+              syncMode();
+            }
+          });
+        }).catch(function () {
+          fetchingModels = false;
+          fetchModelsBtn.textContent = '获取模型';
+          modelStatus.textContent = '获取模型列表失败，请检查接口地址与设置。';
+          syncMode();
+        });
+      });
 
       saveBtn.addEventListener('click', function () {
         saveBtn.disabled = true;
@@ -3165,7 +3249,7 @@ function renderLivestreamSummary(root) {
       });
 
       testBtn.addEventListener('click', function () {
-        if (running) return;
+        if (running || fetchingModels) return;
         running = true;
         startBtn.disabled = true;
         modeSel.disabled = true;
@@ -3226,7 +3310,7 @@ function renderLivestreamSummary(root) {
       grid.appendChild(h('div', { class: 'card' },
         h('div', { class: 'row-title', style: 'margin-bottom:8px' },
           '模型设置'),
-        cloudFields,
+        cloudConfig,
         h('div', { class: 'form-grid', style: 'margin-top:8px' },
           h('label', null, h('span', { class: 'muted small' }, '每块字数'),
             chunkInput)),

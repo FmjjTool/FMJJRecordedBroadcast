@@ -15,7 +15,9 @@ from toolbox.config_manager import get_export_subdir, load_convert_config
 from toolbox.livestream_summary import config as ls_config
 from toolbox.livestream_summary import pipeline
 from toolbox.livestream_summary.local_options import FIELD_SPECS, defaults, normalize_options
-from toolbox.livestream_summary.session import client_session
+from toolbox.livestream_summary.session import (
+    client_session, fetch_models as fetch_available_models,
+)
 
 _MAX_TEXT = 512 * 1024
 
@@ -193,6 +195,22 @@ def test_connection(on_log=None, is_cancelled=None, on_progress=None) -> dict:
     return {"message": str(message or "连接正常"),
             "summary": "本地模型连接正常" if settings.mode == "local"
             else f"连接正常 · {settings.model}"}
+
+
+def fetch_models(payload: dict, is_cancelled=None) -> dict:
+    """Return model IDs for the explicitly selected interface; never save the key."""
+    current = ls_config.load_settings()
+    base_url = str(payload.get("base_url", current.base_url) or "").strip()
+    api_format = str(payload.get("api_format", current.api_format) or "").strip()
+    api_key = str(payload.get("api_key") or "").strip()
+    if len(base_url) > 2048:
+        raise ValueError("接口地址过长")
+    if len(api_key) > 8192:
+        raise ValueError("API Key 长度无效")
+    result = fetch_available_models(
+        base_url, api_format, api_key,
+        cancel=_CancelFlag(is_cancelled or (lambda: False)))
+    return result
 
 
 def _transcript_path(rel: str) -> Path:
