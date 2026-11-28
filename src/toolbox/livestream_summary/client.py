@@ -318,6 +318,11 @@ def _responses_content(payload: dict) -> str:
     """Extract assistant text from the raw Responses REST representation."""
     if not isinstance(payload, dict):
         raise ChatError("模型返回格式无法解析（缺少 output）")
+    # Some compatible gateways wrap the response object in an event envelope.
+    # Accept both the standard non-stream shape and that equivalent wrapper.
+    wrapped = payload.get("response")
+    if isinstance(wrapped, dict):
+        payload = wrapped
     convenience_text = payload.get("output_text")
     if isinstance(convenience_text, str) and convenience_text.strip():
         return _clean_text(convenience_text)
@@ -343,7 +348,14 @@ def _responses_content(payload: dict) -> str:
                     text_parts.append(str(part.get("text") or ""))
                 elif part_type == "refusal":
                     text_parts.append(str(part.get("refusal") or ""))
-    return _clean_text("".join(text_parts))
+    if text_parts:
+        return _clean_text("".join(text_parts))
+    incomplete = payload.get("incomplete_details")
+    reason = (incomplete.get("reason") if isinstance(incomplete, dict)
+              else None)
+    if payload.get("status") == "incomplete" and reason == "max_output_tokens":
+        raise ChatError("模型输出未完成：已达到输出上限，请减少单块字数后重试")
+    return _clean_text("")
 
 
 def _anthropic_content(payload: dict) -> str:
@@ -389,6 +401,11 @@ class ChatClient:
                 "input": user,
                 "temperature": temperature,
                 "max_output_tokens": max_tokens,
+                # DeepSeek Responses enables thinking by default. Its
+                # reasoning tokens share this same budget with visible text;
+                # disabling it prevents long summaries from ending with an
+                # otherwise empty output.
+                "reasoning": {"effort": "none"},
             }
         elif api_mode == API_FORMAT_ANTHROPIC_MESSAGES:
             body = {
