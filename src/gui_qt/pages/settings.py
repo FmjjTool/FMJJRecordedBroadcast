@@ -153,8 +153,11 @@ class GlobalSettingsPage(BasePage):
 
         self._section_cards = []  # [(card, icon_name)] 供主题切换时重绘图标
 
-        # ---- 默认工作目录 ----
-        card = self._section_card("默认工作文件夹（用于录播工具箱）", "folder")
+        # ---- 目录设置 ----
+        card = self._section_card("目录设置", "folder")
+        workdir_title = QLabel("默认工作文件夹（用于录播工具箱）")
+        workdir_title.setProperty("role", "sectionTitle")
+        card.content_layout.addWidget(workdir_title)
         wd_row = QHBoxLayout()
         self.workdir_entry = QLineEdit()
         self.workdir_entry.setPlaceholderText("工作目录路径")
@@ -168,10 +171,10 @@ class GlobalSettingsPage(BasePage):
         self.workdir_status = QLabel("")
         self.workdir_status.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         card.content_layout.addWidget(self.workdir_status)
-        v.addWidget(card)
 
-        # ---- 统一导出目录 ----
-        card = self._section_card("统一导出目录（音乐/已获取/信息获取数据导出）", "upload")
+        exportdir_title = QLabel("统一导出目录（音乐/已获取/信息获取数据导出）")
+        exportdir_title.setProperty("role", "sectionTitle")
+        card.content_layout.addWidget(exportdir_title)
         ex_row = QHBoxLayout()
         self.exportdir_entry = QLineEdit()
         self.exportdir_entry.setPlaceholderText("导出目录路径（默认 download/）")
@@ -344,6 +347,7 @@ class GlobalSettingsPage(BasePage):
         self.info_label.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         self.info_label.setWordWrap(True)
         card.content_layout.addWidget(self.info_label)
+        info_cache_card = card
         info_row = QHBoxLayout()
         info_row.addWidget(self._btn("刷新信息", self._refresh_info))
         info_row.addWidget(self._btn("清理 Python 缓存 (__pycache__)", self._clean_pycache))
@@ -551,7 +555,12 @@ class GlobalSettingsPage(BasePage):
         about.setWordWrap(True)
         about.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         card.content_layout.addWidget(about)
+        about_card = card
         v.addWidget(card)
+
+        # 将备份与恢复后的信息 / 缓存维护卡移到关于之前，形成连续的维护区域。
+        v.removeWidget(info_cache_card)
+        v.insertWidget(v.indexOf(about_card), info_cache_card)
 
         v.addStretch(1)
 
