@@ -3099,6 +3099,42 @@ function renderLivestreamSummary(root) {
       var resultHost = h('div');
       var running = false;
       var fetchingModels = false;
+      var summaryStartedAt = null;
+      var summaryTimer = null;
+      var summaryStatus = '空闲';
+
+      function renderSummaryStatus() {
+        if (summaryStartedAt === null) {
+          statusText.textContent = summaryStatus;
+          return;
+        }
+        var seconds = Math.max(0, Math.floor((Date.now() - summaryStartedAt) / 1000));
+        var minutes = Math.floor(seconds / 60);
+        var elapsed = String(minutes % 60).padStart(2, '0') + ':'
+          + String(seconds % 60).padStart(2, '0');
+        if (minutes >= 60) elapsed = String(Math.floor(minutes / 60)).padStart(2, '0') + ':' + elapsed;
+        statusText.textContent = summaryStatus + ' · 已用 ' + elapsed;
+      }
+      function stopSummaryClock(message) {
+        if (summaryTimer !== null) clearInterval(summaryTimer);
+        summaryTimer = null;
+        if (message) summaryStatus = message;
+        renderSummaryStatus();
+      }
+      function startSummaryClock(message) {
+        stopSummaryClock();
+        summaryStartedAt = Date.now();
+        summaryStatus = message;
+        renderSummaryStatus();
+        summaryTimer = setInterval(function () {
+          if (!statusText.isConnected) {
+            clearInterval(summaryTimer);
+            summaryTimer = null;
+            return;
+          }
+          renderSummaryStatus();
+        }, 1000);
+      }
 
       startBtn.addEventListener('click', function () {
         if (running || fetchingModels) return;
@@ -3109,8 +3145,8 @@ function renderLivestreamSummary(root) {
         running = true;
         startBtn.disabled = true;
         startBtn.textContent = '总结中…';
-        statusText.textContent = modeSel.value === 'rule'
-          ? '本地规则总结中…' : '调用模型总结中…';
+        startSummaryClock(modeSel.value === 'rule'
+          ? '本地规则总结中…' : '全文总结中…');
         resultHost.replaceChildren();
         modeSel.disabled = true;
         saveBtn.disabled = true;
@@ -3123,14 +3159,14 @@ function renderLivestreamSummary(root) {
         }).then(function (result) {
           watchJob(jobHost, result.job, function (job) {
             var outcome = job.result || {};
-            statusText.textContent = outcome.summary || '已完成';
+            stopSummaryClock(outcome.summary || '已完成');
             toast(outcome.summary || '总结完成',
               outcome.problems && outcome.problems.length ? 'warning' : 'success');
             var stats = outcome.stats || {};
             var info = h('div', { class: 'muted small', style: 'margin:8px 0' });
             info.textContent = [
               outcome.name,
-              stats.chunks ? stats.chunks + ' 块' : '',
+              stats.input_mode === 'full_text' ? '全文总结' : '',
               stats.requests ? stats.requests + ' 次请求' : '',
               stats.chars ? stats.chars + ' 字' : '',
               stats.date ? '日期 ' + stats.date : ''
@@ -3150,6 +3186,10 @@ function renderLivestreamSummary(root) {
                   : null));
           }, {
             cancelable: true,
+            indeterminate: true,
+            preserveCancelledProgress: true,
+            preserveErrorProgress: true,
+            clearPollErrorOnSuccess: true,
             onSettled: function (job) {
               running = false;
               startBtn.disabled = false;
@@ -3158,18 +3198,21 @@ function renderLivestreamSummary(root) {
               saveBtn.disabled = false;
               syncMode();
               if (job.status === 'error') {
-                statusText.textContent = '失败';
+                stopSummaryClock('失败');
                 toast('总结失败：' + (job.error || '未知错误'), 'error');
               } else if (job.status === 'cancelled') {
-                statusText.textContent = '已取消';
+                stopSummaryClock('已取消');
               }
+            },
+            onPollError: function (_error, retry) {
+              setTimeout(retry, 1400);
             }
           });
         }).catch(function (error) {
           running = false;
           startBtn.disabled = false;
           startBtn.textContent = '开始总结';
-          statusText.textContent = '失败';
+          stopSummaryClock('失败');
           modeSel.disabled = false;
           saveBtn.disabled = false;
           syncMode();
@@ -3186,6 +3229,8 @@ function renderLivestreamSummary(root) {
           '工作目录：' + (data.work_dir || '未设置')
           + ' · 输出：' + (data.output_dir || '-')
           + ' · 结果会自动保存到输出目录。'),
+        h('div', { class: 'muted small', style: 'margin-top:6px' },
+          '模型总结提交完整转录，运行中显示当前阶段与已用时间。'),
         jobHost, resultHost));
 
       var baseInput = h('input', {
@@ -3238,10 +3283,6 @@ function renderLivestreamSummary(root) {
         h('div', { class: 'toolbar', style: 'margin-bottom:0' },
           modelSelect, fetchModelsBtn),
         modelInput);
-      var chunkInput = h('input', {
-        class: 'input', type: 'number', value: String(settings.chunk_chars || 6000),
-        min: '2000', max: '20000', step: '500'
-      });
       var keyInput = h('input', {
         class: 'input', type: 'password',
         placeholder: settings.has_key ? '已保存（留空不修改）' : 'API Key'
@@ -3321,7 +3362,6 @@ function renderLivestreamSummary(root) {
         return post('/api/tools/livestream-summary/settings', {
           base_url: baseInput.value, api_format: apiFormatSelect.value,
           model: modelInput.value,
-          chunk_chars: Number(chunkInput.value) || 6000,
           mode: modeSel.value, api_key: modeSel.value === 'ai' ? keyInput.value : '',
           local: localForm.read()
         }).then(function (result) {
@@ -3340,7 +3380,6 @@ function renderLivestreamSummary(root) {
         localBox.hidden = modeSel.value !== 'local';
         localBox.classList.toggle('hidden', modeSel.value !== 'local');
         localForm.setDisabled(modeSel.value !== 'local' || running);
-        chunkInput.disabled = modeSel.value === 'rule' || running;
         testBtn.disabled = modeSel.value === 'rule' || running || fetchingModels;
         saveBtn.disabled = running || fetchingModels;
         modeSel.disabled = running || fetchingModels;
@@ -3459,9 +3498,6 @@ function renderLivestreamSummary(root) {
         h('div', { class: 'row-title', style: 'margin-bottom:8px' },
           '模型设置'),
         cloudConfig,
-        h('div', { class: 'form-grid', style: 'margin-top:8px' },
-          h('label', null, h('span', { class: 'muted small' }, '每块字数'),
-            chunkInput)),
         localBox,
         h('div', { class: 'toolbar', style: 'margin-top:8px' },
           saveBtn, testBtn),

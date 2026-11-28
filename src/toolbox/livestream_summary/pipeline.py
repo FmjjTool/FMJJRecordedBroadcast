@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """直播总结 · 大模型流水线。
 
-分块提取信息点 → 合并去重 → 按 Skill 索引读取相关资料 → 终稿与格式校验。
+完整转录提取信息点 → 按 Skill 索引读取相关资料 → 依据全文生成终稿与格式校验。
 所有对模型的调用都经 `ChatClient`，可用 `threading.Event` 取消。
 """
 
@@ -18,13 +18,10 @@ from toolbox.livestream_summary.client import CancelledError, ChatClient
 from toolbox.livestream_summary.knowledge import load_catalog
 from toolbox.livestream_summary.rules import RULE_DIR, load_rules
 
-ProgressCb = Callable[[str, int, str], None]
+ProgressCb = Callable[[str, int | None, str], None]
 CancelCb = threading.Event
 
-_SENTENCE = re.compile(r"(?<=[。！？!?；;])")
-
-
-def _noop(_stage: str, _percent: int, _message: str) -> None:
+def _noop(_stage: str, _percent: int | None, _message: str) -> None:
     pass
 
 
@@ -41,69 +38,26 @@ class PipelineResult:
     mode: str = "ai"
 
 
-def split_chunks(text: str, chunk_chars: int = 6000) -> list[str]:
-    """按行切块，不跨块断行；单行超长时按句末标点再切。"""
-    chunk_chars = max(1, int(chunk_chars))
-    pieces: list[str] = []
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
-            continue
-        if len(line) <= chunk_chars:
-            pieces.append(line)
-            continue
-        current = ""
-        for sentence in _SENTENCE.split(line):
-            if not sentence:
-                continue
-            if current and len(current) + len(sentence) > chunk_chars:
-                pieces.append(current)
-                current = ""
-            while len(sentence) > chunk_chars:
-                pieces.append(sentence[:chunk_chars])
-                sentence = sentence[chunk_chars:]
-            current += sentence
-        if current:
-            pieces.append(current)
-
-    chunks: list[str] = []
-    current = ""
-    for piece in pieces:
-        if current and len(current) + 1 + len(piece) > chunk_chars:
-            chunks.append(current)
-            current = piece
-        else:
-            current = f"{current}\n{piece}" if current else piece
-    if current:
-        chunks.append(current)
-    return chunks
-
-
-def _extract_user(chunk: str, index: int, total: int, date_text: str | None) -> str:
+def _extract_user(text: str, date_text: str | None) -> str:
     when = date_text or "未识别"
     return (
         f"直播日期：{when}\n"
-        f"这是第 {index}/{total} 块转录（字符数 {len(chunk)}）。\n"
-        f"----- 转录开始 -----\n{chunk}\n----- 转录结束 -----\n"
-        "请先纠错，再提取本块全部有效信息点；每条保留具体细节并标注候选维度 1—7。"
+        f"这是本场完整转录（字符数 {len(text)}），请通读全文。\n"
+        f"----- 完整转录开始 -----\n{text}\n----- 完整转录结束 -----\n"
+        "请先纠错，再提取全文全部有效信息点并合并重复事项；"
+        "每条保留具体细节和前后文关联，标注候选维度 1—7。"
     )
 
 
-def _merge_user(notes: str) -> str:
-    return (
-        "下面是同一场直播按分块提取出的信息点清单。请合并去重：\n"
-        "1. 同一件事只保留信息最完整的一条，不丢具体数字、名称、步骤、人名、时间；\n"
-        "2. 按 1—7 级归类，保留候选维度标注；\n"
-        "3. 不新增原文没有的信息，不写总结正文。\n"
-        f"----- 清单开始 -----\n{notes}\n----- 清单结束 -----"
-    )
-
-
-def _final_user(notes: str, date_text: str | None, filename: str) -> str:
+def _final_user(notes: str, date_text: str | None, filename: str,
+                transcript: str) -> str:
     when = date_text or "未识别（按规则使用「暂未公开（直播日期）」）"
     return (
         f"直播日期：{when}\n转录文件名：{filename}\n"
-        "以下是从全文提取并合并后的信息点清单。"
+        "以下完整转录是本场事实依据。请结合前后文核对信息点，"
+        "信息点不能替代全文；发现遗漏应依据全文补全，不得依据资料库补造本场事实。\n"
+        f"----- 完整转录开始 -----\n{transcript}\n----- 完整转录结束 -----\n"
+        "以下是从该全文提取的信息点清单。"
         "请严格按主指令、1—7 级维度顺序和输出模板生成最终总结。\n"
         f"----- 信息点开始 -----\n{notes}\n----- 信息点结束 -----"
     )
@@ -121,10 +75,10 @@ def _reference_user(notes: str, date_text: str | None, filename: str) -> str:
 
 
 def _repair_user(output: str, problems: list[str], date_text: str | None,
-                 notes: str, filename: str) -> str:
+                 notes: str, filename: str, transcript: str) -> str:
     items = "\n".join(f"- {problem}" for problem in problems)
     return (
-        _final_user(notes, date_text, filename)
+        _final_user(notes, date_text, filename, transcript)
         + f"\n\n上一版总结未通过格式校验：\n{items}\n\n"
         "请依据本场信息点，在保持事实不变的前提下修正上述问题，重新输出完整总结。"
         "只输出纯文本，不要解释，不要 Markdown。\n"
@@ -186,26 +140,6 @@ def validate_output(output: str, date_text: str | None) -> list[str]:
     return problems
 
 
-def _merge_notes(notes: list[str], client: ChatClient, rules,
-                 *, merge_chars: int, max_tokens: int,
-                 cancel: CancelCb | None, progress: ProgressCb) -> str:
-    merged = "\n\n".join(note for note in notes if note.strip())
-    rounds = 0
-    while len(merged) > merge_chars and len(notes) > 1 and rounds < 2:
-        groups = split_chunks(merged, merge_chars)
-        parts: list[str] = []
-        for index, group in enumerate(groups, start=1):
-            _check_cancel(cancel)
-            progress("merge", 70 + min(8, index), f"合并信息点 {index}/{len(groups)}")
-            parts.append(client.chat(rules.extract, _merge_user(group),
-                                     temperature=0.2, max_tokens=max_tokens,
-                                     cancel=cancel))
-        merged = "\n\n".join(parts)
-        notes = parts
-        rounds += 1
-    return merged
-
-
 def run(text: str, filename: str, client: ChatClient, *,
         progress: ProgressCb | None = None,
         cancel: CancelCb | None = None,
@@ -213,73 +147,73 @@ def run(text: str, filename: str, client: ChatClient, *,
         merge_chars: int = 12000,
         max_tokens: int = 8192,
         folder: str = "") -> PipelineResult:
+    """Summarize the whole transcript without splitting or silent truncation.
+
+    chunk_chars/merge_chars remain accepted for older callers only. None means
+    model progress cannot be measured; the caller reports 100 only after saving.
+    """
     progress = progress or _noop
     _check_cancel(cancel)
-    progress("read", 2, "读取转录")
+    progress("read", None, "读取完整转录")
 
     rules = load_rules()
     catalog = load_catalog(rules.root)
-    progress("rules", 3, f"已读取 Skill：{RULE_DIR}（含纠错、分类、模板和数据库索引）")
+    progress("rules", None, f"已读取 Skill：{RULE_DIR}（含纠错、分类、模板和数据库索引）")
     body = rule.strip_srt(text)
     if not body.strip():
         raise ValueError("转录内容为空")
     date_text, date_source = rule.extract_date(filename, body, folder)
     corrected = rule.apply_corrections(body, rule.load_corrections())
-    chunks = split_chunks(corrected, chunk_chars)
-    if not chunks:
+    if not corrected.strip():
         raise ValueError("清洗后没有可用文本")
 
-    progress("extract", 5, f"开始分块提取（共 {len(chunks)} 块）")
-    notes: list[str] = []
-    for index, chunk in enumerate(chunks, start=1):
-        _check_cancel(cancel)
-        notes.append(client.chat(
-            rules.extract, _extract_user(chunk, index, len(chunks), date_text),
-            temperature=0.2, max_tokens=max_tokens, cancel=cancel,
-            on_wait=lambda message: progress("extract", 5, message)))
-        percent = 5 + int(65 * index / len(chunks))
-        progress("extract", percent, f"已提取 {index}/{len(chunks)} 块")
-
-    merged = _merge_notes(notes, client, rules, merge_chars=merge_chars,
-                          max_tokens=max_tokens, cancel=cancel, progress=progress)
+    _check_cancel(cancel)
+    progress("extract", None, f"通读完整转录并提取信息（共 {len(corrected)} 字）")
+    notes = client.chat(
+        rules.extract, _extract_user(corrected, date_text),
+        temperature=0.2, max_tokens=max_tokens, cancel=cancel,
+        on_wait=lambda message: progress("extract", None, message))
 
     _check_cancel(cancel)
-    progress("references", 79, "按 Skill 索引核对相关数据库资料")
+    progress("references", None, "按 Skill 索引核对相关数据库资料")
     if catalog.paths:
         selection = client.chat(
-            catalog.prompt, _reference_user(merged, date_text, filename),
+            catalog.prompt, _reference_user(notes, date_text, filename),
             temperature=0, max_tokens=min(max_tokens, 1024), cancel=cancel,
-            on_wait=lambda message: progress("references", 79, message))
+            on_wait=lambda message: progress("references", None, message))
         _check_cancel(cancel)
         paths = catalog.select(selection)
     else:
         paths = ()
     reference_query = (f"直播日期：{date_text or ''}\n转录文件名：{filename}\n"
-                       + merged)
+                       + notes)
     references = catalog.context(paths, reference_query)
     _check_cancel(cancel)
     final_rules = rules.final + "\n\n" + references.text
 
     _check_cancel(cancel)
-    progress("final", 80, "生成终稿")
-    output = client.chat(final_rules, _final_user(merged, date_text, filename),
-                         temperature=0.3, max_tokens=max_tokens, cancel=cancel)
+    progress("final", None, "依据完整转录生成终稿")
+    output = client.chat(final_rules, _final_user(notes, date_text, filename, corrected),
+                         temperature=0.3, max_tokens=max_tokens, cancel=cancel,
+                         on_wait=lambda message: progress("final", None, message))
     _check_cancel(cancel)
 
-    progress("validate", 92, "校验格式")
+    progress("validate", None, "校验格式")
     problems = validate_output(output, date_text)
     if problems:
         _check_cancel(cancel)
-        progress("repair", 94, f"修正 {len(problems)} 处格式问题")
+        progress("repair", None, f"修正 {len(problems)} 处格式问题")
         output = client.chat(final_rules, _repair_user(output, problems, date_text,
-                                                       merged, filename),
-                             temperature=0.2, max_tokens=max_tokens, cancel=cancel)
+                                                       notes, filename, corrected),
+                             temperature=0.2, max_tokens=max_tokens, cancel=cancel,
+                             on_wait=lambda message: progress("repair", None, message))
         _check_cancel(cancel)
         problems = validate_output(output, date_text)
 
     stats = {
         "chars": len(corrected),
-        "chunks": len(chunks),
+        "input_mode": "full_text",
+        "chunks": 1,  # Compatibility for older result consumers; input is never split.
         "requests": client.requests_made,
         "date": date_text or "",
         "date_source": date_source,
@@ -290,7 +224,8 @@ def run(text: str, filename: str, client: ChatClient, *,
         "reference_sources": list(references.sources),
         "reference_truncated": references.truncated,
     }
-    progress("done", 100, "完成")
+    _check_cancel(cancel)
+    progress("ready", None, "总结正文已生成，准备保存")
     return PipelineResult(text=output, stats=stats, problems=problems)
 
 

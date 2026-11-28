@@ -2,7 +2,7 @@
 """直播总结页（模型接口 / 可选本地模型 / 本地规则）。
 
 把直播转录 TXT / SRT 交给所选推理方式，按内置「封茗囧菌直播总结」规则
-分块提取、合并、生成终稿并做格式校验。
+全文提取信息、生成终稿并做格式校验。
 
 - 规则只读复用 `src/skills/fengming-livestream-summary/`，不在页面里另写一套；
 - API Key 单独加密保存在 `config/livestream_summary.json`，与登录态存储隔离；
@@ -12,14 +12,15 @@
 from __future__ import annotations
 
 import threading
+import time
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QSpinBox, QVBoxLayout, QWidget,
+    QVBoxLayout, QWidget,
 )
 
 from gui_qt import theme
@@ -47,6 +48,15 @@ class LivestreamSummaryPage(BasePage):
         self._source: Path | None = None
         self._result_text = ""
         self._icons: list[tuple[QWidget, str, str]] = []
+        self._task_id = 0
+        self._task_started: float | None = None
+        self._task_elapsed: float | None = None
+        self._progress_action = ""
+        self._last_percent = 0
+        self._elapsed_timer = QTimer(self)
+        self._elapsed_timer.setObjectName("summaryElapsedTimer")
+        self._elapsed_timer.setInterval(1000)
+        self._elapsed_timer.timeout.connect(self._update_elapsed_status)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 16, 16, 16)
@@ -129,7 +139,7 @@ class LivestreamSummaryPage(BasePage):
         action_row.setSpacing(8)
         self.start_btn = QPushButton("开始总结")
         self.start_btn.setProperty("variant", "primary")
-        self.start_btn.setToolTip("按当前模型设置执行分块提取、合并与终稿生成")
+        self.start_btn.setToolTip("按当前模型设置读取完整转录，提取信息并生成终稿")
         self.start_btn.clicked.connect(self._start)
         self._register_icon(self.start_btn, "play", "primary")
         action_row.addWidget(self.start_btn)
@@ -306,14 +316,6 @@ class LivestreamSummaryPage(BasePage):
         options_row = QHBoxLayout()
         options_row.setSpacing(8)
         options_row.addWidget(self.mode_combo, alignment=Qt.AlignLeft)
-        options_row.addWidget(QLabel("每块字数"), alignment=Qt.AlignLeft)
-        self.chunk_spin = QSpinBox()
-        self.chunk_spin.setRange(2000, 20000)
-        self.chunk_spin.setSingleStep(1000)
-        self.chunk_spin.setSuffix(" 字")
-        self.chunk_spin.setMaximumWidth(160)
-        self.chunk_spin.setToolTip("长转录按此字数分块；应为模型指令和输出保留足够上下文。")
-        options_row.addWidget(self.chunk_spin, alignment=Qt.AlignLeft)
         options_row.addStretch(1)
         self.test_btn = QPushButton("测试连接")
         self.test_btn.setProperty("variant", "secondary")
@@ -362,12 +364,12 @@ class LivestreamSummaryPage(BasePage):
 
     def _build_log_card(self) -> ToolSectionCard:
         card = ToolSectionCard(
-            "运行日志", "记录每次分块、合并、校验与保存结果。", icon="clipboard")
+            "运行日志", "记录全文提取、资料核对、校验与保存结果。", icon="clipboard")
         self._register_icon(card, "clipboard", "title")
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(2000)
-        self.log_view.setPlaceholderText("开始总结后，这里会显示分块与校验过程")
+        self.log_view.setPlaceholderText("开始总结后，这里会显示全文提取与校验过程")
         self.log_view.setStyleSheet(
             'QPlainTextEdit { font-family: Consolas, "Cascadia Mono", monospace;'
             " font-size: 11px; background: palette(base); color: palette(text);"
@@ -419,7 +421,6 @@ class LivestreamSummaryPage(BasePage):
         self.api_format_combo.blockSignals(False)
         self._sync_api_format(update_default=False)
         self.model_edit.setText(settings.model)
-        self.chunk_spin.setValue(settings.chunk_chars)
         self.local_options.set_values(settings.local)
         index = self.mode_combo.findData(settings.mode)
         self.mode_combo.setCurrentIndex(max(0, index))
@@ -553,7 +554,6 @@ class LivestreamSummaryPage(BasePage):
             self.local_card.setVisible(mode == "local")
             self.local_options.setEnabled(mode == "local" and not self._running)
         self.mode_combo.setEnabled(not self._running and not self._fetching_models)
-        self.chunk_spin.setEnabled(mode != "rule" and not self._running)
         self.save_btn.setEnabled(not self._running and not self._fetching_models)
         self.test_btn.setEnabled(
             mode != "rule" and not self._running and not self._fetching_models)
@@ -590,7 +590,7 @@ class LivestreamSummaryPage(BasePage):
             api_format=self.api_format_combo.currentData() if mode == "ai"
             else current.api_format,
             model=self.model_edit.text().strip() if mode == "ai" else current.model,
-            chunk_chars=int(self.chunk_spin.value()), output_dir="", mode=mode,
+            chunk_chars=current.chunk_chars, output_dir="", mode=mode,
             local=self.local_options.values() if mode == "local" else current.local,
         )
 
@@ -727,13 +727,7 @@ class LivestreamSummaryPage(BasePage):
         if not self._model_settings_ready(settings):
             return
 
-        self._running = True
-        self._cancel = threading.Event()
-        self.start_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
-        self._sync_mode()
-        self.progress.setValue(0)
-        self.status_label.setText("准备中…")
+        task_id, cancel = self._begin_task("读取完整转录")
         self._result_text = ""
         self.result_view.clear()
         self.result_stats.setText("")
@@ -742,10 +736,9 @@ class LivestreamSummaryPage(BasePage):
         else:
             self._append_log(
                 f"开始总结：{self._source.name} · 模型 {settings.local['model'] if settings.mode == 'local' else settings.model} · "
-                f"每块 {settings.chunk_chars} 字")
+                "完整转录模式")
 
         source = self._source
-        cancel = self._cancel
 
         def work():
             text = rule.read_transcript(source)
@@ -754,65 +747,78 @@ class LivestreamSummaryPage(BasePage):
                 return pipeline.run_rule(text, source.name, folder=folder)
             with client_session(settings, cancel=cancel,
                                 progress=lambda percent, message: post_to_main(
-                                    self._on_progress, "load", percent, message)) as client:
+                                    self._on_progress, "load", None, message, task_id)) as client:
                 extra = ({"max_tokens": settings.local["max_tokens"]}
                          if settings.mode == "local" else {})
                 return pipeline.run(
                     text, source.name, client,
                     progress=lambda stage, percent, message: post_to_main(
-                        self._on_progress, stage, percent, message),
-                    cancel=cancel, chunk_chars=settings.chunk_chars, folder=folder, **extra)
+                        self._on_progress, stage, percent, message, task_id),
+                    cancel=cancel, folder=folder, **extra)
 
         def done(result, err):
-            self._running = False
-            self._cancel = None
-            self.start_btn.setEnabled(self._source is not None)
-            self.stop_btn.setEnabled(False)
-            self._sync_mode()
+            if task_id != self._task_id or not self._running:
+                return
+            if cancel.is_set() or isinstance(err, CancelledError):
+                self._end_task(task_id)
+                self._set_task_status("已取消")
+                self._append_log("任务已取消")
+                return
             if err:
+                self._end_task(task_id)
                 if "已停止" in str(err) or "已取消" in str(err):
-                    self.status_label.setText("已取消")
+                    self._set_task_status("已取消")
                     self._append_log("任务已取消")
                 else:
-                    self.status_label.setText("失败")
+                    self._set_task_status("总结失败")
                     self._append_log(f"总结失败：{err}")
                     self.app.toast(f"总结失败：{err}", "error")
                 return
-            self._on_finished(result, source)
+            try:
+                self._on_finished(result, source)
+            finally:
+                self._end_task(task_id)
 
         run_bg(work, done, owner=self)
 
     def _on_finished(self, result: pipeline.PipelineResult, source: Path):
         self._result_text = result.text
         self.result_view.setPlainText(result.text)
-        self.progress.setValue(100)
         stats = result.stats
         if result.mode == "rule":
-            summary = f"完成：本地规则 · {stats.get('chars', 0)} 字"
+            summary = f"本地规则 · {stats.get('chars', 0)} 字"
         else:
-            summary = (f"完成：{stats.get('chunks', 0)} 块 · "
+            summary = (f"全文 {stats.get('chars', 0)} 字 · "
                        f"{stats.get('requests', 0)} 次请求")
-        self.status_label.setText(summary)
         self.result_stats.setText(
             f"{stats.get('chars', 0)} 字 · 日期 {stats.get('date') or '未识别'}"
             f"（{stats.get('date_source', '-')}）")
-        self._append_log(f"{summary} · 校验问题 {len(result.problems)} 处")
+        self._append_log(f"已生成：{summary} · 校验问题 {len(result.problems)} 处")
+        for problem in result.problems:
+            self._append_log(f"校验未通过：{problem}")
 
         # 输出位置固定跟随全局统一导出目录，不受页面设置影响
-        target = pipeline.default_output_path(
-            result.text, source, self._default_output_dir())
+        self._set_task_status("保存总结")
+        self.progress.setRange(0, 0)
         try:
+            target = pipeline.default_output_path(
+                result.text, source, self._default_output_dir())
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(result.text, encoding="utf-8")
             self._append_log(f"已保存：{target}")
-            self.status_label.setText(summary + " · 已保存")
         except OSError as exc:
+            self._set_task_status("总结已生成 · 保存失败")
             self._append_log(f"保存失败：{exc}")
             self.app.toast(f"总结已生成，但保存失败：{exc}", "error")
+            return
+
+        self._last_percent = 100
+        self.progress.setRange(0, 100)
+        self.progress.setValue(100)
+        self.progress.setTextVisible(True)
+        self._set_task_status("已完成：" + summary + " · 已保存")
 
         if result.problems:
-            for problem in result.problems:
-                self._append_log(f"校验未通过：{problem}")
             self.app.toast(
                 f"总结已生成，但有 {len(result.problems)} 处格式问题，请查看日志", "warning")
         else:
@@ -821,7 +827,10 @@ class LivestreamSummaryPage(BasePage):
     def _stop(self):
         if self._cancel is not None:
             self._cancel.set()
-            self.status_label.setText("正在停止…")
+            self.progress.setRange(0, 100)
+            self.progress.setValue(self._last_percent)
+            self.progress.setTextVisible(self._last_percent > 0)
+            self._set_task_status("正在停止")
             self.stop_btn.setEnabled(False)
 
     def _test_connection(self):
@@ -832,39 +841,32 @@ class LivestreamSummaryPage(BasePage):
             return
         if not self._model_settings_ready(settings):
             return
-        self._running = True
-        self._cancel = threading.Event()
-        cancel = self._cancel
-        self.start_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
-        self._sync_mode()
-        self.progress.setValue(0)
-        self.status_label.setText("测试连接中…")
+        task_id, cancel = self._begin_task("测试模型连接")
         self._append_log("开始本地模型测试" if settings.mode == "local" else "开始模型接口测试")
 
         def work():
             with client_session(settings, cancel=cancel,
                                 progress=lambda percent, message: post_to_main(
-                                    self._on_progress, "load", percent, message)) as client:
+                                    self._on_progress, "load", None, message, task_id)) as client:
                 return client.test_connection(cancel=cancel)
 
         def done(result, err):
-            self._running = False
-            self._cancel = None
-            self.start_btn.setEnabled(self._source is not None)
-            self.stop_btn.setEnabled(False)
-            self._sync_mode()
+            if task_id != self._task_id or not self._running:
+                return
+            if cancel.is_set() or isinstance(err, CancelledError):
+                self._end_task(task_id)
+                self._set_task_status("已取消")
+                self._append_log("模型测试已取消")
+                return
             if err:
-                if cancel.is_set():
-                    self.status_label.setText("已取消")
-                    self._append_log("模型测试已取消")
-                    return
-                self.status_label.setText("连接失败")
+                self._end_task(task_id)
+                self._set_task_status("连接失败")
                 self._append_log(f"连接失败：{err}")
                 self.app.toast(f"连接失败：{err}", "error")
                 return
-            self.progress.setValue(100)
-            self.status_label.setText("连接正常")
+            self._last_percent = 100
+            self._end_task(task_id)
+            self._set_task_status("连接正常")
             self._append_log(f"连接正常，模型回复：{str(result)[:60]}")
             self.app.toast("模型连接正常", "success")
 
@@ -902,10 +904,69 @@ class LivestreamSummaryPage(BasePage):
     def _append_log(self, message: str):
         self.log_view.appendPlainText(str(message))
 
-    def _on_progress(self, stage: str, percent: int, message: str):
-        self.progress.setValue(max(0, min(100, int(percent))))
-        self.status_label.setText(message)
-        if stage in ("read", "extract", "merge", "final", "repair", "done"):
+    def _begin_task(self, message: str) -> tuple[int, threading.Event]:
+        self._task_id += 1
+        self._running = True
+        self._cancel = threading.Event()
+        self._task_started = time.monotonic()
+        self._task_elapsed = None
+        self._last_percent = 0
+        self.progress.setRange(0, 0)
+        self.progress.setValue(0)
+        self.progress.setTextVisible(False)
+        self.start_btn.setEnabled(False)
+        self.stop_btn.setEnabled(True)
+        self._sync_mode()
+        self._set_task_status(message)
+        self._elapsed_timer.start()
+        return self._task_id, self._cancel
+
+    def _end_task(self, task_id: int):
+        if task_id != self._task_id or not self._running:
+            return
+        self._task_elapsed = max(0.0, time.monotonic() - self._task_started)
+        self._elapsed_timer.stop()
+        self._running = False
+        self._cancel = None
+        self.progress.setRange(0, 100)
+        self.progress.setValue(self._last_percent)
+        self.progress.setTextVisible(self._last_percent > 0)
+        self.start_btn.setEnabled(self._source is not None)
+        self.stop_btn.setEnabled(False)
+        self._sync_mode()
+        self._update_elapsed_status()
+
+    def _set_task_status(self, message: str):
+        self._progress_action = message
+        self._update_elapsed_status()
+
+    def _update_elapsed_status(self):
+        if self._task_started is None:
+            self.status_label.setText(self._progress_action)
+            return
+        elapsed = self._task_elapsed
+        if elapsed is None:
+            elapsed = max(0.0, time.monotonic() - self._task_started)
+        minutes, seconds = divmod(int(elapsed), 60)
+        self.status_label.setText(
+            f"{self._progress_action} · 已用 {minutes:02d}:{seconds:02d}")
+
+    def _on_progress(self, stage: str, percent: int | None, message: str,
+                     task_id: int | None = None):
+        if (not self._running or (task_id is not None and task_id != self._task_id)
+                or (self._cancel is not None and self._cancel.is_set())):
+            return
+        if percent is None or stage == "load":
+            self.progress.setRange(0, 0)
+            self.progress.setTextVisible(False)
+        else:
+            self._last_percent = max(self._last_percent, max(0, min(99, int(percent))))
+            self.progress.setRange(0, 100)
+            self.progress.setValue(self._last_percent)
+            self.progress.setTextVisible(True)
+        self._set_task_status(message)
+        if stage in ("read", "rules", "extract", "references", "final",
+                     "validate", "repair", "ready"):
             self._append_log(message)
 
     # ==================== 生命周期 ====================

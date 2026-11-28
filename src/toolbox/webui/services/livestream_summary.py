@@ -65,12 +65,16 @@ class LivestreamSummaryService:
         if mode not in ("ai", "local", "rule"):
             raise ValueError("未知的总结模式")
         def work(task):
+            def progress(percent, _message):
+                if percent is None:
+                    task.progress = None
+                else:
+                    task.update(progress=percent / 100.0)
             try:
                 return webui_livestream_summary.run_summary(
                     payload, on_log=task.log,
                     is_cancelled=lambda: bool(task.cancel_requested),
-                    on_progress=lambda percent, message: task.update(
-                        progress=percent / 100.0))
+                    on_progress=progress)
             except CancelledError as exc:
                 raise JobCancelled(str(exc)) from exc
         job = self.jobs.submit(

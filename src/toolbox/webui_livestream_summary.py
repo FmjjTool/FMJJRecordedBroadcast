@@ -1,7 +1,7 @@
 """WebUI 直播总结：转录文件、模型设置、已保存总结，以及总结任务。
 
-AI 总结走 `toolbox/livestream_summary` 的同一套流水线（分块提取 → 合并 → 终稿 →
-格式校验），本地规则模式不联网；结果写入统一导出目录的「直播总结」。
+AI 总结走共享流水线：读取完整转录、提取信息点、核对参考、生成终稿和格式校验；
+本地规则模式不联网。结果保存成功后才报告任务完成。
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ from toolbox import livestream_summary_rule as rule
 from toolbox.config_manager import get_export_subdir, load_convert_config
 from toolbox.livestream_summary import config as ls_config
 from toolbox.livestream_summary import pipeline
+from toolbox.livestream_summary.client import CancelledError
 from toolbox.livestream_summary.local_options import FIELD_SPECS, defaults, normalize_options
 from toolbox.livestream_summary.session import (
     client_session, fetch_models as fetch_available_models,
@@ -154,10 +155,6 @@ def save_settings(payload: dict) -> dict:
     if mode != "ai":
         base_url, model = current.base_url, current.model
         api_format = current.api_format
-    try:
-        chunk_chars = int(payload.get("chunk_chars") or current.chunk_chars)
-    except (TypeError, ValueError):
-        raise ValueError("每块字数必须是数字") from None
     if mode not in ls_config.MODES:
         raise ValueError("未知的总结模式")
     if api_format not in ls_config.API_FORMATS:
@@ -169,7 +166,7 @@ def save_settings(payload: dict) -> dict:
         base_url=base_url or ls_config.DEFAULT_BASE_URL,
         api_format=api_format,
         model=model,
-        chunk_chars=max(2000, min(20000, chunk_chars)),
+        chunk_chars=current.chunk_chars,
         output_dir=current.output_dir,
         mode=mode,
         local=local,
@@ -246,11 +243,16 @@ def run_summary(payload: dict, on_log=None, is_cancelled=None, on_progress=None)
     source = _transcript_path(str(payload.get("rel") or ""))
     log(f"开始总结（{ls_config.MODES[mode]}）：{source.name}")
 
+    cancel = is_cancelled or (lambda: False)
+    flag = _CancelFlag(cancel)
+    if flag.is_set():
+        raise CancelledError("已停止")
     text = rule.read_transcript(source)
     folder = str(source.parent)
-    cancel = is_cancelled or (lambda: False)
 
-    def progress(stage: str, percent: int, message: str) -> None:
+    def progress(stage: str, percent: int | None, message: str) -> None:
+        if flag.is_set():
+            raise CancelledError("已停止")
         log(f"{message}")
         if on_progress:
             on_progress(percent, message)
@@ -258,25 +260,32 @@ def run_summary(payload: dict, on_log=None, is_cancelled=None, on_progress=None)
     if mode == "rule":
         result = pipeline.run_rule(text, source.name, folder=folder)
     else:
-        flag = _CancelFlag(cancel)
         with client_session(settings, cancel=flag,
                             progress=lambda percent, message: progress(
-                                "load", percent, message)) as client:
-            log(f"每块 {settings.chunk_chars} 字")
+                                "load", None, message)) as client:
+            log("读取完整转录，不分段、不截断")
             result = pipeline.run(
                 text, source.name, client,
                 progress=progress, cancel=flag,
-                chunk_chars=settings.chunk_chars, folder=folder,
+                folder=folder,
                 max_tokens=settings.local["max_tokens"] if mode == "local" else 8192)
 
+    if flag.is_set():
+        raise CancelledError("已停止")
+    progress("save", None, "保存总结")
+    if flag.is_set():
+        raise CancelledError("已停止")
     target = pipeline.default_output_path(
         result.text, source, str(get_export_subdir("livestream_summary")))
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(result.text, encoding="utf-8")
+    if flag.is_set():
+        raise CancelledError("已停止")
     log(f"已保存：{target}")
+    progress("done", 100, "已完成，结果已保存")
 
     stats = result.stats or {}
-    summary = (f"完成：{stats.get('chunks', 0)} 块 · {stats.get('requests', 0)} 次请求"
+    summary = (f"完成：全文 · {stats.get('requests', 0)} 次请求"
                if mode != "rule" else f"完成：本地规则 · {stats.get('chars', 0)} 字")
     return {
         "name": target.name,
