@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from typing import Callable
@@ -46,6 +47,72 @@ class ChatError(RuntimeError):
 
 class CancelledError(RuntimeError):
     """用户主动停止。"""
+
+
+def _is_client_type_restriction(response, *, streamed: bool = False,
+                               cancel=None) -> bool:
+    """Recognize explicit provider denials of scripts/SDK clients safely."""
+    try:
+        if streamed:
+            chunks = []
+            size = 0
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                _check_cancel(cancel)
+                if not chunk:
+                    continue
+                size += len(chunk)
+                if size > MAX_MODEL_RESPONSE_BYTES:
+                    return False
+                chunks.append(chunk)
+            payload = json.loads(b"".join(chunks).decode("utf-8"))
+        else:
+            payload = response.json()
+    except (ValueError, UnicodeDecodeError, AttributeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+
+    error = payload.get("error")
+    candidates = [payload]
+    if isinstance(error, dict):
+        candidates.append(error)
+    elif isinstance(error, str):
+        candidates.append({"message": error})
+
+    fields = []
+    for item in candidates:
+        for key in ("code", "type", "message", "detail"):
+            value = item.get(key)
+            if isinstance(value, str):
+                fields.append(value.strip().lower())
+    detail = " ".join(fields)
+    if "client_not_allowed" in detail:
+        return True
+
+    if ("codex cli" in detail or "codex-cli" in detail) and re.search(
+            r"\b(?:only|must|require|restricted|exclusive)\b|只允许|仅支持|必须使用",
+            detail):
+        return True
+
+    clients = r"(?:scripts?|sdks?|proxies|api clients|客户端|脚本|sdk|代理)"
+    denied = r"(?:not allowed|not supported|unsupported|disallowed|rejected|denied|does not allow|禁止|不支持|不允许|拒绝)"
+    return bool(
+        re.search(clients + r".{0,80}" + denied, detail)
+        or re.search(denied + r".{0,80}" + clients, detail)
+    )
+
+
+def _authorization_error(response, *, client_restricted=None) -> str:
+    if (client_restricted if client_restricted is not None
+            else _is_client_type_restriction(response)):
+        return (
+            "服务商拒绝了当前 API 客户端类型（HTTP 403）；请联系服务商开通标准 API 权限，"
+            "或改用其明确支持的客户端。"
+        )
+    return (
+        f"API Key 无效或无权限（HTTP {response.status_code}），"
+        "请检查接口地址、API Key 与模型名是否匹配"
+    )
 
 
 def _endpoint(base_url: str, api_format: str | None = None) -> tuple[str, str]:
@@ -107,9 +174,10 @@ def _models_endpoint(base_url: str, api_format: str | None = None) -> tuple[str,
 
 def _read_model_page(response, cancel=None) -> dict:
     if response.status_code in (401, 403):
-        raise ChatError(
-            f"模型列表请求未获授权（HTTP {response.status_code}），"
-            "请检查接口地址、API Key 与接口格式")
+        restricted = _is_client_type_restriction(
+            response, streamed=True, cancel=cancel)
+        raise ChatError(_authorization_error(
+            response, client_restricted=restricted))
     if response.status_code == 429:
         raise ChatError("模型列表请求过于频繁（HTTP 429），请稍后再试")
     if 300 <= response.status_code < 400:
@@ -364,9 +432,7 @@ class ChatClient:
                 raise ChatError(last_error) from exc
 
             if response.status_code in (401, 403):
-                raise ChatError(
-                    f"API Key 无效或无权限（HTTP {response.status_code}），"
-                    "请检查接口地址、Key 与模型名是否匹配")
+                raise ChatError(_authorization_error(response))
             if response.status_code == 429:
                 wait = self._retry_after(response)
                 last_error = "请求被限流（HTTP 429）"
