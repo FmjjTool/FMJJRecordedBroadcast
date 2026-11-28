@@ -111,6 +111,12 @@ def save_xianyu(payload: dict, on_log=None, is_cancelled=None) -> dict:
                                       is_cancelled=is_cancelled)
 
 
+def preview_xianyu(item_id: str, image_url: str) -> bytes:
+    """复用共享用例校验 ID 与图片来源，只读返回受限尺寸的 PNG。"""
+    from toolbox import xianyu_shopping
+    return xianyu_shopping.preview_image(item_id, image_url)
+
+
 def _rows_from_products(products) -> list[dict]:
     rows = []
     for item in products:

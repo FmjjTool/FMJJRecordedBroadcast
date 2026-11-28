@@ -4,10 +4,11 @@ from __future__ import annotations
 import threading
 
 from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar,
-    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QPushButton, QSizePolicy, QSplitter, QStackedWidget, QTableWidget,
+    QTableWidgetItem, QTextEdit, QVBoxLayout,
 )
 
 from gui_qt import table_sort
@@ -29,6 +30,10 @@ class XianyuShopPage(BasePage):
         self._search_page = 0
         self._search_pages = {}
         self._retry_action = None
+        self._detail_snapshot = None
+        self._preview_key = None
+        self._preview_seq = 0
+        self._preview_pixmap = QPixmap()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
@@ -47,7 +52,8 @@ class XianyuShopPage(BasePage):
         body.setSpacing(8)
         self.empty_label = QLabel("输入周边关键词或粘贴商品链接后点「搜索并解析」")
         self.empty_label.setWordWrap(True)
-        body.addWidget(self.empty_label)
+        self.empty_label.setAlignment(Qt.AlignCenter)
+        self.empty_label.setProperty("role", "muted")
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["选", "商品标题", "价格", "卖家", "地区", "资料状态"])
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -55,14 +61,16 @@ class XianyuShopPage(BasePage):
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.verticalHeader().setVisible(False)
         self.table.itemChanged.connect(self._checked)
-        self.table.itemSelectionChanged.connect(self._sync_actions)
+        self.table.itemSelectionChanged.connect(self._selection_changed)
         self.table.cellDoubleClicked.connect(lambda *_: self._open_item())
         self._sorter = table_sort.install_callback(self.table, self._sort_changed,
                                                    skip_columns=(0,), tri_state=True)
         self._columns = configure_table_columns(self.table, fixed={0: 36}, minimums={1: 140},
                                                 stretch=(1,), auto_fit=True)
-        body.addWidget(self.table, 1)
-        self.table.hide()
+        self.result_stack = QStackedWidget()
+        self.result_stack.addWidget(self.empty_label)
+        self.result_stack.addWidget(self.table)
+        body.addWidget(self.result_stack, 1)
 
         actions = QHBoxLayout()
         self.all_btn = QPushButton("本页全选")
@@ -99,11 +107,45 @@ class XianyuShopPage(BasePage):
         body.addWidget(self.pagination)
         output_actions = QHBoxLayout()
         output_actions.addWidget(self.local_btn)
-        output_actions.addWidget(self.open_btn)
         output_actions.addStretch(1)
         output_actions.addWidget(self.save_btn)
         body.addLayout(output_actions)
-        layout.addWidget(card, 1)
+        # 与其他购物页保持一致：左侧列表，右侧显示当前商品资料。
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setObjectName("xianyuResultsSplitter")
+        splitter.setChildrenCollapsible(False)
+        splitter.addWidget(card)
+
+        detail_card = QFrame()
+        detail_card.setProperty("variant", "card")
+        detail_layout = QVBoxLayout(detail_card)
+        detail_layout.setContentsMargins(12, 12, 12, 12)
+        detail_layout.setSpacing(8)
+        self.detail_caption = QLabel("商品详情")
+        self.detail_caption.setProperty("role", "sectionTitle")
+        detail_layout.addWidget(self.detail_caption)
+        self.detail_text = QTextEdit()
+        self.detail_text.setReadOnly(True)
+        self.detail_text.setPlaceholderText("选中左侧商品查看资料与图片")
+        detail_layout.addWidget(self.detail_text, 1)
+        self.pic_label = QLabel("选中商品后显示主图预览")
+        self.pic_label.setAlignment(Qt.AlignCenter)
+        self.pic_label.setWordWrap(True)
+        self.pic_label.setMinimumHeight(180)
+        self.pic_label.setMaximumHeight(260)
+        self.pic_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.pic_label.setProperty("role", "muted")
+        detail_layout.addWidget(self.pic_label)
+        detail_actions = QHBoxLayout()
+        detail_actions.addStretch(1)
+        detail_actions.addWidget(self.open_btn)
+        detail_layout.addLayout(detail_actions)
+        splitter.addWidget(detail_card)
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        splitter.setSizes([620, 420])
+        splitter.splitterMoved.connect(lambda *_: self._fit_preview())
+        layout.addWidget(splitter, 1)
 
         feedback = QHBoxLayout()
         self.status_label = QLabel("粘贴单品链接后自动保存商品资料与图片；关键词搜索结果可勾选后批量入库")
@@ -196,9 +238,10 @@ class XianyuShopPage(BasePage):
             if saving:
                 completed = {row["item_id"] for row in result.get("items", []) if row.get("saved")}
                 self._checks.difference_update(completed)
+                updates = {row["item_id"]: row for row in result.get("items", [])}
                 for row in self._known_rows():
-                    if row["item_id"] in completed:
-                        row["saved"] = True
+                    if update := updates.get(row["item_id"]):
+                        row.update(update)
                 errors = result.get("failures", [])
                 if errors:
                     self.status_label.setText(result["summary"] + "；" + errors[0]["error"])
@@ -230,8 +273,86 @@ class XianyuShopPage(BasePage):
         self.status_label.setText("已请求停止，将保留已保存的商品资料")
 
     def _current(self):
-        item = self.table.item(self.table.currentRow(), 1)
+        selected = self.table.selectionModel().selectedRows()
+        item = self.table.item(selected[0].row(), 1) if selected else None
         return item.data(Qt.UserRole) if item else None
+
+    def _selection_changed(self):
+        if self._drawing:
+            return
+        self._update_detail_panel()
+        self._sync_actions()
+
+    def _update_detail_panel(self):
+        row = self._current()
+        snapshot = dict(row) if row else None
+        if snapshot == self._detail_snapshot:
+            return
+        self._detail_snapshot = snapshot
+        if not row:
+            self.detail_text.clear()
+            self._preview_image(None)
+            return
+        lines = [
+            f"标题：{row.get('title') or '—'}",
+            f"价格：{row.get('price') or '—'}",
+            f"卖家：{row.get('seller') or '—'}",
+            f"地区：{row.get('location') or '—'}",
+            f"商品 ID：{row.get('item_id') or '—'}",
+            f"资料状态：{'已入库' if row.get('saved') else '待入库'}",
+        ]
+        if row.get("sales"):
+            lines.append(f"销量：{row['sales']}")
+        if row.get("status"):
+            lines.append(f"商品状态：{row['status']}")
+        lines.append(f"图片：{row.get('image_count') or 0} 张")
+        if row.get("description"):
+            lines.extend(("", "商品描述", str(row["description"])))
+        if row.get("url"):
+            lines.extend(("", f"链接：{row['url']}"))
+        self.detail_text.setPlainText("\n".join(lines))
+        self._preview_image(row)
+
+    def _preview_image(self, row):
+        images = (row.get("images") or []) if row else []
+        image = images[0] if images else ""
+        key = (row.get("item_id"), image, bool(row.get("saved"))) if row else None
+        if key == self._preview_key:
+            return
+        self._preview_key = key
+        self._preview_seq += 1
+        seq = self._preview_seq
+        self._preview_pixmap = QPixmap()
+        self.pic_label.clear()
+        if not row or not image:
+            self.pic_label.setText("当前商品没有主图" if row else "选中商品后显示主图预览")
+            return
+        self.pic_label.setText("正在加载主图")
+
+        def done(data, error):
+            if seq != self._preview_seq or self._disposed:
+                return
+            pixmap = QPixmap()
+            if error or not data or not pixmap.loadFromData(data):
+                self.pic_label.setText("主图预览失败，可重新选择商品重试")
+                self._preview_key = None
+                return
+            self._preview_pixmap = pixmap
+            self._fit_preview()
+
+        run_bg(lambda: xianyu_shopping.preview_image(
+            row["item_id"], image,
+            is_cancelled=lambda: self._disposed or seq != self._preview_seq), done, owner=self)
+
+    def _fit_preview(self):
+        if not self._preview_pixmap.isNull():
+            self.pic_label.setPixmap(self._preview_pixmap.scaled(
+                self.pic_label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "pic_label"):
+            self._fit_preview()
 
     def _open_item(self):
         if row := self._current():
@@ -302,15 +423,17 @@ class XianyuShopPage(BasePage):
                     cell.setToolTip(str(value or "") + ("\n" + row["url"] if col == 1 else ""))
                     cell.setData(Qt.UserRole, row)
                     self.table.setItem(index, col, cell)
-                if row["item_id"] == current_id:
-                    self.table.selectRow(index)
+            if rows:
+                selected = next((index for index, row in enumerate(rows)
+                                 if row["item_id"] == current_id), 0)
+                self.table.setCurrentCell(selected, 1)
+                self.table.selectRow(selected)
         finally:
             self._drawing = False
-        self.table.setVisible(bool(rows))
-        self.empty_label.setVisible(not rows)
+        self.result_stack.setCurrentWidget(self.table if rows else self.empty_label)
         if not rows:
             self.empty_label.setText("当前没有商品，可更换关键词重试，或点「本地资料」查看已保存商品")
-        self._sync_actions()
+        self._selection_changed()
 
     def _sync_actions(self):
         self.save_btn.setEnabled(not self._busy and bool(self._checks))

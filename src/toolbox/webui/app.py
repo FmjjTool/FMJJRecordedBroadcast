@@ -580,6 +580,11 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0) -> WebUIServer
         return shopping.start_xianyu_save(dict(req.json or {}))
     server.post("/api/tools/shopping/xianyu/save", save_xianyu_shopping)
 
+    def preview_xianyu_shopping(req):
+        return BytesResponse(shopping.preview_xianyu(
+            req.q("item_id"), req.q("image_url")), "image/png")
+    server.get("/api/tools/shopping/xianyu/preview", preview_xianyu_shopping)
+
 
 
     server.get("/api/music-playlist", lambda req: music_playlist.overview())

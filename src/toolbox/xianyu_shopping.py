@@ -50,10 +50,16 @@ class _TaskCredential:
 
 
 def _row(item):
+    sources = item.get("images")
+    images = list(dict.fromkeys(
+        url for source in (sources[:30] if isinstance(sources, list) else [])
+        if (url := xianyu.image_url(source))))
     return {key: str(item.get(key) or "") for key in
-            ("item_id", "title", "price", "sales", "seller", "location", "url")} | {
-                "image": bool(item.get("images")),
-                "image_count": len(item.get("images") or [])}
+            ("item_id", "title", "price", "sales", "seller", "location", "url", "status")} | {
+                "description": str(item.get("description") or "")[:30000],
+                "images": images,
+                "image": bool(images),
+                "image_count": len(images)}
 
 
 def search(text, limit=30, on_log=None, is_cancelled=None, *, page=1):
@@ -113,9 +119,9 @@ def normalize_items(items):
     return result
 
 
-def _root():
-    from toolbox.config_manager import get_export_dir
-    export = Path(get_export_dir()).resolve()
+def _root(*, readonly=False):
+    from toolbox.config_manager import get_export_dir, get_export_dir_readonly
+    export = Path(get_export_dir_readonly() if readonly else get_export_dir()).resolve()
     root = export / "闲鱼商品"
     if root.resolve().parent != export:
         raise ValueError("闲鱼保存目录指向其他位置，请检查导出目录")
@@ -183,6 +189,45 @@ def _image_bytes(url, cancel):
                         raise ValueError("商品图片超过 20 MB，已停止下载")
                 return bytes(body)
     raise ValueError("商品图片跳转过多，请稍后重试")
+
+
+def preview_image(item_id, image_url, is_cancelled=None):
+    """只读商品缩略图；优先使用已下载图片，不读取账户或写入缓存。"""
+    from PIL import Image
+
+    value = xianyu.item_id(item_id)
+    url = xianyu.image_url(image_url)
+    if not url:
+        raise ValueError("商品图片来源不受支持")
+    xianyu.check_cancel(is_cancelled)
+    root = _root(readonly=True)
+    folder = _inside(root / value, root)
+    image_folder = _inside(folder / "images", folder)
+    name = hashlib.sha256(url.encode("utf-8")).hexdigest()[:24] + ".jpg"
+    path = _inside(image_folder / name, image_folder)
+    try:
+        if path.is_file():
+            with path.open("rb") as stream:
+                raw = stream.read(MAX_IMAGE_BYTES + 1)
+        else:
+            raw = _image_bytes(url, is_cancelled)
+        if len(raw) > MAX_IMAGE_BYTES:
+            raise ValueError("商品图片超过 20 MB，无法预览")
+        xianyu.check_cancel(is_cancelled)
+        with Image.open(io.BytesIO(raw)) as source:
+            if source.width * source.height > 40_000_000:
+                raise ValueError("商品图片像素过大，无法预览")
+            source.draft("RGB", (480, 300))
+            source.thumbnail((480, 300), Image.Resampling.LANCZOS)
+            converted = source.convert("RGBA" if "A" in source.getbands() else "RGB")
+            try:
+                output = io.BytesIO()
+                converted.save(output, "PNG")
+                return output.getvalue()
+            finally:
+                converted.close()
+    except (OSError, Image.DecompressionBombError) as exc:
+        raise ValueError("商品图片损坏，无法预览") from exc
 
 
 def _download_image(url, folder, cancel):

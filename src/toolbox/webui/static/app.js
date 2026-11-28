@@ -10348,6 +10348,7 @@ function renderLivestreamSummary(root) {
       var saveBtn = null;
       var selectionCount = null;
       var xianyuRows = [];
+      var xianyuSelectedId = '';
       var selected = new Set();
       var rowBoxes = [];
       var selectionButtons = [];
@@ -10509,6 +10510,61 @@ function renderLivestreamSummary(root) {
       function drawXianyuResults() {
         rowBoxes = [];
         selectionButtons = [];
+        if (!xianyuRows.some(function (item) {
+          return String(item.item_id || item.url) === xianyuSelectedId;
+        })) xianyuSelectedId = xianyuRows.length ? String(xianyuRows[0].item_id || xianyuRows[0].url) : '';
+        var detailHost = h('div', { class: 'card', style: 'flex:2 1 280px;min-width:0;margin:0',
+          'aria-label': '闲鱼商品详情' });
+        var displayRows = [];
+        var renderedDetail = '';
+        function drawDetail() {
+          var item = xianyuRows.find(function (row) {
+            return String(row.item_id || row.url) === xianyuSelectedId;
+          });
+          displayRows.forEach(function (entry) {
+            var active = entry.key === xianyuSelectedId;
+            entry.row.setAttribute('aria-selected', String(active));
+            entry.row.style.background = active ? 'var(--panel-2)' : '';
+          });
+          if (!item) {
+            renderedDetail = '';
+            detailHost.replaceChildren(h('div', { class: 'row-title' }, '商品详情'),
+              empty('还没有可显示的商品，请搜索后选中左侧商品。'));
+            return;
+          }
+          var firstImage = Array.isArray(item.images) ? item.images[0] : '';
+          var detailKey = JSON.stringify([item.item_id, item.title, item.price, item.seller,
+            item.location, item.status, item.saved, item.sales, item.description, item.url, item.image_count, firstImage]);
+          if (detailKey === renderedDetail) return;
+          renderedDetail = detailKey;
+          var lines = [
+            '标题：' + (item.title || '—'), '价格：' + (item.price || '—'),
+            '卖家：' + (item.seller || '—'), '地区：' + (item.location || '—'),
+            '商品 ID：' + (item.item_id || '—'),
+            '商品状态：' + (item.status || '—'),
+            '资料状态：' + (item.saved ? '已入库' : '待入库')
+          ];
+          if (item.sales) lines.push('销量：' + item.sales);
+          lines.push('图片：' + (item.image_count || (Array.isArray(item.images) ? item.images.length : 0)) + ' 张');
+          lines.push('', '商品描述', item.description || '当前结果尚无详细描述，入库下载后显示详情。');
+          var imageHost = h('div', { style: 'min-height:150px;display:flex;align-items:center;justify-content:center;margin-top:12px' });
+          if (firstImage) {
+            var previewUrl = withToken('/api/tools/shopping/xianyu/preview?item_id='
+              + encodeURIComponent(item.item_id || '') + '&image_url=' + encodeURIComponent(firstImage));
+            var picture = h('img', { alt: item.title || '商品主图', src: previewUrl,
+              referrerpolicy: 'no-referrer', loading: 'lazy',
+              style: 'display:block;max-width:100%;max-height:280px;object-fit:contain' });
+            picture.addEventListener('error', function () {
+              imageHost.replaceChildren(h('span', { class: 'muted small' }, '图片预览失败，可打开商品查看原图。'));
+            });
+            imageHost.appendChild(picture);
+          } else imageHost.appendChild(h('span', { class: 'muted small' }, '当前结果未提供图片'));
+          detailHost.replaceChildren(h('div', { class: 'row-title' }, '商品详情'),
+            h('div', { style: 'white-space:pre-wrap;overflow-wrap:anywhere;margin-top:10px;max-height:340px;overflow:auto' }, lines.join('\n')),
+            imageHost,
+            h('div', { class: 'toolbar', style: 'justify-content:flex-end;margin-top:10px;margin-bottom:0' },
+              item.url ? h('a', { class: 'btn', href: item.url, target: '_blank', rel: 'noopener noreferrer' }, '打开商品') : null));
+        }
         var columns = [
           { label: '选择', width: 48 }, { key: 'title', label: '商品', width: 300 },
           { key: '_price', label: '价格', width: 85 },
@@ -10544,6 +10600,7 @@ function renderLivestreamSummary(root) {
         function drawTable() {
           rowBoxes = [];
           headers = [];
+          displayRows = [];
           var head = h('tr');
           columns.forEach(function (column) {
             var active = column.key && resultSort.order === column.key;
@@ -10575,17 +10632,28 @@ function renderLivestreamSummary(root) {
               sync();
             });
             rowBoxes.push(box);
-            body.appendChild(h('tr', null, h('td', null, box),
+            var resultRow = h('tr', { tabindex: '0', 'aria-selected': 'false' }, h('td', null, box),
               h('td', { title: item.title || '' }, item.title || '-'),
               h('td', null, item.price || '-'),
               h('td', { title: item.seller || '' }, item.seller || '-'),
               h('td', null, item.location || '-'),
               h('td', null, item.saved ? '已入库' : '待入库'),
               h('td', null, item.url ? h('a', { href: item.url, target: '_blank',
-                rel: 'noopener noreferrer' }, '打开') : '-')));
+                rel: 'noopener noreferrer' }, '打开') : '-'));
+            function selectItem() { xianyuSelectedId = key; drawDetail(); }
+            resultRow.addEventListener('click', function (event) {
+              if (!event.target.closest('input, a, button')) selectItem();
+            });
+            resultRow.addEventListener('keydown', function (event) {
+              if (event.target !== resultRow) return;
+              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectItem(); }
+            });
+            displayRows.push({ key: key, row: resultRow });
+            body.appendChild(resultRow);
           });
           table.replaceChildren(h('thead', null, head), body);
           setWidths(widths);
+          drawDetail();
         }
         var allBtn = h('button', { class: 'btn mini', type: 'button', onclick: function () {
           xianyuRows.forEach(function (item) {
@@ -10612,9 +10680,12 @@ function renderLivestreamSummary(root) {
           }, '入库下载', function (outcome) {
             (outcome.items || []).forEach(function (saved) {
               eachXianyuRow(function (item) {
-                if (item.item_id === saved.item_id && saved.saved !== false) {
-                  item.saved = true;
-                  selected.delete(String(item.item_id || item.url));
+                if (String(item.item_id) === String(saved.item_id)) {
+                  Object.assign(item, priceRows([saved])[0]);
+                  if (saved.saved !== false) {
+                    item.saved = true;
+                    selected.delete(String(item.item_id || item.url));
+                  }
                 }
               });
             });
@@ -10647,13 +10718,15 @@ function renderLivestreamSummary(root) {
         tableHost.appendChild(xianyuRows.length
           ? h('div', { class: 'table-wrap' }, table)
           : empty('本页没有匹配商品，可返回上一页或更换关键词重新搜索。'));
-        resultHost.replaceChildren(
+        var listHost = h('div', { style: 'flex:3 1 480px;min-width:0' },
           h('div', { class: 'row-title' }, '闲鱼商品 · ' + xianyuRows.length + ' 件'), tableHost,
           h('div', { class: 'toolbar', style: 'margin-top:8px' }, allBtn, clearBtn, selectionCount,
             h('span', { style: 'flex:1' }),
             h('button', { class: 'btn mini', type: 'button', onclick: fitWidths }, '自适应'),
             h('button', { class: 'btn mini', type: 'button', onclick: resetWidths }, '重置'), saveBtn),
           xianyuPager());
+        resultHost.replaceChildren(h('div', { style: 'display:flex;flex-wrap:wrap;align-items:stretch;gap:12px' },
+          listHost, detailHost));
         sync();
       }
 

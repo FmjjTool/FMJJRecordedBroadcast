@@ -17,6 +17,9 @@ class ShoppingService:
     def options(self) -> dict:
         return webui_shopping.options()
 
+    def preview_xianyu(self, item_id: str, image_url: str) -> bytes:
+        return webui_shopping.preview_xianyu(item_id, image_url)
+
     @staticmethod
     def _run_xianyu(task, operation, payload):
         if task.cancel_requested:
