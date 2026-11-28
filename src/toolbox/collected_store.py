@@ -34,6 +34,8 @@ _CREATE_TABLE = (
     " created_at REAL,"
     " data      TEXT NOT NULL)")
 
+COLLECTED_PLATFORM_KEYS = ("douyin", "bilibili", "weibo", "other")
+
 
 def db_path() -> Path:
     from toolbox.config_manager import get_config_dir
@@ -216,6 +218,16 @@ def _card_filter(platform: str, keyword: str) -> tuple[str, list]:
     return " AND ".join(where), params
 
 
+def _platform_filter(platform: str) -> tuple[str, list]:
+    """返回清空栏位使用的存储级平台条件，不要求正文 JSON 仍可解析。"""
+    platform = (platform or "").strip()
+    if platform == "other":
+        return ("COALESCE(platform,'') NOT IN ('douyin','bilibili','weibo')", [])
+    if platform in COLLECTED_PLATFORM_KEYS:
+        return "platform = ?", [platform]
+    raise ValueError("采集结果栏位无效")
+
+
 def query_cards(platform: str = "", keyword: str = "",
                 limit: int = 50, offset: int = 0, db_path=None) -> tuple[list, int]:
     """分平台分页读取展示卡片（标题/作者/计数/链接），不返回正文与原始数据。"""
@@ -333,11 +345,31 @@ def existing_keys(keys, db_path=None):
 
 def delete_keys(keys, db_path=None):
     """只删除明确选中的主数据；不以旧内存快照覆盖并发入库的新记录。"""
+    keys = list(keys or [])
+    if not keys:
+        return 0
     with _lock:
         conn = _connect(db_path)
         try:
+            before = conn.total_changes
             conn.executemany("DELETE FROM videos WHERE dedup_key=?", ((key,) for key in keys))
             conn.commit()
+            return conn.total_changes - before
+        finally:
+            conn.close()
+
+
+def clear_platform(platform, db_path=None):
+    """清空指定平台栏的全部存储记录，包括无法再解析正文的旧记录。"""
+    platform = str(platform or "").strip()
+    where, params = _platform_filter(platform)
+    with _lock:
+        conn = _connect(db_path)
+        try:
+            cursor = conn.execute(f"DELETE FROM videos WHERE {where}", params)
+            deleted = cursor.rowcount
+            conn.commit()
+            return max(0, int(deleted))
         finally:
             conn.close()
 
@@ -346,8 +378,10 @@ def clear_items(db_path=None):
     with _lock:
         conn = _connect(db_path)
         try:
-            conn.execute("DELETE FROM videos")
+            cursor = conn.execute("DELETE FROM videos")
+            deleted = cursor.rowcount
             conn.commit()
+            return max(0, int(deleted))
         finally:
             conn.close()
 

@@ -8,7 +8,7 @@ import zipfile
 from pathlib import Path
 
 from exporters import export_per_video_flat
-from toolbox import collected_store, download_ops
+from toolbox import collected_store, download_ops, webui_collected
 from toolbox.collected_urls import openable_url
 from toolbox.config_manager import get_export_subdir, load_convert_config
 
@@ -68,6 +68,22 @@ class CollectedService:
         keys = collected_store.query_keys(
             str(platform or ""), str(keyword or ""), limit=_MAX_EXPORT)
         return {"platform": platform, "keys": keys, "total": len(keys)}
+
+    def delete_selected(self, payload: dict) -> dict:
+        if not isinstance(payload, dict) or payload.get("confirmed") is not True:
+            raise ValueError("请先确认删除操作")
+        deleted = webui_collected.delete_selected(payload.get("keys"))
+        return {"deleted": deleted}
+
+    def clear(self, payload: dict) -> dict:
+        if not isinstance(payload, dict) or payload.get("confirmed") is not True:
+            raise ValueError("请先确认清空操作")
+        platform = payload.get("platform")
+        if platform == "all":
+            deleted = webui_collected.clear_all()
+        else:
+            deleted = webui_collected.clear_platform(platform)
+        return {"platform": platform, "deleted": deleted}
 
     def export_job(self, job, payload: dict) -> dict:
         formats = [fmt for fmt in payload.get("formats") or [] if fmt in _FORMATS]

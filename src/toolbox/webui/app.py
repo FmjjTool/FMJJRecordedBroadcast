@@ -107,6 +107,10 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0) -> WebUIServer
         req.q_int("page_size", 30, 1, 200), req.q("q")))
     server.get("/api/collected/keys", lambda req: collected.keys(
         req.q("platform"), req.q("q")))
+    server.post("/api/collected/delete",
+                lambda req: collected.delete_selected(req.json))
+    server.post("/api/collected/clear",
+                lambda req: collected.clear(req.json))
 
     def start_export(req):
         payload = dict(req.json)

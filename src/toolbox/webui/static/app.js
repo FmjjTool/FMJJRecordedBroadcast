@@ -1249,6 +1249,14 @@
       var downloadSelected = h('button', {
         class: 'btn', type: 'button', disabled: true
       }, '下载所有勾选');
+      var deleteSelected = h('button', {
+        class: 'btn danger', type: 'button', disabled: true
+      }, '删除所有勾选');
+      var clearAll = h('button', {
+        class: 'btn danger', type: 'button', disabled: true
+      }, '清空全部');
+      var mutationBusy = false;
+      var maxDelete = 20000;
 
       var formatBoxes = h('div', { class: 'toolbar', style: 'margin:0' });
       overview.formats.forEach(function (fmt) {
@@ -1289,14 +1297,23 @@
         return keys;
       }
 
+      function totalItems() {
+        return overview.platforms.reduce(function (sum, platform) {
+          return sum + Number(platform.total || 0);
+        }, 0);
+      }
+
       function updateInfo() {
         var total = totalSelected();
         var noFormats = state.collected.formats.size === 0;
         info.textContent = selectedCountText(total) + ' · 导出格式 '
           + (noFormats ? '未选择'
             : Array.from(state.collected.formats).join(' / '));
-        exportSelected.disabled = total === 0 || noFormats;
-        downloadSelected.disabled = total === 0;
+        if (total > maxDelete) info.textContent += ' · 删除上限 20,000 条';
+        exportSelected.disabled = total === 0 || noFormats || mutationBusy;
+        downloadSelected.disabled = total === 0 || mutationBusy;
+        deleteSelected.disabled = total === 0 || total > maxDelete || mutationBusy;
+        clearAll.disabled = totalItems() === 0 || mutationBusy;
         Object.keys(cols).forEach(updateColumnButtons);
       }
 
@@ -1304,8 +1321,9 @@
         var col = column(key);
         var count = col.selected.size;
         col.refs.exportBtn.disabled = count === 0
-          || state.collected.formats.size === 0;
-        col.refs.downloadBtn.disabled = count === 0;
+          || state.collected.formats.size === 0 || mutationBusy;
+        col.refs.downloadBtn.disabled = count === 0 || mutationBusy;
+        col.refs.clearBtn.disabled = !col.total || mutationBusy;
       }
 
       function drawColumn(key) {
@@ -1468,6 +1486,65 @@
         });
       }
 
+      function submitMutation(path, payload, successLabel) {
+        if (mutationBusy) return;
+        mutationBusy = true;
+        updateInfo();
+        payload.confirmed = true;
+        post(path, payload).then(function (data) {
+          mutationBusy = false;
+          Object.keys(state.collected.cols).forEach(function (key) {
+            var col = state.collected.cols[key];
+            col.selected.clear();
+            col.page = 1;
+          });
+          var deleted = Number(data.deleted || 0);
+          if (deleted) toast(successLabel(deleted), 'success');
+          else toast('采集结果已变化，列表已刷新', 'info');
+          renderCollected(root);
+        }).catch(function (error) {
+          mutationBusy = false;
+          updateInfo();
+          toast(error.message, 'error');
+        });
+      }
+
+      function removeSelected() {
+        var keys = allSelectedKeys();
+        if (!keys.length || keys.length > maxDelete || mutationBusy) return;
+        if (!window.confirm('删除已勾选的 ' + fmtNumber(keys.length)
+            + ' 条采集记录？\n\n只删除本地采集记录，不会删除已下载的本地文件。'
+            + '\n\n此操作不可撤销。')) return;
+        submitMutation('/api/collected/delete', { keys: keys }, function (count) {
+          return '已删除 ' + fmtNumber(count) + ' 条采集记录';
+        });
+      }
+
+      function clearPlatform(platform) {
+        var target = overview.platforms.find(function (item) {
+          return item.key === platform;
+        });
+        var count = target ? Number(target.total || 0) : 0;
+        if (!count || mutationBusy) return;
+        if (!window.confirm('清空「' + target.name + '」栏的 '
+            + fmtNumber(count) + ' 条采集记录？\n\n只删除本地采集记录，不会删除已下载的本地文件。'
+            + '\n\n此操作不可撤销。')) return;
+        submitMutation('/api/collected/clear', { platform: platform }, function (deleted) {
+          return '已清空「' + target.name + '」栏 ' + fmtNumber(deleted) + ' 条采集记录';
+        });
+      }
+
+      function clearEverything() {
+        var count = totalItems();
+        if (!count || mutationBusy) return;
+        if (!window.confirm('清空全部 ' + fmtNumber(count)
+            + ' 条采集记录？\n\n只删除本地采集记录，不会删除已下载的本地文件。'
+            + '\n\n此操作不可撤销。')) return;
+        submitMutation('/api/collected/clear', { platform: 'all' }, function (deleted) {
+          return '已清空全部 ' + fmtNumber(deleted) + ' 条采集记录';
+        });
+      }
+
       overview.platforms.forEach(function (platform) {
         var col = state.collected.cols[platform.key];
         if (!col) {
@@ -1484,6 +1561,13 @@
         var downloadBtn = h('button', {
           class: 'btn mini', type: 'button', disabled: true
         }, '下载');
+        var clearBtn = h('button', {
+          class: 'btn danger mini', type: 'button',
+          disabled: Number(platform.total || 0) === 0
+        }, '清空');
+        clearBtn.addEventListener('click', function () {
+          clearPlatform(platform.key);
+        });
         var selectAll = h('button', {
           class: 'btn ghost mini', type: 'button',
           onclick: function () { columnSelect(platform.key, 'all'); }
@@ -1502,17 +1586,18 @@
         downloadBtn.addEventListener('click', function () {
           startDownload(Array.from(col.selected));
         });
+        col.total = Number(platform.total || 0);
         col.refs = {
           count: h('span', { class: 'muted small' }, fmtNumber(platform.total)),
           list: listHost, pager: pagerHost,
-          exportBtn: exportBtn, downloadBtn: downloadBtn
+          exportBtn: exportBtn, downloadBtn: downloadBtn, clearBtn: clearBtn
         };
         grid.appendChild(h('div', { class: 'card platform-col' },
           h('div', { class: 'col-head' },
             h('span', { class: 'row-title' }, platform.name),
             col.refs.count),
           h('div', { class: 'col-tools' }, selectAll, invert, selectNone),
-          h('div', { class: 'col-tools' }, exportBtn, downloadBtn),
+          h('div', { class: 'col-tools' }, exportBtn, downloadBtn, clearBtn),
           listHost,
           pagerHost));
       });
@@ -1523,6 +1608,8 @@
       downloadSelected.addEventListener('click', function () {
         startDownload(allSelectedKeys());
       });
+      deleteSelected.addEventListener('click', removeSelected);
+      clearAll.addEventListener('click', clearEverything);
 
       search.addEventListener('input', function () {
         clearTimeout(searchTimer);
@@ -1536,7 +1623,7 @@
       root.replaceChildren(
         h('div', { class: 'card', style: 'margin-bottom:12px' },
           h('div', { class: 'toolbar' },
-            exportSelected, downloadSelected,
+            exportSelected, downloadSelected, deleteSelected, clearAll,
             h('span', { class: 'spacer' }), info),
           h('div', { class: 'toolbar', style: 'margin-top:8px' },
             search, formatBoxes)),
