@@ -33,6 +33,7 @@
     artifacts: { tab: 'comments' },
     netdisk: { tab: 'backup' },
     audio: { order: '', asc: true, selected: new Set() },
+    summaryHandoff: null,
     organize: { order: '', asc: true, selected: new Set() },
     rename: { order: '', asc: true },
     video: { tab: 'convert', order: '', asc: true, selected: new Set() },
@@ -3205,18 +3206,168 @@
     });
   }
 
-function renderLivestreamSummary(root) {
+  function createSummaryTcdocForward(text, sourceName, onBusyChange) {
+    var hasText = !!String(text || '').trim();
+    var openBtn = h('button', { class: 'btn', type: 'button', disabled: !hasText },
+      '转发到腾讯文档');
+    var panel = h('div');
+    var wrapper = h('div', { style: 'margin-top:12px;min-width:0' }, openBtn, panel);
+    var preview = null;
+    var submittedOldValue = null;
+    var busy = false;
+    var query = h('input', { class: 'input grow', type: 'text',
+      maxlength: 200, placeholder: '日期、标题或账号（可选）' });
+    var search = h('button', { class: 'btn', type: 'button' }, '重新匹配');
+    var rows = h('select', { class: 'select grow', 'aria-label': '选择直播记录',
+      style: 'width:100%;max-width:100%;min-width:0' });
+    var oldValue = h('pre', { class: 'log-box', style: 'max-height:180px' });
+    var newValue = h('pre', { class: 'log-box', style: 'max-height:260px' }, text);
+    var message = h('div', { class: 'muted small', role: 'status',
+      'aria-live': 'polite', style: 'margin:8px 0' });
+    var apply = h('button', { class: 'btn primary', type: 'button', disabled: true },
+      '确认写入此记录');
+    var jobHost = h('div');
+
+    function recordLabel(row) {
+      return row.label || [row.date, row.title, row.account, row.platform, row.record_id]
+        .filter(Boolean).join(' · ');
+    }
+    function setBusy(value) {
+      if (busy === value) return;
+      busy = value;
+      if (onBusyChange) onBusyChange(value);
+    }
+    function selectedRow() {
+      return preview && (preview.rows || []).find(function (row) {
+        return row.record_id === rows.value;
+      });
+    }
+    function sync() {
+      openBtn.disabled = busy || !hasText;
+      search.disabled = busy;
+      query.disabled = busy;
+      rows.disabled = busy || !preview;
+      var row = selectedRow();
+      oldValue.textContent = row ? (row.old_value || '（空）')
+        : submittedOldValue !== null ? submittedOldValue : '请先选择一条直播记录';
+      apply.disabled = busy || !row || !preview.refresh || !preview.refresh.allowed;
+    }
+    function prepare() {
+      if (busy) return;
+      setBusy(true);
+      preview = null;
+      submittedOldValue = null;
+      rows.replaceChildren(h('option', { value: '' }, '正在读取直播记录…'));
+      message.textContent = '正在核对刷新门禁并读取候选记录…';
+      sync();
+      post('/api/tools/livestream-summary/tcdoc/preview', {
+        text: text, source_name: sourceName || '', query: query.value.trim()
+      }).then(function (result) {
+        watchJob(jobHost, result.job, function (job) {
+          preview = job.result || {};
+          rows.replaceChildren(h('option', { value: '' }, '请选择目标直播记录'));
+          (preview.rows || []).forEach(function (row) {
+            rows.appendChild(h('option', { value: row.record_id },
+              recordLabel(row)));
+          });
+          newValue.textContent = preview.new_value || text;
+          var refresh = preview.refresh || {};
+          message.textContent = !refresh.allowed
+            ? (refresh.message || '请先在腾讯文档页完成同步前刷新，再重新匹配。')
+            : ((preview.rows || []).length
+              ? '核对记录及旧值后，确认替换 AI 摘要。'
+              : '没有匹配记录，请更换查询条件后重新匹配。');
+        }, { cancelable: true, indeterminate: true,
+          onSettled: function (job) {
+            setBusy(false);
+            if (job.status === 'error') message.textContent = '预览失败：' + job.error;
+            if (job.status === 'cancelled') message.textContent = '预览已取消';
+            sync();
+          },
+          onPollError: function (_error, retry) { setTimeout(retry, 1400); }
+        });
+      }).catch(function (error) {
+        setBusy(false);
+        message.textContent = '预览失败：' + error.message;
+        sync();
+      });
+    }
+    openBtn.addEventListener('click', function () {
+      if (!panel.childNodes.length) {
+        panel.appendChild(h('div', { class: 'muted small', style: 'margin:8px 0' },
+          '封茗囧菌数据汇总库 / 直播记录 / AI 摘要'));
+        panel.appendChild(h('div', { class: 'toolbar' }, query, search));
+        panel.appendChild(rows);
+        panel.appendChild(message);
+        panel.appendChild(h('div', { class: 'muted small' }, '原 AI 摘要'));
+        panel.appendChild(oldValue);
+        panel.appendChild(h('div', { class: 'muted small' }, '本次写入'));
+        panel.appendChild(newValue);
+        panel.appendChild(apply);
+        panel.appendChild(jobHost);
+      }
+      prepare();
+    });
+    search.addEventListener('click', prepare);
+    rows.addEventListener('change', sync);
+    apply.addEventListener('click', function () {
+      var row = selectedRow();
+      if (apply.disabled || !row || !preview) return;
+      if (!window.confirm('确认替换直播记录的 AI 摘要\n\n'
+          + recordLabel(row) + '\n\n请核对上方原值与本次总结，确认后写入。')) return;
+      var payload = { preview_id: preview.preview_id, record_id: row.record_id,
+        confirmed: true };
+      submittedOldValue = row.old_value || '（空）';
+      preview = null;
+      setBusy(true);
+      message.textContent = '正在写入并读回核对…';
+      sync();
+      post('/api/tools/livestream-summary/tcdoc/apply', payload).then(function (result) {
+        watchJob(jobHost, result.job, function (job) {
+          var outcome = job.result || {};
+          message.textContent = outcome.summary || (outcome.verified
+            ? 'AI 摘要已写入并读回确认' : '结果未确认，请先核对腾讯文档。');
+          toast(message.textContent, outcome.verified ? 'success' : 'warning');
+        }, { indeterminate: true,
+          onSettled: function (job) {
+            setBusy(false);
+            if (job.status === 'error') {
+              message.textContent = '写入未完成：' + job.error + '。请核对后重新匹配。';
+            }
+            sync();
+          },
+          onPollError: function (_error, retry) {
+            message.textContent = '正在恢复任务状态查询，请勿重复提交。';
+            setTimeout(retry, 1400);
+          }
+        });
+      }).catch(function () {
+        setBusy(false);
+        message.textContent = '提交状态未确认，请先核对腾讯文档，再重新匹配。';
+        sync();
+      });
+    });
+    return wrapper;
+  }
+
+  function renderLivestreamSummary(root) {
+    var handoff = state.summaryHandoff;
+    var overviewUrl = '/api/livestream-summary' + (handoff && handoff.rel
+      ? '?rel=' + encodeURIComponent(handoff.rel) : '');
     setLoading(root, '正在读取转录文件与总结设置…');
-    api('/api/livestream-summary').then(function (data) {
+    api(overviewUrl).then(function (data) {
       root.replaceChildren();
       var settings = data.settings || {};
       var transcripts = data.transcripts || [];
       var saved = data.saved || [];
+      if (state.summaryHandoff === handoff) state.summaryHandoff = null;
+      var handoffReady = false;
 
-      var fileSelect = h('select', { class: 'select grow' });
+      var fileSelect = h('select', { class: 'select grow',
+        style: 'flex:1 1 220px;min-width:0;max-width:100%;box-sizing:border-box' });
       if (!transcripts.length) {
         fileSelect.appendChild(h('option', { value: '' },
-          data.work_dir ? '工作文件夹内没有转录文件（TXT / SRT）'
+          data.work_dir_set ? '工作文件夹内没有转录文件（TXT / SRT）'
             : '未设置工作文件夹'));
         fileSelect.disabled = true;
       } else {
@@ -3224,6 +3375,10 @@ function renderLivestreamSummary(root) {
           fileSelect.appendChild(h('option', { value: item.rel },
             item.name + '（' + item.mtime + '）'));
         });
+        if (handoff) {
+          handoffReady = transcripts.some(function (item) { return item.rel === handoff.rel; });
+          fileSelect.value = handoffReady ? handoff.rel : '';
+        }
       }
       var modeSel = h('select', { class: 'select' },
         h('option', { value: 'ai' }, '模型接口'),
@@ -3238,9 +3393,43 @@ function renderLivestreamSummary(root) {
       var resultHost = h('div');
       var running = false;
       var fetchingModels = false;
+      var forwardJobs = 0;
+      var savedLoadSeq = 0;
       var summaryStartedAt = null;
       var summaryTimer = null;
       var summaryStatus = '空闲';
+      var operationStorageKey = 'fmjj.livestream-summary.operation';
+      var activeOperation = null;
+      var selectedConversationId = '';
+      var selectedConversation = null;
+      var historySelectionVersion = 0;
+      var historyLoadVersion = 0;
+      var conversationDrafts = Object.create(null);
+
+      function rememberOperation(operation) {
+        activeOperation = operation;
+        try {
+          sessionStorage.setItem(operationStorageKey, JSON.stringify({
+            job: operation.job, kind: operation.kind,
+            conversation_id: operation.conversation_id || '', created: operation.created
+          }));
+        } catch (_error) { /* 浏览器禁用存储时仍可在本页等待。 */ }
+      }
+      function forgetOperation(jobId) {
+        if (activeOperation && activeOperation.job === jobId) activeOperation = null;
+        try {
+          var stored = JSON.parse(sessionStorage.getItem(operationStorageKey) || 'null');
+          if (stored && stored.job === jobId) sessionStorage.removeItem(operationStorageKey);
+        } catch (_error) { /* 不影响任务结果。 */ }
+      }
+
+      function summaryForward(text, sourceName) {
+        return createSummaryTcdocForward(text, sourceName, function (busy) {
+          forwardJobs = Math.max(0, forwardJobs + (busy ? 1 : -1));
+          if (busy) savedLoadSeq += 1;
+          syncMode();
+        });
+      }
 
       function renderSummaryStatus() {
         if (summaryStartedAt === null) {
@@ -3275,16 +3464,82 @@ function renderLivestreamSummary(root) {
         }, 1000);
       }
 
+      function attachSummaryJob(operation) {
+        running = true;
+        rememberOperation(operation);
+        startBtn.textContent = '总结中…';
+        startSummaryClock('总结中…');
+        if (operation.created) summaryStartedAt = Number(operation.created) * 1000;
+        syncMode();
+        watchJob(jobHost, operation.job, function (job) {
+          var outcome = job.result || {};
+          stopSummaryClock(outcome.summary || '已完成');
+          toast(outcome.summary || '总结完成',
+            outcome.export_error || (outcome.problems && outcome.problems.length) ? 'warning' : 'success');
+          var stats = outcome.stats || {};
+          var info = h('div', { class: 'muted small', style: 'margin:8px 0' });
+          info.textContent = [outcome.name,
+            stats.input_mode === 'full_text' ? '全文总结' : '',
+            stats.requests ? stats.requests + ' 次请求' : '',
+            stats.chars ? stats.chars + ' 字' : '',
+            stats.date ? '日期 ' + stats.date : ''].filter(Boolean).join(' · ');
+          resultHost.replaceChildren(h('div', { class: 'card' },
+            h('div', { class: 'row-title', style: 'margin-bottom:6px' }, '总结结果'), info,
+            h('pre', { class: 'log-box', style: 'max-height:420px' }, outcome.text || ''),
+            outcome.export_error ? h('div', { class: 'badge warn' },
+              '会话已保存，TXT 导出失败。可在历史会话中查看完整内容。') : null,
+            (outcome.problems && outcome.problems.length)
+              ? h('div', { class: 'muted small', style: 'margin-top:6px;color:var(--danger)' },
+                '格式校验：' + outcome.problems.join('；')) : null,
+            (String(outcome.text || '').trim() && !(outcome.problems && outcome.problems.length))
+              ? summaryForward(outcome.text, outcome.source_name || outcome.name) : null));
+          refreshHistory().then(function () {
+            if (historyCard.isConnected && outcome.conversation_id
+                && (operation.selectionVersion === undefined
+                  || operation.selectionVersion === historySelectionVersion)) {
+              loadConversation(outcome.conversation_id);
+            }
+          });
+          refreshSaved();
+        }, {
+          cancelable: true, indeterminate: true, preserveCancelledProgress: true,
+          preserveErrorProgress: true, clearPollErrorOnSuccess: true,
+          onSettled: function (job) {
+            forgetOperation(operation.job);
+            running = false;
+            startBtn.textContent = '开始总结';
+            syncMode();
+            if (job.status === 'error') {
+              stopSummaryClock('失败');
+              toast('总结失败：' + (job.error || '未知错误'), 'error');
+            } else if (job.status === 'cancelled') stopSummaryClock('已取消');
+          },
+          onPollError: function (error, retry) {
+            if (/任务不存在/.test(error.message || '')) {
+              forgetOperation(operation.job);
+              running = false;
+              startBtn.textContent = '开始总结';
+              stopSummaryClock('任务记录已失效，请查看历史会话');
+              syncMode();
+              refreshHistory();
+            } else setTimeout(retry, 1400);
+          }
+        });
+      }
+
       startBtn.addEventListener('click', function () {
-        if (running || fetchingModels) return;
+        if (running || fetchingModels || forwardJobs) return;
         if (!fileSelect.value) {
           toast('请先选择转录文件', 'warning');
           return;
         }
+        var request = { rel: fileSelect.value, mode: modeSel.value };
+        var requestedSelectionVersion = historySelectionVersion;
         running = true;
+        syncMode();
         startBtn.disabled = true;
         startBtn.textContent = '总结中…';
-        startSummaryClock(modeSel.value === 'rule'
+        startSummaryClock(request.mode === 'rule'
           ? '本地规则总结中…' : '全文总结中…');
         resultHost.replaceChildren();
         modeSel.disabled = true;
@@ -3292,61 +3547,10 @@ function renderLivestreamSummary(root) {
         testBtn.disabled = true;
         localForm.setDisabled(true);
         persistSettings().then(function () {
-          return post('/api/tools/livestream-summary/run', {
-            rel: fileSelect.value, mode: modeSel.value
-          });
+          return post('/api/tools/livestream-summary/run', request);
         }).then(function (result) {
-          watchJob(jobHost, result.job, function (job) {
-            var outcome = job.result || {};
-            stopSummaryClock(outcome.summary || '已完成');
-            toast(outcome.summary || '总结完成',
-              outcome.problems && outcome.problems.length ? 'warning' : 'success');
-            var stats = outcome.stats || {};
-            var info = h('div', { class: 'muted small', style: 'margin:8px 0' });
-            info.textContent = [
-              outcome.name,
-              stats.input_mode === 'full_text' ? '全文总结' : '',
-              stats.requests ? stats.requests + ' 次请求' : '',
-              stats.chars ? stats.chars + ' 字' : '',
-              stats.date ? '日期 ' + stats.date : ''
-            ].filter(Boolean).join(' · ');
-            resultHost.replaceChildren(
-              h('div', { class: 'card' },
-                h('div', { class: 'row-title', style: 'margin-bottom:6px' },
-                  '总结结果'),
-                info,
-                h('pre', {
-                  class: 'log-box', style: 'max-height:420px'
-                }, outcome.text || ''),
-                (outcome.problems && outcome.problems.length)
-                  ? h('div', { class: 'muted small',
-                    style: 'margin-top:6px;color:var(--danger,#c62828)' },
-                    '格式校验：' + outcome.problems.join('；'))
-                  : null));
-          }, {
-            cancelable: true,
-            indeterminate: true,
-            preserveCancelledProgress: true,
-            preserveErrorProgress: true,
-            clearPollErrorOnSuccess: true,
-            onSettled: function (job) {
-              running = false;
-              startBtn.disabled = false;
-              startBtn.textContent = '开始总结';
-              modeSel.disabled = false;
-              saveBtn.disabled = false;
-              syncMode();
-              if (job.status === 'error') {
-                stopSummaryClock('失败');
-                toast('总结失败：' + (job.error || '未知错误'), 'error');
-              } else if (job.status === 'cancelled') {
-                stopSummaryClock('已取消');
-              }
-            },
-            onPollError: function (_error, retry) {
-              setTimeout(retry, 1400);
-            }
-          });
+          attachSummaryJob({job: result.job, kind: 'livestream_summary',
+            created: Date.now() / 1000, selectionVersion: requestedSelectionVersion});
         }).catch(function (error) {
           running = false;
           startBtn.disabled = false;
@@ -3365,11 +3569,10 @@ function renderLivestreamSummary(root) {
           h('span', { class: 'muted small' }, '模式'), modeSel,
           startBtn, statusText),
         h('div', { class: 'muted small', style: 'margin-top:6px' },
-          '工作目录：' + (data.work_dir || '未设置')
-          + ' · 输出：' + (data.output_dir || '-')
-          + ' · 结果会自动保存到输出目录。'),
+          (data.work_dir_set ? '已配置工作目录' : '未配置工作目录')
+          + ' · 每次总结新建会话，并另存 TXT；同名结果自动编号。'),
         h('div', { class: 'muted small', style: 'margin-top:6px' },
-          '模型总结提交完整转录，运行中显示当前阶段与已用时间。'),
+          '模型总结提交完整转录。历史会话保留原文、初次总结与后续问答，可选择后继续聊天。'),
         jobHost, resultHost));
 
       var baseInput = h('input', {
@@ -3438,7 +3641,8 @@ function renderLivestreamSummary(root) {
         localForm.element,
         h('div', { class: 'muted small', style: 'margin-top:8px' },
           '模块和模型请在全局设置中按需准备；CPU 线程数填 0 表示自动，GPU 层数只在 GPU 模式生效。'));
-      var cloudFields = h('div', { class: 'form-grid' },
+      var cloudFields = h('div', { class: 'form-grid',
+        style: 'min-width:0;grid-template-columns:repeat(auto-fill,minmax(min(210px,100%),1fr))' },
         h('label', null, h('span', { class: 'muted small' }, '接口格式'), apiFormatSelect),
         h('label', null, h('span', { class: 'muted small' }, '接口地址'), baseInput),
         modelField,
@@ -3510,24 +3714,28 @@ function renderLivestreamSummary(root) {
         });
       }
       function syncMode() {
+        var locked = running || fetchingModels || forwardJobs > 0;
+        fileSelect.disabled = locked || !transcripts.length;
         cloudConfig.hidden = modeSel.value !== 'ai';
         cloudConfig.classList.toggle('hidden', modeSel.value !== 'ai');
         [apiFormatSelect, baseInput, modelSelect, modelInput, keyInput].forEach(function (input) {
-          input.disabled = modeSel.value !== 'ai' || running || fetchingModels;
+          input.disabled = modeSel.value !== 'ai' || locked;
         });
-        fetchModelsBtn.disabled = modeSel.value !== 'ai' || running || fetchingModels;
+        fetchModelsBtn.disabled = modeSel.value !== 'ai' || locked;
         localBox.hidden = modeSel.value !== 'local';
         localBox.classList.toggle('hidden', modeSel.value !== 'local');
-        localForm.setDisabled(modeSel.value !== 'local' || running);
-        testBtn.disabled = modeSel.value === 'rule' || running || fetchingModels;
-        saveBtn.disabled = running || fetchingModels;
-        modeSel.disabled = running || fetchingModels;
-        startBtn.disabled = running || fetchingModels;
+        localForm.setDisabled(modeSel.value !== 'local' || locked);
+        testBtn.disabled = modeSel.value === 'rule' || locked;
+        saveBtn.disabled = locked;
+        modeSel.disabled = locked;
+        startBtn.disabled = locked;
+        savedSelect.disabled = forwardJobs > 0 || !saved.length;
+        updateChatControls();
       }
       modeSel.addEventListener('change', syncMode);
 
       fetchModelsBtn.addEventListener('click', function () {
-        if (running || fetchingModels) return;
+        if (running || fetchingModels || forwardJobs) return;
         fetchingModels = true;
         fetchModelsBtn.textContent = '获取中…';
         modelStatus.textContent = '正在获取模型列表…';
@@ -3575,7 +3783,7 @@ function renderLivestreamSummary(root) {
       });
 
       testBtn.addEventListener('click', function () {
-        if (running || fetchingModels) return;
+        if (running || fetchingModels || forwardJobs) return;
         running = true;
         startBtn.disabled = true;
         modeSel.disabled = true;
@@ -3621,7 +3829,8 @@ function renderLivestreamSummary(root) {
       }
 
       var savedHost = h('div');
-      var savedSelect = h('select', { class: 'select grow' });
+      var savedSelect = h('select', { class: 'select grow',
+        style: 'min-width:0;max-width:100%;box-sizing:border-box' });
       if (!saved.length) {
         savedSelect.appendChild(h('option', { value: '' }, '暂无已保存总结'));
         savedSelect.disabled = true;
@@ -3632,8 +3841,240 @@ function renderLivestreamSummary(root) {
         });
       }
 
-      var grid = h('div', { class: 'grid cols-2' });
-      grid.appendChild(h('div', { class: 'card' },
+      var historyOffset = 0;
+      var historyLimit = 20;
+      var historyTotal = 0;
+      var historyQuery = '';
+      var historyListVersion = 0;
+      var historySearch = h('input', { class: 'input grow', type: 'search',
+        placeholder: '搜索会话标题、转录文件名', maxlength: 300,
+        'aria-label': '搜索历史会话' });
+      var historySearchBtn = h('button', { class: 'btn', type: 'button' }, '搜索');
+      var historyReload = h('button', { class: 'btn', type: 'button' }, '刷新历史');
+      var historySelect = h('select', { class: 'select grow',
+        'aria-label': '选择历史会话' });
+      var historyPrev = h('button', { class: 'btn', type: 'button' }, '上一页');
+      var historyNext = h('button', { class: 'btn', type: 'button' }, '下一页');
+      var historyCount = h('span', { class: 'muted small', role: 'status',
+        'aria-live': 'polite' });
+      var historyMeta = h('div', { class: 'muted small', style: 'margin:8px 0' });
+      var historyContent = h('div', { class: 'muted small' },
+        '选择一次历史会话，即可查看原文、初次总结和后续问答。');
+      var chatInput = h('textarea', { class: 'input', rows: 4, maxlength: 100000,
+        style: 'width:100%;resize:vertical', placeholder: '针对这次直播继续提问…',
+        'aria-label': '续聊内容' });
+      var chatSend = h('button', { class: 'btn primary', type: 'button' }, '发送续聊');
+      var chatHint = h('span', { class: 'muted small', role: 'status', 'aria-live': 'polite' });
+      var chatJobHost = h('div');
+      var historyCard = h('section', { class: 'card', style: 'margin-bottom:12px',
+        'aria-label': '历史会话与续聊' },
+        h('div', { class: 'row-title', style: 'margin-bottom:8px' }, '历史会话与续聊'),
+        h('div', { class: 'toolbar' }, historySearch, historySearchBtn, historyReload),
+        h('div', { class: 'toolbar' }, historySelect, historyPrev, historyNext, historyCount),
+        historyMeta, historyContent,
+        h('div', { style: 'margin-top:12px' }, chatInput),
+        h('div', { class: 'toolbar', style: 'margin-top:8px' }, chatSend, chatHint), chatJobHost);
+
+      function updateChatControls() {
+        if (!chatSend) return;
+        chatSend.disabled = !selectedConversation || running || fetchingModels || forwardJobs > 0
+          || modeSel.value === 'rule' || !chatInput.value.trim();
+        chatHint.textContent = running || forwardJobs > 0 ? '任务运行中；可浏览历史，草稿会保留在当前页面。'
+          : !selectedConversation ? '请先选择历史会话。'
+          : modeSel.value === 'rule' ? '继续聊天请选择“模型接口”或“本地模型”。'
+          : '使用当前模型设置，提交本次原文和完整问答上下文。';
+      }
+      function saveConversationDraft() {
+        if (selectedConversationId) conversationDrafts[selectedConversationId] = chatInput.value;
+      }
+      chatInput.addEventListener('input', function () {
+        saveConversationDraft();
+        updateChatControls();
+      });
+      function selectHistoryOption(id, title) {
+        if (!Array.from(historySelect.options).some(function (option) { return option.value === id; })) {
+          historySelect.appendChild(h('option', { value: id }, title || '当前会话'));
+        }
+        historySelect.value = id;
+      }
+      function renderConversation(detail) {
+        historyMeta.textContent = [detail.title, detail.source_name,
+          '创建 ' + (detail.created_at || ''), '更新 ' + (detail.updated_at || '')]
+          .filter(Boolean).join(' · ');
+        var source = h('details', { style: 'margin:8px 0' },
+          h('summary', null, '查看原始转录'),
+          h('pre', { class: 'log-box', style: 'max-height:420px' }, detail.transcript || ''));
+        var content = [source, h('div', { class: 'row-title', style: 'margin:12px 0 6px' }, '初次总结'),
+          h('pre', { class: 'log-box', style: 'max-height:420px' }, detail.summary || '')];
+        var followups = (detail.messages || []).filter(function (message, index) {
+          return message.kind ? message.kind === 'followup' : index >= 2;
+        });
+        if (!followups.length) content.push(h('div', { class: 'muted small', style: 'margin-top:8px' },
+          '这次会话还没有后续问答。'));
+        followups.forEach(function (message) {
+          content.push(h('div', { style: 'margin-top:12px' },
+            h('div', { class: 'row-title', style: 'margin-bottom:6px' },
+              (message.role === 'user' ? '你' : '助手') +
+              (message.created_at ? ' · ' + message.created_at : '')),
+            h('pre', { class: 'log-box', style: 'max-height:420px' }, message.content || '')));
+        });
+        if (detail.export_error) content.unshift(h('div', { class: 'badge warn' },
+          '会话已保存；TXT 导出失败，完整内容可在此查看。'));
+        historyContent.replaceChildren.apply(historyContent, content);
+      }
+      function loadConversation(id) {
+        saveConversationDraft();
+        selectedConversationId = String(id || '');
+        selectedConversation = null;
+        historySelectionVersion += 1;
+        var requestVersion = ++historyLoadVersion;
+        chatInput.value = conversationDrafts[selectedConversationId] || '';
+        historyMeta.textContent = '';
+        updateChatControls();
+        if (!selectedConversationId) {
+          historyContent.replaceChildren(h('span', null, '请选择历史会话。'));
+          return Promise.resolve();
+        }
+        selectHistoryOption(selectedConversationId);
+        setLoading(historyContent, '正在读取完整会话…');
+        return api('/api/livestream-summary/conversation?id=' + encodeURIComponent(selectedConversationId))
+          .then(function (detail) {
+            if (requestVersion !== historyLoadVersion || !historyCard.isConnected) return;
+            selectedConversation = detail;
+            selectHistoryOption(detail.id, detail.title);
+            renderConversation(detail);
+            updateChatControls();
+          }).catch(function (error) {
+            if (requestVersion !== historyLoadVersion || !historyCard.isConnected) return;
+            setError(historyContent, error, function () { loadConversation(selectedConversationId); });
+            updateChatControls();
+          });
+      }
+      function refreshHistory() {
+        var requestVersion = ++historyListVersion;
+        historyCount.textContent = '读取中…';
+        return api('/api/livestream-summary/conversations?q=' + encodeURIComponent(historyQuery)
+          + '&offset=' + historyOffset + '&limit=' + historyLimit).then(function (result) {
+          if (requestVersion !== historyListVersion || !historyCard.isConnected) return;
+          var items = result.items || [];
+          historyTotal = Number(result.total) || 0;
+          if (!items.length && historyOffset > 0) {
+            historyOffset = Math.max(0, historyOffset - historyLimit);
+            return refreshHistory();
+          }
+          historySelect.replaceChildren(h('option', { value: '' },
+            items.length ? '请选择历史会话' : historyQuery ? '没有匹配会话' : '暂无历史会话'));
+          items.forEach(function (item) {
+            historySelect.appendChild(h('option', { value: item.id },
+              (item.title || item.source_name || '直播总结') + '（' + (item.updated_at || item.created_at || '') + '）'));
+          });
+          if (selectedConversationId) selectHistoryOption(selectedConversationId,
+            selectedConversation ? selectedConversation.title : '当前会话');
+          historyPrev.disabled = historyOffset === 0;
+          historyNext.disabled = historyOffset + historyLimit >= historyTotal;
+          historyCount.textContent = historyTotal ? '第 ' + (Math.floor(historyOffset / historyLimit) + 1)
+            + ' 页 · 共 ' + historyTotal + ' 次会话' : '共 0 次会话';
+          return result;
+        }).catch(function (error) {
+          if (requestVersion === historyListVersion) historyCount.textContent = '历史读取失败：' + error.message;
+        });
+      }
+      function searchHistory() {
+        historyQuery = historySearch.value.trim();
+        historyOffset = 0;
+        refreshHistory();
+      }
+      historySelect.addEventListener('change', function () { loadConversation(historySelect.value); });
+      historySearchBtn.addEventListener('click', searchHistory);
+      historySearch.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter') { event.preventDefault(); searchHistory(); }
+      });
+      historyReload.addEventListener('click', function () {
+        refreshHistory();
+        if (selectedConversationId) loadConversation(selectedConversationId);
+      });
+      historyPrev.addEventListener('click', function () {
+        historyOffset = Math.max(0, historyOffset - historyLimit); refreshHistory();
+      });
+      historyNext.addEventListener('click', function () {
+        if (historyOffset + historyLimit < historyTotal) { historyOffset += historyLimit; refreshHistory(); }
+      });
+      function attachChatJob(operation, submittedText) {
+        running = true;
+        rememberOperation(operation);
+        chatSend.textContent = '续聊中…';
+        syncMode();
+        watchJob(chatJobHost, operation.job, function (job) {
+          var id = operation.conversation_id;
+          if (submittedText !== undefined && conversationDrafts[id] === submittedText) {
+            conversationDrafts[id] = '';
+            if (selectedConversationId === id && chatInput.value === submittedText) chatInput.value = '';
+          }
+          toast((job.result || {}).summary || '续聊完成，问答已保存', 'success');
+          if (selectedConversationId === id) loadConversation(id);
+          refreshHistory();
+        }, { cancelable: true, indeterminate: true, preserveCancelledProgress: true,
+          preserveErrorProgress: true, clearPollErrorOnSuccess: true,
+          onSettled: function (job) {
+            forgetOperation(operation.job);
+            running = false;
+            chatSend.textContent = '发送续聊';
+            syncMode();
+            if (job.status === 'error') {
+              toast('续聊失败，草稿已保留：' + (job.error || '未知错误'), 'error');
+              if (selectedConversationId === operation.conversation_id) loadConversation(selectedConversationId);
+            } else if (job.status === 'cancelled') toast('已取消续聊，草稿已保留。', 'warning');
+          },
+          onPollError: function (error, retry) {
+            if (/任务不存在/.test(error.message || '')) {
+              forgetOperation(operation.job);
+              running = false;
+              chatSend.textContent = '发送续聊';
+              syncMode();
+              refreshHistory();
+              if (selectedConversationId) loadConversation(selectedConversationId);
+            } else setTimeout(retry, 1400);
+          }
+        });
+      }
+      chatSend.addEventListener('click', function () {
+        if (running || fetchingModels || forwardJobs || !selectedConversation || !chatInput.value.trim()) return;
+        if (modeSel.value === 'rule') { toast('继续聊天请选择模型接口或本地模型。', 'warning'); return; }
+        saveConversationDraft();
+        var id = selectedConversationId;
+        var revision = selectedConversation.revision;
+        var submittedText = chatInput.value;
+        running = true;
+        syncMode();
+        persistSettings().then(function () {
+          return post('/api/tools/livestream-summary/chat', {conversation_id: id,
+            revision: revision, text: submittedText, mode: modeSel.value});
+        }).then(function (result) {
+          attachChatJob({job: result.job, kind: 'livestream_summary_chat',
+            conversation_id: id, created: Date.now() / 1000}, submittedText);
+        }).catch(function (error) {
+          running = false;
+          syncMode();
+          toast('续聊未启动，草稿已保留：' + error.message, 'error');
+        });
+      });
+      function refreshSaved() {
+        return api('/api/livestream-summary').then(function (latest) {
+          if (!historyCard.isConnected) return;
+          var previousName = savedSelect.value;
+          saved = latest.saved || [];
+          savedSelect.replaceChildren();
+          savedSelect.disabled = forwardJobs > 0 || !saved.length;
+          if (!saved.length) savedSelect.appendChild(h('option', {value: ''}, '暂无已保存总结'));
+          saved.forEach(function (item) {
+            savedSelect.appendChild(h('option', {value: item.name}, item.name + '（' + item.mtime + '）'));
+          });
+          if (saved.some(function (item) { return item.name === previousName; })) savedSelect.value = previousName;
+        }).catch(function () { /* 会话已保存，旧 TXT 列表可稍后刷新。 */ });
+      }
+
+      var grid = h('div', { class: 'grid cols-2', style: 'min-width:0;max-width:100%' });
+      grid.appendChild(h('div', { class: 'card', style: 'min-width:0;max-width:100%' },
         h('div', { class: 'row-title', style: 'margin-bottom:8px' },
           '模型设置'),
         cloudConfig,
@@ -3644,32 +4085,69 @@ function renderLivestreamSummary(root) {
           : settings.mode === 'local' ? '本地模型（CPU / GPU）' : '模型接口'),
         settingsHost));
       syncMode();
-      grid.appendChild(h('div', { class: 'card' },
+      grid.appendChild(h('div', { class: 'card', style: 'min-width:0;max-width:100%' },
         h('div', { class: 'row-title', style: 'margin-bottom:8px' },
-          '已保存总结'),
+          'TXT 总结预览'),
         h('div', { class: 'toolbar' }, savedSelect,
-          h('span', { class: 'muted small' }, '只读预览')),
+          h('span', { class: 'muted small' }, '查看并转发')),
+        h('div', { class: 'muted small', style: 'margin-bottom:8px' },
+          '旧 TXT 仍可查看；没有原始会话的文件不能恢复续聊。'),
         savedHost));
 
       function loadSaved(name) {
-        if (!name) return;
+        if (!name || forwardJobs) return;
+        var seq = ++savedLoadSeq;
         setLoading(savedHost, '正在读取总结…');
         api('/api/livestream-summary/saved?name=' + encodeURIComponent(name))
           .then(function (result) {
+            if (seq !== savedLoadSeq || forwardJobs) return;
             savedHost.replaceChildren(
               h('div', { class: 'muted small', style: 'margin:8px 0 6px' },
                 result.name + ' · ' + fmtNumber(result.text.length) + ' 字'),
               h('pre', {
                 class: 'log-box', style: 'max-height:420px'
-              }, result.text));
+              }, result.text),
+              summaryForward(result.text || '', result.source_name || result.name));
           }).catch(function (error) {
+            if (seq !== savedLoadSeq || forwardJobs) return;
             setError(savedHost, error, function () { loadSaved(name); });
           });
       }
       savedSelect.addEventListener('change', function () {
         loadSaved(savedSelect.value);
       });
+      root.appendChild(historyCard);
       root.appendChild(grid);
+      [apiFormatSelect, baseInput, modelSelect, modelInput, keyInput].forEach(function (control) {
+        control.style.minWidth = '0';
+        control.style.maxWidth = '100%';
+        control.style.boxSizing = 'border-box';
+      });
+      refreshHistory();
+      var storedOperation = null;
+      try { storedOperation = JSON.parse(sessionStorage.getItem(operationStorageKey) || 'null'); }
+      catch (_error) { /* 忽略无效的浏览器任务标识。 */ }
+      var resumedOperation = data.active_job || storedOperation;
+      if (resumedOperation && /^[0-9a-f]{12}$/.test(resumedOperation.job || '')) {
+        if (resumedOperation.kind === 'livestream_summary_chat') {
+          if (resumedOperation.conversation_id) loadConversation(resumedOperation.conversation_id);
+          attachChatJob(resumedOperation);
+        } else if (resumedOperation.kind === 'livestream_summary') attachSummaryJob(resumedOperation);
+      }
+      if (savedSelect.value) loadSaved(savedSelect.value);
+      if (handoff) {
+        if (!handoffReady) {
+          summaryStatus = '本次转录文件未出现在工作目录中，请刷新后重新选择。';
+          renderSummaryStatus();
+          toast(summaryStatus, 'warning');
+        } else if (modeSel.value === 'rule') {
+          summaryStatus = '转录已接入，请选择模型接口或本地模型后开始总结。';
+          renderSummaryStatus();
+          toast(summaryStatus, 'info');
+        } else if (handoff.autoStart && startBtn.isConnected) {
+          startBtn.click();
+        }
+      }
     }).catch(function (error) {
       setError(root, error, function () { renderLivestreamSummary(root); });
     });
@@ -4704,6 +5182,7 @@ function renderLivestreamSummary(root) {
 
   function renderAudio(host) {
     host.replaceChildren();
+    var resultHost = h('div');
     setLoading(host, '正在读取工作目录…');
     Promise.all([
       api('/api/tools/audio/overview'),
@@ -4739,21 +5218,22 @@ function renderLivestreamSummary(root) {
       var selectedLabel = h('span', { class: 'muted small' });
       var selectAll = h('input', { type: 'checkbox' });
       var extract = h('button', { class: 'btn primary', type: 'button' }, '提取选中音频');
+      var transcribe = h('button', { class: 'btn', type: 'button' }, '转录并总结');
       var rescan = h('button', { class: 'btn', type: 'button' }, '刷新');
       var toolbar = h('div', { class: 'toolbar' },
         h('label', { class: 'muted small' }, selectAll, ' 全选'),
         selectedLabel,
         h('span', { style: 'flex:1' }),
-        rescan, extract);
+        rescan, transcribe, extract);
       host.appendChild(toolbar);
       var jobHost = h('div');
       var listHost = h('div');
-      var resultHost = h('div');
       host.appendChild(jobHost);
       host.appendChild(listHost);
       host.appendChild(resultHost);
 
       var running = false;
+      var transcribing = false;
       var columns = [
         { key: 'name', label: '文件名' },
         { key: 'dir', label: '目录' },
@@ -4763,7 +5243,11 @@ function renderLivestreamSummary(root) {
 
       function updateButtons() {
         extract.disabled = running || selected.size === 0;
-        extract.textContent = running ? '提取中…' : '提取选中音频';
+        extract.textContent = running && !transcribing ? '提取中…' : '提取选中音频';
+        transcribe.disabled = running || selected.size === 0;
+        transcribe.textContent = transcribing ? '转录中…' : '转录并总结';
+        rescan.disabled = running;
+        selectAll.disabled = running;
         selectedLabel.textContent = '已选 ' + selected.size + ' 个';
         selectAll.checked = sources.items.length > 0
           && selected.size === sources.items.length;
@@ -4818,6 +5302,61 @@ function renderLivestreamSummary(root) {
         selected.clear();
         renderAudio(host);
       });
+      function openTranscript(item) {
+        state.summaryHandoff = { rel: item.rel, autoStart: true };
+        navigate('livestream_summary');
+      }
+      transcribe.addEventListener('click', function () {
+        if (!selected.size || running) return;
+        var paths = Array.from(selected);
+        running = true;
+        transcribing = true;
+        resultHost.replaceChildren();
+        updateButtons();
+        post('/api/tools/livestream-summary/transcribe', { paths: paths }).then(function (data) {
+          watchJob(jobHost, data.job, function (job) {
+            var result = job.result || {};
+            var transcripts = result.transcripts || [];
+            toast(result.summary || '转录完成', result.failed ? 'warning' : 'success');
+            showResult(job);
+            if (!jobHost.isConnected || state.route !== 'audio') return;
+            if (paths.length === 1 && transcripts.length === 1 && !result.failed) {
+              openTranscript(transcripts[0]);
+              return;
+            }
+            if (transcripts.length) {
+              var choose = h('select', { class: 'select grow', 'aria-label': '选择本次转录' },
+                h('option', { value: '' }, '选择本次生成的转录文件'));
+              transcripts.forEach(function (item) {
+                choose.appendChild(h('option', { value: item.rel }, item.rel));
+              });
+              var go = h('button', { class: 'btn primary', type: 'button', disabled: true },
+                '总结此转录');
+              choose.addEventListener('change', function () { go.disabled = !choose.value; });
+              go.addEventListener('click', function () {
+                var item = transcripts.find(function (entry) { return entry.rel === choose.value; });
+                if (item) openTranscript(item);
+              });
+              resultHost.appendChild(h('div', { class: 'card', style: 'margin-top:12px' },
+                h('div', { class: 'toolbar' }, choose, go)));
+            }
+          }, { cancelable: true,
+            onSettled: function (job) {
+              running = false;
+              transcribing = false;
+              updateButtons();
+              if (job.status === 'cancelled') toast('转录已取消，已生成文件保留在原目录。', 'info');
+              if (job.status === 'error') toast('转录失败：' + job.error, 'error');
+            },
+            onPollError: function (_error, retry) { setTimeout(retry, 1400); }
+          });
+        }).catch(function (error) {
+          running = false;
+          transcribing = false;
+          updateButtons();
+          toast('转录失败：' + error.message, 'error');
+        });
+      });
       extract.addEventListener('click', function () {
         if (!selected.size || running) return;
         var paths = Array.from(selected);
@@ -4870,7 +5409,8 @@ function renderLivestreamSummary(root) {
           h('td', null, row.file || '-'),
           h('td', null, row.ok ? '成功' : '失败'),
           h('td', { class: 'muted small' },
-            row.ok ? (row.outputs || []).join('、') : (row.error || ''))));
+            row.ok ? (row.transcript ? row.transcript.rel : (row.outputs || []).join('、'))
+              : (row.error || ''))));
       });
       resultHost.replaceChildren(h('div', {
         class: 'card', style: 'margin-top:12px'

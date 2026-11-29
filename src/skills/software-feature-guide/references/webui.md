@@ -11,7 +11,7 @@
 - 启动：全局设置「WebUI 独立服务」卡片可启动 / 停止 / 打开浏览器 / 随软件启动；也可源码运行 `python main.py --webui --webui-port 8765`，打包版运行 `FengMingToolbox.exe --webui --webui-port 8765`。可选 `--webui-host`（默认 `127.0.0.1`）、`--webui-token`（不填则生成并写入 `config/webui_url.txt`），也可用环境变量 `FMJJ_WEBUI_TOKEN`。
 - 手机访问：设置页勾选「允许局域网访问」并重启 WebUI 后监听 `0.0.0.0`，手机与电脑同一 Wi-Fi 可访问；「手机二维码」生成含访问令牌的局域网链接，首次访问需在 Windows 防火墙提示中允许。公网访问使用「WebUI 公网访问（隧道）」卡片：Cloudflare 快速隧道提供临时 HTTPS 地址（需 cloudflared）；Tailscale 用私有网络（需登录，WebUI 需允许局域网，停止只清显示状态、不执行 `tailscale down`）；frp 需选择 frpc 配置文件（公网地址由服务器侧配置，可在配置里填公网地址用于显示）；不要把端口直接映射到公网。
 - 服务完全独立于桌面 Qt：只加载 `toolbox/webui` 的 Qt-free 服务端与原生 Web 前端，不创建窗口、不导出控件树；访问地址在启动输出和 `config/webui_url.txt` 中。深链可直达页面（如 `?token=...#/editor`），登录后会保留 `#/` 路由并移除令牌。Web 前端沿用 `ui-visual-spec` 的字号阶梯、圆角档位与侧栏尺寸（侧栏 228 / 窄屏 200、导航 8×11、按钮 / 导航圆角 8、卡片 12、工具卡 10），颜色取 `theme.py` 语义令牌（只改 WebUI CSS，不动 `theme.py` / QSS）。
-- 架构边界（强制隔离）：WebUI 是 L2 显示层，只做参数校验、DTO/HTTP 适配与界面状态；业务查询、扫描、导出等用例统一放在 `toolbox/` 的独立 L3 Web 中间层（`webui_tools.py`、`asset_query.py`、`live_record_status.py`、`webui_modules.py`），与桌面端用例分文件、分进程隔离。中间层主要依赖 L4 引擎与 L5 设施，也可无环复用共享 L3 用例、DTO 与业务服务；禁止 `PySide6`/`gui_qt`，不反向调用桌面页面；为 WebUI 加能力默认不改桌面行为；WebUI 崩溃不影响桌面实例；验证一律用隔离副本。详见 `layering-contract` 的「WebUI 中间层隔离」。
+- 架构边界（强制隔离）：WebUI 任务仅可修改 L2 展示、交互、基础输入校验、既有参数透传、DTO/HTTP 薄适配与界面状态；业务查询、扫描、导出等只调用既有 L3 接口，不直连 L4/L5。独立 Web L3 及其共享服务、引擎、存储均属后端保护范围，不得借 WebUI 接入或同步新增、修改、删除、迁移或重构；缺少接口先报告，底层变更须单独列明并取得本次具体授权。允许通过既有接口执行用户获准的业务读写，不等于只读页面；已有 L3 内部调用链不是修改许可。与桌面不共享页面状态，不反向调用或改变桌面页面，不为接入抽取桌面逻辑；WebUI 崩溃不影响桌面实例，验证使用隔离副本。完整规则见 [WebUI 中间层隔离](../../layering-contract/references/architecture.md#webui-中间层隔离强制)。
 
 ## 按页面读取
 

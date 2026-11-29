@@ -19,20 +19,21 @@ from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QVBoxLayout, QWidget,
+    QInputDialog, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+    QTabWidget, QVBoxLayout, QWidget,
 )
 
 from gui_qt import theme
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.local_llm_panel import LocalLlmOptionsWidget
+from gui_qt.summary_conversation_panel import SummaryConversationPanel
 from gui_qt.pages.base import BasePage
 from gui_qt.toolbox_common import ToolSectionCard
 from toolbox import livestream_summary_rule as rule
 from toolbox.config_manager import get_export_subdir
 from toolbox.livestream_summary import config as ls_config
-from toolbox.livestream_summary import pipeline
+from toolbox.livestream_summary import conversations, pipeline
 from toolbox.livestream_summary.client import CancelledError, is_local_base_url
 from toolbox.livestream_summary.session import client_session, fetch_models
 
@@ -41,12 +42,16 @@ class LivestreamSummaryPage(BasePage):
     def __init__(self, app):
         super().__init__(app)
         self._running = False
+        self._history_running = False
         self._fetching_models = False
         self._models_cancel: threading.Event | None = None
         self._cancel: threading.Event | None = None
         self._local_refreshing = False
         self._source: Path | None = None
         self._result_text = ""
+        self._result_source: Path | None = None
+        self._result_problems = []
+        self._transfer_windows = []
         self._icons: list[tuple[QWidget, str, str]] = []
         self._task_id = 0
         self._task_started: float | None = None
@@ -62,8 +67,26 @@ class LivestreamSummaryPage(BasePage):
         root.setContentsMargins(16, 16, 16, 16)
         root.setSpacing(12)
 
-        root.addWidget(self._build_toolbar())
-        root.addLayout(self._build_body(), 1)
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName("livestreamSummarySections")
+        self.tabs.setStyleSheet(
+            "QTabWidget#livestreamSummarySections::pane { border: 0; }"
+            "QTabWidget#livestreamSummarySections > QTabBar::tab {"
+            "background: transparent; border: 0; border-bottom: 2px solid transparent; padding: 6px 12px; }"
+            "QTabWidget#livestreamSummarySections > QTabBar::tab:selected {"
+            "color: palette(link); border-bottom-color: palette(highlight); }")
+        generation = QWidget()
+        generation_layout = QVBoxLayout(generation)
+        generation_layout.setContentsMargins(0, 12, 0, 0)
+        generation_layout.setSpacing(12)
+        generation_layout.addWidget(self._build_toolbar())
+        generation_layout.addLayout(self._build_body(), 1)
+        self.tabs.addTab(generation, "生成总结")
+        self.history_panel = SummaryConversationPanel(self, self._history_settings)
+        self.history_panel.busyChanged.connect(self._history_busy_changed)
+        self.tabs.addTab(self.history_panel, "历史会话")
+        self.tabs.currentChanged.connect(self._tab_changed)
+        root.addWidget(self.tabs, 1)
         self._load_settings()
         self._refresh_native_status()
         self._refresh_files()
@@ -105,6 +128,34 @@ class LivestreamSummaryPage(BasePage):
 
     def on_theme_changed(self):
         self._refresh_icons()
+        self.history_panel.on_theme_changed()
+
+    def _tab_changed(self, index):
+        if index == 1:
+            self.history_panel.refresh()
+
+    def _history_busy_changed(self, busy):
+        self._history_running = bool(busy)
+        self._sync_mode(refresh_key=False)
+
+    def _history_settings(self):
+        if self._running or self._fetching_models:
+            self.app.toast("请等待当前总结或模型操作结束后再追问", "info")
+            return None
+        if not self._save_settings(quiet=True):
+            return None
+        settings = self._collect_settings()
+        if settings.mode == "rule":
+            self.app.toast(
+                "本地规则模式不能追问，请在“生成总结”中选择模型接口或本地模型", "info")
+            return None
+        return settings if self._model_settings_ready(settings) else None
+
+    @property
+    def model_edit(self):
+        # Qt may replace the editable combo's child while styles are repolished.
+        # Resolve its current editor instead of retaining a deleted C++ child.
+        return self.model_combo.lineEdit()
 
     # ==================== 界面搭建 ====================
 
@@ -282,7 +333,6 @@ class LivestreamSummaryPage(BasePage):
         completer = self.model_combo.completer()
         completer.setFilterMode(Qt.MatchContains)
         completer.setCaseSensitivity(Qt.CaseInsensitive)
-        self.model_edit = self.model_combo.lineEdit()
         self.model_edit.setPlaceholderText("服务商或已运行的本地服务提供的模型名称")
         model_row = QHBoxLayout()
         model_row.setSpacing(6)
@@ -355,6 +405,13 @@ class LivestreamSummaryPage(BasePage):
         self.export_btn.clicked.connect(self._export_result)
         self._register_icon(self.export_btn, "download")
         row.addWidget(self.export_btn)
+        self.transfer_btn = QPushButton("转发腾讯文档…")
+        self.transfer_btn.setProperty("variant", "secondary")
+        self.transfer_btn.setToolTip("选择直播记录，预览并确认写入 AI 摘要")
+        self.transfer_btn.setEnabled(False)
+        self.transfer_btn.clicked.connect(self._transfer_result)
+        self._register_icon(self.transfer_btn, "upload")
+        row.addWidget(self.transfer_btn)
         row.addStretch(1)
         self.result_stats = QLabel("")
         self.result_stats.setProperty("role", "caption")
@@ -391,7 +448,7 @@ class LivestreamSummaryPage(BasePage):
 
         def done(snapshot, error):
             self._local_refreshing = False
-            self.local_detect_btn.setEnabled(not self._running)
+            self.local_detect_btn.setEnabled(not self._running and not self._history_running)
             if error:
                 self.local_status.setText("检测本地总结组件失败，请刷新后重试。")
                 return
@@ -474,7 +531,7 @@ class LivestreamSummaryPage(BasePage):
         if self._fetching_models:
             self._cancel_model_fetch()
             return
-        if self._running:
+        if self._running or self._history_running:
             return
         settings = self._collect_settings()
         if settings.mode != "ai":
@@ -534,10 +591,14 @@ class LivestreamSummaryPage(BasePage):
 
     def _sync_mode(self, *_args, refresh_key: bool = True):
         mode = self.mode_combo.currentData()
+        busy = self._running or self._history_running
+        self.file_combo.setEnabled(not busy)
+        self.transfer_btn.setEnabled(
+            bool(self._result_text) and not self._result_problems and not busy)
         ai = mode == "ai"
         self.model_box.setVisible(ai)
-        self.model_box.setEnabled(ai and not self._running)
-        model_inputs_enabled = ai and not self._running and not self._fetching_models
+        self.model_box.setEnabled(ai and not busy)
+        model_inputs_enabled = ai and not busy and not self._fetching_models
         for widget in (
                 self.base_url_edit, self.api_format_combo, self.api_key_edit,
                 self.clear_key_btn, self.model_combo):
@@ -547,20 +608,22 @@ class LivestreamSummaryPage(BasePage):
         self.fetch_models_btn.setText(
             "正在取消…" if canceling_models else
             "取消获取" if self._fetching_models else "获取模型")
-        self.fetch_models_btn.setEnabled(ai and not self._running and not canceling_models)
+        self.fetch_models_btn.setEnabled(ai and not busy and not canceling_models)
         if ai and refresh_key:
             self._refresh_key_status()
         if hasattr(self, "local_card"):
             self.local_card.setVisible(mode == "local")
-            self.local_options.setEnabled(mode == "local" and not self._running)
-        self.mode_combo.setEnabled(not self._running and not self._fetching_models)
-        self.save_btn.setEnabled(not self._running and not self._fetching_models)
+            self.local_options.setEnabled(mode == "local" and not busy)
+        self.mode_combo.setEnabled(not busy and not self._fetching_models)
+        self.save_btn.setEnabled(not busy and not self._fetching_models)
         self.test_btn.setEnabled(
-            mode != "rule" and not self._running and not self._fetching_models)
+            mode != "rule" and not busy and not self._fetching_models)
         self.start_btn.setEnabled(
-            self._source is not None and not self._running and not self._fetching_models)
+            self._source is not None and not busy and not self._fetching_models)
         if hasattr(self, "local_detect_btn"):
-            self.local_detect_btn.setEnabled(not self._running and not self._local_refreshing)
+            self.local_detect_btn.setEnabled(not busy and not self._local_refreshing)
+        if hasattr(self, "history_panel"):
+            self.history_panel.set_external_busy(self._running or self._fetching_models)
 
     def _refresh_key_status(self):
         if self.mode_combo.currentData() != "ai":
@@ -626,6 +689,60 @@ class LivestreamSummaryPage(BasePage):
 
     # ==================== 文件 ====================
 
+    def open_transcripts(self, paths, auto_start: bool = True) -> bool:
+        """接收本次转录的精确路径；整批完成后明确选择一场总结。"""
+        if self._running or self._history_running or self._fetching_models:
+            self.app.toast("直播总结正在进行中，请结束当前任务后再交接", "warning")
+            return False
+        work = str(getattr(self.app, "work_dir", "") or "").strip()
+        if not work:
+            self.app.toast("未设置工作文件夹，无法交接转录", "warning")
+            return False
+        root = Path(work).resolve()
+        sources = []
+        for value in paths:
+            try:
+                path = Path(value).resolve()
+                path.relative_to(root)
+                if path.suffix.lower() not in (".txt", ".srt") or not path.is_file():
+                    raise ValueError("转录文件不可用")
+                if not path.stat().st_size:
+                    raise ValueError("转录文件为空")
+            except (OSError, ValueError, RuntimeError):
+                self._append_log("已跳过不可用或不在工作文件夹内的转录")
+                continue
+            if path not in sources:
+                sources.append(path)
+        if not sources:
+            self.app.toast("本次没有工作文件夹内可用的转录文件", "warning")
+            return False
+        selected = sources[0]
+        if len(sources) > 1:
+            labels = [self._display_name(path, root) for path in sources]
+            label, accepted = QInputDialog.getItem(
+                self, "选择直播转录",
+                f"本批已有 {len(sources)} 份转录，选择本次要总结的文件：",
+                labels, 0, False)
+            if not accepted:
+                return False
+            selected = sources[labels.index(label)]
+        self._refresh_files()
+        index = next((i for i in range(self.file_combo.count())
+                      if self.file_combo.itemData(i) and
+                      Path(self.file_combo.itemData(i)).resolve() == selected), -1)
+        if index < 0:
+            self.file_combo.addItem(self._display_name(selected, root), str(selected))
+            index = self.file_combo.count() - 1
+        self.tabs.setCurrentIndex(0)
+        self.file_combo.setCurrentIndex(index)
+        self._on_file_selected()
+        if auto_start:
+            if self.mode_combo.currentData() == "rule":
+                self.app.toast("转录已交接，请选择模型接口或本地模型后开始总结", "warning")
+            else:
+                self._start()
+        return True
+
     @staticmethod
     def _display_name(path: Path, root: Path) -> str:
         try:
@@ -660,7 +777,8 @@ class LivestreamSummaryPage(BasePage):
         path = Path(data) if data else None
         changed = path != self._source
         self._source = path
-        self.start_btn.setEnabled(path is not None and not self._running)
+        self.start_btn.setEnabled(
+            path is not None and not self._running and not self._history_running)
         if path is None:
             self.file_combo.setToolTip(self.file_combo.currentText())
             self.date_label.setText("直播日期：未选择文件")
@@ -669,6 +787,9 @@ class LivestreamSummaryPage(BasePage):
         if not changed:
             return
         self._result_text = ""
+        self._result_source = None
+        self._result_problems = []
+        self.transfer_btn.setEnabled(False)
         self.result_view.clear()
         self.date_label.setText("直播日期：读取中…")
         self._inspect_source(path)
@@ -682,6 +803,8 @@ class LivestreamSummaryPage(BasePage):
             return {"chars": len(body), "date": date_text, "source": source}
 
         def done(result, err):
+            if path != self._source:
+                return
             if err:
                 self.date_label.setText("直播日期：读取失败")
                 self._append_log(f"读取转录失败：{err}")
@@ -715,7 +838,7 @@ class LivestreamSummaryPage(BasePage):
     def _start(self):
         if self._fetching_models:
             return
-        if self._running:
+        if self._running or self._history_running:
             self.app.toast("总结正在进行中", "info")
             return
         if self._source is None or not self._source.is_file():
@@ -729,6 +852,9 @@ class LivestreamSummaryPage(BasePage):
 
         task_id, cancel = self._begin_task("读取完整转录")
         self._result_text = ""
+        self._result_source = None
+        self._result_problems = []
+        self.transfer_btn.setEnabled(False)
         self.result_view.clear()
         self.result_stats.setText("")
         if settings.mode == "rule":
@@ -744,22 +870,34 @@ class LivestreamSummaryPage(BasePage):
             text = rule.read_transcript(source)
             folder = str(source.parent)
             if settings.mode == "rule":
-                return pipeline.run_rule(text, source.name, folder=folder)
-            with client_session(settings, cancel=cancel,
-                                progress=lambda percent, message: post_to_main(
-                                    self._on_progress, "load", None, message, task_id)) as client:
-                extra = ({"max_tokens": settings.local["max_tokens"]}
-                         if settings.mode == "local" else {})
-                return pipeline.run(
-                    text, source.name, client,
-                    progress=lambda stage, percent, message: post_to_main(
-                        self._on_progress, stage, percent, message, task_id),
-                    cancel=cancel, folder=folder, **extra)
+                result = pipeline.run_rule(text, source.name, folder=folder)
+            else:
+                with client_session(settings, cancel=cancel,
+                                    progress=lambda percent, message: post_to_main(
+                                        self._on_progress, "load", None, message, task_id)) as client:
+                    extra = ({"max_tokens": settings.local["max_tokens"]}
+                             if settings.mode == "local" else {})
+                    result = pipeline.run(
+                        text, source.name, client,
+                        progress=lambda stage, percent, message: post_to_main(
+                            self._on_progress, stage, percent, message, task_id),
+                        cancel=cancel, folder=folder, **extra)
+            post_to_main(self._on_progress, "save", None, "保存历史会话与总结", task_id)
+            try:
+                saved = conversations.save_summary(
+                    result, source, text, settings, cancel=cancel)
+                return result, saved, ""
+            except CancelledError:
+                raise
+            except Exception as error:
+                return result, None, str(error)
 
         def done(result, err):
             if task_id != self._task_id or not self._running:
                 return
-            if cancel.is_set() or isinstance(err, CancelledError):
+            saved_before_cancel = bool(
+                not err and isinstance(result, tuple) and len(result) == 3 and result[1])
+            if isinstance(err, CancelledError) or (cancel.is_set() and not saved_before_cancel):
                 self._end_task(task_id)
                 self._set_task_status("已取消")
                 self._append_log("任务已取消")
@@ -775,15 +913,20 @@ class LivestreamSummaryPage(BasePage):
                     self.app.toast(f"总结失败：{err}", "error")
                 return
             try:
-                self._on_finished(result, source)
+                generated, saved, save_error = result
+                self._on_finished(generated, source, saved, save_error)
             finally:
                 self._end_task(task_id)
 
         run_bg(work, done, owner=self)
 
-    def _on_finished(self, result: pipeline.PipelineResult, source: Path):
+    def _on_finished(self, result: pipeline.PipelineResult, source: Path,
+                     saved=None, save_error: str = ""):
         self._result_text = result.text
+        self._result_source = source
+        self._result_problems = list(result.problems)
         self.result_view.setPlainText(result.text)
+        self.transfer_btn.setEnabled(bool(result.text) and not result.problems)
         stats = result.stats
         if result.mode == "rule":
             summary = f"本地规则 · {stats.get('chars', 0)} 字"
@@ -797,26 +940,28 @@ class LivestreamSummaryPage(BasePage):
         for problem in result.problems:
             self._append_log(f"校验未通过：{problem}")
 
-        # 输出位置固定跟随全局统一导出目录，不受页面设置影响
-        self._set_task_status("保存总结")
-        self.progress.setRange(0, 0)
-        try:
-            target = pipeline.default_output_path(
-                result.text, source, self._default_output_dir())
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(result.text, encoding="utf-8")
-            self._append_log(f"已保存：{target}")
-        except OSError as exc:
-            self._set_task_status("总结已生成 · 保存失败")
-            self._append_log(f"保存失败：{exc}")
-            self.app.toast(f"总结已生成，但保存失败：{exc}", "error")
+        if save_error or not saved:
+            self._set_task_status("总结已生成 · 会话保存失败")
+            self._append_log(f"保存历史会话失败：{save_error or '未获得保存结果'}")
+            self.app.toast(
+                "总结已生成，但历史会话保存失败；正文已保留，可先导出后重试", "error")
             return
-
+        self.history_panel.refresh(select_id=saved["id"])
+        self._append_log(f"已保存历史会话：{saved.get('title') or source.name}")
         self._last_percent = 100
+        export_error = saved.get("export_error", "")
+        if export_error:
+            self._set_task_status("总结与会话已保存 · TXT 导出失败")
+            self._append_log(f"TXT 导出失败：{export_error}")
+            self.app.toast(
+                "历史会话已保存，TXT 导出失败；可在结果区重新导出", "warning")
+            return
+        self._append_log(f"已导出：{saved.get('export_name', '')}")
+
         self.progress.setRange(0, 100)
         self.progress.setValue(100)
         self.progress.setTextVisible(True)
-        self._set_task_status("已完成：" + summary + " · 已保存")
+        self._set_task_status("已完成：" + summary + " · 可在历史会话中续聊")
 
         if result.problems:
             self.app.toast(
@@ -834,7 +979,7 @@ class LivestreamSummaryPage(BasePage):
             self.stop_btn.setEnabled(False)
 
     def _test_connection(self):
-        if self._running or not self._save_settings(quiet=True):
+        if self._running or self._history_running or not self._save_settings(quiet=True):
             return
         settings = self._collect_settings()
         if settings.mode == "rule":
@@ -874,6 +1019,19 @@ class LivestreamSummaryPage(BasePage):
 
     # ==================== 结果操作 ====================
 
+    def _transfer_result(self):
+        if (self._running or self._history_running or not self._result_text
+                or not self.transfer_btn.isEnabled()):
+            return
+        from gui_qt.summary_tcdoc_dialog import SummaryTcdocDialog
+        window = SummaryTcdocDialog(
+            self.app, self._result_text,
+            self._result_source.name if self._result_source else "", self)
+        self._transfer_windows.append(window)
+        window.finished.connect(lambda _result: self._transfer_windows.remove(window)
+                                if window in self._transfer_windows else None)
+        window.show()
+
     def _copy_result(self):
         if not self._result_text:
             self.app.toast("还没有可复制的总结", "info")
@@ -885,18 +1043,22 @@ class LivestreamSummaryPage(BasePage):
         if not self._result_text:
             self.app.toast("还没有可保存的总结", "info")
             return
-        default_dir = self._default_output_dir()
+        try:
+            default_dir = self._default_output_dir()
+        except OSError:
+            self.app.toast("导出失败：默认目录不可用，请检查全局导出目录后重试", "error")
+            return
         default = str(Path(default_dir) / pipeline.output_filename(self._result_text))
         chosen, _ = QFileDialog.getSaveFileName(
             self, "另存总结", default, "文本文件 (*.txt)")
         if not chosen:
             return
         try:
-            Path(chosen).write_text(self._result_text, encoding="utf-8")
-        except OSError as exc:
+            target = conversations.export_text(self._result_text, chosen)
+        except (OSError, conversations.ConversationError) as exc:
             self.app.toast(f"保存失败：{exc}", "error")
             return
-        self._append_log(f"已另存：{chosen}")
+        self._append_log(f"已另存：{target}")
         self.app.toast("总结已保存", "success")
 
     # ==================== 日志与进度 ====================
@@ -975,10 +1137,14 @@ class LivestreamSummaryPage(BasePage):
         """切回本页时重新扫描工作文件夹，新转录的文件自动出现在下拉里。"""
         self._refresh_files()
         self._refresh_native_status()
+        if self.tabs.currentIndex() == 1:
+            self.history_panel.refresh()
 
     def has_active_tasks(self) -> bool:
-        return self._running
+        return (self._running or self._history_running
+                or any(window._busy for window in self._transfer_windows))
 
     def shutdown(self):
         self._stop()
+        self.history_panel.stop()
         super().shutdown()

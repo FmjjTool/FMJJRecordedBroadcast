@@ -53,6 +53,7 @@ class AudioPage(BasePage):
         self.videos = []
         self.external_paths = []  # 拖入的外部视频（工作目录之外，扫描/重扫后保留）
         self.running = False
+        self._batch_active = False
         self._enter_stage = 0  # 回车快捷：0=待扫描，1=待提取
 
         layout = QVBoxLayout(self)
@@ -115,6 +116,11 @@ class AudioPage(BasePage):
         self.asr_check.setChecked(bool(cfg.get("asr_enabled", False)))
         self.asr_check.toggled.connect(self._on_asr_changed)
         asr_options.addWidget(self.asr_check)
+        self.auto_summary_check = QCheckBox("转录后自动总结")
+        self.auto_summary_check.setChecked(True)
+        self.auto_summary_check.setToolTip(
+            "本批转录结束后，将可用字幕交给直播总结；仅本次会话生效")
+        asr_options.addWidget(self.auto_summary_check)
         self.engine_combo = QComboBox()
         for key, label in ASR_ENGINES:
             self.engine_combo.addItem(label, key)
@@ -380,6 +386,7 @@ class AudioPage(BasePage):
         model = self.local_model_combo.currentData()
         self.local_model_combo.setEnabled(engine == ENGINE_LOCAL)
         enabled = self.asr_check.isChecked()
+        self.auto_summary_check.setEnabled(enabled)
         self.skip_sub_check.setEnabled(enabled)
         self.output_txt_check.setEnabled(enabled)
         self.delete_audio_check.setEnabled(enabled)
@@ -455,12 +462,29 @@ class AudioPage(BasePage):
             )
             files = write_subtitles(segments, audio, with_txt=with_txt)
             post_to_main(self._log, "  字幕: " + ", ".join(f.name for f in files))
+            self._remember_summary_transcript(files)
             return True
         except AsrCancelled:
             post_to_main(self._log, "  字幕识别已停止")
         except Exception as exc:  # noqa: BLE001
             post_to_main(self._log, f"  字幕失败: {str(exc)[:160]}")
         return False
+
+    def _remember_summary_transcript(self, files):
+        """仅收集本批可用字幕；同次输出优先 TXT，跳过项由调用方传 SRT。"""
+        if not getattr(self, "_summary_after_transcription", False):
+            return
+        candidates = sorted((Path(path) for path in files),
+                            key=lambda path: path.suffix.lower() != ".txt")
+        for path in candidates:
+            try:
+                if not path.is_file() or path.stat().st_size == 0:
+                    continue
+            except OSError:
+                continue
+            if path not in self._summary_transcripts:
+                self._summary_transcripts.append(path)
+            break
 
     # ==================== 提取 ====================
 
@@ -471,12 +495,14 @@ class AudioPage(BasePage):
 
     def _refresh_start_btn(self):
         selected = self._selected_videos()
-        self.start_btn.setEnabled(bool(selected))
+        self.start_btn.setEnabled(bool(selected) and not self._batch_active)
         total = self.file_list.count()
         if total or self.videos:
             self.count_label.setText(f"共 {total} 个文件，已勾选 {len(selected)}")
 
     def _start(self):
+        if self._batch_active:
+            return
         to_process = self._selected_videos()
         if not to_process:
             self._log("未勾选任何文件")
@@ -493,10 +519,14 @@ class AudioPage(BasePage):
                 self._log(f"{problem}")
                 self.app.toast(problem, "warning")
                 return
+        self._batch_active = True
         self.running = True
         self._to_process = to_process
         self._asr_enabled = asr_enabled
         self._asr_opts = self._asr_options() if asr_enabled else None
+        self._summary_after_transcription = (
+            asr_enabled and self.auto_summary_check.isChecked())
+        self._summary_transcripts = []
         self.start_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.scan_btn.setEnabled(False)
@@ -608,6 +638,7 @@ class AudioPage(BasePage):
                         and srt.stat().st_size > 0):
                     stats["subtitle_skipped"] += 1
                     post_to_main(self._log, f"  已有字幕，跳过（{srt.name}）")
+                    self._remember_summary_transcript([srt])
                 elif self._transcribe_one(audio, i, total, opts):
                     stats["subtitle"] += 1
                     if self.delete_audio_check.isChecked() and audio_outputs:
@@ -639,11 +670,31 @@ class AudioPage(BasePage):
         post_to_main(self._finish)
 
     def _finish(self):
+        forward_summary = (self.running
+                           and getattr(self, "_summary_after_transcription", False))
+        transcripts = list(getattr(self, "_summary_transcripts", []))
         self.running = False
+        self._batch_active = False
         self.start_btn.setEnabled(True)
         self.stop_btn.setEnabled(False)
         self.scan_btn.setEnabled(True)
         self._refresh_start_btn()
+        if forward_summary and transcripts:
+            self._open_summary(transcripts)
+
+    def _open_summary(self, transcripts):
+        try:
+            self.app.show_page("livestream_summary")
+            page = self.app.pages["livestream_summary"]
+            accepted = page.open_transcripts(transcripts, auto_start=True)
+        except Exception:  # noqa: BLE001
+            self._log("交给直播总结失败，请在直播总结页选择本次字幕后重试")
+            self.app.toast("交给直播总结失败，请在直播总结页重试", "error")
+            return
+        if accepted is False:
+            self._log("本次字幕尚未交给直播总结，请查看直播总结页的提示")
+        else:
+            self._log(f"已将 {len(transcripts)} 个转录文件交给直播总结")
 
     def _log(self, msg):
         self.log_text.append(str(msg))
