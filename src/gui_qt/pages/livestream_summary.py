@@ -30,10 +30,9 @@ from gui_qt.local_llm_panel import LocalLlmOptionsWidget
 from gui_qt.summary_conversation_panel import SummaryConversationPanel
 from gui_qt.pages.base import BasePage
 from gui_qt.toolbox_common import ToolSectionCard
-from toolbox import livestream_summary_rule as rule
 from toolbox.config_manager import get_export_subdir
 from toolbox.livestream_summary import config as ls_config
-from toolbox.livestream_summary import conversations, pipeline
+from toolbox.livestream_summary import conversations, pipeline, sources as transcript_sources
 from toolbox.livestream_summary.client import CancelledError, is_local_base_url
 from toolbox.livestream_summary.session import client_session, fetch_models
 
@@ -48,6 +47,12 @@ class LivestreamSummaryPage(BasePage):
         self._cancel: threading.Event | None = None
         self._local_refreshing = False
         self._source: Path | None = None
+        self._source_group = None
+        self._sources_loading = False
+        self._sources_cancel: threading.Event | None = None
+        self._sources_serial = 0
+        self._sources_work_dir = ""
+        self._source_scope = "scan"
         self._result_text = ""
         self._result_source: Path | None = None
         self._result_problems = []
@@ -139,7 +144,7 @@ class LivestreamSummaryPage(BasePage):
         self._sync_mode(refresh_key=False)
 
     def _history_settings(self):
-        if self._running or self._fetching_models:
+        if self._running or self._fetching_models or self._sources_loading:
             self.app.toast("请等待当前总结或模型操作结束后再追问", "info")
             return None
         if not self._save_settings(quiet=True):
@@ -174,9 +179,9 @@ class LivestreamSummaryPage(BasePage):
             QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.file_combo.currentIndexChanged.connect(self._on_file_selected)
         file_row.addWidget(self.file_combo, 1)
-        scan_btn = QPushButton("刷新")
+        scan_btn = self.scan_btn = QPushButton("刷新")
         scan_btn.setProperty("variant", "secondary")
-        scan_btn.setToolTip("重新扫描工作文件夹里的转录文件（只读工作文件夹，不能选别处）")
+        scan_btn.setToolTip("重新扫描工作文件夹，按日期合并转录；本批交接后刷新将切回扫描列表")
         scan_btn.clicked.connect(self._refresh_files)
         self._register_icon(scan_btn, "refresh")
         file_row.addWidget(scan_btn)
@@ -185,6 +190,13 @@ class LivestreamSummaryPage(BasePage):
         self.date_label.setMinimumWidth(190)
         file_row.addWidget(self.date_label)
         layout.addLayout(file_row)
+        self.sources_view = QPlainTextEdit()
+        self.sources_view.setReadOnly(True)
+        self.sources_view.setMinimumHeight(72)
+        self.sources_view.setMaximumHeight(108)
+        self.sources_view.setPlaceholderText("选择日期后显示按顺序参与总结的转录来源")
+        self.sources_view.setVisible(False)
+        layout.addWidget(self.sources_view)
 
         action_row = QHBoxLayout()
         action_row.setSpacing(8)
@@ -531,7 +543,7 @@ class LivestreamSummaryPage(BasePage):
         if self._fetching_models:
             self._cancel_model_fetch()
             return
-        if self._running or self._history_running:
+        if self._running or self._history_running or self._sources_loading:
             return
         settings = self._collect_settings()
         if settings.mode != "ai":
@@ -591,8 +603,9 @@ class LivestreamSummaryPage(BasePage):
 
     def _sync_mode(self, *_args, refresh_key: bool = True):
         mode = self.mode_combo.currentData()
-        busy = self._running or self._history_running
-        self.file_combo.setEnabled(not busy)
+        busy = self._running or self._history_running or self._sources_loading
+        self.file_combo.setEnabled(not busy and not self._sources_loading)
+        self.scan_btn.setEnabled(not busy and not self._sources_loading)
         self.transfer_btn.setEnabled(
             bool(self._result_text) and not self._result_problems and not busy)
         ai = mode == "ai"
@@ -619,11 +632,18 @@ class LivestreamSummaryPage(BasePage):
         self.test_btn.setEnabled(
             mode != "rule" and not busy and not self._fetching_models)
         self.start_btn.setEnabled(
-            self._source is not None and not busy and not self._fetching_models)
+            self._source_group is not None and not self._sources_loading
+            and not busy and not self._fetching_models)
+        if self._sources_loading:
+            self.stop_btn.setEnabled(
+                self._sources_cancel is not None and not self._sources_cancel.is_set())
+        elif not self._running:
+            self.stop_btn.setEnabled(False)
         if hasattr(self, "local_detect_btn"):
             self.local_detect_btn.setEnabled(not busy and not self._local_refreshing)
         if hasattr(self, "history_panel"):
-            self.history_panel.set_external_busy(self._running or self._fetching_models)
+            self.history_panel.set_external_busy(
+                self._running or self._fetching_models or self._sources_loading)
 
     def _refresh_key_status(self):
         if self.mode_combo.currentData() != "ai":
@@ -690,7 +710,7 @@ class LivestreamSummaryPage(BasePage):
     # ==================== 文件 ====================
 
     def open_transcripts(self, paths, auto_start: bool = True) -> bool:
-        """接收本次转录的精确路径；整批完成后明确选择一场总结。"""
+        """精确交接本批路径；同日合并，跨日期由用户选择一组。"""
         if self._running or self._history_running or self._fetching_models:
             self.app.toast("直播总结正在进行中，请结束当前任务后再交接", "warning")
             return False
@@ -698,124 +718,151 @@ class LivestreamSummaryPage(BasePage):
         if not work:
             self.app.toast("未设置工作文件夹，无法交接转录", "warning")
             return False
-        root = Path(work).resolve()
-        sources = []
-        for value in paths:
-            try:
-                path = Path(value).resolve()
-                path.relative_to(root)
-                if path.suffix.lower() not in (".txt", ".srt") or not path.is_file():
-                    raise ValueError("转录文件不可用")
-                if not path.stat().st_size:
-                    raise ValueError("转录文件为空")
-            except (OSError, ValueError, RuntimeError):
-                self._append_log("已跳过不可用或不在工作文件夹内的转录")
-                continue
-            if path not in sources:
-                sources.append(path)
-        if not sources:
-            self.app.toast("本次没有工作文件夹内可用的转录文件", "warning")
-            return False
-        selected = sources[0]
-        if len(sources) > 1:
-            labels = [self._display_name(path, root) for path in sources]
-            label, accepted = QInputDialog.getItem(
-                self, "选择直播转录",
-                f"本批已有 {len(sources)} 份转录，选择本次要总结的文件：",
-                labels, 0, False)
-            if not accepted:
-                return False
-            selected = sources[labels.index(label)]
-        self._refresh_files()
-        index = next((i for i in range(self.file_combo.count())
-                      if self.file_combo.itemData(i) and
-                      Path(self.file_combo.itemData(i)).resolve() == selected), -1)
-        if index < 0:
-            self.file_combo.addItem(self._display_name(selected, root), str(selected))
-            index = self.file_combo.count() - 1
-        self.tabs.setCurrentIndex(0)
-        self.file_combo.setCurrentIndex(index)
-        self._on_file_selected()
-        if auto_start:
-            if self.mode_combo.currentData() == "rule":
-                self.app.toast("转录已交接，请选择模型接口或本地模型后开始总结", "warning")
-            else:
-                self._start()
+        self._load_source_groups(work, paths=tuple(paths), auto_start=auto_start)
         return True
 
-    @staticmethod
-    def _display_name(path: Path, root: Path) -> str:
-        try:
-            return str(path.relative_to(root))
-        except ValueError:
-            return path.name
-
-    def _refresh_files(self):
-        """只扫描工作文件夹（根目录 + 日期文件夹）里的 TXT / SRT，最新在前。"""
-        if self._running:
+    def _refresh_files(self, *_args, preserve_handoff: bool = False):
+        """后台读取共享 L3 的日期组，不在页面实现分组与去重。"""
+        if self._running or self._history_running or self._fetching_models:
             return
         root_text = getattr(self.app, "work_dir", "") or ""
-        root = Path(root_text) if root_text else None
-        files = rule.scan_transcripts(root_text) if root_text else []
-        previous = str(self._source) if self._source else ""
+        if (preserve_handoff and self._source_scope == "handoff"
+                and self._sources_work_dir == root_text):
+            return
+        if self._sources_loading:
+            return
+        self._load_source_groups(root_text)
+
+    def _load_source_groups(self, work: str, *, paths=None, auto_start=False):
+        if self._sources_cancel is not None:
+            self._sources_cancel.set()
+        cancel = threading.Event()
+        self._sources_cancel = cancel
+        self._sources_serial += 1
+        serial = self._sources_serial
+        previous = self._source_group.key if self._source_group else ""
+        self._sources_loading = True
+        self._sync_mode(refresh_key=False)
+        self.date_label.setText("直播日期：读取来源中…")
+
+        def load():
+            if not work:
+                return []
+            if paths is not None:
+                return transcript_sources.group_sources(work, paths, cancel=cancel)
+            return transcript_sources.discover_groups(work, cancel=cancel)
+
+        def done(groups, error):
+            if serial != self._sources_serial:
+                return
+            self._sources_loading = False
+            self._sources_cancel = None
+            if cancel.is_set() or isinstance(error, CancelledError):
+                self.date_label.setText("直播日期：已取消来源读取")
+                self._append_log("已取消来源读取，未开始总结")
+                self._sync_mode(refresh_key=False)
+                return
+            if work != (getattr(self.app, "work_dir", "") or ""):
+                self._replace_source_groups([], "工作文件夹已变化，请刷新转录列表")
+                return
+            self._sources_work_dir = work
+            self._source_scope = "handoff" if paths is not None else "scan"
+            if error:
+                self._replace_source_groups([], "转录来源不可用，请核对文件后刷新")
+                self._append_log(f"读取转录来源失败：{error}")
+                self.app.toast(f"读取转录来源失败：{error}", "warning")
+                return
+            groups = list(groups or [])
+            self._replace_source_groups(
+                groups, ("未设置工作文件夹，请到全局设置里选择录播目录" if not work
+                         else "工作文件夹内没有可用的转录（TXT / SRT）"), previous)
+            if paths is None or not groups:
+                return
+            self.tabs.setCurrentIndex(0)
+            if len(groups) > 1:
+                labels = [group.label for group in groups]
+                label, accepted = QInputDialog.getItem(
+                    self, "选择直播日期",
+                    "本批包含多个日期或未识别日期的转录，选择一组；同日文件将完整合并：",
+                    labels, 0, False)
+                if (serial != self._sources_serial
+                        or work != (getattr(self.app, "work_dir", "") or "")):
+                    return
+                if not accepted:
+                    self._append_log("已取消自动总结；本批日期组保留，可在下拉列表选择")
+                    return
+                self.file_combo.setCurrentIndex(labels.index(label))
+            if auto_start:
+                if self.mode_combo.currentData() == "rule":
+                    self.app.toast("转录已交接，请选择模型接口或本地模型后开始总结", "warning")
+                else:
+                    self._start()
+
+        run_bg(load, done, owner=self)
+
+    def _replace_source_groups(self, groups, empty_message: str, previous: str = ""):
         self.file_combo.blockSignals(True)
         self.file_combo.clear()
-        if root is None or not root.is_dir():
-            self.file_combo.addItem("未设置工作文件夹，请到全局设置里选择录播目录", "")
-        elif not files:
-            self.file_combo.addItem("工作文件夹内没有转录文件（TXT / SRT）", "")
+        if not groups:
+            self.file_combo.addItem(empty_message, None)
         else:
-            for path in files:
-                self.file_combo.addItem(self._display_name(path, root), str(path))
-        index = self.file_combo.findData(previous) if previous else -1
-        self.file_combo.setCurrentIndex(max(0, index))
+            for group in groups:
+                self.file_combo.addItem(group.label, group)
+        index = next((index for index, group in enumerate(groups)
+                      if group.key == previous), 0)
+        self.file_combo.setCurrentIndex(index)
         self.file_combo.blockSignals(False)
         self._on_file_selected()
+        self._sync_mode(refresh_key=False)
 
     def _on_file_selected(self, *_args):
-        data = self.file_combo.currentData()
-        path = Path(data) if data else None
-        changed = path != self._source
-        self._source = path
-        self.start_btn.setEnabled(
-            path is not None and not self._running and not self._history_running)
-        if path is None:
+        group = self.file_combo.currentData()
+        changed = group != self._source_group
+        self._source_group = group
+        self._source = group.paths[0] if group else None
+        if changed:
+            self._result_text = ""
+            self._result_source = None
+            self._result_problems = []
+            self.transfer_btn.setEnabled(False)
+            self.result_view.clear()
+            self.result_stats.clear()
+        self._sync_mode(refresh_key=False)
+        self.sources_view.setVisible(group is not None)
+        if group is None:
             self.file_combo.setToolTip(self.file_combo.currentText())
-            self.date_label.setText("直播日期：未选择文件")
+            self.sources_view.clear()
+            self.date_label.setText("直播日期：未选择转录")
             return
-        self.file_combo.setToolTip(str(path))
-        if not changed:
-            return
-        self._result_text = ""
-        self._result_source = None
-        self._result_problems = []
-        self.transfer_btn.setEnabled(False)
-        self.result_view.clear()
+        scope = "本批交接" if self._source_scope == "handoff" else "工作文件夹扫描"
+        self.file_combo.setToolTip(f"{scope} · {group.label}")
+        self.sources_view.setPlainText(
+            f"{scope} · 合并 {len(group.rels)} 份完整转录（按下列顺序）\n"
+            + "\n".join(group.rels)
+            + ("\n已排除重复或空格式：\n" + "\n".join(
+                f"{item['rel']} · {item['reason']}" for item in group.excluded)
+               if group.excluded else ""))
         self.date_label.setText("直播日期：读取中…")
-        self._inspect_source(path)
+        self._inspect_source(group)
 
-    def _inspect_source(self, path: Path):
+    def _inspect_source(self, group):
         def work():
-            text = rule.read_transcript(path)
-            body = rule.strip_srt(text)
-            date_text, source = rule.extract_date(
-                path.name, body, str(path.parent))
-            return {"chars": len(body), "date": date_text, "source": source}
+            return transcript_sources.read_group(group)
 
         def done(result, err):
-            if path != self._source:
+            if group is not self._source_group:
                 return
             if err:
                 self.date_label.setText("直播日期：读取失败")
                 self._append_log(f"读取转录失败：{err}")
                 return
-            chars = result["chars"]
-            if result["date"]:
+            if group.date:
                 self.date_label.setText(
-                    f"直播日期：{result['date']}（{result['source']}）")
+                    f"直播日期：{group.date} · {len(group.rels)} 份转录")
             else:
                 self.date_label.setText("直播日期：未识别（按「暂未公开」）")
-            self._append_log(f"已读取转录：{chars} 字 · {path.name}")
+            self._append_log(
+                f"已读取 {len(group.rels)} 份完整转录：{len(result.text)} 字 · {group.source_name}")
 
         run_bg(work, done, owner=self)
 
@@ -841,8 +888,13 @@ class LivestreamSummaryPage(BasePage):
         if self._running or self._history_running:
             self.app.toast("总结正在进行中", "info")
             return
-        if self._source is None or not self._source.is_file():
+        if self._sources_loading:
+            return
+        if self._source_group is None:
             self.app.toast("工作文件夹内没有可用的转录文件（TXT / SRT）", "info")
+            return
+        if self._sources_work_dir != (getattr(self.app, "work_dir", "") or ""):
+            self.app.toast("工作文件夹已变化，请刷新转录列表后重试", "warning")
             return
         if not self._save_settings(quiet=True):
             return
@@ -850,6 +902,8 @@ class LivestreamSummaryPage(BasePage):
         if not self._model_settings_ready(settings):
             return
 
+        group = self._source_group
+        source = Path(group.source_name)
         task_id, cancel = self._begin_task("读取完整转录")
         self._result_text = ""
         self._result_source = None
@@ -858,17 +912,18 @@ class LivestreamSummaryPage(BasePage):
         self.result_view.clear()
         self.result_stats.setText("")
         if settings.mode == "rule":
-            self._append_log(f"开始总结（本地规则，不联网）：{self._source.name}")
+            self._append_log(f"开始总结（本地规则，不联网）：{group.label}")
         else:
             self._append_log(
-                f"开始总结：{self._source.name} · 模型 {settings.local['model'] if settings.mode == 'local' else settings.model} · "
+                f"开始总结：{group.label} · 模型 {settings.local['model'] if settings.mode == 'local' else settings.model} · "
                 "完整转录模式")
-
-        source = self._source
+        for rel in group.rels:
+            self._append_log(f"本次来源：{rel}")
 
         def work():
-            text = rule.read_transcript(source)
-            folder = str(source.parent)
+            original = transcript_sources.read_group(group, cancel=cancel)
+            text = original.text
+            folder = group.date or ""
             if settings.mode == "rule":
                 result = pipeline.run_rule(text, source.name, folder=folder)
             else:
@@ -882,6 +937,7 @@ class LivestreamSummaryPage(BasePage):
                         progress=lambda stage, percent, message: post_to_main(
                             self._on_progress, stage, percent, message, task_id),
                         cancel=cancel, folder=folder, **extra)
+            result.stats.update(original.stats)
             post_to_main(self._on_progress, "save", None, "保存历史会话与总结", task_id)
             try:
                 saved = conversations.save_summary(
@@ -934,7 +990,7 @@ class LivestreamSummaryPage(BasePage):
             summary = (f"全文 {stats.get('chars', 0)} 字 · "
                        f"{stats.get('requests', 0)} 次请求")
         self.result_stats.setText(
-            f"{stats.get('chars', 0)} 字 · 日期 {stats.get('date') or '未识别'}"
+            f"{stats.get('source_count', 1)} 份转录 · {stats.get('chars', 0)} 字 · 日期 {stats.get('date') or '未识别'}"
             f"（{stats.get('date_source', '-')}）")
         self._append_log(f"已生成：{summary} · 校验问题 {len(result.problems)} 处")
         for problem in result.problems:
@@ -970,6 +1026,10 @@ class LivestreamSummaryPage(BasePage):
             self.app.toast("直播总结完成", "success")
 
     def _stop(self):
+        if self._sources_cancel is not None:
+            self._sources_cancel.set()
+            self.date_label.setText("直播日期：正在取消来源读取…")
+            self.stop_btn.setEnabled(False)
         if self._cancel is not None:
             self._cancel.set()
             self.progress.setRange(0, 100)
@@ -979,7 +1039,8 @@ class LivestreamSummaryPage(BasePage):
             self.stop_btn.setEnabled(False)
 
     def _test_connection(self):
-        if self._running or self._history_running or not self._save_settings(quiet=True):
+        if (self._running or self._history_running or self._sources_loading
+                or not self._save_settings(quiet=True)):
             return
         settings = self._collect_settings()
         if settings.mode == "rule":
@@ -1135,16 +1196,21 @@ class LivestreamSummaryPage(BasePage):
 
     def on_show(self):
         """切回本页时重新扫描工作文件夹，新转录的文件自动出现在下拉里。"""
-        self._refresh_files()
+        self._refresh_files(preserve_handoff=True)
         self._refresh_native_status()
         if self.tabs.currentIndex() == 1:
             self.history_panel.refresh()
 
     def has_active_tasks(self) -> bool:
         return (self._running or self._history_running
+                or self._sources_loading
                 or any(window._busy for window in self._transfer_windows))
 
     def shutdown(self):
+        if self._sources_cancel is not None:
+            self._sources_cancel.set()
+        self._sources_serial += 1
+        self._sources_loading = False
         self._stop()
         self.history_panel.stop()
         super().shutdown()

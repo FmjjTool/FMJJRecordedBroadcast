@@ -17,8 +17,8 @@ class LivestreamSummaryService:
         self._active_kind = ""
         self._active_conversation_id = ""
 
-    def overview(self, rel: str = "") -> dict:
-        result = webui_livestream_summary.overview(rel)
+    def overview(self, rel: str = "", rels=None) -> dict:
+        result = webui_livestream_summary.overview(rel, rels=rels)
         with self._operation_lock:
             result["active_job"] = self._active_operation()
         return result
@@ -145,9 +145,12 @@ class LivestreamSummaryService:
         if self.jobs is None:
             raise ValueError("任务服务不可用")
         payload = dict(payload)
-        if not str(payload.get("rel") or "").strip():
-            raise ValueError("请选择转录文件")
-        webui_livestream_summary.check_transcript(str(payload["rel"]))
+        rels = payload.get("rels") if "rels" in payload else [payload.get("rel")]
+        if (not isinstance(rels, list) or not rels or len(rels) > 2000
+                or any(not isinstance(rel, str) or not rel.strip() or len(rel) > 4096
+                       for rel in rels)):
+            raise ValueError("请选择转录来源组")
+        payload["rels"] = list(rels)
         mode = str(payload.get("mode") or "ai")
         if mode not in ("ai", "local", "rule"):
             raise ValueError("未知的总结模式")
