@@ -17,6 +17,7 @@
 
 - [工作台](webui/dashboard.md)
 - [账户追踪](webui/account-tracking.md)
+- [账号配置（全局入口）](webui/account-config.md)
 - [粉丝群](webui/fan-groups.md)
 - [抖音指数](webui/douyin-index.md)
 - [微博超话](webui/weibo-chaohua.md)

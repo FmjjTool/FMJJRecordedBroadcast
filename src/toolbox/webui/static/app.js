@@ -16693,6 +16693,9 @@ function renderMusicTag(root) {
       button.addEventListener('click', function () { navigate(button.dataset.route); });
     });
     document.getElementById('themeBtn').addEventListener('click', toggleTheme);
+    document.getElementById('accountConfigBtn').onclick = function () {
+      window.openAccountConfig({ h: h, api: api, post: post, toast: toast });
+    };
     document.getElementById('refreshBtn').addEventListener('click', function () {
       navigate(state.route);
     });

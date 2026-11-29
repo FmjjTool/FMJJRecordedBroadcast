@@ -6,6 +6,7 @@ from toolbox.webui.errors import NotFound
 from toolbox.webui.jobs import JobManager
 from toolbox.webui.server import (AttachmentResponse, BytesResponse,
                                   FileResponse, RangeResponse, WebUIServer)
+from toolbox.webui.services.account_config import AccountConfigService
 from toolbox.webui.services.assets import AssetService
 from toolbox.webui.services.artifacts import ArtifactService
 from toolbox.webui.services.collected import CollectedService
@@ -43,6 +44,7 @@ from version import APP_VERSION
 
 def build_app(token: str, host: str = "127.0.0.1", port: int = 0) -> WebUIServer:
     jobs = JobManager()
+    account_config = AccountConfigService()
     collected = CollectedService()
     dashboard = DashboardService()
     cover = CoverService(jobs)
@@ -80,6 +82,17 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0) -> WebUIServer
     server.get("/api/health", lambda req: {
         "ok": True, "name": "录播工具箱 WebUI", "version": APP_VERSION})
     server.get("/api/dashboard/overview", lambda req: dashboard.overview())
+
+    server.get("/api/account-config/overview", lambda req: account_config.overview())
+    server.post("/api/account-config/add", lambda req: account_config.add(req.json))
+    server.post("/api/account-config/update", lambda req: account_config.update(req.json))
+    server.post("/api/account-config/module", lambda req: account_config.module(req.json))
+    server.post("/api/account-config/account-groups",
+                lambda req: account_config.account_groups(req.json))
+    server.post("/api/account-config/move", lambda req: account_config.move(req.json))
+    server.post("/api/account-config/group-save", lambda req: account_config.group_save(req.json))
+    server.post("/api/account-config/group-delete", lambda req: account_config.group_delete(req.json))
+    server.post("/api/account-config/group-move", lambda req: account_config.group_move(req.json))
 
     server.get("/api/cover/overview", lambda req: cover.overview())
     server.post("/api/cover/preview", lambda req: cover.preview(req.json))
