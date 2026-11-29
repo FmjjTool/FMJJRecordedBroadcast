@@ -16,7 +16,7 @@ from PySide6.QtGui import QPalette, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel,
     QPlainTextEdit, QProgressBar, QPushButton, QTextEdit, QVBoxLayout,
-    QSizePolicy, QSplitter, QTabWidget, QWidget,
+    QSizePolicy, QTabWidget, QWidget,
 )
 
 from toolbox.config_manager import load_convert_config, save_convert_config
@@ -42,6 +42,8 @@ class WechatArticlePage(BasePage):
         self._cancel = False
         self._download_batch = None
         self._icons: list = []
+        from toolbox.wechat_video import get_controller
+        self._video_controller = get_controller()
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -76,16 +78,7 @@ class WechatArticlePage(BasePage):
         article_layout.setSpacing(12)
         article_layout.addWidget(self.tabs, 1)
         article_layout.addWidget(self._build_action_bar())
-        from gui_qt.pages.wechat_video_panel import WechatVideoPanel
-        self.video_panel = WechatVideoPanel(app, self)
-        self.splitter = QSplitter(Qt.Horizontal, self)
-        self.splitter.setChildrenCollapsible(False)
-        self.splitter.addWidget(article_area)
-        self.splitter.addWidget(self.video_panel)
-        self.splitter.setStretchFactor(0, 2)
-        self.splitter.setStretchFactor(1, 1)
-        self.splitter.setSizes([680, 360])
-        layout.addWidget(self.splitter, 1)
+        layout.addWidget(article_area, 1)
 
         self._refresh_loc_label()
 
@@ -117,13 +110,26 @@ class WechatArticlePage(BasePage):
     def on_theme_changed(self):
         for btn, name, role in self._icons:
             btn.setIcon(line_icon(name, self._icon_color(role), 16))
-        self.video_panel.on_theme_changed()
 
     def has_active_tasks(self):
-        return self.running or self.video_panel.has_active_tasks()
+        if self.running:
+            return True
+        try:
+            status = self._video_controller.status()
+        except Exception:
+            return True
+        if not isinstance(status, dict):
+            return True
+        return bool(status.get("busy") or status.get("download_busy")
+                    or status.get("recovery_required") or status.get("cleanup_failed")
+                    or status.get("cleanup_ok") is False)
 
     def shutdown(self):
-        self.video_panel.shutdown()
+        for operation in (self._video_controller.stop, self._video_controller.cancel_download):
+            try:
+                operation()
+            except Exception:
+                pass
 
     def on_show(self):
         self._tab_changed(self.tabs.currentIndex())

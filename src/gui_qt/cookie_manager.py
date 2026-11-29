@@ -2202,7 +2202,7 @@ class _WechatReadingDetectionDialog(QDialog):
 
     session_ready = Signal()
 
-    def __init__(self, parent=None, *, detector=None):
+    def __init__(self, parent=None, *, detector=None, video_controller=None):
         super().__init__(parent)
         if detector is None:
             from toolbox.wechat_capture import get_controller
@@ -2226,9 +2226,19 @@ class _WechatReadingDetectionDialog(QDialog):
         self.setWindowTitle("微信统一检测")
         self.setWindowModality(Qt.NonModal)
         self.setModal(False)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
+        window_layout = QVBoxLayout(self)
+        window_layout.setContentsMargins(16, 16, 16, 16)
+        window_layout.setSpacing(12)
+        self.content_scroll = QScrollArea(self)
+        self.content_scroll.setWidgetResizable(True)
+        self.content_scroll.setFrameShape(QFrame.NoFrame)
+        self.content_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        content = QWidget(self.content_scroll)
+        layout = QVBoxLayout(content)
+        layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
+        self.content_scroll.setWidget(content)
+        window_layout.addWidget(self.content_scroll, 1)
         self.proxy_check = QCheckBox("微信统一代理（公众号与视频号）")
         self.proxy_check.setChecked(False)
         self.proxy_check.toggled.connect(self._mode_changed)
@@ -2263,7 +2273,10 @@ class _WechatReadingDetectionDialog(QDialog):
         self.countdown = QLabel()
         self.countdown.setProperty("role", "caption")
         layout.addWidget(self.countdown)
-        layout.addStretch(1)
+        from gui_qt.pages.wechat_video_panel import WechatVideoPanel
+        self.video_panel = WechatVideoPanel(
+            parent, self, controller=video_controller, embedded=True)
+        layout.addWidget(self.video_panel, 1)
         self.manual = QPushButton("手动输入")
         self.manual.clicked.connect(self._open_manual)
         self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -2284,19 +2297,26 @@ class _WechatReadingDetectionDialog(QDialog):
         button_row.addWidget(self.manual)
         button_row.addStretch(1)
         button_row.addWidget(self.buttons)
-        layout.addLayout(button_row)
+        window_layout.addLayout(button_row)
         screen = self.screen() or QApplication.primaryScreen()
         available = screen.availableGeometry() if screen else None
-        max_w = max(1, available.width() - 30) if available else 720
-        max_h = max(1, available.height() - 40) if available else 520
-        self.setMinimumSize(min(420, max_w), min(380, max_h))
+        max_w = max(1, available.width() - 30) if available else 900
+        max_h = max(1, available.height() - 40) if available else 720
+        self.setMinimumSize(min(420, max_w), min(420, max_h))
         self.setMaximumSize(max_w, max_h)
-        self.resize(min(720, max_w), min(420, max_h))
+        self.resize(min(900, max_w), min(720, max_h))
         self._timer = QTimer(self)
         self._timer.setInterval(250)
         self._timer.timeout.connect(self._poll)
         self._poll()
         self._timer.start()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.PaletteChange, QEvent.ApplicationPaletteChange):
+            panel = getattr(self, "video_panel", None)
+            if panel is not None:
+                panel.on_theme_changed()
 
     def _update_mode_copy(self):
         if self.proxy_check.isChecked():
@@ -2306,14 +2326,14 @@ class _WechatReadingDetectionDialog(QDialog):
             self.consent.setText("同意本次监听及临时系统设置")
             self.instruction.setText(
                 "开始后，在电脑版微信新打开目标公众号文章或播放视频号。"
-                "每轮最长 120 秒，不延长时限；视频结果显示在公众号页右侧。")
+                "每轮最长 120 秒；视频结果可直接在下方查看和下载。")
         else:
             self.notice.setText(
                 "默认仅只读监听本机视频缓存，不修改系统代理或证书，不检测公众号阅读。")
             self.consent.setText("同意本次视频缓存监听")
             self.instruction.setText(
                 "开始后，在电脑版微信打开并播放视频号。每轮最长 120 秒；"
-                "视频结果显示在公众号页右侧。")
+                "视频结果可直接在下方查看和下载。")
 
     def _mode_changed(self, _checked=False):
         self.consent.setChecked(False)
@@ -2565,6 +2585,7 @@ class _WechatReadingDetectionDialog(QDialog):
             return
         self._finished = True
         self._timer.stop()
+        self.video_panel.pause_updates()
         super().done(self._close_result)
 
     def done(self, result):

@@ -1,13 +1,13 @@
-"""公众号页右侧的视频号捕获面板，仅消费业务服务的公开状态。"""
+"""视频号结果与下载视图，仅消费业务服务的公开状态。"""
 
 import math
 import re
 from html import escape
 
-from PySide6.QtCore import QItemSelectionModel, QSize, Qt, QTimer
+from PySide6.QtCore import QItemSelectionModel, QObject, QSize, Qt, QTimer
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
-    QAbstractItemView, QFrame, QHBoxLayout, QLabel, QListWidget,
+    QAbstractItemView, QApplication, QFrame, QHBoxLayout, QLabel, QListWidget,
     QListWidgetItem, QProgressBar, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
@@ -15,12 +15,56 @@ from gui_qt.navigation import line_icon
 from gui_qt.theme import current_palette
 
 
+_DOWNLOAD_MONITORS = set()
+
+
+class _DownloadBatchMonitor(QObject):
+    """Finish the download batch independently of its temporary result view."""
+
+    def __init__(self, controller, batch):
+        super().__init__(QApplication.instance())
+        self._controller, self._batch = controller, batch
+        self._finished = False
+        self._timer = QTimer(self)
+        self._timer.setInterval(500)
+        self._timer.timeout.connect(self._poll)
+        _DOWNLOAD_MONITORS.add(self)
+        self._timer.start()
+        self._poll()
+
+    @staticmethod
+    def finish_completed(controller):
+        for monitor in tuple(_DOWNLOAD_MONITORS):
+            if monitor._controller is controller:
+                monitor._poll()
+
+    def _poll(self):
+        if self._finished:
+            return
+        try:
+            status = self._controller.status()
+            if not isinstance(status, dict) or status.get("download_busy") is not False:
+                return
+        except Exception:
+            return  # A failed query cannot attest completion.
+        self._finished = True
+        self._timer.stop()
+        try:
+            self._batch.finish(WechatVideoPanel._display_text(status.get("download_message"))
+                               or "下载任务已结束")
+        finally:
+            self._controller = self._batch = None
+            _DOWNLOAD_MONITORS.discard(self)
+            self.deleteLater()
+
+
 class WechatVideoPanel(QWidget):
     """原生视频号结果区；网络、证书和文件操作均由 L3 控制器负责。"""
 
-    def __init__(self, app, parent=None, controller=None):
+    def __init__(self, app, parent=None, controller=None, *, embedded=False):
         super().__init__(parent)
         self.app = app
+        self._embedded = embedded
         if controller is None:
             from toolbox.wechat_video import get_controller
             controller = get_controller()
@@ -38,7 +82,11 @@ class WechatVideoPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(12)
-        layout.addWidget(self._build_capture_card())
+        self.capture_card = self._build_capture_card()
+        if embedded:
+            self.capture_card.hide()
+        else:
+            layout.addWidget(self.capture_card)
         layout.addWidget(self._build_list_card(), 1)
         layout.addWidget(self._build_download_card())
 
@@ -82,9 +130,12 @@ class WechatVideoPanel(QWidget):
 
     def _card(self):
         card = QFrame(self)
-        card.setProperty("variant", "card")
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(12, 10, 12, 12)
+        if self._embedded:
+            layout.setContentsMargins(0, 0, 0, 0)
+        else:
+            card.setProperty("variant", "card")
+            layout.setContentsMargins(12, 10, 12, 12)
         layout.setSpacing(8)
         return card, layout
 
@@ -117,6 +168,8 @@ class WechatVideoPanel(QWidget):
         head.addWidget(self.count_label)
         layout.addLayout(head)
 
+        if self._embedded:
+            layout.addWidget(self.diagnostic_label)
         self.empty_label = self._label(
             "尚未捕获视频，检测运行后请在电脑微信打开并播放视频号。",
             "caption", card,
@@ -184,6 +237,9 @@ class WechatVideoPanel(QWidget):
         except Exception:
             self._poll_failed = True
             self.capture_status_label.setText("暂时无法读取检测状态，请稍后重试")
+            if self._embedded:
+                self.diagnostic_label.setText("暂时无法读取视频状态，请稍后重试")
+                self.diagnostic_label.show()
             self._update_controls()
             return
 
@@ -330,7 +386,6 @@ class WechatVideoPanel(QWidget):
             self.progress.setFormat("%p%" if busy or valid_progress else "等待下载")
         self.download_status_label.setText(message or ("正在下载所选内容" if busy else "选择列表中的内容后下载"))
         if self._download_batch is not None and not busy:
-            self._download_batch.finish(message or "下载任务已结束")
             self._download_batch = None
 
     def _update_controls(self, *_):
@@ -393,6 +448,7 @@ class WechatVideoPanel(QWidget):
         self.download_btn.setEnabled(False)
         self._set_notice()
         try:
+            _DownloadBatchMonitor.finish_completed(self.controller)
             from gui_qt.download_float import get_float
             batch = get_float().add_batch("视频号", total=len(ids), threads=1,
                                           cancel_cb=self.controller.cancel_download)
@@ -402,6 +458,8 @@ class WechatVideoPanel(QWidget):
                 batch.finish("未开始下载")
                 self._download_batch = None
                 self._set_notice("未能开始下载，请查看状态后重试")
+            else:
+                _DownloadBatchMonitor(self.controller, batch)
         except Exception:
             if self._download_batch is not None:
                 self._download_batch.finish("下载操作未完成")
@@ -437,7 +495,7 @@ class WechatVideoPanel(QWidget):
 
     def shutdown(self):
         self._shutting_down = True
-        self._timer.stop()
+        self.pause_updates()
         failed = False
         for operation in (self.controller.stop, self.controller.cancel_download):
             try:
@@ -449,6 +507,10 @@ class WechatVideoPanel(QWidget):
                              if self._last_status.get("proxy_enabled") is not False else
                              "操作尚未完全结束，请检查后台缓存监听及下载状态")
         self._update_controls()
+
+    def pause_updates(self):
+        """Detach rendering without changing capture or download ownership."""
+        self._timer.stop()
 
     def on_theme_changed(self):
         for button, name, role in self._icons:
