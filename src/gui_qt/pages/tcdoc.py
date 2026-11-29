@@ -695,7 +695,7 @@ class TcDocPage(BasePage):
         self.versions_btn.clicked.connect(self._open_versions)
         actions.addWidget(self.versions_btn)
 
-        self.sync_btn = QPushButton("同步表格数据")
+        self.sync_btn = QPushButton("更新本地表格快照")
         self.sync_btn.setToolTip(
             "抓取当前文档的表格内容并更新本地快照；不采集浏览量等指标")
         self.sync_btn.clicked.connect(self._sync_tables)
@@ -734,7 +734,7 @@ class TcDocPage(BasePage):
         self.auto_cb.setToolTip(
             "开启后定时任务按勾选的子表同步；关闭后定时任务不再同步任何子表。"
             "计划任务本身保留，时间仍在「任务」页统一管理。"
-            "手动「采集指标 / 同步表格数据」不受影响。")
+            "手动「采集指标 / 更新本地表格快照」不受影响。")
         self.auto_cb.toggled.connect(self._on_auto_toggled)
         auto_row.addWidget(self.auto_cb)
         auto_row.addStretch(1)
@@ -1882,14 +1882,14 @@ class TcDocPage(BasePage):
         elif (doc.get("kind") or "").lower() not in tables.SYNC_KINDS:
             self.sheet_hint.setText("该文档类型没有表格数据，内容 Tab 已自动切换为正文预览")
         elif not sheets:
-            self.sheet_hint.setText("该文档还没有本地表格数据，点顶部「同步表格数据」开始")
+            self.sheet_hint.setText("该文档还没有本地表格数据，点顶部「更新本地表格快照」开始")
         elif skipped:
             names = "、".join(s["tab_name"] for s in skipped[:6])
             more = " 等" if len(skipped) > 6 else ""
             self.sheet_hint.setText(f"已跳过 {len(skipped)} 个非表格页：{names}{more}"
                                     "（普通表格 / 图表页 / 文章页不支持同步）")
         else:
-            self.sheet_hint.setText("点顶部「同步表格数据」把文档里的表格内容抓到本地；"
+            self.sheet_hint.setText("点顶部「更新本地表格快照」把文档里的表格内容抓到本地；"
                                     "图片字段会自动增量下载到 图片/。")
 
     def _current_tab_id(self) -> str:
@@ -2059,7 +2059,7 @@ class TcDocPage(BasePage):
             self.app.toast("只有「表格 / 智能表格」类型能同步数据；文档类型请看「正文预览」",
                            "warning")
             return
-        self._set_busy(True, "正在同步表格数据……")
+        self._set_busy(True, "正在更新本地表格快照……")
 
         def work():
             return tc_engine.job.sync_tables(
