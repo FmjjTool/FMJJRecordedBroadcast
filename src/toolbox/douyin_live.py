@@ -69,7 +69,8 @@ def stub_md5(room_id, unique_id):
     return hashlib.md5(stub.encode()).hexdigest()
 
 
-def _query_enter(info, c, web_rid, cookie_str, cache, cache_key):
+def _query_enter(info, c, web_rid, cookie_str, cache, cache_key, *,
+                 cache_result=True, timeout=15):
     """调用 room/web/enter 解析房间信息写入 info；成功返回 True。"""
     import urllib.parse as up
     params = {
@@ -79,7 +80,8 @@ def _query_enter(info, c, web_rid, cookie_str, cache, cache_key):
         "browser_version": UA, "web_rid": web_rid,
     }
     url = "https://live.douyin.com/webcast/room/web/enter/?" + up.urlencode(params)
-    r = c.get(url, headers={"User-Agent": UA, "Referer": f"https://live.douyin.com/{web_rid}", "Cookie": cookie_str}, timeout=15)
+    r = c.get(url, headers={"User-Agent": UA, "Referer": f"https://live.douyin.com/{web_rid}", "Cookie": cookie_str},
+              timeout=timeout, follow_redirects=False)
     if r.status_code != 200 or not r.text.strip():
         # HTTP 200 + 空包是抖音拒绝失效登录态的固定表现（同一请求去掉 sessionid 就能读到数据）
         if not r.text.strip():
@@ -123,22 +125,16 @@ def _query_enter(info, c, web_rid, cookie_str, cache, cache_key):
     if like is not None:
         info["like_count"] = _fmt_count(like)
     # 直播流（清晰度 → FLV 拉流地址），供预览播放 / 录制
-    stream_url = room.get("stream_url") or {}
-    flv = stream_url.get("flv_pull_url") or {}
-    if isinstance(flv, dict) and flv:
-        # 原画/蓝光直链在 live_core_sdk_data（flv_pull_url 最高只有 1080P）
-        core = _extract_core_streams(stream_url)
-        info["streams"] = {**core, **flv}
-        if stream_url.get("hls_pull_url"):
-            info["hls"] = stream_url["hls_pull_url"]
+    _set_room_streams(info, room.get("stream_url"))
     # 更新缓存（roomId 是稳定标识，缓存起来供风控时兜底）
     if info.get("roomId"):
-        cache[cache_key] = {
-            "roomId": info["roomId"],
-            "anchor": info.get("anchor", ""),
-            "title": info.get("title", ""),
-        }
-        _save_room_cache(cache)
+        if cache_result:
+            cache[cache_key] = {
+                "roomId": info["roomId"],
+                "anchor": info.get("anchor", ""),
+                "title": info.get("title", ""),
+            }
+            _save_room_cache(cache)
         info.pop("error", None)
         return True
     # enter 业务失败（HTTP 200 但无房间数据）：房间不存在 / 内容不可查看（下播清除、
@@ -175,6 +171,9 @@ def _ssr_room(page_text):
     页面里是转义过的 JSON（\\" 形式），且同一页会出现多处 roomStore
     （前几处 roomInfo 为空对象），所以逐处尝试取第一个带房间数据的。
     """
+    room, page_text = _structured_page_room(page_text)
+    if room:
+        return room
     pos = 0
     while True:
         i = page_text.find("roomStore", pos)
@@ -186,9 +185,76 @@ def _ssr_room(page_text):
             return room
 
 
+def _current_payload_room(data):
+    """只认 roomStore.roomInfo.room，推荐房间不能成为当前直播间。"""
+    pending = [data]
+    for _ in range(10000):
+        if not pending:
+            break
+        node = pending.pop()
+        if isinstance(node, dict):
+            store = _json_dict(node.get("roomStore"))
+            room = _json_dict(_json_dict(store.get("roomInfo")).get("room"))
+            if room.get("id_str"):
+                return room
+            pending.extend(value for key, value in reversed(list(node.items()))
+                           if key != "similar_rooms" and isinstance(value, (dict, list)))
+        elif isinstance(node, list):
+            pending.extend(reversed(node))
+    return {}
+
+
+def _structured_page_room(page_text):
+    """完整解码 React Flight / RENDER_DATA，保留内部流 JSON 的转义。"""
+    import html
+    import re
+    from urllib.parse import unquote
+    rooms = []
+    count = 0
+
+    def decode(match, flight):
+        nonlocal count
+        count += 1
+        if count <= 128:
+            try:
+                if flight:
+                    payload = json.loads(match[1])
+                    chunks = [payload] + payload.splitlines()[:64]
+                else:
+                    chunks = [unquote(html.unescape(match[1]))]
+                for chunk in chunks:
+                    if flight:
+                        chunk = re.sub(r"^[0-9a-fA-F]+:", "", chunk, count=1)
+                    try:
+                        room = _current_payload_room(json.loads(chunk))
+                    except (ValueError, TypeError, RecursionError):
+                        continue
+                    if room:
+                        rooms.append(room)
+                        break
+            except (ValueError, TypeError, AttributeError, RecursionError):
+                pass
+        # 已结构化的块不交给文本兜底，避免兜底误选其中的 similar_rooms。
+        return ""
+
+    flight_pattern = r'self\.__pace_f\.push\(\s*\[\s*1\s*,\s*("(?:\\.|[^"\\])*")\s*\]\s*\)'
+    remaining = re.sub(flight_pattern, lambda match: decode(match, True), page_text)
+    render_pattern = r"<script\b[^>]*\bid\s*=\s*[\"']RENDER_DATA[\"'][^>]*>(.*?)</script>"
+    remaining = re.sub(render_pattern, lambda match: decode(match, False), remaining, flags=re.I | re.S)
+    return (rooms[0] if rooms else {}), remaining
+
+
 def _ssr_room_at(raw):
     """把一处 roomStore 片段还原成 room dict；取不到返回 {}。"""
-    seg = raw.replace('\\"', '"')
+    # 原生 JSON 先直接解析，避免误解开 stream_data 内部仍需保留的转义。
+    for seg in (raw, raw.replace('\\"', '"')):
+        room = _ssr_room_json(seg)
+        if room:
+            return room
+    return {}
+
+
+def _ssr_room_json(seg):
     j = seg.find('"roomInfo"')
     if j < 0:
         return {}
@@ -224,7 +290,7 @@ def _ssr_room_at(raw):
     return {}
 
 
-def _page_room_state(room_num, cookie_str=""):
+def _page_room_state(room_num, cookie_str="", *, timeout=15):
     """页面兜底：从直播间页面 SSR 读房间状态/标题/在线/流地址。
 
     对应参考实现（FMJJLiveMonitorAndRecorder）的 RENDER_DATA / 页面解析兜底，
@@ -234,8 +300,10 @@ def _page_room_state(room_num, cookie_str=""):
         r = httpx.get("https://live.douyin.com/%s" % room_num,
                       headers={"User-Agent": UA, "Cookie": cookie_str or "",
                                "Referer": "https://live.douyin.com/"},
-                      timeout=15, follow_redirects=True)
+                      timeout=timeout, follow_redirects=False)
     except Exception:
+        return {}
+    if r.status_code != 200:
         return {}
     room = _ssr_room(r.text or "")
     if not room:
@@ -244,7 +312,10 @@ def _page_room_state(room_num, cookie_str=""):
     if room.get("id_str"):
         out["roomId"] = str(room["id_str"])
     if room.get("status") is not None:
-        out["status"] = int(room["status"])
+        try:
+            out["status"] = int(room["status"])
+        except (ValueError, TypeError, OverflowError):
+            return {}
     if room.get("title"):
         out["title"] = room["title"]
     owner = room.get("owner") or {}
@@ -253,13 +324,7 @@ def _page_room_state(room_num, cookie_str=""):
     stats = room.get("stats") or {}
     if isinstance(stats, dict) and stats.get("user_count_str"):
         out["online"] = stats["user_count_str"]
-    stream_url = room.get("stream_url") or {}
-    if isinstance(stream_url, dict):
-        flv = stream_url.get("flv_pull_url") or {}
-        if isinstance(flv, dict) and flv:
-            out["streams"] = {**_extract_core_streams(stream_url), **flv}
-        if stream_url.get("hls_pull_url"):
-            out["hls"] = stream_url["hls_pull_url"]
+    _set_room_streams(out, room.get("stream_url"))
     return out
 
 
@@ -292,15 +357,20 @@ def _fetch_by_room_id(room_id):
             "?type_id=0&live_id=1&app_id=1128&room_id=%s" % room_id,
             headers={"User-Agent": UA, "Referer": "https://live.douyin.com/"},
             timeout=15, follow_redirects=True)
+        if r.status_code != 200:
+            return {}
         d = r.json()
     except Exception:
         return {}
-    room = (d.get("data") or {}).get("room") or {}
+    room = _json_dict(_json_dict(d).get("data")).get("room") or {}
     if not isinstance(room, dict) or not room:
         return {}
     out = {"roomId": str(room.get("id_str") or room_id)}
     if room.get("status") is not None:
-        out["status"] = int(room["status"])
+        try:
+            out["status"] = int(room["status"])
+        except (ValueError, TypeError, OverflowError):
+            return {}
     if room.get("title"):
         out["title"] = room["title"]
     owner = room.get("owner") or {}
@@ -313,21 +383,115 @@ def _fetch_by_room_id(room_id):
         urls = cover.get("url_list") or []
         if urls:
             out["cover"] = urls[0]
-    stream_url = room.get("stream_url") or {}
-    if isinstance(stream_url, dict):
-        flv = stream_url.get("flv_pull_url") or {}
-        if isinstance(flv, dict) and flv:
-            out["streams"] = {**_extract_core_streams(stream_url), **flv}
-        if stream_url.get("hls_pull_url"):
-            out["hls"] = stream_url["hls_pull_url"]
+    _set_room_streams(out, room.get("stream_url"))
     return out
 
 
-def fetch_room_info(room_num, login=True):
+def _recording_cookie(cookie):
+    """仅当次请求的原画偏好，不改统一账户中保存的凭据。"""
+    # 参考 LiveMonitorAndRecorder bd567d3 的录制质量请求约定。
+    names = {"live_local_quality", "webcast_local_quality"}
+    parts = [part.strip() for part in cookie.split(";")
+             if "=" in part and part.split("=", 1)[0].strip() not in names]
+    return "; ".join(parts + [f"{name}=or4" for name in sorted(names)])
+
+
+def _recording_room_info(room_num, login_cookie, cache):
+    """录制专用：登录态优先，失败后匿名；额外请求有界且不污染主结果。"""
+    info = {"roomNum": room_num, "uniqueId": DEFAULT_UNIQUE_ID}
+
+    def read_page(cookie="", timeout=5):
+        try:
+            return _page_room_state(room_num, _recording_cookie(cookie), timeout=timeout)
+        except Exception:
+            return {}
+
+    page = None
+    if room_id_kind(room_num) == "room_id":
+        # reflow 属于 amemv，不发送抖音登录态；长号先用抖音页面尝试。
+        if login_cookie:
+            page = read_page(login_cookie, 15)
+            if str(page.get("roomId")) == str(room_num):
+                info.update(page)
+                info["login_used"] = True
+        if (not info.get("roomId") or info.get("status") is None
+                or (info.get("status") == 2 and not info.get("streams"))):
+            try:
+                public = _fetch_by_room_id(room_num)
+            except Exception:
+                public = {}
+            if str(public.get("roomId")) == str(room_num):
+                info.update(public)
+                info.pop("login_used", None)
+        if page is None and info.get("status") == 2:
+            page = read_page()
+            _merge_room_streams(info, page)
+    else:
+        with httpx.Client(headers={"User-Agent": UA, "Referer": "https://live.douyin.com/"},
+                          follow_redirects=False) as c:
+            if _ttwid_valid():
+                c.cookies.set("ttwid", _ttwid_cache["value"], domain=".douyin.com")
+            else:
+                try:
+                    c.get(f"https://live.douyin.com/{room_num}", timeout=15)
+                    ttwid = c.cookies.get("ttwid") or ""
+                    if ttwid:
+                        _ttwid_cache.update(value=ttwid, ts=time.time())
+                except Exception:
+                    pass
+            # 匿名回退使用登录请求前的游客快照，不混入响应里新增的账号票据。
+            public_cookie = "; ".join(f"{k}={v}" for k, v in c.cookies.items())
+
+            def enter(cookie, timeout):
+                out = {}
+                try:
+                    _query_enter(out, c, room_num, _recording_cookie(cookie), cache, room_num,
+                                 cache_result=False, timeout=timeout)
+                except Exception:
+                    out["error"] = "抖音房间信息读取失败，请稍后重试"
+                return out
+
+            result = enter(_merge_login_cookie(public_cookie, login_cookie), 15)
+            used_login = bool(login_cookie)
+            # 明确的业务拒绝/已下播是有效状态，不能用其它来源覆盖。
+            if (login_cookie and not result.get("_biz_error")
+                    and (not result.get("roomId") or result.get("status") is None
+                         or (result.get("status") == 2 and not result.get("streams")))):
+                guest = enter(public_cookie, 5)
+                if (guest.get("_biz_error") or not result.get("roomId")
+                        or str(result["roomId"]) == str(guest.get("roomId"))):
+                    result = guest
+                used_login = False
+                info["login_note"] = "登录态取流不可用，本次已回退游客态"
+            info.update(result)
+            if used_login and info.get("roomId"):
+                info["login_used"] = True
+            if (not info.get("_biz_error")
+                    and (info.get("status") == 2 or not info.get("roomId"))):
+                page = read_page(_merge_login_cookie(public_cookie, login_cookie if used_login else ""))
+                if info.get("roomId"):
+                    _merge_room_streams(info, page)
+                elif page.get("roomId"):
+                    info.update(page)
+                    info["from_page"] = True
+                    info.pop("error", None)
+    if info.get("roomId") and not info.get("_biz_error"):
+        cache[room_num] = {"roomId": info["roomId"], "anchor": info.get("anchor", ""),
+                           "title": info.get("title", "")}
+        _save_room_cache(cache)
+    elif not info.get("error"):
+        info["error"] = "未获取到抖音房间信息，请稍后重试"
+    info.pop("_empty_body", None)
+    info.pop("_biz_error", None)
+    return info
+
+
+def fetch_room_info(room_num, login=True, *, best_quality=False):
     """通过 room/enter 接口拿房间信息 + 主播信息。
 
-    login=True 合并登录 Cookie（建连拿原画流用，一次性）；
+    login=True 可使用统一管理的登录态（建连/录制用，一次性）；
     login=False 游客态（统计采集/开播监控等高频循环用，不占用账号）。
+    best_quality=True 仅供录制：登录优先、失败匿名，并补全同房间 SDK/页面候选流。
 
     输入可以是 web_rid 短号，也可以是 19 位长号（新格式 web_rid 本身就是长号）。
     """
@@ -335,6 +499,8 @@ def fetch_room_info(room_num, login=True):
     cache = _load_room_cache()
     cached = cache.get(room_num, {})
     login_cookie = _get_douyin_cookie() if login else ""
+    if best_quality and login:
+        return _recording_room_info(room_num, login_cookie, cache)
 
     # 19 位直播间 ID（抖音分享面板给的房间号）走 reflow 接口，room/enter 不认这种号
     if room_id_kind(room_num) == "room_id":
@@ -532,36 +698,125 @@ def _get_douyin_cookie():
         return ""
 
 
-def _extract_core_streams(stream_url):
-    """解析 live_core_sdk_data 里的高画质直链（登录态才有）。
-
-    新版结构：stream_url.live_core_sdk_data.pull_data.stream_data 为 JSON 字符串
-    {"common":..., "data":{"origin":{"main":{"flv":...}}, "md":{...}, "uhd":{...}}}，
-    质量树在 "data" 键下；旧版：stream_url.pull_data.stream_data 根下直接是质量树。
-    origin=原画（_or4 后缀），md=蓝光档，均高于 flv_pull_url 的 FULL_HD1(1080P)。"""
-    import json as _json
-    outs = {}
-    candidates = []
-    lcd = (stream_url.get("live_core_sdk_data") or {}).get("pull_data") or {}
-    if lcd.get("stream_data"):
-        candidates.append(lcd["stream_data"])
-    pd = stream_url.get("pull_data") or {}
-    if pd.get("stream_data"):
-        candidates.append(pd["stream_data"])
-    for raw in candidates:
+def _json_dict(value):
+    # 上游 stream_data / sdk_params 有单层或双重 JSON 字符串两种返回。
+    for _ in range(2):
+        if not isinstance(value, str):
+            break
         try:
-            data = _json.loads(raw) if isinstance(raw, str) else raw
-            data = (data or {}).get("data") or data  # 新版多包一层 {common, data}
-            for key, name in (("_origin", "origin"), ("_md", "md")):
-                main = ((data.get(name) or {}).get("main")) or {}
-                flv = main.get("flv") or ""
-                if flv and key not in outs:
-                    outs[key] = flv
-            if outs:
-                break
-        except Exception:
-            continue
+            value = json.loads(value)
+        except (ValueError, TypeError):
+            return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _positive_int(value):
+    try:
+        return max(0, int(value)) if not isinstance(value, bool) else 0
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+def _stream_metadata(value):
+    """只保留接口声明的尺寸/码率/编码，不保留 URL 或会话参数。"""
+    import re
+    params = _json_dict(value)
+    params = _json_dict(params.get("sdk_params")) or params
+    out = {}
+    resolution = params.get("resolution")
+    match = re.fullmatch(r"\s*(\d+)\s*[xX]\s*(\d+)\s*", resolution) if isinstance(resolution, str) else None
+    width = _positive_int(match[1] if match else params.get("width"))
+    height = _positive_int(match[2] if match else params.get("height"))
+    if width and height:
+        out.update(width=width, height=height)
+    bitrate = _positive_int(params.get("vbitrate"))
+    if bitrate:
+        out["bitrate"] = bitrate
+    codec = params.get("VCodec")
+    if isinstance(codec, str) and codec.strip():
+        out["codec"] = codec.strip().lower()
+    return out
+
+
+def _better_stream(current, candidate):
+    """仅在元数据可比较时择优；不同编码的码率不能直接比较。"""
+    current, candidate = _json_dict(current), _json_dict(candidate)
+    area = _positive_int(current.get("width")) * _positive_int(current.get("height"))
+    new_area = _positive_int(candidate.get("width")) * _positive_int(candidate.get("height"))
+    if area and new_area and area != new_area:
+        return new_area > area
+    if area != new_area:
+        return False
+    codec = current.get("codec")
+    rate, new_rate = _positive_int(current.get("bitrate")), _positive_int(candidate.get("bitrate"))
+    return bool(codec and codec == candidate.get("codec") and rate and new_rate > rate)
+
+
+def _valid_stream(value):
+    return isinstance(value, str) and value.strip().startswith(("https://", "http://"))
+
+
+def _add_stream(streams, metadata, key, url, candidate):
+    if key not in streams or _better_stream(metadata.get(key), candidate):
+        streams[key], metadata[key] = url, candidate
+    elif streams[key] == url:
+        # 同一条 URL 的补充元数据可用于跨档比较；已知字段保持稳定。
+        metadata[key] = {**candidate, **metadata.get(key, {})}
+
+
+def _extract_core_streams(stream_url, metadata=None):
+    """合并新版 SDK 与旧版 pull_data 中的原画/蓝光 FLV。
+
+    新版质量树在 stream_data.data，旧版在根下。档位名不能保证实际尺寸；
+    同档重复源仅在尺寸或同编码码率可比较时替换，未知时保留先到的源。
+    """
+    stream_url = _json_dict(stream_url)
+    outs, meta = {}, {}
+    sdk = _json_dict(stream_url.get("live_core_sdk_data"))
+    for parent in (sdk, stream_url):
+        pull = _json_dict(parent.get("pull_data"))
+        data = _json_dict(pull.get("stream_data"))
+        data = _json_dict(data.get("data")) or data
+        for key, name in (("_origin", "origin"), ("_md", "md")):
+            main = _json_dict(_json_dict(data.get(name)).get("main"))
+            flv = main.get("flv")
+            if not _valid_stream(flv):
+                continue
+            candidate = _stream_metadata(main)
+            _add_stream(outs, meta, key, flv.strip(), candidate)
+    if metadata is not None:
+        metadata.update(meta)
     return outs
+
+
+def _set_room_streams(info, stream_url):
+    stream_url = _json_dict(stream_url)
+    meta = {}
+    streams = _extract_core_streams(stream_url, meta)
+    params = _json_dict(stream_url.get("flv_pull_url_params"))
+    for key, url in _json_dict(stream_url.get("flv_pull_url")).items():
+        if not _valid_stream(url):
+            continue
+        candidate = _stream_metadata(params.get(key))
+        _add_stream(streams, meta, key, url.strip(), candidate)
+    if streams:
+        info["streams"] = streams
+        info["stream_meta"] = meta
+    if _valid_stream(stream_url.get("hls_pull_url")):
+        info["hls"] = stream_url["hls_pull_url"]
+
+
+def _merge_room_streams(info, candidate):
+    """补流不能改变当前房间、直播状态或已确认的有效来源。"""
+    if (not info.get("roomId") or str(info["roomId"]) != str(candidate.get("roomId"))
+            or info.get("status") != 2 or candidate.get("status") != 2):
+        return
+    streams = info.setdefault("streams", {})
+    meta = info.setdefault("stream_meta", {})
+    for key, url in candidate.get("streams", {}).items():
+        candidate_meta = candidate.get("stream_meta", {}).get(key, {})
+        if _valid_stream(url):
+            _add_stream(streams, meta, key, url, candidate_meta)
 
 
 def _parse_cookie_str(cookie_str, domain):

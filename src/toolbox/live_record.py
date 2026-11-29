@@ -912,28 +912,31 @@ def has_login(platform: str) -> bool:
     return bool(login_cookie(platform))
 
 
-def _pick_douyin_stream(streams, quality=""):
-    """按清晰度优先级取抖音流地址（原画 > 蓝光 > 1080P > ...）。"""
+def _pick_douyin_stream(streams, quality="", metadata=None):
+    """手选优先；自动先按档位，元数据可比较时选择更高尺寸/同编码码率。"""
+    from toolbox.douyin_live import _better_stream, _valid_stream
     if not streams:
         return "", ""
-    if quality and quality in streams:
+    if quality and _valid_stream(streams.get(quality)):
         return quality, streams[quality]
+    metadata = metadata or {}
+    best = ""
     for key in sorted(streams, key=lambda k: -DOUYIN_QUALITY_ORDER.get(k, 0)):
-        if streams[key]:
-            return key, streams[key]
-    return "", ""
+        if _valid_stream(streams[key]) and (not best or _better_stream(metadata.get(best), metadata.get(key))):
+            best = key
+    return (best, streams[best]) if best else ("", "")
 
 
 def fetch_douyin(room, quality=""):
     """抖音房间信息 + 流地址。
 
-    login=True 表示由 douyin_live 从统一账户管理层合并当前登录态
-    （用于建连取原画流）；未登录时自动退回游客态。
+    从统一账户管理层只读获取已启用登录态，优先登录取流、失败回退游客态；
+    best_quality 只在录制启用，不增加监控/弹幕轮询的补查请求。
     """
     from toolbox import douyin_live
-    info = douyin_live.fetch_room_info(str(room), login=True)
+    info = douyin_live.fetch_room_info(str(room), login=True, best_quality=True)
     streams = info.get("streams") or {}
-    qk, url = _pick_douyin_stream(streams, quality)
+    qk, url = _pick_douyin_stream(streams, quality, info.get("stream_meta"))
     status = info.get("status")
     live = int(status or 0) == 2
     # 未开播不是错误：只有「开着播却取不到流」才算错误（避免表格里红字误报）
@@ -1023,7 +1026,7 @@ def fetch_info(platform, room, quality=""):
 
 
 def fetch_status(platform, room):
-    """直播中仅检测下播，不反复获取流地址/画质。查询失败不视为下播。"""
+    """监控只检测开关播，不反复获取流地址/画质。查询失败不视为下播。"""
     try:
         if platform == "bili":
             from toolbox.bili_live import fetch_room_info
@@ -1038,8 +1041,12 @@ def fetch_status(platform, room):
             return live_stream.fetch_status(platform, room)
         if info.get("error") or field not in info:
             return {"error": info.get("error") or "房间状态缺失"}
-        return {"live": int(info[field]) == live_value, "status": info[field],
-                "title": info.get("title") or "", "online": info.get(online_field) or 0}
+        result = {"live": int(info[field]) == live_value, "status": info[field],
+                  "title": info.get("title") or "", "online": info.get(online_field) or 0}
+        if platform == "douyin":
+            result.update(name=info.get("anchor") or "",
+                          cover=info.get("cover") or info.get("avatar") or "")
+        return result
     except Exception as error:
         return {"error": str(error)}
 
@@ -1214,7 +1221,8 @@ class RecordManager:
             if not a.room:
                 # 待开播主播本轮还没解析出房间号：等下一轮，别拿空号去请求
                 continue
-            self.check_one(a, status_only=a.live and a.recording)
+            # 抖音周期检测保持匿名；开播后 start_record 再单次登录优先取流。
+            self.check_one(a, status_only=a.platform == "douyin" or (a.live and a.recording))
         self.poll_finished()
 
     # ---------- 待开播主播：账号主页 → 房间号 ----------
