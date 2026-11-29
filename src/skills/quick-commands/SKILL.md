@@ -21,7 +21,7 @@ description: "项目 /短语与 skill 要点查询。只按现行原文生成简
 
 | 快捷短语 | 当前维护位置（src/skills/ 下） | 定位 |
 | --- | --- | --- |
-| `/约定` | [convention-skill/SKILL.md](../convention-skill/SKILL.md) | 现行 18 条约定与任务路由，含本地云端一键检查入口 |
+| `/约定` | [convention-skill/SKILL.md](../convention-skill/SKILL.md) | 现行 19 条约定与任务路由，含本地云端一键检查入口 |
 | `/网络` | [convention-skill/references/git-workflow.md](../convention-skill/references/git-workflow.md) | 约定 1 的一键检查器用法与约定 15 的逐档网络、远端保护 |
 | `/管理入口` | [convention-skill/references/product-boundaries.md](../convention-skill/references/product-boundaries.md) | 约定 9—12、17；账户 / 任务 / 安装 / 备份入口 |
 | `/Cookie保护` | [cookie-data-protection/SKILL.md](../cookie-data-protection/SKILL.md) | 真实 Cookie 绝对保护 |
@@ -29,7 +29,7 @@ description: "项目 /短语与 skill 要点查询。只按现行原文生成简
 | `/核心模块` | [recording-toolbox-core/SKILL.md](../recording-toolbox-core/SKILL.md) | 八模块具体授权与影响范围 |
 | `/分层` | [layering-contract/SKILL.md](../layering-contract/SKILL.md) | 五层与横切、WebUI L2 修改上限，按需读架构参考 |
 | `/平台适配` | [layering-contract/references/platform-adapter-policy.md](../layering-contract/references/platform-adapter-policy.md) | 平台契约、回退与错误分类 |
-| `/安全` | [security-baseline/SKILL.md](../security-baseline/SKILL.md) | 密钥 / 文件 / 网络 / 依赖 / 打包 |
+| `/安全` | [security-baseline/SKILL.md](../security-baseline/SKILL.md) | 逐接口底层防护与验收；密钥 / 文件 / 网络 / 依赖 / 打包 |
 | `/运行中` | [testing-quality-gates/references/running-instance-guard.md](../testing-quality-gates/references/running-instance-guard.md) | 用户实例保护与隔离进程收尾 |
 | `/数据` | [layering-contract/references/data-lifecycle.md](../layering-contract/references/data-lifecycle.md) | 数据 owner / primary / derived / 迁移 |
 | `/出图` | [ui-visual-spec/references/generated-images.md](../ui-visual-spec/references/generated-images.md) | 程序输出图，非 AI 图像生成 |
