@@ -631,6 +631,7 @@ class TcDocPage(BasePage):
         self._loaded_tabs = set()
         self._panels = {}
         self._skeletons = {}
+        self._refresh_error_panels = {}
         self._local_requests = {}
         self._local_errors = {}
         self._local_running = set()
@@ -827,16 +828,45 @@ class TcDocPage(BasePage):
     def _ensure_panel(self, index):
         if index not in self._panels:
             panel = self._panel_builders[index]()
+            try:
+                from gui_qt import common, theme
+                common.bind_checkbox_toasts(panel)
+                theme.adapt(panel)
+                self.tabs.widget(index).addWidget(panel)
+            except Exception:
+                if index == self.bridge_tab_index:
+                    self.bridge_panel = None
+                    self.mapping_panel = None
+                panel.deleteLater()
+                raise
             self._panels[index] = panel
-            self.tabs.widget(index).addWidget(panel)
-            from gui_qt import common, theme
-            common.bind_checkbox_toasts(panel)
-            theme.adapt(panel)
         return self._panels[index]
 
     def _show_panel(self, index):
         if index in self._panels:
             self.tabs.widget(index).setCurrentWidget(self._panels[index])
+
+    def _show_refresh_error(self, index, message):
+        """同步加载失败也必须退出骨架屏，重试仍走完整刷新流程。"""
+        self._loaded_tabs.discard(index)
+        error = self._refresh_error_panels.get(index)
+        if error is None:
+            box = QWidget()
+            layout = QVBoxLayout(box)
+            layout.addStretch(1)
+            label = QLabel()
+            label.setWordWrap(True)
+            label.setAlignment(Qt.AlignCenter)
+            layout.addWidget(label)
+            retry = QPushButton("重试")
+            retry.setObjectName("tcdocRefreshRetry")
+            retry.clicked.connect(lambda _checked=False: self.reload())
+            layout.addWidget(retry, alignment=Qt.AlignCenter)
+            layout.addStretch(1)
+            self.tabs.widget(index).addWidget(box)
+            error = self._refresh_error_panels[index] = (box, label)
+        error[1].setText(message)
+        self.tabs.widget(index).setCurrentWidget(error[0])
 
     def _defer(self, callback):
         """主线程下一轮执行，并为排队期间保留页面宿主。"""
@@ -975,13 +1005,24 @@ class TcDocPage(BasePage):
         mode_bar.addStretch(1)
         layout.addLayout(mode_bar)
         self.bridge_stack = QStackedWidget()
-        self.bridge_panel = TcDocBridgePanel(self, self.app, defer_load=True)
-        self.mapping_panel = TcDocMappingPanel(self, self.current_doc)
-        self.mapping_panel.set_doc(self.current_doc())
-        self.bridge_stack.addWidget(self.bridge_panel)
-        self.bridge_stack.addWidget(self.mapping_panel)
-        self.bridge_mode_combo.currentIndexChanged.connect(self.bridge_stack.setCurrentIndex)
         layout.addWidget(self.bridge_stack, 1)
+        previous = set(self.findChildren(TcDocMappingPanel, options=Qt.FindDirectChildrenOnly))
+        try:
+            bridge_panel = TcDocBridgePanel(wrapper, self.app, defer_load=True)
+            self.bridge_stack.addWidget(bridge_panel)
+            mapping_panel = TcDocMappingPanel(self, self.current_doc)
+            self.bridge_stack.addWidget(mapping_panel)
+            mapping_panel.set_doc(self.current_doc())
+        except Exception:
+            # 构造期间尚未开始读取；连同未完成构造的 Qt 子对象一起释放。
+            for child in self.findChildren(TcDocMappingPanel, options=Qt.FindDirectChildrenOnly):
+                if child not in previous:
+                    child.deleteLater()
+            wrapper.deleteLater()
+            raise
+        self.bridge_panel = bridge_panel
+        self.mapping_panel = mapping_panel
+        self.bridge_mode_combo.currentIndexChanged.connect(self.bridge_stack.setCurrentIndex)
         return wrapper
 
     def open_proofread(self, target=None, rows=None, evidence=None):
@@ -1481,14 +1522,19 @@ class TcDocPage(BasePage):
             return
         self._data_revision += 1
         self._last_reload_at = time.monotonic()
-        self._reload_docs(self._reload_doc_key)
-        self._reload_doc_key = ""
-        self._refresh_summary()
-        self._refresh_content_tab()
         self._loaded_tabs.clear()
-        if self.mapping_panel is not None:
-            self.mapping_panel.set_doc(self.current_doc())
-        self._refresh_active_tab()
+        try:
+            self._reload_docs(self._reload_doc_key)
+            self._reload_doc_key = ""
+            self._refresh_summary()
+            self._refresh_content_tab()
+            if self.mapping_panel is not None:
+                self.mapping_panel.set_doc(self.current_doc())
+            self._refresh_active_tab()
+        except Exception:  # noqa: BLE001 - 定时回调不能遗留无出口的刷新占位
+            logging.getLogger(__name__).exception("腾讯文档页面刷新失败")
+            self._show_refresh_error(
+                self.tabs.currentIndex(), "读取页面信息失败，请重试；详细原因见运行日志。")
 
     def _bridge_loaded(self) -> bool:
         return getattr(self, "bridge_panel", None) is not None
@@ -1730,6 +1776,14 @@ class TcDocPage(BasePage):
         self._refresh_tab(self.tabs.currentIndex())
 
     def _refresh_tab(self, index):
+        try:
+            self._refresh_tab_now(index)
+        except Exception:  # noqa: BLE001 - 懒构造及刷新失败必须保留重试入口
+            logging.getLogger(__name__).exception("腾讯文档页签加载失败: %s", index)
+            self._show_refresh_error(
+                index, "页面组件加载失败，请重试；详细原因见运行日志。")
+
+    def _refresh_tab_now(self, index):
         if not self._ready_done or self._busy:
             return
         if index < 0:
