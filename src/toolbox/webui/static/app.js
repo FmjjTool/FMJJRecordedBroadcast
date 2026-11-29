@@ -3363,10 +3363,11 @@
       if (state.summaryHandoff === handoff) state.summaryHandoff = null;
       var handoffReady = false;
 
-      var fileSelect = h('select', { class: 'select grow' });
+      var fileSelect = h('select', { class: 'select grow',
+        style: 'flex:1 1 220px;min-width:0;max-width:100%;box-sizing:border-box' });
       if (!transcripts.length) {
         fileSelect.appendChild(h('option', { value: '' },
-          data.work_dir ? '工作文件夹内没有转录文件（TXT / SRT）'
+          data.work_dir_set ? '工作文件夹内没有转录文件（TXT / SRT）'
             : '未设置工作文件夹'));
         fileSelect.disabled = true;
       } else {
@@ -3397,6 +3398,30 @@
       var summaryStartedAt = null;
       var summaryTimer = null;
       var summaryStatus = '空闲';
+      var operationStorageKey = 'fmjj.livestream-summary.operation';
+      var activeOperation = null;
+      var selectedConversationId = '';
+      var selectedConversation = null;
+      var historySelectionVersion = 0;
+      var historyLoadVersion = 0;
+      var conversationDrafts = Object.create(null);
+
+      function rememberOperation(operation) {
+        activeOperation = operation;
+        try {
+          sessionStorage.setItem(operationStorageKey, JSON.stringify({
+            job: operation.job, kind: operation.kind,
+            conversation_id: operation.conversation_id || '', created: operation.created
+          }));
+        } catch (_error) { /* 浏览器禁用存储时仍可在本页等待。 */ }
+      }
+      function forgetOperation(jobId) {
+        if (activeOperation && activeOperation.job === jobId) activeOperation = null;
+        try {
+          var stored = JSON.parse(sessionStorage.getItem(operationStorageKey) || 'null');
+          if (stored && stored.job === jobId) sessionStorage.removeItem(operationStorageKey);
+        } catch (_error) { /* 不影响任务结果。 */ }
+      }
 
       function summaryForward(text, sourceName) {
         return createSummaryTcdocForward(text, sourceName, function (busy) {
@@ -3439,6 +3464,69 @@
         }, 1000);
       }
 
+      function attachSummaryJob(operation) {
+        running = true;
+        rememberOperation(operation);
+        startBtn.textContent = '总结中…';
+        startSummaryClock('总结中…');
+        if (operation.created) summaryStartedAt = Number(operation.created) * 1000;
+        syncMode();
+        watchJob(jobHost, operation.job, function (job) {
+          var outcome = job.result || {};
+          stopSummaryClock(outcome.summary || '已完成');
+          toast(outcome.summary || '总结完成',
+            outcome.export_error || (outcome.problems && outcome.problems.length) ? 'warning' : 'success');
+          var stats = outcome.stats || {};
+          var info = h('div', { class: 'muted small', style: 'margin:8px 0' });
+          info.textContent = [outcome.name,
+            stats.input_mode === 'full_text' ? '全文总结' : '',
+            stats.requests ? stats.requests + ' 次请求' : '',
+            stats.chars ? stats.chars + ' 字' : '',
+            stats.date ? '日期 ' + stats.date : ''].filter(Boolean).join(' · ');
+          resultHost.replaceChildren(h('div', { class: 'card' },
+            h('div', { class: 'row-title', style: 'margin-bottom:6px' }, '总结结果'), info,
+            h('pre', { class: 'log-box', style: 'max-height:420px' }, outcome.text || ''),
+            outcome.export_error ? h('div', { class: 'badge warn' },
+              '会话已保存，TXT 导出失败。可在历史会话中查看完整内容。') : null,
+            (outcome.problems && outcome.problems.length)
+              ? h('div', { class: 'muted small', style: 'margin-top:6px;color:var(--danger)' },
+                '格式校验：' + outcome.problems.join('；')) : null,
+            (String(outcome.text || '').trim() && !(outcome.problems && outcome.problems.length))
+              ? summaryForward(outcome.text, outcome.source_name || outcome.name) : null));
+          refreshHistory().then(function () {
+            if (historyCard.isConnected && outcome.conversation_id
+                && (operation.selectionVersion === undefined
+                  || operation.selectionVersion === historySelectionVersion)) {
+              loadConversation(outcome.conversation_id);
+            }
+          });
+          refreshSaved();
+        }, {
+          cancelable: true, indeterminate: true, preserveCancelledProgress: true,
+          preserveErrorProgress: true, clearPollErrorOnSuccess: true,
+          onSettled: function (job) {
+            forgetOperation(operation.job);
+            running = false;
+            startBtn.textContent = '开始总结';
+            syncMode();
+            if (job.status === 'error') {
+              stopSummaryClock('失败');
+              toast('总结失败：' + (job.error || '未知错误'), 'error');
+            } else if (job.status === 'cancelled') stopSummaryClock('已取消');
+          },
+          onPollError: function (error, retry) {
+            if (/任务不存在/.test(error.message || '')) {
+              forgetOperation(operation.job);
+              running = false;
+              startBtn.textContent = '开始总结';
+              stopSummaryClock('任务记录已失效，请查看历史会话');
+              syncMode();
+              refreshHistory();
+            } else setTimeout(retry, 1400);
+          }
+        });
+      }
+
       startBtn.addEventListener('click', function () {
         if (running || fetchingModels || forwardJobs) return;
         if (!fileSelect.value) {
@@ -3446,6 +3534,7 @@
           return;
         }
         var request = { rel: fileSelect.value, mode: modeSel.value };
+        var requestedSelectionVersion = historySelectionVersion;
         running = true;
         syncMode();
         startBtn.disabled = true;
@@ -3460,61 +3549,8 @@
         persistSettings().then(function () {
           return post('/api/tools/livestream-summary/run', request);
         }).then(function (result) {
-          watchJob(jobHost, result.job, function (job) {
-            var outcome = job.result || {};
-            stopSummaryClock(outcome.summary || '已完成');
-            toast(outcome.summary || '总结完成',
-              outcome.problems && outcome.problems.length ? 'warning' : 'success');
-            var stats = outcome.stats || {};
-            var info = h('div', { class: 'muted small', style: 'margin:8px 0' });
-            info.textContent = [
-              outcome.name,
-              stats.input_mode === 'full_text' ? '全文总结' : '',
-              stats.requests ? stats.requests + ' 次请求' : '',
-              stats.chars ? stats.chars + ' 字' : '',
-              stats.date ? '日期 ' + stats.date : ''
-            ].filter(Boolean).join(' · ');
-            resultHost.replaceChildren(
-              h('div', { class: 'card' },
-                h('div', { class: 'row-title', style: 'margin-bottom:6px' },
-                  '总结结果'),
-                info,
-                h('pre', {
-                  class: 'log-box', style: 'max-height:420px'
-                }, outcome.text || ''),
-                (outcome.problems && outcome.problems.length)
-                  ? h('div', { class: 'muted small',
-                    style: 'margin-top:6px;color:var(--danger,#c62828)' },
-                    '格式校验：' + outcome.problems.join('；'))
-                  : null,
-                (String(outcome.text || '').trim()
-                    && !(outcome.problems && outcome.problems.length))
-                  ? summaryForward(outcome.text, outcome.source_name || outcome.name)
-                  : null));
-          }, {
-            cancelable: true,
-            indeterminate: true,
-            preserveCancelledProgress: true,
-            preserveErrorProgress: true,
-            clearPollErrorOnSuccess: true,
-            onSettled: function (job) {
-              running = false;
-              startBtn.disabled = false;
-              startBtn.textContent = '开始总结';
-              modeSel.disabled = false;
-              saveBtn.disabled = false;
-              syncMode();
-              if (job.status === 'error') {
-                stopSummaryClock('失败');
-                toast('总结失败：' + (job.error || '未知错误'), 'error');
-              } else if (job.status === 'cancelled') {
-                stopSummaryClock('已取消');
-              }
-            },
-            onPollError: function (_error, retry) {
-              setTimeout(retry, 1400);
-            }
-          });
+          attachSummaryJob({job: result.job, kind: 'livestream_summary',
+            created: Date.now() / 1000, selectionVersion: requestedSelectionVersion});
         }).catch(function (error) {
           running = false;
           startBtn.disabled = false;
@@ -3533,11 +3569,10 @@
           h('span', { class: 'muted small' }, '模式'), modeSel,
           startBtn, statusText),
         h('div', { class: 'muted small', style: 'margin-top:6px' },
-          '工作目录：' + (data.work_dir || '未设置')
-          + ' · 输出：' + (data.output_dir || '-')
-          + ' · 结果会自动保存到输出目录。'),
+          (data.work_dir_set ? '已配置工作目录' : '未配置工作目录')
+          + ' · 每次总结新建会话，并另存 TXT；同名结果自动编号。'),
         h('div', { class: 'muted small', style: 'margin-top:6px' },
-          '模型总结提交完整转录，运行中显示当前阶段与已用时间。'),
+          '模型总结提交完整转录。历史会话保留原文、初次总结与后续问答，可选择后继续聊天。'),
         jobHost, resultHost));
 
       var baseInput = h('input', {
@@ -3606,7 +3641,8 @@
         localForm.element,
         h('div', { class: 'muted small', style: 'margin-top:8px' },
           '模块和模型请在全局设置中按需准备；CPU 线程数填 0 表示自动，GPU 层数只在 GPU 模式生效。'));
-      var cloudFields = h('div', { class: 'form-grid' },
+      var cloudFields = h('div', { class: 'form-grid',
+        style: 'min-width:0;grid-template-columns:repeat(auto-fill,minmax(min(210px,100%),1fr))' },
         h('label', null, h('span', { class: 'muted small' }, '接口格式'), apiFormatSelect),
         h('label', null, h('span', { class: 'muted small' }, '接口地址'), baseInput),
         modelField,
@@ -3694,6 +3730,7 @@
         modeSel.disabled = locked;
         startBtn.disabled = locked;
         savedSelect.disabled = forwardJobs > 0 || !saved.length;
+        updateChatControls();
       }
       modeSel.addEventListener('change', syncMode);
 
@@ -3792,7 +3829,8 @@
       }
 
       var savedHost = h('div');
-      var savedSelect = h('select', { class: 'select grow' });
+      var savedSelect = h('select', { class: 'select grow',
+        style: 'min-width:0;max-width:100%;box-sizing:border-box' });
       if (!saved.length) {
         savedSelect.appendChild(h('option', { value: '' }, '暂无已保存总结'));
         savedSelect.disabled = true;
@@ -3803,8 +3841,240 @@
         });
       }
 
-      var grid = h('div', { class: 'grid cols-2' });
-      grid.appendChild(h('div', { class: 'card' },
+      var historyOffset = 0;
+      var historyLimit = 20;
+      var historyTotal = 0;
+      var historyQuery = '';
+      var historyListVersion = 0;
+      var historySearch = h('input', { class: 'input grow', type: 'search',
+        placeholder: '搜索会话标题、转录文件名', maxlength: 300,
+        'aria-label': '搜索历史会话' });
+      var historySearchBtn = h('button', { class: 'btn', type: 'button' }, '搜索');
+      var historyReload = h('button', { class: 'btn', type: 'button' }, '刷新历史');
+      var historySelect = h('select', { class: 'select grow',
+        'aria-label': '选择历史会话' });
+      var historyPrev = h('button', { class: 'btn', type: 'button' }, '上一页');
+      var historyNext = h('button', { class: 'btn', type: 'button' }, '下一页');
+      var historyCount = h('span', { class: 'muted small', role: 'status',
+        'aria-live': 'polite' });
+      var historyMeta = h('div', { class: 'muted small', style: 'margin:8px 0' });
+      var historyContent = h('div', { class: 'muted small' },
+        '选择一次历史会话，即可查看原文、初次总结和后续问答。');
+      var chatInput = h('textarea', { class: 'input', rows: 4, maxlength: 100000,
+        style: 'width:100%;resize:vertical', placeholder: '针对这次直播继续提问…',
+        'aria-label': '续聊内容' });
+      var chatSend = h('button', { class: 'btn primary', type: 'button' }, '发送续聊');
+      var chatHint = h('span', { class: 'muted small', role: 'status', 'aria-live': 'polite' });
+      var chatJobHost = h('div');
+      var historyCard = h('section', { class: 'card', style: 'margin-bottom:12px',
+        'aria-label': '历史会话与续聊' },
+        h('div', { class: 'row-title', style: 'margin-bottom:8px' }, '历史会话与续聊'),
+        h('div', { class: 'toolbar' }, historySearch, historySearchBtn, historyReload),
+        h('div', { class: 'toolbar' }, historySelect, historyPrev, historyNext, historyCount),
+        historyMeta, historyContent,
+        h('div', { style: 'margin-top:12px' }, chatInput),
+        h('div', { class: 'toolbar', style: 'margin-top:8px' }, chatSend, chatHint), chatJobHost);
+
+      function updateChatControls() {
+        if (!chatSend) return;
+        chatSend.disabled = !selectedConversation || running || fetchingModels || forwardJobs > 0
+          || modeSel.value === 'rule' || !chatInput.value.trim();
+        chatHint.textContent = running || forwardJobs > 0 ? '任务运行中；可浏览历史，草稿会保留在当前页面。'
+          : !selectedConversation ? '请先选择历史会话。'
+          : modeSel.value === 'rule' ? '继续聊天请选择“模型接口”或“本地模型”。'
+          : '使用当前模型设置，提交本次原文和完整问答上下文。';
+      }
+      function saveConversationDraft() {
+        if (selectedConversationId) conversationDrafts[selectedConversationId] = chatInput.value;
+      }
+      chatInput.addEventListener('input', function () {
+        saveConversationDraft();
+        updateChatControls();
+      });
+      function selectHistoryOption(id, title) {
+        if (!Array.from(historySelect.options).some(function (option) { return option.value === id; })) {
+          historySelect.appendChild(h('option', { value: id }, title || '当前会话'));
+        }
+        historySelect.value = id;
+      }
+      function renderConversation(detail) {
+        historyMeta.textContent = [detail.title, detail.source_name,
+          '创建 ' + (detail.created_at || ''), '更新 ' + (detail.updated_at || '')]
+          .filter(Boolean).join(' · ');
+        var source = h('details', { style: 'margin:8px 0' },
+          h('summary', null, '查看原始转录'),
+          h('pre', { class: 'log-box', style: 'max-height:420px' }, detail.transcript || ''));
+        var content = [source, h('div', { class: 'row-title', style: 'margin:12px 0 6px' }, '初次总结'),
+          h('pre', { class: 'log-box', style: 'max-height:420px' }, detail.summary || '')];
+        var followups = (detail.messages || []).filter(function (message, index) {
+          return message.kind ? message.kind === 'followup' : index >= 2;
+        });
+        if (!followups.length) content.push(h('div', { class: 'muted small', style: 'margin-top:8px' },
+          '这次会话还没有后续问答。'));
+        followups.forEach(function (message) {
+          content.push(h('div', { style: 'margin-top:12px' },
+            h('div', { class: 'row-title', style: 'margin-bottom:6px' },
+              (message.role === 'user' ? '你' : '助手') +
+              (message.created_at ? ' · ' + message.created_at : '')),
+            h('pre', { class: 'log-box', style: 'max-height:420px' }, message.content || '')));
+        });
+        if (detail.export_error) content.unshift(h('div', { class: 'badge warn' },
+          '会话已保存；TXT 导出失败，完整内容可在此查看。'));
+        historyContent.replaceChildren.apply(historyContent, content);
+      }
+      function loadConversation(id) {
+        saveConversationDraft();
+        selectedConversationId = String(id || '');
+        selectedConversation = null;
+        historySelectionVersion += 1;
+        var requestVersion = ++historyLoadVersion;
+        chatInput.value = conversationDrafts[selectedConversationId] || '';
+        historyMeta.textContent = '';
+        updateChatControls();
+        if (!selectedConversationId) {
+          historyContent.replaceChildren(h('span', null, '请选择历史会话。'));
+          return Promise.resolve();
+        }
+        selectHistoryOption(selectedConversationId);
+        setLoading(historyContent, '正在读取完整会话…');
+        return api('/api/livestream-summary/conversation?id=' + encodeURIComponent(selectedConversationId))
+          .then(function (detail) {
+            if (requestVersion !== historyLoadVersion || !historyCard.isConnected) return;
+            selectedConversation = detail;
+            selectHistoryOption(detail.id, detail.title);
+            renderConversation(detail);
+            updateChatControls();
+          }).catch(function (error) {
+            if (requestVersion !== historyLoadVersion || !historyCard.isConnected) return;
+            setError(historyContent, error, function () { loadConversation(selectedConversationId); });
+            updateChatControls();
+          });
+      }
+      function refreshHistory() {
+        var requestVersion = ++historyListVersion;
+        historyCount.textContent = '读取中…';
+        return api('/api/livestream-summary/conversations?q=' + encodeURIComponent(historyQuery)
+          + '&offset=' + historyOffset + '&limit=' + historyLimit).then(function (result) {
+          if (requestVersion !== historyListVersion || !historyCard.isConnected) return;
+          var items = result.items || [];
+          historyTotal = Number(result.total) || 0;
+          if (!items.length && historyOffset > 0) {
+            historyOffset = Math.max(0, historyOffset - historyLimit);
+            return refreshHistory();
+          }
+          historySelect.replaceChildren(h('option', { value: '' },
+            items.length ? '请选择历史会话' : historyQuery ? '没有匹配会话' : '暂无历史会话'));
+          items.forEach(function (item) {
+            historySelect.appendChild(h('option', { value: item.id },
+              (item.title || item.source_name || '直播总结') + '（' + (item.updated_at || item.created_at || '') + '）'));
+          });
+          if (selectedConversationId) selectHistoryOption(selectedConversationId,
+            selectedConversation ? selectedConversation.title : '当前会话');
+          historyPrev.disabled = historyOffset === 0;
+          historyNext.disabled = historyOffset + historyLimit >= historyTotal;
+          historyCount.textContent = historyTotal ? '第 ' + (Math.floor(historyOffset / historyLimit) + 1)
+            + ' 页 · 共 ' + historyTotal + ' 次会话' : '共 0 次会话';
+          return result;
+        }).catch(function (error) {
+          if (requestVersion === historyListVersion) historyCount.textContent = '历史读取失败：' + error.message;
+        });
+      }
+      function searchHistory() {
+        historyQuery = historySearch.value.trim();
+        historyOffset = 0;
+        refreshHistory();
+      }
+      historySelect.addEventListener('change', function () { loadConversation(historySelect.value); });
+      historySearchBtn.addEventListener('click', searchHistory);
+      historySearch.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter') { event.preventDefault(); searchHistory(); }
+      });
+      historyReload.addEventListener('click', function () {
+        refreshHistory();
+        if (selectedConversationId) loadConversation(selectedConversationId);
+      });
+      historyPrev.addEventListener('click', function () {
+        historyOffset = Math.max(0, historyOffset - historyLimit); refreshHistory();
+      });
+      historyNext.addEventListener('click', function () {
+        if (historyOffset + historyLimit < historyTotal) { historyOffset += historyLimit; refreshHistory(); }
+      });
+      function attachChatJob(operation, submittedText) {
+        running = true;
+        rememberOperation(operation);
+        chatSend.textContent = '续聊中…';
+        syncMode();
+        watchJob(chatJobHost, operation.job, function (job) {
+          var id = operation.conversation_id;
+          if (submittedText !== undefined && conversationDrafts[id] === submittedText) {
+            conversationDrafts[id] = '';
+            if (selectedConversationId === id && chatInput.value === submittedText) chatInput.value = '';
+          }
+          toast((job.result || {}).summary || '续聊完成，问答已保存', 'success');
+          if (selectedConversationId === id) loadConversation(id);
+          refreshHistory();
+        }, { cancelable: true, indeterminate: true, preserveCancelledProgress: true,
+          preserveErrorProgress: true, clearPollErrorOnSuccess: true,
+          onSettled: function (job) {
+            forgetOperation(operation.job);
+            running = false;
+            chatSend.textContent = '发送续聊';
+            syncMode();
+            if (job.status === 'error') {
+              toast('续聊失败，草稿已保留：' + (job.error || '未知错误'), 'error');
+              if (selectedConversationId === operation.conversation_id) loadConversation(selectedConversationId);
+            } else if (job.status === 'cancelled') toast('已取消续聊，草稿已保留。', 'warning');
+          },
+          onPollError: function (error, retry) {
+            if (/任务不存在/.test(error.message || '')) {
+              forgetOperation(operation.job);
+              running = false;
+              chatSend.textContent = '发送续聊';
+              syncMode();
+              refreshHistory();
+              if (selectedConversationId) loadConversation(selectedConversationId);
+            } else setTimeout(retry, 1400);
+          }
+        });
+      }
+      chatSend.addEventListener('click', function () {
+        if (running || fetchingModels || forwardJobs || !selectedConversation || !chatInput.value.trim()) return;
+        if (modeSel.value === 'rule') { toast('继续聊天请选择模型接口或本地模型。', 'warning'); return; }
+        saveConversationDraft();
+        var id = selectedConversationId;
+        var revision = selectedConversation.revision;
+        var submittedText = chatInput.value;
+        running = true;
+        syncMode();
+        persistSettings().then(function () {
+          return post('/api/tools/livestream-summary/chat', {conversation_id: id,
+            revision: revision, text: submittedText, mode: modeSel.value});
+        }).then(function (result) {
+          attachChatJob({job: result.job, kind: 'livestream_summary_chat',
+            conversation_id: id, created: Date.now() / 1000}, submittedText);
+        }).catch(function (error) {
+          running = false;
+          syncMode();
+          toast('续聊未启动，草稿已保留：' + error.message, 'error');
+        });
+      });
+      function refreshSaved() {
+        return api('/api/livestream-summary').then(function (latest) {
+          if (!historyCard.isConnected) return;
+          var previousName = savedSelect.value;
+          saved = latest.saved || [];
+          savedSelect.replaceChildren();
+          savedSelect.disabled = forwardJobs > 0 || !saved.length;
+          if (!saved.length) savedSelect.appendChild(h('option', {value: ''}, '暂无已保存总结'));
+          saved.forEach(function (item) {
+            savedSelect.appendChild(h('option', {value: item.name}, item.name + '（' + item.mtime + '）'));
+          });
+          if (saved.some(function (item) { return item.name === previousName; })) savedSelect.value = previousName;
+        }).catch(function () { /* 会话已保存，旧 TXT 列表可稍后刷新。 */ });
+      }
+
+      var grid = h('div', { class: 'grid cols-2', style: 'min-width:0;max-width:100%' });
+      grid.appendChild(h('div', { class: 'card', style: 'min-width:0;max-width:100%' },
         h('div', { class: 'row-title', style: 'margin-bottom:8px' },
           '模型设置'),
         cloudConfig,
@@ -3815,11 +4085,13 @@
           : settings.mode === 'local' ? '本地模型（CPU / GPU）' : '模型接口'),
         settingsHost));
       syncMode();
-      grid.appendChild(h('div', { class: 'card' },
+      grid.appendChild(h('div', { class: 'card', style: 'min-width:0;max-width:100%' },
         h('div', { class: 'row-title', style: 'margin-bottom:8px' },
-          '已保存总结'),
+          'TXT 总结预览'),
         h('div', { class: 'toolbar' }, savedSelect,
           h('span', { class: 'muted small' }, '查看并转发')),
+        h('div', { class: 'muted small', style: 'margin-bottom:8px' },
+          '旧 TXT 仍可查看；没有原始会话的文件不能恢复续聊。'),
         savedHost));
 
       function loadSaved(name) {
@@ -3844,7 +4116,24 @@
       savedSelect.addEventListener('change', function () {
         loadSaved(savedSelect.value);
       });
+      root.appendChild(historyCard);
       root.appendChild(grid);
+      [apiFormatSelect, baseInput, modelSelect, modelInput, keyInput].forEach(function (control) {
+        control.style.minWidth = '0';
+        control.style.maxWidth = '100%';
+        control.style.boxSizing = 'border-box';
+      });
+      refreshHistory();
+      var storedOperation = null;
+      try { storedOperation = JSON.parse(sessionStorage.getItem(operationStorageKey) || 'null'); }
+      catch (_error) { /* 忽略无效的浏览器任务标识。 */ }
+      var resumedOperation = data.active_job || storedOperation;
+      if (resumedOperation && /^[0-9a-f]{12}$/.test(resumedOperation.job || '')) {
+        if (resumedOperation.kind === 'livestream_summary_chat') {
+          if (resumedOperation.conversation_id) loadConversation(resumedOperation.conversation_id);
+          attachChatJob(resumedOperation);
+        } else if (resumedOperation.kind === 'livestream_summary') attachSummaryJob(resumedOperation);
+      }
       if (savedSelect.value) loadSaved(savedSelect.value);
       if (handoff) {
         if (!handoffReady) {

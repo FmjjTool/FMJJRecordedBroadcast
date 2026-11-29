@@ -14,6 +14,7 @@ from toolbox import livestream_summary_rule as rule
 from toolbox.config_manager import get_export_subdir, load_convert_config
 from toolbox.livestream_summary import config as ls_config
 from toolbox.livestream_summary import pipeline
+from toolbox.livestream_summary import conversations
 from toolbox.livestream_summary.client import CancelledError
 from toolbox.livestream_summary.local_options import FIELD_SPECS, defaults, normalize_options
 from toolbox.livestream_summary.session import (
@@ -100,7 +101,7 @@ def overview(rel: str = "") -> dict:
         local = defaults()
     from toolbox.livestream_summary import optional_runtime
     return {
-        "work_dir": work,
+        "work_dir_set": bool(work),
         "transcripts": transcripts,
         "saved": saved,
         "settings": {"mode": mode, "base_url": base_url,
@@ -113,7 +114,7 @@ def overview(rel: str = "") -> dict:
                      "has_key": has_key, "local": local},
         "local_fields": FIELD_SPECS,
         "local_runtime": optional_runtime.status(),
-        "output_dir": str(out_dir),
+        "output_label": "直播总结输出目录",
         "note": "本地推理模块与模型在全局设置中按需准备，标准版与 FULL 版均不内置。",
     }
 
@@ -137,6 +138,18 @@ def saved_text(name: str) -> dict:
     except OSError as exc:
         raise ValueError("总结文件读取失败") from exc
     return {"name": target.name, "source_name": target.name, "text": text}
+
+
+def conversation_list(query="", offset=0, limit=30) -> dict:
+    query = str(query or "").strip()
+    if len(query) > 300:
+        raise ValueError("搜索关键词过长")
+    return conversations.list_conversations(
+        query=query, offset=max(0, int(offset)), limit=max(1, min(100, int(limit))))
+
+
+def conversation_detail(conversation_id: str) -> dict:
+    return conversations.get_conversation(str(conversation_id or "").strip())
 
 
 def settings_snapshot() -> dict:
@@ -317,28 +330,56 @@ def run_summary(payload: dict, on_log=None, is_cancelled=None, on_progress=None)
     progress("save", None, "保存总结")
     if flag.is_set():
         raise CancelledError("已停止")
-    target = pipeline.default_output_path(
-        result.text, source, str(get_export_subdir("livestream_summary")))
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(result.text, encoding="utf-8")
-    if flag.is_set():
-        raise CancelledError("已停止")
-    log(f"已保存：{target}")
-    progress("done", 100, "已完成，结果已保存")
+    conversation = conversations.save_summary(
+        result, source, text, settings, cancel=flag)
+    export_error = conversation.get("export_error") or ""
+    if export_error:
+        log("会话已保存；TXT 导出失败，请查看历史会话")
+    else:
+        log(f"已保存：{conversation.get('export_name', '')}")
+    if on_progress:
+        on_progress(100, "已完成，会话已保存")
 
     stats = result.stats or {}
     summary = (f"完成：全文 · {stats.get('requests', 0)} 次请求"
                if mode != "rule" else f"完成：本地规则 · {stats.get('chars', 0)} 字")
     return {
-        "name": target.name,
-        "path": str(target),
+        "name": conversation.get("export_name", ""),
+        "conversation_id": conversation["id"],
+        "revision": conversation["revision"],
         "source_name": source.name,
         "text": result.text,
         "stats": stats,
         "problems": list(result.problems or []),
         "mode": mode,
-        "summary": summary + " · 已保存",
+        "export_error": export_error,
+        "summary": summary + (" · 会话已保存，TXT 导出失败"
+                              if export_error else " · 会话与 TXT 已保存"),
     }
+
+
+def run_chat(payload: dict, on_log=None, is_cancelled=None, on_progress=None) -> dict:
+    log = on_log or (lambda _message: None)
+    settings = ls_config.load_settings()
+    mode = str(payload.get("mode") or settings.mode)
+    if mode not in ("ai", "local"):
+        raise ValueError("续聊需要选择模型接口或本地模型")
+    settings = replace(settings, mode=mode)
+    flag = _CancelFlag(is_cancelled or (lambda: False))
+
+    def progress(_stage, percent, message):
+        log(message)
+        if on_progress:
+            on_progress(percent, message)
+
+    detail = conversations.continue_conversation(
+        str(payload.get("conversation_id") or ""),
+        str(payload.get("text") or ""), settings,
+        expected_revision=payload.get("revision"), cancel=flag, progress=progress)
+    if on_progress:
+        on_progress(100, "续聊完成，问答已保存")
+    return {"conversation_id": detail["id"], "revision": detail["revision"],
+            "summary": "续聊完成，问答已保存"}
 
 
 class _CancelFlag:

@@ -36,6 +36,7 @@ class PipelineResult:
     stats: dict = field(default_factory=dict)
     problems: list[str] = field(default_factory=list)
     mode: str = "ai"
+    conversation_context: dict = field(default_factory=dict)
 
 
 def _extract_user(text: str, date_text: str | None) -> str:
@@ -226,7 +227,17 @@ def run(text: str, filename: str, client: ChatClient, *,
     }
     _check_cancel(cancel)
     progress("ready", None, "总结正文已生成，准备保存")
-    return PipelineResult(text=output, stats=stats, problems=problems)
+    return PipelineResult(text=output, stats=stats, problems=problems,
+                          conversation_context={
+                              "system": final_rules,
+                              "initial_user": _final_user(notes, date_text, filename, corrected),
+                              "transcript_corrected": corrected,
+                              "notes": notes,
+                              "reference_text": references.text,
+                              "rule_sources": list(rules.sources),
+                              "rule_revision": rules.revision,
+                              "reference_sources": list(references.sources),
+                          })
 
 
 def run_rule(text: str, filename: str, max_per_dim: int = 30,
@@ -247,7 +258,19 @@ def run_rule(text: str, filename: str, max_per_dim: int = 30,
         "date_source": date_source,
         "problems": len(problems),
     })
-    return PipelineResult(text=output, stats=stats, problems=problems, mode="rule")
+    rules = load_rules()
+    corrected = rule.apply_corrections(body, rule.load_corrections())
+    return PipelineResult(text=output, stats=stats, problems=problems, mode="rule",
+                          conversation_context={
+                              "system": rules.final,
+                              "initial_user": _final_user("", date_text, filename, corrected),
+                              "transcript_corrected": corrected,
+                              "notes": "",
+                              "reference_text": "",
+                              "rule_sources": list(rules.sources),
+                              "rule_revision": rules.revision,
+                              "reference_sources": [],
+                          })
 
 
 def output_filename(text: str) -> str:
