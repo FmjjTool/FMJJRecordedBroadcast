@@ -62,6 +62,30 @@ FIELD_PLACEHOLDERS = {
     "remark": "备注（可换行，留空不显示）",
 }
 
+_FIELD_ALIGN_COMBO_QSS = """
+QComboBox#coverFieldAlignCombo {
+    min-height: 30px;
+    padding: 6px 30px 6px 10px;
+    color: palette(text);
+    background: palette(base);
+    border: 1px solid palette(mid);
+    border-radius: 6px;
+    selection-background-color: palette(highlight);
+    selection-color: palette(highlighted-text);
+}
+QComboBox#coverFieldAlignCombo:hover {
+    border-color: palette(dark);
+}
+QComboBox#coverFieldAlignCombo:focus {
+    border-color: palette(highlight);
+}
+QComboBox#coverFieldAlignCombo:disabled {
+    color: palette(placeholder-text);
+    background: palette(alternate-base);
+    border-color: palette(shadow);
+}
+"""
+
 DEFAULT_FONT_FAMILY = "Microsoft YaHei"
 CANVAS_REF_H = 1080          # 字号比例基准高度（font_size_ratio = px / 1080）
 PREVIEW_W, PREVIEW_H = 960, 540
@@ -932,10 +956,11 @@ class FieldPanel(QWidget):
         head.addWidget(name)
         head.addStretch(1)
         self.align_combo = NoWheelComboBox(self)
+        self.align_combo.setObjectName("coverFieldAlignCombo")
         self.align_combo.setToolTip("对齐方式（决定文字块水平锚点含义）")
         for text, _key in ALIGN_ITEMS:
             self.align_combo.addItem(text)
-        self.align_combo.setFixedWidth(76)
+        self.align_combo.setFixedWidth(92)
         head.addWidget(self.align_combo)
         v.addLayout(head)
 
@@ -1309,6 +1334,7 @@ class CoverMakerPage(BasePage):
 
     def __init__(self, app, bg_folder=None):
         super().__init__(app)
+        self.setStyleSheet(_FIELD_ALIGN_COMBO_QSS)
         section = _read_cover_config()
 
         self.states = _restore_states(section.get("fields"))
