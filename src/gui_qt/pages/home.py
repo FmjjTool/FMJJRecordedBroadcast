@@ -1475,7 +1475,7 @@ class HomePage(BasePage):
 
     def _apply_theme_styles(self):
         self.setStyleSheet("""
-            QWidget#workbenchHomeBody { background: palette(window); }
+            QWidget#workbenchHomeBody { background: transparent; }
             QWidget#workbenchHero { background: transparent; }
             QLabel#workbenchHomeMuted { color: palette(placeholder-text); background: transparent; font-size: 11px; }
             QPushButton#workbenchRefresh {

@@ -475,7 +475,7 @@ class LocalWikiPage(BasePage):
 
     def _apply_theme_styles(self):
         self.setStyleSheet("""
-            QWidget#wikiBody { background: palette(window); }
+            QWidget#wikiBody { background: transparent; }
             QWidget#wikiHero { background: transparent; }
             QFrame#wikiCard {
                 background: palette(base); border: 1px solid palette(shadow);

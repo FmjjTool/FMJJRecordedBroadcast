@@ -21,8 +21,11 @@ _log = logging.getLogger(__name__)
 # 选中指示器交给 Qt 原生绘制，避免给 :checked 覆盖背景后丢失勾号/圆点。
 NEUTRAL_QSS = """
 QWidget { background-color: transparent; color: palette(window-text); font-family: "Microsoft YaHei", "Segoe UI Emoji", "Segoe UI Symbol"; font-size: 13px; }
-QMainWindow, QDialog, QMessageBox, QStackedWidget, QWidget[pageSurface="true"], QWidget[windowSurface="true"] { background-color: palette(window); }
+QMainWindow, QDialog, QMessageBox, QWidget[windowSurface="true"] { background-color: palette(window); }
+QStackedWidget, QWidget[pageSurface="true"] { background-color: transparent; }
 QScrollArea { border: none; background: palette(window); }
+QWidget[pageSurface="true"] QScrollArea { background: transparent; }
+QWidget[pageSurface="true"] QScrollArea QWidget#qt_scrollarea_viewport { background: transparent; }
 QPushButton { background: palette(button); color: palette(button-text); padding: 6px 12px; border: 1px solid palette(shadow); border-radius: 6px; text-align: center; }
 QPushButton:hover { background: palette(midlight); color: palette(link); border-color: palette(highlight); }
 QPushButton:pressed, QPushButton:checked { background: palette(highlight); color: palette(highlighted-text); border-color: palette(highlight); }
@@ -45,7 +48,7 @@ QCheckBox::indicator, QRadioButton::indicator { width: 16px; height: 16px; }
 QTabBar::tab { background: palette(alternate-base); color: palette(placeholder-text); padding: 7px 14px; border: 1px solid palette(mid); border-bottom: 2px solid transparent; border-top-left-radius: 6px; border-top-right-radius: 6px; }
 QTabBar::tab:hover { background: palette(midlight); color: palette(link); }
 QTabBar::tab:selected { background: palette(base); color: palette(link); border-color: palette(mid); border-bottom-color: palette(highlight); }
-QTabWidget::pane { border: 1px solid palette(shadow); background: palette(window); }
+QTabWidget::pane { border: 1px solid palette(shadow); background: transparent; }
 QProgressBar { background: palette(base); border: 1px solid palette(mid); border-radius: 4px; text-align: center; color: palette(text); }
 QProgressBar::chunk { background: palette(highlight); border-radius: 3px; }
 QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }

@@ -231,6 +231,27 @@ class GlobalSettingsPage(BasePage):
         theme_note.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         card.content_layout.addWidget(theme_note)
         v.addWidget(card)
+
+        # ---- 全局页面背景图片 ----
+        card = self._section_card("页面背景图片", "image")
+        self.background_image_cb = QCheckBox("启用自定义背景图片")
+        self.background_image_cb.setToolTip("将所选图片以淡化效果铺在主窗口左侧栏、顶部栏和右侧页面后方。")
+        card.content_layout.addWidget(self.background_image_cb)
+        background_row = QHBoxLayout()
+        self.background_image_entry = QLineEdit()
+        self.background_image_entry.setReadOnly(True)
+        self.background_image_entry.setPlaceholderText("尚未选择图片")
+        background_row.addWidget(self.background_image_entry, 1)
+        background_row.addWidget(self._btn("选择图片...", self._browse_page_background))
+        background_row.addWidget(self._btn("清除背景", self._clear_page_background))
+        card.content_layout.addLayout(background_row)
+        self.background_image_status = QLabel("支持 PNG、JPG、JPEG、WEBP、BMP；单张不超过 20 MB。")
+        self.background_image_status.setWordWrap(True)
+        self.background_image_status.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
+        card.content_layout.addWidget(self.background_image_status)
+        v.addWidget(card)
+        self.background_image_cb.toggled.connect(self._on_page_background_toggled)
+
         # 改动即时生效：开关/时间一变就写入配置并立刻对齐主题（无需点保存）
         self.follow_sys_cb.toggled.connect(self._on_follow_system_changed)
         self.sched_enable.toggled.connect(self._on_schedule_changed)
@@ -609,6 +630,7 @@ class GlobalSettingsPage(BasePage):
         self._refresh_exportdir_status()
         # 主题定时切换
         self._load_theme_schedule()
+        self._load_page_background()
         # 窗口过渡（程序加载不触发保存）
         self.window_animations_cb.blockSignals(True)
         self.window_animations_cb.setChecked(bool(cfg.get("window_animations_enabled", True)))
@@ -636,6 +658,97 @@ class GlobalSettingsPage(BasePage):
 
     def on_hide(self):
         self._skel_timer.stop()
+
+    def _load_page_background(self):
+        cfg = load_convert_config()
+        path = str(cfg.get("background_image_path", "") or "")
+        enabled = bool(cfg.get("background_image_enabled", False))
+        self._background_image_path = path
+        self.background_image_cb.blockSignals(True)
+        self.background_image_cb.setChecked(enabled)
+        self.background_image_cb.blockSignals(False)
+        if path:
+            self.background_image_entry.setText(Path(path).name or path)
+            self.background_image_entry.setToolTip(path)
+        else:
+            self.background_image_entry.clear()
+            self.background_image_entry.setToolTip("")
+        if enabled and path and hasattr(self.app, "set_page_background"):
+            ok, error = self.app.set_page_background(path, True)
+            if ok:
+                self._set_status(self.background_image_status, "已启用，背景图片会铺在主窗口左侧栏、顶部栏和右侧页面后方。")
+            else:
+                self._set_status(self.background_image_status, f"背景图片不可用：{error}", "warn")
+        else:
+            if hasattr(self.app, "set_page_background"):
+                self.app.set_page_background(path, False)
+            if enabled and not path:
+                self._set_status(self.background_image_status, "请先选择一张图片。", "warn")
+            elif path:
+                self._set_status(self.background_image_status, "背景图片已选，可随时启用。")
+            else:
+                self._set_status(
+                    self.background_image_status,
+                    "支持 PNG、JPG、JPEG、WEBP、BMP；单张不超过 20 MB。")
+
+    def _browse_page_background(self):
+        path, _filter = QFileDialog.getOpenFileName(
+            self, "选择页面背景图片", self._background_image_path,
+            "图片文件 (*.png *.jpg *.jpeg *.webp *.bmp);;所有文件 (*.*)")
+        if not path:
+            return
+        ok, error = self.app.set_page_background(path, True)
+        if not ok:
+            QMessageBox.warning(self, "无法使用此图片", error)
+            return
+        self._background_image_path = self.app._page_background_path
+        self._save_page_background(True)
+        self.background_image_cb.blockSignals(True)
+        self.background_image_cb.setChecked(True)
+        self.background_image_cb.blockSignals(False)
+        self._refresh_page_background_status()
+
+    def _on_page_background_toggled(self, enabled):
+        path = str(getattr(self, "_background_image_path", "") or "")
+        ok, error = self.app.set_page_background(path, bool(enabled))
+        if not ok:
+            QMessageBox.warning(self, "无法启用背景图片", error)
+            self.background_image_cb.blockSignals(True)
+            self.background_image_cb.setChecked(False)
+            self.background_image_cb.blockSignals(False)
+            return
+        self._save_page_background(bool(enabled))
+        self._refresh_page_background_status()
+
+    def _clear_page_background(self):
+        self._background_image_path = ""
+        self.app.set_page_background("", False)
+        self._save_page_background(False)
+        self.background_image_cb.blockSignals(True)
+        self.background_image_cb.setChecked(False)
+        self.background_image_cb.blockSignals(False)
+        self.background_image_entry.clear()
+        self.background_image_entry.setToolTip("")
+        self._refresh_page_background_status()
+
+    def _save_page_background(self, enabled):
+        cfg = load_convert_config()
+        cfg["background_image_path"] = self._background_image_path
+        cfg["background_image_enabled"] = bool(enabled)
+        save_convert_config(cfg)
+
+    def _refresh_page_background_status(self):
+        path = self._background_image_path
+        if path:
+            self.background_image_entry.setText(Path(path).name or path)
+            self.background_image_entry.setToolTip(path)
+            message = ("已启用，图片会铺在主窗口左侧栏、顶部栏和右侧页面后方。"
+                       if self.background_image_cb.isChecked() else "背景图片已选，可随时启用。")
+        else:
+            self.background_image_entry.clear()
+            self.background_image_entry.setToolTip("")
+            message = "尚未选择背景图片。"
+        self._set_status(self.background_image_status, message)
 
     def shutdown(self):
         self.on_hide()

@@ -14,8 +14,8 @@ from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel,
                                QScrollArea, QSizePolicy, QVBoxLayout, QWidget)
 
 _QSS = """
-QWidget#startupSkeleton, QScrollArea#startupSkeletonScroll { background: palette(window); }
-QWidget#startupSkeletonBody { background: palette(window); }
+QWidget#startupSkeleton, QScrollArea#startupSkeletonScroll { background: transparent; }
+QWidget#startupSkeletonBody { background: transparent; }
 QFrame#skelCard {
     background: palette(base);
     border: 1px solid palette(shadow);

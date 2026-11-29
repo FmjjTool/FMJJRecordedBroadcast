@@ -32,6 +32,7 @@ from gui_qt.toolbox_common import has_date_subfolders
 from gui_qt.skeleton import SkeletonPage
 from gui_qt.toast import show_toast
 from gui_qt.page_lifecycle import PageLifecycleManager, PagePolicy, restore_page_state
+from gui_qt.page_background import BackgroundSurface, load_background_image
 from gui_qt.page_preloader import PagePreloader
 from gui_qt.row_widgets import ToggleSwitch
 from gui_qt.window_chrome import (
@@ -87,7 +88,7 @@ _EXTRA_TOOLS = {
 _SHELL_QSS = """
 QWidget#workbenchShell { border: 1px solid palette(shadow); }
 QWidget#workbenchShell[windowMaximized="true"] { border: none; }
-QWidget#workbenchSidebar { background: palette(base); border-right: 1px solid palette(shadow); }
+QWidget#workbenchSidebar { background: transparent; border-right: 1px solid palette(shadow); }
 QWidget#workbenchNavItems, QWidget#workbenchNavViewport, QScrollArea#workbenchNavScroll,
 QWidget#workbenchNavGroups, QWidget#workbenchSearchResults { background: transparent; border: none; }
 QPushButton#workbenchBrand { background: transparent; color: palette(text); border: none; text-align: left; font-size: 16px; font-weight: bold; padding: 0; }
@@ -100,7 +101,7 @@ QPushButton#workbenchNavButton { background: transparent; color: palette(text); 
 QPushButton#workbenchNavButton:hover { background: palette(alternate-base); color: palette(link); }
 QPushButton#workbenchNavButton:checked { background: palette(midlight); color: palette(link); border-color: palette(midlight); font-weight: bold; }
 QPushButton#workbenchNavButton:focus { border-color: palette(highlight); }
-QFrame#workbenchTopbar { background: palette(base); border: none; border-bottom: 1px solid palette(shadow); }
+QFrame#workbenchTopbar { background: transparent; border: none; border-bottom: 1px solid palette(shadow); }
 QLabel#workbenchBreadcrumb { background: transparent; }
 QPushButton#workbenchTopAction { background: transparent; color: palette(placeholder-text); border: 1px solid transparent; border-radius: 8px; padding: 0 10px; font-size: 12px; }
 QPushButton#workbenchTopAction:hover, QPushButton#workbenchTopAction:checked { background: palette(midlight); color: palette(link); }
@@ -177,10 +178,11 @@ class MainWindow(QMainWindow):
         # 全局表格列宽：表头右键 + 每张表格自己卡片底部操作行的「自适应 / 重置」
         table_columns.install()
 
-        central = QWidget()
+        central = BackgroundSurface()
         central.setObjectName("workbenchShell")
         central.setAttribute(Qt.WA_StyledBackground, True)
         central.setStyleSheet(_SHELL_QSS)
+        self._background_surface = central
         self.setCentralWidget(central)
         layout = QHBoxLayout(central)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -278,6 +280,15 @@ class MainWindow(QMainWindow):
         content_layout.addWidget(self._build_topbar())
         # 右侧内容仍使用同一个栈，页面生命周期、快捷键和拖放路由不变。
         self.stack = QStackedWidget()
+        self._page_background_path = str(cfg.get("background_image_path", "") or "")
+        self._page_background_error = ""
+        background_enabled = bool(cfg.get("background_image_enabled", False))
+        if background_enabled and self._page_background_path:
+            try:
+                self._page_background_path, pixmap = load_background_image(self._page_background_path)
+                self._background_surface.set_background(pixmap, True)
+            except ValueError as exc:
+                self._page_background_error = str(exc)
         content_layout.addWidget(self.stack, 1)
         layout.addWidget(content, 1)
 
@@ -360,6 +371,30 @@ class MainWindow(QMainWindow):
             self._tray.show()
         else:
             self._tray.hide()
+
+    def set_page_background(self, path, enabled):
+        """Load or disable the optional image painted behind every desktop page."""
+        requested_path = str(path or "").strip()
+        if (enabled and self._background_surface.has_background()
+                and requested_path == self._page_background_path):
+            return True, ""
+        self._page_background_path = requested_path
+        self._page_background_error = ""
+        if not enabled:
+            self._background_surface.set_background(None, False)
+            return True, ""
+        if not self._page_background_path:
+            self._background_surface.set_background(None, False)
+            self._page_background_error = "请先选择一张背景图片"
+            return False, self._page_background_error
+        try:
+            self._page_background_path, pixmap = load_background_image(self._page_background_path)
+        except ValueError as exc:
+            self._background_surface.set_background(None, False)
+            self._page_background_error = str(exc)
+            return False, self._page_background_error
+        self._background_surface.set_background(pixmap, True)
+        return True, ""
 
     def set_window_animations_enabled(self, enabled):
         self._window_transitions.set_enabled(enabled)
@@ -722,6 +757,7 @@ class MainWindow(QMainWindow):
         """主题切换后：只通知当前页刷新自绘 HTML 内容（QTextBrowser 等富文本
         内容色需页面自行重建）；未激活页记入 _theme_dirty，切回时在 show_page 补通知，
         避免一次切换唤醒全部已加载页面的重建逻辑。"""
+        self._background_surface.refresh_background()
         self._sync_shell_icons()
         self._update_page_context()  # 面包屑颜色取自调色板，换主题后要重画
         self._refresh_cookie_status()  # 状态圆点颜色是内联样式，换主题后重算

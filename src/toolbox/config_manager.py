@@ -310,6 +310,9 @@ DEFAULT_CONVERT_CONFIG_DICT = {
     "migrate_target_dir": "",
     "max_log_files": 50,
     "theme": "light",
+    # 全软件桌面页面使用的可选图片背景（只保存用户图片路径，不复制图片）
+    "background_image_path": "",
+    "background_image_enabled": False,
     "theme_schedule_enabled": False,
     "theme_follow_system": False,
     "theme_light_time": "07:00",
