@@ -190,6 +190,8 @@ def delete(tab: str, record_ids: list, confirmed: bool = False) -> dict:
         raise ValueError("请选择要删除的记录")
     if len(ids) > MAX_DELETE:
         raise ValueError(f"单次最多删除 {MAX_DELETE} 条")
+    from toolbox.tcdoc import data_protection
+    data_protection.validate_batch_count(len(ids))
     _ensure_gate()
     target = _target(tab)
     client = _client(target)

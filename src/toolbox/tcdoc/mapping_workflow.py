@@ -14,7 +14,7 @@ from copy import deepcopy
 import re
 from typing import Callable
 
-from toolbox.tcdoc import openapi
+from toolbox.tcdoc import data_protection, openapi
 
 WRITABLE_OPS = frozenset({"新增", "更新"})
 CLOUD_EDITABLE_TYPES = openapi.SUPPORTED_TYPES | {7, 16}
@@ -357,6 +357,7 @@ def execute_selected(client, file_id: str, sheet_id: str, headers: list[str],
            or number < 1 or number > len(rows) for number in selected_row_nos):
         raise MappingError("选择的本地行无效，请重新比对后再选")
     selected = sorted(set(selected_row_nos))
+    data_protection.validate_batch_count(len(selected))
     previews = {item.get("row_no"): item for item in preview_actions}
     if len(previews) != len(preview_actions):
         raise MappingError("预览包含重复行号，请重新比对")
@@ -381,6 +382,14 @@ def execute_selected(client, file_id: str, sheet_id: str, headers: list[str],
                     raise MappingError(f"本地第 {number} 行的匹配或云端内容已变化，未写入；请重新比对后确认")
             key_field = current_fields[mapping[key_col]]
             by_title = {item["fieldTitle"]: item for item in current_fields.values()}
+            for number in selected:
+                action = fresh[number]
+                op = "addRecords" if action["op"] == "新增" else "updateRecords"
+                row = {"values": action["values"]}
+                if op == "updateRecords":
+                    row["recordID"] = action["record_id"]
+                data_protection.validate_write(openapi.WRITABLE_DOC_KEY, sheet_id,
+                                               {op: {"records": [row]}}, fields=fields)
             for number in selected:
                 _check_cancelled(is_cancelled, receipt)
                 if receipt["row_nos"]:
@@ -425,6 +434,8 @@ def execute_selected(client, file_id: str, sheet_id: str, headers: list[str],
                     for title, expected in values.items():
                         if _value_key(by_title[title], (saved.get("values") or {}).get(title)) != _value_key(by_title[title], expected):
                             raise MappingWriteUnknown(f"「{title}」读回内容与预期不一致")
+                except data_protection.ProtectionError:
+                    raise
                 except Exception as exc:
                     receipt["verified"] = False
                     receipt["unknown_record_outcome"] = True
@@ -456,6 +467,7 @@ def execute_cloud_updates(client, file_id: str, sheet_id: str,
     if (len(ids) != len(preview_actions) or any(not rid for rid in ids)
             or len(set(ids)) != len(ids)):
         raise MappingError("编辑预览包含无效或重复记录，请重新载入云端数据")
+    data_protection.validate_batch_count(len(preview_actions))
     receipt = {"added": 0, "updated": 0, "verified": True,
                "record_ids": [], "unknown_record_outcome": False,
                "cancelled": False}
@@ -466,6 +478,11 @@ def execute_cloud_updates(client, file_id: str, sheet_id: str,
             _ensure_gate()
             _check_cancelled(is_cancelled, receipt)
             fields, records = _read_cloud_state(client, file_id, sheet_id, log)
+            for action in preview_actions:
+                data_protection.validate_write(openapi.WRITABLE_DOC_KEY, sheet_id, {
+                    "updateRecords": {"records": [{"recordID": action["record_id"],
+                                                    "values": action.get("values") or {}}]}},
+                                               fields=fields)
             for index, action in enumerate(preview_actions):
                 _check_cancelled(is_cancelled, receipt)
                 if index:
@@ -526,6 +543,8 @@ def execute_cloud_updates(client, file_id: str, sheet_id: str,
                                 saved, field)) != _value_key(field, values[field["fieldTitle"]]):
                             raise MappingWriteUnknown("写后字段读回内容与预期不一致")
                     receipt["record_ids"].append(rid)
+                except data_protection.ProtectionError:
+                    raise
                 except Exception as exc:
                     receipt["verified"] = False
                     receipt["unknown_record_outcome"] = True

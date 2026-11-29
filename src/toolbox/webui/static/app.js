@@ -14600,6 +14600,10 @@ function renderMusicTag(root) {
         });
         var versionsBtn = h('button', { class: 'btn', type: 'button',
           disabled: !data.selected }, '采集版本');
+        var protectionBtn = h('button', { class: 'btn', type: 'button' }, '数据防护…');
+        protectionBtn.addEventListener('click', function () {
+          window.openTcdocDataProtection({ h: h, api: api, post: post, toast: toast });
+        });
         versionsBtn.addEventListener('click', function () {
           state.tcdoc.tab = 'versions';
           tabs.querySelectorAll('.tab').forEach(function (button) { button.classList.remove('active'); });
@@ -14665,7 +14669,7 @@ function renderMusicTag(root) {
           h('div', { class: 'card', style: 'margin-bottom:12px' },
             h('div', { class: 'toolbar' },
               h('span', { class: 'muted small' }, '文档'), docSelect,
-              openBtn, versionsBtn, collectBtn, syncBtn,
+              openBtn, versionsBtn, protectionBtn, collectBtn, syncBtn,
               h('span', { class: 'spacer' }),
               data.auto ? h('span', { class: 'badge ok' }, '自动维护已开启')
                 : h('span', { class: 'badge' }, '自动维护已关闭')),

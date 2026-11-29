@@ -50,6 +50,7 @@ _STATIC = {
     "/wechat_library.js": ("wechat_library.js", "text/javascript; charset=utf-8"),
     "/tcdoc_versions.js": ("tcdoc_versions.js", "text/javascript; charset=utf-8"),
     "/tcdoc_mapping.js": ("tcdoc_mapping.js", "text/javascript; charset=utf-8"),
+    "/tcdoc_data_protection.js": ("tcdoc_data_protection.js", "text/javascript; charset=utf-8"),
     "/performance_reports.js": ("performance_reports.js", "text/javascript; charset=utf-8"),
     "/cover_automation.js": ("cover_automation.js", "text/javascript; charset=utf-8"),
     "/local_llm.js": ("local_llm.js", "text/javascript; charset=utf-8"),

@@ -649,6 +649,7 @@ class TcDocPage(BasePage):
         self._preload_indexes = []
         self._version_dialog = None
         self._changes_dialog = None
+        self._protection_dialog = None
         self._preload_timer = QTimer(self)
         self._preload_timer.setSingleShot(True)
         self._preload_timer.timeout.connect(self._preload_next_panel)
@@ -681,6 +682,10 @@ class TcDocPage(BasePage):
         self.link_btn.clicked.connect(self._open_doc_url)
         row.addWidget(self.link_btn)
         row.addStretch(1)
+        self.protection_btn = QPushButton("数据防护…")
+        self.protection_btn.setToolTip("调整写入前的必填、文本、链接及单批数量规则")
+        self.protection_btn.clicked.connect(self._open_data_protection)
+        row.addWidget(self.protection_btn)
         self.proofread_btn = QPushButton("打开校对…")
         self.proofread_btn.setToolTip("在独立窗口校对来源、字段规则和最终值；可缩放及最大化")
         self.proofread_btn.clicked.connect(lambda *_: self.open_proofread())
@@ -1024,6 +1029,23 @@ class TcDocPage(BasePage):
         self.mapping_panel = mapping_panel
         self.bridge_mode_combo.currentIndexChanged.connect(self.bridge_stack.setCurrentIndex)
         return wrapper
+
+    def _open_data_protection(self):
+        if self._closed:
+            return
+        if self._protection_dialog is None or not self._protection_dialog.isVisible():
+            if self._protection_dialog is not None:
+                self._protection_dialog.deleteLater()
+                self._protection_dialog = None
+            try:
+                from gui_qt.tcdoc_data_protection import TcDocDataProtectionDialog
+                self._protection_dialog = TcDocDataProtectionDialog(self)
+            except Exception as exc:
+                self.app.toast("打开数据防护失败：" + str(exc), "error")
+                return
+        self._protection_dialog.show()
+        self._protection_dialog.raise_()
+        self._protection_dialog.activateWindow()
 
     def open_proofread(self, target=None, rows=None, evidence=None):
         if self._closed:

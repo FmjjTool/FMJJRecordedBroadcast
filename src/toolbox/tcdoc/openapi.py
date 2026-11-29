@@ -15,7 +15,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urlsplit
 
 import requests
 
@@ -102,13 +102,16 @@ class TdClient:
         self.open_id = open_id.strip()
         self.sess = requests.Session()
         self._doc_keys: dict[str, str] = {}
+        self._field_cache: dict[tuple[str, str], list[dict]] = {}
 
     def _headers(self) -> dict:
         return {"Access-Token": self.token, "Client-Id": self.client_id,
                 "Open-Id": self.open_id, "Content-Type": "application/json"}
 
     def _request(self, method: str, url: str, **kwargs) -> dict:
+        self._validate_request(method, url, kwargs)
         kwargs.setdefault("timeout", 30)
+        kwargs["allow_redirects"] = False
         resp = self.sess.request(method, url, headers=self._headers(), **kwargs)
         try:
             body = resp.json()
@@ -117,6 +120,60 @@ class TdClient:
         if body.get("ret") != 0:
             raise ApiError(f"ret={body.get('ret')} {body.get('msg')}")
         return body.get("data") or {}
+
+    def _validate_request(self, method: str, url: str, options: dict) -> None:
+        """在唯一网络出口检查目标和正文，直接调用也不能绕过行级防护。"""
+        from toolbox.tcdoc import protection_rules, protection_store
+        error = protection_store.ProtectionError
+        if not isinstance(url, str):
+            raise error("数据防护已阻止请求：官方 API 目标无效")
+        try:
+            parts = urlsplit(url)
+        except ValueError:
+            raise error("数据防护已阻止请求：官方 API 目标无效") from None
+        if (parts.scheme != "https" or parts.netloc != "docs.qq.com"
+                or parts.query or parts.fragment
+                or not parts.path.startswith("/openapi/")):
+            raise error("数据防护已阻止请求：仅允许明确的官方 API 目标")
+        if method == "GET":
+            if (parts.path != "/openapi/drive/v2/util/converter"
+                    and not re.fullmatch(r"/openapi/smartbook/v2/files/[^/]+/sheets", parts.path)):
+                raise error("数据防护已阻止请求：不支持的官方读取路径")
+            if any(options.get(name) is not None for name in ("json", "data", "files")):
+                raise error("数据防护已阻止请求：读取操作不能携带写入正文")
+            return
+        match = re.fullmatch(r"/openapi/smartbook/v2/files/([^/]+)/sheets/([^/]+)", parts.path)
+        if (method != "POST" or match is None
+                or any(options.get(name) is not None for name in ("data", "files"))
+                or options.get("params")):
+            raise error("数据防护已阻止请求：不支持的官方操作或写入路径")
+        try:
+            file_id, sheet_id = (unquote(value, errors="strict") for value in match.groups())
+        except UnicodeError:
+            raise error("数据防护已阻止请求：官方 API 路径编码无效") from None
+        if self._sheet_url(file_id, sheet_id) != url:
+            raise error("数据防护已阻止请求：官方 API 路径无法明确核对")
+        payload = options.get("json")
+        if not isinstance(payload, dict) or not payload:
+            raise error("数据防护已阻止请求：缺少明确的官方操作")
+        operations = set(payload)
+        if operations <= {"getFields", "getRecords"}:
+            if ("getFields" in payload and payload["getFields"] != {}
+                    or "getRecords" in payload and (
+                        not isinstance(payload["getRecords"], dict)
+                        or set(payload["getRecords"]) - {"offset", "limit"})):
+                raise error("数据防护已阻止请求：读取操作格式无效")
+            return
+        self.validate_write_target(file_id, sheet_id)
+        rules = protection_store.read()[0]
+        protection_rules.validate_payload(self._doc_keys.get(file_id, ""), sheet_id,
+                                           payload, rules=rules)
+        if operations != {"deleteRecords"}:
+            fields = self._field_cache.get((file_id, sheet_id))
+            if fields is None:
+                fields = self.get_fields(file_id, sheet_id)
+            protection_rules.validate_payload(self._doc_keys.get(file_id, ""), sheet_id,
+                                               payload, fields=fields, rules=rules)
 
     def convert_file_id(self, encoded_id: str) -> str:
         data = self._request(
@@ -142,28 +199,13 @@ class TdClient:
                 f"/sheets/{quote(sheet_id, safe='')}")
 
     def _action(self, file_id: str, sheet_id: str, payload: dict) -> dict:
-        operations = set(payload)
-        if operations - {"getFields", "getRecords"}:
-            self.validate_write_target(file_id, sheet_id)
-            if not operations <= {"addRecords", "updateRecords", "deleteRecords"}:
-                raise ApiError("仅允许行级新增、修改与删除，禁止修改表结构")
-            for op, block in payload.items():
-                if op == "deleteRecords":
-                    ids = block.get("recordIDs") or []
-                    if not ids or not all(isinstance(rid, str) and rid.strip() for rid in ids):
-                        raise ApiError("删除必须明确指定 recordID")
-                else:
-                    records = block.get("records") or []
-                    if not records or not all(isinstance(r, dict) and r.get("values")
-                                               for r in records):
-                        raise ApiError("写入必须明确指定行数据")
-                    if op == "updateRecords" and not all(r.get("recordID") for r in records):
-                        raise ApiError("修改必须明确指定 recordID")
         return self._request("POST", self._sheet_url(file_id, sheet_id), json=payload)
 
     def get_fields(self, file_id: str, sheet_id: str) -> list[dict]:
         data = self._action(file_id, sheet_id, {"getFields": {}})
-        return normalize_fields((data.get("getFields") or {}).get("fields") or [])
+        fields = normalize_fields((data.get("getFields") or {}).get("fields") or [])
+        self._field_cache[(file_id, sheet_id)] = fields
+        return fields
 
     def get_records_page(self, file_id: str, sheet_id: str,
                          offset: int = 0, limit: int = 100) -> dict:
@@ -487,6 +529,21 @@ def execute_actions(client: TdClient, file_id: str, sheet_id: str,
             if action["op"] == "新增"]
     updates = [{"recordID": action["record_id"], "values": action["values"]}
                for action in actions if action["op"] == "更新"]
+    from toolbox.tcdoc import protection_rules, protection_store
+    if adds or updates:
+        try:
+            rules = protection_store.read()[0]
+            protection_rules.validate_batch_count(len(adds) + len(updates), rules)
+            fields = client.get_fields(file_id, sheet_id)
+            payload = {}
+            if adds:
+                payload["addRecords"] = {"records": adds}
+            if updates:
+                payload["updateRecords"] = {"records": updates}
+            protection_rules.validate_payload(
+                client._doc_keys.get(file_id, ""), sheet_id, payload, fields=fields, rules=rules)
+        except protection_store.ProtectionError:
+            raise
     done_add = done_update = 0
     for start in range(0, len(adds), BATCH):
         chunk = adds[start:start + BATCH]

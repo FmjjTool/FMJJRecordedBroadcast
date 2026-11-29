@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable
 
 from toolbox import sync_refresh
-from toolbox.tcdoc import bridge
+from toolbox.tcdoc import bridge, data_protection
 from toolbox.tcdoc import field_maps
 from toolbox.tcdoc import import_pending as pending
 from toolbox.tcdoc.import_local import (
@@ -288,6 +288,13 @@ def apply(root: Path, rows: list[dict], *, doc_key: str = DOC_KEY,
         items = _match(local, cloud, field_title,
                        str(title_field.get("fieldTitle")), str(date_field.get("fieldTitle")))
         ready = [item for item in items if item["status"] == "matched" and not item.get("duplicate")]
+        if ready:
+            data_protection.validate_batch_count(len(ready))
+            for item in ready:
+                data_protection.validate_write(spec["doc_key"], spec["tab_id"], {
+                    "updateRecords": {"records": [{"recordID": item["record_id"],
+                        "values": {field_title: [{"imageID": "pending-local-validation"}]}}]}},
+                    fields=fields)
         updated, skipped, errors = [], [], []
         by_id = {str(item.get("recordID")): item for item in cloud}
         for item, local_row in zip(items, local):
@@ -312,7 +319,7 @@ def apply(root: Path, rows: list[dict], *, doc_key: str = DOC_KEY,
                     raise ValueError("写入后读回未找到新增封面")
                 item.update(status="updated", reason="已回填并读回核对", existing_images=len(entries))
                 updated.append(item)
-            except UnknownWriteResult:
+            except (UnknownWriteResult, data_protection.ProtectionError):
                 raise
             except Exception as exc:  # noqa: BLE001 - 单条失败保留已完成结果并汇总
                 item.update(status="failed", reason=str(exc)[:180])

@@ -923,6 +923,9 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0) -> WebUIServer
 
     server.get("/api/tcdoc/overview",
                lambda req: tcdoc.overview(req.q("doc_key")))
+    server.get("/api/tcdoc/data-protection", lambda req: tcdoc.data_protection())
+    server.post("/api/tcdoc/data-protection",
+                lambda req: tcdoc.save_data_protection(req.json))
     server.get("/api/tcdoc/documents", lambda req: tcdoc.documents())
     server.post("/api/tcdoc/documents/add",
                 lambda req: tcdoc.add_document(req.json))

@@ -28,7 +28,7 @@ if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 from toolbox import increment_db
-from toolbox.tcdoc import bridge, comment_images, config as tc_cfg, field_maps, push_history, tables
+from toolbox.tcdoc import bridge, comment_images, config as tc_cfg, data_protection, field_maps, push_history, tables
 from toolbox.tcdoc.import_local import (
     ALIASES, BEIJING, CHOICE_COLUMNS, MAX_IMAGE_BYTES, ImportErrorDetail, LocalImage,
     LocalImportClient, ManagedAuth, TEST_TARGET, UnknownWriteResult, field_options,
@@ -1354,6 +1354,11 @@ def write_lives(client, rows: list[dict], *, limit: int = 1, apply: bool = True,
     todo = preview["records"]
     if limit and int(limit) > 0:
         todo = todo[:int(limit)]
+    if todo:
+        data_protection.validate_batch_count(len(todo))
+        for item in todo:
+            data_protection.validate_write(client.doc_key, client.tab_id, {
+                "addRecords": {"records": [{"values": item["values"]}]}}, fields=fields)
 
     def save_history(status="成功", note=""):
         remark_text = ""
@@ -1815,6 +1820,34 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
     if not apply:
         return receipt
 
+    writing = [(record, values, kinds) for record, values, kinds, _ in plans
+               if operation(record) != "skip"]
+    if writing:
+        data_protection.validate_batch_count(len(writing))
+        for record, values, kinds in writing:
+            if profile == "posts" and not record.get("_comment_images_prepared"):
+                emit({"phase": "comment_prepare", "key": record["key"],
+                      "title": _record_title(record)})
+                prepare_comment_images(record)
+                emit({"phase": "comment_prepared", "key": record["key"],
+                      "count": len(record.get("_comment_images") or []),
+                      "note": record.get("comment_note") or ""})
+            proposed = copy.deepcopy(values)
+            cover_source = ("宣传图" if profile == "events"
+                            else "封面图" if profile in ("posts", "songs") else "")
+            cover_title = (field_maps.target(doc_key, tab_id, cover_source)
+                           if cover_source else "")
+            image_title = (cover_title if cover_title and kinds.get(cover_title) == 5
+                           else next((title for title, kind in kinds.items() if kind == 5), ""))
+            if cover_title and image_title and record.get("_images"):
+                proposed[image_title] = [{"imageID": "pending-local-validation"}]
+            comment_title = str((comment_field or {}).get("fieldTitle") or "")
+            if (record.get("_comment_images") and comment_title
+                    and comment_title != image_title):
+                proposed[comment_title] = [{"imageID": "pending-local-validation"}]
+            data_protection.validate_write(doc_key, tab_id, {
+                "addRecords": {"records": [{"values": proposed}]}}, fields=fields)
+
     remark_text = ""
     remark_titles = set(bridge.REMARK_ALIASES) | {
         field_maps.target(doc_key, tab_id, name) for name in bridge.REMARK_ALIASES}
@@ -1892,13 +1925,6 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
                 if record["key"] in known:
                     receipt["skipped"].append({"key": record["key"], "record_ids": []})
                     continue
-                if profile == "posts" and not record.get("_comment_images_prepared"):
-                    emit({"phase": "comment_prepare", "key": record["key"],
-                          "title": _record_title(record)})
-                    prepare_comment_images(record)
-                    emit({"phase": "comment_prepared", "key": record["key"],
-                          "count": len(record.get("_comment_images") or []),
-                          "note": record.get("comment_note") or ""})
                 cover_source = ("宣传图" if profile == "events"
                         else "封面图" if profile in ("posts", "songs") else "")
                 cover_title = (field_maps.target(doc_key, tab_id, cover_source)
@@ -2205,6 +2231,16 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
             entries = business.validate_selected(
                 payload, cloud_preview, fields, rows, selected_ids,
                 approved_options=approved_options, cancel=cancel)
+            writing = [entry for entry in entries if entry["operation"] != "skip"]
+            if writing:
+                data_protection.validate_batch_count(len(writing))
+                for entry in writing:
+                    proposed = copy.deepcopy(entry["values"])
+                    for title, images in entry["image_groups"].items():
+                        if images:
+                            proposed[title] = [{"imageID": "pending-local-validation"}]
+                    data_protection.validate_write(client.doc_key, client.tab_id, {
+                        "addRecords": {"records": [{"values": proposed}]}}, fields=fields)
             remark_title = next((title for title, fid in payload["mapping"].items()
                                  if fid == request.get("remark_field_id")), "")
             if remark_title:
@@ -2248,6 +2284,8 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
                         begin_attempt()
                         try:
                             ticket = client.upload_image(image)
+                        except data_protection.ProtectionError:
+                            raise
                         except Exception:
                             raise UnknownWriteResult("图片上传结果无法确认，已停止且不会自动重试；请人工核对") from None
                         tickets.append({"imageID": ticket})
@@ -2288,6 +2326,8 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
                     emit({"phase": "readback", **added})
                     if not added["verified"]:
                         raise UnknownWriteResult("新增记录读回内容不一致")
+                except data_protection.ProtectionError:
+                    raise
                 except Exception:
                     raise UnknownWriteResult("新增结果未能确认，已停止且不会自动重试；请到腾讯文档核对") from None
                 created_now = {title: [name for name in names

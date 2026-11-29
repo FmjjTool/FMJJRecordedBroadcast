@@ -176,11 +176,43 @@ class LocalImportClient:
         self.opener = build_opener(NoRedirects())  # 不接收/回写 Cookie，不向重定向目标转发票据
         self.file_id = ""
         self.sheet_title = ""
+        self._field_cache: list[dict] | None = None
 
     def _request(self, method: str, path: str, payload=None, *, image=None,
                  record_write=False) -> dict:
-        if record_write or image is not None:
+        from toolbox.tcdoc import protection_rules, protection_store
+        operations = set(payload) if isinstance(payload, dict) else set()
+        row_write = bool(operations & protection_rules.WRITE_OPERATIONS)
+        if record_write or row_write or image is not None:
             validate_target(self.doc_key, self.tab_id, self.allow_test)
+            if image is None:
+                expected_path = (f"/smartbook/v2/files/{quote(self.file_id, safe='')}"
+                                 f"/sheets/{quote(self.tab_id, safe='')}")
+                if not self.file_id or method != "POST" or path != expected_path:
+                    raise ImportErrorDetail("数据防护已阻止写入：尚未核对官方目标身份")
+                try:
+                    rules = protection_store.read()[0]
+                    protection_rules.validate_payload(self.doc_key, self.tab_id, payload, rules=rules)
+                    if operations != {"deleteRecords"}:
+                        fields = self._field_cache
+                        if fields is None:
+                            fields = self.get_fields()
+                        protection_rules.validate_payload(
+                            self.doc_key, self.tab_id, payload, fields=fields, rules=rules)
+                except protection_store.ProtectionError:
+                    raise
+                record_write = True
+            elif path != "/resources/v2/images" or method != "POST":
+                raise ImportErrorDetail("数据防护已阻止写入：图片上传目标无效")
+            else:
+                # 配置损坏也不能先上传附件，随后才发现无法新增行。
+                try:
+                    protection_store.read()
+                except protection_store.ProtectionError:
+                    raise
+        elif method != "GET" and (method != "POST" or not operations
+                                      or not operations <= {"getFields", "getRecords"}):
+            raise ImportErrorDetail("数据防护已阻止请求：不支持的官方操作")
         if not path.startswith("/") or path.startswith("//"):
             raise ImportErrorDetail("无效的官方 API 路径")
         headers, data = self.auth.headers(), None
@@ -258,6 +290,7 @@ class LocalImportClient:
         fields = self._action("getFields", {}).get("fields")
         if not isinstance(fields, list) or not all(isinstance(f, dict) for f in fields):
             raise ImportErrorDetail("字段清单格式异常")
+        self._field_cache = fields
         return fields
 
     def get_records(self) -> list[dict]:
@@ -751,6 +784,23 @@ def run_import(client, posts: list[LocalPost], *, apply=False, dynamic_type="动
                "added": [], "skipped": [], "uploaded_images": 0, "updated": 0, "deleted": 0}
     if not apply:
         return receipt
+    from toolbox.tcdoc import protection_rules, protection_store
+    if receipt["planned_adds"]:
+        try:
+            rules = protection_store.read()[0]
+            protection_rules.validate_batch_count(receipt["planned_adds"], rules)
+            pending = []
+            for post, values in plans:
+                if post.key not in keys:
+                    candidate = dict(values)
+                    candidate[fields["封面图"]["fieldTitle"]] = [
+                        {"imageID": "pending-local-image"} for _image in post.images]
+                    pending.append({"values": candidate})
+            protection_rules.validate_payload(
+                client.doc_key, client.tab_id, {"addRecords": {"records": pending}},
+                fields=list(fields.values()), rules=rules)
+        except protection_store.ProtectionError:
+            raise
     for post, values in plans:
         try:
             if resolve_fields(client.get_fields(), client.doc_key, client.tab_id) != fields:

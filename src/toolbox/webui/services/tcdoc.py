@@ -24,6 +24,17 @@ class TCDocService:
         from toolbox.webui_tcdoc_mapping import MappingSessions
         self._mapping = MappingSessions()
 
+    def data_protection(self) -> dict:
+        from toolbox.tcdoc import data_protection
+        return data_protection.describe()
+
+    def save_data_protection(self, payload: dict) -> dict:
+        from toolbox.tcdoc import data_protection
+        if not isinstance(payload, dict):
+            raise ValueError("保存数据防护失败：表单内容不完整，请重新打开后重试")
+        return data_protection.save_rules(
+            payload.get("rules"), expected_revision=payload.get("expected_revision"))
+
     def overview(self, doc_key: str = "") -> dict:
         docs = config.load_docs()
         if doc_key not in {doc.get("key") for doc in docs}:
