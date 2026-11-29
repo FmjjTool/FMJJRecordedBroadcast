@@ -506,6 +506,8 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0) -> WebUIServer
 
     server.get("/api/livestream-summary",
                lambda req: livestream_summary.overview(req.q("rel")))
+    server.post("/api/tools/livestream-summary/sources",
+                lambda req: livestream_summary.overview(rels=req.body("rels", []) or []))
     server.get("/api/livestream-summary/saved",
                lambda req: livestream_summary.saved_text(req.q("name")))
     server.get("/api/livestream-summary/conversations",

@@ -15,6 +15,7 @@ from toolbox.config_manager import get_export_subdir, load_convert_config
 from toolbox.livestream_summary import config as ls_config
 from toolbox.livestream_summary import pipeline
 from toolbox.livestream_summary import conversations
+from toolbox.livestream_summary import sources
 from toolbox.livestream_summary.client import CancelledError
 from toolbox.livestream_summary.local_options import FIELD_SPECS, defaults, normalize_options
 from toolbox.livestream_summary.session import (
@@ -35,40 +36,56 @@ def _saved_dir() -> Path:
     return Path(get_export_subdir("livestream_summary"))
 
 
-def overview(rel: str = "") -> dict:
+def _source_rels(value) -> list[str]:
+    if not isinstance(value, list) or not value or len(value) > 2000:
+        raise ValueError("请选择有效的转录来源组")
+    for rel in value:
+        if (not isinstance(rel, str) or not rel.strip() or len(rel) > 4096
+                or rel.startswith(("/", "\\")) or ":" in rel
+                or ".." in Path(rel).parts):
+            raise ValueError("转录文件路径无效")
+    return list(value)
+
+
+def _summary_group(payload: dict, cancel=None):
+    cfg = load_convert_config()
+    work = str(cfg.get("work_dir") or "").strip()
+    rels = _source_rels(payload.get("rels") if "rels" in payload else
+                        [payload.get("rel")])
+    selection_mode = payload.get("selection_mode", "handoff")
+    key = payload.get("expected_key")
+    fingerprint = payload.get("expected_fingerprint")
+    if selection_mode not in ("handoff", "scan"):
+        raise ValueError("转录来源选择无效，请重新选择")
+    if key is not None and (not isinstance(key, str) or not key or len(key) > 256):
+        raise ValueError("转录来源标识无效，请重新选择")
+    if fingerprint is not None and (not isinstance(fingerprint, str)
+            or len(fingerprint) != 64 or any(c not in "0123456789abcdef" for c in fingerprint)):
+        raise ValueError("转录来源校验无效，请重新选择")
+    if selection_mode == "scan":
+        if not key or not fingerprint:
+            raise ValueError("请刷新后重新选择转录来源组")
+        group = next((item for item in sources.discover_groups(work, cancel=cancel)
+                      if item.key == key), None)
+        if (group is None or group.fingerprint != fingerprint
+                or list(group.input_rels) != rels):
+            raise ValueError("转录来源已变化，请重新选择后再开始总结")
+        return group
+    return sources.resolve_group(work, rels, expected_key=key,
+                                 expected_fingerprint=fingerprint, cancel=cancel)
+
+
+def overview(rel: str = "", rels=None) -> dict:
     if not isinstance(rel, str) or len(rel) > 4096:
         raise ValueError("转录文件路径无效")
     cfg = load_convert_config()
     work = str(cfg.get("work_dir") or "").strip()
-    transcripts = []
-    if work:
-        for path in rule.scan_transcripts(work):
-            try:
-                stat = path.stat()
-            except OSError:
-                continue
-            try:
-                source_rel = path.relative_to(Path(work)).as_posix()
-            except ValueError:
-                source_rel = path.name
-            transcripts.append({
-                "name": path.name,
-                "rel": source_rel,
-                "size": int(stat.st_size),
-                "mtime": _ts(stat.st_mtime),
-            })
-    if rel:
-        target = _transcript_path(rel)
-        target_rel = target.relative_to(Path(work).resolve()).as_posix()
-        if not any(item["rel"] == target_rel for item in transcripts):
-            try:
-                stat = target.stat()
-            except OSError:
-                raise ValueError("转录文件无法读取，请重新选择") from None
-            transcripts.append({
-                "name": target.name, "rel": target_rel,
-                "size": int(stat.st_size), "mtime": _ts(stat.st_mtime),
-            })
+    if rels is not None or rel:
+        groups = sources.group_sources(work, _source_rels(rels if rels is not None else [rel]))
+    else:
+        groups = sources.discover_groups(work) if work else []
+    group_dtos = [group.to_dict() for group in groups]
+    transcripts = [dict(item) for group in groups for item in group.sources]
     saved = []
     out_dir = _saved_dir()
     if out_dir.is_dir():
@@ -103,6 +120,7 @@ def overview(rel: str = "") -> dict:
     return {
         "work_dir_set": bool(work),
         "transcripts": transcripts,
+        "groups": group_dtos,
         "saved": saved,
         "settings": {"mode": mode, "base_url": base_url,
                      "api_format": api_format,
@@ -295,15 +313,17 @@ def run_summary(payload: dict, on_log=None, is_cancelled=None, on_progress=None)
     if mode not in ls_config.MODES:
         raise ValueError("未知的总结模式")
     settings = replace(settings, mode=mode)
-    source = _transcript_path(str(payload.get("rel") or ""))
-    log(f"开始总结（{ls_config.MODES[mode]}）：{source.name}")
-
     cancel = is_cancelled or (lambda: False)
     flag = _CancelFlag(cancel)
     if flag.is_set():
         raise CancelledError("已停止")
-    text = rule.read_transcript(source)
-    folder = str(source.parent)
+    group = _summary_group(payload, cancel=flag)
+    selected = sources.read_group(group, cancel=flag)
+    text, source_name = selected.text, selected.source_name
+    folder = group.date
+    log(f"开始总结（{ls_config.MODES[mode]}）：{group.label}")
+    for index, item in enumerate(selected.sources, 1):
+        log(f"来源 {index}/{len(selected.sources)}：{item['rel']}")
 
     def progress(stage: str, percent: int | None, message: str) -> None:
         if flag.is_set():
@@ -313,14 +333,14 @@ def run_summary(payload: dict, on_log=None, is_cancelled=None, on_progress=None)
             on_progress(percent, message)
 
     if mode == "rule":
-        result = pipeline.run_rule(text, source.name, folder=folder)
+        result = pipeline.run_rule(text, source_name, folder=folder)
     else:
         with client_session(settings, cancel=flag,
                             progress=lambda percent, message: progress(
                                 "load", None, message)) as client:
             log("读取完整转录，不分段、不截断")
             result = pipeline.run(
-                text, source.name, client,
+                text, source_name, client,
                 progress=progress, cancel=flag,
                 folder=folder,
                 max_tokens=settings.local["max_tokens"] if mode == "local" else 8192)
@@ -330,8 +350,10 @@ def run_summary(payload: dict, on_log=None, is_cancelled=None, on_progress=None)
     progress("save", None, "保存总结")
     if flag.is_set():
         raise CancelledError("已停止")
+    stats = {**(result.stats or {}), **selected.stats}
+    result.stats = stats
     conversation = conversations.save_summary(
-        result, source, text, settings, cancel=flag)
+        result, source_name, text, settings, cancel=flag)
     export_error = conversation.get("export_error") or ""
     if export_error:
         log("会话已保存；TXT 导出失败，请查看历史会话")
@@ -340,14 +362,16 @@ def run_summary(payload: dict, on_log=None, is_cancelled=None, on_progress=None)
     if on_progress:
         on_progress(100, "已完成，会话已保存")
 
-    stats = result.stats or {}
     summary = (f"完成：全文 · {stats.get('requests', 0)} 次请求"
                if mode != "rule" else f"完成：本地规则 · {stats.get('chars', 0)} 字")
     return {
         "name": conversation.get("export_name", ""),
         "conversation_id": conversation["id"],
         "revision": conversation["revision"],
-        "source_name": source.name,
+        "source_name": source_name,
+        "sources": list(selected.sources),
+        "source_count": len(selected.sources),
+        "date": group.date,
         "text": result.text,
         "stats": stats,
         "problems": list(result.problems or []),
