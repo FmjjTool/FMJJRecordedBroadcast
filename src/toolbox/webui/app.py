@@ -269,6 +269,11 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0) -> WebUIServer
         req.q("name"), req.q_int("limit", 50, 1, 200)))
     server.get("/api/trackers/media/history", lambda req: trackers.media_history(
         req.q("name"), req.q_int("limit", 50, 1, 200)))
+    server.get("/api/trackers/media/live-history", lambda req: trackers.media_live_history(
+        req.q("name"), req.q_int("limit", 50, 1, 200),
+        req.q_int("offset", 0, 0), req.q("sort"), req.q("direction")))
+    server.post("/api/trackers/media/live-history/collect",
+                lambda req: trackers.start_live_collect(dict(req.json or {})))
 
     server.get("/api/fangroups", lambda req: fangroups.overview())
     server.get("/api/fangroups/history", lambda req: fangroups.history(

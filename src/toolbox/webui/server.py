@@ -35,6 +35,7 @@ _STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/tracker_live.js": ("tracker_live.js", "text/javascript; charset=utf-8"),
     "/music_pictures.js": ("music_pictures.js", "text/javascript; charset=utf-8"),
     "/music_match.js": ("music_match.js", "text/javascript; charset=utf-8"),
     "/music_rename.js": ("music_rename.js", "text/javascript; charset=utf-8"),

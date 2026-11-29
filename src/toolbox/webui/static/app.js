@@ -8801,6 +8801,100 @@ function renderLivestreamSummary(root) {
     });
   }
 
+  function columnTools(table, footer, columns, records, weights, options) {
+    options = options || {};
+    var scrollable = options.allowHorizontalScroll === true;
+    var group = h('colgroup');
+    function readableWidths() {
+      var measure = document.createElement('canvas').getContext('2d');
+      var cellFont = getComputedStyle(table).font;
+      var headerFont = getComputedStyle(table.querySelector('th') || table).font;
+      return columns.map(function (column) {
+        if (column.key === 'row_no') return 48;
+        measure.font = headerFont;
+        var width = measure.measureText(column.label).width + 28;
+        measure.font = cellFont;
+        records.forEach(function (row) {
+          var text = row[column.key] == null ? '' : String(row[column.key]);
+          width = Math.max(width, measure.measureText(text.slice(0, 300)).width + 24);
+        });
+        return Math.ceil(Math.min(520, Math.max(120, width)));
+      });
+    }
+    var defaults = scrollable ? readableWidths() : columns.map(function (column) {
+      return column.key === 'row_no' ? 0.5 : 1;
+    });
+    if (weights.length !== columns.length) {
+      weights.splice.apply(weights, [0, weights.length].concat(defaults));
+    }
+    columns.forEach(function () { group.appendChild(h('col')); });
+    table.insertBefore(group, table.firstChild);
+    function apply() {
+      var total = weights.reduce(function (sum, value) { return sum + value; }, 0) || 1;
+      var fixed = scrollable ? columns.reduce(function (sum, column, i) {
+        return sum + (column.key === 'row_no' ? weights[i] : 0);
+      }, 0) : 0;
+      if (scrollable) {
+        // Preserve readable widths; extra viewport space belongs to data columns.
+        table.style.minWidth = total + 'px';
+        table.style.width = '100%';
+        table.style.tableLayout = 'fixed';
+      }
+      Array.from(group.children).forEach(function (col, i) {
+        if (!scrollable) col.style.width = (100 * weights[i] / total) + '%';
+        else if (columns[i].key === 'row_no') col.style.width = weights[i] + 'px';
+        else {
+          var share = weights[i] / (total - fixed);
+          col.style.width = 'calc(' + (100 * share) + '% - ' + (fixed * share) + 'px)';
+        }
+      });
+    }
+    function fit() {
+      if (scrollable) {
+        weights.splice.apply(weights, [0, weights.length].concat(readableWidths()));
+      } else {
+        columns.forEach(function (column, i) {
+          weights[i] = Math.min(40, Math.max(column.label.length, 4,
+            Math.max.apply(null, records.map(function (row) {
+              return String(row[column.key] == null ? '' : row[column.key]).length;
+            }))));
+        });
+      }
+      apply();
+    }
+    function reset() {
+      weights.splice.apply(weights, [0, weights.length].concat(defaults));
+      apply();
+    }
+    table.querySelector('thead').addEventListener('contextmenu', function (event) {
+      event.preventDefault();
+      var menu = h('div', { class: 'card', role: 'menu',
+        style: 'position:fixed;pointer-events:auto;z-index:100;left:' + Math.max(0, Math.min(event.clientX, window.innerWidth - 220))
+          + 'px;top:' + Math.max(0, Math.min(event.clientY, window.innerHeight - 80)) + 'px' },
+        h('button', { class: 'btn mini', type: 'button', role: 'menuitem',
+          onclick: function () { closeMenu(); fit(); } }, '列宽自适应'),
+        h('button', { class: 'btn mini', type: 'button', role: 'menuitem',
+          onclick: function () { closeMenu(); reset(); } }, '重置列宽'));
+      var closing = false;
+      function closeMenu() {
+        if (closing) return;
+        closing = true;
+        menu.remove();
+      }
+      menu.addEventListener('focusout', function (focusEvent) {
+        if (!menu.contains(focusEvent.relatedTarget)) closeMenu();
+      });
+      menu.addEventListener('keydown', function (keyEvent) {
+        if (keyEvent.key === 'Escape') { keyEvent.stopPropagation(); closeMenu(); }
+      });
+      (options.menuHost || table.parentElement).appendChild(menu);
+      menu.querySelector('button').focus();
+    });
+    footer.appendChild(h('button', { class: 'btn ghost mini', type: 'button', onclick: fit }, '自适应'));
+    footer.appendChild(h('button', { class: 'btn ghost mini', type: 'button', onclick: reset }, '重置'));
+    apply();
+  }
+
   function cycleSort(state, key) {
     if (state.order !== key) {
       state.order = key;
@@ -8871,12 +8965,13 @@ function renderLivestreamSummary(root) {
               || row.platform === state.trackers.platform;
           });
           if (!rows.length) {
-            grid.appendChild(empty('该平台暂无账号。账号配置在桌面端'
-              + '「Cookie 管理 → 账号配置」维护。'));
+            grid.appendChild(empty(state.trackers.platform
+              ? '当前平台没有匹配账号，可切回「全部平台」查看。'
+              : '尚未配置账号，暂时没有可展示的追踪记录。'));
             return;
           }
           rows.forEach(function (row) {
-            grid.appendChild(buildAccountCard(row, kind));
+            grid.appendChild(buildAccountCard(row, kind, liveHistory));
           });
         }
 
@@ -8930,40 +9025,10 @@ function renderLivestreamSummary(root) {
           class: 'btn primary', type: 'button'
         }, '获取全部');
         var jobHost = h('div');
-        var running = false;
+        var liveHost = h('div', { style: 'min-width:0' });
+        var liveHistory;
         collectBtn.addEventListener('click', function () {
-          if (running) return;
-          running = true;
-          collectBtn.disabled = true;
-          collectBtn.textContent = '采集中…';
-          post('/api/trackers/collect', {
-            kind: kind, platform: platformSel.value
-          }).then(function (result) {
-            watchJob(jobHost, result.job, function (job) {
-              running = false;
-              collectBtn.disabled = false;
-              collectBtn.textContent = '获取全部';
-              var outcome = job.result || {};
-              toast(outcome.summary || '采集完成',
-                outcome.failed ? 'warning' : 'success');
-              renderTrackerPage(root, kind);
-            }, {
-              cancelable: true,
-              onSettled: function (job) {
-                running = false;
-                collectBtn.disabled = false;
-                collectBtn.textContent = '获取全部';
-                if (job.status === 'error') {
-                  toast('采集失败：' + (job.error || '未知错误'), 'error');
-                }
-              }
-            });
-          }).catch(function (error) {
-            running = false;
-            collectBtn.disabled = false;
-            collectBtn.textContent = '获取全部';
-            toast('采集失败：' + error.message, 'error');
-          });
+          liveHistory.collectMetrics({ kind: kind, platform: platformSel.value });
         });
         root.appendChild(h('div', { class: 'toolbar' },
           refreshBtn, groupSel, exportBtn, collectBtn,
@@ -8973,14 +9038,33 @@ function renderLivestreamSummary(root) {
             '共 ' + fmtNumber(data.total) + ' 个账号；'
             + '「获取全部」按当前平台筛选采集；单账号可导出变化对比图，选分组可整组合成一张 PNG。')));
         root.appendChild(jobHost);
+        root.appendChild(liveHost);
         root.appendChild(grid);
+        liveHistory = window.createTrackerLiveHistory(liveHost, {
+          h: h, api: api, post: post, watchJob: watchJob,
+          cycleSort: cycleSort, columnTools: columnTools
+        }, {
+          kind: kind, accounts: data.accounts || [], jobHost: jobHost,
+          onBusyChange: function (busy) {
+            collectBtn.disabled = busy;
+            collectBtn.textContent = busy ? '采集中…' : '获取全部';
+            refreshBtn.disabled = busy;
+            platformSel.disabled = busy;
+          },
+          onMetricsDone: function (job) {
+            var outcome = job.result || {};
+            toast(outcome.summary || '采集已完成', outcome.failed ? 'warning' : 'success');
+            renderTrackerPage(root, kind);
+          }
+        });
+        if (liveHistory.allButton) collectBtn.after(liveHistory.allButton);
         draw();
       }).catch(function (error) {
         setError(root, error, function () { renderTrackerPage(root, kind); });
       });
   }
 
-  function buildAccountCard(row, kind) {
+  function buildAccountCard(row, kind, liveHistory) {
     var historyHost = h('div', { style: 'margin-top:8px' });
     var historyBtn = h('button', {
       class: 'btn mini', type: 'button'
@@ -9020,7 +9104,8 @@ function renderLivestreamSummary(root) {
           row.last_time ? '最近 ' + row.last_time
             : (row.records ? row.records + ' 条记录' : '暂无采集'))),
       metrics,
-      h('div', { class: 'col-tools' }, historyBtn, exportBtn),
+      h('div', { class: 'col-tools' }, historyBtn, exportBtn,
+        liveHistory ? liveHistory.makeButton(row) : null),
       historyHost);
   }
 
@@ -14041,100 +14126,6 @@ function renderMusicTag(root) {
   }
 
   function renderTcdoc(root) {
-    function columnTools(table, footer, columns, records, weights, options) {
-      options = options || {};
-      var scrollable = options.allowHorizontalScroll === true;
-      var group = h('colgroup');
-      function readableWidths() {
-        var measure = document.createElement('canvas').getContext('2d');
-        var cellFont = getComputedStyle(table).font;
-        var headerFont = getComputedStyle(table.querySelector('th') || table).font;
-        return columns.map(function (column) {
-          if (column.key === 'row_no') return 48;
-          measure.font = headerFont;
-          var width = measure.measureText(column.label).width + 28;
-          measure.font = cellFont;
-          records.forEach(function (row) {
-            var text = row[column.key] == null ? '' : String(row[column.key]);
-            width = Math.max(width, measure.measureText(text.slice(0, 300)).width + 24);
-          });
-          return Math.ceil(Math.min(520, Math.max(120, width)));
-        });
-      }
-      var defaults = scrollable ? readableWidths() : columns.map(function (column) {
-        return column.key === 'row_no' ? 0.5 : 1;
-      });
-      if (weights.length !== columns.length) {
-        weights.splice.apply(weights, [0, weights.length].concat(defaults));
-      }
-      columns.forEach(function () { group.appendChild(h('col')); });
-      table.insertBefore(group, table.firstChild);
-      function apply() {
-        var total = weights.reduce(function (sum, value) { return sum + value; }, 0) || 1;
-        var fixed = scrollable ? columns.reduce(function (sum, column, i) {
-          return sum + (column.key === 'row_no' ? weights[i] : 0);
-        }, 0) : 0;
-        if (scrollable) {
-          // Preserve readable widths; extra viewport space belongs to data columns.
-          table.style.minWidth = total + 'px';
-          table.style.width = '100%';
-          table.style.tableLayout = 'fixed';
-        }
-        Array.from(group.children).forEach(function (col, i) {
-          if (!scrollable) col.style.width = (100 * weights[i] / total) + '%';
-          else if (columns[i].key === 'row_no') col.style.width = weights[i] + 'px';
-          else {
-            var share = weights[i] / (total - fixed);
-            col.style.width = 'calc(' + (100 * share) + '% - ' + (fixed * share) + 'px)';
-          }
-        });
-      }
-      function fit() {
-        if (scrollable) {
-          weights.splice.apply(weights, [0, weights.length].concat(readableWidths()));
-        } else {
-          columns.forEach(function (column, i) {
-            weights[i] = Math.min(40, Math.max(column.label.length, 4,
-              Math.max.apply(null, records.map(function (row) {
-                return String(row[column.key] == null ? '' : row[column.key]).length;
-              }))));
-          });
-        }
-        apply();
-      }
-      function reset() {
-        weights.splice.apply(weights, [0, weights.length].concat(defaults));
-        apply();
-      }
-      table.querySelector('thead').addEventListener('contextmenu', function (event) {
-        event.preventDefault();
-        var menu = h('div', { class: 'card', role: 'menu',
-          style: 'position:fixed;pointer-events:auto;z-index:100;left:' + Math.max(0, Math.min(event.clientX, window.innerWidth - 220))
-            + 'px;top:' + Math.max(0, Math.min(event.clientY, window.innerHeight - 80)) + 'px' },
-          h('button', { class: 'btn mini', type: 'button', role: 'menuitem',
-            onclick: function () { closeMenu(); fit(); } }, '列宽自适应'),
-          h('button', { class: 'btn mini', type: 'button', role: 'menuitem',
-            onclick: function () { closeMenu(); reset(); } }, '重置列宽'));
-        var closing = false;
-        function closeMenu() {
-          if (closing) return;
-          closing = true;
-          menu.remove();
-        }
-        menu.addEventListener('focusout', function (focusEvent) {
-          if (!menu.contains(focusEvent.relatedTarget)) closeMenu();
-        });
-        menu.addEventListener('keydown', function (keyEvent) {
-          if (keyEvent.key === 'Escape') { keyEvent.stopPropagation(); closeMenu(); }
-        });
-        (options.menuHost || table.parentElement).appendChild(menu);
-        menu.querySelector('button').focus();
-      });
-      footer.appendChild(h('button', { class: 'btn ghost mini', type: 'button', onclick: fit }, '自适应'));
-      footer.appendChild(h('button', { class: 'btn ghost mini', type: 'button', onclick: reset }, '重置'));
-      apply();
-    }
-
     setLoading(root, '正在读取腾讯文档概览…');
     api('/api/tcdoc/overview?doc_key=' + encodeURIComponent(state.tcdoc.docKey))
       .then(function (data) {
