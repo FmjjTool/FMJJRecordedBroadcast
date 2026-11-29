@@ -17,8 +17,10 @@ from .base import (
     AddSongsResult,
     AuthRequiredError,
     BasePlaylistWriter,
+    DEFAULT_UA,
     ParseChangedError,
     PlatformRejectedError,
+    PlaylistWriteError,
     RateLimitedError,
     response_json,
 )
@@ -108,7 +110,20 @@ class NeteasePlaylistWriter(BasePlaylistWriter):
             "Content-Type": "application/x-www-form-urlencoded",
         }
         with self._client(cookie, transport) as client:
-            resp = client.post(f"{BASE}/api/playlist/manipulate/tracks", data=data, headers=headers)
+            resp = client.post(f"{BASE}/api/playlist/manipulate/tracks", data=data,
+                               headers=headers, follow_redirects=False)
+        if resp.status_code in (401, 403):
+            raise AuthRequiredError("登录已失效", platform=self.platform, phase="add")
+        if resp.status_code == 429:
+            raise RateLimitedError(
+                "网易云请求过于频繁，请稍后再试", platform=self.platform,
+                phase="add", retryable=True,
+            )
+        if resp.status_code != 200:
+            raise ParseChangedError(
+                "添加歌曲请求未返回成功状态，写入结果尚未确认，请重新核对歌单",
+                platform=self.platform, phase="add",
+            )
         body = response_json(resp, platform=self.platform, phase="add")
         code = _code(body)
         if code == 200:
@@ -161,6 +176,109 @@ class NeteasePlaylistWriter(BasePlaylistWriter):
         playlist = self._detail(playlist_id, cookie, transport)
         return {str(item.get("id")) for item in (playlist.get("trackIds") or [])
                 if isinstance(item, dict) and item.get("id")}
+
+    def playlist_snapshot(self, playlist_id: str, cookie: dict[str, str], *,
+                          transport: Optional[httpx.BaseTransport] = None) -> dict:
+        """只读核对歌单身份、归属与完整曲目，失败时绝不返回空快照。
+
+        与兼容接口 playlist_song_ids 分开：只接受完整且无重复的 trackIds，
+        最多 10000 首 / 2 MiB；不跟随重定向、不重试、不保存响应登录态。
+        账号身份及是否允许写入仍由 L3 用例核对。
+        """
+        try:
+            ident = _snapshot_id(playlist_id)
+        except ValueError:
+            raise ParseChangedError(
+                "歌单 ID 无效，请重新核对执行日志", platform=self.platform, phase="read",
+            ) from None
+        if not cookie:
+            raise AuthRequiredError("需要登录", platform=self.platform, phase="read")
+        try:
+            with httpx.Client(
+                timeout=20.0, follow_redirects=False, cookies=cookie,
+                transport=transport, headers={"User-Agent": DEFAULT_UA},
+            ) as client:
+                with client.stream(
+                    "GET", f"{BASE}/api/v6/playlist/detail",
+                    params={"id": ident, "n": 10000},
+                    headers={"Referer": f"{BASE}/"},
+                ) as resp:
+                    if resp.status_code == 401:
+                        raise AuthRequiredError(
+                            "登录已失效", platform=self.platform, phase="read",
+                        )
+                    if resp.status_code == 429:
+                        raise RateLimitedError(
+                            "网易云请求过于频繁，请稍后再试", platform=self.platform,
+                            phase="read", retryable=True,
+                        )
+                    if resp.status_code != 200:
+                        raise PlatformRejectedError(
+                            "平台未返回可验证的歌单快照，请稍后重试",
+                            platform=self.platform, phase="read",
+                        )
+                    content_type = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+                    if content_type != "application/json" and not content_type.endswith("+json"):
+                        raise ValueError("invalid content type")
+                    raw = bytearray()
+                    for chunk in resp.iter_bytes(chunk_size=65536):
+                        if len(raw) + len(chunk) > 2 * 1024 * 1024:
+                            raise ValueError("snapshot too large")
+                        raw.extend(chunk)
+            body = json.loads(
+                raw, object_pairs_hook=_snapshot_object,
+                parse_constant=_snapshot_invalid_constant,
+            )
+            if not isinstance(body, dict) or type(body.get("code")) is not int:
+                raise ValueError("invalid response code")
+            if body["code"] in (301, 302, 401):
+                raise AuthRequiredError("登录已失效", platform=self.platform, phase="read")
+            if body["code"] == 429:
+                raise RateLimitedError(
+                    "网易云请求过于频繁，请稍后再试", platform=self.platform,
+                    phase="read", retryable=True,
+                )
+            if body["code"] != 200:
+                raise PlatformRejectedError(
+                    "平台拒绝读取歌单，请核对歌单后重试", platform=self.platform, phase="read",
+                )
+            playlist = body.get("playlist")
+            if not isinstance(playlist, dict) or _snapshot_id(playlist.get("id")) != ident:
+                raise ValueError("playlist identity mismatch")
+            creator = playlist.get("creator")
+            if not isinstance(creator, dict):
+                raise ValueError("missing owner")
+            owner = _snapshot_id(creator.get("userId"))
+            name = playlist.get("name")
+            if (not isinstance(name, str) or not name.strip() or len(name) > 1000
+                    or any(ord(character) < 32 for character in name)):
+                raise ValueError("invalid playlist name")
+            count = playlist.get("trackCount")
+            tracks = playlist.get("trackIds")
+            if (type(count) is not int or not 0 <= count <= 10000
+                    or not isinstance(tracks, list) or len(tracks) != count
+                    or any(obj.get(key) is True for obj in (body, playlist)
+                           for key in ("more", "hasMore"))):
+                raise ValueError("incomplete track list")
+            ids = []
+            for item in tracks:
+                if not isinstance(item, dict):
+                    raise ValueError("invalid track item")
+                ids.append(_snapshot_id(item.get("id")))
+            if len(set(ids)) != len(ids):
+                raise ValueError("duplicate track ids")
+        except httpx.HTTPError:
+            raise PlaylistWriteError(
+                "歌单快照读取失败：网络异常，请稍后重试", platform=self.platform,
+                phase="read", retryable=True,
+            ) from None
+        except (ValueError, TypeError, RecursionError):
+            raise ParseChangedError(
+                "歌单快照结构无效或曲目不完整，请重新核对后重试",
+                platform=self.platform, phase="read",
+            ) from None
+        return {"playlist_id": ident, "name": name, "owner_account_id": owner,
+                "song_ids": ids, "complete": True}
 
     def playlist_exists(self, playlist_id: str, cookie: dict[str, str], *,
                         name: str = "",
@@ -218,6 +336,28 @@ def _code(body: dict) -> int:
         return int(body.get("code", -1))
     except (TypeError, ValueError):
         return -1
+
+
+def _snapshot_id(value) -> str:
+    if type(value) is int:
+        value = str(value)
+    if (not isinstance(value, str) or not value.isascii() or not value.isdigit()
+            or not 0 < len(value) <= 20 or int(value) <= 0):
+        raise ValueError("invalid numeric identity")
+    return str(int(value))
+
+
+def _snapshot_object(pairs) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _snapshot_invalid_constant(_value):
+    raise ValueError("non-finite JSON number")
 
 
 def _error_message(body: dict, fallback: str) -> str:

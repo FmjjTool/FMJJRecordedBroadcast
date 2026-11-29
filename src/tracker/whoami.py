@@ -206,14 +206,81 @@ def _weibo(cookie: str) -> dict:
 
 
 def _netease(cookie: str) -> dict:
-    import requests
+    return netease_identity(cookie)
 
-    d = requests.post("https://music.163.com/api/nuser/account/get",
-                      headers=_headers(cookie), data={}, timeout=10).json()
-    prof = d.get("profile") or {}
-    if d.get("code") == 200 and prof.get("nickname"):
-        return {"ok": True, "username": prof["nickname"]}
-    return {"ok": False, "username": ""}
+
+def netease_identity(cookie: str, *, transport=None) -> dict:
+    """Verify the supplied in-memory session and return its stable account ID.
+
+    Does not load stored state, follow redirects, retry, cache, or save response
+    tickets. Business callers must first obtain the effective session from auth;
+    unlike probe(), this function cannot bypass the manager's enabled state.
+    """
+    import json
+
+    import httpx
+
+    def result(ok=None, reason="parse_changed", account_id="", username=""):
+        return {"ok": ok, "username": username, "account_id": account_id,
+                "reason": reason}
+
+    def ident(value):
+        if type(value) not in (int, str):
+            return ""
+        text = str(value)
+        return (text if text.isascii() and text.isdecimal() and len(text) <= 20
+                and text[0] != "0" else "")
+
+    if not isinstance(cookie, str) or not cookie.strip():
+        return result(False, "auth_required")
+    try:
+        with httpx.Client(timeout=10, follow_redirects=False, transport=transport) as client:
+            with client.stream(
+                "POST", "https://music.163.com/api/nuser/account/get",
+                headers={"Cookie": cookie, "Referer": "https://music.163.com/"},
+                data={},
+            ) as response:
+                if response.status_code in (301, 401, 403):
+                    return result(False, "auth_required")
+                if response.status_code == 429:
+                    return result(reason="rate_limited")
+                if response.status_code != 200:
+                    return result(reason="network_error")
+                media = response.headers.get("content-type", "").split(";", 1)[0].strip()
+                if media != "application/json" and not media.endswith("+json"):
+                    return result()
+                raw = bytearray()
+                for chunk in response.iter_bytes(chunk_size=65536):
+                    if len(raw) + len(chunk) > 256 * 1024:
+                        return result()
+                    raw.extend(chunk)
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return result()
+        code = data.get("code")
+        if type(code) is not int:
+            return result()
+        if code in (301, 302, 401):
+            return result(False, "auth_required")
+        if code == 429:
+            return result(reason="rate_limited")
+        profile = data.get("profile")
+        if code != 200 or not isinstance(profile, dict):
+            return result()
+        account_id = ident(profile.get("userId"))
+        account = data.get("account")
+        if (not account_id or (account is not None and
+                (not isinstance(account, dict) or ident(account.get("id")) != account_id))):
+            return result()
+        username = profile.get("nickname", "")
+        if not isinstance(username, str) or len(username) > 160:
+            username = ""
+        username = "".join(character for character in username if ord(character) >= 32)
+        return result(True, "", account_id, username)
+    except httpx.HTTPError:
+        return result(reason="network_error")
+    except (ValueError, TypeError, RecursionError):
+        return result()
 
 
 def _find_nick(obj, depth=0):

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import re
 import sqlite3
@@ -532,6 +533,17 @@ def write_report(path: str | Path, data: dict) -> None:
         json.dump(data, stream, ensure_ascii=False, indent=2)
 
 
+def plan_fingerprint(platform: str, playlist_name: str, selected: list[dict]) -> str:
+    """Canonical original selection fingerprint shared by journal and recovery.
+
+    selected contains ordered {song_id, title} pairs from the actual execution
+    selection, including explicitly selected uncertain matches.
+    """
+    data = {"platform": platform, "playlist_name": playlist_name, "selected": selected}
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
 def find_existing_playlist(platform: str, playlist_name: str) -> str:
     """在历史执行报告里找同平台、同名歌单，返回最近一次的 playlist_id。
 
@@ -626,9 +638,29 @@ def apply_plan(plan: PlatformPlan, cookie: dict[str, str], *,
                interval: float = 0.8,
                on_progress: Optional[Callable[[int, int, str], None]] = None,
                journal_path: str | Path | None = None,
+               journal_metadata: dict | None = None,
                resume: dict | None = None,
                cancel=None) -> ApplyResult:
     selected = plan.selected(include_uncertain)
+    binding = None
+    if journal_metadata is not None:
+        # Opt-in v1 metadata is owned here; callers cannot override result fields
+        # or supply a fingerprint for a different effective selection.
+        if not journal_path:
+            raise ValueError("恢复日志绑定需要有效日志路径")
+        if (plan.platform != "netease" or not isinstance(journal_metadata, dict)
+                or set(journal_metadata) != {"account_id", "preview_report"}):
+            raise ValueError("恢复日志绑定参数无效")
+        account_id = journal_metadata["account_id"]
+        report = journal_metadata["preview_report"]
+        if (not isinstance(account_id, str) or not re.fullmatch(r"[1-9][0-9]{0,19}", account_id)
+                or not isinstance(report, str) or not re.fullmatch(r"preview_[A-Za-z0-9_\-]{1,140}\.json", report)):
+            raise ValueError("恢复日志账号或预览报告标识无效")
+        binding = {"resume_schema": 1, "account_id": account_id, "preview_report": report,
+                   "plan_sha256": plan_fingerprint(plan.platform, plan.playlist_name, [
+                       {"song_id": item.target.song_id,
+                        "title": item.target.song_name or item.target.title}
+                       for item in selected if item.target])}
     result = ApplyResult(platform=plan.platform, playlist_name=plan.playlist_name)
     if not selected:
         return result
@@ -665,6 +697,10 @@ def apply_plan(plan: PlatformPlan, cookie: dict[str, str], *,
             playlist_id = plan.writer.create_playlist(
                 plan.playlist_name, cookie, transport=transport)
     result.playlist_id = playlist_id
+    if binding:
+        # Persist target and original binding before the first remote add. Even
+        # a timeout in that first batch can then be reconciled from live state.
+        _write_journal(journal_path, result, metadata=binding)
 
     # 复用的歌单里可能已经有这些歌：已存在的不再重复添加，否则数量会翻倍
     try:
@@ -699,7 +735,7 @@ def apply_plan(plan: PlatformPlan, cookie: dict[str, str], *,
                     "song": item.target.song_name if item.target else item.source.title,
                     "reason": result.stopped,
                 })
-            _write_journal(journal_path, result)
+            _write_journal(journal_path, result, metadata=binding)
             break
         batch = add_sequence[start:start + batch_size]
         batch_songs = [item.target for item in batch if item.target]
@@ -718,14 +754,14 @@ def apply_plan(plan: PlatformPlan, cookie: dict[str, str], *,
                     "song": item.target.song_name if item.target else item.source.title,
                     "reason": result.stopped,
                 })
-            _write_journal(journal_path, result)
+            _write_journal(journal_path, result, metadata=binding)
             break
         except PlaylistWriteError as exc:
             result.failed.append({"song": f"第 {start + 1}-{start + len(batch)} 首", "reason": str(exc)})
         done += len(batch)
         if on_progress:
             on_progress(done, total, f"已添加 {len(result.added)} 首")
-        _write_journal(journal_path, result)
+        _write_journal(journal_path, result, metadata=binding)
         if interval and done < total:
             time.sleep(interval)
 
@@ -867,17 +903,25 @@ def _match_one(platform: str, source: SourceSong, scraper, *,
     return item
 
 
-def _write_journal(path, result: ApplyResult) -> None:
+def _write_journal(path, result: ApplyResult, *, metadata: dict | None = None) -> None:
+    """Sole journal writer: legacy schema plus optional v1 original-plan binding.
+
+    Reports under music_info/歌曲合集 are derived execution records, not account
+    storage. No existing journal is migrated. Opt-in binding failures stop the
+    caller; legacy callers retain their established best-effort write behavior.
+    """
     if not path:
         return
     try:
         from toolbox.durable_io import atomic_write_json
         atomic_write_json(path, {
             **result.to_dict(),
+            **(metadata or {}),
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         })
     except Exception:
-        pass
+        if metadata:
+            raise OSError("执行日志保存失败，已停止后续添加；请核对歌单与执行报告") from None
 
 
 def _song_brief(song: Optional[SongInfo]) -> dict:

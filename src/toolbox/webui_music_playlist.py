@@ -359,6 +359,35 @@ def apply(payload: dict, on_log=None, is_cancelled=None) -> dict:
         if slot_note:
             log(f"{plan.platform_name} 建单账号：{slot_note}")
         journal = report_dir / f"journal_{plan.platform}.json"
+        binding = None
+        execution = {}
+        if plan.platform == "netease":
+            # Capture the effective selection after manual checkboxes and the
+            # include-uncertain option, preserving the earlier matching preview.
+            effective = plan.to_dict()
+            for row, item in zip(effective["items"], plan.items):
+                row["selected"] = item.is_selected(include_uncertain)
+            execution_report = _write_report({
+                "mode": "preview", "resume_schema": 1,
+                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "source": cached.get("source") or "", "plans": [effective],
+            }, unique=True)
+            if not execution_report:
+                results.append({"platform": plan.platform, "platform_name": plan.platform_name,
+                                "playlist_name": plan.playlist_name,
+                                "stopped": "实际执行计划报告保存失败，未开始创建或添加；请检查导出目录后重试"})
+                log("网易云实际执行计划报告保存失败，已跳过本平台")
+                continue
+            execution["execution_preview_report"] = Path(execution_report).name
+            from tracker.whoami import netease_identity
+
+            identity = netease_identity("; ".join(f"{key}={value}" for key, value in cookie.items()))
+            if identity.get("ok") is True and identity.get("account_id"):
+                binding = {"account_id": identity["account_id"],
+                           "preview_report": execution["execution_preview_report"]}
+            else:
+                log("网易云原账号标识未能验证，本次执行日志将无法自动恢复")
+            execution["resume_bound"] = binding is not None
         try:
             result = service.apply_plan(
                 plan, cookie,
@@ -366,18 +395,21 @@ def apply(payload: dict, on_log=None, is_cancelled=None) -> dict:
                 journal_path=journal,
                 on_progress=lambda done, total, message, p=plan.platform_name:
                     log(f"{p} {done}/{total}：{message}"),
-                cancel=_CancelFlag(cancel))
+                cancel=_CancelFlag(cancel),
+                **({"journal_metadata": binding} if binding is not None else {}))
         except Exception as exc:  # noqa: BLE001
             results.append({
                 "platform": plan.platform,
                 "platform_name": plan.platform_name,
                 "playlist_name": plan.playlist_name,
                 "stopped": str(exc),
+                **execution,
             })
             log(f"{plan.platform_name} 失败：{exc}")
             continue
         data = result.to_dict()
         data["platform_name"] = plan.platform_name
+        data.update(execution)
         results.append(data)
         log(f"{plan.platform_name}：已添加 {len(data.get('added') or [])} 首，"
             f"失败 {len(data.get('failed') or [])} 首，"
@@ -426,10 +458,11 @@ class _CancelFlag:
         return bool(self._check())
 
 
-def _write_report(data: dict) -> str:
+def _write_report(data: dict, *, unique: bool = False) -> str:
     try:
+        suffix = "_" + uuid.uuid4().hex if unique else ""
         target = service.report_dir() / (
-            f"{data['mode']}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json")
+            f"{data['mode']}_{datetime.now().strftime('%Y%m%d_%H%M%S')}{suffix}.json")
         service.write_report(target, data)
         return str(target)
     except OSError:

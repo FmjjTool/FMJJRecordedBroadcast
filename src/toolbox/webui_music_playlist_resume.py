@@ -1,18 +1,19 @@
-"""Read-only playlist-journal validation with a fail-closed resume boundary.
+"""Bound journal recovery for an existing, owned NetEase playlist (L3).
 
-The existing platform adapters do not expose an authenticated stable account ID
-and verified target ownership together. Consequently this use case can inspect
-and bind reports, but it cannot authorize a remote write on any current platform.
-It never calls the legacy Web apply flow, refreshes authentication, or writes back
-to Tencent Docs. A preview handle is short-lived and may be consumed only once.
+Original reports remain read-only. A short-lived, one-use preview binds both
+reports, the original plan, the effective account and a complete live snapshot.
+Only missing tracks may be appended; creation, sorting, authentication writes
+and Tencent Docs writeback are deliberately outside this use case.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import stat
+import secrets
 import threading
 import time
 import uuid
@@ -23,9 +24,11 @@ _MAX_ITEMS = 1200
 _TTL = 10 * 60
 _MAX_PREVIEWS = 64
 _LOCK = threading.Lock()
+_WRITE_LOCK = threading.Lock()
+_SESSION_SECRET = secrets.token_bytes(32)
 _PREVIEWS: dict[str, dict] = {}
 _BLOCKERS = {
-    "netease": "现有账号校验只返回昵称，无法证明稳定账号标识与目标歌单归属",
+    "netease": "",
     "qq": "现有接口缺少稳定账号与归属证明，且加歌遇未知响应会自动重试",
     "kugou": "现有适配器可能刷新认证并保存会话缓存，恢复写入已阻断",
     "kuwo": "现有接口无法证明当前已认证账号与目标歌单归属",
@@ -34,15 +37,17 @@ _BLOCKERS = {
 
 
 def capabilities() -> list[dict]:
-    return [{"platform": platform, "supported": False, "can_apply": False,
-             "reason": reason} for platform, reason in _BLOCKERS.items()]
+    return [{"platform": platform, "supported": platform == "netease",
+             "can_apply": platform == "netease",
+             "reason": reason or "须有原计划指纹及原账号标识，并通过实时归属与完整曲目核对"}
+            for platform, reason in _BLOCKERS.items()]
 
 
 def options() -> dict:
     """List bounded report basenames without reading report bodies or creating folders."""
     result = {"preview_reports": [], "journal_reports": [],
               "platforms": capabilities(), "truncated": False,
-              "note": "可核对日志；现有平台接口无法证明账号及歌单归属，恢复执行受阻。"}
+              "note": "网易云支持经原计划、账号、归属及完整曲目核验后恢复；旧日志缺少绑定信息时仅可查看。"}
     try:
         root = _report_root()
     except ValueError:
@@ -190,24 +195,107 @@ def _validate(preview: dict, journal: dict) -> dict:
             or any(not isinstance(value, str) or not value for value in added)
             or len(added) != len(set(added)) or not set(added).issubset(selected_ids)):
         raise ValueError("日志已添加曲目与预览计划不一致")
-    plan_hash = hashlib.sha256(json.dumps(
-        {"platform": platform, "playlist_name": name, "selected": selected},
-        ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    from music.playlist_service import plan_fingerprint
+    plan_hash = plan_fingerprint(platform, name, selected)
     saved_hash = journal.get("plan_sha256")
     if saved_hash is not None and saved_hash != plan_hash:
         raise ValueError("日志原计划指纹与所选预览不一致")
-    reasons = [_BLOCKERS[platform]]
+    reasons = [_BLOCKERS[platform]] if _BLOCKERS[platform] else []
     if saved_hash is None:
         reasons.append("历史日志未保存原计划指纹，无法证明原始执行计划绑定")
+    if platform == "netease":
+        if not _numeric_id(playlist_id) or any(not _numeric_id(value) for value in selected_ids):
+            raise ValueError("网易云歌单或歌曲 ID 格式无效")
+        if not _numeric_id(journal.get("account_id")):
+            reasons.append("日志未保存有效原账号标识，无法证明原执行账号绑定")
     return {"platform": platform, "playlist_name": name, "playlist_id": playlist_id,
             "rows": [{**row, "status": "already_added" if row["song_id"] in added
                       else "remaining"} for row in selected],
             "selected_count": len(selected), "already_added": len(added),
             "remaining": len(selected) - len(added), "plan_sha256": plan_hash,
             "plan_binding_verified": saved_hash is not None,
-            "supported": False, "can_apply": False,
+            "supported": platform == "netease", "can_apply": False,
             "account_verified": False, "ownership_verified": False,
             "block_reasons": reasons, "block_reason": "；".join(reasons)}
+
+
+def _numeric_id(value) -> bool:
+    return (isinstance(value, str) and 0 < len(value) <= 20 and value.isascii()
+            and value.isdecimal() and value[0] != "0")
+
+
+def _get_session() -> tuple[dict, dict]:
+    from auth import get_netease_playlist_cookie
+    from music.playlist.base import parse_cookie_string
+    from tracker.whoami import netease_identity
+
+    raw = get_netease_playlist_cookie()
+    jar = parse_cookie_string(raw)
+    if not jar:
+        raise ValueError("需要登录，恢复已停止；请检查登录状态后重新核对")
+    identity = netease_identity(raw)
+    if identity.get("ok") is not True or not _numeric_id(identity.get("account_id")):
+        raise ValueError("无法验证当前账号，恢复已停止；请检查登录状态后重新核对")
+    return jar, identity
+
+
+def _session_key(jar: dict) -> str:
+    # An ephemeral keyed digest only; never expose or persist session material.
+    raw = json.dumps(jar, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hmac.new(_SESSION_SECRET, raw, hashlib.sha256).hexdigest()
+
+
+def _writer():
+    from music.playlist.netease import NeteasePlaylistWriter
+    return NeteasePlaylistWriter()
+
+
+def _snapshot(writer, details: dict, jar: dict, account_id: str) -> dict:
+    snapshot = writer.playlist_snapshot(details["playlist_id"], jar)
+    ids = snapshot.get("song_ids")
+    if (snapshot.get("complete") is not True or not isinstance(ids, list)
+            or any(not _numeric_id(value) for value in ids) or len(ids) != len(set(ids))):
+        raise ValueError("无法核对完整歌单，恢复已停止；请重新核对")
+    if (snapshot.get("playlist_id") != details["playlist_id"]
+            or snapshot.get("name") != details["playlist_name"]):
+        raise ValueError("目标歌单 ID 或名称已变化，恢复已停止；请重新核对")
+    if snapshot.get("owner_account_id") != account_id:
+        raise ValueError("目标歌单不属于原执行账号，恢复已停止；请核对账号及歌单")
+    logged = {row["song_id"] for row in details["rows"] if row["status"] == "already_added"}
+    if not logged.issubset(ids):
+        raise ValueError("日志已添加曲目在歌单中缺失，可能已被移除；请人工核对后重新制定计划")
+    return snapshot
+
+
+def _safe_error(exc) -> str:
+    from music.playlist.base import AuthRequiredError, RateLimitedError
+    if isinstance(exc, AuthRequiredError):
+        return "需要登录，恢复已停止；请检查登录状态后重新核对"
+    if isinstance(exc, RateLimitedError):
+        return "请求过于频繁，恢复已停止；请稍后重新核对"
+    # Platform exceptions can contain raw response snippets. Never relay them.
+    return "平台响应、网络或歌单状态无法确认，恢复已停止；请重新核对，不会自动重试"
+
+
+def _same_account(identity: dict, expected: str) -> None:
+    if identity.get("ok") is not True or identity.get("account_id") != expected:
+        raise ValueError("当前账号与原执行账号不一致，恢复已停止；请核对账号后重新预览")
+
+
+def _bound_reports(cached: dict) -> tuple[dict, dict]:
+    if time.monotonic() - cached["created"] > _TTL:
+        raise ValueError("恢复预览已过期，请重新核对")
+    root = _report_root()
+    if str(root) != cached["root"]:
+        raise ValueError("报告目录已变化，请重新生成恢复预览")
+    preview, preview_hash = _read_report(root, cached["preview_report"], "preview")
+    journal, journal_hash = _read_report(root, cached["journal_report"], "journal")
+    if preview_hash != cached["preview_sha256"] or journal_hash != cached["journal_sha256"]:
+        raise ValueError("预览或日志已变化，原恢复预览已失效")
+    details = _validate(preview, journal)
+    if details["plan_sha256"] != cached["plan_sha256"]:
+        raise ValueError("恢复计划已变化，原恢复预览已失效")
+    return details, journal
 
 
 def _prune() -> None:
@@ -218,7 +306,7 @@ def _prune() -> None:
 
 
 def preview_resume(payload: dict, on_log=None, is_cancelled=None) -> dict:
-    """Bind two report snapshots and explain why remote execution stays blocked."""
+    """Bind reports and, only for a provable plan, inspect live account/ownership."""
     if not isinstance(payload, dict) or set(payload) != {"preview_report", "journal_report"}:
         raise ValueError("请选择预览报告和执行日志")
     cancelled = is_cancelled or (lambda: False)
@@ -228,6 +316,25 @@ def preview_resume(payload: dict, on_log=None, is_cancelled=None) -> dict:
     preview, preview_hash = _read_report(root, payload["preview_report"], "preview")
     journal, journal_hash = _read_report(root, payload["journal_report"], "journal")
     details = _validate(preview, journal)
+    binding = {}
+    if details["supported"] and not details["block_reasons"]:
+        try:
+            jar, identity = _get_session()
+            _same_account(identity, journal["account_id"])
+            snapshot = _snapshot(_writer(), details, jar, identity["account_id"])
+            details.update(account_verified=True, ownership_verified=True, can_apply=True)
+            present = set(snapshot["song_ids"])
+            for row in details["rows"]:
+                row["live_status"] = "present" if row["song_id"] in present else "missing"
+            details["live_present"] = sum(row["song_id"] in present for row in details["rows"])
+            details["remaining"] = details["selected_count"] - details["live_present"]
+            binding = {"account_id": identity["account_id"],
+                       "session_key": _session_key(jar), "present": sorted(present)}
+        except ValueError as exc:
+            details["block_reasons"].append(str(exc))
+        except Exception as exc:
+            details["block_reasons"].append(_safe_error(exc))
+        details["block_reason"] = "；".join(details["block_reasons"])
     if cancelled():
         raise InterruptedError("已取消日志恢复预览")
     resume_id = uuid.uuid4().hex
@@ -238,18 +345,21 @@ def preview_resume(payload: dict, on_log=None, is_cancelled=None) -> dict:
         _PREVIEWS[resume_id] = {"root": str(root), "created": time.monotonic(),
                                 **payload, "preview_sha256": preview_hash,
                                 "journal_sha256": journal_hash,
-                                "plan_sha256": details["plan_sha256"]}
+                                "plan_sha256": details["plan_sha256"],
+                                "block_reason": details["block_reason"], **binding}
     if on_log:
-        on_log("已核对预览与日志；当前平台缺少安全恢复接口，未访问账号或写入平台")
-    return {"ok": True, "status": "unsupported", "resume_id": resume_id, **details,
+        on_log("已核对报告及恢复门禁；本次预览未写入平台")
+    return {"ok": True, "status": "ready" if details["can_apply"] else "unsupported",
+            "resume_id": resume_id, **details,
             "preview_report": payload["preview_report"],
             "journal_report": payload["journal_report"],
             "preview_sha256": preview_hash, "journal_sha256": journal_hash,
-            "summary": f"日志已添加 {details['already_added']} 首，待核对 {details['remaining']} 首；恢复执行受阻"}
+            "summary": (f"日志已记录 {details['already_added']} 首，待添加 {details['remaining']} 首；"
+                        + ("实时核对已通过" if details["can_apply"] else "恢复执行受阻"))}
 
 
 def apply_resume(payload: dict, on_log=None, is_cancelled=None) -> dict:
-    """Consume the preview, recheck report hashes, and refuse unprovable writes."""
+    """Consume a preview, append missing tracks once, and verify each batch."""
     if not isinstance(payload, dict) or set(payload) != {"resume_id", "confirmed"}:
         raise ValueError("恢复参数无效，请重新生成恢复预览")
     if payload.get("confirmed") is not True:
@@ -262,20 +372,110 @@ def apply_resume(payload: dict, on_log=None, is_cancelled=None) -> dict:
         cached = _PREVIEWS.pop(resume_id, None)
     if cached is None:
         raise ValueError("恢复预览已过期或已使用，请重新生成预览")
-    if is_cancelled and is_cancelled():
-        raise InterruptedError("已取消日志恢复；未写入平台")
-    root = _report_root()
-    if str(root) != cached["root"]:
-        raise ValueError("报告目录已变化，请重新生成恢复预览")
-    preview, preview_hash = _read_report(root, cached["preview_report"], "preview")
-    journal, journal_hash = _read_report(root, cached["journal_report"], "journal")
-    if preview_hash != cached["preview_sha256"] or journal_hash != cached["journal_sha256"]:
-        raise ValueError("预览或日志已变化，原恢复预览已失效")
-    details = _validate(preview, journal)
-    if details["plan_sha256"] != cached["plan_sha256"]:
-        raise ValueError("恢复计划已变化，原恢复预览已失效")
-    if on_log:
-        on_log("安全门禁已拒绝恢复执行；未读取认证、未刷新会话、未写入平台或腾讯文档")
-    return {"ok": False, "status": "unsupported", "applied": False,
-            "receipts": [], **details,
-            "summary": "恢复执行受阻：" + details["block_reason"]}
+    details, _journal = _bound_reports(cached)
+    if details["block_reasons"] or not cached.get("account_id"):
+        reason = details["block_reason"] or cached.get("block_reason") or "原预览未通过恢复门禁，请重新核对"
+        return {**details, "ok": False, "status": "unsupported", "applied": False,
+                "receipts": [], "added": [], "summary": "恢复执行受阻：" + reason}
+    if not _WRITE_LOCK.acquire(blocking=False):
+        raise ValueError("已有歌单恢复任务进行中，请等待结束后重新核对")
+    try:
+        return _execute(cached, details, on_log or (lambda _message: None),
+                        is_cancelled or (lambda: False))
+    finally:
+        _WRITE_LOCK.release()
+
+
+def _execute(cached: dict, details: dict, log, cancelled) -> dict:
+    from music.models import SongInfo
+
+    writer = _writer()
+    present = set(cached["present"])
+    selected = {row["song_id"] for row in details["rows"]}
+    already_present = [row["song_id"] for row in details["rows"] if row["song_id"] in present]
+    pending = [row for row in details["rows"] if row["song_id"] not in present]
+    added, receipts = [], []
+    status, stopped = "done", ""
+
+    def gate():
+        _bound_reports(cached)
+        jar, identity = _get_session()
+        _same_account(identity, cached["account_id"])
+        if not hmac.compare_digest(_session_key(jar), cached["session_key"]):
+            raise ValueError("登录状态已变化，恢复已停止；请重新核对")
+        snapshot = _snapshot(writer, details, jar, cached["account_id"])
+        if set(snapshot["song_ids"]) != present:
+            raise ValueError("歌单曲目已变化，恢复已停止；请重新核对")
+        return jar
+
+    # Even an already-complete plan must be revalidated before success.
+    try:
+        if cancelled():
+            status = "cancelled"
+        else:
+            gate()
+        for start in range(0, len(pending), 100):
+            if status != "done":
+                break
+            if cancelled():
+                status = "cancelled"
+                break
+            jar = gate()
+            batch = pending[start:start + 100]
+            ids = [row["song_id"] for row in batch]
+            if cancelled():
+                status = "cancelled"
+                break
+            log(f"正在添加第 {start + 1}–{start + len(batch)} 首，写后将核对完整歌单")
+            error = None
+            try:
+                writer.add_songs(details["playlist_id"],
+                                 [SongInfo(song_id=row["song_id"], song_name=row["title"]) for row in batch], jar)
+            except Exception as exc:
+                error = exc
+            receipt = {"song_ids": ids, "added": [], "status": "unknown"}
+            receipts.append(receipt)
+            # Never retry a write, including timeouts. A single read can establish
+            # what actually landed, but cannot turn an unknown response into success.
+            try:
+                current, identity = _get_session()
+                _same_account(identity, cached["account_id"])
+                if not hmac.compare_digest(_session_key(current), cached["session_key"]):
+                    raise ValueError("登录状态已变化，请重新核对")
+                snapshot = _snapshot(writer, details, current, cached["account_id"])
+                after = set(snapshot["song_ids"])
+            except Exception:
+                status, stopped = "stopped", "写入后无法核对完整歌单，结果待确认；请重新预览，禁止直接重试"
+                break
+            verified = [value for value in ids if value in after]
+            receipt.update(added=verified, status=("unknown" if error is not None else
+                           "verified" if len(verified) == len(ids) else "partial"))
+            added.extend(verified)
+            expected = present | set(ids)
+            changed = after != expected
+            present = after
+            # Report changes prohibit another write, but must not discard a
+            # completed batch whose effect has already been read back safely.
+            _bound_reports(cached)
+            if error is not None or changed:
+                status = "stopped"
+                stopped = (_safe_error(error) if error is not None else
+                           "写后曲目与预期不一致，恢复已停止；已保留核对回执，请重新预览")
+                break
+            log(f"已回读确认本轮添加 {len(added)} / {len(pending)} 首")
+            if cancelled():
+                status = "cancelled"
+                break
+    except ValueError as exc:
+        status, stopped = "stopped", str(exc)
+    except Exception as exc:
+        status, stopped = "stopped", _safe_error(exc)
+    return {"ok": status == "done", "status": status, "applied": bool(added),
+            "write_attempted": bool(receipts),
+            "platform": details["platform"], "playlist_id": details["playlist_id"],
+            "playlist_name": details["playlist_name"], "added": added,
+            "already_present": already_present, "remaining_count": len(selected - present),
+            "receipts": receipts, "stopped": stopped, "can_apply": False,
+            "summary": (("已完成" if status == "done" else "已取消" if status == "cancelled" else "已停止")
+                        + f" · 本轮回读确认添加 {len(added)} 首 · 原已存在 {len(already_present)} 首"
+                        + ("；" + stopped if stopped else ""))}

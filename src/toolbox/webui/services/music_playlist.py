@@ -65,8 +65,12 @@ class MusicPlaylistService:
 
         def run(task):
             try:
-                return handler(body, on_log=task.log,
-                               is_cancelled=lambda: bool(task.cancel_requested))
+                result = handler(body, on_log=task.log,
+                                 is_cancelled=lambda: bool(task.cancel_requested))
+                if result.get("status") == "cancelled":
+                    task.result = result
+                    raise JobCancelled()
+                return result
             except InterruptedError:
                 raise JobCancelled() from None
 

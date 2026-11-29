@@ -459,7 +459,7 @@
     var journal = h('select', { class: 'select', 'aria-label': '恢复执行日志', style: 'width:100%;min-width:0' });
     var refresh = h('button', { class: 'btn', type: 'button' }, '刷新报告列表');
     var check = h('button', { class: 'btn', type: 'button', disabled: true }, '核对日志恢复');
-    var apply = h('button', { class: 'btn primary', type: 'button', disabled: true, title: '现有平台接口无法验证账号与歌单归属' }, '恢复执行（受阻）');
+    var apply = h('button', { class: 'btn primary', type: 'button', disabled: true, title: '请先核对日志恢复' }, '恢复执行');
     var notice = h('div', { class: 'muted small', role: 'status', style: 'overflow-wrap:anywhere;margin-bottom:8px' });
     var resultHost = h('div'), jobs = h('div');
     host.replaceChildren(h('div', { class: 'card', style: 'margin-bottom:12px' },
@@ -470,7 +470,9 @@
     function sync() {
       preview.disabled = journal.disabled = refresh.disabled = busy;
       check.disabled = busy || !preview.value || !journal.value;
-      apply.disabled = true;
+      apply.disabled = busy || !latest || latest.can_apply !== true;
+      apply.textContent = latest && latest.can_apply !== true ? '恢复执行（受阻）' : '恢复执行';
+      apply.title = latest ? (latest.block_reason || '仅向已核对歌单追加缺失曲目') : '请先核对日志恢复';
     }
     function invalidate() { latest = null; ++generation; resultHost.replaceChildren(); sync(); }
     preview.addEventListener('change', invalidate); journal.addEventListener('change', invalidate);
@@ -501,20 +503,27 @@
         if (version !== generation || !host.isConnected) return;
         latest = result;
         var yesNo = function (value) { return value === true ? '已验证' : '未验证'; };
-        notice.textContent = result.summary || '核对完成，恢复执行受阻。';
+        notice.textContent = result.summary || '日志核对已完成。';
         resultHost.replaceChildren(h('div', { class: 'small', style: 'overflow-wrap:anywhere;margin-bottom:8px' },
           (result.platform || '-') + ' · ' + (result.playlist_name || '-') + '（' + (result.playlist_id || '-') + '）'),
           h('div', { class: 'muted small', style: 'margin-bottom:8px' }, '已选 ' + (result.selected_count || 0)
-            + ' 首 · 日志已添加 ' + (result.already_added || 0) + ' 首 · 剩余 ' + (result.remaining || 0) + ' 首'),
+            + ' 首 · 日志已记录 ' + (result.already_added || 0) + ' 首 · 实时已存在 '
+            + (result.live_present == null ? '未核对' : result.live_present + ' 首') + ' · 待添加 ' + (result.remaining || 0) + ' 首'),
           h('div', { class: 'muted small', style: 'overflow-wrap:anywhere;margin-bottom:8px' },
             '计划绑定：' + yesNo(result.plan_binding_verified) + ' · 账号：' + yesNo(result.account_verified) + ' · 歌单归属：' + yesNo(result.ownership_verified)),
           h('div', { class: 'small', role: 'status', style: 'overflow-wrap:anywhere;margin-bottom:8px' },
-            '恢复执行受阻：' + (result.block_reason || (result.block_reasons || []).join('；') || '当前平台未提供受支持的恢复写入接口')));
+            result.can_apply === true ? '核对已通过，仅追加缺失曲目；执行前及每批写后会再次核对。'
+              : '恢复执行受阻：' + (result.block_reason || (result.block_reasons || []).join('；') || '当前平台未提供受支持的恢复写入接口')));
         var rows = result.rows || [], tableHost = h('div'); resultHost.appendChild(tableHost);
-        if (rows.length) dataTable(tableHost, helpers, [{ key: 'title', label: '歌曲' }, { key: 'song_id', label: '歌曲 ID' }, { key: 'status', label: '日志状态' }], rows, function (row) {
+        function rowStatus(row) {
+          if (row.live_status === 'present') return '实时已存在';
+          if (row.live_status === 'missing') return '实时待添加';
+          return row.status === 'already_added' ? '日志已记录' : '日志未记录';
+        }
+        if (rows.length) dataTable(tableHost, helpers, [{ key: 'title', label: '歌曲' }, { key: 'song_id', label: '歌曲 ID' }, { key: 'status', label: '核对状态' }], rows, function (row) {
           return h('tr', null, h('td', { class: 'ellipsis', title: row.title }, row.title),
             h('td', { class: 'ellipsis', title: row.song_id }, row.song_id),
-            h('td', { class: 'ellipsis', title: row.status === 'already_added' ? '日志已添加' : '剩余未添加' }, row.status === 'already_added' ? '日志已添加' : '剩余未添加'));
+            h('td', { class: 'ellipsis', title: rowStatus(row) }, rowStatus(row)));
         });
       }, function (job) {
         if (version !== generation) return;
@@ -524,6 +533,46 @@
       }).catch(function (error) {
         if (!host.isConnected || version !== generation) return;
         notice.textContent = '核对未完成：' + error.message + '；报告选择保留，可重新核对。'; busy = false; sync();
+      });
+    });
+    apply.addEventListener('click', function () {
+      if (busy || !latest || latest.can_apply !== true) return;
+      var chosen = latest, version = ++generation;
+      busy = true; sync();
+      confirmTargets(h, '恢复歌单', [
+        chosen.playlist_name + '（' + chosen.playlist_id + '）',
+        '将向此网易云歌单追加 ' + chosen.remaining + ' 首实时缺失曲目；不新建、不排序、不回填活动文档。',
+        '每批回读确认；取消保留已确认结果，未知响应停止且不会自动重试。'
+      ], '确认恢复').then(function (confirmed) {
+        if (!confirmed || !host.isConnected || version !== generation) { busy = false; sync(); return; }
+        latest = null; sync();
+        runJob(jobs, helpers, '/api/music-playlist/resume/apply', { resume_id: chosen.resume_id, confirmed: true }, function (result) {
+          if (version !== generation || !host.isConnected) return;
+          notice.textContent = result.summary || '恢复已结束，请核对回执后重新预览。';
+          resultHost.replaceChildren(h('div', { class: 'small', role: 'status', style: 'overflow-wrap:anywhere;margin-bottom:8px' },
+            result.summary || '恢复回执已返回；再次操作前请重新核对。'));
+          var rows = [];
+          (result.receipts || []).forEach(function (receipt) {
+            (receipt.song_ids || []).forEach(function (id) {
+              rows.push({ song_id: id, status: receipt.added && receipt.added.indexOf(id) >= 0
+                ? '回读已确认' : receipt.status === 'unknown' ? '结果待确认' : '回读未确认' });
+            });
+          });
+          if (rows.length) {
+            var tableHost = h('div'); resultHost.appendChild(tableHost);
+            dataTable(tableHost, helpers, [{ key: 'song_id', label: '歌曲 ID' }, { key: 'status', label: '恢复回执' }], rows, function (row) {
+              return h('tr', null, h('td', { class: 'ellipsis', title: row.song_id }, row.song_id), h('td', null, row.status));
+            });
+          }
+        }, function (job) {
+          if (version !== generation) return;
+          if (job.status === 'error') notice.textContent = '恢复未完成：' + (job.error || '请重新核对歌单与日志') + '；旧预览已失效，请重新核对。';
+          if (job.status === 'cancelled' && !job.result) notice.textContent = '恢复已取消；再次操作前请重新核对。';
+          busy = false; sync();
+        }).catch(function (error) {
+          if (!host.isConnected || version !== generation) return;
+          notice.textContent = '恢复提交状态待确认：' + error.message + '；请先核对任务与歌单，再重新预览。'; busy = false; sync();
+        });
       });
     });
     readOptions();
