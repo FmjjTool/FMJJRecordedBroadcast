@@ -30,7 +30,7 @@ description: "软件页面功能与使用说明。用于功能介绍、页面说
 | --- | --- | --- |
 | [采集任务](references/collection-tasks.md) | `src/gui_qt/pages/info_accounts.py` | 批量账号追踪、作品抓取、增量入库 |
 | [采集结果](references/collection-results.md) | `src/gui_qt/pages/info_results.py` | 分平台分页、跨页勾选、完整导出与下载 |
-| [腾讯文档](references/tcdoc.md) | `src/gui_qt/pages/tcdoc.py` | 浏览量/成员数、表格同步、中间层、映射回写、完整歌曲检索 |
+| [腾讯文档](references/tcdoc.md) / [桌面校对](references/tcdoc-proofreading.md) | `src/gui_qt/pages/tcdoc.py` | 功能来源与字段校对、最终值预览、原中间层同步、表格/指标历史与云端编辑 |
 | [账号名单](references/accounts.md) | `src/gui_qt/pages/account_registry.py` | 已并入「账号与登录 → 账号配置」，仅保留兼容路由 |
 | [资料站](references/localwiki.md) | `src/gui_qt/pages/localwiki.py` | 微信小程序主程序与 Wiki 网站的仓库更新和运行范围选择 |
 | [资产库](references/assets.md) | `src/gui_qt/pages/asset.py` | 资源归档、采集记录、本地文件、活动视频；配置与资产备份统一在全局设置 |

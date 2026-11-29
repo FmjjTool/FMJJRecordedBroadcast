@@ -6,12 +6,12 @@
 功能：
 - 文档下拉切换（每个文档独立记录），登录态统一由管理层持有（平台：腾讯文档）
 - 立即采集（纯 HTTP 接口），每次采集追加一行并算增量，各自出 Excel
-- 子页签顺序：中间层同步 → 表格同步 → 历史记录 → 采集明细 → 修订记录 →
-  成员名单 → 文档管理 → 映射回写
+- 子页签顺序：校对 → 中间层同步 → 表格同步 → 历史记录 → 采集明细 → 修订记录 →
+  成员名单 → 文档管理
 - 中间层同步：比对本地已获取与当前表格，列出未上传条目，一键复制 TSV（不自动写入）；
   OpenAPI 凭证由统一管理入口维护（Client-Id / Access-Token / Open-Id）
-- 映射回写：本地 CSV / Excel / JSON 按字段映射写入官方动态 / 直播记录，
-  先预览差异再执行，只新增 / 更新，不删除记录
+- 校对：自动定位业务来源，核对字段、规则与目标行后交给中间层；原本地表格兼容和云端编辑保留，
+  先预览差异再执行，只新增 / 更新官方动态 / 直播记录，不删除记录
 - 内容 Tab 自动切换：表格类型显示「表格同步」；文档 / AI 文档等显示「正文预览」
   （AI 文档自动抓取全部子页面，支持导出 Markdown/TXT 并自动存档）
 - 表格图片字段同步时登记 URL 并增量下载到 图片/，也可手动「采集图片」补采
@@ -638,6 +638,7 @@ class TcDocPage(BasePage):
         self._reload_pending = False
         self._reload_doc_key = ""
         self.mapping_panel = None
+        self.proofread_panel = None
         self._sheets = []
         self._rev_meta = None
         self._migrate_note = ""
@@ -750,24 +751,24 @@ class TcDocPage(BasePage):
         cv.addWidget(self.latest_label)
         layout.addWidget(card)
 
-        # ---------- 子页签：中间层同步 → 表格同步 → 历史/采集/修订/成员/文档 ----------
+        # ---------- 子页签：校对 → 中间层同步 → 表格同步 / 历史 ----------
         self.tabs = QTabWidget()
         self._panel_builders = (
-            self._build_bridge_panel, self._build_content_panel,
+            self._build_proofread_panel, self._build_bridge_panel, self._build_content_panel,
             self._build_daily_panel, self._build_snapshot_panel,
             self._build_revision_tab, self._build_members_tab,
-            self._build_doc_tab, self._build_mapping_panel,
+            self._build_doc_tab,
         )
-        for title in ("中间层同步", "表格同步", "指标历史", "采集明细",
-                      "修订记录", "成员名单", "文档管理", "映射回写"):
+        for title in ("校对", "中间层同步", "表格同步", "指标历史", "采集明细",
+                      "修订记录", "成员名单", "文档管理"):
             stack = QStackedWidget()
             skeleton = LoadingSkeleton(text="正在准备页面…")
             stack.addWidget(skeleton)
             self._skeletons[self.tabs.count()] = skeleton
             self.tabs.addTab(stack, title)
-        (self.bridge_tab_index, self.content_tab_index, self.daily_tab_index,
+        (self.proofread_tab_index, self.bridge_tab_index, self.content_tab_index, self.daily_tab_index,
          self.snapshot_tab_index, self.revision_tab_index, self.members_tab_index,
-         self.doc_tab_index, self.mapping_tab_index) = range(8)
+         self.doc_tab_index) = range(8)
         self.tabs.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tabs, 1)
 
@@ -953,13 +954,75 @@ class TcDocPage(BasePage):
             sorter.apply()
 
     def _build_bridge_panel(self):
-        self.bridge_panel = TcDocBridgePanel(self, self.app, defer_load=True)
-        return self.bridge_panel
-
-    def _build_mapping_panel(self):
+        """既有业务中间层与校对交接共用一个中间层页签。"""
         from gui_qt.pages.tcdoc_mapping import TcDocMappingPanel
+        wrapper = QWidget(self)
+        layout = QVBoxLayout(wrapper)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        mode_bar = QHBoxLayout()
+        mode_bar.addWidget(QLabel("中间层视图"))
+        self.bridge_mode_combo = QComboBox()
+        self.bridge_mode_combo.addItem("业务数据", "business")
+        self.bridge_mode_combo.addItem("校对交接 / 云端数据", "proofread")
+        self.bridge_mode_combo.setMinimumWidth(180)
+        mode_bar.addWidget(self.bridge_mode_combo)
+        mode_bar.addStretch(1)
+        layout.addLayout(mode_bar)
+        self.bridge_stack = QStackedWidget()
+        self.bridge_panel = TcDocBridgePanel(self, self.app, defer_load=True)
         self.mapping_panel = TcDocMappingPanel(self, self.current_doc)
-        return self.mapping_panel
+        self.mapping_panel.set_doc(self.current_doc())
+        self.bridge_stack.addWidget(self.bridge_panel)
+        self.bridge_stack.addWidget(self.mapping_panel)
+        self.bridge_mode_combo.currentIndexChanged.connect(self.bridge_stack.setCurrentIndex)
+        layout.addWidget(self.bridge_stack, 1)
+        return wrapper
+
+    def _build_proofread_panel(self):
+        from gui_qt.pages.tcdoc_proofread import TcDocProofreadPanel
+        self.proofread_panel = TcDocProofreadPanel(self)
+        return self.proofread_panel
+
+    def open_proofread(self, target=None, rows=None):
+        panel = self._ensure_panel(self.proofread_tab_index)
+        if target is not None:
+            if not panel.set_context(target, rows or []):
+                return
+        elif self.proofread_tab_index not in self._loaded_tabs:
+            panel.refresh()
+        self._loaded_tabs.add(self.proofread_tab_index)
+        self.tabs.setCurrentIndex(self.proofread_tab_index)
+        self._show_panel(self.proofread_tab_index)
+
+    def open_tcdoc_cloud(self):
+        self._ensure_panel(self.bridge_tab_index)
+        self.tabs.setCurrentIndex(self.bridge_tab_index)
+        self._show_panel(self.bridge_tab_index)
+        self.bridge_mode_combo.setCurrentIndex(1)
+        self.mapping_panel.mode_combo.setCurrentIndex(0)
+        self.mapping_panel.set_doc(self.current_doc())
+
+    def accept_proofread(self, payload):
+        self._ensure_panel(self.bridge_tab_index)
+        target_key = (payload.get("target") or {}).get("doc_key")
+        doc_index = self.doc_combo.findData(target_key)
+        if doc_index >= 0 and doc_index != self.doc_combo.currentIndex():
+            blocked = self.doc_combo.blockSignals(True)
+            self.doc_combo.setCurrentIndex(doc_index)
+            self.doc_combo.blockSignals(blocked)
+            self._on_doc_changed(doc_index, refresh_active=False)
+            self._loaded_tabs.add(self.proofread_tab_index)
+        if not self.mapping_panel.accept_proofread(payload):
+            return False
+        self.tabs.setCurrentIndex(self.bridge_tab_index)
+        self._show_panel(self.bridge_tab_index)
+        self.bridge_mode_combo.setCurrentIndex(1)
+        return True
+
+    def invalidate_proofread_handoff(self):
+        if self.mapping_panel is not None:
+            self.mapping_panel.invalidate_proofread()
 
     def _build_content_panel(self):
         self.table_panel = self._build_sheet_tab()
@@ -1260,10 +1323,12 @@ class TcDocPage(BasePage):
         return (self._start_preload,)
 
     def preload_is_pending(self):
-        bridge = self._panels.get(self.bridge_tab_index)
+        bridge = getattr(self, "bridge_panel", None)
         return bool(self._preload_indexes or self._ready_loading or self._local_running
                     or self._reload_pending or (bridge is not None and
-                    (bridge._busy or bridge._targets_loading)))
+                    (bridge._busy or bridge._targets_loading))
+                    or (self.mapping_panel is not None and self.mapping_panel._busy)
+                    or (self.proofread_panel is not None and self.proofread_panel._busy))
 
     def _start_preload(self):
         self._preload_requested = True
@@ -1324,6 +1389,8 @@ class TcDocPage(BasePage):
             self.bridge_panel.shutdown()
         if self.mapping_panel is not None:
             self.mapping_panel.shutdown()
+        if self.proofread_panel is not None:
+            self.proofread_panel.shutdown()
 
     def _ensure_ready(self):
         """后台建库/迁移，让页面框架先显示；失败时下次进入可重试。"""
@@ -1495,7 +1562,7 @@ class TcDocPage(BasePage):
         tc_cfg.set_selected_tabs(key, chosen if len(chosen) < len(names) else None)
         self._refresh_auto_state()
         self._loaded_tabs.discard(self.bridge_tab_index)
-        bridge_panel = self._panels.get(self.bridge_tab_index)
+        bridge_panel = getattr(self, "bridge_panel", None)
         if bridge_panel is not None:
             bridge_panel.refresh(reload_targets=True, prefer_doc_key=key)
         self.app.toast(
@@ -1595,7 +1662,7 @@ class TcDocPage(BasePage):
             return self.docs[idx]
         return self.docs[0]
 
-    def _on_doc_changed(self, _index):
+    def _on_doc_changed(self, _index, *, refresh_active=True):
         self._refresh_auto_state()
         if not self._ready_done:
             return
@@ -1605,7 +1672,8 @@ class TcDocPage(BasePage):
         self._loaded_tabs.clear()
         if self.mapping_panel is not None:
             self.mapping_panel.set_doc(self.current_doc())
-        self._refresh_active_tab()
+        if refresh_active:
+            self._refresh_active_tab()
 
     def _refresh_content_tab(self):
         """内容 Tab 自动切换：表格类型=表格同步，文档类型=正文预览。"""
@@ -1637,7 +1705,11 @@ class TcDocPage(BasePage):
         if request is not None and request[0] == self._data_revision:
             return
         self._ensure_panel(index)
-        if index == self.bridge_tab_index:
+        if index == self.proofread_tab_index:
+            self.proofread_panel.refresh()
+            self._show_panel(index)
+            self._loaded_tabs.add(index)
+        elif index == self.bridge_tab_index:
             self.bridge_panel.refresh(
                 reload_targets=True, prefer_doc_key=(self.current_doc() or {}).get("key", ""))
             self._show_panel(index)
@@ -1648,10 +1720,6 @@ class TcDocPage(BasePage):
             self._refresh_members()
         elif index == self.doc_tab_index:
             self._fill_doc_table()
-        elif index == self.mapping_tab_index:
-            self.mapping_panel.set_doc(self.current_doc())
-            self._show_panel(index)
-            self._loaded_tabs.add(index)
         elif index in (self.daily_tab_index, self.snapshot_tab_index):
             self._refresh_tables(index)
         elif index == self.content_tab_index:

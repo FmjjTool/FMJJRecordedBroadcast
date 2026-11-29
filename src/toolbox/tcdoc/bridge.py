@@ -1674,7 +1674,8 @@ def load_remote(doc_key: str, tab_id: str) -> list[dict]:
     return _remote_snapshot(doc_key, tab_id)[0]
 
 
-def _remote_index(rows: list[dict], doc_key: str = "", tab_id: str = "") -> dict:
+def _remote_index(rows: list[dict], doc_key: str = "", tab_id: str = "",
+                  *, field_mapping: dict | None = None) -> dict:
     """腾讯表 → 链接/ID/标题索引 + 动态类型投票 + 发布账号统计。
 
     字段映射（config tcdoc_field_maps）把某列改到别的列名时，这里按目标列名取值，
@@ -1685,7 +1686,15 @@ def _remote_index(rows: list[dict], doc_key: str = "", tab_id: str = "") -> dict
         title = title_map.get(name)
         return values.get(title) if title else ""
 
-    title_map = {name: field_maps.target(doc_key, tab_id, name)
+    def mapped(name):
+        if field_mapping is None:
+            return field_maps.target(doc_key, tab_id, name)
+        for column, source in field_mapping.items():
+            if source == name:
+                return column
+        return "" if name in field_mapping else name
+
+    title_map = {name: mapped(name)
                  for name in ("发布平台", "作品ID", "作品标题", "发布时间",
                               "发布账号", "动态类型", "发布位置", "作品链接",
                               *LINK_COLUMNS)}
@@ -1747,7 +1756,8 @@ def _remote_index(rows: list[dict], doc_key: str = "", tab_id: str = "") -> dict
             "votes": votes, "accounts": accounts,
             "types": types_seen, "positions": positions_seen,
             "plat_types": plat_types,
-            "_map_sig": field_maps.signature(doc_key, tab_id)}
+            "_map_sig": (field_maps.signature(doc_key, tab_id) if field_mapping is None
+                         else tuple(sorted(field_mapping.items())))}
 
 
 # ==================== 作品链接 ====================

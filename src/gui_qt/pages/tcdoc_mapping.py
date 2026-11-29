@@ -1,12 +1,13 @@
 """腾讯文档页 · 字段映射回写面板（官方 OpenAPI）。
 
-把本地 CSV / Excel / JSON 的列映射到当前腾讯文档的智能表字段，
+接收校对层确认的最终字段值，同时兼容本地 CSV / Excel / JSON，
 按匹配列预览差异，只新增 / 更新明确勾选的行；不会删除记录。
 官方 OpenAPI 的三个 ID 由统一管理入口维护，本面板只读取，不保存凭据。
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import threading
 from datetime import datetime
@@ -69,6 +70,10 @@ class TcDocMappingPanel(QWidget):
         self._cancel = threading.Event()
         self._busy = False
         self._closed = False
+        self._proofread_payload: dict | None = None
+        self._pending_proofread: dict | None = None
+        self._proofread_stale = False
+        self._proofread_applying = False
         self._buttons: list[QPushButton] = []
         self._controls: list[QWidget] = []
         self._local_only_widgets: list[QWidget] = []
@@ -120,8 +125,7 @@ class TcDocMappingPanel(QWidget):
         self.key_combo.setMinimumContentsLength(10)
         self.key_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.key_combo.setToolTip("用于判断同一条记录，优先选择唯一链接或编号；重复值会提示核对")
-        self.key_combo.currentIndexChanged.connect(
-            lambda *_: self._invalidate_preview("匹配列已修改，请重新对比云端"))
+        self.key_combo.currentIndexChanged.connect(self._on_key_changed)
         target_bar.addWidget(self.key_combo, 1)
         self.mapping_btn = QPushButton("字段匹配…")
         self.mapping_btn.clicked.connect(self._show_mapping)
@@ -136,7 +140,7 @@ class TcDocMappingPanel(QWidget):
         mode_bar.addWidget(QLabel("数据模式"))
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("云端数据（默认）", "cloud")
-        self.mode_combo.addItem("本地表格映射", "local")
+        self.mode_combo.addItem("校对交接 / 本地表格兼容", "local")
         self.mode_combo.currentIndexChanged.connect(self._change_mode)
         mode_bar.addWidget(self.mode_combo)
         mode_bar.addStretch(1)
@@ -1105,6 +1109,119 @@ class TcDocMappingPanel(QWidget):
         self._cancel.set()
         self.mapping_dialog.hide()
 
+    def invalidate_proofread(self) -> None:
+        """来源页修改规则后，保留交接数据供查看，但立即撤销写入依据。"""
+        if self._proofread_payload is not None or self._pending_proofread is not None:
+            self._proofread_stale = True
+            self._pending_proofread = None
+            self._invalidate_preview("来源或校对规则已变化，请返回校对页重新确认交接")
+
+    def _on_key_changed(self, *_args) -> None:
+        if not self._proofread_applying:
+            self.invalidate_proofread()
+        self._invalidate_preview("匹配列已修改，请重新对比云端")
+
+    def accept_proofread(self, payload: dict) -> bool:
+        """仅由校对页明确交接调用；不自动预览或执行写入。"""
+        from toolbox.tcdoc.proofreading import service
+        if self._busy or self._closed:
+            QMessageBox.warning(self, "任务进行中", "请先取消或等待中间层当前任务完成，再交接校对结果")
+            return False
+        try:
+            service.validate_handoff(payload, verify_content=False)
+        except (ValueError, RuntimeError) as exc:
+            QMessageBox.warning(self, "校对结果失效", str(exc))
+            return False
+        if self._cloud_drafts:
+            answer = QMessageBox.question(
+                self, "接收校对结果", "还有未回写的云端修改草稿。接收后会清除这些草稿，继续吗？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                return False
+            self._cloud_drafts.clear()
+        target = payload.get("target") or {}
+        doc = {"key": target.get("doc_key"), "name": target.get("doc_name") or target.get("doc_key"),
+               "kind": "smartsheet"}
+        if not self.set_doc(doc):
+            return False
+        self._proofread_payload = None
+        self._pending_proofread = copy.deepcopy(payload)
+        self._proofread_stale = False
+        self.mode_combo.setCurrentIndex(self.mode_combo.findData("local"))
+        if self.client and self.file_id:
+            index = self.sheet_combo.findData(target.get("tab_id"))
+            if index < 0:
+                self.invalidate_proofread()
+                QMessageBox.warning(self, "目标表不存在", "当前连接没有校对目标表，请重新连接并校对")
+                return False
+            if self.sheet_combo.currentIndex() == index:
+                if self.fields:
+                    self._apply_proofread()
+                else:
+                    self.load_fields()
+            else:
+                self.sheet_combo.blockSignals(True)
+                self.sheet_combo.setCurrentIndex(index)
+                self.sheet_combo.blockSignals(False)
+                self.load_fields()
+        else:
+            self.on_connect(doc_override=doc)
+        return True
+
+    def _apply_proofread(self) -> None:
+        payload = self._pending_proofread
+        if not payload or self._proofread_stale:
+            return
+        self._proofread_applying = True
+        try:
+            self.local_headers = list(payload.get("headers") or [])
+            self.local_rows = copy.deepcopy(payload.get("rows") or [])
+            self.local_path = "校对交接"
+            self.mapping = dict(payload.get("mapping") or {})
+            self._local_page = 1
+            self.local_label.setText(
+                f"校对交接（{len(self.local_rows)} 行 × {len(self.local_headers)} 列）")
+            self.local_label.setToolTip("最终字段值已在校对层确认；写入前仍须重新对比云端")
+            self._render_local_table()
+            self._rebuild_mapping_table()
+            self.key_combo.blockSignals(True)
+            self.key_combo.setCurrentIndex(self.key_combo.findData(payload.get("key_col")))
+            self.key_combo.blockSignals(False)
+            self._proofread_payload = copy.deepcopy(payload)
+            self._pending_proofread = None
+            self._invalidate_preview("已接收校对结果，请点击“对比云端”，再勾选写入行")
+            self._validate_proofread_handoff()
+            self.log("校对结果已接收；尚未预览、尚未写入")
+        finally:
+            self._proofread_applying = False
+
+    def _validate_proofread_handoff(self) -> None:
+        if self._proofread_stale:
+            raise RuntimeError("来源、字段或目标已变化，请返回校对页重新确认交接")
+        payload = self._proofread_payload
+        if payload is None:
+            return
+        from toolbox.tcdoc.proofreading import service
+        service.validate_handoff(payload, verify_content=False)
+        target = payload.get("target") or {}
+        if ((self.doc or {}).get("key") != target.get("doc_key")
+                or self.sheet_combo.currentData() != target.get("tab_id")
+                or self.local_headers != payload.get("headers")
+                or self.local_rows != payload.get("rows")
+                or self.mapping != payload.get("mapping")
+                or self.key_combo.currentData() != payload.get("key_col")):
+            self._proofread_stale = True
+            raise RuntimeError("交接数据或对应关系已变化，请返回校对页重新确认")
+        expected = {str(field.get("fieldID") or field.get("id")): field
+                    for field in target.get("columns") or []}
+        for fid in self.mapping.values():
+            old, current = expected.get(str(fid)), self.field_by_id.get(str(fid))
+            if (not old or not current
+                    or old.get("fieldTitle") != current.get("fieldTitle")
+                    or int(old.get("fieldType") or 0) != int(current.get("fieldType") or 0)):
+                self._proofread_stale = True
+                raise RuntimeError("云端目标字段已变化，请刷新目标快照并重新校对")
+
     # ==================== 连接 / 字段 ====================
 
     def _credentials(self) -> tuple[str, str, str]:
@@ -1122,8 +1239,8 @@ class TcDocMappingPanel(QWidget):
             raise RuntimeError("当前登录不完整，请登录后重试")
         return values  # type: ignore[return-value]
 
-    def on_connect(self) -> None:
-        doc = self.get_doc()
+    def on_connect(self, _checked=False, *, doc_override=None) -> None:
+        doc = doc_override or self.get_doc()
         if not doc:
             QMessageBox.warning(self, "没有文档", "请先在页面顶部选择腾讯文档")
             return
@@ -1169,12 +1286,16 @@ class TcDocMappingPanel(QWidget):
                 self.sheet_combo.addItem(
                     f"{sheet.get('title') or sheet.get('sheetID')}"
                     f"  ({sheet.get('sheetID')})", sheet.get("sheetID"))
+            if self._pending_proofread:
+                wanted = (self._pending_proofread.get("target") or {}).get("tab_id")
+                self.sheet_combo.setCurrentIndex(self.sheet_combo.findData(wanted))
             self.sheet_combo.blockSignals(False)
             self.conn_status.setText(f"已连接 · {len(self.sheets)} 个可写子表")
             self.refresh_btn.setEnabled(True)
             self.content_tabs.setCurrentIndex(0)
-            if not self.sheets:
+            if not self.sheets or self.sheet_combo.currentIndex() < 0:
                 self.log("文档里没有允许回写的子表")
+                self.invalidate_proofread()
                 return
             self.load_fields()
 
@@ -1182,6 +1303,7 @@ class TcDocMappingPanel(QWidget):
 
     def on_sheet_changed(self, _index: int) -> None:
         if self.client and self.file_id:
+            self.invalidate_proofread()
             new_sheet_id = self.sheet_combo.currentData()
             if (self._cloud_drafts and self._cloud_sheet_id
                     and new_sheet_id != self._cloud_sheet_id):
@@ -1249,7 +1371,10 @@ class TcDocMappingPanel(QWidget):
                 str(record.get("recordID") or "") for record in records)
             self._invalidate_preview("字段已匹配，请点击「对比云端」")
             self._rebuild_mapping_table()
-            self.auto_match(quiet=True)
+            if self._pending_proofread:
+                self._apply_proofread()
+            elif self._proofread_payload is None:
+                self.auto_match(quiet=True)
             self._render_remote()
             self._render_cloud_table()
             self.log(f"字段 {len(fields)} 个 · 记录 {len(records)} 条 · 已自动同名匹配")
@@ -1405,6 +1530,8 @@ class TcDocMappingPanel(QWidget):
         self._rebuild_key_combo()
 
     def _on_mapping_changed(self, header: str) -> None:
+        if not self._proofread_applying:
+            self.invalidate_proofread()
         combo = self.map_combos.get(header)
         if combo is None:
             return
@@ -1486,6 +1613,7 @@ class TcDocMappingPanel(QWidget):
             self.log(f"同名匹配 {matched} 列")
 
     def clear_mapping(self) -> None:
+        self.invalidate_proofread()
         for combo in getattr(self, "map_combos", {}).values():
             combo.blockSignals(True)
             combo.setCurrentIndex(0)
@@ -1517,6 +1645,7 @@ class TcDocMappingPanel(QWidget):
         path, _ = QFileDialog.getOpenFileName(self, "载入映射", "", "JSON (*.json)")
         if not path:
             return
+        self.invalidate_proofread()
         try:
             payload = json.loads(Path(path).read_text(encoding="utf-8"))
         except Exception as exc:  # noqa: BLE001 - 载入失败要告诉用户原因
@@ -1553,6 +1682,8 @@ class TcDocMappingPanel(QWidget):
         except Exception as exc:  # noqa: BLE001 - 读取失败要告诉用户原因
             QMessageBox.warning(self, "读取失败", str(exc))
             return
+        self._proofread_payload = self._pending_proofread = None
+        self._proofread_stale = False
         self.local_path = path
         self.local_headers, self.local_rows = headers, rows
         self._local_page = 1
@@ -1599,6 +1730,12 @@ class TcDocMappingPanel(QWidget):
                 and a.get("row_no") in self._selected_rows]
 
     def _validate_ready(self) -> bool:
+        try:
+            self._validate_proofread_handoff()
+        except (ValueError, RuntimeError) as exc:
+            self._invalidate_preview("校对交接已失效，请返回校对页重新确认")
+            QMessageBox.warning(self, "校对交接失效", str(exc))
+            return False
         if not (self.client and self.file_id and self.sheet_combo.currentData()):
             QMessageBox.warning(self, "未连接", "请先连接当前文档并选择子表")
             return False
@@ -1620,7 +1757,7 @@ class TcDocMappingPanel(QWidget):
             QMessageBox.warning(self, "禁止回写此目标", str(exc))
             return False
         if not self.local_headers:
-            QMessageBox.warning(self, "没有本地数据", "请先选择 CSV / Excel / JSON 文件")
+            QMessageBox.warning(self, "没有来源数据", "请从校对页交接数据，或载入兼容的本地表格文件")
             return False
         if not self.mapping:
             QMessageBox.warning(self, "没有映射", "请至少映射一列")
@@ -1641,10 +1778,14 @@ class TcDocMappingPanel(QWidget):
         field_by_id = dict(self.field_by_id)
         headers = list(self.local_headers)
         rows = list(self.local_rows)
+        proofread_payload = copy.deepcopy(self._proofread_payload)
         self._invalidate_preview("正在对比本地表格与云端…")
         revision = self._revision
 
         def work():
+            if proofread_payload is not None:
+                from toolbox.tcdoc.proofreading import service
+                service.validate_handoff(proofread_payload, cancel=self._cancel.is_set)
             records = client.get_records(
                 file_id, sheet_id, lambda t: post_to_main(self.log, t))
             if self._cancel.is_set():
@@ -1776,6 +1917,7 @@ class TcDocMappingPanel(QWidget):
         field_by_id = dict(self.field_by_id)
         headers = list(self.local_headers)
         rows = list(self.local_rows)
+        proofread_payload = copy.deepcopy(self._proofread_payload)
         preview_actions = list(self.actions)
         selected_row_nos = sorted(self._selected_rows)
         history_doc = dict(self.doc or {})
@@ -1786,6 +1928,9 @@ class TcDocMappingPanel(QWidget):
             self._record_history(result, sheet_id, doc=history_doc, sheet=history_sheet)
 
         def work():
+            if proofread_payload is not None:
+                from toolbox.tcdoc.proofreading import service
+                service.validate_handoff(proofread_payload, cancel=self._cancel.is_set)
             if self._revision != revision or self._credentials() != self._cred_snapshot:
                 raise RuntimeError("当前文档或登录已变化，请重新连接后对比")
             return workflow.execute_selected(

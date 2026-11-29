@@ -723,10 +723,9 @@ class TcDocBridgePanel(QWidget):
         self.api_write_btn.clicked.connect(self._write_single_live)
         row2.addWidget(self.api_write_btn)
 
-        self.field_map_btn = QPushButton("字段映射")
+        self.field_map_btn = QPushButton("校对字段")
         self.field_map_btn.setToolTip(
-            "配置当前表「内部字段 → 腾讯列名」：改列名、换列或让某列不写；"
-            "保存到 config.json 的 tcdoc_field_maps，立即生效。")
+            "把当前目标表和内存候选行交给校对页，核对来源、字段规则与逐行最终值。")
         self.field_map_btn.clicked.connect(self._open_field_map)
         row2.addWidget(self.field_map_btn)
 
@@ -2873,29 +2872,20 @@ class TcDocBridgePanel(QWidget):
         self._copy_rows(rows, f"全部 {len(rows)} 行")
 
     def _open_field_map(self) -> None:
-        """打开字段映射窗口（非模态）：内部字段 → 当前表的真实列名。"""
+        """进入校对层，直接传递当前候选行。"""
         if self._closed:
             return
         target = self.target_combo.currentData()
         if not target:
             return
-        dialog = getattr(self, "_field_map_dialog", None)
-        if dialog is not None:
-            try:
-                dialog.close()
-            except RuntimeError:  # 已销毁
-                pass
-            self._field_map_dialog = None
-        from gui_qt.pages.tcdoc_field_map import FieldMapDialog
-
         rows = list(self._rows or [])
         if not rows and self._result:
             rows = list(self._result.get("rows") or [])
-        dialog = FieldMapDialog(self, target, rows=rows,
-                                on_saved=lambda: self._on_field_map_saved(target))
-        dialog.destroyed.connect(lambda *_: setattr(self, "_field_map_dialog", None))
-        self._field_map_dialog = dialog
-        dialog.show()
+        opener = getattr(self._task_owner, "open_proofread", None)
+        if callable(opener):
+            opener(target, rows)
+        else:
+            self.status.setText("请从腾讯文档页面的“校对”入口核对字段")
 
     def _on_field_map_saved(self, target) -> None:
         """映射保存后按新列名重跑比对（上传/复制都会用它）。"""
