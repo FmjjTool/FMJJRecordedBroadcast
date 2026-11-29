@@ -766,10 +766,17 @@ def _read(sid, inputs, cancel, progress):
             raise SourceError(f"来源超过 {_MAX_FILES} 个业务文件上限，未返回不完整数据")
         if not path.is_file():
             raise SourceError("业务来源不是可读取文件")
-        _notify(progress, f"核验{_BY_ID[sid][1]}：{number}/{len(inputs)}", number, len(inputs))
+        location = path.relative_to(item.root).as_posix()
+        caption = f"{_BY_ID[sid][1]} {number}/{len(inputs)} · {location}"
+        _notify(progress, f"核验{caption}", number, len(inputs))
         stamp = _stamp(path, item.root, cancel)
-        _notify(progress, f"读取{_BY_ID[sid][1]}：{number}/{len(inputs)}", number, len(inputs))
-        kwargs = {"root": item.root, "cancel": cancel, "progress": progress}
+        _notify(progress, f"读取{caption}", number, len(inputs))
+
+        def reader_progress(message):
+            _check(cancel)
+            _notify(progress, f"读取{caption} · {message}", number, len(inputs))
+
+        kwargs = {"root": item.root, "cancel": cancel, "progress": reader_progress}
         if item.tables is not None:
             kwargs["allowed_tables"] = item.tables
             if item.allow_missing_tables:
@@ -843,6 +850,9 @@ def _read(sid, inputs, cancel, progress):
             for index, original in enumerate(raw_rows):
                 if index % 100 == 0:
                     _check(cancel)
+                    _notify(progress, f"整理{caption} · {index}/{len(raw_rows)} 条",
+                            number, len(inputs))
+                    _check(cancel)
                 row = _unpack(original, strict=item.tables is not None,
                               extra_json=_TCDOC_JSON_FIELDS if sid == "tcdoc_history" else ())
                 if row_context:
@@ -861,6 +871,7 @@ def _read(sid, inputs, cancel, progress):
                 target["status"] = "metadata" if status == "metadata" else "ready"
             elif status in {"ready", "metadata"}:
                 target["status"] = "empty"
+        _notify(progress, f"已读取{caption} · 累计 {row_count} 条记录", number, len(inputs))
     return list(groups.values())
 
 

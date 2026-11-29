@@ -996,12 +996,11 @@ class TcDocPage(BasePage):
         self.proofread_window.present()
         if target is not None:
             return panel.set_context(target, rows or [], evidence=evidence)
-        was_business = panel._business_request is not None
-        if not panel.clear_business_context():
-            return False
-        if first_open or was_business:
-            panel.refresh()
-        return True
+        doc = self.current_doc() or {}
+        doc_key = str(doc.get("key") or "")
+        tab_id = (self._current_tab_id()
+                  if doc_key and getattr(self, "_sheet_doc_key", "") == doc_key else "")
+        return panel.set_document_context(doc, tab_id=tab_id)
 
     def open_business_proofread(self, request):
         """只打开本次业务校对，云端比对和写入仍由业务中间层负责。"""

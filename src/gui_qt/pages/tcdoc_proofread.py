@@ -5,16 +5,19 @@ from __future__ import annotations
 import copy
 import json
 import threading
+import time
 
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QTableWidget,
+    QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+    QSpinBox, QSplitter, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from gui_qt import table_columns, table_sort
 from gui_qt.common import post_to_main, run_bg
+from gui_qt.pages.tcdoc_proofread_navigation import ProofreadHierarchy
 from toolbox.tcdoc.proofreading import business, service
 
 
@@ -113,9 +116,16 @@ class TcDocProofreadPanel(QWidget):
         self._targets: list[dict] = []
         self._plans: list[dict] = []
         self._bindings: dict[str, dict] = {}
+        self._catalog: list[dict] = []
+        self._source_field_key = ""
+        self._target_field_id = ""
+        self._editor_state = None
+        self._editing_pair = False
+        self._pending_target_field = None
         self._preview: dict | None = None
         self._pending_plan: dict | None = None
         self._default_state: dict | None = None
+        self._document_context: dict = {}
         self._context_target: dict | None = None
         self._context_dataset: dict | None = None
         self._business_request: dict | None = None
@@ -187,47 +197,34 @@ class TcDocProofreadPanel(QWidget):
         self.delete_btn.clicked.connect(self._delete_plan)
         plans.addWidget(self.delete_btn)
         bar.addLayout(plans)
-        source = QHBoxLayout()
-        source.addWidget(QLabel("A来源"))
+        # 下拉只保留为原状态机的载体，用户在两侧层级导航中选择。
         self.source_combo = self._combo()
         self.source_combo.currentIndexChanged.connect(self._source_changed)
-        source.addWidget(self.source_combo, 2)
-        source.addWidget(QLabel("数据集"))
         self.dataset_combo = self._combo()
         self.dataset_combo.currentIndexChanged.connect(self._dataset_changed)
-        source.addWidget(self.dataset_combo, 2)
         self.reload_btn = QPushButton("重读来源")
         self.reload_btn.clicked.connect(self._load_source)
-        source.addWidget(self.reload_btn)
         self.defaults_btn = QPushButton("恢复原有默认")
         self.defaults_btn.setToolTip("沿用原自动获取与字段对应作为当前默认；可调整后再保存方案")
         self.defaults_btn.clicked.connect(self._restore_defaults)
-        source.addWidget(self.defaults_btn)
-        bar.addLayout(source)
         self.source_path = QLabel("来源位置：尚未读取")
         self.source_path.setWordWrap(True)
         self.source_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        bar.addWidget(self.source_path)
-        target = QHBoxLayout()
-        target.addWidget(QLabel("腾讯目标表"))
         self.target_combo = self._combo()
         self.target_combo.currentIndexChanged.connect(self._target_changed)
-        target.addWidget(self.target_combo, 1)
         self.target_check = QCheckBox("确认此表")
         self.target_check.toggled.connect(lambda *_: self._invalidate("目标表确认已变化，请重新校对"))
-        target.addWidget(self.target_check)
-        self.cloud_btn = QPushButton("云端编辑")
-        self.cloud_btn.setToolTip("打开既有云端数据编辑；仍需连接和确认回写")
+        self.cloud_btn = QPushButton("打开中间层")
+        self.cloud_btn.setToolTip("打开主页面当前文档的中间层云端数据页；不建立字段对应，仍需连接、比对和确认写入")
         self.cloud_btn.clicked.connect(self.page.open_tcdoc_cloud)
-        target.addWidget(self.cloud_btn)
         self.refresh_btn = QPushButton("刷新目录")
         self.refresh_btn.clicked.connect(self.refresh)
-        target.addWidget(self.refresh_btn)
-        bar.addLayout(target)
         self.target_info = QLabel("目标表名、表ID和文档ID会在此显示")
         self.target_info.setWordWrap(True)
         self.target_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        bar.addWidget(self.target_info)
+        for combo in (self.source_combo, self.dataset_combo, self.target_combo):
+            combo.setParent(self)
+            combo.hide()
         rows = QHBoxLayout()
         rows.addWidget(QLabel("行名称来源"))
         self.row_name_combo = self._combo()
@@ -276,9 +273,12 @@ class TcDocProofreadPanel(QWidget):
             "QTabWidget#tcdocProofreadDetails QTabBar::tab:selected {"
             " border-bottom-color: palette(highlight); }")
         self.binding_table = self._table(
-            ("使用", "来源字段与值", "处理规则", "规则参数", "腾讯目标字段"),
-            lambda *_: self._sort_table("binding", self._render_bindings), skip=(0,))
-        self.binding_table.itemChanged.connect(self._binding_checked)
+            ("A 来源字段", "处理规则", "B 腾讯目标列"),
+            lambda *_: self._sort_table("binding", self._render_bindings))
+        table_columns.configure_table_columns(
+            self.binding_table, stretch=(0, 1, 2), minimums={0: 80, 1: 70, 2: 80},
+            auto_fit=True, allow_horizontal_scroll=False)
+        self.binding_table.itemSelectionChanged.connect(self._binding_row_selected)
         self.result_table = self._table(
             ("行号", "行名称", "A来源值", "最终字段数据", "校对结果"),
             lambda *_: self._sort_table("result", self._render_results))
@@ -286,17 +286,47 @@ class TcDocProofreadPanel(QWidget):
             ("行号", "中间层操作", "对应匹配值", "差异说明"),
             lambda *_: self._sort_table("action", self._render_actions))
         for title, table, key, callback in (
-                ("字段与规则", self.binding_table, "binding", self._render_bindings),
+                ("字段对应", self.binding_table, "binding", self._render_bindings),
                 ("逐行结果", self.result_table, "result", self._render_results),
                 ("差异清单", self.action_table, "action", self._render_actions)):
-            table.setMinimumHeight(160)
+            table.setMinimumHeight(72 if key == "binding" else 120)
             widget = QWidget()
             box = QVBoxLayout(widget)
             box.setContentsMargins(0, 8, 0, 0)
-            box.addWidget(table, 1)
-            box.addLayout(self._pager(key, callback))
+            if key == "binding":
+                box.addWidget(self._build_mapping_editor(table, key, callback), 1)
+            else:
+                box.addWidget(table, 1)
+                box.addLayout(self._pager(key, callback))
             self.detail_tabs.addTab(widget, title)
-        root.addWidget(self.detail_tabs, 1)
+        self.workspace = QSplitter(Qt.Horizontal)
+        self.workspace.setChildrenCollapsible(False)
+        self.source_browser = ProofreadHierarchy("A 来源功能 / 数据集 / 字段")
+        self.target_browser = ProofreadHierarchy("B 腾讯文档 / 子表 / 列", mirrored=True)
+        self.source_browser.selected.connect(self._source_node_selected)
+        self.target_browser.selected.connect(self._target_node_selected)
+        for browser, info in ((self.source_browser, self.source_path),
+                              (self.target_browser, self.target_info)):
+            info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            browser.layout().addWidget(info)
+        source_actions = QHBoxLayout()
+        source_actions.addWidget(self.reload_btn)
+        source_actions.addWidget(self.defaults_btn)
+        self.source_browser.layout().addLayout(source_actions)
+        self.target_browser.layout().addWidget(self.target_check)
+        target_actions = QHBoxLayout()
+        target_actions.addWidget(self.cloud_btn)
+        target_actions.addWidget(self.refresh_btn)
+        self.target_browser.layout().addLayout(target_actions)
+        self.workspace.addWidget(self.source_browser)
+        self.workspace.addWidget(self.detail_tabs)
+        self.workspace.addWidget(self.target_browser)
+        self.workspace.setStretchFactor(0, 2)
+        self.workspace.setStretchFactor(1, 5)
+        self.workspace.setStretchFactor(2, 2)
+        self.workspace.setSizes([260, 640, 260])
+        self.detail_tabs.setMinimumWidth(330)
+        root.addWidget(self.workspace, 1)
         self.progress = QProgressBar()
         self.progress.setRange(0, 0)
         self.progress.setFixedHeight(6)
@@ -328,8 +358,389 @@ class TcDocProofreadPanel(QWidget):
                          self.target_combo, self.target_check, self.cloud_btn,
                          self.refresh_btn, self.row_name_combo, self.match_combo,
                          self.cover_combo, self.comment_combo,
+                         self.source_browser, self.target_browser, self.mapping_editor,
                          self.binding_table, self.proof_check, self.preview_btn]
         self._update_buttons()
+
+    def _build_mapping_editor(self, table, key, callback):
+        splitter = QSplitter(Qt.Vertical)
+        splitter.setChildrenCollapsible(False)
+        self.mapping_editor = QWidget()
+        editor = QVBoxLayout(self.mapping_editor)
+        editor.setContentsMargins(0, 0, 0, 0)
+        editor.setSpacing(8)
+        names = QHBoxLayout()
+        self.mapping_source = QLineEdit()
+        self.mapping_target = QLineEdit()
+        for label, control in (("A 来源字段", self.mapping_source),
+                               ("B 腾讯目标列", self.mapping_target)):
+            column = QVBoxLayout()
+            column.setSpacing(4)
+            column.addWidget(QLabel(label))
+            control.setReadOnly(True)
+            control.setPlaceholderText("从左侧选择" if control is self.mapping_source else "从右侧选择")
+            column.addWidget(control)
+            names.addLayout(column, 1)
+        editor.addLayout(names)
+        values = QHBoxLayout()
+        self.source_value_label = QLabel("来源字段样例（可能截断）")
+        self.final_value_label = QLabel("校对后最终值")
+        self.source_value = QPlainTextEdit()
+        self.final_value = QPlainTextEdit()
+        for label, control in ((self.source_value_label, self.source_value),
+                               (self.final_value_label, self.final_value)):
+            column = QVBoxLayout()
+            column.setSpacing(4)
+            column.addWidget(label)
+            control.setReadOnly(True)
+            control.setMinimumHeight(48)
+            control.setMaximumHeight(96)
+            column.addWidget(control)
+            values.addLayout(column, 1)
+        editor.addLayout(values)
+        rules = QHBoxLayout()
+        rules.addWidget(QLabel("处理规则"))
+        self.rule_combo = self._combo()
+        self.rule_combo.setMinimumWidth(100)
+        self.rule_combo.setEditable(False)
+        for value, label in service.RULES.items():
+            self.rule_combo.addItem(label, value)
+        self.rule_combo.currentIndexChanged.connect(self._mapping_draft_changed)
+        rules.addWidget(self.rule_combo, 1)
+        self.rule_argument = QLineEdit()
+        self.rule_argument.setPlaceholderText("规则参数（可留空）")
+        self.rule_argument.setToolTip("数组分隔符、日期格式或空值默认值；完整结果以生成校对结果为准")
+        self.rule_argument.textChanged.connect(self._mapping_draft_changed)
+        rules.addWidget(self.rule_argument, 1)
+        editor.addLayout(rules)
+        actions = QHBoxLayout()
+        self.remove_binding_btn = QPushButton("取消对应")
+        self.remove_binding_btn.clicked.connect(self._unbind_selected)
+        self.discard_binding_btn = QPushButton("撤销选择")
+        self.discard_binding_btn.clicked.connect(self._discard_mapping_draft)
+        self.discard_binding_btn.hide()
+        self.apply_binding_btn = QPushButton("建立对应")
+        self.apply_binding_btn.clicked.connect(self._bind_selected)
+        self.value_row = QSpinBox()
+        self.value_row.setPrefix("第 ")
+        self.value_row.setSuffix(" 行")
+        self.value_row.setRange(1, 1)
+        self.value_row.setToolTip("查看这条对应在已生成结果中的原值与最终值")
+        self.value_row.valueChanged.connect(self._refresh_pair_values)
+        self.value_row.hide()
+        actions.addWidget(self.value_row)
+        actions.addStretch(1)
+        actions.addWidget(self.remove_binding_btn)
+        actions.addWidget(self.discard_binding_btn)
+        actions.addWidget(self.apply_binding_btn)
+        editor.addLayout(actions)
+        self.pair_status = QLabel("在左侧选来源字段，在右侧选目标列，再建立对应")
+        self.pair_status.setWordWrap(True)
+        editor.addWidget(self.pair_status)
+        editor.addStretch(1)
+        editor_scroll = _ProofreadOptionsScroll()
+        editor_scroll.setFrameShape(QFrame.NoFrame)
+        editor_scroll.setWidgetResizable(True)
+        editor_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        editor_scroll.setMinimumHeight(80)
+        editor_scroll.setWidget(self.mapping_editor)
+        listing = QWidget()
+        box = QVBoxLayout(listing)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(8)
+        box.addWidget(table, 1)
+        box.addLayout(self._pager(key, callback))
+        splitter.addWidget(editor_scroll)
+        splitter.addWidget(listing)
+        splitter.setSizes([260, 200])
+        return splitter
+
+    @staticmethod
+    def _node_id(*parts):
+        return json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+
+    def _render_navigation(self):
+        source_id = self.source_combo.currentData() or ""
+        dataset = self.dataset_combo.currentData() or {}
+        dataset_id = dataset.get("id") or ""
+        catalog = list(self._catalog)
+        if self._business_request is not None:
+            catalog = []
+        if source_id and not any(item.get("id") == source_id for item in catalog):
+            catalog.append({"id": source_id,
+                            "label": dataset.get("source_name") or self.source_combo.currentText(),
+                            "function_path": dataset.get("function_path") or "当前会话"})
+        roots, groups = [], {}
+        for entry in catalog:
+            sid = entry["id"]
+            path = [part.strip() for part in str(entry.get("function_path") or "业务来源").split("→")
+                    if part.strip()]
+            children = roots
+            for depth, part in enumerate(path[:-1]):
+                group_id = self._node_id("function", *path[:depth + 1])
+                if group_id not in groups:
+                    group = {"id": group_id, "text": part, "payload": {}, "children": []}
+                    children.append(group)
+                    groups[group_id] = group
+                children = groups[group_id]["children"]
+            source = {"id": self._node_id("source", sid),
+                      "text": path[-1] if path else entry.get("label") or sid,
+                      "detail": f"{entry.get('label') or sid}\n{entry.get('function_path') or ''}",
+                      "payload": {"kind": "source", "source_id": sid}, "children": []}
+            children.append(source)
+            if sid != source_id:
+                continue
+            for data in self._datasets:
+                did = data.get("id") or ""
+                count = len(data.get("rows") or [])
+                node = {"id": self._node_id("dataset", sid, did),
+                        "text": f"{data.get('name') or did} · {count} 行",
+                        "detail": f"{data.get('name') or did}\n{data.get('format') or ''} · {data.get('message') or ''}",
+                        "payload": {"kind": "dataset", "source_id": sid, "dataset_id": did},
+                        "children": []}
+                source["children"].append(node)
+                if did != dataset_id:
+                    continue
+                field_nodes = {}
+                for field in self._fields:
+                    key = field["key"]
+                    label = field.get("label") or key
+                    field_nodes[key] = {"id": self._node_id("source-field", sid, did, key),
+                        "text": f"{label.split(' / ')[-1]} · {_text(field.get('sample'))}",
+                        "detail": f"{label} [{key}]\n类型：{field.get('kind') or ''}"
+                                  f" · 有值 {field.get('present', 0)}/{field.get('total', 0)}"
+                                  f"\n字段样例（可能截断）：{_text(field.get('sample'))}",
+                        "payload": {"kind": "source-field", "key": key}, "children": []}
+                for key, field_node in field_nodes.items():
+                    parent_key = key.rsplit("/", 1)[0]
+                    parent = field_nodes.get(parent_key, node)
+                    parent["children"].append(field_node)
+        selected_source = (self._node_id("source-field", source_id, dataset_id, self._source_field_key)
+                           if self._source_field_key else
+                           self._node_id("dataset", source_id, dataset_id) if dataset_id else
+                           self._node_id("source", source_id))
+        self.source_browser.set_nodes(roots, selected_id=selected_source)
+        documents, document_nodes = [], {}
+        current = self.target_combo.currentData() or {}
+        for target in self._targets:
+            doc_key, tab_id = target.get("doc_key") or "", target.get("tab_id") or ""
+            if doc_key not in document_nodes:
+                doc = {"id": self._node_id("document", doc_key),
+                       "text": target.get("doc_name") or doc_key, "detail": f"文档 ID：{doc_key}",
+                       "payload": {}, "children": []}
+                document_nodes[doc_key] = doc
+                documents.append(doc)
+            scope = "本次固定" if self._business_request is not None else "可交接" if target.get("writable") else "只读"
+            table = {"id": self._node_id("target", doc_key, tab_id),
+                     "text": f"{target.get('tab_name') or '未命名表'} · {scope}",
+                     "detail": f"{target.get('tab_name') or '未命名表'}\n表 ID：{tab_id}\n{scope} · 使用本地快照",
+                     "payload": {"kind": "target", "doc_key": doc_key, "tab_id": tab_id}, "children": []}
+            document_nodes[doc_key]["children"].append(table)
+            for field in target.get("columns") or []:
+                fid = str(field.get("fieldID") or field.get("id") or "")
+                image = self._business_request is not None and int(field.get("fieldType") or 0) == 5
+                title = field.get("fieldTitle") or field.get("name") or fid
+                table["children"].append({"id": self._node_id("target-field", doc_key, tab_id, fid),
+                    "text": f"{title}（附件专用）" if image else str(title),
+                    "detail": f"{title}\n列 ID：{fid}\n表 ID：{tab_id}",
+                    "payload": {"kind": "target-field", "doc_key": doc_key,
+                                "tab_id": tab_id, "field_id": fid, "attachment": image}})
+        selected_target = self._node_id("target", current.get("doc_key") or "", current.get("tab_id") or "")
+        if self._target_field_id:
+            selected_target = self._node_id("target-field", current.get("doc_key") or "",
+                                            current.get("tab_id") or "", self._target_field_id)
+        self.target_browser.set_nodes(documents, selected_id=selected_target)
+
+    def _source_node_selected(self, node):
+        if self._busy or self._loading or self._closed:
+            return
+        kind = node.get("kind")
+        if kind == "source-field":
+            self._select_source_field(node.get("key") or "")
+            return
+        if self._business_request is not None:
+            return
+        if kind == "source":
+            index = self.source_combo.findData(node.get("source_id"))
+            if index >= 0 and index != self.source_combo.currentIndex():
+                if not self._allow_mapping_navigation():
+                    return
+                self.source_combo.setCurrentIndex(index)
+        elif kind == "dataset" and node.get("source_id") == self.source_combo.currentData():
+            index = next((i for i, data in enumerate(self._datasets)
+                          if data.get("id") == node.get("dataset_id")), -1)
+            if index >= 0 and index != self.dataset_combo.currentIndex():
+                if not self._allow_mapping_navigation():
+                    return
+                self.dataset_combo.setCurrentIndex(index)
+
+    def _target_node_selected(self, node):
+        if self._busy or self._loading or self._closed or node.get("kind") not in {"target", "target-field"}:
+            return
+        current = self.target_combo.currentData() or {}
+        identity = (node.get("doc_key"), node.get("tab_id"))
+        if identity != (current.get("doc_key"), current.get("tab_id")):
+            if self._business_request is not None:
+                return
+            if not self._allow_mapping_navigation():
+                return
+            index = next((i for i, target in enumerate(self._targets)
+                          if (target.get("doc_key"), target.get("tab_id")) == identity), -1)
+            if index < 0:
+                return
+            self.target_combo.setCurrentIndex(index)
+        if node.get("kind") == "target-field":
+            if node.get("attachment"):
+                self.status.setText("图片请在上方封面图或评论区图片目标中选择，标量字段不使用附件列")
+                return
+            if self._busy:
+                self._pending_target_field = (*identity, node.get("field_id") or "")
+            else:
+                self._pending_target_field = None
+                self._target_field_id = str(node.get("field_id") or "")
+                self._sync_mapping_editor()
+
+    def _select_source_field(self, key):
+        if key not in {field["key"] for field in self._fields} and key not in self._bindings:
+            return
+        if key != self._source_field_key and not self._allow_mapping_navigation():
+            return
+        self._source_field_key = key
+        self._sync_mapping_editor()
+        self.source_browser.select_node(self._node_id("source-field", self.source_combo.currentData() or "",
+            (self.dataset_combo.currentData() or {}).get("id") or "", key))
+        self.detail_tabs.setCurrentIndex(0)
+        self.binding_table.blockSignals(True)
+        self.binding_table.clearSelection()
+        for row in range(self.binding_table.rowCount()):
+            item = self.binding_table.item(row, 0)
+            if item is not None and item.data(Qt.UserRole) == key:
+                self.binding_table.selectRow(row)
+                break
+        self.binding_table.blockSignals(False)
+
+    def _allow_mapping_navigation(self):
+        if not self._has_mapping_draft():
+            return True
+        self.status.setText("请先应用或撤销当前字段选择，再切换来源字段、数据集或目标表")
+        self._render_bindings()
+        self.detail_tabs.setCurrentIndex(0)
+        return False
+
+    def _discard_mapping_draft(self):
+        if self._busy:
+            return
+        self._editor_state = None
+        self._sync_mapping_editor()
+        self._render_navigation()
+        self.status.setText("已撤销当前未应用的选择，已建立的对应关系保持原值")
+
+    def _sync_mapping_editor(self):
+        key = self._source_field_key
+        field = next((field for field in self._fields if field["key"] == key), {})
+        binding = self._bindings.get(key) or {}
+        target = self.target_combo.currentData() or {}
+        state = (self.source_combo.currentData(), (self.dataset_combo.currentData() or {}).get("id"),
+                 target.get("doc_key"), target.get("tab_id"), key, _text(binding))
+        self._editing_pair = True
+        if state != self._editor_state:
+            self._editor_state = state
+            self._target_field_id = str(binding.get("target") or "")
+            self.rule_combo.setCurrentIndex(max(0, self.rule_combo.findData(binding.get("rule") or "original")))
+            self.rule_argument.setText(str(binding.get("argument") or ""))
+        pending = self._pending_target_field
+        if pending and pending[:2] == (target.get("doc_key"), target.get("tab_id")):
+            self._target_field_id = pending[2]
+            self._pending_target_field = None
+        column = next((column for column in target.get("columns") or []
+                       if str(column.get("fieldID") or column.get("id")) == self._target_field_id), {})
+        self.mapping_source.setText(field.get("label") or key)
+        self.mapping_source.setToolTip(f"{field.get('label') or key} [{key}]\n{field.get('kind') or ''}")
+        title = column.get("fieldTitle") or column.get("name") or self._target_field_id
+        self.mapping_target.setText(str(title))
+        self.mapping_target.setToolTip(f"{title} [{self._target_field_id}]")
+        self.target_browser.select_node(self._node_id("target-field",
+            target.get("doc_key") or "", target.get("tab_id") or "", self._target_field_id))
+        self._editing_pair = False
+        self._refresh_pair_values()
+        self._mapping_draft_changed()
+
+    def _has_mapping_draft(self):
+        if not self._source_field_key or not self._target_field_id:
+            return False
+        binding = self._bindings.get(self._source_field_key) or {}
+        return (str(binding.get("target") or "") != self._target_field_id
+                or (binding.get("rule") or "original") != self.rule_combo.currentData()
+                or str(binding.get("argument") or "") != self.rule_argument.text())
+
+    def _mapping_draft_changed(self, *_args):
+        if self._editing_pair:
+            return
+        binding = self._bindings.get(self._source_field_key)
+        dirty = self._has_mapping_draft()
+        self.pair_status.setText(
+            "当前选择尚未应用，点击“建立对应”后重新生成校对结果" if dirty else
+            "已建立对应；下方列出本方案的全部对应关系" if binding else
+            "在左侧选来源字段，在右侧选目标列，再建立对应")
+        self.apply_binding_btn.setText("更新对应" if binding else "建立对应")
+        self.apply_binding_btn.setEnabled(not self._busy and dirty)
+        self.remove_binding_btn.setEnabled(not self._busy and bool(binding))
+        self.discard_binding_btn.setVisible(dirty)
+        self._refresh_pair_values()
+        self._update_buttons()
+
+    def _refresh_pair_values(self, *_args):
+        field = next((field for field in self._fields if field["key"] == self._source_field_key), {})
+        records = (self._preview or {}).get("details") or []
+        self.value_row.blockSignals(True)
+        self.value_row.setMaximum(max(1, len(records)))
+        self.value_row.setVisible(bool(records) and not self._has_mapping_draft())
+        self.value_row.blockSignals(False)
+        binding = self._bindings.get(self._source_field_key) or {}
+        column = next((column for column in (self.target_combo.currentData() or {}).get("columns") or []
+                       if str(column.get("fieldID") or column.get("id")) == str(binding.get("target"))), {})
+        title = column.get("fieldTitle") or column.get("name") or ""
+        if records and binding and not self._has_mapping_draft():
+            record = records[min(self.value_row.value() - 1, len(records) - 1)]
+            self.source_value_label.setText("已校对行的来源原值")
+            self.source_value.setPlainText(_text((record.get("source") or {}).get(title)))
+            final = record.get("final") or {}
+            self.final_value.setPlainText(_text(final[title]) if title in final else
+                "此行未生成该列的最终值，请查看逐行结果中的错误")
+        else:
+            self.source_value_label.setText("来源字段样例（可能截断）")
+            self.source_value.setPlainText(_text(field.get("sample")))
+            self.final_value.setPlainText("先应用对应并生成校对结果，显示实际转换后的值")
+
+    def _bind_selected(self):
+        if self._busy or not self._has_mapping_draft():
+            return
+        key, fid = self._source_field_key, self._target_field_id
+        if key not in {field["key"] for field in self._fields}:
+            self.status.setText("来源字段已失效，请重读来源后选择")
+            return
+        columns = (self.target_combo.currentData() or {}).get("columns") or []
+        column = next((column for column in columns
+                       if str(column.get("fieldID") or column.get("id")) == fid), None)
+        if column is None or (self._business_request is not None and int(column.get("fieldType") or 0) == 5):
+            self.status.setText("请选择有效的腾讯目标列；图片使用单独的附件对应")
+            return
+        if any(str(binding.get("target")) == fid and source != key
+               for source, binding in self._bindings.items()):
+            self.status.setText("此腾讯列已有来源对应，请先在下方选中并取消原对应，再建立新的对应")
+            return
+        self._bindings[key] = {**(self._bindings.get(key) or {}), "source": key, "target": fid,
+                               "rule": self.rule_combo.currentData() or "original",
+                               "argument": self.rule_argument.text()}
+        self._invalidate("字段对应已更新，请重新生成校对结果")
+        self._render_bindings()
+
+    def _unbind_selected(self):
+        if self._busy or self._source_field_key not in self._bindings:
+            return
+        self._bindings.pop(self._source_field_key)
+        self._invalidate("字段对应已取消，请重新生成校对结果")
+        self._render_bindings()
 
     def _run(self, work, done, message):
         if self._busy or self._closed:
@@ -343,9 +754,11 @@ class TcDocProofreadPanel(QWidget):
                 return
             self._set_busy(False)
             if self._cancel.is_set():
+                self._pending_target_field = None
                 self.status.setText("任务已取消")
                 return
             if error:
+                self._pending_target_field = None
                 self.status.setText(f"任务未完成：{error}")
                 return
             try:
@@ -380,19 +793,30 @@ class TcDocProofreadPanel(QWidget):
             "沿用原自动获取与字段对应作为当前默认；可调整后再保存方案")
 
     def _update_buttons(self, *_args):
+        draft = self._has_mapping_draft()
         self.handoff_btn.setEnabled(
-            not self._busy and bool(self._preview)
+            not self._busy and not draft and bool(self._preview)
             and not bool((self._preview or {}).get("errors"))
             and (self._business_request is not None
                  or bool((self.target_combo.currentData() or {}).get("writable")))
             and self.target_check.isChecked() and self.proof_check.isChecked())
-        self.proof_check.setEnabled(not self._busy and self._preview is not None)
+        self.proof_check.setEnabled(not self._busy and not draft and self._preview is not None)
+        self.preview_btn.setEnabled(not self._busy and not draft)
+        self.preview_btn.setToolTip("请先应用当前字段选择，再生成校对结果" if draft else "生成完整逐行原值、最终值与差异")
+        self.apply_binding_btn.setEnabled(not self._busy and draft)
+        self.remove_binding_btn.setEnabled(not self._busy and self._source_field_key in self._bindings)
+        self.save_btn.setEnabled(not self._busy and not draft and self._business_request is None)
+        self.defaults_btn.setEnabled(not self._busy and not draft)
+        self.discard_binding_btn.setEnabled(not self._busy and draft)
+        for widget in (self.plan_combo, self.plan_name, self.delete_btn, self.reload_btn, self.refresh_btn):
+            widget.setEnabled(not self._busy and not draft and self._business_request is None)
 
     def _invalidate(self, message="来源或规则已变化，请重新校对"):
         if self._loading:
             return
         self._revision += 1
         self._preview = None
+        self._refresh_pair_values()
         self.proof_check.setChecked(False)
         self._result_page = self._action_page = 1
         self._render_results()
@@ -416,6 +840,12 @@ class TcDocProofreadPanel(QWidget):
 
         def done(result):
             catalog, targets, plans = result
+            doc_key = self._document_context.get("doc_key")
+            if doc_key:
+                targets = [target for target in targets if target.get("doc_key") == doc_key]
+                plans = [plan for plan in plans
+                         if (plan.get("target") or {}).get("doc_key") == doc_key]
+            self._catalog = list(catalog)
             self._targets, self._plans = targets, plans
             self._loading = True
             self.source_combo.clear()
@@ -425,27 +855,47 @@ class TcDocProofreadPanel(QWidget):
             if self._context_dataset is not None:
                 self.source_combo.addItem("当前中间层候选行", "bridge-context")
             index = self.source_combo.findData(current_source)
-            self.source_combo.setCurrentIndex(max(0, index))
+            self.source_combo.setCurrentIndex(index)
             self.target_combo.clear()
             for target in targets:
                 scope = "可交接" if target.get("writable") else "只读"
                 self.target_combo.addItem(
                     f"{target.get('doc_name') or target.get('doc_key')} · "
                     f"{target.get('tab_name') or '未命名表'} [{target.get('tab_id')}] · {scope}", target)
-            self._select_target(self._context_target or current_target)
+            desired = (current_target if not doc_key or current_target.get("doc_key") == doc_key else {})
+            desired = desired or self._context_target or self._document_context
+            self._select_target(desired)
             self._fill_plans()
+            self.dataset_combo.clear()
+            self.row_name_combo.clear()
             self._loading = False
             self._datasets, self._fields, self._bindings = [], [], {}
             self._target_changed()
-            if not targets:
-                self.target_info.setText("暂无腾讯表快照；请先到“表格同步”抓取目标表，再返回刷新目录")
-            self._load_source()
+            if targets and desired.get("tab_id") and self.target_combo.currentIndex() < 0:
+                self.target_info.setText(
+                    f"文档：{self._document_context.get('doc_name') or desired.get('doc_name') or doc_key}"
+                    f" [{doc_key or desired.get('doc_key')}]\n指定子表 [{desired['tab_id']}] 没有本地快照；"
+                    "请先同步该表，未自动选择其它子表")
+            elif not targets:
+                self.target_info.setText(
+                    f"当前文档《{self._document_context.get('doc_name') or doc_key}》[{doc_key}]暂无腾讯表快照；"
+                    "请先在主页面同步此文档的表格，再返回刷新目录" if doc_key else
+                    "暂无腾讯表快照；请先到“表格同步”抓取目标表，再返回刷新目录")
+            if self.source_combo.currentIndex() >= 0:
+                self._load_source()
+            else:
+                self.source_path.setText("尚未选择 A 来源\n请在左侧选择需要校对的功能")
+                self.status.setText("目录已载入，请在左侧选择 A 来源功能后读取数据")
 
         self._run(lambda: (service.catalog(), service.targets(cancel=self._cancel.is_set),
                            service.list_plans()),
                   done, "正在读取业务来源、腾讯本地表快照与校对方案…")
 
     def _fill_plans(self, selected=""):
+        doc_key = self._document_context.get("doc_key")
+        if doc_key:
+            self._plans = [plan for plan in self._plans
+                           if (plan.get("target") or {}).get("doc_key") == doc_key]
         self.plan_combo.blockSignals(True)
         self.plan_combo.clear()
         self.plan_combo.addItem("新建校对方案", None)
@@ -468,6 +918,8 @@ class TcDocProofreadPanel(QWidget):
             return
         self._invalidate("正在读取业务来源")
         self._bindings, self._fields, self._datasets = {}, [], []
+        self._source_field_key = self._target_field_id = ""
+        self._pending_target_field = None
         self._default_state = None
         self.dataset_combo.blockSignals(True)
         self.dataset_combo.clear()
@@ -477,8 +929,26 @@ class TcDocProofreadPanel(QWidget):
         self.row_name_combo.blockSignals(False)
         self.source_path.setText(f"当前来源：{self.source_combo.currentText()}\n正在读取数据集与字段")
         self._render_bindings()
+        revision = self._revision
+        source_caption = self.source_combo.currentText()
+        progress_time = [float("-inf")]
+
+        def report_progress(text):
+            now = time.monotonic()
+            if self._cancel.is_set() or now - progress_time[0] < 0.2:
+                return
+            progress_time[0] = now
+            message = str(text)
+
+            def show_progress():
+                if (not self._closed and self._busy and not self._cancel.is_set()
+                        and revision == self._revision):
+                    self.status.setText(message)
+                    self.source_path.setText(f"当前来源：{source_caption}\n{message}")
+
+            post_to_main(show_progress)
         if source_id == "bridge-context":
-            desired = self._context_target or {}
+            desired = {**(self._context_target or {}), **(self.target_combo.currentData() or {})}
             snapshot = next((target for target in self._targets
                              if target.get("doc_key") == desired.get("doc_key")
                              and target.get("tab_id") == desired.get("tab_id")), {})
@@ -495,7 +965,7 @@ class TcDocProofreadPanel(QWidget):
                 return [legacy["dataset"]], legacy["plan"]
             datasets = service.load_source(
                 source_id, cancel=self._cancel.is_set,
-                progress=lambda text: post_to_main(self.status.setText, str(text)))
+                progress=report_progress)
             return datasets, None
 
         def done(result):
@@ -538,6 +1008,7 @@ class TcDocProofreadPanel(QWidget):
         self.row_name_combo.blockSignals(True)
         self.row_name_combo.clear()
         self.row_name_combo.blockSignals(False)
+        self._render_bindings()
         self.source_path.setText(
             f"左侧功能位置：{dataset.get('function_path') or '未定位'}"
             f"\n数据集：{dataset.get('name') or '无数据集'} · {dataset.get('format') or ''}"
@@ -551,15 +1022,20 @@ class TcDocProofreadPanel(QWidget):
 
         pending = copy.deepcopy(self._pending_plan)
         target = copy.deepcopy(self.target_combo.currentData() or {})
+        missing_plan_target = False
         if pending:
             desired = pending.get("target") or {}
             target = copy.deepcopy(next((item for item in self._targets
                 if item.get("doc_key") == desired.get("doc_key")
-                and item.get("tab_id") == desired.get("tab_id")), target))
+                and item.get("tab_id") == desired.get("tab_id")), {}))
+            if not target:
+                missing_plan_target = True
+                self._pending_plan = pending = None
+                self._select_target(desired)
 
         def work():
             fields = service.fields(dataset, target=target, cancel=self._cancel.is_set)
-            defaults = None if pending else service.default_plan(
+            defaults = None if pending or not target else service.default_plan(
                 dataset, target, cancel=self._cancel.is_set)
             return fields, defaults
 
@@ -586,6 +1062,8 @@ class TcDocProofreadPanel(QWidget):
             if state or not row_count:
                 self.status.setText(
                     f"{state or '来源无可读记录'}：{dataset.get('message') or '暂无可映射数据'}")
+            elif missing_plan_target:
+                self.status.setText("方案目标表没有本地快照，未载入字段对应；请先同步原目标表")
             else:
                 self.status.setText(
                     f"来源已读取：{row_count} 行，{len(fields)} 个字段；请选择目标并校对规则")
@@ -618,6 +1096,7 @@ class TcDocProofreadPanel(QWidget):
             else "未找到可沿用的字段对应，请选择来源字段与腾讯目标字段")
 
     def _apply_rule_plan(self, plan, *, is_default=False):
+        self._editor_state = None
         self._bindings = {b["source"]: dict(b) for b in plan.get("bindings") or []}
         self._fill_match_fields(plan.get("match_field") or "")
         self.row_name_combo.setCurrentIndex(
@@ -679,11 +1158,18 @@ class TcDocProofreadPanel(QWidget):
         index = next((i for i, target in enumerate(self._targets)
                       if target.get("doc_key") == desired.get("doc_key")
                       and target.get("tab_id") == desired.get("tab_id")), -1)
-        self.target_combo.setCurrentIndex(index if index >= 0 else (0 if self._targets else -1))
+        self.target_combo.setCurrentIndex(index)
         self._target_caption()
+        return index >= 0
 
     def _target_caption(self):
         target = self.target_combo.currentData() or {}
+        if not target:
+            document = self._document_context
+            self.target_info.setText(
+                f"文档：{document.get('doc_name') or '尚未选择'} [{document.get('doc_key') or '—'}]"
+                "\n尚未选择目标子表；请在右侧展开该文档并选择子表，再建立字段对应")
+            return
         scope = ("本次业务目标，交接前核验" if self._business_request is not None else
                  "允许交接" if target.get("writable") else "只读预览，不允许交接写回")
         self.target_info.setText(
@@ -696,6 +1182,8 @@ class TcDocProofreadPanel(QWidget):
             return
         self.target_check.setChecked(False)
         self._bindings = {}
+        self._target_field_id = ""
+        self._pending_target_field = None
         self._default_state = None
         self._target_caption()
         self._fill_match_fields()
@@ -747,96 +1235,58 @@ class TcDocProofreadPanel(QWidget):
         table = self.binding_table
         targets = {str(field.get("fieldID") or field.get("id")): field
                    for field in (self.target_combo.currentData() or {}).get("columns") or []}
+        fields = {field["key"]: field for field in self._fields}
 
-        def value(field, column):
-            binding = self._bindings.get(field["key"]) or {}
-            if column == 1:
-                return field.get("label") or field["key"]
-            if column == 2:
-                return service.RULES.get(binding.get("rule"), "")
-            if column == 3:
-                return binding.get("argument") or ""
+        def values(binding):
+            key = binding.get("source") or ""
+            field = fields.get(key) or {}
             target = targets.get(str(binding.get("target"))) or {}
-            return target.get("fieldTitle") or target.get("name") or ""
+            return [field.get("label") or key,
+                    service.RULES.get(binding.get("rule"), binding.get("rule") or "")
+                    + (f" · {binding['argument']}" if binding.get("argument") else ""),
+                    target.get("fieldTitle") or target.get("name")
+                    or f"目标列失效 [{binding.get('target') or '未选择'}]"]
 
-        fields = self._ordered(self._fields, table, value)
-        fields = self._slice(fields, "binding")
+        records = self._ordered(list(self._bindings.values()), table, lambda b, c: values(b)[c])
+        records = self._slice(records, "binding")
+        if self._source_field_key not in fields and self._source_field_key not in self._bindings:
+            self._source_field_key = next((key for key in self._bindings if key in fields),
+                                          next(iter(fields), ""))
         self._loading = True
+        table.blockSignals(True)
         table.setRowCount(0)
-        table.setRowCount(len(fields))
-        for row, field in enumerate(fields):
-            key = field["key"]
-            binding = self._bindings.get(key) or {}
-            check = QTableWidgetItem()
-            check.setData(Qt.UserRole, key)
-            check.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable)
-            check.setCheckState(Qt.Checked if binding else Qt.Unchecked)
-            table.setItem(row, 0, check)
-            caption = f"{field.get('label') or key} [{key}] · {_text(field.get('sample'))}"
-            item = QTableWidgetItem(caption)
-            item.setToolTip(
-                f"字段：{key}\n类型：{field.get('kind') or ''}\n"
-                f"有值：{field.get('present', 0)}/{field.get('total', 0)}\n数据示例：{_text(field.get('sample'))}")
-            table.setItem(row, 1, item)
-            rule = self._combo()
-            rule.setMinimumWidth(80)
-            rule.setEditable(False)
-            for value, label in service.RULES.items():
-                rule.addItem(label, value)
-            rule.setCurrentIndex(max(0, rule.findData(binding.get("rule") or "original")))
-            rule.setToolTip("参数用于列表分隔符、日期格式或默认值；请以逐行最终值为准")
-            rule.currentIndexChanged.connect(
-                lambda _i, k=key, w=rule: self._binding_value(k, "rule", w.currentData()))
-            table.setCellWidget(row, 2, rule)
-            argument = QLineEdit(str(binding.get("argument") or ""))
-            argument.setPlaceholderText("可留空")
-            argument.textChanged.connect(lambda value, k=key: self._binding_value(k, "argument", value))
-            table.setCellWidget(row, 3, argument)
-            target_combo = self._combo()
-            target_combo.setMinimumWidth(100)
-            target_combo.addItem("选择目标字段", "")
-            for target in (self.target_combo.currentData() or {}).get("columns") or []:
-                if self._business_request is not None and int(target.get("fieldType") or 0) == 5:
-                    continue
-                fid = target.get("fieldID") or target.get("id")
-                title = target.get("fieldTitle") or target.get("name") or fid
-                target_combo.addItem(f"{title} [{fid}]", fid)
-            target_combo.setCurrentIndex(max(0, target_combo.findData(binding.get("target") or "")))
-            target_combo.setToolTip(target_combo.currentText())
-            target_combo.currentIndexChanged.connect(
-                lambda _i, k=key, w=target_combo: self._binding_value(k, "target", w.currentData()))
-            table.setCellWidget(row, 4, target_combo)
+        table.setRowCount(len(records))
+        for row, binding in enumerate(records):
+            self._fill_values(table, row, values(binding))
+            key = binding.get("source") or ""
+            table.item(row, 0).setData(Qt.UserRole, key)
+            table.item(row, 0).setToolTip(f"{values(binding)[0]} [{key}]")
+            if key == self._source_field_key:
+                table.selectRow(row)
+        table.blockSignals(False)
         self._loading = False
         table_columns.fit_table_columns(table)
+        self._sync_mapping_editor()
+        self._render_navigation()
 
-    def _binding_checked(self, item):
-        if self._loading or item.column() != 0:
+    def _binding_row_selected(self):
+        if self._loading or self._busy:
             return
-        key = item.data(Qt.UserRole)
-        if item.checkState() == Qt.Checked:
-            row = item.row()
-            self._bindings[key] = {"source": key,
-                "rule": self.binding_table.cellWidget(row, 2).currentData(),
-                "argument": self.binding_table.cellWidget(row, 3).text(),
-                "target": self.binding_table.cellWidget(row, 4).currentData() or ""}
-        else:
-            self._bindings.pop(key, None)
-        self._invalidate()
+        item = self.binding_table.item(self.binding_table.currentRow(), 0)
+        if item is not None:
+            self._select_source_field(item.data(Qt.UserRole))
+            target = self.target_combo.currentData() or {}
+            self.target_browser.select_node(self._node_id("target-field",
+                target.get("doc_key") or "", target.get("tab_id") or "", self._target_field_id))
 
     def _binding_value(self, key, name, value):
-        if self._loading:
+        if self._loading or self._busy:
             return
         binding = self._bindings.setdefault(
             key, {"source": key, "target": "", "rule": "original", "argument": ""})
         binding[name] = value or ""
-        self._loading = True
-        for row in range(self.binding_table.rowCount()):
-            item = self.binding_table.item(row, 0)
-            if item.data(Qt.UserRole) == key:
-                item.setCheckState(Qt.Checked)
-                break
-        self._loading = False
         self._invalidate()
+        self._render_bindings()
 
     def _plan(self):
         current = self.plan_combo.currentData() or {}
@@ -853,6 +1303,9 @@ class TcDocProofreadPanel(QWidget):
                 "row_name_source": self.row_name_combo.currentData() or ""}
 
     def _run_preview(self):
+        if self._has_mapping_draft():
+            self.status.setText("请先点击“建立对应”或“更新对应”，再生成校对结果")
+            return
         dataset, target = self.dataset_combo.currentData(), self.target_combo.currentData()
         if not dataset or not target:
             self.status.setText("请先读取A来源并选择腾讯目标表")
@@ -872,6 +1325,7 @@ class TcDocProofreadPanel(QWidget):
             if revision != self._revision:
                 return
             self._preview = preview
+            self._refresh_pair_values()
             self._render_results()
             self._render_actions()
             errors = preview.get("errors") or []
@@ -937,7 +1391,8 @@ class TcDocProofreadPanel(QWidget):
             table.setItem(row, col, item)
 
     def _handoff(self):
-        if not self._preview or not self.proof_check.isChecked() or not self.target_check.isChecked():
+        if (self._has_mapping_draft() or not self._preview
+                or not self.proof_check.isChecked() or not self.target_check.isChecked()):
             return
         preview, revision = self._preview, self._revision
 
@@ -956,6 +1411,15 @@ class TcDocProofreadPanel(QWidget):
         if self._loading or self._busy or self._business_request is not None:
             return
         plan = self.plan_combo.currentData()
+        if plan and not any(
+                (target.get("doc_key"), target.get("tab_id")) ==
+                ((plan.get("target") or {}).get("doc_key"),
+                 (plan.get("target") or {}).get("tab_id")) for target in self._targets):
+            self.plan_combo.blockSignals(True)
+            self.plan_combo.setCurrentIndex(0)
+            self.plan_combo.blockSignals(False)
+            self.status.setText("方案目标表不在当前文档快照中，未载入；请回到原文档并同步该表")
+            return
         self._invalidate("校对方案已变化，请重新校对")
         if not plan:
             self.plan_name.clear()
@@ -975,6 +1439,9 @@ class TcDocProofreadPanel(QWidget):
 
     def _save_plan(self):
         if self._business_request is not None:
+            return
+        if self._has_mapping_draft():
+            self.status.setText("请先应用当前字段对应，再保存方案")
             return
         plan = self._plan()
         if not plan["name"]:
@@ -1067,8 +1534,11 @@ class TcDocProofreadPanel(QWidget):
         if self._busy:
             self.status.setText("已有校对任务，请先取消或等待任务完成后切换来源")
             return False
+        if not self._allow_mapping_navigation():
+            return False
         self.page.invalidate_proofread_handoff(self._business_request["request_id"])
         self._business_request = None
+        self._pending_target_field = None
         self._context_target = self._context_dataset = self._pending_plan = None
         self._targets, self._datasets, self._fields, self._bindings = [], [], [], {}
         self._default_state = None
@@ -1097,9 +1567,12 @@ class TcDocProofreadPanel(QWidget):
                 or not isinstance(request.get("plan"), dict) or not isinstance(request.get("target"), dict)):
             self.status.setText("业务校对请求不完整，请从原功能重新进入")
             return False
+        if not self._allow_mapping_navigation():
+            return False
         if self._business_request is not None:
             self.page.invalidate_proofread_handoff(self._business_request["request_id"])
         self._business_request = frozen = copy.deepcopy(request)
+        self._pending_target_field = None
         dataset, target, plan = frozen["dataset"], frozen["target"], frozen["plan"]
         self._context_target = self._context_dataset = self._pending_plan = None
         self._datasets, self._targets, self._fields, self._bindings = [dataset], [target], [], {}
@@ -1150,14 +1623,54 @@ class TcDocProofreadPanel(QWidget):
         return self._run(lambda: service.fields(dataset, cancel=self._cancel.is_set),
                          done, "正在整理冻结来源字段，不重新读取旧对应…")
 
+    def set_document_context(self, doc, tab_id=""):
+        """普通入口沿用主页面文档；不把目录首项当作用户选择。"""
+        doc = doc or {}
+        key = str(doc.get("key") or doc.get("doc_key") or "")
+        if not key:
+            self.status.setText("主页面尚未选择腾讯文档，请先选择需要校对的文档")
+            return False
+        tab_id = str(tab_id or "")
+        same_document = self._document_context.get("doc_key") == key
+        current = self.target_combo.currentData() or {}
+        ordinary = self._business_request is None and self._context_dataset is None
+        if (same_document and ordinary and self._catalog
+                and (not tab_id or current.get("tab_id") == tab_id)):
+            return True
+        if self._busy:
+            self.status.setText("已有校对任务，请先取消或等待完成后再切换目标文档")
+            return False
+        if self._business_request is None and not self._allow_mapping_navigation():
+            return False
+        if not self.clear_business_context():
+            return False
+        self._document_context = {"doc_key": key,
+                                  "doc_name": str(doc.get("name") or doc.get("doc_name") or key),
+                                  "tab_id": tab_id}
+        self._context_target = self._context_dataset = self._pending_plan = None
+        self.plan_combo.blockSignals(True)
+        self.plan_combo.setCurrentIndex(0)
+        self.plan_combo.blockSignals(False)
+        self.plan_name.clear()
+        # Only an explicit, current-page tab may preselect a child table.
+        self._loading = True
+        self.target_combo.setCurrentIndex(-1)
+        self._loading = False
+        self.refresh()
+        return True
+
     def set_context(self, target, rows, evidence=None):
         """接受中间层内存候选行，不要求用户导出再选择文件。"""
         if self._busy:
             self.status.setText("已有读取任务，请先取消或等待读取完成后重新进入校对")
             return False
+        if self._business_request is None and not self._allow_mapping_navigation():
+            return False
         if not self.clear_business_context():
             return False
         self._context_target = dict(target or {})
+        self._document_context = {key: self._context_target.get(key) or ""
+                                  for key in ("doc_key", "doc_name", "tab_id")}
         self.plan_combo.blockSignals(True)
         self.plan_combo.setCurrentIndex(0)
         self.plan_combo.blockSignals(False)
@@ -1182,7 +1695,11 @@ class TcDocProofreadPanel(QWidget):
         self._select_target(self._context_target)
         self._loading = False
         self._pending_plan = None
-        if not self._targets:
+        if (not self._targets or any(item.get("doc_key") != self._document_context["doc_key"]
+                                     for item in self._targets)
+                or not any((item.get("doc_key"), item.get("tab_id")) ==
+                           (self._context_target.get("doc_key"), self._context_target.get("tab_id"))
+                           for item in self._targets)):
             self.refresh()
         else:
             self._load_source()

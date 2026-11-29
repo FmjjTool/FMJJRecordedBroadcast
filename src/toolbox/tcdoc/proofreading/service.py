@@ -93,9 +93,30 @@ def delete_plan(identifier, *, root=None):
 def load_source(source_id, *, roots=None, cancel=None, progress=None):
     from . import sources
     result = sources.load_source(source_id, roots=roots, cancel=cancel, progress=progress)
-    for dataset in result:
+    last_progress = 0.0
+
+    def notify(message, *, force=False):
+        nonlocal last_progress
+        now = time.monotonic()
+        if progress is not None and (force or now - last_progress >= 0.2):
+            sources._notify(progress, message)
+            last_progress = now
+
+    for number, dataset in enumerate(result, 1):
         _check(cancel)
-        dataset["rows"] = [_clean(row) for row in dataset.get("rows", [])]
+        rows = dataset.get("rows", [])
+        label = str(dataset.get("name") or dataset.get("id") or "记录")
+        stage = f"正在整理数据集：{number}/{len(result)} · {label}"
+        notify(f"{stage}（0/{len(rows)} 行）", force=True)
+        cleaned = []
+        for index, row in enumerate(rows):
+            if index % 100 == 0:
+                _check(cancel)
+                notify(f"{stage}（{index}/{len(rows)} 行）")
+            cleaned.append(_clean(row))
+        _check(cancel)
+        dataset["rows"] = cleaned
+        notify(f"{stage}（{len(rows)}/{len(rows)} 行）", force=True)
     if source_id == "music_info":
         albums, album_evidence = [], []
         for dataset in result:
@@ -113,12 +134,29 @@ def load_source(source_id, *, roots=None, cancel=None, progress=None):
                 for evidence in album_evidence:
                     if evidence not in dataset.setdefault("evidence", []):
                         dataset["evidence"].append(evidence)
-    for dataset in result:
+    encoder = json.JSONEncoder(ensure_ascii=False, sort_keys=True,
+                               separators=(",", ":"), allow_nan=False)
+    for number, dataset in enumerate(result, 1):
         _check(cancel)
-        dataset["signature"] = _digest({"id": dataset.get("id"),
-                                         "rows": dataset["rows"],
-                                         "automatic_context": dataset.get("automatic_context"),
-                                         "evidence": dataset.get("evidence", [])})
+        label = str(dataset.get("name") or dataset.get("id") or "记录")
+        stage = f"正在校验数据集签名：{number}/{len(result)} · {label}"
+        notify(stage, force=True)
+        digest, byte_count = hashlib.sha256(), 0
+        payload = {"id": dataset.get("id"), "rows": dataset["rows"],
+                   "automatic_context": dataset.get("automatic_context"),
+                   "evidence": dataset.get("evidence", [])}
+        # Preserve the former canonical JSON bytes without retaining the entire
+        # serialized dataset, and allow cancellation between encoding chunks.
+        for index, chunk in enumerate(encoder.iterencode(payload)):
+            if index % 256 == 0:
+                _check(cancel)
+                notify(f"{stage}（已校验 {byte_count} 字节）")
+            encoded = chunk.encode("utf-8")
+            digest.update(encoded)
+            byte_count += len(encoded)
+        _check(cancel)
+        dataset["signature"] = digest.hexdigest()
+        notify(f"{stage}（已校验 {byte_count} 字节）", force=True)
     return result
 
 
