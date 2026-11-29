@@ -34,7 +34,9 @@ def _saved_dir() -> Path:
     return Path(get_export_subdir("livestream_summary"))
 
 
-def overview() -> dict:
+def overview(rel: str = "") -> dict:
+    if not isinstance(rel, str) or len(rel) > 4096:
+        raise ValueError("转录文件路径无效")
     cfg = load_convert_config()
     work = str(cfg.get("work_dir") or "").strip()
     transcripts = []
@@ -45,14 +47,26 @@ def overview() -> dict:
             except OSError:
                 continue
             try:
-                rel = path.relative_to(Path(work)).as_posix()
+                source_rel = path.relative_to(Path(work)).as_posix()
             except ValueError:
-                rel = path.name
+                source_rel = path.name
             transcripts.append({
                 "name": path.name,
-                "rel": rel,
+                "rel": source_rel,
                 "size": int(stat.st_size),
                 "mtime": _ts(stat.st_mtime),
+            })
+    if rel:
+        target = _transcript_path(rel)
+        target_rel = target.relative_to(Path(work).resolve()).as_posix()
+        if not any(item["rel"] == target_rel for item in transcripts):
+            try:
+                stat = target.stat()
+            except OSError:
+                raise ValueError("转录文件无法读取，请重新选择") from None
+            transcripts.append({
+                "name": target.name, "rel": target_rel,
+                "size": int(stat.st_size), "mtime": _ts(stat.st_mtime),
             })
     saved = []
     out_dir = _saved_dir()
@@ -122,7 +136,7 @@ def saved_text(name: str) -> dict:
         text = target.read_text(encoding="utf-8", errors="ignore")
     except OSError as exc:
         raise ValueError("总结文件读取失败") from exc
-    return {"name": target.name, "text": text}
+    return {"name": target.name, "source_name": target.name, "text": text}
 
 
 def settings_snapshot() -> dict:
@@ -233,6 +247,34 @@ def check_transcript(rel: str) -> None:
     _transcript_path(rel)
 
 
+def prepare_tcdoc(payload: dict) -> dict:
+    """仅准备直播记录 AI 摘要的候选与实时旧值，不接受任意目标。"""
+    from toolbox.livestream_summary import tcdoc
+    text = payload.get("text", "")
+    source_name = payload.get("source_name", "")
+    query = payload.get("query", "")
+    if (not isinstance(text, str) or not text.strip()
+            or len(text.encode("utf-8")) > _MAX_TEXT):
+        raise ValueError("总结正文为空或超过 512KB")
+    if not isinstance(source_name, str) or len(source_name) > 512:
+        raise ValueError("总结文件名无效")
+    if not isinstance(query, str) or len(query) > 200:
+        raise ValueError("直播记录查询条件过长")
+    return tcdoc.prepare(text, source_name=source_name, query=query)
+
+
+def apply_tcdoc(payload: dict) -> dict:
+    from toolbox.livestream_summary import tcdoc
+    preview_id = payload.get("preview_id", "")
+    record_id = payload.get("record_id", "")
+    if (not isinstance(preview_id, str) or not preview_id or len(preview_id) > 128
+            or not isinstance(record_id, str) or not record_id or len(record_id) > 256):
+        raise ValueError("请重新预览并选择直播记录")
+    if payload.get("confirmed") is not True:
+        raise ValueError("请确认本次 AI 摘要替换")
+    return tcdoc.apply(preview_id, record_id, confirmed=True)
+
+
 def run_summary(payload: dict, on_log=None, is_cancelled=None, on_progress=None) -> dict:
     log = on_log or (lambda _msg: None)
     settings = ls_config.load_settings()
@@ -290,6 +332,7 @@ def run_summary(payload: dict, on_log=None, is_cancelled=None, on_progress=None)
     return {
         "name": target.name,
         "path": str(target),
+        "source_name": source.name,
         "text": result.text,
         "stats": stats,
         "problems": list(result.problems or []),

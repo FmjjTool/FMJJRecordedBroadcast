@@ -19,7 +19,7 @@ from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
+    QInputDialog, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
     QVBoxLayout, QWidget,
 )
 
@@ -47,6 +47,9 @@ class LivestreamSummaryPage(BasePage):
         self._local_refreshing = False
         self._source: Path | None = None
         self._result_text = ""
+        self._result_source: Path | None = None
+        self._result_problems = []
+        self._transfer_windows = []
         self._icons: list[tuple[QWidget, str, str]] = []
         self._task_id = 0
         self._task_started: float | None = None
@@ -355,6 +358,13 @@ class LivestreamSummaryPage(BasePage):
         self.export_btn.clicked.connect(self._export_result)
         self._register_icon(self.export_btn, "download")
         row.addWidget(self.export_btn)
+        self.transfer_btn = QPushButton("转发腾讯文档…")
+        self.transfer_btn.setProperty("variant", "secondary")
+        self.transfer_btn.setToolTip("选择直播记录，预览并确认写入 AI 摘要")
+        self.transfer_btn.setEnabled(False)
+        self.transfer_btn.clicked.connect(self._transfer_result)
+        self._register_icon(self.transfer_btn, "upload")
+        row.addWidget(self.transfer_btn)
         row.addStretch(1)
         self.result_stats = QLabel("")
         self.result_stats.setProperty("role", "caption")
@@ -534,6 +544,9 @@ class LivestreamSummaryPage(BasePage):
 
     def _sync_mode(self, *_args, refresh_key: bool = True):
         mode = self.mode_combo.currentData()
+        self.file_combo.setEnabled(not self._running)
+        self.transfer_btn.setEnabled(
+            bool(self._result_text) and not self._result_problems and not self._running)
         ai = mode == "ai"
         self.model_box.setVisible(ai)
         self.model_box.setEnabled(ai and not self._running)
@@ -626,6 +639,59 @@ class LivestreamSummaryPage(BasePage):
 
     # ==================== 文件 ====================
 
+    def open_transcripts(self, paths, auto_start: bool = True) -> bool:
+        """接收本次转录的精确路径；整批完成后明确选择一场总结。"""
+        if self._running or self._fetching_models:
+            self.app.toast("直播总结正在进行中，请结束当前任务后再交接", "warning")
+            return False
+        work = str(getattr(self.app, "work_dir", "") or "").strip()
+        if not work:
+            self.app.toast("未设置工作文件夹，无法交接转录", "warning")
+            return False
+        root = Path(work).resolve()
+        sources = []
+        for value in paths:
+            try:
+                path = Path(value).resolve()
+                path.relative_to(root)
+                if path.suffix.lower() not in (".txt", ".srt") or not path.is_file():
+                    raise ValueError("转录文件不可用")
+                if not path.stat().st_size:
+                    raise ValueError("转录文件为空")
+            except (OSError, ValueError, RuntimeError):
+                self._append_log("已跳过不可用或不在工作文件夹内的转录")
+                continue
+            if path not in sources:
+                sources.append(path)
+        if not sources:
+            self.app.toast("本次没有工作文件夹内可用的转录文件", "warning")
+            return False
+        selected = sources[0]
+        if len(sources) > 1:
+            labels = [self._display_name(path, root) for path in sources]
+            label, accepted = QInputDialog.getItem(
+                self, "选择直播转录",
+                f"本批已有 {len(sources)} 份转录，选择本次要总结的文件：",
+                labels, 0, False)
+            if not accepted:
+                return False
+            selected = sources[labels.index(label)]
+        self._refresh_files()
+        index = next((i for i in range(self.file_combo.count())
+                      if self.file_combo.itemData(i) and
+                      Path(self.file_combo.itemData(i)).resolve() == selected), -1)
+        if index < 0:
+            self.file_combo.addItem(self._display_name(selected, root), str(selected))
+            index = self.file_combo.count() - 1
+        self.file_combo.setCurrentIndex(index)
+        self._on_file_selected()
+        if auto_start:
+            if self.mode_combo.currentData() == "rule":
+                self.app.toast("转录已交接，请选择模型接口或本地模型后开始总结", "warning")
+            else:
+                self._start()
+        return True
+
     @staticmethod
     def _display_name(path: Path, root: Path) -> str:
         try:
@@ -669,6 +735,9 @@ class LivestreamSummaryPage(BasePage):
         if not changed:
             return
         self._result_text = ""
+        self._result_source = None
+        self._result_problems = []
+        self.transfer_btn.setEnabled(False)
         self.result_view.clear()
         self.date_label.setText("直播日期：读取中…")
         self._inspect_source(path)
@@ -682,6 +751,8 @@ class LivestreamSummaryPage(BasePage):
             return {"chars": len(body), "date": date_text, "source": source}
 
         def done(result, err):
+            if path != self._source:
+                return
             if err:
                 self.date_label.setText("直播日期：读取失败")
                 self._append_log(f"读取转录失败：{err}")
@@ -729,6 +800,9 @@ class LivestreamSummaryPage(BasePage):
 
         task_id, cancel = self._begin_task("读取完整转录")
         self._result_text = ""
+        self._result_source = None
+        self._result_problems = []
+        self.transfer_btn.setEnabled(False)
         self.result_view.clear()
         self.result_stats.setText("")
         if settings.mode == "rule":
@@ -783,7 +857,10 @@ class LivestreamSummaryPage(BasePage):
 
     def _on_finished(self, result: pipeline.PipelineResult, source: Path):
         self._result_text = result.text
+        self._result_source = source
+        self._result_problems = list(result.problems)
         self.result_view.setPlainText(result.text)
+        self.transfer_btn.setEnabled(bool(result.text) and not result.problems)
         stats = result.stats
         if result.mode == "rule":
             summary = f"本地规则 · {stats.get('chars', 0)} 字"
@@ -873,6 +950,18 @@ class LivestreamSummaryPage(BasePage):
         run_bg(work, done, owner=self)
 
     # ==================== 结果操作 ====================
+
+    def _transfer_result(self):
+        if self._running or not self._result_text or not self.transfer_btn.isEnabled():
+            return
+        from gui_qt.summary_tcdoc_dialog import SummaryTcdocDialog
+        window = SummaryTcdocDialog(
+            self.app, self._result_text,
+            self._result_source.name if self._result_source else "", self)
+        self._transfer_windows.append(window)
+        window.finished.connect(lambda _result: self._transfer_windows.remove(window)
+                                if window in self._transfer_windows else None)
+        window.show()
 
     def _copy_result(self):
         if not self._result_text:
@@ -977,7 +1066,7 @@ class LivestreamSummaryPage(BasePage):
         self._refresh_native_status()
 
     def has_active_tasks(self) -> bool:
-        return self._running
+        return self._running or any(window._busy for window in self._transfer_windows)
 
     def shutdown(self):
         self._stop()

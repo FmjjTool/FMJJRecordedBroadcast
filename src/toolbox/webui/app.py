@@ -487,7 +487,7 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0) -> WebUIServer
     server.post("/api/tools/localwiki/password", save_wiki_password)
 
     server.get("/api/livestream-summary",
-               lambda req: livestream_summary.overview())
+               lambda req: livestream_summary.overview(req.q("rel")))
     server.get("/api/livestream-summary/saved",
                lambda req: livestream_summary.saved_text(req.q("name")))
 
@@ -506,6 +506,18 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0) -> WebUIServer
     def start_livestream_summary(req):
         return livestream_summary.start_summary(dict(req.json or {}))
     server.post("/api/tools/livestream-summary/run", start_livestream_summary)
+
+    def start_livestream_transcription(req):
+        return livestream_summary.start_transcription(dict(req.json or {}))
+    server.post("/api/tools/livestream-summary/transcribe", start_livestream_transcription)
+
+    def prepare_livestream_tcdoc(req):
+        return livestream_summary.prepare_tcdoc(dict(req.json or {}))
+    server.post("/api/tools/livestream-summary/tcdoc/preview", prepare_livestream_tcdoc)
+
+    def apply_livestream_tcdoc(req):
+        return livestream_summary.apply_tcdoc(dict(req.json or {}))
+    server.post("/api/tools/livestream-summary/tcdoc/apply", apply_livestream_tcdoc)
 
     server.get("/api/image-sorter", lambda req: image_sorter.overview())
     server.get("/api/image-sorter/scan", lambda req: image_sorter.scan(

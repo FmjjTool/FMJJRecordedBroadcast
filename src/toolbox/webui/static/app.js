@@ -33,6 +33,7 @@
     artifacts: { tab: 'comments' },
     netdisk: { tab: 'backup' },
     audio: { order: '', asc: true, selected: new Set() },
+    summaryHandoff: null,
     organize: { order: '', asc: true, selected: new Set() },
     rename: { order: '', asc: true },
     video: { tab: 'convert', order: '', asc: true, selected: new Set() },
@@ -3205,13 +3206,162 @@
     });
   }
 
-function renderLivestreamSummary(root) {
+  function createSummaryTcdocForward(text, sourceName, onBusyChange) {
+    var hasText = !!String(text || '').trim();
+    var openBtn = h('button', { class: 'btn', type: 'button', disabled: !hasText },
+      '转发到腾讯文档');
+    var panel = h('div');
+    var wrapper = h('div', { style: 'margin-top:12px;min-width:0' }, openBtn, panel);
+    var preview = null;
+    var submittedOldValue = null;
+    var busy = false;
+    var query = h('input', { class: 'input grow', type: 'text',
+      maxlength: 200, placeholder: '日期、标题或账号（可选）' });
+    var search = h('button', { class: 'btn', type: 'button' }, '重新匹配');
+    var rows = h('select', { class: 'select grow', 'aria-label': '选择直播记录',
+      style: 'width:100%;max-width:100%;min-width:0' });
+    var oldValue = h('pre', { class: 'log-box', style: 'max-height:180px' });
+    var newValue = h('pre', { class: 'log-box', style: 'max-height:260px' }, text);
+    var message = h('div', { class: 'muted small', role: 'status',
+      'aria-live': 'polite', style: 'margin:8px 0' });
+    var apply = h('button', { class: 'btn primary', type: 'button', disabled: true },
+      '确认写入此记录');
+    var jobHost = h('div');
+
+    function recordLabel(row) {
+      return row.label || [row.date, row.title, row.account, row.platform, row.record_id]
+        .filter(Boolean).join(' · ');
+    }
+    function setBusy(value) {
+      if (busy === value) return;
+      busy = value;
+      if (onBusyChange) onBusyChange(value);
+    }
+    function selectedRow() {
+      return preview && (preview.rows || []).find(function (row) {
+        return row.record_id === rows.value;
+      });
+    }
+    function sync() {
+      openBtn.disabled = busy || !hasText;
+      search.disabled = busy;
+      query.disabled = busy;
+      rows.disabled = busy || !preview;
+      var row = selectedRow();
+      oldValue.textContent = row ? (row.old_value || '（空）')
+        : submittedOldValue !== null ? submittedOldValue : '请先选择一条直播记录';
+      apply.disabled = busy || !row || !preview.refresh || !preview.refresh.allowed;
+    }
+    function prepare() {
+      if (busy) return;
+      setBusy(true);
+      preview = null;
+      submittedOldValue = null;
+      rows.replaceChildren(h('option', { value: '' }, '正在读取直播记录…'));
+      message.textContent = '正在核对刷新门禁并读取候选记录…';
+      sync();
+      post('/api/tools/livestream-summary/tcdoc/preview', {
+        text: text, source_name: sourceName || '', query: query.value.trim()
+      }).then(function (result) {
+        watchJob(jobHost, result.job, function (job) {
+          preview = job.result || {};
+          rows.replaceChildren(h('option', { value: '' }, '请选择目标直播记录'));
+          (preview.rows || []).forEach(function (row) {
+            rows.appendChild(h('option', { value: row.record_id },
+              recordLabel(row)));
+          });
+          newValue.textContent = preview.new_value || text;
+          var refresh = preview.refresh || {};
+          message.textContent = !refresh.allowed
+            ? (refresh.message || '请先在腾讯文档页完成同步前刷新，再重新匹配。')
+            : ((preview.rows || []).length
+              ? '核对记录及旧值后，确认替换 AI 摘要。'
+              : '没有匹配记录，请更换查询条件后重新匹配。');
+        }, { cancelable: true, indeterminate: true,
+          onSettled: function (job) {
+            setBusy(false);
+            if (job.status === 'error') message.textContent = '预览失败：' + job.error;
+            if (job.status === 'cancelled') message.textContent = '预览已取消';
+            sync();
+          },
+          onPollError: function (_error, retry) { setTimeout(retry, 1400); }
+        });
+      }).catch(function (error) {
+        setBusy(false);
+        message.textContent = '预览失败：' + error.message;
+        sync();
+      });
+    }
+    openBtn.addEventListener('click', function () {
+      if (!panel.childNodes.length) {
+        panel.appendChild(h('div', { class: 'muted small', style: 'margin:8px 0' },
+          '封茗囧菌数据汇总库 / 直播记录 / AI 摘要'));
+        panel.appendChild(h('div', { class: 'toolbar' }, query, search));
+        panel.appendChild(rows);
+        panel.appendChild(message);
+        panel.appendChild(h('div', { class: 'muted small' }, '原 AI 摘要'));
+        panel.appendChild(oldValue);
+        panel.appendChild(h('div', { class: 'muted small' }, '本次写入'));
+        panel.appendChild(newValue);
+        panel.appendChild(apply);
+        panel.appendChild(jobHost);
+      }
+      prepare();
+    });
+    search.addEventListener('click', prepare);
+    rows.addEventListener('change', sync);
+    apply.addEventListener('click', function () {
+      var row = selectedRow();
+      if (apply.disabled || !row || !preview) return;
+      if (!window.confirm('确认替换直播记录的 AI 摘要\n\n'
+          + recordLabel(row) + '\n\n请核对上方原值与本次总结，确认后写入。')) return;
+      var payload = { preview_id: preview.preview_id, record_id: row.record_id,
+        confirmed: true };
+      submittedOldValue = row.old_value || '（空）';
+      preview = null;
+      setBusy(true);
+      message.textContent = '正在写入并读回核对…';
+      sync();
+      post('/api/tools/livestream-summary/tcdoc/apply', payload).then(function (result) {
+        watchJob(jobHost, result.job, function (job) {
+          var outcome = job.result || {};
+          message.textContent = outcome.summary || (outcome.verified
+            ? 'AI 摘要已写入并读回确认' : '结果未确认，请先核对腾讯文档。');
+          toast(message.textContent, outcome.verified ? 'success' : 'warning');
+        }, { indeterminate: true,
+          onSettled: function (job) {
+            setBusy(false);
+            if (job.status === 'error') {
+              message.textContent = '写入未完成：' + job.error + '。请核对后重新匹配。';
+            }
+            sync();
+          },
+          onPollError: function (_error, retry) {
+            message.textContent = '正在恢复任务状态查询，请勿重复提交。';
+            setTimeout(retry, 1400);
+          }
+        });
+      }).catch(function () {
+        setBusy(false);
+        message.textContent = '提交状态未确认，请先核对腾讯文档，再重新匹配。';
+        sync();
+      });
+    });
+    return wrapper;
+  }
+
+  function renderLivestreamSummary(root) {
+    var handoff = state.summaryHandoff;
+    var overviewUrl = '/api/livestream-summary' + (handoff && handoff.rel
+      ? '?rel=' + encodeURIComponent(handoff.rel) : '');
     setLoading(root, '正在读取转录文件与总结设置…');
-    api('/api/livestream-summary').then(function (data) {
+    api(overviewUrl).then(function (data) {
       root.replaceChildren();
       var settings = data.settings || {};
       var transcripts = data.transcripts || [];
       var saved = data.saved || [];
+      if (state.summaryHandoff === handoff) state.summaryHandoff = null;
+      var handoffReady = false;
 
       var fileSelect = h('select', { class: 'select grow' });
       if (!transcripts.length) {
@@ -3224,6 +3374,10 @@ function renderLivestreamSummary(root) {
           fileSelect.appendChild(h('option', { value: item.rel },
             item.name + '（' + item.mtime + '）'));
         });
+        if (handoff) {
+          handoffReady = transcripts.some(function (item) { return item.rel === handoff.rel; });
+          fileSelect.value = handoffReady ? handoff.rel : '';
+        }
       }
       var modeSel = h('select', { class: 'select' },
         h('option', { value: 'ai' }, '模型接口'),
@@ -3238,9 +3392,19 @@ function renderLivestreamSummary(root) {
       var resultHost = h('div');
       var running = false;
       var fetchingModels = false;
+      var forwardJobs = 0;
+      var savedLoadSeq = 0;
       var summaryStartedAt = null;
       var summaryTimer = null;
       var summaryStatus = '空闲';
+
+      function summaryForward(text, sourceName) {
+        return createSummaryTcdocForward(text, sourceName, function (busy) {
+          forwardJobs = Math.max(0, forwardJobs + (busy ? 1 : -1));
+          if (busy) savedLoadSeq += 1;
+          syncMode();
+        });
+      }
 
       function renderSummaryStatus() {
         if (summaryStartedAt === null) {
@@ -3276,15 +3440,17 @@ function renderLivestreamSummary(root) {
       }
 
       startBtn.addEventListener('click', function () {
-        if (running || fetchingModels) return;
+        if (running || fetchingModels || forwardJobs) return;
         if (!fileSelect.value) {
           toast('请先选择转录文件', 'warning');
           return;
         }
+        var request = { rel: fileSelect.value, mode: modeSel.value };
         running = true;
+        syncMode();
         startBtn.disabled = true;
         startBtn.textContent = '总结中…';
-        startSummaryClock(modeSel.value === 'rule'
+        startSummaryClock(request.mode === 'rule'
           ? '本地规则总结中…' : '全文总结中…');
         resultHost.replaceChildren();
         modeSel.disabled = true;
@@ -3292,9 +3458,7 @@ function renderLivestreamSummary(root) {
         testBtn.disabled = true;
         localForm.setDisabled(true);
         persistSettings().then(function () {
-          return post('/api/tools/livestream-summary/run', {
-            rel: fileSelect.value, mode: modeSel.value
-          });
+          return post('/api/tools/livestream-summary/run', request);
         }).then(function (result) {
           watchJob(jobHost, result.job, function (job) {
             var outcome = job.result || {};
@@ -3322,6 +3486,10 @@ function renderLivestreamSummary(root) {
                   ? h('div', { class: 'muted small',
                     style: 'margin-top:6px;color:var(--danger,#c62828)' },
                     '格式校验：' + outcome.problems.join('；'))
+                  : null,
+                (String(outcome.text || '').trim()
+                    && !(outcome.problems && outcome.problems.length))
+                  ? summaryForward(outcome.text, outcome.source_name || outcome.name)
                   : null));
           }, {
             cancelable: true,
@@ -3510,24 +3678,27 @@ function renderLivestreamSummary(root) {
         });
       }
       function syncMode() {
+        var locked = running || fetchingModels || forwardJobs > 0;
+        fileSelect.disabled = locked || !transcripts.length;
         cloudConfig.hidden = modeSel.value !== 'ai';
         cloudConfig.classList.toggle('hidden', modeSel.value !== 'ai');
         [apiFormatSelect, baseInput, modelSelect, modelInput, keyInput].forEach(function (input) {
-          input.disabled = modeSel.value !== 'ai' || running || fetchingModels;
+          input.disabled = modeSel.value !== 'ai' || locked;
         });
-        fetchModelsBtn.disabled = modeSel.value !== 'ai' || running || fetchingModels;
+        fetchModelsBtn.disabled = modeSel.value !== 'ai' || locked;
         localBox.hidden = modeSel.value !== 'local';
         localBox.classList.toggle('hidden', modeSel.value !== 'local');
-        localForm.setDisabled(modeSel.value !== 'local' || running);
-        testBtn.disabled = modeSel.value === 'rule' || running || fetchingModels;
-        saveBtn.disabled = running || fetchingModels;
-        modeSel.disabled = running || fetchingModels;
-        startBtn.disabled = running || fetchingModels;
+        localForm.setDisabled(modeSel.value !== 'local' || locked);
+        testBtn.disabled = modeSel.value === 'rule' || locked;
+        saveBtn.disabled = locked;
+        modeSel.disabled = locked;
+        startBtn.disabled = locked;
+        savedSelect.disabled = forwardJobs > 0 || !saved.length;
       }
       modeSel.addEventListener('change', syncMode);
 
       fetchModelsBtn.addEventListener('click', function () {
-        if (running || fetchingModels) return;
+        if (running || fetchingModels || forwardJobs) return;
         fetchingModels = true;
         fetchModelsBtn.textContent = '获取中…';
         modelStatus.textContent = '正在获取模型列表…';
@@ -3575,7 +3746,7 @@ function renderLivestreamSummary(root) {
       });
 
       testBtn.addEventListener('click', function () {
-        if (running || fetchingModels) return;
+        if (running || fetchingModels || forwardJobs) return;
         running = true;
         startBtn.disabled = true;
         modeSel.disabled = true;
@@ -3648,21 +3819,25 @@ function renderLivestreamSummary(root) {
         h('div', { class: 'row-title', style: 'margin-bottom:8px' },
           '已保存总结'),
         h('div', { class: 'toolbar' }, savedSelect,
-          h('span', { class: 'muted small' }, '只读预览')),
+          h('span', { class: 'muted small' }, '查看并转发')),
         savedHost));
 
       function loadSaved(name) {
-        if (!name) return;
+        if (!name || forwardJobs) return;
+        var seq = ++savedLoadSeq;
         setLoading(savedHost, '正在读取总结…');
         api('/api/livestream-summary/saved?name=' + encodeURIComponent(name))
           .then(function (result) {
+            if (seq !== savedLoadSeq || forwardJobs) return;
             savedHost.replaceChildren(
               h('div', { class: 'muted small', style: 'margin:8px 0 6px' },
                 result.name + ' · ' + fmtNumber(result.text.length) + ' 字'),
               h('pre', {
                 class: 'log-box', style: 'max-height:420px'
-              }, result.text));
+              }, result.text),
+              summaryForward(result.text || '', result.source_name || result.name));
           }).catch(function (error) {
+            if (seq !== savedLoadSeq || forwardJobs) return;
             setError(savedHost, error, function () { loadSaved(name); });
           });
       }
@@ -3670,6 +3845,20 @@ function renderLivestreamSummary(root) {
         loadSaved(savedSelect.value);
       });
       root.appendChild(grid);
+      if (savedSelect.value) loadSaved(savedSelect.value);
+      if (handoff) {
+        if (!handoffReady) {
+          summaryStatus = '本次转录文件未出现在工作目录中，请刷新后重新选择。';
+          renderSummaryStatus();
+          toast(summaryStatus, 'warning');
+        } else if (modeSel.value === 'rule') {
+          summaryStatus = '转录已接入，请选择模型接口或本地模型后开始总结。';
+          renderSummaryStatus();
+          toast(summaryStatus, 'info');
+        } else if (handoff.autoStart && startBtn.isConnected) {
+          startBtn.click();
+        }
+      }
     }).catch(function (error) {
       setError(root, error, function () { renderLivestreamSummary(root); });
     });
@@ -4704,6 +4893,7 @@ function renderLivestreamSummary(root) {
 
   function renderAudio(host) {
     host.replaceChildren();
+    var resultHost = h('div');
     setLoading(host, '正在读取工作目录…');
     Promise.all([
       api('/api/tools/audio/overview'),
@@ -4739,21 +4929,22 @@ function renderLivestreamSummary(root) {
       var selectedLabel = h('span', { class: 'muted small' });
       var selectAll = h('input', { type: 'checkbox' });
       var extract = h('button', { class: 'btn primary', type: 'button' }, '提取选中音频');
+      var transcribe = h('button', { class: 'btn', type: 'button' }, '转录并总结');
       var rescan = h('button', { class: 'btn', type: 'button' }, '刷新');
       var toolbar = h('div', { class: 'toolbar' },
         h('label', { class: 'muted small' }, selectAll, ' 全选'),
         selectedLabel,
         h('span', { style: 'flex:1' }),
-        rescan, extract);
+        rescan, transcribe, extract);
       host.appendChild(toolbar);
       var jobHost = h('div');
       var listHost = h('div');
-      var resultHost = h('div');
       host.appendChild(jobHost);
       host.appendChild(listHost);
       host.appendChild(resultHost);
 
       var running = false;
+      var transcribing = false;
       var columns = [
         { key: 'name', label: '文件名' },
         { key: 'dir', label: '目录' },
@@ -4763,7 +4954,11 @@ function renderLivestreamSummary(root) {
 
       function updateButtons() {
         extract.disabled = running || selected.size === 0;
-        extract.textContent = running ? '提取中…' : '提取选中音频';
+        extract.textContent = running && !transcribing ? '提取中…' : '提取选中音频';
+        transcribe.disabled = running || selected.size === 0;
+        transcribe.textContent = transcribing ? '转录中…' : '转录并总结';
+        rescan.disabled = running;
+        selectAll.disabled = running;
         selectedLabel.textContent = '已选 ' + selected.size + ' 个';
         selectAll.checked = sources.items.length > 0
           && selected.size === sources.items.length;
@@ -4818,6 +5013,61 @@ function renderLivestreamSummary(root) {
         selected.clear();
         renderAudio(host);
       });
+      function openTranscript(item) {
+        state.summaryHandoff = { rel: item.rel, autoStart: true };
+        navigate('livestream_summary');
+      }
+      transcribe.addEventListener('click', function () {
+        if (!selected.size || running) return;
+        var paths = Array.from(selected);
+        running = true;
+        transcribing = true;
+        resultHost.replaceChildren();
+        updateButtons();
+        post('/api/tools/livestream-summary/transcribe', { paths: paths }).then(function (data) {
+          watchJob(jobHost, data.job, function (job) {
+            var result = job.result || {};
+            var transcripts = result.transcripts || [];
+            toast(result.summary || '转录完成', result.failed ? 'warning' : 'success');
+            showResult(job);
+            if (!jobHost.isConnected || state.route !== 'audio') return;
+            if (paths.length === 1 && transcripts.length === 1 && !result.failed) {
+              openTranscript(transcripts[0]);
+              return;
+            }
+            if (transcripts.length) {
+              var choose = h('select', { class: 'select grow', 'aria-label': '选择本次转录' },
+                h('option', { value: '' }, '选择本次生成的转录文件'));
+              transcripts.forEach(function (item) {
+                choose.appendChild(h('option', { value: item.rel }, item.rel));
+              });
+              var go = h('button', { class: 'btn primary', type: 'button', disabled: true },
+                '总结此转录');
+              choose.addEventListener('change', function () { go.disabled = !choose.value; });
+              go.addEventListener('click', function () {
+                var item = transcripts.find(function (entry) { return entry.rel === choose.value; });
+                if (item) openTranscript(item);
+              });
+              resultHost.appendChild(h('div', { class: 'card', style: 'margin-top:12px' },
+                h('div', { class: 'toolbar' }, choose, go)));
+            }
+          }, { cancelable: true,
+            onSettled: function (job) {
+              running = false;
+              transcribing = false;
+              updateButtons();
+              if (job.status === 'cancelled') toast('转录已取消，已生成文件保留在原目录。', 'info');
+              if (job.status === 'error') toast('转录失败：' + job.error, 'error');
+            },
+            onPollError: function (_error, retry) { setTimeout(retry, 1400); }
+          });
+        }).catch(function (error) {
+          running = false;
+          transcribing = false;
+          updateButtons();
+          toast('转录失败：' + error.message, 'error');
+        });
+      });
       extract.addEventListener('click', function () {
         if (!selected.size || running) return;
         var paths = Array.from(selected);
@@ -4870,7 +5120,8 @@ function renderLivestreamSummary(root) {
           h('td', null, row.file || '-'),
           h('td', null, row.ok ? '成功' : '失败'),
           h('td', { class: 'muted small' },
-            row.ok ? (row.outputs || []).join('、') : (row.error || ''))));
+            row.ok ? (row.transcript ? row.transcript.rel : (row.outputs || []).join('、'))
+              : (row.error || ''))));
       });
       resultHost.replaceChildren(h('div', {
         class: 'card', style: 'margin-top:12px'
