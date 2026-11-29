@@ -74,6 +74,46 @@ class MusicTagService:
     def start_write(self, payload: dict) -> dict:
         return self._submit("tag_write", dict(payload), webui_music_tag.write)
 
+    def _start_unlock(self, payload: dict, *, scan: bool) -> dict:
+        from toolbox import webui_music_unlock
+        from toolbox.webui.jobs import JobCancelled
+        if not isinstance(payload, dict):
+            raise ValueError("操作参数格式错误，请刷新页面后重试")
+        if self.jobs is None:
+            raise ValueError("任务服务不可用")
+        body = dict(payload)
+
+        def run(task):
+            try:
+                if task.cancel_requested:
+                    raise JobCancelled()
+                if scan:
+                    result = webui_music_unlock.candidates(
+                        body, on_log=task.log,
+                        is_cancelled=lambda: bool(task.cancel_requested))
+                    if task.cancel_requested:
+                        raise JobCancelled()
+                else:
+                    result = webui_music_unlock.decrypt(
+                        body, on_log=task.log,
+                        is_cancelled=lambda: bool(task.cancel_requested))
+                if any(item.get("status") == "cancelled"
+                       for item in result.get("receipts", [])):
+                    task.result = result
+                    raise JobCancelled()
+                return result
+            except InterruptedError:
+                raise JobCancelled() from None
+
+        kind = "tag_unlock_candidates" if scan else "tag_unlock_decrypt"
+        return {"job": self.jobs.submit(kind, run).id}
+
+    def start_unlock_candidates(self, payload: dict) -> dict:
+        return self._start_unlock(payload, scan=True)
+
+    def start_unlock_decrypt(self, payload: dict) -> dict:
+        return self._start_unlock(payload, scan=False)
+
     def start_extract_cover(self, payload: dict) -> dict:
         from toolbox.webui.jobs import JobCancelled
 

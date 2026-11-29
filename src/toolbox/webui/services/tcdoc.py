@@ -121,6 +121,99 @@ class TCDocService:
     def body(self, doc_key: str) -> dict:
         return _body_module().cached(doc_key)
 
+    def documents(self) -> dict:
+        from toolbox import webui_tcdoc_docs as admin
+        return self._document_call(admin.list_documents)
+
+    def add_document(self, payload: dict) -> dict:
+        from toolbox import webui_tcdoc_docs as admin
+        body = self._admin_payload(payload)
+        return self._document_call(
+            admin.add_document, body.get("name"), body.get("url"),
+            expected_revision=body.get("expected_revision"),
+            confirmed=body.get("confirmed"))
+
+    def update_document(self, payload: dict) -> dict:
+        from toolbox import webui_tcdoc_docs as admin
+        body = self._admin_payload(payload)
+        return self._document_call(
+            admin.update_document, body.get("doc_key"), body.get("name"),
+            body.get("url"), expected_revision=body.get("expected_revision"),
+            confirmed=body.get("confirmed"))
+
+    def remove_document(self, payload: dict) -> dict:
+        from toolbox import webui_tcdoc_docs as admin
+        body = self._admin_payload(payload)
+        return self._document_call(
+            admin.remove_document, body.get("doc_key"),
+            expected_revision=body.get("expected_revision"),
+            confirmed=body.get("confirmed"))
+
+    @staticmethod
+    def _admin_payload(payload) -> dict:
+        if not isinstance(payload, dict):
+            raise ValueError("操作参数格式错误，请刷新页面后重试")
+        return dict(payload)
+
+    def _document_call(self, handler, *args, **kwargs) -> dict:
+        from toolbox.webui_tcdoc_docs import AdminBusyError, RevisionConflict
+        if not self._lock.acquire(blocking=False):
+            raise BusyError("已有采集或同步任务在运行")
+        try:
+            return handler(*args, **kwargs)
+        except (AdminBusyError, RevisionConflict) as exc:
+            raise Conflict(str(exc)) from None
+        finally:
+            self._lock.release()
+
+    def _start_admin(self, kind: str, action) -> dict:
+        from toolbox.webui_tcdoc_docs import AdminCancelled
+        if self.jobs is None:
+            raise ValueError("任务服务不可用")
+        if not self._lock.acquire(blocking=False):
+            raise BusyError("已有采集或同步任务在运行")
+
+        def run(job):
+            try:
+                return action(on_status=job.log,
+                              is_cancelled=lambda: bool(job.cancel_requested))
+            except AdminCancelled as exc:
+                if exc.result:
+                    job.result = exc.result
+                raise JobCancelled() from None
+            finally:
+                self._lock.release()
+
+        try:
+            return {"job": self.jobs.submit(kind, run).id}
+        except Exception:
+            self._lock.release()
+            raise
+
+    def start_revisions_fetch(self, payload: dict) -> dict:
+        from toolbox import webui_tcdoc_revisions
+        body = self._admin_payload(payload)
+        return self._start_admin(
+            "tcdoc_revisions_fetch", lambda **callbacks: webui_tcdoc_revisions.fetch(
+                body.get("doc_key"), full=body.get("full", False),
+                confirmed=body.get("confirmed"), **callbacks))
+
+    def start_members_fetch(self, payload: dict) -> dict:
+        from toolbox import webui_tcdoc_maintenance
+        body = self._admin_payload(payload)
+        return self._start_admin(
+            "tcdoc_members_fetch",
+            lambda **callbacks: webui_tcdoc_maintenance.collect_members(
+                body.get("doc_key"), confirmed=body.get("confirmed"), **callbacks))
+
+    def start_reports_rebuild(self, payload: dict) -> dict:
+        from toolbox import webui_tcdoc_maintenance
+        body = self._admin_payload(payload)
+        return self._start_admin(
+            "tcdoc_reports_rebuild",
+            lambda **callbacks: webui_tcdoc_maintenance.rebuild_metric_reports(
+                body.get("doc_keys"), confirmed=body.get("confirmed"), **callbacks))
+
     def versions(self, doc_key: str) -> dict:
         from toolbox import webui_tcdoc_versions
         return webui_tcdoc_versions.overview(doc_key)

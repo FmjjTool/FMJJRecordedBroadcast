@@ -646,6 +646,12 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0) -> WebUIServer
                lambda req: music_playlist.report_text(req.q("name")))
     server.get("/api/music-playlist/platforms",
                lambda req: music_playlist.capabilities())
+    server.get("/api/music-playlist/resume/options",
+               lambda req: music_playlist.resume_options())
+    server.post("/api/music-playlist/resume/preview",
+                lambda req: music_playlist.start_resume_preview(req.json))
+    server.post("/api/music-playlist/resume/apply",
+                lambda req: music_playlist.start_resume_apply(req.json))
 
     def start_playlist_preview(req):
         return music_playlist.start_preview(dict(req.json or {}))
@@ -674,6 +680,10 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0) -> WebUIServer
     server.post("/api/tools/music/download", start_music_download)
     server.get("/api/music-tag", lambda req: music_tag.overview(
         req.q_int("limit", 120, 1, 300)))
+    server.post("/api/music-tag/unlock/candidates",
+                lambda req: music_tag.start_unlock_candidates(req.json))
+    server.post("/api/music-tag/unlock/decrypt",
+                lambda req: music_tag.start_unlock_decrypt(req.json))
 
     def tag_scan(req):
         return music_tag.scan(dict(req.json or {}))
@@ -913,6 +923,19 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0) -> WebUIServer
 
     server.get("/api/tcdoc/overview",
                lambda req: tcdoc.overview(req.q("doc_key")))
+    server.get("/api/tcdoc/documents", lambda req: tcdoc.documents())
+    server.post("/api/tcdoc/documents/add",
+                lambda req: tcdoc.add_document(req.json))
+    server.post("/api/tcdoc/documents/update",
+                lambda req: tcdoc.update_document(req.json))
+    server.post("/api/tcdoc/documents/remove",
+                lambda req: tcdoc.remove_document(req.json))
+    server.post("/api/tcdoc/revisions/fetch",
+                lambda req: tcdoc.start_revisions_fetch(req.json))
+    server.post("/api/tcdoc/members/fetch",
+                lambda req: tcdoc.start_members_fetch(req.json))
+    server.post("/api/tcdoc/reports/rebuild",
+                lambda req: tcdoc.start_reports_rebuild(req.json))
 
     def start_collect(req):
         job = tcdoc.start_collect()

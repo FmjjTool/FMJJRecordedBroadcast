@@ -97,6 +97,9 @@
   };
   var searchTimer = null;
   var summaryRenderGeneration = 0;
+  var tcdocRenderGeneration = 0;
+  var musicTagRenderGeneration = 0;
+  var playlistRenderGeneration = 0;
 
   function login(master, onDone, onFail) {
     fetch('/api/auth/login', {
@@ -12191,10 +12194,17 @@
   }
 
   function renderMusicPlaylist(root) {
+    var generation = ++playlistRenderGeneration;
     setLoading(root, '正在读取歌单报告…');
     api('/api/music-playlist').then(function (data) {
+      if (!root.isConnected || state.route !== 'music_playlist' || generation !== playlistRenderGeneration) return;
       root.replaceChildren();
       root.appendChild(buildPlaylistTools(data.report_dir));
+      var resumeHost = h('div'); root.appendChild(resumeHost);
+      window.MaintenanceActions.mountResume(resumeHost, {
+        h: h, api: api, post: post, watchJob: watchJob,
+        cycleSort: cycleSort, sortRows: sortRows, columnTools: columnTools
+      });
       var reports = data.reports || [];
       var previewHost = h('div', { style: 'margin-top:12px' });
       var card = h('div', { class: 'card' },
@@ -12240,6 +12250,7 @@
           });
       }
     }).catch(function (error) {
+      if (!root.isConnected || state.route !== 'music_playlist' || generation !== playlistRenderGeneration) return;
       setError(root, error, function () { renderMusicPlaylist(root); });
     });
   }
@@ -12640,8 +12651,10 @@
   }
 
 function renderMusicTag(root) {
+    var generation = ++musicTagRenderGeneration;
     setLoading(root, '正在读取音乐目录与标签…');
     api('/api/music-tag?limit=120').then(function (data) {
+      if (!root.isConnected || state.route !== 'music_tag' || generation !== musicTagRenderGeneration) return;
       root.replaceChildren();
       var files = (data.files || []).slice();
       var selected = '';
@@ -12656,16 +12669,20 @@ function renderMusicTag(root) {
       var renameHost = h('div');
       var renamePanel = null;
       var renameBusy = false;
+      var unlockHost = h('div');
+      var unlockPanel = false;
+      var unlockBusy = false;
       var scanBusy = false;
       var matchButton = h('button', { class: 'btn', type: 'button' }, '自动匹配');
       var renameButton = h('button', { class: 'btn', type: 'button' }, '按标签批量改名');
+      var unlockButton = h('button', { class: 'btn', type: 'button' }, '音乐解密');
 
       function syncBatchButtons() {
-        addFileBtn.disabled = addFolderBtn.disabled = matchButton.disabled = renameButton.disabled
-          = scanBusy || matchBusy || renameBusy;
+        addFileBtn.disabled = addFolderBtn.disabled = matchButton.disabled = renameButton.disabled = unlockButton.disabled
+          = scanBusy || matchBusy || renameBusy || unlockBusy;
       }
       function prepareBatch() {
-        if (scanBusy || matchBusy || renameBusy) { toast('当前任务尚未结束，请稍后重试', 'info'); return false; }
+        if (scanBusy || matchBusy || renameBusy || unlockBusy) { toast('当前任务尚未结束，请稍后重试', 'info'); return false; }
         if (!canLeaveEditor()) return false;
         ++editorVersion;
         editorHost.replaceChildren();
@@ -12675,7 +12692,8 @@ function renderMusicTag(root) {
         return true;
       }
       matchButton.addEventListener('click', function () {
-        if (matchBusy || renameBusy || scanBusy) return;
+        if (matchBusy || renameBusy || scanBusy || unlockBusy) return;
+        unlockHost.replaceChildren(); unlockPanel = false;
         renameHost.replaceChildren(); renamePanel = null;
         if (!matchPanel) matchPanel = window.createMusicMatchPanel(matchHost, {
           h: h, api: api, post: post, watchJob: watchJob, toast: toast,
@@ -12695,7 +12713,8 @@ function renderMusicTag(root) {
         matchHost.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       });
       renameButton.addEventListener('click', function () {
-        if (matchBusy || renameBusy || scanBusy) return;
+        if (matchBusy || renameBusy || scanBusy || unlockBusy) return;
+        unlockHost.replaceChildren(); unlockPanel = false;
         matchHost.replaceChildren(); matchPanel = null;
         if (!renamePanel) renamePanel = window.createMusicRenamePanel(renameHost, {
           h: h, api: api, post: post, watchJob: watchJob, toast: toast,
@@ -12719,6 +12738,19 @@ function renderMusicTag(root) {
         });
         renameHost.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       });
+      unlockButton.addEventListener('click', function () {
+        if (matchBusy || renameBusy || scanBusy || unlockBusy) return;
+        matchHost.replaceChildren(); matchPanel = null;
+        renameHost.replaceChildren(); renamePanel = null;
+        if (!unlockPanel) {
+          window.MaintenanceActions.mountUnlock(unlockHost, {
+            h: h, api: api, post: post, watchJob: watchJob, fmtBytes: fmtBytes,
+            cycleSort: cycleSort, sortRows: sortRows, columnTools: columnTools
+          }, { canStart: prepareBatch, onBusy: function (value) { unlockBusy = value; syncBatchButtons(); } });
+          unlockPanel = true;
+        }
+        unlockHost.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      });
 
       var relInput = h('input', {
         class: 'input', type: 'text', placeholder: '相对音乐目录的路径，留空 = 目录本身',
@@ -12736,7 +12768,7 @@ function renderMusicTag(root) {
       }
 
       function scan(folder) {
-        if (scanBusy || matchBusy || renameBusy) return;
+        if (scanBusy || matchBusy || renameBusy || unlockBusy) return;
         scanBusy = true;
         syncBatchButtons();
         post('/api/tools/music-tag/scan', { path: relInput.value, folder: folder })
@@ -12775,7 +12807,7 @@ function renderMusicTag(root) {
           tr.appendChild(h('td', null, row.year || '-'));
           tr.appendChild(h('td', null, row.genre || '-'));
           tr.addEventListener('click', function () {
-            if (matchBusy || renameBusy) { toast('批量任务尚未结束，请稍后编辑标签', 'info'); return; }
+            if (matchBusy || renameBusy || unlockBusy) { toast('批量任务尚未结束，请稍后编辑标签', 'info'); return; }
             if (selected === row.rel || !canLeaveEditor()) return;
             selected = row.rel;
             renderFiles();
@@ -13230,10 +13262,11 @@ function renderMusicTag(root) {
       root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
         h('div', { class: 'row-title', style: 'margin-bottom:8px' },
           '音乐文件'),
-        h('div', { class: 'toolbar' }, matchButton, renameButton),
+        h('div', { class: 'toolbar' }, matchButton, renameButton, unlockButton),
         tableHost));
       root.appendChild(matchHost);
       root.appendChild(renameHost);
+      root.appendChild(unlockHost);
       root.appendChild(editorHost);
       root.appendChild(jobHost);
 
@@ -13261,6 +13294,7 @@ function renderMusicTag(root) {
       }
       root.appendChild(historyCard);
     }).catch(function (error) {
+      if (!root.isConnected || state.route !== 'music_tag' || generation !== musicTagRenderGeneration) return;
       setError(root, error, function () { renderMusicTag(root); });
     });
   }
@@ -14707,9 +14741,11 @@ function renderMusicTag(root) {
   }
 
   function renderTcdoc(root) {
+    var generation = ++tcdocRenderGeneration;
     setLoading(root, '正在读取腾讯文档概览…');
     api('/api/tcdoc/overview?doc_key=' + encodeURIComponent(state.tcdoc.docKey))
       .then(function (data) {
+        if (!root.isConnected || state.route !== 'tcdoc' || generation !== tcdocRenderGeneration) return;
         state.tcdoc.docKey = data.selected;
         if (!state.tcdoc.tab) state.tcdoc.tab = 'sync';
         var docSelect = h('select', { class: 'select' });
@@ -14847,13 +14883,28 @@ function renderMusicTag(root) {
           }
           else if (state.tcdoc.tab === 'daily') renderDailyTab();
           else if (state.tcdoc.tab === 'snapshot') renderSnapshotTab();
-          else if (state.tcdoc.tab === 'revision') renderRevisionTab();
-          else if (state.tcdoc.tab === 'members') renderMembersTab();
+          else if (state.tcdoc.tab === 'revision') renderMaintenanceTab('revisions', renderRevisionTab);
+          else if (state.tcdoc.tab === 'members') renderMaintenanceTab('members', renderMembersTab);
           else if (state.tcdoc.tab === 'docs') renderDocsTab();
           else if (state.tcdoc.tab === 'writeback') renderWritebackTab();
           else if (state.tcdoc.tab === 'edit') renderTcdocEdit(tabHost);
           else if (state.tcdoc.tab === 'promo') renderTcdocPromo(tabHost);
           else renderBridgeTab();
+        }
+
+        function maintenanceHelpers() {
+          return { h: h, api: api, post: post, watchJob: watchJob, toast: toast,
+            cycleSort: cycleSort, sortRows: sortRows, columnTools: columnTools, fmtNumber: fmtNumber, fmtTime: fmtTime };
+        }
+
+        function renderMaintenanceTab(kind, render) {
+          var controls = h('div'), list = h('div');
+          tabHost.append(controls, list);
+          window.MaintenanceActions.mountFetch(controls, maintenanceHelpers(), {
+            kind: kind, docKey: data.selected, docName: current.name,
+            onRefreshed: function () { if (list.isConnected) return render(list); return false; }
+          });
+          render(list);
         }
 
         function renderBridgeTab() {
@@ -16005,20 +16056,23 @@ function renderMusicTag(root) {
             });
         }
 
-        function renderRevisionTab() {
-          setLoading(tabHost, '正在读取修订记录…');
-          api('/api/tcdoc/revisions?doc_key='
-            + encodeURIComponent(state.tcdoc.docKey) + '&limit=500')
+        function renderRevisionTab(target) {
+          target = target || tabHost;
+          var key = state.tcdoc.docKey;
+          setLoading(target, '正在读取修订记录…');
+          return api('/api/tcdoc/revisions?doc_key='
+            + encodeURIComponent(key) + '&limit=500')
             .then(function (result) {
+              if (!target.isConnected || key !== state.tcdoc.docKey) return;
               var meta = result.meta || {};
               var info = '共 ' + fmtNumber(result.total) + ' 条'
                 + (meta.fetched_at ? ' · 拉取于 ' + fmtTime(meta.fetched_at) : '')
                 + (meta.complete ? '' : ' · 未完整拉取');
               if (!(result.rows || []).length) {
-                tabHost.replaceChildren(
+                target.replaceChildren(
                   h('div', { class: 'muted small', style: 'margin-bottom:8px' },
                     info),
-                  empty('暂无本地修订记录。桌面端「拉取修订记录」后可在此查看。'));
+                  empty('暂无本地修订记录，可先抓取修订记录。'));
                 return;
               }
               var body = h('tbody');
@@ -16030,7 +16084,7 @@ function renderMusicTag(root) {
                   h('td', { class: 'num' }, row.rev == null ? '-' : row.rev),
                   h('td', null, row.type || '-')));
               });
-              tabHost.replaceChildren(
+              target.replaceChildren(
                 h('div', { class: 'muted small', style: 'margin-bottom:8px' },
                   info),
                 h('div', { class: 'table-wrap' },
@@ -16039,29 +16093,47 @@ function renderMusicTag(root) {
                     h('th', null, '编辑人'), h('th', { class: 'num' }, '修订号'),
                     h('th', null, '类型'))), body)));
             }).catch(function (error) {
-              setError(tabHost, error, renderRevisionTab);
+              if (target.isConnected && key === state.tcdoc.docKey) {
+                setError(target, error, function () { renderRevisionTab(target); });
+              }
+            }).then(function () {
+              return target.isConnected && !target.querySelector('.error');
             });
         }
 
-        function renderMembersTab() {
-          setLoading(tabHost, '正在读取成员名单…');
-          api('/api/tcdoc/members?doc_key='
-            + encodeURIComponent(state.tcdoc.docKey) + '&limit=2000')
+        function renderMembersTab(target) {
+          target = target || tabHost;
+          var key = state.tcdoc.docKey;
+          setLoading(target, '正在读取成员名单…');
+          return api('/api/tcdoc/members?doc_key='
+            + encodeURIComponent(key) + '&limit=5000')
             .then(function (result) {
+              if (!target.isConnected || key !== state.tcdoc.docKey) return;
               var meta = result.meta || {};
+              var users = result.users || [];
+              var complete = meta.complete === true || meta.complete === 1;
               var info = '共 ' + fmtNumber(result.total) + ' 人'
                 + (meta.fetched_at ? ' · 拉取于 ' + fmtTime(meta.fetched_at) : '')
                 + (meta.unique != null ? ' · 累计 ' + fmtNumber(meta.unique) + ' 人'
-                  : '');
-              if (!(result.users || []).length) {
-                tabHost.replaceChildren(
+                  : '')
+                + (meta.complete === false || meta.complete === 0
+                  ? ' · 上次采集未完整' : complete
+                    ? ' · 上次采集完整' : ' · 采集完整性未知');
+              if (users.length < Number(result.total || 0)) {
+                info += ' · 本次显示 ' + fmtNumber(users.length) + ' / '
+                  + fmtNumber(result.total) + ' 人（已截断）';
+              }
+              if (!users.length) {
+                target.replaceChildren(
                   h('div', { class: 'muted small', style: 'margin-bottom:8px' },
                     info),
-                  empty('暂无本地成员名单。桌面端「拉取全部成员」后可在此查看。'));
+                  empty(complete && !Number(result.total || 0)
+                    ? '本地成员名单为空（上次采集完整）。'
+                    : '暂无本地成员名单，可先抓取全部成员。'));
                 return;
               }
               var body = h('tbody');
-              result.users.forEach(function (user) {
+              users.forEach(function (user) {
                 body.appendChild(h('tr', null,
                   h('td', null, user.name || '-'),
                   h('td', null, user.role || '-'),
@@ -16069,7 +16141,7 @@ function renderMusicTag(root) {
                   h('td', { class: 'ellipsis' }, user.uid || '-'),
                   h('td', null, user.corp_name || '-')));
               });
-              tabHost.replaceChildren(
+              target.replaceChildren(
                 h('div', { class: 'muted small', style: 'margin-bottom:8px' },
                   info),
                 h('div', { class: 'table-wrap' },
@@ -16078,34 +16150,19 @@ function renderMusicTag(root) {
                     h('th', null, '账号来源'), h('th', null, 'UID'),
                     h('th', null, '企业'))), body)));
             }).catch(function (error) {
-              setError(tabHost, error, renderMembersTab);
+              if (target.isConnected && key === state.tcdoc.docKey) {
+                setError(target, error, function () { renderMembersTab(target); });
+              }
+            }).then(function () {
+              return target.isConnected && !target.querySelector('.error');
             });
         }
 
         function renderDocsTab() {
-          var docs = data.docs || [];
-          var body = h('tbody');
-          docs.forEach(function (doc) {
-            body.appendChild(h('tr', null,
-              h('td', null, doc.name || '-'),
-              h('td', null, doc.kind_label || doc.kind || '-'),
-              h('td', { class: 'num' }, fmtNumber(doc.records)),
-              h('td', null, doc.last ? fmtTime(doc.last) : '-'),
-              h('td', { class: 'ellipsis' }, doc.url
-                ? h('a', {
-                  href: doc.url, target: '_blank',
-                  rel: 'noopener noreferrer'
-                }, doc.url)
-                : '-')));
+          window.MaintenanceActions.mountDocuments(tabHost, maintenanceHelpers(), {
+            selected: data.selected, overview: data.docs || [],
+            onChanged: function (key) { state.tcdoc.docKey = key; renderTcdoc(root); }
           });
-          tabHost.appendChild(h('div', { class: 'table-wrap' },
-            h('table', null, h('thead', null, h('tr', null,
-              h('th', null, '名称'), h('th', null, '类型'),
-              h('th', { class: 'num' }, '记录数'),
-              h('th', null, '最近采集'), h('th', null, '链接'))), body)));
-          tabHost.appendChild(h('div', {
-            class: 'muted small', style: 'margin-top:8px'
-          }, '添加 / 编辑 / 删除文档、生成诊断包与重建报表仅在桌面端提供。'));
         }
 
         function renderWritebackTab() {
@@ -16117,7 +16174,10 @@ function renderMusicTag(root) {
           renderTcdocPushHistory(pushHost, data.push_history || []);
         }
       }).catch(function (error) {
-        setError(root, error, function () { renderTcdoc(root); });
+        if (root.isConnected && generation === tcdocRenderGeneration) {
+          if (!root.isConnected || state.route !== 'tcdoc' || generation !== tcdocRenderGeneration) return;
+          setError(root, error, function () { renderTcdoc(root); });
+        }
       });
   }
 

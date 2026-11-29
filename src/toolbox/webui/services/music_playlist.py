@@ -47,3 +47,34 @@ class MusicPlaylistService:
             raise ValueError("预览结果已过期，请重新预览")
         return self._submit("playlist_apply", payload,
                             webui_music_playlist.apply)
+
+    def resume_options(self) -> dict:
+        from toolbox import webui_music_playlist_resume
+        return webui_music_playlist_resume.options()
+
+    def _start_resume(self, payload: dict, *, apply: bool) -> dict:
+        from toolbox import webui_music_playlist_resume
+        from toolbox.webui.jobs import JobCancelled
+        if not isinstance(payload, dict):
+            raise ValueError("操作参数格式错误，请刷新页面后重试")
+        if self.jobs is None:
+            raise ValueError("任务服务不可用")
+        body = dict(payload)
+        handler = (webui_music_playlist_resume.apply_resume if apply
+                   else webui_music_playlist_resume.preview_resume)
+
+        def run(task):
+            try:
+                return handler(body, on_log=task.log,
+                               is_cancelled=lambda: bool(task.cancel_requested))
+            except InterruptedError:
+                raise JobCancelled() from None
+
+        kind = "playlist_resume_apply" if apply else "playlist_resume_preview"
+        return {"job": self.jobs.submit(kind, run).id}
+
+    def start_resume_preview(self, payload: dict) -> dict:
+        return self._start_resume(payload, apply=False)
+
+    def start_resume_apply(self, payload: dict) -> dict:
+        return self._start_resume(payload, apply=True)
