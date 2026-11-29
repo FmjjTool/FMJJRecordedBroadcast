@@ -613,7 +613,6 @@
       var accounts = data.accounts || [];
       var settings = data.settings || {};
       var selected = new Set();
-      var currentItems = [];
       var platformSel = h('select', { class: 'select' });
       platformSel.appendChild(h('option', { value: '' }, '全部平台'));
       (data.by_platform || []).forEach(function (item) {
@@ -2830,6 +2829,10 @@
       var canWrite = !!data.can_write;
       var workDir = data.work_dir || '';
       var selected = new Set();
+      var currentItems = [];
+      var scanInfo = null;
+      var busy = null;
+      var checks = [];
       var kindSel = h('select', { class: 'select' });
       [['all', '全部'], ['image', '图片'], ['video', '视频']]
         .forEach(function (pair) {
@@ -2875,14 +2878,21 @@
 
       function syncWrite() {
         selectedLabel.textContent = '已选 ' + selected.size + ' 个';
-        var ready = canWrite && targets.length > 0;
+        var locked = busy !== null;
+        var listReady = !!scanInfo && !locked && timer === null;
+        var ready = listReady && canWrite && targets.length > 0;
         moveBtn.disabled = !ready || selected.size === 0;
         copyBtn.disabled = !ready || selected.size === 0;
         deleteBtn.disabled = !ready || selected.size === 0;
-        renameBtn.disabled = selected.size !== 1;
-        var analysisReady = currentItems.length > 0;
+        renameBtn.disabled = !listReady || selected.size !== 1;
+        var analysisReady = listReady && currentItems.length > 0;
         md5Btn.disabled = !analysisReady;
         duplicateBtn.disabled = !analysisReady;
+        kindSel.disabled = locked;
+        search.disabled = locked;
+        refreshBtn.disabled = locked;
+        targetSel.disabled = locked || !targets.length;
+        checks.forEach(function (check) { check.disabled = locked; });
       }
 
       function analysisRefs() {
@@ -2896,34 +2906,65 @@
         return item ? item.name : ref;
       }
 
-      function runAnalysis(path, label, button, renderResult) {
+      function runAnalysis(path, label, renderResult) {
+        if (busy || timer !== null || !scanInfo) return;
         var refs = analysisRefs();
         if (!refs.length) {
           toast('请先扫描媒体文件', 'warning');
           return;
         }
-        button.disabled = true;
+        busy = 'analysis';
+        syncWrite();
+        var pollRetry = null;
+        analysisHost.replaceChildren(h('div', { class: 'muted small' }, '正在提交分析任务…'));
         post(path, { refs: refs }).then(function (result) {
+          if (!result.job) throw new Error('未取得分析任务，请重试');
           watchJob(analysisHost, result.job, function (job) {
-            renderResult(job.result || {});
+            renderResult(job.result || {}, refs);
             toast(label + '已完成', 'success');
           }, { cancelable: true, preserveCancelledProgress: true,
-            onSettled: function () { syncWrite(); } });
+            clearPollErrorOnSuccess: true,
+            onPollError: function (_error, retry) {
+              if (pollRetry) return;
+              var retryBtn = h('button', { class: 'btn', type: 'button' }, '重试读取任务状态');
+              pollRetry = h('div', { class: 'toolbar', style: 'margin-top:6px' },
+                h('span', { class: 'muted small' }, '任务可能仍在运行，请重试读取状态。'), retryBtn);
+              retryBtn.addEventListener('click', function () {
+                pollRetry.remove();
+                pollRetry = null;
+                retry();
+              });
+              analysisHost.appendChild(pollRetry);
+            },
+            onSettled: function (job) {
+              if (pollRetry) pollRetry.remove();
+              busy = null;
+              if (job.status === 'cancelled') toast('已取消，当前列表保持不变', 'warning');
+              syncWrite();
+            } });
         }).catch(function (error) {
+          busy = null;
+          analysisHost.replaceChildren(h('div', { class: 'badge warn' }, label + '失败：' + error.message));
           toast(label + '失败：' + error.message, 'error');
           syncWrite();
         });
       }
 
       md5Btn.addEventListener('click', function () {
-        runAnalysis('/api/image-sorter/md5-filter', 'MD5排除', md5Btn,
-          function (result) {
+        runAnalysis('/api/image-sorter/md5-filter', 'MD5排除',
+          function (result, refs) {
+            var scope = new Set(refs);
+            var kept = new Set(result.refs || []);
+            currentItems = currentItems.filter(function (item) {
+              return !scope.has(item.ref) || kept.has(item.ref);
+            });
+            renderItems();
             analysisHost.appendChild(h('div', { class: 'muted small', style: 'margin-top:6px' },
               result.summary || '已完成 MD5 排除'));
           });
       });
       duplicateBtn.addEventListener('click', function () {
-        runAnalysis('/api/image-sorter/duplicates', '重复检测', duplicateBtn,
+        runAnalysis('/api/image-sorter/duplicates', '重复检测',
           function (result) {
             var groups = result.groups || [];
             if (!groups.length) {
@@ -2942,6 +2983,9 @@
       });
 
       function runWrite(path, body) {
+        if (busy || timer !== null || !scanInfo) return;
+        busy = 'write';
+        syncWrite();
         post(path, body).then(function (result) {
           toast(result.summary || '已完成', 'success');
           if (result.failed && result.failed.length) {
@@ -2955,9 +2999,12 @@
             failHost.replaceChildren();
           }
           selected.clear();
+          busy = null;
           load();
         }).catch(function (error) {
+          busy = null;
           toast('操作失败：' + error.message, 'error');
+          syncWrite();
         });
       }
 
@@ -3026,66 +3073,90 @@
         document.body.appendChild(overlay);
       }
 
+      function renderItems() {
+        var known = new Set(currentItems.map(function (item) { return item.ref; }));
+        Array.from(selected).forEach(function (ref) {
+          if (!known.has(ref)) selected.delete(ref);
+        });
+        var images = currentItems.filter(function (item) { return item.is_image; }).length;
+        var bytes = currentItems.reduce(function (sum, item) { return sum + item.size; }, 0);
+        stats.textContent = '扫描共 ' + fmtNumber(scanInfo.total_files)
+          + ' 个文件 · 当前列表 ' + fmtNumber(currentItems.length)
+          + ' 个（图片 ' + fmtNumber(images) + ' / 视频 '
+          + fmtNumber(currentItems.length - images) + '）· ' + fmtBytes(bytes)
+          + (scanInfo.truncated ? '（结果已截断，可缩小范围）' : '');
+        checks = [];
+        if (!currentItems.length) {
+          listHost.replaceChildren(empty(
+            folders.length
+              ? '当前列表没有符合条件的文件，可刷新扫描。'
+              : '未设置源文件夹。桌面端「媒体筛选」里添加后刷新。'));
+          syncWrite();
+          return;
+        }
+        var list = h('div', { class: 'artifact-list' });
+        currentItems.forEach(function (item) {
+          var check = h('input', {
+            type: 'checkbox', checked: selected.has(item.ref)
+          });
+          check.addEventListener('change', function () {
+            if (check.checked) selected.add(item.ref);
+            else selected.delete(item.ref);
+            syncWrite();
+          });
+          checks.push(check);
+          var actions = [];
+          if (item.is_image) {
+            actions.push(h('button', {
+              class: 'btn mini', type: 'button',
+              onclick: function () { previewItem(item); }
+            }, '预览'));
+          }
+          list.appendChild(h('div', { class: 'artifact-row' },
+            h('span', { style: 'width:22px' }, check),
+            h('span', {
+              class: 'badge' + (item.is_image ? ' ok' : '')
+            }, item.is_image ? '图片' : '视频'),
+            h('span', {
+              class: 'artifact-name',
+              title: item.folder + '/' + item.name
+            }, item.name),
+            h('span', { class: 'muted small' }, item.folder),
+            h('span', { class: 'muted small' }, fmtBytes(item.size)),
+            h('span', { class: 'muted small' }, item.mtime),
+            actions));
+        });
+        listHost.replaceChildren(list);
+        syncWrite();
+      }
+
       function load() {
+        if (busy) return;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+          state.image_sorter.q = search.value.trim();
+        }
+        busy = 'scan';
+        analysisHost.replaceChildren();
+        syncWrite();
         setLoading(listHost, '正在扫描源文件夹…');
         api('/api/image-sorter/scan?kind=' + encodeURIComponent(kindSel.value)
           + '&q=' + encodeURIComponent(state.image_sorter.q)
           + '&limit=500')
           .then(function (result) {
+            busy = null;
             currentItems = result.items || [];
-            stats.textContent = '共 ' + fmtNumber(result.total_files)
-              + ' 个文件（图片 ' + fmtNumber(result.images) + ' / 视频 '
-              + fmtNumber(result.videos) + '）· ' + fmtBytes(result.bytes)
-              + ' · 显示 ' + fmtNumber(result.shown)
-              + (result.truncated ? '（结果已截断，可缩小范围）' : '');
-            if (!result.items.length) {
-              listHost.replaceChildren(empty(
-                folders.length
-                  ? '没有符合条件的文件。'
-                  : '未设置源文件夹。桌面端「媒体筛选」里添加后刷新。'));
-              syncWrite();
-              return;
-            }
-            var known = new Set(result.items.map(function (item) {
-              return item.ref;
-            }));
-            Array.from(selected).forEach(function (ref) {
-              if (!known.has(ref)) selected.delete(ref);
-            });
-            var list = h('div', { class: 'artifact-list' });
-            result.items.forEach(function (item) {
-              var check = h('input', {
-                type: 'checkbox', checked: selected.has(item.ref)
-              });
-              check.addEventListener('change', function () {
-                if (check.checked) selected.add(item.ref);
-                else selected.delete(item.ref);
-                syncWrite();
-              });
-              var actions = [];
-              if (item.is_image) {
-                actions.push(h('button', {
-                  class: 'btn mini', type: 'button',
-                  onclick: function () { previewItem(item); }
-                }, '预览'));
-              }
-              list.appendChild(h('div', { class: 'artifact-row' },
-                h('span', { style: 'width:22px' }, check),
-                h('span', {
-                  class: 'badge' + (item.is_image ? ' ok' : '')
-                }, item.is_image ? '图片' : '视频'),
-                h('span', {
-                  class: 'artifact-name',
-                  title: item.folder + '/' + item.name
-                }, item.name),
-                h('span', { class: 'muted small' }, item.folder),
-                h('span', { class: 'muted small' }, fmtBytes(item.size)),
-                h('span', { class: 'muted small' }, item.mtime),
-                actions));
-            });
-            listHost.replaceChildren(list);
-            syncWrite();
+            scanInfo = result;
+            renderItems();
           }).catch(function (error) {
+            busy = null;
+            currentItems = [];
+            scanInfo = null;
+            selected.clear();
+            checks = [];
+            stats.textContent = '扫描失败，请重试后再分析文件';
+            syncWrite();
             setError(listHost, error, load);
           });
       }
@@ -3098,9 +3169,11 @@
       search.addEventListener('input', function () {
         clearTimeout(timer);
         timer = setTimeout(function () {
+          timer = null;
           state.image_sorter.q = search.value.trim();
           load();
         }, 320);
+        syncWrite();
       });
 
       root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },

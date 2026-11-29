@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 from toolbox import webui_image_sorter
 from toolbox.webui.jobs import JobCancelled
 
@@ -48,6 +50,8 @@ class ImageSorterService:
                 )
             except InterruptedError as exc:
                 raise JobCancelled() from exc
+            except (OSError, sqlite3.Error) as exc:
+                raise ValueError("媒体分析失败：文件或缓存不可用，请刷新扫描后重试") from exc
 
         return {"job": self.jobs.submit("image_sorter_md5", work).id}
 
@@ -70,5 +74,7 @@ class ImageSorterService:
                 )
             except InterruptedError as exc:
                 raise JobCancelled() from exc
+            except (OSError, sqlite3.Error) as exc:
+                raise ValueError("媒体分析失败：文件或缓存不可用，请刷新扫描后重试") from exc
 
         return {"job": self.jobs.submit("image_sorter_duplicates", work).id}

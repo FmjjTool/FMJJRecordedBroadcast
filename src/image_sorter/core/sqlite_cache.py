@@ -26,10 +26,14 @@ class SQLiteCacheStore:
         # 单条写入保留 autocommit；closing() 关闭连接本身不会提交事务。
         # 批量已分类标记另开显式事务，避免 executemany 逐条提交。
         conn = sqlite3.connect(str(self.db_file), timeout=30.0, isolation_level=None)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA temp_store=MEMORY")
-        return conn
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            return conn
+        except Exception:
+            conn.close()
+            raise
 
     def _ensure_schema(self):
         try:
@@ -196,13 +200,15 @@ class SQLiteCacheStore:
         except Exception as e:
             logger.log_exception(e, "批量写入SQLite已分类MD5失败")
 
-    def load_classified_md5_set(self) -> Set[str]:
+    def load_classified_md5_set(self, *, strict: bool = False) -> Set[str]:
         try:
             with closing(self._connect()) as conn:
                 rows = conn.execute("SELECT md5 FROM classified_md5").fetchall()
             return {str(r[0]) for r in rows if r and isinstance(r[0], str) and r[0]}
         except Exception as e:
             logger.log_exception(e, "读取SQLite已分类MD5失败")
+            if strict:
+                raise
             return set()
 
     def clear_md5_cache(self):

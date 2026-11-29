@@ -92,10 +92,11 @@ def _classified_folders() -> list[Path]:
         if not path.is_dir():
             continue
         try:
-            path.resolve().relative_to(root.resolve())
-        except ValueError:
+            path = path.resolve()
+            path.relative_to(root.resolve())
+        except (OSError, ValueError):
             continue
-        key = str(path.resolve()).casefold()
+        key = os.path.normcase(str(path))
         if key not in seen:
             seen.add(key)
             result.append(path)
@@ -105,8 +106,8 @@ def _classified_folders() -> list[Path]:
 def _cache_store():
     try:
         return SQLiteCacheStore(is_settings.get_cache_root_dir() / "cache.db")
-    except Exception:
-        return None
+    except OSError as exc:
+        raise ValueError("媒体缓存不可用，请检查目录权限后重试") from exc
 
 
 def _ts(value) -> str:
@@ -216,11 +217,14 @@ def scan(kind: str = "all", keyword: str = "", limit: int = 500) -> dict:
 
 
 def md5_filter(refs, *, is_cancelled=None, on_progress=None) -> dict:
-    refs = _analysis_refs(refs)
-    paths = [_resolve_checked(ref)[0] for ref in refs]
+    refs, paths = _analysis_inputs(refs, is_cancelled=is_cancelled)
+    store = _cache_store()
     filtered, excluded = filter_classified_files(
-        paths, _classified_folders(), sqlite_store=_cache_store(),
+        paths, _classified_folders(),
+        persistent_hashes=store.load_classified_md5_set(strict=True), sqlite_store=store,
         progress_callback=on_progress, is_cancelled=is_cancelled)
+    if is_cancelled and is_cancelled():
+        raise InterruptedError("任务已取消")
     kept = {str(path) for path in filtered}
     return {"excluded": excluded, "kept": len(filtered),
             "refs": [ref for ref, path in zip(refs, paths) if str(path) in kept],
@@ -228,11 +232,14 @@ def md5_filter(refs, *, is_cancelled=None, on_progress=None) -> dict:
 
 
 def duplicate_scan(refs, *, keep_rule="latest", is_cancelled=None, on_progress=None) -> dict:
-    refs = _analysis_refs(refs)
-    paths = [_resolve_checked(ref)[0] for ref in refs]
+    if keep_rule not in ("latest", "manual"):
+        raise ValueError("重复文件保留规则不正确")
+    refs, paths = _analysis_inputs(refs, is_cancelled=is_cancelled)
     groups = detect_duplicate_groups(
         paths, keep_rule=keep_rule, sqlite_store=_cache_store(),
         progress_callback=on_progress, is_cancelled=is_cancelled)
+    if is_cancelled and is_cancelled():
+        raise InterruptedError("任务已取消")
     index_by_path = {str(path): ref for ref, path in zip(refs, paths)}
     result_groups = [[index_by_path[str(path)] for path in group if str(path) in index_by_path]
                      for group in groups]
@@ -242,6 +249,10 @@ def duplicate_scan(refs, *, keep_rule="latest", is_cancelled=None, on_progress=N
 
 
 def resolve(ref: str, *, preview: bool = False) -> Path:
+    return _resolve_from_folders(ref, _folders(), preview=preview)
+
+
+def _resolve_from_folders(ref: str, folders: list[Path], *, preview: bool = False) -> Path:
     ref = str(ref or "").strip()
     if ":" not in ref:
         raise ValueError("文件标识不正确")
@@ -250,15 +261,16 @@ def resolve(ref: str, *, preview: bool = False) -> Path:
         index = int(index_text)
     except ValueError as exc:
         raise ValueError("文件标识不正确") from exc
-    folders = _folders()
     if index < 0 or index >= len(folders):
         raise ValueError("源文件夹不存在")
-    folder = folders[index].resolve()
-    target = (folder / rel).resolve()
     try:
+        folder = folders[index].resolve()
+        target = (folder / rel).resolve()
         target.relative_to(folder)
     except ValueError as exc:
         raise ValueError("文件不在源文件夹内") from exc
+    except OSError as exc:
+        raise ValueError("文件读取失败，请刷新扫描后重试") from exc
     if not target.is_file():
         raise ValueError("文件不存在")
     if target.suffix.lower() not in SUPPORTED_IMAGE_FORMATS | SUPPORTED_VIDEO_FORMATS:
@@ -324,6 +336,26 @@ def _analysis_refs(refs) -> list[str]:
             raise ValueError("文件标识不正确")
         cleaned.append(text)
     return cleaned
+
+
+def _analysis_inputs(refs, *, is_cancelled=None) -> tuple[list[str], list[Path]]:
+    """单次捕获源目录，按规范路径去重，保留第一个可用的文件标识。"""
+    items = _analysis_refs(refs)
+    folders = _folders()
+    checked_refs = []
+    paths = []
+    seen = set()
+    for ref in items:
+        if is_cancelled and is_cancelled():
+            raise InterruptedError("任务已取消")
+        path = _resolve_from_folders(ref, folders)
+        key = os.path.normcase(str(path))
+        if key in seen:
+            continue
+        seen.add(key)
+        checked_refs.append(ref)
+        paths.append(path)
+    return checked_refs, paths
 
 
 def _resolve_checked(ref: str) -> tuple[Path, str]:
