@@ -20,11 +20,11 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QCompleter, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QScrollArea, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QScrollArea, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from gui_qt import table_sort
-from gui_qt.common import post_to_main, run_bg
+from gui_qt.common import FlowLayout, post_to_main, run_bg
 from gui_qt.pages.base import BasePage
 from gui_qt.toolbox_common import ToolSectionCard
 from music import playlist_service as service
@@ -136,8 +136,13 @@ class MusicPlaylistPage(BasePage):
         name_row.addWidget(self.name_edit, 1)
         content.addLayout(name_row)
 
-        platform_row = QHBoxLayout()
-        platform_row.setSpacing(14)
+        target_row = QHBoxLayout()
+        target_row.setSpacing(12)
+        platform_options = QWidget()
+        platform_options.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        # 选项随可用宽度换行，右侧操作组保持完整。
+        platform_row = FlowLayout(platform_options, spacing=8, center_items=True)
+        target_row.addWidget(platform_options, 1, Qt.AlignVCenter)
         platform_label = QLabel("目标平台")
         platform_label.setToolTip(self._platform_note_text())
         platform_row.addWidget(platform_label)
@@ -155,17 +160,16 @@ class MusicPlaylistPage(BasePage):
             self._platform_boxes[row["platform"]] = box
             self._platform_supported[row["platform"]] = supported
             platform_row.addWidget(box)
-        platform_row.addStretch(1)
-        content.addLayout(platform_row)
-
-        action_row = QHBoxLayout()
-        action_row.setSpacing(8)
         self.include_uncertain = QCheckBox("同时加入待确认歌曲")
         self.include_uncertain.setToolTip(
             "相似度不足的候选通常只是同名翻唱或伴奏，默认不写入；\n"
             "勾上后结果表里「待确认」的行会全部打勾，仍可逐首取消")
         self.include_uncertain.toggled.connect(self._on_include_uncertain_changed)
-        action_row.addWidget(self.include_uncertain)
+        platform_row.addWidget(self.include_uncertain)
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(8)
+        action_row.setAlignment(Qt.AlignVCenter)
 
         self.progress = QProgressBar()
         self.progress.setFixedWidth(140)
@@ -173,8 +177,6 @@ class MusicPlaylistPage(BasePage):
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         self.progress.setVisible(False)
-        action_row.addWidget(self.progress)
-        action_row.addStretch(1)
 
         self.stop_btn = QPushButton("停止")
         self.stop_btn.setMinimumHeight(30)
@@ -194,13 +196,18 @@ class MusicPlaylistPage(BasePage):
         self.preview_btn.setProperty("variant", "primary")
         self.preview_btn.clicked.connect(self._start_preview)
         action_row.addWidget(self.preview_btn)
-        content.addLayout(action_row)
+        target_row.addLayout(action_row)
+        content.addLayout(target_row)
 
         self.status_label = QLabel("")
         self.status_label.setProperty("role", "muted")
         self.status_label.setWordWrap(True)
         self.status_label.hide()
-        content.addWidget(self.status_label)
+        status_row = QHBoxLayout()
+        status_row.setSpacing(8)
+        status_row.addWidget(self.progress)
+        status_row.addWidget(self.status_label, 1)
+        content.addLayout(status_row)
         self._ensure_events()
         return card
 
