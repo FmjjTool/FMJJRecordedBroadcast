@@ -16,7 +16,7 @@
 
     root.appendChild(tabs); root.appendChild(panel); root.appendChild(jobs);
     root.appendChild(h('div', { class: 'muted small', style: 'margin-top:12px' },
-      '视频号代理位于 Windows 桌面端公众号页面右侧，需要本机临时系统代理与证书；WebUI 不提供捕获启停或视频下载接口。'));
+      '视频号捕获位于 Windows 桌面端公众号页面右侧，默认只读本机视频缓存，可选代理增强；WebUI 不提供捕获启停或视频下载接口。'));
     [['links', '链接导出'], ['accounts', '公众号资料'], ['articles', '文章归档']].forEach(function (item) {
       tabButtons[item[0]] = h('button', {
         class: 'tab', type: 'button', role: 'tab',

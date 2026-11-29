@@ -220,6 +220,10 @@ class VideoCacheMonitor:
         self._keys, self._files, self._seen = OrderedDict(), OrderedDict(), OrderedDict()
         self._pending = OrderedDict()
         self._walk = None
+        self._priority = deque()
+        self._priority_files_first = False
+        self._queued_directories = 0
+        self._root_cursor = 0
 
     def _stage(self, stage):
         if self._on_diagnostic is not None:
@@ -272,6 +276,11 @@ class VideoCacheMonitor:
         walk, self._walk = self._walk, None
         if walk is not None:
             walk.close()
+        while self._priority:
+            _, _, children = self._priority.popleft()
+            if children is not None:
+                children.close()
+        self._queued_directories = 0
 
     def _publish_pending(self):
         for item in _dtos(list(self._pending.items()), self._keys):
@@ -287,26 +296,140 @@ class VideoCacheMonitor:
                 self._stage('cache_media')
             self._pending.pop(item['url'], None)
 
-    def _entries(self):
-        """Resume a bounded BFS between polls, holding at most one scandir."""
+    def _root_paths(self):
         roots = self._roots
         if roots is None:
             appdata = os.environ.get('APPDATA')
             roots = ([Path(appdata) / 'Tencent' / name for name in ('xwechat', 'WeChat')]
                      if appdata and Path(appdata).is_absolute() else [])
-        pending = deque()
         for value in roots[:8]:
             root = Path(os.path.abspath(value))
-            if root.drive.startswith('\\\\'):
+            if not root.drive.startswith('\\\\'):
+                yield root
+
+    @staticmethod
+    def _signature(kind, root, info):
+        return (kind, str(root), info.st_dev, info.st_ino,
+                info.st_size if kind == 'file' else 0, info.st_mtime_ns)
+
+    def _queue_priority(self, path, root, info):
+        if (len(self._priority) >= min(4, MAX_DIRECTORIES // 4)
+                or self._queued_directories + len(self._priority) >= MAX_DIRECTORIES
+                or len(path.relative_to(root).parts) > MAX_DEPTH
+                or any(path == job[0] for job in self._priority)
+                or not stat.S_ISDIR(info.st_mode) or _linked(info)):
+            return False
+        self._priority.append((path, root, None))
+        return True
+
+    def _probe_changes(self):
+        # Metadata-only probes are bounded independently of the retained BFS.
+        # Files and directories share the existing 1024-entry memory ceiling.
+        for root in self._root_paths():
+            try:
+                info = root.lstat()
+                if (self._files.get(str(root)) != self._signature('directory', root, info)
+                        and _safe_path(root, root)):
+                    self._queue_priority(root, root, info)
+            except (OSError, RuntimeError, ValueError):
                 continue
+        changed_files = []
+        for _ in range(min(64, len(self._files))):
+            if self._stop.is_set():
+                break
+            value, previous = self._files.popitem(last=False)
+            self._files[value] = previous
+            path, root = Path(value), Path(previous[1])
+            try:
+                info = path.lstat()
+                if _linked(info):
+                    continue
+                if previous[0] != 'file':
+                    if previous != self._signature(previous[0], root, info):
+                        self._queue_priority(path, root, info)
+                elif previous != self._signature('file', root, info):
+                    changed_files.append((path, root, info))
+            except (OSError, RuntimeError, ValueError):
+                continue
+        return changed_files
+
+    def _scan_priority(self, now, budget, limits):
+        while (self._priority and not self._stop.is_set()
+               and all(value < limit for value, limit in zip(budget, limits))):
+            directory, root, children = self._priority.popleft()
+            if children is None:
+                budget[0] += 1
+                try:
+                    info = directory.lstat()
+                    if (_linked(info) or not stat.S_ISDIR(info.st_mode)
+                            or not _safe_path(directory, root)):
+                        continue
+                    children = os.scandir(directory)
+                    _remember(self._files, str(directory),
+                              self._signature('directory', root, info), MAX_TRACKED_FILES)
+                except (OSError, RuntimeError, ValueError):
+                    self._stage('cache_errors')
+                    continue
+                self._priority.append((directory, root, children))
+                continue
+            try:
+                child = next(children)
+            except StopIteration:
+                children.close()
+                continue
+            except OSError:
+                children.close()
+                self._stage('cache_errors')
+                continue
+            self._priority.append((directory, root, children))
+            budget[1] += 1
+            try:
+                info, path = child.stat(follow_symlinks=False), Path(child.path)
+                if not _linked(info) and stat.S_ISDIR(info.st_mode):
+                    info = path.lstat()
+                    if _linked(info) or not stat.S_ISDIR(info.st_mode):
+                        continue
+                    if (len(path.relative_to(root).parts) <= MAX_DEPTH
+                            and self._files.get(str(path)) != self._signature('directory', root, info)
+                            and not any(path == job[0] for job in self._priority)
+                            and not self._queue_priority(path, root, info)):
+                        # Retry this parent after slots become available; never
+                        # retain an unbounded second directory queue.
+                        previous = self._files.get(str(directory))
+                        if previous is not None:
+                            self._files[str(directory)] = (*previous[:-1], -1)
+                        # Give the child this slot, even with a one-slot test
+                        # budget; the dirty parent can be revisited later.
+                        self._priority.remove((directory, root, children))
+                        children.close()
+                        self._queue_priority(path, root, info)
+                else:
+                    self._read_candidate(path, root, info, now, budget, limits)
+            except (OSError, RuntimeError, ValueError):
+                self._stage('cache_errors')
+
+    def _entries(self):
+        """Retain the main BFS; priority probes never reset its position."""
+        pending = deque()
+        # Keep room for a root that appears while a large directory is open.
+        pending_limit = MAX_DIRECTORIES - min(4, MAX_DIRECTORIES // 4)
+        roots = tuple(self._root_paths())
+        start = self._root_cursor
+        for offset in range(len(roots)):
+            index = (start + offset) % len(roots)
+            root = roots[index]
             if _safe_path(root, root) and root.is_dir():
-                pending.append((root, root, 0))
+                if len(pending) < pending_limit:
+                    pending.append((root, root, 0))
+                    self._root_cursor = (index + 1) % len(roots)
+        self._queued_directories = len(pending)
         while pending and not self._stop.is_set():
             directory, root, depth = pending.popleft()
+            self._queued_directories = len(pending)
             if not _safe_path(directory, root):
                 continue
-            yield 'directory', None, root, None
             try:
+                yield 'directory', directory, root, directory.lstat()
                 with os.scandir(directory) as children:
                     for child in children:
                         if self._stop.is_set():
@@ -315,68 +438,110 @@ class VideoCacheMonitor:
                             info = child.stat(follow_symlinks=False)
                             path = Path(child.path)
                             if not _linked(info) and stat.S_ISDIR(info.st_mode):
-                                if depth < MAX_DEPTH and len(pending) < MAX_DIRECTORIES:
+                                if (depth < MAX_DEPTH
+                                        and len(pending) < pending_limit):
                                     pending.append((path, root, depth + 1))
+                                    self._queued_directories = len(pending)
                             yield 'entry', path, root, info
                         except OSError:
                             self._stage('cache_errors')
                             yield 'entry', None, root, None
             except OSError:
                 self._stage('cache_errors')
+        self._queued_directories = 0
+
+    def _read_candidate(self, path, root, info, now, budget, limits):
+        if (info is None or _linked(info) or not stat.S_ISREG(info.st_mode)
+                or 'kvcomm' not in str(path.relative_to(root)).lower()
+                or not now - _RECENT_SECONDS <= info.st_mtime <= now + 60
+                or budget[2] >= limits[2] or budget[3] >= limits[3]):
+            return
+        self._stage('cache_candidates')
+        try:
+            # Windows DirEntry.stat leaves dev/ino at zero; lstat supplies
+            # stable identity. Every open still verifies the final handle.
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or _linked(info):
+                return
+            signature = self._signature('file', root, info)
+            previous = self._files.get(str(path))
+            if previous == signature:
+                return
+            if previous is not None:
+                self._files.move_to_end(str(path))
+            budget[2] += 1
+            with _open_readonly(path, root) as source:
+                current = os.fstat(source.fileno())
+                if not now - _RECENT_SECONDS <= current.st_mtime <= now + 60:
+                    return
+                size = current.st_size
+                amount = min(MAX_FILE_BYTES, limits[3] - budget[3])
+                start = max(0, size - amount)
+                if (previous is not None and previous[:4] == signature[:4]
+                        and 0 <= previous[4] < size):
+                    start = max(start, previous[4] - _OVERLAP)
+                source.seek(start)
+                data = source.read(min(amount, size - start))
+                budget[3] += len(data)
+                if start:
+                    data = data.partition(b'\n')[2]
+                signature = self._signature('file', root, current)
+            _remember(self._files, str(path), signature, MAX_TRACKED_FILES)
+            for value, key in _cache_candidates(data.decode('utf-8', errors='ignore'), self._keys):
+                _remember(self._pending, value, key, MAX_ITEMS)
+            self._publish_pending()
+        except (OSError, RuntimeError, ValueError):
+            self._stage('cache_errors')
 
     def _scan_once(self):
         self._stage('cache_scans')
         self._publish_pending()
+        resuming = self._walk is not None or bool(self._priority)
         if self._walk is None:
             self._walk = self._entries()
-        directories = entries = candidates = read_bytes = 0
+        budget = [0, 0, 0, 0]
+        limits = (MAX_DIRECTORIES, MAX_ENTRIES, MAX_SCAN_FILES, MAX_SCAN_BYTES)
         now = self._clock()
-        while (not self._stop.is_set() and directories < MAX_DIRECTORIES and entries < MAX_ENTRIES
-               and candidates < MAX_SCAN_FILES and read_bytes < MAX_SCAN_BYTES):
+        # At least three quarters of every resource remain available to the
+        # main cursor, even while old files keep changing or roots appear.
+        priority_limits = tuple(value // 4 for value in limits)
+        if resuming and all(priority_limits):
+            changed_files = self._probe_changes()
+            # Alternate the first consumer so a changing large file cannot
+            # block new-directory discovery, or the converse, forever.
+            if not self._priority_files_first:
+                self._scan_priority(now, budget, priority_limits)
+            for path, root, info in changed_files:
+                if self._stop.is_set():
+                    break
+                self._read_candidate(path, root, info, now, budget, priority_limits)
+            if self._priority_files_first:
+                self._scan_priority(now, budget, priority_limits)
+            self._priority_files_first = not self._priority_files_first
+        while (not self._stop.is_set()
+               and all(value < limit for value, limit in zip(budget, limits))):
             try:
                 kind, path, root, info = next(self._walk)
             except StopIteration:
                 self._walk = None
                 break
             if kind == 'directory':
-                directories += 1
+                budget[0] += 1
+                if not any(path == job[0] for job in self._priority):
+                    _remember(self._files, str(path),
+                              self._signature('directory', root, info), MAX_TRACKED_FILES)
                 continue
-            entries += 1
-            if (info is None or _linked(info) or not stat.S_ISREG(info.st_mode)
-                    or 'kvcomm' not in str(path.relative_to(root)).lower()
-                    or not now - _RECENT_SECONDS <= info.st_mtime <= now + 60):
-                continue
-            self._stage('cache_candidates')
-            try:
-                # Windows DirEntry.stat leaves dev/ino at zero; lstat supplies
-                # stable identity. Every open still verifies the final handle.
-                info = path.lstat()
-                if not stat.S_ISREG(info.st_mode) or _linked(info):
-                    continue
-                signature = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-                previous = self._files.get(str(path))
-                if previous == signature:
-                    continue
-                candidates += 1
-                with _open_readonly(path, root) as source:
-                    current = os.fstat(source.fileno())
-                    if not now - _RECENT_SECONDS <= current.st_mtime <= now + 60:
-                        continue
-                    size = current.st_size
-                    amount = min(MAX_FILE_BYTES, MAX_SCAN_BYTES - read_bytes)
-                    start = max(0, size - amount)
-                    if (previous is not None and previous[:2] == signature[:2]
-                            and 0 <= previous[2] < size):
-                        start = max(start, previous[2] - _OVERLAP)
-                    source.seek(start)
-                    data = source.read(min(amount, size - start))
-                    read_bytes += len(data)
-                    if start:
-                        data = data.partition(b'\n')[2]
-                    signature = (current.st_dev, current.st_ino, size, current.st_mtime_ns)
-                _remember(self._files, str(path), signature, MAX_TRACKED_FILES)
-                for value, key in _cache_candidates(data.decode('utf-8', errors='ignore'), self._keys):
-                    _remember(self._pending, value, key, MAX_ITEMS)
-                self._publish_pending()
-            except (OSError, RuntimeError, ValueError):
-                self._stage('cache_errors')
+            budget[1] += 1
+            if (info is not None and not _linked(info) and stat.S_ISDIR(info.st_mode)
+                    and len(path.relative_to(root).parts) <= MAX_DEPTH
+                    and str(path) not in self._files):
+                try:
+                    # Observe queued parents too: the main BFS may not reach
+                    # their contents until after a large sibling subtree.
+                    directory_info = path.lstat()
+                    if not _linked(directory_info) and stat.S_ISDIR(directory_info.st_mode):
+                        _remember(self._files, str(path),
+                                  self._signature('pending_directory', root, directory_info), MAX_TRACKED_FILES)
+                except OSError:
+                    pass
+            self._read_candidate(path, root, info, now, budget, limits)

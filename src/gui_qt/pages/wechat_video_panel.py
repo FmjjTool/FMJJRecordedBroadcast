@@ -107,12 +107,16 @@ class WechatVideoPanel(QWidget):
         self.diagnostic_label.hide()
         layout.addWidget(self.diagnostic_label)
         notice = self._label(
-            "每次最长 120 秒：监听本机视频缓存，临时设置系统 HTTPS 代理并信任短期证书，"
-            "不覆盖已有代理或 PAC。停止或到时恢复；异常退出、断电可能需手动清理代理及证书。",
+            "每轮最长 120 秒，默认只读本机视频缓存。可先开始捕获，再打开视频号。"
+            "仅勾选代理增强时临时设置 HTTPS 代理并信任证书，不覆盖已有代理或 PAC；"
+            "停止后还原，异常时需人工检查代理及证书。",
             "caption", card,
         )
         layout.addWidget(notice)
-        self.consent_check = QCheckBox("同意本次网络设置与缓存监听", card)
+        self.proxy_check = QCheckBox("启用代理增强（可能影响视频加载）", card)
+        self.proxy_check.setChecked(False)
+        layout.addWidget(self.proxy_check)
+        self.consent_check = QCheckBox("同意本次视频缓存监听", card)
         self.consent_check.setChecked(False)
         self.consent_check.toggled.connect(self._update_controls)
         layout.addWidget(self.consent_check)
@@ -221,9 +225,13 @@ class WechatVideoPanel(QWidget):
         recovery = bool(status.get("recovery_required") or status.get("cleanup_failed")
                         or (not capture_busy and status.get("cleanup_ok") is False))
         if recovery:
-            message = ("正在重试还原系统代理及本次临时证书，请等待" if capture_busy else
-                       "网络设置未完全恢复。请检查系统代理及本次临时证书；"
-                       "为避免覆盖原设置，当前会话不能重新捕获。")
+            if status.get("proxy_enabled") is not False:
+                message = ("正在重试还原系统代理及本次临时证书，请等待" if capture_busy else
+                           "网络设置未完全恢复。请检查系统代理及本次临时证书；"
+                           "为避免覆盖原设置，当前会话不能重新捕获。")
+            else:
+                message = ("正在清理视频缓存监听，请等待" if capture_busy else
+                           "视频缓存监听尚未确认停止。请检查后台监听状态；当前会话不能重新捕获。")
         self.capture_status_label.setText(message or ("正在捕获" if capture_busy else "尚未开始捕获"))
         diagnostic = self._display_text(status.get("diagnostic_message")) if not recovery else ""
         self.diagnostic_label.setText(diagnostic)
@@ -341,28 +349,47 @@ class WechatVideoPanel(QWidget):
         recovery = bool(status.get("recovery_required") or status.get("cleanup_failed")
                         or (not capture_busy and status.get("cleanup_ok") is False))
         available = not self._shutting_down and not self._poll_failed
-        idle = available and not capture_busy and not download_busy and not recovery
-        blocked_reason = ("请检查系统代理及本次临时证书，当前会话无法重新捕获"
-                          if recovery and not capture_busy else "正在重试还原，请等待"
-                          if recovery else "请先结束当前任务并完成网络恢复")
+        capture_state = status.get("state")
+        proxy_enabled = status.get("proxy_enabled") is not False
+        idle = (available and not capture_busy and not download_busy and not recovery
+                and capture_state not in ("starting", "restoring"))
+        if proxy_enabled:
+            blocked_reason = ("请检查系统代理及本次临时证书，当前会话无法重新捕获"
+                              if recovery and not capture_busy else "正在重试还原，请等待"
+                              if recovery else "请先结束当前任务并完成网络恢复")
+        else:
+            blocked_reason = ("缓存监听尚未确认停止，请检查后台监听状态"
+                              if recovery and not capture_busy else "正在清理视频缓存监听，请等待"
+                              if recovery else "请先结束当前任务并等待缓存监听停止")
         self.start_btn.setEnabled(idle and self.consent_check.isChecked())
-        self.start_btn.setToolTip("先勾选同意本次临时网络设置" if idle and not self.consent_check.isChecked()
+        self.start_btn.setToolTip("先勾选同意本次视频缓存监听" if idle and not self.consent_check.isChecked()
                                   else "开始一次最长 120 秒的捕获" if idle
                                   else blocked_reason)
+        self.proxy_check.setEnabled(idle)
         self.consent_check.setEnabled(idle)
         restoring = recovery or status.get("state") == "restoring"
         self.stop_btn.setEnabled(not self._shutting_down and not restoring
                                  and (capture_busy or self._poll_failed))
-        self.stop_btn.setToolTip("正在还原网络设置，请等待" if capture_busy and restoring else
-                                 blocked_reason if recovery else "停止捕获并还原本次临时网络设置")
+        restoring_reason = ("正在还原网络设置，请等待" if proxy_enabled else
+                            "正在清理视频缓存监听，请等待")
+        self.stop_btn.setToolTip(restoring_reason if capture_busy and restoring else
+                                 blocked_reason if recovery else "停止捕获并还原本次临时网络设置"
+                                 if proxy_enabled else "停止本次视频缓存监听")
         self.clear_btn.setEnabled(idle and bool(self._items_by_id))
         self.clear_btn.setToolTip("仅清空捕获列表，已下载文件保留" if idle
                                   else blocked_reason)
         selected = self._selected_ids()
-        self.download_btn.setEnabled(idle and bool(selected))
-        self.download_btn.setToolTip("下载所选的可用内容" if idle and selected
-                                     else "请先选择可下载的内容" if idle
-                                     else blocked_reason)
+        download_ready = (available and not download_busy and not recovery
+                          and capture_state not in ("starting", "restoring")
+                          and (not capture_busy or capture_state == "detecting"))
+        download_blocked_reason = ("正在准备捕获，请等待" if capture_state == "starting"
+                                   else restoring_reason if capture_state == "restoring"
+                                   else "当前下载尚未结束，请等待或取消下载" if download_busy
+                                   else blocked_reason)
+        self.download_btn.setEnabled(download_ready and bool(selected))
+        self.download_btn.setToolTip("下载所选的可用内容" if download_ready and selected
+                                     else "请先选择可下载的内容" if download_ready
+                                     else download_blocked_reason)
         self.cancel_btn.setEnabled(available and download_busy)
         self.open_btn.setEnabled(not self._shutting_down)
         count = len(self._items_by_id)
@@ -375,11 +402,11 @@ class WechatVideoPanel(QWidget):
         self._capture_requested = True
         self._set_notice()
         try:
-            started = self.controller.start(consent=True)
+            started = self.controller.start(consent=True, proxy_enabled=self.proxy_check.isChecked())
             if started is False:
                 self._set_notice("未能开始捕获，请查看上方状态后重试")
         except Exception:
-            self._set_notice("未能开始捕获，请检查网络设置后重试")
+            self._set_notice("未能开始捕获，请查看上方状态后重试")
         self._refresh()
 
     def _stop_capture(self):
@@ -390,7 +417,9 @@ class WechatVideoPanel(QWidget):
         try:
             self.controller.stop()
         except Exception:
-            self._set_notice("停止操作未完成，请检查系统代理及证书是否已恢复")
+            self._set_notice("停止操作未完成，请检查系统代理及证书是否已恢复"
+                             if self._last_status.get("proxy_enabled") is not False else
+                             "停止操作未完成，请检查后台缓存监听状态后重试")
         self._refresh()
 
     def _clear_items(self):
@@ -462,7 +491,9 @@ class WechatVideoPanel(QWidget):
             except Exception:
                 failed = True
         if failed:
-            self._set_notice("操作尚未完全结束，请检查系统代理及证书是否已恢复")
+            self._set_notice("操作尚未完全结束，请检查系统代理及证书是否已恢复"
+                             if self._last_status.get("proxy_enabled") is not False else
+                             "操作尚未完全结束，请检查后台缓存监听及下载状态")
         self._update_controls()
 
     def on_theme_changed(self):

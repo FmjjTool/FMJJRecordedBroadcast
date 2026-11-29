@@ -6,20 +6,64 @@ import queue
 import threading
 import time
 
-from toolbox.wechat_capture_worker import _Commands, _ParentWatch, _private_stdio, _SAFE_CODES
+from toolbox.wechat_capture_worker import (
+    _Commands as _ReadingCommands, _ParentWatch, _private_stdio, _SAFE_CODES,
+    _MAX_COMMAND, _MAX_TIMEOUT, _ProtocolError,
+)
 from toolbox.wechat_capture_windows import CaptureNativeError
 from toolbox.wechat_video_protocol import DIAGNOSTIC_STAGES
 
 
+class _Commands(_ReadingCommands):
+    """Video-only mode extension; leave account detection's pipe unchanged."""
+
+    def __init__(self, stream, wake):
+        super().__init__(stream, wake)
+        self.proxy_enabled = False
+
+    def _read(self):
+        first = True
+        try:
+            while True:
+                line = self.stream.readline(_MAX_COMMAND + 1)
+                if not line:
+                    self.stop.set()
+                    return
+                if len(line) > _MAX_COMMAND or not line.endswith(b'\n'):
+                    raise _ProtocolError()
+                value = json.loads(line)
+                if not isinstance(value, dict):
+                    raise _ProtocolError()
+                if first:
+                    timeout = value.get('timeout', _MAX_TIMEOUT)
+                    proxy_enabled = value.get('proxy_enabled', False)
+                    if (value.get('command') != 'start'
+                            or set(value) - {'command', 'timeout', 'proxy_enabled'}
+                            or type(timeout) is not int or not 1 <= timeout <= _MAX_TIMEOUT
+                            or type(proxy_enabled) is not bool):
+                        raise _ProtocolError()
+                    self.timeout, self.proxy_enabled = timeout, proxy_enabled
+                    first = False
+                    self.ready.set()
+                    self.wake.set()
+                elif value == {'command': 'stop'}:
+                    self.stop.set()
+                    return
+                else:
+                    raise _ProtocolError()
+        except BaseException:
+            self.bad.set()
+            self.stop.set()
+        finally:
+            self.ready.set()
+            self.wake.set()
+
+
 def run_worker(reader, writer, *, certificate_factory=None, lease_factory=None,
                proxy_factory=None, cache_factory=None, parent_alive=None, retry_wait=None, clock=None):
-    from toolbox.wechat_video_native import VideoCertificate, WindowsVideoLease
-    from toolbox.wechat_video_proxy import VideoCaptureProxy
-    from toolbox.wechat_video_cache import VideoCacheMonitor
-    certificate_factory = certificate_factory or VideoCertificate
-    lease_factory = lease_factory or WindowsVideoLease
-    proxy_factory = proxy_factory or VideoCaptureProxy
-    cache_factory = cache_factory or VideoCacheMonitor
+    if cache_factory is None:
+        from toolbox.wechat_video_cache import VideoCacheMonitor
+        cache_factory = VideoCacheMonitor
     parent_alive = parent_alive or (lambda: True)
     retry_wait = retry_wait or threading.Event().wait
     clock = clock or time.monotonic
@@ -90,14 +134,21 @@ def run_worker(reader, writer, *, certificate_factory=None, lease_factory=None,
         state = interrupted() or 'starting'
         if state == 'starting':
             emit('starting')
-        if interrupted() is None:
+        if interrupted() is None and commands.proxy_enabled:
+            if certificate_factory is None or lease_factory is None:
+                from toolbox.wechat_video_native import VideoCertificate, WindowsVideoLease
+                certificate_factory = certificate_factory or VideoCertificate
+                lease_factory = lease_factory or WindowsVideoLease
+            if proxy_factory is None:
+                from toolbox.wechat_video_proxy import VideoCaptureProxy
+                proxy_factory = VideoCaptureProxy
             certificate = certificate_factory()
             certificate.prepare()
-        if interrupted() is None:
+        if interrupted() is None and commands.proxy_enabled:
             proxy = proxy_factory(server_context=certificate.context, on_capture=capture,
                                   on_diagnostic=record_stage)
             proxy.start()
-        if interrupted() is None:
+        if interrupted() is None and commands.proxy_enabled:
             lease = lease_factory()
             lease.acquire(proxy.port, certificate.root_der)
         state = interrupted() or 'detecting'
@@ -111,13 +162,15 @@ def run_worker(reader, writer, *, certificate_factory=None, lease_factory=None,
                 cache.start()
             except Exception:
                 record_stage('cache_errors')
+                if not commands.proxy_enabled:
+                    raise
             emit('detecting')
             last_diagnostics, last_diagnostic_emit = diagnostic_snapshot(), clock()
             while True:
                 state = interrupted() or 'detecting'
                 if state != 'detecting':
                     break
-                if not proxy.running:
+                if proxy is not None and not proxy.running:
                     state = 'error'
                     break
                 if clock() >= deadline:

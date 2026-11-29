@@ -2,7 +2,8 @@
 
 Session-only owner of media DTOs (maximum 200); never persists signed media URLs,
 decoding seeds, authentication data, or raw bridge responses. No Qt dependency.
-System settings belong solely to the independent worker's reversible lease.
+Default capture only observes local cache. Optional system settings belong
+solely to the independent worker's reversible lease.
 """
 from __future__ import annotations
 
@@ -21,12 +22,19 @@ from toolbox.wechat_video_protocol import VideoError, MAX_ITEMS, DIAGNOSTIC_STAG
 from toolbox.wechat_video_download import cipher_available, download_video
 
 _MESSAGES = {
-    'idle': '未开始捕获', 'starting': '正在准备临时视频号代理',
-    'detecting': '请在电脑微信中新打开视频号视频',
+    'idle': '未开始捕获', 'starting': '正在准备视频缓存监听',
+    'detecting': '正在监听视频缓存，请在电脑微信打开并播放视频号视频',
+    'restoring': '正在停止视频缓存监听，请稍候',
+    'cancelled': '已停止视频捕获',
+    'expired': '本轮视频捕获已结束',
+    'error': '视频捕获未完成，请重试',
+}
+_PROXY_MESSAGES = {
+    'starting': '正在准备临时视频号代理',
+    'detecting': '代理增强已开启，请在电脑微信中新打开视频号视频',
     'restoring': '正在还原网络设置，请勿强制退出',
     'cancelled': '已停止捕获并还原网络设置',
     'expired': '本轮捕获已结束，网络设置已还原',
-    'error': '视频捕获未完成，请重试',
 }
 _ERRORS = {
     'existing_proxy': '当前已有系统代理或自动代理，捕获未开始；请关闭后重试',
@@ -64,6 +72,7 @@ class WechatVideoController:
         self._items = {}
         self._state, self._message = 'idle', _MESSAGES['idle']
         self._busy = self._download_busy = False
+        self._proxy_enabled = False
         self._cleanup_ok, self._cleanup_failed = True, False
         self._recovery_required = False
         self._deadline = 0
@@ -76,6 +85,7 @@ class WechatVideoController:
             return dict(state=self._state, message=self._message, busy=self._busy,
                         cleanup_ok=self._cleanup_ok, cleanup_failed=self._cleanup_failed,
                         recovery_required=self._recovery_required,
+                        proxy_enabled=self._proxy_enabled,
                         diagnostics=dict(self._diagnostics), diagnostic_message=self._diagnostic_message(),
                         remaining_seconds=max(0, int(self._deadline - self._clock())) if self._busy and self._state != 'restoring' else 0,
                         download_busy=self._download_busy, download_progress=self._download_progress,
@@ -89,6 +99,12 @@ class WechatVideoController:
             return '已识别可下载的视频信息'
         if self._busy and self._clock() - self._started_at < 8:
             return ''
+        if not self._proxy_enabled:
+            if d['cache_errors']:
+                return '尚未识别视频；本地视频缓存部分不可读，请播放另一条视频后重试'
+            if d['cache_scans']:
+                return '正在监听本地视频缓存，请在电脑微信打开并播放视频号视频'
+            return '正在等待本地视频缓存监听就绪'
         if d['stale_callback']:
             return '当前视频窗口仍在使用上一轮页面；请关闭视频窗口后重新打开内容'
         # Page events travel on separate requests and can arrive out of order.
@@ -123,19 +139,24 @@ class WechatVideoController:
                     for v in self._items.values()]
 
     def _set(self, state, message=None):
-        self._state, self._message = state, message or _MESSAGES[state]
+        default = _PROXY_MESSAGES.get(state, _MESSAGES[state]) if self._proxy_enabled else _MESSAGES[state]
+        self._state, self._message = state, message or default
 
-    def start(self, *, consent=False):
+    def start(self, *, consent=False, proxy_enabled=False):
         with self._lock:
-            if self._busy or self._recovery_required or not self._cleanup_ok:
+            if self._busy or self._download_busy or self._recovery_required or not self._cleanup_ok:
                 return self.status()
             if consent is not True:
-                self._set('error', '请先确认临时系统代理与证书说明')
+                self._set('error', '请先确认本次视频缓存监听说明')
+                return self.status()
+            if type(proxy_enabled) is not bool:
+                self._set('error', '视频捕获方式无效，请重新选择')
                 return self.status()
             if self._platform != 'nt':
                 self._set('error', '视频捕获只支持 Windows 桌面端')
                 return self.status()
             self._stop.clear()
+            self._proxy_enabled = proxy_enabled
             self._busy, self._cleanup_ok, self._cleanup_failed = True, True, False
             self._deadline = self._clock() + 120
             self._started_at = self._clock()
@@ -244,7 +265,8 @@ class WechatVideoController:
                 self._cleanup_ok = False
             events = queue.Queue(maxsize=256)
             threading.Thread(target=self._read, args=(process, events), daemon=True, name='wechat-video-events').start()
-            if not self._send(process, {'command': 'start', 'timeout': 120}):
+            if not self._send(process, {'command': 'start', 'timeout': 120,
+                                        'proxy_enabled': self._proxy_enabled}):
                 self._stop.set()
             while True:
                 if self._clock() >= self._deadline or malformed:
@@ -299,7 +321,8 @@ class WechatVideoController:
                 self._busy = False
                 if not terminal:
                     self._cleanup_failed = self._recovery_required = True
-                    self._set('error', '捕获进程意外结束，无法确认还原；请检查系统代理与临时视频证书')
+                    self._set('error', '捕获进程意外结束，无法确认还原；请检查系统代理与临时视频证书'
+                              if self._proxy_enabled else '捕获进程意外结束，无法确认缓存监听已停止')
                 else:
                     self._cleanup_ok, self._cleanup_failed = True, False
                     self._set('error' if malformed else terminal['state'],
@@ -310,7 +333,9 @@ class WechatVideoController:
                 if process is not None:
                     self._cleanup_ok = False
                     self._cleanup_failed = self._recovery_required = True
-                self._set('error', '捕获中断，请检查系统网络设置' if process else '无法启动视频捕获进程')
+                self._set('error', ('捕获中断，请检查系统网络设置' if self._proxy_enabled
+                                   else '捕获中断，无法确认缓存监听已停止')
+                          if process else '无法启动视频捕获进程')
         finally:
             if process is not None:
                 try:
@@ -335,7 +360,11 @@ class WechatVideoController:
 
     def download(self, ids, output_dir=None, on_event=None):
         with self._lock:
-            if self._download_busy or not isinstance(ids, (list, tuple)):
+            if (self._download_busy or self._recovery_required or self._cleanup_failed
+                    or self._state in ('starting', 'restoring')
+                    or (self._busy and self._state != 'detecting')
+                    or (not self._busy and not self._cleanup_ok)
+                    or not isinstance(ids, (list, tuple))):
                 return False
             selected = [dict(v) for key, v in self._items.items() if key in ids]
             if not selected:
