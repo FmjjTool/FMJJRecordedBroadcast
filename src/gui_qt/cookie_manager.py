@@ -2227,8 +2227,8 @@ class _WechatReadingDetectionDialog(QDialog):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
         notice = QLabel(
-            "检测期间会临时设置本机代理，并为本次检测安装当前用户证书，"
-            "仅检查微信公众号文章请求。结束后会自动还原代理并移除证书。")
+            "公众号检测与视频号捕获使用微信统一代理，临时设置本机代理并信任短期证书。"
+            "任一入口停止或检测成功，都会结束本轮网络捕获、还原代理并移除证书。")
         notice.setWordWrap(True)
         layout.addWidget(notice)
         self.consent = QCheckBox("我同意以上临时系统设置")
@@ -2236,7 +2236,7 @@ class _WechatReadingDetectionDialog(QDialog):
         layout.addWidget(self.consent)
         instruction = QLabel(
             "开始后，请在电脑版微信中打开目标公众号的文章，保持此窗口打开。"
-            "最长等待 120 秒；获取到本次阅读信息后会自动结束检测。")
+            "每轮最长 120 秒；加入已有视频号代理时共享剩余时间，不延长本轮时限。")
         instruction.setWordWrap(True)
         instruction.setProperty("role", "caption")
         layout.addWidget(instruction)
@@ -2273,6 +2273,7 @@ class _WechatReadingDetectionDialog(QDialog):
         self.primary.setAutoDefault(False)
         self.secondary = self.buttons.button(QDialogButtonBox.Cancel)
         self.secondary.setText("关闭")
+        self.secondary.setToolTip("检测期间停止会结束本轮微信统一代理，同时停止代理模式的视频号捕获")
         self.secondary.setDefault(True)
         self.buttons.accepted.connect(self._start_or_restore)
         self.buttons.rejected.connect(self._cancel_or_close)
@@ -2357,7 +2358,8 @@ class _WechatReadingDetectionDialog(QDialog):
         message = status["message"] or "尚未开始检测"
         if recovery_required:
             message = ("检测进程已失联，无法自动还原。请检查并还原 Windows 网络代理与当前用户证书，"
-                       "完成后重新启动程序。\n本次检测证书名称以 FMJJ Reading Detection 开头。")
+                       "完成后重新启动程序。\n本次证书名称以 FMJJ WeChat Capture 开头；"
+                       "旧轮次可能以 FMJJ Reading Detection 或 FMJJ Video Capture 开头。")
         elif cleanup_failed or (not clean and not busy):
             message += "\n系统设置尚未完全还原。请点击“重试还原”，完成前请保留此窗口。"
         elif self._close_requested and busy:
@@ -2449,6 +2451,7 @@ class _WechatReadingDetectionDialog(QDialog):
                 "state": "error", "busy": False, "cleanup_ok": False,
                 "cleanup_failed": True, "recovery_required": False, "remaining_seconds": 0,
                 "message": "还原未能完成，请重试还原。",
+                "diagnostics": dict.fromkeys(_WECHAT_DIAGNOSTIC_FIELDS, 0),
             }
             self._render_status()
             return

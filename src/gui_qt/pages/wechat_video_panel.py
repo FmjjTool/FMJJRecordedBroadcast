@@ -94,7 +94,7 @@ class WechatVideoPanel(QWidget):
         card, layout = self._card()
         head = QHBoxLayout()
         head.setSpacing(8)
-        head.addWidget(self._label("视频号代理", "sectionTitle", card))
+        head.addWidget(self._label("视频号捕获", "sectionTitle", card))
         head.addStretch(1)
         self.countdown_label = self._label("", "caption", card)
         self.countdown_label.setWordWrap(False)
@@ -107,14 +107,18 @@ class WechatVideoPanel(QWidget):
         self.diagnostic_label.hide()
         layout.addWidget(self.diagnostic_label)
         notice = self._label(
-            "每轮最长 120 秒，默认只读本机视频缓存。可先开始捕获，再打开视频号。"
-            "仅勾选代理增强时临时设置 HTTPS 代理并信任证书，不覆盖已有代理或 PAC；"
-            "停止后还原，异常时需人工检查代理及证书。",
+            "默认只读本机缓存，最长 120 秒，可先捕获再打开视频号。"
+            "统一代理会临时设置代理、信任证书，不覆盖已有代理或 PAC；"
+            "与公众号检测共享时限，后加入不延长，任一入口停止或检测成功"
+            "均结束本轮网络捕获并还原。",
             "caption", card,
         )
         layout.addWidget(notice)
-        self.proxy_check = QCheckBox("启用代理增强（可能影响视频加载）", card)
+        self.proxy_check = QCheckBox("微信统一代理（尝试补全名称和作者）", card)
         self.proxy_check.setChecked(False)
+        self.proxy_check.setToolTip(
+            "尝试补全名称和作者，不保证获取成功，可能影响视频加载。"
+            "仅在本次勾选后临时设置代理并信任证书；异常时需检查代理及证书。")
         layout.addWidget(self.proxy_check)
         self.consent_check = QCheckBox("同意本次视频缓存监听", card)
         self.consent_check.setChecked(False)
@@ -228,11 +232,16 @@ class WechatVideoPanel(QWidget):
             if status.get("proxy_enabled") is not False:
                 message = ("正在重试还原系统代理及本次临时证书，请等待" if capture_busy else
                            "网络设置未完全恢复。请检查系统代理及本次临时证书；"
-                           "为避免覆盖原设置，当前会话不能重新捕获。")
+                           "为避免覆盖原设置，当前会话不能重新捕获。\n"
+                           "本次临时证书名称以 FMJJ WeChat Capture 开头。")
             else:
                 message = ("正在清理视频缓存监听，请等待" if capture_busy else
                            "视频缓存监听尚未确认停止。请检查后台监听状态；当前会话不能重新捕获。")
         self.capture_status_label.setText(message or ("正在捕获" if capture_busy else "尚未开始捕获"))
+        self.capture_status_label.setToolTip(
+            "本次临时证书名称以 FMJJ WeChat Capture 开头。"
+            "旧轮次可能以 FMJJ Reading Detection 或 FMJJ Video Capture 开头。"
+            if recovery and status.get("proxy_enabled") is not False else "")
         diagnostic = self._display_text(status.get("diagnostic_message")) if not recovery else ""
         self.diagnostic_label.setText(diagnostic)
         self.diagnostic_label.setVisible(bool(diagnostic))
@@ -276,10 +285,25 @@ class WechatVideoPanel(QWidget):
             key = str(row["id"])
             if not key:
                 continue
-            public.append((key, row["id"], self._display_text(row.get("title")) or "未命名视频",
-                           self._display_text(row.get("author"), 80) or "作者未知",
+            title = self._display_text(row.get("title"))
+            author = self._display_text(row.get("author"), 80)
+            # 兼容旧 DTO；缓存占位名不能显示为已获得页面信息。
+            if title in ("视频号视频（缓存捕获）", "视频号视频", "未命名视频", "名称未获取"):
+                title = ""
+            if author in ("作者未知", "未知作者", "作者未获取"):
+                author = ""
+            metadata_status = row.get("metadata_status")
+            metadata_waiting = (metadata_status in ("missing", "partial")
+                                or not title or not author)
+            source = row.get("metadata_source")
+            source = ({"cache": "视频缓存", "bridge": "页面桥接",
+                       "page": "微信页面", "network": "网络响应"}.get(source, "")
+                      if isinstance(source, str) else "")
+            public.append((key, row["id"], title or "名称未获取",
+                           author or "作者未获取",
                            self._size_text(row.get("size")), self._duration_text(row.get("duration")),
-                           bool(row.get("downloadable")), self._display_text(row.get("status"), 80)))
+                           bool(row.get("downloadable")), self._display_text(row.get("status"), 80),
+                           metadata_waiting, source))
         snapshot = tuple(public)
         if snapshot == self._item_snapshot:
             return
@@ -294,12 +318,16 @@ class WechatVideoPanel(QWidget):
             states = {"ready": "可下载", "captured": "已捕获", "downloaded": "已下载",
                       "done": "已下载", "downloading": "下载中", "failed": "下载失败",
                       "cancelled": "已取消", "unavailable": "暂不可下载"}
-            for key, original_id, title, author, size, duration, downloadable, state in public:
+            for (key, original_id, title, author, size, duration, downloadable, state,
+                 metadata_waiting, source) in public:
                 state = states.get(state, state) or ("可下载" if downloadable else "信息待补全")
                 details = f"{author} · {size} · {duration} · {state}"
+                if metadata_waiting:
+                    details = "等待页面信息 · " + details
                 item = QListWidgetItem(f"{title}\n{details}")
                 item.setData(Qt.UserRole, key)
-                item.setToolTip(f"<qt>{escape(title)}<br>{escape(details)}</qt>")
+                source_hint = f"<br>信息来源：{source}" if source else ""
+                item.setToolTip(f"<qt>{escape(title)}<br>{escape(details)}{source_hint}</qt>")
                 self.video_list.addItem(item)
                 self._items_by_id[key] = {"id": original_id, "downloadable": downloadable}
                 if key == current_key:
@@ -373,7 +401,8 @@ class WechatVideoPanel(QWidget):
         restoring_reason = ("正在还原网络设置，请等待" if proxy_enabled else
                             "正在清理视频缓存监听，请等待")
         self.stop_btn.setToolTip(restoring_reason if capture_busy and restoring else
-                                 blocked_reason if recovery else "停止捕获并还原本次临时网络设置"
+                                 blocked_reason if recovery else
+                                 "结束本轮微信统一代理，同时停止公众号检测并还原临时网络设置"
                                  if proxy_enabled else "停止本次视频缓存监听")
         self.clear_btn.setEnabled(idle and bool(self._items_by_id))
         self.clear_btn.setToolTip("仅清空捕获列表，已下载文件保留" if idle

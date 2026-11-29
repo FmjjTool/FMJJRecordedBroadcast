@@ -8,6 +8,7 @@ solely to the independent worker's reversible lease.
 from __future__ import annotations
 
 import atexit
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,9 @@ import sys
 import threading
 import time
 
-from toolbox.wechat_video_protocol import VideoError, MAX_ITEMS, DIAGNOSTIC_STAGES, media_url
+from toolbox.wechat_video_protocol import (
+    VideoError, MAX_ITEMS, DIAGNOSTIC_STAGES, media_identity, media_url,
+)
 from toolbox.wechat_video_download import cipher_available, download_video
 
 _MESSAGES = {
@@ -30,15 +33,15 @@ _MESSAGES = {
     'error': '视频捕获未完成，请重试',
 }
 _PROXY_MESSAGES = {
-    'starting': '正在准备临时视频号代理',
-    'detecting': '代理增强已开启，请在电脑微信中新打开视频号视频',
+    'starting': '正在准备微信统一代理',
+    'detecting': '微信统一代理已开启，请在电脑微信中新打开视频号视频',
     'restoring': '正在还原网络设置，请勿强制退出',
     'cancelled': '已停止捕获并还原网络设置',
     'expired': '本轮捕获已结束，网络设置已还原',
 }
 _ERRORS = {
     'existing_proxy': '当前已有系统代理或自动代理，捕获未开始；请关闭后重试',
-    'busy': '公众号检测或另一视频捕获正在运行，请先停止该操作',
+    'busy': '微信统一代理正在结束本轮，请稍后重试',
     'certificate_install_failed': '未能信任本次临时视频证书，捕获未开始',
     'certificate_prepare_failed': '无法准备临时视频证书，捕获未开始',
     'proxy_read_failed': '无法读取系统代理设置，捕获未开始',
@@ -46,7 +49,10 @@ _ERRORS = {
 }
 
 
-def _spawn_worker():
+def _spawn_worker(*, proxy_enabled=False):
+    if proxy_enabled:
+        from toolbox.wechat_capture_hub import get_capture_hub
+        return get_capture_hub().open('video')
     root = Path(__file__).resolve().parents[2]
     flag = '--wechat-video-capture-worker'
     argv = ([sys.executable, flag] if getattr(sys, 'frozen', False) else
@@ -62,7 +68,7 @@ def _spawn_worker():
 
 class WechatVideoController:
     def __init__(self, *, process_factory=None, downloader=None, clock=None, platform=None):
-        self._factory = process_factory or _spawn_worker
+        self._factory = process_factory
         self._downloader = downloader or download_video
         self._clock = clock or time.monotonic
         self._platform = os.name if platform is None else platform
@@ -96,7 +102,9 @@ class WechatVideoController:
             return ''
         d = self._diagnostics
         if d['valid_media']:
-            return '已识别可下载的视频信息'
+            pending = sum(v.get('metadata_status') != 'complete' for v in self._items.values())
+            return (f'已捕获媒体，{pending} 条名称或作者待补全' if pending else
+                    '已识别视频名称与下载信息' if self._items else '已捕获媒体地址，正在读取视频信息')
         if self._busy and self._clock() - self._started_at < 8:
             return ''
         if not self._proxy_enabled:
@@ -135,6 +143,8 @@ class WechatVideoController:
         with self._lock:
             return [dict(id=v['id'], title=v['title'], author=v['author'], size=v['size'],
                          duration=v['duration'], status=v.get('status', '待下载'),
+                         metadata_status=v.get('metadata_status', 'missing'),
+                         metadata_source=v.get('metadata_source', v.get('source', 'bridge')),
                          downloadable=not v.get('decode_key') or cipher_available())
                     for v in self._items.values()]
 
@@ -225,17 +235,47 @@ class WechatVideoController:
         source = item.get('source', 'bridge')
         if source not in ('bridge', 'cache'):
             raise ValueError
+        metadata_source = item.get('metadata_source', source)
+        if metadata_source not in ('bridge', 'page', 'network', 'cache'):
+            raise ValueError
+        if item.get('metadata_status', 'missing') not in ('complete', 'partial', 'missing'):
+            raise ValueError
+        object_key = item.get('object_key', item['id'] if source == 'bridge' else '')
+        if not isinstance(object_key, str) or (object_key and not re.fullmatch(r'[a-f0-9]{20}', object_key)):
+            raise ValueError
+        identity = media_identity(value, seed)
         with self._lock:
+            def same_object(record):
+                return (record.get('decode_key', '') == seed
+                        and not (object_key and record.get('object_key')
+                                 and object_key != record['object_key']))
+
+            media_matches = [v for v in self._items.values()
+                             if same_object(v) and (v.get('media_identity')
+                                 or media_identity(v['url'], v['decode_key'])) == identity]
+            ambiguous = (not object_key and len({v['object_key'] for v in media_matches
+                                                 if v.get('object_key')}) > 1)
+
+            def compatible(record):
+                return same_object(record) and not (ambiguous and record.get('object_key'))
+
             previous = self._items.get(item['id'])
+            if previous is not None and not compatible(previous):
+                previous = None
             if previous is None:
                 previous = next((v for v in self._items.values()
-                                 if v.get('source_ids', {}).get(source) == item['id']), None)
+                                 if v.get('source_ids', {}).get(source) == item['id']
+                                 and compatible(v)), None)
             if previous is None:
-                # Merge only an exact cross-source match. Distinct bridge
-                # objects retain their separate identities, even with one URL.
-                previous = next((v for v in self._items.values()
-                                 if v.get('source', 'bridge') != source
-                                 and v['url'] == value and v['decode_key'] == seed), None)
+                # Exact signatures and validated encfilekey/seed identities can
+                # enrich a cache row. Never merge distinct known object IDs.
+                # Reposts can share media bytes. Anonymous metadata must not
+                # choose an arbitrary author among different known posts.
+                candidates = [v for v in media_matches if compatible(v)]
+                previous = next((v for v in candidates
+                                 if object_key and v.get('object_key') == object_key), None)
+                if previous is None:
+                    previous = next(iter(candidates), None)
             if previous is None and len(self._items) >= MAX_ITEMS:
                 return
             size, duration = item.get('size', 0), item.get('duration', 0)
@@ -244,22 +284,49 @@ class WechatVideoController:
                 raise ValueError
             source_ids = dict(previous.get('source_ids', {})) if previous else {}
             source_ids[source] = item['id']
-            if previous and previous.get('source', 'bridge') == 'bridge' and source == 'cache':
-                # Cache records have generic metadata; retain the richer page
-                # result and its current download/selection identity.
-                previous['source_ids'] = source_ids
-                return
             identifier = previous['id'] if previous else item['id']
-            self._items[identifier] = dict(id=identifier, title=item['title'], author=item['author'],
-                                          url=value, decode_key=seed, size=size, duration=duration,
-                                          source=source, source_ids=source_ids,
-                                          status=previous.get('status', '待下载') if previous else '待下载')
+            if previous is None and identifier in self._items:
+                # A platform ID (or URL-derived ID) can recur with a different
+                # decoding seed. Keep both rows, including the old selection
+                # and download status; never overwrite through the dict key.
+                for collision in range(MAX_ITEMS + 1):
+                    identifier = hashlib.sha256(json.dumps(
+                        [item['id'], identity, object_key, collision],
+                        separators=(',', ':')).encode('ascii')).hexdigest()[:20]
+                    if identifier not in self._items:
+                        break
+                else:
+                    return
+            generic = ('', '视频号视频', '视频号视频（缓存捕获）')
+            current = dict(previous) if previous else {}
+            meaningful = item['title'].strip() not in generic or bool(item['author'].strip())
+            for name, incoming in (('title', item['title']), ('author', item['author']),
+                                   ('size', size), ('duration', duration)):
+                if name == 'title':
+                    if incoming.strip() not in generic or not current.get(name):
+                        current[name] = incoming
+                elif incoming or name not in current:
+                    current[name] = incoming
+            keep_richer = previous and previous.get('source') == 'bridge' and source == 'cache'
+            if not keep_richer:
+                current.update(url=value, decode_key=seed, media_identity=identity)
+            if meaningful or not previous:
+                current['metadata_source'] = metadata_source
+            named = current.get('title', '').strip() not in generic
+            attributed = bool(current.get('author', '').strip())
+            current.update(id=identifier, source_ids=source_ids,
+                           source='bridge' if source == 'bridge' or (previous and previous.get('source') == 'bridge') else 'cache',
+                           object_key=object_key or current.get('object_key', ''),
+                           metadata_status='complete' if named and attributed else 'partial' if named or attributed else 'missing',
+                           status=previous.get('status', '待下载') if previous else '待下载')
+            self._items[identifier] = current
 
     def _run(self):
         process = terminal = None
         malformed, sent_stop = False, False
         try:
-            process = self._factory()
+            process = (self._factory() if self._factory is not None else
+                       _spawn_worker(proxy_enabled=self._proxy_enabled))
             with self._lock:
                 self._process = process
                 self._cleanup_ok = False
@@ -268,8 +335,13 @@ class WechatVideoController:
             if not self._send(process, {'command': 'start', 'timeout': 120,
                                         'proxy_enabled': self._proxy_enabled}):
                 self._stop.set()
+            shared_deadline = getattr(process, 'capture_deadline', None)
+            if type(shared_deadline) in (int, float):
+                with self._lock:
+                    self._deadline = shared_deadline
             while True:
-                if self._clock() >= self._deadline or malformed:
+                if ((self._state in ('starting', 'detecting')
+                     and self._clock() >= self._deadline) or malformed):
                     self._stop.set()
                 if self._stop.is_set() and not sent_stop:
                     with self._lock:

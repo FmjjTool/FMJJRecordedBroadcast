@@ -13,7 +13,13 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
 
-# 视频捕获工作进程同样先于 Qt、配置和账号初始化，只有父进程私有管道。
+# 共享代理工作进程先于 Qt、配置与账号初始化，仅接受父进程私有管道。
+if "--wechat-unified-capture-worker" in sys.argv:
+    from toolbox.wechat_unified_worker import main as _wechat_unified_main
+
+    sys.exit(_wechat_unified_main())
+
+# 缓存捕获及旧入口兼容；默认无系统代理，只有父进程私有管道。
 if "--wechat-video-capture-worker" in sys.argv:
     from toolbox.wechat_video_worker import main as _wechat_video_main
 

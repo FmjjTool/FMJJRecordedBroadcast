@@ -121,7 +121,8 @@ def _dtos(candidates, keys):
         seen.add(identifier)
         found.append({'id': identifier, 'title': '视频号视频（缓存捕获）',
                       'author': '', 'url': value, 'decode_key': seed,
-                      'size': 0, 'duration': 0, 'source': 'cache'})
+                      'size': 0, 'duration': 0, 'source': 'cache',
+                      'metadata_source': 'cache', 'metadata_status': 'missing'})
         if len(found) >= MAX_ITEMS:
             break
     return found

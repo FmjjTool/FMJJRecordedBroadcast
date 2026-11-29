@@ -8,14 +8,11 @@ from __future__ import annotations
 import atexit
 import json
 import os
-from pathlib import Path
 import queue
 import subprocess
-import sys
 import threading
 import time
 
-_WORKER_FLAG = "--wechat-reading-detect-worker"
 _MAX_LINE = 49152
 _DIAGNOSTIC_FIELDS = (
     "proxy_connections", "connect_requests", "wechat_connects",
@@ -59,18 +56,8 @@ def _install(url: str):
 
 
 def _spawn_worker():
-    root = Path(__file__).resolve().parents[2]
-    argv = ([sys.executable, _WORKER_FLAG] if getattr(sys, "frozen", False)
-            else [sys.executable, "-B", str(root / "main.py"), _WORKER_FLAG])
-    environment = os.environ.copy()
-    for key in ("FMJJ_WECHAT_SESSION_ENDPOINT", "FMJJ_WECHAT_SESSION_CAPABILITY"):
-        environment.pop(key, None)
-    return subprocess.Popen(
-        argv, cwd=str(root), env=environment, shell=False,
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        bufsize=0,
-    )
+    from toolbox.wechat_capture_hub import get_capture_hub
+    return get_capture_hub().open('reading')
 
 
 class WechatDetectionController:
@@ -215,6 +202,10 @@ class WechatDetectionController:
             reader.start()
             if not self._send(process, {"command": "start", "timeout": self._timeout}):
                 malformed = True
+            shared_deadline = getattr(process, 'capture_deadline', None)
+            if type(shared_deadline) in (int, float):
+                with self._lock:
+                    self._deadline = shared_deadline
             while True:
                 with self._lock:
                     if (self._clock() >= self._deadline and terminal is None
