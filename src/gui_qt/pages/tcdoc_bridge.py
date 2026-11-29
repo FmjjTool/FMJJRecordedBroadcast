@@ -1158,7 +1158,12 @@ class TcDocBridgePanel(QWidget):
         readonly = profile in ("events", "merch", "lives", "fragments")
         self.manual_action.setVisible(bool(target) and not fragments)
         self.field_map_btn.setVisible(bool(target) and not fragments)
-        self.compare_btn.setText("更新本地表格快照" if fragments else "重新扫描待处理项")
+        if fragments:
+            self.compare_btn.setText("重新读取本地表格快照")
+            self.compare_btn.setToolTip("重新读取已经同步到本地的歌曲片段快照；不会联网更新腾讯文档")
+        else:
+            self.compare_btn.setText("重新扫描待处理项")
+            self.compare_btn.setToolTip("按当前表格、时间和账号筛选重新扫描本地校验结果与表格快照")
         self.partner_filter_action.setVisible(profile == "posts")
         self.live_account_btn.setVisible(lives)
         self.dup_combo.setVisible(lives)
@@ -2624,7 +2629,7 @@ class TcDocBridgePanel(QWidget):
             self.status.setText(result["note"])
             if not result["rows"]:
                 self._set_empty("歌曲片段快照暂无记录",
-                                "请先在「表格同步」同步该子表，再点「刷新快照」。")
+                                "请先在「表格同步」更新该子表的本地快照，再点「重新读取本地表格快照」。")
             self._show_table()
             return
         self._fill_table(result["rows"], result.get("columns"))
