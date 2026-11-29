@@ -81,7 +81,7 @@ def list_tasks() -> list[dict]:
     """返回本软件注册的全部计划任务（含未安装项），供管理页展示。"""
     cfg = load_convert_config()
     rows = [
-        ("tcdoc", "腾讯文档监控", "文档浏览量 / 成员数定时采集",
+        ("tcdoc", "腾讯文档监控", "指标 / 表格 / 修订记录 / 成员名单按选项采集",
          _tcdoc.TASK_NAME, _tcdoc.info()),
         ("tracker", "网媒账号追踪", "粉丝 / 关注 / 获赞等指标定时采集",
          _acc.TASK_NAMES["tracker"], _acc.info("tracker")),
@@ -142,6 +142,9 @@ def get_schedule(task_id: str) -> dict:
     if task_id in _content.TASK_NAMES:
         from toolbox.content_collect import get_settings
         result["collection"] = get_settings(task_id)
+    elif task_id == "tcdoc":
+        from toolbox.tcdoc.schedule_settings import get_settings
+        result["collection"] = get_settings(cfg)
     return result
 
 
@@ -167,14 +170,20 @@ def save_schedule(task_id: str, mode: str, time_text: str, interval: int,
                   extra_times=None, collection=None) -> None:
     """保存计划设置到全局配置（是否安装由 install() 负责）。"""
     mode_key, time_key, interval_key = _CFG_KEYS[task_id]
-    if task_id in _content.TASK_NAMES:
+    if task_id in _content.TASK_NAMES or task_id == "tcdoc":
         mode, time_text, interval = _content_schedule(mode, time_text, interval)
+    if task_id in _content.TASK_NAMES:
         from toolbox.content_collect import get_settings, save_settings, validate_settings
         values = get_settings(task_id)["values"] if collection is None else collection
         # 在触碰任一设置前验证对象与参数；不把空订阅登记成可执行计划。
         values = validate_settings(task_id, values)
         save_settings(task_id, values)
     cfg = load_convert_config()
+    if task_id == "tcdoc":
+        from toolbox.tcdoc.schedule_settings import (
+            CONFIG_KEY, get_settings, validate_settings)
+        values = get_settings(cfg)["values"] if collection is None else collection
+        cfg[CONFIG_KEY] = validate_settings(values)["actions"]
     if mode_key:
         cfg[mode_key] = "interval" if mode == "interval" and interval_key else "daily"
     cfg[time_key] = str(time_text or "09:00").strip()

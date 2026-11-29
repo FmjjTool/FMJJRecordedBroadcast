@@ -345,6 +345,7 @@ DEFAULT_CONVERT_CONFIG_DICT = {
     "tcdoc_collect_time": "23:50",
     "tcdoc_schedule_mode": "daily",
     "tcdoc_interval_minutes": 30,
+    "tcdoc_scheduled_actions": ["history", "tables"],  # 旧计划保留原采集范围
     "tcdoc_headless": True,
     "tcdoc_legacy_migrated": False,
     "tcdoc_table_page": 200,

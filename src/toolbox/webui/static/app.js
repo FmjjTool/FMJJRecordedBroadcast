@@ -8896,6 +8896,8 @@
                 collectionRows.appendChild(row);
               });
               collectionRows.appendChild(collectionStatus);
+              if (collection.hint) collectionRows.appendChild(
+                h('div', { class: 'small', style: 'margin-top:8px' }, collection.hint));
             }
             function readCollection() {
               var result = {};
@@ -8911,7 +8913,7 @@
                   value = entry.inputs.filter(function (input) { return input.checked; })
                     .map(function (input) { return input.value; });
                   if (field.required && !value.length) {
-                    error = '请至少勾选一个' + (field.label || '采集对象');
+                    error = '请至少勾选一项' + (field.label || '采集对象');
                   }
                 } else if (field.type === 'int') {
                   value = Number(entry.control.value);
@@ -8929,6 +8931,20 @@
                 result[field.name] = value;
               });
               return { values: result, error: error };
+            }
+            function collectionSummary(reading) {
+              return collectionInputs.filter(function (entry) { return !!entry.inputs; })
+                .map(function (entry) {
+                  var selected = new Set(reading.values[entry.field.name] || []);
+                  var text = (entry.field.label || entry.field.name) + '：';
+                  if (entry.field.summary === 'labels') {
+                    var names = (entry.field.choices || []).filter(function (choice) {
+                      return selected.has(String(choice.value));
+                    }).map(function (choice) { return choice.label || String(choice.value); });
+                    return text + (names.length ? names.join('、') : '未勾选');
+                  }
+                  return text + selected.size + ' 个';
+                }).join('；');
             }
             var extraInputs = [];
             var extraRows = h('div');
@@ -8963,10 +8979,9 @@
             });
             function syncControls() {
               var reading = readCollection();
-              var count = (reading.values.targets || []).length;
               if (collection) {
                 collectionStatus.textContent = reading.error ||
-                  ('已勾选 ' + count + ' 个采集对象 · * 为必填');
+                  (collectionSummary(reading) + ' · * 为必填');
               }
               installBtn.disabled = busy || !!reading.error;
               installBtn.title = reading.error || '';
@@ -9035,7 +9050,7 @@
               if (!window.confirm(
                 '将在运行 WebUI 的电脑上' + (item.installed ? '更新' : '安装') +
                 '计划任务「' + (item.label || '') + '」：' + planText + '。\n'
-                + (collection ? ('采集对象：' + (reading.values.targets || []).length + ' 个。\n') : '')
+                + (collection ? (collectionSummary(reading) + '。\n') : '')
                 + '与桌面端共用同一 Windows 计划任务。确定吗？')) {
                 return;
               }

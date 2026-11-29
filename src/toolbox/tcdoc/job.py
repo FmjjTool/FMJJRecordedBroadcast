@@ -10,15 +10,17 @@
 from __future__ import annotations
 
 import shutil
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
-from . import (browse, config as cfg_mod, http_api, images, report, session,
-               storage, tables)
+from . import (browse, config as cfg_mod, http_api, images, members, report,
+               revision, schedule_settings, session, storage, tables)
 
 LOG_MAX_BYTES = 2 * 1024 * 1024
 PARALLEL_WORKERS = 2   # 定时任务并发路数（历史/表格混合，HTTP 请求）
+ARCHIVE_INTERVAL_SECONDS = 0.2  # 修订/成员按文档低频串行，不与指标/表格并发
 
 
 # ==================== 日志 ====================
@@ -372,33 +374,99 @@ def _fetch_table_one(doc: dict, rev: str = "") -> dict:
                 "sheets": [], "skipped": []}
 
 
+def _collect_scheduled_archive(action: str, doc: dict) -> bool:
+    """复用原 owner 拉取/保存单文档；部分名单不覆盖完整快照。"""
+    label = "修订记录" if action == "revisions" else "成员名单"
+    name = doc.get("name") or doc.get("key") or "未命名文档"
+    try:
+        key = str(doc.get("key") or tables.doc_key_of(doc.get("url")) or "")
+        if not key:
+            log(f"[{name}] {label}目标无效，未采集")
+            return False
+        owner = revision if action == "revisions" else members
+        result = (owner.collect(doc, incremental=True) if action == "revisions"
+                  else owner.collect(doc))
+        if not isinstance(result, dict) or result.get("doc_key") != key:
+            log(f"[{name}] {label}返回目标不一致，未保存")
+            return False
+        if result.get("ok") is False or result.get("error"):
+            log(f"[{name}] {label}采集失败，未保存")
+            return False
+        if result.get("complete") is not True:
+            log(f"[{name}] {label}未采集完整，保留已有存档且不保存本次结果")
+            return False
+        if action == "members" and (not isinstance(result.get("users"), list)
+                                    or not result["users"]):
+            log(f"[{name}] 成员名单为空或无效（可能无管理权限），"
+                "保留已有存档且不保存本次结果")
+            return False
+        saved = owner.save(result)
+        if (not isinstance(saved, dict) or saved.get("doc_key") != key
+                or saved.get("ok") is False or saved.get("error")):
+            log(f"[{name}] {label}存档回执异常，可能已有部分本地结果，请检查")
+            return False
+        failed_exports = [kind for kind in ("json", "excel")
+                          if saved.get(f"{kind}_error")]
+        if failed_exports:
+            log(f"[{name}] {label}已入库，但 {' / '.join(failed_exports).upper()}"
+                " 导出未完成；保留已保存结果，继续其余任务")
+            return False
+        if action == "revisions":
+            log(f"[{name}] 修订记录增量完成：新增 {saved.get('added', 0)}，"
+                f"更新 {saved.get('updated', 0)}"
+                + ("（无变化，跳过导出）" if saved.get("skipped_export") else ""))
+        else:
+            log(f"[{name}] 成员名单全量完成：{saved.get('unique', 0)} 人")
+        return True
+    except Exception as exc:  # noqa: BLE001 - 单文档失败继续；不记录网络异常正文/凭据
+        log(f"[{name}] {label}采集或存档失败（{type(exc).__name__}），"
+            "可能已有部分本地结果，继续其余任务")
+        return False
+
+
 def run_scheduled() -> int:
-    """定时任务：历史指标 + 表格数据并行采集（纯 HTTP，不启动浏览器）。
+    """同一系统计划按已选内容采集（纯 HTTP，不启动浏览器）。
 
     历史与表格任务交错提交到同一个线程池（默认 2 路并发），写库/报表统一
     回主线程串行，避免 SQLite 并发写；表格按 rev 跳过未变化的文档。
+    修订/成员在其后低频串行，单文档/动作失败继续；修订默认增量。
     自动维护总开关关闭时整轮跳过（计划任务保留，不删除）。
+    本入口只初始化所需数据 owner，不调用可能迁移/补登记凭据的 ensure_ready。
     """
-    ensure_ready()
     if not cfg_mod.auto_sync_enabled():
         log("自动维护已关闭（总开关），本次定时采集跳过；手动「立即采集 / 表格同步」不受影响")
         return 0
+    try:
+        actions = schedule_settings.get_actions(cfg_mod.load_cfg())
+    except ValueError:
+        log("定时采集内容无效，未执行；请在任务设置中至少勾选一项有效内容")
+        return 1
     docs = cfg_mod.load_docs()
     if not docs:
         log("定时采集失败：尚未配置任何腾讯文档")
         return 1
-    table_docs = [d for d in docs
-                  if (d.get("kind") or "").lower() in tables.SYNC_KINDS]
-    known = _known_revs(table_docs)
+    history_docs = docs if "history" in actions else []
+    table_docs = ([d for d in docs
+                   if (d.get("kind") or "").lower() in tables.SYNC_KINDS]
+                  if "tables" in actions else [])
+    failed = False
+    if history_docs:
+        try:
+            storage.init_db(cfg_mod.db_path())
+        except Exception as exc:  # noqa: BLE001 - 不阻断其他动作
+            log(f"指标历史库初始化失败（{type(exc).__name__}），本轮跳过指标采集")
+            history_docs = []
+            failed = True
+    known = _known_revs(table_docs) if table_docs else {}
 
     tasks: list[tuple[str, dict]] = []
-    for i in range(max(len(docs), len(table_docs))):
-        if i < len(docs):
-            tasks.append(("history", docs[i]))
+    for i in range(max(len(history_docs), len(table_docs))):
+        if i < len(history_docs):
+            tasks.append(("history", history_docs[i]))
         if i < len(table_docs):
             tasks.append(("table", table_docs[i]))
 
-    log(f"定时任务开始：历史 {len(docs)} 篇，表格 {len(table_docs)} 篇，"
+    log(f"定时任务开始：历史 {len(history_docs)} 篇，表格 {len(table_docs)} 篇，"
         f"并发 {PARALLEL_WORKERS}（纯 HTTP）")
     history_results: list[dict] = []
     table_results: list[dict] = []
@@ -425,13 +493,43 @@ def run_scheduled() -> int:
             log(f"[{doc.get('name')}] {label}采集{state}")
             (history_results if kind == "history" else table_results).append(item)
 
-    _store_history_results(history_results)
-    _store_table_results(table_results)
-    ok_h = sum(1 for item in history_results if item.get("ok"))
-    ok_t = sum(1 for item in table_results if item.get("ok"))
+    # 逐文档交给既有 owner，避免某篇落库异常中断后续动作。
+    for results, store, label in (
+            (history_results, _store_history_results, "指标历史"),
+            (table_results, _store_table_results, "表格")):
+        for item in results:
+            try:
+                store([item])
+            except Exception as exc:  # noqa: BLE001 - 单文档落盘失败继续
+                item["ok"] = False
+                log(f"[{item.get('name')}] {label}存档失败（{type(exc).__name__}），"
+                    "保留已保存结果并继续其余任务")
+
+    def stored_ok(item):
+        return bool(item.get("ok")) and not any(item.get(key) for key in (
+            "report_error", "tables_error", "tables_excel_error",
+            "tables_partial", "images_error", "version_error"))
+
+    ok_h = sum(1 for item in history_results if stored_ok(item))
+    ok_t = sum(1 for item in table_results if stored_ok(item))
+    archive_results = {"revisions": [], "members": []}
+    archive_tasks = [(action, doc) for doc in docs
+                     for action in archive_results if action in actions]
+    for index, (action, doc) in enumerate(archive_tasks):
+        if index:
+            time.sleep(ARCHIVE_INTERVAL_SECONDS)
+        archive_results[action].append(_collect_scheduled_archive(action, doc))
+    ok_r = sum(archive_results["revisions"])
+    ok_m = sum(archive_results["members"])
     log(f"定时任务结束：历史 {ok_h}/{len(history_results)}，"
-        f"表格 {ok_t}/{len(table_results)}")
-    return 0 if ok_h == len(history_results) and ok_t == len(table_results) else 1
+        f"表格 {ok_t}/{len(table_results)}，"
+        f"修订 {ok_r}/{len(archive_results['revisions'])}，"
+        f"成员 {ok_m}/{len(archive_results['members'])}")
+    success = (not failed and ok_h == len(history_results)
+               and ok_t == len(table_results)
+               and ok_r == len(archive_results["revisions"])
+               and ok_m == len(archive_results["members"]))
+    return 0 if success else 1
 
 
 def main() -> int:

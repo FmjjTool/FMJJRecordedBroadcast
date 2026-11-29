@@ -116,10 +116,14 @@ class _ScheduleDialog(QDialog):
         self.collection_error.hide()
         if self._collection_fields:
             form.addRow("", self.collection_error)
-            required_hint = QLabel("* 为必填；仅保存勾选的采集对象。", self)
+            required_hint = QLabel("* 为必填；仅执行勾选的采集内容或对象。", self)
             required_hint.setProperty("role", "caption")
             required_hint.setWordWrap(True)
             form.addRow("", required_hint)
+        if collection.get("hint"):
+            collection_hint = QLabel(str(collection["hint"]), self)
+            collection_hint.setWordWrap(True)
+            form.addRow("", collection_hint)
 
         hint = QLabel("保存后立即注册 / 更新 Windows 计划任务；关闭软件也会按计划执行。", self)
         hint.setWordWrap(True)
@@ -215,6 +219,7 @@ class _ScheduleDialog(QDialog):
                                 choice.get("value"))
             control.setCurrentIndex(max(0, control.findData(value)))
             form.addRow(label, control)
+        control.setProperty("collectionLabel", str(definition.get("label") or "采集对象"))
         self._collection_fields[name] = (kind, control)
 
     def _clear_collection_error(self, *_args):
@@ -257,7 +262,8 @@ class _ScheduleDialog(QDialog):
         for name in self._collection_required:
             if not values.get(name):
                 _kind, control = self._collection_fields[name]
-                self.collection_error.setText("还差 1 项必填：请至少勾选一个采集对象。")
+                label = control.property("collectionLabel") or "采集对象"
+                self.collection_error.setText(f"还差 1 项必填：请至少勾选一项{label}。")
                 self.collection_error.show()
                 control.setProperty("invalid", True)
                 control.style().unpolish(control)
@@ -273,7 +279,7 @@ class _ScheduleDialog(QDialog):
                 (self.values(), self.collection_values()) != self._initial_state):
             box = QMessageBox(self)
             box.setWindowTitle("放弃修改")
-            box.setText("放弃尚未保存的计划与采集对象修改？")
+            box.setText("放弃尚未保存的计划与采集设置修改？")
             box.addButton("放弃修改", QMessageBox.DestructiveRole)
             keep = box.addButton("继续编辑", QMessageBox.RejectRole)
             box.setDefaultButton(keep)
@@ -441,7 +447,7 @@ class TasksPage(BasePage):
             if draft is not None and (err or not result or not result[0]):
                 self._edit_schedule(
                     task, draft,
-                    "保存计划失败，请确认采集对象有效且有系统计划任务权限后重试。"
+                    "保存计划失败，请确认采集设置有效且有系统计划任务权限后重试。"
                     "本次填写内容已保留。")
                 return
             if err:
