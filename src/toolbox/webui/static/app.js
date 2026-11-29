@@ -2882,7 +2882,17 @@
       }, '移入删除');
       var md5Btn = h('button', { class: 'btn', type: 'button', disabled: true }, '排除已分类');
       var duplicateBtn = h('button', { class: 'btn', type: 'button', disabled: true }, '检测重复');
+      var compareBtn = h('button', {
+        class: 'btn', type: 'button', disabled: true,
+        title: '勾选两张 JPG / PNG / WEBP / BMP 图片，每张不超过 20 MB'
+      }, '比较图片');
       var selectedLabel = h('span', { class: 'muted small' }, '已选 0 个');
+
+      function comparisonSelection() {
+        if (selected.size !== 2 || !window.MediaCompare) return [];
+        var pair = currentItems.filter(function (item) { return selected.has(item.ref); });
+        return pair.length === 2 && pair.every(window.MediaCompare.canPreview) ? pair : [];
+      }
 
       function syncWrite() {
         selectedLabel.textContent = '已选 ' + selected.size + ' 个';
@@ -2896,6 +2906,7 @@
         var analysisReady = listReady && currentItems.length > 0;
         md5Btn.disabled = !analysisReady;
         duplicateBtn.disabled = !analysisReady;
+        compareBtn.disabled = !listReady || comparisonSelection().length !== 2;
         kindSel.disabled = locked;
         search.disabled = locked;
         refreshBtn.disabled = locked;
@@ -3081,6 +3092,18 @@
         document.body.appendChild(overlay);
       }
 
+      compareBtn.addEventListener('click', function () {
+        var pair = comparisonSelection();
+        if (compareBtn.disabled || pair.length !== 2) return;
+        window.MediaCompare.open({
+          items: currentItems, reference: pair[0], candidate: pair[1], trigger: compareBtn,
+          previewUrl: function (item) {
+            return '/api/image-sorter/preview?ref=' + encodeURIComponent(item.ref)
+              + '&token=' + encodeURIComponent(token);
+          }
+        });
+      });
+
       function renderItems() {
         var known = new Set(currentItems.map(function (item) { return item.ref; }));
         Array.from(selected).forEach(function (ref) {
@@ -3195,8 +3218,12 @@
       root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
         h('div', { class: 'toolbar' },
           h('span', { class: 'muted small' }, '目标文件夹'), targetSel,
-          moveBtn, copyBtn, renameBtn, deleteBtn, md5Btn, duplicateBtn,
+          moveBtn, copyBtn, renameBtn, deleteBtn,
           h('span', { style: 'flex:1' }), selectedLabel),
+        h('div', { class: 'toolbar', style: 'margin-top:8px' },
+          md5Btn, duplicateBtn, compareBtn,
+          h('span', { class: 'muted small' },
+            '比较需勾选两张 JPG / PNG / WEBP / BMP 图片，单张不超过 20 MB。')),
         h('div', { class: 'muted small', style: 'margin-top:6px' },
           canWrite
             ? '分类工作目录：' + workDir

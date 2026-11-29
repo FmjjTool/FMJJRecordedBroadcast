@@ -64,6 +64,7 @@ from image_sorter._log import logger
 from gui_qt.pages.image_sorter_widgets import FileListPanel, MediaViewer, FileInfoPanel
 from gui_qt.pages.image_sorter_folder_panel import FolderPanel
 from gui_qt.pages.image_sorter_settings import ShortcutMappingDialog
+from gui_qt.pages.image_sorter_compare import ImageCompareWindow
 
 VIEW_MODES = [
     ("date", "日期分组"),
@@ -143,6 +144,7 @@ class ImageSorterPage(LazyLoadMixin, BasePage):
         self._shortcut_mapping_dialog_open = False
         self._shortcuts_installed = False
         self._icon_buttons: list = []
+        self._image_compare_window: Optional[ImageCompareWindow] = None
 
         # ---------- 线程 ----------
         self.thumbnail_loader = None
@@ -242,7 +244,17 @@ class ImageSorterPage(LazyLoadMixin, BasePage):
         self.preview_caption = ElidedPathLabel("未选择文件")
         self.preview_caption.setProperty("role", "caption")
         self.preview_caption.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        middle_splitter.addWidget(self._panel_card("预览", self.media_viewer, self.preview_caption))
+        preview_tools = QWidget(self)
+        preview_tools_layout = QHBoxLayout(preview_tools)
+        preview_tools_layout.setContentsMargins(0, 0, 0, 0)
+        preview_tools_layout.setSpacing(8)
+        preview_tools_layout.addWidget(self.preview_caption, 1)
+        self.compare_button = self._icon_button("双图比较", "image", "ghost")
+        self.compare_button.setToolTip("选择一张图片作为参考，再逐张比较其他图片；至少需要两张图片")
+        self.compare_button.setEnabled(False)
+        self.compare_button.clicked.connect(self._open_image_comparison)
+        preview_tools_layout.addWidget(self.compare_button)
+        middle_splitter.addWidget(self._panel_card("预览", self.media_viewer, preview_tools))
 
         self.folder_panel = FolderPanel(self)
         self.folder_panel.set_folder_manager(self.folder_manager)
@@ -288,7 +300,7 @@ class ImageSorterPage(LazyLoadMixin, BasePage):
         return line
 
     @staticmethod
-    def _panel_card(title: str, content: QWidget, trailing: Optional[QLabel] = None) -> QFrame:
+    def _panel_card(title: str, content: QWidget, trailing: Optional[QWidget] = None) -> QFrame:
         """统一卡片容器：标题行 + 内容区（内容自带边距时自动收紧）。"""
         card = QFrame()
         card.setProperty("variant", "card")
@@ -546,6 +558,8 @@ class ImageSorterPage(LazyLoadMixin, BasePage):
                 widget.setIcon(line_icon(name, self._icon_color(role), 16))
         self.folder_panel.refresh_if_theme_changed()
         self.media_viewer.on_theme_changed()
+        if self._image_compare_window is not None:
+            self._image_compare_window.on_theme_changed()
 
     # ==================== 源文件夹管理 ====================
 
@@ -577,6 +591,8 @@ class ImageSorterPage(LazyLoadMixin, BasePage):
         )
         if ret != QMessageBox.Yes:
             return
+        self._close_image_comparison()
+        self.compare_button.setEnabled(False)
         cfg.set_list("source_folders", [])
         self._source_folders = []
         self._mode_switch_base_files = []
@@ -684,6 +700,8 @@ class ImageSorterPage(LazyLoadMixin, BasePage):
 
         enable_md5_filter=False 时跳过 MD5 过滤（复检模式：看的就是已分类文件）。
         """
+        self._close_image_comparison()
+        self.compare_button.setEnabled(False)
         self._scroll_autoload_armed = False
         self._skip_post_thumbnail_tasks_scan_ids.clear()
         self.file_list_panel.show_loading(True)
@@ -1096,6 +1114,96 @@ class ImageSorterPage(LazyLoadMixin, BasePage):
             self.file_info_panel.update_current_file_path(file_path)
         finally:
             self.media_viewer.show_loading(False)
+            self._sync_image_comparison()
+
+    # ==================== 双图比较（只读预览状态） ====================
+
+    def _comparison_snapshot(self):
+        """只复用已解码的当前预览，不另开扫描、文件处理或存储链路。"""
+        if not self.file_list or not (0 <= self.current_index < len(self.file_list)):
+            return None
+        path = self.file_list[self.current_index]
+        pixmap = self.media_viewer.original_pixmap
+        if (
+            path.suffix.lower() not in SUPPORTED_IMAGE_FORMATS
+            or self.media_viewer._current_file != path
+            or pixmap is None
+            or pixmap.isNull()
+        ):
+            return None
+        return path, pixmap
+
+    def _comparison_indexes(self):
+        window = self._image_compare_window
+        reference = window.reference_path if window is not None else None
+        return [
+            index for index, path in enumerate(self.file_list)
+            if path.suffix.lower() in SUPPORTED_IMAGE_FORMATS and path != reference
+        ]
+
+    def _open_image_comparison(self):
+        snapshot = self._comparison_snapshot()
+        if snapshot is None:
+            self.app.toast("无法比较：请先选择一张可正常预览的图片", "warning")
+            return
+        if sum(path.suffix.lower() in SUPPORTED_IMAGE_FORMATS for path in self.file_list) < 2:
+            self.app.toast("当前列表只有一张图片，请添加其他图片后再比较", "warning")
+            return
+        if self._image_compare_window is None:
+            window = ImageCompareWindow(self)
+            window.previous_requested.connect(lambda: self._step_image_comparison(-1))
+            window.next_requested.connect(lambda: self._step_image_comparison(1))
+            window.reference_changed.connect(self._on_comparison_reference_changed)
+            self._image_compare_window = window
+        window = self._image_compare_window
+        if window.isVisible():
+            window.raise_()
+            window.activateWindow()
+            return
+        window.set_reference(*snapshot)
+        window.show()
+        self._on_comparison_reference_changed()
+        window.raise_()
+        window.activateWindow()
+
+    def _on_comparison_reference_changed(self):
+        indexes = self._comparison_indexes()
+        next_index = next((index for index in indexes if index > self.current_index), None)
+        if next_index is None:
+            next_index = next((index for index in reversed(indexes) if index < self.current_index), None)
+        if next_index is not None:
+            self._display_file(next_index, force_scroll=True)
+        else:
+            self._sync_image_comparison()
+
+    def _step_image_comparison(self, direction: int):
+        indexes = self._comparison_indexes()
+        target = (next((index for index in indexes if index > self.current_index), None)
+                  if direction > 0 else
+                  next((index for index in reversed(indexes) if index < self.current_index), None))
+        if target is not None:
+            self._display_file(target, force_scroll=True)
+
+    def _sync_image_comparison(self):
+        snapshot = self._comparison_snapshot()
+        self.compare_button.setEnabled(snapshot is not None)
+        window = self._image_compare_window
+        if window is None or not window.isVisible():
+            return
+        if snapshot is not None and snapshot[0] != window.reference_path:
+            window.set_candidate(*snapshot)
+        else:
+            window.set_candidate(None, None,
+                "请选择另一张可正常预览的图片，或点击上一张、下一张")
+        indexes = self._comparison_indexes()
+        window.set_navigation(
+            any(index < self.current_index for index in indexes),
+            any(index > self.current_index for index in indexes),
+        )
+
+    def _close_image_comparison(self):
+        if self._image_compare_window is not None:
+            self._image_compare_window.close()
 
     def _on_file_selected(self, file_path: Path):
         try:
@@ -1135,6 +1243,8 @@ class ImageSorterPage(LazyLoadMixin, BasePage):
                 return False
             # 仅接管发往本页控件树（主窗口）的按键；弹窗/独立对话框/QWindow 不拦截
             if not isinstance(obj, QWidget) or not (self.isAncestorOf(obj) or obj is self):
+                return False
+            if obj.window() is not self.window():
                 return False
             if self._handle_global_shortcuts(event):
                 return True
@@ -1858,6 +1968,7 @@ class ImageSorterPage(LazyLoadMixin, BasePage):
         if not self.file_list:
             self.app.toast("所有文件已处理完毕", "success")
             self.media_viewer.update_progress(0, 0)
+            self._sync_image_comparison()
             return
 
         if preferred_next is not None and preferred_next in self.file_list:
@@ -2333,6 +2444,7 @@ class ImageSorterPage(LazyLoadMixin, BasePage):
         self._on_play_or_keep()
 
     def on_hide(self):
+        self._close_image_comparison()
         # 页面隐藏时卸载快捷键过滤器（防止 1-9 等按键泄漏到其他页面）
         self._remove_shortcut_filter()
         # 切页停止视频播放（声音不应跨页残留）
@@ -2342,6 +2454,7 @@ class ImageSorterPage(LazyLoadMixin, BasePage):
         self.clear_memory_caches()
 
     def shutdown(self):
+        self._close_image_comparison()
         # 窗口关闭：卸载过滤器；停播放器与缩略图线程；MD5/去重线程不可中断，短暂等待兜底
         self._remove_shortcut_filter()
         self.media_viewer.stop_video()

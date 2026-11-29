@@ -38,6 +38,7 @@ _STATIC = {
     "/tracker_live.js": ("tracker_live.js", "text/javascript; charset=utf-8"),
     "/account_config.js": ("account_config.js", "text/javascript; charset=utf-8"),
     "/maintenance_actions.js": ("maintenance_actions.js", "text/javascript; charset=utf-8"),
+    "/media_compare.js": ("media_compare.js", "text/javascript; charset=utf-8"),
     "/account_config.css": ("account_config.css", "text/css; charset=utf-8"),
     "/music_pictures.js": ("music_pictures.js", "text/javascript; charset=utf-8"),
     "/music_match.js": ("music_match.js", "text/javascript; charset=utf-8"),

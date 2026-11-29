@@ -51,6 +51,7 @@ description: "软件页面功能与使用说明。用于功能介绍、页面说
 | [歌词转换](references/lyrics-conversion.md) | `src/gui_qt/pages/lyrics_tool.py` | 歌词格式转换、KRC 加解密 |
 | [字幕转换](references/subtitle-conversion.md) | `src/gui_qt/pages/subtitle.py` | 字幕格式批量转换与运行日志 |
 | [图片裁切](references/image-crop.md) | `src/gui_qt/pages/image_crop.py` | 四边参考线裁图与批量导出 |
+| [媒体筛选](references/media-sorter.md) | `src/gui_qt/pages/image_sorter.py` | 图片 / 视频分类、重复检测、复检与双图比较 |
 | [视频操作](references/video-editor.md) | `src/gui_qt/pages/editor.py` | 视频预览与彩色片段标记、转换、合并、切割、压缩、轨道、截图与元数据 |
 | [命名投稿](references/naming-upload.md) | `src/gui_qt/pages/rename.py` | 直播录屏逐条标准命名 |
 | [自动整理](references/organize.md) | `src/gui_qt/pages/organize.py` | 来源视频按日期迁移到工作目录 |
