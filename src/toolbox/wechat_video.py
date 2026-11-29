@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 
-from toolbox.wechat_video_protocol import VideoError, MAX_ITEMS, media_url
+from toolbox.wechat_video_protocol import VideoError, MAX_ITEMS, DIAGNOSTIC_STAGES, media_url
 from toolbox.wechat_video_download import cipher_available, download_video
 
 _MESSAGES = {
@@ -67,6 +67,8 @@ class WechatVideoController:
         self._cleanup_ok, self._cleanup_failed = True, False
         self._recovery_required = False
         self._deadline = 0
+        self._diagnostics = dict.fromkeys(DIAGNOSTIC_STAGES, 0)
+        self._started_at = None
         self._download_progress, self._download_message = 0, ''
 
     def status(self):
@@ -74,9 +76,44 @@ class WechatVideoController:
             return dict(state=self._state, message=self._message, busy=self._busy,
                         cleanup_ok=self._cleanup_ok, cleanup_failed=self._cleanup_failed,
                         recovery_required=self._recovery_required,
+                        diagnostics=dict(self._diagnostics), diagnostic_message=self._diagnostic_message(),
                         remaining_seconds=max(0, int(self._deadline - self._clock())) if self._busy and self._state != 'restoring' else 0,
                         download_busy=self._download_busy, download_progress=self._download_progress,
                         download_message=self._download_message)
+
+    def _diagnostic_message(self):
+        if self._started_at is None or self._state in ('idle', 'starting', 'restoring', 'error'):
+            return ''
+        d = self._diagnostics
+        if d['valid_media']:
+            return '已识别可下载的视频信息'
+        if self._busy and self._clock() - self._started_at < 8:
+            return ''
+        if d['stale_callback']:
+            return '当前视频窗口仍在使用上一轮页面；请关闭视频窗口后重新打开内容'
+        # Page events travel on separate requests and can arrive out of order.
+        # Describe the furthest proven stage, never assume all earlier pings arrived.
+        if d['bridge_invoke'] or d['media_callbacks']:
+            return '已收到视频号信息，但尚未识别到可下载的视频'
+        if d['bridge_ready']:
+            return '视频号页面已就绪，尚未收到视频信息；请打开另一条视频'
+        if d['page_ready']:
+            return '视频号页面已运行，正在等待微信视频信息'
+        if d['html_injected']:
+            return '已处理视频号页面，尚未收到页面脚本响应'
+        if d['client_tls']:
+            return '尚未加载新的可识别页面；请关闭视频窗口后重新打开内容'
+        if d['upstream_tls']:
+            return '微信尚未完成安全连接，当前版本可能不兼容此代理方式'
+        if d['video_connects']:
+            return '视频号服务器连接尚未完成，请检查网络是否可用'
+        if d['proxy_connections']:
+            return '尚未收到视频号页面连接；请关闭视频窗口后重新打开内容'
+        if d['cache_scans']:
+            if d['cache_errors']:
+                return '尚未识别视频；本地视频缓存部分不可读，代理也未收到连接'
+            return '正在监听本地视频缓存，尚未识别视频；代理未收到连接'
+        return '尚未收到代理连接；当前微信可能未使用系统代理'
 
     def items(self):
         with self._lock:
@@ -101,6 +138,8 @@ class WechatVideoController:
             self._stop.clear()
             self._busy, self._cleanup_ok, self._cleanup_failed = True, True, False
             self._deadline = self._clock() + 120
+            self._started_at = self._clock()
+            self._diagnostics = dict.fromkeys(DIAGNOSTIC_STAGES, 0)
             self._set('starting')
             try:
                 threading.Thread(target=self._run, daemon=True, name='wechat-video-capture').start()
@@ -162,16 +201,37 @@ class WechatVideoController:
         seed = item.get('decode_key', '')
         if not isinstance(seed, str) or (seed and (not re.fullmatch(r'[0-9]{1,20}', seed) or int(seed) >= 2**64)):
             raise ValueError
+        source = item.get('source', 'bridge')
+        if source not in ('bridge', 'cache'):
+            raise ValueError
         with self._lock:
             previous = self._items.get(item['id'])
+            if previous is None:
+                previous = next((v for v in self._items.values()
+                                 if v.get('source_ids', {}).get(source) == item['id']), None)
+            if previous is None:
+                # Merge only an exact cross-source match. Distinct bridge
+                # objects retain their separate identities, even with one URL.
+                previous = next((v for v in self._items.values()
+                                 if v.get('source', 'bridge') != source
+                                 and v['url'] == value and v['decode_key'] == seed), None)
             if previous is None and len(self._items) >= MAX_ITEMS:
                 return
             size, duration = item.get('size', 0), item.get('duration', 0)
             if (type(size) is not int or not 0 <= size <= 10**12
                     or type(duration) not in (int, float) or not 0 <= duration <= 10**12):
                 raise ValueError
-            self._items[item['id']] = dict(id=item['id'], title=item['title'], author=item['author'],
+            source_ids = dict(previous.get('source_ids', {})) if previous else {}
+            source_ids[source] = item['id']
+            if previous and previous.get('source', 'bridge') == 'bridge' and source == 'cache':
+                # Cache records have generic metadata; retain the richer page
+                # result and its current download/selection identity.
+                previous['source_ids'] = source_ids
+                return
+            identifier = previous['id'] if previous else item['id']
+            self._items[identifier] = dict(id=identifier, title=item['title'], author=item['author'],
                                           url=value, decode_key=seed, size=size, duration=duration,
+                                          source=source, source_ids=source_ids,
                                           status=previous.get('status', '待下载') if previous else '待下载')
 
     def _run(self):
@@ -201,6 +261,14 @@ class WechatVideoController:
                 if event is None:
                     malformed = True
                     continue
+                if 'diagnostics' in event:
+                    diagnostic = event['diagnostics']
+                    if (not isinstance(diagnostic, dict) or set(diagnostic) != DIAGNOSTIC_STAGES
+                            or any(type(v) is not int or not 0 <= v <= 1000000 for v in diagnostic.values())):
+                        malformed = True
+                        continue
+                    with self._lock:
+                        self._diagnostics = dict(diagnostic)
                 state = event.get('state')
                 if state == 'eof':
                     break

@@ -35,15 +35,14 @@ API_ROOT = "https://docs.qq.com/openapi"
 CRED_KEY = "tcdoc_openapi"
 OFFICIAL_DOC = "DRnd3bkhkQUR1aEJr"
 OFFICIAL_TABS = frozenset({"ss_h2uh2s", "ss_1xgstm"})
-# 完整歌曲仅按用户明确授权的「只新增、不改不删」开放；更新/删除入口不存在。
+# 历史目标只保留读取兼容，不能用旧授权扩大当前写入范围。
 SONG_TABS = frozenset({"ss_ktwk0t"})
-# 线下活动 / 周边图鉴：用户 2026-11-21 授权「仅新增」，同样不提供修改与删除。
 CANDIDATE_TABS = frozenset({"ss_e1kkm2", "ss_ekd4cz"})
-# 2026-11-24 用户授权：线下活动已存在行只允许追加「宣传图」图片，不改其他字段。
+# 历史活动字段标识仅供兼容读取；现行门禁拒绝这些目标的写入。
 IMAGE_APPEND_TABS = frozenset({"ss_e1kkm2"})
 # 2026-11-28 用户授权：批量补封面仅向官方动态既有行追加「封面图」。
 OFFICIAL_COVER_APPEND_TAB = "ss_h2uh2s"
-# 2026-11-26 用户授权：线下活动「活动歌单_*」三列只允许写入歌单链接，不改其他列。
+# 历史活动歌单字段标识，不构成现行写入许可。
 PLAYLIST_LINK_TAB = "ss_e1kkm2"
 PLAYLIST_LINK_COLUMNS = frozenset({"活动歌单_网易云", "活动歌单_酷狗", "活动歌单_QQ"})
 TEST_TARGET = ("DRmFHc1dLcnBvbmtB", "ss_q4fwq4")
@@ -68,12 +67,20 @@ class UnknownWriteResult(ImportErrorDetail):
 
 
 def validate_target(doc_key: str, tab_id: str, allow_test: bool = False) -> None:
+    """所有写入只允许现行两表；allow_test 仅保留旧调用签名。"""
+    if doc_key == OFFICIAL_DOC and tab_id in OFFICIAL_TABS:
+        return
+    raise ImportErrorDetail("禁止写入此目标；仅允许封茗囧菌数据汇总库的官方动态与直播记录")
+
+
+def validate_read_target(doc_key: str, tab_id: str, allow_test: bool = False) -> None:
+    """保留既有目标的只读检查，不授予新增、图片上传或行级修改权限。"""
     if doc_key == OFFICIAL_DOC and tab_id in OFFICIAL_TABS | SONG_TABS | CANDIDATE_TABS:
         return
     if allow_test and (doc_key, tab_id) == TEST_TARGET:
         return
-    raise ImportErrorDetail("目标不在允许范围；测试文档须显式加 --allow-test-document，"
-                            "该参数只放行本次指定的测试文档和子表")
+    raise ImportErrorDetail("目标不在只读检查范围；测试文档须显式加 --allow-test-document，"
+                            "该参数仅允许检查指定测试文档和子表，不允许写入")
 
 
 def install_readonly_guard() -> None:
@@ -163,7 +170,7 @@ class NoRedirects(HTTPRedirectHandler):
 
 class LocalImportClient:
     def __init__(self, auth: ManagedAuth, doc_key: str, tab_id: str, allow_test=False):
-        validate_target(doc_key, tab_id, allow_test)
+        validate_read_target(doc_key, tab_id, allow_test)
         self.auth, self.doc_key, self.tab_id = auth, doc_key, tab_id
         self.allow_test = allow_test
         self.opener = build_opener(NoRedirects())  # 不接收/回写 Cookie，不向重定向目标转发票据
@@ -172,6 +179,8 @@ class LocalImportClient:
 
     def _request(self, method: str, path: str, payload=None, *, image=None,
                  record_write=False) -> dict:
+        if record_write or image is not None:
+            validate_target(self.doc_key, self.tab_id, self.allow_test)
         if not path.startswith("/") or path.startswith("//"):
             raise ImportErrorDetail("无效的官方 API 路径")
         headers, data = self.auth.headers(), None
@@ -329,16 +338,14 @@ class LocalImportClient:
     def update_image_field(self, record_id: str, field_title: str,
                            entries: list[dict]) -> None:
         """按已授权范围追加单个图片字段，不覆盖已有图片。"""
+        validate_target(self.doc_key, self.tab_id, self.allow_test)
         from toolbox.tcdoc import field_maps
         official_cover_title = field_maps.target(self.doc_key, self.tab_id, "封面图")
         official_cover = (self.doc_key == OFFICIAL_DOC
                           and self.tab_id == OFFICIAL_COVER_APPEND_TAB
                           and field_title == official_cover_title)
-        event_promo = (self.doc_key == OFFICIAL_DOC
-                       and self.tab_id in IMAGE_APPEND_TABS
-                       and field_title == "宣传图")
-        if not (official_cover or event_promo):
-            raise ImportErrorDetail("图片追加仅授权官方动态「封面图」或线下活动「宣传图」")
+        if not official_cover:
+            raise ImportErrorDetail("图片追加仅允许官方动态的「封面图」字段")
         if not str(record_id or "").strip():
             raise ImportErrorDetail("追加图片缺少目标行 recordID")
         if not entries or not all(
@@ -359,7 +366,8 @@ class LocalImportClient:
 
     def update_playlist_link(self, record_id: str, field_title: str, url: str,
                              *, field_type: int = 8, text: str = "") -> None:
-        """线下活动「活动歌单_*」写歌单链接：只改指定行的单个链接/文本列。"""
+        """保留历史调用签名；现行目标门禁不再放行活动歌单写入。"""
+        validate_target(self.doc_key, self.tab_id, self.allow_test)
         if self.doc_key != OFFICIAL_DOC or self.tab_id != PLAYLIST_LINK_TAB:
             raise ImportErrorDetail("歌单链接仅授权线下活动表")
         if field_title not in PLAYLIST_LINK_COLUMNS:
@@ -799,7 +807,7 @@ def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--doc-key", required=True)
     parser.add_argument("--tab-id", required=True)
-    parser.add_argument("--allow-test-document", action="store_true", help="仅放行已授权的测试表格/智能表1")
+    parser.add_argument("--allow-test-document", action="store_true", help="仅允许只读检查指定测试表格/智能表1，不允许写入")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--apply", action="store_true", help="明确执行新增；默认仅在线预览")
     modes.add_argument("--inspect", action="store_true", help="只读取目标字段及已有选项")
@@ -821,7 +829,8 @@ def main(argv=None) -> int:
         print(json.dumps(event, ensure_ascii=False), flush=True)
 
     try:
-        validate_target(args.doc_key, args.tab_id, args.allow_test_document)
+        validator = validate_target if args.apply else validate_read_target
+        validator(args.doc_key, args.tab_id, args.allow_test_document)
         if not 1 <= args.max_records <= 50:
             raise ImportErrorDetail("--max-records 必须为 1～50")
         if not args.inspect and not args.export:

@@ -3373,75 +3373,58 @@ class AssetPage(BasePage):
         menu.exec(global_pos)
 
     def _upload_item_to_tcdoc(self, it):
-        """单条上传到腾讯文档「官方动态」：刷新（免校对模式下跳过）→ 写入 → 读回校验。"""
-        from toolbox import sync_refresh
+        """准备单条候选并打开校对；本入口不执行云端写入。"""
         from toolbox.tcdoc import single_upload
 
-        bypass = sync_refresh.bypass_enabled()
-        refresh_note = (
-            "免校对模式已开启：不会自动刷新，直接用当前本地数据写入。"
-            if bypass else
-            "上传前会自动刷新：采集已配置账号 → 拉取云端表格快照 → 上传 → 读回校验。\n"
-            "刷新可能需要几十秒到几分钟，期间请不要关闭软件。")
-        answer = QMessageBox.question(
-            self, "上传到腾讯文档",
-            "将把这一条上传到《封茗囧菌数据汇总库》的「官方动态」。\n\n"
-            f"{refresh_note}\n\n是否继续？",
-            QMessageBox.Yes | QMessageBox.No)
-        if answer != QMessageBox.Yes:
+        if getattr(self, "_tcdoc_preparing", False):
+            self.app.toast("正在准备校对，请等待读取完成", "info")
             return
-
-        dialog = QProgressDialog("正在上传…" if bypass else "正在自动刷新并上传…",
-                                 "", 0, 0, self)
-        dialog.setWindowTitle("上传到腾讯文档")
-        dialog.setCancelButton(None)
-        dialog.setWindowModality(Qt.WindowModal)
+        self._tcdoc_preparing = True
+        cancelled = threading.Event()
+        entry = dict(it or {})
+        target = {"doc_key": single_upload.OFFICIAL_DOC,
+                  "doc_name": "封茗囧菌数据汇总库",
+                  "tab_id": single_upload.OFFICIAL_POSTS_TAB, "tab_name": "官方动态"}
+        dialog = QProgressDialog("正在准备单条校对…", "取消", 0, 0, self)
+        dialog.setWindowTitle("准备校对")
+        dialog.setWindowModality(Qt.NonModal)
         dialog.setMinimumDuration(0)
+        dialog.canceled.connect(cancelled.set)
         dialog.show()
 
         def emit(event):
             phase = event.get("phase")
-            if phase == "refresh_status":
-                common.post_to_main(dialog.setLabelText, str(event.get("text") or ""))
-            elif phase == "image_uploaded":
-                common.post_to_main(dialog.setLabelText,
-                                    f"上传图片：{event.get('name')}")
-            elif phase == "record_created":
-                common.post_to_main(dialog.setLabelText, "已写入，正在读回校验…")
+            text = {"fields": "正在只读核对云端字段…",
+                    "comment_prepare": "正在准备本地评论区图片…"}.get(phase)
+            if text and not cancelled.is_set():
+                common.post_to_main(dialog.setLabelText, text)
 
         def work():
-            return single_upload.upload_entry(
-                it, doc_key=single_upload.OFFICIAL_DOC,
-                tab_id=single_upload.OFFICIAL_POSTS_TAB,
-                refresh=not bypass, emit=emit)
+            return single_upload.prepare_request(
+                entry, target, cancel=cancelled.is_set, emit=emit)
 
-        def done(receipt, err):
+        def done(request, err):
+            self._tcdoc_preparing = False
+            was_cancelled = cancelled.is_set()
             dialog.close()
-            if err:
-                QMessageBox.warning(self, "上传失败", str(err))
+            if was_cancelled:
+                self.app.toast("已取消校对准备", "info")
                 return
-            added = receipt.get("added") or []
-            skipped = receipt.get("skipped") or []
-            missing = int(receipt.get("missing_images") or 0)
-            if added:
-                item = added[0]
-                note = f"图片 {item.get('image_count', 0)} 张"
-                if missing:
-                    note += f" · 缺图 {missing} 张"
-                note += ("\n读回校验：通过" if item.get("verified")
-                         else "\n读回校验：异常，请到表格里核对")
-                QMessageBox.information(
-                    self, "上传完成",
-                    f"已新增 1 条：{str(item.get('title') or '')[:40]}\n{note}")
-            elif skipped:
-                QMessageBox.information(
-                    self, "未新增",
-                    "表里已存在同一条作品（按原帖链接判定），已跳过。")
-            else:
-                QMessageBox.information(self, "未新增", "没有写入任何记录。")
-            self.app.toast("单条上传完成", "success")
+            if err:
+                QMessageBox.warning(self, "校对准备失败", f"读取未完成：{err}\n请检查来源后重试。")
+                return
+            ensure_page = getattr(self.app, "_ensure_page", None)
+            page = ensure_page("tcdoc") if callable(ensure_page) else None
+            opener = getattr(page, "open_business_proofread", None)
+            if not callable(opener):
+                QMessageBox.warning(self, "无法打开校对", "腾讯文档校对入口不可用，请刷新页面后重试。")
+                return
+            opener(request)
 
-        run_bg(work, done)
+        thread = run_bg(work, done, owner=self)
+        if thread is None:
+            self._tcdoc_preparing = False
+            dialog.close()
 
     def _set_no_dl_manual(self, key):
         """用户手动标记某条目不可下载（持久化 + 行级刷新）。"""

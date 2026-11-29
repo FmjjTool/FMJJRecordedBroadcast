@@ -1,23 +1,14 @@
-"""资产页单条作品 → 腾讯文档「官方动态」上传。
-
-与中间层批量上传共用同一条写回链路（记录构造 / 计划 / 图片 / 读回校验），
-差别只有三点：
-1. 条目直接来自资产管理（本地 json + 同目录媒体），不经过中间层待同步清单；
-2. 上传前自动跑一遍「同步前刷新」（采集 + 拉云端快照），不需要用户手动点；
-   中间层开启免校对模式时调用方传 refresh=False，直接用当前本地数据写入；
-3. 一次只写一条，不受中间层 50 条批量上限影响。
-"""
+"""资产页单条作品的校对准备；实际写入只由校对交接后的中间层执行。"""
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
-from toolbox import sync_refresh
 from toolbox.tcdoc import bridge
 from toolbox.tcdoc import import_pending as pending
 from toolbox.tcdoc.import_local import (
-    ImportErrorDetail, LocalImage, LocalImportClient, ManagedAuth,
+    ImportErrorDetail, LocalImage, LocalImportClient, ManagedAuth, validate_target,
 )
 
 MEDIA_ROOT = pending.ROOT / "download/已获取数据"
@@ -99,19 +90,12 @@ def _read_cookie() -> str:
     return auth_module.get_cookie("tcdoc_openapi") or ""
 
 
-def upload_entry(entry: dict, *, doc_key: str, tab_id: str, refresh: bool = True,
-                 emit=lambda _event: None) -> dict:
-    """单条上传：刷新（refresh=True）→ 构造记录 → 写入 → 读回校验。返回 receipt。"""
+def prepare_entry(entry: dict, doc_key: str, tab_id: str) -> list[dict]:
+    """只读本地快照和媒体，生成沿用旧构造规则的单条候选，不刷新、不联网。"""
+    validate_target(doc_key, tab_id)
+    if (doc_key, tab_id) != (OFFICIAL_DOC, OFFICIAL_POSTS_TAB):
+        raise ImportErrorDetail("资产作品只能交接到官方动态表")
     entry = dict(entry or {})
-    if refresh:
-        emit({"phase": "refresh"})
-        state = sync_refresh.run(on_status=lambda text: emit(
-            {"phase": "refresh_status", "text": text}))
-        if not state.get("ok"):
-            detail = "；".join(f"{key}:{value.get('msg')}"
-                               for key, value in (state.get("steps") or {}).items())
-            raise ImportErrorDetail(f"自动刷新失败，未上传（{state.get('message')}｜{detail}）")
-
     remote = bridge.load_remote(doc_key, tab_id)
     index = bridge._index_of(remote, doc_key, tab_id)
     row = bridge._row_from_group([_item_from_entry(entry)], index)
@@ -137,11 +121,43 @@ def upload_entry(entry: dict, *, doc_key: str, tab_id: str, refresh: bool = True
         "_raw": dict(row.get("_raw") or {}),
         "_images": [LocalImage.inspect(path, MEDIA_ROOT) for path in paths],
     }
+    return [record]
+
+
+def prepare_request(entry: dict, target: dict, *, cancel=None,
+                    emit=lambda _event: None) -> dict:
+    """准备附件并只读核对云端字段，返回可交给独立校对窗口的业务请求。"""
+    from toolbox.tcdoc.proofreading import business
+
+    def check():
+        if cancel is not None and cancel():
+            raise InterruptedError("已取消校对准备")
+
+    check()
+    target = dict(target or {})
+    doc_key = str(target.get("doc_key") or "")
+    tab_id = str(target.get("tab_id") or "")
+    records = prepare_entry(entry, doc_key, tab_id)
+    check()
+    emit({"phase": "fields"})
     client = LocalImportClient(ManagedAuth(_read_cookie), doc_key, tab_id)
     client.connect()
-    receipt = pending.run(client, [record], apply=True, available_only=False,
-                          verify_each=True, emit=emit, profile="posts",
-                          allow_new_options=True, source="资产页单条上传")
-    if receipt.get("added"):
-        sync_refresh.invalidate("单条上传完成")
-    return receipt
+    check()
+    fields = client.get_fields()
+    for record in records:
+        check()
+        emit({"phase": "comment_prepare"})
+        pending.prepare_comment_images(record)
+    check()
+    target.setdefault("doc_name", "封茗囧菌数据汇总库")
+    target.setdefault("tab_name", "官方动态")
+    target.setdefault("function_path", "资产管理 → 已获取资源")
+    target.setdefault("source_name", "资产管理单条作品")
+    return business.create_request(target, records, profile="posts",
+                                   source="资产页单条上传", fields=fields, cancel=cancel)
+
+
+def upload_entry(entry: dict, *, doc_key: str, tab_id: str, refresh: bool = True,
+                 emit=lambda _event: None, allow_new_options: bool = False) -> dict:
+    """保留旧调用签名；禁止跳过校对直接写入。"""
+    raise ImportErrorDetail("请先在校对窗口生成并确认结果，再由中间层写入")

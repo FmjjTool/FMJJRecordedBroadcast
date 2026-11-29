@@ -8,15 +8,18 @@ import time
 
 from toolbox.wechat_capture_worker import _Commands, _ParentWatch, _private_stdio, _SAFE_CODES
 from toolbox.wechat_capture_windows import CaptureNativeError
+from toolbox.wechat_video_protocol import DIAGNOSTIC_STAGES
 
 
 def run_worker(reader, writer, *, certificate_factory=None, lease_factory=None,
-               proxy_factory=None, parent_alive=None, retry_wait=None, clock=None):
+               proxy_factory=None, cache_factory=None, parent_alive=None, retry_wait=None, clock=None):
     from toolbox.wechat_video_native import VideoCertificate, WindowsVideoLease
     from toolbox.wechat_video_proxy import VideoCaptureProxy
+    from toolbox.wechat_video_cache import VideoCacheMonitor
     certificate_factory = certificate_factory or VideoCertificate
     lease_factory = lease_factory or WindowsVideoLease
     proxy_factory = proxy_factory or VideoCaptureProxy
+    cache_factory = cache_factory or VideoCacheMonitor
     parent_alive = parent_alive or (lambda: True)
     retry_wait = retry_wait or threading.Event().wait
     clock = clock or time.monotonic
@@ -25,12 +28,26 @@ def run_worker(reader, writer, *, certificate_factory=None, lease_factory=None,
     output_failed = False
     armed = threading.Event()
     deadline = None
+    diagnostic_lock = threading.Lock()
+    diagnostics = dict.fromkeys(DIAGNOSTIC_STAGES, 0)
+
+    def record_stage(stage):
+        if stage not in DIAGNOSTIC_STAGES:
+            return
+        with diagnostic_lock:
+            diagnostics[stage] = min(1000000, diagnostics[stage] + 1)
+        wake.set()
+
+    def diagnostic_snapshot():
+        with diagnostic_lock:
+            return dict(diagnostics)
 
     def emit(state, **extra):
         nonlocal output_failed
         if output_failed:
             return
-        line = (json.dumps(dict(state=state, **extra), ensure_ascii=True, separators=(',', ':')) + '\n').encode('ascii')
+        line = (json.dumps(dict(state=state, diagnostics=diagnostic_snapshot(), **extra),
+                           ensure_ascii=True, separators=(',', ':')) + '\n').encode('ascii')
         try:
             pending = memoryview(line)
             while pending:
@@ -59,7 +76,7 @@ def run_worker(reader, writer, *, certificate_factory=None, lease_factory=None,
             return 'expired'
         return None
 
-    certificate = lease = proxy = None
+    certificate = lease = proxy = cache = None
     state, code = 'error', None
     try:
         commands.start()
@@ -77,7 +94,8 @@ def run_worker(reader, writer, *, certificate_factory=None, lease_factory=None,
             certificate = certificate_factory()
             certificate.prepare()
         if interrupted() is None:
-            proxy = proxy_factory(server_context=certificate.context, on_capture=capture)
+            proxy = proxy_factory(server_context=certificate.context, on_capture=capture,
+                                  on_diagnostic=record_stage)
             proxy.start()
         if interrupted() is None:
             lease = lease_factory()
@@ -85,7 +103,16 @@ def run_worker(reader, writer, *, certificate_factory=None, lease_factory=None,
         state = interrupted() or 'detecting'
         if state == 'detecting':
             armed.set()
+            def cache_capture(video):
+                record_stage('valid_media')
+                capture(video)
+            try:
+                cache = cache_factory(on_capture=cache_capture, on_diagnostic=record_stage)
+                cache.start()
+            except Exception:
+                record_stage('cache_errors')
             emit('detecting')
+            last_diagnostics, last_diagnostic_emit = diagnostic_snapshot(), clock()
             while True:
                 state = interrupted() or 'detecting'
                 if state != 'detecting':
@@ -96,6 +123,10 @@ def run_worker(reader, writer, *, certificate_factory=None, lease_factory=None,
                 if clock() >= deadline:
                     state = 'expired'
                     break
+                now, current_diagnostics = clock(), diagnostic_snapshot()
+                if current_diagnostics != last_diagnostics and now - last_diagnostic_emit >= 0.5:
+                    emit('detecting')
+                    last_diagnostics, last_diagnostic_emit = current_diagnostics, now
                 try:
                     video = records.get_nowait()
                 except queue.Empty:
@@ -110,8 +141,20 @@ def run_worker(reader, writer, *, certificate_factory=None, lease_factory=None,
     finally:
         armed.clear()
         emit('restoring')
+        cache_stop_pending = False
+        if cache is not None:
+            try:
+                if cache.stop() is not True:
+                    cache_stop_pending = True
+                    record_stage('cache_errors')
+            except BaseException:
+                cache_stop_pending = True
+                record_stage('cache_errors')
         # Keep the listener and certificate alive until the OS no longer uses it.
-        for resource, method in ((lease, 'release'), (proxy, 'stop'), (certificate, 'close')):
+        # A slow cache must not delay restoring network settings, but the final
+        # acknowledgement still requires its read-only thread to have stopped.
+        for resource, method in ((lease, 'release'), (proxy, 'stop'), (certificate, 'close'),
+                                 (cache if cache_stop_pending else None, 'stop')):
             if resource is None:
                 continue
             while True:

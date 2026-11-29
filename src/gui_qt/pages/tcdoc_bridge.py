@@ -2,13 +2,14 @@
 
 比对本地「已获取」/增量数据库与已同步的腾讯表格，把尚未上传的条目按
 「官方动态」列标准整理成表格：可一键复制 TSV 手工粘贴，也可在勾选确认后
-连同本地图片上传到腾讯文档（官方动态 / 直播记录 / 完整歌曲 / 线下活动 /
-周边图鉴，后三张仅新增）；工具条「推送历史」按表查看每次写入结果。
+经独立校对与中间层实时比对后，将最终值和图片写入官方动态或直播记录；
+历史表仍可读取与复制，工具条「推送历史」按表查看每次写入结果。
 """
 
 from __future__ import annotations
 
 import json
+import copy
 import logging
 import re
 import time
@@ -241,7 +242,9 @@ class _UploadDialog(QDialog):
         layout.setContentsMargins(12, 12, 12, 10)
         layout.setSpacing(8)
 
-        if profile == "songs":
+        if profile == "lives":
+            note = "先选择直播记录，下一步在独立校对窗口核对字段；云端实时比对后还需勾选并确认写入。"
+        elif profile == "songs":
             note = ("默认全选；取消勾选可跳过某些歌曲。上传会新增歌曲记录并上传封面图，"
                     "同名歌曲会自动跳过，不会修改或删除表内已有行。")
         elif profile == "events":
@@ -261,6 +264,7 @@ class _UploadDialog(QDialog):
                     "不会修改或删除表内已有行；备注信息会追加「自动推送程序上传+当前时间」。")
         tip = QLabel(note)
         tip.setWordWrap(True)
+        tip.setTextFormat(Qt.PlainText)
         tip.setStyleSheet("color: #888;")
         layout.addWidget(tip)
 
@@ -314,7 +318,7 @@ class _UploadDialog(QDialog):
         self._refresh_summary()
 
     def _add_row(self, record: dict) -> None:
-        columns = record["columns"]
+        columns = record.get("columns") or record
         row = self.table.rowCount()
         self.table.insertRow(row)
         blocked = str(record.get("blocked") or "")
@@ -342,13 +346,13 @@ class _UploadDialog(QDialog):
         comment_note = str(record.get("comment_note") or "")
         image_tip = note + (f"\n{comment_note}" if comment_note else "")
         texts = [str(record.get("title") or columns.get("作品标题")
-                     or columns.get("歌曲名称") or columns.get("活动名称")
+                     or columns.get("直播标题") or columns.get("歌曲名称") or columns.get("活动名称")
                      or columns.get("周边名称") or ""),
-                 str(record.get("account") or columns.get("发布账号")
+                 str(record.get("account") or columns.get("发布账号") or columns.get("直播账户")
                      or columns.get("演唱者") or columns.get("城市")
                      or columns.get("来源渠道") or ""),
                  str(record.get("platform") or columns.get("发布平台") or ""),
-                 str(record.get("time") or columns.get("发布时间")
+                 str(record.get("time") or columns.get("发布时间") or columns.get("开始时间")
                      or columns.get("首发日期") or columns.get("活动日期") or ""),
                  note]
         for index, text in enumerate(texts, start=1):
@@ -402,6 +406,69 @@ class _UploadDialog(QDialog):
                 f"已选 {len(chosen)} / {len(self._records)} 条 · 封面图 {covers} 张 · "
                 f"评论区图片 {comments} 张{gap_note}{block_note}")
         self.ok_btn.setEnabled(bool(chosen))
+
+
+class _ProofreadWriteDialog(QDialog):
+    """Live middle-layer comparison; IDs stay attached to items when sorted."""
+
+    def __init__(self, target, preview, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("中间层实时比对 · 确认写入")
+        self.resize(1100, 650)
+        layout = QVBoxLayout(self)
+        tip = QLabel(
+            f"{target.get('doc_name') or '封茗囧菌数据汇总库'} / {target.get('tab_name') or target.get('tab_id')}\n"
+            f"文档 ID：{target.get('doc_key')} · 表 ID：{target.get('tab_id')}\n"
+            "已重新读取云端。请勾选要新增的记录；已有记录跳过。悬停最终字段值可查看全文。")
+        tip.setWordWrap(True)
+        tip.setTextFormat(Qt.PlainText)
+        layout.addWidget(tip)
+        self.table = QTableWidget(0, 7, self)
+        self.table.setHorizontalHeaderLabels(["写入", "动作", "行名称", "对应标识", "最终字段值", "附件", "说明"])
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setWordWrap(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.verticalHeader().setVisible(False)
+        for index, width in enumerate((55, 65, 180, 180, 310, 100, 210)):
+            self.table.setColumnWidth(index, width)
+        for action in preview.get("actions") or []:
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            check = QTableWidgetItem()
+            check.setData(Qt.UserRole, str(action["source_id"]))
+            if action.get("operation") == "add":
+                check.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
+                check.setCheckState(Qt.Unchecked)
+            else:
+                check.setFlags(Qt.ItemIsEnabled)
+            self.table.setItem(row, 0, check)
+            texts = [
+                {"add": "新增", "skip": "跳过", "error": "错误"}.get(action.get("operation"), "错误"),
+                action.get("title") or "", action.get("key") or "",
+                json.dumps(action.get("values") or {}, ensure_ascii=False),
+                " · ".join(f"{name} {len(items)} 张" for name, items in
+                           (action.get("image_groups_metadata") or {}).items()),
+                action.get("message") or ""]
+            for col, text in enumerate(texts, 1):
+                item = QTableWidgetItem(str(text).replace("\n", " ")[:300])
+                item.setToolTip(str(text))
+                self.table.setItem(row, col, item)
+        self._sorter = table_sort.install(self.table)
+        layout.addWidget(self.table, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel, self)
+        self.ok_btn = buttons.button(QDialogButtonBox.Ok)
+        self.ok_btn.setText("确认写入勾选记录")
+        self.ok_btn.setEnabled(False)
+        self.table.itemChanged.connect(lambda *_: self.ok_btn.setEnabled(bool(self.selected_ids())))
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def selected_ids(self):
+        return [str(self.table.item(row, 0).data(Qt.UserRole))
+                for row in range(self.table.rowCount())
+                if self.table.item(row, 0).checkState() == Qt.Checked]
 
 
 class _PushHistoryDialog(QDialog):
@@ -586,6 +653,8 @@ class TcDocBridgePanel(QWidget):
         self._songs_mode = False
         self._posts_days_index = None
         self._refreshing = False
+        self._proofread_generation = 0
+        self._proofread_upload = None
 
         self._acc_timer = QTimer(self)
         self._acc_timer.setSingleShot(True)
@@ -714,8 +783,8 @@ class TcDocBridgePanel(QWidget):
         self.api_preview_btn.clicked.connect(self._preview_live_api)
         row2.addWidget(self.api_preview_btn)
 
-        # 单条试写：真实写入 1 条 + 读回校验（批量写回验证通过后再放开）
-        self.api_write_btn = QPushButton("单条试写")
+        # 单条直播也先进入同一个校对窗口。
+        self.api_write_btn = QPushButton("校对首条直播…")
         self.api_write_btn.setToolTip(
             "把清单第一条真实写入直播记录表并立即读回校验：只写 1 条，"
             "写完后「同步前刷新」凭证作废，需要重新刷新才能再写。")
@@ -1092,6 +1161,7 @@ class TcDocBridgePanel(QWidget):
             pass
 
     def _on_target_changed(self, *_args) -> None:
+        self.invalidate_proofread_upload()
         target = self.target_combo.currentData()
         dialog = getattr(self, "_field_map_dialog", None)
         if dialog is not None:
@@ -1536,7 +1606,7 @@ class TcDocBridgePanel(QWidget):
             pass
 
     def _upload_target_ok(self) -> bool:
-        """只允许白名单里的表（官方动态 / 直播记录 / 完整歌曲 / 线下活动 / 周边图鉴）。"""
+        """仅官方动态与直播记录可写，历史表保留只读。"""
         target = self.target_combo.currentData()
         if not target:
             return False
@@ -1547,66 +1617,25 @@ class TcDocBridgePanel(QWidget):
             return False
         return True
 
-    def _prepare_records(self, rows: list[dict], target: dict, days: int,
-                         collected) -> dict:
-        """待同步行 → 可上传记录（本地图片、字段预检、需新建的下拉选项）。
-
-        GUI 批量上传与右键单行上传共用，避免两条链路的构造规则出现偏差。
-        """
+    def _prepare_records(self, rows, target, days, collected):
+        """Prepare media before freezing; field errors are corrected in review."""
         from toolbox.tcdoc import import_pending as pending
-        from toolbox.tcdoc.import_local import LocalImage, LocalImportClient, ManagedAuth
-        import auth as auth_module
-
+        from toolbox.tcdoc.import_local import LocalImage
         profile = str(target.get("profile") or "posts")
-        missing = []
-        if profile == "songs":
-            records = pending.song_records_from_rows(pending.ROOT, rows)
-        elif profile in ("events", "merch"):
-            builder = (pending.event_records_from_rows if profile == "events"
-                       else pending.merch_records_from_rows)
-            records = builder(rows)
-        else:
-            sources = bridge.collect_local_items(days, collected)
-            catalogue = pending.build_catalogue(pending.ROOT, sources)
-            records, missing = pending.records_from_rows(pending.ROOT, rows, catalogue)
-            media = pending.ROOT / "download/已获取数据"
-            for record in records:
-                record["_images"] = [LocalImage.inspect(pending.ROOT / p, media)
-                                     for p in record["images"]]
-        # 预检：字段/选项不满足的行标成不可上传，避免上传到一半才中断
-        client = LocalImportClient(
-            ManagedAuth(lambda: auth_module.get_cookie("tcdoc_openapi")),
-            str(target["doc_key"]), str(target["tab_id"]))
-        client.connect()
-        fields = client.get_fields()
-        if profile == "events":
-            records = self._filter_event_append_records(records, client)
+        fields = pending.proofread_target_fields(target)
+        if profile == "lives":
+            return {"records": copy.deepcopy(rows), "fields": fields, "missing": []}
+        if profile != "posts":
+            raise pending.ImportErrorDetail("此入口只允许官方动态或直播记录")
+        sources = bridge.collect_local_items(days, collected)
+        catalogue = pending.build_catalogue(pending.ROOT, sources)
+        records, missing = pending.records_from_rows(pending.ROOT, rows, catalogue)
+        media = pending.ROOT / "download/已获取数据"
         for record in records:
-            try:
-                if profile == "songs":
-                    pending.make_song_plan(record, fields,
-                                           target["doc_key"], target["tab_id"])
-                elif profile in ("events", "merch"):
-                    pending.make_candidate_plan(record, fields, profile,
-                                                target["doc_key"], target["tab_id"])
-                else:
-                    # 新名字（如新 UP 主）不在这里拦下：留到上传前统一确认是否新建选项
-                    pending.make_plan(record, fields, available_only=False,
-                                      allow_new_options=True,
-                                      doc_key=target["doc_key"],
-                                      tab_id=target["tab_id"])
-            except pending.ImportErrorDetail as exc:
-                record["blocked"] = str(exc)
-        if profile == "posts":
-            for record in records:
-                if not record.get("blocked"):
-                    pending.prepare_comment_images(record)
-        new_options = {}
-        if profile == "posts":
-            new_options = pending.new_choice_options(
-                [r for r in records if not r.get("blocked")], fields,
-                target["doc_key"], target["tab_id"])
-        return {"records": records, "new_options": new_options, "missing": missing}
+            record["_images"] = [LocalImage.inspect(pending.ROOT / path, media)
+                                 for path in record["images"]]
+            pending.prepare_comment_images(record)
+        return {"records": records, "fields": fields, "missing": missing}
 
     @staticmethod
     def _filter_event_append_records(records: list[dict], client) -> list[dict]:
@@ -1627,116 +1656,228 @@ class TcDocBridgePanel(QWidget):
         if self._closed or self._busy or self._uploading:
             return
         target = self.target_combo.currentData()
-        if not target:
+        if not target or not self._upload_target_ok():
+            QMessageBox.warning(self, "范围限制", "仅允许校对后写入官方动态、直播记录两表。")
             return
-        from toolbox import sync_refresh
-        allowed, why = sync_refresh.upload_allowed()
-        if not allowed:
-            QMessageBox.information(
-                self, "需要先刷新",
-                f"{why}\n\n请先点「同步前刷新」，完成后再上传；"
-                "或在工具条勾选「免校对模式」跳过刷新。")
-            return
-        if not self._upload_target_ok():
-            QMessageBox.warning(
-                self, "范围限制",
-                "只允许上传到《封茗囧菌数据汇总库》的「官方动态」「直播记录」"
-                "「完整歌曲」「线下活动」「周边图鉴」；完整歌曲/周边图鉴仅新增，"
-                "线下活动仅新增并可为已存在行追加「宣传图」图片，不改其他字段。")
-            return
-        rows = list((self._result or {}).get("rows") or []) + list(
-            (self._result or {}).get("existing") or [])
+        rows = list((self._result or {}).get("rows") or [])
         if not rows:
-            QMessageBox.information(self, "没有待同步行", "当前清单为空，无需上传。")
+            QMessageBox.information(self, "没有待同步行", "当前清单为空。")
             return
         if len(rows) > _UPLOAD_LIMIT:
-            QMessageBox.warning(
-                self, "数量过多",
-                f"一次最多上传 {_UPLOAD_LIMIT} 条，请缩小时间范围或筛选账号后再试。")
+            QMessageBox.warning(self, "数量过多", f"一次最多校对 {_UPLOAD_LIMIT} 条，请缩小范围。")
             return
+        self._prepare_upload_review(target, rows, source="批量上传")
 
+    def _prepare_upload_review(self, target, rows, *, source, single=False):
+        """Read source outputs and prepare media, then open the reviewer."""
+        if self._closed or self._busy or self._uploading:
+            return
+        self.invalidate_proofread_upload()
+        token = self._proofread_generation
+        target = copy.deepcopy(target)
         days = int(self.days_combo.currentData() or 0)
         collected = list(common.COLLECTED)
-        profile = str(target.get("profile") or "posts")
         self._busy = True
         self._compare_owner = 0
+        self.target_combo.setEnabled(False)
         self.upload_btn.setEnabled(False)
-        self.status.setText("正在准备待上传清单、封面图与评论区图片…")
         self._progress_start()
+        self.status.setText("正在准备校对来源、封面和评论区图片…")
 
         def work():
-            return self._prepare_records(rows, target, days, collected)
+            return self._prepare_records(copy.deepcopy(rows), target, days, collected)
 
         def done(result, err):
             self._busy = False
             self._hide_progress()
-            if self._closed:
+            self.target_combo.setEnabled(True)
+            if self._closed or token != self._proofread_generation:
                 return
             self._restore_buttons()
             if err:
-                self.status.setText(f"准备失败：{err}")
+                self.status.setText(f"校对准备失败：{err}")
                 QMessageBox.warning(self, "准备失败", str(err))
-                self._maybe_run_pending_compare()
                 return
-            records = result["records"]
-            new_options = result.get("new_options") or {}
+            records = result.get("records") or []
             if not records:
-                self.status.setText("没有可上传内容：本地图片已在表格中，或目标行已不存在。")
-                self._maybe_run_pending_compare()
+                self.status.setText("没有可校对记录。")
                 return
-            dialog = _UploadDialog(records, self, profile=profile)
+            dialog = _UploadDialog(records, self, profile=str(target.get("profile") or "posts"))
+            dialog.setWindowTitle("选择送入校对层的业务记录")
+            dialog.ok_btn.setText("下一步：校对字段")
             if dialog.exec() != QDialog.Accepted:
-                self.status.setText("已取消上传。")
-                self._maybe_run_pending_compare()
+                self.status.setText("已取消校对。")
                 return
             chosen = dialog.selected_records()
-            if not chosen:
-                self.status.setText("未勾选任何记录，已取消上传。")
-                self._maybe_run_pending_compare()
-                return
-            allow_new_options = False
-            if new_options:
-                lines = "\n".join(f"{title}：{'、'.join(names)}"
-                                 for title, names in new_options.items())
-                answer = QMessageBox.question(
-                    self, "新建下拉选项",
-                    "这批记录里有腾讯表格下拉选项还没有的名字：\n"
-                    f"{lines}\n\n"
-                    "上传时会自动在对应列新建这些选项并写入（只影响这两张表的选项，"
-                    "不改字段类型）。是否继续？",
-                    QMessageBox.Yes | QMessageBox.No)
-                if answer != QMessageBox.Yes:
-                    self.status.setText("已取消上传（未新建选项）。")
-                    self._maybe_run_pending_compare()
-                    return
-                allow_new_options = True
-            self._start_upload(target, chosen, allow_new_options=allow_new_options,
-                               fetch_missing=dialog.fetch_missing,
-                               missing=result.get("missing") or [])
+            if chosen and token == self._proofread_generation and not self._closed:
+                self._freeze_upload_review(target, chosen, fields=result["fields"],
+                                           source=source, fetch_missing=dialog.fetch_missing,
+                                           missing=result.get("missing") or [])
 
-        thread = run_bg(work, done, owner=self)
-        if thread is None:
+        if run_bg(work, done, owner=self) is None:
             self._busy = False
             self._hide_progress()
+            self.target_combo.setEnabled(True)
             self._restore_buttons()
-            self.status.setText("上传准备任务未启动，请重试")
-            self._maybe_run_pending_compare()
+            self.status.setText("校对准备任务未启动，请重试")
 
-    def _start_upload(self, target: dict, records: list[dict],
-                      allow_new_options: bool = False, fetch_missing: bool = False,
-                      missing: list[dict] | None = None,
-                      verify_each: bool = False, source: str = "批量上传") -> None:
-        if self._uploading:
-            return
-        self._uploading = True
+    def _freeze_upload_review(self, target, records, *, fields, source,
+                              fetch_missing=False, missing=None):
         self._busy = True
+        self.target_combo.setEnabled(False)
+        self._progress_start()
+        token = self._proofread_generation
+        cancelled = lambda: self._closed or token != self._proofread_generation
+
+        def work():
+            from toolbox.tcdoc import import_pending as pending
+            from toolbox.tcdoc.proofreading import business
+            if cancelled():
+                raise InterruptedError("校对准备已取消")
+            if fetch_missing and missing:
+                pending.fetch_missing_images(records, missing)
+            return business.create_request(target, records, fields=fields,
+                                           profile=str(target.get("profile") or "posts"),
+                                           source=source, cancel=cancelled)
+
+        def done(request, err):
+            self._busy = False
+            self._hide_progress()
+            self.target_combo.setEnabled(True)
+            if cancelled():
+                return
+            self._restore_buttons()
+            if err:
+                self.status.setText(f"冻结校对来源失败：{err}")
+                QMessageBox.warning(self, "准备失败", str(err))
+                return
+            opener = getattr(self._task_owner, "open_business_proofread", None)
+            if not callable(opener) or not opener(request):
+                self.status.setText("未能打开校对窗口，请从腾讯文档页面重试。")
+                return
+            self.status.setText("已送入独立校对窗口；确认最终值后再交给中间层。")
+
+        if run_bg(work, done, owner=self) is None:
+            self._busy = False
+            self._hide_progress()
+            self.target_combo.setEnabled(True)
+            self._restore_buttons()
+            self.status.setText("冻结校对任务未启动，请重试")
+
+    def invalidate_proofread_upload(self, request_id=None):
+        staged = self._proofread_upload
+        if request_id is not None and (not staged or
+                staged["payload"]["business"]["request"]["request_id"] != request_id):
+            return
+        self._proofread_generation += 1
+        self._proofread_upload = None
+        dialog = getattr(self, "_proofread_write_dialog", None)
+        if dialog is not None:
+            dialog.reject()
+
+    def accept_proofread_upload(self, payload) -> bool:
+        """Stage and read live state; a handoff never writes by itself."""
+        if (self._closed or self._busy or self._uploading or not isinstance(payload, dict)
+                or payload.get("kind") != "business_upload"):
+            return False
+        target = payload.get("target") or {}
+        from toolbox.tcdoc.import_local import validate_target
+        try:
+            validate_target(str(target.get("doc_key") or ""), str(target.get("tab_id") or ""))
+        except Exception as exc:
+            QMessageBox.warning(self, "交接失败", str(exc))
+            return False
+        self.invalidate_proofread_upload()
+        self._busy = True
+        for index in range(self.target_combo.count()):
+            candidate = self.target_combo.itemData(index) or {}
+            if (candidate.get("doc_key"), candidate.get("tab_id")) == (target.get("doc_key"), target.get("tab_id")):
+                self.target_combo.setCurrentIndex(index)
+                break
+        token = self._proofread_generation
+        staged = {"payload": copy.deepcopy(payload), "preview": None}
+        self._proofread_upload = staged
+        self.target_combo.setEnabled(False)
+        self.upload_btn.setEnabled(False)
+        self._progress_start()
+        self.status.setText("校对交接已接收，正在读取云端实时比对…")
+        cancelled = lambda: self._closed or token != self._proofread_generation
+
+        def work():
+            from toolbox.tcdoc import import_pending as pending
+            return pending.proofread_cloud_preview(staged["payload"], cancel=cancelled)
+
+        def done(preview, err):
+            self._busy = False
+            self._hide_progress()
+            self.target_combo.setEnabled(True)
+            if cancelled() or self._proofread_upload is not staged:
+                return
+            self._restore_buttons()
+            if err:
+                self.invalidate_proofread_upload()
+                self.status.setText(f"云端实时比对失败：{err}")
+                QMessageBox.warning(self, "实时比对失败", str(err))
+                return
+            staged["preview"] = preview
+            dialog = _ProofreadWriteDialog(target, preview, self)
+            self._proofread_write_dialog = dialog
+            try:
+                accepted = dialog.exec() == QDialog.Accepted
+                selected = dialog.selected_ids()
+            finally:
+                self._proofread_write_dialog = None
+                dialog.deleteLater()
+            if cancelled() or not accepted or not selected:
+                self.invalidate_proofread_upload()
+                self.status.setText("未提交写入，可重新从校对窗口交接。")
+                return
+            actions = [action for action in preview["actions"] if action["source_id"] in selected]
+            approved = {}
+            for action in actions:
+                for title, names in action.get("created_options", {}).items():
+                    approved.setdefault(title, []).extend(name for name in names if name not in approved[title])
+            if approved:
+                text = "\n".join(f"{title}：{'、'.join(names)}" for title, names in approved.items())
+                if QMessageBox.question(self, "确认本批新增下拉选项",
+                        f"仅为勾选记录新增以下选项：\n{text}\n\n是否同意并写入？",
+                        QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+                    self.invalidate_proofread_upload()
+                    self.status.setText("未确认本批选项，未提交写入。")
+                    return
+            if not cancelled():
+                self._start_upload(staged["payload"], preview, selected, approved_options=approved)
+
+        if run_bg(work, done, owner=self) is None:
+            self._busy = False
+            self.target_combo.setEnabled(True)
+            self._hide_progress()
+            self.invalidate_proofread_upload()
+            self._restore_buttons()
+            return False
+        return True
+
+    def _start_upload(self, payload, cloud_preview, selected_ids, *, approved_options=None) -> None:
+        staged = self._proofread_upload
+        if (self._closed or self._uploading or not staged or
+                staged.get("payload") != payload or staged.get("preview") != cloud_preview):
+            self.status.setText("缺少有效校对结果，请重新交接并实时比对。")
+            return
+        target = payload["target"]
+        token = self._proofread_generation
+        cancelled = lambda: self._closed or token != self._proofread_generation
+        self._uploading = self._busy = True
         self._compare_owner = 0
-        total_images = sum(len(r.get("_images") or []) + len(r.get("_comment_images") or [])
-                           for r in records)
+        self.target_combo.setEnabled(False)
+        records = [record for record in payload["business"]["request"]["records"]
+                   if record["source_id"] in selected_ids]
+        total_images = sum(len(images) for record in records
+                           for role, images in record["attachments"].items()
+                           if payload["business"]["attachment_targets"].get(role))
         self._upload_records_total = len(records)
         self._upload_images_total = total_images
         self._progress_start(len(records) + total_images)
-        self.status.setText(f"正在上传 {len(records)} 条记录 / {total_images} 张图片…")
+        self.status.setText(f"正在写入已确认的 {len(records)} 条记录 / {total_images} 张图片…")
         for button in (self.upload_btn, self.copy_btn, self.compare_btn):
             button.setEnabled(False)
 
@@ -1785,44 +1926,24 @@ class TcDocBridgePanel(QWidget):
 
         def work():
             from toolbox.tcdoc import import_pending as pending
-            from toolbox.tcdoc.import_local import LocalImportClient, ManagedAuth
-            import auth as auth_module
-            if fetch_missing and missing:
-                common.post_to_main(self.status.setText, "正在尝试在线补下缺失图片…")
-                fetched = pending.fetch_missing_images(records, missing)
-                common.post_to_main(
-                    self.status.setText, f"在线补图完成：补上 {fetched} 张，其余留空")
-                if fetched:
-                    # 补图后总张数变大，否则进度会显示「图片 2/1」
-                    common.post_to_main(
-                        self._set_upload_image_total,
-                        sum(len(r.get("_images") or []) + len(r.get("_comment_images") or [])
-                            for r in records))
-            client = LocalImportClient(
-                ManagedAuth(lambda: auth_module.get_cookie("tcdoc_openapi")),
-                str(target["doc_key"]), str(target["tab_id"]))
-            client.connect()
-            return pending.run(client, records, apply=True, available_only=False,
-                               verify_each=verify_each, emit=emit,
-                               profile=str(target.get("profile") or "posts"),
-                               allow_new_options=allow_new_options, source=source)
+            return pending.run_proofread(payload, cloud_preview, selected_ids,
+                                         approved_options=approved_options,
+                                         emit=emit, cancel=cancelled)
 
         def done(receipt, err):
-            self._uploading = False
-            self._busy = False
+            self._uploading = self._busy = False
+            self.target_combo.setEnabled(True)
+            self._proofread_upload = None
             if self._closed:
                 return
             if err:
-                self.status.setText(f"上传失败：{err}")
-                QMessageBox.warning(self, "上传失败", str(err))
+                self.status.setText(f"上传已停止：{err}")
+                QMessageBox.warning(self, "上传已停止", str(err))
                 self._restore_buttons()
                 self._progress_finish(3000)
                 return
             added = len(receipt.get("added") or [])
             updated = int(receipt.get("updated") or 0)
-            # 上传已写入远端：刷新记录作废，下一次上传必须重新「同步前刷新」
-            from toolbox import sync_refresh
-            sync_refresh.invalidate()
             skipped = len(receipt.get("skipped") or [])
             failed = [item for item in receipt.get("added") or [] if not item.get("verified")]
             duplicates = receipt.get("duplicates") or []
@@ -2246,6 +2367,8 @@ class TcDocBridgePanel(QWidget):
     def _run_compare(self, *_args) -> None:
         if self._closed:
             return
+        if not self._busy:
+            self.invalidate_proofread_upload()
         if self._songs_mode:
             self._show_song_search()
             return
@@ -2430,89 +2553,14 @@ class TcDocBridgePanel(QWidget):
         dlg.exec()
 
     def _write_single_live(self) -> None:
-        """单条试写：真实写入 1 条直播记录并读回校验。"""
+        """Send the first displayed live row to review before any write."""
         if self._closed or self._busy or self._uploading:
             return
         target = self.target_combo.currentData() or {}
-        rows = (self._result or {}).get("rows") or []
-        if str(target.get("profile") or "") != "lives" or not rows:
+        rows = self._model.rows
+        if target.get("profile") != "lives" or not rows or not self._upload_target_ok():
             return
-        from toolbox import sync_refresh
-
-        fresh, why = sync_refresh.is_fresh()
-        if not fresh:
-            QMessageBox.information(
-                self, "需要先刷新",
-                f"{why}\n\n请先点「同步前刷新」，完成后再试写。")
-            return
-        if not self._upload_target_ok():
-            QMessageBox.warning(
-                self, "范围限制",
-                "只允许写入《封茗菌数据汇总库》的「直播记录」。")
-            return
-        row = rows[0]
-        link = bridge.tables.link_url(row.get("直播链接1")) or "-"
-        if QMessageBox.question(
-                self, "单条试写",
-                f"将真实写入 1 条到「{target.get('tab_name') or '直播记录'}」：\n\n"
-                f"标题：{row.get('直播标题') or '-'}\n"
-                f"开始：{row.get('开始时间') or '-'}\n"
-                f"链接：{link}\n\n"
-                "写入后立即读回校验；成功后刷新凭证作废，需要重新「同步前刷新」。\n"
-                "确定写入这 1 条吗？") != QMessageBox.Yes:
-            return
-
-        self._busy = True
-        self._uploading = True
-        self.api_write_btn.setEnabled(False)
-        self.status.setText("正在写入 1 条直播记录并读回校验…")
-
-        def work():
-            import auth as auth_module
-            from toolbox.tcdoc import import_pending as pending
-            from toolbox.tcdoc.import_local import LocalImportClient, ManagedAuth
-            client = LocalImportClient(
-                ManagedAuth(lambda: auth_module.get_cookie("tcdoc_openapi")),
-                str(target["doc_key"]), str(target["tab_id"]))
-            client.connect()
-            return pending.write_lives(client, [row], limit=1, apply=True,
-                                       verify_each=True)
-
-        def done(result, err):
-            self._busy = False
-            self._uploading = False
-            self.api_write_btn.setEnabled(True)
-            if self._closed:
-                return
-            if err:
-                self.status.setText(f"试写失败：{err}")
-                QMessageBox.warning(self, "试写失败", str(err))
-                return
-            added = (result or {}).get("added") or []
-            item = added[0] if added else {}
-            if item.get("verified"):
-                sync_refresh.invalidate("单条试写完成，需重新刷新后再写")
-                self.status.setText(
-                    f"试写成功并读回一致（record_id={item.get('record_id')}）；"
-                    "刷新凭证已作废，请重新「同步前刷新」。")
-                QMessageBox.information(
-                    self, "试写成功",
-                    f"已写入 1 条并读回一致：\n"
-                    f"标题：{item.get('title') or '-'}\n"
-                    f"record_id：{item.get('record_id') or '-'}\n\n"
-                    "建议回腾讯文档核对这一行，再决定是否放开批量写回。")
-                self._refresh_archive(target)
-            else:
-                self.status.setText("试写返回但未通过读回校验，请到表格里核对。")
-                QMessageBox.warning(self, "未通过校验",
-                                    "写入已提交但读回校验未通过，请人工核对。")
-
-        thread = run_bg(work, done, owner=self)
-        if thread is None:
-            self._busy = False
-            self._uploading = False
-            self.api_write_btn.setEnabled(True)
-            self.status.setText("试写任务未启动，请重试")
+        self._prepare_upload_review(target, [copy.deepcopy(rows[0])], source="直播单条校对", single=True)
 
     def _finish_live_compare(self, req, result, err) -> None:
         """直播记录比对结果：只读展示 + 复制 TSV；不走上传（上传只支持动态结构）。"""
@@ -2539,10 +2587,10 @@ class TcDocBridgePanel(QWidget):
             f"待补 {stats.get('pending', 0)} 行"
             f"（含回放 {stats.get('with_replay', 0)} / 缺回放 {stats.get('missing_replay', 0)}）")
         self.copy_btn.setEnabled(bool(result["rows"]))
-        self.upload_btn.setEnabled(False)
+        self.upload_btn.setEnabled(bool(result["rows"]) and self._upload_target_ok())
         self.copy_images_btn.setEnabled(False)
         self.status.setText(
-            "只读比对：点「复制全部（TSV）」到直播记录表末尾粘贴；直播链接1 填 B 站投稿回放"
+            "可选择待补行进入校对，也可复制 TSV；直播链接1 填 B 站投稿回放"
             "（按录制日期 + 平台匹配，同一天取开播时间最近的一条，没有投稿就留空）；"
             "直播时长 / 直播距今是公式列，不写；AI 摘要 / 截图 / 标签 / 初编 / 终编属人工列，"
             "任何模式都不会覆盖；新增行的「备注信息」会追加「自动推送程序上传+当前时间」，"
@@ -2839,6 +2887,7 @@ class TcDocBridgePanel(QWidget):
         self.compare_btn.setEnabled(True)
 
     def shutdown(self):
+        self.invalidate_proofread_upload()
         self._closed = True
         self._acc_timer.stop()
         self._compare_watchdog.stop()
@@ -2851,13 +2900,12 @@ class TcDocBridgePanel(QWidget):
         if model is None:
             return []
         indexes = sorted(model.selectedRows(), key=lambda item: item.row())
-        return [self._rows[index.row()] for index in indexes
-                if 0 <= index.row() < len(self._rows)]
+        return [self._model.rows[index.row()] for index in indexes
+                if 0 <= index.row() < len(self._model.rows)]
 
     def _sync_snapshot_rows(self, *_args) -> None:
         """快照排序后，选中复制与右键始终引用当前展示的行。"""
-        if (self.target_combo.currentData() or {}).get("profile") == "fragments":
-            self._rows = list(self._model.rows)
+        self._rows = list(self._model.rows)
 
     def _update_copy_row_btn(self, *_args) -> None:
         button = getattr(self, "copy_row_btn", None)
@@ -3101,10 +3149,10 @@ class TcDocBridgePanel(QWidget):
         if not index.isValid():
             return
         row_index = index.row()
-        if not (0 <= row_index < len(self._rows)):
+        if not (0 <= row_index < len(self._model.rows)):
             return
         self.table.selectRow(row_index)
-        row = self._rows[row_index]
+        row = self._model.rows[row_index]
         profile = str((self._result or {}).get("profile") or "posts")
         if profile in ("songs", "songs_row"):
             links = [str(row.get(column) or "").strip()
@@ -3128,7 +3176,7 @@ class TcDocBridgePanel(QWidget):
         act_upload = None
         # 直播记录走独立的 payload 预演链路（列结构与官方动态不同），这里开放
         # 官方动态、完整歌曲与两张候选表（线下活动 / 周边图鉴）的单行上传。
-        if profile in ("posts", "songs", "events", "merch") and self._upload_target_ok():
+        if profile in ("posts", "lives") and self._upload_target_ok():
             menu.addSeparator()
             act_upload = menu.addAction("上传这一行到腾讯文档")
             act_upload.setEnabled(not self._busy and not self._uploading)
@@ -3145,120 +3193,20 @@ class TcDocBridgePanel(QWidget):
         elif act_dyn is not None and chosen == act_dyn:
             self._copy_text(dyn, "动态链接")
         elif act_upload is not None and chosen == act_upload:
-            self._upload_single(row_index)
+            self._upload_single(copy.deepcopy(row))
 
-    def _upload_single(self, row_index: int) -> None:
-        """右键单行上传：只准备并写入这一行，缺图会先尝试在线补下。
-
-        与批量上传同一条写回链路，差别是只写一条、逐条读回校验，
-        不走「上传到腾讯文档」按钮的勾选清单。
-        """
+    def _upload_single(self, row_index) -> None:
+        """Use the displayed model identity, including after sorting."""
         if self._closed or self._busy or self._uploading:
             return
-        target = self.target_combo.currentData()
-        rows = list((self._result or {}).get("rows") or [])
-        if not target or not (0 <= row_index < len(rows)):
+        target = self.target_combo.currentData() or {}
+        if target.get("profile") not in ("posts", "lives") or not self._upload_target_ok():
             return
-        if str((self._result or {}).get("profile") or "") not in (
-                "posts", "songs", "events", "merch"):
-            return
-        if not self._upload_target_ok():
-            QMessageBox.warning(
-                self, "范围限制",
-                "只允许上传到《封茗囧菌数据汇总库》的「官方动态」「直播记录」"
-                "「完整歌曲」「线下活动」「周边图鉴」；完整歌曲/周边图鉴仅新增，"
-                "线下活动仅新增并可为已存在行追加「宣传图」图片，不改其他字段。")
-            return
-        from toolbox import sync_refresh
-        allowed, why = sync_refresh.upload_allowed()
-        if not allowed:
-            QMessageBox.information(
-                self, "需要先刷新",
-                f"{why}\n\n请先点「同步前刷新」，完成后再上传；"
-                "或在工具条勾选「免校对模式」跳过刷新。")
-            return
-
-        row = rows[row_index]
-        days = int(self.days_combo.currentData() or 0)
-        collected = list(common.COLLECTED)
-        self._busy = True
-        self.upload_btn.setEnabled(False)
-        self.status.setText("正在准备这一行的字段与本地图片…")
-        self._progress_start()
-
-        def work():
-            return self._prepare_records([row], target, days, collected)
-
-        def done(result, err):
-            self._busy = False
-            self._hide_progress()
-            if self._closed:
+        if isinstance(row_index, dict):
+            row = row_index
+        else:
+            rows = self._model.rows
+            if not isinstance(row_index, int) or not 0 <= row_index < len(rows):
                 return
-            self._restore_buttons()
-            if err:
-                self.status.setText(f"这一行准备失败：{err}")
-                QMessageBox.warning(self, "准备失败", str(err))
-                return
-            record = (result.get("records") or [None])[0]
-            if not record:
-                self.status.setText("这一行没有可上传内容。")
-                return
-            if record.get("blocked"):
-                self.status.setText(f"这一行不能上传：{record['blocked']}")
-                QMessageBox.warning(self, "这一行不能上传", str(record["blocked"]))
-                return
-            columns = record.get("columns") or {}
-            title = str(record.get("title") or columns.get("作品标题")
-                        or columns.get("歌曲名称") or "")[:60]
-            local = len(record.get("_images") or [])
-            gaps = len(record.get("missing_slots") or [])
-            profile = str((self._result or {}).get("profile") or "posts")
-            if profile == "events":
-                image_note = (f"宣传图：本地 {local} 张会写入「宣传图」列"
-                              if local else "宣传图：本地没有封面/宣传图")
-                if record.get("_existing"):
-                    image_note += "（该活动已存在，只追加这一列图片）"
-            elif profile == "merch":
-                image_note = "图片：不随程序上传，可先用「复制全部图片」到表格里补"
-            else:
-                image_note = (f"图片：本地 {local} 张，缺 {gaps} 张"
-                              + ("（会先尝试在线补下，补不到留空）" if gaps else ""))
-            answer = QMessageBox.question(
-                self, "上传这一行到腾讯文档",
-                f"标题：{title}\n"
-                f"账号：{columns.get('发布账号') or columns.get('演唱者') or columns.get('城市') or columns.get('来源渠道') or ''} · "
-                f"平台：{columns.get('发布平台') or record.get('platform') or '多平台'}\n"
-                f"{image_note}\n\n"
-                "只新增这一条，已存在会自动跳过；不会修改或删除表内其它行。\n"
-                "备注信息会追加一行「自动推送程序上传+当前时间」。\n"
-                "是否继续？",
-                QMessageBox.Yes | QMessageBox.No)
-            if answer != QMessageBox.Yes:
-                self.status.setText("已取消上传。")
-                return
-            new_options = result.get("new_options") or {}
-            allow_new_options = False
-            if new_options:
-                lines = "\n".join(f"{name}：{'、'.join(names)}"
-                                  for name, names in new_options.items())
-                confirm = QMessageBox.question(
-                    self, "新建下拉选项",
-                    f"这一行有腾讯表格下拉选项还没有的名字：\n{lines}\n\n"
-                    "上传时会自动在对应列新建这些选项并写入（只影响这两张表的选项，"
-                    "不改字段类型）。是否继续？",
-                    QMessageBox.Yes | QMessageBox.No)
-                if confirm != QMessageBox.Yes:
-                    self.status.setText("已取消上传（未新建选项）。")
-                    return
-                allow_new_options = True
-            self._start_upload(target, [record], allow_new_options=allow_new_options,
-                               fetch_missing=True,
-                               missing=result.get("missing") or [],
-                               verify_each=True, source="单行上传")
-
-        thread = run_bg(work, done, owner=self)
-        if thread is None:
-            self._busy = False
-            self._hide_progress()
-            self._restore_buttons()
-            self.status.setText("单行上传任务未启动，请重试")
+            row = rows[row_index]
+        self._prepare_upload_review(target, [copy.deepcopy(row)], source="单行上传", single=True)

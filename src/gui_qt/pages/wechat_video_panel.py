@@ -103,13 +103,16 @@ class WechatVideoPanel(QWidget):
 
         self.capture_status_label = self._label("尚未开始捕获", parent=card)
         layout.addWidget(self.capture_status_label)
+        self.diagnostic_label = self._label("", "caption", card)
+        self.diagnostic_label.hide()
+        layout.addWidget(self.diagnostic_label)
         notice = self._label(
-            "每次最长 120 秒：临时设置系统 HTTPS 代理并信任短期证书，"
+            "每次最长 120 秒：监听本机视频缓存，临时设置系统 HTTPS 代理并信任短期证书，"
             "不覆盖已有代理或 PAC。停止或到时恢复；异常退出、断电可能需手动清理代理及证书。",
             "caption", card,
         )
         layout.addWidget(notice)
-        self.consent_check = QCheckBox("同意本次临时网络设置", card)
+        self.consent_check = QCheckBox("同意本次网络设置与缓存监听", card)
         self.consent_check.setChecked(False)
         self.consent_check.toggled.connect(self._update_controls)
         layout.addWidget(self.consent_check)
@@ -222,6 +225,9 @@ class WechatVideoPanel(QWidget):
                        "网络设置未完全恢复。请检查系统代理及本次临时证书；"
                        "为避免覆盖原设置，当前会话不能重新捕获。")
         self.capture_status_label.setText(message or ("正在捕获" if capture_busy else "尚未开始捕获"))
+        diagnostic = self._display_text(status.get("diagnostic_message")) if not recovery else ""
+        self.diagnostic_label.setText(diagnostic)
+        self.diagnostic_label.setVisible(bool(diagnostic))
         try:
             remaining = max(0, math.ceil(float(status.get("remaining_seconds") or 0)))
         except (TypeError, ValueError, OverflowError):
