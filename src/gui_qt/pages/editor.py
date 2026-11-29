@@ -1,7 +1,7 @@
 """视频操作页：批量转换 + 预览 / 合并 / 切割 / 压缩 / 轨道提取 / 截图。
 
 布局：
-- 左侧：文件队列（合并顺序，可拖拽/上移下移）
+- 左侧：日期文件夹 → 文件队列（合并顺序，可拖拽/上移下移）
 - 右上：内嵌播放器 + 彩色片段时间轴 + 播放指针标记
 - 右下：固定页签头，各页独立纵向滚动；旋转在转换页独立导出
 - 切割页：片段选择列表、检测与导入导出；元数据默认显示紧凑文件信息，按需展开标签编辑
@@ -58,6 +58,7 @@ from gui_qt import table_sort, theme
 from gui_qt.common import FlowLayout, post_to_main, run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
+from gui_qt.row_widgets import ElidedLabel
 
 COMPRESS_PRESETS = {
     "light": ("轻度（画质优先）", 88, 12),
@@ -415,15 +416,33 @@ class EditorPage(BasePage):
         # ==================== 左：文件队列 ====================
         left = QVBoxLayout()
         left.setContentsMargins(0, 0, 0, 0)
-        left.setSpacing(4)
-        left.addWidget(_OptionGrid([
-            self._btn("添加文件", self._add_files, small=True),
-            self._btn("添加文件夹", self._add_folder, small=True)],
-            columns=2, cell_width=88))
-        row2 = QHBoxLayout()
-        row2.setSpacing(8)
-        row2.addWidget(self._btn("刷新", self._refresh_folders, small=True))
-        row2.addWidget(self._btn("按名排序", self._sort_by_name, small=True))
+        left.setSpacing(6)
+        folder_head = QHBoxLayout()
+        folder_head.setSpacing(8)
+        folder_title = QLabel("日期文件夹")
+        folder_title.setProperty("role", "sectionTitle")
+        folder_head.addWidget(folder_title)
+        folder_head.addStretch(1)
+        folder_head.addWidget(self._btn("刷新", self._refresh_folders, small=True))
+        left.addLayout(folder_head)
+        self.folder_list = QListWidget()
+        self.folder_list.setAlternatingRowColors(True)
+        self.folder_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.folder_list.setTextElideMode(Qt.ElideRight)
+        self.folder_list.setMinimumHeight(72)
+        self.folder_list.setToolTip(
+            "工作目录下的日期文件夹：进入页面自动点入最新一个并载入其中的视频，"
+            "选中其它文件夹即载入该文件夹的视频")
+        self.folder_list.currentRowChanged.connect(self._on_folder_changed)
+        left.addWidget(self.folder_list, 3)
+
+        file_head = QHBoxLayout()
+        file_head.setSpacing(8)
+        file_title = QLabel("文件列表")
+        file_title.setProperty("role", "sectionTitle")
+        file_head.addWidget(file_title)
+        file_head.addStretch(1)
+        file_head.addWidget(self._btn("按名排序", self._sort_by_name, small=True))
         queue_more = QPushButton("更多")
         queue_more.setStyleSheet("padding: 2px 8px;")
         queue_more.setProperty("menuButton", True)
@@ -433,30 +452,25 @@ class EditorPage(BasePage):
                             ("删除选中文件", self._delete_selected), ("清空队列", self._clear)):
             queue_menu.addAction(label).triggered.connect(slot)
         queue_more.setMenu(queue_menu)
-        row2.addWidget(queue_more)
-        left.addLayout(row2)
-        folder_row = QHBoxLayout()
-        folder_row.setSpacing(6)
-        folder_row.addWidget(QLabel("日期文件夹"))
-        self.folder_combo = QComboBox()
-        self.folder_combo.setToolTip(
-            "工作目录下的日期文件夹：进入页面自动点入最新一个并载入其中的视频，"
-            "选中其它文件夹即载入该文件夹的视频")
-        self.folder_combo.setMinimumContentsLength(12)
-        self.folder_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.folder_combo.currentIndexChanged.connect(self._on_folder_changed)
-        folder_row.addWidget(self.folder_combo, 1)
-        left.addLayout(folder_row)
+        file_head.addWidget(queue_more)
+        left.addLayout(file_head)
+        left.addWidget(_OptionGrid([
+            self._btn("添加文件", self._add_files, small=True),
+            self._btn("添加文件夹", self._add_folder, small=True)],
+            columns=2, cell_width=88))
         self.file_list = QListWidget()
+        self.file_list.setAlternatingRowColors(True)
+        self.file_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.file_list.setTextElideMode(Qt.ElideRight)
+        self.file_list.setMinimumHeight(96)
         self.file_list.setDragDropMode(QAbstractItemView.InternalMove)
         self.file_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.file_list.model().rowsMoved.connect(lambda *_a: self._sync_order_from_view())
         self.file_list.currentRowChanged.connect(self._on_current_changed)
-        left.addWidget(self.file_list, 1)
-        self.file_label = QLabel("未选择文件")
+        left.addWidget(self.file_list, 4)
+        self.file_label = ElidedLabel("未选择文件")
         self.file_label.setStyleSheet(
             "color: palette(placeholder-text); font-size: 11px;")
-        self.file_label.setWordWrap(True)
         left.addWidget(self.file_label)
         self.left_wrap = QWidget()
         self.left_wrap.setLayout(left)
@@ -778,18 +792,11 @@ class EditorPage(BasePage):
                       for name, _label in scan_date_folders(root)]
 
     def _sync_folders(self, reload_files: bool = True):
-        """扫描日期文件夹下拉，自动点入最新一个并载入其中视频（免手动扫描）。"""
+        """扫描日期文件夹列表，自动点入最新一个并载入其中视频（免手动扫描）。"""
         if self.running:
             return
         _root, choices = self._folder_choices()
-        self.folder_combo.blockSignals(True)
-        self.folder_combo.clear()
-        for name, path in choices:
-            self.folder_combo.addItem(name, path)
-            self.folder_combo.setItemData(
-                self.folder_combo.count() - 1, path, Qt.ToolTipRole)
-        self.folder_combo.blockSignals(False)
-        self.folder_combo.setEnabled(bool(choices))
+        self._populate_folder_list(choices)
         if not choices:
             # 没有日期文件夹：按工作目录递归兜底，且只在队列为空时做，不冲掉手动队列
             work = getattr(self.app, "work_dir", "") or ""
@@ -797,7 +804,7 @@ class EditorPage(BasePage):
                 self._scan_work_dir()
             return
         if self.files and not self._auto_folder:
-            # 手动添加/扫描得到的队列保持不动，下拉只跟随显示当前文件所在文件夹
+            # 手动添加/扫描得到的队列保持不动，列表只跟随显示当前文件所在文件夹
             self._select_folder(self._folder_of_path(self.current_path, choices))
             return
         keep = (self._auto_folder
@@ -828,14 +835,7 @@ class EditorPage(BasePage):
             if request != self._folder_request_serial or error:
                 return
             choices, fallback = result
-            self.folder_combo.blockSignals(True)
-            self.folder_combo.clear()
-            for name, path in choices:
-                self.folder_combo.addItem(name, path)
-                self.folder_combo.setItemData(
-                    self.folder_combo.count() - 1, path, Qt.ToolTipRole)
-            self.folder_combo.blockSignals(False)
-            self.folder_combo.setEnabled(bool(choices))
+            self._populate_folder_list(choices)
             if not choices:
                 if fallback and not self.files:
                     self._log(f"扫描工作目录: {root} → {len(fallback)} 个视频")
@@ -874,15 +874,27 @@ class EditorPage(BasePage):
                 continue
         return ""
 
+    def _populate_folder_list(self, choices):
+        self.folder_list.blockSignals(True)
+        self.folder_list.clear()
+        for name, path in choices:
+            item = QListWidgetItem(name)
+            item.setData(Qt.UserRole, path)
+            item.setToolTip(path)
+            self.folder_list.addItem(item)
+        self.folder_list.blockSignals(False)
+        self.folder_list.setEnabled(bool(choices))
+
     def _select_folder(self, folder: str):
-        """只把下拉切到指定文件夹，不触发载入。"""
+        """只把列表切到指定文件夹，不触发载入。"""
         if not folder:
             return
-        for idx in range(self.folder_combo.count()):
-            if self.folder_combo.itemData(idx) == folder:
-                self.folder_combo.blockSignals(True)
-                self.folder_combo.setCurrentIndex(idx)
-                self.folder_combo.blockSignals(False)
+        for idx in range(self.folder_list.count()):
+            if self.folder_list.item(idx).data(Qt.UserRole) == folder:
+                self.folder_list.blockSignals(True)
+                self.folder_list.setCurrentRow(idx)
+                self.folder_list.scrollToItem(self.folder_list.item(idx))
+                self.folder_list.blockSignals(False)
                 return
 
     def _load_folder(self, folder: str):
@@ -899,9 +911,11 @@ class EditorPage(BasePage):
             return [str(p) for p in find_videos_in(folder)]
 
         def done(found, error):
+            selected = self.folder_list.currentItem()
             if (request != self._folder_request_serial
                     or error
-                    or self.folder_combo.currentData() != folder):
+                    or selected is None
+                    or selected.data(Qt.UserRole) != folder):
                 return
             self._apply_folder_files(folder, found)
 
@@ -923,8 +937,9 @@ class EditorPage(BasePage):
         self._log(f"载入日期文件夹 {Path(folder).name} → {len(found)} 个视频")
 
     def _on_folder_changed(self, index: int):
-        """下拉选中某个日期文件夹：载入该文件夹的视频。"""
-        folder = self.folder_combo.itemData(index)
+        """列表选中某个日期文件夹：载入该文件夹的视频。"""
+        item = self.folder_list.item(index)
+        folder = item.data(Qt.UserRole) if item is not None else None
         if not folder or not os.path.isdir(folder):
             return
         if folder == self._auto_folder and self.files:
