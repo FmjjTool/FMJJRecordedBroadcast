@@ -41,6 +41,11 @@ if "--webui" in sys.argv:
 
     sys.exit(_webui_main(sys.argv))
 
+# 任务分流前启用静默子进程；普通桌面 / WebUI / worker 参数不启用此策略。
+from toolbox.task_scheduler import prepare_headless as _prepare_scheduled
+
+_prepare_scheduled(sys.argv)
+
 # 定时任务入口：打包后的 exe 带 --tcdoc-collect 参数时只跑一次腾讯文档采集，
 # 不创建窗口、也不加载 Qt（Windows 计划任务每天调起）。必须在 PySide6 导入前拦截。
 if "--tcdoc-collect" in sys.argv:

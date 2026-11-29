@@ -20,6 +20,9 @@ from toolbox.webwiki import analytics  # noqa: E402  (依赖上面的 sys.path �
 
 
 def main() -> int:
+    from toolbox.task_scheduler import prepare_headless
+    prepare_headless()
+
     def log(text):
         analytics.append_job_log(str(text))
 

@@ -13,13 +13,13 @@
 from __future__ import annotations
 
 import os
-import subprocess
-import sys
 from datetime import datetime
 from pathlib import Path
 
-TASK_NAME = "FengMingInfoCollect"
-FLAG = "--info-collect"
+from toolbox import task_scheduler as _scheduler
+
+TASK_NAME = _scheduler.TASK_NAMES["info"]
+FLAG = _scheduler.CLI_FLAGS["info"]
 COUNT_PER_ACCOUNT = 20
 
 
@@ -96,72 +96,29 @@ def main() -> int:
         return 1
 
 
-# ==================== 计划任务 ====================
+# ==================== 计划任务（统一适配） ====================
 
-def _run(args: list[str]) -> subprocess.CompletedProcess:
-    kwargs = {}
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-    try:
-        return subprocess.run(args, capture_output=True, text=True,
-                              encoding="gbk", errors="ignore", **kwargs)
-    except (OSError, ValueError) as exc:
-        return subprocess.CompletedProcess(args, 1, "", f"无法调用系统计划任务：{exc}")
+_run = _scheduler._run
 
 
 def _runner_command() -> str:
-    if getattr(sys, "frozen", False):
-        return f'"{sys.executable}" {FLAG}'
-    pythonw = Path(sys.executable).with_name("pythonw.exe")
-    exe = pythonw if pythonw.exists() else Path(sys.executable)
-    main_py = Path(__file__).resolve().parents[2] / "main.py"
-    return f'"{exe}" "{main_py}" {FLAG}'
+    return _scheduler._runner_command("info")
 
 
 def install_daily(time_str: str) -> tuple[bool, str]:
-    result = _run(["schtasks", "/Create", "/TN", TASK_NAME, "/TR", _runner_command(),
-                   "/SC", "DAILY", "/ST", time_str, "/F"])
-    if result.returncode != 0:
-        return False, (result.stdout or result.stderr or "未知错误").strip()
-    return True, f"每天 {time_str} 自动增量采集作品"
+    return _scheduler._install_daily("info", time_str)
 
 
 def install_interval(minutes: int) -> tuple[bool, str]:
-    try:
-        minutes = int(minutes)
-    except (TypeError, ValueError):
-        return False, "间隔分钟数无效"
-    if not 1 <= minutes <= 1439:
-        return False, "间隔需在 1 ~ 1439 分钟之间（24 小时请用每天模式）"
-    result = _run(["schtasks", "/Create", "/TN", TASK_NAME, "/TR", _runner_command(),
-                   "/SC", "MINUTE", "/MO", str(minutes), "/ST", "00:00", "/F"])
-    if result.returncode != 0:
-        return False, (result.stdout or result.stderr or "未知错误").strip()
-    desc = f"每 {minutes // 60} 小时" if minutes % 60 == 0 else f"每 {minutes} 分钟"
-    return True, f"{desc}自动增量采集作品"
+    return _scheduler._install_interval("info", minutes)
 
 
 def uninstall() -> tuple[bool, str]:
-    result = _run(["schtasks", "/Delete", "/TN", TASK_NAME, "/F"])
-    if result.returncode != 0:
-        return False, (result.stdout or result.stderr or "未知错误").strip()
-    return True, "定时任务已删除，关闭软件后不再采集"
+    return _scheduler._uninstall_task("info")
 
 
 def info() -> dict:
-    try:
-        result = _run(["schtasks", "/Query", "/TN", TASK_NAME, "/V", "/FO", "LIST"])
-    except Exception:  # noqa: BLE001 - 查不到按未安装处理
-        return {}
-    if result.returncode != 0:
-        return {}
-    data: dict = {}
-    for line in result.stdout.splitlines():
-        if ":" not in line:
-            continue
-        key, _, value = line.partition(":")
-        data[key.strip()] = value.strip()
-    return data
+    return _scheduler._task_info("info")
 
 
 def status() -> tuple[bool, str]:

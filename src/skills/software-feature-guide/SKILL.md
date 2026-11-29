@@ -63,7 +63,7 @@ description: "软件页面功能与使用说明。用于功能介绍、页面说
 | [性能诊断](references/performance.md) | `src/gui_qt/pages/performance.py` | 可选启动自动监控、性能采样、页面 / 任务耗时、Python 分配快照与报告导出 |
 | [工作台](references/dashboard.md) | `src/gui_qt/pages/home.py` | 本地只读总览、趋势与指标下钻 |
 | [账号与登录](references/accounts.md) | `src/gui_qt/cookie_manager.py` | 统一账号配置、登录状态；约定名为「Cookie 管理」 |
-| [定时任务](references/scheduled-tasks.md) | `src/gui_qt/pages/tasks.py` | 统一计划任务设置、安装与删除 |
+| [定时任务](references/scheduled-tasks.md) | `src/gui_qt/pages/tasks.py` | 统一计划任务设置、安装与删除；[静默执行与统一命令](references/scheduled-task-execution.md) |
 | [全局设置与后台运行](references/global-settings.md) | `src/gui_qt/pages/settings.py` | 目录、备份恢复、主题、依赖组件、更新与后台模式 |
 | [WebUI 独立服务](references/webui.md) | `src/toolbox/webui/` | 服务访问与按页面能力索引 |
 
