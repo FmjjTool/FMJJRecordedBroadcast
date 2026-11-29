@@ -11265,95 +11265,79 @@
 
   function renderShoppingHub(root) {
     root.replaceChildren();
-    var TABS = [['taobao', '淘宝商品'], ['douyin_shop', '抖音商城'],
+    var PLATFORMS = [['taobao', '淘宝商品'], ['douyin_shop', '抖音商城'],
       ['bili_shop', 'B站小店'], ['xianyu', '闲鱼商品']];
-    var tabs = h('div', { class: 'tabs' });
+    var archiveSelect = h('select', { class: 'select', id: 'shopping-archive-platform',
+      'aria-label': '已归档商品平台', onchange: function () { state.shopping.tab = archiveSelect.value; load(); } });
+    PLATFORMS.forEach(function (item) { archiveSelect.appendChild(h('option', { value: item[0] }, item[1])); });
+    archiveSelect.value = state.shopping.tab;
     var host = h('div');
-    TABS.forEach(function (item) {
-      tabs.appendChild(h('button', {
-        class: 'tab' + (state.shopping.tab === item[0] ? ' active' : ''),
-        type: 'button',
-        onclick: function () {
-          state.shopping.tab = item[0];
-          tabs.querySelectorAll('.tab').forEach(function (button, index) {
-            button.classList.toggle('active', TABS[index][0] === item[0]);
-          });
-          load();
-        }
-      }, item[1]));
-    });
     root.appendChild(buildShoppingParse(load));
-    root.appendChild(tabs);
+    root.appendChild(h('div', { class: 'toolbar', style: 'margin-top:12px' },
+      h('label', { for: 'shopping-archive-platform' }, '已归档商品'), archiveSelect));
     root.appendChild(host);
 
     function buildShoppingParse(reload) {
       var platformPicker = null;
       var platformHost = h('div');
-      var platformHint = h('div', { class: 'muted small', style: 'margin-top:6px' },
-        '正在读取平台范围…');
+      var platformHint = h('div', { class: 'muted small', style: 'margin-top:6px' }, '正在读取平台范围…');
       var input = h('textarea', {
-        class: 'textarea', rows: '3',
-        id: 'shopping-input',
+        class: 'textarea', rows: '3', id: 'shopping-input',
         placeholder: '店铺 / 商品链接或分享文案；搜索闲鱼时输入关键词，如「封茗囧菌 周边」'
       });
       var btn = h('button', { class: 'btn primary', type: 'button', id: 'shopping-search-parse' }, '搜索并解析');
       var jobHost = h('div');
-      var resultHost = h('div', { style: 'margin-top:8px' });
       var running = false;
       var exporting = false;
-      var resultView = null;
-      var saveBtn = null;
-      var selectionCount = null;
-      var xianyuRows = [];
-      var xianyuSelectedId = '';
-      var selected = new Set();
-      var rowBoxes = [];
-      var selectionButtons = [];
-      var pageButtons = [];
+      var currentOutcome = {};
       var searchState = null;
-      var resultSort = { order: '', asc: true };
+      var selected = new Set();
+      var resultView = window.createShoppingResultsView({
+        h: h, outcome: currentOutcome, selected: selected, cycleSort: cycleSort, sortRows: sortRows,
+        post: post, watchJob: watchJob, toast: toast, jobHost: jobHost, withToken: withToken,
+        onExported: function () { if (resultHost.isConnected) reload(); },
+        isBusy: function () { return running; },
+        isAllowed: function (platform) { return !!platformPicker && platformPicker.selected().indexOf(platform) !== -1; },
+        setBusy: function (busy) { running = busy; exporting = busy; sync(); },
+        allRows: allXianyuRows,
+        pagination: function () {
+          var current = searchState && searchState.pages[searchState.page];
+          return { page: searchState ? searchState.page : 1, pages: null, has_more: !!(current && current.has_more) };
+        },
+        onPage: goXianyuPage,
+        onSave: saveXianyu
+      });
+      var resultHost = h('div', { style: 'margin-top:12px' }, resultView.element);
       function allXianyuRows() {
-        if (!searchState) return xianyuRows;
+        if (!searchState) return currentOutcome.items || [];
         var rows = new Map();
         Object.keys(searchState.pages).forEach(function (number) {
-          searchState.pages[number].items.forEach(function (item) { rows.set(String(item.item_id), item); });
+          (searchState.pages[number].items || []).forEach(function (item) { rows.set(String(item.item_id), item); });
         });
         return Array.from(rows.values());
       }
       function eachXianyuRow(visit) {
-        if (!searchState) { xianyuRows.forEach(visit); return; }
-        Object.keys(searchState.pages).forEach(function (number) {
-          searchState.pages[number].items.forEach(visit);
-        });
+        if (!searchState) { (currentOutcome.items || []).forEach(visit); return; }
+        Object.keys(searchState.pages).forEach(function (number) { (searchState.pages[number].items || []).forEach(visit); });
       }
       function sync() {
         var platforms = platformPicker ? platformPicker.selected() : [];
-        var hasSelection = platforms.length;
-        var hasXianyu = platforms.indexOf('xianyu') !== -1;
-        btn.disabled = running || !hasSelection;
+        btn.disabled = running || !platforms.length;
         btn.textContent = running && !exporting ? '搜索并解析中…' : '搜索并解析';
         input.disabled = running;
         if (resultView) resultView.sync();
-        if (saveBtn) saveBtn.disabled = running || !hasXianyu || !selected.size;
-        if (selectionCount) selectionCount.textContent = '已勾选 ' + selected.size + ' 件 · 本页 ' + xianyuRows.length + ' 件';
-        rowBoxes.forEach(function (entry) { entry.disabled = running || !hasXianyu; });
-        selectionButtons.forEach(function (button) { button.disabled = running || !hasXianyu; });
-        pageButtons.forEach(function (entry) { entry.button.disabled = running || !hasXianyu || !entry.available; });
         if (platformPicker) {
           platformPicker.setBusy(running);
-          platformHint.textContent = hasSelection
-            ? '链接自动识别；闲鱼关键词与商品链接均点「搜索并解析」'
+          platformHint.textContent = platforms.length
+            ? '链接自动识别；所有平台在下方同一列表和详情区显示'
             : '请至少勾选一个平台';
         }
       }
       api('/api/tools/shopping/options').then(function (data) {
-        platformPicker = buildParserPlatformRange(
-          'shopping', data.platform_options, function () {
-            if (resultView) resultView.invalidate();
-            sync();
-          });
-        platformHost.replaceChildren(platformPicker.element);
-        sync();
+        platformPicker = buildParserPlatformRange('shopping', data.platform_options, function () {
+          resultView.invalidate(); sync();
+        });
+        platformHost.replaceChildren(platformPicker.element); sync();
       }).catch(function (error) {
         platformHint.textContent = '读取平台范围失败：' + error.message + '，请刷新后重试';
       });
@@ -11361,372 +11345,107 @@
 
       function runShoppingJob(path, payload, action, done) {
         function isXianyuJob(job) {
-          return job.kind === 'shopping_xianyu_save' ||
-            !!(job.result && job.result.platform === 'xianyu');
+          return job.kind === 'shopping_xianyu_save' || !!(job.result && job.result.platform === 'xianyu');
+        }
+        function restoreXianyuResult() {
+          // A failed replacement request must not strand the last successful
+          // search or its cross-page selection. Other export snapshots remain
+          // invalidated when input changes; they are never revived here.
+          if (currentOutcome.platform === 'xianyu') resultView.setOutcome(currentOutcome, true);
         }
         running = true;
-        jobHost.replaceChildren(h('div', { class: 'muted small', role: 'status' }, action + '任务提交中…'));
-        sync();
+        jobHost.replaceChildren(h('div', { class: 'muted small', role: 'status' }, action + '任务提交中…')); sync();
         post(path, payload).then(function (result) {
           watchJob(jobHost, result.job, function (job) {
-            running = false;
-            var outcome = job.result || {};
-            done(outcome);
-            sync();
+            running = false; done(job.result || {}); sync();
           }, {
-            cancelable: true,
-            indeterminate: true,
-            preserveCancelledProgress: isXianyuJob,
-            preserveErrorProgress: isXianyuJob,
+            cancelable: true, indeterminate: true,
+            preserveCancelledProgress: isXianyuJob, preserveErrorProgress: isXianyuJob,
             clearPollErrorOnSuccess: true,
             onPollError: function (_error, retry) { setTimeout(retry, 1000); },
             onSettled: function (job) {
-              running = false;
-              sync();
-              if (job.status === 'error') {
-                toast(action + '失败：' + (job.error || '请重试'), 'error');
+              if (job.status === 'error' || job.status === 'cancelled') {
+                if (job.kind === 'shopping_xianyu_save' && mergeXianyuSaved(job.result || {})) reload();
+                restoreXianyuResult();
               }
-              if ((job.status === 'cancelled' || job.status === 'error') &&
-                  isXianyuJob(job) && job.result && job.result.summary) {
+              running = false; sync();
+              if (job.status === 'error') toast(action + '失败：' + (job.error || '请重试'), 'error');
+              if ((job.status === 'cancelled' || job.status === 'error') && isXianyuJob(job) && job.result && job.result.summary) {
                 jobHost.appendChild(h('div', { class: 'muted small', role: 'status' }, job.result.summary));
               }
             }
           });
         }).catch(function (error) {
-          running = false;
-          sync();
+          restoreXianyuResult(); running = false; sync();
+          jobHost.replaceChildren(h('div', { class: 'muted small', role: 'status' }, action + '任务提交失败：' + error.message));
           toast(action + '失败：' + error.message, 'error');
         });
       }
-
       function showResult(outcome) {
-        var items = outcome.items || [];
-        resultView = null;
-        selected.clear();
-        rowBoxes = [];
-        selectionButtons = [];
-        saveBtn = null;
-        selectionCount = null;
-        pageButtons = [];
-        toast(outcome.summary || '已完成',
-          outcome.failures && outcome.failures.length ? 'warning' : 'success');
-        if (outcome.platform === 'xianyu') {
-          searchState = outcome.kind === 'search'
-            ? { keyword: outcome.keyword, page: outcome.page, pages: {} } : null;
-          xianyuRows = priceRows(items);
-          if (searchState) searchState.pages[outcome.page] = Object.assign({}, outcome, { items: xianyuRows });
-          drawXianyuResults();
-        } else {
-          searchState = null;
-          xianyuRows = [];
-          resultView = window.createShoppingResultsView({
-            h: h, outcome: outcome, cycleSort: cycleSort, sortRows: sortRows,
-            post: post, watchJob: watchJob, toast: toast, jobHost: jobHost,
-            onExported: function () { if (resultHost.isConnected) reload(); },
-            isBusy: function () { return running; },
-            setBusy: function (busy) { running = busy; exporting = busy; sync(); }
-          });
-          resultHost.replaceChildren(resultView.element);
-        }
+        currentOutcome = outcome;
+        searchState = outcome.platform === 'xianyu' && outcome.kind === 'search'
+          ? { keyword: outcome.keyword, page: outcome.page || 1, pages: {} } : null;
+        if (searchState) searchState.pages[searchState.page] = outcome;
+        resultView.setOutcome(outcome);
+        toast(outcome.summary || '已完成', outcome.failures && outcome.failures.length ? 'warning' : 'success');
         reload();
       }
-
-      function priceRows(items) {
-        return items.map(function (item) {
-          var match = String(item.price || '').replace(/,/g, '').match(/\d+(?:\.\d+)?/);
-          var price = match ? Number(match[0]) : null;
-          return Object.assign({}, item, { _price: price !== null && Number.isFinite(price) ? price : null });
-        });
-      }
-
       function goXianyuPage(number) {
         if (running || !searchState || !platformPicker || platformPicker.selected().indexOf('xianyu') === -1) return;
         function display(outcome) {
-          searchState.pages[number] = outcome;
-          searchState.page = number;
-          xianyuRows = outcome.items;
-          drawXianyuResults();
+          searchState.pages[number] = outcome; searchState.page = number;
+          currentOutcome = outcome; resultView.setOutcome(outcome, true); sync();
         }
         if (searchState.pages[number]) { display(searchState.pages[number]); return; }
         runShoppingJob('/api/tools/shopping/xianyu/search', {
           platforms: platformPicker.selected(), text: searchState.keyword, limit: 30, page: number
-        }, '抓取闲鱼第 ' + number + ' 页', function (outcome) {
-          display(Object.assign({}, outcome, { items: priceRows(outcome.items || []) }));
+        }, '抓取闲鱼第 ' + number + ' 页', display);
+      }
+      function saveXianyu(items) {
+        if (running || !platformPicker || platformPicker.selected().indexOf('xianyu') === -1) return;
+        runShoppingJob('/api/tools/shopping/xianyu/save', {
+          platforms: platformPicker.selected(),
+          items: items.map(function (item) { return { item_id: item.item_id || '', url: item.url || '' }; })
+        }, '入库下载', function (outcome) {
+          mergeXianyuSaved(outcome);
+          resultView.setOutcome(currentOutcome, true);
+          var failure = (outcome.failures || [])[0];
+          toast((outcome.summary || '已保存到闲鱼商品目录') + (failure ? '；' + failure.error : ''),
+            outcome.failed || outcome.cancelled ? 'warning' : 'success');
+          reload();
         });
       }
-
-      function xianyuPager() {
-        pageButtons = [];
-        if (!searchState) return h('span');
-        var current = searchState.pages[searchState.page];
-        function button(label, number, available) {
-          var control = h('button', { class: 'btn mini', type: 'button',
-            onclick: function () { goXianyuPage(number); } }, label);
-          pageButtons.push({ button: control, available: available });
-          return control;
-        }
-        return h('div', { class: 'toolbar', style: 'margin-top:8px', 'aria-label': '闲鱼搜索分页' },
-          h('span', { class: 'muted small' }, '跨页保留勾选，每次最多入库 30 件'),
-          h('span', { style: 'flex:1' }),
-          button('首页', 1, searchState.page > 1),
-          button('上一页', searchState.page - 1, searchState.page > 1),
-          h('span', { 'aria-live': 'polite' }, '第 ' + searchState.page + ' 页'),
-          button('下一页', searchState.page + 1, !!current.has_more));
-      }
-
-      function drawXianyuResults() {
-        rowBoxes = [];
-        selectionButtons = [];
-        if (!xianyuRows.some(function (item) {
-          return String(item.item_id || item.url) === xianyuSelectedId;
-        })) xianyuSelectedId = xianyuRows.length ? String(xianyuRows[0].item_id || xianyuRows[0].url) : '';
-        var detailHost = h('div', { class: 'card', style: 'flex:2 1 280px;min-width:0;margin:0',
-          'aria-label': '闲鱼商品详情' });
-        var displayRows = [];
-        var renderedDetail = '';
-        function drawDetail() {
-          var item = xianyuRows.find(function (row) {
-            return String(row.item_id || row.url) === xianyuSelectedId;
-          });
-          displayRows.forEach(function (entry) {
-            var active = entry.key === xianyuSelectedId;
-            entry.row.setAttribute('aria-selected', String(active));
-            entry.row.style.background = active ? 'var(--panel-2)' : '';
-          });
-          if (!item) {
-            renderedDetail = '';
-            detailHost.replaceChildren(h('div', { class: 'row-title' }, '商品详情'),
-              empty('还没有可显示的商品，请搜索后选中左侧商品。'));
-            return;
-          }
-          var firstImage = Array.isArray(item.images) ? item.images[0] : '';
-          var detailKey = JSON.stringify([item.item_id, item.title, item.price, item.seller,
-            item.location, item.status, item.saved, item.sales, item.description, item.url, item.image_count, item.image_scope, firstImage]);
-          if (detailKey === renderedDetail) return;
-          renderedDetail = detailKey;
-          var lines = [
-            '标题：' + (item.title || '—'), '价格：' + (item.price || '—'),
-            '卖家：' + (item.seller || '—'), '地区：' + (item.location || '—'),
-            '商品 ID：' + (item.item_id || '—'),
-            '商品状态：' + (item.status || '—'),
-            '资料状态：' + (item.saved ? '已入库' : '待入库')
-          ];
-          if (item.sales) lines.push('销量：' + item.sales);
-          var imageLabel = item.image_scope === 'search' ? '搜索封面'
-            : (item.image_scope === 'detail' ? '详情图片' : '当前预览');
-          lines.push(imageLabel + '：' + (item.image_count || (Array.isArray(item.images) ? item.images.length : 0)) + ' 张');
-          if (item.image_scope === 'search') lines.push('完整图片数量将在入库时获取');
-          lines.push('', '商品描述', item.description || '当前结果尚无详细描述，入库下载后显示详情。');
-          var imageHost = h('div', { style: 'min-height:150px;display:flex;align-items:center;justify-content:center;margin-top:12px' });
-          if (firstImage) {
-            var previewUrl = withToken('/api/tools/shopping/xianyu/preview?item_id='
-              + encodeURIComponent(item.item_id || '') + '&image_url=' + encodeURIComponent(firstImage));
-            var picture = h('img', { alt: item.title || '商品主图', src: previewUrl,
-              referrerpolicy: 'no-referrer', loading: 'lazy',
-              style: 'display:block;max-width:100%;max-height:280px;object-fit:contain' });
-            picture.addEventListener('error', function () {
-              imageHost.replaceChildren(h('span', { class: 'muted small' }, '图片预览失败，可打开商品查看原图。'));
-            });
-            imageHost.appendChild(picture);
-          } else imageHost.appendChild(h('span', { class: 'muted small' }, '当前结果未提供图片'));
-          detailHost.replaceChildren(h('div', { class: 'row-title' }, '商品详情'),
-            h('div', { style: 'white-space:pre-wrap;overflow-wrap:anywhere;margin-top:10px;max-height:340px;overflow:auto' }, lines.join('\n')),
-            imageHost,
-            h('div', { class: 'toolbar', style: 'justify-content:flex-end;margin-top:10px;margin-bottom:0' },
-              item.url ? h('a', { class: 'btn', href: item.url, target: '_blank', rel: 'noopener noreferrer' }, '打开商品') : null));
-        }
-        var columns = [
-          { label: '选择', width: 48 }, { key: 'title', label: '商品', width: 300 },
-          { key: '_price', label: '价格', width: 85 },
-          { key: 'seller', label: '卖家', width: 110 },
-          { key: 'location', label: '地区', width: 100 },
-          { label: '资料', width: 72 }, { label: '链接', width: 70 }
-        ];
-        var defaults = columns.map(function (column) { return column.width; });
-        var widths = defaults.slice();
-        var table = h('table', { class: 'db-table fg-table' });
-        var tableHost = h('div');
-        var headers = [];
-        function setWidths(values) {
-          var total = values.reduce(function (sum, value) { return sum + value; }, 0);
-          headers.forEach(function (header, index) { header.style.width = (values[index] / total * 100) + '%'; });
-        }
-        function fitWidths() {
-          var canvas = document.createElement('canvas');
-          var context = canvas.getContext('2d');
-          context.font = getComputedStyle(table).font;
-          widths = columns.map(function (column) {
-            if (!column.key) return column.width;
-            var longest = context.measureText(column.label).width;
-            xianyuRows.forEach(function (item) {
-              var value = column.key === '_price' ? item.price : item[column.key];
-              longest = Math.max(longest, context.measureText(String(value || '')).width);
-            });
-            return Math.max(60, Math.min(360, longest + 24));
-          });
-          setWidths(widths);
-        }
-        function resetWidths() { widths = defaults.slice(); setWidths(widths); }
-        function drawTable() {
-          rowBoxes = [];
-          headers = [];
-          displayRows = [];
-          var head = h('tr');
-          columns.forEach(function (column) {
-            var active = column.key && resultSort.order === column.key;
-            var header = h('th', {
-              class: column.key ? 'sortable' : '',
-              'aria-sort': active ? (resultSort.asc ? 'ascending' : 'descending') : 'none'
-            }, column.label + (active ? (resultSort.asc ? ' ↑' : ' ↓') : ''));
-            if (column.key) {
-              header.tabIndex = 0;
-              function changeSort() { cycleSort(resultSort, column.key); drawTable(); sync(); }
-              header.addEventListener('click', changeSort);
-              header.addEventListener('keydown', function (event) {
-                if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); changeSort(); }
-              });
+      function mergeXianyuSaved(outcome) {
+        var changed = false;
+        (outcome.items || []).forEach(function (saved) {
+          if (!saved.item_id) return;
+          eachXianyuRow(function (item) {
+            if (String(item.item_id) === String(saved.item_id)) {
+              Object.assign(item, saved); changed = true;
+              if (saved.saved === true) selected.delete(String(item.item_id || item.url));
             }
-            headers.push(header);
-            head.appendChild(header);
-          });
-          var body = h('tbody');
-          sortRows(xianyuRows, columns, resultSort).forEach(function (item) {
-            var key = String(item.item_id || item.url);
-            var box = h('input', { type: 'checkbox', 'aria-label': '勾选 ' + (item.title || '商品') });
-            box.checked = selected.has(key);
-            box.addEventListener('change', function () {
-              if (box.checked && selected.size >= 30 && !selected.has(key)) {
-                box.checked = false;
-                toast('每次最多勾选 30 件，可先入库后继续勾选', 'warning');
-              } else if (box.checked) selected.add(key); else selected.delete(key);
-              sync();
-            });
-            rowBoxes.push(box);
-            var resultRow = h('tr', { tabindex: '0', 'aria-selected': 'false' }, h('td', null, box),
-              h('td', { title: item.title || '' }, item.title || '-'),
-              h('td', null, item.price || '-'),
-              h('td', { title: item.seller || '' }, item.seller || '-'),
-              h('td', null, item.location || '-'),
-              h('td', null, item.saved ? '已入库' : '待入库'),
-              h('td', null, item.url ? h('a', { href: item.url, target: '_blank',
-                rel: 'noopener noreferrer' }, '打开') : '-'));
-            function selectItem() { xianyuSelectedId = key; drawDetail(); }
-            resultRow.addEventListener('click', function (event) {
-              if (!event.target.closest('input, a, button')) selectItem();
-            });
-            resultRow.addEventListener('keydown', function (event) {
-              if (event.target !== resultRow) return;
-              if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); selectItem(); }
-            });
-            displayRows.push({ key: key, row: resultRow });
-            body.appendChild(resultRow);
-          });
-          table.replaceChildren(h('thead', null, head), body);
-          setWidths(widths);
-          drawDetail();
-        }
-        var allBtn = h('button', { class: 'btn mini', type: 'button', onclick: function () {
-          xianyuRows.forEach(function (item) {
-            if (selected.size < 30) selected.add(String(item.item_id || item.url));
-          });
-          if (xianyuRows.some(function (item) { return !selected.has(String(item.item_id || item.url)); })) {
-            toast('每次最多勾选 30 件，可先入库后继续勾选', 'warning');
-          }
-          drawTable(); sync();
-        } }, '本页全选');
-        var clearBtn = h('button', { class: 'btn mini', type: 'button', onclick: function () {
-          selected.clear(); drawTable(); sync();
-        } }, '清除勾选');
-        selectionButtons = [allBtn, clearBtn];
-        selectionCount = h('span', { class: 'muted small' });
-        saveBtn = h('button', { class: 'btn primary', type: 'button' }, '入库并下载');
-        saveBtn.addEventListener('click', function () {
-          if (running || saveBtn.disabled) return;
-          var items = allXianyuRows().filter(function (item) { return selected.has(String(item.item_id || item.url)); });
-          if (!window.confirm('入库并下载 ' + items.length + ' 件闲鱼商品？\n\n将保存商品资料与图片到「闲鱼商品」目录；相同商品按编号去重。')) return;
-          runShoppingJob('/api/tools/shopping/xianyu/save', {
-            platforms: platformPicker.selected(),
-            items: items.map(function (item) { return { item_id: item.item_id || '', url: item.url || '' }; })
-          }, '入库下载', function (outcome) {
-            (outcome.items || []).forEach(function (saved) {
-              eachXianyuRow(function (item) {
-                if (String(item.item_id) === String(saved.item_id)) {
-                  Object.assign(item, priceRows([saved])[0]);
-                  if (saved.saved !== false) {
-                    item.saved = true;
-                    selected.delete(String(item.item_id || item.url));
-                  }
-                }
-              });
-            });
-            drawTable();
-            var failure = (outcome.failures || [])[0];
-            toast((outcome.summary || '已保存到闲鱼商品目录') + (failure ? '；' + failure.error : ''),
-              outcome.failed || outcome.cancelled ? 'warning' : 'success');
-            state.shopping.tab = 'xianyu';
-            tabs.querySelectorAll('.tab').forEach(function (button, index) { button.classList.toggle('active', TABS[index][0] === 'xianyu'); });
-            reload();
           });
         });
-        table.addEventListener('contextmenu', function (event) {
-          if (!event.target.closest('th')) return;
-          event.preventDefault();
-          var old = tableHost.querySelector('.fg-column-menu');
-          if (old) old.remove();
-          var menu = h('div', { class: 'fg-column-menu', role: 'menu' });
-          [['列宽自适应', fitWidths], ['重置列宽', resetWidths]].forEach(function (action) {
-            menu.appendChild(h('button', { class: 'btn', type: 'button', role: 'menuitem',
-              onclick: function () { action[1](); menu.remove(); } }, action[0]));
-          });
-          menu.style.left = Math.max(8, Math.min(event.clientX, innerWidth - 180)) + 'px';
-          menu.style.top = Math.max(8, Math.min(event.clientY, innerHeight - 90)) + 'px';
-          tableHost.appendChild(menu); menu.firstChild.focus();
-          menu.addEventListener('keydown', function (keyEvent) { if (keyEvent.key === 'Escape') menu.remove(); });
-          menu.addEventListener('focusout', function (focusEvent) { if (!menu.contains(focusEvent.relatedTarget)) menu.remove(); });
-        });
-        drawTable();
-        tableHost.appendChild(xianyuRows.length
-          ? h('div', { class: 'table-wrap' }, table)
-          : empty('本页没有匹配商品，可返回上一页或更换关键词重新搜索。'));
-        var listHost = h('div', { style: 'flex:3 1 480px;min-width:0' },
-          h('div', { class: 'row-title' }, '闲鱼商品 · ' + xianyuRows.length + ' 件'), tableHost,
-          h('div', { class: 'toolbar', style: 'margin-top:8px' }, allBtn, clearBtn, selectionCount,
-            h('span', { style: 'flex:1' }),
-            h('button', { class: 'btn mini', type: 'button', onclick: fitWidths }, '自适应'),
-            h('button', { class: 'btn mini', type: 'button', onclick: resetWidths }, '重置'), saveBtn),
-          xianyuPager());
-        resultHost.replaceChildren(h('div', { style: 'display:flex;flex-wrap:wrap;align-items:stretch;gap:12px' },
-          listHost, detailHost));
-        sync();
+        return changed;
       }
-
       btn.addEventListener('click', function () {
         if (running || !platformPicker || !platformPicker.selected().length) return;
         if (!input.value.trim()) { toast('请粘贴链接或分享文案', 'warning'); return; }
-        if (resultView) resultView.invalidate('正在重新解析，完成后可导出新结果。');
+        resultView.invalidate('正在重新解析，完成后可操作新结果。');
         var text = input.value.trim();
         var isXianyuLink = /(?:https?:\/\/)?(?:www\.|h5\.m\.)?goofish\.com(?:[/:?\s]|$)|https?:\/\/2\.taobao\.com\/item|https?:\/\/h5\.m\.taobao\.com\/app\/idleFish-F2e\//i.test(text);
         if (platformPicker.selected().indexOf('xianyu') !== -1 && !isXianyuLink &&
-            !/(?:taobao\.com|tmall\.com|tb\.cn|douyin\.com|jinritemai\.com|b23\.tv|bilibili\.com)/i.test(text) &&
-            !/^\d{3,}$/.test(text)) {
+            !/(?:taobao\.com|tmall\.com|tb\.cn|douyin\.com|jinritemai\.com|b23\.tv|bilibili\.com)/i.test(text) && !/^\d{3,}$/.test(text)) {
           runShoppingJob('/api/tools/shopping/xianyu/search', {
             platforms: platformPicker.selected(), text: text, limit: 30, page: 1
-          }, '搜索并解析闲鱼', showResult);
-          return;
+          }, '搜索并解析闲鱼', showResult); return;
         }
-        runShoppingJob('/api/tools/shopping/parse', {
-          platforms: platformPicker.selected(), text: text
-        }, '搜索并解析', showResult);
+        runShoppingJob('/api/tools/shopping/parse', { platforms: platformPicker.selected(), text: text }, '搜索并解析', showResult);
       });
-      input.addEventListener('input', function () {
-        if (resultView) resultView.invalidate();
-      });
+      input.addEventListener('input', function () { resultView.invalidate(); });
       return h('div', { class: 'card', style: 'margin-bottom:12px' },
-        h('label', { class: 'row-title', for: 'shopping-input' }, '链接 / 闲鱼关键词'),
-        input, platformHost, platformHint,
-        h('div', { class: 'toolbar', style: 'margin-top:8px' },
-          h('span', { style: 'flex:1' }), btn),
-        resultHost, jobHost);
+        h('label', { class: 'row-title', for: 'shopping-input' }, '链接 / 闲鱼关键词'), input, platformHost, platformHint,
+        h('div', { class: 'toolbar', style: 'margin-top:8px' }, h('span', { style: 'flex:1' }), btn), resultHost, jobHost);
     }
 
     function preview(kind, rel) {

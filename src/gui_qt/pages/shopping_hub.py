@@ -6,8 +6,8 @@
     抖音商城  v.douyin.com / haohuo.jinritemai.com / douyin.com / 【抖音商城】分享文案
     B站小店   b23.tv / mall.bilibili.com / space.bilibili.com / 纯数字 UID
     闲鱼      goofish.com 商品链接或关键词；由「搜索并解析」自动判断
-- 识别后自动切到对应结果面板，并调用该子页原有解析流程；
-  既有三个子页的落盘目录与导出格式不变，闲鱼使用独立结果面板：
+- 识别后只切换数据来源，共用同一张结果表、详情、预览和操作组；
+  原页面只作为不可见的既有行为桥，落盘目录与导出格式不变：
     download/淘宝商品/ · download/抖音商品/ · download/B站小店/ · download/闲鱼商品/
 - 一次只解析一个平台：混合粘贴时按「首个勾选且识别出的平台」解析，其余条数在提示里说明；
   抖音本身就支持一行一条批量解析。
@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
-    QCheckBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QStackedWidget,
+    QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
     QVBoxLayout,
 )
 
@@ -25,24 +25,23 @@ from gui_qt.pages.base import BasePage
 from gui_qt.pages.bili_shop_page import BiliShopPage
 from gui_qt.pages.douyin_shop_page import DouyinShopPage
 from gui_qt.pages.shopping_page import ShoppingPage
+from gui_qt.pages.shopping_results_view import ShoppingResultsView
 from gui_qt.pages.xianyu_shop_page import XianyuShopPage
-from gui_qt.table_columns import configure_table_columns
 from toolbox.shopping_parse import (
     PLATFORM_LABELS, SHOPPING_PLATFORM_OPTIONS, detect_platform,
     plan_shopping_parse,
 )
 
-_TAB_INDEX = {"taobao": 0, "douyin": 1, "bili": 2, "xianyu": 3}
-
 
 class ShoppingHubPage(BasePage):
-    """购物解析合并页：单输入框 + 自动识别 + 结果面板切换。"""
+    """购物解析合并页：单输入框、自动识别、唯一共享结果视图。"""
 
     def __init__(self, app):
         super().__init__(app)
         self._panels = {}
         self.platform_checks = {}
         self._syncing_controls = False
+        self._active_key = "taobao"
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -56,10 +55,8 @@ class ShoppingHubPage(BasePage):
 
         self.input_edit = QPlainTextEdit()
         self.input_edit.setPlaceholderText(
-            "粘贴链接或分享文案，自动识别平台（抖音可一行一条批量）：\n"
-            "淘宝 taobao.com / tmall.com · 抖音商城 v.douyin.com 分享文案 · "
-            "B站小店 b23.tv / UP主 UID · 闲鱼 goofish.com/item?id=…\n"
-            "输入周边关键词或粘贴闲鱼商品链接后点「搜索并解析」")
+            "粘贴店铺 / 商品链接或分享文案，自动识别已勾选平台（抖音一行一条）\n"
+            "B站小店支持 UP主 UID；搜索闲鱼可直接输入周边关键词")
         self.input_edit.setFixedHeight(60)
         self.input_edit.textChanged.connect(self._update_hint)
         tv.addWidget(self.input_edit)
@@ -92,27 +89,44 @@ class ShoppingHubPage(BasePage):
         tv.addLayout(row)
         layout.addWidget(top)
 
-        # 结果区：按平台托管，网络与商品保存规则交给各自 L3 用例。
-        self.stack = QStackedWidget()
+        # 原页面不再加入可见布局，仅复用既有交互回调和来源模型。
         self.taobao_page = ShoppingPage(app)
         self.douyin_page = DouyinShopPage(app)
         self.bili_page = BiliShopPage(app)
         self.xianyu_page = XianyuShopPage(app)
-        configure_table_columns(self.taobao_page.table, fixed={0: 36},
-                                minimums={1: 100}, stretch=(1,), auto_fit=True)
         for key, page in (("taobao", self.taobao_page),
                           ("douyin", self.douyin_page),
                           ("bili", self.bili_page),
                           ("xianyu", self.xianyu_page)):
             page.embed_input()
-            # 合并页统一提供四边留白，结果面板不再重复缩进。
-            page.layout().setContentsMargins(0, 0, 0, 0)
-            self.stack.addWidget(page)
+            page.setParent(self)
+            page.hide()
             self._panels[key] = page
             # 各子页在解析、详情和导出期间均禁用自己的解析按钮。
             # 监听显式禁用状态即可同步外置筛选，不增加第二套任务状态。
             page.parse_btn.installEventFilter(self)
-        layout.addWidget(self.stack, 1)
+        # 平台能力参数也固定在共用输入区；不适用时保留控件并禁用。
+        options = QHBoxLayout()
+        options.setSpacing(8)
+        options.addWidget(QLabel("来源排序"))
+        self.source_sort = QComboBox()
+        self.source_sort.setMinimumWidth(100)
+        for index in range(self.bili_page.sort_box.count()):
+            self.source_sort.addItem(self.bili_page.sort_box.itemText(index),
+                                     self.bili_page.sort_box.itemData(index))
+        self.source_sort.currentIndexChanged.connect(self.bili_page.sort_box.setCurrentIndex)
+        self.source_sort.setToolTip("B站小店请求排序；其他平台沿用来源顺序")
+        options.addWidget(self.source_sort)
+        self.autosave_check = QCheckBox("解析后归档")
+        self.autosave_check.setChecked(self.douyin_page.autosave_cb.isChecked())
+        self.autosave_check.setToolTip("控制抖音商城解析后的自动归档；其他平台沿用既有保存规则")
+        self.autosave_check.toggled.connect(self.douyin_page.autosave_cb.setChecked)
+        options.addWidget(self.autosave_check)
+        options.addStretch(1)
+        tv.insertLayout(2, options)
+        self.results = ShoppingResultsView(self._panels, PLATFORM_LABELS, self)
+        self.table = self.results.table
+        layout.addWidget(self.results, 1)
         self._sync_platform_controls()
         self._update_hint()
 
@@ -136,7 +150,7 @@ class ShoppingHubPage(BasePage):
         if not keyword or len(keyword) > 100 or "://" in keyword:
             self._set_hint("请输入 1–100 字的闲鱼关键词，或粘贴完整商品链接", warn=True)
             return
-        self.stack.setCurrentIndex(_TAB_INDEX["xianyu"])
+        self._activate("xianyu")
         self._set_hint("搜索闲鱼商品，可翻页浏览并跨页勾选入库下载")
         self.xianyu_page.submit_search(keyword)
         self._sync_platform_controls()
@@ -150,7 +164,7 @@ class ShoppingHubPage(BasePage):
         except ValueError as exc:
             self._set_hint(str(exc), warn=True)
             return
-        self.stack.setCurrentIndex(_TAB_INDEX[plan["platform"]])
+        self._activate(plan["platform"])
         self._set_hint(plan["summary"])
         self._panels[plan["platform"]].submit_text(plan["text"])
         self._sync_platform_controls()
@@ -177,6 +191,11 @@ class ShoppingHubPage(BasePage):
     def _selected_platforms(self):
         return [key for key, check in self.platform_checks.items() if check.isChecked()]
 
+    def _activate(self, key):
+        """切换来源数据，结果控件与操作组始终为同一份。"""
+        self._active_key = key
+        self.results.bind(key)
+
     @staticmethod
     def _panel_busy(page):
         return page.parse_btn.testAttribute(Qt.WA_ForceDisabled)
@@ -198,6 +217,10 @@ class ShoppingHubPage(BasePage):
                 check.setEnabled(not busy)
             for key, page in self._panels.items():
                 page.setEnabled(key in selected)
+            if hasattr(self, "results"):
+                self.results.set_platforms(selected)
+                self.source_sort.setEnabled(not busy and "bili" in selected)
+                self.autosave_check.setEnabled(not busy and "douyin" in selected)
         finally:
             self._syncing_controls = False
 
@@ -245,10 +268,7 @@ class ShoppingHubPage(BasePage):
             fn = getattr(page, "on_theme_changed", None)
             if fn is not None:
                 fn()
+        self.results.on_theme_changed()
 
     def _current_key(self) -> str:
-        index = self.stack.currentIndex()
-        for key, value in _TAB_INDEX.items():
-            if value == index:
-                return key
-        return "taobao"
+        return self._active_key
