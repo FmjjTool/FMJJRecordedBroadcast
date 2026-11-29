@@ -417,6 +417,10 @@ class EditorPage(BasePage):
         left = QVBoxLayout()
         left.setContentsMargins(0, 0, 0, 0)
         left.setSpacing(6)
+        left.addWidget(_OptionGrid([
+            self._btn("添加文件", self._add_files, small=True),
+            self._btn("添加文件夹", self._add_folder, small=True)],
+            columns=2, cell_width=88))
         folder_head = QHBoxLayout()
         folder_head.setSpacing(8)
         folder_title = QLabel("日期文件夹")
@@ -454,10 +458,6 @@ class EditorPage(BasePage):
         queue_more.setMenu(queue_menu)
         file_head.addWidget(queue_more)
         left.addLayout(file_head)
-        left.addWidget(_OptionGrid([
-            self._btn("添加文件", self._add_files, small=True),
-            self._btn("添加文件夹", self._add_folder, small=True)],
-            columns=2, cell_width=88))
         self.file_list = QListWidget()
         self.file_list.setAlternatingRowColors(True)
         self.file_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
