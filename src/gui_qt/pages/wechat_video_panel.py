@@ -7,7 +7,7 @@ from html import escape
 from PySide6.QtCore import QItemSelectionModel, QSize, Qt, QTimer
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QFrame, QHBoxLayout, QLabel, QListWidget,
+    QAbstractItemView, QFrame, QHBoxLayout, QLabel, QListWidget,
     QListWidgetItem, QProgressBar, QPushButton, QSizePolicy, QVBoxLayout, QWidget,
 )
 
@@ -16,7 +16,7 @@ from gui_qt.theme import current_palette
 
 
 class WechatVideoPanel(QWidget):
-    """原生视频号操作区；网络、证书和文件操作均由 L3 控制器负责。"""
+    """原生视频号结果区；网络、证书和文件操作均由 L3 控制器负责。"""
 
     def __init__(self, app, parent=None, controller=None):
         super().__init__(parent)
@@ -29,8 +29,6 @@ class WechatVideoPanel(QWidget):
         self._items_by_id = {}
         self._item_snapshot = None
         self._last_status = {}
-        self._last_capture_busy = False
-        self._capture_requested = False
         self._download_batch = None
         self._shutting_down = False
         self._poll_failed = False
@@ -101,40 +99,11 @@ class WechatVideoPanel(QWidget):
         head.addWidget(self.countdown_label)
         layout.addLayout(head)
 
-        self.capture_status_label = self._label("尚未开始捕获", parent=card)
+        self.capture_status_label = self._label("尚未开始检测", parent=card)
         layout.addWidget(self.capture_status_label)
         self.diagnostic_label = self._label("", "caption", card)
         self.diagnostic_label.hide()
         layout.addWidget(self.diagnostic_label)
-        notice = self._label(
-            "默认只读本机缓存，最长 120 秒，可先捕获再打开视频号。"
-            "统一代理会临时设置代理、信任证书，不覆盖已有代理或 PAC；"
-            "与公众号检测共享时限，后加入不延长，任一入口停止或检测成功"
-            "均结束本轮网络捕获并还原。",
-            "caption", card,
-        )
-        layout.addWidget(notice)
-        self.proxy_check = QCheckBox("微信统一代理（尝试补全名称和作者）", card)
-        self.proxy_check.setChecked(False)
-        self.proxy_check.setToolTip(
-            "尝试补全名称和作者，不保证获取成功，可能影响视频加载。"
-            "仅在本次勾选后临时设置代理并信任证书；异常时需检查代理及证书。")
-        layout.addWidget(self.proxy_check)
-        self.consent_check = QCheckBox("同意本次视频缓存监听", card)
-        self.consent_check.setChecked(False)
-        self.consent_check.toggled.connect(self._update_controls)
-        layout.addWidget(self.consent_check)
-
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
-        self.stop_btn = self._button("停止捕获", "stop")
-        self.stop_btn.clicked.connect(self._stop_capture)
-        actions.addWidget(self.stop_btn)
-        actions.addStretch(1)
-        self.start_btn = self._button("开始捕获", "play", "primary")
-        self.start_btn.clicked.connect(self._start_capture)
-        actions.addWidget(self.start_btn)
-        layout.addLayout(actions)
         return card
 
     def _build_list_card(self):
@@ -149,7 +118,7 @@ class WechatVideoPanel(QWidget):
         layout.addLayout(head)
 
         self.empty_label = self._label(
-            "尚未捕获视频。开始捕获后，在电脑微信打开视频号内容。",
+            "尚未捕获视频，检测运行后请在电脑微信打开并播放视频号。",
             "caption", card,
         )
         layout.addWidget(self.empty_label)
@@ -214,16 +183,12 @@ class WechatVideoPanel(QWidget):
             items = list(self.controller.items())
         except Exception:
             self._poll_failed = True
-            self.capture_status_label.setText("暂时无法读取状态，请停止捕获后重试")
+            self.capture_status_label.setText("暂时无法读取检测状态，请稍后重试")
             self._update_controls()
             return
 
         self._poll_failed = False
         capture_busy = bool(status.get("busy"))
-        if (self._last_capture_busy or self._capture_requested) and not capture_busy:
-            self.consent_check.setChecked(False)
-            self._capture_requested = False
-        self._last_capture_busy = capture_busy
         self._last_status = status
         message = self._display_text(status.get("message"))
         recovery = bool(status.get("recovery_required") or status.get("cleanup_failed")
@@ -237,7 +202,7 @@ class WechatVideoPanel(QWidget):
             else:
                 message = ("正在清理视频缓存监听，请等待" if capture_busy else
                            "视频缓存监听尚未确认停止。请检查后台监听状态；当前会话不能重新捕获。")
-        self.capture_status_label.setText(message or ("正在捕获" if capture_busy else "尚未开始捕获"))
+        self.capture_status_label.setText(message or ("正在捕获" if capture_busy else "尚未开始检测"))
         self.capture_status_label.setToolTip(
             "本次临时证书名称以 FMJJ WeChat Capture 开头。"
             "旧轮次可能以 FMJJ Reading Detection 或 FMJJ Video Capture 开头。"
@@ -389,21 +354,8 @@ class WechatVideoPanel(QWidget):
             blocked_reason = ("缓存监听尚未确认停止，请检查后台监听状态"
                               if recovery and not capture_busy else "正在清理视频缓存监听，请等待"
                               if recovery else "请先结束当前任务并等待缓存监听停止")
-        self.start_btn.setEnabled(idle and self.consent_check.isChecked())
-        self.start_btn.setToolTip("先勾选同意本次视频缓存监听" if idle and not self.consent_check.isChecked()
-                                  else "开始一次最长 120 秒的捕获" if idle
-                                  else blocked_reason)
-        self.proxy_check.setEnabled(idle)
-        self.consent_check.setEnabled(idle)
-        restoring = recovery or status.get("state") == "restoring"
-        self.stop_btn.setEnabled(not self._shutting_down and not restoring
-                                 and (capture_busy or self._poll_failed))
         restoring_reason = ("正在还原网络设置，请等待" if proxy_enabled else
                             "正在清理视频缓存监听，请等待")
-        self.stop_btn.setToolTip(restoring_reason if capture_busy and restoring else
-                                 blocked_reason if recovery else
-                                 "结束本轮微信统一代理，同时停止公众号检测并还原临时网络设置"
-                                 if proxy_enabled else "停止本次视频缓存监听")
         self.clear_btn.setEnabled(idle and bool(self._items_by_id))
         self.clear_btn.setToolTip("仅清空捕获列表，已下载文件保留" if idle
                                   else blocked_reason)
@@ -423,33 +375,6 @@ class WechatVideoPanel(QWidget):
         self.open_btn.setEnabled(not self._shutting_down)
         count = len(self._items_by_id)
         self.count_label.setText(f"{count} 条 · 已选 {len(selected)}" if selected else f"{count} 条")
-
-    def _start_capture(self):
-        if not self.start_btn.isEnabled() or not self.consent_check.isChecked():
-            return
-        self.start_btn.setEnabled(False)
-        self._capture_requested = True
-        self._set_notice()
-        try:
-            started = self.controller.start(consent=True, proxy_enabled=self.proxy_check.isChecked())
-            if started is False:
-                self._set_notice("未能开始捕获，请查看上方状态后重试")
-        except Exception:
-            self._set_notice("未能开始捕获，请查看上方状态后重试")
-        self._refresh()
-
-    def _stop_capture(self):
-        if not self.stop_btn.isEnabled():
-            return
-        self.stop_btn.setEnabled(False)
-        self._set_notice()
-        try:
-            self.controller.stop()
-        except Exception:
-            self._set_notice("停止操作未完成，请检查系统代理及证书是否已恢复"
-                             if self._last_status.get("proxy_enabled") is not False else
-                             "停止操作未完成，请检查后台缓存监听状态后重试")
-        self._refresh()
 
     def _clear_items(self):
         if not self.clear_btn.isEnabled():

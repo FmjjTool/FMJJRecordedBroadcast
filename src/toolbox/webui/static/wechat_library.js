@@ -16,7 +16,7 @@
 
     root.appendChild(tabs); root.appendChild(panel); root.appendChild(jobs);
     root.appendChild(h('div', { class: 'muted small', style: 'margin-top:12px' },
-      '视频号捕获位于 Windows 桌面端公众号页面右侧，默认只读本机视频缓存；可选微信统一代理，与公众号检测共享时限及停止操作，尝试补全名称和作者。WebUI 不提供捕获启停或视频下载接口。'));
+      'Windows 桌面端由微信统一检测启动捕获，默认只读本机视频缓存；勾选统一代理后同时检测公众号阅读信息并尝试补全视频名称和作者。公众号页面右侧仅显示视频结果与下载操作。WebUI 不提供捕获启停或视频下载接口。'));
     [['links', '链接导出'], ['accounts', '公众号资料'], ['articles', '文章归档']].forEach(function (item) {
       tabButtons[item[0]] = h('button', {
         class: 'tab', type: 'button', role: 'tab',

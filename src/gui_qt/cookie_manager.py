@@ -509,16 +509,17 @@ class CookieManagerDialog(QDialog):
         row = QHBoxLayout(widget)
         row.setContentsMargins(8, 2, 8, 2)
         row.setSpacing(6)
-        row.addWidget(QLabel("微信公众号"))
+        row.addWidget(QLabel("微信"))
         self._wechat_status = QLabel()
         self._wechat_status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self._wechat_status.setToolTip("阅读会话仅驻留内存；过期、清除或账号使用关闭后立即不可用。")
         row.addWidget(self._wechat_status, 1)
-        enter = QPushButton("自动检测")
+        enter = QPushButton("微信统一检测")
         enter.clicked.connect(self._open_wechat_session)
         row.addWidget(enter)
         self._wechat_clear = QPushButton("清除")
         self._wechat_clear.setProperty("variant", "danger")
+        self._wechat_clear.setToolTip("仅清除内存中的公众号阅读信息，不清空视频列表")
         self._wechat_clear.clicked.connect(self._clear_wechat_session)
         row.addWidget(self._wechat_clear)
         self.container_layout.addWidget(widget)
@@ -2204,14 +2205,15 @@ class _WechatReadingDetectionDialog(QDialog):
     def __init__(self, parent=None, *, detector=None):
         super().__init__(parent)
         if detector is None:
-            from toolbox.wechat_detection import get_detector
-            detector = get_detector()
+            from toolbox.wechat_capture import get_controller
+            detector = get_controller()
         self._detector = detector
         self._finished = False
         self._close_requested = False
         self._close_result = QDialog.Rejected
         self._start_pending = False
         self._stop_requested = False
+        self._stop_failed = False
         self._watching_run = False
         self._success_emitted = False
         self._last_status = {
@@ -2219,27 +2221,29 @@ class _WechatReadingDetectionDialog(QDialog):
             "cleanup_failed": False, "recovery_required": False,
             "remaining_seconds": 0, "message": "尚未开始检测",
             "diagnostics": dict.fromkeys(_WECHAT_DIAGNOSTIC_FIELDS, 0),
+            "proxy_enabled": False, "session_ready": False, "download_busy": False,
         }
-        self.setWindowTitle("微信公众号自动检测")
+        self.setWindowTitle("微信统一检测")
         self.setWindowModality(Qt.NonModal)
         self.setModal(False)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
-        notice = QLabel(
-            "公众号检测与视频号捕获使用微信统一代理，临时设置本机代理并信任短期证书。"
-            "任一入口停止或检测成功，都会结束本轮网络捕获、还原代理并移除证书。")
-        notice.setWordWrap(True)
-        layout.addWidget(notice)
-        self.consent = QCheckBox("我同意以上临时系统设置")
+        self.proxy_check = QCheckBox("微信统一代理（公众号与视频号）")
+        self.proxy_check.setChecked(False)
+        self.proxy_check.toggled.connect(self._mode_changed)
+        layout.addWidget(self.proxy_check)
+        self.notice = QLabel()
+        self.notice.setWordWrap(True)
+        layout.addWidget(self.notice)
+        self.consent = QCheckBox("同意本次视频缓存监听")
         self.consent.toggled.connect(self._render_status)
         layout.addWidget(self.consent)
-        instruction = QLabel(
-            "开始后，请在电脑版微信中打开目标公众号的文章，保持此窗口打开。"
-            "每轮最长 120 秒；加入已有视频号代理时共享剩余时间，不延长本轮时限。")
-        instruction.setWordWrap(True)
-        instruction.setProperty("role", "caption")
-        layout.addWidget(instruction)
+        self.instruction = QLabel()
+        self.instruction.setWordWrap(True)
+        self.instruction.setProperty("role", "caption")
+        layout.addWidget(self.instruction)
+        self._update_mode_copy()
         self.feedback = QLabel()
         self.feedback.setTextFormat(Qt.PlainText)
         self.feedback.setWordWrap(True)
@@ -2273,7 +2277,6 @@ class _WechatReadingDetectionDialog(QDialog):
         self.primary.setAutoDefault(False)
         self.secondary = self.buttons.button(QDialogButtonBox.Cancel)
         self.secondary.setText("关闭")
-        self.secondary.setToolTip("检测期间停止会结束本轮微信统一代理，同时停止代理模式的视频号捕获")
         self.secondary.setDefault(True)
         self.buttons.accepted.connect(self._start_or_restore)
         self.buttons.rejected.connect(self._cancel_or_close)
@@ -2295,7 +2298,30 @@ class _WechatReadingDetectionDialog(QDialog):
         self._poll()
         self._timer.start()
 
+    def _update_mode_copy(self):
+        if self.proxy_check.isChecked():
+            self.notice.setText(
+                "同时检测公众号阅读与视频号信息，临时设置本机代理并信任短期证书。"
+                "识别公众号成功或停止检测都会结束本轮，并还原代理及证书。")
+            self.consent.setText("同意本次监听及临时系统设置")
+            self.instruction.setText(
+                "开始后，在电脑版微信新打开目标公众号文章或播放视频号。"
+                "每轮最长 120 秒，不延长时限；视频结果显示在公众号页右侧。")
+        else:
+            self.notice.setText(
+                "默认仅只读监听本机视频缓存，不修改系统代理或证书，不检测公众号阅读。")
+            self.consent.setText("同意本次视频缓存监听")
+            self.instruction.setText(
+                "开始后，在电脑版微信打开并播放视频号。每轮最长 120 秒；"
+                "视频结果显示在公众号页右侧。")
+
+    def _mode_changed(self, _checked=False):
+        self.consent.setChecked(False)
+        self._update_mode_copy()
+        self._render_status()
+
     def _poll(self):
+        was_busy = self._last_status["busy"]
         try:
             status = self._detector.status()
             state = str(status.get("state") or "idle")
@@ -2306,6 +2332,14 @@ class _WechatReadingDetectionDialog(QDialog):
                           and not cleanup_failed and not recovery_required)
             remaining = max(0, min(120, int(status.get("remaining_seconds") or 0)))
             message = str(status.get("message") or "")[:400]
+            proxy_enabled = status.get("proxy_enabled", self.proxy_check.isChecked()) is True
+            if self._stop_failed:
+                if not busy and cleanup_ok:
+                    self._stop_failed = False
+                else:
+                    state, cleanup_ok, cleanup_failed = "restoring", False, True
+                    message = ("还原未能完成，请重试还原。" if proxy_enabled else
+                               "视频缓存监听未能确认停止，请重试停止。")
             raw_diagnostics = status.get("diagnostics")
             diagnostics = dict.fromkeys(_WECHAT_DIAGNOSTIC_FIELDS, 0)
             if isinstance(raw_diagnostics, dict):
@@ -2324,22 +2358,37 @@ class _WechatReadingDetectionDialog(QDialog):
                 "recovery_required": recovery_required,
                 "remaining_seconds": remaining, "message": message,
                 "diagnostics": diagnostics,
+                "proxy_enabled": proxy_enabled,
+                "session_ready": proxy_enabled and status.get("session_ready") is True,
+                "download_busy": status.get("download_busy") is True,
             }
         except Exception:
             self._start_pending = False
+            proxy_enabled = self.proxy_check.isChecked()
             self._last_status = {
                 "state": "error", "busy": False, "cleanup_ok": False,
                 "cleanup_failed": True, "recovery_required": False, "remaining_seconds": 0,
-                "message": "暂时无法确认检测状态，请重试还原。",
+                "message": ("暂时无法确认检测状态，请重试还原。" if proxy_enabled else
+                            "暂时无法确认视频缓存监听状态，请重试停止。"),
                 "diagnostics": dict.fromkeys(_WECHAT_DIAGNOSTIC_FIELDS, 0),
+                "proxy_enabled": proxy_enabled, "session_ready": False,
+                "download_busy": False,
             }
         status = self._last_status
         if status["busy"]:
             self._watching_run = True
-        else:
+        if (status["busy"] or status["recovery_required"]
+                or status["cleanup_failed"] or not status["cleanup_ok"]):
+            self.proxy_check.blockSignals(True)
+            self.proxy_check.setChecked(status["proxy_enabled"])
+            self.proxy_check.blockSignals(False)
+            self._update_mode_copy()
+        if not status["busy"]:
             self._stop_requested = False
+            if was_busy:
+                self.consent.setChecked(False)
         self._render_status()
-        if (status["state"] == "succeeded" and not status["busy"]
+        if (status["session_ready"] and not status["busy"]
                 and status["cleanup_ok"] and self._watching_run
                 and not self._success_emitted):
             self._success_emitted = True
@@ -2355,44 +2404,56 @@ class _WechatReadingDetectionDialog(QDialog):
         cleanup_failed = status["cleanup_failed"]
         recovery_required = status["recovery_required"] and not busy
         restoring = status["state"] == "restoring"
+        proxy_enabled = status["proxy_enabled"]
         message = status["message"] or "尚未开始检测"
         if recovery_required:
-            message = ("检测进程已失联，无法自动还原。请检查并还原 Windows 网络代理与当前用户证书，"
-                       "完成后重新启动程序。\n本次证书名称以 FMJJ WeChat Capture 开头；"
-                       "旧轮次可能以 FMJJ Reading Detection 或 FMJJ Video Capture 开头。")
+            message = (("检测进程已失联，无法自动还原。请检查并还原 Windows 网络代理与当前用户证书，"
+                        "完成后重新启动程序。\n本次证书名称以 FMJJ WeChat Capture 开头；"
+                        "旧轮次可能以 FMJJ Reading Detection 或 FMJJ Video Capture 开头。")
+                       if proxy_enabled else
+                       "视频缓存监听已失联，无法确认停止。请检查后台监听状态；本次会话不能重新检测。")
         elif cleanup_failed or (not clean and not busy):
-            message += "\n系统设置尚未完全还原。请点击“重试还原”，完成前请保留此窗口。"
+            message += ("\n系统设置尚未完全还原。请点击“重试还原”，完成前请保留此窗口。"
+                        if proxy_enabled else
+                        "\n视频缓存监听尚未确认停止。请点击“重试停止”，完成前请保留此窗口。")
         elif self._close_requested and busy:
-            message += "\n还原完成后会自动关闭。"
+            message += "\n还原完成后会自动关闭。" if proxy_enabled else "\n监听停止后会自动关闭。"
         self.feedback.setText(message)
         show_diagnostics = (self._watching_run and status["state"] != "idle"
-                            and not recovery_required)
+                            and proxy_enabled and not recovery_required)
         self.diagnostics_label.setVisible(show_diagnostics)
         if show_diagnostics:
             self.diagnostics_label.setText(
                 _wechat_detection_diagnostic_text(status["diagnostics"]))
         self.consent.setEnabled(not busy and clean and not recovery_required and not self._close_requested)
+        self.proxy_check.setEnabled(not busy and clean and not recovery_required and not self._close_requested)
         self.manual.setEnabled(not busy and clean and not recovery_required and not self._close_requested)
+        self.primary.setToolTip("")
+        self.secondary.setToolTip(
+            "停止本轮微信统一代理，同时停止公众号检测和视频号捕获并还原临时网络设置"
+            if proxy_enabled else "停止本次视频缓存监听，保留已捕获列表和下载任务")
         if recovery_required:
-            self.primary.setText("需手动还原")
+            self.primary.setText("需手动还原" if proxy_enabled else "需检查监听")
             self.primary.setEnabled(False)
             self.secondary.setText("关闭")
             self.secondary.setEnabled(True)
             self.progress.setRange(0, 120)
             self.progress.setValue(0)
-            self.countdown.setText("新的自动检测已停用；请先完成系统设置还原")
+            self.countdown.setText("新的自动检测已停用；请先完成系统设置还原" if proxy_enabled else
+                                   "新的检测已停用；请先确认缓存监听停止")
         elif cleanup_failed or (not clean and not busy):
-            self.primary.setText("重试还原")
+            self.primary.setText("重试还原" if proxy_enabled else "重试停止")
             self.primary.setEnabled(True)
-            self.secondary.setText("等待还原")
+            self.secondary.setText("等待还原" if proxy_enabled else "等待停止")
             self.secondary.setEnabled(False)
             self.progress.setRange(0, 120)
             self.progress.setValue(0)
-            self.countdown.setText("完成还原后才能关闭或重新检测")
+            self.countdown.setText("完成还原后才能关闭或重新检测" if proxy_enabled else
+                                   "确认监听停止后才能关闭或重新检测")
         elif busy:
-            self.primary.setText("正在还原" if restoring else "检测中")
+            self.primary.setText(("正在还原" if proxy_enabled else "正在停止") if restoring else "检测中")
             self.primary.setEnabled(False)
-            self.secondary.setText("还原中" if restoring else "停止检测")
+            self.secondary.setText(("还原中" if proxy_enabled else "停止中") if restoring else "停止检测")
             self.secondary.setEnabled(not restoring and not self._stop_requested)
             if status["state"] == "detecting":
                 self.progress.setRange(0, 120)
@@ -2400,19 +2461,26 @@ class _WechatReadingDetectionDialog(QDialog):
                 self.countdown.setText(f"最多还需等待 {status['remaining_seconds']} 秒")
             else:
                 self.progress.setRange(0, 0)
-                self.countdown.setText("正在还原临时系统设置…" if restoring else "正在准备检测…")
+                self.countdown.setText(("正在还原临时系统设置…" if proxy_enabled else
+                                        "正在停止视频缓存监听…") if restoring else "正在准备检测…")
         else:
             self.primary.setText("开始检测" if status["state"] == "idle" else "重新检测")
-            self.primary.setEnabled(self.consent.isChecked() and not self._close_requested)
+            self.primary.setEnabled(self.consent.isChecked() and not self._close_requested
+                                    and not status["download_busy"])
+            self.primary.setToolTip("已有视频下载，请等待完成或取消下载后再开始"
+                                    if status["download_busy"] else "")
             self.secondary.setText("关闭")
             self.secondary.setEnabled(True)
             self.progress.setRange(0, 120)
-            self.progress.setValue(120 if status["state"] == "succeeded" else 0)
+            self.progress.setValue(120 if status["session_ready"] else 0)
             self.countdown.setText(
-                "本次阅读信息仅在内存中短时可用" if status["state"] == "succeeded"
+                "本次阅读信息仅在内存中短时可用" if status["session_ready"]
                 else "勾选同意后开始检测")
 
     def _start_or_restore(self):
+        if self._stop_failed:
+            self._stop_detection()
+            return
         self._poll()
         status = self._last_status
         if status["recovery_required"]:
@@ -2425,15 +2493,17 @@ class _WechatReadingDetectionDialog(QDialog):
         if not status["cleanup_ok"]:
             self._stop_detection()
             return
-        if self._close_requested or not self.consent.isChecked():
+        if self._close_requested or status["download_busy"] or not self.consent.isChecked():
             return
         self._start_pending = True
         self._watching_run = True
         self._success_emitted = False
+        proxy_enabled = self.proxy_check.isChecked()
+        self.consent.setChecked(False)
         self.primary.setEnabled(False)
         self.manual.setEnabled(False)
         try:
-            self._detector.start(consent=True)
+            self._detector.start(consent=True, proxy_enabled=proxy_enabled)
         except Exception:
             self._start_pending = False
             self._stop_detection()
@@ -2445,13 +2515,19 @@ class _WechatReadingDetectionDialog(QDialog):
         self.secondary.setEnabled(False)
         try:
             self._detector.stop()
+            self._stop_failed = False
         except Exception:
             # 不展示异常原文，也不把异常当作已完成还原。
+            self._stop_failed = True
+            proxy_enabled = self.proxy_check.isChecked()
             self._last_status = {
                 "state": "error", "busy": False, "cleanup_ok": False,
                 "cleanup_failed": True, "recovery_required": False, "remaining_seconds": 0,
-                "message": "还原未能完成，请重试还原。",
+                "message": ("还原未能完成，请重试还原。" if proxy_enabled else
+                            "视频缓存监听未能确认停止，请重试停止。"),
                 "diagnostics": dict.fromkeys(_WECHAT_DIAGNOSTIC_FIELDS, 0),
+                "proxy_enabled": proxy_enabled, "session_ready": False,
+                "download_busy": False,
             }
             self._render_status()
             return
