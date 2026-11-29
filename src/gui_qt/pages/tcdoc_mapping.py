@@ -1200,7 +1200,7 @@ class TcDocMappingPanel(QWidget):
             raise RuntimeError("来源、字段或目标已变化，请返回校对页重新确认交接")
         payload = self._proofread_payload
         if payload is None:
-            return
+            raise RuntimeError("请先在校对窗口生成并确认结果，再交给中间层写入")
         from toolbox.tcdoc.proofreading import service
         service.validate_handoff(payload, verify_content=False)
         target = payload.get("target") or {}
@@ -1677,24 +1677,34 @@ class TcDocMappingPanel(QWidget):
             self.load_local_file(path)
 
     def load_local_file(self, path: str) -> None:
-        try:
-            headers, rows = openapi.load_table(path)
-        except Exception as exc:  # noqa: BLE001 - 读取失败要告诉用户原因
-            QMessageBox.warning(self, "读取失败", str(exc))
+        """兼容文件先进入校对，不直接成为可执行的中间层数据。"""
+        if self._busy or self._closed:
             return
-        self._proofread_payload = self._pending_proofread = None
-        self._proofread_stale = False
-        self.local_path = path
-        self.local_headers, self.local_rows = headers, rows
-        self._local_page = 1
-        self.local_label.setText(
-            f"{Path(path).name}（{len(rows)} 行 × {len(headers)} 列）")
-        self.local_label.setToolTip(path)
-        self._render_local_table()
-        self._invalidate_preview("本地表格已导入，连接后点击「对比云端」")
-        self.log(f"载入本地文件：{path}，{len(rows)} 行，{len(headers)} 列")
-        self._rebuild_mapping_table()
-        self.auto_match(quiet=True)
+        from toolbox.tcdoc.proofreading import compat
+
+        self.invalidate_proofread()
+        self._invalidate_preview("正在读取兼容文件，完成后请在校对窗口确认")
+        target = {"doc_key": (self.doc or {}).get("key", ""),
+                  "doc_name": (self.doc or {}).get("name", ""),
+                  "tab_id": self.sheet_combo.currentData() or "",
+                  "tab_name": self.sheet_combo.currentText(),
+                  "columns": copy.deepcopy(self.fields),
+                  "records": copy.deepcopy(self.remote_records),
+                  "source_name": "兼容本地表格",
+                  "function_path": "腾讯文档 → 中间层同步 → 兼容文件导入"}
+
+        def done(result):
+            headers, rows, evidence = result
+            opener = getattr(self.page, "open_proofread", None)
+            if not callable(opener):
+                raise RuntimeError("校对入口不可用，请刷新页面后重试")
+            if opener(target, rows, evidence=evidence) is False:
+                return
+            self.log(f"兼容文件已交给校对：{Path(path).name}，{len(rows)} 行，{len(headers)} 列")
+            self.summary_label.setText("兼容文件已打开校对；确认后再返回中间层对比云端")
+
+        self._run(lambda: compat.load_table(path, cancel=self._cancel.is_set), done,
+                  "正在后台读取兼容文件，可取消…", "读取兼容文件")
 
     def _render_local_table(self) -> None:
         headers = self.local_headers

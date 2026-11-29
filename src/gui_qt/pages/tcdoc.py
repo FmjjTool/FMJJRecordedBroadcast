@@ -984,9 +984,9 @@ class TcDocPage(BasePage):
         layout.addWidget(self.bridge_stack, 1)
         return wrapper
 
-    def open_proofread(self, target=None, rows=None):
+    def open_proofread(self, target=None, rows=None, evidence=None):
         if self._closed:
-            return
+            return False
         first_open = self.proofread_window is None
         if first_open:
             from gui_qt.pages.tcdoc_proofread import TcDocProofreadWindow
@@ -995,10 +995,24 @@ class TcDocPage(BasePage):
         panel = self.proofread_panel
         self.proofread_window.present()
         if target is not None:
-            if not panel.set_context(target, rows or []):
-                return
-        elif first_open:
+            return panel.set_context(target, rows or [], evidence=evidence)
+        was_business = panel._business_request is not None
+        if not panel.clear_business_context():
+            return False
+        if first_open or was_business:
             panel.refresh()
+        return True
+
+    def open_business_proofread(self, request):
+        """只打开本次业务校对，云端比对和写入仍由业务中间层负责。"""
+        if self._closed:
+            return False
+        if self.proofread_window is None:
+            from gui_qt.pages.tcdoc_proofread import TcDocProofreadWindow
+            self.proofread_window = TcDocProofreadWindow(self)
+            self.proofread_panel = self.proofread_window.panel
+        self.proofread_window.present()
+        return self.proofread_panel.set_business_context(request)
 
     def open_tcdoc_cloud(self):
         show_page = getattr(self.app, "show_page", None)
@@ -1025,17 +1039,24 @@ class TcDocPage(BasePage):
             self.doc_combo.setCurrentIndex(doc_index)
             self.doc_combo.blockSignals(blocked)
             self._on_doc_changed(doc_index, refresh_active=False)
-        if not self.mapping_panel.accept_proofread(payload):
+        is_business = payload.get("kind") == "business_upload"
+        accepted = (self.bridge_panel.accept_proofread_upload(payload) if is_business
+                    else self.mapping_panel.accept_proofread(payload))
+        if not accepted:
             return False
         self.tabs.setCurrentIndex(self.bridge_tab_index)
         self._show_panel(self.bridge_tab_index)
-        self.bridge_mode_combo.setCurrentIndex(1)
+        self.bridge_mode_combo.setCurrentIndex(0 if is_business else 1)
         if self.proofread_window is not None:
             self.proofread_window.hide()
         return True
 
-    def invalidate_proofread_handoff(self):
-        if self.mapping_panel is not None:
+    def invalidate_proofread_handoff(self, request_id=None):
+        if request_id is not None:
+            bridge_panel = getattr(self, "bridge_panel", None)
+            if bridge_panel is not None:
+                bridge_panel.invalidate_proofread_upload(request_id)
+        elif self.mapping_panel is not None:
             self.mapping_panel.invalidate_proofread()
 
     def _build_content_panel(self):

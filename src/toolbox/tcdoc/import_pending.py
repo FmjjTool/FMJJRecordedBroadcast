@@ -1,7 +1,7 @@
-"""读取中间层待同步结果，保存本地清单并导入用户明确指定的测试表。
+"""中间层业务上传与旧 CLI 兼容逻辑。
 
-默认预览。--available-fields-only 仅用于此已授权测试表；--skip-missing-images
-允许明确跳过不存在的本地图片。正式白名单、既有行和表结构均不修改。
+桌面上传消费校对后的冻结计划，只新增到官方动态或直播记录；旧 CLI
+保持独立预览/执行签名，不能扩大现行两表写入范围。
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ from toolbox.utils import PLATFORM_CN, sanitize_filename
 
 
 _WRITE_THREAD_LOCK = threading.Lock()
+_PROOFREAD_CONSUMED = set()
 
 
 @contextmanager
@@ -45,7 +46,7 @@ def _write_lock():
     """上传互斥：同进程线程锁 + 跨进程文件锁，抢占失败立即报错。
 
     桌面批量上传 / 单条试写 / 资产页单条上传与 WebUI 写回都经过
-    run() / write_lives()，统一在此拦截并发写入。
+    run() / write_lives() / run_proofread()，统一在此拦截并发写入。
     """
     if not _WRITE_THREAD_LOCK.acquire(blocking=False):
         raise ImportErrorDetail("另一个上传任务正在进行，请稍后再试")
@@ -2038,6 +2039,283 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
         raise
     save_history(note=(f"追加宣传图 {len(receipt['appended'])} 条"
                        if receipt["appended"] else ""))
+    return receipt
+
+
+def proofread_target_fields(target, *, client=None):
+    """Read target fields before review without giving the GUI auth ownership."""
+    validate_target(str(target.get("doc_key") or ""), str(target.get("tab_id") or ""))
+    if client is None:
+        import auth as auth_module
+        client = LocalImportClient(
+            ManagedAuth(lambda: auth_module.get_cookie("tcdoc_openapi")),
+            str(target["doc_key"]), str(target["tab_id"]))
+        client.connect()
+    if (str(client.doc_key), str(client.tab_id)) != (
+            str(target["doc_key"]), str(target["tab_id"])):
+        raise ImportErrorDetail("目标与中间层连接不一致")
+    return client.get_fields()
+
+
+def _proofread_client(payload, client=None):
+    from toolbox.tcdoc.proofreading import business
+
+    business.validate_handoff(payload)
+    target = payload["target"]
+    validate_target(str(target["doc_key"]), str(target["tab_id"]))
+    if client is None:
+        import auth as auth_module
+        client = LocalImportClient(
+            ManagedAuth(lambda: auth_module.get_cookie("tcdoc_openapi")),
+            str(target["doc_key"]), str(target["tab_id"]))
+        client.connect()
+    if (str(client.doc_key), str(client.tab_id)) != (
+            str(target["doc_key"]), str(target["tab_id"])):
+        raise ImportErrorDetail("校对目标与中间层连接不一致，请重新校对")
+    return client
+
+
+def _proofread_read(client):
+    try:
+        return client.get_fields(), client.get_records()
+    except Exception:
+        raise ImportErrorDetail("读取云端字段或记录失败，请重新比对；未自动重试") from None
+
+
+def proofread_cloud_preview(payload, *, client=None, cancel=None):
+    """Read-only comparison of a confirmed business plan with the live table."""
+    from toolbox.tcdoc.proofreading import business
+
+    business.validate_handoff(payload, cancel=cancel)
+    if payload["business"]["request"]["request_id"] in _PROOFREAD_CONSUMED:
+        raise ImportErrorDetail("这份校对结果已经执行过，请重新读取校对")
+    client = _proofread_client(payload, client)
+    fields, rows = _proofread_read(client)
+    return business.preview(payload, fields, rows, cancel=cancel)
+
+
+def _proofread_schema_unchanged(before, after, allowed_options):
+    """Allow only options created by preceding verified rows in this batch."""
+    if set(before) != set(after):
+        return False
+    for fid, old in before.items():
+        fresh = after[fid]
+        if any(old.get(key) != fresh.get(key)
+               for key in ("fieldID", "fieldTitle", "fieldType")):
+            return False
+        original = old.get("_options") or []
+        current = fresh.get("_options") or []
+        if [option for option in current if option in original] != original:
+            return False
+        extras = [option for option in current if option not in original]
+        names = [str(option.get("text") or "") for option in extras]
+        if (len(names) != len(set(names)) or any(
+                name not in allowed_options.get(old["fieldTitle"], set())
+                for name in names)):
+            return False
+    return True
+
+
+def _proofread_verify(row, values, kinds, images, image_groups):
+    from toolbox.tcdoc import openapi
+    legacy_kinds = {title: kind for title, kind in kinds.items() if kind not in (2, 3)}
+    checks = verify(row, values, legacy_kinds, images, image_groups)
+    saved = row.get("values") or {}
+    for title, kind in kinds.items():
+        if kind in (2, 3):
+            field = {"fieldType": kind}
+            checks[title] = (openapi.value_key(field, saved.get(title)) ==
+                             openapi.value_key(field, values.get(title)))
+    return checks
+
+
+def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None,
+                  client=None, emit=None, cancel=None):
+    """Write only frozen reviewed values, under the existing cross-process lock.
+
+    Legacy defaults, downloads and comment rendering belong before review. This
+    writer never calls make_plan, field_maps, or a media preparation function.
+    A request is consumed at the first remote write attempt, including images.
+    """
+    from toolbox import sync_refresh
+    from toolbox.tcdoc.proofreading import business
+
+    emit = emit or (lambda event: None)
+    payload, cloud_preview = copy.deepcopy(payload), copy.deepcopy(cloud_preview)
+    business.validate_handoff(payload, cancel=cancel)
+    request = payload["business"]["request"]
+    request_id = str(request["request_id"])
+    client = _proofread_client(payload, client)
+    receipt = {"phase": "complete", "apply": True,
+               "doc_key": client.doc_key, "tab_id": client.tab_id,
+               "request_id": request_id, "rows_before": 0, "rows_after": 0,
+               "added": [], "skipped": [], "uploaded_images": 0,
+               "uploaded_comment_images": 0, "missing_images": 0,
+               "updated": 0, "deleted": 0, "verified": True,
+               "unknown_record_outcome": False, "cancelled": False,
+               "created_options": {}}
+    attempted = False
+    history_remark = ""
+
+    def check():
+        if cancel and cancel():
+            receipt["cancelled"] = True
+            raise InterruptedError("上传已取消，已完成的记录保留，请重新校对")
+
+    def gate():
+        allowed, why = sync_refresh.upload_allowed()
+        if not allowed:
+            raise ImportErrorDetail(str(why))
+
+    def begin_attempt():
+        nonlocal attempted
+        if not attempted:
+            gate()
+            # invalidate() may swallow storage errors. Verify the gate is really
+            # stale before the first remote side effect; otherwise do not write.
+            sync_refresh.invalidate("校对业务上传即将提交")
+            if sync_refresh.is_fresh()[0]:
+                raise ImportErrorDetail("刷新凭证无法作废，未提交云端操作；请检查本地存储")
+            _PROOFREAD_CONSUMED.add(request_id)
+        attempted = True
+
+    def history(status, note=""):
+        try:
+            push_history.record(
+                tab_name=str(payload["target"].get("tab_name") or ""),
+                tab_id=client.tab_id, doc_key=client.doc_key,
+                profile=request["profile"], source=request["source"], status=status,
+                added=len(receipt["added"]), skipped=len(receipt["skipped"]),
+                images=receipt["uploaded_images"],
+                failed=sum(not item["verified"] for item in receipt["added"]),
+                record_ids=[item["record_id"] for item in receipt["added"]],
+                remark=history_remark, note=note)
+        except Exception:
+            receipt["history_warning"] = "云端结果已保留，本地推送历史保存失败"
+
+    check()
+    gate()
+    with _write_lock():
+        try:
+            check()
+            gate()
+            if request_id in _PROOFREAD_CONSUMED:
+                raise ImportErrorDetail("这份校对结果已经执行过，请重新读取校对")
+            fields, rows = _proofread_read(client)
+            entries = business.validate_selected(
+                payload, cloud_preview, fields, rows, selected_ids,
+                approved_options=approved_options, cancel=cancel)
+            remark_title = next((title for title, fid in payload["mapping"].items()
+                                 if fid == request.get("remark_field_id")), "")
+            if remark_title:
+                history_remark = next(("".join(str(part.get("text") or "")
+                                              for part in entry["values"].get(remark_title, [])
+                                              if isinstance(part, dict))
+                                       for entry in entries if entry["operation"] == "add"), "")
+            receipt["rows_before"] = receipt["rows_after"] = len(rows)
+            allowed_created = {}
+            baseline = cloud_preview["schema"]
+
+            def recheck(entry):
+                check()
+                current_fields, current_rows = _proofread_read(client)
+                fresh = business.preview(payload, current_fields, current_rows, cancel=cancel)
+                current = next((action for action in fresh["actions"]
+                                if action["source_id"] == entry["source_id"]), {})
+                if (not _proofread_schema_unchanged(baseline, fresh["schema"], allowed_created)
+                        or current.get("review_fingerprint", current.get("fingerprint")) !=
+                        entry.get("review_fingerprint", entry.get("fingerprint"))):
+                    raise ImportErrorDetail("云端字段、选项或当前行匹配已变化，已停止；请重新校对")
+                check()
+                return current_rows
+
+            for index, entry in enumerate(entries):
+                check()
+                if index:
+                    recheck(entry)
+                if entry["operation"] == "skip":
+                    receipt["skipped"].append({
+                        key: copy.deepcopy(entry.get(key))
+                        for key in ("source_id", "key", "title", "record_ids")})
+                    continue
+                values = copy.deepcopy(entry["values"])
+                groups = entry["image_groups"]
+                for title, images in groups.items():
+                    tickets = []
+                    for image in images:
+                        check()
+                        image.read_verified()
+                        begin_attempt()
+                        try:
+                            ticket = client.upload_image(image)
+                        except Exception:
+                            raise UnknownWriteResult("图片上传结果无法确认，已停止且不会自动重试；请人工核对") from None
+                        tickets.append({"imageID": ticket})
+                        receipt["uploaded_images"] += 1
+                        is_comment = any(image is candidate for candidate in entry["comment_images"])
+                        receipt["uploaded_comment_images"] += int(is_comment)
+                        emit({"phase": "image_uploaded", "key": entry["key"],
+                              "name": image.upload_name, "kind": "comment" if is_comment else "cover"})
+                    if tickets:
+                        values[title] = tickets
+                # Uploads may take time; another cloud editor is not bound by our lock.
+                recheck(entry)
+                check()
+                begin_attempt()
+                try:
+                    rid = client.add_record(values)
+                    if not isinstance(rid, str) or not rid:
+                        raise UnknownWriteResult("新增回执缺少记录身份")
+                    added = {"source_id": entry["source_id"], "key": entry["key"],
+                             "title": entry["title"], "record_id": rid,
+                             "verified": False, "image_count": sum(map(len, groups.values())),
+                             "cover_image_count": len(entry["images"]),
+                             "comment_image_count": len(entry["comment_images"]),
+                             "checks": {}}
+                    receipt["added"].append(added)
+                    emit({"phase": "record_created", **added})
+                    fresh = client.get_records()
+                    matches = [row for row in fresh if str(row.get("recordID") or "") == rid]
+                    if len(matches) != 1:
+                        raise UnknownWriteResult("新增记录未能唯一读回")
+                    checks = _proofread_verify(matches[0], values, entry["kinds"], entry["images"], groups)
+                    saved_preview = business.preview(payload, client.get_fields(), fresh)
+                    saved_action = next((action for action in saved_preview["actions"]
+                                         if action["source_id"] == entry["source_id"]), {})
+                    checks["唯一对应"] = saved_action.get("record_ids") == [rid]
+                    added.update({"verified": bool(checks) and all(checks.values()), "checks": checks})
+                    receipt["rows_after"] = len(fresh)
+                    emit({"phase": "readback", **added})
+                    if not added["verified"]:
+                        raise UnknownWriteResult("新增记录读回内容不一致")
+                except Exception:
+                    raise UnknownWriteResult("新增结果未能确认，已停止且不会自动重试；请到腾讯文档核对") from None
+                created_now = {title: [name for name in names
+                                       if name not in allowed_created.get(title, set())]
+                               for title, names in entry["created_options"].items()}
+                for title, names in entry["created_options"].items():
+                    allowed_created.setdefault(title, set()).update(names)
+                    receipt["created_options"].setdefault(title, []).extend(
+                        name for name in names if name not in receipt["created_options"][title])
+                added["created_options"] = {title: names for title, names in created_now.items() if names}
+                receipt["missing_images"] += len(entry.get("missing_slots") or [])
+            _PROOFREAD_CONSUMED.add(request_id)
+        except Exception as exc:
+            receipt["verified"] = False
+            receipt["unknown_record_outcome"] = isinstance(exc, UnknownWriteResult)
+            exc.receipt = copy.deepcopy(receipt)
+            emit({**receipt, "phase": "stopped", "error": str(exc)})
+            if attempted:
+                history("失败", str(exc))
+            raise
+        finally:
+            if attempted:
+                # Invalidate before releasing the shared lock, even on cancel/unknown.
+                try:
+                    sync_refresh.invalidate("校对业务上传已尝试，需重新刷新后再写")
+                except Exception:
+                    receipt["refresh_warning"] = "刷新凭证再次作废失败；本次请求已消费，请人工检查"
+    history("成功")
     return receipt
 
 
