@@ -16,7 +16,7 @@
 
     root.appendChild(tabs); root.appendChild(panel); root.appendChild(jobs);
     root.appendChild(h('div', { class: 'muted small', style: 'margin-top:12px' },
-      'Windows 桌面端的微信统一检测窗口集中提供检测模式、同意项、状态、视频结果列表与下载操作；公众号页面仅保留文章功能。默认只读本机视频缓存，勾选统一代理后同时检测公众号阅读信息并尝试补全视频名称和作者。正常关闭检测窗口前先停止捕获并确认清理，下载与内存中的结果保留，重开窗口可继续查看和下载。WebUI 不提供捕获启停或视频下载接口。'));
+      'Windows 桌面端在公众号页面右侧的统一面板提供检测模式、同意项、状态、视频结果列表与下载操作，左侧保留文章功能。默认只读本机视频缓存，勾选统一代理后同时检测公众号阅读信息并尝试补全视频名称和作者。停止检测须等待清理确认，下载与内存中的结果保留，返回公众号页可继续查看和下载。WebUI 不提供捕获启停或视频下载接口。'));
     [['links', '链接导出'], ['accounts', '公众号资料'], ['articles', '文章归档']].forEach(function (item) {
       tabButtons[item[0]] = h('button', {
         class: 'tab', type: 'button', role: 'tab',
