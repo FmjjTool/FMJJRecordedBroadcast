@@ -20,20 +20,21 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from PIL import Image as PILImage
-from PySide6.QtCore import Qt, QPoint, QSize, QTimer, QUrl, Signal
+from PySide6.QtCore import Qt, QEvent, QPoint, QSize, QTimer, QUrl, Signal
 from PySide6.QtGui import QPixmap, QImage
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QFrame,
-    QGraphicsPixmapItem, QGraphicsScene, QGraphicsView, QGridLayout,
+    QFormLayout, QGraphicsPixmapItem, QGraphicsScene, QGraphicsView, QGridLayout,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu,
     QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
     QSlider, QSpinBox, QTabWidget, QTextEdit, QVBoxLayout, QWidget,
 )
 from PySide6.QtCore import QStandardPaths
 
-from gui_qt.common import icon_btn_style
+from gui_qt.common import FlowLayout, icon_btn_style
+from gui_qt.row_widgets import ElidedLabel
 from gui_qt import theme
 from gui_qt.navigation import line_icon
 
@@ -2155,24 +2156,30 @@ class FileInfoPanel(QWidget):
     def _init_rename_tab(self):
         """重命名标签页：手动重命名 + 模板 + 自动重命名 + 分类词。"""
         self.rename_tab = QWidget(self.tab_widget)
-        self.rename_tab.setStyleSheet("background: transparent;")
+        self.rename_tab.setObjectName("mediaRenameTab")
+        self.rename_tab.setStyleSheet("QWidget#mediaRenameTab { background: transparent; }")
 
         rename_scroll = QScrollArea(self.rename_tab)
+        rename_scroll.setObjectName("mediaRenameScroll")
         rename_scroll.setWidgetResizable(True)
-        rename_scroll.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+        rename_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        rename_scroll.setStyleSheet(
+            "QScrollArea#mediaRenameScroll { background: transparent; border: none; }"
+        )
         rename_tab_layout = QVBoxLayout(self.rename_tab)
         rename_tab_layout.setContentsMargins(0, 0, 0, 0)
-        rename_tab_layout.addWidget(rename_scroll)
+        rename_tab_layout.setSpacing(8)
+        rename_tab_layout.addWidget(rename_scroll, 1)
 
         body = QWidget(rename_scroll)
-        body.setStyleSheet("background: transparent;")
+        body.setObjectName("mediaRenameBody")
+        body.setStyleSheet("QWidget#mediaRenameBody { background: transparent; }")
         rename_layout = QVBoxLayout(body)
         rename_layout.setContentsMargins(6, 8, 6, 8)
         rename_layout.setSpacing(6)
         rename_scroll.setWidget(body)
 
-        self.current_name_label = QLabel("当前文件: -", body)
-        self.current_name_label.setWordWrap(True)
+        self.current_name_label = ElidedLabel("当前文件: -", body)
         self.current_name_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse
         )
@@ -2180,30 +2187,51 @@ class FileInfoPanel(QWidget):
         rename_layout.addWidget(self.current_name_label)
 
         self.rename_input = QLineEdit(body)
-        self.rename_input.setPlaceholderText("输入新文件名（可不带扩展名）")
-        rename_layout.addWidget(self.rename_input)
+        self.rename_input.setPlaceholderText("可不带扩展名")
+        name_form = QFormLayout()
+        name_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        name_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        name_form.addRow("新文件名", self.rename_input)
+        rename_layout.addLayout(name_form)
+
+        rename_layout.addSpacing(8)
+        template_title = QLabel("命名模板", body)
+        template_title.setProperty("role", "sectionTitle")
+        rename_layout.addWidget(template_title)
+        template_form = QFormLayout()
+        template_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        template_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        template_form.setHorizontalSpacing(8)
+        template_form.setVerticalSpacing(6)
 
         template_use_layout = QHBoxLayout()
         self.template_combo = QComboBox(body)
+        self.template_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.template_combo.setMinimumContentsLength(6)
+        self.template_combo.currentTextChanged.connect(self.template_combo.setToolTip)
         self.template_combo.addItem("选择模板")
         template_use_layout.addWidget(self.template_combo, 1)
 
         apply_template_btn = QPushButton("套用", body)
         apply_template_btn.clicked.connect(self._on_apply_template)
         template_use_layout.addWidget(apply_template_btn)
-        rename_layout.addLayout(template_use_layout)
+        template_form.addRow("模板", template_use_layout)
 
         self.template_name_input = QLineEdit(body)
         self.template_name_input.setPlaceholderText("新模板名称")
-        rename_layout.addWidget(self.template_name_input)
+        template_form.addRow("名称", self.template_name_input)
 
         self.template_pattern_input = QLineEdit(body)
         self.template_pattern_input.setPlaceholderText(
-            "模板内容，如 {source_name}_{captured_time}_精选"
+            "{source_name}_{date}_精选"
         )
-        rename_layout.addWidget(self.template_pattern_input)
+        template_form.addRow("规则", self.template_pattern_input)
+        rename_layout.addLayout(template_form)
 
         template_edit_layout = QHBoxLayout()
+        template_edit_layout.setSpacing(8)
         save_template_btn = QPushButton("保存模板", body)
         save_template_btn.clicked.connect(self._on_save_template)
         template_edit_layout.addWidget(save_template_btn)
@@ -2213,12 +2241,13 @@ class FileInfoPanel(QWidget):
         template_edit_layout.addWidget(delete_template_btn)
         rename_layout.addLayout(template_edit_layout)
 
-        template_hint = QLabel("模板与自动重命名使用同一套占位符（见下方可复制列表）", body)
+        template_hint = QLabel("模板和自动改名共用下方占位符。", body)
         template_hint.setWordWrap(True)
         template_hint.setProperty("role", "caption")
         rename_layout.addWidget(template_hint)
 
-        auto_title = QLabel("自动重命名（分类后）", body)
+        rename_layout.addSpacing(8)
+        auto_title = QLabel("分类后自动改名", body)
         auto_title.setProperty("role", "sectionTitle")
         rename_layout.addWidget(auto_title)
 
@@ -2232,64 +2261,66 @@ class FileInfoPanel(QWidget):
         self.auto_rename_fields_input.setPlaceholderText(
             "模板，如 {source_name}_{captured_time}_精选"
         )
-        rename_layout.addWidget(self.auto_rename_fields_input)
+        auto_form = QFormLayout()
+        auto_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        auto_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        auto_form.addRow("规则", self.auto_rename_fields_input)
+        rename_layout.addLayout(auto_form)
 
         auto_hint = QLabel(
-            "占位符必须是英文并用 {} 包裹；其余内容按普通文本原样保留", body
+            "占位符用 {} 包裹，其他文字原样保留；重名时自动加 (1)/(2) 后缀。", body
         )
         auto_hint.setWordWrap(True)
         auto_hint.setProperty("role", "caption")
         rename_layout.addWidget(auto_hint)
 
-        fields_hint = QLabel("点击下方占位符可直接复制：", body)
-        fields_hint.setWordWrap(True)
-        fields_hint.setProperty("role", "caption")
+        save_auto_btn = QPushButton("保存自动改名配置", body)
+        save_auto_btn.clicked.connect(self._on_save_auto_rename_config)
+        rename_layout.addWidget(save_auto_btn)
+
+        rename_layout.addSpacing(8)
+        fields_hint = QLabel("可用占位符 · 点击复制", body)
+        fields_hint.setProperty("role", "sectionTitle")
         rename_layout.addWidget(fields_hint)
 
         self.auto_token_search_input = QLineEdit(body)
         self.auto_token_search_input.setPlaceholderText(
-            "搜索占位符，如 time / source / 分辨率"
+            "time / source / 分辨率"
         )
         self.auto_token_search_input.textChanged.connect(
             self._on_auto_token_search_changed
         )
-        rename_layout.addWidget(self.auto_token_search_input)
+        token_search_form = QFormLayout()
+        token_search_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        token_search_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        token_search_form.addRow("搜索", self.auto_token_search_input)
+        rename_layout.addLayout(token_search_form)
 
         self.auto_token_panel = QWidget(body)
-        self.auto_token_panel.setStyleSheet("background: transparent;")
-        self.auto_token_layout = QGridLayout(self.auto_token_panel)
-        self.auto_token_layout.setContentsMargins(0, 0, 0, 0)
-        self.auto_token_layout.setHorizontalSpacing(8)
-        self.auto_token_layout.setVerticalSpacing(6)
+        self.auto_token_panel.setObjectName("mediaRenameTokens")
+        self.auto_token_panel.setStyleSheet("QWidget#mediaRenameTokens { background: transparent; }")
+        self.auto_token_layout = FlowLayout(self.auto_token_panel, spacing=6)
         self._auto_token_items: List[tuple] = []
 
-        token_cols = 3
-        for i, (token, desc) in enumerate(self.AUTO_RENAME_TOKEN_HELP):
-            row = i // token_cols
-            col = i % token_cols
+        for token, desc in self.AUTO_RENAME_TOKEN_HELP:
             token_btn = QPushButton(f"{{{token}}}", self.auto_token_panel)
             token_btn.setProperty("variant", "ghost")
-            token_btn.setStyleSheet("padding: 2px 6px; font-size: 11px;")
+            token_btn.setStyleSheet("padding: 4px 8px; font-size: 12px;")
             token_btn.setToolTip(f"{desc}\n点击可复制")
             token_btn.clicked.connect(
                 lambda _, t=token: self._copy_auto_rename_token(t)
             )
-            self.auto_token_layout.addWidget(token_btn, row, col)
+            self.auto_token_layout.addWidget(token_btn)
             self._auto_token_items.append((token, desc, token_btn))
 
         rename_layout.addWidget(self.auto_token_panel)
 
-        invalid_hint = QLabel(
-            "示例: {source_name}_{captured_time}_raw；重复文件名会自动加 (1)/(2) 后缀", body
-        )
-        invalid_hint.setWordWrap(True)
-        invalid_hint.setProperty("role", "caption")
-        rename_layout.addWidget(invalid_hint)
+        self.auto_token_empty = QLabel("没有匹配的占位符", body)
+        self.auto_token_empty.setProperty("role", "caption")
+        self.auto_token_empty.hide()
+        rename_layout.addWidget(self.auto_token_empty)
 
-        save_auto_btn = QPushButton("保存自动重命名配置", body)
-        save_auto_btn.clicked.connect(self._on_save_auto_rename_config)
-        rename_layout.addWidget(save_auto_btn)
-
+        rename_layout.addSpacing(8)
         tag_title = QLabel("分类词", body)
         tag_title.setProperty("role", "sectionTitle")
         rename_layout.addWidget(tag_title)
@@ -2297,7 +2328,7 @@ class FileInfoPanel(QWidget):
         tag_edit_layout = QHBoxLayout()
         self.tag_input = QLineEdit(body)
         self.tag_input.setPlaceholderText(
-            "新增分类词（自动加前缀_），如 风景 / 人物 / 封茗囧菌"
+            "如 风景 / 人物（自动加 _）"
         )
         self.tag_input.returnPressed.connect(self._on_add_tag)
         tag_edit_layout.addWidget(self.tag_input, 1)
@@ -2306,29 +2337,36 @@ class FileInfoPanel(QWidget):
         add_tag_btn.setProperty("variant", "secondary")
         add_tag_btn.clicked.connect(self._on_add_tag)
         tag_edit_layout.addWidget(add_tag_btn)
-        rename_layout.addLayout(tag_edit_layout)
+        tag_form = QFormLayout()
+        tag_form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        tag_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
+        tag_form.addRow("新词", tag_edit_layout)
+        rename_layout.addLayout(tag_form)
 
         self.tag_scroll = QScrollArea(body)
+        self.tag_scroll.setObjectName("mediaRenameTagsScroll")
         self.tag_scroll.setWidgetResizable(True)
+        self.tag_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.tag_scroll.setFixedHeight(130)
         self.tag_scroll.setStyleSheet(
-            "QScrollArea { background: transparent; border: 1px solid palette(shadow);"
+            "QScrollArea#mediaRenameTagsScroll { background: transparent; border: 1px solid palette(shadow);"
             " border-radius: 6px; }"
         )
         self.tag_panel = QWidget(self.tag_scroll)
-        self.tag_panel.setStyleSheet("background: transparent;")
-        self.tag_layout = QGridLayout(self.tag_panel)
+        self.tag_panel.setObjectName("mediaRenameTags")
+        self.tag_panel.setStyleSheet("QWidget#mediaRenameTags { background: transparent; }")
+        self.tag_layout = FlowLayout(self.tag_panel, spacing=6)
         self.tag_layout.setContentsMargins(4, 4, 4, 4)
-        self.tag_layout.setHorizontalSpacing(6)
-        self.tag_layout.setVerticalSpacing(6)
+        self._rename_tag_buttons: List[tuple] = []
         self.tag_scroll.setWidget(self.tag_panel)
+        self.tag_scroll.viewport().installEventFilter(self)
         rename_layout.addWidget(self.tag_scroll)
 
-        self.rename_btn = QPushButton("重命名当前文件", body)
+        self.rename_btn = QPushButton("重命名当前文件", self.rename_tab)
         self.rename_btn.setProperty("variant", "primary")
         self.rename_btn.clicked.connect(self._on_rename_clicked)
         self.rename_btn.setEnabled(False)
-        rename_layout.addWidget(self.rename_btn)
+        rename_tab_layout.addWidget(self.rename_btn)
 
         rename_layout.addStretch()
         self.tab_widget.addTab(self.rename_tab, "文件改名")
@@ -2542,11 +2580,13 @@ class FileInfoPanel(QWidget):
         """同步重命名区域显示"""
         if not file_path:
             self.current_name_label.setText("当前文件: -")
+            self.current_name_label.setToolTip("")
             self.rename_input.clear()
             self.rename_btn.setEnabled(False)
             return
 
         self.current_name_label.setText(f"当前文件: {file_path.name}")
+        self.current_name_label.setToolTip(file_path.name)
         self.rename_input.setText(file_path.stem)
         self.rename_btn.setEnabled(True)
 
@@ -2589,12 +2629,23 @@ class FileInfoPanel(QWidget):
     def _on_auto_token_search_changed(self, text: str):
         """按关键字筛选可用占位符（token/中文说明均可匹配）"""
         keyword = (text or "").strip().lower()
+        # 只把匹配项交给共享流式布局，隐藏项不占换行间距。
+        while self.auto_token_layout.count():
+            self.auto_token_layout.takeAt(0)
+        matched = False
         for token, desc, token_btn in self._auto_token_items:
             if not keyword:
                 visible = True
             else:
                 visible = (keyword in token.lower()) or (keyword in desc.lower())
             token_btn.setVisible(visible)
+            if visible:
+                self.auto_token_layout.addWidget(token_btn)
+                matched = True
+        self.auto_token_panel.setVisible(matched)
+        self.auto_token_empty.setVisible(not matched)
+        self.auto_token_layout.invalidate()
+        self.auto_token_panel.updateGeometry()
 
     def _on_apply_template(self):
         """套用模板到重命名输入框"""
@@ -2666,25 +2717,47 @@ class FileInfoPanel(QWidget):
         while self.tag_layout.count():
             item = self.tag_layout.takeAt(0)
             if item.widget():
+                item.widget().hide()
                 item.widget().deleteLater()
+        self._rename_tag_buttons.clear()
 
         if not self._rename_tags:
             hint = QLabel("暂无分类词，可在上方新增", self.tag_panel)
             hint.setProperty("role", "caption")
-            self.tag_layout.addWidget(hint, 0, 0)
+            self.tag_layout.addWidget(hint)
             return
 
-        max_cols = 3
-        for i, tag in enumerate(self._rename_tags):
-            row = i // max_cols
-            col = i % max_cols
+        for tag in self._rename_tags:
             btn = QPushButton(tag, self.tag_panel)
+            btn.setToolTip(f"{tag}\n点击追加，右键删除")
             btn.clicked.connect(lambda _, t=tag: self._append_tag_to_name(t))
             btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
             btn.customContextMenuRequested.connect(
                 lambda pos, t=tag, b=btn: self._show_tag_context_menu(b, t)
             )
-            self.tag_layout.addWidget(btn, row, col)
+            self.tag_layout.addWidget(btn)
+            self._rename_tag_buttons.append((tag, btn))
+        self._fit_tag_buttons()
+
+    def eventFilter(self, watched, event):
+        if watched is self.tag_scroll.viewport() and event.type() == QEvent.Type.Resize:
+            self._fit_tag_buttons()
+        return super().eventFilter(watched, event)
+
+    def _fit_tag_buttons(self):
+        """长分类词省略显示，完整值留在提示与操作参数中。"""
+        margins = self.tag_layout.contentsMargins()
+        width = max(1, self.tag_scroll.viewport().width() - margins.left() - margins.right())
+        for tag, button in self._rename_tag_buttons:
+            button.setText(tag)
+            metrics = button.fontMetrics()
+            padding = max(0, button.sizeHint().width() - metrics.horizontalAdvance(tag))
+            if button.sizeHint().width() > width:
+                button.setText(metrics.elidedText(
+                    tag, Qt.TextElideMode.ElideRight, max(0, width - padding - 2)
+                ))
+        self.tag_layout.invalidate()
+        self.tag_panel.updateGeometry()
 
     def _show_tag_context_menu(self, btn, tag: str):
         menu = QMenu(self)
