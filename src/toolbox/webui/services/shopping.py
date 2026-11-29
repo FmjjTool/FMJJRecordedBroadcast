@@ -194,6 +194,12 @@ class ShoppingService:
                     if getattr(error, "result", None) is not None:
                         task.result = error.result
                     if isinstance(error, TaobaoCancelled) or task.cancel_requested:
+                        if json_format and isinstance(task.result, dict):
+                            task.result = dict(task.result, cancelled=True, message=(
+                                f"任务已取消：已获取 {task.result.get('succeeded', 0)} 件详情，"
+                                f"失败 {task.result.get('failed', 0)} 件，"
+                                f"未执行 {task.result.get('skipped', 0)} 件；"
+                                "本次 JSON 未提供下载附件"))
                         raise JobCancelled() from None
                     raise
                 if task.cancel_requested:
