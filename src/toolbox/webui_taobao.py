@@ -591,9 +591,13 @@ class TaobaoExports:
             target = _below(workspace / ("淘宝商品详情_" + secrets.token_hex(6) + ".json"), workspace)
             if target.exists():
                 raise TaobaoExportError("JSON 附件已存在，请重新导出")
-            temporary = target.with_name("." + secrets.token_hex(8) + ".partial")
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                                 | getattr(os, "O_BINARY", 0))
+            temporary_candidate = target.with_name("." + secrets.token_hex(8) + ".partial")
+            try:
+                descriptor = os.open(temporary_candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                                     | getattr(os, "O_BINARY", 0))
+            except FileExistsError:
+                raise TaobaoExportError("JSON 临时附件已存在，请稍后重试") from None
+            temporary = temporary_candidate
             with os.fdopen(descriptor, "wb") as output_stream:
                 output_stream.write(data)
                 output_stream.flush()
@@ -601,8 +605,19 @@ class TaobaoExports:
             if _regular(temporary).st_size != len(data):
                 raise TaobaoExportError("JSON 附件写入校验失败，请稍后重试")
             checkpoint()
-            os.replace(temporary, target)
-            temporary = None
+            try:
+                os.link(temporary, target)
+            except FileExistsError:
+                raise TaobaoExportError("JSON 附件已存在，请重新导出") from None
+            except OSError:
+                raise TaobaoExportError("JSON 附件无法安全发布，请稍后重试") from None
+            try:
+                temporary.unlink()
+            except OSError:
+                # The linked target is complete; finally retries this owned temp path.
+                pass
+            else:
+                temporary = None
             if on_progress:
                 on_progress(result["message"], 1.0)
             return result, target
