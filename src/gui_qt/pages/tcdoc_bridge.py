@@ -723,7 +723,7 @@ class TcDocBridgePanel(QWidget):
         self.api_write_btn.clicked.connect(self._write_single_live)
         row2.addWidget(self.api_write_btn)
 
-        self.field_map_btn = QPushButton("校对字段")
+        self.field_map_btn = QPushButton("校对字段…")
         self.field_map_btn.setToolTip(
             "把当前目标表和内存候选行交给校对页，核对来源、字段规则与逐行最终值。")
         self.field_map_btn.clicked.connect(self._open_field_map)

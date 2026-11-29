@@ -6,7 +6,7 @@
 功能：
 - 文档下拉切换（每个文档独立记录），登录态统一由管理层持有（平台：腾讯文档）
 - 立即采集（纯 HTTP 接口），每次采集追加一行并算增量，各自出 Excel
-- 子页签顺序：校对 → 中间层同步 → 表格同步 → 历史记录 → 采集明细 → 修订记录 →
+- 校对由顶部按钮打开独立窗口；子页签顺序：中间层同步 → 表格同步 → 历史记录 → 采集明细 → 修订记录 →
   成员名单 → 文档管理
 - 中间层同步：比对本地已获取与当前表格，列出未上传条目，一键复制 TSV（不自动写入）；
   OpenAPI 凭证由统一管理入口维护（Client-Id / Access-Token / Open-Id）
@@ -639,6 +639,7 @@ class TcDocPage(BasePage):
         self._reload_doc_key = ""
         self.mapping_panel = None
         self.proofread_panel = None
+        self.proofread_window = None
         self._sheets = []
         self._rev_meta = None
         self._migrate_note = ""
@@ -679,6 +680,10 @@ class TcDocPage(BasePage):
         self.link_btn.clicked.connect(self._open_doc_url)
         row.addWidget(self.link_btn)
         row.addStretch(1)
+        self.proofread_btn = QPushButton("打开校对…")
+        self.proofread_btn.setToolTip("在独立窗口校对来源、字段规则和最终值；可缩放及最大化")
+        self.proofread_btn.clicked.connect(lambda *_: self.open_proofread())
+        row.addWidget(self.proofread_btn)
         cv.addLayout(row)
 
         actions = QHBoxLayout()
@@ -751,24 +756,24 @@ class TcDocPage(BasePage):
         cv.addWidget(self.latest_label)
         layout.addWidget(card)
 
-        # ---------- 子页签：校对 → 中间层同步 → 表格同步 / 历史 ----------
+        # ---------- 子页签：中间层同步 → 表格同步 / 历史 ----------
         self.tabs = QTabWidget()
         self._panel_builders = (
-            self._build_proofread_panel, self._build_bridge_panel, self._build_content_panel,
+            self._build_bridge_panel, self._build_content_panel,
             self._build_daily_panel, self._build_snapshot_panel,
             self._build_revision_tab, self._build_members_tab,
             self._build_doc_tab,
         )
-        for title in ("校对", "中间层同步", "表格同步", "指标历史", "采集明细",
+        for title in ("中间层同步", "表格同步", "指标历史", "采集明细",
                       "修订记录", "成员名单", "文档管理"):
             stack = QStackedWidget()
             skeleton = LoadingSkeleton(text="正在准备页面…")
             stack.addWidget(skeleton)
             self._skeletons[self.tabs.count()] = skeleton
             self.tabs.addTab(stack, title)
-        (self.proofread_tab_index, self.bridge_tab_index, self.content_tab_index, self.daily_tab_index,
+        (self.bridge_tab_index, self.content_tab_index, self.daily_tab_index,
          self.snapshot_tab_index, self.revision_tab_index, self.members_tab_index,
-         self.doc_tab_index) = range(8)
+         self.doc_tab_index) = range(7)
         self.tabs.currentChanged.connect(self._on_tab_changed)
         layout.addWidget(self.tabs, 1)
 
@@ -979,31 +984,39 @@ class TcDocPage(BasePage):
         layout.addWidget(self.bridge_stack, 1)
         return wrapper
 
-    def _build_proofread_panel(self):
-        from gui_qt.pages.tcdoc_proofread import TcDocProofreadPanel
-        self.proofread_panel = TcDocProofreadPanel(self)
-        return self.proofread_panel
-
     def open_proofread(self, target=None, rows=None):
-        panel = self._ensure_panel(self.proofread_tab_index)
+        if self._closed:
+            return
+        first_open = self.proofread_window is None
+        if first_open:
+            from gui_qt.pages.tcdoc_proofread import TcDocProofreadWindow
+            self.proofread_window = TcDocProofreadWindow(self)
+            self.proofread_panel = self.proofread_window.panel
+        panel = self.proofread_panel
+        self.proofread_window.present()
         if target is not None:
             if not panel.set_context(target, rows or []):
                 return
-        elif self.proofread_tab_index not in self._loaded_tabs:
+        elif first_open:
             panel.refresh()
-        self._loaded_tabs.add(self.proofread_tab_index)
-        self.tabs.setCurrentIndex(self.proofread_tab_index)
-        self._show_panel(self.proofread_tab_index)
 
     def open_tcdoc_cloud(self):
+        show_page = getattr(self.app, "show_page", None)
+        if callable(show_page):
+            show_page("tcdoc")
         self._ensure_panel(self.bridge_tab_index)
         self.tabs.setCurrentIndex(self.bridge_tab_index)
         self._show_panel(self.bridge_tab_index)
         self.bridge_mode_combo.setCurrentIndex(1)
         self.mapping_panel.mode_combo.setCurrentIndex(0)
         self.mapping_panel.set_doc(self.current_doc())
+        if self.proofread_window is not None:
+            self.proofread_window.hide()
 
     def accept_proofread(self, payload):
+        show_page = getattr(self.app, "show_page", None)
+        if callable(show_page):
+            show_page("tcdoc")
         self._ensure_panel(self.bridge_tab_index)
         target_key = (payload.get("target") or {}).get("doc_key")
         doc_index = self.doc_combo.findData(target_key)
@@ -1012,12 +1025,13 @@ class TcDocPage(BasePage):
             self.doc_combo.setCurrentIndex(doc_index)
             self.doc_combo.blockSignals(blocked)
             self._on_doc_changed(doc_index, refresh_active=False)
-            self._loaded_tabs.add(self.proofread_tab_index)
         if not self.mapping_panel.accept_proofread(payload):
             return False
         self.tabs.setCurrentIndex(self.bridge_tab_index)
         self._show_panel(self.bridge_tab_index)
         self.bridge_mode_combo.setCurrentIndex(1)
+        if self.proofread_window is not None:
+            self.proofread_window.hide()
         return True
 
     def invalidate_proofread_handoff(self):
@@ -1391,6 +1405,8 @@ class TcDocPage(BasePage):
             self.mapping_panel.shutdown()
         if self.proofread_panel is not None:
             self.proofread_panel.shutdown()
+        if self.proofread_window is not None:
+            self.proofread_window.hide()
 
     def _ensure_ready(self):
         """后台建库/迁移，让页面框架先显示；失败时下次进入可重试。"""
@@ -1705,11 +1721,7 @@ class TcDocPage(BasePage):
         if request is not None and request[0] == self._data_revision:
             return
         self._ensure_panel(index)
-        if index == self.proofread_tab_index:
-            self.proofread_panel.refresh()
-            self._show_panel(index)
-            self._loaded_tabs.add(index)
-        elif index == self.bridge_tab_index:
+        if index == self.bridge_tab_index:
             self.bridge_panel.refresh(
                 reload_targets=True, prefer_doc_key=(self.current_doc() or {}).get("key", ""))
             self._show_panel(index)

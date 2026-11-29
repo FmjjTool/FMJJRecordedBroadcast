@@ -6,10 +6,10 @@ import copy
 import json
 import threading
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel,
-    QLineEdit, QMessageBox, QProgressBar, QPushButton, QTableWidget,
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
+    QLineEdit, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -22,6 +22,81 @@ def _text(value) -> str:
     if isinstance(value, (dict, list)):
         return json.dumps(value, ensure_ascii=False, default=str)
     return "" if value is None else str(value)
+
+
+class _ProofreadOptionsScroll(QScrollArea):
+    """配置按当前文字高度展开；高度不足时才在本区滚动。"""
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        widget = self.widget()
+        if widget is not None:
+            height = widget.sizeHint().height()
+            if widget.hasHeightForWidth():
+                height = max(height, widget.heightForWidth(max(1, self.viewport().width())))
+            hint.setHeight(height + 2 * self.frameWidth())
+        return hint
+
+    def eventFilter(self, watched, event):
+        if watched is self.widget() and event.type() == QEvent.LayoutRequest:
+            self.updateGeometry()
+        return super().eventFilter(watched, event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            self.updateGeometry()
+
+
+class TcDocProofreadWindow(QDialog):
+    """复用校对面板的非模态工作窗口；关闭隐藏，保留本次会话。"""
+
+    def __init__(self, page):
+        super().__init__(page, Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint)
+        self.setWindowTitle("腾讯文档校对")
+        self.setWindowModality(Qt.NonModal)
+        self.setProperty("windowSurface", True)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self._presented = False
+        self.panel = TcDocProofreadPanel(page)
+        self.panel.layout().setContentsMargins(0, 0, 0, 0)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+        layout.addWidget(self.panel, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.button(QDialogButtonBox.Close).setText("关闭")
+        buttons.rejected.connect(self.hide)
+        self.panel.action_row.insertWidget(2, buttons)
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)
+            button.setDefault(False)
+        self.resize(1240, 820)
+        self.setMinimumSize(880, 560)
+
+    def present(self):
+        if not self._presented:
+            parent = self.parentWidget().window()
+            screen = parent.screen() or self.screen()
+            if screen is not None:
+                area = screen.availableGeometry()
+                width, height = max(420, area.width() - 32), max(300, area.height() - 64)
+                self.setMinimumSize(min(880, width), min(560, height))
+                self.resize(min(1240, width), min(820, height))
+                center = parent.frameGeometry().center() if parent.isVisible() else area.center()
+                x = max(area.left() + 16, min(center.x() - self.width() // 2,
+                                            area.right() - self.width() - 16))
+                y = max(area.top() + 16, min(center.y() - self.height() // 2,
+                                           area.bottom() - self.height() - 48))
+                self.move(x, y)
+            self._presented = True
+            self.showMaximized()
+        elif self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
 
 
 class TcDocProofreadPanel(QWidget):
@@ -165,7 +240,15 @@ class TcDocProofreadPanel(QWidget):
             lambda *_: self._invalidate("行对应关系已变化，请重新校对"))
         rows.addWidget(self.match_combo, 1)
         bar.addLayout(rows)
-        root.addWidget(toolbar)
+        self.options_scroll = _ProofreadOptionsScroll()
+        self.options_scroll.setWidgetResizable(True)
+        self.options_scroll.setFrameShape(QFrame.NoFrame)
+        self.options_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.options_scroll.setSizeAdjustPolicy(QScrollArea.AdjustToContents)
+        self.options_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        self.options_scroll.setMinimumHeight(100)
+        self.options_scroll.setWidget(toolbar)
+        root.addWidget(self.options_scroll)
         self.detail_tabs = QTabWidget()
         self.detail_tabs.setObjectName("tcdocProofreadDetails")
         self.detail_tabs.setStyleSheet(
@@ -188,6 +271,7 @@ class TcDocProofreadPanel(QWidget):
                 ("字段与规则", self.binding_table, "binding", self._render_bindings),
                 ("逐行结果", self.result_table, "result", self._render_results),
                 ("差异清单", self.action_table, "action", self._render_actions)):
+            table.setMinimumHeight(160)
             widget = QWidget()
             box = QVBoxLayout(widget)
             box.setContentsMargins(0, 8, 0, 0)
@@ -204,7 +288,7 @@ class TcDocProofreadPanel(QWidget):
         self.status = QLabel("正在准备来源目录")
         self.status.setWordWrap(True)
         root.addWidget(self.status)
-        footer = QHBoxLayout()
+        footer = self.action_row = QHBoxLayout()
         self.proof_check = QCheckBox("已核对字段、行名称和对应关系")
         self.proof_check.toggled.connect(self._update_buttons)
         footer.addWidget(self.proof_check, 1)
@@ -317,7 +401,8 @@ class TcDocProofreadPanel(QWidget):
                 self.target_info.setText("暂无腾讯表快照；请先到“表格同步”抓取目标表，再返回刷新目录")
             self._load_source()
 
-        self._run(lambda: (service.catalog(), service.targets(), service.list_plans()),
+        self._run(lambda: (service.catalog(), service.targets(cancel=self._cancel.is_set),
+                           service.list_plans()),
                   done, "正在读取业务来源、腾讯本地表快照与校对方案…")
 
     def _fill_plans(self, selected=""):

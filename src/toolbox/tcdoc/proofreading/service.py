@@ -309,7 +309,7 @@ def _decode_json(value, expected):
 def targets(*, roots=None, cancel=None, progress=None):
     """只读本地腾讯表快照；不调用会初始化或迁移数据库的 owner 入口。"""
     from toolbox.config_manager import EXPORT_CATEGORIES
-    from toolbox.tcdoc import openapi
+    from toolbox.tcdoc import config as tc_cfg, openapi
     from . import readers, sources
     context = sources.resolve_roots(roots)
     path = Path(context["export"]) / EXPORT_CATEGORIES["tcdoc"] / "tables.db"
@@ -322,8 +322,13 @@ def targets(*, roots=None, cancel=None, progress=None):
         if dataset.get("status") not in {"ready", "empty"}:
             raise ProofreadError(dataset.get("message") or "表格快照读取失败，请重新同步后重试")
         by_table[str(dataset.get("key", "")).split(":")[-1]] = dataset.get("rows", [])
+    raw_docs = context.get("convert", {}).get("tcdocs")
+    # 与 load_docs 保持 None/未配置回退、显式 [] 不恢复默认的口径；
+    # 仅取静态常量，避免只读校对通过配置 owner 触发目录探测或初始化。
+    if not isinstance(raw_docs, list):
+        raw_docs = tc_cfg.DEFAULT_DOCS
     doc_names = {str(d.get("key")): str(d.get("name") or d.get("key"))
-                 for d in context.get("convert", {}).get("tcdocs", []) if isinstance(d, dict)}
+                 for d in raw_docs if isinstance(d, dict)}
     doc_names.setdefault(openapi.WRITABLE_DOC_KEY, "封茗囧菌数据汇总库")
     records = {}
     for row in by_table.get("rows", []):
