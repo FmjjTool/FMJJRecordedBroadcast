@@ -25,6 +25,7 @@ import time
 from pathlib import Path
 
 import requests
+from toolbox.netdisk_progress import UploadProgress
 
 from . import sign as ysign
 
@@ -403,16 +404,7 @@ class Yun139Client:
                 cursor += part_length(index)
 
             sent = sum(part_length(i) for i in completed if 0 <= i < len(plan))
-
-            def report(done_bytes: int) -> None:
-                if on_progress is None:
-                    return
-                try:
-                    on_progress(min(done_bytes, size), size)
-                except Exception:  # noqa: BLE001
-                    pass
-
-            report(sent)
+            transfer = UploadProgress(size, completed=sent, callback=on_progress)
 
             # 先把待传分片的上传地址取齐，避免多个线程同时补取同一批
             for start in range(0, len(plan), 100):
@@ -438,7 +430,7 @@ class Yun139Client:
                             # 每次重建 reader：重试时旧 body 已经消费过，不能复用
                             with open(path, "rb") as handle:
                                 handle.seek(offsets[offset_index])
-                                body = _PartReader(handle, length)
+                                body = transfer.reader(handle, length, offset_index)
                                 extra = {"proxies": proxies} if proxies is not None else {}
                                 return self.session.put(
                                     url, data=body,
@@ -488,7 +480,7 @@ class Yun139Client:
                     done += 1
                 sent += length
                 _persist()
-                report(sent)
+                transfer.finish(offset_index, length)
 
             self._post("/file/complete", {
                 "contentHash": sha256, "contentHashAlgorithm": "SHA256",

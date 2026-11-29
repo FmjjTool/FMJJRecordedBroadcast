@@ -54,6 +54,7 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 import requests
+from toolbox.netdisk_progress import UploadProgress
 
 API_BASE = "https://webapi.115.com"
 NAV_URL = "https://my.115.com/?ct=ajax&ac=nav"
@@ -975,52 +976,26 @@ class Drive115Client:
         }
         url = f"https://{bucket}.{OSS_ENDPOINT}/{quote(obj, safe='/')}"
 
-        sent = {"done": 0}
+        transfer = UploadProgress(size, callback=on_progress)
 
-        class _Reader:
-            """给 requests 一个带长度、可进度回调的文件流（避免 chunked PUT）。"""
-
-            def __init__(self):
-                self._handle = open(path, "rb")
-
-            def __len__(self) -> int:
-                return size
-
-            def read(self, amount: int = -1) -> bytes:
-                chunk = self._handle.read(amount if amount and amount > 0 else 1024 * 1024)
-                if chunk:
-                    sent["done"] += len(chunk)
-                    if on_progress is not None:
-                        try:
-                            on_progress(min(sent["done"], size), size)
-                        except Exception:  # noqa: BLE001
-                            pass
-                return chunk
-
-            def close(self) -> None:
-                self._handle.close()
-
-        def _send(target, proxies=None):
+        def _send(proxies=None):
             extra = {"proxies": proxies} if proxies is not None else {}
-            return self.session.put(url, data=target, headers=headers,
-                                    timeout=(30, 600), **extra)
+            with open(path, "rb") as handle:
+                body = transfer.reader(handle, size, 0)
+                return self.session.put(url, data=body, headers=headers,
+                                        timeout=(30, 600), **extra)
 
-        reader = _Reader()
         try:
             try:
-                resp = _send(reader)
+                resp = _send()
             except (requests.exceptions.ProxyError, requests.exceptions.SSLError):
                 # 代理隧道异常（企业代理/本机代理对 OSS 域名回 502 或断 TLS）：
                 # 关掉旧流、进度归零，改直连从头重试一次
-                reader.close()
-                sent["done"] = 0
-                reader = _Reader()
-                resp = _send(reader, {"http": None, "https": None})
+                resp = _send({"http": None, "https": None})
         except (requests.RequestException, OSError) as exc:
             raise Drive115Error(-1, f"OSS 上传中断：{exc}", "/oss")
-        finally:
-            reader.close()
         if resp.status_code == 200:
+            transfer.finish(0, size)
             return
         body = (resp.text or "")[:300]
         raise Drive115Error(resp.status_code,

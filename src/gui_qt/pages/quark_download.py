@@ -22,14 +22,15 @@ from PySide6.QtGui import QGuiApplication, QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
     QFrame, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QSizePolicy, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QHeaderView, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
 from gui_qt import theme
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
+from gui_qt.pages.netdisk_progress import NetdiskProgress
 from gui_qt.toolbox_common import ElidedLabel, ToolSectionCard
 from toolbox import sevenzip
 from toolbox.quark import backup as qbackup
@@ -207,7 +208,7 @@ class QuarkDownloadPage(BasePage):
         local_row.addWidget(self.extract_cb)
         layout.addLayout(local_row)
 
-        # 第 3 行：动作 + 进度 + 状态
+        # 第 3 行放操作，文件统计与单文件传输各占一行。
         action_row = QHBoxLayout()
         action_row.setSpacing(6)
         self.download_btn = QPushButton("下载选中")
@@ -235,24 +236,12 @@ class QuarkDownloadPage(BasePage):
         self.stop_btn.clicked.connect(self._stop)
         action_row.addWidget(self.stop_btn)
 
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        self.progress.setTextVisible(True)
-        self.progress.setFixedHeight(16)
-        self.progress.setMinimumWidth(140)
-        self.progress.setToolTip("当前下载进度")
-        action_row.addWidget(self.progress, 1)
-
-        self.status_label = ElidedLabel("空闲", role="caption")
-        # 状态随可用宽度伸缩，窄窗口优先保留操作与进度；全文仍可悬停查看。
-        self.status_label.setSizePolicy(QSizePolicy.Policy.Preferred,
-                                        QSizePolicy.Policy.Preferred)
-        self.status_label.setMinimumWidth(80)
-        self.status_label.setMaximumWidth(240)
-        self.status_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        action_row.addWidget(self.status_label, 1)
+        action_row.addStretch(1)
         layout.addLayout(action_row)
+        self.transfer_progress = NetdiskProgress()
+        self.progress = self.transfer_progress.total_bar
+        self.status_label = self.transfer_progress.status
+        layout.addWidget(self.transfer_progress)
         return bar
 
     def _build_body(self) -> QHBoxLayout:
@@ -651,8 +640,7 @@ class QuarkDownloadPage(BasePage):
         self.folder_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
         self.provider_combo.setEnabled(False)
-        self.progress.setValue(0)
-        self.status_label.setText("准备中…")
+        self.transfer_progress.reset()
         self._append_log(f"开始{title}")
         auto_extract = self.extract_cb.isChecked()
         stop_event = self._stop_event
@@ -663,14 +651,16 @@ class QuarkDownloadPage(BasePage):
             downloader = qdownload.Downloader(
                 client, local,
                 on_progress=lambda *args: post_to_main(self._on_progress, *args),
+                on_batch_progress=lambda payload: post_to_main(self._on_batch_progress, payload),
                 on_log=lambda message: post_to_main(self._append_log, message),
                 stop_event=stop_event)
             items = items_provider(downloader)
             if not items:
+                post_to_main(self.transfer_progress.set_total, 0, 0)
                 post_to_main(self._append_log, "没有可下载的文件")
                 return []
             results = downloader.run(items)
-            if auto_extract:
+            if auto_extract and not stop_event.is_set():
                 self._extract_results(results, stop_event)
             return results
 
@@ -681,7 +671,7 @@ class QuarkDownloadPage(BasePage):
             self.stop_btn.setEnabled(False)
             self.provider_combo.setEnabled(True)
             if err:
-                self.status_label.setText("失败")
+                self.transfer_progress.finish("下载失败，请查看本次运行日志后重试")
                 self._append_log(f"下载异常终止：{err}")
                 self.app.toast(f"下载失败：{err}", "error")
                 return
@@ -689,10 +679,13 @@ class QuarkDownloadPage(BasePage):
             ok = [r for r in results if r.ok]
             failed = [r for r in results if not r.ok]
             total = sum(r.size for r in ok)
-            self.progress.setValue(100 if results else 0)
-            self.status_label.setText(
-                f"完成：成功 {len(ok)} · 失败 {len(failed)} · {qdownload.human_size(total)}")
-            if failed:
+            stopped = stop_event.is_set()
+            self.transfer_progress.finish(
+                f"{'已取消' if stopped else '已完成'}：成功 {len(ok)} · 失败 {len(failed)}"
+                f" · {qdownload.human_size(total)} · 保存到所选文件夹")
+            if stopped:
+                self.app.toast("下载已取消，已下载文件与续传进度保留", "info")
+            elif failed:
                 self.app.toast(f"下载完成，但有 {len(failed)} 个文件失败", "error")
             else:
                 self.app.toast(f"下载完成：{len(ok)} 个文件，{qdownload.human_size(total)}",
@@ -706,6 +699,8 @@ class QuarkDownloadPage(BasePage):
             post_to_main(self._append_log, "未找到 7-Zip，跳过自动解压")
             return
         for result in results:
+            if stop_event.is_set():
+                break
             if not result.ok or result.skipped:
                 continue
             path = result.local_path
@@ -723,17 +718,34 @@ class QuarkDownloadPage(BasePage):
                 post_to_main(self._append_log, f"解压失败：{result.name}：{exc}")
 
     def _on_progress(self, name: str, done: int, total: int, speed: float):
-        total = total or 0
-        percent = int(done * 100 / total) if total else 0
-        self.progress.setValue(max(0, min(100, percent)))
-        self.status_label.setText(
-            f"{name} · {qdownload.human_size(done)} / "
-            f"{qdownload.human_size(total) if total else '未知'} · "
-            f"{qdownload.human_speed(speed)}")
+        self.transfer_progress.set_file(done, total, speed)
+        # 相同文件名可来自不同子目录，使用批量事件中的完整相对路径。
+        self.status_label.setText(f"下载中 · {getattr(self, '_current_file', name)}")
+        if self._stop_event is not None and self._stop_event.is_set():
+            self.status_label.setText("正在停止…")
+
+    def _on_batch_progress(self, payload: dict):
+        self.transfer_progress.set_total(payload.get("processed_files", 0),
+                                         payload.get("total_files", 0))
+        phase = payload.get("phase")
+        if phase == "file_start":
+            self._current_file = payload.get("name", "")
+            self.transfer_progress.set_file(0, payload.get("size", 0), 0.0)
+            self.status_label.setText(f"准备下载 · {self._current_file}")
+        elif phase == "file_done":
+            if payload.get("ok"):
+                size = payload.get("size", 0)
+                self.transfer_progress.set_file(size, size, 0.0)
+                self.transfer_progress.file_bar.setRange(0, 100)
+                self.transfer_progress.file_bar.setValue(100)
+                label = "已跳过（已存在）" if payload.get("skipped") else "已下载"
+            else:
+                label = "已取消" if payload.get("cancelled") else "下载失败"
+            self.transfer_progress.settle_file(f"{label} · {payload.get('name', '')}")
 
     def _on_extract_progress(self, name: str, percent: int):
-        self.progress.setValue(max(0, min(100, int(percent))))
-        self.status_label.setText(f"解压中：{name} · {int(percent)}%")
+        self.transfer_progress.set_stage(f"解压中：{name} · {int(percent)}%", busy=False)
+        self.transfer_progress.file_bar.setValue(max(0, min(100, int(percent))))
 
     def _stop(self):
         if self._stop_event is not None:

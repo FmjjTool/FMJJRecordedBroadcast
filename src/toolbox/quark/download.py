@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -115,12 +116,13 @@ class Downloader:
     """一个任务一个实例；`stop_event` 置位后当前块结束即退出。"""
 
     def __init__(self, client: QuarkClient, local_root, on_progress=None,
-                 on_log=None, stop_event=None):
+                 on_log=None, stop_event=None, on_batch_progress=None):
         self.client = client
         self.local_root = Path(local_root)
         self.on_progress = on_progress
         self.on_log = on_log
         self.stop_event = stop_event
+        self.on_batch_progress = on_batch_progress
         self._link_cache: dict[str, str] = {}
 
     # ==================== 回调工具 ====================
@@ -141,6 +143,14 @@ class Downloader:
 
     def _stopped(self) -> bool:
         return self.stop_event is not None and self.stop_event.is_set()
+
+    def _batch_progress(self, **payload) -> None:
+        """批量状态独立于四参字节回调，兼容已有下载调用方。"""
+        if self.on_batch_progress is not None:
+            try:
+                self.on_batch_progress(payload)
+            except Exception:  # noqa: BLE001 - 展示回调不能中断下载
+                pass
 
     # ==================== 远端遍历 ====================
 
@@ -216,6 +226,7 @@ class Downloader:
             done = 0
         if done:
             self._log(f"从断点续传：{item.name}（已有 {human_size(done)}）")
+        self._progress(item.name, done, item.size, 0.0)
 
         attempt = 0
         speed = 0.0
@@ -224,6 +235,8 @@ class Downloader:
             if self._stopped():
                 raise DownloadError("已停止")
             try:
+                # 重试从实际落盘断点继续，已存在字节不进入本次速度采样。
+                done = part.stat().st_size if part.exists() else 0
                 url = self._link(item, refresh=attempt > 0)
                 done, speed = self._stream(url, part, item, done)
                 break
@@ -293,24 +306,34 @@ class Downloader:
             else:
                 mode = "wb"
 
-            started = time.time()
+            started = time.monotonic()
             base = done
+            samples = deque([(started, done)])
             total = item.size or 0
             if not total:
                 length = resp.headers.get("Content-Length")
                 if length and length.isdigit():
                     total = base + int(length)
             speed = 0.0
+            last_report = started
+            self._progress(item.name, done, total, speed)
             with open(part, mode) as handle:
                 for chunk in resp.iter_content(CHUNK):
                     if not chunk:
                         continue
                     handle.write(chunk)
                     done += len(chunk)
-                    elapsed = time.time() - started
-                    speed = (done - base) / elapsed if elapsed > 0.5 else 0.0
-                    self._progress(item.name, done, total or done, speed)
+                    now = time.monotonic()
+                    samples.append((now, done))
+                    while len(samples) > 2 and samples[1][0] < now - 2.0:
+                        samples.popleft()
+                    elapsed = now - samples[0][0]
+                    speed = (done - samples[0][1]) / elapsed if elapsed > 0 else 0.0
+                    if now - last_report >= 0.1 or (total and done >= total):
+                        self._progress(item.name, done, total, speed)
+                        last_report = now
                     if self._stopped():
+                        self._progress(item.name, done, total, 0.0)
                         raise DownloadError("已停止")
             return done, speed
 
@@ -319,10 +342,14 @@ class Downloader:
     def run(self, items: list[DownloadItem], overwrite: bool = False) -> list[DownloadResult]:
         results: list[DownloadResult] = []
         total = len(items)
+        processed = 0
+        self._batch_progress(phase="batch", processed_files=0, total_files=total)
         for index, item in enumerate(items, start=1):
             if self._stopped():
                 self._log(f"已停止（完成 {index - 1}/{total}）")
                 break
+            self._batch_progress(phase="file_start", processed_files=processed,
+                                 total_files=total, name=item.rel_path, size=item.size)
             self._log(f"[{index}/{total}] 开始：{item.rel_path}"
                       f"{' · ' + human_size(item.size) if item.size else ''}")
             try:
@@ -332,5 +359,13 @@ class Downloader:
             except Exception as exc:  # noqa: BLE001 - 三个后端的业务异常类型不同
                 result = DownloadResult(False, item.name, message=str(exc))
             results.append(result)
+            cancelled = self._stopped() and not result.ok
+            if not cancelled:
+                processed += 1
+            self._batch_progress(phase="file_done", processed_files=processed,
+                                 total_files=total, name=item.rel_path, size=result.size,
+                                 ok=result.ok, skipped=result.skipped, cancelled=cancelled)
             self._log(result.summary())
+        self._batch_progress(phase="done", processed_files=processed,
+                             total_files=total, cancelled=self._stopped())
         return results

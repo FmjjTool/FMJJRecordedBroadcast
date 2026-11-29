@@ -20,6 +20,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from toolbox.netdisk_progress import TransferSpeed
 
 from . import state
 from .config import Mapping, load_mappings
@@ -191,7 +192,7 @@ def _is_retryable(exc: Exception) -> bool:
 
 def _upload_with_retry(client, path, remote_dir: str, *, hashes, resume,
                        on_stage, on_progress, log, rel: str,
-                       attempts: int = 3):
+                       attempts: int = 3, stop_event=None):
     """上传一个文件，可恢复错误自动从断点重试（指数退避）。
 
     网页协议上传大文件最怕「跑到 90% 掉一次线整份重来」；这里配合 Provider
@@ -199,18 +200,26 @@ def _upload_with_retry(client, path, remote_dir: str, *, hashes, resume,
     """
     last: Exception | None = None
     for index in range(max(1, attempts)):
+        if stop_event is not None and stop_event.is_set():
+            raise RuntimeError("已手动停止")
         try:
             return client.upload_file(
                 path, remote_dir, hashes=hashes, resume=resume,
                 on_stage=on_stage, on_progress=on_progress)
         except Exception as exc:  # noqa: BLE001 - 分类后再决定是否重试
             last = exc
+            if stop_event is not None and stop_event.is_set():
+                raise
             if index >= attempts - 1 or not _is_retryable(exc):
                 raise
             delay = 3 * (2 ** index)
             _say(log, f"传输中断，{delay}s 后从断点重试（第 {index + 2}/{attempts} 次）："
                       f"{rel}  {exc}")
-            time.sleep(delay)
+            if stop_event is not None:
+                if stop_event.wait(delay):
+                    raise RuntimeError("已手动停止") from exc
+            else:
+                time.sleep(delay)
     if last is not None:
         raise last
     raise RuntimeError("上传未执行")
@@ -219,29 +228,41 @@ def _upload_with_retry(client, path, remote_dir: str, *, hashes, resume,
 # ==================== 单条映射 ====================
 
 def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
-                stop_event=None, force: bool = False) -> BackupResult:
+                stop_event=None, force: bool = False, *, _planned_files=None) -> BackupResult:
     """执行一条映射的备份，返回结果（不抛业务异常，鉴权失败写入 errors）。"""
     result = BackupResult(mapping_id=mapping.id, local_dir=mapping.local_dir,
                           remote_dir=mapping.remote_dir, started_at=_now())
+    files = (_planned_files if _planned_files is not None else
+             list(iter_files(mapping)) if mapping.local_dir else [])
+    result.scanned = len(files)
+    original_progress = progress
+
+    def progress(payload):
+        payload = dict(payload)
+        payload.setdefault("processed_files", result.uploaded + result.skipped + result.failed)
+        payload.setdefault("total_files", len(files))
+        payload.setdefault("speed", 0.0)
+        _emit(original_progress, **payload)
+
+    def setup_failed(message, detail=None):
+        result.ok = False
+        result.failed = len(files)
+        result.message = message
+        result.errors.append(detail or message)
+        result.finished_at = _now()
+        progress({"phase": "mapping_failed", "name": mapping.title(),
+                  "message": message, "percent": 100})
+        return result
 
     if not mapping.local_dir or not Path(mapping.local_dir).is_dir():
-        result.ok = False
-        result.message = "本地目录不存在"
-        result.errors.append(f"本地目录不存在：{mapping.local_dir or '(空)'}")
-        result.finished_at = _now()
-        return result
+        return setup_failed("本地目录不存在",
+                            f"本地目录不存在：{mapping.local_dir or '(空)'}")
     if not mapping.remote_dir:
-        result.ok = False
-        result.message = "未设置云端目录"
-        result.errors.append("未设置云端目标文件夹")
-        result.finished_at = _now()
-        return result
-
-    files = list(iter_files(mapping))
-    result.scanned = len(files)
+        return setup_failed("未设置云端目录", "未设置云端目标文件夹")
     if not files:
         result.finished_at = _now()
         result.message = "本地目录没有可备份的文件"
+        progress({"phase": "done", "current": 0, "total": 0, "percent": 100})
         return result
 
     _say(log, f"[{mapping.remote_dir}] 待处理 {len(files)} 个文件")
@@ -251,25 +272,13 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
             client = build_client(mapping.provider)
         if not getattr(client, "supports_upload", True):
             # 115 这类「只有浏览 + 下载」的后端：先明确拒绝，别建目录、别传文件
-            result.ok = False
-            result.message = (f"{mapping.provider_label()} 的上传还没接入，"
-                              f"当前只支持浏览与下载")
-            result.errors.append(result.message)
-            result.finished_at = _now()
-            return result
+            return setup_failed(f"{mapping.provider_label()} 的上传还没接入，"
+                                f"当前只支持浏览与下载")
         folder_fid = client.ensure_dir(mapping.remote_dir)
     except QuarkAuthError as exc:
-        result.ok = False
-        result.message = str(exc)
-        result.errors.append(str(exc))
-        result.finished_at = _now()
-        return result
+        return setup_failed(str(exc))
     except Exception as exc:  # noqa: BLE001 - 网络 / 接口错误
-        result.ok = False
-        result.message = f"连接{mapping.provider_label()}失败：{exc}"
-        result.errors.append(result.message)
-        result.finished_at = _now()
-        return result
+        return setup_failed(f"连接{mapping.provider_label()}失败：{exc}")
 
     remote_cache: dict[str, dict] = {}
     index_cache: dict[str, dict] = {}
@@ -282,6 +291,14 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
         except OSError:
             pass
     done_bytes = 0
+    active_sent = 0
+    speed_meter = TransferSpeed()
+
+    def file_done(rel, size, status):
+        progress({"phase": "file_done", "name": rel, "size": size,
+                  "sent": size if status != "failed" else 0,
+                  "status": status, "current": result.uploaded + result.skipped + result.failed,
+                  "total": total, "percent": _percent()})
 
     def _percent(sent_extra: int = 0) -> int:
         if total_bytes <= 0:
@@ -294,6 +311,7 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
         return index_cache[remote_dir]
 
     for index, (path, rel) in enumerate(files, start=1):
+        active_sent = 0
         if stop_event is not None and stop_event.is_set():
             result.message = "已手动停止"
             break
@@ -304,12 +322,14 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
         except OSError as exc:
             result.failed += 1
             result.errors.append(f"{rel}：读取失败 {exc}")
+            file_done(rel, 0, "failed")
             continue
 
         if mapping.max_file_mb and stat.st_size > mapping.max_file_mb * 1024 * 1024:
             result.skipped += 1
             done_bytes += stat.st_size
             _say(log, f"跳过（超过 {mapping.max_file_mb} MB）：{rel}")
+            file_done(rel, stat.st_size, "skipped")
             continue
 
         remote_dir = _remote_path(mapping, rel)
@@ -330,6 +350,7 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
         if not force and same_meta and cloud_size == stat.st_size:
             result.skipped += 1
             done_bytes += stat.st_size
+            file_done(rel, stat.st_size, "skipped")
             continue
 
         # 慢路径：算 md5 判内容。只有内容（或云端那一份）真的变了才重传
@@ -342,6 +363,7 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
             done_bytes += stat.st_size
             result.errors.append(f"{rel}：读取失败 {exc}")
             _say(log, f"校验失败：{rel}（{exc}）")
+            file_done(rel, stat.st_size, "failed")
             continue
 
         if not force and cloud_size == stat.st_size and (
@@ -352,9 +374,12 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
             result.skipped += 1
             done_bytes += stat.st_size
             _say(log, f"内容一致，跳过：{rel}")
+            file_done(rel, stat.st_size, "skipped")
             continue
 
         try:
+            speed_meter.reset()
+            active_sent = 0
             _emit(progress, phase="file", name=rel, sent=0, size=stat.st_size,
                   current=index - 1, total=total, percent=_percent())
             if stat.st_size >= 100 * 1024 * 1024:
@@ -375,16 +400,25 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
                                         stat.st_size, stat.st_mtime, remote_dir)
             if resume.load():
                 _say(log, f"从断点续传：{rel}")
+            def upload_progress(sent, size):
+                nonlocal active_sent
+                active_sent = max(0, min(int(sent), int(size)))
+                _emit(progress, phase="file", name=rel, sent=sent, size=size,
+                      current=index - 1, total=total, percent=_percent(sent),
+                      speed=speed_meter.sample(sent))
+
+            def upload_stage(stage, _name, size):
+                nonlocal active_sent
+                active_sent = 0
+                speed_meter.reset()
+                _emit(progress, phase=("hash" if stage == "hash" else "file"),
+                      name=rel, size=size, sent=0, current=index - 1,
+                      total=total, percent=_percent())
+
             info = _upload_with_retry(
                 client, path, remote_dir, hashes=(md5, sha1), resume=resume,
-                log=log, rel=rel,
-                on_stage=lambda stage, _name, _size, _rel=rel: _emit(
-                    progress, phase=("hash" if stage == "hash" else "file"),
-                    name=_rel, size=_size, sent=0, current=index - 1,
-                    total=total, percent=_percent()),
-                on_progress=lambda sent, size, _rel=rel: _emit(
-                    progress, phase="file", name=_rel, sent=sent, size=size,
-                    current=index - 1, total=total, percent=_percent(sent)),
+                log=log, rel=rel, stop_event=stop_event,
+                on_stage=upload_stage, on_progress=upload_progress,
             )
             state.put_record(mapping.id, str(path), remote_dir, stat.st_size,
                              stat.st_mtime, info.get("md5", md5), info.get("fid", ""))
@@ -393,15 +427,22 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
             result.uploaded += 1
             result.bytes += stat.st_size
             touched_dirs.add(remote_dir)
+            active_sent = 0
             note = "（秒传）" if info.get("instant") else ""
             _say(log, f"已上传{note}：{rel}  {human_size(stat.st_size)}")
+            file_done(rel, stat.st_size, "uploaded")
         except Exception as exc:  # noqa: BLE001 - 单个文件失败不打断整批
+            if stop_event is not None and stop_event.is_set():
+                result.message = "已手动停止"
+                break
             result.failed += 1
             done_bytes += stat.st_size
+            active_sent = 0
             message = f"{rel}：{exc}"
             result.errors.append(message)
             _say(log, f"上传失败：{message}")
             index_cache.pop(remote_dir, None)
+            file_done(rel, stat.st_size, "failed")
 
     result.finished_at = _now()
     _share_uploaded_folder(client, mapping, result, touched_dirs, log)
@@ -410,7 +451,10 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
         result.message = result.message or f"{result.failed} 个文件失败"
     elif not result.message:
         result.message = "完成"
-    _emit(progress, phase="done", current=total, total=total, percent=100, name="")
+    cancelled = stop_event is not None and stop_event.is_set()
+    processed = result.uploaded + result.skipped + result.failed
+    _emit(progress, phase="done", current=processed, total=total,
+          percent=_percent(active_sent) if cancelled else 100, name="", cancelled=cancelled)
     try:
         state.add_run(result)
     except Exception:  # noqa: BLE001 - 记录失败不影响备份结果
@@ -483,22 +527,37 @@ def run_all(mappings: list[Mapping] | None = None, progress=None, log=None,
              if m.enabled and m.local_dir]
     results: list[BackupResult] = []
     if not items:
+        _emit(progress, phase="done", processed_files=0, total_files=0,
+              percent=100, speed=0.0)
         return results
 
     clients: dict = {}
     auth_error: str = ""
     total = len(items)
+    # 一次扫描得到全批文件数，各映射复用相同清单，避免上传中总数跳动。
+    planned = [list(iter_files(mapping)) for mapping in items]
+    total_files = sum(len(files) for files in planned)
+    processed_files = 0
+
+    def fail_mapping(mapping, count, message):
+        nonlocal processed_files
+        failed = BackupResult(mapping_id=mapping.id, local_dir=mapping.local_dir,
+                              remote_dir=mapping.remote_dir, scanned=count, failed=count,
+                              started_at=_now(), finished_at=_now(), ok=False,
+                              message=message, errors=[message])
+        results.append(failed)
+        processed_files += count
+        _emit(progress, phase="mapping_failed", name=mapping.title(), message=message,
+              processed_files=processed_files, total_files=total_files, speed=0.0)
+
     for index, mapping in enumerate(items):
         if stop_event is not None and stop_event.is_set():
             break
         _emit(progress, phase="mapping", index=index, total=total,
-              name=mapping.title())
+              name=mapping.title(), processed_files=processed_files,
+              total_files=total_files, speed=0.0)
         if auth_error:
-            failed = BackupResult(mapping_id=mapping.id, local_dir=mapping.local_dir,
-                                  remote_dir=mapping.remote_dir, started_at=_now(),
-                                  finished_at=_now(), ok=False,
-                                  message=auth_error, errors=[auth_error])
-            results.append(failed)
+            fail_mapping(mapping, len(planned[index]), auth_error)
             continue
         try:
             provider = mapping.provider or "quark"
@@ -507,15 +566,24 @@ def run_all(mappings: list[Mapping] | None = None, progress=None, log=None,
             client = clients[provider]
         except QuarkAuthError as exc:
             auth_error = str(exc)
-            failed = BackupResult(mapping_id=mapping.id, local_dir=mapping.local_dir,
-                                  remote_dir=mapping.remote_dir, started_at=_now(),
-                                  finished_at=_now(), ok=False,
-                                  message=auth_error, errors=[auth_error])
-            results.append(failed)
+            fail_mapping(mapping, len(planned[index]), auth_error)
             _say(log, auth_error)
             continue
-        result = run_mapping(mapping, client=client, progress=progress, log=log,
-                             stop_event=stop_event, force=force)
+        offset = processed_files
+
+        def mapping_progress(payload):
+            nonlocal processed_files
+            payload = dict(payload)
+            processed_files = offset + int(payload.get("processed_files") or 0)
+            payload.update(processed_files=processed_files, total_files=total_files)
+            _emit(progress, **payload)
+
+        result = run_mapping(mapping, client=client, progress=mapping_progress, log=log,
+                             stop_event=stop_event, force=force,
+                             _planned_files=planned[index])
         results.append(result)
         _say(log, f"[{mapping.remote_dir}] {result.summary()}")
+    _emit(progress, phase="done", processed_files=processed_files,
+          total_files=total_files, speed=0.0,
+          cancelled=stop_event is not None and stop_event.is_set())
     return results

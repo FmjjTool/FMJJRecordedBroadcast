@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import threading
 import time
@@ -25,6 +26,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import requests
+from urllib3.filepost import encode_multipart_formdata
+
+from toolbox.netdisk_progress import UploadProgress
 
 BASE = "https://pan.baidu.com"
 # 官方客户端同款上传集群；单个节点网络/TLS 故障时按顺序切换，成功后固定使用
@@ -38,6 +42,30 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
 
 _AUTH_ERRNOS = {-6, -3, 2, 111, 116, 4}
+
+
+class _MultipartBody(io.BytesIO):
+    """保持 requests 原有单字段 multipart 格式，只计传输中的文件字节。"""
+
+    def __init__(self, blob: bytes, transfer, part_key):
+        payload, self.content_type = encode_multipart_formdata(
+            {"file": ("blob", blob)})
+        super().__init__(payload)
+        self._length = len(payload)
+        self._prefix = payload.index(b"\r\n\r\n") + 4
+        self._file_size = len(blob)
+        self._transfer = transfer
+        self._part_key = part_key
+        transfer.update(part_key, 0)
+
+    def __len__(self):
+        return self._length
+
+    def read(self, amount=-1):
+        chunk = super().read(amount)
+        self._transfer.update(
+            self._part_key, max(0, min(self._file_size, self.tell() - self._prefix)))
+        return chunk
 
 
 class BaiduError(RuntimeError):
@@ -350,16 +378,7 @@ class BaiduClient:
                 return max(0, min(BLOCK_SIZE, size - partseq * BLOCK_SIZE))
 
             sent = sum(part_length(i) for i in completed if 0 <= i < total_parts)
-
-            def report(done_bytes: int) -> None:
-                if on_progress is None:
-                    return
-                try:
-                    on_progress(min(done_bytes, size), size)
-                except Exception:  # noqa: BLE001
-                    pass
-
-            report(sent)
+            transfer = UploadProgress(size, completed=sent, callback=on_progress)
 
             def upload_part(partseq: int) -> tuple[int, int]:
                 with open(path, "rb") as handle:
@@ -372,12 +391,14 @@ class BaiduClient:
                     with self._pcs_lock:
                         base = PCS_HOSTS[self._pcs_index]
                     try:
-                        r = self.session.post(
-                            f"{base}/rest/2.0/pcs/superfile2",
-                            params={"method": "upload", "type": "tmpfile",
-                                    "path": remote_path, "uploadid": uploadid,
-                                    "partseq": partseq, "app_id": APP_ID},
-                            files={"file": ("blob", blob)}, timeout=PART_TIMEOUT)
+                        with _MultipartBody(blob, transfer, partseq) as body:
+                            r = self.session.post(
+                                f"{base}/rest/2.0/pcs/superfile2",
+                                params={"method": "upload", "type": "tmpfile",
+                                        "path": remote_path, "uploadid": uploadid,
+                                        "partseq": partseq, "app_id": APP_ID},
+                                data=body, headers={"Content-Type": body.content_type},
+                                timeout=PART_TIMEOUT)
                         if r.status_code == 200:
                             return partseq, len(blob)
                         if r.status_code < 500:
@@ -410,7 +431,7 @@ class BaiduClient:
                                 done += 1
                             sent += length
                             _persist()
-                            report(sent)
+                            transfer.finish(partseq, length)
                     except Exception:
                         for future in futures:
                             future.cancel()
@@ -423,7 +444,7 @@ class BaiduClient:
                         done += 1
                     sent += length
                     _persist()
-                    report(sent)
+                    transfer.finish(partseq, length)
 
             resp = self.session.post(f"{BASE}/api/create", data={
                 "path": remote_path, "size": size, "isdir": 0,

@@ -21,14 +21,15 @@ from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QGuiApplication, QPalette
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame,
-    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar,
-    QPushButton, QScrollArea, QSizePolicy, QSpinBox, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
+    QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from gui_qt import theme
 from gui_qt.common import icon_button, post_to_main, run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
+from gui_qt.pages.netdisk_progress import NetdiskProgress
 from gui_qt.toolbox_common import ElidedLabel, ToolSectionCard
 from toolbox.quark import backup as qbackup
 from toolbox.quark import config as qconfig
@@ -283,29 +284,10 @@ class QuarkBackupPage(BasePage):
         top.addWidget(self.lanes_combo, 0, Qt.AlignVCenter)
         outer.addLayout(top)
 
-        # 第二行：进度条 + 状态文字。单独占一行，窗口变窄时文件名才有完整宽度，
-        # 不会被按钮组挤成「1…中心单机-流程.mp4」这种看不清的形态。
-        bottom = QHBoxLayout()
-        bottom.setSpacing(8)
-        self.progress = QProgressBar()
-        self.progress.setRange(0, 100)
-        self.progress.setValue(0)
-        self.progress.setTextVisible(True)
-        self.progress.setFixedHeight(16)
-        self.progress.setMinimumWidth(120)
-        self.progress.setToolTip("当前备份进度")
-        bottom.addWidget(self.progress, 1)
-
-        self.progress_label = ElidedLabel("空闲", role="caption")
-        # ElidedLabel 默认 Ignored 策略会把最小宽度也忽略掉，进度条会把它挤出容器；
-        # 这里改成受控区间：至少 240 放得下「上传中 1/1 · 文件名」的前半段，最多 380。
-        self.progress_label.setSizePolicy(QSizePolicy.Policy.Preferred,
-                                         QSizePolicy.Policy.Preferred)
-        self.progress_label.setMinimumWidth(320)
-        self.progress_label.setMaximumWidth(420)
-        self.progress_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        bottom.addWidget(self.progress_label, 0)
-        outer.addLayout(bottom)
+        self.transfer_progress = NetdiskProgress()
+        self.progress = self.transfer_progress.total_bar
+        self.progress_label = self.transfer_progress.status
+        outer.addWidget(self.transfer_progress)
         return bar
 
     def _save_lanes(self, _index: int = 0):
@@ -538,8 +520,7 @@ class QuarkBackupPage(BasePage):
         self.run_btn.setEnabled(False)
         self.add_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
-        self.progress.setValue(0)
-        self.progress_label.setText("准备中…")
+        self.transfer_progress.reset()
         self._append_log(f"开始备份：{len(items)} 组映射")
         started = time.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -556,7 +537,7 @@ class QuarkBackupPage(BasePage):
             self.add_btn.setEnabled(True)
             self.stop_btn.setEnabled(False)
             if err:
-                self.progress_label.setText("失败")
+                self.transfer_progress.finish("备份失败，请查看本次运行日志后重试")
                 self._append_log(f"备份异常终止：{err}")
                 self.app.toast(f"备份失败：{err}", "error")
                 return
@@ -565,9 +546,12 @@ class QuarkBackupPage(BasePage):
             uploaded = sum(r.uploaded for r in results)
             skipped = sum(r.skipped for r in results)
             total_bytes = sum(r.bytes for r in results)
-            self.progress.setValue(100)
-            self.progress_label.setText(
-                f"完成：上传 {uploaded} · 跳过 {skipped} · {qbackup.human_size(total_bytes)}")
+            stopped = self._stop_event.is_set()
+            outcome = "已取消" if stopped else "备份失败" if failed else "已完成"
+            self.transfer_progress.finish(
+                f"{outcome}：上传 {uploaded} · 跳过 {skipped}"
+                f" · 失败 {sum(r.failed for r in results)} · {qbackup.human_size(total_bytes)}"
+                + (f" · {len(failed)} 组失败" if failed else ""))
             for result in results:
                 self._remember_result(result, started)
             shares = [r for r in results if r.share_url]
@@ -578,7 +562,9 @@ class QuarkBackupPage(BasePage):
                 QGuiApplication.clipboard().setText(
                     "\n".join(r.share_url for r in shares))
                 self.app.toast(f"已生成 {len(shares)} 条分享链接，已复制到剪贴板", "success")
-            if failed:
+            if stopped:
+                self.app.toast("备份已取消，已上传文件与续传进度保留", "info")
+            elif failed:
                 self.app.toast(f"备份完成，但有 {len(failed)} 组失败：{failed[0].message}", "error")
             else:
                 self.app.toast(
@@ -610,37 +596,42 @@ class QuarkBackupPage(BasePage):
             self.progress_label.setText("正在停止…")
             self.stop_btn.setEnabled(False)
 
-    @staticmethod
-    @staticmethod
-    def _short_name(name: str, limit: int = 60) -> str:
-        name = name or ""
-        return name if len(name) <= limit else name[:limit - 1] + "…"
-
     def _on_progress(self, payload: dict):
         if not isinstance(payload, dict):
             return
         phase = payload.get("phase")
-        percent = int(payload.get("percent") or 0)
-        self.progress.setValue(max(0, min(100, percent)))
-        name = self._short_name(payload.get("name") or "")
-        index = int(payload.get("current") or 0)
-        total = int(payload.get("total") or 0)
+        name = str(payload.get("name") or "")
+        if "total_files" in payload:
+            self.transfer_progress.set_total(payload.get("processed_files", 0),
+                                             payload["total_files"])
         if phase == "mapping":
-            self.progress.setFormat("%p%")
-            self.progress_label.setText(f"第 {index + 1}/{total} 组：{name}")
+            index = int(payload.get("index") or 0)
+            total = int(payload.get("total") or 0)
+            self.transfer_progress.set_stage(f"第 {index + 1}/{total} 组：{name}")
         elif phase == "hash":
-            # 序号挪进进度条，标签整段留给文件名，窄窗口下也能看清是哪个文件
-            self.progress.setFormat(f"{index + 1}/{total} · %p%")
-            self.progress_label.setText(f"校验中 · {name}")
+            self.transfer_progress.set_stage(f"校验中 · {name}")
         elif phase == "file":
-            self.progress.setFormat(f"{index + 1}/{total} · %p%")
+            self.transfer_progress.set_file(payload.get("sent", 0),
+                                            payload.get("size", 0),
+                                            payload.get("speed", 0.0))
             self.progress_label.setText(f"上传中 · {name}")
         elif phase == "run":
-            self.progress.setFormat("%p%")
-            self.progress_label.setText(f"{index}/{total} {name}")
+            self.transfer_progress.set_stage(f"准备上传 · {name}")
+        elif phase == "file_done":
+            status = payload.get("status")
+            if status in ("uploaded", "skipped"):
+                size = payload.get("size", 0)
+                self.transfer_progress.set_file(size, size, 0.0)
+                self.transfer_progress.file_bar.setRange(0, 100)
+                self.transfer_progress.file_bar.setValue(100)
+            label = {"uploaded": "已上传", "skipped": "已跳过"}.get(status, "上传失败")
+            self.transfer_progress.settle_file(f"{label} · {name}")
+        elif phase == "mapping_failed":
+            self.transfer_progress.set_stage(f"备份失败 · {name}", busy=False)
         elif phase == "done":
-            self.progress.setFormat("%p%")
             self.progress_label.setText("收尾中…")
+        if self._stop_event is not None and self._stop_event.is_set():
+            self.progress_label.setText("正在停止…")
 
     def _append_log(self, message: str):
         if not message:

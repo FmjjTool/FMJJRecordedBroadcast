@@ -49,6 +49,7 @@ from pathlib import Path
 import requests
 from requests.adapters import HTTPAdapter
 from requests.certs import where as _requests_ca_bundle
+from toolbox.netdisk_progress import UploadProgress
 
 from .config import SHARE_EXPIRED_TYPE
 
@@ -530,20 +531,23 @@ class QuarkClient:
         return urls, headers
 
     def _pds_put(self, url: str, signature: str, blob: bytes,
-                 extra_headers: dict | None = None) -> str:
+                 extra_headers: dict | None = None, *, transfer=None, part_key=0) -> str:
         """PUT 一个分片，返回 etag。签名过期由上层重新取地址后重试。"""
         headers = {"Content-Type": "application/json"}
         if extra_headers:
             headers.update(extra_headers)
         if signature:
             headers["Authorization"] = signature
+        def body():
+            return transfer.reader(blob, len(blob), part_key) if transfer is not None else blob
+
         try:
-            resp = self.session.put(url, data=blob, headers=headers,
+            resp = self.session.put(url, data=body(), headers=headers,
                                     timeout=PART_TIMEOUT)
         except (requests.exceptions.ProxyError, requests.exceptions.SSLError):
             # 代理隧道异常（企业代理/本机代理对对象存储域名回 502 或断 TLS）
             # 与云盘协议无关，直连通常能过；只在失败后降级
-            resp = self.session.put(url, data=blob, headers=headers,
+            resp = self.session.put(url, data=body(), headers=headers,
                                     timeout=PART_TIMEOUT,
                                     proxies={"http": None, "https": None})
         if resp.status_code not in (200, 201):
@@ -677,11 +681,7 @@ class QuarkClient:
                         "visible": self._wait_visible(parent_fid, path.name)}
 
         sent = sum(part_length(n) for n in etags if 1 <= n <= total)
-        if on_progress is not None:
-            try:
-                on_progress(min(sent, size), size)
-            except Exception:  # noqa: BLE001
-                pass
+        transfer = UploadProgress(size, completed=sent, callback=on_progress)
 
         pending = [n for n in range(1, total + 1) if n not in etags]
         upload_id = str(pre.get("upload_id") or "")
@@ -716,7 +716,8 @@ class QuarkClient:
                 handle.seek((number - 1) * part_size)
                 blob = handle.read(part_length(number))
             try:
-                return number, len(blob), self._pds_put(url, signature, blob, headers)
+                return number, len(blob), self._pds_put(
+                    url, signature, blob, headers, transfer=transfer, part_key=number)
             except QuarkError as exc:
                 if str(exc.code) != "SIGN_EXPIRED":
                     raise
@@ -726,18 +727,15 @@ class QuarkClient:
                 if not item.get("url"):
                     raise
                 return number, len(blob), self._pds_put(
-                    item["url"], item.get("signature") or "", blob, fresh_headers)
+                    item["url"], item.get("signature") or "", blob, fresh_headers,
+                    transfer=transfer, part_key=number)
 
         def _report_done(number: int, length: int, etag: str) -> None:
             nonlocal sent
             etags[number] = etag
             sent += length
             _persist()
-            if on_progress is not None:
-                try:
-                    on_progress(min(sent, size), size)
-                except Exception:  # noqa: BLE001
-                    pass
+            transfer.finish(number, length)
 
         # 按 50 片一批申请预签名地址（客户端同样批量），再并发上传这一批；
         # 逐片申请会把 getUploadUrls 打成高频请求，服务端容易限流。
@@ -802,7 +800,8 @@ class QuarkClient:
         return f"https://{pre['bucket']}.{host}"
 
     def _put_part(self, pre: dict, part_number: int, blob: bytes, mime: str,
-                  on_progress=None, sent_before: int = 0, total: int = 0) -> str:
+                  on_progress=None, sent_before: int = 0, total: int = 0,
+                  *, transfer=None) -> str:
         """上传一个分片。网络抖动/超时重试一次，避免 3 GB 文件因一片失败整份重来。"""
         last_error: Exception | None = None
         for attempt in range(2):
@@ -819,7 +818,8 @@ class QuarkClient:
                 resp = self.session.put(
                     f"{self._oss_base(pre)}/{obj_key}",
                     params={"partNumber": part_number, "uploadId": pre["upload_id"]},
-                    data=blob,
+                    data=(transfer.reader(blob, len(blob), part_number)
+                          if transfer is not None else blob),
                     headers={
                         "Authorization": auth_key,
                         "Content-Type": mime,
@@ -1158,22 +1158,13 @@ class QuarkClient:
                 return max(0, min(part_size, size - offset))
 
             sent = sum(part_length(number) for number in etags)
-
-            def report(done_bytes: int) -> None:
-                if on_progress is None:
-                    return
-                try:
-                    on_progress(min(done_bytes, size), size)
-                except Exception:  # noqa: BLE001
-                    pass
-
-            report(sent)
+            transfer = UploadProgress(size, completed=sent, callback=on_progress)
 
             def upload_part(number: int) -> tuple[int, int, str]:
                 with open(path, "rb") as handle:
                     handle.seek((number - 1) * part_size)
                     blob = handle.read(part_length(number))
-                etag = self._put_part(pre, number, blob, mime)
+                etag = self._put_part(pre, number, blob, mime, transfer=transfer)
                 return number, len(blob), etag
 
             pending = [n for n in range(1, total_parts + 1) if n not in etags]
@@ -1187,7 +1178,7 @@ class QuarkClient:
                             etags[number] = etag
                             sent += length
                             _persist()
-                            report(sent)
+                            transfer.finish(number, length)
                     except Exception:
                         for future in futures:
                             future.cancel()
@@ -1198,7 +1189,7 @@ class QuarkClient:
                     etags[done_number] = etag
                     sent += length
                     _persist()
-                    report(sent)
+                    transfer.finish(done_number, length)
             if etags:
                 self._commit(pre, [etags[n] for n in sorted(etags)])
             self._finish(pre)
