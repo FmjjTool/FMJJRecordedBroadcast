@@ -21,6 +21,7 @@ from typing import Callable
 _MAX_ENTRIES = 20000
 _MAX_FILES = 10000
 _MAX_ROWS = 500000
+_MAX_SCAN_SECONDS = 60
 _MAX_SETTINGS = 32 * 1024 * 1024
 _DATE_DIR = re.compile(r"^20\d{6}")
 _BLOCKED_DIRS = {"config", "logs", "cache", "__pycache__", "backup",
@@ -313,6 +314,81 @@ def _prefer(files, identity=None):
     return list(selected.values())
 
 
+def _collected_exports(root, cancel=None, progress=None):
+    """只发现采集导出；媒体/侧车不占额度，同作品按 JSON > MD > XLSX 计数。"""
+    from toolbox.platform_names import DIRECTORY_PLATFORM_NAMES
+
+    root = Path(root).absolute()
+    started = time.monotonic()
+
+    def check_scan():
+        _check(cancel)
+        if time.monotonic() - started > _MAX_SCAN_SECONDS:
+            raise SourceError("采集结果扫描超过时限，未返回不完整数据；请在原功能缩小归档范围后重读来源")
+
+    check_scan()
+    _safe(root, root)
+    if not root.exists():
+        return []
+    if not root.is_dir():
+        raise SourceError("来源位置不是目录")
+    legacy = {name.casefold() for name in (*DIRECTORY_PLATFORM_NAMES, *_PLATFORM_TABLES, "unknown")}
+    rank = {".json": 0, ".md": 1, ".xlsx": 2}
+    pending, selected, scanned, directories = [root], {}, 0, 0
+
+    def notify_scan():
+        _notify(progress, f"扫描采集结果：已检查 {scanned} 项，选中 {len(selected)} 个数据文件", scanned)
+
+    notify_scan()
+    while pending:
+        check_scan()
+        folder = pending.pop()
+        try:
+            with os.scandir(_safe(folder, root)) as handle:
+                for item in handle:
+                    check_scan()
+                    scanned += 1
+                    if scanned % 256 == 0:
+                        notify_scan()
+                    name = item.name.casefold()
+                    if name.startswith((".", "~$", "_")) or _SECRET_NAME.search(name) or name in _BLOCKED_DIRS:
+                        continue
+                    path = Path(item.path)
+                    # 旧中文目录是媒体目录；仅展开根层的新数据目录及旧英文平台目录。
+                    data_dir = folder == root and (
+                        (name.endswith("_文件") and bool(name[:-3])) or name in legacy)
+                    data_file = (path.suffix.lower() in rank
+                                 and not path.stem.casefold().endswith(("_raw", "_comments")))
+                    if not data_dir and not data_file:
+                        continue
+                    # 父目录已在打开前核验；候选拒绝链接，实际读取仍逐文件 _safe。
+                    if path.parent != folder:
+                        raise SourceError("来源文件越出已配置业务目录，未读取")
+                    if _linked(path):
+                        raise SourceError("来源目录含链接，未展开读取")
+                    if data_dir and item.is_dir(follow_symlinks=False):
+                        directories += 1
+                        if directories > _MAX_ENTRIES:
+                            raise SourceError(f"采集结果超过 {_MAX_ENTRIES} 个业务子目录上限，未返回不完整数据")
+                        pending.append(path)
+                    elif data_file and item.is_file(follow_symlinks=False):
+                        key = str(path.with_suffix("")).casefold()
+                        previous = selected.get(key)
+                        if previous is None or rank[path.suffix.lower()] < rank[previous.path.suffix.lower()]:
+                            selected[key] = _Input(path, root)
+                        if len(selected) > _MAX_FILES:
+                            raise SourceError(f"来源超过 {_MAX_FILES} 个业务文件上限，未返回不完整数据")
+            check_scan()
+        except InterruptedError:
+            raise
+        except OSError:
+            raise SourceError("业务目录不可读取，请检查访问权限或文件占用") from None
+    result = sorted(selected.values(), key=lambda item: str(item.path).casefold(), reverse=True)
+    check_scan()
+    notify_scan()
+    return result
+
+
 def _history(files, latest):
     history_parents = {item.path.parent for item in files if item.path.name not in latest}
     return [item for item in files if item.path.name not in latest or item.path.parent not in history_parents]
@@ -340,16 +416,14 @@ def _recording_roots(r):
     return list(dict.fromkeys(result))
 
 
-def _plan(sid, r, cancel):
+def _plan(sid, r, cancel, progress=None):
     """返回主数据、回退表示；未知目录不作为自动发现来源。"""
     export, config, convert = r["export"], r["config"], r["convert"]
     ext = lambda values: lambda p, parts: p.suffix.lower() in values
     if sid == "collected":
         root = export / "已获取数据"
         def fallback():
-            files = _files(root, 1, lambda p, _: p.suffix.lower() in {".json", ".xlsx", ".md"}
-                           and not p.stem.endswith(("_raw", "_comments")) and not p.name.startswith("_"), cancel)
-            return _prefer(files)
+            return _collected_exports(root, cancel, progress)
         return [_db(r, "collected.db", ("videos",), "作品主记录")], fallback
     if sid == "increment":
         item = _db(r, "increment.db", _PLATFORM_TABLES, "平台增量归档")
@@ -802,7 +876,7 @@ def load_source(source_id, *, roots=None, cancel=None, progress=None) -> list[di
     _check(cancel)
     try:
         r = _roots(roots)
-        primary, fallback = _plan(sid, r, cancel)
+        primary, fallback = _plan(sid, r, cancel, progress)
         result = _read(sid, primary, cancel, progress)
         if fallback and not any(item["rows"] and item["status"] in {"ready", "metadata"} for item in result):
             result += _read(sid, fallback() if callable(fallback) else fallback, cancel, progress)
