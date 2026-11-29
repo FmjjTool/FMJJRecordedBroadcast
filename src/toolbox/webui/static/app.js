@@ -9752,6 +9752,43 @@
     setLoading(root, '正在读取 QQ 群订阅列表…');
     api('/api/fangroups').then(function (data) {
       root.replaceChildren();
+      function copyGroupText(value, label) {
+        function fallbackCopy() {
+          var previousFocus = document.activeElement;
+          var field = h('textarea', { readonly: true, 'aria-hidden': 'true' });
+          field.value = value;
+          field.style.position = 'fixed';
+          field.style.opacity = '0';
+          document.body.appendChild(field);
+          try {
+            field.focus();
+            field.select();
+            if (!document.execCommand('copy')) throw new Error('copy unavailable');
+          } finally {
+            field.remove();
+            if (previousFocus && previousFocus.isConnected) previousFocus.focus();
+          }
+        }
+        var copied;
+        try {
+          copied = window.isSecureContext && navigator.clipboard
+            && typeof navigator.clipboard.writeText === 'function'
+            ? navigator.clipboard.writeText(value).catch(fallbackCopy)
+            : Promise.resolve(fallbackCopy());
+        } catch (_error) {
+          copied = Promise.reject(_error);
+        }
+        Promise.resolve(copied).then(function () {
+          toast('已复制' + label, 'success');
+        }).catch(function () {
+          toast('复制失败：浏览器无法访问剪贴板，请允许剪贴板访问后重试', 'error');
+        });
+      }
+      function groupRowText(values) {
+        return values.map(function (value) {
+          return /[\t\r\n"]/.test(value) ? '"' + value.replace(/"/g, '""') + '"' : value;
+        }).join('\t');
+      }
       // Table state belongs to this page; shared sorting keeps three-state semantics.
       function groupTable(key, rows, columns, className) {
         var sort = state.fangroups.tables[key] || { order: '', asc: true };
@@ -9821,13 +9858,20 @@
           });
           sortRows(sortableRows, columns, sort).concat(emptyRows).forEach(function (row) {
             var tr = h('tr');
+            var copyValues = [];
             columns.forEach(function (column) {
               var value = column.key ? row[column.key] : null;
-              tr.appendChild(h('td', {
+              var cell = h('td', {
                 class: (column.extra ? 'fg-extra ' : '') + (column.numeric ? 'num' : ''),
                 title: column.key && value != null ? String(value) : null
-              }, column.render ? column.render(row) : (value == null || value === '' ? '-' : value)));
+              }, column.render ? column.render(row) : (value == null || value === '' ? '-' : value));
+              if (column.key) {
+                cell.dataset.copyValue = column.key === 'url' && value ? String(value) : cell.textContent;
+                copyValues.push(cell.dataset.copyValue);
+              }
+              tr.appendChild(cell);
             });
+            tr.dataset.copyRow = groupRowText(copyValues);
             body.appendChild(tr);
           });
           table.replaceChildren(h('thead', null, head), body);
@@ -9839,29 +9883,39 @@
           currentWidths = resetWidths.slice(); sizeColumns(currentWidths);
         } }, '重置'));
         table.addEventListener('contextmenu', function (event) {
-          if (!event.target.closest('th')) return;
+          var header = event.target.closest('th');
+          var cell = event.target.closest('td');
+          if (!header && !cell) return;
           event.preventDefault();
           var previous = holder.querySelector('.fg-column-menu');
           if (previous) previous.remove();
           var menu = h('div', { class: 'fg-column-menu', role: 'menu' });
-          [['列宽自适应', fitColumns], ['重置列宽', function () {
+          var actions = header ? [['列宽自适应', fitColumns], ['重置列宽', function () {
             currentWidths = resetWidths.slice(); sizeColumns(currentWidths);
-          }]]
+          }]] : [
+            ['复制单元格', function () { copyGroupText(cell.dataset.copyValue, '单元格'); },
+              cell.dataset.copyValue === undefined],
+            ['复制整行', function () { copyGroupText(cell.parentElement.dataset.copyRow, '整行'); }]
+          ];
+          actions
             .forEach(function (action) {
               menu.appendChild(h('button', {
                 class: 'btn', type: 'button', role: 'menuitem',
+                disabled: !!action[2],
                 onclick: function () { action[1](); menu.remove(); }
               }, action[0]));
             });
           menu.style.left = Math.max(8, Math.min(event.clientX, innerWidth - 180)) + 'px';
           menu.style.top = Math.max(8, Math.min(event.clientY, innerHeight - 90)) + 'px';
           holder.appendChild(menu);
-          menu.firstChild.focus();
+          menu.querySelector('button:not(:disabled)').focus();
           menu.addEventListener('keydown', function (keyEvent) {
             if (keyEvent.key === 'Escape') menu.remove();
           });
           menu.addEventListener('focusout', function (focusEvent) {
-            if (!menu.contains(focusEvent.relatedTarget)) menu.remove();
+            if (!menu.contains(focusEvent.relatedTarget)) setTimeout(function () {
+              if (menu.isConnected && !menu.contains(document.activeElement)) menu.remove();
+            }, 0);
           });
         });
         wrap.appendChild(table);
@@ -9934,9 +9988,10 @@
                     + outcome.avatars.total : '')),
               groupTable('public', groups, [
                 { key: 'name', label: '群名', width: 180 },
+                { key: 'group_id', label: '群ID', extra: true, width: 150 },
                 { key: 'group_no', label: '群号', extra: true },
                 { key: 'members', label: '人数', numeric: true, width: 70,
-                  render: function (row) { return row.member_text || row.members || '-'; } },
+                  render: function (row) { return row.member_text || (row.members == null ? '-' : row.members); } },
                 { key: 'delta', label: '变化', numeric: true, width: 65,
                   render: function (row) { return row.change_text; } },
                 { key: 'tags', label: '标签', extra: true },

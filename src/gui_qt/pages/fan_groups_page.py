@@ -5,7 +5,7 @@
 - 查询时自动把群头像下载到 download/粉丝群/<平台>/<UID>/头像/，
   表格首列显示缩略图，双击行打开原图；「刷新头像」强制重新下载
 - 每次查询自动存快照，并与上次快照对比人数
-- 导出 Excel / 打开保存目录 / 复制选中或全部群 ID
+- 导出 Excel / 打开保存目录 / 右键复制单元格或整行文字
 
 平台差异：
 - 抖音：需要登录态；可列 UP 主全部公开粉丝群（含 VIP 群）与人数
@@ -15,12 +15,14 @@
 
 from __future__ import annotations
 
+import csv
 import os
+from io import StringIO
 
 from PySide6.QtCore import QSize, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QIcon, QPixmap
 from PySide6.QtWidgets import (
-    QComboBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QComboBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu,
     QPushButton, QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout,
 )
 
@@ -168,16 +170,6 @@ class FanGroupsPage(BasePage):
         self.dir_btn.clicked.connect(self._open_dir)
         row2.addWidget(self.dir_btn)
 
-        self.copy_one_btn = QPushButton("复制选中ID")
-        self.copy_one_btn.setEnabled(False)
-        self.copy_one_btn.clicked.connect(self._copy_selected)
-        row2.addWidget(self.copy_one_btn)
-
-        self.copy_all_btn = QPushButton("复制全部ID")
-        self.copy_all_btn.setEnabled(False)
-        self.copy_all_btn.clicked.connect(self._copy_all)
-        row2.addWidget(self.copy_all_btn)
-
         self.clear_btn = QPushButton("清空")
         self.clear_btn.clicked.connect(self._on_clear_clicked)
         row2.addWidget(self.clear_btn)
@@ -209,6 +201,8 @@ class FanGroupsPage(BasePage):
             self.table.setColumnWidth(i, w)
         self.table.itemSelectionChanged.connect(self._on_select)
         self.table.cellDoubleClicked.connect(self._open_avatar)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_table_menu)
         # 表头点击排序（首列头像不参与）；行号与 self._groups 下标一致，走记录模式
         self._sorter = table_sort.install(self.table, skip_columns=(0,))
         layout.addWidget(self.table, 1)
@@ -297,7 +291,6 @@ class FanGroupsPage(BasePage):
             self.table.selectRow(0)
         self.export_btn.setEnabled(bool(self._groups))
         self.dir_btn.setEnabled(bool(self._groups))
-        self.copy_all_btn.setEnabled(bool(self._groups))
         self.avatar_btn.setEnabled(bool(self._groups))
         self.status_label.setText(
             f"QQ群：共 {len(rows)} 个，已配置群号/分享链接 "
@@ -399,7 +392,6 @@ class FanGroupsPage(BasePage):
                 self.table.selectRow(0)
             self.export_btn.setEnabled(bool(groups))
             self.dir_btn.setEnabled(True)
-            self.copy_all_btn.setEnabled(bool(groups))
             self.avatar_btn.setEnabled(bool(groups))
             avatar_text = f"，头像 {av_ok}/{av_total}" if av_total else ""
             subscribed, sub_msg = False, ""
@@ -478,7 +470,6 @@ class FanGroupsPage(BasePage):
             self.table.setItem(r, 6, _center(g.entry_limit or "-"))
         self._sorter.apply()
         self.export_btn.setEnabled(bool(self._groups))
-        self.copy_all_btn.setEnabled(bool(self._groups))
         self.avatar_btn.setEnabled(bool(self._groups))
 
     def _fill_qq_table(self):
@@ -519,7 +510,6 @@ class FanGroupsPage(BasePage):
             self.table.setItem(r, 6, link)
         self._sorter.apply()
         self.export_btn.setEnabled(bool(self._groups))
-        self.copy_all_btn.setEnabled(bool(self._groups))
         self.avatar_btn.setEnabled(bool(self._groups))
 
     def _delta_text(self, g: fg.FanGroup) -> str:
@@ -538,9 +528,7 @@ class FanGroupsPage(BasePage):
     def _on_select(self):
         g = self._selected()
         if not g:
-            self.copy_one_btn.setEnabled(False)
             return
-        self.copy_one_btn.setEnabled(True)
         lines = [
             f"平台：{fg.PLATFORM_LABELS.get(g.platform, g.platform)}",
             f"群名：{g.name or '-'}",
@@ -738,21 +726,37 @@ class FanGroupsPage(BasePage):
         except Exception:
             self.app.toast("保存目录尚未创建（先完成一次查询）", "info")
 
-    def _copy_selected(self):
-        g = self._selected()
-        if not g or not g.group_id:
+    def _show_table_menu(self, pos):
+        index = self.table.indexAt(pos)
+        if not index.isValid():
             return
-        QGuiApplication.clipboard().setText(g.group_id)
-        self.status_label.setText(f"已复制群 ID：{g.group_id}")
-        self.app.toast("群 ID 已复制", "success")
-
-    def _copy_all(self):
-        ids = [g.group_id for g in self._groups if g.group_id]
-        if not ids:
+        row, column = index.row(), index.column()
+        self.table.setCurrentCell(row, column)
+        item = self.table.item(row, column)
+        cell_text = item.text() if column != 0 and item is not None else ""
+        # 只复制表格文字，不从头像提示或隐藏数据中取路径、链接等内容。
+        row_values = [
+            self.table.item(row, col).text()
+            if self.table.item(row, col) is not None else ""
+            for col in range(1, self.table.columnCount())
+        ]
+        menu = QMenu(self.table)
+        copy_cell = menu.addAction("复制单元格")
+        copy_cell.setEnabled(bool(cell_text))
+        copy_row = menu.addAction("复制整行")
+        copy_row.setEnabled(any(row_values))
+        action = menu.exec(self.table.viewport().mapToGlobal(pos))
+        menu.deleteLater()
+        if action == copy_cell and copy_cell.isEnabled():
+            text, message = cell_text, "单元格已复制"
+        elif action == copy_row and copy_row.isEnabled():
+            output = StringIO()
+            csv.writer(output, delimiter="\t").writerow(row_values)
+            text, message = output.getvalue().removesuffix("\r\n"), "整行已复制"
+        else:
             return
-        QGuiApplication.clipboard().setText("\n".join(ids))
-        self.status_label.setText(f"已复制 {len(ids)} 个群 ID")
-        self.app.toast(f"已复制 {len(ids)} 个群 ID", "success")
+        QGuiApplication.clipboard().setText(text)
+        self.app.toast(message, "success")
 
     def _clear(self):
         if self._busy:
@@ -768,6 +772,4 @@ class FanGroupsPage(BasePage):
         self.export_btn.setEnabled(False)
         self.avatar_btn.setEnabled(False)
         self.dir_btn.setEnabled(False)
-        self.copy_one_btn.setEnabled(False)
-        self.copy_all_btn.setEnabled(False)
         self.status_label.setText("选平台 → 粘贴主页链接 → 查询")
