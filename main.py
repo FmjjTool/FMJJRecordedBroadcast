@@ -13,6 +13,12 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
 
+# 视频捕获工作进程同样先于 Qt、配置和账号初始化，只有父进程私有管道。
+if "--wechat-video-capture-worker" in sys.argv:
+    from toolbox.wechat_video_worker import main as _wechat_video_main
+
+    sys.exit(_wechat_video_main())
+
 # 独立检测进程必须先于 Qt、配置与日志初始化；输入输出仅使用父进程私有管道。
 if "--wechat-reading-detect-worker" in sys.argv:
     from toolbox.wechat_capture_worker import main as _wechat_detect_main

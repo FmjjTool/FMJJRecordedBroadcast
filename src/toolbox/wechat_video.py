@@ -1,0 +1,351 @@
+"""L3 desktop video-account capture/download use cases.
+
+Session-only owner of media DTOs (maximum 200); never persists signed media URLs,
+decoding seeds, authentication data, or raw bridge responses. No Qt dependency.
+System settings belong solely to the independent worker's reversible lease.
+"""
+from __future__ import annotations
+
+import atexit
+import json
+import os
+from pathlib import Path
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+
+from toolbox.wechat_video_protocol import VideoError, MAX_ITEMS, media_url
+from toolbox.wechat_video_download import cipher_available, download_video
+
+_MESSAGES = {
+    'idle': '未开始捕获', 'starting': '正在准备临时视频号代理',
+    'detecting': '请在电脑微信中新打开视频号视频',
+    'restoring': '正在还原网络设置，请勿强制退出',
+    'cancelled': '已停止捕获并还原网络设置',
+    'expired': '本轮捕获已结束，网络设置已还原',
+    'error': '视频捕获未完成，请重试',
+}
+_ERRORS = {
+    'existing_proxy': '当前已有系统代理或自动代理，捕获未开始；请关闭后重试',
+    'busy': '公众号检测或另一视频捕获正在运行，请先停止该操作',
+    'certificate_install_failed': '未能信任本次临时视频证书，捕获未开始',
+    'certificate_prepare_failed': '无法准备临时视频证书，捕获未开始',
+    'proxy_read_failed': '无法读取系统代理设置，捕获未开始',
+    'proxy_write_failed': '未能设置临时代理，已尝试还原',
+}
+
+
+def _spawn_worker():
+    root = Path(__file__).resolve().parents[2]
+    flag = '--wechat-video-capture-worker'
+    argv = ([sys.executable, flag] if getattr(sys, 'frozen', False) else
+            [sys.executable, '-B', str(root / 'main.py'), flag])
+    environment = os.environ.copy()
+    for name in ('FMJJ_WECHAT_SESSION_ENDPOINT', 'FMJJ_WECHAT_SESSION_CAPABILITY', 'SSLKEYLOGFILE'):
+        environment.pop(name, None)
+    return subprocess.Popen(argv, cwd=str(root), env=environment, shell=False,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, bufsize=0,
+                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+
+
+class WechatVideoController:
+    def __init__(self, *, process_factory=None, downloader=None, clock=None, platform=None):
+        self._factory = process_factory or _spawn_worker
+        self._downloader = downloader or download_video
+        self._clock = clock or time.monotonic
+        self._platform = os.name if platform is None else platform
+        self._lock, self._pipe_lock = threading.RLock(), threading.Lock()
+        self._stop, self._download_stop = threading.Event(), threading.Event()
+        self._process = None
+        self._items = {}
+        self._state, self._message = 'idle', _MESSAGES['idle']
+        self._busy = self._download_busy = False
+        self._cleanup_ok, self._cleanup_failed = True, False
+        self._recovery_required = False
+        self._deadline = 0
+        self._download_progress, self._download_message = 0, ''
+
+    def status(self):
+        with self._lock:
+            return dict(state=self._state, message=self._message, busy=self._busy,
+                        cleanup_ok=self._cleanup_ok, cleanup_failed=self._cleanup_failed,
+                        recovery_required=self._recovery_required,
+                        remaining_seconds=max(0, int(self._deadline - self._clock())) if self._busy and self._state != 'restoring' else 0,
+                        download_busy=self._download_busy, download_progress=self._download_progress,
+                        download_message=self._download_message)
+
+    def items(self):
+        with self._lock:
+            return [dict(id=v['id'], title=v['title'], author=v['author'], size=v['size'],
+                         duration=v['duration'], status=v.get('status', '待下载'),
+                         downloadable=not v.get('decode_key') or cipher_available())
+                    for v in self._items.values()]
+
+    def _set(self, state, message=None):
+        self._state, self._message = state, message or _MESSAGES[state]
+
+    def start(self, *, consent=False):
+        with self._lock:
+            if self._busy or self._recovery_required or not self._cleanup_ok:
+                return self.status()
+            if consent is not True:
+                self._set('error', '请先确认临时系统代理与证书说明')
+                return self.status()
+            if self._platform != 'nt':
+                self._set('error', '视频捕获只支持 Windows 桌面端')
+                return self.status()
+            self._stop.clear()
+            self._busy, self._cleanup_ok, self._cleanup_failed = True, True, False
+            self._deadline = self._clock() + 120
+            self._set('starting')
+            try:
+                threading.Thread(target=self._run, daemon=True, name='wechat-video-capture').start()
+            except Exception:
+                self._busy = False
+                self._set('error')
+            return self.status()
+
+    def stop(self):
+        with self._lock:
+            if self._busy:
+                self._stop.set()
+                self._set('restoring')
+            return self.status()
+
+    def clear(self):
+        with self._lock:
+            if self._busy or self._download_busy:
+                return False
+            self._items.clear()
+            return True
+
+    def _send(self, process, data):
+        try:
+            with self._pipe_lock:
+                process.stdin.write((json.dumps(data) + '\n').encode('ascii'))
+                process.stdin.flush()
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _read(process, events):
+        try:
+            while True:
+                line = process.stdout.readline(65537)
+                if not line:
+                    break
+                if len(line) > 65536 or not line.endswith(b'\n'):
+                    events.put(None)
+                    while line and not line.endswith(b'\n'):
+                        line = process.stdout.readline(65537)
+                    continue
+                try:
+                    event = json.loads(line)
+                    if not isinstance(event, dict):
+                        raise ValueError
+                    events.put(event)
+                except (ValueError, UnicodeError, RecursionError):
+                    events.put(None)
+        finally:
+            events.put({'state': 'eof'})
+
+    def _add(self, item):
+        if (not isinstance(item, dict) or not re.fullmatch(r'[a-f0-9]{20}', str(item.get('id', '')))
+                or any(not isinstance(item.get(k), str) or len(item[k]) > 160 for k in ('title', 'author'))):
+            raise ValueError
+        value = media_url(item.get('url'))
+        seed = item.get('decode_key', '')
+        if not isinstance(seed, str) or (seed and (not re.fullmatch(r'[0-9]{1,20}', seed) or int(seed) >= 2**64)):
+            raise ValueError
+        with self._lock:
+            previous = self._items.get(item['id'])
+            if previous is None and len(self._items) >= MAX_ITEMS:
+                return
+            size, duration = item.get('size', 0), item.get('duration', 0)
+            if (type(size) is not int or not 0 <= size <= 10**12
+                    or type(duration) not in (int, float) or not 0 <= duration <= 10**12):
+                raise ValueError
+            self._items[item['id']] = dict(id=item['id'], title=item['title'], author=item['author'],
+                                          url=value, decode_key=seed, size=size, duration=duration,
+                                          status=previous.get('status', '待下载') if previous else '待下载')
+
+    def _run(self):
+        process = terminal = None
+        malformed, sent_stop = False, False
+        try:
+            process = self._factory()
+            with self._lock:
+                self._process = process
+                self._cleanup_ok = False
+            events = queue.Queue(maxsize=256)
+            threading.Thread(target=self._read, args=(process, events), daemon=True, name='wechat-video-events').start()
+            if not self._send(process, {'command': 'start', 'timeout': 120}):
+                self._stop.set()
+            while True:
+                if self._clock() >= self._deadline or malformed:
+                    self._stop.set()
+                if self._stop.is_set() and not sent_stop:
+                    with self._lock:
+                        self._set('restoring')
+                    self._send(process, {'command': 'stop'})
+                    sent_stop = True
+                try:
+                    event = events.get(timeout=0.15)
+                except queue.Empty:
+                    continue
+                if event is None:
+                    malformed = True
+                    continue
+                state = event.get('state')
+                if state == 'eof':
+                    break
+                if terminal is not None or state not in _MESSAGES or state == 'idle':
+                    malformed = True
+                    continue
+                if state in ('cancelled', 'expired', 'error'):
+                    if event.get('cleanup_ok') is not True:
+                        malformed = True
+                    else:
+                        terminal = event
+                    continue
+                if 'video' in event:
+                    if state != 'detecting':
+                        malformed = True
+                    else:
+                        try:
+                            self._add(event['video'])
+                        except (ValueError, VideoError):
+                            malformed = True
+                with self._lock:
+                    if state == 'restoring':
+                        self._cleanup_failed = event.get('cleanup_failed') is True
+                        self._set(state)
+                    elif not sent_stop:
+                        self._set(state)
+            with self._lock:
+                self._busy = False
+                if not terminal:
+                    self._cleanup_failed = self._recovery_required = True
+                    self._set('error', '捕获进程意外结束，无法确认还原；请检查系统代理与临时视频证书')
+                else:
+                    self._cleanup_ok, self._cleanup_failed = True, False
+                    self._set('error' if malformed else terminal['state'],
+                              _ERRORS.get(terminal.get('code')) if not malformed else None)
+        except Exception:
+            with self._lock:
+                self._busy = False
+                if process is not None:
+                    self._cleanup_ok = False
+                    self._cleanup_failed = self._recovery_required = True
+                self._set('error', '捕获中断，请检查系统网络设置' if process else '无法启动视频捕获进程')
+        finally:
+            if process is not None:
+                try:
+                    process.stdin.close()  # EOF asks the independent child to restore.
+                    process.wait(timeout=3)
+                    process.stdout.close()
+                except Exception:
+                    pass  # Never terminate a worker which may still own a lease.
+            with self._lock:
+                self._process = None
+
+    @staticmethod
+    def output_dir():
+        from toolbox.wechat_library import current_export_dir
+        return str(Path(current_export_dir()) / '视频号')
+
+    def open_output_dir(self):
+        directory = Path(self.output_dir())
+        directory.mkdir(parents=True, exist_ok=True)
+        if os.name == 'nt':
+            os.startfile(str(directory))
+
+    def download(self, ids, output_dir=None, on_event=None):
+        with self._lock:
+            if self._download_busy or not isinstance(ids, (list, tuple)):
+                return False
+            selected = [dict(v) for key, v in self._items.items() if key in ids]
+            if not selected:
+                return False
+            self._download_busy = True
+            self._download_stop.clear()
+            self._download_progress, self._download_message = 0, '正在准备视频下载'
+        def run():
+            from toolbox.utils import sanitize_filename
+            def event(name, *args):
+                if on_event:
+                    try:
+                        on_event(name, *args)
+                    except Exception:
+                        pass
+            done, failed, last_error = 0, 0, ''
+            try:
+                target = output_dir or self.output_dir()
+                event('plan', 'serial', len(selected), 1)
+                for index, item in enumerate(selected):
+                    if self._download_stop.is_set():
+                        break
+                    name = item['title']
+                    event('start', name)
+                    with self._lock:
+                        self._items[item['id']]['status'] = '下载中'
+                    def progress(received, total):
+                        event('bytes', name, received, total)
+                        with self._lock:
+                            self._download_progress = min(100, int(100 * (index + received / total) / len(selected))) if total else None
+                            self._download_message = f'正在下载 {index + 1}/{len(selected)}'
+                    try:
+                        stem = sanitize_filename((item['author'] + ' - ' if item['author'] else '') + item['title'], max_len=100) + '_' + item['id'][:8]
+                        self._downloader(item, target, stem, cancelled=self._download_stop.is_set, progress=progress)
+                        done += 1
+                        status = '已下载'
+                        event('done', name, True)
+                    except Exception as error:
+                        failed += 1
+                        status = '已停止' if self._download_stop.is_set() else '下载失败'
+                        last_error = str(error) if isinstance(error, VideoError) else '视频下载失败，请重新捕获后重试'
+                        with self._lock:
+                            self._download_message = last_error
+                        event('done', name, False)
+                    with self._lock:
+                        self._items[item['id']]['status'] = status
+                with self._lock:
+                    self._download_progress = 100 if not self._download_stop.is_set() else self._download_progress
+                    self._download_message = ('已停止；' if self._download_stop.is_set() else '') + f'完成 {done} 条，失败 {failed} 条'
+                    if last_error:
+                        self._download_message += '；' + last_error
+            except Exception:
+                with self._lock:
+                    self._download_message = '无法准备下载目录，请检查导出位置'
+            finally:
+                with self._lock:
+                    self._download_busy = False
+        try:
+            threading.Thread(target=run, daemon=True, name='wechat-video-download').start()
+            return True
+        except Exception:
+            with self._lock:
+                self._download_busy = False
+            return False
+
+    def cancel_download(self):
+        self._download_stop.set()
+
+
+_controller = None
+_controller_lock = threading.Lock()
+
+
+def get_controller():
+    global _controller
+    with _controller_lock:
+        if _controller is None:
+            _controller = WechatVideoController()
+            atexit.register(_controller.stop)
+            atexit.register(_controller.cancel_download)
+        return _controller

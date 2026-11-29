@@ -11,12 +11,12 @@
 import os
 import tempfile
 
-from PySide6.QtCore import QSize
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QPalette, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel,
     QPlainTextEdit, QProgressBar, QPushButton, QTextEdit, QVBoxLayout,
-    QTabWidget, QWidget,
+    QSizePolicy, QSplitter, QTabWidget, QWidget,
 )
 
 from toolbox.config_manager import load_convert_config, save_convert_config
@@ -70,8 +70,22 @@ class WechatArticlePage(BasePage):
         self.tabs.addTab(self.library_panel.accounts_page, "公众号资料")
         self.tabs.addTab(self.library_panel.articles_page, "文章归档")
         self.tabs.currentChanged.connect(self._tab_changed)
-        layout.addWidget(self.tabs, 1)
-        layout.addWidget(self._build_action_bar())
+        article_area = QWidget(self)
+        article_layout = QVBoxLayout(article_area)
+        article_layout.setContentsMargins(0, 0, 0, 0)
+        article_layout.setSpacing(12)
+        article_layout.addWidget(self.tabs, 1)
+        article_layout.addWidget(self._build_action_bar())
+        from gui_qt.pages.wechat_video_panel import WechatVideoPanel
+        self.video_panel = WechatVideoPanel(app, self)
+        self.splitter = QSplitter(Qt.Horizontal, self)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.addWidget(article_area)
+        self.splitter.addWidget(self.video_panel)
+        self.splitter.setStretchFactor(0, 2)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([680, 360])
+        layout.addWidget(self.splitter, 1)
 
         self._refresh_loc_label()
 
@@ -103,9 +117,13 @@ class WechatArticlePage(BasePage):
     def on_theme_changed(self):
         for btn, name, role in self._icons:
             btn.setIcon(line_icon(name, self._icon_color(role), 16))
+        self.video_panel.on_theme_changed()
 
     def has_active_tasks(self):
-        return self.running
+        return self.running or self.video_panel.has_active_tasks()
+
+    def shutdown(self):
+        self.video_panel.shutdown()
 
     def on_show(self):
         self._tab_changed(self.tabs.currentIndex())
@@ -167,6 +185,8 @@ class WechatArticlePage(BasePage):
         loc_row.addWidget(pick_btn)
         self.loc_label = self._caption("")
         self.loc_label.setWordWrap(True)
+        self.loc_label.setMinimumWidth(0)
+        self.loc_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         loc_row.addWidget(self.loc_label, 1)
         v.addLayout(loc_row)
         return card
@@ -194,21 +214,29 @@ class WechatArticlePage(BasePage):
     def _build_action_bar(self) -> QFrame:
         bar = QFrame(self)
         bar.setProperty("variant", "toolbar")
-        h = QHBoxLayout(bar)
-        h.setContentsMargins(12, 8, 12, 8)
-        h.setSpacing(8)
+        v = QVBoxLayout(bar)
+        v.setContentsMargins(12, 8, 12, 8)
+        v.setSpacing(8)
+        progress_row = QHBoxLayout()
+        progress_row.setSpacing(8)
 
         self.progress = QProgressBar(bar)
         self.progress.setRange(0, 100)
-        self.progress.setFixedWidth(220)
-        h.addWidget(self.progress)
+        self.progress.setMinimumWidth(100)
+        self.progress.setMaximumWidth(220)
+        progress_row.addWidget(self.progress, 1)
         self.status_label = self._caption("未开始")
-        h.addWidget(self.status_label, 1)
+        self.status_label.setWordWrap(True)
+        progress_row.addWidget(self.status_label, 1)
+        v.addLayout(progress_row)
+        h = QHBoxLayout()
+        h.setSpacing(8)
 
         open_btn = self._icon_button("打开导出文件夹", "folder")
         open_btn.setToolTip("在资源管理器中打开当前导出位置")
         open_btn.clicked.connect(self._open_export_dir)
         h.addWidget(open_btn)
+        h.addStretch(1)
         self.cancel_btn = self._icon_button("停止", "stop", "danger")
         self.cancel_btn.setToolTip("打断当前文章（请求间检测），已完成的导出保留")
         self.cancel_btn.clicked.connect(self._cancel_run)
@@ -218,6 +246,7 @@ class WechatArticlePage(BasePage):
         self.start_btn.setToolTip("解析全部链接并按勾选格式导出")
         self.start_btn.clicked.connect(self._start)
         h.addWidget(self.start_btn)
+        v.addLayout(h)
         return bar
 
     # ===================== 导出位置（默认/固定 双选项） =====================
@@ -249,7 +278,9 @@ class WechatArticlePage(BasePage):
         return wechat_library.current_export_dir()
 
     def _refresh_loc_label(self):
-        self.loc_label.setText("→ " + self._current_out_dir())
+        directory = self._current_out_dir()
+        self.loc_label.setText("→ " + directory)
+        self.loc_label.setToolTip(directory)
 
     def _open_export_dir(self):
         d = self._current_out_dir()
