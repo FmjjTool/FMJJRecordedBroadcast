@@ -11,12 +11,15 @@ from __future__ import annotations
 import gzip
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import math
+import os
 import re
 import secrets
 import socket
+import ssl
 import sys
 import threading
 import time
@@ -27,6 +30,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from toolbox.webui.errors import ApiError
 from toolbox.webui.jobs import JobResultError
+from toolbox.webui.privacy import (MAX_RESPONSE_BYTES, PrivacyError, json_bytes,
+                                  register_secret)
 
 _log = logging.getLogger(__name__)
 
@@ -130,11 +135,14 @@ class RangeResponse:
 
 class WebUIServer:
     def __init__(self, token: str, host: str = "127.0.0.1", port: int = 0,
-                 on_stop=None):
+                 on_stop=None, *, ssl_context: ssl.SSLContext | None = None):
         self._token = str(token or "")
         self._host = host or "127.0.0.1"
         self._port = int(port or 0)
         self._on_stop = on_stop
+        self._ssl_context = ssl_context
+        if self._token:
+            register_secret(self._token)
         self._static_dir = Path(__file__).resolve().parent / "static"
         self._routes: dict[tuple[str, str], object] = {}
         self._post_body_limits: dict[str, int] = {}
@@ -155,7 +163,8 @@ class WebUIServer:
     @property
     def url(self) -> str:
         host = "127.0.0.1" if self._host in ("0.0.0.0", "::") else self._host
-        return f"http://{host}:{self._port}/?token={quote(self._token)}"
+        scheme = "https" if self._ssl_context is not None else "http"
+        return f"{scheme}://{host}:{self._port}/?token={quote(self._token)}"
 
     def get(self, path: str, fn) -> None:
         self._routes[("GET", path)] = fn
@@ -178,13 +187,29 @@ class WebUIServer:
     def start(self) -> None:
         if self._httpd is not None:
             return
+        if self._ssl_context is not None:
+            if (not isinstance(self._ssl_context, ssl.SSLContext) or
+                    self._ssl_context.protocol != ssl.PROTOCOL_TLS_SERVER or
+                    self._ssl_context.minimum_version < ssl.TLSVersion.TLSv1_2):
+                raise ValueError("远程访问需要 TLS 1.2 或更高版本的服务端配置")
+        elif not _loopback_host(self._host):
+            raise ValueError("非回环监听需要 HTTPS；请先配置可信 TLS 证书")
         handler = _make_handler(self)
         httpd = _ThreadingServer((self._host, self._port), handler)
+        httpd.ssl_context = self._ssl_context
         self._httpd = httpd
         self._port = int(httpd.server_address[1])
         self._thread = threading.Thread(
             target=httpd.serve_forever, name="webui-http", daemon=True)
-        self._thread.start()
+        try:
+            self._thread.start()
+        except BaseException:
+            # shutdown waits for serve_forever; it must not run on an unstarted
+            # server. Close the bound socket immediately on startup failure.
+            self._thread = None
+            self._httpd = None
+            httpd.server_close()
+            raise
 
     def stop(self) -> None:
         httpd, self._httpd = self._httpd, None
@@ -235,6 +260,7 @@ class WebUIServer:
     def issue_session(self, ttl: int = SESSION_TTL) -> dict:
         """签发短期会话票据（内存存储，服务重启即失效）。"""
         ticket = secrets.token_urlsafe(24)
+        register_secret(ticket)
         now = time.time()
         with self._sessions_lock:
             for key, expiry in list(self._sessions.items()):
@@ -258,7 +284,10 @@ class WebUIServer:
             parsed = urlsplit(origin)
         except ValueError:
             return False
-        return bool(parsed.netloc) and parsed.netloc == req.headers.get("host", "")
+        scheme = "https" if self._ssl_context is not None else "http"
+        return (parsed.scheme == scheme and bool(parsed.netloc) and
+                parsed.netloc == req.headers.get("host", "") and
+                not parsed.path and not parsed.query and not parsed.fragment)
 
     def _read_static(self, name: str) -> bytes | None:
         base = self._static_dir.resolve()
@@ -273,6 +302,8 @@ class WebUIServer:
             return None
 
     def _dispatch(self, req: Request) -> object:
+        if not self._transport_ok(req.headers):
+            return _error(403, "远程访问需要 HTTPS，未信任转发协议声明")
         if req.path == "/api/health":
             challenge = req.headers.get("x-webui-ready")
             if challenge is not None:
@@ -317,8 +348,46 @@ class WebUIServer:
                 return fn(req, **match.groupdict())
         return _error(404, "not found")
 
+    def _transport_ok(self, headers: dict) -> bool:
+        if self._ssl_context is not None:
+            return True
+        # No forwarding header can attest a remote TLS connection. Only native
+        # TLS authorizes remote Host names; plain HTTP is local-loopback only.
+        if any(key in headers for key in ("forwarded", "x-forwarded-proto",
+                                           "x-forwarded-host", "x-forwarded-for")):
+            return False
+        host = headers.get("host", "")
+        try:
+            authority = urlsplit("//" + host)
+            return (bool(host) and not authority.username and not authority.password and
+                    not authority.path and not authority.query and not authority.fragment and
+                    authority.port in (None, self._port) and _loopback_host(authority.hostname))
+        except ValueError:
+            return False
+
+
+def _loopback_host(host) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
 
 class _ThreadingServer(ThreadingHTTPServer):
+    ssl_context = None
+
+    def get_request(self):
+        request, address = super().get_request()
+        if self.ssl_context is not None:
+            try:
+                request = self.ssl_context.wrap_socket(
+                    request, server_side=True, do_handshake_on_connect=False)
+            except Exception:
+                request.close()
+                raise
+        return request, address
     daemon_threads = True
     allow_reuse_address = True
     request_queue_size = 32
@@ -345,6 +414,13 @@ class _ThreadingServer(ThreadingHTTPServer):
 
     def process_request_thread(self, request, client_address):
         try:
+            if isinstance(request, ssl.SSLSocket):
+                try:
+                    request.settimeout(_REQUEST_TIMEOUT)
+                    request.do_handshake()
+                except (OSError, TimeoutError):
+                    request.close()
+                    return
             super().process_request_thread(request, client_address)
         finally:
             self._connection_slots.release()
@@ -384,7 +460,7 @@ def _error(status: int, message: str) -> tuple[int, dict]:
 
 
 def _json_bytes(payload) -> bytes:
-    return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return json_bytes(payload)
 
 
 def _request_json(raw: bytes) -> object:
@@ -500,14 +576,23 @@ def _make_handler(app: WebUIServer):
                 self._send_range(result)
                 return
             if isinstance(result, BytesResponse):
-                self._headers(200, result.content_type, len(result.data))
-                self.wfile.write(result.data)
+                data = self._public_document(result.data, result.content_type)
+                self._headers(200, result.content_type, len(data))
+                self.wfile.write(data)
                 return
             if isinstance(result, tuple) and len(result) == 2:
                 status, payload = result
             else:
                 status, payload = 200, result
-            body = _json_bytes(payload)
+            # The sole credential-bearing response is the server-issued login
+            # ticket. A business DTO cannot opt out by returning the same keys.
+            if (urlsplit(self.path).path == "/api/auth/login" and status == 200 and
+                    type(payload) is dict and set(payload) == {"ticket", "expires_in"} and
+                    type(payload["ticket"]) is str and app._session_valid(payload["ticket"]) and
+                    type(payload["expires_in"]) is int):
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            else:
+                body = _json_bytes(payload)
             self._headers(status, "application/json; charset=utf-8", len(body))
             self.wfile.write(body)
 
@@ -555,7 +640,7 @@ def _make_handler(app: WebUIServer):
                 handle.close()
 
         def _send_attachment(self, response: AttachmentResponse) -> None:
-            data = response.data or b""
+            data = self._public_document(response.data or b"", response.content_type)
             ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_",
                                 response.filename) or "download"
             utf8_name = quote(response.filename, safe="")
@@ -566,14 +651,34 @@ def _make_handler(app: WebUIServer):
                  f"filename*=UTF-8''{utf8_name}"})
             self.wfile.write(data)
 
+        def _public_document(self, data, content_type):
+            mime = content_type.split(";", 1)[0].strip().lower()
+            if mime == "application/json" or mime.endswith("+json"):
+                # Download disposition is not an exemption for JSON DTOs.
+                if type(data) is not bytes or len(data) > MAX_RESPONSE_BYTES:
+                    raise PrivacyError("输出内容格式或资源限制校验失败")
+                try:
+                    return _json_bytes(_request_json(data))
+                except (ValueError, TypeError, UnicodeError, RecursionError):
+                    raise PrivacyError("输出内容格式或资源限制校验失败") from None
+            return data
+
         def _send_file(self, response: FileResponse) -> None:
             try:
-                size = response.path.stat().st_size
                 handle = response.path.open("rb")
             except OSError:
                 self._send(_error(404, "file not found"))
                 return
             with handle:
+                size = os.fstat(handle.fileno()).st_size
+                data = None
+                mime = response.content_type.split(";", 1)[0].strip().lower()
+                if mime == "application/json" or mime.endswith("+json"):
+                    if size > MAX_RESPONSE_BYTES:
+                        raise PrivacyError("输出内容格式或资源限制校验失败")
+                    data = self._public_document(handle.read(MAX_RESPONSE_BYTES + 1),
+                                                 response.content_type)
+                    size = len(data)
                 ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_",
                                     response.filename) or "download"
                 utf8_name = quote(response.filename, safe="")
@@ -582,11 +687,16 @@ def _make_handler(app: WebUIServer):
                     {"Content-Disposition":
                      f'attachment; filename="{ascii_name}"; '
                      f"filename*=UTF-8''{utf8_name}"})
-                while True:
-                    chunk = handle.read(1024 * 64)
+                if data is not None:
+                    self.wfile.write(data)
+                    return
+                remaining = size
+                while remaining > 0:
+                    chunk = handle.read(min(1024 * 64, remaining))
                     if not chunk:
                         break
                     self.wfile.write(chunk)
+                    remaining -= len(chunk)
 
         def _serve_static(self, path: str) -> None:
             name, mime = _STATIC[path]
@@ -615,7 +725,23 @@ def _make_handler(app: WebUIServer):
             self._headers(200, mime, len(body), headers)
             self.wfile.write(body)
 
+        def _unambiguous_headers(self):
+            if (self.headers.get_all("Transfer-Encoding", []) or any(
+                    len(self.headers.get_all(name, [])) > 1
+                    for name in ("Content-Length", "Host", "X-WebUI-Token",
+                                 "X-WebUI-Ready", "Origin"))):
+                self.close_connection = True
+                self._send(_error(400, "ambiguous request framing"))
+                return False
+            return True
+
         def do_GET(self):
+            if not self._unambiguous_headers():
+                return
+            if not app._transport_ok({key.lower(): value for key, value in self.headers.items()}):
+                self.close_connection = True
+                self._send(_error(403, "远程访问需要 HTTPS，未信任转发协议声明"))
+                return
             try:
                 parsed = urlsplit(self.path)
             except ValueError:
@@ -651,6 +777,8 @@ def _make_handler(app: WebUIServer):
                 self.close_connection = True
                 self._send(_error(408, "request timeout"))
                 return
+            if not self._unambiguous_headers():
+                return
             try:
                 query = parse_qs(parsed.query, max_num_fields=_MAX_QUERY_FIELDS)
             except ValueError:
@@ -658,14 +786,11 @@ def _make_handler(app: WebUIServer):
                 self._send(_error(400, "too many query fields"))
                 return
             headers = {key.lower(): value for key, value in self.headers.items()}
-            body = {}
-            if ("transfer-encoding" in headers or any(
-                    len(self.headers.get_all(name, [])) > 1
-                    for name in ("Content-Length", "Host", "X-WebUI-Token",
-                                 "X-WebUI-Ready", "Origin"))):
+            if not app._transport_ok(headers):
                 self.close_connection = True
-                self._send(_error(400, "ambiguous request framing"))
+                self._send(_error(403, "远程访问需要 HTTPS，未信任转发协议声明"))
                 return
+            body = {}
             if method == "POST":
                 try:
                     length = int(headers.get("content-length", "0") or 0)
@@ -730,6 +855,9 @@ def _make_handler(app: WebUIServer):
                 result = _error(500, "服务内部错误，请查看服务端日志")
             try:
                 self._send(result)
+            except PrivacyError:
+                _log.error("WebUI response rejected; error_type=PrivacyError")
+                self._send(_error(500, "输出安全校验失败；操作可能已执行，请先核对状态"))
             except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
                 self.close_connection = True
 

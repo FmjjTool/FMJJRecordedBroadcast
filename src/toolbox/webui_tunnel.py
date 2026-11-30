@@ -84,6 +84,11 @@ class WebUITunnel:
                 "error": self._last_error}
 
     def start(self, mode: str, local_port: int) -> dict:
+        if mode in ("cloudflare", "frp"):
+            # A displayed https:// URL and untrusted forwarding headers cannot
+            # prove that the edge refuses HTTP before receiving credentials.
+            # Do not spawn a public relay until that policy can be enforced.
+            raise ValueError("公网隧道缺少可验证的 HTTPS 强制策略，已拒绝启动；请使用原生 TLS 入口")
         with self._lock:
             current = self.status()
             if current["running"]:

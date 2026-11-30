@@ -97,6 +97,7 @@ class JobIdentityScope:
     def __init__(self):
         self._lock = Lock()
         self._failure = None
+        self._render_budget = t.RenderBudget()
         try:
             identity = session.cookie_string()
             if type(identity) is not str:
@@ -109,6 +110,8 @@ class JobIdentityScope:
 
     def stop(self, error=SessionStopped) -> None:
         with self._lock:
+            if self._failure is None and self._render_budget.failed:
+                self._failure = (SessionStopped, _JOB_STOPPED)
             if self._failure is None:
                 self._failure = (IdentityChanged, _IDENTITY_UNAVAILABLE) if (
                     isinstance(error, type) and issubclass(error, IdentityChanged)
@@ -119,6 +122,8 @@ class JobIdentityScope:
     def check(self) -> None:
         # 在锁内观察并固定首次失败，不调用stop以避免非重入锁互锁。
         with self._lock:
+            if self._failure is None and self._render_budget.failed:
+                self._failure = (SessionStopped, _JOB_STOPPED)
             if self._failure is None:
                 try:
                     current = session.cookie_string()
@@ -144,9 +149,12 @@ def job_identity_scope(scope=None):
         active.stop()
     token = _JOB_IDENTITY.set(scope)
     try:
-        scope.check()
-        yield scope
-        scope.check()
+        with t.render_scope(scope._render_budget):
+            scope.check()
+            yield scope
+            scope.check()
+    except t.RenderLimitError:
+        scope.stop()
     except SessionStopped as exc:
         scope.stop(type(exc))
     finally:
@@ -728,6 +736,7 @@ def collect_metrics(docs: list[dict], on_status=None) -> list[dict]:
 # ==================== 表格（骨架 → 逐表 → 解码） ====================
 
 @_response_boundary
+@t._render_limited
 def _fetch_sheet(client: _SessionClient, doc: dict, tab: dict) -> dict:
     """纯 HTTP 分段拉取一张表，结构与非 HTTP 版 tables._fetch_sheet 一致。"""
     key = doc.get("key") or t.doc_key_of(doc.get("url"))
@@ -785,30 +794,35 @@ def collect_tables(docs: list[dict], on_status=None,
     known_revs = known_revs or {}
     jar = _cookie_jar()
     results: list[dict] = []
-    with _client(jar) as client:
+    def publish(item):
+        t.validate_rendered_document(item)
+        results.append(item)
+    with _client(jar) as client, t.render_scope():
         for doc in docs:
             client.check()
             name = doc.get("name") or doc.get("key")
             key = doc.get("key") or t.doc_key_of(doc.get("url"))
+            t.validate_rendered_document({"doc_key": key, "name": name})
             _emit(on_status, f"读取文档版本：{name}")
             try:
                 sk = doc_skeleton(client, doc, retries=4)
             except SessionStopped:
                 raise
             except HttpError as exc:
-                results.append({"doc_key": key, "name": name, "ok": False,
+                publish({"doc_key": key, "name": name, "ok": False,
                                 "error": str(exc), "sheets": [], "skipped": []})
                 continue
             rev = sk["rev"]
+            t.validate_rendered_document({"rev": rev})
             prev = known_revs.get(key)
             if not force and prev and rev and prev == rev:
                 _emit(on_status, f"文档未变化（rev={rev}），跳过拉取")
-                results.append({"doc_key": key, "name": name, "ok": True,
+                publish({"doc_key": key, "name": name, "ok": True,
                                 "rev": rev, "unchanged": True,
                                 "sheets": [], "skipped": []})
                 continue
             if not sk["tabs"]:
-                results.append({"doc_key": key, "name": name, "ok": False,
+                publish({"doc_key": key, "name": name, "ok": False,
                                 "error": "文档没有返回任何工作表"
                                          "（可能已删除 / 无权限 / 是旧版文档）",
                                 "sheets": [], "skipped": [], "rev": rev})
@@ -829,7 +843,7 @@ def collect_tables(docs: list[dict], on_status=None,
                     raise
                 except HttpError as exc:
                     sheets = None
-                    results.append({"doc_key": key, "name": name, "ok": False,
+                    publish({"doc_key": key, "name": name, "ok": False,
                                     "error": f"{tab.get('name')}: {exc}",
                                     "sheets": [], "skipped": [], "rev": rev})
                     break
@@ -841,7 +855,7 @@ def collect_tables(docs: list[dict], on_status=None,
             # 关联字段（类型 18/21）存的是对方 recordId，要等全部表到齐再翻译成名称
             t.resolve_links(sheets)
             client.check()
-            results.append({"doc_key": key, "name": name, "ok": True, "rev": rev,
+            publish({"doc_key": key, "name": name, "ok": True, "rev": rev,
                             "unchanged": False, "sheets": sheets, "skipped": skipped})
     client.check()
     return results

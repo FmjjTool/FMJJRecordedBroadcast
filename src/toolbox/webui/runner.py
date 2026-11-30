@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import ssl
 import string
 import sys
 import time
@@ -42,6 +43,8 @@ def main(argv=None, *, token=None) -> int:
     parser.add_argument("--webui", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--webui-port", type=int, default=8765)
     parser.add_argument("--webui-host", default="127.0.0.1")
+    parser.add_argument("--webui-tls-cert", default="")
+    parser.add_argument("--webui-tls-key", default="")
     try:
         args, _unknown = parser.parse_known_args(arguments)
     except ValueError:
@@ -49,8 +52,20 @@ def main(argv=None, *, token=None) -> int:
         return 2
     app = None
     try:
+        from toolbox.webui.privacy import install_logging_filter, register_secret
+        register_secret(token)
+        install_logging_filter()
+        tls = None
+        if args.webui_tls_cert or args.webui_tls_key:
+            if not args.webui_tls_cert or not args.webui_tls_key:
+                raise ValueError("both TLS files are required")
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.minimum_version = ssl.TLSVersion.TLSv1_2
+            def no_prompt():
+                raise ValueError("interactive TLS key prompts are not supported")
+            tls.load_cert_chain(args.webui_tls_cert, args.webui_tls_key, password=no_prompt)
         from toolbox.webui.app import build_app
-        app = build_app(token, host=args.webui_host, port=args.webui_port)
+        app = build_app(token, host=args.webui_host, port=args.webui_port, ssl_context=tls)
         app.start()
     except Exception:
         if app is not None:

@@ -42,7 +42,7 @@ from toolbox.webui.services.wechat import WechatService
 from version import APP_VERSION
 
 
-def build_app(token: str, host: str = "127.0.0.1", port: int = 0) -> WebUIServer:
+def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context=None) -> WebUIServer:
     jobs = JobManager()
     account_config = AccountConfigService()
     collected = CollectedService()
@@ -77,7 +77,8 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0) -> WebUIServer
     music_download = MusicDownloadService(jobs)
     music_tag = MusicTagService(jobs)
     performance = PerformanceService()
-    server = WebUIServer(token, host=host, port=port, on_stop=jobs.close)
+    server = WebUIServer(token, host=host, port=port, on_stop=jobs.close,
+                         ssl_context=ssl_context)
 
     server.get("/api/health", lambda req: {
         "ok": True, "name": "录播工具箱 WebUI", "version": APP_VERSION})

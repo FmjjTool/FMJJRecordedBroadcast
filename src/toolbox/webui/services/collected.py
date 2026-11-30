@@ -119,7 +119,8 @@ class CollectedService:
             stamp = time.strftime("%Y%m%d_%H%M%S")
             archive = job.workspace / f"采集结果_{stamp}.zip"
             job.update("正在打包导出文件…", 0.9)
-            with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
+            with job.open_output(archive) as sink, \
+                    zipfile.ZipFile(sink, "w", zipfile.ZIP_DEFLATED) as zf:
                 used: set[str] = set()
                 for path in files:
                     try:

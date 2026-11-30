@@ -22,11 +22,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import re
 import sqlite3
+import threading
 import zlib
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone, timedelta
+from functools import wraps
 from pathlib import Path
 
 from . import config as cfg_mod
@@ -50,6 +54,173 @@ LINK_TAG = "\x00link:"
 LINK_SEP = "\x01"
 # 链接字段的「显示文本 + URL」两级结构：落库用 STX 分隔（正常文本里不会出现）
 LINK_FIELD_SEP = "\x02"
+
+# Count rendered UTF-8, including repeated references, before joining fragments.
+# The task budget is conservative: intermediate cells and resolved cells both count.
+MAX_CELL_TEXT_BYTES = 256 * 1024
+MAX_TABLE_TEXT_BYTES = 16 * 1024 * 1024
+MAX_RENDER_TEXT_BYTES = 64 * 1024 * 1024
+MAX_RENDER_OPERATIONS = 2_000_000
+_RENDER_SCOPE = ContextVar("tcdoc_render_scope", default=None)
+_RENDER_TABLE = ContextVar("tcdoc_render_table", default=None)
+
+
+class RenderLimitError(ValueError):
+    """Sticky output-budget failure; never contains platform data."""
+
+
+class RenderBudget:
+    def __init__(self):
+        self.total = 0
+        self.tables = {}
+        self.operations = 0
+        self.failed = False
+        self._lock = threading.RLock()
+
+    def reject(self):
+        self.failed = True
+        raise RenderLimitError("表格文本资源限制校验失败，采集已停止") from None
+
+    def check(self):
+        if self.failed:
+            self.reject()
+
+    def step(self):
+        with self._lock:
+            self.check()
+            self.operations += 1
+            if self.operations > MAX_RENDER_OPERATIONS:
+                self.reject()
+
+    def remaining(self):
+        self.check()
+        table = self.tables.get(_RENDER_TABLE.get(), 0)
+        return min(MAX_CELL_TEXT_BYTES, MAX_RENDER_TEXT_BYTES - self.total,
+                   MAX_TABLE_TEXT_BYTES - table)
+
+    def charge(self, size):
+        with self._lock:
+            if size > self.remaining():
+                self.reject()
+            key = _RENDER_TABLE.get()
+            self.total += size
+            self.tables[key] = self.tables.get(key, 0) + size
+
+
+@contextmanager
+def render_scope(budget=None):
+    """Share one task budget across documents/pages; nesting cannot reset it."""
+    active = _RENDER_SCOPE.get()
+    selected = active or budget or RenderBudget()
+    if active is not None and budget is not None and budget is not active:
+        active.reject()
+    token = _RENDER_SCOPE.set(selected)
+    try:
+        selected.check()
+        yield selected
+    finally:
+        _RENDER_SCOPE.reset(token)
+
+
+def _render_limited(func):
+    @wraps(func)
+    def guarded(*args, **kwargs):
+        with render_scope() as budget:
+            result = func(*args, **kwargs)
+            budget.check()
+            return result
+    return guarded
+
+
+@contextmanager
+def _table_scope(key):
+    token = _RENDER_TABLE.set(key)
+    try:
+        yield
+    finally:
+        _RENDER_TABLE.reset(token)
+
+
+def _bounded_join(parts, sep=""):
+    budget = _RENDER_SCOPE.get()
+    budget.check()
+    out, size = [], 0
+    for part in parts:
+        budget.step()
+        if type(part) is not str:
+            budget.reject()
+        prefix = sep if out else ""
+        capacity = budget.remaining() - size - len(prefix.encode("utf-8"))
+        if len(part) > capacity:
+            budget.reject()
+        try:
+            part_size = len(part.encode("utf-8"))
+        except UnicodeError:
+            budget.reject()
+        if part_size > capacity:
+            budget.reject()
+        size += len(prefix.encode("utf-8")) + part_size
+        out.append(part)
+    return sep.join(out)
+
+
+def _scalar(value):
+    """Bound Python-style fallback conversion without invoking foreign hooks."""
+    active = set()
+
+    def fragments(item, depth=0, nested=False):
+        budget = _RENDER_SCOPE.get()
+        budget.step()
+        if depth > 64:
+            budget.reject()
+        kind = type(item)
+        if kind is str:
+            if len(item) > budget.remaining():
+                budget.reject()
+            yield repr(item) if nested else item
+        elif item is None or kind is bool:
+            yield str(item)
+        elif kind is int:
+            if item.bit_length() > 4096:
+                budget.reject()
+            yield str(item)
+        elif kind is float:
+            if not math.isfinite(item):
+                budget.reject()
+            yield str(item)
+        elif kind in (list, dict):
+            if id(item) in active:
+                budget.reject()
+            active.add(id(item))
+            try:
+                yield "[" if kind is list else "{"
+                for index, key in enumerate(item):
+                    if index:
+                        yield ", "
+                    yield from fragments(key, depth + 1, True)
+                    if kind is dict:
+                        yield ": "
+                        yield from fragments(item[key], depth + 1, True)
+                yield "]" if kind is list else "}"
+            finally:
+                active.remove(id(item))
+        else:
+            budget.reject()
+    return _bounded_join(fragments(value))
+
+
+def _render_text(text):
+    value = _bounded_join((text,))
+    _RENDER_SCOPE.get().charge(len(value.encode("utf-8")))
+    return value
+
+
+def _rendered(func):
+    @wraps(func)
+    def guarded(*args, **kwargs):
+        with render_scope():
+            return _render_text(func(*args, **kwargs))
+    return guarded
 
 
 def join_link(text: str, url: str) -> str:
@@ -208,7 +379,7 @@ def parse_records_block(blk):
     return records, meta
 
 
-def _ids(val) -> list[str]:
+def _iter_ids(val):
     """抽出关联字段引用的 recordId。
 
     关联值形态很不统一，实测见过三种：
@@ -219,23 +390,37 @@ def _ids(val) -> list[str]:
     **绝不能 str(dict) 当 id**：腾讯返回的 dict 键顺序每次响应都不同，
     repr 一变就会被判成「修改」（实测一次误报 300 行）。
     """
-    out: list[str] = []
+    found = False
+    active = set()
 
-    def walk(node):
+    def walk(node, depth=0):
+        nonlocal found
+        budget = _RENDER_SCOPE.get()
+        budget.step()
+        if depth > 64:
+            budget.reject()
         if isinstance(node, str):
             if _ID_RE.match(node):
-                out.append(node)
-        elif isinstance(node, dict):
-            for value in node.values():
-                walk(value)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
+                found = True
+                yield node
+        elif type(node) in (dict, list):
+            if id(node) in active:
+                budget.reject()
+            active.add(id(node))
+            try:
+                for value in (node.values() if type(node) is dict else node):
+                    yield from walk(value, depth + 1)
+            finally:
+                active.remove(id(node))
 
-    walk(val)
-    if not out and isinstance(val, str) and val:
-        out.append(val)
-    return out
+    yield from walk(val)
+    if not found and type(val) is str and val:
+        yield val
+
+
+@_render_limited
+def _ids(val) -> list[str]:
+    return list(_iter_ids(val))
 
 
 def _to_date(ms, with_time=False) -> str:
@@ -246,6 +431,7 @@ def _to_date(ms, with_time=False) -> str:
         return str(ms)
 
 
+@_rendered
 def render_cell(cell, field, users) -> str:
     """单元格 → 可读文本。cell = {30:类型, 31:创建人, 32:时间, <类型码>:值}。"""
     if not isinstance(cell, dict):
@@ -259,56 +445,64 @@ def render_cell(cell, field, users) -> str:
 
     if ftype in (1, 16):  # 文本 / 邮箱电话
         if isinstance(val, list):
-            return "".join(seg.get("2", "") for seg in val if isinstance(seg, dict)).strip()
+            return _bounded_join(seg.get("2", "") for seg in val if isinstance(seg, dict)).strip()
         if isinstance(val, dict):
-            return str(val.get("2") or val.get("1") or "").strip()
-        return str(val)
+            return _scalar(val.get("2") or val.get("1") or "").strip()
+        return _scalar(val)
     if ftype == 2:  # 数字
-        return str(val.get("1", "")) if isinstance(val, dict) else str(val)
+        return _scalar(val.get("1", "")) if isinstance(val, dict) else _scalar(val)
     if ftype == 3:  # 复选框
         return "是" if val in (True, "true", 1, "1") else ""
     if ftype == 4:  # 日期
-        return _to_date(val)
+        return _to_date(_scalar(val))
     if ftype in (12, 13):  # 创建时间 / 最后编辑时间
-        return _to_date(val, with_time=True)
+        return _to_date(_scalar(val), with_time=True)
     if ftype == 5:  # 图片
-        return " ".join(item.get("3") or item.get("1") or ""
-                        for item in val if isinstance(item, dict))
+        return _bounded_join((item.get("3") or item.get("1") or ""
+                              for item in val if isinstance(item, dict)), " ")
     if ftype == 6:  # 附件
-        return " ".join(item.get("1") or "" for item in val if isinstance(item, dict))
+        return _bounded_join((item.get("1") or "" for item in val if isinstance(item, dict)), " ")
     if ftype == 8:  # 链接：保留「显示文本 + URL」两级（STX 分隔）
-        out = []
-        for item in (val if isinstance(val, list) else [val]):
-            if isinstance(item, dict):
-                url = str(item.get("3") or "")
-                label = str(item.get("2") or "")
-                if url.startswith("http") and label and not label.startswith("http"):
-                    out.append(join_link(label, url))
-                else:
-                    out.append(url or label)
-            elif item:
-                out.append(str(item))
-        return " ".join(x for x in out if x)
+        def links():
+            for item in (val if isinstance(val, list) else [val]):
+                if isinstance(item, dict):
+                    url = _scalar(item.get("3") or "")
+                    label = _scalar(item.get("2") or "")
+                    if url.startswith("http") and label and not label.startswith("http"):
+                        label, url = label.strip(), url.strip()
+                        yield (_bounded_join((label, url), LINK_FIELD_SEP)
+                               if label and url and label != url else url or label)
+                    elif url or label:
+                        yield url or label
+                elif item:
+                    yield _scalar(item)
+        return _bounded_join(links(), " ")
     if ftype in (9, 17):  # 单选 / 多选
         ids = val if isinstance(val, list) else [val]
-        return "、".join(field["options"].get(i, i) for i in ids if i)
+        return _bounded_join((field["options"].get(i, i) for i in ids if i), "、")
     if ftype == 10:  # 创建人
-        return users.get(val, str(val)) if val else ""
+        return users[val] if val in users else _scalar(val)
     if ftype == 11:  # 成员
         ids = val if isinstance(val, list) else [val]
-        return "、".join(users.get(i, i) for i in ids if i)
+        return _bounded_join((users.get(i, i) for i in ids if i), "、")
     if ftype in (18, 21):  # 关联其它表（两阶段）
-        return LINK_SEP.join(LINK_TAG + i for i in _ids(val))
+        return _bounded_join((_bounded_join((LINK_TAG, i)) for i in _iter_ids(val)), LINK_SEP)
     if ftype == 25:  # 自动编号
-        return str(val.get("2") or val.get("1") or "") if isinstance(val, dict) else str(val)
+        return _scalar(val.get("2") or val.get("1") or "") if isinstance(val, dict) else _scalar(val)
     if ftype == 19:  # 公式：服务端不给计算值
         return ""
     if isinstance(val, list):
-        return "、".join(str(x) for x in val if isinstance(x, (str, int, float)))
-    return str(val)
+        return _bounded_join((_scalar(x) for x in val if type(x) in (str, int, float)), "、")
+    return _scalar(val)
 
 
+@_render_limited
 def parse_chunk(chunk, tab) -> dict:
+    with _table_scope((_RENDER_TABLE.get(), tab["id"])):
+        return _parse_chunk(chunk, tab)
+
+
+def _parse_chunk(chunk, tab) -> dict:
     """一页数据 chunk → {tab_id, tab_name, columns[], rows[]}。"""
     fields, users, views = {}, {}, []
     records, rec_meta = {}, {}
@@ -337,40 +531,97 @@ def parse_chunk(chunk, tab) -> dict:
     rows = []
     for pos, rid in enumerate(rec_order, start=1):
         cells = records[rid]
+        values = {}
+        for fid in order:
+            name = _render_text(fields[fid]["name"])
+            values[name] = render_cell(cells.get(fid), fields[fid], users)
         rows.append({
-            "record_id": rid,
+            "record_id": _render_text(rid),
             "row_no": pos,
-            "values": {fields[fid]["name"]: render_cell(cells.get(fid), fields[fid], users)
-                       for fid in order},
+            "values": values,
             "updated_ts": (rec_meta.get(rid) or {}).get("updated_ts"),
         })
-    return {"tab_id": tab["id"], "tab_name": tab.get("name") or tab["id"],
+    return {"tab_id": _render_text(tab["id"]), "tab_name": _render_text(tab.get("name") or tab["id"]),
             "kind": tab.get("type"),
-            "columns": [{k: c[k] for k in ("id", "name", "type", "typeName")} for c in columns],
+            "columns": [{k: (_render_text(c[k]) if type(c[k]) is str else c[k])
+                         for k in ("id", "name", "type", "typeName")} for c in columns],
             "rows": rows}
 
 
+@_render_limited
 def resolve_links(sheets) -> list:
     """全部表解析完后，把关联字段的 recordId 换成目标行的主字段文本。"""
     prefer = ("演出名称", "名称", "标题", "歌曲名称", "无料名", "奖项", "活动名称", "直播标题")
     index = {}
     for sheet in sheets:
-        for row in sheet["rows"]:
-            values = row["values"]
-            text = next((values[n] for n in prefer
-                         if values.get(n) and LINK_TAG not in str(values[n])), "")
-            if not text:
-                text = next((str(v) for v in values.values()
-                             if v and LINK_TAG not in str(v)), "")
-            index[row["record_id"]] = text or row["record_id"]
+        with _table_scope((_RENDER_TABLE.get(), sheet["tab_id"])):
+            _RENDER_SCOPE.get().step()
+            for row in sheet["rows"]:
+                _render_text(row["record_id"])
+                values = row["values"]
+                for name, value in values.items():
+                    _render_text(name)
+                    _render_text(value)
+                text = next((values[n] for n in prefer
+                             if values.get(n) and LINK_TAG not in values[n]), "")
+                if not text:
+                    text = next((v for v in values.values() if v and LINK_TAG not in v), "")
+                index[row["record_id"]] = text or row["record_id"]
+    pending = []
     for sheet in sheets:
-        for row in sheet["rows"]:
-            for name, value in list(row["values"].items()):
-                if isinstance(value, str) and LINK_TAG in value:
-                    names = [index.get(part[len(LINK_TAG):], part[len(LINK_TAG):])
-                             for part in value.split(LINK_SEP) if part.startswith(LINK_TAG)]
-                    row["values"][name] = "、".join(names)
+        with _table_scope((_RENDER_TABLE.get(), sheet["tab_id"])):
+            for row in sheet["rows"]:
+                for name, value in row["values"].items():
+                    if LINK_TAG in value:
+                        names = (index.get(part[len(LINK_TAG):], part[len(LINK_TAG):])
+                                 for part in value.split(LINK_SEP) if part.startswith(LINK_TAG))
+                        resolved = _render_text(_bounded_join(names, "、"))
+                        pending.append((row["values"], name, resolved))
+    _RENDER_SCOPE.get().check()
+    for values, name, resolved in pending:
+        values[name] = resolved
     return sheets
+
+
+@_render_limited
+def validate_rendered_sheets(sheets):
+    """Validate direct storage callers before opening/creating any database."""
+    for sheet in sheets:
+        with _table_scope((_RENDER_TABLE.get(), sheet["tab_id"])):
+            _RENDER_SCOPE.get().step()
+            for key in ("doc_key", "tab_id", "tab_name", "kind"):
+                value = sheet.get(key)
+                if value is not None:
+                    _render_text(value)
+            for column in sheet.get("columns", []):
+                _RENDER_SCOPE.get().step()
+                for key in ("id", "name", "typeName"):
+                    if key in column:
+                        _render_text(column[key])
+            for row in sheet["rows"]:
+                _RENDER_SCOPE.get().step()
+                _render_text(row["record_id"])
+                if type(row.get("updated_ts")) is str:
+                    _render_text(row["updated_ts"])
+                for name, value in row["values"].items():
+                    _render_text(name)
+                    _render_text(value)
+
+
+@_render_limited
+def validate_rendered_document(result):
+    """Include skipped-table and document metadata before publishing/storage."""
+    for key in ("doc_key", "name", "rev", "error"):
+        value = result.get(key)
+        if value is not None:
+            _render_text(value)
+    for item in result.get("skipped", []):
+        _RENDER_SCOPE.get().step()
+        for key in ("tab_id", "name", "kind"):
+            value = item.get(key)
+            if value is not None:
+                _render_text(value)
+    validate_rendered_sheets(result.get("sheets", []))
 
 
 # ==================== 抓取 ====================
@@ -407,6 +658,7 @@ def _list_tabs(page, base: str, tag: str, on_status=None) -> list[dict]:
     raise RuntimeError(f"文档「{tag}」没有返回任何工作表（可能已删除 / 无权限 / 是旧版文档）")
 
 
+@_render_limited
 def collect_in_page(page, doc: dict, on_status=None) -> dict:
     """在一个已打开的文档页上抓取全部智能表格；page 必须已停在本文档。"""
     key = doc.get("key") or doc_key_of(doc.get("url"))
@@ -426,9 +678,12 @@ def collect_in_page(page, doc: dict, on_status=None) -> dict:
         sheet["doc_key"] = key
         sheets.append(sheet)
     resolve_links(sheets)
-    return {"doc_key": key, "name": doc["name"], "sheets": sheets, "skipped": skipped}
+    result = {"doc_key": key, "name": doc["name"], "sheets": sheets, "skipped": skipped}
+    validate_rendered_document(result)
+    return result
 
 
+@_render_limited
 def _fetch_sheet(page, base: str, tab: dict) -> dict:
     """分段拉完整张表：表可能超过单批上限，截断会导致本地误判「删除」。"""
     columns: list[dict] | None = None
@@ -460,6 +715,7 @@ def _fetch_sheet(page, base: str, tab: dict) -> dict:
             "expected_rows": expected}
 
 
+@_render_limited
 def collect_in_context(context, docs: list[dict], on_status=None,
                        on_doc=None) -> list[dict]:
     """在一个已有浏览器 context 里抓多个文档（复用会话，省一次浏览器启动）。"""
@@ -474,6 +730,8 @@ def collect_in_context(context, docs: list[dict], on_status=None,
             page.wait_for_timeout(4000)
             item = collect_in_page(page, doc, on_status)
             item["ok"] = True
+        except RenderLimitError:
+            raise
         except Exception as exc:  # noqa: BLE001 - 单文档失败不影响其它文档
             item = {"doc_key": doc.get("key"), "name": doc.get("name"),
                     "sheets": [], "skipped": [], "ok": False, "error": str(exc)}
@@ -492,6 +750,7 @@ def collect_in_context(context, docs: list[dict], on_status=None,
     return results
 
 
+@_render_limited
 def collect_docs(docs: list[dict], headless: bool = True, on_status=None,
                  state=None) -> list[dict]:
     """全新浏览器会话抓表格；state 仅兼容签名，公开模式不加载旧身份。"""
@@ -595,12 +854,14 @@ def tab_ids_for(doc_key: str, names: list | None, path=None) -> set | None:
     return out
 
 
+@_render_limited
 def save_doc(result: dict, path=None, tab_ids: set | None = None) -> dict:
     """落库并返回增量统计 {tab_name: (rows, added, updated, removed)}。
 
     tab_ids：只落这些子表（自动维护按勾选范围同步）；None = 全部子表。
     未选中的子表既不写入也不删除，本地旧数据原样保留。
     """
+    validate_rendered_document(result)
     path = init_db(path)
     now = datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
     doc_key = result["doc_key"]

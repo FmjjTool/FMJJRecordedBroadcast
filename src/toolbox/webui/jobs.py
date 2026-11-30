@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from toolbox.webui.errors import ApiError
+from toolbox.webui.privacy import PrivacyError, clean_text, public_payload
 
 _log = logging.getLogger(__name__)
 _MAX_ACTIVE_JOBS = 4
@@ -25,7 +26,128 @@ _MAX_LOG_LINE = 2000
 _MAX_JOB_RESULT_BYTES = 1024 * 1024
 _MAX_JOB_RESULT_NODES = 20000
 _MAX_JOB_RESULT_DEPTH = 32
-_ACTIVE = frozenset(("queued", "running"))
+_MAX_JOB_SECONDS = 3600.0
+_MAX_JOB_DISK_BYTES = 512 * 1024 * 1024
+_MAX_RETAINED_DISK_BYTES = 2 * 1024 * 1024 * 1024
+_MAX_WORKSPACE_ENTRIES = 4096
+_MAX_STORAGE_ENTRIES = 16384
+
+
+class JobLimitError(RuntimeError):
+    """Observed resource limit; does not claim a Python thread was killed."""
+
+
+class _QuotaFile:
+    """Exclusive output sink; reserve growth before each write under one lock."""
+    def __init__(self, job, path):
+        self._job = job
+        target = Path(os.path.abspath(path))
+        base = Path(os.path.abspath(job.workspace))
+        try:
+            relative = target.relative_to(base)
+        except ValueError:
+            raise JobLimitError("任务产物必须位于任务目录内") from None
+        if not relative.parts:
+            raise JobLimitError("任务产物不是普通文件")
+        parent = base
+        for part in (None, *relative.parts[:-1]):
+            if part is not None:
+                parent /= part
+            info = parent.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or
+                    getattr(info, "st_file_attributes", 0) & 0x400):
+                raise JobLimitError("任务目录不允许链接")
+        with job._disk_lock:
+            job.checkpoint()
+            # Reserve the new directory entry as well as its future bytes.
+            try:
+                _disk_usage(base, _MAX_JOB_DISK_BYTES, _MAX_WORKSPACE_ENTRIES - 1)
+                _disk_usage(job._storage_root or base, _MAX_RETAINED_DISK_BYTES,
+                            _MAX_STORAGE_ENTRIES - 1)
+            except JobLimitError:
+                job._limit("disk")
+                raise JobLimitError(job.error) from None
+            self._handle = target.open("xb")
+
+    def write(self, data):
+        if type(data) not in (bytes, bytearray, memoryview):
+            raise TypeError("任务产物只接受字节")
+        job = self._job
+        with job._disk_lock:
+            job.checkpoint()
+            info = os.fstat(self._handle.fileno())
+            if info.st_nlink != 1:
+                job._limit("disk")
+                raise JobLimitError(job.error)
+            growth = max(0, self._handle.tell() + memoryview(data).nbytes - info.st_size)
+            try:
+                used = _disk_usage(job.workspace, _MAX_JOB_DISK_BYTES, _MAX_WORKSPACE_ENTRIES)
+                total = _disk_usage(job._storage_root or job.workspace,
+                                    _MAX_RETAINED_DISK_BYTES, _MAX_STORAGE_ENTRIES)
+                if growth > min(_MAX_JOB_DISK_BYTES - used, _MAX_RETAINED_DISK_BYTES - total):
+                    raise JobLimitError("任务目录字节配额超过上限")
+            except JobLimitError:
+                job._limit("disk")
+                raise JobLimitError(job.error) from None
+            result = self._handle.write(data)
+            self._handle.flush()
+            return result
+
+    def seek(self, *args):
+        return self._handle.seek(*args)
+
+    def tell(self):
+        return self._handle.tell()
+
+    def flush(self):
+        return self._handle.flush()
+
+    def close(self):
+        return self._handle.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.close()
+
+
+def _disk_usage(root: Path, byte_limit: int, entry_limit: int) -> int:
+    """Count all workspace files, including unregistered and partial outputs.
+
+    This is admission/publication validation and cooperative monitoring, not an
+    OS filesystem quota: an uncooperative writer can exceed it between checks.
+    """
+    pending, total, entries = [root], 0, 0
+    try:
+        while pending:
+            folder = pending.pop()
+            info = folder.lstat()
+            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or
+                    getattr(info, "st_file_attributes", 0) & 0x400):
+                raise JobLimitError("任务目录校验失败")
+            with os.scandir(folder) as iterator:
+                for entry in iterator:
+                    entries += 1
+                    if entries > entry_limit:
+                        raise JobLimitError("任务目录条目超过上限")
+                    # Windows DirEntry.stat() reports st_nlink=0 from cached
+                    # enumeration data; lstat performs the real link-count query.
+                    info = os.lstat(entry.path)
+                    if (stat.S_ISLNK(info.st_mode) or
+                            getattr(info, "st_file_attributes", 0) & 0x400):
+                        raise JobLimitError("任务目录不允许链接")
+                    if stat.S_ISDIR(info.st_mode):
+                        pending.append(Path(entry.path))
+                    elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        total += info.st_size
+                        if total > byte_limit:
+                            raise JobLimitError("任务目录字节配额超过上限")
+                    else:
+                        raise JobLimitError("任务目录包含非独立普通文件")
+        return total
+    except OSError:
+        raise JobLimitError("任务目录校验失败") from None
 
 
 def _artifact_path(path: str | Path, workspace: Path) -> Path:
@@ -135,7 +257,7 @@ def _copy_result(value: dict | None) -> dict | None:
         encoded = json.dumps(copied, ensure_ascii=False, allow_nan=False)
         if len(encoded.encode("utf-8")) > _MAX_JOB_RESULT_BYTES:
             reject()
-        return copied
+        return public_payload(copied)
     except (ValueError, TypeError, OverflowError, RuntimeError):
         raise JobResultError("任务结果格式或资源限制校验失败") from None
 
@@ -155,6 +277,57 @@ class Job:
     created: float = field(default_factory=time.time)
     cancel_requested: bool = False
     _result_rejected: bool = field(default=False, init=False, repr=False)
+    _deadline: float = field(default_factory=lambda: time.monotonic() + _MAX_JOB_SECONDS,
+                             init=False, repr=False)
+    _limit_reason: str = field(default="", init=False, repr=False)
+    _finished: threading.Event = field(default_factory=threading.Event, init=False, repr=False)
+    _state_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+    _disk_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+    _storage_root: Path | None = field(default=None, init=False, repr=False)
+
+    @property
+    def active(self):
+        return not self._finished.is_set()
+
+    def open_output(self, path):
+        return _QuotaFile(self, path)
+
+    def _limit(self, reason):
+        with self._state_lock:
+            if not self._limit_reason:
+                self._limit_reason = reason
+            self.cancel_requested = True
+            self.result = None
+            self.files = []
+            if not self._finished.is_set():
+                self.status = "stopping"
+                self.message = "已请求停止；后台操作仍可能继续，请先核对状态"
+            else:
+                self.status = "error"
+                self.message = "资源限制校验失败"
+            self.error = "任务资源限制校验失败；操作可能已执行，请先核对状态"
+
+    def check_limits(self):
+        if self._limit_reason:
+            raise JobLimitError(self.error)
+        if not self._finished.is_set() and time.monotonic() >= self._deadline:
+            self._limit("deadline")
+            raise JobLimitError(self.error)
+        try:
+            with self._disk_lock:
+                _disk_usage(self.workspace, _MAX_JOB_DISK_BYTES, _MAX_WORKSPACE_ENTRIES)
+                if self._storage_root is not None:
+                    _disk_usage(self._storage_root, _MAX_RETAINED_DISK_BYTES,
+                                _MAX_STORAGE_ENTRIES)
+        except JobLimitError:
+            self._limit("disk")
+            raise JobLimitError(self.error) from None
+
+    def checkpoint(self):
+        """Cooperative boundary for producers before each external side effect."""
+        self.check_limits()
+        if self.cancel_requested:
+            raise JobCancelled()
 
     def __setattr__(self, name, value) -> None:
         if name == "result":
@@ -172,7 +345,14 @@ class Job:
         self.result = self.result
 
     def log(self, text: str) -> None:
-        line = str(text).strip()[:_MAX_LOG_LINE]
+        if not self._finished.is_set() and time.monotonic() >= self._deadline:
+            self._limit("deadline")
+        if self._limit_reason:
+            raise JobLimitError(self.error)
+        try:
+            line = clean_text(text).strip()[:_MAX_LOG_LINE]
+        except PrivacyError:
+            line = "[日志内容已拒绝]"
         if not line:
             return
         self.logs.append(line)
@@ -187,6 +367,7 @@ class Job:
             self.progress = max(0.0, min(1.0, float(progress)))
 
     def add_file(self, path: str | Path) -> None:
+        self.check_limits()
         if len(self.files) >= _MAX_JOB_FILES:
             raise ValueError("任务产物数量超过上限")
         target = _artifact_path(path, self.workspace)
@@ -202,7 +383,7 @@ class Job:
         if self.status == "done" and self.files:
             payload["download"] = f"/api/jobs/{self.id}/download"
             payload["files"] = [path.name for path in self.files]
-        return payload
+        return public_payload(payload)
 
 
 class JobManager:
@@ -211,6 +392,7 @@ class JobManager:
         self._lock = threading.Lock()
         self._root = Path(tempfile.mkdtemp(prefix="fmjj_webui_"))
         self._closed = False
+        self._disk_lock = threading.RLock()
 
     def submit(self, kind: str, fn) -> Job:
         now = time.time()
@@ -218,20 +400,30 @@ class JobManager:
             if self._closed:
                 raise ApiError("任务服务已关闭", status=503)
             self._prune_locked(now)
-            if sum(job.status in _ACTIVE for job in self._jobs.values()) >= _MAX_ACTIVE_JOBS:
+            try:
+                with self._disk_lock:
+                    _disk_usage(self._root, _MAX_RETAINED_DISK_BYTES,
+                                _MAX_STORAGE_ENTRIES)
+            except JobLimitError:
+                raise ApiError("任务存储容量不足，请清理已完成任务或重启服务", status=507) from None
+            if sum(job.active for job in self._jobs.values()) >= _MAX_ACTIVE_JOBS:
                 raise ApiError("运行中任务过多，请稍后重试", status=429)
             while len(self._jobs) >= _MAX_RETAINED_JOBS:
                 completed = [item for item in self._jobs.values()
-                             if item.status not in _ACTIVE]
+                             if not item.active]
                 if not completed:
                     raise ApiError("任务容量已满，请稍后重试", status=429)
                 oldest = min(completed, key=lambda item: item.created)
                 self._jobs.pop(oldest.id, None)
-                shutil.rmtree(oldest.workspace, ignore_errors=True)
+                with self._disk_lock:
+                    shutil.rmtree(oldest.workspace, ignore_errors=True)
             job_id = uuid.uuid4().hex[:12]
             workspace = self._root / job_id
-            workspace.mkdir(parents=True, exist_ok=False)
+            with self._disk_lock:
+                workspace.mkdir(parents=True, exist_ok=False)
             job = Job(id=job_id, kind=kind, workspace=workspace)
+            job._disk_lock = self._disk_lock
+            job._storage_root = self._root
             self._jobs[job_id] = job
         try:
             thread = threading.Thread(
@@ -242,7 +434,8 @@ class JobManager:
             with self._lock:
                 self._jobs.pop(job_id, None)
                 remove_root = self._closed and not self._jobs
-            shutil.rmtree(workspace, ignore_errors=True)
+            with self._disk_lock:
+                shutil.rmtree(workspace, ignore_errors=True)
             if remove_root:
                 shutil.rmtree(self._root, ignore_errors=True)
             _log.error("WebUI task start failed; error_type=%s", type(exc).__name__)
@@ -250,13 +443,19 @@ class JobManager:
         return job
 
     def _run(self, job: Job, fn) -> None:
-        job.status = "running"
-        job.log("开始执行")
+        monitor = None
         try:
+            job.status = "running"
+            job.log("开始执行")
+            # Hold the active slot and workspace until the actual worker exits.
+            # A monitor requests cancellation; it never kills a shared thread.
+            monitor = threading.Thread(target=self._monitor, args=(job,),
+                                       name=f"webui-budget-{job.id}", daemon=True)
+            monitor.start()
             try:
-                if job.cancel_requested:
-                    raise JobCancelled()
+                job.checkpoint()
                 result = fn(job)
+                job.check_limits()
                 if isinstance(result, dict):
                     job.result = result
             except JobCancelled:
@@ -265,6 +464,8 @@ class JobManager:
                 job.log("任务已取消")
                 job.status = "cancelled"
             except JobResultError:
+                raise
+            except JobLimitError:
                 raise
             except Exception as exc:
                 job._check_result()
@@ -279,23 +480,52 @@ class JobManager:
                 job.progress = 1.0
                 job.message = "已完成"
                 job.status = "done"
+        except JobLimitError:
+            job._limit(job._limit_reason or "resource")
         except JobResultError:
             job.result = None
             job.error = "任务结果校验失败；操作可能已执行，请先核对状态"
             job.message = "失败"
-            job.log(job.error)
+            if not job._limit_reason:
+                job.log(job.error)
             _log.error("WebUI task result rejected; error_type=JobResultError")
             job.status = "error"
+        except Exception as exc:
+            job.result = None
+            job.error = "任务执行失败；操作可能已执行，请先核对状态"
+            job.message = "失败"
+            job.status = "error"
+            _log.error("WebUI task failed; error_type=%s", type(exc).__name__)
         finally:
+            with job._state_lock:
+                if not job._limit_reason and time.monotonic() >= job._deadline:
+                    job._limit("deadline")
+                if job._limit_reason:
+                    job.result = None
+                    job.files = []
+                    job.status = "error"
+                    job.message = "资源限制校验失败"
+                job._finished.set()
+            if monitor is not None and monitor.is_alive():
+                monitor.join(timeout=1)
             with self._lock:
                 closed = self._closed
                 if closed:
                     self._jobs.pop(job.id, None)
                 remove_root = closed and not self._jobs
             if closed:
-                shutil.rmtree(job.workspace, ignore_errors=True)
+                with self._disk_lock:
+                    shutil.rmtree(job.workspace, ignore_errors=True)
             if remove_root:
                 shutil.rmtree(self._root, ignore_errors=True)
+
+    def _monitor(self, job: Job):
+        while not job._finished.wait(0.1):
+            try:
+                job.check_limits()
+            except JobLimitError:
+                job._limit(job._limit_reason or "total_disk")
+                return
 
     def get(self, job_id: str) -> Job | None:
         with self._lock:
@@ -306,10 +536,13 @@ class JobManager:
 
     def cancel(self, job_id: str) -> bool:
         job = self.get(job_id)
-        if job is None or job.status not in ("queued", "running"):
+        if job is None or not job.active:
             return False
-        job.cancel_requested = True
-        job.log("收到取消请求")
+        with job._state_lock:
+            job.cancel_requested = True
+            if not job._limit_reason:
+                job.status = "stopping"
+                job.message = "正在停止；等待当前操作退出，操作仍可能继续"
         return True
 
     def download(self, job_id: str) -> Path | None:
@@ -317,30 +550,33 @@ class JobManager:
         if job is None or job.status != "done" or not job.files:
             return None
         try:
+            job.check_limits()
             return _artifact_path(job.files[0], job.workspace)
-        except (OSError, ValueError):
+        except (OSError, ValueError, JobLimitError):
             return None
 
     def _prune_locked(self, now: float) -> None:
         expired = [job_id for job_id, job in self._jobs.items()
-                   if job.status not in _ACTIVE and now - job.created > 2 * 3600]
+                   if not job.active and now - job.created > 2 * 3600]
         for job_id in expired:
             job = self._jobs.pop(job_id, None)
             if job is not None:
-                shutil.rmtree(job.workspace, ignore_errors=True)
+                with self._disk_lock:
+                    shutil.rmtree(job.workspace, ignore_errors=True)
 
     def close(self) -> None:
         with self._lock:
             self._closed = True
             completed = []
             for job_id, job in list(self._jobs.items()):
-                if job.status in _ACTIVE:
+                if job.active:
                     job.cancel_requested = True
                 else:
                     completed.append(job)
                     self._jobs.pop(job_id, None)
             remove_root = not self._jobs
-        for job in completed:
-            shutil.rmtree(job.workspace, ignore_errors=True)
+        with self._disk_lock:
+            for job in completed:
+                shutil.rmtree(job.workspace, ignore_errors=True)
         if remove_root:
             shutil.rmtree(self._root, ignore_errors=True)

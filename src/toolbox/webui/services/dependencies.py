@@ -19,7 +19,7 @@ class DependencyService:
 
         key = webui_deps.prepare_install(payload.get("key"))
         with self._lock:
-            if self._active is not None and self._active.status in ("queued", "running"):
+            if self._active is not None and self._active.status in ("queued", "running", "stopping"):
                 raise ValueError("已有依赖安装任务，请等待结束或取消后重试")
 
             def work(task):

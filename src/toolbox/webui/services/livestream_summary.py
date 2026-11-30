@@ -25,7 +25,7 @@ class LivestreamSummaryService:
 
     def _active_operation(self) -> dict | None:
         job = self.jobs.get(self._active_job_id) if self.jobs and self._active_job_id else None
-        if job is None or job.status not in ("queued", "running"):
+        if job is None or job.status not in ("queued", "running", "stopping"):
             return None
         return {"job": job.id, "kind": self._active_kind,
                 "conversation_id": self._active_conversation_id,

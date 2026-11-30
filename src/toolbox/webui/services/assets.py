@@ -110,7 +110,7 @@ class AssetService:
             job_id = self._local_jobs.get(category)
             if job_id:
                 job = self._jobs.get(job_id)
-                if job is not None and job.status in ("queued", "running"):
+                if job is not None and job.status in ("queued", "running", "stopping"):
                     return {"category": category, "status": "scanning",
                             "job": job.id}
             job = self._jobs.submit(
@@ -139,7 +139,7 @@ class AssetService:
         with self._local_lock:
             job_id = self._local_jobs.get(category, "")
         job = self._jobs.get(job_id) if (job_id and self._jobs) else None
-        scanning = bool(job is not None and job.status in ("queued", "running"))
+        scanning = bool(job is not None and job.status in ("queued", "running", "stopping"))
         data["status"] = "scanning" if scanning else data["status"]
         data["job"] = job.id if scanning else ""
         return data
