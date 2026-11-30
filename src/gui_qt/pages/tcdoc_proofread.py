@@ -130,6 +130,7 @@ class TcDocProofreadPanel(QWidget):
         self._context_dataset: dict | None = None
         self._business_request: dict | None = None
         self._page_size = 200
+        self._match_filter = "all"
         self._binding_page = self._result_page = self._action_page = 1
         self._widgets: list[QWidget] = []
         self._build_ui()
@@ -319,6 +320,11 @@ class TcDocProofreadPanel(QWidget):
                 box.addWidget(table, 1)
                 box.addLayout(self._pager(key, callback))
             self.detail_tabs.addTab(widget, title)
+        self.match_filter_btn = QPushButton("筛选 未匹配")
+        self.match_filter_btn.setMinimumWidth(self.match_filter_btn.sizeHint().width())
+        self.match_filter_btn.clicked.connect(self._cycle_match_filter)
+        self.detail_tabs.setCornerWidget(self.match_filter_btn, Qt.TopRightCorner)
+        self.detail_tabs.currentChanged.connect(self._sync_match_filter)
         self.workspace = QSplitter(Qt.Horizontal)
         self.workspace.setChildrenCollapsible(False)
         self.source_browser = ProofreadHierarchy("A 来源功能 / 数据集 / 字段")
@@ -822,6 +828,7 @@ class TcDocProofreadPanel(QWidget):
             "沿用原自动获取与字段对应作为当前默认；可调整后再保存方案")
 
     def _update_buttons(self, *_args):
+        self._sync_match_filter()
         draft = self._has_mapping_draft()
         self.handoff_btn.setEnabled(
             not self._busy and not draft and bool(self._preview)
@@ -845,6 +852,7 @@ class TcDocProofreadPanel(QWidget):
             return
         self._revision += 1
         self._preview = None
+        self._match_filter = "all"
         self._refresh_pair_values()
         self.proof_check.setChecked(False)
         self._result_page = self._action_page = 1
@@ -1284,6 +1292,9 @@ class TcDocProofreadPanel(QWidget):
         previous.setEnabled(page > 1 and not self._busy)
         following.setEnabled(page < pages and not self._busy)
         label.setText(f"第 {page} / {pages} 页 · 共 {len(records)} 条")
+        if (key in {"result", "action"} and self._preview is not None
+                and self._match_filter != "all" and not records):
+            label.setText(label.text() + "\n当前筛选无结果，可切回“全部”")
         return records[(page - 1) * self._page_size:page * self._page_size]
 
     def _turn_page(self, key, delta, callback):
@@ -1438,8 +1449,50 @@ class TcDocProofreadPanel(QWidget):
         self._run(work,
             done, "正在转换字段并生成逐行差异…")
 
+    def _sync_match_filter(self, *_args):
+        labels = {"all": "全部", "matched": "已匹配", "unmatched": "未匹配"}
+        following = {"all": "matched", "matched": "unmatched", "unmatched": "all"}
+        self.match_filter_btn.setText(f"筛选 {labels[self._match_filter]}")
+        self.match_filter_btn.setToolTip(
+            f"当前显示{labels[self._match_filter]}行；点击显示{labels[following[self._match_filter]]}行\n"
+            "同时筛选逐行结果和差异清单，只改变显示，不改变交接范围\n"
+            "错误或待云端比对行仅在“全部”中显示"
+            if self._preview is not None else "请先生成校对结果，再按匹配状态筛选")
+        self.match_filter_btn.setEnabled(not self._busy and self._preview is not None)
+        self.match_filter_btn.setVisible(self.detail_tabs.currentIndex() in {1, 2})
+
+    def _cycle_match_filter(self):
+        if self._busy or self._preview is None:
+            return
+        self._match_filter = {"all": "matched", "matched": "unmatched",
+                              "unmatched": "all"}[self._match_filter]
+        self._result_page = self._action_page = 1
+        self._render_results()
+        self._render_actions()
+        self._sync_match_filter()
+
+    def _filter_match_rows(self, records):
+        if self._match_filter == "all":
+            return records
+        row_nos = set()
+        for action in (self._preview or {}).get("actions") or []:
+            op = action.get("op")
+            if op in {"更新", "不变"}:
+                state = "matched"
+            elif op == "新增":
+                state = "unmatched"
+            elif op == "跳过":
+                state = "matched" if action.get("record_id") else "unmatched"
+            else:
+                # 错误和待比对并不代表云端没有匹配，只在全部中展示。
+                continue
+            if state == self._match_filter:
+                row_nos.add(action.get("row_no"))
+        return [record for record in records if record.get("row_no") in row_nos]
+
     def _render_results(self):
         records = (self._preview or {}).get("details") or []
+        records = self._filter_match_rows(records)
         records = self._ordered(records, self.result_table, lambda r, c: _text(self._result_values(r)[c]))
         records = self._slice(records, "result")
         self.result_table.setRowCount(len(records))
@@ -1463,6 +1516,7 @@ class TcDocProofreadPanel(QWidget):
 
     def _render_actions(self):
         records = (self._preview or {}).get("actions") or []
+        records = self._filter_match_rows(records)
         keys = ("row_no", "op", "key", "message")
         records = self._ordered(records, self.action_table, lambda r, c: r.get(keys[c]))
         records = self._slice(records, "action")
