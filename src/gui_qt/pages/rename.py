@@ -388,6 +388,7 @@ class RenamePage(BasePage):
         self.type_checks = {}
         for t in get_rename_config().live_types:
             box = QCheckBox(t)
+            box._toast_bound = True  # 直播类型是命名选项，不是开关功能。
             box.toggled.connect(lambda checked, name=t: self._on_type_toggled(name, checked))
             self.type_grid.addWidget(box)
             self.type_checks[t] = box
