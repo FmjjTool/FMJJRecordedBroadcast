@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import importlib
 import json
+import math
 import os
 import queue
+import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections import deque
@@ -66,8 +69,11 @@ def _python_executable() -> str:
 
 
 def _cancelled(cancel) -> bool:
-    return bool(cancel is not None and
-                (cancel.is_set() if hasattr(cancel, "is_set") else cancel()))
+    try:
+        return bool(cancel is not None and
+                    (cancel.is_set() if hasattr(cancel, "is_set") else cancel()))
+    except Exception:
+        raise DependencyInstallError("无法确认依赖安装状态，已停止操作") from None
 
 
 def _check_cancel(cancel):
@@ -84,9 +90,11 @@ def _own_process(process):
     """Use the existing Job Object helper only for this newly created child."""
     from toolbox.process_tree import assign_job, create_kill_job, terminate_job
     job = create_kill_job()
+    if sys.platform == "win32" and job is None:
+        raise DependencyInstallError("无法建立安装子任务保护，已停止操作")
     if job is not None and not assign_job(job, process):
         terminate_job(job)
-        return None
+        raise DependencyInstallError("无法建立安装子任务保护，已停止操作")
     return job
 
 
@@ -140,12 +148,15 @@ def _error_reason(output):
 
 def _run_process(args, *, progress=None, cancel=None, timeout=300):
     _check_cancel(cancel)
-    env = os.environ.copy()
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith(("PIP_", "PYTHON", "FMJJ_WEBUI_"))}
     env.update(PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8",
-               PIP_NO_INPUT="1", PIP_DISABLE_PIP_VERSION_CHECK="1")
+               PIP_NO_INPUT="1", PIP_DISABLE_PIP_VERSION_CHECK="1",
+               PIP_CONFIG_FILE=os.devnull)
     process = None
     job = None
     reader = None
+    reader_started = False
     stopped = threading.Event()
     finished = threading.Event()
     messages = queue.Queue(maxsize=64)
@@ -178,6 +189,7 @@ def _run_process(args, *, progress=None, cancel=None, timeout=300):
 
         reader = threading.Thread(target=read_output, name="dependency-output", daemon=True)
         reader.start()
+        reader_started = True
         previous_stage = None
         while True:
             _check_cancel(cancel)
@@ -197,13 +209,13 @@ def _run_process(args, *, progress=None, cancel=None, timeout=300):
                 return process.wait(timeout=3), "".join(output)
     except DependencyInstallError:
         raise
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError, RuntimeError):
         raise DependencyInstallError("无法启动依赖安装程序，请检查 Python 环境后重试") from None
     finally:
         stopped.set()
         if process is not None:
             _stop_process(process, job)
-            if reader is not None:
+            if reader_started:
                 reader.join(timeout=1)
             if process.stdout is not None:
                 process.stdout.close()
@@ -243,7 +255,7 @@ def dependency_status(key="pyzipper", *, cancel=None) -> dict:
         return data
     try:
         code, output = _run_process(
-            [_python_executable(), "-c", _check_script(key)],
+            [_python_executable(), "-I", "-c", _check_script(key)],
             timeout=30, cancel=cancel)
         if code == 0:
             for line in reversed(output.splitlines()):
@@ -269,27 +281,90 @@ def install_dependency(key, *, progress=None, cancel=None, timeout=300) -> dict:
     percentage. Cancellation only stops child processes created by this call;
     packages already installed are retained and can be checked/reinstalled.
     """
-    name, packages, _modules, _distribution = _spec(key)
+    name, _packages, _modules, distribution = _spec(key)
     if getattr(sys, "frozen", False):
         raise DependencyInstallError("未内置，请重装软件；安装版不支持单独安装 Python 依赖")
     _check_cancel(cancel)
     if not _INSTALL_LOCK.acquire(blocking=False):
         raise DependencyInstallError("已有依赖安装在进行中，请结束后重试")
     try:
+        from . import dependency_lock
+        from .component_trust import (ComponentCancelled, ComponentTrustError,
+                                      download_asset, verify_asset)
+        try:
+            budget = float(timeout)
+            if not math.isfinite(budget) or not 0 < budget <= 900:
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            raise DependencyInstallError("依赖安装时限无效，已停止操作") from None
+        started = time.monotonic()
+        def remaining():
+            _check_cancel(cancel)
+            seconds = budget - (time.monotonic() - started)
+            if seconds <= 0:
+                raise DependencyInstallError("依赖安装超时，已停止安装；已完成的安装项保留")
+            return seconds
+        def stopped():
+            remaining()
+            return False
+        try:
+            names = dependency_lock.closure((distribution,))
+        except dependency_lock.DependencyLockError as exc:
+            raise DependencyInstallError(str(exc)) from None
         _report(progress, None, "正在启动" + name + "安装…")
-        command = [_python_executable(), "-m", "pip", "install", *packages,
-                   "--disable-pip-version-check", "--no-input", "--progress-bar", "off",
-                   "--timeout", "20", "--retries", "1"]
-        code, output = _run_process(command, progress=progress, cancel=cancel, timeout=timeout)
-        if code:
-            raise DependencyInstallError(name + "安装失败：" + _error_reason(output))
-        _check_cancel(cancel)
+        with tempfile.TemporaryDirectory(prefix="fmjj-dependency-") as raw:
+            stage = Path(raw)
+            wheels = stage / "wheels"
+            wheels.mkdir()
+            rows, verified = [], []
+            try:
+                for package in names:
+                    remaining()
+                    filename, spec = dependency_lock.wheel_spec(package)
+                    if (Path(filename).name != filename or not filename.endswith(".whl")
+                            or any(c in filename for c in "\r\n")):
+                        raise DependencyInstallError("依赖发行文件名无效，已停止操作")
+                    target = wheels / filename
+                    download_asset(spec, target, cancel=stopped)
+                    verify_asset(target, spec, cancel=stopped)
+                    verified.append((target, spec))
+                    rows.append(package + "==" + spec.version + " --hash=sha256:" + spec.sha256)
+                manifest = stage / "requirements.txt"
+                manifest.write_text("\n".join(rows) + "\n", encoding="utf-8")
+                for target, spec in verified:
+                    verify_asset(target, spec, cancel=stopped)
+                command = [_python_executable(), "-I", "-m", "pip", "--isolated", "install",
+                           "--no-index", "--no-deps", "--only-binary=:all:", "--require-hashes",
+                           "--force-reinstall", "--find-links", str(wheels), "-r", str(manifest),
+                           "--disable-pip-version-check", "--no-input", "--progress-bar", "off"]
+                code, output = _run_process(command, progress=progress, cancel=stopped, timeout=remaining())
+                if code:
+                    raise DependencyInstallError(name + "安装失败：" + _error_reason(output))
+            except ComponentCancelled:
+                remaining()
+                raise DependencyInstallCancelled("已取消依赖安装；已安装的部分保留") from None
+            except ComponentTrustError:
+                remaining()
+                raise DependencyInstallError("依赖来源或完整性校验失败，已停止安装") from None
+            except dependency_lock.DependencyLockError as exc:
+                raise DependencyInstallError(str(exc)) from None
+        remaining()
+        try:
+            dependency_lock.verify_runtime_lock(names)
+        except dependency_lock.DependencyLockError as exc:
+            raise DependencyInstallError(str(exc)) from None
         importlib.invalidate_caches()
         _report(progress, None, "安装程序已结束，正在校验" + name + "…")
-        status = dependency_status(key, cancel=cancel)
-        if not status["installed"]:
+        status = dependency_status(key, cancel=stopped)
+        expected = dependency_lock.LOCKED_PACKAGES[re.sub(r"[-_.]+", "-", distribution).lower()][0]
+        if not status["installed"] or status.get("version") != expected:
             raise DependencyInstallError(name + "安装校验未通过：" + status["reason"])
+        remaining()
         _report(progress, 100, name + "已安装并通过校验")
         return {**status, "summary": name + "已安装并通过校验"}
+    except DependencyInstallError:
+        raise
+    except Exception:
+        raise DependencyInstallError("依赖安装或校验失败；已安装的部分保留，请重新检查") from None
     finally:
         _INSTALL_LOCK.release()

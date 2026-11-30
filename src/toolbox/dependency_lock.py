@@ -404,9 +404,11 @@ def wheel_spec(name):
     return filename, AssetSpec("python-wheel-" + name, version, url, size, digest)
 
 
-def verify_runtime_lock():
+def verify_runtime_lock(names=None):
     require_target()
-    for name, record in LOCKED_PACKAGES.items():
+    selected = closure(names if names is not None else LOCKED_PACKAGES)
+    for name in selected:
+        record = LOCKED_PACKAGES[name]
         try:
             installed = importlib.metadata.version(name)
         except Exception:

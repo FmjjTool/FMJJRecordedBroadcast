@@ -1,4 +1,7 @@
 # PySide6 版依赖（GUI 用 PySide6，引擎层依赖与原版一致）
+# 本文件保留源码开发兼容范围，不作为生产/打包锁。
+# CPython 3.12 Windows AMD64 的生产安装使用 requirements.lock.cp312-win_amd64.txt
+# （固定完整依赖及官方 wheel SHA-256）；自动安装与构建入口强制核对该锁。
 
 PySide6>=6.5.0
 

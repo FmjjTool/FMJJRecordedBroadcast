@@ -879,6 +879,13 @@ def main():
     if args.edition == "full":
         # Validate before PyInstaller can clean shared build/dist directories.
         prepare_full_vendor()
+    if str(ROOT / "src") not in sys.path:
+        sys.path.insert(0, str(ROOT / "src"))
+    from toolbox.dependency_lock import DependencyLockError, verify_runtime_lock
+    try:
+        verify_runtime_lock()
+    except DependencyLockError as exc:
+        sys.exit(str(exc))
 
     ver = read_version_info()
     name = args.name or ver["APP_NAME"]

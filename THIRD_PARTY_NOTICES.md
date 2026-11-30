@@ -9,6 +9,8 @@ FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开�
 
 ## 一、运行时依赖（随发布包分发）
 
+下表保留源码兼容范围。2026-11-30 新增 requirements.lock.cp312-win_amd64.txt，固定 CPython 3.12 / Windows AMD64 的运行时版本及官方 wheel SHA-256（包括 Pillow 13.0.0）；自动依赖安装与标准构建消费该锁，不据此声称其它平台、全部原生依赖或构建工具链已完成审查。本轮没有安装这些生产 wheel 或生成发行包；分发前仍须逐包保留对应版本的许可证与 NOTICE。
+
 | 组件 | 版本要求 | 许可证 | 项目地址 |
 |---|---|---|---|
 | PySide6（含 Qt 6 运行库） | >= 6.5.0 | LGPL-3.0（Qt 为 LGPL-3.0 / GPL-3.0 双授权） | <https://code.qt.io/cgit/pyside/pyside-setup.git> |
@@ -55,6 +57,8 @@ PySide6 采用 LGPL-3.0。本项目以 GPL-3.0 分发，其要求严于 LGPL-3.0
 ---
 
 ## 二、外部程序（不在本仓库内分发）
+
+当前下载器固定使用 gyan.dev FFmpeg 9.1 essentials、ModelScope 的固定转写程序/模型修订，以及 mihomo v1.19.34 官方 ZIP，具体 URL、长度与摘要见 component_assets.py 及 proxy/install.py。固定摘要只证明与选定发行文件一致，不替代该二进制及其依赖的许可审查；转写可执行文件的完整依赖/许可审查仍未闭环。CLIP、独立 headless shell 自动下载及 FULL 收集/构建因完整可信清单尚未验收而明确停止；不再默认复制宿主程序和浏览器缓存进入 FULL。用户主动选择的外部工具/模型仍是单独的来源边界。
 
 | 程序 | 说明 |
 |---|---|
