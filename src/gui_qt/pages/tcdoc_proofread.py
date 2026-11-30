@@ -11,7 +11,7 @@ from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
     QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
-    QSpinBox, QSplitter, QTableWidget,
+    QSpinBox, QSplitter, QStyle, QStyleOptionButton, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
@@ -25,6 +25,18 @@ def _text(value) -> str:
     if isinstance(value, (dict, list)):
         return json.dumps(value, ensure_ascii=False, default=str)
     return "" if value is None else str(value)
+
+
+class _ProofreadMatchFilterButton(QPushButton):
+    """按当前主题与字体的最长筛选文案占位，切换时不推动页签。"""
+
+    def sizeHint(self):
+        self.ensurePolished()
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        option.text = "筛选 未匹配"
+        text_size = self.fontMetrics().size(Qt.TextShowMnemonic, option.text)
+        return self.style().sizeFromContents(QStyle.CT_PushButton, option, text_size, self)
 
 
 class _ProofreadOptionsScroll(QScrollArea):
@@ -317,11 +329,18 @@ class TcDocProofreadPanel(QWidget):
             if key == "binding":
                 box.addWidget(self._build_mapping_editor(table, key, callback), 1)
             else:
+                empty = QLabel("尚未生成校对结果\n选好来源和目标表、建立对应后，点击“生成校对结果”")
+                empty.setWordWrap(True)
+                empty.setAlignment(Qt.AlignCenter)
+                empty.setProperty("role", "muted")
+                empty.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                setattr(self, f"_{key}_empty", empty)
+                box.addWidget(empty, 1)
                 box.addWidget(table, 1)
+                table.hide()
                 box.addLayout(self._pager(key, callback))
             self.detail_tabs.addTab(widget, title)
-        self.match_filter_btn = QPushButton("筛选 未匹配")
-        self.match_filter_btn.setMinimumWidth(self.match_filter_btn.sizeHint().width())
+        self.match_filter_btn = _ProofreadMatchFilterButton("筛选 全部")
         self.match_filter_btn.clicked.connect(self._cycle_match_filter)
         self.detail_tabs.setCornerWidget(self.match_filter_btn, Qt.TopRightCorner)
         self.detail_tabs.currentChanged.connect(self._sync_match_filter)
@@ -1457,9 +1476,9 @@ class TcDocProofreadPanel(QWidget):
             f"当前显示{labels[self._match_filter]}行；点击显示{labels[following[self._match_filter]]}行\n"
             "同时筛选逐行结果和差异清单，只改变显示，不改变交接范围\n"
             "错误或待云端比对行仅在“全部”中显示"
-            if self._preview is not None else "请先生成校对结果，再按匹配状态筛选")
+            if self._preview is not None else
+            "请先生成校对结果，再按“已匹配 → 未匹配 → 全部”循环筛选")
         self.match_filter_btn.setEnabled(not self._busy and self._preview is not None)
-        self.match_filter_btn.setVisible(self.detail_tabs.currentIndex() in {1, 2})
 
     def _cycle_match_filter(self):
         if self._busy or self._preview is None:
@@ -1470,6 +1489,8 @@ class TcDocProofreadPanel(QWidget):
         self._render_results()
         self._render_actions()
         self._sync_match_filter()
+        if self.detail_tabs.currentIndex() == 0:
+            self.detail_tabs.setCurrentIndex(1)
 
     def _filter_match_rows(self, records):
         if self._match_filter == "all":
@@ -1491,6 +1512,8 @@ class TcDocProofreadPanel(QWidget):
         return [record for record in records if record.get("row_no") in row_nos]
 
     def _render_results(self):
+        self._result_empty.setVisible(self._preview is None)
+        self.result_table.setVisible(self._preview is not None)
         records = (self._preview or {}).get("details") or []
         records = self._filter_match_rows(records)
         records = self._ordered(records, self.result_table, lambda r, c: _text(self._result_values(r)[c]))
@@ -1515,6 +1538,8 @@ class TcDocProofreadPanel(QWidget):
                 "；".join(map(str, record.get("errors") or [])) or "通过"]
 
     def _render_actions(self):
+        self._action_empty.setVisible(self._preview is None)
+        self.action_table.setVisible(self._preview is not None)
         records = (self._preview or {}).get("actions") or []
         records = self._filter_match_rows(records)
         keys = ("row_no", "op", "key", "message")
