@@ -953,6 +953,29 @@ class CoverDateEdit(QDateEdit):
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
+        self.setObjectName("coverDateEdit")
+        self.setStyleSheet("""
+            QDateEdit#coverDateEdit {
+                background: palette(base);
+                color: palette(text);
+                border: 1px solid palette(mid);
+                border-radius: 6px;
+                padding: 6px;
+                selection-background-color: palette(highlight);
+                selection-color: palette(highlighted-text);
+            }
+            QDateEdit#coverDateEdit:hover {
+                border-color: palette(dark);
+            }
+            QDateEdit#coverDateEdit:focus {
+                border-color: palette(highlight);
+            }
+            QDateEdit#coverDateEdit:disabled {
+                background: palette(alternate-base);
+                color: palette(placeholder-text);
+                border-color: palette(shadow);
+            }
+        """)
         self.setCalendarPopup(True)
         self.setDisplayFormat("yyyy-MM-dd")
         self.setDateRange(self.EMPTY, QDate(2100, 12, 31))
@@ -1038,7 +1061,6 @@ class FieldPanel(QWidget):
             v.addWidget(self.text_edit)
         elif key == "date":
             self.text_edit = CoverDateEdit(self)
-            self.text_edit.setObjectName("coverDateEdit")
             self.text_edit.dateChanged.connect(self._on_text_changed)
             date_row = QHBoxLayout()
             date_row.setSpacing(6)
