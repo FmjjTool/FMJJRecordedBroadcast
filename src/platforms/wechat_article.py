@@ -30,9 +30,10 @@ class WechatAdapterError(ValueError):
     code = "WechatAdapterError"
     platform = "wechat"
 
-    def __init__(self, message="微信公众号访问失败", *, phase="", http_status=None):
+    def __init__(self, message="微信公众号访问失败", *, phase="", http_status=None, reason=""):
         super().__init__(message)
         self.phase, self.http_status = phase, http_status
+        self.reason = reason
 
 
 class AuthRequired(WechatAdapterError):
@@ -196,7 +197,7 @@ def _read_url(session, url, *, kind="html", params=None, authenticated=False):
     for hop in range(4):
         allowed = _IMAGE_HOSTS if kind == "image" else {"mp.weixin.qq.com"}
         if _parts(url).hostname not in allowed:
-            raise Blocked("平台返回了不受支持的目标", phase=kind)
+            raise Blocked("平台返回了不受支持的目标", phase=kind, reason="untrusted_target")
         response = None
         try:
             # 覆盖 requests.Session 的默认 query，缺省票据也不能从调用方悄悄混入。
@@ -209,16 +210,17 @@ def _read_url(session, url, *, kind="html", params=None, authenticated=False):
             status = int(response.status_code)
             if status in (301, 302, 303, 307, 308):
                 if authenticated or hop == 3:
-                    raise Blocked("平台要求重新验证，已停止访问", phase=kind, http_status=status)
+                    raise Blocked("平台要求重新验证，已停止访问", phase=kind, http_status=status,
+                                  reason="redirect" if authenticated else "redirect_limit")
                 try:
                     target = urljoin(url, response.headers.get("Location", ""))
                     target = _clean_url(target, image=True) if kind == "image" else canonical_article_url(target)
                 except (Unsupported, ValueError):
                     # 验证页和非文章目标均拒绝跟随；不能误当单篇类型不支持后继续整批。
                     raise Blocked("平台返回了验证或不受支持的跳转，已停止访问",
-                                  phase=kind, http_status=status) from None
+                                  phase=kind, http_status=status, reason="untrusted_target") from None
                 if not target:
-                    raise Blocked("平台返回了不受支持的目标", phase=kind)
+                    raise Blocked("平台返回了不受支持的目标", phase=kind, reason="untrusted_target")
                 url, params = target, None
                 continue
             if status == 429:
@@ -226,7 +228,7 @@ def _read_url(session, url, *, kind="html", params=None, authenticated=False):
             if status == 401:
                 raise AuthRequired("需要有效阅读会话", phase=kind, http_status=status)
             if status in (403, 451):
-                raise Blocked("平台暂时拒绝访问", phase=kind, http_status=status)
+                raise Blocked("平台暂时拒绝访问", phase=kind, http_status=status, reason="http_denied")
             if status in (404, 410):
                 raise NotFound("内容不存在或已删除", phase=kind, http_status=status)
             if not 200 <= status < 300:
@@ -236,7 +238,7 @@ def _read_url(session, url, *, kind="html", params=None, authenticated=False):
                         "json": ("application/json", "text/javascript", "text/plain"),
                         "image": ("image/",)}[kind]
             if kind == "json" and content_type in ("text/html", "application/xhtml+xml"):
-                raise Blocked("平台要求验证，已停止访问", phase=kind)
+                raise Blocked("平台要求验证，已停止访问", phase=kind, reason="verification")
             if not any(content_type.startswith(item) for item in expected):
                 raise ParseChanged("平台响应格式发生变化", phase=kind)
             try:
@@ -257,7 +259,7 @@ def _read_url(session, url, *, kind="html", params=None, authenticated=False):
         finally:
             if response is not None:
                 response.close()
-    raise Blocked("平台跳转次数过多", phase=kind)
+    raise Blocked("平台跳转次数过多", phase=kind, reason="redirect_limit")
 
 
 _JS_QUOTED = r'''(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*')'''
@@ -330,7 +332,8 @@ def _check_article_reflection(article, parameters):
     for value in values:
         for _ in range(4):
             if any(secret and secret in value for secret in parameters.values()):
-                raise Blocked("平台响应包含非公开阅读信息，已停止归档", phase="article")
+                raise Blocked("平台响应包含非公开阅读信息，已停止归档", phase="article",
+                              reason="private_reflection")
             decoded = html_lib.unescape(unquote(value))
             if decoded == value:
                 break
@@ -359,7 +362,7 @@ def fetch_article(url: str, session: Optional[requests.Session] = None, *,
         if "操作频繁" in page:
             raise RateLimited("请求过于频繁，请稍后再试", phase="article")
         if any(item in page for item in ("环境异常", "访问过于频繁", "验证后继续")):
-            raise Blocked("平台要求验证，已停止访问", phase="article")
+            raise Blocked("平台要求验证，已停止访问", phase="article", reason="verification")
         if any(item in page for item in ("内容已被发布者删除", "该内容已被删除")):
             raise NotFound("内容不存在或已删除", phase="article")
         raise ParseChanged("未找到图文正文，页面可能已变化", phase="article")

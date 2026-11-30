@@ -77,6 +77,26 @@ def safe_error(exc):
     if code in ('RateLimited', 'rate_limited'):
         return '请求过于频繁，请稍后重试'
     if code in ('Blocked', 'blocked'):
+        # 只消费适配器的固定分类；外部异常原文、响应和任意状态均不回显。
+        reason, status = getattr(exc, 'reason', ''), getattr(exc, 'http_status', None)
+        reason = reason if type(reason) is str else ''
+        if reason == 'http_denied':
+            suffix = f'（HTTP {status}）' if type(status) is int and status in (403, 451) else ''
+            return f'平台暂时拒绝访问{suffix}，请在微信中检查文章是否可正常阅读后重试'
+        if reason == 'redirect':
+            suffix = (f'（HTTP {status}）' if type(status) is int
+                      and status in (301, 302, 303, 307, 308) else '')
+            return f'平台要求验证或返回不受支持的跳转{suffix}，已停止访问，请检查文章后重试'
+        if reason == 'verification':
+            return '平台返回验证或非预期页面，请在微信中检查文章后重试'
+        if reason == 'untrusted_target':
+            suffix = (f'（HTTP {status}）' if type(status) is int
+                      and status in (301, 302, 303, 307, 308) else '')
+            return f'平台返回不受支持的访问目标{suffix}，已停止访问，请检查文章后重试'
+        if reason == 'private_reflection':
+            return '响应中检测到非公开阅读信息，已停止归档，请检查文章后重试'
+        if reason == 'redirect_limit':
+            return '平台跳转次数过多，已停止访问，请稍后重试'
         return '平台暂时拒绝访问，请稍后重试'
     if code in ('NotFound', 'not_found'):
         if getattr(exc, 'phase', '') == 'image':
@@ -369,7 +389,7 @@ def _export_one(article, formats, out_dir, on_log, on_progress, is_cancelled, in
 
 
 def _export_urls(urls, formats, out_dir, on_progress=None, on_log=None, is_cancelled=None):
-    from platforms.wechat_article import AuthRequired, fetch_article
+    from platforms.wechat_article import AuthRequired, canonical_article_url, fetch_article
     from wechat_session import get_session
     formats = _formats(formats)
     # 无会话的任务保持公开；有会话的任务也不会在中途换用另一份身份。
@@ -393,6 +413,7 @@ def _export_urls(urls, formats, out_dir, on_progress=None, on_log=None, is_cance
             key = store.article_id(url)
             phase = '读取正文'
             current_error = ''
+            read_mode = ''
             def set_phase(value):
                 nonlocal phase
                 phase = value
@@ -402,8 +423,22 @@ def _export_urls(urls, formats, out_dir, on_progress=None, on_log=None, is_cance
                 _progress(on_progress, n - 1, len(urls), f'抓取文章 {n}/{len(urls)}')
                 _check(is_cancelled)
                 check_session()
-                article = (fetch_article(url, session_snapshot=session_snapshot)
-                           if session_snapshot is not None else fetch_article(url))
+                public_url = canonical_article_url(url)
+                target_biz = parse_qs(urlsplit(public_url).query).get('__biz', [''])[0]
+                if session_snapshot is None:
+                    read_mode = '公开读取（当前没有有效阅读信息）'
+                elif not target_biz:
+                    read_mode = '公开读取（短链接无法核对所属公众号）'
+                elif target_biz != session_snapshot.biz:
+                    read_mode = '公开读取（阅读信息与目标公众号不匹配）'
+                else:
+                    read_mode = '当前公众号阅读信息'
+                _log(on_log, f'[{n}/{len(urls)}] 读取方式：{read_mode}')
+                # 日志回调与进度回调一样，不能在取消或身份变化后继续发请求。
+                _check(is_cancelled)
+                check_session()
+                article = (fetch_article(public_url, session_snapshot=session_snapshot)
+                           if session_snapshot is not None else fetch_article(public_url))
                 _check(is_cancelled)
                 check_session()
                 phase = '写入归档'
@@ -418,6 +453,8 @@ def _export_urls(urls, formats, out_dir, on_progress=None, on_log=None, is_cance
             except Exception as exc:
                 failed += 1
                 current_error = f'{phase}失败：{safe_error(exc)}'
+                if phase == '读取正文' and read_mode:
+                    current_error += f'；读取方式：{read_mode}'
                 first_error = first_error or current_error
                 if store.get_article(key) is None:
                     store.upsert_article({'url': url, 'title': '待重试文章'})
