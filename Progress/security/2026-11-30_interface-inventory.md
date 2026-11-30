@@ -1,6 +1,23 @@
 # SEC-04 接口安全存量盘点与局部隔离验收
 
-日期：2026-11-30（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
+初始盘点：2026-11-30；最新完成：2026-12-01（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
+
+## 追加现行状态：腾讯文档图片池共享身份与下载边界（2026-12-01）
+
+本批唯一生产修改为 src/toolbox/tcdoc/images.py，复用既有 job/HTTP 身份 scope。下方历史节中的“images 内部未继承 scope/尚未保护”由本节限定结论取代；保留历史观察，SEC-17 整项仍未完成。未修改或提交其它 writer 的 http_api.py / tables.py 在途改动。
+
+| 接口/实际调用链 | 风险与实际执行边界 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| download_doc / _download → job_identity_scope → run_with_job_identity → _login_cookies | 建立或复用固定身份，线程池显式继承；返回独立 jar，显式 cookies 须精确匹配快照，不失败降级匿名。私有 _download_doc 在建库/网络/文件副作用前拒绝无 ambient scope、scope 重绑及伪造/异 scope budget。安全停止穿透重试、单图 catch、future 和回调，永久共享失败、取消未开始 future 并等待运行线程收尾。 | 主当前/旧冻结 API 各45/45；独立边界46/47；终审8/8含 context reset、私有入口绕过拒绝及真实当前 RenderBudget 有限接线，各组不相加。 | 身份观察点之间 ABA、check 到请求/replace/commit 窗口仍在；已发请求、已发布文件和已提交数据不可撤回，不是原子身份事务。 |
+| _download → httpx.Client.stream → iter_raw | 严格 HTTPS/443、docs.qq.com 或合法 ASCII 子域；拒绝 userinfo/fragment（含空#）/控制符/反斜杠/伪域，仅精确 docs.qq.com 发送账户 Cookie。TLS 验证、禁环境代理/跳转，每次尝试独立 Client、不采纳 Set-Cookie。仅200，401/403身份停止；MIME白名单、identity编码、声明/实际长度和空体检查，逐原始块复验；只有 TransportError 和408/425/429/500/502/503/504最多重试一次，普通错误固定化。 | URL/凭据/状态/MIME/编码/长度、小块时限及重试矩阵；主每组45 Client/41 stream关闭。边界67 Client/67 Transport/63 Stream全部关闭、存活线程0。 | MockTransport不是实际DNS/TLS/CDN或慢网兼容；严格规则可能拒绝旧来源/编码。MIME不是恶意图片解码或Pillow安全证明。 |
+| _ImageBudget / download_doc → 缓存/回调/回执 | 单图128MiB/120秒；单次文档累计512MiB/900秒/10000图片。锁内累计及永久失败，缓存、回调、成功回执前后复验。 | 字节/数量/时限、缓存单图边界及真实线程池共享失效。原版43方法52失败断言，候选2新增私有入口45方法4失败断言，最终同45方法通过，均0errors；早期夹具初始化错误不计产品缺陷。 | 仅一次 download_doc 预算，不是整个job或全磁盘配额；同步OS/I/O不可任意抢占。 |
+| init_db / register_doc / download_doc → SQLite；_download → staging/replace | closing关闭实际DB连接；下载链登记与commit前后复验，默认纯本地登记零身份读取。images根内拒绝静态symlink/reparse/多硬链接、越根/保留名，净化image_key；mkstemp随机独占暂存，发布前复验身份/路径/暂存文件身份，fstat/fdopen失败关闭裸fd。 | 主每组240/240实际生产调用链SQLite在兜底前关闭；终审commit前换号回滚、发布后换号永久停止。真实NTFS junction于初次检查后、mkstemp前替换被拒，外部sentinel不变。 | 边界严格同目标并发用例失败，整组46/47；Windows os.replace偶发PermissionError(13/WinError5)，三个探针失败/通过/失败。每次2个不同独占temp、最终完整PNG，无碰撞/损坏/泄漏，原断言未放宽。跨进程互斥/账号分区/DB单writer与恶意替换TOCTOU未闭合；fstat彻底失败保留身份未确认的随机0字节part。 |
+
+- 冻结SHA-256：images=514147d2260bb359456d43695aae922695960feb07a957b25e66c07480931df6。证据根 _smoking/security11_20261130_tcdoc_images_identity/；主 tests_by_agent/green_final45_currentapi_report.json 与 green_final45_baselineapi_report.json；边界 boundaries_by_agent/final_report.json / HANDOFF.md；终审 review_by_agent/514147d2260b_complement_results.json / final_review.md；root frozen_verification.json。源码/副本hash、AST/内存compile及定向diff空白检查通过。
+- 组合范围：主45方法分别使用当前b3a69368与旧672f2467 API，同一集不算90个独立覆盖；当前渲染接口最小fake适配，不验其预算功能。边界支持API固定76afd3bc，与当前WIP不同；终审当前tables/http_api源码AST有限集成8项，不是完整应用导入，也无独立审计hook。主/边界审计无越界/真实网络/业务子进程事件，终审不作审计零违规声明。
+- 隔离：仅选定源码副本、虚构session/config/票据/记录与独立config/download/logs/AppData/temp；无真实Cookie、快照或旧副本读取/复制/修改，无腾讯线上请求/写回或用户实例启停。
+- 清理：14个已释放目标预检321文件/806目录/6514061逻辑字节，0 reparse/跟踪/活动自有Python；首次原生删除在CreateProcess前被自动审批 blocked by policy 拒绝，实际启动/删除0，14目标只读确认保留、不重试/换工具。后释放3个并发probe目录未尝试删除；reparse和故障现场、harness及全部红绿报告保留，前批拒删目录不动。
+- 仍未完成：browser collector持续请求及preview/body_images/archive；不经job的桌面/Web revision/member collect→save身份贯穿；上述竞态/并发限制、job/磁盘总预算、Cookie-only/localStorage/CDN真实兼容、恶意图片/Pillow可达性、完整GUI/实际构建与发行隐私扫描。其它SEC按最新task限定状态推进，不抹去已有Qt/历史令牌/代理进展。
 
 ## 追加现行状态：腾讯文档 job 跨 collector 与并发身份（2026-11-30）
 
@@ -104,7 +121,7 @@
 | I-20 四网盘普通下载/本地落盘 | HTTPS/DNS/IP/TLS/逐跳凭据、代理拒绝、响应/重试/总量/时限；网络129、本地链接/元数据/替换保旧9通过 | 未知CDN、HTTP、代理、需CDN账户Cookie的115路径拒绝；无真实平台兼容，其它列表/账户/上传API未覆盖 |
 | SEC-15 打包隐私扫描 | f482b386：大小写/profile/高置信内容/一层ZIP有界扫描；75项中73通过/2权限跳过，376源码兼容及补充24通过 | 非完整构建；不识别任意秘密或PE/PYZ/模型内层 |
 | SEC-14/16 依赖及组件消费者 | 既有trust38、组件消费者29、代理安装器70通过/3权限跳过、离线pip/构建17、依赖进程9、代理执行链28及设置离屏5状态；第五批新增57个固定wheel完整复验与真实隔离离线安装、pip check、30模块导入和7项最小功能通过；26直接依赖/53有效依赖边核对及9705个安装文件内容比对通过，详见供应链审计现行节 | 全应用及其它平台/原生推理/工具链/许可未完成；冷缓存网络预取超时，不能声称自动全量下载时限通过；安装内容核对不覆盖66条排除记录、pip生成/额外文件或宿主；CLIP/browser自动下载与FULL拒绝；proxy API/网络/进程整体仍非本次闭环范围 |
-| I-10 腾讯文档快照及HTTP身份 | 已切断旧快照授权/预载/自动补登记/业务回写；本批单个共享HTTP client固定当前身份、逐请求/块/返回复验并永久停止，六接口与传输/解析边界主74、独立69通过，见最上方现行节 | job跨collector/并发、图片池、已开browser持续请求、ABA与Cookie-only站内兼容未验；渲染输出字节预算未闭环。真实Cookie/快照/旧副本保持原样，不修改、删除、迁移或复制测试 |
+| I-10 腾讯文档快照、job/HTTP及图片池身份 | 旧快照授权/预载/补登记/业务回写已切断；HTTP主74/独立69、job跨collector主23/独立29；本批图片池继承scope及网络/落盘/文档预算，主当前/旧API各45/45、独立46/47、终审8/8，详见上方现行节 | Windows同目标并发replace偶发拒绝；browser持续请求、独立GUI/Web collect→save、ABA/TOCTOU/原子提交/跨进程及job总预算、真实平台/图片解码未闭环；真实Cookie/快照/旧副本保持原样，禁止修改/删除/迁移/复制测试；各组不相加 |
 
 I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为已验收。579份Python源码AST通过只代表语法检查。测试使用_smoking下选定源码副本、虚构数据、独立目录及自有回环端口/进程；通过数不能相加当全软件覆盖率。详细命令、结果与Git记录见唯一当日总结。
 

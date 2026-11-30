@@ -17,9 +17,12 @@ import json
 import os
 import re
 import sqlite3
+import stat
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -36,6 +39,11 @@ IMAGE_TYPE = 5
 WORKERS = 6
 TIMEOUT = 60
 MAX_BYTES = 128 * 1024 * 1024
+MAX_DOWNLOAD_SECONDS = 120
+MAX_TOTAL_BYTES = 512 * 1024 * 1024
+MAX_DOC_SECONDS = 900
+MAX_IMAGES_PER_DOC = 10_000
+MAX_URL_LENGTH = 128 * 1024
 
 HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -43,6 +51,7 @@ HEADERS = {
                    "Chrome/124.0.0.0 Safari/537.36"),
     "Referer": "https://docs.qq.com/",
     "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    "Accept-Encoding": "identity",
 }
 
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".avif", ".heic", ".heif"}
@@ -86,7 +95,7 @@ CREATE INDEX IF NOT EXISTS idx_images_doc ON images (doc_key, tab_id, row_no);
 def init_db(path=None) -> Path:
     path = Path(path or cfg_mod.tables_db_path())
     path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
         conn.executescript(_SCHEMA)
     return path
 
@@ -99,7 +108,10 @@ def _emit(on_status, text: str) -> None:
     if on_status:
         try:
             on_status(text)
-        except Exception:  # noqa: BLE001 - 状态回调不许影响采集
+        except Exception as exc:  # 普通状态回调错误忽略，安全停止必须穿透。
+            from . import http_api
+            if isinstance(exc, http_api.SessionStopped):
+                raise
             pass
 
 
@@ -123,8 +135,20 @@ def _image_key(url: str) -> str:
 
 
 def _allowed(url: str) -> bool:
+    if (type(url) is not str or not url or len(url) > MAX_URL_LENGTH
+            or any(ord(c) <= 32 or ord(c) == 127 for c in url)
+            or "\\" in url or "#" in url):
+        return False
     try:
-        host = (urlsplit(url).hostname or "").lower()
+        parsed = urlsplit(url)
+        host = (parsed.hostname or "").lower()
+        if (parsed.scheme != "https" or parsed.port not in (None, 443)
+                or parsed.username is not None or parsed.password is not None
+                or parsed.fragment or parsed.netloc.lower() not in (host, host + ":443")
+                or len(host) > 253 or not all(re.fullmatch(
+                    r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                    for label in host.split("."))):
+            return False
     except ValueError:
         return False
     return host == "docs.qq.com" or host.endswith(".docs.qq.com")
@@ -162,7 +186,7 @@ def _target_path(doc_name: str, rec: dict) -> Path:
     rid = _folder_name(rec.get("record_id"), 16)
     idx = int(rec.get("idx") or 0) + 1
     suffix = _ext(rec.get("url") or "") or ".jpg"
-    key = str(rec.get("image_key") or "")[:8]
+    key = _folder_name(rec.get("image_key"), 8)
     return field_dir / f"{summary}_{rid}_{key}_{idx:02d}{suffix}"
 
 
@@ -260,16 +284,20 @@ def register_sheet(doc_key: str, sheet: dict, path=None, prune: bool = False) ->
     return n
 
 
-def register_doc(doc_key: str, path=None) -> int:
+def register_doc(doc_key: str, path=None, *, _check=None) -> int:
     """从本地已同步的表格数据补登记图片（供「采集图片」按钮补采旧数据）。"""
+    if _check:
+        _check()
     db = init_db(path)
     total = 0
     now = _now()
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         metas = conn.execute(
             "SELECT tab_id, tab_name, cols_json FROM sheets WHERE doc_key=? AND skipped=0",
             (str(doc_key),)).fetchall()
         for tab_id, tab_name, cols_json in metas:
+            if _check:
+                _check()
             try:
                 columns = json.loads(cols_json or "[]")
             except json.JSONDecodeError:
@@ -280,6 +308,8 @@ def register_doc(doc_key: str, path=None) -> int:
             for record_id, row_no, payload in conn.execute(
                     "SELECT record_id, row_no, data_json FROM rows "
                     "WHERE doc_key=? AND tab_id=?", (str(doc_key), tab_id)):
+                if _check:
+                    _check()
                 try:
                     values = json.loads(payload or "{}")
                 except json.JSONDecodeError:
@@ -288,56 +318,229 @@ def register_doc(doc_key: str, path=None) -> int:
             total += _register_rows(conn, str(doc_key), {
                 "tab_id": tab_id, "tab_name": tab_name,
                 "columns": columns, "rows": rows}, now, prune=bool(columns))
+            if _check:
+                _check()
+        if _check:
+            _check()
         conn.commit()
+        if _check:
+            _check()
     return total
 
 
 # ==================== 下载 ====================
 
-def _login_cookies() -> dict:
-    """私有文档的图床可能需要登录 Cookie；公开文档不带也能下。"""
-    try:
-        from . import session
-        return session.parse_cookie_string(session.cookie_string())
-    except Exception:  # noqa: BLE001 - 拿不到 Cookie 按公开图床处理
-        return {}
-
-
-def _download(url: str, target: Path, cookies: dict | None = None) -> tuple[Path, int]:
-    if not _allowed(url):
-        raise RuntimeError("不是腾讯文档图床，已跳过")
-    if target.is_file() and target.stat().st_size > 0:
-        return target, target.stat().st_size
-    target.parent.mkdir(parents=True, exist_ok=True)
-    part = target.with_name(f"{target.name}.{os.getpid()}.{threading.get_ident()}.part")
-    last = ""
-    for attempt in range(2):
+def _login_cookies(scope=None) -> dict:
+    """从本轮固定身份派生防御副本，不在失败后降级或重新绑定身份。"""
+    from . import http_api, session
+    with http_api.job_identity_scope(scope) as active:
         try:
-            with httpx.stream("GET", url, headers=HEADERS, cookies=cookies or None,
-                              timeout=TIMEOUT, follow_redirects=True) as resp:
-                resp.raise_for_status()
-                ext = _ext_from_ct(resp.headers.get("content-type", ""))
-                final = target.with_suffix(ext) if ext and target.suffix.lower() != ext else target
-                done = 0
-                with open(part, "wb") as fh:
-                    for chunk in resp.iter_bytes(chunk_size=262144):
-                        done += len(chunk)
-                        if done > MAX_BYTES:
-                            raise RuntimeError("图片超过 128MB")
-                        fh.write(chunk)
-                if done <= 0:
-                    raise RuntimeError("图床返回空文件")
-                os.replace(part, final)
-                return final, done
-        except Exception as exc:  # noqa: BLE001 - 重试一次，仍失败交给调用方记录
-            last = str(exc)
+            # 与同包 _SessionClient 使用同一个不可变原票，不另存长期登录态。
+            jar = dict(session.parse_cookie_string(active._identity))
+        except Exception:
+            active.stop(http_api.IdentityChanged)
+        active.check()
+        return jar
+
+
+class _ImageBudget:
+    """所有图片线程共享累计传输量和本轮截止，不因重试恢复配额。"""
+
+    def __init__(self, scope):
+        self.scope = scope
+        self.started = time.monotonic()
+        self._bytes = 0
+        self._failed = False
+        self._lock = threading.Lock()
+
+    def check(self) -> None:
+        self.scope.check()
+        with self._lock:
+            failed = self._failed
+        if failed or time.monotonic() - self.started >= MAX_DOC_SECONDS:
+            self.scope.stop()
+
+    def consume(self, size: int) -> None:
+        self.check()
+        with self._lock:
+            self._bytes += size
+            exceeded = self._bytes > MAX_TOTAL_BYTES
+            self._failed = self._failed or exceeded
+        if exceeded:
+            self.scope.stop()
+        self.check()
+
+
+def _safe_image_path(path: Path, scope=None) -> Path:
+    """只允许图片根内普通路径；拒绝静态链接、重解析点和多硬链接。"""
+    try:
+        path = Path(path)
+        root = Path(os.path.abspath(cfg_mod.images_dir()))
+        if any(part == ".." for part in path.parts):
+            raise ValueError
+        path = Path(os.path.abspath(path))
+        if path == root or not path.is_relative_to(root):
+            raise ValueError
+        for part in path.parts[1:]:
+            stem = part.split(".", 1)[0].upper()
+            if (":" in part or part.endswith((" ", "."))
+                    or stem in {"CON", "PRN", "AUX", "NUL"}
+                    or re.fullmatch(r"(?:COM|LPT)[1-9]", stem)):
+                raise ValueError
+        current = Path(path.anchor)
+        for part in path.parts[1:]:
+            current /= part
             try:
-                part.unlink(missing_ok=True)
-            except OSError:
-                pass
-            if attempt == 0:
-                time.sleep(0.8)
-    raise RuntimeError(last or "下载失败")
+                info = current.lstat()
+            except FileNotFoundError:
+                continue
+            if (stat.S_ISLNK(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & 0x400):
+                raise ValueError
+            if current == path:
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise ValueError
+            elif not stat.S_ISDIR(info.st_mode):
+                raise ValueError
+        return path
+    except (OSError, ValueError, TypeError):
+        if scope is not None:
+            scope.stop()
+        raise RuntimeError("图片路径不可用") from None
+
+
+def _remove_part(part: Path | None, owned) -> None:
+    # 安全停止仍可清理本次独占暂存；不删除被替换成别的文件/链接的路径。
+    if part is None or owned is None:
+        return
+    try:
+        _safe_image_path(part)
+        info = part.lstat()
+        if (info.st_dev, info.st_ino) == owned:
+            part.unlink()
+    except (OSError, RuntimeError):
+        pass
+
+
+def _download(url: str, target: Path, cookies: dict | None = None,
+              *, _budget=None) -> tuple[Path, int]:
+    from . import http_api
+    with http_api.job_identity_scope() as scope:
+        budget = _budget if _budget is not None else _ImageBudget(scope)
+        if not isinstance(budget, _ImageBudget) or budget.scope is not scope:
+            scope.stop()
+        started = time.monotonic()
+
+        def check():
+            budget.check()
+            if time.monotonic() - started >= MAX_DOWNLOAD_SECONDS:
+                scope.stop()
+
+        check()
+        jar = _login_cookies(scope)
+        if cookies is not None and (type(cookies) is not dict or cookies != jar):
+            scope.stop(http_api.IdentityChanged)
+        if not _allowed(url):
+            scope.stop()
+        target = _safe_image_path(target, scope)
+        if target.is_file() and target.stat().st_size > 0:
+            size = target.stat().st_size
+            if size > MAX_BYTES:
+                scope.stop()
+            check()
+            return target, size
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _safe_image_path(target, scope)
+        headers = dict(HEADERS)
+        # 子域图床仅公开请求，账户 Cookie 绝不发往 CDN；响应 Cookie 不复用。
+        if urlsplit(url).hostname == "docs.qq.com" and jar:
+            headers["Cookie"] = "; ".join(f"{key}={value}" for key, value in jar.items())
+        for attempt in range(2):
+            part = owned = None
+            fd = None
+            try:
+                check()
+                remaining = min(TIMEOUT, MAX_DOWNLOAD_SECONDS - (time.monotonic() - started),
+                                MAX_DOC_SECONDS - (time.monotonic() - budget.started))
+                if remaining <= 0:
+                    scope.stop()
+                with httpx.Client(headers=HEADERS, timeout=remaining, verify=True,
+                                  trust_env=False, follow_redirects=False) as client:
+                    client.cookies.clear()
+                    check()
+                    with client.stream("GET", url, headers=headers) as resp:
+                        check()
+                        if 300 <= resp.status_code < 400:
+                            scope.stop()
+                        if resp.status_code in (401, 403):
+                            scope.stop(http_api.IdentityChanged)
+                        resp.raise_for_status()
+                        if resp.status_code != 200:
+                            scope.stop()
+                        ext = _ext_from_ct(resp.headers.get("content-type", ""))
+                        if (not ext or resp.headers.get("content-encoding", "identity").lower()
+                                not in ("", "identity")):
+                            scope.stop()
+                        length = resp.headers.get("content-length")
+                        if length is not None and (not length.isascii() or not length.isdecimal()
+                                or len(length) > 12 or not 0 < int(length) <= MAX_BYTES):
+                            scope.stop()
+                        final = _safe_image_path(target.with_suffix(ext), scope)
+                        if final != target and final.exists():
+                            scope.stop()  # 不因服务器修改后缀覆盖另一份已有文件。
+                        check()
+                        fd, name = tempfile.mkstemp(prefix=".tcdoc-image-", suffix=".part",
+                                                    dir=target.parent)
+                        part = Path(name)
+                        info = os.fstat(fd)
+                        owned = (info.st_dev, info.st_ino)
+                        done = 0
+                        fh = os.fdopen(fd, "wb")
+                        fd = None  # 之后由文件对象独占负责关闭。
+                        with fh:
+                            _safe_image_path(part, scope)
+                            for chunk in resp.iter_raw():
+                                check()
+                                done += len(chunk)
+                                if done > MAX_BYTES:
+                                    scope.stop()
+                                budget.consume(len(chunk))
+                                fh.write(chunk)
+                                check()
+                        check()
+                        if done <= 0 or (length is not None and done != int(length)):
+                            scope.stop()
+                        _safe_image_path(part, scope)
+                        current = part.lstat()
+                        if (current.st_dev, current.st_ino) != owned:
+                            scope.stop()
+                        _safe_image_path(final, scope)
+                        check()
+                        os.replace(part, final)
+                        part = None
+                        check()
+                        return final, done
+            except http_api.SessionStopped as exc:
+                scope.stop(type(exc))
+            except (httpx.TransportError, httpx.HTTPStatusError) as exc:
+                check()
+                transient = (isinstance(exc, httpx.TransportError)
+                             or exc.response.status_code in (408, 425, 429, 500, 502, 503, 504))
+                if attempt == 0 and transient:
+                    time.sleep(0.8)
+                    check()
+                    continue
+                raise RuntimeError("图片下载失败，请稍后重试") from None
+            except Exception:
+                check()
+                raise RuntimeError("图片保存失败，请稍后重试") from None
+            finally:
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        scope.stop()
+                _remove_part(part, owned)
 
 
 def _update(conn, rec: dict, **fields) -> None:
@@ -355,33 +558,77 @@ def download_doc(doc_key: str, doc_name: str, on_status=None, path=None,
 
     tab_ids：只处理这些子表的图片（自动维护按勾选范围同步）；None = 全部。
     """
+    from . import http_api
+    with http_api.job_identity_scope() as scope:
+        budget = _ImageBudget(scope)
+        try:
+            return _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids,
+                                 scope, budget)
+        except http_api.SessionStopped:
+            raise
+        except Exception:
+            budget.check()
+            raise RuntimeError("图片采集失败，请稍后重试") from None
+
+
+def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, budget):
+    from . import http_api
+    http_api.check_job_identity()
+    with http_api.job_identity_scope(scope):
+        if not isinstance(budget, _ImageBudget) or budget.scope is not scope:
+            scope.stop()
+    check = budget.check
+
+    def emit(text):
+        check()
+        _emit(on_status, text)
+        check()
+
+    check()
     doc_key = str(doc_key)
     db = init_db(path)
-    register_doc(doc_key, db)
-    with sqlite3.connect(db) as conn:
+    check()
+    register_doc(doc_key, db, _check=check)
+    check()
+    with closing(sqlite3.connect(db)) as conn, conn:
         conn.row_factory = sqlite3.Row
         rows = [dict(row) for row in conn.execute(
             "SELECT * FROM images WHERE doc_key=? "
-            "ORDER BY tab_id, row_no, field, idx", (doc_key,))]
+            "ORDER BY tab_id, row_no, field, idx LIMIT ?",
+            (doc_key, MAX_IMAGES_PER_DOC + 1))]
+    check()
+    if len(rows) > MAX_IMAGES_PER_DOC:
+        scope.stop()
     if tab_ids is not None:
         rows = [r for r in rows if r.get("tab_id") in tab_ids]
     total = len(rows)
     existing = 0
     pending: list[dict] = []
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
         for rec in rows:
-            local = _absolute(rec["local_path"]) if rec.get("local_path") else None
+            check()
+            if not _allowed(rec.get("url")):
+                scope.stop()
+            local = (_safe_image_path(_absolute(rec["local_path"]), scope)
+                     if rec.get("local_path") else None)
             if local is not None and local.is_file() and local.stat().st_size > 0:
+                size = local.stat().st_size
+                if size > MAX_BYTES:
+                    scope.stop()
+                check()
                 existing += 1
                 if rec.get("status") != "done":
-                    _update(conn, rec, status="done", file_size=local.stat().st_size, error="")
-                rec["_local"] = local
+                    _update(conn, rec, status="done", file_size=size, error="")
+                    check()
                 continue
             if rec.get("local_path"):
                 _update(conn, rec, status="pending", local_path="", file_size=0)
+                check()
                 rec["local_path"] = ""
             pending.append(rec)
+        check()
         conn.commit()
+        check()
 
     if limit and limit > 0:
         pending = pending[:limit]
@@ -389,36 +636,62 @@ def download_doc(doc_key: str, doc_name: str, on_status=None, path=None,
              "downloaded": 0, "failed": 0, "pending": len(pending),
              "errors": []}
     if not pending:
-        _emit(on_status, f"图片已是最新（共 {total} 张）" if total else "该文档没有图片")
+        emit(f"图片已是最新（共 {total} 张）" if total else "该文档没有图片")
         return stats
 
-    _emit(on_status, f"开始下载图片：待处理 {len(pending)} 张（共 {total} 张）")
+    emit(f"开始下载图片：待处理 {len(pending)} 张（共 {total} 张）")
     done = failed = 0
     errors: list[str] = []
-    cookies = _login_cookies()
-    with sqlite3.connect(db) as conn:
+    cookies = _login_cookies(scope)
+    with closing(sqlite3.connect(db)) as conn, conn:
         with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-            futures = {pool.submit(_download, rec["url"], _target_path(doc_name, rec),
-                                   cookies): rec for rec in pending}
-            for i, future in enumerate(as_completed(futures), start=1):
-                rec = futures[future]
-                try:
-                    final, size = future.result()
-                    done += 1
-                    _update(conn, rec, local_path=_relative(final), file_size=size,
-                            status="done", error="")
-                except Exception as exc:  # noqa: BLE001 - 单张失败继续其余图片
-                    failed += 1
-                    message = str(exc)[:200]
-                    _update(conn, rec, status="failed", error=message)
-                    if len(errors) < 20:
-                        errors.append(f"{rec.get('summary') or rec['record_id']}：{message}")
-                if i % 10 == 0 or i == len(pending):
-                    conn.commit()
-                    _emit(on_status, f"下载表格图片 {i}/{len(pending)}（失败 {failed}）")
+            futures = {}
+            try:
+                for rec in pending:
+                    check()
+                    target = _safe_image_path(_target_path(doc_name, rec), scope)
+                    futures[pool.submit(http_api.run_with_job_identity, scope, _download,
+                                        rec["url"], target, cookies, _budget=budget)] = rec
+                for i, future in enumerate(as_completed(futures), start=1):
+                    check()
+                    rec = futures[future]
+                    try:
+                        final, size = future.result()
+                        check()
+                        final = _safe_image_path(final, scope)
+                        _update(conn, rec, local_path=_relative(final), file_size=size,
+                                status="done", error="")
+                        check()
+                        done += 1
+                    except http_api.SessionStopped:
+                        raise
+                    except Exception:
+                        check()
+                        failed += 1
+                        message = "图片下载失败，请稍后重试"
+                        _update(conn, rec, status="failed", error=message)
+                        check()
+                        if len(errors) < 20:
+                            errors.append(f"图片 {i}：{message}")
+                    if i % 10 == 0 or i == len(pending):
+                        check()
+                        conn.commit()
+                        check()
+                        emit(f"下载表格图片 {i}/{len(pending)}（失败 {failed}）")
+            except http_api.SessionStopped as exc:
+                for future in futures:
+                    future.cancel()
+                scope.stop(type(exc))
+            except Exception:
+                for future in futures:
+                    future.cancel()
+                scope.stop()
+        check()
         conn.commit()
+        check()
 
     stats.update(downloaded=done, failed=failed, pending=0, errors=errors)
+    check()
     return stats
 
 
