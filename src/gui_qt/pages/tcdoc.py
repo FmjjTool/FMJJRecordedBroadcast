@@ -682,7 +682,6 @@ class TcDocPage(BasePage):
         doc_row.addWidget(self.doc_combo)
         row.addWidget(doc_picker)
         self.link_btn = QPushButton("打开链接")
-        self.link_btn.setProperty("variant", "ghost")
         self.link_btn.setToolTip("在浏览器打开当前文档")
         self.link_btn.setVisible(False)
         self.link_btn.clicked.connect(self._open_doc_url)
@@ -697,7 +696,6 @@ class TcDocPage(BasePage):
         row.addWidget(self.proofread_btn)
         self.maintenance_btn = QPushButton("文档维护")
         self.maintenance_btn.setCheckable(True)
-        self.maintenance_btn.setProperty("variant", "ghost")
         self.maintenance_btn.setToolTip(
             "展开采集版本、本地表格快照、图片补采、采集指标与自动维护设置")
         row.addWidget(self.maintenance_btn)
