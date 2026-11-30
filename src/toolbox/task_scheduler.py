@@ -15,6 +15,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from .subprocess_guard import ProcessError, run as run_guarded
+
 TASK_NAMES = {
     "tcdoc": "FengMingTCDocMonitor",
     "tracker": "FengMingTrackerMonitor",
@@ -153,87 +155,24 @@ def _missing_task_error(output: bytes) -> bool:
 
 
 def _run(args: list[str]) -> subprocess.CompletedProcess:
-    """Run an owned system command with bounded pipes, time and fixed errors."""
+    """Run an owned system command with bounded pipes and required tree cleanup."""
     failure = lambda: subprocess.CompletedProcess(args, 1, "", _COMMAND_ERROR)
     try:
         command = _checked_command(args)
-    except (OSError, ValueError, TypeError, IndexError):
-        return failure()
-    buffers = [bytearray(), bytearray()]
-    failed = threading.Event()
-    lock = threading.Lock()
-    total = 0
-    def read(stream, buffer):
-        nonlocal total
-        try:
-            while True:
-                chunk = stream.read(65536)
-                if not chunk:
-                    return
-                with lock:
-                    if total + len(chunk) > _MAX_COMMAND_OUTPUT:
-                        failed.set()
-                        return
-                    total += len(chunk)
-                    buffer.extend(chunk)
-        except (OSError, ValueError):
-            failed.set()
-    process = None
-    readers = []
-    outcome = failure()
-    try:
         folder = Path(command[0]).parent
         environment = {"SystemRoot": str(folder.parent), "WINDIR": str(folder.parent),
                        "PATH": str(folder)}
-        deadline = time.monotonic() + _COMMAND_TIMEOUT
-        process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   shell=False, cwd=str(folder), env=environment,
-                                   creationflags=subprocess.CREATE_NO_WINDOW)
-        for stream, buffer in zip((process.stdout, process.stderr), buffers):
-            reader = threading.Thread(target=read, args=(stream, buffer), daemon=True)
-            readers.append(reader)
-            reader.start()
-        while True:
-            remaining = deadline - time.monotonic()
-            if failed.is_set() or remaining <= 0:
-                raise subprocess.TimeoutExpired(command, _COMMAND_TIMEOUT)
-            try:
-                process.wait(timeout=min(0.1, remaining))
-                break
-            except subprocess.TimeoutExpired:
-                continue
-        for reader in readers:
-            reader.join(timeout=max(0, deadline - time.monotonic()))
-        if failed.is_set() or any(reader.is_alive() for reader in readers):
-            outcome = failure()
-        elif process.returncode != 0:
+        result = run_guarded(command, cwd=folder, env=environment,
+                             timeout=_COMMAND_TIMEOUT, max_output_bytes=_MAX_COMMAND_OUTPUT)
+        if result.returncode != 0:
             if (command[1] in ("/Query", "/Delete")
-                    and _missing_task_error(bytes(buffers[1] or buffers[0]))):
-                outcome = subprocess.CompletedProcess(command, _TASK_MISSING, "", "定时任务不存在")
-        else:
-            outcome = subprocess.CompletedProcess(command, 0, buffers[0].decode("gbk", "replace"),
-                                                  buffers[1].decode("gbk", "replace"))
-    except (OSError, ValueError, subprocess.SubprocessError):
-        outcome = failure()
-    finally:
-        if process is not None:
-            if process.poll() is None:
-                try:
-                    process.kill()
-                    process.wait(timeout=2)
-                except (OSError, subprocess.SubprocessError):
-                    outcome = failure()
-            for reader in readers:
-                reader.join(timeout=0.5)
-            if not any(reader.is_alive() for reader in readers):
-                for stream in (process.stdout, process.stderr):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except (OSError, ValueError):
-                            outcome = failure()
-    return outcome
+                    and _missing_task_error(result.stderr or result.stdout)):
+                return subprocess.CompletedProcess(command, _TASK_MISSING, "", "定时任务不存在")
+            return failure()
+        return subprocess.CompletedProcess(command, 0, result.stdout.decode("gbk", "replace"),
+                                           result.stderr.decode("gbk", "replace"))
+    except (OSError, ValueError, TypeError, IndexError, ProcessError):
+        return failure()
 
 
 def _runner_command(task_id: str) -> str:
