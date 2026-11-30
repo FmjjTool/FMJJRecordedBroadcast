@@ -388,12 +388,19 @@ def _export_one(article, formats, out_dir, on_log, on_progress, is_cancelled, in
     return key, pdf_job
 
 
-def _export_urls(urls, formats, out_dir, on_progress=None, on_log=None, is_cancelled=None):
+def _export_urls(urls, formats, out_dir, on_progress=None, on_log=None, is_cancelled=None,
+                 *, require_reading_session=False):
     from platforms.wechat_article import AuthRequired, canonical_article_url, fetch_article
     from wechat_session import get_session
+    if type(require_reading_session) is not bool:
+        raise WechatUserError('导出读取方式无效，请重新发起导出')
     formats = _formats(formats)
     # 无会话的任务保持公开；有会话的任务也不会在中途换用另一份身份。
     session_snapshot = get_session()
+    # 检测交付后的导出必须在实际执行时仍有有效会话，不能因排队或过期静默匿名。
+    # 先于目录、排他锁、归档状态及网络操作拒绝；直接调用服务也受此门禁保护。
+    if require_reading_session and session_snapshot is None:
+        raise AuthRequired('阅读信息尚未就绪或已失效，导出未开始', phase='article')
     def check_session():
         if session_snapshot is not None:
             current = get_session()
@@ -487,24 +494,32 @@ def _export_urls(urls, formats, out_dir, on_progress=None, on_log=None, is_cance
             'summary': summary}
 
 
-def export_links(text, formats, out_dir=None, on_progress=None, on_log=None, is_cancelled=None):
-    return _export_urls(_urls(text), formats, out_dir, on_progress, on_log, is_cancelled)
+def export_links(text, formats, out_dir=None, on_progress=None, on_log=None, is_cancelled=None,
+                 *, require_reading_session=False):
+    return _export_urls(_urls(text), formats, out_dir, on_progress, on_log, is_cancelled,
+                        require_reading_session=require_reading_session)
 
 
-def export_articles(ids, formats, out_dir=None, on_progress=None, on_log=None, is_cancelled=None):
+def export_articles(ids, formats, out_dir=None, on_progress=None, on_log=None, is_cancelled=None,
+                    *, require_reading_session=False):
     if not isinstance(ids, (list, tuple)) or not 1 <= len(ids) <= MAX_EXPORT:
         raise WechatUserError('请勾选 1–200 篇文章后导出')
     records = [store.get_article(key) for key in dict.fromkeys(str(key) for key in ids)]
     if any(r is None for r in records):
         raise WechatUserError('部分文章不存在，请刷新列表后重试')
-    return _export_urls([r['url'] for r in records], formats, out_dir, on_progress, on_log, is_cancelled)
+    return _export_urls([r['url'] for r in records], formats, out_dir, on_progress, on_log, is_cancelled,
+                        require_reading_session=require_reading_session)
 
 
-def retry_failed(biz='', formats=(), out_dir=None, on_progress=None, on_log=None, is_cancelled=None):
+def retry_failed(biz='', formats=(), out_dir=None, on_progress=None, on_log=None, is_cancelled=None,
+                 *, require_reading_session=False):
+    if type(require_reading_session) is not bool:
+        raise WechatUserError('导出读取方式无效，请重新发起导出')
     records = list_articles(biz=biz, status='failed', limit=MAX_EXPORT)['items']
     if not records:
         return {'ok': 0, 'failed': 0, 'pdf_jobs': [], 'summary': '没有需要重试的失败文章'}
-    return export_articles([r['id'] for r in records], formats, out_dir, on_progress, on_log, is_cancelled)
+    return export_articles([r['id'] for r in records], formats, out_dir, on_progress, on_log, is_cancelled,
+                           require_reading_session=require_reading_session)
 
 
 def finish_pdf(key, success, error=''):

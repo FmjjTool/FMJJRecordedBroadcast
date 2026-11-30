@@ -373,6 +373,7 @@ class WechatArchivePanel(QWidget):
         self.refresh(1)
 
     def _filter_articles(self):
+        self.owner.export_target_changed()
         self._article_offset = 0
         self.refresh(2)
 
@@ -458,6 +459,7 @@ class WechatArchivePanel(QWidget):
         else:
             self._checked.discard(article_id)
         self.selection_label.setText(f"已勾选 {len(self._checked)} 篇")
+        self.owner.export_target_changed()
 
     def _check_page(self):
         for row in range(self.articles_table.rowCount()):
@@ -468,6 +470,7 @@ class WechatArchivePanel(QWidget):
         for row in range(self.articles_table.rowCount()):
             self.articles_table.item(row, 0).setCheckState(Qt.Unchecked)
         self.selection_label.setText("已勾选 0 篇")
+        self.owner.export_target_changed()
 
     def _open_article(self, row, column):
         if 0 <= row < len(self._articles) and column != 0:
@@ -482,19 +485,38 @@ class WechatArchivePanel(QWidget):
             self.owner.app.toast("请至少勾选一种导出格式", "warning")
             return
         from toolbox import wechat_library as library
-        ids = sorted(self._checked)
+        ids, formats = tuple(sorted(self._checked)), tuple(formats)
         out_dir = self.owner._current_out_dir()
-        self.owner.run_library_job(lambda **callbacks: library.export_articles(ids, formats, out_dir, **callbacks))
+        self.owner.request_article_export(
+            lambda require_reading_session=False, **callbacks: library.export_articles(
+                ids, formats, out_dir, require_reading_session=require_reading_session, **callbacks),
+            source="selected")
 
     def _retry_failed(self):
+        if self.owner.running:
+            self.owner.app.toast("已有任务进行中，请等待或停止后重试", "warning")
+            return
         formats = self.owner.selected_formats()
         if not formats:
             self.owner.app.toast("请至少勾选一种导出格式", "warning")
             return
         from toolbox import wechat_library as library
         biz = self._filter_biz()
+        try:
+            records = library.list_articles(biz=biz, status="failed", limit=library.MAX_EXPORT)["items"]
+            ids = tuple(record["id"] for record in records)
+        except Exception as exc:
+            self.owner._set_status(library.user_error(exc))
+            return
+        if not ids:
+            self.owner._set_status("没有需要重试的失败文章")
+            return
+        formats = tuple(formats)
         out_dir = self.owner._current_out_dir()
-        self.owner.run_library_job(lambda **callbacks: library.retry_failed(biz, formats, out_dir, **callbacks))
+        self.owner.request_article_export(
+            lambda require_reading_session=False, **callbacks: library.export_articles(
+                ids, formats, out_dir, require_reading_session=require_reading_session, **callbacks),
+            source="failed")
 
     def _export_index(self):
         path, _ = QFileDialog.getSaveFileName(self.owner, "导出文章清单", "公众号文章清单.csv", "CSV 文件 (*.csv)")

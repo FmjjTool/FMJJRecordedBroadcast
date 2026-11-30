@@ -42,6 +42,7 @@ class WechatArticlePage(BasePage):
         self._cancel = False
         self._download_batch = None
         self._pending_history = None
+        self._pending_export = None
         self._history_closed = False
         self._icons: list = []
         layout = QVBoxLayout(self)
@@ -83,6 +84,8 @@ class WechatArticlePage(BasePage):
         self.capture_panel = WechatCapturePanel(app, self)
         self.capture_panel.reading_state_changed.connect(self._history_capture_changed)
         self.capture_panel.session_ready.connect(self._resume_pending_history)
+        self.capture_panel.reading_state_changed.connect(self._export_capture_changed)
+        self.capture_panel.session_ready.connect(self._resume_pending_export)
         self.capture_panel.setMinimumWidth(360)
         self.splitter = QSplitter(Qt.Horizontal, self)
         self.splitter.setHandleWidth(8)
@@ -137,6 +140,7 @@ class WechatArticlePage(BasePage):
     def shutdown(self):
         self._history_closed = True
         self._drop_pending_history()
+        self._drop_pending_export()
         try:
             self.capture_panel.shutdown()
         except Exception:
@@ -145,17 +149,20 @@ class WechatArticlePage(BasePage):
     def on_unload(self):
         self._history_closed = True
         self._drop_pending_history()
+        self._drop_pending_export()
         super().on_unload()
 
     def closeEvent(self, event):
         self._history_closed = True
         self._drop_pending_history()
+        self._drop_pending_export()
         super().closeEvent(event)
 
     def event(self, event):
         if event.type() == QEvent.DeferredDelete:
             self._history_closed = True
             self._drop_pending_history()
+            self._drop_pending_export()
         return super().event(event)
 
     def on_show(self):
@@ -188,6 +195,7 @@ class WechatArticlePage(BasePage):
             "https://mp.weixin.qq.com/s/xxxxxxxx\n"
             "https://mp.weixin.qq.com/s?__biz=xxx&mid=xxx&idx=1&sn=xxx")
         self.input_edit.setMaximumHeight(110)
+        self.input_edit.textChanged.connect(self.export_target_changed)
         v.addWidget(self.input_edit)
 
         fmt_row = QHBoxLayout()
@@ -197,6 +205,7 @@ class WechatArticlePage(BasePage):
         for key, label in FORMATS:
             cb = QCheckBox(label, card)
             cb.setChecked(True)
+            cb.toggled.connect(self.export_target_changed)
             self.format_checks[key] = cb
             fmt_row.addWidget(cb)
         fmt_row.addStretch(1)
@@ -319,6 +328,7 @@ class WechatArticlePage(BasePage):
         directory = self._current_out_dir()
         self.loc_label.setText("→ " + directory)
         self.loc_label.setToolTip(directory)
+        self.export_target_changed()
 
     def _open_export_dir(self):
         d = self._current_out_dir()
@@ -349,17 +359,133 @@ class WechatArticlePage(BasePage):
         self.log_text.clear()
         self._log(f"开始解析 {len(urls)} 篇文章，导出格式: {'/'.join(FORMATS_DICT[f] for f in formats)}")
         out_dir = self._current_out_dir()
-        self.run_library_job(
-            lambda **callbacks: wechat_library.export_links(
-                '\n'.join(urls), formats, out_dir, **callbacks),
+        text, formats = '\n'.join(urls), tuple(formats)
+        self.request_article_export(
+            lambda require_reading_session=False, **callbacks: wechat_library.export_links(
+                text, formats, out_dir, require_reading_session=require_reading_session, **callbacks),
+            source="links",
             download_title="公众号解析")
 
     def _cancel_run(self):
+        if self._pending_export is not None:
+            self._drop_pending_export("已取消等待文章导出；检测与视频下载继续")
+            return
         if self._pending_history is not None:
             self._drop_pending_history("已取消等待历史同步；检测与视频下载继续")
             return
         self._cancel = True
         self.status_label.setText("正在停止（当前请求结束后保留已完成部分）")
+
+    def _export_selection(self, source):
+        if source == "links":
+            target = self.input_edit.toPlainText()
+        else:
+            filters = tuple(sorted(self.library_panel._article_filters().items()))
+            target = ((tuple(sorted(self.library_panel._checked)), filters)
+                      if source == "selected" else filters)
+        return target, tuple(self.selected_formats()), self.loc_label.text()
+
+    def request_article_export(self, operation, *, source, download_title=""):
+        """已有统一检测进行中时只暂存本次界面意图，不提前启动匿名导出。"""
+        if self._history_closed:
+            return
+        if self.running:
+            self.app.toast("已有任务进行中，请等待或停止后重试", "warning")
+            return
+        status = self.capture_panel.reading_status()
+        if (status["shutting_down"] or status["cleanup_failed"]
+                or status["recovery_required"]
+                or (not status["busy"] and not status["cleanup_ok"])):
+            self._set_status("检测还原尚未完成，请先完成还原后重试文章导出")
+            return
+        if status["proxy_enabled"] and status["busy"]:
+            self._pending_export = {
+                "operation": operation, "source": source, "download_title": download_title,
+                "selection": self._export_selection(source),
+                "round_number": status["round_number"], "finishing": False,
+            }
+            self.running = True
+            self._cancel = False
+            self.start_btn.setEnabled(False)
+            self.cancel_btn.setEnabled(True)
+            self.library_panel.set_busy(True)
+            self.progress.setRange(0, 0)
+            self._export_capture_changed(status)
+            return
+        require_reading = (status["proxy_enabled"] and status["state"] == "succeeded"
+                           and status["session_ready"])
+        self.run_library_job(
+            lambda **callbacks: operation(require_reading_session=require_reading, **callbacks),
+            download_title=download_title)
+
+    def _drop_pending_export(self, message=None):
+        if getattr(self, "_pending_export", None) is None:
+            return
+        self._pending_export = None
+        self.running = False
+        self._cancel = False
+        self.start_btn.setEnabled(True)
+        self.cancel_btn.setEnabled(False)
+        self.library_panel.set_busy(False)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        if message:
+            self._set_status(message)
+
+    def export_target_changed(self, *_args):
+        pending = self._pending_export
+        if (pending is not None
+                and self._export_selection(pending["source"]) != pending["selection"]):
+            self._drop_pending_export("导出内容或选项已变化，已取消等待；请重新选择导出操作")
+
+    def _export_capture_changed(self, status):
+        pending = self._pending_export
+        if pending is None:
+            return
+        self.export_target_changed()
+        if self._pending_export is None:
+            return
+        if (self._history_closed or status["shutting_down"]
+                or status["round_number"] != pending["round_number"]
+                or not status["proxy_enabled"]
+                or status["cleanup_failed"] or status["recovery_required"]
+                or status["state"] in ("error", "cancelled", "expired", "idle")):
+            self._drop_pending_export("本轮检测未能完成，已取消等待文章导出；请查看检测状态后重试")
+            return
+        if not status["busy"]:
+            if not status["cleanup_ok"] or not status["session_ready"]:
+                self._drop_pending_export("本轮未取得阅读信息，已取消等待文章导出；请检查检测状态后重试")
+            return
+        if status["state"] == "restoring" or pending["finishing"]:
+            self._set_status("正在结束本轮检测并还原，完成后导出本次选择；保留视频列表和下载任务")
+            return
+        if status["identified_requests"] < 1:
+            self._set_status("等待本轮识别阅读请求后导出；请在电脑版微信重新打开目标公众号文章")
+            return
+        pending["finishing"] = True
+        self._set_status("正在结束本轮检测并还原，完成后导出本次选择；保留视频列表和下载任务")
+        if not self.capture_panel.finish_for_history(pending["round_number"]):
+            self._drop_pending_export("本轮检测未能正常结束，已取消等待文章导出；请先检查还原状态")
+
+    def _resume_pending_export(self):
+        pending = self._pending_export
+        if pending is None:
+            return
+        self.export_target_changed()
+        if self._pending_export is None:
+            return
+        status = self.capture_panel.reading_status()
+        if (self._history_closed or status["shutting_down"] or status["busy"]
+                or status["round_number"] != pending["round_number"]
+                or status["state"] != "succeeded" or not status["proxy_enabled"]
+                or not status["session_ready"] or not status["cleanup_ok"]
+                or status["cleanup_failed"] or status["recovery_required"]):
+            return
+        operation, title = pending["operation"], pending["download_title"]
+        self._drop_pending_export()
+        self.run_library_job(
+            lambda **callbacks: operation(require_reading_session=True, **callbacks),
+            download_title=title)
 
     def request_history_sync(self, biz, mode):
         """暂存用户本次选择，安全还原完成后再交给既有 L3 同步。"""
@@ -586,6 +712,7 @@ class WechatArticlePage(BasePage):
 
     def _set_status(self, text):
         self.status_label.setText(text)
+        self.status_label.setToolTip(text)
 
     def _show_job_details(self):
         dialog = QDialog(self)
