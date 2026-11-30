@@ -268,6 +268,7 @@ class TcDocProofreadPanel(QWidget):
         self.detail_tabs.setObjectName("tcdocProofreadDetails")
         self.detail_tabs.setStyleSheet(
             "QTabWidget#tcdocProofreadDetails::pane { border: 0; }"
+            "QTabWidget#tcdocProofreadDetails::tab-bar { alignment: center; }"
             "QTabWidget#tcdocProofreadDetails QTabBar::tab { border: 0;"
             " border-bottom: 2px solid transparent; border-radius: 0; }"
             "QTabWidget#tcdocProofreadDetails QTabBar::tab:selected {"
@@ -369,6 +370,7 @@ class TcDocProofreadPanel(QWidget):
         editor = QVBoxLayout(self.mapping_editor)
         editor.setContentsMargins(0, 0, 0, 0)
         editor.setSpacing(8)
+        editor.setAlignment(Qt.AlignTop)
         names = QHBoxLayout()
         self.mapping_source = QLineEdit()
         self.mapping_target = QLineEdit()
@@ -376,7 +378,10 @@ class TcDocProofreadPanel(QWidget):
                                ("B 腾讯目标列", self.mapping_target)):
             column = QVBoxLayout()
             column.setSpacing(4)
-            column.addWidget(QLabel(label))
+            heading = QLabel(label)
+            if control is self.mapping_target:
+                heading.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            column.addWidget(heading)
             control.setReadOnly(True)
             control.setPlaceholderText("从左侧选择" if control is self.mapping_source else "从右侧选择")
             column.addWidget(control)
@@ -385,6 +390,7 @@ class TcDocProofreadPanel(QWidget):
         values = QHBoxLayout()
         self.source_value_label = QLabel("来源字段样例（可能截断）")
         self.final_value_label = QLabel("校对后最终值")
+        self.final_value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.source_value = QPlainTextEdit()
         self.final_value = QPlainTextEdit()
         for label, control in ((self.source_value_label, self.source_value),
@@ -436,8 +442,8 @@ class TcDocProofreadPanel(QWidget):
         editor.addLayout(actions)
         self.pair_status = QLabel("在左侧选来源字段，在右侧选目标列，再建立对应")
         self.pair_status.setWordWrap(True)
+        self.pair_status.setAlignment(Qt.AlignCenter)
         editor.addWidget(self.pair_status)
-        editor.addStretch(1)
         editor_scroll = _ProofreadOptionsScroll()
         editor_scroll.setFrameShape(QFrame.NoFrame)
         editor_scroll.setWidgetResizable(True)
@@ -452,7 +458,9 @@ class TcDocProofreadPanel(QWidget):
         box.addLayout(self._pager(key, callback))
         splitter.addWidget(editor_scroll)
         splitter.addWidget(listing)
-        splitter.setSizes([260, 200])
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([editor_scroll.sizeHint().height(), 200])
         return splitter
 
     @staticmethod
