@@ -8,7 +8,6 @@ B站视频下载模块：playurl API 拿 DASH 流 + ffmpeg 合并，支持画质
 import os
 import re
 import time
-import subprocess
 import tempfile
 
 import httpx
@@ -234,6 +233,7 @@ def download_bilibili_video(
     tmpdir = tempfile.mkdtemp(prefix="bili_dl_")
     video_tmp = os.path.join(tmpdir, "video.m4s")
     audio_tmp = os.path.join(tmpdir, "audio.m4s")
+    merged_tmp = None
     try:
         # 下载视频流（主链接 503/超时自动回退 backupUrl 镜像）
         vurls = _stream_urls(video)
@@ -246,14 +246,35 @@ def download_bilibili_video(
                               threads=threads, seg_progress_cb=seg_progress_cb)
         # ffmpeg 合并
         from toolbox.utils import find_ffmpeg_exe
-        if audio and os.path.exists(audio_tmp):
-            cmd = [find_ffmpeg_exe(), "-y", "-i", video_tmp, "-i", audio_tmp, "-c", "copy", out_path]
-        else:
-            cmd = [find_ffmpeg_exe(), "-y", "-i", video_tmp, "-c", "copy", out_path]
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if r.returncode != 0:
-            raise RuntimeError(f"ffmpeg 合并失败: {r.stderr[-300:]}")
+        from toolbox.media_process import run_media
+        from toolbox.subprocess_guard import ProcessError
+        try:
+            # 输出暂存在同一目录；合并/收尾失败不能截断此前已完成的结果。
+            fd, merged_tmp = tempfile.mkstemp(prefix=".bili-merge-", suffix=".mp4", dir=user_dir)
+            os.close(fd)
+            # DASH 输入限定为 MP4 分片，不把伪装的播放列表交给自动探测器。
+            cmd = [find_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                   "-f", "mov", "-i", video_tmp]
+            if audio and os.path.exists(audio_tmp):
+                cmd.extend(["-f", "mov", "-i", audio_tmp])
+            cmd.extend(["-c", "copy", merged_tmp])
+            run_media(cmd, timeout=1800, max_output_bytes=1024 * 1024, check=True)
+            if not os.path.isfile(merged_tmp) or os.path.getsize(merged_tmp) == 0:
+                raise RuntimeError("视频合并未生成有效输出，请检查媒体后重试")
+            os.replace(merged_tmp, out_path)
+            merged_tmp = None
+        except ProcessError as error:
+            raise RuntimeError(f"视频合并失败：{error}") from None
+        except OSError:
+            raise RuntimeError("视频合并或保存失败，请检查依赖、文件占用与磁盘空间") from None
         return out_path
     finally:
         import shutil
         shutil.rmtree(tmpdir, ignore_errors=True)
+        if merged_tmp is not None:
+            try:
+                os.unlink(merged_tmp)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                raise RuntimeError("未能清理本次视频合并临时文件，请检查文件占用") from None
