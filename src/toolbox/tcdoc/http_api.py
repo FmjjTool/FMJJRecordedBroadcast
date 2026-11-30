@@ -20,7 +20,10 @@ import json
 import math
 import time
 import zlib
+from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import wraps
+from threading import Lock
 from typing import Callable
 from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
@@ -71,6 +74,9 @@ class IdentityChanged(SessionStopped):
 
 
 _IDENTITY_UNAVAILABLE = "登录状态已变化，采集已停止"
+_JOB_STOPPED = "采集任务安全校验失败，已停止"
+_JOB_IDENTITY: ContextVar[JobIdentityScope | None] = ContextVar(
+    "tcdoc_job_identity", default=None)
 _READ_ENDPOINTS = frozenset({
     ("GET", "/dop-api/opendoc"),
     ("POST", "/api/permission/collaboration/get_count"),
@@ -83,6 +89,89 @@ _JSON_TYPES = frozenset({
     "application/json", "text/json", "text/plain",
     "application/javascript", "text/javascript",
 })
+
+
+class JobIdentityScope:
+    """一轮采集共享的内存身份；观察到失效后，即使票据恢复也永久拒绝。"""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._failure = None
+        try:
+            identity = session.cookie_string()
+            if type(identity) is not str:
+                raise ValueError
+            session.parse_cookie_string(identity)
+        except Exception:
+            raise IdentityChanged(_IDENTITY_UNAVAILABLE) from None
+        self._identity = identity  # 空串也是固定的匿名身份，不能中途升级。
+        self.check()
+
+    def stop(self, error=SessionStopped) -> None:
+        with self._lock:
+            if self._failure is None:
+                self._failure = (IdentityChanged, _IDENTITY_UNAVAILABLE) if (
+                    isinstance(error, type) and issubclass(error, IdentityChanged)
+                ) else (SessionStopped, _JOB_STOPPED)
+            failure, message = self._failure
+        raise failure(message) from None
+
+    def check(self) -> None:
+        # 在锁内观察并固定首次失败，不调用stop以避免非重入锁互锁。
+        with self._lock:
+            if self._failure is None:
+                try:
+                    current = session.cookie_string()
+                except Exception:
+                    current = None
+                if type(current) is not str or current != self._identity:
+                    self._failure = (IdentityChanged, _IDENTITY_UNAVAILABLE)
+            failure = self._failure
+        if failure is not None:
+            error, message = failure
+            raise error(message) from None
+
+
+@contextmanager
+def job_identity_scope(scope=None):
+    """同步嵌套复用身份；线程池必须显式传递同一个scope。"""
+    active = _JOB_IDENTITY.get()
+    if scope is None:
+        scope = active if active is not None else JobIdentityScope()
+    if not isinstance(scope, JobIdentityScope):
+        raise SessionStopped(_JOB_STOPPED) from None
+    if active is not None and active is not scope:
+        active.stop()
+    token = _JOB_IDENTITY.set(scope)
+    try:
+        scope.check()
+        yield scope
+        scope.check()
+    except SessionStopped as exc:
+        scope.stop(type(exc))
+    finally:
+        _JOB_IDENTITY.reset(token)
+
+
+def check_job_identity() -> None:
+    """采集流水线内部不可脱离任务身份边界单独保存。"""
+    scope = _JOB_IDENTITY.get()
+    if scope is None:
+        raise SessionStopped(_JOB_STOPPED) from None
+    scope.check()
+
+
+def run_with_job_identity(scope, func, *args, **kwargs):
+    with job_identity_scope(scope):
+        return func(*args, **kwargs)
+
+
+def job_identity(func):
+    @wraps(func)
+    def guarded(*args, **kwargs):
+        with job_identity_scope():
+            return func(*args, **kwargs)
+    return guarded
 
 
 def _json_object(pairs):
@@ -218,6 +307,9 @@ class _SessionClient:
     """
 
     def __init__(self, jar: dict[str, str] | None = None):
+        self._scope = _JOB_IDENTITY.get()
+        if self._scope is not None:
+            self._scope.check()
         self._failure = None
         self._closed = False
         self._requests = self._bytes = self._decoded_bytes = self._cells = 0
@@ -225,6 +317,8 @@ class _SessionClient:
         self._started = time.monotonic()
         try:
             self._identity = session.cookie_string()
+            if self._scope is not None and self._identity != self._scope._identity:
+                raise ValueError
             current = session.parse_cookie_string(self._identity)
             if jar is not None and (type(jar) is not dict or jar != current):
                 raise ValueError
@@ -232,11 +326,15 @@ class _SessionClient:
             self._cookie = "; ".join(f"{name}={value}" for name, value in current.items())
             self._cookie.encode("ascii")
         except Exception:
+            if self._scope is not None:
+                self._scope.stop(IdentityChanged)
             raise IdentityChanged(_IDENTITY_UNAVAILABLE) from None
         try:
             self._http = httpx.Client(headers=BASE_HEADERS, timeout=TIMEOUT,
                                       follow_redirects=False, trust_env=False, verify=True)
         except Exception:
+            if self._scope is not None:
+                self._scope.stop()
             raise SessionStopped("网络会话不可用") from None
         try:
             self.check()
@@ -249,10 +347,17 @@ class _SessionClient:
         try:
             self.close()
         finally:
+            if self._scope is not None:
+                self._scope.stop(error)
             raise error(message) from None
 
     def check(self) -> None:
         # 也供已关闭传输后的最终 DTO 校验使用；失败身份永不恢复。
+        if self._scope is not None:
+            try:
+                self._scope.check()
+            except SessionStopped as exc:
+                self._stop(type(exc), str(exc))
         if self._failure is not None:
             error, message = self._failure
             raise error(message) from None

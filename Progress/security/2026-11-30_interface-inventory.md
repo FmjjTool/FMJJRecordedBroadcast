@@ -2,6 +2,24 @@
 
 日期：2026-11-30（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：腾讯文档 job 跨 collector 与并发身份（2026-11-30）
+
+本批只修改 `tcdoc/job.py` 与必要的 `http_api.py` 接线。在前批单个 HTTP client 固定身份之上，补齐 job 检查点间的身份继承与共享安全停止；下方历史节中的“job 跨 collector/并发待处理”由本节限定结论取代。SEC-17 整项仍未完成。
+
+| 接口/实际调用链 | 适用风险及执行边界 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| `collect_all / sync_tables / run_scheduled → _run_scheduled` → `job_identity_scope / JobIdentityScope` | 每轮只捕获一次有效原始票据，空票固定匿名；ContextVar 同步嵌套复用，同进程各独立任务互不污染。Lock 保护首次失败，观察身份变化或安全失败后永久停止；finally reset，显式嵌套换 scope 拒绝。关闭的计划直接跳过，不读取账户状态。 | 主23/23、独立29/29；正常手动/定时、普通可选失败、关闭计划、新任务换号、匿名不升级、load_docs 中换号、吞安全停止后恢复原票、同时两个独立任务、嵌套/异常/context 清理。独立终审 scope/client 43 条断言通过。 | 不提供跨进程互斥、账号分区或数据库单 writer；仍只观察当前票据，不能检测两次观察间恢复原票的 ABA。 |
+| `ThreadPoolExecutor.submit → run_with_job_identity → _fetch_history_one / _fetch_table_one → _SessionClient` | 线程池显式携带同一 scope，worker 进入/返回及客户端构造/既有逐请求检查均复验。客户端实际读到的票据必须等于任务快照，禁止排队任务创建新 client 改绑新账户；安全失败共享并穿透各层 catch，主线程取消未开始 future。 | 真实 ThreadPoolExecutor 与 Event/Barrier 控制排队/并发换号、一方观察失效后恢复原票、线程复用、并行独立任务；构造 A/B 窗口在候选1同组唯一失败、最终创建传输前拒绝。未出现新身份 B 请求或变化后的后续保存。 | 已开始的同步 I/O 等待返回，不能硬抢占/撤回。client 请求/字节/900秒预算没有合并为整个 job 总预算。 |
+| `_collect_browse / _store_history_results / _store_table_results / _store_tables / _collect_scheduled_archive` → 既有 collector/storage/report/tables/revision/members owner | `_identity_call` 在采集/保存阶段前后复验；浏览人、snapshot、daily、报告、表格 save/export/rev、修订/成员 collect/save 和成功回执检查点均接入。SessionStopped 不再当普通单项失败吞掉；日志失败兜底保留，CLI main 对安全停止返回1且固定文案。 | 换号前后、每个保存/导出/rev 阶段、归档 collect/save、最终日志/成功返回、安全错误 canary、无 scope 私有流水线拒绝；正常链与普通失败兼容用例保留。使用虚构 owner 记录副作用，不访问真实 DB/导出。 | 检查点不是原子事务；检查到 owner 内部写入仍有窗口，已提交数据/完成导出不回滚。tables.save_doc 内部图片登记不等于已保护图片 owner。独立 GUI/WebUI revision/members 的 collect→save 不经 job，仍开放。 |
+| job → `_download_images / _capture_table_version` → 既有 images/versions | 仅在调用 owner 前后核对任务身份，阻止已观察失效后的后续图片/版本阶段及成功回执。 | 假 images/versions 在调用或返回时换号、抛安全停止，后续动作被拒绝；未变更正常边界通过。 | images 内部另读票据、6-worker 请求、重试/跳转与文件/DB 副作用尚未继承 scope；浏览器持续请求也未覆盖。不能称内部请求固定或保存原子化。 |
+
+- 最终证据：`_smoking/security10_20261130_tcdoc_job_identity/`。公开入口 `tests_by_agent/green_final23_report.json` 为23/23；原版22方法20个失败断言，候选1新增构造项23方法仅该项失败，均0errors。独立 `boundaries_by_agent/final_report.json` 为29/29，候选1同29方法仅新增构造项失败；更早原版28方法36个失败子项。各组不相加作覆盖率。`review_by_agent/final_review.md` 为限定范围无阻断终审，43断言另计。
+- 原 HTTP 回归复制到本批独占目录重跑：`http_regression_primary/final_report.json` 为74/74，`http_regression_independent/final_report.json` 为69/69。独立解析 AST 保持前批冻结 tables 源，未把当前其它任务 tables WIP 纳入本批；不据此验收真实 tables owner。
+- 最终 SHA-256：job=`81081f028018b090c2b965f43f843f9de06a3a864e6fc28a5989d094094b0a76`；http_api=`672f246760d3b30acb93090727f3522f2250556108eb59362793c5c126a4ca4f`。`frozen_verification.json` 确认生产与通过副本一致，AST/内存编译和定向 diff 空白检查通过。
+- 隔离与资源：主测试34请求、34客户端/34响应流在兜底前全部关闭；独立63传输/3驱动线程全部结束且无存活非主线程。旧两HTTP回归仍全部关闭。选定源码副本、虚构 session/config/owner/数据、独立 config/download/logs/AppData/temp、MockTransport及自有线程池；真实网络/业务子进程/真实数据审计违规为0。无真实Cookie/快照读写、腾讯线上请求/写回或用户实例操作。
+- 清理预检仅7个已释放成功可再生目录：13文件、61子目录、291515字节，无reparse/跟踪/独占占用或活动测试Python。首次原生删除在CreateProcess前被自动审批 `blocked by policy` 拒绝，实际删除0；只读确认7目标仍在，不重试/换工具，不触碰security8/9历史拒删目录。harness、原版、红测、中间失败与全部报告保留。
+- 仍未完成：images内部、已开browser与不经job的独立collect→save、ABA、owner原子身份提交、跨进程并发及Cookie-only/localStorage真实兼容；SEC-11最终render/lookup/关联展开字节、全日志/成功DTO、整任务/磁盘预算；全入口/全库网络与其它子进程、真实平台、实际构建/发行扫描、完整GUI。
+
 ## 追加现行状态：腾讯文档共享 HTTP collector 身份固定（2026-11-30）
 
 本批限定 `tcdoc/http_api.py`、`browse.py`、`members.py`、`revision.py`。前批已切断旧快照授权与回写；本批继续处理单个 HTTP client/collector 的缓存身份和传输边界。SEC-17 仍为部分完成，不把单个 client 的绑定称为整个 job、图片池或浏览器持续请求的身份生命周期。
