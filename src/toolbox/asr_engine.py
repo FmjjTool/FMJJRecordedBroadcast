@@ -17,7 +17,7 @@ import queue
 import re
 import shutil
 import subprocess
-from .media_process import run_media
+from .media_process import _local_path, run_media
 from .subprocess_guard import ProcessError, run as run_guarded
 import tempfile
 import threading
@@ -682,6 +682,10 @@ class LocalWhisperClient:
     def transcribe(self, audio_path: Path, progress: ProgressCb = None,
                    cancel: CancelCb = None) -> List[AsrSegment]:
         progress = progress or _noop_progress
+        try:
+            audio_path = Path(_local_path(os.fspath(audio_path), exists=True))
+        except (TypeError, ProcessError):
+            raise AsrError("本地识别输入文件无效") from None
         self._cancel_event.clear()
         stopped = lambda: self._cancel_event.is_set() or bool(cancel and cancel())
         exe = local_program_path()
