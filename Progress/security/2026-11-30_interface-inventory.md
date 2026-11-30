@@ -2,6 +2,24 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-01（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：腾讯文档浏览器持续请求、正文图片与存档身份（2026-12-01）
+
+本批新增 browser_identity.py，并修改 collector.py、body_images.py、archive.py；复用既有 JobIdentityScope，不增加账户库、不读取旧 state。下方历史节的“browser/preview/body_images/archive 尚未接入”由本节限定结论取代，SEC-17 整项仍未完成。
+
+| 接口/实际调用链 | 风险与实际执行边界 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| collector.collect / preview / probe → browser_task / browser_step → 新 context | 同步嵌套复用固定任务身份；私有 _collect_one 拒绝无绑定或异 scope context。旧指标、AIO、回调、单篇降级、普通取消保存、存档读回和成功回执前复验；SessionStopped 不降为普通失败，观察失效后永久停止。关闭 capture/context/browser/Playwright 后仍有 scope 最终复验。 | 主 collector75/75；实际 collector+body_images 组合6/6，覆盖正常捕获/内嵌PNG、读取换号、异scope、取消与身份优先；主原版75方法66失败子项、0errors。 | 组合 archive 是可观察替身；不是实际 Chromium、Qt、WebUI、CLI或计划任务整链验收。独立桌面/Web revision/member collect→save 和 Web preview 返回后外层发布仍待贯穿。 |
+| BrowserIdentityGuard.install / _route / _transfer / _response / _websocket | 全新 context 禁SW/下载，启用HTTPS校验；context.route 经独立httpx.Client.stream→iter_raw→fulfill，绝不continue_，避免浏览器自动重定向绕过route。HTTPS/443、精确docs主机及受控CDN、只读method/path、固定Cookie/CSRF/Referer、TLS、禁环境代理/跳转；CDN不发送账户Cookie/Authorization/自定义签名头。拒绝新Set-Cookie、非identity编码、3xx/206/407，docs401/403固定身份停止；普通有界4xx/5xx可交浏览器。声明/实际长度一致，合法HEAD无体除外。 | 独立transport49/49；截断、超发、混合大小写Set-Cookie在旧候选同组红测3失败；主三组最终Browser113/Context113/Page103/Capture76和HTTPX Client208/stream208均兜底前关闭，0回调错误/审计拒绝。 | 单响应24MiB、累计256MiB raw body、4096请求、900秒检查点观察预算；不是严格RSS/浏览器内存封顶、全job硬截止或磁盘配额。严格接口/CDN/压缩/Set-Cookie/WS限制的真实腾讯兼容尚未验。 |
+| ImageCapture事件 / collect_page_images → DOM / 捕获响应 / 嵌入图 / 匿名HTTP / 缓存与原子发布 | 事件核对显式绑定scope，不依赖EventGreenlet继承ContextVar；同步消费拒绝异scope capture。身份停止穿透匿名重试、单图失败、监听器安装/释放和缓存返回。fdopen成功才转移裸fd所有权，清理失败不掩盖主安全异常。 | 正文图片33/33；旧候选新增4边界中1failure+2errors留证；本机实际EventGreenlet探针确认无ambient，组合32/32 EventGreenlet结束，监听器0残留、27/27 Client和stream关闭。 | Pillow仅虚构小PNG，不代表恶意图/全格式/可达性或依赖安全审计；没有重构既有图片schema/路径规则，TOCTOU、跨进程、账号分区和上批同名并发发布完成率仍未闭合。 |
+| archive.save_preview / export_snapshot → SQLite事务 / Markdown暂存与replace | 采集scope内在init/事务/逐页/删除/commit/派生版本调用及返回前后检查；commit前拒绝回滚，commit后观察失效保留已提交结果。快照写入/fsync/replace前后检查，裸fd及自有temp收尾；普通快照错误固定化。无scope纯本地读存导出零身份读取。 | 归档边界12/12、真实session/tables/http_api/helper/archive有限集成10/10、已知旧schema门禁7/7；实际UPDATE后SQL失败/换号验证正文、历史与assets回滚；旧pages/page_changes补两表、备份、重复保存和数据保留通过。 | 不代表未知旧schema兼容；init_db内部迁移/备份与versions.capture_body内部资产/ZIP发布只有外围检查。已完成commit/replace不撤回；身份观察与I/O间非跨系统原子事务。 |
+| collector._dump_debug / probe / _write_diagnostic | 只记录固定定位计数/交互结果，不持久化标题、正文、DOM属性、原请求链接或截图；随机独占文件，静态reparse/链接检查。fdopen失败关闭裸fd，关闭失败不盖过IdentityChanged。 | diagnostic2/2，旧候选同2项均失败；另独立实际函数探针确认fd关闭。 | 只覆盖本批诊断；全应用成功业务字符串、DTO和日志脱敏仍按SEC-11/13各自最新范围继续。 |
+
+- 冻结SHA-256：collector=ebe6089781f0c57cc8efb0d2b161355014f0840af5abec303d647aaa09db5075；helper=1147ce0b47ae7af345128e35c779e160b0c62782e3ed7d3c9452aad6792f2a5a；body_images=1182cf5fb1b404378b00e5e73ee8290f15acba7329e077023daf1b3fe93e8839；archive=9c0ec3ee2dee0ee95fe95f2617675e6a10b875db5df61e210129bd365b12d430。root frozen_verification.json逐字节核对六份生产/冻结副本、AST/内存compile及定向diff通过；各组不相加当全应用覆盖率。
+- 证据根：_smoking/security12_20261201_tcdoc_browser_identity/。主 tests_by_agent/final_manifest.json；边界 boundaries_by_agent/HANDOFF.md、candidate9_final33_report.json、integration2_real_body6_report.json；归档 review_by_agent/9c0ec3ee2dee_archive_report.json、1147ce0b47ae_archive_actual_identity_report.json、9c0ec3ee2dee_archive_schema_report.json；终审 root_candidate_review.md。主/正文图组有隔离审计；归档12/7与选定函数探针无audit hook，归档10仅有限运行期审计，不作全文件/加载期审计声明。
+- 隔离：只用选定源码副本、虚构配置/凭据/SQLite/图像、MockTransport和假浏览器；未读取/复制/修改真实Cookie、登录快照或旧副本，无腾讯线上请求/写回，不启停用户实例。
+- 清理：仅拟清本批13个已释放可再生目录；原生PowerShell脚本在执行前因系统脚本策略UnauthorizedAccess被拒，预检未执行、删除0；未绕过策略或换工具执行删除，随后仅只读确认目标保留。后释放1个schema测试目录未尝试删除。红测、故障.part、冻结源码、harness与报告保留；security8–11历史拒删目录不重试。
+- **仍未完成**：上述独立GUI/Web身份贯穿及init/versions内部窗口；ABA、check到请求/commit/replace窗口、路径TOCTOU、跨进程/账号分区/DB单writer；全job时限/磁盘配额；Cookie-only/localStorage/受控接口/CDN等真实兼容；原生浏览器/完整GUI/其它入口、实际构建/发行隐私和完整依赖/许可审查。其它SEC保留各侧最新进展，不把本批局部通过写成全软件完成。
+
 ## 追加现行状态：腾讯文档图片池共享身份与下载边界（2026-12-01）
 
 本批唯一生产修改为 src/toolbox/tcdoc/images.py，复用既有 job/HTTP 身份 scope。下方历史节中的“images 内部未继承 scope/尚未保护”由本节限定结论取代；保留历史观察，SEC-17 整项仍未完成。未修改或提交其它 writer 的 http_api.py / tables.py 在途改动。
@@ -121,7 +139,7 @@
 | I-20 四网盘普通下载/本地落盘 | HTTPS/DNS/IP/TLS/逐跳凭据、代理拒绝、响应/重试/总量/时限；网络129、本地链接/元数据/替换保旧9通过 | 未知CDN、HTTP、代理、需CDN账户Cookie的115路径拒绝；无真实平台兼容，其它列表/账户/上传API未覆盖 |
 | SEC-15 打包隐私扫描 | f482b386：大小写/profile/高置信内容/一层ZIP有界扫描；75项中73通过/2权限跳过，376源码兼容及补充24通过 | 非完整构建；不识别任意秘密或PE/PYZ/模型内层 |
 | SEC-14/16 依赖及组件消费者 | 既有trust38、组件消费者29、代理安装器70通过/3权限跳过、离线pip/构建17、依赖进程9、代理执行链28及设置离屏5状态；第五批新增57个固定wheel完整复验与真实隔离离线安装、pip check、30模块导入和7项最小功能通过；26直接依赖/53有效依赖边核对及9705个安装文件内容比对通过，详见供应链审计现行节 | 全应用及其它平台/原生推理/工具链/许可未完成；冷缓存网络预取超时，不能声称自动全量下载时限通过；安装内容核对不覆盖66条排除记录、pip生成/额外文件或宿主；CLIP/browser自动下载与FULL拒绝；proxy API/网络/进程整体仍非本次闭环范围 |
-| I-10 腾讯文档快照、job/HTTP及图片池身份 | 旧快照授权/预载/补登记/业务回写已切断；HTTP主74/独立69、job跨collector主23/独立29；本批图片池继承scope及网络/落盘/文档预算，主当前/旧API各45/45、独立46/47、终审8/8，详见上方现行节 | Windows同目标并发replace偶发拒绝；browser持续请求、独立GUI/Web collect→save、ABA/TOCTOU/原子提交/跨进程及job总预算、真实平台/图片解码未闭环；真实Cookie/快照/旧副本保持原样，禁止修改/删除/迁移/复制测试；各组不相加 |
+| I-10 腾讯文档快照、job/HTTP、图片及浏览器身份 | 旧快照授权/预载/补登记/业务回写已切断；HTTP主74/独立69、job主23/独立29、图片主当前/旧API各45/独立46/47/终审8；本批browser/preview/probe及body_images/archive接入，主75、传输49、诊断2、正文图33、组合6、归档12/10/7分别通过，详见顶部现行节，各组不相加 | SEC-17仍未完成：独立GUI/Web collect→save及Web最终回执、init/versions内部窗口，ABA/TOCTOU/原子提交/跨进程/账号分区/DB单writer与job总预算、真实兼容/恶意图片/全GUI/构建；上批Windows同目标并发replace偶发拒绝保留。真实Cookie/快照/旧副本禁止修改/删除/迁移/复制测试 |
 
 I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为已验收。579份Python源码AST通过只代表语法检查。测试使用_smoking下选定源码副本、虚构数据、独立目录及自有回环端口/进程；通过数不能相加当全软件覆盖率。详细命令、结果与Git记录见唯一当日总结。
 

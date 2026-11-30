@@ -91,6 +91,12 @@ def _backup_before_images(conn, path: Path) -> None:
 
 # ==================== 写入 ====================
 
+def _check_active() -> None:
+    # 本地浏览/导出不建立会话；采集链路内沿用已固定的身份。
+    from .browser_identity import check_active
+    check_active()
+
+
 def _hash(title: str, content: str) -> str:
     return hashlib.md5(f"{title}\n{content}".encode("utf-8")).hexdigest()
 
@@ -153,18 +159,22 @@ def _keep_downloaded_images(images: list[dict], previous: str | None) -> list[di
 def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
                  path=None) -> dict:
     """把本次预览的逐页正文落库，并返回增量统计 + 自动快照路径。"""
+    _check_active()
     doc_key = str(doc.get("key") or "")
     if not doc_key:
         raise ValueError("文档缺少 key，无法存档")
     # AIO 页面树可折叠、可虚拟化；DOM 中未返回的页不能据此判定云端已删除。
     # 在存储边界再次保护，避免旧采集器误报 complete=True 导致批量丢页。
     complete = bool(complete and str(doc.get("kind") or "").lower() != "aio")
+    _check_active()
     path = init_db(path)
+    _check_active()
     now = now_str()
     stats = {"pages": len(pages), "chars": len(text or ""),
              "added": 0, "updated": 0, "removed": 0, "skipped": 0,
              "complete": bool(complete)}
-    with closing(sqlite3.connect(path)) as conn:
+    with closing(sqlite3.connect(path)) as conn, conn:
+        _check_active()
         conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("BEGIN IMMEDIATE")
         old = {row[0]: {"title": row[1], "level": row[2], "order": row[3],
@@ -177,6 +187,7 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
         next_order = max((int(item.get("order") or 0) for item in old.values()), default=0) + 1
         seen: set[str] = set()
         for index, item in enumerate(pages, 1):
+            _check_active()
             page_id = str(item.get("id") or f"p{index}")
             title = str(item.get("title") or f"第 {index} 篇")
             seen.add(page_id)
@@ -198,6 +209,7 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
                                item.get("images") or [], previous_images))
                            if "images" in item else previous_images)
             images_changed = images_json != previous_images
+            _check_active()
             if prev is None:
                 stats["added"] += 1
                 conn.execute(
@@ -239,10 +251,12 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
                     "INSERT INTO page_assets VALUES (?,?,?) "
                     "ON CONFLICT(doc_key,page_id) DO UPDATE SET images_json=excluded.images_json",
                     (doc_key, page_id, images_json))
+            _check_active()
 
         stats["retained"] = len(set(old) - seen) if not complete else 0
         if complete:
             for page_id, prev in old.items():
+                _check_active()
                 if page_id in seen:
                     continue
                 stats["removed"] += 1
@@ -255,24 +269,39 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
                     "summary,before_text,after_text) VALUES (?,?,?,?,?,?,?,?)",
                     (now, doc_key, page_id, prev["title"], "删除",
                      prev["title"], _clip(prev["content"]), ""))
+        _check_active()
         conn.commit()
+        _check_active()
 
     try:
+        _check_active()
         # 不完整抓取时从已提交库生成快照，失败页面继续保留上次成功内容。
         saved_pages = pages_of(doc_key, path=path)
         from .preview_content import markdown_for_pages
         target = snapshot_path(doc)
         stats["file"] = str(export_snapshot(
             doc, markdown_for_pages(saved_pages, relative_to=target.parent), path=target))
+        _check_active()
         stats["images"] = sum(len(page.get("images") or []) for page in saved_pages)
     except Exception as exc:  # noqa: BLE001 - 快照失败不影响预览
-        stats["file_error"] = str(exc)[:160]
+        from .http_api import SessionStopped
+        if isinstance(exc, SessionStopped):
+            raise
+        _check_active()
+        stats["file_error"] = "当前正文已保存，但自动快照保存失败，请检查磁盘空间后重试"
     try:
+        _check_active()
         from . import versions
         stats["version"] = versions.capture_body(
             doc, path=path, complete=bool(complete and not stats["skipped"]))
-    except Exception:  # noqa: BLE001 - 版本失败不能丢失刚提交的正文，调用方单独展示
+        _check_active()
+    except Exception as exc:  # noqa: BLE001 - 版本失败不能丢失刚提交的正文，调用方单独展示
+        from .http_api import SessionStopped
+        if isinstance(exc, SessionStopped):
+            raise
+        _check_active()
         stats["version_error"] = "当前正文已保存，但采集版本保存失败，请检查磁盘空间后重试"
+    _check_active()
     return stats
 
 
@@ -282,23 +311,42 @@ def snapshot_path(doc: dict) -> Path:
 
 def export_snapshot(doc: dict, text: str, path=None) -> Path:
     """写一份自动更新的 Markdown 快照（每次预览覆盖，历史变化在 page_changes 里）。"""
+    _check_active()
     target = Path(path or snapshot_path(doc))
+    _check_active()
     target.parent.mkdir(parents=True, exist_ok=True)
     ts = now_str()
     body = (f"# {doc.get('name') or doc.get('key')}\n\n"
             f"> 来源：{doc.get('url') or ''}  \n"
             f"> 自动存档：{ts}\n\n"
             f"{str(text or '').strip()}\n")
+    _check_active()
     fd, temporary = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
+    failed = False
     try:
+        _check_active()
         with os.fdopen(fd, "w", encoding="utf-8-sig") as stream:
+            fd = None
+            _check_active()
             stream.write(body)
+            _check_active()
             stream.flush()
             os.fsync(stream.fileno())
+        _check_active()
         os.replace(temporary, target)
+        _check_active()
+    except BaseException:
+        failed = True
+        raise
     finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+        try:
+            if fd is not None:
+                os.close(fd)
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+        except OSError:
+            if not failed:
+                raise
     return target
 
 
