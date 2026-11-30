@@ -37,7 +37,7 @@
     organize: { order: '', asc: true, selected: new Set() },
     rename: { order: '', asc: true },
     video: { tab: 'convert', order: '', asc: true, selected: new Set() },
-    calendar: { day: '', order: '', asc: true },
+    calendar: { day: '', order: '', asc: true, level: 'year', year: null, month: null, date: '', listOpen: false },
     migrate: { order: '', asc: true, selected: new Set(), mode: 'copy' },
     subtitle: { order: '', asc: true, selected: new Set(), formats: new Set() },
     tasks: { order: '', asc: true },
@@ -100,6 +100,7 @@
   var tcdocRenderGeneration = 0;
   var musicTagRenderGeneration = 0;
   var launcherRenderGeneration = 0;
+  var calendarRenderGeneration = 0;
   var musicTagDrafts = Object.create(null);
   var musicTagDraftRevision = 0;
   function musicTagDraftNotify() {
@@ -8331,95 +8332,243 @@
   }
 
   function renderCalendar(host) {
+    var generation = ++calendarRenderGeneration;
+    var requestSerial = 0;
+    var viewVersion = 0;
+    function currentCalendar() {
+      return host.isConnected && state.route === 'calendar' && generation === calendarRenderGeneration;
+    }
+    function validDate(value) {
+      if (typeof value !== 'string' || !/^20\d{2}-\d{2}-\d{2}$/.test(value)) return null;
+      var parts = value.split('-').map(Number);
+      var date = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+      return date.getUTCFullYear() === parts[0] && date.getUTCMonth() === parts[1] - 1
+        && date.getUTCDate() === parts[2] ? parts : null;
+    }
+    function count(value) { return Number.isSafeInteger(value) && value >= 0 ? value : 0; }
+    function incomplete(value) {
+      return value.incomplete === true || value.limited === true || value.total_is_lower_bound === true;
+    }
     host.replaceChildren();
     setLoading(host, '正在扫描日期文件夹…');
     api('/api/tools/calendar/days').then(function (data) {
+      if (!currentCalendar()) return;
+      if (!data || !Array.isArray(data.days)) throw new Error('日期目录结果不完整，请刷新重试');
+      var rows = data.days.map(function (day) {
+        if (!day || typeof day.folder !== 'string' || !day.folder) throw new Error('日期目录结果不完整，请刷新重试');
+        return { folder: day.folder, date: typeof day.date === 'string' ? day.date : '',
+          parts: validDate(day.date), files: count(day.files), size: count(day.size),
+          incomplete: incomplete(day) || day.files_is_lower_bound === true || day.size_is_lower_bound === true,
+          error: typeof day.error === 'string' ? day.error : Array.isArray(day.errors) && day.errors.length ? '目录有跳过项' : '',
+          handle: typeof day.handle === 'string' && day.handle.length <= 2048
+            && /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}$/.test(day.handle) ? day.handle : '' };
+      });
       host.replaceChildren();
-      if (!data.total) {
-        host.appendChild(empty('工作目录下没有日期文件夹。'));
+      var partial = incomplete(data) || rows.some(function (row) { return row.incomplete || row.error; });
+      var stats = h('div', { class: 'grid cols-3', style: 'margin-bottom:12px' },
+        statCard('目录', fmtNumber(rows.length), '本次已载入'),
+        statCard('文件', fmtNumber(rows.reduce(function (sum, row) { return sum + row.files; }, 0)), partial ? '已读取下限' : '已载入目录合计'),
+        statCard('总大小', fmtBytes(rows.reduce(function (sum, row) { return sum + row.size; }, 0)), partial ? '已读取下限' : '已载入目录合计'));
+      host.appendChild(stats);
+      if (partial || count(data.skipped)) host.appendChild(h('div', { class: 'card muted small', role: 'status', style: 'margin-bottom:12px' },
+        '本次结果不完整或有目录被跳过，统计仅含已读取部分。' + (data.note || '请缩小目录规模后刷新，或在桌面端查看。')));
+      if (!rows.length) {
+        host.appendChild(empty(partial ? '本次未读取到可显示的日期目录，请核对扫描提示后刷新。' : '工作目录下没有日期文件夹。'));
         return;
       }
-      var stats = h('div', { class: 'grid cols-3', style: 'margin-bottom:12px' });
-      stats.appendChild(statCard('日期', fmtNumber(data.total), '工作目录内'));
-      var files = (data.days || []).reduce(function (sum, day) {
-        return sum + day.files;
-      }, 0);
-      stats.appendChild(statCard('文件', fmtNumber(files), '全部日期合计'));
-      var size = (data.days || []).reduce(function (sum, day) {
-        return sum + day.size;
-      }, 0);
-      stats.appendChild(statCard('总大小', fmtBytes(size), '全部日期合计'));
-      host.appendChild(stats);
-      host.appendChild(h('div', { class: 'muted small', style: 'margin:0 2px 8px' },
-        data.note || ''));
+      var byDate = Object.create(null);
+      rows.forEach(function (row) {
+        if (row.parts) (byDate[row.date] || (byDate[row.date] = [])).push(row);
+      });
+      var years = Array.from(new Set(rows.filter(function (row) { return row.parts; }).map(function (row) { return row.parts[0]; }))).sort(function (a, b) { return b - a; });
+      var cal = state.calendar;
+      if (years.indexOf(cal.year) < 0 || ['year', 'month', 'days'].indexOf(cal.level) < 0) {
+        cal.level = 'year'; cal.year = null; cal.month = null; cal.date = ''; cal.day = '';
+      }
+      if (cal.level === 'days' && !byDate[cal.date]) { cal.level = 'month'; cal.date = ''; cal.day = ''; }
+      // A fresh overview may describe another root with the same folder name.
+      cal.day = '';
+      var navHost = h('div', { class: 'card', style: 'margin-bottom:12px', dataset: { calendarNavigation: '' } });
+      var listHost = h('div');
+      var details = h('details', { class: 'card', style: 'margin-bottom:12px' },
+        h('summary', { style: 'cursor:pointer;margin-bottom:8px' }, '日期目录列表 · ' + rows.length), listHost);
+      var invalid = rows.filter(function (row) { return !row.parts; });
+      details.open = cal.listOpen === true || invalid.length > 0;
+      details.addEventListener('toggle', function () { if (currentCalendar() && details.isConnected) cal.listOpen = details.open; });
+      var filesHost = h('div', { 'aria-live': 'polite', dataset: { calendarFiles: '' } });
+      host.appendChild(navHost);
+      if (invalid.length) host.appendChild(h('div', { class: 'muted small', style: 'margin-bottom:8px' },
+        invalid.length + ' 个目录日期无效，已保留在目录列表中。'));
+      host.appendChild(details); host.appendChild(filesHost);
 
-      var daysHost = h('div');
-      var filesHost = h('div');
-      host.appendChild(daysHost);
-      host.appendChild(filesHost);
-
-      function drawDays() {
-        var head = h('tr',
-          null,
-          h('th', { class: 'sortable', onclick: function () { cycleSort(state.calendar, 'date'); drawDays(); } },
-            '日期' + (state.calendar.order === 'date' ? (state.calendar.asc ? ' ↑' : ' ↓') : '')),
-          h('th', { class: 'num' }, '文件'),
-          h('th', { class: 'num' }, '大小'));
-        var rows = (data.days || []).slice();
-        if (state.calendar.order === 'date' && !state.calendar.asc) rows.reverse();
-        var body = h('tbody');
-        rows.forEach(function (day) {
-          var link = h('a', {
-            href: '#', title: day.folder
-          }, day.date || day.folder);
-          link.addEventListener('click', function (event) {
-            event.preventDefault();
-            state.calendar.day = day.folder;
-            loadDay();
+      var redrawList = function () {};
+      function focusNavigation() {
+        var button = navHost.querySelector('[data-calendar-date][aria-pressed="true"]')
+          || navHost.querySelector('[data-calendar-level] button:not(:disabled)');
+        if (button) button.focus();
+      }
+      function move(level, year, month, date) {
+        requestSerial++;
+        cal.level = level; cal.year = year == null ? null : year;
+        cal.month = month == null ? null : month; cal.date = date || ''; cal.day = '';
+        filesHost.replaceChildren(); drawNavigation(); redrawList();
+      }
+      function chooseFolder(row) {
+        if (!currentCalendar() || !row.handle) return;
+        if (row.parts) {
+          cal.level = 'days'; cal.year = row.parts[0]; cal.month = row.parts[1]; cal.date = row.date;
+        } else {
+          cal.level = 'year'; cal.year = null; cal.month = null; cal.date = '';
+        }
+        cal.day = row.folder; drawNavigation(); redrawList(); loadDay(row);
+      }
+      function drawNavigation() {
+        if (!currentCalendar()) return;
+        var version = ++viewVersion;
+        function navButton(label, action, attributes) {
+          return h('button', Object.assign({ class: 'btn', type: 'button', onclick: function (event) {
+            if (!currentCalendar() || version !== viewVersion || !event.currentTarget.isConnected || event.currentTarget.disabled) return;
+            action();
+            if (currentCalendar() && version !== viewVersion) focusNavigation();
+          } }, attributes || {}), label);
+        }
+        var bar = h('div', { class: 'toolbar', style: 'flex-wrap:wrap;margin-bottom:12px' });
+        bar.appendChild(navButton('返回', function () {
+          if (cal.level === 'days') move('month', cal.year);
+          else move('year');
+        }, { disabled: cal.level === 'year', 'aria-label': '日历返回上一级' }));
+        bar.appendChild(navButton('年份', function () { move('year'); }, { class: 'btn ghost mini', 'aria-current': cal.level === 'year' ? 'page' : null }));
+        if (cal.year) bar.appendChild(navButton(cal.year + ' 年', function () { move('month', cal.year); },
+          { class: 'btn ghost mini', 'aria-current': cal.level === 'month' ? 'page' : null }));
+        if (cal.level === 'days') bar.appendChild(h('span', { class: 'row-title' }, cal.month + ' 月'));
+        var grid = h('div', { style: 'display:grid;gap:6px;grid-template-columns:repeat(' + (cal.level === 'days' ? '7' : cal.level === 'month' ? '4' : '3') + ',minmax(0,1fr))',
+          dataset: { calendarLevel: cal.level } });
+        if (cal.level === 'year') {
+          years.forEach(function (year) {
+            var yearRows = rows.filter(function (row) { return row.parts && row.parts[0] === year; });
+            var dateCount = new Set(yearRows.map(function (row) { return row.date; })).size;
+            var button = navButton(year + ' 年', function () { move('month', year); },
+              { style: 'min-width:0;min-height:72px;white-space:normal;display:flex;flex-direction:column;gap:4px', dataset: { calendarYear: String(year) } });
+            button.appendChild(h('span', { class: 'small' }, dateCount + ' 天 · ' + yearRows.length + ' 目录')); grid.appendChild(button);
           });
-          body.appendChild(h('tr', { class: state.calendar.day === day.folder ? 'active' : null },
-            h('td', null, link),
-            h('td', { class: 'num' }, fmtNumber(day.files)),
-            h('td', { class: 'num' }, fmtBytes(day.size))));
-        });
-        daysHost.replaceChildren(h('div', { class: 'table-wrap' },
-          h('table', { class: 'db-table' }, h('thead', null, head), body)));
+        } else if (cal.level === 'month') {
+          for (var m = 1; m <= 12; m++) (function (month) {
+            var monthRows = rows.filter(function (row) { return row.parts && row.parts[0] === cal.year && row.parts[1] === month; });
+            var button = navButton(month + ' 月', function () { move('days', cal.year, month); },
+              { disabled: !monthRows.length, style: 'min-width:0;min-height:72px;padding:6px;white-space:normal;display:flex;flex-direction:column;gap:4px',
+                dataset: { calendarMonth: String(month) } });
+            button.appendChild(h('span', { class: 'small' }, monthRows.length ? new Set(monthRows.map(function (row) { return row.date; })).size + ' 天' : '无数据'));
+            grid.appendChild(button);
+          })(m);
+        } else {
+          ['周一', '周二', '周三', '周四', '周五', '周六', '周日'].forEach(function (label) {
+            grid.appendChild(h('div', { class: 'muted small', style: 'text-align:center;padding:4px 0' }, label));
+          });
+          var start = (new Date(Date.UTC(cal.year, cal.month - 1, 1)).getUTCDay() + 6) % 7;
+          var length = new Date(Date.UTC(cal.year, cal.month, 0)).getUTCDate();
+          for (var blank = 0; blank < start; blank++) grid.appendChild(h('div', { 'aria-hidden': 'true' }));
+          for (var n = 1; n <= length; n++) (function (dayNumber) {
+            var key = cal.year + '-' + String(cal.month).padStart(2, '0') + '-' + String(dayNumber).padStart(2, '0');
+            var group = byDate[key] || [];
+            var label = key + ' · ' + group.length + ' 个目录';
+            var button = navButton(String(dayNumber), function () {
+              move('days', cal.year, cal.month, key);
+              if (group.length === 1) chooseFolder(group[0]);
+            }, { disabled: !group.length, class: 'btn' + (cal.date === key ? ' primary' : ''),
+              style: 'min-width:0;min-height:64px;padding:4px;white-space:normal;display:flex;flex-direction:column;gap:4px',
+              title: label, 'aria-label': label, 'aria-pressed': cal.date === key ? 'true' : 'false', dataset: { calendarDate: key } });
+            button.appendChild(h('span', { class: 'small', style: 'max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' }, group.length ? group.length + ' 项' : '—'));
+            grid.appendChild(button);
+          })(n);
+        }
+        navHost.replaceChildren(bar, grid);
+        if (!years.length) navHost.appendChild(empty('没有可归入日历的有效日期，请查看下面的目录列表。'));
+        if (cal.date && byDate[cal.date]) {
+          var groupHost = h('div', { style: 'margin-top:12px;display:grid;gap:6px', dataset: { calendarFolders: cal.date } },
+            h('div', { class: 'row-title' }, cal.date + ' · ' + byDate[cal.date].length + ' 个目录'));
+          byDate[cal.date].forEach(function (row) {
+            groupHost.appendChild(navButton(row.folder + ' · ' + fmtNumber(row.files) + ' 文件 · ' + fmtBytes(row.size) + (row.incomplete ? '（部分）' : ''),
+              function () { chooseFolder(row); }, { class: 'btn' + (cal.day === row.folder ? ' primary' : ''), title: row.folder,
+                disabled: !row.handle, style: 'min-width:0;max-width:100%;white-space:normal;overflow-wrap:anywhere;text-align:left', dataset: { calendarFolder: row.folder } }));
+          }); navHost.appendChild(groupHost);
+        }
       }
-
-      function loadDay() {
-        drawDays();
-        if (!state.calendar.day) { filesHost.replaceChildren(); return; }
+      function drawTable(parent, records, columns, order, weights, directory) {
+        var page = 1, tableVersion = 0;
+        function draw(focusKey) {
+          if (!currentCalendar() || !parent.isConnected) return;
+          var version = ++tableVersion;
+          function active() { return currentCalendar() && parent.isConnected && version === tableVersion; }
+          var head = h('tr'), focusButton;
+          columns.forEach(function (column) {
+            var selected = order.order === column.key;
+            var button = h('button', { class: 'btn ghost mini', type: 'button', style: 'max-width:100%;padding:3px 0;white-space:normal',
+              title: column.label, onclick: function (event) {
+                if (!active() || !event.currentTarget.isConnected) return;
+                cycleSort(order, column.key); page = 1; draw(column.key);
+              } }, column.label + (selected ? order.asc ? ' ↑' : ' ↓' : ''));
+            if (column.key === focusKey) focusButton = button;
+            head.appendChild(h('th', { 'aria-sort': selected ? order.asc ? 'ascending' : 'descending' : 'none' }, button));
+          });
+          var sorted = sortRows(records, columns, order), pages = Math.max(1, Math.ceil(sorted.length / 200));
+          page = Math.min(page, pages);
+          var body = h('tbody');
+          sorted.slice((page - 1) * 200, page * 200).forEach(function (row) {
+            var tr = h('tr', { class: directory && cal.day === row.folder ? 'active' : null });
+            columns.forEach(function (column) {
+              var value = column.key === 'size' ? fmtBytes(row.size) : column.key === 'files' ? fmtNumber(row.files) : row[column.key] || '-';
+              var cell = h('td', { class: 'ellipsis', title: String(value) });
+              if (directory && column.key === 'folder') {
+                var button = h('button', { class: 'btn ghost mini', type: 'button', title: row.folder, disabled: !row.handle,
+                  style: 'max-width:100%;padding:3px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap',
+                  onclick: function (event) { if (active() && event.currentTarget.isConnected) { chooseFolder(row); focusNavigation(); } } }, row.folder);
+                cell.appendChild(button);
+                cell.appendChild(h('div', { class: 'muted small ellipsis', title: row.error || '' },
+                  (row.parts ? row.date : '日期无效') + (row.incomplete ? ' · 部分统计' : '') + (row.error ? ' · 有跳过项' : '') + (!row.handle ? ' · 请刷新重新核验' : '')));
+              } else cell.textContent = String(value);
+              tr.appendChild(cell);
+            }); body.appendChild(tr);
+          });
+          var table = h('table', { class: 'db-table', style: 'min-width:0;table-layout:fixed', 'aria-label': directory ? '日期目录列表' : '当天文件' }, h('thead', null, head), body);
+          var wrap = h('div', { class: 'table-wrap' }, table);
+          var footer = h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap' },
+            h('span', { class: 'muted small' }, '第 ' + page + ' / ' + pages + ' 页 · 已载入 ' + records.length + ' 条'), h('span', { class: 'spacer' }));
+          if (pages > 1) [['首页', 1, page === 1], ['上一页', page - 1, page === 1], ['下一页', page + 1, page === pages], ['末页', pages, page === pages]].forEach(function (item) {
+            footer.appendChild(h('button', { class: 'btn mini', type: 'button', disabled: item[2],
+              onclick: function (event) { if (active() && event.currentTarget.isConnected) { page = item[1]; draw(); } } }, item[0]));
+          });
+          parent.replaceChildren(wrap, footer);
+          weights = weights.slice(); columnTools(table, footer, columns, records, weights, { menuHost: wrap });
+          if (focusButton) focusButton.focus();
+        }
+        draw(); return draw;
+      }
+      function loadDay(row) {
+        if (!currentCalendar() || cal.day !== row.folder || !row.handle) return;
+        var serial = ++requestSerial;
+        function currentDay() { return currentCalendar() && serial === requestSerial && cal.day === row.folder; }
         setLoading(filesHost, '正在读取当天文件…');
-        api('/api/tools/calendar/day?folder=' + encodeURIComponent(state.calendar.day))
-          .then(function (day) {
-            if (!day.files.length) {
-              filesHost.replaceChildren(h('div', { class: 'card', style: 'margin-top:12px' },
-                h('div', { class: 'row-title' }, day.folder),
-                empty('该日期文件夹内没有文件。')));
-              return;
-            }
-            var head = h('tr', null, h('th', null, '文件名'), h('th', { class: 'num' }, '大小'),
-              h('th', null, '修改时间'));
-            var body = h('tbody');
-            day.files.forEach(function (file) {
-              body.appendChild(h('tr', null,
-                h('td', null, file.name),
-                h('td', { class: 'num' }, fmtBytes(file.size)),
-                h('td', null, file.mtime || '-')));
-            });
-            var title = day.folder + ' · ' + fmtNumber(day.total) + ' 个文件'
-              + (day.truncated ? '（仅列前 ' + day.files.length + ' 个）' : '');
-            filesHost.replaceChildren(h('div', { class: 'card', style: 'margin-top:12px' },
-              h('div', { class: 'row-title', style: 'margin-bottom:8px' }, title),
-              h('div', { class: 'table-wrap' },
-                h('table', { class: 'db-table' }, h('thead', null, head), body))));
-          })
-          .catch(function (error) { setError(filesHost, error, loadDay); });
+        api('/api/tools/calendar/day?folder=' + encodeURIComponent(row.handle)).then(function (day) {
+          if (!currentDay()) return;
+          if (!day || day.folder !== row.folder || !Array.isArray(day.files)) throw new Error('当天文件结果不完整，请重试');
+          var partial = incomplete(day);
+          var title = row.folder + ' · ' + (partial ? '至少 ' : '') + fmtNumber(count(day.total)) + ' 个文件';
+          var card = h('div', { class: 'card' }, h('div', { class: 'row-title', style: 'margin-bottom:8px;overflow-wrap:anywhere' }, title));
+          if (day.truncated || partial || count(day.skipped)) card.appendChild(h('div', { class: 'muted small', style: 'margin-bottom:8px' },
+            '本次显示 ' + day.files.length + ' 个文件，结果有截断或跳过；' + (day.note || '请在桌面端查看完整目录。')));
+          var tableHost = h('div'); card.appendChild(tableHost); filesHost.replaceChildren(card);
+          if (!day.files.length) tableHost.appendChild(empty(partial ? '本次没有可显示的文件，请核对扫描提示后重试。' : '该目录内没有可显示的普通文件。'));
+          else drawTable(tableHost, day.files, [{ key: 'name', label: '文件名' }, { key: 'size', label: '大小' }, { key: 'mtime', label: '修改时间' }],
+            { order: '', asc: true }, [3, 1.2, 2], false);
+        }).catch(function (error) {
+          if (!currentDay()) return;
+          setError(filesHost, error, function () { if (currentDay()) loadDay(row); });
+        });
       }
-
-      drawDays();
+      drawNavigation();
+      redrawList = drawTable(listHost, rows, [{ key: 'folder', label: '日期目录' }, { key: 'files', label: '文件' }, { key: 'size', label: '大小' }], cal, [3, 1, 1.5], true);
     }).catch(function (error) {
-      setError(host, error, function () { renderCalendar(host); });
+      if (currentCalendar()) setError(host, error, function () { if (currentCalendar()) renderCalendar(host); });
     });
   }
 

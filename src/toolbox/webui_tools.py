@@ -1508,54 +1508,112 @@ def list_rename_preview(limit: int = 200) -> dict:
 
 
 def calendar_days() -> dict:
-    """列出工作目录下的日期文件夹（名称、日期、文件数与总大小）。"""
-    from toolbox.date_folders import scan_date_folders
+    """有界观察日期目录；身份绑定、部分统计与跳过项均显式返回。"""
+    from datetime import date
+    from toolbox.date_folders import date_folder_value, folder_date_label
 
-    root = _work_root()
-    if root is None:
-        raise ValueError("尚未设置工作目录，请先在桌面端全局设置中配置")
+    skip = _calendar_skip_folders()
+    scan = _calendar_scan_state()
     rows = []
-    for name, date_text in scan_date_folders(str(root)):
-        files, total = _folder_brief(root / name)
-        rows.append({"folder": name, "date": date_text,
-                     "files": files, "size": total})
+    with _calendar_lock_root(scan) as (root, native, root_info):
+        try:
+            with os.scandir(root) as entries:
+                while _calendar_can_scan(scan, scan["scanned_entries"],
+                                         _CALENDAR_MAX_ROOT_ENTRIES,
+                                         "root_entry_budget"):
+                    if len(rows) >= _CALENDAR_MAX_DAYS:
+                        _calendar_mark(scan, "day_count_budget", limited=True)
+                        break
+                    try:
+                        entry = next(entries)
+                    except StopIteration:
+                        break
+                    scan["scanned_entries"] += 1
+                    scan["remaining"] -= 1
+                    name = entry.name
+                    prefix = date_folder_value(name)
+                    if not prefix or name in skip:
+                        continue
+                    if not _calendar_component(name):
+                        _calendar_mark(scan, "unsafe_entry", skipped=1)
+                        continue
+                    target = root / name
+                    try:
+                        observed = _calendar_observe(target)
+                        if observed.st_file_attributes & 0x400:
+                            _calendar_mark(scan, "reparse_entry", skipped=1)
+                            continue
+                        if not observed.st_file_attributes & 0x10:
+                            continue
+                        with _calendar_lock_entry(native, target, True,
+                                                  observed, scan) as info:
+                            brief = _folder_brief(target, native, scan)
+                            handle = _calendar_make_handle(name, root_info, info)
+                        raw_date = folder_date_label(prefix)
+                        try:
+                            date.fromisoformat(raw_date)
+                            date_text, invalid = raw_date, False
+                        except ValueError:
+                            date_text, invalid = "", True
+                        rows.append({"folder": name, "date": date_text,
+                                     "date_prefix": raw_date,
+                                     "invalid_date": invalid, "handle": handle,
+                                     "files": brief["total"], "size": brief["size"],
+                                     "limited": brief["limited"],
+                                     "incomplete": brief["incomplete"],
+                                     "files_is_lower_bound": brief["incomplete"],
+                                     "size_is_lower_bound": brief["incomplete"],
+                                     "scanned_entries": brief["scanned_entries"],
+                                     "skipped": brief["skipped"],
+                                     "errors": brief["errors"]})
+                        if brief["incomplete"]:
+                            _calendar_mark(scan, "day_scan_incomplete",
+                                           limited=brief["limited"])
+                            scan["skipped"] += brief["skipped"]
+                    except (OSError, ValueError):
+                        _calendar_mark(scan, "entry_unreadable_or_changed", skipped=1)
+        except OSError:
+            _calendar_mark(scan, "root_scan_failed")
+        if _calendar_directory_changed(native, root_info):
+            _calendar_mark(scan, "directory_changed")
     rows.sort(key=lambda row: row["folder"], reverse=True)
-    return {"days": rows, "total": len(rows),
-            "note": "按日期文件夹浏览工作目录；点击日期查看当天文件。"}
+    result = {"days": rows, "total": len(rows),
+              "note": "按日期文件夹浏览；数量和大小仅含已读取的直属普通文件。"
+                      "扫描有预算，部分结果会明确标注；目录内容并非原子快照。",
+              **_calendar_scan_flags(scan)}
+    return _calendar_finish(result, "days")
 
 
 def calendar_day_files(folder: str, limit: int = 500) -> dict:
-    """列出某个日期文件夹内的文件（名称、大小、修改时间）。"""
-    root = _work_root()
-    if root is None:
-        raise ValueError("尚未设置工作目录，请先在桌面端全局设置中配置")
-    name = str(folder or "").strip()
-    if not name or "/" in name or "\\" in name or ".." in name:
-        raise ValueError("日期文件夹名不合法")
-    from toolbox.date_folders import is_date_folder
-    if not is_date_folder(name):
-        raise ValueError("不是日期文件夹")
-    target = root / name
-    if not target.is_dir():
-        raise ValueError("日期文件夹不存在")
-    limit = max(1, min(1000, int(limit)))
-    files = []
-    for path in sorted(target.iterdir()):
-        if len(files) >= limit:
-            break
-        if not path.is_file():
-            continue
+    """通过概览返回的短期签名句柄读取同一工作根、同一日期目录。"""
+    binding = _calendar_read_handle(folder)
+    if type(limit) is not int or not 1 <= limit <= 1000:
+        raise ValueError("文件数量必须是1至1000的整数")
+    name = binding["n"]
+    if name in _calendar_skip_folders():
+        raise ValueError("日期目录设置已变化，请刷新日历")
+    scan = _calendar_scan_state()
+    with _calendar_lock_root(scan) as (root, native, root_info):
+        if not _calendar_same_digest(binding["r"], _calendar_identity(root_info)):
+            raise ValueError("工作目录已变化，请刷新日历")
+        target = root / name
         try:
-            stat = path.stat()
-        except OSError:
-            continue
-        files.append({"name": path.name, "size": int(stat.st_size),
-                      "mtime": time.strftime("%Y-%m-%d %H:%M",
-                                             time.localtime(stat.st_mtime))})
-    total = sum(1 for path in target.iterdir() if path.is_file())
-    return {"folder": name, "files": files, "total": total,
-            "truncated": total > limit,
-            "note": "只列出该日期文件夹内的文件；打开文件请在桌面端操作。"}
+            observed = _calendar_observe(target)
+            with _calendar_lock_entry(native, target, True, observed, scan) as info:
+                if not _calendar_same_digest(binding["d"], _calendar_identity(info)):
+                    raise ValueError("日期目录已变化，请刷新日历")
+                result = _folder_brief(target, native, scan, limit)
+        except (OSError, ValueError):
+            raise ValueError("日期目录不可安全读取或已变化，请刷新日历") from None
+    if scan["incomplete"]:
+        result["incomplete"] = result["truncated"] = result["total_is_lower_bound"] = True
+        result["limited"] = result["limited"] or scan["limited"]
+        result["errors"] = list(dict.fromkeys(result["errors"] + scan["errors"]))[:16]
+    result.pop("size")
+    result["folder"] = name
+    result["note"] = ("只列出已读取的直属普通文件；跳过链接和不可安全读取项。"
+                      "扫描有预算，部分计数为下限；打开文件请在桌面端操作。")
+    return _calendar_finish(result, "files")
 
 
 _LAUNCHER_TTL = 120
@@ -1820,18 +1878,407 @@ def _start_detached(path: str, identity, config_digest: str) -> None:
         _LAUNCHER_START_LOCK.release()
 
 
-def _folder_brief(folder: Path) -> tuple[int, int]:
+_CALENDAR_MAX_ROOT_ENTRIES = 4000
+_CALENDAR_MAX_DAYS = 1000
+_CALENDAR_MAX_DAY_ENTRIES = 10000
+_CALENDAR_MAX_SCAN_ENTRIES = 20000
+_CALENDAR_MAX_ANCESTORS = 64
+_CALENDAR_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_CALENDAR_SCAN_SECONDS = 3.0
+_CALENDAR_HANDLE_SECONDS = 600
+_CALENDAR_HANDLE_KEY = secrets.token_bytes(32)
+_CALENDAR_NATIVE = None
+_CALENDAR_NATIVE_LOCK = threading.Lock()
+
+
+def _calendar_component(name: str) -> bool:
+    return (type(name) is str and 0 < len(name) <= 255
+            and len(name.encode("utf-8", errors="surrogatepass")) <= 1024
+            and name not in {".", ".."} and not name.endswith((" ", "."))
+            and not any(ord(ch) < 32 or ch in '\\/:*?"<>|'
+                        or 0xD800 <= ord(ch) <= 0xDFFF for ch in name)
+            and not re.fullmatch(r"(?i)(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\..*)?", name))
+
+
+def _calendar_skip_folders() -> set[str]:
+    # Keep the existing configuration owner; never read/copy its storage here.
     try:
-        entries = [item for item in folder.iterdir() if item.is_file()]
-    except OSError:
-        return 0, 0
-    size = 0
-    for item in entries:
+        from toolbox.config_manager import get_rename_config
+        items = get_rename_config().skip_subfolders
+        if (type(items) not in (list, tuple) or len(items) > 2000
+                or any(type(item) is not str or len(item) > 255 for item in items)):
+            raise ValueError
+        return set(items)
+    except Exception:
+        raise ValueError("无法核实日期目录排除设置，请在桌面端检查后刷新") from None
+
+
+def _calendar_native():
+    """Use native no-follow handles; missing safety APIs never fall back to paths."""
+    global _CALENDAR_NATIVE
+    if os.name != "nt":
+        raise ValueError("当前主机缺少日历安全读取能力，请在桌面端查看")
+    with _CALENDAR_NATIVE_LOCK:
+        if _CALENDAR_NATIVE is not None:
+            return _CALENDAR_NATIVE
         try:
-            size += item.stat().st_size
+            import ctypes
+            from ctypes import wintypes
+
+            class FileInfo(ctypes.Structure):
+                _fields_ = [("attributes", wintypes.DWORD),
+                            ("created", wintypes.FILETIME),
+                            ("accessed", wintypes.FILETIME),
+                            ("modified", wintypes.FILETIME),
+                            ("volume", wintypes.DWORD),
+                            ("size_high", wintypes.DWORD),
+                            ("size_low", wintypes.DWORD),
+                            ("links", wintypes.DWORD),
+                            ("index_high", wintypes.DWORD),
+                            ("index_low", wintypes.DWORD)]
+
+            class FileId(ctypes.Structure):
+                _fields_ = [("volume", ctypes.c_ulonglong),
+                            ("identifier", ctypes.c_ubyte * 16)]
+
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD,
+                                          wintypes.DWORD, ctypes.c_void_p,
+                                          wintypes.DWORD, wintypes.DWORD,
+                                          wintypes.HANDLE]
+            kernel.CreateFileW.restype = wintypes.HANDLE
+            kernel.GetFileInformationByHandle.argtypes = [wintypes.HANDLE,
+                                                          ctypes.POINTER(FileInfo)]
+            kernel.GetFileInformationByHandle.restype = wintypes.BOOL
+            kernel.GetFileInformationByHandleEx.argtypes = [wintypes.HANDLE,
+                                                            ctypes.c_int,
+                                                            ctypes.c_void_p,
+                                                            wintypes.DWORD]
+            kernel.GetFileInformationByHandleEx.restype = wintypes.BOOL
+            kernel.GetFinalPathNameByHandleW.argtypes = [wintypes.HANDLE,
+                                                        wintypes.LPWSTR,
+                                                        wintypes.DWORD,
+                                                        wintypes.DWORD]
+            kernel.GetFinalPathNameByHandleW.restype = wintypes.DWORD
+            kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel.CloseHandle.restype = wintypes.BOOL
+            _CALENDAR_NATIVE = (ctypes, kernel, FileInfo, FileId)
+            return _CALENDAR_NATIVE
+        except Exception:
+            raise ValueError("当前主机缺少日历安全读取能力，请在桌面端查看") from None
+
+
+def _calendar_handle_info(native, handle) -> dict:
+    ctypes, kernel, FileInfo, FileId = native
+    info, identity = FileInfo(), FileId()
+    if (not kernel.GetFileInformationByHandle(handle, ctypes.byref(info))
+            or not kernel.GetFileInformationByHandleEx(
+                handle, 18, ctypes.byref(identity), ctypes.sizeof(identity))):
+        raise ValueError("无法核实日历目录或文件身份")
+    path_buffer = ctypes.create_unicode_buffer(32768)
+    length = kernel.GetFinalPathNameByHandleW(handle, path_buffer, 32768, 0)
+    if not 0 < length < 32768:
+        raise ValueError("无法核实日历目录或文件边界")
+    final = path_buffer.value
+    if not re.match(r"^\\\\\?\\[A-Za-z]:\\", final):
+        raise ValueError("日历只支持可核实的本机磁盘目录")
+    return {"attributes": int(info.attributes),
+            "volume": int(identity.volume),
+            "legacy_volume": int(info.volume), "links": int(info.links),
+            "id": bytes(identity.identifier).hex(),
+            "path": os.path.normcase(os.path.normpath(final[4:])),
+            "size": (int(info.size_high) << 32) | int(info.size_low),
+            "modified": ((int(info.modified.dwHighDateTime) << 32)
+                         | int(info.modified.dwLowDateTime))}
+
+
+def _calendar_observe(path: Path):
+    # DirEntry.stat on Windows may not contain the full file ID.
+    return os.stat(path, follow_symlinks=False)
+
+
+@contextmanager
+def _calendar_lock_entry(native, path: Path, directory: bool, observed=None, scan=None):
+    ctypes, kernel, _, _ = native
+    if scan is not None and time.monotonic() >= scan["deadline"]:
+        raise ValueError("日历安全路径核验超过时间预算，请稍后刷新")
+    handle = kernel.CreateFileW(str(path), 0x81, 0x1, None, 3, 0x02200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        raise ValueError("目录或文件正被修改，无法安全读取")
+    try:
+        info = _calendar_handle_info(native, handle)
+        expected_path = os.path.normcase(os.path.normpath(str(path)))
+        if (info["attributes"] & 0x400
+                or bool(info["attributes"] & 0x10) != directory
+                or (not directory and info["links"] != 1)
+                or info["path"] != expected_path):
+            raise ValueError("目录或文件边界已变化")
+        if observed is not None:
+            if (int(observed.st_ino) != int.from_bytes(bytes.fromhex(info["id"]), "little")
+                    or int(observed.st_dev) & 0xFFFFFFFF != info["legacy_volume"]
+                    or observed.st_file_attributes & 0x400):
+                raise ValueError("目录或文件身份已变化")
+        info["handle"] = handle
+        yield info
+        # Re-open while the first handle is held, so path and native identity
+        # cannot silently drift between observation and response construction.
+        # Once the cooperative deadline expires, retain the original no-delete
+        # handle and verify it directly. Cleanup is still bounded by 64 ancestors;
+        # no safety validation or handle release is skipped to meet a timer.
+        if scan is not None and time.monotonic() >= scan["deadline"]:
+            _calendar_mark(scan, "time_budget", limited=True)
+            current = _calendar_handle_info(native, handle)
+            if (current["attributes"] & 0x400
+                    or bool(current["attributes"] & 0x10) != directory
+                    or (not directory and current["links"] != 1)
+                    or (current["path"], current["volume"], current["id"])
+                    != (info["path"], info["volume"], info["id"])):
+                raise ValueError("目录或文件身份已变化")
+            return
+        probe = kernel.CreateFileW(str(path), 0x81, 0x1, None, 3, 0x02200000, None)
+        if probe == ctypes.c_void_p(-1).value:
+            raise ValueError("目录或文件身份已变化")
+        try:
+            current = _calendar_handle_info(native, probe)
+            if (current["attributes"] & 0x400
+                    or bool(current["attributes"] & 0x10) != directory
+                    or (not directory and current["links"] != 1)
+                    or (current["path"], current["volume"], current["id"])
+                    != (info["path"], info["volume"], info["id"])):
+                raise ValueError("目录或文件身份已变化")
+        finally:
+            kernel.CloseHandle(probe)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+@contextmanager
+def _calendar_lock_root(scan=None):
+    from contextlib import ExitStack
+
+    # Keep configuration ownership, but validate lexically before any is_dir/stat
+    # could follow a configured UNC/device/reparse path. Shared _work_root is untouched.
+    try:
+        cfg = load_convert_config()
+    except Exception:
+        raise ValueError("无法读取工作目录设置，请在桌面端检查") from None
+    text = cfg.get("work_dir", "") if type(cfg) is dict else None
+    if type(text) is not str:
+        raise ValueError("工作目录配置格式无效，请在桌面端检查")
+    text = text.strip()
+    if not text:
+        raise ValueError("尚未设置工作目录，请先在桌面端全局设置中配置")
+    if (len(text) > 32000 or not re.match(r"^[A-Za-z]:[\\/]", text)
+            or any(not _calendar_component(part)
+                   for part in re.split(r"[\\/]", text[3:]) if part)
+            or any(part in {".", ".."} for part in re.split(r"[\\/]", text[3:]))):
+        raise ValueError("工作目录必须是可核实的本机绝对路径")
+    root = Path(os.path.normpath(text))
+    if len(root.parts) > _CALENDAR_MAX_ANCESTORS:
+        raise ValueError("工作目录层级超过日历安全读取上限")
+    scan = scan if scan is not None else _calendar_scan_state()
+    native = _calendar_native()
+    try:
+        with ExitStack() as stack:
+            current = Path(root.anchor)
+            info = stack.enter_context(_calendar_lock_entry(
+                native, current, True, _calendar_observe(current), scan))
+            for component in root.parts[1:]:
+                if time.monotonic() >= scan["deadline"]:
+                    raise ValueError("日历安全路径核验超过时间预算")
+                current = current / component
+                info = stack.enter_context(_calendar_lock_entry(
+                    native, current, True, _calendar_observe(current), scan))
+            yield root, native, info
+    except (OSError, ValueError):
+        raise ValueError("工作目录不可安全读取或已变化，请检查后刷新日历") from None
+
+
+def _calendar_identity(info: dict) -> str:
+    data = json.dumps([info["path"], info["volume"], info["id"]],
+                      ensure_ascii=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode("ascii")).hexdigest()
+
+
+def _calendar_same_digest(left: str, right: str) -> bool:
+    import hmac
+    return hmac.compare_digest(left, right)
+
+
+def _calendar_make_handle(name: str, root_info: dict, info: dict) -> str:
+    import base64
+    import hmac
+
+    payload = json.dumps({"v": 1, "n": name, "r": _calendar_identity(root_info),
+                          "d": _calendar_identity(info),
+                          "e": int(time.time()) + _CALENDAR_HANDLE_SECONDS},
+                         ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if len(payload) > 1400:
+        raise ValueError("日期目录名过长")
+    body = base64.urlsafe_b64encode(payload).rstrip(b"=")
+    signature = base64.urlsafe_b64encode(hmac.digest(
+        _CALENDAR_HANDLE_KEY, body, "sha256")).rstrip(b"=")
+    return (body + b"." + signature).decode("ascii")
+
+
+def _calendar_read_handle(value: str) -> dict:
+    import base64
+    import hmac
+    from toolbox.date_folders import is_date_folder
+
+    try:
+        if (type(value) is not str or len(value) > 2048
+                or not re.fullmatch(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}", value)):
+            raise ValueError
+        body, signature = value.encode("ascii").split(b".")
+        expected = base64.urlsafe_b64encode(hmac.digest(
+            _CALENDAR_HANDLE_KEY, body, "sha256")).rstrip(b"=")
+        if not hmac.compare_digest(signature, expected):
+            raise ValueError
+        raw = base64.b64decode(body + b"=" * (-len(body) % 4), altchars=b"-_", validate=True)
+        if len(raw) > 1400:
+            raise ValueError
+        payload = json.loads(raw.decode("utf-8"))
+        if (type(payload) is not dict or set(payload) != {"v", "n", "r", "d", "e"}
+                or type(payload["v"]) is not int or payload["v"] != 1
+                or not _calendar_component(payload["n"])
+                or not is_date_folder(payload["n"])
+                or any(type(payload[key]) is not str
+                       or not re.fullmatch(r"[a-f0-9]{64}", payload[key]) for key in ("r", "d"))
+                or type(payload["e"]) is not int
+                or not int(time.time()) < payload["e"] <= int(time.time()) + _CALENDAR_HANDLE_SECONDS):
+            raise ValueError
+        return payload
+    except Exception:
+        raise ValueError("日期目录选择已失效，请刷新日历") from None
+
+
+def _calendar_scan_state() -> dict:
+    return {"deadline": time.monotonic() + _CALENDAR_SCAN_SECONDS,
+            "remaining": _CALENDAR_MAX_SCAN_ENTRIES,
+            "scanned_entries": 0, "skipped": 0, "limited": False,
+            "incomplete": False, "errors": []}
+
+
+def _calendar_mark(scan: dict, reason: str, *, limited=False, skipped=0):
+    scan["incomplete"] = True
+    scan["limited"] = scan["limited"] or limited
+    scan["skipped"] += skipped
+    if reason not in scan["errors"] and len(scan["errors"]) < 16:
+        scan["errors"].append(reason)
+
+
+def _calendar_can_scan(scan: dict, count: int, maximum: int, reason: str) -> bool:
+    if time.monotonic() >= scan["deadline"]:
+        _calendar_mark(scan, "time_budget", limited=True)
+        return False
+    if scan["remaining"] <= 0:
+        _calendar_mark(scan, "scan_entry_budget", limited=True)
+        return False
+    if count >= maximum:
+        _calendar_mark(scan, reason, limited=True)
+        return False
+    return True
+
+
+def _calendar_scan_flags(scan: dict) -> dict:
+    return {key: scan[key] for key in ("limited", "incomplete", "scanned_entries",
+                                       "skipped", "errors")} | {
+        "truncated": scan["incomplete"],
+        "total_is_lower_bound": scan["incomplete"]}
+
+
+def _calendar_directory_changed(native, info: dict) -> bool:
+    return _calendar_handle_info(native, info["handle"])["modified"] != info["modified"]
+
+
+def _folder_brief(folder: Path, native, budget: dict, limit: int = 0) -> dict:
+    """Calendar-only bounded, nonrecursive observation with held directory parent."""
+    scan = _calendar_scan_state()
+    scan["deadline"] = budget["deadline"]
+    total = size = 0
+    files = []
+    with _calendar_lock_entry(native, folder, True, _calendar_observe(folder), scan) as directory:
+        try:
+            with os.scandir(folder) as entries:
+                while True:
+                    scan["remaining"] = budget["remaining"]
+                    if not _calendar_can_scan(scan, scan["scanned_entries"],
+                                               _CALENDAR_MAX_DAY_ENTRIES,
+                                               "day_entry_budget"):
+                        break
+                    try:
+                        entry = next(entries)
+                    except StopIteration:
+                        break
+                    scan["scanned_entries"] += 1
+                    budget["remaining"] -= 1
+                    if not _calendar_component(entry.name):
+                        _calendar_mark(scan, "unsafe_entry", skipped=1)
+                        continue
+                    path = folder / entry.name
+                    try:
+                        observed = _calendar_observe(path)
+                        if observed.st_file_attributes & 0x400:
+                            _calendar_mark(scan, "reparse_entry", skipped=1)
+                            continue
+                        if observed.st_file_attributes & 0x10:
+                            continue
+                        with _calendar_lock_entry(native, path, False, observed, scan) as info:
+                            stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(
+                                info["modified"] / 10000000 - 11644473600))
+                            item = {"name": entry.name, "size": info["size"], "mtime": stamp}
+                        total += 1
+                        size += info["size"]
+                        if limit:
+                            files.append(item)
+                            files.sort(key=lambda row: row["name"])
+                            if len(files) > limit:
+                                files.pop()
+                    except (OSError, ValueError, OverflowError):
+                        _calendar_mark(scan, "entry_unreadable_or_changed", skipped=1)
         except OSError:
-            pass
-    return len(entries), size
+            _calendar_mark(scan, "day_scan_failed")
+        if _calendar_directory_changed(native, directory):
+            _calendar_mark(scan, "directory_changed")
+    result = {"files": files, "total": total, "size": size,
+              **_calendar_scan_flags(scan)}
+    result["truncated"] = scan["incomplete"] or (bool(limit) and total > len(files))
+    return result
+
+
+def _calendar_finish(result: dict, collection: str) -> dict:
+    # Bound the exact complete DTO before server privacy cleaning/enveloping;
+    # the HTTP layer retains its separate final response-size guard.
+    def encoded_size():
+        return len(json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+
+    if encoded_size() <= _CALENDAR_MAX_RESPONSE_BYTES:
+        return result
+    items = result[collection]
+    result["limited"] = result["incomplete"] = result["truncated"] = True
+    if "response_size_budget" not in result["errors"]:
+        result["errors"] = (result["errors"] + ["response_size_budget"])[-16:]
+    if collection == "days":
+        result["total_is_lower_bound"] = True
+    low, high, best = 0, len(items), -1
+    while low <= high:
+        middle = (low + high) // 2
+        result[collection] = items[:middle]
+        if collection == "days":
+            result["total"] = middle
+        if encoded_size() <= _CALENDAR_MAX_RESPONSE_BYTES:
+            best, low = middle, middle + 1
+        else:
+            high = middle - 1
+    if best < 0:
+        raise ValueError("日历响应超过安全大小限制")
+    result[collection] = items[:best]
+    if collection == "days":
+        result["total"] = best
+    if encoded_size() > _CALENDAR_MAX_RESPONSE_BYTES:
+        raise ValueError("日历响应超过安全大小限制")
+    return result
 
 
 # ==================== 文件迁移（复用桌面合并语义，独立实现） ====================
