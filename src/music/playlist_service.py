@@ -612,6 +612,30 @@ def build_plan(platform: str, songs: list[SourceSong], playlist_name: str, *,
             min_score=min_score, uncertain_score=uncertain_score,
             search_limit=search_limit,
         )
+        if platform == "5sing" and item.target and item.status in ("matched", "uncertain"):
+            # Resolve the native key while the user can still review the plan.
+            # Execution and journal fingerprints must never re-match a shared hash.
+            try:
+                candidates = writer.preview_native_candidates([item.target])
+                if len(candidates) != 1:
+                    raise ParseChangedError("5sing 曲目标识无法核对", platform=platform, phase="plan")
+                item.target = writer.normalize_native_song(candidates[0])
+                if (item.target.extra or {}).get("fivesing_preview_resolved") is True:
+                    # A native search can pick a different recording/version.
+                    # Score the actual candidate shown for confirmation.
+                    item.score = match_score(source, item.target)
+                    item.candidates = [(item.target, item.score)]
+                    if item.score >= min_score:
+                        item.status, item.note = "matched", "已核对 5sing 原生歌曲"
+                    elif item.score >= uncertain_score:
+                        item.status, item.note = "uncertain", "原生歌曲相似度不足，需人工确认"
+                    else:
+                        item.target, item.status = None, "missing"
+                        item.note = "未找到足够相似的 5sing 原生歌曲"
+            except PlaylistWriteError:
+                item.target = None
+                item.status = "missing"
+                item.note = "无法核对 5sing 原生曲目标识，请重新预览"
         if item.target and item.status in ("matched", "uncertain"):
             previous = used_ids.get(item.target.song_id)
             if previous:
@@ -642,13 +666,22 @@ def apply_plan(plan: PlatformPlan, cookie: dict[str, str], *,
                resume: dict | None = None,
                cancel=None) -> ApplyResult:
     selected = plan.selected(include_uncertain)
+    if plan.platform == "5sing":
+        # Deterministic normalization only. Legacy or hand-built unresolved
+        # plans fail before creating a playlist or making any remote write.
+        normalized = [plan.writer.normalize_native_song(item.target) for item in selected]
+        if len({song.song_id for song in normalized}) != len(normalized):
+            raise ParseChangedError("5sing 计划存在重复曲目，请重新预览",
+                                    platform="5sing", phase="plan")
+        for item, song in zip(selected, normalized):
+            item.target = song
     binding = None
     if journal_metadata is not None:
         # Opt-in v1 metadata is owned here; callers cannot override result fields
         # or supply a fingerprint for a different effective selection.
         if not journal_path:
             raise ValueError("恢复日志绑定需要有效日志路径")
-        if (plan.platform not in ("netease", "qq") or not isinstance(journal_metadata, dict)
+        if (plan.platform not in ("netease", "qq", "5sing") or not isinstance(journal_metadata, dict)
                 or set(journal_metadata) != {"account_id", "preview_report"}):
             raise ValueError("恢复日志绑定参数无效")
         account_id = journal_metadata["account_id"]

@@ -313,6 +313,30 @@ def preview(payload: dict, on_log=None, is_cancelled=None) -> dict:
     }
 
 
+def _journal_identity(platform: str, cookie: dict) -> dict:
+    """Read-only proof for a new journal; never refresh App credentials."""
+    try:
+        if platform == "kugou":
+            from music.kugou_app_auth import recovery_identity
+            return recovery_identity()
+        if platform == "kuwo":
+            from music.kuwo_app_auth import recovery_identity
+            return recovery_identity()
+        if platform == "5sing":
+            from tracker.whoami import fivesing_identity as verify
+        elif platform == "qq":
+            from tracker.whoami import qq_identity as verify
+        elif platform == "netease":
+            from tracker.whoami import netease_identity as verify
+        else:
+            return {}
+        identity = verify("; ".join(f"{key}={value}" for key, value in cookie.items()))
+        return identity if isinstance(identity, dict) else {}
+    except Exception:
+        # No raw response, account material or exception text enters UI/logs.
+        return {}
+
+
 def apply(payload: dict, on_log=None, is_cancelled=None) -> dict:
     log = on_log or (lambda _msg: None)
     _prune()
@@ -361,7 +385,18 @@ def apply(payload: dict, on_log=None, is_cancelled=None) -> dict:
         journal = report_dir / f"journal_{plan.platform}.json"
         binding = None
         execution = {}
-        if plan.platform in ("netease", "qq"):
+        if plan.platform in ("netease", "qq", "kugou", "kuwo", "5sing"):
+            if plan.platform == "5sing":
+                try:
+                    normalized = [(item, plan.writer.normalize_native_song(item.target))
+                                  for item in plan.selected(include_uncertain)]
+                    for item, song in normalized:
+                        item.target = song
+                except Exception:
+                    results.append({"platform": plan.platform, "platform_name": plan.platform_name,
+                                    "playlist_name": plan.playlist_name,
+                                    "stopped": "5sing 曲目标识无法核对，未开始创建或添加；请重新预览"})
+                    continue
             # Capture the effective selection after manual checkboxes and the
             # include-uncertain option, preserving the earlier matching preview.
             effective = plan.to_dict()
@@ -379,10 +414,7 @@ def apply(payload: dict, on_log=None, is_cancelled=None) -> dict:
                 log(f"{plan.platform_name}实际执行计划报告保存失败，已跳过本平台")
                 continue
             execution["execution_preview_report"] = Path(execution_report).name
-            from tracker.whoami import netease_identity, qq_identity
-
-            verify_identity = qq_identity if plan.platform == "qq" else netease_identity
-            identity = verify_identity("; ".join(f"{key}={value}" for key, value in cookie.items()))
+            identity = _journal_identity(plan.platform, cookie)
             encrypted_id = identity.get("encrypted_account_id")
             qq_verified = (plan.platform != "qq" or
                            (isinstance(encrypted_id, str) and 0 < len(encrypted_id) <= 256
@@ -393,6 +425,9 @@ def apply(payload: dict, on_log=None, is_cancelled=None) -> dict:
             else:
                 log(f"{plan.platform_name}原账号标识未能验证，本次执行日志将无法自动恢复")
             execution["resume_bound"] = binding is not None
+            if plan.platform not in ("netease", "qq"):
+                execution["resume_block_reason"] = plan.writer.recovery_block_reason
+                log(f"{plan.platform_name}日志恢复执行受阻：{plan.writer.recovery_block_reason}")
         try:
             result = service.apply_plan(
                 plan, cookie,

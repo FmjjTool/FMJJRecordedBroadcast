@@ -35,6 +35,9 @@ PL_SVC = "http://nplserver.kuwo.cn/pl.svc"
 # 抓包得到的 PC 客户端标识（设备号与版本串，不含凭据）
 KUWO_DEVID = "1955031"
 KUWO_PROD = "MUSIC_9.6.0.0_W1"
+RECOVERY_BLOCK_REASON = (
+    "酷我恢复尚缺经核实的 App 只读身份、歌单归属与完整快照、HTTPS 写入协议，已阻断恢复写入"
+)
 
 
 def _req_id() -> str:
@@ -57,6 +60,8 @@ class KuwoPlaylistWriter(BasePlaylistWriter):
     experimental = True
     note = "App 扫码后走客户端 pl3 协议建单/加歌（已实测）；网页建单接口已下线"
     batch_size = 50
+    recovery_supported = False
+    recovery_block_reason = RECOVERY_BLOCK_REASON
 
     def _headers(self, cookie: dict[str, str]) -> dict[str, str]:
         headers = {

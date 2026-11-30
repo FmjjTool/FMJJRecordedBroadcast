@@ -685,6 +685,107 @@ def _kugou(cookie: str) -> dict:
     return {"ok": False, "username": ""}
 
 
+def fivesing_identity(raw: str, *, transport=None, deadline: float | None = None) -> dict:
+    """Read the official 5sing self identity without reading or saving state.
+
+    Official globals.js consumes checkStatus.isLogin and checkStatus.id.  Local
+    account-looking fields, nicknames and the legacy display probe are not an
+    identity authority.  Unavailable responses remain unknown, never logged in.
+    """
+    import json
+    import math
+    import re
+    import time
+
+    import httpx
+
+    def result(ok=None, reason="parse_changed", account_id=""):
+        return {"ok": ok, "account_id": account_id, "reason": reason}
+
+    def unique_object(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate response field")
+            obj[key] = value
+        return obj
+
+    def reject_constant(_value):
+        raise ValueError("invalid JSON constant")
+
+    if (not isinstance(raw, str) or not raw.strip() or len(raw) > 65536
+            or not raw.isascii()
+            or any(ord(char) < 32 or ord(char) == 127 for char in raw)):
+        return result(False, "auth_required")
+    now = time.monotonic()
+    if deadline is not None and (type(deadline) not in (int, float)
+                                 or type(deadline) is float and not math.isfinite(deadline)):
+        return result()
+    deadline = min(now + 20.0, deadline) if deadline is not None else now + 20.0
+    if now >= deadline:
+        return result(reason="network_error")
+    try:
+        timeout = min(5.0, deadline - now)
+        with httpx.Client(timeout=httpx.Timeout(timeout, connect=timeout),
+                          follow_redirects=False, verify=True, trust_env=False,
+                          transport=transport) as client:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return result(reason="network_error")
+            with client.stream(
+                "GET", "https://5sservice.kugou.com/user/checkstatus",
+                timeout=httpx.Timeout(min(5.0, remaining)),
+                headers={"Cookie": raw, "Referer": "https://5sing.kugou.com/",
+                         "Accept": "application/json", "Accept-Encoding": "identity"},
+            ) as response:
+                if time.monotonic() >= deadline:
+                    return result(reason="network_error")
+                if response.status_code in (401, 403):
+                    return result(False, "auth_required")
+                if response.status_code == 429:
+                    return result(reason="rate_limited")
+                if response.status_code != 200:
+                    return result(reason="network_error")
+                media = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                if media != "application/json" and not (
+                        media.startswith("application/") and media.endswith("+json")):
+                    return result()
+                if response.headers.get("content-encoding", "").strip().lower() not in ("", "identity"):
+                    return result()
+                length = response.headers.get("content-length")
+                if length is not None and (not re.fullmatch(r"[0-9]{1,10}", length)
+                                          or int(length) > 1024 * 1024):
+                    return result()
+                body = bytearray()
+                for chunk in response.iter_bytes():
+                    if time.monotonic() >= deadline:
+                        return result(reason="network_error")
+                    if len(body) + len(chunk) > 1024 * 1024:
+                        return result()
+                    body.extend(chunk)
+                if time.monotonic() >= deadline:
+                    return result(reason="network_error")
+        data = json.loads(body.decode("utf-8"), object_pairs_hook=unique_object,
+                          parse_constant=reject_constant)
+        if not isinstance(data, dict):
+            return result()
+        if data.get("isLogin") is False:
+            return result(False, "auth_required")
+        if data.get("isLogin") is not True:
+            return result()
+        account_id = data.get("id")
+        if type(account_id) not in (int, str):
+            return result()
+        account_id = str(account_id)
+        if not re.fullmatch(r"[1-9][0-9]{0,19}", account_id):
+            return result()
+        return result(True, "", account_id)
+    except httpx.HTTPError:
+        return result(reason="network_error")
+    except (ValueError, TypeError, RecursionError, httpx.StreamError):
+        return result()
+
+
 def _five_checkstatus(cookie: str) -> dict | None:
     """5sing 站内登录态接口（页面自己用的那个）。不可达返回 None。"""
     import requests

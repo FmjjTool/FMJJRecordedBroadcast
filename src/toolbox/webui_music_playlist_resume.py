@@ -31,24 +31,33 @@ _PREVIEWS: dict[str, dict] = {}
 _BLOCKERS = {
     "netease": "",
     "qq": "",
-    "kugou": "现有适配器可能刷新认证并保存会话缓存，恢复写入已阻断",
-    "kuwo": "现有接口无法证明当前已认证账号与目标歌单归属",
-    "5sing": "现有接口未提供可核对的稳定账号标识与目标歌单归属",
+    "kugou": "酷狗服务端账号核验契约未确认，恢复写入已阻断",
+    "kuwo": "酷我账号核验、归属及安全写入契约未确认，恢复写入已阻断",
+    "5sing": "5sing 安全写入及回执契约未确认，恢复写入已阻断",
 }
+
+
+def _platform_block_reason(platform: str) -> str:
+    if platform in ("netease", "qq"):
+        return ""
+    # Adapter contracts are the single source for current platform gaps.
+    # A class flag alone never enables a new remote-writing implementation.
+    reason = getattr(_writer(platform), "recovery_block_reason", "")
+    return reason or _BLOCKERS[platform]
 
 
 def capabilities() -> list[dict]:
     return [{"platform": platform, "supported": not bool(reason),
              "can_apply": not bool(reason),
              "reason": reason or "须有原计划指纹及原账号标识，并通过实时归属与完整曲目核对"}
-            for platform, reason in _BLOCKERS.items()]
+            for platform in _BLOCKERS for reason in [_platform_block_reason(platform)]]
 
 
 def options() -> dict:
     """List bounded report basenames without reading report bodies or creating folders."""
     result = {"preview_reports": [], "journal_reports": [],
               "platforms": capabilities(), "truncated": False,
-              "note": "网易云和QQ音乐支持经原计划、账号、归属及完整曲目核验后恢复；QQ音乐仅恢复缺失的计划前缀，旧日志缺少绑定信息时仅可查看。"}
+              "note": "网易云和QQ音乐支持核验后恢复；QQ音乐仅恢复缺失的计划前缀。5sing新绑定日志可只读核对账号和归属，恢复写入仍受阻；旧日志不补绑定。"}
     try:
         root = _report_root()
     except ValueError:
@@ -201,7 +210,8 @@ def _validate(preview: dict, journal: dict) -> dict:
     saved_hash = journal.get("plan_sha256")
     if saved_hash is not None and saved_hash != plan_hash:
         raise ValueError("日志原计划指纹与所选预览不一致")
-    reasons = [_BLOCKERS[platform]] if _BLOCKERS[platform] else []
+    platform_reason = _platform_block_reason(platform)
+    reasons = [platform_reason] if platform_reason else []
     if saved_hash is None:
         reasons.append("历史日志未保存原计划指纹，无法证明原始执行计划绑定")
     if platform == "netease":
@@ -210,7 +220,11 @@ def _validate(preview: dict, journal: dict) -> dict:
     elif platform == "qq":
         if not _numeric_id(playlist_id) or any(not _qq_song_id(value) for value in selected_ids):
             raise ValueError("QQ音乐歌单或歌曲 ID 格式无效")
-    if platform in ("netease", "qq"):
+    elif platform == "5sing":
+        if (re.fullmatch(r"[0-9a-f]{24}", playlist_id) is None
+                or any(not _fivesing_song_id(value) for value in selected_ids)):
+            raise ValueError("5sing 歌单或原生歌曲 ID 格式无效，请重新预览")
+    if platform in ("netease", "qq", "5sing"):
         if not _numeric_id(journal.get("account_id")):
             reasons.append("日志未保存有效原账号标识，无法证明原执行账号绑定")
     return {"platform": platform, "playlist_name": name, "playlist_id": playlist_id,
@@ -219,7 +233,7 @@ def _validate(preview: dict, journal: dict) -> dict:
             "selected_count": len(selected), "already_added": len(added),
             "remaining": len(selected) - len(added), "plan_sha256": plan_hash,
             "plan_binding_verified": saved_hash is not None,
-            "supported": not bool(_BLOCKERS[platform]), "can_apply": False,
+            "supported": platform in ("netease", "qq"), "can_apply": False,
             "account_verified": False, "ownership_verified": False,
             "block_reasons": reasons, "block_reason": "；".join(reasons)}
 
@@ -231,6 +245,10 @@ def _numeric_id(value) -> bool:
 
 def _qq_song_id(value) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9]{1,64}", value) is not None
+
+
+def _fivesing_song_id(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"(?:yc|fc|bz)\$[1-9][0-9]{0,19}", value) is not None
 
 
 def _encrypted_id(value) -> bool:
@@ -251,6 +269,11 @@ def _get_session(platform: str = "netease") -> tuple[dict, dict]:
         from tracker.whoami import qq_identity
 
         raw, verify = get_cookie("qq"), qq_identity
+    elif platform == "5sing":
+        from auth import get_cookie
+        from tracker.whoami import fivesing_identity
+
+        raw, verify = get_cookie("5sing"), fivesing_identity
     else:
         raise ValueError("此平台暂不支持日志恢复")
     jar = parse_cookie_string(raw)
@@ -276,13 +299,25 @@ def _writer(platform: str = "netease"):
     if platform == "qq":
         from music.playlist.qq import QQPlaylistWriter
         return QQPlaylistWriter()
+    if platform == "kugou":
+        from music.playlist.kugou import KugouPlaylistWriter
+        return KugouPlaylistWriter()
+    if platform == "kuwo":
+        from music.playlist.kuwo import KuwoPlaylistWriter
+        return KuwoPlaylistWriter()
+    if platform == "5sing":
+        from music.playlist.fivesing import FiveSingPlaylistWriter
+        return FiveSingPlaylistWriter()
     raise ValueError("此平台暂不支持日志恢复")
 
 
 def _snapshot(writer, details: dict, jar: dict, identity: dict, *, check_logged: bool = True) -> dict:
-    snapshot = writer.playlist_snapshot(details["playlist_id"], jar)
+    snapshot = writer.playlist_snapshot(
+        details["playlist_id"], jar, **({"account_id": identity["account_id"]}
+                                       if details["platform"] == "5sing" else {}))
     ids = snapshot.get("song_ids")
-    valid_song_id = _qq_song_id if details["platform"] == "qq" else _numeric_id
+    valid_song_id = (_qq_song_id if details["platform"] == "qq" else
+                     _fivesing_song_id if details["platform"] == "5sing" else _numeric_id)
     if (snapshot.get("complete") is not True or not isinstance(ids, list)
             or any(not valid_song_id(value) for value in ids) or len(ids) != len(set(ids))):
         raise ValueError("无法核对完整歌单，恢复已停止；请重新核对")
@@ -364,14 +399,19 @@ def preview_resume(payload: dict, on_log=None, is_cancelled=None) -> dict:
     journal, journal_hash = _read_report(root, payload["journal_report"], "journal")
     details = _validate(preview, journal)
     binding = {}
-    if details["supported"] and not details["block_reasons"]:
+    readonly_fivesing = (details["platform"] == "5sing"
+                         and details["plan_binding_verified"]
+                         and _numeric_id(journal.get("account_id"))
+                         and details["block_reasons"] == [_platform_block_reason("5sing")])
+    if (details["supported"] and not details["block_reasons"]) or readonly_fivesing:
         try:
             jar, identity = _get_session(details["platform"])
             _same_account(identity, journal["account_id"])
             snapshot = _snapshot(_writer(details["platform"]), details, jar, identity)
             if details["platform"] == "qq":
                 _qq_missing_prefix(details, snapshot["song_ids"])
-            details.update(account_verified=True, ownership_verified=True, can_apply=True)
+            details.update(account_verified=True, ownership_verified=True,
+                           can_apply=details["supported"])
             present = set(snapshot["song_ids"])
             for row in details["rows"]:
                 row["live_status"] = "present" if row["song_id"] in present else "missing"
@@ -442,6 +482,10 @@ def _execute(cached: dict, details: dict, log, cancelled) -> dict:
     from music.models import SongInfo
 
     platform = details["platform"]
+    if platform not in ("netease", "qq"):
+        # Defence at the actual execution boundary, independent of UI, cached
+        # capability fields and future adapter metadata changes.
+        raise ValueError("此平台的恢复写入契约尚未核实，执行已阻断")
     writer = _writer(platform)
     prepend = platform == "qq"
     present = set(cached["present"])

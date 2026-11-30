@@ -541,7 +541,7 @@
       busy = true; sync();
       confirmTargets(h, '恢复歌单', [
         chosen.playlist_name + '（' + chosen.playlist_id + '）',
-        '将向此' + (chosen.platform === 'qq' ? 'QQ音乐' : '网易云') + '歌单添加 '
+        '将向此' + ({ qq: 'QQ音乐', netease: '网易云音乐', kugou: '酷狗音乐', kuwo: '酷我音乐', '5sing': '5sing' }[chosen.platform] || chosen.platform) + '歌单添加 '
           + chosen.remaining + ' 首实时缺失曲目；不新建、不排序、不回填活动文档。',
         '每批回读确认；取消保留已确认结果，未知响应停止且不会自动重试。'
       ], '确认恢复').then(function (confirmed) {

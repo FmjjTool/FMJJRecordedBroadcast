@@ -21,7 +21,8 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
 
-from .playlist.base import AuthRequiredError
+from .playlist.base import AuthRequiredError, ParseChangedError
+from .playlist.kugou import RECOVERY_BLOCK_REASON
 
 SALT = "OIlwieks28dk2k092lksi2UIkp"
 APPID = 1005
@@ -43,6 +44,17 @@ def session_path() -> Path:
     from toolbox.config_manager import get_config_dir
 
     return get_config_dir() / "kugou_app_session.json"
+
+
+def recovery_identity(*, transport: httpx.BaseTransport | None = None) -> dict:
+    """恢复入口：服务端身份契约未核实前拒绝，不读取或刷新任何登录态。
+
+    本地账号字段、缓存存在及网页登录身份均不能证明 App 会话的服务端身份。
+    保留 transport 注入契约，但在该缺口补齐前不发请求，也不调用旧换票链路。
+    """
+    raise ParseChangedError(
+        RECOVERY_BLOCK_REASON, platform="kugou", phase="recovery_identity",
+    )
 
 
 def _md5(text: str) -> str:

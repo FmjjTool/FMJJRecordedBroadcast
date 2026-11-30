@@ -35,6 +35,9 @@ SIGN_SALT = "OIlwieks28dk2k092lksi2UIkp"
 APPID = "1005"
 CLIENTVER = "20489"
 ANDROID_UA = "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi"
+RECOVERY_BLOCK_REASON = (
+    "酷狗恢复尚缺已核实的服务端身份及完整歌单快照契约，已阻断恢复写入"
+)
 
 
 def _stringify(value) -> str:
@@ -76,6 +79,8 @@ class KugouPlaylistWriter(BasePlaylistWriter):
     platform = "kugou"
     platform_name = "酷狗音乐"
     verified = False
+    recovery_supported = False
+    recovery_block_reason = RECOVERY_BLOCK_REASON
     note = "云歌单需 App 扫码 token；网页登录态返回 20017，App token 已实测 16/16 加歌"
     batch_size = 10
 

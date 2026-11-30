@@ -11,17 +11,20 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import time
 from pathlib import Path
 
 import httpx
 
-from .playlist.base import AuthRequiredError
+from .playlist.base import AuthRequiredError, UnsupportedPlatformError
+from .playlist.kuwo import RECOVERY_BLOCK_REASON
 
 BASE = "https://i.kuwo.cn"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
 HINT = "请到「账号与登录 → 登录状态 → 酷我」点「App扫码」，用酷我 App 扫码登录后再试"
+_MAX_SESSION_BYTES = 64 * 1024
 
 
 def session_path() -> Path:
@@ -31,14 +34,70 @@ def session_path() -> Path:
 
 
 def load_session() -> dict:
+    """只读已保存会话，不探写目录；本地字段不代表服务端认证或归属。"""
+    from toolbox.config_manager import get_config_dir_readonly
+
     try:
-        with session_path().open("r", encoding="utf-8") as stream:
-            data = json.load(stream)
-    except (OSError, json.JSONDecodeError):
+        path = get_config_dir_readonly() / "kuwo_app_session.json"
+        for candidate in (path, *path.parents):
+            info = candidate.lstat()
+            if (stat.S_ISLNK(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & 0x400):
+                return {}
+        before = path.lstat()
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                or not 0 < before.st_size <= _MAX_SESSION_BYTES):
+            return {}
+        with path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if _session_stamp(opened) != _session_stamp(before):
+                return {}
+            raw = stream.read(_MAX_SESSION_BYTES + 1)
+            after = os.fstat(stream.fileno())
+        if (len(raw) > _MAX_SESSION_BYTES
+                or _session_stamp(opened) != _session_stamp(after)
+                or _session_stamp(after) != _session_stamp(path.lstat())):
+            return {}
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object,
+                          parse_constant=_reject_constant)
+    except (OSError, UnicodeError, ValueError, TypeError, RecursionError):
         return {}
-    if not isinstance(data, dict) or not data.get("sid"):
+    if not isinstance(data, dict):
         return {}
-    return data
+    uid, sid = data.get("uid"), data.get("sid")
+    if type(uid) not in (str, int):
+        return {}
+    uid = str(uid)
+    if (not uid.isascii() or not uid.isdecimal() or uid.startswith("0")
+            or not 0 < len(uid) <= 20 or not isinstance(sid, str)
+            or not 0 < len(sid) <= 4096 or sid.casefold() in ("none", "null")
+            or any(not 33 <= ord(character) <= 126 for character in sid)):
+        return {}
+    return {**data, "uid": uid, "sid": sid}
+
+
+def _session_stamp(info) -> tuple:
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate session field")
+        result[key] = value
+    return result
+
+
+def _reject_constant(_value):
+    raise ValueError("invalid session number")
+
+
+def recovery_identity(*, transport=None) -> dict:
+    """未核实只读身份契约前固定拒绝；不读取、刷新或保存任何会话。"""
+    raise UnsupportedPlatformError(
+        RECOVERY_BLOCK_REASON, platform="kuwo", phase="auth",
+    ) from None
 
 
 def save_session(uid: str, sid: str) -> None:
