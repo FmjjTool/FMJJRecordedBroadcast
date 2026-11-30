@@ -41,69 +41,118 @@ class _QuotaFile:
     """Exclusive output sink; reserve growth before each write under one lock."""
     def __init__(self, job, path):
         self._job = job
-        target = Path(os.path.abspath(path))
-        base = Path(os.path.abspath(job.workspace))
-        try:
-            relative = target.relative_to(base)
-        except ValueError:
-            raise JobLimitError("任务产物必须位于任务目录内") from None
-        if not relative.parts:
-            raise JobLimitError("任务产物不是普通文件")
-        parent = base
-        for part in (None, *relative.parts[:-1]):
-            if part is not None:
-                parent /= part
-            info = parent.lstat()
-            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or
-                    getattr(info, "st_file_attributes", 0) & 0x400):
-                raise JobLimitError("任务目录不允许链接")
+        self._closed = True
+        self._handle = None
         with job._disk_lock:
             job.checkpoint()
-            # Reserve the new directory entry as well as its future bytes.
             try:
+                target = Path(os.path.abspath(path))
+                base = Path(os.path.abspath(job.workspace))
+                relative = target.relative_to(base)
+                if not relative.parts:
+                    raise ValueError
+                parent = base
+                for part in (None, *relative.parts[:-1]):
+                    if part is not None:
+                        parent /= part
+                    info = parent.lstat()
+                    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or
+                            getattr(info, "st_file_attributes", 0) & 0x400):
+                        raise ValueError
+                # Reserve the entry, then use an unbuffered handle: closing must
+                # never flush previously uncounted bytes after task completion.
                 _disk_usage(base, _MAX_JOB_DISK_BYTES, _MAX_WORKSPACE_ENTRIES - 1)
                 _disk_usage(job._storage_root or base, _MAX_RETAINED_DISK_BYTES,
                             _MAX_STORAGE_ENTRIES - 1)
-            except JobLimitError:
-                job._limit("disk")
-                raise JobLimitError(job.error) from None
-            self._handle = target.open("xb")
+                self._path = target
+                self._handle = target.open("xb", buffering=0)
+                self._verify_identity()
+            except (OSError, ValueError, TypeError, JobLimitError):
+                if self._handle is not None:
+                    try:
+                        self._handle.close()
+                    except OSError:
+                        pass
+                self._fail()
+            self._closed = False
+            job._outputs.add(self)
+
+    def _fail(self):
+        self._job._limit("output")
+        raise JobLimitError(self._job.error) from None
+
+    def _ensure_open(self):
+        if self._job._finished.is_set():
+            raise JobLimitError("任务已结束，不能再写入产物")
+        if self._closed:
+            self._fail()
+
+    def _verify_identity(self):
+        path = _artifact_path(self._path, self._job.workspace)
+        opened = os.fstat(self._handle.fileno())
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or
+                not os.path.samestat(opened, os.lstat(path))):
+            raise ValueError
 
     def write(self, data):
-        if type(data) not in (bytes, bytearray, memoryview):
-            raise TypeError("任务产物只接受字节")
         job = self._job
         with job._disk_lock:
+            self._ensure_open()
             job.checkpoint()
-            info = os.fstat(self._handle.fileno())
-            if info.st_nlink != 1:
-                job._limit("disk")
-                raise JobLimitError(job.error)
-            growth = max(0, self._handle.tell() + memoryview(data).nbytes - info.st_size)
             try:
+                if type(data) not in (bytes, bytearray, memoryview):
+                    raise TypeError
+                view = memoryview(data).cast("B")
+                self._verify_identity()
+                info = os.fstat(self._handle.fileno())
+                growth = max(0, self._handle.tell() + view.nbytes - info.st_size)
                 used = _disk_usage(job.workspace, _MAX_JOB_DISK_BYTES, _MAX_WORKSPACE_ENTRIES)
                 total = _disk_usage(job._storage_root or job.workspace,
                                     _MAX_RETAINED_DISK_BYTES, _MAX_STORAGE_ENTRIES)
                 if growth > min(_MAX_JOB_DISK_BYTES - used, _MAX_RETAINED_DISK_BYTES - total):
-                    raise JobLimitError("任务目录字节配额超过上限")
-            except JobLimitError:
-                job._limit("disk")
-                raise JobLimitError(job.error) from None
-            result = self._handle.write(data)
-            self._handle.flush()
-            return result
+                    raise JobLimitError
+                written = 0
+                while written < view.nbytes:
+                    job.checkpoint()
+                    part = view[written:written + 1024 * 1024]
+                    count = self._handle.write(part)
+                    if type(count) is not int or not 0 < count <= part.nbytes:
+                        raise OSError
+                    written += count
+                self._handle.flush()
+                job.checkpoint()
+                return written
+            except (OSError, ValueError, TypeError, JobLimitError):
+                self._fail()
+
+    def _position(self, method, *args):
+        with self._job._disk_lock:
+            self._ensure_open()
+            try:
+                return getattr(self._handle, method)(*args)
+            except (OSError, ValueError, TypeError):
+                self._fail()
 
     def seek(self, *args):
-        return self._handle.seek(*args)
+        return self._position("seek", *args)
 
     def tell(self):
-        return self._handle.tell()
+        return self._position("tell")
 
     def flush(self):
-        return self._handle.flush()
+        return self._position("flush")
 
     def close(self):
-        return self._handle.close()
+        with self._job._disk_lock:
+            if self._closed:
+                return
+            self._closed = True
+            try:
+                self._handle.close()
+            except (OSError, ValueError):
+                self._fail()
+            finally:
+                self._job._outputs.discard(self)
 
     def __enter__(self):
         return self
@@ -284,6 +333,7 @@ class Job:
     _state_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _disk_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _storage_root: Path | None = field(default=None, init=False, repr=False)
+    _outputs: set = field(default_factory=set, init=False, repr=False)
 
     @property
     def active(self):
@@ -325,6 +375,8 @@ class Job:
 
     def checkpoint(self):
         """Cooperative boundary for producers before each external side effect."""
+        if self._finished.is_set():
+            raise JobLimitError("任务已结束，不能再写入产物")
         self.check_limits()
         if self.cancel_requested:
             raise JobCancelled()
@@ -374,13 +426,17 @@ class Job:
         self.files.append(target)
 
     def public(self) -> dict:
+        active = self.active
         payload = {
             "id": self.id, "kind": self.kind, "status": self.status,
             "message": self.message, "progress": self.progress,
             "result": _copy_result(self.result), "error": self.error,
             "logs": self.logs[-100:], "created": self.created,
         }
-        if self.status == "done" and self.files:
+        if active and self._storage_root is not None and self.status in ("done", "error", "cancelled"):
+            payload["status"] = "stopping" if self.cancel_requested else "running"
+            payload["message"] = "正在停止；等待当前操作退出" if self.cancel_requested else "正在执行"
+        if not active and self.status == "done" and self.files:
             payload["download"] = f"/api/jobs/{self.id}/download"
             payload["files"] = [path.name for path in self.files]
         return public_payload(payload)
@@ -444,6 +500,7 @@ class JobManager:
 
     def _run(self, job: Job, fn) -> None:
         monitor = None
+        completed = False
         try:
             job.status = "running"
             job.log("开始执行")
@@ -477,9 +534,7 @@ class JobManager:
             else:
                 # Also recheck receipts assigned and then mutated by the worker.
                 job._check_result()
-                job.progress = 1.0
-                job.message = "已完成"
-                job.status = "done"
+                completed = True
         except JobLimitError:
             job._limit(job._limit_reason or "resource")
         except JobResultError:
@@ -497,15 +552,34 @@ class JobManager:
             job.status = "error"
             _log.error("WebUI task failed; error_type=%s", type(exc).__name__)
         finally:
-            with job._state_lock:
-                if not job._limit_reason and time.monotonic() >= job._deadline:
-                    job._limit("deadline")
-                if job._limit_reason:
-                    job.result = None
-                    job.files = []
-                    job.status = "error"
-                    job.message = "资源限制校验失败"
-                job._finished.set()
+            # Serialize completion against output open/write. A leaked sink
+            # invalidates the receipt and is revoked before releasing the slot.
+            with job._disk_lock:
+                outputs = tuple(job._outputs)
+                if outputs:
+                    job._limit("unclosed_output")
+                for output in outputs:
+                    try:
+                        output.close()
+                    except JobLimitError:
+                        pass
+                with job._state_lock:
+                    if not job._limit_reason and time.monotonic() >= job._deadline:
+                        job._limit("deadline")
+                    if job._limit_reason:
+                        job.result = None
+                        job.files = []
+                        job.status = "error"
+                        job.message = "资源限制校验失败"
+                    elif completed:
+                        if job.cancel_requested:
+                            job.status = "cancelled"
+                            job.message = "已取消"
+                        else:
+                            job.progress = 1.0
+                            job.message = "已完成"
+                            job.status = "done"
+                    job._finished.set()
             if monitor is not None and monitor.is_alive():
                 monitor.join(timeout=1)
             with self._lock:
@@ -547,7 +621,7 @@ class JobManager:
 
     def download(self, job_id: str) -> Path | None:
         job = self.get(job_id)
-        if job is None or job.status != "done" or not job.files:
+        if job is None or job.active or job.status != "done" or not job.files:
             return None
         try:
             job.check_limits()
