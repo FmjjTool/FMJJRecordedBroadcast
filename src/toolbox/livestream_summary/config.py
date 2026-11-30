@@ -11,6 +11,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -18,6 +19,7 @@ from pathlib import Path
 from toolbox.config_manager import (
     get_config_dir, load_convert_config, save_convert_config,
 )
+from toolbox.durable_io import atomic_write_json
 from .local_options import defaults as local_defaults, normalize_options
 
 CFG_BASE_URL = "livestream_summary_base_url"
@@ -99,6 +101,17 @@ def save_settings(settings: Settings) -> None:
 
 # ==================== API Key（本机加密，独立于 Cookie） ====================
 
+class EncryptionError(RuntimeError):
+    """安全保存不可用；错误文案不包含密钥或底层异常。"""
+
+
+class StorageError(OSError):
+    """存储拒绝或写入失败；不暴露路径、密钥与底层异常。"""
+
+
+_MAX_STORE_BYTES = 1024 * 1024
+
+
 def secret_path() -> Path:
     return get_config_dir() / "livestream_summary.json"
 
@@ -139,8 +152,9 @@ def _encrypt(text: str) -> str:
         from cryptography.fernet import Fernet
 
         return "enc:" + Fernet(_fernet_key()).encrypt(text.encode("utf-8")).decode("ascii")
-    except Exception:  # noqa: BLE001 - 加密库缺失时降级明文
-        return text
+    except Exception:  # noqa: BLE001 - 安全依赖或加密失败时拒绝保存
+        raise EncryptionError(
+            "安全保存失败：本机加密不可用，请检查依赖后重试") from None
 
 
 def _decrypt(text: str) -> str:
@@ -170,22 +184,54 @@ def has_api_key() -> bool:
     return bool(load_api_key())
 
 
+def _validate_store(path: Path, *, verify_encrypted: bool = True) -> None:
+    for candidate in (path, *path.parents):
+        if candidate.is_symlink() or getattr(os.path, "isjunction", lambda _p: False)(candidate):
+            raise ValueError("Unsafe storage path")
+    if not path.exists():
+        return
+    if not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError("Unsafe storage file")
+    with path.open("rb") as stream:
+        raw = stream.read(_MAX_STORE_BYTES + 1)
+    if len(raw) > _MAX_STORE_BYTES:
+        raise ValueError("Storage limit exceeded")
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("api_key"), str):
+        raise ValueError("Invalid storage data")
+    if verify_encrypted and data["api_key"].startswith("enc:") and not _decrypt(data["api_key"]):
+        raise ValueError("Unreadable encrypted data")
+
+
+def _store_payload(payload: dict) -> None:
+    try:
+        if len(json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8")) > _MAX_STORE_BYTES:
+            raise ValueError("Storage limit exceeded")
+        path = secret_path()
+        _validate_store(path)
+        atomic_write_json(path, payload)
+    except Exception:  # noqa: BLE001 - 失败不泄露路径、密钥或底层异常
+        raise StorageError(
+            "安全保存失败：存储不可用或已有数据异常，请检查后重试") from None
+
+
 def save_api_key(api_key: str) -> bool:
-    """保存 API Key；传空串等于清除。返回是否已加密。"""
+    """加密保存 API Key；失败抛 EncryptionError，传空串等于清除。"""
     api_key = str(api_key or "").strip()
-    path = secret_path()
     if not api_key:
         try:
-            path.unlink()
-        except OSError:
-            pass
+            path = secret_path()
+            _validate_store(path, verify_encrypted=False)
+            path.unlink(missing_ok=True)
+        except Exception:  # noqa: BLE001 - 清除失败不能伪报成功或泄露数据
+            raise StorageError(
+                "清除失败：存储不可用或已有数据异常，请检查后重试") from None
         return True
-    path.parent.mkdir(parents=True, exist_ok=True)
     encrypted = _encrypt(api_key)
     payload = {
         "api_key": encrypted,
         "encrypted": encrypted.startswith("enc:"),
         "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _store_payload(payload)
     return bool(payload["encrypted"])

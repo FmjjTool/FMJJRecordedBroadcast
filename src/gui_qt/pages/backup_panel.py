@@ -56,17 +56,17 @@ class BackupPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
 
-        self._caption(layout, "配置备份：工作目录与导出目录、账号名单与分组、"
-                              "弹幕姬 / 录制 / 音乐标签等页面设置；不含已获取资产、媒体文件与数据库快照。")
+        self._caption(layout, "配置备份：仅导出受支持的普通设置、工作目录与导出目录、"
+                              "公开追踪名单与分组；不含登录数据、服务密钥、资产或数据库快照。")
         self._caption(layout, "资产备份：资产数据库快照与统一导出目录全树；导入只补充缺失文件，"
                               "数据库按去重键合并，不删除本地多出的文件。")
-        self._caption(layout, "配置导出可能包含登录数据，请妥善保管；导入不接受登录数据，"
-                              "同名普通配置会被覆盖，重启后生效。资产导入取消或失败时保留已完成项目。")
+        self._caption(layout, "导出会排除未支持文件并过滤已知秘密字段；无法安全识别的设置会拒绝导出。"
+                              "服务密钥需重新配置；导入覆盖同名普通配置，重启后生效。资产导入取消或失败时保留已完成项目。")
 
         config_row = QHBoxLayout()
         config_row.setSpacing(6)
         config_row.addWidget(self._btn("导出配置…", self._export_config,
-                                       "把所有设置打包成 zip（不含已获取资产与媒体）"))
+                                       "把受支持的非秘密配置打包成 zip；不代表全部设置"))
         config_row.addWidget(self._btn("导入配置…", self._import_config,
                                        "导入不含登录数据的配置 zip，覆盖同名配置文件，重启后生效"))
         config_row.addStretch(1)
@@ -121,10 +121,13 @@ class BackupPanel(QWidget):
 
         def done(result, err):
             if err:
-                self.config_status.setText(f"导出失败：{err}")
-                self.app.toast(f"导出配置失败：{err}", "error")
+                text = "导出配置失败：无法安全生成备份，请检查路径或配置格式后重试"
+                self.config_status.setText(text)
+                self.app.toast(text, "error")
                 return
-            text = f"已导出 {result['files']} 个配置文件（{result['size_text']}）"
+            text = (f"已导出 {result['files']} 个受支持配置文件（{result['size_text']}）；"
+                    f"排除项 {result.get('excluded_files', 0)}，"
+                    f"过滤字段 {result.get('redacted_fields', 0)}")
             self.config_status.setText(text)
             self.app.toast(text, "success")
 

@@ -2,7 +2,7 @@
 """配置与资产备份：导出 / 导入。
 
 配置备份（zip 单文件）：
-  config/ 目录下的配置文件（设置/Cookie/账号列表/分组/弹幕姬配置等）
+  仅经安全策略支持的 JSON 设置、公开追踪账号列表与分组；不含登录数据和服务密钥。
   + dev 模式散落在模块旁的账号数据（music_account / tracker，打包后本就在 config/ 内）。
   排除资产库（collected.db / increment.db 归资产备份）、日志、缓存图片、SQLite 临时文件。
 
@@ -194,44 +194,273 @@ def _secret_path(parts) -> bool:
 
 # ==================== 配置导出 / 导入 ====================
 
-def _collect_config_entries() -> list:
-    """[(绝对路径, zip 内相对路径)]：config 目录扫描 + dev 散落账号数据。"""
+_CONFIG_EXPORT_PATHS = {
+    ("config.json",), ("music_accounts.json",), ("music_groups.json",),
+    ("accounts.json",), ("groups.json",), ("proxy", "settings.json"),
+}
+
+
+def _export_secret_key(key):
+    """Known credential fields, including legacy/camel-case spellings."""
+    normalized = re.sub(r"[^a-z0-9]", "", str(key).casefold())
+    return (any(word in normalized for word in (
+        "cookie", "token", "password", "passwd", "secret", "credential",
+        "authorization", "apikey", "privatekey", "accesskey", "session",
+        "storagestate", "localstorage", "encrypted", "encryptionkey"))
+        or normalized in {"auth", "headers", "requestheaders", "asrwhisperkey",
+                          "llmkey", "providerurl", "subscriptionurl"}
+        or normalized.endswith(("auth", "headers")))
+
+
+def _export_secret_path(parts):
+    return (_secret_path(parts) or any(
+        _export_secret_key(part) or any(word in str(part).casefold() for word in (
+            "profile", "snapshot", "backup", "storage_state"))
+        for part in parts))
+
+
+def _collect_config_entries(excluded=None) -> list:
+    """Read names only; never open unknown files or credential/profile trees."""
+    excluded = excluded if excluded is not None else [0]
     entries = []
     cfg = get_config_dir()
-    if cfg.is_dir():
-        for p in sorted(cfg.rglob("*")):
-            if not p.is_file():
-                continue
-            rel = p.relative_to(cfg)
-            if rel.parts[0] in _CONFIG_EXCLUDE_DIRS:
-                continue
-            if p.name in _CONFIG_EXCLUDE_FILES or p.suffix.lower() in _CONFIG_EXCLUDE_SUFFIXES:
-                continue
-            entries.append((p, ("config",) + rel.parts))
-    seen = {str(p.resolve()) for p, _ in entries}
+    _safe_target(cfg, (".config-export-root-check",))
+    pending = [(cfg, ())]
+    while pending:
+        directory, relative = pending.pop()
+        for p in sorted(directory.iterdir()):
+            rel = relative + (p.name,)
+            if rel == ("proxy",) and not _is_reparse(p) and p.is_dir():
+                pending.append((p, rel))
+            elif rel in _CONFIG_EXPORT_PATHS and not _export_secret_path(rel):
+                entries.append((_safe_target(cfg, rel), ("config",) + rel))
+            else:
+                # Pruned directories count as one excluded item: no traversal
+                # into profile/snapshot/provider trees just to count their files.
+                excluded[0] += 1
+    seen = {str(p.resolve()).casefold() for p, _ in entries}
     for mod, name in _MODULE_FILES:
         p = _module_file_path(mod, name)
-        if p.exists() and str(p.resolve()) not in seen:
-            entries.append((p, ("modules", mod, name)))
+        if p.exists() and str(p.resolve()).casefold() not in seen:
+            entries.append((_safe_target(p.parent, (p.name,)), ("modules", mod, name)))
+            seen.add(str(p.resolve()).casefold())
+    if len(entries) + 1 > _CONFIG_IMPORT_MAX_ENTRIES:
+        raise BackupError("配置条目数超过安全限额")
     return entries
 
 
+def _export_json_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise BackupError("配置 JSON 包含重复字段，未导出")
+        result[key] = value
+    return result
+
+
+def _export_bad_number(_value):
+    raise BackupError("配置 JSON 包含非有限数值，未导出")
+
+
+def _export_check_text(value):
+    """Reject opaque credentials; this is not a detector for arbitrary secrets."""
+    from urllib.parse import parse_qsl, urlsplit
+
+    stripped = value.strip()
+    if (re.search(r"(?i)(?:bearer|basic)\s+\S+|-----BEGIN [A-Z ]*PRIVATE KEY|"
+                  r"(?:api[ _-]?key|(?:access[ _-]?)?token|password|cookie|secret|authorization)[\"']?\s*[:=]", value)
+            or stripped.startswith(("dpapi:", "gAAAAA", "sk-"))):
+        raise BackupError("配置文本可能包含凭据，无法安全过滤，未导出")
+    if stripped.startswith(("{", "[")):
+        try:
+            encoded = json.loads(stripped)
+        except (ValueError, RecursionError):
+            encoded = None
+        if isinstance(encoded, (dict, list)):
+            raise BackupError("配置包含不支持的序列化文本，未导出")
+    for raw in re.findall(r"(?i)(?:https?|wss?|socks5h?)://[^\s<>\"']+", value):
+        try:
+            url = urlsplit(raw)
+            if url.username is not None or url.password is not None:
+                raise ValueError
+            if url.fragment and not (url.fragment.startswith("/") and "?" in url.fragment):
+                raise ValueError
+            # Public account identifiers are supported. Other query/fragment
+            # payloads may be signatures or service credentials and fail closed.
+            public = {"id", "uid", "mid", "sec_uid", "uin", "bvid"}
+            for query in (url.query, url.fragment.split("?", 1)[-1] if "=" in url.fragment else ""):
+                if any(k.casefold() not in public for k, _ in parse_qsl(query, keep_blank_values=True)):
+                    raise ValueError
+        except ValueError:
+            raise BackupError("配置 URL 可能包含凭据或不支持的参数，未导出") from None
+
+
+def _export_sanitize(value, redacted, budget, depth=0):
+    budget[0] += 1
+    if depth > 64 or budget[0] > 100_000:
+        raise BackupError("配置结构超过安全限额，未导出")
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if _export_secret_key(key):
+                redacted[0] += 1
+                continue
+            _export_check_text(key)
+            result[key] = _export_sanitize(item, redacted, budget, depth + 1)
+        return result
+    if isinstance(value, list):
+        return [_export_sanitize(item, redacted, budget, depth + 1) for item in value]
+    if isinstance(value, str):
+        _export_check_text(value)
+    return value
+
+
+def _export_payload(path, rel, redacted):
+    """Parse supported stores only; never emit unreviewed raw bytes."""
+    from .config_manager import DEFAULT_CONVERT_CONFIG_DICT, DEFAULT_RENAME_CONFIG_DICT
+
+    before = path.stat()
+    if (not stat.S_ISREG(before.st_mode) or before.st_nlink > 1
+            or before.st_size > _CONFIG_IMPORT_MAX_FILE):
+        raise BackupError("配置源不是普通单链接文件或超过安全限额")
+    with path.open("rb") as source:
+        opened = os.fstat(source.fileno())
+        if (_is_reparse(path) or opened.st_nlink > 1
+                or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)):
+            raise BackupError("配置源在读取前发生变化，未导出")
+        raw = source.read(_CONFIG_IMPORT_MAX_FILE + 1)
+    after = path.stat()
+    if (len(raw) > _CONFIG_IMPORT_MAX_FILE
+            or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+            != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)):
+        raise BackupError("配置源在读取时发生变化或超过安全限额")
+    try:
+        value = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_export_json_pairs,
+                           parse_constant=_export_bad_number)
+        value = _export_sanitize(value, redacted, [0])
+    except (ValueError, UnicodeError, RecursionError):
+        raise BackupError("配置 JSON 损坏或结构不受支持，未导出") from None
+    name = rel[-1]
+    if name == "config.json":
+        allowed = {"convert", "rename", "work_dir", "export_dir", "subtitle_formats"}
+        if not isinstance(value, dict) or set(value) - allowed:
+            raise BackupError("配置包含尚未支持的设置分区，未导出；原设置保持不变")
+        for section, defaults in (("convert", DEFAULT_CONVERT_CONFIG_DICT),
+                                  ("rename", DEFAULT_RENAME_CONFIG_DICT)):
+            current = value.get(section, {})
+            if not isinstance(current, dict) or set(current) - set(defaults):
+                raise BackupError("配置包含尚未支持的设置字段，未导出；原设置保持不变")
+            for key, item in current.items():
+                expected = defaults[key]
+                if expected is not None and type(item) is not type(expected):
+                    raise BackupError("配置字段类型不受支持，未导出")
+        if any(key in value and not isinstance(value[key], str)
+               for key in ("work_dir", "export_dir")):
+            raise BackupError("配置目录字段类型不受支持，未导出")
+        formats = value.get("subtitle_formats", [])
+        if not isinstance(formats, list) or any(not isinstance(item, str) for item in formats):
+            raise BackupError("配置格式列表不受支持，未导出")
+    elif name in {"accounts.json", "music_accounts.json"}:
+        allowed = {"name", "url", "platform", "kind", "group_id", "group_ids",
+                   "bilibili_mid", "douyin_sec_uid", "weibo_uid"}
+        if (not isinstance(value, list) or any(not isinstance(item, dict)
+                or set(item) - allowed for item in value)):
+            raise BackupError("追踪账号结构不受支持，未导出")
+        for item in value:
+            if any(not isinstance(v, str) for k, v in item.items() if k != "group_ids"):
+                raise BackupError("追踪账号字段类型不受支持，未导出")
+            groups = item.get("group_ids", [])
+            if not isinstance(groups, list) or any(not isinstance(v, str) for v in groups):
+                raise BackupError("追踪账号分组类型不受支持，未导出")
+    elif name in {"groups.json", "music_groups.json"}:
+        if not isinstance(value, dict) or any(not isinstance(v, str) for v in value.values()):
+            raise BackupError("追踪分组结构不受支持，未导出")
+    elif rel == ("config", "proxy", "settings.json"):
+        allowed = {"version", "enabled", "core_path", "core_mirror", "mixed_port",
+                   "api_port", "mode", "provider_kind", "group", "updated_at"}
+        if not isinstance(value, dict) or set(value) - allowed:
+            raise BackupError("代理设置结构不受支持，未导出")
+        for key, item in value.items():
+            expected = bool if key == "enabled" else int if key in {"version", "mixed_port", "api_port"} else str
+            if type(item) is not expected:
+                raise BackupError("代理设置字段类型不受支持，未导出")
+    else:
+        raise BackupError("此配置文件尚未支持安全导出")
+    return json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+
+
+def _export_destination(zip_path):
+    path = Path(zip_path).absolute()
+    if (path.suffix.casefold() != ".zip" or _secret_path((path.name,))
+            or _export_secret_key(path.name) or "profile" in path.name.casefold()):
+        raise BackupError("请选择普通 ZIP 文件作为配置备份目标")
+    path = _safe_target(path.parent, (path.name,))
+    protected = [get_config_dir().resolve()]
+    protected.extend(_module_file_path(mod, name).parent.resolve() for mod, name in _MODULE_FILES)
+    if any(path.is_relative_to(root) for root in protected):
+        raise BackupError("配置备份不能写入配置源或账号数据目录")
+    return path
+
+
 def export_config(zip_path: str) -> dict:
-    """导出配置到 zip（覆盖已存在文件）。返回 {files, bytes, size_text}。"""
-    entries = _collect_config_entries()
-    if not entries:
-        raise BackupError("没有可导出的配置文件")
-    total = sum(p.stat().st_size for p, _ in entries)
-    zp = Path(zip_path)
-    zp.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as z:
-        z.writestr(MANIFEST, json.dumps({
+    """Export supported non-secret settings atomically; exclusions are reported.
+
+    excluded_files counts excluded files or pruned directory items, not the
+    contents of credential trees. Unknown formats are never opened. Unknown
+    structures inside a supported store reject the entire export.
+    """
+    temporary = None
+    try:
+        zp = _export_destination(zip_path)
+        excluded, redacted = [0], [0]
+        entries = _collect_config_entries(excluded)
+        if not entries:
+            raise BackupError("没有受支持的非秘密配置可导出；登录数据及未支持文件已排除")
+        if sum(path.stat().st_size for path, _ in entries) > _CONFIG_IMPORT_MAX_TOTAL:
+            raise BackupError("配置源总大小超过安全限额")
+        payloads, total = [], 0
+        for path, rel in entries:
+            payload = _export_payload(path, rel, redacted)
+            total += len(payload)
+            if len(payload) > _CONFIG_IMPORT_MAX_FILE or total > _CONFIG_IMPORT_MAX_TOTAL:
+                raise BackupError("配置总大小超过安全限额")
+            payloads.append(("/".join(rel), payload))
+        manifest = {
             "type": "config", "version": 1, "created": datetime.now().isoformat(),
-            "generator": "FMJJRecordedBroadcast",
-        }, ensure_ascii=False, indent=2))
-        for p, rel in entries:
-            z.write(p, "/".join(rel))
-    return {"files": len(entries), "bytes": total, "size_text": _fmt_size(total)}
+            "generator": "FMJJRecordedBroadcast", "scope": "supported-non-secret-settings",
+            "excluded_files": excluded[0], "redacted_fields": redacted[0],
+            "files": [{"path": name, "bytes": len(payload),
+                       "sha256": hashlib.sha256(payload).hexdigest()} for name, payload in payloads],
+        }
+        zp.parent.mkdir(parents=True, exist_ok=True)
+        _export_destination(zp)
+        with tempfile.NamedTemporaryFile(mode="w+b", prefix=".config-export-",
+                                         suffix=".tmp", dir=zp.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            # Stored entries remain importable even for highly repetitive JSON.
+            with zipfile.ZipFile(stream, "w", zipfile.ZIP_STORED) as archive:
+                archive.writestr(MANIFEST, json.dumps(manifest, ensure_ascii=False, indent=2))
+                for name, payload in payloads:
+                    archive.writestr(name, payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        with zipfile.ZipFile(temporary, "r") as archive:
+            _zip_preflight(archive, "config")
+            if archive.testzip() is not None:
+                raise BackupError("配置备份完整性检查失败，未发布")
+        _export_destination(zp)
+        os.replace(temporary, zp)
+        temporary = None
+        return {"files": len(payloads), "bytes": total, "size_text": _fmt_size(total),
+                "excluded_files": excluded[0], "redacted_fields": redacted[0]}
+    except (OSError, ValueError, zipfile.BadZipFile):
+        raise BackupError("配置导出失败，未替换原备份；请检查路径、占用或配置格式") from None
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass  # 不以清理失败覆盖安全错误；原备份未替换，残留仅为过滤后的暂存内容。
 
 
 def _zip_preflight(z, kind, cancel=None):

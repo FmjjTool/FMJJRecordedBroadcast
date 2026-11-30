@@ -24,8 +24,12 @@ import argparse
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import time
+import zipfile
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -50,6 +54,57 @@ PRIVACY_FILES = {
 }
 PRIVACY_FILE_PATTERNS = [re.compile(r"^app_\d{8}_\d{6}.*\.log$")]
 PRIVACY_DIRS = {"config", "logs", "download", "__pycache__"}
+PRIVACY_FILES |= {
+    "storage_state.json", "storage-state.json", "tcdoc_state.json",
+    "github_auth.json", "webwiki_auth.json", "kugou_lite_session.json",
+    "kugou_app_session.json", "kuwo_app_session.json", "douyin_login_state.json",
+    "cookies", "cookies-journal", "login data", "login data-journal",
+    "web data", "web data-journal", "local state",
+}
+PRIVACY_DIRS |= {
+    "profile", "profiles", "browser_profile", "browser_profiles",
+    "user_data", "user-data", "storage_state", "local storage", "session storage",
+}
+_PRIVACY_MAX_ENTRIES = 200_000
+_PRIVACY_MAX_FILE = 8 * 1024 ** 3
+_PRIVACY_MAX_TOTAL = 32 * 1024 ** 3
+_PRIVACY_MAX_SECONDS = 300
+_PRIVACY_CHUNK = 64 * 1024
+_PRIVACY_OVERLAP = 16 * 1024
+_PRIVACY_ZIP_MAX_CONTAINER = 128 * 1024 ** 2
+_PRIVACY_ZIP_MAX_ENTRIES = 10_000
+_PRIVACY_ZIP_MAX_FILE = 128 * 1024 ** 2
+_PRIVACY_ZIP_MAX_TOTAL = 512 * 1024 ** 2
+_PRIVACY_ZIP_MAX_RATIO = 250
+_PRIVACY_ARCHIVE_SUFFIXES = {
+    ".zip", ".whl", ".jar", ".7z", ".rar", ".gz", ".bz2", ".xz",
+    ".tar", ".tgz", ".tbz", ".tbz2", ".txz",
+}
+_PRIVACY_SECRET_KEY = (
+    rb"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|"
+    rb"secret[_-]?key|private[_-]?key|asr[_-]whisper[_-]key|"
+    rb"(?:[a-z][a-z0-9]{0,63}[_-]){0,8}(?:token|password)|credential|cookie)"
+)
+# Quoted keys must end before the delimiter; bare keys cannot start in a URL
+# query fragment such as '&token=' + encodeURIComponent(token).
+_PRIVACY_QUOTED_SECRET = re.compile(
+    rb"(?<![a-z0-9_])(?:[\"']" + _PRIVACY_SECRET_KEY
+    + rb"[\"']|(?<![^\s{,;(\[\x00-\x20])" + _PRIVACY_SECRET_KEY
+    + rb")\s*[:=]\s*([\"'])([^\"'\r\n]{1,512})(?:\1|(?=[^\"'\r\n]))", re.I)
+_PRIVACY_ENV_SECRET = re.compile(
+    rb"(?:^|[\r\n])[ \t]*" + _PRIVACY_SECRET_KEY
+    # Bare ENV assignments use '=' and occupy the line; JS expressions do not.
+    + rb"[ \t]*=[ \t]*(?=[^\s\"',;]{4097}|"
+    rb"[^\s\"',;]{8,4096}[ \t]*(?:#|[\r\n]|$))([^\s\"',;]{8,4096})", re.I)
+_PRIVACY_AUTH_SECRET = re.compile(
+    rb"authorization[\"']?\s*[:=]\s*[\"']?(?:bearer|basic)\s+([a-z0-9._~+/=-]{8,4096})", re.I)
+_PRIVACY_PRIVATE_KEY = re.compile(
+    rb"-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----|"
+    rb"(?<![a-z0-9])(?:sk-[a-z0-9_-]{20,}|gh[pousr]_[a-z0-9]{20,})", re.I)
+_PRIVACY_PLACEHOLDERS = {
+    b"your_api_key", b"your_token", b"your_password", b"replace_me",
+    b"<api_key>", b"<token>", b"<password>", b"${api_key}", b"${token}",
+}
 
 # 本地总结引擎与 GGUF 始终由用户按需下载，标准版和 FULL 均不得携带。
 OPTIONAL_LLM_BINARY = re.compile(
@@ -392,28 +447,308 @@ def optional_llm_bundle_hits(root: Path) -> list[str]:
     return hits
 
 
+class _PrivacyScanError(Exception):
+    """Contains only a fixed rule label, never a filename, value or exception text."""
+
+
+def _privacy_tick(state, *, entry=False):
+    if entry:
+        state["entries"] += 1
+    if (state["entries"] > _PRIVACY_MAX_ENTRIES
+            or time.monotonic() - state["started"] > _PRIVACY_MAX_SECONDS):
+        raise _PrivacyScanError("扫描条目或时间超过限额")
+
+
+def _privacy_path_rule(parts, is_dir):
+    folded = tuple(part.casefold() for part in parts)
+    leaf = folded[-1]
+    if any(part in PRIVACY_DIRS for part in folded[:-1] if part):
+        raise _PrivacyScanError("本机数据或浏览器用户目录")
+    if is_dir:
+        if leaf in PRIVACY_DIRS or leaf == "llama_cpp" or folded[-2:] == ("optional_components", "local_llm"):
+            raise _PrivacyScanError("本机数据或选装推理目录")
+        return
+    if (leaf == ".env" or leaf.startswith(".env.")
+            or any(leaf == blocked or ("." in blocked and leaf.startswith(blocked + "."))
+                   for blocked in PRIVACY_FILES if blocked != "config.json")
+            or any(pattern.match(leaf) for pattern in PRIVACY_FILE_PATTERNS)):
+        raise _PrivacyScanError("凭据、登录快照或本机数据文件")
+    # Model parameter files get only a filename exception, never a content exception.
+    if (leaf.startswith("config.json.")
+            or leaf == "config.json" and not (len(folded) >= 3 and folded[0] == "models")):
+        raise _PrivacyScanError("本机配置文件")
+    if (".gguf" in (suffix.casefold() for suffix in Path(leaf).suffixes)
+            or OPTIONAL_LLM_BINARY.fullmatch(leaf)
+            or leaf.startswith("llama_cpp_python-")):
+        raise _PrivacyScanError("选装推理组件")
+
+
+def _privacy_check_content(data):
+    # Removing NULs also covers UTF-16/32 ASCII credentials without decoding binaries.
+    data = data.replace(b"\x00", b"")
+    if _PRIVACY_PRIVATE_KEY.search(data):
+        raise _PrivacyScanError("私钥或高置信密钥内容")
+    for pattern, group in ((_PRIVACY_QUOTED_SECRET, 2),
+                           (_PRIVACY_ENV_SECRET, 1), (_PRIVACY_AUTH_SECRET, 1)):
+        for match in pattern.finditer(data):
+            if match.group(group).strip().lower() not in _PRIVACY_PLACEHOLDERS:
+                raise _PrivacyScanError("疑似凭据赋值或认证头内容")
+
+
+def _privacy_archive_kind(head, suffix):
+    if head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+        return "zip"
+    if (suffix in _PRIVACY_ARCHIVE_SUFFIXES
+            or head.startswith((b"7z\xbc\xaf\x27\x1c", b"Rar!\x1a\x07",
+                                b"\x1f\x8b", b"BZh", b"\xfd7zXZ\x00"))
+            or head[257:263] in (b"ustar\x00", b"ustar ")):
+        return "unsupported"
+    return ""
+
+
+def _privacy_read_stream(stream, limit, state, *, expanded=False, nested=False):
+    actual, tail, head = 0, b"", b""
+    while True:
+        _privacy_tick(state)
+        chunk = stream.read(min(_PRIVACY_CHUNK, limit - actual + 1))
+        if not chunk:
+            break
+        if not head:
+            head = chunk[:512]
+            if nested and _privacy_archive_kind(head, ""):
+                raise _PrivacyScanError("不支持的嵌套归档")
+        actual += len(chunk)
+        state["bytes"] += len(chunk)
+        if expanded:
+            state["expanded"] += len(chunk)
+        if (actual > limit or state["bytes"] > _PRIVACY_MAX_TOTAL
+                or state["expanded"] > _PRIVACY_ZIP_MAX_TOTAL):
+            raise _PrivacyScanError("扫描读取大小超过限额")
+        _privacy_check_content(tail + chunk)
+        tail = (tail + chunk)[-_PRIVACY_OVERLAP:]
+    return actual, head
+
+
+def _privacy_zip_directory(stream, state):
+    """Bound the central directory before ZipFile allocates per-entry objects."""
+    stream.seek(0, os.SEEK_END)
+    size = stream.tell()
+    if size > _PRIVACY_ZIP_MAX_CONTAINER:
+        raise _PrivacyScanError("归档容器大小超过限额")
+    stream.seek(max(0, size - 65557))
+    tail = stream.read(65557)
+    end = tail.rfind(b"PK\x05\x06")
+    if end < 0 or len(tail) - end < 22:
+        raise _PrivacyScanError("归档目录记录损坏")
+    record = tail[end:end + 22]
+    number = lambda begin, length: int.from_bytes(record[begin:begin + length], "little")
+    count, directory_size, offset = number(10, 2), number(12, 4), number(16, 4)
+    if (number(4, 2) or number(6, 2) or number(8, 2) != count
+            or count == 0xffff or offset == 0xffffffff or directory_size == 0xffffffff
+            or count > _PRIVACY_ZIP_MAX_ENTRIES
+            or end + 22 + number(20, 2) != len(tail)
+            or offset + directory_size != size - len(tail) + end):
+        raise _PrivacyScanError("归档目录数量、格式或边界不受支持")
+    stream.seek(offset)
+    actual, remaining = 0, directory_size
+    while remaining:
+        _privacy_tick(state)
+        header = stream.read(46)
+        if len(header) != 46 or header[:4] != b"PK\x01\x02":
+            raise _PrivacyScanError("归档目录记录损坏")
+        entry_size = 46 + sum(int.from_bytes(header[pos:pos + 2], "little") for pos in (28, 30, 32))
+        actual += 1
+        if entry_size > remaining or actual > _PRIVACY_ZIP_MAX_ENTRIES:
+            raise _PrivacyScanError("归档目录条目超过限额")
+        stream.seek(entry_size - 46, os.SEEK_CUR)
+        remaining -= entry_size
+    if actual != count:
+        raise _PrivacyScanError("归档目录条目数不符")
+    stream.seek(0)
+    return offset
+
+
+def _privacy_zip_layout(stream, entries, directory_offset, state):
+    """Reject unindexed local records, gaps and inconsistent data descriptors."""
+    end, offsets = 0, {}
+    for info in sorted(entries, key=lambda entry: entry.header_offset):
+        _privacy_tick(state)
+        if info.header_offset != end:
+            raise _PrivacyScanError("归档存在未索引内容或重叠记录")
+        stream.seek(end)
+        header = stream.read(30)
+        if len(header) != 30 or header[:4] != b"PK\x03\x04":
+            raise _PrivacyScanError("归档本地记录损坏")
+        number = lambda begin, length: int.from_bytes(header[begin:begin + length], "little")
+        if number(6, 2) != info.flag_bits or number(8, 2) != info.compress_type:
+            raise _PrivacyScanError("归档本地记录与目录不符")
+        if not info.flag_bits & 8 and (number(14, 4), number(18, 4), number(22, 4)) != (
+                info.CRC, info.compress_size, info.file_size):
+            raise _PrivacyScanError("归档本地大小或校验记录不符")
+        offsets[info.header_offset] = end + 30 + number(26, 2) + number(28, 2)
+        end = offsets[info.header_offset] + info.compress_size
+        if info.flag_bits & 8:
+            stream.seek(end)
+            descriptor = stream.read(16)
+            skip = 4 if descriptor.startswith(b"PK\x07\x08") else 0
+            if len(descriptor) < skip + 12 or tuple(int.from_bytes(
+                    descriptor[pos:pos + 4], "little") for pos in (skip, skip + 4, skip + 8)) != (
+                    info.CRC, info.compress_size, info.file_size):
+                raise _PrivacyScanError("归档数据描述记录不符")
+            end += skip + 12
+        if end > directory_offset:
+            raise _PrivacyScanError("归档本地记录越界")
+    if end != directory_offset:
+        raise _PrivacyScanError("归档存在未索引内容")
+    return offsets
+
+
+def _privacy_zip_deflate_boundary(stream, info, data_offset, state):
+    """ZipExtFile truncates to declared size; independently verify the full stream."""
+    stream.seek(data_offset)
+    remaining, produced = info.compress_size, 0
+    decoder = zlib.decompressobj(-15)
+    while remaining:
+        _privacy_tick(state)
+        chunk = stream.read(min(_PRIVACY_CHUNK, remaining))
+        if not chunk:
+            raise _PrivacyScanError("归档压缩流不完整")
+        remaining -= len(chunk)
+        while chunk:
+            _privacy_tick(state)
+            value = decoder.decompress(chunk, min(_PRIVACY_CHUNK, info.file_size - produced + 1))
+            produced += len(value)
+            if produced > info.file_size:
+                raise _PrivacyScanError("归档真实展开大小与声明不符")
+            chunk = decoder.unconsumed_tail
+            if decoder.unused_data or (decoder.eof and (chunk or remaining)):
+                raise _PrivacyScanError("归档压缩流包含未校验尾部")
+    if not decoder.eof or produced != info.file_size:
+        raise _PrivacyScanError("归档压缩流长度或终止标记不符")
+
+
+def _privacy_zip(stream, state):
+    try:
+        directory_offset = _privacy_zip_directory(stream, state)
+        with zipfile.ZipFile(stream) as archive:
+            entries = archive.infolist()
+            if len(entries) > _PRIVACY_ZIP_MAX_ENTRIES:
+                raise _PrivacyScanError("归档条目超过限额")
+            data_offsets = _privacy_zip_layout(stream, entries, directory_offset, state)
+            seen, declared = set(), 0
+            for info in entries:
+                _privacy_tick(state, entry=True)
+                raw = info.orig_filename
+                parts = tuple(raw.rstrip("/").split("/"))
+                if (raw != info.filename or any(part in ("", ".", "..") for part in parts)
+                        or any(part.endswith((".", " ")) or any(
+                            ord(char) < 32 or char in '\\:"<>|?*' for char in part) for part in parts)):
+                    raise _PrivacyScanError("归档路径不安全")
+                key = "/".join(parts).casefold()
+                if key in seen:
+                    raise _PrivacyScanError("归档路径重复")
+                seen.add(key)
+                mode = stat.S_IFMT(info.external_attr >> 16)
+                if (mode not in (0, stat.S_IFREG, stat.S_IFDIR) or info.external_attr & 0x400
+                        or info.flag_bits & 1
+                        or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)):
+                    raise _PrivacyScanError("归档包含链接、加密或不支持的格式")
+                _privacy_path_rule(parts, info.is_dir())
+                declared += info.file_size
+                if (info.file_size < 0 or info.file_size > _PRIVACY_ZIP_MAX_FILE
+                        or declared > _PRIVACY_ZIP_MAX_TOTAL
+                        or (info.compress_type == zipfile.ZIP_STORED and info.compress_size != info.file_size)
+                        or info.file_size > max(1, info.compress_size) * _PRIVACY_ZIP_MAX_RATIO):
+                    raise _PrivacyScanError("归档展开大小或压缩比超过限额")
+                if info.is_dir():
+                    if info.file_size:
+                        raise _PrivacyScanError("归档目录格式错误")
+                elif Path(parts[-1]).suffix.casefold() in _PRIVACY_ARCHIVE_SUFFIXES:
+                    raise _PrivacyScanError("不支持的嵌套归档")
+                with archive.open(info) as item:
+                    if info.compress_type == zipfile.ZIP_DEFLATED:
+                        _privacy_zip_deflate_boundary(stream, info, data_offsets[info.header_offset], state)
+                    actual, _head = _privacy_read_stream(item, info.file_size, state, expanded=True, nested=True)
+                if actual != info.file_size:
+                    raise _PrivacyScanError("归档读取长度不符")
+    except _PrivacyScanError:
+        raise
+    except Exception:
+        raise _PrivacyScanError("归档无法完整校验") from None
+
+
+def _privacy_lstat(path):
+    info = path.lstat()
+    if (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & 0x400
+            or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1)):
+        raise _PrivacyScanError("不允许链接或重解析点")
+    if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
+        raise _PrivacyScanError("不允许特殊文件")
+    return info
+
+
+def _privacy_file(path, expected, state):
+    if expected.st_size < 0 or expected.st_size > _PRIVACY_MAX_FILE:
+        raise _PrivacyScanError("扫描单文件大小超过限额")
+    # Recheck parents before opening, and the opened file identity before reading.
+    for parent in path.parents:
+        _privacy_lstat(parent)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if ((opened.st_dev, opened.st_ino, opened.st_size)
+                != (expected.st_dev, expected.st_ino, expected.st_size) or opened.st_nlink != 1):
+            raise _PrivacyScanError("扫描文件在打开时发生变化")
+        actual, head = _privacy_read_stream(stream, expected.st_size, state)
+        if actual != expected.st_size:
+            raise _PrivacyScanError("扫描文件长度发生变化")
+        kind = _privacy_archive_kind(head, path.suffix.casefold())
+        if kind == "unsupported":
+            raise _PrivacyScanError("不支持完整校验的归档格式")
+        if kind == "zip":
+            if expected.st_size > _PRIVACY_ZIP_MAX_CONTAINER:
+                raise _PrivacyScanError("归档容器大小超过限额")
+            stream.seek(0)
+            _privacy_zip(stream, state)
+        after = os.fstat(stream.fileno())
+        if (after.st_size, after.st_mtime_ns) != (opened.st_size, opened.st_mtime_ns):
+            raise _PrivacyScanError("扫描文件在读取时发生变化")
+        current = _privacy_lstat(path)
+        if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (
+                opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns):
+            raise _PrivacyScanError("扫描路径在读取时发生变化")
+
+
 def privacy_scan(name: str):
-    step("隐私扫描（确保不携带 Cookie/账号等本机数据）")
-    dist = ROOT / "dist" / name
-    hits = optional_llm_bundle_hits(dist)
-    for p in dist.rglob("*"):
-        rel = p.relative_to(dist)
-        rel_posix = rel.as_posix()
-        if p.is_dir():
-            if p.name in PRIVACY_DIRS:
-                hits.append(f"[目录] {rel}")
-            continue
-        # FULL 版内置模型自带的 config.json 是模型参数，不是本机配置，允许存在
-        if rel_posix.startswith("models/") and p.name == "config.json":
-            continue
-        if p.name in PRIVACY_FILES or any(pat.match(p.name) for pat in PRIVACY_FILE_PATTERNS):
-            hits.append(f"[文件] {rel}")
-    if hits:
-        print("发现隐私/本机数据或选装本地推理组件，禁止分发：")
-        for h in hits:
-            print("  " + h)
-        sys.exit("请检查 ADD_DATA / 打包配置后重试")
-    print("扫描通过：dist 内无 Cookie / 配置 / 账号等隐私文件，且未携带选装本地推理组件或 GGUF")
+    """Fail closed on names, bounded raw content and one ZIP layer; never print matches."""
+    step("隐私扫描（文件名、凭据内容及受控 ZIP）")
+    state = {"entries": 0, "bytes": 0, "expanded": 0, "started": time.monotonic()}
+    try:
+        if (not isinstance(name, str) or name in ("", ".", "..")
+                or name.endswith((".", " ")) or any(char in name for char in "/\\:\x00")):
+            raise _PrivacyScanError("产物名称不安全")
+        dist = ROOT.absolute() / "dist" / name
+        for path in (dist, *dist.parents):
+            if not stat.S_ISDIR(_privacy_lstat(path).st_mode):
+                raise _PrivacyScanError("产物根目录不存在或不可用")
+        def walk_error(_error):
+            raise _PrivacyScanError("目录无法完整遍历")
+        for folder, dirs, files in os.walk(dist, followlinks=False, onerror=walk_error):
+            _privacy_tick(state)
+            for leaf in dirs + files:
+                _privacy_tick(state, entry=True)
+                path = Path(folder) / leaf
+                info = _privacy_lstat(path)
+                is_dir = stat.S_ISDIR(info.st_mode)
+                _privacy_path_rule(path.relative_to(dist).parts, is_dir)
+                if not is_dir:
+                    _privacy_file(path, info, state)
+    except _PrivacyScanError as exc:
+        sys.exit("隐私扫描未通过（" + str(exc) + "）；已阻止分发，未输出文件名或匹配内容")
+    except Exception:
+        sys.exit("隐私扫描未能完整执行；已阻止分发，未输出底层错误或文件内容")
+    print("扫描通过：受控文件名、原始内容及单层 ZIP 检查完成；未解析 PE/模型内部压缩资源")
 
 
 def find_iscc() -> str | None:

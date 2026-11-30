@@ -10,10 +10,23 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 from datetime import datetime
 from pathlib import Path
 
 from toolbox.config_manager import get_config_dir
+from toolbox.durable_io import atomic_write_json
+
+
+class EncryptionError(RuntimeError):
+    """安全保存不可用；错误文案不包含凭据或底层异常。"""
+
+
+class StorageError(OSError):
+    """存储拒绝或写入失败；不暴露路径、凭据与底层异常。"""
+
+
+_MAX_STORE_BYTES = 1024 * 1024
 
 
 def auth_path() -> Path:
@@ -54,8 +67,9 @@ def _encrypt(text: str) -> str:
         from cryptography.fernet import Fernet
 
         return "enc:" + Fernet(_fernet_key()).encrypt(text.encode("utf-8")).decode("ascii")
-    except Exception:  # noqa: BLE001 - 加密库缺失时降级，payload 会标记 encrypted=False
-        return text
+    except Exception:  # noqa: BLE001 - 安全依赖或加密失败时拒绝保存
+        raise EncryptionError(
+            "安全保存失败：本机加密不可用，请检查依赖后重试") from None
 
 
 def _decrypt(text: str) -> str:
@@ -121,12 +135,41 @@ def token() -> str:
     return str(load().get("token") or "")
 
 
+def _validate_store(path: Path, *, verify_encrypted: bool = True) -> None:
+    for candidate in (path, *path.parents):
+        if candidate.is_symlink() or getattr(os.path, "isjunction", lambda _p: False)(candidate):
+            raise ValueError("Unsafe storage path")
+    if not path.exists():
+        return
+    if not path.is_file() or path.stat().st_nlink != 1:
+        raise ValueError("Unsafe storage file")
+    with path.open("rb") as stream:
+        raw = stream.read(_MAX_STORE_BYTES + 1)
+    if len(raw) > _MAX_STORE_BYTES:
+        raise ValueError("Storage limit exceeded")
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("token"), str):
+        raise ValueError("Invalid storage data")
+    if verify_encrypted and data["token"].startswith("enc:") and not _decrypt(data["token"]):
+        raise ValueError("Unreadable encrypted data")
+
+
+def _store_payload(payload: dict, *, verify_encrypted: bool = True) -> None:
+    try:
+        if len(json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8")) > _MAX_STORE_BYTES:
+            raise ValueError("Storage limit exceeded")
+        path = auth_path()
+        _validate_store(path, verify_encrypted=verify_encrypted)
+        atomic_write_json(path, payload)
+    except Exception:  # noqa: BLE001 - 失败不泄露路径、凭据或底层异常
+        raise StorageError(
+            "安全保存失败：存储不可用或已有数据异常，请检查后重试") from None
+
+
 def save(access_token: str, user: dict | None = None) -> dict:
     """保存 GitHub Token（仅由统一管理界面的用户操作调用）。"""
     user = user or {}
     token_value = str(access_token or "").strip()
-    path = auth_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
     encrypted = _encrypt(token_value)
     payload = {
         "token": encrypted,
@@ -137,7 +180,7 @@ def save(access_token: str, user: dict | None = None) -> dict:
         "encrypted": encrypted.startswith("enc:"),
         "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _store_payload(payload)
     return {
         "token": token_value,
         "login": payload["login"],
@@ -150,8 +193,6 @@ def save(access_token: str, user: dict | None = None) -> dict:
 
 def clear() -> None:
     """清除登录态；写入 cleared 标记以阻止旧文件重新生效。"""
-    path = auth_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "token": "",
         "login": "",
@@ -160,4 +201,4 @@ def clear() -> None:
         "cleared": True,
         "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
     }
-    path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _store_payload(payload, verify_encrypted=False)

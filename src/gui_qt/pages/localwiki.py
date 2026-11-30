@@ -1046,18 +1046,15 @@ class LocalWikiPage(BasePage):
                 "后台改密后这里也要跟着改，旧密码会立即失效。")
             return
         try:
-            encrypted = analytics.save_password(text)
-        except OSError as exc:
-            QMessageBox.warning(self, "保存后台密码", f"写入失败：{exc}")
+            analytics.save_password(text)
+        except (OSError, analytics.EncryptionError):
+            QMessageBox.warning(
+                self, "保存后台密码", "后台密码保存失败：加密或写入不可用，请检查后重试")
             return
         self.analytics_pwd.clear()
         self._analytics_has_password = True
         self.analytics_pwd.setPlaceholderText("已保存（要换密码直接输入新的再保存）")
-        if encrypted:
-            self._log("站点后台密码已加密保存到 config/webwiki_analytics.json")
-        else:
-            self._log("站点后台密码已保存，但本机缺少 cryptography 库，当前是明文文件，"
-                      "建议先安装依赖")
+        self._log("站点后台密码已加密保存")
         self.status_label.setText("站点后台密码已保存")
         self._refresh_analytics()
 
@@ -1072,8 +1069,9 @@ class LocalWikiPage(BasePage):
             # 刚填了密码就点采集：先自动保存，省一次「保存密码」
             try:
                 analytics.save_password(typed)
-            except OSError as exc:
-                QMessageBox.warning(self, "保存后台密码", f"写入失败：{exc}")
+            except (OSError, analytics.EncryptionError):
+                QMessageBox.warning(
+                    self, "保存后台密码", "后台密码保存失败：加密或写入不可用，请检查后重试")
                 return
             self.analytics_pwd.clear()
             self._analytics_has_password = True

@@ -723,14 +723,13 @@ class HomePage(BasePage):
             self.site_status.setText("请输入 mandisa.wiki 后台密码")
             return
         try:
-            encrypted = analytics.save_password(text)
-        except OSError as exc:
-            self.site_status.setText(f"密码写入失败：{exc}")
+            analytics.save_password(text)
+        except (OSError, analytics.EncryptionError):
+            self.site_status.setText("后台密码保存失败：加密或写入不可用，请检查后重试")
             return
         self.site_password_edit.clear()
         self.site_password_edit.setPlaceholderText("已保存（输入新密码可替换）")
-        self.site_status.setText("后台密码已保存" if encrypted
-                                 else "密码已保存（本机缺少 cryptography，暂为明文）")
+        self.site_status.setText("后台密码已加密保存")
         for button in (self.site_collect_btn, self.site_date_btn,
                        self.site_backfill_btn):
             button.setEnabled(not self._site_busy)
@@ -749,8 +748,8 @@ class HomePage(BasePage):
         if typed:
             try:
                 analytics.save_password(typed)
-            except OSError as exc:
-                self.site_status.setText(f"密码写入失败：{exc}")
+            except (OSError, analytics.EncryptionError):
+                self.site_status.setText("后台密码保存失败：加密或写入不可用，请检查后重试")
                 return False
             self.site_password_edit.clear()
             self.site_password_edit.setPlaceholderText("已保存（输入新密码可替换）")

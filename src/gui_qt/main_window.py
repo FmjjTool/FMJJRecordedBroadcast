@@ -1005,10 +1005,16 @@ class MainWindow(QMainWindow):
                 f"QProgressBar::chunk {{ background: {color}; border-radius: 4px; }}")
 
     def _toggle_cookie(self, checked):
-        from auth import set_cookie_enabled
-        set_cookie_enabled(bool(checked))
+        from auth import is_cookie_enabled, set_cookie_enabled
+        previous = is_cookie_enabled()
+        try:
+            set_cookie_enabled(bool(checked))
+        except Exception:
+            self.cookie_toggle.set_state(previous)
+            show_toast(self, "保存登录开关失败：无法安全写入，请稍后重试", "error")
+            return
         self._refresh_cookie_status()
-        show_toast(self, f"Cookie 总开关已{'开启' if checked else '关闭'}",
+        show_toast(self, f"登录总开关已{'开启' if checked else '关闭'}",
                    "info" if checked else "warning")
 
     def _open_cookie_manager(self):

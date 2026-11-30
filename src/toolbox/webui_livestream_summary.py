@@ -207,6 +207,11 @@ def save_settings(payload: dict) -> dict:
     if mode == "ai" and not model:
         raise ValueError("请填写模型名称")
     local = normalize_options(payload.get("local", current.local))
+    api_key = str(payload.get("api_key") or "").strip() if mode == "ai" else ""
+    if api_key:
+        # 先通过安全保存边界，避免加密拒绝时普通设置已经落盘。
+        if not ls_config.save_api_key(api_key):
+            raise ValueError("API Key 保存失败（本机加密存储不可用）")
     ls_config.save_settings(ls_config.Settings(
         base_url=base_url or ls_config.DEFAULT_BASE_URL,
         api_format=api_format,
@@ -216,10 +221,6 @@ def save_settings(payload: dict) -> dict:
         mode=mode,
         local=local,
     ))
-    api_key = str(payload.get("api_key") or "").strip() if mode == "ai" else ""
-    if api_key:
-        if not ls_config.save_api_key(api_key):
-            raise ValueError("API Key 保存失败（本机加密存储不可用）")
     return {"settings": settings_snapshot(),
             "summary": "设置已保存" + ("（含新 API Key）" if api_key else "")}
 

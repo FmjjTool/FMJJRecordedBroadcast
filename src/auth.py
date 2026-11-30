@@ -7,6 +7,12 @@ import os
 import threading
 import base64
 import hashlib
+import errno
+import stat
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Optional
 from datetime import datetime, timedelta
 
@@ -18,7 +24,9 @@ console = Console()
 
 # 统一走 config_manager：exe 旁不可写（如装在 Program Files）时自动落 AppData
 COOKIE_FILE = str(get_config_dir() / "cookies.json")
-_cookie_lock = threading.Lock()  # 线程安全
+_cookie_lock = threading.RLock()
+_COOKIE_LOCK_TIMEOUT = 5.0
+_COOKIE_MAX_BYTES = 4 * 1024 * 1024
 
 
 # ==================== Cookie 加密（Fernet + 本机标识派生密钥） ====================
@@ -50,6 +58,10 @@ def _fernet_key() -> bytes:
 
 class CookieEncryptionError(RuntimeError):
     """凭据无法安全加密，调用方必须停止保存。"""
+
+
+class CookieStorageError(RuntimeError):
+    """凭据存储不可安全更新；不向调用方暴露路径或底层异常。"""
 
 
 def _encrypt_cookie(s: str) -> str:
@@ -134,39 +146,188 @@ PLATFORM_NAMES = {
 }
 
 
-def _load_raw() -> dict:
-    """加载原始 JSON 文件"""
-    if os.path.exists(COOKIE_FILE):
+def _file_stamp(info) -> tuple:
+    # Windows 的 fstat/lstat 对旧 st_ctime 字段语义不一致；内容摘要另行防冲突。
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _check_storage_path(path: Path, missing: bool = False):
+    for candidate in (path, *path.parents):
         try:
-            with _cookie_lock:
-                with open(COOKIE_FILE, "r", encoding="utf-8") as f:
-                    return json.load(f)
+            info = candidate.lstat()
+        except FileNotFoundError:
+            if candidate == path and missing:
+                continue
+            raise
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & 0x400):
+            raise CookieStorageError("凭据存储路径不安全，未保存更改")
+        if candidate == path and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+            raise CookieStorageError("凭据存储不是独立普通文件，未保存更改")
+
+
+def _unique_json_object(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate field")
+        value[key] = item
+    return value
+
+
+def _fdopen_owned(descriptor, mode):
+    try:
+        return os.fdopen(descriptor, mode)
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _reject_json_constant(_value):
+    raise ValueError("invalid JSON number")
+
+
+def _read_store() -> tuple[dict, tuple | None]:
+    """读取完整有效版本；更新路径不能把读取失败当作空存储。"""
+    path = Path(COOKIE_FILE).absolute()
+    _check_storage_path(path, missing=True)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(path, flags)
+    except FileNotFoundError:
+        return {}, None
+    with _fdopen_owned(descriptor, "rb") as source:
+        before = os.fstat(source.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise CookieStorageError("凭据存储不是独立普通文件，未保存更改")
+        data = source.read(_COOKIE_MAX_BYTES + 1)
+        after = os.fstat(source.fileno())
+    if (len(data) > _COOKIE_MAX_BYTES or _file_stamp(before) != _file_stamp(after)
+            or _file_stamp(path.lstat()) != _file_stamp(after)):
+        raise CookieStorageError("凭据存储已变化或超过限额，未保存更改")
+    raw = json.loads(data.decode("utf-8-sig"), object_pairs_hook=_unique_json_object,
+                     parse_constant=_reject_json_constant)
+    if (not isinstance(raw, dict)
+            or not isinstance(raw.get("cookies", {}), dict)
+            or any(not isinstance(k, str) or not isinstance(v, str)
+                   for k, v in raw.get("cookies", {}).items())
+            or not isinstance(raw.get("cookie_times", {}), dict)
+            or any(not isinstance(v, str) for v in raw.get("cookie_times", {}).values())
+            or ("cookie_enabled" in raw and type(raw["cookie_enabled"]) is not bool)
+            or ("updated_at" in raw and not isinstance(raw["updated_at"], str))):
+        raise CookieStorageError("凭据存储格式无效，未保存更改")
+    return raw, (_file_stamp(after), hashlib.sha256(data).digest())
+
+
+@contextmanager
+def _write_scope():
+    """同线程、跨线程和协作进程均在整个读改写期间持锁。"""
+    with _cookie_lock:
+        lock = None
+        try:
+            path = Path(COOKIE_FILE).absolute()
+            _check_storage_path(path, missing=True)
+            lock_path = path.with_name("." + path.name + ".lock")
+            _check_storage_path(lock_path, missing=True)
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            descriptor = os.open(lock_path, flags, 0o600)
+            lock = _fdopen_owned(descriptor, "r+b")
+            info = os.fstat(lock.fileno())
+            _check_storage_path(lock_path)
+            if (_file_stamp(info) != _file_stamp(lock_path.lstat())
+                    or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+                raise CookieStorageError("无法安全取得凭据存储锁")
+            if info.st_size == 0:
+                lock.write(b"0")
+                lock.flush()
+            deadline = time.monotonic() + _COOKIE_LOCK_TIMEOUT
+            while True:
+                try:
+                    lock.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or time.monotonic() >= deadline:
+                        raise CookieStorageError("凭据存储正忙或无法锁定，未保存更改") from None
+                    time.sleep(0.025)
+            yield
+        except (CookieEncryptionError, CookieStorageError):
+            raise
         except Exception:
-            pass
-    return {}
+            raise CookieStorageError("凭据存储更新失败，未保存更改") from None
+        finally:
+            if lock is not None:
+                try:
+                    lock.close()
+                except Exception:
+                    # 关闭错误不能覆盖此前的安全失败，亦不能把已提交写入报成失败。
+                    pass
+
+
+def _write_store(raw: dict, expected: tuple | None):
+    """同盘暂存并 flush/fsync，校验原版本后发布；从不截断原文件。"""
+    payload = json.dumps(raw, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+    if len(payload) > _COOKIE_MAX_BYTES:
+        raise CookieStorageError("凭据存储超过限额，未保存更改")
+    path = Path(COOKIE_FILE).absolute()
+    temporary = None
+    try:
+        descriptor, temporary = tempfile.mkstemp(prefix=".cookies-save-", suffix=".tmp", dir=path.parent)
+        with _fdopen_owned(descriptor, "wb") as output:
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+        _, current = _read_store()
+        if current != expected:
+            raise CookieStorageError("凭据存储已被其它操作修改，未保存更改")
+        os.replace(temporary, path)
+        temporary = None
+        _invalidate_cache()
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass  # 不掩盖原失败；暂存内容已加密，不尝试清理其它操作的文件。
+
+
+def _load_raw() -> dict:
+    """只读失败按未登录处理；写入必须使用严格读取，不能覆盖坏文件。"""
+    with _cookie_lock:
+        try:
+            return _read_store()[0]
+        except Exception:
+            return {}
 
 
 # 内存缓存：mtime 变化才重读磁盘（避免 get_cookie 高频读文件）
 _raw_cache: dict | None = None
-_raw_cache_mtime: float | None = None
+_raw_cache_mtime: tuple | None = None
 
 
 def _load_raw_cached() -> dict:
-    """带 mtime 缓存的 _load_raw（文件未变则复用上次解析结果）。"""
+    """按文件身份、体积和纳秒时间戳缓存，识别原子替换。"""
     global _raw_cache, _raw_cache_mtime
-    try:
-        mtime = os.path.getmtime(COOKIE_FILE)
-    except OSError:
-        mtime = None
-    if _raw_cache is None or _raw_cache_mtime != mtime:
-        _raw_cache = _load_raw()
-        _raw_cache_mtime = mtime
-    return _raw_cache
+    with _cookie_lock:
+        try:
+            mtime = _file_stamp(os.stat(COOKIE_FILE, follow_symlinks=False))
+        except OSError:
+            mtime = None
+        if _raw_cache is None or _raw_cache_mtime != mtime:
+            _raw_cache = _load_raw()
+            _raw_cache_mtime = mtime
+        return _raw_cache
 
 
 def _invalidate_cache():
     """写文件后失效缓存，强制下次重读。"""
-    global _raw_cache_mtime
+    global _raw_cache, _raw_cache_mtime
+    _raw_cache = None
     _raw_cache_mtime = None
 
 
@@ -178,7 +339,10 @@ def load_cookies() -> dict[str, str]:
 
 def _load_cookie_times() -> dict[str, str]:
     """加载各平台 Cookie 的保存时间"""
-    raw = _load_raw_cached()
+    return _cookie_times_from_raw(_load_raw_cached())
+
+
+def _cookie_times_from_raw(raw: dict) -> dict[str, str]:
     # 修改保存/清除操作的时间记录前先复制，失败时不能污染已加载的缓存。
     times = dict(raw.get("cookie_times", {}))
     # 兼容旧格式：从全局 updated_at 推断
@@ -191,16 +355,35 @@ def _load_cookie_times() -> dict[str, str]:
 
 def save_cookies(cookies: dict[str, str], cookie_times: dict[str, str] | None = None):
     """保存 Cookie 及时间戳（cookie 值加密后落盘）"""
-    raw = _load_raw()
+    with _write_scope():
+        raw, expected = _read_store()
+        _cookies_for_update(raw)
+        _save_cookies_locked(raw, expected, cookies, cookie_times)
+
+
+def _save_cookies_locked(raw: dict, expected, cookies: dict[str, str], cookie_times):
+    if (not isinstance(cookies, dict)
+            or any(not isinstance(k, str) or not isinstance(v, str) for k, v in cookies.items())
+            or (cookie_times is not None and (not isinstance(cookie_times, dict)
+                or any(not isinstance(k, str) or not isinstance(v, str)
+                       for k, v in cookie_times.items())))):
+        raise CookieStorageError("凭据保存参数无效，未保存更改")
     raw["cookies"] = {k: _encrypt_cookie(v) for k, v in cookies.items()}
     raw["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if cookie_times is None:
         cookie_times = raw.get("cookie_times", {})
-    raw["cookie_times"] = cookie_times
-    with _cookie_lock:
-        with open(COOKIE_FILE, "w", encoding="utf-8") as f:
-            json.dump(raw, f, ensure_ascii=False, indent=2)
-    _invalidate_cache()
+    raw["cookie_times"] = dict(cookie_times)
+    _write_store(raw, expected)
+
+
+def _cookies_for_update(raw: dict) -> dict[str, str]:
+    cookies = {}
+    for key, value in raw.get("cookies", {}).items():
+        clear = _decrypt_cookie(value)
+        if value.startswith("enc:") and not clear:
+            raise CookieStorageError("已有凭据无法安全读取，未保存更改")
+        cookies[key] = clear
+    return cookies
 
 
 def get_cookie(platform: str) -> str:
@@ -238,36 +421,39 @@ def is_cookie_enabled() -> bool:
 
 def set_cookie_enabled(enabled: bool):
     """设置 Cookie 总开关"""
-    raw = _load_raw()
-    raw["cookie_enabled"] = enabled
-    with _cookie_lock:
-        with open(COOKIE_FILE, "w", encoding="utf-8") as f:
-            json.dump(raw, f, ensure_ascii=False, indent=2)
-    _invalidate_cache()
+    with _write_scope():
+        raw, expected = _read_store()
+        if type(enabled) is not bool:
+            raise CookieStorageError("登录开关参数无效，未保存更改")
+        raw["cookie_enabled"] = enabled
+        _write_store(raw, expected)
     state = "[green]开启[/green]" if enabled else "[red]关闭[/red]"
-    console.print(f"Cookie 总开关已{state}")
+    try:
+        console.print(f"Cookie 总开关已{state}")
+    except Exception:
+        pass  # 写入已成功；可选终端输出失败不改变保存结果。
 
 
 def set_cookie(platform: str, cookie_str: str):
     """保存 Cookie 并记录时间戳"""
-    all_cookies = load_cookies()
-    all_cookies[platform] = cookie_str
-
-    cookie_times = _load_cookie_times()
-    cookie_times[platform] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-    save_cookies(all_cookies, cookie_times)
+    with _write_scope():
+        raw, expected = _read_store()
+        all_cookies = _cookies_for_update(raw)
+        all_cookies[platform] = cookie_str
+        cookie_times = _cookie_times_from_raw(raw)
+        cookie_times[platform] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _save_cookies_locked(raw, expected, all_cookies, cookie_times)
 
 
 def clear_cookie(platform: str):
     """清除指定平台的 Cookie 及时间记录"""
-    all_cookies = load_cookies()
-    all_cookies.pop(platform, None)
-
-    cookie_times = _load_cookie_times()
-    cookie_times.pop(platform, None)
-
-    save_cookies(all_cookies, cookie_times)
+    with _write_scope():
+        raw, expected = _read_store()
+        all_cookies = _cookies_for_update(raw)
+        all_cookies.pop(platform, None)
+        cookie_times = _cookie_times_from_raw(raw)
+        cookie_times.pop(platform, None)
+        _save_cookies_locked(raw, expected, all_cookies, cookie_times)
 
 
 def get_netease_cookie() -> str:

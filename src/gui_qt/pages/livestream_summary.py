@@ -686,10 +686,13 @@ class LivestreamSummaryPage(BasePage):
         if settings.mode == "ai":
             typed_key = self.api_key_edit.text().strip()
             if typed_key:
-                encrypted = ls_config.save_api_key(typed_key)
+                try:
+                    ls_config.save_api_key(typed_key)
+                except (OSError, ls_config.EncryptionError):
+                    self.app.toast(
+                        "设置保存失败：加密或写入不可用，请检查后重试", "error")
+                    return False
                 self.api_key_edit.clear()
-                if not encrypted:
-                    self._append_log("提示：本机缺少 cryptography，API Key 以降级方式保存")
         ls_config.save_settings(settings)
         self._refresh_key_status()
         if not quiet:
@@ -703,7 +706,12 @@ class LivestreamSummaryPage(BasePage):
                 "只删除该功能的 Key，不影响其他登录信息。"
         ) != QMessageBox.Yes:
             return
-        ls_config.save_api_key("")
+        try:
+            ls_config.save_api_key("")
+        except OSError:
+            self.app.toast(
+                "清除失败：存储不可用或已有数据异常，请检查后重试", "error")
+            return
         self._refresh_key_status()
         self.app.toast("已清除 API Key", "info")
 
