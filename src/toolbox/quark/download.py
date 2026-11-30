@@ -21,10 +21,16 @@
 from __future__ import annotations
 
 import re
+import os
+import stat
 import time
+from contextlib import contextmanager
 from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
+
+from .download_http import (DownloadHTTPError, MAX_FILE_BYTES, MAX_TRANSFER_BYTES,
+                            MAX_TRANSFER_SECONDS, open_download)
 
 CHUNK = 1024 * 1024          # 1 MB 一块，进度与写入的平衡点
 MAX_RETRY = 6                # 单个文件最多换链重试次数
@@ -45,6 +51,51 @@ class DownloadError(RuntimeError):
 
 class _LinkExpired(DownloadError):
     """直链 401/403：夸克直链有分钟级时效，需要重新申请后再续传。"""
+
+
+def _safe_local(path, *, directory=False):
+    """检查落盘前的全部组件；不跟随链接、重解析点或多链接普通文件。"""
+    path = Path(path).absolute()
+    if any(part in ('.', '..') for part in path.parts):
+        raise DownloadError('下载目标路径不安全')
+    for candidate in (*reversed(path.parents), path):
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        is_directory = candidate != path or directory
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, 'st_file_attributes', 0) & 0x400
+                or (is_directory and not stat.S_ISDIR(info.st_mode))
+                or (not is_directory and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1))):
+            raise DownloadError('下载目标包含不支持的链接或文件类型')
+    return path
+
+
+@contextmanager
+def _open_part(path, mode):
+    path = _safe_local(path)
+    before = path.lstat() if path.exists() else None
+    flags = os.O_WRONLY | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    flags |= os.O_CREAT | os.O_EXCL if before is None else 0
+    if mode == 'ab':
+        flags |= os.O_APPEND
+    descriptor = os.open(path, flags, 0o600)
+    try:
+        opened = os.fstat(descriptor)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                or getattr(opened, 'st_file_attributes', 0) & 0x400
+                or (before is not None and (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino))):
+            raise DownloadError('下载断点在打开期间发生变化')
+        _safe_local(path)
+        if mode == 'wb':
+            os.ftruncate(descriptor, 0)
+        with os.fdopen(descriptor, mode) as handle:
+            descriptor = None
+            yield handle
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
 
 
 def safe_name(name: str) -> str:
@@ -124,6 +175,8 @@ class Downloader:
         self.stop_event = stop_event
         self.on_batch_progress = on_batch_progress
         self._link_cache: dict[str, str] = {}
+        self._download_deadline: float | None = None
+        self._transferred_bytes = 0
 
     # ==================== 回调工具 ====================
 
@@ -191,7 +244,12 @@ class Downloader:
         key = item.link_id
         if not refresh and key in self._link_cache:
             return self._link_cache[key]
-        links = self.client.download_links([key])
+        try:
+            links = self.client.download_links([key])
+        except DownloadError:
+            raise
+        except Exception:
+            raise DownloadError("申请下载直链失败，请检查账户或网络后重试") from None
         url = links.get(key, "") or next(iter(links.values()), "")
         if not url:
             raise DownloadError("未取到下载直链（可能需要在 Cookie 管理里重新登录）")
@@ -208,9 +266,25 @@ class Downloader:
         return folder / safe_name(item.name)
 
     def download_one(self, item: DownloadItem, overwrite: bool = False) -> DownloadResult:
+        try:
+            return self._download_one_checked(item, overwrite=overwrite)
+        except DownloadError:
+            raise
+        except Exception:
+            raise DownloadError('下载失败，请检查账户、网络或目标目录') from None
+
+    def _download_one_checked(self, item: DownloadItem, overwrite: bool = False) -> DownloadResult:
+        if (not isinstance(item, DownloadItem) or type(item.size) is not int
+                or not 0 <= item.size <= MAX_FILE_BYTES
+                or not isinstance(item.name, str) or not 0 < len(item.name) <= 2048
+                or not isinstance(item.rel_dir, str) or len(item.rel_dir) > 8192):
+            raise DownloadError('下载文件信息无效或超过安全上限')
+        _safe_local(self.local_root, directory=True)
         target = self._target(item)
         part = target.with_name(target.name + PART_SUFFIX)
+        _safe_local(target); _safe_local(part)
         target.parent.mkdir(parents=True, exist_ok=True)
+        _safe_local(target); _safe_local(part)
 
         # 已下完且大小对得上 → 跳过（增量下载的核心）
         if target.exists() and not overwrite:
@@ -219,7 +293,11 @@ class Downloader:
                                       target.stat().st_size, "已存在", skipped=True)
 
         started = time.time()
+        self._download_deadline = time.monotonic() + MAX_TRANSFER_SECONDS
+        self._transferred_bytes = 0
         done = part.stat().st_size if part.exists() else 0
+        if done > MAX_FILE_BYTES:
+            raise DownloadError("下载断点超过单文件安全上限")
         if item.size and done > item.size:
             # .part 比远端还大：说明远端文件变小了，旧断点作废
             part.unlink(missing_ok=True)
@@ -250,11 +328,10 @@ class Downloader:
                 time.sleep(min(1.5 * attempt, 6))
             except DownloadError:
                 raise
-            except Exception as exc:  # noqa: BLE001 - 网络层异常统一兜底
-                last_error = str(exc)
+            except Exception:  # noqa: BLE001 - 不回显签名 URL / 远端正文
                 attempt += 1
                 if attempt > MAX_RETRY:
-                    raise DownloadError(f"网络中断，重试 {MAX_RETRY} 次仍失败：{last_error}")
+                    raise DownloadError(f"网络中断，重试 {MAX_RETRY} 次仍失败") from None
                 self._log(f"连接中断，重试（第 {attempt} 次）：{item.name}")
                 time.sleep(min(1.5 * attempt, 6))
 
@@ -262,8 +339,7 @@ class Downloader:
         if item.size and final_size != item.size:
             raise DownloadError(f"大小不符（期望 {human_size(item.size)}，"
                                 f"实得 {human_size(final_size)}）")
-        if overwrite and target.exists():
-            target.unlink()
+        _safe_local(part); _safe_local(target)
         part.replace(target)
         self._progress(item.name, final_size, item.size or final_size, speed)
         return DownloadResult(True, item.name, str(target), final_size, "",
@@ -272,23 +348,34 @@ class Downloader:
     def _stream(self, url: str, part: Path, item: DownloadItem,
                 done: int) -> tuple[int, float]:
         """把直链内容写进 .part，返回 (总字节, 末速)。"""
-        # 部分 CDN（如夸克的播放域名）带了 Cookie 反而 412，由后端按 URL 决定要不要带
+        try:
+            return self._stream_checked(url, part, item, done)
+        except DownloadHTTPError as exc:
+            if exc.retryable:
+                raise OSError("受控下载连接中断") from None
+            raise DownloadError(str(exc)) from None
+
+    def _stream_checked(self, url: str, part: Path, item: DownloadItem,
+                        done: int) -> tuple[int, float]:
+        if done < 0 or done > MAX_FILE_BYTES:
+            raise DownloadError("下载断点超过单文件安全上限")
         if hasattr(self.client, "headers_for_download"):
             headers = dict(self.client.headers_for_download(url))
         else:
             headers = dict(self.client.download_headers())
         if done:
             headers["Range"] = f"bytes={done}-"
-        try:
-            resp = self.client.session.get(
-                url, headers=headers, stream=True, allow_redirects=True,
-                timeout=(CONNECT_TIMEOUT, READ_TIMEOUT))
-        except Exception as exc:  # noqa: BLE001 - requests 的异常族太杂，统一转网络错误
-            raise DownloadError(f"连接失败：{exc}") from exc
+        resp = open_download(
+            url, headers, provider=getattr(self.client, "download_provider", ""),
+            session=getattr(self.client, "session", None), cancelled=self._stopped,
+            deadline=self._download_deadline)
 
         with resp:
             if resp.status_code == 416:
-                # 服务器认为已经下完：只要大小对得上就当作完成
+                matched = re.fullmatch(r"bytes \*/([0-9]{1,13})",
+                                       resp.headers.get("content-range", ""))
+                if not matched or not done or int(matched[1]) != done:
+                    raise DownloadError("下载续传终点校验失败")
                 return done, 0.0
             if resp.status_code in (401, 403):
                 raise _LinkExpired(f"HTTP {resp.status_code}")
@@ -302,25 +389,44 @@ class Downloader:
                 done = 0
                 mode = "wb"
             elif resp.status_code == 206:
+                matched = re.fullmatch(r"bytes ([0-9]{1,13})-([0-9]{1,13})/([0-9]{1,13})",
+                                       resp.headers.get("content-range", ""))
+                if not matched:
+                    raise DownloadError("下载续传响应缺少有效范围")
+                start, end, remote_total = map(int, matched.groups())
+                if (start != done or end < start or remote_total != end + 1
+                        or remote_total > MAX_FILE_BYTES
+                        or (resp.content_length is not None
+                            and resp.content_length != end - start + 1)):
+                    raise DownloadError("下载续传范围校验失败")
                 mode = "ab"
             else:
                 mode = "wb"
+            if resp.status_code == 200 and resp.headers.get("content-range"):
+                raise DownloadError("下载响应范围与状态不符")
 
             started = time.monotonic()
             base = done
             samples = deque([(started, done)])
             total = item.size or 0
             if not total:
-                length = resp.headers.get("Content-Length")
+                length = resp.headers.get("content-length")
                 if length and length.isdigit():
                     total = base + int(length)
             speed = 0.0
             last_report = started
             self._progress(item.name, done, total, speed)
-            with open(part, mode) as handle:
+            with _open_part(part, mode) as handle:
                 for chunk in resp.iter_content(CHUNK):
                     if not chunk:
                         continue
+                    self._transferred_bytes += len(chunk)
+                    if self._transferred_bytes > MAX_TRANSFER_BYTES:
+                        raise DownloadError("下载累计传输超过任务安全上限")
+                    if done + len(chunk) > MAX_FILE_BYTES:
+                        raise DownloadError("下载超过单文件安全上限")
+                    if resp.status_code == 206 and done + len(chunk) > end + 1:
+                        raise DownloadError("下载响应超过续传范围")
                     handle.write(chunk)
                     done += len(chunk)
                     now = time.monotonic()
@@ -335,6 +441,8 @@ class Downloader:
                     if self._stopped():
                         self._progress(item.name, done, total, 0.0)
                         raise DownloadError("已停止")
+            if resp.status_code == 206 and done != end + 1:
+                raise DownloadError("下载续传响应未完整接收")
             return done, speed
 
     # ==================== 批量 ====================
@@ -356,8 +464,8 @@ class Downloader:
                 result = self.download_one(item, overwrite=overwrite)
             except DownloadError as exc:
                 result = DownloadResult(False, item.name, message=str(exc))
-            except Exception as exc:  # noqa: BLE001 - 三个后端的业务异常类型不同
-                result = DownloadResult(False, item.name, message=str(exc))
+            except Exception:  # noqa: BLE001 - 不回显上游异常中的凭据或签名链接
+                result = DownloadResult(False, item.name, message="下载失败，请检查账户、网络或目标目录")
             results.append(result)
             cancelled = self._stopped() and not result.ok
             if not cancelled:

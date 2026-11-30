@@ -518,20 +518,69 @@ def is_media_file(filepath: str) -> bool:
 
 def get_video_info(file_path: str) -> dict:
     """获取视频详细信息（分辨率、时长、编码等）"""
+    import math
     import subprocess
+    import time
+    from .process_tree import create_kill_job, assign_job, terminate_job
+
+    proc = reader = job = None
+    reader_started = False
+    finished = threading.Event()
+    chunks: list[bytes] = []
+    read_failed = threading.Event()
+    output_limit = 4 * 1024 * 1024
     try:
+        if sys.platform == "win32":
+            job = create_kill_job()
+            if job is None:
+                return {"error": "无法安全启动 ffprobe"}
         cmd = [
             find_ffprobe_exe(), "-v", "quiet",
             "-print_format", "json",
             "-show_format", "-show_streams",
             file_path
         ]
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        stdout, stderr = p.communicate(timeout=30)
-        if p.returncode != 0:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                creationflags=0x08000000 if sys.platform == "win32" else 0)
+        if job is not None and not assign_job(job, proc):
+            return {"error": "无法安全启动 ffprobe"}
+
+        def read_output():
+            total = 0
+            try:
+                while True:
+                    chunk = proc.stdout.read(min(65536, output_limit - total + 1))
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > output_limit:
+                        read_failed.set()
+                        break
+                    chunks.append(chunk)
+            except (OSError, ValueError):
+                read_failed.set()
+            finally:
+                finished.set()
+
+        deadline = time.monotonic() + 30
+        reader = threading.Thread(target=read_output, name="ffprobe-output", daemon=True)
+        reader.start()
+        reader_started = True
+        while not finished.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"error": "ffprobe 读取超时"}
+            finished.wait(min(0.05, remaining))
+        if read_failed.is_set():
+            return {"error": "ffprobe 输出无效或超过安全上限"}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {"error": "ffprobe 读取超时"}
+        if proc.wait(timeout=remaining) != 0:
             return {"error": "ffprobe 执行失败"}
 
-        data = json.loads(stdout.decode("utf-8", errors="ignore"))
+        data = json.loads(b"".join(chunks).decode("utf-8"))
 
         video_stream = None
         audio_stream = None
@@ -555,6 +604,8 @@ def get_video_info(file_path: str) -> dict:
             fps = round(float(num) / float(den), 2) if float(den) != 0 else 0
         else:
             fps = float(fps_str)
+        if not math.isfinite(duration) or not math.isfinite(fps):
+            return {"error": "ffprobe 输出包含无效数值"}
 
         file_size = int(data.get("format", {}).get("size", 0))
         orientation = "竖屏" if height > width else "横屏"
@@ -576,8 +627,39 @@ def get_video_info(file_path: str) -> dict:
             "audio_codec": audio_stream.get("codec_name", "") if audio_stream else "",
         }
         return info
-    except Exception as e:
-        return {"error": str(e)}
+    except subprocess.TimeoutExpired:
+        return {"error": "ffprobe 读取超时"}
+    except Exception:
+        return {"error": "无法读取视频信息，请检查文件与 ffprobe"}
+    finally:
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    try:
+                        proc.wait(timeout=2)
+                    except (OSError, subprocess.TimeoutExpired):
+                        try:
+                            proc.kill()
+                            proc.wait(timeout=2)
+                        except (OSError, subprocess.TimeoutExpired):
+                            pass
+            finally:
+                if job is not None:
+                    terminate_job(job)
+                    job = None
+                if reader_started:
+                    reader.join(timeout=2)
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+        if job is not None:
+            terminate_job(job)
 
 
 # ==================== 视频截图 ====================

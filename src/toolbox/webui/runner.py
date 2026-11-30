@@ -1,27 +1,16 @@
 """WebUI 无窗口启动入口：python main.py --webui [--webui-port 8765]。
 
-只导入 Qt-free 的看板服务；启动后把带令牌的访问地址写入
-config/webui_url.txt，便于打包后的无控制台环境取用。
+只导入 Qt-free 的看板服务；访问口令由父进程内存或启动环境传入，
+入口消费后不再留在环境中，不写入地址文件或启动日志。
 """
 
 from __future__ import annotations
 
 import argparse
 import os
-import secrets
+import string
 import sys
 import time
-from pathlib import Path
-
-
-def _write_url(url: str) -> Path | None:
-    try:
-        from toolbox.config_manager import get_config_dir
-        path = get_config_dir() / "webui_url.txt"
-        path.write_text(url + "\n", encoding="utf-8")
-        return path
-    except Exception:
-        return None
 
 
 def _safe_print(text: str) -> None:
@@ -32,29 +21,46 @@ def _safe_print(text: str) -> None:
         pass
 
 
-def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(prog="main.py --webui")
+class _SafeArgumentParser(argparse.ArgumentParser):
+    def error(self, _message):
+        raise ValueError("invalid WebUI arguments")
+
+
+def main(argv=None, *, token=None) -> int:
+    inherited = os.environ.pop("FMJJ_WEBUI_TOKEN", "")
+    token = inherited if token is None else token
+    arguments = list(argv[1:] if argv is not None else sys.argv[1:])
+    if any(arg == "--webui-token" or arg.startswith("--webui-token=") for arg in arguments):
+        _safe_print("WebUI 启动已拒绝：请通过全局设置或进程环境传递访问口令，不能放入命令行参数。")
+        return 2
+    valid_chars = string.ascii_letters + string.digits + "-_"
+    if (not isinstance(token, str) or not 32 <= len(token) <= 512
+            or any(char not in valid_chars for char in token)):
+        _safe_print("WebUI 启动已拒绝：请通过全局设置启动，或在进程环境中配置 32 至 512 位字母、数字、短横线或下划线组成的随机访问口令。")
+        return 2
+    parser = _SafeArgumentParser(prog="main.py --webui", allow_abbrev=False)
     parser.add_argument("--webui", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--webui-port", type=int, default=8765)
     parser.add_argument("--webui-host", default="127.0.0.1")
-    parser.add_argument("--webui-token", default="")
-    args, _unknown = parser.parse_known_args(argv[1:] if argv else sys.argv[1:])
-
-    token = (args.webui_token or os.environ.get("FMJJ_WEBUI_TOKEN")
-             or secrets.token_urlsafe(24))
-    from toolbox.webui.app import build_app
-
-    app = build_app(token, host=args.webui_host, port=args.webui_port)
     try:
+        args, _unknown = parser.parse_known_args(arguments)
+    except ValueError:
+        _safe_print("WebUI 启动参数无效，请检查监听地址与端口后重试。")
+        return 2
+    app = None
+    try:
+        from toolbox.webui.app import build_app
+        app = build_app(token, host=args.webui_host, port=args.webui_port)
         app.start()
-    except OSError as exc:
-        _safe_print(f"WebUI 启动失败：端口 {args.webui_port} 无法监听（{exc}）")
+    except Exception:
+        if app is not None:
+            try:
+                app.stop()
+            except Exception:
+                pass
+        _safe_print("WebUI 启动失败：服务无法安全启动，请检查端口与运行环境后重试。")
         return 1
-    url = app.url
-    path = _write_url(url)
-    _safe_print(f"WebUI 已启动：{url}")
-    if path is not None:
-        _safe_print(f"访问地址已写入：{path}")
+    _safe_print("WebUI 已启动；请使用全局设置中的访问地址或已配置的访问口令。")
     _safe_print("按 Ctrl+C 停止服务。")
     try:
         while True:
@@ -62,7 +68,11 @@ def main(argv=None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
-        app.stop()
+        try:
+            app.stop()
+        except Exception:
+            _safe_print("WebUI 停止失败，请检查服务状态。")
+            return 1
     return 0
 
 

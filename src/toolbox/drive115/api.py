@@ -30,11 +30,9 @@
 已知限制：
 
 - 下载直链与请求 UA 绑定，下载时必须用申请时同一个 UA；
-- 115 的下载 CDN（`cdnfhnfile.115.com`）常见拒绝是 `no cookie value`：
-  账号 Cookie 要放在会话罐里（而不是写死 `Cookie` 头），这样取链响应下发的
-  新 Cookie 才能一起带上；首个文件探活确认可用组合，被拒时把 CDN 原文带进错误；
+- 115 的下载 CDN（`cdnfhnfile.115.com`）可能要求 Cookie；受控传输不向 CDN
+  发送账号或响应下发的 Cookie，因此这类路径明确阻断，不回显 CDN 原文；
 - 请求头不发 `Origin`（CDN 会按跨域请求 403）；
-- 下载还依赖 Cookie 里的 `KID`（登录页会种下）；缺 KID 时错误里会点明；
 - 上传走单次 OSS `PUT`，单文件上限 5 GB；更大的文件会明确报错（未做 OSS 分片）；
 - 删除要 `fid + pid` 成对提交，pid 取自列目录时的缓存（没列过的 fid 退回根目录，
   115 会拒绝，返回 False 而不是静默成功）；
@@ -281,6 +279,7 @@ class Drive115Client:
 
     # 备份引擎据此判断能否走上传；115 已接入秒传 + OSS 直传
     supports_upload = True
+    download_provider = "drive115"
 
     @staticmethod
     def _parse_cookie(cookie: str) -> dict[str, str]:
@@ -300,10 +299,7 @@ class Drive115Client:
         self.cookie = cookie
         self.user_agent = user_agent
         self.session = requests.Session()
-        # 账号 Cookie 放进会话罐，而不是写死 Cookie 头：
-        # ① 取链接口若下发新 Cookie，罐里能自动带上；
-        # ② 显式 Cookie 头会覆盖罐内容，115 的 cdnfhnfile 节点正是靠这条判定
-        #    「no cookie value」→ 403。
+        # 会话罐仅供既有账户 API；受控下载不读取该罐，不能向 CDN 扩散账号 Cookie。
         self._account_cookies = self._parse_cookie(cookie)
         self.session.cookies.update(self._account_cookies)
         self.session.headers.update({
@@ -318,11 +314,9 @@ class Drive115Client:
         self._index_cache: dict[str, dict] = {}
         self._digest_cache: dict[tuple, tuple[str, str]] = {}
         self._user_id = ""
-        # 直链探活只做一次：记录最终可用的 UA / Cookie 方式
+        # 直链探活只缓存已验证 UA，不保存远端下发的下载 Cookie。
         self._download_checked = False
         self._download_ua = ""
-        self._download_mode = "jar"      # jar / meta
-        self._download_cookie = ""
         # 探活全部被拒后缓存原因：同一批后续文件直接失败，不再各等 6 次重试
         self._download_blocked = ""
         self.has_kid = "KID" in self._account_cookies
@@ -334,11 +328,19 @@ class Drive115Client:
     # ==================== 基础 ====================
 
     def _request(self, method: str, path: str, **kwargs) -> dict:
+        secure_download = kwargs.pop("secure_download", False)
         url = kwargs.pop("url", None) or f"{API_BASE}{path}"
         try:
+            if secure_download:
+                kwargs["allow_redirects"] = False
             resp = self.session.request(method, url, timeout=TIMEOUT, **kwargs)
         except (requests.RequestException, OSError) as exc:
+            if secure_download:
+                raise Drive115Error(-1, "下载链接接口连接失败", path) from None
             raise Drive115Error(-1, f"网络错误：{exc}", path)
+        if secure_download and not 200 <= resp.status_code < 300:
+            resp.close()
+            raise Drive115Error(-1, "下载链接接口拒绝请求或发生跳转", path)
         if resp.status_code in (401, 403):
             raise Drive115Error(resp.status_code, "登录已失效，请重新登录 115", path)
         try:
@@ -353,7 +355,8 @@ class Drive115Client:
                 code = payload.get("code") or -1
             message = (payload.get("error") or payload.get("msg")
                        or payload.get("message") or "接口返回失败")
-            raise Drive115Error(code, str(message), path)
+            raise Drive115Error(-1 if secure_download else code,
+                                "下载链接接口拒绝请求" if secure_download else str(message), path)
         return payload
 
     def user_info(self) -> dict:
@@ -496,70 +499,40 @@ class Drive115Client:
     # ==================== 下载 ====================
 
     def _fetch_download(self, pick: str) -> tuple[str, dict]:
-        """按 pickcode 申请直链，连同响应里可能下发的下载头字段一起返回。
-
-        115 的 `/files/download` 除 `file_url` 外还可能给 `user_agent` /
-        `cookie`（CDN 认的是这一份，不是账号 Cookie），先原样收着备用。
-        """
+        """按 pickcode 取直链与 UA，不接收远端下发的 Cookie。"""
         payload = self._request("GET", "/files/download", params={
-            "pickcode": pick, "_": int(time.time() * 1000)})
+            "pickcode": pick, "_": int(time.time() * 1000)}, secure_download=True)
         data = payload.get("data")
         nested = data if isinstance(data, dict) else {}
         url = str(payload.get("file_url") or nested.get("file_url")
                   or nested.get("url") or "")
         if not url:
             raise Drive115Error(-1, "未取到下载直链", "/files/download")
-        meta: dict = {"keys": sorted(set(payload) | set(nested))}
+        meta: dict = {}
         for source in (payload, nested):
-            for key in ("user_agent", "cookie", "downcookie"):
+            for key in ("user_agent",):
                 value = source.get(key)
                 if isinstance(value, str) and value and key not in meta:
                     meta[key] = value
         return url, meta
 
-    def _probe_link(self, url: str, ua: str, cookie: str | None) -> tuple[int, str]:
-        """试下载同一个直链，返回 (状态码, 响应片段)。
+    def _probe_link(self, url: str, ua: str) -> tuple[int, str]:
+        """探活与实际下载使用同一个受控传输，不读取或回显响应正文。"""
+        from toolbox.quark.download import DownloadError
+        from toolbox.quark.download_http import DownloadHTTPError, open_download
 
-        `cookie=None` 表示不写 Cookie 头、交给会话罐（账号 Cookie + 取链时
-        服务端新下的 Cookie）；传字符串则显式用这份 Cookie。
-        与下载引擎第一次请求完全一致（普通 GET、不带 Range），探活通过就说明
-        引擎马上要发的那个请求也能过。状态码 0 表示网络异常。
-        """
-        headers = {"User-Agent": ua, "Referer": REFERER, "Accept": "*/*"}
-        if cookie is not None:
-            headers["Cookie"] = cookie
+        headers = {"User-Agent": ua, "Cookie": self.cookie,
+                   "Referer": REFERER, "Accept": "*/*"}
         try:
-            resp = self.session.get(url, headers=headers, stream=True,
-                                    allow_redirects=True, timeout=(15, 30))
-        except (requests.RequestException, OSError) as exc:
-            return 0, f"探活未完成（{exc}）"
-        try:
-            if resp.status_code in (200, 206):
+            with open_download(url, headers, provider=self.download_provider, session=self.session) as resp:
                 return resp.status_code, ""
-            try:
-                body = resp.raw.read(200, decode_content=True) or b""
-                text = body.decode("utf-8", "replace").strip()
-            except Exception:  # noqa: BLE001 - 读取错误体失败不影响判定
-                text = ""
-            return resp.status_code, text[:180]
-        finally:
-            resp.close()
+        except DownloadHTTPError as exc:
+            if exc.retryable:
+                return 0, "下载探活连接失败"
+            raise DownloadError(str(exc)) from None
 
     def download_links(self, pickcodes: list[str]) -> dict[str, str]:
-        """按 pickcode 取直链；返回 `{pickcode: url}`。
-
-        115 的 CDN 对下载请求的 Cookie / UA 很挑（典型拒绝是
-        `{"message":"no cookie value"}`）。首个文件按顺序探活：
-
-        1. 会话罐（账号 Cookie，自动并入取链响应下发的 Cookie）
-        2. 响应里显式下发的 cookie（若有该字段）
-
-        命中哪种就按哪种下载。**不要伪装 `115Browser` UA**：实测
-        `115Browser` + 账号 Cookie 会被 CDN 判 `403 ua not match cookie`，
-        而重新申请直链时会直接回「文件大小超出限制，请使用115电脑端下载」，
-        把本来可用的链接毁掉。全部被拒时**直接报错并停止重试**，错误里带
-        每次的状态码、CDN 原文、直链主机和取链响应字段名。
-        """
+        """按 pickcode 取直链；需要向 CDN 发送凭据的路径明确阻断。"""
         from toolbox.quark.download import DownloadError
 
         if self._download_blocked:
@@ -575,63 +548,27 @@ class Drive115Client:
         if self._download_checked:
             return links
 
-        self._download_checked = True
         first = next(iter(links))
         meta = metas[first]
         # 直链可能绑定响应里下发的 UA，优先用它
         ua = str(meta.get("user_agent") or self.user_agent)
-        meta_cookie = str(meta.get("cookie") or meta.get("downcookie") or "")
-        attempts: list[str] = []
-
-        plans: list[tuple[str, str, str | None]] = [("会话罐", ua, None)]
-        if meta_cookie:
-            plans.append(("响应下发 cookie", ua, meta_cookie))
-        for label, probe_ua, cookie in plans:
-            code, detail = self._probe_link(links[first], probe_ua, cookie)
-            if code == 0:
-                # 网络异常不当作 CDN 拒绝，交给下载引擎重试
-                return links
-            if code in (200, 206):
-                self._download_ua = probe_ua
-                self._download_mode = "meta" if cookie is not None else "jar"
-                self._download_cookie = cookie or ""
-                return links
-            attempts.append(f"{label}：HTTP {code} {detail}".strip())
-
-        hint = ("" if self.has_kid else
-                "\n当前登录里没有 KID，可在 115 页面重新登录一次再试")
-        host = ""
-        try:
-            from urllib.parse import urlsplit
-            host = urlsplit(links[first]).netloc
-        except ValueError:
-            pass
-        keys = "、".join(meta.get("keys") or []) or "（无）"
-        try:
-            extra = len(self.session.cookies) - len(self._account_cookies)
-        except Exception:  # noqa: BLE001 - 诊断信息拿不到不影响报错
-            extra = 0
-        message = ("115 拒绝下载直链（已停止重试）：\n  "
-                   + "\n  ".join(attempts)
-                   + (f"\n直链主机：{host}" if host else "")
-                   + f"\n取链响应字段：{keys}"
-                   + (f"\n会话罐新增 Cookie：{extra} 个" if extra > 0 else "")
-                   + hint)
+        code, _detail = self._probe_link(links[first], ua)
+        if code == 0:
+            return links
+        if code in (200, 206):
+            self._download_checked = True
+            self._download_ua = ua
+            return links
+        message = "115 拒绝受控下载；CDN 凭据兼容尚未实现，已停止重试"
         self._download_blocked = message
         raise DownloadError(message)
 
     # ==================== 上传（待接入） ====================
 
     def download_headers(self) -> dict:
-        """直链下载头；UA 必须与申请直链时一致。
-
-        会话罐模式不写 Cookie 头，让 requests 用罐里的 Cookie（含取链时服务端
-        新下的那份）；只有响应明确下发了 cookie 才显式带上。
-        """
+        """UA 与申请时一致；Cookie 由传输层只向确切服务主机发送。"""
         headers = {"User-Agent": self._download_ua or self.user_agent,
-                   "Referer": REFERER, "Accept": "*/*"}
-        if self._download_mode == "meta" and self._download_cookie:
-            headers["Cookie"] = self._download_cookie
+                   "Cookie": self.cookie, "Referer": REFERER, "Accept": "*/*"}
         return headers
 
     def digest(self, path) -> tuple[str, str]:

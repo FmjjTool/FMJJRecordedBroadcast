@@ -199,6 +199,8 @@ def file_hashes(path: Path) -> tuple[str, str]:
 class QuarkClient:
     """一个登录态一个实例；`ensure_dir` 的结果按路径缓存。"""
 
+    download_provider = "quark"
+
     def __init__(self, cookie: str, user_agent: str = DEFAULT_UA, lanes: int = 3):
         cookie = (cookie or "").strip()
         if not cookie:
@@ -262,7 +264,8 @@ class QuarkClient:
             self.cookie = "; ".join(parts)
 
     def _request(self, method: str, path: str, body: dict | None = None,
-                 params: dict | None = None, retries: int = 2):
+                 params: dict | None = None, retries: int = 2, *,
+                 secure_download: bool = False):
         query = {"pr": "ucpro", "fr": "pc"}
         if params:
             query.update(params)
@@ -272,7 +275,10 @@ class QuarkClient:
             try:
                 resp = self.session.request(
                     method, url, params=query, json=body, headers=self._headers(),
-                    timeout=TIMEOUT)
+                    timeout=TIMEOUT, allow_redirects=not secure_download)
+                if secure_download and 300 <= resp.status_code < 400:
+                    resp.close()
+                    raise QuarkError(-1, "下载链接接口发生跳转，已拒绝", path)
                 self._absorb_cookies(resp)
                 try:
                     payload = resp.json()
@@ -280,6 +286,10 @@ class QuarkClient:
                     raise QuarkError(-1, f"接口返回非 JSON（HTTP {resp.status_code}）", path)
                 code = payload.get("code")
                 if resp.status_code >= 400 or code not in (0, None):
+                    if secure_download:
+                        # 仅保留内部超限回退所需枚举，不回显不可信 code 字段。
+                        safe_code = 23018 if code in (23018, "23018") else -1
+                        raise QuarkError(safe_code, "下载链接接口拒绝请求", path)
                     raise QuarkError(code if code is not None else resp.status_code,
                                      payload.get("message") or payload.get("msg") or "", path)
                 return payload
@@ -290,6 +300,8 @@ class QuarkClient:
                 if attempt >= retries:
                     break
                 time.sleep(1.5 * (attempt + 1))
+        if secure_download:
+            raise QuarkError(-1, "下载链接接口连接失败", path) from None
         raise QuarkError(-1, f"网络错误：{last_error}", path)
 
     # ==================== 目录 ====================
@@ -955,7 +967,8 @@ class QuarkClient:
         links: dict[str, str] = {}
         oversize: list[str] = []
         try:
-            payload = self._request("POST", "/file/download", body={"fids": fids})
+            payload = self._request("POST", "/file/download", body={"fids": fids},
+                                    secure_download=True)
             for item in payload.get("data") or []:
                 if not isinstance(item, dict):
                     continue
@@ -969,7 +982,8 @@ class QuarkClient:
             # 整批被拒：逐个重试，把真正超限的文件挑出来走播放链路
             for fid in fids:
                 try:
-                    payload = self._request("POST", "/file/download", body={"fids": [fid]})
+                    payload = self._request("POST", "/file/download", body={"fids": [fid]},
+                                            secure_download=True)
                 except QuarkError as one:
                     if str(one.code) == "23018":
                         oversize.append(fid)
@@ -999,7 +1013,8 @@ class QuarkClient:
             "support_right": "trial_1080P_zhizhen_pc",
         }
         payload = self._request("POST", "/batch/file/play/info",
-                                body=body, params={"uc_param_str": "utfrpr"})
+                                body=body, params={"uc_param_str": "utfrpr"},
+                                secure_download=True)
         data = payload.get("data") or {}
         for fid, info in data.items():
             if not isinstance(info, dict):
@@ -1032,12 +1047,9 @@ class QuarkClient:
         return links
 
     def headers_for_download(self, url: str) -> dict:
-        """按下载域名决定请求头：播放 CDN 带 Cookie 会 412（实测）。"""
-        headers = self.download_headers()
-        host = str(url or "").split("://", 1)[-1].split("/", 1)[0]
-        if host.startswith("video-") or host.startswith("video."):
-            headers.pop("Cookie", None)
-        return headers
+        """显式凭据只准发给受控确切主机，CDN 一律不附账户 Cookie。"""
+        from .download_http import prepare_headers
+        return prepare_headers(self.download_headers(), self.download_provider, url)
 
     def delete_files(self, fids: list[str]) -> bool:
         """把指定 fid 删到回收站（用于替换本工具上传过的旧版本）。

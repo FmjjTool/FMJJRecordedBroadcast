@@ -13,8 +13,10 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import re
 import secrets
+import socket
 import sys
 import threading
 import time
@@ -31,6 +33,11 @@ SESSION_TTL = 12 * 3600
 _MAX_SESSIONS = 64
 
 _MAX_BODY = 2 * 1024 * 1024
+_REQUEST_TIMEOUT = 15.0
+_MAX_CONNECTIONS = 32
+_MAX_QUERY_FIELDS = 256
+_MAX_JSON_DEPTH = 64
+_MAX_JSON_SEPARATORS = 100000
 _STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
@@ -266,6 +273,16 @@ class WebUIServer:
 
     def _dispatch(self, req: Request) -> object:
         if req.path == "/api/health":
+            challenge = req.headers.get("x-webui-ready")
+            if challenge is not None:
+                if not re.fullmatch(r"[0-9a-fA-F]{32}", challenge):
+                    return _error(400, "invalid readiness challenge")
+                if not self._token:
+                    return _error(503, "service unavailable")
+                proof = hmac.new(self._token.encode("utf-8"),
+                                 b"fmjj-webui-ready-v1:" + challenge.encode("ascii"),
+                                 hashlib.sha256).hexdigest()
+                return {"ok": True, "proof": proof}
             return {"ok": True}
         if req.path == "/api/auth/login" and req.method == "POST":
             if not self._origin_ok(req):
@@ -303,13 +320,62 @@ class WebUIServer:
 class _ThreadingServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 32
+
+    def __init__(self, *args, **kwargs):
+        self._connection_slots = threading.BoundedSemaphore(_MAX_CONNECTIONS)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self._connection_slots.acquire(blocking=False):
+            try:
+                request.settimeout(0.2)
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
+                                b"Connection: close\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connection_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_slots.release()
+
+    def shutdown_request(self, request):
+        # Give early 4xx/503 responses a FIN before unread input can cause a reset.
+        # Draining is bounded in both time and bytes, including trickle senders.
+        try:
+            request.shutdown(socket.SHUT_WR)
+            deadline = time.monotonic() + 0.1
+            remaining = 64 * 1024
+            while remaining > 0:
+                wait = deadline - time.monotonic()
+                if wait <= 0:
+                    break
+                request.settimeout(wait)
+                chunk = request.recv(min(4096, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            pass
+        finally:
+            self.close_request(request)
 
     def handle_error(self, request, client_address):
         exc = sys.exc_info()[1]
         if isinstance(exc, (ConnectionResetError, ConnectionAbortedError,
                             BrokenPipeError, TimeoutError)):
             return
-        super().handle_error(request, client_address)
+        # Tracebacks may contain request URLs, local paths or service secrets.
+        _log.error("WebUI connection failed; error_type=%s", type(exc).__name__)
 
 
 def _error(status: int, message: str) -> tuple[int, dict]:
@@ -320,10 +386,91 @@ def _json_bytes(payload) -> bytes:
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
 
+def _request_json(raw: bytes) -> object:
+    # Check structure before the JSON decoder allocates nested containers.
+    depth = separators = 0
+    quoted = escaped = False
+    for value in raw:
+        if quoted:
+            if escaped:
+                escaped = False
+            elif value == 92:
+                escaped = True
+            elif value == 34:
+                quoted = False
+        elif value == 34:
+            quoted = True
+        elif value in (91, 123):
+            depth += 1
+            if depth > _MAX_JSON_DEPTH:
+                raise ValueError("JSON nesting limit")
+        elif value in (93, 125):
+            depth -= 1
+        elif value in (44, 58):
+            separators += 1
+            if separators > _MAX_JSON_SEPARATORS:
+                raise ValueError("JSON structure limit")
+
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("duplicate JSON field")
+            result[key] = value
+        return result
+
+    def bad_number(_value):
+        raise ValueError("nonfinite JSON number")
+
+    def number(value):
+        result = float(value)
+        if not math.isfinite(result):
+            raise ValueError("nonfinite JSON number")
+        return result
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=pairs,
+                      parse_constant=bad_number, parse_float=number)
+
+
 def _make_handler(app: WebUIServer):
     class Handler(BaseHTTPRequestHandler):
         server_version = "FMJJWebUI/2.0"
         protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            self.request.settimeout(_REQUEST_TIMEOUT)
+            self._read_lock = threading.Lock()
+            self._read_epoch = 0
+            super().setup()
+
+        def handle_one_request(self):
+            with self._read_lock:
+                self._read_epoch += 1
+                epoch = self._read_epoch
+                self._read_expired = False
+                self._read_complete = False
+            self._read_timer = threading.Timer(_REQUEST_TIMEOUT, self._expire_read, (epoch,))
+            self._read_timer.daemon = True
+            self._read_timer.start()
+            try:
+                super().handle_one_request()
+            finally:
+                self._finish_read()
+
+        def _expire_read(self, epoch):
+            with self._read_lock:
+                if epoch == self._read_epoch and not self._read_complete:
+                    self._read_expired = True
+                    try:
+                        self.connection.shutdown(socket.SHUT_RD)
+                    except OSError:
+                        pass
+
+        def _finish_read(self):
+            with self._read_lock:
+                self._read_complete = True
+                self._read_timer.cancel()
+                return not self._read_expired
 
         def log_message(self, fmt, *args):
             return
@@ -468,23 +615,56 @@ def _make_handler(app: WebUIServer):
             self.wfile.write(body)
 
         def do_GET(self):
-            parsed = urlsplit(self.path)
+            try:
+                parsed = urlsplit(self.path)
+            except ValueError:
+                self.close_connection = True
+                self._send(_error(400, "invalid request target"))
+                return
+            if self._read_expired:
+                self.close_connection = True
+                self._send(_error(408, "request timeout"))
+                return
             if parsed.path in _STATIC:
+                self._finish_read()
                 self._serve_static(parsed.path)
                 return
             if parsed.path == "/favicon.ico":
+                self._finish_read()
                 self.send_response(204)
                 self.end_headers()
                 return
             self._handle("GET", parsed)
 
         def do_POST(self):
-            self._handle("POST", urlsplit(self.path))
+            try:
+                parsed = urlsplit(self.path)
+            except ValueError:
+                self.close_connection = True
+                self._send(_error(400, "invalid request target"))
+                return
+            self._handle("POST", parsed)
 
         def _handle(self, method: str, parsed) -> None:
-            query = parse_qs(parsed.query)
+            if self._read_expired:
+                self.close_connection = True
+                self._send(_error(408, "request timeout"))
+                return
+            try:
+                query = parse_qs(parsed.query, max_num_fields=_MAX_QUERY_FIELDS)
+            except ValueError:
+                self.close_connection = True
+                self._send(_error(400, "too many query fields"))
+                return
             headers = {key.lower(): value for key, value in self.headers.items()}
             body = {}
+            if ("transfer-encoding" in headers or any(
+                    len(self.headers.get_all(name, [])) > 1
+                    for name in ("Content-Length", "Host", "X-WebUI-Token",
+                                 "X-WebUI-Ready", "Origin"))):
+                self.close_connection = True
+                self._send(_error(400, "ambiguous request framing"))
+                return
             if method == "POST":
                 try:
                     length = int(headers.get("content-length", "0") or 0)
@@ -509,26 +689,40 @@ def _make_handler(app: WebUIServer):
                     self.close_connection = True
                     self._send(_error(413, "body too large"))
                     return
-                raw = self.rfile.read(length) if length else b""
+                try:
+                    raw = self.rfile.read(length) if length else b""
+                except (TimeoutError, OSError):
+                    self.close_connection = True
+                    self._send(_error(408, "request timeout"))
+                    return
+                if self._read_expired or len(raw) != length:
+                    self.close_connection = True
+                    self._send(_error(408 if self._read_expired else 400, "incomplete request body"))
+                    return
                 if raw:
                     try:
-                        body = json.loads(raw.decode("utf-8"))
-                    except (ValueError, UnicodeDecodeError):
+                        body = _request_json(raw)
+                    except (ValueError, UnicodeDecodeError, RecursionError):
                         self._send(_error(400, "invalid json"))
                         return
                     if not isinstance(body, dict):
                         self._send(_error(400, "invalid body"))
                         return
+            if not self._finish_read():
+                self.close_connection = True
+                self._send(_error(408, "request timeout"))
+                return
             req = Request(method=method, path=parsed.path, query=query,
                           headers=headers, json=body)
             try:
                 result = app._dispatch(req)
             except ApiError as exc:
-                result = _error(exc.status, str(exc))
-            except ValueError as exc:
-                result = _error(400, str(exc))
-            except Exception:
-                _log.exception("WebUI 接口失败：%s %s", method, parsed.path)
+                result = _error(exc.status, "请求未完成，请检查输入或稍后重试")
+            except ValueError:
+                result = _error(400, "请求参数无效")
+            except Exception as exc:
+                _log.error("WebUI request failed; method=%s error_type=%s",
+                           method, type(exc).__name__)
                 result = _error(500, "服务内部错误，请查看服务端日志")
             try:
                 self._send(result)

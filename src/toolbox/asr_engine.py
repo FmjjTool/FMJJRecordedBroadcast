@@ -30,6 +30,10 @@ from typing import Callable, Dict, List, Optional, Tuple
 import requests
 
 from .config_manager import get_app_root
+from .component_assets import ASR_PROGRAM, model_specs
+from .component_install import _directory, install_files, verify_files
+from .component_trust import (ComponentCancelled, ComponentTrustError,
+                              download_asset, verify_asset)
 from .utils import find_ffmpeg_exe, find_ffprobe_exe
 
 # ==================== 引擎 ====================
@@ -562,8 +566,7 @@ class WhisperApiClient:
 # ==================== 本地 faster-whisper ====================
 
 PROGRAM_FILE = "whisper-faster.exe"
-PROGRAM_URL = ("https://www.modelscope.cn/models/bkfengg/whisper-cpp"
-               "/resolve/master/whisper-faster.exe")
+PROGRAM_URL = ASR_PROGRAM.url
 MODEL_REPO_TPL = "pengzhendong/faster-whisper-{key}"
 MODELSCOPE_FILE_API = "https://www.modelscope.cn/api/v1/models/{repo}/repo/files"
 MODELSCOPE_RESOLVE = "https://www.modelscope.cn/models/{repo}/resolve/master/{path}"
@@ -571,21 +574,24 @@ LOCAL_READY_MARK = ".ready.json"
 
 
 def get_models_dir() -> Path:
-    """模型根目录：程序目录/models，不可写时退到 AppData。"""
+    """Read-only path selection; only the checked installer may create files."""
     candidates = [get_app_root() / "models"]
     appdata = os.environ.get("APPDATA")
     if appdata:
         candidates.append(Path(appdata) / "FengMingToolbox" / "models")
     for path in candidates:
         try:
-            path.mkdir(parents=True, exist_ok=True)
-            probe = path / ".write_test"
-            probe.write_text("1", encoding="utf-8")
-            probe.unlink()
-            return path
+            _directory(path)  # Reject junctions and links before any side effect.
+            if path.is_dir() or (path.parent.is_dir() and os.access(path.parent, os.W_OK)):
+                return path
+        except ComponentTrustError as exc:
+            raise AsrError(str(exc)) from None
         except OSError:
             continue
-    return candidates[-1]
+    try:
+        return _directory(candidates[-1])
+    except (ComponentTrustError, OSError):
+        raise AsrError("模型目录不安全或不可访问，已停止操作") from None
 
 
 def local_program_path() -> Path:
@@ -594,17 +600,27 @@ def local_program_path() -> Path:
 
 def local_program_ready() -> bool:
     exe = local_program_path()
-    return exe.exists() and exe.stat().st_size > 10 * 1024 * 1024
+    try:
+        verify_asset(exe, ASR_PROGRAM)
+        return True
+    except ComponentTrustError:
+        return False
 
 
 def local_model_dir(model_key: str) -> Path:
+    model_specs(model_key)  # Validate before joining any caller-controlled key.
     return get_models_dir() / f"faster-whisper-{model_key}"
 
 
 def local_model_ready(model_key: str) -> bool:
-    folder = local_model_dir(model_key)
-    return ((folder / LOCAL_READY_MARK).exists()
-            and (folder / "model.bin").exists())
+    # Cheap display status only; the actual execution boundary hashes every file.
+    try:
+        folder = local_model_dir(model_key)
+        return all((folder / name).is_file() and not (folder / name).is_symlink()
+                   and (folder / name).stat().st_size == spec.size
+                   for name, spec in model_specs(model_key).items())
+    except (ComponentTrustError, OSError):
+        return False
 
 
 def local_model_present(model_key: str) -> bool:
@@ -670,10 +686,15 @@ class LocalWhisperClient:
                    cancel: CancelCb = None) -> List[AsrSegment]:
         progress = progress or _noop_progress
         exe = local_program_path()
-        if not exe.exists():
-            raise AsrError("本地识别程序缺失，请到「语音设置」里下载")
-        if not local_model_ready(self.model_key):
-            raise AsrError(f"本地模型 {self.model_key} 未下载")
+        try:
+            progress(1, "校验本地程序与模型完整性")
+            verify_asset(exe, ASR_PROGRAM, cancel=cancel)
+            verify_files(local_model_dir(self.model_key), model_specs(self.model_key),
+                         cancel=cancel, allow_legacy_marker=True)
+        except ComponentCancelled:
+            raise AsrCancelled("已停止") from None
+        except ComponentTrustError as exc:
+            raise AsrError(str(exc)) from None
 
         line_width = "30" if self.language in ("zh", "ja", "ko") else "90"
         with tempfile.TemporaryDirectory(prefix="fmjj_whisper_") as tmp:
@@ -740,14 +761,9 @@ def program_downloaded_size() -> int:
 
 
 def _repo_file_list(model_key: str) -> List[Dict]:
-    repo = MODEL_REPO_TPL.format(key=model_key)
-    resp = requests.get(MODELSCOPE_FILE_API.format(repo=repo),
-                        params={"Revision": "master"}, timeout=60)
-    resp.raise_for_status()
-    files = (resp.json().get("Data") or {}).get("Files") or []
-    return [f for f in files
-            if f.get("Path") and not f["Path"].startswith(".")
-            and f["Path"] not in ("README.md", "configuration.json")]
+    """Compatibility metadata from the reviewed fixed allowlist, never master."""
+    return [{"Path": name, "Size": spec.size, "Sha256": spec.sha256,
+             "Revision": spec.version} for name, spec in model_specs(model_key).items()]
 
 
 DOWNLOAD_THREADS = 4  # 大文件分段并行数（复用媒体下载器的 Range 分段实现）
@@ -756,101 +772,47 @@ DOWNLOAD_THREADS = 4  # 大文件分段并行数（复用媒体下载器的 Rang
 def _download_stream(url: str, dst: Path, progress: Callable[[int, str], None],
                      cancel: CancelCb, label: str, base: int, span: int,
                      threads: int = DOWNLOAD_THREADS) -> None:
-    """下载单个文件：大文件走多线程分段，其余单流兜底。"""
-    headers = {
-        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                       "AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36"),
-    }
-    if threads > 1:
-        try:
-            from media_downloader import (
-                SEG_MIN_FILE_SIZE, _download_ranged, _probe_range,
-            )
-            total, range_ok, _content_type = _probe_range(url, headers)
-            if range_ok and total and total >= SEG_MIN_FILE_SIZE:
-                last = [0.0]
-
-                def _on_bytes(done: int, total_bytes: int) -> None:
-                    now = time.monotonic()
-                    if now - last[0] < 0.2 and done < total_bytes:
-                        return
-                    last[0] = now
-                    percent = base + int(span * done / max(1, total_bytes))
-                    progress(min(99, percent),
-                             f"{label} {done // 1048576}MB/{total_bytes // 1048576}MB")
-
-                _path, ok = _download_ranged(
-                    url, str(dst), headers, min(threads, 8), total,
-                    progress_cb=_on_bytes, cancel_check=cancel)
-                if ok:
-                    return
-                _check_cancel(cancel)
-        except AsrCancelled:
-            raise
-        except Exception:
-            pass  # 分段不可用/失败 → 单流兜底
-
-    tmp = dst.with_suffix(dst.suffix + ".part")
-    downloaded = 0
-    with requests.get(url, stream=True, timeout=(15, 120), headers=headers) as resp:
-        resp.raise_for_status()
-        total = int(resp.headers.get("Content-Length") or 0)
-        with open(tmp, "wb") as fh:
-            for chunk in resp.iter_content(chunk_size=256 * 1024):
-                if cancel and cancel():
-                    fh.close()
-                    tmp.unlink(missing_ok=True)
-                    raise AsrCancelled("已停止下载")
-                if not chunk:
-                    continue
-                fh.write(chunk)
-                downloaded += len(chunk)
-                if total:
-                    percent = base + int(span * downloaded / total)
-                    progress(min(99, percent),
-                             f"{label} {downloaded // 1048576}MB/{total // 1048576}MB")
-    tmp.replace(dst)
+    """Compatibility seam; arbitrary URLs and unauthenticated ranges are refused."""
+    candidates = [ASR_PROGRAM]
+    for key, _name, _size in LOCAL_MODELS:
+        candidates.extend(model_specs(key).values())
+    spec = next((item for item in candidates if item.url == url), None)
+    if spec is None:
+        raise AsrError("下载来源不在固定可信清单中，已停止操作")
+    try:
+        download_asset(spec, dst, cancel=cancel, progress=lambda done, total: progress(
+            min(99, base + int(span * done / total)),
+            f"{label} {done // 1048576}MB/{total // 1048576}MB"))
+    except ComponentCancelled:
+        raise AsrCancelled("已停止下载") from None
+    except ComponentTrustError as exc:
+        raise AsrError(str(exc)) from None
 
 
 def download_program(progress: Callable[[int, str], None] = None,
                      cancel: CancelCb = None) -> Path:
     progress = progress or (lambda _p, _m: None)
     dst = local_program_path()
-    dst.parent.mkdir(parents=True, exist_ok=True)
     progress(1, "下载本地识别程序（约 84MB）")
     _download_stream(PROGRAM_URL, dst, progress, cancel, "程序", 1, 99)
-    progress(100, "程序下载完成")
+    # No fallible callback after the atomic promotion commit point.
     return dst
 
 
 def download_model(model_key: str, progress: Callable[[int, str], None] = None,
                    cancel: CancelCb = None) -> Path:
     progress = progress or (lambda _p, _m: None)
-    folder = local_model_dir(model_key)
-    folder.mkdir(parents=True, exist_ok=True)
-    progress(1, "读取模型文件列表")
-    files = _repo_file_list(model_key)
-    if not files:
-        raise AsrError("模型文件列表为空，请检查网络")
-    repo = MODEL_REPO_TPL.format(key=model_key)
-    total_bytes = sum(int(f.get("Size") or 0) for f in files) or 1
-    done_bytes = 0
-    for item in files:
-        _check_cancel(cancel)
-        rel = item["Path"]
-        target = folder / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        size = int(item.get("Size") or 0)
-        base = int(99 * done_bytes / total_bytes)
-        span = max(1, int(99 * size / total_bytes))
-        _download_stream(MODELSCOPE_RESOLVE.format(repo=repo, path=rel),
-                         target, progress, cancel, rel, base, span)
-        done_bytes += size
-    (folder / LOCAL_READY_MARK).write_text(
-        json.dumps({"model": model_key, "files": [f["Path"] for f in files]},
-                   ensure_ascii=False), encoding="utf-8")
-    progress(100, "模型下载完成")
-    return folder
+    try:
+        specs = model_specs(model_key)
+        folder = local_model_dir(model_key)
+        progress(1, "校验固定模型清单")
+        return install_files(folder, specs, cancel=cancel,
+                             progress=lambda done, total: progress(
+                                 min(99, int(99 * done / total)), "下载并验证模型"))
+    except ComponentCancelled:
+        raise AsrCancelled("已停止下载") from None
+    except ComponentTrustError as exc:
+        raise AsrError(str(exc)) from None
 
 
 # ==================== 分块 + 调度 ====================

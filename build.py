@@ -799,127 +799,30 @@ WHISPER_MODELS = ("base",)
 
 
 def _download_file(url: str, dest: Path, label: str):
-    import requests
-
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.is_file() and dest.stat().st_size > 0:
-        print(f"  已存在：{label}")
-        return
-    tmp = dest.with_name(dest.name + ".part")
-    print(f"  下载：{label}")
-    with requests.get(url, stream=True, timeout=(15, 180)) as resp:
-        resp.raise_for_status()
-        with open(tmp, "wb") as f:
-            for chunk in resp.iter_content(1024 * 256):
-                if chunk:
-                    f.write(chunk)
-    tmp.replace(dest)
+    """Compatibility helper; only reviewed fixed assets are downloadable."""
+    if str(ROOT / "src") not in sys.path:
+        sys.path.insert(0, str(ROOT / "src"))
+    from toolbox.component_assets import ASR_PROGRAM, FFMPEG_ARCHIVE, ASR_MODEL_FILES
+    from toolbox.component_trust import download_asset, ComponentTrustError
+    assets = [ASR_PROGRAM, FFMPEG_ARCHIVE]
+    for group in ASR_MODEL_FILES.values():
+        assets.extend(group.values())
+    spec = next((asset for asset in assets if asset.url == url), None)
+    if spec is None:
+        raise ComponentTrustError("FULL 组件来源不在固定可信清单中，已停止")
+    return download_asset(spec, dest)
 
 
 def prepare_full_vendor():
-    """把 FULL 版需要的一切外部组件收集到 build_full_vendor/（只需跑一次）。"""
-    step("准备 FULL 版内置组件")
-    vendor = FULL_VENDOR
-    (vendor / "bin").mkdir(parents=True, exist_ok=True)
-    (vendor / "models").mkdir(parents=True, exist_ok=True)
-    (vendor / "browsers").mkdir(parents=True, exist_ok=True)
-
-    for exe in ("ffmpeg.exe", "ffprobe.exe"):
-        dst = vendor / "bin" / exe
-        if dst.exists():
-            print(f"  已存在：bin/{exe}")
-            continue
-        src = shutil.which(exe)
-        if not src:
-            sys.exit(f"本机未找到 {exe}，请先安装 FFmpeg（或手动放入 {dst}）")
-        shutil.copy2(src, dst)
-        print(f"  复制：{exe} ← {src}")
-
-    src = ROOT / "models" / "whisper-faster.exe"
-    dst = vendor / "models" / "whisper-faster.exe"
-    if not dst.exists():
-        if not src.is_file():
-            sys.exit(f"未找到本地转写程序：{src}")
-        shutil.copy2(src, dst)
-        print("  复制：whisper-faster.exe")
-
-    sys.path.insert(0, str(ROOT / "src"))
-    from toolbox import asr_engine, image_embedding
-
-    for key in WHISPER_MODELS:
-        folder = vendor / "models" / f"faster-whisper-{key}"
-        if (folder / "model.bin").is_file():
-            print(f"  已存在：faster-whisper-{key}")
-            continue
-        files = asr_engine._repo_file_list(key)
-        if not files:
-            sys.exit(f"模型 {key} 文件列表为空，请检查网络")
-        repo = asr_engine.MODEL_REPO_TPL.format(key=key)
-        for item in files:
-            rel = item["Path"]
-            url = asr_engine.MODELSCOPE_RESOLVE.format(repo=repo, path=rel)
-            _download_file(url, folder / rel, f"faster-whisper-{key}/{rel}")
-
-    clip_dir = vendor / "models" / "clip"
-    if not any(clip_dir.glob("*.onnx")):
-        last = None
-        for url in image_embedding.MODEL_DOWNLOAD_URLS:
-            try:
-                _download_file(url, clip_dir / "vision_model_quantized.onnx", "CLIP 视觉编码器")
-                last = None
-                break
-            except Exception as exc:  # noqa: BLE001 - 逐个源回退
-                last = exc
-                print(f"  源失败：{url}（{exc.__class__.__name__}）")
-        if last is not None:
-            sys.exit(f"CLIP 模型下载失败：{last}")
-
-    browsers_root = (Path(os.environ.get("LOCALAPPDATA", ""))
-                     / "ms-playwright")
-    shells = sorted(browsers_root.glob("chromium_headless_shell-*"))
-    target = vendor / "browsers" / shells[-1].name if shells else None
-    if shells and not (target / "chrome-win" / "headless_shell.exe").is_file():
-        shutil.copytree(shells[-1], target, dirs_exist_ok=True)
-        print(f"  复制：{shells[-1].name}")
-    elif target is not None:
-        print(f"  已存在：{target.name}")
-    else:
-        print("  警告：未找到 chromium_headless_shell-*，FULL 包将不含采集引擎内核")
-        print("        可先运行：python -m playwright install chromium-headless-shell")
-
-    print(f"组件目录：{vendor}")
+    """FULL requires a complete reviewed per-file manifest, never host caches."""
+    sys.exit("FULL 准备已停止：CLIP 与浏览器缺发布者独立完整性清单，"
+             "完整组件分发许可及逐文件收集尚未验收；未读取或复制本机组件")
 
 
 def stage_full_bundle(dist: Path):
-    """把内置组件装配进 dist，并写入 FULL_EDITION 标记。"""
-    step("装配 FULL 内置组件")
-    optional_hits = optional_llm_bundle_hits(FULL_VENDOR)
-    if optional_hits:
-        print("本地总结 CPU/GPU 引擎与 GGUF 不随 FULL 包内置：")
-        for hit in optional_hits:
-            print("  " + hit)
-        sys.exit("请将上述选装组件移出 FULL 供应商目录后重试；本次未复制内置组件")
-    missing = []
-    for rel in ("bin/ffmpeg.exe", "bin/ffprobe.exe", "models/whisper-faster.exe"):
-        if not (FULL_VENDOR / rel).is_file():
-            missing.append(rel)
-    for key in WHISPER_MODELS:
-        if not (FULL_VENDOR / "models" / f"faster-whisper-{key}" / "model.bin").is_file():
-            missing.append(f"models/faster-whisper-{key}")
-    if not any((FULL_VENDOR / "models" / "clip").glob("*.onnx")):
-        missing.append("models/clip/*.onnx")
-    if missing:
-        sys.exit("FULL 内置组件不完整，请先运行：python build.py --prepare-full\n"
-                 "缺少：" + "、".join(missing))
-
-    for sub in ("bin", "models", "browsers"):
-        src = FULL_VENDOR / sub
-        if src.is_dir():
-            shutil.copytree(src, dist / sub, dirs_exist_ok=True)
-            size = sum(p.stat().st_size for p in src.rglob("*") if p.is_file())
-            print(f"  {sub}/ → dist（{size / 1048576:.1f} MB）")
-    (dist / "FULL_EDITION").write_text("full\n", encoding="utf-8")
-    print("  写入标记：FULL_EDITION")
+    """Do not silently package an incomplete or unverified FULL edition."""
+    sys.exit("FULL 装配已停止：完整可信组件清单尚未验收；"
+             "未复制供应商目录或写入 FULL_EDITION")
 
 
 def build_installer(name: str, ver: dict, edition: str = "standard"):
@@ -973,6 +876,9 @@ def main():
     if args.prepare_full:
         prepare_full_vendor()
         return
+    if args.edition == "full":
+        # Validate before PyInstaller can clean shared build/dist directories.
+        prepare_full_vendor()
 
     ver = read_version_info()
     name = args.name or ver["APP_NAME"]

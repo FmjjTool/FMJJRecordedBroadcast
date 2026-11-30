@@ -3,7 +3,8 @@
 体积方案（安装包优化 2026-09-05）：
 - 安装包不再携带任何浏览器内核（原 QtWebEngine 由内嵌登录页承担、
   Playwright headless shell 226MB 改为按需下载）。
-- 启动优先级：系统 Edge → 系统 Chrome → 本地 headless shell（用户目录按需下载）。
+- 当前启动优先级：系统 Edge → 系统 Chrome。
+- 本地 headless shell 尚缺独立发布者完整性清单，暂停下载和未验证缓存执行。
 - 打包态下 playwright/_impl/_transport.py 会强制 PLAYWRIGHT_BROWSERS_PATH=0
   （只查 exe 旁 driver/package/.local-browsers，见项目记忆 4a48a57），
   本模块在 launch 前统一改为用户目录，headless shell 下载后即可被第 3 级命中。
@@ -15,11 +16,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-# 降级链：None = 不指定 channel（playwright 默认，即本地 headless shell）
+# 第三级仅作明确阻断；不能执行未验证的旧缓存。
 _CHANNELS = ["msedge", "chrome", None]
 
-# 国内镜像优先（Playwright 官方环境变量），失败自动回退官方 CDN
-_DOWNLOAD_HOSTS = ["https://npmmirror.com/mirrors/playwright", None]
+# 下载来源须先有固定版本与独立摘要；当前未通过验收。
+_DOWNLOAD_HOSTS = ()  # No mirror or moving browser archive is a trust source.
 
 _APP_DIR_NAME = "FengMingToolbox"
 
@@ -50,7 +51,7 @@ def ensure_env() -> None:
 
 
 def launch(p, headless: bool = True, **kwargs):
-    """按 Edge → Chrome → 默认 顺序启动浏览器。
+    """按 Edge → Chrome 顺序启动，未知来源的本地内核明确拒绝。
 
     参数与 playwright.chromium.launch 一致（args/timeout/proxy 等透传）。
     三级全失败时抛出最后一次的异常（调用方原有的 except 分支照常工作）。
@@ -62,6 +63,9 @@ def launch(p, headless: bool = True, **kwargs):
             kw = dict(kwargs)
             if ch:
                 kw["channel"] = ch
+            else:
+                from .component_assets import require_browser_assets
+                require_browser_assets()
             return p.chromium.launch(headless=headless, **kw)
         except Exception as e:  # noqa: BLE001 - 逐级降级，最终抛出
             last_err = e
@@ -83,9 +87,8 @@ def _driver_paths() -> tuple[Path, Path] | None:
 
 
 def headless_shell_installed() -> bool:
-    """本地 headless shell 是否已下载（降级链第 3 级是否可用）。"""
-    lb = browsers_dir()
-    return any(lb.glob("chromium_headless_shell-*"))
+    """Unverified legacy caches are not reported as trusted installed components."""
+    return False
 
 
 def headless_shell_dirs() -> list[Path]:
@@ -142,40 +145,17 @@ def uninstall_headless_shell() -> tuple[bool, int, str]:
 
 
 def download_headless_shell(log=None) -> bool:
-    """按需下载 headless shell 到用户目录（国内镜像优先）。
-
-    供设置页手动入口 / 首次使用兜底调用；约 91MB，调用方须先征得用户同意。
-    """
-    paths = _driver_paths()
-    if not paths:
+    """Fail closed until the browser archive has an independent publisher pin."""
+    from .component_assets import require_browser_assets
+    from .component_trust import ComponentTrustError
+    try:
+        require_browser_assets()
+    except ComponentTrustError as exc:
         if log:
-            log("未找到 Playwright 驱动，无法下载")
+            log(str(exc))
         return False
-    node, cli = paths
-    ensure_env()
-    env = dict(os.environ)
-    env["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers_dir())
-    for host in _DOWNLOAD_HOSTS:
-        env["PLAYWRIGHT_DOWNLOAD_HOST"] = host or ""
-        if not host:
-            env.pop("PLAYWRIGHT_DOWNLOAD_HOST", None)
-        try:
-            if log:
-                log(f"开始下载（{'国内镜像' if host else '官方源'}）…")
-            r = subprocess.run(
-                [str(node), str(cli), "install", "chromium-headless-shell"],
-                env=env, capture_output=True, text=True, timeout=1200,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if r.returncode == 0 and headless_shell_installed():
-                if log:
-                    log("下载完成")
-                return True
-            if log:
-                log(f"下载失败：{(r.stderr or r.stdout).strip()[:200]}")
-        except Exception as e:  # noqa: BLE001 - 镜像失败换下一个源
-            if log:
-                log(f"下载异常：{e}")
+    if log:
+        log("采集内核尚未通过完整性验收，已停止下载")
     return False
 
 

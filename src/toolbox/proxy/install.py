@@ -1,332 +1,402 @@
-"""代理内核安装：多源加速 + 断点续传 + 本地导入。
+"""固定发行版代理内核安装：可信 ZIP、受限解析及原子提交。
 
-GitHub 直连在国内常常只有十几 KB/s（21MB 的包要半小时），所以先对镜像做一次
-短测速，挑当前最快的源下载；中途卡住换源时从已下载的字节接着下（HTTP Range），
-已下好的部分不会白费。也支持「本地导入」：用浏览器/下载器下好 zip 再装。
-
-下载入口只挂在「全局设置 → 检测依赖」，页面本身不提供安装按钮（约定 11）。
-安装位置：config/proxy/bin/mihomo.exe（config/ 已在 .gitignore，不进仓库）。
+仅使用源码中固定的官方版本、长度和 SHA-256。下载、本地导入和每次
+installed 检测均验证同一清单；保留可信 ZIP 以派生 exe 的校验值，
+不信任本地 receipt、文件大小或曾经安装成功的标记。
+下载入口仍为全局设置；本模块不执行内核，也不停止运行中的实例。
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import io
 import os
-import shutil
+import stat
 import tempfile
+import threading
 import time
-import urllib.request
 import zipfile
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from pathlib import Path
 
-from . import settings
+from toolbox.component_trust import (
+    AssetSpec, ComponentCancelled, ComponentTrustError, copy_verified_asset,
+    download_asset, verify_asset,
+)
+from toolbox.config_manager import get_config_dir_readonly
 
 CORE_VERSION = "v1.19.34"
 CORE_ASSET = f"mihomo-windows-amd64-compatible-{CORE_VERSION}.zip"
-CORE_URL = (f"https://github.com/MetaCubeX/mihomo/releases/download/"
+CORE_URL = ("https://github.com/MetaCubeX/mihomo/releases/download/"
             f"{CORE_VERSION}/{CORE_ASSET}")
 DOWNLOAD_PAGE = "https://github.com/MetaCubeX/mihomo/releases"
-
-EXE_MIN_BYTES = 8 * 1024 * 1024      # 内核 exe 本体下限，明显更小视为异常
-ZIP_MIN_BYTES = 12 * 1024 * 1024     # 官方包约 21MB；低于此值基本是没下完
-PART_MAX_BYTES = 40 * 1024 * 1024    # 续传文件异常膨胀就重下
-
-PROBE_BYTES = 256 * 1024
-PROBE_TIMEOUT = 6
-READ_TIMEOUT = 25
-CHUNK_BYTES = 256 * 1024
-UA = "FengMingToolbox/proxy-installer"
-
-# 国内常见的 GitHub 加速前缀；{url} 处填原始 release 地址。
-MIRRORS = (
-    ("ghproxy.net", "https://ghproxy.net/{url}"),
-    ("ghfast.top", "https://ghfast.top/{url}"),
-    ("gh-proxy.com", "https://gh-proxy.com/{url}"),
-    ("ghproxy.cc", "https://ghproxy.cc/{url}"),
-    ("gh.llkk.cc", "https://gh.llkk.cc/{url}"),
-    ("github.moeyy.xyz", "https://github.moeyy.xyz/{url}"),
+_CORE_SPEC = AssetSpec(
+    "mihomo-windows-amd64-compatible", CORE_VERSION, CORE_URL, 22417383,
+    "cd6738d4648cc1a5f48049a1343b697ab510889d648f045c5c780fc1ab443a79",
+    ("release-assets.githubusercontent.com", "objects.githubusercontent.com"),
 )
+
+EXE_MIN_BYTES = 8 * 1024 * 1024
+_EXE_MAX_BYTES = 80 * 1024 * 1024
+_MAX_MEMBERS = 256
+_MAX_UNPACKED = 160 * 1024 * 1024
+_MAX_RATIO = 200
+_CHUNK_BYTES = 256 * 1024
+_MAX_SECONDS = 1800
+_EXE_NAMES = {"mihomo.exe", "mihomo-windows-amd64-compatible.exe"}
+_RESERVED = {"con", "prn", "aux", "nul", "clock$",
+             *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+_INSTALL_LOCK = threading.RLock()
 
 
 class InstallError(RuntimeError):
-    pass
+    """Only fixed, non-sensitive messages may leave the installer."""
 
 
-def _open(request, timeout):
-    """urlopen 的唯一出口：测试里替换它就能离线验证下载逻辑。"""
-    return urllib.request.urlopen(request, timeout=timeout)
+def _cancelled(cancel, started=None):
+    try:
+        stopped = cancel is not None and (cancel.is_set() if hasattr(cancel, "is_set") else cancel())
+    except Exception:
+        raise InstallError("无法确认内核安装状态，已停止操作") from None
+    if stopped:
+        raise InstallError("已取消内核安装，原有内核保持不变")
+    if started is not None and time.monotonic() - started > _MAX_SECONDS:
+        raise InstallError("内核安装超时，原有内核保持不变")
+
+
+def _notify(callback, *args):
+    if callback is not None:
+        try:
+            callback(*args)
+        except Exception:
+            raise InstallError("无法报告内核安装进度，已停止操作") from None
+
+
+def _is_link(info):
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _safe_path(path, *, directory=False):
+    """Inspect before mkdir/open; never follow a link or Windows reparse point."""
+    path = Path(path)
+    if (not path.name or any(part == ".." for part in path.parts)
+            or any(part.rstrip(" .") != part or ":" in part
+                   or part.split(".", 1)[0].casefold() in _RESERVED
+                   for part in path.parts if part != path.anchor)):
+        raise InstallError("内核文件路径不安全，已停止操作")
+    path = path.absolute()
+    for parent in reversed(path.parents):
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            continue
+        if _is_link(info) or not stat.S_ISDIR(info.st_mode):
+            raise InstallError("内核目录不安全，已停止操作")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return path
+    if (_is_link(info) or (not stat.S_ISDIR(info.st_mode) if directory else
+                          not stat.S_ISREG(info.st_mode) or info.st_nlink != 1)):
+        raise InstallError("内核文件类型不安全，已停止操作")
+    return path
+
+
+def _bin_dir(*, create=False):
+    # settings.bin_dir() creates parents before inspection; use the owner's
+    # side-effect-free path resolver and validate the same managed location.
+    path = _safe_path(get_config_dir_readonly() / "proxy" / "bin", directory=True)
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
+        _safe_path(path, directory=True)
+    return path
 
 
 def part_path() -> Path:
-    """断点续传文件：下完并解压成功后才删除。"""
-    return settings.bin_dir() / "mihomo.zip.part"
+    """兼容检测入口的缓存路径；仅复用整包校验通过的 ZIP，不做续传。"""
+    try:
+        return _safe_path(_bin_dir() / "mihomo.zip.part")
+    except InstallError:
+        raise
+    except Exception:
+        raise InstallError("无法安全访问内核缓存，已停止操作") from None
 
 
 def sources() -> list[tuple[str, str]]:
-    """候选源，镜像在前、直连兜底；settings.json 的 core_mirror 可自定义。"""
-    items: list[tuple[str, str]] = []
-    try:
-        custom = str(settings.load().get("core_mirror") or "").strip()
-    except Exception:
-        custom = ""
-    if custom:
-        items.append(("自定义镜像", custom.replace("{url}", CORE_URL)))
-    items.extend((label, template.format(url=CORE_URL))
-                 for label, template in MIRRORS)
-    items.append(("GitHub 直连", CORE_URL))
-    return items
-
-
-def installed() -> Path | None:
-    target = settings.bin_dir() / "mihomo.exe"
-    try:
-        if target.is_file() and target.stat().st_size >= EXE_MIN_BYTES:
-            return target
-    except OSError:
-        return None
-    return None
-
-
-def uninstall_core() -> tuple[bool, int, str]:
-    """删除程序下载的内置代理内核；提供商配置与外部内核不受影响。"""
-    target = installed()
-    if target is None:
-        return False, 0, "未安装内置代理内核"
-    from .core import core as proxy_core
-    try:
-        if proxy_core.is_running():
-            return False, 0, "代理内核正在运行，请先在网络代理页停止"
-    except Exception:
-        pass
-    try:
-        if target.parent.resolve() != settings.bin_dir().resolve() or target.is_symlink():
-            return False, 0, "内核路径异常，未删除"
-        size = target.stat().st_size
-        target.unlink()
-    except PermissionError:
-        return False, 0, "内核文件正在使用，请先停止代理"
-    except OSError as exc:
-        return False, 0, f"删除失败：{exc}"
-    return True, size, "已卸载代理内核，可重新下载"
-
-
-def _probe(url: str) -> float:
-    """取前 256KB 测速，返回字节/秒；0 表示这个源当前不可用。"""
-    request = urllib.request.Request(url, headers={
-        "User-Agent": UA,
-        "Range": f"bytes=0-{PROBE_BYTES - 1}",
-    })
-    started = time.monotonic()
-    try:
-        response = _open(request, PROBE_TIMEOUT)
-        with response:
-            if int(getattr(response, "status", 200) or 200) >= 400:
-                return 0.0
-            got = 0
-            while got < PROBE_BYTES:
-                if time.monotonic() - started > PROBE_TIMEOUT:
-                    break
-                chunk = response.read(64 * 1024)
-                if not chunk:
-                    break
-                got += len(chunk)
-    except Exception:
-        return 0.0
-    elapsed = max(time.monotonic() - started, 0.05)
-    if got < 64 * 1024:
-        return 0.0
-    return got / elapsed
+    """仅允许固定官方资产；旧镜像与任意 core_mirror 均不读取或连接。"""
+    return [("GitHub 固定版本", CORE_URL)]
 
 
 def rank_sources(status=None) -> list[tuple[str, str]]:
-    """并行测速后按速度排序；全部探测失败则退回镜像顺序依次尝试。"""
-    items = sources()
-    if status:
-        status("正在测试加速源（约 5 秒）…")
-    speeds: list[tuple[float, str, str]] = []
-    with ThreadPoolExecutor(max_workers=min(6, len(items))) as pool:
-        futures = {pool.submit(_probe, url): (label, url)
-                   for label, url in items}
-        for future in as_completed(futures):
-            label, url = futures[future]
-            try:
-                speed = future.result()
-            except Exception:
-                speed = 0.0
-            if speed > 0:
-                speeds.append((speed, label, url))
-    if not speeds:
-        return items
-    speeds.sort(reverse=True)
-    return [(label, url) for _speed, label, url in speeds]
+    _notify(status, "仅使用固定版本与 SHA-256 校验的官方内核包")
+    return sources()
 
 
-def _total_bytes(response, offset: int) -> int:
-    """从 Content-Range / Content-Length 推断完整包大小，未知时返回 0。"""
-    content_range = response.headers.get("Content-Range") or ""
-    if "/" in content_range:
-        try:
-            return int(content_range.rsplit("/", 1)[1])
-        except ValueError:
-            pass
+def _ensure_idle(proxy_core=None):
     try:
-        length = int(response.headers.get("Content-Length") or 0)
-    except ValueError:
-        length = 0
-    return length + offset if length else 0
+        if proxy_core is None:
+            from .core import core as proxy_core
+        running = proxy_core.is_running()
+    except Exception:
+        raise InstallError("无法确认代理内核运行状态，已停止操作") from None
+    if running is not False:
+        raise InstallError("代理内核正在运行或状态未知，请先在网络代理页停止")
+    return proxy_core
 
 
-def _fetch(url: str, part: Path, progress=None) -> int:
-    """把 url 续写进 part，返回当前 part 大小；网络异常原样抛出。"""
-    if part.is_file() and part.stat().st_size > PART_MAX_BYTES:
-        part.unlink()
-    offset = part.stat().st_size if part.is_file() else 0
-    headers = {"User-Agent": UA}
-    if offset:
-        headers["Range"] = f"bytes={offset}-"
-    request = urllib.request.Request(url, headers=headers)
-    with _open(request, READ_TIMEOUT) as response:
-        if int(getattr(response, "status", 200) or 200) >= 400:
-            raise InstallError(f"响应异常：HTTP {response.status}")
-        if offset and int(getattr(response, "status", 200) or 200) != 206:
-            offset = 0  # 该源不支持续传，只能从头写
-        total = _total_bytes(response, offset)
-        if progress:
-            progress(offset, total)
-        with open(part, "ab" if offset else "wb") as stream:
-            done = offset
-            while True:
-                chunk = response.read(CHUNK_BYTES)
-                if not chunk:
-                    break
-                stream.write(chunk)
-                done += len(chunk)
-                if progress:
-                    progress(done, total)
-    return part.stat().st_size if part.is_file() else 0
+@contextmanager
+def _operation_guard(cancel=None):
+    acquired, started = False, time.monotonic()
+    try:
+        while not acquired:
+            _cancelled(cancel)
+            if time.monotonic() - started > 5:
+                raise InstallError("另一项内核安装操作正在进行，已停止操作")
+            acquired = _INSTALL_LOCK.acquire(timeout=0.1)
+        yield
+    finally:
+        if acquired:
+            _INSTALL_LOCK.release()
 
 
-def _pick_member(archive: zipfile.ZipFile) -> zipfile.ZipInfo | None:
-    """挑出要安装的可执行文件。
+@contextmanager
+def _commit_guard(cancel=None):
+    """Share start/stop's existing lock only at the final mutation boundary."""
+    proxy_core = _ensure_idle()
+    lock = getattr(proxy_core, "_lock", None)
+    if lock is None:
+        raise InstallError("无法锁定代理内核状态，已停止操作")
+    acquired = False
+    try:
+        started = time.monotonic()
+        while not acquired:
+            _cancelled(cancel, started)
+            if time.monotonic() - started > 5:
+                raise InstallError("代理内核状态繁忙，已停止操作")
+            acquired = lock.acquire(timeout=0.1)
+        _ensure_idle(proxy_core)
+        _cancelled(cancel)
+        yield
+    finally:
+        if acquired:
+            lock.release()
 
-    官方包里的文件名不固定：v1.19.x 的 zip 内是
-    `mihomo-windows-amd64-compatible.exe`，而不是 `mihomo.exe`。按
-    「精确 mihomo.exe → 名称以 mihomo 开头的 exe → 包内唯一的 exe」依次匹配，
-    避免因为改名就整包安装失败。
-    """
-    exes = [info for info in archive.infolist()
-            if not info.is_dir() and info.filename.lower().endswith(".exe")]
-    for info in exes:
-        if Path(info.filename).name.lower() == "mihomo.exe":
-            return info
-    for info in exes:
-        if Path(info.filename).name.lower().startswith("mihomo"):
-            return info
-    if len(exes) == 1:
-        return exes[0]
-    return None
+
+def _snapshot(zip_path, cancel=None):
+    """Read bounded immutable bytes and rehash after the public verifier."""
+    source = _safe_path(verify_asset(zip_path, _CORE_SPEC, cancel=cancel))
+    before = source.lstat()
+    started = time.monotonic()
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(source, flags), "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if (_identity(opened) != _identity(before) or _is_link(opened)
+                or not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1):
+            raise InstallError("内核包在读取期间发生变化，已停止操作")
+        output = bytearray()
+        digest = hashlib.sha256()
+        while True:
+            _cancelled(cancel, started)
+            chunk = handle.read(min(_CHUNK_BYTES, _CORE_SPEC.size - len(output) + 1))
+            if not chunk:
+                break
+            output.extend(chunk)
+            if len(output) > _CORE_SPEC.size:
+                raise InstallError("内核包大小异常，已停止操作")
+            digest.update(chunk)
+        after = os.fstat(handle.fileno())
+    _safe_path(source)
+    if (_identity(before) != _identity(after) or _identity(before) != _identity(source.lstat())
+            or len(output) != _CORE_SPEC.size
+            or not hmac.compare_digest(digest.hexdigest(), _CORE_SPEC.sha256)):
+        raise InstallError("内核包完整性校验失败，原有内核保持不变")
+    return bytes(output)
 
 
-def _extract(zip_path: Path, target: Path) -> None:
+def _pick_member(archive: zipfile.ZipFile) -> zipfile.ZipInfo:
+    entries = archive.infolist()
+    if not entries or len(entries) > _MAX_MEMBERS:
+        raise InstallError("内核包条目数量异常，已停止操作")
+    seen, files, candidates, total = set(), set(), [], 0
+    for entry in entries:
+        # ZipInfo normalizes native separators and truncates at NUL. Inspect
+        # its original spelling as well, rather than accepting that alias.
+        name = entry.orig_filename
+        path = name[:-1] if name.endswith("/") else name
+        parts = path.split("/")
+        if (name != entry.filename or not path or len(name) > 512
+                or any(ord(c) < 32 or ord(c) > 126 for c in name)
+                or any(c in name for c in '\\:<>"|?*')
+                or any(not part or len(part) > 255 or part in (".", "..")
+                       or part.rstrip(" .") != part
+                       or part.split(".", 1)[0].casefold() in _RESERVED for part in parts)):
+            raise InstallError("内核包包含不安全路径，已停止操作")
+        normalized = path.casefold()
+        mode = entry.external_attr >> 16
+        kind = stat.S_IFMT(mode)
+        if (normalized in seen or entry.flag_bits & 1
+                or entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                or kind not in (0, stat.S_IFREG, stat.S_IFDIR)
+                or (kind == stat.S_IFDIR) != entry.is_dir() and kind != 0
+                or entry.file_size < 0 or entry.compress_size < 0
+                or entry.file_size > _EXE_MAX_BYTES
+                or entry.file_size > max(1, entry.compress_size) * _MAX_RATIO):
+            raise InstallError("内核包条目不安全或资源超限，已停止操作")
+        seen.add(normalized)
+        total += entry.file_size
+        if total > _MAX_UNPACKED:
+            raise InstallError("内核包解压总量超限，已停止操作")
+        if not entry.is_dir():
+            files.add(normalized)
+            if parts[-1].casefold().endswith(".exe"):
+                if parts[-1].casefold() not in _EXE_NAMES:
+                    raise InstallError("内核包包含非预期可执行文件，已停止操作")
+                candidates.append(entry)
+    if any("/".join(name.split("/")[:level]) in files
+           for name in seen for level in range(1, len(name.split("/")))):
+        raise InstallError("内核包路径存在冲突，已停止操作")
+    if len(candidates) != 1 or not EXE_MIN_BYTES <= candidates[0].file_size <= _EXE_MAX_BYTES:
+        raise InstallError("内核包缺少唯一受信任内核，已停止操作")
+    return candidates[0]
+
+
+def _read_exe(archive, member, *, outgoing=None, cancel=None):
+    digest, done, started = hashlib.sha256(), 0, time.monotonic()
+    with archive.open(member) as incoming:
+        while True:
+            _cancelled(cancel, started)
+            chunk = incoming.read(min(_CHUNK_BYTES, member.file_size - done + 1))
+            if not chunk:
+                break
+            done += len(chunk)
+            if done > member.file_size or done > _EXE_MAX_BYTES:
+                raise InstallError("内核包解压大小异常，已停止操作")
+            digest.update(chunk)
+            if outgoing is not None:
+                outgoing.write(chunk)
+    if done != member.file_size:
+        raise InstallError("内核包解压不完整，已停止操作")
+    return AssetSpec("mihomo-executable", CORE_VERSION, CORE_URL, done, digest.hexdigest())
+
+
+def installed() -> Path | None:
+    """缺少可信 ZIP、exe 被改动、链接或校验失败均不能判定已安装。"""
+    try:
+        target = _safe_path(_bin_dir() / "mihomo.exe")
+        with zipfile.ZipFile(io.BytesIO(_snapshot(part_path()))) as archive:
+            spec = _read_exe(archive, _pick_member(archive))
+        return verify_asset(target, spec)
+    except Exception:
+        return None
+
+
+def _extract(zip_path: Path, target: Path, *, cancel=None) -> None:
     temporary = None
     try:
-        with zipfile.ZipFile(zip_path) as archive:
+        _cancelled(cancel)
+        _ensure_idle()
+        target = _safe_path(target)
+        if target != _bin_dir() / "mihomo.exe":
+            raise InstallError("内核安装目标不在受控目录，已停止操作")
+        snapshot = _snapshot(zip_path, cancel)
+        with zipfile.ZipFile(io.BytesIO(snapshot)) as archive:
             member = _pick_member(archive)
-            if member is None:
-                names = "、".join(Path(i.filename).name
-                                  for i in archive.infolist() if not i.is_dir())[:120]
-                raise InstallError(f"内核包内未找到 mihomo 可执行文件（包内：{names or '空'}）")
-            if member.file_size > 80 * 1024 * 1024:
-                raise InstallError("内核包内文件大小异常，已停止解压")
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(member) as src, tempfile.NamedTemporaryFile(
-                    delete=False, dir=target.parent, suffix=".exe.tmp") as dst:
-                shutil.copyfileobj(src, dst)
-                temporary = dst.name
-    except zipfile.BadZipFile as exc:
-        raise InstallError("内核包未下载完整或已损坏") from exc
-    if temporary is None:
-        raise InstallError("内核包解压失败")
-    if Path(temporary).stat().st_size < EXE_MIN_BYTES:
-        os.unlink(temporary)
-        raise InstallError("内核文件大小异常，请重试")
-    os.replace(temporary, target)
+            _bin_dir(create=True)
+            _safe_path(target)
+            with tempfile.NamedTemporaryFile(prefix=".fmjj-mihomo-", suffix=".stage",
+                                             dir=target.parent, delete=False) as outgoing:
+                temporary = Path(outgoing.name)
+                executable = _read_exe(archive, member, outgoing=outgoing, cancel=cancel)
+                outgoing.flush()
+                os.fsync(outgoing.fileno())
+        verify_asset(temporary, executable, cancel=cancel)
+        # Retain the independent pinned package, not a self-reported receipt.
+        # Cache copy failures and cancellation still precede the exe commit.
+        copy_verified_asset(zip_path, part_path(), _CORE_SPEC, cancel=cancel)
+        with _commit_guard(cancel):
+            _safe_path(target)
+            copy_verified_asset(temporary, target, executable, cancel=cancel)
+    finally:
+        if temporary is not None:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass  # Only this call's random, owned staging file.
 
 
 def _zip_ready(zip_path: Path) -> bool:
-    """能读出目录且体积达标才算下完；不整包校验，避免多读 21MB。"""
     try:
-        if zip_path.stat().st_size < ZIP_MIN_BYTES:
-            return False
-        with zipfile.ZipFile(zip_path) as archive:
-            return bool(archive.namelist())
-    except (OSError, zipfile.BadZipFile):
+        verify_asset(zip_path, _CORE_SPEC)
+        return True
+    except Exception:
         return False
 
 
-def install_from_zip(zip_path: str | os.PathLike, progress=None) -> Path:
-    """安装用户自己下载好的内核 zip（浏览器/下载器下完再导入）。"""
-    source = Path(zip_path)
-    if not source.is_file():
-        raise InstallError("找不到这个文件，请重新选择")
-    if progress:
-        progress(0, source.stat().st_size)
-    target = settings.bin_dir() / "mihomo.exe"
-    _extract(source, target)
-    if progress:
-        progress(source.stat().st_size, source.stat().st_size)
-    if not target.is_file() or target.stat().st_size < EXE_MIN_BYTES:
-        raise InstallError("内核安装后校验失败，请重试")
-    return target
+def _fetch(url: str, part: Path, progress=None, *, cancel=None) -> int:
+    if url != CORE_URL or _safe_path(part) != part_path():
+        raise InstallError("内核下载来源或缓存路径不受信任，已停止操作")
+    download_asset(_CORE_SPEC, part, progress=progress, cancel=cancel)
+    return _CORE_SPEC.size
 
 
-def download_core(progress=None, status=None) -> Path:
-    """多源下载并安装内核；progress(done, total) 报进度，status(text) 报当前动作。"""
-    target = settings.bin_dir() / "mihomo.exe"
-    part = part_path()
-    ranked = rank_sources(status)
-    resumed = part.stat().st_size if part.is_file() else 0
-    failures: list[str] = []
+def install_from_zip(zip_path: str | os.PathLike, progress=None, *, cancel=None) -> Path:
+    """仅导入与固定官方资产清单完全相符的 ZIP。"""
+    try:
+        with _operation_guard(cancel):
+            _cancelled(cancel)
+            _ensure_idle()
+            target = _safe_path(_bin_dir() / "mihomo.exe")
+            _notify(progress, 0, _CORE_SPEC.size)
+            _extract(Path(zip_path), target, cancel=cancel)
+            return target  # No cancellable operation or callback after commit.
+    except InstallError:
+        raise
+    except ComponentCancelled:
+        raise InstallError("已取消内核安装，原有内核保持不变") from None
+    except Exception:
+        raise InstallError("内核包或文件安全校验失败，原有内核保持不变") from None
 
-    for round_no in range(2):
-        if round_no:
-            if status:
-                status("第一轮全部失败，重试剩余部分…")
-        for label, url in ranked:
-            have = part.stat().st_size if part.is_file() else 0
-            if status:
-                note = f"，续传 {have / 1024 ** 2:.1f}MB" if have else ""
-                status(f"从 {label} 下载{note}")
-            try:
-                _fetch(url, part, progress=progress)
-                if not _zip_ready(part):
-                    failures.append(f"{label}：包不完整")
-                    continue
-                _extract(part, target)
-                part.unlink(missing_ok=True)
-                if not target.is_file() or target.stat().st_size < EXE_MIN_BYTES:
-                    raise InstallError("内核安装后校验失败")
-                return target
-            except InstallError as exc:
-                failures.append(f"{label}：{exc}")
-            except Exception as exc:
-                failures.append(f"{label}：{type(exc).__name__} {exc}")
-            # 包本身完整（例如换了源但文件已下全），即使这次 fetch 报错也试着装一次
-            if part.is_file() and part.stat().st_size >= ZIP_MIN_BYTES and _zip_ready(part):
-                try:
-                    _extract(part, target)
-                except InstallError as exc:
-                    failures.append(f"{label}：{exc}")
-                    continue
-                part.unlink(missing_ok=True)
-                return target
 
-    hint = "；".join(failures[:6]) or "没有可用下载源"
-    more = "" if len(failures) <= 6 else f"（共 {len(failures)} 次尝试）"
-    partial = ""
-    if part.is_file() and part.stat().st_size:
-        partial = f"；已保留 {part.stat().st_size / 1024 ** 2:.1f}MB 续传文件，下次从这里继续"
-    raise InstallError(
-        f"加速源均下载失败{hint}{more}{partial}。"
-        "可在「全局设置 → 检测依赖 → 代理内核」用「本地导入」安装自己下好的 zip。"
-        f"下载页：{DOWNLOAD_PAGE}")
+def download_core(progress=None, status=None, *, cancel=None) -> Path:
+    """固定官方资产下载；缓存命中也验 SHA-256，失败不回退未知包。"""
+    try:
+        with _operation_guard(cancel):
+            _cancelled(cancel)
+            _ensure_idle()
+            target = _safe_path(_bin_dir() / "mihomo.exe")
+            rank_sources(status)
+            _notify(status, "正在下载并校验固定官方内核包…")
+            _fetch(CORE_URL, part_path(), progress=progress, cancel=cancel)
+            _notify(status, "正在验证内核包并原子安装…")
+            _extract(part_path(), target, cancel=cancel)
+            return target
+    except InstallError:
+        raise
+    except ComponentCancelled:
+        raise InstallError("已取消内核安装，原有内核保持不变") from None
+    except Exception:
+        raise InstallError("官方内核下载或安全校验失败，原有内核保持不变") from None
+
+
+def uninstall_core() -> tuple[bool, int, str]:
+    """仅删除通过固定清单复核的受控 exe；未知状态和占用均拒绝。"""
+    try:
+        with _operation_guard(), _commit_guard():
+            target = installed()
+            if target is None:
+                return False, 0, "未找到通过安全校验的内置代理内核"
+            target = _safe_path(target)
+            size = target.stat().st_size
+            target.unlink()
+            return True, size, "已卸载代理内核，可信 ZIP 缓存已保留"
+    except InstallError as exc:
+        return False, 0, str(exc)
+    except PermissionError:
+        return False, 0, "内核文件正在使用，未删除"
+    except Exception:
+        return False, 0, "无法安全删除内核文件，已停止操作"

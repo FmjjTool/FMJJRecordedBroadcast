@@ -28,13 +28,8 @@ CLIP_STD = np.array((0.26862954, 0.26130258, 0.27577711), dtype=np.float32)
 DEFAULT_SIZE = 224
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 
-# 一键下载的推荐模型：优先国内镜像，失败再走官方；文件由用户主动下载到本机
-MODEL_DOWNLOAD_URLS = (
-    "https://hf-mirror.com/Xenova/clip-vit-base-patch32/resolve/main/onnx/"
-    "vision_model_quantized.onnx",
-    "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/"
-    "vision_model_quantized.onnx",
-)
+# 发布者固定 revision / SHA-256 未完成验收前，不接受推荐源或任意替换 URL。
+MODEL_DOWNLOAD_URLS = ()
 MODEL_MIN_BYTES = 20 * 1024 * 1024
 _DOWNLOAD_CHUNK = 256 * 1024
 
@@ -351,100 +346,16 @@ class ImageEmbedder:
 def download_default_model(target_dir=None, urls=None, progress=None,
                            cancel=None, min_bytes: int = MODEL_MIN_BYTES,
                            validate: bool = True) -> Path:
-    """一键下载推荐 CLIP 视觉编码器，支持断点续传与取消。
-
-    progress(done_bytes, total_bytes)；cancel 为 threading.Event。
-    先写 <模型名>.part，校验通过后原子替换为正式文件。
-    """
-    url_list = [str(url) for url in (urls or MODEL_DOWNLOAD_URLS) if url]
-    if not url_list:
-        raise DownloadError("没有可用的下载地址")
-    directory = Path(target_dir) if target_dir else default_model_dir()
+    """Recommended downloads require publisher pins; local model selection stays available."""
+    from .component_assets import require_clip_asset
+    from .component_trust import ComponentTrustError
     try:
-        directory.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise DownloadError(f"无法创建模型目录：{exc}") from exc
-    name = Path(urlsplit(url_list[0]).path).name or "vision_model_quantized.onnx"
-    target = directory / name
-    part = target.with_name(name + ".part")
-    if target.is_file() and target.stat().st_size >= min_bytes:
-        return target
-
-    errors = []
-    completed = False
-    for url in url_list:
-        if cancel is not None and cancel.is_set():
-            raise DownloadCancelled("已停止下载")
-        try:
-            _download_one(url, part, progress, cancel)
-            completed = True
-            break
-        except DownloadCancelled:
-            raise
-        except DownloadError as exc:
-            errors.append(str(exc))
-    if not completed:
-        detail = "；".join(errors[-2:]) if errors else "未知错误"
-        raise DownloadError(f"下载失败：{detail}")
-
-    size = part.stat().st_size if part.is_file() else 0
-    if size < min_bytes:
-        part.unlink(missing_ok=True)
-        raise DownloadError(f"下载文件不完整（{size} 字节），请重试")
-    if validate:
-        try:
-            _load_session(part, cache=False)
-        except EmbeddingError as exc:
-            part.unlink(missing_ok=True)
-            raise DownloadError(f"模型校验失败：{exc}") from exc
-    try:
-        os.replace(part, target)
-    except OSError as exc:
-        raise DownloadError(f"无法保存模型：{exc}") from exc
-    return target
+        require_clip_asset()
+    except ComponentTrustError as exc:
+        raise DownloadError(str(exc)) from None
+    raise DownloadError("图识别推荐下载尚未通过完整性验收，已停止")
 
 
 def _download_one(url, part: Path, progress, cancel) -> None:
-    try:
-        import requests
-    except ImportError as exc:  # requests 属于既有依赖，缺失时给出明确提示
-        raise DownloadError("缺少 requests 依赖，请先安装：pip install requests") from exc
-    offset = part.stat().st_size if part.is_file() else 0
-    headers = {"User-Agent": "Mozilla/5.0 FengMingToolbox"}
-    if offset:
-        headers["Range"] = f"bytes={offset}-"
-    try:
-        with requests.get(url, headers=headers, stream=True, allow_redirects=True,
-                          timeout=(20, 60)) as response:
-            if response.status_code == 416 and offset:
-                return
-            if response.status_code not in (200, 206):
-                raise DownloadError(f"下载源返回 HTTP {response.status_code}")
-            content_type = (response.headers.get("Content-Type") or "").lower()
-            if "text/html" in content_type:
-                raise DownloadError("下载源返回了网页而不是模型文件")
-            mode = "ab" if offset and response.status_code == 206 else "wb"
-            if mode == "ab":
-                match = re.match(r"bytes\s+(\d+)-",
-                                 response.headers.get("Content-Range") or "")
-                if match and int(match.group(1)) != offset:
-                    mode = "wb"
-            if mode == "wb":
-                offset = 0
-            try:
-                total = offset + int(response.headers.get("Content-Length") or 0)
-            except (TypeError, ValueError):
-                total = 0
-            done = offset
-            with open(part, mode) as handle:
-                for chunk in response.iter_content(_DOWNLOAD_CHUNK):
-                    if cancel is not None and cancel.is_set():
-                        raise DownloadCancelled("已停止下载")
-                    if not chunk:
-                        continue
-                    handle.write(chunk)
-                    done += len(chunk)
-                    if progress is not None:
-                        progress(done, total)
-    except requests.RequestException as exc:
-        raise DownloadError(f"连接下载源失败：{exc}") from exc
+    # No alternate URL, resume flag, or direct helper call can bypass the pins.
+    raise DownloadError("图识别推荐下载缺少发布者固定完整性清单，已停止")

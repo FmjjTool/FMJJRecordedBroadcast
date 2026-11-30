@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""7-Zip 引擎封装（内置官方 7z.exe + 7z.dll，完整格式支持）。
+"""7-Zip 引擎封装（内置官方 7z.exe + 7z.dll）。
 
 为什么内置而不是依赖 Python 库：
 - `py7zr` 只认 7z，`rarfile` 还得外挂 unrar.exe，等于仍然离不开外部 exe；
@@ -18,11 +18,12 @@
 
 from __future__ import annotations
 
-import codecs
 import os
-import queue
+import ctypes
 import re
 import shutil
+import stat
+import tempfile
 import subprocess
 import sys
 import threading
@@ -138,11 +139,9 @@ def version() -> str:
     if "version" in _found:
         return _found["version"]
     try:
-        out = subprocess.run([find_7z()], capture_output=True, text=True,
-                             stdin=subprocess.DEVNULL, encoding="utf-8",
-                             errors="replace", timeout=15,
-                             creationflags=_NO_WINDOW).stdout
-    except (OSError, subprocess.SubprocessError):
+        raw, _ = _execute([], timeout=15, max_stdout=65536)
+        out = raw.decode('utf-8', 'replace')
+    except SevenZipError:
         return ""
     for line in out.splitlines():
         if line.strip().lower().startswith("7-zip"):
@@ -170,426 +169,534 @@ def volume_group(path) -> list[Path]:
     return [rar] if rar.is_file() else [p]
 
 
-# ==================== 命令执行（带进度） ====================
+# ==================== 有界执行与安全预检 ====================
 
-def _pump(stream, sink) -> None:
-    """读 7z 的原始字节流并切成行。
-
-    这里故意不用 `text=True`：文本模式的 `read(n)` 要凑满 n 个字符才返回，
-    7z 每刷新一次进度只有十几个字节，用文本模式会让进度条半天不动。
-    改为二进制 read + 自己做增量 UTF-8 解码（配合命令行的 `-sccUTF-8`）。
-    7z 的进度用 \\r 原地刷新，所以按 \\r / \\n 都要切。
-    """
-    decoder = codecs.getincrementaldecoder("utf-8")("replace")
-    buf = ""
-    while True:
-        raw = stream.read(1024)
-        if not raw:
-            break
-        buf += decoder.decode(raw)
-        while True:
-            cuts = [i for i in (buf.find("\r"), buf.find("\n")) if i >= 0]
-            if not cuts:
-                break
-            cut = min(cuts)
-            piece, buf = buf[:cut], buf[cut + 1:]
-            if piece.strip():
-                sink(piece)
-    buf += decoder.decode(b"", final=True)
-    if buf.strip():
-        sink(buf)
+MAX_ENTRIES = 10000
+MAX_LIST_BYTES = 4 * 1024 * 1024
+MAX_LINE_BYTES = 8192
+MAX_ARCHIVE_BYTES = 32 * 1024 ** 3
+MAX_FILE_BYTES = 16 * 1024 ** 3
+MAX_TOTAL_BYTES = 64 * 1024 ** 3
+MAX_RATIO = 1000
+OPERATION_TIMEOUT = 1800
+_PROCESS_SLOTS = threading.BoundedSemaphore(2)
+_PROCESS_MEMORY_BYTES = 1024 ** 3
+SAFE_EXTRACT_SUFFIXES = frozenset({
+    '.mp4', '.flv', '.mkv', '.avi', '.mov', '.webm', '.wmv', '.ts', '.m2ts',
+    '.mpeg', '.mpg', '.mp3', '.wav', '.flac', '.m4a', '.aac', '.ogg', '.opus',
+    '.wma', '.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.avif', '.heic',
+    '.txt', '.srt', '.ass', '.ssa', '.vtt', '.lrc', '.json', '.csv', '.xml',
+    '.md', '.pdf', '.7z', '.rar', '.zip', '.docx', '.xlsx', '.pptx', '.epub',
+})
+_RESERVED = {'con', 'prn', 'aux', 'nul', 'clock$', 'conin$', 'conout$',
+             'com¹', 'com²', 'com³', 'lpt¹', 'lpt²', 'lpt³',
+             *(f'com{i}' for i in range(1, 10)), *(f'lpt{i}' for i in range(1, 10))}
 
 
-def _run(args: list[str], on_progress=None, stop_event=None) -> int:
-    """执行 7z，边跑边回报百分比；stop_event 置位时终止子进程。"""
-    exe = find_7z()
-    # -sccUTF-8：强制 7z 用 UTF-8 输出，否则中文文件名按 GBK 吐出来会成乱码
-    cmd = [exe, "-sccUTF-8", *args]
+def _cancelled(stop_event):
+    return stop_event is not None and stop_event.is_set()
+
+
+def _remaining(deadline, stop_event=None):
+    if _cancelled(stop_event):
+        raise SevenZipError('已停止')
+    value = deadline - time.monotonic()
+    if value <= 0:
+        raise SevenZipError('压缩包操作超时，未发布输出')
+    return value
+
+
+def _password_input(password):
+    if password is None or password == '':
+        return None
+    if (not isinstance(password, str) or any(c in password for c in '\r\n\x00')
+            or len(password.encode('utf-8')) > 1024):
+        raise SevenZipError('压缩包口令格式不受支持')
+    # 解密时不传 -p：7z 会从 stdin 读取。裸 -p 在解密时表示空口令。
+    return (password + '\n' + password + '\n').encode('utf-8')
+
+
+def _limit_job(job):
+    """沿用既有 KILL_ON_JOB_CLOSE，同时限制不可信归档解码的地址空间。"""
+    class Basic(ctypes.Structure):
+        _fields_ = [('PerProcessUserTimeLimit', ctypes.c_int64), ('PerJobUserTimeLimit', ctypes.c_int64),
+                    ('LimitFlags', ctypes.c_uint32), ('MinimumWorkingSetSize', ctypes.c_size_t),
+                    ('MaximumWorkingSetSize', ctypes.c_size_t), ('ActiveProcessLimit', ctypes.c_uint32),
+                    ('Affinity', ctypes.c_void_p), ('PriorityClass', ctypes.c_uint32),
+                    ('SchedulingClass', ctypes.c_uint32)]
+    class IO(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_uint64) for name in ('ReadOperationCount', 'WriteOperationCount',
+                    'OtherOperationCount', 'ReadTransferCount', 'WriteTransferCount', 'OtherTransferCount')]
+    class Extended(ctypes.Structure):
+        _fields_ = [('BasicLimitInformation', Basic), ('IoInfo', IO),
+                    ('ProcessMemoryLimit', ctypes.c_size_t), ('JobMemoryLimit', ctypes.c_size_t),
+                    ('PeakProcessMemoryUsed', ctypes.c_size_t), ('PeakJobMemoryUsed', ctypes.c_size_t)]
     try:
+        info = Extended()
+        info.BasicLimitInformation.LimitFlags = 0x2000 | 0x100 | 0x200
+        info.ProcessMemoryLimit = _PROCESS_MEMORY_BYTES
+        info.JobMemoryLimit = 2 * _PROCESS_MEMORY_BYTES
+        return bool(ctypes.windll.kernel32.SetInformationJobObject(
+            ctypes.c_void_p(job), 9, ctypes.byref(info), ctypes.sizeof(info)))
+    except Exception:
+        return False
+
+
+def _execute(args, *, password=None, timeout=120, stop_event=None,
+             max_stdout=MAX_LIST_BYTES, stdout_sink=None, cwd=None, check_resources=None):
+    """所有子进程共享硬输出上限、绝对期限、取消及进程树收尾。"""
+    from .process_tree import create_kill_job, assign_job, terminate_job
+    if timeout <= 0 or max_stdout < 0:
+        raise SevenZipError('压缩包操作限制无效')
+    data = _password_input(password)
+    deadline = time.monotonic() + timeout
+    _remaining(deadline, stop_event)
+    if not _PROCESS_SLOTS.acquire(blocking=False):
+        raise SevenZipError('压缩包操作繁忙，请稍后重试')
+    proc, job = None, None
+    threads, faults, captured, counts = [], [], bytearray(), [0, 0]
+    try:
+        if sys.platform == 'win32':
+            job = create_kill_job()
+            if not job or not _limit_job(job):
+                raise SevenZipError('无法建立安全子进程边界')
         proc = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL, creationflags=_NO_WINDOW, bufsize=0,
-        )
-    except OSError as exc:
-        raise SevenZipError(f"无法启动 7z：{exc}") from exc
+            [find_7z(), '-sccUTF-8', *args], stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, stdin=subprocess.PIPE if data else subprocess.DEVNULL,
+            creationflags=_NO_WINDOW, bufsize=0, cwd=cwd)
+        if job and not assign_job(job, proc):
+            raise SevenZipError('无法建立安全子进程边界')
 
-    last = [0]
+        def read_output(stream, index, limit):
+            try:
+                while True:
+                    chunk = stream.read(min(65536, max(1, limit - counts[index] + 1)))
+                    if not chunk:
+                        break
+                    counts[index] += len(chunk)
+                    if counts[index] > limit:
+                        faults.append('压缩包程序输出超过安全上限')
+                        break
+                    if index == 0:
+                        if stdout_sink is None:
+                            captured.extend(chunk)
+                        else:
+                            stdout_sink(chunk)
+            except Exception:
+                faults.append('读取或保存压缩包输出失败')
 
-    def sink(piece: str) -> None:
-        if on_progress is None:
-            return
-        match = _PERCENT.search(piece)
-        if match:
-            pct = max(0, min(100, int(match.group(1))))
-            if pct != last[0]:
-                last[0] = pct
+        for index, stream, limit in ((0, proc.stdout, max_stdout), (1, proc.stderr, 65536)):
+            thread = threading.Thread(target=read_output, args=(stream, index, limit), daemon=True)
+            thread.start()
+            threads.append(thread)
+        if data:
+            proc.stdin.write(data)
+            proc.stdin.close()
+        while True:
+            _remaining(deadline, stop_event)
+            if check_resources is not None:
+                check_resources()
+            if faults:
+                raise SevenZipError(faults[0])
+            if proc.poll() is not None and not any(t.is_alive() for t in threads):
+                break
+            time.sleep(min(0.04, _remaining(deadline, stop_event)))
+        if faults:
+            raise SevenZipError(faults[0])
+        if check_resources is not None:
+            check_resources()
+        if proc.returncode != 0:
+            raise SevenZipError('压缩包操作失败，请检查完整性与口令', proc.returncode)
+        return bytes(captured), counts[0]
+    except SevenZipError:
+        raise
+    except Exception:
+        raise SevenZipError('压缩包操作失败，未发布输出') from None
+    finally:
+        if proc is not None:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
                 try:
-                    on_progress(pct, piece.strip()[:120])
-                except Exception:  # noqa: BLE001 - 回调异常不能打断解压
+                    proc.kill(); proc.wait(timeout=2)
+                except Exception:
                     pass
-        else:
+        if job:
             try:
-                on_progress(last[0], piece.strip()[:120])
-            except Exception:  # noqa: BLE001
+                terminate_job(job)
+            except Exception:
                 pass
-
-    reader = threading.Thread(target=_pump, args=(proc.stdout, sink), daemon=True)
-    reader.start()
-    while proc.poll() is None:
-        if stop_event is not None and stop_event.is_set():
-            proc.terminate()
+        for thread in threads:
             try:
-                proc.wait(3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            raise SevenZipError("已停止")
-        time.sleep(0.12)
-    reader.join(2)
-    # 7z 收尾时不一定会再吐一行 100%，这里补上，否则界面进度条会卡在 9x%
-    if on_progress is not None and last[0] < 100:
-        try:
-            on_progress(100, "完成")
-        except Exception:  # noqa: BLE001
-            pass
-    return proc.returncode
+                thread.join(2)
+            except Exception:
+                pass
+        if proc is not None:
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+        _PROCESS_SLOTS.release()
 
 
-def _check(code: int) -> None:
-    if code == 0:
-        return
-    if code in _WARNING_CODES:
-        # 警告不算失败：文件已解出，只是个别项被跳过
-        return
-    raise SevenZipError(_FATAL_CODES.get(code, f"7z 退出码 {code}"), code)
+def _is_link(info):
+    return stat.S_ISLNK(info.st_mode) or bool(getattr(info, 'st_file_attributes', 0) & 0x400)
 
 
-# ==================== 列出内容 ====================
-
-def list_archive(archive, password: str | None = None) -> list[Entry]:
-    """列出压缩包条目。加密包未给密码时 7z 仍能列出文件名（内容除外）。"""
-    args = ["l", "-slt", "-ba", "-sccUTF-8", "--", str(archive)]
-    if password:
-        args.insert(1, f"-p{password}")
+def _safe_path(path, *, directory=False, missing=False):
+    path = Path(path).absolute()
+    for parent in reversed(path.parents):
+        if _is_link(parent.lstat()):
+            raise SevenZipError('压缩包或输出路径包含不支持的链接')
     try:
-        out = subprocess.run([find_7z(), *args], capture_output=True, text=True,
-                             stdin=subprocess.DEVNULL, encoding="utf-8",
-                             errors="replace", timeout=120,
-                             creationflags=_NO_WINDOW).stdout
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise SevenZipError(f"读取压缩包失败：{exc}") from exc
+        info = path.lstat()
+    except FileNotFoundError:
+        if missing:
+            return path
+        raise SevenZipError('压缩包或输出路径不存在') from None
+    if (_is_link(info) or (not directory and (not stat.S_ISREG(info.st_mode)
+                                             or info.st_nlink != 1))
+            or (directory and not stat.S_ISDIR(info.st_mode))):
+        raise SevenZipError('压缩包或输出路径类型不安全')
+    return path
 
-    entries: list[Entry] = []
-    block: dict[str, str] = {}
 
-    def flush() -> None:
-        if not block.get("Path"):
+def _relative(raw):
+    if not isinstance(raw, str) or not raw or len(raw) > 2048:
+        raise SevenZipError('压缩包包含不安全的路径')
+    normalized = raw.replace('\\', '/').rstrip('/')
+    parts = normalized.split('/')
+    if (not normalized or normalized.startswith('/') or len(parts) > 32
+            or any(not p or p in ('.', '..') or p.rstrip(' .') != p
+                   or any(ord(c) < 32 or c in ':<>"|?*' for c in p)
+                   or p.split('.', 1)[0].casefold() in _RESERVED for p in parts)):
+        raise SevenZipError('压缩包包含不安全的路径')
+    return PurePosixPath(*parts)
+
+
+def _parse_listing(raw, *, max_entries, max_line_bytes, max_total_size):
+    try:
+        text = raw.decode('utf-8', 'strict').replace('\r\r\n', '\n').replace('\r\n', '\n').replace('\r', '\n')
+    except UnicodeError:
+        raise SevenZipError('压缩包目录编码无效') from None
+    if any(len(line.encode('utf-8')) > max_line_bytes for line in text.split('\n')):
+        raise SevenZipError('压缩包目录单行内容超过限制')
+    if '\n----------\n' not in text:
+        raise SevenZipError('压缩包目录格式不受支持')
+    header, content = text.split('\n----------\n', 1)
+    if any(marker in header for marker in ('Volumes =', 'Volume Index =', 'Type = Split')):
+        raise SevenZipError('分卷压缩包暂不支持安全解压')
+    entries, block, total, names, spellings = [], {}, 0, {}, {}
+
+    def flush():
+        nonlocal total, block
+        if not block:
             return
-        attrs = block.get("Attributes", "")
+        if 'Path' not in block or 'Size' not in block:
+            raise SevenZipError('压缩包目录格式不受支持')
+        relative = _relative(block['Path'])
+        for count in range(1, len(relative.parts) + 1):
+            prefix = '/'.join(relative.parts[:count])
+            folded = prefix.casefold()
+            if folded in spellings and spellings[folded] != prefix:
+                raise SevenZipError('压缩包包含大小写冲突的路径')
+            spellings[folded] = prefix
+        attrs = block.get('Attributes', '')
+        if (block.get('Symbolic Link') or block.get('Hard Link') or 'Reparse' in block
+                or block.get('Alternate Stream') == '+' or 'l' in attrs.split(' ')[-1]):
+            raise SevenZipError('压缩包包含不支持的链接或数据流')
         try:
-            size = int(block.get("Size") or 0)
+            size = int(block['Size'] or 0)
+            packed = int(block.get('Packed Size') or 0)
         except ValueError:
-            size = 0
-        try:
-            packed = int(block.get("Packed Size") or 0)
-        except ValueError:
-            packed = 0
-        entries.append(Entry(
-            path=block["Path"],
-            size=size,
-            packed=packed,
-            is_dir="D" in attrs,
-            encrypted=block.get("Encrypted", "").strip() == "+",
-            modified=block.get("Modified", ""),
-        ))
-
-    for line in out.splitlines():
-        if not line.strip():
-            flush()
-            block = {}
-            continue
-        key, sep, value = line.partition(" = ")
-        if sep:
-            block[key.strip()] = value.strip()
+            raise SevenZipError('压缩包目录大小无效') from None
+        directory = block.get('Folder') == '+' or 'D' in attrs
+        if size < 0 or packed < 0 or size > MAX_FILE_BYTES:
+            raise SevenZipError('压缩包单文件大小超过安全上限')
+        key = str(relative).casefold()
+        if key in names:
+            raise SevenZipError('压缩包包含重复或大小写冲突的路径')
+        for parent in relative.parents:
+            if str(parent) != '.' and names.get(str(parent).casefold()) is False:
+                raise SevenZipError('压缩包包含文件与目录冲突')
+        if not directory and any(name.startswith(key + '/') for name in names):
+            raise SevenZipError('压缩包包含文件与目录冲突')
+        names[key] = directory
+        if not directory:
+            total += size
+        if len(entries) >= max_entries or total > max_total_size:
+            raise SevenZipError('压缩包条目数或总体积超过安全上限')
+        entries.append(Entry(str(relative), size, packed, directory,
+                             block.get('Encrypted') == '+', block.get('Modified', '')))
+        block = {}
+    for line in content.split('\n'):
+        if not line:
+            flush(); continue
+        key, sep, value = line.partition(' = ')
+        if not sep or key in block:
+            raise SevenZipError('压缩包目录格式不受支持')
+        block[key] = value
     flush()
     return entries
 
 
-def list_archive_limited(archive, *, max_entries: int = 10000,
-                         max_output_bytes: int = 4 * 1024 * 1024,
-                         max_line_bytes: int = 8192,
-                         max_total_size: int | None = None,
-                         timeout: float = 120, stop_event=None) -> list[Entry]:
-    """有界地读取压缩包目录，供自动解压前的安全检查使用。"""
-    if max_entries <= 0 or max_output_bytes <= 0 or max_line_bytes <= 0:
-        raise ValueError("压缩包目录限制必须为正数")
-    if timeout <= 0:
-        raise ValueError("读取超时必须为正数")
-
-    path = Path(archive).resolve()
-    command = [find_7z(), "-sccUTF-8", "l", "-slt", "-ba",
-               "--", str(path)]
+def list_archive_limited(archive, *, max_entries=MAX_ENTRIES,
+                         max_output_bytes=MAX_LIST_BYTES, max_line_bytes=MAX_LINE_BYTES,
+                         max_total_size=None, timeout=120, stop_event=None, password=None):
+    """底层有界目录检查；拒绝危险路径、链接、重复项与不完整目录。"""
+    if (type(max_entries) is not int or not 0 < max_entries <= MAX_ENTRIES
+            or not 0 < max_output_bytes <= MAX_LIST_BYTES
+            or not 0 < max_line_bytes <= MAX_LINE_BYTES):
+        raise SevenZipError('压缩包目录限制无效')
+    total_limit = MAX_TOTAL_BYTES if max_total_size is None else min(max_total_size, MAX_TOTAL_BYTES)
     try:
-        proc = subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace",
-            cwd=str(path.parent), creationflags=_NO_WINDOW, bufsize=1)
-    except OSError as exc:
-        raise SevenZipError("无法启动 7-Zip 读取压缩包") from exc
-
-    lines = queue.Queue()
-    finished = object()
-
-    def pump_output() -> None:
-        output_bytes = 0
-        error = ""
-        try:
-            while True:
-                line = proc.stdout.readline(max_line_bytes + 1)
-                if not line:
-                    break
-                line_bytes = len(line.encode("utf-8", errors="replace"))
-                output_bytes += line_bytes
-                if line_bytes > max_line_bytes:
-                    error = "压缩包目录单行内容超过限制"
-                    break
-                if output_bytes > max_output_bytes:
-                    error = "压缩包目录内容超过限制"
-                    break
-                lines.put((line, ""))
-        except (OSError, UnicodeError):
-            error = "读取压缩包目录失败"
-        finally:
-            lines.put((finished, error))
-
-    reader = threading.Thread(target=pump_output, daemon=True)
-    reader.start()
-    entries: list[Entry] = []
-    block: dict[str, str] = {}
-    total_size = 0
-    deadline = time.monotonic() + timeout
-
-    def flush() -> None:
-        nonlocal total_size
-        raw_path = block.get("Path", "")
-        if not raw_path:
-            return
-        normalized = raw_path.replace("\\", "/")
-        relative = PurePosixPath(normalized)
-        if ("\x00" in raw_path or relative.is_absolute()
-                or normalized.startswith("//")
-                or re.match(r"^[A-Za-z]:", normalized)
-                or ".." in relative.parts):
-            raise SevenZipError("压缩包包含不安全的路径")
-        if block.get("Symbolic Link") or block.get("Hard Link"):
-            raise SevenZipError("压缩包包含不支持的链接")
-        try:
-            size = int(block.get("Size") or 0)
-            packed = int(block.get("Packed Size") or 0)
-        except ValueError as exc:
-            raise SevenZipError("压缩包目录包含无效大小") from exc
-        if size < 0 or packed < 0:
-            raise SevenZipError("压缩包目录包含无效大小")
-        is_dir = "D" in block.get("Attributes", "")
-        if not is_dir:
-            total_size += size
-            if max_total_size is not None and total_size > max_total_size:
-                raise SevenZipError("压缩包解压体积超过安全上限")
-        if len(entries) >= max_entries:
-            raise SevenZipError("压缩包条目数超过安全上限")
-        entries.append(Entry(
-            path=raw_path, size=size, packed=packed, is_dir=is_dir,
-            encrypted=block.get("Encrypted", "").strip() == "+",
-            modified=block.get("Modified", "")))
-
-    def stop_process() -> None:
-        if proc.poll() is None:
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-            try:
-                proc.wait(3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                try:
-                    proc.wait(3)
-                except subprocess.TimeoutExpired:
-                    pass
-
-    try:
-        done = False
-        while not done:
-            if stop_event is not None and stop_event.is_set():
-                raise SevenZipError("已停止")
-            if time.monotonic() > deadline:
-                raise SevenZipError("读取压缩包目录超时")
-            try:
-                line, error = lines.get(timeout=0.1)
-            except queue.Empty:
-                continue
-            if line is finished:
-                if error:
-                    raise SevenZipError(error)
-                done = True
-                continue
-            if not line.strip():
-                flush()
-                block = {}
-                continue
-            key, sep, value = line.partition(" = ")
-            if sep:
-                block[key.strip()] = value.strip()
-        flush()
-        if stop_event is not None and stop_event.is_set():
-            raise SevenZipError("已停止")
-        remaining = max(0.1, deadline - time.monotonic())
-        try:
-            return_code = proc.wait(timeout=remaining)
-        except subprocess.TimeoutExpired as exc:
-            raise SevenZipError("读取压缩包目录超时") from exc
-        if return_code != 0:
-            raise SevenZipError("压缩包无法读取，请检查文件完整性")
+        path = _safe_path(archive)
+        if not 0 < path.stat().st_size <= MAX_ARCHIVE_BYTES:
+            raise SevenZipError('压缩包大小超过安全上限或为空')
+        raw, _ = _execute(['l', '-slt', '--', str(path)], password=password,
+                           timeout=min(timeout, 120), stop_event=stop_event,
+                           max_stdout=max_output_bytes, cwd=str(path.parent))
+        entries = _parse_listing(raw, max_entries=max_entries, max_line_bytes=max_line_bytes,
+                                 max_total_size=total_limit)
+        unpacked = sum(e.size for e in entries if not e.is_dir)
+        packed = sum(e.packed for e in entries if not e.is_dir)
+        if unpacked > min(path.stat().st_size, packed or path.stat().st_size) * MAX_RATIO:
+            raise SevenZipError('压缩包压缩比超过安全上限')
         return entries
-    finally:
-        if proc.poll() is None:
-            stop_process()
+    except SevenZipError:
+        raise
+    except Exception:
+        raise SevenZipError('无法安全读取压缩包目录') from None
 
 
-def total_size(archive, password: str | None = None) -> int:
-    """包内所有文件解压后的总字节数（进度条按比例显示用）。"""
+def list_archive(archive, password=None):
+    return list_archive_limited(archive, password=password)
+
+
+def total_size(archive, password=None):
     return sum(e.size for e in list_archive(archive, password) if not e.is_dir)
 
 
-# ==================== 解压 ====================
+def _progress(callback, percent, text):
+    if callback is not None:
+        try:
+            callback(percent, text)
+        except Exception:
+            pass
 
-def extract(archive, out_dir, password: str | None = None, on_progress=None,
-            stop_event=None, overwrite: bool = True, keep_paths: bool = True) -> None:
-    """解压到 out_dir。
 
-    - `keep_paths=False` 时把包内所有文件平铺到 out_dir 根（对付套了一层文件夹的包）
-    - `overwrite=False` 时遇到同名文件自动跳过（`-aos`）
+def extract(archive, out_dir, password=None, on_progress=None,
+            stop_event=None, overwrite=True, keep_paths=True):
+    """预检后逐项向私有目录输出；全部校验成功才发布新的目标目录。
+
+    已存在的目标目录一律拒绝，overwrite 保留兼容签名但不授权覆盖用户数据。
+    密码仅通过 stdin 传递；7z 无权按包内路径直接创建输出文件。
     """
-    out = Path(out_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    args = ["x" if keep_paths else "e", "-bsp1", "-bso0", "-bse1"]
-    args.append("-y" if overwrite else "-aos")
-    if password:
-        args.append(f"-p{password}")
-    args += [f"-o{out}", "--", str(archive)]
-    _check(_run(args, on_progress=on_progress, stop_event=stop_event))
-
-
-def test_archive(archive, password: str | None = None) -> tuple[bool, str]:
-    """完整性校验。返回 (是否通过, 说明)；加密包密码错会返回 False。"""
-    args = ["t", "-bso0", "-bse1", "-sccUTF-8"]
-    if password:
-        args.append(f"-p{password}")
-    args += ["--", str(archive)]
+    deadline = time.monotonic() + OPERATION_TIMEOUT
+    work = None
     try:
-        proc = subprocess.run([find_7z(), *args], capture_output=True, text=True,
-                              stdin=subprocess.DEVNULL, encoding="utf-8",
-                              errors="replace", timeout=1800,
-                              creationflags=_NO_WINDOW)
-    except (OSError, subprocess.SubprocessError) as exc:
-        return False, f"校验失败：{exc}"
-    if proc.returncode == 0:
-        return True, "完整"
-    detail = (proc.stderr or proc.stdout or "").strip().splitlines()
-    return False, detail[-1][:200] if detail else f"退出码 {proc.returncode}"
-
-
-# ==================== 压缩 ====================
-
-def _level_args(fmt: str, level: int) -> list[str]:
-    """压缩级别：0=仅存储，1/3/5/7/9 对应 -mx。"""
-    if level <= 0:
-        return ["-mx0"]
-    return [f"-mx{max(1, min(9, level))}"]
-
-
-def compress(paths, out_file, fmt: str = "7z", level: int = 5,
-             password: str | None = None, on_progress=None, stop_event=None,
-             volume_mb: int = 0) -> None:
-    """把若干文件/目录压成一个包。
-
-    - `fmt`：`7z` 或 `zip`（zip 兼容性最好，7z 体积最小）
-    - `password`：仅 7z/zip 支持；非空时启用 AES-256（`-mhe=on` 连文件名一起加密）
-    - `volume_mb`：>0 时切成指定 MB 的分卷（`-v`），7z/zip 均支持
-    - 命令行里用 `-spf` 保留完整路径会让不同盘符的条目错乱，所以统一靠 cwd 相对路径
-    """
-    out = Path(out_file).resolve()
-    out.parent.mkdir(parents=True, exist_ok=True)
-    items = [Path(p).resolve() for p in paths if Path(p).exists()]
-    if not items:
-        raise SevenZipError("没有可压缩的文件")
-    # 压缩包落在「被压缩的目录」内部时，7z 会一边写一边把自己读进去，产出半截包。
-    # 单文件压缩到同目录属于正常用法，不受此限。
-    for item in items:
-        if item.is_dir() and (out == item or item in out.parents):
-            raise SevenZipError(f"压缩包不能放在待压缩的目录内部：{out.name}")
-
-    # 所有条目必须共享一个根，否则 7z 会把绝对路径塞进包里。
-    # 单个文件夹要保留「文件夹本身」这一层，所以根取它的父目录，包内路径即文件夹名。
-    if len(items) == 1:
-        root = items[0].parent
-    else:
-        root = Path(os.path.commonpath(
-            [str(p if p.is_dir() else p.parent) for p in items]))
-    names = [os.path.relpath(str(p), str(root)) for p in items]
-
-    args = ["a", "-bsp1", "-bso0", "-bse1", "-sccUTF-8", f"-t{fmt}"]
-    args += _level_args(fmt, level)
-    if password:
-        args.append(f"-p{password}")
-        if fmt == "7z":
-            args.append("-mhe=on")
-    if volume_mb > 0:
-        args.append(f"-v{int(volume_mb)}m")
-    args.append(str(out))
-    args += names
-
-    exe = find_7z()
-    try:
-        proc = subprocess.Popen(
-            [exe, *args], cwd=str(root), stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-            creationflags=_NO_WINDOW, bufsize=0,
-        )
-    except OSError as exc:
-        raise SevenZipError(f"无法启动 7z：{exc}") from exc
-
-    last = [0]
-
-    def sink(piece: str) -> None:
-        if on_progress is None:
-            return
-        match = _PERCENT.search(piece)
-        pct = max(0, min(100, int(match.group(1)))) if match else last[0]
-        if pct != last[0] or not match:
-            last[0] = pct
+        _remaining(deadline, stop_event)
+        source = _safe_path(archive)
+        out = Path(out_dir).absolute()
+        _relative(out.name)
+        _safe_path(out.parent, directory=True)
+        if out.exists() or out.is_symlink():
+            raise SevenZipError('解压目标已存在，请选择新的空闲目录')
+        work = Path(tempfile.mkdtemp(prefix='.fmjj-extract-', dir=out.parent))
+        snapshot = work / ('archive' + source.suffix)
+        before = source.stat()
+        if not 0 < before.st_size <= MAX_ARCHIVE_BYTES:
+            raise SevenZipError('压缩包大小超过安全上限或为空')
+        with source.open('rb') as incoming, snapshot.open('xb') as stored:
+            opened = os.fstat(incoming.fileno())
+            if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != (
+                    before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns):
+                raise SevenZipError('压缩包在读取期间发生变化')
+            copied = 0
+            while True:
+                _remaining(deadline, stop_event)
+                chunk = incoming.read(min(262144, before.st_size - copied + 1))
+                if not chunk:
+                    break
+                copied += len(chunk)
+                if copied > before.st_size:
+                    raise SevenZipError('压缩包在读取期间发生变化')
+                stored.write(chunk)
+            after = os.fstat(incoming.fileno())
+        if copied != before.st_size or (after.st_size, after.st_mtime_ns) != (before.st_size, before.st_mtime_ns):
+            raise SevenZipError('压缩包在读取期间发生变化')
+        entries = list_archive_limited(snapshot, password=password, stop_event=stop_event,
+                                       timeout=min(120, _remaining(deadline, stop_event)))
+        files = [e for e in entries if not e.is_dir]
+        if any(Path(e.path).suffix.casefold() not in SAFE_EXTRACT_SUFFIXES for e in files):
+            raise SevenZipError('压缩包含不在安全解压白名单内的文件类型')
+        mapped = [PurePosixPath(e.path) if keep_paths else PurePosixPath(e.name) for e in files]
+        if len({str(p).casefold() for p in mapped}) != len(mapped):
+            raise SevenZipError('平铺解压包含重名文件')
+        stage = work / 'output'; stage.mkdir()
+        for entry in entries:
+            if keep_paths and entry.is_dir:
+                (stage / entry.path).mkdir(parents=True, exist_ok=True)
+        total, done = sum(e.size for e in files), 0
+        for entry, relative in zip(files, mapped):
+            _remaining(deadline, stop_event)
+            destination = stage.joinpath(*relative.parts)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with destination.open('xb') as handle:
+                def consume(chunk):
+                    nonlocal done
+                    handle.write(chunk); done += len(chunk)
+                    _progress(on_progress, min(99, int(done * 100 / max(1, total))), '正在安全解压')
+                _, written = _execute(['x', '-so', '-spd', '-r-', '--', str(snapshot), entry.path],
+                                      password=password, stop_event=stop_event,
+                                      timeout=_remaining(deadline, stop_event),
+                                      max_stdout=entry.size, stdout_sink=consume, cwd=str(work))
+                if written != entry.size:
+                    raise SevenZipError('解压输出大小与目录不符')
+                handle.flush(); os.fsync(handle.fileno())
+        _remaining(deadline, stop_event)
+        _safe_path(out.parent, directory=True)
+        if out.exists() or out.is_symlink():
+            raise SevenZipError('解压目标发生变化，未发布输出')
+        # 同盘原子发布；Windows rename 不覆盖已存在目录。
+        os.rename(stage, out)
+        _progress(on_progress, 100, '完成')
+    except SevenZipError:
+        raise
+    except Exception:
+        raise SevenZipError('安全解压失败，未覆盖已有文件') from None
+    finally:
+        if work is not None:
             try:
-                on_progress(pct, piece.strip()[:120])
-            except Exception:  # noqa: BLE001
+                shutil.rmtree(work)
+            except OSError:
                 pass
 
-    reader = threading.Thread(target=_pump, args=(proc.stdout, sink), daemon=True)
-    reader.start()
-    while proc.poll() is None:
-        if stop_event is not None and stop_event.is_set():
-            proc.terminate()
+
+def test_archive(archive, password=None):
+    try:
+        list_archive_limited(archive, password=password)
+        _execute(['t', '-bso0', '-bse0', '--', str(_safe_path(archive))],
+                 password=password, timeout=OPERATION_TIMEOUT)
+        return True, '完整'
+    except SevenZipError:
+        return False, '压缩包校验失败，请检查完整性与口令'
+
+
+def _level_args(fmt, level):
+    return ['-mx0'] if level <= 0 else [f'-mx{max(1, min(9, level))}']
+
+
+def _check_compress_inputs(items, deadline, stop_event):
+    """递归读取前先核对全部输入，不允许子目录链接把选择范围扩到外部。"""
+    pending = [(item, 0) for item in items]
+    count, total = 0, 0
+    while pending:
+        _remaining(deadline, stop_event)
+        path, depth = pending.pop()
+        info = path.lstat()
+        directory = stat.S_ISDIR(info.st_mode)
+        _safe_path(path, directory=directory)
+        count += 1
+        if count > MAX_ENTRIES or depth > 32:
+            raise SevenZipError('压缩输入条目或层级超过安全上限')
+        if directory:
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    _remaining(deadline, stop_event)
+                    if count + len(pending) >= MAX_ENTRIES:
+                        raise SevenZipError('压缩输入条目超过安全上限')
+                    pending.append((Path(entry.path), depth + 1))
+        else:
+            if not 0 <= info.st_size <= MAX_FILE_BYTES:
+                raise SevenZipError('压缩输入文件超过安全上限')
+            total += info.st_size
+            if total > MAX_TOTAL_BYTES:
+                raise SevenZipError('压缩输入总量超过安全上限')
+
+
+def compress(paths, out_file, fmt='7z', level=5, password=None, on_progress=None,
+             stop_event=None, volume_mb=0):
+    """使用有界进程执行；口令从 stdin 读取，输出先在同盘暂存。"""
+    work = None
+    published = []
+    deadline = time.monotonic() + OPERATION_TIMEOUT
+    try:
+        _remaining(deadline, stop_event)
+        _password_input(password)
+        if fmt not in ('7z', 'zip') or type(volume_mb) is not int or volume_mb < 0:
+            raise SevenZipError('压缩参数不受支持')
+        out = Path(out_file).absolute()
+        _relative(out.name)
+        _safe_path(out.parent, directory=True)
+        if out.exists():
+            raise SevenZipError('压缩目标已存在，请选择新的文件名')
+        items = []
+        for path in paths:
+            _remaining(deadline, stop_event)
+            if len(items) >= MAX_ENTRIES:
+                raise SevenZipError('压缩输入条目超过安全上限')
+            items.append(_safe_path(path, directory=Path(path).is_dir()))
+        if not items:
+            raise SevenZipError('没有可压缩的文件')
+        if any(item.is_dir() and (out == item or item in out.parents) for item in items):
+            raise SevenZipError('压缩包不能放在待压缩的目录内部')
+        _check_compress_inputs(items, deadline, stop_event)
+        root = items[0].parent if len(items) == 1 else Path(os.path.commonpath(
+            [str(p if p.is_dir() else p.parent) for p in items]))
+        names = [os.path.relpath(p, root) for p in items]
+        work = Path(tempfile.mkdtemp(prefix='.fmjj-compress-', dir=out.parent))
+        staged = work / out.name
+        args = ['a', '-bso0', '-bsp0', '-bse0', f'-t{fmt}', *_level_args(fmt, level)]
+        if password:
+            args.append('-p')
+            args.append('-mhe=on' if fmt == '7z' else '-mem=AES256')
+        if volume_mb:
+            args.append(f'-v{volume_mb}m')
+        args.extend(['--', str(staged), *names])
+        _progress(on_progress, 0, '正在压缩')
+        def check_output():
+            products = list(work.iterdir())
+            if (len(products) > MAX_ENTRIES or any(p.is_symlink() for p in products)
+                    or sum(p.stat().st_size for p in products) > MAX_ARCHIVE_BYTES):
+                raise SevenZipError('压缩输出超过安全上限')
+        _execute(args, password=password, timeout=_remaining(deadline, stop_event),
+                 stop_event=stop_event, cwd=str(root), check_resources=check_output)
+        products = list(work.iterdir())
+        if (not products or len(products) > MAX_ENTRIES
+                or sum(p.stat().st_size for p in products) > MAX_ARCHIVE_BYTES):
+            raise SevenZipError('压缩输出超过安全上限或为空')
+        for product in products:
+            _safe_path(product)
+            if not (product.name == out.name or re.fullmatch(re.escape(out.name) + r'\.\d{3,6}', product.name)):
+                raise SevenZipError('压缩输出格式不受支持')
+            if (out.parent / product.name).exists():
+                raise SevenZipError('压缩目标已存在，未覆盖原文件')
+        if _cancelled(stop_event):
+            raise SevenZipError('已停止')
+        for product in products:
+            destination = out.parent / product.name
+            os.rename(product, destination); published.append(destination)
+        _progress(on_progress, 100, '完成')
+    except Exception as exc:
+        for product in published:
             try:
-                proc.wait(3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            raise SevenZipError("已停止")
-        time.sleep(0.12)
-    reader.join(2)
-    if on_progress is not None and last[0] < 100:
-        try:
-            on_progress(100, "完成")
-        except Exception:  # noqa: BLE001
-            pass
-    _check(proc.returncode)
+                product.unlink()
+            except OSError:
+                pass
+        if isinstance(exc, SevenZipError):
+            raise
+        raise SevenZipError('压缩失败，未覆盖已有文件') from None
+    finally:
+        if work is not None:
+            try:
+                shutil.rmtree(work)
+            except OSError:
+                pass
 
 
 def default_extract_dir(archive) -> Path:

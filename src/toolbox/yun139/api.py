@@ -83,6 +83,8 @@ class Yun139Error(RuntimeError):
 class Yun139Client:
     """一个登录态一个实例（fileId 语义：`/` 为根，其余为字符串 id）。"""
 
+    download_provider = "yun139"
+
     def __init__(self, cookie: str, user_agent: str = UA, lanes: int = 3):
         cookie = (cookie or "").strip()
         if not cookie:
@@ -133,18 +135,24 @@ class Yun139Client:
             "mcloud-sign": ysign.make_sign(body),
         }
 
-    def _post(self, path: str, body: dict, retries: int = 1) -> dict:
+    def _post(self, path: str, body: dict, retries: int = 1, *,
+              secure_download: bool = False) -> dict:
         data = ysign.json_body(body)
         url = f"{BASE}{path}"
         last_error: Exception | None = None
         for attempt in range(retries + 1):
             try:
                 resp = self.session.post(url, headers=self._headers(data),
-                                         data=data.encode(), timeout=TIMEOUT)
+                                         data=data.encode(), timeout=TIMEOUT,
+                                         allow_redirects=not secure_download)
+                if secure_download and not 200 <= resp.status_code < 300:
+                    resp.close()
+                    raise Yun139Error(-1, "下载链接接口拒绝请求或发生跳转", path)
                 payload = resp.json()
                 if payload.get("success") is True:
                     return payload.get("data") or {}
-                raise Yun139Error(payload.get("code"), payload.get("message"), path)
+                raise Yun139Error(-1 if secure_download else payload.get("code"),
+                                  "下载链接接口拒绝请求" if secure_download else payload.get("message"), path)
             except Yun139Error:
                 raise
             except (requests.RequestException, OSError, ValueError) as exc:
@@ -152,6 +160,8 @@ class Yun139Client:
                 if attempt >= retries:
                     break
                 time.sleep(1.5)
+        if secure_download:
+            raise Yun139Error(-1, "下载链接接口连接失败或响应异常", path) from None
         raise Yun139Error(-1, f"网络错误：{last_error}", path)
 
     # ==================== 目录 ====================
@@ -206,7 +216,7 @@ class Yun139Client:
         """逐个取下载地址（接口一次只接受一个 fileId，返回 data.url）。"""
         links: dict[str, str] = {}
         for fid in [str(f) for f in file_ids if f]:
-            data = self._post("/file/getDownloadUrl", {"fileId": fid})
+            data = self._post("/file/getDownloadUrl", {"fileId": fid}, secure_download=True)
             url = str(data.get("url") or "")
             if url:
                 links[fid] = url

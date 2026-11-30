@@ -37,9 +37,13 @@ if "--webui" in sys.argv:
         sys.stdout = open(os.devnull, "w", encoding="utf-8")
     if sys.stderr is None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")
-    from toolbox.webui.runner import main as _webui_main
+    def _run_webui():
+        # 在加载服务及其可选组件前消费父进程交接值，避免后续子进程继承。
+        token = os.environ.pop("FMJJ_WEBUI_TOKEN", "")
+        from toolbox.webui.runner import main as _webui_main
+        return _webui_main(sys.argv, token=token)
 
-    sys.exit(_webui_main(sys.argv))
+    sys.exit(_run_webui())
 
 # 任务分流前启用静默子进程；普通桌面 / WebUI / worker 参数不启用此策略。
 from toolbox.task_scheduler import prepare_headless as _prepare_scheduled

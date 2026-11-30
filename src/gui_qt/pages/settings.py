@@ -40,28 +40,14 @@ from gui_qt.toolbox_common import ToolSectionCard
 
 
 # FFmpeg 一键下载源：gyan.dev 是 ffmpeg.org 下载页指向的 Windows 官方构建站，
-# release-essentials 包同时含 ffmpeg.exe / ffprobe.exe / ffplay.exe（只取前两个）
-FFMPEG_ZIP_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+# 固定 9.1 essentials 包；实际下载与独立 SHA-256 校验由安装用例负责。
 FFMPEG_DOWNLOAD_PAGE = "https://www.gyan.dev/ffmpeg/builds/"
 
 
 def _extract_ffmpeg_binaries(zip_path, target):
-    """从官方 zip 只取 ffmpeg.exe / ffprobe.exe（包内结构 <版本>/bin/*.exe）。"""
-    import shutil as _shutil
-    import zipfile
-
-    target.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(zip_path) as zf:
-        names = zf.namelist()
-        for exe in ("ffmpeg.exe", "ffprobe.exe"):
-            member = next(
-                (n for n in names
-                 if n.replace("\\", "/").split("/")[-1].lower() == exe), "")
-            if not member:
-                raise RuntimeError(f"安装包内未找到 {exe}")
-            with zf.open(member) as src, open(target / exe, "wb") as dst:
-                _shutil.copyfileobj(src, dst)
-    return target
+    """兼容既有调用；执行边界始终校验固定包并原子发布。"""
+    from toolbox.component_install import extract_ffmpeg
+    return extract_ffmpeg(zip_path, target)
 
 
 class _SettingsScrollArea(QScrollArea):
@@ -804,16 +790,16 @@ class GlobalSettingsPage(BasePage):
 
     def _apply_webui_status(self, status, err=None):
         if err is not None or not isinstance(status, dict):
-            self._set_status(self.webui_status, f"状态检查失败：{err}", "warn")
+            self._set_status(self.webui_status, "状态检查失败，请稍后重试", "warn")
             self.webui_start_btn.setEnabled(True)
             self.webui_stop_btn.setEnabled(False)
             self.webui_open_btn.setEnabled(False)
             return
         running = bool(status.get("running"))
         owned = bool(status.get("owned"))
-        self.webui_start_btn.setEnabled(not running)
-        self.webui_stop_btn.setEnabled(running and owned)
-        self.webui_open_btn.setEnabled(running)
+        self.webui_start_btn.setEnabled(not (running or owned))
+        self.webui_stop_btn.setEnabled(owned)
+        self.webui_open_btn.setEnabled(running and bool(status.get("url")))
         self.webui_qr_btn.setEnabled(running and bool(status.get("lan_url")))
         if running:
             note = "" if owned else "（由其他方式启动）"
@@ -822,7 +808,8 @@ class GlobalSettingsPage(BasePage):
                 text += f" · 手机 http://{status['lan_ip']}:{status.get('port')}"
             self._set_status(self.webui_status, text, "ok")
         else:
-            message = status.get("error") or "未运行"
+            message = status.get("error") or ("正在启动，等待服务身份校验"
+                                              if status.get("starting") else "未运行")
             self._set_status(self.webui_status, message,
                              "warn" if status.get("error") else "muted")
 
@@ -2298,9 +2285,14 @@ class GlobalSettingsPage(BasePage):
         from toolbox.browser import download_headless_shell
 
         def work(report):
-            ok = download_headless_shell(log=lambda line: report(line[:60]))
+            messages = []
+            def status(line):
+                messages.append(str(line))
+                report(str(line)[:60])
+            ok = download_headless_shell(log=status)
             if not ok:
-                raise RuntimeError("下载失败，可重试或安装 Edge/Chrome")
+                from toolbox.component_trust import ComponentTrustError
+                raise ComponentTrustError(messages[-1] if messages else "采集内核下载未通过完整性验收")
 
         self._start_dep_download("采集引擎", work)
 
@@ -2327,7 +2319,7 @@ class GlobalSettingsPage(BasePage):
         self._start_dep_download(f"转写模型 {label.split('（')[0]}", work)
 
     def _download_clip_model(self):
-        """图识别模型（CLIP 视觉编码器 ONNX，约 85MB，支持断点续传）。"""
+        """推荐图识别模型：可信清单未验收时由底层明确阻断。"""
         from toolbox import image_embedding
 
         def work(report):
@@ -2387,20 +2379,17 @@ class GlobalSettingsPage(BasePage):
     def _ffmpeg_install_dir(self):
         """一键下载的落地目录：用户目录（Program Files 下没有写权限）。"""
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(base) / "FengMingToolbox" / "ffmpeg" / "bin"
+        return Path(base) / "FengMingToolbox" / "ffmpeg" / "9.1" / "bin"
 
     def _install_ffmpeg(self):
         """一键下载官方 FFmpeg 构建，解压 ffmpeg/ffprobe 后自动写回「FFmpeg 位置」。
 
         下载源是 ffmpeg.org 下载页指向的 Windows 官方构建站（gyan.dev）的
-        release-essentials 包，约 110MB；两个 exe 装进用户目录，避免提权。
+        固定 9.1 essentials 包；两个 exe 完整性通过后整组发布到新版本目录。
         """
         if self._ffmpeg_installing:
             return
         target = self._ffmpeg_install_dir()
-        if (target / "ffmpeg.exe").is_file() and (target / "ffprobe.exe").is_file():
-            self._apply_ffmpeg_dir(target)
-            return
         self._ffmpeg_installing = True
         self.ffmpeg_status.setText("正在下载 FFmpeg（约 110MB，请保持网络畅通）…")
         self.ffmpeg_status.setStyleSheet(
@@ -2408,27 +2397,14 @@ class GlobalSettingsPage(BasePage):
         self.app.toast("开始下载 FFmpeg，完成后会自动配置", "info")
 
         def work():
-            import tempfile
-
-            import httpx
-
-            target.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(prefix="fmjj_ffmpeg_") as tmp:
-                zip_path = Path(tmp) / "ffmpeg.zip"
-                timeout = httpx.Timeout(60.0, read=600.0)
-                with httpx.Client(timeout=timeout, follow_redirects=True) as client:
-                    with client.stream("GET", FFMPEG_ZIP_URL) as resp:
-                        resp.raise_for_status()
-                        with open(zip_path, "wb") as fh:
-                            for chunk in resp.iter_bytes(chunk_size=262144):
-                                fh.write(chunk)
-                _extract_ffmpeg_binaries(zip_path, target)
-            return target
+            from toolbox.component_install import install_ffmpeg
+            return install_ffmpeg(target)
 
         def done(result, err):
             self._ffmpeg_installing = False
             if err or result is None:
-                msg = str(err or "未知错误")[:80]
+                from toolbox.component_trust import ComponentTrustError
+                msg = str(err) if isinstance(err, ComponentTrustError) else "组件校验或安装失败"
                 self.ffmpeg_status.setText(
                     f"一键下载失败：{msg}（可点「教程」手动安装）")
                 self.ffmpeg_status.setStyleSheet(
@@ -2457,8 +2433,8 @@ class GlobalSettingsPage(BasePage):
         box.setText(
             "<b>方法一：一键自动安装（推荐）</b><br>"
             "点依赖清单里的「一键下载」，程序会从 ffmpeg.org 指向的官方 Windows "
-            "构建站下载 release-essentials 包，把 ffmpeg.exe / ffprobe.exe 解压到"
-            "<br><code>%LOCALAPPDATA%\\FengMingToolbox\\ffmpeg\\bin</code><br>"
+            "构建站下载固定 9.1 essentials 包，验证 SHA-256 后把两个程序发布到"
+            "<br><code>%LOCALAPPDATA%\\FengMingToolbox\\ffmpeg\\9.1\\bin</code><br>"
             "并自动写入「FFmpeg 位置」，约 110MB，无需手动配置。<br><br>"
             "<b>方法二：手动安装</b><br>"
             "1. 点下方「打开官方下载页」，下载 <code>ffmpeg-release-essentials.zip</code><br>"

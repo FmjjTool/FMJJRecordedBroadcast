@@ -102,6 +102,8 @@ def file_digests(path: Path, block_size: int = BLOCK_SIZE) -> tuple[str, list[st
 class BaiduClient:
     """一个登录态一个实例；`bdstoken` 首次用时取。"""
 
+    download_provider = "baidu"
+
     def __init__(self, cookie: str, user_agent: str = UA, lanes: int = 3):
         cookie = (cookie or "").strip()
         if not cookie:
@@ -232,10 +234,33 @@ class BaiduClient:
                 continue
         if not ids:
             return {}
-        resp = self.session.get(f"{BASE}/api/filemetas", params={
-            **self._common(), "fsids": json.dumps(ids), "dlink": 1,
-            "bdstoken": self.bdstoken}, timeout=TIMEOUT)
-        data = self._check(self._json(resp, "/api/filemetas"), "/api/filemetas")
+        try:
+            # 下载调用链首次取 token 也禁止自动跳转；其它业务仍沿用原属性。
+            if not self._bdstoken:
+                token_resp = self.session.get(
+                    f"{BASE}/api/gettemplatevariable",
+                    params={"clienttype": 0, "app_id": APP_ID, "web": 1,
+                            "fields": '["bdstoken"]'}, timeout=TIMEOUT, allow_redirects=False)
+                if not 200 <= token_resp.status_code < 300:
+                    token_resp.close()
+                    raise BaiduError(-1, "下载认证接口拒绝请求或发生跳转")
+                token_data = self._json(token_resp, "/api/gettemplatevariable")
+                self._bdstoken = str((token_data.get("result") or {}).get("bdstoken") or "")
+                if not self._bdstoken:
+                    raise BaiduError(-1, "下载认证接口未返回有效凭据")
+            resp = self.session.get(f"{BASE}/api/filemetas", params={
+                **self._common(), "fsids": json.dumps(ids), "dlink": 1,
+                "bdstoken": self._bdstoken}, timeout=TIMEOUT, allow_redirects=False)
+            if not 200 <= resp.status_code < 300:
+                resp.close()
+                raise BaiduError(-1, "下载链接接口拒绝请求或发生跳转")
+            data = self._json(resp, "/api/filemetas")
+            if int(data.get("errno") or 0):
+                raise BaiduError(-1, "下载链接接口拒绝请求")
+        except BaiduError:
+            raise
+        except Exception:
+            raise BaiduError(-1, "下载链接接口连接失败或响应异常") from None
         links: dict[str, str] = {}
         for index, item in enumerate(data.get("info") or []):
             fid = str(item.get("fs_id") or (ids[index] if index < len(ids) else ""))
