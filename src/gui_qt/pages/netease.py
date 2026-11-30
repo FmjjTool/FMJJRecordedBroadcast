@@ -225,6 +225,106 @@ def _netease_song_display(song):
     }
 
 
+def _songinfo_detail_fields(song):
+    """SongInfo → 安全、跨平台的单曲补充字段；只展示已归一化的非凭据元数据。"""
+    fields = []
+
+    def value_text(value, limit=240):
+        if isinstance(value, (list, tuple)):
+            value = "、".join(str(item).strip() for item in value if item not in (None, ""))
+        elif isinstance(value, float):
+            if not math.isfinite(value):
+                return ""
+            value = f"{value:g}"
+        elif value is None:
+            return ""
+        else:
+            value = str(value)
+        return value.strip()[:limit]
+
+    def add(label, value, *, limit=240):
+        text = value_text(value, limit)
+        if text and text not in {"0", "0.0"}:
+            fields.append((label, text))
+
+    add("别名", getattr(song, "alias", []))
+    add("副标题", getattr(song, "subtitle", ""))
+    release_date = getattr(song, "release_date", "")
+    if not release_date:
+        publish_time = getattr(song, "publish_time", 0)
+        if isinstance(publish_time, (int, float)) and not isinstance(publish_time, bool) \
+                and math.isfinite(publish_time) and publish_time > 0:
+            try:
+                release_date = datetime.fromtimestamp(
+                    publish_time / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+            except (OverflowError, OSError, ValueError):
+                release_date = ""
+    add("发行日期", release_date, limit=48)
+    add("曲目编号", getattr(song, "track_no", 0))
+    add("碟号", getattr(song, "disc_no", ""), limit=48)
+    add("歌手ID", getattr(song, "singer_id", "") or getattr(song, "singer_mid", ""), limit=64)
+    add("专辑ID", getattr(song, "album_id", ""), limit=64)
+    add("流派", getattr(song, "genre", ""))
+    add("语种", getattr(song, "language", ""))
+    add("演唱模式", getattr(song, "mode", ""))
+    bpm = getattr(song, "bpm", 0)
+    if isinstance(bpm, (int, float)) and not isinstance(bpm, bool) and bpm > 0:
+        add("BPM", bpm)
+    popularity = getattr(song, "popularity", 0)
+    if isinstance(popularity, (int, float)) and not isinstance(popularity, bool) and math.isfinite(popularity) and popularity > 0:
+        add("热度", popularity)
+
+    mv = getattr(song, "mv", None)
+    mv_name = value_text(getattr(mv, "title", "") or getattr(mv, "name", ""), 120)
+    mv_id = value_text(getattr(mv, "id", "") or getattr(mv, "vid", ""), 64)
+    if mv_name or mv_id:
+        add("MV", f"{mv_name}（ID: {mv_id}）" if mv_name and mv_id
+            else mv_name or f"可查看（ID: {mv_id}）")
+
+    pay = getattr(song, "pay", None)
+    fee = getattr(pay, "fee", 0)
+    fee_label = {1: "VIP", 4: "需购买或登录", 8: "需购买或登录"}.get(fee)
+    if fee_label:
+        add("付费类型", fee_label)
+    prices = []
+    for attr, label in (("price_track", "单曲"), ("price_album", "专辑")):
+        price = getattr(pay, attr, 0)
+        if isinstance(price, (int, float)) and not isinstance(price, bool) and price > 0:
+            prices.append(f"{label} ¥{price / 100:.2f}")
+    if prices:
+        add("价格", " / ".join(prices))
+
+    files = getattr(song, "files", []) or []
+    quality = []
+    for file_info in files[:8]:
+        label = value_text(getattr(file_info, "quality", ""), 40)
+        size = getattr(file_info, "size", 0)
+        if label:
+            details = []
+            if isinstance(size, (int, float)) and not isinstance(size, bool) and size > 0:
+                details.append(f"{size / (1024 * 1024):.1f} MB")
+            bitrate = getattr(file_info, "bitrate", 0)
+            if isinstance(bitrate, (int, float)) and not isinstance(bitrate, bool) and bitrate > 0:
+                details.append(f"{bitrate / 1000:g} kbps")
+            sample_rate = getattr(file_info, "sr", 0)
+            if isinstance(sample_rate, (int, float)) and not isinstance(sample_rate, bool) and sample_rate > 0:
+                details.append(f"{sample_rate / 1000:g} kHz")
+            quality.append(f"{label}（{', '.join(details)}）" if details else label)
+    if not quality:
+        for attr, label in (("size128", "128 kbps"), ("size320", "320 kbps"),
+                            ("sizeflac", "FLAC")):
+            size = getattr(song, attr, 0)
+            if isinstance(size, (int, float)) and size > 0:
+                quality.append(f"{label}（{size / (1024 * 1024):.1f} MB）")
+    if quality:
+        add("可用音质", " / ".join(quality), limit=240)
+
+    warnings = getattr(song, "fetch_warnings", []) or []
+    if warnings:
+        add("补充信息状态", warnings, limit=240)
+    return fields
+
+
 def _song_to_row(s):
     """SongInfo(pydc) → 页面统一行 dict（duration 统一为 ms）。"""
     return {
@@ -1398,12 +1498,12 @@ class NeteasePage(BasePage):
             return
         self.single_song = song
         info_card = QFrame()
-        info_card.setStyleSheet("QFrame { background: #ffffff; border: 1px solid #d0d6df; border-radius: 6px; }")
+        info_card.setStyleSheet("QFrame { background: palette(base); border: 1px solid palette(shadow); border-radius: 8px; }")
         h = QHBoxLayout(info_card)
         h.setContentsMargins(10, 10, 10, 10)
         self._load_image_async(song.cover_url, 120, h)
         lines = [
-            f"{song.song_name or song.title}",
+            f"{song.song_name or song.title or '歌曲详情'}",
             f"歌手: {song.singer or '未知'}",
         ]
         if song.album_name:
@@ -1421,17 +1521,21 @@ class NeteasePage(BasePage):
         if song.pay and song.pay.fee:
             lines.append("VIP 歌曲（下载可能受限）")
         lines.append(f"ID: {song.song_id}")
+        if song.platform_name:
+            lines.append(f"平台: {song.platform_name}")
         txt = QLabel("\n".join(lines))
+        txt.setTextFormat(Qt.TextFormat.PlainText)
         txt.setWordWrap(True)
         h.addWidget(txt, 1)
         selected = QCheckBox(info_card)
         self._set_single_download_selection(_song_to_row(song), selected)
         self.detail_layout.addWidget(info_card)
 
+        self._render_netease_metadata(_songinfo_detail_fields(song))
         lyric = song.lyrics or ""
         if lyric:
             lyric_card = QFrame()
-            lyric_card.setStyleSheet("QFrame { background: #ffffff; border: 1px solid #d0d6df; border-radius: 6px; }")
+            lyric_card.setStyleSheet("QFrame { background: palette(base); border: 1px solid palette(shadow); border-radius: 8px; }")
             lv = QVBoxLayout(lyric_card)
             lv.setContentsMargins(10, 6, 10, 8)
             lv.setSpacing(2)
@@ -1451,10 +1555,16 @@ class NeteasePage(BasePage):
             lv.addWidget(lyric_text, 1)
             self.detail_layout.addWidget(lyric_card)
         else:
-            lbl = QLabel("（暂无歌词）")
-            lbl.setStyleSheet("color: #888; padding: 8px;")
+            warnings = getattr(song, "fetch_warnings", []) or []
+            message = "；".join(str(item) for item in warnings if item) or "平台暂未提供歌词"
+            lbl = QLabel(f"（{message}；歌曲详情已保留）")
+            lbl.setTextFormat(Qt.TextFormat.PlainText)
+            lbl.setStyleSheet("color: palette(placeholder-text); padding: 8px;")
             self.detail_layout.addWidget(lbl)
-        self.status_label.setText("单曲已就绪，点击下方“下载选中”即可开始下载")
+        status = "单曲已就绪，点击下方“下载选中”即可开始下载"
+        if getattr(song, "fetch_warnings", None):
+            status += "；部分补充信息未能获取，歌曲详情已保留"
+        self.status_label.setText(status)
 
     def _render_single_song_netease(self, song):
         self.single_song_id = song.get("id")
@@ -1531,16 +1641,16 @@ class NeteasePage(BasePage):
         if not extra_fields:
             return
         metadata_card = QFrame()
-        metadata_card.setObjectName("neteaseSongMetadataCard")
+        metadata_card.setObjectName("songMetadataCard")
         metadata_card.setStyleSheet(
             "QFrame { background: palette(base); border: 1px solid palette(shadow); border-radius: 8px; }"
-            "QLabel#neteaseSongMetadataTitle { font-size: 14px; font-weight: bold; }"
-            "QLabel#neteaseSongMetadataLabel { color: palette(placeholder-text); font-size: 11px; }")
+            "QLabel#songMetadataTitle { font-size: 14px; font-weight: bold; }"
+            "QLabel#songMetadataLabel { color: palette(placeholder-text); font-size: 11px; }")
         metadata_layout = QVBoxLayout(metadata_card)
         metadata_layout.setContentsMargins(12, 10, 12, 10)
         metadata_layout.setSpacing(8)
         metadata_title = QLabel("其他信息")
-        metadata_title.setObjectName("neteaseSongMetadataTitle")
+        metadata_title.setObjectName("songMetadataTitle")
         metadata_layout.addWidget(metadata_title)
         grid = QGridLayout()
         grid.setHorizontalSpacing(12)
@@ -1550,9 +1660,10 @@ class NeteasePage(BasePage):
         for index, (label_text, value_text) in enumerate(extra_fields):
             row, col = divmod(index, 2)
             label = QLabel(label_text)
-            label.setObjectName("neteaseSongMetadataLabel")
+            label.setObjectName("songMetadataLabel")
             label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
             value = QLabel(value_text)
+            value.setTextFormat(Qt.TextFormat.PlainText)
             value.setWordWrap(True)
             value.setTextInteractionFlags(Qt.TextSelectableByMouse)
             grid.addWidget(label, row, col * 2, Qt.AlignTop)

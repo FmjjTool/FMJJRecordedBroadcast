@@ -75,12 +75,19 @@ class KugouScraper(BaseScraper):
     # ------------------------------------------------------------------
     def get_song_detail(self, song_id: str) -> Optional[SongInfo]:
         info = self._get_song_info(song_id)
-        lyrics = self._get_lyrics(song_id)
+        fetch_warnings = []
+        try:
+            lyrics = self._get_lyrics(song_id)
+        except Exception:
+            # 歌词是详情补充请求；失败时保留已经取得的歌曲资料。
+            lyrics = ""
+            fetch_warnings.append("歌词获取失败，歌曲详情仍可用")
         if not info and not lyrics:
             return None
         if not info:
             return SongInfo(
                 song_id=song_id, lyrics=lyrics,
+                fetch_warnings=[*fetch_warnings, "歌曲详情资料未返回"],
                 platform=self.platform, platform_name=self.platform_name,
                 url=f"https://www.kugou.com/song/#hash={song_id}",
             )
@@ -114,6 +121,7 @@ class KugouScraper(BaseScraper):
             interval=info.get("duration", 0),
             language=_detect_lang(song_name),
             lyrics=lyrics,
+            fetch_warnings=fetch_warnings,
             cover_url=cover,
             size128=info.get("filesize", 0),
             files=[FileInfo(quality="128kbps", size=info.get("filesize", 0), extension="mp3")] if info.get("filesize") else [],

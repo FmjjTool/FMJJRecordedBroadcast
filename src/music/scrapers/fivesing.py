@@ -59,16 +59,22 @@ class FiveSingScraper(BaseScraper):
     # ------------------------------------------------------------------
     def get_song_detail(self, song_id: str) -> Optional[SongInfo]:
         """song_id = hash (from Kugou) 或 yc/123456（5sing 歌曲页形式）"""
-        if "/" in song_id:
-            return self._parse_song_page(song_id)
-        lyrics = self._get_lyrics(song_id)
-        if not lyrics:
+        song_id = str(song_id or "").strip()
+        page_match = re.fullmatch(r"(yc|fc|bz)/(\d{1,20})", song_id)
+        if page_match:
+            return self._parse_song_page(f"{page_match.group(1)}/{page_match.group(2)}")
+        if not re.fullmatch(r"[a-fA-F0-9]{32}", song_id):
+            raise ValueError("5sing 歌曲标识无法识别")
+        # 搜索结果中的 hash 来自 5sing / 酷狗共享曲库；复用主版详情 DTO，
+        # 避免单曲解析退化为只返回歌词。
+        from .kugou import KugouScraper
+        song = KugouScraper().get_song_detail(song_id)
+        if song is None:
             return None
-        return SongInfo(
-            song_id=song_id, lyrics=lyrics,
-            platform=self.platform, platform_name=self.platform_name,
-            url=f"https://5sing.kugou.com/m/detail/{song_id}.html",
-        )
+        song.platform = self.platform
+        song.platform_name = self.platform_name
+        song.url = f"https://5sing.kugou.com/m/detail/{song_id}.html"
+        return song
 
     def _parse_song_page(self, song_id: str) -> Optional[SongInfo]:
         """5sing 歌曲页 HTML 解析：标题「歌名 - 歌手 - 5sing音乐」+ 封面"""

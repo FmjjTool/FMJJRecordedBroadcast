@@ -67,6 +67,7 @@ class SongInfo(BaseModel):
 
     # ---- 歌词 ----
     lyrics: str = Field(default="", description="完整歌词")
+    fetch_warnings: list[str] = Field(default_factory=list, description="补充信息获取失败提示，不影响已取得的歌曲详情")
 
     # ---- 封面/媒体 ----
     cover_url: str = Field(default="", description="歌曲封面图片URL")

@@ -395,14 +395,11 @@ class KuGouLiteScraper:
 
     # ---- 详情：hash 与主版酷狗同库，复用游客接口（song/info + krc 歌词） ----
     def get_song_detail(self, song_id: str) -> Optional:
+        import re
+        if not isinstance(song_id, str) or not re.fullmatch(r"[a-fA-F0-9]{32}", song_id):
+            raise ValueError("酷狗概念版歌曲 hash 无法识别")
         from .kugou import KugouScraper
-        try:
-            return self._as_lite(KugouScraper().get_song_detail(song_id))
-        except Exception:
-            from ..models import SongInfo
-            return SongInfo(song_id=song_id, platform=self.platform,
-                            platform_name=self.platform_name,
-                            url=f"https://www.kugou.com/song/#hash={song_id}")
+        return self._as_lite(KugouScraper().get_song_detail(song_id))
 
     # ---- 歌单（概念版无独立接口，复用主版同库数据） ----
     def get_playlist(self, playlist_id: str, *, max_songs: int | None = None):

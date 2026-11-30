@@ -114,7 +114,13 @@ class QQMusicScraper(BaseScraper):
         singer_list = info.get("singer", [])
         singer0 = singer_list[0] if singer_list else {}
         song_name = info.get("name", "") or info.get("songname", "")
-        lyrics = self._get_lyrics(song_id)
+        fetch_warnings = []
+        try:
+            lyrics = self._get_lyrics(song_id)
+        except Exception:
+            # 歌词是详情补充请求；失败时保留已经取得的歌曲资料。
+            lyrics = ""
+            fetch_warnings.append("歌词获取失败，歌曲详情仍可用")
 
         # 文件信息
         fobj = info.get("file") or {}
@@ -145,6 +151,7 @@ class QQMusicScraper(BaseScraper):
             genre=_genre_name(info.get("genre", 0)),
             language=_lang_name(info.get("language", 0)) or _detect_lang(song_name),
             lyrics=lyrics,
+            fetch_warnings=fetch_warnings,
             cover_url=_cover_url(albummid) if albummid else "",
             mv=MVInfo(
                 id=str(mv_info.get("id", "")),
