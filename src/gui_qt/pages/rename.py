@@ -19,12 +19,13 @@ from pathlib import Path
 import threading
 import time
 
-from PySide6.QtCore import QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QPalette, QPixmap
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QFrame, QHBoxLayout, QInputDialog, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
-    QRadioButton, QScrollArea, QSizePolicy, QSplitter, QTabWidget, QTextEdit,
+    QRadioButton, QScrollArea, QSizePolicy, QSplitter, QStyle, QStyleOptionButton,
+    QStylePainter, QTabWidget, QTextEdit,
     QVBoxLayout, QWidget,
 )
 
@@ -83,6 +84,48 @@ def _rename_dir_with_retry(src, dst, attempts=3, delay=0.2):
             if attempt + 1 >= attempts or not _is_sharing_violation(error):
                 raise
             time.sleep(delay)
+
+
+class _LiveTypeCheckBox(QCheckBox):
+    """在固定的勾选指示区显示顺序数字，保持类型名称及布局宽度稳定。"""
+
+    def __init__(self, text, parent=None):
+        super().__init__(text, parent)
+        self._selection_number = 0
+
+    def set_selection_number(self, number):
+        self._selection_number = number
+        self.setAccessibleDescription(f"选择顺序：{number}" if number else "")
+        self.update()
+
+    def paintEvent(self, event):
+        if not self.isChecked() or not self._selection_number:
+            super().paintEvent(event)
+            return
+
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        # 保留原生文字、焦点和悬停绘制，勾号由下面的顺序数字替代。
+        option.state &= ~QStyle.State_On
+        option.state |= QStyle.State_Off
+        painter = QStylePainter(self)
+        painter.drawControl(QStyle.CE_CheckBox, option)
+        indicator = self.style().subElementRect(QStyle.SE_CheckBoxIndicator, option, self)
+        palette = theme.current_palette()
+        fill = palette.color(QPalette.Highlight if self.isEnabled() else QPalette.Mid)
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        painter.setBrush(fill)
+        painter.setPen(QPen(fill, 1))
+        painter.drawRoundedRect(QRectF(indicator).adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
+        number_font = self.font()
+        number_font.setPointSizeF(8.25)  # 96 DPI 下对应 11px。
+        number_font.setBold(True)
+        painter.setFont(number_font)
+        painter.setPen(palette.color(QPalette.HighlightedText))
+        painter.drawText(indicator, Qt.AlignCenter, str(self._selection_number))
+
+    def on_theme_changed(self):
+        self.update()
 
 
 class RenamePage(BasePage):
@@ -387,7 +430,7 @@ class RenamePage(BasePage):
                 item.widget().deleteLater()
         self.type_checks = {}
         for t in get_rename_config().live_types:
-            box = QCheckBox(t)
+            box = _LiveTypeCheckBox(t)
             box._toast_bound = True  # 直播类型是命名选项，不是开关功能。
             box.toggled.connect(lambda checked, name=t: self._on_type_toggled(name, checked))
             self.type_grid.addWidget(box)
@@ -419,16 +462,10 @@ class RenamePage(BasePage):
         self.platform_layout.addStretch(1)
 
     def _refresh_type_labels(self):
-        """勾选框文字带上顺序标记，让「按勾选顺序命名」看得见。"""
-        marks = "①②③④⑤⑥⑦⑧⑨"
+        """只更新固定指示区的顺序数字，勾选时不改变类型文字宽度。"""
+        positions = {name: index + 1 for index, name in enumerate(self.type_order)}
         for name, box in getattr(self, "type_checks", {}).items():
-            suffix = ""
-            if name in self.type_order:
-                index = self.type_order.index(name)
-                suffix = f"  {marks[index] if index < len(marks) else index + 1}"
-            box.blockSignals(True)
-            box.setText(f"{name}{suffix}")
-            box.blockSignals(False)
+            box.set_selection_number(positions.get(name, 0))
 
     def _on_type_toggled(self, name, checked):
         if checked and name not in self.type_order:
@@ -1347,6 +1384,8 @@ class RenamePage(BasePage):
 
     def on_theme_changed(self):
         self._refresh_type_labels()
+        for box in self.type_checks.values():
+            box.on_theme_changed()
         color = theme.current_palette().color(QPalette.ButtonText).name()
         for button in self.findChildren(QPushButton):
             name = button.property("explicitLineIconName")
