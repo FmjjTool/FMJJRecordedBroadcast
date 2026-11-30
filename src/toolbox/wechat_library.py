@@ -1,7 +1,8 @@
 """公众号资料与文章归档用例（L3，Qt-free）。
 
 桌面与 WebUI 共用，元数据仅经 wechat_store 写入；网络只经平台适配。
-同步只读取用户当前获准的阅读会话，逐页检查身份，不持久化/刷新登录态。
+同步与导出只读取用户当前获准的阅读会话，固定批次身份，不持久化/刷新登录态；
+导出只给同公众号长链附短期参数，图片匿名，认证拒绝不回退。
 同一公众号同步和同一导出根目录均有跨进程排他锁。导出不包含请求快照。
 """
 from __future__ import annotations
@@ -70,6 +71,8 @@ def safe_error(exc):
     if code in ('AuthRequired', 'auth_required'):
         if getattr(exc, 'phase', '') == 'history':
             return '阅读信息已失效或未获平台认可，请重新检测并打开所选公众号文章，完成还原后重试'
+        if getattr(exc, 'phase', '') == 'article':
+            return '阅读信息已变化或过期，请重新检测后重试'
         return '需要登录，请在登录状态可用后重试'
     if code in ('RateLimited', 'rate_limited'):
         return '请求过于频繁，请稍后重试'
@@ -342,9 +345,13 @@ def _export_one(article, formats, out_dir, on_log, on_progress, is_cancelled, in
         if 'md' in formats:
             wechat_writer.export_markdown(article, str(stage))
         _check(is_cancelled)
+        if on_phase:
+            on_phase('写入文件')
         target.mkdir(parents=True, exist_ok=True)
         for source in stage.rglob('*'):
             if source.is_file():
+                if on_phase:
+                    on_phase('写入文件')
                 destination = target / source.relative_to(stage)
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(source, destination)
@@ -354,14 +361,25 @@ def _export_one(article, formats, out_dir, on_log, on_progress, is_cancelled, in
             on_phase('准备 PDF')
         pdf_job = {'html': wechat_writer.build_full_html(article),
                    'path': str(target / (stem + '.pdf')), 'title': article.title, 'id': key}
+    if on_phase:
+        on_phase('写入归档')
     store.set_status(key, 'pdf_pending' if pdf_job else 'exported')
     _log(on_log, f'[{index}/{total}] 已导出：{article.title}' + ('（PDF 待生成）' if pdf_job else ''))
     return key, pdf_job
 
 
 def _export_urls(urls, formats, out_dir, on_progress=None, on_log=None, is_cancelled=None):
-    from platforms.wechat_article import fetch_article
+    from platforms.wechat_article import AuthRequired, fetch_article
+    from wechat_session import get_session
     formats = _formats(formats)
+    # 无会话的任务保持公开；有会话的任务也不会在中途换用另一份身份。
+    session_snapshot = get_session()
+    def check_session():
+        if session_snapshot is not None:
+            current = get_session()
+            if (current is None or current.identity != session_snapshot.identity
+                    or current.biz != session_snapshot.biz):
+                raise AuthRequired('阅读信息已变化或过期，本次导出已停止', phase='article')
     out_dir = Path(out_dir or current_export_dir()).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     ok = failed = 0
@@ -378,10 +396,16 @@ def _export_urls(urls, formats, out_dir, on_progress=None, on_log=None, is_cance
             def set_phase(value):
                 nonlocal phase
                 phase = value
+                check_session()
             try:
                 _check(is_cancelled)
                 _progress(on_progress, n - 1, len(urls), f'抓取文章 {n}/{len(urls)}')
-                article = fetch_article(url)
+                _check(is_cancelled)
+                check_session()
+                article = (fetch_article(url, session_snapshot=session_snapshot)
+                           if session_snapshot is not None else fetch_article(url))
+                _check(is_cancelled)
+                check_session()
                 phase = '写入归档'
                 key = _record(article)
                 _, pdf_job = _export_one(article, formats, out_dir, on_log, on_progress, is_cancelled, n, len(urls), set_phase)

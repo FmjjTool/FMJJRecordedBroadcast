@@ -1,6 +1,7 @@
 """微信公开图文与历史列表适配；不获取、刷新或保存任何登录信息。
 
-历史列表使用未公开的 profile_ext 接口，只消费统一管理层短期阅读会话。
+历史列表使用未公开的 profile_ext 接口，只消费统一管理层短期阅读会话；
+正文可只读复用同公众号长链对应的固定会话，图片始终匿名。
 访问控制、限流、失效和响应变化均明确停止，不自动切换账号或绕过验证。
 """
 from __future__ import annotations
@@ -12,7 +13,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable, List, Optional, Tuple
-from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 import requests
 from bs4 import BeautifulSoup, Comment
@@ -198,8 +199,11 @@ def _read_url(session, url, *, kind="html", params=None, authenticated=False):
             raise Blocked("平台返回了不受支持的目标", phase=kind)
         response = None
         try:
+            # 覆盖 requests.Session 的默认 query，缺省票据也不能从调用方悄悄混入。
+            request_params = dict.fromkeys(dict(getattr(session, "params", {}) or {}))
+            request_params.update(params or {})
             response = session.get(
-                url, params=params, timeout=(5, 20), allow_redirects=False, stream=True,
+                url, params=request_params, timeout=(5, 20), allow_redirects=False, stream=True,
                 headers={"User-Agent": UA, "Cookie": None, "Authorization": None, "Referer": None},
                 auth=_PublicOnlyAuth())
             status = int(response.status_code)
@@ -309,11 +313,43 @@ def _js_string(scripts, name):
     return ""
 
 
-def fetch_article(url: str, session: Optional[requests.Session] = None) -> WechatArticle:
+def _article_session_parameters(snapshot):
+    """只使用管理层当前值；调用方同 identity 的伪造字段不能覆盖请求信息。"""
+    from wechat_session import get_session
+    current = get_session()
+    if (current is None or current.identity != snapshot.identity or current.biz != snapshot.biz):
+        raise AuthRequired("阅读信息已变化或过期，本次导出已停止", phase="article")
+    return current._request_parameters()
+
+
+def _check_article_reflection(article, parameters):
+    """清洗后的公开 DTO 仍反射本次阅读信息时拒绝，不让它进入归档或成品。"""
+    values = [getattr(article, name) for name in (
+        "url", "title", "account", "author", "publish_time", "biz", "avatar", "content_html")]
+    values.extend(image.url for image in article.images)
+    for value in values:
+        for _ in range(4):
+            if any(secret and secret in value for secret in parameters.values()):
+                raise Blocked("平台响应包含非公开阅读信息，已停止归档", phase="article")
+            decoded = html_lib.unescape(unquote(value))
+            if decoded == value:
+                break
+            value = decoded
+
+
+def fetch_article(url: str, session: Optional[requests.Session] = None, *,
+                  session_snapshot=None) -> WechatArticle:
+    """默认公开读取；仅明确同公众号长链复用既有会话，认证拒绝不回退。"""
     public_url = canonical_article_url(url)
+    biz = dict(parse_qsl(urlsplit(public_url).query)).get("__biz", "")
+    authenticated = bool(session_snapshot is not None and biz and biz == session_snapshot.biz)
+    parameters = _article_session_parameters(session_snapshot) if authenticated else {}
     owned, session = session is None, session or _make_session()
     try:
-        page = _read_url(session, public_url).decode("utf-8", errors="replace")
+        page = _read_url(session, public_url, params=parameters,
+                         authenticated=authenticated).decode("utf-8", errors="replace")
+        if authenticated:
+            _article_session_parameters(session_snapshot)
     finally:
         if owned:
             session.close()
@@ -375,6 +411,9 @@ def fetch_article(url: str, session: Optional[requests.Session] = None) -> Wecha
             break
     _clean_content(soup, content, art)
     art.content_html = content.decode_contents()
+    if authenticated:
+        _article_session_parameters(session_snapshot)
+        _check_article_reflection(art, parameters)
     return art
 
 
