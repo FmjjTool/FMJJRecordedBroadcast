@@ -20,7 +20,7 @@ import time
 import weakref
 from datetime import datetime, timezone
 
-from PySide6.QtCore import QPoint, QRect, QTimer, Qt
+from PySide6.QtCore import QPoint, QRect, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QStackedWidget,
@@ -338,6 +338,45 @@ def _song_to_row(s):
         "_mode": getattr(s, "mode", "") or "",
         "_song": s,
     }
+
+
+def _single_song_profile_input(platform, keyword, song):
+    """把现有单曲解析结果整理成五平台只读补充抓取所需的查询参数。"""
+    if platform == "netease" and isinstance(song, dict):
+        display = _netease_song_display(song)
+        title = display["title"]
+        singer = display["artists"]
+        album = display["album"]
+    else:
+        title = str(getattr(song, "song_name", "")
+                    or getattr(song, "title", "") or "").strip()
+        singer = str(getattr(song, "singer", "") or "").strip()
+        album = str(getattr(song, "album_name", "") or "").strip()
+    source_platform = "kugou" if platform == "kugou_lite" else platform
+    source = str(keyword or getattr(song, "url", "") or "").strip()
+    return {
+        "title": title,
+        "singer": singer,
+        "album": album,
+        "links": {source_platform: source} if source else {},
+    }
+
+
+class _SongResultRow(QFrame):
+    """可双击打开单曲详情的歌曲行。"""
+
+    double_clicked = Signal(object)
+
+    def __init__(self, song, parent=None):
+        super().__init__(parent)
+        self.song = song
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.double_clicked.emit(self.song)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
 
 # 五平台栏里的勾选框：默认样式在白色栏内太浅（选中态只剩一个勾、看不到框），
@@ -970,8 +1009,21 @@ class NeteasePage(BasePage):
             if platform == MERGE_PLATFORM:
                 return self._work_all(kw, singer)
             if platform == "netease":
-                return self._work_netease(mode, kw, singer)
-            return self._work_scraper(platform, mode, kw)
+                result = self._work_netease(mode, kw, singer)
+            else:
+                result = self._work_scraper(platform, mode, kw)
+            if mode == "song" and result and result[0] == "song":
+                detail = result[1]
+                try:
+                    from toolbox.music_complete_songs import fetch_song_profile_preview
+                    profile_input = _single_song_profile_input(platform, kw, detail)
+                    preview = fetch_song_profile_preview(profile_input)
+                except Exception:
+                    preview = {
+                        "error": "五平台补充信息暂时获取失败，当前歌曲详情已保留"}
+                return ("song", {"_single_song_detail": detail,
+                                    "_profile_preview": preview})
+            return result
 
         def done(result, err):
             self.search_btn.setEnabled(True)
@@ -989,6 +1041,33 @@ class NeteasePage(BasePage):
                 self.status_label.setText("五平台都没有搜索结果，换个歌名或检查网络/登录态")
 
         run_bg(work, done)
+
+    def _open_song_detail(self, song):
+        """歌单/专辑歌曲双击后，沿用对应平台的单曲解析入口。"""
+        if not isinstance(song, dict):
+            return
+        platform = str(song.get("_platform") or self.platform or "")
+        if platform == MERGE_PLATFORM:
+            platform = str(song.get("platform") or "")
+        platform_index = next((i for i, (key, _label, modes) in enumerate(PLATFORMS)
+                               if key == platform and "song" in modes), None)
+        if platform_index is None:
+            self.app.toast("无法识别这首歌的平台，请重新解析歌单或专辑", "warning")
+            return
+        detail = song.get("_song")
+        query = str(song.get("url")
+                    or getattr(detail, "url", "")
+                    or song.get("id")
+                    or getattr(detail, "song_id", "")
+                    or "").strip()
+        if not query:
+            self.app.toast("这首歌没有可用的平台 ID，无法打开单曲解析", "warning")
+            return
+        if platform != self.platform:
+            self.platform_menu.setCurrentIndex(platform_index)
+        self._switch_mode("song")
+        self.kw_entry.setText(query)
+        self._search()
 
     def _render_result(self, result):
         kind, data = result
@@ -1465,8 +1544,9 @@ class NeteasePage(BasePage):
     def _render_song_rows(self, songs):
         """只画歌曲行（不重置 results / status），供歌手主页分节复用。"""
         for s in songs:
-            row = QFrame()
+            row = _SongResultRow(s)
             row.setObjectName("songRow")
+            row.double_clicked.connect(self._open_song_detail)
             h = QHBoxLayout(row)
             h.setContentsMargins(0, 1, 0, 1)
             cb = QCheckBox()
@@ -1493,78 +1573,84 @@ class NeteasePage(BasePage):
         if not song:
             self._show_empty()
             return
+        preview = None
+        if isinstance(song, dict) and "_single_song_detail" in song:
+            preview = song.get("_profile_preview") or {}
+            song = song.get("_single_song_detail")
         if self.platform == "netease":
             self._render_single_song_netease(song)
-            return
-        self.single_song = song
-        info_card = QFrame()
-        info_card.setStyleSheet("QFrame { background: palette(base); border: 1px solid palette(shadow); border-radius: 8px; }")
-        h = QHBoxLayout(info_card)
-        h.setContentsMargins(10, 10, 10, 10)
-        self._load_image_async(song.cover_url, 120, h)
-        lines = [
-            f"{song.song_name or song.title or '歌曲详情'}",
-            f"歌手: {song.singer or '未知'}",
-        ]
-        if song.album_name:
-            lines.append(f"专辑: {song.album_name}")
-        if song.duration:
-            lines.append(f"时长: {song.duration // 60}:{song.duration % 60:02d}")
-        if song.mode:
-            lines.append(f"模式: {song.mode}")
-        if song.language:
-            lines.append(f"语种: {song.language}")
-        if song.genre:
-            lines.append(f"流派: {song.genre}")
-        if song.release_date:
-            lines.append(f"发行: {song.release_date}")
-        if song.pay and song.pay.fee:
-            lines.append("VIP 歌曲（下载可能受限）")
-        lines.append(f"ID: {song.song_id}")
-        if song.platform_name:
-            lines.append(f"平台: {song.platform_name}")
-        txt = QLabel("\n".join(lines))
-        txt.setTextFormat(Qt.TextFormat.PlainText)
-        txt.setWordWrap(True)
-        h.addWidget(txt, 1)
-        selected = QCheckBox(info_card)
-        self._set_single_download_selection(_song_to_row(song), selected)
-        self.detail_layout.addWidget(info_card)
-
-        self._render_netease_metadata(_songinfo_detail_fields(song))
-        lyric = song.lyrics or ""
-        if lyric:
-            lyric_card = QFrame()
-            lyric_card.setStyleSheet("QFrame { background: palette(base); border: 1px solid palette(shadow); border-radius: 8px; }")
-            lv = QVBoxLayout(lyric_card)
-            lv.setContentsMargins(10, 6, 10, 8)
-            lv.setSpacing(2)
-            title_lbl = QLabel("歌词")
-            title_lbl.setStyleSheet("font-weight: bold; font-size: 12px; background: transparent; border: none;")
-            title_lbl.setFixedHeight(18)
-            lv.addWidget(title_lbl)
-            lyric_text = QPlainTextEdit()
-            lyric_text.setReadOnly(True)
-            lyric_text.setMinimumHeight(160)
-            lyric_text.setMaximumHeight(260)
-            lyric_text.setStyleSheet("font-family: Consolas; font-size: 12px;")
-            # 仅显示前 100 行避免卡顿
-            lines = lyric.splitlines()
-            display = "\n".join(lines[:100]) + ("\n…(更多歌词省略)" if len(lines) > 100 else "")
-            lyric_text.setPlainText(display)
-            lv.addWidget(lyric_text, 1)
-            self.detail_layout.addWidget(lyric_card)
         else:
-            warnings = getattr(song, "fetch_warnings", []) or []
-            message = "；".join(str(item) for item in warnings if item) or "平台暂未提供歌词"
-            lbl = QLabel(f"（{message}；歌曲详情已保留）")
-            lbl.setTextFormat(Qt.TextFormat.PlainText)
-            lbl.setStyleSheet("color: palette(placeholder-text); padding: 8px;")
-            self.detail_layout.addWidget(lbl)
-        status = "单曲已就绪，点击下方“下载选中”即可开始下载"
-        if getattr(song, "fetch_warnings", None):
-            status += "；部分补充信息未能获取，歌曲详情已保留"
-        self.status_label.setText(status)
+            self.single_song = song
+            info_card = QFrame()
+            info_card.setStyleSheet("QFrame { background: palette(base); border: 1px solid palette(shadow); border-radius: 8px; }")
+            h = QHBoxLayout(info_card)
+            h.setContentsMargins(10, 10, 10, 10)
+            self._load_image_async(song.cover_url, 120, h)
+            lines = [
+                f"{song.song_name or song.title or '歌曲详情'}",
+                f"歌手: {song.singer or '未知'}",
+            ]
+            if song.album_name:
+                lines.append(f"专辑: {song.album_name}")
+            if song.duration:
+                lines.append(f"时长: {song.duration // 60}:{song.duration % 60:02d}")
+            if song.mode:
+                lines.append(f"模式: {song.mode}")
+            if song.language:
+                lines.append(f"语种: {song.language}")
+            if song.genre:
+                lines.append(f"流派: {song.genre}")
+            if song.release_date:
+                lines.append(f"发行: {song.release_date}")
+            if song.pay and song.pay.fee:
+                lines.append("VIP 歌曲（下载可能受限）")
+            lines.append(f"ID: {song.song_id}")
+            if song.platform_name:
+                lines.append(f"平台: {song.platform_name}")
+            txt = QLabel("\n".join(lines))
+            txt.setTextFormat(Qt.TextFormat.PlainText)
+            txt.setWordWrap(True)
+            h.addWidget(txt, 1)
+            selected = QCheckBox(info_card)
+            self._set_single_download_selection(_song_to_row(song), selected)
+            self.detail_layout.addWidget(info_card)
+
+            self._render_netease_metadata(_songinfo_detail_fields(song))
+            lyric = song.lyrics or ""
+            if lyric:
+                lyric_card = QFrame()
+                lyric_card.setStyleSheet("QFrame { background: palette(base); border: 1px solid palette(shadow); border-radius: 8px; }")
+                lv = QVBoxLayout(lyric_card)
+                lv.setContentsMargins(10, 6, 10, 8)
+                lv.setSpacing(2)
+                title_lbl = QLabel("歌词")
+                title_lbl.setStyleSheet("font-weight: bold; font-size: 12px; background: transparent; border: none;")
+                title_lbl.setFixedHeight(18)
+                lv.addWidget(title_lbl)
+                lyric_text = QPlainTextEdit()
+                lyric_text.setReadOnly(True)
+                lyric_text.setMinimumHeight(160)
+                lyric_text.setMaximumHeight(260)
+                lyric_text.setStyleSheet("font-family: Consolas; font-size: 12px;")
+                # 仅显示前 100 行避免卡顿
+                lines = lyric.splitlines()
+                display = "\n".join(lines[:100]) + ("\n…(更多歌词省略)" if len(lines) > 100 else "")
+                lyric_text.setPlainText(display)
+                lv.addWidget(lyric_text, 1)
+                self.detail_layout.addWidget(lyric_card)
+            else:
+                warnings = getattr(song, "fetch_warnings", []) or []
+                message = "；".join(str(item) for item in warnings if item) or "平台暂未提供歌词"
+                lbl = QLabel(f"（{message}；歌曲详情已保留）")
+                lbl.setTextFormat(Qt.TextFormat.PlainText)
+                lbl.setStyleSheet("color: palette(placeholder-text); padding: 8px;")
+                self.detail_layout.addWidget(lbl)
+            status = "单曲已就绪，点击下方“下载选中”即可开始下载"
+            if getattr(song, "fetch_warnings", None):
+                status += "；部分补充信息未能获取，歌曲详情已保留"
+            self.status_label.setText(status)
+        if preview is not None:
+            self._render_song_profile_preview(preview)
 
     def _render_single_song_netease(self, song):
         self.single_song_id = song.get("id")
