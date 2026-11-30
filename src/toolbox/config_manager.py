@@ -296,6 +296,8 @@ DEFAULT_CONVERT_CONFIG_DICT = {
     "local_scan_depth": -1,
     # 音乐下载页「自动换源」
     "music_fallback_enabled": True,
+    # 音乐下载页「下载封面」（读取时只保留已登记的键）
+    "music_download_cover": True,
     # 音乐下载页「导出位置」双选项：默认位置(统一导出目录) / 固定位置
     "music_download_use_custom": False,
     "music_download_custom_dir": "",
