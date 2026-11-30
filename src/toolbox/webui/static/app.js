@@ -12885,7 +12885,11 @@ function renderMusicTag(root) {
             var textControls = [];
             var syncTextControls = function () {};
             var invalidateTextPreview = function () {};
-            function invalidateText() { invalidateTextPreview(); invalidateDraftPreview(); }
+            var syncCandidateControls = function () {};
+            var invalidateCandidatePreview = function () {};
+            function invalidateText() {
+              invalidateTextPreview(); invalidateDraftPreview(); invalidateCandidatePreview();
+            }
             grid.addEventListener('input', function () { invalidateText(); });
             lyrics.addEventListener('input', function () { invalidateText(); });
             var pictureEditor = null;
@@ -12933,6 +12937,7 @@ function renderMusicTag(root) {
                 button.disabled = busy;
               });
               syncTextControls();
+              syncCandidateControls();
               if (activeEditor()) { draftEditorBusy = busy; syncSelectionControls(); }
               Object.keys(inputs).forEach(function (key) { inputs[key].disabled = busy; });
               lyrics.disabled = busy;
@@ -13472,8 +13477,96 @@ function renderMusicTag(root) {
               });
             });
 
+            function showCandidateText(available, host, originButton) {
+              function unavailable() { return !activeEditor() || editorUnavailable() || !host.isConnected; }
+              if (unavailable()) return;
+              invalidateCandidatePreview();
+              var checks = available.map(function (field) {
+                return { key: field.key, label: field.label, next: field.next,
+                  check: h('input', { type: 'checkbox', checked: field.next !== '' }) };
+              });
+              var scope = h('div', { class: 'toolbar' });
+              checks.forEach(function (entry) {
+                scope.appendChild(h('label', { class: 'check' }, entry.check, entry.label));
+              });
+              var preview = h('textarea', { class: 'textarea', rows: '6', readonly: true,
+                'aria-label': '候选标签预览', style: 'margin-top:8px' });
+              var status = h('div', { class: 'muted small', role: 'status', 'aria-live': 'polite' },
+                '空值默认不选；勾选空值将清空对应字段。载入后仍需手动写入标签。');
+              var previewBtn = h('button', { class: 'btn', type: 'button' }, '预览回填');
+              var loadBtn = h('button', { class: 'btn primary', type: 'button', disabled: true }, '载入表单');
+              var closeBtn = h('button', { class: 'btn', type: 'button' }, '关闭回填');
+              var snapshot = null;
+              var panel = h('div', { class: 'card', style: 'margin-top:8px;min-width:0' },
+                h('div', { class: 'row-title', style: 'margin-bottom:8px' }, '候选文字 · 当前文件'),
+                scope, preview, status,
+                h('div', { class: 'toolbar', style: 'margin-top:8px' }, closeBtn, previewBtn, loadBtn));
+              function signature() { return checks.map(function (entry) { return entry.check.checked; }).join(','); }
+              function invalidate() {
+                snapshot = null; loadBtn.disabled = true; preview.value = '';
+                status.textContent = '内容已变化，请重新预览回填。';
+              }
+              function excerpt(value) {
+                return value === '' ? '空值' : (value.length > 2000 ? value.slice(0, 2000) + '…（预览省略）' : value);
+              }
+              previewBtn.addEventListener('click', function () {
+                if (unavailable() || !panel.isConnected) return;
+                invalidate();
+                var chosen = checks.filter(function (entry) { return entry.check.checked; });
+                if (!chosen.length) { status.textContent = '请至少选择一个回填字段。'; return; }
+                var sourceSize = 0, outputSize = 0, changes = [];
+                chosen.forEach(function (entry) {
+                  var old = inputs[entry.key].value;
+                  sourceSize += old.length; outputSize += entry.next.length;
+                  if (old !== entry.next) changes.push({ key: entry.key, label: entry.label, old: old, next: entry.next });
+                });
+                if (sourceSize > 1000000 || outputSize > 1000000) {
+                  status.textContent = '所选字段的原文或候选文字合计超过 1,000,000 个字符，请缩小范围。'; return;
+                }
+                preview.value = changes.map(function (entry) {
+                  return entry.label + '\n原值：' + excerpt(entry.old) + '\n候选：'
+                    + (entry.next === '' ? '空值（将清空）' : excerpt(entry.next));
+                }).join('\n\n');
+                status.textContent = changes.length ? ('将回填 ' + changes.length
+                  + ' 个字段；仅修改当前表单，尚未写入文件。') : '没有需要回填的文字。';
+                snapshot = changes.length ? { signature: signature(), changes: changes, lyrics: lyrics.value,
+                  values: Object.keys(inputs).map(function (key) { return { key: key, value: inputs[key].value }; }) } : null;
+                loadBtn.disabled = !snapshot;
+              });
+              loadBtn.addEventListener('click', function () {
+                if (unavailable() || !panel.isConnected || !snapshot) return;
+                if (snapshot.signature !== signature() || snapshot.lyrics !== lyrics.value
+                    || snapshot.values.some(function (entry) { return inputs[entry.key].value !== entry.value; })) {
+                  invalidate(); return;
+                }
+                snapshot.changes.forEach(function (entry) { inputs[entry.key].value = entry.next; });
+                invalidateText();
+                status.textContent = '已载入当前表单，尚未写入文件；请检查后手动写入标签。';
+              });
+              closeBtn.addEventListener('click', function () {
+                if (unavailable() || !panel.isConnected) return;
+                invalidate(); host.replaceChildren();
+                invalidateCandidatePreview = syncCandidateControls = function () {};
+                if (originButton.isConnected) originButton.focus();
+              });
+              checks.forEach(function (entry) {
+                entry.check.addEventListener('change', invalidate);
+              });
+              invalidateCandidatePreview = invalidate;
+              syncCandidateControls = function () {
+                var blocked = unavailable();
+                [previewBtn, closeBtn].concat(checks.map(function (entry) { return entry.check; }))
+                  .forEach(function (control) { control.disabled = blocked; });
+                loadBtn.disabled = blocked || !snapshot;
+              };
+              host.replaceChildren(panel);
+              syncCandidateControls();
+              panel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }
+
             lyricBtn.addEventListener('click', function () {
               if (busy) return;
+              invalidateCandidatePreview();
               busy = true;
               updatePictureBusy();
               lyricBtn.disabled = true;
@@ -13485,12 +13578,27 @@ function renderMusicTag(root) {
                 watchJob(jobHost, result.job, function (job) {
                   var outcome = job.result || {};
                   var candidates = outcome.candidates || [];
+                  invalidateCandidatePreview();
+                  invalidateCandidatePreview = syncCandidateControls = function () {};
                   if (!candidates.length) {
                     lyricHost.replaceChildren(empty('没有找到歌词候选。'));
                     return;
                   }
                   var list = h('div');
+                  var candidateHost = h('div');
                   candidates.forEach(function (cand) {
+                    var textFields = fieldSchema.filter(function (field) {
+                      return field.type === 'str' && ['title', 'artist', 'album'].indexOf(field.name) >= 0
+                        && inputs[field.name] && Object.prototype.hasOwnProperty.call(cand, field.name)
+                        && typeof cand[field.name] === 'string';
+                    }).map(function (field) {
+                      return { key: field.name, label: field.label || field.name, next: cand[field.name] };
+                    });
+                    var textCandidateBtn = h('button', { class: 'btn mini', type: 'button' }, '预览标签');
+                    textCandidateBtn.addEventListener('click', function () {
+                      if (!activeEditor() || outcome.rel !== row.rel) return;
+                      showCandidateText(textFields, candidateHost, textCandidateBtn);
+                    });
                     var useBtn = h('button', { class: 'btn mini', type: 'button' },
                       '使用');
                     useBtn.addEventListener('click', function () {
@@ -13536,16 +13644,16 @@ function renderMusicTag(root) {
                         toast('写入失败：' + error.message, 'error');
                       });
                     });
-                    list.appendChild(h('div', { class: 'toolbar', style: 'margin-top:4px' },
+                    list.appendChild(h('div', { class: 'toolbar', style: 'margin-top:4px;min-width:0' },
                       h('span', { class: 'badge' }, cand.source),
-                      h('span', { class: 'ellipsis', style: 'flex:1' },
+                      h('span', { class: 'ellipsis', style: 'flex:1;min-width:0;overflow-wrap:anywhere' },
                         cand.title + ' · ' + (cand.artist || '-')
                         + (cand.album ? ' · ' + cand.album : '')),
-                      useBtn));
+                      activeEditor() && outcome.rel === row.rel && textFields.length ? textCandidateBtn : null, useBtn));
                   });
                   lyricHost.replaceChildren(
                     h('div', { class: 'muted small', style: 'margin-top:8px' },
-                      '歌词候选 · ' + candidates.length + ' 个'), list);
+                      '歌词候选 · ' + candidates.length + ' 个'), list, candidateHost);
                 }, {
                   onSettled: function (job) {
                     busy = false;
