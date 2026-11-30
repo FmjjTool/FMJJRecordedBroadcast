@@ -2,6 +2,8 @@
 import os
 import re
 import subprocess
+from .media_process import run_media
+from .subprocess_guard import ProcessError
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -67,7 +69,7 @@ def extract_audio_tracks(src: Path, all_tracks: bool = False) -> List[Path]:
             "-i", str(src), "-map", f"0:{stream.get('index')}",
             "-c", "copy", str(dst),
         ]
-        proc = subprocess.run(cmd, capture_output=True, timeout=1800,
+        proc = run_media(cmd, capture_output=True, timeout=1800,
                               creationflags=_no_window())
         if proc.returncode != 0 or not dst.exists() or dst.stat().st_size == 0:
             err = (proc.stderr or b"").decode("utf-8", errors="ignore")[-200:]
@@ -102,17 +104,15 @@ def extract_audio_one(src: Path, dst: Path) -> Tuple[bool, str]:
         "-c", "copy", str(out),
     ]
     try:
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             creationflags=_no_window())
-        _stdout, stderr = p.communicate(timeout=300)
+        p = run_media(cmd, capture_output=True, timeout=300,
+                      creationflags=_no_window())
+        stderr = p.stderr
         if p.returncode == 0 and out.exists() and out.stat().st_size > 0:
             return True, ""
         stderr_str = stderr.decode("utf-8", errors="ignore")
         return False, stderr_str[-300:] if len(stderr_str) > 300 else stderr_str
-    except subprocess.TimeoutExpired:
-        p.kill()
-        p.communicate()
-        return False, "提取超时"
+    except ProcessError as exc:
+        return False, "提取超时" if exc.reason == "timeout" else str(exc)
     except FileNotFoundError:
         return False, "ffmpeg 未找到"
     except Exception as e:

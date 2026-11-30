@@ -12,6 +12,8 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+from .media_process import run_media
+from .subprocess_guard import ProcessError
 import tempfile
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
@@ -98,7 +100,7 @@ def extract_track(src: Path, stream: dict, out_dir: Path = None) -> Path:
         cmd += ["-c", "copy"]
     cmd += [str(out)]
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=3600,
+        proc = run_media(cmd, capture_output=True, timeout=3600,
                               creationflags=_no_window())
     except FileNotFoundError as exc:
         raise EditError("ffmpeg 未找到，请先在全局设置指定 FFmpeg 位置") from exc
@@ -301,7 +303,7 @@ def snapshot(src: Path, time_ms: int, out_dir: Path = None,
            "-frames:v", "1"]
     cmd += ["-q:v", "2"] if ext == ".jpg" else []
     cmd += [str(out)]
-    proc = subprocess.run(cmd, capture_output=True, timeout=120,
+    proc = run_media(cmd, capture_output=True, timeout=120,
                           creationflags=_no_window())
     if proc.returncode != 0 or not out.exists() or out.stat().st_size == 0:
         detail = (proc.stderr or b"").decode("utf-8", errors="ignore")[-200:]
@@ -322,7 +324,7 @@ def frame_bytes(src: Path, time_ms: int, image_format: str = "png") -> bytes:
     cmd = [find_ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
            "-ss", f"{max(0, int(time_ms)) / 1000:.3f}", "-i", str(src),
            "-frames:v", "1", "-f", "image2pipe", "-vcodec", codec, "pipe:1"]
-    proc = subprocess.run(cmd, capture_output=True, timeout=120,
+    proc = run_media(cmd, capture_output=True, timeout=120,
                           creationflags=_no_window())
     data = proc.stdout or b""
     if proc.returncode != 0 or not data:
@@ -363,23 +365,15 @@ def media_info(path: Path):
 # ==================== 检测：静音 / 黑帧 / 场景 ====================
 
 def _run_detect(cmd: List[str], handler, cancel: CancelCb) -> None:
-    """执行检测类 ffmpeg 命令，逐行回调 stderr（可取消）。"""
-    proc = subprocess.Popen(
-        cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", errors="ignore",
-        creationflags=_no_window())
-    assert proc.stderr is not None
+    """Bounded detection; nonzero exits and quiet cancellation are failures."""
     try:
-        for line in proc.stderr:
-            if cancel and cancel():
-                proc.kill()
-                proc.wait()
-                raise EditCancelled("已停止检测")
-            handler(line)
-        proc.wait()
-    finally:
-        if proc.poll() is None:
-            proc.kill()
+        run_media(cmd, stdout=subprocess.DEVNULL, text=True, timeout=86400,
+                  on_stderr=handler, cancel=cancel, check=True,
+                  max_output_bytes=32 * 1024 * 1024)
+    except ProcessError as exc:
+        if exc.reason == "cancelled":
+            raise EditCancelled("已停止检测") from None
+        raise EditError(str(exc)) from None
 
 
 def _base_detect_cmd(src: Path, filter_args: List[str]) -> List[str]:
@@ -589,7 +583,7 @@ def write_chapters(src: Path, segments: List[Tuple[int, int]], out_path: Path) -
                "-i", str(src), "-i", str(meta),
                "-map", "0", "-map_metadata", "1", "-map_chapters", "1",
                "-c", "copy", str(out_path)]
-        proc = subprocess.run(cmd, capture_output=True, timeout=3600,
+        proc = run_media(cmd, capture_output=True, timeout=3600,
                               creationflags=_no_window())
         if proc.returncode != 0 or not out_path.exists():
             detail = (proc.stderr or b"").decode("utf-8", errors="ignore")[-300:]
@@ -642,7 +636,7 @@ def write_metadata(src: Path, out_path: Path, tags: dict,
         if value is not None:
             cmd += ["-metadata", f"{key}={value}"]
     cmd += [str(out_path)]
-    proc = subprocess.run(cmd, capture_output=True, timeout=1800,
+    proc = run_media(cmd, capture_output=True, timeout=1800,
                           creationflags=_no_window())
     if proc.returncode != 0 or not out_path.exists():
         detail = (proc.stderr or b"").decode("utf-8", errors="ignore")[-300:]
@@ -678,7 +672,7 @@ def add_external_audio(src: Path, audio_file: Path, out_path: Path,
     cmd = [find_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y",
            "-i", str(src), "-i", str(audio_file), *maps, "-c", "copy",
            str(out_path)]
-    proc = subprocess.run(cmd, capture_output=True, timeout=3600,
+    proc = run_media(cmd, capture_output=True, timeout=3600,
                           creationflags=_no_window())
     if proc.returncode != 0 or not out_path.exists():
         detail = (proc.stderr or b"").decode("utf-8", errors="ignore")[-300:]
@@ -697,7 +691,7 @@ def add_external_subtitle(src: Path, sub_file: Path, out_path: Path) -> Path:
     if mp4_out:
         cmd += ["-c:s", "mov_text"]
     cmd += [str(out_path)]
-    proc = subprocess.run(cmd, capture_output=True, timeout=3600,
+    proc = run_media(cmd, capture_output=True, timeout=3600,
                           creationflags=_no_window())
     if proc.returncode != 0 or not out_path.exists():
         detail = (proc.stderr or b"").decode("utf-8", errors="ignore")[-300:]
@@ -715,7 +709,7 @@ def remove_tracks(src: Path, stream_indices: List[int], out_path: Path) -> Path:
     for index in stream_indices:
         cmd += ["-map", f"-0:{int(index)}"]
     cmd += ["-c", "copy", str(out_path)]
-    proc = subprocess.run(cmd, capture_output=True, timeout=3600,
+    proc = run_media(cmd, capture_output=True, timeout=3600,
                           creationflags=_no_window())
     if proc.returncode != 0 or not out_path.exists():
         detail = (proc.stderr or b"").decode("utf-8", errors="ignore")[-300:]

@@ -17,6 +17,8 @@ import os
 import re
 import shutil
 import subprocess
+from .media_process import run_media
+from .subprocess_guard import ProcessError
 import tempfile
 import threading
 from collections import deque
@@ -76,7 +78,7 @@ def _run_probe(path: Path) -> dict:
         "-print_format", "json", "-show_format", "-show_streams", str(path),
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=120,
+        proc = run_media(cmd, probe=True, capture_output=True, timeout=120,
                               creationflags=_no_window())
     except FileNotFoundError as exc:
         raise ConcatError("ffprobe 未找到，请先在全局设置指定 FFmpeg 位置") from exc
@@ -137,6 +139,8 @@ def check_compatibility(infos: List[MediaInfo]) -> List[str]:
 def _escape_concat_path(path: Path) -> str:
     """concat 列表转义：单引号写成 '\\''，并加 file: 前缀避免协议解析问题。"""
     resolved = str(Path(path).resolve())
+    if any(ord(char) < 32 for char in resolved):
+        raise ConcatError("媒体路径含有不支持的控制字符")
     escaped = resolved.replace("'", "'\\''")
     return f"file 'file:{escaped}'"
 
@@ -158,63 +162,32 @@ def _ffmpeg_progress_stream(cmd: List[str], total_sec: float,
                             progress: ProgressCb, cancel: CancelCb,
                             label: str = "", base: int = 0, span: int = 100,
                             stdin_text: Optional[str] = None) -> None:
-    """执行 ffmpeg 并用 -progress 输出计算百分比；取消时杀进程。"""
+    """Bounded progress parsing; cancellation also works without child output."""
     progress = progress or (lambda _p, _m: None)
-    proc = subprocess.Popen(
-        cmd, stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", errors="ignore",
-        creationflags=_no_window(),
-    )
-    if stdin_text is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(stdin_text)
-            proc.stdin.close()
-        except Exception:
-            pass
-
-    stderr_tail: deque = deque(maxlen=60)
-
-    def _read_stderr():
-        assert proc.stderr is not None
-        for line in proc.stderr:
-            line = line.strip()
-            if line:
-                stderr_tail.append(line)
-
-    threading.Thread(target=_read_stderr, daemon=True).start()
-
     total_us = max(1.0, total_sec * 1_000_000)
     last_percent = base
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        if cancel and cancel():
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            proc.wait()
-            raise ConcatCancelled("已停止合并")
-        line = line.strip()
-        if not line.startswith("out_time"):
-            continue
-        key, _, value = line.partition("=")
-        if key == "out_time_us" and value.isdigit():
-            ratio = min(1.0, int(value) / total_us)
-        elif key == "out_time_ms" and value.isdigit():
-            # 旧版 ffmpeg 的 out_time_ms 实际是微秒
-            ratio = min(1.0, int(value) / total_us)
-        else:
-            continue
+
+    def on_line(line):
+        nonlocal last_percent
+        key, _, value = line.strip().partition("=")
+        if key not in ("out_time_us", "out_time_ms") or not value.isdigit():
+            return
+        ratio = min(1.0, int(value) / total_us)
         percent = base + int(span * ratio)
         if percent > last_percent:
             last_percent = percent
             progress(min(99, percent), f"{label} {percent}%" if label else f"{percent}%")
-
-    returncode = proc.wait()
-    if returncode != 0:
-        detail = "\n".join(stderr_tail)[-600:] or f"ffmpeg 返回码 {returncode}"
-        raise ConcatError(detail)
+    try:
+        result = run_media(cmd, input=stdin_text, text=True,
+                           timeout=min(86400, max(3600, total_sec * 4 + 300)),
+                           cancel=cancel, on_stdout=on_line,
+                           max_output_bytes=32 * 1024 * 1024)
+    except ProcessError as exc:
+        if exc.reason == "cancelled":
+            raise ConcatCancelled("已停止合并") from None
+        raise ConcatError(str(exc)) from None
+    if result.returncode:
+        raise ConcatError(f"媒体程序执行失败（退出码 {result.returncode}）")
 
 
 def _concat_copy(paths: List[Path], out_path: Path, total_sec: float,

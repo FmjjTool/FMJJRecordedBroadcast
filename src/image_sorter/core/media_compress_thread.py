@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+from toolbox.media_process import run_media
 import threading
 from pathlib import Path
 from typing import Dict, Optional, Tuple
@@ -95,7 +96,7 @@ class MediaCompressThread(QThread):
         逐块发射 progress_detail(percent, speed)；图片转码瞬间完成，直接阻塞执行。
         """
         if not is_video:
-            return self._run_plain(cmd)
+            return self._run_plain(cmd, self.isInterruptionRequested)
 
         total_seconds = self._duration_of(before_info)
         progress_cmd = [cmd[0], "-y", "-progress", "pipe:1", "-nostats"] + cmd[2:]
@@ -103,75 +104,50 @@ class MediaCompressThread(QThread):
         if returncode != 0 and "failed to open progress url" in (stderr_text or "").lower():
             # 精简构建 ffmpeg 不含 pipe 协议：去掉进度流重跑（压缩本身不受影响）
             self.progress.emit("当前 ffmpeg 不支持进度输出，已切换普通模式...")
-            return self._run_plain(cmd)
+            return self._run_plain(cmd, self.isInterruptionRequested)
         return returncode, stderr_text
 
     @staticmethod
-    def _run_plain(cmd) -> Tuple[int, str]:
-        completed = subprocess.run(
+    def _run_plain(cmd, cancel=None) -> Tuple[int, str]:
+        completed = run_media(
             cmd,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="ignore",
-            check=False,
+            check=False, timeout=3600, cancel=cancel,
         )
         return completed.returncode, (completed.stderr or "") + (completed.stdout or "")
 
     def _run_with_progress(self, cmd, total_seconds: float) -> Tuple[int, str]:
-        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="ignore",
-            creationflags=creationflags,
-        )
-
-        # stderr 由独立线程持续排空，防止管道写满导致 ffmpeg 卡死
-        stderr_lines: list = []
-
-        def _drain_stderr():
-            try:
-                for line in proc.stderr:
-                    stderr_lines.append(line)
-            except Exception:
-                pass
-
-        drain = threading.Thread(target=_drain_stderr, daemon=True)
-        drain.start()
-
-        try:
-            out_time_us = 0
-            speed_text = ""
-            for raw_line in proc.stdout:
-                line = raw_line.strip()
-                if line.startswith("out_time_us="):
-                    value = self._to_int(line.split("=", 1)[1])
-                    if value is not None:
-                        out_time_us = value
-                elif line.startswith("out_time="):
-                    # 兜底：旧版 ffmpeg 无 out_time_us，解析 HH:MM:SS.micro 文本
-                    seconds = self._parse_hms(line.split("=", 1)[1])
-                    if seconds >= 0:
-                        out_time_us = int(seconds * 1_000_000)
-                elif line.startswith("speed="):
-                    candidate = line.split("=", 1)[1].strip()
-                    if candidate and candidate != "N/A":
-                        speed_text = candidate
-                elif line.startswith("progress="):
-                    percent = -1.0
-                    if total_seconds > 0 and out_time_us > 0:
-                        is_end = line.split("=", 1)[1].strip() == "end"
-                        ratio = (out_time_us / 1_000_000.0) / total_seconds
-                        percent = min(ratio * 100.0, 100.0 if is_end else 99.9)
-                    self.progress_detail.emit(percent, speed_text)
-            returncode = proc.wait()
-        finally:
-            drain.join(timeout=2)
-        return returncode, "".join(stderr_lines)
+        out_time_us = 0
+        speed_text = ""
+        def on_line(raw_line):
+            nonlocal out_time_us, speed_text
+            line = raw_line.strip()
+            if line.startswith("out_time_us="):
+                value = self._to_int(line.split("=", 1)[1])
+                if value is not None:
+                    out_time_us = value
+            elif line.startswith("out_time="):
+                seconds = self._parse_hms(line.split("=", 1)[1])
+                if seconds >= 0:
+                    out_time_us = int(seconds * 1_000_000)
+            elif line.startswith("speed="):
+                candidate = line.split("=", 1)[1].strip()
+                if candidate and candidate != "N/A":
+                    speed_text = candidate
+            elif line.startswith("progress="):
+                percent = -1.0
+                if total_seconds > 0 and out_time_us > 0:
+                    is_end = line.split("=", 1)[1].strip() == "end"
+                    ratio = (out_time_us / 1_000_000.0) / total_seconds
+                    percent = min(ratio * 100.0, 100.0 if is_end else 99.9)
+                self.progress_detail.emit(percent, speed_text)
+        completed = run_media(cmd, text=True, timeout=86400,
+                              cancel=self.isInterruptionRequested,
+                              on_stdout=on_line, max_output_bytes=32 * 1024 * 1024)
+        return completed.returncode, completed.stderr
 
     @staticmethod
     def _duration_of(before_info: Optional[Dict]) -> float:

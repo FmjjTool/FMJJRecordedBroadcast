@@ -1,5 +1,7 @@
 """视频转换引擎 - 基于 ffmpeg 的视频批量转换"""
 import subprocess
+from .media_process import run_media
+from .subprocess_guard import ProcessError
 import os
 import tempfile
 import time
@@ -57,7 +59,7 @@ def update_convert_cache(cache: Dict, src: Path, success: bool, output: Path = N
 
 # ==================== ffmpeg 操作 ====================
 
-def lossless_mux(src: Path, dst: Path, config: Dict) -> Tuple[bool, str, str]:
+def lossless_mux(src: Path, dst: Path, config: Dict, cancel=None) -> Tuple[bool, str, str]:
     """无损封装，默认 MP4，也支持 MKV 与 MOV。"""
     cmd = [find_ffmpeg_exe(), "-i", str(src)]
     cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
@@ -75,13 +77,11 @@ def lossless_mux(src: Path, dst: Path, config: Dict) -> Tuple[bool, str, str]:
         str(dst),
     ]
     try:
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            stdout, stderr = p.communicate(timeout=600)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.communicate()
-            return False, "超时", "转换超时（超过 10 分钟）"
+            p = run_media(cmd, timeout=600, cancel=cancel)
+            stderr = p.stderr
+        except ProcessError as exc:
+            return False, "超时" if exc.reason == "timeout" else "执行失败", str(exc)
         
         stderr_str = stderr.decode("utf-8", errors="ignore")
         if p.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
@@ -94,7 +94,7 @@ def lossless_mux(src: Path, dst: Path, config: Dict) -> Tuple[bool, str, str]:
         return False, "未知异常", type(e).__name__ + ": " + str(e)
 
 
-def encode_video(src: Path, dst: Path, config: Dict) -> Tuple[bool, str, str]:
+def encode_video(src: Path, dst: Path, config: Dict, cancel=None) -> Tuple[bool, str, str]:
     """转码视频"""
     cmd = [find_ffmpeg_exe(), "-i", str(src)]
     cmd += ["-map", "0:v:0", "-map", "0:a:0?"]
@@ -114,13 +114,11 @@ def encode_video(src: Path, dst: Path, config: Dict) -> Tuple[bool, str, str]:
     cmd += ["-y", "-hide_banner", str(dst)]
     
     try:
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
-            stdout, stderr = p.communicate(timeout=3600)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.communicate()
-            return False, "超时", "转码超时（超过 1 小时）"
+            p = run_media(cmd, timeout=3600, cancel=cancel)
+            stderr = p.stderr
+        except ProcessError as exc:
+            return False, "超时" if exc.reason == "timeout" else "执行失败", str(exc)
         
         stderr_str = stderr.decode("utf-8", errors="ignore")
         if p.returncode == 0 and dst.exists() and dst.stat().st_size > 0:
@@ -197,7 +195,7 @@ def convert_one_file(
             except Exception:
                 pass
         
-        ok, err_type, err_detail = lossless_mux(src, tmp, config)
+        ok, err_type, err_detail = lossless_mux(src, tmp, config, should_stop)
         
         if should_stop and should_stop():
             result.interrupted = True
@@ -236,7 +234,7 @@ def convert_one_file(
                 except Exception:
                     pass
             
-            ok_enc, err_type_enc, err_detail_enc = encode_video(src, tmp, config)
+            ok_enc, err_type_enc, err_detail_enc = encode_video(src, tmp, config, should_stop)
             
             if should_stop and should_stop():
                 result.interrupted = True

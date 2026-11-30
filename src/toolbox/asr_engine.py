@@ -17,6 +17,8 @@ import queue
 import re
 import shutil
 import subprocess
+from .media_process import run_media
+from .subprocess_guard import ProcessError, run as run_guarded
 import tempfile
 import threading
 import time
@@ -198,7 +200,7 @@ def media_duration(path: Path) -> float:
         str(path),
     ]
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+        out = run_media(cmd, probe=True, capture_output=True, text=True, timeout=60,
                              creationflags=_no_window())
         value = (out.stdout or "").strip().splitlines()
         if out.returncode == 0 and value:
@@ -218,7 +220,7 @@ def extract_mp3_chunk(src: Path, start_sec: float, duration_sec: float, dst: Pat
         "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k",
         "-f", "mp3", str(dst),
     ]
-    proc = subprocess.run(cmd, capture_output=True, timeout=1800,
+    proc = run_media(cmd, capture_output=True, timeout=1800,
                           creationflags=_no_window())
     if proc.returncode != 0 or not dst.exists() or dst.stat().st_size == 0:
         err = (proc.stderr or b"").decode("utf-8", errors="ignore")[-300:]
@@ -672,25 +674,22 @@ class LocalWhisperClient:
     def __init__(self, model_key: str, language: str = "zh"):
         self.model_key = model_key
         self.language = language
-        self._proc: Optional[subprocess.Popen] = None
+        self._cancel_event = threading.Event()
 
     def kill(self) -> None:
-        proc = self._proc
-        if proc and proc.poll() is None:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+        self._cancel_event.set()
 
     def transcribe(self, audio_path: Path, progress: ProgressCb = None,
                    cancel: CancelCb = None) -> List[AsrSegment]:
         progress = progress or _noop_progress
+        self._cancel_event.clear()
+        stopped = lambda: self._cancel_event.is_set() or bool(cancel and cancel())
         exe = local_program_path()
         try:
             progress(1, "校验本地程序与模型完整性")
-            verify_asset(exe, ASR_PROGRAM, cancel=cancel)
+            verify_asset(exe, ASR_PROGRAM, cancel=stopped)
             verify_files(local_model_dir(self.model_key), model_specs(self.model_key),
-                         cancel=cancel, allow_legacy_marker=True)
+                         cancel=stopped, allow_legacy_marker=True)
         except ComponentCancelled:
             raise AsrCancelled("已停止") from None
         except ComponentTrustError as exc:
@@ -711,44 +710,24 @@ class LocalWhisperClient:
             ]
             if self.language:
                 cmd.extend(["-l", self.language])
-            self._proc = subprocess.Popen(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="ignore",
-                creationflags=_no_window(),
-            )
-            output: queue.Queue = queue.Queue()
-
-            def _reader():
-                assert self._proc and self._proc.stdout
-                for line in self._proc.stdout:
-                    output.put(line)
-                output.put(None)
-
-            threading.Thread(target=_reader, daemon=True).start()
-
-            lines: List[str] = []
-            while True:
-                if cancel and cancel():
-                    self.kill()
-                    raise AsrCancelled("已停止")
-                try:
-                    line = output.get(timeout=0.3)
-                except queue.Empty:
-                    continue
-                if line is None:
-                    break
-                lines.append(line)
+            def on_line(line):
                 match = re.search(r"(\d+(?:\.\d+)?)%", line)
                 if match:
                     percent = min(95, int(5 + float(match.group(1)) * 0.85))
                     progress(percent, "本地识别中")
-
-            rc = self._proc.wait() if self._proc else -1
-            self._proc = None
+            try:
+                result = run_guarded(cmd, timeout=86400, text=True,
+                                     stderr=subprocess.STDOUT, on_stdout=on_line,
+                                     cancel=stopped, max_output_bytes=8 * 1024 * 1024)
+            except ProcessError as exc:
+                if exc.reason == "cancelled":
+                    raise AsrCancelled("已停止") from None
+                raise AsrError(str(exc)) from None
             srt_path = Path(tmp) / f"{Path(audio_path).stem}.srt"
-            if not srt_path.exists():
-                tail = "".join(lines)[-400:]
-                raise AsrError(f"本地识别失败（返回码 {rc}）: {tail}")
+            if result.returncode or not srt_path.is_file():
+                raise AsrError(f"本地识别失败（返回码 {result.returncode}）")
+            if srt_path.stat().st_size > 16 * 1024 * 1024:
+                raise AsrError("本地识别字幕超过安全上限")
             progress(98, "解析结果")
             return parse_srt(srt_path.read_text(encoding="utf-8", errors="ignore"))
 

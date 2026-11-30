@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import subprocess
+from .media_process import run_media
 import tempfile
 import threading
 import time
@@ -723,9 +724,9 @@ class BiliUploader:
                 if not exe:
                     raise UploadError("自动封面需要 FFmpeg，也可自行选择封面图片")
                 path = Path(folder) / "cover.jpg"
-                result = subprocess.run([exe, "-v", "error", "-ss", "0", "-i", str(video),
+                result = run_media([exe, "-v", "error", "-ss", "0", "-i", str(video),
                     "-frames:v", "1", "-vf", "scale=1280:-2", "-y", str(path)],
-                    capture_output=True, timeout=60)
+                    capture_output=True, timeout=60, cancel=self.cancel.is_set)
                 if result.returncode or not path.exists():
                     raise UploadError("无法提取视频封面，请选择封面图片")
             data_uri = "data:image/jpeg;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
