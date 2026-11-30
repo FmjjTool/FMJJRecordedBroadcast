@@ -284,15 +284,33 @@ def _read_exe(archive, member, *, outgoing=None, cancel=None):
     return AssetSpec("mihomo-executable", CORE_VERSION, CORE_URL, done, digest.hexdigest())
 
 
-def installed() -> Path | None:
-    """缺少可信 ZIP、exe 被改动、链接或校验失败均不能判定已安装。"""
+def require_verified_core(path: Path | None = None) -> Path:
+    """执行边界：只接受受控位置，逐次从固定可信 ZIP 派生并复验 exe。"""
     try:
         target = _safe_path(_bin_dir() / "mihomo.exe")
+        if path is not None and _safe_path(path) != target:
+            raise InstallError("内核执行目标不在受控目录，已停止操作")
         with zipfile.ZipFile(io.BytesIO(_snapshot(part_path()))) as archive:
             spec = _read_exe(archive, _pick_member(archive))
         return verify_asset(target, spec)
     except Exception:
+        raise InstallError("代理内核未通过完整性校验，请在全局设置重新安装固定版本") from None
+
+
+def installed() -> Path | None:
+    """缺少可信 ZIP、exe 被改动、链接或校验失败均不能判定已安装。"""
+    try:
+        return require_verified_core()
+    except Exception:
         return None
+
+
+def cache_ready() -> bool:
+    """仅完整可信包可复用；非空的部分下载不能显示为可续传。"""
+    try:
+        return _zip_ready(part_path())
+    except Exception:
+        return False
 
 
 def _extract(zip_path: Path, target: Path, *, cancel=None) -> None:

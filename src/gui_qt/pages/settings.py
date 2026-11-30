@@ -1546,7 +1546,7 @@ class GlobalSettingsPage(BasePage):
          "可选：本地资料站前端构建（需 node + npm 同时在 PATH，内置 node 无 npm）",
          "https://nodejs.org/zh-cn", True, "external"),
         ("proxy_core", "代理内核", "_check_proxy_core_detail",
-         "可选：网络代理页启动内置代理时使用（mihomo 单文件，约 21MB，自动选最快加速源，支持断点续传与本地导入）",
+         "可选：网络代理页使用固定可信版本；仅接受官方固定包下载或同包本地导入，启动前复验",
          "https://github.com/MetaCubeX/mihomo/releases", True, "proxy_core"),
         ("cloudflared", "cloudflared（Cloudflare 隧道）", "_check_cloudflared_detail",
          "可选：WebUI 公网快速隧道（临时 HTTPS 地址，无需账号）",
@@ -1797,10 +1797,10 @@ class GlobalSettingsPage(BasePage):
                     row_layout.addLayout(shortcut_layout)
             elif action == "proxy_core" and not ok:
                 dl_btn = self._dep_btn("下载", self._download_proxy_core)
-                dl_btn.setToolTip("自动测速选最快的加速源，支持断点续传")
+                dl_btn.setToolTip("下载固定官方版本并校验；仅复用完整可信包，不支持部分续传")
                 h.addWidget(dl_btn)
                 local_btn = self._dep_btn("本地导入", self._import_proxy_core)
-                local_btn.setToolTip("选择自己下载好的 mihomo-windows-amd64-*.zip")
+                local_btn.setToolTip("仅接受与固定官方版本长度及 SHA-256 一致的 ZIP 包")
                 h.addWidget(local_btn)
             # 应用自行下载的本地组件：仅受控目录确实存在文件时提供卸载
             if ok and not bundled:
@@ -2096,35 +2096,16 @@ class GlobalSettingsPage(BasePage):
         return bool(path), path
 
     def _check_proxy_core_detail(self):
-        """可选依赖：网络代理页的内置 mihomo 内核。
-
-        外部客户端已装（Clash Verge 等）或用户手动指定过内核时也算就绪，
-        不再重复下载；只有确实找不到才提示安装。
-        """
-        from toolbox.proxy import core as proxy_core
+        """只把通过固定包与 exe 复验的受控内核判为就绪。"""
         from toolbox.proxy import install as proxy_install
-        path = proxy_install.installed()
-        if path is not None:
-            try:
-                return True, f"已下载 {path.stat().st_size / 1024 ** 2:.0f}MB"
-            except OSError:
-                return True, "已下载"
         try:
-            found = proxy_core.resolve_core()
+            if proxy_install.installed() is not None:
+                return True, "已校验固定版本"
+            if proxy_install.cache_ready():
+                return False, "安装包已校验，待安装"
         except Exception:
-            found = None
-        if found is not None:
-            try:
-                return True, f"已找到 {found.name}"
-            except OSError:
-                return True, "已找到"
-        try:
-            part = proxy_install.part_path()
-            if part.is_file() and part.stat().st_size:
-                return False, f"可续传 {part.stat().st_size / 1024 ** 2:.0f}MB"
-        except OSError:
-            pass
-        return False, ""
+            return False, "校验不可用，请重新检测"
+        return False, "未校验，请安装固定版本"
 
     def _check_node_detail(self):
         """可选依赖：本地资料站前端构建需要 node + npm 同时在 PATH。
@@ -2332,7 +2313,7 @@ class GlobalSettingsPage(BasePage):
         self._start_dep_download("图识别模型", work)
 
     def _download_proxy_core(self):
-        """代理内核（mihomo 单文件，约 21MB）：自动挑最快加速源，断点续传。"""
+        """下载固定可信代理内核，仅复用通过整包校验的缓存。"""
         from toolbox.proxy import install as proxy_install
 
         def work(report):

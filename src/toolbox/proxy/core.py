@@ -24,7 +24,7 @@ from pathlib import Path
 
 from toolbox import process_tree
 
-from . import environ, provider, settings
+from . import environ, install, provider, settings
 
 
 class ProxyError(RuntimeError):
@@ -89,13 +89,16 @@ class MihomoCore:
         return items
 
     def resolve_core(self) -> Path | None:
-        for item in self.candidates():
-            try:
-                if item.is_file():
-                    return item
-            except OSError:
-                continue
-        return None
+        # File existence, PATH, bundled and custom candidates are not trust.
+        # Detection is read-only and shares the execution boundary's verifier.
+        return install.installed()
+
+    def _require_core(self, path: Path | None = None) -> Path:
+        try:
+            return install.require_verified_core(path)
+        except Exception:
+            raise ProxyError("代理内核未通过完整性校验，请到「全局设置 → 运行环境与组件」"
+                             "重新安装固定版本") from None
 
     # ---------- 进程状态 ----------
 
@@ -242,15 +245,14 @@ class MihomoCore:
                 except ProxyError:
                     pass
                 return self.status()
+            # Enforce independently of resolve_core/status or the calling UI,
+            # before settings/runtime/log creation. Never stop an existing core.
+            core = self._require_core()
             cfg = settings.load()
             if not port_free(cfg["mixed_port"]) or not port_free(cfg["api_port"]):
                 raise ProxyError(
                     f"端口被占用：混合端口 {cfg['mixed_port']}、控制端口 {cfg['api_port']}，"
                     "请在页面里换一组端口后重试")
-            core = self.resolve_core()
-            if core is None:
-                raise ProxyError("未找到代理内核：请到「全局设置 → 检测依赖」下载，"
-                                 "或在页面里选择已有的内核文件")
             runtime, group = provider.build_runtime(cfg)
             log_path = settings.log_path()
             try:
@@ -263,12 +265,17 @@ class MihomoCore:
                 child_env.pop(key, None)
             flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
             try:
+                # Preparation can take time; rehash immediately before launch.
+                core = self._require_core(core)
                 proc = subprocess.Popen(
                     [str(core), "-d", str(settings.proxy_dir()), "-f", str(runtime)],
                     stdout=self._log, stderr=self._log, stdin=subprocess.DEVNULL,
                     creationflags=flags, env=child_env,
                     cwd=str(settings.proxy_dir()),
                 )
+            except ProxyError:
+                self._close_log()
+                raise
             except OSError as exc:
                 self._close_log()
                 raise ProxyError(f"启动内核失败：{exc}") from exc
