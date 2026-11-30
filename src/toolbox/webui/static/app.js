@@ -13722,29 +13722,103 @@ function renderMusicTag(root) {
       root.appendChild(editorHost);
       root.appendChild(jobHost);
 
-      var history = data.history || [];
-      var historyCard = h('div', { class: 'card' },
+      var history = (data.history || []).slice();
+      var historyCard = h('div', { class: 'card', style: 'min-width:0' },
         h('div', { class: 'row-title', style: 'margin-bottom:8px' },
           '标签历史 · ' + fmtNumber(history.length) + ' 条'));
+      root.appendChild(historyCard);
       if (!history.length) {
         historyCard.appendChild(empty('暂无标签历史。写入标签后会自动记录快照。'));
       } else {
-        var hbody = h('tbody');
-        history.forEach(function (row) {
-          hbody.appendChild(h('tr', null,
-            h('td', null, row.time),
-            h('td', { class: 'ellipsis' }, row.file),
-            h('td', { class: 'ellipsis' }, row.title || '-'),
-            h('td', null, row.artist || '-'),
-            h('td', null, row.album || '-')));
-        });
-        historyCard.appendChild(h('div', { class: 'table-wrap' },
-          h('table', { class: 'db-table' }, h('thead', null, h('tr', null,
-            h('th', null, '时间'), h('th', null, '文件'),
-            h('th', null, '标题'), h('th', null, '艺术家'),
-            h('th', null, '专辑'))), hbody)));
+        var historyHost = h('div');
+        historyCard.appendChild(historyHost);
+        var historyColumns = [{ key: 'time', label: '时间' }, { key: 'file', label: '文件' },
+          { key: 'title', label: '标题' }, { key: 'artist', label: '艺术家' }, { key: 'album', label: '专辑' }];
+        var historySort = { order: '', asc: true };
+        var historyWidths = [];
+        var compactHistory = historyHost.clientWidth < 680;
+        var historyViewKey = compactHistory ? 'compact' : '';
+        var automaticHistoryView = true;
+        var historyVersion = 0;
+        function currentHistory(version) {
+          return root.isConnected && historyHost.isConnected && state.route === 'music_tag'
+            && generation === musicTagRenderGeneration && (version == null || version === historyVersion);
+        }
+        function drawTagHistory(focusKey, focusSelect) {
+          if (!currentHistory()) return;
+          var version = ++historyVersion;
+          var columns = historyColumns.filter(function (column) {
+            return !historyViewKey || column.key === 'time' || column.key === 'file' || column.key === historyViewKey;
+          });
+          var fieldSelect = h('select', { class: 'select', 'aria-label': '历史显示字段' });
+          [{ key: 'compact', label: '紧凑显示' }, { key: 'title', label: '标题' },
+            { key: 'artist', label: '艺术家' }, { key: 'album', label: '专辑' },
+            { key: '', label: '全部字段' }].forEach(function (view) {
+              fieldSelect.appendChild(h('option', { value: view.key, selected: historyViewKey === view.key }, view.label));
+            });
+          fieldSelect.addEventListener('change', function () {
+            if (!currentHistory(version)) return;
+            historyViewKey = fieldSelect.value; automaticHistoryView = false;
+            historySort = { order: '', asc: true }; historyWidths = [];
+            drawTagHistory(null, true);
+          });
+          var head = h('tr');
+          var focusButton = null;
+          columns.forEach(function (column) {
+            var active = historySort.order === column.key;
+            var button = h('button', { class: 'btn ghost mini', type: 'button', title: column.label,
+              style: 'max-width:100%;padding:3px 0;overflow:hidden;text-overflow:ellipsis;vertical-align:top',
+              onclick: function () {
+                if (!currentHistory(version)) return;
+                cycleSort(historySort, column.key); drawTagHistory(column.key);
+              }
+            }, column.label + (active ? (historySort.asc ? ' ↑' : ' ↓') : ''));
+            if (focusKey === column.key) focusButton = button;
+            head.appendChild(h('th', { 'aria-sort': active
+              ? (historySort.asc ? 'ascending' : 'descending') : 'none' }, button));
+          });
+          var body = h('tbody');
+          sortRows(history, historyColumns, historySort).forEach(function (row) {
+            var tr = h('tr');
+            columns.forEach(function (column) {
+              var value = row[column.key];
+              var text = value == null || value === '' ? '-' : String(value);
+              tr.appendChild(h('td', { class: 'ellipsis', title: text }, text));
+            });
+            body.appendChild(tr);
+          });
+          var table = h('table', { class: 'db-table music-tag-history-table', 'aria-label': '已载入标签历史',
+            style: 'min-width:0;table-layout:fixed' }, h('thead', null, head), body);
+          var wrap = h('div', { class: 'table-wrap' }, table);
+          var footer = h('div', { class: 'toolbar', style: 'margin-top:8px' },
+            h('span', { class: 'muted small' }, '已载入 ' + history.length + ' 条，最多 60 条；排序仅作用于此列表。'),
+            h('span', { class: 'spacer' }));
+          historyHost.replaceChildren(h('div', { class: 'toolbar', style: 'margin-bottom:8px' },
+            h('label', { class: 'check' }, '显示字段', fieldSelect)), wrap, footer);
+          // Detached width controls retain only their own table and array.
+          var widths = historyWidths.slice();
+          historyWidths = widths;
+          columnTools(table, footer, columns, history, widths,
+            { menuHost: wrap, allowHorizontalScroll: !historyViewKey && compactHistory });
+          if (focusSelect) fieldSelect.focus();
+          else if (focusButton) focusButton.focus();
+        }
+        drawTagHistory();
+        if (typeof ResizeObserver !== 'undefined') {
+          var historyResize = new ResizeObserver(function () {
+            if (!currentHistory()) { historyResize.disconnect(); return; }
+            var compact = historyHost.clientWidth < 680;
+            if (compact === compactHistory) return;
+            compactHistory = compact; historyWidths = [];
+            if (automaticHistoryView) {
+              historyViewKey = compact ? 'compact' : '';
+              historySort = { order: '', asc: true };
+            }
+            drawTagHistory();
+          });
+          historyResize.observe(historyHost);
+        }
       }
-      root.appendChild(historyCard);
       if (typeof ResizeObserver !== 'undefined') {
         var fileResize = new ResizeObserver(function () {
           if (!tableHost.isConnected || state.route !== 'music_tag' || generation !== musicTagRenderGeneration) {
