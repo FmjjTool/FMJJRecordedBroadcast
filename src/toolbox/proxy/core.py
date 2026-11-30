@@ -262,11 +262,11 @@ class MihomoCore:
                     f"端口被占用：混合端口 {cfg['mixed_port']}、控制端口 {cfg['api_port']}，"
                     "请在页面里换一组端口后重试")
             runtime, group = provider.build_runtime(cfg)
-            child_env = {key: value for key, value in os.environ.items() if key.upper() in
-                         {"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LOCALAPPDATA", "APPDATA",
-                          "USERPROFILE", "PROGRAMDATA", "COMSPEC", "PATHEXT"}}
+            child_env = {key: value for key, value in os.environ.items()
+                         if key.upper() in process.CHILD_ENV_KEYS}
             try:
-                # Preparation can take time; rehash immediately before launch.
+                # Preparation can take time. The process boundary additionally
+                # pins the image/ancestors and rehashes under native locks.
                 core = self._require_core(core)
                 proc, job = process.start(
                     [str(core), "-d", str(settings.proxy_dir()), "-f", str(runtime)],

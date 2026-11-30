@@ -7,11 +7,16 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import os
 from pathlib import Path
 import subprocess
 import sys
 
 from toolbox import process_tree
+from . import install, launch_guard, settings
+
+CHILD_ENV_KEYS = frozenset({"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LOCALAPPDATA",
+                            "APPDATA", "USERPROFILE", "PROGRAMDATA", "COMSPEC", "PATHEXT"})
 
 
 class ProcessError(RuntimeError):
@@ -77,7 +82,8 @@ def stop(proc, job):
                            cleanup_incomplete=True)
 
 
-def start(argv, *, cwd, env):
+def _spawn_owned(argv, *, cwd, env):
+    """Private Job primitive; only start() supplies reviewed production inputs."""
     if (sys.platform != "win32" or not isinstance(argv, list) or not argv
             or any(not isinstance(arg, str) or not arg or "\x00" in arg for arg in argv)
             or not Path(argv[0]).is_absolute() or not Path(cwd).is_absolute()
@@ -88,7 +94,7 @@ def start(argv, *, cwd, env):
         raise ProcessError("无法建立代理子任务保护，已停止操作")
     proc = None
     try:
-        proc = subprocess.Popen(argv, cwd=cwd, env=env, shell=False,
+        proc = subprocess.Popen(argv, executable=argv[0], cwd=cwd, env=env, shell=False,
                                 creationflags=0x4 | subprocess.CREATE_NO_WINDOW,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 stdin=subprocess.DEVNULL, close_fds=True)
@@ -100,3 +106,51 @@ def start(argv, *, cwd, env):
         if not isinstance(exc, Exception):
             raise
         raise ProcessError("代理子任务未能安全启动，已停止操作") from None
+
+
+def _launch_inputs(argv, cwd, env):
+    if (type(argv) is not list or len(argv) != 5 or type(env) is not dict
+            or len(env) > len(CHILD_ENV_KEYS)
+            or any(type(arg) is not str or not arg or "\x00" in arg for arg in argv)):
+        raise ProcessError("代理启动参数未通过安全校验，已停止操作")
+    # Take owned snapshots before validation; caller mutation cannot change the
+    # executable, flags or environment between this check and CreateProcess.
+    argv, env = list(argv), dict(env)
+    target = launch_guard.local_path(argv[0])
+    directory = launch_guard.local_path(os.fspath(cwd))
+    data_dir = launch_guard.local_path(argv[2])
+    runtime = launch_guard.local_path(argv[4])
+    if (argv[1] != "-d" or argv[3] != "-f" or directory != settings.proxy_dir()
+            or data_dir != directory or runtime != settings.runtime_path()
+            or target != settings.bin_dir() / "mihomo.exe"):
+        raise ProcessError("代理启动目标或配置路径不受控，已停止操作")
+    normalized = {}
+    for key, value in env.items():
+        if (type(key) is not str or key.upper() not in CHILD_ENV_KEYS
+                or key.upper() in normalized or type(value) is not str
+                or len(value) > 32767 or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+            raise ProcessError("代理子任务环境未通过安全校验，已停止操作")
+        normalized[key.upper()] = value
+    if sum(len(key) + len(value) + 2 for key, value in normalized.items()) > 32766:
+        raise ProcessError("代理子任务环境超过上限，已停止操作")
+    return [str(target), "-d", str(directory), "-f", str(runtime)], str(directory), normalized
+
+
+def start(argv, *, cwd, env):
+    """The only production launch boundary: pin, verify, create, bind, resume."""
+    proc = job = None
+    try:
+        argv, cwd, env = _launch_inputs(argv, cwd, env)
+        with launch_guard.locked_executable(argv[0]) as target:
+            # Re-derive the image digest from the pinned publisher ZIP while
+            # the exact image and every ancestor are held against replacement.
+            if install.require_verified_core(target) != target:
+                raise ProcessError("代理内核未通过完整性校验，已停止操作")
+            proc, job = _spawn_owned(argv, cwd=cwd, env=env)
+        return proc, job
+    except BaseException as exc:
+        if proc is not None or job is not None:
+            stop(proc, job)
+        if isinstance(exc, ProcessError) or not isinstance(exc, Exception):
+            raise
+        raise ProcessError("代理启动文件或保护未通过校验，已停止操作") from None
