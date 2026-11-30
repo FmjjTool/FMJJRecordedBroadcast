@@ -13,7 +13,7 @@ FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开�
 
 | 组件 | 版本要求 | 许可证 | 项目地址 |
 |---|---|---|---|
-| PySide6（含 Qt 6 运行库） | >= 6.5.0 | LGPL-3.0（Qt 为 LGPL-3.0 / GPL-3.0 双授权） | <https://code.qt.io/cgit/pyside/pyside-setup.git> |
+| PySide6 / Essentials / Addons / shiboken6（含 Qt 6 运行库） | 源码 >= 6.5.0；本次固定 6.11.2 | wheel 元数据：LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only；实际 Qt 模块及内嵌组件另核，分发审查未完成 | <https://code.qt.io/cgit/pyside/pyside-setup.git> |
 | mutagen | >= 1.46.0 | **GPL-2.0-or-later** | <https://github.com/quodlibet/mutagen> |
 | httpx | >= 0.27.0 | BSD-3-Clause | <https://github.com/encode/httpx> |
 | requests | >= 2.28.0 | Apache-2.0 | <https://github.com/psf/requests> |
@@ -24,8 +24,8 @@ FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开�
 | pycryptodomex（pyzipper 加密后端，`Cryptodome` 命名空间） | == 3.24.2 | BSD-2-Clause（部分为公有领域） | <https://github.com/Legrandin/pycryptodome> |
 | openpyxl | >= 3.1.0 | MIT | <https://foss.heptapod.net/openpyxl/openpyxl> |
 | Pillow | >= 10.0.0 | MIT-CMU (HPND) | <https://github.com/python-pillow/Pillow> |
-| pillow-heif | >= 0.13.0 | BSD-3-Clause | <https://github.com/bigcat88/pillow_heif> |
-| numpy | >= 1.24.0 | BSD-3-Clause | <https://github.com/numpy/numpy> |
+| pillow-heif | 源码 >= 0.13.0；本次固定 wheel 1.7.0 | 源码 BSD-3-Clause；固定 wheel 的 LICENSES_bundled.txt 声明 binary wheels 为 GPLv2，另列 LGPLv3 / MinGW 等；不能以源码许可概括二进制 | <https://github.com/bigcat88/pillow_heif> |
+| numpy | 源码 >= 1.24.0；本次固定 2.5.4 | wheel 元数据：BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0；内嵌声明另核 | <https://github.com/numpy/numpy> |
 | qrcode | >= 8.0 | BSD-3-Clause | <https://github.com/lincolnloop/python-qrcode> |
 | rich | >= 13.0.0 | MIT | <https://github.com/Textualize/rich> |
 | beautifulsoup4 | 最新 | MIT | <https://code.launchpad.net/beautifulsoup> |
@@ -34,16 +34,21 @@ FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开�
 | onnxruntime | >= 1.17.0（可选） | MIT | <https://github.com/microsoft/onnxruntime> |
 | 7-Zip（内置 `7z.exe` / `7z.dll`） | 26.06 | LGPL-2.1-or-later（含 unRAR 限制条款） | <https://www.7-zip.org/> |
 | PyYAML | >= 6.0 | MIT | <https://github.com/yaml/pyyaml> |
+| PyMuPDF | 本次固定 2.0 | wheel 的 License 与 COPYING 声明为 GNU AFFERO GPL 3.0 或 Artifex Commercial；未推定商业授权，分发条件未核定 | 以固定 wheel METADATA / COPYING 为本次证据，见下方清单 |
+| pymupdf-layout / pymupdf4llm | 本次固定 2.0 | 本次两个 wheel 仅有元数据且未声明许可；不得套用旧版本代码/许可，分发依据待核 | 以固定 wheel METADATA 为本次证据，见下方清单 |
+
+固定 57 包的逐项声明、wheel 与 METADATA 摘要、114 个声明关联文件路径/长度/SHA-256，见 [固定生产 wheel 许可证据清单](Progress/security/2026-11-30_locked-wheel-license-inventory.md)。本批重新验证全部固定 wheel；54 包内发现候选文件（53 包在 .dist-info 内），88 条 License-File 均有对应文件。候选数量不等于完整许可覆盖，包级 MIT/BSD 不概括原生/内嵌组件。pillow-heif、PyMuPDF、Qt、flatbuffers、占位包和内嵌第三方声明共六组未决项详见清单；本文件不是发布放行或已履行全部义务的证明。
 
 ### 关于 mutagen 与 GPL-3.0
 
 `mutagen` 以 GPL-2.0-or-later 授权，是**本项目整体采用 GPL-3.0 的直接原因**。两者兼容
-（GPL-2.0-or-later 允许升级至 GPL-3.0），因此本项目可以在 GPL-3.0 下合法分发。
+（GPL-2.0-or-later 允许选择后续版本）。这只说明本项目选择 GPL-3.0 的历史依据，不能据此替代其余依赖、具体二进制和实际分发材料的逐项审查。
 
 ### 关于 PySide6 与 LGPL-3.0
 
-PySide6 采用 LGPL-3.0。本项目以 GPL-3.0 分发，其要求严于 LGPL-3.0，已完整覆盖 LGPL 的
-全部义务（提供完整对应源码、保留声明、允许替换库文件）。发布包中的 Qt 运行库未作任何修改。
+本次四个 6.11.2 wheel 的许可表达式见上表；各包只找到 LicenseRef-Qt-Commercial.txt
+这一单独许可文件候选，文件内容为商业许可说明，不能替代开源许可全文与实际模块的第三方声明。
+本项目声明 GPL-3.0 不证明对应源码、许可保留、库替换等分发条件已落实；本批未构建或检查实际发行包，不能声称已完整覆盖全部义务或已验证库未经修改。
 
 ### 关于内置 7-Zip
 
@@ -153,4 +158,4 @@ SOFTWARE.
 
 ---
 
-最后更新：2026-11-26
+最后更新：2026-11-30
