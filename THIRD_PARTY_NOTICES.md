@@ -39,6 +39,8 @@ FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开�
 
 固定 57 包的逐项声明、wheel 与 METADATA 摘要、114 个声明关联文件路径/长度/SHA-256，见 [固定生产 wheel 许可证据清单](Progress/security/2026-11-30_locked-wheel-license-inventory.md)。本批重新验证全部固定 wheel；54 包内发现候选文件（53 包在 .dist-info 内），88 条 License-File 均有对应文件。候选数量不等于完整许可覆盖，包级 MIT/BSD 不概括原生/内嵌组件。pillow-heif、PyMuPDF、Qt、flatbuffers、占位包和内嵌第三方声明共六组未决项详见清单；本文件不是发布放行或已履行全部义务的证明。
 
+2026-11-30 后续 SEC-14 修复已将 certifi 固定为 2026.11.20（MPL-2.0）、soupsieve 固定为 4.1.3（MIT）、urllib3 固定为 2.8.0（MIT），三份官方 wheel 的许可文件内容摘要与旧固定版相同；当前 57 包声明及更新证据见 [SEC-14 复查](Progress/security/2026-11-30_sec14-review.md)。同版本 Qt 的 LGPL3/GPL3 以及 flatbuffers 的 Apache2 全文已从可信上游取得，实际产物保留仍待验收。pillow-heif 随包汇总列 x265 4.2 / libde265 1.1.2，但本次实际加载为 4.3+1-e9b8812 / 1.1.1，源码与二进制对应仍未闭环；不据此宣称整体许可兼容或可发布。
+
 ### 关于 mutagen 与 GPL-3.0
 
 `mutagen` 以 GPL-2.0-or-later 授权，是**本项目整体采用 GPL-3.0 的直接原因**。两者兼容
