@@ -18,7 +18,7 @@ import re
 import time
 import uuid
 
-from .contracts import ProofreadError
+from .contracts import ProofreadError, normalize_row_policy
 from . import service
 
 VERSION = 1
@@ -249,6 +249,7 @@ def create_request(target, records, *, profile="posts", source="批量上传",
     for row, item in zip(dataset["rows"], frozen):
         row["来源记录身份"] = item["source_id"]
     plan = legacy["plan"]
+    plan["row_policy"] = normalize_row_policy(add_only=True)
     plan.update({"source_id": dataset["source_id"], "dataset_id": dataset["id"]})
     by_id = {field["fieldID"]: field for field in target["columns"]}
     link_ids = {field["fieldID"] for field in target["columns"] if field["fieldType"] == 8}
@@ -291,6 +292,7 @@ def local_preview(request, plan, *, attachment_targets=None, cancel=None):
     from .contracts import RULES, SCHEMA_VERSION
     _validate_request(request, cancel)
     target, plan = deepcopy(request["target"]), service._clean(deepcopy(plan or {}))
+    plan["row_policy"] = normalize_row_policy(plan.get("row_policy"), add_only=True)
     dataset = request["dataset"]
     errors, warnings, headers, mapping, bindings = [], [], [], {}, []
     selected_target = plan.get("target") or {}
@@ -420,6 +422,7 @@ def validate_handoff(payload, *, cancel=None):
         raise ProofreadError("缺少已确认的业务校对结果，请重新校对")
     if payload.get("fingerprint") != _fingerprint(payload):
         raise ProofreadError("校对结果或对应规则已变化，请重新预览并确认")
+    normalize_row_policy((payload.get("plan") or {}).get("row_policy"), add_only=True)
     business = payload.get("business") or {}
     if business.get("version") != VERSION or business.get("intent") != "add_only":
         raise ProofreadError("业务校对操作意图无效")
@@ -582,6 +585,7 @@ def preview(payload, fields, remote_records, *, cancel=None):
     by_id = {field["fieldID"]: field for field in normalized}
     original_by_id = {field["fieldID"]: field for field in payload["target"]["columns"]}
     business = payload["business"]
+    policy = normalize_row_policy((payload.get("plan") or {}).get("row_policy"), add_only=True)
     request = business["request"]
     used_ids = set(payload["mapping"].values()) | {fid for fid in business["attachment_targets"].values() if fid}
     for fid in used_ids:
@@ -637,6 +641,9 @@ def preview(payload, fields, remote_records, *, cancel=None):
             if key in known:
                 action.update({"op": "skip", "operation": "skip", "record_ids": sorted(known[key]),
                                "created_options": {}, "message": "云端已存在，保持只新增并跳过"})
+            elif policy["unmatched"] == "skip":
+                action.update({"op": "skip", "operation": "skip",
+                               "created_options": {}, "message": "按未匹配行策略跳过"})
             else:
                 for title, missing in action["created_options"].items():
                     bucket = new_options.setdefault(title, [])

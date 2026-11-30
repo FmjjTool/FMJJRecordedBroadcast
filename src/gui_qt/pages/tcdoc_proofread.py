@@ -238,6 +238,25 @@ class TcDocProofreadPanel(QWidget):
             lambda *_: self._invalidate("行对应关系已变化，请重新校对"))
         rows.addWidget(self.match_combo, 1)
         bar.addLayout(rows)
+        policies = QHBoxLayout()
+        policies.addWidget(QLabel("已匹配行"))
+        self.matched_action_combo = QComboBox()
+        self.matched_action_combo.setMinimumWidth(140)
+        self.matched_action_combo.setFocusPolicy(Qt.StrongFocus)
+        self.matched_action_combo.setToolTip("唯一匹配已有行时，只更新有差异的映射字段或跳过；内容相同始终不写入")
+        policies.addWidget(self.matched_action_combo, 1)
+        policies.addWidget(QLabel("未匹配行"))
+        self.unmatched_action_combo = QComboBox()
+        self.unmatched_action_combo.setMinimumWidth(140)
+        self.unmatched_action_combo.setFocusPolicy(Qt.StrongFocus)
+        self.unmatched_action_combo.setToolTip("唯一标识有效且目标中没有对应行时，新增或跳过；空值及重复标识仍报错")
+        self.unmatched_action_combo.addItem("新增", "add")
+        self.unmatched_action_combo.addItem("跳过", "skip")
+        policies.addWidget(self.unmatched_action_combo, 1)
+        self._fill_row_policy()
+        for combo in (self.matched_action_combo, self.unmatched_action_combo):
+            combo.currentIndexChanged.connect(self._row_policy_changed)
+        bar.addLayout(policies)
         self.attachment_row = QWidget()
         attachments = QHBoxLayout(self.attachment_row)
         attachments.setContentsMargins(0, 0, 0, 0)
@@ -358,6 +377,7 @@ class TcDocProofreadPanel(QWidget):
                          self.defaults_btn,
                          self.target_combo, self.target_check, self.cloud_btn,
                          self.refresh_btn, self.row_name_combo, self.match_combo,
+                         self.matched_action_combo, self.unmatched_action_combo,
                          self.cover_combo, self.comment_combo,
                          self.source_browser, self.target_browser, self.mapping_editor,
                          self.binding_table, self.proof_check, self.preview_btn]
@@ -791,6 +811,7 @@ class TcDocProofreadPanel(QWidget):
 
     def _sync_mode_controls(self):
         fixed = self._business_request is not None
+        self.matched_action_combo.setEnabled(not self._busy and not fixed)
         for widget in (self.plan_combo, self.plan_name, self.save_btn, self.delete_btn,
                        self.source_combo, self.dataset_combo, self.reload_btn,
                        self.target_combo, self.refresh_btn):
@@ -1116,7 +1137,8 @@ class TcDocProofreadPanel(QWidget):
         state = {"bindings": sorted((dict(b) for b in self._bindings.values()),
                                    key=lambda b: str(b.get("source") or "")),
                 "match_field": self.match_combo.currentData() or "",
-                "row_name_source": self.row_name_combo.currentData() or ""}
+                "row_name_source": self.row_name_combo.currentData() or "",
+                "row_policy": self._row_policy()}
         if self._business_request is not None:
             state["attachment_targets"] = self._attachment_targets()
         return state
@@ -1139,6 +1161,7 @@ class TcDocProofreadPanel(QWidget):
         self._editor_state = None
         self._bindings = {b["source"]: dict(b) for b in plan.get("bindings") or []}
         self._fill_match_fields(plan.get("match_field") or "")
+        self._fill_row_policy(plan.get("row_policy"))
         self.row_name_combo.setCurrentIndex(
             self.row_name_combo.findData(plan.get("row_name_source")))
         self._default_state = self._rule_state() if is_default else None
@@ -1340,7 +1363,34 @@ class TcDocProofreadPanel(QWidget):
                            ("doc_key", "doc_name", "tab_id", "tab_name")},
                 "bindings": [dict(b) for b in self._bindings.values()],
                 "match_field": self.match_combo.currentData() or "",
-                "row_name_source": self.row_name_combo.currentData() or ""}
+                "row_name_source": self.row_name_combo.currentData() or "",
+                "row_policy": self._row_policy()}
+
+    def _row_policy(self):
+        return {"matched": self.matched_action_combo.currentData(),
+                "unmatched": self.unmatched_action_combo.currentData()}
+
+    def _fill_row_policy(self, value=None):
+        policy = service.normalize_row_policy(value, add_only=self._business_request is not None)
+        self.matched_action_combo.blockSignals(True)
+        self.unmatched_action_combo.blockSignals(True)
+        self.matched_action_combo.clear()
+        if self._business_request is None:
+            self.matched_action_combo.addItem("更新", "update")
+        self.matched_action_combo.addItem("跳过", "skip")
+        self.matched_action_combo.setCurrentIndex(
+            self.matched_action_combo.findData(policy["matched"]))
+        self.unmatched_action_combo.setCurrentIndex(
+            self.unmatched_action_combo.findData(policy["unmatched"]))
+        self.matched_action_combo.setToolTip(
+            "业务上传仅新增记录，已匹配行保持跳过" if self._business_request is not None else
+            "唯一匹配已有行时，只更新有差异的映射字段或跳过；内容相同始终不写入")
+        self.matched_action_combo.blockSignals(False)
+        self.unmatched_action_combo.blockSignals(False)
+
+    def _row_policy_changed(self, *_args):
+        if not self._loading:
+            self._invalidate("行处理策略已变化，请重新生成校对结果并确认")
 
     def _run_preview(self):
         if self._has_mapping_draft():
@@ -1591,6 +1641,7 @@ class TcDocProofreadPanel(QWidget):
             return False
         self.page.invalidate_proofread_handoff(self._business_request["request_id"])
         self._business_request = None
+        self._fill_row_policy()
         self._pending_target_field = None
         self._context_target = self._context_dataset = self._pending_plan = None
         self._targets, self._datasets, self._fields, self._bindings = [], [], [], {}

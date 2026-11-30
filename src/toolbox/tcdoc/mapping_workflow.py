@@ -15,6 +15,7 @@ import re
 from typing import Callable
 
 from toolbox.tcdoc import data_protection, openapi
+from toolbox.tcdoc.proofreading.contracts import normalize_row_policy
 
 WRITABLE_OPS = frozenset({"新增", "更新"})
 CLOUD_EDITABLE_TYPES = openapi.SUPPORTED_TYPES | {7, 16}
@@ -216,8 +217,9 @@ def _cloud_edit_fingerprint(action):
 
 def compare(headers: list[str], rows: list[dict], mapping: dict[str, str],
             field_by_id: dict[str, dict], key_col: str,
-            records: list[dict]) -> list[dict]:
+            records: list[dict], *, row_policy=None) -> list[dict]:
     """逐本地行给出新增 / 更新 / 不变 / 错误，不产生任何写入。"""
+    policy = normalize_row_policy(row_policy)
     error = _mapping_error(headers, mapping, field_by_id, key_col)
     if error:
         return [{"row_no": pos, "op": "错误", "key": "",
@@ -291,12 +293,19 @@ def compare(headers: list[str], rows: list[dict], mapping: dict[str, str],
         else:
             actions.append({**base, "op": "不变", "record_id": str(record["recordID"]),
                             "_snapshot": snapshot, "message": "已存在且内容一致，自动跳过"})
+    for action in actions:
+        action["_row_policy"] = dict(policy)
+        matched = action["op"] in {"更新", "不变"}
+        if ((matched and policy["matched"] == "skip")
+                or (action["op"] == "新增" and policy["unmatched"] == "skip")):
+            action.update({"op": "跳过", "values": {}, "changes": [],
+                           "message": "按已匹配行策略跳过" if matched else "按未匹配行策略跳过"})
     return actions
 
 
 def _fingerprint(action):
     return {key: action.get(key) for key in
-            ("row_no", "op", "key", "record_id", "values", "changes", "_snapshot", "_fields")}
+            ("row_no", "op", "key", "record_id", "values", "changes", "_snapshot", "_fields", "_row_policy")}
 
 
 def _check_cancelled(is_cancelled, receipt):
@@ -346,8 +355,9 @@ def execute_selected(client, file_id: str, sheet_id: str, headers: list[str],
                      rows: list[dict], mapping: dict[str, str],
                      field_by_id: dict[str, dict], key_col: str,
                      preview_actions: list[dict], selected_row_nos: list[int],
-                     log: Callable[[str], None], is_cancelled=None) -> dict:
+                     log: Callable[[str], None], is_cancelled=None, *, row_policy=None) -> dict:
     """显式选行 → 锁内实时比对 → 精确计划核对 → 逐行写入与读回。"""
+    policy = normalize_row_policy(row_policy)
     client.validate_write_target(file_id, sheet_id)
     if sheet_id not in openapi.WRITABLE_TAB_IDS:
         raise MappingError("该子表不允许映射回写")
@@ -376,7 +386,7 @@ def execute_selected(client, file_id: str, sheet_id: str, headers: list[str],
             fields, records = _read_cloud_state(client, file_id, sheet_id, log)
             current_fields = {str(item["fieldID"]): item for item in fields}
             fresh = {item["row_no"]: item for item in compare(
-                headers, rows, mapping, current_fields, key_col, records)}
+                headers, rows, mapping, current_fields, key_col, records, row_policy=policy)}
             for number in selected:
                 if _fingerprint(previews[number]) != _fingerprint(fresh.get(number, {})):
                     raise MappingError(f"本地第 {number} 行的匹配或云端内容已变化，未写入；请重新比对后确认")
@@ -398,7 +408,8 @@ def execute_selected(client, file_id: str, sheet_id: str, headers: list[str],
                     latest_fields, latest_records = _read_cloud_state(
                         client, file_id, sheet_id, log)
                     latest_by_id = {str(item["fieldID"]): item for item in latest_fields}
-                    latest = compare(headers, rows, mapping, latest_by_id, key_col, latest_records)
+                    latest = compare(headers, rows, mapping, latest_by_id, key_col, latest_records,
+                                     row_policy=policy)
                     current = next((item for item in latest if item["row_no"] == number), {})
                     if _fingerprint(previews[number]) != _fingerprint(current):
                         raise MappingError(

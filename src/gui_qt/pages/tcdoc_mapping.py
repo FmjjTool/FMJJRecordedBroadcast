@@ -859,6 +859,7 @@ class TcDocMappingPanel(QWidget):
         self.diff_filter = QComboBox()
         for text, value in (("差异行", "diff"), ("仅新增", "新增"),
                             ("仅更新", "更新"), ("错误行", "错误"),
+                            ("已跳过", "跳过"),
                             ("全部", "all")):
             self.diff_filter.addItem(text, value)
         self.diff_filter.setMinimumWidth(100)
@@ -1861,7 +1862,8 @@ class TcDocMappingPanel(QWidget):
             if self._cancel.is_set():
                 raise RuntimeError("对比已取消")
             actions = workflow.compare(
-                headers, rows, mapping, field_by_id, key_col, records)
+                headers, rows, mapping, field_by_id, key_col, records,
+                row_policy=((proofread_payload or {}).get("plan") or {}).get("row_policy"))
             return actions, records
 
         def done(result):
@@ -1882,6 +1884,7 @@ class TcDocMappingPanel(QWidget):
             self.summary_label.setText(
                 f"本地 {len(actions)} 行 · 新增 {counts.get('新增', 0)}"
                 f" · 更新 {counts.get('更新', 0)} · 不变 {counts.get('不变', 0)}"
+                f" · 跳过 {counts.get('跳过', 0)}"
                 f" · 错误 {counts.get('错误', 0)} · 腾讯记录 {len(records)} 条")
             self._render_diff()
             self.content_tabs.setCurrentIndex(0)
@@ -1894,7 +1897,7 @@ class TcDocMappingPanel(QWidget):
         self.diff_table.setRowCount(0)
         mode = self.diff_filter.currentData()
         filtered = [action for action in self.actions
-                    if mode == "all" or (mode == "diff" and action.get("op") != "不变")
+                    if mode == "all" or (mode == "diff" and action.get("op") in {"新增", "更新", "错误"})
                     or action.get("op") == mode]
         columns = ("", "row_no", "op", "key", "message")
         filtered = self._ordered(filtered, self._diff_sorter,
@@ -2006,7 +2009,8 @@ class TcDocMappingPanel(QWidget):
             return workflow.execute_selected(
                 client, file_id, sheet_id, headers, rows, mapping, field_by_id,
                 key_col, preview_actions, selected_row_nos,
-                lambda t: post_to_main(self.log, t), self._cancel.is_set)
+                lambda t: post_to_main(self.log, t), self._cancel.is_set,
+                row_policy=((proofread_payload or {}).get("plan") or {}).get("row_policy"))
 
         def done(result):
             self.log(f"写入完成：新增 {result.get('added', 0)}，"

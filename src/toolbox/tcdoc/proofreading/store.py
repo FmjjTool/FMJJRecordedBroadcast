@@ -11,7 +11,7 @@ from uuid import uuid4
 from toolbox.config_manager import get_config_dir_readonly
 from toolbox.durable_io import atomic_write_json, exclusive_file_lock
 
-from .contracts import ProofreadError, RULES
+from .contracts import ProofreadError, RULES, normalize_row_policy
 
 _ID = re.compile(r"^[0-9a-f]{32}$")
 _FILE = "tcdoc_proofreading_plans.json"
@@ -64,6 +64,7 @@ def _normalized(plan):
     if not bindings or result["match_field"] not in {b["target"] for b in bindings}:
         raise ProofreadError("请设置字段对应与目标行匹配键后保存")
     result["bindings"] = bindings
+    result["row_policy"] = normalize_row_policy(plan.get("row_policy"))
     return result
 
 

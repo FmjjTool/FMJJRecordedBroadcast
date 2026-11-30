@@ -18,7 +18,7 @@ from pathlib import Path
 import re
 import time
 
-from .contracts import ProofreadError, RULES, SCHEMA_VERSION
+from .contracts import ProofreadError, RULES, SCHEMA_VERSION, normalize_row_policy
 _SECRET_KEYS = frozenset({
     "cookie", "cookies", "authorization", "access_token", "refresh_token",
     "password", "passwd", "secret", "client_secret", "api_key",
@@ -413,6 +413,7 @@ def preview(dataset, plan, target, *, roots=None, mappings=None, cancel=None, pr
     from toolbox.tcdoc import mapping_workflow as workflow, openapi
     data = _automatic_dataset(dataset, target=target, roots=roots, mappings=mappings, cancel=cancel)
     plan = _clean(deepcopy(plan))
+    plan["row_policy"] = normalize_row_policy(plan.get("row_policy"))
     target = deepcopy(target)
     errors, warnings = [], []
     if data.get("status") not in {"ready", "metadata"}:
@@ -489,7 +490,8 @@ def preview(dataset, plan, target, *, roots=None, mappings=None, cancel=None, pr
     if deferred:
         warnings.append("本地快照没有完整下拉选项，交给中间层后需连接并实时对比云端")
     if not errors and not deferred:
-        actions = workflow.compare(headers, rows, mapping, field_by_id, key_col, target.get("records") or [])
+        actions = workflow.compare(headers, rows, mapping, field_by_id, key_col,
+                                   target.get("records") or [], row_policy=plan["row_policy"])
         errors.extend(f"第 {a['row_no']} 条：{a.get('message', '')}" for a in actions if a.get("op") == "错误")
     else:
         actions = [{"row_no": i, "op": "待云端比对", "key": _text(row.get(key_col)),
@@ -542,6 +544,7 @@ def _verify_evidence_file(evidence, *, cancel=None, verify_content=True, journal
 
 def validate_handoff(payload, *, cancel=None, verify_content=True):
     from toolbox.tcdoc import openapi
+    normalize_row_policy((payload.get("plan") or {}).get("row_policy"))
     if payload.get("schema_version") != SCHEMA_VERSION or not payload.get("rows"):
         raise ProofreadError("校对结果不完整，请重新生成预览")
     if payload.get("errors"):
