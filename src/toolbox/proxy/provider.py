@@ -15,7 +15,7 @@ from pathlib import Path
 
 import yaml
 
-from . import network, settings, storage
+from . import network, settings, storage, vault
 
 _MAX_BYTES = 8 * 1024 * 1024
 _MAX_NODES = 256
@@ -174,6 +174,17 @@ def _load_yaml(path: Path) -> dict:
         raise ProviderError("配置文件无法安全读取，请重新选择文件") from None
 
 
+def _load_provider() -> dict:
+    """Read the existing primary store only as a current-user DPAPI envelope."""
+    try:
+        raw = storage.read(settings.provider_path(), vault.sealed_limit("provider"))
+        return _parse(vault.unseal(raw, "provider"))
+    except (storage.StorageError, vault.VaultError) as exc:
+        raise ProviderError(str(exc)) from None
+    except FileNotFoundError:
+        raise ProviderError("还没有导入本地配置，请重新选择 YAML 文件") from None
+
+
 def analyze(data: dict) -> dict:
     """统计节点/策略组/提供商数量；全是空则视为无节点。"""
     proxies = [item for item in (data.get("proxies") or [])
@@ -230,7 +241,7 @@ def _local_config(cfg: dict) -> tuple[dict, str]:
     path = settings.provider_path()
     if not path.is_file():
         raise ProviderError("还没有导入提供商配置：请选择本地 YAML 或填写订阅链接")
-    data = _load_yaml(path)
+    data = _load_provider()
     info = analyze(data)
     if not info["has_nodes"]:
         raise ProviderError("配置里没有可用节点（proxies / proxy-providers 都为空）")
@@ -294,20 +305,31 @@ def build_runtime(cfg: dict | None = None) -> tuple[Path, str]:
 
 
 def import_local(source: str | Path, cfg: dict | None = None) -> dict:
-    """把用户选的 YAML 复制进 config/proxy/provider.yaml 并校验。"""
+    """Validate selected YAML, then encrypt the existing provider primary store.
+
+    Owner: this module; envelope v1, no secondary node store or automatic legacy
+    migration. The selected source stays untouched; runtime is derived plaintext.
+    """
     src = Path(source)
     if src.suffix.lower() not in (".yaml", ".yml", ".txt"):
         raise ProviderError("请选择 YAML 配置文件（.yaml / .yml）")
+    try:
+        src = storage.checked(src)
+        if src.is_relative_to(settings.proxy_dir()):
+            raise ProviderError("请选择代理目录之外的原始 YAML 文件；不会覆盖所选源文件")
+    except storage.StorageError:
+        raise ProviderError("配置文件路径无法安全读取，请重新选择原始 YAML 文件") from None
     data = _load_yaml(src)
     info = analyze(data)
     if not info["has_nodes"]:
         raise ProviderError("配置里没有可用节点（proxies / proxy-providers 都为空）")
+    cfg = dict(settings.load() if cfg is None else cfg)
     target = settings.provider_path()
     try:
-        storage.write(target, yaml.safe_dump(data, allow_unicode=True, sort_keys=False).encode("utf-8"), _MAX_BYTES)
-    except storage.StorageError:
+        sealed = vault.seal(yaml.safe_dump(data, allow_unicode=True, sort_keys=False).encode("utf-8"), "provider")
+        storage.write(target, sealed, vault.sealed_limit("provider"))
+    except (storage.StorageError, vault.VaultError):
         raise ProviderError("提供商配置无法安全保存，原文件保持不变") from None
-    cfg = settings.load() if cfg is None else cfg
     cfg.update({"provider_kind": "file", "provider_url": ""})
     settings.save(cfg)
     return info
@@ -318,7 +340,7 @@ def set_subscription(url: str, cfg: dict | None = None) -> dict:
         url = network.https_url(url)
     except network.NetworkError as exc:
         raise ProviderError(str(exc)) from None
-    cfg = settings.load() if cfg is None else cfg
+    cfg = dict(settings.load() if cfg is None else cfg)
     cfg.update({"provider_kind": "url", "provider_url": url})
     settings.save(cfg)
     return {"kind": "url", "ready": True}
@@ -326,7 +348,10 @@ def set_subscription(url: str, cfg: dict | None = None) -> dict:
 
 def summary(cfg: dict | None = None) -> dict:
     """页面顶部的提供商概要；失败只返回可读状态，不抛给 UI。"""
-    cfg = cfg or settings.load()
+    try:
+        cfg = cfg or settings.load()
+    except storage.StorageError as exc:
+        return {"kind": "file", "ready": False, "path": "", "text": str(exc)}
     kind = str(cfg.get("provider_kind") or "file")
     if kind == "url":
         try:
@@ -339,7 +364,7 @@ def summary(cfg: dict | None = None) -> dict:
         return {"kind": "file", "ready": False, "path": "",
                 "text": "未导入本地配置"}
     try:
-        info = analyze(_load_yaml(path))
+        info = analyze(_load_provider())
     except ProviderError as exc:
         return {"kind": "file", "ready": False, "path": str(path), "text": str(exc)}
     parts = []

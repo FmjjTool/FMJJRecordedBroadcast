@@ -29,6 +29,7 @@ class ProxyPage(BasePage):
     def __init__(self, app):
         super().__init__(app)
         self._busy = False
+        self._settings_error = ""
         self._loading_nodes = False
         self._icons: list[tuple[object, str, str]] = []
         self._build_ui()
@@ -154,6 +155,7 @@ class ProxyPage(BasePage):
 
         self.provider_state = QLabel("")
         self.provider_state.setProperty("role", "caption")
+        self.provider_state.setWordWrap(True)
         layout.addWidget(self.provider_state)
         return card
 
@@ -282,7 +284,12 @@ class ProxyPage(BasePage):
         label.setForegroundRole(role)
 
     def _refresh_all(self):
-        cfg = settings.load()
+        self._settings_error = ""
+        try:
+            cfg = settings.load()
+        except settings.storage.StorageError as exc:
+            self._settings_error = str(exc)
+            cfg = settings.defaults()  # Display only; never persist over an unreadable store.
         self.mixed_spin.setValue(int(cfg["mixed_port"]))
         self.api_spin.setValue(int(cfg["api_port"]))
         index = self.mode_combo.findData(cfg["mode"])
@@ -317,9 +324,10 @@ class ProxyPage(BasePage):
             QPalette.BrightText if cleanup_incomplete else
             QPalette.LinkVisited if running else QPalette.PlaceholderText)
         self.core_path.setText(status["core_path"] or "未找到内核文件")
-        self.start_btn.setEnabled(not running and not cleanup_incomplete and not self._busy)
+        self.start_btn.setEnabled(not running and not cleanup_incomplete and not self._busy
+                                  and not self._settings_error)
         self.stop_btn.setEnabled(running and not self._busy)
-        self.port_save_btn.setEnabled(not running and not self._busy)
+        self.port_save_btn.setEnabled(not running and not self._busy and not self._settings_error)
         if environ.is_enabled() and not running:
             self._hint(self.proxy_state, "代理开关已打开，但内核没有运行，请重新启动内核",
                        "danger")
@@ -327,11 +335,11 @@ class ProxyPage(BasePage):
             self._hint(self.proxy_state, environ.describe(),
                        "success" if environ.is_enabled() else "muted")
         self.proxy_switch.set_state(environ.is_enabled())
-        self.proxy_switch.setEnabled(not cleanup_incomplete and not self._busy)
+        self.proxy_switch.setEnabled(not cleanup_incomplete and not self._busy and not self._settings_error)
         self.delay_btn.setEnabled(running and not self._busy)
         self.fast_btn.setEnabled(running and not self._busy)
         self.node_combo.setEnabled(running and not self._busy)
-        self.mode_combo.setEnabled(running and not self._busy)
+        self.mode_combo.setEnabled(running and not self._busy and not self._settings_error)
         self._refresh_ports_enabled()
 
     def _refresh_ports_enabled(self):
@@ -341,16 +349,18 @@ class ProxyPage(BasePage):
 
     def _refresh_provider(self):
         info = provider.summary()
-        if info["kind"] == "url":
+        if self._settings_error:
+            self.provider_path.setText("代理设置不可用")
+        elif info["kind"] == "url":
             self.provider_path.setText("当前使用订阅链接")
         else:
             self.provider_path.setText(info.get("path") or "未导入本地配置")
-            if settings.load().get("provider_kind") != "url":
-                # 本地配置就位后清掉订阅输入，避免误以为订阅仍生效
-                if info["ready"]:
-                    self.sub_entry.clear()
+            # A successful local summary already identifies the active kind.
+            if info["ready"]:
+                self.sub_entry.clear()
         self._hint(self.provider_state, info["text"],
-                   "success" if info["ready"] else "muted")
+                   "success" if info["ready"] else
+                   "danger" if self._settings_error or info.get("path") else "muted")
 
     def _refresh_log(self):
         # Historical core logs may contain subscription/node secrets. Do not
@@ -460,7 +470,11 @@ class ProxyPage(BasePage):
         if not port_free(mixed) or not port_free(api):
             self.app.toast("端口已被占用，请换一组", "warning")
             return
-        settings.update(mixed_port=mixed, api_port=api)
+        try:
+            settings.update(mixed_port=mixed, api_port=api)
+        except settings.storage.StorageError as exc:
+            self.app.toast(str(exc), "error")
+            return
         self._refresh_all()
         self.app.toast("端口已保存", "success")
 
@@ -601,7 +615,11 @@ class ProxyPage(BasePage):
         mode = self.mode_combo.currentData()
         if not mode or self._busy:
             return
-        settings.update(mode=mode)
+        try:
+            settings.update(mode=mode)
+        except settings.storage.StorageError as exc:
+            self.app.toast(str(exc), "error")
+            return
         if not proxy_core.is_running():
             return
 

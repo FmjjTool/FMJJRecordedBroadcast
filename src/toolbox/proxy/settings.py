@@ -1,8 +1,10 @@
 """程序内代理设置（唯一写入方：config/proxy/settings.json）。
 
-只保存「怎么启动内核」与「用哪个提供商」，不保存节点凭据本身：
-提供商内容落在 config/proxy/provider.yaml，HTTPS 订阅由程序有界校验后
-生成静态运行快照。所有文件都在 config/（gitignore）下，不进仓库。
+schema v2：普通字段仍为 JSON，订阅链接是当前 Windows 用户 DPAPI 密文；
+会话密钥不写入本设置，内核所需明文运行快照仍由 provider 派生。
+提供商由 provider 唯一写入加密文件。
+主数据不自动清理，不自动迁移含秘密的 v1 文件；非秘密 v1 只读兼容。
+备份仅导出既有普通字段并过滤订阅字段；这些文件不进仓库或安装包。
 """
 
 from __future__ import annotations
@@ -12,9 +14,9 @@ import re
 from pathlib import Path
 
 from toolbox.config_manager import get_config_dir_readonly as get_config_dir
-from . import storage
+from . import network, storage, vault
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_MIXED_PORT = 7897
 DEFAULT_API_PORT = 9097
 DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
@@ -112,19 +114,60 @@ def load() -> dict:
     path = settings_path()
     raw = None
     try:
-        raw = json.loads(storage.read(path, 65536))
+        raw = json.loads(storage.read(path, 65536), object_pairs_hook=_pairs,
+                         parse_constant=_bad_constant)
+        if (type(raw) is not dict or type(raw.get("version", 1)) is not int
+                or raw.get("version", 1) not in (1, SCHEMA_VERSION)
+                or type(raw.get("provider_url", "")) is not str
+                or raw.get("secret", "") != ""):
+            raise storage.StorageError("代理设置版本或保护格式不受支持，请保留旧文件后重新配置")
+        if raw.get("provider_url"):
+            if raw.get("version", 1) != SCHEMA_VERSION:
+                raise storage.StorageError(vault.LEGACY_MESSAGE)
+            raw["provider_url"] = network.https_url(vault.unseal(
+                raw["provider_url"].encode("ascii"), "subscription").decode("utf-8"))
     except FileNotFoundError:
         pass
-    except (ValueError, storage.StorageError):
-        raise storage.StorageError("代理设置无法安全读取，请检查配置后重试") from None
+    except (vault.VaultError, storage.StorageError) as exc:
+        raise storage.StorageError(str(exc)) from None
+    except Exception:
+        raise storage.StorageError("代理设置无法安全读取，请保留原文件并检查后重试") from None
     # Detection must not create config or persist a control-session secret.
     return normalize(raw)
 
 
 def save(data: dict) -> dict:
-    data = normalize(data)
-    storage.write(settings_path(), json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8"), 65536)
+    try:
+        if type(data) is not dict or any(key in data and type(data[key]) is not str
+                for key in ("core_path", "core_mirror", "provider_url", "group", "secret", "updated_at")):
+            raise storage.StorageError("代理设置字段不合法，已停止保存")
+        data = normalize(data)
+        public = dict(data)
+        public.pop("secret", None)  # A running controller identity is never a stored preference.
+        if data["provider_url"]:
+            data["provider_url"] = network.https_url(data["provider_url"])
+            public["provider_url"] = vault.seal(
+                data["provider_url"].encode("utf-8"), "subscription").decode("ascii")
+        payload = json.dumps(public, ensure_ascii=False, indent=1, allow_nan=False).encode("utf-8")
+    except (storage.StorageError, vault.VaultError) as exc:
+        raise storage.StorageError(str(exc)) from None
+    except Exception:
+        raise storage.StorageError("代理设置无法安全保存，原文件保持不变") from None
+    storage.write(settings_path(), payload, 65536)
     return data
+
+
+def _pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError
+        result[key] = value
+    return result
+
+
+def _bad_constant(_value):
+    raise ValueError
 
 
 def update(**changes) -> dict:
