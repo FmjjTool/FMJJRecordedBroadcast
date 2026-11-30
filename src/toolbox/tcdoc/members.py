@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from urllib.parse import urlencode
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -70,12 +71,13 @@ def _role_label(role_id: int, kind: str = "") -> str:
     return ROLE_LABELS.get(role_id, f"角色{role_id}")
 
 
+@http_api._response_boundary
 def collect(doc: dict, on_status=None) -> dict:
     """拉取文档全部成员（自动翻完游标），按 uid 去重。"""
     jar = http_api._cookie_jar()
     xsrf = http_api._xsrf(jar)
     if not xsrf:
-        raise RevisionError("缺少腾讯文档登录态（TOK）：请先到「Cookie 管理器」登录")
+        raise http_api.IdentityChanged("需要登录")
     name = doc.get("name") or doc.get("key")
     key = str(doc.get("key") or t.doc_key_of(doc.get("url")) or "")
     kind = str(doc.get("kind") or "")
@@ -100,15 +102,20 @@ def collect(doc: dict, on_status=None) -> dict:
                 body["pageCookie"] = cookie
             try:
                 data = http_api._post_json(
-                    client, f"{LIST_URL}?xsrf={xsrf}", doc, body)
-            except http_api.HttpError as exc:
-                raise RevisionError(f"成员名单接口失败：{exc}") from exc
+                    client, f"{LIST_URL}?{urlencode({'xsrf': xsrf})}", doc, body)
+            except http_api.SessionStopped:
+                raise
+            except http_api.HttpError:
+                raise RevisionError("成员名单接口请求失败") from None
             if data.get("retcode") not in (0, None):
-                raise RevisionError(
-                    f"成员名单接口失败：{data.get('msg') or data.get('retcode')}")
-            result = data.get("result") or {}
-            total = int(result.get("total") or 0)
-            cols = result.get("collaborators") or []
+                raise RevisionError("成员名单接口拒绝访问")
+            result = data["result"]
+            if type(result) is not dict:
+                raise http_api.SessionStopped("成员名单结构不可用")
+            total = http_api._integer(result["total"])
+            cols = result["collaborators"]
+            if type(cols) is not list or any(type(raw) is not dict for raw in cols):
+                raise http_api.SessionStopped("成员名单结构不可用")
             pages += 1
             records.extend(cols)
             for raw in cols:
@@ -134,7 +141,11 @@ def collect(doc: dict, on_status=None) -> dict:
                         "type": int(raw.get("type") or 0),
                         "permission_ids": raw.get("permission_ids") or [],
                     }
-            cookie = str(result.get("page_cookie") or "")
+            cookie = result.get("page_cookie") or ""
+            if type(cookie) is not str or len(cookie) > 64 * 1024:
+                raise http_api.SessionStopped("成员分页结构不可用")
+            if len(records) < total and (not cols or not cookie):
+                raise http_api.SessionStopped("成员名单未完整返回，采集已停止")
             if not cols or not cookie:
                 complete = True
                 break
@@ -144,6 +155,8 @@ def collect(doc: dict, on_status=None) -> dict:
             if pages % 5 == 0:
                 _emit(on_status, f"拉取成员名单 {len(records)}/{total or '?'} 条…")
             time.sleep(0.05)
+        if not complete:
+            raise http_api.SessionStopped("成员名单超过分页限额，采集已停止")
 
     users = sorted(seen.values(), key=lambda u: (-u["role_id"], u["name"]))
     role_counts: dict[str, int] = {}
@@ -151,6 +164,7 @@ def collect(doc: dict, on_status=None) -> dict:
         role_counts[user["role"]] = role_counts.get(user["role"], 0) + 1
     if not total:
         _emit(on_status, f"「{name}」没有返回成员名单（可能无管理权限）")
+    client.check()
     return {
         "doc_key": key, "name": name, "title": sk.get("title") or name,
         "pad_id": pad_id, "total_records": total,

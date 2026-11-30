@@ -28,6 +28,7 @@ import json
 import random
 import sqlite3
 import time
+from urllib.parse import urlencode
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -74,24 +75,27 @@ def _ts_text(ms) -> str:
 
 
 def _fetch_page(client, doc: dict, global_pad: str, page: int, xsrf: str) -> dict:
-    url = (f"{HISTORY_URL}?u=&padId={global_pad}&page={page}"
-           f"&_r={random.randint(1, 9999)}&xsrf={xsrf}&uid_only=0")
+    url = f"{HISTORY_URL}?{urlencode({'u': '', 'padId': global_pad, 'page': page, '_r': random.randint(1, 9999), 'xsrf': xsrf, 'uid_only': 0})}"
     try:
         data = http_api._get_json(client, url, doc)
-    except http_api.HttpError as exc:
-        raise RevisionError(f"第 {page} 页拉取失败：{exc}") from exc
+    except http_api.SessionStopped:
+        raise
+    except http_api.HttpError:
+        raise RevisionError(f"第 {page} 页拉取失败") from None
     code = data.get("retcode")
     if code not in (0, None):
-        raise RevisionError(f"第 {page} 页接口失败：{data.get('msg') or code}")
+        raise RevisionError(f"第 {page} 页接口拒绝访问")
     return data
 
 
 def _login_user(client, doc: dict, xsrf: str) -> dict:
     try:
         data = http_api._get_json(
-            client, f"{USER_INFO_URL}?u=&xsrf={xsrf}&get_vip_info=1", doc)
+            client, f"{USER_INFO_URL}?{urlencode({'u': '', 'xsrf': xsrf, 'get_vip_info': 1})}", doc)
         nick = str(data.get("nick") or data.get("qq_nick") or "").strip()
         return {"uid": str(data.get("uid") or ""), "name": nick}
+    except http_api.SessionStopped:
+        raise
     except Exception:  # noqa: BLE001 - 登录用户名只是附加信息
         return {}
 
@@ -191,6 +195,7 @@ def _load_known(doc_key: str) -> tuple[dict[tuple[int, str], int], int]:
     return known, int(meta[0] or 0) if meta else 0
 
 
+@http_api._response_boundary
 def collect(doc: dict, on_status=None, max_pages: int | None = None,
             incremental: bool = True) -> dict:
     """拉取该文档修订记录。
@@ -204,7 +209,7 @@ def collect(doc: dict, on_status=None, max_pages: int | None = None,
     jar = http_api._cookie_jar()
     xsrf = http_api._xsrf(jar)
     if not xsrf:
-        raise RevisionError("缺少腾讯文档登录态（TOK）：请先到「Cookie 管理器」登录")
+        raise http_api.IdentityChanged("需要登录")
 
     name = doc.get("name") or doc.get("key")
     key = str(doc.get("key") or t.doc_key_of(doc.get("url")) or "")
@@ -225,9 +230,11 @@ def collect(doc: dict, on_status=None, max_pages: int | None = None,
         login_user = _login_user(client, doc, xsrf)
 
         first = _fetch_page(client, doc, global_pad, 1, xsrf)
-        history = first.get("history") or {}
-        pages = int(history.get("pages") or 0)
-        page_items = list(history.get("items") or [])
+        history = first["history"]
+        if type(history) is not dict or type(history.get("items")) is not list:
+            raise http_api.SessionStopped("修订记录结构不可用")
+        pages = http_api._integer(history["pages"], maximum=http_api.MAX_REQUESTS)
+        page_items = history["items"]
         authors: dict[str, dict] = dict(first.get("authors") or {})
         items: list[dict] = []
         complete = True
@@ -247,7 +254,9 @@ def collect(doc: dict, on_status=None, max_pages: int | None = None,
                 for attempt in range(3):
                     try:
                         data = _fetch_page(client, doc, global_pad, page, xsrf)
-                        page_items = list(data.get("history", {}).get("items") or [])
+                        page_items = data["history"]["items"]
+                        if type(page_items) is not list:
+                            raise http_api.SessionStopped("修订记录结构不可用")
                         authors.update(data.get("authors") or {})
                         last_err = None
                         break
@@ -309,6 +318,7 @@ def collect(doc: dict, on_status=None, max_pages: int | None = None,
     rows.sort(key=lambda r: r["ts_ms"], reverse=True)
     versions.sort(key=lambda v: v["version"], reverse=True)
     new_last_ts = max((r["ts_ms"] for r in rows), default=0)
+    client.check()
     return {
         "doc_key": key, "name": name, "title": sk.get("title") or name,
         "pad_id": pad_id, "pages": pages, "versions": versions, "rows": rows,

@@ -10,14 +10,19 @@
   `online_docs/browser_list`（浏览量 / 已查看人数）。
 
 省流量：骨架里的 `collab_client_vars.rev` 是版本号，未变化时定时任务只发
-一个骨架请求（gzip 后约 76 KB），不拉整份表格。
+一个骨架请求，不拉整份表格；传输与解析仍按下方限额执行。
 """
 
 from __future__ import annotations
 
+import base64
 import json
+import math
 import time
+import zlib
+from functools import wraps
 from typing import Callable
+from urllib.parse import quote, urlencode, urlsplit, urlunsplit
 
 import httpx
 
@@ -27,10 +32,27 @@ from . import tables as t
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36")
 TIMEOUT = 60
+MAX_RESPONSE_BYTES = 32 * 1024 * 1024
+MAX_TOTAL_RESPONSE_BYTES = 256 * 1024 * 1024
+MAX_REQUESTS = 4096
+MAX_SESSION_SECONDS = 900
+MAX_REQUEST_BODY_BYTES = 1024 * 1024
+MAX_URL_LENGTH = 128 * 1024
+MAX_JSON_DEPTH = 64
+MAX_JSON_NODES = 500_000
+MAX_DECODED_BYTES = 32 * 1024 * 1024
+MAX_TOTAL_DECODED_BYTES = 256 * 1024 * 1024
+MAX_SHEET_CELLS = 1_000_000
+MAX_TOTAL_SHEET_CELLS = 2_000_000
+MAX_SHEET_FIELDS = 512
+MAX_SHEET_RECORDS = 10_000
+MAX_SHEET_ORDER_WORK = 30_000_000
+MAX_TOTAL_SHEET_ORDER_WORK = 120_000_000
 BASE_HEADERS = {
     "User-Agent": UA,
     "Accept": "application/json, text/plain, */*",
     "Accept-Language": "zh-CN,zh;q=0.9",
+    "Accept-Encoding": "identity",
 }
 GET_COUNT_URL = "https://docs.qq.com/api/permission/collaboration/get_count"
 BROWSER_LIST_URL = "https://docs.qq.com/cgi-bin/online_docs/browser_list"
@@ -40,61 +62,432 @@ class HttpError(RuntimeError):
     """采集失败（网络 / 状态码 / 结构异常）。"""
 
 
+class SessionStopped(HttpError):
+    """安全边界或会话预算拒绝；不可按单项失败继续/重试。"""
+
+
+class IdentityChanged(SessionStopped):
+    """启动身份已不可用；本会话永久停止，不能自动换号。"""
+
+
+_IDENTITY_UNAVAILABLE = "登录状态已变化，采集已停止"
+_READ_ENDPOINTS = frozenset({
+    ("GET", "/dop-api/opendoc"),
+    ("POST", "/api/permission/collaboration/get_count"),
+    ("GET", "/cgi-bin/online_docs/browser_list"),
+    ("POST", "/api/collaboratorsearch/list"),
+    ("GET", "/dop-api/get/history"),
+    ("GET", "/cgi-bin/online_docs/user_info"),
+})
+_JSON_TYPES = frozenset({
+    "application/json", "text/json", "text/plain",
+    "application/javascript", "text/javascript",
+})
+
+
+def _json_object(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError
+        out[key] = value
+    return out
+
+
+def _invalid_constant(value):
+    raise ValueError
+
+
+def _load_json(text: str):
+    # 先以常量空间扫描，避免先创建海量对象后才发现节点/深度超限。
+    depth = nodes = i = 0
+    size = len(text)
+    while i < size:
+        char = text[i]
+        if char.isspace() or char in ":,":
+            i += 1
+            continue
+        if char in "}]":
+            depth -= 1
+            if depth < 0:
+                raise ValueError
+            i += 1
+            continue
+        level = depth
+        if char == '"':
+            i += 1
+            while i < size:
+                if text[i] == "\\":
+                    i += 2
+                elif text[i] == '"':
+                    i += 1
+                    break
+                else:
+                    i += 1
+            nxt = i
+            while nxt < size and text[nxt].isspace():
+                nxt += 1
+            if nxt < size and text[nxt] == ":":
+                continue  # 对象键另受原文长度约束，节点口径与树校验相同。
+        elif char in "{[":
+            depth += 1
+            i += 1
+        else:
+            while i < size and not text[i].isspace() and text[i] not in ",]}:":
+                i += 1
+        nodes += 1
+        if nodes > MAX_JSON_NODES or level > MAX_JSON_DEPTH:
+            raise ValueError
+    return json.loads(text, object_pairs_hook=_json_object, parse_constant=_invalid_constant)
+
+
+def _response_boundary(func):
+    """平台结构异常不把响应值通过转换异常带入 UI/日志。"""
+    @wraps(func)
+    def guarded(*args, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        except SessionStopped as exc:
+            client = args[0] if args else kwargs.get("client")
+            if isinstance(client, _SessionClient):
+                client._stop(type(exc), str(exc))
+            raise
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError):
+            client = args[0] if args else kwargs.get("client")
+            if isinstance(client, _SessionClient):
+                client._stop(SessionStopped, "接口数据结构不可用，采集已停止")
+            raise SessionStopped("接口数据结构不可用，采集已停止") from None
+    return guarded
+
+
+def _integer(value, minimum=0, maximum=2 ** 53 - 1) -> int:
+    if type(value) is str and value.isascii() and value.isdecimal() and len(value) <= 16:
+        value = int(value)
+    elif type(value) is float and math.isfinite(value) and value.is_integer():
+        value = int(value)
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise SessionStopped("接口数值不可用，采集已停止")
+    return value
+
+
 # ==================== 基础 ====================
 
 def _cookie_jar() -> dict[str, str]:
     try:
         return session.parse_cookie_string(session.cookie_string())
-    except Exception:  # noqa: BLE001 - 公开文档无 Cookie 也能读表格
-        return {}
+    except Exception:  # noqa: BLE001 - 不把读取/校验失败当成匿名身份
+        raise IdentityChanged(_IDENTITY_UNAVAILABLE) from None
 
 
 def _xsrf(jar: dict[str, str]) -> str:
     return str(jar.get("TOK") or "")
 
 
+def _trusted_url(value: str):
+    if (type(value) is not str or not value or len(value) > MAX_URL_LENGTH
+            or any(ord(c) <= 32 or ord(c) == 127 for c in value)
+            or "\\" in value):
+        raise SessionStopped("请求目标不可用")
+    try:
+        url = urlsplit(value)
+        if (url.scheme != "https" or url.hostname != "docs.qq.com"
+                or url.port not in (None, 443) or url.username is not None
+                or url.password is not None or url.fragment
+                or url.netloc.lower() not in ("docs.qq.com", "docs.qq.com:443")):
+            raise ValueError
+    except ValueError:
+        raise SessionStopped("请求目标不可用") from None
+    return url
+
+
 def _referer(doc: dict) -> str:
-    return str(doc.get("url") or "")
+    # 文档链接可能带临时参数；Referer 仅保留可信来源与路径。
+    value = doc.get("url") or "https://docs.qq.com/"
+    if type(value) is not str:
+        raise SessionStopped("文档地址不可用")
+    # 页面锚点不参与 HTTP Referer。请求目标自身仍禁止 fragment。
+    url = _trusted_url(value.split("#", 1)[0])
+    return urlunsplit(("https", "docs.qq.com", url.path or "/", "", ""))
 
 
-def _client(jar: dict[str, str] | None = None) -> httpx.Client:
-    return httpx.Client(headers=BASE_HEADERS, cookies=jar or {},
-                        timeout=TIMEOUT, follow_redirects=True)
+class _SessionClient:
+    """固定一次有效身份的只读 HTTP 会话，不暴露原生传输客户端。
+
+    逐请求/逐块及发布前观察管理器；不能撤回已发出的请求，也不能检测
+    两次观察之间关闭后又恢复同一票据的瞬时变化。响应票据只在内存丢弃。
+    """
+
+    def __init__(self, jar: dict[str, str] | None = None):
+        self._failure = None
+        self._closed = False
+        self._requests = self._bytes = self._decoded_bytes = self._cells = 0
+        self._order_work = 0
+        self._started = time.monotonic()
+        try:
+            self._identity = session.cookie_string()
+            current = session.parse_cookie_string(self._identity)
+            if jar is not None and (type(jar) is not dict or jar != current):
+                raise ValueError
+            # 从当前票据重建，绝不保留调用方可变字典或响应 Set-Cookie。
+            self._cookie = "; ".join(f"{name}={value}" for name, value in current.items())
+            self._cookie.encode("ascii")
+        except Exception:
+            raise IdentityChanged(_IDENTITY_UNAVAILABLE) from None
+        try:
+            self._http = httpx.Client(headers=BASE_HEADERS, timeout=TIMEOUT,
+                                      follow_redirects=False, trust_env=False, verify=True)
+        except Exception:
+            raise SessionStopped("网络会话不可用") from None
+        try:
+            self.check()
+        except Exception:
+            self.close()
+            raise
+
+    def _stop(self, error: type[SessionStopped], message: str):
+        self._failure = (error, message)
+        try:
+            self.close()
+        finally:
+            raise error(message) from None
+
+    def check(self) -> None:
+        # 也供已关闭传输后的最终 DTO 校验使用；失败身份永不恢复。
+        if self._failure is not None:
+            error, message = self._failure
+            raise error(message) from None
+        try:
+            current = session.cookie_string()
+        except Exception:
+            current = None
+        if type(current) is not str or current != self._identity:
+            self._stop(IdentityChanged, _IDENTITY_UNAVAILABLE)
+        if time.monotonic() - self._started >= MAX_SESSION_SECONDS:
+            self._stop(SessionStopped, "采集超过时限，已停止")
+
+    def close(self) -> None:
+        if not self._closed:
+            self._closed = True
+            try:
+                self._http.close()
+            except Exception:
+                raise SessionStopped("采集连接关闭失败") from None
+
+    def __enter__(self):
+        self.check()
+        if self._closed:
+            raise SessionStopped("采集会话已关闭")
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            if exc_type is None:
+                self.check()
+        finally:
+            self.close()
+
+    def _validate_tree(self, data, byte_limit=None) -> None:
+        stack = [(iter((data,)), 0)]
+        count = 0
+        text_size = 0
+        while stack:
+            iterator, depth = stack[-1]
+            try:
+                node = next(iterator)
+            except StopIteration:
+                stack.pop()
+                continue
+            count += 1
+            if byte_limit is not None:
+                if node is not None and type(node) not in (bool, int, float, str, dict, list):
+                    self._stop(SessionStopped, "请求参数不可用")
+                text_size += 1 + (len(node) if type(node) is str else 0)
+                if type(node) is dict:
+                    if any(type(key) is not str for key in node):
+                        self._stop(SessionStopped, "请求参数不可用")
+                    text_size += sum(len(key) for key in node)
+                if text_size > byte_limit or (type(node) is int and node.bit_length() > 4096):
+                    self._stop(SessionStopped, "请求参数超过限额")
+            if count > MAX_JSON_NODES or depth > MAX_JSON_DEPTH:
+                self._stop(SessionStopped, "接口数据超过结构限额")
+            if type(node) is float and not math.isfinite(node):
+                self._stop(SessionStopped, "接口数据结构不可用")
+            if type(node) is dict:
+                stack.append((iter(node.values()), depth + 1))
+            elif type(node) is list:
+                stack.append((iter(node), depth + 1))
+        self.check()
+
+    def request_json(self, method: str, url: str, doc: dict, payload=None) -> dict:
+        self.check()
+        if self._closed:
+            raise SessionStopped("采集会话已关闭")
+        try:
+            target = _trusted_url(url)
+            referer = _referer(doc)
+            if (method, target.path) not in _READ_ENDPOINTS:
+                raise SessionStopped("请求接口不可用")
+            if method == "POST":
+                if type(payload) is not dict:
+                    raise SessionStopped("请求参数不可用")
+                self._validate_tree(payload, byte_limit=MAX_REQUEST_BODY_BYTES)
+                body = json.dumps(payload, ensure_ascii=True, allow_nan=False).encode("ascii")
+                if len(body) > MAX_REQUEST_BODY_BYTES:
+                    raise SessionStopped("请求参数超过限额")
+            else:
+                body = None
+        except SessionStopped as exc:
+            self._stop(SessionStopped, str(exc))
+        except (TypeError, ValueError, RecursionError):
+            self._stop(SessionStopped, "请求参数不可用")
+        if self._requests >= MAX_REQUESTS:
+            self._stop(SessionStopped, "采集请求超过限额")
+        self._requests += 1
+        headers = {"Referer": referer, "Cookie": self._cookie}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+        remaining = MAX_SESSION_SECONDS - (time.monotonic() - self._started)
+        if remaining <= 0:
+            self._stop(SessionStopped, "采集超过时限，已停止")
+        self.check()
+        raw = bytearray()
+        try:
+            self._http.cookies.clear()
+            with self._http.stream(method, url, headers=headers, content=body,
+                                   timeout=min(TIMEOUT, remaining), follow_redirects=False) as resp:
+                self.check()
+                if 300 <= resp.status_code < 400:
+                    self._stop(SessionStopped, "接口重定向已拒绝")
+                if not 200 <= resp.status_code < 300:
+                    raise HttpError(f"HTTP {resp.status_code}")
+                mime = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+                encoding = resp.headers.get("Content-Encoding", "identity").strip().lower()
+                if mime not in _JSON_TYPES or encoding not in ("", "identity"):
+                    self._stop(SessionStopped, "接口返回格式不可用")
+                length = resp.headers.get("Content-Length")
+                if length is not None:
+                    if (len(length) > 20 or not length.isascii()
+                            or not length.isdecimal()):
+                        self._stop(SessionStopped, "接口响应长度不可用")
+                    declared = int(length)
+                    if (declared > MAX_RESPONSE_BYTES
+                            or declared + self._bytes > MAX_TOTAL_RESPONSE_BYTES):
+                        self._stop(SessionStopped, "接口响应超过限额")
+                for chunk in resp.iter_bytes():
+                    self.check()
+                    if (len(raw) + len(chunk) > MAX_RESPONSE_BYTES
+                            or self._bytes + len(chunk) > MAX_TOTAL_RESPONSE_BYTES):
+                        self._stop(SessionStopped, "接口响应超过限额")
+                    raw.extend(chunk)
+                    self._bytes += len(chunk)
+                if length is not None and len(raw) != declared:
+                    self._stop(SessionStopped, "接口响应长度不完整")
+        except SessionStopped:
+            raise
+        except Exception:  # noqa: BLE001 - 传输/读取/关闭异常都不回显底层内容
+            self.check()
+            raise HttpError("网络异常，请稍后重试") from None
+        finally:
+            self._http.cookies.clear()
+        self.check()
+        try:
+            text = bytes(raw).decode("utf-8-sig")
+            data = _load_json(t.strip_jsonp(text) if method == "GET" else text)
+        except (ValueError, RecursionError):
+            self._stop(SessionStopped, "接口返回内容不可用")
+        if type(data) is not dict:
+            self._stop(SessionStopped, "接口返回结构异常")
+        self._validate_tree(data)
+        return data
 
 
-def _get_json(client: httpx.Client, url: str, doc: dict) -> dict:
+def _client(jar: dict[str, str] | None = None) -> _SessionClient:
+    return _SessionClient(jar)
+
+
+def _get_json(client: _SessionClient, url: str, doc: dict) -> dict:
+    if not isinstance(client, _SessionClient):
+        raise SessionStopped("采集会话不可用")
+    return client.request_json("GET", url, doc)
+
+
+def _post_json(client: _SessionClient, url: str, doc: dict, payload: dict) -> dict:
+    if not isinstance(client, _SessionClient):
+        raise SessionStopped("采集会话不可用")
+    return client.request_json("POST", url, doc, payload)
+
+
+def _bounded_sheet_chunk(client: _SessionClient, chunk: dict) -> dict:
+    """先约束嵌套压缩与稠密单元格预算，再交给既有表格解码器。"""
+    client.check()
     try:
-        resp = client.get(url, headers={"Referer": _referer(doc)})
-        resp.raise_for_status()
-    except httpx.HTTPStatusError as exc:
-        raise HttpError(f"HTTP {exc.response.status_code}（{url[:80]}…）") from exc
-    except httpx.HTTPError as exc:
-        raise HttpError(f"网络错误：{exc}") from exc
-    text = t.strip_jsonp(resp.text)
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as exc:
-        raise HttpError(f"返回内容不是 JSON：{text[:120]}") from exc
-    if not isinstance(data, dict):
-        raise HttpError("接口返回结构异常（不是对象）")
-    return data
-
-
-def _post_json(client: httpx.Client, url: str, doc: dict, payload: dict) -> dict:
-    try:
-        resp = client.post(url, json=payload, headers={"Referer": _referer(doc)})
-        resp.raise_for_status()
-    except httpx.HTTPStatusError as exc:
-        raise HttpError(f"HTTP {exc.response.status_code}（{url[:80]}…）") from exc
-    except httpx.HTTPError as exc:
-        raise HttpError(f"网络错误：{exc}") from exc
-    try:
-        data = json.loads(resp.text)
-    except json.JSONDecodeError as exc:
-        raise HttpError(f"返回内容不是 JSON：{resp.text[:120]}") from exc
-    if not isinstance(data, dict):
-        raise HttpError("接口返回结构异常（不是对象）")
-    return data
+        if type(chunk) is not dict:
+            raise ValueError
+        blob = chunk.get("smartsheet")
+        if not blob:
+            return chunk
+        if type(blob) is str:
+            if blob.lstrip()[:1] in ("[", "{"):
+                raw = blob.encode("utf-8")
+            else:
+                compressed = base64.b64decode(blob + "=" * (-len(blob) % 4), validate=True)
+                decoder = zlib.decompressobj()
+                raw = decoder.decompress(compressed, MAX_DECODED_BYTES + 1)
+                if not decoder.eof or decoder.unconsumed_tail or decoder.unused_data:
+                    raise ValueError
+            if (len(raw) > MAX_DECODED_BYTES
+                    or client._decoded_bytes + len(raw) > MAX_TOTAL_DECODED_BYTES):
+                raise ValueError
+            client._decoded_bytes += len(raw)
+            data = _load_json(raw.decode("utf-8"))
+        else:
+            data = blob
+        client._validate_tree(data)
+        blocks = data[0] if type(data) is list and data and type(data[0]) is list else data
+        if type(blocks) is not list:
+            raise ValueError
+        fields = records = 0
+        field_order = record_order = 0
+        for block in blocks:
+            if type(block) is not dict:
+                raise ValueError
+            body = t.deep_unkey(block.get("c"))
+            if type(body) is not dict:
+                continue
+            if str(block.get("t")) == "3005":
+                parsed_fields, _, views = t.parse_meta_block({"c": body})
+                fields = len(parsed_fields)
+                for view in views:
+                    for key in ("fieldOrder", "recordOrder"):
+                        order = view.get(key) or []
+                        if (type(order) is not list or any(type(item) is not str for item in order)
+                                or len(set(order)) != len(order)):
+                            raise ValueError
+                field_order = max((len(v.get("fieldOrder") or []) for v in views), default=0)
+                record_order = max((len(v.get("recordOrder") or []) for v in views), default=0)
+            elif str(block.get("t")) == "3028":
+                parsed_records, _ = t.parse_records_block({"c": body})
+                records = len(parsed_records)
+        # 既有解析器保留视图顺序里的重复项，因此按最坏输出乘积计费。
+        cells = (fields + field_order) * (records + record_order)
+        if cells > MAX_SHEET_CELLS or client._cells + cells > MAX_TOTAL_SHEET_CELLS:
+            raise ValueError
+        # 空记录/空字段的乘积为零，仍须约束既有列表 membership 的二次工作量。
+        order_work = (fields * max(fields, field_order)
+                      + records * max(records, record_order))
+        if (fields > MAX_SHEET_FIELDS or field_order > MAX_SHEET_FIELDS * 2
+                or records > MAX_SHEET_RECORDS or record_order > MAX_SHEET_RECORDS
+                or order_work > MAX_SHEET_ORDER_WORK
+                or client._order_work + order_work > MAX_TOTAL_SHEET_ORDER_WORK):
+            raise ValueError
+        client._cells += cells
+        client._order_work += order_work
+        client.check()
+        return {**chunk, "smartsheet": blocks}
+    except SessionStopped:
+        raise
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, zlib.error):
+        client._stop(SessionStopped, "表格数据不可用或超过解码限额")
 
 
 def _client_vars(data: dict) -> dict:
@@ -105,14 +498,15 @@ def _collab_vars(data: dict) -> dict:
     return _client_vars(data).get("collab_client_vars") or {}
 
 
-def doc_skeleton(client: httpx.Client, doc: dict, retries: int = 1) -> dict:
+@_response_boundary
+def doc_skeleton(client: _SessionClient, doc: dict, retries: int = 1) -> dict:
     """文档骨架：返回 rev / 工作表清单 / padId / domainId / 标题。
 
     大文档首次可能返回空 header，表格同步传 retries=4 多等几轮；
     指标采集只需要 padId，重试 1 次即可。
     """
     key = doc.get("key") or t.doc_key_of(doc.get("url"))
-    url = t.API_BASE.format(key=key)
+    url = t.API_BASE.format(key=quote(str(key or ""), safe=""))
     last: dict = {}
     for attempt in range(max(1, retries)):
         if attempt:
@@ -141,34 +535,36 @@ def doc_skeleton(client: httpx.Client, doc: dict, retries: int = 1) -> dict:
 
 # ==================== 指标（浏览量 / 成员数 / 已查看人数） ====================
 
-def _members(client: httpx.Client, doc: dict, pad_id: str, xsrf: str) -> int:
+@_response_boundary
+def _members(client: _SessionClient, doc: dict, pad_id: str, xsrf: str) -> int:
     if not xsrf:
-        raise HttpError("缺少 xsrf（TOK），腾讯文档登录态可能已失效")
-    data = _post_json(client, f"{GET_COUNT_URL}?u=&xsrf={xsrf}", doc,
+        raise IdentityChanged(_IDENTITY_UNAVAILABLE)
+    data = _post_json(client, f"{GET_COUNT_URL}?{urlencode({'u': '', 'xsrf': xsrf})}", doc,
                       {"pad_id": pad_id})
     if data.get("retcode") not in (0, None):
-        raise HttpError(f"成员数接口失败：{data.get('msg') or data.get('retcode')}")
-    count = (data.get("result") or {}).get("count")
-    if not isinstance(count, int):
-        raise HttpError("成员数接口没有返回 count")
-    return count
+        raise HttpError("成员数接口拒绝访问")
+    result = data["result"]
+    if type(result) is not dict:
+        raise SessionStopped("成员数结构不可用")
+    return _integer(result["count"])
 
 
-def _browse_metrics(client: httpx.Client, doc: dict, domain_id: str,
+@_response_boundary
+def _browse_metrics(client: _SessionClient, doc: dict, domain_id: str,
                     pad_id: str, xsrf: str) -> tuple[int | None, int | None]:
     if not xsrf:
-        raise HttpError("缺少 xsrf（TOK），腾讯文档登录态可能已失效")
-    url = (f"{BROWSER_LIST_URL}?u=&domain_id={domain_id}&pad_id={pad_id}"
-           f"&start=0&limit=15&xsrf={xsrf}&t={int(time.time() * 1000)}")
+        raise IdentityChanged(_IDENTITY_UNAVAILABLE)
+    url = f"{BROWSER_LIST_URL}?{urlencode({'u': '', 'domain_id': domain_id, 'pad_id': pad_id, 'start': 0, 'limit': 15, 'xsrf': xsrf, 't': int(time.time() * 1000)})}"
     data = _get_json(client, url, doc)
     code = data.get("retcode", data.get("ret"))
     if code not in (0, None):
-        raise HttpError(f"浏览记录接口失败：{data.get('msg') or code}")
+        raise HttpError("浏览记录接口拒绝访问")
     views, readers = data.get("views"), data.get("total")
-    return (int(views) if isinstance(views, (int, float)) else None,
-            int(readers) if isinstance(readers, (int, float)) else None)
+    return (_integer(views) if views is not None else None,
+            _integer(readers) if readers is not None else None)
 
 
+@_response_boundary
 def collect_metrics(docs: list[dict], on_status=None) -> list[dict]:
     """纯 HTTP 采集浏览量 / 成员数 / 已查看人数。"""
     if not docs:
@@ -176,10 +572,11 @@ def collect_metrics(docs: list[dict], on_status=None) -> list[dict]:
     jar = _cookie_jar()
     xsrf = _xsrf(jar)
     if not xsrf:
-        raise RuntimeError("腾讯文档登录态缺失或已失效：请到「Cookie 管理器」重新登录")
+        raise IdentityChanged("需要登录")
     results: list[dict] = []
     with _client(jar) as client:
         for i, doc in enumerate(docs, start=1):
+            client.check()
             name = doc.get("name") or doc.get("key")
             _emit(on_status, f"（{i}/{len(docs)}）正在读取指标：{name}")
             key = doc.get("key") or t.doc_key_of(doc.get("url"))
@@ -194,11 +591,15 @@ def collect_metrics(docs: list[dict], on_status=None) -> list[dict]:
                 errors: list[str] = []
                 try:
                     members = _members(client, doc, pad_id, xsrf)
+                except SessionStopped:
+                    raise
                 except Exception as exc:  # noqa: BLE001 - 指标允许单边缺失
                     errors.append(f"成员数：{exc}")
                 try:
                     views, readers = _browse_metrics(
                         client, doc, sk["domain_id"], pad_id, xsrf)
+                except SessionStopped:
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     errors.append(f"浏览记录：{exc}")
                 if members is None and views is None:
@@ -210,28 +611,43 @@ def collect_metrics(docs: list[dict], on_status=None) -> list[dict]:
                     source += "；" + "；".join(errors)
                 base.update(ok=True, views=views, members=members, readers=readers,
                             source=source, title=sk.get("title") or name)
+            except SessionStopped:
+                raise
             except Exception as exc:  # noqa: BLE001 - 单文档失败继续其余文档
                 base["error"] = str(exc)
             results.append(base)
+    client.check()
     return results
 
 
 # ==================== 表格（骨架 → 逐表 → 解码） ====================
 
-def _fetch_sheet(client: httpx.Client, doc: dict, tab: dict) -> dict:
+@_response_boundary
+def _fetch_sheet(client: _SessionClient, doc: dict, tab: dict) -> dict:
     """纯 HTTP 分段拉取一张表，结构与非 HTTP 版 tables._fetch_sheet 一致。"""
     key = doc.get("key") or t.doc_key_of(doc.get("url"))
-    base = t.API_BASE.format(key=key)
+    base = t.API_BASE.format(key=quote(str(key or ""), safe=""))
     columns = None
     merged: dict[str, dict] = {}
     expected = None
     start = 0
     for _ in range(60):  # 60 批 × BATCH 行，足够兜住超大表
-        url = f"{base}&tab={tab['id']}&startrow={start}&endrow={start + t.BATCH}"
+        url = f"{base}&{urlencode({'tab': tab['id'], 'startrow': start, 'endrow': start + t.BATCH})}"
         data = _get_json(client, url, doc)
         cc = _collab_vars(data)
-        chunk = (cc.get("initialAttributedText") or {}).get("text", [{}])[0]
-        part = t.parse_chunk(chunk, tab)
+        chunks = cc["initialAttributedText"]["text"]
+        if type(chunks) is not list or not chunks or type(chunks[0]) is not dict:
+            raise SessionStopped("表格数据结构不可用")
+        chunk = chunks[0]
+        if "smartsheet" not in chunk:
+            raise SessionStopped("表格数据结构不可用")
+        expected = _integer(chunk["max_row"])
+        chunk = _bounded_sheet_chunk(client, chunk)
+        try:
+            part = t.parse_chunk(chunk, tab)
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            client._stop(SessionStopped, "表格数据结构不可用")
+        client.check()
         if columns is None:
             columns = part["columns"]
         for pos, row in enumerate(part["rows"]):
@@ -240,7 +656,8 @@ def _fetch_sheet(client: httpx.Client, doc: dict, tab: dict) -> dict:
 
         max_row = chunk.get("max_row")
         last = chunk.get("end_row_index")
-        expected = int(max_row) if max_row is not None else None
+        expected = _integer(max_row)
+        last = _integer(last, minimum=-1) if last is not None else None
         if not part["rows"] or last is None:
             break
         if expected is not None and int(last) + 1 >= expected:
@@ -253,6 +670,7 @@ def _fetch_sheet(client: httpx.Client, doc: dict, tab: dict) -> dict:
             "expected_rows": expected}
 
 
+@_response_boundary
 def collect_tables(docs: list[dict], on_status=None,
                    known_revs: dict[str, str] | None = None,
                    force: bool = False) -> list[dict]:
@@ -264,11 +682,14 @@ def collect_tables(docs: list[dict], on_status=None,
     results: list[dict] = []
     with _client(jar) as client:
         for doc in docs:
+            client.check()
             name = doc.get("name") or doc.get("key")
             key = doc.get("key") or t.doc_key_of(doc.get("url"))
             _emit(on_status, f"读取文档版本：{name}")
             try:
                 sk = doc_skeleton(client, doc, retries=4)
+            except SessionStopped:
+                raise
             except HttpError as exc:
                 results.append({"doc_key": key, "name": name, "ok": False,
                                 "error": str(exc), "sheets": [], "skipped": []})
@@ -299,6 +720,8 @@ def collect_tables(docs: list[dict], on_status=None,
                 _emit(on_status, f"读取表格 {tab.get('name')}（{index}/{total}）")
                 try:
                     sheet = _fetch_sheet(client, doc, tab)
+                except SessionStopped:
+                    raise
                 except HttpError as exc:
                     sheets = None
                     results.append({"doc_key": key, "name": name, "ok": False,
@@ -312,8 +735,10 @@ def collect_tables(docs: list[dict], on_status=None,
 
             # 关联字段（类型 18/21）存的是对方 recordId，要等全部表到齐再翻译成名称
             t.resolve_links(sheets)
+            client.check()
             results.append({"doc_key": key, "name": name, "ok": True, "rev": rev,
                             "unchanged": False, "sheets": sheets, "skipped": skipped})
+    client.check()
     return results
 
 

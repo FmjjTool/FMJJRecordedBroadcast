@@ -2,6 +2,26 @@
 
 日期：2026-11-30（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：腾讯文档共享 HTTP collector 身份固定（2026-11-30）
+
+本批限定 `tcdoc/http_api.py`、`browse.py`、`members.py`、`revision.py`。前批已切断旧快照授权与回写；本批继续处理单个 HTTP client/collector 的缓存身份和传输边界。SEC-17 仍为部分完成，不把单个 client 的绑定称为整个 job、图片池或浏览器持续请求的身份生命周期。
+
+| 接口/实际调用链 | 适用风险及执行边界 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| 五个 collector → `_client / _SessionClient` → `_get_json / _post_json` | 构造时绑定当前有效原始票据，显式 jar 必须与当前票一致；复制字典、固定 Cookie 头，逐请求/逐响应块/解析后/DTO 返回前复验。匿名固定匿名；观察到关闭、清除、过期或换号后永久停止，不能恢复旧票继续。响应 Set-Cookie 仅在内存丢弃，不回写。 | 主74/74、独立69/69，涵盖构造/请求/响应/小块/迟到转换时换号，匿名不升级，调用方 jar 与响应 jar 污染拒绝，失败 client 不再产生 I/O；客户端与流均收尾。 | 只比较观察点的当前票据；不能撤回已发出请求或检测两次观察间恢复同一票据的 ABA。跨 collector/job、并发任务及 images/browser 未接入。 |
+| 共享传输 → 六个只读 method/path | 仅 HTTPS docs.qq.com:443，拒绝伪主机、userinfo、非默认端口、控制字符、反斜杠、fragment；只允许现有六组 GET/POST。TLS 开启、禁环境代理和自动跳转，Referer 去 query/fragment；查询值和 key 编码。限制请求数、URL/POST 字节、时限、单次/累计响应；只收指定 MIME 与 identity 编码，错误不含底层异常/URL/响应正文。 | 六组合法目标、非法协议/域/端口/路径、跳转、响应票据、MIME/编码/长度/截断、字节/请求/时限恰界与超界拒绝；原64KiB聚合拖延逐块时限检查的红测保留，同断言最终通过。 | MockTransport 不等于真实 DNS/TLS/慢网络；拒绝 gzip/其它编码及未知结构，真实平台兼容未验。同步 I/O/解析不能任意抢占，900秒是观察与传输预算，不是全任务硬截止。 |
+| `doc_skeleton / _fetch_sheet` → GET `/dop-api/opendoc` → 既有表格纯函数 | 结构转换错误固定化；表格要求显式 text/smartsheet/max_row，不能缺字段假空。JSON 在 loads 前扫描深度/节点，拒绝重复键/非有限数；内层 base64/zlib 有界解码且拒绝截断/尾随。字段/记录/唯一字符串顺序列表、稠密 cells 及二次 membership 工作量分别计费。 | 主边界矩阵；独立从真实 tables 源码 AST 抽取无 I/O 解析/render 函数接线，正常 inline/压缩和显式空表成功，结构/压缩炸弹/空维度/重复order拒绝；超节点/深度时 loads 调用为0。直接结构失败后 client 永久关闭并拒绝后续请求。 | 真实 tables 模块/存储与 resolve_links 未整链运行。options/users/lookup/render_cell/关联展开的最终字符串字节预算未闭环，继续记 SEC-11；不称全内存/CPU沙箱。 |
+| `_members` → POST `/api/permission/collaboration/get_count`；`_browse_metrics / browse.collect` → GET `/cgi-bin/online_docs/browser_list` | 指标 result/count、浏览 operaters=list(dict)、分页 next 校验；指标计数拒绝 bool/负数/小数/超范围，缺失可选 views/readers 仍为 None。SessionStopped 穿透单边部分成功；服务端 msg 不进入错误。 | 原非法计数与结构失败未毒化共17失败子项，最终同断言通过；合法指标/浏览翻页/空列表、结构和数值秘密字符串、失败后无新 I/O 均验。 | 其它成功业务字符串不据此称全面脱敏；浏览计数及展示字段的全部语义不等于全平台契约验收。 |
+| `members.collect` → POST `/api/collaboratorsearch/list` | result/total/collaborators/cursor 类型与限额；不足 total 且空页/游标提前结束，或100页耗尽仍不完整时停止，不返回可交给 save 的部分名单。 | 合法0人/1人/两页、缺result/字段、非法total/cursor、提前结束和100页耗尽拒绝；无真实保存/旧成员失活副作用。 | 未修改 save/DB；不证明上游 total 永远准确或成员不在分页间变化。 |
+| `revision.collect / _fetch_page / _login_user` → GET `/dop-api/get/history`、`/cgi-bin/online_docs/user_info` | history/items/pages 必需结构和页数预算；身份/安全失败穿透历史重试及可选用户名读取，不吞成空附加信息；retcode固定错误。 | 正常/空历史、分页/重试、缺结构/非法pages、用户名阶段换号及异常不含虚构秘密标记；最终返回前再核身份。 | 未验完整修订存储/导出、真实服务权限与账号；既有单项兼容解析不等于全字段契约已重写。 |
+
+- 默认预算：单次原始/内层解码各32MiB，累计各256MiB；4096请求、900秒观察预算、POST 1MiB、URL 128KiB；JSON 64层/500000节点（不计对象键）。单表512字段/10000记录/1000000 cells，累计2000000 cells；order工作量单表30000000、累计120000000。POST编码前先校验精确类型/树和字符下限预算，再核实际编码字节。
+- 最终证据：`_smoking/security9_20261130_tcdoc_identity/`。主 `tests_by_agent/final_report.json` 为74/74（原版同组192失败断言、0errors）；独立 `boundaries_by_agent/final_report.json` 为69/69（原版同组193失败子项、0errors）；中间滴流/结构/数值失败报告保留，不累加重叠测试作为全软件覆盖率。`review_by_agent/final_review.md` 与 `final_probe_results.json` 独立复验限定结论；`frozen_verification.json` 读回源码/通过副本一致及AST/内存编译。
+- 最终 SHA-256：http_api=`7f71a1a5edc991861db3877a8568ddf231492d8e6b6879bebf70c5fc9d83138e`；browse=`1a0744e9066c5193c37e7fb664a0d199f8a3e11cf477532e4793c11d1b1f3459`；members=`a528b12c89bf06ba9fd02deb9c715742f3c4bedeafbcd377275d077433ef5859`；revision=`ebf06e89ffc775c49a178a4845131d68b8abdd1807ba79be611123082bb17812`。
+- 隔离：只选定源码副本、虚构 session/config/auth/记录及独立 config/download/logs/AppData/temp；真实 httpx 只经 MockTransport。主395次请求、218客户端/394响应流在兜底清理前全部关闭；独立315响应流/207传输全部关闭，无越界、真实网络或业务子进程事件。无真实凭据/快照读写、无线上腾讯请求/写回、无用户实例启停。
+- 清理：所有者释放的两个成功副本及七个空隔离目录，预检共8文件/71子目录/9顶层目录/158553字节，无reparse/跟踪/占用。首次原生删除在CreateProcess前被自动审批 `blocked by policy` 拒绝，实际删除0，9目标只读确认仍在；未重试/换工具，不触碰前批拒删目录。harness、原版、红测、中间失败及最终报告全部保留。
+- 继续未完成：job跨collector/并发身份、images线程池、已开browser持续请求、ABA观察窗口、Cookie-only/localStorage站内兼容；SEC-11最终渲染/关联输出字节、全日志/成功DTO脱敏及全任务/磁盘配额；真实平台、实际构建/发行扫描和完整GUI。
+
 ## 追加现行状态：腾讯文档旧快照授权与回写（2026-11-30）
 
 本批限定 `tcdoc/session.py`、`collector.py`、`tables.py`、`job.py`，修复旧快照复活、身份叠加和业务回写链。下方“尚未修复”的快照观察保留为当时记录，由本节限定结论取代；SEC-17 仍有长任务身份失效及真实平台兼容尾项，不记为腾讯文档全链安全完成。
@@ -66,7 +86,7 @@
 | I-20 四网盘普通下载/本地落盘 | HTTPS/DNS/IP/TLS/逐跳凭据、代理拒绝、响应/重试/总量/时限；网络129、本地链接/元数据/替换保旧9通过 | 未知CDN、HTTP、代理、需CDN账户Cookie的115路径拒绝；无真实平台兼容，其它列表/账户/上传API未覆盖 |
 | SEC-15 打包隐私扫描 | f482b386：大小写/profile/高置信内容/一层ZIP有界扫描；75项中73通过/2权限跳过，376源码兼容及补充24通过 | 非完整构建；不识别任意秘密或PE/PYZ/模型内层 |
 | SEC-14/16 依赖及组件消费者 | 既有trust38、组件消费者29、代理安装器70通过/3权限跳过、离线pip/构建17、依赖进程9、代理执行链28及设置离屏5状态；第五批新增57个固定wheel完整复验与真实隔离离线安装、pip check、30模块导入和7项最小功能通过；26直接依赖/53有效依赖边核对及9705个安装文件内容比对通过，详见供应链审计现行节 | 全应用及其它平台/原生推理/工具链/许可未完成；冷缓存网络预取超时，不能声称自动全量下载时限通过；安装内容核对不覆盖66条排除记录、pip生成/额外文件或宿主；CLIP/browser自动下载与FULL拒绝；proxy API/网络/进程整体仍非本次闭环范围 |
-| I-10 腾讯文档快照 | 本批已切断旧快照授权/预载/自动补登记/业务回写，当前管理票唯一授权；主26、独立32、退役9及管理器2条链通过，见最上方现行节 | 已开 context/HTTP 缓存 jar 即时失效、Cookie-only 站内兼容未验；真实Cookie/快照/旧副本保持原样，不修改、删除、迁移或复制测试 |
+| I-10 腾讯文档快照及HTTP身份 | 已切断旧快照授权/预载/自动补登记/业务回写；本批单个共享HTTP client固定当前身份、逐请求/块/返回复验并永久停止，六接口与传输/解析边界主74、独立69通过，见最上方现行节 | job跨collector/并发、图片池、已开browser持续请求、ABA与Cookie-only站内兼容未验；渲染输出字节预算未闭环。真实Cookie/快照/旧副本保持原样，不修改、删除、迁移或复制测试 |
 
 I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为已验收。579份Python源码AST通过只代表语法检查。测试使用_smoking下选定源码副本、虚构数据、独立目录及自有回环端口/进程；通过数不能相加当全软件覆盖率。详细命令、结果与Git记录见唯一当日总结。
 
