@@ -15,7 +15,7 @@ import re
 import time
 
 from PySide6.QtCore import Qt, QTimer, QAbstractTableModel
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog,
     QDialogButtonBox, QCompleter, QFormLayout, QFrame, QHBoxLayout,
@@ -687,39 +687,49 @@ class TcDocBridgePanel(QWidget):
         tb.setContentsMargins(10, 8, 10, 8)
         tb.setSpacing(8)
 
-        row1 = QHBoxLayout()
-        row1.setSpacing(8)
-        row1.addWidget(_caption("表格"))
+        filter_bar = QWidget(toolbar)
+        row1 = common.FlowLayout(filter_bar, spacing=8, center_items=True)
+        self._filter_layout = row1
+
+        def add_filter(label, widget):
+            group = QWidget(filter_bar)
+            group_layout = QHBoxLayout(group)
+            group_layout.setContentsMargins(0, 0, 0, 0)
+            group_layout.setSpacing(6)
+            group_layout.addWidget(_caption(label))
+            group_layout.addWidget(widget)
+            row1.addWidget(group)
+
         self.target_combo = QComboBox()
         self.target_combo.setMinimumWidth(320)
+        self.target_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.target_combo.setMinimumContentsLength(18)
         self.target_combo.setToolTip("已同步到本地的腾讯表格；歌曲片段仅预览本地快照")
         self.target_combo.currentIndexChanged.connect(self._on_target_changed)
-        row1.addWidget(self.target_combo, 2)
+        add_filter("表格", self.target_combo)
 
-        row1.addWidget(_caption("时间"))
         self.days_combo = QComboBox()
         for label, days in _DAYS:
             self.days_combo.addItem(label, days)
         self.days_combo.setFixedWidth(110)
         self.days_combo.currentIndexChanged.connect(self._on_days_changed)
-        row1.addWidget(self.days_combo)
+        add_filter("时间", self.days_combo)
 
-        row1.addWidget(_caption("账号"))
         self.account_btn = QPushButton("全部")
         self.account_btn.setProperty("menuButton", True)
         self.account_btn.setMinimumWidth(120)
         self.account_btn.setToolTip("勾选要比对的发布账号；默认只比对腾讯表出现过的账号")
         self._account_menu = QMenu(self.account_btn)
         self.account_btn.setMenu(self._account_menu)
-        row1.addWidget(self.account_btn)
+        add_filter("账号", self.account_btn)
 
         # 合作方过滤：名单之外的账号只收录提到关键词的作品（默认启用，可在弹窗改关键词）
-        self.partner_filter_btn = QPushButton("合作方过滤")
-        self.partner_filter_btn.setToolTip(
+        self.partner_filter_action = QAction("合作方过滤", self)
+        self.partner_filter_action.setToolTip(
             "配置合作方账号的收录口径：腾讯表「发布账号」名单之外的账号，"
             "只保留标题或正文提到关键词的作品；可关闭或修改关键词。")
-        self.partner_filter_btn.clicked.connect(self._edit_partner_filter)
-        row1.addWidget(self.partner_filter_btn)
+        self.partner_filter_action.triggered.connect(
+            lambda _checked=False: self._edit_partner_filter())
 
         # 直播记录专用：主播多选 + 重复处理策略（仅 profile=lives 时可见）
         self.live_account_btn = QPushButton("主播：全部")
@@ -744,94 +754,81 @@ class TcDocBridgePanel(QWidget):
         self.dup_combo.setVisible(False)
         self.dup_combo.currentIndexChanged.connect(self._on_dup_mode_changed)
         row1.addWidget(self.dup_combo)
-        tb.addLayout(row1)
+        tb.addWidget(filter_bar)
 
         row2 = QHBoxLayout()
         row2.setSpacing(8)
 
-        self.compare_btn = QPushButton("重新比对")
+        self.compare_btn = QPushButton("重新扫描待处理项")
+        self.compare_btn.setToolTip("按当前表格、时间和账号筛选重新扫描本地校验结果与表格快照")
         self.compare_btn.clicked.connect(lambda: self.refresh(reload_targets=True))
         row2.addWidget(self.compare_btn)
 
-        self.refresh_sync_btn = QPushButton("同步前刷新")
+        self.refresh_sync_btn = QPushButton("刷新上传校验")
         self.refresh_sync_btn.setToolTip(
-            "上传前必须先刷新，保证数据清洁：\n"
-            "1) 采集平台资料（信息获取 + 网媒账号追踪）\n"
-            "2) 重新拉取一遍腾讯文档表格快照\n"
-            "三步都成功后「上传到腾讯文档」才可用；上传完成或超过 60 分钟后需重新刷新。")
+            "上传前刷新平台资料并重新读取腾讯表格快照；全部成功后开放 60 分钟写入窗口，"
+            "上传完成后需要重新刷新。")
         self.refresh_sync_btn.clicked.connect(self._refresh_before_sync)
         row2.addWidget(self.refresh_sync_btn)
 
-        # 免校对模式：上传不再强制「同步前刷新」，直接推送本地数据（用户 2026-11-23 要求）
-        from toolbox import sync_refresh as sync_refresh_module
-        self.skip_refresh_box = QCheckBox("免校对模式")
-        self.skip_refresh_box.setToolTip(
-            "开启后批量上传与右键单行上传不再要求先「同步前刷新」，"
-            "直接用当前本地数据推送；资产页单条上传也会跳过自动刷新。\n"
-            "适合只补少量已确认的新作品；写回以仅新增为主，"
-            "线下活动已存在行只追加「宣传图」图片。")
-        self.skip_refresh_box.setChecked(sync_refresh_module.bypass_enabled())
-        self.skip_refresh_box.clicked.connect(self._on_skip_refresh_toggled)
-        row2.addWidget(self.skip_refresh_box)
-
-        # 直播记录 API 写回：只构造 payload 预览，不发送请求（默认不真实写入）
-        self.api_preview_btn = QPushButton("预览 API 写回")
-        self.api_preview_btn.setToolTip(
-            "只把待补行编码成腾讯文档 OpenAPI 的 payload 供核对：不发送请求、"
-            "不写入任何数据。真实写回需用户明确同意后在真机执行。")
-        self.api_preview_btn.setVisible(False)
-        self.api_preview_btn.clicked.connect(self._preview_live_api)
-        row2.addWidget(self.api_preview_btn)
-
-        # 单条直播也先进入同一个校对窗口。
-        self.api_write_btn = QPushButton("校对首条直播…")
-        self.api_write_btn.setToolTip(
-            "把清单第一条真实写入直播记录表并立即读回校验：只写 1 条，"
-            "写完后「同步前刷新」凭证作废，需要重新刷新才能再写。")
-        self.api_write_btn.setVisible(False)
-        self.api_write_btn.clicked.connect(self._write_single_live)
-        row2.addWidget(self.api_write_btn)
-
+        # 本地校对层的字段与逐行核对结果交给中间层处理，保持在主流程中。
         self.field_map_btn = QPushButton("校对字段…")
         self.field_map_btn.setToolTip(
-            "把当前目标表和内存候选行交给校对页，核对来源、字段规则与逐行最终值。")
+            "打开独立校对窗口，核对来源、字段规则和逐行最终值，再交给中间层。")
         self.field_map_btn.clicked.connect(self._open_field_map)
         row2.addWidget(self.field_map_btn)
 
-        self.manual_btn = QPushButton("手动录入")
-        self.manual_btn.setToolTip(
-            "为当前表新增待复制行；线下活动还可在录入窗口内补充已有活动歌单。"
-            "图片列请用「复制图片」或到腾讯文档里补。")
-        self.manual_btn.clicked.connect(self._manual_entry)
-        row2.addWidget(self.manual_btn)
-
-        row2.addStretch(1)
-
-        self.copy_btn = QPushButton("复制全部（TSV）")
-        self.copy_btn.setToolTip("复制全部待同步行（不含表头），到腾讯文档表格末尾粘贴")
-        self.copy_btn.setEnabled(False)
-        self.copy_btn.clicked.connect(self._copy)
-        row2.addWidget(self.copy_btn)
-
-        self.history_btn = QPushButton("推送历史")
-        self.history_btn.setToolTip(
-            "查看程序每次写入腾讯文档的记录：按表汇总新增/跳过/图片与最近推送时间；"
-            "只读，不影响表格数据")
-        self.history_btn.clicked.connect(self._open_push_history)
-        row2.addWidget(self.history_btn)
+        # 低频配置与维护入口统一收在「更多操作」，不改变各自行为。
+        from toolbox import sync_refresh as sync_refresh_module
+        self.skip_refresh_action = QAction("免校对模式", self)
+        self.skip_refresh_action.setCheckable(True)
+        self.skip_refresh_action.setChecked(sync_refresh_module.bypass_enabled())
+        self.skip_refresh_action.setToolTip(
+            "开启后跳过中间层上传前刷新门禁，直接使用当前本地数据；过期快照可能漏判重复。")
+        self.skip_refresh_action.toggled.connect(self._on_skip_refresh_toggled)
+        self.manual_action = QAction("手动录入…", self)
+        self.manual_action.setVisible(False)
+        self.manual_action.triggered.connect(lambda _checked=False: self._manual_entry())
+        self.copy_action = QAction("复制全部（TSV）", self)
+        self.copy_action.setToolTip("复制全部待同步行（不含表头），供手工粘贴")
+        self.copy_action.setEnabled(False)
+        self.copy_action.triggered.connect(lambda _checked=False: self._copy())
+        self.history_action = QAction("推送历史", self)
+        self.history_action.triggered.connect(lambda _checked=False: self._open_push_history())
+        self.api_preview_action = QAction("预览 API 写回", self)
+        self.api_preview_action.setVisible(False)
+        self.api_preview_action.setToolTip("只生成直播记录写回预览，不发送请求")
+        self.api_preview_action.triggered.connect(lambda _checked=False: self._preview_live_api())
+        self.api_write_action = QAction("校对首条直播…", self)
+        self.api_write_action.setVisible(False)
+        self.api_write_action.triggered.connect(lambda _checked=False: self._write_single_live())
+        self.more_btn = QPushButton("更多操作")
+        self.more_btn.setProperty("menuButton", True)
+        self.more_menu = QMenu(self.more_btn)
+        self.more_menu.addAction(self.partner_filter_action)
+        self.more_menu.addAction(self.skip_refresh_action)
+        self.more_menu.addSeparator()
+        self.more_menu.addAction(self.manual_action)
+        self.more_menu.addAction(self.copy_action)
+        self.more_menu.addAction(self.history_action)
+        self.more_menu.addSeparator()
+        self.more_menu.addAction(self.api_preview_action)
+        self.more_menu.addAction(self.api_write_action)
+        self.more_btn.setMenu(self.more_menu)
 
         self.upload_btn = QPushButton("上传到腾讯文档")
         self.upload_btn.setProperty("variant", "primary")
         self.upload_btn.setToolTip(
-            "把清单中勾选的记录连同本地图片上传到腾讯文档（官方动态 / 直播记录可新增，"
-            "完整歌曲仅新增、不改不删；线下活动新增行会写入本地封面/宣传图，"
-            "已存在活动只追加「宣传图」图片；需在弹窗里确认勾选）")
+            "将勾选的官方动态或直播记录送入独立校对窗口；"
+            "核对最终值并实时比对后确认写入。其它目标仅供本地预览与复制。")
         self.upload_btn.setEnabled(False)
         self.upload_btn.clicked.connect(self._open_upload)
+        row2.addStretch(1)
+        row2.addWidget(self.more_btn)
         row2.addWidget(self.upload_btn)
         tb.addLayout(row2)
         layout.addWidget(toolbar)
-        self._refresh_partner_btn()
+        self._refresh_partner_action()
 
         self.song_search_row = QWidget(self)
         search_layout = QHBoxLayout(self.song_search_row)
@@ -1006,13 +1003,13 @@ class TcDocBridgePanel(QWidget):
         self.summary_note.setText(note)
         self.summary_note.setVisible(bool(note))
 
-    def _refresh_partner_btn(self) -> None:
-        """按钮直接显示过滤当前是否生效，避免用户点开才知道。"""
+    def _refresh_partner_action(self) -> None:
+        """菜单项显示过滤当前是否生效。"""
         try:
             enabled = bool(load_convert_config().get("tcdoc_bridge_partner_filter", True))
         except Exception:  # noqa: BLE001 - 配置读不到时按默认启用显示
             enabled = True
-        self.partner_filter_btn.setText(
+        self.partner_filter_action.setText(
             "合作方过滤：已启用" if enabled else "合作方过滤：已关闭")
 
     def _close(self) -> None:
@@ -1178,14 +1175,14 @@ class TcDocBridgePanel(QWidget):
         lives = profile == "lives"
         fragments = profile == "fragments"
         readonly = profile in ("events", "merch", "lives", "fragments")
-        self.manual_btn.setVisible(bool(target) and not fragments)
+        self.manual_action.setVisible(bool(target) and not fragments)
         self.field_map_btn.setVisible(bool(target) and not fragments)
-        self.compare_btn.setText("刷新快照" if fragments else "重新比对")
-        self.partner_filter_btn.setVisible(profile == "posts")
+        self.compare_btn.setText("刷新快照" if fragments else "重新扫描待处理项")
+        self.partner_filter_action.setVisible(profile == "posts")
         self.live_account_btn.setVisible(lives)
         self.dup_combo.setVisible(lives)
-        self.api_preview_btn.setVisible(lives)
-        self.api_write_btn.setVisible(lives)
+        self.api_preview_action.setVisible(lives)
+        self.api_write_action.setVisible(lives)
         if lives:
             self._load_live_accounts()
         if songs and not self._songs_mode:
@@ -1296,7 +1293,7 @@ class TcDocBridgePanel(QWidget):
         self._fill_table([], list(bridge.song_columns()), append_images=False)
         self._show_table()
         self.compare_btn.setEnabled(False)
-        self.copy_btn.setEnabled(False)
+        self.copy_action.setEnabled(False)
         self.upload_btn.setEnabled(False)
         self.copy_images_btn.setEnabled(False)
         self.copy_row_btn.setEnabled(False)
@@ -1318,7 +1315,7 @@ class TcDocBridgePanel(QWidget):
             return
         singer = self.song_singer_edit.text().strip() or "封茗囧菌"
         self.song_search_btn.setEnabled(False)
-        self.copy_btn.setEnabled(False)
+        self.copy_action.setEnabled(False)
         self.copy_row_btn.setEnabled(False)
         self._clear_bili_combo()
         self._set_summary(f"正在检索五平台 + B站：{singer} - {title} …")
@@ -1344,7 +1341,7 @@ class TcDocBridgePanel(QWidget):
             if err:
                 self._set_summary(f"检索失败：{err}")
                 self.status.setText("可稍后重试；不会读写腾讯表格。")
-                self.copy_btn.setEnabled(bool(self._rows))
+                self.copy_action.setEnabled(bool(self._rows))
                 self._update_copy_row_btn()
                 return
             matches, row, bili = result
@@ -1413,7 +1410,7 @@ class TcDocBridgePanel(QWidget):
         self._fill_bili_combo(bili or {}, row)
         self.compare_btn.setEnabled(False)
         self.upload_btn.setEnabled(False)
-        self.copy_btn.setEnabled(True)
+        self.copy_action.setEnabled(True)
         self.copy_row_btn.setEnabled(True)
         self.copy_images_btn.setEnabled(bool(row.get("_images")))
 
@@ -1487,7 +1484,7 @@ class TcDocBridgePanel(QWidget):
             return
         self._save_cfg(tcdoc_bridge_partner_filter=enabled,
                        tcdoc_bridge_subject_keywords=keywords)
-        self._refresh_partner_btn()
+        self._refresh_partner_action()
         self._run_compare()
 
     # ==================== 账号 ====================
@@ -1561,7 +1558,7 @@ class TcDocBridgePanel(QWidget):
 
         self._refreshing = True
         self.refresh_sync_btn.setEnabled(False)
-        self.status.setText("同步前刷新：采集平台资料 + 拉取腾讯文档…")
+        self.status.setText("刷新上传校验：采集平台资料 + 拉取腾讯文档…")
 
         def work():
             return sync_refresh.run(on_status=lambda text: common.post_to_main(
@@ -1589,7 +1586,7 @@ class TcDocBridgePanel(QWidget):
             QMessageBox.warning(
                 self, "刷新未完成",
                 f"{result.get('message') or ''}\n\n{detail}\n\n"
-                "上传已锁定，请修复后重新点「同步前刷新」。")
+                "上传已锁定，请修复后重新点「刷新上传校验」。")
 
         thread = run_bg(work, done, owner=self)
         if thread is None:
@@ -1598,12 +1595,17 @@ class TcDocBridgePanel(QWidget):
             self.status.setText("刷新任务未启动，请重试")
 
     def _on_skip_refresh_toggled(self, checked: bool) -> None:
-        """免校对模式开关：持久化到配置，上传门禁即时生效（提示走勾选框 toast）。"""
+        """沿用原免校对配置与门禁，仅由用户显式切换菜单项。"""
         from toolbox import sync_refresh
         try:
             sync_refresh.set_bypass(bool(checked))
-        except Exception:  # noqa: BLE001 - 保存失败只影响下次启动，不阻断当前模式
-            pass
+        except Exception:  # noqa: BLE001 - 菜单回到实际生效配置，避免保存失败后假勾选
+            blocked = self.skip_refresh_action.blockSignals(True)
+            try:
+                self.skip_refresh_action.setChecked(sync_refresh.bypass_enabled())
+            finally:
+                self.skip_refresh_action.blockSignals(blocked)
+            self.status.setText("免校对模式保存失败，请重试")
 
     def _upload_target_ok(self) -> bool:
         """仅官方动态与直播记录可写，历史表保留只读。"""
@@ -1878,7 +1880,7 @@ class TcDocBridgePanel(QWidget):
         self._upload_images_total = total_images
         self._progress_start(len(records) + total_images)
         self.status.setText(f"正在写入已确认的 {len(records)} 条记录 / {total_images} 张图片…")
-        for button in (self.upload_btn, self.copy_btn, self.compare_btn):
+        for button in (self.upload_btn, self.copy_action, self.compare_btn):
             button.setEnabled(False)
 
         def emit(event):
@@ -2066,7 +2068,7 @@ class TcDocBridgePanel(QWidget):
         result = self._result or {}
         has_rows = bool(result.get("rows") or result.get("existing"))
         self.compare_btn.setEnabled(True)
-        self.copy_btn.setEnabled(bool(result.get("rows")))
+        self.copy_action.setEnabled(bool(result.get("rows")))
         self.upload_btn.setEnabled(has_rows and self._upload_target_ok())
 
     def _maybe_run_pending_compare(self) -> None:
@@ -2232,7 +2234,7 @@ class TcDocBridgePanel(QWidget):
                 return
             text = event_playlist.summary_text(receipt)
             self.status.setText(text)
-            tip = "\n\n已写入腾讯文档；本地快照未更新，需要查看请点「同步前刷新」。" \
+            tip = "\n\n已写入腾讯文档；本地快照未更新，需要查看请点「刷新上传校验」。" \
                 if receipt.get("ok") else ""
             QMessageBox.information(self, "活动歌单补录", text + tip)
 
@@ -2354,7 +2356,7 @@ class TcDocBridgePanel(QWidget):
             self._result["columns"] = columns
             self._fill_table(self._result["rows"], self._result.get("columns"))
             self._show_table()
-            self.copy_btn.setEnabled(True)
+            self.copy_action.setEnabled(True)
             self.upload_btn.setEnabled(False)
             self.status.setText(
                 f"已手动新增 1 行（共 {len(self._result['rows'])} 行）；"
@@ -2415,7 +2417,7 @@ class TcDocBridgePanel(QWidget):
                 self._result = bridge.manual_target_result("lives", columns)
                 self._fill_table([], columns, append_images=False)
                 self._show_table()
-                self.copy_btn.setEnabled(False)
+                self.copy_action.setEnabled(False)
                 self.upload_btn.setEnabled(False)
                 self._set_summary("未勾选任何主播：请在上方「主播」里选择要同步的抖音账号。")
                 return
@@ -2586,7 +2588,7 @@ class TcDocBridgePanel(QWidget):
             f"重复 {stats.get('duplicates', 0)} 场（{mode_label}）、"
             f"待补 {stats.get('pending', 0)} 行"
             f"（含回放 {stats.get('with_replay', 0)} / 缺回放 {stats.get('missing_replay', 0)}）")
-        self.copy_btn.setEnabled(bool(result["rows"]))
+        self.copy_action.setEnabled(bool(result["rows"]))
         self.upload_btn.setEnabled(bool(result["rows"]) and self._upload_target_ok())
         self.copy_images_btn.setEnabled(False)
         self.status.setText(
@@ -2639,7 +2641,7 @@ class TcDocBridgePanel(QWidget):
         self._result = result
         if result.get("profile") == "fragments":
             self._fill_table(result["rows"], result.get("columns"), append_images=False)
-            self.copy_btn.setEnabled(bool(result["rows"]))
+            self.copy_action.setEnabled(bool(result["rows"]))
             self.upload_btn.setEnabled(False)
             self.copy_images_btn.setEnabled(False)
             self._set_summary(f"歌曲片段 · 本地快照 {len(result['rows'])} 行（只读）")
@@ -2713,7 +2715,7 @@ class TcDocBridgePanel(QWidget):
                 f"读取腾讯存档 {timing.get('remote', 0):.2f}s · "
                 f"读取本地条目 {timing.get('local', 0):.2f}s · "
                 f"分组去重 {timing.get('match', 0):.2f}s")
-        self.copy_btn.setEnabled(bool(result["rows"]))
+        self.copy_action.setEnabled(bool(result["rows"]))
         self.upload_btn.setEnabled(
             bool(result["rows"] or result.get("existing")) and self._upload_target_ok())
         self.copy_images_btn.setEnabled(stats["image_count"] > 0 and not self._image_busy)
@@ -2864,11 +2866,14 @@ class TcDocBridgePanel(QWidget):
 
     def _clear_result(self):
         self._result = None
+        if not self.target_combo.currentData():
+            for action in (self.manual_action, self.api_preview_action, self.api_write_action):
+                action.setVisible(False)
         self._clear_bili_combo()
         self._fill_table([])
         self._set_empty("当前没有待同步条目",
                         "本地数据与腾讯表格一致时会停在这里；比对结果只读，不会修改腾讯文档。")
-        self.copy_btn.setEnabled(False)
+        self.copy_action.setEnabled(False)
         self.upload_btn.setEnabled(False)
 
     def _set_loading(self, text):
@@ -2877,7 +2882,7 @@ class TcDocBridgePanel(QWidget):
         self.pending_label.setVisible(False)
         self.summary_note.setVisible(False)
         self.compare_btn.setEnabled(False)
-        self.copy_btn.setEnabled(False)
+        self.copy_action.setEnabled(False)
         self.upload_btn.setEnabled(False)
         self.copy_row_btn.setEnabled(False)
         self.copy_images_btn.setEnabled(False)
