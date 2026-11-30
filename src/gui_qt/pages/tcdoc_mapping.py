@@ -14,12 +14,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame, QGroupBox,
     QHBoxLayout, QHeaderView, QLabel, QMessageBox, QPlainTextEdit, QInputDialog,
     QLineEdit, QProgressBar, QPushButton, QScrollArea, QSplitter, QTableWidget, QTableWidgetItem,
-    QTabWidget, QVBoxLayout, QWidget, QStackedWidget,
+    QTabWidget, QVBoxLayout, QWidget, QStackedWidget, QSizePolicy,
 )
 
 from gui_qt import table_columns, table_sort
@@ -33,8 +33,13 @@ _MISSING_CREDENTIALS = "需要登录，无法连接文档；请登录后重试"
 
 
 class TcDocMappingPanel(QWidget):
-    def __init__(self, page, get_doc: Callable[[], dict | None]):
+    mode_changed = Signal(str)
+
+    def __init__(self, page, get_doc: Callable[[], dict | None], *, embedded=False):
         super().__init__(page)
+        self._embedded = embedded
+        # 隐藏的映射页不应把同层待处理项撑宽；内部按实际可用宽度排列。
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         self.page = page
         self.get_doc = get_doc
         self.doc: dict | None = None
@@ -136,15 +141,18 @@ class TcDocMappingPanel(QWidget):
         target_bar.addWidget(self.preview_btn)
         layout.addLayout(target_bar)
 
-        mode_bar = QHBoxLayout()
+        self.mode_selector = QWidget(self)
+        mode_bar = QHBoxLayout(self.mode_selector)
+        mode_bar.setContentsMargins(0, 0, 0, 0)
         mode_bar.addWidget(QLabel("数据模式"))
         self.mode_combo = QComboBox()
-        self.mode_combo.addItem("云端数据（默认）", "cloud")
-        self.mode_combo.addItem("校对交接 / 本地表格兼容", "local")
+        self.mode_combo.addItem("云端回写", "cloud")
+        self.mode_combo.addItem("表格校对结果", "local")
         self.mode_combo.currentIndexChanged.connect(self._change_mode)
         mode_bar.addWidget(self.mode_combo)
         mode_bar.addStretch(1)
-        layout.addLayout(mode_bar)
+        layout.addWidget(self.mode_selector)
+        self.mode_selector.setVisible(not self._embedded)
 
         self.busy_bar = QProgressBar()
         self.busy_bar.setRange(0, 0)
@@ -162,7 +170,9 @@ class TcDocMappingPanel(QWidget):
         split.addWidget(self._build_right_panel())
         split.setChildrenCollapsible(False)
         split.setSizes([480, 700])
+        self.local_splitter = split
         self.mode_stack = QStackedWidget()
+        self.mode_stack.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
         self.cloud_page = self._build_cloud_page()
         local_page = QWidget()
         local_layout = QVBoxLayout(local_page)
@@ -196,6 +206,24 @@ class TcDocMappingPanel(QWidget):
             self.cloud_prev_btn, self.cloud_next_btn, self.cloud_apply_btn,
         ])
         self._update_mode_visibility()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._update_local_layout()
+
+    def _update_local_layout(self) -> None:
+        split = getattr(self, "local_splitter", None)
+        if split is None:
+            return
+        margins = self.layout().contentsMargins()
+        available = self.contentsRect().width() - margins.left() - margins.right()
+        minimum = sum(max(split.widget(i).minimumWidth(),
+                          split.widget(i).minimumSizeHint().width())
+                      for i in range(split.count()))
+        minimum += split.handleWidth() * max(0, split.count() - 1)
+        orientation = Qt.Vertical if available < minimum else Qt.Horizontal
+        if split.orientation() != orientation:
+            split.setOrientation(orientation)
 
     def _build_cloud_page(self) -> QWidget:
         page = QWidget()
@@ -256,6 +284,17 @@ class TcDocMappingPanel(QWidget):
         layout.addWidget(card)
         return page
 
+    def select_mode(self, mode: str) -> bool:
+        """复用原模式切换门禁，向嵌入页面报告实际是否切换成功。"""
+        if self._busy or self._closed:
+            return False
+        index = self.mode_combo.findData(mode)
+        if index < 0:
+            return False
+        self.mode_combo.setCurrentIndex(index)
+        expected = 0 if mode == "cloud" else 1
+        return self.mode_combo.currentData() == mode and self.mode_stack.currentIndex() == expected
+
     def _change_mode(self, _index: int) -> None:
         if self._busy:
             self.mode_combo.blockSignals(True)
@@ -274,8 +313,10 @@ class TcDocMappingPanel(QWidget):
                 return
             self._cloud_drafts.clear()
             self._render_cloud_table()
+        self._update_local_layout()
         self.mode_stack.setCurrentIndex(0 if mode == "cloud" else 1)
         self._update_mode_visibility()
+        self.mode_changed.emit(mode)
         if mode == "cloud" and self.client and self.fields and not self._cloud_records:
             self.reload_cloud()
 
@@ -1132,6 +1173,12 @@ class TcDocMappingPanel(QWidget):
         except (ValueError, RuntimeError) as exc:
             QMessageBox.warning(self, "校对结果失效", str(exc))
             return False
+        target = payload.get("target") or {}
+        if (self.client and self.file_id and self.doc
+                and self.doc.get("key") == target.get("doc_key")
+                and self.sheet_combo.findData(target.get("tab_id")) < 0):
+            QMessageBox.warning(self, "目标表不存在", "当前连接没有校对目标表，请重新连接并校对")
+            return False
         if self._cloud_drafts:
             answer = QMessageBox.question(
                 self, "接收校对结果", "还有未回写的云端修改草稿。接收后会清除这些草稿，继续吗？",
@@ -1139,7 +1186,6 @@ class TcDocMappingPanel(QWidget):
             if answer != QMessageBox.Yes:
                 return False
             self._cloud_drafts.clear()
-        target = payload.get("target") or {}
         doc = {"key": target.get("doc_key"), "name": target.get("doc_name") or target.get("doc_key"),
                "kind": "smartsheet"}
         if not self.set_doc(doc):

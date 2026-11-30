@@ -491,7 +491,7 @@ class _PushHistoryDialog(QDialog):
         path.setTextInteractionFlags(Qt.TextSelectableByMouse)
         layout.addWidget(path)
 
-        self.empty = QLabel("还没有推送记录：完成一次「上传到腾讯文档」或「单条试写」后，"
+        self.empty = QLabel("还没有推送记录：完成一次校对并确认写入后，"
                             "这里会按表记下时间、新增/跳过/图片数量。")
         self.empty.setWordWrap(True)
         self.empty.setProperty("role", "caption")
@@ -771,12 +771,11 @@ class TcDocBridgePanel(QWidget):
         self.refresh_sync_btn.clicked.connect(self._refresh_before_sync)
         row2.addWidget(self.refresh_sync_btn)
 
-        # 本地校对层的字段与逐行核对结果交给中间层处理，保持在主流程中。
-        self.field_map_btn = QPushButton("校对字段…")
-        self.field_map_btn.setToolTip(
-            "打开独立校对窗口，核对来源、字段规则和逐行最终值，再交给中间层。")
-        self.field_map_btn.clicked.connect(self._open_field_map)
-        row2.addWidget(self.field_map_btn)
+        self.field_map_action = QAction("用当前候选打开通用校对…", self)
+        self.field_map_action.setToolTip(
+            "只带当前候选字段进入通用校对，结果交到「表格校对结果」；"
+            "业务记录及图片上传请用「选择记录并校对…」。")
+        self.field_map_action.triggered.connect(lambda _checked=False: self._open_field_map())
 
         # 低频配置与维护入口统一收在「更多操作」，不改变各自行为。
         from toolbox import sync_refresh as sync_refresh_module
@@ -808,6 +807,7 @@ class TcDocBridgePanel(QWidget):
         self.more_menu.addAction(self.partner_filter_action)
         self.more_menu.addAction(self.skip_refresh_action)
         self.more_menu.addSeparator()
+        self.more_menu.addAction(self.field_map_action)
         self.more_menu.addAction(self.manual_action)
         self.more_menu.addAction(self.copy_action)
         self.more_menu.addAction(self.history_action)
@@ -816,7 +816,7 @@ class TcDocBridgePanel(QWidget):
         self.more_menu.addAction(self.api_write_action)
         self.more_btn.setMenu(self.more_menu)
 
-        self.upload_btn = QPushButton("上传到腾讯文档")
+        self.upload_btn = QPushButton("选择记录并校对…")
         self.upload_btn.setProperty("variant", "primary")
         self.upload_btn.setToolTip(
             "将勾选的官方动态或直播记录送入独立校对窗口；"
@@ -880,8 +880,7 @@ class TcDocBridgePanel(QWidget):
         # 「场馆地址」是 type 22 地理位置字段，OpenAPI 实测写不进去（含真实腾讯地图
         # POI 也 ret=22037），地址只写文本列「场馆地址（文本）」。这里给一句固定说明。
         self.address_hint = QLabel(
-            "场馆地址写入「场馆地址（文本）」文本列；原「场馆地址」是地理位置字段，"
-            "腾讯 OpenAPI 写不进去（ret=22037）")
+            "此表仅供本地预览与复制；场馆地址使用「场馆地址（文本）」列。")
         self.address_hint.setProperty("role", "caption")
         self.address_hint.setStyleSheet("color: #888;")
         self.address_hint.setWordWrap(True)
@@ -941,7 +940,7 @@ class TcDocBridgePanel(QWidget):
 
         bottom = QHBoxLayout()
         bottom.setSpacing(8)
-        self.status = _StatusLabel("选中行可单行复制；上传需点「上传到腾讯文档」并确认勾选。")
+        self.status = _StatusLabel("选中行可复制；候选经独立校对后，返回中间层确认写入。")
         self.status.setStyleSheet("color: #888;")
         bottom.addWidget(self.status, 1)
         self.copy_images_btn = QPushButton("复制全部图片")
@@ -963,7 +962,7 @@ class TcDocBridgePanel(QWidget):
         layout.addLayout(bottom)
 
     def _build_empty_state(self) -> QWidget:
-        """待同步为 0 时替代空表格：给出结论、原因和「重新比对」入口。"""
+        """待处理为 0 时只显示结论，扫描统一使用工具栏入口。"""
         box = QWidget()
         v = QVBoxLayout(box)
         v.setContentsMargins(24, 24, 24, 24)
@@ -979,14 +978,6 @@ class TcDocBridgePanel(QWidget):
         self._empty_hint.setAlignment(Qt.AlignCenter)
         self._empty_hint.setWordWrap(True)
         v.addWidget(self._empty_hint)
-        buttons = QHBoxLayout()
-        buttons.addStretch(1)
-        reload_btn = QPushButton("重新比对")
-        reload_btn.clicked.connect(self._run_compare)
-        buttons.addWidget(reload_btn)
-        buttons.addStretch(1)
-        v.addSpacing(6)
-        v.addLayout(buttons)
         v.addStretch(1)
         return box
 
@@ -1091,8 +1082,8 @@ class TcDocBridgePanel(QWidget):
                 self.target_combo.blockSignals(False)
                 self._clear_result()
                 self._set_empty("表格清单读取失败",
-                                "点「重新比对」重试；若反复失败请查看 logs/app_*.log。")
-                self._set_summary(f"表格清单读取失败：{err}；可重新比对重试")
+                                "点「重新扫描待处理项」重试；若反复失败请查看 logs/app_*.log。")
+                self._set_summary(f"表格清单读取失败：{err}；可重新扫描待处理项重试")
                 self._show_table()
                 return
             self._targets, cfg = result
@@ -1118,9 +1109,9 @@ class TcDocBridgePanel(QWidget):
             self.target_combo.blockSignals(False)
             self._clear_result()
             self._set_empty("还没有可用的表格数据",
-                            "请先在「表格同步」页签同步一次表格，再回来比对。")
+                            "请先在「文档维护」中更新本地表格快照，再回来扫描。")
             self._set_summary(
-                "本地还没有可用的表格数据：请先在「表格同步」页签同步一次表格。")
+                "本地还没有可用的表格数据：请先在「文档维护」中更新本地表格快照。")
             self._show_table()
             return
 
@@ -1176,13 +1167,21 @@ class TcDocBridgePanel(QWidget):
         fragments = profile == "fragments"
         readonly = profile in ("events", "merch", "lives", "fragments")
         self.manual_action.setVisible(bool(target) and not fragments)
-        self.field_map_btn.setVisible(bool(target) and not fragments)
-        self.compare_btn.setText("刷新快照" if fragments else "重新扫描待处理项")
+        self.field_map_action.setVisible(bool(target) and not fragments)
+        writable = self._upload_target_ok()
+        self.upload_btn.setVisible(writable)
+        self.refresh_sync_btn.setVisible(writable)
+        self.skip_refresh_action.setVisible(writable)
+        self.compare_btn.setText("重新读取本地表格快照" if fragments else "重新扫描待处理项")
+        self.compare_btn.setToolTip(
+            "重新读取已保存在本地的表格快照，不会联网更新；"
+            "需要新数据时，请在「文档维护」中更新本地表格快照。" if fragments else
+            "按当前表格、时间和账号筛选重新扫描本地校验结果与表格快照")
         self.partner_filter_action.setVisible(profile == "posts")
         self.live_account_btn.setVisible(lives)
         self.dup_combo.setVisible(lives)
         self.api_preview_action.setVisible(lives)
-        self.api_write_action.setVisible(lives)
+        self.api_write_action.setVisible(lives and writable)
         if lives:
             self._load_live_accounts()
         if songs and not self._songs_mode:
@@ -1574,7 +1573,7 @@ class TcDocBridgePanel(QWidget):
                 return
             if result.get("ok"):
                 self.status.setText(
-                    f"刷新完成（{result.get('ts')}）：平台资料与腾讯文档均已更新，可以上传")
+                    f"上传校验已刷新（{result.get('ts')}），可继续校对并确认写入")
                 self._maybe_run_pending_compare()
                 return
             detail = "\n".join(
@@ -2390,7 +2389,7 @@ class TcDocBridgePanel(QWidget):
         self._compare_req += 1
         if self._rows:
             # 已有结果时保留表格，避免每次重新比对都整块闪骨架
-            self._set_summary("正在重新比对本地数据与腾讯表格…")
+            self._set_summary("正在重新扫描本地校验结果与表格快照…")
             self.compare_btn.setEnabled(False)
         else:
             self._set_loading("正在比对本地数据与腾讯表格…")
@@ -2493,7 +2492,7 @@ class TcDocBridgePanel(QWidget):
                 self._set_summary(f"比对启动失败（保留上次结果）：{exc}")
             else:
                 self._clear_result()
-                self._set_empty("比对启动失败", "点「重新比对」重试；若反复失败请查看 logs/app_*.log。")
+                self._set_empty("比对启动失败", "点「重新扫描待处理项」重试；若反复失败请查看 logs/app_*.log。")
                 self._set_summary(f"比对启动失败：{exc}")
             self._restore_buttons()
             return
@@ -2575,7 +2574,7 @@ class TcDocBridgePanel(QWidget):
             self._set_summary(f"比对失败：{err or '未知错误'}")
             if not self._rows:
                 self._clear_result()
-                self._set_empty("比对失败", "点「重新比对」重试；若反复失败请查看 logs/app_*.log。")
+                self._set_empty("比对失败", "点「重新扫描待处理项」重试；若反复失败请查看 logs/app_*.log。")
             return
         self._result = result
         self._fill_table(result["rows"], result.get("columns"), append_images=False)
@@ -2635,7 +2634,7 @@ class TcDocBridgePanel(QWidget):
                 self._restore_buttons()
             else:
                 self._clear_result()
-                self._set_empty("比对失败", "点「重新比对」重试；若反复失败请查看 logs/app_*.log。")
+                self._set_empty("比对失败", "点「重新扫描待处理项」重试；若反复失败请查看 logs/app_*.log。")
                 self._set_summary(f"比对失败：{err}")
             return
         self._result = result
@@ -2648,7 +2647,7 @@ class TcDocBridgePanel(QWidget):
             self.status.setText(result["note"])
             if not result["rows"]:
                 self._set_empty("歌曲片段快照暂无记录",
-                                "请先在「表格同步」同步该子表，再点「刷新快照」。")
+                                "请先在「文档维护」更新本地表格快照，再点「重新读取本地表格快照」。")
             self._show_table()
             return
         self._fill_table(result["rows"], result.get("columns"))
@@ -2689,26 +2688,22 @@ class TcDocBridgePanel(QWidget):
         if profile == "songs":
             self._set_summary(
                 f"本地音乐信息导出 {stats['local_items']} 首 → 去重 {stats['local_groups']} 首 · "
-                f"已同步 {stats['synced_groups']} 首",
+                f"快照中已有 {stats['synced_groups']} 首",
                 note, f"待同步 {stats['pending']} 首")
         elif profile in ("events", "merch"):
             label = "线下活动" if profile == "events" else "周边图鉴"
             scope = stats["since"] or "全部历史"
             source_label = {"ticket": "票务解析", "shop": "购物解析"}.get(
                 stats.get("source"), "本地动态")
-            extra = (f" · 可追加宣传图 {stats['existing_promo']} 场"
-                     if stats.get("existing_promo") else "")
             self._set_summary(
                 f"{source_label} {scope} 共 {stats['local_items']} 条 → 识别 "
                 f"{stats['local_groups']} 个{label}候选 · 已存在 {stats['synced_groups']} 个",
-                note, f"待补 {stats['pending']} 行{extra}")
-            if profile == "events":
-                self._set_address_hint(stats)
+                note, f"待补 {stats['pending']} 行")
         else:
             scope = stats["since"] or "全部历史"
             self._set_summary(
                 f"本地 {scope} 共 {stats['local_items']} 条 → 合并 {stats['local_groups']} 个作品 · "
-                f"已同步 {stats['synced_groups']} 个",
+                f"快照中已有 {stats['synced_groups']} 个",
                 note, f"待同步 {stats['pending']} 行")
         if timing:
             self.summary_note.setToolTip(
@@ -2724,51 +2719,29 @@ class TcDocBridgePanel(QWidget):
             if profile == "songs":
                 self.status.setText(
                     f"共 {len(result['rows'])} 首待同步歌曲（按歌曲名称比对；列顺序与完整歌曲表头一致，"
-                    "整行复制后从表格第一列粘贴）；上传只新增、不改不删。")
+                    "整行复制后从表格第一列粘贴）；此目标仅供本地预览与复制。")
             elif profile in ("events", "merch"):
                 source_label = {"ticket": "票务解析", "shop": "购物解析"}.get(
                     stats.get("source"), "本地动态")
-                append_note = (f"另有 {stats['existing_promo']} 场已存在活动可追加宣传图，"
-                               "上传时在选择清单里勾选；"
-                               if stats.get("existing_promo") else "")
-                image_rule = ("上传会把本地封面/宣传图写入「宣传图」列，已存在活动只追加"
-                              "该列图片、不改其他字段；" if profile == "events"
-                              else "图片列仍不随程序上传；")
-                addr_rule = ""
-                if profile == "events":
-                    addr_rule = ("地址只写「场馆地址（文本）」文本列"
-                                 "（原地址列是地理位置字段，OpenAPI 写不进去）；")
                 self.status.setText(
                     f"共 {len(result['rows'])} 行候选：由{source_label}自动识别，"
-                    "请人工核对；可点「上传到腾讯文档」仅新增（不改不删），"
-                    f"{image_rule}{addr_rule}{append_note}备注信息会追加"
-                    "「自动推送程序上传+当前时间」。")
+                    "请人工核对；此目标仅供本地预览与复制。")
             else:
                 self.status.setText(
                     f"共 {len(result['rows'])} 行待同步（不含表头；"
                     "发布距今/封面图留空占位）；选中行可单行复制，"
-                    "右键行可「上传这一行到腾讯文档」或复制；"
+                    "右键可将该行送入校对或复制；"
                     "缺图会在上传时尝试在线补图，补不到则留空。")
         else:
-            append_n = int(stats.get("existing_promo") or 0)
             if profile in ("events", "merch"):
-                hint = (f"有 {append_n} 场已存在活动带本地封面/宣传图，点「上传到腾讯文档」"
-                        "在选择清单里勾选后可只追加「宣传图」；也可先同步一次腾讯表格再比对。"
-                        if append_n else
-                        "本地没有新的候选；可先同步一次腾讯表格再重新比对。")
-                self.status.setText(
-                    f"没有待补候选；{append_n} 场已存在活动可追加宣传图。"
-                    if append_n else
-                    "没有待补候选；可先同步一次腾讯表格再重新比对。")
+                hint = "本地没有新的候选；此目标仅供预览与复制。"
             else:
-                hint = ("已同步 {synced} 首歌曲；如果刚上传过，请先同步一次腾讯表格再比对。"
+                hint = ("当前本地快照中已有 {synced} 首歌曲。"
                         if profile == "songs" else
-                        "已同步 {synced} 个作品；如果刚上传过，请先同步一次腾讯表格再比对。")
+                        "当前本地快照中已有 {synced} 个作品。")
                 hint = hint.format(synced=stats["synced_groups"])
-                self.status.setText(
-                    "没有待同步歌曲；如果刚上传过，请先同步一次腾讯表格再比对。"
-                    if profile == "songs" else
-                    "没有待同步条目；如果刚上传过，请先同步一次腾讯表格再比对。")
+            hint += "如需更新，可在「文档维护」中更新本地表格快照，再重新扫描待处理项。"
+            self.status.clear()
             self._set_empty(
                 "当前没有待同步歌曲" if profile == "songs" else
                 "当前没有待补候选" if profile in ("events", "merch") else
@@ -2791,9 +2764,9 @@ class TcDocBridgePanel(QWidget):
             self._set_summary("读取表格清单超时，已保留上次结果；请稍后重试")
         else:
             self._clear_result()
-            self._set_empty("读取表格清单超时", "点「重新比对」重试；若反复超时请查看 logs/app_*.log。")
-            self._set_summary("读取表格清单超时；请稍后重新比对重试")
-        self.status.setText("可点「重新比对」重试；若反复超时请查看 logs/app_*.log")
+            self._set_empty("读取表格清单超时", "点「重新扫描待处理项」重试；若反复超时请查看 logs/app_*.log。")
+            self._set_summary("读取表格清单超时；请稍后重新扫描待处理项")
+        self.status.setText("可点「重新扫描待处理项」重试；若反复超时请查看 logs/app_*.log")
 
     def _on_compare_watchdog(self) -> None:
         if self._closed or not self._busy:
@@ -2811,9 +2784,9 @@ class TcDocBridgePanel(QWidget):
             self._restore_buttons()
         else:
             self._clear_result()
-            self._set_empty("比对超时", "点「重新比对」重试；若反复超时请查看 logs/app_*.log。")
+            self._set_empty("比对超时", "点「重新扫描待处理项」重试；若反复超时请查看 logs/app_*.log。")
             self._set_summary(f"比对超时（{seconds} 秒未完成），请稍后重试")
-        self.status.setText("可点「重新比对」重试；若反复超时请查看 logs/app_*.log")
+        self.status.setText("可点「重新扫描待处理项」重试；若反复超时请查看 logs/app_*.log")
 
     def _refresh_accounts(self, result: dict, used_accounts) -> None:
         names = sorted(set(result.get("accounts") or []) |
@@ -2867,8 +2840,17 @@ class TcDocBridgePanel(QWidget):
     def _clear_result(self):
         self._result = None
         if not self.target_combo.currentData():
-            for action in (self.manual_action, self.api_preview_action, self.api_write_action):
+            self.invalidate_proofread_upload()
+            for action in (self.manual_action, self.field_map_action,
+                           self.api_preview_action, self.api_write_action,
+                           self.partner_filter_action, self.skip_refresh_action):
                 action.setVisible(False)
+            for widget in (self.upload_btn, self.refresh_sync_btn, self.live_account_btn,
+                           self.dup_combo, self.song_search_row, self.address_hint):
+                widget.setVisible(False)
+            self.compare_btn.setText("重新扫描待处理项")
+            self.compare_btn.setToolTip(
+                "按当前表格、时间和账号筛选重新扫描本地校验结果与表格快照")
         self._clear_bili_combo()
         self._fill_table([])
         self._set_empty("当前没有待同步条目",
@@ -3183,7 +3165,7 @@ class TcDocBridgePanel(QWidget):
         # 官方动态、完整歌曲与两张候选表（线下活动 / 周边图鉴）的单行上传。
         if profile in ("posts", "lives") and self._upload_target_ok():
             menu.addSeparator()
-            act_upload = menu.addAction("上传这一行到腾讯文档")
+            act_upload = menu.addAction("校对这一行…")
             act_upload.setEnabled(not self._busy and not self._uploading)
         chosen = menu.exec(self.table.viewport().mapToGlobal(pos))
         if chosen == act_row:

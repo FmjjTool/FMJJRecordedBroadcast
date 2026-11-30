@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui_qt import table_columns, table_sort
-from gui_qt.common import post_to_main, run_bg, TASKS
+from gui_qt.common import FlowLayout, post_to_main, run_bg, TASKS
 from gui_qt.pages.base import BasePage
 from gui_qt.pages.tcdoc_bridge import TcDocBridgePanel
 from gui_qt.skeleton import LoadingSkeleton
@@ -665,23 +665,28 @@ class TcDocPage(BasePage):
         cv.setContentsMargins(12, 10, 12, 10)
         cv.setSpacing(8)
 
-        row = QHBoxLayout()
-        row.setSpacing(8)
+        header_bar = QWidget(card)
+        row = FlowLayout(header_bar, spacing=8, center_items=True)
+        self._doc_actions_layout = row
+        doc_picker = QWidget(header_bar)
+        doc_row = QHBoxLayout(doc_picker)
+        doc_row.setContentsMargins(0, 0, 0, 0)
+        doc_row.setSpacing(8)
         doc_label = QLabel("文档")
         doc_label.setProperty("role", "caption")
-        row.addWidget(doc_label)
+        doc_row.addWidget(doc_label)
         self.doc_combo = QComboBox()
         self.doc_combo.setMinimumWidth(260)
         self.doc_combo.setToolTip("切换文档：每个文档的历史记录、报表互相独立")
         self.doc_combo.currentIndexChanged.connect(self._on_doc_changed)
-        row.addWidget(self.doc_combo)
+        doc_row.addWidget(self.doc_combo)
+        row.addWidget(doc_picker)
         self.link_btn = QPushButton("打开链接")
         self.link_btn.setProperty("variant", "ghost")
         self.link_btn.setToolTip("在浏览器打开当前文档")
         self.link_btn.setVisible(False)
         self.link_btn.clicked.connect(self._open_doc_url)
         row.addWidget(self.link_btn)
-        row.addStretch(1)
         self.protection_btn = QPushButton("数据防护…")
         self.protection_btn.setToolTip("调整写入前的必填、文本、链接及单批数量规则")
         self.protection_btn.clicked.connect(self._open_data_protection)
@@ -690,17 +695,28 @@ class TcDocPage(BasePage):
         self.proofread_btn.setToolTip("在独立窗口校对来源、字段规则和最终值；可缩放及最大化")
         self.proofread_btn.clicked.connect(lambda *_: self.open_proofread())
         row.addWidget(self.proofread_btn)
-        cv.addLayout(row)
+        self.maintenance_btn = QPushButton("文档维护")
+        self.maintenance_btn.setCheckable(True)
+        self.maintenance_btn.setProperty("variant", "ghost")
+        self.maintenance_btn.setToolTip(
+            "展开采集版本、本地表格快照、图片补采、采集指标与自动维护设置")
+        row.addWidget(self.maintenance_btn)
+        cv.addWidget(header_bar)
 
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
+        self.maintenance_panel = QWidget(card)
+        maintenance_layout = QVBoxLayout(self.maintenance_panel)
+        maintenance_layout.setContentsMargins(0, 0, 0, 0)
+        maintenance_layout.setSpacing(8)
+        maintenance_actions = QWidget(self.maintenance_panel)
+        actions = FlowLayout(maintenance_actions, spacing=8, center_items=True)
+        self._maintenance_actions_layout = actions
 
         self.versions_btn = QPushButton("采集版本")
         self.versions_btn.setToolTip("按采集时间和版本号选择并打开本地历史快照")
         self.versions_btn.clicked.connect(self._open_versions)
         actions.addWidget(self.versions_btn)
 
-        self.sync_btn = QPushButton("同步表格数据")
+        self.sync_btn = QPushButton("更新本地表格快照")
         self.sync_btn.setToolTip(
             "抓取当前文档的表格内容并更新本地快照；不采集浏览量等指标")
         self.sync_btn.clicked.connect(self._sync_tables)
@@ -720,14 +736,13 @@ class TcDocPage(BasePage):
         self.dir_btn.clicked.connect(self._open_data_dir)
         actions.addWidget(self.dir_btn)
 
-        actions.addStretch(1)
         self.collect_btn = QPushButton("采集指标")
         self.collect_btn.setProperty("variant", "primary")
         self.collect_btn.setToolTip(
             "采集全部文档的浏览量、成员数与已查看浏览人，写入指标历史和报表；不抓取表格内容")
         self.collect_btn.clicked.connect(self._collect)
         actions.addWidget(self.collect_btn)
-        cv.addLayout(actions)
+        maintenance_layout.addWidget(maintenance_actions)
 
         # 自动维护：单独一条浅色带，开关在左、作用范围在右，不再和按钮挤一行
         auto_bar = QFrame()
@@ -739,27 +754,29 @@ class TcDocPage(BasePage):
         self.auto_cb.setToolTip(
             "开启后定时任务按勾选的子表同步；关闭后定时任务不再同步任何子表。"
             "计划任务本身保留，时间仍在「任务」页统一管理。"
-            "手动「采集指标 / 同步表格数据」不受影响。")
+            "手动「采集指标 / 更新本地表格快照」不受影响。")
         self.auto_cb.toggled.connect(self._on_auto_toggled)
         auto_row.addWidget(self.auto_cb)
-        auto_row.addStretch(1)
         self.sync_tabs_label = QLabel("")
         self.sync_tabs_label.setProperty("role", "caption")
-        self.sync_tabs_label.setWordWrap(False)
-        auto_row.addWidget(self.sync_tabs_label)
+        self.sync_tabs_label.setWordWrap(True)
+        auto_row.addWidget(self.sync_tabs_label, 1)
         self.sync_tabs_btn = QPushButton("选择同步子表…")
         self.sync_tabs_btn.setToolTip(
             "勾选本子文档里参与自动同步的子表（官方动态 / 直播记录 / 完整歌曲…）；"
             "未勾选的子表不拉取、不下图片，本地旧数据保留不删")
         self.sync_tabs_btn.clicked.connect(self._choose_sync_tabs)
         auto_row.addWidget(self.sync_tabs_btn)
-        cv.addWidget(auto_bar)
+        maintenance_layout.addWidget(auto_bar)
         self._refresh_auto_state()
 
         self.latest_label = QLabel("")
         self.latest_label.setProperty("role", "subtitle")
         self.latest_label.setWordWrap(True)
-        cv.addWidget(self.latest_label)
+        maintenance_layout.addWidget(self.latest_label)
+        cv.addWidget(self.maintenance_panel)
+        self.maintenance_btn.toggled.connect(self.maintenance_panel.setVisible)
+        self.maintenance_panel.setVisible(False)
         layout.addWidget(card)
 
         # ---------- 子页签：中间层同步 → 表格同步 / 历史 ----------
@@ -994,7 +1011,7 @@ class TcDocPage(BasePage):
             sorter.apply()
 
     def _build_bridge_panel(self):
-        """既有业务中间层与校对交接共用一个中间层页签。"""
+        """日常待处理、表格校对交接与低频云端回写各有独立入口。"""
         from gui_qt.pages.tcdoc_mapping import TcDocMappingPanel
         wrapper = QWidget(self)
         layout = QVBoxLayout(wrapper)
@@ -1003,8 +1020,9 @@ class TcDocPage(BasePage):
         mode_bar = QHBoxLayout()
         mode_bar.addWidget(QLabel("中间层视图"))
         self.bridge_mode_combo = QComboBox()
-        self.bridge_mode_combo.addItem("业务数据", "business")
-        self.bridge_mode_combo.addItem("校对交接 / 云端数据", "proofread")
+        self.bridge_mode_combo.addItem("待处理项", "business")
+        self.bridge_mode_combo.addItem("表格校对结果", "local")
+        self.bridge_mode_combo.addItem("云端回写", "cloud")
         self.bridge_mode_combo.setMinimumWidth(180)
         mode_bar.addWidget(self.bridge_mode_combo)
         mode_bar.addStretch(1)
@@ -1013,11 +1031,12 @@ class TcDocPage(BasePage):
         layout.addWidget(self.bridge_stack, 1)
         previous = set(self.findChildren(TcDocMappingPanel, options=Qt.FindDirectChildrenOnly))
         try:
-            bridge_panel = TcDocBridgePanel(wrapper, self.app, defer_load=True)
+            bridge_panel = TcDocBridgePanel(wrapper, self.app, embedded=True, defer_load=True)
             self.bridge_stack.addWidget(bridge_panel)
-            mapping_panel = TcDocMappingPanel(self, self.current_doc)
+            mapping_panel = TcDocMappingPanel(self, self.current_doc, embedded=True)
             self.bridge_stack.addWidget(mapping_panel)
             mapping_panel.set_doc(self.current_doc())
+            mapping_panel.select_mode("local")
         except Exception:
             # 构造期间尚未开始读取；连同未完成构造的 Qt 子对象一起释放。
             for child in self.findChildren(TcDocMappingPanel, options=Qt.FindDirectChildrenOnly):
@@ -1027,8 +1046,39 @@ class TcDocPage(BasePage):
             raise
         self.bridge_panel = bridge_panel
         self.mapping_panel = mapping_panel
-        self.bridge_mode_combo.currentIndexChanged.connect(self.bridge_stack.setCurrentIndex)
+        self.bridge_mode_combo.currentIndexChanged.connect(self._on_bridge_mode_changed)
+        self.mapping_panel.mode_changed.connect(self._sync_mapping_view)
         return wrapper
+
+    def _commit_bridge_view(self, mode):
+        blocked = self.bridge_mode_combo.blockSignals(True)
+        self.bridge_mode_combo.setCurrentIndex(self.bridge_mode_combo.findData(mode))
+        self.bridge_mode_combo.blockSignals(blocked)
+        self.bridge_stack.setCurrentWidget(
+            self.bridge_panel if mode == "business" else self.mapping_panel)
+
+    def _select_bridge_view(self, mode):
+        """外层只在原模式切换与文档确认通过后改变视图。"""
+        if mode not in ("business", "local", "cloud") or self._closed:
+            return False
+        panel = self.mapping_panel
+        if panel._closed or panel._busy:
+            return False
+        if mode != "business":
+            if not panel.set_doc(self.current_doc()) or not panel.select_mode(mode):
+                return False
+        self._commit_bridge_view(mode)
+        return True
+
+    def _on_bridge_mode_changed(self, index):
+        if not self._select_bridge_view(self.bridge_mode_combo.itemData(index)):
+            actual = ("business" if self.bridge_stack.currentWidget() is self.bridge_panel
+                      else self.mapping_panel.mode_combo.currentData())
+            self._commit_bridge_view(actual)
+
+    def _sync_mapping_view(self, mode):
+        if self.bridge_stack.currentWidget() is self.mapping_panel:
+            self._commit_bridge_view(mode)
 
     def _open_data_protection(self):
         if self._closed:
@@ -1077,38 +1127,51 @@ class TcDocPage(BasePage):
         return self.proofread_panel.set_business_context(request)
 
     def open_tcdoc_cloud(self):
+        if self._closed:
+            return False
+        self._ensure_panel(self.bridge_tab_index)
+        if not self._select_bridge_view("cloud"):
+            return False
         show_page = getattr(self.app, "show_page", None)
         if callable(show_page):
             show_page("tcdoc")
-        self._ensure_panel(self.bridge_tab_index)
         self.tabs.setCurrentIndex(self.bridge_tab_index)
         self._show_panel(self.bridge_tab_index)
-        self.bridge_mode_combo.setCurrentIndex(1)
-        self.mapping_panel.mode_combo.setCurrentIndex(0)
-        self.mapping_panel.set_doc(self.current_doc())
         if self.proofread_window is not None:
             self.proofread_window.hide()
+        return True
 
     def accept_proofread(self, payload):
-        show_page = getattr(self.app, "show_page", None)
-        if callable(show_page):
-            show_page("tcdoc")
+        if self._closed:
+            return False
         self._ensure_panel(self.bridge_tab_index)
+        if self.mapping_panel._busy or self.mapping_panel._closed:
+            QMessageBox.information(self, "任务进行中", "请等待或取消中间层当前任务后再交接。")
+            return False
+        is_business = payload.get("kind") == "business_upload"
+        if is_business and self.bridge_panel._targets_loading:
+            QMessageBox.information(self, "正在读取表格", "请等表格清单读取完成后再交接。")
+            return False
+        accepted = (self.bridge_panel.accept_proofread_upload(payload) if is_business
+                    else self.mapping_panel.accept_proofread(payload))
+        if not accepted:
+            return False
         target_key = (payload.get("target") or {}).get("doc_key")
         doc_index = self.doc_combo.findData(target_key)
         if doc_index >= 0 and doc_index != self.doc_combo.currentIndex():
             blocked = self.doc_combo.blockSignals(True)
             self.doc_combo.setCurrentIndex(doc_index)
             self.doc_combo.blockSignals(blocked)
-            self._on_doc_changed(doc_index, refresh_active=False)
-        is_business = payload.get("kind") == "business_upload"
-        accepted = (self.bridge_panel.accept_proofread_upload(payload) if is_business
-                    else self.mapping_panel.accept_proofread(payload))
-        if not accepted:
-            return False
+            self._on_doc_changed(doc_index, refresh_active=False, sync_mapping=False)
+        if is_business:
+            # 交接已锁定本批候选；切回页签不能再触发扫描并作废它。
+            self._loaded_tabs.add(self.bridge_tab_index)
+        show_page = getattr(self.app, "show_page", None)
+        if callable(show_page):
+            show_page("tcdoc")
         self.tabs.setCurrentIndex(self.bridge_tab_index)
         self._show_panel(self.bridge_tab_index)
-        self.bridge_mode_combo.setCurrentIndex(0 if is_business else 1)
+        self._commit_bridge_view("business" if is_business else "local")
         if self.proofread_window is not None:
             self.proofread_window.hide()
         return True
@@ -1529,7 +1592,8 @@ class TcDocPage(BasePage):
     def reload(self, prefer_doc_key=""):
         if prefer_doc_key:
             self._reload_doc_key = prefer_doc_key
-        if not self._ready_done or self._closed or self._reload_pending:
+        if (not self._ready_done or self._closed or self._reload_pending
+                or self._has_business_handoff()):
             return
         self._reload_pending = True
         index = self.tabs.currentIndex()
@@ -1541,6 +1605,10 @@ class TcDocPage(BasePage):
     def _reload_now(self):
         self._reload_pending = False
         if self._closed:
+            return
+        if self._has_business_handoff():
+            # 已排队的刷新也不能重建目标清单，撤销刚冻结的校对批次。
+            self._show_panel(self.tabs.currentIndex())
             return
         self._data_revision += 1
         self._last_reload_at = time.monotonic()
@@ -1560,6 +1628,10 @@ class TcDocPage(BasePage):
 
     def _bridge_loaded(self) -> bool:
         return getattr(self, "bridge_panel", None) is not None
+
+    def _has_business_handoff(self) -> bool:
+        panel = getattr(self, "bridge_panel", None)
+        return panel is not None and panel._proofread_upload is not None
 
     def _reload_docs(self, prefer_doc_key=""):
         current = self.current_doc()
@@ -1766,7 +1838,23 @@ class TcDocPage(BasePage):
             return self.docs[idx]
         return self.docs[0]
 
-    def _on_doc_changed(self, _index, *, refresh_active=True):
+    def _on_doc_changed(self, _index, *, refresh_active=True, sync_mapping=True):
+        if sync_mapping and self._has_business_handoff():
+            panel = self.bridge_panel
+            target = (panel._proofread_upload.get("payload") or {}).get("target") or {}
+            target_key = str(target.get("doc_key") or "")
+            if target_key != str((self.current_doc() or {}).get("key") or ""):
+                old_index = self.doc_combo.findData(target_key)
+                mapping_busy = self.mapping_panel is not None and self.mapping_panel._busy
+                if old_index >= 0 and (panel._busy or panel._uploading or mapping_busy):
+                    blocked = self.doc_combo.blockSignals(True)
+                    self.doc_combo.setCurrentIndex(old_index)
+                    self.doc_combo.blockSignals(blocked)
+                    QMessageBox.information(
+                        self, "任务进行中", "请等待当前校对交接或写入任务结束后再切换文档。")
+                    return
+                # 显式换文档应作废旧批次；普通切页和交接内部同步仍保留它。
+                panel.invalidate_proofread_upload()
         self._refresh_auto_state()
         if not self._ready_done:
             return
@@ -1774,7 +1862,7 @@ class TcDocPage(BasePage):
         self._refresh_summary()
         self._refresh_content_tab()
         self._loaded_tabs.clear()
-        if self.mapping_panel is not None:
+        if sync_mapping and self.mapping_panel is not None:
             self.mapping_panel.set_doc(self.current_doc())
         if refresh_active:
             self._refresh_active_tab()
@@ -1818,8 +1906,9 @@ class TcDocPage(BasePage):
             return
         self._ensure_panel(index)
         if index == self.bridge_tab_index:
-            self.bridge_panel.refresh(
-                reload_targets=True, prefer_doc_key=(self.current_doc() or {}).get("key", ""))
+            if not self._has_business_handoff():
+                self.bridge_panel.refresh(
+                    reload_targets=True, prefer_doc_key=(self.current_doc() or {}).get("key", ""))
             self._show_panel(index)
             self._loaded_tabs.add(index)
         elif index == self.revision_tab_index:
@@ -1904,14 +1993,14 @@ class TcDocPage(BasePage):
         elif (doc.get("kind") or "").lower() not in tables.SYNC_KINDS:
             self.sheet_hint.setText("该文档类型没有表格数据，内容 Tab 已自动切换为正文预览")
         elif not sheets:
-            self.sheet_hint.setText("该文档还没有本地表格数据，点顶部「同步表格数据」开始")
+            self.sheet_hint.setText("该文档还没有本地表格数据，可在「文档维护」中更新本地表格快照")
         elif skipped:
             names = "、".join(s["tab_name"] for s in skipped[:6])
             more = " 等" if len(skipped) > 6 else ""
             self.sheet_hint.setText(f"已跳过 {len(skipped)} 个非表格页：{names}{more}"
                                     "（普通表格 / 图表页 / 文章页不支持同步）")
         else:
-            self.sheet_hint.setText("点顶部「同步表格数据」把文档里的表格内容抓到本地；"
+            self.sheet_hint.setText("在「文档维护」中点「更新本地表格快照」把表格内容抓到本地；"
                                     "图片字段会自动增量下载到 图片/。")
 
     def _current_tab_id(self) -> str:
@@ -2081,7 +2170,7 @@ class TcDocPage(BasePage):
             self.app.toast("只有「表格 / 智能表格」类型能同步数据；文档类型请看「正文预览」",
                            "warning")
             return
-        self._set_busy(True, "正在同步表格数据……")
+        self._set_busy(True, "正在更新本地表格快照……")
 
         def work():
             return tc_engine.job.sync_tables(
