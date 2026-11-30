@@ -12875,7 +12875,7 @@ function renderMusicTag(root) {
               class: 'textarea', rows: '8',
               placeholder: '歌词（LRC 或纯文本）'
             });
-            lyrics.value = fields.lyrics || '';
+            lyrics.value = formFields.lyrics || '';
             var lyricHost = h('div');
             var historyHost = h('div');
             var encodingHost = h('div');
@@ -12912,10 +12912,11 @@ function renderMusicTag(root) {
             }
             function unstagedFormChanged() {
               var patch = musicTagDrafts[draftKey(row.rel)] || {};
+              var lyricBaseline = Object.prototype.hasOwnProperty.call(patch, 'lyrics') ? patch.lyrics : persistedFields.lyrics;
               return Object.keys(inputs).some(function (key) {
                 var baseline = Object.prototype.hasOwnProperty.call(patch, key) ? patch[key] : persistedFields[key];
                 return inputs[key].value !== String(baseline || '');
-              }) || lyrics.value !== String(persistedFields.lyrics || '');
+              }) || lyrics.value !== String(lyricBaseline || '');
             }
             editorUnavailable = function () { return busy || !!(pictureEditor && pictureEditor.isReading()); };
             canLeaveEditor = function () {
@@ -12943,15 +12944,30 @@ function renderMusicTag(root) {
                 return;
               }
               var fieldChecks = [];
-              var fieldBox = h('div', { class: 'toolbar' });
-              fieldSchema.filter(function (field) {
-                return ['title', 'artist', 'album', 'year', 'genre'].indexOf(field.name) >= 0 && inputs[field.name];
-              }).forEach(function (field) {
-                var check = h('input', { type: 'checkbox', checked: ['artist', 'album'].indexOf(field.name) >= 0,
-                  'aria-label': '草稿字段：' + (field.label || field.name) });
-                fieldChecks.push({ key: field.name, label: field.label || field.name, check: check });
-                fieldBox.appendChild(h('label', { class: 'check' }, check, field.label || field.name));
+              var fieldBox = h('div');
+              function controlFor(key) { return key === 'lyrics' ? lyrics : inputs[key]; }
+              [
+                { label: '基础信息', keys: ['title', 'artist', 'album', 'albumartist', 'year', 'genre'] },
+                { label: '补充信息', keys: ['track', 'track_count', 'disc', 'disc_count', 'composer', 'lyricist', 'comment'] },
+                { label: '歌词', keys: ['lyrics'] }
+              ].forEach(function (group) {
+                var choices = h('div', { class: 'toolbar' });
+                fieldSchema.filter(function (field) {
+                  return field.type === 'str' && group.keys.indexOf(field.name) >= 0 && controlFor(field.name);
+                }).forEach(function (field) {
+                  var check = h('input', { type: 'checkbox', checked: ['artist', 'album'].indexOf(field.name) >= 0,
+                    'aria-label': '草稿字段：' + (field.label || field.name) });
+                  fieldChecks.push({ key: field.name, label: field.label || field.name, check: check });
+                  choices.appendChild(h('label', { class: 'check' }, check, field.label || field.name));
+                });
+                if (choices.childNodes.length) {
+                  fieldBox.appendChild(h('fieldset', { style: 'min-width:0;border:0;padding:0;margin:8px 0' },
+                    h('legend', { class: 'muted small', style: 'margin-bottom:4px' }, group.label), choices));
+                }
               });
+              var allFieldsBtn = h('button', { class: 'btn mini', type: 'button' }, '全选字段');
+              var clearFieldsBtn = h('button', { class: 'btn mini', type: 'button',
+                title: '取消全部草稿字段选择，不改表单文字' }, '清空字段');
               var status = h('div', { class: 'muted small', role: 'status', 'aria-live': 'polite' },
                 '勾选文件和字段后预览；空值也会暂存，写入时会清除该字段。');
               var preview = h('textarea', { class: 'textarea', rows: '8', readonly: true,
@@ -12962,7 +12978,7 @@ function renderMusicTag(root) {
               var snapshot = null;
               function signature() {
                 return JSON.stringify([musicTagDraftRevision, selectedRows().map(function (file) { return file.rel; }),
-                  fieldChecks.map(function (entry) { return [entry.key, entry.check.checked, inputs[entry.key].value]; })]);
+                  fieldChecks.map(function (entry) { return [entry.key, entry.check.checked, controlFor(entry.key).value]; })]);
               }
               function invalidate() {
                 snapshot = null;
@@ -12979,13 +12995,13 @@ function renderMusicTag(root) {
                 if (!targets.length || !chosen.length) { status.textContent = '请勾选文件，并至少选择一个草稿字段。'; return; }
                 if (targets.length > 100) { status.textContent = '每次最多暂存 100 个文件，请缩小选择范围。'; return; }
                 var sourceSize = 0;
-                chosen.forEach(function (entry) { sourceSize += inputs[entry.key].value.length; });
+                chosen.forEach(function (entry) { sourceSize += controlFor(entry.key).value.length; });
                 if (sourceSize > 1000000) { status.textContent = '所选字段超过 1,000,000 个字符，请缩小范围。'; return; }
                 var pending = Object.create(null);
                 targets.forEach(function (file) {
                   var key = draftKey(file.rel);
                   var patch = Object.assign({}, musicTagDrafts[key] || {});
-                  chosen.forEach(function (entry) { patch[entry.key] = inputs[entry.key].value; });
+                  chosen.forEach(function (entry) { patch[entry.key] = controlFor(entry.key).value; });
                   pending[key] = patch;
                 });
                 var keys = Object.keys(musicTagDrafts).concat(Object.keys(pending).filter(function (key) {
@@ -13008,13 +13024,23 @@ function renderMusicTag(root) {
                 preview.value = targets.map(function (file) {
                   var previous = musicTagDrafts[draftKey(file.rel)] || {};
                   return excerpt(file.rel) + '\n' + chosen.map(function (entry) {
-                    var old = Object.prototype.hasOwnProperty.call(previous, entry.key) ? previous[entry.key] : file[entry.key];
-                    return entry.label + '：' + excerpt(old) + ' → ' + excerpt(inputs[entry.key].value);
+                    var known = Object.prototype.hasOwnProperty.call(previous, entry.key);
+                    var old = previous[entry.key];
+                    if (!known && file.rel === row.rel && Object.prototype.hasOwnProperty.call(persistedFields, entry.key)) {
+                      old = persistedFields[entry.key];
+                      known = true;
+                    }
+                    if (!known && Object.prototype.hasOwnProperty.call(file, entry.key)) {
+                      old = file[entry.key];
+                      known = true;
+                    }
+                    return entry.label + '：' + (known ? excerpt(old) : '（未读取，逐个打开核对）')
+                      + ' → ' + excerpt(controlFor(entry.key).value);
                   }).join('\n');
                 }).join('\n\n');
                 snapshot = { signature: signature(), pending: pending };
                 status.textContent = '将暂存 ' + targets.length + ' 个文件的 ' + chosen.length
-                  + ' 个字段；原值来自列表快照或已有草稿。逐个打开核对后仍需手动写入。';
+                  + ' 个字段；原值来自已有草稿、当前详情或列表快照，未提供的原值标为未读取。逐个打开核对后仍需手动写入。';
                 syncDraftPanel();
               });
               stageBtn.addEventListener('click', function () {
@@ -13031,18 +13057,26 @@ function renderMusicTag(root) {
                 invalidateDraftPreview = syncDraftPanel = function () {};
                 draftBtn.focus();
               });
+              function chooseFields(checked) {
+                if (draftUnavailable() || !activeEditor()) return;
+                fieldChecks.forEach(function (entry) { entry.check.checked = checked; });
+                invalidate();
+              }
+              allFieldsBtn.addEventListener('click', function () { chooseFields(true); });
+              clearFieldsBtn.addEventListener('click', function () { chooseFields(false); });
               fieldChecks.forEach(function (entry) { entry.check.addEventListener('change', invalidate); });
               invalidateDraftPreview = invalidate;
               syncDraftPanel = function () {
                 var unavailable = draftUnavailable();
-                [previewBtn, closeBtn].concat(fieldChecks.map(function (entry) { return entry.check; }))
+                [previewBtn, closeBtn, allFieldsBtn, clearFieldsBtn].concat(fieldChecks.map(function (entry) { return entry.check; }))
                   .forEach(function (control) { control.disabled = unavailable; });
                 stageBtn.disabled = unavailable || !snapshot;
               };
               draftHost.replaceChildren(h('div', { class: 'card', style: 'margin-top:8px' },
                 h('div', { class: 'row-title', style: 'margin-bottom:8px' }, '文字草稿 · 所选文件'),
                 h('div', { class: 'muted small' },
-                  '从当前表单套用所选字段；每批最多 100 文件，累计最多 1,000,000 字符。内部切页保留，刷新或关闭会丢失；草稿不包含图片与歌词。'),
+                  '从当前表单套用所选文字（含歌词，不含图片）；每批最多 100 文件，累计最多 1,000,000 字符。内部切页保留，刷新或关闭会丢失。全选 / 清空仅改变字段勾选。'),
+                h('div', { class: 'toolbar', style: 'margin-top:8px' }, allFieldsBtn, clearFieldsBtn),
                 fieldBox, preview, status,
                 h('div', { class: 'toolbar', style: 'margin-top:8px' }, closeBtn, previewBtn, stageBtn)));
               syncDraftPanel();
@@ -13461,6 +13495,10 @@ function renderMusicTag(root) {
                       '使用');
                     useBtn.addEventListener('click', function () {
                       if (busy) return;
+                      if (Object.prototype.hasOwnProperty.call(musicTagDrafts[draftKey(row.rel)] || {}, 'lyrics')) {
+                        toast('当前文件有歌词草稿，请先写入标签或清空当前目录草稿，再使用歌词候选', 'info');
+                        return;
+                      }
                       if (pictureEditor && (pictureEditor.isDirty() || pictureEditor.isReading())) {
                         toast('请先写入或取消图片修改，再使用歌词候选', 'info');
                         return;
@@ -13556,7 +13594,7 @@ function renderMusicTag(root) {
       root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
         h('div', { class: 'row-title', style: 'margin-bottom:8px' },
           '音乐目录 · ' + fmtNumber(data.total)
-          + (data.truncated ? '（仅前 300 个）' : '')),
+          + (data.truncated ? '（初次载入 ' + fmtNumber((data.files || []).length) + ' 个）' : '')),
         h('div', { class: 'toolbar' },
           relInput, addFileBtn, addFolderBtn,
           h('span', { style: 'flex:1' }),
