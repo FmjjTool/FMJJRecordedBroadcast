@@ -26,13 +26,13 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from toolbox.memory_cache import ByteLRU
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QDate, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor, QFont, QFontDatabase, QIcon, QImage, QImageReader,
-    QPainter, QPainterPath, QPalette, QPen, QPixmap, QTextLayout, QTextOption,
+    QPainter, QPainterPath, QPalette, QPen, QPixmap, QTextCharFormat, QTextLayout, QTextOption,
 )
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
+    QApplication, QCalendarWidget, QCheckBox, QComboBox, QDateEdit, QDialog, QDoubleSpinBox,
     QFileDialog, QFontComboBox, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QListView,
     QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox,
@@ -61,30 +61,6 @@ FIELD_PLACEHOLDERS = {
     "date": "日期，如 2026-09-05",
     "remark": "备注（可换行，留空不显示）",
 }
-
-_FIELD_ALIGN_COMBO_QSS = """
-QComboBox#coverFieldAlignCombo {
-    min-height: 30px;
-    padding: 6px 30px 6px 10px;
-    color: palette(text);
-    background: palette(base);
-    border: 1px solid palette(mid);
-    border-radius: 6px;
-    selection-background-color: palette(highlight);
-    selection-color: palette(highlighted-text);
-}
-QComboBox#coverFieldAlignCombo:hover {
-    border-color: palette(dark);
-}
-QComboBox#coverFieldAlignCombo:focus {
-    border-color: palette(highlight);
-}
-QComboBox#coverFieldAlignCombo:disabled {
-    color: palette(placeholder-text);
-    background: palette(alternate-base);
-    border-color: palette(shadow);
-}
-"""
 
 DEFAULT_FONT_FAMILY = "Microsoft YaHei"
 CANVAS_REF_H = 1080          # 字号比例基准高度（font_size_ratio = px / 1080）
@@ -924,6 +900,95 @@ class ColorPickerDialog(QDialog):
         self.accept()
 
 
+class CoverCalendarWidget(QCalendarWidget):
+    def __init__(self, date_edit: "CoverDateEdit"):
+        super().__init__(date_edit)
+        self._date_edit = date_edit
+        self.setObjectName("coverDateCalendar")
+        self.setGridVisible(False)
+        self.setVerticalHeaderFormat(
+            QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader)
+        weekend_format = QTextCharFormat()
+        weekend_format.setForeground(current_palette().color(QPalette.ColorRole.Text))
+        for weekday in (Qt.DayOfWeek.Saturday, Qt.DayOfWeek.Sunday):
+            self.setWeekdayTextFormat(weekday, weekend_format)
+        self.setStyleSheet("""
+            QCalendarWidget#coverDateCalendar {
+                background: palette(base);
+                color: palette(text);
+            }
+            QCalendarWidget#coverDateCalendar QWidget#qt_calendar_navigationbar {
+                background: palette(alternate-base);
+            }
+            QCalendarWidget#coverDateCalendar QToolButton {
+                color: palette(text);
+                background: transparent;
+                border: none;
+                border-radius: 4px;
+                padding: 2px;
+            }
+            QCalendarWidget#coverDateCalendar QToolButton:hover {
+                background: palette(midlight);
+                color: palette(link);
+            }
+            QCalendarWidget#coverDateCalendar QAbstractItemView {
+                background: palette(base);
+                color: palette(text);
+                selection-background-color: palette(highlight);
+                selection-color: palette(highlighted-text);
+            }
+        """)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._date_edit.text():
+            today = QDate.currentDate()
+            self.setCurrentPage(today.year(), today.month())
+
+
+class CoverDateEdit(QDateEdit):
+    """封面日期选择框，使用空日期哨兵保持可选填语义。"""
+
+    EMPTY = QDate(1900, 1, 1)
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setCalendarPopup(True)
+        self.setDisplayFormat("yyyy-MM-dd")
+        self.setDateRange(self.EMPTY, QDate(2100, 12, 31))
+        # Qt treats an empty special-value string as disabled, so keep a space
+        # for the visual blank while text() returns the actual empty value.
+        self.setSpecialValueText(" ")
+        self.setDate(self.EMPTY)
+        self.setToolTip("点击日历按钮选择日期，也可直接输入 yyyy-MM-dd")
+        self._refresh_calendar()
+        app = QApplication.instance()
+        if app is not None:
+            app.paletteChanged.connect(self._refresh_calendar)
+
+    def _refresh_calendar(self, *_args):
+        calendar = CoverCalendarWidget(self)
+        current = self.date() if self.text() else QDate.currentDate()
+        calendar.setCurrentPage(current.year(), current.month())
+        if self.text():
+            calendar.setSelectedDate(current)
+        self.setCalendarWidget(calendar)
+
+    def text(self) -> str:
+        current = self.date()
+        return "" if current == self.EMPTY else current.toString("yyyy-MM-dd")
+
+    def setText(self, value: str) -> None:  # noqa: N802 - 兼容 QLineEdit 用法
+        raw = str(value or "").strip()
+        parsed = QDate.fromString(raw, "yyyy-MM-dd") if raw else QDate()
+        valid = (parsed.isValid() and parsed != self.EMPTY
+                 and self.minimumDate() <= parsed <= self.maximumDate())
+        self.setDate(parsed if valid else self.EMPTY)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 # ==================== 字段控制面板 ====================
 
 class FieldPanel(QWidget):
@@ -956,26 +1021,41 @@ class FieldPanel(QWidget):
         head.addWidget(name)
         head.addStretch(1)
         self.align_combo = NoWheelComboBox(self)
-        self.align_combo.setObjectName("coverFieldAlignCombo")
         self.align_combo.setToolTip("对齐方式（决定文字块水平锚点含义）")
         for text, _key in ALIGN_ITEMS:
             self.align_combo.addItem(text)
-        self.align_combo.setFixedWidth(92)
+        self.align_combo.setFixedWidth(76)
         head.addWidget(self.align_combo)
         v.addLayout(head)
 
         # 文本
+        self.date_clear_button: Optional[QPushButton] = None
         if multiline:
             self.text_edit = QTextEdit(self)
             self.text_edit.setPlaceholderText(placeholder)
             self.text_edit.setFixedHeight(58)
             self.text_edit.textChanged.connect(self._on_text_changed)
+            v.addWidget(self.text_edit)
+        elif key == "date":
+            self.text_edit = CoverDateEdit(self)
+            self.text_edit.setObjectName("coverDateEdit")
+            self.text_edit.dateChanged.connect(self._on_text_changed)
+            date_row = QHBoxLayout()
+            date_row.setSpacing(6)
+            date_row.addWidget(self.text_edit, 1)
+            self.date_clear_button = QPushButton("清空", self)
+            self.date_clear_button.setProperty("variant", "secondary")
+            self.date_clear_button.setFixedSize(52, 30)
+            self.date_clear_button.setToolTip("清空日期")
+            self.date_clear_button.clicked.connect(self._clear_date)
+            date_row.addWidget(self.date_clear_button)
+            v.addLayout(date_row)
         else:
             self.text_edit = QLineEdit(self)
             self.text_edit.setPlaceholderText(placeholder)
             self.text_edit.setClearButtonEnabled(True)
             self.text_edit.textChanged.connect(self._on_text_changed)
-        v.addWidget(self.text_edit)
+            v.addWidget(self.text_edit)
 
         # 字体 + 字号 + 颜色 + 粗斜体（一行排完，滚轮不改值）
         row = QHBoxLayout()
@@ -1038,6 +1118,8 @@ class FieldPanel(QWidget):
                 self.text_edit.setPlainText(state.text)
             else:
                 self.text_edit.setText(state.text)
+                if self.key == "date":
+                    state.text = self.text_edit.text()
             self.font_combo.setCurrentFont(QFont(state.font_family))
             size = max(FONT_SIZE_MIN, min(FONT_SIZE_MAX,
                                           round(state.font_size_ratio * CANVAS_REF_H)))
@@ -1083,6 +1165,10 @@ class FieldPanel(QWidget):
         self.state.text = (self.text_edit.toPlainText() if self.multiline
                             else self.text_edit.text())
         self._notify()
+
+    def _clear_date(self):
+        if self.key == "date" and isinstance(self.text_edit, CoverDateEdit):
+            self.text_edit.setText("")
 
     def _on_font_changed(self, font: QFont):
         if self._applying or self.state is None:
@@ -1334,7 +1420,6 @@ class CoverMakerPage(BasePage):
 
     def __init__(self, app, bg_folder=None):
         super().__init__(app)
-        self.setStyleSheet(_FIELD_ALIGN_COMBO_QSS)
         section = _read_cover_config()
 
         self.states = _restore_states(section.get("fields"))
