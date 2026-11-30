@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime
@@ -165,6 +166,44 @@ def recent_runs(limit: int = 20) -> list[dict]:
 
 # ==================== 断点续传 ====================
 
+MAX_RESUME_BYTES = 4 * 1024 * 1024
+
+
+class ResumeStateError(RuntimeError):
+    """已有断点不可解释时保留原记录，禁止当成新上传重建。"""
+    retryable = False
+
+
+def _resume_payload(payload: str) -> dict:
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError('duplicate key')
+            result[key] = value
+        return result
+
+    def number(value):
+        parsed = float(value)
+        if not math.isfinite(parsed):
+            raise ValueError('non-finite number')
+        return parsed
+
+    def constant(_value):
+        raise ValueError('non-finite number')
+
+    try:
+        if not isinstance(payload, str) or not 0 < len(payload.encode('utf-8')) <= MAX_RESUME_BYTES:
+            raise ValueError('payload limit')
+        data = json.loads(payload, object_pairs_hook=pairs,
+                          parse_float=number, parse_constant=constant)
+        if not isinstance(data, dict) or not data:
+            raise ValueError('nonempty object required')
+        return data
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        raise ResumeStateError('上传断点损坏或超限，已保留并停止，须人工核对') from None
+
+
 class ResumeHandle:
     """一条文件的续传句柄：按 (后端, 路径, 大小, mtime, 远端目录) 定位。
 
@@ -184,16 +223,19 @@ class ResumeHandle:
     def load(self) -> dict:
         with connect() as conn:
             row = conn.execute(
-                "SELECT payload FROM resume WHERE token=?", (self.token,)).fetchone()
+                "SELECT CASE WHEN typeof(payload)='text'"
+                " AND length(CAST(payload AS BLOB)) BETWEEN 1 AND ? THEN payload END"
+                " FROM resume WHERE token=?", (MAX_RESUME_BYTES, self.token)).fetchone()
         if not row:
             return {}
-        try:
-            data = json.loads(row[0] or "{}")
-        except ValueError:
-            return {}
-        return data if isinstance(data, dict) else {}
+        return _resume_payload(row[0])
 
     def save(self, payload: dict) -> None:
+        try:
+            encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+            _resume_payload(encoded)
+        except (TypeError, ValueError, RecursionError, OverflowError):
+            raise ResumeStateError('上传断点格式或大小无效，原记录已保留') from None
         with connect() as conn:
             conn.execute(
                 "INSERT INTO resume (token, provider, local_path, size, mtime, payload,"
@@ -201,7 +243,7 @@ class ResumeHandle:
                 " ON CONFLICT(token) DO UPDATE SET payload=excluded.payload,"
                 " updated_at=excluded.updated_at",
                 (self.token, self.provider, self.local_path, self.size, self.mtime,
-                 json.dumps(payload, ensure_ascii=False), _now()),
+                 encoded, _now()),
             )
 
     def clear(self) -> None:

@@ -239,47 +239,40 @@ class BaiduClient:
 
     def download_links(self, fsids: list[str]) -> dict[str, str]:
         """按 fs_id 批量取 dlink；返回值 `{fs_id: dlink}`。"""
-        ids: list[int] = []
-        for value in fsids:
-            try:
-                ids.append(int(value))
-            except (TypeError, ValueError):
-                continue
+        if not isinstance(fsids, (list, tuple)) or len(fsids) > 1000:
+            raise BaiduError(-1, '下载文件号数量超限或格式无效')
+        normalized = [self._fsid(value) for value in fsids]
+        if any(not value for value in normalized) or len(set(normalized)) != len(normalized):
+            raise BaiduError(-1, '下载文件号格式无效或重复')
+        ids = [int(value) for value in normalized]
         if not ids:
             return {}
         try:
-            # 下载调用链首次取 token 也禁止自动跳转；其它业务仍沿用原属性。
-            if not self._bdstoken:
-                token_resp = self.session.get(
-                    f"{BASE}/api/gettemplatevariable",
-                    params={"clienttype": 0, "app_id": APP_ID, "web": 1,
-                            "fields": '["bdstoken"]'}, timeout=TIMEOUT, allow_redirects=False)
-                if not 200 <= token_resp.status_code < 300:
-                    token_resp.close()
-                    raise BaiduError(-1, "下载认证接口拒绝请求或发生跳转")
-                token_data = self._json(token_resp, "/api/gettemplatevariable")
-                self._bdstoken = str((token_data.get("result") or {}).get("bdstoken") or "")
-                if not self._bdstoken:
-                    raise BaiduError(-1, "下载认证接口未返回有效凭据")
+            token = self.bdstoken
             resp = self.session.get(f"{BASE}/api/filemetas", params={
                 **self._common(), "fsids": json.dumps(ids), "dlink": 1,
-                "bdstoken": self._bdstoken}, timeout=TIMEOUT, allow_redirects=False)
+                "bdstoken": token}, timeout=TIMEOUT, allow_redirects=False)
             if not 200 <= resp.status_code < 300:
                 resp.close()
                 raise BaiduError(-1, "下载链接接口拒绝请求或发生跳转")
-            data = self._json(resp, "/api/filemetas")
-            if int(data.get("errno") or 0):
-                raise BaiduError(-1, "下载链接接口拒绝请求")
+            data = self._check(self._json(resp, "/api/filemetas"), "/api/filemetas")
         except BaiduError:
             raise
         except Exception:
             raise BaiduError(-1, "下载链接接口连接失败或响应异常") from None
         links: dict[str, str] = {}
-        for index, item in enumerate(data.get("info") or []):
-            fid = str(item.get("fs_id") or (ids[index] if index < len(ids) else ""))
-            url = str(item.get("dlink") or "")
-            if fid and url:
-                links[fid] = url
+        entries = data.get('info')
+        if not isinstance(entries, list) or len(entries) != len(ids):
+            raise BaiduError(-1, '下载链接响应结构或数量未确认')
+        requested = set(normalized)
+        for item in entries:
+            fid = self._fsid(item.get('fs_id')) if isinstance(item, dict) else ''
+            url = item.get('dlink') if isinstance(item, dict) else None
+            if (fid not in requested or fid in links or not isinstance(url, str)
+                    or not 0 < len(url) <= 16384
+                    or any(ord(c) < 32 or ord(c) == 127 for c in url)):
+                raise BaiduError(-1, '下载链接未绑定请求文件或格式无效')
+            links[fid] = url
         if not links:
             raise BaiduError(-1, "未取到下载直链", "/api/filemetas")
         return links
@@ -354,6 +347,36 @@ class BaiduClient:
 
     # ==================== 上传 ====================
 
+    @staticmethod
+    def _fsid(value) -> str:
+        if (type(value) not in (int, str) or not str(value).isascii()
+                or not str(value).isdecimal() or not 0 < len(str(value)) <= 32
+                or int(value) <= 0):
+            return ''
+        return str(int(value))
+
+    def _completion_receipt(self, remote_path: str, data: dict) -> dict:
+        fsid = self._fsid(data.get('fs_id')) if isinstance(data, dict) else ''
+        if not fsid or data.get('path') != remote_path:
+            raise BaiduError(-1, '上传完成回执未确认，断点已保留，须人工核对')
+        return {'path': remote_path, 'fs_id': fsid}
+
+    def _confirm_upload(self, remote_path: str, size: int, receipt: dict) -> None:
+        """回执与当前目录须指向同一文件；同名同大小的旧文件不能替代确认。"""
+        fsid = self._completion_receipt(remote_path, receipt)['fs_id']
+        parent, name = remote_path.rsplit('/', 1)
+        matches = [item for item in self.list_dir(parent or '/')
+                   if (item.get('path') == remote_path or item.get('server_filename') == name
+                       or self._fsid(item.get('fs_id')) == fsid)]
+        if len(matches) == 1:
+            item = matches[0]
+            if (item.get('path') == remote_path and item.get('server_filename') == name
+                    and self._fsid(item.get('fs_id')) == fsid
+                    and type(item.get('size')) is int and item['size'] == size
+                    and type(item.get('isdir')) is int and item['isdir'] == 0):
+                return
+        raise BaiduError(-1, '上传文件身份或大小未确认，断点已保留，须人工核对')
+
     @upload_guard
     def upload_file(self, local_path, remote_dir: str, on_progress=None,
                     on_stage=None, hashes=None, resume=None) -> dict:
@@ -367,8 +390,7 @@ class BaiduClient:
         if size <= 0:
             raise BaiduError(-1, "百度网盘不允许上传 0 字节文件")
         remote_dir = checked_remote_dir(remote_dir or '')
-        target_dir = self.ensure_dir(remote_dir)
-        remote_path = f"{target_dir.rstrip('/')}/{path.name}"
+        remote_path = f"/{remote_dir}/{path.name}" if remote_dir else f"/{path.name}"
 
         if on_stage is not None:
             on_stage("hash", path.name, size)
@@ -378,41 +400,82 @@ class BaiduClient:
         uploadid = ""
         done = 0
         completed: set[int] = set()
-        if (saved.get("md5") == file_md5 and int(saved.get("size") or -1) == size
-                and saved.get("uploadid")):
-            uploadid = str(saved["uploadid"])
-            done = max(0, int(saved.get("done") or 0))
-            completed = {int(x) for x in (saved.get("parts") or range(done))}
-            while done in completed:
-                done += 1
+        phase, receipt, instant = 'upload', {}, False
+        total_parts = max(1, -(-size // BLOCK_SIZE))
+        if saved:
+            parts, done, uploadid = saved.get('parts'), saved.get('done'), saved.get('uploadid')
+            phase = saved.get('phase')
+            if (saved.get('md5') != file_md5 or type(saved.get('size')) is not int
+                    or saved['size'] != size or saved.get('remote_path') != remote_path
+                    or phase not in ('upload', 'confirm')
+                    or not isinstance(uploadid, str) or len(uploadid) > 4096
+                    or (phase == 'upload' and not uploadid)
+                    or any(ord(c) < 32 or ord(c) == 127 for c in uploadid)
+                    or type(done) is not int or not 0 <= done <= total_parts
+                    or not isinstance(parts, list) or len(parts) > total_parts
+                    or any(type(x) is not int or not 0 <= x < total_parts for x in parts)
+                    or len(set(parts)) != len(parts)):
+                raise BaiduError(-1, '上传断点与文件或目标不符，已保留并停止')
+            completed = set(parts)
+            prefix = 0
+            while prefix in completed:
+                prefix += 1
+            if done != prefix:
+                raise BaiduError(-1, '上传断点分片进度不一致，已保留并停止')
+            if phase == 'confirm':
+                receipt, instant = saved.get('receipt'), saved.get('instant')
+                if (type(instant) is not bool or (not instant and done != total_parts)
+                        or (instant and (done or completed))):
+                    raise BaiduError(-1, '上传断点完成状态不一致，已保留并停止')
+                receipt = self._completion_receipt(remote_path, receipt)
+
+        # 断点的来源、目标与分片结构验证必须先于任何建目录请求。
+        if not saved and self.ensure_dir(remote_dir) != ('/' + remote_dir if remote_dir else '/'):
+            raise BaiduError(-1, '上传目标目录未确认，已停止')
 
         def _persist() -> None:
             if resume is not None:
                 resume.save({"md5": file_md5, "size": size,
-                             "uploadid": uploadid, "done": done,
-                             "parts": sorted(completed)})
+                             "remote_path": remote_path, "uploadid": uploadid, "done": done,
+                             "parts": sorted(completed), "phase": phase,
+                             "receipt": receipt, "instant": instant})
+
+        def _finish() -> dict:
+            self._confirm_upload(remote_path, size, receipt)
+            if resume is not None:
+                resume.clear()
+            self._index_cache.pop(remote_dir, None)
+            return {"fid": remote_path, "instant": instant, "visible": True,
+                    "md5": file_md5, "size": size}
 
         try:
+            if phase == 'confirm':
+                return _finish()
             if not uploadid:
+                # 请求发出前记录意图，响应丢失后不把旧任务当新上传重建。
+                phase = 'initializing'
+                _persist()
                 resp = self.session.post(f"{BASE}/api/precreate", data={
                     "path": remote_path, "size": size, "isdir": 0,
                     "block_list": json.dumps(blocks), "autoinit": 1, "rtype": 0,
                     "bdstoken": self.bdstoken, **self._common()}, timeout=TIMEOUT)
                 pre = self._check(self._json(resp, "/api/precreate"), "/api/precreate")
-                uploadid = str(pre.get("uploadid") or "")
-                if not uploadid and int(pre.get('return_type') or 0) != 2:
+                if type(pre.get('return_type')) is not int or pre['return_type'] not in (1, 2):
+                    raise BaiduError(-1, '上传初始化结果不明确，已停止')
+                if pre['return_type'] == 2:
+                    receipt = self._completion_receipt(remote_path, pre)
+                    phase, instant = 'confirm', True
+                    _persist()
+                    return _finish()
+                uploadid = pre.get('uploadid')
+                if (not isinstance(uploadid, str) or not 0 < len(uploadid) <= 4096
+                        or any(ord(c) < 32 or ord(c) == 127 for c in uploadid)):
                     raise BaiduError(-1, '上传初始化未返回有效任务号')
-                if int(pre.get("return_type") or 0) == 2:
-                    if resume is not None:
-                        resume.clear()
-                    self._index_cache.pop(remote_dir, None)
-                    return {"fid": remote_path, "instant": True,
-                            "md5": file_md5, "size": size}
+                phase = 'upload'
                 _persist()
 
             if on_stage is not None:
                 on_stage("upload", path.name, size)
-            total_parts = max(1, -(-size // BLOCK_SIZE))
 
             def part_length(partseq: int) -> int:
                 return max(0, min(BLOCK_SIZE, size - partseq * BLOCK_SIZE))
@@ -489,18 +552,17 @@ class BaiduClient:
                     _persist()
                     transfer.finish(partseq, length)
 
+            phase = 'committing'
+            _persist()
             resp = self.session.post(f"{BASE}/api/create", data={
                 "path": remote_path, "size": size, "isdir": 0,
                 "block_list": json.dumps(blocks), "uploadid": uploadid, "rtype": 0,
                 "bdstoken": self.bdstoken, **self._common()}, timeout=TIMEOUT * 2)
             created = self._check(self._json(resp, "/api/create"), "/api/create")
-            if created.get('path') != remote_path:
-                raise BaiduError(-1, '上传完成路径未确认，须人工核对')
-            if resume is not None:
-                resume.clear()
-            self._index_cache.pop(remote_dir, None)
-            return {"fid": str(created.get("path") or remote_path), "instant": False,
-                    "md5": file_md5, "size": size}
+            receipt = self._completion_receipt(remote_path, created)
+            phase = 'confirm'
+            _persist()
+            return _finish()
         except Exception:
             # 不把结果不明的旧任务清除后重建，保留断点供用户核对。
             raise

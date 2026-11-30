@@ -525,10 +525,7 @@ def _share_uploaded_folder(client, mapping: Mapping, result: BackupResult,
 def run_all(mappings: list[Mapping] | None = None, progress=None, log=None,
             stop_event=None, force: bool = False) -> list[BackupResult]:
     """按顺序跑全部启用的映射；鉴权失败时只报一次错，不重复请求。"""
-    try:  # 顺手清掉 7 天前的续传记录，避免状态库长期膨胀
-        state.purge_resume(7)
-    except Exception:  # noqa: BLE001
-        pass
+    # 未决断点可能对应已产生云端副作用的任务，不能仅按年龄静默删除后重建。
     items = [m for m in (mappings if mappings is not None else load_mappings())
              if m.enabled and m.local_dir]
     results: list[BackupResult] = []
