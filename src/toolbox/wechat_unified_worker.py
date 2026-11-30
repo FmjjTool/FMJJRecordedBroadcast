@@ -19,6 +19,7 @@ class _Modes(_Commands):
         super().__init__(stream, wake)
         self._mode_lock = threading.Lock()
         self._reading = self._video = False
+        self.finish = threading.Event()
 
     def modes(self):
         with self._mode_lock:
@@ -40,6 +41,13 @@ class _Modes(_Commands):
                 if not first and value == {'command': 'stop'}:
                     self.stop.set()
                     return
+                if not first and value == {'command': 'finish'}:
+                    # A user-completed round may hand off its candidate after
+                    # restoration. Keep reading: a later hard stop must still
+                    # discard it during a slow cleanup.
+                    self.finish.set()
+                    self.wake.set()
+                    continue
                 expected = {'command', 'reading_enabled', 'video_enabled'} | ({'timeout'} if first else set())
                 reading, video = value.get('reading_enabled'), value.get('video_enabled')
                 timeout = value.get('timeout', _MAX_TIMEOUT)
@@ -130,11 +138,13 @@ def run_worker(reader, writer, *, certificate_factory=None, lease_factory=None,
         if commands.modes()[0] and candidate.capture(url):
             stage('valid_candidates')
 
-    def interrupted(*, deadline_check=True):
+    def interrupted(*, deadline_check=True, finish_check=True):
         if commands.bad.is_set() or output_failed:
             return 'error'
         if commands.stop.is_set() or not parent_alive():
             return 'cancelled'
+        if finish_check and commands.finish.is_set():
+            return 'finished'
         if deadline_check and deadline is not None and clock() >= deadline:
             return 'expired'
         return None
@@ -190,7 +200,7 @@ def run_worker(reader, writer, *, certificate_factory=None, lease_factory=None,
                         cache.start()
                     except Exception:
                         stage('cache_errors')  # The explicit network path can still capture.
-                if modes[0] and candidate.read():
+                if modes[0] and not modes[1] and candidate.read():
                     state = 'succeeded'
                     break
                 if not proxy.running:
@@ -211,7 +221,7 @@ def run_worker(reader, writer, *, certificate_factory=None, lease_factory=None,
         if isinstance(error, CaptureNativeError) and error.code in _SAFE_CODES:
             code = error.code
     finally:
-        # A candidate or stop can win the loop before an already accepted
+        # Completion or stop can win the loop before an already accepted
         # video is dequeued. Seal producers and deliver that bounded tail
         # before announcing restoration; no row is lost at the shared stop.
         pending_records = []
@@ -253,7 +263,11 @@ def run_worker(reader, writer, *, certificate_factory=None, lease_factory=None,
                         retry_wait(1)
                     except BaseException:
                         pass
-        state = interrupted(deadline_check=False) or state
+        state = interrupted(deadline_check=False, finish_check=False) or state
+        if state in ('finished', 'expired') and candidate.read():
+            state = 'succeeded'
+        elif state == 'finished':
+            state = 'cancelled'
         extra = dict(cleanup_ok=True, code=code)
         if state == 'succeeded':
             extra['url'] = candidate.read()

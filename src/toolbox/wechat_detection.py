@@ -74,6 +74,7 @@ class WechatDetectionController:
         self._lock = threading.RLock()
         self._write_lock = threading.Lock()
         self._stop_request = threading.Event()
+        self._finish_request = threading.Event()
         self._state = "idle"
         self._message = _MESSAGES["idle"]
         self._busy = False
@@ -130,6 +131,7 @@ class WechatDetectionController:
             self._cancelled = False
             self._expired = False
             self._stop_request.clear()
+            self._finish_request.clear()
             self._diagnostics = dict.fromkeys(_DIAGNOSTIC_FIELDS, 0)
             self._deadline = self._clock() + self._timeout
             self._set("starting", busy=True, cleanup_ok=True)
@@ -157,6 +159,14 @@ class WechatDetectionController:
             self._cancelled = True
             self._stop_request.set()
             self._set("restoring", cleanup_failed=self._cleanup_failed)
+        return self.status()
+
+    def finish(self) -> dict:
+        """End observation; install only a clean, validated final candidate."""
+        with self._lock:
+            if self._busy and not self._cancelled:
+                self._finish_request.set()
+                self._set("restoring", cleanup_failed=self._cleanup_failed)
         return self.status()
 
     @staticmethod
@@ -190,7 +200,7 @@ class WechatDetectionController:
         process = None
         terminal = None
         malformed = False
-        sent_stop = False
+        sent_command = None
         try:
             process = self._factory()
             events = queue.Queue(maxsize=16)
@@ -209,17 +219,23 @@ class WechatDetectionController:
             while True:
                 with self._lock:
                     if (self._clock() >= self._deadline and terminal is None
-                            and self._state in ("starting", "detecting")):
+                            and sent_command is None and not self._finish_request.is_set()
+                            and self._state in ("starting", "detecting", "restoring")):
                         self._expired = True
                     if not self._enabled():
                         self._cancelled = True
-                    must_stop = self._cancelled or self._expired or malformed
-                    if must_stop:
+                    must_stop = self._cancelled or malformed
+                    must_finish = self._expired or self._finish_request.is_set()
+                    if must_stop or must_finish:
                         self._set("restoring", cleanup_failed=self._cleanup_failed)
-                if self._stop_request.is_set() or (must_stop and not sent_stop):
+                if self._stop_request.is_set() or (must_stop and sent_command != "stop"):
                     self._stop_request.clear()
                     self._send(process, {"command": "stop"})
-                    sent_stop = True
+                    sent_command = "stop"
+                elif must_finish and sent_command is None:
+                    self._finish_request.clear()
+                    self._send(process, {"command": "finish"})
+                    sent_command = "finish"
                 try:
                     kind, data = events.get(timeout=0.15)
                 except queue.Empty:
@@ -263,7 +279,7 @@ class WechatDetectionController:
                     if state == "restoring":
                         self._set("restoring", cleanup_ok=False,
                                   cleanup_failed=data.get("cleanup_failed") is True)
-                    elif not must_stop:
+                    elif not must_stop and not must_finish and sent_command is None:
                         self._set(state, cleanup_ok=False)
             with self._lock:
                 cleaned = bool(terminal and terminal.get("cleanup_ok") is True)
@@ -275,8 +291,6 @@ class WechatDetectionController:
                     self._set("error", busy=False, cleanup_ok=True)
                 elif self._cancelled or not self._enabled():
                     self._set("cancelled", busy=False, cleanup_ok=True)
-                elif self._expired:
-                    self._set("expired", busy=False, cleanup_ok=True)
                 elif terminal["state"] == "succeeded":
                     candidate = terminal.pop("url", "")
                     try:
@@ -288,6 +302,8 @@ class WechatDetectionController:
                         self._set("succeeded", busy=False, cleanup_ok=True)
                     finally:
                         candidate = ""
+                elif self._expired and terminal["state"] != "error":
+                    self._set("expired", busy=False, cleanup_ok=True)
                 else:
                     code = terminal.get("code")
                     message = (_ERROR_MESSAGES.get(code) if isinstance(code, str)

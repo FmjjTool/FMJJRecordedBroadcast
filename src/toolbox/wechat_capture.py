@@ -25,7 +25,7 @@ _CACHE_MESSAGES = {
 }
 _PROXY_MESSAGES = {
     'starting': '正在准备微信统一检测',
-    'detecting': '统一代理已开启，请在电脑微信新打开公众号文章或视频号内容',
+    'detecting': '统一代理已开启，请在电脑微信新打开并播放内容；识别文章后仍继续捕获视频，点击结束检测后使用阅读信息',
     'restoring': '正在还原临时网络设置，请勿强制退出',
     'succeeded': '已识别公众号阅读信息，本轮统一检测已结束；已捕获视频可继续下载',
     'cancelled': '已停止统一检测并还原临时网络设置',
@@ -260,6 +260,23 @@ class WechatCaptureController:
             if self._round:
                 self._user_stopped = True
                 self._stop_owners(retry=True)
+            return self.status()
+
+    def finish(self):
+        """User completion keeps a candidate; shutdown/failed status use stop."""
+        with self._lock:
+            if self._round:
+                self._pending_reading = False
+                self._stopping = True
+                self._user_stopped = True
+                if self._owned_reading and not self._fault:
+                    try:
+                        self._owner('reading').finish()
+                    except Exception:
+                        self._fault = True
+                        self._stop_owners()
+                else:
+                    self._stop_owners()
             return self.status()
 
 

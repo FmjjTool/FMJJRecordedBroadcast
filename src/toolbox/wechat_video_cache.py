@@ -87,21 +87,36 @@ def _cache_candidates(text, keys):
     for physical_line in text[-MAX_FILE_BYTES:].splitlines():
         line = physical_line.replace('\0', '')
         fields = line.split(',')
-        exact = {field: fields[index + 1] if index + 1 < len(fields) else None
-                 for index, field in enumerate(fields)}
+        exact = {}
+        for index, field in enumerate(fields):
+            if field.startswith('https://finder.video.qq.com/'):
+                adjacent = exact.setdefault(field, set())
+                if len(adjacent) < 2:
+                    adjacent.add(fields[index + 1] if index + 1 < len(fields) else None)
         for match in _URL.finditer(line):
             value = match.group(0)
             parsed = _media(value)
             if parsed is None:
                 continue
             value, encfilekey, signed = parsed
+            association = (urlsplit(value).path, encfilekey)
+            seed = None
             if value in exact:
-                seed = exact[value]
-                if not _seed(seed):
+                adjacent = exact[value]
+                if len(adjacent) != 1 or not _seed(next(iter(adjacent))):
+                    # Contradictory occurrences of this exact URL are not an
+                    # authorization to choose one of their decoding seeds.
+                    if any(_seed(candidate) for candidate in adjacent):
+                        _remember(keys, association, '', MAX_KEYS)
                     continue
-                _remember(keys, encfilekey, seed, MAX_KEYS)
+                seed = next(iter(adjacent))
+                remembered = keys.get(association)
+                _remember(keys, association,
+                          seed if association not in keys or remembered == seed else '', MAX_KEYS)
             if signed:
-                candidates.append((value, encfilekey))
+                # Preserve a directly observed pair even if a later record
+                # makes reuse of this path/key association ambiguous.
+                candidates.append((value, association, seed))
             if len(candidates) >= MAX_ITEMS * 4:
                 break
         if len(candidates) >= MAX_ITEMS * 4:
@@ -111,11 +126,11 @@ def _cache_candidates(text, keys):
 
 def _dtos(candidates, keys):
     found, seen = [], set()
-    for value, encfilekey in candidates:
-        seed = keys.get(encfilekey)
+    for value, association, explicit_seed in candidates:
+        seed = explicit_seed if explicit_seed is not None else keys.get(association)
         if not _seed(seed):
             continue
-        identifier = hashlib.sha256(value.encode('ascii')).hexdigest()[:20]
+        identifier = hashlib.sha256((value + '\0' + seed).encode('ascii')).hexdigest()[:20]
         if identifier in seen:
             continue
         seen.add(identifier)
@@ -133,9 +148,11 @@ def parse_cache_text(text, key_map=None) -> list[dict]:
 
     A new seed association requires an entire comma-separated URL field and
     its immediately following ASCII decimal field on the same physical line.
-    Other occurrences may reuse a validated seed by the exact decoded
-    encfilekey. Unlike the original, malformed/empty/overflowing seeds cannot
-    create a downloadable DTO. At most 200 DTOs and 512 seed entries survive.
+    Other occurrences may reuse a validated seed only for the exact media
+    path and decoded encfilekey, and only while that association is unambiguous.
+    Direct URL/seed pairs never inherit a later record's seed. Malformed,
+    empty or overflowing seeds cannot create a downloadable DTO. At most
+    200 DTOs and 512 seed entries survive.
     """
     keys = {} if key_map is None else key_map
     return _dtos(_cache_candidates(text, keys), keys)
@@ -284,7 +301,9 @@ class VideoCacheMonitor:
         self._queued_directories = 0
 
     def _publish_pending(self):
-        for item in _dtos(list(self._pending.items()), self._keys):
+        candidates = [(value, association, seed)
+                      for (value, seed), association in self._pending.items()]
+        for item in _dtos(candidates, self._keys):
             if self._stop.is_set():
                 return
             if item['id'] not in self._seen:
@@ -295,7 +314,8 @@ class VideoCacheMonitor:
                     continue
                 _remember(self._seen, item['id'], True, MAX_SEEN_MEDIA)
                 self._stage('cache_media')
-            self._pending.pop(item['url'], None)
+            self._pending.pop((item['url'], item['decode_key']), None)
+            self._pending.pop((item['url'], None), None)
 
     def _root_paths(self):
         roots = self._roots
@@ -488,8 +508,8 @@ class VideoCacheMonitor:
                     data = data.partition(b'\n')[2]
                 signature = self._signature('file', root, current)
             _remember(self._files, str(path), signature, MAX_TRACKED_FILES)
-            for value, key in _cache_candidates(data.decode('utf-8', errors='ignore'), self._keys):
-                _remember(self._pending, value, key, MAX_ITEMS)
+            for value, key, seed in _cache_candidates(data.decode('utf-8', errors='ignore'), self._keys):
+                _remember(self._pending, (value, seed), key, MAX_ITEMS)
             self._publish_pending()
         except (OSError, RuntimeError, ValueError):
             self._stage('cache_errors')

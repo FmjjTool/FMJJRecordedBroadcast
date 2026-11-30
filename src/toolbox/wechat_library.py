@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from toolbox import wechat_store as store
 from toolbox.durable_io import exclusive_file_lock
@@ -132,16 +133,21 @@ def _record(article):
         record[key] = store.clean_text(record[key], 500 if key == 'title' else 160)
         setattr(article, key, record[key])
     biz = str(record.get('biz') or '')
+    url_biz = parse_qs(urlsplit(article.url).query).get('__biz', [''])[0]
+    if biz and url_biz and biz != url_biz:
+        raise WechatUserError('文章链接与所属公众号不一致，已停止归档')
+    record['biz'] = article.biz = biz = store.validate_biz(biz or url_biz) if biz or url_biz else ''
     if biz:
-        store.save_account(biz, record.get('account') or '', remark=None,
-                           avatar=getattr(article, 'avatar', '') or getattr(article, 'avatar_url', ''))
+        account = store.save_account(biz, record.get('account') or '', remark=None,
+                                     avatar=getattr(article, 'avatar', '') or getattr(article, 'avatar_url', ''))
+        record['account'] = article.account = record['account'] or account['name']
     return store.upsert_article(record)[0]
 
 
 def collect_links(text, on_progress=None, on_log=None, is_cancelled=None):
     from platforms.wechat_article import fetch_article
     urls = _urls(text)
-    ok = failed = 0
+    ok = failed = account_unidentified = account_name_missing = 0
     cancelled = False
     for n, url in enumerate(urls, 1):
         try:
@@ -151,7 +157,14 @@ def collect_links(text, on_progress=None, on_log=None, is_cancelled=None):
             _check(is_cancelled)
             _record(article)
             ok += 1
-            _log(on_log, f'[{n}/{len(urls)}] 已归档：{article.title}')
+            detail = ''
+            if not article.biz:
+                account_unidentified += 1
+                detail = '（未识别到所属公众号）'
+            elif not article.account:
+                account_name_missing += 1
+                detail = '（公众号名称未识别）'
+            _log(on_log, f'[{n}/{len(urls)}] 已归档：{article.title}{detail}')
         except WechatCancelled:
             cancelled = True
             break
@@ -170,7 +183,12 @@ def collect_links(text, on_progress=None, on_log=None, is_cancelled=None):
             cancelled = True
             break
     summary = f'{"已取消" if cancelled else "已完成"}：归档 {ok} 篇，失败 {failed} 篇'
-    return {'ok': ok, 'failed': failed, 'cancelled': cancelled, 'summary': summary}
+    if account_unidentified:
+        summary += f'；{account_unidentified} 篇未识别到所属公众号'
+    if account_name_missing:
+        summary += f'；{account_name_missing} 篇公众号名称未识别'
+    return {'ok': ok, 'failed': failed, 'cancelled': cancelled, 'summary': summary,
+            'account_unidentified': account_unidentified, 'account_name_missing': account_name_missing}
 
 
 def sync_account(biz, mode='latest', max_pages=10, on_progress=None, on_log=None, is_cancelled=None):

@@ -177,7 +177,10 @@ def extract_video_metadata(payload, *, source='network') -> list[dict]:
                 key = hashlib.sha256(identity.encode()).hexdigest()[:20]
                 # Known platform IDs remain stable, but separate encrypted
                 # variants in one response must not erase each other's seed.
-                variant = (key, seed)
+                # A platform object ID/index can occur in conflicting copies
+                # within one callback. Never combine one media pair's URL
+                # with another copy's title or author.
+                variant = (key, seed, media_identity(value, seed))
                 if title:
                     known_titles.add(variant)
                 record = {'id': key, 'title': title or '视频号视频', 'author': author,

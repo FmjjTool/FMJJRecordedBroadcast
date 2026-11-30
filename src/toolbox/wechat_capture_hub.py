@@ -159,6 +159,7 @@ class WechatCaptureHub:
         self._process = None
         self._clients = []
         self._reading = self._video = self._stopping = self._blocked = False
+        self._finishing = False
         self._deadline = 0
         self._state = 'starting'
         self._diagnostics = dict.fromkeys(DIAGNOSTIC_STAGES, 0)
@@ -191,6 +192,9 @@ class WechatCaptureHub:
         with self._lock:
             if data == {'command': 'stop'} and client.started:
                 self.stop(client)
+                return
+            if data == {'command': 'finish'} and client.started:
+                self.finish(client)
                 return
             allowed = {'command', 'timeout'} | ({'proxy_enabled'} if client.kind == 'video' else set())
             timeout = data.get('timeout', 120)
@@ -251,7 +255,7 @@ class WechatCaptureHub:
                     self._reject(client, blocked=True)
                     self._clients.clear()
                     self._process = None
-                    self._reading = self._video = self._stopping = False
+                    self._reading = self._video = self._stopping = self._finishing = False
                     return
             try:
                 self._send(self._process, command)
@@ -263,8 +267,9 @@ class WechatCaptureHub:
             if client is not None and (not client.started or client._done.is_set()
                                        or client not in self._clients):
                 return
-            if self._process is not None and not self._stopping:
+            if self._process is not None and (not self._stopping or self._finishing):
                 self._stopping = True
+                self._finishing = False
                 try:
                     self._send(self._process, {'command': 'stop'})
                 except Exception:
@@ -272,6 +277,19 @@ class WechatCaptureHub:
                         self._process.stdin.close()  # EOF asks the child to restore.
                     except Exception:
                         pass
+
+    def finish(self, client):
+        """Restore first, then publish a candidate; never imply cancellation."""
+        with self._lock:
+            if (not client.started or client._done.is_set()
+                    or client not in self._clients or self._stopping):
+                return
+            if self._process is not None:
+                self._stopping = self._finishing = True
+                try:
+                    self._send(self._process, {'command': 'finish'})
+                except Exception:
+                    self.stop(client)
 
     @staticmethod
     def _counts(value, names):
@@ -347,6 +365,13 @@ class WechatCaptureHub:
             with self._lock:
                 clean = bool(terminal and not malformed)
                 if clean:
+                    if (terminal['state'] == 'succeeded'
+                            and self._stopping and not self._finishing):
+                        # A hard stop can arrive after the final record but
+                        # before EOF. Restoration is still attested; session
+                        # publication is no longer authorized by this round.
+                        terminal.pop('url', None)
+                        terminal['state'] = 'cancelled'
                     self._diagnostics = dict(terminal['diagnostics'])
                     self._reading_diagnostics = dict(terminal['reading_diagnostics'])
                     for client in tuple(self._clients):
@@ -371,7 +396,7 @@ class WechatCaptureHub:
                     client.finish(clean)
                 self._clients.clear()
                 self._process = None
-                self._reading = self._video = self._stopping = False
+                self._reading = self._video = self._stopping = self._finishing = False
                 self._state = 'starting'
                 if terminal is not None:
                     terminal.clear()

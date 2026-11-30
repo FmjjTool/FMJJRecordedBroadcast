@@ -251,9 +251,57 @@ def _read_url(session, url, *, kind="html", params=None, authenticated=False):
     raise Blocked("平台跳转次数过多", phase=kind)
 
 
-def _js_string(page, name):
-    match = re.search(r"\b" + re.escape(name) + r"\s*=\s*[\"']([^\"'\r\n]*)[\"']", page)
-    return html_lib.unescape(match.group(1)) if match else ""
+_JS_QUOTED = r'''(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*')'''
+_JS_PUBLIC_LITERAL = re.compile(
+    r"\s*(?:htmlDecode\s*\(\s*(?P<decoded>" + _JS_QUOTED
+    + r")\s*\)|(?P<literal>" + _JS_QUOTED + r"|[0-9]{1,24}))")
+
+
+def _js_literal(token):
+    if not token.startswith(("'", '"')):
+        return token
+    escapes = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
+               "\\": "\\", "/": "/", "'": "'", '"': '"'}
+    def decode(match):
+        value = match.group(1)
+        if value.startswith(("u", "x")):
+            return chr(int(value[1:], 16))
+        if value not in escapes:
+            raise ValueError
+        return escapes[value]
+    try:
+        value = re.sub(r"\\(u[0-9A-Fa-f]{4}|x[0-9A-Fa-f]{2}|.)", decode, token[1:-1])
+        value = value.encode("utf-16-le", errors="surrogatepass").decode("utf-16-le")
+        return html_lib.unescape(value)
+    except (ValueError, UnicodeError):
+        return ""
+
+
+def _js_string(scripts, name):
+    """只解析公开元数据的字面量、空值回退与 htmlDecode，不执行页面脚本。"""
+    assignment = re.compile(_JS_QUOTED + r"|//[^\r\n]*|/\*[\s\S]*?\*/|"
+                            r"(?P<assignment>(?<![\w$.])" + re.escape(name) + r"\s*=(?!=))")
+    for match in assignment.finditer(scripts):
+        if match.group("assignment") is None:
+            continue
+        expression = scripts[match.end():match.end() + 4096]
+        position, result = 0, ""
+        for _ in range(8):
+            literal = _JS_PUBLIC_LITERAL.match(expression, position)
+            if literal is None:
+                break
+            token = literal.group("decoded") or literal.group("literal")
+            value = _js_literal(token)
+            if not result and value:
+                result = value
+            position = literal.end()
+            if re.match(r"[ \t]*(?:[;,}\r\n]|$)", expression[position:]):
+                return result
+            fallback = re.match(r"\s*\|\|", expression[position:])
+            if fallback is None:
+                break
+            position += fallback.end()
+    return ""
 
 
 def fetch_article(url: str, session: Optional[requests.Session] = None) -> WechatArticle:
@@ -275,22 +323,30 @@ def fetch_article(url: str, session: Optional[requests.Session] = None) -> Wecha
             raise NotFound("内容不存在或已删除", phase="article")
         raise ParseChanged("未找到图文正文，页面可能已变化", phase="article")
     art = WechatArticle(url=public_url)
+    scripts = "\n".join(tag.get_text() for tag in soup.find_all("script") if not tag.get("src"))
     og_url = soup.find("meta", property="og:url")
     candidates = [og_url.get("content", "") if og_url else ""]
-    biz = _js_string(page, "biz")
-    mid = _js_string(page, "mid") or _js_string(page, "appmsgid")
-    idx, sn = _js_string(page, "idx"), _js_string(page, "sn")
+    biz = _js_string(scripts, "biz")
+    mid = _js_string(scripts, "mid") or _js_string(scripts, "appmsgid")
+    idx, sn = _js_string(scripts, "idx"), _js_string(scripts, "sn")
     if biz and mid and idx and sn:
         candidates.insert(0, "https://mp.weixin.qq.com/s?" + urlencode(
             {"__biz": biz, "mid": mid, "idx": idx, "sn": sn}))
+    identities = [public_url] if "?" in public_url else []
     for candidate in candidates:
         try:
             canonical = _upstream_article_url(candidate)
             if "?" in canonical:
-                art.url = canonical
-                break
+                identities.append(canonical)
         except WechatAdapterError:
             continue
+    if identities:
+        identity = dict(parse_qsl(urlsplit(identities[0]).query))
+        if any(dict(parse_qsl(urlsplit(value).query)) != identity for value in identities[1:]):
+            raise ParseChanged("文章链接与页面身份不一致，已停止归档", phase="article")
+        if biz and biz != identity["__biz"]:
+            raise ParseChanged("文章链接与所属公众号不一致，已停止归档", phase="article")
+        art.url = identities[0]
     art.biz = dict(parse_qsl(urlsplit(art.url).query)).get("__biz", "")
     if not art.biz and re.fullmatch(r"[A-Za-z0-9_+/=-]{4,256}", biz):
         art.biz = biz
@@ -298,16 +354,18 @@ def fetch_article(url: str, session: Optional[requests.Session] = None) -> Wecha
     art.title = _redact_text(title.get_text(strip=True) if title else
                              (og_title.get("content", "") if og_title else "未命名文章"))
     account, author = soup.find(id="js_name"), soup.find("meta", attrs={"name": "author"})
-    art.account = _redact_text(account.get_text(strip=True) if account else _js_string(page, "nickname"))
+    art.account = _redact_text((account.get_text(strip=True) if account else "")
+                               or _js_string(scripts, "nickname")
+                               or _js_string(scripts, "account_name"))
     art.author = _redact_text(author.get("content", "") if author else "")
     published = soup.find(id="publish_time")
     art.publish_time = _redact_text(published.get_text(strip=True) if published else "")
     if not art.publish_time:
-        stamp = re.search(r"\b(?:var\s+)?ct\s*=\s*[\"']?(\d{10})", page)
+        stamp = re.search(r"\b(?:var\s+)?ct\s*=\s*[\"']?(\d{10})", scripts)
         if stamp:
             art.publish_time = datetime.fromtimestamp(int(stamp.group(1))).strftime("%Y-%m-%d %H:%M")
     for name in ("hd_head_img", "head_img", "ori_head_img", "round_head_img"):
-        art.avatar = _clean_url(_js_string(page, name), image=True)
+        art.avatar = _clean_url(_js_string(scripts, name), image=True)
         if art.avatar:
             break
     _clean_content(soup, content, art)

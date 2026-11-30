@@ -247,6 +247,8 @@ class WechatVideoController:
         with self._lock:
             def same_object(record):
                 return (record.get('decode_key', '') == seed
+                        and (record.get('media_identity')
+                             or media_identity(record['url'], record['decode_key'])) == identity
                         and not (object_key and record.get('object_key')
                                  and object_key != record['object_key']))
 
@@ -323,7 +325,7 @@ class WechatVideoController:
 
     def _run(self):
         process = terminal = None
-        malformed, sent_stop = False, False
+        malformed, sent_command = False, None
         try:
             process = (self._factory() if self._factory is not None else
                        _spawn_worker(proxy_enabled=self._proxy_enabled))
@@ -340,14 +342,17 @@ class WechatVideoController:
                 with self._lock:
                     self._deadline = shared_deadline
             while True:
-                if ((self._state in ('starting', 'detecting')
-                     and self._clock() >= self._deadline) or malformed):
-                    self._stop.set()
-                if self._stop.is_set() and not sent_stop:
+                expired = (self._state in ('starting', 'detecting')
+                           and self._clock() >= self._deadline)
+                command = ('stop' if self._stop.is_set() or malformed else
+                           'finish' if expired and self._proxy_enabled else
+                           'stop' if expired else None)
+                if command and (sent_command is None
+                                or command == 'stop' and sent_command == 'finish'):
                     with self._lock:
                         self._set('restoring')
-                    self._send(process, {'command': 'stop'})
-                    sent_stop = True
+                    self._send(process, {'command': command})
+                    sent_command = command
                 try:
                     event = events.get(timeout=0.15)
                 except queue.Empty:
@@ -387,7 +392,7 @@ class WechatVideoController:
                     if state == 'restoring':
                         self._cleanup_failed = event.get('cleanup_failed') is True
                         self._set(state)
-                    elif not sent_stop:
+                    elif sent_command is None:
                         self._set(state)
             with self._lock:
                 self._busy = False

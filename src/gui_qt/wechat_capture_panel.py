@@ -14,7 +14,7 @@ _WECHAT_DIAGNOSTIC_FIELDS = (
 )
 
 
-def _wechat_detection_diagnostic_text(values):
+def _wechat_detection_diagnostic_text(values, state=None):
     proxy = values["proxy_connections"]
     connects = values["connect_requests"]
     wechat = values["wechat_connects"]
@@ -29,7 +29,12 @@ def _wechat_detection_diagnostic_text(values):
         f"解析器停用 {observer_disabled} · 可用请求 {candidates}"
     )
     if candidates:
-        hint = "已识别到可用请求，正在完成系统设置还原。"
+        if state == "detecting":
+            hint = "已识别阅读请求，视频捕获继续；结束检测后可用于历史读取。"
+        elif state == "restoring":
+            hint = "已识别阅读请求，正在完成系统设置还原。"
+        else:
+            hint = "已识别阅读请求，请查看本轮结果。"
     elif proxy == 0:
         hint = ("尚未观察到经过本机代理的连接；文章可能来自缓存，也可能微信未使用系统代理。"
                 "请关闭文章后在电脑版微信重新打开。")
@@ -136,10 +141,10 @@ class WechatCapturePanel(QFrame):
         window_layout.addWidget(self.video_panel, 1)
         self.primary = QPushButton("开始检测", self)
         self.primary.setProperty("variant", "primary")
-        self.secondary = QPushButton("停止检测", self)
+        self.secondary = QPushButton("结束检测", self)
         self.secondary.setEnabled(False)
         self.primary.clicked.connect(self._start_or_restore)
-        self.secondary.clicked.connect(self._stop_detection)
+        self.secondary.clicked.connect(self._finish_detection)
         button_row = QHBoxLayout()
         button_row.setSpacing(8)
         button_row.addStretch(1)
@@ -163,11 +168,11 @@ class WechatCapturePanel(QFrame):
         if self.proxy_check.isChecked():
             self.notice.setText(
                 "同时检测公众号阅读与视频号信息，临时设置本机代理并信任短期证书。"
-                "识别公众号成功或停止检测都会结束本轮，并还原代理及证书。")
+                "识别文章后仍可继续捕获视频；结束检测或达到时限后还原代理及证书。")
             self.consent.setText("同意本次监听及临时系统设置")
             self.instruction.setText(
                 "开始后，在电脑版微信新打开目标公众号文章或播放视频号。"
-                "每轮最长 120 秒；视频结果可直接在下方查看和下载。")
+                "每轮最长 120 秒；结束后可使用阅读信息，视频结果可直接在下方查看和下载。")
         else:
             self.notice.setText(
                 "默认仅只读监听本机视频缓存，不修改系统代理或证书，不检测公众号阅读。")
@@ -280,17 +285,17 @@ class WechatCapturePanel(QFrame):
         self.diagnostics_label.setVisible(show_diagnostics)
         if show_diagnostics:
             self.diagnostics_label.setText(
-                _wechat_detection_diagnostic_text(status["diagnostics"]))
+                _wechat_detection_diagnostic_text(status["diagnostics"], status["state"]))
         self.consent.setEnabled(not busy and clean and not recovery_required)
         self.proxy_check.setEnabled(not busy and clean and not recovery_required)
         self.primary.setToolTip("")
         self.secondary.setToolTip(
-            "停止本轮微信统一代理，同时停止公众号检测和视频号捕获并还原临时网络设置"
-            if proxy_enabled else "停止本次视频缓存监听，保留已捕获列表和下载任务")
+            "结束本轮统一检测，完成还原后使用已识别的阅读信息；保留视频列表和下载任务"
+            if proxy_enabled else "结束本次视频缓存监听，保留已捕获列表和下载任务")
         if recovery_required:
             self.primary.setText("需手动还原" if proxy_enabled else "需检查监听")
             self.primary.setEnabled(False)
-            self.secondary.setText("停止检测")
+            self.secondary.setText("结束检测")
             self.secondary.setEnabled(False)
             self.progress.setRange(0, 120)
             self.progress.setValue(0)
@@ -308,7 +313,7 @@ class WechatCapturePanel(QFrame):
         elif busy:
             self.primary.setText(("正在还原" if proxy_enabled else "正在停止") if restoring else "检测中")
             self.primary.setEnabled(False)
-            self.secondary.setText(("还原中" if proxy_enabled else "停止中") if restoring else "停止检测")
+            self.secondary.setText(("还原中" if proxy_enabled else "停止中") if restoring else "结束检测")
             self.secondary.setEnabled(not restoring and not self._stop_requested)
             if status["state"] == "detecting":
                 self.progress.setRange(0, 120)
@@ -324,7 +329,7 @@ class WechatCapturePanel(QFrame):
                                     and not status["download_busy"])
             self.primary.setToolTip("已有视频下载，请等待完成或取消下载后再开始"
                                     if status["download_busy"] else "")
-            self.secondary.setText("停止检测")
+            self.secondary.setText("结束检测")
             self.secondary.setEnabled(False)
             self.progress.setRange(0, 120)
             self.progress.setValue(120 if status["session_ready"] else 0)
@@ -363,12 +368,18 @@ class WechatCapturePanel(QFrame):
             self._stop_detection()
         self._poll()
 
-    def _stop_detection(self):
+    def _finish_detection(self):
+        self._stop_detection(graceful=True)
+
+    def _stop_detection(self, *, graceful=False):
         self._start_pending = False
         self._stop_requested = True
         self.secondary.setEnabled(False)
         try:
-            self._detector.stop()
+            if graceful:
+                self._detector.finish()
+            else:
+                self._detector.stop()
             self._stop_failed = False
         except Exception:
             # 不展示异常原文，也不把异常当作已完成还原。
