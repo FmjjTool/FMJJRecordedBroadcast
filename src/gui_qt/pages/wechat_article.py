@@ -11,7 +11,7 @@
 import os
 import tempfile
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QEvent, QSize, Qt
 from PySide6.QtGui import QPalette, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel,
@@ -41,6 +41,8 @@ class WechatArticlePage(BasePage):
         self.running = False
         self._cancel = False
         self._download_batch = None
+        self._pending_history = None
+        self._history_closed = False
         self._icons: list = []
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -79,6 +81,8 @@ class WechatArticlePage(BasePage):
 
         from gui_qt.wechat_capture_panel import WechatCapturePanel
         self.capture_panel = WechatCapturePanel(app, self)
+        self.capture_panel.reading_state_changed.connect(self._history_capture_changed)
+        self.capture_panel.session_ready.connect(self._resume_pending_history)
         self.capture_panel.setMinimumWidth(360)
         self.splitter = QSplitter(Qt.Horizontal, self)
         self.splitter.setHandleWidth(8)
@@ -131,10 +135,28 @@ class WechatArticlePage(BasePage):
             return True
 
     def shutdown(self):
+        self._history_closed = True
+        self._drop_pending_history()
         try:
             self.capture_panel.shutdown()
         except Exception:
             pass
+
+    def on_unload(self):
+        self._history_closed = True
+        self._drop_pending_history()
+        super().on_unload()
+
+    def closeEvent(self, event):
+        self._history_closed = True
+        self._drop_pending_history()
+        super().closeEvent(event)
+
+    def event(self, event):
+        if event.type() == QEvent.DeferredDelete:
+            self._history_closed = True
+            self._drop_pending_history()
+        return super().event(event)
 
     def on_show(self):
         self._tab_changed(self.tabs.currentIndex())
@@ -328,8 +350,108 @@ class WechatArticlePage(BasePage):
             download_title="公众号解析")
 
     def _cancel_run(self):
+        if self._pending_history is not None:
+            self._drop_pending_history("已取消等待历史同步；检测与视频下载继续")
+            return
         self._cancel = True
         self.status_label.setText("正在停止（当前请求结束后保留已完成部分）")
+
+    def request_history_sync(self, biz, mode):
+        """暂存用户本次选择，安全还原完成后再交给既有 L3 同步。"""
+        if self._history_closed or self._pending_history is not None:
+            return
+        if self.running:
+            self.app.toast("已有任务进行中，请等待或停止后重试", "warning")
+            return
+        status = self.capture_panel.reading_status()
+        if (status["shutting_down"] or status["cleanup_failed"]
+                or status["recovery_required"]
+                or (not status["busy"] and not status["cleanup_ok"])):
+            self.status_label.setText("检测还原尚未完成，请先完成还原后重试历史同步")
+            return
+        if status["proxy_enabled"] and status["busy"]:
+            self._pending_history = {
+                "biz": str(biz), "mode": mode,
+                "round_number": status["round_number"], "finishing": False,
+            }
+            self.running = True
+            self._cancel = False
+            self.start_btn.setEnabled(False)
+            self.cancel_btn.setEnabled(True)
+            self.library_panel.set_busy(True)
+            self.progress.setRange(0, 0)
+            self._history_capture_changed(status)
+            return
+        self._run_history_sync(biz, mode)
+
+    def _run_history_sync(self, biz, mode):
+        from toolbox import wechat_library as library
+        self.run_library_job(lambda **callbacks: library.sync_account(biz, mode=mode, **callbacks))
+
+    def _drop_pending_history(self, message=None):
+        if getattr(self, "_pending_history", None) is None:
+            return
+        self._pending_history = None
+        self.running = False
+        self._cancel = False
+        self.start_btn.setEnabled(True)
+        self.cancel_btn.setEnabled(False)
+        self.library_panel.set_busy(False)
+        self.progress.setRange(0, 100)
+        self.progress.setValue(0)
+        if message:
+            self.status_label.setText(message)
+
+    def history_target_changed(self, biz):
+        pending = self._pending_history
+        if pending is not None and str(biz) != pending["biz"]:
+            self._drop_pending_history("所选公众号已变化，已取消等待；请重新选择同步操作")
+
+    def _history_capture_changed(self, status):
+        pending = self._pending_history
+        if pending is None:
+            return
+        if (self._history_closed or status["shutting_down"]
+                or status["round_number"] != pending["round_number"]
+                or not status["proxy_enabled"]
+                or status["cleanup_failed"] or status["recovery_required"]
+                or status["state"] in ("error", "cancelled", "expired", "idle")):
+            self._drop_pending_history("本轮检测未能完成，已取消等待历史同步；请查看检测状态后重试")
+            return
+        if not status["busy"]:
+            if not status["cleanup_ok"] or not status["session_ready"]:
+                self._drop_pending_history("本轮未取得阅读信息；请重新检测并在电脑版微信打开所选公众号文章")
+            # 成功终态在 session_ready 信号中消费，避免状态先于就绪信号而丢失意图。
+            return
+        if status["state"] == "restoring" or pending["finishing"]:
+            self.status_label.setText("正在结束本轮检测并还原，完成后读取历史；保留视频列表和下载任务")
+            return
+        if status["identified_requests"] < 1:
+            self.status_label.setText("等待本轮识别阅读请求；请在电脑版微信重新打开所选公众号文章")
+            return
+        pending["finishing"] = True
+        self.status_label.setText("正在结束本轮检测并还原，完成后读取历史；保留视频列表和下载任务")
+        if not self.capture_panel.finish_for_history(pending["round_number"]):
+            self._drop_pending_history("本轮检测未能正常结束，已取消等待历史同步；请先检查还原状态")
+
+    def _resume_pending_history(self):
+        pending = self._pending_history
+        if pending is None:
+            return
+        status = self.capture_panel.reading_status()
+        if (self._history_closed or status["shutting_down"] or status["busy"]
+                or status["round_number"] != pending["round_number"]
+                or status["state"] != "succeeded" or not status["proxy_enabled"]
+                or not status["session_ready"] or not status["cleanup_ok"]
+                or status["cleanup_failed"] or status["recovery_required"]):
+            return
+        selected = self.library_panel._account_record() or {}
+        if str(selected.get("biz") or "") != pending["biz"]:
+            self.history_target_changed(str(selected.get("biz") or ""))
+            return
+        biz, mode = pending["biz"], pending["mode"]
+        self._drop_pending_history()
+        self._run_history_sync(biz, mode)
 
     def selected_formats(self):
         return [key for key, _ in FORMATS if self.format_checks[key].isChecked()]

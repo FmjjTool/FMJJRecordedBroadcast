@@ -68,6 +68,8 @@ def safe_error(exc):
         return str(exc)
     code = getattr(exc, 'code', '')
     if code in ('AuthRequired', 'auth_required'):
+        if getattr(exc, 'phase', '') == 'history':
+            return '阅读信息已失效或未获平台认可，请重新检测并打开所选公众号文章，完成还原后重试'
         return '需要登录，请在登录状态可用后重试'
     if code in ('RateLimited', 'rate_limited'):
         return '请求过于频繁，请稍后重试'
@@ -202,7 +204,9 @@ def sync_account(biz, mode='latest', max_pages=10, on_progress=None, on_log=None
         raise WechatUserError('请先从文章链接识别并保存公众号资料')
     session = get_session()
     if session is None:
-        raise WechatUserError('需要登录，请在登录状态可用后重试')
+        raise WechatUserError('阅读信息尚不可用或已过期，请在统一检测中重新打开目标文章，并等待本轮检测及还原完成')
+    if session.biz != biz:
+        raise WechatUserError('本轮阅读信息不属于所选公众号，请重新检测并打开所选公众号的文章')
     cursor = int(account.get('cursor') or 0) if mode in ('continue', 'all') else 0
     if mode in ('continue', 'all') and account.get('history_done'):
         return {'ok': 0, 'failed': 0, 'summary': '历史记录已读取完毕，可同步最新文章'}
@@ -220,13 +224,16 @@ def sync_account(biz, mode='latest', max_pages=10, on_progress=None, on_log=None
             try:
                 _check(is_cancelled)
                 if not is_current(session):
-                    raise WechatUserError('登录状态已变化，请重新开始本次同步')
+                    raise WechatUserError('阅读信息已变化或过期，请重新开始本次同步')
                 _progress(on_progress, pages, int(max_pages) if mode != 'all' else 0,
                           f'抓取第 {pages + 1} 页')
+                _check(is_cancelled)
+                if not is_current(session):
+                    raise WechatUserError('阅读信息已变化或过期，请重新开始本次同步')
                 page = fetch_history_page(biz, cursor, session)
                 _check(is_cancelled)
                 if not is_current(session):
-                    raise WechatUserError('登录状态已变化，本次同步已停止')
+                    raise WechatUserError('阅读信息已变化或过期，本次同步已停止')
                 records = page.get('articles')
                 if not isinstance(records, list) or len(records) > 200:
                     raise WechatUserError('文章列表结构可能已变化，请稍后重试')

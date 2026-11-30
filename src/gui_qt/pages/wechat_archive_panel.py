@@ -141,6 +141,7 @@ class WechatArchivePanel(QWidget):
         layout.addLayout(actions)
         self.accounts_table = self._table(card, ACCOUNT_COLUMNS)
         self.accounts_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.accounts_table.itemSelectionChanged.connect(self._account_selection_changed)
         self.accounts_table.cellDoubleClicked.connect(lambda *_: self._view_account())
         install_callback(self.accounts_table, self._sort_accounts, skip_columns=(), tri_state=True)
         configure_table_columns(self.accounts_table, minimums={0: 110, 1: 90, 2: 64, 3: 120, 4: 90},
@@ -320,6 +321,7 @@ class WechatArchivePanel(QWidget):
             self._account_total = total
             empty.setText("" if rows else "没有匹配的公众号，可清空搜索或粘贴文章链接后识别")
             self._update_account_options(rows)
+            self._account_selection_changed()
         else:
             self._articles = rows
             self._article_total = total
@@ -399,6 +401,10 @@ class WechatArchivePanel(QWidget):
         row = self.accounts_table.currentRow()
         return self._accounts[row] if 0 <= row < len(self._accounts) else None
 
+    def _account_selection_changed(self):
+        if not self._filling:
+            self.owner.history_target_changed(str((self._account_record() or {}).get("biz") or ""))
+
     def _require_account(self):
         record = self._account_record()
         if not record:
@@ -441,8 +447,7 @@ class WechatArchivePanel(QWidget):
     def _sync(self, mode):
         record = self._require_account()
         if record:
-            from toolbox import wechat_library as library
-            self.owner.run_library_job(lambda **callbacks: library.sync_account(record["biz"], mode=mode, **callbacks))
+            self.owner.request_history_sync(record["biz"], mode)
 
     def _article_checked(self, item):
         if self._filling or item.column() != 0:

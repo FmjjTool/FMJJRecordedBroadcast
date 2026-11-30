@@ -101,43 +101,52 @@ class WechatVideoController:
         if self._started_at is None or self._state in ('idle', 'starting', 'restoring', 'error'):
             return ''
         d = self._diagnostics
-        if d['valid_media']:
-            pending = sum(v.get('metadata_status') != 'complete' for v in self._items.values())
-            return (f'已捕获媒体，{pending} 条名称或作者待补全' if pending else
-                    '已识别视频名称与下载信息' if self._items else '已捕获媒体地址，正在读取视频信息')
-        if self._busy and self._clock() - self._started_at < 8:
+        pending = sum(v.get('metadata_status') != 'complete' for v in self._items.values())
+        if d['valid_media'] and not pending:
+            return ('已识别视频名称与下载信息' if self._items else
+                    '已捕获媒体地址，尚无可展示的视频信息')
+        prefix = '本轮已结束；' if not self._busy and self._state in ('expired', 'cancelled') else ''
+        if pending:
+            prefix += f'列表中 {pending} 条名称或作者未补全；'
+        def describe(message):
+            return prefix + message
+        if not pending and self._busy and self._clock() - self._started_at < 8:
             return ''
         if not self._proxy_enabled:
+            if pending:
+                return describe('当前仅监听本地缓存，缓存不提供名称与作者')
             if d['cache_errors']:
-                return '尚未识别视频；本地视频缓存部分不可读，请播放另一条视频后重试'
+                return describe('尚未识别视频；本地视频缓存部分不可读，请播放另一条视频后重试')
             if d['cache_scans']:
-                return '正在监听本地视频缓存，请在电脑微信打开并播放视频号视频'
-            return '正在等待本地视频缓存监听就绪'
+                return describe('已检查本地视频缓存，尚未识别视频；请在电脑微信打开并播放视频号视频')
+            return describe('本地视频缓存监听尚未就绪')
         if d['stale_callback']:
-            return '当前视频窗口仍在使用上一轮页面；请关闭视频窗口后重新打开内容'
+            return describe('当前视频窗口仍在使用上一轮页面；请关闭视频窗口后重新打开内容')
         # Page events travel on separate requests and can arrive out of order.
         # Describe the furthest proven stage, never assume all earlier pings arrived.
+        # Cache media do not prove that this round's page observer is running.
         if d['bridge_invoke'] or d['media_callbacks']:
-            return '已收到视频号信息，但尚未识别到可下载的视频'
+            return describe('已收到视频号页面信息，但尚缺少名称或作者；请打开另一条视频重试'
+                            if pending else '已收到视频号信息，但尚未识别到可下载的视频')
         if d['bridge_ready']:
-            return '视频号页面已就绪，尚未收到视频信息；请打开另一条视频'
+            return describe('视频号页面已就绪，尚未收到视频信息；请打开另一条视频')
         if d['page_ready']:
-            return '视频号页面已运行，正在等待微信视频信息'
+            return describe('视频号页面已运行，尚未收到可补全名称与作者的视频信息')
         if d['html_injected']:
-            return '已处理视频号页面，尚未收到页面脚本响应'
-        if d['client_tls']:
-            return '尚未加载新的可识别页面；请关闭视频窗口后重新打开内容'
-        if d['upstream_tls']:
-            return '微信尚未完成安全连接，当前版本可能不兼容此代理方式'
+            return describe('已处理视频号页面，尚未收到页面脚本响应')
+        if d['video_connects'] and d['client_tls']:
+            return describe('尚未加载新的可识别页面；请关闭视频窗口后重新打开内容')
+        if d['video_connects'] and d['upstream_tls']:
+            return describe('微信尚未完成安全连接，当前版本可能不兼容此代理方式')
         if d['video_connects']:
-            return '视频号服务器连接尚未完成，请检查网络是否可用'
+            return describe('视频号服务器连接尚未完成，请检查网络是否可用')
         if d['proxy_connections']:
-            return '尚未收到视频号页面连接；请关闭视频窗口后重新打开内容'
+            return describe('尚未收到视频号页面连接；请关闭视频窗口后重新打开内容')
         if d['cache_scans']:
             if d['cache_errors']:
-                return '尚未识别视频；本地视频缓存部分不可读，代理也未收到连接'
-            return '正在监听本地视频缓存，尚未识别视频；代理未收到连接'
-        return '尚未收到代理连接；当前微信可能未使用系统代理'
+                return describe('本地视频缓存部分不可读，代理未收到视频号页面连接')
+            return describe('已检查本地视频缓存，代理未收到视频号页面连接')
+        return describe('尚未收到视频号页面连接；当前微信可能未使用系统代理')
 
     def items(self):
         with self._lock:

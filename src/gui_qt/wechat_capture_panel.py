@@ -26,7 +26,7 @@ def _wechat_detection_diagnostic_text(values, state=None):
     counts = (
         f"观察计数：本机连接 {proxy} · HTTPS 建连 {connects} · 公众号站点 {wechat} · "
         f"站点/微信握手 {upstream_tls}/{client_tls} · 文章请求 {requests} · "
-        f"解析器停用 {observer_disabled} · 可用请求 {candidates}"
+        f"解析器停用 {observer_disabled} · 已识别请求 {candidates}"
     )
     if candidates:
         if state == "detecting":
@@ -58,6 +58,7 @@ class WechatCapturePanel(QFrame):
     """公众号页右侧的统一检测与视频结果视图；系统操作交给既有 L3。"""
 
     session_ready = Signal()
+    reading_state_changed = Signal(dict)
 
     def __init__(self, app=None, parent=None, *, detector=None, video_controller=None):
         super().__init__(parent)
@@ -71,6 +72,7 @@ class WechatCapturePanel(QFrame):
         self._stop_failed = False
         self._watching_run = False
         self._success_emitted = False
+        self._round_number = 0
         self._last_status = {
             "state": "idle", "busy": False, "cleanup_ok": True,
             "cleanup_failed": False, "recovery_required": False,
@@ -242,6 +244,9 @@ class WechatCapturePanel(QFrame):
             }
         status = self._last_status
         if status["busy"]:
+            if not was_busy:
+                self._round_number += 1
+                self._success_emitted = False
             self._watching_run = True
         if (status["busy"] or status["recovery_required"]
                 or status["cleanup_failed"] or not status["cleanup_ok"]):
@@ -254,11 +259,38 @@ class WechatCapturePanel(QFrame):
             if was_busy:
                 self.consent.setChecked(False)
         self._render_status()
-        if (status["session_ready"] and not status["busy"]
+        round_number = self._round_number
+        self.reading_state_changed.emit(self.reading_status())
+        if (status["state"] == "succeeded" and status["session_ready"] and not status["busy"]
                 and status["cleanup_ok"] and self._watching_run
-                and not self._success_emitted):
+                and not self._success_emitted and not self._shutting_down
+                and self._last_status is status and self._round_number == round_number):
             self._success_emitted = True
             self.session_ready.emit()
+
+    def reading_status(self):
+        """仅向宿主页提供时序状态，不暴露候选地址或阅读信息。"""
+        status = self._last_status
+        return {
+            key: status[key] for key in (
+                "state", "busy", "proxy_enabled", "cleanup_ok", "cleanup_failed",
+                "recovery_required", "session_ready")
+        } | {
+            "identified_requests": status["diagnostics"]["valid_candidates"],
+            "round_number": self._round_number, "shutting_down": self._shutting_down,
+        }
+
+    def finish_for_history(self, round_number):
+        """显式历史同步只可正常结束同轮检测，沿用控制器还原与 EOF 门禁。"""
+        status = self.reading_status()
+        if (self._shutting_down or round_number != self._round_number
+                or not status["proxy_enabled"] or not status["busy"]
+                or status["cleanup_failed"] or status["recovery_required"]
+                or status["identified_requests"] < 1):
+            return False
+        if status["state"] == "restoring" or self._stop_requested:
+            return True
+        return self._stop_detection(graceful=True)
 
     def _render_status(self, _checked=False):
         status = self._last_status
@@ -356,8 +388,6 @@ class WechatCapturePanel(QFrame):
         if self._shutting_down or status["download_busy"] or not self.consent.isChecked():
             return
         self._start_pending = True
-        self._watching_run = True
-        self._success_emitted = False
         proxy_enabled = self.proxy_check.isChecked()
         self.consent.setChecked(False)
         self.primary.setEnabled(False)
@@ -395,8 +425,10 @@ class WechatCapturePanel(QFrame):
                 "download_busy": False,
             }
             self._render_status()
-            return
+            self.reading_state_changed.emit(self.reading_status())
+            return False
         self._poll()
+        return True
 
     def on_theme_changed(self):
         self.video_panel.on_theme_changed()
@@ -430,6 +462,7 @@ class WechatCapturePanel(QFrame):
     def shutdown(self):
         """仅供整个页面/应用结束时使用；切页与销毁视图不触发。"""
         self._shutting_down = True
+        self.reading_state_changed.emit(self.reading_status())
         self.pause_updates()
         self.setEnabled(False)
         try:
