@@ -22,6 +22,8 @@ _MAX_ENTRIES = 20000
 _MAX_FILES = 10000
 _MAX_ROWS = 500000
 _MAX_SCAN_SECONDS = 60
+_DISCOVERY_MAX_ENTRIES = 20000
+_DISCOVERY_MAX_SECONDS = 5
 _MAX_SETTINGS = 32 * 1024 * 1024
 _DATE_DIR = re.compile(r"^20\d{6}")
 _BLOCKED_DIRS = {"config", "logs", "cache", "__pycache__", "backup",
@@ -79,10 +81,31 @@ _CATALOG = (
 )
 _BY_ID = {item[0]: item for item in _CATALOG}
 _COMMERCE = {"tickets", "shop_taobao", "shop_douyin", "shop_bili", "shop_xianyu"}
+_ATTACHMENT_ONLY = frozenset({"bili_resources", "douyin_emoji", "music_files",
+                              "recording_files", "cover_maker", "image_crop", "image_sorter"})
 
 
 class SourceError(ValueError):
     """可展示的来源读取错误；不携带任意底层异常或配置内容。"""
+
+
+class _DiscoveryLimit(SourceError):
+    """目录发现达到整体限额；其余来源尚未检查，不当作空来源。"""
+
+
+@dataclass
+class _DiscoveryBudget:
+    cancel: object = None
+    started: float = field(default_factory=time.monotonic)
+    entries: int = 0
+
+    def check(self, *, entry=False):
+        _check(self.cancel)
+        if entry:
+            self.entries += 1
+        if (self.entries > _DISCOVERY_MAX_ENTRIES
+                or time.monotonic() - self.started > _DISCOVERY_MAX_SECONDS):
+            raise _DiscoveryLimit("来源目录检查达到资源上限，其余来源尚未检查；请缩小原功能归档范围后刷新目录")
 
 
 @dataclass
@@ -101,6 +124,64 @@ def catalog() -> list[dict]:
     """返回静态业务来源，不访问设置、数据目录或网络。"""
     return [{"id": sid, "label": label, "function_path": path,
              "formats": list(formats)} for sid, label, path, formats in _CATALOG]
+
+
+def discover_sources(*, roots=None, cancel=None, progress=None) -> dict:
+    """只发现有已保存数据候选的功能；不解析业务文件或保证其中已有记录。
+
+    全目录共用资源预算，首个匹配即停止；只有附件属性的功能不进入普通
+    字段来源目录。catalog/load_source 保留原能力，供显式旧方案等入口使用。
+    """
+    result = {"sources": [], "issues": []}
+    budget = _DiscoveryBudget(cancel)
+
+    def present(item):
+        budget.check()
+        path = _safe(item.path, item.root)
+        if not path.exists():
+            return False
+        if not path.is_file():
+            raise SourceError("业务来源位置不是文件，请在原功能检查保存位置")
+        return path.stat().st_size > 0
+
+    try:
+        budget.check()
+        resolved = _roots(roots, validate_work=True)
+        budget.check()
+    except InterruptedError:
+        raise
+    except _DiscoveryLimit as exc:
+        result["issues"].append({"id": "", "label": "来源目录", "message": str(exc)})
+        return result
+    except (SourceError, OSError, ValueError, TypeError, RuntimeError):
+        result["issues"].append({"id": "", "label": "来源目录",
+                                 "message": "来源目录设置无法安全读取，未猜测来源位置"})
+        return result
+    for source in catalog():
+        sid = source["id"]
+        if sid in _ATTACHMENT_ONLY:
+            continue
+        try:
+            budget.check()
+            _notify(progress, "正在检查已保存数据：" + source["label"])
+            primary, fallback = _plan(sid, resolved, cancel, progress, probe=budget)
+            found = any(present(item) for item in primary)
+            if not found and fallback:
+                found = any(present(item) for item in (fallback() if callable(fallback) else fallback))
+            budget.check()
+            if found:
+                result["sources"].append(source)
+        except InterruptedError:
+            raise
+        except _DiscoveryLimit as exc:
+            result["issues"].append({"id": sid, "label": source["label"], "message": str(exc)})
+            break
+        except SourceError as exc:
+            result["issues"].append({"id": sid, "label": source["label"], "message": str(exc)})
+        except (OSError, ValueError, TypeError, RuntimeError):
+            result["issues"].append({"id": sid, "label": source["label"],
+                                     "message": "来源目录暂时无法安全检查，请在原功能检查归档后重试"})
+    return result
 
 
 def _check(cancel):
@@ -164,12 +245,14 @@ def _settings(path: Path, root: Path) -> dict:
     return value
 
 
-def _roots(values=None) -> dict:
+def _roots(values=None, *, validate_work=False) -> dict:
     if values is None:
         from toolbox import dashboard_catalog as dashboard
         app, config, export, convert = dashboard.readonly_roots()
         values = {"app": app, "config": config, "export": export, "convert": convert}
         saved = _settings(Path(config) / "config.json", Path(config)).get("work_dir")
+        if saved and validate_work:
+            _safe(Path(saved), Path(saved))
         values["work"] = Path(saved) if saved and Path(saved).is_dir() else Path.cwd()
     elif not isinstance(values, dict):
         raise SourceError("来源目录参数格式不支持")
@@ -181,6 +264,9 @@ def _roots(values=None) -> dict:
               "convert": values.get("convert", {})}
     if not isinstance(result["convert"], dict):
         raise SourceError("本地功能设置格式不支持")
+    if validate_work:
+        for key in ("app", "config", "export", "work"):
+            _safe(result[key], result[key])
     return result
 
 
@@ -249,8 +335,11 @@ def _stamp(path: Path, root: Path, cancel=None) -> dict:
     return result
 
 
-def _scan(root, depth, accept: Callable[[Path, tuple], bool], *, cancel=None, work=False):
+def _scan(root, depth, accept: Callable[[Path, tuple], bool], *, cancel=None, work=False,
+          first_only=False, probe=None):
     """固定层级扫描；work 仅展开日期业务树，其余目录不展开。"""
+    if first_only and probe is None:
+        probe = _DiscoveryBudget(cancel)
     root = Path(root).absolute()
     _safe(root, root)
     if not root.exists():
@@ -260,36 +349,47 @@ def _scan(root, depth, accept: Callable[[Path, tuple], bool], *, cancel=None, wo
     pending, found, visited = [(root, 0)], [], 0
     while pending:
         _check(cancel)
+        if probe is not None:
+            probe.check()
         folder, level = pending.pop()
         try:
             entries = []
             with os.scandir(_safe(folder, root)) as handle:
-                for entry in handle:
+                if first_only:
+                    entries = handle
+                else:
+                    for entry in handle:
+                        _check(cancel)
+                        visited += 1
+                        if visited > _MAX_ENTRIES:
+                            raise SourceError(f"来源超过 {_MAX_ENTRIES} 个目录项上限，未返回不完整数据；请在原功能缩小归档范围")
+                        entries.append(entry)
+                    entries.sort(key=lambda entry: entry.name.casefold())
+                for item in entries:
                     _check(cancel)
-                    visited += 1
-                    if visited > _MAX_ENTRIES:
-                        raise SourceError(f"来源超过 {_MAX_ENTRIES} 个目录项上限，未返回不完整数据；请在原功能缩小归档范围")
-                    entries.append(entry)
-            entries.sort(key=lambda entry: entry.name.casefold())
-            for item in entries:
-                _check(cancel)
-                path = Path(item.path)
-                if item.name.startswith((".", "~$")) or _SECRET_NAME.search(item.name):
-                    continue
-                if _linked(path):
-                    raise SourceError("来源目录含链接，未展开读取")
-                rel = path.relative_to(root).parts
-                if item.is_file(follow_symlinks=False):
-                    if accept(path, rel):
-                        found.append(path)
-                        if len(found) > _MAX_FILES:
-                            raise SourceError(f"来源超过 {_MAX_FILES} 个业务文件上限，未返回不完整数据")
-                elif item.is_dir(follow_symlinks=False) and level < depth:
-                    if item.name.casefold() in _BLOCKED_DIRS:
+                    if probe is not None:
+                        probe.check(entry=True)
+                    path = Path(item.path)
+                    if item.name.startswith((".", "~$")) or _SECRET_NAME.search(item.name):
                         continue
-                    if work and level == 0 and not _DATE_DIR.match(item.name):
-                        continue
-                    pending.append((path, level + 1))
+                    if _linked(path):
+                        raise SourceError("来源目录含链接，未展开读取")
+                    rel = path.relative_to(root).parts
+                    if item.is_file(follow_symlinks=False):
+                        if accept(path, rel):
+                            if first_only and item.stat(follow_symlinks=False).st_size == 0:
+                                continue
+                            found.append(path)
+                            if first_only:
+                                return found
+                            if len(found) > _MAX_FILES:
+                                raise SourceError(f"来源超过 {_MAX_FILES} 个业务文件上限，未返回不完整数据")
+                    elif item.is_dir(follow_symlinks=False) and level < depth:
+                        if item.name.casefold() in _BLOCKED_DIRS:
+                            continue
+                        if work and level == 0 and not _DATE_DIR.match(item.name):
+                            continue
+                        pending.append((path, level + 1))
         except InterruptedError:
             raise
         except OSError:
@@ -297,9 +397,10 @@ def _scan(root, depth, accept: Callable[[Path, tuple], bool], *, cancel=None, wo
     return sorted(found, key=lambda path: str(path).casefold(), reverse=True)
 
 
-def _files(root, depth, accept, cancel, group="", *, work=False):
+def _files(root, depth, accept, cancel, group="", *, work=False, first_only=False, probe=None):
     return [_Input(path, Path(root), group=group)
-            for path in _scan(root, depth, accept, cancel=cancel, work=work)]
+            for path in _scan(root, depth, accept, cancel=cancel, work=work,
+                              first_only=first_only, probe=probe)]
 
 
 def _prefer(files, identity=None):
@@ -314,15 +415,19 @@ def _prefer(files, identity=None):
     return list(selected.values())
 
 
-def _collected_exports(root, cancel=None, progress=None):
+def _collected_exports(root, cancel=None, progress=None, *, first_only=False, probe=None):
     """只发现采集导出；媒体/侧车不占额度，同作品按 JSON > MD > XLSX 计数。"""
     from toolbox.platform_names import DIRECTORY_PLATFORM_NAMES
 
+    if first_only and probe is None:
+        probe = _DiscoveryBudget(cancel)
     root = Path(root).absolute()
     started = time.monotonic()
 
     def check_scan():
         _check(cancel)
+        if probe is not None:
+            probe.check()
         if time.monotonic() - started > _MAX_SCAN_SECONDS:
             raise SourceError("采集结果扫描超过时限，未返回不完整数据；请在原功能缩小归档范围后重读来源")
 
@@ -347,6 +452,8 @@ def _collected_exports(root, cancel=None, progress=None):
             with os.scandir(_safe(folder, root)) as handle:
                 for item in handle:
                     check_scan()
+                    if probe is not None:
+                        probe.check(entry=True)
                     scanned += 1
                     if scanned % 256 == 0:
                         notify_scan()
@@ -372,6 +479,10 @@ def _collected_exports(root, cancel=None, progress=None):
                             raise SourceError(f"采集结果超过 {_MAX_ENTRIES} 个业务子目录上限，未返回不完整数据")
                         pending.append(path)
                     elif data_file and item.is_file(follow_symlinks=False):
+                        if first_only:
+                            if item.stat(follow_symlinks=False).st_size > 0:
+                                return [_Input(path, root)]
+                            continue
                         key = str(path.with_suffix("")).casefold()
                         previous = selected.get(key)
                         if previous is None or rank[path.suffix.lower()] < rank[previous.path.suffix.lower()]:
@@ -416,14 +527,23 @@ def _recording_roots(r):
     return list(dict.fromkeys(result))
 
 
-def _plan(sid, r, cancel, progress=None):
+def _plan(sid, r, cancel, progress=None, *, probe=None):
     """返回主数据、回退表示；未知目录不作为自动发现来源。"""
     export, config, convert = r["export"], r["config"], r["convert"]
     ext = lambda values: lambda p, parts: p.suffix.lower() in values
+
+    def find_files(root, depth, accept, cancel, group="", *, work=False):
+        if probe is not None:
+            original = accept
+            accept = lambda path, parts: (path.suffix.lower() not in _MEDIA | _IMAGES
+                                          and original(path, parts))
+        return _files(root, depth, accept, cancel, group, work=work,
+                      first_only=probe is not None, probe=probe)
+
     if sid == "collected":
         root = export / "已获取数据"
         def fallback():
-            return _collected_exports(root, cancel, progress)
+            return _collected_exports(root, cancel, progress, first_only=probe is not None, probe=probe)
         return [_db(r, "collected.db", ("videos",), "作品主记录")], fallback
     if sid == "increment":
         item = _db(r, "increment.db", _PLATFORM_TABLES, "平台增量归档")
@@ -431,33 +551,38 @@ def _plan(sid, r, cancel, progress=None):
         return [item], []
     if sid == "video_comments":
         root = export / "评论区"
-        files = _files(root, 2, lambda p, _: p.name in {"comments.json", "comments.txt"}, cancel)
+        files = find_files(root, 2, lambda p, _: p.name in {"comments.json", "comments.txt"}, cancel)
         return _prefer(files), []
     if sid == "wechat":
         root = Path(str(convert["wechat_custom_dir"])) if convert.get("wechat_use_custom_dir") and convert.get("wechat_custom_dir") else export / "公众号文章"
-        bodies = _files(root, 2, ext({".html", ".md", ".docx", ".pdf"}), cancel, "文章正文")
+        if probe is not None:
+            return ([_db(r, "wechat_library.db", ("accounts", "articles"), "文章资料库")],
+                    lambda: find_files(root, 2, ext({".html", ".md", ".docx", ".pdf"}), cancel, "文章正文"))
+        bodies = find_files(root, 2, ext({".html", ".md", ".docx", ".pdf"}), cancel, "文章正文")
         return [_db(r, "wechat_library.db", ("accounts", "articles"), "文章资料库")] + _prefer(bodies), []
     if sid in {"bili_resources", "douyin_emoji"}:
         root = export / ("B站资源" if sid == "bili_resources" else "抖音表情包")
-        return _files(root, 4 if sid == "bili_resources" else 1, ext(_MEDIA | _IMAGES), cancel, "附件属性"), []
+        return find_files(root, 4 if sid == "bili_resources" else 1, ext(_MEDIA | _IMAGES), cancel, "附件属性"), []
     if sid in {"tracker_metrics", "tracker_lives", "music_tracker"}:
         music = sid == "music_tracker"
         root = export / ("音乐账号数据" if music else "账号追踪数据")
-        main = _files(root, 0, ext({".xlsx"}), cancel)
+        main = find_files(root, 0, ext({".xlsx"}), cancel)
         legacy_root = r["app"] / "src" / ("music_account" if music else "tracker") / "data"
-        fallback = _files(legacy_root, 0, ext({".xlsx"}), cancel)
+        if probe is not None:
+            return main, lambda: find_files(legacy_root, 0, ext({".xlsx"}), cancel)
+        fallback = find_files(legacy_root, 0, ext({".xlsx"}), cancel)
         names = {item.path.name.casefold() for item in main}
         for item in main + fallback:
             item.context = {"账号归档名称": item.path.stem}
         return main + [item for item in fallback if item.path.name.casefold() not in names], []
     if sid == "douyin_index":
         root = export / "抖音指数"
-        files = _files(root, 1, lambda p, _: p.name == "latest.json" or
+        files = find_files(root, 1, lambda p, _: p.name == "latest.json" or
                        (p.name.startswith("抖音指数_") and p.suffix.lower() == ".json"), cancel)
         return _history(files, {"latest.json"}), []
     if sid == "weibo_chaohua":
         main = [_db(r, "weibo_chaohua.db", ("topics", "runs", "posts", "post_metrics", "topic_snapshots"))]
-        return main, lambda: _files(export / "微博超话", 1, ext({".xlsx"}), cancel)
+        return main, lambda: find_files(export / "微博超话", 1, ext({".xlsx"}), cancel)
     if sid == "tcdoc_history":
         root = export / "腾讯文档数据"
         specifications = (
@@ -469,7 +594,9 @@ def _plan(sid, r, cancel, progress=None):
         )
         inputs = [_Input(root / filename, root, group=group, tables=tables, allow_missing_tables=True)
                   for filename, group, tables in specifications]
-        inputs += _files(root / "采集版本", 1, ext({".tcdoc"}), cancel, "采集版本")
+        if probe is not None:
+            return inputs, lambda: find_files(root / "采集版本", 1, ext({".tcdoc"}), cancel, "采集版本")
+        inputs += find_files(root / "采集版本", 1, ext({".tcdoc"}), cancel, "采集版本")
         return inputs, []
     if sid in {"fan_groups", "qq_groups"}:
         root = export / "粉丝群"
@@ -477,13 +604,15 @@ def _plan(sid, r, cancel, progress=None):
             root = root / "QQ群"
             primary = [_Input(root / "qq_groups.db", root, tables=("group_snapshot",))]
             def fallback():
-                files = _files(root, 1, lambda p, _: p.name == "最新.json" or
+                files = find_files(root, 1, lambda p, _: p.name == "最新.json" or
                                (p.name.startswith("快照_") and p.suffix.lower() == ".json"), cancel)
                 return _history(files, {"最新.json"})
             return primary, fallback
-        files = _files(root, 2, lambda p, parts: "QQ群" not in parts and
+        files = find_files(root, 2, lambda p, parts: "QQ群" not in parts and
                        (p.name == "最新.json" or (p.name.startswith("快照_") and p.suffix.lower() == ".json")), cancel)
-        return _history(files, {"最新.json"}), _files(root, 2, lambda p, parts: "QQ群" not in parts and p.suffix.lower() == ".xlsx", cancel)
+        if probe is not None:
+            return files, lambda: find_files(root, 2, lambda p, parts: "QQ群" not in parts and p.suffix.lower() == ".xlsx", cancel)
+        return _history(files, {"最新.json"}), find_files(root, 2, lambda p, parts: "QQ群" not in parts and p.suffix.lower() == ".xlsx", cancel)
     if sid in _COMMERCE:
         folder = {"tickets": "票务演出", "shop_taobao": "淘宝商品", "shop_douyin": "抖音商品",
                   "shop_bili": "B站小店", "shop_xianyu": "闲鱼商品"}[sid]
@@ -494,7 +623,13 @@ def _plan(sid, r, cancel, progress=None):
                 return p.suffix.lower() == ".json" and (p.name.startswith("商品信息_") or
                        (sid == "shop_bili" and p.name == "小店信息.json"))
             return p.name == filename
-        files = _files(root, 3 if sid in {"shop_bili", "shop_taobao"} else 2, detail, cancel)
+        files = find_files(root, 3 if sid in {"shop_bili", "shop_taobao"} else 2, detail, cancel)
+        if probe is not None:
+            if files:
+                return files, []
+            latest = [_Input(root / "_latest.json", root)] if sid in {"tickets", "shop_taobao"} else []
+            return latest, lambda: (find_files(root, 3, ext({".xlsx"}), cancel, "导出表")
+                                    if sid in {"shop_taobao", "shop_douyin", "shop_bili"} else [])
         # 新资料旁车与同一归档目录的旧旁车是同一项；优先新位置。
         files.sort(key=lambda item: (item.path.parent.name == "资料", str(item.path)), reverse=True)
         unique, seen = [], set()
@@ -509,14 +644,16 @@ def _plan(sid, r, cancel, progress=None):
         if latest.is_file() and sid in {"tickets", "shop_taobao"}:
             unique.append(_Input(latest, root, "详情", supplement=True))
         # 列表导出可能是关闭自动保存后唯一的成果，不能被其它批次的 JSON 遮住。
-        exports = _files(root, 3, ext({".xlsx"}), cancel, "导出表") if sid in {"shop_taobao", "shop_douyin", "shop_bili"} else []
+        exports = find_files(root, 3, ext({".xlsx"}), cancel, "导出表") if sid in {"shop_taobao", "shop_douyin", "shop_bili"} else []
         return unique + exports, []
     if sid == "music_info":
         root = export / "音乐信息"
-        main = _files(root, 2, lambda p, parts: len(parts) == 3 and parts[1] == "translated"
+        main = find_files(root, 2, lambda p, parts: len(parts) == 3 and parts[1] == "translated"
                       and p.name.endswith("_full.json"), cancel)
+        if probe is not None and main:
+            return main, []
         batches = {item.path.relative_to(root).parts[0] for item in main}
-        fallback = _files(root, 2, lambda p, parts: len(parts) == 3 and parts[0] not in batches and
+        fallback = find_files(root, 2, lambda p, parts: len(parts) == 3 and parts[0] not in batches and
                           ((parts[1] == "raw" and p.name == "full_raw.json") or
                            (parts[1] == "translated" and p.suffix.lower() in {".xlsx", ".md"})), cancel)
         by_batch = {}
@@ -530,24 +667,39 @@ def _plan(sid, r, cancel, progress=None):
     if sid == "music_files":
         custom = convert.get("music_download_custom_dir")
         root = Path(str(custom)) if convert.get("music_download_use_custom") and custom else export / "歌曲文件"
-        return _files(root, 3, ext(_MEDIA | _IMAGES), cancel, "歌曲附件属性"), []
+        return find_files(root, 3, ext(_MEDIA | _IMAGES), cancel, "歌曲附件属性"), []
     if sid == "music_tag_history":
         return [_db(r, "music_tag_history.db", ("tag_history",))], []
     if sid == "music_playlist":
-        return _files(export / "音乐信息" / "歌曲合集", 0, lambda p, _: p.suffix.lower() == ".json"
+        return find_files(export / "音乐信息" / "歌曲合集", 0, lambda p, _: p.suffix.lower() == ".json"
                       and p.name.startswith(("result_", "preview_", "journal_")), cancel), []
     if sid == "recording_files":
-        return _files(r["work"], 3, ext(_MEDIA | _IMAGES | {".xml"}), cancel, "录播附件属性", work=True), []
+        return find_files(r["work"], 3, ext(_MEDIA | _IMAGES | {".xml"}), cancel, "录播附件属性", work=True), []
     if sid == "live_record":
         files = []
-        for root, depth in _recording_roots(r):
-            files += _files(root, depth, ext(_MEDIA | _IMAGES | {".xml", ".jsonl", ".ass"}), cancel)
+        def recording_roots():
+            default = (export / "直播录制", 3)
+            if probe is not None:
+                yield default
+            for item in _recording_roots(r):
+                if probe is None or item != default:
+                    yield item
+        for root, depth in recording_roots():
             events = root / "记录数据" if root.name == "直播录制" else root.parent / "记录数据"
-            files += _files(events, 0, lambda p, _: p.name.endswith("_录制事件.csv"), cancel, "录制事件")
+            if probe is not None:
+                saved_events = find_files(events, 0, lambda p, _: p.name.endswith("_录制事件.csv"), cancel, "录制事件")
+                if saved_events:
+                    return saved_events, []
+            files += find_files(root, depth, ext(_MEDIA | _IMAGES | {".xml", ".jsonl", ".ass"}), cancel)
+            if probe is not None:
+                if files:
+                    return files, []
+                continue
+            files += find_files(events, 0, lambda p, _: p.name.endswith("_录制事件.csv"), cancel, "录制事件")
         return files, []
     if sid in {"bili_danmaku", "douyin_danmaku"}:
         root = export / ("弹幕文件B站" if sid == "bili_danmaku" else "弹幕文件")
-        return _files(root, 2, ext({".xml", ".jsonl", ".ass", ".csv", ".txt"}), cancel), []
+        return find_files(root, 2, ext({".xml", ".jsonl", ".ass", ".csv", ".txt"}), cancel), []
     if sid in {"subtitles", "lyrics", "video_segments"}:
         def accepted(p, parts):
             suffix = p.suffix.lower()
@@ -557,28 +709,34 @@ def _plan(sid, r, cancel, progress=None):
                 return suffix in _LYRICS or (suffix == ".txt" and "歌词" in p.stem)
             paired = suffix == ".txt" and any(p.with_suffix(other).is_file() for other in _SUBTITLES | _MEDIA)
             return suffix in _SUBTITLES or paired or (suffix == ".json" and ("字幕" in p.stem or p.stem.endswith(".bcc")))
-        files = _files(r["work"], 3, accepted, cancel, work=True)
+        files = find_files(r["work"], 3, accepted, cancel, work=True)
+        if probe is not None and files:
+            return files, []
         if sid == "subtitles":
-            files += _files(export / "字幕文件", 1, lambda p, _: p.suffix.lower() in _SUBTITLES | {".json", ".txt"}, cancel)
+            files += find_files(export / "字幕文件", 1, lambda p, _: p.suffix.lower() in _SUBTITLES | {".json", ".txt"}, cancel)
         # 视频操作的已存片段清单默认落在工作根；只看匹配后缀，不展开其他根目录。
         if sid == "video_segments":
-            files += _files(r["work"], 0, accepted, cancel)
+            files += find_files(r["work"], 0, accepted, cancel)
         return files, []
     if sid == "livestream_summary":
         # 现行桌面常规保存显式使用统一导出目录，不用遗留 output_dir 代替。
         root = export / "直播总结"
-        files = _files(root, 1, ext({".txt", ".md", ".docx"}), cancel)
-        files += _files(r["work"], 3, lambda p, _: p.suffix.lower() in {".txt", ".md", ".docx"}
+        files = find_files(root, 1, ext({".txt", ".md", ".docx"}), cancel)
+        if probe is not None and files:
+            return files, []
+        files += find_files(r["work"], 3, lambda p, _: p.suffix.lower() in {".txt", ".md", ".docx"}
                         and ("总结" in p.stem or "直播内容" in p.stem), cancel, work=True)
         return _prefer(files), []
     if sid == "cover_maker":
-        return _files(export / "套版封面", 0, ext(_IMAGES), cancel, "导出封面"), []
+        return find_files(export / "套版封面", 0, ext(_IMAGES), cancel, "导出封面"), []
     if sid == "image_crop":
-        files = _files(export / "图片裁切", 2, ext(_IMAGES), cancel)
-        files += _files(r["work"], 3, lambda p, _: p.suffix.lower() in _IMAGES
+        files = find_files(export / "图片裁切", 2, ext(_IMAGES), cancel)
+        files += find_files(r["work"], 3, lambda p, _: p.suffix.lower() in _IMAGES
                         and "_cropped" in p.stem, cancel, work=True)
         return files, []
     if sid in {"certificate_maker", "image_sorter"}:
+        if sid == "certificate_maker" and probe is not None:
+            return [_Input(config / "certificate_history.json", config, "证书历史")], []
         values = _settings(config / "config.json", config)
         settings = values.get(sid, {})
         if not isinstance(settings, dict):
@@ -587,10 +745,10 @@ def _plan(sid, r, cancel, progress=None):
             work = settings.get("work_dir")
             if not work:
                 return [], []
-            return _files(Path(str(work)), 2, ext(_MEDIA | _IMAGES), cancel, "已分类媒体属性"), []
+            return find_files(Path(str(work)), 2, ext(_MEDIA | _IMAGES), cancel, "已分类媒体属性"), []
         root = Path(str(settings["out_dir"])) if settings.get("out_dir") else export / "证书"
         files = [_Input(config / "certificate_history.json", config, "证书历史")]
-        artifacts = _files(root, 1, ext(_IMAGES | {".pdf", ".zip"}), cancel, "导出证书")
+        artifacts = find_files(root, 1, ext(_IMAGES | {".pdf", ".zip"}), cancel, "导出证书")
         for item in artifacts:
             item.metadata_only = item.path.suffix.lower() == ".zip"
         return files + artifacts, []

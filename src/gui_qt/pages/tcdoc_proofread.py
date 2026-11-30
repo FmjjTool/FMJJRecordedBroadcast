@@ -845,9 +845,34 @@ class TcDocProofreadPanel(QWidget):
         self._invalidate("正在刷新来源与腾讯目标表目录")
         current_source = self.source_combo.currentData()
         current_target = self.target_combo.currentData() or {}
+        revision = self._revision
+        progress_time = [float("-inf")]
+
+        def report_progress(text, *_args):
+            now = time.monotonic()
+            if self._cancel.is_set() or now - progress_time[0] < 0.2:
+                return
+            progress_time[0] = now
+            message = str(text)
+
+            def show_progress():
+                if (not self._closed and self._busy and not self._cancel.is_set()
+                        and revision == self._revision):
+                    self.status.setText(message)
+
+            post_to_main(show_progress)
 
         def done(result):
-            catalog, targets, plans = result
+            discovery, targets, plans = result
+            catalog, issues = discovery["sources"], discovery["issues"]
+            summary = (f"发现 {len(catalog)} 个已有成果文件的来源候选，请在左侧选择后读取校验" if catalog else
+                       "尚未发现可校对的数据成果；请先在来源功能采集、保存或导出，再刷新目录")
+            if issues:
+                summary += f"；{len(issues)} 个来源未能检查，原因见提示，处理后可刷新重试"
+            details = "\n".join([summary] + [
+                f"{item['label']}：{item['message']}" for item in issues])
+            self.status.setToolTip(details)
+            self.source_browser.setToolTip(details)
             doc_key = self._document_context.get("doc_key")
             if doc_key:
                 targets = [target for target in targets if target.get("doc_key") == doc_key]
@@ -864,6 +889,8 @@ class TcDocProofreadPanel(QWidget):
                 self.source_combo.addItem("当前中间层候选行", "bridge-context")
             index = self.source_combo.findData(current_source)
             self.source_combo.setCurrentIndex(index)
+            if index < 0:
+                self._pending_plan = None
             self.target_combo.clear()
             for target in targets:
                 scope = "可交接" if target.get("writable") else "只读"
@@ -892,12 +919,17 @@ class TcDocProofreadPanel(QWidget):
             if self.source_combo.currentIndex() >= 0:
                 self._load_source()
             else:
-                self.source_path.setText("尚未选择 A 来源\n请在左侧选择需要校对的功能")
-                self.status.setText("目录已载入，请在左侧选择 A 来源功能后读取数据")
+                self.source_path.setText(
+                    "尚未选择 A 来源\n目录只列已发现数据文件的功能，请在左侧选择" if catalog
+                    or self._context_dataset is not None else
+                    "尚未发现可校对的数据成果\n请先在来源功能保存数据，再点“刷新目录”")
+                self.status.setText(summary)
 
-        self._run(lambda: (service.catalog(), service.targets(cancel=self._cancel.is_set),
+        self._run(lambda: (service.discover_sources(cancel=self._cancel.is_set,
+                                                   progress=report_progress),
+                           service.targets(cancel=self._cancel.is_set),
                            service.list_plans()),
-                  done, "正在读取业务来源、腾讯本地表快照与校对方案…")
+                  done, "正在检查已保存数据、腾讯本地表快照与校对方案，可取消…")
 
     def _fill_plans(self, selected=""):
         doc_key = self._document_context.get("doc_key")
@@ -1437,10 +1469,23 @@ class TcDocProofreadPanel(QWidget):
         self._pending_plan = copy.deepcopy(plan)
         self.source_combo.blockSignals(True)
         index = self.source_combo.findData(plan.get("source_id"))
+        if index < 0:
+            entry = next((item for item in service.catalog()
+                          if item["id"] == plan.get("source_id")), None)
+            if entry is not None:
+                self._catalog.append(entry)
+                self.source_combo.addItem(
+                    f"{entry['label']} · {entry['function_path']}（方案来源，待读取）", entry["id"])
+                index = self.source_combo.count() - 1
         self.source_combo.setCurrentIndex(index)
         self.source_combo.blockSignals(False)
         if index < 0:
             self._pending_plan = None
+            self._datasets = []
+            self.dataset_combo.blockSignals(True)
+            self.dataset_combo.clear()
+            self.dataset_combo.blockSignals(False)
+            self._dataset_changed()
             self.status.setText("方案来源当前不可用，请重新选择A来源")
             return
         self._load_source()

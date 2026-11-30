@@ -75,6 +75,12 @@ def catalog():
     return sources.catalog()
 
 
+def discover_sources(*, roots=None, cancel=None, progress=None):
+    """发现已保存的数据候选；字段和记录仍在显式选来源后读取。"""
+    from . import sources
+    return sources.discover_sources(roots=roots, cancel=cancel, progress=progress)
+
+
 def list_plans(*, root=None):
     from . import store
     return store.list_plans(root=root)
