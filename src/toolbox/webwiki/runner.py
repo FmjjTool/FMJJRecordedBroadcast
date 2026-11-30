@@ -1,10 +1,10 @@
-"""本地资料站 · 子进程流式执行（日志逐行回调，供页面实时显示）。"""
-
+"""本地资料站的受控命令执行；日志不转发命令或外部程序原文。"""
 from __future__ import annotations
 
-import os
+from pathlib import Path
 import subprocess
 
+from toolbox.subprocess_guard import ProcessError, run
 from . import config
 
 
@@ -12,64 +12,59 @@ class RunError(RuntimeError):
     """外部命令执行失败。"""
 
 
-def run_stream(cmd: list[str], cwd, log, env: dict | None = None,
-               title: str = "", check: bool = True) -> tuple[int, list[str]]:
-    """执行命令并把 stdout/stderr 逐行交给 log；失败时抛 RunError。"""
-    cmd = [str(item) for item in cmd]
-    if title:
-        log(f"▶ {title}")
-    log("$ " + " ".join(cmd))
-    kwargs = {
-        "cwd": str(cwd),
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.STDOUT,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "env": env or config.child_env(),
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-    proc = subprocess.Popen(cmd, **kwargs)
-    lines: list[str] = []
+def _command(cmd):
+    if not isinstance(cmd, (list, tuple)) or not cmd:
+        raise RunError("外部命令参数无效")
+    command = list(cmd)
     try:
-        for raw in proc.stdout or []:
-            line = raw.rstrip()
-            if not line:
-                continue
-            lines.append(line)
-            log(line)
-        rc = proc.wait()
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-    if check and rc:
-        tail = lines[-1] if lines else "无输出"
-        raise RunError(f"{title or cmd[0]} 失败（退出码 {rc}）：{tail}")
-    return rc, lines
+        executable = Path(command[0])
+        if not executable.is_absolute() or not executable.is_file():
+            raise ValueError
+        # npm.cmd is a shell wrapper. Use its adjacent runtime and CLI script.
+        if executable.name.lower() in ("npm.cmd", "npm"):
+            node = executable.parent / ("node.exe" if executable.suffix else "node")
+            script = executable.parent / "node_modules" / "npm" / "bin" / "npm-cli.js"
+            if not node.is_file() or not script.is_file():
+                raise ValueError
+            command = [str(node.resolve(strict=True)), str(script.resolve(strict=True)), *command[1:]]
+        elif executable.suffix.lower() in (".cmd", ".bat", ".ps1"):
+            raise ValueError
+    except (OSError, ValueError, TypeError):
+        raise RunError("外部命令必须使用已安装程序的明确路径") from None
+    return command
+
+
+def run_stream(cmd: list[str], cwd, log, env: dict | None = None,
+               title: str = "", check: bool = True, *, timeout: float = 1800,
+               cancel=None) -> tuple[int, list[str]]:
+    """Bounded execution; return only fixed status/history classifications."""
+    command = _command(cmd)
+    log("正在执行外部程序")
+    try:
+        result = run(command, cwd=cwd, env=config.child_env() if env is None else env,
+                     timeout=timeout, cancel=cancel, stderr=subprocess.STDOUT,
+                     text=True, max_output_bytes=1024 * 1024)
+    except ProcessError as exc:
+        raise RunError(str(exc)) from None
+    markers = ("unrelated histories", "Not possible to fast-forward",
+               "not possible to fast-forward")
+    classifications = [mark for mark in markers if mark in result.stdout]
+    lines = classifications or ["外部程序执行完成" if result.returncode == 0 else "外部程序执行失败"]
+    if check and result.returncode:
+        raise RunError(f"外部程序执行失败（退出码 {result.returncode}）")
+    log("外部程序执行完成" if result.returncode == 0 else "外部程序执行失败")
+    return result.returncode, lines
 
 
 def capture(cmd: list[str], cwd, env: dict | None = None, timeout: int = 30,
             merge_stderr: bool = True) -> tuple[int, str]:
-    """静默执行命令（用于读取 git 状态），返回 (退出码, 输出)。
-
-    merge_stderr=False 时丢弃 stderr：git 的 warning（如 safe.directory、
-    ignore 文件不可读）不能混进 porcelain 输出，否则会被误判成"有本地改动"。
-    """
-    kwargs = {
-        "cwd": str(cwd),
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.STDOUT if merge_stderr else subprocess.PIPE,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "env": env or config.child_env(),
-        "timeout": timeout,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    """Bounded machine-readable output; failures never return external text."""
     try:
-        proc = subprocess.run([str(item) for item in cmd], **kwargs)
-        return proc.returncode, (proc.stdout or "").strip()
-    except (OSError, subprocess.TimeoutExpired) as exc:
+        result = run(_command(cmd), cwd=cwd, env=config.child_env() if env is None else env,
+                     timeout=timeout, text=True, max_output_bytes=1024 * 1024,
+                     stderr=subprocess.PIPE)
+        if result.returncode:
+            return result.returncode, "外部程序执行失败"
+        return 0, result.stdout.strip()
+    except (ProcessError, RunError) as exc:
         return 1, str(exc)
