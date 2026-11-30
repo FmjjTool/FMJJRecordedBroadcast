@@ -99,6 +99,7 @@
   var summaryRenderGeneration = 0;
   var tcdocRenderGeneration = 0;
   var musicTagRenderGeneration = 0;
+  var launcherRenderGeneration = 0;
   var musicTagDrafts = Object.create(null);
   var musicTagDraftRevision = 0;
   function musicTagDraftNotify() {
@@ -8423,9 +8424,14 @@
   }
 
   function renderLauncher(host) {
+    var generation = ++launcherRenderGeneration;
+    function currentLauncher() {
+      return host.isConnected && state.route === 'launcher' && generation === launcherRenderGeneration;
+    }
     host.replaceChildren();
     setLoading(host, '正在读取快捷项…');
     api('/api/tools/launcher/overview').then(function (data) {
+      if (!currentLauncher()) return;
       host.replaceChildren();
       if (!data.total) {
         host.appendChild(empty('尚未配置快捷项。请在桌面端「继续操作」页添加。'));
@@ -8434,55 +8440,78 @@
       host.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
         h('div', { class: 'muted small' }, data.note || '')));
       var head = h('tr', null,
-        h('th', { class: 'num' }, '#'), h('th', null, '名称'),
-        h('th', null, '类型'), h('th', null, '路径状态'),
-        h('th', null, '操作'));
+        h('th', { class: 'num', style: 'width:44px' }, '#'), h('th', null, '名称'),
+        h('th', { style: 'width:48px' }, '类型'), h('th', { style: 'width:34%' }, '路径状态'),
+        h('th', { style: 'width:100px' }, '操作'));
       var body = h('tbody');
       (data.items || []).forEach(function (item) {
         var actionCell = h('td', null);
+        var reason = item.blocked_reason || '';
         if (item.type === 'link') {
           var openBtn = h('button', {
             class: 'btn', type: 'button'
           }, '打开链接');
-          openBtn.disabled = !item.exists || !item.url;
+          openBtn.disabled = !item.exists || typeof item.url !== 'string' || !/^https?:\/\//i.test(item.url);
           openBtn.addEventListener('click', function () {
+            if (!currentLauncher() || openBtn.disabled) return;
             window.open(item.url, '_blank', 'noopener');
             toast('已在新标签打开：' + (item.name || ''), 'success');
           });
           actionCell.appendChild(openBtn);
         } else {
+          var launchHandle = item.launch_handle;
+          var used = false;
+          var launchable = item.exists === true && item.launchable === true
+            && Number.isInteger(item.index) && item.index >= 1 && item.index <= 128
+            && typeof launchHandle === 'string' && /^[A-Za-z0-9_-]{43}$/.test(launchHandle);
           var launchBtn = h('button', {
             class: 'btn', type: 'button'
           }, '启动');
-          launchBtn.disabled = !item.exists;
+          var launchNote = h('div', { class: 'muted small', 'aria-live': 'polite',
+            style: 'max-width:280px;white-space:normal;overflow-wrap:anywhere' });
+          launchBtn.disabled = !launchable;
           launchBtn.addEventListener('click', function () {
+            if (!currentLauncher() || launchBtn.disabled || used || !launchable) return;
             if (!window.confirm(
               '将在运行 WebUI 的电脑上启动「' + (item.name || '') + '」。\n'
               + '不会在你当前设备的浏览器中打开。\n确定吗？')) {
               return;
             }
+            if (!currentLauncher() || launchBtn.disabled || used) return;
+            used = true;
             launchBtn.disabled = true;
-            post('/api/tools/launcher/launch', { index: item.index })
+            launchBtn.textContent = '已提交';
+            launchNote.textContent = '正在发送启动请求…';
+            post('/api/tools/launcher/launch', { index: item.index - 1, launch_handle: launchHandle })
               .then(function (result) {
-                toast((result && result.message) || '已启动', 'success');
+                if (!currentLauncher()) return;
+                if (!result || result.ok !== true || result.mode !== 'app') {
+                  throw new Error('未核实启动结果，请先检查主机状态');
+                }
+                launchNote.textContent = '已发出请求。如需再次启动，请先核对主机状态，再刷新重新确认。';
+                toast(result.message || '已发出启动请求', 'success');
               })
               .catch(function (error) {
-                toast('启动失败：' + error.message, 'error');
-              })
-              .then(function () { launchBtn.disabled = false; });
+                if (!currentLauncher()) return;
+                launchNote.textContent = '本次确认已使用。请先检查主机状态，再刷新重新确认。';
+                toast('启动结果未核实：' + error.message, 'error');
+              });
           });
           actionCell.appendChild(launchBtn);
+          actionCell.appendChild(launchNote);
         }
         body.appendChild(h('tr', null,
           h('td', { class: 'num' }, item.index),
-          h('td', null, item.name || '-'),
+          h('td', { class: 'ellipsis', title: item.name || '-' }, item.name || '-'),
           h('td', null, item.type === 'link' ? '链接' : '软件'),
-          h('td', null, item.exists ? '可用' : '未找到'),
+          h('td', { style: 'white-space:normal;overflow-wrap:anywhere;max-width:320px' },
+            reason || (item.exists ? '可用' : '未核验')),
           actionCell));
       });
       host.appendChild(h('div', { class: 'table-wrap' },
-        h('table', { class: 'db-table' }, h('thead', null, head), body)));
+        h('table', { class: 'db-table', style: 'min-width:0;table-layout:fixed' }, h('thead', null, head), body)));
     }).catch(function (error) {
+      if (!currentLauncher()) return;
       setError(host, error, function () { renderLauncher(host); });
     });
   }

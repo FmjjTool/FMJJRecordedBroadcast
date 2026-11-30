@@ -521,7 +521,10 @@ class ToolService:
         return webui_tools.launcher_overview()
 
     def launcher_launch(self, payload: dict) -> dict:
-        return webui_tools.launcher_launch(payload.get("index"))
+        if type(payload) is not dict:
+            raise ValueError("启动请求格式不正确")
+        return webui_tools.launcher_launch(
+            payload.get("index"), payload.get("launch_handle"))
 
     def migrate_overview(self) -> dict:
         return webui_tools.migrate_overview()

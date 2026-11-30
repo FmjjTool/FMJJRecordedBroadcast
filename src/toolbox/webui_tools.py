@@ -12,12 +12,16 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+import hashlib
+import json
 import os
 import re
+import secrets
 import subprocess
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from toolbox import audio_engine
 from toolbox.config_manager import get_export_subdir, load_convert_config
@@ -1554,71 +1558,266 @@ def calendar_day_files(folder: str, limit: int = 500) -> dict:
             "note": "只列出该日期文件夹内的文件；打开文件请在桌面端操作。"}
 
 
-def launcher_overview() -> dict:
-    """继续操作：列出桌面端配置的快捷项（链接 / 软件）。"""
+_LAUNCHER_TTL = 120
+_LAUNCHER_MAX_ITEMS = 128
+_LAUNCHER_MAX_HANDLES = 256
+_LAUNCHER_MAX_RECORD = 32 * 1024
+_LAUNCHER_MAX_PAYLOAD = 2 * 1024 * 1024
+_LAUNCHER_HANDLES: dict[str, tuple[float, bytes]] = {}
+_LAUNCHER_HANDLE_BYTES = 0
+_LAUNCHER_LOCK = threading.Lock()
+_LAUNCHER_START_LOCK = threading.Lock()
+
+
+def _launcher_config_snapshot() -> tuple[list, str]:
+    """Only the existing configuration owner reads storage; never cache it all."""
     cfg = load_convert_config()
-    items = cfg.get("launcher_items") or []
+    items = cfg.get("launcher_items", []) if type(cfg) is dict else None
+    if type(items) is not list or len(items) > _LAUNCHER_MAX_ITEMS:
+        raise ValueError("快捷项列表无效或超过128项，请在桌面端检查")
+    for item in items:
+        if (type(item) is not dict
+                or set(item) - {"name", "path", "icon", "type", "linked"}):
+            raise ValueError("快捷项配置格式不受支持，请在桌面端检查")
+        for key, limit in (("name", 256), ("path", 4096),
+                           ("icon", 4096), ("type", 16)):
+            value = item.get(key, "")
+            if (type(value) is not str or len(value) > limit
+                    or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+                raise ValueError("快捷项字段类型、长度或字符不受支持")
+        if ("linked" in item and type(item["linked"]) is not bool
+                or item.get("type", "") not in ("", "app", "link")):
+            raise ValueError("快捷项类型设置不受支持")
+    try:
+        payload = json.dumps(items, ensure_ascii=False, sort_keys=True,
+                             separators=(",", ":")).encode("utf-8")
+    except (UnicodeError, TypeError, ValueError):
+        raise ValueError("快捷项配置编码不受支持") from None
+    if len(payload) > 1024 * 1024:
+        raise ValueError("快捷项列表超过1MiB，请在桌面端检查")
+    return json.loads(payload), hashlib.sha256(payload).hexdigest()
+
+
+def _launcher_prune(now: float) -> None:
+    global _LAUNCHER_HANDLE_BYTES
+    for handle, (expires, payload) in list(_LAUNCHER_HANDLES.items()):
+        if expires <= now:
+            _LAUNCHER_HANDLE_BYTES -= len(payload)
+            del _LAUNCHER_HANDLES[handle]
+
+
+def _launcher_issue(record: dict) -> str:
+    global _LAUNCHER_HANDLE_BYTES
+    payload = json.dumps(record, ensure_ascii=False,
+                         separators=(",", ":")).encode("utf-8")
+    if len(payload) > _LAUNCHER_MAX_RECORD:
+        raise ValueError("快捷项目标信息过长，未开放启动")
+    with _LAUNCHER_LOCK:
+        now = time.monotonic()
+        _launcher_prune(now)
+        while (_LAUNCHER_HANDLES and (len(_LAUNCHER_HANDLES) >= _LAUNCHER_MAX_HANDLES
+                or _LAUNCHER_HANDLE_BYTES + len(payload) > _LAUNCHER_MAX_PAYLOAD)):
+            old = next(iter(_LAUNCHER_HANDLES))
+            _LAUNCHER_HANDLE_BYTES -= len(_LAUNCHER_HANDLES.pop(old)[1])
+        for _ in range(8):
+            handle = secrets.token_urlsafe(32)
+            if handle not in _LAUNCHER_HANDLES:
+                _LAUNCHER_HANDLES[handle] = (now + _LAUNCHER_TTL, payload)
+                _LAUNCHER_HANDLE_BYTES += len(payload)
+                return handle
+    raise ValueError("无法生成启动确认，请刷新后重试")
+
+
+def _launcher_claim(index, launch_handle) -> dict:
+    global _LAUNCHER_HANDLE_BYTES
+    if type(index) is not int or not 0 <= index < _LAUNCHER_MAX_ITEMS:
+        raise ValueError("快捷项编号必须是有效整数")
+    if (type(launch_handle) is not str
+            or re.fullmatch(r"[A-Za-z0-9_-]{43}", launch_handle) is None):
+        raise ValueError("缺少有效启动确认，请刷新后重新确认")
+    with _LAUNCHER_LOCK:
+        _launcher_prune(time.monotonic())
+        entry = _LAUNCHER_HANDLES.pop(launch_handle, None)
+        if entry is not None:
+            _LAUNCHER_HANDLE_BYTES -= len(entry[1])
+    if entry is None:
+        raise ValueError("启动确认已失效或已使用，请核对主机状态后刷新")
+    record = json.loads(entry[1])
+    if record["index"] != index:
+        raise ValueError("启动确认与快捷项不一致，请刷新后重新确认")
+    return record
+
+
+def _launcher_target_path(value: str) -> Path:
+    if (type(value) is not str or not 0 < len(value) <= 4096
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+        raise ValueError("快捷项目标路径无效")
+    if os.name != "nt":
+        raise ValueError("当前系统无法安全固定启动目标，请使用桌面端")
+    win = PureWindowsPath(value)
+    parts = value.replace("/", "\\").split("\\")
+    if (not re.fullmatch(r"[A-Za-z]:", win.drive) or win.root != "\\"
+            or len(win.parts) < 2 or len(win.parts) > 64
+            or any(part in ("", ".", "..") or ":" in part
+                   or part.endswith((".", " ")) or PureWindowsPath(part).is_reserved()
+                   for part in parts[1:])):
+        raise ValueError("仅支持本地绝对路径，不支持设备、共享、链接或特殊路径")
+    return Path(str(win))
+
+
+@contextmanager
+def _launcher_locked_target(value: str, expected=None):
+    """Pin every ancestor and the exact file until CreateProcess returns."""
+    target = _launcher_target_path(value)
+    handles, close = [], None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class FileInfo(ctypes.Structure):
+            _fields_ = [("attributes", wintypes.DWORD),
+                        ("created", wintypes.FILETIME),
+                        ("accessed", wintypes.FILETIME),
+                        ("written", wintypes.FILETIME),
+                        ("volume", wintypes.DWORD),
+                        ("size_high", wintypes.DWORD), ("size_low", wintypes.DWORD),
+                        ("links", wintypes.DWORD),
+                        ("index_high", wintypes.DWORD), ("index_low", wintypes.DWORD)]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateFileW
+        create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                           ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        create.restype = wintypes.HANDLE
+        close = kernel.CloseHandle
+        close.argtypes, close.restype = [wintypes.HANDLE], wintypes.BOOL
+        info_of = kernel.GetFileInformationByHandle
+        info_of.argtypes, info_of.restype = [wintypes.HANDLE, ctypes.POINTER(FileInfo)], wintypes.BOOL
+        final = kernel.GetFinalPathNameByHandleW
+        final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+        final.restype = wintypes.DWORD
+        drive_type = kernel.GetDriveTypeW
+        drive_type.argtypes, drive_type.restype = [wintypes.LPCWSTR], wintypes.UINT
+        if drive_type(target.anchor) != 3:  # DRIVE_FIXED; no network/removable indirection.
+            raise ValueError("仅支持本机固定磁盘中的程序")
+        identities = []
+        for part in [*reversed(target.parents), target]:
+            is_file = part == target
+            # READ_DATA / LIST_DIRECTORY + READ_ATTRIBUTES participate in share checks.
+            # SHARE_READ (+WRITE for directories), never DELETE.
+            handle = create(str(part), 0x81, 1 if is_file else 3, None, 3, 0x02200000, None)
+            if handle in (None, ctypes.c_void_p(-1).value):
+                raise ValueError("无法安全固定快捷项目标，请检查路径或占用后刷新")
+            handles.append(handle)
+            info = FileInfo()
+            if not info_of(handle, ctypes.byref(info)):
+                raise ValueError("无法安全核验快捷项目标身份")
+            if (info.attributes & 0x400 or bool(info.attributes & 0x10) == is_file
+                    or not (info.index_high or info.index_low)):
+                raise ValueError("不支持链接、重解析点或无法核验身份的目标")
+            buffer = ctypes.create_unicode_buffer(4097)
+            length = final(handle, buffer, len(buffer), 0)
+            actual = buffer.value
+            if actual.startswith("\\\\?\\"):
+                actual = actual[4:]
+            if (not 0 < length < len(buffer)
+                    or os.path.normcase(os.path.normpath(actual)) != os.path.normcase(str(part))):
+                raise ValueError("快捷项目标路径已变化或包含别名，请刷新后检查")
+            identity = [int(info.volume), int(info.index_high), int(info.index_low)]
+            if is_file:
+                if info.links != 1 or not (info.size_high or info.size_low):
+                    raise ValueError("不支持空文件或硬链接快捷项")
+                identity += [int(info.size_high), int(info.size_low),
+                             int(info.created.dwHighDateTime), int(info.created.dwLowDateTime),
+                             int(info.written.dwHighDateTime), int(info.written.dwLowDateTime)]
+            identities.append(identity)
+        if expected is not None and identities != expected:
+            raise ValueError("快捷项目标身份已变化，请刷新后重新确认")
+        yield identities
+    except (OSError, AttributeError, ImportError):
+        raise ValueError("当前环境无法安全固定启动目标，请使用桌面端") from None
+    finally:
+        if close is not None:
+            for handle in reversed(handles):
+                close(handle)
+
+
+def launcher_overview() -> dict:
+    """List existing shortcuts and issue bounded, one-use native-target confirmations."""
+    from urllib.parse import urlsplit
+
+    items, digest = _launcher_config_snapshot()
+    with _LAUNCHER_LOCK:
+        _launcher_prune(time.monotonic())
     rows = []
     for index, item in enumerate(items, 1):
-        item = item or {}
-        path = str(item.get("path") or "").strip()
+        path = item.get("path", "")
+        name = item.get("name") or f"软件{index}"
         is_link = path.lower().startswith(("http://", "https://"))
-        rows.append({
-            "index": index,
-            "name": item.get("name") or f"软件{index}",
-            "type": "link" if is_link else "app",
-            "exists": bool(path) and (is_link or Path(path).is_file()),
-            "url": path if is_link else "",
-        })
-    return {"items": rows, "total": len(rows),
-            "note": "只启动桌面端已配置的快捷项：链接在浏览器新标签打开；"
-                    "软件在运行 WebUI 的电脑上启动（会二次确认）。"}
-
-
-def launcher_launch(index) -> dict:
-    """启动继续操作的快捷项：链接返回 URL 由前端打开，软件在本机启动。"""
-    cfg = load_convert_config()
-    items = cfg.get("launcher_items") or []
-    try:
-        idx = int(index)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("快捷项编号不正确") from exc
-    if not (0 <= idx < len(items)):
-        raise ValueError("快捷项不存在，请刷新后重试")
-    item = items[idx] or {}
-    name = str(item.get("name") or f"软件{idx + 1}")
-    path = str(item.get("path") or "").strip()
-    if not path:
-        raise ValueError("该快捷项没有配置路径，请在桌面端补齐")
-    if path.lower().startswith(("http://", "https://")):
-        return {"ok": True, "mode": "link", "name": name, "url": path,
-                "message": f"链接已准备在浏览器打开：{name}"}
-    if not Path(path).is_file():
-        raise ValueError("快捷项的文件不存在，请在桌面端检查路径")
-    _start_detached(path)
-    return {"ok": True, "mode": "app", "name": name,
-            "message": f"已在运行 WebUI 的电脑上启动：{name}"}
-
-
-def _start_detached(path: str) -> None:
-    folder = os.path.dirname(path) or None
-    lower = path.lower()
-    flags = 0
-    if os.name == "nt":
-        flags = subprocess.CREATE_NEW_PROCESS_GROUP
-    try:
-        if lower.endswith((".exe", ".com")):
-            subprocess.Popen([path], cwd=folder, creationflags=flags)
-        elif lower.endswith((".bat", ".cmd")):
-            extra = subprocess.CREATE_NEW_CONSOLE if os.name == "nt" else 0
-            subprocess.Popen(["cmd", "/c", path], cwd=folder,
-                             creationflags=flags | extra)
-        elif hasattr(os, "startfile"):
-            os.startfile(path)
+        row = {"index": index, "name": name, "type": "link" if is_link else "app",
+               "exists": False, "url": "", "launchable": False,
+               "launch_handle": "", "blocked_reason": ""}
+        if is_link:
+            try:
+                url = urlsplit(path)
+                if (not url.hostname or url.username is not None or url.password is not None
+                        or path != path.strip()):
+                    raise ValueError()
+                _ = url.port
+                row.update(exists=True, url=path)
+            except ValueError:
+                row["blocked_reason"] = "链接格式不受支持，请在桌面端检查"
+        elif not path:
+            row["blocked_reason"] = "尚未配置程序路径"
         else:
-            subprocess.Popen([path], cwd=folder)
-    except OSError as exc:
-        raise ValueError(f"启动失败：{exc}") from exc
+            try:
+                with _launcher_locked_target(path) as identity:
+                    row["exists"] = True
+                    if PureWindowsPath(path).suffix.lower() not in (".exe", ".com"):
+                        raise ValueError("Web端仅支持EXE/COM，批处理及文件关联请使用桌面端")
+                    row["launch_handle"] = _launcher_issue(
+                        {"index": index - 1, "config": digest, "name": name,
+                         "path": path, "identity": identity})
+                    row["launchable"] = True
+            except ValueError as exc:
+                row["blocked_reason"] = str(exc)
+        rows.append(row)
+    return {"items": rows, "total": len(rows),
+            "note": "链接在浏览器新标签打开；软件仅支持Windows本机固定磁盘的EXE/COM。"
+                    "启动确认120秒内单次有效，变更、占用或无法核验时拒绝，请刷新后重新确认。"}
+
+
+def launcher_launch(index, launch_handle=None) -> dict:
+    """Never launch by an unbound position, including direct non-HTTP calls."""
+    record = _launcher_claim(index, launch_handle)
+    _, digest = _launcher_config_snapshot()
+    if digest != record["config"]:
+        raise ValueError("快捷项配置已变化，请刷新后重新确认")
+    _start_detached(record["path"], record["identity"], record["config"])
+    return {"ok": True, "mode": "app", "name": record["name"],
+            "message": f"已在运行WebUI的电脑上发出启动请求：{record['name']}"}
+
+
+def _start_detached(path: str, identity, config_digest: str) -> None:
+    if PureWindowsPath(path).suffix.lower() not in (".exe", ".com"):
+        raise ValueError("Web端不执行批处理或系统文件关联，请使用桌面端")
+    if not _LAUNCHER_START_LOCK.acquire(blocking=False):
+        raise ValueError("另一个启动请求正在处理，请核对主机状态后刷新")
+    try:
+        with _launcher_locked_target(path, identity):
+            _, current = _launcher_config_snapshot()
+            if current != config_digest:
+                raise ValueError("快捷项配置已变化，请刷新后重新确认")
+            try:
+                subprocess.Popen(
+                    [path], executable=path, cwd=str(PureWindowsPath(path).parent),
+                    shell=False, close_fds=True, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)
+            except OSError:
+                raise ValueError("启动请求失败，请先核对主机状态，再刷新重新确认") from None
+    finally:
+        _LAUNCHER_START_LOCK.release()
 
 
 def _folder_brief(folder: Path) -> tuple[int, int]:
