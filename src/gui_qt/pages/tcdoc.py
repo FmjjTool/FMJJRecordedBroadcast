@@ -34,7 +34,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
     QProgressBar, QPushButton, QStackedWidget, QTableWidget,
     QTextBrowser,
-    QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QTableWidgetItem, QTabBar, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from gui_qt import table_columns, table_sort
@@ -1014,15 +1014,30 @@ class TcDocPage(BasePage):
         wrapper = QWidget(self)
         layout = QVBoxLayout(wrapper)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(0)
         mode_bar = QHBoxLayout()
-        mode_bar.addWidget(QLabel("中间层视图"))
-        self.bridge_mode_combo = QComboBox()
-        self.bridge_mode_combo.addItem("待处理项", "business")
-        self.bridge_mode_combo.addItem("表格校对结果", "local")
-        self.bridge_mode_combo.addItem("云端回写", "cloud")
-        self.bridge_mode_combo.setMinimumWidth(180)
-        mode_bar.addWidget(self.bridge_mode_combo)
+        mode_bar.setContentsMargins(12, 8, 12, 0)
+        self.bridge_mode_tabs = QTabBar(wrapper)
+        self.bridge_mode_tabs.setObjectName("tcdocBridgeViews")
+        self.bridge_mode_tabs.setAccessibleName("中间层视图")
+        self.bridge_mode_tabs.setExpanding(False)
+        self.bridge_mode_tabs.setDrawBase(False)
+        self.bridge_mode_tabs.setFocusPolicy(Qt.StrongFocus)
+        self.bridge_mode_tabs.setStyleSheet(
+            "QTabBar#tcdocBridgeViews { background: palette(alternate-base);"
+            "border-radius: 6px; font-size: 12px; }"
+            "QTabBar#tcdocBridgeViews::tab { background: transparent;"
+            "color: palette(text); border: 1px solid transparent;"
+            "border-radius: 4px; padding: 4px 10px; margin: 2px; }"
+            "QTabBar#tcdocBridgeViews::tab:hover {"
+            "background: palette(midlight); color: palette(link); }"
+            "QTabBar#tcdocBridgeViews::tab:selected { background: palette(base);"
+            "color: palette(link); border-color: palette(shadow); }")
+        for title, mode in (("待处理项", "business"),
+                            ("表格校对结果", "local"), ("云端回写", "cloud")):
+            index = self.bridge_mode_tabs.addTab(title)
+            self.bridge_mode_tabs.setTabData(index, mode)
+        mode_bar.addWidget(self.bridge_mode_tabs)
         mode_bar.addStretch(1)
         layout.addLayout(mode_bar)
         self.bridge_stack = QStackedWidget()
@@ -1044,14 +1059,16 @@ class TcDocPage(BasePage):
             raise
         self.bridge_panel = bridge_panel
         self.mapping_panel = mapping_panel
-        self.bridge_mode_combo.currentIndexChanged.connect(self._on_bridge_mode_changed)
+        self.bridge_mode_tabs.currentChanged.connect(self._on_bridge_mode_changed)
         self.mapping_panel.mode_changed.connect(self._sync_mapping_view)
         return wrapper
 
     def _commit_bridge_view(self, mode):
-        blocked = self.bridge_mode_combo.blockSignals(True)
-        self.bridge_mode_combo.setCurrentIndex(self.bridge_mode_combo.findData(mode))
-        self.bridge_mode_combo.blockSignals(blocked)
+        blocked = self.bridge_mode_tabs.blockSignals(True)
+        index = next((i for i in range(self.bridge_mode_tabs.count())
+                      if self.bridge_mode_tabs.tabData(i) == mode), -1)
+        self.bridge_mode_tabs.setCurrentIndex(index)
+        self.bridge_mode_tabs.blockSignals(blocked)
         self.bridge_stack.setCurrentWidget(
             self.bridge_panel if mode == "business" else self.mapping_panel)
 
@@ -1069,7 +1086,7 @@ class TcDocPage(BasePage):
         return True
 
     def _on_bridge_mode_changed(self, index):
-        if not self._select_bridge_view(self.bridge_mode_combo.itemData(index)):
+        if not self._select_bridge_view(self.bridge_mode_tabs.tabData(index)):
             actual = ("business" if self.bridge_stack.currentWidget() is self.bridge_panel
                       else self.mapping_panel.mode_combo.currentData())
             self._commit_bridge_view(actual)
