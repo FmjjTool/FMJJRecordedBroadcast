@@ -676,15 +676,20 @@ class TcDocBridgePanel(QWidget):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(12, 12, 12, 12)
+        margin = 0 if self._embedded else 12
+        layout.setContentsMargins(margin, margin, margin, margin)
         layout.setSpacing(8)
 
         # 工具条：上行选范围，下行放动作；整块用同一个容器包住，
         # 动作统一靠右，避免按钮散在两侧造成视觉跳跃。
         toolbar = QFrame()
-        toolbar.setProperty("variant", "toolbar")
+        self.header_widget = toolbar
         tb = QVBoxLayout(toolbar)
-        tb.setContentsMargins(10, 8, 10, 8)
+        if self._embedded:
+            tb.setContentsMargins(0, 0, 0, 0)
+        else:
+            toolbar.setProperty("variant", "toolbar")
+            tb.setContentsMargins(10, 8, 10, 8)
         tb.setSpacing(8)
 
         filter_bar = QWidget(toolbar)

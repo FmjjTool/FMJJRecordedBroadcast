@@ -32,7 +32,7 @@ from PySide6.QtGui import QDesktopServices, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMessageBox,
-    QProgressBar, QPushButton, QStackedWidget, QTableWidget,
+    QProgressBar, QPushButton, QSizePolicy, QStackedWidget, QTableWidget,
     QTextBrowser,
     QTableWidgetItem, QTabBar, QTabWidget, QVBoxLayout, QWidget,
 )
@@ -1013,11 +1013,17 @@ class TcDocPage(BasePage):
         from gui_qt.pages.tcdoc_mapping import TcDocMappingPanel
         wrapper = QWidget(self)
         layout = QVBoxLayout(wrapper)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+        self.bridge_header = QFrame(wrapper)
+        self.bridge_header.setProperty("variant", "toolbar")
+        self.bridge_header.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        header_layout = QVBoxLayout(self.bridge_header)
+        header_layout.setContentsMargins(12, 10, 12, 10)
+        header_layout.setSpacing(8)
         mode_bar = QHBoxLayout()
-        mode_bar.setContentsMargins(12, 8, 12, 0)
-        self.bridge_mode_tabs = QTabBar(wrapper)
+        mode_bar.setContentsMargins(0, 0, 0, 0)
+        self.bridge_mode_tabs = QTabBar(self.bridge_header)
         self.bridge_mode_tabs.setObjectName("tcdocBridgeViews")
         self.bridge_mode_tabs.setAccessibleName("中间层视图")
         self.bridge_mode_tabs.setExpanding(False)
@@ -1039,7 +1045,8 @@ class TcDocPage(BasePage):
             self.bridge_mode_tabs.setTabData(index, mode)
         mode_bar.addWidget(self.bridge_mode_tabs)
         mode_bar.addStretch(1)
-        layout.addLayout(mode_bar)
+        header_layout.addLayout(mode_bar)
+        layout.addWidget(self.bridge_header)
         self.bridge_stack = QStackedWidget()
         layout.addWidget(self.bridge_stack, 1)
         previous = set(self.findChildren(TcDocMappingPanel, options=Qt.FindDirectChildrenOnly))
@@ -1050,6 +1057,11 @@ class TcDocPage(BasePage):
             self.bridge_stack.addWidget(mapping_panel)
             mapping_panel.set_doc(self.current_doc())
             mapping_panel.select_mode("local")
+            # 两组现有头部只在构造时归入共用框，切换时不重建或搬动导航。
+            for panel in (bridge_panel, mapping_panel):
+                panel.layout().removeWidget(panel.header_widget)
+                header_layout.addWidget(panel.header_widget)
+            mapping_panel.header_widget.hide()
         except Exception:
             # 构造期间尚未开始读取；连同未完成构造的 Qt 子对象一起释放。
             for child in self.findChildren(TcDocMappingPanel, options=Qt.FindDirectChildrenOnly):
@@ -1069,6 +1081,8 @@ class TcDocPage(BasePage):
                       if self.bridge_mode_tabs.tabData(i) == mode), -1)
         self.bridge_mode_tabs.setCurrentIndex(index)
         self.bridge_mode_tabs.blockSignals(blocked)
+        self.bridge_panel.header_widget.setVisible(mode == "business")
+        self.mapping_panel.header_widget.setVisible(mode != "business")
         self.bridge_stack.setCurrentWidget(
             self.bridge_panel if mode == "business" else self.mapping_panel)
 

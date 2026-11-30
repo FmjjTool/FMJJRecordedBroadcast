@@ -90,17 +90,28 @@ class TcDocMappingPanel(QWidget):
 
     def _build_ui(self) -> None:
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(16, 16, 16, 16)
+        margin = 0 if self._embedded else 16
+        layout.setContentsMargins(margin, margin, margin, margin)
         layout.setSpacing(12)
 
         toolbar = QFrame()
-        toolbar.setProperty("variant", "toolbar")
-        bar = QHBoxLayout(toolbar)
-        bar.setContentsMargins(10, 8, 10, 8)
+        self.header_widget = toolbar
+        if self._embedded:
+            header_layout = QVBoxLayout(toolbar)
+            header_layout.setContentsMargins(0, 0, 0, 0)
+            header_layout.setSpacing(8)
+            bar = QHBoxLayout()
+            bar.setContentsMargins(0, 0, 0, 0)
+            header_layout.addLayout(bar)
+        else:
+            toolbar.setProperty("variant", "toolbar")
+            bar = QHBoxLayout(toolbar)
+            bar.setContentsMargins(10, 8, 10, 8)
         bar.setSpacing(8)
 
         self.doc_label = QLabel("当前文档：未选择")
         self.doc_label.setProperty("role", "caption")
+        self.doc_label.setWordWrap(self._embedded)
         bar.addWidget(self.doc_label, 1)
         self.connect_btn = QPushButton("连接当前文档")
         self.connect_btn.setToolTip("读取当前文档，只列出官方动态与直播记录")
@@ -118,7 +129,7 @@ class TcDocMappingPanel(QWidget):
         target_bar = QHBoxLayout()
         target_bar.addWidget(QLabel("目标子表"))
         self.sheet_combo = QComboBox()
-        self.sheet_combo.setMinimumWidth(140)
+        self.sheet_combo.setMinimumWidth(128 if self._embedded else 140)
         self.sheet_combo.setMinimumContentsLength(10)
         self.sheet_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.sheet_combo.currentIndexChanged.connect(self.on_sheet_changed)
@@ -126,7 +137,7 @@ class TcDocMappingPanel(QWidget):
         self.key_label = QLabel("匹配列")
         target_bar.addWidget(self.key_label)
         self.key_combo = QComboBox()
-        self.key_combo.setMinimumWidth(140)
+        self.key_combo.setMinimumWidth(128 if self._embedded else 140)
         self.key_combo.setMinimumContentsLength(10)
         self.key_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.key_combo.setToolTip("用于判断同一条记录，优先选择唯一链接或编号；重复值会提示核对")
@@ -139,7 +150,10 @@ class TcDocMappingPanel(QWidget):
         self.preview_btn.setProperty("variant", "primary")
         self.preview_btn.clicked.connect(self.on_preview)
         target_bar.addWidget(self.preview_btn)
-        layout.addLayout(target_bar)
+        if self._embedded:
+            header_layout.addLayout(target_bar)
+        else:
+            layout.addLayout(target_bar)
 
         self.mode_selector = QWidget(self)
         mode_bar = QHBoxLayout(self.mode_selector)
