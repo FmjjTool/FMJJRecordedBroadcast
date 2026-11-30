@@ -120,7 +120,7 @@ def task_rows() -> dict:
 
 
 def _task_ids() -> set[str]:
-    return {str(row.get("id") or "") for row in task_center.list_tasks()}
+    return set(task_center.TASK_IDS)
 
 
 def task_schedule(task_id: str) -> dict:
@@ -133,7 +133,7 @@ def task_schedule(task_id: str) -> dict:
 def install_task(task_id: str, mode: str, time_text: str, interval,
                  confirmed: bool = False, extra_times=None, collection=None) -> dict:
     """安装 / 更新 Windows 计划任务（保存计划设置并注册）。"""
-    if not confirmed:
+    if confirmed is not True:
         raise ValueError("缺少操作确认")
     task_id = str(task_id or "")
     if task_id not in _task_ids():
@@ -141,11 +141,17 @@ def install_task(task_id: str, mode: str, time_text: str, interval,
     mode = str(mode or "daily")
     if mode not in ("daily", "interval"):
         raise ValueError("计划模式只支持每天或按间隔")
-    time_text = str(time_text or "09:00").strip()
-    if not _TIME_RE.fullmatch(time_text):
+    time_text = "09:00" if time_text in (None, "") else time_text
+    if (type(time_text) is not str
+            or any(ord(char) < 32 for char in time_text)
+            or not _TIME_RE.fullmatch(time_text.strip())):
         raise ValueError("时间格式应为 HH:MM")
+    time_text = time_text.strip()
     if interval in (None, ""):
         interval = 30
+    if (type(interval) not in (int, str)
+            or isinstance(interval, str) and not re.fullmatch(r"[0-9]{1,4}", interval)):
+        raise ValueError("间隔必须是分钟数")
     try:
         interval = int(interval)
     except (TypeError, ValueError) as exc:
@@ -153,8 +159,10 @@ def install_task(task_id: str, mode: str, time_text: str, interval,
     if not 1 <= interval <= 1439:
         raise ValueError("间隔需在 1–1439 分钟之间")
     if task_id == "webwiki":
-        extra = list(extra_times or
-                     task_center.get_schedule(task_id).get("extra_times") or [])
+        if extra_times is not None and type(extra_times) not in (list, tuple):
+            raise ValueError("补采时间格式不正确")
+        extra = (list(extra_times) if extra_times is not None else
+                 task_center.get_schedule(task_id).get("extra_times") or [])
     else:
         extra = None
     if collection is not None and not isinstance(collection, dict):
@@ -169,7 +177,7 @@ def install_task(task_id: str, mode: str, time_text: str, interval,
 
 def uninstall_task(task_id: str, confirmed: bool = False) -> dict:
     """删除 Windows 计划任务（与桌面端共用同一任务注册）。"""
-    if not confirmed:
+    if confirmed is not True:
         raise ValueError("缺少操作确认")
     task_id = str(task_id or "")
     if task_id not in _task_ids():

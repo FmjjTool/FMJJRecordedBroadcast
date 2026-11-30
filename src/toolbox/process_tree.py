@@ -7,10 +7,32 @@
 """
 
 import ctypes
+from ctypes import wintypes
 import sys
 
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+
+
+def _kernel32():
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    signatures = (
+        ("CreateJobObjectW", [ctypes.c_void_p, wintypes.LPCWSTR], wintypes.HANDLE),
+        ("SetInformationJobObject", [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD], wintypes.BOOL),
+        ("AssignProcessToJobObject", [wintypes.HANDLE, wintypes.HANDLE], wintypes.BOOL),
+        ("TerminateJobObject", [wintypes.HANDLE, wintypes.UINT], wintypes.BOOL),
+        ("CloseHandle", [wintypes.HANDLE], wintypes.BOOL),
+    )
+    for name, arguments, result in signatures:
+        function = getattr(kernel32, name)
+        function.argtypes = arguments
+        function.restype = result
+    return kernel32
+
+
+def _valid_handle(handle):
+    return (type(handle) is int and 0 < handle
+            < (1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1)
 
 
 def create_kill_job():
@@ -42,37 +64,60 @@ def create_kill_job():
                     ("PeakProcessMemoryUsed", ctypes.c_size_t),
                     ("PeakJobMemoryUsed", ctypes.c_size_t)]
 
+    job = None
+    kernel32 = None
     try:
-        kernel32 = ctypes.windll.kernel32
+        kernel32 = _kernel32()
         job = kernel32.CreateJobObjectW(None, None)
-        if not job:
+        if not _valid_handle(job):
+            job = None
             return None
         info = _Extended()
         info.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if not kernel32.SetInformationJobObject(
                 job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
                 ctypes.byref(info), ctypes.sizeof(info)):
-            kernel32.CloseHandle(job)
             return None
-        return job
+        result, job = job, None
+        return result
     except Exception:
         return None
+    finally:
+        if job is not None and kernel32 is not None:
+            try:
+                kernel32.CloseHandle(job)
+            except Exception:
+                pass
 
 
 def assign_job(job, proc):
     """把进程（及其后续子进程）纳入 Job Object。"""
+    if sys.platform != "win32" or not _valid_handle(job):
+        return False
     try:
-        return bool(ctypes.windll.kernel32.AssignProcessToJobObject(job, int(proc._handle)))
+        handle = int(proc._handle)
+        if not _valid_handle(handle):
+            return False
+        return bool(_kernel32().AssignProcessToJobObject(job, handle))
     except Exception:
         return False
 
 
 def terminate_job(job):
     """终止整棵进程树并释放句柄。"""
-    try:
-        kernel32 = ctypes.windll.kernel32
-        kernel32.TerminateJobObject(job, 0)
-        kernel32.CloseHandle(job)
-        return True
-    except Exception:
+    if sys.platform != "win32" or not _valid_handle(job):
         return False
+    kernel32 = None
+    terminated = closed = False
+    try:
+        kernel32 = _kernel32()
+        terminated = bool(kernel32.TerminateJobObject(job, 0))
+    except Exception:
+        pass
+    finally:
+        if kernel32 is not None:
+            try:
+                closed = bool(kernel32.CloseHandle(job))
+            except Exception:
+                pass
+    return terminated and closed

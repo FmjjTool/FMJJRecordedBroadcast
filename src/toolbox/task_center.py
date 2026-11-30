@@ -41,6 +41,7 @@ _CFG_KEYS = {
     "douyin_index": ("douyin_index_schedule_mode", "douyin_index_collect_time",
                      "douyin_index_interval_minutes"),
 }
+TASK_IDS = frozenset(_CFG_KEYS)
 
 # 任务 id → 页面 key（仅用于展示来源，不再作为设置入口）
 _PAGE_KEYS = {
@@ -153,7 +154,7 @@ def _content_schedule(mode, time_text, interval) -> tuple[str, str, int]:
     if mode not in ("daily", "interval"):
         raise ValueError("计划模式只支持每天或按间隔")
     if not isinstance(time_text, str) or not re.fullmatch(
-            r"(?:[01]\d|2[0-3]):[0-5]\d", time_text.strip()):
+            r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", time_text.strip()):
         raise ValueError("时间格式应为 HH:MM")
     if isinstance(interval, bool) or not isinstance(interval, (int, str)):
         raise ValueError("间隔分钟数无效")
@@ -166,12 +167,37 @@ def _content_schedule(mode, time_text, interval) -> tuple[str, str, int]:
     return mode, time_text.strip(), interval
 
 
+def _validate_schedule(task_id, mode, time_text, interval, extra_times):
+    """Validate the whole plan before any configuration or task side effect."""
+    if type(task_id) is not str or task_id not in TASK_IDS:
+        raise ValueError("未知的定时任务")
+    if (type(time_text) is not str
+            or any(ord(char) < 32 for char in time_text)):
+        raise ValueError("时间格式应为 HH:MM")
+    if type(mode) is not str:
+        raise ValueError("计划模式只支持每天或按间隔")
+    if (type(interval) not in (int, str)
+            or isinstance(interval, str) and not re.fullmatch(r"[0-9]{1,4}", interval)):
+        raise ValueError("间隔分钟数无效")
+    mode, time_text, interval = _content_schedule(mode, time_text, interval)
+    if mode == "interval" and _CFG_KEYS[task_id][2] is None:
+        raise ValueError("该任务只支持每天执行")
+    if task_id == "webwiki":
+        _, error = _webwiki._normalize_times(time_text, extra_times)
+        if error:
+            raise ValueError(error)
+        extra_times = [value.strip() for value in (extra_times or ())]
+    elif extra_times not in (None, [], ()):
+        raise ValueError("该任务不支持补采时间")
+    return mode, time_text, interval, extra_times
+
+
 def save_schedule(task_id: str, mode: str, time_text: str, interval: int,
                   extra_times=None, collection=None) -> None:
     """保存计划设置到全局配置（是否安装由 install() 负责）。"""
+    mode, time_text, interval, extra_times = _validate_schedule(
+        task_id, mode, time_text, interval, extra_times)
     mode_key, time_key, interval_key = _CFG_KEYS[task_id]
-    if task_id in _content.TASK_NAMES or task_id == "tcdoc":
-        mode, time_text, interval = _content_schedule(mode, time_text, interval)
     if task_id in _content.TASK_NAMES:
         from toolbox.content_collect import get_settings, save_settings, validate_settings
         values = get_settings(task_id)["values"] if collection is None else collection
@@ -188,10 +214,7 @@ def save_schedule(task_id: str, mode: str, time_text: str, interval: int,
         cfg[mode_key] = "interval" if mode == "interval" and interval_key else "daily"
     cfg[time_key] = str(time_text or "09:00").strip()
     if interval_key:
-        try:
-            cfg[interval_key] = max(1, min(1439, int(interval)))
-        except (TypeError, ValueError):
-            cfg[interval_key] = 30
+        cfg[interval_key] = interval
     if task_id == "webwiki":
         values = list(extra_times or [])
         for index, key in enumerate(_WEBWIKI_EXTRA_TIME_KEYS):
@@ -202,8 +225,8 @@ def save_schedule(task_id: str, mode: str, time_text: str, interval: int,
 def install(task_id: str, mode: str, time_text: str, interval: int,
             extra_times=None, collection=None) -> tuple[bool, str]:
     """保存并注册 / 更新指定任务的 Windows 计划任务。"""
-    if task_id in _content.TASK_NAMES:
-        mode, time_text, interval = _content_schedule(mode, time_text, interval)
+    mode, time_text, interval, extra_times = _validate_schedule(
+        task_id, mode, time_text, interval, extra_times)
     save_schedule(task_id, mode, time_text, interval, extra_times, collection)
     if task_id == "webwiki":
         return _webwiki.install_daily(time_text, extra_times or [])

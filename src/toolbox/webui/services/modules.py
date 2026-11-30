@@ -21,12 +21,12 @@ class ModuleService:
     def install_task(self, payload: dict) -> dict:
         return webui_modules.install_task(
             payload.get("id"), payload.get("mode"), payload.get("time"),
-            payload.get("interval"), bool(payload.get("confirmed")),
+            payload.get("interval"), payload.get("confirmed"),
             payload.get("extra_times"), payload.get("collection"))
 
     def uninstall_task(self, payload: dict) -> dict:
         return webui_modules.uninstall_task(
-            payload.get("id"), bool(payload.get("confirmed")))
+            payload.get("id"), payload.get("confirmed"))
 
     def system(self) -> dict:
         return webui_modules.system_info()
