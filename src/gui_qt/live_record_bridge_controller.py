@@ -149,7 +149,9 @@ class DesktopRecordController:
         from gui_qt.live_record_window import open_live_record_window
 
         extra = extra or {}
-        win = open_live_record_window(self._app, platform=platform, room=room)
+        # Opening the UI must not import the target room: add/control below is
+        # the only owner of anchor mutations, after checking the action.
+        win = open_live_record_window(self._app, platform=platform)
         pane = win.panes.get(platform)
         if pane is None:
             return {"ok": False, "message": "平台不存在"}
