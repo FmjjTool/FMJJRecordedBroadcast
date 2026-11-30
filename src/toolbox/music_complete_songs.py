@@ -149,7 +149,12 @@ def _add_accompaniment_probe(key: str, scraper, songs: list, title: str, limit: 
 
 def fetch_platform_songs(song: dict, platform_specs: Iterable = PLATFORM_SPECS,
                          limit: int = 8, status_out: dict | None = None) -> dict[str, list[SongInfo]]:
-    """按完整歌曲条目取五平台结果：链接优先，失败回退歌名搜索。"""
+    """按完整歌曲条目取五平台结果：链接优先，失败回退歌名搜索。
+
+    ``status_out`` 是可选的内存态回执，不写入歌曲条目或本地快照：
+    ``matched`` 表示链接/ID直取成功，``available`` 表示搜索请求完成，
+    ``unavailable`` 表示平台请求或抓取器初始化失败。
+    """
     links = song.get("links") or {}
     specs = tuple(platform_specs)
 
@@ -158,7 +163,7 @@ def fetch_platform_songs(song: dict, platform_specs: Iterable = PLATFORM_SPECS,
         try:
             scraper = scraper_cls()
         except Exception:
-            return key, [], False
+            return key, [], "unavailable"
         url = str(links.get(key) or links.get(link_field) or "").strip()
         song_id = ""
         if url:
@@ -176,14 +181,15 @@ def fetch_platform_songs(song: dict, platform_specs: Iterable = PLATFORM_SPECS,
                     detail.platform = getattr(scraper, "platform", "")
                     detail.platform_name = getattr(scraper, "platform_name", "")
                     _attach_album(scraper, detail)
-                    return key, _add_accompaniment_probe(
-                        key, scraper, [detail], song.get("title", ""), limit), True
+                    details = _add_accompaniment_probe(
+                        key, scraper, [detail], song.get("title", ""), limit)
+                    return key, details, "matched"
             except Exception:
                 pass
         try:
             songs = scraper.search(_search_keyword(song), limit=limit)
         except Exception:
-            return key, [], False
+            return key, [], "unavailable"
         target = next((item for item in songs
                        if _title_matches(item.song_name, song.get("title"))), None)
         if target is not None:
@@ -192,14 +198,13 @@ def fetch_platform_songs(song: dict, platform_specs: Iterable = PLATFORM_SPECS,
             except Exception:
                 pass
         songs = _add_accompaniment_probe(key, scraper, songs, song.get("title", ""), limit)
-        return key, songs, True
+        return key, songs, "available"
 
     with ThreadPoolExecutor(max_workers=max(1, len(specs))) as pool:
         outcomes = list(pool.map(one, specs))
-    results = {key: songs for key, songs, _request_ok in outcomes}
+    results = {key: songs for key, songs, _state in outcomes}
     if status_out is not None:
-        status_out.update({key: ("available" if request_ok else "unavailable")
-                           for key, _songs, request_ok in outcomes})
+        status_out.update({key: state for key, _songs, state in outcomes})
     return results
 
 
@@ -390,9 +395,10 @@ def build_song_profile(song: dict, platform_results: dict) -> dict:
 
 
 def _profile_matches(platform_results: dict, title: str, singer: str) -> dict:
-    """从各平台搜索结果中挑选歌名最接近的单曲，供资料预览映射使用。"""
+    """从各平台结果中挑选可信的单曲，避免把近似歌名映射成错误资料。"""
     target = _norm_title(title)
     singer_tokens = [_norm_title(value) for value in _singer_names(singer)]
+    singer_tokens = [token for token in singer_tokens if token]
     matches = {}
     for key, _label, _scraper, _link_field in PLATFORM_SPECS:
         ranked = []
@@ -403,17 +409,37 @@ def _profile_matches(platform_results: dict, title: str, singer: str) -> dict:
             if "伴奏" not in str(title or "") and "伴奏" in str(
                     getattr(item, "song_name", "") or ""):
                 continue
-            score = 100 if name == target else (60 if target in name or name in target else 0)
+            if name == target:
+                score = 100
+            else:
+                shorter, longer = sorted((len(name), len(target)))
+                if shorter < 4 or shorter / longer < 0.8:
+                    continue
+                score = 60
             if not score:
                 continue
             candidate_singer = _norm_title(getattr(item, "singer", ""))
-            if candidate_singer and any(token and (token in candidate_singer
-                                                    or candidate_singer in token)
-                                        for token in singer_tokens):
+            singer_match = bool(candidate_singer and singer_tokens and any(
+                token in candidate_singer or candidate_singer in token
+                for token in singer_tokens))
+            if candidate_singer and singer_tokens and not singer_match:
+                continue
+            if singer_match:
                 score += 30
             ranked.append((score, -index, item))
         if ranked:
             ranked.sort(key=lambda value: (value[0], value[1]), reverse=True)
+            best_score = ranked[0][0]
+            tied = [item for score, _index, item in ranked if score == best_score]
+            identities = {
+                (str(getattr(item, "song_id", "") or ""),
+                 _norm_title(getattr(item, "song_name", "")),
+                 _norm_title(getattr(item, "singer", "")),
+                 _norm_title(getattr(item, "album_name", "")))
+                for item in tied
+            }
+            if len(identities) > 1:
+                continue
             matches[key] = [ranked[0][2]]
     return matches
 
@@ -424,6 +450,11 @@ def fetch_song_profile_preview(song: dict, limit: int = 8) -> dict:
     results = fetch_platform_songs(song, limit=limit, status_out=request_status)
     matches = _profile_matches(results, song.get("title", ""),
                                song.get("singer", ""))
+    # 链接/ID直取到的详情已经由平台确认，不再因为标题别名或标点差异
+    # 被搜索匹配规则误判为“未找到”。
+    for key, state in request_status.items():
+        if state == "matched" and results.get(key):
+            matches[key] = [results[key][0]]
     labels = {key: label for key, label, _scraper, _link_field in PLATFORM_SPECS}
     statuses = {}
     for key, label in labels.items():

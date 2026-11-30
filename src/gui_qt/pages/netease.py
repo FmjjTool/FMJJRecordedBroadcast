@@ -20,7 +20,7 @@ import time
 import weakref
 from datetime import datetime, timezone
 
-from PySide6.QtCore import QPoint, QRect, QTimer, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QMenu, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QStackedWidget,
@@ -370,6 +370,20 @@ class _SongResultRow(QFrame):
     def __init__(self, song, parent=None):
         super().__init__(parent)
         self.song = song
+
+    def bind_child_double_clicks(self):
+        """让封面/文字等子控件上的双击也进入歌曲详情。"""
+        for child in self.findChildren(QWidget):
+            if isinstance(child, QCheckBox):
+                continue
+            child.installEventFilter(self)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.MouseButtonDblClick \
+                and event.button() == Qt.LeftButton:
+            self.double_clicked.emit(self.song)
+            return True
+        return super().eventFilter(watched, event)
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -1055,10 +1069,12 @@ class NeteasePage(BasePage):
             self.app.toast("无法识别这首歌的平台，请重新解析歌单或专辑", "warning")
             return
         detail = song.get("_song")
-        query = str(song.get("url")
-                    or getattr(detail, "url", "")
-                    or song.get("id")
+        # 搜索结果里的规范 ID 比平台展示链接更稳定（例如 5sing 的
+        # /m/detail/<hash>.html 并非所有适配器都能直接解析）。
+        query = str(song.get("id")
                     or getattr(detail, "song_id", "")
+                    or song.get("url")
+                    or getattr(detail, "url", "")
                     or "").strip()
         if not query:
             self.app.toast("这首歌没有可用的平台 ID，无法打开单曲解析", "warning")
@@ -1484,7 +1500,15 @@ class NeteasePage(BasePage):
             songs = scraper.search_song(kw, 1, 30) or []
             return ("songs", [_song_to_row(s) for s in songs])
         if mode == "song":
-            sid = scraper.extract_song_id(kw)
+            resolver = getattr(scraper, "resolve_song_id", None)
+            sid = ""
+            if resolver:
+                try:
+                    sid = resolver(kw)
+                except (NotImplementedError, ValueError, TypeError):
+                    sid = ""
+            if not sid:
+                sid = scraper.extract_song_id(kw)
             if not sid:
                 raise ValueError("请输入正确的歌曲链接或 ID")
             info = scraper.get_song_detail(sid)
@@ -1565,6 +1589,7 @@ class NeteasePage(BasePage):
             dur.setObjectName("rowDur")
             h.addWidget(dur)
             make_row_clickable(row, cb)
+            row.bind_child_double_clicks()
             self.detail_layout.addWidget(row)
         QTimer.singleShot(0, self._load_visible_covers)
 
@@ -1651,6 +1676,121 @@ class NeteasePage(BasePage):
             self.status_label.setText(status)
         if preview is not None:
             self._render_song_profile_preview(preview)
+
+    def _render_song_profile_preview(self, preview):
+        """在单曲详情下方展示五平台映射结果；结果只存在于当前页面。"""
+        card = QFrame()
+        card.setObjectName("songProfilePreviewCard")
+        card.setStyleSheet(
+            "QFrame#songProfilePreviewCard { background: palette(base);"
+            " border: 1px solid palette(shadow); border-radius: 8px; }"
+            "QLabel#songProfilePreviewTitle { font-size: 14px; font-weight: bold; }"
+            "QLabel#songProfilePreviewNote { color: palette(placeholder-text); font-size: 11px; }"
+            "QLabel#songProfilePreviewStatus { color: palette(placeholder-text); }"
+            "QLabel#songProfilePreviewError { color: palette(bright-text); }")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(8)
+
+        title = QLabel("五平台补充资料")
+        title.setObjectName("songProfilePreviewTitle")
+        layout.addWidget(title)
+        note = QLabel("沿用五平台歌曲资料获取流程，仅用于本页展示，不写入本地数据。")
+        note.setObjectName("songProfilePreviewNote")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        preview = preview if isinstance(preview, dict) else {}
+        error = str(preview.get("error") or "").strip()
+        if error:
+            error_label = QLabel(error)
+            error_label.setObjectName("songProfilePreviewError")
+            error_label.setWordWrap(True)
+            layout.addWidget(error_label)
+
+        statuses = preview.get("statuses") or {}
+        state_labels = {
+            "matched": "已匹配",
+            "not_found": "本次未匹配到可用结果",
+            "unavailable": "获取失败，可稍后重试",
+        }
+        status_parts = []
+        for key, item in statuses.items():
+            if not isinstance(item, dict):
+                continue
+            label = str(item.get("label") or key).strip()
+            state = str(item.get("state") or "").strip()
+            if label:
+                status_parts.append(f"{label}：{state_labels.get(state, '未完成')}")
+        if status_parts:
+            status_label = QLabel("平台状态：" + " · ".join(status_parts))
+            status_label.setObjectName("songProfilePreviewStatus")
+            status_label.setWordWrap(True)
+            layout.addWidget(status_label)
+
+        fields = preview.get("fields") or {}
+        if isinstance(fields, dict):
+            grid = QGridLayout()
+            grid.setHorizontalSpacing(12)
+            grid.setVerticalSpacing(8)
+            grid.setColumnStretch(1, 1)
+            grid.setColumnStretch(3, 1)
+            visible_fields = []
+            for field, raw_value in fields.items():
+                if str(field).startswith("_") or field == "完整歌词":
+                    continue
+                if isinstance(raw_value, (list, tuple)):
+                    value = "、".join(str(part).strip() for part in raw_value if str(part).strip())
+                elif isinstance(raw_value, dict):
+                    value = "；".join(f"{key}：{val}" for key, val in raw_value.items())
+                else:
+                    value = str(raw_value or "").strip()
+                if value:
+                    visible_fields.append((str(field), value[:600]))
+            for index, (field, value) in enumerate(visible_fields):
+                row, col = divmod(index, 2)
+                label = QLabel(field)
+                label.setObjectName("songMetadataLabel")
+                label.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
+                label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
+                value_label = QLabel(value)
+                value_label.setTextFormat(Qt.TextFormat.PlainText)
+                value_label.setWordWrap(True)
+                value_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                grid.addWidget(label, row, col * 2, Qt.AlignTop)
+                grid.addWidget(value_label, row, col * 2 + 1, Qt.AlignTop)
+            if visible_fields:
+                layout.addLayout(grid)
+
+            lyrics = str(fields.get("完整歌词") or "").strip()
+            if lyrics:
+                lyric_title = QLabel("映射歌词")
+                lyric_title.setObjectName("songMetadataTitle")
+                layout.addWidget(lyric_title)
+                lyric_text = QPlainTextEdit()
+                lyric_text.setReadOnly(True)
+                lyric_text.setMinimumHeight(120)
+                lyric_text.setMaximumHeight(220)
+                lyric_text.setPlainText(lyrics[:12000])
+                lyric_text.setToolTip("仅展示映射到的歌词文本")
+                layout.addWidget(lyric_text)
+
+            conflicts = fields.get("_conflicts")
+            if isinstance(conflicts, dict) and conflicts:
+                conflict_text = "；".join(
+                    f"{key}：{value if isinstance(value, str) else ' / '.join(map(str, value))}"
+                    for key, value in conflicts.items())
+                conflict_label = QLabel("平台差异：" + conflict_text[:800])
+                conflict_label.setTextFormat(Qt.TextFormat.PlainText)
+                conflict_label.setObjectName("songProfilePreviewStatus")
+                conflict_label.setWordWrap(True)
+                layout.addWidget(conflict_label)
+
+        if not statuses and not fields and not error:
+            empty = QLabel("没有可展示的补充资料，请稍后重试。")
+            empty.setObjectName("songProfilePreviewStatus")
+            layout.addWidget(empty)
+        self.detail_layout.addWidget(card)
 
     def _render_single_song_netease(self, song):
         self.single_song_id = song.get("id")
