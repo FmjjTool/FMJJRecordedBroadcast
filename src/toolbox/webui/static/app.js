@@ -12730,6 +12730,12 @@ function renderMusicTag(root) {
             var historyHost = h('div');
             var encodingHost = h('div');
             var pictureHost = h('div');
+            var textHost = h('div');
+            var textControls = [];
+            var syncTextControls = function () {};
+            var invalidateText = function () {};
+            grid.addEventListener('input', function () { invalidateText(); });
+            lyrics.addEventListener('input', function () { invalidateText(); });
             var pictureEditor = null;
             var saveBtn = h('button', { class: 'btn primary', type: 'button' },
               '写入标签');
@@ -12742,6 +12748,7 @@ function renderMusicTag(root) {
             var encodingBtn = h('button', { class: 'btn', type: 'button' },
               '编码修复');
             var pictureBtn = h('button', { class: 'btn', type: 'button' }, '编辑图片');
+            var textBtn = h('button', { class: 'btn', type: 'button' }, '查找替换');
             var busy = false;
             var persistedFields = Object.assign({}, fields);
 
@@ -12760,12 +12767,146 @@ function renderMusicTag(root) {
             };
             function updatePictureBusy() {
               if (pictureEditor) pictureEditor.setBusy(busy);
-              [saveBtn, lyricBtn, coverBtn, historyBtn, encodingBtn, pictureBtn].forEach(function (button) {
+              [saveBtn, lyricBtn, coverBtn, historyBtn, encodingBtn, pictureBtn, textBtn].forEach(function (button) {
                 button.disabled = busy;
               });
+              syncTextControls();
               Object.keys(inputs).forEach(function (key) { inputs[key].disabled = busy; });
               lyrics.disabled = busy;
             }
+            textBtn.addEventListener('click', function () {
+              if (busy) return;
+              if (textHost.childNodes.length) {
+                textHost.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                return;
+              }
+              var find = h('input', { class: 'input', type: 'text', maxlength: '1000',
+                'aria-label': '查找文本' });
+              var replacement = h('input', { class: 'input', type: 'text', maxlength: '1000',
+                'aria-label': '替换文本' });
+              var matchCase = h('input', { type: 'checkbox' });
+              var fieldChecks = [];
+              var fieldBox = h('div', { class: 'toolbar' });
+              var eligible = ['title', 'artist', 'album', 'albumartist', 'genre',
+                'composer', 'lyricist', 'comment', 'lyrics'];
+              fieldSchema.filter(function (field) {
+                return eligible.indexOf(field.name) >= 0
+                  && (field.name === 'lyrics' || inputs[field.name]);
+              }).forEach(function (field) {
+                var check = h('input', { type: 'checkbox',
+                  checked: ['title', 'artist', 'album'].indexOf(field.name) >= 0 });
+                fieldChecks.push({ key: field.name, label: field.label || field.name, check: check });
+                fieldBox.appendChild(h('label', { class: 'check' }, check, field.label || field.name));
+              });
+              var status = h('div', { class: 'muted small', role: 'status', 'aria-live': 'polite' },
+                '仅处理当前编辑器中的文字；预览后应用到表单。');
+              var preview = h('textarea', { class: 'textarea', rows: '6', readonly: true,
+                'aria-label': '替换预览', style: 'margin-top:8px' });
+              var previewBtn = h('button', { class: 'btn', type: 'button' }, '预览替换');
+              var applyBtn = h('button', { class: 'btn primary', type: 'button', disabled: true }, '应用到表单');
+              var closeBtn = h('button', { class: 'btn', type: 'button' }, '关闭替换');
+              var snapshot = null;
+              function controlFor(key) { return key === 'lyrics' ? lyrics : inputs[key]; }
+              function signature() {
+                return JSON.stringify([find.value, replacement.value, matchCase.checked,
+                  fieldChecks.map(function (entry) { return entry.check.checked; })]);
+              }
+              function invalidate() {
+                snapshot = null;
+                applyBtn.disabled = true;
+                preview.value = '';
+                status.textContent = '内容已变化，请重新预览。';
+              }
+              function previewReplacement() {
+                if (busy) return;
+                invalidate();
+                var chosen = fieldChecks.filter(function (entry) { return entry.check.checked; });
+                if (!find.value || !chosen.length) {
+                  status.textContent = '请填写查找文本，并至少选择一个作用字段。';
+                  return;
+                }
+                if (find.value.length > 1000 || replacement.value.length > 1000) {
+                  status.textContent = '查找和替换文本各最多 1,000 个字符。';
+                  return;
+                }
+                var escaped = find.value.split('').map(function (character) {
+                  return String.fromCharCode(92) + 'u'
+                    + ('0000' + character.charCodeAt(0).toString(16)).slice(-4);
+                }).join('');
+                var pattern = new RegExp(escaped, matchCase.checked ? 'g' : 'gi');
+                var changes = [], values = [], sourceSize = 0, outputSize = 0, count = 0;
+                for (var i = 0; i < chosen.length; i++) {
+                  var entry = chosen[i], old = controlFor(entry.key).value;
+                  values.push({ key: entry.key, old: old });
+                  sourceSize += old.length;
+                  if (sourceSize > 1000000) break;
+                  pattern.lastIndex = 0;
+                  var found, matches = 0, length = old.length;
+                  while ((found = pattern.exec(old)) !== null) {
+                    matches++;
+                    length += replacement.value.length - found[0].length;
+                  }
+                  outputSize += length;
+                  if (outputSize > 1000000) break;
+                  pattern.lastIndex = 0;
+                  var next = old.replace(pattern, function () { return replacement.value; });
+                  if (next !== old) {
+                    changes.push({ key: entry.key, label: entry.label, old: old, next: next });
+                    count += matches;
+                  }
+                }
+                if (sourceSize > 1000000 || outputSize > 1000000) {
+                  status.textContent = '所选字段的原文或替换结果合计超过 1,000,000 个字符，请缩小范围。';
+                  return;
+                }
+                function excerpt(value) { return value.length > 2000 ? value.slice(0, 2000) + '…（预览省略）' : value; }
+                preview.value = changes.map(function (change) {
+                  return change.label + '\n原文：' + excerpt(change.old) + '\n替换：' + excerpt(change.next);
+                }).join('\n\n');
+                status.textContent = changes.length ? ('将替换 ' + changes.length + ' 个字段中的 '
+                  + count + ' 处文字；应用后仍需手动写入标签。') : '没有需要替换的文字。';
+                snapshot = changes.length ? { signature: signature(), values: values, changes: changes } : null;
+                applyBtn.disabled = !snapshot;
+              }
+              previewBtn.addEventListener('click', previewReplacement);
+              applyBtn.addEventListener('click', function () {
+                if (busy || !snapshot) return;
+                if (snapshot.signature !== signature() || snapshot.values.some(function (value) {
+                  return controlFor(value.key).value !== value.old;
+                })) { invalidate(); return; }
+                snapshot.changes.forEach(function (change) { controlFor(change.key).value = change.next; });
+                invalidate();
+                status.textContent = '已应用到当前表单，尚未写入文件；请检查后手动写入标签。';
+              });
+              closeBtn.addEventListener('click', function () {
+                textHost.replaceChildren(); textControls = [];
+                syncTextControls = function () {}; invalidateText = function () {};
+                textBtn.focus();
+              });
+              textControls = [find, replacement, matchCase, previewBtn, closeBtn]
+                .concat(fieldChecks.map(function (entry) { return entry.check; }));
+              textControls.forEach(function (control) {
+                control.addEventListener('input', invalidate);
+                control.addEventListener('change', invalidate);
+              });
+              invalidateText = invalidate;
+              syncTextControls = function () {
+                textControls.forEach(function (control) { control.disabled = busy; });
+                applyBtn.disabled = busy || !snapshot;
+              };
+              textHost.replaceChildren(h('div', { class: 'card', style: 'margin-top:8px' },
+                h('div', { class: 'row-title', style: 'margin-bottom:8px' }, '查找替换 · 当前文件'),
+                h('div', { class: 'form-grid' },
+                  h('label', null, h('span', { class: 'muted small' }, '查找文本'), find),
+                  h('label', null, h('span', { class: 'muted small' }, '替换为（留空即删除）'), replacement)),
+                h('div', { class: 'toolbar', style: 'margin-top:8px' },
+                  h('label', { class: 'check' }, matchCase, '区分大小写'),
+                  h('span', { class: 'muted small' }, '按字面匹配全部出现位置')),
+                fieldBox, preview, status,
+                h('div', { class: 'toolbar', style: 'margin-top:8px' }, closeBtn, previewBtn, applyBtn)));
+              textHost.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+              find.focus();
+            });
             pictureBtn.addEventListener('click', function () {
               if (busy) return;
               if (!pictureEditor) pictureEditor = window.createMusicPictureEditor(pictureHost, {
@@ -12816,6 +12957,7 @@ function renderMusicTag(root) {
                     inputs[key].value = String(item[key] || '');
                   });
                   lyrics.value = String(item.lyrics || '');
+                  invalidateText();
                   toast('已载入历史快照，请检查后手动写入', 'success');
                 });
                 list.appendChild(h('div', { class: 'toolbar', style: 'min-width:0' },
@@ -12883,6 +13025,7 @@ function renderMusicTag(root) {
                     if (inputs[result.field].value !== result.current
                         && !window.confirm('当前字段已修改，载入预览将替换该字段。继续？')) return;
                     inputs[result.field].value = result.preview;
+                    invalidateText();
                     toast('已载入编辑器，请检查后手动写入', 'success');
                   };
                 }).catch(function (error) {
@@ -12980,6 +13123,7 @@ function renderMusicTag(root) {
                   });
                   lyrics.value = fresh.lyrics || '';
                   persistedFields = Object.assign({}, fresh);
+                  invalidateText();
                   if (pictureEditor && outcome.picture_state) pictureEditor.commit(outcome.picture_state);
                   var target = files.find(function (item) { return item.rel === row.rel; });
                   if (target) {
@@ -13053,6 +13197,7 @@ function renderMusicTag(root) {
                           var data = done.result || {};
                           lyrics.value = data.lyrics || '';
                           persistedFields.lyrics = lyrics.value;
+                          invalidateText();
                           if (pictureEditor) pictureEditor.reload();
                           toast(data.summary || '歌词已写入', 'success');
                         }, {
@@ -13111,12 +13256,12 @@ function renderMusicTag(root) {
                   '歌词'),
                 lyrics,
                 h('div', { class: 'toolbar', style: 'margin-top:8px' },
-                  lyricBtn, historyBtn, encodingBtn, saveBtn),
+                  lyricBtn, historyBtn, encodingBtn, textBtn, saveBtn),
                 h('div', { class: 'toolbar', style: 'margin-top:8px' },
                   pictureBtn, coverBtn,
                   h('span', { class: 'muted small' },
                     '写入前会自动记录标签历史。')),
-                pictureHost, lyricHost, historyHost, encodingHost));
+                pictureHost, lyricHost, historyHost, encodingHost, textHost));
             editorHost.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
           }).catch(function (error) {
             if (version !== editorVersion) return;
