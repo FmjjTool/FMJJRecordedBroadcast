@@ -99,7 +99,18 @@
   var summaryRenderGeneration = 0;
   var tcdocRenderGeneration = 0;
   var musicTagRenderGeneration = 0;
+  var musicTagDrafts = Object.create(null);
+  var musicTagDraftRevision = 0;
+  function musicTagDraftNotify() {
+    var host = document.querySelector('[data-music-tag-drafts]');
+    if (host) host.dispatchEvent(new Event('music-tag-drafts-changed'));
+  }
   var playlistRenderGeneration = 0;
+  window.addEventListener('beforeunload', function (event) {
+    if (!Object.keys(musicTagDrafts).length) return;
+    event.preventDefault();
+    event.returnValue = '';
+  });
 
   function login(master, onDone, onFail) {
     fetch('/api/auth/login', {
@@ -12538,9 +12549,28 @@ function renderMusicTag(root) {
       var selected = '';
       var editorVersion = 0;
       var canLeaveEditor = function () { return true; };
+      var draftRoot = typeof data.root === 'string' ? data.root : '';
+      var draftPrefix = JSON.stringify([draftRoot]).slice(0, -1) + ',';
+      var checkedFiles = Object.create(null);
+      var fileSort = { order: '', asc: true };
+      var fileWidths = [];
+      var compactFiles = root.clientWidth < 680;
+      var fileViewKey = compactFiles ? 'title' : '';
+      var automaticFileView = true;
+      var fileColumns = [{ key: 'name', label: '文件名' }, { key: 'title', label: '标题' },
+        { key: 'artist', label: '艺术家' }, { key: 'album', label: '专辑' },
+        { key: 'year', label: '年份' }, { key: 'genre', label: '流派' }];
+      var fileChecks = [];
+      var allCheck = null;
+      var draftEditorBusy = false;
+      var editorUnavailable = function () { return false; };
+      var invalidateDraftPreview = function () {};
+      var syncDraftPanel = function () {};
+      var selectionStatus = h('span', { class: 'muted small', role: 'status', 'aria-live': 'polite' });
+      var clearDraftBtn = h('button', { class: 'btn', type: 'button' }, '清空文字草稿');
       var editorHost = h('div');
       var jobHost = h('div');
-      var tableHost = h('div');
+      var tableHost = h('div', { 'data-music-tag-drafts': '1' });
       var matchHost = h('div');
       var matchPanel = null;
       var matchBusy = false;
@@ -12555,13 +12585,57 @@ function renderMusicTag(root) {
       var renameButton = h('button', { class: 'btn', type: 'button' }, '按标签批量改名');
       var unlockButton = h('button', { class: 'btn', type: 'button' }, '音乐解密');
 
+      function draftKey(rel) { return JSON.stringify([draftRoot, rel]); }
+      function currentDraftKeys() {
+        return Object.keys(musicTagDrafts).filter(function (key) { return key.indexOf(draftPrefix) === 0; });
+      }
+      function selectedRows() { return files.filter(function (row) { return checkedFiles[row.rel]; }); }
+      function draftUnavailable() {
+        return scanBusy || matchBusy || renameBusy || unlockBusy || draftEditorBusy || editorUnavailable();
+      }
+      function syncSelectionControls() {
+        var count = selectedRows().length;
+        var unavailable = draftUnavailable();
+        selectionStatus.textContent = '已选 ' + count + ' 个文件 · 当前目录文字草稿 ' + currentDraftKeys().length + ' 个';
+        clearDraftBtn.disabled = unavailable || !currentDraftKeys().length;
+        if (allCheck) {
+          allCheck.checked = !!files.length && count === files.length;
+          allCheck.indeterminate = count > 0 && count < files.length;
+          allCheck.disabled = unavailable;
+        }
+        fileChecks.forEach(function (entry) { entry.disabled = unavailable; });
+        syncDraftPanel();
+      }
+      tableHost.addEventListener('music-tag-drafts-changed', function () {
+        if (!root.isConnected || state.route !== 'music_tag' || generation !== musicTagRenderGeneration) return;
+        invalidateDraftPreview();
+        renderFiles();
+      });
+      clearDraftBtn.addEventListener('click', function () {
+        if (draftUnavailable()) return;
+        var keys = currentDraftKeys();
+        if (!keys.length || !window.confirm('清空当前音乐目录的 ' + keys.length
+            + ' 个文件的文字草稿？\n\n仅移除浏览器内暂存记录，当前编辑表单内容保留；未写入的内容不会保存到文件。')) return;
+        keys.forEach(function (key) { delete musicTagDrafts[key]; });
+        musicTagDraftRevision++;
+        musicTagDraftNotify();
+      });
       function syncBatchButtons() {
         addFileBtn.disabled = addFolderBtn.disabled = matchButton.disabled = renameButton.disabled = unlockButton.disabled
           = scanBusy || matchBusy || renameBusy || unlockBusy;
+        syncSelectionControls();
       }
       function prepareBatch() {
         if (scanBusy || matchBusy || renameBusy || unlockBusy) { toast('当前任务尚未结束，请稍后重试', 'info'); return false; }
+        if (currentDraftKeys().length) {
+          toast('请先逐个写入或清空当前音乐目录的文字草稿，再启动批量任务', 'info');
+          return false;
+        }
         if (!canLeaveEditor()) return false;
+        invalidateDraftPreview();
+        invalidateDraftPreview = syncDraftPanel = function () {};
+        editorUnavailable = function () { return false; };
+        draftEditorBusy = false;
         ++editorVersion;
         editorHost.replaceChildren();
         selected = '';
@@ -12638,6 +12712,7 @@ function renderMusicTag(root) {
       var addFolderBtn = h('button', { class: 'btn', type: 'button' }, '添加文件夹');
 
       function mergeFiles(rows) {
+        invalidateDraftPreview();
         rows.forEach(function (row) {
           var index = files.findIndex(function (item) { return item.rel === row.rel; });
           if (index >= 0) files[index] = Object.assign({}, files[index], row);
@@ -12666,26 +12741,65 @@ function renderMusicTag(root) {
       addFileBtn.addEventListener('click', function () { scan(false); });
       addFolderBtn.addEventListener('click', function () { scan(true); });
 
-      function renderFiles() {
+      function renderFiles(focusKey) {
         tableHost.replaceChildren();
+        fileChecks = [];
+        allCheck = null;
         if (!files.length) {
           tableHost.appendChild(empty('音乐目录内暂无音频文件。'));
+          syncSelectionControls();
           return;
         }
+        var columns = fileColumns.filter(function (column) {
+          return !fileViewKey || column.key === 'name' || column.key === fileViewKey;
+        });
+        var viewSelect = h('select', { class: 'select', 'aria-label': '显示文件字段' },
+          h('option', { value: '', selected: !fileViewKey }, '全部字段（宽表）'));
+        fileColumns.slice(1).forEach(function (column) {
+          viewSelect.appendChild(h('option', { value: column.key, selected: fileViewKey === column.key }, column.label));
+        });
+        viewSelect.addEventListener('change', function () {
+          fileViewKey = viewSelect.value;
+          automaticFileView = false;
+          fileWidths = [];
+          fileSort = { order: '', asc: true };
+          renderFiles();
+          tableHost.querySelector('select').focus();
+        });
         var body = h('tbody');
-        files.forEach(function (row) {
+        var records = files.map(function (row) {
+          return Object.assign({}, row, { source: row, year: /^\d+$/.test(String(row.year || '')) ? Number(row.year) : row.year });
+        });
+        sortRows(records, columns, fileSort).forEach(function (record) {
+          var row = record.source;
           var tr = h('tr', {
             style: 'cursor:pointer',
             class: row.rel === selected ? 'selected' : ''
           });
-          tr.appendChild(h('td', { class: 'ellipsis', title: row.rel }, row.name));
-          tr.appendChild(h('td', { class: 'ellipsis' }, row.title || '-'));
-          tr.appendChild(h('td', null, row.artist || '-'));
-          tr.appendChild(h('td', null, row.album || '-'));
-          tr.appendChild(h('td', null, row.year || '-'));
-          tr.appendChild(h('td', null, row.genre || '-'));
+          var check = h('input', { type: 'checkbox', checked: !!checkedFiles[row.rel],
+            'aria-label': '选择文件：' + row.name });
+          fileChecks.push(check);
+          check.addEventListener('click', function (event) { event.stopPropagation(); });
+          check.addEventListener('change', function (event) {
+            event.stopPropagation();
+            if (draftUnavailable()) { check.checked = !!checkedFiles[row.rel]; return; }
+            if (check.checked) checkedFiles[row.rel] = true; else delete checkedFiles[row.rel];
+            invalidateDraftPreview();
+            syncSelectionControls();
+          });
+          tr.appendChild(h('td', null, check));
+          columns.forEach(function (column) {
+            var value = row[column.key];
+            var cell = h('td', { class: 'ellipsis', title: column.key === 'name' ? row.rel : String(value == null ? '' : value) });
+            if (column.key === 'name') {
+              cell.appendChild(h('span', { style: 'display:flex;align-items:center;gap:6px;min-width:0' },
+                h('span', { class: 'ellipsis', style: 'min-width:0;flex:1' }, row.name),
+                musicTagDrafts[draftKey(row.rel)] ? h('span', { class: 'badge', style: 'flex:none' }, '文字草稿') : null));
+            } else cell.textContent = value == null || value === '' ? '-' : String(value);
+            tr.appendChild(cell);
+          });
           tr.addEventListener('click', function () {
-            if (matchBusy || renameBusy || unlockBusy) { toast('批量任务尚未结束，请稍后编辑标签', 'info'); return; }
+            if (scanBusy || matchBusy || renameBusy || unlockBusy) { toast('批量任务尚未结束，请稍后编辑标签', 'info'); return; }
             if (selected === row.rel || !canLeaveEditor()) return;
             selected = row.rel;
             renderFiles();
@@ -12693,20 +12807,56 @@ function renderMusicTag(root) {
           });
           body.appendChild(tr);
         });
-        tableHost.appendChild(h('div', { class: 'table-wrap' },
-          h('table', { class: 'db-table music-file-table' }, h('thead', null, h('tr', null,
-            h('th', null, '文件名'), h('th', null, '标题'),
-            h('th', null, '艺术家'), h('th', null, '专辑'),
-            h('th', null, '年份'), h('th', null, '流派'))), body)));
+        allCheck = h('input', { type: 'checkbox', 'aria-label': '全选当前文件列表' });
+        allCheck.addEventListener('change', function () {
+          if (draftUnavailable()) { syncSelectionControls(); return; }
+          var checked = allCheck.checked;
+          files.forEach(function (row) { if (checked) checkedFiles[row.rel] = true; else delete checkedFiles[row.rel]; });
+          fileChecks.forEach(function (check) { check.checked = checked; });
+          invalidateDraftPreview();
+          syncSelectionControls();
+        });
+        var head = h('tr', null, h('th', { style: 'width:36px' }, allCheck));
+        var focusButton = null;
+        columns.forEach(function (column) {
+          var active = fileSort.order === column.key;
+          var button = h('button', { class: 'btn ghost mini', type: 'button', title: column.label,
+            style: 'max-width:100%;padding:3px 0;overflow:hidden;text-overflow:ellipsis;vertical-align:top',
+            onclick: function () { cycleSort(fileSort, column.key); renderFiles(column.key); }
+          }, column.label + (active ? (fileSort.asc ? ' ↑' : ' ↓') : ''));
+          if (focusKey === column.key) focusButton = button;
+          head.appendChild(h('th', { 'aria-sort': active ? (fileSort.asc ? 'ascending' : 'descending') : 'none' }, button));
+        });
+        var table = h('table', { class: 'db-table music-file-table', 'aria-label': '已载入音乐文件',
+          style: 'min-width:0;table-layout:fixed' }, h('thead', null, head), body);
+        var footer = h('div', { class: 'toolbar', style: 'margin-top:8px' },
+          h('span', { class: 'muted small' }, '已载入 ' + files.length + ' 个文件；排序仅作用于此列表。'), h('span', { class: 'spacer' }));
+        tableHost.appendChild(h('div', { class: 'toolbar', style: 'margin-bottom:8px' },
+          h('label', { class: 'check' }, '显示字段', viewSelect)));
+        tableHost.appendChild(h('div', { class: 'table-wrap' }, table));
+        tableHost.appendChild(footer);
+        columnTools(table, footer, [{ key: 'row_no', label: '' }].concat(columns), records, fileWidths,
+          { allowHorizontalScroll: !fileViewKey && compactFiles });
+        syncSelectionControls();
+        if (focusButton) focusButton.focus();
       }
 
       function openEditor(row) {
+        invalidateDraftPreview();
+        invalidateDraftPreview = syncDraftPanel = function () {};
+        editorUnavailable = function () { return false; };
+        draftEditorBusy = false;
         var version = ++editorVersion;
+        function activeEditor() {
+          return root.isConnected && state.route === 'music_tag' && generation === musicTagRenderGeneration
+            && version === editorVersion && selected === row.rel;
+        }
         setLoading(editorHost, '正在读取标签…');
         api('/api/music-tag/detail?rel=' + encodeURIComponent(row.rel))
           .then(function (detail) {
-            if (version !== editorVersion) return;
+            if (!activeEditor()) return;
             var fields = detail.fields || {};
+            var formFields = Object.assign({}, fields, musicTagDrafts[draftKey(row.rel)] || {});
             var fieldSchema = detail.field_schema || [];
             var inputs = {};
             var grid = h('div', { class: 'form-grid' });
@@ -12715,7 +12865,7 @@ function renderMusicTag(root) {
             }).forEach(function (field) {
               var key = field.name;
               var input = h('input', {
-                class: 'input', type: 'text', value: fields[key] || ''
+                class: 'input', type: 'text', value: formFields[key] || ''
               });
               inputs[key] = input;
               grid.appendChild(h('label', null,
@@ -12731,9 +12881,11 @@ function renderMusicTag(root) {
             var encodingHost = h('div');
             var pictureHost = h('div');
             var textHost = h('div');
+            var draftHost = h('div');
             var textControls = [];
             var syncTextControls = function () {};
-            var invalidateText = function () {};
+            var invalidateTextPreview = function () {};
+            function invalidateText() { invalidateTextPreview(); invalidateDraftPreview(); }
             grid.addEventListener('input', function () { invalidateText(); });
             lyrics.addEventListener('input', function () { invalidateText(); });
             var pictureEditor = null;
@@ -12749,6 +12901,7 @@ function renderMusicTag(root) {
               '编码修复');
             var pictureBtn = h('button', { class: 'btn', type: 'button' }, '编辑图片');
             var textBtn = h('button', { class: 'btn', type: 'button' }, '查找替换');
+            var draftBtn = h('button', { class: 'btn', type: 'button' }, '套用文字草稿');
             var busy = false;
             var persistedFields = Object.assign({}, fields);
 
@@ -12757,23 +12910,144 @@ function renderMusicTag(root) {
                 return inputs[key].value !== String(persistedFields[key] || '');
               }) || lyrics.value !== String(persistedFields.lyrics || '');
             }
+            function unstagedFormChanged() {
+              var patch = musicTagDrafts[draftKey(row.rel)] || {};
+              return Object.keys(inputs).some(function (key) {
+                var baseline = Object.prototype.hasOwnProperty.call(patch, key) ? patch[key] : persistedFields[key];
+                return inputs[key].value !== String(baseline || '');
+              }) || lyrics.value !== String(persistedFields.lyrics || '');
+            }
+            editorUnavailable = function () { return busy || !!(pictureEditor && pictureEditor.isReading()); };
             canLeaveEditor = function () {
               if (busy || (pictureEditor && pictureEditor.isReading())) {
                 toast('当前任务尚未结束，请稍后切换音乐文件', 'info');
                 return false;
               }
-              return !(currentFormChanged() || (pictureEditor && pictureEditor.isDirty()))
+              return !(unstagedFormChanged() || (pictureEditor && pictureEditor.isDirty()))
                 || window.confirm('切换音乐文件将放弃当前未保存的修改。继续？');
             };
             function updatePictureBusy() {
               if (pictureEditor) pictureEditor.setBusy(busy);
-              [saveBtn, lyricBtn, coverBtn, historyBtn, encodingBtn, pictureBtn, textBtn].forEach(function (button) {
+              [saveBtn, lyricBtn, coverBtn, historyBtn, encodingBtn, pictureBtn, textBtn, draftBtn].forEach(function (button) {
                 button.disabled = busy;
               });
               syncTextControls();
+              if (activeEditor()) { draftEditorBusy = busy; syncSelectionControls(); }
               Object.keys(inputs).forEach(function (key) { inputs[key].disabled = busy; });
               lyrics.disabled = busy;
             }
+            draftBtn.addEventListener('click', function () {
+              if (draftUnavailable()) return;
+              if (draftHost.childNodes.length) {
+                draftHost.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+                return;
+              }
+              var fieldChecks = [];
+              var fieldBox = h('div', { class: 'toolbar' });
+              fieldSchema.filter(function (field) {
+                return ['title', 'artist', 'album', 'year', 'genre'].indexOf(field.name) >= 0 && inputs[field.name];
+              }).forEach(function (field) {
+                var check = h('input', { type: 'checkbox', checked: ['artist', 'album'].indexOf(field.name) >= 0,
+                  'aria-label': '草稿字段：' + (field.label || field.name) });
+                fieldChecks.push({ key: field.name, label: field.label || field.name, check: check });
+                fieldBox.appendChild(h('label', { class: 'check' }, check, field.label || field.name));
+              });
+              var status = h('div', { class: 'muted small', role: 'status', 'aria-live': 'polite' },
+                '勾选文件和字段后预览；空值也会暂存，写入时会清除该字段。');
+              var preview = h('textarea', { class: 'textarea', rows: '8', readonly: true,
+                'aria-label': '文字草稿预览', style: 'margin-top:8px' });
+              var previewBtn = h('button', { class: 'btn', type: 'button' }, '预览草稿');
+              var stageBtn = h('button', { class: 'btn primary', type: 'button', disabled: true }, '暂存到所选文件');
+              var closeBtn = h('button', { class: 'btn', type: 'button' }, '关闭草稿面板');
+              var snapshot = null;
+              function signature() {
+                return JSON.stringify([musicTagDraftRevision, selectedRows().map(function (file) { return file.rel; }),
+                  fieldChecks.map(function (entry) { return [entry.key, entry.check.checked, inputs[entry.key].value]; })]);
+              }
+              function invalidate() {
+                snapshot = null;
+                stageBtn.disabled = true;
+                preview.value = '';
+                status.textContent = '内容或选择已变化，请重新预览草稿。';
+              }
+              previewBtn.addEventListener('click', function () {
+                if (draftUnavailable() || !activeEditor()) return;
+                invalidate();
+                var targets = selectedRows();
+                var chosen = fieldChecks.filter(function (entry) { return entry.check.checked; });
+                if (!draftRoot) { status.textContent = '当前音乐目录尚未就绪，无法绑定文字草稿。'; return; }
+                if (!targets.length || !chosen.length) { status.textContent = '请勾选文件，并至少选择一个草稿字段。'; return; }
+                if (targets.length > 100) { status.textContent = '每次最多暂存 100 个文件，请缩小选择范围。'; return; }
+                var sourceSize = 0;
+                chosen.forEach(function (entry) { sourceSize += inputs[entry.key].value.length; });
+                if (sourceSize > 1000000) { status.textContent = '所选字段超过 1,000,000 个字符，请缩小范围。'; return; }
+                var pending = Object.create(null);
+                targets.forEach(function (file) {
+                  var key = draftKey(file.rel);
+                  var patch = Object.assign({}, musicTagDrafts[key] || {});
+                  chosen.forEach(function (entry) { patch[entry.key] = inputs[entry.key].value; });
+                  pending[key] = patch;
+                });
+                var keys = Object.keys(musicTagDrafts).concat(Object.keys(pending).filter(function (key) {
+                  return !Object.prototype.hasOwnProperty.call(musicTagDrafts, key);
+                }));
+                var size = 0;
+                for (var i = 0; i < keys.length && size <= 1000000; i++) {
+                  var key = keys[i], patch = pending[key] || musicTagDrafts[key];
+                  size += key.length;
+                  Object.keys(patch).forEach(function (name) { size += name.length + patch[name].length; });
+                }
+                if (size > 1000000) {
+                  status.textContent = '累计文字草稿超过 1,000,000 个字符（含路径和字段键），请先写入或清空部分草稿。';
+                  return;
+                }
+                function excerpt(value) {
+                  value = String(value == null ? '' : value);
+                  return value ? (value.length > 200 ? value.slice(0, 200) + '…（预览省略）' : value) : '（空值）';
+                }
+                preview.value = targets.map(function (file) {
+                  var previous = musicTagDrafts[draftKey(file.rel)] || {};
+                  return excerpt(file.rel) + '\n' + chosen.map(function (entry) {
+                    var old = Object.prototype.hasOwnProperty.call(previous, entry.key) ? previous[entry.key] : file[entry.key];
+                    return entry.label + '：' + excerpt(old) + ' → ' + excerpt(inputs[entry.key].value);
+                  }).join('\n');
+                }).join('\n\n');
+                snapshot = { signature: signature(), pending: pending };
+                status.textContent = '将暂存 ' + targets.length + ' 个文件的 ' + chosen.length
+                  + ' 个字段；原值来自列表快照或已有草稿。逐个打开核对后仍需手动写入。';
+                syncDraftPanel();
+              });
+              stageBtn.addEventListener('click', function () {
+                if (draftUnavailable() || !activeEditor() || !snapshot) return;
+                if (snapshot.signature !== signature()) { invalidate(); return; }
+                var pending = snapshot.pending;
+                Object.keys(pending).forEach(function (key) { musicTagDrafts[key] = pending[key]; });
+                musicTagDraftRevision++;
+                musicTagDraftNotify();
+                status.textContent = '已暂存到 ' + Object.keys(pending).length + ' 个文件，仅保留在本浏览器标签页内存中；请逐个打开核对并写入标签。';
+              });
+              closeBtn.addEventListener('click', function () {
+                draftHost.replaceChildren();
+                invalidateDraftPreview = syncDraftPanel = function () {};
+                draftBtn.focus();
+              });
+              fieldChecks.forEach(function (entry) { entry.check.addEventListener('change', invalidate); });
+              invalidateDraftPreview = invalidate;
+              syncDraftPanel = function () {
+                var unavailable = draftUnavailable();
+                [previewBtn, closeBtn].concat(fieldChecks.map(function (entry) { return entry.check; }))
+                  .forEach(function (control) { control.disabled = unavailable; });
+                stageBtn.disabled = unavailable || !snapshot;
+              };
+              draftHost.replaceChildren(h('div', { class: 'card', style: 'margin-top:8px' },
+                h('div', { class: 'row-title', style: 'margin-bottom:8px' }, '文字草稿 · 所选文件'),
+                h('div', { class: 'muted small' },
+                  '从当前表单套用所选字段；每批最多 100 文件，累计最多 1,000,000 字符。内部切页保留，刷新或关闭会丢失；草稿不包含图片与歌词。'),
+                fieldBox, preview, status,
+                h('div', { class: 'toolbar', style: 'margin-top:8px' }, closeBtn, previewBtn, stageBtn)));
+              syncDraftPanel();
+              draftHost.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            });
             textBtn.addEventListener('click', function () {
               if (busy) return;
               if (textHost.childNodes.length) {
@@ -12875,12 +13149,12 @@ function renderMusicTag(root) {
                   return controlFor(value.key).value !== value.old;
                 })) { invalidate(); return; }
                 snapshot.changes.forEach(function (change) { controlFor(change.key).value = change.next; });
-                invalidate();
+                invalidateText();
                 status.textContent = '已应用到当前表单，尚未写入文件；请检查后手动写入标签。';
               });
               closeBtn.addEventListener('click', function () {
                 textHost.replaceChildren(); textControls = [];
-                syncTextControls = function () {}; invalidateText = function () {};
+                syncTextControls = function () {}; invalidateTextPreview = function () {};
                 textBtn.focus();
               });
               textControls = [find, replacement, matchCase, previewBtn, closeBtn]
@@ -12889,7 +13163,7 @@ function renderMusicTag(root) {
                 control.addEventListener('input', invalidate);
                 control.addEventListener('change', invalidate);
               });
-              invalidateText = invalidate;
+              invalidateTextPreview = invalidate;
               syncTextControls = function () {
                 textControls.forEach(function (control) { control.disabled = busy; });
                 applyBtn.disabled = busy || !snapshot;
@@ -13111,6 +13385,8 @@ function renderMusicTag(root) {
                 payloadFields[key] = inputs[key].value;
               });
               payloadFields.lyrics = lyrics.value;
+              var submittedDraftKey = draftKey(row.rel);
+              var submittedDraft = musicTagDrafts[submittedDraftKey];
               post('/api/tools/music-tag/write', Object.assign({
                 rel: row.rel, fields: payloadFields, include_pictures: !!pictureEditor
               }, picturePayload || {}, picturePayload ? { confirmed: true } : {})).then(function (result) {
@@ -13123,6 +13399,11 @@ function renderMusicTag(root) {
                   });
                   lyrics.value = fresh.lyrics || '';
                   persistedFields = Object.assign({}, fresh);
+                  if (submittedDraft && musicTagDrafts[submittedDraftKey] === submittedDraft) {
+                    delete musicTagDrafts[submittedDraftKey];
+                    musicTagDraftRevision++;
+                    musicTagDraftNotify();
+                  }
                   invalidateText();
                   if (pictureEditor && outcome.picture_state) pictureEditor.commit(outcome.picture_state);
                   var target = files.find(function (item) { return item.rel === row.rel; });
@@ -13256,15 +13537,16 @@ function renderMusicTag(root) {
                   '歌词'),
                 lyrics,
                 h('div', { class: 'toolbar', style: 'margin-top:8px' },
-                  lyricBtn, historyBtn, encodingBtn, textBtn, saveBtn),
+                  lyricBtn, historyBtn, encodingBtn, textBtn, draftBtn, saveBtn),
                 h('div', { class: 'toolbar', style: 'margin-top:8px' },
                   pictureBtn, coverBtn,
                   h('span', { class: 'muted small' },
                     '写入前会自动记录标签历史。')),
-                pictureHost, lyricHost, historyHost, encodingHost, textHost));
+                pictureHost, lyricHost, historyHost, encodingHost, textHost, draftHost));
+            syncSelectionControls();
             editorHost.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
           }).catch(function (error) {
-            if (version !== editorVersion) return;
+            if (!activeEditor()) return;
             setError(editorHost, error, function () { openEditor(row); });
           });
       }
@@ -13286,6 +13568,7 @@ function renderMusicTag(root) {
         h('div', { class: 'row-title', style: 'margin-bottom:8px' },
           '音乐文件'),
         h('div', { class: 'toolbar' }, matchButton, renameButton, unlockButton),
+        h('div', { class: 'toolbar', style: 'margin:8px 0' }, selectionStatus, clearDraftBtn),
         tableHost));
       root.appendChild(matchHost);
       root.appendChild(renameHost);
@@ -13316,6 +13599,22 @@ function renderMusicTag(root) {
             h('th', null, '专辑'))), hbody)));
       }
       root.appendChild(historyCard);
+      if (typeof ResizeObserver !== 'undefined') {
+        var fileResize = new ResizeObserver(function () {
+          if (!tableHost.isConnected || state.route !== 'music_tag' || generation !== musicTagRenderGeneration) {
+            fileResize.disconnect();
+            return;
+          }
+          var compact = tableHost.clientWidth < 680;
+          if (compact === compactFiles) return;
+          compactFiles = compact;
+          if (automaticFileView) fileViewKey = compact ? 'title' : '';
+          fileWidths = [];
+          fileSort = { order: '', asc: true };
+          renderFiles();
+        });
+        fileResize.observe(tableHost);
+      }
     }).catch(function (error) {
       if (!root.isConnected || state.route !== 'music_tag' || generation !== musicTagRenderGeneration) return;
       setError(root, error, function () { renderMusicTag(root); });
