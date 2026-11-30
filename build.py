@@ -16,7 +16,8 @@
   安装包首次运行时由 init_all_configs() 重新生成默认配置。
 
 依赖：
-  pip install pyinstaller
+  隔离环境使用 requirements-build.lock.cp312-win_amd64.txt；构建前逐文件校验。
+  可信 wheel 放 _smoking/build-toolchain-wheels，或设置 FMJJ_BUILD_WHEELHOUSE。
   安装器（可选）：Inno Setup 6 — https://jrsoftware.org/isdl.php
 """
 
@@ -31,6 +32,10 @@ import time
 import zipfile
 import zlib
 from pathlib import Path
+
+from build_toolchain import (BuildToolchainError, run_verified_pyinstaller,
+                             validate_build_locations, validate_build_name,
+                             verify_build_toolchain)
 
 ROOT = Path(__file__).resolve().parent
 
@@ -210,18 +215,24 @@ def step(msg):
 
 def check_pyinstaller() -> bool:
     try:
-        r = subprocess.run([sys.executable, "-m", "PyInstaller", "--version"],
-                           capture_output=True, text=True, timeout=60)
-        if r.returncode == 0:
+        r = run_verified_pyinstaller(["--version"], cwd=ROOT,
+                                     capture_output=True, text=True, timeout=60)
+        if r.returncode == 0 and r.stdout.strip() == "6.22.3":
             print(f"PyInstaller {r.stdout.strip()} OK")
             return True
+    except BuildToolchainError as exc:
+        print(str(exc))
+        return False
     except Exception:
         pass
-    print("未检测到 PyInstaller，请先安装：pip install pyinstaller")
+    print("固定 PyInstaller 无法通过隔离版本检测，已停止构建")
     return False
 
 
 def run_pyinstaller(name: str):
+    # Direct callers receive the same gate, before either existing tree changes.
+    validate_build_locations(ROOT, name)
+    verify_build_toolchain()
     dist = ROOT / "dist" / name
     step(f"PyInstaller 打包 → dist/{name}")
     if dist.exists():
@@ -231,7 +242,6 @@ def run_pyinstaller(name: str):
         shutil.rmtree(build_dir)
 
     cmd = [
-        sys.executable, "-m", "PyInstaller",
         "--noconfirm", "--clean",
         "--onedir",
         "--windowed",             # 无 CMD 控制台（软件照常运行）
@@ -293,8 +303,8 @@ def run_pyinstaller(name: str):
         cmd += ["--add-data", f"{src};{dst}"]
     cmd.append("main.py")
 
-    print(" ".join(cmd))
-    r = subprocess.run(cmd, cwd=ROOT)
+    print("固定构建参数：" + " ".join(cmd))
+    r = run_verified_pyinstaller(cmd, cwd=ROOT)
     if r.returncode != 0 or not (dist / f"{name}.exe").exists():
         sys.exit("PyInstaller 打包失败，请检查上方报错")
     print(f"绿色版完成：{dist}")
@@ -879,6 +889,10 @@ def main():
     if args.edition == "full":
         # Validate before PyInstaller can clean shared build/dist directories.
         prepare_full_vendor()
+    try:
+        verify_build_toolchain()
+    except BuildToolchainError as exc:
+        sys.exit(str(exc))
     if str(ROOT / "src") not in sys.path:
         sys.path.insert(0, str(ROOT / "src"))
     from toolbox.dependency_lock import DependencyLockError, verify_runtime_lock
@@ -888,14 +902,21 @@ def main():
         sys.exit(str(exc))
 
     ver = read_version_info()
-    name = args.name or ver["APP_NAME"]
+    try:
+        name = validate_build_name(args.name if args.name is not None else ver["APP_NAME"])
+        validate_build_locations(ROOT, name)
+    except BuildToolchainError as exc:
+        sys.exit(str(exc))
     print(f"应用：{ver['APP_DISPLAY_NAME']}  v{ver['APP_VERSION']}  制作：{ver['APP_PUBLISHER']}")
     print(f"产物名：{name}  形态：{args.edition}")
 
     if not args.skip_build:
         if not check_pyinstaller():
             sys.exit(1)
-        run_pyinstaller(name)
+        try:
+            run_pyinstaller(name)
+        except BuildToolchainError as exc:
+            sys.exit(str(exc))
         prune(name)
 
     if args.edition == "full":
