@@ -3,13 +3,12 @@
 链路：读文档清单 → 纯 HTTP 采集（指标 + 表格）→ 落库 → 生成各自 Excel → 写日志。
 登录、正文预览、诊断仍走 Playwright；浏览量和表格同步不再启动浏览器。
 
-首次调用时会把旧版独立工具（腾讯文档数据保存）的历史数据与登录态导进来，
-用户不必重新扫码、历史曲线也不会断。
+首次调用时只导入旧版独立工具的历史数据，历史曲线保持连续。
+旧登录快照不复制、不补登记，授权只由统一管理器当前有效凭据决定。
 """
 
 from __future__ import annotations
 
-import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -61,17 +60,6 @@ def _migrate_legacy_once() -> str:
             for doc in cfg_mod.load_docs():
                 storage.refresh_deltas(db, doc["key"])
             messages.append(f"已导入旧版历史记录 {daily_n} 条")
-        old_state = cfg_mod.legacy_state(legacy)
-        state = cfg_mod.state_path()
-        if old_state.is_file() and not state.exists():
-            try:
-                state.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(old_state, state)
-                messages.append("已继承旧版登录态（无需重新扫码）")
-            except OSError:
-                pass
-    # 已有本地登录快照但 Cookie 管理器里还没登记 → 补登记，登录态统一到管理器
-    session.sync_from_state()
     cfg_mod.save_cfg(tcdoc_legacy_migrated=True)
     if messages:
         log("旧版数据导入：" + "；".join(messages))
@@ -82,8 +70,6 @@ def ensure_ready() -> str:
     """建库 + 一次性旧数据导入，返回迁移说明（可能为空串）。"""
     storage.init_db(cfg_mod.db_path())
     note = _migrate_legacy_once()
-    # 幂等：只在「有快照、无 Cookie」时补登记一次，不会覆盖用户在管理器里的新票
-    session.sync_from_state()
     return note
 
 

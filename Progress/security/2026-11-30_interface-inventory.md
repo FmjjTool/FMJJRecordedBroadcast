@@ -2,6 +2,22 @@
 
 日期：2026-11-30（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：腾讯文档旧快照授权与回写（2026-11-30）
+
+本批限定 `tcdoc/session.py`、`collector.py`、`tables.py`、`job.py`，修复旧快照复活、身份叠加和业务回写链。下方“尚未修复”的快照观察保留为当时记录，由本节限定结论取代；SEC-17 仍有长任务身份失效及真实平台兼容尾项，不记为腾讯文档全链安全完成。
+
+| 接口/调用链 | 适用风险及实际防护 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| `has_login / login_source → cookie_string → auth.get_cookie` | 只认当前有效管理票，不以快照存在授权；认证模块缺失/异常、关闭、清除或过期时无有效身份。Cookie 串按 64KiB UTF-8、256 项、名称 256 字符、单值 16384 字符及控制字符校验。 | 同组原 26 方法红测有 28 个失败断言（含子测），最终 26/26；独立精确配额测试含恰上限接受、+1 拒绝，无效管理票不进入认证采集。 | 不是站内有效性验证；服务端仍可拒绝当前票。管理层本身沿用既有加密实现，本批未调用真实认证。 |
+| `apply_to_context / cookie_list / cookie_string_from_state` | 显式 text 不能绕过当前票；域须精确为 qq.com 或其合法子域，拒绝 URL/端口/伪后缀/非法标签，规范小写且注入 secure Cookie。拒绝已有不一致登录 Cookie；读取/注入失败及注入前后票变化均固定拒绝。状态提取只接显式内存数据，不从磁盘默认加载。 | 独立 32/32 覆盖 27 类非法域、7 个合法大小写域、读 Cookie 后/注入后清除及换号、固定无秘密错误、64KiB/256 项及 context 256/257 条边界、中文及非法 Unicode。 | apply 的调用契约是全新上下文，不是任意已有浏览器/profile 的身份清洗器；不承诺消除检查到后续页面请求之间的竞争窗口。 |
+| `preview / collect / probe → _new_context`；`tables.collect_docs` | 永不传 storage_state、不探测旧快照；只使用新建内存 context。无票的公开读取为匿名；有票注入失败拒绝，context/browser 均收尾。旧 collect 绑定初始票，建 context 后与每文档开始前复验，save_session 不再回写。 | 主 26 和独立 32 逐入口验证：快照零预载、匿名零旧 Cookie/localStorage、注入/新 context 失败不导航且关闭所有权资源；7 个主公开入口收尾观测一致。 | 假浏览器验证，不是原生浏览器/Qt/站内验收。Cookie 无法保证重建 localStorage，相关浏览器功能可能失败；已打开页面及 HTTP 缓存 jar 的即时失效仍待补齐。 |
+| `save_from_context / save_state_snapshot / sync_from_state / read_state / collector.login` | 旧写入/补登记/业务登录入口退役，明确 False（read_state 为 {}），不读写快照、不调用 auth 写入，不伪报快照保存成功。统一管理器既有 auth.set_cookie 保存选定账号保留。 | 退役入口原断言 9/9；实际管理器 `_do_save` AST 成功/失败 2/2：选定 B、内存旧 A 时只保存 B 一次；auth 失败无快照及成功关闭。原版管理器对照 1/2 失败。 | AST 闭包验证不等于整窗。管理器旧快照用途注释未调整；存量快照保持原样，不代表已清除磁盘凭据副本。 |
+| 桌面预加载/Web 手动采集 → `ensure_ready / _migrate_legacy_once` | 删除旧登录快照复制及补登记，保留历史 DB 导入、增量重算与迁移标记。 | 主测试验证直接 ensure/migrate/sync 不恢复身份、不改虚构旧快照，正常历史导入保留；独立补测再次确认。 | 当前 run_scheduled/CLI 原已避开 ensure_ready，不把本次迁移链错误归给定时/CLI，也不声称其它腾讯 API 已逐一验收。 |
+
+- 最终证据：`_smoking/security8_20261130_tcdoc_session/`，主 `tests_by_agent/final_report.json`、补充 `boundaries_by_agent/final_limits_report.json`、独立 `review_by_agent/retired_final_report.json` 与 `manager_final_report.json`。各组计数独立，不相加作为全软件覆盖率。主审计只有真实路径/外网/进程三项主动阻断自测，补充无审计违规；全部用选定源码副本、虚构票据/快照、fake 依赖和独立 config/download/logs/AppData/temp，无真实平台请求或用户实例启停。
+- 最终 SHA-256：session=`6af9d68d55c94701c41cd29feba5423da4ca3107477119325a3c61cc670da33d`；collector=`9cd431f7f6c05917176627321d7d59e3e6caa91452c7cc786e8c9f6128cfbf4e`；tables=`7159e8ec24bd434efeb8bff0346b373d37a9bfa4f19d007dbefc0687fefbc5d8`；job=`468183ae1a153c4a06c816b2ee3290965b3c9e4f7fb7be1202adc9798dbc607d`。生产与最终测试副本一致，AST/内存编译及差异空白检查通过。
+- 清理预检六个成功副本共 29 文件/84 目录/730368 字节，无 reparse、跟踪文件或独占占用。首次原生删除在 CreateProcess 前被自动审批 `blocked by policy` 拒绝，实际删除 0；六目标仍在，未重试或换工具。harness、红绿/中间报告、原版与失败证据保留，不触碰历史拒删目录或他人测试。
+
 ## 追加现行状态：录制桥客户端边界（2026-11-30）
 
 本批仅修改已获具体授权的 `src/toolbox/webui_record_bridge.py`。Qt controller、桥服务端及令牌文件创建/失效流程未改；不把客户端传输截止称为录制任务总时限，也不将成功字符串的原样保留称为脱敏完成。
@@ -50,7 +66,7 @@
 | I-20 四网盘普通下载/本地落盘 | HTTPS/DNS/IP/TLS/逐跳凭据、代理拒绝、响应/重试/总量/时限；网络129、本地链接/元数据/替换保旧9通过 | 未知CDN、HTTP、代理、需CDN账户Cookie的115路径拒绝；无真实平台兼容，其它列表/账户/上传API未覆盖 |
 | SEC-15 打包隐私扫描 | f482b386：大小写/profile/高置信内容/一层ZIP有界扫描；75项中73通过/2权限跳过，376源码兼容及补充24通过 | 非完整构建；不识别任意秘密或PE/PYZ/模型内层 |
 | SEC-14/16 依赖及组件消费者 | 既有trust38、组件消费者29、代理安装器70通过/3权限跳过、离线pip/构建17、依赖进程9、代理执行链28及设置离屏5状态；第五批新增57个固定wheel完整复验与真实隔离离线安装、pip check、30模块导入和7项最小功能通过；26直接依赖/53有效依赖边核对及9705个安装文件内容比对通过，详见供应链审计现行节 | 全应用及其它平台/原生推理/工具链/许可未完成；冷缓存网络预取超时，不能声称自动全量下载时限通过；安装内容核对不覆盖66条排除记录、pip生成/额外文件或宿主；CLIP/browser自动下载与FULL拒绝；proxy API/网络/进程整体仍非本次闭环范围 |
-| I-10 腾讯文档快照 | 静态确认快照存在判真及注入失败后的旧快照链需验证，SEC-17未修复 | 仅能用全新虚构快照验证；真实Cookie/快照/旧副本禁止修改、删除、迁移或复制测试 |
+| I-10 腾讯文档快照 | 本批已切断旧快照授权/预载/自动补登记/业务回写，当前管理票唯一授权；主26、独立32、退役9及管理器2条链通过，见最上方现行节 | 已开 context/HTTP 缓存 jar 即时失效、Cookie-only 站内兼容未验；真实Cookie/快照/旧副本保持原样，不修改、删除、迁移或复制测试 |
 
 I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为已验收。579份Python源码AST通过只代表语法检查。测试使用_smoking下选定源码副本、虚构数据、独立目录及自有回环端口/进程；通过数不能相加当全软件覆盖率。详细命令、结果与Git记录见唯一当日总结。
 

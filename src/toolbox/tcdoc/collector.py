@@ -3,7 +3,7 @@
 浏览量和表格同步已改走 `http_api` 纯 HTTP 直连，不再启动浏览器；
 本模块保留浏览器用于：
 1. 正文预览（AI 文档逐页抓取，页面交互无法用接口替代）；
-2. Cookie 管理器登录；
+2. 统一管理器已提供的当前登录态注入；
 3. 页面改版时的诊断包；
 4. `collect()` 旧版浏览器指标采集，作为接口异常时的备用路径。
 
@@ -80,18 +80,24 @@ def _sync_api():
 
 
 def _new_context(browser, state: Path | None):
-    """建浏览器上下文：先套登录快照，再叠 Cookie 管理器里的票（以管理器为准）。"""
+    """只建全新上下文；state 仅兼容旧调用签名，不读取旧快照。"""
     kwargs = {
         "locale": "zh-CN",
         "timezone_id": "Asia/Shanghai",
         "viewport": {"width": 1500, "height": 950},
     }
-    if state and Path(state).exists():
-        kwargs["storage_state"] = str(state)
-    context = browser.new_context(**kwargs)
-    # Cookie 管理器里的登录态优先级最高：用户在管理器里重新登录/粘贴后，
-    # 即使本地快照里还是旧票，也以管理器为准（同名覆盖）
-    session.apply_to_context(context)
+    try:
+        context = browser.new_context(**kwargs)
+    except Exception:
+        raise RuntimeError("无法创建文档浏览器会话") from None
+    try:
+        session.apply_to_context(context)
+    except Exception:
+        try:
+            context.close()
+        except Exception:
+            pass
+        raise LoginRequired("登录状态不可用，请稍后重试") from None
     return context
 
 
@@ -798,13 +804,13 @@ def preview(doc: dict, on_status=None, is_cancelled=None) -> dict:
     """打开文档并提取正文（软件内只读预览；表格类请在「表格同步」里看）。"""
     body_images._check_cancelled(is_cancelled)
     sync_playwright = _sync_api()
-    state = cfg_mod.state_path()
     _emit(on_status, "正在打开文档……")
     with sync_playwright() as p:
         browser = pw_launch(p, headless=True, args=_LAUNCH_ARGS)
-        context = _new_context(browser, state if state.exists() else None)
+        context = None
         capture = None
         try:
+            context = _new_context(browser, None)
             page = context.new_page()
             # 必须早于 goto：正文图片的首批响应可能在正文选择器出现之前完成。
             capture = body_images.capture_page_responses(page)
@@ -884,7 +890,8 @@ def preview(doc: dict, on_status=None, is_cancelled=None) -> dict:
                     capture.close()
             finally:
                 try:
-                    context.close()
+                    if context is not None:
+                        context.close()
                 finally:
                     browser.close()
 
@@ -892,79 +899,42 @@ def preview(doc: dict, on_status=None, is_cancelled=None) -> dict:
 # ==================== 对外接口 ====================
 
 def login(docs: list[dict], on_status=None, timeout: int = LOGIN_TIMEOUT) -> bool:
-    """打开有界面浏览器扫码登录，成功后写回 Cookie 管理器（唯一事实来源）。"""
-    if not docs:
-        raise RuntimeError("请先添加至少一个腾讯文档")
-    state = cfg_mod.state_path()
-    sync_playwright = _sync_api()
-
-    _emit(on_status, "正在打开浏览器，请在窗口中扫码登录……")
-    with sync_playwright() as p:
-        browser = pw_launch(p, headless=False, args=_LAUNCH_ARGS)
-        context = _new_context(browser, state if state.exists() else None)
-        page = context.new_page()
-        page.set_default_timeout(20_000)
-        page.goto(docs[0]["url"], wait_until="domcontentloaded", timeout=PAGE_TIMEOUT)
-        _wait_ready(page)
-
-        _emit(on_status, "已打开文档，请完成扫码登录（最长等待 "
-                         f"{timeout // 60} 分钟）")
-        deadline = time.time() + timeout
-        last_tip = 0.0
-        while time.time() < deadline:
-            if page.is_closed():
-                break
-            if not _is_login_required(page):
-                break
-            if time.time() - last_tip > 60:
-                _emit(on_status, "仍在等待登录……请扫码并在手机上确认")
-                last_tip = time.time()
-            page.wait_for_timeout(3000)
-
-        ok = (not page.is_closed()) and (not _is_login_required(page))
-        if ok:
-            try:
-                session.save_from_context(context)
-            except Exception as exc:  # noqa: BLE001
-                raise RuntimeError(f"登录成功但保存登录态失败：{exc}") from exc
-        browser.close()
-    return ok
+    """已停用的旧业务登录入口；登录能力仅由统一管理器提供。"""
+    return False
 
 
 def collect(docs: list[dict], headless: bool = True, on_status=None,
             debug: bool = True, save_session: bool = True) -> list[dict]:
     """旧版浏览器指标采集（保留备用；正常链路走 http_api.collect_metrics）。
 
-    单文档失败不影响其它文档。定时任务并行采集时传 save_session=False，
-    避免多个浏览器线程同时改写登录快照。
+    单文档失败不影响其它文档。save_session 仅保留签名兼容，业务无权回写登录态。
     """
     if not docs:
         raise RuntimeError("尚未配置任何腾讯文档，请先在「文档管理」里添加")
-    state = cfg_mod.state_path()
-    if not session.has_login():
-        raise LoginRequired(
-            "尚未登录腾讯文档：请到「Cookie 管理器」的「腾讯文档」一行登录")
+    account = session.cookie_string()
+    if not account:
+        raise LoginRequired("腾讯文档登录状态不可用")
     sync_playwright = _sync_api()
 
     results: list[dict] = []
     with sync_playwright() as p:
         browser = pw_launch(p, headless=headless, args=_LAUNCH_ARGS)
-        context = _new_context(browser, state if state.exists() else None)
+        context = None
         try:
+            context = _new_context(browser, None)
+            if session.cookie_string() != account:
+                raise LoginRequired("登录状态已变化，请重试")
             total = len(docs)
             for index, doc in enumerate(docs, start=1):
+                if session.cookie_string() != account:
+                    raise LoginRequired("登录状态已变化，请重试")
                 _emit(on_status, f"（{index}/{total}）正在采集：{doc['name']}")
                 result = _collect_one(context, doc, debug)
                 results.append(result)
-            try:
-                if save_session:
-                    # 刷新登录快照 + 同步回 Cookie 管理器（票续期后两边都更新）
-                    session.save_from_context(context)
-            except Exception:  # noqa: BLE001 - 刷新登录态失败不影响本次结果
-                pass
         finally:
             try:
-                context.close()
+                if context is not None:
+                    context.close()
             finally:
                 browser.close()
     return results
@@ -1063,7 +1033,6 @@ def _dump_debug(page, tag: str) -> Path:
 def probe(doc: dict, on_status=None) -> Path:
     """诊断模式：打开可见浏览器，记录入口探测结果（页面改版时定位新选择器）。"""
     sync_playwright = _sync_api()
-    state = cfg_mod.state_path()
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     out = cfg_mod.debug_dir() / f"probe_{stamp}.txt"
     lines: list[str] = []
@@ -1072,58 +1041,64 @@ def probe(doc: dict, on_status=None) -> Path:
     _emit(on_status, "正在打开浏览器生成诊断包……")
     with sync_playwright() as p:
         browser = pw_launch(p, headless=False, args=_LAUNCH_ARGS)
-        context = _new_context(browser, state if state.exists() else None)
-        page = context.new_page()
-        page.set_default_timeout(20_000)
-        page.on("request", lambda r: requests.append(r.url)
-                if re.search(r"(stat|member|visit|view|count|dash|cgi-bin)", r.url, re.I)
-                else None)
-        page.goto(doc["url"], wait_until="domcontentloaded", timeout=PAGE_TIMEOUT)
-        _wait_ready(page)
-
-        lines += [f"时间: {stamp}", f"URL: {page.url}", f"标题: {page.title()}",
-                  f"登录态: {'未登录' if _is_login_required(page) else '已登录'}", "",
-                  "==== 标题栏可见元素 ===="]
+        context = None
         try:
-            for handle in page.query_selector_all("#workbench-titlebar *"):
-                try:
-                    if not handle.is_visible():
-                        continue
-                    text = (handle.inner_text() or "").strip().replace("\n", " ")
-                    if not text or len(text) > 40:
-                        continue
-                    lines.append(f"<{handle.evaluate('e => e.tagName')}>"
-                                 f" class={(handle.get_attribute('class') or '')[:80]!r}"
-                                 f" text={text!r}")
-                except Exception:  # noqa: BLE001
-                    continue
-        except Exception:  # noqa: BLE001
-            lines.append("标题栏定位失败")
-        try:
-            page.screenshot(path=str(cfg_mod.debug_dir() / f"probe_{stamp}_1.png"))
-        except Exception:  # noqa: BLE001
-            pass
+            context = _new_context(browser, None)
+            page = context.new_page()
+            page.set_default_timeout(20_000)
+            page.on("request", lambda r: requests.append(r.url)
+                    if re.search(r"(stat|member|visit|view|count|dash|cgi-bin)", r.url, re.I)
+                    else None)
+            page.goto(doc["url"], wait_until="domcontentloaded", timeout=PAGE_TIMEOUT)
+            _wait_ready(page)
 
-        for label, entries, patterns in (
-            ("成员", MEMBER_ENTRIES, MEMBER_PATTERNS),
-            ("浏览", VIEW_ENTRIES, VIEW_PATTERNS),
-        ):
-            lines += ["", f"==== 尝试入口：{label} ===="]
-            clicked = _click_text(page, entries)
-            lines.append(f"直接点击入口: {clicked}")
-            if not clicked:
-                more_ok = _click_through_more(page, entries)
-                lines.append(f"更多菜单入口: {more_ok}")
-                clicked = more_ok
-            if clicked:
-                page.wait_for_timeout(1200)
-                lines.append("弹层文本:\n" + (_overlay_text(page) or "(空)"))
-                lines.append(f"命中数值: {_scan(page, patterns, timeout=6)}")
-            _close_overlays(page)
+            lines += [f"时间: {stamp}", f"URL: {page.url}", f"标题: {page.title()}",
+                      f"登录态: {'未登录' if _is_login_required(page) else '已登录'}", "",
+                      "==== 标题栏可见元素 ===="]
+            try:
+                for handle in page.query_selector_all("#workbench-titlebar *"):
+                    try:
+                        if not handle.is_visible():
+                            continue
+                        text = (handle.inner_text() or "").strip().replace("\n", " ")
+                        if not text or len(text) > 40:
+                            continue
+                        lines.append(f"<{handle.evaluate('e => e.tagName')}>"
+                                     f" class={(handle.get_attribute('class') or '')[:80]!r}"
+                                     f" text={text!r}")
+                    except Exception:  # noqa: BLE001
+                        continue
+            except Exception:  # noqa: BLE001
+                lines.append("标题栏定位失败")
+            try:
+                page.screenshot(path=str(cfg_mod.debug_dir() / f"probe_{stamp}_1.png"))
+            except Exception:  # noqa: BLE001
+                pass
 
-        lines += ["", "==== 相关网络请求 ===="]
-        lines += requests[-80:]
-        out.write_text("\n".join(lines), encoding="utf-8")
-        context.close()
-        browser.close()
+            for label, entries, patterns in (
+                ("成员", MEMBER_ENTRIES, MEMBER_PATTERNS),
+                ("浏览", VIEW_ENTRIES, VIEW_PATTERNS),
+            ):
+                lines += ["", f"==== 尝试入口：{label} ===="]
+                clicked = _click_text(page, entries)
+                lines.append(f"直接点击入口: {clicked}")
+                if not clicked:
+                    more_ok = _click_through_more(page, entries)
+                    lines.append(f"更多菜单入口: {more_ok}")
+                    clicked = more_ok
+                if clicked:
+                    page.wait_for_timeout(1200)
+                    lines.append("弹层文本:\n" + (_overlay_text(page) or "(空)"))
+                    lines.append(f"命中数值: {_scan(page, patterns, timeout=6)}")
+                _close_overlays(page)
+
+            lines += ["", "==== 相关网络请求 ===="]
+            lines += requests[-80:]
+            out.write_text("\n".join(lines), encoding="utf-8")
+        finally:
+            try:
+                if context is not None:
+                    context.close()
+            finally:
+                browser.close()
     return out

@@ -494,7 +494,7 @@ def collect_in_context(context, docs: list[dict], on_status=None,
 
 def collect_docs(docs: list[dict], headless: bool = True, on_status=None,
                  state=None) -> list[dict]:
-    """独立浏览器会话抓表格（公开文档不需要登录态）。"""
+    """全新浏览器会话抓表格；state 仅兼容签名，公开模式不加载旧身份。"""
     from playwright.sync_api import sync_playwright
 
     from toolbox.browser import launch as pw_launch
@@ -507,20 +507,19 @@ def collect_docs(docs: list[dict], headless: bool = True, on_status=None,
                                   "--disable-notifications"])
         kwargs = {"locale": "zh-CN", "timezone_id": "Asia/Shanghai",
                   "viewport": {"width": 1500, "height": 950}}
-        if state and Path(state).exists():
-            kwargs["storage_state"] = str(state)
-        context = browser.new_context(**kwargs)
-        # 登录 Cookie 来自 Cookie 管理器，覆盖快照里的旧票
+        context = None
         try:
+            try:
+                context = browser.new_context(**kwargs)
+            except Exception:
+                raise RuntimeError("无法创建文档浏览器会话") from None
             from . import session as _session
             _session.apply_to_context(context)
-        except Exception:  # noqa: BLE001 - 公开文档不带票也能读
-            pass
-        try:
             return collect_in_context(context, docs, on_status)
         finally:
             try:
-                context.close()
+                if context is not None:
+                    context.close()
             finally:
                 browser.close()
 

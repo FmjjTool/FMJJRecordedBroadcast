@@ -1,20 +1,14 @@
 """腾讯文档登录态 · 统一由 Cookie 管理器持有。
 
-设计（避免两套登录态打架）：
-1. **唯一事实来源** = Cookie 管理器（`auth.py`，平台 key `tcdoc`），
-   存 `name=value; ...` 字符串，加密落在 `config/cookies.json`，
-   用户可以在「Cookie 管理器」里查看 / 重新登录 / 清除。
-2. **物化缓存** = `config/tcdoc_state.json`，是从这份 Cookie 导出的 Playwright
-   `storage_state`（cookie + localStorage 快照）。必须双写的原因：腾讯文档
-   localStorage 里也有一份登录信息（docs.qq.com 下几十个键），只回种 cookie
-   会偶发「看着登录了、打开文档又要登录」。它不是第二份真相，删了能从 cookie 重建。
-
-对外只暴露这几个动作：判定登录、把 cookie 注进浏览器上下文、登录后回写。
+唯一授权来源是 auth.get_cookie("tcdoc")，遵守管理器开关与有效期。
+业务只在全新内存上下文中使用当前票据，不加载或更新未绑定账号的旧快照。
+旧快照保存/补登记接口保留为返回 False 的兼容入口，不读写现有凭据。
+Cookie 不能保证重建站点的 localStorage，缺失时应明确失败，不回退旧身份。
 """
 
 from __future__ import annotations
 
-import json
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -25,6 +19,11 @@ PLATFORM = "tcdoc"
 LOGIN_COOKIES = ("uid", "uid_key", "DOC_SID", "SID")
 # 回种 cookie 时统一用的域：.qq.com 覆盖 docs.qq.com（Playwright 按后缀匹配）
 COOKIE_DOMAIN = ".qq.com"
+MAX_COOKIE_TEXT = 64 * 1024
+MAX_COOKIES = 256
+_COOKIE_NAME = re.compile(r"[!#$%&'*+.^_\x60|~0-9A-Za-z-]{1,256}\Z")
+_HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+_LOGIN_UNAVAILABLE = "登录状态不可用，请稍后重试"
 
 
 def _auth():
@@ -44,7 +43,8 @@ def cookie_string() -> str:
     if mod is None:
         return ""
     try:
-        return mod.get_cookie(PLATFORM) or ""
+        text = mod.get_cookie(PLATFORM) or ""
+        return text if parse_cookie_string(text) else ""
     except Exception:  # noqa: BLE001 - 认证模块异常不应打断采集
         return ""
 
@@ -61,21 +61,19 @@ def stored_cookie_string() -> str:
 
 
 def state_path() -> Path:
-    """Playwright storage_state 的物化缓存路径。"""
+    """旧快照位置，仅保留给管理器的显式清除能力。"""
     return cfg_mod.state_path()
 
 
 def has_login() -> bool:
-    """是否已有可用登录态：Cookie 管理器里有票，或本地还有 storage_state。"""
-    return bool(cookie_string()) or state_path().exists()
+    """只由管理器当前有效票据判定；文件存在不构成授权。"""
+    return bool(cookie_string())
 
 
 def login_source() -> str:
     """给 UI 看的一句话：登录态从哪来。"""
     if cookie_string():
         return "Cookie 管理器"
-    if state_path().exists():
-        return "本地登录快照"
     return ""
 
 
@@ -83,42 +81,91 @@ def login_source() -> str:
 
 def parse_cookie_string(text: str) -> dict[str, str]:
     """`name=value; name2=value2` → dict（忽略空项与无 `=` 的碎片）。"""
+    if (type(text) is not str or len(text) > MAX_COOKIE_TEXT
+            or any(ord(char) < 32 or ord(char) == 127 for char in text)):
+        raise ValueError(_LOGIN_UNAVAILABLE)
+    try:
+        if len(text.encode("utf-8")) > MAX_COOKIE_TEXT:
+            raise ValueError
+    except ValueError:
+        raise ValueError(_LOGIN_UNAVAILABLE) from None
     jar: dict[str, str] = {}
-    for chunk in str(text or "").split(";"):
+    for chunk in text.split(";"):
         name, sep, value = chunk.strip().partition("=")
         name = name.strip()
         if name and sep:
+            if not _COOKIE_NAME.fullmatch(name) or len(value) > 16 * 1024:
+                raise ValueError(_LOGIN_UNAVAILABLE)
             jar[name] = value.strip()
+            if len(jar) > MAX_COOKIES:
+                raise ValueError(_LOGIN_UNAVAILABLE)
     return jar
+
+
+def _trusted_cookie_domain(value) -> str:
+    """只接受真正的 QQ 主机名，拒绝 URL、端口、伪后缀和异常标签。"""
+    if type(value) is not str or len(value) > 254:
+        return ""
+    domain = value.lower()
+    host = domain[1:] if domain.startswith(".") else domain
+    if (len(host) > 253 or not (host == "qq.com" or host.endswith(".qq.com"))
+            or not all(_HOST_LABEL.fullmatch(label) for label in host.split("."))):
+        return ""
+    return domain
 
 
 def cookie_list(text: str | None = None, domain: str = COOKIE_DOMAIN) -> list[dict]:
     """Cookie 字符串 → Playwright `context.add_cookies` 需要的结构。"""
+    domain = _trusted_cookie_domain(domain)
+    if not domain:
+        raise ValueError(_LOGIN_UNAVAILABLE)
     jar = parse_cookie_string(text if text is not None else cookie_string())
-    return [{"name": n, "value": v, "domain": domain, "path": "/"} for n, v in jar.items()]
+    return [{"name": n, "value": v, "domain": domain, "path": "/",
+             "secure": True} for n, v in jar.items()]
 
 
 def apply_to_context(context, text: str | None = None) -> int:
     """把登录 Cookie 注进已建好的浏览器上下文，返回注入条数。
 
-    正常路径下上下文已经带了 storage_state，这里把管理器的票叠上去（同名覆盖）。
-    关键细节：**沿用上下文里同名 cookie 的 domain**。否则同一个 cookie 会在
-    `.qq.com` 和 `.docs.qq.com` 各存一份，请求会同时带上两条，
-    服务端取哪条不确定，反而可能把登录态弄脏。
+    调用方须提供全新上下文，失败后关闭它。显式 text 只能匹配当前票据，
+    不能绕过关闭/清除/失效；注入前后账号变化或浏览器失败均明确拒绝。
     """
-    jar = parse_cookie_string(text if text is not None else cookie_string())
-    if not jar:
+    current = cookie_string()
+    if text is not None and (not current or type(text) is not str or text != current):
+        raise RuntimeError(_LOGIN_UNAVAILABLE)
+    if not current:
         return 0
+    try:
+        jar = parse_cookie_string(current)
+    except ValueError:
+        raise RuntimeError(_LOGIN_UNAVAILABLE) from None
+    if not jar:
+        raise RuntimeError(_LOGIN_UNAVAILABLE)
     domains: dict[str, str] = {}
     values: dict[str, str] = {}
     try:
-        for cookie in context.cookies():
+        existing = context.cookies()
+        if type(existing) is not list or len(existing) > MAX_COOKIES:
+            raise ValueError
+        for cookie in existing:
+            if type(cookie) is not dict:
+                raise ValueError
             name = cookie.get("name")
-            if name and name not in domains:
-                domains[name] = cookie.get("domain") or COOKIE_DOMAIN
-                values[name] = cookie.get("value") or ""
-    except Exception:  # noqa: BLE001 - 读不到现有 cookie 就按默认域注入
-        domains, values = {}, {}
+            if name not in jar:
+                if name in LOGIN_COOKIES:
+                    raise ValueError
+                continue
+            domain = _trusted_cookie_domain(cookie.get("domain"))
+            value = cookie.get("value")
+            if not domain or value != jar[name]:
+                raise ValueError
+            if name not in domains:
+                domains[name] = domain
+                values[name] = value
+    except Exception:  # noqa: BLE001 - 不在未知上下文上叠加账号
+        raise RuntimeError(_LOGIN_UNAVAILABLE) from None
+    if cookie_string() != current:
+        raise RuntimeError(_LOGIN_UNAVAILABLE)
     cookies = []
     for name, value in jar.items():
         # 值都一样就别再注一次：host-only 与 `.qq.com` 在 Chromium 里是两个槽位，
@@ -126,14 +173,17 @@ def apply_to_context(context, text: str | None = None) -> int:
         if values.get(name) == value:
             continue
         cookies.append({"name": name, "value": value,
-                        "domain": domains.get(name, COOKIE_DOMAIN), "path": "/"})
+                        "domain": domains.get(name, COOKIE_DOMAIN), "path": "/",
+                        "secure": True})
     if not cookies:
         return 0
     try:
         context.add_cookies(cookies)
+        if cookie_string() != current:
+            raise RuntimeError
         return len(cookies)
-    except Exception:  # noqa: BLE001 - 注入失败就靠 storage_state，不阻断采集
-        return 0
+    except Exception:  # noqa: BLE001 - 注入失败不能继续业务
+        raise RuntimeError(_LOGIN_UNAVAILABLE) from None
 
 
 def build_state_dict(text: str | None = None) -> dict:
@@ -198,106 +248,59 @@ def capture_login_state(context, previous: dict | None = None, *, cookies=None) 
     return {"cookies": [dict(row) for row in rows], "origins": list(origins.values())}
 
 
-# ==================== 登录后回写 ====================
+# ==================== 旧接口兼容（不再持久化第二份身份） ====================
 
 def save_from_context(context, state: dict | None = None) -> bool:
-    """登录成功后调用：落 storage_state 快照，并把 Cookie 写进 Cookie 管理器。
-
-    `state` 可传入浏览器线程里已抓好的 `context.storage_state()` 结果
-    （Playwright sync API 非线程安全，抓取要发生在浏览器所在线程）。
-    返回是否写成功（失败不抛，采集照常进行）。
-    """
-    ok = False
-    path = state_path()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if state:
-            path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-            ok = True
-        elif context is not None:
-            context.storage_state(path=str(path))
-            ok = True
-    except Exception:  # noqa: BLE001
-        ok = False
-
-    text = cookie_string_from_state(state) if state else ""
-    if not text and ok:
-        text = cookie_string_from_state(read_state())
-    if text:
-        mod = _auth()
-        if mod is not None:
-            try:
-                mod.set_cookie(PLATFORM, text)
-            except Exception:  # noqa: BLE001
-                pass
-    return ok
+    """已停用：业务浏览器无权刷新管理器或保存登录快照。"""
+    return False
 
 
 def save_state_snapshot(state: dict | None) -> bool:
-    """把浏览器线程抓到的 storage_state 落盘 + 同步 Cookie（主线程可调用）。"""
-    if not state:
-        return False
-    try:
-        path = state_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-    except Exception:  # noqa: BLE001
-        return False
-    text = cookie_string_from_state(state)
-    mod = _auth()
-    if text and mod is not None:
-        try:
-            mod.set_cookie(PLATFORM, text)
-        except Exception:  # noqa: BLE001
-            pass
-    return True
+    """已停用：账号已由管理器保存，不再保存无业务消费者的明文快照。"""
+    return False
 
 
 def read_state() -> dict:
-    path = state_path()
-    try:
-        if path.exists():
-            return json.loads(path.read_text(encoding="utf-8")) or {}
-    except Exception:  # noqa: BLE001
-        pass
+    """已停用：旧快照不再作为业务身份来源，也不自动清理存量文件。"""
     return {}
 
 
 def cookie_string_from_state(state: dict | None = None) -> str:
     """从 storage_state 里提取 `name=value; ...`（只取 qq.com 域的 cookie）。"""
-    state = state if state is not None else read_state()
+    if type(state) is not dict:
+        return ""
+    rows = state.get("cookies", [])
+    if rows is None:
+        rows = []
+    if type(rows) is not list or len(rows) > MAX_COOKIES:
+        raise ValueError(_LOGIN_UNAVAILABLE)
     pairs: list[str] = []
     seen: set[str] = set()
-    for cookie in (state.get("cookies") or []):
-        if not isinstance(cookie, dict):
+    for cookie in rows:
+        if type(cookie) is not dict:
             continue
-        name = str(cookie.get("name") or "").strip()
+        name = cookie.get("name")
         value = cookie.get("value")
-        domain = str(cookie.get("domain") or "")
-        if not name or value is None or "qq.com" not in domain:
+        domain = _trusted_cookie_domain(cookie.get("domain"))
+        if not domain:
             continue
+        if (type(name) is not str or type(value) is not str
+                or not _COOKIE_NAME.fullmatch(name) or ";" in value
+                or len(value) > 16 * 1024
+                or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+            raise ValueError(_LOGIN_UNAVAILABLE)
         if name in seen:
             continue
         seen.add(name)
         pairs.append(f"{name}={value}")
-    return "; ".join(pairs)
+    result = "; ".join(pairs)
+    parse_cookie_string(result)
+    return result
 
 
 def sync_from_state() -> bool:
-    """本地已有登录快照、但 Cookie 管理器里没有 → 补登记（旧用户一次性迁移）。"""
-    if stored_cookie_string():
-        return False
-    text = cookie_string_from_state()
-    if not text:
-        return False
-    mod = _auth()
-    if mod is None:
-        return False
-    try:
-        mod.set_cookie(PLATFORM, text)
-        return True
-    except Exception:  # noqa: BLE001
-        return False
+    """已停用：旧快照不得自动补登记或复活已关闭/清除的账号。"""
+    return False
 
 
 def clear() -> None:
