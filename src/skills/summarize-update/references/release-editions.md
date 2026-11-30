@@ -4,7 +4,7 @@
 
 ## 当前状态与两形态
 
-**FULL 已实现**：build.py 支持 --prepare-full 与 --edition standard|full；运行时由 `src/toolbox/edition.py` 判断形态，updater.py 已分流安装器。下文区分当前源码事实、必须遵守的契约和仍需实际验收的能力，不把历史版本测量当成本轮结果。
+**2026-11-30 现行状态**：build.py保留--prepare-full与--edition standard|full入口，但FULL准备、装配和构建因CLIP/浏览器缺发布者独立完整性清单、完整分发审查未完成而明确拒绝；拒绝发生在复制主机组件、清理构建目录或写入FULL_EDITION之前。标准构建先核对CPython 3.12 Windows AMD64的57包运行时版本锁，--skip-build不绕过。运行时仍由src/toolbox/edition.py判断形态，updater.py保留分流。下表的FULL内容是形态/恢复验收契约，不表示当前可构建或已完成发行验收。
 
 | 项 | 标准版 | FULL 内置版 |
 | --- | --- | --- |
@@ -33,14 +33,14 @@
 | 抖音签名 node | Playwright driver 自带 node.exe；multi_downloader._find_node() 为 PATH → driver → 常规/宿主安装位 | 复用已有 driver node，不额外塞 `bin/node/node.exe`；内置 node 不含 npm，不能当作资料站前端构建环境 |
 | 7-Zip | 既有 `_internal/toolbox/bin` 资源 | 保持既有 ADD_DATA 与第三方声明 |
 
-运行时浏览器启动顺序仍为系统 Edge → Chrome → 默认本地内核；“包内路径优先”只描述 headless 资源目录，不能声称 FULL 改成每次只用内置浏览器。任何改查找顺序仍需核对录播核心等共享影响授权。
+运行时当前只自动尝试系统Edge → Chrome；缺少可信清单的headless自动下载及未验证旧缓存执行已暂停。上表的包内浏览器目录是既有形态契约，不能据目录存在恢复该执行路径。恢复必须先完成固定可信清单、执行校验及隔离兼容验收，并核对共享影响授权。
 
 ## 当前实现的验收风险
 
-以下是静态源码核对可见的限制，文档更新不等于已修复代码：
+当前实现和仍需验收的边界如下；历史存在性检查和写探针问题已由本轮安全实现取代：
 
-- prepare_full_vendor() 找不到 headless shell 时只打印警告；stage_full_bundle() 的 missing 清单检查 FFmpeg、ASR 与 CLIP，**没有强制确认 browsers 内核完整**。因此构建命令成功不等于离线浏览器依赖齐全，发布前必须额外核对目录、实际可执行文件和干净环境启动。
-- asr_engine.get_models_dir() 会尝试在程序 models 下写探针，不可写时退 APPDATA。不能仅凭包里有转写文件便声称 Program Files 安装下会命中它；须在真实的只读安装权限条件下使用隔离测试环境验收，未做则标未验证。
+- prepare_full_vendor() / stage_full_bundle()直接拒绝不完整的FULL准备与装配，不再把警告或文件存在性当完整可信证据；恢复前仍须逐文件可信清单、浏览器完整性、干净环境启动与许可验收。禁止为完成构建而跳过门禁或复制宿主缓存。
+- asr_engine.get_models_dir()已改为无写探针的安全目录选择；程序与模型下载使用固定修订、逐文件长度/hash及受控发布，执行前复验。目录可选不代表Program Files权限及整组模型运行兼容已验收；只读安装条件和真实转写仍须在隔离环境单独验证。
 - 全局设置的 `_FULL_BUNDLED` 当前覆盖 ffmpeg、ffprobe、pw_shell、asr_program、asr_model、clip_model，且检测 ok 才标“已内置”。不要写成“所有检测项均已内置、无条件零缺失”。
 
 本轮若只是技能维护，只记录这些边界，不为文档整理自动修改 build.py、运行时、用户安装或真实配置。
@@ -48,7 +48,7 @@
 ## 构建与隐私
 
 1. 完整发布按主入口授权与版本流程。准备独立构建目录，使用已确认的本次发布源码（含待提交的版本号修改），不引用用户运行目录。最终 tag 内容必须与构建源码对应。标准版先构建并验收，再构建 FULL；后一次构建会清理共享 `dist/<name>` 与 `build/`，先保存前一形态的验证结论和安装器。
-2. python build.py --prepare-full 将指定资源准备到 `build_full_vendor/`；当前会复制 PATH 中 FFmpeg、`models/whisper-faster.exe` 和已安装的 headless shell，并下载指定模型。因此执行前核对来源纯净、许可和输出范围，不把整个本机 `models/` 或浏览器目录无筛选复制。供应商目录不能含账户、profile、日志或历史输出。
+2. python build.py --prepare-full当前明确停止，不复制PATH中FFmpeg、宿主转写程序或浏览器缓存。恢复时只能使用已审查的固定组件清单，核对来源、长度/hash、许可与输出范围；供应商目录不能含账户、profile、日志或历史输出，不以已有本机文件替代可信来源。
 3. 标准版使用 python build.py --edition standard；FULL 使用 python build.py --edition full。FULL 装配把 `bin/`、`models/`、`browsers/` 追加到 `dist/<name>/` 并写 `FULL_EDITION`。标准版产物中不得有该标记或残留 FULL 组件。
 4. 不使用 --skip-build 把残留 FULL 目录直接重新封成标准版；若显式跳过构建，必须先验证目录正是本次指定源码与形态。失败停止，不能绕过隐私扫描或删除保护。
 5. build.py 隐私扫描和可选 LLM 排除必须通过。`config/`、`logs/`、`download/`、真实 Cookie/Token、账号数据、浏览器 profile、用户缓存不得入包。模型本身的 `models/**/config.json` 是参数文件，不等于真实应用配置；仅按当前扫描的明确例外核对，不扩成通用 config 白名单。
