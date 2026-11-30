@@ -1,7 +1,8 @@
 """WebUI 侧录制控制桥客户端（L3）：读取桌面桥信息并调用本机通道。
 
-桥信息由桌面程序写在 `logs/webui_desktop_bridge.json`（随机端口 + 令牌，
-仅 127.0.0.1）。使用 `http.client` 直连，避免 urllib 代理/环境差异；
+桥信息由桌面程序写在 `logs/webui_desktop_bridge.json` v2（随机端口 +
+当前 Windows 用户 DPAPI 密文，仅读当前会话）。使用 `http.client` 直连
+127.0.0.1，避免 urllib 代理/环境差异；
 浏览器不直接接触桥令牌。
 """
 
@@ -18,6 +19,8 @@ import time
 from pathlib import Path
 
 from toolbox.config_manager import get_app_root
+from toolbox.live_record_bridge_contract import (DESCRIPTOR_VERSION, public_action,
+                                                public_status, unseal_token)
 
 BRIDGE_FILE = "webui_desktop_bridge.json"
 ACTIONS = ("start_record", "stop_record", "start_monitor", "stop_monitor",
@@ -159,7 +162,7 @@ def _connection_info(port, token) -> None:
 def bridge_info() -> dict | None:
     try:
         path = Path(get_app_root()) / "logs" / BRIDGE_FILE
-        for candidate in (path.parent, path):
+        for candidate in reversed((path, *path.parents)):
             info = candidate.lstat()
             if (stat.S_ISLNK(info.st_mode) or
                     getattr(info, "st_file_attributes", 0) &
@@ -177,12 +180,12 @@ def bridge_info() -> dict | None:
                 return None
             raw = handle.read(_MAX_INFO_BYTES + 1)
         data = _decode_json(raw, _MAX_INFO_BYTES, 64)
-        if set(data) - {"port", "token", "pid"}:
+        if (set(data) != {"version", "port", "token", "pid"} or
+                type(data.get("version")) is not int or data["version"] != DESCRIPTOR_VERSION):
             return None
-        port, token = data.get("port"), data.get("token")
+        port, token = data.get("port"), unseal_token(data.get("token"))
         _connection_info(port, token)
-        if "pid" in data and (type(data["pid"]) is not int or
-                              not 1 <= data["pid"] <= 0xffffffff):
+        if type(data["pid"]) is not int or not 1 <= data["pid"] <= 0xffffffff:
             return None
         return {"port": port, "token": token}
     except Exception:
@@ -305,8 +308,7 @@ def status() -> dict:
                 "error": "桌面程序未运行或录制控制桥未启动"}
     try:
         data = _request(info["port"], "GET", "/status", info["token"])
-        if type(data.get("platforms")) is not list or type(data.get("open")) is not bool:
-            raise ValueError("invalid bridge response")
+        data = public_status(data, secrets=(info["token"],))
         data["connected"] = True
         return data
     except Exception:
@@ -331,10 +333,6 @@ def action(platform: str, room: str, name: str,
                           body={"platform": platform, "room": room,
                                 "action": name, "extra": extra or {}},
                           timeout=25)
-        if type(result.get("ok")) is not bool:
-            raise ValueError("invalid bridge response")
-        if result["ok"] is False:
-            return {"ok": False, "message": "桌面录制操作未完成，请检查桌面状态"}
-        return result
+        return public_action(result, name)
     except Exception:
         raise ValueError(_ACTION_FAILED) from None

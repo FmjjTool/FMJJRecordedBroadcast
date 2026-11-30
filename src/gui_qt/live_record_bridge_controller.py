@@ -8,15 +8,25 @@ HTTP 线程收到请求后经 `common.post_to_main` 切主线程，等待结果�
 from __future__ import annotations
 
 import threading
+import time
 
 from toolbox import live_record
+from toolbox.live_record_bridge_contract import public_action, public_status
+
+_CALL_TIMEOUT = 20.0
+_MAX_PENDING_CALLS = 4
 
 
 class DesktopRecordController:
     def __init__(self, app):
         self._app = app
+        self._calls_lock = threading.RLock()
+        self._pending = {}
 
     def status(self) -> dict:
+        return self.dispatch("status")
+
+    def _status_on_main(self) -> dict:
         win = getattr(self._app, "live_record_win", None)
         if win is None:
             return {"open": False, "platforms": _config_platforms(),
@@ -41,23 +51,98 @@ class DesktopRecordController:
 
     def action(self, platform: str, room: str, action: str,
                extra: dict | None = None) -> dict:
-        result: dict = {"ok": False, "message": "操作失败"}
-        done = threading.Event()
+        return self.dispatch("action", platform, room, action, extra)
+
+    def dispatch(self, method: str, *args, cancelled=None) -> dict:
+        """One admission/deadline per callback, including status reads.
+
+        The bridge supplies its session event: a queued callback cannot become
+        valid again after stop/start. An already started desktop operation is
+        never forcibly interrupted, rolled back, or reported safely retryable.
+        """
+        if method == "action":
+            from toolbox.live_record_bridge import _ACTIONS, _action_input
+            platform, room, action, extra = args
+            if type(action) is not str or action not in _ACTIONS:
+                raise ValueError("不支持的操作")
+            extra = _action_input(platform, room, action, extra)
+            callback = lambda: public_action(
+                self._do_action(platform, room, action, extra), action)
+        elif method == "status" and not args:
+            callback = lambda: public_status(self._status_on_main())
+        else:
+            raise ValueError("不支持的操作")
+        call = {"done": threading.Event(), "started": False,
+                "cancelled": False, "deadline": time.monotonic() + _CALL_TIMEOUT}
+        identity = id(call)
+
+        def rejected():
+            execution = "unknown" if call["started"] else "not_started"
+            return public_action({"ok": False, "execution": execution}, "start_record")
 
         def run():
+            with self._calls_lock:
+                if call["started"]:
+                    return
+                if call["done"].is_set():
+                    self._pending.pop(identity, None)
+                    return
+                if (call["cancelled"] or time.monotonic() >= call["deadline"] or
+                        (cancelled is not None and cancelled.is_set())):
+                    call["cancelled"] = True
+                    call["result"] = rejected()
+                    self._pending.pop(identity, None)
+                    call["done"].set()
+                    return
+                call["started"] = True
             try:
-                result.update(self._do_action(platform, room, action,
-                                              extra or {}))
-            except Exception as exc:  # noqa: BLE001 - 回传桌面错误
-                result.update(ok=False, message=str(exc)[:300])
-            finally:
-                done.set()
+                result = callback()
+            except Exception:
+                # No exception/business text crosses the controller boundary.
+                result = public_action({"ok": False, "execution": "unknown"},
+                                       "start_record")
+            with self._calls_lock:
+                if (time.monotonic() >= call["deadline"] or
+                        (cancelled is not None and cancelled.is_set())):
+                    call["cancelled"] = True
+                call["result"] = rejected() if call["cancelled"] else result
+                self._pending.pop(identity, None)
+                call["done"].set()
 
-        from gui_qt import common
-        common.post_to_main(run)
-        if not done.wait(timeout=20):
-            return {"ok": False, "message": "桌面主线程响应超时"}
-        return result
+        with self._calls_lock:
+            if ((cancelled is not None and cancelled.is_set()) or
+                    len(self._pending) >= _MAX_PENDING_CALLS):
+                return rejected()
+            self._pending[identity] = call
+        try:
+            if threading.current_thread() is threading.main_thread():
+                run()
+            else:
+                from gui_qt import common
+                common.post_to_main(run)
+            call["done"].wait(timeout=max(0, call["deadline"] - time.monotonic()))
+        except Exception:
+            with self._calls_lock:
+                call["cancelled"] = True
+                self._pending.pop(identity, None)
+                return rejected()
+        with self._calls_lock:
+            if not call["done"].is_set():
+                call["cancelled"] = True
+                # Keep the lease until Qt drains this callback. Otherwise a
+                # blocked UI could accumulate unbounded expired closures.
+                return rejected()
+            return call["result"]
+
+    def cancel_pending(self) -> None:
+        """Wake waiters on bridge stop; started actions remain uncertain."""
+        with self._calls_lock:
+            for call in self._pending.values():
+                call["cancelled"] = True
+                execution = "unknown" if call["started"] else "not_started"
+                call["result"] = public_action(
+                    {"ok": False, "execution": execution}, "start_record")
+                call["done"].set()
 
     def _do_action(self, platform: str, room: str, action: str,
                    extra: dict | None = None) -> dict:
@@ -137,8 +222,7 @@ def _add_anchor(pane, manager, platform: str, room: str,
         pane.save()
     except Exception:  # noqa: BLE001
         pass
-    return {"ok": True, "room": room,
-            "message": "已添加：%s（%s）" % (anchor.name or room, room)}
+    return {"ok": True, "room": room, "message": "已添加主播"}
 
 
 def _import_anchors(pane, manager, platform: str, extra: dict) -> dict:

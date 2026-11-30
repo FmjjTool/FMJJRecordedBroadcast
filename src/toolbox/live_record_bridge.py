@@ -1,7 +1,9 @@
 """桌面录制控制桥（L3）：本机 HTTP 通道，供 WebUI 子进程远控桌面录制。
 
 只监听 127.0.0.1，随机端口 + 随机令牌；桥信息写入
-`config/webui_desktop_bridge.json`（pid / port / token），WebUI 读取后调用。
+`logs/webui_desktop_bridge.json` v2（pid / port / 当前用户 DPAPI 密文），
+本模块为唯一 writer，WebUI 只读。该派生会话文件不进入配置或备份；
+退出仅移除本实例仍拥有的文件，崩溃残留在下次成功启动时原子替换。
 控制器由桌面侧注入（Qt 侧负责切主线程），本模块不 import PySide6。
 """
 
@@ -14,13 +16,17 @@ import math
 import os
 import secrets
 import socket
+import stat
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from toolbox.config_manager import get_app_root
+from toolbox.live_record_bridge_contract import (DESCRIPTOR_VERSION, checked_room,
+                                                public_action, public_status, seal_token)
 
 _log = logging.getLogger(__name__)
 
@@ -142,6 +148,7 @@ def _action_input(platform, room, action, extra):
             (not room.strip() and action != "import_anchors") or
             (extra is not None and type(extra) is not dict)):
         raise ValueError("invalid action fields")
+    checked_room(room, empty=action == "import_anchors")
     payload = {"platform": platform, "room": room, "action": action,
                "extra": {} if extra is None else extra}
     # Copy only validated JSON values, so mutable direct inputs cannot change
@@ -171,52 +178,90 @@ class DesktopBridge:
         self._thread: threading.Thread | None = None
         self._token = ""
         self._controller_slots = threading.BoundedSemaphore(_MAX_CONTROLLER_CALLS)
+        self._lifecycle_lock = threading.RLock()
+        self._session = threading.Event()
+        self._file_lock = None
+        self._published = None
+        self._published_path = None
 
     @property
     def file_path(self) -> Path:
         return get_app_root() / "logs" / BRIDGE_FILE
 
     def start(self) -> dict:
-        if self._httpd is not None:
-            return self._info()
-        self._token = secrets.token_urlsafe(24)
-        handler = _make_handler(self)
-        httpd = _ThreadingServer(("127.0.0.1", 0), handler)
-        self._httpd = httpd
-        port = int(httpd.server_address[1])
-        self._thread = threading.Thread(
-            target=httpd.serve_forever, name="desktop-record-bridge",
-            daemon=True)
-        self._thread.start()
-        self._write_file(port)
-        _log.info("录制控制桥已启动：127.0.0.1:%s", port)
-        return self._info()
+        with self._lifecycle_lock:
+            if self._httpd is not None:
+                return self._info()
+            try:
+                path = self.file_path
+                self._check_path(path, missing=True)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                lock_path = path.with_suffix(".lock")
+                self._check_path(lock_path, missing=True)
+                self._acquire_file_lock(lock_path)
+                self._check_path(lock_path)
+                self._check_path(path, missing=True)
+                self._session.set()
+                self._session = threading.Event()
+                self._token = secrets.token_urlsafe(24)
+                handler = _make_handler(self)
+                httpd = _ThreadingServer(("127.0.0.1", 0), handler)
+                self._httpd = httpd
+                port = int(httpd.server_address[1])
+                self._thread = threading.Thread(
+                    target=httpd.serve_forever, name="desktop-record-bridge", daemon=True)
+                self._thread.start()
+                self._write_file(port)
+                _log.info("录制控制桥已启动：127.0.0.1:%s", port)
+                return self._info()
+            except Exception:
+                self.stop()
+                _log.warning("录制控制桥未启动；无法安全取得或发布通道信息")
+                raise RuntimeError("录制控制桥无法安全启动，请检查桌面状态") from None
 
     def stop(self) -> None:
-        httpd, self._httpd = self._httpd, None
-        if httpd is not None:
-            try:
-                httpd.shutdown()
-            except Exception:
-                pass
-            try:
-                httpd.server_close()
-            except Exception:
-                pass
-        thread, self._thread = self._thread, None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
-        try:
-            self.file_path.unlink()
-        except OSError:
-            pass
-        self._token = ""
+        with self._lifecycle_lock:
+            # Revoke authentication and queued work before waiting for HTTP.
+            self._session.set()
+            self._token = ""
+            cancel = getattr(self._controller, "cancel_pending", None)
+            if callable(cancel):
+                try:
+                    cancel()
+                except Exception:
+                    _log.warning("录制控制桥排队请求取消失败")
+            httpd, self._httpd = self._httpd, None
+            thread, self._thread = self._thread, None
+            if httpd is not None:
+                # BaseServer.shutdown waits forever if serve_forever never ran
+                # (for example, Thread.start failed). Still close the listener.
+                if thread is not None and thread.is_alive():
+                    try:
+                        httpd.shutdown()
+                    except Exception:
+                        pass
+                try:
+                    httpd.server_close()
+                except Exception:
+                    pass
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=2.0)
+            self._remove_owned_file()
+            stream, self._file_lock = self._file_lock, None
+            if stream is not None:
+                stream.close()  # The OS releases the lease even after a crash.
 
-    def status(self) -> dict:
-        return self._call_controller("status")
+    def status(self, *, _session=None) -> dict:
+        try:
+            return public_status(self._call_controller("status", _session=_session),
+                                 secrets=(self._token,))
+        except _BridgeError:
+            raise
+        except Exception:
+            raise _BridgeError("桌面录制状态不可用", 500) from None
 
     def action(self, platform: str, room: str, action: str,
-               extra: dict | None = None) -> dict:
+               extra: dict | None = None, *, _session=None) -> dict:
         if type(action) is not str:
             raise _BridgeError("录制控制参数无效")
         if action not in _ACTIONS:
@@ -225,17 +270,25 @@ class DesktopBridge:
             extra = _action_input(platform, room, action, extra)
         except Exception:
             raise _BridgeError("录制控制参数无效") from None
-        result = self._call_controller("action", platform, room, action, extra)
-        if result.get("ok") is not True:
-            # The Qt controller can embed exception text in a normal result.
-            return {"ok": False, "message": "桌面录制操作未完成，请检查桌面状态"}
-        return result
+        result = self._call_controller("action", platform, room, action, extra,
+                                       _session=_session)
+        try:
+            return public_action(result, action)
+        except Exception:
+            raise _BridgeError("桌面录制回执无效；操作可能已执行，请先核对状态", 500) from None
 
-    def _call_controller(self, method: str, *args) -> dict:
+    def _call_controller(self, method: str, *args, _session=None) -> dict:
+        session = self._session if _session is None else _session
+        if session is not self._session or session.is_set():
+            raise _BridgeError("录制控制通道已关闭", 503)
         if not self._controller_slots.acquire(blocking=False):
             raise _BridgeError("录制控制繁忙，请稍后重试", 503)
         try:
-            result = getattr(self._controller, method)(*args)
+            dispatch = getattr(self._controller, "dispatch", None)
+            if callable(dispatch):
+                result = dispatch(method, *args, cancelled=session)
+            else:
+                result = getattr(self._controller, method)(*args)
             # Validate response shape and allocation limits for HTTP and direct
             # callers. Synchronous controller execution is not forcibly killed.
             raw = _json_bytes(result, _MAX_RESPONSE, nodes=50000)
@@ -252,17 +305,106 @@ class DesktopBridge:
         port = int(httpd.server_address[1]) if httpd is not None else 0
         return {"running": bool(httpd), "port": port, "pid": os.getpid()}
 
-    def _write_file(self, port: int) -> None:
-        payload = {"port": int(port), "token": self._token,
-                   "pid": os.getpid()}
-        path = self.file_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".tmp")
+    @staticmethod
+    def _check_path(path: Path, *, missing=False) -> None:
+        # Reject links at every existing ancestor, including the application root.
+        for candidate in reversed((path, *path.parents)):
+            try:
+                info = candidate.lstat()
+            except FileNotFoundError:
+                if missing:
+                    continue
+                raise
+            if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) &
+                    getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)):
+                raise OSError("unsafe bridge path")
+            if candidate == path and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+                raise OSError("unsafe bridge file")
+            if candidate != path and not stat.S_ISDIR(info.st_mode):
+                raise OSError("unsafe bridge directory")
+
+    def _acquire_file_lock(self, path: Path) -> None:
+        flags = (os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0) |
+                 getattr(os, "O_NOINHERIT", 0) | getattr(os, "O_NOFOLLOW", 0))
+        descriptor = os.open(path, flags, 0o600)
         try:
-            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            stream = os.fdopen(descriptor, "r+b")
+        except Exception:
+            os.close(descriptor)
+            raise
+        try:
+            self._check_path(path)
+            opened, current = os.fstat(stream.fileno()), path.lstat()
+            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or
+                    (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino)):
+                raise OSError("unsafe bridge lock")
+            # Locking past EOF is supported by Windows; never write even a
+            # marker into a potentially replaced file. Keep the inode on disk.
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._check_path(path)
+            current = path.lstat()
+            if (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino):
+                raise OSError("bridge lock changed")
+            self._file_lock = stream
+        except Exception:
+            stream.close()
+            raise
+
+    def _write_file(self, port: int) -> None:
+        payload = {"version": DESCRIPTOR_VERSION, "port": int(port),
+                   "token": seal_token(self._token), "pid": os.getpid()}
+        raw = json.dumps(payload).encode("utf-8")
+        path = self.file_path
+        self._check_path(path, missing=True)
+        descriptor, temporary = tempfile.mkstemp(prefix=".record-bridge-", suffix=".tmp", dir=path.parent)
+        tmp = Path(temporary)
+        try:
+            try:
+                stream = os.fdopen(descriptor, "wb")
+            except Exception:
+                os.close(descriptor)
+                raise
+            with stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+                info = os.fstat(stream.fileno())
+            self._check_path(path, missing=True)
             os.replace(tmp, path)
+            self._published = (info.st_dev, info.st_ino, raw)
+            self._published_path = path
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+
+    def _remove_owned_file(self) -> None:
+        published, self._published = self._published, None
+        path, self._published_path = self._published_path, None
+        if published is None or path is None:
+            return
+        try:
+            self._check_path(path)
+            before = path.lstat()
+            if (before.st_dev, before.st_ino) != published[:2]:
+                return
+            with path.open("rb") as stream:
+                opened = os.fstat(stream.fileno())
+                if ((opened.st_dev, opened.st_ino) != published[:2] or
+                        opened.st_nlink != 1 or stream.read(4097) != published[2]):
+                    return
+            self._check_path(path)
+            after = path.lstat()
+            if (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_size) == (
+                    before.st_dev, before.st_ino, before.st_mtime_ns, before.st_size):
+                path.unlink()
         except OSError:
-            _log.warning("写入录制控制桥信息失败")
+            # Unowned/changed/linked files are never removed as cleanup.
+            pass
 
 
 class _ThreadingServer(ThreadingHTTPServer):
@@ -356,6 +498,7 @@ class _DeadlineReader(io.RawIOBase):
 
 
 def _make_handler(bridge: DesktopBridge):
+    session, token = bridge._session, bridge._token
     class Handler(BaseHTTPRequestHandler):
         server_version = "FMJJRecordBridge/1.0"
         protocol_version = "HTTP/1.1"
@@ -404,8 +547,9 @@ def _make_handler(bridge: DesktopBridge):
         def _auth(self) -> bool:
             supplied = self.headers.get("x-bridge-token", "")
             try:
-                return bool(supplied) and bool(bridge._token) and \
-                    secrets.compare_digest(supplied, bridge._token)
+                return (not session.is_set() and session is bridge._session and
+                        bool(bridge._token) and secrets.compare_digest(token, bridge._token) and
+                        bool(supplied) and bool(token) and secrets.compare_digest(supplied, token))
             except TypeError:
                 return False
 
@@ -440,7 +584,7 @@ def _make_handler(bridge: DesktopBridge):
                 self._preflight("/status", "GET")
                 if not self._finish_read():
                     raise _BridgeError("request timeout", 408)
-                self._send(200, bridge.status())
+                self._send(200, bridge.status(_session=session))
             except _BridgeError as exc:
                 self._reject(exc)
 
@@ -460,7 +604,7 @@ def _make_handler(bridge: DesktopBridge):
                 self._send(200, bridge.action(payload.get("platform"),
                                              payload.get("room", ""),
                                              payload.get("action"),
-                                             payload.get("extra")))
+                                             payload.get("extra"), _session=session))
             except _BridgeError as exc:
                 self._reject(exc)
             except (OSError, TimeoutError):
