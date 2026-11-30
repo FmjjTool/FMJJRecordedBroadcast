@@ -56,6 +56,16 @@ def launch(p, headless: bool = True, **kwargs):
     参数与 playwright.chromium.launch 一致（args/timeout/proxy 等透传）。
     三级全失败时抛出最后一次的异常（调用方原有的 except 分支照常工作）。
     """
+    from .component_trust import ComponentTrustError
+    if any(key in kwargs for key in ("executable_path", "channel", "env", "ignore_default_args")):
+        raise ComponentTrustError("浏览器启动参数不能替换可信启动路径，已停止操作")
+    args = kwargs.get("args", [])
+    if not isinstance(args, (list, tuple)) or any(
+            not isinstance(arg, str) or arg not in {
+                "--disable-blink-features=AutomationControlled", "--disable-notifications",
+                "--no-proxy-server", "--no-sandbox", "--disable-dev-shm-usage", "--mute-audio"}
+            for arg in args):
+        raise ComponentTrustError("浏览器启动参数不在已审查范围内，已停止操作")
     ensure_env()
     last_err: Exception | None = None
     for ch in _CHANNELS:

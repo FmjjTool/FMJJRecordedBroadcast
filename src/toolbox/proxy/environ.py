@@ -10,9 +10,9 @@ from __future__ import annotations
 import os
 import threading
 
-_PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+_PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 _NO_PROXY = "NO_PROXY"
-_ALL_KEYS = _PROXY_KEYS + (_NO_PROXY,)
+_ALL_KEYS = _PROXY_KEYS + (_NO_PROXY, "no_proxy")
 _LOOPBACK = "127.0.0.1,localhost,::1"
 
 _lock = threading.RLock()
@@ -31,7 +31,8 @@ def _merge_no_proxy(existing: str) -> str:
 def enable(port: int) -> str:
     """开启程序代理，返回代理地址。重复调用是幂等的。"""
     global _saved, _port
-    port = int(port)
+    if type(port) is not int or not 1024 <= port <= 65535:
+        raise ValueError("代理端口需要在 1024–65535 之间")
     with _lock:
         if _saved is None:
             _saved = {key: os.environ.get(key) for key in _ALL_KEYS}
@@ -39,6 +40,7 @@ def enable(port: int) -> str:
         for key in _PROXY_KEYS:
             os.environ[key] = url
         os.environ[_NO_PROXY] = _merge_no_proxy(_saved.get(_NO_PROXY) or "")
+        os.environ["no_proxy"] = _merge_no_proxy(_saved.get("no_proxy") or "")
         _port = port
         return url
 

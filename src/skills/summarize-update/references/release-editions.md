@@ -29,11 +29,23 @@
 | Playwright headless shell | `browsers/chromium_headless_shell-<rev>/`；frozen 且包内目录存在时 browsers_dir() 选包内，否则用户 LocalAppData | 只放 headless shell，不放完整 Chromium 或浏览器 profile；启动前设置 PLAYWRIGHT_BROWSERS_PATH |
 | 本地转写程序 | `models/whisper-faster.exe` | 从可信的纯程序文件准备，不整目录复制用户 models |
 | 转写模型 | `models/faster-whisper-base/`；build.py 的 `WHISPER_MODELS` 当前仅 base | 仅打指定 base；small/medium/large 按需，不因本机已下载而带入 |
-| CLIP 图识别 | `models/clip/*.onnx`；image_embedding.py 配置路径 → 包内模型 → `config/models` | 隔离且无自定义路径时证明命中包内模型 |
+| CLIP 图识别 | 形态约定目录为 `models/clip/`；当前 image_embedding.py 只使用用户显式选择的本地 ONNX，不自动挑选包内或默认目录未知模型 | 恢复自动发现前，建立固定可信清单并在每次加载前复验；当前不表示包内模型已可自动使用 |
 | 抖音签名 node | Playwright driver 自带 node.exe；multi_downloader._find_node() 为 PATH → driver → 常规/宿主安装位 | 复用已有 driver node，不额外塞 `bin/node/node.exe`；内置 node 不含 npm，不能当作资料站前端构建环境 |
 | 7-Zip | 既有 `_internal/toolbox/bin` 资源 | 保持既有 ADD_DATA 与第三方声明 |
 
 运行时当前只自动尝试系统Edge → Chrome；缺少可信清单的headless自动下载及未验证旧缓存执行已暂停。上表的包内浏览器目录是既有形态契约，不能据目录存在恢复该执行路径。恢复必须先完成固定可信清单、执行校验及隔离兼容验收，并核对共享影响授权。
+
+## FULL 解除拒绝的必要门禁（SEC-16，尚未完成）
+
+以下项目全部具有证据后，才可另行恢复准备、装配与构建；保留 `--prepare-full` / `--edition full` 命令不代表已放行。
+
+1. **CLIP 清单**：从发布者固定不可变 revision 的元数据独立取得精确文件名、长度、SHA-256、许可及所需外置权重闭包，审查后写入源码清单。镜像、自有缓存或下载后自行计算的摘要不能充当来源凭据。当前未取得本轮可验的发布者清单；推荐下载与未知默认模型自动选择继续拒绝。
+2. **浏览器清单**：明确与生产锁定 Playwright 匹配的 revision、平台及架构；核对浏览器 ZIP 的独立可信长度/hash，以及解压后的执行文件、DLL、资源和许可闭包。Playwright wheel 校验不认证另行下载的浏览器 ZIP；缺任一项不得执行旧缓存，也不能通过 executable_path / channel / env / ignore_default_args 或额外命令行参数绕过统一启动约束。
+3. **下载与装配**：在独立空缓存下验证固定来源、TLS、DNS/重定向边界、总时限、字节上限、取消、损坏/截断、链接/路径逃逸与失败不覆盖；在复制宿主组件或清理构建目录前核验完整分发清单，不复制宿主缓存凑齐文件。
+4. **实际功能**：干净 Windows 中验证离线首次启动、只读安装位置、浏览器所需采集、CLIP 真实图片编码、FFmpeg/转写/签名等原生功能；对本次影响的真实平台与八模块范围先核对授权。假模型、mock driver、假内核和静态检查只能证明对应拒绝/接线，不能代替真实运行验收。
+5. **许可与产物**：逐项审查本次固定组件许可和分发要求，完成实际标准/FULL 构建、整包隐私扫描、无用户配置/profile/日志/可选 LLM 的检查，以及版本/形态/升级保留验证；记录最终产物字节与 SHA-256。没有实际产物则不得宣称发行验收通过。
+
+2026-11-30 本轮只验证了 FULL 准备、装配与 CLI（包括 `--skip-build`）在危险副作用前拒绝；未解除门禁、未复制或构建发行产物。
 
 ## 当前实现的验收风险
 

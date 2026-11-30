@@ -82,16 +82,15 @@ def find_model_files(root: Path | None = None) -> list[Path]:
 
 
 def resolve_model_path(configured: str = "") -> Path | None:
-    """配置路径有效时优先使用，其次包内模型（FULL 版），最后用户模型目录。"""
+    """Only an explicitly selected local model is usable without publisher pins."""
     text = str(configured or "").strip()
     if text:
         path = Path(text).expanduser()
         if path.is_file() and path.suffix.lower() == ".onnx":
             return path
-    files = find_model_files(bundled_model_dir())
-    if not files:
-        files = find_model_files()
-    return files[0] if files else None
+    # A bundled/cache filename is not a trust decision. Do not silently load a
+    # different model when an explicit selection has disappeared or was changed.
+    return None
 
 
 def model_status(configured: str = "") -> dict:
@@ -102,7 +101,7 @@ def model_status(configured: str = "") -> dict:
     path = resolve_model_path(configured)
     if path is None:
         return {"ready": False, "path": "", "size": 0,
-                "reason": "未找到 ONNX 模型，请先下载并放入模型目录"}
+                "reason": "推荐模型尚缺可信清单，请选择自行持有的本地 ONNX 模型"}
     try:
         size = int(path.stat().st_size)
     except OSError:

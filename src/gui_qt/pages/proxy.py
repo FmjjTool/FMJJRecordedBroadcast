@@ -22,6 +22,7 @@ from gui_qt.row_widgets import ToggleSwitch
 from gui_qt.toolbox_common import ElidedLabel, ToolSectionCard
 from toolbox.proxy import core as proxy_core
 from toolbox.proxy import environ, provider, settings
+from toolbox.proxy.core import ProxyError, port_free
 
 
 class ProxyPage(BasePage):
@@ -93,7 +94,7 @@ class ProxyPage(BasePage):
         self.core_path = ElidedLabel("", role="caption")
         path_row.addWidget(self.core_path, 1)
         pick_btn = QPushButton("选择内核")
-        pick_btn.setToolTip("指定已有的 mihomo 内核文件（例如随其他客户端安装的）")
+        pick_btn.setToolTip("仅验证全局设置安装的固定版本，不执行其它自定义位置的内核")
         pick_btn.clicked.connect(self._pick_core)
         path_row.addWidget(pick_btn)
         refresh_btn = QPushButton("重新检测")
@@ -143,6 +144,7 @@ class ProxyPage(BasePage):
         url_row = QHBoxLayout()
         url_row.setSpacing(8)
         self.sub_entry = QLineEdit()
+        self.sub_entry.setEchoMode(QLineEdit.Password)
         self.sub_entry.setPlaceholderText("订阅链接（https://…），留空表示使用本地配置")
         url_row.addWidget(self.sub_entry, 1)
         sub_btn = QPushButton("导入订阅")
@@ -221,12 +223,12 @@ class ProxyPage(BasePage):
         return card
 
     def _build_log_card(self) -> ToolSectionCard:
-        card = self._card("运行日志", "内核最近输出的内容（最多显示最后一段）。", "document")
+        card = self._card("运行日志", "内核原始输出可能含订阅与节点信息，操作结果请查看本页状态。", "document")
         layout = card.content_layout
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumHeight(132)
-        self.log_view.setPlaceholderText("内核还没有输出")
+        self.log_view.setPlaceholderText("不记录内核原始输出")
         self.log_view.setStyleSheet("font-family: Consolas, 'Cascadia Mono', monospace;"
                                     "font-size: 11px;")
         layout.addWidget(self.log_view)
@@ -288,8 +290,6 @@ class ProxyPage(BasePage):
             self.mode_combo.blockSignals(True)
             self.mode_combo.setCurrentIndex(index)
             self.mode_combo.blockSignals(False)
-        if not self.sub_entry.text().strip() and cfg.get("provider_kind") == "url":
-            self.sub_entry.setText(str(cfg.get("provider_url") or ""))
         self.sub_entry.setPlaceholderText(
             "订阅链接（https://…），留空表示使用本地配置"
             if cfg.get("provider_kind") != "url"
@@ -308,13 +308,16 @@ class ProxyPage(BasePage):
     def _refresh_status(self):
         status = proxy_core.status()
         running = bool(status["running"])
+        cleanup_incomplete = bool(status.get("cleanup_incomplete"))
         self.core_state.setText(
+            "代理进程树回收状态未确认，已阻止再次启动" if cleanup_incomplete else
             f"运行中 · {status['version'] or '版本未知'} · PID {status['pid']}"
             if running else "未启动")
         self.core_state.setForegroundRole(
+            QPalette.BrightText if cleanup_incomplete else
             QPalette.LinkVisited if running else QPalette.PlaceholderText)
         self.core_path.setText(status["core_path"] or "未找到内核文件")
-        self.start_btn.setEnabled(not running and not self._busy)
+        self.start_btn.setEnabled(not running and not cleanup_incomplete and not self._busy)
         self.stop_btn.setEnabled(running and not self._busy)
         self.port_save_btn.setEnabled(not running and not self._busy)
         if environ.is_enabled() and not running:
@@ -324,7 +327,7 @@ class ProxyPage(BasePage):
             self._hint(self.proxy_state, environ.describe(),
                        "success" if environ.is_enabled() else "muted")
         self.proxy_switch.set_state(environ.is_enabled())
-        self.proxy_switch.setEnabled(not self._busy)
+        self.proxy_switch.setEnabled(not cleanup_incomplete and not self._busy)
         self.delay_btn.setEnabled(running and not self._busy)
         self.fast_btn.setEnabled(running and not self._busy)
         self.node_combo.setEnabled(running and not self._busy)
@@ -340,8 +343,6 @@ class ProxyPage(BasePage):
         info = provider.summary()
         if info["kind"] == "url":
             self.provider_path.setText("当前使用订阅链接")
-            if info.get("url"):
-                self.sub_entry.setText(info["url"])
         else:
             self.provider_path.setText(info.get("path") or "未导入本地配置")
             if settings.load().get("provider_kind") != "url":
@@ -352,13 +353,9 @@ class ProxyPage(BasePage):
                    "success" if info["ready"] else "muted")
 
     def _refresh_log(self):
-        path = settings.log_path()
-        try:
-            data = path.read_bytes()[-4000:]
-        except OSError:
-            data = b""
-        text = data.decode("utf-8", errors="replace").strip()
-        self.log_view.setPlainText(text)
+        # Historical core logs may contain subscription/node secrets. Do not
+        # read, migrate, rewrite or display them; new core output is discarded.
+        self.log_view.setPlainText("为保护订阅与节点信息，不记录或显示内核原始输出；操作结果见本页状态。")
         bar = self.log_view.verticalScrollBar()
         bar.setValue(bar.maximum())
 
@@ -446,9 +443,13 @@ class ProxyPage(BasePage):
             self, "选择 mihomo 内核", "", "可执行文件 (*.exe)")
         if not path:
             return
-        settings.update(core_path=path)
+        try:
+            proxy_core._require_core(path)
+        except ProxyError as exc:
+            self.app.toast(str(exc), "error")
+            return
         self._refresh_all()
-        self.app.toast("已记录内核位置", "success")
+        self.app.toast("已校验受控目录内的固定版本内核", "success")
 
     def _save_ports(self):
         mixed = int(self.mixed_spin.value())
@@ -456,7 +457,7 @@ class ProxyPage(BasePage):
         if mixed == api:
             self.app.toast("混合端口与控制端口不能相同", "warning")
             return
-        if not proxy_core.port_free(mixed) or not proxy_core.port_free(api):
+        if not port_free(mixed) or not port_free(api):
             self.app.toast("端口已被占用，请换一组", "warning")
             return
         settings.update(mixed_port=mixed, api_port=api)
@@ -473,7 +474,7 @@ class ProxyPage(BasePage):
         self._set_busy(True)
 
         def work():
-            cfg = settings.update(provider_kind="file", provider_url="")
+            cfg = settings.load()
             info = provider.import_local(path, cfg)
             if proxy_core.is_running():
                 proxy_core.reload()
@@ -504,7 +505,7 @@ class ProxyPage(BasePage):
         self._set_busy(True)
 
         def work():
-            cfg = settings.update(provider_kind="url", provider_url=url)
+            cfg = settings.load()
             provider.set_subscription(url, cfg)
             if proxy_core.is_running():
                 proxy_core.reload()
@@ -517,7 +518,8 @@ class ProxyPage(BasePage):
                 self.app.toast(f"订阅导入失败：{err}", "error")
                 return
             self._refresh_provider()
-            self.app.toast("订阅已保存，内核会按链接拉取节点", "success")
+            self.sub_entry.clear()
+            self.app.toast("订阅已保存，启动或重新加载时验证内容", "success")
             if proxy_core.is_running():
                 QTimer.singleShot(1800, self._load_nodes)
 
@@ -579,7 +581,7 @@ class ProxyPage(BasePage):
         def work():
             data = proxy_core.delay_all()
             if not data:
-                raise proxy_core.ProxyError("没有可用的节点")
+                raise ProxyError("没有可用的节点")
             fastest = min(data, key=lambda name: data[name] or 10 ** 6)
             proxy_core.select(fastest)
             return fastest, data[fastest]

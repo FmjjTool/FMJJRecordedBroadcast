@@ -1,22 +1,23 @@
 """程序内代理设置（唯一写入方：config/proxy/settings.json）。
 
 只保存「怎么启动内核」与「用哪个提供商」，不保存节点凭据本身：
-提供商内容落在 config/proxy/provider.yaml，订阅链接由内核自己下载到
-config/proxy/providers/。所有文件都在 config/（gitignore）下，不进仓库。
+提供商内容落在 config/proxy/provider.yaml，HTTPS 订阅由程序有界校验后
+生成静态运行快照。所有文件都在 config/（gitignore）下，不进仓库。
 """
 
 from __future__ import annotations
 
-import secrets
+import json
+import re
 from pathlib import Path
 
-from toolbox.config_manager import get_config_dir
-from toolbox.durable_io import atomic_write_json
+from toolbox.config_manager import get_config_dir_readonly as get_config_dir
+from . import storage
 
 SCHEMA_VERSION = 1
 DEFAULT_MIXED_PORT = 7897
 DEFAULT_API_PORT = 9097
-DEFAULT_TEST_URL = "http://www.gstatic.com/generate_204"
+DEFAULT_TEST_URL = "https://www.gstatic.com/generate_204"
 GROUP_NAME = "程序代理"
 MODES = ("rule", "global", "direct")
 MODE_LABELS = {"rule": "规则", "global": "全局", "direct": "直连"}
@@ -26,21 +27,17 @@ PROVIDER_KINDS = ("file", "url")
 
 
 def proxy_dir() -> Path:
-    path = get_config_dir() / "proxy"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return storage.checked(get_config_dir() / "proxy", directory=True)
 
 
 def bin_dir() -> Path:
     path = proxy_dir() / "bin"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return storage.checked(path, directory=True)
 
 
 def providers_dir() -> Path:
     path = proxy_dir() / "providers"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    return storage.checked(path, directory=True)
 
 
 def settings_path() -> Path:
@@ -77,6 +74,10 @@ def defaults() -> dict:
 
 
 def _to_port(value, fallback: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return fallback
+    if isinstance(value, str) and not re.fullmatch(r"[0-9]{1,5}", value):
+        return fallback
     try:
         port = int(value)
     except (TypeError, ValueError):
@@ -90,11 +91,11 @@ def normalize(raw: dict | None) -> dict:
     if isinstance(raw, dict):
         data.update({k: v for k, v in raw.items() if k in data})
     data["version"] = SCHEMA_VERSION
-    data["enabled"] = bool(data.get("enabled"))
+    data["enabled"] = data.get("enabled") is True
     data["mixed_port"] = _to_port(data.get("mixed_port"), DEFAULT_MIXED_PORT)
     data["api_port"] = _to_port(data.get("api_port"), DEFAULT_API_PORT)
     if data["api_port"] == data["mixed_port"]:
-        data["api_port"] = DEFAULT_API_PORT
+        data["api_port"] = DEFAULT_API_PORT if data["mixed_port"] != DEFAULT_API_PORT else DEFAULT_API_PORT + 1
     if str(data.get("mode")) not in MODES:
         data["mode"] = "rule"
     if str(data.get("provider_kind")) not in PROVIDER_KINDS:
@@ -108,25 +109,21 @@ def normalize(raw: dict | None) -> dict:
 
 
 def load() -> dict:
-    import json
-
     path = settings_path()
     raw = None
-    if path.is_file():
-        try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            raw = None
-    data = normalize(raw)
-    if not data["secret"]:
-        data["secret"] = secrets.token_hex(16)
-        save(data)
-    return data
+    try:
+        raw = json.loads(storage.read(path, 65536))
+    except FileNotFoundError:
+        pass
+    except (ValueError, storage.StorageError):
+        raise storage.StorageError("代理设置无法安全读取，请检查配置后重试") from None
+    # Detection must not create config or persist a control-session secret.
+    return normalize(raw)
 
 
 def save(data: dict) -> dict:
     data = normalize(data)
-    atomic_write_json(settings_path(), data)
+    storage.write(settings_path(), json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8"), 65536)
     return data
 
 

@@ -34,27 +34,38 @@ def program_proxy_url() -> str:
 
 def enable() -> dict:
     """启动内核并让本程序请求走它；失败抛 ProxyError/ProviderError。"""
-    cfg = settings.load()
-    status = core.start()
-    url = environ.enable(cfg["mixed_port"])
-    settings.update(enabled=True)
-    return {**status, "proxy_url": url}
+    with core._lock:
+        already_running, already_enabled = core.is_running(), environ.is_enabled()
+        try:
+            status = core.start()
+            if core._cfg is None or not core.is_running():
+                raise ProxyError("代理内核未就绪，请重试")
+            url = environ.enable(core._cfg["mixed_port"])
+            settings.update(enabled=True)
+            return {**status, "proxy_url": url}
+        except Exception:
+            if not already_enabled:
+                environ.disable()
+            if not already_running:
+                core.stop()
+            raise
 
 
 def disable() -> dict:
     """关闭程序代理并停止内核（幂等）。"""
-    environ.disable()
-    core.stop()
-    settings.update(enabled=False)
-    return core.status()
+    with core._lock:
+        environ.disable()
+        core.stop()
+        settings.update(enabled=False)
+        return core.status()
 
 
 def bootstrap() -> None:
     """启动时若上次是启用状态，在后台恢复内核与代理，不阻塞界面。"""
     try:
         cfg = settings.load()
-    except Exception as exc:  # 配置损坏不应阻止主程序启动
-        _log.warning("代理设置读取失败：%s", exc)
+    except Exception:  # 配置损坏不应阻止主程序启动
+        _log.warning("代理设置读取失败，未恢复程序代理")
         return
     if not cfg.get("enabled"):
         return
@@ -63,8 +74,8 @@ def bootstrap() -> None:
         try:
             enable()
             _log.info("程序代理已恢复：%s", environ.url())
-        except Exception as exc:
-            _log.warning("程序代理恢复失败：%s", exc)
+        except Exception:
+            _log.warning("程序代理恢复失败，请检查组件与提供商配置")
 
     threading.Thread(target=work, name="proxy-bootstrap", daemon=True).start()
 
@@ -74,5 +85,5 @@ def shutdown() -> None:
     try:
         environ.disable()
         core.stop()
-    except Exception as exc:
-        _log.warning("程序代理收尾失败：%s", exc)
+    except Exception:
+        _log.warning("程序代理收尾未完成，请检查受控子任务状态")

@@ -10,21 +10,16 @@
 
 from __future__ import annotations
 
-import json
 import os
+import secrets
 import socket
 import subprocess
-import sys
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from pathlib import Path
 
-from toolbox import process_tree
-
-from . import environ, install, provider, settings
+from . import environ, install, network, process, provider, settings
 
 
 class ProxyError(RuntimeError):
@@ -32,21 +27,14 @@ class ProxyError(RuntimeError):
 
 
 def port_free(port: int, host: str = "127.0.0.1") -> bool:
+    if type(port) is not int or not 1024 <= port <= 65535 or host != "127.0.0.1":
+        return False
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             probe.settimeout(0.5)
             return probe.connect_ex((host, int(port))) != 0
     except OSError:
         return False
-
-
-def _tail(path: Path, limit: int = 1200) -> str:
-    try:
-        data = path.read_bytes()
-    except OSError:
-        return ""
-    text = data[-limit:].decode("utf-8", errors="replace").strip()
-    return text
 
 
 class MihomoCore:
@@ -57,6 +45,8 @@ class MihomoCore:
         self._log = None
         self._version = ""
         self._group = ""
+        self._cfg: dict | None = None
+        self._uncertain = False
 
     # ---------- 内核文件 ----------
 
@@ -115,55 +105,69 @@ class MihomoCore:
             "core_path": str(core) if core else "",
             "group": self._group,
             "proxy_url": environ.url(),
+            "cleanup_incomplete": self._uncertain,
         }
 
     # ---------- 本地控制接口 ----------
 
     def _api(self, method: str, path: str, body: dict | None = None,
              params: dict | None = None, timeout: float = 4.0):
-        cfg = settings.load()
-        url = f"http://127.0.0.1:{int(cfg['api_port'])}{path}"
-        if params:
-            url += "?" + urllib.parse.urlencode(params)
-        payload = json.dumps(body).encode("utf-8") if body is not None else None
-        request = urllib.request.Request(url, data=payload, method=method)
-        request.add_header("Authorization", f"Bearer {cfg['secret']}")
-        if payload is not None:
-            request.add_header("Content-Type", "application/json")
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        try:
-            with opener.open(request, timeout=timeout) as response:
-                raw = response.read()
-        except urllib.error.HTTPError as exc:
-            detail = ""
+        with self._lock:
+            if self._uncertain or not self.is_running() or self._cfg is None:
+                raise ProxyError("本程序没有正在运行的受控代理，请先启动内核")
+            allowed = False
+            if method == "GET" and path in ("/version", "/proxies"):
+                allowed = body is None and not params
+            elif method == "GET" and path == "/group/" + urllib.parse.quote(self._group, safe="") + "/delay":
+                allowed = (body is None and isinstance(params, dict)
+                           and set(params) == {"url", "timeout"} and params["url"] == settings.DEFAULT_TEST_URL
+                           and type(params["timeout"]) is int and 100 <= params["timeout"] <= 10000)
+            elif method == "PUT" and path == "/proxies/" + urllib.parse.quote(self._group, safe=""):
+                allowed = isinstance(body, dict) and set(body) == {"name"} and provider._name(body["name"]) and not params
+            elif method == "PATCH" and path == "/configs":
+                allowed = isinstance(body, dict) and set(body) == {"mode"} and body["mode"] in settings.MODES and not params
+            elif method == "PUT" and path == "/configs":
+                allowed = (body == {"force": True, "path": str(settings.runtime_path())}
+                           and params == {"force": "true"})
+            if not allowed:
+                raise ProxyError("代理控制操作或参数未通过安全校验，已停止操作")
+            if params:
+                path += "?" + urllib.parse.urlencode(params)
             try:
-                detail = exc.read().decode("utf-8", errors="replace")[:120]
-            except Exception:
-                pass
-            raise ProxyError(f"内核接口返回 HTTP {exc.code}{('：' + detail) if detail else ''}") from exc
-        except Exception as exc:
-            raise ProxyError(f"内核接口不可用：{exc}") from exc
-        if not raw:
-            return {}
-        try:
-            return json.loads(raw.decode("utf-8"))
-        except ValueError as exc:
-            raise ProxyError("内核接口返回了无法解析的内容") from exc
+                return network.controller(self._cfg["api_port"], self._cfg["secret"], method,
+                                          path, body=body, timeout=timeout)
+            except network.NetworkError as exc:
+                raise ProxyError(str(exc)) from None
 
-    def version(self) -> str:
-        info = self._api("GET", "/version", timeout=2.0)
-        self._version = str(info.get("version") or "")
+    def version(self, *, timeout: float = 2.0) -> str:
+        info = self._api("GET", "/version", timeout=timeout)
+        value = info.get("version")
+        if value not in (install.CORE_VERSION, install.CORE_VERSION.removeprefix("v")):
+            raise ProxyError("代理控制服务版本与受信任内核不符，已停止操作")
+        self._version = value
         return self._version
 
     def proxies(self) -> dict:
         data = self._api("GET", "/proxies")
-        proxies = data.get("proxies") or {}
-        return proxies if isinstance(proxies, dict) else {}
+        proxies = data.get("proxies")
+        if not isinstance(proxies, dict) or len(proxies) > 512:
+            raise ProxyError("代理节点响应格式或数量不合法，已停止操作")
+        result = {}
+        for name, item in proxies.items():
+            if not provider._name(name) or not isinstance(item, dict):
+                raise ProxyError("代理节点响应格式不合法，已停止操作")
+            kind, now, nodes = item.get("type", ""), item.get("now", ""), item.get("all", [])
+            if (not isinstance(kind, str) or len(kind) > 32 or not isinstance(now, str)
+                    or now and not provider._name(now) or not isinstance(nodes, list)
+                    or len(nodes) > 256 or any(not provider._name(node) for node in nodes)):
+                raise ProxyError("代理节点响应格式不合法，已停止操作")
+            result[name] = {"type": kind, "now": now, "all": nodes}
+        return result
 
     def group_name(self) -> str:
         if self._group:
             return self._group
-        cfg = settings.load()
+        cfg = self._cfg or {}
         proxies = self.proxies()
         group = str(cfg.get("group") or "")
         if group and group in proxies:
@@ -185,13 +189,18 @@ class MihomoCore:
         return {"name": group, "now": str(item.get("now") or ""), "all": nodes}
 
     def select(self, node: str) -> None:
-        group = self.group_name()
+        info = self.group_info()
+        group = info["name"]
         if not group:
             raise ProxyError("没有可切换节点的策略组")
+        if not provider._name(node) or node not in info["all"]:
+            raise ProxyError("所选节点不属于当前策略组，已停止操作")
         self._api("PUT", "/proxies/" + urllib.parse.quote(group, safe=""),
                   body={"name": str(node)})
 
     def delay_all(self, timeout_ms: int = 5000) -> dict:
+        if type(timeout_ms) is not int or not 100 <= timeout_ms <= 10000:
+            raise ProxyError("测速时限需要在 100–10000 毫秒之间")
         group = self.group_name()
         if not group:
             raise ProxyError("没有可测速的策略组")
@@ -201,8 +210,10 @@ class MihomoCore:
             params={"url": settings.DEFAULT_TEST_URL, "timeout": int(timeout_ms)},
             timeout=max(6.0, timeout_ms / 1000 + 3),
         )
-        return {str(k): int(v) for k, v in (data or {}).items()
-                if isinstance(v, (int, float))}
+        if len(data) > 256 or any(not provider._name(k) or type(v) is not int or not 0 <= v <= 30000
+                                  for k, v in data.items()):
+            raise ProxyError("代理测速响应格式不合法，已停止操作")
+        return data
 
     def set_mode(self, mode: str) -> None:
         if mode not in settings.MODES:
@@ -210,115 +221,121 @@ class MihomoCore:
         self._api("PATCH", "/configs", body={"mode": mode})
 
     def reload(self) -> None:
-        path, group = provider.build_runtime()
-        self._group = group
-        self._api("PUT", "/configs", body={"force": True, "path": str(path)},
-                  params={"force": "true"})
+        with self._lock:
+            if self._uncertain or not self.is_running() or self._cfg is None:
+                raise ProxyError("本程序没有正在运行的受控代理，请先启动内核")
+            cfg = settings.load()
+            for key in ("api_port", "mixed_port", "secret"):
+                cfg[key] = self._cfg[key]
+            path, group = provider.build_runtime(cfg)
+            self._api("PUT", "/configs", body={"force": True, "path": str(path)},
+                      params={"force": "true"})
+            self._group = group
 
     def check_exit(self, timeout: float = 10.0) -> str:
         """通过本程序代理访问出口 IP，验证链路真的通了。"""
-        proxy_url = environ.url()
-        if not proxy_url:
-            raise ProxyError("程序代理未启用，请先打开开关")
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url}))
-        request = urllib.request.Request(
-            "https://api.ipify.org?format=json",
-            headers={"User-Agent": "FengMingToolbox/proxy-check"})
-        try:
-            with opener.open(request, timeout=timeout) as response:
-                data = json.loads(response.read().decode("utf-8", errors="replace"))
-            ip = str(data.get("ip") or "")
-        except Exception as exc:
-            raise ProxyError(f"经代理访问失败：{exc}") from exc
-        if not ip:
-            raise ProxyError("代理已连通，但没有拿到出口地址")
-        return ip
+        with self._lock:
+            if (self._uncertain or not self.is_running() or self._cfg is None or
+                    environ.url() != f"http://127.0.0.1:{self._cfg['mixed_port']}"):
+                raise ProxyError("受控程序代理未启用，请先打开开关")
+            try:
+                return network.exit_ip(self._cfg["mixed_port"], timeout=timeout)
+            except network.NetworkError as exc:
+                raise ProxyError(str(exc)) from None
 
     # ---------- 启停 ----------
 
     def start(self) -> dict:
         with self._lock:
+            if self._uncertain:
+                raise ProxyError("上次代理进程树回收状态未确认，已停止新的启动")
             if self.is_running():
-                try:
-                    self.version()
-                except ProxyError:
-                    pass
+                self.version()
                 return self.status()
             # Enforce independently of resolve_core/status or the calling UI,
             # before settings/runtime/log creation. Never stop an existing core.
             core = self._require_core()
             cfg = settings.load()
+            cfg["secret"] = secrets.token_hex(32)  # Fresh identity for this owned process only.
             if not port_free(cfg["mixed_port"]) or not port_free(cfg["api_port"]):
                 raise ProxyError(
                     f"端口被占用：混合端口 {cfg['mixed_port']}、控制端口 {cfg['api_port']}，"
                     "请在页面里换一组端口后重试")
             runtime, group = provider.build_runtime(cfg)
-            log_path = settings.log_path()
-            try:
-                self._log = open(log_path, "ab")
-            except OSError as exc:
-                raise ProxyError(f"打开内核日志失败：{exc.strerror or '磁盘不可写'}") from exc
-            child_env = os.environ.copy()
-            for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
-                        "http_proxy", "https_proxy", "all_proxy"):
-                child_env.pop(key, None)
-            flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+            child_env = {key: value for key, value in os.environ.items() if key.upper() in
+                         {"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LOCALAPPDATA", "APPDATA",
+                          "USERPROFILE", "PROGRAMDATA", "COMSPEC", "PATHEXT"}}
             try:
                 # Preparation can take time; rehash immediately before launch.
                 core = self._require_core(core)
-                proc = subprocess.Popen(
+                proc, job = process.start(
                     [str(core), "-d", str(settings.proxy_dir()), "-f", str(runtime)],
-                    stdout=self._log, stderr=self._log, stdin=subprocess.DEVNULL,
-                    creationflags=flags, env=child_env,
-                    cwd=str(settings.proxy_dir()),
+                    env=child_env, cwd=str(settings.proxy_dir()),
                 )
             except ProxyError:
                 self._close_log()
                 raise
-            except OSError as exc:
+            except process.ProcessError as exc:
                 self._close_log()
-                raise ProxyError(f"启动内核失败：{exc}") from exc
+                self._uncertain = exc.cleanup_incomplete
+                raise ProxyError(str(exc)) from None
             self._proc = proc
             self._group = group
-            self._job = process_tree.create_kill_job()
-            if self._job:
-                process_tree.assign_job(self._job, proc)
-            deadline = time.time() + 15
-            while time.time() < deadline:
+            self._job, self._cfg = job, dict(cfg)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
                 if proc.poll() is not None:
-                    detail = _tail(log_path) or "进程已退出"
                     self._cleanup_process()
-                    raise ProxyError(f"内核启动失败：{detail}")
+                    raise ProxyError("代理内核提前退出，请检查提供商配置后重试")
                 try:
-                    self.version()
-                    return self.status()
+                    self.version(timeout=min(2.0, max(.001, deadline-time.monotonic())))
                 except ProxyError:
                     time.sleep(0.3)
+                    continue
+                try:
+                    threading.Thread(target=self._watch, args=(proc,), name="proxy-owned", daemon=True).start()
+                    return self.status()
+                except Exception:
+                    self._cleanup_process()
+                    raise ProxyError("代理监护任务未能启动，已停止本次内核") from None
             self._cleanup_process()
-            detail = _tail(log_path)
-            raise ProxyError("内核启动超时" + (f"：{detail}" if detail else "，请检查端口与提供商配置"))
+            raise ProxyError("代理内核启动超时，请检查端口与提供商配置")
+
+    def _watch(self, proc):
+        wait_failed = False
+        try:
+            proc.wait()
+        except Exception:
+            wait_failed = True
+        with self._lock:
+            if self._proc is proc:
+                environ.disable()
+                self._uncertain = self._uncertain or wait_failed
+                try:
+                    self._cleanup_process()
+                except ProxyError:
+                    pass  # State remains explicitly blocked; never emit raw child output.
 
     def stop(self) -> None:
         with self._lock:
+            environ.disable()
             self._cleanup_process()
+            if self._uncertain:
+                raise ProxyError("代理进程树回收状态未确认，请检查本次操作状态")
 
     def _cleanup_process(self) -> None:
         proc, job = self._proc, self._job
+        self._job = None  # A job handle is consumed at most once, including failures.
+        try:
+            process.stop(proc, job)
+        except process.ProcessError as exc:
+            self._uncertain = True
+            raise ProxyError(str(exc)) from None
         self._proc = None
         self._job = None
         self._version = ""
-        if job:
-            process_tree.terminate_job(job)
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+        self._cfg = None
+        self._group = ""
         self._close_log()
 
     def _close_log(self) -> None:
