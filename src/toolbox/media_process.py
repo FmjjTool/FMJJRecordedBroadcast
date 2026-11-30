@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 
 from .subprocess_guard import ProcessError, run
+from .media_runtime import verify_media_executable
 
 
 def _local_path(value, *, exists):
@@ -61,5 +62,8 @@ def media_command(cmd, *, probe=False, stdin=False):
 
 
 def run_media(cmd, *, probe=False, timeout=3600, **kwargs):
-    return run(media_command(cmd, probe=probe, stdin=kwargs.get('input') is not None),
-               timeout=timeout, **kwargs)
+    command = media_command(cmd, probe=probe, stdin=kwargs.get('input') is not None)
+    command[0] = verify_media_executable(command[0], probe=probe)
+    if not probe and '-nostdin' not in command:
+        command.insert(1, '-nostdin')
+    return run(command, timeout=timeout, **kwargs)

@@ -378,7 +378,7 @@ class GlobalSettingsPage(BasePage):
         ff_row = QHBoxLayout()
         self.ffmpeg_entry = QLineEdit()
         self.ffmpeg_entry.setPlaceholderText(
-            "留空 = 自动使用系统 PATH；也可填 ffmpeg 所在目录或 ffmpeg.exe 完整路径")
+            "仅使用已校验固定版本；可填受控安装目录或 ffmpeg.exe 完整路径")
         ff_row.addWidget(self.ffmpeg_entry, 1)
         ff_row.addWidget(self._btn("浏览...", self._browse_ffmpeg))
         ff_row.addWidget(self._btn("保存", self._save_ffmpeg))
@@ -1342,9 +1342,7 @@ class GlobalSettingsPage(BasePage):
 
     def _check_ffmpeg(self):
         try:
-            import subprocess
-            subprocess.run([find_ffmpeg_exe(), "-version"], capture_output=True, timeout=3)
-            return True
+            return self._probe_tool(find_ffmpeg_exe())[0]
         except Exception:
             return False
 
@@ -1353,19 +1351,14 @@ class GlobalSettingsPage(BasePage):
     def _update_ffmpeg_status(self):
         invalidate_ffmpeg_cache()
         exe = find_ffmpeg_exe()
-        if exe == "ffmpeg":
+        if not exe:
             self.ffmpeg_status.setText(
-                "未找到 ffmpeg：转换 / 音频提取 / 版权写入 / 直播录制将不可用，"
-                "请安装后加入系统 PATH，或在上方指定位置")
+                "FFmpeg 未通过固定版本校验：媒体处理不可用，"
+                "请在运行环境与组件中安装固定版本，并保留校验用安装包")
             self.ffmpeg_status.setStyleSheet("color: palette(bright-text); font-size: 11px;")
             return
-        import shutil
-        src = "系统 PATH"
-        which = shutil.which("ffmpeg")
-        if not (which and os.path.normcase(os.path.abspath(exe))
-                == os.path.normcase(os.path.abspath(which))):
-            src = "自定义位置"
-        self.ffmpeg_status.setText(f"当前使用（{src}）: {exe}")
+        from toolbox.component_assets import FFMPEG_ARCHIVE
+        self.ffmpeg_status.setText(f"已校验固定 FFmpeg 版本：{FFMPEG_ARCHIVE.version}")
         self.ffmpeg_status.setStyleSheet("color: palette(link-visited); font-size: 11px;")
 
     def _browse_ffmpeg(self):
@@ -1888,16 +1881,25 @@ class GlobalSettingsPage(BasePage):
         版本号只取首行 "version" 后的一个词（如 6.1.1 / 9.0-full_build-www.gyan.dev），
         避免整行截断后出现 "…Copyright (c) 2" 这类残缺串。
         """
-        import subprocess
         try:
-            r = subprocess.run([exe, "-version"], capture_output=True, timeout=3, text=True)
+            from toolbox.media_runtime import verify_media_executable
+            from toolbox.subprocess_guard import run
+            name = Path(exe).name.lower()
+            if name not in ("ffmpeg.exe", "ffprobe.exe"):
+                return False, "", ""
+            verified = verify_media_executable(exe, probe=name == "ffprobe.exe")
+            r = run([verified, "-version"], capture_output=True, timeout=3, text=True,
+                    max_output_bytes=64 * 1024, check=True)
         except Exception:
             return False, "", ""
         if r.returncode != 0:
             return False, "", ""
-        head = (r.stdout or "").splitlines()[0] if r.stdout else ""
-        m = re.search(r"version\s+(\S+)", head)
-        return True, (m.group(1) if m else head[:40]), head
+        lines = (r.stdout or "").splitlines()
+        head = lines[0] if lines else ""
+        m = re.match(r"(?:ffmpeg|ffprobe) version ([A-Za-z0-9][A-Za-z0-9._+-]{0,95})(?:\s|$)", head)
+        if not m:
+            return False, "", ""
+        return True, m.group(1), Path(exe).stem + " version " + m.group(1)
 
     def _check_ffmpeg_detail(self):
         ok, ver, _head = self._probe_tool(find_ffmpeg_exe())
@@ -2417,15 +2419,13 @@ class GlobalSettingsPage(BasePage):
             "构建站下载固定 9.1 essentials 包，验证 SHA-256 后把两个程序发布到"
             "<br><code>%LOCALAPPDATA%\\FengMingToolbox\\ffmpeg\\9.1\\bin</code><br>"
             "并自动写入「FFmpeg 位置」，约 110MB，无需手动配置。<br><br>"
-            "<b>方法二：手动安装</b><br>"
-            "1. 点下方「打开官方下载页」，下载 <code>ffmpeg-release-essentials.zip</code><br>"
-            "2. 解压后进入 <code>bin</code> 目录，应能看到 ffmpeg.exe 与 ffprobe.exe<br>"
-            "3. 把 bin 目录放到固定位置，例如 <code>D:\\Tools\\ffmpeg\\bin</code><br>"
-            "4. 回到本页上方输入框粘贴该路径，点「保存」即生效<br><br>"
+            "<b>已有工具</b><br>"
+            "路径存在或版本文字相同不能代替来源校验。未知来源、其它版本、"
+            "缺少原固定 ZIP 的程序不会执行，请使用本页固定版本安装入口。<br><br>"
             "<b>说明</b><br>"
             "· ffprobe 与 ffmpeg 在同一个包里，装好 ffmpeg 后 ffprobe 自动可用<br>"
-            "· 也可把 bin 目录加入系统环境变量 PATH，程序优先使用 PATH 里的版本<br>"
-            "· 机器上已有 FFmpeg 的话不用再装，直接在上方指定位置即可")
+            "· PATH、捆绑和自定义位置都只作为候选，选择及执行前重新校验<br>"
+            "· 安装目录只保留这两个程序；缺少可信证明时不回退到其它程序")
         open_btn = box.addButton("打开官方下载页", QMessageBox.ActionRole)
         box.addButton("知道了", QMessageBox.AcceptRole)
         box.exec()

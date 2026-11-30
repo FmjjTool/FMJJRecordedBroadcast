@@ -12,13 +12,14 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
-import subprocess
-import sys
 from datetime import datetime
 from fractions import Fraction
 from typing import Callable, Optional
+
+from .media_process import run_media
 
 _EXT_IN = (".ts", ".flv", ".mp4", ".mkv", ".m4v")
 
@@ -33,11 +34,12 @@ class TimecodeError(RuntimeError):
     """写时间码失败（ffmpeg/ffprobe 不可用、源文件异常、输出校验不通过）。"""
 
 
-def _run(args, timeout=None):
-    kwargs = {}
-    if sys.platform == "win32":
-        kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
-    return subprocess.run(args, capture_output=True, timeout=timeout, **kwargs)
+def _run(args, timeout=None, *, probe=False):
+    try:
+        return run_media(args, probe=probe, timeout=timeout or (20 if probe else 1800),
+                         capture_output=True, max_output_bytes=4 * 1024 * 1024)
+    except Exception:
+        raise TimecodeError("媒体程序校验或受控执行失败") from None
 
 
 def _ffmpeg() -> str:
@@ -73,13 +75,17 @@ def probe(path) -> dict:
     if not os.path.isfile(src):
         raise TimecodeError("文件不存在：%s" % src)
     res = _run([_ffprobe(), "-v", "error", "-show_streams", "-show_format",
-                "-of", "json", src])
+                "-of", "json", src], probe=True)
     if res.returncode != 0:
-        raise TimecodeError("ffprobe 读取失败：%s" % _tail(res.stderr))
+        raise TimecodeError("ffprobe 读取失败")
     try:
         data = json.loads(res.stdout.decode("utf-8", "replace"))
-    except ValueError as exc:
-        raise TimecodeError("ffprobe 输出无法解析：%s" % exc) from exc
+    except (ValueError, TypeError):
+        raise TimecodeError("ffprobe 输出无法解析") from None
+    if (not isinstance(data, dict) or not isinstance(data.get("streams"), list)
+            or any(not isinstance(s, dict) for s in data["streams"])
+            or not isinstance(data.get("format", {}), dict)):
+        raise TimecodeError("ffprobe 输出结构无效")
     streams = data.get("streams") or []
     video = next((s for s in streams if s.get("codec_type") == "video"), None)
     audio = next((s for s in streams if s.get("codec_type") == "audio"), None)
@@ -92,7 +98,7 @@ def probe(path) -> dict:
             value = float(Fraction(raw))
         except (ValueError, ZeroDivisionError):
             continue
-        if value > 1:
+        if math.isfinite(value) and value > 1:
             fps = value
             break
     if not fps:
@@ -102,6 +108,8 @@ def probe(path) -> dict:
         duration = float((data.get("format") or {}).get("duration") or 0)
     except (TypeError, ValueError):
         duration = 0.0
+    if not math.isfinite(duration) or duration < 0:
+        raise TimecodeError("ffprobe 输出包含无效数值")
     return {"fps": fps, "duration": duration,
             "video": (video.get("codec_name") or ""),
             "audio": (audio.get("codec_name") or "") if audio else "",
@@ -139,18 +147,21 @@ def _timeline_start(src):
 
 
 def _tail(raw: bytes, limit: int = 600) -> str:
-    text = (raw or b"").decode("utf-8", "replace").strip()
-    lines = [ln for ln in text.splitlines() if ln.strip()]
-    return " | ".join(lines[-3:])[:limit] or "未知错误"
+    return "外部程序执行失败"
 
 
 def _has_timecode_track(path) -> tuple[bool, str]:
-    res = _run([_ffprobe(), "-v", "error", "-show_streams", "-of", "json", str(path)])
+    res = _run([_ffprobe(), "-v", "error", "-show_streams", "-of", "json", str(path)], probe=True)
     if res.returncode != 0:
         return False, ""
     try:
-        streams = json.loads(res.stdout.decode("utf-8", "replace")).get("streams") or []
-    except ValueError:
+        data = json.loads(res.stdout.decode("utf-8", "replace"))
+        if not isinstance(data, dict) or not isinstance(data.get("streams"), list):
+            return False, ""
+        streams = data["streams"]
+        if any(not isinstance(s, dict) or not isinstance(s.get("tags", {}), dict) for s in streams):
+            return False, ""
+    except (ValueError, TypeError):
         return False, ""
     for s in streams:
         if str(s.get("codec_tag_string") or "") == "tmcd":

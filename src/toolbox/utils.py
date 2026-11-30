@@ -4,7 +4,6 @@ import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 import threading
 import ctypes
@@ -205,8 +204,7 @@ def _set_creation_time_windows(path: str, creation_time: float):
 
 
 # ==================== FFmpeg / FFprobe 定位 ====================
-# 系统PATH优先 → 程序目录自带（便携版 / 打包时随包携带）→ 全局设置「FFmpeg 位置」
-# （目录或 ffmpeg.exe 完整路径）→ 回退命令名
+# PATH / 捆绑 / 自定义 / 受控安装目录均为候选，不构成信任；每次复验固定包。
 
 _ffmpeg_cache = {}
 
@@ -249,48 +247,42 @@ def _custom_ffmpeg_candidates() -> list:
     return [raw]
 
 
+def _managed_ffmpeg_candidates(name: str) -> list:
+    from .component_assets import FFMPEG_ARCHIVE
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
+    if not base or not Path(base).is_absolute():
+        return []
+    return [str(Path(base) / "FengMingToolbox" / "ffmpeg" /
+                FFMPEG_ARCHIVE.version / "bin" / (name + ".exe"))]
+
+
+def _find_verified_media(name: str) -> str:
+    from .media_runtime import verify_media_executable
+    candidates = [shutil.which(name), _bundled_binary(name)]
+    for candidate in _custom_ffmpeg_candidates():
+        candidates.append(candidate if name == "ffmpeg" else
+                          str(Path(candidate).parent / "ffprobe.exe"))
+    candidates.extend(_managed_ffmpeg_candidates(name))
+    seen = set()
+    for candidate in candidates:
+        if not candidate or candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            return verify_media_executable(candidate, probe=name == "ffprobe")
+        except Exception:
+            continue
+    return ""
+
+
 def find_ffmpeg_exe() -> str:
-    """ffmpeg 可执行路径：系统 PATH → 程序目录自带 → 自定义位置；都没有回退 "ffmpeg"。"""
-    if "ffmpeg" in _ffmpeg_cache:
-        return _ffmpeg_cache["ffmpeg"]
-    exe = shutil.which("ffmpeg")
-    if not exe:
-        exe = _bundled_binary("ffmpeg")
-    if not exe:
-        for cand in _custom_ffmpeg_candidates():
-            if os.path.isfile(cand):
-                exe = cand
-                break
-    if not exe:
-        exe = "ffmpeg"
-    _ffmpeg_cache["ffmpeg"] = exe
-    return exe
+    """Return a freshly authenticated FFmpeg path, or empty when proof is missing."""
+    return _find_verified_media("ffmpeg")
 
 
 def find_ffprobe_exe() -> str:
-    """ffprobe 可执行路径：系统 PATH → 程序目录自带 → 自定义位置同目录 → ffmpeg 同目录。"""
-    if "ffprobe" in _ffmpeg_cache:
-        return _ffmpeg_cache["ffprobe"]
-    name = "ffprobe.exe" if sys.platform == "win32" else "ffprobe"
-    exe = shutil.which("ffprobe")
-    if not exe:
-        exe = _bundled_binary("ffprobe")
-    if not exe:
-        for cand in _custom_ffmpeg_candidates():
-            probe = os.path.join(os.path.dirname(cand), name)
-            if os.path.isfile(probe):
-                exe = probe
-                break
-    if not exe:
-        ff = find_ffmpeg_exe()
-        if ff != "ffmpeg":
-            probe = os.path.join(os.path.dirname(ff), name)
-            if os.path.isfile(probe):
-                exe = probe
-    if not exe:
-        exe = "ffprobe"
-    _ffmpeg_cache["ffprobe"] = exe
-    return exe
+    """Return a freshly authenticated FFprobe path; never fall back to a name."""
+    return _find_verified_media("ffprobe")
 
 
 def invalidate_ffmpeg_cache():
@@ -519,68 +511,21 @@ def is_media_file(filepath: str) -> bool:
 def get_video_info(file_path: str) -> dict:
     """获取视频详细信息（分辨率、时长、编码等）"""
     import math
-    import subprocess
-    import time
-    from .process_tree import create_kill_job, assign_job, terminate_job
-
-    proc = reader = job = None
-    reader_started = False
-    finished = threading.Event()
-    chunks: list[bytes] = []
-    read_failed = threading.Event()
-    output_limit = 4 * 1024 * 1024
+    from .media_process import run_media
     try:
-        if sys.platform == "win32":
-            job = create_kill_job()
-            if job is None:
-                return {"error": "无法安全启动 ffprobe"}
         cmd = [
             find_ffprobe_exe(), "-v", "quiet",
             "-print_format", "json",
             "-show_format", "-show_streams",
             file_path
         ]
-        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                creationflags=0x08000000 if sys.platform == "win32" else 0)
-        if job is not None and not assign_job(job, proc):
-            return {"error": "无法安全启动 ffprobe"}
-
-        def read_output():
-            total = 0
-            try:
-                while True:
-                    chunk = proc.stdout.read(min(65536, output_limit - total + 1))
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > output_limit:
-                        read_failed.set()
-                        break
-                    chunks.append(chunk)
-            except (OSError, ValueError):
-                read_failed.set()
-            finally:
-                finished.set()
-
-        deadline = time.monotonic() + 30
-        reader = threading.Thread(target=read_output, name="ffprobe-output", daemon=True)
-        reader.start()
-        reader_started = True
-        while not finished.is_set():
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return {"error": "ffprobe 读取超时"}
-            finished.wait(min(0.05, remaining))
-        if read_failed.is_set():
-            return {"error": "ffprobe 输出无效或超过安全上限"}
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return {"error": "ffprobe 读取超时"}
-        if proc.wait(timeout=remaining) != 0:
-            return {"error": "ffprobe 执行失败"}
-
-        data = json.loads(b"".join(chunks).decode("utf-8"))
+        result = run_media(cmd, probe=True, timeout=30, capture_output=True,
+                           max_output_bytes=4 * 1024 * 1024, check=True)
+        data = json.loads(result.stdout.decode("utf-8"))
+        if (not isinstance(data, dict) or not isinstance(data.get("streams"), list)
+                or any(not isinstance(s, dict) for s in data["streams"])
+                or not isinstance(data.get("format", {}), dict)):
+            return {"error": "ffprobe 输出结构无效"}
 
         video_stream = None
         audio_stream = None
@@ -627,39 +572,8 @@ def get_video_info(file_path: str) -> dict:
             "audio_codec": audio_stream.get("codec_name", "") if audio_stream else "",
         }
         return info
-    except subprocess.TimeoutExpired:
-        return {"error": "ffprobe 读取超时"}
     except Exception:
         return {"error": "无法读取视频信息，请检查文件与 ffprobe"}
-    finally:
-        if proc is not None:
-            try:
-                if proc.poll() is None:
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
-                    try:
-                        proc.wait(timeout=2)
-                    except (OSError, subprocess.TimeoutExpired):
-                        try:
-                            proc.kill()
-                            proc.wait(timeout=2)
-                        except (OSError, subprocess.TimeoutExpired):
-                            pass
-            finally:
-                if job is not None:
-                    terminate_job(job)
-                    job = None
-                if reader_started:
-                    reader.join(timeout=2)
-                if proc.stdout is not None:
-                    try:
-                        proc.stdout.close()
-                    except OSError:
-                        pass
-        if job is not None:
-            terminate_job(job)
 
 
 # ==================== 视频截图 ====================
@@ -667,7 +581,13 @@ def get_video_info(file_path: str) -> dict:
 def capture_video_frame(file_path: str, output_path: str = None, time_seconds: float = None) -> str:
     """截取视频的一帧画面，返回截图路径"""
     import tempfile
+    import math
+    from .media_process import run_media
     try:
+        if time_seconds is not None and (isinstance(time_seconds, bool)
+                or not isinstance(time_seconds, (int, float))
+                or not math.isfinite(time_seconds) or not 0 <= time_seconds <= 604800):
+            return ""
         if output_path is None:
             output_path = os.path.join(tempfile.gettempdir(), f"thumb_{os.path.basename(file_path)}.jpg")
 
@@ -689,7 +609,8 @@ def capture_video_frame(file_path: str, output_path: str = None, time_seconds: f
             "-loglevel", "error",
             output_path
         ]
-        subprocess.run(cmd, capture_output=True, timeout=30)
+        run_media(cmd, capture_output=True, timeout=30,
+                  max_output_bytes=4 * 1024 * 1024, check=True)
         if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
             return output_path
         return ""

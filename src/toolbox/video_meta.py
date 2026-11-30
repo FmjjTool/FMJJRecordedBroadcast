@@ -11,9 +11,10 @@
 from __future__ import annotations
 
 import os
-import subprocess
 import tempfile
 from pathlib import Path
+
+from .media_process import run_media
 
 _MP4_SUFFIXES = {".mp4", ".mov", ".m4v"}
 COMMENT_PREFIX = "版权："
@@ -79,9 +80,10 @@ def write_copyright(filepath, text: str) -> tuple[bool, str]:
             temporary = Path(directory) / ("video" + path.suffix)
             with _locked_reader(path):
                 before = path.stat()
-                result = subprocess.run(
+                result = run_media(
                     build_command(ffmpeg, path, temporary, text),
-                    capture_output=True, timeout=180)
+                    capture_output=True, timeout=180, max_output_bytes=4 * 1024 * 1024,
+                    check=True)
                 if result.returncode or not temporary.is_file() or not temporary.stat().st_size:
                     return False, "FFmpeg 元数据写入失败，原视频已保留"
                 if path.suffix.lower() in _MP4_SUFFIXES:
@@ -96,8 +98,8 @@ def write_copyright(filepath, text: str) -> tuple[bool, str]:
                     before.st_size, before.st_mtime_ns, before.st_ino):
                 return False, "元数据处理期间原视频变化，原视频已保留"
             os.replace(temporary, path)
-    except Exception as error:  # noqa: BLE001
-        return False, f"元数据处理失败（{type(error).__name__}: {error}），原视频已保留"
+    except Exception:  # noqa: BLE001
+        return False, "元数据处理失败，原视频已保留"
 
     if path.suffix.lower() in _MP4_SUFFIXES:
         return True, ("版权已写入；资源管理器不显示 MP4 版权，已同时写入「备注」，"

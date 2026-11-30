@@ -12,6 +12,7 @@
 import os
 import io
 import json
+import math
 import zipfile
 import tempfile
 import shutil
@@ -26,7 +27,7 @@ from image_sorter._log import logger
 
 try:
     from toolbox.utils import find_ffmpeg_exe, find_ffprobe_exe
-except Exception:  # 工具箱定位器不可用（独立测试场景）→ 回退系统 PATH
+except Exception:  # 安全定位器不可用时禁用外部媒体处理，不回退 PATH
     find_ffmpeg_exe = None
     find_ffprobe_exe = None
 
@@ -258,7 +259,7 @@ class MediaInfoExtractor:
         避免 subprocess FileNotFoundError）。
         """
         try:
-            exe = find_ffmpeg_exe() if find_ffmpeg_exe else shutil.which("ffmpeg")
+            exe = find_ffmpeg_exe() if find_ffmpeg_exe else None
         except Exception:
             return None
         if not exe:
@@ -271,7 +272,7 @@ class MediaInfoExtractor:
     def resolve_ffprobe_binary() -> Optional[str]:
         """查找可用 ffprobe（工具箱统一定位器；找不到返回 None）。"""
         try:
-            exe = find_ffprobe_exe() if find_ffprobe_exe else shutil.which("ffprobe")
+            exe = find_ffprobe_exe() if find_ffprobe_exe else None
         except Exception:
             return None
         if not exe:
@@ -310,12 +311,14 @@ class MediaInfoExtractor:
                 "-",
             ]
             try:
-                result = subprocess.run(
+                from toolbox.media_process import run_media
+                result = run_media(
                     cmd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     timeout=20,
                     check=False,
+                    max_output_bytes=8 * 1024 * 1024,
                 )
                 if result.returncode != 0 or (not result.stdout):
                     continue
@@ -493,15 +496,18 @@ class MediaInfoExtractor:
             str(file_path),
         ]
         try:
-            result = subprocess.run(
+            from toolbox.media_process import run_media
+            result = run_media(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 timeout=20,
                 check=False,
+                probe=True,
+                max_output_bytes=4 * 1024 * 1024,
             )
-        except Exception as e:
-            logger.log_exception(e, f"ffprobe探测失败: {file_path}")
+        except Exception:
+            logger.info("ffprobe 受控探测失败")
             return None
 
         if result.returncode != 0 or not result.stdout:
@@ -510,6 +516,11 @@ class MediaInfoExtractor:
         try:
             data = json.loads(result.stdout.decode("utf-8", "ignore"))
         except Exception:
+            return None
+
+        if (not isinstance(data, dict) or not isinstance(data.get("streams"), list)
+                or any(not isinstance(s, dict) for s in data["streams"])
+                or not isinstance(data.get("format", {}), dict)):
             return None
 
         streams = data.get("streams") or []
@@ -541,11 +552,15 @@ class MediaInfoExtractor:
         except (TypeError, ValueError):
             bitrate = 0
 
+        fps = _parse_fps(video_stream.get("r_frame_rate") or video_stream.get("avg_frame_rate"))
+        if not math.isfinite(duration) or not math.isfinite(fps) or duration < 0 or fps < 0:
+            return None
+
         return {
             "codec": str(video_stream.get("codec_name") or "未知"),
             "width": int(video_stream.get("width") or 0),
             "height": int(video_stream.get("height") or 0),
-            "fps": _parse_fps(video_stream.get("r_frame_rate") or video_stream.get("avg_frame_rate")),
+            "fps": fps,
             "duration": duration,
             "bitrate": bitrate,
         }
