@@ -76,11 +76,19 @@ def safe_error(exc):
     if code in ('Blocked', 'blocked'):
         return '平台暂时拒绝访问，请稍后重试'
     if code in ('NotFound', 'not_found'):
+        if getattr(exc, 'phase', '') == 'image':
+            return '图片资源不存在或已失效'
         return '文章不存在或已删除'
+    if code in ('NetworkError', 'network_error'):
+        return '网络连接失败或请求超时，请检查网络后重试'
     if code in ('ParseChanged', 'parse_changed'):
+        if getattr(exc, 'phase', '') == 'image':
+            return '图片响应格式或内容可能已变化，请稍后重试'
         return '文章结构可能已变化，请检查链接后重试'
     if code in ('Unsupported', 'unsupported'):
         return '当前文章类型或历史读取方式暂不支持'
+    if isinstance(exc, ImportError):
+        return '导出组件不可用，请到全局设置检查依赖后重试'
     if isinstance(exc, PermissionError):
         return '导出位置不可写，请选择其他位置后重试'
     if isinstance(exc, WechatCancelled):
@@ -298,18 +306,26 @@ def _formats(formats):
     return result
 
 
-def _export_one(article, formats, out_dir, on_log, on_progress, is_cancelled, index, total):
+def _export_one(article, formats, out_dir, on_log, on_progress, is_cancelled, index, total, on_phase=None):
+    if on_phase:
+        on_phase('准备导出组件')
     from platforms.wechat_article import download_images
     from exporters import wechat_writer
+    if on_phase:
+        on_phase('写入归档')
     key = _record(article)
     _check(is_cancelled)
+    if on_phase:
+        on_phase('读取图片')
     downloaded, failed = download_images(
         article, progress=lambda n, m, title: _progress(
             on_progress, index - 1, total, f'文章 {index}/{total} · 图片 {n}/{m}'),
-        should_cancel=is_cancelled or (lambda: False), threads=6)
+        should_cancel=is_cancelled or (lambda: False), threads=6, raise_errors=True)
     _check(is_cancelled)
     if failed:
-        raise WechatUserError('部分图片抓取失败，请稍后重试')
+        raise WechatUserError(f'{failed} 张图片抓取失败，整篇未导出，请稍后重试')
+    if on_phase:
+        on_phase('写入文件')
     rel_dir, stem = wechat_writer.build_article_path(article, str(out_dir))
     target = (out_dir / rel_dir).resolve()
     if not target.is_relative_to(out_dir.resolve()):
@@ -334,6 +350,8 @@ def _export_one(article, formats, out_dir, on_log, on_progress, is_cancelled, in
                 os.replace(source, destination)
     pdf_job = None
     if 'pdf' in formats:
+        if on_phase:
+            on_phase('准备 PDF')
         pdf_job = {'html': wechat_writer.build_full_html(article),
                    'path': str(target / (stem + '.pdf')), 'title': article.title, 'id': key}
     store.set_status(key, 'pdf_pending' if pdf_job else 'exported')
@@ -349,15 +367,24 @@ def _export_urls(urls, formats, out_dir, on_progress=None, on_log=None, is_cance
     ok = failed = 0
     pdf_jobs = []
     cancelled = False
+    stopped = False
+    stop_reason = ''
+    first_error = ''
     with exclusive_file_lock(out_dir / '.wechat-export.lock', timeout=0):
         for n, url in enumerate(urls, 1):
             key = store.article_id(url)
+            phase = '读取正文'
+            current_error = ''
+            def set_phase(value):
+                nonlocal phase
+                phase = value
             try:
                 _check(is_cancelled)
                 _progress(on_progress, n - 1, len(urls), f'抓取文章 {n}/{len(urls)}')
                 article = fetch_article(url)
+                phase = '写入归档'
                 key = _record(article)
-                _, pdf_job = _export_one(article, formats, out_dir, on_log, on_progress, is_cancelled, n, len(urls))
+                _, pdf_job = _export_one(article, formats, out_dir, on_log, on_progress, is_cancelled, n, len(urls), set_phase)
                 if pdf_job:
                     pdf_jobs.append(pdf_job)
                 ok += 1
@@ -366,19 +393,37 @@ def _export_urls(urls, formats, out_dir, on_progress=None, on_log=None, is_cance
                 break
             except Exception as exc:
                 failed += 1
+                current_error = f'{phase}失败：{safe_error(exc)}'
+                first_error = first_error or current_error
                 if store.get_article(key) is None:
                     store.upsert_article({'url': url, 'title': '待重试文章'})
-                store.set_status(key, 'failed', safe_error(exc))
-                _log(on_log, f'[{n}/{len(urls)}] {safe_error(exc)}')
+                store.set_status(key, 'failed', current_error)
+                _log(on_log, f'[{n}/{len(urls)}] {current_error}')
+                stopped = getattr(exc, 'code', '') in (
+                    'AuthRequired', 'auth_required', 'Blocked', 'blocked',
+                    'RateLimited', 'rate_limited')
+                if stopped:
+                    stop_reason = current_error
             try:
-                _progress(on_progress, n, len(urls), f'已导出 {ok} 篇，失败 {failed} 篇')
+                detail = f'；{current_error}' if current_error else ''
+                _progress(on_progress, n, len(urls), f'已导出 {ok} 篇，失败 {failed} 篇' + detail)
+                if stopped:
+                    break
                 if n < len(urls):
                     _cooldown(is_cancelled)
             except WechatCancelled:
                 cancelled = True
                 break
+    remaining = len(urls) - ok - failed
+    state = '已取消' if cancelled else ('已停止' if stopped else '已完成')
+    summary = f'{state}：导出 {ok} 篇，失败 {failed} 篇'
+    if remaining:
+        summary += f'，未处理 {remaining} 篇'
+    if stop_reason or first_error:
+        summary += '；' + (stop_reason or first_error)
     return {'ok': ok, 'failed': failed, 'cancelled': cancelled, 'pdf_jobs': pdf_jobs,
-            'summary': f'{"已取消" if cancelled else "已完成"}：导出 {ok} 篇，失败 {failed} 篇'}
+            'stopped': stopped, 'remaining': remaining, 'first_error': first_error, 'stop_reason': stop_reason,
+            'summary': summary}
 
 
 def export_links(text, formats, out_dir=None, on_progress=None, on_log=None, is_cancelled=None):

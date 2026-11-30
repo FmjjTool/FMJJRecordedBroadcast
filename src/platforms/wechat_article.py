@@ -206,8 +206,13 @@ def _read_url(session, url, *, kind="html", params=None, authenticated=False):
             if status in (301, 302, 303, 307, 308):
                 if authenticated or hop == 3:
                     raise Blocked("平台要求重新验证，已停止访问", phase=kind, http_status=status)
-                target = urljoin(url, response.headers.get("Location", ""))
-                target = _clean_url(target, image=True) if kind == "image" else canonical_article_url(target)
+                try:
+                    target = urljoin(url, response.headers.get("Location", ""))
+                    target = _clean_url(target, image=True) if kind == "image" else canonical_article_url(target)
+                except (Unsupported, ValueError):
+                    # 验证页和非文章目标均拒绝跟随；不能误当单篇类型不支持后继续整批。
+                    raise Blocked("平台返回了验证或不受支持的跳转，已停止访问",
+                                  phase=kind, http_status=status) from None
                 if not target:
                     raise Blocked("平台返回了不受支持的目标", phase=kind)
                 url, params = target, None
@@ -606,11 +611,14 @@ def _image_data(data):
 def download_images(art: WechatArticle, session: Optional[requests.Session] = None,
                     progress: Optional[Callable[[int, int, str], None]] = None,
                     should_cancel: Optional[Callable[[], bool]] = None,
-                    threads: int = 1) -> Tuple[int, int]:
+                    threads: int = 1, *, raise_errors: bool = False) -> Tuple[int, int]:
+    """默认返回成功/失败数；导出编排可保留类型化网络错误以停止受限批次。"""
+    from threading import Event
+    aborted = Event()
     total, cancel = len(art.images), should_cancel or (lambda: False)
 
     def fetch(image, supplied=None):
-        if cancel():
+        if cancel() or aborted.is_set():
             return False
         url = _clean_url(image.url, image=True)
         if not url:
@@ -624,7 +632,12 @@ def download_images(art: WechatArticle, session: Optional[requests.Session] = No
             image.url, image.data, image.fmt = url, data, fmt
             image.width, image.height = width, height
             return True
-        except (WechatAdapterError, ValueError, OSError):
+        except WechatAdapterError:
+            if raise_errors:
+                aborted.set()
+                raise
+            return False
+        except (ValueError, OSError):
             return False
         finally:
             if own:
@@ -636,11 +649,17 @@ def download_images(art: WechatArticle, session: Optional[requests.Session] = No
         with ThreadPoolExecutor(max_workers=min(8, max(1, int(threads)))) as executor:
             futures = []
             for image in art.images:
-                if cancel():
+                if cancel() or aborted.is_set():
                     break
                 futures.append(executor.submit(fetch, image))
             for index, future in enumerate(as_completed(futures), 1):
-                if future.result():
+                try:
+                    success = future.result()
+                except WechatAdapterError:
+                    for pending in futures:
+                        pending.cancel()
+                    raise
+                if success:
                     ok += 1
                 else:
                     fail += 1

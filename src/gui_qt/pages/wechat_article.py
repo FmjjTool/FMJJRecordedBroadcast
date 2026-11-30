@@ -14,7 +14,7 @@ import tempfile
 from PySide6.QtCore import QEvent, QSize, Qt
 from PySide6.QtGui import QPalette, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
     QPlainTextEdit, QProgressBar, QPushButton, QTextEdit, QVBoxLayout,
     QSizePolicy, QSplitter, QTabWidget, QWidget,
 )
@@ -260,6 +260,7 @@ class WechatArticlePage(BasePage):
         progress_row.addWidget(self.progress, 1)
         self.status_label = self._caption("未开始")
         self.status_label.setWordWrap(True)
+        self.status_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         progress_row.addWidget(self.status_label, 1)
         v.addLayout(progress_row)
         h = QHBoxLayout()
@@ -269,6 +270,10 @@ class WechatArticlePage(BasePage):
         open_btn.setToolTip("在资源管理器中打开当前导出位置")
         open_btn.clicked.connect(self._open_export_dir)
         h.addWidget(open_btn)
+        self.details_btn = self._icon_button("查看任务详情", "list")
+        self.details_btn.setToolTip("查看并复制正文、图片与文件导出的处理记录")
+        self.details_btn.clicked.connect(self._show_job_details)
+        h.addWidget(self.details_btn)
         h.addStretch(1)
         self.cancel_btn = self._icon_button("停止", "stop", "danger")
         self.cancel_btn.setToolTip("打断当前文章（请求间检测），已完成的导出保留")
@@ -468,6 +473,7 @@ class WechatArticlePage(BasePage):
         self.library_panel.set_busy(True)
         self.progress.setRange(0, 0)
         self.status_label.setText("进行中")
+        self.status_label.setToolTip("")
         if download_title:
             from gui_qt.download_float import get_float
             self._download_batch = get_float().add_batch(
@@ -497,6 +503,7 @@ class WechatArticlePage(BasePage):
         else:
             self.progress.setRange(0, 0)
         self.status_label.setText(str(text))
+        self.status_label.setToolTip(str(text))
 
     def _finish_library_job(self, result, error):
         """主线程处理 Qt PDF；PDF 结果通过服务层登记。"""
@@ -537,13 +544,15 @@ class WechatArticlePage(BasePage):
         elif cancelled:
             tip = f"已取消（成功 {result.get('ok', 0)} / 失败 {result.get('failed', 0)}）"
         else:
-            self.progress.setValue(100)
+            if not result.get("stopped"):
+                self.progress.setValue(100)
             tip = str(result.get("summary") or "已完成，结果已写入文章归档")
             if pdf_failed:
                 tip += f" · PDF 失败 {pdf_failed} 篇"
         self.status_label.setText(tip)
+        self.status_label.setToolTip(tip)
         if self._download_batch is not None:
-            self._download_batch.handle_event("done", "文章导出", not error and not result.get("_user_error") and not cancelled and not pdf_failed and not result.get("failed"))
+            self._download_batch.handle_event("done", "文章导出", not error and not result.get("_user_error") and not cancelled and not result.get("stopped") and not pdf_failed and not result.get("failed"))
             self._download_batch.finish(tip)
             self._download_batch = None
         self.library_panel.refresh_all()
@@ -578,9 +587,36 @@ class WechatArticlePage(BasePage):
     def _set_status(self, text):
         self.status_label.setText(text)
 
+    def _show_job_details(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("公众号任务详情")
+        layout = QVBoxLayout(dialog)
+        details = QPlainTextEdit(dialog)
+        details.setReadOnly(True)
+        details.setPlainText(self.log_text.toPlainText() or self.status_label.text())
+        details.moveCursor(QTextCursor.MoveOperation.End)
+        layout.addWidget(details)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close, parent=dialog)
+        buttons.button(QDialogButtonBox.Close).setText("关闭")
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        screen = self.screen() or QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen else None
+        dialog.resize(min(760, max(1, available.width() - 40)) if available else 760,
+                      min(520, max(1, available.height() - 60)) if available else 520)
+        self._job_details_view = details
+        try:
+            dialog.exec()
+        finally:
+            self._job_details_view = None
+            dialog.deleteLater()
+
     def _log(self, msg):
         cursor = self.log_text.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.End)
         cursor.insertText(str(msg) + "\n")
         self.log_text.setTextCursor(cursor)
         self.log_text.ensureCursorVisible()
+        details = getattr(self, "_job_details_view", None)
+        if details is not None:
+            details.appendPlainText(str(msg))
