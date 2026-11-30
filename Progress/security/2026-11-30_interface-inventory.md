@@ -1,0 +1,74 @@
+# SEC-04 接口安全存量盘点与局部隔离验收
+
+日期：2026-11-30（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
+
+## 范围、方法与结论限制
+
+- 首轮盘点只读 `src` 下 Python 源码，使用 `rg`、源码逐段阅读与标准库 AST；没有导入应用模块或启动应用。随后对备份导入做了局部隔离回归：仅精确复制所需源码到 `_smoking/` 独立程序根，使用全新虚构 SQLite、独立 config/download/logs/TEMP；没有读取真实配置、凭据、下载、日志、浏览器状态或数据库，也未启动用户应用、业务子进程或发起应用/平台网络请求。
+- 协作初始基线为 `53e7828a`；主 Agent 已完成本次远端检查并告知本地领先、远端独有为 0。本 Agent 未重复 fetch、暂存或提交；检查期间观察到共享主线前进至 `816d545f`，本文按实际函数名定位，不将并行变化计为自己的实现。
+- 语法候选扫描：574 个 `.py` 文件 AST 解析成功、解析失败 0；识别 91 个 `subprocess` 候选、418 个 SQL 调用候选、315 个网络调用候选。`webui/app.py` 检出 312 个使用字面路径的路由注册。计数不是独立接口数或完整调用图，名称别名、动态调用、第三方内部行为和所有参数流尚未逐一证明。
+- 对 AST 中的调用关键字检查，未发现字面量 `shell=True`、调用实参 `verify=False` 或 `os.system` / `os.popen` 调用。`optional_runtime.py` 的 `verify=False` 是自有函数默认参数，并非禁用 TLS。这一结果仅排除所检语法形态，不能证明没有命令注入、TLS 缺口或网络越界。
+- 首轮静态候选扫描不等于安全验收；后续仅 I-08 的本次加密保存与错误透传范围、I-15 的本次配置/资产导入范围补有对应隔离证据。其它条目保持各自的未验证或缺口状态，不能用认证/备份局部通过替代全软件或全部 Web 路由验收。
+- 本安全批次业务源码修改由相应 writer 完成，范围为 `src/auth.py`、`src/toolbox/backup.py`、`src/toolbox/tcdoc/openapi.py:clear_credentials` 的失败透传，以及 `src/gui_qt/pages/backup_panel.py` 的文案与真实统计键接入。本 Agent 仅维护本盘点和独占 DB harness，不把并行实现记为自己的改动；最终提交由主 Agent 汇总。
+
+状态口径：**已有未验证**表示读到实际防护代码、本轮未跑行为验证；**明确缺口**表示可定位的执行路径未符合现行安全基线，不表示已经发生真实泄漏；**受限阻塞**表示后续修改须先满足具体模块、底层或真实数据边界；**已有已验证**仅用于具有对应正常/拒绝/失败证据且版本适用的条目。
+
+## 首轮入口与执行链路
+
+| 编号 / 领域 | 实际入口与调用链 | 静态看到的底层保护 | 状态、缺口与下一步 |
+| --- | --- | --- | --- |
+| I-01 HTTP 认证 / 授权 | `src/toolbox/webui/server.py:WebUIServer._dispatch` → `_auth` / `_master_token_ok` / `_session_valid` → `webui/app.py` 注册服务 | Token 常量时间比较；短期会话内存保存、过期拒绝、数量上限；业务分发前统一认证；POST 校验 Origin 与 Host；公开健康检查只返回 `ok` | **已有未验证**。后续逐路由确认没有自行旁路，覆盖无 Token、错误 / 过期票据、错误 Origin、正常调用及零写入拒绝证据。不能将单主 Token 等同多用户资源隔离。 |
+| I-02 HTTP 输入 / 资源限制 | `server.py:_make_handler.Handler._handle` → JSON 解析 → `_dispatch` | 默认 2 MiB 请求体限制、显式上传上限最大 32 MiB、负长度和非对象 JSON 拒绝；较大上传先认证 | **已有未验证 + 明确缺口**。普通请求在认证前读取 body；`_ThreadingServer` 未见连接读取超时或并发连接上限。需隔离验证慢 body、不完整长度和超时收尾，不能把大小限制当耗时限制。 |
+| I-03 静态资源 / 浏览器边界 | `server.py:Handler.do_GET` → 固定 `_STATIC` → `_read_static` / `_headers` | 固定资源清单、resolve 后根目录包含检查、CSP、no-sniff、禁止框架嵌入、no-referrer；访问日志被禁用 | **已有未验证**。复核编码路径、异常读取、响应头和缓存；前端安全不替代业务执行边界。 |
+| I-04 后台任务与错误日志 | `webui/services/*` → `jobs.py:JobManager.submit` → `_run` → `Job.public` / `/api/jobs/<id>` | 任务目录独立，`Job.add_file` 检查产物位于 workspace 内；公开产物只用文件名；日志数量有界 | **明确缺口**。`Job.log` 接受原始文本；`_run` 将 `str(exc)[:500]` 放入公开 error/logs，并把原异常和 traceback 写日志；通用兜底没有脱敏。`submit` 每次起新线程，未见全局并发上限；过期清理未区分仍运行任务。需独立的横切错误与任务资源验收。 |
+| I-05 WebUI 启动凭据 | `src/toolbox/webui_launcher.py:WebUILauncher._spawn` → `subprocess.Popen` | 参数列表、明确解释器和 cwd、Windows 无窗口、独立微信能力通过子进程 env 传递 | **明确缺口**。第 224 行把主访问 Token 放入 `--webui-token=...` 命令行参数；进程参数暴露边界仍存在。不得读取当前运行进程参数来取证。 |
+| I-06 本机录制控制桥 | `webui/app.py:/api/record/control` → `services/record.py:RecordService.control` → `webui_record_bridge` → `live_record_bridge.py:Handler.do_POST` → 桌面 controller | 仅监听 127.0.0.1；随机 Token、常量时间比较、动作白名单；服务做平台 / 房间与动作基本校验 | **已有未验证 + 明确缺口 / 受限阻塞**。桥 handler 没有 body 大小 / 读取超时限制，异常原文返回客户端；后端桥改动须具体列明文件、录制行为和范围，不能借 WebUI L2 授权修改。未操作用户实例。 |
+| I-07 微信临时阅读会话桥 | `src/wechat_session.py:webui_environment` → `_BrokerServer` / `_BrokerHandler.do_GET` → `_local_session` | 仅回环；请求必须匹配固定路径、Host、客户端地址、Bearer capability；拒绝 Origin；连接 3 秒超时；能力只进主动创建的子进程环境 | **已有未验证**。返回内容是服务间敏感票据，不是公开 DTO；需 fake 会话验证边界、过期、换号失效和错误脱敏。本轮未读取任何会话。 |
+| I-08 Cookie 保存 / 有效读取 | `src/auth.py:get_cookie` / `save_cookies` / `_encrypt_cookie` → 统一存储；`tcdoc/openapi.py:save_credentials` / `clear_credentials` → 统一保存/清除；管理器错误路径 | 现已将加密异常的原文明文回退改为固定安全错误，失败发生在打开存储文件前；时间字典先复制以避免失败污染缓存；OpenAPI 清除入口不再吞掉保存失败 | **本次加密保存及关联错误透传范围已有已验证**。SEC-01 最终交接 17 项全绿，覆盖正常加密、缺依赖/加密失败、整文件与缓存时间保持、旧格式只读兼容、OpenAPI save/clear 和管理器清除失败无后续副作用。仅使用隔离虚构凭据；不扩大为全部登录能力/快照链已验收，I-10 缺口仍在；save_cookies/set_cookie_enabled 的普通 I/O 原子性与并发尚未修复，见根任务表 SEC-09。 |
+| I-09 非 Cookie Secret 保存 | `webwiki/credentials.py:save` → `_encrypt`；`livestream_summary/config.py:save_api_key` → `_encrypt`；`webwiki/analytics.py:save_password` → `_encrypt` | 使用各自 Fernet 密钥派生 / 独立盐；有密文前缀 | **明确缺口，建议 P0**。三个 `_encrypt` 均在加密异常时 `return text`，分别涉及 GitHub Token、模型 API Key、站点密码。仅证明存在代码路径，未确认真实文件内容。需按管理层范围单独修复并隔离验收，不迁移 / 重加密真实存储。 |
+| I-10 腾讯文档登录快照联动 | `tcdoc/session.py:has_login` → `cookie_string` / `state_path`；`apply_to_context` → 浏览器 context | 当前 `cookie_string()` 调用有效 `auth.get_cookie`；`stored_cookie_string()` 另用于展示 | **明确缺口 / 受限阻塞**。`has_login` 仍可由快照文件存在放行，`apply_to_context` 注入失败后依赖原快照继续。快照与当前账号 / 总开关 / 清除状态关联需逐调用方验证；不能误写为 `cookie_string` 直接绕过有效读取。真实快照禁写、禁删、禁复制测试。 |
+| I-11 本地产物下载 | `services/artifacts.py:ArtifactService.file` → `webui_artifacts.py:resolve_file` → FileResponse | kind 清单、resolve 后根目录检查；购物内部隐藏文件拒绝；预览限制图片后缀和 20 MiB | **已有未验证**。补相对 / 绝对 / 编码路径、符号链接 / junction、文件变更竞态与错误脱敏验证；初次路径检查不能单独证明打开时仍为同一文件。 |
+| I-12 网盘 Web 自动解压 | `services/netdisk.py` → `webui_netdisk.py:cloud_download` → `_validate_extract_paths` → `sevenzip.list_archive_limited` → `sevenzip.extract` | 输入 / 输出目录包含及 reparse 检查；目录输出、单行、条目、总量有界；拒绝链接、穿越、加密包；单文件 5 GiB、总量 10 GiB、10000 项、500 倍压缩比 | **已有未验证**。确认预检到执行无包替换 / 目录替换，并覆盖取消和实际写入限额；不能把“目录声明总量”当实际解压写入计量证明。 |
+| I-13 桌面网盘自动解压 | `gui_qt/pages/quark_download.py:_extract_results` → `sevenzip.extract` | 有取消事件、7-Zip 可用性检测 | **明确缺口**。与 Web 链不同，此处没有调用有界目录预检，直接 `overwrite=True` 解压。共享 extract 也未统一强制预检；需独立桌面范围及恶意包 / 上限 / 失败后数据完整性验收。 |
+| I-14 7-Zip 口令 / 子进程 | `sevenzip.py:list_archive` / `extract` / `test_archive` / `compress` → 7z subprocess | 参数列表、`--` 文件名分隔，部分调用有超时 / 取消 / 终止等待；`list_archive_limited` 有输出与时间限制 | **明确缺口**。口令以 `-p{password}` 传 argv（如 extract 第 477 行、compress 第 543 行）；与 Secret 不进命令行规则不符。须使用工具确实支持的安全输入方式，做不到则停用相应能力并明确提示，不能虚构 stdin 支持。 |
+| I-15 配置 / 资产备份导入 | 全局设置 / `gui_qt/pages/backup_panel.py` → `backup.py:import_config` / `import_assets` → 预检、暂存、事务及 `_merge_db` | ZIP/目录路径、重解析点/多链接、格式版本、条目/单文件/总量/压缩比及实际流字节限额；配置导入拒绝已列登录存储、带跨进程锁和哈希冲突检测的恢复日志；资产不覆盖已有文件；DB 源只读、trusted_schema 关闭、资源限额和有界分批，只用本地 canonical schema 建表与已知旧列演进，事务内按 dedup_key 跳过重复 | **本次导入范围已有已验证**：主 harness 41 项全绿；独立 DB 专项 18 项全绿，覆盖公开 ZIP/目录入口及直接执行边界，见下方证据。配置失败恢复与单 DB 合并具有对应隔离证据；资产跨文件/跨库不是全局回滚事务，失败/取消保留已完成项目并允许安全重试。WebUI 备份因缺既有 L3/API 受后端授权阻塞，本轮未改 Web。 |
+| I-16 备份导出凭据覆盖 | `backup.py:export_config` → `_collect_config_entries` → 全 config 枚举 → zip.write | 有资产 / 缓存 / 临时后缀排除，但当前导出仍未排除全部凭据文件；面板现已提示导出可能包含登录数据 | **明确缺口，未修复**。本次实现为导入防护，不包含导出过滤；代码仍存在将受保护账户存储及其它 Secret 纳入导出的路径。文案提示不替代底层过滤，也不构成 Agent 执行真实导出的授权；不得读取或复制真实凭据来取证。 |
+| I-17 SQL 查询 / 删除 | `services/assets.py` → `asset_query` / `webui_assets_db.py:delete_rows` → `increment_db` / `collected_store` | `increment_db._norm_platform` 清洗平台名；`_order_clause` 使用列白名单；查询数据参数绑定；`collected_store` 组合固定 SQL 条件并绑定值；删除确认、1–200 条和现有表校验位于服务 / L3 | **已有未验证**。f-string SQL 不直接等同注入，需逐一确认动态标识符来源；补恶意平台 / 排序键 / 数据值、损坏库、事务失败和零误删验证。未读取实际库。 |
+| I-18 平台公开网络抓取 | `wechat_library` / `webui_collect_tools` → `src/platforms/wechat_article.py:fetch_article` / `_read_url` / `download_images` | 精确平台 / 图片 host、限定协议、逐跳重验、关闭自动重定向；timeout、Content-Type、声明长度与实际流大小校验；公开请求去 Authorization / Cookie，网络异常转固定文案 | **已有未验证**。补恶意 URL、跨域跳转、无长度超大流、认证请求重定向及取消；DNS / 代理边界仍需假传输证据。 |
+| I-19 音乐 URL 与封面网络输入 | `services/music_download.py` → `webui_music_resolve.py:validate_payload` / `_checked_url` / `_cover_preview` | 精确 host、协议 / 端口 / userinfo / 控制字符限制；封面去签名 query；不随重定向、trust_env=False、有字节和耗时限制，图片解码复验 | **已有未验证**。需逐实体接口确认接入，不以 `_checked_url` 公共函数一项测试替代完整解析 / 导出调用链。 |
+| I-20 网盘直链与凭据目标 | `webui_netdisk.py:cloud_download` / 桌面下载 → `quark/download.py:Downloader._link` → `_stream` → provider `download_headers` / `headers_for_download` | 有连接 / 读取 timeout、分块 / 取消、断点续传；夸克 Cookie 刷新只在内存，不回写管理器 | **明确缺口 + 未验证**。初始直链未见统一 host / 地址范围与凭据目标白名单；夸克只对 `video-` / `video.` 前缀去 Cookie，139 直接生成账户 Cookie 头；共享 `_stream` 使用自动重定向。需 fake 传输证明每跳目标、敏感头与 jar 的作用域；不能因 requests 可能清头就声称已经安全，也不直接断言已实际跨域泄漏。 |
+| I-21 媒体探测子进程 | 多个媒体 / 核心模块 → `utils.py:get_video_info` → ffprobe `Popen.communicate` | 参数列表、受控查找可执行文件、30 秒 communicate 超时 | **明确缺口 / 受限阻塞**。超时走 generic except 返回错误，未见对应 terminate/kill + wait，输出也以完整 PIPE 收集。共享 utils 影响核心模块，须具体列受影响模块及范围后再改。 |
+| I-22 腾讯文档外部写入 | `tcdoc/import_local.py:LocalImportClient` 写方法 → `validate_target`；`import_pending.py` 写编排 → 跨进程 `_write_lock` | 执行层固定正式 doc + 两表白名单；测试签名参数不开放写入；未知写入结果有独立错误类别，避免盲目重试 | **已有未验证 / 外部操作受限**。静态白名单存在不授权执行；后续只以 fake 请求验证白名单、动作、失败回读和未知结果。完整歌曲等其它表始终禁止写入。 |
+
+## 可优先进入后续计划的缺口
+
+| 建议优先级 | 缺口及证据 | 允许的下一步与最小隔离验收 |
+| --- | --- | --- |
+| P0 | I-09 非 Cookie Secret 加密异常返回明文 | 按对应管理层范围修改；mock 缺依赖 / 加密异常，以全新虚构文件验证拒绝、原文件字节不变、无 Secret 错误和日志；不重新加密真实文件。 |
+| P1 | I-05 主 Token 与 I-14 压缩口令进入 argv | 核对实际可用的传输机制；fake Popen 检查参数无 Secret，正常 / 错误 / 取消路径无残留；不从用户进程参数读取验证。 |
+| P1 | I-04 通用任务错误 / 日志未脱敏 | 以虚构带路径、Authorization、Cookie、签名 URL 的异常验证公开 DTO、任务日志和服务日志均只含安全文案；保留错误类型与诊断编号。需独立授权相关横切后端。 |
+| P1 | I-13 桌面解压没接有界预检 | 只在隔离目录用虚构穿越、链接、超量、重复项及坏包；验证执行前拒绝和原数据不变，覆盖检查到写入竞态。 |
+| P1 | I-20 网盘初始直链 / 重定向凭据范围 | 用 fake provider + 传输，无真实网络；检查未知 host / 内网 / userinfo / 非 HTTP、跨域跳转、Cookie jar 域范围和每跳敏感头。先核定平台必须的目标清单，不能直接删除兼容性。 |
+| P1 / 按暴露面排序 | I-02 / I-06 HTTP 慢读和资源边界 | 新建隔离回环服务、假 controller、独立端口；慢请求 / 无完成 body / 过量并发后可超时收尾，未鉴权请求零业务副作用；不关闭用户服务。 |
+| P1 / 受限 | I-10 腾讯文档快照失效关联 | fake auth 与全新虚构 snapshot：关闭 / 清除 / 换号 / 过期均不能由旧 snapshot 继续授权；不触碰真实凭据或快照，不执行远程写入。 |
+| P2 / 核心受限 | I-21 媒体探测超时收尾及输出上限 | fake 子进程验证超时后的终止、等待和有界输出；如需真实辅助进程，只启动本任务隔离进程，并列清受影响核心模块后按具体授权执行。 |
+| P1 / 未修复 | I-16 配置导出仍可覆盖凭据 | 单独列明导出过滤范围并取得相应授权后，以全新虚构配置验证不读入/不复制凭据；导入拒绝和面板提示不等于导出已安全。 |
+
+## 本次局部实现与隔离证据
+
+- **认证加密与调用方验证**：`_smoking/security_20261130_auth/verify_auth.py`；SEC-01 经主 Agent 最终交接 17 项全绿。本 Agent 静态核对源码差异与 harness 用例，没有重复运行认证测试。覆盖正常保存、缺依赖/加密异常拒绝、首次失败不建文件、部分加密失败不改整文件、set/clear 失败后时间缓存与文件不变、旧密文与旧明文只读兼容；还从源码 AST 提取实际 OpenAPI save/clear 函数和管理器 `_clear` 方法在虚构环境验证，失败向上传递、管理器不报告成功、不刷新/通知或清缓存。AST 方法级验证不等于整窗/真实登录验收；真实 Cookie 存储未参与。
+- **配置/资产导入主验证**：`_smoking/security_20261130_backup/verify_backup.py`；主 Agent 提供并由本 Agent 回读 `result_original.json` / `result_fixed.json`。原 HEAD 的 35 项基线出现 51 个失败子项和 6 个错误；扩展后的当前工作源码 41 项、0 失败、0 错误、0 跳过，新增 6 方法未重新计入原版基线。覆盖正常配置/资产导入、版本/manifest、ZIP 路径与冲突/链接、声明及流式资源限额、凭据目标拒绝、配置暂存/替换/恢复故障及取消、目录模式与资产不覆盖。补充覆盖目标祖先冲突正反顺序、真实 Windows 导入锁占用、解析后的凭据路径拒绝（受控 Path.resolve 模拟，不是实际 NTFS 短名）、完整恢复日志预验、日志字节限额及旧文件增长的哈希读取上限。此为隔离虚构环境结果，不是对真实配置执行恢复。
+- **独立 DB 验证**：执行 `python -B _smoking/security_20261130_db/verify_db.py`，最新 18 项、0 失败、0 错误、退出 0；Python 3.12.0 / SQLite 3.42.0。被测 `src/toolbox/backup.py` SHA-256 为 `ee12418a15a9d35f75aec695ca9fa926d87b0c7be4a357ae9b5ba1b3906ad1fa`，结果存于该 harness 目录的 `latest_result.json`。源码仅精确复制六个 Python 文件，审计钩子禁止目录外写入、真实 config/download/logs 访问、网络和子进程。
+- **DB 正常/兼容接入证据**：公开 `import_assets` 的 ZIP 与目录两入口；目标不存在按本地结构创建、重复导入新增为 0 且原行不变；旧源缺 `content_key`、旧目标补此已知列后再次导入仍为 0；已有本地 `_meta` 标记保持，外部 `_meta` / `_content_keys` 不导入。正常 fixture 来自本地 `_CREATE_TABLE` / `COLUMNS`，包含虚构中文文本、JSON、整数及 NULL。
+- **DB 拒绝/失败证据**：未知表、额外普通 JSON 列、非 canonical JSON 类型、损坏库、空去重键、降低后的行数/单值限额均拒绝；预取消不创建目标库；首批写入后取消，以及后表故障，均保留原 DB 逻辑状态与 SHA-256，后者还验证前表新增行和已执行的 ALTER 同时回滚；新目标写入失败不留下目标库或临时 DB。源库只读、query_only、trusted_schema 及 ATTACH 限额另有直接执行边界验证。没有构造或执行外部恶意脚本，没有真实网络。
+- **清理与证据边界**：成功 run 的源码副本、虚构库与临时输出已清理；首轮 harness 自身 fixture 连接未显式关闭引起的清理错误已修复并清理，不计为业务缺陷。只保留可复用脚本和无敏感数据的结果摘要，均在被忽略的 `_smoking/`，不暂存/提交。该 DB harness 是修复后专项验证，不冒称其自身完成了修复前失败复现。
+- **桌面面板隔离验证**：主 Agent 最终交接 `_smoking/security_20261130_ui/verify_ui.py` 的 8 项全绿；本 Agent 回读 `latest_result.json` 确认 8 项、0 失败、0 错误、0 跳过。实际 `BackupPanel` 离屏构造，fake engine/common.run_bg，覆盖配置确认/成功/拒绝、资产真实统计/拒绝/取消/进度及标签 heightForWidth 几何。截图环境缺少中文字体，只能确认几何和回调，不能宣称完整视觉或原生 Windows 验收。
+- **WebUI 分层结论**：WebUI 备份缺少既有 L3/API，属于后端能力/授权阻塞，**不是桌面专属**；不能借 L2 同步新增后端，本轮没有 WebUI 修改，也不记为跨端同步完成。
+
+## 尚未覆盖和授权边界
+
+- 尚未逐一建立 312 个字面 Web 路由的完整输入到存储 / 平台副作用调用图；桌面所有信号连接、定时任务、CLI、动态路由、所有平台适配器与第三方内部重定向 / Cookie 行为仍需后续分批盘点。不能将本文件记为“全软件每接口已安全验收”。
+- 本轮没有做在线漏洞查询、依赖解析或发布产物检查；该方向由 SEC-06 writer 单独核实，不能据当前源码宣称存在某个已知 CVE，亦不能宣称无漏洞。
+- 核心八模块含共享代码的直接 / 间接影响仍须具体授权；WebUI 仅限 L2，新增安全规则和盘点不授权修改 L3–L5。真实 Cookie、登录快照和同源旧副本绝不写入、迁移、刷新、删除、复制测试或自动回滚。
+- 用户运行中实例保持原状；本轮没有接入真实实例、创建真实数据库快照、执行真实备份导出、调用腾讯文档写入、安装依赖、部署、推送或发布。隔离导入只读入新造虚构数据，不复制真实数据。
+- 主 Agent 在唯一日报与任务表中应保留首轮静态范围、I-08/I-15 局部通过证据、桌面面板离屏验证局限、I-16 仍未修复和其它未覆盖项；不能把局部通过、面板提示或规则更新合并表述为全软件底层安全完成。

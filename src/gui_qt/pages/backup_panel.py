@@ -56,19 +56,19 @@ class BackupPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
 
-        self._caption(layout, "配置备份：工作目录与导出目录、登录状态、账号名单与分组、"
+        self._caption(layout, "配置备份：工作目录与导出目录、账号名单与分组、"
                               "弹幕姬 / 录制 / 音乐标签等页面设置；不含已获取资产、媒体文件与数据库快照。")
         self._caption(layout, "资产备份：资产数据库快照与统一导出目录全树；导入只补充缺失文件，"
                               "数据库按去重键合并，不删除本地多出的文件。")
-        self._caption(layout, "导入配置会覆盖同名配置文件，重启应用后生效；建议先导出当前配置留底，"
-                              "备份文件放在软件目录之外。")
+        self._caption(layout, "配置导出可能包含登录数据，请妥善保管；导入不接受登录数据，"
+                              "同名普通配置会被覆盖，重启后生效。资产导入取消或失败时保留已完成项目。")
 
         config_row = QHBoxLayout()
         config_row.setSpacing(6)
         config_row.addWidget(self._btn("导出配置…", self._export_config,
                                        "把所有设置打包成 zip（不含已获取资产与媒体）"))
         config_row.addWidget(self._btn("导入配置…", self._import_config,
-                                       "导入配置 zip，覆盖同名配置文件，重启后生效"))
+                                       "导入不含登录数据的配置 zip，覆盖同名配置文件，重启后生效"))
         config_row.addStretch(1)
         layout.addLayout(config_row)
         self.config_status = self._status(layout)
@@ -136,7 +136,7 @@ class BackupPanel(QWidget):
             return
         if QMessageBox.question(
                 self, "导入配置",
-                "导入会覆盖当前同名配置文件，重启应用后全部生效。\n确定继续吗？",
+                "导入不接受含登录数据的备份；普通配置会覆盖当前同名文件，重启后生效。\n确定继续吗？",
                 QMessageBox.Yes | QMessageBox.No,
                 QMessageBox.No) != QMessageBox.Yes:
             return
@@ -249,7 +249,8 @@ class BackupPanel(QWidget):
                 self.assets_status.setText(f"导入失败：{err}")
                 self.app.toast(f"导入失败：{err}", "error")
                 return
-            text = f"已导入 {result['files']} 个文件（{result['size_text']}）"
+            text = (f"已导入 {result['files_copied']} 个文件，跳过 {result['files_skipped']} 个，"
+                    f"合并 {result['db_rows']} 条记录（{result['size_text']}）")
             self.assets_status.setText(text)
             self.app.toast(text, "success")
 

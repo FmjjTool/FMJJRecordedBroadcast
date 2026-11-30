@@ -19,12 +19,19 @@ zip 内布局（文件夹模式同构，无压缩层）：
 """
 
 import json
+import contextlib
+import hashlib
+import io
+import os
 import re
 import shutil
 import sqlite3
+import stat
 import sys
 import tempfile
 import threading
+import time
+import zlib
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -39,6 +46,29 @@ _CONFIG_EXCLUDE_FILES = {"collected.db", "increment.db", "rename_log.log",
                          "asset_index.db"}
 _CONFIG_EXCLUDE_DIRS = {"cache"}
 _CONFIG_EXCLUDE_SUFFIXES = (".db-wal", ".db-shm", ".bak")
+_CONFIG_BACKUP_SUFFIXES = {".json", ".txt", ".ini", ".toml", ".yaml",
+                           ".yml", ".xml", ".conf"}
+_SECRET_CONFIG_FILES = {
+    "cookies.json", "tcdoc_state.json", "github_auth.json",
+    "webwiki_auth.json", "kugou_lite_session.json",
+    "kugou_app_session.json", "kuwo_app_session.json",
+    "douyin_login_state.json", "livestream_summary.json",
+    "webwiki_analytics.json", "cookie.txt",
+}
+_CONFIG_IMPORT_MAX_ENTRIES = 1000
+_CONFIG_IMPORT_MAX_FILE = 16 * 1024 * 1024
+_CONFIG_IMPORT_MAX_TOTAL = 64 * 1024 * 1024
+_ASSET_IMPORT_MAX_ENTRIES = 100_000
+_ASSET_IMPORT_MAX_FILE = 20 * 1024 * 1024 * 1024
+_ASSET_IMPORT_MAX_TOTAL = 50 * 1024 * 1024 * 1024
+_IMPORT_MAX_RATIO = 250
+_MANIFEST_MAX_BYTES = 1024 * 1024
+_IMPORT_CHUNK_BYTES = 1024 * 1024
+_CONFIG_TRANSACTION_DIR = ".backup-import-transaction"
+_DB_MAX_TABLES = 64
+_DB_MAX_ROWS = 5_000_000
+_DB_MAX_CELL_BYTES = 16 * 1024 * 1024
+_DB_TIMEOUT_SECONDS = 60
 
 # dev 模式散落在模块旁的账号数据（frozen 时位于 config/，与目录扫描结果去重）
 _MODULE_FILES = (
@@ -56,6 +86,12 @@ _STORED_SUFFIXES = {".mp4", ".flv", ".mkv", ".mov", ".avi", ".ts", ".m4v", ".wmv
                     ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
                     ".mp3", ".flac", ".wav", ".m4a", ".ogg", ".aac", ".opus",
                     ".zip", ".7z", ".rar"}
+_ASSET_IMPORT_SUFFIXES = _STORED_SUFFIXES | {
+    ".txt", ".json", ".jsonl", ".csv", ".tsv", ".md", ".html", ".htm",
+    ".xml", ".xlsx", ".xls", ".pdf", ".ass", ".ssa", ".srt", ".vtt",
+    ".lrc", ".log", ".yaml", ".yml", ".nfo", ".avif", ".heic", ".webm",
+    ".m3u", ".m3u8", ".m4s", ".mpd", ".jpg_large", ".krc", ".qrc",
+}
 
 # 表名/列名白名单（导入的 sqlite 可能含任意对象名，防注入）
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9_]+$")
@@ -101,6 +137,61 @@ def _safe_rel(rel_parts) -> bool:
         for p in rel_parts)
 
 
+def _safe_rel_strict(rel_parts) -> bool:
+    reserved = {"con", "prn", "aux", "nul",
+                *(f"com{i}" for i in range(1, 10)),
+                *(f"lpt{i}" for i in range(1, 10))}
+    return (_safe_rel(rel_parts) and all(
+        isinstance(p, str) and not any(ord(c) < 32 or c in '<>"|?*' for c in p)
+        and p.split(".", 1)[0].casefold() not in reserved
+        for p in rel_parts))
+
+
+def _is_reparse(path: Path) -> bool:
+    """Detect symbolic links and Windows reparse points without following them."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    attrs = getattr(info, "st_file_attributes", 0)
+    return stat.S_ISLNK(info.st_mode) or bool(
+        attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
+
+
+def _safe_target(base: Path, rel_parts) -> Path:
+    """Resolve an import target under a controlled root and reject linked components."""
+    if not _safe_rel_strict(rel_parts):
+        raise BackupError("备份包含不安全的文件路径")
+    base = base.absolute()
+    if any(_is_reparse(p) for p in (base, *base.parents)):
+        raise BackupError("备份根目录包含符号链接或重解析点")
+    root = base.resolve()
+    target = root.joinpath(*rel_parts)
+    probe = root
+    for part in rel_parts:
+        probe = probe / part
+        if _is_reparse(probe):
+            raise BackupError("备份目标包含符号链接或重解析点")
+        if probe.is_file() and probe.stat().st_nlink > 1:
+            raise BackupError("备份路径包含多链接文件")
+        if probe.exists() and probe != target and not probe.is_dir():
+            raise BackupError("备份目标路径不是目录")
+    if not target.resolve(strict=False).is_relative_to(root):
+        raise BackupError("备份目标路径超出允许目录")
+    return target
+
+
+def _secret_path(parts) -> bool:
+    names = [str(p).casefold() for p in parts]
+    if any(name in _SECRET_CONFIG_FILES for name in names):
+        return True
+    return any(
+        name in {"browser", "browsers", "profile", "profiles", "cookies",
+                 "sessions", "storage_state", "webengine"}
+        or name.startswith(("login_", "login-"))
+        for name in names[:-1])
+
+
 # ==================== 配置导出 / 导入 ====================
 
 def _collect_config_entries() -> list:
@@ -143,51 +234,332 @@ def export_config(zip_path: str) -> dict:
     return {"files": len(entries), "bytes": total, "size_text": _fmt_size(total)}
 
 
-def import_config(zip_path: str) -> dict:
-    """从 zip 导入配置（覆盖写入；散落账号数据按当前运行模式回到实际位置）。
+def _zip_preflight(z, kind, cancel=None):
+    config = kind == "config"
+    max_entries = _CONFIG_IMPORT_MAX_ENTRIES if config else _ASSET_IMPORT_MAX_ENTRIES
+    max_file = _CONFIG_IMPORT_MAX_FILE if config else _ASSET_IMPORT_MAX_FILE
+    max_total = _CONFIG_IMPORT_MAX_TOTAL if config else _ASSET_IMPORT_MAX_TOTAL
+    infos = z.infolist()
+    if len(infos) > max_entries:
+        raise BackupError("备份条目数超过安全限额")
+    seen, total = set(), 0
+    for info in infos:
+        _cancelled(cancel)
+        raw = info.orig_filename
+        parts = tuple(raw.rstrip("/").split("/"))
+        if not _safe_rel_strict(parts) or raw != info.filename:
+            raise BackupError("备份包含不安全的文件路径")
+        key = "/".join(parts).casefold()
+        if key in seen:
+            raise BackupError("备份包含重复或大小写冲突路径")
+        seen.add(key)
+        mode = info.external_attr >> 16
+        filetype = stat.S_IFMT(mode)
+        if (filetype not in (0, stat.S_IFREG, stat.S_IFDIR)
+                or info.external_attr & 0x400):
+            raise BackupError("备份包含链接或特殊文件")
+        if info.flag_bits & 1 or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            raise BackupError("备份包含不支持的加密或压缩格式")
+        limit = min(max_file, _MANIFEST_MAX_BYTES) if raw == MANIFEST else max_file
+        if info.file_size < 0 or info.compress_size < 0 or info.file_size > limit:
+            raise BackupError("备份单文件大小超过安全限额")
+        total += info.file_size
+        if total > max_total:
+            raise BackupError("备份展开总大小超过安全限额")
+        if info.file_size > max(1, info.compress_size) * _IMPORT_MAX_RATIO:
+            raise BackupError("备份压缩比超过安全限额")
+        if info.is_dir() and info.file_size:
+            raise BackupError("备份目录条目格式错误")
+    if MANIFEST not in {i.filename for i in infos if not i.is_dir()}:
+        raise BackupError("备份缺少 backup_manifest.json")
+    return infos, max_file, max_total
 
-    返回 {files}。导入的是磁盘配置，运行中的页面仍持有内存态，重启后全部生效。
-    """
+
+def _copy_limited(source, dest, limit, budget, max_total, cancel=None):
+    actual = 0
+    while True:
+        _cancelled(cancel)
+        chunk = source.read(min(_IMPORT_CHUNK_BYTES, limit - actual + 1))
+        if not chunk:
+            break
+        actual += len(chunk)
+        budget[0] += len(chunk)
+        if actual > limit or budget[0] > max_total:
+            raise BackupError("备份实际读取大小超过安全限额")
+        dest.write(chunk)
+    return actual
+
+
+def _read_zip_entry(z, info, dest, max_file, budget, max_total, cancel=None):
+    with z.open(info) as source:
+        size = _copy_limited(source, dest, min(info.file_size, max_file),
+                             budget, max_total, cancel)
+    if size != info.file_size:
+        raise BackupError("备份文件长度与清单不一致")
+    return size
+
+
+def _parse_manifest(payload, kind):
     try:
-        z = zipfile.ZipFile(zip_path)
-    except (zipfile.BadZipFile, OSError) as e:
-        raise BackupError(f"无法读取 zip 包：{e}")
-    with z:
-        try:
-            manifest = json.loads(z.read(MANIFEST).decode("utf-8"))
-        except KeyError:
-            raise BackupError("不是有效的配置备份（缺 backup_manifest.json）")
-        if manifest.get("type") != "config":
-            raise BackupError("该备份不是配置备份"
-                              + (f"（类型：{manifest.get('type')}）" if manifest.get("type") else ""))
-        entries = []
-        for name in z.namelist():
-            if name == MANIFEST or name.endswith("/"):
-                continue
-            parts = tuple(name.split("/"))
-            if not _safe_rel(parts):
-                raise BackupError("备份包含不安全的文件路径")
-            if len(parts) >= 2 and parts[0] == "config":
-                rel = parts[1:]
-                base = get_config_dir().resolve()
-                target = base.joinpath(*rel)
-            elif len(parts) == 3 and parts[0] == "modules":
-                target = _module_file_path(parts[1], parts[2])
-                base = target.parent.resolve()
-            else:
-                continue
-            if not target.resolve().is_relative_to(base):
-                raise BackupError("备份目标路径超出允许目录")
-            entries.append((name, target))
-        # 全包预检完成后再写入，禁止先导入合法文件再发现源码覆盖。
-        count = 0
-        for name, target in entries:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(z.read(name))
-            count += 1
-    if count == 0:
-        raise BackupError("备份包内没有可导入的配置文件")
-    return {"files": count}
+        value = json.loads(payload.decode("utf-8"))
+    except (ValueError, UnicodeError, RecursionError):
+        raise BackupError("备份清单格式错误") from None
+    if (not isinstance(value, dict) or value.get("type") != kind
+            or type(value.get("version")) is not int or value["version"] != 1):
+        raise BackupError("备份类型或版本不受支持")
+    return value
+
+
+def _config_target(name, cfg):
+    parts = tuple(name.split("/"))
+    if not _safe_rel_strict(parts):
+        raise BackupError("备份包含不安全的文件路径")
+    if _secret_path(parts):
+        raise BackupError("此备份包含受保护的登录数据，不能通过配置导入恢复")
+    if parts[0] == "config" and len(parts) >= 2:
+        target = _safe_target(cfg, parts[1:])
+        # Windows may resolve an existing file alias to a different long name.
+        rel = target.resolve(strict=False).relative_to(cfg.resolve()).parts
+        if _secret_path(rel):
+            raise BackupError("此备份包含受保护的登录数据，不能通过配置导入恢复")
+        if (rel[0].casefold() in _CONFIG_EXCLUDE_DIRS
+                or rel[-1].casefold() in _CONFIG_EXCLUDE_FILES
+                or any(p.casefold().startswith(".backup-import") for p in rel)
+                or Path(rel[-1]).suffix.lower() not in _CONFIG_BACKUP_SUFFIXES):
+            raise BackupError("备份包含不允许导入的配置文件")
+        return target
+    if parts[0] == "modules" and len(parts) == 3:
+        target = _module_file_path(parts[1], parts[2])
+        return _safe_target(target.parent, (target.name,))
+    raise BackupError("备份包含不允许导入的目录")
+
+
+def _reserve_target(target, seen, ancestors):
+    key = tuple(p.casefold() for p in target.resolve(strict=False).parts)
+    prefixes = [key[:i] for i in range(1, len(key))]
+    if key in seen or key in ancestors or any(p in seen for p in prefixes):
+        raise BackupError("备份目标存在重复或文件与目录冲突")
+    seen.add(key)
+    ancestors.update(prefixes)
+
+
+@contextlib.contextmanager
+def _config_import_lock(cfg):
+    path = _safe_target(cfg, (".backup-import.lock",))
+    try:
+        lock = path.open("a+b")
+        lock.seek(0, os.SEEK_END)
+        if lock.tell() == 0:
+            lock.write(b"0")
+            lock.flush()
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if "lock" in locals():
+            lock.close()
+        raise BackupError("另一个配置导入正在执行，或无法取得导入锁") from None
+    try:
+        yield
+    finally:
+        lock.close()  # OS releases the lock even if the importing process exits.
+
+
+def _digest_file(path, cancel=None):
+    if not path.exists():
+        return None
+    if not path.is_file() or _is_reparse(path) or path.stat().st_nlink > 1:
+        raise BackupError("配置目标不是普通文件")
+    h = hashlib.sha256()
+    size = 0
+    with path.open("rb") as source:
+        for chunk in iter(lambda: source.read(_IMPORT_CHUNK_BYTES), b""):
+            _cancelled(cancel)
+            size += len(chunk)
+            if size > _CONFIG_IMPORT_MAX_FILE:
+                raise BackupError("配置文件实际大小超过安全限额")
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _atomic_install(source, target):
+    """Stage on the destination volume, flush, then atomically replace one file."""
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix=".backup-import-", dir=target.parent,
+                                         delete=False) as dest:
+            temp = Path(dest.name)
+            with source.open("rb") as src:
+                shutil.copyfileobj(src, dest, _IMPORT_CHUNK_BYTES)
+            dest.flush()
+            os.fsync(dest.fileno())
+        shutil.copystat(source, temp)
+        os.replace(temp, target)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def _write_journal(txn, journal):
+    pending = txn / "journal.pending"
+    payload = json.dumps(journal, ensure_ascii=False).encode("utf-8")
+    if len(payload) > _MANIFEST_MAX_BYTES:
+        raise BackupError("配置恢复日志超过安全限额")
+    with pending.open("wb") as dest:
+        dest.write(payload)
+        dest.flush()
+        os.fsync(dest.fileno())
+    os.replace(pending, txn / "journal.json")
+
+
+def _rollback_config(txn, journal, cfg):
+    for index, entry in reversed(list(enumerate(journal["entries"]))):
+        target = _config_target(entry["name"], cfg)
+        current = _digest_file(target)
+        if current == entry["old_hash"]:
+            continue
+        if current != entry["new_hash"]:
+            raise BackupError("配置目标已被其他操作修改，停止自动恢复")
+        if entry["old_hash"] is None:
+            target.unlink()
+        else:
+            saved = _safe_target(txn, ("old", str(index)))
+            if _digest_file(saved) != entry["old_hash"]:
+                raise BackupError("配置恢复副本校验失败")
+            _atomic_install(saved, target)
+
+
+def _recover_config(txn, cfg):
+    if not txn.exists():
+        return
+    if _is_reparse(txn):
+        raise BackupError("配置恢复目录不是普通目录")
+    try:
+        journal_path = _safe_target(txn, ("journal.json",))
+        if journal_path.stat().st_size > _MANIFEST_MAX_BYTES:
+            raise ValueError()
+        journal = json.loads(journal_path.read_text(encoding="utf-8"))
+        if (not isinstance(journal, dict) or type(journal.get("version")) is not int
+                or journal["version"] != 1
+                or journal.get("state") not in {"prepared", "committing", "committed"}
+                or not isinstance(journal.get("entries"), list)
+                or len(journal["entries"]) > _CONFIG_IMPORT_MAX_ENTRIES):
+            raise ValueError()
+        targets, ancestors = set(), set()
+        for entry in journal["entries"]:
+            if (not isinstance(entry, dict) or not isinstance(entry.get("name"), str)
+                    or not isinstance(entry.get("new_hash"), str)
+                    or re.fullmatch(r"[0-9a-f]{64}", entry["new_hash"]) is None
+                    or "old_hash" not in entry
+                    or (entry["old_hash"] is not None and (
+                        not isinstance(entry["old_hash"], str)
+                        or re.fullmatch(r"[0-9a-f]{64}", entry["old_hash"]) is None))):
+                raise ValueError()
+            _reserve_target(_config_target(entry["name"], cfg), targets, ancestors)
+        if journal["state"] == "committing":
+            _rollback_config(txn, journal, cfg)
+        shutil.rmtree(txn)
+    except Exception:
+        raise BackupError("上次配置导入恢复未完成；已保留恢复目录，请先处理后再导入") from None
+
+
+def import_config(zip_path: str, cancel=None) -> dict:
+    """Validate and stage the complete backup before a recoverable, atomic-per-file commit."""
+    cfg = get_config_dir().absolute()
+    txn = _safe_target(cfg, (_CONFIG_TRANSACTION_DIR,))
+    try:
+        with _config_import_lock(cfg):
+            _recover_config(txn, cfg)
+            # Read/CRC/parse failures must happen before taking any original-file snapshot.
+            with zipfile.ZipFile(zip_path) as z, tempfile.TemporaryDirectory() as td:
+                infos, max_file, max_total = _zip_preflight(z, "config", cancel)
+                budget = [0]
+                manifest = next(i for i in infos if i.filename == MANIFEST)
+                buf = io.BytesIO()
+                _read_zip_entry(z, manifest, buf, _MANIFEST_MAX_BYTES, budget, max_total, cancel)
+                _parse_manifest(buf.getvalue(), "config")
+                entries, targets, ancestors = [], set(), set()
+                for info in infos:
+                    if info.is_dir() or info.filename == MANIFEST:
+                        continue
+                    target = _config_target(info.filename, cfg)
+                    _reserve_target(target, targets, ancestors)
+                    stage = Path(td) / str(len(entries))
+                    with stage.open("wb") as dest:
+                        _read_zip_entry(z, info, dest, max_file, budget, max_total, cancel)
+                    if target.suffix.lower() == ".json":
+                        try:
+                            parsed = json.loads(stage.read_text(encoding="utf-8-sig"))
+                            if not isinstance(parsed, (dict, list)):
+                                raise ValueError()
+                        except (ValueError, UnicodeError, RecursionError):
+                            raise BackupError("备份中的 JSON 配置格式错误") from None
+                    entries.append((info.filename, target, stage))
+                if not entries:
+                    raise BackupError("备份包内没有可导入的配置文件")
+                _cancelled(cancel)
+                txn.mkdir()
+                (txn / "old").mkdir()
+                (txn / "new").mkdir()
+                journal = {"version": 1, "state": "prepared", "entries": []}
+                old_budget = [0]
+                try:
+                    for index, (name, target, stage) in enumerate(entries):
+                        _cancelled(cancel)
+                        _config_target(name, cfg)
+                        if target.exists() and target.stat().st_size > max_file:
+                            raise BackupError("原配置超过恢复限额，拒绝覆盖")
+                        old_hash = _digest_file(target, cancel)
+                        if old_hash is not None:
+                            saved = txn / "old" / str(index)
+                            with target.open("rb") as source, saved.open("wb") as dest:
+                                _copy_limited(source, dest, max_file, old_budget, max_total, cancel)
+                                dest.flush()
+                                os.fsync(dest.fileno())
+                            shutil.copystat(target, saved)
+                            if _digest_file(txn / "old" / str(index)) != old_hash:
+                                raise BackupError("原配置在备份时发生变化")
+                        shutil.copy2(stage, txn / "new" / str(index))
+                        journal["entries"].append({"name": name, "old_hash": old_hash,
+                                                   "new_hash": _digest_file(stage)})
+                    _write_journal(txn, journal)
+                    _cancelled(cancel)
+                    journal["state"] = "committing"
+                    _write_journal(txn, journal)
+                    for index, entry in enumerate(journal["entries"]):
+                        _cancelled(cancel)
+                        target = _config_target(entry["name"], cfg)
+                        if _digest_file(target) != entry["old_hash"]:
+                            raise BackupError("原配置已被其他操作修改，拒绝覆盖")
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        _config_target(entry["name"], cfg)
+                        _atomic_install(txn / "new" / str(index), target)
+                    journal["state"] = "committed"
+                    _write_journal(txn, journal)
+                except BaseException as exc:
+                    try:
+                        if journal["state"] != "prepared":
+                            _rollback_config(txn, journal, cfg)
+                        shutil.rmtree(txn)
+                    except Exception:
+                        raise BackupError("配置导入失败且恢复未完成；已保留恢复目录，请勿继续覆盖") from None
+                    if isinstance(exc, BackupError):
+                        raise
+                    raise BackupError("配置导入失败，原配置已保留") from None
+                try:
+                    shutil.rmtree(txn)
+                except OSError:
+                    # A committed journal is safe to clean at the next locked import.
+                    pass
+                return {"files": len(entries)}
+    except BackupError:
+        raise
+    except (OSError, ValueError, RuntimeError, zipfile.BadZipFile, zlib.error, EOFError):
+        raise BackupError("无法读取或校验配置备份，未完成导入") from None
 
 
 # ==================== 资产导出 / 导入 ====================
@@ -204,51 +576,191 @@ def _snapshot_db(db_path: Path, tmp_path: Path):
         dst.close()
 
 
-def _merge_db(target: Path, imported: Path) -> int:
-    """合并 sqlite：ATTACH + 逐表 INSERT OR IGNORE（主键/去重键冲突跳过）。
+def _trusted_db_ddl(db_name, table):
+    if db_name == "collected.db" and table == "videos":
+        from .collected_store import _CREATE_TABLE
+        return _CREATE_TABLE
+    if (db_name == "increment.db" and _SAFE_NAME.fullmatch(table)
+            and not table.startswith(("_", "sqlite_")) and len(table) <= 64):
+        from .increment_db import COLUMNS
+        cols = ", ".join(f'"{name}" {ctype}' for name, ctype in COLUMNS)
+        return f'CREATE TABLE IF NOT EXISTS "{table}" ({cols})'
+    raise BackupError("资产数据库包含不支持的表")
 
-    目标缺表则按备份内结构建表，缺列则补列（结构演进兼容）。返回插入行数。
-    """
-    if not imported.exists() or imported.stat().st_size == 0:
-        return 0
-    target.parent.mkdir(parents=True, exist_ok=True)
-    dst = sqlite3.connect(target, timeout=30)
-    inserted = 0
+
+def _harden_db(conn, cancel):
+    conn.enable_load_extension(False)
+    conn.execute("PRAGMA trusted_schema=OFF")
+    if conn.execute("PRAGMA trusted_schema").fetchone() != (0,):
+        raise BackupError("当前 SQLite 缺少安全 schema 支持")
+    if not hasattr(conn, "setlimit"):
+        raise BackupError("当前 SQLite 缺少导入资源限制支持")
+    conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _DB_MAX_CELL_BYTES)
+    conn.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 1024 * 1024)
+    conn.setlimit(sqlite3.SQLITE_LIMIT_COLUMN, 128)
+    conn.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+    deadline = time.monotonic() + _DB_TIMEOUT_SECONDS
+    conn.set_progress_handler(lambda: int(
+        (cancel is not None and cancel.is_set()) or time.monotonic() > deadline), 1000)
+
+
+def _normalize_ddl(sql):
+    return re.sub(r'[\s"\[\]]', '', sql or '').replace(chr(96), '').casefold().replace("ifnotexists", "")
+
+
+def _verify_db_table(conn, db_name, table):
+    ddl = _trusted_db_ddl(db_name, table)
+    sql = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+                       (table,)).fetchone()
+    if not sql:
+        return None
+    actual = conn.execute(f'PRAGMA table_xinfo("{table}")').fetchall()
+    with contextlib.closing(sqlite3.connect(":memory:")) as reference:
+        reference.execute(ddl)
+        expected = reference.execute(f'PRAGMA table_xinfo("{table}")').fetchall()
+    old_ddl = None
+    if db_name == "increment.db":
+        from .increment_db import COLUMNS
+        old_cols = ", ".join(f'"{n}" {t}' for n, t in COLUMNS if n != "content_key")
+        old_ddl = f'CREATE TABLE "{table}" ({old_cols})'
+    same_shape = [tuple(r[1:]) for r in actual] == [tuple(r[1:]) for r in expected]
+    old_shape = (old_ddl is not None and [tuple(r[1:]) for r in actual]
+                 == [tuple(r[1:]) for r in expected if r[1] != "content_key"])
+    allowed_sql = {_normalize_ddl(ddl)}
+    if old_ddl:
+        allowed_sql.add(_normalize_ddl(old_ddl))
+    if (not (same_shape or old_shape) or _normalize_ddl(sql[0]) not in allowed_sql
+            or any(row[3] != "pk" for row in conn.execute(f'PRAGMA index_list("{table}")'))):
+        raise BackupError("资产数据库结构不匹配，拒绝外部 schema、约束或未知列")
+    return [row[1] for row in actual]
+
+
+def _import_db_tables(conn, db_name):
+    objects = conn.execute("SELECT type,name,sql FROM sqlite_master").fetchall()
+    if len(objects) > _DB_MAX_TABLES * 4:
+        raise BackupError("资产数据库对象数超过限额")
+    tables = []
+    for kind, name, sql in objects:
+        if name.startswith("sqlite_"):
+            continue
+        if kind != "table" or "virtual" in (sql or "").casefold():
+            raise BackupError("资产数据库包含不允许的视图、索引、触发器或虚拟表")
+        if db_name == "increment.db" and name in {"_meta", "_content_keys"}:
+            continue
+        cols = _verify_db_table(conn, db_name, name)
+        tables.append((name, cols))
+    if len(tables) > _DB_MAX_TABLES:
+        raise BackupError("资产数据库表数超过限额")
+    return tables
+
+
+def _open_import_db(imported, cancel):
+    if not imported.is_file() or imported.stat().st_size == 0:
+        raise BackupError("资产数据库为空或损坏")
+    conn = sqlite3.connect(imported.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
     try:
-        dst.execute("ATTACH DATABASE ? AS imp", (str(imported),))
-        tables = [r[0] for r in dst.execute(
-            "SELECT name FROM imp.sqlite_master WHERE type='table'")]
-        tables = [t for t in tables
-                  if not t.startswith("sqlite_") and _SAFE_NAME.match(t)]
-        for t in tables:
-            ddl = (dst.execute("SELECT sql FROM imp.sqlite_master"
-                               " WHERE type='table' AND name=?", (t,)).fetchone() or [None])[0]
-            if not ddl:
-                continue
-            if not dst.execute("SELECT 1 FROM sqlite_master"
-                               " WHERE type='table' AND name=?", (t,)).fetchone():
-                if "IF NOT EXISTS" not in ddl.upper():
-                    ddl = ddl.replace("CREATE TABLE", "CREATE TABLE IF NOT EXISTS", 1)
-                dst.execute(ddl)
-            imp_cols = {r[1]: (r[2] or "TEXT") for r in dst.execute(
-                f'PRAGMA imp.table_info("{t}")') if _SAFE_NAME.match(r[1] or "")}
-            have = {r[1] for r in dst.execute(f'PRAGMA main.table_info("{t}")')}
-            for c, ctype in imp_cols.items():
-                if c not in have:
-                    dst.execute(f'ALTER TABLE main."{t}" ADD COLUMN "{c}" {ctype}')
-            if not imp_cols:
-                continue
-            cols = ",".join(f'"{c}"' for c in imp_cols)
-            cur = dst.execute(f'INSERT OR IGNORE INTO main."{t}" ({cols})'
-                              f' SELECT {cols} FROM imp."{t}"')
-            inserted += max(cur.rowcount, 0)
-        dst.commit()
-    finally:
+        _harden_db(conn, cancel)
+        conn.execute("PRAGMA query_only=ON")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _db_batches(cursor, cancel):
+    """Bound both row count and materialized values in an import batch."""
+    batch, size = [], 0
+    for row in cursor:
+        _cancelled(cancel)
+        row_size = sum(len(v) * 4 if isinstance(v, str) else
+                       len(v) if isinstance(v, bytes) else 8 for v in row)
+        if batch and (len(batch) >= 256 or size + row_size > _DB_MAX_CELL_BYTES):
+            yield batch
+            batch, size = [], 0
+        batch.append(row)
+        size += row_size
+    if batch:
+        yield batch
+
+
+def _validate_import_db(imported, db_name, cancel=None):
+    with contextlib.closing(_open_import_db(imported, cancel)) as source:
+        rows = 0
+        for table, columns in _import_db_tables(source, db_name):
+            cursor = source.execute(f'SELECT * FROM "{table}" NOT INDEXED')
+            for batch in _db_batches(cursor, cancel):
+                rows += len(batch)
+                if rows > _DB_MAX_ROWS:
+                    raise BackupError("资产数据库行数超过限额")
+                key_pos = columns.index("dedup_key")
+                if any(not isinstance(row[key_pos], str) or not row[key_pos] for row in batch):
+                    raise BackupError("资产数据库去重键格式错误")
+
+
+def _merge_db(target: Path, imported: Path, cancel=None) -> int:
+    """Read external row values only; schema and dedup constraints are always local."""
+    db_name = target.name
+    if db_name not in _ASSET_DBS:
+        raise BackupError("不允许导入该数据库")
+    inserted, temporary = 0, None
+    with contextlib.closing(_open_import_db(imported, cancel)) as source:
+        tables = _import_db_tables(source, db_name)
+        _cancelled(cancel)
+        target = _safe_target(target.parent, (db_name,))
+        if target.exists() and not target.is_file():
+            raise BackupError("资产目标数据库不是普通文件")
+        for suffix in ("-wal", "-shm", "-journal"):
+            _safe_target(target.parent, (db_name + suffix,))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        actual_target = target
+        if not target.exists():
+            with tempfile.NamedTemporaryFile(prefix=".backup-db-", dir=target.parent,
+                                             delete=False) as temp:
+                temporary = Path(temp.name)
+            actual_target = temporary
+        dst = None
         try:
-            dst.execute("DETACH DATABASE imp")
-        except Exception:
-            pass
-        dst.close()
+            dst = sqlite3.connect(actual_target, timeout=5)
+            _harden_db(dst, cancel)
+            _import_db_tables(dst, db_name)
+            dst.execute("BEGIN IMMEDIATE")
+            rows = 0
+            for table, columns in tables:
+                _cancelled(cancel)
+                have = _verify_db_table(dst, db_name, table)
+                if have is None:
+                    dst.execute(_trusted_db_ddl(db_name, table))
+                elif db_name == "increment.db" and "content_key" not in have:
+                    dst.execute(f'ALTER TABLE "{table}" ADD COLUMN "content_key" TEXT')
+                names = ",".join(f'"{c}"' for c in columns)
+                query = (f'INSERT INTO "{table}" ({names}) VALUES '
+                         f'({",".join("?" for _ in columns)}) '
+                         'ON CONFLICT(dedup_key) DO NOTHING')
+                cursor = source.execute(f'SELECT {names} FROM "{table}" NOT INDEXED')
+                for batch in _db_batches(cursor, cancel):
+                    rows += len(batch)
+                    if rows > _DB_MAX_ROWS:
+                        raise BackupError("资产数据库行数超过限额")
+                    key_pos = columns.index("dedup_key")
+                    if any(not isinstance(row[key_pos], str) or not row[key_pos] for row in batch):
+                        raise BackupError("资产数据库去重键格式错误")
+                    before = dst.total_changes
+                    dst.executemany(query, batch)
+                    inserted += dst.total_changes - before
+            dst.commit()
+            dst.close()
+            dst = None
+            if temporary is not None and not _publish_asset(temporary, target):
+                raise BackupError("资产目标数据库已被其他操作创建，请重试")
+        except BaseException:
+            if dst is not None:
+                dst.rollback()
+            raise
+        finally:
+            if dst is not None:
+                dst.close()
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
     return inserted
 
 
@@ -365,79 +877,151 @@ def import_assets(src: str, on_progress=None, cancel=None) -> dict:
 
 
 def _check_assets_manifest(manifest) -> None:
-    if not isinstance(manifest, dict) or manifest.get("type") != "assets":
-        got = (manifest or {}).get("type") if isinstance(manifest, dict) else ""
-        raise BackupError("该备份不是资产备份" + (f"（类型：{got}）" if got else ""))
+    if (not isinstance(manifest, dict) or manifest.get("type") != "assets"
+            or type(manifest.get("version")) is not int or manifest["version"] != 1):
+        raise BackupError("备份类型或版本不受支持")
+
+
+def _asset_target(name, export_root, cfg):
+    parts = tuple(name.split("/"))
+    if not _safe_rel_strict(parts):
+        raise BackupError("备份包含不安全的文件路径")
+    if parts[0] == "data" and len(parts) >= 2:
+        if Path(parts[-1]).suffix.lower() not in _ASSET_IMPORT_SUFFIXES:
+            raise BackupError("资产备份包含不支持的文件类型")
+        return _safe_target(export_root, parts[1:]), False
+    if parts[0] == "db" and len(parts) == 2 and parts[1] in _ASSET_DBS:
+        return _safe_target(cfg, (parts[1],)), True
+    raise BackupError("资产备份包含不允许的目录或数据库")
+
+
+def _publish_asset(stage, target):
+    """Publish a fully read file without ever replacing an existing user file."""
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix=".backup-asset-", dir=target.parent,
+                                         delete=False) as dest:
+            temp = Path(dest.name)
+            with stage.open("rb") as source:
+                shutil.copyfileobj(source, dest, _IMPORT_CHUNK_BYTES)
+            dest.flush()
+            os.fsync(dest.fileno())
+        if os.name == "nt":
+            # On Windows rename fails if the destination already exists.
+            os.rename(temp, target)
+        else:
+            os.link(temp, target)
+        return True
+    except FileExistsError:
+        return False
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+
+
+def _commit_assets(entries, export_root, cfg, on_progress, cancel):
+    copied = skipped = db_rows = total_bytes = 0
+    for i, (name, staged) in enumerate(entries, 1):
+        _cancelled(cancel)
+        target, is_db = _asset_target(name, export_root, cfg)
+        if is_db:
+            db_rows += _merge_db(target, staged, cancel=cancel)
+        elif target.exists():
+            if not target.is_file():
+                raise BackupError("资产目标不是普通文件")
+            skipped += 1
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _asset_target(name, export_root, cfg)
+            if _publish_asset(staged, target):
+                copied += 1
+                total_bytes += staged.stat().st_size
+            else:
+                skipped += 1
+        if on_progress:
+            on_progress(i, len(entries), name.split("/", 1)[-1])
+    # Include UI's existing keys while keeping the detailed API result compatible.
+    return {"files_copied": copied, "files_skipped": skipped, "db_rows": db_rows,
+            "files": copied, "bytes": total_bytes, "size_text": _fmt_size(total_bytes)}
 
 
 def _import_assets_zip(zp: Path, on_progress, cancel) -> dict:
     try:
-        z = zipfile.ZipFile(zp)
-    except (zipfile.BadZipFile, OSError) as e:
-        raise BackupError(f"无法读取 zip 包：{e}")
-    copied = skipped = 0
-    db_rows = 0
-    export_root = get_export_dir()
-    cfg = get_config_dir()
-    with z, tempfile.TemporaryDirectory() as td:
-        try:
-            manifest = json.loads(z.read(MANIFEST).decode("utf-8"))
-        except KeyError:
-            raise BackupError("不是有效的资产备份（缺 backup_manifest.json）")
-        _check_assets_manifest(manifest)
-        names = [n for n in z.namelist() if n != MANIFEST and not n.endswith("/")]
-        total = len(names)
-        for i, name in enumerate(names, 1):
-            _cancelled(cancel)
-            parts = tuple(name.split("/"))
-            if len(parts) >= 2 and parts[0] == "data" and _safe_rel(parts[1:]):
-                target = export_root.joinpath(*parts[1:])
-                if target.exists():
-                    skipped += 1
-                else:
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with z.open(name) as fsrc, open(target, "wb") as fdst:
-                        shutil.copyfileobj(fsrc, fdst)
-                    copied += 1
-            elif len(parts) == 2 and parts[0] == "db" and _safe_rel((parts[1],)):
-                tmp_db = Path(td) / parts[1]
-                with z.open(name) as fsrc, open(tmp_db, "wb") as fdst:
-                    shutil.copyfileobj(fsrc, fdst)
-                db_rows += _merge_db(cfg / parts[1], tmp_db)
-                tmp_db.unlink()
-            if on_progress:
-                on_progress(i, total, parts[-1])
-    return {"files_copied": copied, "files_skipped": skipped, "db_rows": db_rows}
+        export_root, cfg = get_export_dir(), get_config_dir()
+        with zipfile.ZipFile(zp) as z, tempfile.TemporaryDirectory() as td:
+            infos, max_file, max_total = _zip_preflight(z, "assets", cancel)
+            budget, buf = [0], io.BytesIO()
+            manifest = next(i for i in infos if i.filename == MANIFEST)
+            _read_zip_entry(z, manifest, buf, _MANIFEST_MAX_BYTES, budget, max_total, cancel)
+            _parse_manifest(buf.getvalue(), "assets")
+            entries, targets, ancestors = [], set(), set()
+            for info in infos:
+                if info.is_dir() or info.filename == MANIFEST:
+                    continue
+                target, is_db = _asset_target(info.filename, export_root, cfg)
+                _reserve_target(target, targets, ancestors)
+                staged = Path(td) / str(len(entries))
+                with staged.open("wb") as dest:
+                    _read_zip_entry(z, info, dest, max_file, budget, max_total, cancel)
+                if is_db:
+                    _validate_import_db(staged, target.name, cancel)
+                entries.append((info.filename, staged))
+            return _commit_assets(entries, export_root, cfg, on_progress, cancel)
+    except BackupError:
+        raise
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, zipfile.BadZipFile, zlib.error, EOFError):
+        raise BackupError("资产备份读取或导入失败；已完成的项目可在排除故障后安全重试") from None
 
 
 def _import_assets_dir(root: Path, on_progress, cancel) -> dict:
     try:
-        manifest = json.loads((root / MANIFEST).read_text(encoding="utf-8"))
-    except Exception:
-        raise BackupError("backup_manifest.json 读取失败（文件损坏）")
-    _check_assets_manifest(manifest)
-    copied = skipped = 0
-    db_rows = 0
-    export_root = get_export_dir()
-    cfg = get_config_dir()
-    files = []
-    for sub, base in (("data", export_root), ("db", cfg)):
-        d = root / sub
-        if d.is_dir():
-            files.extend((p, p.relative_to(d), base) for p in sorted(d.rglob("*")) if p.is_file())
-    total = len(files)
-    for i, (p, rel, base) in enumerate(files, 1):
-        _cancelled(cancel)
-        if base == cfg:   # db/ → 合并进现有库
-            db_rows += _merge_db(cfg / rel.name, p)
-        else:             # data/ → 新文件复制，同名跳过
-            target = base.joinpath(rel)
-            if target.exists():
-                skipped += 1
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(p, target)
-                copied += 1
-        if on_progress:
-            on_progress(i, total, str(rel))
-    return {"files_copied": copied, "files_skipped": skipped, "db_rows": db_rows}
+        export_root, cfg = get_export_dir(), get_config_dir()
+        manifest_path = _safe_target(root, (MANIFEST,))
+        if manifest_path.stat().st_size > _MANIFEST_MAX_BYTES:
+            raise BackupError("备份清单超过安全限额")
+        budget, buf = [0], io.BytesIO()
+        with manifest_path.open("rb") as source:
+            _copy_limited(source, buf, _MANIFEST_MAX_BYTES, budget,
+                          _ASSET_IMPORT_MAX_TOTAL, cancel)
+        _parse_manifest(buf.getvalue(), "assets")
+        files, seen, ancestors, declared, count = [], set(), set(), len(buf.getvalue()), 0
+        for folder, dirs, names in os.walk(root, followlinks=False):
+            _cancelled(cancel)
+            for item in sorted(dirs + names):
+                count += 1
+                if count > _ASSET_IMPORT_MAX_ENTRIES:
+                    raise BackupError("备份条目数超过安全限额")
+                path = Path(folder) / item
+                rel = path.relative_to(root)
+                _safe_target(root, rel.parts)
+                if path.is_dir():
+                    continue
+                if rel.as_posix() == MANIFEST:
+                    continue
+                if not path.is_file():
+                    raise BackupError("资产备份包含特殊文件")
+                target, is_db = _asset_target(rel.as_posix(), export_root, cfg)
+                _reserve_target(target, seen, ancestors)
+                size = path.stat().st_size
+                declared += size
+                if size > _ASSET_IMPORT_MAX_FILE or declared > _ASSET_IMPORT_MAX_TOTAL:
+                    raise BackupError("资产备份展开大小超过安全限额")
+                files.append((path, rel.as_posix(), is_db, size))
+        with tempfile.TemporaryDirectory() as td:
+            entries = []
+            for source_path, name, is_db, size in files:
+                _safe_target(root, source_path.relative_to(root).parts)
+                staged = Path(td) / str(len(entries))
+                with source_path.open("rb") as source, staged.open("wb") as dest:
+                    actual = _copy_limited(source, dest, min(size, _ASSET_IMPORT_MAX_FILE),
+                                           budget, _ASSET_IMPORT_MAX_TOTAL, cancel)
+                if actual != size:
+                    raise BackupError("资产源文件在读取时发生变化")
+                if is_db:
+                    _validate_import_db(staged, Path(name).name, cancel)
+                entries.append((name, staged))
+            return _commit_assets(entries, export_root, cfg, on_progress, cancel)
+    except BackupError:
+        raise
+    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+        raise BackupError("资产备份读取或导入失败；已完成的项目可在排除故障后安全重试") from None

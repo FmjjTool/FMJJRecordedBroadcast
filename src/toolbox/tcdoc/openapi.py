@@ -71,11 +71,8 @@ def save_credentials(client_id: str, access_token: str, open_id: str) -> None:
 
 
 def clear_credentials() -> None:
-    try:
-        import auth
-        auth.clear_cookie(CRED_KEY)
-    except Exception:  # noqa: BLE001
-        pass
+    import auth
+    auth.clear_cookie(CRED_KEY)
 
 
 # ==================== 官方 API ====================

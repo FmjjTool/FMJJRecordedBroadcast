@@ -48,15 +48,20 @@ def _fernet_key() -> bytes:
     return base64.urlsafe_b64encode(hashlib.sha256(seed).digest())
 
 
+class CookieEncryptionError(RuntimeError):
+    """凭据无法安全加密，调用方必须停止保存。"""
+
+
 def _encrypt_cookie(s: str) -> str:
-    """加密 cookie 值，返回 "enc:" + base64；加密失败降级返回原文（不丢数据）。"""
+    """加密 cookie 值；依赖缺失或加密失败时拒绝保存，不回落为明文。"""
     if not s:
         return ""
     try:
         from cryptography.fernet import Fernet
         return "enc:" + Fernet(_fernet_key()).encrypt(s.encode("utf-8")).decode("ascii")
     except Exception:
-        return s
+        # 不传播底层异常文本，其中可能包含待加密值；此时尚未打开存储文件。
+        raise CookieEncryptionError("凭据加密失败，未保存任何更改") from None
 
 
 def _decrypt_cookie(s: str) -> str:
@@ -174,7 +179,8 @@ def load_cookies() -> dict[str, str]:
 def _load_cookie_times() -> dict[str, str]:
     """加载各平台 Cookie 的保存时间"""
     raw = _load_raw_cached()
-    times = raw.get("cookie_times", {})
+    # 修改保存/清除操作的时间记录前先复制，失败时不能污染已加载的缓存。
+    times = dict(raw.get("cookie_times", {}))
     # 兼容旧格式：从全局 updated_at 推断
     if not times and raw.get("updated_at"):
         global_time = raw["updated_at"]
