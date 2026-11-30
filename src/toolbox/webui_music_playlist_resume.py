@@ -1,4 +1,4 @@
-"""Bound journal recovery for an existing, owned NetEase playlist (L3).
+"""Bound journal recovery for an existing, owned playlist (L3).
 
 Original reports remain read-only. A short-lived, one-use preview binds both
 reports, the original plan, the effective account and a complete live snapshot.
@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import stat
 import secrets
 import threading
@@ -29,7 +30,7 @@ _SESSION_SECRET = secrets.token_bytes(32)
 _PREVIEWS: dict[str, dict] = {}
 _BLOCKERS = {
     "netease": "",
-    "qq": "现有接口缺少稳定账号与归属证明，且加歌遇未知响应会自动重试",
+    "qq": "",
     "kugou": "现有适配器可能刷新认证并保存会话缓存，恢复写入已阻断",
     "kuwo": "现有接口无法证明当前已认证账号与目标歌单归属",
     "5sing": "现有接口未提供可核对的稳定账号标识与目标歌单归属",
@@ -37,8 +38,8 @@ _BLOCKERS = {
 
 
 def capabilities() -> list[dict]:
-    return [{"platform": platform, "supported": platform == "netease",
-             "can_apply": platform == "netease",
+    return [{"platform": platform, "supported": not bool(reason),
+             "can_apply": not bool(reason),
              "reason": reason or "须有原计划指纹及原账号标识，并通过实时归属与完整曲目核对"}
             for platform, reason in _BLOCKERS.items()]
 
@@ -47,7 +48,7 @@ def options() -> dict:
     """List bounded report basenames without reading report bodies or creating folders."""
     result = {"preview_reports": [], "journal_reports": [],
               "platforms": capabilities(), "truncated": False,
-              "note": "网易云支持经原计划、账号、归属及完整曲目核验后恢复；旧日志缺少绑定信息时仅可查看。"}
+              "note": "网易云和QQ音乐支持经原计划、账号、归属及完整曲目核验后恢复；QQ音乐仅恢复缺失的计划前缀，旧日志缺少绑定信息时仅可查看。"}
     try:
         root = _report_root()
     except ValueError:
@@ -206,6 +207,10 @@ def _validate(preview: dict, journal: dict) -> dict:
     if platform == "netease":
         if not _numeric_id(playlist_id) or any(not _numeric_id(value) for value in selected_ids):
             raise ValueError("网易云歌单或歌曲 ID 格式无效")
+    elif platform == "qq":
+        if not _numeric_id(playlist_id) or any(not _qq_song_id(value) for value in selected_ids):
+            raise ValueError("QQ音乐歌单或歌曲 ID 格式无效")
+    if platform in ("netease", "qq"):
         if not _numeric_id(journal.get("account_id")):
             reasons.append("日志未保存有效原账号标识，无法证明原执行账号绑定")
     return {"platform": platform, "playlist_name": name, "playlist_id": playlist_id,
@@ -214,7 +219,7 @@ def _validate(preview: dict, journal: dict) -> dict:
             "selected_count": len(selected), "already_added": len(added),
             "remaining": len(selected) - len(added), "plan_sha256": plan_hash,
             "plan_binding_verified": saved_hash is not None,
-            "supported": platform == "netease", "can_apply": False,
+            "supported": not bool(_BLOCKERS[platform]), "can_apply": False,
             "account_verified": False, "ownership_verified": False,
             "block_reasons": reasons, "block_reason": "；".join(reasons)}
 
@@ -224,17 +229,36 @@ def _numeric_id(value) -> bool:
             and value.isdecimal() and value[0] != "0")
 
 
-def _get_session() -> tuple[dict, dict]:
-    from auth import get_netease_playlist_cookie
-    from music.playlist.base import parse_cookie_string
-    from tracker.whoami import netease_identity
+def _qq_song_id(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9]{1,64}", value) is not None
 
-    raw = get_netease_playlist_cookie()
+
+def _encrypted_id(value) -> bool:
+    return (isinstance(value, str) and 0 < len(value) <= 256
+            and all(33 <= ord(character) <= 126 for character in value))
+
+
+def _get_session(platform: str = "netease") -> tuple[dict, dict]:
+    from music.playlist.base import parse_cookie_string
+
+    if platform == "netease":
+        from auth import get_netease_playlist_cookie
+        from tracker.whoami import netease_identity
+
+        raw, verify = get_netease_playlist_cookie(), netease_identity
+    elif platform == "qq":
+        from auth import get_cookie
+        from tracker.whoami import qq_identity
+
+        raw, verify = get_cookie("qq"), qq_identity
+    else:
+        raise ValueError("此平台暂不支持日志恢复")
     jar = parse_cookie_string(raw)
     if not jar:
         raise ValueError("需要登录，恢复已停止；请检查登录状态后重新核对")
-    identity = netease_identity(raw)
-    if identity.get("ok") is not True or not _numeric_id(identity.get("account_id")):
+    identity = verify(raw)
+    if (identity.get("ok") is not True or not _numeric_id(identity.get("account_id"))
+            or (platform == "qq" and not _encrypted_id(identity.get("encrypted_account_id")))):
         raise ValueError("无法验证当前账号，恢复已停止；请检查登录状态后重新核对")
     return jar, identity
 
@@ -245,26 +269,47 @@ def _session_key(jar: dict) -> str:
     return hmac.new(_SESSION_SECRET, raw, hashlib.sha256).hexdigest()
 
 
-def _writer():
-    from music.playlist.netease import NeteasePlaylistWriter
-    return NeteasePlaylistWriter()
+def _writer(platform: str = "netease"):
+    if platform == "netease":
+        from music.playlist.netease import NeteasePlaylistWriter
+        return NeteasePlaylistWriter()
+    if platform == "qq":
+        from music.playlist.qq import QQPlaylistWriter
+        return QQPlaylistWriter()
+    raise ValueError("此平台暂不支持日志恢复")
 
 
-def _snapshot(writer, details: dict, jar: dict, account_id: str) -> dict:
+def _snapshot(writer, details: dict, jar: dict, identity: dict, *, check_logged: bool = True) -> dict:
     snapshot = writer.playlist_snapshot(details["playlist_id"], jar)
     ids = snapshot.get("song_ids")
+    valid_song_id = _qq_song_id if details["platform"] == "qq" else _numeric_id
     if (snapshot.get("complete") is not True or not isinstance(ids, list)
-            or any(not _numeric_id(value) for value in ids) or len(ids) != len(set(ids))):
+            or any(not valid_song_id(value) for value in ids) or len(ids) != len(set(ids))):
         raise ValueError("无法核对完整歌单，恢复已停止；请重新核对")
     if (snapshot.get("playlist_id") != details["playlist_id"]
             or snapshot.get("name") != details["playlist_name"]):
         raise ValueError("目标歌单 ID 或名称已变化，恢复已停止；请重新核对")
-    if snapshot.get("owner_account_id") != account_id:
+    if details["platform"] == "qq":
+        owner_matches = (_encrypted_id(identity.get("encrypted_account_id"))
+                         and snapshot.get("owner_encrypted_account_id") == identity["encrypted_account_id"])
+    else:
+        owner_matches = snapshot.get("owner_account_id") == identity["account_id"]
+    if not owner_matches:
         raise ValueError("目标歌单不属于原执行账号，恢复已停止；请核对账号及歌单")
     logged = {row["song_id"] for row in details["rows"] if row["status"] == "already_added"}
-    if not logged.issubset(ids):
+    if check_logged and not logged.issubset(ids):
         raise ValueError("日志已添加曲目在歌单中缺失，可能已被移除；请人工核对后重新制定计划")
     return snapshot
+
+
+def _qq_missing_prefix(details: dict, song_ids: list[str]) -> None:
+    # A prepend-only writer can safely fill a missing prefix, never a gap.
+    # Unselected existing songs retain their order and are not rewritten.
+    selected = [row["song_id"] for row in details["rows"]]
+    selected_set = set(selected)
+    existing = [value for value in song_ids if value in selected_set]
+    if existing != selected[len(selected) - len(existing):]:
+        raise ValueError("QQ音乐现有已选曲目不是原计划的完整后缀，不能安全前插恢复；请人工核对后重新制定计划")
 
 
 def _safe_error(exc) -> str:
@@ -277,8 +322,10 @@ def _safe_error(exc) -> str:
     return "平台响应、网络或歌单状态无法确认，恢复已停止；请重新核对，不会自动重试"
 
 
-def _same_account(identity: dict, expected: str) -> None:
-    if identity.get("ok") is not True or identity.get("account_id") != expected:
+def _same_account(identity: dict, expected: str, encrypted_expected: str | None = None) -> None:
+    if (identity.get("ok") is not True or identity.get("account_id") != expected
+            or (encrypted_expected is not None
+                and identity.get("encrypted_account_id") != encrypted_expected)):
         raise ValueError("当前账号与原执行账号不一致，恢复已停止；请核对账号后重新预览")
 
 
@@ -319,9 +366,11 @@ def preview_resume(payload: dict, on_log=None, is_cancelled=None) -> dict:
     binding = {}
     if details["supported"] and not details["block_reasons"]:
         try:
-            jar, identity = _get_session()
+            jar, identity = _get_session(details["platform"])
             _same_account(identity, journal["account_id"])
-            snapshot = _snapshot(_writer(), details, jar, identity["account_id"])
+            snapshot = _snapshot(_writer(details["platform"]), details, jar, identity)
+            if details["platform"] == "qq":
+                _qq_missing_prefix(details, snapshot["song_ids"])
             details.update(account_verified=True, ownership_verified=True, can_apply=True)
             present = set(snapshot["song_ids"])
             for row in details["rows"]:
@@ -330,6 +379,9 @@ def preview_resume(payload: dict, on_log=None, is_cancelled=None) -> dict:
             details["remaining"] = details["selected_count"] - details["live_present"]
             binding = {"account_id": identity["account_id"],
                        "session_key": _session_key(jar), "present": sorted(present)}
+            if details["platform"] == "qq":
+                binding.update(encrypted_account_id=identity["encrypted_account_id"],
+                               present_order=list(snapshot["song_ids"]))
         except ValueError as exc:
             details["block_reasons"].append(str(exc))
         except Exception as exc:
@@ -389,23 +441,33 @@ def apply_resume(payload: dict, on_log=None, is_cancelled=None) -> dict:
 def _execute(cached: dict, details: dict, log, cancelled) -> dict:
     from music.models import SongInfo
 
-    writer = _writer()
+    platform = details["platform"]
+    writer = _writer(platform)
+    prepend = platform == "qq"
     present = set(cached["present"])
+    present_order = list(cached.get("present_order", []))
     selected = {row["song_id"] for row in details["rows"]}
     already_present = [row["song_id"] for row in details["rows"] if row["song_id"] in present]
     pending = [row for row in details["rows"] if row["song_id"] not in present]
+    if prepend:
+        pending.reverse()
+    batch_size = 1 if prepend else 100
     added, receipts = [], []
     status, stopped = "done", ""
 
     def gate():
         _bound_reports(cached)
-        jar, identity = _get_session()
-        _same_account(identity, cached["account_id"])
+        jar, identity = _get_session(platform)
+        _same_account(identity, cached["account_id"],
+                      cached["encrypted_account_id"] if prepend else None)
         if not hmac.compare_digest(_session_key(jar), cached["session_key"]):
             raise ValueError("登录状态已变化，恢复已停止；请重新核对")
-        snapshot = _snapshot(writer, details, jar, cached["account_id"])
-        if set(snapshot["song_ids"]) != present:
+        snapshot = _snapshot(writer, details, jar, identity)
+        if (set(snapshot["song_ids"]) != present
+                or (prepend and snapshot["song_ids"] != present_order)):
             raise ValueError("歌单曲目已变化，恢复已停止；请重新核对")
+        if prepend:
+            _qq_missing_prefix(details, snapshot["song_ids"])
         return jar
 
     # Even an already-complete plan must be revalidated before success.
@@ -414,23 +476,29 @@ def _execute(cached: dict, details: dict, log, cancelled) -> dict:
             status = "cancelled"
         else:
             gate()
-        for start in range(0, len(pending), 100):
+        for start in range(0, len(pending), batch_size):
             if status != "done":
                 break
             if cancelled():
                 status = "cancelled"
                 break
             jar = gate()
-            batch = pending[start:start + 100]
+            batch = pending[start:start + batch_size]
             ids = [row["song_id"] for row in batch]
             if cancelled():
                 status = "cancelled"
                 break
             log(f"正在添加第 {start + 1}–{start + len(batch)} 首，写后将核对完整歌单")
             error = None
+            receipt_matches = True
             try:
-                writer.add_songs(details["playlist_id"],
-                                 [SongInfo(song_id=row["song_id"], song_name=row["title"]) for row in batch], jar)
+                outcome = writer.add_songs(
+                    details["playlist_id"],
+                    [SongInfo(song_id=row["song_id"], song_name=row["title"]) for row in batch], jar,
+                )
+                if prepend:
+                    receipt_matches = (getattr(outcome, "added", None) == ids
+                                       and getattr(outcome, "failed", None) == [])
             except Exception as exc:
                 error = exc
             receipt = {"song_ids": ids, "added": [], "status": "unknown"}
@@ -438,28 +506,32 @@ def _execute(cached: dict, details: dict, log, cancelled) -> dict:
             # Never retry a write, including timeouts. A single read can establish
             # what actually landed, but cannot turn an unknown response into success.
             try:
-                current, identity = _get_session()
-                _same_account(identity, cached["account_id"])
+                current, identity = _get_session(platform)
+                _same_account(identity, cached["account_id"],
+                              cached["encrypted_account_id"] if prepend else None)
                 if not hmac.compare_digest(_session_key(current), cached["session_key"]):
                     raise ValueError("登录状态已变化，请重新核对")
-                snapshot = _snapshot(writer, details, current, cached["account_id"])
+                snapshot = _snapshot(writer, details, current, identity, check_logged=not prepend)
                 after = set(snapshot["song_ids"])
             except Exception:
                 status, stopped = "stopped", "写入后无法核对完整歌单，结果待确认；请重新预览，禁止直接重试"
                 break
             verified = [value for value in ids if value in after]
-            receipt.update(added=verified, status=("unknown" if error is not None else
+            receipt.update(added=verified, status=("unknown" if error is not None or not receipt_matches else
                            "verified" if len(verified) == len(ids) else "partial"))
             added.extend(verified)
             expected = present | set(ids)
-            changed = after != expected
+            changed = (after != expected
+                       or (prepend and snapshot["song_ids"] != ids + present_order))
             present = after
+            if prepend:
+                present_order = list(snapshot["song_ids"])
             # Report changes prohibit another write, but must not discard a
             # completed batch whose effect has already been read back safely.
             _bound_reports(cached)
-            if error is not None or changed:
+            if error is not None or changed or not receipt_matches:
                 status = "stopped"
-                stopped = (_safe_error(error) if error is not None else
+                stopped = (_safe_error(error) if error is not None or not receipt_matches else
                            "写后曲目与预期不一致，恢复已停止；已保留核对回执，请重新预览")
                 break
             log(f"已回读确认本轮添加 {len(added)} / {len(pending)} 首")

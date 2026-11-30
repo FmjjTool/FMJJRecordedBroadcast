@@ -648,7 +648,7 @@ def apply_plan(plan: PlatformPlan, cookie: dict[str, str], *,
         # or supply a fingerprint for a different effective selection.
         if not journal_path:
             raise ValueError("恢复日志绑定需要有效日志路径")
-        if (plan.platform != "netease" or not isinstance(journal_metadata, dict)
+        if (plan.platform not in ("netease", "qq") or not isinstance(journal_metadata, dict)
                 or set(journal_metadata) != {"account_id", "preview_report"}):
             raise ValueError("恢复日志绑定参数无效")
         account_id = journal_metadata["account_id"]

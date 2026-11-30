@@ -332,6 +332,115 @@ def _qq_account(cookie: str) -> tuple[str, str, int]:
     return uid, key, login_type
 
 
+def qq_identity(cookie: str, *, transport=None) -> dict:
+    """Verify an in-memory QQ session against the official self profile.
+
+    Identity comes only from the server response to userid=0. This independent
+    probe never loads stored state, uses nickname caches, retries, or saves
+    response tickets; callers must obtain the effective session from auth.
+    """
+    import json
+    import re
+    import time
+
+    import httpx
+
+    def result(ok=None, reason="parse_changed", account_id="", encrypted_id=""):
+        return {"ok": ok, "reason": reason, "account_id": account_id,
+                "encrypted_account_id": encrypted_id}
+
+    def ident(value):
+        if type(value) not in (int, str):
+            return ""
+        text = str(value)
+        return (text if re.fullmatch(r"[1-9][0-9]{0,19}", text) else "")
+
+    def unique_object(pairs):
+        obj = {}
+        for key, value in pairs:
+            if key in obj:
+                raise ValueError("duplicate JSON field")
+            obj[key] = value
+        return obj
+
+    def reject_constant(_value):
+        raise ValueError("invalid JSON constant")
+
+    if (not isinstance(cookie, str) or not cookie.strip()
+            or len(cookie) > 65536 or not cookie.isascii()
+            or any(ord(char) < 32 or ord(char) == 127 for char in cookie)):
+        return result(False, "auth_required")
+    uid, key, _login_type = _qq_account(cookie)
+    if not ident(uid) or not key:
+        return result(False, "auth_required")
+    g_tk = _qq_hash33(key)
+    params = {"format": "json", "cid": "205360838", "userid": "0", "uin": uid,
+              "reqfrom": "1", "reqtype": "0", "ct": "20", "cv": "2276",
+              "platform": "yqq.json", "g_tk": g_tk, "g_tk_new_20200303": g_tk}
+    deadline = time.monotonic() + 30
+    try:
+        with httpx.Client(timeout=10, follow_redirects=False, verify=True,
+                          transport=transport) as client:
+            with client.stream(
+                "GET", "https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg",
+                params=params,
+                headers={"Cookie": cookie, "Referer": "https://y.qq.com/",
+                         "Accept": "application/json", "Accept-Encoding": "identity"},
+            ) as response:
+                if time.monotonic() >= deadline:
+                    return result(reason="network_error")
+                if response.status_code in (401, 403):
+                    return result(False, "auth_required")
+                if response.status_code == 429:
+                    return result(reason="rate_limited")
+                if response.status_code != 200:
+                    return result(reason="network_error")
+                media = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                if media != "application/json" and not (
+                        media.startswith("application/") and media.endswith("+json")):
+                    return result()
+                encoding = response.headers.get("content-encoding", "").strip().lower()
+                if encoding not in ("", "identity"):
+                    return result()
+                length = response.headers.get("content-length")
+                if length is not None and (not re.fullmatch(r"[0-9]+", length)
+                        or len(length) > 10 or int(length) > 1024 * 1024):
+                    return result()
+                raw = bytearray()
+                for chunk in response.iter_raw():
+                    if time.monotonic() >= deadline:
+                        return result(reason="network_error")
+                    if len(raw) + len(chunk) > 1024 * 1024:
+                        return result()
+                    raw.extend(chunk)
+                if time.monotonic() >= deadline:
+                    return result(reason="network_error")
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                          parse_constant=reject_constant)
+        if not isinstance(data, dict) or type(data.get("code")) is not int:
+            return result()
+        if data["code"] in (1000, -1000):
+            return result(False, "auth_required")
+        if data["code"] == 429:
+            return result(reason="rate_limited")
+        profile = data.get("data")
+        if data["code"] != 0 or not isinstance(profile, dict):
+            return result()
+        creator = profile.get("creator")
+        if not isinstance(creator, dict):
+            return result()
+        account_id = ident(creator.get("uin"))
+        encrypted_id = creator.get("encrypt_uin")
+        if (not account_id or not isinstance(encrypted_id, str)
+                or not re.fullmatch(r"[!-~]{1,256}", encrypted_id)):
+            return result()
+        return result(True, "", account_id, encrypted_id)
+    except httpx.HTTPError:
+        return result(reason="network_error")
+    except (ValueError, TypeError, RecursionError, httpx.StreamError):
+        return result()
+
+
 def _qq_profile(cookie: str, uid: str, key: str) -> dict | None:
     """主页资料 CGI：未登录恒回 code=1000，带登录态返回 creator（含昵称）→ 可判登录。
 

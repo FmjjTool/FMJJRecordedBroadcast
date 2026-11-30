@@ -39,6 +39,8 @@ QQ_UA = (
     "(KHTML, like Gecko) Chrome/120.0 Mobile Safari/537.36 "
     "QQJSSDK/1.3 /ANDROIDQQMUSIC/11050108 QQMusic/11.5.1.8 H5/1"
 )
+_MAX_RESPONSE_BYTES = 1024 * 1024
+_MAX_SNAPSHOT_SONGS = 10000
 
 
 def _g_tk(cookie: dict[str, str]) -> int:
@@ -67,6 +69,103 @@ class QQPlaylistWriter(BasePlaylistWriter):
     note = "创建/加歌已实测通过（musicu 签名）"
     # 单首失败会让整批返回 invalid request，逐首加便于隔离无效 mid
     batch_size = 1
+
+    def _checked_client(self, cookie: dict[str, str], transport=None) -> httpx.Client:
+        # Keep this stricter transport local to the recovery/add call chain.
+        return httpx.Client(
+            timeout=httpx.Timeout(20.0, connect=8.0), verify=True,
+            follow_redirects=False, cookies=cookie, transport=transport,
+            headers={"User-Agent": QQ_UA, "Accept-Encoding": "identity"},
+        )
+
+    def _checked_json(self, client: httpx.Client, method: str, url: str, *,
+                      phase: str, **kwargs) -> dict:
+        try:
+            if url not in (MUSICU_URL, SONG_DETAIL_URL):
+                raise ValueError("unexpected target")
+            deadline = time.monotonic() + 30.0
+            with client.stream(method, url, follow_redirects=False, **kwargs) as resp:
+                if time.monotonic() > deadline:
+                    raise ValueError("response deadline")
+                if resp.status_code in (401, 403):
+                    raise AuthRequiredError("需要登录", platform=self.platform, phase=phase)
+                if resp.status_code == 429:
+                    raise RateLimitedError(
+                        "QQ音乐请求过于频繁，请稍后重新核对",
+                        platform=self.platform, phase=phase,
+                    )
+                if resp.status_code != 200:
+                    raise ValueError("unexpected status")
+                media_type = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+                if media_type not in ("application/json", "text/json"):
+                    raise ValueError("unexpected content type")
+                if resp.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                    raise ValueError("unexpected compression")
+                length = resp.headers.get("content-length")
+                if length is not None and (not length.isascii() or not length.isdecimal()
+                                           or int(length) > _MAX_RESPONSE_BYTES):
+                    raise ValueError("invalid response length")
+                raw = bytearray()
+                for chunk in resp.iter_raw():
+                    if (time.monotonic() > deadline
+                            or len(raw) + len(chunk) > _MAX_RESPONSE_BYTES):
+                        raise ValueError("response limit")
+                    raw.extend(chunk)
+            if time.monotonic() > deadline:
+                raise ValueError("response deadline")
+            body = json.loads(raw, object_pairs_hook=_unique_object,
+                              parse_constant=_invalid_constant)
+            if not isinstance(body, dict):
+                raise ValueError("invalid response object")
+            return body
+        except (httpx.HTTPError, httpx.StreamError, ValueError, TypeError, RecursionError):
+            raise ParseChangedError(
+                "QQ音乐响应或网络状态无法确认，已停止；请先核对歌单，不会自动重试",
+                platform=self.platform, phase=phase,
+            ) from None
+
+    def _operation(self, body: dict, *, phase: str) -> dict:
+        try:
+            if "code" in body:
+                outer_code = _strict_code(body["code"])
+                if outer_code != 0:
+                    self._reject_code(outer_code, phase=phase)
+            req = body.get("req_0")
+            if not isinstance(req, dict):
+                raise ValueError("missing operation receipt")
+            code = _strict_code(req.get("code"))
+        except (ValueError, TypeError):
+            raise ParseChangedError(
+                "QQ音乐未返回可核对的操作回执，已停止；请先核对歌单",
+                platform=self.platform, phase=phase,
+            ) from None
+        if code != 0:
+            self._reject_code(code, phase=phase)
+        return req
+
+    def _reject_code(self, code: int, *, phase: str) -> None:
+        if code in (1000, 1001):
+            raise AuthRequiredError("需要登录", platform=self.platform, phase=phase)
+        if code == 429:
+            raise RateLimitedError(
+                "QQ音乐请求过于频繁，请稍后重新核对", platform=self.platform, phase=phase,
+            )
+        raise PlatformRejectedError(
+            f"QQ音乐拒绝本次操作（错误码 {code}）", platform=self.platform, phase=phase,
+        )
+
+    def _signed_operation(self, client: httpx.Client, payload: dict, *, phase: str) -> dict:
+        text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        sign = ("zza" + "".join(random.choice("0123456789abcdef") for _ in range(10))
+                + hashlib.md5((SIGN_SALT + text).encode()).hexdigest())
+        body = self._checked_json(
+            client, "POST", MUSICU_URL, phase=phase, params={"sign": sign},
+            content=text.encode("utf-8"), headers={
+                "Content-Type": "application/json", "Origin": "https://i.y.qq.com",
+                "Referer": "https://y.qq.com/",
+            },
+        )
+        return self._operation(body, phase=phase)
 
     def create_playlist(self, name: str, cookie: dict[str, str], *,
                         transport: Optional[httpx.BaseTransport] = None) -> str:
@@ -146,14 +245,15 @@ class QQPlaylistWriter(BasePlaylistWriter):
                 "登录状态缺少账号信息，请先在账号管理中重新登录",
                 platform=self.platform, phase="add",
             )
+        try:
+            playlist_id = _positive_id(playlist_id)
+        except ValueError:
+            raise ParseChangedError("QQ音乐歌单 ID 无效", platform=self.platform, phase="add") from None
         v_song_info = []
         resolved: list[SongInfo] = []
-        with self._client(cookie, transport) as client:
+        with self._checked_client(cookie, transport) as client:
             for song in songs:
-                try:
-                    numeric_id, song_type = self._resolve_song_ref(client, song)
-                except Exception:  # noqa: BLE001 - 单首解析失败不影响其余歌曲
-                    numeric_id, song_type = 0, 0
+                numeric_id, song_type = self._resolve_song_ref(client, song)
                 if not numeric_id:
                     result.failed.append(
                         (song.song_name or song.song_id, "缺少QQ音乐数字歌曲 ID"))
@@ -183,48 +283,131 @@ class QQPlaylistWriter(BasePlaylistWriter):
                     },
                 },
             }
-            payload_text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-            content = payload_text.encode("utf-8")
-            headers = {
-                "User-Agent": QQ_UA,
-                "Content-Type": "application/json",
-                "Origin": "https://i.y.qq.com",
-                "Referer": "https://y.qq.com/",
-            }
-
-            def _post() -> httpx.Response:
-                sign = ("zza" + "".join(random.choice("0123456789abcdef") for _ in range(10))
-                        + hashlib.md5((SIGN_SALT + payload_text).encode()).hexdigest())
-                return client.post(f"{MUSICU_URL}?sign={sign}",
-                                   content=content, headers=headers)
-
-            try:
-                body = response_json(_post(), platform=self.platform, phase="add")
-            except ParseChangedError:
-                # 偶发风控页 / 空响应：换新签名重试一次，仍失败才上报
-                time.sleep(1.0)
-                body = response_json(_post(), platform=self.platform, phase="add")
-        req = _musicu_req(body)
-        code = _code(req)
-        if code == 0:
-            result.added.extend(song.song_id for song in resolved)
-            if progress:
-                progress(len(resolved), len(songs))
-            return result
-        if code in (1000, 1001):
-            raise AuthRequiredError(
-                "登录状态不可用，请先在账号管理中重新登录",
-                platform=self.platform, phase="add",
-            )
-        if code == 429:
-            raise RateLimitedError(
-                "QQ音乐请求过于频繁，请稍后再试",
-                platform=self.platform, phase="add", retryable=True,
-            )
-        message = _error_message(req, "添加歌曲失败")
-        for song in resolved:
-            result.failed.append((song.song_name or song.song_id, message))
+            # A write can have landed even if its response was lost. Never resend.
+            receipt = self._signed_operation(client, payload, phase="add")
+            detail = receipt.get("data")
+            if isinstance(detail, dict) and "code" in detail:
+                try:
+                    code = _strict_code(detail["code"])
+                except ValueError:
+                    raise ParseChangedError(
+                        "QQ音乐添加回执无法核对，已停止；请先核对歌单",
+                        platform=self.platform, phase="add",
+                    ) from None
+                if code != 0:
+                    self._reject_code(code, phase="add")
+        result.added.extend(song.song_id for song in resolved)
+        if progress:
+            progress(len(resolved), len(songs))
         return result
+
+    def playlist_snapshot(self, playlist_id: str, cookie: dict[str, str], *,
+                          transport: Optional[httpx.BaseTransport] = None) -> dict:
+        """Read a complete, stable, owned playlist; never treat read failures as empty.
+
+        QQ's official Web client maps dirid to public id with optype=3 and reads
+        uniform_get_Dissinfo pages. The caller must separately bind the returned
+        encrypted owner to the verified current identity. No account state is saved.
+        """
+        try:
+            ident = _positive_id(playlist_id)
+            if ident == "201":
+                raise ValueError("not a created playlist")
+            if not cookie or not _qq_uin(cookie):
+                raise AuthRequiredError("需要登录", platform=self.platform, phase="read")
+            deadline = time.monotonic() + 120.0
+
+            with self._checked_client(cookie, transport) as client:
+                def read(param: dict) -> dict:
+                    if time.monotonic() > deadline:
+                        raise ValueError("snapshot deadline")
+                    req = self._signed_operation(client, {
+                        "comm": {"g_tk": _g_tk(cookie), "uin": _qq_uin(cookie),
+                                 "format": "json", "platform": "h5", "needNewCode": 1},
+                        "req_0": {"module": "music.srfDissInfo.aiDissInfo",
+                                  "method": "uniform_get_Dissinfo", "param": param},
+                    }, phase="read")
+                    if time.monotonic() > deadline:
+                        raise ValueError("snapshot deadline")
+                    data = req.get("data")
+                    if not isinstance(data, dict):
+                        raise ValueError("missing playlist data")
+                    return data
+
+                initial = read({"dirid": int(ident), "optype": 3, "tag": 1,
+                                "userinfo": 0, "pic_dpi": 300})
+                info = initial.get("dirinfo")
+                if not isinstance(info, dict) or _positive_id(info.get("dirid")) != ident:
+                    raise ValueError("internal playlist mismatch")
+                tid = _positive_id(info.get("id"))
+
+                def full_read() -> tuple[list[str], tuple]:
+                    ids, metadata = [], None
+                    for offset in range(0, _MAX_SNAPSHOT_SONGS, 100):
+                        data = read({"disstid": tid, "userinfo": 1, "tag": 1,
+                                     "orderlist": 1, "song_begin": offset, "song_num": 100,
+                                     "onlysonglist": 0, "enc_host_uin": ""})
+                        if _strict_code(data.get("code")) != 0:
+                            raise ValueError("playlist detail rejected")
+                        detail = data.get("dirinfo")
+                        if (not isinstance(detail, dict)
+                                or _positive_id(detail.get("dirid")) != ident
+                                or _positive_id(detail.get("id")) != tid):
+                            raise ValueError("playlist identity mismatch")
+                        owner = detail.get("encrypt_uin")
+                        if (not isinstance(owner, str)
+                                or not 0 < len(owner) <= 256
+                                or any(not 33 <= ord(char) <= 126 for char in owner)
+                                or data.get("encrypt_login") != owner
+                                or type(detail.get("owndir")) is not int
+                                or detail["owndir"] != 1):
+                            raise ValueError("playlist ownership unverified")
+                        creator = detail.get("creator")
+                        if (isinstance(creator, dict) and "encrypt_uin" in creator
+                                and creator["encrypt_uin"] != owner):
+                            raise ValueError("conflicting owner")
+                        name, count = detail.get("title"), data.get("total_song_num")
+                        if (not isinstance(name, str) or not name.strip() or len(name) > 1000
+                                or any(ord(char) < 32 for char in name)
+                                or type(count) is not int or not 0 <= count <= _MAX_SNAPSHOT_SONGS):
+                            raise ValueError("invalid playlist metadata")
+                        current = (name, owner, count)
+                        if metadata is None:
+                            metadata = current
+                        elif current != metadata:
+                            raise ValueError("playlist metadata changed")
+                        page = data.get("songlist")
+                        if (not isinstance(page, list)
+                                or len(page) != min(100, max(0, count - offset))):
+                            raise ValueError("incomplete page")
+                        for item in page:
+                            if isinstance(item, dict) and "songInfo" in item:
+                                item = item["songInfo"]
+                            if not isinstance(item, dict):
+                                raise ValueError("invalid song entry")
+                            mid = _song_mid(item)
+                            ids.append(mid)
+                        if len(set(ids)) != len(ids):
+                            raise ValueError("duplicate song MID")
+                        if len(ids) == count:
+                            if any(data.get(key) is True for key in ("more", "hasMore")):
+                                raise ValueError("unexpected remaining songs")
+                            return ids, metadata
+                    raise ValueError("snapshot limit")
+
+                ids, metadata = full_read()
+                # With no revision token, two matching complete passes catch
+                # pagination shifts rather than silently accepting a mixed view.
+                if full_read() != (ids, metadata):
+                    raise ValueError("playlist changed during pagination")
+            return {"playlist_id": ident, "name": metadata[0],
+                    "owner_encrypted_account_id": metadata[1],
+                    "song_ids": ids, "complete": True}
+        except (ValueError, TypeError, RecursionError):
+            raise ParseChangedError(
+                "QQ音乐歌单身份、归属或完整曲目无法确认，恢复已停止",
+                platform=self.platform, phase="read",
+            ) from None
 
     def _tid_of(self, playlist_id: str, cookie: dict[str, str],
                 transport=None) -> str:
@@ -321,33 +504,98 @@ class QQPlaylistWriter(BasePlaylistWriter):
                 return ""
         return f"https://y.qq.com/n/ryqq_v2/playlist/{tid}"
     def _resolve_song_ref(self, client: httpx.Client, song: SongInfo) -> tuple[int, int]:
-        numeric_id = self._extra_int(song, "id", "songid", "songId")
-        song_type = 0
-        try:
-            song_type = int((song.extra or {}).get("type") or 0)
-        except (TypeError, ValueError):
-            song_type = 0
-        if numeric_id:
-            return numeric_id, song_type
         mid = str(song.song_id or "")
         if not mid:
-            return 0, song_type
-        if mid.isdigit():
-            return int(mid), song_type
-        resp = client.get(
-            SONG_DETAIL_URL,
+            return 0, 0
+        try:
+            if not re.fullmatch(r"[A-Za-z0-9]{1,64}", mid):
+                raise ValueError("invalid MID")
+            extra = song.extra or {}
+            song_type = _strict_code(extra.get("type", 0))
+            if song_type < 0:
+                raise ValueError("invalid song type")
+            for key in ("id", "songid", "songId"):
+                if key in extra and extra[key] not in (None, ""):
+                    numeric_id = _positive_id(extra[key])
+                    cached_mid = _song_mid(extra, optional=True)
+                    if cached_mid is not None and cached_mid != mid:
+                        raise ValueError("cached song mismatch")
+                    return int(numeric_id), song_type
+        except (ValueError, TypeError):
+            raise ParseChangedError("QQ音乐歌曲引用无效，已停止添加",
+                                    platform=self.platform, phase="resolve") from None
+        data = self._checked_json(
+            client, "GET", SONG_DETAIL_URL, phase="resolve",
             params={"songmid": mid, "format": "json"},
             headers={"Referer": "https://y.qq.com/"},
         )
-        data = response_json(resp, platform=self.platform, phase="resolve")
+        try:
+            code = _strict_code(data.get("code"))
+        except ValueError:
+            raise ParseChangedError("QQ音乐歌曲响应无法核对",
+                                    platform=self.platform, phase="resolve") from None
+        if code != 0:
+            self._reject_code(code, phase="resolve")
         info = data.get("data") or []
         if isinstance(info, list):
-            info = info[0] if info else {}
-        if not isinstance(info, dict):
-            return 0, song_type
-        numeric_id = info.get("id") or info.get("songid") or 0
-        song_type = int(info.get("type") or 0)
-        return int(numeric_id) if numeric_id else 0, song_type
+            info = info[0] if len(info) == 1 else {}
+        try:
+            if not isinstance(info, dict) or _song_mid(info) != mid:
+                raise ValueError("song identity mismatch")
+            numeric_id = _positive_id(info.get("id") or info.get("songid"))
+            song_type = _strict_code(info.get("type", 0))
+            if song_type < 0:
+                raise ValueError("invalid song type")
+            return int(numeric_id), song_type
+        except (ValueError, TypeError):
+            raise ParseChangedError(
+                "QQ音乐歌曲身份无法核对，已停止添加",
+                platform=self.platform, phase="resolve",
+            ) from None
+
+
+def _song_mid(info: dict, *, optional: bool = False) -> str | None:
+    values = [info[key] for key in ("mid", "songmid")
+              if key in info and info[key] not in (None, "")]
+    if not values and optional:
+        return None
+    if (not values
+            or any(not isinstance(value, str)
+                   or not re.fullmatch(r"[A-Za-z0-9]{1,64}", value) for value in values)
+            or any(value != values[0] for value in values)):
+        raise ValueError("invalid or conflicting song MID")
+    return values[0]
+
+
+def _strict_code(value) -> int:
+    if type(value) is int and -(2 ** 31) <= value < 2 ** 31:
+        return value
+    if isinstance(value, str) and re.fullmatch(r"-?[0-9]{1,10}", value):
+        number = int(value)
+        if -(2 ** 31) <= number < 2 ** 31:
+            return number
+    raise ValueError("invalid result code")
+
+
+def _positive_id(value) -> str:
+    if type(value) is int:
+        value = str(value)
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,19}", value):
+        return value
+    raise ValueError("invalid numeric id")
+
+
+def _unique_object(pairs) -> dict:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate response field")
+        result[key] = value
+    return result
+
+
+def _invalid_constant(_value):
+    raise ValueError("invalid JSON constant")
 
 
 def _playlist_url_from_account(req: dict, dirid: str) -> str:

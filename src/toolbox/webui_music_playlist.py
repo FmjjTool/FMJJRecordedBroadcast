@@ -361,7 +361,7 @@ def apply(payload: dict, on_log=None, is_cancelled=None) -> dict:
         journal = report_dir / f"journal_{plan.platform}.json"
         binding = None
         execution = {}
-        if plan.platform == "netease":
+        if plan.platform in ("netease", "qq"):
             # Capture the effective selection after manual checkboxes and the
             # include-uncertain option, preserving the earlier matching preview.
             effective = plan.to_dict()
@@ -376,17 +376,22 @@ def apply(payload: dict, on_log=None, is_cancelled=None) -> dict:
                 results.append({"platform": plan.platform, "platform_name": plan.platform_name,
                                 "playlist_name": plan.playlist_name,
                                 "stopped": "实际执行计划报告保存失败，未开始创建或添加；请检查导出目录后重试"})
-                log("网易云实际执行计划报告保存失败，已跳过本平台")
+                log(f"{plan.platform_name}实际执行计划报告保存失败，已跳过本平台")
                 continue
             execution["execution_preview_report"] = Path(execution_report).name
-            from tracker.whoami import netease_identity
+            from tracker.whoami import netease_identity, qq_identity
 
-            identity = netease_identity("; ".join(f"{key}={value}" for key, value in cookie.items()))
-            if identity.get("ok") is True and identity.get("account_id"):
+            verify_identity = qq_identity if plan.platform == "qq" else netease_identity
+            identity = verify_identity("; ".join(f"{key}={value}" for key, value in cookie.items()))
+            encrypted_id = identity.get("encrypted_account_id")
+            qq_verified = (plan.platform != "qq" or
+                           (isinstance(encrypted_id, str) and 0 < len(encrypted_id) <= 256
+                            and all(33 <= ord(char) <= 126 for char in encrypted_id)))
+            if identity.get("ok") is True and identity.get("account_id") and qq_verified:
                 binding = {"account_id": identity["account_id"],
                            "preview_report": execution["execution_preview_report"]}
             else:
-                log("网易云原账号标识未能验证，本次执行日志将无法自动恢复")
+                log(f"{plan.platform_name}原账号标识未能验证，本次执行日志将无法自动恢复")
             execution["resume_bound"] = binding is not None
         try:
             result = service.apply_plan(
