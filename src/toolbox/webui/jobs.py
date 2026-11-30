@@ -37,6 +37,30 @@ class JobLimitError(RuntimeError):
     """Observed resource limit; does not claim a Python thread was killed."""
 
 
+def _artifact_location(path, workspace):
+    """Validate spelling before Windows can resolve aliases or named streams."""
+    raw = Path(path)
+    parts = raw.parts[1:] if raw.anchor else raw.parts
+    devices = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    for part in parts:
+        stem = part.partition(".")[0].rstrip(" ").upper()
+        if (part in (".", "..") or part.endswith((".", " ")) or
+                any(char in '<>:"|?*' or ord(char) < 32 or ord(char) == 127
+                    for char in part) or stem in devices or
+                (stem[:3] in ("COM", "LPT") and stem[3:] in "123456789¹²³"
+                 and len(stem) == 4)):
+            raise ValueError("任务产物路径无效")
+    base = Path(os.path.abspath(workspace))
+    target = Path(os.path.abspath(raw))
+    try:
+        relative = target.relative_to(base)
+    except ValueError:
+        raise ValueError("任务产物必须位于任务目录内") from None
+    if not relative.parts:
+        raise ValueError("任务产物不是普通文件")
+    return base, target, relative
+
+
 class _QuotaFile:
     """Exclusive output sink; reserve growth before each write under one lock."""
     def __init__(self, job, path):
@@ -46,11 +70,7 @@ class _QuotaFile:
         with job._disk_lock:
             job.checkpoint()
             try:
-                target = Path(os.path.abspath(path))
-                base = Path(os.path.abspath(job.workspace))
-                relative = target.relative_to(base)
-                if not relative.parts:
-                    raise ValueError
+                base, target, relative = _artifact_location(path, job.workspace)
                 parent = base
                 for part in (None, *relative.parts[:-1]):
                     if part is not None:
@@ -201,14 +221,7 @@ def _disk_usage(root: Path, byte_limit: int, entry_limit: int) -> int:
 
 def _artifact_path(path: str | Path, workspace: Path) -> Path:
     """Reject escaped, linked or non-regular task artifacts at each access."""
-    base = Path(os.path.abspath(workspace))
-    target = Path(os.path.abspath(path))
-    try:
-        relative = target.relative_to(base)
-    except ValueError as exc:
-        raise ValueError("任务产物必须位于任务目录内") from exc
-    if not relative.parts:
-        raise ValueError("任务产物不是普通文件")
+    base, target, relative = _artifact_location(path, workspace)
     current = base
     for index, part in enumerate((None, *relative.parts)):
         if part is not None:
@@ -419,11 +432,16 @@ class Job:
             self.progress = max(0.0, min(1.0, float(progress)))
 
     def add_file(self, path: str | Path) -> None:
-        self.check_limits()
-        if len(self.files) >= _MAX_JOB_FILES:
-            raise ValueError("任务产物数量超过上限")
-        target = _artifact_path(path, self.workspace)
-        self.files.append(target)
+        with self._disk_lock:
+            self.checkpoint()
+            try:
+                if len(self.files) >= _MAX_JOB_FILES:
+                    raise ValueError
+                target = _artifact_path(path, self.workspace)
+            except (OSError, ValueError, TypeError):
+                self._limit("artifact")
+                raise ValueError("任务产物校验失败") from None
+            self.files.append(target)
 
     def public(self) -> dict:
         active = self.active
@@ -595,11 +613,23 @@ class JobManager:
 
     def _monitor(self, job: Job):
         while not job._finished.wait(0.1):
+            # An in-flight write holds the shared disk lock. The deadline must
+            # still request stopping; it does not claim that I/O was terminated.
+            with job._state_lock:
+                if job._finished.is_set():
+                    return
+                if time.monotonic() >= job._deadline:
+                    job._limit("deadline")
+                    return
+            if not job._disk_lock.acquire(blocking=False):
+                continue
             try:
                 job.check_limits()
             except JobLimitError:
                 job._limit(job._limit_reason or "total_disk")
                 return
+            finally:
+                job._disk_lock.release()
 
     def get(self, job_id: str) -> Job | None:
         with self._lock:
