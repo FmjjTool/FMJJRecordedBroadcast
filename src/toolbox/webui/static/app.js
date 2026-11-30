@@ -9736,6 +9736,8 @@
   }
 
   function loadTrackerHistory(host, kind, name) {
+    var version = String(Number(host.dataset.historyVersion || 0) + 1);
+    host.dataset.historyVersion = version;
     if (host.dataset.open === '1') {
       host.replaceChildren();
       host.dataset.open = '';
@@ -9746,28 +9748,88 @@
     api('/api/trackers/' + kind + '/history?name='
       + encodeURIComponent(name) + '&limit=50')
       .then(function (result) {
+        if (!host.isConnected || host.dataset.open !== '1'
+            || host.dataset.historyVersion !== version) return;
         if (!(result.rows || []).length) {
           host.replaceChildren(empty(
             '暂无历史缓存。桌面端点「采集」后生成。'));
           return;
         }
-        var head = h('tr');
-        result.columns.forEach(function (column) {
-          head.appendChild(h('th', null, column.label));
-        });
-        var body = h('tbody');
-        result.rows.forEach(function (cells) {
-          var tr = h('tr');
+        var sort = { order: '', asc: true };
+        var widths = [];
+        var viewKey = result.columns.length > 5 && host.clientWidth < 680
+          ? result.columns[1].key : '';
+        var numericKeys = ['fans', 'following', 'listens', 'songs', 'albums', 'mvs',
+          'works', 'likes', 'video_count', 'weibo_count', 'level'];
+        var records = result.rows.map(function (cells) {
+          var record = { source: cells };
           result.columns.forEach(function (column) {
-            tr.appendChild(h('td', { class: 'ellipsis' },
-              cells[column.key] == null ? '-' : cells[column.key]));
+            var value = cells[column.key];
+            if (value == null || value === '' || value === '-') value = null;
+            else if (numericKeys.indexOf(column.key) >= 0) {
+              var number = Number(String(value).replace(/,/g, ''));
+              value = Number.isFinite(number) ? number : null;
+            }
+            record[column.key] = value;
           });
-          body.appendChild(tr);
+          return record;
         });
-        host.replaceChildren(h('div', { class: 'table-wrap' },
-          h('table', { class: 'db-table' },
-            h('thead', null, head), body)));
+        function drawHistory(focusKey) {
+          var columns = result.columns.filter(function (column) {
+            return !viewKey || column.key === 'time' || column.key === viewKey;
+          });
+          var metricSelect = h('select', { class: 'select', 'aria-label': '显示历史指标' },
+            h('option', { value: '', selected: !viewKey }, '全部指标（宽表）'));
+          result.columns.filter(function (column) { return column.key !== 'time'; })
+            .forEach(function (column) {
+              metricSelect.appendChild(h('option', { value: column.key, selected: viewKey === column.key }, column.label));
+            });
+          metricSelect.addEventListener('change', function () {
+            viewKey = metricSelect.value;
+            sort = { order: '', asc: true };
+            widths = [];
+            drawHistory();
+            host.querySelector('select').focus();
+          });
+          var head = h('tr');
+          var focusButton = null;
+          columns.forEach(function (column) {
+            var active = sort.order === column.key;
+            var button = h('button', { class: 'btn ghost mini', type: 'button',
+              title: column.label,
+              style: 'max-width:100%;padding:3px 0;overflow:hidden;text-overflow:ellipsis;vertical-align:top',
+              onclick: function () { cycleSort(sort, column.key); drawHistory(column.key); }
+            }, column.label + (active ? (sort.asc ? ' ↑' : ' ↓') : ''));
+            if (focusKey === column.key) focusButton = button;
+            head.appendChild(h('th', { 'aria-sort': active
+              ? (sort.asc ? 'ascending' : 'descending') : 'none' }, button));
+          });
+          var body = h('tbody');
+          sortRows(records, columns, sort).forEach(function (record) {
+            var tr = h('tr');
+            columns.forEach(function (column) {
+              var value = record.source[column.key];
+              tr.appendChild(h('td', { class: 'ellipsis', title: value == null ? '-' : String(value) },
+                value == null ? '-' : value));
+            });
+            body.appendChild(tr);
+          });
+          var table = h('table', { class: 'db-table', 'aria-label': name + '指标历史',
+            style: viewKey ? 'min-width:0;table-layout:fixed' : '' },
+            h('thead', null, head), body);
+          var footer = h('div', { class: 'toolbar', style: 'margin-top:8px' },
+            h('span', { class: 'muted small' }, '已载入 ' + result.rows.length
+              + ' 条（最多 50 条）；排序仅作用于此列表。'), h('span', { class: 'spacer' }));
+          host.replaceChildren(h('div', { class: 'toolbar', style: 'margin-bottom:8px' },
+            h('label', { class: 'check' }, '显示指标', metricSelect)),
+            h('div', { class: 'table-wrap' }, table), footer);
+          columnTools(table, footer, columns, result.rows, widths);
+          if (focusButton) focusButton.focus();
+        }
+        drawHistory();
       }).catch(function (error) {
+        if (!host.isConnected || host.dataset.open !== '1'
+            || host.dataset.historyVersion !== version) return;
         setError(host, error, function () {
           host.dataset.open = '';
           loadTrackerHistory(host, kind, name);
