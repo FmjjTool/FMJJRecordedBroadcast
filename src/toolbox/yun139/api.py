@@ -25,6 +25,8 @@ import time
 from pathlib import Path
 
 import requests
+from toolbox.netdisk_http import (NetdiskSession, PageGuard, upload_guard,
+                                 validate_remote_dir as checked_remote_dir)
 from toolbox.netdisk_progress import UploadProgress
 
 from . import sign as ysign
@@ -68,6 +70,7 @@ class _PartReader:
 
 
 class Yun139Error(RuntimeError):
+    retryable = False
     def __init__(self, code, message: str = "", path: str = ""):
         self.code = code
         self.message = message or "未知错误"
@@ -92,7 +95,7 @@ class Yun139Client:
         self.cookie = cookie
         self.user_agent = user_agent
         self.lanes = max(1, min(4, int(lanes or 3)))
-        self.session = requests.Session()
+        self.session = NetdiskSession('yun139', cookie)
         self._dir_cache: dict[str, str] = {"": "/", "/": "/"}
         self._index_cache: dict[str, dict] = {}
         self._digest_cache: dict[tuple, tuple[str, str]] = {}
@@ -106,14 +109,20 @@ class Yun139Client:
     # ==================== 基础 ====================
 
     def _headers(self, body: str) -> dict:
+        return self.authentication_headers(self.cookie, self.user_agent, body)
+
+    @staticmethod
+    def authentication_headers(cookie: str, user_agent: str, body: str) -> dict:
+        authz = next((piece.partition('=')[2].strip() for piece in cookie.split(';')
+                      if piece.partition('=')[0].strip() == 'authorization'), '')
         return {
-            "Cookie": self.cookie,
-            "Authorization": self._authz,
+            "Cookie": cookie,
+            "Authorization": authz,
             "Content-Type": "application/json;charset=UTF-8",
             "Accept": "application/json, text/plain, */*",
             "Referer": "https://yun.139.com/",
             "Origin": "https://yun.139.com",
-            "User-Agent": self.user_agent,
+            "User-Agent": user_agent,
             "mcloud-channel": "1000101",
             "mcloud-client": "10701",
             "mcloud-version": "7.18.1",
@@ -136,23 +145,28 @@ class Yun139Client:
         }
 
     def _post(self, path: str, body: dict, retries: int = 1, *,
-              secure_download: bool = False) -> dict:
+              secure_download: bool = False, timeout=TIMEOUT) -> dict:
         data = ysign.json_body(body)
         url = f"{BASE}{path}"
         last_error: Exception | None = None
         for attempt in range(retries + 1):
             try:
                 resp = self.session.post(url, headers=self._headers(data),
-                                         data=data.encode(), timeout=TIMEOUT,
+                                         data=data.encode(), timeout=timeout,
                                          allow_redirects=not secure_download)
                 if secure_download and not 200 <= resp.status_code < 300:
                     resp.close()
                     raise Yun139Error(-1, "下载链接接口拒绝请求或发生跳转", path)
                 payload = resp.json()
-                if payload.get("success") is True:
-                    return payload.get("data") or {}
-                raise Yun139Error(-1 if secure_download else payload.get("code"),
-                                  "下载链接接口拒绝请求" if secure_download else payload.get("message"), path)
+                if not isinstance(payload, dict) or type(payload.get('success')) is not bool:
+                    raise Yun139Error(-1, '接口响应结构已变化', path)
+                if payload.get('success') is True:
+                    if not isinstance(payload.get('data'), dict):
+                        raise Yun139Error(-1, '接口响应结构已变化', path)
+                    return payload['data']
+                if str(payload.get('code')) in ('04000005', '401', '403'):
+                    raise Yun139Error(-1, '登录已失效', path)
+                raise Yun139Error(-1, '平台拒绝请求', path)
             except Yun139Error:
                 raise
             except (requests.RequestException, OSError, ValueError) as exc:
@@ -162,12 +176,14 @@ class Yun139Client:
                 time.sleep(1.5)
         if secure_download:
             raise Yun139Error(-1, "下载链接接口连接失败或响应异常", path) from None
-        raise Yun139Error(-1, f"网络错误：{last_error}", path)
+        raise Yun139Error(-1, '网络连接失败', path) from None
 
     # ==================== 目录 ====================
 
     def iter_dir(self, file_id: str = "/", page_size: int = 100):
         """逐页列出一个目录的子项；调用方可边翻页边展示。"""
+        guard = PageGuard(page_size, maximum=100)
+        cursors = set()
         cursor = None
         while True:
             data = self._post("/file/list", {
@@ -175,13 +191,17 @@ class Yun139Client:
                 "orderBy": "updated_at", "orderDirection": "DESC",
                 "parentFileId": file_id or "/",
                 "imageThumbnailStyleList": ["Small", "Large"],
-            })
-            batch = data.get("items") or []
+            }, timeout=guard.timeout(TIMEOUT))
+            batch = data.get('items')
+            guard.take(batch)
             if batch:
                 yield batch
             cursor = (data.get("pageInfo") or {}).get("nextPageCursor")
             if not cursor or not batch:
                 break
+            if not isinstance(cursor, str) or len(cursor) > 4096 or cursor in cursors:
+                raise Yun139Error(-1, '列表游标停滞或异常，已停止')
+            cursors.add(cursor)
 
     def list_dir(self, file_id: str = "/") -> list[dict]:
         return [item for batch in self.iter_dir(file_id) for item in batch]
@@ -234,7 +254,7 @@ class Yun139Client:
         }
 
     def list_index(self, remote_dir: str) -> dict[str, dict]:
-        remote_dir = (remote_dir or "").strip("/")
+        remote_dir = checked_remote_dir(remote_dir or '')
         if remote_dir in self._index_cache:
             return self._index_cache[remote_dir]
         index: dict[str, dict] = {}
@@ -248,12 +268,12 @@ class Yun139Client:
                     "size": int(item.get("size") or 0),
                 }
         except Yun139Error:
-            index = {}
+            raise
         self._index_cache[remote_dir] = index
         return index
 
     def ensure_dir(self, remote_dir: str) -> str:
-        remote_dir = (remote_dir or "").strip("/")
+        remote_dir = checked_remote_dir(remote_dir or '')
         if not remote_dir:
             return "/"
         if remote_dir in self._dir_cache:
@@ -304,6 +324,7 @@ class Yun139Client:
             sha256 = hashlib.sha256()
             with open(p, "rb") as handle:
                 for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                    self.session.check_active()
                     md5.update(chunk)
                     sha256.update(chunk)
             self._digest_cache[key] = (md5.hexdigest(), sha256.hexdigest())
@@ -324,6 +345,7 @@ class Yun139Client:
                 break
         return plan
 
+    @upload_guard
     def upload_file(self, local_path, remote_dir: str, on_progress=None,
                     on_stage=None, hashes=None, resume=None) -> dict:
         """上传文件；`resume` 为 `state.ResumeHandle` 时按分片续传。
@@ -354,7 +376,6 @@ class Yun139Client:
             completed = {int(x) for x in (saved.get("parts") or range(done))}
             while done in completed:
                 done += 1
-        used_resume = bool(upload_id)
 
         def _persist() -> None:
             if resume is not None:
@@ -375,6 +396,7 @@ class Yun139Client:
                 for index, item in enumerate(more.get("partInfos") or []):
                     number = int(item.get("partNumber") or 0) or (start_index + index + 1)
                     urls[number] = str(item.get("uploadUrl") or "")
+                    self.session.authorize_upload(urls[number])
 
         try:
             if not upload_id:
@@ -394,7 +416,13 @@ class Yun139Client:
                 file_id = str(data.get("fileId") or "")
                 upload_id = str(data.get("uploadId") or "")
                 infos = data.get("partInfos") or data.get("uploadPartInfos") or []
+                if infos and not upload_id:
+                    raise Yun139Error(-1, '上传初始化未返回有效任务号')
+                if not file_id:
+                    raise Yun139Error(-1, '上传初始化未返回有效文件号')
                 if not infos:
+                    if data.get('rapidUpload') is not True:
+                        raise Yun139Error(-1, '上传初始化结果不明确，已停止')
                     if resume is not None:
                         resume.clear()
                     self._index_cache.pop((remote_dir or "").strip("/"), None)
@@ -402,6 +430,7 @@ class Yun139Client:
                 for index, item in enumerate(infos):
                     urls[int(item.get("partNumber") or index + 1)] = str(
                         item.get("uploadUrl") or "")
+                    self.session.authorize_upload(str(item.get('uploadUrl') or ''))
                 _persist()
 
             def part_length(index: int) -> int:
@@ -416,12 +445,7 @@ class Yun139Client:
             sent = sum(part_length(i) for i in completed if 0 <= i < len(plan))
             transfer = UploadProgress(size, completed=sent, callback=on_progress)
 
-            # 先把待传分片的上传地址取齐，避免多个线程同时补取同一批
-            for start in range(0, len(plan), 100):
-                block = range(start, min(start + 100, len(plan)))
-                if any(i not in completed and not urls.get(int(plan[i]["partNumber"]))
-                       for i in block):
-                    _fetch_urls(start)
+            # 顺序上传时按需领取下一批票据，避免大文件预取淘汰尚未使用的票据。
 
             def upload_part(offset_index: int) -> tuple[int, int]:
                 item = plan[offset_index]
@@ -436,28 +460,21 @@ class Yun139Client:
                     if not url:
                         break
                     try:
-                        def _send(proxies=None):
+                        def _send():
                             # 每次重建 reader：重试时旧 body 已经消费过，不能复用
                             with open(path, "rb") as handle:
                                 handle.seek(offsets[offset_index])
                                 body = transfer.reader(handle, length, offset_index)
-                                extra = {"proxies": proxies} if proxies is not None else {}
                                 return self.session.put(
                                     url, data=body,
                                     headers={"Content-Type": "application/octet-stream",
                                              "Content-Length": str(length)},
-                                    timeout=PART_TIMEOUT, **extra)
+                                    timeout=PART_TIMEOUT)
 
-                        try:
-                            resp = _send()
-                        except (requests.exceptions.ProxyError,
-                                requests.exceptions.SSLError):
-                            # 代理隧道异常（企业代理/本机代理对 EOS 域名回 502 或断 TLS）
-                            # 与云盘协议无关，直连通常能过；只在失败后降级，不影响正常代理环境
-                            resp = _send({"http": None, "https": None})
+                        resp = _send()
                         if resp.status_code in (200, 201, 204):
                             return offset_index, length
-                        last_error = Yun139Error(resp.status_code, resp.text[:160], "uploadUrl")
+                        last_error = Yun139Error(-1, '上传分片被拒绝', 'uploadUrl')
                         if resp.status_code in (401, 403, 404):
                             # 上传地址过期：重新取一次再试
                             with url_lock:
@@ -476,7 +493,7 @@ class Yun139Client:
                 hint = ("（超时：服务器出网带宽不足或连接中断，可把并发降到 2 路后重试）"
                         if isinstance(last_error, requests.exceptions.Timeout) else "")
                 raise last_error if isinstance(last_error, Yun139Error) else Yun139Error(
-                    -1, f"分片 {number} 上传失败{hint}：{last_error}", "uploadUrl")
+                    -1, f"分片 {number} 上传失败{hint}", "uploadUrl")
 
             pending = [i for i in range(len(plan)) if i not in completed]
             # 移动云盘的 EOS 要求分片**严格按 partNumber 顺序**上传：乱序会回
@@ -492,16 +509,15 @@ class Yun139Client:
                 _persist()
                 transfer.finish(offset_index, length)
 
-            self._post("/file/complete", {
+            completed_file = self._post("/file/complete", {
                 "contentHash": sha256, "contentHashAlgorithm": "SHA256",
                 "fileId": file_id, "uploadId": upload_id})
+            if completed_file.get('fileId') != file_id:
+                raise Yun139Error(-1, '上传完成文件号未确认，须人工核对')
             if resume is not None:
                 resume.clear()
             self._index_cache.pop((remote_dir or "").strip("/"), None)
             return {"fid": file_id, "instant": False, "md5": md5, "size": size}
         except Exception:
-            if used_resume and resume is not None:
-                resume.clear()
-                return self.upload_file(local_path, remote_dir, on_progress=on_progress,
-                                        on_stage=on_stage, hashes=(md5, sha256), resume=None)
+            # 保留断点；不在结果不明时重新创建云端文件。
             raise

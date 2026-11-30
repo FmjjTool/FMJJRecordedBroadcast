@@ -84,6 +84,9 @@ def build_client(provider: str = "quark", lanes=None):
     from auth import get_cookie
 
     provider = (provider or "quark").strip()
+    from .config import PROVIDERS
+    if provider not in PROVIDERS:
+        raise QuarkAuthError('网盘平台不受支持')
     if lanes is None:
         from .config import load_upload_lanes
         lanes = load_upload_lanes()
@@ -181,10 +184,10 @@ _NO_RETRY_HINTS = ("0 字节", "5 GB", "未登录", "认证失败", "签名错�
 def _is_retryable(exc: Exception) -> bool:
     """判断一次上传失败值不值得从断点重试。
 
-    鉴权失效与平台硬限制不重试；其余（超时、连接重置、5xx、票据过期、
-    服务端忙）统一按可恢复处理——各 Provider 的 resume 会把进度留在本地。
+    受控传输、协议校验、鉴权与硬限制失败不重试，避免重放结果不明的写入；
+    其余旧调用链的可恢复错误才沿用有界重试。
     """
-    if getattr(exc, "is_auth", False):
+    if getattr(exc, 'retryable', None) is False or getattr(exc, "is_auth", False):
         return False
     text = str(exc)
     return not any(hint in text for hint in _NO_RETRY_HINTS)
@@ -270,11 +273,15 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
     try:
         if client is None:
             client = build_client(mapping.provider)
+        from toolbox.netdisk_http import (NetdiskSession, bind_resume,
+                                         validate_remote_dir, validate_upload_source)
+        if isinstance(getattr(client, 'session', None), NetdiskSession):
+            client.session.cancelled = stop_event.is_set if stop_event is not None else None
+            client.session.check_active()
         if not getattr(client, "supports_upload", True):
             # 115 这类「只有浏览 + 下载」的后端：先明确拒绝，别建目录、别传文件
             return setup_failed(f"{mapping.provider_label()} 的上传还没接入，"
                                 f"当前只支持浏览与下载")
-        folder_fid = client.ensure_dir(mapping.remote_dir)
     except QuarkAuthError as exc:
         return setup_failed(str(exc))
     except Exception as exc:  # noqa: BLE001 - 网络 / 接口错误
@@ -318,10 +325,16 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
         _emit(progress, phase="run", current=index - 1, total=total,
               percent=_percent(), name=rel)
         try:
-            stat = path.stat()
-        except OSError as exc:
+            _checked_path, stat = validate_upload_source(path)
+            remote_dir = validate_remote_dir(_remote_path(mapping, rel))
+            resume = state.ResumeHandle(mapping.provider or "quark", str(path),
+                                        stat.st_size, stat.st_mtime, remote_dir)
+            if isinstance(getattr(client, 'session', None), NetdiskSession):
+                resume = bind_resume(resume, client.session)
+            has_resume = bool(resume.load())
+        except Exception:  # noqa: BLE001 - 本地源和断点必须先于云端副作用验证
             result.failed += 1
-            result.errors.append(f"{rel}：读取失败 {exc}")
+            result.errors.append(f"{rel}：本地文件或上传断点校验失败，未访问云端")
             file_done(rel, 0, "failed")
             continue
 
@@ -332,13 +345,15 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
             file_done(rel, stat.st_size, "skipped")
             continue
 
-        remote_dir = _remote_path(mapping, rel)
         try:
             cloud_index = _cloud_index(remote_dir)
-        except Exception as exc:  # noqa: BLE001 - 列目录失败按「云端没有」处理
-            cloud_index = {}
-            remote_cache.pop(remote_dir, None)
-            _say(log, f"读取云端目录失败，按新增处理：{remote_dir or '/'}（{exc}）")
+        except Exception as exc:  # noqa: BLE001 - 未知目录状态不得当作空目录上传
+            result.failed += 1
+            done_bytes += stat.st_size
+            result.errors.append(f'{rel}：云端目录读取失败，未上传')
+            _say(log, f'读取云端目录失败，已停止该文件：{remote_dir or "/"}')
+            file_done(rel, stat.st_size, 'failed')
+            continue
 
         cloud = cloud_index.get(path.name) or {}
         cloud_size = cloud.get("size")
@@ -358,11 +373,11 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
               current=index - 1, total=total, percent=_percent())
         try:
             md5, sha1 = client.digest(path)
-        except OSError as exc:
+        except Exception:  # noqa: BLE001 - 取消、身份变化或校验失败均不得继续上传
             result.failed += 1
             done_bytes += stat.st_size
-            result.errors.append(f"{rel}：读取失败 {exc}")
-            _say(log, f"校验失败：{rel}（{exc}）")
+            result.errors.append(f"{rel}：文件校验失败，未上传")
+            _say(log, f"校验失败，已停止该文件：{rel}")
             file_done(rel, stat.st_size, "failed")
             continue
 
@@ -384,21 +399,12 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
                   current=index - 1, total=total, percent=_percent())
             if stat.st_size >= 100 * 1024 * 1024:
                 _say(log, f"开始上传：{rel}  {human_size(stat.st_size)}（分片上传，进度见进度条）")
-            # 覆盖前先删掉云端同名的那一份（只删同名同路径的，不碰其他文件）
-            if mapping.replace_changed:
-                old_fids = []
-                if cloud.get("fid"):
-                    old_fids.append(cloud["fid"])
-                if record and record.get("fid") and record["fid"] not in old_fids:
-                    old_fids.append(record["fid"])
-                if old_fids:
-                    if client.delete_files(old_fids):
-                        _say(log, f"已删除云端旧版本：{rel}")
-                    else:
-                        _say(log, f"旧版本删除失败，将保留副本：{rel}")
-            resume = state.ResumeHandle(mapping.provider or "quark", str(path),
-                                        stat.st_size, stat.st_mtime, remote_dir)
-            if resume.load():
+            # 尚无跨平台原子替换/回滚协议，不能先删旧文件再冒险上传。
+            # 历史状态库 fid 也不能充当当前账户的删除授权。
+            if mapping.replace_changed and cloud:
+                from toolbox.netdisk_http import NetdiskHTTPError
+                raise NetdiskHTTPError('云端存在同名旧版本，安全替换尚未实现；已保留并停止该文件')
+            if has_resume:
                 _say(log, f"从断点续传：{rel}")
             def upload_progress(sent, size):
                 nonlocal active_sent

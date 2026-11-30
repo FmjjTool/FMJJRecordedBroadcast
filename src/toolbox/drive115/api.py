@@ -52,6 +52,8 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 import requests
+from toolbox.netdisk_http import (NetdiskSession, PageGuard, upload_guard,
+                                 load_json_object, validate_remote_dir as checked_remote_dir)
 from toolbox.netdisk_progress import UploadProgress
 
 API_BASE = "https://webapi.115.com"
@@ -92,6 +94,7 @@ _AUTH_HINTS = ("登录", "登入", "授权", "认证", "token", "sign")
 
 class Drive115Error(RuntimeError):
     """接口返回 state=false，或网络 / 鉴权失败。"""
+    retryable = False
 
     def __init__(self, code, message: str = "", path: str = ""):
         self.code = code
@@ -105,12 +108,14 @@ class Drive115Error(RuntimeError):
         return any(hint in text for hint in _AUTH_HINTS)
 
 
-def file_hashes(path) -> tuple[str, str]:
+def file_hashes(path, check=None) -> tuple[str, str]:
     """一次读完算 md5 + sha1（引擎判内容用 md5，115 上传口径是 sha1）。"""
     md5 = hashlib.md5()
     sha1 = hashlib.sha1()
     with open(path, "rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            if check is not None:
+                check()
             md5.update(chunk)
             sha1.update(chunk)
     return md5.hexdigest(), sha1.hexdigest()
@@ -162,34 +167,43 @@ def _lz4_decompress(src: bytes) -> bytes:
     out = bytearray()
     index = 0
     total = len(src)
+    limit = 4 * 1024 * 1024
+
+    def next_byte():
+        nonlocal index
+        if index >= total:
+            raise Drive115Error(-1, '115 响应解压失败（截断）')
+        value = src[index]
+        index += 1
+        return value
+
     while index < total:
         token = src[index]
         index += 1
         literals = token >> 4
         if literals == 15:
             while True:
-                extra = src[index]
-                index += 1
+                extra = next_byte()
                 literals += extra
                 if extra != 255:
                     break
+        if index + literals > total or len(out) + literals > limit:
+            raise Drive115Error(-1, '115 响应解压失败（长度超限）')
         out += src[index:index + literals]
         index += literals
         if index >= total:
             break
-        offset = src[index] | (src[index + 1] << 8)
-        index += 2
+        offset = next_byte() | (next_byte() << 8)
         match_len = token & 0x0F
         if match_len == 15:
             while True:
-                extra = src[index]
-                index += 1
+                extra = next_byte()
                 match_len += extra
                 if extra != 255:
                     break
         match_len += 4
         start = len(out) - offset
-        if start < 0:
+        if offset == 0 or start < 0 or len(out) + match_len > limit:
             raise Drive115Error(-1, "115 响应解压失败（LZ4 偏移越界）")
         for _ in range(match_len):
             out.append(out[start])
@@ -298,7 +312,7 @@ class Drive115Client:
             raise Drive115Error(-1, "115 网盘未登录")
         self.cookie = cookie
         self.user_agent = user_agent
-        self.session = requests.Session()
+        self.session = NetdiskSession('115', cookie)
         # 会话罐仅供既有账户 API；受控下载不读取该罐，不能向 CDN 扩散账号 Cookie。
         self._account_cookies = self._parse_cookie(cookie)
         self.session.cookies.update(self._account_cookies)
@@ -329,15 +343,16 @@ class Drive115Client:
 
     def _request(self, method: str, path: str, **kwargs) -> dict:
         secure_download = kwargs.pop("secure_download", False)
+        timeout = kwargs.pop('timeout', TIMEOUT)
         url = kwargs.pop("url", None) or f"{API_BASE}{path}"
         try:
             if secure_download:
                 kwargs["allow_redirects"] = False
-            resp = self.session.request(method, url, timeout=TIMEOUT, **kwargs)
+            resp = self.session.request(method, url, timeout=timeout, **kwargs)
         except (requests.RequestException, OSError) as exc:
             if secure_download:
                 raise Drive115Error(-1, "下载链接接口连接失败", path) from None
-            raise Drive115Error(-1, f"网络错误：{exc}", path)
+            raise Drive115Error(-1, '网络连接失败', path) from None
         if secure_download and not 200 <= resp.status_code < 300:
             resp.close()
             raise Drive115Error(-1, "下载链接接口拒绝请求或发生跳转", path)
@@ -349,14 +364,14 @@ class Drive115Client:
             raise Drive115Error(-1, f"接口返回非 JSON（HTTP {resp.status_code}）", path)
         if not isinstance(payload, dict):
             raise Drive115Error(-1, "接口返回结构异常", path)
+        if not isinstance(payload.get('state'), bool):
+            raise Drive115Error(-1, '接口响应结构已变化', path)
         if payload.get("state") is False:
             code = payload.get("errno")
             if code in (None, 0, "0"):
                 code = payload.get("code") or -1
-            message = (payload.get("error") or payload.get("msg")
-                       or payload.get("message") or "接口返回失败")
-            raise Drive115Error(-1 if secure_download else code,
-                                "下载链接接口拒绝请求" if secure_download else str(message), path)
+            code = code if type(code) is int and -100000000 <= code <= 100000000 else -1
+            raise Drive115Error(code, '平台拒绝请求', path)
         return payload
 
     def user_info(self) -> dict:
@@ -377,16 +392,17 @@ class Drive115Client:
 
     def iter_dir(self, cid: str = ROOT_ID, page_size: int = PAGE_SIZE):
         """逐页列出目录（115 单页上限 1150，超过要翻页）。"""
+        guard = PageGuard(page_size)
         cid = str(cid or ROOT_ID)
         offset = 0
         while True:
-            payload = self._request("GET", "/files", params={
+            payload = self._request("GET", "/files", timeout=guard.timeout(TIMEOUT), params={
                 "aid": 1, "cid": cid, "o": "user_ptime", "asc": 0,
                 "offset": offset, "show_dir": 1, "limit": page_size,
                 "fc_mix": 0,
             })
             batch = payload.get("data")
-            batch = batch if isinstance(batch, list) else []
+            guard.take(batch)
             if batch:
                 yield batch
             total = _int(payload.get("count"))
@@ -431,7 +447,7 @@ class Drive115Client:
 
     def ensure_dir(self, remote_dir: str) -> str:
         """逐级建目录，返回最终 cid；已存在则复用同名目录。"""
-        remote_dir = (remote_dir or "").strip("/")
+        remote_dir = checked_remote_dir(remote_dir or '')
         if not remote_dir:
             return ROOT_ID
         if remote_dir in self._dir_cache:
@@ -465,7 +481,7 @@ class Drive115Client:
 
     def list_index(self, remote_dir: str) -> dict[str, dict]:
         """`文件名 → {fid, size}`；目录不存在时按空目录处理。"""
-        remote_dir = (remote_dir or "").strip("/")
+        remote_dir = checked_remote_dir(remote_dir or '')
         if remote_dir in self._index_cache:
             return self._index_cache[remote_dir]
         index: dict[str, dict] = {}
@@ -477,7 +493,7 @@ class Drive115Client:
                 index[entry["file_name"]] = {
                     "fid": entry["fid"], "size": entry["size"]}
         except Drive115Error:
-            index = {}
+            raise
         self._index_cache[remote_dir] = index
         return index
 
@@ -576,9 +592,10 @@ class Drive115Client:
         stat = p.stat()
         key = (str(p), stat.st_size, stat.st_mtime)
         if key not in self._digest_cache:
-            self._digest_cache[key] = file_hashes(p)
+            self._digest_cache[key] = file_hashes(p, self.session.check_active)
         return self._digest_cache[key]
 
+    @upload_guard
     def upload_file(self, local_path, remote_dir: str, on_progress=None,
                     on_stage=None, hashes=None, resume=None) -> dict:
         """上传一个文件：先试秒传，未命中再走阿里云 OSS 直传（单次 PUT）。
@@ -591,7 +608,7 @@ class Drive115Client:
             raise Drive115Error(-1, "115 不允许上传 0 字节文件")
         if size > 5 * 1024 ** 3:
             raise Drive115Error(-1, "115 单文件直传上限 5 GB（更大的文件暂未支持分片）")
-        remote_dir = (remote_dir or "").strip("/")
+        remote_dir = checked_remote_dir(remote_dir or '')
         if on_stage is not None:
             on_stage("hash", path.name, size)
         md5, sha1 = hashes if hashes else self.digest(path)
@@ -622,49 +639,41 @@ class Drive115Client:
                     raise
                 self._version_confirmed = True
                 if status == 2:
+                    confirmed_fid = self._confirm_upload(cid, path.name, size, pick_code)
                     if on_progress is not None:
                         try:
                             on_progress(size, size)
                         except Exception:  # noqa: BLE001
                             pass
-                    return {"fid": pick_code, "instant": True, "md5": md5, "size": size}
+                    return {"fid": confirmed_fid, "instant": True, "md5": md5, "size": size}
                 if not (bucket and obj):
                     raise Drive115Error(
-                        -1, f"上传初始化未返回 OSS 信息（status={status}，"
-                            f"字段：{'、'.join(sorted(data)) or '无'}）", "/initupload")
+                        -1, '上传初始化未返回有效存储信息', '/initupload')
                 if on_stage is not None:
                     on_stage("upload", path.name, size)
                 self._oss_put(path, bucket, obj, callback, size, on_progress)
+                confirmed_fid = self._confirm_upload(cid, path.name, size, pick_code)
                 self._index_cache.pop(remote_dir, None)
-                return {"fid": pick_code, "instant": False, "md5": md5, "size": size}
+                return {"fid": confirmed_fid, "instant": False, "md5": md5, "size": size}
             if (app_ver == candidates[0] and last_error is not None
                     and "token invalid" in str(last_error)):
                 # 首档（已验证可用的版本）两次都 token invalid：不是版本问题，别再换档空转
                 break
         if last_error is not None:
-            # 所有版本都被拒：先看看目标目录里是不是已有同名（可能残缺）条目，
-            # 115 会因此一直回 token invalid；清掉后重试一轮（每次映射每个文件只清一次）
-            cleanup_note = ""
-            marker = (cid, path.name)
-            if marker not in self._cleanup_tried:
-                entry = self._same_name_entry(cid, path.name)
-                if entry and self.delete_files([str(entry.get("fid") or "")]):
-                    self._cleanup_tried.add(marker)
-                    self._index_cache.pop(remote_dir, None)
-                    return self.upload_file(local_path, remote_dir,
-                                            on_progress=on_progress, on_stage=on_stage,
-                                            hashes=(md5, sha1), resume=resume)
-                cleanup_note = ("；目标目录有同名条目但删除失败" if entry
-                                else "；目标目录无同名条目")
-            probe_note = self._probe_filename(path, sha1, size, target,
-                                              user_id, userkey,
-                                              self._app_version or UPLOAD_APP_VERSION)
-            raise Drive115Error(
-                last_error.code,
-                f"{last_error.message}（已尝试版本：{'、'.join(self._app_versions)}"
-                f"{cleanup_note}；换名探测：{probe_note}）",
-                last_error.path)
+            # 禁止因初始化失败删除已有同名文件，也不创建诊断用临时条目。
+            raise Drive115Error(last_error.code, '上传初始化被拒，云端已有文件未改动', last_error.path)
         raise Drive115Error(-1, "115 上传初始化失败", "/initupload")
+
+    def _confirm_upload(self, cid: str, name: str, size: int, pick_code: str) -> str:
+        if not pick_code:
+            raise Drive115Error(-1, '上传完成文件号未确认，须人工核对')
+        matches = [entry for entry in self.list_entries(cid)
+                   if not entry['dir'] and entry['file_name'] == name
+                   and entry['size'] == size and entry['download_id'] == pick_code
+                   and entry['fid']]
+        if len(matches) != 1:
+            raise Drive115Error(-1, '上传后未确认同一文件和长度，须人工核对')
+        return matches[0]['fid']
 
     def _probe_filename(self, path: Path, sha1: str, size: int, target: str,
                         user_id: int, userkey: str, app_ver: str) -> str:
@@ -735,21 +744,21 @@ class Drive115Client:
                              "Content-Type": "application/x-www-form-urlencoded"},
                     timeout=TIMEOUT * 2)
             except (requests.RequestException, OSError) as exc:
-                raise Drive115Error(-1, f"上传初始化请求失败：{exc}", "/initupload")
+                raise Drive115Error(-1, '上传初始化请求失败', '/initupload') from None
             if resp.status_code != 200:
                 raise Drive115Error(resp.status_code,
-                                    f"上传初始化 HTTP {resp.status_code}：{resp.text[:200]}",
+                                    '上传初始化被拒绝',
                                     "/initupload")
             try:
-                payload = json.loads(cipher.decrypt(resp.content).decode("utf-8"))
+                payload = load_json_object(cipher.decrypt(resp.content))
             except Drive115Error:
                 raise
             except Exception as exc:  # noqa: BLE001 - 解密/JSON 失败都算协议异常
-                raise Drive115Error(-1, f"上传初始化响应无法解析：{exc}", "/initupload")
+                raise Drive115Error(-1, '上传初始化响应无法解析', '/initupload') from None
+            if not isinstance(payload, dict):
+                raise Drive115Error(-1, '上传初始化响应结构异常')
             if payload.get("state") is False:
-                raise Drive115Error(payload.get("code") or payload.get("errno") or -1,
-                                    str(payload.get("message") or payload.get("error")
-                                        or "上传初始化被拒绝"), "/initupload")
+                raise Drive115Error(-1, '上传初始化被拒绝', '/initupload')
             nested = payload.get("data")
             data = nested if isinstance(nested, dict) else payload
             status = _int(data.get("status", payload.get("status")))
@@ -775,15 +784,9 @@ class Drive115Client:
             status_code = _int(data.get("statuscode", payload.get("statuscode")))
             status_msg = str(data.get("statusmsg") or payload.get("statusmsg")
                              or data.get("message") or "")
-            request_id = str(data.get("request") or payload.get("request") or "")
-            version_echo = str(data.get("version") or payload.get("version") or "")
-            raise Drive115Error(
-                -1, f"上传初始化被 115 拒绝：status={status} statuscode={status_code} "
-                    f"statusmsg={status_msg or '（空）'}"
-                    f"{' request=' + request_id if request_id else ''}"
-                    f"，target={target}，appversion={app_ver}"
-                    f"{'，服务端 version=' + version_echo if version_echo else ''}，"
-                    f"字段：{'、'.join(sorted(data)) or '无'}", "/initupload")
+            message = ('请升级到最新版本' if '升级到最新版本' in status_msg else
+                       'token invalid' if status_msg.lower() == 'token invalid' else '上传初始化被拒绝')
+            raise Drive115Error(-1, message, '/initupload')
         return payload, data, status, pick_code, bucket, obj, callback
 
     # ==================== 上传辅助 ====================
@@ -852,8 +855,7 @@ class Drive115Client:
         userkey = str(data.get("userkey") or data.get("user_key") or "")
         if not (user_id and userkey):
             raise Drive115Error(-1,
-                                f"上传凭证缺少 user_id/userkey（字段："
-                                f"{'、'.join(sorted(data)) or '无'}）", "/app/uploadinfo")
+                                '上传凭证结构异常', '/app/uploadinfo')
         self._upload_user = (user_id, userkey)
         return self._upload_user
 
@@ -864,7 +866,9 @@ class Drive115Client:
             start_text, end_text = str(range_spec).split("-", 1)
             start, end = int(start_text), int(end_text)
         except (ValueError, TypeError):
-            raise Drive115Error(-1, f"无法解析二次校验范围：{range_spec}", "/initupload")
+            raise Drive115Error(-1, '二次校验范围格式异常', '/initupload') from None
+        if not 0 <= start <= end < path.stat().st_size or end - start + 1 > 8 * 1024 * 1024:
+            raise Drive115Error(-1, '二次校验范围超限', '/initupload')
         return _sha1_range_file(path, start, end)
 
     def _oss_token(self) -> dict:
@@ -884,7 +888,7 @@ class Drive115Client:
         }
         if not (token["key_id"] and token["key_secret"] and token["security"]):
             raise Drive115Error(-1,
-                                f"OSS 令牌缺字段（字段：{'、'.join(sorted(data)) or '无'}）",
+                                '上传令牌结构异常',
                                 "/3.0/gettoken.php")
         return token
 
@@ -912,28 +916,22 @@ class Drive115Client:
             **oss_headers,
         }
         url = f"https://{bucket}.{OSS_ENDPOINT}/{quote(obj, safe='/')}"
+        self.session.authorize_upload(url)
 
         transfer = UploadProgress(size, callback=on_progress)
 
-        def _send(proxies=None):
-            extra = {"proxies": proxies} if proxies is not None else {}
+        def _send():
             with open(path, "rb") as handle:
                 body = transfer.reader(handle, size, 0)
                 return self.session.put(url, data=body, headers=headers,
-                                        timeout=(30, 600), **extra)
+                                        timeout=(30, 600))
 
         try:
-            try:
-                resp = _send()
-            except (requests.exceptions.ProxyError, requests.exceptions.SSLError):
-                # 代理隧道异常（企业代理/本机代理对 OSS 域名回 502 或断 TLS）：
-                # 关掉旧流、进度归零，改直连从头重试一次
-                resp = _send({"http": None, "https": None})
+            resp = _send()
         except (requests.RequestException, OSError) as exc:
-            raise Drive115Error(-1, f"OSS 上传中断：{exc}", "/oss")
+            raise Drive115Error(-1, 'OSS 上传中断，结果须人工核对', '/oss') from None
         if resp.status_code == 200:
             transfer.finish(0, size)
             return
-        body = (resp.text or "")[:300]
         raise Drive115Error(resp.status_code,
-                            f"OSS 上传被拒（HTTP {resp.status_code}）：{body}", "/oss")
+                            '上传被拒绝', '/oss')

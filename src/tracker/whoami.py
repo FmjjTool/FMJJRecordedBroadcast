@@ -853,22 +853,22 @@ def _tcdoc(cookie: str) -> dict:
 
 def _quark(cookie: str) -> dict:
     """夸克网盘：account/info 返回昵称即已登录；票失效时 code 非 OK 且无昵称。"""
-    import requests
+    from toolbox.netdisk_http import account_probe
 
     h = _headers(cookie)
     h["Referer"] = "https://pan.quark.cn/"
-    d = requests.get("https://pan.quark.cn/account/info?fr=pc&platform=pc",
-                     headers=h, timeout=10).json()
+    d = account_probe('quark', cookie, headers=h)
     if not isinstance(d, dict):
         return {"ok": None, "username": ""}
     data = d.get("data") if isinstance(d.get("data"), dict) else {}
-    nick = str((data or {}).get("nickname") or "").strip()
-    if nick:
+    value = data.get('nickname')
+    nick = value.strip() if isinstance(value, str) else ''
+    if d.get('code') == 'OK' and nick:
         return {"ok": True, "username": nick}
     # 未登录时接口 code 为 "KO"/非 OK，data 里没有 nickname
     if str(d.get("code") or "").upper() in ("KO", "ERROR", "401") or d.get("code") == 401:
         return {"ok": False, "username": ""}
-    return {"ok": False, "username": ""}
+    return {"ok": None, "username": ""}
 
 
 def _yun139(cookie: str) -> dict:
@@ -888,14 +888,24 @@ def _yun139(cookie: str) -> dict:
             account = unquote(value.strip())
             break
     try:
-        from toolbox.yun139.api import Yun139Client, Yun139Error
+        from toolbox.yun139.api import Yun139Client, UA, ysign
+        from toolbox.netdisk_http import account_probe
     except Exception:
         return {"ok": None, "username": account}
     try:
-        Yun139Client(cookie).list_dir("/")
-        return {"ok": True, "username": account}
-    except Yun139Error as exc:
-        return {"ok": False, "username": ""} if exc.is_auth else {"ok": None, "username": account}
+        body = ysign.json_body({'parentFileId': '/',
+                               'pageInfo': {'pageSize': 1, 'pageCursor': None},
+                               'orderBy': 'updated_at', 'orderDirection': 'DESC'})
+        payload = account_probe('yun139', cookie, data=body.encode(),
+            headers=Yun139Client.authentication_headers(cookie, UA, body))
+        data = payload.get('data')
+        if (payload.get('success') is True and isinstance(data, dict)
+                and isinstance(data.get('items'), list) and len(data['items']) <= 1
+                and all(isinstance(item, dict) for item in data['items'])):
+            return {'ok': True, 'username': account}
+        if str(payload.get('code')) in ('04000005', '401', '403'):
+            return {'ok': False, 'username': ''}
+        return {'ok': None, 'username': account}
     except Exception:
         return {"ok": None, "username": account}
 
@@ -905,19 +915,19 @@ def _baidu(cookie: str) -> dict:
 
     抓不到 bdstoken 但也没明确报错时返回 ok=None，让界面显示「无法验证」而不是误判失败。
     """
-    import requests
+    from toolbox.netdisk_http import account_probe
 
     h = _headers(cookie)
     h["Referer"] = "https://pan.baidu.com/disk/main"
-    d = requests.get(
-        "https://pan.baidu.com/api/gettemplatevariable",
+    d = account_probe('baidu', cookie,
         params={"clienttype": 0, "app_id": 250528, "web": 1,
                 "fields": '["bdstoken","username"]'},
-        headers=h, timeout=10).json()
+        headers=h)
     if not isinstance(d, dict):
         return {"ok": None, "username": ""}
     result = d.get("result") if isinstance(d.get("result"), dict) else {}
-    if d.get("errno") == 0 and result.get("bdstoken"):
+    if type(d.get('errno')) is int and d['errno'] == 0 and isinstance(
+            result.get('bdstoken'), str) and result['bdstoken']:
         return {"ok": True, "username": str(result.get("username") or "")}
     if d.get("errno") in (-6, 2, 111, 116, -3):
         return {"ok": False, "username": ""}
@@ -930,13 +940,12 @@ def _115(cookie: str) -> dict:
     未登录时接口回 state=false（errno 40101017 这类）且没有 data；
     接口不可达或结构不认识时返回 ok=None，让界面显示「无法验证」而不是误判。
     """
-    import requests
+    from toolbox.netdisk_http import account_probe
 
     h = _headers(cookie)
     h["Referer"] = "https://115.com/"
     try:
-        d = requests.get("https://my.115.com/?ct=ajax&ac=nav",
-                         headers=h, timeout=10).json()
+        d = account_probe('115', cookie, headers=h)
     except Exception:
         return {"ok": None, "username": ""}
     if not isinstance(d, dict):

@@ -24,8 +24,7 @@ PDS（首选）：
 这是客户端上传比网页协议稳的根本原因。
 
 约定：
-- Cookie 只在内存里用；响应里服务端刷新的 `__puus` / `__pus` 只更新内存副本，
-  **绝不回写** Cookie 管理的存储（项目约定 7）。
+- 任务固定使用统一管理入口的有效身份；响应票据不入罐、不替换任务身份、不回写。
 - `pre` 不自动重试：响应丢失时任务可能已分配，重试会重复占用任务。
 """
 
@@ -37,8 +36,6 @@ import ctypes.util
 import hashlib
 import json
 import mimetypes
-import os
-import ssl
 import sys
 import threading
 import time
@@ -47,8 +44,8 @@ from email.utils import formatdate
 from pathlib import Path
 
 import requests
-from requests.adapters import HTTPAdapter
-from requests.certs import where as _requests_ca_bundle
+from toolbox.netdisk_http import (NetdiskSession, NetdiskHTTPError, PageGuard,
+                                 upload_guard, validate_remote_dir as checked_remote_dir)
 from toolbox.netdisk_progress import UploadProgress
 
 from .config import SHARE_EXPIRED_TYPE
@@ -70,22 +67,6 @@ TIMEOUT = 60
 PART_TIMEOUT = 300
 
 _AUTH_HINTS = ("未登录", "登录", "token", "授权", "认证")
-
-
-class _QuarkSSLAdapter(HTTPAdapter):
-    """夸克接口证书链含弱密钥，OpenSSL 3 默认 SECLEVEL=2 会拒绝握手。
-
-    仅把安全级别降到 1，证书链与主机名仍完整校验；不是关闭 verify。
-    """
-
-    def init_poolmanager(self, *args, **kwargs):
-        ca_bundle = (os.environ.get("REQUESTS_CA_BUNDLE")
-                     or os.environ.get("CURL_CA_BUNDLE")
-                     or _requests_ca_bundle())
-        context = ssl.create_default_context(cafile=ca_bundle)
-        context.set_ciphers("DEFAULT@SECLEVEL=1")
-        kwargs["ssl_context"] = context
-        super().init_poolmanager(*args, **kwargs)
 
 
 class _Sha1StateReader:
@@ -144,7 +125,7 @@ class _Sha1StateReader:
 
     @classmethod
     def states(cls, path: Path, part_size: int, total: int,
-               size: int) -> dict[int, list[int]]:
+               size: int, check=None) -> dict[int, list[int]]:
         """返回 `{分片号: [h0, h1, h2, h3, h4]}`，第 1 片不在结果里。"""
         lib = cls._library()
         if lib is None:
@@ -158,6 +139,8 @@ class _Sha1StateReader:
                     out[number] = [ctx.h0, ctx.h1, ctx.h2, ctx.h3, ctx.h4]
                 left = min(part_size, size - (number - 1) * part_size)
                 while left > 0:
+                    if check is not None:
+                        check()
                     chunk = handle.read(min(4 * 1024 * 1024, left))
                     if not chunk:
                         break
@@ -168,6 +151,7 @@ class _Sha1StateReader:
 
 class QuarkError(RuntimeError):
     """接口返回非 0 code（业务错误）。"""
+    retryable = False
     def __init__(self, code, message: str, path: str = ""):
         self.code = code
         self.message = message or "未知错误"
@@ -185,12 +169,14 @@ def _mime_of(path: Path) -> str:
     return guess or "application/octet-stream"
 
 
-def file_hashes(path: Path) -> tuple[str, str]:
+def file_hashes(path: Path, check=None) -> tuple[str, str]:
     """一次读完算 md5 + sha1（备份场景文件已落盘，顺序读最快）。"""
     md5 = hashlib.md5()
     sha1 = hashlib.sha1()
     with open(path, "rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            if check is not None:
+                check()
             md5.update(chunk)
             sha1.update(chunk)
     return md5.hexdigest(), sha1.hexdigest()
@@ -208,9 +194,7 @@ class QuarkClient:
         self.cookie = cookie
         self.user_agent = user_agent
         self.lanes = max(1, min(4, int(lanes or 3)))
-        self._cookie_lock = threading.Lock()
-        self.session = requests.Session()
-        self.session.mount("https://", _QuarkSSLAdapter())
+        self.session = NetdiskSession('quark', cookie)
         self._dir_cache: dict[str, str] = {"": "0", "/": "0"}
         self._name_cache: dict[str, dict[str, int]] = {}
         # (路径, 大小, mtime) → (md5, sha1)：引擎判内容与上传前算校验只读一遍盘
@@ -225,7 +209,7 @@ class QuarkClient:
         stat = p.stat()
         key = (str(p), stat.st_size, stat.st_mtime)
         if key not in self._digest_cache:
-            self._digest_cache[key] = file_hashes(p)
+            self._digest_cache[key] = file_hashes(p, self.session.check_active)
         return self._digest_cache[key]
 
     # ==================== 基础请求 ====================
@@ -238,34 +222,9 @@ class QuarkClient:
             "User-Agent": self.user_agent,
         }
 
-    def _absorb_cookies(self, resp) -> None:
-        """把服务端刷新的会话 Cookie 只更新到内存（不落盘、不回写管理器）。"""
-        fresh = {}
-        for raw in resp.raw.headers.getlist("Set-Cookie") if hasattr(resp.raw, "headers") else []:
-            piece = raw.split(";", 1)[0]
-            if "=" in piece:
-                key, _, value = piece.partition("=")
-                key = key.strip()
-                if key in ("__puus", "__pus"):
-                    fresh[key] = value.strip()
-        if not fresh:
-            return
-        with self._cookie_lock:
-            parts, seen = [], set()
-            for item in self.cookie.split(";"):
-                if "=" not in item:
-                    continue
-                key, _, value = item.partition("=")
-                key = key.strip()
-                seen.add(key)
-                parts.append(f"{key}={fresh.pop(key, value.strip())}")
-            for key, value in fresh.items():
-                parts.append(f"{key}={value}")
-            self.cookie = "; ".join(parts)
-
     def _request(self, method: str, path: str, body: dict | None = None,
                  params: dict | None = None, retries: int = 2, *,
-                 secure_download: bool = False):
+                 secure_download: bool = False, timeout=TIMEOUT):
         query = {"pr": "ucpro", "fr": "pc"}
         if params:
             query.update(params)
@@ -275,23 +234,25 @@ class QuarkClient:
             try:
                 resp = self.session.request(
                     method, url, params=query, json=body, headers=self._headers(),
-                    timeout=TIMEOUT, allow_redirects=not secure_download)
+                    timeout=timeout, allow_redirects=not secure_download)
                 if secure_download and 300 <= resp.status_code < 400:
                     resp.close()
                     raise QuarkError(-1, "下载链接接口发生跳转，已拒绝", path)
-                self._absorb_cookies(resp)
                 try:
                     payload = resp.json()
                 except ValueError:
                     raise QuarkError(-1, f"接口返回非 JSON（HTTP {resp.status_code}）", path)
+                if not isinstance(payload, dict) or 'code' not in payload:
+                    raise QuarkError(-1, '接口响应结构已变化', path)
                 code = payload.get("code")
-                if resp.status_code >= 400 or code not in (0, None):
+                if resp.status_code >= 400 or not (
+                        type(code) is int and code == 0 or type(code) is str and code == '0'):
                     if secure_download:
                         # 仅保留内部超限回退所需枚举，不回显不可信 code 字段。
                         safe_code = 23018 if code in (23018, "23018") else -1
                         raise QuarkError(safe_code, "下载链接接口拒绝请求", path)
-                    raise QuarkError(code if code is not None else resp.status_code,
-                                     payload.get("message") or payload.get("msg") or "", path)
+                    safe_code = code if type(code) is int and -100000 <= code <= 100000 else -1
+                    raise QuarkError(safe_code, '平台拒绝请求', path)
                 return payload
             except QuarkError:
                 raise
@@ -302,16 +263,17 @@ class QuarkClient:
                 time.sleep(1.5 * (attempt + 1))
         if secure_download:
             raise QuarkError(-1, "下载链接接口连接失败", path) from None
-        raise QuarkError(-1, f"网络错误：{last_error}", path)
+        raise QuarkError(-1, '网络连接失败', path) from None
 
     # ==================== 目录 ====================
 
     def iter_dir(self, fid: str = "0", page_size: int = 100):
         """逐页列出一个目录的直接子项；调用方可边翻页边展示。"""
+        guard = PageGuard(page_size, maximum=100)
         page = 1
         fetched = 0
         while True:
-            payload = self._request("GET", "/file/sort", params={
+            payload = self._request("GET", "/file/sort", timeout=guard.timeout(TIMEOUT), params={
                 "pdir_fid": fid or "0",
                 "_page": page,
                 "_size": page_size,
@@ -320,8 +282,11 @@ class QuarkClient:
                 "fetch_risk_file_name": 1,
                 "_sort": "file_type:asc,updated_at:desc",
             })
-            data = payload.get("data") or {}
-            batch = data.get("list") or []
+            data = payload.get('data')
+            if not isinstance(data, dict):
+                raise QuarkError(-1, '列表响应结构已变化')
+            batch = data.get('list')
+            guard.take(batch)
             if batch:
                 fetched += len(batch)
                 yield batch
@@ -395,7 +360,7 @@ class QuarkClient:
 
     def ensure_dir(self, remote_dir: str) -> str:
         """把 `备份/2026` 这类相对路径逐级建好，返回最深一级的 fid。"""
-        remote_dir = str(remote_dir or "").strip("/")
+        remote_dir = checked_remote_dir(remote_dir or '')
         if not remote_dir:
             return "0"
         if remote_dir in self._dir_cache:
@@ -426,7 +391,7 @@ class QuarkClient:
 
         覆盖旧版本时要拿到云端那一份的 fid，光有大小不够。
         """
-        remote_dir = str(remote_dir or "").strip("/")
+        remote_dir = checked_remote_dir(remote_dir or '')
         if remote_dir in self._name_cache:
             return self._name_cache[remote_dir]
         fid = self.ensure_dir(remote_dir)
@@ -503,7 +468,7 @@ class QuarkClient:
             "l_shot_at": now_ms,
             "l_created_at": int(path.stat().st_ctime * 1000),
             "l_updated_at": int(path.stat().st_mtime * 1000),
-            "file_local_path": str(path),
+            "file_local_path": path.name,
         }
         if size <= PDS_SINGLE_MAX:
             # 单分片：客户端带整文件 md5/sha1，服务端可当场判秒传
@@ -538,6 +503,7 @@ class QuarkClient:
         for item in data.get("upload_urls") or []:
             number = int(item.get("part_number") or 0)
             if number:
+                self.session.authorize_upload(item.get('upload_url'))
                 urls[number] = {"url": item.get("upload_url"),
                                 "signature": (item.get("signature_info") or {}).get("signature")}
         return urls, headers
@@ -553,29 +519,22 @@ class QuarkClient:
         def body():
             return transfer.reader(blob, len(blob), part_key) if transfer is not None else blob
 
-        try:
-            resp = self.session.put(url, data=body(), headers=headers,
-                                    timeout=PART_TIMEOUT)
-        except (requests.exceptions.ProxyError, requests.exceptions.SSLError):
-            # 代理隧道异常（企业代理/本机代理对对象存储域名回 502 或断 TLS）
-            # 与云盘协议无关，直连通常能过；只在失败后降级
-            resp = self.session.put(url, data=body(), headers=headers,
-                                    timeout=PART_TIMEOUT,
-                                    proxies={"http": None, "https": None})
+        resp = self.session.put(url, data=body(), headers=headers, timeout=PART_TIMEOUT)
         if resp.status_code not in (200, 201):
-            text = resp.text[:200]
-            if "SignatureDoesNotMatch" in text or "RequestTimeTooSkewed" in text:
-                raise QuarkError("SIGN_EXPIRED", text, "/upload_url")
-            raise QuarkError(resp.status_code, f"分片上传失败：{text}", "/upload_url")
-        return resp.headers.get("ETag") or resp.headers.get("Etag") or ""
+            raise QuarkError(-1, '分片上传被拒绝', '/upload_url')
+        etag = resp.headers.get('ETag') or resp.headers.get('Etag')
+        if not isinstance(etag, str) or not etag or len(etag) > 256:
+            raise QuarkError(-1, '上传未返回有效分片校验值')
+        return etag
 
     def _pds_list_parts(self, task_id: str) -> tuple[dict[int, str], int]:
         """断点续传：服务端已收到的分片 {part_no: etag} 与完成状态。"""
         done: dict[int, str] = {}
         marker = 0
         status = 0
+        guard = PageGuard(100)
         while True:
-            payload = self._request("POST", "/file/upload/listPart", body={
+            payload = self._request("POST", "/file/upload/listPart", timeout=guard.timeout(TIMEOUT), body={
                 "task_id": task_id,
                 "next_part_number_marker": str(marker),
             })
@@ -584,6 +543,7 @@ class QuarkClient:
             batch = data.get("uploaded_parts") or []
             if isinstance(batch, dict):
                 batch = [batch]
+            guard.take(batch)
             for item in batch:
                 number = int(item.get("part_number") or 0)
                 if number:
@@ -614,7 +574,9 @@ class QuarkClient:
             "allow_repeat_backup": False,
         })
         data = payload.get("data") or {}
-        return bool(data.get("finish")), str(data.get("fid") or "")
+        if not isinstance(data, dict) or type(data.get('finish')) is not bool:
+            raise QuarkError(-1, '秒传响应结构已变化，已停止')
+        return data['finish'], str(data.get('fid') or '')
 
     def _upload_pds(self, path: Path, parent_fid: str, size: int, md5: str,
                     sha1: str, remote_dir: str, on_progress, on_stage,
@@ -648,6 +610,8 @@ class QuarkClient:
 
         task_id = str(pre["task_id"])
         part_size = max(PDS_MIN_PART, int(pre.get("_part_size") or DEFAULT_PART_SIZE))
+        if part_size > 64 * 1024 * 1024:
+            raise NetdiskHTTPError('平台上传分片超过内存上限')
         if part_size % PDS_MIN_PART:
             part_size = DEFAULT_PART_SIZE
         total = max(1, -(-size // part_size)) if size else 1
@@ -664,21 +628,22 @@ class QuarkClient:
         try:
             finish, instant_fid = self._pds_hash(task_id, md5, sha1)
         except QuarkError:
-            finish, instant_fid = False, ""
+            raise
         if finish:
             if resume is not None:
                 resume.clear()
             self._name_cache.pop(str(remote_dir or "").strip("/"), None)
             return {"fid": instant_fid or str(pre.get("fid") or ""), "instant": True,
                     "md5": md5, "size": size,
-                    "visible": self._wait_visible(parent_fid, path.name)}
+                    "visible": self._wait_visible(parent_fid, path.name,
+                        fid=instant_fid or str(pre.get('fid') or ''), size=size)}
 
         # 续传：把服务端已收到的分片补进 etags
         if pre.get("_resume_probe", True) and size > 0:
             try:
                 server_parts, status = self._pds_list_parts(task_id)
             except QuarkError:
-                server_parts, status = {}, 0
+                raise
             if server_parts:
                 for number, etag in server_parts.items():
                     if number <= total and etag:
@@ -690,7 +655,8 @@ class QuarkClient:
                 self._name_cache.pop(str(remote_dir or "").strip("/"), None)
                 return {"fid": str(pre.get("fid") or ""), "instant": False,
                         "md5": md5, "size": size,
-                        "visible": self._wait_visible(parent_fid, path.name)}
+                        "visible": self._wait_visible(parent_fid, path.name,
+                            fid=str(pre.get('fid') or ''), size=size)}
 
         sent = sum(part_length(n) for n in etags if 1 <= n <= total)
         transfer = UploadProgress(size, completed=sent, callback=on_progress)
@@ -706,7 +672,7 @@ class QuarkClient:
                 raise QuarkError(404, "PDS 不可用：缺少 libcrypto，无法计算分片 SHA1")
             if on_stage is not None:
                 on_stage("hash", path.name, size)
-            states = _Sha1StateReader.states(path, part_size, total, size)
+            states = _Sha1StateReader.states(path, part_size, total, size, self.session.check_active)
             _persist()
 
         def _part_body(number: int) -> dict:
@@ -790,13 +756,15 @@ class QuarkClient:
         self._name_cache.pop(str(remote_dir or "").strip("/"), None)
         fid = str(data.get("fid") or pre.get("fid") or "")
         return {"fid": fid, "instant": False, "md5": md5, "size": size,
-                "visible": self._wait_visible(parent_fid, path.name)}
+                "visible": self._wait_visible(parent_fid, path.name, fid=fid, size=size)}
 
     def _hash(self, md5: str, sha1: str, task_id: str) -> tuple[bool, str]:
         payload = self._request("POST", "/file/update/hash", body={
             "md5": md5, "sha1": sha1, "task_id": task_id})
         data = payload.get("data") or {}
-        return bool(data.get("finish")), str(data.get("fid") or "")
+        if not isinstance(data, dict) or type(data.get('finish')) is not bool:
+            raise QuarkError(-1, '秒传响应结构已变化，已停止')
+        return data['finish'], str(data.get('fid') or '')
 
     def _auth_key(self, auth_info: str, auth_meta: str, task_id: str) -> str:
         payload = self._request("POST", "/file/upload/auth", body={
@@ -808,8 +776,17 @@ class QuarkClient:
 
     def _oss_base(self, pre: dict) -> str:
         upload_url = str(pre.get("upload_url") or "")
-        host = upload_url.split("://", 1)[-1]
-        return f"https://{pre['bucket']}.{host}"
+        from urllib.parse import urlsplit
+        import re
+        parts = urlsplit(upload_url if '://' in upload_url else 'https://' + upload_url)
+        bucket = pre.get('bucket')
+        if (not isinstance(bucket, str) or not re.fullmatch('[a-z0-9][a-z0-9-]{1,61}', bucket)
+                or parts.scheme != 'https' or parts.path not in ('', '/')
+                or parts.query or parts.fragment or parts.username or parts.password
+                or parts.port not in (None, 443)):
+            raise NetdiskHTTPError('上传存储地址结构异常')
+        base = f'https://{bucket}.{parts.hostname}'
+        return base
 
     def _put_part(self, pre: dict, part_number: int, blob: bytes, mime: str,
                   on_progress=None, sent_before: int = 0, total: int = 0,
@@ -827,9 +804,11 @@ class QuarkClient:
             )
             try:
                 auth_key = self._auth_key(pre["auth_info"], auth_meta, pre["task_id"])
-                resp = self.session.put(
+                url = self.session.authorize_upload(
                     f"{self._oss_base(pre)}/{obj_key}",
-                    params={"partNumber": part_number, "uploadId": pre["upload_id"]},
+                    params={"partNumber": part_number, "uploadId": pre["upload_id"]})
+                resp = self.session.put(
+                    url,
                     data=(transfer.reader(blob, len(blob), part_number)
                           if transfer is not None else blob),
                     headers={
@@ -847,9 +826,12 @@ class QuarkClient:
                             on_progress(sent_before + len(blob), total)
                         except Exception:  # noqa: BLE001 - 进度回调异常不影响上传
                             pass
-                    return resp.headers.get("ETag") or resp.headers.get("Etag") or ""
+                    etag = resp.headers.get('ETag') or resp.headers.get('Etag')
+                    if not isinstance(etag, str) or not etag or len(etag) > 256:
+                        raise QuarkError(-1, '上传未返回有效分片校验值')
+                    return etag
                 last_error = QuarkError(
-                    resp.status_code, f"分片 {part_number} 上传失败：{resp.text[:200]}")
+                    -1, '分片上传被拒绝')
                 if resp.status_code < 500:
                     raise last_error
             except QuarkError:
@@ -860,11 +842,12 @@ class QuarkClient:
                 time.sleep(1.5)
         hint = ("（超时：服务器出网带宽不足或连接中断，可把并发降到 2 路后重试）"
                 if isinstance(last_error, requests.exceptions.Timeout) else "")
-        raise QuarkError(-1, f"分片 {part_number} 重试后仍失败{hint}：{last_error}")
+        raise QuarkError(-1, f"分片 {part_number} 上传失败{hint}")
 
     def _commit(self, pre: dict, etags: list[str]) -> None:
+        from xml.sax.saxutils import escape
         body_parts = "".join(
-            f"<Part>\n<PartNumber>{index}</PartNumber>\n<ETag>{etag}</ETag>\n</Part>\n"
+            f"<Part>\n<PartNumber>{index}</PartNumber>\n<ETag>{escape(str(etag))}</ETag>\n</Part>\n"
             for index, etag in enumerate(etags, start=1))
         xml = ('<?xml version="1.0" encoding="UTF-8"?>\n<CompleteMultipartUpload>\n'
                f"{body_parts}</CompleteMultipartUpload>")
@@ -882,9 +865,11 @@ class QuarkClient:
             f"/{pre['bucket']}/{obj_key}?uploadId={pre['upload_id']}"
         )
         auth_key = self._auth_key(pre["auth_info"], auth_meta, pre["task_id"])
+        url = self.session.authorize_upload(
+            f"{self._oss_base(pre)}/{obj_key}", method='POST',
+            params={"uploadId": pre["upload_id"]})
         resp = self.session.post(
-            f"{self._oss_base(pre)}/{obj_key}",
-            params={"uploadId": pre["upload_id"]},
+            url,
             data=xml.encode(),
             headers={
                 "Authorization": auth_key,
@@ -898,7 +883,7 @@ class QuarkClient:
             timeout=TIMEOUT * 5,
         )
         if resp.status_code != 200:
-            raise QuarkError(resp.status_code, f"分片合并失败：{resp.text[:200]}")
+            raise QuarkError(-1, '分片合并被拒绝')
 
     def _finish(self, pre: dict) -> None:
         self._request("POST", "/file/upload/finish", body={
@@ -1066,20 +1051,28 @@ class QuarkClient:
         except QuarkError:
             return False
 
-    def _wait_visible(self, parent_fid: str, name: str, timeout: float = 8.0) -> bool:
-        """finish 之后服务端索引是异步的：轮询直到文件出现在目录里（尽力而为）。"""
-        deadline = time.time() + timeout
+    def _wait_visible(self, parent_fid: str, name: str, timeout: float = 8.0,
+                      *, fid: str = '', size: int = -1) -> bool:
+        """确认同一文件号、名称和长度；同名旧文件不能充当上传成功。"""
+        if not fid:
+            return False
+        deadline = time.monotonic() + timeout
         while True:
             try:
                 for item in self.list_dir(parent_fid):
-                    if item.get("file_name") == name and not item.get("dir"):
+                    if (item.get('file_name') == name and not item.get('dir')
+                            and str(item.get('fid') or '') == fid
+                            and type(item.get('size')) is int and item['size'] == size):
                         return True
-            except Exception:  # noqa: BLE001 - 可见性校验失败不影响上传结论
-                pass
-            if time.time() >= deadline:
+            except NetdiskHTTPError:
+                raise
+            except Exception:
+                return False
+            if time.monotonic() >= deadline:
                 return False
             time.sleep(0.8)
 
+    @upload_guard
     def upload_file(self, local_path, remote_dir: str, on_progress=None,
                     on_stage=None, hashes: tuple[str, str] | None = None,
                     resume=None, _clean_retry: bool = False) -> dict:
@@ -1099,7 +1092,8 @@ class QuarkClient:
         else:
             if on_stage is not None:
                 on_stage("hash", path.name, size)
-            md5, sha1 = file_hashes(path)
+            md5, sha1 = self.digest(path)
+        remote_dir = checked_remote_dir(remote_dir)
         parent_fid = self.ensure_dir(remote_dir)
 
         saved = resume.load() if resume is not None else {}
@@ -1115,21 +1109,10 @@ class QuarkClient:
                 if exc.is_auth:
                     raise
                 # 只有「接口不存在 / 参数不被接受」才判定 PDS 不可用并降级；
-                # 网络抖动、超时、5xx 保留断点原样抛出，交给引擎重试同一条通路，
-                # 降级到网页五步反而更慢更容易再失败。
-                if str(exc.code) in ("404", "400"):
+                # 网络抖动、超时、5xx 保留断点原样抛出，不重建结果不明的任务。
+                if str(exc.code) in ("404", "400") and exc.path == '/file/upload/pre':
                     self._pds_enabled = False
                     self._pds_last_error = str(exc)
-                # 票据过期 / 上下文对不上（上次失败留下的脏断点）：清掉重来一次，
-                # 否则每次重试都会在同一张废票上报同样的错。
-                elif str(exc.code) in ("14004", "43001", "43008", "43009") and not _clean_retry:
-                    self._pds_last_error = str(exc)
-                    if resume is not None:
-                        resume.clear()
-                    return self.upload_file(
-                        local_path, remote_dir, on_progress=on_progress,
-                        on_stage=on_stage, hashes=(md5, sha1), resume=resume,
-                        _clean_retry=True)
                 else:
                     raise
 
@@ -1139,7 +1122,6 @@ class QuarkClient:
                 and isinstance(saved.get("pre"), dict) and saved["pre"].get("obj_key")):
             pre = dict(saved["pre"])
             etags = {int(k): v for k, v in (saved.get("etags") or {}).items()}
-        used_resume = bool(pre)
 
         def _persist() -> None:
             if resume is None:
@@ -1157,10 +1139,13 @@ class QuarkClient:
                     self._name_cache.pop(str(remote_dir or "").strip("/"), None)
                     return {"fid": fid or str(pre.get("fid") or ""), "instant": True,
                             "md5": md5, "size": size,
-                            "visible": self._wait_visible(parent_fid, path.name)}
+                            "visible": self._wait_visible(parent_fid, path.name,
+                                fid=fid or str(pre.get('fid') or ''), size=size)}
                 _persist()
 
             part_size = max(1024 * 1024, int(pre.get("_part_size") or DEFAULT_PART_SIZE))
+            if part_size > 64 * 1024 * 1024:
+                raise NetdiskHTTPError('平台上传分片超过内存上限')
             total_parts = max(1, -(-size // part_size))
             mime = _mime_of(path)
             if on_stage is not None:
@@ -1210,11 +1195,8 @@ class QuarkClient:
             self._name_cache.pop(str(remote_dir or "").strip("/"), None)
             return {"fid": str(pre.get("fid") or ""), "instant": False,
                     "md5": md5, "size": size,
-                    "visible": self._wait_visible(parent_fid, path.name)}
+                    "visible": self._wait_visible(parent_fid, path.name,
+                        fid=str(pre.get('fid') or ''), size=size)}
         except Exception:
-            # 续传票据过期等：丢掉断点，从头再来一次（只重试一次）
-            if used_resume and resume is not None:
-                resume.clear()
-                return self.upload_file(local_path, remote_dir, on_progress=on_progress,
-                                        on_stage=on_stage, hashes=(md5, sha1), resume=None)
+            # 保留断点；响应丢失不能证明上传未发生，禁止清点后重建任务。
             raise

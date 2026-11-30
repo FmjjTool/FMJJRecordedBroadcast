@@ -26,6 +26,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 import requests
+from toolbox.netdisk_http import (NetdiskSession, PageGuard, upload_guard,
+                                 validate_remote_dir as checked_remote_dir)
 from urllib3.filepost import encode_multipart_formdata
 
 from toolbox.netdisk_progress import UploadProgress
@@ -69,6 +71,7 @@ class _MultipartBody(io.BytesIO):
 
 
 class BaiduError(RuntimeError):
+    retryable = False
     def __init__(self, errno, message: str = "", path: str = ""):
         self.errno = errno
         self.message = message or "未知错误"
@@ -80,7 +83,7 @@ class BaiduError(RuntimeError):
         return int(self.errno or 0) in _AUTH_ERRNOS
 
 
-def file_digests(path: Path, block_size: int = BLOCK_SIZE) -> tuple[str, list[str]]:
+def file_digests(path: Path, block_size: int = BLOCK_SIZE, check=None) -> tuple[str, list[str]]:
     """一次读完同时算：整文件 md5 + 每 4 MB 块的 md5 列表。
 
     - 整文件 md5 给状态库做「内容是否变化」判断
@@ -91,6 +94,8 @@ def file_digests(path: Path, block_size: int = BLOCK_SIZE) -> tuple[str, list[st
     blocks: list[str] = []
     with open(path, "rb") as handle:
         while True:
+            if check is not None:
+                check()
             chunk = handle.read(block_size)
             if not chunk:
                 break
@@ -112,7 +117,7 @@ class BaiduClient:
         self.user_agent = user_agent
         self.lanes = max(1, min(4, int(lanes or 3)))
         self._pcs_lock = threading.Lock()
-        self.session = requests.Session()
+        self.session = NetdiskSession('baidu', cookie)
         self.session.headers.update({
             "Cookie": self.cookie,
             "User-Agent": self.user_agent,
@@ -136,7 +141,7 @@ class BaiduClient:
         stat = p.stat()
         key = (str(p), stat.st_size, stat.st_mtime)
         if key not in self._digest_cache:
-            self._digest_cache[key] = file_digests(p)
+            self._digest_cache[key] = file_digests(p, check=self.session.check_active)
         return self._digest_cache[key]
 
     # ==================== 基础 ====================
@@ -152,10 +157,13 @@ class BaiduClient:
             f"{BASE}/api/gettemplatevariable",
             params={"clienttype": 0, "app_id": APP_ID, "web": 1,
                     "fields": '["bdstoken"]'}, timeout=TIMEOUT)
-        data = self._json(resp, "/api/gettemplatevariable")
-        token = str((data.get("result") or {}).get("bdstoken") or "")
-        if not token:
-            raise BaiduError(data.get("errno", -1), "未取到 bdstoken（登录可能已失效）")
+        data = self._check(self._json(resp, "/api/gettemplatevariable"),
+                           "/api/gettemplatevariable")
+        result = data.get('result')
+        token = result.get('bdstoken') if isinstance(result, dict) else None
+        if (not isinstance(token, str) or not 0 < len(token) <= 4096
+                or any(ord(c) < 32 or ord(c) == 127 for c in token)):
+            raise BaiduError(-1, "未取到有效 bdstoken（登录可能已失效）")
         self._bdstoken = token
         return token
 
@@ -170,23 +178,28 @@ class BaiduClient:
         return data
 
     def _check(self, data: dict, path: str) -> dict:
-        errno = int(data.get("errno") or 0)
+        if type(data.get('errno')) is not int:
+            raise BaiduError(-1, '接口响应结构已变化', path)
+        errno = data['errno']
         if errno not in (0,):
-            raise BaiduError(errno, data.get("error_msg") or data.get("errmsg") or "", path)
+            raise BaiduError(errno, '平台拒绝请求', path)
         return data
 
     # ==================== 目录 ====================
 
     def iter_dir(self, remote_path: str, page_size: int = 100):
         """逐页列出一个目录的子项；调用方可边翻页边展示。"""
+        guard = PageGuard(page_size, maximum=1000)
+        remote_path = '/' + checked_remote_dir(remote_path or '/')
         start = 0
         while True:
             resp = self.session.get(f"{BASE}/api/list", params={
                 **self._common(), "dir": remote_path or "/", "order": "name",
                 "start": start, "limit": page_size,
-                "bdstoken": self.bdstoken}, timeout=TIMEOUT)
+                "bdstoken": self.bdstoken}, timeout=guard.timeout(TIMEOUT))
             data = self._check(self._json(resp, "/api/list"), "/api/list")
-            batch = data.get("list") or []
+            batch = data.get('list')
+            guard.take(batch)
             if batch:
                 yield batch
             if len(batch) < page_size:
@@ -282,7 +295,7 @@ class BaiduClient:
 
     def list_index(self, remote_dir: str) -> dict[str, dict]:
         """`文件名 → {fid: 路径, size}`（百度按路径删除，fid 直接放路径）。"""
-        remote_dir = (remote_dir or "").strip("/")
+        remote_dir = checked_remote_dir(remote_dir or '')
         if remote_dir in self._index_cache:
             return self._index_cache[remote_dir]
         path = "/" + remote_dir if remote_dir else "/"
@@ -306,7 +319,7 @@ class BaiduClient:
 
     def ensure_dir(self, remote_dir: str) -> str:
         """逐级建目录，返回最终路径（百度用路径而不是 fid）。"""
-        remote_dir = (remote_dir or "").strip("/")
+        remote_dir = checked_remote_dir(remote_dir or '')
         if not remote_dir:
             return "/"
         current = ""
@@ -319,8 +332,8 @@ class BaiduClient:
                 "bdstoken": self.bdstoken, **self._common()}, timeout=TIMEOUT)
             data = self._json(resp, "/api/create")
             # errno -8 = 目录已存在
-            if int(data.get("errno") or 0) not in (0, -8):
-                raise BaiduError(data.get("errno"), data.get("error_msg") or "建目录失败", current)
+            if type(data.get('errno')) is not int or data['errno'] not in (0, -8):
+                raise BaiduError(-1, '建目录失败')
             self._dir_cache[current] = current
         return "/" + remote_dir
 
@@ -335,24 +348,25 @@ class BaiduClient:
                 data={"filelist": json.dumps(paths), "async": 1,
                       "bdstoken": self.bdstoken, **self._common()}, timeout=TIMEOUT)
             data = self._json(resp, "/api/filemanager")
-            return int(data.get("errno") or 0) == 0
+            return type(data.get('errno')) is int and data['errno'] == 0
         except (BaiduError, requests.RequestException):
             return False
 
     # ==================== 上传 ====================
 
+    @upload_guard
     def upload_file(self, local_path, remote_dir: str, on_progress=None,
                     on_stage=None, hashes=None, resume=None) -> dict:
         """上传一个文件；`resume` 为 `state.ResumeHandle` 时支持断点续传。
 
         分片按 `lanes` 并发上传，断点记录已完成分片列表（`parts`），
-        `done` 只保留连续前缀用于兼容旧记录；`uploadid` 过期时丢点重来一次。
+        `done` 只保留连续前缀用于兼容记录；任务失败保留断点，不自动重建。
         """
         path = Path(local_path)
         size = path.stat().st_size
         if size <= 0:
             raise BaiduError(-1, "百度网盘不允许上传 0 字节文件")
-        remote_dir = (remote_dir or "").strip("/")
+        remote_dir = checked_remote_dir(remote_dir or '')
         target_dir = self.ensure_dir(remote_dir)
         remote_path = f"{target_dir.rstrip('/')}/{path.name}"
 
@@ -371,7 +385,6 @@ class BaiduClient:
             completed = {int(x) for x in (saved.get("parts") or range(done))}
             while done in completed:
                 done += 1
-        used_resume = bool(uploadid)
 
         def _persist() -> None:
             if resume is not None:
@@ -383,11 +396,13 @@ class BaiduClient:
             if not uploadid:
                 resp = self.session.post(f"{BASE}/api/precreate", data={
                     "path": remote_path, "size": size, "isdir": 0,
-                    "block_list": json.dumps(blocks), "autoinit": 1, "rtype": 3,
+                    "block_list": json.dumps(blocks), "autoinit": 1, "rtype": 0,
                     "bdstoken": self.bdstoken, **self._common()}, timeout=TIMEOUT)
                 pre = self._check(self._json(resp, "/api/precreate"), "/api/precreate")
                 uploadid = str(pre.get("uploadid") or "")
-                if int(pre.get("return_type") or 0) == 2 or not uploadid:
+                if not uploadid and int(pre.get('return_type') or 0) != 2:
+                    raise BaiduError(-1, '上传初始化未返回有效任务号')
+                if int(pre.get("return_type") or 0) == 2:
                     if resume is not None:
                         resume.clear()
                     self._index_cache.pop(remote_dir, None)
@@ -425,10 +440,13 @@ class BaiduClient:
                                 data=body, headers={"Content-Type": body.content_type},
                                 timeout=PART_TIMEOUT)
                         if r.status_code == 200:
+                            part = self._json(r, 'superfile2')
+                            if part.get('md5') != hashlib.md5(blob).hexdigest():
+                                raise BaiduError(-1, '上传分块校验未确认', 'superfile2')
                             return partseq, len(blob)
                         if r.status_code < 500:
-                            raise BaiduError(r.status_code, r.text[:160], "superfile2")
-                        last_error = BaiduError(r.status_code, r.text[:160], "superfile2")
+                            raise BaiduError(-1, '上传分块被拒绝', 'superfile2')
+                        last_error = BaiduError(-1, '上传分块被拒绝', 'superfile2')
                     except BaiduError:
                         raise
                     except (requests.RequestException, OSError) as exc:
@@ -441,7 +459,7 @@ class BaiduClient:
                 if isinstance(last_error, requests.exceptions.Timeout):
                     hint += "（超时：服务器出网带宽不足或连接中断，可把并发降到 2 路后重试）"
                 raise last_error if isinstance(last_error, BaiduError) else BaiduError(
-                    -1, f"分块 {partseq} 上传失败{hint}：{last_error}", "superfile2")
+                    -1, f"分块 {partseq} 上传失败{hint}", "superfile2")
 
             pending = [i for i in range(total_parts) if i not in completed]
             lanes = min(self.lanes, len(pending)) if pending else 0
@@ -473,17 +491,16 @@ class BaiduClient:
 
             resp = self.session.post(f"{BASE}/api/create", data={
                 "path": remote_path, "size": size, "isdir": 0,
-                "block_list": json.dumps(blocks), "uploadid": uploadid,
+                "block_list": json.dumps(blocks), "uploadid": uploadid, "rtype": 0,
                 "bdstoken": self.bdstoken, **self._common()}, timeout=TIMEOUT * 2)
             created = self._check(self._json(resp, "/api/create"), "/api/create")
+            if created.get('path') != remote_path:
+                raise BaiduError(-1, '上传完成路径未确认，须人工核对')
             if resume is not None:
                 resume.clear()
             self._index_cache.pop(remote_dir, None)
             return {"fid": str(created.get("path") or remote_path), "instant": False,
                     "md5": file_md5, "size": size}
         except Exception:
-            if used_resume and resume is not None:
-                resume.clear()
-                return self.upload_file(local_path, remote_dir, on_progress=on_progress,
-                                        on_stage=on_stage, hashes=(file_md5, ""), resume=None)
+            # 不把结果不明的旧任务清除后重建，保留断点供用户核对。
             raise
