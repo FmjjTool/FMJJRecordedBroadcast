@@ -26,6 +26,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
 from toolbox.webui.errors import ApiError
+from toolbox.webui.jobs import JobResultError
 
 _log = logging.getLogger(__name__)
 
@@ -718,6 +719,9 @@ def _make_handler(app: WebUIServer):
                 result = app._dispatch(req)
             except ApiError as exc:
                 result = _error(exc.status, "请求未完成，请检查输入或稍后重试")
+            except JobResultError:
+                _log.error("WebUI task result rejected; error_type=JobResultError")
+                result = _error(500, "任务结果校验失败；操作可能已执行，请先核对状态")
             except ValueError:
                 result = _error(400, "请求参数无效")
             except Exception as exc:
