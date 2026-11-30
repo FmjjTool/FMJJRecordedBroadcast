@@ -1,6 +1,6 @@
 """WebUI 侧录制控制桥客户端（L3）：读取桌面桥信息并调用本机通道。
 
-桥信息由桌面程序写在 `logs/webui_desktop_bridge.json` v2（随机端口 +
+桥信息由桌面程序写在 `logs/webui_desktop_bridge.json` v3（随机端口 +
 当前 Windows 用户 DPAPI 密文，仅读当前会话）。使用 `http.client` 直连
 127.0.0.1，避免 urllib 代理/环境差异；
 浏览器不直接接触桥令牌。
@@ -19,7 +19,8 @@ import time
 from pathlib import Path
 
 from toolbox.config_manager import get_app_root
-from toolbox.live_record_bridge_contract import (DESCRIPTOR_VERSION, public_action,
+from toolbox.live_record_bridge_contract import (DEADLINE_HEADER, DESCRIPTOR_VERSION,
+                                                MAX_CALL_TIMEOUT, public_action,
                                                 public_status, unseal_token)
 
 BRIDGE_FILE = "webui_desktop_bridge.json"
@@ -239,7 +240,7 @@ class _DeadlineSocket:
 def _request(port: int, method: str, path: str, token: str,
              body: dict | None = None, timeout: float = 6.0) -> dict:
     _connection_info(port, token)
-    if (type(timeout) not in (int, float) or not 0 < timeout <= 30 or
+    if (type(timeout) not in (int, float) or not 0 < timeout <= MAX_CALL_TIMEOUT or
             not math.isfinite(timeout) or type(method) is not str or
             type(path) is not str or (method, path) not in
             (("GET", "/status"), ("POST", "/action")) or
@@ -254,7 +255,11 @@ def _request(port: int, method: str, path: str, token: str,
         except Exception:
             raise ValueError("录制控制通道参数无效") from None
         headers["Content-Type"] = "application/json"
-    deadline = time.monotonic() + timeout
+    # Python's Windows monotonic clock is shared between processes. Forward the
+    # original absolute deadline, so transport/body/Qt queues cannot renew it.
+    deadline_ns = time.monotonic_ns() + int(timeout * 1_000_000_000)
+    deadline = deadline_ns / 1_000_000_000
+    headers[DEADLINE_HEADER] = str(deadline_ns)
     connection = None
     response = None
     try:

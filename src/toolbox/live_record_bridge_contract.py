@@ -1,7 +1,8 @@
 """录制桥共用边界：公开回执白名单与当前用户的短期通道密钥封装。
 
 不读取账户存储；名称/备注只做展示脱敏，动作回执由本地固定模板生成。
-描述文件 v2 的 token 是 Windows 当前用户 DPAPI 密文，不兼容旧明文文件；
+描述文件 v3 的 token 是 Windows 当前用户 DPAPI 密文；请求须携带单调时钟期限，
+不兼容旧版通道文件或无期限的请求；
 缺少安全存储能力时拒绝启用控制桥，不降级保存明文。
 """
 from __future__ import annotations
@@ -12,7 +13,9 @@ import re
 import unicodedata
 from urllib.parse import unquote
 
-DESCRIPTOR_VERSION = 2
+DESCRIPTOR_VERSION = 3
+DEADLINE_HEADER = "X-Bridge-Deadline-Ns"
+MAX_CALL_TIMEOUT = 30.0
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{16,128}\Z")
 _ROOM = re.compile(r"[A-Za-z0-9_.:-]{1,256}\Z")
 _HIDDEN = "[已隐藏敏感内容]"

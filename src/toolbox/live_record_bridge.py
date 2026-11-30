@@ -1,7 +1,7 @@
 """桌面录制控制桥（L3）：本机 HTTP 通道，供 WebUI 子进程远控桌面录制。
 
 只监听 127.0.0.1，随机端口 + 随机令牌；桥信息写入
-`logs/webui_desktop_bridge.json` v2（pid / port / 当前用户 DPAPI 密文），
+`logs/webui_desktop_bridge.json` v3（pid / port / 当前用户 DPAPI 密文），
 本模块为唯一 writer，WebUI 只读。该派生会话文件不进入配置或备份；
 退出仅移除本实例仍拥有的文件，崩溃残留在下次成功启动时原子替换。
 控制器由桌面侧注入（Qt 侧负责切主线程），本模块不 import PySide6。
@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import socket
 import stat
@@ -25,7 +26,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from toolbox.config_manager import get_app_root
-from toolbox.live_record_bridge_contract import (DESCRIPTOR_VERSION, checked_room,
+from toolbox.live_record_bridge_contract import (DEADLINE_HEADER, DESCRIPTOR_VERSION,
+                                                MAX_CALL_TIMEOUT, checked_room,
                                                 public_action, public_status, seal_token)
 
 _log = logging.getLogger(__name__)
@@ -171,6 +173,15 @@ def _action_input(platform, room, action, extra):
     return clean["extra"]
 
 
+class _CallCancellation:
+    def __init__(self, session, deadline):
+        self._session = session
+        self.deadline = deadline
+
+    def is_set(self):
+        return self._session.is_set() or time.monotonic() >= self.deadline
+
+
 class DesktopBridge:
     def __init__(self, controller):
         self._controller = controller
@@ -251,9 +262,10 @@ class DesktopBridge:
             if stream is not None:
                 stream.close()  # The OS releases the lease even after a crash.
 
-    def status(self, *, _session=None) -> dict:
+    def status(self, *, _session=None, _deadline=None) -> dict:
         try:
-            return public_status(self._call_controller("status", _session=_session),
+            return public_status(self._call_controller("status", _session=_session,
+                                                       _deadline=_deadline),
                                  secrets=(self._token,))
         except _BridgeError:
             raise
@@ -261,7 +273,7 @@ class DesktopBridge:
             raise _BridgeError("桌面录制状态不可用", 500) from None
 
     def action(self, platform: str, room: str, action: str,
-               extra: dict | None = None, *, _session=None) -> dict:
+               extra: dict | None = None, *, _session=None, _deadline=None) -> dict:
         if type(action) is not str:
             raise _BridgeError("录制控制参数无效")
         if action not in _ACTIONS:
@@ -271,28 +283,44 @@ class DesktopBridge:
         except Exception:
             raise _BridgeError("录制控制参数无效") from None
         result = self._call_controller("action", platform, room, action, extra,
-                                       _session=_session)
+                                       _session=_session, _deadline=_deadline)
         try:
             return public_action(result, action)
         except Exception:
             raise _BridgeError("桌面录制回执无效；操作可能已执行，请先核对状态", 500) from None
 
-    def _call_controller(self, method: str, *args, _session=None) -> dict:
+    def _call_controller(self, method: str, *args, _session=None, _deadline=None) -> dict:
         session = self._session if _session is None else _session
         if session is not self._session or session.is_set():
             raise _BridgeError("录制控制通道已关闭", 503)
+        now = time.monotonic()
+        deadline = now + MAX_CALL_TIMEOUT if _deadline is None else _deadline
+        if (type(deadline) not in (int, float) or
+                not 0 < deadline <= now + MAX_CALL_TIMEOUT):
+            raise _BridgeError("录制请求时限无效")
+        cancelled = _CallCancellation(session, deadline)
+        if cancelled.is_set():
+            raise _BridgeError("录制请求已过期", 408)
         if not self._controller_slots.acquire(blocking=False):
             raise _BridgeError("录制控制繁忙，请稍后重试", 503)
         try:
             dispatch = getattr(self._controller, "dispatch", None)
             if callable(dispatch):
-                result = dispatch(method, *args, cancelled=session)
+                result = dispatch(method, *args, cancelled=cancelled)
             else:
                 result = getattr(self._controller, method)(*args)
+            if cancelled.is_set():
+                if method == "status":
+                    raise _BridgeError("桌面录制状态请求已过期", 408)
+                if not (type(result) is dict and result.get("ok") is False and
+                        result.get("execution") in ("not_started", "unknown")):
+                    result = {"ok": False, "execution": "unknown"}
             # Validate response shape and allocation limits for HTTP and direct
             # callers. Synchronous controller execution is not forcibly killed.
             raw = _json_bytes(result, _MAX_RESPONSE, nodes=50000)
             return json.loads(raw)
+        except _BridgeError:
+            raise
         except Exception as exc:
             _log.error("录制控制调用失败；操作=%s 错误类型=%s", method,
                        type(exc).__name__)
@@ -513,6 +541,7 @@ def _make_handler(bridge: DesktopBridge):
 
         def handle_one_request(self):
             self._read_deadline = time.monotonic() + _REQUEST_TIMEOUT
+            self._call_deadline = None
             self._read_expired = False
             try:
                 super().handle_one_request()
@@ -558,7 +587,8 @@ def _make_handler(bridge: DesktopBridge):
                 raise _BridgeError("request timeout", 408)
             if (self.headers.get("Transfer-Encoding") is not None or any(
                     len(self.headers.get_all(name, [])) > 1
-                    for name in ("Content-Length", "Host", "X-Bridge-Token", "Origin"))):
+                    for name in ("Content-Length", "Host", "X-Bridge-Token", "Origin",
+                                 DEADLINE_HEADER))):
                 raise _BridgeError("ambiguous request framing")
             value = self.headers.get("Content-Length", "0")
             if not value.isascii() or not value.isdecimal() or len(value) > 10:
@@ -572,6 +602,16 @@ def _make_handler(bridge: DesktopBridge):
                 raise _BridgeError("not found", 404)
             if not self._auth():
                 raise _BridgeError("forbidden", 403)
+            value = self.headers.get(DEADLINE_HEADER, "")
+            if re.fullmatch(r"[0-9]{1,20}", value) is None:
+                raise _BridgeError("invalid request deadline")
+            deadline_ns, now_ns = int(value), time.monotonic_ns()
+            if deadline_ns <= now_ns:
+                raise _BridgeError("request timeout", 408)
+            if deadline_ns - now_ns > int(MAX_CALL_TIMEOUT * 1_000_000_000):
+                raise _BridgeError("invalid request deadline")
+            self._call_deadline = deadline_ns / 1_000_000_000
+            self._read_deadline = min(self._read_deadline, self._call_deadline)
             return length
 
         def _reject(self, exc):
@@ -584,7 +624,7 @@ def _make_handler(bridge: DesktopBridge):
                 self._preflight("/status", "GET")
                 if not self._finish_read():
                     raise _BridgeError("request timeout", 408)
-                self._send(200, bridge.status(_session=session))
+                self._send(200, bridge.status(_session=session, _deadline=self._call_deadline))
             except _BridgeError as exc:
                 self._reject(exc)
 
@@ -604,7 +644,8 @@ def _make_handler(bridge: DesktopBridge):
                 self._send(200, bridge.action(payload.get("platform"),
                                              payload.get("room", ""),
                                              payload.get("action"),
-                                             payload.get("extra"), _session=session))
+                                             payload.get("extra"), _session=session,
+                                             _deadline=self._call_deadline))
             except _BridgeError as exc:
                 self._reject(exc)
             except (OSError, TimeoutError):

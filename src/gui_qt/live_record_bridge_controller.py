@@ -11,7 +11,7 @@ import threading
 import time
 
 from toolbox import live_record
-from toolbox.live_record_bridge_contract import public_action, public_status
+from toolbox.live_record_bridge_contract import MAX_CALL_TIMEOUT, public_action, public_status
 
 _CALL_TIMEOUT = 20.0
 _MAX_PENDING_CALLS = 4
@@ -72,8 +72,15 @@ class DesktopRecordController:
             callback = lambda: public_status(self._status_on_main())
         else:
             raise ValueError("不支持的操作")
+        deadline = time.monotonic() + _CALL_TIMEOUT
+        upstream_deadline = getattr(cancelled, "deadline", None)
+        if upstream_deadline is not None:
+            if (type(upstream_deadline) not in (int, float) or
+                    not 0 < upstream_deadline <= time.monotonic() + MAX_CALL_TIMEOUT):
+                raise ValueError("录制请求时限无效")
+            deadline = min(deadline, upstream_deadline)
         call = {"done": threading.Event(), "started": False,
-                "cancelled": False, "deadline": time.monotonic() + _CALL_TIMEOUT}
+                "cancelled": False, "deadline": deadline}
         identity = id(call)
 
         def rejected():
