@@ -22,6 +22,8 @@ from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urlsplit
 
 import httpx
 
+from toolbox.subprocess_guard import ProcessError, run as run_guarded
+
 from . import config, imgcache, localimages
 
 UI_HINT = "本地资料站"
@@ -277,11 +279,12 @@ class SiteService:
     def __init__(self, root: Path | None = None):
         self.root = Path(root or config.root_dir())
         self.api_port, self.site_port = config.ports()
-        self._proc: subprocess.Popen | None = None
+        self._backend_thread: threading.Thread | None = None
+        self._backend_stop = threading.Event()
+        self._backend_error = ""
+        self._lifecycle_lock = threading.RLock()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
-        self._job = None
-        self._external_api = False
 
     # ---------- 状态 ----------
 
@@ -308,15 +311,22 @@ class SiteService:
         }
 
     def set_root(self, root: Path):
-        if self.running:
-            raise ServerError("服务运行中，请先停止服务再更换目录")
-        self.root = Path(root)
-        self.api_port, self.site_port = config.ports()
+        with self._lifecycle_lock:
+            if self.running or self._backend_thread is not None:
+                raise ServerError("服务运行中，请先停止服务再更换目录")
+            self.root = Path(root)
+            self.api_port, self.site_port = config.ports()
 
     # ---------- 启动 / 停止 ----------
 
     def start(self, log=print) -> str:
+        with self._lifecycle_lock:
+            return self._start(log)
+
+    def _start(self, log) -> str:
         if self.running:
+            if self._backend_error or not self._backend_thread or not self._backend_thread.is_alive():
+                raise ServerError("本地 API 不可用，请先停止服务后重试")
             return self.url
         dist = config.dist_dir(self.root)
         if not (dist / "index.html").is_file():
@@ -331,8 +341,7 @@ class SiteService:
                 self._start_backend(python, log)
                 started_api = True
             else:
-                self._external_api = True
-                log(f"检测到 {self.api_port} 端口已有 API 服务，直接复用")
+                raise ServerError("API 端口已被其它服务占用，未接管或复用，请更换端口")
             self._start_static(log)
         except Exception:
             if started_api:
@@ -341,6 +350,8 @@ class SiteService:
         return self.url
 
     def _start_backend(self, python: Path, log):
+        if self._backend_thread is not None:
+            raise ServerError("已有后端任务尚未收尾，未重复启动")
         api = config.api_dir(self.root)
         if not (api / "app" / "main.py").is_file():
             raise ServerError("webwiki-api/app/main.py 不存在，请先拉取代码")
@@ -351,39 +362,38 @@ class SiteService:
         # 本机站点图片量很小（缩略图 10~30KB），默认 6 并发在首屏会排队；
         # 提高到 12，配合 NO_PROXY 直连图床，首屏缩略图从 20s+ 降到几秒。
         env.setdefault("WEBWIKI_IMG_CONCURRENCY", "12")
-        kwargs = {
-            "cwd": str(api),
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.STDOUT,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
-            "env": env,
-        }
-        if os.name == "nt":
-            kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
-        proc = subprocess.Popen(cmd, **kwargs)
-        self._proc = proc
-        try:
-            from toolbox.process_tree import assign_job, create_kill_job
-            self._job = create_kill_job()
-            if self._job:
-                assign_job(self._job, proc)
-        except Exception:  # noqa: BLE001 - Job Object 只是退出兜底
-            self._job = None
-        threading.Thread(target=self._pump, args=(proc, log), daemon=True).start()
+        self._backend_stop.clear()
+        self._backend_error = ""
 
-        deadline = time.time() + 45
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                raise ServerError(
-                    f"本地 API 启动失败（退出码 {proc.returncode}），"
-                    f"请检查 {self.api_port} 端口是否被占用或依赖是否完整")
-            if _health(self.api_port):
-                log("本地 API 已就绪")
-                return
-            time.sleep(0.4)
-        raise ServerError("本地 API 启动超时（45 秒）")
+        def serve():
+            try:
+                result = run_guarded(cmd, cwd=api, env=env, timeout=86400,
+                                     cancel=self._backend_stop.is_set,
+                                     stderr=subprocess.STDOUT, max_output_bytes=8 * 1024 * 1024)
+                self._backend_error = "本地 API 已退出" if result.returncode == 0 else "本地 API 执行失败"
+            except ProcessError as exc:
+                if exc.reason != "cancelled" or not self._backend_stop.is_set():
+                    self._backend_error = str(exc)
+            except Exception:
+                self._backend_error = "本地 API 执行失败"
+
+        worker = threading.Thread(target=serve, daemon=True)
+        self._backend_thread = worker
+        try:
+            worker.start()
+            deadline = time.monotonic() + 45
+            while time.monotonic() < deadline:
+                if not worker.is_alive() or self._backend_error:
+                    raise ServerError(self._backend_error or "本地 API 启动失败")
+                if _health(self.api_port):
+                    log("本地 API 已就绪")
+                    return
+                if self._backend_stop.wait(0.1):
+                    raise ServerError("本地 API 启动已取消")
+            raise ServerError("本地 API 启动超时（45 秒）")
+        except Exception:
+            self._stop_backend(log)
+            raise
 
     def _start_static(self, log):
         try:
@@ -401,16 +411,11 @@ class SiteService:
         self._thread = thread
         log(f"本地站点已启动：{self.url}")
 
-    def _pump(self, proc: subprocess.Popen, log):
-        try:
-            for raw in proc.stdout or []:
-                line = raw.rstrip()
-                if line:
-                    log(f"[API] {line}")
-        except Exception:  # noqa: BLE001
-            pass
-
     def stop(self, log=print):
+        with self._lifecycle_lock:
+            self._stop(log)
+
+    def _stop(self, log):
         if self._httpd is not None:
             try:
                 self._httpd.shutdown()
@@ -423,29 +428,16 @@ class SiteService:
         self._stop_backend(log)
 
     def _stop_backend(self, log):
-        proc, job = self._proc, self._job
-        self._proc = None
-        self._job = None
-        if proc is None:
+        worker = self._backend_thread
+        if worker is None:
             return
-        if job is not None:
-            try:
-                from toolbox.process_tree import terminate_job
-                terminate_job(job)
-            except Exception:  # noqa: BLE001
-                pass
-        if proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except Exception:  # noqa: BLE001
-                try:
-                    proc.kill()
-                except Exception:  # noqa: BLE001
-                    pass
-        if not self._external_api:
-            log("本地 API 已停止")
-        self._external_api = False
+        self._backend_stop.set()
+        if worker.ident is not None:
+            worker.join(timeout=10)
+        if worker.is_alive():
+            raise ServerError("本地 API 尚未完成收尾，请稍后重试")
+        self._backend_thread = None
+        log("本地 API 已停止" if not self._backend_error else "本地 API 已结束，请检查服务状态")
 
 
 def open_site(url: str) -> bool:

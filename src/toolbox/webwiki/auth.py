@@ -1,7 +1,7 @@
 """本地资料站 · GitHub 登录。
 
 支持两种方式：
-1. 识别本机已保存的 GitHub 账户（Git Credential Manager / ~/.git-credentials）；
+1. 通过 Git 原生凭据管理器识别本机已保存的 GitHub 账户；
 2. 手动填「账户 + 密码 / Personal Access Token」。
 
 登录态由 credentials 适配层统一保存；旧 webwiki_auth.json 只读兼容。
@@ -18,6 +18,8 @@ import subprocess
 from pathlib import Path
 
 import httpx
+
+from toolbox.subprocess_guard import ProcessError, run as run_guarded
 
 from . import config, credentials
 
@@ -127,47 +129,37 @@ def _looks_like_token(value: str) -> bool:
 def _credential_from_git() -> tuple[str, str, str]:
     """从 Git 凭据管理器读取 github.com 的 (token, username, source)。"""
     try:
-        git = config.find_git()
-    except RuntimeError:
+        git = Path(config.find_git()).resolve(strict=True)
+    except (OSError, RuntimeError):
         return "", "", ""
     env = config.child_env()
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GCM_INTERACTIVE"] = "never"
     try:
-        proc = subprocess.run(
-            [git, "-c", "credential.interactive=false", "credential", "fill"],
+        proc = run_guarded(
+            [str(git), "-c", "credential.interactive=false", "credential", "fill"],
             input="protocol=https\nhost=github.com\n\n",
-            text=True, capture_output=True, env=env, timeout=20)
-    except (OSError, subprocess.TimeoutExpired):
-        return "", "", ""
+            cwd=git.parent, text=True, capture_output=True, env=env, timeout=20,
+            max_output_bytes=65536)
+    except ProcessError:
+        raise AuthError("本机 Git 凭据读取未完成，已停止识别") from None
     if proc.returncode:
         return "", "", ""
-    username = ""
-    token = ""
+    fields = {}
     for line in proc.stdout.splitlines():
-        if line.startswith("username="):
-            username = line.split("=", 1)[1].strip()
-        elif line.startswith("password="):
-            token = line.split("=", 1)[1].strip()
+        if not line:
+            continue
+        key, separator, value = line.partition("=")
+        if not separator or key in fields or any(ord(char) < 32 for char in value):
+            raise AuthError("本机 Git 凭据响应无效，已停止识别")
+        fields[key] = value
+    if fields.get("protocol") != "https" or fields.get("host") != "github.com":
+        raise AuthError("本机 Git 凭据目标不匹配，已停止识别")
+    username, token = fields.get("username", ""), fields.get("password", "")
+    if len(username) > 256 or len(token) > 4096:
+        raise AuthError("本机 Git 凭据响应无效，已停止识别")
     if token:
         return token, username, "本机 Git 凭据（Git Credential Manager）"
-    return "", "", ""
-
-
-def _credential_from_file() -> tuple[str, str, str]:
-    """读取 ~/.git-credentials（credential.helper=store 时使用）。"""
-    path = Path.home() / ".git-credentials"
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return "", "", ""
-    for line in text.splitlines():
-        line = line.strip()
-        if "github.com" not in line:
-            continue
-        match = re.search(r"https?://([^:/@]+):([^@]+)@github\.com", line)
-        if match:
-            return match.group(2), match.group(1), "~/.git-credentials"
     return "", "", ""
 
 
@@ -177,8 +169,6 @@ def detect_local_account() -> dict:
     返回 {token, login, name, avatar, source}；token 只放在内存，不写日志。
     """
     token, username, source = _credential_from_git()
-    if not token:
-        token, username, source = _credential_from_file()
     if not token:
         return {}
     try:

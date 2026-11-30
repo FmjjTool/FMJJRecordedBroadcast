@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import os
-import shutil
-import subprocess
 from pathlib import Path
+
+from toolbox.subprocess_guard import ProcessError, run as run_guarded
+
+# No official native CLI release has been reviewed yet. Never infer trust from
+# a generic PATH name, installation directory, wrapper or caller-provided path.
+_TRUSTED_CLI_SHA256: dict[str, str] = {}
 
 
 class DevToolsError(RuntimeError):
@@ -28,17 +34,39 @@ def _cli_candidates() -> list[Path]:
     return candidates
 
 
+def _verified_cli(value: str | Path) -> Path:
+    try:
+        candidate = Path(value).expanduser()
+        if (not candidate.is_absolute() or candidate.is_symlink()
+                or candidate.suffix.lower() != ".exe"):
+            raise ValueError
+        cli = candidate.resolve(strict=True)
+        expected = _TRUSTED_CLI_SHA256.get(cli.name.casefold(), "")
+        if not expected or not cli.is_file() or cli.stat().st_size > 64 * 1024 * 1024:
+            raise ValueError
+        digest = hashlib.sha256()
+        total = 0
+        with cli.open("rb") as source:
+            for chunk in iter(lambda: source.read(65536), b""):
+                total += len(chunk)
+                if total > 64 * 1024 * 1024:
+                    raise ValueError
+                digest.update(chunk)
+        if not hmac.compare_digest(digest.hexdigest(), expected):
+            raise ValueError
+        return cli
+    except (OSError, ValueError, TypeError):
+        raise DevToolsError("开发者工具 CLI 尚未通过可信版本校验，已停止启动；请手动打开工程") from None
+
+
 def find_cli() -> Path:
-    """按 PATH 与常见安装位置查找官方 CLI。"""
-    for name in ("cli.bat", "cli.exe", "cli"):
-        found = shutil.which(name)
-        if found:
-            return Path(found)
+    """Only a reviewed native CLI can be selected; wrappers are never executed."""
     for candidate in _cli_candidates():
-        if candidate.is_file():
-            return candidate
-    raise DevToolsError(
-        "未找到微信开发者工具命令行。请安装微信开发者工具，或将 cli.bat 所在目录加入 PATH。")
+        try:
+            return _verified_cli(candidate.with_suffix(".exe"))
+        except DevToolsError:
+            continue
+    raise DevToolsError("开发者工具 CLI 尚无可用可信版本，已停止启动；请手动打开工程")
 
 
 def open_project(project_dir: str | Path, *, cli_path: str | Path | None = None,
@@ -55,48 +83,27 @@ def open_project(project_dir: str | Path, *, cli_path: str | Path | None = None,
 
     try:
         with config_path.open("r", encoding="utf-8-sig") as source:
-            project_config = json.load(source)
-    except (OSError, json.JSONDecodeError) as exc:
-        raise DevToolsError("小程序工程配置无法读取，请检查本地项目文件后重试。") from exc
+            payload = source.read(1024 * 1024 + 1)
+        if len(payload) > 1024 * 1024:
+            raise ValueError
+        project_config = json.loads(payload)
+    except (OSError, ValueError):
+        raise DevToolsError("小程序工程配置无法读取，请检查本地项目文件后重试。") from None
     if not isinstance(project_config, dict) or project_config.get("compileType") != "miniprogram":
         raise DevToolsError("所选目录不是有效的微信小程序工程。")
 
-    cli = Path(cli_path).expanduser() if cli_path else find_cli()
-    if not cli.is_file():
-        raise DevToolsError(
-            "未找到微信开发者工具命令行。请安装微信开发者工具，或将 cli.bat 所在目录加入 PATH。")
+    cli = _verified_cli(cli_path if cli_path is not None else find_cli())
 
     project_text = str(project)
     if any(char in project_text for char in '"%&|<>^!\r\n'):
         raise DevToolsError(
             "小程序工程路径含有微信开发者工具命令行不支持的字符，请更换资料站目录后重试。")
 
-    command = [str(cli.resolve()), "open", "--project", project_text]
-    if cli.suffix.lower() == ".bat":
-        # ShellExecute passes a parameter string to the batch file association.
-        # Refuse cmd metacharacters so project paths cannot become commands.
-        if any(char in project_text for char in '"%&|<>^!\r\n'):
-            raise DevToolsError(
-                "小程序工程路径含有微信开发者工具命令行不支持的字符，请更换资料站目录后重试。")
-        launch = startfile or getattr(os, "startfile", None)
-        if launch is None:
-            raise DevToolsError("当前系统不支持直接打开微信开发者工具命令行。")
-        arguments = f'open --project "{project_text}"'
-        kwargs = {"operation": "open", "arguments": arguments,
-                  "cwd": str(project)}
-        if os.name == "nt":
-            kwargs["show_cmd"] = 1
-    else:
-        launch = subprocess.Popen
-        kwargs = {"cwd": str(project), "shell": False,
-                  "stdout": subprocess.DEVNULL,
-                  "stderr": subprocess.DEVNULL}
+    command = [str(cli), "open", "--project", project_text]
     try:
-        if cli.suffix.lower() == ".bat":
-            launch(str(cli.resolve()), **kwargs)
-        else:
-            launch(command, **kwargs)
-    except OSError as exc:
-        raise DevToolsError(
-            "启动微信开发者工具失败，请检查工具安装和本地工程后重试。") from exc
+        result = run_guarded(command, cwd=project, timeout=30, max_output_bytes=65536)
+    except ProcessError:
+        raise DevToolsError("开发者工具请求未完成，已停止启动") from None
+    if result.returncode:
+        raise DevToolsError("开发者工具未能打开工程")
     return "已请求微信开发者工具打开小程序工程（未上传或发布）"

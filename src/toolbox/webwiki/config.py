@@ -16,6 +16,8 @@ import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from toolbox.subprocess_guard import ProcessError, run as run_guarded
+
 from toolbox.config_manager import (
     get_config_dir,
     get_export_dir,
@@ -235,12 +237,12 @@ def proxy_alive(proxy: str, timeout: float = 0.4,
 
 def git_config_proxy() -> str:
     """`git config --get http.proxy` 只当候选：本机历史上残留过失效代理。"""
-    kwargs = {"capture_output": True, "text": True, "timeout": 5}
-    if os.name == "nt":
-        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     try:
-        proc = subprocess.run([find_git(), "config", "--get", "http.proxy"], **kwargs)
-    except (OSError, RuntimeError, subprocess.SubprocessError):
+        git = Path(find_git()).resolve(strict=True)
+        proc = run_guarded([str(git), "config", "--global", "--get", "http.proxy"],
+                           cwd=git.parent, capture_output=True, text=True, timeout=5,
+                           max_output_bytes=65536)
+    except (OSError, RuntimeError, ProcessError):
         return ""
     return (proc.stdout or "").strip() if proc.returncode == 0 else ""
 
