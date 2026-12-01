@@ -579,6 +579,157 @@ def find_ffmpeg():
         return shutil.which("ffmpeg") or ""
 
 
+def _find_recording_ffmpeg():
+    """Use the verified source selection; rejected settings must not fall back."""
+    from toolbox.utils import find_ffmpeg_exe
+    return find_ffmpeg_exe(strict=True)
+
+
+class _TsTimestamps:
+    """Conservative, bounded MPEG-TS/PES timestamp evidence for resume only."""
+
+    _WRAP = 1 << 33
+
+    def __init__(self, reference_ms=0):
+        self.reliable = True
+        self.maximum = None
+        self._reference = int(reference_ms) * 90
+        self._tail = b""
+        self._heads = {}
+        self._last = {}
+        self._cc = {}
+        self._pmt = set()
+        self._media = set()
+
+    def _psi(self, pid, payload):
+        # FFmpeg's ordinary small PAT/PMT sections fit in one packet. Larger
+        # or fragmented tables remain valid recordings, but cannot resume.
+        pos = 1 + payload[0]
+        section = payload[pos:]
+        size = 3 + ((section[1] & 15) << 8 | section[2])
+        if size > len(section) or size < 12:
+            raise ValueError
+        section = section[:size]
+        if pid == 0:
+            if section[0] != 0 or (size - 12) % 4:
+                raise ValueError
+            for pos in range(8, size - 4, 4):
+                if section[pos] or section[pos + 1]:
+                    self._pmt.add(((section[pos + 2] & 31) << 8) | section[pos + 3])
+            if len(self._pmt) > 16:
+                raise ValueError
+        else:
+            if section[0] != 2 or size < 16:
+                raise ValueError
+            pos = 12 + ((section[10] & 15) << 8 | section[11])
+            while pos < size - 4:
+                if pos + 5 > size - 4:
+                    raise ValueError
+                self._media.add(((section[pos + 1] & 31) << 8) | section[pos + 2])
+                pos += 5 + ((section[pos + 3] & 15) << 8 | section[pos + 4])
+            if pos != size - 4 or len(self._media) > 32:
+                raise ValueError
+
+    def _timestamp(self, data, prefix):
+        if (len(data) != 5 or data[0] >> 4 != prefix
+                or not all(data[i] & 1 for i in (0, 2, 4))):
+            raise ValueError
+        return ((data[0] & 14) << 29 | data[1] << 22
+                | (data[2] & 254) << 14 | data[3] << 7 | data[4] >> 1)
+
+    def _unwrap(self, raw, reference):
+        return reference + ((raw - reference + (self._WRAP // 2)) % self._WRAP
+                            - self._WRAP // 2)
+
+    def _pes(self, pid):
+        data = self._heads[pid]
+        if len(data) < 9:
+            return
+        size = 9 + data[8]
+        if len(data) < size:
+            return
+        self._heads.pop(pid, None)
+        flags = data[7] >> 6
+        if data[6] & 0xc0 != 0x80 or flags not in (2, 3) or data[8] < (10 if flags == 3 else 5):
+            raise ValueError
+        raw = self._timestamp(data[9:14], flags)
+        reference = self._last.get(pid, self.maximum if self.maximum is not None else self._reference)
+        pts = self._unwrap(raw, reference)
+        if pts < 0:
+            raise ValueError
+        self._last[pid] = pts
+        upper = pts
+        if flags == 3:
+            dts = self._unwrap(self._timestamp(data[14:19], 1), pts)
+            if dts < 0:
+                raise ValueError
+            upper = max(upper, dts)
+        self.maximum = upper if self.maximum is None else max(self.maximum, upper)
+
+    def feed(self, chunk):
+        if not self.reliable:
+            return
+        data = self._tail + chunk
+        end = len(data) - len(data) % 188
+        self._tail = data[end:]
+        try:
+            for offset in range(0, end, 188):
+                packet = data[offset:offset + 188]
+                if packet[0] != 0x47 or packet[1] & 0x80 or packet[3] & 0xc0:
+                    raise ValueError
+                pid = ((packet[1] & 31) << 8) | packet[2]
+                if pid == 0x1fff:
+                    continue
+                control = (packet[3] >> 4) & 3
+                if not control:
+                    raise ValueError
+                pos = 4
+                if control & 2:
+                    pos = 5 + packet[4]
+                    if pos > 188:
+                        raise ValueError
+                if not control & 1:
+                    continue
+                if pos >= 188 or (pid not in self._cc and len(self._cc) >= 64):
+                    raise ValueError
+                cc = packet[3] & 15
+                if pid in self._cc and cc != (self._cc[pid] + 1) % 16:
+                    raise ValueError
+                self._cc[pid] = cc
+                payload = packet[pos:]
+                if pid == 0 or pid in self._pmt:
+                    if not packet[1] & 0x40:
+                        raise ValueError
+                    self._psi(pid, payload)
+                    continue
+                if pid not in self._media:
+                    continue
+                if packet[1] & 0x40:
+                    if pid in self._heads:
+                        raise ValueError
+                    if not payload.startswith(b"\x00\x00\x01"):
+                        raise ValueError
+                    self._heads[pid] = payload[:264]
+                elif pid in self._heads:
+                    self._heads[pid] = (self._heads[pid] + payload)[:264]
+                if pid in self._heads:
+                    self._pes(pid)
+        except (ValueError, IndexError):
+            self.reliable = False
+            self._heads.clear()
+            self._tail = b""
+
+    def finish(self):
+        self.reliable = bool(self.reliable and not self._tail and not self._heads
+                             and self.maximum is not None and self.maximum >= 0 and self._media
+                             and self._media.issubset(self._last))
+
+    def next_offset_ms(self):
+        if not self.reliable or self.maximum is None:
+            return None
+        return (self.maximum + 89) // 90 + 300
+
+
 class FfmpegRecorder:
     """ffmpeg -c copy 录制（江湖「录制流」等价实现）。
 
@@ -610,6 +761,11 @@ class FfmpegRecorder:
         self._errf = None
         self._out = None
         self._pump_t = None
+        self._wait_t = None
+        self._finished = threading.Event()
+        self._cleanup_ok = False
+        self._stopping = False
+        self._timestamps = _TsTimestamps(self.ts_offset_ms)
         self._written = 0
         self.start_ts = 0
         self.error = ""
@@ -651,9 +807,16 @@ class FfmpegRecorder:
         return args, False
 
     def start(self):
-        exe = find_ffmpeg()
+        try:
+            exe = _find_recording_ffmpeg()
+        except FileNotFoundError:
+            self.error = "未找到可用的 FFmpeg，请在全局设置检查媒体工具位置"
+            return False
+        except Exception:
+            self.error = "FFmpeg 位置或安全校验失败，已停止录制启动"
+            return False
         if not exe:
-            self.error = "未找到 ffmpeg（请把 ffmpeg 放到 bin/ 或加入 PATH）"
+            self.error = "未找到可用的 FFmpeg，请在全局设置检查媒体工具位置"
             return False
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         args, use_pipe = self._build_args(exe)
@@ -675,14 +838,28 @@ class FfmpegRecorder:
                 self._proc = subprocess.Popen(
                     args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                     stderr=self._errf, creationflags=CREATE_NO_WINDOW)
-        except OSError as e:
-            self.error = str(e)
-            self._close_all()
+        except (OSError, RuntimeError):
+            self.error = "录制进程启动失败"
+            self._abort_start()
             return False
         self.start_ts = int(time.time() * 1000)
+        self._wait_t = threading.Thread(target=self._wait_finished, daemon=True,
+                                        name="ffmpeg-finish")
+        try:
+            self._wait_t.start()
+        except RuntimeError:
+            self._wait_t = None
+            self.error = "录制收尾线程启动失败"
+            self._abort_start()
+            return False
         if not use_pipe and self.on_media_start:
-            threading.Thread(target=self._watch_outputs, daemon=True,
-                             name="ffmpeg-first-frame").start()
+            try:
+                threading.Thread(target=self._watch_outputs, daemon=True,
+                                 name="ffmpeg-first-frame").start()
+            except RuntimeError:
+                self.error = "录制输出监视线程启动失败"
+                self._abort_start()
+                return False
         return True
 
     def _notify_media(self, file_path, pts_ms=0):
@@ -738,19 +915,118 @@ class FfmpegRecorder:
                     break
                 if self._out is not None:
                     try:
-                        self._out.write(chunk)
+                        if self._out.write(chunk) != len(chunk):
+                            raise OSError
                         self._written += len(chunk)
+                        self._timestamps.feed(chunk)
                     except Exception:
+                        self.error = "录制文件写入失败"
+                        self._timestamps.reliable = False
+                        self._abort_output()
                         break
                     if not self._media_started:
                         self._media_started = True
                         self._notify_media(self.path, self.ts_offset_ms)
+        except Exception:
+            self.error = "录制输出读取失败"
+            self._timestamps.reliable = False
+            self._abort_output()
         finally:
+            self._timestamps.finish()
             try:
                 if self._out is not None:
                     self._out.flush()
             except Exception:
-                pass
+                self._timestamps.reliable = False
+                self.error = "录制文件写入失败"
+
+    def _abort_output(self):
+        """A failed consumer must not leave its owned producer blocked on PIPE."""
+        p = self._proc
+        if p is None:
+            return
+        try:
+            if p.stdout is not None:
+                p.stdout.close()
+        except Exception:
+            pass
+        try:
+            if p.poll() is None:
+                p.terminate()
+            p.wait(timeout=3)
+        except Exception:
+            try:
+                p.kill()
+                p.wait(timeout=3)
+            except Exception:
+                self.error = "录制进程未能完整收尾"
+
+    def _abort_start(self):
+        self._timestamps.reliable = False
+        self._cleanup_ok = False
+        self._abort_output()
+        pump = self._pump_t
+        if pump is not None and pump.is_alive():
+            pump.join(timeout=5)
+            if pump.is_alive():
+                self.error = "录制输出未能完整收尾"
+                self._finished.set()
+                return
+        waiter = self._wait_t
+        if waiter is not None and waiter is not threading.current_thread() and waiter.is_alive():
+            waiter.join(timeout=7)
+            if waiter.is_alive():
+                self.error = "录制进程未能完整收尾"
+                self._finished.set()
+                return
+        closed = self._close_all()
+        p = self._proc
+        if p is not None:
+            for pipe in (p.stdin, p.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except Exception:
+                        closed = False
+        self._cleanup_ok = bool(closed and (p is None or p.poll() is not None))
+        self._finished.set()
+
+    def _wait_finished(self):
+        p = self._proc
+        if p is None:
+            return
+        try:
+            code = p.wait()
+            self._elapsed_at_end = max(0, int(time.time() - self.start_ts / 1000))
+            if code and not self._stopping and not self.error:
+                self.error = "录制进程异常结束"
+            if self._pump_t is not None:
+                self._pump_t.join(timeout=5)
+                if self._pump_t.is_alive():
+                    self._timestamps.reliable = False
+                    self.error = "录制输出未能完整收尾"
+                    return
+            closed = self._close_all()
+            for pipe in (p.stdin, p.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        closed = False
+            self._cleanup_ok = closed
+            if not closed:
+                self.error = "录制输出未能完整收尾"
+        except Exception:
+            self._timestamps.reliable = False
+            self.error = "录制进程未能完整收尾"
+        finally:
+            self._finished.set()
+
+    def resume_offset_ms(self):
+        if (self.fmt != "ts" or self.audio_only or self.segment_minutes
+                or not self._finished.is_set() or self.error):
+            return None
+        return self._timestamps.next_offset_ms()
 
     def is_active(self):
         return self._proc is not None and self._proc.poll() is None
@@ -770,12 +1046,13 @@ class FfmpegRecorder:
 
     def stop(self, timeout=20):
         """发 'q' 让 ffmpeg 写完文件尾；超时才 terminate（会丢尾）。"""
-        p, self._proc = self._proc, None
+        p = self._proc
         if p is None:
             return True
-        self._elapsed_at_end = int(time.time() - self.start_ts / 1000) if self.start_ts else 0
+        if p.poll() is None:
+            self._stopping = True
         try:
-            if p.stdin:
+            if p.poll() is None and p.stdin:
                 p.stdin.write(b"q")
                 p.stdin.flush()
                 p.stdin.close()
@@ -790,15 +1067,20 @@ class FfmpegRecorder:
             except Exception:
                 try:
                     p.kill()
+                    p.wait(timeout=5)
                 except Exception:
                     pass
-        t = self._pump_t
-        if t is not None and t.is_alive():
-            t.join(timeout=5)
-        self._close_all()
-        return True
+        t = self._wait_t
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=7)
+        if not self._finished.is_set():
+            self._timestamps.reliable = False
+            self.error = "录制进程未能完整收尾"
+            return False
+        return self._cleanup_ok
 
     def _close_all(self):
+        closed = True
         for attr in ("_out", "_errf"):
             f = getattr(self, attr, None)
             setattr(self, attr, None)
@@ -806,7 +1088,8 @@ class FfmpegRecorder:
                 try:
                     f.close()
                 except Exception:
-                    pass
+                    closed = False
+        return closed
 
 
 # ==================== 主播（录制任务实体） ====================
@@ -1099,6 +1382,7 @@ class RecordManager:
         self._on_record_state = on_record_state or (lambda a, active: None)
         self._on_danmaku = on_danmaku or (lambda key, name, text, message: None)
         self._tasks = {}       # key -> StreamDownloader / FfmpegRecorder
+        self._blocked_tasks = {}  # incomplete owned cleanup; never cleared by intent changes
         self._task_info = {}   # key -> {"kind": "dl"/"ff", "out": path}
         self._danmaku = {}     # key -> DanmakuRecorder（录制时同步存弹幕）
         self._retry = {}       # key -> {"count": n, "next": ts}
@@ -1172,34 +1456,42 @@ class RecordManager:
 
     # ---------- 监控 ----------
     def start_monitor(self):
-        if self.running:
-            return False
-        if not any(a.monitoring for a in self.anchors):
-            self.emit("没有主播加入监控：请先在「监控状态」列打开", "warn")
-            return False
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._loop, daemon=True,
-                                        name="rec-monitor-%s" % self.platform)
-        self.running = True
-        self._thread.start()
+        with self._lock:
+            if self.running:
+                return False
+            if not any(a.monitoring for a in self.anchors):
+                self.emit("没有主播加入监控：请先在「监控状态」列打开", "warn")
+                return False
+            self._epoch += 1
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._loop, args=(self._epoch,), daemon=True,
+                                            name="rec-monitor-%s" % self.platform)
+            self.running = True
+            self._thread.start()
         self.emit("监控已启动（每 %d 秒检测一次开播）" % int(self.settings["interval"]), "ok")
         self.changed()
         return True
 
     def stop_monitor(self):
-        if not self.running:
-            return False
         self._stop.set()
-        self.running = False
+        with self._lock:
+            self._epoch += 1
+            self._stop.set()
+            self._retry.clear()
+            self._resume.clear()
+            if not self.running:
+                return False
+            self.running = False
         self.emit("监控已停止", "warn")
         self.changed()
         return True
 
-    def _loop(self):
-        while not self._stop.is_set():
+    def _loop(self, epoch=None):
+        epoch = self._epoch if epoch is None else epoch
+        while not self._stop.is_set() and epoch == self._epoch:
             t0 = time.time()
             try:
-                self._cycle()
+                self._cycle(epoch)
             except Exception as e:  # noqa: BLE001
                 self.emit("监控循环异常：%s" % e, "error")
             self.cycles += 1
@@ -1208,13 +1500,16 @@ class RecordManager:
             interval = max(5, int(self.settings.get("interval") or 30))
             self._stop.wait(max(1.0, interval - (time.time() - t0)))
 
-    def _cycle(self):
+    def _cycle(self, epoch=None):
+        epoch = self._epoch if epoch is None else epoch
+        if epoch != self._epoch or self._stop.is_set():
+            return
         pending = [a for a in list(self.anchors)
                    if a.monitoring and self._needs_resolve(a)]
         if pending:
-            self._resolve_pending(pending)
+            self._resolve_pending(pending, _intent_epoch=epoch)
         for a in list(self.anchors):
-            if self._stop.is_set():
+            if self._stop.is_set() or epoch != self._epoch:
                 return
             if not a.monitoring:
                 continue
@@ -1222,8 +1517,10 @@ class RecordManager:
                 # 待开播主播本轮还没解析出房间号：等下一轮，别拿空号去请求
                 continue
             # 抖音周期检测保持匿名；开播后 start_record 再单次登录优先取流。
-            self.check_one(a, status_only=a.platform == "douyin" or (a.live and a.recording))
-        self.poll_finished()
+            self.check_one(a, status_only=a.platform == "douyin" or (a.live and a.recording),
+                           _intent_epoch=epoch)
+        if epoch == self._epoch and not self._stop.is_set():
+            self.poll_finished()
 
     # ---------- 待开播主播：账号主页 → 房间号 ----------
     def _pending_interval(self):
@@ -1238,8 +1535,11 @@ class RecordManager:
             return False
         return time.time() >= float(a._resolve_at or 0)
 
-    def _resolve_pending(self, anchors):
+    def _resolve_pending(self, anchors, *, _intent_epoch=None):
         """批量解析待开播主播的房间号；抖音账号共用一次浏览器会话。"""
+        epoch = self._epoch if _intent_epoch is None else _intent_epoch
+        if epoch != self._epoch:
+            return
         from toolbox import live_room_resolver
         items = [(a.platform, a.url) for a in anchors]
         try:
@@ -1249,6 +1549,8 @@ class RecordManager:
             return
         now = time.time()
         for a, (room, note) in zip(anchors, results):
+            if epoch != self._epoch:
+                return
             a.last_check = time.strftime("%Y-%m-%d %H:%M:%S")
             if room:
                 a.room = room
@@ -1265,12 +1567,14 @@ class RecordManager:
         self.changed()
 
     # ---------- 单个主播检测 ----------
-    def check_one(self, a, status_only=False):
-        epoch = self._epoch
+    def check_one(self, a, status_only=False, *, _intent_epoch=None):
+        epoch = self._epoch if _intent_epoch is None else _intent_epoch
+        if epoch != self._epoch:
+            return
         if not a.room:
             # 手动「立即检测」或刚加进来的待开播主播：先解析房间号
-            self._resolve_pending([a])
-            if not a.room:
+            self._resolve_pending([a], _intent_epoch=epoch)
+            if not a.room or epoch != self._epoch:
                 self.changed()
                 return
         info = fetch_status(a.platform, a.room) if status_only else fetch_info(a.platform, a.room, a.quality)
@@ -1308,6 +1612,8 @@ class RecordManager:
             self.record_event(a, "开播", a.title or "")
             self.push(a, "开播", text, "notify_live")
         elif was_live and not a.live:
+            self._retry.pop(a.key, None)
+            self._resume.pop(a.key, None)
             self.emit("「%s」已关播" % (a.name or a.room), "warn")
             a._force_flv = False      # 新一场直播重新按默认格式来
             self.record_event(a, "关播", "")
@@ -1324,8 +1630,11 @@ class RecordManager:
             except (TypeError, ValueError):
                 pass
         # 自动开录
-        if a.live and a.monitoring and self._auto_record(a) and not a.recording:
-            self.start_record(a, info if "stream" in info else None)
+        if (a.live and a.monitoring and self._auto_record(a) and not a.recording
+                and (a.key not in self._retry or self._retry[a.key].get("deferred"))
+                and not self._stop.is_set()):
+            self.start_record(a, info if "stream" in info else None,
+                              _automatic=True, _intent_epoch=epoch)
         self.changed()
 
     def _auto_record(self, a):
@@ -1344,11 +1653,42 @@ class RecordManager:
         stop_min = a.stop_minutes or int(self.settings.get("stop_minutes") or 0)
         return seg_min, seg_mb, stop_min
 
-    def start_record(self, a, info=None):
+    def start_record(self, a, info=None, *, _automatic=False, _intent_epoch=None):
         with self._lock:
+            if a.key in self._blocked_tasks:
+                return False, "先前录制尚未完整收尾，已阻止再次启动"
             if a.recording:
                 return False, "已在录制中"
+            if not _automatic:
+                self._retry.pop(a.key, None)
+                self._resume.pop(a.key, None)
+            intent_epoch = self._epoch if _intent_epoch is None else _intent_epoch
+            serial = getattr(a, "_record_serial", 0)
+
+        def allowed():
+            return (a.key not in self._blocked_tasks
+                    and serial == getattr(a, "_record_serial", 0)
+                    and (not _automatic or (intent_epoch == self._epoch
+                         and not self._stop.is_set() and a.monitoring and a.live
+                         and self._auto_record(a))))
+
+        def failed(message):
+            with self._lock:
+                if _automatic and allowed():
+                    self._schedule_retry(a)
+            return False, message
+
+        if not allowed():
+            return False, "录制意图已变更，已取消启动"
+        try:
             info = info or fetch_info(a.platform, a.room, a.quality)
+            if not isinstance(info, dict):
+                raise ValueError
+        except Exception:
+            return failed("直播信息获取失败")
+        with self._lock:
+            if not allowed() or a.recording:
+                return False, "录制意图已变更，已取消启动"
             url = info.get("stream") or ""
             # 标题过滤（录播姬 TitleFilterPatterns）：命中则不录，避免录到广告/回放
             tf = str(self.settings.get("title_filter") or "").strip()
@@ -1361,12 +1701,18 @@ class RecordManager:
                         if re.search(pat, info["title"]):
                             self.emit("「%s」标题命中过滤规则「%s」，本次不录" % (
                                 a.name or a.room, pat), "warn")
+                            if _automatic:
+                                r = self._retry.setdefault(a.key, {"count": 0, "next": 0})
+                                r["next"] = 0
+                                r["deferred"] = True
                             return False, "标题命中过滤规则"
                     except re.error:
                         continue
+            if _automatic and a.key in self._retry:
+                self._retry[a.key].pop("deferred", None)
             if not url:
                 self.emit("「%s」没有可用直播流（未开播或被限制）" % (a.name or a.room), "warn")
-                return False, "无可用直播流"
+                return failed("无可用直播流")
             outdir = record_dir(self.out_dir(), a.name or a.room,
                                 date_folder=bool(self.settings.get("date_folder", True)))
             os.makedirs(outdir, exist_ok=True)
@@ -1379,16 +1725,32 @@ class RecordManager:
                 fmt = "flv"        # 本场 TS 直录失败过 → 退回 FLV 原样下载
             ext = ".ts" if (audio_only or fmt == "ts") else ".flv"
             path = os.path.join(outdir, base + ext)
+            seg_min, seg_mb, stop_min = self._record_params(a)
+            # A fallback really is a new file, even when reconnection is within
+            # the same second. Segment output must not overwrite an old set.
+            names = {name.casefold() for name in os.listdir(outdir)}
+            for index in range(10000):
+                stem = base if not index else "%s_%d" % (base, index)
+                folded = stem.casefold()
+                if not any(name.startswith((folded + ".", folded + "_")) for name in names):
+                    base = stem
+                    path = os.path.join(outdir, base + ext)
+                    break
+            else:
+                return failed("录制文件名冲突，已停止启动")
             ts_off = 0
             # 同一场直播补录：ffmpeg 进程意外退出后回到同一个文件，时间戳接着
             # 上一次继续（-output_ts_offset），不会出现回退跳变，也不会碎文件
             rs = self._resume.pop(a.key, None)
-            if rs and fmt == "ts" and not audio_only and os.path.exists(rs.get("path") or ""):
+            if (rs and fmt == "ts" and not audio_only and not seg_min
+                    and os.path.isfile(rs.get("path") or "")):
                 path = rs["path"]
                 ts_off = int(rs.get("offset_ms") or 0)
             # P1 时间轴：首帧墙钟 ↔ 视频 PTS 锚点，供弹幕对齐/写时间码使用
             from toolbox import timeline as TL
-            tl = TL.TimelineRecorder(path, platform=a.platform, room=a.room, base=base)
+            tl = self._timelines.get(a.key)
+            if tl is None or tl.video_path != os.path.abspath(path):
+                tl = TL.TimelineRecorder(path, platform=a.platform, room=a.room, base=base)
             self._timelines[a.key] = tl
 
             def _anchor(wall_ms, file_path=None, pts_ms=0, _tl=tl):
@@ -1397,7 +1759,6 @@ class RecordManager:
                 except Exception:
                     pass
 
-            seg_min, seg_mb, stop_min = self._record_params(a)
             headers = {"User-Agent": UA,
                        "Referer": PLATFORMS[a.platform]["referer"]}
             mode = self.settings.get("mode") or "下载流"
@@ -1411,6 +1772,8 @@ class RecordManager:
                                       audio_only=audio_only, fmt=fmt,
                                       ts_offset_ms=ts_off,
                                       on_media_start=_anchor)
+                if not allowed():
+                    return False, "录制意图已变更，已取消启动"
                 ok = task.start()
                 kind = "ff"
             else:
@@ -1423,12 +1786,21 @@ class RecordManager:
                                         on_media_start=_anchor,
                                         refresh_url=lambda: fetch_info(
                                             a.platform, a.room, a.quality).get("stream") or "")
+                if not allowed():
+                    return False, "录制意图已变更，已取消启动"
                 ok = task.start()
                 kind = "dl"
             if not ok:
                 err = getattr(task, "error", "") or "录制启动失败"
                 self.emit("「%s」%s" % (a.name or a.room, err), "error")
-                return False, err
+                if (isinstance(task, FfmpegRecorder) and task._proc is not None
+                        and not task._cleanup_ok):
+                    self._blocked_tasks[a.key] = task
+                    self._retry[a.key] = {"count": 0, "next": 0}
+                    self._resume.pop(a.key, None)
+                    return False, err
+                return failed(err)
+            a._record_serial = getattr(a, "_record_serial", 0) + 1
             self._tasks[a.key] = task
             self._task_info[a.key] = {"kind": kind, "out": path}
             a.recording = True
@@ -1436,7 +1808,6 @@ class RecordManager:
             a.elapsed = 0
             if info.get("quality"):
                 a.quality_label = info["quality"]
-            self._retry.pop(a.key, None)
             # 录播姬的「保存直播封面」：开录时把封面存到该主播目录（失败不影响录制）
             if info.get("cover") and self.settings.get("save_cover", True):
                 self._save_cover(info["cover"], outdir, base)
@@ -1473,8 +1844,8 @@ class RecordManager:
                                   on_message=lambda n, t, m: self._on_danmaku(a.key, n, t, m))
             if rec.start():
                 self._danmaku[a.key] = rec
-        except Exception as e:  # noqa: BLE001
-            self.emit("弹幕录制启动失败（不影响视频）：%s" % e, "warn")
+        except Exception:  # noqa: BLE001
+            self.emit("弹幕录制启动失败（不影响视频）", "warn")
 
     def _stop_danmaku(self, key):
         rec = self._danmaku.pop(key, None)
@@ -1501,6 +1872,7 @@ class RecordManager:
 
     def stop_record(self, a, reason=""):
         with self._lock:
+            a._record_serial = getattr(a, "_record_serial", 0) + 1
             task = self._tasks.pop(a.key, None)
             info = self._task_info.pop(a.key, {})
             if task is not None:
@@ -1585,6 +1957,25 @@ class RecordManager:
         return sum(1 for a in self.anchors if a.recording and self.is_recording(a))
 
     # ---------- 结束回收 / 断线重连 ----------
+    def _schedule_retry(self, a):
+        with self._lock:
+            if (a.key in self._blocked_tasks or self._stop.is_set() or not a.live or not a.monitoring
+                    or not getattr(a, "_want_record", False)):
+                return
+            try:
+                limit = max(0, int(self.settings.get("max_retry", 30)))
+                delay = max(1, int(self.settings.get("retry_delay", 6)))
+            except (TypeError, ValueError, OverflowError):
+                limit, delay = 30, 6
+            r = self._retry.setdefault(a.key, {"count": 0, "next": 0})
+            if r["count"] >= limit:
+                r["next"] = 0
+                return
+            r["count"] += 1
+            r["next"] = time.time() + delay
+            self.emit("「%s」将在 %d 秒后自动重连续录（第 %d 次）" % (
+                a.name or a.room, delay, r["count"]), "info")
+
     def _reap(self, a, task):
         """任务结束的统一回收（监控线程与界面刷新都走这里）。
 
@@ -1593,54 +1984,61 @@ class RecordManager:
         因此被静默吞掉，表现为一场直播被打成好几个碎文件。合并到一处后
         无论谁先发现，续录都只调度一次。
         """
-        if getattr(task, "_reaped", False):
-            return
-        task._reaped = True
-        err = getattr(task, "error", "") or ""
-        a.elapsed = task.elapsed()
         with self._lock:
-            if self._tasks.get(a.key) is task:
-                self._tasks.pop(a.key, None)
-        self._stop_danmaku(a.key)
-        self._notify_record_state(a, False)
-        a.recording = False
-        a.rec_state = "已停止"
-        # TS 直录一个字节都没产出（个别房间推 HEVC / 增强型 FLV，ffmpeg 转封装
-        # 失败）→ 本场自动降级成 FLV 原样下载，保证不空手
-        try:
-            out = task.output_of()
-            if (getattr(task, "fmt", "") == "ts" and supports_flv_download(a.platform)
-                    and out and os.path.exists(out) and os.path.getsize(out) == 0):
-                a._force_flv = True
-                self.emit("「%s」TS 直录没有产出，本场改用 FLV 原样下载"
-                          % (a.name or a.room), "warn")
-        except Exception:
-            pass
-        if err:
-            self.emit("「%s」录制中断：%s" % (a.name or a.room, err), "warn")
-        else:
-            self.emit("「%s」录制结束（已录 %s）" % (
-                a.name or a.room, fmt_duration(a.elapsed)), "info")
-        if not (a.live and a.monitoring and getattr(a, "_want_record", False)):
-            return
-        # 直播还在 + 还开着录制 → 按间隔重试（录播姬 TimingStreamRetry 同款）
-        r = self._retry.setdefault(a.key, {"count": 0, "next": 0})
-        if r["count"] >= int(self.settings.get("max_retry") or 30):
-            return
-        r["count"] += 1
-        r["next"] = time.time() + int(self.settings.get("retry_delay") or 6)
-        # TS 续录：回到同一个文件、时间戳接着上次（避免碎文件 / 跳变花屏）
-        try:
-            self._resume[a.key] = {
-                "path": task.output_of() or "",
-                "offset_ms": (int(getattr(task, "ts_offset_ms", 0) or 0)
-                              + a.elapsed * 1000 + 300),
-            }
-        except Exception:
-            pass
-        self.emit("「%s」将在 %d 秒后自动重连续录（第 %d 次）" % (
-            a.name or a.room, int(self.settings.get("retry_delay") or 6),
-            r["count"]), "info")
+            if getattr(task, "_reaped", False) or self._tasks.get(a.key) is not task:
+                return
+            task._reaped = True
+            serial = getattr(a, "_record_serial", 0)
+        # Finalization waits are bounded and outside the manager lock. The TS
+        # high-water mark is read only after the pump has drained and closed.
+        closed = task.stop()
+        with self._lock:
+            if (serial != getattr(a, "_record_serial", 0)
+                    or self._tasks.get(a.key) is not task):
+                return
+            self._tasks.pop(a.key, None)
+            err = getattr(task, "error", "") or ""
+            a.elapsed = task.elapsed()
+            self._stop_danmaku(a.key)
+            self._notify_record_state(a, False)
+            a.recording = False
+            a.rec_state = "已停止"
+            # TS 直录一个字节都没产出（个别房间推 HEVC / 增强型 FLV，ffmpeg 转封装
+            # 失败）→ 本场自动降级成 FLV 原样下载，保证不空手
+            try:
+                out = task.output_of()
+                if (getattr(task, "fmt", "") == "ts" and supports_flv_download(a.platform)
+                        and out and os.path.exists(out) and os.path.getsize(out) == 0):
+                    a._force_flv = True
+                    self.emit("「%s」TS 直录没有产出，本场改用 FLV 原样下载"
+                              % (a.name or a.room), "warn")
+            except Exception:
+                pass
+            if err:
+                self.emit("「%s」录制中断：%s" % (a.name or a.room, err), "warn")
+            else:
+                self.emit("「%s」录制结束（已录 %s）" % (
+                    a.name or a.room, fmt_duration(a.elapsed)), "info")
+            if closed is False:
+                self._blocked_tasks[a.key] = task
+                self._retry[a.key] = {"count": 0, "next": 0}
+                self._resume.pop(a.key, None)
+                return
+            if (getattr(task, "stop_minutes", 0)
+                    and a.elapsed >= int(task.stop_minutes * 60)):
+                self._retry[a.key] = {"count": 0, "next": 0}
+                return
+            # Only complete, validated actual TS/PES timestamps can authorize append.
+            # Audio-only and segmented output keep independent files.
+            self._resume.pop(a.key, None)
+            try:
+                offset = task.resume_offset_ms()
+                if offset is not None:
+                    self._resume[a.key] = {"path": task.output_of() or "",
+                                           "offset_ms": offset}
+            except Exception:
+                pass
+            self._schedule_retry(a)
 
     def poll_finished(self):
         now = time.time()
@@ -1652,15 +2050,21 @@ class RecordManager:
                 continue
             self._reap(a, task)
         # 到点重试
-        for key, r in list(self._retry.items()):
-            if not r.get("next") or now < r["next"]:
-                continue
-            a = next((x for x in self.anchors if x.key == key), None)
-            if a is None or not a.live or not getattr(a, "_want_record", False):
-                self._retry.pop(key, None)
-                continue
-            self._retry.pop(key, None)
-            self.start_record(a)
+        pending = []
+        with self._lock:
+            for key, r in list(self._retry.items()):
+                if not r.get("next") or now < r["next"]:
+                    continue
+                a = next((x for x in self.anchors if x.key == key), None)
+                if (a is None or not a.live or not a.monitoring or self._stop.is_set()
+                        or not getattr(a, "_want_record", False)):
+                    self._retry.pop(key, None)
+                    self._resume.pop(key, None)
+                    continue
+                r["next"] = 0
+                pending.append((a, self._epoch))
+        for a, epoch in pending:
+            self.start_record(a, _automatic=True, _intent_epoch=epoch)
 
     def sync_tasks(self):
         """轻量同步（界面每秒调用）：任务结束时按同一套规则收尾并续录。"""
