@@ -71,7 +71,7 @@ CHECK_GROUPS: tuple[dict[str, Any], ...] = (
         "key": "art_type",
         "label": "作品类型",
         "single": True,
-        "items": ("曲绘/插画", "封面设计", "海报", "其他"),
+        "items": ("曲绘/插画", "封面设计", "海报", "小程序", "Wiki", "其他"),
     },
     {
         "key": "sample_format",
@@ -191,6 +191,8 @@ ART_TYPE_USAGE: dict[str, str] = {
     "曲绘/插画": "内部存档展示、网络宣发、非盈利无料；用于曲绘/插画作品在数据库条目中的展示与署名呈现。",
     "封面设计": "内部存档展示、网络宣发、非盈利无料；用于封面设计作品在数据库条目、宣发物料中的排版展示。",
     "海报": "内部存档展示、网络宣发、非盈利无料；用于海报类作品在活动宣发与条目展示中的呈现。",
+    "小程序": "内部存档展示、网络宣发、非盈利无料；用于小程序项目及相关资料在协议约定范围内的展示与署名呈现。",
+    "Wiki": "内部存档展示、网络宣发、非盈利无料；用于 Wiki 项目及相关内容在协议约定范围内的展示与署名呈现。",
 }
 DEFAULT_USAGE = (
     "内部存档展示、网络宣发、非盈利无料；不含商业使用、改编、二次创作、"
@@ -200,8 +202,11 @@ ART_TYPE_SUBTITLE = {
     "曲绘/插画": "曲绘 / 插画作品 · 二级分发授权",
     "封面设计": "封面设计作品 · 二级分发授权",
     "海报": "海报作品 · 二级分发授权",
+    "小程序": "小程序 · 二级分发授权",
+    "Wiki": "Wiki · 二级分发授权",
 }
 DEFAULT_SUBTITLE = "美工作品 · 二级分发授权"
+_VISUAL_ART_TYPES = frozenset(("曲绘/插画", "封面设计", "海报"))
 
 # 认证号 / 协议编号 / 证书编号格式
 # 内部认证号：FMJJ-DB-ART-<年份>-<6 位序号>-<8 位校验哈希>
@@ -246,6 +251,22 @@ def _clean(value: str | None) -> str:
 def _meaningful(value: str) -> bool:
     """值里至少有一个文字/数字，排除只剩符号、复选框与括号的占位。"""
     return bool(value) and not _SYMBOL_ONLY_RE.match(value) and bool(_MEANINGFUL_RE.search(value))
+
+
+def normalize_art_type(art_type: str, other: str = "") -> tuple[str, str]:
+    """统一预设与自由类型；沿用「其他 + 说明」存储，兼容旧记录。"""
+    value, detail = _clean(art_type), _clean(other)
+    if not _meaningful(value) or any(mark in value for mark in _ALL_MARKS):
+        return "", detail
+    custom = re.fullmatch(r"(?:其他|自定义(?:类型)?)(?:[：:]|\s)\s*(.*)", value)
+    if custom:
+        return "其他", detail or _clean(custom.group(1))
+    if value in ("其他", "自定义", "自定义类型"):
+        return "其他", detail
+    for option in CHECK_GROUP_BY_KEY["art_type"]["items"]:
+        if value.casefold() == option.casefold():
+            return option, detail
+    return "其他", value
 
 
 def _line_value(text: str, label: str, *, allow_checked: bool = True) -> str:
@@ -341,7 +362,8 @@ def _match_checks(text: str, group: Mapping[str, Any]) -> tuple[list[str], dict[
         # 「其他」要带冒号才匹配，避免吃掉「其他约定标识」这类同前缀项
         tail = r"\s*[：:]" if item == "其他" else r"[^\n：:]*[：:]?"
         pattern = re.compile(
-            r"[" + _ALL_MARKS + r"]\s*" + re.escape(item) + tail + r"[ \t　]*([^\n]*)"
+            r"[" + _ALL_MARKS + r"]\s*" + re.escape(item) + tail + r"[ \t　]*([^\n]*)",
+            re.IGNORECASE if group["key"] == "art_type" else 0,
         )
         for match in pattern.finditer(text):
             mark_match = re.search("[" + _ALL_MARKS + r"]", match.group(0))
@@ -440,6 +462,8 @@ class CertificateData:
             kwargs[item.name] = bool(value) if isinstance(default, bool) else str(value or "")
         kwargs["licensee"] = kwargs.get("licensee") or DEFAULT_LICENSEE
         kwargs["status"] = kwargs.get("status") or "有效"
+        kwargs["art_type"], kwargs["art_type_other"] = normalize_art_type(
+            kwargs.get("art_type", ""), kwargs.get("art_type_other", ""))
         return cls(
             **kwargs,
             watermark_items=[str(item) for item in data.get("watermark_items") or []],
@@ -453,17 +477,26 @@ class CertificateData:
     # ---------- 派生字段 ----------
 
     def effective_type(self) -> str:
-        if self.art_type == "其他":
-            return _clean(self.art_type_other) or "其他"
-        return self.art_type
+        art_type, other = normalize_art_type(self.art_type, self.art_type_other)
+        return (other or "其他") if art_type == "其他" else art_type
 
     def effective_usage(self) -> str:
         if _clean(self.usage_note):
             return _clean(self.usage_note)
-        return ART_TYPE_USAGE.get(self.art_type, DEFAULT_USAGE)
+        art_type, _other = normalize_art_type(self.art_type, self.art_type_other)
+        return ART_TYPE_USAGE.get(art_type, DEFAULT_USAGE)
 
     def subtitle(self) -> str:
-        return ART_TYPE_SUBTITLE.get(self.art_type, DEFAULT_SUBTITLE)
+        art_type = self.cert_type_text()
+        return ART_TYPE_SUBTITLE.get(art_type, f"{art_type} · 二级分发授权"
+                                     if art_type else DEFAULT_SUBTITLE)
+
+    def work_kind_text(self) -> str:
+        art_type = self.effective_type()
+        return "美工作品" if not art_type or art_type in _VISUAL_ART_TYPES else "作品/项目"
+
+    def author_role_text(self) -> str:
+        return "授权方（美工老师）" if self.work_kind_text() == "美工作品" else "授权方"
 
     def period_text(self) -> str:
         start, end = self.cert_period_start_text(), self.cert_period_end_text()
@@ -745,10 +778,27 @@ def parse_document(text: str, source: str = "粘贴文本") -> ParseResult:
     fields.period_start = period_start
     fields.period_end = period_end
 
+    # 作品类型限定在本字段及紧随其后的勾选行，避免其他分组的「其他」抢占。
+    art_type_match = re.search(
+        r"^[ \t　]*(?:\d+(?:\.\d+)*[.、]?[ \t　]*)?"
+        r"作品类型(?:[（(]勾选[）)])?[ \t　]*[：:][ \t　]*([^\n]*)",
+        body, re.MULTILINE)
+    art_type_text = body
+    if art_type_match:
+        art_type_lines = [art_type_match.group(1)]
+        for line in body[art_type_match.end():].splitlines():
+            if not line.strip():
+                continue
+            if not re.match(r"^[ \t　]*[" + _ALL_MARKS + r"]", line):
+                break
+            art_type_lines.append(line)
+        art_type_text = "\n".join(art_type_lines)
+
     checks: dict[str, list[str]] = {}
     check_values: dict[str, str] = {}
     for group in CHECK_GROUPS:
-        selected, values = _match_checks(body, group)
+        selected, values = _match_checks(
+            art_type_text if group["key"] == "art_type" else body, group)
         checks[group["key"]] = selected
         # 键带组名前缀：各组的「其他」不会互相串值
         check_values.update({f"{group['key']}.{item}": value for item, value in values.items()})
@@ -775,33 +825,26 @@ def parse_document(text: str, source: str = "粘贴文本") -> ParseResult:
         "watermark_items.内部认证号", "")
     fields.wm_other = fields.wm_other or check_values.get("watermark_items.其他约定标识", "")
 
-    # 作品类型有值但没有匹配到勾选时，按「作品类型：xxx」的明确写法兜底；
-    # 空白模板里所有候选词都会出现，不能按关键词猜，否则会误判成第一项。
+    # 只读明确标签后的填写值，不从空白模板的候选词猜选项。
+    fields.art_type_other = _line_value(body, "作品类型其他说明")
     if not fields.art_type:
-        type_line = ""
-        match = re.search(r"作品类型[^\n]*", body)
-        if match:
-            type_line = match.group(0)
-        for candidate in ART_TYPE_USAGE:
-            if re.search(r"作品类型[^\n：:]*[：:][ \t　]*" + re.escape(candidate), type_line):
-                fields.art_type = candidate
-                break
+        if art_type_match and not re.search(
+                r"[_＿]{2,}|〔[^〕]*〕", art_type_match.group(1)):
+            fields.art_type, fields.art_type_other = normalize_art_type(
+                art_type_match.group(1), fields.art_type_other)
     if not fields.art_type:
         notes.append("作品类型未勾选，请在复核区手动选择")
 
-    # 文本框里的其他类型
+    # 自定义说明来自作品类型这一组，不串用其他组的「其他」。
     if fields.art_type == "其他":
-        other = check_values.get("art_type.其他") or ""
-        if not other:
-            type_line = ""
-            match = re.search(r"作品类型[^\n]*", body)
-            if match:
-                type_line = match.group(0)
-            match = re.search(r"其他[：:][ \t　]*([^\n□☑☒■]+)", type_line)
-            if match:
-                other = _clean(match.group(1))
+        other = fields.art_type_other or check_values.get("art_type.其他", "")
+        other = _clean(re.split("[" + _ALL_MARKS + "]", other)[0])
         if _meaningful(other):
             fields.art_type_other = other
+            check_values["art_type.其他"] = other
+    if fields.art_type:
+        checks["art_type"] = [fields.art_type]
+    fields.check_values = dict(check_values)
 
     if not fields.title:
         notes.append("未匹配到作品标题")
@@ -875,6 +918,11 @@ def parse_spreadsheet(path: str | Path) -> ParseResult:
     for name, text in load_spreadsheet_rows(path):
         if name in LABEL_CHOICES:
             group_key, attribute = LABEL_CHOICES[name]
+            if group_key == "art_type":
+                value, detail = normalize_art_type(text, fields.art_type_other)
+                fields.art_type, fields.art_type_other = value, detail
+                checks[group_key] = [value] if value else []
+                continue
             options = CHECK_GROUP_BY_KEY[group_key]["items"]
             value = _match_option(text, options)
             if value:
@@ -901,6 +949,8 @@ def parse_spreadsheet(path: str | Path) -> ParseResult:
         attribute = LABEL_FIELDS.get(name)
         if not attribute:
             continue
+        if attribute == "art_type_other" and not text:
+            continue  # 空白说明行不清掉从「作品类型：其他：xxx」解析出的名称
         if name in ("授权期限起始日", "授权期限届满日", "授权方确认日期",
                     "被授权方确认日期", "续签至", "签发日期",
                     "证书载明授权期限起始日", "证书载明授权期限届满日"):
@@ -915,6 +965,8 @@ def parse_spreadsheet(path: str | Path) -> ParseResult:
 
     fields.usage_places = usage_places
     fields.watermark_items = watermark_items
+    if fields.art_type == "其他" and fields.art_type_other:
+        check_values["art_type.其他"] = fields.art_type_other
     fields.check_values = check_values
     checks["usage_places"] = usage_places
 
@@ -966,8 +1018,11 @@ def missing_fields(data: CertificateData) -> list[str]:
         ("period_end", "授权截止日期"),
     )
     missing = [label for key, label in required if not _clean(getattr(data, key))]
-    if not data.art_type:
+    art_type, art_type_other = normalize_art_type(data.art_type, data.art_type_other)
+    if not art_type:
         missing.append("作品类型")
+    elif art_type == "其他" and not art_type_other:
+        missing.append("自定义类型")
     if data.status == "已续签" and not _clean(data.renew_until):
         missing.append("续签至日期")
     return missing
@@ -1002,6 +1057,11 @@ def required_missing(data: CertificateData) -> list[tuple[str, str]]:
         (key, label) for key, label in REQUIRED_FIELDS
         if not _clean(str(getattr(data, key, "") or ""))
     ]
+    art_type, art_type_other = normalize_art_type(data.art_type, data.art_type_other)
+    if not art_type and ("art_type", "作品类型") not in missing:
+        missing.append(("art_type", "作品类型"))
+    elif art_type == "其他" and not art_type_other:
+        missing.append(("art_type_other", "自定义类型"))
     if data.status == "已续签" and not _clean(data.renew_until):
         missing.append(("renew_until", "续签至"))
     return missing
@@ -1296,10 +1356,8 @@ def render_certificate_page(data: CertificateData) -> Image.Image:
               font=work_font, fill=INK, anchor="mm")
 
     # ---- 类型胶囊 ----
-    chip_text = data.subtitle()
-    if data.cert_type_text() == "其他" and _clean(data.art_type_other):
-        chip_text = f"{data.art_type_other} · 二级分发授权"
     chip_font = _font(25)
+    chip_text = _ellipsize(draw, data.subtitle(), chip_font, PAGE_W - 676)
     chip_w = _text_width(draw, chip_text, chip_font) + 76
     chip_box = (cx - chip_w / 2, 858, cx + chip_w / 2, 922)
     draw.rounded_rectangle(chip_box, radius=32, fill=PAPER_EDGE, outline=GOLD_LIGHT, width=2)
@@ -1314,7 +1372,7 @@ def render_certificate_page(data: CertificateData) -> Image.Image:
     draw.line([(grid_left + 10, mid_y), (grid_right - 10, mid_y)], fill=LINE, width=2)
 
     cells = (
-        ("授权方（美工老师）", data.cert_author_text() or "—"),
+        (data.author_role_text(), data.cert_author_text() or "—"),
         ("主要设计人", data.cert_lead_text() or "—"),
         ("协作设计人", data.cert_co_text() or "未填写"),
         ("被授权方", data.licensee or DEFAULT_LICENSEE),
@@ -1335,7 +1393,7 @@ def render_certificate_page(data: CertificateData) -> Image.Image:
     tier_label_y = 1420
     _tracked_text(draw, cx, tier_label_y, "分 发 层 级", _font(20), GOLD, tracking=5)
     tiers = (
-        ("一级分发方", "授权方（美工老师）", "著作权人 / 有权授权人"),
+        ("一级分发方", data.author_role_text(), "著作权人 / 有权授权人"),
         ("二级分发方", "数据汇总库管理组", "本协议项下经授权"),
         ("三级分发方", "其他第三方", "须经授权方书面同意"),
     )
@@ -1580,7 +1638,9 @@ def render_image_page(data: CertificateData, images: Sequence[str | Path]) -> Im
 
     sub_parts = [part for part in (data.cert_title_text(), data.cert_type_text(),
                                   data.archive_no) if part]
-    draw.text((cx, 508), "　·　".join(sub_parts), font=_font(24), fill=INK_SOFT, anchor="mm")
+    sub_font = _font(24)
+    draw.text((cx, 508), _ellipsize(draw, "　·　".join(sub_parts), sub_font, PAGE_W - 600),
+              font=sub_font, fill=INK_SOFT, anchor="mm")
     if _clean(data.credit_note):
         draw.text((cx, 552), f"署名写法：{data.credit_note}", font=_font(21),
                   fill=GOLD, anchor="mm")
@@ -1769,7 +1829,7 @@ def _agreement_values(data: CertificateData) -> dict[str, str]:
     def mark(flag: bool) -> str:
         return "☑" if flag else "□"
 
-    art_type = data.art_type
+    art_type, art_type_other = normalize_art_type(data.art_type, data.art_type_other)
     sample_format = data.sample_format
     usage_places = set(data.usage_places)
     watermark_items = set(data.watermark_items)
@@ -1782,10 +1842,14 @@ def _agreement_values(data: CertificateData) -> dict[str, str]:
         "contact_person": _clean(data.contact_person),
         "title": data.cert_title_text(),
         "project_name": _clean(data.project_name),
-        "art_type_other": _clean(data.art_type_other) if art_type == "其他" else "",
+        "work_kind": data.work_kind_text(),
+        "author_role": data.author_role_text(),
+        "art_type_other": art_type_other if art_type == "其他" else "",
         "chk_art_illust": mark(art_type == "曲绘/插画"),
         "chk_art_cover": mark(art_type == "封面设计"),
         "chk_art_poster": mark(art_type == "海报"),
+        "chk_art_miniapp": mark(art_type == "小程序"),
+        "chk_art_wiki": mark(art_type == "Wiki"),
         "chk_art_other": mark(art_type == "其他"),
         "period_start": data.cert_period_start_text(),
         "period_end": data.cert_period_end_text(),

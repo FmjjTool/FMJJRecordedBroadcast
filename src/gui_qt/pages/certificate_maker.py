@@ -86,7 +86,7 @@ _CERT_FIELDS = (
     ("cert_period_end", "载明届满日", "留空同授权截止"),
 )
 _OTHER_EDITS = {
-    "art_type": ("art_type_other", "其他类型", "勾选「其他」时填写"),
+    "art_type": ("art_type_other", "自定义类型", "选择「其他」后填写，如网站、文档、音频"),
     "sample_format": ("sample_other", "其他格式", "样本格式选「其他」时填写"),
     "image_format": ("image_other", "其他格式", "图片格式选「其他」时填写"),
     "usage_places": ("usage_other", "其他位置", "使用位置选「其他」时填写具体位置"),
@@ -122,10 +122,10 @@ def _invalid_qss() -> str:
 
 def _field_label(text: str, key: str = "") -> QLabel:
     """必填字段标签：红色 * 标记；自动回落的字段提示「留空自动带出」。"""
-    if key in _REQUIRED_KEYS:
+    if key in _REQUIRED_KEYS or key == "art_type_other":
         label = QLabel(f'{text} <span style="color:{_danger()};">*</span>')
         label.setTextFormat(Qt.RichText)
-        label.setToolTip("必填项")
+        label.setToolTip("选择「其他」时必填" if key == "art_type_other" else "必填项")
         return label
     if key in _AUTO_REQUIRED_KEYS:
         label = QLabel(f'{text} <span style="color:{_danger()};">*</span>')
@@ -792,7 +792,7 @@ class CertificateMakerPage(BasePage):
                 if other_spec:
                     field_key, label, placeholder = other_spec
                     other_row = QHBoxLayout()
-                    other_row.addWidget(QLabel(label))
+                    other_row.addWidget(_field_label(label, field_key))
                     edit = QLineEdit()
                     edit.setPlaceholderText(placeholder)
                     edit.setEnabled(False)
@@ -1062,6 +1062,7 @@ class CertificateMakerPage(BasePage):
                 widgets[key] = box
         if "renew_until" in self.date_edits:
             widgets["renew_until"] = self.date_edits["renew_until"]
+        widgets["art_type_other"] = self.art_type_other
         return widgets
 
     def _set_invalid(self, widget: QWidget, invalid: bool) -> None:

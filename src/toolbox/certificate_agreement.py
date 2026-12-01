@@ -11,13 +11,13 @@ from typing import Mapping
 
 BLANK = "________"
 
-_TEMPLATE = """封茗囧菌数据汇总库·美工作品授权与二级分发协议
+_TEMPLATE = """封茗囧菌数据汇总库·{work_kind}授权与二级分发协议
 （单作品·内部认证）
 
 内部认证号：{archive_no}
 协议编号：{license_no}
 
-授权方（美工老师）
+{author_role}
 
 姓名 / 圈名：{author_name}
 联系方式（常用邮箱）：{author_contact}
@@ -27,13 +27,13 @@ _TEMPLATE = """封茗囧菌数据汇总库·美工作品授权与二级分发协
 管理组代表 / 负责人：{manager_rep}
 对接人：{contact_person}
 
-鉴于双方共同维护封茗囧菌相关资料环境，并在数据汇总库内部协作框架下就单件美工作品的使用与分发达成一致，特订立本协议。
+鉴于双方共同维护封茗囧菌相关资料环境，并在数据汇总库内部协作框架下就单件{work_kind}的使用与分发达成一致，特订立本协议。
 
 第一条 授权作品信息
 
 1.1 作品标题：{title}
 
-1.2 作品类型（勾选）：{chk_art_illust} 曲绘/插画 {chk_art_cover} 封面设计 {chk_art_poster} 海报 {chk_art_other} 其他：{art_type_other}
+1.2 作品类型（勾选）：{chk_art_illust} 曲绘/插画 {chk_art_cover} 封面设计 {chk_art_poster} 海报 {chk_art_miniapp} 小程序 {chk_art_wiki} Wiki {chk_art_other} 其他：{art_type_other}
 
 1.3 作品对应的歌曲/项目名称（如有）：{project_name}
 
@@ -43,7 +43,7 @@ _TEMPLATE = """封茗囧菌数据汇总库·美工作品授权与二级分发协
 
 2.1 双方确认本协议项下的分发层级如下：
 
-（1）一级分发方：授权方（美工老师），系授权作品的著作权人或有权授权人，对授权作品享有基础解释权；
+（1）一级分发方：{author_role}，系授权作品的著作权人或有权授权人，对授权作品享有基础解释权；
 
 （2）二级分发方：封茗囧菌数据汇总库管理组，系本协议项下经授权方授权的二级分发方；
 
