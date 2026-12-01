@@ -204,85 +204,34 @@ def _set_creation_time_windows(path: str, creation_time: float):
 
 
 # ==================== FFmpeg / FFprobe 定位 ====================
-# PATH / 捆绑 / 自定义 / 受控安装目录均为候选，不构成信任；每次复验固定包。
+# 来源选择及启动前校验统一由 media_runtime 维护，避免 PATH 与设置口径分叉。
 
 _ffmpeg_cache = {}
 
 
-def _app_root() -> Path:
-    """程序根目录：打包态 = exe 所在目录；源码态 = 仓库根（本文件上两级）。"""
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parents[2]
-
-
-def _bundled_binary(name: str) -> str:
-    """程序目录里自带的 ffmpeg / ffprobe（放在根目录、bin/、ffmpeg/bin/ 均可）。"""
-    if sys.platform == "win32" and not name.lower().endswith(".exe"):
-        name += ".exe"
-    root = _app_root()
-    for rel in (name, f"bin/{name}", f"ffmpeg/bin/{name}", f"ffmpeg/{name}"):
-        cand = root / rel
-        if cand.is_file():
-            return str(cand)
-    return ""
-
-
-def _custom_ffmpeg_location() -> str:
-    """全局设置里用户指定的 FFmpeg 位置（未配置返回 ""）。"""
+def _find_verified_media(name: str, *, strict=False) -> str:
+    from .component_trust import ComponentTrustError
+    from .media_runtime import media_executable_candidates, verify_media_executable
     try:
-        return str(load_convert_config().get("ffmpeg_path", "") or "").strip()
-    except Exception:
+        candidates = media_executable_candidates(probe=name == "ffprobe")
+        if not candidates:
+            raise FileNotFoundError("未找到可用的 FFmpeg / FFprobe")
+        # 来源已由统一策略选定；校验失败不能静默切换其它版本。
+        return verify_media_executable(candidates[0], probe=name == "ffprobe")
+    except (ComponentTrustError, FileNotFoundError):
+        if strict:
+            raise
         return ""
 
 
-def _custom_ffmpeg_candidates() -> list:
-    """自定义位置展开成 ffmpeg 候选：目录 → 拼 ffmpeg(.exe)；否则视为 exe 路径本身。"""
-    raw = _custom_ffmpeg_location()
-    if not raw:
-        return []
-    if os.path.isdir(raw):
-        name = "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg"
-        return [os.path.join(raw, name)]
-    return [raw]
+def find_ffmpeg_exe(*, strict=False) -> str:
+    """Return a checked absolute local/managed path; strict mode preserves errors."""
+    return _find_verified_media("ffmpeg", strict=strict)
 
 
-def _managed_ffmpeg_candidates(name: str) -> list:
-    from .component_assets import FFMPEG_ARCHIVE
-    base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA")
-    if not base or not Path(base).is_absolute():
-        return []
-    return [str(Path(base) / "FengMingToolbox" / "ffmpeg" /
-                FFMPEG_ARCHIVE.version / "bin" / (name + ".exe"))]
-
-
-def _find_verified_media(name: str) -> str:
-    from .media_runtime import verify_media_executable
-    candidates = [shutil.which(name), _bundled_binary(name)]
-    for candidate in _custom_ffmpeg_candidates():
-        candidates.append(candidate if name == "ffmpeg" else
-                          str(Path(candidate).parent / "ffprobe.exe"))
-    candidates.extend(_managed_ffmpeg_candidates(name))
-    seen = set()
-    for candidate in candidates:
-        if not candidate or candidate in seen:
-            continue
-        seen.add(candidate)
-        try:
-            return verify_media_executable(candidate, probe=name == "ffprobe")
-        except Exception:
-            continue
-    return ""
-
-
-def find_ffmpeg_exe() -> str:
-    """Return a freshly authenticated FFmpeg path, or empty when proof is missing."""
-    return _find_verified_media("ffmpeg")
-
-
-def find_ffprobe_exe() -> str:
-    """Return a freshly authenticated FFprobe path; never fall back to a name."""
-    return _find_verified_media("ffprobe")
+def find_ffprobe_exe(*, strict=False) -> str:
+    """Return a checked FFprobe path; never fall back to a bare command name."""
+    return _find_verified_media("ffprobe", strict=strict)
 
 
 def invalidate_ffmpeg_cache():

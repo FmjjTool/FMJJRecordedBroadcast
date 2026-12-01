@@ -374,19 +374,22 @@ class GlobalSettingsPage(BasePage):
         card.toggle_button.toggled.connect(
             lambda _expanded: QTimer.singleShot(0, self.scroll.sync_content))
 
-        # FFmpeg 位置（可选；系统 PATH 优先，未找到时才用这里指定的位置）
+        # FFmpeg 位置（可选；明确指定时优先使用，留空才检测系统 PATH）
         ff_row = QHBoxLayout()
         self.ffmpeg_entry = QLineEdit()
         self.ffmpeg_entry.setPlaceholderText(
-            "仅使用已校验固定版本；可填受控安装目录或 ffmpeg.exe 完整路径")
+            "留空检测系统 PATH，或填写本机 FFmpeg 目录 / ffmpeg.exe 完整路径")
         ff_row.addWidget(self.ffmpeg_entry, 1)
-        ff_row.addWidget(self._btn("浏览...", self._browse_ffmpeg))
-        ff_row.addWidget(self._btn("保存", self._save_ffmpeg))
+        self.ffmpeg_browse_btn = self._btn("浏览...", self._browse_ffmpeg)
+        ff_row.addWidget(self.ffmpeg_browse_btn)
+        self.ffmpeg_save_btn = self._btn("保存", self._save_ffmpeg)
+        ff_row.addWidget(self.ffmpeg_save_btn)
         card.content_layout.addLayout(ff_row)
         self.ffmpeg_status = QLabel("")
         self.ffmpeg_status.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         self.ffmpeg_status.setWordWrap(True)
         card.content_layout.addWidget(self.ffmpeg_status)
+        self._create_ffmpeg_progress(card.content_layout)
 
         # 检测依赖与其他强依赖：缺失项标红 + 快捷下载按钮
         dep_head = QHBoxLayout()
@@ -447,6 +450,8 @@ class GlobalSettingsPage(BasePage):
         self._skel_timer.timeout.connect(self._pulse_dep_skeleton)
         self._ffmpeg_ok = None     # FFmpeg 可用性缓存（None = 未检测）
         self._ffmpeg_installing = False  # 一键下载进行中（防重复点击）
+        self._ffmpeg_cancel = None
+        self._ffmpeg_status_generation = 0
         self._dep_downloading = False    # 组件下载进行中（防重复点击）
         self.local_llm_panel = LocalLlmComponentsPanel(
             app,
@@ -740,9 +745,10 @@ class GlobalSettingsPage(BasePage):
         self.on_hide()
         self.local_llm_panel.cancel()
         self._cancel_pip_install()
+        self._cancel_ffmpeg_install()
 
     def has_active_tasks(self):
-        return self._dep_downloading or self.local_llm_panel.is_busy()
+        return self._ffmpeg_installing or self._dep_downloading or self.local_llm_panel.is_busy()
 
     def _set_local_llm_busy(self, busy):
         self._dep_downloading = bool(busy)
@@ -1349,17 +1355,44 @@ class GlobalSettingsPage(BasePage):
     # ---- FFmpeg 位置 ----
 
     def _update_ffmpeg_status(self):
-        invalidate_ffmpeg_cache()
-        exe = find_ffmpeg_exe()
-        if not exe:
-            self.ffmpeg_status.setText(
-                "FFmpeg 未通过固定版本校验：媒体处理不可用，"
-                "请在运行环境与组件中安装固定版本，并保留校验用安装包")
-            self.ffmpeg_status.setStyleSheet("color: palette(bright-text); font-size: 11px;")
+        if self._ffmpeg_installing:
             return
-        from toolbox.component_assets import FFMPEG_ARCHIVE
-        self.ffmpeg_status.setText(f"已校验固定 FFmpeg 版本：{FFMPEG_ARCHIVE.version}")
-        self.ffmpeg_status.setStyleSheet("color: palette(link-visited); font-size: 11px;")
+        self._ffmpeg_status_generation += 1
+        generation = self._ffmpeg_status_generation
+        self.ffmpeg_status.setText("正在检测 FFmpeg…")
+        self.ffmpeg_status.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
+
+        def work():
+            from toolbox.component_trust import ComponentTrustError
+            from toolbox.media_runtime import media_executable_source
+            try:
+                invalidate_ffmpeg_cache()
+                exe = find_ffmpeg_exe(strict=True)
+                ok, version, _head = self._probe_tool(exe)
+                if not ok:
+                    raise ComponentTrustError("运行检查失败，请检查运行环境或重新选择本机程序")
+                source = media_executable_source(exe)
+                if source == "managed":
+                    return True, f"受管 FFmpeg 已通过完整性校验 · 版本 {version}"
+                return True, f"本机 FFmpeg 可用 · 版本 {version} · {exe}"
+            except FileNotFoundError:
+                return False, "未找到 FFmpeg：请设置本机程序位置，或使用下方的一键下载"
+            except ComponentTrustError as exc:
+                return False, f"FFmpeg 检查未通过：{exc}"
+
+        def done(result, err):
+            if generation != self._ffmpeg_status_generation or self._ffmpeg_installing:
+                return
+            ok, message = result if not err and result else (
+                False, "FFmpeg 检测失败：请检查本机程序位置后重试")
+            self.ffmpeg_status.setText(message)
+            color = "link-visited" if ok else "bright-text"
+            self.ffmpeg_status.setStyleSheet(f"color: palette({color}); font-size: 11px;")
+
+        try:
+            run_bg(work, done)
+        except Exception:
+            done(None, "检测任务未能启动")
 
     def _browse_ffmpeg(self):
         d = QFileDialog.getExistingDirectory(
@@ -1667,7 +1700,8 @@ class GlobalSettingsPage(BasePage):
                 self._DEPENDENCIES, results):
             # 三种状态：已安装 / 缺失（必装，标红）/ 可选（未装，中性色）
             # FULL 版内置项显示「已内置」，与用户自行安装区分
-            bundled = (key in self._FULL_BUNDLED and ok
+            # 本机 FFmpeg 的来源由后台检测确认，不凭 FULL 版本误标为内置。
+            bundled = (key not in ("ffmpeg", "ffprobe") and key in self._FULL_BUNDLED and ok
                        and edition.is_full())
             if ok:
                 mark_text = "已内置" if bundled else "已安装"
@@ -1708,11 +1742,7 @@ class GlobalSettingsPage(BasePage):
             ver_lbl.setStyleSheet(
                 "color: palette(placeholder-text); font-size: 11px; background: transparent; border: none;")
             ver_lbl.setFixedWidth(180)
-            if key in ("ffmpeg", "ffprobe"):
-                exe = find_ffmpeg_exe() if key == "ffmpeg" else find_ffprobe_exe()
-                if exe not in ("ffmpeg", "ffprobe"):
-                    ver_lbl.setToolTip(f"位置: {exe}")
-            elif key == "douyin_sign":
+            if key == "douyin_sign":
                 try:
                     import multi_downloader as _md
                     ver_lbl.setToolTip(f"node 位置: {_md._find_node()}")
@@ -1882,14 +1912,14 @@ class GlobalSettingsPage(BasePage):
         避免整行截断后出现 "…Copyright (c) 2" 这类残缺串。
         """
         try:
-            from toolbox.media_runtime import verify_media_executable
+            from toolbox.media_runtime import verify_media_executable, media_process_environment
             from toolbox.subprocess_guard import run
             name = Path(exe).name.lower()
             if name not in ("ffmpeg.exe", "ffprobe.exe"):
                 return False, "", ""
             verified = verify_media_executable(exe, probe=name == "ffprobe.exe")
             r = run([verified, "-version"], capture_output=True, timeout=3, text=True,
-                    max_output_bytes=64 * 1024, check=True)
+                    max_output_bytes=64 * 1024, check=True, env=media_process_environment())
         except Exception:
             return False, "", ""
         if r.returncode != 0:
@@ -2364,39 +2394,118 @@ class GlobalSettingsPage(BasePage):
         base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
         return Path(base) / "FengMingToolbox" / "ffmpeg" / "9.1" / "bin"
 
+    def _create_ffmpeg_progress(self, layout):
+        self.ffmpeg_feedback = QWidget(self)
+        controls = QHBoxLayout(self.ffmpeg_feedback)
+        controls.setContentsMargins(0, 0, 0, 0)
+        controls.setSpacing(8)
+        self.ffmpeg_progress = QProgressBar()
+        self.ffmpeg_progress.setFixedHeight(16)
+        self.ffmpeg_progress.setTextVisible(False)
+        self.ffmpeg_progress.setRange(0, 100)
+        self.ffmpeg_progress.setValue(0)
+        controls.addWidget(self.ffmpeg_progress, 1)
+        self.ffmpeg_cancel_btn = QPushButton("取消")
+        self.ffmpeg_cancel_btn.clicked.connect(self._cancel_ffmpeg_install)
+        controls.addWidget(self.ffmpeg_cancel_btn)
+        self.ffmpeg_feedback.hide()
+        layout.addWidget(self.ffmpeg_feedback)
+
+    def _cancel_ffmpeg_install(self):
+        if self._ffmpeg_installing and self._ffmpeg_cancel is not None:
+            self._ffmpeg_cancel.set()
+            self.ffmpeg_cancel_btn.setEnabled(False)
+            self.ffmpeg_status.setText("正在取消 FFmpeg 下载或安装…")
+
+    def _apply_ffmpeg_progress(self, cancel, done, total):
+        if (not self._ffmpeg_installing or self._ffmpeg_cancel is not cancel
+                or cancel.is_set()):
+            return
+        if type(done) is not int or type(total) is not int or total <= 0:
+            self.ffmpeg_progress.setRange(0, 0)
+            self.ffmpeg_status.setText("正在下载 FFmpeg…")
+            return
+        done = max(0, min(done, total))
+        sizes = f"{format_size(done)} / {format_size(total)}"
+        if done == total:
+            self.ffmpeg_progress.setRange(0, 0)
+            self.ffmpeg_status.setText(f"FFmpeg 下载已完成（{sizes}），正在校验与安装…")
+        else:
+            percent = done * 100 // total
+            self.ffmpeg_progress.setRange(0, 100)
+            self.ffmpeg_progress.setValue(percent)
+            self.ffmpeg_status.setText(f"正在下载 FFmpeg：{percent}% · {sizes}")
+
     def _install_ffmpeg(self):
         """一键下载官方 FFmpeg 构建，解压 ffmpeg/ffprobe 后自动写回「FFmpeg 位置」。
 
         下载源是 ffmpeg.org 下载页指向的 Windows 官方构建站（gyan.dev）的
         固定 9.1 essentials 包；两个 exe 完整性通过后整组发布到新版本目录。
         """
-        if self._ffmpeg_installing:
+        if self._ffmpeg_installing or self._dep_downloading:
             return
         target = self._ffmpeg_install_dir()
         self._ffmpeg_installing = True
-        self.ffmpeg_status.setText("正在下载 FFmpeg（约 110MB，请保持网络畅通）…")
+        self._ffmpeg_status_generation += 1
+        cancel = self._ffmpeg_cancel = threading.Event()
+        self.ffmpeg_progress.setRange(0, 0)
+        self.ffmpeg_progress.setValue(0)
+        self.ffmpeg_cancel_btn.setEnabled(True)
+        self.ffmpeg_entry.setEnabled(False)
+        self.ffmpeg_browse_btn.setEnabled(False)
+        self.ffmpeg_save_btn.setEnabled(False)
+        self.ffmpeg_feedback.show()
+        self._sync_dependency_busy()
+        self.scroll.sync_content()
+        self.ffmpeg_status.setText("正在准备 FFmpeg 下载并校验现有安装包…")
         self.ffmpeg_status.setStyleSheet(
             "color: palette(placeholder-text); font-size: 11px;")
-        self.app.toast("开始下载 FFmpeg，完成后会自动配置", "info")
+        last_percent = [-1]
+
+        def progress(done, total):
+            percent = done * 100 // total if total else -1
+            if percent != last_percent[0] or done == total:
+                last_percent[0] = percent
+                post_to_main(lambda: self._apply_ffmpeg_progress(cancel, done, total))
 
         def work():
             from toolbox.component_install import install_ffmpeg
-            return install_ffmpeg(target)
+            from toolbox.component_trust import ComponentCancelled, ComponentTrustError
+            try:
+                result = install_ffmpeg(target, progress=progress, cancel=cancel)
+                return "success", result, ""
+            except ComponentCancelled:
+                return "cancelled", None, ""
+            except ComponentTrustError as exc:
+                return "failed", None, str(exc)
 
         def done(result, err):
             self._ffmpeg_installing = False
-            if err or result is None:
-                from toolbox.component_trust import ComponentTrustError
-                msg = str(err) if isinstance(err, ComponentTrustError) else "组件校验或安装失败"
+            self._ffmpeg_cancel = None
+            self.ffmpeg_cancel_btn.setEnabled(False)
+            self.ffmpeg_entry.setEnabled(True)
+            self.ffmpeg_browse_btn.setEnabled(True)
+            self.ffmpeg_save_btn.setEnabled(True)
+            self.ffmpeg_progress.setRange(0, 100)
+            self._sync_dependency_busy()
+            if not err and result and result[0] == "cancelled":
+                self.ffmpeg_status.setText("FFmpeg 下载或安装已取消，原有文件保持不变")
+                return
+            if err or not result or result[0] != "success":
+                msg = result[2] if not err and result else "组件下载、校验或安装失败"
                 self.ffmpeg_status.setText(
-                    f"一键下载失败：{msg}（可点「教程」手动安装）")
+                    f"FFmpeg 下载或安装失败：{msg}；可点击「一键下载」重试")
                 self.ffmpeg_status.setStyleSheet(
                     "color: palette(bright-text); font-size: 11px;")
-                self.app.toast("FFmpeg 下载失败，请看「教程」手动安装", "error")
                 return
-            self._apply_ffmpeg_dir(result)
+            self.ffmpeg_progress.setValue(100)
+            self.ffmpeg_feedback.hide()
+            self._apply_ffmpeg_dir(result[1])
 
-        run_bg(work, done)
+        try:
+            run_bg(work, done)
+        except Exception:
+            done(None, "组件下载任务未能启动")
 
     def _apply_ffmpeg_dir(self, target):
         """把一键下载的目录写进设置并刷新界面。"""
@@ -2420,12 +2529,13 @@ class GlobalSettingsPage(BasePage):
             "<br><code>%LOCALAPPDATA%\\FengMingToolbox\\ffmpeg\\9.1\\bin</code><br>"
             "并自动写入「FFmpeg 位置」，约 110MB，无需手动配置。<br><br>"
             "<b>已有工具</b><br>"
-            "路径存在或版本文字相同不能代替来源校验。未知来源、其它版本、"
-            "缺少原固定 ZIP 的程序不会执行，请使用本页固定版本安装入口。<br><br>"
+            "可在上方明确选择自己安装的 FFmpeg 目录或 ffmpeg.exe；留空时检测系统 PATH。"
+            "本机工具通过路径与程序检查后可使用，无需改装为内置固定版本。<br><br>"
             "<b>说明</b><br>"
             "· ffprobe 与 ffmpeg 在同一个包里，装好 ffmpeg 后 ffprobe 自动可用<br>"
-            "· PATH、捆绑和自定义位置都只作为候选，选择及执行前重新校验<br>"
-            "· 安装目录只保留这两个程序；缺少可信证明时不回退到其它程序")
+            "· 自定义位置优先；本机工具与受管下载分别标明来源，不混用校验结论<br>"
+            "· 一键下载的受管组件仍须通过固定包及程序完整性校验，请保留校验用安装包<br>"
+            "· 下载时显示进度与大小；下载后继续校验和安装，可点击「取消」停止")
         open_btn = box.addButton("打开官方下载页", QMessageBox.ActionRole)
         box.addButton("知道了", QMessageBox.AcceptRole)
         box.exec()

@@ -332,16 +332,39 @@ def main():
 
         def _probe_ffmpeg():
             with _startup_phase("检查媒体运行环境"):
-                # 与依赖检测、直播录制共用定位方式，支持包内与自定义位置。
+                # 与依赖检测、媒体执行共用来源校验和受控执行，禁止空路径启动。
                 from toolbox.utils import find_ffmpeg_exe
-                subprocess.run([find_ffmpeg_exe(), "-version"],
-                               capture_output=True, timeout=5, check=True)
+                from toolbox.media_runtime import media_process_environment
+                from toolbox.component_trust import ComponentTrustError
+                from toolbox.subprocess_guard import ProcessError, run
+                try:
+                    executable = find_ffmpeg_exe(strict=True)
+                    run([executable, "-version"], capture_output=True, timeout=5,
+                        max_output_bytes=64 * 1024, check=True,
+                        env=media_process_environment())
+                except FileNotFoundError:
+                    return "missing", ""
+                except ComponentTrustError as exc:
+                    return "trust", str(exc)
+                except ProcessError as exc:
+                    return exc.reason, ""
+                except Exception:
+                    return "failed", ""
+                return "ok", ""
 
         def _on_ffmpeg_checked(_result, err):
             # run_bg 的完成回调回到主线程，提示框及浏览器检查保持原顺序。
-            if err is not None:
-                reason = ("未找到可用的 FFmpeg。" if isinstance(err, FileNotFoundError)
-                          else "FFmpeg 运行检查未通过，可能无法启动或响应超时。")
+            # run_bg 将未捕获异常转成字符串；分类由 worker 返回，不能依赖 err 类型。
+            kind, detail = _result if _result is not None else ("failed", "")
+            if err is not None or kind != "ok":
+                if kind == "missing":
+                    reason = "未找到可用的 FFmpeg，请检查本地安装与路径设置。"
+                elif kind == "trust":
+                    reason = f"FFmpeg 路径或组件校验未通过：{detail}"
+                elif kind == "timeout":
+                    reason = "FFmpeg 运行检查超时。"
+                else:
+                    reason = "FFmpeg 运行检查失败，请检查本地程序是否可运行。"
                 QMessageBox.warning(
                     win, "媒体环境检查",
                     reason + "\n\n请到「全局设置 → 运行环境与组件」检查依赖及 FFmpeg 位置。"

@@ -25,7 +25,7 @@
 
 | 组件 | 包内位置 / 当前查找 | 构建与验收要求 |
 | --- | --- | --- |
-| FFmpeg / ffprobe | `bin/`；utils.py 当前 PATH → 程序目录（包根、bin、ffmpeg 等候选）→ 用户自定义 | 复制干净、许可证合规的 exe；干净环境确认无需系统 PATH |
+| FFmpeg / ffprobe | `bin/`；utils.py 当前明确自定义优先，留空时安全绝对 PATH → 程序目录（包根、bin、ffmpeg 等候选）→ 受管目录；选定来源校验失败不切换其它版本 | 本机自选工具与应用分发组件区分；捆绑 / 受管组件继续固定包校验，FULL 准备门禁不变；干净环境确认无需系统 PATH |
 | Playwright headless shell | `browsers/chromium_headless_shell-<rev>/`；frozen 且包内目录存在时 browsers_dir() 选包内，否则用户 LocalAppData | 只放 headless shell，不放完整 Chromium 或浏览器 profile；启动前设置 PLAYWRIGHT_BROWSERS_PATH |
 | 本地转写程序 | `models/whisper-faster.exe` | 从可信的纯程序文件准备，不整目录复制用户 models |
 | 转写模型 | `models/faster-whisper-base/`；build.py 的 `WHISPER_MODELS` 当前仅 base | 仅打指定 base；small/medium/large 按需，不因本机已下载而带入 |

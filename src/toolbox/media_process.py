@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 
 from .subprocess_guard import ProcessError, run
-from .media_runtime import verify_media_executable
+from .media_runtime import media_process_environment, verify_media_executable
 
 
 def _local_path(value, *, exists):
@@ -66,4 +66,5 @@ def run_media(cmd, *, probe=False, timeout=3600, **kwargs):
     command[0] = verify_media_executable(command[0], probe=probe)
     if not probe and '-nostdin' not in command:
         command.insert(1, '-nostdin')
+    kwargs['env'] = media_process_environment()
     return run(command, timeout=timeout, **kwargs)
