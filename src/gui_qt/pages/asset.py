@@ -57,6 +57,90 @@ from toolbox.asset_scan import append_scan_cache, scan_assets
 from toolbox.config_manager import load_convert_config, save_convert_config
 from toolbox.utils import PLATFORM_CN, platform_cn
 
+_ASSET_IMAGE_MAX_BYTES = 20 * 1024 * 1024
+_ASSET_IMAGE_MAX_PIXELS = 40_000_000
+_ASSET_IMAGE_FORMATS = {"jpeg", "png", "webp", "gif", "bmp"}
+
+
+def _load_asset_image(source):
+    """Read a bounded local/remote image and return a detached RGB frame."""
+    if isinstance(source, (bytes, bytearray, memoryview)):
+        data = bytes(source)
+    else:
+        path = Path(source)
+        try:
+            stat = path.stat()
+            if not path.is_file() or stat.st_size <= 0 or stat.st_size > _ASSET_IMAGE_MAX_BYTES:
+                raise ValueError("图片文件超过预览限制")
+            with path.open("rb") as stream:
+                data = stream.read(_ASSET_IMAGE_MAX_BYTES + 1)
+        except (OSError, TypeError) as exc:
+            raise ValueError("图片文件不可用") from exc
+    if not 0 < len(data) <= _ASSET_IMAGE_MAX_BYTES:
+        raise ValueError("图片内容超过预览限制")
+    from PIL import Image, ImageOps
+    import warnings
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(data)) as image:
+                actual_format = str(getattr(image, "format", "") or "").lower()
+                if actual_format not in _ASSET_IMAGE_FORMATS:
+                    raise ValueError("图片格式不受支持")
+                if image.width <= 0 or image.height <= 0 or image.width * image.height > _ASSET_IMAGE_MAX_PIXELS:
+                    raise ValueError("图片像素超过预览限制")
+                image.load()
+                corrected = ImageOps.exif_transpose(image)
+                try:
+                    return corrected.convert("RGB")
+                finally:
+                    if corrected is not image:
+                        corrected.close()
+    except ValueError:
+        raise
+    except (OSError, Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
+        raise ValueError("图片损坏或像素超过预览限制") from exc
+
+
+def _asset_thumbnail_bytes(source, width, height):
+    from PIL import Image
+    if (isinstance(width, bool) or isinstance(height, bool)
+            or not isinstance(width, int) or not isinstance(height, int)
+            or not 1 <= width <= 4096 or not 1 <= height <= 4096):
+        raise ValueError("图片预览尺寸无效")
+    image = _load_asset_image(source)
+    try:
+        image.thumbnail((width, height), Image.Resampling.LANCZOS)
+        output = io.BytesIO()
+        image.save(output, format="PNG")
+        data = output.getvalue()
+        if len(data) > _ASSET_IMAGE_MAX_BYTES:
+            raise ValueError("图片输出超过预览限制")
+        return data
+    finally:
+        image.close()
+
+
+def _asset_png_bytes(source):
+    image = _load_asset_image(source)
+    try:
+        output = io.BytesIO()
+        image.save(output, format="PNG")
+        data = output.getvalue()
+        if len(data) > _ASSET_IMAGE_MAX_BYTES:
+            raise ValueError("图片输出超过预览限制")
+        return data
+    finally:
+        image.close()
+
+
+def _fetch_asset_bytes(url, headers):
+    from toolbox.image_fetch import fetch_image
+    normalized = "https:" + url if str(url).startswith("//") else url
+    return fetch_image(normalized, user_agent=headers.get("User-Agent", "Mozilla/5.0"),
+                       referer=headers.get("Referer", ""), timeout=8,
+                       max_bytes=8 * 1024 * 1024)
+
 # 支持的资源扩展名
 
 BATCH = 20  # 懒加载：每批渲染数量
@@ -1013,12 +1097,7 @@ class AssetPage(BasePage):
 
         def work():
             if kind == "image":
-                from PIL import Image
-                img = Image.open(item["path"]).convert("RGB")
-                img.thumbnail((760, 420), Image.LANCZOS)
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                return buf.getvalue()
+                return _asset_thumbnail_bytes(item["path"], 760, 420)
             if kind == "video":
                 from toolbox.live_video import find_ffmpeg
                 exe = find_ffmpeg()
@@ -1131,12 +1210,7 @@ class AssetPage(BasePage):
 
         def load():
             try:
-                from PIL import Image
-                img = Image.open(path).convert("RGB")
-                img.thumbnail((w, h), Image.LANCZOS)
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                return buf.getvalue()
+                return _asset_thumbnail_bytes(path, w, h)
             except Exception:
                 return None
 
@@ -4352,12 +4426,7 @@ class AssetPage(BasePage):
 
         def load():
             try:
-                from PIL import Image
-                img = Image.open(path).convert("RGB")
-                img.thumbnail((w, h), Image.LANCZOS)
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                return buf.getvalue()
+                return _asset_thumbnail_bytes(path, w, h)
             except Exception:
                 return None
 
@@ -4383,28 +4452,20 @@ class AssetPage(BasePage):
 
         def load():
             try:
-                import requests
-                h = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"}
                 # 图床防盗链：微博 sinaimg 无 Referer 必 403；B站/xhs 顺手带上
                 if "hdslb" in url or "bilibili" in url:
-                    h["Referer"] = "https://www.bilibili.com/"
+                    headers["Referer"] = "https://www.bilibili.com/"
                 elif "sinaimg" in url or "weibo" in url:
-                    h["Referer"] = "https://weibo.com/"
+                    headers["Referer"] = "https://weibo.com/"
                 elif "xhscdn" in url or "xiaohongshu" in url:
-                    h["Referer"] = "https://www.xiaohongshu.com/"
+                    headers["Referer"] = "https://www.xiaohongshu.com/"
                 if url.startswith("//"):
                     url2 = "https:" + url
                 else:
                     url2 = url
-                resp = requests.get(url2, timeout=8, headers=h)
-                resp.raise_for_status()
-                from PIL import Image
-                img = Image.open(io.BytesIO(resp.content)).convert("RGB")
-                img.thumbnail((w, h), Image.LANCZOS)
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                return buf.getvalue()
+                return _asset_thumbnail_bytes(_fetch_asset_bytes(url2, headers), w, h)
             except Exception:
                 return None
 
@@ -5238,36 +5299,22 @@ class AssetPage(BasePage):
         def load():
             try:
                 if local and os.path.exists(local):
-                    from PIL import Image
-                    img = Image.open(local).convert("RGB")
-                    buf = io.BytesIO()
-                    img.save(buf, format="PNG")
-                    full = buf.getvalue()
+                    full = _asset_png_bytes(local)
                 else:
-                    import requests
-                    h = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                                        "AppleWebKit/537.36 (KHTML, like Gecko) "
                                        "Chrome/126.0.0.0 Safari/537.36"}
                     # 图床防盗链：与列表缩略图同源的 Referer 规则
                     if "hdslb" in url or "bilibili" in url:
-                        h["Referer"] = "https://www.bilibili.com/"
+                        headers["Referer"] = "https://www.bilibili.com/"
                     elif "sinaimg" in url or "weibo" in url:
-                        h["Referer"] = "https://weibo.com/"
+                        headers["Referer"] = "https://weibo.com/"
                     elif "xhscdn" in url or "xiaohongshu" in url:
-                        h["Referer"] = "https://www.xiaohongshu.com/"
-                    resp = requests.get(("https:" + url) if url.startswith("//") else url,
-                                        timeout=8, headers=h)
-                    if not resp.ok:
-                        return None
-                    full = resp.content
+                        headers["Referer"] = "https://www.xiaohongshu.com/"
+                    full = _fetch_asset_bytes(url, headers)
                 # 显示用小图在后台缩好（大封面主线程解码会卡 UI）；原图字节
                 # 存 state 供「复制图片」时再解码（用户单次操作，无卡顿感）
-                from PIL import Image
-                img = Image.open(io.BytesIO(full)).convert("RGB")
-                img.thumbnail((320, 200), Image.LANCZOS)
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                return full, buf.getvalue()
+                return full, _asset_thumbnail_bytes(full, 320, 200)
             except Exception:
                 return None
 
@@ -5362,12 +5409,7 @@ class AssetPage(BasePage):
                             capture_output=True, timeout=15)
                         data = r.stdout if r.returncode == 0 else b""
                     return data or None
-                from PIL import Image
-                img = Image.open(path).convert("RGB")
-                img.thumbnail((size, size), Image.LANCZOS)
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                return buf.getvalue()
+                return _asset_thumbnail_bytes(path, size, size)
             except Exception:
                 return None
 
