@@ -113,17 +113,6 @@ PLACEHOLDERS = {
 }
 
 
-def _parse_netease_id(text):
-    """从输入解析网易云 ID（支持纯数字或链接里的 id=xxx）。"""
-    s = (text or "").strip()
-    if s.isdigit():
-        return int(s)
-    m = re.search(r"id[=/](\d+)", s)
-    if m:
-        return int(m.group(1))
-    return None
-
-
 def _fmt_duration(ms):
     if not ms:
         return "?:??"
@@ -215,6 +204,8 @@ def _netease_song_display(song):
             quality_names.append(label)
     if quality_names:
         extra_fields.append(("可用音质", " / ".join(quality_names)))
+    from toolbox.music_complete_songs import current_song_metadata
+    extra_fields.extend(current_song_metadata(song))
 
     return {
         "title": str(song.get("name") or song.get("title") or "").strip(),
@@ -322,6 +313,8 @@ def _songinfo_detail_fields(song):
     warnings = getattr(song, "fetch_warnings", []) or []
     if warnings:
         add("补充信息状态", warnings, limit=240)
+    from toolbox.music_complete_songs import current_song_metadata
+    fields.extend(current_song_metadata(song))
     return fields
 
 
@@ -337,28 +330,6 @@ def _song_to_row(s):
         "_platform": s.platform,
         "_mode": getattr(s, "mode", "") or "",
         "_song": s,
-    }
-
-
-def _single_song_profile_input(platform, keyword, song):
-    """把现有单曲解析结果整理成五平台只读补充抓取所需的查询参数。"""
-    if platform == "netease" and isinstance(song, dict):
-        display = _netease_song_display(song)
-        title = display["title"]
-        singer = display["artists"]
-        album = display["album"]
-    else:
-        title = str(getattr(song, "song_name", "")
-                    or getattr(song, "title", "") or "").strip()
-        singer = str(getattr(song, "singer", "") or "").strip()
-        album = str(getattr(song, "album_name", "") or "").strip()
-    source_platform = "kugou" if platform == "kugou_lite" else platform
-    source = str(keyword or getattr(song, "url", "") or "").strip()
-    return {
-        "title": title,
-        "singer": singer,
-        "album": album,
-        "links": {source_platform: source} if source else {},
     }
 
 
@@ -557,6 +528,7 @@ class NeteasePage(BasePage):
         self.single_song_id = None  # 单曲解析时的当前歌曲 ID
         self.single_song = None     # 单曲解析时的 SongInfo（四平台）
         self._cover_epoch = 0       # 结果换代计数：清空结果后旧封面任务作废
+        self._artist_request_seq = 0  # 快速切换候选时，只接收最后一次请求
         self._cover_pending = []    # [(label 弱引用, url, size, epoch)] 等滚到可见再拉
         self._cover_retry = 0       # 布局未稳定时的重试次数（防止隐藏页面空转）
 
@@ -1018,28 +990,16 @@ class NeteasePage(BasePage):
 
         mode = self.mode
         platform = self.platform
+        epoch = self._cover_epoch
 
         def work():
             if platform == MERGE_PLATFORM:
                 return self._work_all(kw, singer)
-            if platform == "netease":
-                result = self._work_netease(mode, kw, singer)
-            else:
-                result = self._work_scraper(platform, mode, kw)
-            if mode == "song" and result and result[0] == "song":
-                detail = result[1]
-                try:
-                    from toolbox.music_complete_songs import fetch_song_profile_preview
-                    profile_input = _single_song_profile_input(platform, kw, detail)
-                    preview = fetch_song_profile_preview(profile_input)
-                except Exception:
-                    preview = {
-                        "error": "五平台补充信息暂时获取失败，当前歌曲详情已保留"}
-                return ("song", {"_single_song_detail": detail,
-                                    "_profile_preview": preview})
-            return result
+            return self._fetch_platform_result(platform, mode, kw, singer)
 
         def done(result, err):
+            if (self.platform, self.mode, self._cover_epoch) != (platform, mode, epoch):
+                return
             self.search_btn.setEnabled(True)
             if err:
                 if self.platform == MERGE_PLATFORM:
@@ -1057,7 +1017,7 @@ class NeteasePage(BasePage):
         run_bg(work, done)
 
     def _open_song_detail(self, song):
-        """歌单/专辑歌曲双击后，沿用对应平台的单曲解析入口。"""
+        """任一歌曲列表双击后，沿用对应平台的单曲解析入口。"""
         if not isinstance(song, dict):
             return
         platform = str(song.get("_platform") or self.platform or "")
@@ -1258,7 +1218,8 @@ class NeteasePage(BasePage):
 
     def _merged_row(self, s, checked=False):
         """五平台栏内的一行：勾选 + 封面 + 歌名/歌手 + 时长。"""
-        row = QFrame()
+        row = _SongResultRow(s)
+        row.double_clicked.connect(self._open_song_detail)
         row.setObjectName("mergeRow")
         h = QHBoxLayout(row)
         h.setContentsMargins(2, 2, 2, 2)
@@ -1285,6 +1246,7 @@ class NeteasePage(BasePage):
         dur.setObjectName("rowDur")
         h.addWidget(dur, 0, Qt.AlignTop)
         make_row_clickable(row, cb)
+        row.bind_child_double_clicks()
         return row
 
     def _apply_merged_filter(self, _index=0):
@@ -1409,148 +1371,14 @@ class NeteasePage(BasePage):
         run_bg(work, done)
 
 
-    def _work_netease(self, mode, kw, singer):
-        from netease import (
-            search_music, search_album, playlist_detail, album_detail,
-            get_song_detail, get_lyric, get_pic_url,
-        )
-        cookies = self._cookies()
-        if mode == "search":
-            keyword = f"{singer} {kw}".strip() if singer else kw
-            return ("songs", search_music(keyword, cookies, limit=50))
-        if mode == "song":
-            sid = _parse_netease_id(kw)
-            if sid is None:
-                raise ValueError("请输入正确的歌曲链接或 ID")
-            info = get_song_detail(sid)
-            if not isinstance(info, dict) or not info:
-                raise ValueError("未找到歌曲详情，请检查链接或稍后重试")
-            # 歌词与封面只是详情补充；其中一项失败不丢弃已取得的歌曲信息。
-            lyric_unavailable = False
-            try:
-                lyric_data = get_lyric(sid, cookies)
-            except Exception:
-                lyric_data = {}
-                lyric_unavailable = True
-            if not isinstance(lyric_data, dict):
-                lyric_data = {}
-                lyric_unavailable = True
-            info["_lyric"] = lyric_data.get("lrc", "") if isinstance(lyric_data.get("lrc", ""), str) else ""
-            info["_tlyric"] = lyric_data.get("tlyric", "") if isinstance(lyric_data.get("tlyric", ""), str) else ""
-            info["_lyric_unavailable"] = lyric_unavailable
-            al = info.get("al") if isinstance(info.get("al"), dict) else {}
-            album = info.get("album") if isinstance(info.get("album"), dict) else {}
-            pic = al.get("picUrl") or info.get("picUrl") or album.get("picUrl")
-            pic_id = al.get("pic") or album.get("pic")
-            if not pic and pic_id:
-                try:
-                    pic = get_pic_url(pic_id, 300)
-                except Exception:
-                    pic = ""
-            info["_picUrl"] = pic
-            return ("song", info)
-        if mode == "playlist":
-            pid = _parse_netease_id(kw)
-            if pid is None:
-                raise ValueError("请输入正确的歌单链接或 ID")
-            return ("playlist", playlist_detail(pid, cookies))
-        if mode == "album":
-            aid = _parse_netease_id(kw)
-            if aid is not None:
-                return ("album", album_detail(aid, cookies))
-            keyword = f"{singer} {kw}".strip() if singer else kw
-            return ("albums", search_album(keyword, cookies, limit=30))
-        if mode == "artist":
-            return self._work_netease_artist(kw, cookies)
-        return ("songs", [])
-
-    def _work_netease_artist(self, kw, cookies):
-        """歌手主页：链接/ID 直接取详情，否则按名称搜索并取最匹配的一位。"""
-        from netease import search_artist, artist_detail, artist_songs, artist_albums
-
-        aid = _parse_netease_id(kw)
-        candidates = []
-        if aid is None:
-            candidates = search_artist(kw, cookies, limit=10)
-            if not candidates:
-                raise ValueError("没有找到该歌手，换个名字或贴主页链接试试")
-            candidates.sort(key=lambda c: _match_score(c.get("name"), kw))
-            aid = candidates[0]["id"]
-        info = artist_detail(int(aid), cookies)
-        songs = artist_songs(int(aid))
-        albums = artist_albums(int(aid), limit=50)
-        payload = {
-            "id": aid,
-            "name": info.get("name", ""),
-            "pic": info.get("picUrl", ""),
-            "desc": info.get("briefDesc", ""),
-            "song_count": info.get("musicSize") or len(songs),
-            "album_count": info.get("albumSize") or len(albums),
-            "url": f"https://music.163.com/#/artist?id={aid}",
-            "songs": songs,
-            "albums": albums,
-        }
-        return ("artist", {"candidates": candidates, "artist": payload})
-
-    def _work_scraper(self, platform, mode, kw):
-        from music import ALL_PLATFORMS
-        scraper_cls = next(cls for pid, _, cls in ALL_PLATFORMS if pid == platform)
-        scraper = scraper_cls()
-        if mode == "search":
-            songs = scraper.search_song(kw, 1, 30) or []
-            return ("songs", [_song_to_row(s) for s in songs])
-        if mode == "song":
-            resolver = getattr(scraper, "resolve_song_id", None)
-            sid = ""
-            if resolver:
-                try:
-                    sid = resolver(kw)
-                except (NotImplementedError, ValueError, TypeError):
-                    sid = ""
-            if not sid:
-                sid = scraper.extract_song_id(kw)
-            if not sid:
-                raise ValueError("请输入正确的歌曲链接或 ID")
-            info = scraper.get_song_detail(sid)
-            if info is None:
-                raise ValueError("未找到该歌曲（可能已下架或链接失效）")
-            return ("song", info)
-        if mode == "playlist":
-            pid = scraper.extract_playlist_id(kw)
-            if not pid:
-                raise ValueError("请输入正确的歌单链接或 ID")
-            pl = scraper.get_playlist(pid)
-            if pl is None:
-                raise ValueError("未找到该歌单（可能已删除或链接失效）")
-            return ("playlist", pl)
-        if mode == "album":
-            aid = scraper.extract_album_id(kw)
-            if aid:
-                album = scraper.get_album(aid)
-                if album is None:
-                    raise ValueError("未找到该专辑（可能已下架或链接失效）")
-                return ("album", album)
-            albums = scraper.search_album(kw, 30) or []
-            if not albums:
-                raise ValueError("没有找到匹配的专辑，试试专辑链接或更完整的专辑名")
-            return ("albums", albums)
-        if mode == "artist":
-            aid = scraper.extract_artist_id(kw)
-            if aid:
-                payload = scraper.get_artist(aid)
-                if payload is None:
-                    raise ValueError("未找到该歌手（可能链接失效或需要登录）")
-                return ("artist", {"candidates": [], "artist": payload})
-            candidates = scraper.search_artist(kw, 10) or []
-            if not candidates:
-                raise ValueError("没有找到该歌手，换个名字或贴主页链接试试")
-            candidates.sort(key=lambda c: _match_score(c.get("name"), kw))
-            best = candidates[0]
-            payload = scraper.get_artist(best["id"], best.get("name", ""))
-            if payload is None:
-                raise ValueError(f"没能打开歌手「{best.get('name')}」的主页")
-            return ("artist", {"candidates": candidates, "artist": payload})
-        return ("songs", [])
+    def _fetch_platform_result(self, platform, mode, query, singer="", artist_name=""):
+        """共享模块负责当前平台取数，页面仅适配歌曲行。"""
+        from toolbox.music_complete_songs import fetch_platform_resource
+        kind, data = fetch_platform_resource(
+            platform, mode, query, singer=singer, artist_name=artist_name)
+        if kind == "songs" and platform != "netease":
+            data = [_song_to_row(song) for song in data]
+        return kind, data
 
     # ===================== 渲染：歌曲列表（带封面） =====================
     def _render_songs(self, songs):
@@ -1598,10 +1426,6 @@ class NeteasePage(BasePage):
         if not song:
             self._show_empty()
             return
-        preview = None
-        if isinstance(song, dict) and "_single_song_detail" in song:
-            preview = song.get("_profile_preview") or {}
-            song = song.get("_single_song_detail")
         if self.platform == "netease":
             self._render_single_song_netease(song)
         else:
@@ -1674,124 +1498,6 @@ class NeteasePage(BasePage):
             if getattr(song, "fetch_warnings", None):
                 status += "；部分补充信息未能获取，歌曲详情已保留"
             self.status_label.setText(status)
-        if preview is not None:
-            self._render_song_profile_preview(preview)
-
-    def _render_song_profile_preview(self, preview):
-        """在单曲详情下方展示五平台映射结果；结果只存在于当前页面。"""
-        card = QFrame()
-        card.setObjectName("songProfilePreviewCard")
-        card.setStyleSheet(
-            "QFrame#songProfilePreviewCard { background: palette(base);"
-            " border: 1px solid palette(shadow); border-radius: 8px; }"
-            "QLabel#songProfilePreviewTitle { font-size: 14px; font-weight: bold; }"
-            "QLabel#songProfilePreviewNote { color: palette(placeholder-text); font-size: 11px; }"
-            "QLabel#songProfilePreviewStatus { color: palette(placeholder-text); }"
-            "QLabel#songProfilePreviewError { color: palette(bright-text); }")
-        layout = QVBoxLayout(card)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(8)
-
-        title = QLabel("五平台补充资料")
-        title.setObjectName("songProfilePreviewTitle")
-        layout.addWidget(title)
-        note = QLabel("沿用五平台歌曲资料获取流程，仅用于本页展示，不写入本地数据。")
-        note.setObjectName("songProfilePreviewNote")
-        note.setWordWrap(True)
-        layout.addWidget(note)
-
-        preview = preview if isinstance(preview, dict) else {}
-        error = str(preview.get("error") or "").strip()
-        if error:
-            error_label = QLabel(error)
-            error_label.setObjectName("songProfilePreviewError")
-            error_label.setWordWrap(True)
-            layout.addWidget(error_label)
-
-        statuses = preview.get("statuses") or {}
-        state_labels = {
-            "matched": "已匹配",
-            "not_found": "本次未匹配到可用结果",
-            "unavailable": "获取失败，可稍后重试",
-        }
-        status_parts = []
-        for key, item in statuses.items():
-            if not isinstance(item, dict):
-                continue
-            label = str(item.get("label") or key).strip()
-            state = str(item.get("state") or "").strip()
-            if label:
-                status_parts.append(f"{label}：{state_labels.get(state, '未完成')}")
-        if status_parts:
-            status_label = QLabel("平台状态：" + " · ".join(status_parts))
-            status_label.setObjectName("songProfilePreviewStatus")
-            status_label.setWordWrap(True)
-            layout.addWidget(status_label)
-
-        fields = preview.get("fields") or {}
-        if isinstance(fields, dict):
-            grid = QGridLayout()
-            grid.setHorizontalSpacing(12)
-            grid.setVerticalSpacing(8)
-            grid.setColumnStretch(1, 1)
-            grid.setColumnStretch(3, 1)
-            visible_fields = []
-            for field, raw_value in fields.items():
-                if str(field).startswith("_") or field == "完整歌词":
-                    continue
-                if isinstance(raw_value, (list, tuple)):
-                    value = "、".join(str(part).strip() for part in raw_value if str(part).strip())
-                elif isinstance(raw_value, dict):
-                    value = "；".join(f"{key}：{val}" for key, val in raw_value.items())
-                else:
-                    value = str(raw_value or "").strip()
-                if value:
-                    visible_fields.append((str(field), value[:600]))
-            for index, (field, value) in enumerate(visible_fields):
-                row, col = divmod(index, 2)
-                label = QLabel(field)
-                label.setObjectName("songMetadataLabel")
-                label.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
-                label.setAlignment(Qt.AlignTop | Qt.AlignLeft)
-                value_label = QLabel(value)
-                value_label.setTextFormat(Qt.TextFormat.PlainText)
-                value_label.setWordWrap(True)
-                value_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-                grid.addWidget(label, row, col * 2, Qt.AlignTop)
-                grid.addWidget(value_label, row, col * 2 + 1, Qt.AlignTop)
-            if visible_fields:
-                layout.addLayout(grid)
-
-            lyrics = str(fields.get("完整歌词") or "").strip()
-            if lyrics:
-                lyric_title = QLabel("映射歌词")
-                lyric_title.setObjectName("songMetadataTitle")
-                layout.addWidget(lyric_title)
-                lyric_text = QPlainTextEdit()
-                lyric_text.setReadOnly(True)
-                lyric_text.setMinimumHeight(120)
-                lyric_text.setMaximumHeight(220)
-                lyric_text.setPlainText(lyrics[:12000])
-                lyric_text.setToolTip("仅展示映射到的歌词文本")
-                layout.addWidget(lyric_text)
-
-            conflicts = fields.get("_conflicts")
-            if isinstance(conflicts, dict) and conflicts:
-                conflict_text = "；".join(
-                    f"{key}：{value if isinstance(value, str) else ' / '.join(map(str, value))}"
-                    for key, value in conflicts.items())
-                conflict_label = QLabel("平台差异：" + conflict_text[:800])
-                conflict_label.setTextFormat(Qt.TextFormat.PlainText)
-                conflict_label.setObjectName("songProfilePreviewStatus")
-                conflict_label.setWordWrap(True)
-                layout.addWidget(conflict_label)
-
-        if not statuses and not fields and not error:
-            empty = QLabel("没有可展示的补充资料，请稍后重试。")
-            empty.setObjectName("songProfilePreviewStatus")
-            layout.addWidget(empty)
-        self.detail_layout.addWidget(card)
-
     def _render_single_song_netease(self, song):
         self.single_song_id = song.get("id")
         info_card = QFrame()
@@ -1813,6 +1519,7 @@ class NeteasePage(BasePage):
             f"ID: {song.get('id', '')}"
         )
         txt = QLabel(info_text)
+        txt.setTextFormat(Qt.TextFormat.PlainText)
         txt.setWordWrap(True)
         h.addWidget(txt, 1)
         selected = QCheckBox(info_card)
@@ -2248,18 +1955,21 @@ class NeteasePage(BasePage):
         self.status_label.setText(f"正在加载歌手「{name or artist_id}」...")
         self.search_btn.setEnabled(False)
         platform, mode = self.platform, self.mode
+        epoch = self._cover_epoch
+        self._artist_request_seq += 1
+        request_seq = self._artist_request_seq
+        candidates = list(getattr(self, "_artist_candidates", []))
 
         def work():
-            if platform == "netease":
-                return self._work_netease_artist(str(artist_id), self._cookies())
-            from music import ALL_PLATFORMS
-            scraper_cls = next(cls for pid, _, cls in ALL_PLATFORMS if pid == platform)
-            payload = scraper_cls().get_artist(str(artist_id), name)
-            if payload is None:
-                raise ValueError("没能打开该歌手主页")
-            return {"candidates": getattr(self, "_artist_candidates", []), "artist": payload}
+            kind, payload = self._fetch_platform_result(
+                platform, "artist", str(artist_id), artist_name=name)
+            payload["candidates"] = candidates
+            return kind, payload
 
         def done(result, err):
+            if (request_seq != self._artist_request_seq
+                    or (self.platform, self.mode, self._cover_epoch) != (platform, mode, epoch)):
+                return
             self.search_btn.setEnabled(True)
             if err:
                 self.status_label.setText(f"{err}")

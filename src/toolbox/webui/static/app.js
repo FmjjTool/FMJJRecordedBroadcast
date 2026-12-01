@@ -12616,6 +12616,20 @@
       selectedEntityId = modeDrafts[kind];
       searchBtn.click();
     }
+    function selectSong(row) {
+      if (busy || !row || !row.song_id) return;
+      var platform = String(row.platform || '');
+      if (!Array.prototype.some.call(platformSel.options, function (option) {
+        return option.value === platform && option.value !== 'all';
+      })) return;
+      modeSel.value = 'single';
+      modeSel.dispatchEvent(new Event('change'));
+      platformSel.value = platform;
+      platformSel.dispatchEvent(new Event('change'));
+      modeDrafts.single = String(row.song_id);
+      keyword.value = modeDrafts.single;
+      searchBtn.click();
+    }
 
     modeSel.addEventListener('change', function () {
       modeDrafts[previousMode] = keyword.value;
@@ -12688,13 +12702,19 @@
           item.checked = box.checked;
           syncSelection();
         });
-        body.appendChild(h('tr', null,
+        var songRow = h('tr', null,
           h('td', null, box),
           h('td', { title: item.row.platform_name }, h('span', { class: 'badge' }, item.row.platform_name)),
           h('td', { class: 'ellipsis', title: item.row.name }, item.row.name),
           h('td', { class: 'ellipsis', title: item.row.singer || '' }, item.row.singer || '-'),
           h('td', { class: 'ellipsis', title: item.row.album || '' }, item.row.album || '-'),
-          h('td', { class: 'num' }, item.row.duration_text || '-')));
+          h('td', { class: 'num' }, item.row.duration_text || '-'));
+        songRow.addEventListener('dblclick', function (event) {
+          if (event.button !== 0 || (event.target && event.target.closest &&
+              event.target.closest('input,button,a,select,textarea,label,[role="button"]'))) return;
+          selectSong(item.row);
+        });
+        body.appendChild(songRow);
       });
       var allBtn = h('button', { class: 'btn small', type: 'button' }, '全选');
       allBtn.addEventListener('click', function () {
