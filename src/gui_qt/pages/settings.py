@@ -289,10 +289,10 @@ class GlobalSettingsPage(BasePage):
         webui_row.addStretch(1)
         card.content_layout.addLayout(webui_row)
         webui_lan_row = QHBoxLayout()
-        self.webui_lan_cb = QCheckBox("允许局域网访问（手机同一 Wi-Fi）")
+        self.webui_lan_cb = QCheckBox("允许局域网访问（HTTPS）")
         self.webui_lan_cb.setToolTip(
-            "勾选后 WebUI 监听局域网地址，手机与电脑连同一 Wi-Fi 即可打开；\n"
-            "首次使用需要在 Windows 防火墙提示中允许访问。公网访问请使用隧道，不要直接映射端口。")
+            "需要选择本机固定磁盘的 PEM 证书链与私钥，并填写证书匹配的域名或 IPv4；\n"
+            "手机须信任证书且能访问该名称，首次使用可能需要允许 Windows 防火墙访问。")
         self.webui_lan_cb.toggled.connect(self._on_webui_lan_changed)
         self.webui_qr_btn = self._btn("手机二维码", self._open_webui_qr)
         self.webui_qr_btn.setEnabled(False)
@@ -300,6 +300,7 @@ class GlobalSettingsPage(BasePage):
         webui_lan_row.addWidget(self.webui_qr_btn)
         webui_lan_row.addStretch(1)
         card.content_layout.addLayout(webui_lan_row)
+        self._add_webui_tls_controls(card)
         self.webui_auto_cb = QCheckBox("随软件启动 WebUI 服务")
         self.webui_auto_cb.setToolTip(
             "勾选后下次打开软件自动在后台启动 WebUI，关闭软件时停止由本软件启动的服务；\n"
@@ -777,6 +778,51 @@ class GlobalSettingsPage(BasePage):
         from toolbox.webui_launcher import get_launcher
         return get_launcher()
 
+    def _add_webui_tls_controls(self, card):
+        self._webui_controls_locked = False
+        for key, title, button_text in (
+                ("cert", "HTTPS 证书链", "选择证书"),
+                ("key", "HTTPS 私钥", "选择私钥")):
+            row = QHBoxLayout()
+            row.addWidget(QLabel(title))
+            field = QLineEdit()
+            field.setReadOnly(True)
+            field.setPlaceholderText("请选择本地 PEM 文件")
+            setattr(self, "webui_tls_" + key, field)
+            row.addWidget(field, 1)
+            button = self._btn(button_text,
+                lambda _checked=False, target=field: self._pick_webui_tls_file(target))
+            setattr(self, "webui_tls_" + key + "_btn", button)
+            row.addWidget(button)
+            card.content_layout.addLayout(row)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("证书访问名称"))
+        self.webui_tls_name = QLineEdit()
+        self.webui_tls_name.setPlaceholderText("证书匹配的域名或 IPv4，不含协议与端口")
+        self.webui_tls_name.setToolTip(
+            "HTTPS 地址使用此名称；证书须匹配，访问设备也须能将其解析并连接到本机 IPv4。\n"
+            "证书和私钥只从所选文件读取，设置中仅保存文件路径与访问名称。")
+        row.addWidget(self.webui_tls_name, 1)
+        card.content_layout.addLayout(row)
+        self._sync_webui_tls_controls()
+
+    def _pick_webui_tls_file(self, field):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择 WebUI HTTPS PEM 文件", "", "PEM 文件 (*.pem *.crt *.key);;所有文件 (*)")
+        if path:
+            field.setText(path)
+
+    def _sync_webui_tls_controls(self):
+        enabled = not self._webui_controls_locked and self.webui_lan_cb.isChecked()
+        for key in ("cert", "key", "name", "cert_btn", "key_btn"):
+            getattr(self, "webui_tls_" + key).setEnabled(enabled)
+
+    def _lock_webui_controls(self, locked):
+        self._webui_controls_locked = bool(locked)
+        self.webui_port.setEnabled(not locked)
+        self.webui_lan_cb.setEnabled(not locked)
+        self._sync_webui_tls_controls()
+
     def _load_webui(self):
         cfg = self._webui().config()
         self.webui_port.setText(str(cfg["port"]))
@@ -786,6 +832,9 @@ class GlobalSettingsPage(BasePage):
         self.webui_lan_cb.blockSignals(True)
         self.webui_lan_cb.setChecked(bool(cfg["lan"]))
         self.webui_lan_cb.blockSignals(False)
+        for key in ("cert", "key", "name"):
+            getattr(self, "webui_tls_" + key).setText(cfg.get("tls_" + key) or "")
+        self._sync_webui_tls_controls()
         self._refresh_webui_async()
 
     def _refresh_webui_async(self):
@@ -797,21 +846,26 @@ class GlobalSettingsPage(BasePage):
     def _apply_webui_status(self, status, err=None):
         if err is not None or not isinstance(status, dict):
             self._set_status(self.webui_status, "状态检查失败，请稍后重试", "warn")
-            self.webui_start_btn.setEnabled(True)
-            self.webui_stop_btn.setEnabled(False)
+            self.webui_start_btn.setEnabled(False)
+            self.webui_stop_btn.setEnabled(True)
             self.webui_open_btn.setEnabled(False)
+            self.webui_qr_btn.setEnabled(False)
+            self._lock_webui_controls(True)
             return
         running = bool(status.get("running"))
         owned = bool(status.get("owned"))
+        self._lock_webui_controls(running or owned)
         self.webui_start_btn.setEnabled(not (running or owned))
         self.webui_stop_btn.setEnabled(owned)
         self.webui_open_btn.setEnabled(running and bool(status.get("url")))
         self.webui_qr_btn.setEnabled(running and bool(status.get("lan_url")))
         if running:
             note = "" if owned else "（由其他方式启动）"
-            text = f"运行中 · 本机 http://127.0.0.1:{status.get('port')}{note}"
-            if status.get("lan_ip"):
-                text += f" · 手机 http://{status['lan_ip']}:{status.get('port')}"
+            address = (status.get("url") or "").partition("?")[0]
+            text = f"运行中 · {address}{note}" if address else f"运行中{note} · 访问地址未验证"
+            phone = (status.get("lan_url") or "").partition("?")[0]
+            if phone and phone != address:
+                text += f" · 手机 {phone}"
             self._set_status(self.webui_status, text, "ok")
         else:
             message = status.get("error") or ("正在启动，等待服务身份校验"
@@ -838,13 +892,20 @@ class GlobalSettingsPage(BasePage):
         if port is None:
             return
         lan = self.webui_lan_cb.isChecked()
+        tls = {"tls_" + key: getattr(self, "webui_tls_" + key).text()
+               for key in ("cert", "key", "name")}
         self.webui_start_btn.setEnabled(False)
+        self._lock_webui_controls(True)
         self._set_status(self.webui_status, "正在启动 WebUI…", "muted")
         launcher = self._webui()
 
         def work():
-            launcher.save_config(port=port, lan=lan)
-            return launcher.start(port, lan=lan)
+            status = launcher.start(port, lan=lan, **tls)
+            try:
+                launcher.save_config(port=port, lan=lan, **tls)
+            except Exception:
+                status = dict(status, settings_error=True)
+            return status
 
         def done(status, err):
             if err is not None:
@@ -853,6 +914,8 @@ class GlobalSettingsPage(BasePage):
                 return
             self.app.toast("WebUI 已启动", "success")
             self._apply_webui_status(status, None)
+            if status.get("settings_error"):
+                self._set_status(self.webui_status, "服务已启动，但设置保存失败，请停止后重新保存", "warn")
 
         run_bg(work, done)
 
@@ -913,8 +976,8 @@ class GlobalSettingsPage(BasePage):
         picture.setAlignment(Qt.AlignCenter)
         layout.addWidget(picture)
         note = QLabel(
-            f"手机与电脑连同一 Wi-Fi 后扫码打开。\n"
-            f"局域网地址：http://{status.get('lan_ip')}:{status.get('port')}\n"
+            "手机须信任 HTTPS 证书，并能访问证书名称后扫码打开。\n"
+            f"访问地址：{(status.get('lan_url') or '').partition('?')[0]}\n"
             "二维码包含访问令牌，请勿转发给不可信设备。")
         note.setWordWrap(True)
         layout.addWidget(note)
@@ -924,6 +987,7 @@ class GlobalSettingsPage(BasePage):
         dialog.exec()
 
     def _on_webui_lan_changed(self, checked):
+        self._sync_webui_tls_controls()
         try:
             self._webui().save_config(lan=bool(checked))
         except Exception as exc:

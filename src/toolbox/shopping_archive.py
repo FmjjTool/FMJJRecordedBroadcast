@@ -75,43 +75,64 @@ def metadata_path(folder, filename):
     return current if current.is_file() or not legacy.is_file() else legacy
 
 
-def _read_manifest(folder):
+def _read_manifest(folder, *, output=None):
     path = inside(Path(folder) / "资料" / _MANIFEST, folder)
+    if output is not None:
+        output.path(path, missing=True)
     if not path.is_file() or path.stat().st_size > 65536:
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        if output is None:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        else:
+            output.checkpoint()
+            with path.open("rb") as stream:
+                raw = stream.read(65537)
+            output.checkpoint()
+            if len(raw) > 65536:
+                return None
+            data = json.loads(raw.decode("utf-8"))
         if (isinstance(data, dict) and data.get("schema_version") == 1
                 and data.get("kind") == "shopping_archive"):
             return data
     except (OSError, ValueError):
+        if output is not None:
+            output.checkpoint()
         pass
     return None
 
 
-def find_archive(root, item_id, *, legacy_names=()):
+def find_archive(root, item_id, *, legacy_names=(), output=None):
     """Read-only lookup by stable ID, including previous platform layouts."""
     key = item_key(item_id)
     root = inside(root, root)
+    if output is not None:
+        output.path(root, missing=True)
     if not root.is_dir():
         return None
     explicit = {str(name) for name in legacy_names}
     # Taobao previously created named batch containers in the platform root.
-    folders = sorted(root.iterdir(), key=lambda p: p.name)
+    folders = sorted(output.children(root) if output is not None else root.iterdir(),
+                     key=lambda p: p.name)
     candidates = []
     for folder in folders:
+        if output is not None:
+            output.checkpoint()
         if folder.name.startswith(".") or _link(folder) or not folder.is_dir():
             continue
         candidates.append(folder)
         if folder.name.startswith("网页批次_"):
-            candidates.extend(sorted((p for p in folder.iterdir()
+            children = output.children(folder) if output is not None else folder.iterdir()
+            candidates.extend(sorted((p for p in children
                                       if not _link(p) and p.is_dir()), key=lambda p: p.name))
     suffix = re.compile(r"_" + re.escape(key) + r"(?:_\d{8}_\d{6})?\Z")
     matches = []
     for folder in candidates:
+        if output is not None:
+            output.checkpoint()
         named = (folder.name == key or folder.name in explicit or suffix.search(folder.name))
         inside(folder, root)
-        manifest = _read_manifest(folder)
+        manifest = _read_manifest(folder, output=output)
         if manifest is not None:
             if str(manifest.get("item_id") or "") == key:
                 matches.append(folder)
@@ -126,18 +147,19 @@ def find_archive(root, item_id, *, legacy_names=()):
     return matches[0] if matches else None
 
 
-def archive_dir(root, item_id, title="", *, create=True, legacy_names=(), preferred=None):
+def archive_dir(root, item_id, title="", *, create=True, legacy_names=(), preferred=None,
+                output=None):
     """Resolve a directory. Writers should hold item_archive for all writes."""
     from toolbox.utils import sanitize_filename
     key = item_key(item_id)
     root = inside(root, root)
-    folder = find_archive(root, key, legacy_names=legacy_names)
+    folder = find_archive(root, key, legacy_names=legacy_names, output=output)
     if folder is None and preferred:
         candidate = inside(preferred, root)
         # A model's old local_dir is only a hint, never authority to escape or
         # overwrite another product's folder.
         if candidate.is_dir():
-            manifest = _read_manifest(candidate)
+            manifest = _read_manifest(candidate, output=output)
             if manifest and str(manifest.get("item_id") or "") == key:
                 folder = candidate
     if folder is None:
@@ -145,35 +167,53 @@ def archive_dir(root, item_id, title="", *, create=True, legacy_names=(), prefer
         name = sanitize_filename(str(title or ""), 50, "未命名", collapse_ws=True)
         folder = inside(root / f"{stamp}_{name}_{key}", root)
     if create:
-        folder.mkdir(parents=True, exist_ok=True)
+        if output is None:
+            folder.mkdir(parents=True, exist_ok=True)
+        else:
+            output.mkdir(folder)
         paths = layout(folder)
         for directory in paths.values():
-            directory.mkdir(parents=True, exist_ok=True)
+            if output is None:
+                directory.mkdir(parents=True, exist_ok=True)
+            else:
+                output.mkdir(directory)
         manifest = inside(paths["info"] / _MANIFEST, folder)
         if not manifest.exists():
-            atomic_write_json(manifest, {"schema_version": 1, "kind": "shopping_archive",
-                                        "item_id": key,
-                                        "created_at": datetime.now(_BEIJING).isoformat()})
+            data = {"schema_version": 1, "kind": "shopping_archive", "item_id": key,
+                    "created_at": datetime.now(_BEIJING).isoformat()}
+            if output is None:
+                atomic_write_json(manifest, data)
+            else:
+                output.atomic_json(manifest, data, max_bytes=65536)
     return folder
 
 
 @contextmanager
-def archive_lock(root, item_id):
+def archive_lock(root, item_id, *, output=None):
     """Lock the identity before fetching a title or choosing a directory."""
     key = item_key(item_id)
     root = inside(root, root)
     locks = inside(root / ".archive-locks", root)
-    locks.mkdir(parents=True, exist_ok=True)
+    if output is None:
+        locks.mkdir(parents=True, exist_ok=True)
+    else:
+        output.mkdir(locks)
     path = inside(locks / (hashlib.sha256(key.encode("utf-8")).hexdigest() + ".lock"), root)
     try:
+        identity = output.prepare_lock(path) if output is not None else None
         with exclusive_file_lock(path, timeout=0):
+            if output is not None:
+                output.verify_lock(path, identity)
             yield
+            if output is not None:
+                output.verify_lock(path, identity)
     except TimeoutError as exc:
         raise ValueError("该商品正在保存，请稍后重试") from exc
 
 
 @contextmanager
-def item_archive(root, item_id, title="", *, legacy_names=(), preferred=None):
+def item_archive(root, item_id, title="", *, legacy_names=(), preferred=None, output=None):
     """One cross-process writer per platform/ID, before directory lookup."""
-    with archive_lock(root, item_id):
-        yield archive_dir(root, item_id, title, legacy_names=legacy_names, preferred=preferred)
+    with archive_lock(root, item_id, output=output):
+        yield archive_dir(root, item_id, title, legacy_names=legacy_names, preferred=preferred,
+                          output=output)

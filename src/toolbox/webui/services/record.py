@@ -10,11 +10,16 @@ from __future__ import annotations
 from toolbox import (live_record, live_record_status, webui_record_bridge,
                      webui_recording_repair)
 from toolbox.webui.jobs import JobCancelled
+from toolbox.webui.isolated_calls import IsolatedCalls
 
 
 class RecordService:
-    def __init__(self, jobs=None):
+    def __init__(self, jobs=None, *, isolated=None):
         self._jobs = jobs
+        self._isolated = isolated if isolated is not None else IsolatedCalls()
+
+    def close(self):
+        self._isolated.close()
 
     def repair_sources(self, platform: str) -> dict:
         return webui_recording_repair.repair_sources(platform)
@@ -60,6 +65,10 @@ class RecordService:
 
     def inspect(self, payload: dict) -> dict:
         """只读识别房间：房间号 / 主播名 / 是否在播 / 可用清晰度。"""
+        if type(payload) is not dict or type(payload.get("platform")) is not str:
+            raise ValueError("房间探测参数无效")
+        if payload["platform"].strip() == "bili":
+            return self._isolated.call("record_inspect_bili", payload)
         platform, room = _platform_room(payload)
         info = live_record.fetch_info(platform, room)
         if not isinstance(info, dict):

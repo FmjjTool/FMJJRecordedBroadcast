@@ -352,7 +352,8 @@ def save_products_json(products: list[DouyinProduct], path: Path | None = None) 
     return path
 
 
-def export_products_xlsx(products: list[DouyinProduct], path: Path | None = None) -> Path:
+def export_products_xlsx(products: list[DouyinProduct], path: Path | None = None, *,
+                         output=None) -> Path:
     """导出商品列表 Excel（商品信息 sheet；本地已有主图的插入图片列）。"""
     from openpyxl import Workbook
     from openpyxl.drawing.image import Image as XLImage
@@ -360,9 +361,14 @@ def export_products_xlsx(products: list[DouyinProduct], path: Path | None = None
     from openpyxl.utils import get_column_letter
 
     if path is None:
+        if output is not None:
+            output.reject()
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         path = batch_dir(ts) / f"抖音商品列表_{ts}.xlsx"
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if output is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        output.mkdir(path.parent)
 
     wb = Workbook()
     ws = wb.active
@@ -383,6 +389,8 @@ def export_products_xlsx(products: list[DouyinProduct], path: Path | None = None
         ws.column_dimensions[get_column_letter(i)].width = w
 
     for idx, p in enumerate(products, 1):
+        if output is not None:
+            output.checkpoint()
         ws.append([idx, p.title, p.price_text, p.sales, p.product_id, p.shop_id,
                    p.kol_id, p.enter_from, p.detail_url, p.main_image, p.parsed_at])
         # 本地已有主图 → 插入到该行（缩放到 ~120px 高）
@@ -401,5 +409,10 @@ def export_products_xlsx(products: list[DouyinProduct], path: Path | None = None
     if products and any(p.image_file for p in products):
         ws.column_dimensions["L"].width = 20
 
-    wb.save(str(path))
+    if output is None:
+        wb.save(str(path))
+    else:
+        from toolbox.export_output import save_workbook
+        with output.open(path) as stream:
+            save_workbook(wb, stream, output.checkpoint)
     return path

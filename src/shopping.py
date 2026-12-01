@@ -1395,7 +1395,7 @@ def save_latest_products(products, shop_name: str = "", base_dir=None) -> str:
 
 
 def download_item_images(detail: TaobaoItemDetail, base_dir, log=None,
-                         threads: int = 6, *, downloader=None) -> TaobaoItemDetail:
+                         threads: int = 6, *, downloader=None, output=None) -> TaobaoItemDetail:
     """下载主图 / SKU 图 / 图文详情长图（图内并发下载）。
 
     按稳定 ID 复用归档；新目录为首次下载时间_商品标题_ID，图片按类型分层。
@@ -1403,7 +1403,12 @@ def download_item_images(detail: TaobaoItemDetail, base_dir, log=None,
     """
     from toolbox.shopping_archive import inside, item_archive, layout, metadata_path
 
-    with item_archive(base_dir, detail.item_id, detail.title, preferred=detail.image_dir or None) as base:
+    if output is not None:
+        output.checkpoint()
+        if downloader is None:
+            output.reject()
+    with item_archive(base_dir, detail.item_id, detail.title, preferred=detail.image_dir or None,
+                      output=output) as base:
         paths = layout(base)
         if log:
             log(f"下载图片到 {base} ...")
@@ -1453,10 +1458,14 @@ def download_item_images(detail: TaobaoItemDetail, base_dir, log=None,
         # The engine remains the sole owner of this schema-1 primary sidecar.
         try:
             from toolbox.durable_io import atomic_write_json
-            atomic_write_json(paths["info"] / "item.json",
-                              {"schema": 1, "kind": "shop_item",
-                               "data": detail.to_dict()})
+            data = {"schema": 1, "kind": "shop_item", "data": detail.to_dict()}
+            if output is None:
+                atomic_write_json(paths["info"] / "item.json", data)
+            else:
+                output.atomic_json(paths["info"] / "item.json", data)
         except Exception as e:
+            if output is not None:
+                output.reject()
             if log:
                 log(f"商品数据保存失败: {str(e)[:60]}")
     if log:
@@ -1465,19 +1474,24 @@ def download_item_images(detail: TaobaoItemDetail, base_dir, log=None,
     return detail
 
 
-def default_item_xlsx_path(detail: TaobaoItemDetail, base_dir) -> Path:
+def default_item_xlsx_path(detail: TaobaoItemDetail, base_dir, *, output=None) -> Path:
     """Excel versions stay in the archive's 导出 directory without replacing prior exports."""
     from toolbox.shopping_archive import archive_dir, layout
-    base = archive_dir(base_dir, detail.item_id, detail.title, preferred=detail.image_dir or None)
+    base = archive_dir(base_dir, detail.item_id, detail.title, preferred=detail.image_dir or None,
+                       output=output)
     target = layout(base)["exports"] / f"{base.name}.xlsx"
     version = 2
     while target.exists():
+        if output is not None:
+            output.checkpoint()
+            if version > output.max_entries:
+                output.reject()
         target = target.with_name(f"{base.name}_{version}.xlsx")
         version += 1
     return target
 
 
-def export_item_xlsx(detail: TaobaoItemDetail, path: str) -> str:
+def export_item_xlsx(detail: TaobaoItemDetail, path: str, *, output=None) -> str:
     """单商品导出 xlsx：商品信息 / 参数信息 / 选购参数 / 主图 / 图文详情 五个 sheet。
 
     本地已下载的图片直接插入表格（openpyxl + Pillow）。
@@ -1487,7 +1501,10 @@ def export_item_xlsx(detail: TaobaoItemDetail, path: str) -> str:
     from openpyxl.styles import Font, PatternFill
     from openpyxl.utils import get_column_letter
 
-    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    if output is None:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+    else:
+        output.mkdir(Path(path).parent)
     wb = Workbook()
     head_fill = PatternFill("solid", fgColor="FFF1E6")
     head_font = Font(bold=True)
@@ -1499,6 +1516,8 @@ def export_item_xlsx(detail: TaobaoItemDetail, path: str) -> str:
             cell.fill = head_fill
             cell.font = head_font
         for r, row in enumerate(rows, 2):
+            if output is not None:
+                output.checkpoint()
             for c, v in enumerate(row, 1):
                 ws.cell(r, c, v)
         for c in range(1, len(headers) + 1):
@@ -1567,6 +1586,8 @@ def export_item_xlsx(detail: TaobaoItemDetail, path: str) -> str:
         ws.freeze_panes = "A2"
         row = 2
         for i, p in enumerate(local_paths, 1):
+            if output is not None:
+                output.checkpoint()
             try:
                 from PIL import Image as PILImage
                 with PILImage.open(p) as im:
@@ -1589,7 +1610,12 @@ def export_item_xlsx(detail: TaobaoItemDetail, path: str) -> str:
     _img_sheet("主图", detail.local_main, detail.main_images)
     _img_sheet("图文详情", detail.local_desc, detail.desc_images)
 
-    wb.save(path)
+    if output is None:
+        wb.save(path)
+    else:
+        from toolbox.export_output import save_workbook
+        with output.open(Path(path)) as stream:
+            save_workbook(wb, stream, output.checkpoint)
     return path
 
 

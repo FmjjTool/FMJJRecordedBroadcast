@@ -19,14 +19,13 @@ import threading
 import time
 import zipfile
 from collections import OrderedDict
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from platforms.taobao_media import (TaobaoImageDownloader, TaobaoMediaError,
                                     below as _below, cdn_url as _cdn_url,
-                                    ensure_directory as _mkdir,
                                     plain_chain as _plain_chain, regular as _regular,
                                     validate_picture)
 
@@ -44,6 +43,9 @@ MAX_IMAGE_PIXELS = 20_000_000
 MAX_OUTPUT_BYTES = 32 * 1024 * 1024
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
 MAX_JSON_BYTES = 64 * 1024 * 1024
+MAX_RENDER_NODES = 100_000
+MAX_RENDER_DEPTH = 16
+MAX_CONTAINER_ITEMS = 4096
 REQUEST_INTERVAL = 3.0
 _RESULT_ID = re.compile(r"[A-Za-z0-9_-]{32}")
 _ITEM_ID = re.compile(r"[0-9]{1,32}")
@@ -84,28 +86,69 @@ def _text(value):
         raise TaobaoExportError("商品文本格式不支持完整导出，本项已跳过")
 
 
-def _texts(value, max_bytes):
-    pending = [value]
-    size = 0
-    while pending:
-        item = pending.pop()
-        if isinstance(item, str):
+def _texts(value, max_bytes, *, checkpoint=None):
+    """Bound exact primitive structures before rendering or serialization."""
+    size, nodes = 0, 0
+    active = set()
+
+    def visit(item, depth):
+        nonlocal size, nodes
+        if checkpoint is not None:
+            checkpoint()
+        nodes += 1
+        if nodes > MAX_RENDER_NODES or depth > MAX_RENDER_DEPTH:
+            raise TaobaoExportError("商品信息展开超过上限，请减少数量后重试")
+        if type(item) is str:
             _text(item)
             size += len(item.encode("utf-8"))
             if size > max_bytes:
                 raise TaobaoExportError("商品信息超过大小上限，暂不能完整导出")
-        elif isinstance(item, dict):
-            pending.extend(item.values())
-        elif isinstance(item, (list, tuple)):
-            pending.extend(item)
-        else:
+            return
+        if type(item) not in (dict, list, tuple):
             raise TaobaoExportError("商品信息格式无效，本项已跳过")
+        if len(item) > MAX_CONTAINER_ITEMS or id(item) in active:
+            raise TaobaoExportError("商品信息展开超过上限，请减少数量后重试")
+        active.add(id(item))
+        try:
+            if type(item) is dict:
+                for key, child in item.items():
+                    if type(key) is not str:
+                        raise TaobaoExportError("商品信息格式无效，本项已跳过")
+                    visit(key, depth + 1)
+                    visit(child, depth + 1)
+            else:
+                for child in item:
+                    visit(child, depth + 1)
+        finally:
+            active.remove(id(item))
+
+    visit(value, 0)
 
 
-def _detail(value, item_id):
+def _model_values(value, model, *, list_fields=()):
+    if type(value) is not model:
+        raise TaobaoExportError("商品信息格式无效，本项已停止")
+    result = {}
+    for field in fields(model):
+        child = getattr(value, field.name)
+        if field.name in list_fields:
+            if type(child) is not list or len(child) > MAX_CONTAINER_ITEMS:
+                raise TaobaoExportError("商品信息展开超过上限，请减少数量后重试")
+        elif type(child) is not str:
+            raise TaobaoExportError("商品文本格式无效，本项已停止")
+        result[field.name] = child
+    return result
+
+
+def _detail(value, item_id, *, checkpoint=None):
     import shopping
 
-    if type(value) is not shopping.TaobaoItemDetail or value.item_id != item_id:
+    if type(value) is not shopping.TaobaoItemDetail:
+        raise TaobaoExportError("商品详情与所选商品不一致，本项已停止")
+    raw = _model_values(value, shopping.TaobaoItemDetail, list_fields=(
+        "main_images", "skus", "sku_props", "params", "desc_images", "desc_text",
+        "local_main", "local_sku", "local_desc"))
+    if value.item_id != item_id:
         raise TaobaoExportError("商品详情与所选商品不一致，本项已停止")
     if value.local_main or value.local_sku or value.local_desc or value.image_dir:
         raise TaobaoExportError("商品详情包含无效本地文件，本项已停止")
@@ -115,22 +158,27 @@ def _detail(value, item_id):
             or type(value.main_images) is not list or type(value.desc_images) is not list
             or type(value.desc_text) is not list):
         raise TaobaoExportError("商品详情格式无效，本项已停止")
-    raw = asdict(value)
-    _texts(raw, MAX_DETAIL_BYTES)
+    raw["skus"] = [_model_values(sku, shopping.ItemSku) for sku in value.skus]
+    _texts(raw, MAX_DETAIL_BYTES, checkpoint=checkpoint)
     if len(json.dumps(raw, ensure_ascii=False).encode("utf-8")) > MAX_DETAIL_BYTES:
         raise TaobaoExportError("商品详情超过大小上限，本项已停止")
     for pair in value.params:
-        if type(pair) not in (list, tuple) or len(pair) != 2:
+        if (type(pair) not in (list, tuple) or len(pair) != 2
+                or any(type(part) is not str for part in pair)):
             raise TaobaoExportError("商品参数格式无效，本项已停止")
+    if any(type(text) is not str for text in value.desc_text):
+        raise TaobaoExportError("商品详情文本格式无效，本项已停止")
     count = len(value.main_images) + len(value.desc_images)
     value.main_images = [_cdn_url(url) for url in value.main_images]
     value.desc_images = [_cdn_url(url) for url in value.desc_images]
     for group in value.sku_props:
-        if type(group) is not dict or type(group.get("values", [])) is not list:
+        if (type(group) is not dict or type(group.get("values", [])) is not list
+                or type(group.get("name", "")) is not str):
             raise TaobaoExportError("商品规格格式无效，本项已停止")
         names = []
         for option in group.get("values") or []:
-            if type(option) is not dict or type(option.get("name", "")) is not str:
+            if (type(option) is not dict or type(option.get("name", "")) is not str
+                    or type(option.get("image", "")) is not str):
                 raise TaobaoExportError("商品规格格式无效，本项已停止")
             names.append(option.get("name") or "")
             if option.get("image"):
@@ -142,7 +190,7 @@ def _detail(value, item_id):
     return value
 
 
-def _finish_workbook(path, detail, downloaded):
+def _finish_workbook(path, detail, downloaded, output):
     from openpyxl import load_workbook
 
     workbook = load_workbook(path, data_only=False, keep_links=False)
@@ -158,14 +206,23 @@ def _finish_workbook(path, detail, downloaded):
                     if url not in downloaded:
                         sheet.append(["图片未下载", url])
         for sheet in workbook.worksheets:
+            output.checkpoint()
             if sheet.sheet_state != "visible":
                 raise TaobaoExportError("商品 Excel 结构校验失败，本项已停止")
             for row in sheet.iter_rows():
+                output.checkpoint()
                 for cell in row:
                     if isinstance(cell.value, str):
                         cell.data_type = "s"
                         cell.hyperlink = None
-        workbook.save(path)
+        from toolbox.export_output import save_workbook
+        temporary = path.with_name("." + secrets.token_hex(12) + ".xlsx")
+        try:
+            with output.open(temporary, max_bytes=MAX_OUTPUT_BYTES) as stream:
+                save_workbook(workbook, stream, output.checkpoint)
+            output.replace(temporary, path)
+        finally:
+            output.remove_owned(temporary)
     finally:
         workbook.close()
 
@@ -263,15 +320,20 @@ class TaobaoExports:
         import shopping
 
         try:
-            if is_cancelled and is_cancelled():
-                raise InterruptedError("已取消商品解析")
+            def checkpoint():
+                if is_cancelled and is_cancelled():
+                    raise InterruptedError("已取消商品解析")
+
+            checkpoint()
             if (type(shop) is not shopping.ShopInfo or type(products) is not list
                     or not products or len(products) > MAX_ROWS
                     or any(type(product) is not shopping.ShopProduct for product in products)):
                 raise TaobaoExportError("本次商品列表暂不支持详情导出，请重新解析")
-            values = {"schema_version": "1", "shop": asdict(shop),
-                      "products": [asdict(product) for product in products]}
-            _texts(values, MAX_MEMORY)
+            values = {"schema_version": "1",
+                      "shop": _model_values(shop, shopping.ShopInfo),
+                      "products": [_model_values(product, shopping.ShopProduct)
+                                   for product in products]}
+            _texts(values, MAX_MEMORY, checkpoint=checkpoint)
             ids = tuple(dict.fromkeys(product.item_id for product in products))
             if any(_ITEM_ID.fullmatch(item_id) is None for item_id in ids):
                 raise TaobaoExportError("本次商品编号无效，请重新解析")
@@ -325,20 +387,31 @@ class TaobaoExports:
                 raise TaobaoExportError("所选商品不属于本次解析结果，请重新选择")
             return snapshot
 
-    def run(self, prepared, workspace, on_log=None, on_progress=None, is_cancelled=None):
+    def run(self, prepared, workspace, on_log=None, on_progress=None, is_cancelled=None, *,
+            open_output=None, checkpoint=None):
+        from toolbox.export_output import ExportOutputs
+
+        if not callable(open_output) or not callable(checkpoint):
+            raise TaobaoExportError("导出资源保护不可用，请重新创建任务")
+        task_checkpoint = checkpoint
         if not self._run_lock.acquire(blocking=False):
             raise TaobaoExportError("已有淘宝商品详情任务正在执行，请等待完成")
         rows, completed = [], []
         stopped, reason = False, ""
         archive_temp = None
         archive_created = False
+        outputs = None
         try:
             self._snapshot(prepared)
             ids = prepared.item_ids
 
-            def checkpoint():
+            def guard():
+                task_checkpoint()
                 if is_cancelled and is_cancelled():
                     raise TaobaoCancelled(_summary(ids, rows, cancelled=True))
+
+            def checkpoint():
+                outputs.checkpoint() if outputs is not None else guard()
 
             checkpoint()
             credential = self._credential_reader()
@@ -350,11 +423,19 @@ class TaobaoExports:
                 if self._credential_reader() != credential:
                     raise TaobaoExportError("登录状态已变化，本次任务已停止，请重新解析后重试")
 
-            output = _mkdir(Path(self._export_root()).absolute())
-            workspace = _mkdir(Path(workspace).absolute())
+            output = Path(self._export_root()).absolute()
+            workspace = Path(workspace).absolute()
+            outputs = ExportOutputs([workspace, output], workspace=workspace,
+                                    open_output=open_output, checkpoint=guard,
+                                    max_file_bytes=MAX_OUTPUT_BYTES)
+            outputs.mkdir(output)
+            outputs.mkdir(workspace)
             import shopping
 
             total_bytes = 0
+            download = TaobaoImageDownloader(
+                output, checkpoint=identity, max_file_bytes=MAX_IMAGE_BYTES,
+                max_total_bytes=MAX_MEDIA_BYTES, max_pixels=MAX_IMAGE_PIXELS, output=outputs)
             for index, item_id in enumerate(ids):
                 checkpoint()
                 try:
@@ -370,12 +451,11 @@ class TaobaoExports:
                         on_log(f"正在抓取商品 {item_id} 的详情（{index + 1}/{len(ids)}）")
                     if on_progress:
                         on_progress(f"抓取商品详情 {index + 1}/{len(ids)}", index / len(ids))
-                    detail = _detail(shopping.fetch_taobao_item_detail(item_id, credential, log=None), item_id)
+                    detail = _detail(shopping.fetch_taobao_item_detail(item_id, credential, log=None),
+                                     item_id, checkpoint=checkpoint)
                     identity()
-                    download = TaobaoImageDownloader(
-                        output, checkpoint=identity, max_file_bytes=MAX_IMAGE_BYTES,
-                        max_total_bytes=MAX_MEDIA_BYTES, max_pixels=MAX_IMAGE_PIXELS)
-                    detail = shopping.download_item_images(detail, output, log=None, threads=1, downloader=download)
+                    detail = shopping.download_item_images(detail, output, log=None, threads=1,
+                                                           downloader=download, output=outputs)
                     identity()
                     directory = _below(Path(detail.image_dir), output)
                     if not directory.is_dir():
@@ -387,7 +467,7 @@ class TaobaoExports:
                         for path in paths:
                             validate_picture(_below(Path(path), directory),
                                              max_bytes=MAX_IMAGE_BYTES, max_pixels=MAX_IMAGE_PIXELS)
-                    target = _below(Path(shopping.default_item_xlsx_path(detail, output)), directory)
+                    target = _below(Path(shopping.default_item_xlsx_path(detail, output, output=outputs)), directory)
                     if target.exists():
                         # A new Web export must not replace an earlier desktop
                         # or Web workbook in the shared stable product archive.
@@ -399,18 +479,18 @@ class TaobaoExports:
                         raise TaobaoExportError("商品 Excel 已存在，本项未覆盖")
                     temporary = target.with_name("." + secrets.token_hex(8) + ".xlsx")
                     try:
-                        shopping.export_item_xlsx(detail, str(temporary))
+                        shopping.export_item_xlsx(detail, str(temporary), output=outputs)
                         identity()
-                        _finish_workbook(temporary, detail, download.downloaded)
+                        _finish_workbook(temporary, detail, download.downloaded, outputs)
                         identity()
                         state = _regular(temporary)
                         if not stat.S_ISREG(state.st_mode) or not 0 < state.st_size <= MAX_OUTPUT_BYTES:
                             raise TaobaoExportError("商品 Excel 超过 32 MB 上限，本项已停止")
                         if total_bytes + state.st_size > MAX_ARCHIVE_BYTES - 65536:
                             raise TaobaoExportError("本批 Excel 超过 64 MB 附件上限，请减少选择数量")
-                        os.replace(temporary, target)
+                        outputs.replace(temporary, target)
                     finally:
-                        temporary.unlink(missing_ok=True)
+                        outputs.remove_owned(temporary)
                     total_bytes += state.st_size
                     filename = f"商品_{item_id}.xlsx"
                     completed.append((target, filename))
@@ -446,9 +526,8 @@ class TaobaoExports:
                 raise TaobaoExportError(result["message"] + "；没有生成可下载文件", result=result)
             archive = workspace / ("淘宝商品详情_" + secrets.token_hex(6) + ".zip")
             archive_temp = archive.with_suffix(".partial")
-            descriptor = os.open(archive_temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0))
-            archive_created = True
-            with os.fdopen(descriptor, "wb") as output_stream:
+            with outputs.open(archive_temp, max_bytes=MAX_ARCHIVE_BYTES) as output_stream:
+                archive_created = True
                 with zipfile.ZipFile(output_stream, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=False) as bundle:
                     for path, filename in completed:
                         checkpoint()
@@ -458,10 +537,13 @@ class TaobaoExports:
             if _regular(archive_temp).st_size > MAX_ARCHIVE_BYTES:
                 raise TaobaoExportError("本批附件超过 64 MB 上限，请减少选择数量；已完成的 Excel 保留在导出目录")
             checkpoint()
-            os.replace(archive_temp, archive)
+            if archive.exists():
+                raise TaobaoExportError("附件已存在，请重新导出")
+            outputs.replace(archive_temp, archive)
             archive_temp = None
             if on_progress:
                 on_progress(result["message"], 1.0)
+            outputs.finish()
             return result, archive
         except (TaobaoCancelled, TaobaoExportError):
             raise
@@ -473,20 +555,27 @@ class TaobaoExports:
             try:
                 if archive_created and archive_temp is not None:
                     try:
-                        archive_temp.unlink(missing_ok=True)
+                        outputs.remove_owned(archive_temp)
                     except OSError:
                         if on_log:
                             on_log("部分临时文件未能清理，已完成的本地文件仍保留")
             finally:
                 self._run_lock.release()
 
-    def run_json(self, prepared, workspace, on_log=None, on_progress=None, is_cancelled=None):
+    def run_json(self, prepared, workspace, on_log=None, on_progress=None, is_cancelled=None, *,
+                 open_output=None, checkpoint=None):
         """Export selected full detail DTOs as a bounded JSON attachment."""
+        from toolbox.export_output import ExportOutputs
+
+        if not callable(open_output) or not callable(checkpoint):
+            raise TaobaoExportError("导出资源保护不可用，请重新创建任务")
+        task_checkpoint = checkpoint
         if not self._run_lock.acquire(blocking=False):
             raise TaobaoExportError("已有淘宝商品详情任务正在执行，请等待完成")
         rows, product_rows = [], {}
         stopped, reason = False, ""
         temporary = None
+        outputs = None
         try:
             snapshot = self._snapshot(prepared)
             captured = json.loads(snapshot.models.decode("utf-8"))
@@ -504,9 +593,13 @@ class TaobaoExports:
                 shop_output["店铺链接"] = shop_url
             shop_output = {key: value for key, value in shop_output.items() if value}
 
-            def checkpoint():
+            def guard():
+                task_checkpoint()
                 if is_cancelled and is_cancelled():
                     raise TaobaoCancelled(_summary(ids, rows, cancelled=True))
+
+            def checkpoint():
+                outputs.checkpoint() if outputs is not None else guard()
 
             checkpoint()
             credential = self._credential_reader()
@@ -518,7 +611,10 @@ class TaobaoExports:
                 if self._credential_reader() != credential:
                     raise TaobaoExportError("登录状态已变化，本次任务已停止，请重新解析后重试")
 
-            workspace = _mkdir(Path(workspace).absolute())
+            workspace = Path(workspace).absolute()
+            outputs = ExportOutputs([workspace], workspace=workspace,
+                                    open_output=open_output, checkpoint=guard)
+            outputs.mkdir(workspace)
             _plain_chain(workspace)
             import shopping
 
@@ -537,7 +633,8 @@ class TaobaoExports:
                         on_log(f"正在抓取商品 {item_id} 的详情（{index + 1}/{len(ids)}）")
                     if on_progress:
                         on_progress(f"抓取商品详情 {index + 1}/{len(ids)}", index / len(ids))
-                    detail = _detail(shopping.fetch_taobao_item_detail(item_id, credential, log=None), item_id)
+                    detail = _detail(shopping.fetch_taobao_item_detail(item_id, credential, log=None),
+                                     item_id, checkpoint=checkpoint)
                     identity()
                     item = detail.to_dict()
                     if type(item) is not dict:
@@ -546,7 +643,7 @@ class TaobaoExports:
                     item.pop("本地图片目录", None)
                     item.pop("本地图片", None)
                     item["链接"] = f"https://item.taobao.com/item.htm?id={item_id}"
-                    _texts(item, MAX_DETAIL_BYTES)
+                    _texts(item, MAX_DETAIL_BYTES, checkpoint=checkpoint)
                     product_rows[item_id] = item
                     rows.append({"item_id": item_id, "status": "completed",
                                  "message": "商品完整详情已加入 JSON"})
@@ -582,8 +679,8 @@ class TaobaoExports:
                         if row["status"] != "completed"]
             if warnings:
                 payload["导出告警"] = warnings
-            _texts(shop_output, MAX_DETAIL_BYTES)
-            _texts(payload["商品"], MAX_JSON_BYTES)
+            _texts(shop_output, MAX_DETAIL_BYTES, checkpoint=checkpoint)
+            _texts(payload["商品"], MAX_JSON_BYTES, checkpoint=checkpoint)
             data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
             if not data or len(data) > MAX_JSON_BYTES:
                 raise TaobaoExportError("所选商品 JSON 超过 64 MB 上限，请减少选择数量")
@@ -592,16 +689,10 @@ class TaobaoExports:
             if target.exists():
                 raise TaobaoExportError("JSON 附件已存在，请重新导出")
             temporary_candidate = target.with_name("." + secrets.token_hex(8) + ".partial")
-            try:
-                descriptor = os.open(temporary_candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                                     | getattr(os, "O_BINARY", 0))
-            except FileExistsError:
-                raise TaobaoExportError("JSON 临时附件已存在，请稍后重试") from None
             temporary = temporary_candidate
-            with os.fdopen(descriptor, "wb") as output_stream:
+            with outputs.open(temporary, max_bytes=MAX_JSON_BYTES) as output_stream:
                 output_stream.write(data)
                 output_stream.flush()
-                os.fsync(output_stream.fileno())
             if _regular(temporary).st_size != len(data):
                 raise TaobaoExportError("JSON 附件写入校验失败，请稍后重试")
             checkpoint()
@@ -620,6 +711,8 @@ class TaobaoExports:
                 temporary = None
             if on_progress:
                 on_progress(result["message"], 1.0)
+            outputs.path(target)
+            outputs.finish()
             return result, target
         except (TaobaoCancelled, TaobaoExportError):
             raise
@@ -628,7 +721,7 @@ class TaobaoExports:
         finally:
             try:
                 if temporary is not None:
-                    temporary.unlink(missing_ok=True)
+                    outputs.remove_owned(temporary)
             except OSError:
                 if on_log:
                     on_log("JSON 临时附件未能清理")

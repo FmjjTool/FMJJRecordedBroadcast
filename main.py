@@ -13,6 +13,12 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
 
+# 固定 WebUI 只读操作工作进程先于 Qt、配置与账号初始化，仅读私有管道。
+if "--webui-isolated-worker" in sys.argv:
+    from toolbox.webui.isolated_worker import main as _webui_isolated_main
+
+    sys.exit(_webui_isolated_main())
+
 # 共享代理工作进程先于 Qt、配置与账号初始化，仅接受父进程私有管道。
 if "--wechat-unified-capture-worker" in sys.argv:
     from toolbox.wechat_unified_worker import main as _wechat_unified_main

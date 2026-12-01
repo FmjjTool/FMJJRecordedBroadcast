@@ -10,16 +10,18 @@ import json
 import hashlib
 import hmac
 import http.client
+import ipaddress
 import logging
 import math
 import os
+import re
 import secrets
 import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
-import urllib.parse
 import webbrowser
 from pathlib import Path
 
@@ -41,6 +43,7 @@ class WebUILauncher:
         self._host = ""
         self._last_error = ""
         self._ready = False
+        self._tls_name = ""
 
     def config(self) -> dict:
         cfg = load_convert_config()
@@ -52,11 +55,15 @@ class WebUILauncher:
             port = _DEFAULT_PORT
         return {"port": port,
                 "auto_start": bool(cfg.get("webui_auto_start", False)),
-                "lan": bool(cfg.get("webui_lan", False))}
+                "lan": bool(cfg.get("webui_lan", False)),
+                **{key: value if type(value := cfg.get("webui_" + key, "")) is str else ""
+                   for key in ("tls_cert", "tls_key", "tls_name")}}
 
     def save_config(self, port: int | None = None,
                     auto_start: bool | None = None,
-                    lan: bool | None = None) -> dict:
+                    lan: bool | None = None, *,
+                    tls_cert: str | None = None, tls_key: str | None = None,
+                    tls_name: str | None = None) -> dict:
         cfg = load_convert_config()
         if port is not None:
             cfg["webui_port"] = int(port)
@@ -64,6 +71,12 @@ class WebUILauncher:
             cfg["webui_auto_start"] = bool(auto_start)
         if lan is not None:
             cfg["webui_lan"] = bool(lan)
+        for key, value in (("tls_cert", tls_cert), ("tls_key", tls_key),
+                           ("tls_name", tls_name)):
+            if value is not None:
+                if type(value) is not str or len(value) > 1024 or any(ord(c) < 32 for c in value):
+                    raise ValueError("WebUI 证书配置无效")
+                cfg["webui_" + key] = value
         save_convert_config(cfg)
         return self.config()
 
@@ -86,7 +99,9 @@ class WebUILauncher:
             if running and not owned:
                 self._port = port
             lan_enabled = self._host == "0.0.0.0" or (not owned and cfg["lan"])
-            lan_ip = _lan_ip() if running and lan_enabled else ""
+            # HTTPS addresses use the verified configured name. An unrelated
+            # LAN/DNS probe must not extend the launch readiness deadline.
+            lan_ip = ""
             url = self.url() if running else ""
             if owned and not self._ready:
                 running = False
@@ -97,7 +112,7 @@ class WebUILauncher:
                     "port": self._port or port, "host": self._host,
                     "url": url if running else "",
                     "lan_ip": lan_ip,
-                    "lan_url": self.lan_url() if lan_ip else "",
+                    "lan_url": self.lan_url() if running and lan_enabled and owned else "",
                     "pid": proc.pid if proc is not None else 0,
                     "error": self._last_error}
         finally:
@@ -109,6 +124,7 @@ class WebUILauncher:
         self._token = ""
         self._port = 0
         self._host = ""
+        self._tls_name = ""
 
     def _process_exited(self, proc) -> bool:
         try:
@@ -120,22 +136,12 @@ class WebUILauncher:
 
     def url(self) -> str:
         # 访问口令仅由本次启动的父进程持有，不读取旧的明文地址文件。
-        return self._url_for("127.0.0.1")
+        return self._url_for(self._tls_name or "127.0.0.1")
 
     def lan_url(self) -> str:
-        ip = _lan_ip()
-        if not ip:
-            return ""
-        direct = self._url_for(ip)
-        if direct:
-            return direct
-        source = self.url()
-        if not source:
-            return ""
-        parts = urllib.parse.urlsplit(source)
-        netloc = f"{ip}:{parts.port or self._port or _DEFAULT_PORT}"
-        return urllib.parse.urlunsplit(
-            (parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+        if self._host == "0.0.0.0" and self._tls_name:
+            return self._url_for(self._tls_name)
+        return ""
 
     def phone_url(self) -> str:
         return self.lan_url() or self.url()
@@ -144,16 +150,22 @@ class WebUILauncher:
         if not self._lock.acquire(blocking=False):
             return ""
         try:
+            if host != (self._tls_name or "127.0.0.1"):
+                return ""
             if self._proc is not None and self._process_exited(self._proc):
                 self._clear_process()
             if self._ready and self._proc is not None and host and self._port and self._token:
-                return f"http://{host}:{self._port}/?token={self._token}"
+                scheme = "https" if self._tls_name else "http"
+                authority = f"[{host}]" if ":" in host else host
+                return f"{scheme}://{authority}:{self._port}/?token={self._token}"
             return ""
         finally:
             self._lock.release()
 
     def start(self, port: int | None = None,
-              lan: bool | None = None) -> dict:
+              lan: bool | None = None, *,
+              tls_cert: str | None = None, tls_key: str | None = None,
+              tls_name: str | None = None) -> dict:
         with self._lock:
             deadline = time.monotonic() + _START_TIMEOUT
             current = self.status(_health_timeout=max(0.0, deadline - time.monotonic()))
@@ -176,16 +188,32 @@ class WebUILauncher:
                 raise ValueError(f"端口 {target} 已被其他程序占用")
             if lan is None:
                 lan = cfg["lan"]
+            client_tls = None
+            cert = key = name = ""
+            if lan:
+                try:
+                    cert, key, name, client_tls = _tls_configuration(
+                        cfg["tls_cert"] if tls_cert is None else tls_cert,
+                        cfg["tls_key"] if tls_key is None else tls_key,
+                        cfg["tls_name"] if tls_name is None else tls_name)
+                except ValueError as exc:
+                    self._last_error = str(exc)
+                    raise
+            if time.monotonic() >= deadline:
+                self._last_error = "WebUI 证书检查超出启动时限，请重试"
+                raise RuntimeError(self._last_error)
             host = "0.0.0.0" if lan else "127.0.0.1"
             token = secrets.token_urlsafe(24)
             self._ready = False
             try:
-                proc = self._spawn(target, token, host)
+                proc = (self._spawn(target, token, host, tls_cert=cert, tls_key=key)
+                        if client_tls is not None else self._spawn(target, token, host))
             except Exception:
                 self._last_error = "WebUI 进程无法启动，请检查运行环境后重试"
                 raise RuntimeError(self._last_error) from None
             self._proc, self._port, self._token = proc, target, token
             self._host = host
+            self._tls_name = name
             self._last_error = ""
             while time.monotonic() < deadline:
                 if self._process_exited(proc):
@@ -195,7 +223,10 @@ class WebUILauncher:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
-                if _health(target, token, timeout=remaining):
+                healthy = (_health(target, token, timeout=remaining,
+                                   ssl_context=client_tls, server_hostname=name)
+                           if client_tls is not None else _health(target, token, timeout=remaining))
+                if healthy:
                     if time.monotonic() >= deadline or self._process_exited(proc):
                         break
                     self._ready = True
@@ -271,13 +302,16 @@ class WebUILauncher:
             raise RuntimeError("无法打开浏览器，请检查默认浏览器设置") from None
         return url
 
-    def _spawn(self, port: int, token: str, host: str) -> subprocess.Popen:
+    def _spawn(self, port: int, token: str, host: str, *,
+               tls_cert: str = "", tls_key: str = "") -> subprocess.Popen:
         root = get_app_root()
         command = [sys.executable]
         if not getattr(sys, "frozen", False):
             command.append(str(root / "main.py"))
         command += ["--webui", "--webui-port", str(port),
                     f"--webui-host={host}"]
+        if tls_cert or tls_key:
+            command += ["--webui-tls-cert", tls_cert, "--webui-tls-key", tls_key]
         log_dir = root / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / "webui.log"
@@ -334,8 +368,77 @@ def _port_in_use(port: int, *, timeout: float = 0.5) -> bool:
         return True
 
 
-def _health(port: int, token: str = "", *, timeout: float = 1.0) -> bool:
-    connection = response = guard_socket = timer = None
+def _tls_name(value: str) -> str:
+    if (type(value) is not str or not 0 < len(value) <= 253 or value != value.strip()
+            or any(c in value for c in "/@\\?#%*[]") or any(ord(c) < 33 for c in value)):
+        raise ValueError("请填写证书匹配的域名或 IP，不含协议、端口或路径")
+    try:
+        address = ipaddress.ip_address(value)
+    except ValueError:
+        pass
+    else:
+        if address.version != 4:
+            raise ValueError("当前 WebUI 仅监听 IPv4，请使用域名或 IPv4 访问名称")
+        return address.compressed
+    try:
+        name = value.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        raise ValueError("证书访问名称无效") from None
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    if len(name) > 253 or re.fullmatch(label + r"(?:\." + label + r")*", name) is None:
+        raise ValueError("请填写证书匹配的域名或 IP，不含协议、端口或路径")
+    return name
+
+
+def _tls_configuration(cert: str, key: str, name: str):
+    if not cert or not key or not name:
+        raise ValueError("局域网访问需要 HTTPS 证书、私钥和证书匹配的访问名称")
+    name = _tls_name(name)
+    try:
+        # Only explicit local PEM files are accepted; never fetch a certificate.
+        for value in (cert, key):
+            if (type(value) is not str or len(value) > 1024
+                    or any(ord(c) < 32 for c in value)):
+                raise ValueError()
+            path = Path(value)
+            if (not path.is_absolute() or value.startswith(("\\\\", "//"))
+                    or ".." in path.parts):
+                raise ValueError()
+            if os.name == "nt":
+                import ctypes
+                from ctypes import wintypes
+                drive_type = ctypes.WinDLL("kernel32", use_last_error=True).GetDriveTypeW
+                drive_type.argtypes = [wintypes.LPCWSTR]
+                drive_type.restype = wintypes.UINT
+                if drive_type(path.anchor) != 3:  # fixed local disk only
+                    raise ValueError()
+            # Check ancestors before accessing a descendant through a link.
+            import stat
+            for candidate in (*reversed(path.parents), path):
+                info = candidate.lstat()
+                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                    raise ValueError()
+                if candidate != path and not stat.S_ISDIR(info.st_mode):
+                    raise ValueError()
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 2 * 1024 * 1024:
+                raise ValueError()
+        server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.minimum_version = ssl.TLSVersion.TLSv1_2
+        def no_prompt():
+            raise ValueError("interactive TLS keys are not supported")
+        server.load_cert_chain(cert, key, password=no_prompt)
+        client = ssl.create_default_context()
+        client.minimum_version = ssl.TLSVersion.TLSv1_2
+        client.load_verify_locations(cafile=cert)
+        return cert, key, name, client
+    except Exception:
+        raise ValueError("HTTPS 证书或私钥不可用，请检查本地 PEM 文件、有效期及名称配置") from None
+
+
+def _health(port: int, token: str = "", *, timeout: float = 1.0,
+            ssl_context: ssl.SSLContext | None = None, server_hostname: str = "") -> bool:
+    connection = response = timer = None
+    guarded = []
     expired = threading.Event()
     try:
         budget = float(timeout)
@@ -344,26 +447,47 @@ def _health(port: int, token: str = "", *, timeout: float = 1.0) -> bool:
         budget = min(1.0, budget)
         deadline = time.monotonic() + budget
         challenge = secrets.token_hex(16) if token else ""
-        # Fixed loopback connection: no proxy lookup and no redirect handling.
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=budget)
-        connection.connect()
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        # Keep a socket reference even when HTTPResponse owns a Connection: close
-        # stream. Shutdown interrupts both header and body drip reads on Windows.
-        guard_socket = connection.sock.dup()
-
         def expire():
             expired.set()
-            try:
-                guard_socket.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+            for sock in tuple(guarded):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
-        timer = threading.Timer(remaining, expire)
+        # Fixed loopback TCP target; TLS identity is separately checked against
+        # the configured certificate name. No DNS, proxy or redirect is used.
+        class LoopbackConnection(http.client.HTTPConnection):
+            def connect(self):
+                self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                guarded.append(self.sock)
+                self.sock.settimeout(budget)
+                if expired.is_set():
+                    raise TimeoutError()
+                self.sock.connect(("127.0.0.1", port))
+                if ssl_context is not None:
+                    if (not ssl_context.check_hostname
+                            or ssl_context.verify_mode != ssl.CERT_REQUIRED
+                            or not server_hostname):
+                        raise ValueError("verified TLS context required")
+                    self.sock = ssl_context.wrap_socket(self.sock,
+                        server_hostname=server_hostname, do_handshake_on_connect=False)
+                    guarded.append(self.sock)
+                    remaining = deadline - time.monotonic()
+                    if expired.is_set() or remaining <= 0:
+                        raise TimeoutError()
+                    self.sock.settimeout(remaining)
+                    self.sock.do_handshake()
+                remaining = deadline - time.monotonic()
+                if expired.is_set() or remaining <= 0:
+                    raise TimeoutError()
+                self.sock.settimeout(remaining)
+
+        connection = LoopbackConnection("127.0.0.1", port, timeout=budget)
+        timer = threading.Timer(budget, expire)
         timer.daemon = True
         timer.start()
+        connection.connect()
         headers = {"Connection": "close"}
         if challenge:
             headers["X-WebUI-Ready"] = challenge
@@ -389,7 +513,7 @@ def _health(port: int, token: str = "", *, timeout: float = 1.0) -> bool:
     finally:
         if timer is not None:
             timer.cancel()
-        for item in (response, guard_socket, connection):
+        for item in (response, connection, *guarded):
             if item is not None:
                 try:
                     item.close()

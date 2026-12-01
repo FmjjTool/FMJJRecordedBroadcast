@@ -42,7 +42,10 @@ def cdn_url(value):
             raise ValueError()
     except ValueError:
         raise TaobaoMediaError("商品图片来源不受支持，本项已停止") from None
-    return value
+    # The established image CDN allowlist supports TLS. Keep that host scope,
+    # but never send even a legacy http URL over a cleartext connection.
+    authority = host + (":443" if parts.scheme == "https" and parts.port == 443 else "")
+    return "https://" + authority + (parts.path or "/") + ("?" + parts.query if parts.query else "")
 
 
 def regular(path):
@@ -102,7 +105,8 @@ def validate_picture(path, *, max_bytes, max_pixels):
 class TaobaoImageDownloader:
     """Callable matching shopping.download_item_images' injected boundary."""
 
-    def __init__(self, root, *, checkpoint, max_file_bytes, max_total_bytes, max_pixels):
+    def __init__(self, root, *, checkpoint, max_file_bytes, max_total_bytes, max_pixels,
+                 output=None):
         self.root = Path(root)
         self.checkpoint = checkpoint
         self.max_file_bytes = max_file_bytes
@@ -111,20 +115,31 @@ class TaobaoImageDownloader:
         self.downloaded = set()
         self.total_bytes = 0
         self._accounted_paths = set()
+        self.output = output
+        self._failed = False
 
     def _check(self):
         # Preserve the L3 caller's cancellation/auth exception verbatim without
         # mistaking InterruptedError (an OSError subclass) for an image failure.
         try:
+            if self._failed:
+                raise TaobaoMediaError("商品图片资源限制校验失败，本批已停止")
             self.checkpoint()
         except Exception as error:
             raise _CheckpointStop(error) from None
+
+    def _limit(self):
+        self._failed = True
+        if self.output is not None:
+            self.output.reject()
+        raise TaobaoMediaError("商品图片超过大小上限，本批已停止")
 
     def __call__(self, urls, folder, prefix, log=None, threads=6, *, existing=None):
         import httpx
         from shopping import UA_PC, _image_filename
 
-        folder = ensure_directory(below(Path(folder), self.root))
+        folder = below(Path(folder), self.root)
+        folder = self.output.mkdir(folder) if self.output is not None else ensure_directory(folder)
         if (type(prefix) is not str or not prefix or Path(prefix).name != prefix
                 or any(c in prefix for c in '/\\<>:"|?*')
                 or any(ord(c) < 32 for c in prefix)):
@@ -144,7 +159,9 @@ class TaobaoImageDownloader:
                 if cached not in self._accounted_paths:
                     self.total_bytes += regular(cached).st_size
                     if self.total_bytes > self.max_total_bytes:
-                        raise TaobaoMediaError("商品图片超过大小上限，本项已停止")
+                        self._limit()
+                    if self.output is not None:
+                        self.output.account_existing(cached, max_bytes=self.max_file_bytes)
                     self._accounted_paths.add(cached)
                 paths.append(str(cached))
                 self.downloaded.add(url)
@@ -160,15 +177,16 @@ class TaobaoImageDownloader:
                     if response.is_redirect or (length and (not length.isdecimal() or int(length) > self.max_file_bytes)):
                         continue
                     size = 0
-                    descriptor = os.open(path, flags)
+                    stream = (self.output.open(path, max_bytes=self.max_file_bytes)
+                              if self.output is not None else os.fdopen(os.open(path, flags), "wb"))
                     created = True
-                    with os.fdopen(descriptor, "wb") as stream:
+                    with stream:
                         for chunk in response.iter_bytes(64 * 1024):
                             self._check()
                             size += len(chunk)
                             self.total_bytes += len(chunk)
                             if size > self.max_file_bytes or self.total_bytes > self.max_total_bytes:
-                                raise TaobaoMediaError("商品图片超过大小上限，本项已停止")
+                                self._limit()
                             stream.write(chunk)
                 validate_picture(path, max_bytes=self.max_file_bytes, max_pixels=self.max_pixels)
                 complete = True
@@ -180,10 +198,16 @@ class TaobaoImageDownloader:
             except TaobaoMediaError:
                 raise
             except Exception:
+                if self.output is not None:
+                    # A rejected sink/deadline is never an optional image miss.
+                    self.output.checkpoint()
                 # Missing/invalid image data is optional: the workbook keeps its
                 # source URL. No raw URL, platform error or local path is logged.
                 pass
             finally:
                 if created and not complete:
-                    path.unlink(missing_ok=True)
+                    if self.output is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        self.output.remove_owned(path)
         return paths

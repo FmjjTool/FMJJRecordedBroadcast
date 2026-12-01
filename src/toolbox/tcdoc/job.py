@@ -14,6 +14,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
+from toolbox import output_privacy
+
 from . import (browse, config as cfg_mod, http_api, images, members, report,
                revision, schedule_settings, session, storage, tables)
 
@@ -26,6 +28,16 @@ ARCHIVE_INTERVAL_SECONDS = 0.2  # 修订/成员按文档低频串行，不与指
 
 def log(message: str) -> None:
     """追加一行采集日志（pythonw / 无控制台环境下也能留痕）。"""
+    safe_message = "[日志内容已拒绝]"
+    try:
+        if (type(message) is str and len(message) <= 65536
+                and len(message.encode("utf-8")) <= 65536):
+            cleaned = output_privacy.clean_text(message)
+            if (type(cleaned) is str and len(cleaned) <= 65536
+                    and len(cleaned.encode("utf-8")) <= 65536):
+                safe_message = cleaned
+    except Exception:  # noqa: BLE001 - 过滤失败只写固定安全占位，不回显原文
+        pass
     try:
         path = cfg_mod.log_path()
         if path.exists() and path.stat().st_size > LOG_MAX_BYTES:
@@ -38,7 +50,7 @@ def log(message: str) -> None:
                 pass
         stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         with open(path, "a", encoding="utf-8") as f:
-            f.write(f"{stamp} {message}\n")
+            f.write(f"{stamp} {safe_message}\n")
     except Exception:  # noqa: BLE001 - 日志失败不能打断采集
         pass
 

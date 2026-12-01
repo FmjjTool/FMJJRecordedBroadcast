@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from toolbox.webui.errors import NotFound
 from toolbox.webui.jobs import JobManager
+from toolbox.webui.isolated_calls import IsolatedCalls
 from toolbox.webui.server import (AttachmentResponse, BytesResponse,
                                   FileResponse, RangeResponse, WebUIServer)
 from toolbox.webui.services.account_config import AccountConfigService
@@ -44,13 +45,14 @@ from version import APP_VERSION
 
 def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context=None) -> WebUIServer:
     jobs = JobManager()
+    isolated = IsolatedCalls()
     account_config = AccountConfigService()
     collected = CollectedService()
     dashboard = DashboardService()
     cover = CoverService(jobs)
     certificates = CertificateService()
     assets = AssetService(jobs)
-    record = RecordService(jobs)
+    record = RecordService(jobs, isolated=isolated)
     modules = ModuleService()
     dependencies = DependencyService(jobs)
     offline = OfflineService(jobs)
@@ -77,7 +79,13 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     music_download = MusicDownloadService(jobs)
     music_tag = MusicTagService(jobs)
     performance = PerformanceService()
-    server = WebUIServer(token, host=host, port=port, on_stop=jobs.close,
+    def close_workers():
+        try:
+            isolated.close()
+        finally:
+            jobs.close()
+
+    server = WebUIServer(token, host=host, port=port, on_stop=close_workers,
                          ssl_context=ssl_context)
 
     server.get("/api/health", lambda req: {
@@ -445,7 +453,9 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
 
     def artifact_download(req):
         path = artifacts.file(req.q("kind"), req.q("rel"))
-        return FileResponse(path, path.name, "application/octet-stream")
+        mime = ("application/json; charset=utf-8" if path.suffix.lower() == ".json"
+                else "application/octet-stream")
+        return FileResponse(path, path.name, mime)
     server.get("/api/tools/artifacts/file", artifact_download)
 
     server.get("/api/netdisk", lambda req: netdisk.overview())

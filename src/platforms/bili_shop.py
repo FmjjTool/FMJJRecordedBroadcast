@@ -406,7 +406,7 @@ def preview_image(url: str) -> bytes:
 
 
 def export_items_xlsx(shop: BiliShop, path: Path | None = None, *,
-                      image_root: Path | None = None) -> Path:
+                      image_root: Path | None = None, output=None) -> Path:
     """导出商品列表 Excel（B站小店）。"""
     from openpyxl import Workbook
     from openpyxl.drawing.image import Image as XLImage
@@ -414,9 +414,14 @@ def export_items_xlsx(shop: BiliShop, path: Path | None = None, *,
     from openpyxl.utils import get_column_letter
 
     if path is None:
+        if output is not None:
+            output.reject()
         ts = datetime.now(_BEIJING).strftime("%Y%m%d_%H%M%S")
         path = shop_subdir(shop) / f"商品列表_{ts}.xlsx"
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if output is None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        output.mkdir(path.parent)
 
     wb = Workbook()
     ws = wb.active
@@ -437,6 +442,8 @@ def export_items_xlsx(shop: BiliShop, path: Path | None = None, *,
         ws.column_dimensions[get_column_letter(i)].width = w
 
     for idx, it in enumerate(shop.items, 1):
+        if output is not None:
+            output.checkpoint()
         ws.append([idx, it.title, it.price_text, it.item_id, it.source,
                    it.cover, it.card_url, shop.name, shop.mid, shop.fans,
                    shop.parsed_at])
@@ -456,5 +463,10 @@ def export_items_xlsx(shop: BiliShop, path: Path | None = None, *,
                 pass
     if any(item.image_file for item in shop.items):
         ws.column_dimensions["L"].width = 20
-    wb.save(str(path))
+    if output is None:
+        wb.save(str(path))
+    else:
+        from toolbox.export_output import save_workbook
+        with output.open(path) as stream:
+            save_workbook(wb, stream, output.checkpoint)
     return path

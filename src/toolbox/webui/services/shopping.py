@@ -128,6 +128,7 @@ class ShoppingService:
             try:
                 result, artifact = self.exports.export(
                     body, task.workspace,
+                    open_output=task.open_output, checkpoint=task.checkpoint,
                     is_cancelled=lambda: bool(task.cancel_requested),
                     on_progress=lambda message, value: task.update(message, value))
                 if task.cancel_requested:
@@ -171,6 +172,7 @@ class ShoppingService:
             try:
                 result, artifact = runner(
                     prepared, task.workspace, on_log=task.log,
+                    open_output=task.open_output, checkpoint=task.checkpoint,
                     on_progress=lambda message, value: task.update(message, value),
                     is_cancelled=lambda: bool(task.cancel_requested))
                 task.result = result

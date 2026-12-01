@@ -18,12 +18,15 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from toolbox import wechat_store as store
+from toolbox import output_privacy
 from toolbox.durable_io import exclusive_file_lock
 
 STATUS_LABELS = store.STATUS_LABELS
 MAX_LINKS = 30
 MAX_EXPORT = 200
 MAX_INDEX = 50000
+_MAX_INDEX_CELL_BYTES = 65536
+_MAX_INDEX_BYTES = 8 * 1024 * 1024
 FORMATS = ('html', 'docx', 'md', 'pdf')
 # “抓取全部”持续读取到平台返回历史末尾，同时保留异常保护上限，
 # 防止平台返回不断前进的伪分页时任务无限运行。
@@ -526,33 +529,90 @@ def finish_pdf(key, success, error=''):
     store.set_status(key, 'exported' if success else 'failed', '' if success else 'PDF 生成失败，请重试')
 
 
-def _csv_cell(value):
-    text = str(value or '')
+def _csv_cell(value, *, public_article_url=False):
+    """Filter exact, bounded text before CSV escaping, including direct callers."""
+    if value is None:
+        value = ''
+    try:
+        if (type(value) is not str or len(value) > _MAX_INDEX_CELL_BYTES
+                or len(value.encode('utf-8')) > _MAX_INDEX_CELL_BYTES):
+            raise ValueError
+        text = output_privacy.clean_text(value)
+        if (type(text) is not str or len(text) > _MAX_INDEX_CELL_BYTES
+                or len(text.encode('utf-8')) > _MAX_INDEX_CELL_BYTES):
+            raise ValueError
+        # The store validator permits only public article identity parameters.
+        # Preserve those after the shared filter has ruled out labelled/known
+        # secrets; its general URL policy otherwise drops __biz/idx/sn too.
+        if public_article_url and text.startswith('https://mp.weixin.qq.com/'):
+            try:
+                store.article_id(value)
+            except ValueError:
+                pass
+            else:
+                text = value
+    except Exception:
+        raise WechatUserError('清单内容格式或资源限制校验失败，未导出') from None
     return "'" + text if text.lstrip().startswith(('=', '+', '-', '@')) or text.startswith(('\t', '\r', '\n')) else text
 
 
 def index_csv(filters=None):
-    filters = {k: v for k, v in dict(filters or {}).items() if k in
-               ('biz', 'keyword', 'date_from', 'date_to', 'status', 'sort', 'order')}
-    first = list_articles(**filters, offset=0, limit=200)
-    if first['total'] > MAX_INDEX:
-        raise WechatUserError('清单超过 50 000 条，请缩小筛选范围后导出')
-    stream = io.StringIO(newline='')
-    writer = csv.writer(stream)
-    writer.writerow(['格式版本', '公众号', '标题', '发布时间', '状态', '公开链接', '说明'])
+    if filters is None:
+        filters = {}
+    if type(filters) is not dict or len(filters) > 64:
+        raise WechatUserError('清单筛选格式无效，未导出')
+    allowed = ('biz', 'keyword', 'date_from', 'date_to', 'status', 'sort', 'order')
+    selected = {}
+    for key, value in filters.items():
+        if type(key) is not str:
+            raise WechatUserError('清单筛选格式无效，未导出')
+        if key in allowed:
+            if type(value) is not str or len(value) > _MAX_INDEX_CELL_BYTES:
+                raise WechatUserError('清单筛选格式无效，未导出')
+            selected[key] = value
+    filters = selected
+
+    def read_page(offset):
+        page = list_articles(**filters, offset=offset, limit=200)
+        if (type(page) is not dict or type(page.get('total')) is not int
+                or not 0 <= page['total'] <= MAX_INDEX
+                or type(page.get('items')) is not list
+                or len(page['items']) > min(200, page['total'])):
+            raise WechatUserError('清单数量或格式无效，请缩小筛选范围后重试')
+        return page
+
+    first = read_page(0)
+    output = bytearray([239, 187, 191])
+
+    def write_row(values):
+        stream = io.StringIO(newline='')
+        csv.writer(stream).writerow(values)
+        data = stream.getvalue().encode('utf-8')
+        if len(data) > _MAX_INDEX_BYTES - len(output):
+            raise WechatUserError('清单文件超过 8 MiB，请缩小筛选范围后导出')
+        output.extend(data)
+
+    write_row(['格式版本', '公众号', '标题', '发布时间', '状态', '公开链接', '说明'])
     rows = first['items']
     count = 0
     while True:
         for row in rows:
-            writer.writerow([_csv_cell(v) for v in ('1', row['account'], row['title'], row['publish_time'],
-                             STATUS_LABELS.get(row['status'], row['status']), row['url'], row['error'])])
+            fields = ('account', 'title', 'publish_time', 'status', 'url', 'error')
+            if (type(row) is not dict or any(field not in row for field in fields)
+                    or type(row['status']) is not str or count >= MAX_INDEX):
+                raise WechatUserError('清单内容格式或资源限制校验失败，未导出')
+            write_row([_csv_cell('1'), _csv_cell(row['account']),
+                       _csv_cell(row['title']), _csv_cell(row['publish_time']),
+                       _csv_cell(STATUS_LABELS.get(row['status'], row['status'])),
+                       _csv_cell(row['url'], public_article_url=True),
+                       _csv_cell(row['error'])])
             count += 1
         if count >= first['total'] or not rows:
             break
-        rows = list_articles(**filters, offset=count, limit=200)['items']
+        rows = read_page(count)['items']
         if count + len(rows) > MAX_INDEX:
             raise WechatUserError('清单数量已变化，请缩小范围后重试')
-    return ('\ufeff' + stream.getvalue()).encode('utf-8')
+    return bytes(output)
 
 
 def export_index(filters, out_path):
