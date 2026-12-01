@@ -17,42 +17,60 @@ def collect_members(doc_key: str, *, confirmed: bool = False,
                     on_status=None, is_cancelled=None) -> dict:
     """Keep the collector's real completeness, including its 100-page limit."""
     _confirmed(confirmed)
-    with _operation():
-        _check_cancelled(is_cancelled)
-        doc = validate_document(doc_key)
-        from toolbox.tcdoc import members
+    from toolbox.tcdoc import http_api
+    from toolbox.tcdoc.browser_identity import browser_step
 
-        paths = _archive_guard("members", doc)
-        _status(on_status, "正在读取文档成员；可在落盘前取消")
-        try:
-            result = members.collect(
-                doc, on_status=lambda _text: _status(on_status, "正在读取成员名单；可在落盘前取消"))
-        except Exception:
-            raise ValueError("成员名单读取失败，请检查登录状态、文档权限或网络后重试") from None
-        _check_cancelled(is_cancelled)
-        _same_document(doc)
-        if not isinstance(result, dict) or result.get("doc_key") != doc["key"]:
-            raise ValueError("成员名单返回的目标不一致，未保存")
-        _status(on_status, "正在保存成员名单及导出文件")
-        try:
-            _archive_guard("members", doc, paths)
-            saved = members.save(result, path=paths["database"])
-        except Exception:
-            raise ValueError("成员存档未完成，可能已有部分本地结果；请检查后重试") from None
-        artifacts = {
-            "database": {"saved": True},
-            "json": _artifact(saved.get("json"), error=bool(saved.get("json_error")), label="成员 JSON"),
-            "excel": _artifact(saved.get("excel"), error=bool(saved.get("excel_error")), label="成员 Excel"),
-        }
-        complete = result.get("complete") is True
-        partial = not complete or any(a.get("error") for a in artifacts.values())
-        return {
-            "doc_key": doc["key"], "name": doc["name"], "complete": complete,
-            "pages": int(result.get("pages") or 0), "added": int(saved.get("added") or 0),
-            "records": int(saved.get("records") or 0), "unique": int(saved.get("unique") or 0),
-            "roles": {str(k): int(v) for k, v in (saved.get("roles") or {}).items()},
-            "status": "partial" if partial else "success", "artifacts": artifacts,
-        }
+    with _operation(), http_api.job_identity_scope():
+        return browser_step(_collect_members)(doc_key, on_status, is_cancelled)
+
+
+def _collect_members(doc_key, on_status, is_cancelled):
+    from toolbox.tcdoc import http_api, members
+    from toolbox.tcdoc.browser_identity import browser_step
+
+    http_api.check_job_identity()
+    notify = browser_step(on_status) if on_status else None
+    status = browser_step(lambda text: _status(notify, text))
+    cancelled = browser_step(is_cancelled) if is_cancelled else None
+    browser_step(_check_cancelled)(cancelled)
+    doc = browser_step(validate_document)(doc_key)
+    paths = browser_step(_archive_guard)("members", doc)
+    status("正在读取文档成员；可在落盘前取消")
+    try:
+        result = browser_step(members.collect)(
+            doc, on_status=lambda _text: status("正在读取成员名单；可在落盘前取消"))
+    except http_api.SessionStopped:
+        raise
+    except Exception:
+        raise ValueError("成员名单读取失败，请检查登录状态、文档权限或网络后重试") from None
+    browser_step(_check_cancelled)(cancelled)
+    browser_step(_same_document)(doc)
+    if not isinstance(result, dict) or result.get("doc_key") != doc["key"]:
+        raise ValueError("成员名单返回的目标不一致，未保存")
+    status("正在保存成员名单及导出文件")
+    try:
+        browser_step(_archive_guard)("members", doc, paths)
+        saved = browser_step(members.save)(result, path=paths["database"])
+    except http_api.SessionStopped:
+        raise
+    except Exception:
+        raise ValueError("成员存档未完成，可能已有部分本地结果；请检查后重试") from None
+    artifacts = {
+        "database": {"saved": True},
+        "json": browser_step(_artifact)(
+            saved.get("json"), error=bool(saved.get("json_error")), label="成员 JSON"),
+        "excel": browser_step(_artifact)(
+            saved.get("excel"), error=bool(saved.get("excel_error")), label="成员 Excel"),
+    }
+    complete = result.get("complete") is True
+    partial = not complete or any(a.get("error") for a in artifacts.values())
+    return {
+        "doc_key": doc["key"], "name": doc["name"], "complete": complete,
+        "pages": int(result.get("pages") or 0), "added": int(saved.get("added") or 0),
+        "records": int(saved.get("records") or 0), "unique": int(saved.get("unique") or 0),
+        "roles": {str(k): int(v) for k, v in (saved.get("roles") or {}).items()},
+        "status": "partial" if partial else "success", "artifacts": artifacts,
+    }
 
 
 def validate_report_documents(doc_keys) -> list[dict]:

@@ -30,7 +30,10 @@ from pathlib import Path
 from . import config as cfg_mod
 from . import http_api
 from . import tables as t
-from .revision import RevisionError, _login_user
+from .revision import (RevisionError, _login_user, _check_active, _storage_step,
+                       _connection, _sql, _commit, _json_snapshot, _save_workbook,
+                       _append, _migration_backup, _output_path, _history_dir,
+                       _MAX_STORAGE_ROWS)
 
 CST = timezone(timedelta(hours=8))
 LIST_URL = "https://docs.qq.com/api/collaboratorsearch/list"
@@ -61,8 +64,13 @@ def _emit(on_status, text: str) -> None:
     if on_status:
         try:
             on_status(text)
+        except http_api.SessionStopped as exc:
+            scope = http_api._JOB_IDENTITY.get()
+            if scope is not None:
+                scope.stop(type(exc))
+            raise
         except Exception:  # noqa: BLE001 - 状态回调不许影响采集
-            pass
+            _check_active()
 
 
 def _role_label(role_id: int, kind: str = "") -> str:
@@ -161,6 +169,7 @@ def collect(doc: dict, on_status=None) -> dict:
     users = sorted(seen.values(), key=lambda u: (-u["role_id"], u["name"]))
     role_counts: dict[str, int] = {}
     for user in users:
+        _check_active()
         role_counts[user["role"]] = role_counts.get(user["role"], 0) + 1
     if not total:
         _emit(on_status, f"「{name}」没有返回成员名单（可能无管理权限）")
@@ -178,35 +187,50 @@ def collect(doc: dict, on_status=None) -> dict:
 # ==================== 存储 ====================
 
 def db_path() -> Path:
-    return cfg_mod.members_db_path()
+    return _history_dir() / "members.db"
 
 
+@_storage_step
 def init_db(path=None) -> Path:
-    path = Path(path or db_path())
+    _check_active()
+    path = _output_path(path or db_path())
+    _check_active()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(path) as conn:
-        conn.executescript(_SCHEMA)
-        cols = {row[1] for row in conn.execute("PRAGMA table_info(members)")}
+    _check_active()
+    with _connection(path) as conn:
+        prior_cols = {row[1] for row in _sql(conn, "PRAGMA table_info(members)")}
+        if prior_cols and "source" not in prior_cols:
+            _migration_backup(conn, path)
+        _sql(conn, "PRAGMA journal_mode=WAL")
+        _sql(conn, "BEGIN IMMEDIATE")
+        for statement in _SCHEMA.split(";"):
+            if statement.strip():
+                _sql(conn, statement.strip())
+        cols = {row[1] for row in _sql(conn, "PRAGMA table_info(members)")}
         if "source" not in cols:
-            conn.execute("ALTER TABLE members ADD COLUMN source TEXT DEFAULT ''")
-        conn.commit()
+            _sql(conn, "ALTER TABLE members ADD COLUMN source TEXT DEFAULT ''")
+        _commit(conn)
     return path
 
 
+@_storage_step
 def save(result: dict, path=None) -> dict:
     """当前名单快照入库（按 uid 去重，保留历史 first_seen）并导出 JSON/Excel。"""
+    if len(result.get("users") or []) > _MAX_STORAGE_ROWS:
+        raise RevisionError("成员记录数超出单次处理限制")
     path = init_db(path)
     doc_key = str(result["doc_key"])
     now = result.get("fetched_at") or datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
     added = 0
-    with sqlite3.connect(path) as conn:
-        conn.execute("UPDATE members SET active=0 WHERE doc_key=?", (doc_key,))
-        existing = {row[0] for row in conn.execute(
+    with _connection(path, write=True) as conn:
+        _sql(conn, "UPDATE members SET active=0 WHERE doc_key=?", (doc_key,))
+        existing = {row[0] for row in _sql(conn,
             "SELECT uid FROM members WHERE doc_key=?", (doc_key,))}
         for user in result.get("users") or []:
+            _check_active()
             if user["uid"] not in existing:
                 added += 1
-            conn.execute(
+            _sql(conn,
                 "INSERT INTO members (doc_key, uid, name, role_id, role, avatar, "
                 "uid_source, source, corp_name, is_org, is_creator, type, raw_json, "
                 "first_seen, last_seen, active) "
@@ -222,7 +246,7 @@ def save(result: dict, path=None) -> dict:
                  user["avatar"], user["uid_source"], user["source"], user["corp_name"],
                  int(user["is_org"]), int(user["is_creator"]), user["type"],
                  json.dumps(user, ensure_ascii=False), now, now))
-        conn.execute(
+        _sql(conn,
             "INSERT OR REPLACE INTO member_meta (doc_key, title, pad_id, total_records, "
             "unique_users, roles_json, login_user, fetched_at, complete) "
             "VALUES (?,?,?,?,?,?,?,?,?)",
@@ -231,7 +255,7 @@ def save(result: dict, path=None) -> dict:
              json.dumps(result.get("role_counts") or {}, ensure_ascii=False),
              (result.get("login_user") or {}).get("name") or "",
              now, 1 if result.get("complete") else 0))
-        conn.commit()
+        _commit(conn)
 
     out = {"doc_key": doc_key, "added": added,
            "records": int(result.get("total_records") or 0),
@@ -240,27 +264,33 @@ def save(result: dict, path=None) -> dict:
            "excel_error": ""}
     stem = cfg_mod.doc_stem({"key": doc_key, "name": result.get("name")})
     try:
-        target = cfg_mod.members_dir() / f"{stem}.json"
-        target.write_text(json.dumps(result, ensure_ascii=False, indent=1),
-                          encoding="utf-8")
+        target = _history_dir("成员名单") / f"{stem}.json"
+        _json_snapshot(target, result)
         out["json"] = target
-    except OSError as exc:
-        out["json_error"] = str(exc)
+    except http_api.SessionStopped:
+        raise
+    except OSError:
+        _check_active()
+        out["json_error"] = "JSON 导出失败，请检查磁盘空间与文件占用"
     try:
-        out["excel"] = export_excel(doc_key, result.get("name") or doc_key)
-    except Exception as exc:  # noqa: BLE001 - Excel 被占用不影响入库与 JSON
-        out["excel_error"] = str(exc)
+        out["excel"] = export_excel(doc_key, result.get("name") or doc_key, path=path)
+    except http_api.SessionStopped:
+        raise
+    except Exception:  # noqa: BLE001 - Excel 被占用不影响入库与 JSON
+        _check_active()
+        out["excel_error"] = "Excel 导出失败，请检查磁盘空间与文件占用"
     return out
 
 
+@_storage_step
 def load_users(doc_key: str, limit: int = 5000, path=None) -> tuple[list[dict], int]:
     """当前名单快照（权限高→低、昵称排序），返回 (users, total)。"""
     path = init_db(path)
-    with sqlite3.connect(path) as conn:
-        total = conn.execute(
+    with _connection(path) as conn:
+        total = _sql(conn,
             "SELECT COUNT(*) FROM members WHERE doc_key=? AND active=1",
             (str(doc_key),)).fetchone()[0]
-        rows = conn.execute(
+        rows = _sql(conn,
             "SELECT uid, name, role, role_id, source, corp_name, avatar, "
             "first_seen, last_seen FROM members WHERE doc_key=? AND active=1 "
             "ORDER BY role_id DESC, name LIMIT ?",
@@ -271,10 +301,11 @@ def load_users(doc_key: str, limit: int = 5000, path=None) -> tuple[list[dict], 
     return users, total
 
 
+@_storage_step
 def meta(doc_key: str, path=None) -> dict:
     path = init_db(path)
-    with sqlite3.connect(path) as conn:
-        row = conn.execute(
+    with _connection(path) as conn:
+        row = _sql(conn,
             "SELECT title, total_records, unique_users, roles_json, login_user, "
             "fetched_at, complete FROM member_meta WHERE doc_key=?",
             (str(doc_key),)).fetchone()
@@ -290,45 +321,49 @@ def meta(doc_key: str, path=None) -> dict:
 
 # ==================== 导出 ====================
 
+@_storage_step
 def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
 
     users, total = load_users(doc_key, limit=1_000_000, path=path)
     meta_info = meta(doc_key, path=path)
-    target = Path(target or (cfg_mod.members_dir()
+    target = Path(target or (_history_dir("成员名单")
                              / f"{cfg_mod.doc_stem({'key': doc_key, 'name': doc_name})}.xlsx"))
-    target.parent.mkdir(parents=True, exist_ok=True)
+    _check_active()
 
     wb = Workbook()
     ws = wb.active
     ws.title = "成员名单"
     head_fill = PatternFill("solid", fgColor="1F2937")
     head_font = Font(color="FFFFFF", bold=True)
-    ws.append(["昵称", "权限等级", "账号来源", "UID", "企业", "首次出现", "最近出现"])
+    _append(ws, ["昵称", "权限等级", "账号来源", "UID", "企业", "首次出现", "最近出现"])
     for cell in ws[1]:
+        _check_active()
         cell.fill = head_fill
         cell.font = head_font
         cell.alignment = Alignment(vertical="center")
     for user in users:
-        ws.append([user["name"], user["role"], user["source"], user["uid"],
+        _check_active()
+        _append(ws, [user["name"], user["role"], user["source"], user["uid"],
                    user["corp_name"], user["first_seen"], user["last_seen"]])
     widths = (24, 14, 12, 24, 20, 21, 21)
     for idx, width in enumerate(widths):
+        _check_active()
         ws.column_dimensions[chr(65 + idx)].width = width
     ws.freeze_panes = "A2"
 
     if meta_info:
         info = wb.create_sheet("说明")
-        info.append(["文档", meta_info.get("title") or doc_name])
-        info.append(["当前登录账号", meta_info.get("login_user") or ""])
-        info.append(["接口记录数", meta_info.get("records")])
-        info.append(["去重后人数", meta_info.get("unique")])
-        info.append(["权限分布", json.dumps(meta_info.get("roles") or {},
+        _append(info, ["文档", meta_info.get("title") or doc_name])
+        _append(info, ["当前登录账号", meta_info.get("login_user") or ""])
+        _append(info, ["接口记录数", meta_info.get("records")])
+        _append(info, ["去重后人数", meta_info.get("unique")])
+        _append(info, ["权限分布", json.dumps(meta_info.get("roles") or {},
                                             ensure_ascii=False)])
-        info.append(["拉取时间", meta_info.get("fetched_at")])
-        info.append(["是否全量", "是" if meta_info.get("complete") else "否（部分页）"])
+        _append(info, ["拉取时间", meta_info.get("fetched_at")])
+        _append(info, ["是否全量", "是" if meta_info.get("complete") else "否（部分页）"])
         info.column_dimensions["A"].width = 16
         info.column_dimensions["B"].width = 48
-    wb.save(target)
+    _save_workbook(wb, target)
     return target

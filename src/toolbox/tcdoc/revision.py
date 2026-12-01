@@ -25,9 +25,15 @@
 from __future__ import annotations
 
 import json
+import os
 import random
 import sqlite3
+import stat
+import tempfile
 import time
+import zipfile
+from contextlib import contextmanager
+from functools import wraps
 from urllib.parse import urlencode
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -40,6 +46,8 @@ CST = timezone(timedelta(hours=8))
 HISTORY_URL = "https://docs.qq.com/dop-api/get/history"
 USER_INFO_URL = "https://docs.qq.com/cgi-bin/online_docs/user_info"
 REV_TYPES = {0: "编辑", 1: "保存版本", 2: "还原"}
+_MAX_EXPORT_BYTES = 128 * 1024 * 1024
+_MAX_STORAGE_ROWS = 1_000_000
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS revision_rows (
@@ -59,12 +67,358 @@ class RevisionError(RuntimeError):
     """修订记录拉取失败（登录态 / 权限 / 接口结构异常）。"""
 
 
+def _check_active():
+    # 历史本地读取/导出不创建任务；采集链内只复用启动时的身份。
+    scope = http_api._JOB_IDENTITY.get()
+    if scope is not None:
+        scope.check()
+
+
+def _storage_step(func):
+    @wraps(func)
+    def guarded(*args, **kwargs):
+        _check_active()
+        try:
+            result = func(*args, **kwargs)
+        except http_api.SessionStopped as exc:
+            scope = http_api._JOB_IDENTITY.get()
+            if scope is not None:
+                scope.stop(type(exc))
+            raise
+        except Exception:
+            _check_active()
+            raise
+        _check_active()
+        return result
+    return guarded
+
+
+def _latch_stop(exc):
+    if not isinstance(exc, http_api.SessionStopped):
+        return False
+    scope = http_api._JOB_IDENTITY.get()
+    if scope is not None:
+        try:
+            scope.stop(type(exc))
+        except http_api.SessionStopped:
+            pass
+    return True
+
+
+class _CheckedCursor:
+    def __init__(self, cursor):
+        self.cursor = cursor
+        self.count = 0
+
+    @property
+    def rowcount(self):
+        _check_active()
+        return self.cursor.rowcount
+
+    def fetchone(self):
+        _check_active()
+        value = self.cursor.fetchone()
+        _check_active()
+        if value is not None:
+            self.count += 1
+            if self.count > _MAX_STORAGE_ROWS:
+                raise RevisionError("本地记录数超出单次处理限制")
+        return value
+
+    def fetchall(self):
+        return list(self)
+
+    def __iter__(self):
+        while True:
+            value = self.fetchone()
+            if value is None:
+                return
+            yield value
+            _check_active()
+
+
+def _sql(conn, statement, parameters=()):
+    _check_active()
+    cursor = conn.execute(statement, parameters)
+    _check_active()
+    return _CheckedCursor(cursor)
+
+
+def _commit(conn):
+    _check_active()
+    conn.commit()
+    _check_active()
+
+
+@contextmanager
+def _connection(path, *, write=False):
+    conn = None
+    failed = False
+    try:
+        _check_active()
+        path = _output_path(path)
+        conn = sqlite3.connect(path)
+        _check_active()
+        _sql(conn, "PRAGMA busy_timeout=10000")
+        if write:
+            _sql(conn, "BEGIN IMMEDIATE")
+        yield conn
+        _check_active()
+    except BaseException:
+        failed = True
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception as exc:
+                if _latch_stop(exc):
+                    raise
+        _check_active()
+        raise
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception as exc:
+                stopped = _latch_stop(exc)
+                _check_active()
+                if stopped or not failed:
+                    raise
+        _check_active()
+
+
+def _output_path(target):
+    _check_active()
+    value = Path(target)
+    if ".." in value.parts or str(value).startswith(("\\\\", "//")):
+        raise ValueError("导出路径无效")
+    value = value.absolute()
+    for part in value.parts[1:]:
+        stem = part.split(".", 1)[0].upper()
+        if (not part or part[-1:] in (" ", ".")
+                or any(ord(ch) < 32 or ord(ch) == 127 or ch in '<>:"|?*' for ch in part)
+                or stem in {"CON", "PRN", "AUX", "NUL",
+                            *(f"COM{i}" for i in range(1, 10)),
+                            *(f"LPT{i}" for i in range(1, 10))}):
+            raise ValueError("导出路径无效")
+    cursor = Path(value.anchor)
+    for part in value.parts[1:]:
+        cursor /= part
+        try:
+            info = cursor.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISLNK(info.st_mode) or (getattr(info, "st_file_attributes", 0)
+                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 1024)):
+            raise ValueError("导出路径不允许链接")
+        if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+            raise ValueError("导出路径不允许硬链接")
+    _check_active()
+    return value
+
+
+def _history_dir(name="") -> Path:
+    # 复用全局路径口径，仅解析；建目录必须留在验证后的存储边界。
+    from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
+    _check_active()
+    root = Path(get_export_dir_readonly()) / EXPORT_CATEGORIES["tcdoc"]
+    return _output_path(root / name if name else root)
+
+
+class _CheckedOutput:
+    def __init__(self, stream):
+        self.stream = stream
+        self.cleanup = False
+        self.written = 0
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+    def write(self, value):
+        if not self.cleanup:
+            _check_active()
+        size = len(value.encode("utf-8")) if type(value) is str else len(value)
+        if self.written + size > _MAX_EXPORT_BYTES:
+            raise RevisionError("导出文件超出单次大小限制")
+        written = self.stream.write(value)
+        self.written += size
+        if not self.cleanup:
+            _check_active()
+        return written
+
+
+@contextmanager
+def _atomic_output(target, *, binary=False):
+    fd = temporary = stream = None
+    failed = False
+    try:
+        target = _output_path(target)
+        _check_active()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        _check_active()
+        fd, temporary = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
+        _check_active()
+        stream = os.fdopen(fd, "w+b" if binary else "w", **({} if binary else {"encoding": "utf-8"}))
+        fd = None
+        _check_active()
+        yield _CheckedOutput(stream)
+        _check_active()
+        stream.flush()
+        _check_active()
+        os.fsync(stream.fileno())
+        _check_active()
+        stream.close()
+        stream = None
+        _check_active()
+        _output_path(target)
+        os.replace(temporary, target)
+        _check_active()
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        cleanup_error = None
+        for resource, cleanup in ((stream, lambda item: item.close()),
+                                  (fd, os.close),
+                                  (temporary, lambda item: os.unlink(item) if os.path.exists(item) else None)):
+            try:
+                if resource is not None:
+                    cleanup(resource)
+            except Exception as exc:
+                stopped = _latch_stop(exc)
+                if cleanup_error is None or stopped:
+                    cleanup_error = exc
+        _check_active()
+        if cleanup_error is not None and (isinstance(cleanup_error, http_api.SessionStopped) or not failed):
+            raise cleanup_error
+
+
+@_storage_step
+def _json_snapshot(target, data):
+    with _atomic_output(target) as stream:
+        for chunk in json.JSONEncoder(ensure_ascii=False, indent=1).iterencode(data):
+            _check_active()
+            stream.write(chunk)
+    _check_active()
+
+
+@_storage_step
+def _save_workbook(wb, target):
+    from openpyxl.writer.excel import ExcelWriter
+
+    failed = False
+    try:
+        with _atomic_output(target, binary=True) as stream:
+            package = zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED,
+                                      allowZip64=True)
+            writing_failed = False
+            try:
+                ExcelWriter(wb, package).write_data()
+                _check_active()
+            except BaseException:
+                writing_failed = True
+                raise
+            finally:
+                # 取消后仍允许向未发布的临时包写结束记录以关闭 ZIP；不发布。
+                stream.cleanup = True
+                try:
+                    package.close()
+                except Exception as exc:
+                    stopped = _latch_stop(exc)
+                    _check_active()
+                    if stopped or not writing_failed:
+                        raise
+                _check_active()
+            _check_active()
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        try:
+            wb.close()
+        except Exception as exc:
+            stopped = _latch_stop(exc)
+            _check_active()
+            if stopped or not failed:
+                raise
+        _check_active()
+
+
+def _append(sheet, values):
+    _check_active()
+    row_number = sheet._current_row + 1
+    sheet.append(values)
+    for index, value in enumerate(values, 1):
+        if type(value) is str:
+            cell = sheet.cell(row=row_number, column=index)
+            cell.data_type = "s"  # 平台昵称/标题只能作为文字，不能生成 Excel 公式。
+    _check_active()
+
+
+@_storage_step
+def _migration_backup(conn, path):
+    """只在已知旧 schema 迁移前备份；完整备份发布后不撤销。"""
+    target = Path(path).with_name(Path(path).name + ".pre-history-storage.bak")
+    target = _output_path(target)
+    if target.exists():
+        _check_active()
+        return
+    fd = temporary = destination = None
+    failed = False
+    try:
+        _check_active()
+        fd, temporary = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
+        _check_active()
+        os.close(fd)
+        fd = None
+        _check_active()
+        destination = sqlite3.connect(temporary)
+        _check_active()
+        conn.backup(destination, pages=64, progress=lambda *_: _check_active())
+        _check_active()
+        destination.close()
+        destination = None
+        _check_active()
+        if not target.exists():
+            _output_path(target)
+            # 不覆盖已存在的迁移备份；与版本发布相同的跨平台策略。
+            if os.name == "nt":
+                os.rename(temporary, target)
+            else:
+                os.link(temporary, target)
+                _check_active()
+                os.unlink(temporary)
+        _check_active()
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        cleanup_error = None
+        for resource, cleanup in ((destination, lambda item: item.close()),
+                                  (fd, os.close),
+                                  (temporary, lambda item: os.unlink(item) if os.path.exists(item) else None)):
+            try:
+                if resource is not None:
+                    cleanup(resource)
+            except Exception as exc:
+                stopped = _latch_stop(exc)
+                if cleanup_error is None or stopped:
+                    cleanup_error = exc
+        _check_active()
+        if cleanup_error is not None and (isinstance(cleanup_error, http_api.SessionStopped) or not failed):
+            raise cleanup_error
+
+
 def _emit(on_status, text: str) -> None:
     if on_status:
         try:
             on_status(text)
+        except http_api.SessionStopped as exc:
+            scope = http_api._JOB_IDENTITY.get()
+            if scope is not None:
+                scope.stop(type(exc))
+            raise
         except Exception:  # noqa: BLE001 - 状态回调不许影响采集
-            pass
+            _check_active()
 
 
 def _ts_text(ms) -> str:
@@ -181,14 +535,15 @@ def _cut_index(items: list[dict], known: dict[tuple[int, str], int],
     return None
 
 
+@_storage_step
 def _load_known(doc_key: str) -> tuple[dict[tuple[int, str], int], int]:
     """本地已拉取的 (修订号, 编辑人) → 时间，以及上次最近修订时间。"""
     path = init_db()
-    with sqlite3.connect(path) as conn:
-        rows = conn.execute(
+    with _connection(path) as conn:
+        rows = _sql(conn,
             "SELECT rev, author_uid, ts_ms FROM revision_rows WHERE doc_key=?",
             (str(doc_key),)).fetchall()
-        meta = conn.execute(
+        meta = _sql(conn,
             "SELECT last_ts_ms FROM revision_meta WHERE doc_key=?",
             (str(doc_key),)).fetchone()
     known = {(int(row[0]), str(row[1] or "")): int(row[2] or 0) for row in rows}
@@ -303,6 +658,7 @@ def collect(doc: dict, on_status=None, max_pages: int | None = None,
             })
 
     for row in rows:
+        _check_active()
         author = authors.get(row["author_uid"]) or {}
         row["author_name"] = str(author.get("name") or row["author_uid"] or "")
         row["author_pic"] = str(author.get("userPic") or "")
@@ -310,6 +666,7 @@ def collect(doc: dict, on_status=None, max_pages: int | None = None,
         row["version_text"] = f"第{row['version']}版" if row["version"] else ""
         row["rev_type_text"] = REV_TYPES.get(row["rev_type"], "编辑")
     for version in versions:
+        _check_active()
         version["author_names"] = [
             str((authors.get(uid) or {}).get("name") or uid)
             for uid in version["author_uids"]]
@@ -334,56 +691,72 @@ def collect(doc: dict, on_status=None, max_pages: int | None = None,
 # ==================== 存储 ====================
 
 def db_path() -> Path:
-    return cfg_mod.revisions_db_path()
+    return _history_dir() / "revisions.db"
 
 
+@_storage_step
 def init_db(path=None) -> Path:
-    path = Path(path or db_path())
+    _check_active()
+    path = _output_path(path or db_path())
+    _check_active()
     path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(path) as conn:
-        conn.executescript(_SCHEMA)
+    _check_active()
+    with _connection(path) as conn:
+        prior_info = _sql(conn, "PRAGMA table_info(revision_rows)").fetchall()
+        prior_pk = [row[1] for row in prior_info if row[5]]
+        if prior_info and "author_uid" not in prior_pk:
+            _migration_backup(conn, path)
+        _sql(conn, "PRAGMA journal_mode=WAL")
+        _sql(conn, "BEGIN IMMEDIATE")
+        for statement in _SCHEMA.split(";"):
+            if statement.strip():
+                _sql(conn, statement.strip())
         # 旧库主键没有 author_uid：同修订号不同编辑人会被覆盖，必须重建表迁移。
-        info = conn.execute("PRAGMA table_info(revision_rows)").fetchall()
+        info = _sql(conn, "PRAGMA table_info(revision_rows)").fetchall()
         pk_columns = [row[1] for row in sorted(info, key=lambda row: row[5]) if row[5]]
         if "author_uid" not in pk_columns:
-            conn.execute("ALTER TABLE revision_rows RENAME TO revision_rows_old")
-            conn.execute(
+            _sql(conn, "ALTER TABLE revision_rows RENAME TO revision_rows_old")
+            _sql(conn,
                 "CREATE TABLE revision_rows ("
                 " doc_key TEXT, rev INTEGER, sub_rev INTEGER, version INTEGER,"
                 " ts_ms INTEGER, author_uid TEXT, author_name TEXT, rev_type INTEGER,"
                 " fetched_at TEXT,"
                 " PRIMARY KEY (doc_key, rev, sub_rev, author_uid))")
-            conn.execute(
+            _sql(conn,
                 "INSERT OR IGNORE INTO revision_rows (doc_key, rev, sub_rev, version,"
                 " ts_ms, author_uid, author_name, rev_type, fetched_at)"
                 " SELECT doc_key, rev, sub_rev, version, ts_ms, author_uid,"
                 " author_name, rev_type, fetched_at FROM revision_rows_old")
-            conn.execute("DROP TABLE revision_rows_old")
-            conn.execute(
+            _sql(conn, "DROP TABLE revision_rows_old")
+            _sql(conn,
                 "CREATE INDEX IF NOT EXISTS idx_rev_rows_ts "
                 "ON revision_rows (doc_key, ts_ms DESC)")
-            conn.commit()
+        _commit(conn)
+    _check_active()
     return path
 
 
+@_storage_step
 def _write_json_snapshot(doc_key: str, result: dict, db: Path, target: Path) -> None:
     """从完整库导出 JSON（增量拉取时也保持全量快照，不会被本次部分数据覆盖）。"""
-    with sqlite3.connect(db) as conn:
+    with _connection(db) as conn:
         conn.row_factory = sqlite3.Row
-        rows = [dict(row) for row in conn.execute(
+        rows = [dict(row) for row in _sql(conn,
             "SELECT version, rev, ts_ms, author_uid, author_name, rev_type "
             "FROM revision_rows WHERE doc_key=? ORDER BY ts_ms DESC, rev DESC",
             (doc_key,))]
-        meta_row = conn.execute(
+        meta_row = _sql(conn,
             "SELECT title, pad_id, pages, versions, total, authors_json, login_user,"
             " last_ts_ms, complete, fetched_at FROM revision_meta WHERE doc_key=?",
             (doc_key,)).fetchone()
     for row in rows:
+        _check_active()
         row["ts"] = _ts_text(row.get("ts_ms"))
         row["version_text"] = f"第{row['version']}版" if row.get("version") else ""
         row["rev_type_text"] = REV_TYPES.get(row.get("rev_type"), "编辑")
     groups: dict[int, dict] = {}
     for row in rows:
+        _check_active()
         version_no = int(row.get("version") or 0)
         group = groups.setdefault(version_no, {
             "version": version_no, "rev": 0, "time_ms": 0,
@@ -402,6 +775,7 @@ def _write_json_snapshot(doc_key: str, result: dict, db: Path, target: Path) -> 
                               "author_uid": uid})
     versions = sorted(groups.values(), key=lambda item: item["version"], reverse=True)
     for version in versions:
+        _check_active()
         version["time"] = _ts_text(version["time_ms"])
     try:
         authors = json.loads(meta_row["authors_json"] or "{}") if meta_row else {}
@@ -424,22 +798,26 @@ def _write_json_snapshot(doc_key: str, result: dict, db: Path, target: Path) -> 
         "incremental": bool(result.get("incremental")),
         "stopped_at_page": int(result.get("stopped_at_page") or 0),
     }
-    target.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+    _json_snapshot(target, data)
 
 
+@_storage_step
 def save(result: dict, path=None) -> dict:
     """增量写入 SQLite，并导出 JSON / Excel。
 
     去重键 = (修订号, 子修订号, 编辑人)：同版本/同修订号但编辑人不同都会保留；
     已存在且内容一致的行不重复插入，内容有变化则更新时间和昵称。
     """
+    if len(result.get("rows") or []) > _MAX_STORAGE_ROWS:
+        raise RevisionError("修订记录数超出单次处理限制")
     path = init_db(path)
     doc_key = str(result["doc_key"])
     now = result.get("fetched_at") or datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
     added = updated = 0
-    with sqlite3.connect(path) as conn:
+    with _connection(path, write=True) as conn:
         for row in result.get("rows") or []:
-            cur = conn.execute(
+            _check_active()
+            cur = _sql(conn,
                 "INSERT OR IGNORE INTO revision_rows (doc_key, rev, sub_rev, version, "
                 "ts_ms, author_uid, author_name, rev_type, fetched_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?)",
@@ -449,7 +827,7 @@ def save(result: dict, path=None) -> dict:
             if cur.rowcount:
                 added += 1
                 continue
-            previous_row = conn.execute(
+            previous_row = _sql(conn,
                 "SELECT version, ts_ms, author_name, rev_type FROM revision_rows"
                 " WHERE doc_key=? AND rev=? AND sub_rev=? AND author_uid=?",
                 (doc_key, int(row["rev"]), int(row["sub_rev"]),
@@ -458,14 +836,14 @@ def save(result: dict, path=None) -> dict:
                           row["author_name"], row.get("rev_type"))
             if previous_row and tuple(previous_row) == new_values:
                 continue
-            conn.execute(
+            _sql(conn,
                 "UPDATE revision_rows SET version=?, ts_ms=?, author_name=?,"
                 " rev_type=?, fetched_at=? WHERE doc_key=? AND rev=? AND sub_rev=?"
                 " AND author_uid=?",
                 (*new_values, now, doc_key, int(row["rev"]),
                  int(row["sub_rev"]), row["author_uid"]))
             updated += 1
-        previous = conn.execute(
+        previous = _sql(conn,
             "SELECT authors_json FROM revision_meta WHERE doc_key=?",
             (doc_key,)).fetchone()
         try:
@@ -473,16 +851,16 @@ def save(result: dict, path=None) -> dict:
         except (TypeError, json.JSONDecodeError):
             authors = {}
         authors.update(result.get("authors") or {})
-        total = int(conn.execute(
+        total = int(_sql(conn,
             "SELECT COUNT(*) FROM revision_rows WHERE doc_key=?",
             (doc_key,)).fetchone()[0])
-        versions_total = int(conn.execute(
+        versions_total = int(_sql(conn,
             "SELECT COUNT(DISTINCT version) FROM revision_rows WHERE doc_key=?",
             (doc_key,)).fetchone()[0])
-        last_ts = int(conn.execute(
+        last_ts = int(_sql(conn,
             "SELECT MAX(ts_ms) FROM revision_rows WHERE doc_key=?",
             (doc_key,)).fetchone()[0] or 0)
-        conn.execute(
+        _sql(conn,
             "INSERT OR REPLACE INTO revision_meta (doc_key, title, pad_id, pages, "
             "versions, total, authors_json, login_user, last_ts_ms, complete, fetched_at) "
             "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -491,7 +869,7 @@ def save(result: dict, path=None) -> dict:
              json.dumps(authors, ensure_ascii=False),
              (result.get("login_user") or {}).get("name") or "",
              last_ts, 1 if result.get("complete") else 0, now))
-        conn.commit()
+        _commit(conn)
 
     out = {"doc_key": doc_key, "added": added, "updated": updated, "db": path,
            "versions": versions_total, "total": total, "json": None, "excel": None,
@@ -503,27 +881,34 @@ def save(result: dict, path=None) -> dict:
         return out
     stem = cfg_mod.doc_stem({"key": doc_key, "name": result.get("name")})
     try:
-        target = cfg_mod.revisions_dir() / f"{stem}.json"
+        target = _history_dir("修订记录") / f"{stem}.json"
         _write_json_snapshot(doc_key, result, path, target)
         out["json"] = target
-    except OSError as exc:
-        out["json_error"] = str(exc)
+    except http_api.SessionStopped:
+        raise
+    except OSError:
+        _check_active()
+        out["json_error"] = "JSON 导出失败，请检查磁盘空间与文件占用"
     try:
-        out["excel"] = export_excel(doc_key, result.get("name") or doc_key)
-    except Exception as exc:  # noqa: BLE001 - Excel 被占用不影响入库与 JSON
-        out["excel_error"] = str(exc)
+        out["excel"] = export_excel(doc_key, result.get("name") or doc_key, path=path)
+    except http_api.SessionStopped:
+        raise
+    except Exception:  # noqa: BLE001 - Excel 被占用不影响入库与 JSON
+        _check_active()
+        out["excel_error"] = "Excel 导出失败，请检查磁盘空间与文件占用"
     return out
 
 
+@_storage_step
 def load_rows(doc_key: str, limit: int = 2000, offset: int = 0,
               path=None) -> tuple[list[dict], int]:
     """本地修订记录（时间倒序），返回 (rows, total)。"""
     path = init_db(path)
-    with sqlite3.connect(path) as conn:
-        total = conn.execute(
+    with _connection(path) as conn:
+        total = _sql(conn,
             "SELECT COUNT(*) FROM revision_rows WHERE doc_key=?", (str(doc_key),)
         ).fetchone()[0]
-        data = conn.execute(
+        data = _sql(conn,
             "SELECT version, rev, ts_ms, author_name, rev_type "
             "FROM revision_rows WHERE doc_key=?"
             " ORDER BY ts_ms DESC, rev DESC LIMIT ? OFFSET ?",
@@ -533,10 +918,11 @@ def load_rows(doc_key: str, limit: int = 2000, offset: int = 0,
     return rows, total
 
 
+@_storage_step
 def meta(doc_key: str, path=None) -> dict:
     path = init_db(path)
-    with sqlite3.connect(path) as conn:
-        row = conn.execute(
+    with _connection(path) as conn:
+        row = _sql(conn,
             "SELECT title, pages, versions, total, authors_json, login_user, "
             "last_ts_ms, complete, fetched_at FROM revision_meta WHERE doc_key=?",
             (str(doc_key),)).fetchone()
@@ -555,6 +941,7 @@ def meta(doc_key: str, path=None) -> dict:
 
 # ==================== 导出 ====================
 
+@_storage_step
 def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
     """把本地修订记录导出成 Excel（时间倒序，含编辑人昵称）。"""
     from openpyxl import Workbook
@@ -562,9 +949,9 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
 
     rows, _total = load_rows(doc_key, limit=1_000_000, path=path)
     meta_info = meta(doc_key, path=path)
-    target = Path(target or (cfg_mod.revisions_dir()
+    target = Path(target or (_history_dir("修订记录")
                              / f"{cfg_mod.doc_stem({'key': doc_key, 'name': doc_name})}.xlsx"))
-    target.parent.mkdir(parents=True, exist_ok=True)
+    _check_active()
 
     wb = Workbook()
     ws = wb.active
@@ -572,30 +959,33 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
     head_fill = PatternFill("solid", fgColor="1F2937")
     head_font = Font(color="FFFFFF", bold=True)
     headers = ["时间", "版本", "编辑人", "修订号", "类型"]
-    ws.append(headers)
+    _append(ws, headers)
     for cell in ws[1]:
+        _check_active()
         cell.fill = head_fill
         cell.font = head_font
         cell.alignment = Alignment(vertical="center")
     for row in rows:
-        ws.append([row["ts"], f"第{row['version']}版" if row["version"] else "",
+        _check_active()
+        _append(ws, [row["ts"], f"第{row['version']}版" if row["version"] else "",
                    row["author"], row["rev"], row["type"]])
     widths = (21, 10, 16, 10, 10)
     for idx, width in enumerate(widths):
+        _check_active()
         ws.column_dimensions[chr(65 + idx)].width = width
     ws.freeze_panes = "A2"
 
     if meta_info:
         info = wb.create_sheet("说明")
-        info.append(["文档", meta_info.get("title") or doc_name])
-        info.append(["当前登录账号", meta_info.get("login_user") or ""])
-        info.append(["编辑人", "、".join(meta_info.get("authors") or [])])
-        info.append(["版本数", meta_info.get("versions")])
-        info.append(["编辑记录数", meta_info.get("total")])
-        info.append(["最近修订", meta_info.get("last_ts")])
-        info.append(["拉取时间", meta_info.get("fetched_at")])
-        info.append(["是否全量", "是" if meta_info.get("complete") else "否（部分页）"])
+        _append(info, ["文档", meta_info.get("title") or doc_name])
+        _append(info, ["当前登录账号", meta_info.get("login_user") or ""])
+        _append(info, ["编辑人", "、".join(meta_info.get("authors") or [])])
+        _append(info, ["版本数", meta_info.get("versions")])
+        _append(info, ["编辑记录数", meta_info.get("total")])
+        _append(info, ["最近修订", meta_info.get("last_ts")])
+        _append(info, ["拉取时间", meta_info.get("fetched_at")])
+        _append(info, ["是否全量", "是" if meta_info.get("complete") else "否（部分页）"])
         info.column_dimensions["A"].width = 16
         info.column_dimensions["B"].width = 40
-    wb.save(target)
+    _save_workbook(wb, target)
     return target

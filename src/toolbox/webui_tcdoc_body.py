@@ -36,20 +36,33 @@ def validate_document(doc_key: str) -> None:
 
 def cached(doc_key: str) -> dict:
     """返回可安全展示的本地正文；不会因读取而抓取或下载。"""
+    from toolbox.tcdoc.browser_identity import browser_step
+
+    # Offline reads never create an identity; capture-time reads reuse its scope.
+    return browser_step(_cached)(doc_key)
+
+
+def _cached(doc_key: str) -> dict:
     from toolbox.tcdoc import archive, config
+    from toolbox.tcdoc.browser_identity import browser_step, check_active
     from toolbox.tcdoc.preview_content import image_counts
 
-    doc = _document(doc_key)
-    pages = archive.pages_of(doc["key"]) if config.pages_db_path().is_file() else []
+    doc = browser_step(_document)(doc_key)
+    database = browser_step(config.pages_db_path)()
+    pages = browser_step(archive.pages_of)(doc["key"]) if browser_step(database.is_file)() else []
     result = []
     for page in pages:
-        images = [{"key": str(item.get("key") or ""),
-                   "name": str(item.get("name") or "图片"),
-                   "status": str(item.get("status") or "failed"),
-                   "error": str(item.get("error") or ""),
-                   "width": int(item.get("width") or 0),
-                   "height": int(item.get("height") or 0)}
-                  for item in (page.get("images") or [])]
+        check_active()
+        images = []
+        for item in (page.get("images") or []):
+            check_active()
+            images.append({"key": str(item.get("key") or ""),
+                           "name": str(item.get("name") or "图片"),
+                           "status": str(item.get("status") or "failed"),
+                           "error": str(item.get("error") or ""),
+                           "width": int(item.get("width") or 0),
+                           "height": int(item.get("height") or 0)})
+            check_active()
         result.append({"id": str(page.get("id") or ""),
                        "title": str(page.get("title") or ""),
                        "level": int(page.get("level") or 0),
@@ -57,19 +70,33 @@ def cached(doc_key: str) -> dict:
                        "fetched_at": str(page.get("fetched_at") or ""),
                        "images_captured": bool(page.get("images_captured")),
                        "images": images})
+        check_active()
     return {"doc_key": doc["key"], "name": doc.get("name") or "文档",
-            "pages": result, "images": image_counts(pages),
+            "pages": result, "images": browser_step(image_counts)(pages),
             "last": max((item["fetched_at"] for item in result), default="")}
 
 
 def fetch(doc_key: str, on_status=None, is_cancelled=None) -> dict:
     """手动抓取复用桌面链路，只写本地正文/图片存档。"""
-    from toolbox.tcdoc import body_images, collector
+    from toolbox.tcdoc import http_api
+    from toolbox.tcdoc.browser_identity import browser_step
 
-    doc = _document(doc_key)
+    with http_api.job_identity_scope():
+        return browser_step(_fetch)(doc_key, on_status, is_cancelled)
+
+
+def _fetch(doc_key, on_status, is_cancelled):
+    from toolbox.tcdoc import body_images, collector, http_api
+    from toolbox.tcdoc.browser_identity import browser_step
+
+    http_api.check_job_identity()
+    doc = browser_step(_document)(doc_key)
     try:
-        result = collector.preview(doc, on_status=on_status,
-                                   is_cancelled=is_cancelled)
+        result = browser_step(collector.preview)(
+            doc, on_status=browser_step(on_status) if on_status else None,
+            is_cancelled=browser_step(is_cancelled) if is_cancelled else None)
+    except http_api.SessionStopped:
+        raise
     except body_images.BodyImagesCancelled:
         raise
     except collector.LoginRequired as exc:

@@ -2,6 +2,22 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-01（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：桌面与 Web 历史任务身份及存储边界（2026-12-01）
+
+本批继续 SEC-17，生产范围为 `tcdoc/history.py`、桌面 `pages/tcdoc.py` 的两个历史采集入口、`tcdoc/revision.py` / `members.py`，以及用户本次明确授权的三个 Web L3 用例和 `webui/services/tcdoc.py`。下方历史节中的独立 collect→save、preview 后缓存/DTO 缺口由本节限定结论取代；通用 JobManager 的最终成功发布仍未闭环，SEC-17 不勾选。
+
+| 接口/实际调用链 | 风险与底层实现 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| 桌面修订/成员 work → `history.fetch_revisions/fetch_members` → collect/save → done | 固定文档输入副本，验证可信 HTTP 来源、路径与文档键；同步嵌套复用任务身份，状态回调安全停止锁存。回执只在私有内存属性保留 scope，排队 done 在原成功逻辑前调用 `check_result`；普通上游错误固定化。 | 原 6 项有 5 failure，最终 **6/6**；排队回调/回执/链接兼容 **18/18**，含真实 QCoreApplication 排队信号但使用假页面。独立内存复核另 **16/16**，AST 确认原 done 后缀及 work 参数保留。 | 不构造完整 TcdocPage，不是原生整窗或全 GUI 验收。query/fragment/开放文档类型沿 HTTP 原契约；初版误用浏览器白名单导致 2 个兼容 error，修复后通过。 |
+| `revision/members.init_db/save/load/meta/export_excel` → SQLite/JSON/Excel | 只复用已有 scope；逐 SQL/行、commit/rollback/close、临时输出/ZIP 关闭和发布前后复验。已知旧结构迁移前分批备份，固定 DDL 事务化；显式数据库路径传至 Excel。默认目录改用既有只读配置解析，路径先验后建目录，拒绝静态重解析/硬链接/设备名/控制符；行与导出写入量有界，外部文本固定为 Excel 字符串。 | 最终 **75/75**，真实隔离 SQLite、迁移、JSON、openpyxl/ZIP，所有连接关闭、无 tmp/存活线程、审计拒绝 0。保留 56 项原版红测；新增路径组 66 项中 10 failure；解析/默认路径组 73 项中 4 failure/3 error，均修复。 | 校验与原生 I/O 仍有 TOCTOU，已完成 commit/replace 不撤回。仅已知 schema；未知旧库、断电/崩溃持久性、跨进程单 writer、账户分区与总磁盘预算未验。 |
+| Web revisions.fetch / maintenance.collect_members → collect/save/DTO | 同一身份贯穿取消、清单/文档键、既有 `_archive_guard(expected)`、指定路径保存和 artifact DTO；SessionStopped 穿透普通错误及状态回调捕获，原 full/增量/partial 行为保留。 | 同一完整源码替身 harness 旧版 **27/72** 通过、45 项红；修复后 **72/72**。root 独立副本复跑同 **72/72**，不相加当覆盖率。 | owners/网络/路径 guard 使用虚构替身；真实存储由上一行单独覆盖。无运行期 audit hook，只能声明替身隔离，不能写审计计数为零。 |
+| Web body.fetch → preview → cached → 页/图 DTO；service 三个实际 run 闭包 | 共用外层 job_identity_scope；逐页/图转换和业务状态/日志回调复验，安全失效优先于取消映射；初始身份拒绝仍释放服务锁。 | 同一 72 项组覆盖 preview/cache/DTO/日志中换号、显式安全停止、恢复原身份仍锁存、服务实际闭包和锁释放；真实 cached/报告函数与 reports run 在替身依赖下零凭据读取。 | `webui/jobs.py` 在 fn 返回后赋 result、发布 done，此时已退出业务 scope，仍可发布过时成功。该共享文件超本批授权，未改；不声称最终任务成功发布全链闭合。 |
+
+- 精确来源与证据：`_smoking/sec17_resume_20261201/` 中 storage_owner、desktop_red、web_by_agent、root_web_review；报告和冻结源码保留。最终 owner SHA-256：revision `04a70f0b9fae075005b3fba5b9590b49170c9900d3ee8ecdbfc3ee0da963ac2e`，members `22ba0e5e3fca28cc4f4ff91fd0cf90e28e266b9d5f05dab753ee194fe437ebc9`。交叉复核抓到的 3 处列表 append 误替换已恢复，并新增实际 parser/虚构网络 collect 回归；行尾空格清理后重跑 75 项，未用旧哈希冒充最终来源。
+- 上批 `f6c62efd` 已本地提交。因当前 tables 依赖与此前证据不同，另以当次八份精确源码复跑 archive→versions **30/30**；此前 36/94/5/20 结果仅属于各自记录的旧依赖组合，不重标为本轮全回归。
+- 隔离与清理：仅虚构 auth/config/数据、选定源码副本及自有输出，未读取/复制/修改真实 Cookie、快照、真实配置或业务数据，未接腾讯线上或用户实例。新测试输出清理命令被策略在 CreateProcess 前拒绝，删除 0，不重试绕过；保留故障/通过记录与可复用脚本，不清其他任务。
+- **仍未完成**：最终 JobManager 发布窗口、ABA、身份检查到请求/commit/replace 的窗口、路径 TOCTOU、跨进程互斥/账户分区/DB 单 writer、全 job 硬时限/磁盘总配额；真实腾讯及 Cookie-only/localStorage/接口/CDN/编码兼容、恶意图片/Pillow、原生浏览器/完整 Qt/WebUI/CLI/计划任务/全 GUI、实际构建和发行隐私/许可审查。
+
 ## 追加现行状态：归档迁移与采集版本发布内部身份（2026-12-01）
 
 本批继续 SEC-17，唯一生产代码范围为 `src/toolbox/tcdoc/archive.py` 的 `init_db` / `_backup_before_images` 与 `src/toolbox/tcdoc/versions.py` 的采集版本创建链；复用既有 JobIdentityScope，历史离线读取保持零身份依赖。未读取、复制、修改或清理真实 Cookie、登录快照、用户实例或真实腾讯文档数据。

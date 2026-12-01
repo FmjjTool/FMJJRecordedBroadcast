@@ -2429,12 +2429,18 @@ class TcDocPage(BasePage):
         self._set_busy(True, f"正在{mode}修订记录……")
 
         def work():
-            result = tc_engine.revision.collect(
+            from toolbox.tcdoc import history
+            return history.fetch_revisions(
                 doc, on_status=lambda s: post_to_main(self.status_label.setText, f"{s}"),
                 incremental=not full)
-            return tc_engine.revision.save(result)
 
         def done(saved, err):
+            if err is None:
+                from toolbox.tcdoc import history
+                try:
+                    history.check_result(saved)
+                except Exception as exc:
+                    err = exc
             self._set_busy(False)
             if err:
                 QMessageBox.warning(self, "修订记录拉取失败", str(err))
@@ -2507,11 +2513,17 @@ class TcDocPage(BasePage):
         self._set_busy(True, "正在拉取全部成员……")
 
         def work():
-            result = tc_engine.members.collect(
+            from toolbox.tcdoc import history
+            return history.fetch_members(
                 doc, on_status=lambda s: post_to_main(self.status_label.setText, f"{s}"))
-            return tc_engine.members.save(result)
 
         def done(saved, err):
+            if err is None:
+                from toolbox.tcdoc import history
+                try:
+                    history.check_result(saved)
+                except Exception as exc:
+                    err = exc
             self._set_busy(False)
             if err:
                 QMessageBox.warning(self, "成员名单拉取失败", str(err))

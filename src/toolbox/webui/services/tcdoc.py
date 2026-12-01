@@ -177,21 +177,30 @@ class TCDocService:
         finally:
             self._lock.release()
 
-    def _start_admin(self, kind: str, action) -> dict:
+    def _start_admin(self, kind: str, action, *, identity: bool = False) -> dict:
         from toolbox.webui_tcdoc_docs import AdminCancelled
         if self.jobs is None:
             raise ValueError("任务服务不可用")
         if not self._lock.acquire(blocking=False):
             raise BusyError("已有采集或同步任务在运行")
 
-        def run(job):
+        def execute(job, step):
             try:
-                return action(on_status=job.log,
-                              is_cancelled=lambda: bool(job.cancel_requested))
+                return step(action)(on_status=step(job.log),
+                                    is_cancelled=step(lambda: bool(job.cancel_requested)))
             except AdminCancelled as exc:
                 if exc.result:
                     job.result = exc.result
                 raise JobCancelled() from None
+
+        def run(job):
+            try:
+                if not identity:
+                    return execute(job, lambda callback: callback)
+                from toolbox.tcdoc import http_api
+                from toolbox.tcdoc.browser_identity import browser_step
+                with http_api.job_identity_scope():
+                    return browser_step(execute)(job, browser_step)
             finally:
                 self._lock.release()
 
@@ -207,7 +216,7 @@ class TCDocService:
         return self._start_admin(
             "tcdoc_revisions_fetch", lambda **callbacks: webui_tcdoc_revisions.fetch(
                 body.get("doc_key"), full=body.get("full", False),
-                confirmed=body.get("confirmed"), **callbacks))
+                confirmed=body.get("confirmed"), **callbacks), identity=True)
 
     def start_members_fetch(self, payload: dict) -> dict:
         from toolbox import webui_tcdoc_maintenance
@@ -215,7 +224,7 @@ class TCDocService:
         return self._start_admin(
             "tcdoc_members_fetch",
             lambda **callbacks: webui_tcdoc_maintenance.collect_members(
-                body.get("doc_key"), confirmed=body.get("confirmed"), **callbacks))
+                body.get("doc_key"), confirmed=body.get("confirmed"), **callbacks), identity=True)
 
     def start_reports_rebuild(self, payload: dict) -> dict:
         from toolbox import webui_tcdoc_maintenance
@@ -260,24 +269,32 @@ class TCDocService:
         if not self._lock.acquire(blocking=False):
             raise BusyError("已有采集或同步任务在运行")
 
-        def run(job):
+        def execute(job, step):
             from toolbox.tcdoc.body_images import BodyImagesCancelled
             try:
-                result = _body_module().fetch(
-                    doc_key, on_status=lambda text: job.update(str(text)),
-                    is_cancelled=lambda: bool(job.cancel_requested))
+                result = step(_body_module().fetch)(
+                    doc_key, on_status=step(lambda text: job.update(str(text))),
+                    is_cancelled=step(lambda: bool(job.cancel_requested)))
+                log = step(job.log)
                 capture = result.get("capture") or {}
                 if capture.get("skipped"):
-                    job.log(f"{capture['skipped']} 篇页面抓取失败，已保留可用旧存档")
+                    log(f"{capture['skipped']} 篇页面抓取失败，已保留可用旧存档")
                 if not capture.get("complete", True):
-                    job.log("页面列表未完整读取，缺失页面的旧存档保留")
+                    log("页面列表未完整读取，缺失页面的旧存档保留")
                 if capture.get("snapshot_failed"):
-                    job.log("正文与图片已存入数据库，Markdown 快照写入失败")
+                    log("正文与图片已存入数据库，Markdown 快照写入失败")
                 if capture.get("version_failed"):
-                    job.log("正文与图片已存入数据库，采集版本保存失败，请检查磁盘空间后重试")
+                    log("正文与图片已存入数据库，采集版本保存失败，请检查磁盘空间后重试")
                 return result
             except BodyImagesCancelled as exc:
                 raise JobCancelled("正文抓取已取消") from exc
+
+        def run(job):
+            try:
+                from toolbox.tcdoc import http_api
+                from toolbox.tcdoc.browser_identity import browser_step
+                with http_api.job_identity_scope():
+                    return browser_step(execute)(job, browser_step)
             finally:
                 self._lock.release()
 
