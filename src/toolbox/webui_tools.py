@@ -738,10 +738,9 @@ def extract_video_tracks(rel_path: str, indices=None, on_progress=None,
     if indices is not None:
         if not isinstance(indices, list) or not indices:
             raise ValueError("请先勾选要提取的轨道")
-        try:
-            chosen = sorted({int(value) for value in indices})
-        except (TypeError, ValueError) as exc:
-            raise ValueError("轨道编号不正确") from exc
+        if any(type(value) is not int for value in indices):
+            raise ValueError("轨道编号不正确")
+        chosen = sorted(set(indices))
         if any(value < 0 for value in chosen):
             raise ValueError("轨道编号不正确")
     try:
