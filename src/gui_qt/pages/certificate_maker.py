@@ -14,10 +14,11 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QDate, QRegularExpression, Qt, QTimer, QUrl
+from PySide6.QtCore import QDate, QEvent, QRegularExpression, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QDesktopServices, QFont, QImage, QIntValidator, QPixmap, QRegularExpressionValidator,
 )
@@ -38,7 +39,6 @@ from toolbox import certificate_evidence, certificate_history, certificate_prefi
 from toolbox.config_manager import get_config_dir, get_export_dir
 
 _CONFIG_SECTION = "certificate_maker"
-_PREVIEW_MIN_WIDTH = 760      # 适配宽度时的下限，保证默认就能看清正文
 _PREVIEW_MAX_WIDTH = 3600     # 上限，避免超宽屏拉得过大
 _PREVIEW_BASE_WIDTH = 1700    # 「100%」对应的预览宽度
 _TEXT_FIELDS = (
@@ -157,6 +157,31 @@ def _hint(text: str = "") -> QLabel:
     label.setWordWrap(True)
     label.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
     return label
+
+
+class _PrefixListWidget(QListWidget):
+    """前缀单选列表，重点击、空白点击及 Esc 均可取消当前选择。"""
+
+    def clear_current_selection(self) -> None:
+        self.setCurrentRow(-1)
+        self.clearSelection()
+
+    def mousePressEvent(self, event):  # noqa: N802 - Qt 命名
+        if event.button() == Qt.MouseButton.LeftButton:
+            item = self.itemAt(event.position().toPoint())
+            if item is None or item.isSelected():
+                self.setFocus(Qt.FocusReason.MouseFocusReason)
+                self.clear_current_selection()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):  # noqa: N802 - Qt 命名
+        if event.key() == Qt.Key.Key_Escape:
+            self.clear_current_selection()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class DateField(QDateEdit):
@@ -354,6 +379,8 @@ class CertificateMakerPage(BasePage):
         self._preview_timer.timeout.connect(self._refresh_preview)
 
         self._preview_pages: list = []   # 最近一次渲染的两页，缩放时直接复用
+        self._preview_zoom: str | float = "fit"
+        self._preview_scaled_width: int | None = None
         self._preview_scale_timer = QTimer(self)
         self._preview_scale_timer.setSingleShot(True)
         self._preview_scale_timer.setInterval(120)
@@ -655,15 +682,16 @@ class CertificateMakerPage(BasePage):
         self.prefix_add_buttons: dict[str, QPushButton] = {}
         self.prefix_update_buttons: dict[str, QPushButton] = {}
         self.prefix_delete_buttons: dict[str, QPushButton] = {}
+        self.prefix_clear_buttons: dict[str, QPushButton] = {}
         cards = []
         for segment, title in (("prefix2", "第二段前缀"), ("prefix3", "第三段前缀")):
             frame, layout = _card(title)
-            listing = QListWidget()
+            listing = _PrefixListWidget()
             listing.setMinimumHeight(100)
             listing.setMaximumHeight(100)
-            listing.setToolTip("选择条目后可修改或删除；输入新值后点新增")
-            listing.currentItemChanged.connect(
-                lambda _current, _previous, key=segment: self._on_prefix_selected(key))
+            listing.setToolTip("选择后可修改或删除；再次点击、点击空白处或按 Esc 取消选择")
+            listing.itemSelectionChanged.connect(
+                lambda key=segment: self._on_prefix_selected(key))
             self.prefix_lists[segment] = listing
             layout.addWidget(listing)
             row = QHBoxLayout()
@@ -687,6 +715,11 @@ class CertificateMakerPage(BasePage):
             self.prefix_delete_buttons[segment] = delete_btn
             actions.addWidget(delete_btn)
             actions.addStretch(1)
+            clear_btn = QPushButton("取消选择")
+            clear_btn.setToolTip("取消当前条目并清空输入，不修改前缀清单")
+            clear_btn.clicked.connect(listing.clear_current_selection)
+            self.prefix_clear_buttons[segment] = clear_btn
+            actions.addWidget(clear_btn)
             update_btn = QPushButton("修改")
             update_btn.setToolTip("选中条目并输入新值后保存修改")
             update_btn.clicked.connect(lambda _checked=False, key=segment: self._on_prefix_update(key))
@@ -712,7 +745,8 @@ class CertificateMakerPage(BasePage):
         return self._scroll_page(cards)
 
     def _selected_prefix(self, segment: str) -> str | None:
-        item = self.prefix_lists[segment].currentItem()
+        selected = self.prefix_lists[segment].selectedItems()
+        item = selected[0] if selected else None
         return item.data(Qt.ItemDataRole.UserRole) if item else None
 
     def _on_prefix_selected(self, segment: str) -> None:
@@ -734,6 +768,7 @@ class CertificateMakerPage(BasePage):
         self.prefix_update_buttons[segment].setEnabled(
             available and bool(selected) and bool(value) and value not in values)
         self.prefix_delete_buttons[segment].setEnabled(available and bool(selected))
+        self.prefix_clear_buttons[segment].setEnabled(bool(selected))
 
     def _refresh_prefix_lists(self, selected: tuple[str, str] | None = None) -> None:
         for segment, listing in self.prefix_lists.items():
@@ -1099,21 +1134,40 @@ class CertificateMakerPage(BasePage):
         scale_row.setSpacing(6)
         scale_row.addWidget(QLabel("预览缩放"))
         self.preview_scale = QComboBox()
-        for text, value in (("适配宽度", "fit"), ("100%", 1.0), ("125%", 1.25),
+        self.preview_scale.setEditable(True)
+        self.preview_scale.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self.preview_scale.setMinimumContentsLength(7)
+        self.preview_scale.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.preview_scale.setMinimumWidth(112)
+        self.preview_scale.lineEdit().setMaxLength(16)
+        self.preview_scale.lineEdit().installEventFilter(self)
+        for text, value in (("适配宽度", "fit"), ("25%", 0.25), ("50%", 0.5),
+                            ("75%", 0.75), ("100%", 1.0), ("125%", 1.25),
                             ("150%", 1.5), ("200%", 2.0)):
             self.preview_scale.addItem(text, value)
-        self.preview_scale.setToolTip("预览按比例缩放，100% 约等于半个 A4 横版宽度")
-        self.preview_scale.currentIndexChanged.connect(self._scale_preview)
+        self.preview_scale.setToolTip(
+            "选择预设，或输入 10–200%（如 37.5%）后按 Enter；100% 对应 1700 像素宽")
+        self.preview_scale.activated.connect(self._on_preview_scale_selected)
+        self.preview_scale.lineEdit().editingFinished.connect(self._commit_preview_scale)
         scale_row.addWidget(self.preview_scale)
-        zoom_hint = QLabel("正文看不清时调大")
-        zoom_hint.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
-        scale_row.addWidget(zoom_hint)
+        self.preview_fit_btn = QPushButton("适配宽度")
+        self.preview_fit_btn.setToolTip("按右侧可用宽度完整显示页面，拖动分隔条时自动跟随")
+        self.preview_fit_btn.clicked.connect(lambda: self._set_preview_zoom("fit"))
+        scale_row.addWidget(self.preview_fit_btn)
+        self.preview_scale_actual = QLabel("")
+        self.preview_scale_actual.setStyleSheet(
+            "color: palette(placeholder-text); font-size: 11px;")
+        scale_row.addWidget(self.preview_scale_actual)
         scale_row.addStretch(1)
         layout.addLayout(scale_row)
 
         scroll = QScrollArea()
         self._preview_scroll = scroll
         scroll.setWidgetResizable(True)
+        # 保留滚动条位置，避免两页总高临界时显隐改变宽度、反复触发适配。
+        scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
+        scroll.viewport().installEventFilter(self)
         body = QWidget()
         body_layout = QVBoxLayout(body)
         body_layout.setContentsMargins(8, 8, 8, 8)
@@ -1127,7 +1181,7 @@ class CertificateMakerPage(BasePage):
                 " border-radius: 6px; color: palette(placeholder-text); font-size: 12px;"
             )
             label.setMinimumHeight(300)
-            body_layout.addWidget(label)
+            body_layout.addWidget(label, 0, Qt.AlignmentFlag.AlignHCenter)
             self.preview_labels.append(label)
         body_layout.addStretch(1)
         scroll.setWidget(body)
@@ -1656,6 +1710,7 @@ class CertificateMakerPage(BasePage):
         except Exception as exc:  # 预览失败不应打断录入
             self.preview_status.setText(f"预览失败：{exc}")
             return
+        self._preview_scaled_width = None
         self._scale_preview()
         required = [label for _key, label in engine.required_missing(data)]
         if required:
@@ -1670,12 +1725,45 @@ class CertificateMakerPage(BasePage):
             )
         self.preview_status.setToolTip(f"输出目录：{self._out_dir}")
 
+    def _on_preview_scale_selected(self, index: int) -> None:
+        self._set_preview_zoom(self.preview_scale.itemData(index))
+
+    def _set_preview_zoom(self, mode: str | float) -> None:
+        self._preview_zoom = mode
+        text = "适配宽度" if mode == "fit" else f"{float(mode) * 100:g}%"
+        blocked = self.preview_scale.blockSignals(True)
+        try:
+            self.preview_scale.setCurrentIndex(self.preview_scale.findData(mode))
+            self.preview_scale.setEditText(text)
+        finally:
+            self.preview_scale.blockSignals(blocked)
+        self._scale_preview()
+
+    def _commit_preview_scale(self) -> None:
+        text = self.preview_scale.currentText().strip()
+        if text == "适配宽度":
+            self._set_preview_zoom("fit")
+            return
+        if re.fullmatch(r"[0-9]{1,3}(?:\.[0-9]{1,2})?%?", text):
+            percent = float(text.removesuffix("%"))
+            if 10 <= percent <= 200:
+                self._set_preview_zoom(percent / 100)
+                return
+        self._set_preview_zoom(self._preview_zoom)
+        self.app.toast("缩放比例需为 10–200%，最多两位小数；请输入后按 Enter", "warning")
+
     def _preview_target_width(self) -> int:
         """按缩放选项算出预览像素宽度；适配宽度时跟随预览区实际宽度。"""
-        mode = self.preview_scale.currentData() if hasattr(self, "preview_scale") else "fit"
+        mode = self._preview_zoom
         if mode == "fit":
-            width = self._preview_scroll.viewport().width() - 28
-            return max(_PREVIEW_MIN_WIDTH, min(_PREVIEW_MAX_WIDTH, width))
+            margins = self._preview_scroll.widget().layout().contentsMargins()
+            label = self.preview_labels[0]
+            label.ensurePolished()
+            insets = label.contentsMargins()
+            width = (self._preview_scroll.viewport().width()
+                     - margins.left() - margins.right()
+                     - insets.left() - insets.right() - 2 * label.margin())
+            return max(1, min(_PREVIEW_MAX_WIDTH, width))
         return int(_PREVIEW_BASE_WIDTH * float(mode))
 
     def _scale_preview(self, *_args) -> None:
@@ -1683,6 +1771,9 @@ class CertificateMakerPage(BasePage):
         if not self._preview_pages or not hasattr(self, "preview_scale"):
             return
         width = self._preview_target_width()
+        self.preview_scale_actual.setText(f"{width / _PREVIEW_BASE_WIDTH * 100:.1f}%")
+        if self._preview_scaled_width == width:
+            return
         for label, page in zip(self.preview_labels, self._preview_pages):
             height = max(1, int(page.height * width / page.width))
             scaled = page.resize((width, height), PILImage.LANCZOS)
@@ -1690,14 +1781,26 @@ class CertificateMakerPage(BasePage):
             image = QImage(buffer, scaled.width, scaled.height,
                            scaled.width * 3, QImage.Format_RGB888).copy()
             label.setPixmap(QPixmap.fromImage(image))
-            # 允许滚动：pixmap 比可视区宽时出现横向滚动条
-            label.setMinimumWidth(image.width())
-            label.setMinimumHeight(image.height())
+            insets = label.contentsMargins()
+            label.setFixedSize(
+                image.width() + insets.left() + insets.right() + 2 * label.margin(),
+                image.height() + insets.top() + insets.bottom() + 2 * label.margin())
+        self._preview_scaled_width = width
 
-    def resizeEvent(self, event):  # noqa: N802 - Qt 命名
-        super().resizeEvent(event)
-        if hasattr(self, "_preview_scale_timer") and self._preview_pages:
+    def eventFilter(self, watched, event):  # noqa: N802 - Qt 命名
+        if (hasattr(self, "preview_scale") and watched is self.preview_scale.lineEdit()
+                and event.type() == QEvent.Type.KeyPress):
+            if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+                self._commit_preview_scale()
+                return True
+            if event.key() == Qt.Key.Key_Escape:
+                self._set_preview_zoom(self._preview_zoom)
+                return True
+        if (hasattr(self, "_preview_scroll") and watched is self._preview_scroll.viewport()
+                and event.type() == QEvent.Type.Resize and self._preview_zoom == "fit"
+                and self._preview_pages):
             self._preview_scale_timer.start()
+        return super().eventFilter(watched, event)
 
     # ==================== 图片 ====================
 
