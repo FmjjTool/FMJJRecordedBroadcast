@@ -34,7 +34,7 @@ from gui_qt import theme
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.pages.base import BasePage
 from toolbox import certificate_engine as engine
-from toolbox import certificate_evidence, certificate_history
+from toolbox import certificate_evidence, certificate_history, certificate_prefixes
 from toolbox.config_manager import get_config_dir, get_export_dir
 
 _CONFIG_SECTION = "certificate_maker"
@@ -336,6 +336,12 @@ class CertificateMakerPage(BasePage):
         self._group_base_qss: dict[QGroupBox, str] = {}
         self._history_records: list[dict] = []
         self._history_selected_ids: set[str] = set()
+        self._prefix_catalog = {key: [] for key in certificate_prefixes.SEGMENTS}
+        self._prefix_error = ""
+        try:
+            self._prefix_catalog = certificate_prefixes.load_prefixes()
+        except (OSError, ValueError):
+            self._prefix_error = "前缀清单读取失败，已暂停管理。检查前缀配置后点刷新重试。"
         self._suspend_signals = False
         self._auto_end = True          # 授权截止是否仍在跟随「起始 +3 年」
         self._last_year: int | None = None   # 上次用于编号的年份（None=自动）
@@ -408,6 +414,7 @@ class CertificateMakerPage(BasePage):
         self._save_config()
 
     def on_show(self):
+        self._reload_prefix_catalog()
         self._refresh_history()
         if hasattr(self, "_preview_timer"):
             self._refresh_preview()
@@ -487,6 +494,13 @@ class CertificateMakerPage(BasePage):
         layout.setSpacing(8)
 
         self.left_tabs = QTabWidget()
+        self.left_tabs.setObjectName("certificateEditorTabs")
+        self.left_tabs.setStyleSheet(
+            "QTabWidget#certificateEditorTabs::pane { border: 0; }"
+            "QTabWidget#certificateEditorTabs > QTabBar::tab { background: transparent;"
+            " border: 0; border-bottom: 2px solid transparent; padding: 6px 12px; }"
+            "QTabWidget#certificateEditorTabs > QTabBar::tab:selected {"
+            " color: palette(link); border-bottom-color: palette(highlight); }")
         self.left_tabs.addTab(self._scroll_page([
             self._build_source_card(),
             self._build_number_card(),
@@ -500,6 +514,7 @@ class CertificateMakerPage(BasePage):
         self.left_tabs.addTab(self._scroll_page([self._build_check_card()]), "选项复核")
         self.left_tabs.addTab(self._build_image_tab(), "作品图片")
         self.left_tabs.addTab(self._build_history_tab(), "证书记录")
+        self.left_tabs.addTab(self._build_prefix_tab(), "前缀管理")
         layout.addWidget(self.left_tabs, 1)
         return container
 
@@ -556,7 +571,7 @@ class CertificateMakerPage(BasePage):
         grid.setColumnStretch(1, 1)
         self.number_edits: dict[str, QLineEdit] = {}
 
-        # 前三个固定前缀：各自一个可编辑下拉，选项来自历史里用过的值
+        # 第一段沿用历史选项，第二/三段以管理清单为唯一选项来源。
         self.prefix_combos: list[QComboBox] = []
         prefix_row = QHBoxLayout()
         prefix_row.setSpacing(3)
@@ -567,10 +582,14 @@ class CertificateMakerPage(BasePage):
             combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
             combo.setMaxVisibleItems(12)
             combo.setMinimumWidth(72)
-            combo.setToolTip("编号第 %d 段，可从历史值里选，也可直接输入" % (index + 1))
+            combo.setToolTip("编号第一段，可从历史值里选，也可直接输入" if index == 0 else
+                             f"编号第 {index + 1} 段，可选项在「前缀管理」中增删改，也可临时输入")
             combo.lineEdit().setValidator(QRegularExpressionValidator(prefix_pattern, self))
             combo.lineEdit().setMaxLength(8)
-            combo.addItem(default)
+            if index == 0:
+                combo.addItem(default)
+            else:
+                combo.addItems(self._prefix_catalog[f"prefix{index + 1}"])
             combo.currentIndexChanged.connect(self._on_number_part_changed)
             combo.lineEdit().editingFinished.connect(self._on_number_part_changed)
             combo.lineEdit().textEdited.connect(self._on_number_part_changed)
@@ -625,9 +644,178 @@ class CertificateMakerPage(BasePage):
         grid.addWidget(edit, 4, 0, 1, 2)
         layout.addLayout(grid)
         layout.addWidget(_hint(
-            "五段可分别管理：三个前缀各自选/填，年份默认本机也可手选，序号自动顺延或手填；"
+            "第二、三段可选项在「前缀管理」中增删改；三个前缀仍可临时输入。"
+            "年份默认本机也可手选，序号自动顺延或手填；"
             "下方编号由五段 + 校验码自动合成。"))
         return frame
+
+    def _build_prefix_tab(self) -> QWidget:
+        self.prefix_lists: dict[str, QListWidget] = {}
+        self.prefix_inputs: dict[str, QLineEdit] = {}
+        self.prefix_add_buttons: dict[str, QPushButton] = {}
+        self.prefix_update_buttons: dict[str, QPushButton] = {}
+        self.prefix_delete_buttons: dict[str, QPushButton] = {}
+        cards = []
+        for segment, title in (("prefix2", "第二段前缀"), ("prefix3", "第三段前缀")):
+            frame, layout = _card(title)
+            listing = QListWidget()
+            listing.setMinimumHeight(100)
+            listing.setMaximumHeight(100)
+            listing.setToolTip("选择条目后可修改或删除；输入新值后点新增")
+            listing.currentItemChanged.connect(
+                lambda _current, _previous, key=segment: self._on_prefix_selected(key))
+            self.prefix_lists[segment] = listing
+            layout.addWidget(listing)
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            row.addWidget(QLabel("前缀值"))
+            editor = QLineEdit()
+            editor.setMaxLength(8)
+            editor.setPlaceholderText("1–8 位英文字母或数字")
+            editor.setValidator(QRegularExpressionValidator(
+                QRegularExpression(r"[A-Za-z0-9]{1,8}"), self))
+            editor.textChanged.connect(lambda _text, key=segment: self._update_prefix_actions(key))
+            self.prefix_inputs[segment] = editor
+            row.addWidget(editor, 1)
+            layout.addLayout(row)
+            actions = QHBoxLayout()
+            actions.setSpacing(8)
+            delete_btn = QPushButton("删除")
+            delete_btn.setProperty("variant", "danger")
+            delete_btn.setToolTip("从可选清单删除；当前表单和已签发证书编号保持不变")
+            delete_btn.clicked.connect(lambda _checked=False, key=segment: self._on_prefix_delete(key))
+            self.prefix_delete_buttons[segment] = delete_btn
+            actions.addWidget(delete_btn)
+            actions.addStretch(1)
+            update_btn = QPushButton("修改")
+            update_btn.setToolTip("选中条目并输入新值后保存修改")
+            update_btn.clicked.connect(lambda _checked=False, key=segment: self._on_prefix_update(key))
+            self.prefix_update_buttons[segment] = update_btn
+            actions.addWidget(update_btn)
+            add_btn = QPushButton("新增")
+            add_btn.setToolTip("将输入值保存到该段可选清单，英文字母自动转大写")
+            add_btn.clicked.connect(lambda _checked=False, key=segment: self._on_prefix_add(key))
+            self.prefix_add_buttons[segment] = add_btn
+            actions.addWidget(add_btn)
+            layout.addLayout(actions)
+            cards.append(frame)
+        footer = QWidget()
+        footer_layout = QVBoxLayout(footer)
+        footer_layout.setContentsMargins(0, 0, 0, 0)
+        self.prefix_status = _hint("")
+        footer_layout.addWidget(self.prefix_status)
+        refresh = QPushButton("刷新清单")
+        refresh.clicked.connect(lambda: self._reload_prefix_catalog(notify=True))
+        footer_layout.addWidget(refresh, 0, Qt.AlignmentFlag.AlignRight)
+        cards.append(footer)
+        self._refresh_prefix_lists()
+        return self._scroll_page(cards)
+
+    def _selected_prefix(self, segment: str) -> str | None:
+        item = self.prefix_lists[segment].currentItem()
+        return item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def _on_prefix_selected(self, segment: str) -> None:
+        self.prefix_inputs[segment].setText(self._selected_prefix(segment) or "")
+        self._update_prefix_actions(segment)
+
+    def _update_prefix_actions(self, segment: str) -> None:
+        selected = self._selected_prefix(segment)
+        try:
+            value = certificate_prefixes.normalize_prefix(self.prefix_inputs[segment].text())
+        except ValueError:
+            value = ""
+        values = self._prefix_catalog[segment]
+        available = not self._prefix_error
+        self.prefix_inputs[segment].setEnabled(available)
+        self.prefix_add_buttons[segment].setEnabled(
+            available and bool(value) and value not in values
+            and len(values) < certificate_prefixes.MAX_ENTRIES)
+        self.prefix_update_buttons[segment].setEnabled(
+            available and bool(selected) and bool(value) and value not in values)
+        self.prefix_delete_buttons[segment].setEnabled(available and bool(selected))
+
+    def _refresh_prefix_lists(self, selected: tuple[str, str] | None = None) -> None:
+        for segment, listing in self.prefix_lists.items():
+            current = selected[1] if selected and selected[0] == segment else self._selected_prefix(segment)
+            blocked = listing.blockSignals(True)
+            try:
+                listing.clear()
+                for value in self._prefix_catalog[segment]:
+                    item = QListWidgetItem(value)
+                    item.setData(Qt.ItemDataRole.UserRole, value)
+                    listing.addItem(item)
+                    if value == current:
+                        listing.setCurrentItem(item)
+                if not listing.count():
+                    item = QListWidgetItem("暂无前缀，输入后点新增")
+                    item.setFlags(Qt.ItemFlag.NoItemFlags)
+                    listing.addItem(item)
+            finally:
+                listing.blockSignals(blocked)
+            self._on_prefix_selected(segment)
+        self.prefix_status.setText(self._prefix_error or
+            "清单自动保存，仅管理第二、三段的可选项；修改或删除不改动当前表单和已签发证书。")
+
+    def _reload_prefix_catalog(self, *, notify: bool = False) -> None:
+        try:
+            catalog = certificate_prefixes.load_prefixes()
+        except (OSError, ValueError):
+            self._prefix_error = "前缀清单读取失败，已暂停管理。检查前缀配置后点刷新重试。"
+        else:
+            self._prefix_catalog = catalog
+            self._prefix_error = ""
+            self._refresh_prefix_options()
+        self._refresh_prefix_lists()
+        if notify:
+            self.app.toast("前缀清单读取失败，请检查配置后重试" if self._prefix_error else "已刷新前缀清单",
+                           "error" if self._prefix_error else "success")
+
+    def _save_prefix_change(self, action: str, segment: str) -> None:
+        value = self.prefix_inputs[segment].text()
+        try:
+            if action == "add":
+                catalog = certificate_prefixes.add_prefix(segment, value)
+            elif action == "update":
+                catalog = certificate_prefixes.update_prefix(segment, self._selected_prefix(segment), value)
+            else:
+                value = self._selected_prefix(segment)
+                catalog = certificate_prefixes.delete_prefix(segment, value)
+        except ValueError as exc:
+            self.app.toast(str(exc), "warning")
+            return
+        except OSError:
+            self.app.toast("前缀保存失败，请检查配置目录是否可写后重试", "error")
+            return
+        self._prefix_catalog = catalog
+        self._prefix_error = ""
+        self._refresh_prefix_options()
+        chosen = certificate_prefixes.normalize_prefix(value) if action != "delete" else ""
+        self._refresh_prefix_lists((segment, chosen))
+        self.app.toast({"add": "已新增前缀", "update": "已修改前缀", "delete": "已删除前缀"}[action], "success")
+
+    def _on_prefix_add(self, segment: str) -> None:
+        self._save_prefix_change("add", segment)
+
+    def _on_prefix_update(self, segment: str) -> None:
+        self._save_prefix_change("update", segment)
+
+    def _on_prefix_delete(self, segment: str) -> None:
+        value = self._selected_prefix(segment)
+        if not value:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle("删除前缀")
+        box.setText(f"从第{'二' if segment == 'prefix2' else '三'}段可选清单中删除「{value}」？")
+        box.setInformativeText("当前表单和已签发证书的编号保持不变。")
+        box.addButton("删除", QMessageBox.ButtonRole.DestructiveRole)
+        cancel_btn = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_btn)
+        box.setEscapeButton(cancel_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is not None and box.buttonRole(clicked) == QMessageBox.ButtonRole.DestructiveRole:
+            self._save_prefix_change("delete", segment)
 
     def _build_work_card(self) -> QWidget:
         frame, layout = _card("作品与署名")
@@ -1294,8 +1482,8 @@ class CertificateMakerPage(BasePage):
         previous = self._suspend_signals
         self._suspend_signals = True
         try:
-            for combo, value in zip(self.prefix_combos, (prefix1, prefix2, prefix3)):
-                if combo.findText(value) < 0:
+            for position, (combo, value) in enumerate(zip(self.prefix_combos, (prefix1, prefix2, prefix3))):
+                if position == 0 and combo.findText(value) < 0:
                     combo.addItem(value)
                 self._set_combo_text(combo, value)
             index = self.year_combo.findData(year)
@@ -1578,10 +1766,20 @@ class CertificateMakerPage(BasePage):
         self._filter_history()
 
     def _refresh_prefix_options(self) -> None:
-        """把历史里用过的前三段前缀补进下拉，保留当前选择。"""
+        """第一段补历史值；第二/三段仅列管理清单，保留当前字面值。"""
         if not getattr(self, "prefix_combos", None):
             return
         for position, combo in enumerate(self.prefix_combos):
+            if position:
+                current = combo.currentText()
+                blocked = combo.blockSignals(True)
+                try:
+                    combo.clear()
+                    combo.addItems(self._prefix_catalog[f"prefix{position + 1}"])
+                    self._set_combo_text(combo, current)
+                finally:
+                    combo.blockSignals(blocked)
+                continue
             used = [combo.itemText(index) for index in range(combo.count())]
             for record in self._history_records:
                 segments = engine.split_archive_segments(
