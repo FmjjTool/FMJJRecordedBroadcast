@@ -535,21 +535,24 @@ class ToolService:
     def start_migrate(self, payload: dict) -> dict:
         if self._jobs is None:
             raise ValueError("任务服务不可用")
-        mode = str(payload.get("mode") or "")
+        mode = payload.get("mode")
+        if type(mode) is not str:
+            mode = ""
         if mode not in ("copy", "move"):
             raise ValueError("迁移模式只支持复制或剪切")
         folders = payload.get("folders") or []
         if not isinstance(folders, list) or not folders:
             raise ValueError("请选择要迁移的日期文件夹")
-        confirmed = bool(payload.get("confirmed"))
-        if not confirmed:
+        if type(payload.get("confirmed")) is not bool or payload.get("confirmed") is not True:
             raise ValueError("缺少迁移确认")
+        preflight_handle = payload.get("preflight_handle")
+        binding = webui_tools.claim_migrate_binding(preflight_handle, mode, folders)
         job = self._jobs.submit(
             "file_migrate",
-            lambda task: self._migrate_job(task, mode, folders))
+            lambda task: self._migrate_job(task, mode, folders, binding))
         return {"job": job.id}
 
-    def _migrate_job(self, job, mode, folders) -> dict:
+    def _migrate_job(self, job, mode, folders, binding) -> dict:
         def progress(done: int, total: int, name: str) -> None:
             job.update(f"正在迁移 {done}/{total}: {name}",
                        done / total if total else None)
@@ -559,6 +562,7 @@ class ToolService:
 
         try:
             return webui_tools.migrate_run(
-                mode, folders, on_progress=progress, is_cancelled=cancelled)
+                mode, folders, on_progress=progress, is_cancelled=cancelled,
+                binding=binding)
         except webui_tools.ToolCancelled as exc:
             raise JobCancelled(str(exc)) from exc

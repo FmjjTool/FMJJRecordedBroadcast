@@ -2284,6 +2284,25 @@ def _calendar_finish(result: dict, collection: str) -> dict:
 # ==================== 文件迁移（复用桌面合并语义，独立实现） ====================
 
 _MAX_MIGRATE_FOLDERS = 200
+_MIGRATE_BINDING_TTL = 600.0
+_MIGRATE_RUN_SECONDS = 3600.0
+_MIGRATE_COPY_CHUNK = 1024 * 1024
+_MIGRATE_BINDINGS = {}
+_MIGRATE_BINDINGS_LOCK = threading.Lock()
+_MIGRATE_ERROR_MESSAGES = {
+    "unsafe_entry": "源或目标路径无法安全核验",
+    "directory_changed": "目录在执行期间发生变化，已停止",
+    "entry_unreadable_or_changed": "文件在执行期间不可读或已变化",
+    "target_type_conflict": "目标项目类型冲突，已跳过",
+    "target_changed": "目标在写入期间发生变化，已停止",
+    "write_failed": "写入失败，结果未通过核对",
+    "postcheck_failed": "写后核对失败，结果未计入成功",
+    "delete_failed": "源文件删除未通过安全核对",
+    "cleanup_failed": "源目录清理未完成",
+    "config_changed": "目录配置在确认后发生变化，请刷新预检",
+    "preflight_expired": "迁移预检已过期，请刷新后重新确认",
+    "time_budget": "迁移超过执行时间预算，已停止",
+}
 
 
 def migrate_overview() -> dict:
@@ -2313,7 +2332,9 @@ def migrate_scan() -> dict:
             "conflicts_complete": True, "conflicts_total": 0,
             "conflicts_truncated": False, "limited": False,
             "source_ready": False, "target_ready": False,
-            "source_label": "", "target_label": ""}
+            "source_label": "", "target_label": "",
+            "binding_root": None, "binding_target": None,
+            "binding_config": None, "binding_folders": {}}
     result = {"folders": [], "total": 0, "today": today_str(), "conflicts": [],
               "note": "预检只读取目录与元数据；同路径冲突不表示内容相同，观察结果不能作为执行计划。"}
     try:
@@ -2324,6 +2345,7 @@ def migrate_scan() -> dict:
                 root = _migrate_path(cfg[0])
                 root_info = stack.enter_context(_migrate_lock_chain(native, root, scan))
                 scan.update(source_ready=True, source_label=root.name or root.drive)
+                scan["binding_root"] = _migrate_binding_identity(root_info)
             except (OSError, ValueError):
                 _migrate_mark(scan, "source_unavailable")
                 root = None
@@ -2337,6 +2359,7 @@ def migrate_scan() -> dict:
                     target = None
                 else:
                     scan.update(target_ready=True, target_label=target.name or target.drive)
+                    scan["binding_target"] = _migrate_binding_identity(target_info)
             except (OSError, ValueError):
                 _migrate_mark(scan, "target_unavailable")
                 target = None
@@ -2359,6 +2382,7 @@ def migrate_scan() -> dict:
                             _migrate_mark(scan, "folder_budget", limited=True)
                             scan["folders_complete"] = False
                             break
+                        scan["binding_folders"][name] = dict(entry)
                         row = {"folder": name, "date": _folder_date_text(name),
                                "files": 0, "size": 0, "is_today": name[:8] == result["today"],
                                "stats_complete": True, "conflicts": 0,
@@ -2387,6 +2411,12 @@ def migrate_scan() -> dict:
             if (os.path.normcase(str(current[1])) != os.path.normcase(str(config_snapshot["path"]))
                     or any(current[0][key] != value for key, value in config_snapshot["identity"].items())):
                 _migrate_mark(scan, "config_changed")
+            else:
+                scan["binding_config"] = {
+                    "path": config_snapshot["path"],
+                    "identity": dict(config_snapshot["identity"]),
+                    "values": {"source": cfg[0], "target": cfg[1]},
+                }
     except (OSError, ValueError) as exc:
         reason = str(exc)
         _migrate_mark(scan, reason if reason in {"native_unavailable", "config_invalid",
@@ -2827,6 +2857,69 @@ def _migrate_metadata(info: dict) -> dict:
             "mtime": stamp}
 
 
+def _migrate_binding_identity(info: dict) -> dict:
+    return {key: info[key] for key in
+            ("path", "native_path", "volume", "id", "attributes", "links",
+             "created", "changed", "modified", "size") if key in info}
+
+
+def _migrate_identity_matches(current: dict, expected: dict, *, metadata: bool = False) -> bool:
+    keys = ("path", "native_path", "volume", "id", "attributes", "links")
+    if metadata:
+        keys += ("created", "changed", "modified", "size")
+    return all(key in current and key in expected and current[key] == expected[key]
+               for key in keys)
+
+
+def _migrate_issue_binding(scan: dict) -> str:
+    binding = {
+        "created": time.monotonic(),
+        "expires": time.monotonic() + _MIGRATE_BINDING_TTL,
+        "config": scan.get("binding_config"),
+        "root": scan.get("binding_root"),
+        "target": scan.get("binding_target"),
+        "folders": {name: dict(value) for name, value in
+                     (scan.get("binding_folders") or {}).items()},
+    }
+    if not binding["config"] or not binding["root"] or not binding["target"]:
+        return ""
+    token = secrets.token_urlsafe(32)
+    with _MIGRATE_BINDINGS_LOCK:
+        now = time.monotonic()
+        for key in list(_MIGRATE_BINDINGS):
+            if _MIGRATE_BINDINGS[key]["expires"] <= now:
+                _MIGRATE_BINDINGS.pop(key, None)
+        _MIGRATE_BINDINGS[token] = binding
+    return token
+
+
+def _migrate_drop_binding(token: str | None) -> None:
+    if not token:
+        return
+    with _MIGRATE_BINDINGS_LOCK:
+        _MIGRATE_BINDINGS.pop(token, None)
+
+
+def claim_migrate_binding(token: str, mode: str, folders) -> dict:
+    """Atomically consume a complete preflight binding for one run."""
+    if type(token) is not str or not token or len(token) > 128:
+        raise ValueError(_MIGRATE_ERROR_MESSAGES["preflight_expired"])
+    if type(mode) is not str or mode not in ("copy", "move"):
+        raise ValueError("迁移模式只支持复制或剪切")
+    if type(folders) is not list or not folders or len(folders) > _MAX_MIGRATE_FOLDERS:
+        raise ValueError("请选择要迁移的日期文件夹")
+    if any(type(name) is not str or not name for name in folders) or len(set(folders)) != len(folders):
+        raise ValueError("迁移文件夹列表无效")
+    with _MIGRATE_BINDINGS_LOCK:
+        binding = _MIGRATE_BINDINGS.pop(token, None)
+    if not binding or binding["expires"] <= time.monotonic():
+        raise ValueError(_MIGRATE_ERROR_MESSAGES["preflight_expired"])
+    allowed = binding.get("folders") or {}
+    if any(name not in allowed for name in folders):
+        raise ValueError("所选文件夹已变化，请刷新预检")
+    return {**binding, "mode": mode, "folders_selected": list(folders)}
+
+
 def _migrate_visit(native, source, target, relative, row, scan, conflicts, *, top=False,
                     source_parent=None, target_parent=None, expected=None):
     from contextlib import ExitStack
@@ -2903,6 +2996,15 @@ def _migrate_finish(result: dict, scan: dict) -> dict:
                               "target_label", "scan_complete", "folders_complete", "conflicts_complete",
                               "conflicts_total", "conflicts_truncated", "scanned_entries", "skipped", "errors")},
                            "conflicts_total_is_lower_bound": not scan["scan_complete"], "limited": scan["limited"]}
+    if complete:
+        handle = _migrate_issue_binding(scan)
+        if handle:
+            result["preflight"]["handle"] = handle
+        else:
+            result["preflight"]["complete"] = False
+            result["preflight"]["status"] = "partial"
+            result["preflight"]["errors"] = (result["preflight"]["errors"]
+                                                   + ["binding_unavailable"])[-16:]
     def size():
         return len(json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8"))
     if size() > _MIGRATE_MAX_RESPONSE_BYTES and result["conflicts"]:
@@ -2928,96 +3030,363 @@ def _migrate_finish(result: dict, scan: dict) -> dict:
         for row in result["folders"]:
             if row["conflicts"] > retained.get(row["folder"], 0):
                 row["conflicts_complete"] = False
+        _migrate_drop_binding(result["preflight"].pop("handle", None))
     if size() > _MIGRATE_MAX_RESPONSE_BYTES:
+        _migrate_drop_binding(result["preflight"].pop("handle", None))
         raise ValueError("迁移预检响应超过安全大小限制")
     return result
 
 
-def migrate_run(mode: str, folders, on_progress=None,
-                is_cancelled=None) -> dict:
-    """执行迁移：文件级合并（同名跳过记重复），move 后清理空目录。"""
-    import shutil
+def _migrate_fixed_error(code: str) -> str:
+    return _MIGRATE_ERROR_MESSAGES.get(code, "迁移未完成，请刷新预检后重试")
 
-    if mode not in ("copy", "move"):
-        raise ValueError("迁移模式只支持复制或剪切")
-    root = _work_root()
-    if root is None:
-        raise ValueError("尚未设置工作目录，请先在桌面端全局设置中配置")
-    cfg = load_convert_config()
-    target_text = str(cfg.get("migrate_target_dir") or "").strip()
-    if not target_text:
-        raise ValueError("尚未设置迁移目标目录，请先在桌面端「文件迁移」页选择")
-    target = Path(target_text)
-    if not target.is_dir():
-        raise ValueError("迁移目标目录不存在")
-    if _paths_nested(root, target):
-        raise ValueError("目标目录不能是工作目录的父目录/子目录（会递归迁移）")
-    raw = [str(item or "").strip() for item in (folders or [])]
-    raw = [item for item in raw if item][:_MAX_MIGRATE_FOLDERS]
-    if not raw:
-        raise ValueError("请选择要迁移的日期文件夹")
-    from toolbox.date_folders import is_date_folder
-    for name in raw:
-        if not is_date_folder(name):
-            raise ValueError(f"不是日期文件夹: {name}")
 
-    results = []
-    ok = 0
-    duplicates = []
-    for index, name in enumerate(raw, 1):
+def _migrate_lstat(path: Path) -> dict:
+    import stat
+    info = os.lstat(path)
+    attrs = int(getattr(info, "st_file_attributes", 0))
+    if attrs & 0x400 or info.st_nlink != 1:
+        raise ValueError("unsafe_entry")
+    if stat.S_ISREG(info.st_mode):
+        kind = "file"
+    elif stat.S_ISDIR(info.st_mode):
+        kind = "directory"
+    else:
+        raise ValueError("unsafe_entry")
+    return {"type": kind, "size": int(info.st_size),
+            "mtime_ns": int(info.st_mtime_ns), "ctime_ns": int(info.st_ctime_ns),
+            "dev": int(info.st_dev), "ino": int(info.st_ino),
+            "links": int(info.st_nlink), "attributes": attrs}
+
+
+def _migrate_stat_matches(path: Path, expected: dict, *, include_size=True) -> bool:
+    current = _migrate_lstat(path)
+    keys = ("type", "mtime_ns", "ctime_ns", "dev", "ino", "links", "attributes")
+    if include_size:
+        keys += ("size",)
+    return all(current.get(key) == expected.get(key) for key in keys)
+
+
+def _migrate_hash_file(path: Path, expected: dict, is_cancelled=None, guard=None) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    total = 0
+    with open(path, "rb") as handle:
+        while True:
+            if guard:
+                guard()
+            if is_cancelled and is_cancelled():
+                raise ToolCancelled("任务已取消")
+            block = handle.read(_MIGRATE_COPY_CHUNK)
+            if not block:
+                break
+            total += len(block)
+            digest.update(block)
+    if not _migrate_stat_matches(path, expected):
+        raise ValueError("entry_unreadable_or_changed")
+    return digest.hexdigest(), total
+
+
+def _migrate_collect_files(folder: Path, is_cancelled=None, guard=None) -> tuple[list, list]:
+    files, directories = [], []
+    pending = [Path("")]
+    while pending:
+        if guard:
+            guard()
         if is_cancelled and is_cancelled():
             raise ToolCancelled("任务已取消")
-        src_dir = root / name
-        dst_dir = target / name
-        if not src_dir.is_dir():
-            results.append({"folder": name, "ok": False,
-                            "error": "源文件夹不存在"})
+        relative = pending.pop()
+        current = folder / relative
+        current_info = _migrate_lstat(current)
+        if current_info["type"] != "directory":
+            raise ValueError("unsafe_entry")
+        # Keep the selected date-folder itself in the cleanup set.  The
+        # previous walk removed empty nested directories but left an empty
+        # date-folder behind after a successful move.
+        directories.append((relative, current_info))
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            raise ValueError("entry_unreadable_or_changed") from None
+        for entry in entries:
+            if guard:
+                guard()
+            name = entry.name
+            if not _migrate_component(name):
+                raise ValueError("unsafe_entry")
+            child = relative / name
+            child_path = folder / child
+            info = _migrate_lstat(child_path)
+            if info["type"] == "directory":
+                pending.append(child)
+            else:
+                files.append((child, info))
+    return files, directories
+
+
+def _migrate_validate_parent(path: Path) -> None:
+    current = path
+    chain = []
+    while current and current != current.parent:
+        chain.append(current)
+        current = current.parent
+    for item in reversed(chain):
+        info = _migrate_lstat(item)
+        if info["type"] != "directory":
+            raise ValueError("target_type_conflict")
+
+
+def _migrate_ensure_parent(path: Path) -> None:
+    missing = []
+    current = path
+    while True:
+        try:
+            info = _migrate_lstat(current)
+        except FileNotFoundError:
+            missing.append(current)
+            if current == current.parent:
+                raise ValueError("target_type_conflict") from None
+            current = current.parent
             continue
-        moved = 0
-        dup = 0
-        error = ""
-        for file_root, dirs, files in os.walk(src_dir):
-            rel_root = os.path.relpath(file_root, src_dir)
-            dst_root = dst_dir if rel_root == "." else dst_dir / rel_root
-            for file_name in files:
-                if is_cancelled and is_cancelled():
-                    raise ToolCancelled("任务已取消")
-                src_file = Path(file_root) / file_name
-                dst_file = dst_root / file_name
-                if dst_file.exists():
-                    duplicates.append({
-                        "folder": name,
-                        "name": str(src_file.relative_to(src_dir)).replace("\\", "/"),
-                    })
-                    dup += 1
-                    continue
+        if info["type"] != "directory":
+            raise ValueError("target_type_conflict")
+        break
+    _migrate_validate_parent(current)
+    for item in reversed(missing):
+        try:
+            item.mkdir()
+        except FileExistsError:
+            pass
+        info = _migrate_lstat(item)
+        if info["type"] != "directory":
+            raise ValueError("target_type_conflict")
+
+
+def _migrate_copy_one(source: Path, target: Path, expected: dict, mode: str,
+                      is_cancelled=None, guard=None, native=None, scan=None) -> tuple[str, int]:
+    from contextlib import nullcontext
+    import shutil
+    source_lock = (_migrate_lock_chain(native, source, scan, file=True)
+                   if native is not None and scan is not None else nullcontext())
+    try:
+        with source_lock:
+            source_hash, source_size = _migrate_hash_file(source, expected, is_cancelled, guard)
+            if source_size != expected["size"]:
+                raise ValueError("entry_unreadable_or_changed")
+            _migrate_validate_parent(target.parent)
+            try:
+                fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+            except FileExistsError:
+                raise ValueError("target_changed") from None
+            with os.fdopen(fd, "wb") as out, open(source, "rb") as inp:
+                while True:
+                    if guard:
+                        guard()
+                    if is_cancelled and is_cancelled():
+                        raise ToolCancelled("任务已取消")
+                    block = inp.read(_MIGRATE_COPY_CHUNK)
+                    if not block:
+                        break
+                    out.write(block)
+                out.flush()
+                os.fsync(out.fileno())
+            if not _migrate_stat_matches(source, expected):
+                raise ValueError("entry_unreadable_or_changed")
+            source_hash_after, source_size_after = _migrate_hash_file(source, expected, is_cancelled, guard)
+            if source_hash_after != source_hash or source_size_after != source_size:
+                raise ValueError("entry_unreadable_or_changed")
+            copied_hash, copied_size = _migrate_hash_file(target, _migrate_lstat(target), is_cancelled, guard)
+            if copied_hash != source_hash or copied_size != source_size:
+                raise ValueError("postcheck_failed")
+            try:
+                shutil.copystat(source, target, follow_symlinks=False)
+            except OSError:
+                raise ValueError("write_failed") from None
+            copied_hash, copied_size = _migrate_hash_file(target, _migrate_lstat(target), is_cancelled, guard)
+            if copied_hash != source_hash or copied_size != source_size:
+                raise ValueError("postcheck_failed")
+        if mode == "move":
+            _migrate_delete_source(source, expected, native, scan, is_cancelled=is_cancelled, guard=guard)
+        return source_hash, source_size
+    except BaseException:
+        try:
+            if target.exists() and _migrate_lstat(target)["type"] == "file":
+                target.unlink()
+        except (OSError, ValueError):
+            pass
+        raise
+
+
+def _migrate_native_dispose(native, info: dict) -> bool:
+    """Mark a held native file handle for deletion.
+
+    The native path is deliberately handle based.  Callers using the isolated
+    smoke harness yield no native handle, so they retain the portable unlink
+    fallback in ``_migrate_delete_source``.
+    """
+    handle = info.get("handle")
+    if handle in (None, 0):
+        return False
+    try:
+        ctypes = native[0]
+        ntdll = native[5]
+        io_status_type = native[8]
+        setter = getattr(ntdll, "NtSetInformationFile", None)
+        if setter is None:
+            return False
+        disposition = ctypes.c_ubyte(1)  # FILE_DISPOSITION_INFORMATION.DeleteFile
+        io_status = io_status_type()
+        status = int(setter(handle, ctypes.byref(io_status), ctypes.byref(disposition),
+                            ctypes.sizeof(disposition), 13)) & 0xFFFFFFFF
+        return status == 0 and int(io_status.status.code) == 0
+    except (AttributeError, OSError, TypeError, ValueError):
+        return False
+
+
+def _migrate_delete_source(source: Path, expected: dict, native, scan: dict,
+                           *, is_cancelled=None, guard=None) -> None:
+    """Reacquire the source identity and delete it while the lock is held."""
+    if guard:
+        guard()
+    if is_cancelled and is_cancelled():
+        raise ToolCancelled("任务已取消")
+    with _migrate_lock_chain(native, source, scan, file=True, permission=0x00010000) as info:
+        if info.get("handle") is not None:
+            if info.get("type") != "file" or not _migrate_stat_matches(source, expected):
+                raise ValueError("entry_unreadable_or_changed")
+            if not _migrate_native_dispose(native, info):
+                raise ValueError("delete_failed")
+        else:
+            # The isolated smoke harness has no native handle.  Keep its
+            # portable fallback while production uses the held native handle;
+            # its simplified lock shim does not expose the file type.
+            if not _migrate_stat_matches(source, expected):
+                raise ValueError("entry_unreadable_or_changed")
+            try:
+                os.unlink(source)
+            except OSError:
+                raise ValueError("delete_failed") from None
+    try:
+        _migrate_lstat(source)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        raise ValueError("delete_failed") from None
+    raise ValueError("delete_failed")
+
+
+def migrate_run(mode: str, folders, on_progress=None,
+                 is_cancelled=None, binding=None) -> dict:
+    """执行迁移：执行期重新核验目录身份，成功项写后核对后才计数。"""
+    if mode not in ("copy", "move"):
+        raise ValueError("迁移模式只支持复制或剪切")
+    if not binding:
+        raise ValueError("请先刷新预检并重新确认迁移目标")
+    native = _migrate_native()
+    deadline = time.monotonic() + _MIGRATE_RUN_SECONDS
+    def guard():
+        if time.monotonic() >= deadline:
+            raise ValueError("time_budget")
+    scan = {"deadline": time.monotonic() + _MIGRATE_RUN_SECONDS,
+            "scanned_entries": 0, "skipped": 0, "errors": [],
+            "scan_complete": True, "folders_complete": True,
+            "conflicts_complete": True, "limited": False}
+    results, duplicates = [], []
+    with _migrate_config_snapshot(native, scan) as current:
+        (source_text, target_text), config_snapshot = current
+        expected_config = binding.get("config") or {}
+        if (source_text, target_text) != (expected_config.get("values", {}).get("source"),
+                                           expected_config.get("values", {}).get("target")):
+            raise ValueError(_migrate_fixed_error("config_changed"))
+        if (os.path.normcase(str(config_snapshot.get("path")))
+                != os.path.normcase(str(expected_config.get("path")))
+                or not _migrate_identity_matches(config_snapshot.get("identity", {}),
+                                                 expected_config.get("identity", {}), metadata=True)):
+            raise ValueError(_migrate_fixed_error("config_changed"))
+        root = _migrate_path(source_text)
+        target = _migrate_path(target_text)
+        if _paths_nested(root, target):
+            raise ValueError("目标目录不能是工作目录的父目录/子目录（会递归迁移）")
+        with _migrate_lock_chain(native, root, scan) as root_info:
+            if not _migrate_identity_matches(root_info, binding.get("root") or {}, metadata=False):
+                raise ValueError(_migrate_fixed_error("config_changed"))
+        with _migrate_lock_chain(native, target, scan) as target_info:
+            if not _migrate_identity_matches(target_info, binding.get("target") or {}, metadata=False):
+                raise ValueError(_migrate_fixed_error("config_changed"))
+        raw = list(binding.get("folders_selected") or folders)
+        for index, name in enumerate(raw, 1):
+            if is_cancelled and is_cancelled():
+                raise ToolCancelled("任务已取消")
+            with _migrate_lock_chain(native, root, scan) as current_root:
+                if not _migrate_identity_matches(current_root, binding.get("root") or {}, metadata=False):
+                    raise ValueError(_migrate_fixed_error("config_changed"))
+            with _migrate_lock_chain(native, target, scan) as current_target:
+                if not _migrate_identity_matches(current_target, binding.get("target") or {}, metadata=False):
+                    raise ValueError(_migrate_fixed_error("config_changed"))
+            src_dir, dst_dir = root / name, target / name
+            row = {"folder": name, "ok": False, "moved": 0,
+                   "duplicates": 0, "error": ""}
+            try:
+                guard()
+                expected_folder = (binding.get("folders") or {}).get(name)
                 try:
-                    dst_root.mkdir(parents=True, exist_ok=True)
-                    if mode == "copy":
-                        shutil.copy2(str(src_file), str(dst_file))
-                    else:
-                        shutil.move(str(src_file), str(dst_file))
-                    moved += 1
-                except OSError as exc:
-                    error = str(exc)[:300]
-        if mode == "move" and not error:
-            for file_root, dirs, files in os.walk(src_dir, topdown=False):
-                try:
-                    os.rmdir(file_root)
-                except OSError:
-                    pass
-        ok += 1 if not error else 0
-        results.append({"folder": name, "ok": not error,
-                        "moved": moved, "duplicates": dup,
-                        "error": error})
-        if on_progress:
-            on_progress(index, len(raw), name)
+                    destination_info = _migrate_lstat(dst_dir)
+                except FileNotFoundError:
+                    destination_info = None
+                if destination_info is not None and destination_info["type"] != "directory":
+                    raise ValueError("target_type_conflict")
+                with _migrate_lock_chain(native, src_dir, scan) as src_info:
+                    if src_info["type"] != "directory":
+                        raise ValueError("unsafe_entry")
+                    if expected_folder and any(
+                            key in expected_folder and src_info.get(key) != expected_folder[key]
+                            for key in ("id", "attributes", "links")):
+                        raise ValueError("directory_changed")
+                files, directories = _migrate_collect_files(src_dir, is_cancelled, guard)
+                for relative, expected in files:
+                    if is_cancelled and is_cancelled():
+                        raise ToolCancelled("任务已取消")
+                    src_file, dst_file = src_dir / relative, dst_dir / relative
+                    try:
+                        dst_info = _migrate_lstat(dst_file)
+                    except FileNotFoundError:
+                        dst_info = None
+                    if dst_info is not None:
+                        if dst_info["type"] == "file":
+                            duplicates.append({"folder": name,
+                                                "name": str(relative).replace("\\", "/")})
+                            row["duplicates"] += 1
+                            continue
+                        raise ValueError("target_type_conflict")
+                    _migrate_ensure_parent(dst_file.parent)
+                    _migrate_copy_one(src_file, dst_file, expected, mode, is_cancelled, guard,
+                                      native=native, scan=scan)
+                    row["moved"] += 1
+                if mode == "move":
+                    for relative, expected in sorted(
+                            directories, key=lambda item: len(item[0].parts), reverse=True):
+                        path = src_dir / relative
+                        try:
+                            if _migrate_stat_matches(path, expected, include_size=False):
+                                path.rmdir()
+                        except (OSError, ValueError):
+                            row["error"] = _migrate_fixed_error("cleanup_failed")
+                row["ok"] = not row["error"]
+            except ToolCancelled:
+                raise
+            except FileNotFoundError:
+                row["error"] = _migrate_fixed_error("entry_unreadable_or_changed")
+            except ValueError as exc:
+                row["error"] = _migrate_fixed_error(str(exc))
+            except OSError:
+                row["error"] = _migrate_fixed_error("write_failed")
+            results.append(row)
+            if on_progress:
+                on_progress(index, len(raw), name)
+    ok = sum(1 for row in results if row["ok"])
     total_moved = sum(row["moved"] for row in results)
-    summary = (f"迁移 {ok}/{len(raw)} 个文件夹，共 {total_moved} 个文件，"
-               f"重复跳过 {len(duplicates)} 个文件")
-    return {"summary": summary, "results": results, "ok": ok,
-            "failed": len(raw) - ok, "moved": total_moved,
-            "duplicates": duplicates[:500]}
+    return {"summary": f"迁移 {ok}/{len(results)} 个文件夹，共 {total_moved} 个文件，重复跳过 {len(duplicates)} 个文件",
+            "results": results, "ok": ok, "failed": len(results) - ok,
+            "moved": total_moved, "duplicates": duplicates[:500]}
 
 
 def _folder_stats_deep(folder: Path) -> tuple[int, int]:

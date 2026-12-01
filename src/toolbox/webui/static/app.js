@@ -38,7 +38,7 @@
     rename: { order: '', asc: true },
     video: { tab: 'convert', order: '', asc: true, selected: new Set() },
     calendar: { day: '', order: '', asc: true, level: 'year', year: null, month: null, date: '', listOpen: false },
-    migrate: { order: '', asc: true, selected: new Set(), mode: 'copy' },
+    migrate: { order: '', asc: true, selected: new Set(), mode: 'copy', preflightHandle: '' },
     subtitle: { order: '', asc: true, selected: new Set(), formats: new Set() },
     tasks: { order: '', asc: true },
     tcdoc: { docKey: '', tab: 'sync', rowsTab: '', rowsPage: 1, rowsNewest: true,
@@ -8671,14 +8671,16 @@
     function currentMigrate() {
       return host.isConnected && state.route === 'migrate' && generation === migrateRenderGeneration;
     }
+    state.migrate.preflightHandle = '';
     host.replaceChildren();
     setLoading(host, '正在只读预检迁移目录…');
     api('/api/tools/migrate/scan').then(function (scan) {
       if (!currentMigrate()) return;
       validatePreflight(scan);
       var preflight = scan.preflight;
+      state.migrate.preflightHandle = preflight.handle || '';
       var overview = { has_work_dir: preflight.source_ready, has_target_dir: preflight.target_ready,
-        target_dir: preflight.target_label, note: '复制保留源文件，剪切移动并在迁移后清理空目录；同名文件跳过并计入重复，不覆盖目标。目标目录可在「全局设置 → 目录设置」里修改。预检明细不会绑定下方既有迁移操作。' };
+        target_dir: preflight.target_label, note: '复制保留源文件，剪切移动并在迁移后清理空目录；同名文件跳过并计入重复，不覆盖目标。目标目录可在「全局设置 → 目录设置」里修改。执行只接受本次完整预检句柄；配置、目录或句柄变化后必须刷新预检。' };
       host.replaceChildren();
       drawPreflight(scan);
       if (!overview.has_work_dir) {
@@ -8752,7 +8754,8 @@
       ];
 
       function updateButtons() {
-        runBtn.disabled = running || selected.size === 0;
+        runBtn.disabled = running || selected.size === 0
+          || !state.migrate.preflightHandle || !scan.preflight.complete;
         runBtn.textContent = running ? '迁移中…' : '开始迁移';
         selectedLabel.textContent = '已选 ' + selected.size + ' 个文件夹';
         selectAll.checked = scan.folders.length > 0
@@ -8811,6 +8814,7 @@
       rescan.addEventListener('click', function () {
         if (!currentMigrate() || !rescan.isConnected) return;
         selected.clear();
+        state.migrate.preflightHandle = '';
         renderMigrate(host);
       });
       runBtn.addEventListener('click', function () {
@@ -8826,8 +8830,11 @@
         if (!currentMigrate() || !runBtn.isConnected) return;
         running = true;
         updateButtons();
+        var preflightHandle = state.migrate.preflightHandle;
+        state.migrate.preflightHandle = '';
         post('/api/tools/migrate/run', {
-          mode: state.migrate.mode, folders: folders, confirmed: true
+          mode: state.migrate.mode, folders: folders, confirmed: true,
+          preflight_handle: preflightHandle
         }).then(function (data) {
           if (!currentMigrate()) return;
           watchJob(jobHost, data.job, function (job) {
@@ -8888,6 +8895,8 @@
         || p.complete && (p.limited || !p.scan_complete || !p.folders_complete
         || !p.conflicts_complete || p.conflicts_total_is_lower_bound || p.conflicts_truncated || p.errors.length || p.skipped
         || !p.source_ready || !p.target_ready || p.conflicts_total !== scan.conflicts.length)) invalid();
+      if (p.complete && !text(p.handle, 128, false)) invalid();
+      if (!p.complete && p.handle !== undefined) invalid();
       var folders = new Set(), keys = new Set();
       scan.folders.forEach(function (row) {
         if (!object(row) || !text(row.folder, 1024, false) || folders.has(row.folder)
