@@ -10,6 +10,8 @@ import sys
 import threading
 import time
 
+from toolbox.output_privacy import clean_text
+
 _current = None
 _hook = None
 
@@ -216,17 +218,28 @@ def install_exception_hook():
     if current_recorder() is None or sys.excepthook is _hook:
         return
     previous = sys.excepthook
+    previous_is_default = previous is sys.__excepthook__
 
     def capture(kind, value, tb):
-        session = current_session()
-        if session is not None:
-            if not session.gui_attached:
-                session.finish("startup_failure", kind.__name__)
+        try:
+            name = type.__dict__["__name__"].__get__(kind, type)
+            error_type = (clean_text(name) if type(name) is str and 0 < len(name) <= 80
+                          else "Exception")
+            session = current_session()
+            if session is not None:
+                if not session.gui_attached:
+                    session.finish("startup_failure", error_type)
+                else:
+                    session.recorder.event("uncaught_exception", error_type)
+                    session.error_type = error_type
+                    session.save("uncaught_exception")
+        except BaseException:
+            pass  # 诊断失败不能替代原异常或阻断原有日志钩子。
+        finally:
+            if previous_is_default:
+                previous(RuntimeError, RuntimeError("未处理异常（详细信息已隐藏）"), None)
             else:
-                session.recorder.event("uncaught_exception", kind.__name__)
-                session.error_type = kind.__name__
-                session.save("uncaught_exception")
-        previous(kind, value, tb)
+                previous(kind, value, tb)
 
     _hook = capture
     sys.excepthook = capture

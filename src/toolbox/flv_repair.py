@@ -74,11 +74,27 @@ def probe_flv(path):
     return out
 
 
-def _find_next_tag(f, start, limit=64 * 1024):
+def _read_checked(stream, size, checkpoint):
+    chunks = []
+    while size:
+        checkpoint()
+        block = stream.read(min(size, 64 * 1024))
+        checkpoint()
+        if not block:
+            break
+        chunks.append(block)
+        size -= len(block)
+    return b"".join(chunks)
+
+
+def _find_next_tag(f, start, limit=64 * 1024, checkpoint=lambda: None):
     """从 start 起向后找下一个「看起来合法」的 tag 头，返回偏移或 -1。"""
+    checkpoint()
     f.seek(start)
-    buf = f.read(limit)
+    buf = _read_checked(f, limit, checkpoint)
     for i in range(len(buf) - _TAG_HDR):
+        if i % 1024 == 0:
+            checkpoint()
         t = buf[i]
         if t not in (8, 9, 18):
             continue
@@ -111,7 +127,7 @@ def _video_key(payload):
     return (flag >> 4) == 1
 
 
-def repair_flv(src, dst=None, on_progress=None):
+def repair_flv(src, dst=None, on_progress=None, *, checkpoint=None, open_output=None):
     """修复 FLV。返回统计 dict：ok / tags / dropped / ts_fixed / resync / out / error。
 
     seam_dropped = 断流拼接处被丢掉的非关键帧数量（这些帧就是「花屏」来源：
@@ -123,42 +139,49 @@ def repair_flv(src, dst=None, on_progress=None):
         root, ext = os.path.splitext(src)
         dst = root + "_修复" + (ext or ".flv")
     st["out"] = dst
+    controlled = checkpoint is not None or open_output is not None
+    check = checkpoint if checkpoint is not None else lambda: None
+    check()
     if os.path.abspath(src) == os.path.abspath(dst):
         st["error"] = "输出文件不能覆盖源文件"
         return st
     total = max(1, os.path.getsize(src))
     need_key = False
     try:
-        with open(src, "rb") as fi, open(dst, "wb") as fo:
-            head = fi.read(_FLV_HEADER)
+        check()
+        with open(src, "rb") as fi, (open_output(dst) if open_output else open(dst, "wb")) as fo:
+            head = _read_checked(fi, _FLV_HEADER, check)
             if len(head) < _FLV_HEADER or head[:3] != b"FLV":
                 st["error"] = "不是 FLV 文件（缺少 FLV 头）"
                 return st
             # 文件头标准化：header_size 固定 9，PreviousTagSize0 固定 0
+            check()
             fo.write(head[:9] + b"\x00\x00\x00\x00")
+            check()
             prev_src_ts = None
             out_ts = 0
             while True:
+                check()
                 pos = fi.tell()
-                hdr = fi.read(_TAG_HDR)
+                hdr = _read_checked(fi, _TAG_HDR, check)
                 if len(hdr) < _TAG_HDR:
                     break
                 ttype = hdr[0]
                 size = int.from_bytes(hdr[1:4], "big")
                 if ttype not in (8, 9, 18) or size > _MAX_TAG:
                     # 错位：向后扫描重新对齐
-                    nxt = _find_next_tag(fi, pos + 1)
+                    nxt = _find_next_tag(fi, pos + 1, checkpoint=check)
                     if nxt < 0:
                         st["dropped"] += 1
                         break
                     st["resync"] += 1
                     fi.seek(nxt)
                     continue
-                data = fi.read(size)
+                data = _read_checked(fi, size, check)
                 if len(data) < size:
                     st["dropped"] += 1        # 尾部半个 tag：丢弃
                     break
-                fi.read(_PREV_SIZE)           # 原 PreviousTagSize 不用，重算
+                _read_checked(fi, _PREV_SIZE, check)  # 原 PreviousTagSize 不用，重算
                 src_ts = _ts24(hdr[4:7]) | (hdr[7] << 24)
                 if prev_src_ts is None:
                     out_ts = src_ts
@@ -186,22 +209,29 @@ def repair_flv(src, dst=None, on_progress=None):
                         need_key = False
                 prev_src_ts = src_ts
                 ext = (out_ts >> 24) & 0xFF
+                check()
                 fo.write(bytes((ttype,)) + size.to_bytes(3, "big")
                          + _mk_ts(out_ts, ext) + hdr[8:11] + data
                          + (size + _TAG_HDR).to_bytes(4, "big"))
+                check()
                 st["tags"] += 1
                 if on_progress and st["tags"] % 500 == 0:
                     try:
                         on_progress(min(0.99, fi.tell() / total))
                     except Exception:
+                        if controlled:
+                            raise
                         pass
+        check()
         st["ok"] = st["tags"] > 0
         if not st["ok"]:
             st["error"] = "没有解析到有效 tag"
     except Exception as e:  # noqa: BLE001
+        if controlled:
+            raise
         st["error"] = str(e)
         st["ok"] = False
-    if not st["ok"]:
+    if not st["ok"] and not controlled:
         try:
             if os.path.exists(dst) and os.path.getsize(dst) < 1024:
                 os.remove(dst)

@@ -13,7 +13,8 @@ import stat
 import time
 
 from toolbox import live_record
-from toolbox.config_manager import get_export_dir
+from toolbox.config_manager import get_export_dir_readonly
+from toolbox.export_output import ExportOutputs
 from toolbox.recording_repair import repair_recording
 
 _MAX_FILES = 200
@@ -50,7 +51,7 @@ def _root(platform):
     settings = data.get("settings") or {}
     configured = str(settings.get("outdir") or "").strip()
     path = (Path(configured).expanduser().absolute() if configured else
-            (Path(get_export_dir()) / "直播录制" / live_record.PLATFORMS[platform]["name"]).absolute())
+            (Path(get_export_dir_readonly()) / "直播录制" / live_record.PLATFORMS[platform]["name"]).absolute())
     try:
         for part in (path, *path.parents):
             try:
@@ -87,21 +88,32 @@ def validate_request(payload):
     return platform, rel
 
 
-def _source(platform, rel):
+def _source(platform, rel, checkpoint=lambda: None):
+    checkpoint()
     root = _root(platform)
+    checkpoint()
     target = root
-    try:
-        for part in _relative(rel).split("/"):
+    def inaccessible():
+        return ValueError("所选文件不可访问或不在录制目录内，请刷新后重新选择")
+
+    for part in _relative(rel).split("/"):
+        checkpoint()
+        try:
             target = target / part
             if _is_link(target):
                 raise ValueError("文件路径包含链接，请选择普通录制文件")
+        except (OSError, ValueError):
+            raise inaccessible() from None
+    checkpoint()
+    try:
         resolved = target.resolve(strict=True)
         resolved.relative_to(root)
         if not resolved.is_file():
             raise ValueError("所选文件不存在，请刷新列表")
-        return resolved
     except (OSError, ValueError):
-        raise ValueError("所选文件不可访问或不在录制目录内，请刷新后重新选择") from None
+        raise inaccessible() from None
+    checkpoint()
+    return resolved
 
 
 def repair_sources(platform):
@@ -161,24 +173,32 @@ def repair_sources(platform):
             "truncated": truncated, "note": _STOPPED_NOTE}
 
 
-def repair_job(platform, rel, workspace, on_progress=None, cancel=None):
+def repair_job(platform, rel, workspace, on_progress=None, cancel=None, *, output=None):
     """只读源文件并写 Job workspace；返回不包含绝对路径的结果。"""
+    if not isinstance(output, ExportOutputs):
+        raise ValueError("修复资源保护不可用，请重新创建任务")
+    output.checkpoint()
     platform, rel = _platform(platform), _relative(rel)
-    source = _source(platform, rel)
-    destination = Path(workspace) / (source.stem + "_修复" + source.suffix.lower())
+    source = _source(platform, rel, output.checkpoint)
+    destination = output.path(
+        Path(workspace) / (source.stem + "_修复" + source.suffix.lower()), missing=True)
     published = False
     try:
         before = source.stat()
-        result = repair_recording(source, destination, on_progress=on_progress, cancel=cancel)
+        output.checkpoint()
+        result = repair_recording(source, destination, on_progress=on_progress, cancel=cancel,
+                                  output=output)
         if result.get("cancelled"):
             raise RepairCancelled("已取消修复")
         if not result.get("ok"):
             raise ValueError("修复失败，请检查文件是否包含有效音视频、已停止录制，以及 FFmpeg 依赖是否可用")
         published = True
+        output.checkpoint()
         after = source.stat()
+        output.checkpoint()
         if ((before.st_size, before.st_mtime_ns, before.st_dev, before.st_ino)
                 != (after.st_size, after.st_mtime_ns, after.st_dev, after.st_ino)):
-            destination.unlink(missing_ok=True)
+            output.remove_owned(destination)
             raise ValueError("源文件在修复期间发生变化，请停止录制后重新修复")
         return {"ok": True, "platform": platform, "source": rel,
                 "output": destination.name, "format": result.get("format") or source.suffix[1:],
@@ -188,7 +208,14 @@ def repair_job(platform, rel, workspace, on_progress=None, cancel=None):
     except OSError:
         if published:
             try:
-                destination.unlink(missing_ok=True)
+                output.remove_owned(destination)
             except OSError:
                 pass
         raise ValueError("无法读取源文件或写入任务结果，请检查文件占用与磁盘空间") from None
+    except BaseException:
+        if published:
+            try:
+                output.remove_owned(destination)
+            except OSError:
+                pass
+        raise

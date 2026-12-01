@@ -229,15 +229,17 @@ class PrivacyStream:
         if type(data) is not str:
             return 0
         with self._lock:
-            for part in data.splitlines(keepends=True):
-                newline = part.endswith(("\n", "\r"))
+            start = 0
+
+            def consume(end, newline):
+                nonlocal start
                 if not self._discard:
-                    if len(part) + len(self._pending) > 65536:
+                    if end - start + len(self._pending) > 65536:
                         self._pending = ""
                         self._discard = True
                         self._stream.write("[日志内容已拒绝]\n")
                     else:
-                        self._pending += part
+                        self._pending += data[start:end]
                 if newline:
                     if not self._discard:
                         try:
@@ -247,6 +249,14 @@ class PrivacyStream:
                         self._stream.write(line + "\n")
                     self._pending = ""
                     self._discard = False
+                start = end
+
+            # Scan lazily: splitlines() allocates one entry per supplied line,
+            # even after an oversized line has already been rejected.
+            for match in re.finditer(r"\r\n?|\n", data):
+                consume(match.end(), True)
+            if start < len(data):
+                consume(len(data), False)
         return len(data)
 
     def flush(self):
@@ -262,7 +272,7 @@ class PrivacyStream:
 
 
 def install_logging_filter():
-    """Install before WebUI business imports, only in that dedicated process."""
+    """Install before business imports in an explicitly configured app process."""
     previous = logging.getLogRecordFactory()
     if getattr(previous, "_fmjj_webui_private", False):
         return
