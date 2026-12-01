@@ -322,6 +322,18 @@ def _read_meta(conn, doc_key: str) -> dict:
 
 
 @_storage_step
+def load_users_with_meta(doc_key: str, limit: int = 5000,
+                         path=None) -> tuple[list[dict], int, dict]:
+    """在一次读快照中取得当前成员、总数与元数据。"""
+    path = init_db(path)
+    with _connection(path) as conn:
+        _sql(conn, "BEGIN")
+        users, total = _read_users(conn, doc_key, limit)
+        meta_info = _read_meta(conn, doc_key)
+        return users, total, meta_info
+
+
+@_storage_step
 def meta(doc_key: str, path=None) -> dict:
     path = init_db(path)
     with _connection(path) as conn:

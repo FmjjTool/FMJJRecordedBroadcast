@@ -2,6 +2,24 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-01（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：桌面与 Web 本地列表单次加载同快照（2026-12-01）
+
+本批接续 `cf217c18`，仅修改两个 owner、新增 `history` 本地读用例及桌面/Web 四处列表调用，沿用用户已明确的 SEC-17 剩余接口与必要 L3–L5 授权。下方历史“页面仍分别 loader/meta”的状态由本节限定更新；一次加载的三元组自洽，不将桌面多次滚动追加宣称为固定快照会话。
+
+| 接口/实际调用链 | 风险与底层实现 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| `revision.load_rows_with_meta` → `_read_rows/_read_meta` | 同一初始化、短连接与 `BEGIN` 完整物化 rows/total/meta；复用既有SQL、映射、路径/身份保护与连接收尾。 | 主组41/41；本接口新旧schema×离线/scope四种真实writer竞态全部同代；原生COUNT/rows/meta拒绝与身份停止不返回成功。 | 旧独立load_rows/meta接口仍各自读取；不提供跨调用持久快照。 |
+| `members.load_users_with_meta` → `_read_users/_read_meta` | 同一事务取得active名单、总数与元数据，返回先经过with退出和存储装饰器最终复验。 | 同41项中对应四种真实竞态、空/缺meta、limit、原生拒绝、实际close后停止全部通过。 | total与平台records原口径不合并；未知旧schema/原子身份提交未验。 |
+| `history.load_revisions/load_members` → 唯一owner | Qt-free普通薄用例，原参数转交，不新建任务身份、不用采集回执check_result处理读tuple。 | 完整调用链64/64和独立10/10覆盖参数、真实存储装饰器、离线零身份及错误传播；独立组另以真实SQLite读回。 | owner实际SQL并发另由41项证明；调用组数据函数为可控替身，不是网络/完整业务验收。 |
+| 桌面 `_load_more_revisions/_refresh_members` work → history | 局部导入同一用例，一次得到原三元组，保留limit/offset、空文档、apply/render与失效结果抑制逻辑。 | 上述64项实际闭包；完整TcDocPage源码+真实QApplication/offscreen相关两tab构造/加载/渲染/错误/空文档7/7，离线身份读取0、事件收尾。 | 虚构app/config与主题/sort/FlowLayout/Skeleton等表现依赖；使用完整冻结TcDocPage/BasePage源码；非原生主题/全GUI或真实线程池。多批次追加可跨时点。 |
+| Web `TCDocService.revisions/members` → history → owner | 保留原文档strip/空键拒绝、limit clamp与rows/users、int(total)、meta字段，单次调用共同快照用例。 | 64项完整冻结服务方法与独立10项精确AST方法执行覆盖正常/空键/边界与失败；根侧AST仅允许两方法变动。 | 未运行真实HTTP服务、路由/前端或浏览器；页面接入/布局对齐未新增验收声明。 |
+
+- 主组同harness SHA-256=`51bba52c88e3c80c71e0a39f10a0a2abbf8b5c15985967a0dbd76ce905f1eec1`：旧组合41项33通过/8预期失败/0error，新接口41/41；相同generation断言，入口显式legacy→snapshot。绿测82/82连接关闭、10次rollback、8独立writer真实commit，三次共24PID只读复查无残留；audit/回调/线程为空。close异常在实际close后注入，不冒充原生OS close失败。
+- 证据根 `_smoking/sec17_page_snapshot_20261201/`：`storage_review/red_complete_report.json`、`green_complete_report.json`、`source_verification.json`、`writer_process_snapshot.json`与`REVIEW.md`；`caller_review/final_report.json`指向64/7两组报告与副本；独立`independent_review/final_verification.json`为10/10。根侧`root/ast_preservation.json`与`root/frozen_verification.json`核对冻结来源、原实现保留和资源事实。各组有重叠，不相加作覆盖率；首轮offscreen方框字体图和夹具过程证据保留。
+- 精确SHA-256：revision=`9daa6267e701cbd6a66de623e4d6106bcf0cf91646a1fac11989f0bf648e2c7f`；members=`18b65fdd2ed4c381b08d5f0c8978b21204ecc110a96ad3aed09d1ce0f329a2a1`；history=`89266110f99d7a69107a89d6c36c63b8943265fab4ac40fd172381bb87eaf0f3`；desktop=`7e4388561c48e492006e689b080a7e8c642302f503165a839bca721be9bb678b`；Web service=`6ccffcc4eec36985c4c9189c1039008d7f39dacac7045d42db96e6e062d87a6f`。原owner函数、schema/迁移/Excel/发布AST不变；不把前批旧哈希测试改标为本批全回归。
+- 隔离留存：完整选定源码副本、虚构config/session/owner/app、真实SQLite与离屏Qt；Python audit hook不是OS沙箱。不接真实Cookie/快照/配置/业务数据、腾讯线上或用户实例；不改核心八模块，不push/构建/发布。本批测试与虚构产物按既有授权保留，未尝试清理。
+- **SEC-17仍未完成**：多批次固定代际、最后检查到请求/commit/replace/发布原子性、ABA/路径TOCTOU、跨进程发布CAS/互斥、owner账号原子提交/账号分区/DB单writer、全job硬期限与磁盘总配额、未知旧schema/断电持久性、真实平台/完整桌面-WebUI-CLI-计划链与构建发行隐私许可。
+
 ## 追加现行状态：修订与成员分页、Excel 及增量判断一致快照（2026-12-01）
 
 本批接续 SEC-17，仅修改 `tcdoc/revision.py` 与 `tcdoc/members.py`，沿用用户本次清单内实施及必要 L3–L5 授权。下方前批“loader/Excel 一致性仅静态发现”的状态由本节限定更新；没有修改桌面/Web 调用方或界面，SEC-17 整项仍未完成。

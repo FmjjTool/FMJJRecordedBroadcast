@@ -2346,8 +2346,8 @@ class TcDocPage(BasePage):
         offset = 0 if reset else self._rev_loaded
 
         def work():
-            rows, total = tc_engine.revision.load_rows(doc["key"], limit=limit, offset=offset)
-            return rows, total, tc_engine.revision.meta(doc["key"])
+            from toolbox.tcdoc import history
+            return history.load_revisions(doc["key"], limit=limit, offset=offset)
 
         def items(row):
             return (_cell(row["ts"]), _cell(f"第{row['version']}版" if row["version"] else ""),
@@ -2471,8 +2471,8 @@ class TcDocPage(BasePage):
         def work():
             if not doc:
                 return [], 0, None
-            users, total = tc_engine.members.load_users(doc["key"], limit=5000)
-            return users, total, tc_engine.members.meta(doc["key"])
+            from toolbox.tcdoc import history
+            return history.load_members(doc["key"], limit=5000)
 
         def items(user):
             return (_cell(user["name"], center=False, tip=user["name"]),

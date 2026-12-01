@@ -1,7 +1,8 @@
-"""修订记录与成员名单的采集、存储和内存回执用例。
+"""修订记录与成员名单的采集、本地读取和存储回执用例。
 
 存储仍由 revision / members 唯一负责，不新建账户、数据库或导出副本。
-一次用例固定同一任务身份；异步界面收到结果时还须调用 check_result。
+采集用例固定同一任务身份；异步界面收到采集回执时还须调用 check_result。
+本地读取不创建采集身份，也不使用采集回执。
 """
 
 from __future__ import annotations
@@ -12,6 +13,18 @@ from . import http_api, members, revision
 from .browser_identity import browser_step, browser_task, current_scope
 
 _DOCUMENT_PATH = re.compile(r"/[a-z]+/([A-Za-z0-9_-]{1,256})/?\Z")
+
+
+def load_revisions(doc_key: str, limit: int = 2000, offset: int = 0,
+                   path=None) -> tuple[list[dict], int, dict]:
+    """本地修订列表与说明共用一次快照；离线读取不创建任务身份。"""
+    return revision.load_rows_with_meta(doc_key, limit=limit, offset=offset, path=path)
+
+
+def load_members(doc_key: str, limit: int = 5000,
+                 path=None) -> tuple[list[dict], int, dict]:
+    """本地成员列表与说明共用一次快照；离线读取不创建任务身份。"""
+    return members.load_users_with_meta(doc_key, limit=limit, path=path)
 
 
 class _Receipt(dict):

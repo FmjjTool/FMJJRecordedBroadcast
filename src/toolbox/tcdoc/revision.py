@@ -946,6 +946,18 @@ def load_rows(doc_key: str, limit: int = 2000, offset: int = 0,
 
 
 @_storage_step
+def load_rows_with_meta(doc_key: str, limit: int = 2000, offset: int = 0,
+                        path=None) -> tuple[list[dict], int, dict]:
+    """在一次读快照中取得修订记录、总数与元数据。"""
+    path = init_db(path)
+    with _connection(path) as conn:
+        _sql(conn, "BEGIN")
+        rows, total = _read_rows(conn, doc_key, limit, offset)
+        meta_info = _read_meta(conn, doc_key)
+        return rows, total, meta_info
+
+
+@_storage_step
 def meta(doc_key: str, path=None) -> dict:
     path = init_db(path)
     with _connection(path) as conn:
