@@ -2,6 +2,24 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-01（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：修订与成员分页、Excel 及增量判断一致快照（2026-12-01）
+
+本批接续 SEC-17，仅修改 `tcdoc/revision.py` 与 `tcdoc/members.py`，沿用用户本次清单内实施及必要 L3–L5 授权。下方前批“loader/Excel 一致性仅静态发现”的状态由本节限定更新；没有修改桌面/Web 调用方或界面，SEC-17 整项仍未完成。
+
+| 接口/实际调用链 | 风险与底层实现 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| `revision.load_rows` → `_read_rows` → COUNT/rows | 原先总数与记录可能跨代；首次 SELECT 前经既有 `_sql` 开 `BEGIN`，私有读取器复用同一连接/快照，保留原 SQL、字段、排序、limit/offset 与返回签名。 | 与下列接口共用最终 **100/100**；原版同一 harness 为 80 通过、20 个并发断言失败。此接口新旧 schema × 离线/任务 scope 的真实独立 writer 在第二 SELECT 前提交 B，返回仍为 A 的总数及记录。零/单条/负 limit、offset/负 offset、第二 SELECT 原生拒绝、身份停止与连接收尾通过。 | 只保证一次 loader 内一致，随后另行调用 `meta` 的页面展示仍可能跨代；没有改变既有负 limit 语义或新增查询限额。 |
+| `members.load_users` → `_read_users` → active COUNT/rows | 同型 `BEGIN` 固定 active 名单与总数；复用原权限/昵称排序和字段映射，不另开连接或初始化数据库。 | 上述 **100/100** 包含四种真实并发场景、已知旧 schema 迁移、排序/limit、正常/空库、原生查询拒绝和身份变化；成员 owner 独立兼容/安全 **10/10** 另验 active/其他文档过滤、映射、公式文本与默认导出路径。 | 不把接口返回 total 与独立元数据中的平台记录口径强行合并；跨调用展示一致性未实现。 |
+| `revision._load_known` → known rows / last_ts | 原先 A 已知记录与 B 最新时间可能混用并影响增量停止判断；首次 rows 查询前开读事务，两次查询共用快照。 | 上述组中四种真实并发场景均从原失败转绿；正常/空记录/缺失元数据、第二查询原生拒绝、查询中/实际 reader 关闭时换号均覆盖。 | 只固定本次增量判断输入，不保证网络采集期间外部数据库不再变化，也不保证采集/保存跨系统原子性。 |
+| 两模块 `export_excel` → 同连接 rows/meta → Workbook / `_save_workbook` | 各自初始化一次，在同一 `BEGIN` 中调用本模块私有读取器取得主表与说明，离开连接上下文后再创建工作簿；不再调用分别开连接的 public loader/meta。目标、样式、单元格字符串防护及原子发布代码保持不变。 | 上述组真实读取最终 xlsx 主表与说明，四种并发组合/模块均为同代；原生 authorizer 拒绝、SQL/reader close/ZIP write 身份失效、Windows 实际占用致 replace 失败均保留旧输出。成员 **10/10** 另验 Workbook 构造前连接关闭、公式文本及默认路径。 | 不保证多个导出进程按最新批次发布；已发布文件不因后来身份变化撤回，文件路径 TOCTOU 与发布 CAS 未完成。 |
+| 两模块 public `meta` → `_read_meta` → 单 SELECT/原映射 | 仅抽出同连接读取器供 Excel 复用；public meta 仍各自初始化、短连接、单 SELECT，保留原缺失/非法 JSON 回退和字段。 | 主组覆盖缺失元数据，成员 **10/10** 核对映射/非法 JSON；根侧 AST 核对原 SQL、元数据转换、public 签名及 Excel target 至发布后缀一致。返回表达式须先经过连接退出与身份复验后才能返回。 | 两个 public API 先后调用仍不属于同一个数据库快照；本批不提供跨调用快照会话。 |
+
+- 精确来源 SHA-256：revision=`ef7ca39b779116f5ecc9098ce3df755524b295a3cf8ebe4d4e33ca1b9d26e731`，members=`615d16788efe136989b2a7739fc913aed2ed8713217b68261b655ea3dee5c2e3`。session/http_api/browser_identity 三依赖与主组冻结副本和报告一致。红绿最终 harness SHA=`f3949f5abecabdec9bab907cbf367149b4ad90d392cac3207c580e2ccde295b9`，没有通过放宽断言修绿。
+- 证据根：`_smoking/sec17_snapshot_reads_20261201/`。主组 `storage_review/red_complete_report.json`、`green_complete_report.json`、`source_verification.json`、`REVIEW.md`；成员 `member_owner/candidate/fd834f1ad9554fc18c9c5fce493b49c2/report.json`；独立 `independent_review/report.json` 与 `REVIEW.md`；根侧 `root/ast_semantic_preservation.json`、`root/frozen_verification.json`。原20/90项中间结果保留，最终100项已包含这些范围；100、58与10组范围有重叠，不相加作总数或覆盖率。
+- 独立兼容与退出复核：最终 **58/58**，包括28项正常读取 DTO 精确对比、8项真实 Excel 全单元格/样式/说明对比、1项离线零身份读取、7项实际连接/SQL形状及14项真实复制 JobIdentityScope 在 SELECT 后/原生 close 后失效；234/234连接关闭、7次 rollback、22个 Workbook，审计拒绝及临时文件为空，旧输出保留。报告与 REVIEW 位于 independent_review/，报告 SHA-256=`f20a8d02bf24ed05157621021e68813e7f7ff6d04d75577170532c9eae5a3316`。首次准备导入因虚构 tables 依赖缺装饰器而停止、尚未执行用例，补齐夹具后在新目录一次通过；未执行的可选 BEGIN 拒绝准备脚本不计入证据。三组范围重叠，不相加作总数或覆盖率。
+- 主组使用完整源码副本、虚构内存身份/config、真实 SQLite/旧库迁移/OpenPyXL/ZIP 与独立 writer；绿测 200/200 连接关闭、33 次实际 rollback、20 个 writer 退出、2 个原生锁关闭；审计拒绝/回调错误/残留线程均为空，无 `.tmp` 及 OpenPyXL 临时文件残留，实际数据库与导出证据保留。所有阶段80个 writer 后续只读进程快照均已退出。Python audit hook 不等于 OS 沙箱。未读取/复制/改动真实 Cookie、快照、配置/业务库或腾讯线上，不启动/关闭用户实例；测试证据按本轮既有长期留存授权保留，未尝试清理或重试历史拒绝动作。
+- **仍未完成**：桌面 `pages/tcdoc.py` 的两个列表 work 与 Web `services/tcdoc.py` 列表 DTO 仍分别调用 loader/meta，跨调用展示可能不一致；最后身份检查到请求/commit/replace/发布的原子性、ABA/路径 TOCTOU、跨进程发布顺序 CAS/互斥、账号分区/DB 单 writer、全 job 硬期限/磁盘总配额、未知旧 schema/断电持久性、真实平台/完整桌面/WebUI/CLI/计划链及实际构建发行隐私/许可审查仍缺。
+
 ## 追加现行状态：腾讯文档修订一致快照与图片读取边界（2026-12-01）
 
 本批接续 SEC-17，生产范围为 `tcdoc/revision.py`、`tcdoc/body_images.py`、`tcdoc/versions.py` 与既有 Web L3 `webui_tcdoc_body.py`，沿用用户本次清单内实施及必要底层授权。只验收下列局部执行边界，既有身份检查继续保留，SEC-17 整项不勾选。

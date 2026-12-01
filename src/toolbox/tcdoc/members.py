@@ -282,19 +282,15 @@ def save(result: dict, path=None) -> dict:
     return out
 
 
-@_storage_step
-def load_users(doc_key: str, limit: int = 5000, path=None) -> tuple[list[dict], int]:
-    """当前名单快照（权限高→低、昵称排序），返回 (users, total)。"""
-    path = init_db(path)
-    with _connection(path) as conn:
-        total = _sql(conn,
-            "SELECT COUNT(*) FROM members WHERE doc_key=? AND active=1",
-            (str(doc_key),)).fetchone()[0]
-        rows = _sql(conn,
-            "SELECT uid, name, role, role_id, source, corp_name, avatar, "
-            "first_seen, last_seen FROM members WHERE doc_key=? AND active=1 "
-            "ORDER BY role_id DESC, name LIMIT ?",
-            (str(doc_key), int(limit))).fetchall()
+def _read_users(conn, doc_key: str, limit: int) -> tuple[list[dict], int]:
+    total = _sql(conn,
+        "SELECT COUNT(*) FROM members WHERE doc_key=? AND active=1",
+        (str(doc_key),)).fetchone()[0]
+    rows = _sql(conn,
+        "SELECT uid, name, role, role_id, source, corp_name, avatar, "
+        "first_seen, last_seen FROM members WHERE doc_key=? AND active=1 "
+        "ORDER BY role_id DESC, name LIMIT ?",
+        (str(doc_key), int(limit))).fetchall()
     users = [{"uid": r[0], "name": r[1], "role": r[2], "role_id": r[3],
               "source": r[4], "corp_name": r[5], "avatar": r[6],
               "first_seen": r[7], "last_seen": r[8]} for r in rows]
@@ -302,13 +298,19 @@ def load_users(doc_key: str, limit: int = 5000, path=None) -> tuple[list[dict], 
 
 
 @_storage_step
-def meta(doc_key: str, path=None) -> dict:
+def load_users(doc_key: str, limit: int = 5000, path=None) -> tuple[list[dict], int]:
+    """当前名单快照（权限高→低、昵称排序），返回 (users, total)。"""
     path = init_db(path)
     with _connection(path) as conn:
-        row = _sql(conn,
-            "SELECT title, total_records, unique_users, roles_json, login_user, "
-            "fetched_at, complete FROM member_meta WHERE doc_key=?",
-            (str(doc_key),)).fetchone()
+        _sql(conn, "BEGIN")
+        return _read_users(conn, doc_key, limit)
+
+
+def _read_meta(conn, doc_key: str) -> dict:
+    row = _sql(conn,
+        "SELECT title, total_records, unique_users, roles_json, login_user, "
+        "fetched_at, complete FROM member_meta WHERE doc_key=?",
+        (str(doc_key),)).fetchone()
     if not row:
         return {}
     try:
@@ -319,6 +321,13 @@ def meta(doc_key: str, path=None) -> dict:
             "login_user": row[4], "fetched_at": row[5], "complete": bool(row[6])}
 
 
+@_storage_step
+def meta(doc_key: str, path=None) -> dict:
+    path = init_db(path)
+    with _connection(path) as conn:
+        return _read_meta(conn, doc_key)
+
+
 # ==================== 导出 ====================
 
 @_storage_step
@@ -326,8 +335,11 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
 
-    users, total = load_users(doc_key, limit=1_000_000, path=path)
-    meta_info = meta(doc_key, path=path)
+    path = init_db(path)
+    with _connection(path) as conn:
+        _sql(conn, "BEGIN")
+        users, total = _read_users(conn, doc_key, limit=1_000_000)
+        meta_info = _read_meta(conn, doc_key)
     target = Path(target or (_history_dir("成员名单")
                              / f"{cfg_mod.doc_stem({'key': doc_key, 'name': doc_name})}.xlsx"))
     _check_active()

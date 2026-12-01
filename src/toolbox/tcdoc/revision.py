@@ -540,6 +540,7 @@ def _load_known(doc_key: str) -> tuple[dict[tuple[int, str], int], int]:
     """本地已拉取的 (修订号, 编辑人) → 时间，以及上次最近修订时间。"""
     path = init_db()
     with _connection(path) as conn:
+        _sql(conn, "BEGIN")
         rows = _sql(conn,
             "SELECT rev, author_uid, ts_ms FROM revision_rows WHERE doc_key=?",
             (str(doc_key),)).fetchall()
@@ -901,33 +902,26 @@ def save(result: dict, path=None) -> dict:
     return out
 
 
-@_storage_step
-def load_rows(doc_key: str, limit: int = 2000, offset: int = 0,
-              path=None) -> tuple[list[dict], int]:
-    """本地修订记录（时间倒序），返回 (rows, total)。"""
-    path = init_db(path)
-    with _connection(path) as conn:
-        total = _sql(conn,
-            "SELECT COUNT(*) FROM revision_rows WHERE doc_key=?", (str(doc_key),)
-        ).fetchone()[0]
-        data = _sql(conn,
-            "SELECT version, rev, ts_ms, author_name, rev_type "
-            "FROM revision_rows WHERE doc_key=?"
-            " ORDER BY ts_ms DESC, rev DESC LIMIT ? OFFSET ?",
-            (str(doc_key), int(limit), max(0, int(offset)))).fetchall()
+def _read_rows(conn, doc_key: str, limit: int, offset: int) -> tuple[list[dict], int]:
+    """在调用方的读快照中读取记录和总数。"""
+    total = _sql(conn,
+        "SELECT COUNT(*) FROM revision_rows WHERE doc_key=?", (str(doc_key),)
+    ).fetchone()[0]
+    data = _sql(conn,
+        "SELECT version, rev, ts_ms, author_name, rev_type "
+        "FROM revision_rows WHERE doc_key=?"
+        " ORDER BY ts_ms DESC, rev DESC LIMIT ? OFFSET ?",
+        (str(doc_key), int(limit), max(0, int(offset)))).fetchall()
     rows = [{"version": r[0], "rev": r[1], "ts": _ts_text(r[2]),
              "author": r[3] or "", "type": REV_TYPES.get(r[4], "编辑")} for r in data]
     return rows, total
 
 
-@_storage_step
-def meta(doc_key: str, path=None) -> dict:
-    path = init_db(path)
-    with _connection(path) as conn:
-        row = _sql(conn,
-            "SELECT title, pages, versions, total, authors_json, login_user, "
-            "last_ts_ms, complete, fetched_at FROM revision_meta WHERE doc_key=?",
-            (str(doc_key),)).fetchone()
+def _read_meta(conn, doc_key: str) -> dict:
+    row = _sql(conn,
+        "SELECT title, pages, versions, total, authors_json, login_user, "
+        "last_ts_ms, complete, fetched_at FROM revision_meta WHERE doc_key=?",
+        (str(doc_key),)).fetchone()
     if not row:
         return {}
     try:
@@ -941,6 +935,23 @@ def meta(doc_key: str, path=None) -> dict:
             "complete": bool(row[7]), "fetched_at": row[8]}
 
 
+@_storage_step
+def load_rows(doc_key: str, limit: int = 2000, offset: int = 0,
+              path=None) -> tuple[list[dict], int]:
+    """本地修订记录（时间倒序），返回同一读快照的 (rows, total)。"""
+    path = init_db(path)
+    with _connection(path) as conn:
+        _sql(conn, "BEGIN")
+        return _read_rows(conn, doc_key, limit, offset)
+
+
+@_storage_step
+def meta(doc_key: str, path=None) -> dict:
+    path = init_db(path)
+    with _connection(path) as conn:
+        return _read_meta(conn, doc_key)
+
+
 # ==================== 导出 ====================
 
 @_storage_step
@@ -949,8 +960,11 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
 
-    rows, _total = load_rows(doc_key, limit=1_000_000, path=path)
-    meta_info = meta(doc_key, path=path)
+    path = init_db(path)
+    with _connection(path) as conn:
+        _sql(conn, "BEGIN")
+        rows, _total = _read_rows(conn, doc_key, 1_000_000, 0)
+        meta_info = _read_meta(conn, doc_key)
     target = Path(target or (_history_dir("修订记录")
                              / f"{cfg_mod.doc_stem({'key': doc_key, 'name': doc_name})}.xlsx"))
     _check_active()
