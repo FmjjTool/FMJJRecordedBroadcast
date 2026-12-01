@@ -285,16 +285,20 @@ class Yun139Client:
             if walked in self._dir_cache:
                 fid = self._dir_cache[walked]
                 continue
-            matches = [item for item in self.list_dir(fid) if item.get('name') == part]
-            if matches:
-                if len(matches) != 1 or matches[0].get('type') != 'folder':
-                    raise Yun139Error(-1, '云端目标目录不唯一或类型异常，已停止')
-                fid = self._upload_id(matches[0].get('fileId'))
+            existing = ""
+            for item in self.list_dir(fid):
+                if item.get("type") == "folder" and item.get("name") == part:
+                    existing = str(item.get("fileId") or "")
+                    break
+            if existing:
+                fid = existing
             else:
                 data = self._post("/file/create", {
                     "parentFileId": fid, "name": part, "description": "",
-                    "type": "folder", "fileRenameMode": "force_rename"}, retries=0)
-                fid = self._upload_id(data.get('fileId'))
+                    "type": "folder", "fileRenameMode": "force_rename"})
+                fid = str(data.get("fileId") or "")
+                if not fid:
+                    raise Yun139Error(-1, f"创建目录失败：{part}", "/file/create")
             self._dir_cache[walked] = fid
         return fid
 
@@ -341,114 +345,46 @@ class Yun139Client:
                 break
         return plan
 
-    @staticmethod
-    def _upload_id(value) -> str:
-        if (not isinstance(value, str) or not 0 < len(value) <= 1024
-                or not value.strip() or any(ord(c) < 32 or ord(c) == 127 for c in value)):
-            raise Yun139Error(-1, '上传任务或文件标识异常，已保留断点并停止')
-        return value
-
-    def _confirm_upload(self, parent: str, file_id: str, name: str, size: int) -> None:
-        matches = [item for item in self.list_dir(parent)
-                   if item.get('fileId') == file_id or item.get('name') == name]
-        if len(matches) == 1:
-            item = matches[0]
-            if (item.get('fileId') == file_id and item.get('name') == name
-                    and item.get('type') == 'file'
-                    and type(item.get('size')) is int and item['size'] == size):
-                return
-        raise Yun139Error(-1, '上传文件身份或大小未确认，断点已保留，须人工核对')
-
     @upload_guard
     def upload_file(self, local_path, remote_dir: str, on_progress=None,
                     on_stage=None, hashes=None, resume=None) -> dict:
         """上传文件；`resume` 为 `state.ResumeHandle` 时按分片续传。
 
-        续传绑定目标、摘要、分片与阶段；结果不明的初始化或提交不自动重发。
-        分片严格按序 PUT；上传地址不入断点，恢复时重新领取。
+        续传记录保存 `file_id` / `upload_id` / 分片计划 / 已完成分片列表。
+        分片按 `lanes` 并发 PUT；上传地址（uploadUrl）有时效，失效时用
+        `/file/getUploadUrl` 重新取。
         """
         path = Path(local_path)
         size = path.stat().st_size
         md5, sha256 = hashes if hashes else self.digest(path)
-        if any(not isinstance(value, str) or len(value) != length
-               or any(c not in '0123456789abcdef' for c in value)
-               for value, length in ((md5, 32), (sha256, 64))):
-            raise Yun139Error(-1, '上传文件摘要异常，已停止')
-        remote_dir = checked_remote_dir(remote_dir or '')
         if on_stage is not None:
             on_stage("upload", path.name, size)
+        parent = self.ensure_dir(remote_dir)
 
         saved = resume.load() if resume is not None else {}
-        parent = ""
         file_id = ""
         upload_id = ""
-        plan = self._plan_parts(size)
+        plan: list[dict] = []
         done = 0
         completed: set[int] = set()
-        phase, instant = 'upload', False
-        if saved:
-            done, parts = saved.get('done'), saved.get('parts')
-            phase, instant = saved.get('phase'), saved.get('instant')
-            stored_plan = saved.get('plan')
-            if (type(saved.get('version')) is not int or saved['version'] != 1
-                    or saved.get('md5') != md5 or saved.get('sha256') != sha256
-                    or type(saved.get('size')) is not int or saved['size'] != size
-                    or saved.get('remote_dir') != remote_dir or saved.get('name') != path.name
-                    or phase not in ('upload', 'confirm') or type(instant) is not bool
-                    or not isinstance(stored_plan, list) or len(stored_plan) != len(plan)
-                    or any(not isinstance(item, dict) or set(item) != set(expected)
-                           or any(type(item.get(key)) is not int or item[key] != value
-                                  for key, value in expected.items())
-                           for item, expected in zip(stored_plan, plan))
-                    or type(done) is not int or not 0 <= done <= len(plan)
-                    or not isinstance(parts, list) or len(parts) != done
-                    or any(type(x) is not int or x != i for i, x in enumerate(parts))
-                    or (phase == 'upload' and instant)
-                    or (phase == 'confirm' and done != (0 if instant else len(plan)))):
-                raise Yun139Error(-1, '上传断点与文件、目标或阶段不符，已保留并停止')
-            parent = self._upload_id(saved.get('parent_id'))
-            file_id = self._upload_id(saved.get('file_id'))
-            upload_id = saved.get('upload_id')
-            if instant and upload_id == '':
-                pass
-            else:
-                upload_id = self._upload_id(upload_id)
-            completed = set(parts)
+        if (saved.get("sha256") == sha256 and int(saved.get("size") or -1) == size
+                and saved.get("upload_id") and saved.get("plan")):
+            file_id = str(saved.get("file_id") or "")
+            upload_id = str(saved["upload_id"])
+            plan = list(saved["plan"])
+            done = max(0, int(saved.get("done") or 0))
+            completed = {int(x) for x in (saved.get("parts") or range(done))}
+            while done in completed:
+                done += 1
 
         def _persist() -> None:
             if resume is not None:
-                resume.save({"version": 1, "md5": md5, "sha256": sha256, "size": size,
-                             "remote_dir": remote_dir, "name": path.name, "parent_id": parent,
-                             "file_id": file_id, "upload_id": upload_id, "plan": plan,
-                             "done": done, "parts": sorted(completed),
-                             "phase": phase, "instant": instant})
-
-        def _finish() -> dict:
-            self._confirm_upload(parent, file_id, path.name, size)
-            if resume is not None:
-                resume.clear()
-            self._index_cache.pop(remote_dir, None)
-            return {"fid": file_id, "instant": instant, "visible": True,
-                    "md5": md5, "size": size}
+                resume.save({"sha256": sha256, "size": size, "file_id": file_id,
+                             "upload_id": upload_id, "plan": plan, "done": done,
+                             "parts": sorted(completed)})
 
         urls: dict[int, str] = {}
         url_lock = threading.RLock()
-
-        def _accept_urls(infos, pending: list[dict]) -> None:
-            expected = {part['partNumber'] for part in pending}
-            if not isinstance(infos, list) or len(infos) != len(expected):
-                raise Yun139Error(-1, '上传分片票据结构异常，已保留断点并停止')
-            batch: dict[int, str] = {}
-            for item in infos:
-                if (not isinstance(item, dict) or type(item.get('partNumber')) is not int
-                        or item['partNumber'] not in expected or item['partNumber'] in batch
-                        or not isinstance(item.get('uploadUrl'), str)
-                        or not 0 < len(item['uploadUrl']) <= 8192):
-                    raise Yun139Error(-1, '上传分片票据归属异常，已保留断点并停止')
-                batch[item['partNumber']] = item['uploadUrl']
-            for url in batch.values():
-                self.session.authorize_upload(url)
-            urls.update(batch)
 
         def _fetch_urls(start_index: int) -> None:
             pending = plan[start_index:start_index + 100]
@@ -457,17 +393,14 @@ class Yun139Client:
             with url_lock:
                 more = self._post("/file/getUploadUrl", {
                     "fileId": file_id, "uploadId": upload_id, "partInfos": pending})
-                _accept_urls(more.get('partInfos'), pending)
+                for index, item in enumerate(more.get("partInfos") or []):
+                    number = int(item.get("partNumber") or 0) or (start_index + index + 1)
+                    urls[number] = str(item.get("uploadUrl") or "")
+                    self.session.authorize_upload(urls[number])
 
         try:
-            if phase == 'confirm':
-                return _finish()
             if not upload_id:
-                # 先保存意图，连目录创建的响应不明也不能重建任务。
-                phase = 'initializing'
-                _persist()
-                parent = self._upload_id(self.ensure_dir(remote_dir))
-                _persist()
+                plan = self._plan_parts(size)
                 data = self._post("/file/create", {
                     "contentHash": sha256,
                     "contentHashAlgorithm": "SHA256",
@@ -479,28 +412,25 @@ class Yun139Client:
                     "name": path.name,
                     "type": "file",
                     "fileRenameMode": "auto_rename",
-                }, retries=0)
-                file_id = self._upload_id(data.get('fileId'))
-                upload_id = data.get('uploadId', '')
-                infos = data.get('partInfos', data.get('uploadPartInfos'))
-                if ('partInfos' in data and 'uploadPartInfos' in data
-                        and data['partInfos'] != data['uploadPartInfos']):
-                    raise Yun139Error(-1, '上传初始化票据不一致，已停止')
+                })
+                file_id = str(data.get("fileId") or "")
+                upload_id = str(data.get("uploadId") or "")
+                infos = data.get("partInfos") or data.get("uploadPartInfos") or []
+                if infos and not upload_id:
+                    raise Yun139Error(-1, '上传初始化未返回有效任务号')
+                if not file_id:
+                    raise Yun139Error(-1, '上传初始化未返回有效文件号')
                 if not infos:
                     if data.get('rapidUpload') is not True:
                         raise Yun139Error(-1, '上传初始化结果不明确，已停止')
-                    if upload_id != '':
-                        upload_id = self._upload_id(upload_id)
-                    if infos is not None and infos != []:
-                        raise Yun139Error(-1, '上传初始化票据结构异常，已停止')
-                    phase, instant = 'confirm', True
-                    _persist()
-                    return _finish()
-                if data.get('rapidUpload', False) is not False:
-                    raise Yun139Error(-1, '上传初始化状态不一致，已停止')
-                upload_id = self._upload_id(upload_id)
-                _accept_urls(infos, plan[:100])
-                phase = 'upload'
+                    if resume is not None:
+                        resume.clear()
+                    self._index_cache.pop((remote_dir or "").strip("/"), None)
+                    return {"fid": file_id, "instant": True, "md5": md5, "size": size}
+                for index, item in enumerate(infos):
+                    urls[int(item.get("partNumber") or index + 1)] = str(
+                        item.get("uploadUrl") or "")
+                    self.session.authorize_upload(str(item.get('uploadUrl') or ''))
                 _persist()
 
             def part_length(index: int) -> int:
@@ -579,16 +509,15 @@ class Yun139Client:
                 _persist()
                 transfer.finish(offset_index, length)
 
-            phase = 'committing'
-            _persist()
             completed_file = self._post("/file/complete", {
                 "contentHash": sha256, "contentHashAlgorithm": "SHA256",
-                "fileId": file_id, "uploadId": upload_id}, retries=0)
+                "fileId": file_id, "uploadId": upload_id})
             if completed_file.get('fileId') != file_id:
                 raise Yun139Error(-1, '上传完成文件号未确认，须人工核对')
-            phase = 'confirm'
-            _persist()
-            return _finish()
+            if resume is not None:
+                resume.clear()
+            self._index_cache.pop((remote_dir or "").strip("/"), None)
+            return {"fid": file_id, "instant": False, "md5": md5, "size": size}
         except Exception:
             # 保留断点；不在结果不明时重新创建云端文件。
             raise

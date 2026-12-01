@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """夸克网盘 API 客户端（Cookie 直连，纯 Python）。
 
-**上传默认走客户端 PDS 通路**（对齐夸克网盘 PC 2.5.40）；结果不明不换协议重建：
+**上传默认走客户端 PDS 通路**（对齐夸克网盘 PC 2.5.40），失败才退回网页五步：
 
 PDS（首选）：
 1. `POST /file/upload/pre`            `pds_version=std` + `upload_type=single_part|multi_part`
@@ -57,7 +57,6 @@ PDS_HEADER_VER = "std"
 PDS_URL_BATCH = 50          # getUploadUrls 单次最多申请 50 片（客户端行为）
 PDS_SINGLE_MAX = 4 * 1024 * 1024   # 不超过一片的文件走 single_part
 PDS_MIN_PART = 64 * 1024    # 服务端要求 part_size 按 65536 对齐
-PDS_MAX_PARTS = 10000      # 本地资源上限，不代表平台的完整能力
 # 与 alist 一致的 OSS 客户端标识（服务端会校验 auth_meta 里的这段）
 OSS_USER_AGENT = "aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit"
 DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -200,7 +199,7 @@ class QuarkClient:
         self._name_cache: dict[str, dict[str, int]] = {}
         # (路径, 大小, mtime) → (md5, sha1)：引擎判内容与上传前算校验只读一遍盘
         self._digest_cache: dict[tuple, tuple[str, str]] = {}
-        # 客户端 PDS 通路开关；已经发出的任务不能通过切协议重建。
+        # 客户端 PDS 通路开关：接口不可用时本次实例退化为网页五步
         self._pds_enabled = True
         self._pds_last_error = ""
 
@@ -449,118 +448,6 @@ class QuarkClient:
     # 相比网页版，每片少两次往返（auth + 手工拼 OSS 签名），且能续传；
     # 网页协议上传容易失败，主要就差在这里。
 
-    @staticmethod
-    def _pds_id(value: str) -> str:
-        if (not isinstance(value, str) or not 0 < len(value) <= 1024
-                or any(not 33 <= ord(c) <= 126 for c in value)):
-            raise QuarkError(-1, 'PDS 任务或文件标识异常，已保留断点并停止')
-        return value
-
-    @staticmethod
-    def _pds_etag(value: str) -> str:
-        if not isinstance(value, str) or not 0 < len(value) <= 256:
-            raise QuarkError(-1, 'PDS 分片校验值异常，已保留断点并停止')
-        if value.startswith('"') and value.endswith('"'):
-            value = value[1:-1]
-        if not value or any(not 33 <= ord(c) <= 126 or c == '"' for c in value):
-            raise QuarkError(-1, 'PDS 分片校验值异常，已保留断点并停止')
-        return value
-
-    def _checked_pds_state(self, saved: dict, path: Path, size: int,
-                           md5: str, sha1: str, remote_dir: str) -> None:
-        """PDS schema 1；未知/旧记录只保留，不推断为新上传或迁移。"""
-        fields = {'schema', 'kind', 'md5', 'sha1', 'size', 'remote_dir', 'name',
-                  'parent_fid', 'phase', 'pre', 'etags', 'states', 'receipt',
-                  'instant', '_identity'}
-        if (not isinstance(saved, dict) or set(saved) - fields
-                or type(saved.get('schema')) is not int or saved['schema'] != 1
-                or saved.get('kind') != 'pds' or saved.get('md5') != md5
-                or saved.get('sha1') != sha1 or type(saved.get('size')) is not int
-                or saved['size'] != size or saved.get('remote_dir') != remote_dir
-                or saved.get('name') != path.name
-                or saved.get('phase') not in ('upload', 'confirm')
-                or type(saved.get('instant')) is not bool):
-            raise QuarkError(-1, 'PDS 断点与文件、目标或阶段不符，已保留并停止')
-        self._pds_id(saved.get('parent_fid'))
-        pre = saved.get('pre')
-        if (not isinstance(pre, dict)
-                or set(pre) - {'task_id', 'upload_id', 'fid', '_part_size', '_pds', '_single'}
-                or pre.get('_pds') is not True
-                or pre.get('_single') is not (size <= PDS_SINGLE_MAX)):
-            raise QuarkError(-1, 'PDS 断点任务结构异常，已保留并停止')
-        for key in ('task_id', 'upload_id'):
-            self._pds_id(pre.get(key))
-        if 'fid' in pre:
-            self._pds_id(pre['fid'])
-        part_size = pre.get('_part_size')
-        if (type(part_size) is not int or not PDS_MIN_PART <= part_size <= 64 * 1024 * 1024
-                or part_size % PDS_MIN_PART):
-            raise QuarkError(-1, 'PDS 分片长度异常，已保留并停止')
-        total = -(-size // part_size)
-        if not 1 <= total <= PDS_MAX_PARTS:
-            raise QuarkError(-1, 'PDS 分片数量超限，已保留并停止')
-        etags, states = saved.get('etags'), saved.get('states')
-        if not isinstance(etags, dict) or not isinstance(states, dict):
-            raise QuarkError(-1, 'PDS 分片断点结构异常，已保留并停止')
-        for mapping, first in ((etags, 1), (states, 2)):
-            if len(mapping) > total:
-                raise QuarkError(-1, 'PDS 分片断点超限，已保留并停止')
-            for key, value in mapping.items():
-                if (not isinstance(key, str) or not key.isascii() or not key.isdecimal()
-                        or len(key) > 5 or str(int(key)) != key
-                        or not first <= int(key) <= total):
-                    raise QuarkError(-1, 'PDS 分片序号异常，已保留并停止')
-                if first == 1:
-                    self._pds_etag(value)
-                elif (not isinstance(value, list) or len(value) != 5
-                        or any(type(v) is not int or not 0 <= v < 2 ** 32 for v in value)):
-                    raise QuarkError(-1, 'PDS 分片摘要状态异常，已保留并停止')
-        if states and len(states) != total - 1:
-            raise QuarkError(-1, 'PDS 分片摘要状态不完整，已保留并停止')
-        if saved['phase'] == 'confirm':
-            receipt = self._pds_id(saved.get('receipt'))
-            if pre.get('fid') and receipt != pre['fid']:
-                raise QuarkError(-1, 'PDS 完成文件号不一致，已保留并停止')
-        elif saved.get('receipt') != '' or saved['instant']:
-            raise QuarkError(-1, 'PDS 未完成断点含异常回执，已保留并停止')
-
-    def validate_upload_resume(self, path, remote_dir: str, *, resume) -> bool:
-        """供共用引擎在目录查询/去重前执行；只声明本适配器已核验的 PDS。"""
-        self.session.check_active()
-        saved = resume.load()
-        if self._resume_protocol(saved) != 'pds':
-            return False
-        path = Path(path)
-        md5, sha1 = self.digest(path)
-        self._checked_pds_state(saved, path, path.stat().st_size, md5, sha1,
-                                checked_remote_dir(remote_dir))
-        return True
-
-    @staticmethod
-    def _resume_protocol(saved: dict) -> str:
-        if not saved:
-            return ''
-        if saved.get('kind') == 'pds':
-            return 'pds'
-        # 仅识别既有网页断点；未知 kind 或丢失 kind 的 PDS 不得转成网页新任务。
-        if (set(saved) <= {'md5', 'size', 'pre', 'etags', '_identity'}
-                and isinstance(saved.get('pre'), dict) and saved['pre'].get('obj_key')):
-            return 'web'
-        raise QuarkError(-1, '上传断点协议不明确，已保留并停止')
-
-    def _pds_resume_parent(self, remote_dir: str, expected: str) -> str:
-        """续传只读定位原目录，目录缺失/歧义不重新创建。"""
-        fid = '0'
-        for name in remote_dir.split('/') if remote_dir else ():
-            matches = [item for item in self.list_dir(fid)
-                       if item.get('dir') is True and item.get('file_name') == name]
-            if len(matches) != 1:
-                raise QuarkError(-1, 'PDS 原目标目录未确认，已保留断点并停止')
-            fid = self._pds_id(matches[0].get('fid'))
-        if fid != expected:
-            raise QuarkError(-1, 'PDS 原目标目录已变化，已保留断点并停止')
-        return fid
-
     def _pre_pds(self, path: Path, parent_fid: str, size: int,
                  md5: str, sha1: str) -> dict:
         """申请 PDS 上传任务；小文件单分片，大文件由服务端下发 part_size。"""
@@ -591,13 +478,13 @@ class QuarkClient:
                 "part_size": size,
             }])
         payload = self._request("POST", "/file/upload/pre", body=body, retries=0)
-        data, metadata = payload.get('data'), payload.get('metadata')
-        if not isinstance(data, dict) or not isinstance(metadata, dict):
-            raise QuarkError(-1, 'PDS 初始化响应结构异常，已停止')
-        # 仅保留恢复所需标识；签名、上传地址及其它原始字段不进入断点。
-        data = {key: data[key] for key in ('task_id', 'upload_id', 'fid') if key in data}
+        data = payload.get("data") or {}
+        for field in ("task_id", "upload_id"):
+            if not str(data.get(field) or ""):
+                raise QuarkError(-1, f"PDS pre 返回缺少 {field}", "/file/upload/pre")
         data["_pds"] = True
-        data["_part_size"] = metadata.get('part_size')
+        data["_part_size"] = int((payload.get("metadata") or {}).get("part_size")
+                                 or DEFAULT_PART_SIZE)
         data["_single"] = size <= PDS_SINGLE_MAX
         return data
 
@@ -611,26 +498,14 @@ class QuarkClient:
             "part_info_list": parts,
         })
         data = payload.get("data") or {}
-        if not isinstance(data, dict):
-            raise QuarkError(-1, 'PDS 上传票据结构异常，已停止')
         headers = data.get("headers") or {}
-        entries = data.get('upload_urls')
-        expected = {item['part_number'] for item in parts}
-        if (not isinstance(headers, dict) or not isinstance(entries, list)
-                or len(entries) != len(expected)):
-            raise QuarkError(-1, 'PDS 上传票据数量或结构异常，已停止')
         urls: dict[int, dict] = {}
-        for item in entries:
-            if not isinstance(item, dict):
-                raise QuarkError(-1, 'PDS 上传票据结构异常，已停止')
-            number, signature = item.get('part_number'), item.get('signature_info')
-            if (type(number) is not int or number not in expected or number in urls
-                    or not isinstance(signature, dict)
-                    or not isinstance(signature.get('signature'), str)
-                    or not 0 < len(signature['signature']) <= 8192):
-                raise QuarkError(-1, 'PDS 上传票据与分片不符，已停止')
-            self.session.authorize_upload(item.get('upload_url'))
-            urls[number] = {"url": item.get("upload_url"), "signature": signature['signature']}
+        for item in data.get("upload_urls") or []:
+            number = int(item.get("part_number") or 0)
+            if number:
+                self.session.authorize_upload(item.get('upload_url'))
+                urls[number] = {"url": item.get("upload_url"),
+                                "signature": (item.get("signature_info") or {}).get("signature")}
         return urls, headers
 
     def _pds_put(self, url: str, signature: str, blob: bytes,
@@ -648,7 +523,9 @@ class QuarkClient:
         if resp.status_code not in (200, 201):
             raise QuarkError(-1, '分片上传被拒绝', '/upload_url')
         etag = resp.headers.get('ETag') or resp.headers.get('Etag')
-        return self._pds_etag(etag)
+        if not isinstance(etag, str) or not etag or len(etag) > 256:
+            raise QuarkError(-1, '上传未返回有效分片校验值')
+        return etag
 
     def _pds_list_parts(self, task_id: str) -> tuple[dict[int, str], int]:
         """断点续传：服务端已收到的分片 {part_no: etag} 与完成状态。"""
@@ -661,25 +538,16 @@ class QuarkClient:
                 "task_id": task_id,
                 "next_part_number_marker": str(marker),
             })
-            data = payload.get('data')
-            if (not isinstance(data, dict) or type(data.get('finish_status')) is not int
-                    or data['finish_status'] not in (0, 1, 2)):
-                raise QuarkError(-1, 'PDS 服务端续传状态异常，已停止')
-            if marker and status != data['finish_status']:
-                raise QuarkError(-1, 'PDS 服务端分页状态不一致，已停止')
-            status = data['finish_status']
-            batch = data.get('uploaded_parts')
+            data = payload.get("data") or {}
+            status = int(data.get("finish_status") or status or 0)
+            batch = data.get("uploaded_parts") or []
             if isinstance(batch, dict):
                 batch = [batch]
             guard.take(batch)
             for item in batch:
-                number = item.get('part_number')
-                if (type(number) is not int or not 1 <= number <= PDS_MAX_PARTS
-                        or number in done):
-                    raise QuarkError(-1, 'PDS 服务端分片序号异常，已停止')
-                done[number] = self._pds_etag(item.get('etag'))
-                if len(done) > PDS_MAX_PARTS:
-                    raise QuarkError(-1, 'PDS 服务端分片数量超限，已停止')
+                number = int(item.get("part_number") or 0)
+                if number:
+                    done[number] = str(item.get("etag") or "").strip('"')
             marker += len(batch)
             if len(batch) < 100:
                 break
@@ -694,7 +562,7 @@ class QuarkClient:
             "task_id": task_id,
             "pds_version": "std",
             "part_info_list": parts,
-        }, retries=0)
+        }, retries=2)
         return payload.get("data") or {}
 
     def _pds_hash(self, task_id: str, md5: str, sha1: str) -> tuple[bool, str]:
@@ -708,7 +576,7 @@ class QuarkClient:
         data = payload.get("data") or {}
         if not isinstance(data, dict) or type(data.get('finish')) is not bool:
             raise QuarkError(-1, '秒传响应结构已变化，已停止')
-        return data['finish'], self._pds_id(data.get('fid')) if data['finish'] else ''
+        return data['finish'], str(data.get('fid') or '')
 
     def _upload_pds(self, path: Path, parent_fid: str, size: int, md5: str,
                     sha1: str, remote_dir: str, on_progress, on_stage,
@@ -718,61 +586,35 @@ class QuarkClient:
         pre: dict = {}
         etags: dict[int, str] = {}
         states: dict[int, list[int]] = {}
-        phase, receipt, instant = 'upload', '', False
-        if saved:
-            self._checked_pds_state(saved, path, size, md5, sha1, remote_dir)
-            if saved['parent_fid'] != parent_fid:
-                raise QuarkError(-1, 'PDS 原目标目录已变化，已保留断点并停止')
+        if (saved.get("kind") == "pds" and saved.get("md5") == md5
+                and int(saved.get("size") or -1) == size
+                and isinstance(saved.get("pre"), dict) and saved["pre"].get("task_id")):
             pre = dict(saved["pre"])
-            etags = {int(k): self._pds_etag(v) for k, v in saved['etags'].items()}
-            states = {int(k): list(v) for k, v in saved['states'].items()}
-            phase, receipt, instant = saved['phase'], saved['receipt'], saved['instant']
-
-        def _snapshot() -> dict:
-            return {"schema": 1, "kind": "pds", "md5": md5, "sha1": sha1,
-                    "size": size, "remote_dir": remote_dir, "name": path.name,
-                    "parent_fid": parent_fid, "phase": phase, "pre": pre,
-                    "receipt": receipt, "instant": instant,
-                    "states": {str(k): list(v) for k, v in states.items()},
-                    "etags": {str(k): v for k, v in etags.items()}}
+            etags = {int(k): v for k, v in (saved.get("etags") or {}).items()}
+            # 分片校验状态一起存：重试时不必为 3 GB 文件重算一遍 SHA1
+            if saved.get("states") and int(saved.get("part_size") or 0) == int(
+                    pre.get("_part_size") or 0):
+                states = {int(k): list(v) for k, v in saved["states"].items()}
 
         def _persist() -> None:
             if resume is None:
                 return
-            resume.save(_snapshot())
-
-        def _confirmed() -> dict:
-            if not self._wait_visible(parent_fid, path.name, fid=receipt, size=size):
-                raise QuarkError(-1, 'PDS 完成文件尚未确认，断点已保留，须人工核对')
-            if resume is not None:
-                resume.clear()
-            self._name_cache.pop(remote_dir, None)
-            return {"fid": receipt, "instant": instant, "md5": md5,
-                    "size": size, "visible": True}
-
-        def _complete(fid: str, is_instant: bool) -> dict:
-            nonlocal phase, receipt, instant
-            fid = self._pds_id(fid)
-            if pre.get('fid') and fid != pre['fid']:
-                raise QuarkError(-1, 'PDS 完成回执与原文件不符，断点已保留')
-            phase, receipt, instant = 'confirm', fid, is_instant
-            _persist()
-            return _confirmed()
-
-        if phase == 'confirm':
-            return _confirmed()
+            resume.save({"kind": "pds", "md5": md5, "size": size, "pre": pre,
+                         "part_size": int(pre.get("_part_size") or 0),
+                         "states": {str(k): list(v) for k, v in states.items()},
+                         "etags": {str(k): v for k, v in etags.items()}})
 
         if not pre:
-            phase = 'initializing'
-            _persist()
             pre = self._pre_pds(path, parent_fid, size, md5, sha1)
-            phase = 'upload'
-            self._checked_pds_state(_snapshot(), path, size, md5, sha1, remote_dir)
             _persist()
 
         task_id = str(pre["task_id"])
-        part_size = pre['_part_size']
-        total = -(-size // part_size)
+        part_size = max(PDS_MIN_PART, int(pre.get("_part_size") or DEFAULT_PART_SIZE))
+        if part_size > 64 * 1024 * 1024:
+            raise NetdiskHTTPError('平台上传分片超过内存上限')
+        if part_size % PDS_MIN_PART:
+            part_size = DEFAULT_PART_SIZE
+        total = max(1, -(-size // part_size)) if size else 1
 
         if on_stage is not None:
             on_stage("upload", path.name, size)
@@ -781,24 +623,40 @@ class QuarkClient:
             offset = (number - 1) * part_size
             return max(0, min(part_size, size - offset))
 
-        # 先只读核对原任务。已完成任务不再重发有副作用的秒传探测。
-        server_parts, status = self._pds_list_parts(task_id)
-        if any(n > total or (n in etags and etags[n] != tag)
-               for n, tag in server_parts.items()):
-            raise QuarkError(-1, 'PDS 服务端分片与断点不符，已保留并停止')
-        if status == 2:
-            return _complete(pre.get('fid'), False)
-        etags = dict(server_parts)
-        _persist()
-
-        # hash 可直接完成上传；响应不明时后续任务也不得重放。
-        phase = 'hashing'
-        _persist()
-        finish, instant_fid = self._pds_hash(task_id, md5, sha1)
+        # 上报 md5/sha1：finish 前服务端必须收到这对值（缺了报 43009），
+        # 顺带探测秒传：命中会直接返回 fid，不用传任何分片。
+        try:
+            finish, instant_fid = self._pds_hash(task_id, md5, sha1)
+        except QuarkError:
+            raise
         if finish:
-            return _complete(instant_fid, True)
-        phase = 'upload'
-        _persist()
+            if resume is not None:
+                resume.clear()
+            self._name_cache.pop(str(remote_dir or "").strip("/"), None)
+            return {"fid": instant_fid or str(pre.get("fid") or ""), "instant": True,
+                    "md5": md5, "size": size,
+                    "visible": self._wait_visible(parent_fid, path.name,
+                        fid=instant_fid or str(pre.get('fid') or ''), size=size)}
+
+        # 续传：把服务端已收到的分片补进 etags
+        if pre.get("_resume_probe", True) and size > 0:
+            try:
+                server_parts, status = self._pds_list_parts(task_id)
+            except QuarkError:
+                raise
+            if server_parts:
+                for number, etag in server_parts.items():
+                    if number <= total and etag:
+                        etags.setdefault(number, etag)
+                _persist()
+            if status == 2:
+                if resume is not None:
+                    resume.clear()
+                self._name_cache.pop(str(remote_dir or "").strip("/"), None)
+                return {"fid": str(pre.get("fid") or ""), "instant": False,
+                        "md5": md5, "size": size,
+                        "visible": self._wait_visible(parent_fid, path.name,
+                            fid=str(pre.get('fid') or ''), size=size)}
 
         sent = sum(part_length(n) for n in etags if 1 <= n <= total)
         transfer = UploadProgress(size, completed=sent, callback=on_progress)
@@ -892,12 +750,13 @@ class QuarkClient:
             raise QuarkError(-1, f"分片未传齐：缺 {len(missing)}/{total}"
                                  f"（首个缺失 {missing[0]}）", "/file/upload/finish")
 
-        phase = 'committing'
-        _persist()
         data = self._pds_finish(task_id, etags)
-        if not isinstance(data, dict):
-            raise QuarkError(-1, 'PDS 完成回执结构异常，断点已保留')
-        return _complete(data.get('fid'), False)
+        if resume is not None:
+            resume.clear()
+        self._name_cache.pop(str(remote_dir or "").strip("/"), None)
+        fid = str(data.get("fid") or pre.get("fid") or "")
+        return {"fid": fid, "instant": False, "md5": md5, "size": size,
+                "visible": self._wait_visible(parent_fid, path.name, fid=fid, size=size)}
 
     def _hash(self, md5: str, sha1: str, task_id: str) -> tuple[bool, str]:
         payload = self._request("POST", "/file/update/hash", body={
@@ -1235,26 +1094,27 @@ class QuarkClient:
                 on_stage("hash", path.name, size)
             md5, sha1 = self.digest(path)
         remote_dir = checked_remote_dir(remote_dir)
+        parent_fid = self.ensure_dir(remote_dir)
+
         saved = resume.load() if resume is not None else {}
-        protocol = self._resume_protocol(saved)
-        use_pds = protocol == 'pds' or self._pds_enabled and not saved
-        if use_pds:
-            # 上层提供的摘要不能替代本适配器对实际文件的摘要确认。
-            actual_md5, actual_sha1 = self.digest(path)
-            if (md5, sha1) != (actual_md5, actual_sha1):
-                raise QuarkError(-1, '上传摘要与实际文件不符，已保留断点并停止')
-        if protocol == 'pds':
-            self._checked_pds_state(saved, path, size, md5, sha1, remote_dir)
-            parent_fid = self._pds_resume_parent(remote_dir, saved['parent_fid'])
-        else:
-            parent_fid = self.ensure_dir(remote_dir)
 
         # 客户端 PDS 通路优先：批量预签名 + 断点续传，比网页五步少往返。
         # 旧票据（无 kind）留在旧通路续传，避免中途换协议；
-        # 即使实例关闭 PDS，已有 PDS 断点也不得送到网页协议重建。
-        if use_pds:
-            return self._upload_pds(path, parent_fid, size, md5, sha1,
-                                    remote_dir, on_progress, on_stage, resume)
+        # PDS 一旦明确不可用，本实例后续文件不再尝试，避免每个文件都多一次失败。
+        if self._pds_enabled and not (saved and saved.get("kind") != "pds"):
+            try:
+                return self._upload_pds(path, parent_fid, size, md5, sha1,
+                                        remote_dir, on_progress, on_stage, resume)
+            except QuarkError as exc:
+                if exc.is_auth:
+                    raise
+                # 只有「接口不存在 / 参数不被接受」才判定 PDS 不可用并降级；
+                # 网络抖动、超时、5xx 保留断点原样抛出，不重建结果不明的任务。
+                if str(exc.code) in ("404", "400") and exc.path == '/file/upload/pre':
+                    self._pds_enabled = False
+                    self._pds_last_error = str(exc)
+                else:
+                    raise
 
         pre: dict = {}
         etags: dict[int, str] = {}

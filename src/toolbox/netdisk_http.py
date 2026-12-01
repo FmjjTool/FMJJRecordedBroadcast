@@ -265,13 +265,7 @@ class NetdiskSession(requests.Session):
         with self._lock:
             if self._revoked:
                 raise NetdiskHTTPError('网盘任务身份已失效，须重新创建任务')
-            try:
-                cancelled = bool(self.cancelled and self.cancelled())
-            except Exception:
-                cancelled = True
-            if time.monotonic() >= self.deadline or cancelled:
-                self._revoked = True
-                self._tickets.clear()
+            if time.monotonic() >= self.deadline or (self.cancelled and self.cancelled()):
                 raise NetdiskHTTPError('网盘任务已停止或超过总时长上限')
             if self._probe:
                 return
@@ -439,7 +433,6 @@ class NetdiskSession(requests.Session):
             connection._download_socket = connection.sock
             wire._watch_transfer(connection, self._stopped, deadline)
             self.check_active()
-            wire._check_active(self._stopped, deadline)
             connection.putrequest(method, path, skip_accept_encoding=True)
             for name, value in headers.items():
                 connection.putheader(name, value)
@@ -449,8 +442,6 @@ class NetdiskSession(requests.Session):
                 self.check_active()
                 wire._check_active(self._stopped, deadline)
                 chunk = body[sent:sent + 65536] if isinstance(body, bytes) else body.read(min(65536, length - sent))
-                self.check_active()
-                wire._check_active(self._stopped, deadline)
                 if not isinstance(chunk, bytes) or not chunk or sent + len(chunk) > length:
                     raise NetdiskHTTPError('上传内容与声明大小不一致，已停止')
                 connection.send(chunk)
