@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
+import warnings
 from io import BytesIO
 from pathlib import Path
 
@@ -14,6 +16,74 @@ from toolbox import image_render as render
 from toolbox.utils import platform_cn
 
 _FFMPEG_CACHE = [""]
+_MAX_IMAGE_BYTES = 32 * 1024 * 1024
+_MAX_IMAGE_PIXELS = 20_000_000
+_MAX_PREVIEW_HEIGHT = 20_000
+_SAFE_PREVIEW_FORMATS = ("JPEG", "PNG", "BMP", "GIF", "WEBP")
+_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+
+
+def _file_identity(info) -> tuple[int, int, int, int]:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _checked_media_file(path):
+    try:
+        raw = os.fspath(path)
+    except (TypeError, ValueError, OSError):
+        raise OSError("媒体图片路径不可用") from None
+    if isinstance(raw, bytes):
+        raise OSError("媒体图片路径不可用")
+    normalized = str(raw).replace("/", "\\").casefold()
+    local_long_path = (len(normalized) >= 7 and normalized.startswith("\\\\?\\")
+                       and normalized[4].isalpha() and normalized[5:7] == ":\\")
+    if ((normalized.startswith("\\\\") and not local_long_path)
+            or normalized.startswith(("\\device\\", "\\??\\"))):
+        raise OSError("不支持网络或设备媒体路径")
+    try:
+        info = os.lstat(raw)
+    except (OSError, ValueError):
+        raise OSError("媒体图片不可用") from None
+    attributes = getattr(info, "st_file_attributes", 0)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or attributes & _REPARSE_POINT):
+        raise OSError("媒体图片类型不安全")
+    if info.st_size <= 0 or info.st_size > _MAX_IMAGE_BYTES:
+        raise OSError("媒体图片超过安全大小限制")
+    return raw, _file_identity(info)
+
+
+def _decode_preview_image(source, cell: int) -> Image.Image:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", Image.DecompressionBombWarning)
+        with Image.open(source, formats=_SAFE_PREVIEW_FORMATS) as opened:
+            width, height = opened.size
+            if (width <= 0 or height <= 0
+                    or width * height > _MAX_IMAGE_PIXELS):
+                raise ValueError("媒体图片超过安全像素限制")
+            opened.load()
+            rgb = opened.convert("RGB")
+            try:
+                return ImageOps.fit(rgb, (cell, cell), Image.LANCZOS,
+                                    centering=(0.5, 0.5))
+            finally:
+                rgb.close()
+
+
+def _load_local_preview(path, cell: int) -> Image.Image:
+    raw, expected = _checked_media_file(path)
+    try:
+        with open(raw, "rb") as source:
+            if _file_identity(os.fstat(source.fileno())) != expected:
+                raise OSError("媒体图片在读取前发生变化")
+            preview = _decode_preview_image(source, cell)
+            if (_file_identity(os.fstat(source.fileno())) != expected
+                    or _checked_media_file(raw)[1] != expected):
+                preview.close()
+                raise OSError("媒体图片在读取期间发生变化")
+            return preview
+    except (OSError, ValueError):
+        raise OSError("媒体图片无法安全解码") from None
 
 
 def _video_cover(path: str, cell: int) -> Image.Image | None:
@@ -36,9 +106,10 @@ def _video_cover(path: str, cell: int) -> Image.Image | None:
             continue
         try:
             result = subprocess.run([exe] + args_base, capture_output=True, timeout=20)
-            if result.returncode == 0 and result.stdout:
+            if (result.returncode == 0 and result.stdout
+                    and len(result.stdout) <= _MAX_IMAGE_BYTES):
                 _FFMPEG_CACHE[0] = exe
-                return Image.open(BytesIO(result.stdout)).convert("RGB")
+                return _decode_preview_image(BytesIO(result.stdout), cell)
         except Exception:
             continue
     return None
@@ -122,8 +193,11 @@ def _draw_stats_card(draw: ImageDraw.ImageDraw, item: dict, top: int,
 
 
 def _media_card(item: dict, palette: dict) -> Image.Image | None:
-    media = [m for m in (item.get("media_files") or [])
-             if m.get("type") in ("image", "video")]
+    media_files = item.get("media_files") or []
+    if not isinstance(media_files, (list, tuple)):
+        return None
+    media = [m for m in media_files if isinstance(m, dict)
+             and m.get("type") in ("image", "video")]
     if not media:
         return None
     inner_w = render.WIDTH - 2 * render.MARGIN - 2 * render.CARD_PADDING
@@ -133,6 +207,8 @@ def _media_card(item: dict, palette: dict) -> Image.Image | None:
     rows = (len(media) + columns - 1) // columns
     title_h = 44
     height = render.CARD_PADDING * 2 + title_h + rows * cell + (rows - 1) * gap
+    if height > _MAX_PREVIEW_HEIGHT - 1_000:
+        raise ValueError("媒体数量过多，未生成预览图")
     card = Image.new("RGB", (render.WIDTH - 2 * render.MARGIN, height), palette["card"])
     draw = ImageDraw.Draw(card)
     draw.rounded_rectangle((0, 0, card.width - 1, card.height - 1),
@@ -147,25 +223,34 @@ def _media_card(item: dict, palette: dict) -> Image.Image | None:
     start_x = (card.width - total_w) // 2
     y0 = render.CARD_PADDING + title_h
     for index, item_media in enumerate(media):
+        image = None
         try:
             if item_media.get("type") == "video":
                 image = _video_cover(item_media.get("path", ""), cell) or _placeholder(cell, palette)
             else:
-                image = Image.open(item_media.get("path", "")).convert("RGB")
-            image = ImageOps.fit(image, (cell, cell), Image.LANCZOS,
-                                 centering=(0.5, 0.5))
+                image = _load_local_preview(item_media.get("path", ""), cell)
             mask = Image.new("L", image.size, 0)
-            ImageDraw.Draw(mask).rounded_rectangle(
-                (0, 0, image.size[0], image.size[1]), radius=12, fill=255)
-            row, column = divmod(index, columns)
-            x = start_x + column * (cell + gap)
-            y = y0 + row * (cell + gap)
-            card.paste(image, (x, y), mask)
+            try:
+                ImageDraw.Draw(mask).rounded_rectangle(
+                    (0, 0, image.size[0], image.size[1]), radius=12, fill=255)
+                row, column = divmod(index, columns)
+                x = start_x + column * (cell + gap)
+                y = y0 + row * (cell + gap)
+                card.paste(image, (x, y), mask)
+            finally:
+                mask.close()
         except Exception:
             row, column = divmod(index, columns)
             x = start_x + column * (cell + gap)
             y = y0 + row * (cell + gap)
-            card.paste(_placeholder(cell, palette), (x, y))
+            fallback = _placeholder(cell, palette)
+            try:
+                card.paste(fallback, (x, y))
+            finally:
+                fallback.close()
+        finally:
+            if image is not None:
+                image.close()
     return card
 
 
@@ -214,6 +299,8 @@ def render_asset_preview(item: dict, out_path=None, theme: str = "light") -> str
     if desc_lines:
         height += render.SECTION_GAP + (
             render.CARD_PADDING * 2 + 34 + len(desc_lines) * int(16 * 1.5))
+    if height > _MAX_PREVIEW_HEIGHT:
+        raise ValueError("预览图超过安全高度限制，未生成图片")
     image = Image.new("RGB", (render.WIDTH, height), palette["bg"])
     draw = ImageDraw.Draw(image)
     render.draw_header(draw, title, subtitle, theme)
