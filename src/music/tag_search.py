@@ -16,8 +16,6 @@ import json
 import random
 import re
 import string
-import io
-import warnings
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
@@ -39,16 +37,6 @@ SOURCE_NAMES = {
 }
 DEFAULT_SOURCES = ["netease", "qq", "kugou", "kuwo"]
 DEFAULT_CONNECTOR = "/"
-_MAX_COVER_BYTES = 20 * 1024 * 1024
-_MAX_COVER_PIXELS = 40_000_000
-_COVER_MIMES = {
-    "JPEG": "image/jpeg",
-    "PNG": "image/png",
-    "GIF": "image/gif",
-    "WEBP": "image/webp",
-    "BMP": "image/bmp",
-    "TIFF": "image/tiff",
-}
 
 
 @dataclass
@@ -105,7 +93,7 @@ def _client(timeout: float = 20.0, headers: dict | None = None) -> httpx.Client:
     h = {"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
     if headers:
         h.update(headers)
-    return httpx.Client(timeout=timeout, follow_redirects=False, headers=h)
+    return httpx.Client(timeout=timeout, follow_redirects=True, headers=h)
 
 
 def _json(resp: httpx.Response):
@@ -134,17 +122,6 @@ def referer_for(url: str) -> str:
     if "kuwo" in host:
         return "https://www.kuwo.cn/"
     return ""
-
-
-def _cover_host_allowed(url: str) -> bool:
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return False
-    host = parsed.hostname.rstrip(".").lower()
-    return (host == "music.163.com" or host.endswith(".126.net")
-            or host == "y.qq.com" or host.endswith(".qq.com")
-            or host.endswith(".gtimg.cn") or host.endswith(".kugou.com")
-            or host.endswith(".kgimg.com") or host.endswith(".kuwo.cn"))
 
 
 # ==================== 网易云 weapi 加密 ====================
@@ -620,7 +597,7 @@ def _has_chinese(text: str) -> bool:
 
 def download_cover(url: str, timeout: float = 15.0) -> tuple[bytes, str]:
     url = (url or "").strip()
-    if not url or not _cover_host_allowed(url):
+    if not url:
         return b"", ""
     headers = {"User-Agent": UA}
     ref = referer_for(url)
@@ -628,68 +605,37 @@ def download_cover(url: str, timeout: float = 15.0) -> tuple[bytes, str]:
         headers["Referer"] = ref
     try:
         with _client(timeout=timeout, headers=headers) as client:
-            with client.stream("GET", url) as resp:
-                if resp.status_code != 200:
-                    return b"", ""
-                declared = (resp.headers.get("content-length") or "").strip()
-                if declared.isdigit() and int(declared) > _MAX_COVER_BYTES:
-                    return b"", ""
-                chunks = []
-                total = 0
-                for chunk in resp.iter_bytes():
-                    total += len(chunk)
-                    if total > _MAX_COVER_BYTES:
-                        return b"", ""
-                    chunks.append(chunk)
-                data = b"".join(chunks)
+            resp = client.get(url)
     except Exception:
         return b"", ""
+    if resp.status_code != 200:
+        return b"", ""
+    data = resp.content
     if len(data) < 500:
         return b"", ""
-    return _validate_cover(data)
-
-
-def _validate_cover(data: bytes) -> tuple[bytes, str]:
-    if not isinstance(data, bytes) or not 0 < len(data) <= _MAX_COVER_BYTES:
-        return b"", ""
-    try:
-        from PIL import Image
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(data)) as probe:
-                image_format = probe.format
-                if image_format not in _COVER_MIMES:
-                    return b"", ""
-                if (probe.width <= 0 or probe.height <= 0
-                        or probe.width * probe.height > _MAX_COVER_PIXELS):
-                    return b"", ""
-                probe.verify()
-            if image_format == "WEBP":
-                converted = _webp_to_jpeg(data)
-                return (converted, "image/jpeg") if converted else (b"", "")
-            with Image.open(io.BytesIO(data)) as source:
-                source.load()
-        return data, _COVER_MIMES[image_format]
-    except Exception:
-        return b"", ""
+    mime = (resp.headers.get("content-type") or "").split(";")[0].strip().lower()
+    if "png" in mime:
+        mime = "image/png"
+    elif "gif" in mime:
+        mime = "image/gif"
+    elif "webp" in mime:
+        mime = "image/webp"
+    else:
+        mime = "image/jpeg"
+    if mime == "image/webp":
+        converted = _webp_to_jpeg(data)
+        if converted:
+            data, mime = converted, "image/jpeg"
+    return data, mime
 
 
 def _webp_to_jpeg(data: bytes) -> bytes:
     try:
+        from io import BytesIO
         from PIL import Image
-        if not isinstance(data, bytes) or not 0 < len(data) <= _MAX_COVER_BYTES:
-            return b""
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(data)) as source:
-                if (source.format != "WEBP" or source.width <= 0
-                        or source.height <= 0
-                        or source.width * source.height > _MAX_COVER_PIXELS):
-                    return b""
-                source.load()
-                with source.convert("RGB") as img:
-                    out = io.BytesIO()
-                    img.save(out, format="JPEG", quality=92)
+        img = Image.open(BytesIO(data)).convert("RGB")
+        out = BytesIO()
+        img.save(out, format="JPEG", quality=92)
         return out.getvalue()
     except Exception:
         return b""

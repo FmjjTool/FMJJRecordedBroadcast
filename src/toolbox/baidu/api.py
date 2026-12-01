@@ -83,12 +83,6 @@ class BaiduError(RuntimeError):
         return int(self.errno or 0) in _AUTH_ERRNOS
 
 
-class BaiduParseChangedError(BaiduError):
-    """平台列表字段不符合已登记契约时的明确失败。"""
-
-    category = "parse_changed"
-
-
 def file_digests(path: Path, block_size: int = BLOCK_SIZE, check=None) -> tuple[str, list[str]]:
     """一次读完同时算：整文件 md5 + 每 4 MB 块的 md5 列表。
 
@@ -206,7 +200,6 @@ class BaiduClient:
             data = self._check(self._json(resp, "/api/list"), "/api/list")
             batch = data.get('list')
             guard.take(batch)
-            batch = [self._validate_list_item(item, remote_path) for item in batch]
             if batch:
                 yield batch
             if len(batch) < page_size:
@@ -217,72 +210,22 @@ class BaiduClient:
         return [item for batch in self.iter_dir(remote_path) for item in batch]
 
     @staticmethod
-    def _validate_list_item(item: dict, remote_path: str | None = None) -> dict:
-        """校验并归一化百度列表项；畸形响应不得降级成空值。"""
-        if not isinstance(item, dict):
-            raise BaiduParseChangedError(-1, "列表项结构异常，已停止", "/api/list")
-
-        name = item.get("server_filename")
-        raw_path = item.get("path")
-        fsid = BaiduClient._fsid(item.get("fs_id"))
-        isdir = item.get("isdir")
-        size = item.get("size")
-        if (not isinstance(name, str) or not 0 < len(name) <= 255
-                or name in (".", "..") or "/" in name or "\\" in name
-                or any(ord(c) < 32 or ord(c) == 127 for c in name)
-                or not isinstance(raw_path, str) or not 0 < len(raw_path) <= 4096
-                or not raw_path.startswith("/")
-                or any(ord(c) < 32 or ord(c) == 127 for c in raw_path)
-                or not fsid
-                or type(isdir) is not int or isdir not in (0, 1)
-                or type(size) is not int or not 0 <= size <= 2**63 - 1):
-            raise BaiduParseChangedError(-1, "列表响应字段异常，已停止", "/api/list")
-
-        try:
-            canonical_path = "/" + checked_remote_dir(raw_path)
-        except Exception:
-            raise BaiduParseChangedError(-1, "列表路径字段异常，已停止", "/api/list") from None
-        if (canonical_path != raw_path
-                or raw_path.rsplit("/", 1)[-1] != name):
-            raise BaiduParseChangedError(-1, "列表路径与文件名未绑定，已停止", "/api/list")
-        if remote_path is not None:
-            try:
-                expected_parent = "/" + checked_remote_dir(remote_path or "/")
-            except Exception:
-                raise BaiduParseChangedError(-1, "列表目录字段异常，已停止", "/api/list") from None
-            parent = raw_path.rsplit("/", 1)[0] or "/"
-            if parent != expected_parent:
-                raise BaiduParseChangedError(-1, "列表项不属于请求目录，已停止", "/api/list")
-
-        for field in ("server_mtime", "local_mtime"):
-            timestamp = item.get(field)
-            if timestamp is not None and (type(timestamp) is not int
-                                          or not 0 <= timestamp <= 10**14):
-                raise BaiduParseChangedError(-1, "列表时间字段异常，已停止", "/api/list")
-
-        normalized = dict(item)
-        normalized.update({
-            "server_filename": name,
-            "path": raw_path,
-            "isdir": isdir,
-            "size": size,
-        })
-        return normalized
-
-    @staticmethod
     def _entry(item: dict) -> dict:
         """下载页使用的统一结构。
 
         `fid` 用路径（进入目录靠路径），`download_id` 用 fs_id
         （百度 filemetas 的 targets 对中文路径会报 errno 2，必须用 fsids）。
         """
-        item = BaiduClient._validate_list_item(item)
+        try:
+            size = int(item.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
         return {
-            "file_name": item["server_filename"],
-            "fid": item["path"],
-            "download_id": str(item["fs_id"]),
-            "dir": item["isdir"] == 1,
-            "size": item["size"],
+            "file_name": str(item.get("server_filename") or ""),
+            "fid": str(item.get("path") or ""),
+            "download_id": str(item.get("fs_id") or ""),
+            "dir": str(item.get("isdir")) == "1",
+            "size": size,
             "updated_at": item.get("server_mtime") or item.get("local_mtime") or "",
         }
 
@@ -358,11 +301,11 @@ class BaiduClient:
                 return index
             raise
         for item in items:
-            if item["isdir"] == 1:
+            if int(item.get("isdir") or 0):
                 continue
-            index[item["server_filename"]] = {
-                "fid": item["path"],
-                "size": item["size"],
+            index[str(item.get("server_filename"))] = {
+                "fid": str(item.get("path") or ""),
+                "size": int(item.get("size") or 0),
             }
         self._index_cache[remote_dir] = index
         return index

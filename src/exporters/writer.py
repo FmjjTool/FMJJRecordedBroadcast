@@ -30,96 +30,6 @@ class _RenderBudget:
         self.infos = set()
         self.comments = set()
         self.lock = threading.RLock()
-        self.public_models = {}
-        self.public_comments = {}
-        self.public_ids = set()
-        try:
-            from toolbox import output_privacy
-            if (not callable(output_privacy.clean_text)
-                    or not callable(output_privacy._secret_key)):
-                output.reject()
-            self.privacy = output_privacy
-        except Exception:
-            output.reject()
-
-    def text(self, value):
-        self.output.checkpoint()
-        try:
-            if self.privacy._URL.fullmatch(value):
-                value = self.privacy._public_url(value)
-            cleaned = self.privacy.clean_text(value)
-            if type(cleaned) is not str:
-                self.output.reject()
-            self.graph(cleaned)
-            return cleaned
-        except Exception:
-            self.output.reject()
-
-    def public_value(self, value):
-        """Copy the validated primitive graph; never redact caller-owned data."""
-        self.graph(value)
-
-        def walk(item):
-            self.output.checkpoint()
-            kind = type(item)
-            if kind is str:
-                return self.text(item)
-            if kind is list:
-                return [walk(child) for child in item]
-            if kind is dict:
-                result = {}
-                for key, child in item.items():
-                    try:
-                        hidden = self.privacy._secret_key(key)
-                    except Exception:
-                        self.output.reject()
-                    if hidden:
-                        continue
-                    cleaned_key = self.text(key)
-                    if cleaned_key in result:
-                        self.output.reject()
-                    result[cleaned_key] = walk(child)
-                return result
-            return item
-
-        return walk(value)
-
-    def models(self, values):
-        from platforms.base import VideoInfo
-        self.info_list(values)
-        result = []
-        with self.lock:
-            for info in values:
-                if id(info) in self.public_ids:
-                    result.append(info)
-                    continue
-                saved = self.public_models.get(id(info))
-                if saved is None:
-                    fields = {name: getattr(info, name)
-                              for name in VideoInfo.__dataclass_fields__}
-                    cleaned = self.public_value(fields)
-                    # Public identities remain exact; a credential-shaped ID is
-                    # rejected rather than turned into another network target.
-                    if (cleaned.get('video_id') != info.video_id
-                            or cleaned.get('platform') != info.platform):
-                        self.output.reject()
-                    safe = VideoInfo(**cleaned)
-                    saved = self.public_models[id(info)] = (info, safe)
-                    self.public_ids.add(id(safe))
-                    self.infos.add(id(safe))
-                result.append(saved[1])
-        return result
-
-    def safe_comments(self, values):
-        self.comment_list(values)
-        with self.lock:
-            saved = self.public_comments.get(id(values))
-            if saved is None:
-                safe = self.public_value(values)
-                saved = self.public_comments[id(values)] = (values, safe)
-                self.public_comments[id(safe)] = (safe, safe)
-                self.comments.add(id(safe))
-            return saved[1]
 
     def graph(self, value):
         with self.lock:
@@ -212,25 +122,6 @@ def _budget_for(output, info_list, budget=None):
     budget = budget or _RenderBudget(output)
     budget.info_list(info_list)
     return budget
-
-
-def _public_inputs(output, info_list, budget=None):
-    budget = _budget_for(output, info_list, budget)
-    return (info_list, budget) if budget is None else (budget.models(info_list), budget)
-
-
-def _public_lines(lines, budget):
-    return lines if budget is None else [budget.text(line) for line in lines]
-
-
-def _markdown_text(value, budget):
-    """Render untrusted DTO text as inert inline Markdown in the bounded path."""
-    if budget is None:
-        return value
-    value = budget.text(value).replace("\r", " ").replace("\n", " ").replace("\t", " ")
-    value = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    value = re.sub(r"([\\`*_{}\[\]()#+\-.!|>~])", r"\\\1", value)
-    return value.replace(":", "&#58;")
 
 
 def _checkpoint(output):
@@ -542,7 +433,7 @@ def _comment_rows(comments: list, output=None, budget=None) -> list[dict]:
     from toolbox import weibo_comments as wc
     if output is not None:
         budget = budget or _RenderBudget(output)
-        comments = budget.safe_comments(comments)
+        budget.comment_list(comments)
     rows = []
     for c in comments or []:
         _checkpoint(output)
@@ -555,7 +446,7 @@ def _comment_rows(comments: list, output=None, budget=None) -> list[dict]:
             "时间": wc.comment_time(c),
             "图片数": len(wc.image_urls(c)),
         })
-    return budget.public_value(rows) if output is not None else rows
+    return rows
 
 
 def _comments_by_id(info_list: list, comments_by_id: Optional[dict],
@@ -579,7 +470,7 @@ def _comments_by_id(info_list: list, comments_by_id: Optional[dict],
 
 def export_json(info_list: list, output_path: Optional[str] = None, pretty: bool = True,
                 comments_by_id: Optional[dict] = None, *, output=None, _budget=None) -> str:
-    info_list, _budget = _public_inputs(output, info_list, _budget)
+    _budget = _budget_for(output, info_list, _budget)
     data = _prepare_data(info_list)
     rows_by_id = _comments_by_id(info_list, comments_by_id, output, _budget)
     if rows_by_id:
@@ -587,8 +478,6 @@ def export_json(info_list: list, output_path: Optional[str] = None, pretty: bool
             rows = rows_by_id.get(str(getattr(info, "video_id", "") or ""))
             if rows:
                 d["评论记录"] = rows
-    if output is not None:
-        data = _budget.public_value(data)
     if not output_path:
         output_path = f"video_info_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
     lock_path = os.path.join(os.path.dirname(os.path.abspath(output_path)), ".asset-json.lock")
@@ -608,7 +497,7 @@ def export_json(info_list: list, output_path: Optional[str] = None, pretty: bool
 
 def export_xlsx(info_list: list, output_path: Optional[str] = None,
                 comments_by_id: Optional[dict] = None, *, output=None, _budget=None) -> str:
-    info_list, _budget = _public_inputs(output, info_list, _budget)
+    _budget = _budget_for(output, info_list, _budget)
     from openpyxl import Workbook
     from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
     from openpyxl.utils import get_column_letter
@@ -714,20 +603,6 @@ def export_xlsx(info_list: list, output_path: Optional[str] = None,
         output_path = f"video_info_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
     if output is not None:
         from toolbox.export_output import save_workbook
-        # Inspect final joins/truncation and prevent Excel formula inference.
-        for sheet in wb.worksheets:
-            for row in sheet.iter_rows():
-                output.checkpoint()
-                for cell in row:
-                    if type(cell.value) is str:
-                        cell.value = _budget.text(cell.value)
-                        cell.data_type = 's'
-                    if cell.hyperlink is not None:
-                        target = _budget.text(cell.hyperlink.target or '')
-                        if target.startswith(('https://', 'http://')):
-                            cell.hyperlink = target
-                        else:
-                            cell.hyperlink = None
         path = output.path(output_path, missing=True)
         output.mkdir(path.parent)
         temporary = path.with_name('.' + secrets.token_hex(12) + '.tmp')
@@ -759,7 +634,7 @@ def export_xlsx(info_list: list, output_path: Optional[str] = None,
 
 def export_md(info_list: list, output_path: Optional[str] = None,
               comments_by_id: Optional[dict] = None, *, output=None, _budget=None) -> str:
-    info_list, _budget = _public_inputs(output, info_list, _budget)
+    _budget = _budget_for(output, info_list, _budget)
     if not output_path:
         output_path = f"video_info_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
     rows_by_id = _comments_by_id(info_list, comments_by_id, output, _budget) or {}
@@ -770,14 +645,14 @@ def export_md(info_list: list, output_path: Optional[str] = None,
     for info in info_list: groups.setdefault(info.platform, []).append(info)
     lines.append("## 目录\n")
     for plat, items in groups.items():
-        lines.append(f"- **{_markdown_text(plat.upper(), _budget)}** ({len(items)} 条)")
+        lines.append(f"- **{plat.upper()}** ({len(items)} 条)")
     lines.append("")
     for plat, items in groups.items():
-        lines.append("---\n"); lines.append(f"## {_markdown_text(plat.upper(), _budget)} ({len(items)} 条)\n")
+        lines.append("---\n"); lines.append(f"## {plat.upper()} ({len(items)} 条)\n")
         for i, info in enumerate(items, 1):
             _checkpoint(output)
             view_label = "阅览量" if info.platform == "weibo" else "播放量"
-            lines.append(f"### {i}. {_markdown_text(info.title or '无标题', _budget)}\n")
+            lines.append(f"### {i}. {info.title or '无标题'}\n")
             lines.append("| 属性 | 值 |"); lines.append("|------|-----|")
             rows = [("平台", info.platform), ("视频ID", info.video_id),
                     ("作者", f"@{info.author} (ID: {info.author_id})")]
@@ -793,8 +668,7 @@ def export_md(info_list: list, output_path: Optional[str] = None,
             if info.category: rows.append(("分类/地区", info.category))
             if info.music: rows.append(("音乐", info.music))
             rows.extend([("封面URL", info.cover_url), ("链接", info.public_url()), ("原始URL", info.raw_url)])
-            for k, v in rows:
-                lines.append(f"| {k} | {_markdown_text(str(v), _budget)} |")
+            for k, v in rows: lines.append(f"| {k} | {v} |")
             comments = rows_by_id.get(str(getattr(info, "video_id", "") or "")) or []
             if comments:
                 lines.append("")
@@ -804,11 +678,9 @@ def export_md(info_list: list, output_path: Optional[str] = None,
                     _checkpoint(output)
                     text = (c["内容"] or "").replace("\n", " ")
                     extra = " ".join(x for x in (c["时间"], f"赞{c['点赞']}" if c["点赞"] else "") if x)
-                    suffix = f"（{extra}）" if extra else ""
-                    combined = f"{c['用户']}：{text}{suffix}"
-                    lines.append(f"{ci}. {_markdown_text(combined, _budget)}")
+                    lines.append(f"{ci}. {c['用户']}：{text}" + (f"（{extra}）" if extra else ""))
             lines.append("")
-    content = "\n".join(_public_lines(lines, _budget))
+    content = "\n".join(lines)
     _atomic_write(output_path, lambda f: f.write(content), output)
     return os.path.abspath(output_path)
 
@@ -839,7 +711,7 @@ def export_per_video(info_list: list, output_dir: Optional[str] = None, formats:
     返回 (results, skipped)：results 为新导出的路径分组，skipped 为已存在被跳过的路径。
     文件被移走/删除/改名后（路径不存在），会重新保存。
     """
-    info_list, budget = _public_inputs(output, info_list)
+    budget = _budget_for(output, info_list)
     if formats is None: formats = ["json","xlsx","md"]
     if output is not None:
         if (type(formats) is not list or not 1 <= len(formats) <= 3
@@ -872,15 +744,11 @@ def export_per_video(info_list: list, output_dir: Optional[str] = None, formats:
             stem = legacy_stem
         else:
             stem = _build_stem(info)
-        if output is not None:
-            stem = _sanitize_filename(budget.text(stem), 180)
         owner = taken.get(stem)
         if owner is not None and owner != my_id:
             stem = f"{stem}_{_sanitize_filename(my_id, 24) or 'x'}"
         elif owner is None:
             taken[stem] = my_id
-        if output is not None:
-            stem = _sanitize_filename(budget.text(stem), 180)
         # 磁盘同名占位：{stem}.json 属于另一条目（视频ID不同）→ 追加自身ID后缀
         # （分批导出时批内预分配管不到的历史文件）
         jpath = os.path.join(plat_dir, f"{stem}.json")
@@ -889,8 +757,6 @@ def export_per_video(info_list: list, output_dir: Optional[str] = None, formats:
             other = _existing_video_id(jpath, output)
             if other is not None and other != my_id:
                 stem = f"{stem}_{_sanitize_filename(my_id, 24) or 'x'}"
-                if output is not None:
-                    stem = _sanitize_filename(budget.text(stem), 180)
                 jpath = os.path.join(plat_dir, f"{stem}.json")
                 if output is not None:
                     _path(jpath, output)
@@ -1062,9 +928,8 @@ def _write_weibo_comments(info, comments: list, stem: str, plat_dir: str,
     """评论原始数据 + 聊天记录文本落盘（与帖子同目录）。"""
     from toolbox import weibo_comments as wc
     if output is not None:
-        values, budget = _public_inputs(output, [info], budget)
-        info = values[0]
-        comments = budget.safe_comments(comments)
+        budget = _budget_for(output, [info], budget)
+        budget.comment_list(comments)
     meta = {
         "帖子ID": str(info.video_id or ""),
         "标题": info.title or "",
@@ -1074,11 +939,8 @@ def _write_weibo_comments(info, comments: list, stem: str, plat_dir: str,
         "抓取页数": int(pages),
         "评论数": len(comments),
     }
-    document = {"帖子": meta, "评论": comments}
-    if output is not None:
-        document = budget.public_value(document)
     _atomic_write(os.path.join(plat_dir, f"{stem}_comments.json"),
-                  lambda f: json.dump(document,
+                  lambda f: json.dump({"帖子": meta, "评论": comments},
                                       f, ensure_ascii=False, allow_nan=output is None, indent=2), output)
     lines = [
         "# 微博评论聊天记录",
@@ -1099,15 +961,11 @@ def _write_weibo_comments(info, comments: list, stem: str, plat_dir: str,
         suffix = f"（赞{likes}）" if likes else ""
         lines.append(f"{prefix}{wc.comment_user(c)}：{text}{suffix}")
     _atomic_write(os.path.join(plat_dir, f"{stem}_comments.txt"),
-                  lambda f: f.write("\n".join(_public_lines(lines, budget)) + "\n"), output)
+                  lambda f: f.write("\n".join(lines) + "\n"), output)
 
 
 def _write_comments_error(info, stem: str, plat_dir: str, error: str, output=None) -> None:
     """抓取失败留一份说明（不写 _comments.json，下次导出会重试）。"""
-    budget = None
-    if output is not None:
-        values, budget = _public_inputs(output, [info])
-        info = values[0]
     lines = [
         "# 微博评论聊天记录",
         f"帖子：{info.title or info.video_id}",
@@ -1119,15 +977,12 @@ def _write_comments_error(info, stem: str, plat_dir: str, error: str, output=Non
          "可到「Cookie 管理」登录微博后重新导出重试。"),
     ]
     _atomic_write(os.path.join(plat_dir, f"{stem}_comments.txt"),
-                  lambda f: f.write("\n".join(_public_lines(lines, budget)) + "\n"), output)
+                  lambda f: f.write("\n".join(lines) + "\n"), output)
 
 
 def _export_raw_json(info, path: str, output=None, budget=None):
-    values, budget = _public_inputs(output, [info], budget)
-    info = values[0]
+    _budget_for(output, [info], budget)
     raw = info.raw_data if isinstance(info.raw_data, dict) else {}
-    if output is not None:
-        raw = budget.public_value(raw)
     _atomic_write(path, lambda f: json.dump(raw, f, ensure_ascii=False,
                                           allow_nan=output is None, indent=2), output)
 

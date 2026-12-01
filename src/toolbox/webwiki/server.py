@@ -27,11 +27,6 @@ from toolbox.subprocess_guard import ProcessError, run as run_guarded
 from . import config, imgcache, localimages
 
 UI_HINT = "本地资料站"
-_MAX_PROXY_BODY = 4 * 1024 * 1024
-_SAFE_PROXY_HEADERS = frozenset({
-    "cache-control", "etag", "last-modified", "expires", "vary",
-    "content-disposition", "x-local-image", "x-local-cache",
-})
 
 
 class ServerError(RuntimeError):
@@ -240,23 +235,8 @@ class _StaticProxy(BaseHTTPRequestHandler):
         try:
             conn.request("HEAD" if head else "GET", path, headers=headers)
             resp = conn.getresponse()
-            length = resp.getheader("Content-Length")
-            declared_length = None
-            if length is not None:
-                try:
-                    declared_length = int(length)
-                    if not 0 <= declared_length <= _MAX_PROXY_BODY:
-                        raise ValueError
-                except (TypeError, ValueError):
-                    raise ServerError("本地 API 响应超过安全上限") from None
-            body = resp.read(_MAX_PROXY_BODY + 1)
-            if len(body) > _MAX_PROXY_BODY:
-                raise ServerError("本地 API 响应超过安全上限")
-            if not head and declared_length is not None and len(body) != declared_length:
-                raise ServerError("本地 API 响应不完整")
+            body = resp.read()
             ctype = resp.getheader("Content-Type") or "application/octet-stream"
-            if any(char in ctype for char in "\r\n") or len(ctype) > 200:
-                ctype = "application/octet-stream"
             if (cache_hint and resp.status == 200 and body
                     and ctype.startswith("image/")):
                 root, original, size = cache_hint
@@ -266,12 +246,12 @@ class _StaticProxy(BaseHTTPRequestHandler):
                     except OSError:
                         pass
             out = [(key, value) for key, value in resp.getheaders()
-                   if key.lower() in _SAFE_PROXY_HEADERS
-                   and "\r" not in value and "\n" not in value]
+                   if key.lower() not in ("connection", "transfer-encoding",
+                                          "content-length", "content-type")]
             self._send(resp.status, body, ctype, headers=out, head=head)
-        except Exception:  # noqa: BLE001 - 后端未起时给前端一个固定错误
+        except Exception as exc:  # noqa: BLE001 - 后端未起时给前端一个可读错误
             payload = json.dumps(
-                {"detail": "本地 API 未启动或响应不受支持"},
+                {"detail": f"本地 API 未启动或不可用：{exc}"},
                 ensure_ascii=False).encode("utf-8")
             self._send(502, payload, "application/json; charset=utf-8", head=head)
         finally:

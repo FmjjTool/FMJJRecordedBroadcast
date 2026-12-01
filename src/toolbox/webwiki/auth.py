@@ -15,7 +15,6 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-import json
 from pathlib import Path
 
 import httpx
@@ -26,7 +25,6 @@ from . import config, credentials
 
 USER_URL = "https://api.github.com/user"
 TOKEN_PREFIXES = ("ghp_", "github_pat_", "gho_", "ghu_", "ghs_", "ghr_")
-_MAX_USER_RESPONSE_BYTES = 1024 * 1024
 
 
 class AuthError(RuntimeError):
@@ -34,10 +32,10 @@ class AuthError(RuntimeError):
 
 
 def _client(timeout: float = 30) -> httpx.Client:
-    proxy = config.normalize_proxy(config.system_proxy())
+    proxy = config.system_proxy()
     kwargs = {
         "timeout": timeout,
-        "follow_redirects": False,
+        "follow_redirects": True,
         "headers": {
             "Accept": "application/json",
             "User-Agent": "FengMingToolbox-LocalWiki/1.0",
@@ -62,44 +60,23 @@ def fetch_user(token_value: str) -> dict:
         raise AuthError("请填写密码 / Personal Access Token")
     try:
         with _client() as client:
-            with client.stream("GET", USER_URL, headers={
+            resp = client.get(USER_URL, headers={
                 "Authorization": f"Bearer {token_value}",
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
-            }) as resp:
-                if resp.status_code in (301, 302, 303, 307, 308):
-                    raise AuthError("GitHub 用户接口拒绝重定向，已停止操作")
-                content_type = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-                if content_type not in ("application/json", "application/vnd.github+json"):
-                    raise AuthError("GitHub 用户接口返回类型异常")
-                length = resp.headers.get("content-length")
-                if length is not None:
-                    try:
-                        if not 0 <= int(length) <= _MAX_USER_RESPONSE_BYTES:
-                            raise ValueError
-                    except (TypeError, ValueError):
-                        raise AuthError("GitHub 用户接口响应超过安全上限") from None
-                if resp.status_code == 401:
-                    raise AuthError(
-                        "GitHub 拒绝了这组凭据。\n\n"
-                        "GitHub 已停用账户密码登录，密码处必须填写 "
-                        "Personal Access Token（ghp_… / github_pat_…）。\n"
-                        "也可以直接使用本机 Git 凭据中的账户。")
-                if resp.status_code < 200 or resp.status_code >= 300:
-                    raise AuthError("GitHub 用户接口返回异常状态")
-                raw = bytearray()
-                for chunk in resp.iter_bytes(64 * 1024):
-                    raw.extend(chunk)
-                    if len(raw) > _MAX_USER_RESPONSE_BYTES:
-                        raise AuthError("GitHub 用户接口响应超过安全上限")
-                try:
-                    data = json.loads(bytes(raw).decode("utf-8"))
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    raise AuthError("GitHub 用户信息格式异常") from None
+            })
+            if resp.status_code == 401:
+                raise AuthError(
+                    "GitHub 拒绝了这组凭据。\n\n"
+                    "GitHub 已停用账户密码登录，密码处必须填写 "
+                    "Personal Access Token（ghp_… / github_pat_…）。\n"
+                    "也可以直接使用本机 Git 凭据中的账户。")
+            resp.raise_for_status()
+            data = resp.json()
     except AuthError:
         raise
-    except httpx.HTTPError:
-        raise AuthError("获取 GitHub 用户失败，请检查网络或凭据") from None
+    except httpx.HTTPError as exc:
+        raise AuthError(f"获取 GitHub 用户失败：{exc}") from exc
     if not isinstance(data, dict) or not data.get("login"):
         raise AuthError("GitHub 用户信息格式异常")
     return data

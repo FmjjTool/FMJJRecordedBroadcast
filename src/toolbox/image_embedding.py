@@ -11,9 +11,8 @@ from __future__ import annotations
 import os
 import re
 import threading
-import warnings
 import weakref
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -28,11 +27,6 @@ CLIP_MEAN = np.array((0.48145466, 0.4578275, 0.40821073), dtype=np.float32)
 CLIP_STD = np.array((0.26862954, 0.26130258, 0.27577711), dtype=np.float32)
 DEFAULT_SIZE = 224
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
-_MAX_IMAGE_BYTES = 32 * 1024 * 1024
-_MAX_IMAGE_PIXELS = 20_000_000
-_MIN_TARGET_SIZE = 32
-_MAX_TARGET_SIZE = 1024
-_REPARSE_POINT = 0x400
 
 # 发布者固定 revision / SHA-256 未完成验收前，不接受推荐源或任意替换 URL。
 MODEL_DOWNLOAD_URLS = ()
@@ -218,96 +212,27 @@ def _fixed_batch(pixel_input) -> int:
     return 0
 
 
-def _reject_unsafe_image_path(path) -> Path:
-    """Return a stable local image path; reject links, devices and hardlinks."""
-    try:
-        raw = os.fspath(path)
-    except TypeError as exc:
-        raise EmbeddingError("图片路径无效") from exc
-    if not isinstance(raw, (str, bytes)):
-        raise EmbeddingError("图片路径无效")
-    text = os.fsdecode(raw)
-    windows = PureWindowsPath(text)
-    if windows.anchor.startswith("\\\\") or text.startswith(("\\\\.\\", "\\\\?\\", "\\Device\\", "\\??\\")):
-        raise EmbeddingError("图片路径不受支持")
-    candidate = Path(text)
-    if candidate.suffix.lower() not in IMAGE_EXTS:
-        raise EmbeddingError("图片格式不受支持")
-    try:
-        for parent in (candidate, *candidate.parents):
-            if parent.is_symlink() or bool(getattr(parent, "is_junction", lambda: False)()):
-                raise EmbeddingError("图片路径不能包含链接或重解析点")
-        stat = candidate.stat()
-    except EmbeddingError:
-        raise
-    except OSError as exc:
-        raise EmbeddingError("图片文件不可用") from exc
-    if not candidate.is_file() or stat.st_size <= 0:
-        raise EmbeddingError("图片文件不可用")
-    if stat.st_size > _MAX_IMAGE_BYTES:
-        raise EmbeddingError("图片文件过大")
-    if getattr(stat, "st_nlink", 1) != 1:
-        raise EmbeddingError("图片文件不能是硬链接")
-    if getattr(stat, "st_file_attributes", 0) & _REPARSE_POINT:
-        raise EmbeddingError("图片路径不能是重解析点")
-    return candidate
-
-
-def _same_image_identity(before, after) -> bool:
-    fields = ("st_dev", "st_ino", "st_size", "st_mtime_ns")
-    return all(getattr(before, field, None) == getattr(after, field, None) for field in fields)
-
-
 def preprocess_image(path, size: int = DEFAULT_SIZE) -> np.ndarray:
     """单张图片 → CLIP 预处理后的 NCHW float32 数组（3, size, size）。"""
     target = int(size or DEFAULT_SIZE)
-    if not _MIN_TARGET_SIZE <= target <= _MAX_TARGET_SIZE:
-        raise EmbeddingError("图片输入尺寸无效")
-    candidate = _reject_unsafe_image_path(path)
-    source_image = transformed = rgb = resized = cropped = None
     try:
-        before = candidate.stat()
-        with candidate.open("rb") as stream:
-            opened_stat = os.fstat(stream.fileno())
-            if not _same_image_identity(before, opened_stat):
-                raise EmbeddingError("图片文件在读取前发生变化")
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", Image.DecompressionBombWarning)
-                with Image.open(stream) as source_image:
-                    actual_format = str(getattr(source_image, "format", "") or "").lower()
-                    if actual_format not in {"jpeg", "png", "webp", "gif", "bmp"}:
-                        raise EmbeddingError("图片格式不受支持")
-                    width, height = source_image.size
-                    if width <= 0 or height <= 0 or width * height > _MAX_IMAGE_PIXELS:
-                        raise EmbeddingError("图片尺寸超出限制")
-                    source_image.load()
-                    transformed = ImageOps.exif_transpose(source_image)
-                    rgb = transformed.convert("RGB")
-                    scale = target / min(width, height)
-                    resized_size = (max(target, int(round(width * scale))),
-                                    max(target, int(round(height * scale))))
-                    resized = rgb.resize(resized_size, Image.BICUBIC)
-                    left = (resized_size[0] - target) // 2
-                    top = (resized_size[1] - target) // 2
-                    cropped = resized.crop((left, top, left + target, top + target))
-                    array = np.asarray(cropped, dtype=np.float32) / 255.0
-            after_fd = os.fstat(stream.fileno())
-        after = candidate.stat()
-        if not _same_image_identity(before, after_fd) or not _same_image_identity(before, after):
-            raise EmbeddingError("图片文件在读取期间发生变化")
-    except (Image.DecompressionBombError, Image.DecompressionBombWarning) as exc:
-        raise EmbeddingError("图片尺寸超出限制") from exc
+        with Image.open(path) as image:
+            image = ImageOps.exif_transpose(image).convert("RGB")
+            width, height = image.size
+            if width <= 0 or height <= 0:
+                raise EmbeddingError("图片尺寸无效")
+            scale = target / min(width, height)
+            resized = (max(target, int(round(width * scale))),
+                       max(target, int(round(height * scale))))
+            image = image.resize(resized, Image.BICUBIC)
+            left = (resized[0] - target) // 2
+            top = (resized[1] - target) // 2
+            image = image.crop((left, top, left + target, top + target))
+            array = np.asarray(image, dtype=np.float32) / 255.0
     except EmbeddingError:
         raise
     except Exception as exc:  # noqa: BLE001 - 损坏/不支持格式按单张失败
-        raise EmbeddingError(f"无法读取图片：{candidate.name}") from exc
-    finally:
-        for image in (cropped, resized, rgb, transformed):
-            if image is not None and image is not source_image:
-                try:
-                    image.close()
-                except Exception:
-                    pass
+        raise EmbeddingError(f"无法读取图片：{Path(path).name}") from exc
     array = (array - CLIP_MEAN) / CLIP_STD
     return np.transpose(array, (2, 0, 1))
 

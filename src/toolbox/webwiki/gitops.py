@@ -94,7 +94,7 @@ def _run_on_all_channels(log, args: list[str], cwd, token: str,
     failures: list[str] = []
     last: list[str] = []
     for proxy in config.proxy_candidates():
-        label = f"代理 {config.proxy_label(proxy)}" if proxy else "直连"
+        label = f"代理 {proxy}" if proxy else "直连"
         rc, lines = runner.run_stream(
             [config.find_git(), *args], cwd, log,
             env=_git_env(token, proxy), check=False,

@@ -346,13 +346,13 @@ def filter_comments(comments: list, keyword: str = "", user: str = "",
 
 
 def save_raw(comments: list, out_dir: Path, progress=None,
-             task_event=None, threads: int = 4, *, output=None) -> dict:
+             task_event=None, threads: int = 4) -> dict:
     return _cc.save_raw(sys.modules[__name__], comments, out_dir, progress,
-                        task_event=task_event, threads=threads, output=output)
+                        task_event=task_event, threads=threads)
 
 
 def export_comments_png(comments: list, meta: dict, out_path: Path,
-                        progress=None, *, output=None) -> Path:
+                        progress=None) -> Path:
     return _cc.export_comments_png(sys.modules[__name__], comments, meta,
-                                   out_path, progress, output=output)
+                                   out_path, progress)
 
