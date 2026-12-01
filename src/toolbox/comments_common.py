@@ -196,22 +196,48 @@ class _LegacySink:
         self.closed = False
 
     def write(self, data):
-        self.owner.checkpoint()
-        view = memoryview(data).cast("B")
-        end = self.size + view.nbytes
-        if end > self.maximum or self.owner.total + view.nbytes > 512 * 1024 * 1024:
+        try:
+            self.owner.checkpoint()
+            if self.closed or type(data) not in (bytes, bytearray, memoryview):
+                self.owner.failed = True
+                _reject()
+            view = memoryview(data).cast("B")
+            end = self.size + view.nbytes
+            if (end > self.maximum
+                    or self.owner.total + view.nbytes > 512 * 1024 * 1024):
+                self.owner.failed = True
+                _reject()
+            # Charge before the first write; partial/failed writes never refund.
+            self.owner.total += view.nbytes
+            offset = 0
+            while offset < view.nbytes:
+                self.owner.checkpoint()
+                chunk = view[offset:offset + 64 * 1024]
+                count = self.raw.write(chunk)
+                if type(count) is not int or not 0 < count <= chunk.nbytes:
+                    self.owner.failed = True
+                    _reject()
+                offset += count
+            self.raw.flush()
+            self.owner.checkpoint()
+            self.size = end
+            return offset
+        except PrivacyError:
+            self.owner.failed = True
+            raise
+        except BaseException:
             self.owner.failed = True
             _reject()
-        self.owner.total += view.nbytes
-        self.raw.write(view)
-        self.raw.flush()
-        self.size = end
-        return view.nbytes
 
     def close(self):
         if not self.closed:
+            try:
+                self.raw.close()
+            except Exception:
+                self.owner.failed = True
+                self.closed = True
+                _reject()
             self.closed = True
-            self.raw.close()
 
     def flush(self):
         self.owner.checkpoint()
