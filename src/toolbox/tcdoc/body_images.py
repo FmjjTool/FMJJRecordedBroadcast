@@ -677,6 +677,12 @@ def collect_page_images(page, doc: dict, page_id, on_status=None, is_cancelled=N
     _check_cancelled(is_cancelled)
     results, total_bytes = [], 0
     deadline = time.monotonic() + 120
+
+    def check_page_budget(*, before_read=False):
+        if (time.monotonic() > deadline or total_bytes > MAX_PAGE_BYTES
+                or (before_read and total_bytes >= MAX_PAGE_BYTES)):
+            raise ValueError("已达到单页图片采集限额")
+
     for number, source in enumerate(sources, 1):
         _check_cancelled(is_cancelled)
         key = _identity(source)
@@ -684,6 +690,7 @@ def collect_page_images(page, doc: dict, page_id, on_status=None, is_cancelled=N
                 "error": "", "width": 0, "height": 0, "classification": "body-image-v2"}
         _emit(on_status, f"正在保存正文图片 {number}/{len(sources)}")
         try:
+            check_page_budget(before_read=True)
             previous = cache.get(key)
             if (isinstance(previous, dict) and previous.get("classification") == "body-image-v2"
                     and str(previous.get("path") or "").startswith(
@@ -692,7 +699,10 @@ def collect_page_images(page, doc: dict, page_id, on_status=None, is_cancelled=N
                     cached = safe_image_path(previous.get("path"), root)
                     content = cached.read_bytes()
                     _check_cancelled(is_cancelled)
+                    total_bytes += len(content)
+                    check_page_budget()
                     ext, width, height = _inspect_image(content)
+                    check_page_budget()
                     if cached.stem != _sha(content) or cached.suffix != ext:
                         raise ValueError("图片缓存校验失败")
                     item.update(path=cached.relative_to(root).as_posix(), status="downloaded",
@@ -702,8 +712,7 @@ def collect_page_images(page, doc: dict, page_id, on_status=None, is_cancelled=N
                     continue
                 except (ValueError, OSError):
                     browser_identity.check_active()
-            if time.monotonic() > deadline or total_bytes >= MAX_PAGE_BYTES:
-                raise ValueError("已达到单页图片采集限额")
+            check_page_budget(before_read=True)
             url = str(source.get("src") or "")
             content = capture.get(url, is_cancelled) if capture is not None else None
             if content is None:
@@ -711,9 +720,9 @@ def collect_page_images(page, doc: dict, page_id, on_status=None, is_cancelled=N
                            else _http_image(url, is_cancelled))
             _check_cancelled(is_cancelled)
             total_bytes += len(content)
-            if total_bytes > MAX_PAGE_BYTES:
-                raise ValueError("已达到单页图片采集限额")
+            check_page_budget()
             ext, width, height = _inspect_image(content)
+            check_page_budget()
             relative = (folder.relative_to(root) / (_sha(content) + ext)).as_posix()
             target = _scoped_path(relative, root, must_exist=False)
             _check_cancelled(is_cancelled)

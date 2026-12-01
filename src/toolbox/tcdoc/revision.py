@@ -741,6 +741,8 @@ def _write_json_snapshot(doc_key: str, result: dict, db: Path, target: Path) -> 
     """从完整库导出 JSON（增量拉取时也保持全量快照，不会被本次部分数据覆盖）。"""
     with _connection(db) as conn:
         conn.row_factory = sqlite3.Row
+        # 两次查询固定在同一快照，避免并发保存混入新元数据。
+        _sql(conn, "BEGIN")
         rows = [dict(row) for row in _sql(conn,
             "SELECT version, rev, ts_ms, author_uid, author_name, rev_type "
             "FROM revision_rows WHERE doc_key=? ORDER BY ts_ms DESC, rev DESC",

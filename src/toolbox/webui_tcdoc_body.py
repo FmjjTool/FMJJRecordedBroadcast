@@ -120,6 +120,7 @@ def _fetch(doc_key, on_status, is_cancelled):
 def read_image(doc_key: str, page_id: str, image_key: str) -> tuple[bytes, str]:
     """只读取该文档/页面已经登记的图片，不接受客户端文件路径。"""
     from PIL import Image
+    import warnings
     from toolbox.tcdoc import archive, body_images, config
 
     doc = _document(doc_key)
@@ -139,15 +140,21 @@ def read_image(doc_key: str, page_id: str, image_key: str) -> tuple[bytes, str]:
         target = body_images.safe_image_path(str(entry.get("path") or ""))
         if not target.is_file() or not 0 < target.stat().st_size <= MAX_IMAGE_BYTES:
             raise ValueError("图片不存在或大小超出预览限制")
-        data = target.read_bytes()
+        with target.open("rb") as stream:
+            data = stream.read(MAX_IMAGE_BYTES + 1)
         if len(data) > MAX_IMAGE_BYTES:
             raise ValueError("图片大小超出预览限制")
-        with Image.open(BytesIO(data)) as pic:
-            mime = _MIMES.get(str(pic.format or "").upper())
-            if (not mime or min(pic.size) < 1
-                    or pic.width * pic.height > MAX_IMAGE_PIXELS):
-                raise ValueError("图片格式或尺寸不支持预览")
-            pic.verify()
-    except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(data)) as pic:
+                mime = _MIMES.get(str(pic.format or "").upper())
+                if (not mime or min(pic.size) < 1
+                        or pic.width * pic.height > MAX_IMAGE_PIXELS):
+                    raise ValueError("图片格式或尺寸不支持预览")
+                pic.verify()
+            with Image.open(BytesIO(data)) as pic:
+                pic.load()
+    except (OSError, ValueError, Image.DecompressionBombError,
+            Image.DecompressionBombWarning) as exc:
         raise ValueError("本地图片不可用，请重新抓取正文后重试") from exc
     return data, mime

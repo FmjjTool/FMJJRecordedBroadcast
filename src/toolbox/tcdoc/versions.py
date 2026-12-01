@@ -224,6 +224,8 @@ def _image(data: bytes) -> str:
                         or pic.width * pic.height > MAX_IMAGE_PIXELS):
                     raise ValueError
                 pic.verify()
+            with Image.open(io.BytesIO(data)) as pic:
+                pic.load()
         return mime
     except (OSError, ValueError, Image.DecompressionBombError,
             Image.DecompressionBombWarning) as exc:
