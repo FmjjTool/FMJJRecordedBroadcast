@@ -400,12 +400,12 @@ def filter_comments(comments: list, keyword: str = "", user: str = "",
 
 
 def save_raw(comments: list, out_dir: Path, progress=None,
-             task_event=None, threads: int = 4) -> dict:
+             task_event=None, threads: int = 4, *, output=None) -> dict:
     return _cc.save_raw(sys.modules[__name__], comments, out_dir, progress,
-                        task_event=task_event, threads=threads)
+                        task_event=task_event, threads=threads, output=output)
 
 
 def export_comments_png(comments: list, meta: dict, out_path: Path,
-                        progress=None) -> Path:
+                        progress=None, *, output=None) -> Path:
     return _cc.export_comments_png(sys.modules[__name__], comments, meta,
-                                   out_path, progress)
+                                   out_path, progress, output=output)
