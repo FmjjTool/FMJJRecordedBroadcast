@@ -151,13 +151,35 @@ def convert_one_file(
     progress_callback: Callable[[str], None] = None,
     should_stop: Callable[[], bool] = None,
 ) -> ConvertResult:
+    """转换单个文件；Web 用例可传入受控输出目录句柄。"""
+    guard = config.get("_output_guard")
+    if guard is None:
+        return _convert_one_file(src, root, config, progress_callback, should_stop)
+    dst = get_output_path(src, root, config)
+    if dst.parent != guard.path:
+        raise ValueError("输出目录不匹配")
+    try:
+        with guard.file(dst.name):
+            result = ConvertResult(src=src, dst=dst, rel=src.relative_to(root),
+                                   success=True, mode="skip")
+            if progress_callback:
+                progress_callback(f"{result.rel}\n已存在，跳过")
+            return result
+    except FileNotFoundError:
+        pass
+    with guard.temporary(dst.suffix) as temporary:
+        options = dict(config, _guarded_temp=temporary)
+        return _convert_one_file(src, root, options, progress_callback, should_stop)
+
+
+def _convert_one_file(src, root, config, progress_callback=None, should_stop=None):
     """转换单个文件"""
     dst = get_output_path(src, root, config)
     rel = src.relative_to(root)
     
     result = ConvertResult(src=src, dst=dst, rel=rel)
     
-    if dst.exists():
+    if config.get("_guarded_temp") is None and dst.exists():
         result.success = True
         result.mode = "skip"
         if progress_callback:
@@ -165,11 +187,15 @@ def convert_one_file(
         return result
 
     # 独立临时文件既保证真实容器与扩展名一致，也避免删除同名用户视频。
-    fd, tmp_name = tempfile.mkstemp(prefix=f"{dst.stem}.tmp-", suffix=dst.suffix, dir=dst.parent)
-    os.close(fd)
-    tmp = Path(tmp_name)
+    guarded = config.get("_guarded_temp")
+    if guarded is not None:
+        tmp = guarded.path
+    else:
+        fd, tmp_name = tempfile.mkstemp(prefix=f"{dst.stem}.tmp-", suffix=dst.suffix, dir=dst.parent)
+        os.close(fd)
+        tmp = Path(tmp_name)
     
-    if tmp.exists():
+    if tmp.exists() and guarded is None:
         try:
             tmp.unlink()
         except Exception:
@@ -189,12 +215,14 @@ def convert_one_file(
                 progress_callback(f"   第 {attempt} 次重试...")
             time.sleep(config.get("retry_delay_seconds", 1))
         
-        if tmp.exists():
+        if tmp.exists() and guarded is None:
             try:
                 tmp.unlink()
             except Exception:
                 pass
         
+        if guarded is not None:
+            guarded.reset()
         ok, err_type, err_detail = lossless_mux(src, tmp, config, should_stop)
         
         if should_stop and should_stop():
@@ -203,7 +231,7 @@ def convert_one_file(
         
         if ok:
             try:
-                tmp.replace(dst)
+                guarded.publish(dst.name) if guarded is not None else tmp.replace(dst)
             except Exception as e:
                 result.error_type = "重命名失败"
                 result.error_detail = str(e)
@@ -228,12 +256,14 @@ def convert_one_file(
             if progress_callback:
                 progress_callback("   无损失败，转码中...")
             
-            if tmp.exists():
+            if tmp.exists() and guarded is None:
                 try:
                     tmp.unlink()
                 except Exception:
                     pass
             
+            if guarded is not None:
+                guarded.reset()
             ok_enc, err_type_enc, err_detail_enc = encode_video(src, tmp, config, should_stop)
             
             if should_stop and should_stop():
@@ -242,7 +272,7 @@ def convert_one_file(
             
             if ok_enc:
                 try:
-                    tmp.replace(dst)
+                    guarded.publish(dst.name) if guarded is not None else tmp.replace(dst)
                 except Exception as e:
                     result.error_type = "重命名失败"
                     result.error_detail = str(e)
@@ -269,7 +299,7 @@ def convert_one_file(
         result.error_type = err_type
         result.error_detail = err_detail
     
-    if tmp.exists():
+    if tmp.exists() and guarded is None:
         try:
             tmp.unlink()
         except Exception:

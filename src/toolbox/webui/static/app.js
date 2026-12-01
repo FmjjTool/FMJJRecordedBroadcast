@@ -7105,13 +7105,47 @@
       }
 
       function renderConvertPanel() {
+        var convertOptions = overview.convert_options || {};
+        var extension = makeSelect(
+          overview.convert_extensions || [
+            { value: '.mp4', label: 'MP4' },
+            { value: '.mkv', label: 'MKV' },
+            { value: '.mov', label: 'MOV' }
+          ], overview.output_extension || '.mp4');
+        var preserveMetadata = h('input', {
+          type: 'checkbox', checked: convertOptions.preserve_metadata !== false
+        });
+        var preserveTimestamps = h('input', {
+          type: 'checkbox', checked: convertOptions.preserve_timestamps !== false
+        });
+        var enableCache = h('input', {
+          type: 'checkbox', checked: convertOptions.enable_cache !== false
+        });
+        var encodeFallback = h('input', {
+          type: 'checkbox', checked: convertOptions.enable_encode_fallback === true
+        });
         var btn = h('button', { class: 'btn primary', type: 'button' }, '转换选中视频');
+        var clearCacheBtn = h('button', { class: 'btn', type: 'button' }, '清除转换缓存');
         tabHost.appendChild(h('div', { class: 'toolbar' },
           h('span', { class: 'muted small' },
-            '按桌面默认输出格式做无损优先的格式转换；输出到源视频同目录，目标格式相同时跳过。'),
-          h('span', { style: 'flex:1' }), btn));
+            '转换参数只作用于本次任务；输出到源视频同目录，源视频始终保留。'),
+          h('span', { style: 'flex:1' }), clearCacheBtn, btn));
+        tabHost.appendChild(h('div', { class: 'toolbar' },
+          h('span', { class: 'muted small' }, '输出格式'), extension,
+          h('label', { class: 'check small' }, preserveMetadata, ' 保留元数据'),
+          h('label', { class: 'check small' }, preserveTimestamps, ' 保留时间戳')));
+        tabHost.appendChild(h('div', { class: 'toolbar' },
+          h('label', { class: 'check small' }, enableCache, ' 启用转换缓存'),
+          h('label', { class: 'check small' }, encodeFallback, ' 无损失败时转码'),
+          h('span', { class: 'muted small' }, '缓存只记录源文件状态，不删除视频。')));
         var sync = function () {
           btn.disabled = running || selected.size === 0;
+          clearCacheBtn.disabled = running;
+          extension.disabled = running;
+          preserveMetadata.disabled = running;
+          preserveTimestamps.disabled = running;
+          enableCache.disabled = running;
+          encodeFallback.disabled = running;
           btn.textContent = running ? '处理中…' : '转换选中视频';
         };
         actionRefreshers.push(sync);
@@ -7119,7 +7153,26 @@
         btn.addEventListener('click', function () {
           var paths = selectedPaths();
           if (!paths.length) return;
-          runOp('/api/tools/video/convert', { paths: paths }, '转换');
+          runOp('/api/tools/video/convert', {
+            paths: paths,
+            output_extension: extension.value,
+            preserve_metadata: preserveMetadata.checked,
+            preserve_timestamps: preserveTimestamps.checked,
+            enable_cache: enableCache.checked,
+            enable_encode_fallback: encodeFallback.checked
+          }, '转换');
+        });
+        clearCacheBtn.addEventListener('click', function () {
+          if (running || !window.confirm(
+            '清除转换缓存记录？\n\n只删除转换记录，不删除视频文件。')) return;
+          clearCacheBtn.disabled = true;
+          post('/api/tools/video/convert-cache/clear', { confirmed: true }).then(function (data) {
+            toast(data.summary || '转换缓存已清除', 'success');
+          }).catch(function (error) {
+            toast('清除转换缓存失败：' + error.message + '，请重试', 'error');
+          }).then(function () {
+            sync();
+          });
         });
         var rotationSel = makeSelect([
           { value: '0', label: '0°' }, { value: '90', label: '90°' },
@@ -8140,13 +8193,16 @@
 
   function renderSubtitle(host) {
     host.replaceChildren();
+    var resultHost = h('div');
     setLoading(host, '正在读取字幕文件…');
     Promise.all([
       api('/api/tools/subtitle/overview'),
-      api('/api/tools/subtitle/sources?limit=300')
+      api('/api/tools/subtitle/sources?limit=300'),
+      api('/api/tools/subtitle/settings')
     ]).then(function (results) {
       var overview = results[0];
       var sources = results[1];
+      var subtitleSettings = results[2];
       host.replaceChildren();
       if (!overview.has_work_dir) {
         host.appendChild(empty('尚未设置工作目录。请先在桌面端「全局设置」中配置工作目录。'));
@@ -8154,27 +8210,19 @@
       }
       var stats = h('div', { class: 'grid cols-4', style: 'margin-bottom:12px' });
       stats.appendChild(statCard('字幕文件', fmtNumber(sources.total), '工作目录内'));
-      stats.appendChild(statCard('输出位置', overview.output || '-', '与桌面端一致'));
+      var outputStat = statCard('输出位置', subtitleOutputLabel(), '与桌面端一致');
+      stats.appendChild(outputStat);
       stats.appendChild(statCard('已列出', fmtNumber(sources.items.length),
         sources.truncated ? '仅前 300 个' : '全部'));
       stats.appendChild(statCard('转换', '只生成新文件', '同名输出会跳过'));
       host.appendChild(stats);
       host.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
         h('div', { class: 'muted small' }, overview.note || '')));
-      if (!sources.items.length) {
-        host.appendChild(empty('工作目录下没有支持的字幕文件。'));
-        return;
-      }
-
       var selected = state.subtitle.selected;
       var chosen = state.subtitle.formats;
-      var available = (overview.formats || []).map(function (item) { return item.key; });
-      Array.from(chosen).forEach(function (key) {
-        if (available.indexOf(key) < 0) chosen.delete(key);
-      });
-      if (!chosen.size) {
-        (overview.default_formats || []).forEach(function (key) { chosen.add(key); });
-      }
+      var available = (subtitleSettings.formats || []).map(function (item) { return item.key; });
+      chosen.clear();
+      (subtitleSettings.selected_formats || []).forEach(function (key) { chosen.add(key); });
       if (!chosen.size) available.forEach(function (key) { chosen.add(key); });
       var known = new Set(sources.items.map(function (item) { return item.path; }));
       Array.from(selected).forEach(function (path) {
@@ -8183,11 +8231,18 @@
 
       var formatCard = h('div', { class: 'card', style: 'margin-bottom:12px' });
       formatCard.appendChild(h('div', { class: 'row-title', style: 'margin-bottom:8px' }, '输出格式'));
-      (overview.formats || []).forEach(function (item) {
+      var formatBoxes = [];
+      (subtitleSettings.formats || []).forEach(function (item) {
         var box = h('input', { type: 'checkbox', checked: chosen.has(item.key) });
+        formatBoxes.push({ key: item.key, input: box });
         box.addEventListener('change', function () {
           if (box.checked) chosen.add(item.key);
-          else chosen.delete(item.key);
+          else if (chosen.size <= 1) {
+            box.checked = true;
+            toast('请至少保留一种输出格式', 'warning');
+            return;
+          } else chosen.delete(item.key);
+          persistSettings().catch(function () {});
           updateButtons();
         });
         formatCard.appendChild(h('label', {
@@ -8196,22 +8251,40 @@
       });
       host.appendChild(formatCard);
 
+      var sameDir = h('input', {
+        type: 'checkbox', checked: subtitleSettings.use_same_dir === true
+      });
+      var dateFolder = h('input', {
+        type: 'checkbox', checked: subtitleSettings.use_date_folder === true
+      });
+      var settingsStatus = h('span', { class: 'muted small' }, '字幕设置已加载');
+      var locationCard = h('div', { class: 'card', style: 'margin-bottom:12px' },
+        h('div', { class: 'row-title', style: 'margin-bottom:8px' }, '输出位置'),
+        h('div', { class: 'toolbar' },
+          h('label', { class: 'check small' }, sameDir, ' 转换后放到原文件目录'),
+          h('label', { class: 'check small' }, dateFolder, ' 统一导出目录按日期分文件夹'),
+          settingsStatus));
+      host.appendChild(locationCard);
+
       var selectedLabel = h('span', { class: 'muted small' });
       var selectAll = h('input', { type: 'checkbox' });
       var convert = h('button', { class: 'btn primary', type: 'button' }, '转换选中字幕');
       var rescan = h('button', { class: 'btn', type: 'button' }, '刷新');
+      var remove = h('button', { class: 'btn danger', type: 'button' }, '删除选中');
       host.appendChild(h('div', { class: 'toolbar' },
         h('label', { class: 'muted small' }, selectAll, ' 全选'),
-        selectedLabel, h('span', { style: 'flex:1' }), rescan, convert));
+        selectedLabel, h('span', { style: 'flex:1' }), rescan, remove, convert));
 
       var jobHost = h('div');
       var listHost = h('div');
-      var resultHost = h('div');
       host.appendChild(jobHost);
       host.appendChild(listHost);
       host.appendChild(resultHost);
 
       var running = false;
+      var deleting = false;
+      var savingSettings = false;
+      var settingsSave = Promise.resolve();
       var columns = [
         { key: 'name', label: '文件名' },
         { key: 'dir', label: '目录' },
@@ -8220,8 +8293,17 @@
       ];
 
       function updateButtons() {
-        convert.disabled = running || selected.size === 0 || chosen.size === 0;
+        convert.disabled = running || deleting || savingSettings || selected.size === 0 || chosen.size === 0;
         convert.textContent = running ? '转换中…' : '转换选中字幕';
+        remove.disabled = subtitleSettings.can_delete === false || running || deleting || selected.size === 0;
+        remove.textContent = subtitleSettings.can_delete === false ? '选中删除暂不可用' : (deleting ? '移入回收站中…' : '删除选中');
+        remove.title = subtitleSettings.can_delete === false ? '系统回收操作尚未通过文件身份核验' : '';
+        rescan.disabled = running || deleting || savingSettings;
+        sameDir.disabled = running || deleting || savingSettings;
+        dateFolder.disabled = running || deleting || savingSettings;
+        formatBoxes.forEach(function (entry) {
+          entry.input.disabled = running || deleting || savingSettings;
+        });
         selectedLabel.textContent = '已选 ' + selected.size + ' 个 · '
           + chosen.size + ' 种格式';
         selectAll.checked = sources.items.length > 0
@@ -8230,7 +8312,64 @@
           && selected.size < sources.items.length;
       }
 
+      function persistSettings() {
+        if (savingSettings) return settingsSave;
+        var payload = {
+          selected_formats: Array.from(chosen),
+          use_same_dir: sameDir.checked,
+          use_date_folder: dateFolder.checked
+        };
+        savingSettings = true;
+        updateButtons();
+        settingsStatus.textContent = '正在保存设置…';
+        settingsSave = settingsSave.catch(function () {})
+          .then(function () {
+            return post('/api/tools/subtitle/settings', payload);
+          }).then(function (saved) {
+            subtitleSettings = saved;
+            var updatedOutputStat = statCard('输出位置', subtitleOutputLabel(), '与桌面端一致');
+            outputStat.replaceWith(updatedOutputStat);
+            outputStat = updatedOutputStat;
+            settingsStatus.textContent = '字幕设置已保存';
+          }).catch(function (error) {
+            settingsStatus.textContent = '设置保存失败';
+            chosen.clear();
+            (subtitleSettings.selected_formats || []).forEach(function (key) {
+              chosen.add(key);
+            });
+            sameDir.checked = subtitleSettings.use_same_dir === true;
+            dateFolder.checked = subtitleSettings.use_date_folder === true;
+            formatBoxes.forEach(function (entry) {
+              entry.input.checked = chosen.has(entry.key);
+            });
+            toast('字幕设置保存失败：' + error.message, 'error');
+            throw error;
+          }).finally(function () {
+            savingSettings = false;
+            updateButtons();
+          });
+        return settingsSave;
+      }
+
+      function subtitleOutputLabel() {
+        if (subtitleSettings.use_same_dir === true) return '原文件同目录';
+        return subtitleSettings.use_date_folder === true
+          ? '统一导出目录/字幕/日期' : '统一导出目录/字幕';
+      }
+
+      sameDir.addEventListener('change', function () {
+        persistSettings().catch(function () {});
+      });
+      dateFolder.addEventListener('change', function () {
+        persistSettings().catch(function () {});
+      });
+
       function draw() {
+        if (!sources.items.length) {
+          listHost.replaceChildren(empty('工作目录下没有支持的字幕文件。'));
+          updateButtons();
+          return;
+        }
         var rows = sortRows(sources.items, columns, state.subtitle);
         var head = h('tr', null, h('th', { style: 'width:36px' }, ''));
         columns.forEach(function (column) {
@@ -8277,14 +8416,36 @@
         selected.clear();
         renderSubtitle(host);
       });
+      remove.addEventListener('click', function () {
+        if (subtitleSettings.can_delete === false || running || deleting || !selected.size) return;
+        var paths = Array.from(selected);
+        if (!window.confirm('将选中的 ' + paths.length +
+            ' 个字幕文件移入系统回收站？此操作需要从回收站恢复。')) return;
+        deleting = true;
+        updateButtons();
+        post('/api/tools/subtitle/delete', { paths: paths, confirmed: true })
+          .then(function (data) {
+            deleting = false;
+            selected.clear();
+            toast(data.summary || '字幕删除处理完成',
+              data.failed && data.failed.length ? 'warning' : 'success');
+            renderSubtitle(host);
+          }).catch(function (error) {
+            deleting = false;
+            updateButtons();
+            toast('字幕删除失败：' + error.message, 'error');
+          });
+      });
       convert.addEventListener('click', function () {
         if (!selected.size || !chosen.size || running) return;
         var paths = Array.from(selected);
         var formats = Array.from(chosen);
         running = true;
         updateButtons();
-        post('/api/tools/subtitle/convert', {
-          paths: paths, formats: formats
+        persistSettings().then(function () {
+          return post('/api/tools/subtitle/convert', {
+            paths: paths, formats: formats
+          });
         }).then(function (data) {
           watchJob(jobHost, data.job, function (job) {
             running = false;

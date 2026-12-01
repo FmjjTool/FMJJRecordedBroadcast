@@ -472,6 +472,30 @@ def load_convert_config() -> Dict[str, Any]:
     return merged
 
 
+def _config_document_readonly() -> Dict[str, Any]:
+    """固定 config.json 的原生只读快照；不调用旧定位器或迁移入口。"""
+    from .convert_cache_store import config_readonly_probe
+
+    with open_config_readonly_snapshot(config_readonly_probe) as document:
+        return document
+
+
+def load_convert_config_readonly() -> Dict[str, Any]:
+    """安全读取已存在设置，沿用转换默认值及顶层覆盖语义。"""
+    data = _config_document_readonly()
+    user = data.get("convert", {})
+    if type(user) is not dict:
+        raise ValueError("config_invalid")
+    merged = DEFAULT_CONVERT_CONFIG_DICT.copy()
+    for key, value in user.items():
+        if key in merged:
+            merged[key] = value
+    for key in ("work_dir", "subtitle_formats"):
+        if key in data:
+            merged[key] = data[key]
+    return merged
+
+
 def save_convert_config(config: Dict[str, Any]):
     data = _read_json(_cfg_path())
     data["convert"] = {k: v for k, v in config.items()
@@ -493,6 +517,41 @@ def save_convert_cache(cache: Dict[str, Any]):
     data = _read_json(_cache_path())
     data["convert_cache"] = cache
     _write_json(_cache_path(), data)
+
+
+@contextmanager
+def convert_cache_transaction():
+    """转换缓存的显式安全事务；旧调用者仍保留既有读写行为。
+
+    目录优先级由本 owner 提供，专用存储层逐级 no-follow 打开并持锁。
+    不调用 get_config_dir()，不探写未经核验的目录，不接触配置或凭据。
+    生命周期内同时持有线程锁与进程锁，保存失败或读回不一致必须抛出。
+    """
+    from .convert_cache_store import open_convert_cache_transaction
+
+    root = (Path(sys.executable).parent if getattr(sys, "frozen", False)
+            else Path(__file__).parent.parent.parent)
+    appdata = os.environ.get("APPDATA")
+    base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+    with open_convert_cache_transaction(
+            root / "config", base / "FengMingToolbox" / "config") as session:
+        yield session
+
+
+def save_subtitle_config_settings(formats, same_dir, date_folder):
+    """只原子保存字幕格式及两个开关；不经旧配置整份尽力写入入口。
+
+    专用存储只打开 config.json，锁定固定目标、拒绝链接并读回验证，
+    其余字段原样保留；不打开任何账户、登录快照或凭据存储。
+    """
+    from .convert_cache_store import save_subtitle_settings
+
+    root = (Path(sys.executable).parent if getattr(sys, "frozen", False)
+            else Path(__file__).parent.parent.parent)
+    appdata = os.environ.get("APPDATA")
+    base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+    save_subtitle_settings(root / "config", base / "FengMingToolbox" / "config",
+                           formats, same_dir, date_folder)
 
 
 # ==================== 重命名配置 ====================
@@ -675,6 +734,24 @@ EXPORT_CATEGORIES = {
     "weibo_chaohua": "微博超话",
     "livestream_summary": "直播总结",
 }
+
+
+def get_export_subdir_path(category: str) -> Path:
+    """只返回已有分类路径；不建目录、探写或触发旧布局迁移。
+
+    保存的统一导出位置与默认位置沿用 owner 的只读优先级，实际打开与
+    创建由调用方在核验目录边界后完成。未知分类失败拒绝，不回退根目录。
+    """
+    if not isinstance(category, str) or category not in EXPORT_CATEGORIES:
+        raise ValueError("unknown_export_category")
+    data = _config_document_readonly()
+    directory = data.get("export_dir", "")
+    if type(directory) is not str:
+        raise ValueError("config_invalid")
+    root = (Path(sys.executable).parent if getattr(sys, "frozen", False)
+            else Path(__file__).parent.parent.parent)
+    export = Path(directory) if directory else root / "download"
+    return export / EXPORT_CATEGORIES[category]
 
 
 def get_export_subdir(category: str) -> Path:

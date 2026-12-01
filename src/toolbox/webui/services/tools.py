@@ -46,6 +46,21 @@ class ToolService:
     def subtitle_overview(self) -> dict:
         return webui_tools.subtitle_overview()
 
+    def subtitle_settings(self) -> dict:
+        from toolbox import webui_subtitle
+        return webui_subtitle.settings()
+
+    def save_subtitle_settings(self, payload: dict) -> dict:
+        from toolbox import webui_subtitle
+        return webui_subtitle.save_settings(payload)
+
+    def delete_subtitles(self, payload: dict) -> dict:
+        from toolbox import webui_subtitle
+        if type(payload) is not dict:
+            raise ValueError("删除请求格式不正确")
+        return webui_subtitle.delete_selected(
+            payload.get("paths"), confirmed=payload.get("confirmed"))
+
     def subtitle_sources(self, limit: int = 200) -> dict:
         return webui_tools.list_subtitle_sources(limit)
 
@@ -191,15 +206,27 @@ class ToolService:
     def start_video_convert(self, payload: dict) -> dict:
         if self._jobs is None:
             raise ValueError("任务服务不可用")
+        if type(payload) is not dict:
+            raise ValueError("转换请求格式不正确")
         paths = payload.get("paths") or []
         if not isinstance(paths, list) or not paths:
             raise ValueError("请选择要转换的视频")
+        option_keys = (
+            "output_extension", "preserve_metadata",
+            "preserve_timestamps", "enable_cache",
+            "enable_encode_fallback",
+        )
+        unknown = set(payload) - {"paths", *option_keys}
+        if unknown:
+            raise ValueError("包含不支持的转换参数")
+        options = {key: payload[key] for key in option_keys if key in payload}
+        options = webui_tools.validate_video_convert_options(options)
         job = self._jobs.submit(
             "video_convert",
-            lambda task: self._video_job(task, paths))
+            lambda task: self._video_job(task, paths, options))
         return {"job": job.id}
 
-    def _video_job(self, job, paths) -> dict:
+    def _video_job(self, job, paths, options) -> dict:
         def progress(done: int, total: int, name: str) -> None:
             job.update(f"正在转换 {done}/{total}: {name}",
                        done / total if total else None)
@@ -209,9 +236,15 @@ class ToolService:
 
         try:
             return webui_tools.convert_videos(
-                paths, on_progress=progress, is_cancelled=cancelled)
+                paths, options=options, on_progress=progress,
+                is_cancelled=cancelled)
         except webui_tools.ToolCancelled as exc:
             raise JobCancelled(str(exc)) from exc
+
+    def clear_video_convert_cache(self, payload: dict) -> dict:
+        if type(payload) is not dict or set(payload) != {"confirmed"} or payload["confirmed"] is not True:
+            raise ValueError("请确认后再清除转换缓存")
+        return webui_tools.clear_convert_cache()
 
     def start_video_compress(self, payload: dict) -> dict:
         if self._jobs is None:

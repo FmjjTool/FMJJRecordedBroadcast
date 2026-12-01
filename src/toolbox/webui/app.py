@@ -819,8 +819,11 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
         req.q_int("limit", 200, 1, 500)))
 
     def start_video_convert(req):
-        return tool_service.start_video_convert(dict(req.json or {}))
+        return tool_service.start_video_convert(req.json)
     server.post("/api/tools/video/convert", start_video_convert)
+
+    server.post("/api/tools/video/convert-cache/clear",
+                lambda req: tool_service.clear_video_convert_cache(req.json))
 
     def start_video_compress(req):
         return tool_service.start_video_compress(dict(req.json or {}))
@@ -903,6 +906,17 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
 
     server.get("/api/tools/subtitle/overview",
                lambda req: tool_service.subtitle_overview())
+    server.get("/api/tools/subtitle/settings",
+               lambda req: tool_service.subtitle_settings())
+
+    def save_subtitle_settings(req):
+        return tool_service.save_subtitle_settings(req.json)
+    server.post("/api/tools/subtitle/settings", save_subtitle_settings)
+
+    def delete_subtitles(req):
+        return tool_service.delete_subtitles(req.json)
+    server.post("/api/tools/subtitle/delete", delete_subtitles)
+
     server.get("/api/tools/subtitle/sources",
                lambda req: tool_service.subtitle_sources(
                    req.q_int("limit", 200, 1, 500)))

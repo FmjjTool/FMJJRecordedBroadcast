@@ -12,7 +12,7 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack, nullcontext
 import hashlib
 import json
 import os
@@ -24,7 +24,12 @@ import time
 from pathlib import Path, PureWindowsPath
 
 from toolbox import audio_engine
-from toolbox.config_manager import get_export_subdir, load_convert_config
+from toolbox.config_manager import (
+    get_export_subdir, get_export_subdir_path, load_convert_config,
+    load_convert_config_readonly,
+    convert_cache_transaction,
+)
+from toolbox.media_file_guard import locked_directory, validate_relative_paths, valid_name
 from toolbox.date_folders import today_str
 from toolbox.subtitle_engine import SubtitleConverter
 from toolbox.utils import VIDEO_EXTS
@@ -52,6 +57,14 @@ _COMPRESS_RESOLUTIONS = (
     ("854x480", "854x480"),
 )
 _MAX_CUT_SEGMENTS = 50
+_VIDEO_CONVERT_EXTENSIONS = (".mp4", ".mkv", ".mov")
+_VIDEO_CONVERT_OPTION_KEYS = {
+    "output_extension",
+    "preserve_metadata",
+    "preserve_timestamps",
+    "enable_cache",
+    "enable_encode_fallback",
+}
 
 
 class ToolCancelled(Exception):
@@ -131,9 +144,9 @@ def extract_audio(rel_paths, all_tracks: bool = False, on_progress=None,
 
 
 def subtitle_overview() -> dict:
-    root = _work_root()
+    cfg = load_convert_config_readonly()
+    root = _work_root(cfg)
     files = _scan_by_exts(root, _SUBTITLE_EXTS)
-    cfg = load_convert_config()
     configured = [fmt for fmt in (cfg.get("subtitle_formats") or [])
                   if fmt in _SUBTITLE_FORMAT_LABELS]
     if not configured:
@@ -153,7 +166,7 @@ def subtitle_overview() -> dict:
 
 
 def list_subtitle_sources(limit: int = 200) -> dict:
-    root = _work_root()
+    root = _work_root(load_convert_config_readonly())
     if root is None:
         raise ValueError("尚未设置工作目录，请先在桌面端全局设置中配置")
     limit = max(1, min(500, int(limit)))
@@ -166,72 +179,110 @@ def list_subtitle_sources(limit: int = 200) -> dict:
 
 def convert_subtitles(rel_paths, formats, on_progress=None,
                       is_cancelled=None) -> dict:
-    root = _work_root()
+    cfg = load_convert_config_readonly()
+    root = _work_root(cfg)
     if root is None:
         raise ValueError("尚未设置工作目录，请先在桌面端全局设置中配置")
-    chosen = [str(item) for item in (formats or [])
-              if str(item) in _SUBTITLE_FORMAT_LABELS]
-    if not chosen:
+    if (type(formats) is not list or not 0 < len(formats) <= 5
+            or any(type(fmt) is not str or fmt not in _SUBTITLE_FORMAT_LABELS for fmt in formats)):
         raise ValueError("请至少选择一种输出格式")
-    raw = [str(item or "").strip() for item in (rel_paths or [])]
-    raw = [item for item in raw if item][:_MAX_TASK_FILES]
-    if not raw:
-        raise ValueError("请选择要转换的字幕文件")
-    paths = [_resolve_subtitle(root, rel) for rel in raw]
-    cfg = load_convert_config()
-    same_dir = bool(cfg.get("subtitle_use_same_dir", True))
-    output_dir = None
-    if not same_dir:
-        output_dir = get_export_subdir("subtitle")
-        if cfg.get("subtitle_use_date_folder"):
-            output_dir = output_dir / today_str()
-        output_dir.mkdir(parents=True, exist_ok=True)
+    chosen = list(dict.fromkeys(formats))
+    raw = validate_relative_paths(rel_paths, _MAX_TASK_FILES)
+    paths = [root / rel for rel in raw]
+    if any(path.suffix.lower() not in _SUBTITLE_EXTS for path in paths):
+        raise ValueError("不是支持的字幕文件")
+    same_dir = cfg.get("subtitle_use_same_dir", True)
+    dated = cfg.get("subtitle_use_date_folder", False)
+    if type(same_dir) is not bool or type(dated) is not bool:
+        raise ValueError("字幕输出设置无效")
     converter = SubtitleConverter()
     results = []
     ok = 0
-    for index, path in enumerate(paths, 1):
-        if is_cancelled and is_cancelled():
-            raise ToolCancelled("任务已取消")
-        rel = _rel(root, path)
-        try:
-            content = path.read_bytes()
-            result = converter.convert_file(path.name, content, chosen)
-            if not result.get("success"):
-                raise RuntimeError(result.get("message") or "转换失败")
-            outputs = []
-            skipped = []
-            for item in result.get("output_files") or []:
-                target = (path.parent if same_dir else output_dir) / item["filename"]
-                if target.resolve() == path.resolve():
-                    skipped.append(item["filename"])
-                    continue
-                target.parent.mkdir(parents=True, exist_ok=True)
-                payload = item.get("content")
-                if isinstance(payload, str):
-                    target.write_text(payload, encoding="utf-8")
-                else:
-                    target.write_bytes(payload or b"")
-                outputs.append(target.name)
-            results.append({"file": rel, "ok": True, "outputs": outputs,
-                            "skipped": skipped})
-            ok += 1
-        except Exception as exc:
-            results.append({"file": rel, "ok": False, "error": str(exc)[:300]})
-        if on_progress:
-            on_progress(index, len(paths), rel)
+    with ExitStack() as stack:
+        stack.enter_context(locked_directory(root))
+        parents, streams = {}, []
+        for path in paths:
+            key = os.path.normcase(str(path.parent))
+            if key not in parents:
+                parents[key] = stack.enter_context(locked_directory(path.parent))
+            stream = stack.enter_context(parents[key].file(path.name))
+            if os.fstat(stream.fileno()).st_size > 16 * 1024 * 1024:
+                raise ValueError("单个字幕文件不能超过 16 MiB")
+            streams.append(stream)
+        output = None
+        if not same_dir:
+            directory = get_export_subdir_path("subtitle")
+            if dated:
+                directory = directory / today_str()
+            output = stack.enter_context(locked_directory(directory, create=True))
+        for index, (path, stream) in enumerate(zip(paths, streams), 1):
+            if is_cancelled and is_cancelled():
+                raise ToolCancelled("任务已取消")
+            rel, outputs, skipped = _rel(root, path), [], []
+            try:
+                content = stream.read(16 * 1024 * 1024 + 1)
+                if len(content) > 16 * 1024 * 1024:
+                    raise ValueError("字幕超过大小限制")
+                result = converter.convert_file(path.name, content, chosen)
+                if not result.get("success"):
+                    raise ValueError("字幕内容无法转换")
+                files = result.get("output_files")
+                if type(files) is not list or not 0 < len(files) <= 5:
+                    raise ValueError("字幕转换输出无效")
+                prepared = []
+                total = 0
+                for item in files:
+                    name, data = item.get("filename"), item.get("content")
+                    if not valid_name(name):
+                        raise ValueError("字幕输出文件名无效")
+                    if type(data) is str:
+                        data = data.encode("utf-8")
+                    if type(data) is not bytes:
+                        raise ValueError("字幕转换内容无效")
+                    total += len(data)
+                    if total > 32 * 1024 * 1024:
+                        raise ValueError("字幕输出超过大小限制")
+                    prepared.append((name, data))
+                destination = parents[os.path.normcase(str(path.parent))] if same_dir else output
+                for name, data in prepared:
+                    if is_cancelled and is_cancelled():
+                        raise ToolCancelled("任务已取消")
+                    try:
+                        destination.publish_bytes(name, data, 32 * 1024 * 1024)
+                        outputs.append(name)
+                    except FileExistsError:
+                        skipped.append(name)
+                results.append({"file": rel, "ok": True, "outputs": outputs, "skipped": skipped})
+                ok += 1
+            except ToolCancelled:
+                raise
+            except Exception:
+                results.append({"file": rel, "ok": False, "outputs": outputs,
+                                "error": "字幕转换或输出失败；已生成的文件保留，请刷新核对"})
+            if on_progress:
+                on_progress(index, len(paths), rel)
     return {"summary": f"完成 {ok}/{len(paths)} 个文件",
             "results": results, "ok": ok, "failed": len(paths) - ok}
 
 
 def video_overview() -> dict:
-    root = _work_root()
+    root = _work_root(load_convert_config_readonly())
     files = _scan_videos(root)
-    cfg = load_convert_config()
-    ext = str(cfg.get("output_extension") or ".mp4").lower()
+    options = validate_video_convert_options()
     return {
         "has_work_dir": bool(root),
         "work_dir": root.name if root else "",
-        "output_extension": ext,
+        "output_extension": options["output_extension"],
+        "convert_extensions": [
+            {"value": ext, "label": ext.upper().lstrip(".")}
+            for ext in _VIDEO_CONVERT_EXTENSIONS
+        ],
+        "convert_options": {
+            key: options[key] for key in (
+                "preserve_metadata", "preserve_timestamps",
+                "enable_cache", "enable_encode_fallback",
+            )
+        },
         "files": len(files),
         "limited": len(files) >= _MAX_FILES,
         "note": "只生成新文件，不删除、不改写源视频；压缩 / 截图输出到源视频同目录，"
@@ -267,7 +318,7 @@ def video_overview() -> dict:
 
 
 def list_video_sources(limit: int = 200) -> dict:
-    root = _work_root()
+    root = _work_root(load_convert_config_readonly())
     if root is None:
         raise ValueError("尚未设置工作目录，请先在桌面端全局设置中配置")
     limit = max(1, min(500, int(limit)))
@@ -278,45 +329,144 @@ def list_video_sources(limit: int = 200) -> dict:
             "note": "只列出工作目录下的视频文件。"}
 
 
-def convert_videos(rel_paths, on_progress=None, is_cancelled=None) -> dict:
-    """批量格式转换（无损优先，按桌面转换配置；强制同目录、不删源）。"""
-    from toolbox.convert_engine import convert_one_file
+def validate_video_convert_options(options=None) -> dict:
+    """校验 Web 可覆盖的转换选项，并返回受限的规范值。
 
-    root = _work_root()
+    WebUI 只允许修改桌面转换配置中的安全表现选项；输出目录和删源策略
+    永远由本中间层固定，不能通过请求体覆盖。
+    """
+    cfg = dict(load_convert_config_readonly())
+    if options is None:
+        options = {}
+    if type(options) is not dict:
+        raise ValueError("转换参数格式无效")
+    unknown = set(options) - _VIDEO_CONVERT_OPTION_KEYS
+    if unknown:
+        raise ValueError("包含不支持的转换参数")
+
+    output_extension = options.get(
+        "output_extension", cfg.get("output_extension", ".mp4"))
+    if type(output_extension) is not str:
+        raise ValueError("输出格式无效")
+    output_extension = output_extension.strip().lower()
+    if output_extension not in _VIDEO_CONVERT_EXTENSIONS:
+        raise ValueError("不支持的输出格式")
+
+    values = {"output_extension": output_extension}
+    for key, default in (
+        ("preserve_metadata", True),
+        ("preserve_timestamps", True),
+        ("enable_cache", True),
+        ("enable_encode_fallback", False),
+    ):
+        value = options.get(key, cfg.get(key, default))
+        if type(value) is not bool:
+            raise ValueError("转换参数必须是布尔值")
+        values[key] = value
+    return values
+
+
+def clear_convert_cache() -> dict:
+    """清空转换记录；不删除、不改写任何视频文件。"""
+    try:
+        with convert_cache_transaction() as session:
+            session.save({})
+    except Exception:
+        raise ValueError("转换缓存正在使用或无法安全清除，请稍后重试") from None
+    return {
+        "cleared": True,
+        "summary": "转换缓存已清除（只清除记录，不删除视频）",
+    }
+
+
+@contextmanager
+def _video_cache_session():
+    from toolbox.convert_cache_store import ConvertCacheBusyError, ConvertCacheError
+    try:
+        with convert_cache_transaction() as session:
+            yield session
+    except ConvertCacheBusyError:
+        raise ValueError("转换缓存正在使用，请稍后重试") from None
+    except ConvertCacheError:
+        raise ValueError("转换缓存读写失败；已生成的文件保留，请刷新核对后重试") from None
+
+
+def convert_videos(rel_paths, options=None, on_progress=None,
+                   is_cancelled=None) -> dict:
+    """批量格式转换（无损优先；Web 强制同目录、不删源）。"""
+    from toolbox.convert_engine import (
+        convert_one_file, get_output_path, is_convert_cached,
+        update_convert_cache,
+    )
+
+    cfg = dict(load_convert_config_readonly())
+    root = _work_root(cfg)
     if root is None:
         raise ValueError("尚未设置工作目录，请先在桌面端全局设置中配置")
-    raw = [str(item or "").strip() for item in (rel_paths or [])]
-    raw = [item for item in raw if item][:_MAX_TASK_FILES]
-    if not raw:
-        raise ValueError("请选择要转换的视频")
-    paths = [_resolve(root, rel) for rel in raw]
-    cfg = dict(load_convert_config())
+    raw = validate_relative_paths(rel_paths, _MAX_TASK_FILES)
+    paths = [root / rel for rel in raw]
+    if any(path.suffix.lower() not in VIDEO_EXTS for path in paths):
+        raise ValueError("不是支持的视频文件")
+    cfg.update(validate_video_convert_options(options))
     cfg["output_dir"] = ""
     cfg["delete_source_after_success"] = False
-    cfg["preserve_timestamps"] = True
     results = []
     ok = 0
-    for index, path in enumerate(paths, 1):
-        if is_cancelled and is_cancelled():
-            raise ToolCancelled("任务已取消")
-        rel = _rel(root, path)
-        result = convert_one_file(
-            path, root, cfg,
-            should_stop=lambda: bool(is_cancelled and is_cancelled()))
-        if getattr(result, "interrupted", False):
-            raise ToolCancelled("任务已取消")
-        success = bool(getattr(result, "success", False))
-        results.append({
-            "file": rel,
-            "ok": success,
-            "mode": getattr(result, "mode", "") or "",
-            "output": getattr(getattr(result, "dst", None), "name", "") or "",
-            "error": (getattr(result, "error_detail", "") or
-                      getattr(result, "error_type", "") or ""),
-        })
-        ok += 1 if success else 0
-        if on_progress:
-            on_progress(index, len(paths), rel)
+    with ExitStack() as stack:
+        stack.enter_context(locked_directory(root))
+        guards = {}
+        for path in paths:
+            key = os.path.normcase(str(path.parent))
+            if key not in guards:
+                guards[key] = stack.enter_context(locked_directory(path.parent))
+            parent = guards[key]
+            stack.enter_context(parent.file(path.name))
+            parent.check(get_output_path(path, root, cfg).name, missing_ok=True)
+        session = stack.enter_context(_video_cache_session() if cfg["enable_cache"] else nullcontext())
+        cache = session.load() if session else {}
+        for index, path in enumerate(paths, 1):
+            if is_cancelled and is_cancelled():
+                raise ToolCancelled("任务已取消")
+            rel = _rel(root, path)
+            dst = get_output_path(path, root, cfg)
+            parent = guards[os.path.normcase(str(path.parent))]
+            cfg["_output_guard"] = parent
+            cached = False
+            if cfg["enable_cache"] and is_convert_cached(cache, path):
+                try:
+                    with parent.file(dst.name):
+                        cached = True
+                except FileNotFoundError:
+                    pass
+            if cached:
+                results.append({
+                    "file": rel, "ok": True, "mode": "cache",
+                    "output": dst.name, "error": "",
+                })
+                ok += 1
+                if on_progress:
+                    on_progress(index, len(paths), rel)
+                continue
+            result = convert_one_file(
+                path, root, cfg,
+                should_stop=lambda: bool(is_cancelled and is_cancelled()))
+            if getattr(result, "interrupted", False):
+                raise ToolCancelled("任务已取消")
+            success = bool(getattr(result, "success", False))
+            results.append({
+                "file": rel,
+                "ok": success,
+                "mode": getattr(result, "mode", "") or "",
+                "output": getattr(getattr(result, "dst", None), "name", "") or "",
+                "error": (getattr(result, "error_detail", "") or
+                          getattr(result, "error_type", "") or "") and "转换失败，请检查文件或转换组件",
+            })
+            ok += 1 if success else 0
+            if cfg["enable_cache"]:
+                update_convert_cache(cache, path, success, getattr(result, "dst", None))
+                session.save(cache)
+            if on_progress:
+                on_progress(index, len(paths), rel)
     return {"summary": f"完成 {ok}/{len(paths)} 个文件",
             "results": results, "ok": ok, "failed": len(paths) - ok}
 
@@ -3443,8 +3593,9 @@ def _paths_nested(a: Path, b: Path) -> bool:
     return common == str(a.resolve()) or common == str(b.resolve())
 
 
-def _work_root() -> Path | None:
-    text = str(load_convert_config().get("work_dir") or "").strip()
+def _work_root(config=None) -> Path | None:
+    cfg = load_convert_config() if config is None else config
+    text = str(cfg.get("work_dir") or "").strip()
     if not text:
         return None
     root = Path(text)
