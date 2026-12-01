@@ -27,7 +27,9 @@ from toolbox.output_privacy import (
 _MAX_COMMENT_IMAGE_BYTES = 8 * 1024 * 1024
 _MAX_COMMENT_TOTAL_IMAGE_BYTES = 64 * 1024 * 1024
 _MAX_COMMENT_IMAGE_PIXELS = 16_777_216
+_MAX_COMMENT_TOTAL_IMAGE_PIXELS = 40_000_000
 _MAX_COMMENT_IMAGES = 256
+_MAX_COMMENT_ITEMS = 1000
 _MIN_COMMENT_IMAGE_BYTES = 500
 _COMMENT_IMAGE_FORMATS = {"jpeg", "png", "webp"}
 _SAFE_COMPONENT = re.compile(r'^[^\x00-\x1f\x7f/\\:<>"|?*]{1,180}$')
@@ -53,6 +55,57 @@ def _safe_component(value: object) -> str:
             or text.endswith((".", " "))):
         _reject()
     return text
+
+
+class _ImageBudget:
+    """One invocation-wide image count/bytes/pixels budget."""
+
+    def __init__(self, expected: int):
+        if type(expected) is not int or expected < 0 or expected > _MAX_COMMENT_IMAGES:
+            _reject()
+        self.expected = expected
+        self.seen = 0
+        self.reserved_bytes = 0
+        self.bytes = 0
+        self.pixels = 0
+        self.failed = False
+        self._lock = threading.Lock()
+
+    def reject(self):
+        self.failed = True
+        _reject()
+
+    def reserve(self):
+        with self._lock:
+            if self.failed or self.seen >= self.expected:
+                self.reject()
+            if (self.reserved_bytes + _MAX_COMMENT_IMAGE_BYTES
+                    > _MAX_COMMENT_TOTAL_IMAGE_BYTES):
+                self.reject()
+            self.seen += 1
+            self.reserved_bytes += _MAX_COMMENT_IMAGE_BYTES
+            return _MAX_COMMENT_IMAGE_BYTES
+
+    def release(self, reservation: int):
+        with self._lock:
+            self.reserved_bytes = max(0, self.reserved_bytes - reservation)
+
+    def settle(self, reservation: int, actual: int):
+        with self._lock:
+            if (self.failed or type(actual) is not int or actual < 0
+                    or actual > reservation
+                    or self.bytes + actual > _MAX_COMMENT_TOTAL_IMAGE_BYTES):
+                self.reject()
+            self.reserved_bytes = max(0, self.reserved_bytes - reservation)
+            self.bytes += actual
+
+    def add_pixels(self, pixels: int):
+        with self._lock:
+            if (self.failed or type(pixels) is not int or pixels <= 0
+                    or pixels > _MAX_COMMENT_IMAGE_PIXELS
+                    or self.pixels + pixels > _MAX_COMMENT_TOTAL_IMAGE_PIXELS):
+                self.reject()
+            self.pixels += pixels
 
 
 class _LegacyCapability:
@@ -154,7 +207,15 @@ class _LegacyCapability:
             info = source.lstat()
             if identity != (info.st_dev, info.st_ino):
                 raise OSError
-            os.replace(source, target)
+            if overwrite:
+                os.replace(source, target)
+            elif os.name == "nt":
+                # Windows rename is atomic and refuses a raced existing target.
+                os.rename(source, target)
+            else:
+                # POSIX has no portable rename-no-replace primitive here.
+                os.link(source, target)
+                os.unlink(source)
             self._owned.pop(source, None)
             self._owned[target] = identity
         except OSError:
@@ -274,9 +335,11 @@ def _safe_image_url(url: str) -> bool:
     return True
 
 
-def _read_comment_image(url: str, *, platform: str, output=None) -> bytes | None:
+def _read_comment_image(url: str, *, platform: str, output=None,
+                        budget: _ImageBudget | None = None) -> bytes | None:
     if not _safe_image_url(url):
         return None
+    reservation = budget.reserve() if budget is not None else None
     try:
         from toolbox.recording_cover_http import fetch_cover
         payload = fetch_cover(
@@ -284,33 +347,48 @@ def _read_comment_image(url: str, *, platform: str, output=None) -> bytes | None
             cancelled=(output.checkpoint if output is not None else None))
         if not payload or len(payload) < _MIN_COMMENT_IMAGE_BYTES \
                 or len(payload) > _MAX_COMMENT_IMAGE_BYTES:
+            if budget is not None:
+                budget.release(reservation)
             return None
         from PIL import Image
         with Image.open(io.BytesIO(payload)) as image:
             if str(getattr(image, "format", "") or "").lower() not in _COMMENT_IMAGE_FORMATS:
+                if budget is not None:
+                    budget.release(reservation)
                 return None
             if image.width <= 0 or image.height <= 0 \
                     or image.width * image.height > _MAX_COMMENT_IMAGE_PIXELS:
+                if budget is not None:
+                    budget.release(reservation)
                 return None
+            if budget is not None:
+                budget.settle(reservation, len(payload))
+                budget.add_pixels(image.width * image.height)
             image.load()
         return payload
     except Exception:
+        if budget is not None and budget.failed:
+            raise
         if output is not None and getattr(output, "failed", False):
             raise
+        if budget is not None and reservation is not None:
+            budget.release(reservation)
         return None
 
 
-def _http_img(be, url: str, output=None):
+def _http_img(be, url: str, output=None, budget: _ImageBudget | None = None):
     """下载并打开图片；失败返回 None。"""
     try:
-        payload = _read_comment_image(url, platform=_platform(be), output=output)
+        payload = _read_comment_image(
+            url, platform=_platform(be), output=output, budget=budget)
         if payload is None:
             return None
         from PIL import Image, ImageOps
         with Image.open(io.BytesIO(payload)) as source:
             return ImageOps.exif_transpose(source).convert("RGB").copy()
     except Exception:
-        if output is not None and getattr(output, "failed", False):
+        if ((output is not None and getattr(output, "failed", False))
+                or (budget is not None and budget.failed)):
             raise
         pass
     return None
@@ -409,6 +487,56 @@ def _raw_text_summary(lines, comments, images, downloaded):
                       f"\n\n共 {comments} 条评论，{images} 张图片，成功下载 {downloaded} 张")
 
 
+def _png_preflight(be, comments, meta) -> int:
+    """Bound all PNG text and image references before the first network call."""
+    if (type(comments) not in (list, tuple)
+            or len(comments) > _MAX_COMMENT_ITEMS or type(meta) is not dict):
+        _reject()
+    text_bytes = 0
+    image_count = 0
+
+    def text(value, limit):
+        nonlocal text_bytes
+        if value is None:
+            value = ""
+        if type(value) is not str or len(value) > limit:
+            _reject()
+        clean = clean_text(value)
+        text_bytes += len(clean.encode("utf-8"))
+        if text_bytes > MAX_TEXT_BYTES:
+            _reject()
+        return clean
+
+    platform = text(str(meta.get("platform") or ""), 4096)
+    desc = text(str(meta.get("video_desc") or "未知")[:60], 4096)
+    filter_desc = text(str(meta.get("filter_desc") or ""), 4096)
+    title = f"{platform}评论区" if platform else "评论区"
+    subtitle = f"视频：{desc} · 共导出 {len(comments)} 条评论"
+    if filter_desc:
+        subtitle += f" · 筛选：{filter_desc}"
+    text(title, 4096)
+    text(subtitle, 16384)
+
+    for comment in comments:
+        text(be.comment_user(comment), 1024)
+        text(be.comment_text(comment), 16384)
+        text(be.comment_extra(comment), 4096)
+        try:
+            urls = list(be.image_urls(comment) or [])
+        except Exception:
+            _reject()
+        image_count += len(urls)
+        avatar = be.avatar_url(comment)
+        if avatar:
+            image_count += 1
+        if image_count > _MAX_COMMENT_IMAGES:
+            _reject()
+        for url in [*urls, avatar] if avatar else urls:
+            if type(url) is not str or len(url) > MAX_TEXT_BYTES:
+                _reject()
+    return image_count
+
+
 def save_raw(be, comments: list, out_dir: Path, progress=None,
              task_event=None, threads: int = 4, *, output=None) -> dict:
     """保存原始数据：comments.json / comments.txt / images/。返回统计。
@@ -425,8 +553,7 @@ def save_raw(be, comments: list, out_dir: Path, progress=None,
     cap.mkdir(image_dir)
     jobs = [(url, image_dir / name) for url, name in planned]
     n_img = len(jobs)
-    downloaded_bytes = 0
-    lock = threading.Lock()
+    budget = _ImageBudget(n_img)
 
     def _evt(*event):
         if task_event is not None:
@@ -440,14 +567,9 @@ def save_raw(be, comments: list, out_dir: Path, progress=None,
     def _fetch(job):
         u, path = job
         _evt("start", path.name)
-        nonlocal downloaded_bytes
         cap.checkpoint()
-        payload = _read_comment_image(u, platform=_platform(be), output=cap)
-        if payload is not None:
-            with lock:
-                if downloaded_bytes + len(payload) > _MAX_COMMENT_TOTAL_IMAGE_BYTES:
-                    _reject()
-                downloaded_bytes += len(payload)
+        payload = _read_comment_image(
+            u, platform=_platform(be), output=cap, budget=budget)
         _evt("done", path.name, payload is not None)
         return path, payload
 
@@ -483,7 +605,7 @@ def save_raw(be, comments: list, out_dir: Path, progress=None,
         for source, target in targets:
             if target.exists():
                 _reject()
-            cap.replace(source, target, overwrite=True)
+            cap.replace(source, target, overwrite=False)
         cap.remove_tree_owned(stage)
         return {"comments": len(comments), "images": n_img, "downloaded": n_dl}
     except BaseException:
@@ -503,37 +625,53 @@ def export_comments_png(be, comments: list, meta: dict, out_path: Path,
     from toolbox import image_render
     cap = output or _LegacyCapability(Path(out_path).absolute().parent)
     cap.checkpoint()
+    image_count = _png_preflight(be, comments, meta)
+    budget = _ImageBudget(image_count)
+    owned_images = []
+    try:
+        items = []
+        for idx, c in enumerate(comments):
+            cap.checkpoint()
+            try:
+                urls = list(be.image_urls(c) or [])[:9]
+            except Exception:
+                _reject()
+            images = []
+            for url in urls:
+                image = _http_img(be, url, cap, budget)
+                if image is not None:
+                    images.append(image)
+                    owned_images.append(image)
+            avatar = _http_img(be, be.avatar_url(c), cap, budget)
+            if avatar is not None:
+                owned_images.append(avatar)
+            items.append({
+                "avatar": avatar,
+                "user": clean_text(be.comment_user(c)),
+                "likes": be.comment_likes(c),
+                "text": clean_text(be.comment_text(c)),
+                "extra": clean_text(be.comment_extra(c)),
+                "images": images,
+            })
+            if progress and (idx + 1) % 5 == 0:
+                progress(f"渲染 {idx + 1}/{len(comments)}", idx + 1, len(comments))
 
-    items = []
-    for idx, c in enumerate(comments):
-        images = [im for u in be.image_urls(c)[:9]
-                  if (im := _http_img(be, u, cap)) is not None]
-        items.append({
-            "avatar": _http_img(be, be.avatar_url(c), cap),
-            "user": clean_text(be.comment_user(c)),
-            "likes": be.comment_likes(c),
-            "text": clean_text(be.comment_text(c)),
-            "extra": clean_text(be.comment_extra(c)),
-            "images": images,
-        })
-        if progress and (idx + 1) % 5 == 0:
-            progress(f"渲染 {idx + 1}/{len(comments)}", idx + 1, len(comments))
+        platform = clean_text(str(meta.get("platform") or ""))
+        title = f"{platform}评论区" if platform else "评论区"
+        desc = clean_text(str(meta.get("video_desc") or "未知"))[:60]
+        subtitle = f"视频：{desc} · 共导出 {len(comments)} 条评论"
+        if meta.get("filter_desc"):
+            subtitle += f" · 筛选：{clean_text(str(meta['filter_desc']))}"
 
-    platform = meta.get("platform") or ""
-    title = f"{platform}评论区" if platform else "评论区"
-    stats = meta.get("stats") or {}
-    parts = [f"视频：{(meta.get('video_desc') or '未知')[:60]}"]
-    count = f"共导出 {len(comments)} 条评论"
-    if stats.get("total"):
-        count += f"（原始 {stats['total']} 条）"
-    parts.append(count)
-    if meta.get("filter_desc"):
-        parts.append(f"筛选：{meta['filter_desc']}")
-    subtitle = " · ".join(parts)
-
-    cap.mkdir(Path(out_path).absolute().parent)
-    path = image_render.render_comment_feed(
-        title, subtitle, items, out_path, source=title, output=cap)
-    if progress:
-        progress("导出完成", 1, 1)
-    return Path(path)
+        cap.mkdir(Path(out_path).absolute().parent)
+        path = image_render.render_comment_feed(
+            title, subtitle, items, out_path, source=title, output=cap)
+        if progress:
+            progress("导出完成", 1, 1)
+        return Path(path)
+    finally:
+        for image in owned_images:
+            try:
+                image.close()
+            except Exception:
+                pass
