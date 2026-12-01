@@ -266,8 +266,6 @@ def collect_accounts(
         kwargs = {}
         if platform == "bilibili" and account_kind in ("video", "dynamic", "all"):
             kwargs["kind"] = account_kind
-        if platform == "douyin":
-            kwargs["on_items"] = _save_and_reveal
         if rate_on and platform in ("douyin", "weibo", "bilibili"):
             kwargs["pause_every"] = rate_count
             kwargs["pause_secs"] = rate_interval
@@ -281,6 +279,7 @@ def collect_accounts(
             warn = _freshness_warning(platform, parser, a, posts)
             if warn:
                 print(warn)
+                return i, a, platform, [], f"抖音作品未更新：{warn}"
         except Exception as e:  # noqa: BLE001
             return i, a, platform, [], str(e)
         finally:

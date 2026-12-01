@@ -65,7 +65,8 @@ BROWSER_LOGIN_CONFIGS = {
     "weibo": ("https://passport.weibo.com/sso/signin?entry=wapsso&source=wapsso"
               "&url=https%3A%2F%2Fm.weibo.cn%2F", "微博登录（软件内）", ("SUB",),
               "扫码 / 手机验证码 / 账号密码登录（直达 passport 登录页）"),
-    "douyin": ("https://www.douyin.com/", "抖音登录（软件内）", ("sessionid",), ""),
+    "douyin": ("https://www.douyin.com/", "抖音登录（软件内）",
+               ("sessionid", "sessionid_ss"), ""),
     # AcFun：登录后种 acPasstoken（长期票）；acPlatform 游客也有，不能当判据，
     # 最终以站内 personalInfo 接口为准（见 REMOTE_VERIFY_PLATFORMS）
     "acfun": ("https://www.acfun.cn/", "AcFun登录（软件内）",
@@ -778,17 +779,6 @@ class CookieManagerDialog(QDialog):
             "did", "didv", "clientid", "kpf", "kpn",
             "_bl_uid", "__aegis_uid", "kwfv1", "ktrace-context",
         }
-        # 抖音特例：回种旧的登录票据（sessionid/sid_guard…）会让页面直接显示已登录，
-        # 用户点「已获取」只是把过期票据又存一遍 —— 登录态永远刷新不了（2026-11 实测）。
-        # 只回种设备/环境字段，登录票全部靠本次新登录种下。
-        _DY_LOGIN_DROP = {
-            "sessionid", "sessionid_ss", "sid_tt", "sid_guard", "sid_ucp_v1",
-            "ssid_ucp_v1", "uid_tt", "uid_tt_ss", "session_tlb_tag",
-            "passport_csrf_token", "passport_csrf_token_default",
-            "passport_auth_mix_state", "passport_mfa_token", "d_ticket",
-            "n_mh", "csrf_session_id", "login_time", "is_staff_user",
-            "has_biz_token", "x_tt_token",
-        }
         if plat not in configs:
             QMessageBox.information(self, "提示", f"{plat} 暂不支持浏览器登录，请使用「输入」")
             return
@@ -808,7 +798,9 @@ class CookieManagerDialog(QDialog):
         v.addWidget(hint)
 
         # 旧持久 profile 时代留下的登录态一次性迁移（必须在 profile 创建前读库）
-        if plat != "tcdoc" and _import_legacy_profile(plat, auth_keys):
+        from toolbox.douyin_cookie_capture import should_import_legacy_profile
+        if (plat != "tcdoc" and should_import_legacy_profile(plat)
+                and _import_legacy_profile(plat, auth_keys)):
             self._whoami_cache.pop(plat, None)
             self._reload()
             self._notify()
@@ -976,6 +968,9 @@ class CookieManagerDialog(QDialog):
 
         def _captured_login() -> bool:
             """本次捕获是否已经拿到登录态（供「已获取」判断要不要确认覆盖）。"""
+            if plat == "douyin":
+                from toolbox.douyin_cookie_capture import has_login_cookie
+                return has_login_cookie(jar)
             if any(k in jar for k in auth_keys):
                 return True
             return need_remote and probe["ok"] is True
@@ -1306,7 +1301,9 @@ class CookieManagerDialog(QDialog):
                     # 回种已存 Cookie：页面自动保持登录，用户可直接点「已获取」
                     # 腾讯文档重新登录使用干净的临时上下文：扁平串已经丢失域信息，
                     # 回种到 .qq.com 会让旧票与扫码新票并存，干扰跨域登录跳转。
-                    stored = "" if plat == "tcdoc" else auth.load_cookies().get(plat, "")
+                    from toolbox.douyin_cookie_capture import browser_seed_cookie
+                    stored = ("" if plat == "tcdoc" else browser_seed_cookie(
+                        plat, lambda: auth.load_cookies().get(plat, "")))
                     if plat == "kuaishou":
                         # 快手特例：过期的登录态票（web*_st/passToken/userId）与
                         # QQ 互联残留（pt_*/p_*/qrsig 等）回种后会同名覆盖新登录
@@ -1316,12 +1313,6 @@ class CookieManagerDialog(QDialog):
                         stored = "; ".join(
                             p.strip() for p in stored.split(";")
                             if p.strip().split("=")[0].strip() in keep)
-                    elif plat == "douyin":
-                        # 抖音同理：过期 sessionid 回种后页面显示「已登录」，
-                        # 点「已获取」只会把旧票再存一遍（2026-11 实测）
-                        stored = "; ".join(
-                            p.strip() for p in stored.split(";")
-                            if p.strip().split("=")[0].strip() not in _DY_LOGIN_DROP)
                     if stored:
                         from urllib.parse import urlparse
                         h = urlparse(url).hostname or ""
@@ -1379,6 +1370,12 @@ class CookieManagerDialog(QDialog):
                             continue
                         try:
                             captured_cookies = ctx.cookies()
+                            if plat == "douyin":
+                                from toolbox.douyin_cookie_capture import capture_douyin_cookies
+                                captured_cookies = [
+                                    {"name": name, "value": value}
+                                    for name, value in capture_douyin_cookies(
+                                        captured_cookies).items()]
                             for c in captured_cookies:
                                 n, val = c.get("name"), c.get("value")
                                 if n and val:
@@ -1531,8 +1528,13 @@ class CookieManagerDialog(QDialog):
         def _do_save():
             # 站内接口验证通过的那一组候选优先（同名不同域时才是对的会话 Cookie）
             cookie_str = probe["best"] or _jar_str(jar)
+            if plat == "douyin":
+                from toolbox.douyin_cookie_capture import save_cookie_capture
             try:
-                auth.set_cookie(plat, cookie_str)
+                if plat == "douyin":
+                    save_cookie_capture(jar, auth.set_cookie)
+                else:
+                    auth.set_cookie(plat, cookie_str)
                 if plat == "tcdoc":
                     # 腾讯文档登录态还要 localStorage 那一半，顺手落一份
                     # Playwright storage_state（采集侧直接用它开浏览器）
