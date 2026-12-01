@@ -10,7 +10,7 @@ from pathlib import Path
 from exporters import export_per_video_flat
 from toolbox import collected_store, download_ops, webui_collected
 from toolbox.collected_urls import openable_url
-from toolbox.config_manager import get_export_subdir, load_convert_config
+from toolbox.config_manager import load_convert_config
 
 PLATFORMS = (("douyin", "抖音"), ("bilibili", "B站"),
              ("weibo", "微博"), ("other", "其他"))
@@ -86,19 +86,42 @@ class CollectedService:
         return {"platform": platform, "deleted": deleted}
 
     def export_job(self, job, payload: dict) -> dict:
-        formats = [fmt for fmt in payload.get("formats") or [] if fmt in _FORMATS]
+        from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
+        from toolbox.export_output import ExportOutputs, MAX_TOTAL_BYTES
+
+        # A Web task must supply the capability before data/config/output work.
+        if (not callable(getattr(job, 'checkpoint', None))
+                or not callable(getattr(job, 'open_output', None))):
+            raise ValueError("导出资源保护不可用，请重新创建任务")
+        job.checkpoint()
+        if type(payload) is not dict:
+            raise ValueError("导出参数无效")
+        requested = payload.get('formats') or []
+        selected = payload.get('keys') or []
+        if (type(requested) is not list or len(requested) > 3
+                or any(type(fmt) is not str for fmt in requested)
+                or type(selected) is not list or len(selected) > _MAX_EXPORT
+                or any(type(key) is not str or len(key) > 512 for key in selected)):
+            raise ValueError("导出数量或参数超出限制")
+        formats = list(dict.fromkeys(fmt for fmt in requested if fmt in _FORMATS))
         if not formats:
             raise ValueError("请至少选择一种导出格式")
-        keys = [str(key) for key in payload.get("keys") or [] if str(key)]
-        platform = str(payload.get("platform") or "")
-        keyword = str(payload.get("keyword") or "")
+        keys = [key for key in selected if key]
+        platform = payload.get("platform") or ""
+        keyword = payload.get("keyword") or ""
+        if (type(platform) is not str or len(platform) > 128
+                or type(keyword) is not str or len(keyword) > 2000):
+            raise ValueError("导出参数无效")
+        job.checkpoint()
         if not keys:
             keys = collected_store.query_keys(platform, keyword, limit=_MAX_EXPORT)
         if not keys:
             raise ValueError("没有可导出的条目")
         if len(keys) > _MAX_EXPORT:
             raise ValueError(f"一次最多导出 {_MAX_EXPORT} 条")
+        job.checkpoint()
         items_map = collected_store.read_by_keys(keys, include_raw=True)
+        job.checkpoint()
         items = [items_map[key] for key in keys if key in items_map]
         if not items:
             raise ValueError("条目已不存在，请刷新后重试")
@@ -107,33 +130,67 @@ class CollectedService:
             comments = max(0, min(50, int(comments if comments is not None else 2)))
         except (TypeError, ValueError):
             comments = 0
+        # The mutating getter performs a legacy migration. Web exports only
+        # create their own files through the shared, write-before capability.
+        export_root = Path(get_export_dir_readonly()).absolute()
+        out_dir = export_root / EXPORT_CATEGORIES['video_data']
+        output = ExportOutputs(
+            [Path(job.workspace).absolute(), export_root], workspace=job.workspace,
+            open_output=job.open_output, checkpoint=job.checkpoint,
+            is_cancelled=getattr(job, 'is_cancelled', None))
         job.update(f"正在导出 {len(items)} 条…", 0.05)
-        out_dir = str(get_export_subdir("video_data"))
         paths, skipped = export_per_video_flat(
-            items, output_dir=out_dir, formats=formats, skip_existing=True,
-            comments_pages=comments, progress=lambda msg: job.log(str(msg)))
-        files = [Path(path) for path in paths if Path(path).is_file()]
+            items, output_dir=str(out_dir), formats=formats, skip_existing=True,
+            comments_pages=comments, progress=lambda msg: job.log(str(msg)), output=output)
+        files = [output.path(path) for path in paths]
         result = {"exported": len(files), "skipped": len(skipped),
                   "formats": formats}
         if files:
             stamp = time.strftime("%Y%m%d_%H%M%S")
             archive = job.workspace / f"采集结果_{stamp}.zip"
             job.update("正在打包导出文件…", 0.9)
-            with job.open_output(archive) as sink, \
-                    zipfile.ZipFile(sink, "w", zipfile.ZIP_DEFLATED) as zf:
-                used: set[str] = set()
-                for path in files:
-                    try:
-                        arc = os.path.relpath(path, out_dir).replace("\\", "/")
-                    except ValueError:
-                        arc = path.name
-                    if arc.startswith("../") or arc in used:
-                        arc = path.name
-                    used.add(arc)
-                    zf.write(path, arc)
+            try:
+                with output.open(archive, max_bytes=MAX_TOTAL_BYTES) as sink, \
+                        zipfile.ZipFile(sink, "w", zipfile.ZIP_DEFLATED) as zf:
+                    used: set[str] = set()
+                    for path in files:
+                        output.checkpoint()
+                        path = output.path(path)
+                        try:
+                            arc = path.relative_to(out_dir).as_posix()
+                        except ValueError:
+                            output.reject()
+                        if arc in used:
+                            output.reject()
+                        used.add(arc)
+                        before = path.stat()
+                        count = 0
+                        with open(path, 'rb', buffering=0) as source, zf.open(arc, 'w') as entry:
+                            if not os.path.samestat(before, os.fstat(source.fileno())):
+                                output.reject()
+                            while True:
+                                output.checkpoint()
+                                chunk = source.read(64 * 1024)
+                                if not chunk:
+                                    break
+                                count += len(chunk)
+                                if count > before.st_size:
+                                    output.reject()
+                                entry.write(chunk)
+                            after = output.path(path).stat()
+                            if (count != before.st_size or not os.path.samestat(before, after)
+                                    or after.st_size != before.st_size
+                                    or after.st_mtime_ns != before.st_mtime_ns
+                                    or after.st_ctime_ns != before.st_ctime_ns):
+                                output.reject()
+                        output.checkpoint()
+            except BaseException:
+                output.remove_owned(archive)
+                raise
             job.add_file(archive)
             result["archive"] = archive.name
         job.update("导出完成", 1.0)
+        output.finish()
         return result
 
     def download_job(self, job, payload: dict) -> dict:

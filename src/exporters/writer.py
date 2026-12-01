@@ -8,8 +8,10 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
+import secrets
 import tempfile
 import time
 import threading
@@ -18,6 +20,180 @@ from typing import Callable, Optional
 from toolbox.durable_io import exclusive_file_lock
 
 _metric_patch_lock = threading.Lock()
+
+
+class _RenderBudget:
+    """Web exports validate primitive input before rendering or expansion."""
+    def __init__(self, output):
+        self.output = output
+        self.nodes = self.bytes = self.rows = 0
+        self.infos = set()
+        self.comments = set()
+        self.lock = threading.RLock()
+
+    def graph(self, value):
+        with self.lock:
+            stack = [(value, 0, frozenset())]
+            while stack:
+                self.output.checkpoint()
+                value, depth, ancestors = stack.pop()
+                self.nodes += 1
+                if depth > 16 or self.nodes > 200000:
+                    self.output.reject()
+                kind = type(value)
+                if kind is str:
+                    if len(value) > 1024 * 1024:
+                        self.output.reject()
+                    self.bytes += len(value.encode('utf-8'))
+                    if self.bytes > 32 * 1024 * 1024:
+                        self.output.reject()
+                elif value is None or kind is bool:
+                    pass
+                elif kind is int:
+                    if value.bit_length() > 64:
+                        self.output.reject()
+                elif kind is float:
+                    if not math.isfinite(value):
+                        self.output.reject()
+                elif kind in (dict, list):
+                    if len(value) > 10000 or id(value) in ancestors:
+                        self.output.reject()
+                    nested = ancestors | {id(value)}
+                    if kind is dict:
+                        for key, item in value.items():
+                            if type(key) is not str:
+                                self.output.reject()
+                            stack.append((key, depth + 1, nested))
+                            stack.append((item, depth + 1, nested))
+                    else:
+                        stack.extend((item, depth + 1, nested) for item in value)
+                else:
+                    self.output.reject()
+
+    def info_list(self, values):
+        from platforms.base import VideoInfo
+        if type(values) is not list or len(values) > 20000:
+            self.output.reject()
+        with self.lock:
+            for info in values:
+                self.output.checkpoint()
+                if type(info) is not VideoInfo:
+                    self.output.reject()
+                if id(info) in self.infos:
+                    continue
+                fields = vars(info)
+                for name, definition in VideoInfo.__dataclass_fields__.items():
+                    value = fields.get(name)
+                    if name in ('raw_data',):
+                        if type(value) is not dict:
+                            self.output.reject()
+                    elif name in ('tags', 'images', 'live_photos'):
+                        if (type(value) is not list or len(value) > 10000
+                                or any(type(item) is not str for item in value)):
+                            self.output.reject()
+                    elif definition.type is int:
+                        if type(value) is not int:
+                            self.output.reject()
+                    elif type(value) is not str:
+                        self.output.reject()
+                self.graph(fields)
+                self.rows += 1
+                if self.rows > 50000:
+                    self.output.reject()
+                self.infos.add(id(info))
+
+    def comment_list(self, comments):
+        with self.lock:
+            self.output.checkpoint()
+            if type(comments) is not list or len(comments) > 10000:
+                self.output.reject()
+            if id(comments) not in self.comments:
+                self.graph(comments)
+                self.rows += len(comments)
+                if self.rows > 50000:
+                    self.output.reject()
+                self.comments.add(id(comments))
+
+
+def _budget_for(output, info_list, budget=None):
+    if output is None:
+        return None
+    output.checkpoint()
+    budget = budget or _RenderBudget(output)
+    budget.info_list(info_list)
+    return budget
+
+
+def _checkpoint(output):
+    if output is not None:
+        output.checkpoint()
+
+
+def _mkdir(path, output):
+    if output is None:
+        os.makedirs(path, exist_ok=True)
+    else:
+        output.mkdir(path)
+
+
+def _path(path, output):
+    return output.path(path, missing=True) if output is not None else path
+
+
+class _Utf8Sink:
+    def __init__(self, stream, output):
+        self.stream, self.output = stream, output
+
+    def write(self, value):
+        if type(value) is not str:
+            self.output.reject()
+        for start in range(0, len(value), 16384):
+            self.output.checkpoint()
+            self.stream.write(value[start:start + 16384].encode('utf-8'))
+        return len(value)
+
+
+class _JsonScan:
+    """Bound JSON lexical expansion before the standard decoder allocates it."""
+    def __init__(self, output):
+        self.output = output
+        self.quoted = self.escaped = self.atom = False
+        self.depth = self.nodes = self.string_bytes = 0
+
+    def feed(self, chunk):
+        self.output.checkpoint()
+        for char in chunk:
+            if self.quoted:
+                self.string_bytes += 1
+                if self.string_bytes > 6 * 1024 * 1024:
+                    self.output.reject()
+                if self.escaped:
+                    self.escaped = False
+                elif char == 92:
+                    self.escaped = True
+                elif char == 34:
+                    self.quoted = False
+                continue
+            if char == 34:
+                self.quoted = True
+                self.string_bytes = 0
+                self.nodes += 1
+                self.atom = False
+            elif char in (123, 91):
+                self.depth += 1
+                self.nodes += 1
+                self.atom = False
+            elif char in (125, 93):
+                self.depth -= 1
+                self.atom = False
+            elif char in (9, 10, 13, 32, 44, 58):
+                self.atom = False
+            elif not self.atom:
+                self.nodes += 1
+                self.atom = True
+            if self.depth > 16 or self.nodes > 200000:
+                self.output.reject()
+        self.output.checkpoint()
 
 
 def patch_existing_video_json(patches, output_dir) -> dict:
@@ -110,8 +286,21 @@ def _sanitize_filename(name: str, max_len: int = 60) -> str:
     from toolbox.utils import sanitize_filename
     return sanitize_filename(name, max_len, "untitled")
 
-def _atomic_write(path: str, write: Callable) -> None:
+def _atomic_write(path: str, write: Callable, output=None) -> None:
     """先写同目录唯一临时文件再 os.replace：并行导出同名文件时永不交错写坏。"""
+    if output is not None:
+        path = output.path(path, missing=True)
+        output.mkdir(path.parent)
+        temporary = path.with_name('.' + secrets.token_hex(12) + '.tmp')
+        try:
+            with output.open(temporary) as sink:
+                write(_Utf8Sink(sink, output))
+            output.replace(temporary, path)
+        except OSError:
+            output.reject()
+        finally:
+            output.remove_owned(temporary)
+        return
     d = os.path.dirname(path) or "."
     os.makedirs(d, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
@@ -124,8 +313,54 @@ def _atomic_write(path: str, write: Callable) -> None:
         except OSError: pass
         raise
 
-def _existing_video_id(path: str) -> Optional[str]:
+def _read_json(path, output):
+    """Read a bounded existing artifact without silently accepting unsafe paths."""
+    path = output.path(path)
+    if path.stat().st_size == 0:
+        raise json.JSONDecodeError('empty artifact', '', 0)
+    before = output.account_existing(path, max_bytes=32 * 1024 * 1024)
+    data = bytearray()
+    scanner = _JsonScan(output)
+    with open(path, 'rb', buffering=0) as stream:
+        if not os.path.samestat(before, os.fstat(stream.fileno())):
+            output.reject()
+        while True:
+            output.checkpoint()
+            chunk = stream.read(64 * 1024)
+            if not chunk:
+                break
+            if len(data) + len(chunk) > before.st_size:
+                output.reject()
+            scanner.feed(chunk)
+            data.extend(chunk)
+        after = output.path(path).stat()
+        if (not os.path.samestat(before, after) or after.st_size != before.st_size
+                or after.st_mtime_ns != before.st_mtime_ns
+                or after.st_ctime_ns != before.st_ctime_ns):
+            output.reject()
+    output.checkpoint()
+    return json.loads(data.decode('utf-8-sig'))
+
+
+def _existing_video_id(path: str, output=None) -> Optional[str]:
     """读取已导出 json 的视频ID。文件缺失/损坏（旧版并发写坏）/无ID 返回 None。"""
+    if output is not None:
+        path = output.path(path, missing=True)
+        if not path.exists():
+            return None
+        # Read/path/quota/deadline errors are never classified as a corrupt old JSON.
+        try:
+            data = _read_json(path, output)
+        except (json.JSONDecodeError, UnicodeError, RecursionError):
+            return None
+        if type(data) is list:
+            data = data[0] if data else {}
+        if type(data) is not dict or type(data.get('视频ID', '')) not in (str, int):
+            return None
+        value = data.get('视频ID')
+        if type(value) is int and value.bit_length() > 64:
+            return None
+        return str(value or '')[:1024] or None
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
@@ -193,11 +428,15 @@ def _prepare_data(info_list: list) -> list[dict]:
 
 # ========== 微博评论（帖子导出附带聊天记录） ==========
 
-def _comment_rows(comments: list) -> list[dict]:
+def _comment_rows(comments: list, output=None, budget=None) -> list[dict]:
     """原始评论 dict → 导出用精简行（中文字段）。"""
     from toolbox import weibo_comments as wc
+    if output is not None:
+        budget = budget or _RenderBudget(output)
+        budget.comment_list(comments)
     rows = []
     for c in comments or []:
+        _checkpoint(output)
         if not isinstance(c, dict):
             continue
         rows.append({
@@ -210,8 +449,12 @@ def _comment_rows(comments: list) -> list[dict]:
     return rows
 
 
-def _comments_by_id(info_list: list, comments_by_id: Optional[dict]) -> Optional[dict]:
+def _comments_by_id(info_list: list, comments_by_id: Optional[dict],
+                    output=None, budget=None) -> Optional[dict]:
     """按条目筛出评论（键为视频ID），无评论返回 None。"""
+    if output is not None and comments_by_id is not None and (
+            type(comments_by_id) is not dict or len(comments_by_id) > 20000):
+        output.reject()
     if not comments_by_id:
         return None
     out = {}
@@ -219,16 +462,17 @@ def _comments_by_id(info_list: list, comments_by_id: Optional[dict]) -> Optional
         cid = str(getattr(info, "video_id", "") or "")
         comments = comments_by_id.get(cid)
         if comments:
-            out[cid] = _comment_rows(comments)
+            out[cid] = _comment_rows(comments, output, budget)
     return out or None
 
 
 # ========== JSON ==========
 
 def export_json(info_list: list, output_path: Optional[str] = None, pretty: bool = True,
-                comments_by_id: Optional[dict] = None) -> str:
+                comments_by_id: Optional[dict] = None, *, output=None, _budget=None) -> str:
+    _budget = _budget_for(output, info_list, _budget)
     data = _prepare_data(info_list)
-    rows_by_id = _comments_by_id(info_list, comments_by_id)
+    rows_by_id = _comments_by_id(info_list, comments_by_id, output, _budget)
     if rows_by_id:
         for d, info in zip(data, info_list):
             rows = rows_by_id.get(str(getattr(info, "video_id", "") or ""))
@@ -237,16 +481,23 @@ def export_json(info_list: list, output_path: Optional[str] = None, pretty: bool
     if not output_path:
         output_path = f"video_info_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
     lock_path = os.path.join(os.path.dirname(os.path.abspath(output_path)), ".asset-json.lock")
+    identity = output.prepare_lock(lock_path) if output is not None else None
     with exclusive_file_lock(lock_path):
+        if output is not None:
+            output.verify_lock(lock_path, identity)
         _atomic_write(output_path, lambda f: json.dump(
-            data, f, ensure_ascii=False, indent=2 if pretty else None))
+            data, f, ensure_ascii=False, allow_nan=output is None,
+            indent=2 if pretty else None), output)
+        if output is not None:
+            output.verify_lock(lock_path, identity)
     return os.path.abspath(output_path)
 
 
 # ========== XLSX ==========
 
 def export_xlsx(info_list: list, output_path: Optional[str] = None,
-                comments_by_id: Optional[dict] = None) -> str:
+                comments_by_id: Optional[dict] = None, *, output=None, _budget=None) -> str:
+    _budget = _budget_for(output, info_list, _budget)
     from openpyxl import Workbook
     from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
     from openpyxl.utils import get_column_letter
@@ -282,6 +533,7 @@ def export_xlsx(info_list: list, output_path: Optional[str] = None,
 
     # 写数据
     for ri, info in enumerate(info_list, 2):
+        _checkpoint(output)
         vals = [ri-1, info.platform, info.video_id, info.title or "",
                 (info.description or "")[:500],
                 info.author or "", info.author_id or "",
@@ -317,7 +569,7 @@ def export_xlsx(info_list: list, output_path: Optional[str] = None,
     ws.auto_filter.ref = ws.dimensions
 
     # 微博评论聊天记录（第二个 Sheet）
-    rows_by_id = _comments_by_id(info_list, comments_by_id)
+    rows_by_id = _comments_by_id(info_list, comments_by_id, output, _budget)
     if rows_by_id:
         cs = wb.create_sheet("评论记录")
         cheaders = ["序号", "帖子ID", "用户", "评论内容", "点赞", "时间"]
@@ -329,6 +581,7 @@ def export_xlsx(info_list: list, output_path: Optional[str] = None,
         for info in info_list:
             cid = str(getattr(info, "video_id", "") or "")
             for row in rows_by_id.get(cid, []):
+                _checkpoint(output)
                 vals = [r - 1, cid, row["用户"], row["内容"], row["点赞"], row["时间"]]
                 for ci, v in enumerate(vals, 1):
                     c = cs.cell(row=r, column=ci, value=v)
@@ -348,6 +601,21 @@ def export_xlsx(info_list: list, output_path: Optional[str] = None,
 
     if not output_path:
         output_path = f"video_info_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
+    if output is not None:
+        from toolbox.export_output import save_workbook
+        path = output.path(output_path, missing=True)
+        output.mkdir(path.parent)
+        temporary = path.with_name('.' + secrets.token_hex(12) + '.tmp')
+        try:
+            with output.open(temporary) as sink:
+                save_workbook(wb, sink, output.checkpoint)
+            output.replace(temporary, path)
+        except OSError:
+            output.reject()
+        finally:
+            wb.close()
+            output.remove_owned(temporary)
+        return str(path)
     d = os.path.dirname(output_path) or "."
     os.makedirs(d, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=d, suffix=".xlsx")
@@ -365,10 +633,11 @@ def export_xlsx(info_list: list, output_path: Optional[str] = None,
 # ========== Markdown ==========
 
 def export_md(info_list: list, output_path: Optional[str] = None,
-              comments_by_id: Optional[dict] = None) -> str:
+              comments_by_id: Optional[dict] = None, *, output=None, _budget=None) -> str:
+    _budget = _budget_for(output, info_list, _budget)
     if not output_path:
         output_path = f"video_info_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
-    rows_by_id = _comments_by_id(info_list, comments_by_id) or {}
+    rows_by_id = _comments_by_id(info_list, comments_by_id, output, _budget) or {}
     lines = ["# 视频信息报告",
              f"\n> 导出时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
              f"> 总计: {len(info_list)} 条\n"]
@@ -381,6 +650,7 @@ def export_md(info_list: list, output_path: Optional[str] = None,
     for plat, items in groups.items():
         lines.append("---\n"); lines.append(f"## {plat.upper()} ({len(items)} 条)\n")
         for i, info in enumerate(items, 1):
+            _checkpoint(output)
             view_label = "阅览量" if info.platform == "weibo" else "播放量"
             lines.append(f"### {i}. {info.title or '无标题'}\n")
             lines.append("| 属性 | 值 |"); lines.append("|------|-----|")
@@ -405,12 +675,13 @@ def export_md(info_list: list, output_path: Optional[str] = None,
                 lines.append(f"**评论记录（{len(comments)} 条）**")
                 lines.append("")
                 for ci, c in enumerate(comments, 1):
+                    _checkpoint(output)
                     text = (c["内容"] or "").replace("\n", " ")
                     extra = " ".join(x for x in (c["时间"], f"赞{c['点赞']}" if c["点赞"] else "") if x)
                     lines.append(f"{ci}. {c['用户']}：{text}" + (f"（{extra}）" if extra else ""))
             lines.append("")
     content = "\n".join(lines)
-    _atomic_write(output_path, lambda f: f.write(content))
+    _atomic_write(output_path, lambda f: f.write(content), output)
     return os.path.abspath(output_path)
 
 
@@ -429,7 +700,7 @@ EXPORT_DIR = "video_data"
 
 def export_per_video(info_list: list, output_dir: Optional[str] = None, formats: Optional[list[str]] = None,
                      skip_existing: bool = True, comments_pages: int = 0,
-                     progress: Optional[Callable] = None) -> tuple[dict[str, list[str]], list[str]]:
+                     progress: Optional[Callable] = None, *, output=None) -> tuple[dict[str, list[str]], list[str]]:
     """按视频独立导出。skip_existing=True 时已存在文件跳过不覆盖。
 
     并行导出（ThreadPoolExecutor，上限 8 线程）：单条导出是 xlsx 渲染/磁盘 IO 密集型，
@@ -440,9 +711,17 @@ def export_per_video(info_list: list, output_dir: Optional[str] = None, formats:
     返回 (results, skipped)：results 为新导出的路径分组，skipped 为已存在被跳过的路径。
     文件被移走/删除/改名后（路径不存在），会重新保存。
     """
+    budget = _budget_for(output, info_list)
     if formats is None: formats = ["json","xlsx","md"]
+    if output is not None:
+        if (type(formats) is not list or not 1 <= len(formats) <= 3
+                or any(type(fmt) is not str or fmt not in ('json','xlsx','md')
+                       for fmt in formats)
+                or type(comments_pages) is not int or not 0 <= comments_pages <= 50):
+            output.reject()
+        formats = list(dict.fromkeys(formats))
     base_dir = output_dir or EXPORT_DIR
-    os.makedirs(base_dir, exist_ok=True)
+    _path(base_dir, output)
     from toolbox.utils import platform_cn, DATA_DIR_SUFFIX
 
     # 批内同名预分配：不同条目撞同一 stem（B站动态与视频同日同标题最典型——
@@ -451,14 +730,17 @@ def export_per_video(info_list: list, output_dir: Optional[str] = None, formats:
     taken: dict[str, str] = {}   # stem → 首个占用者的视频ID
     jobs: list[dict] = []
     for info in info_list:
+        _checkpoint(output)
         my_id = str(info.video_id or "")
         # 按平台分文件夹: video_data/抖音_文件/, video_data/B站_文件/ ...（媒体在对应 {平台}_媒体/）
         plat_dir = os.path.join(base_dir, platform_cn(info.platform) + DATA_DIR_SUFFIX)
+        _path(plat_dir, output)
         # 历史文件兼容：旧命名（无 [类别]、标题 60 字符）的 json 已存在且视频ID一致
         # → 继续沿用旧 stem，避免老条目被重新导出成一份新命名的重复文件
         legacy_stem = _build_stem(info, with_category=False)
         legacy_path = os.path.join(plat_dir, f"{legacy_stem}.json")
-        if os.path.exists(legacy_path) and _existing_video_id(legacy_path) == my_id:
+        _path(legacy_path, output)
+        if os.path.exists(legacy_path) and _existing_video_id(legacy_path, output) == my_id:
             stem = legacy_stem
         else:
             stem = _build_stem(info)
@@ -470,22 +752,31 @@ def export_per_video(info_list: list, output_dir: Optional[str] = None, formats:
         # 磁盘同名占位：{stem}.json 属于另一条目（视频ID不同）→ 追加自身ID后缀
         # （分批导出时批内预分配管不到的历史文件）
         jpath = os.path.join(plat_dir, f"{stem}.json")
+        _path(jpath, output)
         if os.path.exists(jpath):
-            other = _existing_video_id(jpath)
+            other = _existing_video_id(jpath, output)
             if other is not None and other != my_id:
                 stem = f"{stem}_{_sanitize_filename(my_id, 24) or 'x'}"
                 jpath = os.path.join(plat_dir, f"{stem}.json")
+                if output is not None:
+                    _path(jpath, output)
+                    if os.path.exists(jpath):
+                        occupant = _existing_video_id(jpath, output)
+                        if occupant is not None and occupant != my_id:
+                            output.reject()
         jobs.append({"info": info, "stem": stem, "plat_dir": plat_dir,
                      "jpath": jpath, "comments": None, "force": False})
 
+    _mkdir(base_dir, output)
     if comments_pages > 0:
-        _attach_weibo_comments(jobs, comments_pages, skip_existing, progress)
+        _attach_weibo_comments(jobs, comments_pages, skip_existing, progress, output, budget)
 
     def _export_one(job):
+        _checkpoint(output)
         info, stem, plat_dir = job["info"], job["stem"], job["plat_dir"]
         paths: list[str] = []
         skipped_local: list[str] = []
-        os.makedirs(plat_dir, exist_ok=True)
+        _mkdir(plat_dir, output)
         if job["force"]:
             paths.extend(p for p in (
                 os.path.join(plat_dir, f"{stem}_comments.json"),
@@ -494,24 +785,28 @@ def export_per_video(info_list: list, output_dir: Optional[str] = None, formats:
         my_id = str(info.video_id or "")
         jpath = job["jpath"]
         # json 健康且同ID才整体跳过；损坏的旧文件（历史并发写坏）覆盖重写自愈
-        same_saved = _existing_video_id(jpath) == my_id
+        same_saved = _existing_video_id(jpath, output) == my_id
         comments_by_id = ({my_id: job["comments"]}
                           if job["comments"] is not None else None)
         for fmt in formats:
+            _checkpoint(output)
             path = os.path.join(plat_dir, f"{stem}.{fmt}")
+            _path(path, output)
             if (skip_existing and os.path.exists(path)
                     and (fmt != "json" or same_saved) and not job["force"]):
+                if output is not None:
+                    output.account_existing(path, max_bytes=32 * 1024 * 1024)
                 skipped_local.append(path)
                 continue
             if fmt == "json":
-                export_json([info], path, comments_by_id=comments_by_id)
+                export_json([info], path, comments_by_id=comments_by_id, output=output, _budget=budget)
                 raw_path = os.path.join(plat_dir, f"{stem}_raw.json")
-                _export_raw_json(info, raw_path)
+                _export_raw_json(info, raw_path, output, budget)
                 paths.append(raw_path)
             elif fmt == "xlsx":
-                export_xlsx([info], path, comments_by_id=comments_by_id)
+                export_xlsx([info], path, comments_by_id=comments_by_id, output=output, _budget=budget)
             elif fmt == "md":
-                export_md([info], path, comments_by_id=comments_by_id)
+                export_md([info], path, comments_by_id=comments_by_id, output=output, _budget=budget)
             paths.append(path)
         return info.platform, paths, skipped_local
 
@@ -525,13 +820,14 @@ def export_per_video(info_list: list, output_dir: Optional[str] = None, formats:
     results: dict[str, list[str]] = {}
     skipped: list[str] = []
     for plat, paths, skipped_local in outcomes:
+        _checkpoint(output)
         results.setdefault(plat, []).extend(paths)
         skipped.extend(skipped_local)
     return results, skipped
 
 
 def _attach_weibo_comments(jobs: list[dict], pages: int, skip_existing: bool,
-                           progress: Optional[Callable] = None) -> None:
+                           progress: Optional[Callable] = None, output=None, budget=None) -> None:
     """串行抓取微博评论：已存在评论文件直接复用，否则抓取并落盘。
 
     评论抓取是网络请求，不能放进 8 线程并行导出里（容易触发微博风控）；
@@ -540,42 +836,75 @@ def _attach_weibo_comments(jobs: list[dict], pages: int, skip_existing: bool,
     from toolbox import weibo_comments as wc
     weibo_jobs = [j for j in jobs if getattr(j["info"], "platform", "") == "weibo"]
     for idx, job in enumerate(weibo_jobs):
+        _checkpoint(output)
         info = job["info"]
-        os.makedirs(job["plat_dir"], exist_ok=True)
+        _mkdir(job["plat_dir"], output)
         cpath = os.path.join(job["plat_dir"], f"{job['stem']}_comments.json")
         saved, saved_pages = None, 0
         if skip_existing and os.path.exists(cpath):
-            saved, saved_pages = _load_comments_json(cpath, str(info.video_id or ""))
+            saved, saved_pages = _load_comments_json(cpath, str(info.video_id or ""), output, budget)
             # 已抓页数够用才复用；用户把页数调大时重新抓取并重写帖子文件
             if saved is not None and saved_pages >= pages:
                 job["comments"] = saved
                 continue
         if progress:
-            progress(f"抓取评论 {idx + 1}/{len(weibo_jobs)}：{(info.title or info.video_id)[:24]}")
+            progress(f"抓取评论 {idx + 1}/{len(weibo_jobs)}" if output is not None else
+                     f"抓取评论 {idx + 1}/{len(weibo_jobs)}：{(info.title or info.video_id)[:24]}")
         try:
-            comments = wc.fetch_comments(str(info.video_id or ""), pages=pages)
+            if output is None:
+                comments = wc.fetch_comments(str(info.video_id or ""), pages=pages)
+            else:
+                def checkpoint_stop():
+                    output.checkpoint()
+                    return False
+                comments = wc.fetch_comments(str(info.video_id or ""), pages=pages,
+                                             should_stop=checkpoint_stop)
+                output.checkpoint()
         except Exception as e:
-            print(f"[导出] 微博评论抓取失败 {info.video_id}: {e}")
+            if output is not None:
+                # Sticky deadline/cancel/quota failures must escape this optional-fetch branch.
+                if output.failed:
+                    raise
+                output.checkpoint()
+                error = "评论服务暂不可用，请稍后重试。"
+                if progress:
+                    progress(error)
+            else:
+                print(f"[导出] 微博评论抓取失败 {info.video_id}: {e}")
+                error = str(e)
             if saved is not None:
                 job["comments"] = saved  # 保留已有评论记录，不因补抓失败丢失
             else:
-                _write_comments_error(info, job["stem"], job["plat_dir"], str(e))
+                _write_comments_error(info, job["stem"], job["plat_dir"], error, output)
         else:
+            if output is not None:
+                budget.comment_list(comments)
             job["comments"] = comments
             job["force"] = True
-            _write_weibo_comments(info, comments, job["stem"], job["plat_dir"], pages)
+            _write_weibo_comments(info, comments, job["stem"], job["plat_dir"], pages, output, budget)
         if idx < len(weibo_jobs) - 1:
+            _checkpoint(output)
             time.sleep(0.4)
+            _checkpoint(output)
 
 
-def _load_comments_json(path: str, expected_id: str = "") -> tuple[Optional[list], int]:
+def _load_comments_json(path: str, expected_id: str = "", output=None, budget=None) -> tuple[Optional[list], int]:
     """读取评论文件 → (评论列表, 已抓页数)。评论文件损坏/帖子ID不符返回 (None, 0)。"""
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        return None, 0
+    if output is not None:
+        try:
+            data = _read_json(path, output)
+        except (json.JSONDecodeError, UnicodeError, RecursionError):
+            return None, 0
+        budget.graph(data)
+    else:
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            return None, 0
     if isinstance(data, list):
+        if output is not None:
+            budget.comment_list(data)
         # 旧格式无页数记录，视为已够用（避免每次导出都重抓）
         return data, 10 ** 9
     if isinstance(data, dict):
@@ -584,6 +913,8 @@ def _load_comments_json(path: str, expected_id: str = "") -> tuple[Optional[list
         if expected_id and str(meta.get("帖子ID") or "") not in ("", expected_id):
             return None, 0
         if isinstance(data.get("评论"), list):
+            if output is not None:
+                budget.comment_list(data['评论'])
             try:
                 pages = int(meta.get("抓取页数") or 0)
             except (TypeError, ValueError):
@@ -593,9 +924,12 @@ def _load_comments_json(path: str, expected_id: str = "") -> tuple[Optional[list
 
 
 def _write_weibo_comments(info, comments: list, stem: str, plat_dir: str,
-                          pages: int) -> None:
+                          pages: int, output=None, budget=None) -> None:
     """评论原始数据 + 聊天记录文本落盘（与帖子同目录）。"""
     from toolbox import weibo_comments as wc
+    if output is not None:
+        budget = _budget_for(output, [info], budget)
+        budget.comment_list(comments)
     meta = {
         "帖子ID": str(info.video_id or ""),
         "标题": info.title or "",
@@ -607,7 +941,7 @@ def _write_weibo_comments(info, comments: list, stem: str, plat_dir: str,
     }
     _atomic_write(os.path.join(plat_dir, f"{stem}_comments.json"),
                   lambda f: json.dump({"帖子": meta, "评论": comments},
-                                      f, ensure_ascii=False, indent=2))
+                                      f, ensure_ascii=False, allow_nan=output is None, indent=2), output)
     lines = [
         "# 微博评论聊天记录",
         f"帖子：{info.title or info.video_id}",
@@ -617,6 +951,7 @@ def _write_weibo_comments(info, comments: list, stem: str, plat_dir: str,
         "",
     ]
     for c in comments:
+        _checkpoint(output)
         if not isinstance(c, dict):
             continue
         text = wc.comment_text(c).replace("\n", " ")
@@ -626,10 +961,10 @@ def _write_weibo_comments(info, comments: list, stem: str, plat_dir: str,
         suffix = f"（赞{likes}）" if likes else ""
         lines.append(f"{prefix}{wc.comment_user(c)}：{text}{suffix}")
     _atomic_write(os.path.join(plat_dir, f"{stem}_comments.txt"),
-                  lambda f: f.write("\n".join(lines) + "\n"))
+                  lambda f: f.write("\n".join(lines) + "\n"), output)
 
 
-def _write_comments_error(info, stem: str, plat_dir: str, error: str) -> None:
+def _write_comments_error(info, stem: str, plat_dir: str, error: str, output=None) -> None:
     """抓取失败留一份说明（不写 _comments.json，下次导出会重试）。"""
     lines = [
         "# 微博评论聊天记录",
@@ -638,23 +973,26 @@ def _write_comments_error(info, stem: str, plat_dir: str, error: str) -> None:
         f"状态：抓取失败",
         f"原因：{error}",
         "",
-        "可到「Cookie 管理」登录微博后重新导出重试。",
+        ("请稍后重新导出重试。" if output is not None else
+         "可到「Cookie 管理」登录微博后重新导出重试。"),
     ]
     _atomic_write(os.path.join(plat_dir, f"{stem}_comments.txt"),
-                  lambda f: f.write("\n".join(lines) + "\n"))
+                  lambda f: f.write("\n".join(lines) + "\n"), output)
 
 
-def _export_raw_json(info, path: str):
+def _export_raw_json(info, path: str, output=None, budget=None):
+    _budget_for(output, [info], budget)
     raw = info.raw_data if isinstance(info.raw_data, dict) else {}
-    _atomic_write(path, lambda f: json.dump(raw, f, ensure_ascii=False, indent=2))
+    _atomic_write(path, lambda f: json.dump(raw, f, ensure_ascii=False,
+                                          allow_nan=output is None, indent=2), output)
 
 
 def export_per_video_flat(info_list: list, output_dir: Optional[str] = None, formats: Optional[list[str]] = None,
                           skip_existing: bool = True, comments_pages: int = 0,
-                          progress: Optional[Callable] = None) -> tuple[list[str], list[str]]:
+                          progress: Optional[Callable] = None, *, output=None) -> tuple[list[str], list[str]]:
     """按视频独立导出并展平。返回 (paths, skipped_paths)。"""
     grouped, skipped = export_per_video(info_list, output_dir, formats, skip_existing,
-                                        comments_pages=comments_pages, progress=progress)
+                                        comments_pages=comments_pages, progress=progress, output=output)
     flat: list[str] = []
     for paths in grouped.values(): flat.extend(paths)
     return flat, skipped

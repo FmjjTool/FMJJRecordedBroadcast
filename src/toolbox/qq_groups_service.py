@@ -284,9 +284,20 @@ def db_file() -> Path:
 
 def export_rows(rows: list[QQGroupRow]) -> Path:
     """把当前展示行导出为 Excel（复用粉丝群导出格式）。"""
+    failure = "粉丝群导出内容格式或资源限制校验失败，请减少数量后重试"
+    if type(rows) is not list or len(rows) > 5000:
+        raise ValueError(failure)
     groups = []
     changes: dict[str, int | None] = {}
     for row in rows:
+        if (type(row) is not QQGroupRow or type(row.is_new) is not bool
+                or any(type(value) is not str or len(value) > 32767 for value in (
+                    row.no, row.name, row.avatar, row.avatar_path, row.status))
+                or (row.member_count is not None and (type(row.member_count) is not int
+                    or row.member_count < 0 or row.member_count.bit_length() > 53))
+                or (row.change is not None and (type(row.change) is not int
+                    or row.change.bit_length() > 53))):
+            raise ValueError(failure)
         groups.append(fg.FanGroup(
             platform="qqgroup",
             group_id=row.no,
@@ -301,9 +312,11 @@ def export_rows(rows: list[QQGroupRow]) -> Path:
             changes[row.no] = None
         elif row.change is not None:
             changes[row.no] = row.change
-    path = fg.group_dir("qqgroup", "all", create=False) / (
-        f"QQ群人数_{datetime.now():%Y%m%d_%H%M%S}.xlsx")
-    return fg.export_xlsx("qqgroup", "all", groups, changes, path=path)
+    from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
+    path = (Path(get_export_dir_readonly()) / EXPORT_CATEGORIES["fan_groups"] /
+            fg.PLATFORM_LABELS["qqgroup"] / "all" /
+            f"QQ群人数_{datetime.now():%Y%m%d_%H%M%S}.xlsx")
+    return fg.export_xlsx("qqgroup", "all", groups, changes, path=path, overwrite=False)
 
 
 def export_dir() -> Path:

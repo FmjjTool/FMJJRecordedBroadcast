@@ -425,24 +425,132 @@ def build_summary(data: dict[str, list[dict]]) -> dict:
 # ==================== Excel 导出 ====================
 
 def export_xlsx(info: dict, data: dict[str, list[dict]], path: str | Path | None = None) -> Path:
+    import secrets
+
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
+    from toolbox import output_privacy
+    from toolbox.export_output import ExportOutputs, save_workbook
 
-    if not data:
-        raise ValueError("没有可导出的帖子数据")
+    failure = "超话导出内容格式或资源限制校验失败，请减少数量后重试"
+    deadline, input_bytes = time.monotonic() + 30, 0
+    publishing = False
 
+    def checkpoint():
+        if not publishing and time.monotonic() >= deadline:
+            raise ValueError(failure)
+
+    def text(value):
+        nonlocal input_bytes
+        checkpoint()
+        if value is None:
+            value = ""
+        if type(value) is not str or len(value) > 32767:
+            raise ValueError(failure)
+        try:
+            size = len(value.encode("utf-8"))
+            if (size > 65536 or input_bytes + size > 8 * 1024 * 1024
+                    or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", value)):
+                raise ValueError(failure)
+            cleaned = output_privacy.clean_text(value)
+            if type(cleaned) is not str or len(cleaned) > 32767:
+                raise ValueError(failure)
+            cleaned_size = len(cleaned.encode("utf-8"))
+            # Charge both source and sanitized forms: derived text is an additional
+            # render input and must not bypass the aggregate budget.
+            charge = size + cleaned_size
+            if (cleaned_size > 65536 or input_bytes + charge > 8 * 1024 * 1024
+                    or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", cleaned)):
+                raise ValueError(failure)
+            input_bytes += charge
+            return cleaned
+        except Exception:
+            raise ValueError(failure) from None
+
+    def number(value):
+        checkpoint()
+        if type(value) is not int or not 0 <= value <= (1 << 53) - 1:
+            raise ValueError(failure)
+        return value
+
+    if (type(info) is not dict or len(info) > 64 or type(data) is not dict
+            or not data or len(data) > 32):
+        raise ValueError(failure)
+    safe_info = {key: text(info.get(key)) for key in (
+        "nick", "topic_id", "url", "desc", "post_count_str",
+        "fans_label", "fans_str", "share_desc")}
+    labels = info.get("labels")
+    if labels is None:
+        labels = []
+    if type(labels) is not list or len(labels) > 128:
+        raise ValueError(failure)
+    safe_info["labels"] = [text(label) for label in labels]
+    text(" / ".join(safe_info["labels"]))
+    safe_data, total, post_ids = {}, 0, {}
+    for channel, posts in data.items():
+        checkpoint()
+        if type(channel) is not str or type(posts) is not list or len(posts) > 5000 - total:
+            raise ValueError(failure)
+        total += len(posts)
+        clean_channel = text(channel)
+        if clean_channel in safe_data:
+            raise ValueError(failure)
+        clean_posts = []
+        for post in posts:
+            checkpoint()
+            if type(post) is not dict or len(post) > 64:
+                raise ValueError(failure)
+            clean = {key: text(post.get(key)) for key in (
+                "id", "mblogid", "author", "uid", "dt_str", "text",
+                "source", "region", "url")}
+            raw_id = post.get("id") or ""
+            if clean["id"] in post_ids and post_ids[clean["id"]] != raw_id:
+                raise ValueError(failure)
+            post_ids[clean["id"]] = raw_id
+            for key in ("author_followers", "reposts", "comments", "likes", "pics"):
+                clean[key] = number(post.get(key, 0))
+            for key in ("author_verified", "is_long"):
+                value = post.get(key)
+                if value is not None and type(value) is not bool:
+                    raise ValueError(failure)
+                clean[key] = value
+            value = post.get("dt")
+            if value is not None and (type(value) is not datetime or value.tzinfo is not None):
+                raise ValueError(failure)
+            clean["dt"] = value
+            clean_posts.append(clean)
+        safe_data[clean_channel] = clean_posts
+    text("、".join(safe_data))
+    info, data = safe_info, safe_data
+
+    default_path = path is None
     if path is None:
-        from toolbox.config_manager import get_export_subdir
-        base = get_export_subdir("weibo_chaohua")
-        nick = re.sub(r'[\\/:*?"<>|]', "_", info.get("nick") or info.get("topic_id") or "微博超话")
+        from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
+        base = Path(get_export_dir_readonly()) / EXPORT_CATEGORIES["weibo_chaohua"]
+        nick = re.sub(r'[\\/:*?"<>|]', "_", info.get("nick") or info.get("topic_id") or "微博超话")[:80]
         if not nick.endswith("超话"):
             nick += "超话"
         path = base / f"{nick}_数据采集_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if type(path) not in (str, type(Path())):
+        raise ValueError(failure)
+    if len(str(path)) > 4096:
+        raise ValueError(failure)
+    path = Path(path).absolute()
+    root = path.parent
+    while not root.exists():
+        checkpoint()
+        root = root.parent
+    output = ExportOutputs([root], workspace=root,
+        open_output=lambda target: open(target, "xb", buffering=0), checkpoint=checkpoint,
+        max_total_bytes=32 * 1024 * 1024, max_file_bytes=32 * 1024 * 1024, max_entries=128)
+    output.path(path, missing=True)
+    if default_path and path.exists():
+        raise ValueError("同名导出文件已存在，请稍后重试")
+    output.mkdir(path.parent)
 
     summary = build_summary(data)
+    checkpoint()
     wb = Workbook()
     head_font = Font(bold=True, color="FFFFFF")
     head_fill = PatternFill("solid", fgColor="E6A23C")
@@ -469,7 +577,8 @@ def export_xlsx(info: dict, data: dict[str, list[dict]], path: str | Path | None
             cell.fill = head_fill
             cell.alignment = head_align
         for row in rows:
-            ws.append(row)
+            checkpoint()
+            ws.append([text(value) if type(value) is str else value for value in row])
         if widths:
             for index, width in enumerate(widths, 1):
                 ws.column_dimensions[get_column_letter(index)].width = width
@@ -505,7 +614,7 @@ def export_xlsx(info: dict, data: dict[str, list[dict]], path: str | Path | None
         cell.fill = head_fill
         cell.alignment = head_align
     for key, value in summary_rows:
-        ws.append([key, value])
+        ws.append([text(key), text(value) if type(value) is str else value])
     ws.column_dimensions["A"].width = 26
     ws.column_dimensions["B"].width = 90
     ws.freeze_panes = "A2"
@@ -578,5 +687,28 @@ def export_xlsx(info: dict, data: dict[str, list[dict]], path: str | Path | None
         [6, 10, 12, 20, 8, 8, 8, 8, 14, 24, 70, 44],
     )
 
-    wb.save(str(path))
+    temporary = path.with_name("." + secrets.token_hex(12) + ".xlsx")
+    try:
+        for sheet in wb.worksheets:
+            for row in sheet.iter_rows():
+                checkpoint()
+                for cell in row:
+                    if type(cell.value) is str:
+                        cell.value = text(cell.value)
+                        cell.data_type = "s"
+                        cell.hyperlink = None
+        with output.open(temporary) as stream:
+            save_workbook(wb, stream, checkpoint)
+        checkpoint()
+        if default_path and path.exists():
+            raise ValueError(failure)
+        # The completed file is the commit point; no timed work follows it.
+        publishing = True
+        output.replace(temporary, path, overwrite=not default_path)
+        output.finish()
+    except Exception:
+        raise ValueError(failure) from None
+    finally:
+        wb.close()
+        output.remove_owned(temporary)
     return path

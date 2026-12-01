@@ -19,6 +19,9 @@ MAX_TOTAL_BYTES = 512 * 1024 * 1024
 MAX_ENTRIES = 4096
 MAX_FILE_BYTES = 32 * 1024 * 1024
 MAX_SCAN_ENTRIES = 16384
+MAX_WORKBOOK_EXPANDED_BYTES = 64 * 1024 * 1024
+MAX_WORKBOOK_ENTRY_BYTES = 32 * 1024 * 1024
+MAX_WORKBOOK_ENTRIES = 4096
 
 
 class ExportOutputError(ValueError):
@@ -228,18 +231,24 @@ class ExportOutputs:
                     raw.close()
                 raise
 
-    def replace(self, source, target):
+    def replace(self, source, target, *, overwrite=True):
         with self._lock:
+            if type(overwrite) is not bool or (not overwrite and os.name != "nt"):
+                self.reject()
             source = self.path(source)
             target = self.path(target, missing=True)
             self.path(target.parent)
             identity = self._owned.get(source)
-            info = source.lstat()
-            if (identity is None or (info.st_dev, info.st_ino) != identity
-                    or any(stream.path in (source, target) for stream in self._active)):
-                self.reject()
             try:
-                os.replace(source, target)
+                info = source.lstat()
+                if (identity is None or (info.st_dev, info.st_ino) != identity
+                        or any(stream.path in (source, target) for stream in self._active)):
+                    self.reject()
+                if overwrite:
+                    os.replace(source, target)
+                else:
+                    # Windows rename atomically refuses an existing destination.
+                    os.rename(source, target)
             except OSError:
                 self.reject()
             self.path(target)
@@ -429,16 +438,144 @@ class _ExportFile:
         self.close()
 
 
-def save_workbook(workbook, stream, checkpoint):
-    """Stream all worksheet XML into the bounded ZIP without disk temporaries."""
+def save_workbook(workbook, stream, checkpoint, *,
+                  max_expanded_bytes=MAX_WORKBOOK_EXPANDED_BYTES,
+                  max_entry_bytes=MAX_WORKBOOK_ENTRY_BYTES,
+                  max_entries=MAX_WORKBOOK_ENTRIES):
+    """Bound every XLSX part before compression, without disk XML temporaries.
+
+    The caller still owns input-model validation and the compressed output sink.
+    Limits include images, styles, relationships, and empty/duplicate entries;
+    failed writes are never refunded. Native compression itself is cooperative.
+    """
     from zipfile import ZipFile, ZIP_DEFLATED
     from openpyxl.writer.excel import ExcelWriter
     from openpyxl.worksheet._writer import WorksheetWriter
     from openpyxl.drawing.spreadsheet_drawing import SpreadsheetDrawing
 
+    class Budget:
+        def __init__(self):
+            self.failed = False
+            self.size = self.entries = 0
+
+        def mark_failed(self):
+            self.failed = True
+            if type(stream) is _ExportFile:
+                stream.owner.failed = True
+
+        def reject(self):
+            self.mark_failed()
+            raise ExportOutputError("工作簿展开或资源限制校验失败，请减少内容后重试") from None
+
+        def check(self):
+            if self.failed:
+                self.reject()
+            try:
+                checkpoint()
+            except BaseException:
+                self.mark_failed()
+                raise
+
+        def preflight(self, size, used=0):
+            self.check()
+            if size > max_entry_bytes - used or size > max_expanded_bytes - self.size:
+                self.reject()
+
+    budget = Budget()
+
+    class Entry:
+        def __init__(self, raw):
+            self.raw, self.size = raw, 0
+
+        def write(self, data):
+            try:
+                if type(data) not in (bytes, bytearray, memoryview):
+                    budget.reject()
+                view = memoryview(data).cast("B")
+                budget.preflight(view.nbytes, self.size)
+                budget.size += view.nbytes
+                self.size += view.nbytes
+                written = 0
+                while written < view.nbytes:
+                    budget.check()
+                    chunk = view[written:written + 64 * 1024]
+                    count = self.raw.write(chunk)
+                    if type(count) is not int or not 0 < count <= chunk.nbytes:
+                        budget.reject()
+                    written += count
+                    budget.check()
+                return written
+            except BaseException:
+                budget.mark_failed()
+                raise
+
+        def close(self):
+            try:
+                self.raw.close()
+            except BaseException:
+                budget.mark_failed()
+                raise
+
+        def __getattr__(self, name):
+            return getattr(self.raw, name)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, kind, value, trace):
+            try:
+                self.close()
+            except BaseException:
+                if kind is None:
+                    raise
+
+    class Archive(ZipFile):
+        def open(self, name, mode="r", pwd=None, *, force_zip64=False):
+            budget.check()
+            if mode != "w" or budget.entries >= max_entries:
+                budget.reject()
+            budget.entries += 1
+            result = None
+            try:
+                result = Entry(super().open(name, mode, pwd, force_zip64=force_zip64))
+                budget.check()
+                return result
+            except BaseException:
+                budget.mark_failed()
+                if result is not None:
+                    try:
+                        result.close()
+                    except BaseException:
+                        pass
+                raise
+
+        def writestr(self, zinfo_or_arcname, data, compress_type=None, compresslevel=None):
+            try:
+                budget.check()
+                if type(data) is str:
+                    # Check before ZipFile encodes the whole metadata string.
+                    if len(data) > max_entry_bytes or len(data) > max_expanded_bytes - budget.size:
+                        budget.reject()
+                    size = 0
+                    for offset in range(0, len(data), 64 * 1024):
+                        size += len(data[offset:offset + 64 * 1024].encode("utf-8"))
+                        budget.preflight(size)
+                elif type(data) in (bytes, bytearray, memoryview):
+                    budget.preflight(memoryview(data).nbytes)
+                else:
+                    budget.reject()
+                return super().writestr(zinfo_or_arcname, data, compress_type, compresslevel)
+            except BaseException:
+                budget.mark_failed()
+                raise
+
+        def write(self, *_args, **_kwargs):
+            # Every admitted part is already in memory or streamed XML.
+            budget.reject()
+
     class StreamWriter(ExcelWriter):
         def write_worksheet(self, sheet):
-            checkpoint()
+            budget.check()
             sheet._drawing = SpreadsheetDrawing()
             sheet._drawing.charts = sheet._charts
             sheet._drawing.images = sheet._images
@@ -450,12 +587,39 @@ def save_workbook(workbook, stream, checkpoint):
                     writer.close()
             sheet._rels = writer._rels
             self.manifest.append(sheet)
-            checkpoint()
+            budget.check()
 
-    checkpoint()
+    archive = None
+    failed = False
     try:
-        with ZipFile(stream, "w", compression=ZIP_DEFLATED, allowZip64=True) as archive:
-            StreamWriter(workbook, archive).write_data()
-        checkpoint()
+        for value, maximum in ((max_expanded_bytes, MAX_WORKBOOK_EXPANDED_BYTES),
+                               (max_entry_bytes, MAX_WORKBOOK_ENTRY_BYTES),
+                               (max_entries, MAX_WORKBOOK_ENTRIES)):
+            if type(value) is not int or not 0 < value <= maximum:
+                budget.reject()
+        if not callable(checkpoint) or workbook.write_only:
+            budget.reject()
+        budget.check()
+        archive = Archive(stream, "w", compression=ZIP_DEFLATED, allowZip64=True)
+        StreamWriter(workbook, archive).write_data()
+        budget.check()
+    except BaseException:
+        failed = True
+        budget.mark_failed()
+        raise
     finally:
-        workbook.close()
+        try:
+            if archive is not None:
+                archive.close()
+        except BaseException:
+            budget.mark_failed()
+            if not failed:
+                failed = True
+                raise
+        finally:
+            try:
+                workbook.close()
+            except BaseException:
+                budget.mark_failed()
+                if not failed:
+                    raise

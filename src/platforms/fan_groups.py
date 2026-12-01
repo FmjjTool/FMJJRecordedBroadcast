@@ -1026,16 +1026,104 @@ def download_group_avatar(group: FanGroup, force: bool = False) -> bool:
 
 def export_xlsx(platform: str, owner_id: str, groups: list[FanGroup],
                 changes: dict[str, int | None] | None = None,
-                path: Path | None = None) -> Path:
+                path: Path | None = None, *, overwrite: bool = True) -> Path:
+    import secrets
+    import time
+
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
+    from toolbox import output_privacy
+    from toolbox.export_output import ExportOutputs, save_workbook
 
+    failure = "粉丝群导出内容格式或资源限制校验失败，请减少数量后重试"
+    deadline, input_bytes = time.monotonic() + 30, 0
+    publishing = False
+
+    def checkpoint():
+        if not publishing and time.monotonic() >= deadline:
+            raise ValueError(failure)
+
+    def text(value):
+        nonlocal input_bytes
+        checkpoint()
+        if type(value) is not str or len(value) > 32767:
+            raise ValueError(failure)
+        try:
+            size = len(value.encode("utf-8"))
+            if (size > 65536 or input_bytes + size > 8 * 1024 * 1024
+                    or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", value)):
+                raise ValueError(failure)
+            cleaned = output_privacy.clean_text(value)
+            if type(cleaned) is not str or len(cleaned) > 32767:
+                raise ValueError(failure)
+            cleaned_size = len(cleaned.encode("utf-8"))
+            # Charge both source and sanitized forms: derived text is an additional
+            # render input and must not bypass the aggregate budget.
+            charge = size + cleaned_size
+            if (cleaned_size > 65536 or input_bytes + charge > 8 * 1024 * 1024
+                    or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", cleaned)):
+                raise ValueError(failure)
+            input_bytes += charge
+            return cleaned
+        except Exception:
+            raise ValueError(failure) from None
+
+    def number(value, *, signed=False):
+        checkpoint()
+        if value is not None and (type(value) is not int or value.bit_length() > 53
+                                  or (not signed and value < 0)):
+            raise ValueError(failure)
+        return value
+
+    if (type(overwrite) is not bool or type(groups) is not list or len(groups) > 5000
+            or type(platform) is not str or platform not in PLATFORM_LABELS
+            or type(owner_id) is not str or len(owner_id) > 256
+            or (changes is not None and (type(changes) is not dict or len(changes) > 5000))):
+        raise ValueError(failure)
+    safe_changes = {}
+    for key, value in (changes or {}).items():
+        text(key)
+        safe_changes[key] = number(value, signed=True)
+    rows = []
+    for index, group in enumerate(groups, 1):
+        checkpoint()
+        if type(group) is not FanGroup:
+            raise ValueError(failure)
+        values = {key: text(getattr(group, key)) for key in (
+            "name", "group_id", "group_no", "owner_uid", "entry_limit",
+            "tags", "notice", "url", "avatar_path")}
+        delta = safe_changes.get(group.group_id)
+        delta_text = "" if delta is None else (f"+{delta}" if delta > 0 else str(delta))
+        avatar_file = text(f"头像/{Path(values['avatar_path']).name}") if values["avatar_path"] else ""
+        rows.append([index, values["name"], values["group_id"], values["group_no"],
+                     number(group.member_count), delta_text, number(group.member_limit),
+                     values["owner_uid"], values["entry_limit"], values["tags"],
+                     values["notice"], values["url"], avatar_file])
+
+    default_path = path is None
+    allow_overwrite = overwrite and not default_path
     if path is None:
+        from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        path = group_dir(platform, owner_id) / f"粉丝群_{ts}.xlsx"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    changes = changes or {}
+        path = (Path(get_export_dir_readonly()) / EXPORT_CATEGORIES["fan_groups"]
+                / PLATFORM_LABELS[platform] / _safe_name(owner_id) / f"粉丝群_{ts}.xlsx")
+    if type(path) not in (str, type(Path())):
+        raise ValueError(failure)
+    if len(str(path)) > 4096:
+        raise ValueError(failure)
+    path = Path(path).absolute()
+    root = path.parent
+    while not root.exists():
+        checkpoint()
+        root = root.parent
+    output = ExportOutputs([root], workspace=root,
+        open_output=lambda target: open(target, "xb", buffering=0), checkpoint=checkpoint,
+        max_total_bytes=32 * 1024 * 1024, max_file_bytes=32 * 1024 * 1024, max_entries=128)
+    output.path(path, missing=True)
+    if not allow_overwrite and path.exists():
+        raise ValueError("同名导出文件已存在，请稍后重试")
+    output.mkdir(path.parent)
 
     wb = Workbook()
     ws = wb.active
@@ -1056,12 +1144,30 @@ def export_xlsx(platform: str, owner_id: str, groups: list[FanGroup],
         ws.column_dimensions[get_column_letter(i)].width = w
 
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    for idx, g in enumerate(groups, 1):
-        delta = changes.get(g.group_id)
-        delta_text = "" if delta is None else (f"+{delta}" if delta > 0 else str(delta))
-        avatar_file = f"头像/{Path(g.avatar_path).name}" if g.avatar_path else ""
-        ws.append([idx, g.name, g.group_id, g.group_no, g.member_count,
-                   delta_text, g.member_limit, g.owner_uid, g.entry_limit,
-                   g.tags, g.notice, g.url, avatar_file, now])
-    wb.save(str(path))
+    for row in rows:
+        checkpoint()
+        ws.append([*row, now])
+    temporary = path.with_name("." + secrets.token_hex(12) + ".xlsx")
+    try:
+        for row in ws.iter_rows():
+            checkpoint()
+            for cell in row:
+                if type(cell.value) is str:
+                    cell.value = text(cell.value)
+                    cell.data_type = "s"
+                    cell.hyperlink = None
+        with output.open(temporary) as stream:
+            save_workbook(wb, stream, checkpoint)
+        checkpoint()
+        if not allow_overwrite and path.exists():
+            raise ValueError(failure)
+        # The completed file is the commit point; no timed work follows it.
+        publishing = True
+        output.replace(temporary, path, overwrite=allow_overwrite)
+        output.finish()
+    except Exception:
+        raise ValueError(failure) from None
+    finally:
+        wb.close()
+        output.remove_owned(temporary)
     return path
