@@ -1,23 +1,28 @@
 """录制桥共用边界：公开回执白名单与当前用户的短期通道密钥封装。
 
 不读取账户存储；名称/备注只做展示脱敏，动作回执由本地固定模板生成。
-描述文件 v3 的 token 是 Windows 当前用户 DPAPI 密文；请求须携带单调时钟期限，
+描述文件 v4 的 token 是 Windows 当前用户 DPAPI 密文，绑定版本/端口/进程；请求须携带单调时钟期限，
 不兼容旧版通道文件或无期限的请求；
 缺少安全存储能力时拒绝启用控制桥，不降级保存明文。
 """
 from __future__ import annotations
 
 import base64
+import json
 import os
 import re
 import unicodedata
 from urllib.parse import unquote
 
-DESCRIPTOR_VERSION = 3
+DESCRIPTOR_VERSION = 4
 DEADLINE_HEADER = "X-Bridge-Deadline-Ns"
 MAX_CALL_TIMEOUT = 30.0
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{16,128}\Z")
 _ROOM = re.compile(r"[A-Za-z0-9_.:-]{1,256}\Z")
+_ROOM_SECRET_LABEL = re.compile(
+    r"(?:^|:)(?:cookie|(?:access[_.-]?|refresh[_.-]?)?token|authorization|bearer|"
+    r"password|passwd|secret|session|signature|credential|csrf|xsrf|api[_.-]?key|"
+    r"sessdata|bili_jct|sign|auth|key|sid|skey|ak|sk|st):", re.IGNORECASE)
 _HIDDEN = "[已隐藏敏感内容]"
 _SENSITIVE = re.compile(
     r"cookie|token|authorization|bearer|password|passwd|secret|session|"
@@ -35,7 +40,8 @@ _MESSAGES = {
 
 def checked_room(value: str, *, empty: bool = False, secrets=()) -> str:
     if (type(value) is not str or (not value and not empty) or
-            (value and _ROOM.fullmatch(value) is None) or
+            (value and (_ROOM.fullmatch(value) is None or
+                        _ROOM_SECRET_LABEL.search(value) is not None)) or
             any(secret and secret in value for secret in secrets)):
         raise ValueError("录制房间号无效")
     return value
@@ -158,17 +164,45 @@ def _dpapi(data: bytes, *, decrypt: bool) -> bytes:
             kernel.LocalFree(output.data)
 
 
-def seal_token(token: str) -> str:
+def _descriptor_context(port: int, pid: int) -> None:
+    if (type(port) is not int or not 1 <= port <= 65535 or
+            type(pid) is not int or not 1 <= pid <= 0xffffffff):
+        raise ValueError("录制通道信息无效")
+
+
+def seal_token(token: str, *, port: int, pid: int) -> str:
+    _descriptor_context(port, pid)
     if type(token) is not str or _TOKEN.fullmatch(token) is None:
         raise ValueError("录制通道信息无效")
-    return "dpapi:v1:" + base64.b64encode(_dpapi(token.encode("ascii"), decrypt=False)).decode("ascii")
+    payload = json.dumps({"version": DESCRIPTOR_VERSION, "port": port,
+                          "pid": pid, "token": token}, separators=(",", ":")).encode("ascii")
+    return "dpapi:v1:" + base64.b64encode(_dpapi(payload, decrypt=False)).decode("ascii")
 
 
-def unseal_token(value: str) -> str:
+def unseal_token(value: str, *, port: int, pid: int) -> str:
+    _descriptor_context(port, pid)
     if type(value) is not str or not value.startswith("dpapi:v1:") or len(value) > 4096:
         raise ValueError("录制通道信息无效")
-    raw = base64.b64decode(value[9:], validate=True)
-    token = _dpapi(raw, decrypt=True).decode("ascii")
-    if _TOKEN.fullmatch(token) is None:
+
+    def pairs(items):
+        result = {}
+        for key, child in items:
+            if key in result:
+                raise ValueError("录制通道信息无效")
+            result[key] = child
+        return result
+
+    try:
+        raw = base64.b64decode(value[9:], validate=True)
+        payload = json.loads(_dpapi(raw, decrypt=True).decode("ascii"),
+                             object_pairs_hook=pairs)
+    except (ValueError, UnicodeError, RecursionError):
+        raise ValueError("录制通道信息无效") from None
+    if (type(payload) is not dict or
+            set(payload) != {"version", "port", "pid", "token"} or
+            type(payload["version"]) is not int or payload["version"] != DESCRIPTOR_VERSION or
+            type(payload["port"]) is not int or payload["port"] != port or
+            type(payload["pid"]) is not int or payload["pid"] != pid or
+            type(payload["token"]) is not str or _TOKEN.fullmatch(payload["token"]) is None):
         raise ValueError("录制通道信息无效")
-    return token
+    return payload["token"]

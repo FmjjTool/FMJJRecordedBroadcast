@@ -11,7 +11,7 @@ import threading
 import time
 
 from toolbox import live_record
-from toolbox.live_record_bridge_contract import MAX_CALL_TIMEOUT, public_action, public_status
+from toolbox.live_record_bridge_contract import MAX_CALL_TIMEOUT, checked_room, public_action, public_status
 
 _CALL_TIMEOUT = 20.0
 _MAX_PENDING_CALLS = 4
@@ -22,6 +22,7 @@ class DesktopRecordController:
         self._app = app
         self._calls_lock = threading.RLock()
         self._pending = {}
+        self._call_context = threading.local()
 
     def status(self) -> dict:
         return self.dispatch("status")
@@ -87,6 +88,13 @@ class DesktopRecordController:
             execution = "unknown" if call["started"] else "not_started"
             return public_action({"ok": False, "execution": execution}, "start_record")
 
+        def checkpoint():
+            with self._calls_lock:
+                if (call["cancelled"] or time.monotonic() >= call["deadline"] or
+                        (cancelled is not None and cancelled.is_set())):
+                    call["cancelled"] = True
+                    raise TimeoutError("录制请求已取消或过期")
+
         def run():
             with self._calls_lock:
                 if call["started"]:
@@ -102,12 +110,18 @@ class DesktopRecordController:
                     call["done"].set()
                     return
                 call["started"] = True
+            previous = getattr(self._call_context, "checkpoint", None)
+            self._call_context.checkpoint = checkpoint
             try:
                 result = callback()
             except Exception:
                 # No exception/business text crosses the controller boundary.
                 result = public_action({"ok": False, "execution": "unknown"},
                                        "start_record")
+            finally:
+                # A nested Qt callback must restore the enclosing request's
+                # lease, rather than lending it the nested request's deadline.
+                self._call_context.checkpoint = previous
             with self._calls_lock:
                 if (time.monotonic() >= call["deadline"] or
                         (cancelled is not None and cancelled.is_set())):
@@ -151,6 +165,11 @@ class DesktopRecordController:
                     {"ok": False, "execution": execution}, "start_record")
                 call["done"].set()
 
+    def _checkpoint(self) -> None:
+        check = getattr(self._call_context, "checkpoint", None)
+        if check is not None:
+            check()
+
     def _do_action(self, platform: str, room: str, action: str,
                    extra: dict | None = None) -> dict:
         from gui_qt.live_record_window import open_live_record_window
@@ -158,25 +177,27 @@ class DesktopRecordController:
         extra = extra or {}
         # Opening the UI must not import the target room: add/control below is
         # the only owner of anchor mutations, after checking the action.
+        self._checkpoint()
         win = open_live_record_window(self._app, platform=platform)
+        self._checkpoint()
         pane = win.panes.get(platform)
         if pane is None:
             return {"ok": False, "message": "平台不存在"}
         manager = pane.manager
         if action == "import_anchors":
-            return _import_anchors(pane, manager, platform, extra)
+            return _import_anchors(pane, manager, platform, extra, self._checkpoint)
         anchor = next((item for item in manager.anchors
                        if str(item.room) == str(room)), None)
         if action == "add_anchor":
             if anchor is not None:
                 return {"ok": False, "message": "该房间已在列表中"}
-            return _add_anchor(pane, manager, platform, room, extra)
+            return _add_anchor(pane, manager, platform, room, extra, self._checkpoint)
         if anchor is None:
             return {"ok": False, "message": "主播不存在"}
+        self._checkpoint()
         if action == "start_monitor":
             anchor.monitoring = True
-            if not manager.running:
-                manager.start_monitor()
+            _start_monitor(manager, self._checkpoint)
             message = "已开启监控"
         elif action == "stop_monitor":
             anchor.monitoring = False
@@ -187,7 +208,7 @@ class DesktopRecordController:
             anchor._want_record = True
             ok, text = manager.start_record(anchor)
             if not ok:
-                return {"ok": False, "message": text or "无法开始录制"}
+                return {"ok": False, "execution": "unknown"}
             message = "已开始录制"
         elif action == "stop_record":
             anchor._want_record = False
@@ -195,16 +216,30 @@ class DesktopRecordController:
             message = "已请求停止录制"
         else:
             return {"ok": False, "message": "不支持的操作"}
-        try:
-            pane.model.refresh_all()
-            pane.save()
-        except Exception:
-            pass
+        _save_pane(pane, self._checkpoint)
         return {"ok": True, "message": message}
 
 
+def _start_monitor(manager, checkpoint) -> None:
+    checkpoint()
+    if not manager.running:
+        manager.start_monitor()
+        if not manager.running:
+            raise RuntimeError("监控未能启动")
+
+
+def _save_pane(pane, checkpoint) -> None:
+    checkpoint()
+    pane.model.refresh_all()
+    checkpoint()
+    # PlatformPane.save() discards this boolean. Check the existing window
+    # writer directly so a rejected disk write cannot become a success receipt.
+    if pane.win.save_state() is not True:
+        raise RuntimeError("录制配置未能保存")
+
+
 def _add_anchor(pane, manager, platform: str, room: str,
-                extra: dict) -> dict:
+                extra: dict, checkpoint) -> dict:
     """新增一个主播：与桌面「添加主播」同样的落库路径（追加 + 刷新 + 保存）。"""
     anchor = live_record.Anchor(
         platform=platform, room=room,
@@ -215,26 +250,20 @@ def _add_anchor(pane, manager, platform: str, room: str,
         quality_label=str(extra.get("quality_label") or ""),
         stop_minutes=int(extra.get("stop_minutes") or 0))
     anchor._want_record = bool(extra.get("want_record"))
+    checkpoint()
     manager.anchors.append(anchor)
-    if anchor.monitoring and not manager.running:
-        try:
-            manager.start_monitor()
-        except Exception:  # noqa: BLE001 - 监控起不来不影响已添加
-            pass
+    if anchor.monitoring:
+        _start_monitor(manager, checkpoint)
     if anchor._want_record:
-        try:
-            manager.start_record(anchor)
-        except Exception:  # noqa: BLE001
-            pass
-    try:
-        pane.model.refresh_all()
-        pane.save()
-    except Exception:  # noqa: BLE001
-        pass
+        checkpoint()
+        ok, _text = manager.start_record(anchor)
+        if not ok:
+            return {"ok": False, "execution": "unknown"}
+    _save_pane(pane, checkpoint)
     return {"ok": True, "room": room, "message": "已添加主播"}
 
 
-def _import_anchors(pane, manager, platform: str, extra: dict) -> dict:
+def _import_anchors(pane, manager, platform: str, extra: dict, checkpoint) -> dict:
     """批量导入：每行一个房间号或直播间链接，重复的跳过。"""
     from toolbox.live_room_resolver import parse_room_input
 
@@ -245,29 +274,29 @@ def _import_anchors(pane, manager, platform: str, extra: dict) -> dict:
     existing = {str(item.room) for item in manager.anchors}
     added = skipped = 0
     for line in lines:
+        checkpoint()
         room = parse_room_input(platform, line)
+        checkpoint()
+        try:
+            room = checked_room(room)
+        except ValueError:
+            skipped += 1
+            continue
         if not room or room in existing:
             skipped += 1
             continue
         anchor = live_record.Anchor(platform=platform, room=room,
                                     monitoring=True)
         anchor._want_record = False
+        checkpoint()
         manager.anchors.append(anchor)
         existing.add(room)
         added += 1
     if not added:
         return {"ok": False, "added": 0, "skipped": skipped,
                 "message": "没有新增（全部重复或无法识别）"}
-    if not manager.running:
-        try:
-            manager.start_monitor()
-        except Exception:  # noqa: BLE001
-            pass
-    try:
-        pane.model.refresh_all()
-        pane.save()
-    except Exception:  # noqa: BLE001
-        pass
+    _start_monitor(manager, checkpoint)
+    _save_pane(pane, checkpoint)
     return {"ok": True, "added": added, "skipped": skipped,
             "message": "新增 %d 个房间%s" % (
                 added, ("，跳过 %d" % skipped) if skipped else "")}

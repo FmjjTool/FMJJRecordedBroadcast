@@ -1,7 +1,7 @@
 """桌面录制控制桥（L3）：本机 HTTP 通道，供 WebUI 子进程远控桌面录制。
 
 只监听 127.0.0.1，随机端口 + 随机令牌；桥信息写入
-`logs/webui_desktop_bridge.json` v3（pid / port / 当前用户 DPAPI 密文），
+`logs/webui_desktop_bridge.json` v4（pid / port / 绑定上下文的当前用户 DPAPI 密文），
 本模块为唯一 writer，WebUI 只读。该派生会话文件不进入配置或备份；
 退出仅移除本实例仍拥有的文件，崩溃残留在下次成功启动时原子替换。
 控制器由桌面侧注入（Qt 侧负责切主线程），本模块不 import PySide6。
@@ -384,8 +384,9 @@ class DesktopBridge:
             raise
 
     def _write_file(self, port: int) -> None:
+        pid = os.getpid()
         payload = {"version": DESCRIPTOR_VERSION, "port": int(port),
-                   "token": seal_token(self._token), "pid": os.getpid()}
+                   "token": seal_token(self._token, port=port, pid=pid), "pid": pid}
         raw = json.dumps(payload).encode("utf-8")
         path = self.file_path
         self._check_path(path, missing=True)
@@ -437,12 +438,23 @@ class DesktopBridge:
 
 class _ThreadingServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
     request_queue_size = 8
 
     def __init__(self, *args, **kwargs):
         self._connection_slots = threading.BoundedSemaphore(_MAX_CONNECTIONS)
         super().__init__(*args, **kwargs)
+
+    def server_bind(self):
+        if os.name == "nt":
+            # SO_REUSEADDR permits another Windows process to listen on our
+            # live port and receive the session credential. Require exclusive
+            # ownership before binding; missing support must fail closed.
+            exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+            if exclusive is None:
+                raise OSError("exclusive bridge listener unavailable")
+            self.socket.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+        super().server_bind()
 
     def process_request(self, request, client_address):
         if not self._connection_slots.acquire(blocking=False):
@@ -469,7 +481,10 @@ class _ThreadingServer(ThreadingHTTPServer):
     def shutdown_request(self, request):
         try:
             request.shutdown(socket.SHUT_WR)
-            deadline = time.monotonic() + 0.1
+            # Briefly drain late body bytes after the write-half closes, so
+            # Windows does not discard the rejection receipt with a reset.
+            # This never resumes request handling and remains byte/time bound.
+            deadline = time.monotonic() + 0.25
             remaining = 64 * 1024
             while remaining > 0:
                 wait = deadline - time.monotonic()

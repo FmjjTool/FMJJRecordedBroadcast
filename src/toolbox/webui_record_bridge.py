@@ -1,7 +1,7 @@
 """WebUI 侧录制控制桥客户端（L3）：读取桌面桥信息并调用本机通道。
 
-桥信息由桌面程序写在 `logs/webui_desktop_bridge.json` v3（随机端口 +
-当前 Windows 用户 DPAPI 密文，仅读当前会话）。使用 `http.client` 直连
+桥信息由桌面程序写在 `logs/webui_desktop_bridge.json` v4（随机端口 +
+绑定版本/端口/进程的当前 Windows 用户 DPAPI 密文，仅读当前会话）。使用 `http.client` 直连
 127.0.0.1，避免 urllib 代理/环境差异；
 浏览器不直接接触桥令牌。
 """
@@ -184,10 +184,11 @@ def bridge_info() -> dict | None:
         if (set(data) != {"version", "port", "token", "pid"} or
                 type(data.get("version")) is not int or data["version"] != DESCRIPTOR_VERSION):
             return None
-        port, token = data.get("port"), unseal_token(data.get("token"))
-        _connection_info(port, token)
         if type(data["pid"]) is not int or not 1 <= data["pid"] <= 0xffffffff:
             return None
+        port = data["port"]
+        token = unseal_token(data["token"], port=port, pid=data["pid"])
+        _connection_info(port, token)
         return {"port": port, "token": token}
     except Exception:
         return None
