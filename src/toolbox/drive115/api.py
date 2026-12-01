@@ -44,6 +44,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import secrets
 import time
 import zlib
@@ -126,6 +127,35 @@ def _int(value, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _bounded_text(value, maximum: int = 4096, *, empty: bool = False) -> bool:
+    return (isinstance(value, str) and (bool(value) or empty)
+            and len(value) <= maximum
+            and not any(ord(c) < 32 or ord(c) == 127 for c in value))
+
+
+def _positive_id(value) -> str:
+    if type(value) is int and 0 < value < 10 ** 20:
+        return str(value)
+    if isinstance(value, str) and re.fullmatch(r'[1-9][0-9]{0,19}', value):
+        return value
+    raise Drive115Error(-1, '账户标识结构异常')
+
+
+def _credential_data(payload, path: str) -> dict:
+    """115 票据接口允许直接对象或 data 对象，失败标记不能被有效字段掩盖。"""
+    if (not isinstance(payload, dict)
+            or ('state' in payload and payload['state'] is not True)
+            or ('success' in payload and payload['success'] is not True)
+            or ('errno' in payload and not (
+                (type(payload['errno']) is int and payload['errno'] == 0)
+                or payload['errno'] == '0'))):
+        raise Drive115Error(-1, '平台拒绝凭证请求或响应结构异常', path)
+    data = payload.get('data', payload)
+    if not isinstance(data, dict):
+        raise Drive115Error(-1, '凭证响应结构异常', path)
+    return data
 
 
 def _md5_hex(data: bytes) -> str:
@@ -378,14 +408,20 @@ class Drive115Client:
         """当前登录账号（`uname` / `uid`）；未登录由调用方按异常处理。"""
         payload = self._request("GET", "", url=NAV_URL)
         data = payload.get("data")
-        return data if isinstance(data, dict) else {}
+        if not isinstance(data, dict):
+            raise Drive115Error(-1, '账户响应结构异常')
+        uid = _positive_id(data.get('uid', data.get('user_id')))
+        name = data.get('uname', data.get('user_name', ''))
+        if not _bounded_text(name, 256, empty=True):
+            raise Drive115Error(-1, '账户响应结构异常')
+        return {'uid': uid, 'uname': name}
 
     @property
     def user_id(self) -> str:
         if self._user_id:
             return self._user_id
         data = self.user_info()
-        self._user_id = str(data.get("uid") or data.get("user_id") or "")
+        self._user_id = data['uid']
         return self._user_id
 
     # ==================== 目录 ====================
@@ -600,7 +636,8 @@ class Drive115Client:
                     on_stage=None, hashes=None, resume=None) -> dict:
         """上传一个文件：先试秒传，未命中再走阿里云 OSS 直传（单次 PUT）。
 
-        协议细节见模块文档；`hashes` 是引擎算好的 (md5, sha1)，没传就自己算。
+        `resume` 只自动恢复已确认回执的目录核对；初始化或 PUT 结果不明时保留拒绝重放。
+        `hashes` 可提供引擎摘要，但必须与当前源文件重新计算结果一致。
         """
         path = Path(local_path)
         size = path.stat().st_size
@@ -611,10 +648,57 @@ class Drive115Client:
         remote_dir = checked_remote_dir(remote_dir or '')
         if on_stage is not None:
             on_stage("hash", path.name, size)
-        md5, sha1 = hashes if hashes else self.digest(path)
-        sha1 = str(sha1).upper()
-        user_id, userkey = self._upload_credentials()
+        md5, sha1 = file_hashes(path, self.session.check_active)
+        sha1 = sha1.upper()
+        if hashes is not None and (not isinstance(hashes, (tuple, list)) or len(hashes) != 2
+                or hashes[0] != md5 or not isinstance(hashes[1], str) or hashes[1].upper() != sha1):
+            raise Drive115Error(-1, '上传摘要与当前文件不符，已停止')
+
+        saved = resume.load() if resume is not None else {}
+        cid, pick_code, instant = '', '', False
+        phase = 'initializing'
+        if saved:
+            fields = {'_identity', 'schema', 'md5', 'sha1', 'size', 'name', 'remote_dir',
+                      'cid', 'phase', 'pick_code', 'instant'}
+            if (set(saved) != fields or type(saved.get('schema')) is not int or saved['schema'] != 1
+                    or saved.get('md5') != md5 or saved.get('sha1') != sha1
+                    or type(saved.get('size')) is not int or saved['size'] != size
+                    or saved.get('name') != path.name or saved.get('remote_dir') != remote_dir
+                    or not _bounded_text(saved.get('cid'), 1024)
+                    or saved.get('phase') != 'confirm'
+                    or not _bounded_text(saved.get('pick_code'), 1024)
+                    or type(saved.get('instant')) is not bool):
+                raise Drive115Error(-1, '上传断点与文件或目标不符或结果不明，已保留并停止')
+            cid, pick_code, instant = saved['cid'], saved['pick_code'], saved['instant']
+            phase = 'confirm'
+
+        def _persist() -> None:
+            if resume is not None:
+                resume.save({'schema': 1, 'md5': md5, 'sha1': sha1, 'size': size,
+                             'name': path.name, 'remote_dir': remote_dir, 'cid': cid,
+                             'phase': phase, 'pick_code': pick_code, 'instant': instant})
+
+        def _finish() -> dict:
+            confirmed_fid = self._confirm_upload(cid, path.name, size, pick_code)
+            if resume is not None:
+                resume.clear()
+            self._index_cache.pop(remote_dir, None)
+            if on_progress is not None:
+                try:
+                    on_progress(size, size)
+                except Exception:  # noqa: BLE001 - 界面回调不改变已完成结果
+                    pass
+            return {'fid': confirmed_fid, 'instant': instant, 'visible': True,
+                    'md5': md5, 'size': size}
+
+        if phase == 'confirm':
+            return _finish()
+        # 先验证旧记录，再进行任何建目录或领取上传票据请求。
         cid = self.ensure_dir(remote_dir)
+        if not _bounded_text(cid, 1024):
+            raise Drive115Error(-1, '上传目标目录未确认，已停止')
+        _persist()
+        user_id, userkey = self._upload_credentials()
         target = f"U_1_{cid}"
 
         last_error: Drive115Error | None = None
@@ -639,22 +723,20 @@ class Drive115Client:
                     raise
                 self._version_confirmed = True
                 if status == 2:
-                    confirmed_fid = self._confirm_upload(cid, path.name, size, pick_code)
-                    if on_progress is not None:
-                        try:
-                            on_progress(size, size)
-                        except Exception:  # noqa: BLE001
-                            pass
-                    return {"fid": confirmed_fid, "instant": True, "md5": md5, "size": size}
+                    phase, instant = 'confirm', True
+                    _persist()
+                    return _finish()
                 if not (bucket and obj):
                     raise Drive115Error(
                         -1, '上传初始化未返回有效存储信息', '/initupload')
                 if on_stage is not None:
                     on_stage("upload", path.name, size)
+                phase = 'uploading'
+                _persist()
                 self._oss_put(path, bucket, obj, callback, size, on_progress)
-                confirmed_fid = self._confirm_upload(cid, path.name, size, pick_code)
-                self._index_cache.pop(remote_dir, None)
-                return {"fid": confirmed_fid, "instant": False, "md5": md5, "size": size}
+                phase = 'confirm'
+                _persist()
+                return _finish()
             if (app_ver == candidates[0] and last_error is not None
                     and "token invalid" in str(last_error)):
                 # 首档（已验证可用的版本）两次都 token invalid：不是版本问题，别再换档空转
@@ -665,15 +747,24 @@ class Drive115Client:
         raise Drive115Error(-1, "115 上传初始化失败", "/initupload")
 
     def _confirm_upload(self, cid: str, name: str, size: int, pick_code: str) -> str:
-        if not pick_code:
+        if not _bounded_text(pick_code, 1024):
             raise Drive115Error(-1, '上传完成文件号未确认，须人工核对')
-        matches = [entry for entry in self.list_entries(cid)
-                   if not entry['dir'] and entry['file_name'] == name
-                   and entry['size'] == size and entry['download_id'] == pick_code
-                   and entry['fid']]
+        # 完成确认读取原始字段，不能让列表显示用的 str/int 容错制造成功。
+        matches = []
+        for raw in self.list_dir(cid):
+            raw_size = raw.get('s')
+            exact_size = (type(raw_size) is int and raw_size == size) or (
+                isinstance(raw_size, str) and raw_size == str(size))
+            fid, raw_name = raw.get('fid'), raw.get('n', raw.get('fn'))
+            if (not self._is_dir(raw) and isinstance(raw_name, str) and raw_name == name
+                    and exact_size and raw.get('pc') == pick_code):
+                if type(fid) is int and fid > 0:
+                    matches.append(str(fid))
+                elif _bounded_text(fid, 1024):
+                    matches.append(fid)
         if len(matches) != 1:
             raise Drive115Error(-1, '上传后未确认同一文件和长度，须人工核对')
-        return matches[0]['fid']
+        return matches[0]
 
     def _probe_filename(self, path: Path, sha1: str, size: int, target: str,
                         user_id: int, userkey: str, app_ver: str) -> str:
@@ -757,11 +848,15 @@ class Drive115Client:
                 raise Drive115Error(-1, '上传初始化响应无法解析', '/initupload') from None
             if not isinstance(payload, dict):
                 raise Drive115Error(-1, '上传初始化响应结构异常')
-            if payload.get("state") is False:
+            if 'state' in payload and payload['state'] is not True:
                 raise Drive115Error(-1, '上传初始化被拒绝', '/initupload')
             nested = payload.get("data")
+            if 'data' in payload and not isinstance(nested, dict):
+                raise Drive115Error(-1, '上传初始化响应结构异常', '/initupload')
             data = nested if isinstance(nested, dict) else payload
-            status = _int(data.get("status", payload.get("status")))
+            status = data.get('status', payload.get('status'))
+            if type(status) is not int:
+                raise Drive115Error(-1, '上传初始化状态不明确', '/initupload')
             status_code = _int(data.get("statuscode", payload.get("statuscode")))
             sign_key = str(data.get("sign_key") or payload.get("sign_key") or "")
             sign_check = str(data.get("sign_check") or payload.get("sign_check") or "")
@@ -774,19 +869,25 @@ class Drive115Client:
                 continue
             break
 
-        status = _int(data.get("status", payload.get("status")))
-        pick_code = str(data.get("pick_code") or data.get("pickcode")
-                        or payload.get("pick_code") or "")
-        bucket = str(data.get("bucket") or "")
-        obj = str(data.get("object") or "")
-        callback = data.get("callback") if isinstance(data.get("callback"), dict) else {}
-        if status != 2 and not (bucket and obj):
+        status = data.get('status', payload.get('status'))
+        pick_code = data.get('pick_code', data.get('pickcode', payload.get('pick_code', '')))
+        bucket, obj = data.get('bucket', ''), data.get('object', '')
+        callback = data.get('callback', {})
+        if type(status) is not int or status not in (1, 2):
             status_code = _int(data.get("statuscode", payload.get("statuscode")))
             status_msg = str(data.get("statusmsg") or payload.get("statusmsg")
                              or data.get("message") or "")
             message = ('请升级到最新版本' if '升级到最新版本' in status_msg else
                        'token invalid' if status_msg.lower() == 'token invalid' else '上传初始化被拒绝')
             raise Drive115Error(-1, message, '/initupload')
+        if (not _bounded_text(pick_code, 1024)
+                or (status == 1 and (not isinstance(bucket, str)
+                    or not re.fullmatch(r'[a-z0-9][a-z0-9-]{1,61}[a-z0-9]', bucket)
+                    or not _bounded_text(obj)))
+                or not isinstance(callback, dict)
+                or set(callback) - {'callback', 'callback_var'}
+                or any(not _bounded_text(value, 65536, empty=True) for value in callback.values())):
+            raise Drive115Error(-1, '上传初始化存储信息结构异常', '/initupload')
         return payload, data, status, pick_code, bucket, obj, callback
 
     # ==================== 上传辅助 ====================
@@ -846,14 +947,12 @@ class Drive115Client:
             resp = self.session.post(UPLOAD_INFO_URL, json={},
                                      headers=self._upload_headers(), timeout=TIMEOUT)
             payload = resp.json()
-        except (requests.RequestException, OSError, ValueError) as exc:
-            raise Drive115Error(-1, f"取上传凭证失败：{exc}", "/app/uploadinfo")
-        if not isinstance(payload, dict):
-            raise Drive115Error(-1, "上传凭证结构异常", "/app/uploadinfo")
-        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-        user_id = _int(data.get("user_id") or data.get("userid") or data.get("uid"))
-        userkey = str(data.get("userkey") or data.get("user_key") or "")
-        if not (user_id and userkey):
+        except (requests.RequestException, OSError, ValueError):
+            raise Drive115Error(-1, '取上传凭证失败', '/app/uploadinfo') from None
+        data = _credential_data(payload, '/app/uploadinfo')
+        user_id = int(_positive_id(data.get('user_id', data.get('userid', data.get('uid')))))
+        userkey = data.get('userkey', data.get('user_key'))
+        if not _bounded_text(userkey):
             raise Drive115Error(-1,
                                 '上传凭证结构异常', '/app/uploadinfo')
         self._upload_user = (user_id, userkey)
@@ -876,17 +975,15 @@ class Drive115Client:
             payload = self.session.get(OSS_TOKEN_URL,
                                        headers=self._upload_headers(),
                                        timeout=TIMEOUT).json()
-        except (requests.RequestException, OSError, ValueError) as exc:
-            raise Drive115Error(-1, f"取 OSS 上传令牌失败：{exc}", "/3.0/gettoken.php")
-        if not isinstance(payload, dict):
-            raise Drive115Error(-1, "OSS 令牌结构异常", "/3.0/gettoken.php")
-        data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        except (requests.RequestException, OSError, ValueError):
+            raise Drive115Error(-1, '取 OSS 上传令牌失败', '/3.0/gettoken.php') from None
+        data = _credential_data(payload, '/3.0/gettoken.php')
         token = {
-            "key_id": str(data.get("AccessKeyId") or data.get("AccessKeyID") or ""),
-            "key_secret": str(data.get("AccessKeySecret") or ""),
-            "security": str(data.get("SecurityToken") or ""),
+            'key_id': data.get('AccessKeyId', data.get('AccessKeyID')),
+            'key_secret': data.get('AccessKeySecret'),
+            'security': data.get('SecurityToken'),
         }
-        if not (token["key_id"] and token["key_secret"] and token["security"]):
+        if not all(_bounded_text(value, 65536) for value in token.values()):
             raise Drive115Error(-1,
                                 '上传令牌结构异常',
                                 "/3.0/gettoken.php")

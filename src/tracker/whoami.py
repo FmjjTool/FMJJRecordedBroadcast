@@ -928,7 +928,11 @@ def _baidu(cookie: str) -> dict:
     result = d.get("result") if isinstance(d.get("result"), dict) else {}
     if type(d.get('errno')) is int and d['errno'] == 0 and isinstance(
             result.get('bdstoken'), str) and result['bdstoken']:
-        return {"ok": True, "username": str(result.get("username") or "")}
+        username = result.get("username", "")
+        if (not isinstance(username, str) or len(username) > 256
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in username)):
+            return {"ok": None, "username": ""}
+        return {"ok": True, "username": username}
     if d.get("errno") in (-6, 2, 111, 116, -3):
         return {"ok": False, "username": ""}
     return {"ok": None, "username": ""}
@@ -950,13 +954,20 @@ def _115(cookie: str) -> dict:
         return {"ok": None, "username": ""}
     if not isinstance(d, dict):
         return {"ok": None, "username": ""}
-    data = d.get("data") if isinstance(d.get("data"), dict) else {}
-    if d.get("state") is True:
-        nick = str((data or {}).get("uname") or (data or {}).get("user_name")
-                   or "").strip()
-        return {"ok": True, "username": nick}
+    # 明确 state=False 是平台拒绝，即使 data 缺失或非对象也应保留
+    # “未登录”分类；只有 state=True 才要求完整账户结构。
     if d.get("state") is False:
         return {"ok": False, "username": ""}
+    data = d.get("data")
+    if not isinstance(data, dict):
+        return {"ok": None, "username": ""}
+    if d.get("state") is True:
+        nick = data.get("uname", data.get("user_name", ""))
+        if (not isinstance(nick, str) or len(nick) > 256
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in nick)):
+            return {"ok": None, "username": ""}
+        nick = nick.strip()
+        return {"ok": True, "username": nick}
     return {"ok": None, "username": ""}
 
 

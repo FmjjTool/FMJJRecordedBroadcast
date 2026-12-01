@@ -10,9 +10,8 @@ from datetime import datetime
 from typing import Optional
 from urllib.parse import urlparse, parse_qs
 
-import httpx
-
 from .base import PlatformBase, VideoInfo, now_str
+from .page_http import fetch_html
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
@@ -108,14 +107,7 @@ def _get_cookie() -> str:
 
 
 def _fetch(url: str, cookie: str = "") -> str:
-    headers = {"User-Agent": UA, "Referer": "https://www.xiaohongshu.com/",
-               "Accept-Language": "zh-CN,zh;q=0.9"}
-    if cookie:
-        headers["Cookie"] = cookie
-    resp = httpx.get(url, headers=headers, timeout=20, follow_redirects=True)
-    if resp.status_code != 200:
-        raise RuntimeError(f"小红书页面请求失败（HTTP {resp.status_code}）")
-    return resp.text
+    return fetch_html("xiaohongshu", url, cookie=cookie, user_agent=UA)
 
 
 def _video_stream_items(note: dict) -> list:
