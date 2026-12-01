@@ -15,7 +15,7 @@ from pathlib import Path
 
 import yaml
 
-from . import network, settings, snapshot, storage, vault
+from . import network, settings, storage, vault
 
 _MAX_BYTES = 8 * 1024 * 1024
 _MAX_NODES = 256
@@ -249,7 +249,7 @@ def _local_config(cfg: dict) -> tuple[dict, str]:
 
 
 def build_runtime(cfg: dict | None = None) -> tuple[Path, str]:
-    """Create a private immutable snapshot; owner must snapshot.release(path)."""
+    """写 runtime.yaml；返回（配置路径, 用于切换节点的策略组名）。"""
     cfg = dict(settings.load() if cfg is None else cfg)
     if (cfg.get("mode") not in settings.MODES or type(cfg.get("mixed_port")) is not int
             or type(cfg.get("api_port")) is not int
@@ -296,12 +296,11 @@ def build_runtime(cfg: dict | None = None) -> tuple[Path, str]:
     data["secret"] = str(cfg["secret"])
     data.setdefault("ipv6", False)
 
+    path = settings.runtime_path()
     try:
-        path = snapshot.create(yaml.safe_dump(data, allow_unicode=True, sort_keys=False).encode("utf-8"))
-    except snapshot.SnapshotError as exc:
-        error = ProviderError(str(exc))
-        error.cleanup_incomplete = exc.cleanup_incomplete
-        raise error from None
+        storage.write(path, yaml.safe_dump(data, allow_unicode=True, sort_keys=False).encode("utf-8"), _MAX_BYTES)
+    except storage.StorageError:
+        raise ProviderError("运行配置无法安全保存，原文件保持不变") from None
     return path, group
 
 

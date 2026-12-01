@@ -1,8 +1,8 @@
 """mihomo 内核进程管理与本地控制接口。
 
-生命周期：页面/启动引导调用 start() → 生成受保护的独立运行快照 → 启动内核子进程
+生命周期：页面/启动引导调用 start() → 生成 runtime.yaml → 启动内核子进程
 （纳入 Windows Job Object，主程序退出即整树结束）→ 轮询 /version 就绪。
-停止时优先终止 Job Object，再兜底终止进程，确认后清理本次运行快照。
+停止时优先终止 Job Object，再兜底终止进程。
 
 内核只监听 127.0.0.1 的混合端口与控制器端口，本程序通过进程环境变量使用它，
 不改系统代理、不启用 TUN。
@@ -19,7 +19,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import environ, install, network, process, provider, settings, snapshot
+from . import environ, install, network, process, provider, settings
 
 
 class ProxyError(RuntimeError):
@@ -47,9 +47,6 @@ class MihomoCore:
         self._group = ""
         self._cfg: dict | None = None
         self._uncertain = False
-        self._reload_pending = False
-        self._runtime: Path | None = None
-        self._runtimes: list[Path] = []
 
     # ---------- 内核文件 ----------
 
@@ -108,7 +105,7 @@ class MihomoCore:
             "core_path": str(core) if core else "",
             "group": self._group,
             "proxy_url": environ.url(),
-            "cleanup_incomplete": self._uncertain or self._reload_pending,
+            "cleanup_incomplete": self._uncertain,
         }
 
     # ---------- 本地控制接口 ----------
@@ -116,7 +113,7 @@ class MihomoCore:
     def _api(self, method: str, path: str, body: dict | None = None,
              params: dict | None = None, timeout: float = 4.0):
         with self._lock:
-            if self._uncertain or self._reload_pending or not self.is_running() or self._cfg is None:
+            if self._uncertain or not self.is_running() or self._cfg is None:
                 raise ProxyError("本程序没有正在运行的受控代理，请先启动内核")
             allowed = False
             if method == "GET" and path in ("/version", "/proxies"):
@@ -130,16 +127,10 @@ class MihomoCore:
             elif method == "PATCH" and path == "/configs":
                 allowed = isinstance(body, dict) and set(body) == {"mode"} and body["mode"] in settings.MODES and not params
             elif method == "PUT" and path == "/configs":
-                allowed = (bool(self._runtimes)
-                           and body == {"force": True, "path": str(self._runtimes[-1])}
+                allowed = (body == {"force": True, "path": str(settings.runtime_path())}
                            and params == {"force": "true"})
             if not allowed:
                 raise ProxyError("代理控制操作或参数未通过安全校验，已停止操作")
-            try:
-                snapshot.require(self._runtimes[-1] if method == "PUT" and path == "/configs" else self._runtime)
-            except snapshot.SnapshotError:
-                self._uncertain = True
-                raise ProxyError("代理运行快照保护状态无法确认，请先停止本程序代理") from None
             if params:
                 path += "?" + urllib.parse.urlencode(params)
             try:
@@ -231,29 +222,20 @@ class MihomoCore:
 
     def reload(self) -> None:
         with self._lock:
-            if self._uncertain or self._reload_pending or not self.is_running() or self._cfg is None:
+            if self._uncertain or not self.is_running() or self._cfg is None:
                 raise ProxyError("本程序没有正在运行的受控代理，请先启动内核")
             cfg = settings.load()
             for key in ("api_port", "mixed_port", "secret"):
                 cfg[key] = self._cfg[key]
-            path, group = self._build_runtime(cfg)
-            try:
-                self._api("PUT", "/configs", body={"force": True, "path": str(path)},
-                          params={"force": "true"})
-            except BaseException:
-                # The controller may have applied a request whose response was
-                # lost. Retain both private snapshots until this tree stops.
-                self._reload_pending = True
-                raise
-            previous, self._runtime = self._runtime, path
+            path, group = provider.build_runtime(cfg)
+            self._api("PUT", "/configs", body={"force": True, "path": str(path)},
+                      params={"force": "true"})
             self._group = group
-            if previous is not None:
-                self._release_runtime(previous)
 
     def check_exit(self, timeout: float = 10.0) -> str:
         """通过本程序代理访问出口 IP，验证链路真的通了。"""
         with self._lock:
-            if (self._uncertain or self._reload_pending or not self.is_running() or self._cfg is None or
+            if (self._uncertain or not self.is_running() or self._cfg is None or
                     environ.url() != f"http://127.0.0.1:{self._cfg['mixed_port']}"):
                 raise ProxyError("受控程序代理未启用，请先打开开关")
             try:
@@ -265,13 +247,11 @@ class MihomoCore:
 
     def start(self) -> dict:
         with self._lock:
-            if self._uncertain or self._reload_pending:
-                raise ProxyError("上次代理保护或重载状态未确认，已停止新的启动")
+            if self._uncertain:
+                raise ProxyError("上次代理进程树回收状态未确认，已停止新的启动")
             if self.is_running():
                 self.version()
                 return self.status()
-            if self._proc is not None:
-                self._cleanup_process()
             # Enforce independently of resolve_core/status or the calling UI,
             # before settings/runtime/log creation. Never stop an existing core.
             core = self._require_core()
@@ -281,11 +261,10 @@ class MihomoCore:
                 raise ProxyError(
                     f"端口被占用：混合端口 {cfg['mixed_port']}、控制端口 {cfg['api_port']}，"
                     "请在页面里换一组端口后重试")
-            runtime, group = self._build_runtime(cfg)
-            self._runtime = runtime
+            runtime, group = provider.build_runtime(cfg)
+            child_env = {key: value for key, value in os.environ.items()
+                         if key.upper() in process.CHILD_ENV_KEYS}
             try:
-                child_env = {key: value for key, value in os.environ.items()
-                             if key.upper() in process.CHILD_ENV_KEYS}
                 # Preparation can take time. The process boundary additionally
                 # pins the image/ancestors and rehashes under native locks.
                 core = self._require_core(core)
@@ -293,17 +272,13 @@ class MihomoCore:
                     [str(core), "-d", str(settings.proxy_dir()), "-f", str(runtime)],
                     env=child_env, cwd=str(settings.proxy_dir()),
                 )
-            except BaseException as exc:
+            except ProxyError:
                 self._close_log()
-                self._uncertain = bool(getattr(exc, "cleanup_incomplete", False))
-                if not self._uncertain:
-                    self._release_runtime(runtime)
-                    self._runtime = None
-                if isinstance(exc, ProxyError) or not isinstance(exc, Exception):
-                    raise
-                if isinstance(exc, process.ProcessError):
-                    raise ProxyError(str(exc)) from None
-                raise ProxyError("代理启动保护失败，已停止操作") from None
+                raise
+            except process.ProcessError as exc:
+                self._close_log()
+                self._uncertain = exc.cleanup_incomplete
+                raise ProxyError(str(exc)) from None
             self._proc = proc
             self._group = group
             self._job, self._cfg = job, dict(cfg)
@@ -356,33 +331,12 @@ class MihomoCore:
         except process.ProcessError as exc:
             self._uncertain = True
             raise ProxyError(str(exc)) from None
-        for path in list(reversed(self._runtimes)):
-            self._release_runtime(path)
         self._proc = None
         self._job = None
         self._version = ""
         self._cfg = None
         self._group = ""
-        self._runtime = None
-        self._reload_pending = False
         self._close_log()
-
-    def _build_runtime(self, cfg):
-        try:
-            path, group = provider.build_runtime(cfg)
-        except provider.ProviderError as exc:
-            self._uncertain = self._uncertain or bool(getattr(exc, "cleanup_incomplete", False))
-            raise
-        self._runtimes.append(path)
-        return path, group
-
-    def _release_runtime(self, path) -> None:
-        try:
-            snapshot.release(path)
-        except snapshot.SnapshotError as exc:
-            self._uncertain = True
-            raise ProxyError(str(exc)) from None
-        self._runtimes.remove(path)
 
     def _close_log(self) -> None:
         if self._log is not None:
