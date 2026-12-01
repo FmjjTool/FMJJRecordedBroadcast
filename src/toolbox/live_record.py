@@ -1858,34 +1858,42 @@ class RecordManager:
                 pass
 
     def _submit_cover(self, a, task, serial, url, outdir, base):
-        try:
-            from toolbox.recording_cover import submit_cover
-        except Exception:
-            self.emit("「%s」封面保存不可用（不影响视频）" % (a.name or a.room), "warn")
-            return None
+        cover_epoch = getattr(self, "_cover_epoch", 0)
 
         def is_current():
-            return (self._tasks.get(a.key) is task
-                    and getattr(a, "_record_serial", 0) == serial
-                    and bool(a.recording))
+            try:
+                return (self._tasks.get(a.key) is task
+                        and cover_epoch == getattr(self, "_cover_epoch", 0)
+                        and getattr(a, "_record_serial", 0) == serial
+                        and bool(a.recording) and bool(task.is_active()))
+            except Exception:
+                return False
 
         def on_result(job):
             with self._lock:
                 if self._cover_jobs.get(a.key) is job:
                     self._cover_jobs.pop(a.key, None)
-            if job.code == "saved":
-                self.emit("「%s」封面已保存" % (a.name or a.room), "info")
-            elif job.code not in {"exists", "cancelled"}:
-                self.emit("「%s」封面保存失败（%s）" % (a.name or a.room, job.code), "warn")
+                if not is_current():
+                    return
+                if job.code == "saved":
+                    self.emit("直播封面已保存", "info")
+                elif job.code not in {"exists", "cancelled"}:
+                    self.emit("直播封面保存失败（不影响视频）", "warn")
 
-        try:
-            job = submit_cover(url, outdir, base, platform=a.platform,
-                               publication_lock=self._lock, is_current=is_current,
-                               on_result=on_result)
-        except Exception:
-            job = None
-        if job is not None:
-            with self._lock:
+        # 提交、快速完成及登记共用录制锁，停止后不能再登记旧代次任务。
+        with self._lock:
+            if not is_current():
+                return None
+            try:
+                from toolbox.recording_cover import submit_cover
+                job = submit_cover(url, outdir, base, platform=a.platform,
+                                   publication_lock=self._lock, is_current=is_current,
+                                   on_result=on_result)
+            except Exception:
+                if is_current():
+                    self.emit("直播封面保存失败（不影响视频）", "warn")
+                return None
+            if job is not None:
                 if not job.done.is_set():
                     self._cover_jobs[a.key] = job
                 elif self._cover_jobs.get(a.key) is job:
@@ -1940,6 +1948,14 @@ class RecordManager:
         self.running = False
         self.stop_all()
         with self._lock:
+            self._cover_epoch = getattr(self, "_cover_epoch", 0) + 1
+            cover_jobs = list(self._cover_jobs.values())
+            self._cover_jobs.clear()
+            for job in cover_jobs:
+                try:
+                    job.cancel()
+                except Exception:
+                    pass
             self._tasks.clear()
             self._task_info.clear()
             self._retry.clear()
@@ -2135,6 +2151,15 @@ class RecordManager:
     def shutdown(self):
         self.stop_monitor()
         self.stop_all()
+        with self._lock:
+            self._cover_epoch = getattr(self, "_cover_epoch", 0) + 1
+            cover_jobs = list(self._cover_jobs.values())
+            self._cover_jobs.clear()
+            for job in cover_jobs:
+                try:
+                    job.cancel()
+                except Exception:
+                    pass
         for key in list(self._danmaku.keys()):
             self._stop_danmaku(key)
 

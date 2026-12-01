@@ -349,7 +349,7 @@ def _fetch_once(host: str, path: str, cancelled, deadline: float):
 
 def _read_body(response, declared: int | None, sock: socket.socket,
                stop, thread, cancelled, deadline: float) -> bytes:
-    chunks: list[bytes] = []
+    buffer = bytearray()
     count = 0
     try:
         while True:
@@ -361,13 +361,13 @@ def _read_body(response, declared: int | None, sock: socket.socket,
             count += len(chunk)
             if count > MAX_BYTES or (declared is not None and count > declared):
                 raise CoverHTTPError("size", "封面响应超过大小上限")
-            chunks.append(chunk)
+            buffer.extend(chunk)
         _check(cancelled, deadline)
         if declared is not None and count != declared:
             raise CoverHTTPError("size", "封面响应未完整接收")
         if not count:
             raise CoverHTTPError("size", "封面响应为空")
-        return b"".join(chunks)
+        return bytes(buffer)
     except CoverHTTPError:
         raise
     except socket.timeout as exc:

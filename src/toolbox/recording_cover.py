@@ -12,11 +12,11 @@ import os
 import stat
 import threading
 import time
-import uuid
-import ctypes
-import errno
-import ntpath
+import warnings
+from contextlib import ExitStack
 from pathlib import Path
+
+from toolbox.recording_cover_storage import WindowsDirectoryGuard as _DirectoryGuard
 
 
 MAX_COVER_BYTES = 8 * 1024 * 1024
@@ -36,7 +36,7 @@ _ERROR_CODES = {
 class CoverJob:
     """一个不阻塞录制的封面任务。
 
-    code 只暴露固定结果类别，不保存 URL 或底层异常文本。
+    code 只暴露固定结果类别；完成后清空 URL，不保留底层异常文本。
     publication_lock 必须覆盖 is_current 检查与最终发布，以消除
     停止录制和迟到封面之间的 check-then-act 窗口。
     """
@@ -100,6 +100,7 @@ class CoverJob:
         self.path = path if code == "saved" else ""
 
     def _complete(self):
+        self.url = ""
         self.done.set()
         callback = self.on_result
         if callback is not None:
@@ -190,6 +191,9 @@ class CoverJob:
                     if self.cancelled():
                         self._finish("cancelled")
                         return
+                    if time.monotonic() >= deadline:
+                        self._finish("timeout")
+                        return
                     if not _same_directory(outdir, identity):
                         self._finish("path")
                         return
@@ -203,6 +207,13 @@ class CoverJob:
                     if os.path.lexists(final_path):
                         self._finish("exists")
                         return
+                    # 目录/任务检查本身也消耗预算；最后一次观察紧邻发布。
+                    if self.cancelled():
+                        self._finish("cancelled")
+                        return
+                    if time.monotonic() >= deadline:
+                        self._finish("timeout")
+                        return
                     if not _publish_no_clobber(temp_path, final_path, guard=guard):
                         if os.path.lexists(final_path):
                             self._finish("exists")
@@ -215,19 +226,18 @@ class CoverJob:
                 if temp_path:
                     _unlink_owned(temp_path, guard=guard)
                     temp_path = None
-                guard.close()
+                if not guard.close():
+                    self._finish("write")
         except Exception:
             self._finish("internal")
         finally:
-            if temp_path:
-                _unlink_owned(temp_path)
             self._release_slot()
             self._complete()
 
 
 def submit_cover(url, outdir, base, *, platform, publication_lock,
                  is_current, on_result=None):
-    """提交一个有界封面任务；繁忙或线程创建失败时返回 None。"""
+    """始终返回 CoverJob；繁忙或线程创建失败时返回已完成的失败作业。"""
     job = CoverJob(url, outdir, base, platform=platform,
                    publication_lock=publication_lock, is_current=is_current,
                    on_result=on_result)
@@ -249,10 +259,14 @@ def _normalise_image(raw):
     except Exception:
         return None
     with _PIL_LOCK:
-        old_truncated = getattr(ImageFile, "LOAD_TRUNCATED_IMAGES", False)
-        ImageFile.LOAD_TRUNCATED_IMAGES = False
+        # 不能临时改进程全局解码策略：其它图片线程不受本模块的锁保护。
+        if getattr(ImageFile, "LOAD_TRUNCATED_IMAGES", False):
+            return None
         try:
-            with Image.open(io.BytesIO(raw)) as probe:
+            with ExitStack() as stack, warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                probe_buffer = stack.enter_context(io.BytesIO(raw))
+                probe = stack.enter_context(Image.open(probe_buffer))
                 fmt = str(getattr(probe, "format", "") or "").upper()
                 if fmt not in {"JPEG", "PNG", "WEBP"}:
                     return None
@@ -264,29 +278,30 @@ def _normalise_image(raw):
                         or height > MAX_IMAGE_SIDE or width * height > MAX_IMAGE_PIXELS):
                     return None
                 probe.verify()
-            with Image.open(io.BytesIO(raw)) as image:
+                image_buffer = stack.enter_context(io.BytesIO(raw))
+                image = stack.enter_context(Image.open(image_buffer))
                 width, height = image.size
                 if (width < 1 or height < 1 or width > MAX_IMAGE_SIDE
                         or height > MAX_IMAGE_SIDE or width * height > MAX_IMAGE_PIXELS):
                     return None
                 image.load()
+                if getattr(ImageFile, "LOAD_TRUNCATED_IMAGES", False):
+                    return None
                 if int(getattr(image, "n_frames", 1) or 1) != 1:
                     return None
                 if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
-                    rgba = image.convert("RGBA")
-                    background = Image.new("RGB", rgba.size, (255, 255, 255))
-                    background.paste(rgba, mask=rgba.getchannel("A"))
-                    image = background
+                    rgba = stack.enter_context(image.convert("RGBA"))
+                    converted = stack.enter_context(Image.new("RGB", rgba.size, (255, 255, 255)))
+                    mask = stack.enter_context(rgba.getchannel("A"))
+                    converted.paste(rgba, mask=mask)
                 else:
-                    image = image.convert("RGB")
-                out = io.BytesIO()
-                image.save(out, format="JPEG", quality=90, optimize=True)
+                    converted = stack.enter_context(image.convert("RGB"))
+                out = stack.enter_context(io.BytesIO())
+                converted.save(out, format="JPEG", quality=90, optimize=True)
                 value = out.getvalue()
                 return value if 0 < len(value) <= MAX_COVER_BYTES else None
         except Exception:
             return None
-        finally:
-            ImageFile.LOAD_TRUNCATED_IMAGES = old_truncated
 
 
 def _is_reparse(st):
@@ -303,11 +318,13 @@ def _existing_path_is_safe(path):
 
 
 def _safe_directory(path):
+    if os.name != "nt":
+        return None
     try:
         raw_path = os.fspath(path)
-        if not os.path.isabs(raw_path):
+        absolute = _DirectoryGuard(raw_path).path
+        if not absolute:
             return None
-        absolute = os.path.abspath(raw_path)
     except (TypeError, ValueError, OSError):
         return None
     if not os.path.isabs(absolute) or not os.path.isdir(absolute):
@@ -328,136 +345,19 @@ def _safe_directory(path):
     return absolute, identity
 
 
-class _DirectoryGuard:
-    """Pin every directory component while a temp file is staged/published.
-
-    POSIX uses directory descriptors and relative no-follow operations. Windows
-    holds each component without FILE_SHARE_DELETE and checks the opened handle
-    itself for reparse attributes, preventing rename/junction replacement while
-    the path-based create/link calls are in progress. Failure is fail-closed.
-    """
-
-    def __init__(self, path):
-        self.path = os.path.abspath(os.fspath(path))
-        self._handles = []
-        self._fd = None
-
-    def open(self):
-        try:
-            if os.name == "nt":
-                return self._open_windows()
-            return self._open_posix()
-        except Exception:
-            self.close()
-            return False
-
-    def _open_windows(self):
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        create = kernel32.CreateFileW
-        create.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32,
-                           ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32,
-                           ctypes.c_void_p]
-        create.restype = ctypes.c_void_p
-        get_info = kernel32.GetFileInformationByHandleEx
-        get_info.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
-        get_info.restype = ctypes.c_int
-        drive, tail = ntpath.splitdrive(self.path)
-        if not drive or not tail.startswith(("\\", "/")):
-            return False
-        current = drive + "\\"
-        components = [p for p in tail.replace("/", "\\").split("\\") if p]
-        if not components:
-            components = []
-        for component in components:
-            current = ntpath.join(current, component)
-            handle = create(current, 0x80, 0x1 | 0x2, None, 3, 0x02000000 | 0x00200000, None)
-            if handle in (None, ctypes.c_void_p(-1).value):
-                return False
-            self._handles.append(handle)
-            class _TAG_INFO(ctypes.Structure):
-                _fields_ = [("attributes", ctypes.c_uint32), ("tag", ctypes.c_uint32)]
-            info = _TAG_INFO()
-            if not get_info(handle, 9, ctypes.byref(info), ctypes.sizeof(info)):
-                return False
-            if info.attributes & 0x400 or not (info.attributes & 0x10):
-                return False
-        return bool(self._handles)
-
-    def _open_posix(self):
-        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(os.path.sep, flags)
-        self._handles.append(fd)
-        current = os.path.sep
-        for component in Path(self.path).parts[1:]:
-            if component in ("", os.path.curdir):
-                continue
-            next_fd = os.open(component, flags, dir_fd=fd)
-            self._handles.append(next_fd)
-            fd = next_fd
-            current = os.path.join(current, component)
-        self._fd = fd
-        return True
-
-    def stage(self, data, base):
-        return _stage_bytes(self.path, data, base, guard=self)
-
-    def _leaf(self, path):
-        if os.path.dirname(os.path.abspath(path)) != self.path:
-            raise OSError(errno.EPERM, "outside guarded directory")
-        return os.path.basename(path)
-
-    def publish(self, temp_path, final_path):
-        temp_leaf = self._leaf(temp_path)
-        final_leaf = self._leaf(final_path)
-        if self._fd is not None:
-            os.link(temp_leaf, final_leaf, src_dir_fd=self._fd, dst_dir_fd=self._fd,
-                    follow_symlinks=False)
-            os.unlink(temp_leaf, dir_fd=self._fd)
-            return True
-        return _publish_no_clobber(temp_path, final_path)
-
-    def unlink(self, path):
-        try:
-            leaf = self._leaf(path)
-            if self._fd is not None:
-                os.unlink(leaf, dir_fd=self._fd)
-            else:
-                os.unlink(path)
-        except OSError:
-            pass
-
-    def close(self):
-        handles, self._handles = self._handles, []
-        self._fd = None
-        if os.name == "nt":
-            try:
-                close = ctypes.WinDLL("kernel32", use_last_error=True).CloseHandle
-                close.argtypes = [ctypes.c_void_p]
-                close.restype = ctypes.c_int
-                for handle in reversed(handles):
-                    close(handle)
-            except Exception:
-                pass
-        else:
-            for fd in reversed(handles):
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-
-
 def _safe_base(base):
     if not isinstance(base, str) or not base or len(base) > 240:
         return False
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in base):
         return False
-    if "/" in base or chr(92) in base or ":" in base or base in {".", ".."}:
+    if any(ch in base for ch in '<>"|?*:/\\') or base.endswith((" ", ".")):
         return False
     if os.path.isabs(base) or Path(base).name != base:
         return False
-    stem = base.rstrip(" .").split(".", 1)[0].upper()
-    if stem in {"CON", "PRN", "AUX", "NUL"} or (len(stem) == 4 and stem[:3] in {"COM", "LPT"}
-                                                       and stem[3].isdigit()):
+    stem = base.split(".", 1)[0].rstrip(" " ).upper()
+    if stem in {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} or (
+            len(stem) == 4 and stem[:3] in {"COM", "LPT"}
+            and stem[3] in "123456789¹²³"):
         return False
     try:
         if len((base + "_封面.jpg").encode("utf-16-le")) // 2 > 255:
@@ -484,60 +384,21 @@ def _same_directory(outdir, identity):
 
 
 def _stage_bytes(outdir, data, base, guard=None):
-    temp_path = os.path.join(outdir, ".%s.cover.%s.tmp" % (base, uuid.uuid4().hex))
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
-    if hasattr(os, "O_BINARY"):
-        flags |= os.O_BINARY
-    fd = None
-    try:
-        if guard is not None and guard._fd is not None:
-            fd = os.open(os.path.basename(temp_path), flags, 0o600, dir_fd=guard._fd)
-        else:
-            fd = os.open(temp_path, flags, 0o600)
-        view = memoryview(data)
-        while view:
-            n = os.write(fd, view[:1024 * 1024])
-            if n <= 0:
-                raise OSError("short write")
-            view = view[n:]
-        os.fsync(fd)
-        os.close(fd)
-        fd = None
-        return temp_path
-    except Exception:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except Exception:
-                pass
-        _unlink_owned(temp_path, guard=guard)
+    # No path-based fallback: only the pinned native directory may write.
+    if guard is None or os.path.normcase(guard.path) != os.path.normcase(outdir):
         return None
+    return guard.stage(data, base)
 
 
 def _publish_no_clobber(temp_path, final_path, guard=None):
-    try:
-        if guard is not None:
-            return guard.publish(temp_path, final_path)
-        os.link(temp_path, final_path)
-    except FileExistsError:
-        return False
-    except OSError:
-        if os.path.lexists(final_path):
-            return False
+    if guard is None:
         return False
     try:
-        os.unlink(temp_path)
+        return guard.publish(temp_path, final_path)
     except OSError:
-        pass
-    return True
+        return False
 
 
 def _unlink_owned(path, guard=None):
     if guard is not None:
         guard.unlink(path)
-        return
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
-
