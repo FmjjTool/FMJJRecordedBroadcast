@@ -16,7 +16,7 @@ import secrets
 import stat
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from time import monotonic
 from urllib.parse import urlsplit
 
@@ -30,6 +30,7 @@ _MAX_COMMENT_IMAGE_PIXELS = 16_777_216
 _MAX_COMMENT_TOTAL_IMAGE_PIXELS = 40_000_000
 _MAX_COMMENT_IMAGES = 256
 _MAX_COMMENT_ITEMS = 1000
+_COMMENT_EXPORT_SECONDS = 120.0
 _MIN_COMMENT_IMAGE_BYTES = 500
 _COMMENT_IMAGE_FORMATS = {"jpeg", "png", "webp"}
 _SAFE_COMPONENT = re.compile(r'^[^\x00-\x1f\x7f/\\:<>"|?*]{1,180}$')
@@ -79,7 +80,7 @@ class _ImageBudget:
         with self._lock:
             if self.failed or self.seen >= self.expected:
                 self.reject()
-            if (self.reserved_bytes + _MAX_COMMENT_IMAGE_BYTES
+            if (self.bytes + self.reserved_bytes + _MAX_COMMENT_IMAGE_BYTES
                     > _MAX_COMMENT_TOTAL_IMAGE_BYTES):
                 self.reject()
             self.seen += 1
@@ -118,17 +119,35 @@ class _LegacyCapability:
         self.failed = False
         self._owned = {}
         self._dirs = {}
+        self._deadline = monotonic() + _COMMENT_EXPORT_SECONDS
+        self._path(self.root, missing=True)
 
     def checkpoint(self):
-        if self.failed:
+        if self.failed or monotonic() >= self._deadline:
+            self.failed = True
             _reject()
+
+    def _entry(self):
+        self.checkpoint()
+        if self.entries >= 4096:
+            self.failed = True
+            _reject()
+        self.entries += 1
 
     def _path(self, value, *, missing=False):
         self.checkpoint()
-        path = Path(value).absolute()
         try:
+            raw = Path(value)
+            parts = raw.parts[1:] if raw.anchor else raw.parts
+            if (not raw.is_absolute() or any(
+                    part in (".", "..") or part.endswith((".", " "))
+                    or PureWindowsPath(part).is_reserved()
+                    or any(c in '<>:"|?*' or ord(c) < 32 or ord(c) == 127
+                           for c in part) for part in parts)):
+                raise ValueError
+            path = raw.absolute()
             path.relative_to(self.root)
-        except ValueError:
+        except (OSError, TypeError, ValueError):
             self.failed = True
             _reject()
         for current in (*reversed(path.parents), path):
@@ -139,12 +158,17 @@ class _LegacyCapability:
                     continue
                 self.failed = True
                 _reject()
+            except OSError:
+                self.failed = True
+                _reject()
             if (stat.S_ISLNK(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & 0x400
                     or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
                     or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1)
                     or (current != path and not stat.S_ISDIR(info.st_mode))):
                 self.failed = True
                 _reject()
+        self.checkpoint()
         return path
 
     def mkdir(self, value):
@@ -155,10 +179,8 @@ class _LegacyCapability:
             pending.append(current)
             current = current.parent
         for item in reversed(pending):
-            self.entries += 1
-            if self.entries > 4096:
-                self.failed = True
-                _reject()
+            self._path(item, missing=True)
+            self._entry()
             try:
                 item.mkdir()
                 info = item.lstat()
@@ -173,10 +195,10 @@ class _LegacyCapability:
     def mkdir_exclusive(self, value):
         path = self._path(value, missing=True)
         self.mkdir(path.parent)
-        self.entries += 1
+        self._entry()
         try:
             path.mkdir()
-            info = path.lstat()
+            info = self._path(path).lstat()
             self._dirs[path] = (info.st_dev, info.st_ino)
             return path
         except OSError:
@@ -184,29 +206,52 @@ class _LegacyCapability:
             _reject()
 
     def open(self, value, *, max_bytes=32 * 1024 * 1024):
+        if type(max_bytes) is not int or not 0 < max_bytes <= 512 * 1024 * 1024:
+            self.failed = True
+            _reject()
         path = self._path(value, missing=True)
         self.mkdir(path.parent)
-        self.entries += 1
+        self._entry()
+        raw = None
         try:
             raw = open(path, "xb", buffering=0)
-            info = path.lstat()
-            self._owned[path] = (info.st_dev, info.st_ino)
+            opened = os.fstat(raw.fileno())
+            if (not stat.S_ISREG(opened.st_mode) or opened.st_size != 0
+                    or opened.st_nlink != 1):
+                self.failed = True
+                _reject()
+            self._owned[path] = (opened.st_dev, opened.st_ino)
+            info = self._path(path).lstat()
+            if not os.path.samestat(info, opened):
+                self.failed = True
+                _reject()
             return _LegacySink(self, raw, path, max_bytes, info)
-        except OSError:
+        except BaseException:
             self.failed = True
+            if raw is not None:
+                try:
+                    raw.close()
+                except Exception:
+                    pass
+            self.remove_owned(path)
             _reject()
 
     def replace(self, source, target, *, overwrite=True):
+        if type(overwrite) is not bool:
+            self.failed = True
+            _reject()
         source = self._path(source)
         target = self._path(target, missing=True)
         if target.exists():
             self.failed = True
             _reject()
         identity = self._owned.get(source)
+        published_owned = False
         try:
             info = source.lstat()
             if identity != (info.st_dev, info.st_ino):
                 raise OSError
+            self.checkpoint()
             if overwrite:
                 os.replace(source, target)
             elif os.name == "nt":
@@ -218,9 +263,38 @@ class _LegacyCapability:
                 os.unlink(source)
             self._owned.pop(source, None)
             self._owned[target] = identity
+            published_owned = True
+            published = self._path(target).lstat()
+            if identity != (published.st_dev, published.st_ino):
+                raise OSError
+        except BaseException:
+            self.failed = True
+            if published_owned:
+                self.remove_owned(target)
+            _reject()
+
+    def _cleanup_path(self, value):
+        """Validate cleanup ancestry without reviving a failed invocation."""
+        path = Path(value).absolute()
+        if not path.is_relative_to(self.root):
+            self.failed = True
+            return None
+        try:
+            for current in (*reversed(path.parents), path):
+                info = current.lstat()
+                if (stat.S_ISLNK(info.st_mode)
+                        or getattr(info, "st_file_attributes", 0) & 0x400
+                        or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
+                        or (current != path and not stat.S_ISDIR(info.st_mode))
+                        or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1)):
+                    self.failed = True
+                    return None
+            return info
+        except FileNotFoundError:
+            return None
         except OSError:
             self.failed = True
-            _reject()
+            return None
 
     def remove_owned(self, value):
         path = Path(value).absolute()
@@ -228,8 +302,8 @@ class _LegacyCapability:
         if identity is None:
             return
         try:
-            info = path.lstat()
-            if (info.st_dev, info.st_ino) == identity and info.st_nlink == 1:
+            info = self._cleanup_path(path)
+            if info is not None and (info.st_dev, info.st_ino) == identity:
                 path.unlink()
                 self._owned.pop(path, None)
         except OSError:
@@ -243,6 +317,9 @@ class _LegacyCapability:
         for path in sorted((p for p in self._dirs if p.is_relative_to(root)),
                            key=lambda p: len(p.parts), reverse=True):
             try:
+                info = self._cleanup_path(path)
+                if info is None or (info.st_dev, info.st_ino) != self._dirs[path]:
+                    continue
                 path.rmdir()
                 self._dirs.pop(path, None)
             except OSError:
@@ -256,9 +333,26 @@ class _LegacySink:
         self.size = 0
         self.closed = False
 
+    def _check(self):
+        self.owner.checkpoint()
+        if self.closed:
+            self.owner.failed = True
+            _reject()
+        info = self.owner._path(self.path).lstat()
+        if ((info.st_dev, info.st_ino) != self.identity or info.st_size != self.size):
+            self.owner.failed = True
+            _reject()
+        fileno = getattr(self.raw, "fileno", None)
+        if callable(fileno):
+            opened = os.fstat(fileno())
+            if not os.path.samestat(info, opened) or opened.st_nlink != 1:
+                self.owner.failed = True
+                _reject()
+        self.owner.checkpoint()
+
     def write(self, data):
         try:
-            self.owner.checkpoint()
+            self._check()
             if self.closed or type(data) not in (bytes, bytearray, memoryview):
                 self.owner.failed = True
                 _reject()
@@ -272,15 +366,17 @@ class _LegacySink:
             self.owner.total += view.nbytes
             offset = 0
             while offset < view.nbytes:
-                self.owner.checkpoint()
+                self._check()
                 chunk = view[offset:offset + 64 * 1024]
                 count = self.raw.write(chunk)
                 if type(count) is not int or not 0 < count <= chunk.nbytes:
                     self.owner.failed = True
                     _reject()
                 offset += count
+                self.size += count
+                self._check()
             self.raw.flush()
-            self.owner.checkpoint()
+            self._check()
             self.size = end
             return offset
         except PrivacyError:
@@ -301,16 +397,13 @@ class _LegacySink:
             self.closed = True
 
     def flush(self):
-        self.owner.checkpoint()
-        if self.closed:
-            self.owner.failed = True
-            _reject()
         try:
+            self._check()
             self.raw.flush()
+            self._check()
         except Exception:
             self.owner.failed = True
             _reject()
-        self.owner.checkpoint()
 
     def __enter__(self):
         return self
@@ -363,6 +456,9 @@ def _read_comment_image(url: str, *, platform: str, output=None,
                 return None
             if budget is not None:
                 budget.settle(reservation, len(payload))
+                # This reservation has been converted to retained bytes. An
+                # ensuing decode failure must not release another worker's.
+                reservation = None
                 budget.add_pixels(image.width * image.height)
             image.load()
         return payload
@@ -385,7 +481,8 @@ def _http_img(be, url: str, output=None, budget: _ImageBudget | None = None):
             return None
         from PIL import Image, ImageOps
         with Image.open(io.BytesIO(payload)) as source:
-            return ImageOps.exif_transpose(source).convert("RGB").copy()
+            with ImageOps.exif_transpose(source) as oriented:
+                return oriented.convert("RGB")
     except Exception:
         if ((output is not None and getattr(output, "failed", False))
                 or (budget is not None and budget.failed)):
@@ -487,46 +584,80 @@ def _raw_text_summary(lines, comments, images, downloaded):
                       f"\n\n共 {comments} 条评论，{images} 张图片，成功下载 {downloaded} 张")
 
 
-def _png_preflight(be, comments, meta) -> int:
-    """Bound all PNG text and image references before the first network call."""
+def _png_preflight(be, comments, meta):
+    """Freeze a bounded render DTO before the first image request."""
     if (type(comments) not in (list, tuple)
             or len(comments) > _MAX_COMMENT_ITEMS or type(meta) is not dict):
         _reject()
+    comments, meta = tuple(comments), dict(meta)
     text_bytes = 0
     image_count = 0
 
-    def text(value, limit):
-        nonlocal text_bytes
+    def prepared_text(value, limit):
         if value is None:
             value = ""
         if type(value) is not str or len(value) > limit:
             _reject()
-        clean = clean_text(value)
-        text_bytes += len(clean.encode("utf-8"))
+        size = len(value.encode("utf-8"))
+        if size > limit:
+            _reject()
+        cleaned = clean_text(value.replace("\r", ""))
+        if len(cleaned.encode("utf-8")) > limit:
+            _reject()
+        return cleaned, size
+
+    def text(value, limit):
+        nonlocal text_bytes
+        cleaned, size = prepared_text(value, limit)
+        text_bytes += max(size, len(cleaned.encode("utf-8")))
         if text_bytes > MAX_TEXT_BYTES:
             _reject()
-        return clean
+        return cleaned
 
-    platform = text(str(meta.get("platform") or ""), 4096)
-    desc = text(str(meta.get("video_desc") or "未知")[:60], 4096)
-    filter_desc = text(str(meta.get("filter_desc") or ""), 4096)
+    # Validate complete source values before truncation. Only the exact final
+    # title/subtitle/source are charged, as in the renderer's input contract.
+    platform, _ = prepared_text(meta.get("platform"), 4096)
+    desc, _ = prepared_text(meta.get("video_desc"), MAX_TEXT_BYTES)
+    desc = desc or "未知"
+    desc = desc[:60]
+    filter_desc, _ = prepared_text(meta.get("filter_desc"), 4096)
     title = f"{platform}评论区" if platform else "评论区"
     subtitle = f"视频：{desc} · 共导出 {len(comments)} 条评论"
     if filter_desc:
         subtitle += f" · 筛选：{filter_desc}"
-    text(title, 4096)
-    text(subtitle, 16384)
+    title = text(title, 4096)
+    subtitle = text(subtitle, 16384)
+    source = text(title, 4096)
 
+    items = []
     for comment in comments:
-        text(be.comment_user(comment), 1024)
-        text(be.comment_text(comment), 16384)
-        text(be.comment_extra(comment), 4096)
+        user = text(be.comment_user(comment), 1024)
+        body = text(be.comment_text(comment), 16384)
+        extra = text(be.comment_extra(comment), 4096)
+        likes = be.comment_likes(comment)
+        if likes is not None and type(likes) not in (str, int, float):
+            _reject()
+        if type(likes) is int and likes.bit_length() > 64:
+            _reject()
+        if type(likes) is float and not -1e18 <= likes <= 1e18:
+            _reject()
+        if type(likes) is str:
+            likes = text(likes, 64)
         try:
-            urls = list(be.image_urls(comment) or [])
+            urls = be.image_urls(comment)
+            if urls is None:
+                urls = []
+            if type(urls) not in (list, tuple):
+                _reject()
+            urls = tuple(urls)
         except Exception:
             _reject()
         image_count += len(urls)
         avatar = be.avatar_url(comment)
+        if avatar is None:
+            avatar = ""
+        if type(avatar) is not str:
+            _reject()
         if avatar:
             image_count += 1
         if image_count > _MAX_COMMENT_IMAGES:
@@ -534,7 +665,9 @@ def _png_preflight(be, comments, meta) -> int:
         for url in [*urls, avatar] if avatar else urls:
             if type(url) is not str or len(url) > MAX_TEXT_BYTES:
                 _reject()
-    return image_count
+        items.append({"user": user, "text": body, "extra": extra,
+                      "likes": likes, "urls": urls[:9], "avatar_url": avatar})
+    return title, subtitle, source, items, image_count
 
 
 def save_raw(be, comments: list, out_dir: Path, progress=None,
@@ -544,16 +677,22 @@ def save_raw(be, comments: list, out_dir: Path, progress=None,
     评论图片并发下载（threads 控制并发数）；task_event 可选 → 下载浮窗
     进度（plan/start/done 协议，与 DownloadPanel 一致，任意线程可调）。
     """
-    cap = output or _LegacyCapability(Path(out_dir).absolute().parent)
+    cap = (_LegacyCapability(Path(out_dir).absolute().parent)
+           if output is None else output)
+    cap.checkpoint()
     raw_json, lines, planned = _raw_text_data(be, comments)
     out_dir = Path(out_dir).absolute()
     cap.mkdir(out_dir)
+    planned_targets = [out_dir / "comments.json", out_dir / "comments.txt"]
+    planned_targets.extend(out_dir / "images" / name for _, name in planned)
+    if any(os.path.lexists(path) for path in planned_targets):
+        _reject()
     stage = cap.mkdir_exclusive(out_dir / (".comments-" + secrets.token_hex(8)))
     image_dir = stage / "images"
-    cap.mkdir(image_dir)
     jobs = [(url, image_dir / name) for url, name in planned]
     n_img = len(jobs)
     budget = _ImageBudget(n_img)
+    published = []
 
     def _evt(*event):
         if task_event is not None:
@@ -574,12 +713,27 @@ def save_raw(be, comments: list, out_dir: Path, progress=None,
         return path, payload
 
     try:
+        cap.mkdir(image_dir)
         _evt("plan", "parallel", n_img, max(1, min(int(threads or 1), 8)))
         worker_count = max(1, min(int(threads or 1), 8))
         if jobs and worker_count > 1:
             with ThreadPoolExecutor(max_workers=min(worker_count, len(jobs))) as ex:
-                results = [future.result() for future in
-                           [ex.submit(_fetch, job) for job in jobs]]
+                results = []
+                offset = 0
+                while offset < len(jobs):
+                    cap.checkpoint()
+                    # Finish each admitted batch before calculating capacity.
+                    # Retained payloads and every in-flight full-size response
+                    # must fit together, even when a worker finishes early.
+                    slots = min(worker_count, len(jobs) - offset,
+                                (_MAX_COMMENT_TOTAL_IMAGE_BYTES - budget.bytes)
+                                // _MAX_COMMENT_IMAGE_BYTES)
+                    if budget.failed or slots < 1:
+                        budget.reject()
+                    futures = [ex.submit(_fetch, job)
+                               for job in jobs[offset:offset + slots]]
+                    results.extend(future.result() for future in futures)
+                    offset += slots
         else:
             results = [_fetch(job) for job in jobs]
         cap.checkpoint()
@@ -602,13 +756,16 @@ def save_raw(be, comments: list, out_dir: Path, progress=None,
                    (stage / "comments.txt", out_dir / "comments.txt")]
         targets.extend((path, out_dir / "images" / path.name)
                        for path, payload in results if payload is not None)
+        if any(os.path.lexists(target) for _, target in targets):
+            _reject()
         for source, target in targets:
-            if target.exists():
-                _reject()
             cap.replace(source, target, overwrite=False)
+            published.append(target)
         cap.remove_tree_owned(stage)
         return {"comments": len(comments), "images": n_img, "downloaded": n_dl}
     except BaseException:
+        for path in reversed(published):
+            cap.remove_owned(path)
         cap.remove_tree_owned(stage)
         raise
 
@@ -623,49 +780,43 @@ def export_comments_png(be, comments: list, meta: dict, out_path: Path,
     评论图片与头像在这里下载；渲染阶段不再发网络请求。超过 20000 px 自动分页。
     """
     from toolbox import image_render
-    cap = output or _LegacyCapability(Path(out_path).absolute().parent)
+    out_path = Path(out_path).absolute()
+    cap = (_LegacyCapability(Path(out_path).absolute().parent)
+           if output is None else output)
     cap.checkpoint()
-    image_count = _png_preflight(be, comments, meta)
+    try:
+        title, subtitle, source, planned, image_count = _png_preflight(be, comments, meta)
+    except Exception:
+        _reject()
     budget = _ImageBudget(image_count)
     owned_images = []
     try:
         items = []
-        for idx, c in enumerate(comments):
+        for idx, item in enumerate(planned):
             cap.checkpoint()
-            try:
-                urls = list(be.image_urls(c) or [])[:9]
-            except Exception:
-                _reject()
             images = []
-            for url in urls:
+            for url in item["urls"]:
                 image = _http_img(be, url, cap, budget)
                 if image is not None:
                     images.append(image)
                     owned_images.append(image)
-            avatar = _http_img(be, be.avatar_url(c), cap, budget)
+            avatar = _http_img(be, item["avatar_url"], cap, budget)
             if avatar is not None:
                 owned_images.append(avatar)
             items.append({
                 "avatar": avatar,
-                "user": clean_text(be.comment_user(c)),
-                "likes": be.comment_likes(c),
-                "text": clean_text(be.comment_text(c)),
-                "extra": clean_text(be.comment_extra(c)),
+                "user": item["user"],
+                "likes": item["likes"],
+                "text": item["text"],
+                "extra": item["extra"],
                 "images": images,
             })
             if progress and (idx + 1) % 5 == 0:
-                progress(f"渲染 {idx + 1}/{len(comments)}", idx + 1, len(comments))
-
-        platform = clean_text(str(meta.get("platform") or ""))
-        title = f"{platform}评论区" if platform else "评论区"
-        desc = clean_text(str(meta.get("video_desc") or "未知"))[:60]
-        subtitle = f"视频：{desc} · 共导出 {len(comments)} 条评论"
-        if meta.get("filter_desc"):
-            subtitle += f" · 筛选：{clean_text(str(meta['filter_desc']))}"
+                progress(f"渲染 {idx + 1}/{len(planned)}", idx + 1, len(planned))
 
         cap.mkdir(Path(out_path).absolute().parent)
         path = image_render.render_comment_feed(
-            title, subtitle, items, out_path, source=title, output=cap)
+            title, subtitle, items, out_path, source=source, output=cap)
         if progress:
             progress("导出完成", 1, 1)
         return Path(path)
