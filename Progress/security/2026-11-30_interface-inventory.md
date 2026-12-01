@@ -2,6 +2,22 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-01（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：腾讯文档修订一致快照与图片读取边界（2026-12-01）
+
+本批接续 SEC-17，生产范围为 `tcdoc/revision.py`、`tcdoc/body_images.py`、`tcdoc/versions.py` 与既有 Web L3 `webui_tcdoc_body.py`，沿用用户本次清单内实施及必要底层授权。只验收下列局部执行边界，既有身份检查继续保留，SEC-17 整项不勾选。
+
+| 接口/实际调用链 | 风险与底层实现 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| `revision._write_json_snapshot` → rows/meta 两次 SELECT → JSON 原子发布 | 通过既有 `_sql` 在首次 SELECT 前开启读事务，使记录、标题、作者与抓取时间共用 SQLite 快照；复用原连接收尾、身份检查与发布保护。 | 旧版 22 项中 4 个真实多进程并发断言失败；当前 **22/22**。含新旧 schema、本地/任务身份、原生查询拒绝、Windows 真实发布占用失败；22/22 reader 关闭、6 次 rollback、8 个红绿 writer 已退出，无审计拒绝或残留线程。 | 不保证跨进程旧快照不会后发布；members/revision 的 COUNT→rows 与 Excel rows/meta 跨连接一致性仅静态发现，尚未修复或复现。 |
+| `collect_page_images` → 缓存/新图/已有内容目标；`_inspect_image` | 缓存与新取字节共用单页 128MiB 预算及 120 秒观察期限，读取/获取/解码后复验，失败不退额度；缓存和已有目标单次最多读取 `MAX_BYTES + 1`。解码前后观察到宽松截断模式均拒绝，不改全局 flag。 | 原预算 **26/26**；包含原组的扩展 **32/32**，审计违规 0。扩展旧版 31 项中 4 失败；真实 `open` 后追加文件验证有界读取、拒绝保旧且无 part，宽松模式坏图/有效图拒绝及解码后模式变化均覆盖。 | 预算覆盖图片输入与协作检查，不是原生 I/O/解码硬抢占或全局磁盘配额；已有目标比对读取有单图界限，不声明所有文件读取累计字节封顶。 |
+| `versions._image` → `_Assets.add` / `read_asset` → 版本 ZIP 留图/历史读取 | 结构与字节/像素限制后实际重新打开并解码首帧，拒绝无法解码的截断图片；宽松截断模式在入口及解码返回后拒绝，不修改全局设置。 | 与下一行共用独立最终 **33/33**，根侧复跑 **21/21**；真实 Pillow、文件与版本 ZIP。旧版扩展 25 项中 4 个入口宽松模式坏图断言失败；最终含 PNG/JPEG/BMP/GIF/WebP/可用 AVIF、实际 load 后模式变化。 | 只验首帧可解码，不是全部帧、全部格式完整性、Pillow 漏洞/许可或原生硬期限验收；全局开关观察间 ABA 未证明。 |
+| Web `read_image` → 已登记图片路径 → 字节读取/校验/返回 | 实际读取改为 `MAX_IMAGE_BYTES + 1`，将解压炸弹警告视为错误，verify 后重新 open/load 首帧；入口及 load 后拒绝宽松截断模式，沿用固定错误。 | 上述 **33/33** 与 **21/21** 包含 Web 路径，含 stat/open 后文件增长、恰界/超字节/超像素、bomb 警告、截断图片、正常/宽松/恢复严格模式。 | 是既有 L3 执行边界验收；没有新 UI/路由，无完整 Qt/Web/浏览器交互或真实平台验证，路径 TOCTOU 仍存在。 |
+
+- 精确来源 SHA-256：revision=`0c85d9ed394b2147370bcb560f5bee6f22cd570405c2e0497207c3a444338874`；body_images=`b36d33e6caab63e6fe292e6ed3273eac8e2d696c9059c884aff4db2abe10cb75`；versions=`229f27842111ce8482d4b4111a08f2d9b054cf65358e4e7c923ec9675e649b38`；Web body=`7a937f13000cfec2e73ee071b6a1a3e95b216e45511104150e58fe9cf96a3283`。存储依赖 http_api/session/browser_identity 与本组冻结证据逐份相符；根侧最终静态核验记录 `_smoking/sec17_finish_20261201/root/frozen_verification.json`。
+- 证据：`_smoking/sec17_finish_20261201/storage_review/green_current_report.json`、`verification_summary.json`；`image_review/candidate/0a6c47e7921242e3a5d2bec7f650ba5d/report.json`；`decode_review/final_postcheck/report.json`；根侧 `_smoking/sec17_remaining_20261201/root/delivery_final_20261201/report.json`。各组有重叠，不相加为总用例数或全软件覆盖率；同目录红测/中间候选及 REVIEW 保留。
+- 隔离与留存：选定完整源码副本、虚构配置/身份/DOM/SQLite/图像及自有输出；真实 Pillow/SQLite/ZIP，无腾讯线上、真实 Cookie/快照/业务数据或用户实例操作。Python audit hook 不是 OS 沙箱。两个自有虚构测试输出目录的清理被自动审批审查拒绝，原因为 `blocked by policy`；删除未执行、未换方式重试，100 个文件共 1,557,684 字节保留，详见 `storage_review/cleanup_summary.json`。其余测试证据按既有本地长期留存授权保留。
+- **仍未完成**：最后身份检查到请求/commit/replace/发布的原子性、观察间 ABA、路径 TOCTOU、跨进程发布顺序 CAS/互斥、账号分区、DB 单 writer、全 job 硬期限/磁盘总配额；本节静态发现的 loader/Excel 一致性；未知旧 schema 与断电持久性；真实腾讯登录/接口/CDN/编码兼容、全部动画帧/原生组件安全、完整桌面/WebUI/CLI/计划链、实际构建及发行隐私/许可审查。
+
 ## 追加现行状态：腾讯文档 Web 任务结果与最终发布身份（2026-12-01）
 
 用户本次明确「授权并继续」前批指出的通用 JobManager 发布缺口；生产只改 `webui/jobs.py` 与必要的 `webui/services/tcdoc.py`。仅 revisions、members、body 三类任务显式接入，复用业务最初的同一个 `JobIdentityScope.check`；未接入任务不读取账户状态，不按 kind 自动扩大到核心八模块。本节限定取代下方历史记录中“业务返回后完全没有身份检查”的状态，SEC-17 整项仍未完成。

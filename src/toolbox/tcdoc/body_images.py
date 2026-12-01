@@ -27,7 +27,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
 import httpx
-from PIL import Image
+from PIL import Image, ImageFile
 
 from . import config as cfg_mod
 from . import browser_identity
@@ -136,6 +136,8 @@ def safe_image_path(relative_path, root=None) -> Path:
 def _inspect_image(content: bytes) -> tuple[str, int, int]:
     if not content or len(content) > MAX_BYTES:
         raise ValueError("图片为空或超过 20MB")
+    if ImageFile.LOAD_TRUNCATED_IMAGES:
+        raise ValueError("图片损坏或格式不支持")
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
@@ -151,6 +153,8 @@ def _inspect_image(content: bytes) -> tuple[str, int, int]:
             # verify() 对 JPEG 等格式只核对结构，实际解码再排除截断图片。
             with Image.open(io.BytesIO(content)) as image:
                 image.load()
+                if ImageFile.LOAD_TRUNCATED_IMAGES:
+                    raise ValueError("图片损坏或格式不支持")
         return ext, width, height
     except (Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
         raise ValueError("图片尺寸过大") from exc
@@ -697,7 +701,8 @@ def collect_page_images(page, doc: dict, page_id, on_status=None, is_cancelled=N
                     folder.relative_to(root).as_posix() + "/")):
                 try:
                     cached = safe_image_path(previous.get("path"), root)
-                    content = cached.read_bytes()
+                    with cached.open("rb") as stream:
+                        content = stream.read(MAX_BYTES + 1)
                     _check_cancelled(is_cancelled)
                     total_bytes += len(content)
                     check_page_budget()
@@ -730,7 +735,11 @@ def collect_page_images(page, doc: dict, page_id, on_status=None, is_cancelled=N
                 _atomic_write(target, content)
             else:
                 # 内容寻址文件不可被静默覆盖；已存在时必须验证一致。
-                if not target.is_file() or target.read_bytes() != content:
+                if not target.is_file():
+                    raise ValueError("图片缓存校验失败")
+                with target.open("rb") as stream:
+                    existing = stream.read(MAX_BYTES + 1)
+                if existing != content:
                     raise ValueError("图片缓存校验失败")
             _check_cancelled(is_cancelled)
             item.update(path=relative, status="downloaded", width=width, height=height,

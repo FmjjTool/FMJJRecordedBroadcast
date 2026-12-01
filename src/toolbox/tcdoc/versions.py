@@ -211,10 +211,12 @@ def _records(conn, statement, parameters=()):
 
 
 def _image(data: bytes) -> str:
-    from PIL import Image
+    from PIL import Image, ImageFile
     import warnings
     try:
         if not 0 < len(data) <= MAX_ASSET_BYTES:
+            raise ValueError
+        if ImageFile.LOAD_TRUNCATED_IMAGES:
             raise ValueError
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
@@ -226,6 +228,8 @@ def _image(data: bytes) -> str:
                 pic.verify()
             with Image.open(io.BytesIO(data)) as pic:
                 pic.load()
+            if ImageFile.LOAD_TRUNCATED_IMAGES:
+                raise ValueError
         return mime
     except (OSError, ValueError, Image.DecompressionBombError,
             Image.DecompressionBombWarning) as exc:
