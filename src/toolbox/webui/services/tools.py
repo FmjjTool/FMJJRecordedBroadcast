@@ -10,25 +10,68 @@ class ToolService:
     def __init__(self, jobs=None):
         self._jobs = jobs
 
+    @staticmethod
+    def _public_plan(data):
+        # Capability handles are public only under this explicit DTO key;
+        # credential-like keys remain filtered by the shared privacy layer.
+        result = dict(data)
+        result["plan_id"] = result.pop("plan_token")
+        return result
+
     def audio_overview(self) -> dict:
-        return webui_tools.audio_overview()
+        from toolbox import webui_audio
+        return webui_audio.overview()
 
     def audio_sources(self, limit: int = 200) -> dict:
-        return webui_tools.list_audio_sources(limit)
+        from toolbox import webui_audio
+        return webui_audio.sources(limit)
+
+    def audio_settings(self) -> dict:
+        from toolbox import webui_audio
+        return webui_audio.settings()
+
+    def save_audio_settings(self, payload) -> dict:
+        from toolbox import webui_audio
+        return webui_audio.save_settings(payload)
+
+    def preview_audio(self, payload) -> dict:
+        from toolbox import webui_audio
+        if (type(payload) is not dict or "paths" not in payload
+                or set(payload) - {"paths", "all_tracks", "transcribe", "summarize"}):
+            raise ValueError("音频预览请求格式不正确")
+        return self._public_plan(webui_audio.preview(**payload))
+
+    def audio_cleanup_candidates(self) -> dict:
+        from toolbox import webui_audio
+        return webui_audio.cleanup_candidates()
+
+    def preview_audio_cleanup(self, payload) -> dict:
+        from toolbox import webui_audio
+        if type(payload) is not dict or set(payload) != {"paths"}:
+            raise ValueError("音频清理预览请求格式不正确")
+        return self._public_plan(webui_audio.preview_cleanup(payload["paths"]))
+
+    def start_audio_cleanup(self, payload) -> dict:
+        return self._start_audio_plan(payload, cleanup=True)
 
     def start_audio_extract(self, payload: dict) -> dict:
+        return self._start_audio_plan(payload, cleanup=False)
+
+    def _start_audio_plan(self, payload, *, cleanup):
         if self._jobs is None:
             raise ValueError("任务服务不可用")
-        paths = payload.get("paths") or []
-        if not isinstance(paths, list) or not paths:
-            raise ValueError("请选择要提取的视频")
-        all_tracks = bool(payload.get("all_tracks"))
+        if (type(payload) is not dict or set(payload) != {"plan_id", "confirmed"}
+                or type(payload["plan_id"]) is not str or not payload["plan_id"]
+                or payload["confirmed"] is not True):
+            raise ValueError("请先预览并确认音频任务")
+        token = payload["plan_id"]
         job = self._jobs.submit(
-            "audio_extract",
-            lambda task: self._audio_job(task, paths, all_tracks))
+            "audio_cleanup" if cleanup else "audio_extract",
+            lambda task: self._audio_job(task, token, cleanup))
         return {"job": job.id}
 
-    def _audio_job(self, job, paths, all_tracks: bool) -> dict:
+    def _audio_job(self, job, token, cleanup: bool) -> dict:
+        from toolbox import webui_audio
         def progress(done: int, total: int, name: str) -> None:
             job.update(f"正在处理 {done}/{total}: {name}",
                        done / total if total else None)
@@ -36,12 +79,14 @@ class ToolService:
         def cancelled() -> bool:
             return bool(job.cancel_requested)
 
-        try:
-            return webui_tools.extract_audio(
-                paths, all_tracks=all_tracks, on_progress=progress,
-                is_cancelled=cancelled)
-        except webui_tools.ToolCancelled as exc:
-            raise JobCancelled(str(exc)) from exc
+        execute = webui_audio.execute_cleanup if cleanup else webui_audio.execute
+        result = execute(token, confirmed=True, on_progress=progress, is_cancelled=cancelled)
+        job.result = result
+        if result.get("error") or result.get("failed"):
+            raise ValueError("音频任务未全部完成，请核对操作与恢复备份回执")
+        if result.get("cancelled"):
+            raise JobCancelled("音频任务已取消，已生成文件和恢复备份保留")
+        return result
 
     def subtitle_overview(self) -> dict:
         return webui_tools.subtitle_overview()
@@ -54,24 +99,54 @@ class ToolService:
         from toolbox import webui_subtitle
         return webui_subtitle.save_settings(payload)
 
+    def preview_subtitle_delete(self, payload: dict) -> dict:
+        from toolbox import webui_subtitle_delete
+        if type(payload) is not dict or set(payload) != {"paths"}:
+            raise ValueError("删除预览请求格式不正确")
+        return self._public_plan(webui_subtitle_delete.preview(payload["paths"]))
+
     def delete_subtitles(self, payload: dict) -> dict:
-        from toolbox import webui_subtitle
-        if type(payload) is not dict:
-            raise ValueError("删除请求格式不正确")
-        return webui_subtitle.delete_selected(
-            payload.get("paths"), confirmed=payload.get("confirmed"))
+        if self._jobs is None:
+            raise ValueError("任务服务不可用")
+        if (type(payload) is not dict or set(payload) != {"plan_id", "confirmed"}
+                or type(payload["plan_id"]) is not str or not payload["plan_id"]
+                or payload["confirmed"] is not True):
+            raise ValueError("请先预览并确认选中字幕的恢复备份")
+        token = payload["plan_id"]
+        job = self._jobs.submit("subtitle_delete", lambda task: self._subtitle_delete_job(task, token))
+        return {"job": job.id}
+
+    def _subtitle_delete_job(self, job, token):
+        from toolbox import webui_subtitle_delete
+        def progress(done, total, name):
+            job.update(f"正在移入恢复备份 {done}/{total}: {name}", done / total if total else None)
+        result = webui_subtitle_delete.execute(
+            token, confirmed=True, on_progress=progress,
+            is_cancelled=lambda: bool(job.cancel_requested))
+        job.result = result
+        if result.get("error") or result.get("failed") or result.get("uncertain"):
+            raise ValueError("字幕移除未全部完成，请核对恢复备份回执")
+        if result.get("cancelled"):
+            raise JobCancelled("字幕移除已取消，已完成部分保留恢复备份")
+        return result
 
     def subtitle_sources(self, limit: int = 200) -> dict:
         return webui_tools.list_subtitle_sources(limit)
 
     def start_subtitle_convert(self, payload: dict) -> dict:
+        from toolbox.webui_subtitle import SUBTITLE_FORMATS
         if self._jobs is None:
             raise ValueError("任务服务不可用")
-        paths = payload.get("paths") or []
-        formats = payload.get("formats") or []
-        if not isinstance(paths, list) or not paths:
+        if type(payload) is not dict or set(payload) != {"paths", "formats"}:
+            raise ValueError("字幕转换请求格式不正确")
+        paths = payload["paths"]
+        formats = payload["formats"]
+        if (type(paths) is not list or not paths or len(paths) > 200
+                or any(type(path) is not str or not path for path in paths)):
             raise ValueError("请选择要转换的字幕文件")
-        if not isinstance(formats, list) or not formats:
+        if (type(formats) is not list or not formats or len(formats) > 5
+                or any(type(value) is not str or value not in SUBTITLE_FORMATS
+                       for value in formats) or len(set(formats)) != len(formats)):
             raise ValueError("请至少选择一种输出格式")
         job = self._jobs.submit(
             "subtitle_convert",
@@ -98,6 +173,44 @@ class ToolService:
 
     def organize_preview(self, limit: int = 100) -> dict:
         return webui_tools.list_organize_preview(limit)
+
+    def sidecar_overview(self) -> dict:
+        from toolbox import webui_sidecars
+        return webui_sidecars.sidecar_overview()
+
+    def sidecar_candidates(self, folder) -> dict:
+        from toolbox import webui_sidecars
+        return webui_sidecars.sidecar_candidates(folder)
+
+    def preview_sidecar_merge(self, payload) -> dict:
+        from toolbox import webui_sidecars
+        return webui_sidecars.preview_sidecar_merge(payload)
+
+    def start_sidecar_merge(self, payload) -> dict:
+        if self._jobs is None:
+            raise ValueError("任务服务不可用")
+        if (type(payload) is not dict or set(payload) != {"plan_id", "confirmed"}
+                or type(payload["plan_id"]) is not str
+                or payload["confirmed"] is not True):
+            raise ValueError("缺少有效的附属文件合并确认")
+        job = self._jobs.submit(
+            "sidecar_merge", lambda task: self._sidecar_job(task, dict(payload)))
+        return {"job": job.id}
+
+    def _sidecar_job(self, job, payload) -> dict:
+        from toolbox import webui_sidecars
+        def progress(done, total, name):
+            job.update(str(name), done / total if total else None)
+        try:
+            return webui_sidecars.run_sidecar_merge(
+                payload, on_progress=progress,
+                is_cancelled=lambda: bool(job.cancel_requested))
+        except webui_sidecars.SidecarCancelled as exc:
+            raise JobCancelled(str(exc)) from exc
+        except webui_sidecars.SidecarPartialError as exc:
+            # JobManager validates and preserves this receipt on its error path.
+            job.result = exc.result
+            raise
 
     def start_organize(self, payload: dict) -> dict:
         if self._jobs is None:
@@ -159,43 +272,56 @@ class ToolService:
     def rename_overview(self) -> dict:
         return webui_tools.rename_overview()
 
+    def rename_settings(self) -> dict:
+        from toolbox import webui_rename_settings
+        return webui_rename_settings.settings()
+
+    def save_rename_settings(self, payload) -> dict:
+        from toolbox import webui_rename_settings
+        return webui_rename_settings.save_settings(payload)
+
+    def rename_post_settings(self) -> dict:
+        from toolbox import webui_rename_settings
+        return webui_rename_settings.post_settings()
+
+    def save_rename_post_settings(self, payload) -> dict:
+        from toolbox import webui_rename_settings
+        return webui_rename_settings.save_post_settings(payload)
+
     def rename_preview(self, limit: int = 200) -> dict:
         return webui_tools.list_rename_preview(limit)
+
+    def preview_rename_plan(self, payload) -> dict:
+        from toolbox import webui_recording_rename
+        return webui_recording_rename.preview(payload)
 
     def start_rename_execute(self, payload: dict) -> dict:
         if self._jobs is None:
             raise ValueError("任务服务不可用")
-        rel = str(payload.get("path") or "").strip()
-        if not rel:
-            raise ValueError("缺少视频文件")
-        account = str(payload.get("account") or "").strip()
-        types = payload.get("types") or []
-        if not account:
-            raise ValueError("请选择直播账户")
-        if not isinstance(types, list) or not types:
-            raise ValueError("请至少选择一种直播类型")
-        if not payload.get("confirmed"):
-            raise ValueError("缺少改名确认")
-        danmu = bool(payload.get("danmu"))
-        platform = str(payload.get("platform") or "").strip()
-        title = str(payload.get("title") or "").strip()
-        copyright_flag = bool(payload.get("copyright"))
+        if (type(payload) is not dict or set(payload) != {"plan_id", "confirmed"}
+                or type(payload["plan_id"]) is not str or not payload["plan_id"]
+                or payload["confirmed"] is not True):
+            raise ValueError("请先预览并确认服务器命名计划")
         job = self._jobs.submit(
             "rename_execute",
-            lambda task: self._rename_job(
-                task, rel, account, types, danmu, platform, title,
-                copyright_flag))
+            lambda task: self._rename_job(task, dict(payload)))
         return {"job": job.id}
 
-    def _rename_job(self, job, rel, account, types, danmu, platform, title,
-                    copyright_flag) -> dict:
+    def _rename_job(self, job, payload) -> dict:
+        from toolbox import webui_recording_rename
         def progress(done, total, name) -> None:
             fraction = (float(done) / total) if total else None
             job.update(f"命名投稿：{name}", fraction)
 
-        return webui_tools.rename_execute(
-            rel, account, types, danmu, platform, title,
-            copyright=copyright_flag, on_progress=progress)
+        try:
+            return webui_recording_rename.execute(
+                payload, on_progress=progress,
+                is_cancelled=lambda: bool(job.cancel_requested))
+        except webui_recording_rename.RenameCancelled as exc:
+            raise JobCancelled(str(exc)) from exc
+        except webui_recording_rename.RenamePartialError as exc:
+            job.result = exc.result
+            raise
 
     def video_overview(self) -> dict:
         return webui_tools.video_overview()
@@ -555,6 +681,14 @@ class ToolService:
 
     def launcher_overview(self) -> dict:
         return webui_tools.launcher_overview()
+
+    def launcher_settings(self) -> dict:
+        from toolbox import webui_launcher_settings
+        return webui_launcher_settings.settings()
+
+    def save_launcher_settings(self, payload) -> dict:
+        from toolbox import webui_launcher_settings
+        return webui_launcher_settings.save_settings(payload)
 
     def launcher_launch(self, payload: dict) -> dict:
         if type(payload) is not dict:

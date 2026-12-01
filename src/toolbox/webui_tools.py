@@ -145,8 +145,7 @@ def extract_audio(rel_paths, all_tracks: bool = False, on_progress=None,
 
 def subtitle_overview() -> dict:
     cfg = load_convert_config_readonly()
-    root = _work_root(cfg)
-    files = _scan_by_exts(root, _SUBTITLE_EXTS)
+    root, scan = _recording_source_snapshot(cfg, _SUBTITLE_EXTS)
     configured = [fmt for fmt in (cfg.get("subtitle_formats") or [])
                   if fmt in _SUBTITLE_FORMAT_LABELS]
     if not configured:
@@ -155,8 +154,10 @@ def subtitle_overview() -> dict:
     return {
         "work_dir": root.name if root else "",
         "has_work_dir": bool(root),
-        "files": len(files),
-        "limited": len(files) >= _MAX_FILES,
+        "files": scan["total"],
+        "limited": scan["truncated"],
+        "total_is_lower_bound": scan["truncated"],
+        "excluded": scan["excluded"],
         "formats": [{"key": key, "label": label}
                     for key, label in _SUBTITLE_FORMAT_LABELS.items()],
         "default_formats": configured,
@@ -166,15 +167,28 @@ def subtitle_overview() -> dict:
 
 
 def list_subtitle_sources(limit: int = 200) -> dict:
-    root = _work_root(load_convert_config_readonly())
+    if type(limit) is not int or not 1 <= limit <= 500:
+        raise ValueError("来源列表数量无效")
+    root, scan = _recording_source_snapshot(load_convert_config_readonly(), _SUBTITLE_EXTS)
     if root is None:
         raise ValueError("尚未设置工作目录，请先在桌面端全局设置中配置")
-    limit = max(1, min(500, int(limit)))
-    files = _scan_by_exts(root, _SUBTITLE_EXTS)
-    return {"items": _file_items(root, files[:limit]), "total": len(files),
-            "limited": len(files) >= _MAX_FILES,
-            "truncated": len(files) > limit,
+    return {"items": scan["items"][:limit], "total": scan["total"],
+            "limited": scan["truncated"],
+            "total_is_lower_bound": scan["truncated"],
+            "excluded": scan["excluded"],
+            "truncated": scan["truncated"] or scan["total"] > limit,
             "note": "支持的字幕格式：" + " / ".join(sorted(_SUBTITLE_EXTS))}
+
+
+def _recording_source_snapshot(config, extensions):
+    """Use bounded native discovery before any source-path metadata lookup."""
+    from toolbox.webui_recording_sources import scan
+    root = config.get("work_dir", "")
+    if type(root) is not str:
+        raise ValueError("工作目录格式无效")
+    if not root:
+        return None, {"items": [], "total": 0, "truncated": False, "excluded": 0}
+    return Path(root), scan(root, extensions, max_files=_MAX_FILES)
 
 
 def convert_subtitles(rel_paths, formats, on_progress=None,
@@ -187,7 +201,8 @@ def convert_subtitles(rel_paths, formats, on_progress=None,
             or any(type(fmt) is not str or fmt not in _SUBTITLE_FORMAT_LABELS for fmt in formats)):
         raise ValueError("请至少选择一种输出格式")
     chosen = list(dict.fromkeys(formats))
-    raw = validate_relative_paths(rel_paths, _MAX_TASK_FILES)
+    from toolbox.webui_subtitle_delete import validate_subtitle_targets
+    raw = validate_subtitle_targets(rel_paths, str(root))
     paths = [root / rel for rel in raw]
     if any(path.suffix.lower() not in _SUBTITLE_EXTS for path in paths):
         raise ValueError("不是支持的字幕文件")
@@ -1517,18 +1532,19 @@ def organize_run(dates, on_progress=None, is_cancelled=None) -> dict:
 def rename_overview() -> dict:
     from toolbox.rename_engine import is_standard_recording_name
 
-    root = _work_root()
-    files = _scan_videos(root)
-    standard = sum(1 for path in files
-                   if is_standard_recording_name(path.name))
+    root, scan = _recording_source_snapshot(load_convert_config_readonly(), VIDEO_EXTS)
+    standard = sum(1 for item in scan["items"]
+                   if is_standard_recording_name(item["name"]))
     options = rename_options()
     return {
         "has_work_dir": bool(root),
         "work_dir": root.name if root else "",
-        "files": len(files),
+        "files": scan["total"],
         "standard": standard,
-        "nonstandard": len(files) - standard,
-        "limited": len(files) >= _MAX_FILES,
+        "nonstandard": scan["total"] - standard,
+        "limited": scan["truncated"],
+        "total_is_lower_bound": scan["truncated"],
+        "excluded": scan["excluded"],
         "accounts": options["accounts"],
         "types": options["types"],
         "platforms": options["platforms"],
@@ -1541,16 +1557,8 @@ def rename_overview() -> dict:
 
 
 def rename_options() -> dict:
-    from toolbox.config_manager import get_rename_config
-
-    cfg = get_rename_config()
-    return {
-        "accounts": [str(item) for item in (cfg.account_list or []) if item],
-        "types": [str(item) for item in (cfg.live_types or []) if item],
-        "platforms": [str(item) for item in (cfg.platform_list or []) if item],
-        "copyright_enabled": bool(cfg.append_extra_info),
-        "copyright_text": str(cfg.extra_info or "").strip(),
-    }
+    from toolbox.webui_rename_settings import options
+    return options()
 
 
 def _rename_copyright_text() -> str:
@@ -1650,35 +1658,38 @@ def list_rename_preview(limit: int = 200) -> dict:
                                        is_standard_recording_name)
     from toolbox.utils import norm_platform_dir
 
-    root = _work_root()
+    if type(limit) is not int or not 1 <= limit <= 500:
+        raise ValueError("来源列表数量无效")
+    root, scan = _recording_source_snapshot(load_convert_config_readonly(), VIDEO_EXTS)
     if root is None:
         raise ValueError("尚未设置工作目录，请先在桌面端全局设置中配置")
-    limit = max(1, min(500, int(limit)))
-    files = _scan_videos(root)
     items = []
-    for path in files[:limit]:
-        rel = _rel(root, path)
+    for source in scan["items"][:limit]:
+        rel = source["path"]
+        name = source["name"]
         platform = ""
         for part in Path(rel).parts[:-1]:
             platform = norm_platform_dir(part)
             if platform:
                 break
-        date_match = re.search(r"(20\d{2}-\d{2}-\d{2})", path.name)
+        date_match = re.search(r"(20\d{2}-\d{2}-\d{2})", name)
         items.append({
             "path": rel,
-            "name": path.name,
-            "dir": path.parent.name,
+            "name": name,
+            "dir": source["dir"],
             "platform": platform,
             "date": date_match.group(1) if date_match else "",
-            "time": extract_time_str(path.name),
-            "title": extract_file_title(path.name),
-            "standard": is_standard_recording_name(path.name),
+            "time": extract_time_str(name),
+            "title": extract_file_title(name),
+            "standard": is_standard_recording_name(name),
         })
-    return {"items": items, "total": len(files),
-            "limited": len(files) >= _MAX_FILES,
-            "truncated": len(files) > limit,
-            "note": "只读预览，不会改名；最终名称需在桌面端确认"
-                    "账户 / 类型 / 弹幕后生成。"}
+    return {"items": items, "total": scan["total"],
+            "limited": scan["truncated"],
+            "total_is_lower_bound": scan["truncated"],
+            "excluded": scan["excluded"],
+            "truncated": scan["truncated"] or scan["total"] > limit,
+            "note": "只读文件列表，不会改名；选择账户 / 类型 / 弹幕后，"
+                    "由服务器生成最终命名计划，确认后执行。"}
 
 
 def calendar_days() -> dict:
@@ -1803,8 +1814,8 @@ _LAUNCHER_START_LOCK = threading.Lock()
 
 def _launcher_config_snapshot() -> tuple[list, str]:
     """Only the existing configuration owner reads storage; never cache it all."""
-    cfg = load_convert_config()
-    items = cfg.get("launcher_items", []) if type(cfg) is dict else None
+    from toolbox.config_manager import load_launcher_items_readonly
+    items = load_launcher_items_readonly()
     if type(items) is not list or len(items) > _LAUNCHER_MAX_ITEMS:
         raise ValueError("快捷项列表无效或超过128项，请在桌面端检查")
     for item in items:

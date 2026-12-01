@@ -24,6 +24,7 @@ import threading
 import time
 import uuid
 import zlib
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -210,7 +211,8 @@ def media_duration(path: Path) -> float:
     raise AsrError(f"读取音频时长失败: {path.name}")
 
 
-def extract_mp3_chunk(src: Path, start_sec: float, duration_sec: float, dst: Path) -> None:
+def extract_mp3_chunk(src: Path, start_sec: float, duration_sec: float, dst: Path, *,
+                      cancel=None, timeout=1800, max_bytes=None) -> None:
     """截取一段音频并转成 16k 单声道 mp3（上传体积小、识别稳定）。"""
     cmd = [
         find_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y",
@@ -220,11 +222,18 @@ def extract_mp3_chunk(src: Path, start_sec: float, duration_sec: float, dst: Pat
         "-vn", "-ac", "1", "-ar", "16000", "-b:a", "48k",
         "-f", "mp3", str(dst),
     ]
-    proc = run_media(cmd, capture_output=True, timeout=1800,
-                          creationflags=_no_window())
+    if max_bytes is not None:
+        if type(max_bytes) is not int or not 0 < max_bytes <= 25 * 1024 * 1024:
+            raise AsrError("音频切块大小预算无效")
+        cmd[-1:-1] = ["-fs", str(max_bytes)]
+    proc = run_media(cmd, capture_output=True, timeout=timeout, cancel=cancel,
+                    max_output_bytes=1024 * 1024 if max_bytes is not None else 8 * 1024 * 1024,
+                    creationflags=_no_window())
     if proc.returncode != 0 or not dst.exists() or dst.stat().st_size == 0:
         err = (proc.stderr or b"").decode("utf-8", errors="ignore")[-300:]
         raise AsrError(f"音频切块失败: {err or '未知错误'}")
+    if max_bytes is not None and dst.stat().st_size > max_bytes:
+        raise AsrError("音频切块超过大小预算")
 
 
 def _no_window() -> int:
@@ -341,9 +350,10 @@ class JianyingClient:
     SIGN_URL = "https://asrtools-update.bkfeng.top/sign"
     UA = "FengMingToolbox/1.0 (ASR)"
 
-    def __init__(self):
+    def __init__(self, *, duration_reader=None):
         self.session = requests.Session()
         self.tdid = self._make_tdid()
+        self.duration_reader = duration_reader or media_duration
 
     @staticmethod
     def _make_tdid() -> str:
@@ -449,7 +459,7 @@ class JianyingClient:
 
         _check_cancel(cancel)
         progress(45, "提交识别任务")
-        duration_ms = int(media_duration(mp3_path) * 1000) or 600000
+        duration_ms = int(self.duration_reader(mp3_path) * 1000) or 600000
         submitted = self._api("/lv/v1/audio_subtitle/submit", {
             "adjust_endtime": 200,
             "audio": store_uri,
@@ -510,10 +520,13 @@ def _aws_signature(secret_key: str, request_parameters: str,
 class WhisperApiClient:
     """OpenAI 兼容 /audio/transcriptions 接口。"""
 
-    def __init__(self, base_url: str, api_key: str, model: str):
+    def __init__(self, base_url: str, api_key: str, model: str, *, session=None,
+                 upload_filename=None):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key.strip()
         self.model = model
+        self.session = session if session is not None else requests
+        self.upload_filename = upload_filename
 
     def transcribe(self, mp3_path: Path, progress: ProgressCb = None,
                    cancel: CancelCb = None, language: str = "zh") -> List[AsrSegment]:
@@ -531,18 +544,18 @@ class WhisperApiClient:
             if language == "zh":
                 request_data["prompt"] = "你好，我们需要使用简体中文，以下是普通话的句子"
         headers = {"Authorization": f"Bearer {self.api_key}"}
-        files = {"file": (mp3_path.name, data, "audio/mpeg")}
+        files = {"file": (self.upload_filename or mp3_path.name, data, "audio/mpeg")}
         try:
-            resp = requests.post(f"{self.base_url}/audio/transcriptions",
+            resp = self.session.post(f"{self.base_url}/audio/transcriptions",
                                  headers=headers, data=request_data, files=files,
                                  timeout=(15, 900))
             if resp.status_code >= 400:
                 # 部分兼容服务不支持 verbose_json，退回 srt
                 request_data["response_format"] = "srt"
                 request_data.pop("timestamp_granularities[]", None)
-                resp = requests.post(f"{self.base_url}/audio/transcriptions",
+                resp = self.session.post(f"{self.base_url}/audio/transcriptions",
                                      headers=headers, data=request_data,
-                                     files={"file": (mp3_path.name, data, "audio/mpeg")},
+                                     files=files,
                                      timeout=(15, 900))
             resp.raise_for_status()
         except requests.RequestException as exc:
@@ -680,7 +693,8 @@ class LocalWhisperClient:
         self._cancel_event.set()
 
     def transcribe(self, audio_path: Path, progress: ProgressCb = None,
-                   cancel: CancelCb = None) -> List[AsrSegment]:
+                   cancel: CancelCb = None, *, timeout=86400,
+                   output_dir=None, output_reader=None) -> List[AsrSegment]:
         progress = progress or _noop_progress
         try:
             audio_path = Path(_local_path(os.fspath(audio_path), exists=True))
@@ -700,7 +714,8 @@ class LocalWhisperClient:
             raise AsrError(str(exc)) from None
 
         line_width = "30" if self.language in ("zh", "ja", "ko") else "90"
-        with tempfile.TemporaryDirectory(prefix="fmjj_whisper_") as tmp:
+        with (tempfile.TemporaryDirectory(prefix="fmjj_whisper_") if output_dir is None
+              else nullcontext(str(output_dir))) as tmp:
             cmd = [
                 # whisper-faster 的 -m 是模型名（tiny/base/small...），
                 # 实际目录由 --model_dir 拼成 {model_dir}/faster-whisper-{模型名}
@@ -720,7 +735,7 @@ class LocalWhisperClient:
                     percent = min(95, int(5 + float(match.group(1)) * 0.85))
                     progress(percent, "本地识别中")
             try:
-                result = run_guarded(cmd, timeout=86400, text=True,
+                result = run_guarded(cmd, timeout=timeout, text=True,
                                      stderr=subprocess.STDOUT, on_stdout=on_line,
                                      cancel=stopped, max_output_bytes=8 * 1024 * 1024)
             except ProcessError as exc:
@@ -733,6 +748,8 @@ class LocalWhisperClient:
             if srt_path.stat().st_size > 16 * 1024 * 1024:
                 raise AsrError("本地识别字幕超过安全上限")
             progress(98, "解析结果")
+            if output_reader is not None:
+                return output_reader(srt_path)
             return parse_srt(srt_path.read_text(encoding="utf-8", errors="ignore"))
 
 
@@ -919,6 +936,12 @@ def transcribe_audio(audio_path: Path, engine: str, *,
         return segments
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
+
+
+def transcribe_audio_safe(audio_path, engine, **kwargs):
+    """Web's bounded adapter; deliberately never falls back to the legacy path."""
+    from .asr_safe import transcribe_audio as safe
+    return safe(audio_path, engine, **kwargs)
 
 
 def _merge_segments(results: List[Optional[List[AsrSegment]]],

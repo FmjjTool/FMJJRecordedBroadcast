@@ -483,6 +483,10 @@ def _config_document_readonly() -> Dict[str, Any]:
 def load_convert_config_readonly() -> Dict[str, Any]:
     """安全读取已存在设置，沿用转换默认值及顶层覆盖语义。"""
     data = _config_document_readonly()
+    return _merge_convert_document(data)
+
+
+def _merge_convert_document(data):
     user = data.get("convert", {})
     if type(user) is not dict:
         raise ValueError("config_invalid")
@@ -494,6 +498,14 @@ def load_convert_config_readonly() -> Dict[str, Any]:
         if key in data:
             merged[key] = data[key]
     return merged
+
+
+@contextmanager
+def convert_config_readonly_session():
+    """Hold a no-write/no-delete configuration snapshot for one file operation."""
+    from .convert_cache_store import config_readonly_session_probe
+    with open_config_readonly_snapshot(config_readonly_session_probe) as document:
+        yield _merge_convert_document(document)
 
 
 def save_convert_config(config: Dict[str, Any]):
@@ -608,6 +620,111 @@ DEFAULT_RENAME_CONFIG_DICT = {
 }
 
 _rename_config: Optional[RenameConfig] = None
+
+
+def load_rename_config_readonly() -> RenameConfig:
+    """Read naming defaults from a pinned snapshot without changing desktop caches."""
+    return _rename_config_from_document(_config_document_readonly())
+
+
+def _rename_config_from_document(document):
+    user = document.get("rename", {})
+    if type(user) is not dict:
+        raise ValueError("config_invalid")
+    config = RenameConfig()
+    for key, value in user.items():
+        if key in config.__dataclass_fields__:
+            setattr(config, key, value)
+    return config
+
+
+def load_organize_context_readonly() -> Dict[str, Any]:
+    """One immutable config snapshot supplies the work root and skipped folders."""
+    return _organize_context_from_document(_config_document_readonly())
+
+
+def _organize_context_from_document(data):
+    convert, rename = data.get("convert", {}), data.get("rename", {})
+    if type(convert) is not dict or type(rename) is not dict:
+        raise ValueError("config_invalid")
+    work_dir = data.get("work_dir", convert.get("work_dir", ""))
+    skipped = rename.get("skip_subfolders", RenameConfig().skip_subfolders)
+    from .convert_cache_store import _component
+    if (type(work_dir) is not str or not work_dir or len(work_dir) > 16000
+            or type(skipped) is not list or len(skipped) > 256
+            or any(type(name) is not str or not _component(name) for name in skipped)):
+        raise ValueError("config_invalid")
+    return {"work_dir": work_dir, "skip_subfolders": list(skipped)}
+
+
+@contextmanager
+def organize_context_readonly_session():
+    """Pin work-root configuration for an entire recording-file operation."""
+    from .convert_cache_store import config_readonly_session_probe
+    with open_config_readonly_snapshot(config_readonly_session_probe) as document:
+        yield _organize_context_from_document(document)
+
+
+@contextmanager
+def rename_context_readonly_session():
+    """Pin naming settings and their work root from the same document."""
+    from .convert_cache_store import config_readonly_session_probe
+    with open_config_readonly_snapshot(config_readonly_session_probe) as document:
+        context = _organize_context_from_document(document)
+        context["rename"] = _rename_config_from_document(document)
+        yield context
+
+
+def _recording_config_locations():
+    root = (Path(sys.executable).parent if getattr(sys, "frozen", False)
+            else Path(__file__).parent.parent.parent)
+    appdata = os.environ.get("APPDATA")
+    base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+    return root / "config", base / "FengMingToolbox" / "config"
+
+
+def save_rename_config_settings(patch):
+    """Atomically patch naming fields, preserving all unrelated configuration."""
+    from .convert_cache_store import save_rename_settings
+    user = save_rename_settings(*_recording_config_locations(), patch)
+    config = RenameConfig()
+    for key, value in user.items():
+        if key in config.__dataclass_fields__:
+            setattr(config, key, value)
+    global _rename_config
+    _rename_config = config
+
+
+def load_organize_config_readonly() -> Dict[str, Any]:
+    """Read only existing fixed organize.json using the configuration priority."""
+    from .convert_cache_store import organize_readonly_probe
+    with open_config_readonly_snapshot(organize_readonly_probe) as document:
+        return document
+
+
+def save_organize_auto_upload(enabled):
+    """Persist only the naming-to-upload preference; perform no external action."""
+    from .convert_cache_store import save_organize_auto_upload as save
+    save(*_recording_config_locations(), enabled)
+
+
+def load_launcher_items_readonly():
+    """Read the shared launcher list without path probes or migrations."""
+    from .convert_cache_store import _launcher_items
+    items, _ = _launcher_items(load_convert_config_readonly().get("launcher_items", []))
+    return items
+
+
+def save_launcher_items_settings(items, expected_revision):
+    """Replace only launcher items under an optimistic revision check."""
+    from .convert_cache_store import save_launcher_settings
+    return save_launcher_settings(*_recording_config_locations(), items, expected_revision)
+
+
+def save_audio_config_settings(patch):
+    """Patch only public audio/ASR settings; service secrets stay untouched."""
+    from .convert_cache_store import save_audio_settings
+    save_audio_settings(*_recording_config_locations(), patch)
 
 
 def load_rename_config() -> RenameConfig:

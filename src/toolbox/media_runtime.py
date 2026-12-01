@@ -56,8 +56,8 @@ def _fixed_drive(path: Path) -> bool:
 
 def _configured_location() -> str:
     try:
-        from .config_manager import load_convert_config
-        settings = load_convert_config()
+        from .config_manager import load_convert_config_readonly
+        settings = load_convert_config_readonly()
         value = settings.get('ffmpeg_path', '')
         if (not isinstance(value, str)
                 or any(ord(c) < 32 or ord(c) == 127 for c in value)):

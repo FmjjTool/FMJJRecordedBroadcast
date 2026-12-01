@@ -762,6 +762,14 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.get("/api/tools/organize/preview",
                lambda req: tool_service.organize_preview(
                    req.q_int("limit", 100, 1, 500)))
+    server.get("/api/tools/organize/sidecars",
+               lambda req: tool_service.sidecar_overview())
+    server.get("/api/tools/organize/sidecars/candidates",
+               lambda req: tool_service.sidecar_candidates(req.q("folder")))
+    server.post("/api/tools/organize/sidecars/preview",
+                lambda req: tool_service.preview_sidecar_merge(req.json))
+    server.post("/api/tools/organize/sidecars/merge",
+                lambda req: tool_service.start_sidecar_merge(req.json))
 
     def start_organize(req):
         return tool_service.start_organize(dict(req.json or {}))
@@ -780,11 +788,21 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
 
     server.get("/api/tools/rename/overview",
                lambda req: tool_service.rename_overview())
+    server.get("/api/tools/rename/settings",
+               lambda req: tool_service.rename_settings())
+    server.post("/api/tools/rename/settings",
+                lambda req: tool_service.save_rename_settings(req.json))
+    server.get("/api/tools/rename/post-settings",
+               lambda req: tool_service.rename_post_settings())
+    server.post("/api/tools/rename/post-settings",
+                lambda req: tool_service.save_rename_post_settings(req.json))
     server.get("/api/tools/rename/preview", lambda req: tool_service.rename_preview(
         req.q_int("limit", 200, 1, 500)))
+    server.post("/api/tools/rename/preview",
+                lambda req: tool_service.preview_rename_plan(req.json))
 
     def start_rename_execute(req):
-        return tool_service.start_rename_execute(dict(req.json or {}))
+        return tool_service.start_rename_execute(req.json)
     server.post("/api/tools/rename/execute", start_rename_execute)
 
     server.get("/api/publish/overview", lambda req: publish.overview())
@@ -899,9 +917,15 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
                lambda req: tool_service.audio_overview())
     server.get("/api/tools/audio/sources", lambda req: tool_service.audio_sources(
         req.q_int("limit", 200, 1, 500)))
+    server.get("/api/tools/audio/settings", lambda req: tool_service.audio_settings())
+    server.post("/api/tools/audio/settings", lambda req: tool_service.save_audio_settings(req.json))
+    server.post("/api/tools/audio/preview", lambda req: tool_service.preview_audio(req.json))
+    server.get("/api/tools/audio/cleanup", lambda req: tool_service.audio_cleanup_candidates())
+    server.post("/api/tools/audio/cleanup/preview", lambda req: tool_service.preview_audio_cleanup(req.json))
+    server.post("/api/tools/audio/cleanup", lambda req: tool_service.start_audio_cleanup(req.json))
 
     def start_audio_extract(req):
-        return tool_service.start_audio_extract(dict(req.json or {}))
+        return tool_service.start_audio_extract(req.json)
     server.post("/api/tools/audio/extract", start_audio_extract)
 
     server.get("/api/tools/subtitle/overview",
@@ -916,13 +940,15 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     def delete_subtitles(req):
         return tool_service.delete_subtitles(req.json)
     server.post("/api/tools/subtitle/delete", delete_subtitles)
+    server.post("/api/tools/subtitle/delete/preview",
+                lambda req: tool_service.preview_subtitle_delete(req.json))
 
     server.get("/api/tools/subtitle/sources",
                lambda req: tool_service.subtitle_sources(
                    req.q_int("limit", 200, 1, 500)))
 
     def start_subtitle_convert(req):
-        return tool_service.start_subtitle_convert(dict(req.json or {}))
+        return tool_service.start_subtitle_convert(req.json)
     server.post("/api/tools/subtitle/convert", start_subtitle_convert)
 
     server.get("/api/tools/calendar/days",
@@ -932,6 +958,10 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
                    req.q("folder"), req.q_int("limit", 500, 1, 1000)))
     server.get("/api/tools/launcher/overview",
                lambda req: tool_service.launcher_overview())
+    server.get("/api/tools/launcher/settings",
+               lambda req: tool_service.launcher_settings())
+    server.post("/api/tools/launcher/settings",
+                lambda req: tool_service.save_launcher_settings(req.json))
 
     def launch_launcher(req):
         return tool_service.launcher_launch(dict(req.json or {}))

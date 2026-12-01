@@ -1,8 +1,8 @@
-"""WebUI 字幕设置与删除能力边界（L3）。
+"""WebUI 字幕设置与恢复备份入口（L3）。
 
 字幕页的配置仍由 ``config_manager`` 作为唯一 owner 持久化；本模块只
-提供 WebUI 需要的受控 DTO，不复制桌面配置或文件列表。系统回收操作
-尚无可绑定已验证文件身份的底层能力，因此删除入口在产生副作用前拒绝。
+提供 WebUI 需要的受控 DTO，不复制桌面配置或文件列表。移除操作经
+服务器预览绑定原生文件身份，将原件改名为同目录的可恢复备份。
 """
 
 from __future__ import annotations
@@ -19,9 +19,6 @@ SUBTITLE_FORMATS = {
     "srt": "SRT",
 }
 _SETTING_KEYS = {"selected_formats", "use_same_dir", "use_date_folder"}
-_DELETE_UNAVAILABLE_MESSAGE = (
-    "当前无法将字幕文件身份与系统回收操作安全绑定，已拒绝删除；未删除任何文件"
-)
 
 
 def settings() -> dict:
@@ -37,7 +34,8 @@ def settings() -> dict:
         "selected_formats": formats,
         "use_same_dir": bool(cfg.get("subtitle_use_same_dir", True)),
         "use_date_folder": bool(cfg.get("subtitle_use_date_folder", False)),
-        "can_delete": False,
+        "can_delete": True,
+        "delete_mode": "backup_move",
     }
 
 
@@ -74,11 +72,7 @@ def save_settings(payload: dict) -> dict:
     return current
 
 
-def delete_selected(rel_paths, confirmed=False) -> dict:
-    """Refuse deletion before any side effect until safe recycling is available.
-
-    A path-only recycle adapter can act on a replacement leaf after validation.
-    Keep the endpoint closed until the recycle operation itself can bind the
-    validated file identity; repeated path checks cannot provide that guarantee.
-    """
-    raise ValueError(_DELETE_UNAVAILABLE_MESSAGE)
+def delete_selected(plan_token, confirmed=False, **callbacks) -> dict:
+    """Execute only a server-owned preview; raw paths cannot delete files."""
+    from toolbox.webui_subtitle_delete import execute
+    return execute(plan_token, confirmed=confirmed, **callbacks)

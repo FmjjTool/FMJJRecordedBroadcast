@@ -1,7 +1,7 @@
 """Conversion-cache transactions on a pinned, local Windows directory.
 
 This storage entry is deliberately separate from legacy best-effort JSON writes.
-Only the fixed cache document and the three subtitle settings use this entry;
+Only fixed cache and recording-toolbox configuration documents use this entry;
 credential stores are never opened. All pathname operations after the volume
 root are relative to held native directory handles.
 """
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import ctypes
+import hashlib
 import json
 import math
 import ntpath
@@ -38,7 +39,8 @@ _DIR_SHARE = 0x3  # Permit ordinary I/O, never parent rename/deletion.
 _CACHE_SHARE = 0x5  # Deny in-place writes; allow our atomic replacement.
 _MISSING = {2, 3}
 _INVALID_HANDLE = ctypes.c_void_p(-1).value
-_THREAD_LOCKS = {"cache.json": threading.Lock(), "config.json": threading.Lock()}
+_THREAD_LOCKS = {name: threading.Lock()
+                 for name in ("cache.json", "config.json", "organize.json")}
 
 
 class ConvertCacheError(RuntimeError):
@@ -689,6 +691,11 @@ def _open_document_transaction(primary, fallback, *, filename, lock_name):
     directory access denial selects fallback; leaf, lock, JSON and unknown
     failures reject. Successful saves are byte-verified native replacements.
     """
+    if (filename, lock_name) not in {
+            ("cache.json", ".convert-cache.lock"),
+            ("config.json", ".subtitle-settings.lock"),
+            ("organize.json", ".organize-settings.lock")}:
+        raise ConvertCacheError()
     thread_lock = _THREAD_LOCKS[filename]
     if not thread_lock.acquire(blocking=False):
         raise ConvertCacheBusyError()
@@ -764,8 +771,160 @@ def save_subtitle_settings(primary, fallback, formats, same_dir, date_folder):
             raise ConvertCacheError() from None
 
 
+def _rename_patch(patch):
+    allowed = {"account_list", "live_types", "platform_list", "video_suffix",
+               "subtitle_match_threshold", "extra_info", "append_extra_info"}
+    if type(patch) is not dict or not patch or set(patch) - allowed:
+        raise ValueError("invalid_rename_settings")
+    for key, value in patch.items():
+        if key in {"account_list", "live_types", "platform_list"}:
+            minimum = 0 if key == "live_types" else 1
+            if (type(value) is not list or not minimum <= len(value) <= 128
+                    or any(type(item) is not str or len(item) > 120
+                           or not _component(item) for item in value)
+                    or len({item.casefold() for item in value}) != len(value)):
+                raise ValueError("invalid_rename_settings")
+        elif key == "video_suffix":
+            if type(value) is not str or not re.fullmatch(r"\.[a-zA-Z0-9]{1,12}", value):
+                raise ValueError("invalid_rename_settings")
+        elif key == "subtitle_match_threshold":
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or not 0 <= value <= 1):
+                raise ValueError("invalid_rename_settings")
+        elif key == "extra_info":
+            if type(value) is not str or "\0" in value:
+                raise ValueError("invalid_rename_settings")
+            try:
+                if len(value.encode("utf-8")) > 8192:
+                    raise ValueError("invalid_rename_settings")
+            except UnicodeError:
+                raise ValueError("invalid_rename_settings") from None
+        elif type(value) is not bool:
+            raise ValueError("invalid_rename_settings")
+    return copy.deepcopy(patch)
+
+
+def save_rename_settings(primary, fallback, patch):
+    """Patch only public naming fields under the shared config-document lock."""
+    patch = _rename_patch(patch)
+    with _open_document_transaction(primary, fallback, filename="config.json",
+                                     lock_name=".subtitle-settings.lock") as session:
+        document = copy.deepcopy(session._document)
+        rename = document.get("rename", {})
+        if type(rename) is not dict:
+            raise ConvertCacheError()
+        document["rename"] = dict(rename, **patch)
+        try:
+            session._save_document(document)
+        except ConvertCacheError:
+            raise
+        except Exception:
+            raise ConvertCacheError() from None
+        return copy.deepcopy(document["rename"])
+
+
+def _launcher_items(items):
+    allowed = {"name", "path", "icon", "type", "linked"}
+    if type(items) is not list or len(items) > 128:
+        raise ValueError("invalid_launcher_settings")
+    for item in items:
+        if type(item) is not dict or set(item) - allowed:
+            raise ValueError("invalid_launcher_settings")
+        if item.get("type", "") not in ("", "app", "link"):
+            raise ValueError("invalid_launcher_settings")
+        for key, value in item.items():
+            if key == "linked":
+                if type(value) is not bool:
+                    raise ValueError("invalid_launcher_settings")
+            elif (type(value) is not str or len(value) > {"name":256,"type":16,"path":4096,"icon":4096}[key]
+                  or any(ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF
+                         for char in value)):
+                raise ValueError("invalid_launcher_settings")
+    data = json.dumps(items, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if len(data) > 1024 * 1024:
+        raise ValueError("invalid_launcher_settings")
+    return copy.deepcopy(items), hashlib.sha256(data).hexdigest()
+
+
+def save_launcher_settings(primary, fallback, items, expected_revision):
+    items, _ = _launcher_items(items)
+    if type(expected_revision) is not str or re.fullmatch(r"[0-9a-f]{64}", expected_revision) is None:
+        raise ValueError("invalid_launcher_revision")
+    with _open_document_transaction(primary, fallback, filename="config.json",
+                                     lock_name=".subtitle-settings.lock") as session:
+        document = copy.deepcopy(session._document)
+        convert = document.get("convert", {})
+        if type(convert) is not dict:
+            raise ConvertCacheError()
+        _, revision = _launcher_items(convert.get("launcher_items", []))
+        if revision != expected_revision:
+            raise ValueError("launcher_settings_changed")
+        document["convert"] = dict(convert, launcher_items=items)
+        try:
+            session._save_document(document)
+        except ConvertCacheError:
+            raise
+        except Exception:
+            raise ConvertCacheError() from None
+        return copy.deepcopy(items)
+
+
+def save_audio_settings(primary, fallback, patch):
+    booleans = {"asr_enabled", "asr_skip_existing", "asr_output_txt", "asr_delete_audio"}
+    enums = {"asr_engine": {"bijian", "jianying", "local", "whisper_api"},
+             "asr_local_model": {"tiny", "base", "small", "medium", "large-v3"},
+             "audio_extract_mode": {"first", "all"}}
+    allowed = booleans | set(enums) | {"asr_language", "asr_chunk_minutes", "asr_concurrency"}
+    if type(patch) is not dict or not patch or set(patch) - allowed:
+        raise ValueError("invalid_audio_settings")
+    for key, value in patch.items():
+        if key in booleans:
+            valid = type(value) is bool
+        elif key in enums:
+            valid = type(value) is str and value in enums[key]
+        elif key == "asr_language":
+            valid = (type(value) is str and len(value) <= 16
+                     and (value == "auto" or re.fullmatch(r"[a-z]{2,3}(?:-[A-Za-z0-9]{2,8})?", value) is not None))
+        elif key == "asr_chunk_minutes":
+            valid = type(value) in (int, float) and math.isfinite(value) and 0.5 <= value <= 60
+        else:
+            valid = type(value) is int and 1 <= value <= 5
+        if not valid:
+            raise ValueError("invalid_audio_settings")
+    with _open_document_transaction(primary, fallback, filename="config.json",
+                                     lock_name=".subtitle-settings.lock") as session:
+        document = copy.deepcopy(session._document)
+        convert = document.get("convert", {})
+        if type(convert) is not dict:
+            raise ConvertCacheError()
+        document["convert"] = dict(convert, **copy.deepcopy(patch))
+        try:
+            session._save_document(document)
+        except ConvertCacheError:
+            raise
+        except Exception:
+            raise ConvertCacheError() from None
+
+
+def save_organize_auto_upload(primary, fallback, enabled):
+    """Change the fixed organize.json switch; never rewrite credential stores."""
+    if type(enabled) is not bool:
+        raise ValueError("invalid_auto_upload_setting")
+    with _open_document_transaction(primary, fallback, filename="organize.json",
+                                     lock_name=".organize-settings.lock") as session:
+        document = copy.deepcopy(session._document)
+        document["auto_upload"] = enabled
+        try:
+            session._save_document(document)
+        except ConvertCacheError:
+            raise
+        except Exception:
+            raise ConvertCacheError() from None
+
+
 @contextmanager
-def config_readonly_probe(directory_path, *, require_writable):
+def _readonly_probe_fixed(directory_path, *, require_writable, filename, pin_name=False):
     """Read a fixed config.json snapshot without creating or probe-writing.
 
     This implements the configuration owner's existing selection protocol:
@@ -787,10 +946,10 @@ def config_readonly_probe(directory_path, *, require_writable):
                 directory = None
                 denied = True
             if not denied:
-                handle = directory.file("config.json")
+                handle = directory.file(filename, share=1 if pin_name else _CACHE_SHARE)
                 identity = api.identity(api.info(handle, directory=False))
                 document = _decode(api.read(handle), cache=False)
-                check = directory.file("config.json", access=_ATTRIBUTES | _SYNC, share=7)
+                check = directory.file(filename, access=_ATTRIBUTES | _SYNC, share=7)
                 try:
                     if api.identity(api.info(check, directory=False)) != identity:
                         raise ConvertCacheError()
@@ -815,3 +974,25 @@ def config_readonly_probe(directory_path, *, require_writable):
                 failed = True
         if failed:
             raise ConvertCacheError()
+
+
+@contextmanager
+def config_readonly_probe(directory_path, *, require_writable):
+    with _readonly_probe_fixed(directory_path, require_writable=require_writable,
+                                filename="config.json") as document:
+        yield document
+
+
+@contextmanager
+def config_readonly_session_probe(directory_path, *, require_writable):
+    """Keep config.json identity and bytes fixed for one read-only operation."""
+    with _readonly_probe_fixed(directory_path, require_writable=require_writable,
+                                filename="config.json", pin_name=True) as document:
+        yield document
+
+
+@contextmanager
+def organize_readonly_probe(directory_path, *, require_writable):
+    with _readonly_probe_fixed(directory_path, require_writable=require_writable,
+                                filename="organize.json") as document:
+        yield document

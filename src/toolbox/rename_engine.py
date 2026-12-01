@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 
 from .date_folders import scan_date_folders  # noqa: F401  兼容旧导入路径
-from .organize_engine import companion_candidates
+from .organize_engine import companion_candidates, COMPANION_EXTS, VIDEO_EXTS
 from .utils import clean_special_chars
 
 
@@ -137,6 +137,33 @@ def _sidecar_tail(name: str, old_stem: str, old_ext: str, new_ext: str) -> str:
     if old_ext != new_ext and tail.lower().startswith(old_ext + ".ffmpeg.log"):
         tail = new_ext + tail[len(old_ext):]
     return tail
+
+
+def companion_name_plan(video_name: str, new_video_name: str, available_names):
+    """Pure companion mapping for callers that already bound a directory scan.
+
+    Match the desktop companion and segmented-recording rules without another
+    unbounded filesystem enumeration. Target conflicts are left to the caller's
+    no-clobber transaction; this helper never picks an unconfirmed alternate.
+    """
+    source, target = Path(video_name), Path(new_video_name)
+    if source.stem == target.stem and source.suffix.lower() == target.suffix.lower():
+        return []
+    result = []
+    for name in sorted(available_names):
+        item = Path(name)
+        suffix = item.suffix.lower()
+        if (name == video_name or suffix in VIDEO_EXTS or suffix not in COMPANION_EXTS
+                or not (name.startswith(source.stem + "_") or item.stem == source.stem
+                        or (suffix == ".log" and name.startswith(source.stem + ".")))):
+            continue
+        tail = _sidecar_tail(name, source.stem, source.suffix.lower(), target.suffix.lower())
+        if re.match(r"_\d{3}(?:_|\.|$)", tail):
+            continue
+        new_name = target.stem + tail
+        if os.path.normcase(name) != os.path.normcase(new_name):
+            result.append((name, new_name))
+    return result
 
 
 def _update_timeline(timeline_path, old_video, new_video) -> bool:

@@ -11,6 +11,12 @@ from .utils import AUDIO_EXTS, find_ffmpeg_exe, is_media_file
 
 
 DATE_FOLDER_RE = re.compile(r"^20\d{6}(?:~20\d{6})?$")
+_OWNED_AUDIO_STAGE = re.compile(r"^\.fmjj-media-[a-f0-9]{32}\.(?:tmp|mp4|mkv|mov)$")
+_AUDIO_MUXERS = {".m4a": "ipod", ".mp3": "mp3", ".opus": "opus",
+                 ".ogg": "ogg", ".flac": "flac", ".ac3": "ac3",
+                 ".eac3": "eac3", ".dts": "dts", ".thd": "truehd",
+                 ".wav": "wav", ".mka": "matroska"}
+_MAX_AUDIO_OUTPUT = 8 * 1024**3
 
 
 def _no_window() -> int:
@@ -21,6 +27,59 @@ def probe_audio_tracks(src: Path) -> List[dict]:
     """列出文件内全部音轨（参考 LosslessCut 的轨道选择）。"""
     from .edit_engine import probe_tracks
     return [t for t in probe_tracks(Path(src)) if t.get("codec_type") == "audio"]
+
+
+def extract_audio_track_to(src, stream_index, output_path, output_ext, cancel=None) -> dict:
+    """Copy one confirmed track into an L3 owner's empty temporary object.
+
+    The caller holds native source/directory/stage pins for this entire call,
+    then seals, verifies and publishes the stage through recording_file_store.
+    This adapter never chooses a business path, publishes, removes or retries.
+    Desktop extraction entry points retain their existing behavior.
+    """
+    failed = {"ok": False, "cancelled": False, "error": "音轨提取参数或暂存对象无效"}
+    if (type(stream_index) is not int or not 0 <= stream_index <= 1023
+            or type(output_ext) is not str or output_ext not in _AUDIO_MUXERS
+            or (cancel is not None and not callable(cancel))):
+        return failed
+    try:
+        source, target = Path(src), Path(output_path)
+        if (not source.is_absolute() or not target.is_absolute()
+                or source.parent != target.parent or source == target
+                or not _OWNED_AUDIO_STAGE.fullmatch(target.name)
+                or any(ord(char) < 32 for char in str(source) + str(target))
+                or max(len(str(source)), len(str(target))) > 16000):
+            return failed
+        source_stat, target_stat = source.lstat(), target.lstat()
+        if (not source.is_file() or not target.is_file() or source_stat.st_size <= 0
+                or target_stat.st_size != 0
+                or getattr(source_stat, "st_file_attributes", 0) & 0x400
+                or getattr(target_stat, "st_file_attributes", 0) & 0x400):
+            return failed
+        if cancel is not None and cancel():
+            return {"ok": False, "cancelled": True, "error": "音轨提取已取消"}
+        command = [find_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y",
+                   "-i", str(source), "-map", f"0:{stream_index}", "-vn", "-sn", "-dn",
+                   "-c:a", "copy", "-fs", str(_MAX_AUDIO_OUTPUT),
+                   "-f", _AUDIO_MUXERS[output_ext], str(target)]
+        result = run_media(command, capture_output=True, timeout=1800,
+                           max_output_bytes=1024 * 1024, cancel=cancel,
+                           creationflags=_no_window(), check=True)
+        if cancel is not None and cancel():
+            return {"ok": False, "cancelled": True, "error": "音轨提取已取消"}
+        after = target.lstat()
+        if (result.returncode != 0 or not target.is_file()
+                or getattr(after, "st_file_attributes", 0) & 0x400
+                or (after.st_dev, after.st_ino) != (target_stat.st_dev, target_stat.st_ino)
+                or not 0 < after.st_size <= _MAX_AUDIO_OUTPUT):
+            return {"ok": False, "cancelled": False, "error": "音轨输出为空、超过预算或校验失败"}
+        return {"ok": True, "cancelled": False}
+    except ProcessError as error:
+        return {"ok": False, "cancelled": error.reason == "cancelled",
+                "error": "音轨提取已取消" if error.reason == "cancelled" else
+                         "音轨提取超时" if error.reason == "timeout" else "音轨提取未完成"}
+    except Exception:
+        return {"ok": False, "cancelled": False, "error": "音轨提取未完成"}
 
 
 def _audio_output(src: Path, stream: dict, tagged: bool) -> Path:

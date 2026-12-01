@@ -5280,230 +5280,180 @@
     }
   }
 
+  var audioRenderGeneration = 0;
   function renderAudio(host) {
-    host.replaceChildren();
-    var resultHost = h('div');
-    setLoading(host, '正在读取工作目录…');
-    Promise.all([
-      api('/api/tools/audio/overview'),
-      api('/api/tools/audio/sources?limit=300')
-    ]).then(function (results) {
-      var overview = results[0];
-      var sources = results[1];
-      host.replaceChildren();
-      if (!overview.has_work_dir) {
-        host.appendChild(empty('尚未设置工作目录。请先在桌面端「全局设置」中配置工作目录。'));
-        return;
-      }
-      var stats = h('div', { class: 'grid cols-4', style: 'margin-bottom:12px' });
-      stats.appendChild(statCard('视频', fmtNumber(sources.total), '工作目录内'));
-      stats.appendChild(statCard('提取模式', overview.mode, '与桌面端一致'));
-      stats.appendChild(statCard('已列出', fmtNumber(sources.items.length),
-        sources.truncated ? '仅前 300 个' : '全部'));
-      stats.appendChild(statCard('输出', '同目录', '按音轨编码'));
-      host.appendChild(stats);
-      host.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
-        h('div', { class: 'muted small' }, overview.note || '')));
-      if (!sources.items.length) {
-        host.appendChild(empty('工作目录下没有可提取的视频。'));
-        return;
-      }
-
-      var selected = state.audio.selected;
-      var known = new Set(sources.items.map(function (item) { return item.path; }));
-      Array.from(selected).forEach(function (path) {
-        if (!known.has(path)) selected.delete(path);
-      });
-
-      var selectedLabel = h('span', { class: 'muted small' });
-      var selectAll = h('input', { type: 'checkbox' });
-      var extract = h('button', { class: 'btn primary', type: 'button' }, '提取选中音频');
-      var transcribe = h('button', { class: 'btn', type: 'button' }, '转录并总结');
-      var rescan = h('button', { class: 'btn', type: 'button' }, '刷新');
-      var toolbar = h('div', { class: 'toolbar' },
-        h('label', { class: 'muted small' }, selectAll, ' 全选'),
-        selectedLabel,
-        h('span', { style: 'flex:1' }),
-        rescan, transcribe, extract);
-      host.appendChild(toolbar);
-      var jobHost = h('div');
-      var listHost = h('div');
-      host.appendChild(jobHost);
-      host.appendChild(listHost);
-      host.appendChild(resultHost);
-
-      var running = false;
-      var transcribing = false;
-      var columns = [
-        { key: 'name', label: '文件名' },
-        { key: 'dir', label: '目录' },
-        { key: 'size', label: '大小' },
-        { key: 'mtime', label: '修改时间' }
-      ];
-
-      function updateButtons() {
-        extract.disabled = running || selected.size === 0;
-        extract.textContent = running && !transcribing ? '提取中…' : '提取选中音频';
-        transcribe.disabled = running || selected.size === 0;
-        transcribe.textContent = transcribing ? '转录中…' : '转录并总结';
-        rescan.disabled = running;
-        selectAll.disabled = running;
-        selectedLabel.textContent = '已选 ' + selected.size + ' 个';
-        selectAll.checked = sources.items.length > 0
-          && selected.size === sources.items.length;
-        selectAll.indeterminate = selected.size > 0
-          && selected.size < sources.items.length;
-      }
-
-      function draw() {
-        var rows = sortRows(sources.items, columns, state.audio);
-        var head = h('tr', null, h('th', { style: 'width:36px' }, ''));
-        columns.forEach(function (column) {
-          var mark = state.audio.order === column.key
-            ? (state.audio.asc ? ' ↑' : ' ↓') : '';
-          head.appendChild(h('th', {
-            class: 'sortable',
-            onclick: function () {
-              cycleSort(state.audio, column.key);
-              draw();
-            }
-          }, column.label + mark));
-        });
-        var body = h('tbody');
-        rows.forEach(function (item) {
-          var check = h('input', {
-            type: 'checkbox', checked: selected.has(item.path)
-          });
-          check.addEventListener('change', function () {
-            if (check.checked) selected.add(item.path);
-            else selected.delete(item.path);
-            updateButtons();
-          });
-          body.appendChild(h('tr', null,
-            h('td', null, check),
-            h('td', null, item.name || '-'),
-            h('td', { class: 'muted small' }, item.dir || '-'),
-            h('td', { class: 'num' }, fmtBytes(item.size)),
-            h('td', null, item.mtime || '-')));
-        });
-        listHost.replaceChildren(h('div', { class: 'table-wrap' },
-          h('table', { class: 'db-table' }, h('thead', null, head), body)));
-        updateButtons();
-      }
-
-      selectAll.addEventListener('change', function () {
-        selected.clear();
-        if (selectAll.checked) {
-          sources.items.forEach(function (item) { selected.add(item.path); });
-        }
-        draw();
-      });
-      rescan.addEventListener('click', function () {
-        selected.clear();
-        renderAudio(host);
-      });
-      function openTranscripts(items, autoStart) {
-        state.summaryHandoff = { rels: items.map(function (item) { return item.rel; }),
-          autoStart: autoStart };
-        navigate('livestream_summary');
-      }
-      transcribe.addEventListener('click', function () {
-        if (!selected.size || running) return;
-        var paths = Array.from(selected);
-        running = true;
-        transcribing = true;
-        resultHost.replaceChildren();
-        updateButtons();
-        post('/api/tools/livestream-summary/transcribe', { paths: paths }).then(function (data) {
-          watchJob(jobHost, data.job, function (job) {
-            var result = job.result || {};
-            var transcripts = result.transcripts || [];
-            toast(result.summary || '转录完成', result.failed ? 'warning' : 'success');
-            showResult(job);
-            if (!jobHost.isConnected || state.route !== 'audio') return;
-            if (transcripts.length) {
-              openTranscripts(transcripts, !result.failed);
-            }
-          }, { cancelable: true,
-            onSettled: function (job) {
-              running = false;
-              transcribing = false;
-              updateButtons();
-              if (job.status === 'cancelled') toast('转录已取消，已生成文件保留在原目录。', 'info');
-              if (job.status === 'error') toast('转录失败：' + job.error, 'error');
-            },
-            onPollError: function (_error, retry) { setTimeout(retry, 1400); }
-          });
-        }).catch(function (error) {
-          running = false;
-          transcribing = false;
-          updateButtons();
-          toast('转录失败：' + error.message, 'error');
-        });
-      });
-      extract.addEventListener('click', function () {
-        if (!selected.size || running) return;
-        var paths = Array.from(selected);
-        running = true;
-        updateButtons();
-        post('/api/tools/audio/extract', {
-          paths: paths,
-          all_tracks: !!overview.all_tracks
-        }).then(function (data) {
-          watchJob(jobHost, data.job, function (job) {
-            running = false;
-            updateButtons();
-            var summary = job.result && job.result.summary
-              ? job.result.summary : '提取完成';
-            toast(summary, 'success');
-            showResult(job);
-            selected.clear();
-            draw();
-          }, {
-            cancelable: true,
-            onSettled: function (job) {
-              running = false;
-              updateButtons();
-              if (job.status === 'cancelled') {
-                toast('音频提取已取消', 'info');
-              }
-            }
-          });
-        }).catch(function (error) {
-          running = false;
-          updateButtons();
-          toast('提取失败：' + error.message, 'error');
-        });
-      });
-      draw();
-    }).catch(function (error) {
-      setError(host, error, function () { renderAudio(host); });
-    });
-
-    function showResult(job) {
-      var result = job.result || {};
-      var rows = result.results || [];
-      if (!rows.length) return;
-      var head = h('tr', null,
-        h('th', null, '文件'), h('th', null, '结果'),
-        h('th', null, '输出 / 错误'));
-      var body = h('tbody');
-      rows.forEach(function (row) {
-        body.appendChild(h('tr', null,
-          h('td', null, row.file || '-'),
-          h('td', null, row.ok ? '成功' : '失败'),
-          h('td', { class: 'muted small' },
-            row.ok ? (row.transcript ? row.transcript.rel : (row.outputs || []).join('、'))
-              : (row.error || ''))));
-      });
-      resultHost.replaceChildren(h('div', {
-        class: 'card', style: 'margin-top:12px'
-      },
-        h('div', { class: 'row-title', style: 'margin-bottom:8px' },
-          result.summary || '提取结果'),
-        h('div', { class: 'table-wrap' },
-          h('table', { class: 'db-table' }, h('thead', null, head), body))));
+    var generation = ++audioRenderGeneration;
+    function currentAudio() {
+      return host.isConnected && state.route === 'audio' && generation === audioRenderGeneration;
     }
+    host.replaceChildren();
+    setLoading(host, '正在读取音频设置与来源…');
+    Promise.all([api('/api/tools/audio/settings'), api('/api/tools/audio/sources?limit=200')]).then(function (data) {
+      if (!currentAudio()) return;
+      var settings = data[0], sourceData = data[1], items = sourceData.files || [];
+      var busy = false, readers = {}, cleanupData = null, cleanSelected = new Set();
+      var selected = state.audio.selected;
+      var known = new Set(items.map(function (item) { return item.path; }));
+      Array.from(selected).forEach(function (path) { if (!known.has(path)) selected.delete(path); });
+      host.replaceChildren();
+      host.appendChild(h('div', { class: 'grid cols-3', style: 'margin-bottom:12px' },
+        statCard('视频', items.filter(function (item) { return item.kind === 'video'; }).length, '已读取来源'),
+        statCard('音频', items.filter(function (item) { return item.kind === 'audio'; }).length, '可直接转字幕'),
+        statCard('输出', '同目录', '原始音频保留')));
+      if (sourceData.truncated || sourceData.excluded) host.appendChild(h('div', { class: 'card muted small', style: 'margin-bottom:12px' },
+        '扫描有未列出或被拒绝的项目；当前仅显示已核验部分。请缩小工作目录后刷新。'));
+      var configPanel = h('div', { class: 'card', style: 'margin-bottom:12px' });
+      var configForm = h('div', { class: 'grid cols-2' });
+      var configStatus = h('span', { class: 'muted small', 'aria-live': 'polite' });
+      var save = h('button', { class: 'btn primary', type: 'button' }, '保存音频设置');
+      configPanel.appendChild(h('div', { class: 'row-title', style: 'margin-bottom:8px' }, '音频与语音设置'));
+      configPanel.appendChild(configForm);
+      configPanel.appendChild(h('div', { class: 'toolbar', style: 'margin-top:8px' }, configStatus, h('span', { style: 'flex:1' }), save));
+      host.appendChild(configPanel);
+      Object.keys(settings.fields || {}).forEach(function (key) {
+        var spec = settings.fields[key], value = settings.values[key], control;
+        if (spec.type === 'bool') {
+          control = h('input', { type: 'checkbox', checked: value === true });
+          configForm.appendChild(h('label', { class: 'check small', style: 'align-self:center' }, control, ' ' + spec.label));
+          readers[key] = function () { return control.checked; };
+          return;
+        }
+        if (spec.type === 'select') {
+          control = h('select', { class: 'select', 'aria-label': spec.label, style: 'width:100%' });
+          (spec.choices || []).forEach(function (choice) { control.appendChild(h('option', { value: choice[0] }, choice[1])); });
+          control.value = String(value);
+        } else {
+          control = h('input', { class: 'input', style: 'width:100%;min-width:0', 'aria-label': spec.label,
+            type: spec.type === 'float' || spec.type === 'int' ? 'number' : 'text', value: String(value),
+            min: spec.min, max: spec.max, step: spec.step || (spec.type === 'int' ? 1 : undefined), maxlength: spec.max_length });
+        }
+        configForm.appendChild(h('label', { class: 'small' }, h('div', { style: 'margin-bottom:4px' }, spec.label), control));
+        readers[key] = spec.type === 'float' || spec.type === 'int'
+          ? function () { return control.value === '' ? null : Number(control.value); } : function () { return control.value; };
+      });
+      var all = h('input', { type: 'checkbox' });
+      var countLabel = h('span', { class: 'muted small' });
+      var refresh = h('button', { class: 'btn', type: 'button' }, '刷新音频来源');
+      var extract = h('button', { class: 'btn primary', type: 'button' }, '提取并按设置转录');
+      var onlySubtitle = h('button', { class: 'btn', type: 'button' }, '仅转字幕');
+      var summarize = h('button', { class: 'btn', type: 'button' }, '转录并总结');
+      host.appendChild(h('div', { class: 'toolbar', style: 'flex-wrap:wrap' }, h('label', { class: 'check small' }, all, ' 全选来源'),
+        countLabel, h('span', { style: 'flex:1' }), refresh, onlySubtitle, summarize, extract));
+      var list = h('div'), jobHost = h('div'), receipt = h('div');
+      host.appendChild(list); host.appendChild(jobHost); host.appendChild(receipt);
+      function lock() {
+        host.querySelectorAll('input,select,button').forEach(function (control) { control.disabled = busy; });
+        extract.disabled = busy || !selected.size;
+        onlySubtitle.disabled = summarize.disabled = busy || !selected.size || settings.capabilities.transcribe !== true;
+        cleanPreview.disabled = busy || !cleanSelected.size;
+        all.checked = items.length > 0 && selected.size === items.length;
+        all.indeterminate = selected.size > 0 && selected.size < items.length;
+        countLabel.textContent = '已选 ' + selected.size + ' 个';
+      }
+      function drawSources() {
+        list.replaceChildren();
+        if (!items.length) { list.appendChild(empty('当前没有可处理的视频或音频。')); return; }
+        var body = h('tbody');
+        var columns = [{key:'name',label:'文件名'},{key:'kind',label:'类型'},{key:'dir',label:'目录'}, {key:'size',label:'大小'}];
+        var head = h('tr', null, h('th', {style:'width:36px'}, ''));
+        columns.forEach(function (column) {
+          head.appendChild(h('th', {class:'sortable', onclick:function () { if (!busy) { cycleSort(state.audio,column.key); drawSources(); lock(); } }},
+            column.label + (state.audio.order === column.key ? state.audio.asc ? ' ↑' : ' ↓' : '')));
+        });
+        sortRows(items,columns,state.audio).forEach(function (item) {
+          var check = h('input',{type:'checkbox',checked:selected.has(item.path),'aria-label':'选择音频来源 '+item.name});
+          check.addEventListener('change',function () { if(check.checked)selected.add(item.path);else selected.delete(item.path);lock(); });
+          body.appendChild(h('tr',null,h('td',null,check),h('td',{style:'overflow-wrap:anywhere'},item.name),h('td',null,item.kind==='video'?'视频':'音频'),
+            h('td',{class:'muted small'},item.dir||'根目录'),h('td',{class:'num'},fmtBytes(item.size))));
+        });
+        list.appendChild(h('div',{class:'table-wrap'},h('table',{class:'db-table',style:'table-layout:fixed;width:100%'},h('thead',null,head),body)));
+      }
+      function showReceipt(job) {
+        var result = job.result || {};
+        receipt.replaceChildren(h('div',{class:'row-title',style:'margin:12px 0 8px'},result.summary || job.error || '任务未完成'));
+        if(result.error)receipt.appendChild(h('div',{class:'muted small'},result.error));
+        (result.results||[]).forEach(function(row){
+          var box=h('div',{class:'card small',style:'margin:6px 0;overflow-wrap:anywhere'},row.file||row.path||'');
+          (row.outputs||[]).forEach(function(output){box.appendChild(h('div',null,'音频：'+output.path+(output.reused?'（复用）':'')));});
+          if(row.error)box.appendChild(h('div',null,row.error));
+          if(row.backup)box.appendChild(h('div',null,'恢复路径：'+row.backup));
+          receipt.appendChild(box);
+        });
+        (result.receipts||[]).forEach(function(row){
+          receipt.appendChild(h('div',{class:'small',style:'overflow-wrap:anywhere'},'文件：'+(row.path||row.name||'')
+            +(row.backup?'；恢复路径：'+row.backup:'')+'；写后核验：'+(row.verified===true?'已通过':'待核对')));
+        });
+        if(job.status==='done' && !result.error && !result.failed && (result.transcripts||[]).length){
+          var handoff=h('button',{class:'btn',type:'button'},'带入直播总结');
+          handoff.addEventListener('click',function(){state.summaryHandoff={rels:result.transcripts.map(function(item){return item.rel;}),autoStart:false};navigate('livestream_summary');});
+          receipt.appendChild(handoff);
+        }
+      }
+      function run(cleanup, options) {
+        if(busy || (cleanup ? !cleanSelected.size : !selected.size))return;
+        busy=true;lock();
+        var payload=cleanup?{paths:Array.from(cleanSelected)}:Object.assign({paths:Array.from(selected)},options);
+        post('/api/tools/audio/'+(cleanup?'cleanup/preview':'preview'),payload).then(function(plan){
+          if(!currentAudio())return null;
+          var lines=(plan.items||[]).map(function(item){return item.path+(item.outputs&&item.outputs.length?' → '+item.outputs.map(function(output){return output.path+(output.reuse?'（复用）':'');}).join('、'):'');});
+          if(!window.confirm((cleanup?'确认移入音频恢复备份？':'确认按服务器预览处理音频？')+'\n\n'+lines.join('\n')+'\n\n'+plan.note))return null;
+          return post('/api/tools/audio/'+(cleanup?'cleanup':'extract'),{plan_id:plan.plan_id,confirmed:true});
+        }).then(function(data){
+          if(!currentAudio())return;
+          if(!data){busy=false;lock();return;}
+          watchJob(jobHost,data.job,function(){},{cancelable:true,onSettled:function(job){
+            if(!currentAudio())return;
+            busy=false;showReceipt(job);lock();
+            if(cleanup){cleanSelected.clear();cleanupData=null;cleanAll.checked=false;cleanAll.indeterminate=false;cleanNote.textContent='已选 0 项；清理完成或已停止，请重新读取候选后继续。';cleanupList.replaceChildren();lock();}
+          }});
+        }).catch(function(error){if(currentAudio()){busy=false;lock();toast('音频任务未能开始：'+error.message,'error');}});
+      }
+      extract.addEventListener('click',function(){run(false,{summarize:false});});
+      onlySubtitle.addEventListener('click',function(){run(false,{transcribe:true,summarize:false});});
+      summarize.addEventListener('click',function(){run(false,{transcribe:true,summarize:true});});
+      all.addEventListener('change',function(){selected.clear();if(all.checked)items.forEach(function(item){selected.add(item.path);});drawSources();lock();});
+      refresh.addEventListener('click',function(){if(!busy)renderAudio(host);});
+      save.addEventListener('click',function(){
+        if(busy)return;var payload={};Object.keys(readers).forEach(function(key){payload[key]=readers[key]();});busy=true;lock();configStatus.textContent='正在保存…';
+        post('/api/tools/audio/settings',payload).then(function(saved){if(currentAudio()){settings=saved;configStatus.textContent='已保存，后续任务使用新设置。';}})
+          .catch(function(error){if(currentAudio())configStatus.textContent='保存失败，当前输入保留：'+error.message;})
+          .finally(function(){if(currentAudio()){busy=false;lock();}});
+      });
+      var cleanupPanel=h('div',{class:'card',style:'margin-top:12px'});
+      var cleanLoad=h('button',{class:'btn',type:'button'},'读取清理候选');
+      var cleanGroup=h('select',{class:'select','aria-label':'音频清理日期目录'},h('option',{value:''},'全部日期目录'));
+      var onlyToday=h('input',{type:'checkbox'});
+      var cleanAll=h('input',{type:'checkbox'});
+      var cleanPreview=h('button',{class:'btn',type:'button'},'预览音频清理');
+      var cleanupList=h('div'), cleanNote=h('div',{class:'muted small',style:'margin:8px 0'},'仅扫描根目录和日期目录的音频；先读取候选，再选择移入恢复备份。');
+      cleanupPanel.appendChild(h('div',{class:'row-title',style:'margin-bottom:8px'},'按日期清理音频'));
+      cleanupPanel.appendChild(h('div',{class:'toolbar',style:'flex-wrap:wrap'},cleanLoad,cleanGroup,h('label',{class:'check small'},onlyToday,' 仅今天修改'),
+        h('label',{class:'check small'},cleanAll,' 全选当前列表'),h('span',{style:'flex:1'}),cleanPreview));
+      cleanupPanel.appendChild(cleanNote);cleanupPanel.appendChild(cleanupList);host.appendChild(cleanupPanel);
+      function cleanVisible(){return !cleanupData?[]:(cleanupData.files||[]).filter(function(item){return(!cleanGroup.value||item.group===cleanGroup.value)&&(!onlyToday.checked||item.today);}).slice(0,200);}
+      function drawCleanup(){
+        cleanupList.replaceChildren();var visible=cleanVisible();
+        visible.forEach(function(item){var check=h('input',{type:'checkbox',checked:cleanSelected.has(item.path)});
+          check.addEventListener('change',function(){if(check.checked)cleanSelected.add(item.path);else cleanSelected.delete(item.path);drawCleanup();});
+          cleanupList.appendChild(h('label',{class:'check small',style:'display:flex;margin:6px 0;overflow-wrap:anywhere'},check,' '+item.path+' · '+fmtBytes(item.size)));
+        });
+        cleanAll.checked=visible.length>0&&visible.every(function(item){return cleanSelected.has(item.path);});
+        cleanAll.indeterminate=visible.some(function(item){return cleanSelected.has(item.path);})&&!cleanAll.checked;
+        if(cleanupData)cleanNote.textContent=(cleanupData.truncated?'候选扫描不完整。':'')+'当前列出 '+visible.length+' 项（最多200项），已选 '+cleanSelected.size+' 项。'+(cleanupData.note||'');
+        lock();
+      }
+      cleanLoad.addEventListener('click',function(){if(busy)return;busy=true;lock();
+        api('/api/tools/audio/cleanup').then(function(data){if(!currentAudio())return;cleanupData=data;cleanSelected.clear();
+          cleanGroup.replaceChildren(h('option',{value:''},'全部日期目录'));(data.groups||[]).forEach(function(group){cleanGroup.appendChild(h('option',{value:group.name},group.name));});
+        }).catch(function(error){if(currentAudio())cleanNote.textContent='读取失败：'+error.message;})
+          .finally(function(){if(currentAudio()){busy=false;drawCleanup();}});
+      });
+      [cleanGroup,onlyToday].forEach(function(control){control.addEventListener('change',function(){cleanSelected.clear();drawCleanup();});});
+      cleanAll.addEventListener('change',function(){cleanSelected.clear();if(cleanAll.checked)cleanVisible().forEach(function(item){cleanSelected.add(item.path);});drawCleanup();});
+      cleanPreview.addEventListener('click',function(){run(true);});
+      drawSources();lock();
+      if(settings.capabilities.transcribe!==true)configStatus.textContent='转录接口暂不可用；提取和清理仍可使用。';
+    }).catch(function(error){if(currentAudio())setError(host,error,function(){renderAudio(host);});});
   }
 
   function renderOrganize(host) {
@@ -5814,8 +5764,287 @@
       }
       host.appendChild(h('div', { class: 'muted small', style: 'margin-top:8px' },
         preview.note || '只读预览，不会移动或改名。'));
+      var sidecarPanel = h('div', { class: 'card', style: 'margin-top:12px' });
+      host.appendChild(sidecarPanel);
+      renderOrganizeSidecars(sidecarPanel);
     }).catch(function (error) {
       setError(host, error, function () { renderOrganize(host); });
+    });
+  }
+
+  function renderOrganizeSidecars(panel) {
+    var folder = h('select', { class: 'select', 'aria-label': '附属文件日期目录' });
+    var target = h('select', { class: 'select', 'aria-label': '合并目标视频', style: 'max-width:100%' });
+    var danmaku = h('select', { class: 'select', multiple: true, size: '6',
+      'aria-label': '弹幕来源', style: 'width:100%' });
+    var timelines = h('select', { class: 'select', multiple: true, size: '6',
+      'aria-label': '时间轴来源', style: 'width:100%' });
+    var cover = h('input', { type: 'checkbox' });
+    var coverLabel = h('span', null, ' 同时复制最新封面');
+    var previewBtn = h('button', { class: 'btn', type: 'button' }, '预览合并');
+    var mergeBtn = h('button', { class: 'btn primary', type: 'button' }, '确认并合并');
+    var refreshBtn = h('button', { class: 'btn', type: 'button' }, '刷新目录');
+    var status = h('div', { class: 'muted small', style: 'margin:8px 0' }, '正在读取日期目录…');
+    var detail = h('div');
+    var jobHost = h('div');
+    var receipt = h('div');
+    var busy = true;
+    var plan = null;
+    var revision = 0;
+    panel.replaceChildren(
+      h('div', { class: 'row-title', style: 'margin-bottom:8px' }, '合并弹幕 / 时间轴'),
+      h('div', { class: 'toolbar' }, folder, target, refreshBtn),
+      h('div', { class: 'grid cols-2', style: 'margin:8px 0' },
+        h('label', { class: 'small' }, '弹幕来源（可多选）', danmaku),
+        h('label', { class: 'small' }, '时间轴来源（可多选）', timelines)),
+      h('div', { class: 'toolbar' }, h('label', { class: 'check small' }, cover, coverLabel),
+        h('span', { style: 'flex:1' }), previewBtn, mergeBtn),
+      status, detail, jobHost, receipt);
+
+    function sync() {
+      [folder, target, danmaku, timelines, cover, refreshBtn].forEach(function (control) { control.disabled = busy; });
+      previewBtn.disabled = busy || !folder.value || !target.value;
+      mergeBtn.disabled = busy || !plan;
+    }
+    function invalidate() {
+      revision += 1;
+      plan = null;
+      detail.replaceChildren();
+      sync();
+    }
+    function selectedNames(select) {
+      return Array.from(select.selectedOptions).map(function (option) { return option.value; });
+    }
+    function drawChoices(select, items, placeholder) {
+      select.replaceChildren();
+      if (placeholder) select.appendChild(h('option', { value: '' }, placeholder));
+      (items || []).forEach(function (item) {
+        select.appendChild(h('option', { value: item.name }, item.name + ' · ' + fmtBytes(item.size)));
+      });
+    }
+    function loadCandidates() {
+      invalidate();
+      var generation = revision;
+      drawChoices(target, [], '请选择目标视频');
+      drawChoices(danmaku, []);
+      drawChoices(timelines, []);
+      cover.checked = false;
+      if (!folder.value) { busy = false; status.textContent = '选择一个日期目录后读取候选。'; sync(); return; }
+      busy = true; sync();
+      status.textContent = '正在读取附属文件…';
+      api('/api/tools/organize/sidecars/candidates?folder=' + encodeURIComponent(folder.value))
+        .then(function (data) {
+          if (!panel.isConnected || generation !== revision) return;
+          if (data.complete !== true) throw new Error('候选读取不完整，请刷新后重试');
+          drawChoices(target, data.videos, '请选择目标视频');
+          drawChoices(danmaku, data.danmaku);
+          drawChoices(timelines, data.timelines);
+          coverLabel.textContent = data.latest_cover ? ' 同时复制最新封面：' + data.latest_cover : ' 同时复制最新封面（当前无可用封面）';
+          status.textContent = '请选择目标视频及来源；预览只读，确认后才写入。'
+            + (data.rejected ? ' 有 ' + data.rejected + ' 个候选未通过核验，需处理后再合并。' : '');
+        }).catch(function (error) {
+          if (panel.isConnected && generation === revision) status.textContent = '附属文件读取失败：' + error.message;
+        }).finally(function () {
+          if (panel.isConnected && generation === revision) { busy = false; sync(); }
+        });
+    }
+    folder.addEventListener('change', loadCandidates);
+    [target, danmaku, timelines, cover].forEach(function (control) { control.addEventListener('change', invalidate); });
+    refreshBtn.addEventListener('click', loadFolders);
+    previewBtn.addEventListener('click', function () {
+      if (busy || !folder.value || !target.value) return;
+      invalidate();
+      var generation = revision;
+      busy = true; sync();
+      status.textContent = '正在核对来源与合并结果…';
+      post('/api/tools/organize/sidecars/preview', { folder: folder.value, target: target.value,
+        danmaku: selectedNames(danmaku), timelines: selectedNames(timelines), include_cover: cover.checked })
+        .then(function (data) {
+          if (!panel.isConnected || generation !== revision) return;
+          plan = data;
+          detail.replaceChildren();
+          (data.outputs || []).forEach(function (output) {
+            detail.appendChild(h('div', { class: 'small', style: 'overflow-wrap:anywhere' },
+              output.name + ' · ' + fmtBytes(output.bytes) + (output.will_backup ? ' · 同名原件将保留恢复备份' : ' · 新文件')));
+          });
+          (data.warnings || []).forEach(function (text) { detail.appendChild(h('div', { class: 'muted small' }, text)); });
+          status.textContent = '预览有效期 ' + data.expires_in + ' 秒；原始输入保留，已有目标先备份后发布。';
+        }).catch(function (error) {
+          if (panel.isConnected && generation === revision) { plan = null; status.textContent = '合并预览失败：' + error.message; }
+        }).finally(function () {
+          if (panel.isConnected && generation === revision) { busy = false; sync(); }
+        });
+    });
+    function showReceipt(job) {
+      var result = job.result || {};
+      receipt.replaceChildren();
+      (result.outputs || []).forEach(function (output) {
+        receipt.appendChild(h('div', { class: 'small', style: 'overflow-wrap:anywhere' },
+          '已发布：' + output.name + (output.backup ? '；恢复备份：' + output.backup : '')));
+      });
+      if (result.recovery) receipt.appendChild(h('div', { class: 'small', style: 'overflow-wrap:anywhere' },
+        '待核对文件：' + (result.recovery.name || '未知')
+        + '；发布状态：' + (result.recovery.published === true ? '已发布' : result.recovery.published === false ? '未发布' : '待核对')
+        + '；写后核验：' + (result.recovery.verified === true ? '已通过' : '未通过')
+        + (result.recovery.backup ? '；恢复备份：' + result.recovery.backup : '')));
+      status.textContent = result.partial ? '未全部完成，已发布文件与恢复备份保留，请核对下列结果。'
+        : job.status === 'done' ? '合并完成，输出位于所选日期目录。'
+          : job.status === 'cancelled' ? '合并已取消，原始输入保留。' : (job.error || '合并失败，请重新预览后核对。');
+    }
+    mergeBtn.addEventListener('click', function () {
+      if (busy || !plan) return;
+      var current = plan;
+      if (!window.confirm('合并「' + current.folder + '」中的附属文件？\n\n目标：' + current.target + '\n'
+          + (current.outputs || []).map(function (item) { return item.name + (item.will_backup ? '（先备份同名原件）' : ''); }).join('\n')
+          + '\n\n原始输入保留。多个输出逐个发布，中途失败会保留已完成部分及恢复备份。')) return;
+      plan = null; busy = true; sync();
+      post('/api/tools/organize/sidecars/merge', { plan_id: current.plan_id, confirmed: true })
+        .then(function (data) {
+          watchJob(jobHost, data.job, function () {}, { cancelable: true, onSettled: function (job) {
+            if (!panel.isConnected) return;
+            busy = false; sync(); showReceipt(job);
+          } });
+        }).catch(function (error) {
+          if (!panel.isConnected) return;
+          busy = false; sync(); status.textContent = '合并未能启动：' + error.message;
+        });
+    });
+    function loadFolders() {
+      if (busy && folder.options.length) return;
+      var previous = folder.value;
+      invalidate();
+      var generation = revision;
+      busy = true; sync();
+      status.textContent = '正在读取日期目录…';
+      api('/api/tools/organize/sidecars').then(function (data) {
+        if (!panel.isConnected || generation !== revision) return;
+        if (data.complete !== true) throw new Error('日期目录读取不完整');
+        folder.replaceChildren(h('option', { value: '' }, '请选择日期目录'));
+        (data.folders || []).forEach(function (item) { folder.appendChild(h('option', { value: item.name }, item.name)); });
+        folder.value = previous;
+        status.textContent = data.folders && data.folders.length ? '选择日期目录，读取弹幕、时间轴及封面。' : '没有可用日期目录；先完成视频整理后刷新目录。';
+      }).catch(function (error) {
+        if (panel.isConnected && generation === revision) status.textContent = '日期目录读取失败：' + error.message;
+      }).finally(function () {
+        if (panel.isConnected && generation === revision) {
+          busy = false; sync();
+          if (folder.value) loadCandidates();
+        }
+      });
+    }
+    loadFolders();
+  }
+
+  function renderNamingSettings(panel, onSaved, onRefresh) {
+    var fields = {};
+    var values = {};
+    var readers = {};
+    var busy = true;
+    var loaded = false;
+    var form = h('div');
+    var status = h('span', { class: 'muted small' }, '正在读取命名参数…');
+    var save = h('button', { class: 'btn primary', type: 'button', disabled: true }, '保存命名参数');
+    var reload = h('button', { class: 'btn', type: 'button' }, '刷新文件列表');
+    panel.replaceChildren(h('div', { class: 'row-title', style: 'margin-bottom:8px' }, '命名参数'), form,
+      h('div', { class: 'toolbar', style: 'margin-top:8px' }, status, h('span', { style: 'flex:1' }), reload, save));
+    function lock() {
+      form.querySelectorAll('input,textarea,button').forEach(function (control) { control.disabled = busy; });
+      save.disabled = busy || !loaded;
+      reload.disabled = busy;
+    }
+    function listEditor(initial, spec) {
+      var list = initial.slice();
+      var box = h('div');
+      var rows = h('div');
+      var add = h('button', { class: 'btn mini', type: 'button' }, '添加');
+      var input = h('input', { class: 'input grow', maxlength: String(spec.max_length || 120), 'aria-label': '新增' + spec.label });
+      box.appendChild(rows);
+      box.appendChild(h('div', { class: 'toolbar' }, input, add));
+      function draw() {
+        rows.replaceChildren();
+        list.forEach(function (name, index) {
+          var text = h('input', { class: 'input grow', value: name, maxlength: String(spec.max_length || 120),
+            'aria-label': spec.label + '第' + (index + 1) + '项' });
+          text.addEventListener('input', function () { list[index] = text.value; });
+          var up = h('button', { class: 'btn mini', type: 'button', title: '上移' }, '↑');
+          var down = h('button', { class: 'btn mini', type: 'button', title: '下移' }, '↓');
+          var remove = h('button', { class: 'btn mini', type: 'button', title: '移除此项' }, '移除');
+          up.addEventListener('click', function () {
+            if (busy || index === 0) return;
+            var previous = list[index - 1]; list[index - 1] = list[index]; list[index] = previous; draw();
+          });
+          down.addEventListener('click', function () {
+            if (busy || index === list.length - 1) return;
+            var next = list[index + 1]; list[index + 1] = list[index]; list[index] = next; draw();
+          });
+          remove.addEventListener('click', function () { if (!busy) { list.splice(index, 1); draw(); } });
+          rows.appendChild(h('div', { class: 'toolbar', style: 'margin-bottom:6px' }, text, up, down, remove));
+        });
+        lock();
+      }
+      add.addEventListener('click', function () {
+        if (busy) return;
+        if (list.length >= (spec.max_items || 128)) { toast('条目已达上限', 'warning'); return; }
+        list.push(input.value); input.value = ''; draw();
+      });
+      draw();
+      return { element: box, read: function () { return list.slice(); } };
+    }
+    function draw() {
+      form.replaceChildren(); readers = {};
+      var lists = h('div', { class: 'grid cols-3' });
+      form.appendChild(lists);
+      Object.keys(fields).forEach(function (key) {
+        var spec = fields[key];
+        var control;
+        var label = h('div', { class: 'small', style: 'margin:8px 0' }, spec.label);
+        if (spec.type === 'strlist') {
+          var editor = listEditor(values[key] || [], spec);
+          lists.appendChild(h('div', null, label, editor.element));
+          readers[key] = editor.read; return;
+        }
+        if (spec.type === 'bool') {
+          control = h('input', { type: 'checkbox', checked: values[key] === true });
+          form.appendChild(h('label', { class: 'check small', style: 'display:block;margin:8px 0' }, control, ' ' + spec.label));
+          readers[key] = function () { return control.checked; }; return;
+        }
+        if (spec.type === 'text') {
+          control = h('textarea', { class: 'textarea', rows: '3', style: 'width:100%', 'aria-label': spec.label });
+          control.value = values[key] || '';
+        } else {
+          control = h('input', { class: 'input', value: String(values[key]), 'aria-label': spec.label,
+            type: spec.type === 'float' ? 'number' : 'text', min: spec.min, max: spec.max,
+            step: spec.step, maxlength: spec.max_length });
+        }
+        form.appendChild(h('label', { class: 'small', style: 'display:block;margin:8px 0' }, label, control));
+        readers[key] = spec.type === 'float' ? function () { return control.value === '' ? null : Number(control.value); }
+          : function () { return control.value; };
+      });
+      lock();
+    }
+    save.addEventListener('click', function () {
+      if (busy) return;
+      var payload = {};
+      var saved = false;
+      Object.keys(readers).forEach(function (key) { payload[key] = readers[key](); });
+      busy = true; lock(); status.textContent = '正在保存命名参数…';
+      post('/api/tools/rename/settings', payload).then(function (data) {
+        if (!panel.isConnected) return;
+        fields = data.fields; values = data.values; onSaved(values);
+        saved = true;
+        status.textContent = '已保存；后缀筛选在刷新文件列表后生效。';
+      }).catch(function (error) {
+        if (panel.isConnected) status.textContent = '保存失败，已保留当前输入：' + error.message;
+      }).finally(function () {
+        if (panel.isConnected) { busy = false; if (saved) draw(); else lock(); }
+      });
+    });
+    reload.addEventListener('click', function () { if (!busy) onRefresh(); });
+    api('/api/tools/rename/settings').then(function (data) {
+      if (!panel.isConnected) return;
+      fields = data.fields; values = data.values; onSaved(values); loaded = true; busy = false; draw(); status.textContent = '命名参数已加载';
+    }).catch(function (error) {
+      if (panel.isConnected) { busy = false; status.textContent = '命名参数读取失败：' + error.message; lock(); }
     });
   }
 
@@ -5831,7 +6060,8 @@
         api('/api/publish/overview').catch(function () { return null; }),
         api('/api/publish/templates').catch(function () { return null; }),
         api('/api/publish/history').catch(function () { return null; }),
-        api('/api/publish/categories').catch(function () { return null; })
+        api('/api/publish/categories').catch(function () { return null; }),
+        api('/api/tools/rename/post-settings').catch(function () { return null; })
       ]);
     }).then(function (results) {
       var overview = results[0];
@@ -5840,25 +6070,53 @@
       var templateInfo = results[3] || {};
       var historyInfo = results[4] || {};
       var categoryInfo = results[5] || null;
+      var namingPostAuto = !!(results[6] && results[6].auto_upload === true);
       host.replaceChildren();
       if (!overview.has_work_dir) {
         host.appendChild(empty('尚未设置工作目录，仍可先配置并保存投稿模板；视频准备好后再设置工作目录。'));
       }
       var stats = h('div', { class: 'grid cols-4', style: 'margin-bottom:12px' });
-      stats.appendChild(statCard('视频', fmtNumber(overview.files), '工作目录内'));
+      stats.appendChild(statCard('视频', (overview.total_is_lower_bound ? '至少 ' : '') + fmtNumber(overview.files), '本次安全识别'));
       stats.appendChild(statCard('已标准命名', fmtNumber(overview.standard), '日期_时间_前缀'));
       stats.appendChild(statCard('待命名', fmtNumber(overview.nonstandard), '点击右侧「命名」'));
       stats.appendChild(statCard('已列出', fmtNumber(preview.items.length),
-        preview.truncated ? '仅前 300 个' : '全部'));
+        preview.truncated ? '本次前 ' + preview.items.length + ' 个' : '本次全部'));
       host.appendChild(stats);
+      if (overview.limited || preview.limited) host.appendChild(h('div', { class: 'card small', role: 'status', style: 'margin-bottom:12px' },
+        '扫描未完成：数量是已安全识别的下界；受保护或无法核验的项目已排除。请缩小工作目录后刷新，不代表其余文件不存在。'));
       host.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
         h('div', { class: 'muted small' }, overview.note || '')));
+      var namingSettingsPanel = h('div', { class: 'card', style: 'margin-bottom:12px' });
+      host.appendChild(namingSettingsPanel);
+      renderNamingSettings(namingSettingsPanel, function (values) {
+        overview.accounts = values.account_list;
+        overview.types = values.live_types;
+        overview.platforms = values.platform_list;
+        overview.copyright_enabled = values.append_extra_info;
+        overview.copyright_text = values.extra_info;
+      }, function () { renderRename(host); });
+      var postSwitch = h('input', { type: 'checkbox', checked: namingPostAuto, disabled: !results[6] });
+      var postStatus = h('span', { class: 'muted small' }, results[6] ? '' : '完成后投稿设置读取失败，请刷新重试');
+      namingSettingsPanel.appendChild(h('div', { class: 'toolbar', style: 'margin-top:8px' },
+        h('label', { class: 'check small' }, postSwitch, ' 本文件夹命名完成后进入投稿预检'), postStatus));
+      postSwitch.addEventListener('change', function () {
+        postSwitch.disabled = true; postStatus.textContent = '正在保存…';
+        post('/api/tools/rename/post-settings', { auto_upload: postSwitch.checked }).then(function (data) {
+          if (!host.isConnected) return;
+          namingPostAuto = data.auto_upload === true; postSwitch.checked = namingPostAuto;
+          postStatus.textContent = '已保存；实际上传仍需预检和确认';
+        }).catch(function (error) {
+          if (host.isConnected) { postSwitch.checked = namingPostAuto; postStatus.textContent = '设置保存失败：' + error.message; }
+        }).finally(function () { if (host.isConnected) postSwitch.disabled = false; });
+      });
       if (overview.has_work_dir && !preview.items.length) {
         host.appendChild(empty('工作目录下没有可预览的视频，仍可先配置并保存投稿模板。'));
       }
 
       var jobHost = h('div');
       host.appendChild(jobHost);
+      var renameReceipt = h('div');
+      host.appendChild(renameReceipt);
 
       var selected = new Set();
       var precheckResult = null;
@@ -6287,6 +6545,13 @@
           class: 'input', style: 'width:100%',
           value: item.title && item.title !== '无标题' ? item.title : ''
         });
+        var titleMode = h('select', { class: 'select', 'aria-label': '命名标题模式' },
+          h('option', { value: 'none' }, '不保留标题'),
+          h('option', { value: 'auto' }, '使用提取标题'),
+          h('option', { value: 'manual' }, '自定义标题'));
+        titleEntry.disabled = true;
+        titleMode.addEventListener('change', function () { titleEntry.disabled = running || titleMode.value !== 'manual'; });
+        var endDate = h('input', { class: 'input', type: 'date', 'aria-label': '录制结束日期' });
         var copyrightText = String(overview.copyright_text || '');
         var copyrightBox = h('input', {
           type: 'checkbox',
@@ -6294,7 +6559,7 @@
         });
         if (!copyrightText) copyrightBox.disabled = true;
         var resultLine = h('div', { class: 'muted small', style: 'margin-top:8px' });
-        var submit = h('button', { class: 'btn primary', type: 'button' }, '确认改名');
+        var submit = h('button', { class: 'btn primary', type: 'button' }, '预览并改名');
 
         function chosenTypes() {
           return typeBoxes.filter(function (entry) {
@@ -6309,54 +6574,61 @@
           if (!account) { resultLine.textContent = '请选择直播账户'; return; }
           if (!types.length) { resultLine.textContent = '请至少选择一种直播类型'; return; }
           var title = titleEntry.value.trim();
-          var previewName = (item.date || '0000-00-00') + '_' + item.time + '_'
-            + account + '_' + types.join('+') + '_'
-            + (danmuBox.checked ? '有弹幕' : '无弹幕')
-            + (platformSel.value ? '_' + platformSel.value : '')
-            + (title ? '_' + title : '');
-          var copyrightNote = copyrightBox.checked
-            ? ('将写入版权标签（' + (copyrightText.length > 60
-                ? copyrightText.slice(0, 60) + '…' : copyrightText) + '）。\n')
-            : '不写入版权标签。\n';
-          if (!window.confirm(
-            '确认改名\n\n' + item.name + ' →\n' + previewName + '\n\n'
-            + '附属文件会同步改名；' + copyrightNote + '确认继续？')) {
-            return;
-          }
           running = true;
-          submit.disabled = true;
-          submit.textContent = '处理中…';
-          post('/api/tools/rename/execute', {
+          form.querySelectorAll('input,select,button').forEach(function (control) { control.disabled = true; });
+          submit.textContent = '正在核对命名…';
+          post('/api/tools/rename/preview', {
             path: item.path, account: account, types: types,
             danmu: danmuBox.checked, platform: platformSel.value,
-            title: title, copyright: copyrightBox.checked, confirmed: true
+            title: title, title_mode: titleMode.value, end_date: endDate.value, copyright: copyrightBox.checked
+          }).then(function (plan) {
+            if (!overlay.isConnected) return null;
+            if (!window.confirm('确认按服务器预览改名？\n\n' + plan.file + ' →\n' + plan.new_name
+                + '\n目录：' + (plan.folder || '工作目录') + ' → ' + (plan.new_folder || '工作目录')
+                + '\n' + (plan.companions || []).map(function (row) { return row.from + ' → ' + row.to; }).join('\n')
+                + '\n' + (plan.warnings || []).join('\n')
+                + '\n\n多项逐个执行；中途失败保留已执行步骤及恢复备份。确认继续？')) return null;
+            return post('/api/tools/rename/execute', { plan_id: plan.plan_id, confirmed: true });
           }).then(function (data) {
-            watchJob(jobHost, data.job, function (job) {
+            if (!data) { unlock(); return; }
+            watchJob(jobHost, data.job, function () {}, { cancelable: true, onSettled: function (job) {
               var result = job.result || {};
-              var message = result.message || '改名完成';
-              var copyright = result.copyright || {};
-              var warn = copyright.requested && copyright.ok === false;
+              var message = result.partial ? '命名未全部完成，请核对已执行步骤与恢复备份' : (result.message || job.error || (job.status === 'done' ? '命名完成' : job.status === 'cancelled' ? '命名已取消' : '命名失败'));
               resultLine.textContent = message;
-              toast(message, warn ? 'warning' : 'success');
-              submit.textContent = '完成';
-              setTimeout(function () { overlay.remove(); renderRename(host); }, 900);
-            }, {
-              onSettled: function (job) {
-                if (job.status === 'error') {
-                  running = false;
-                  submit.disabled = false;
-                  submit.textContent = '确认改名';
-                  resultLine.textContent = job.error || '改名失败';
-                }
+              if (host.isConnected) {
+                renameReceipt.replaceChildren(h('div', { class: 'row-title', style: 'margin:8px 0' }, message));
+                (result.changes || []).forEach(function (row) { renameReceipt.appendChild(h('div', { class: 'small', style: 'overflow-wrap:anywhere' }, row.from + ' → ' + row.to)); });
+                (result.outputs || []).forEach(function (row) { if (row.backup) renameReceipt.appendChild(h('div', { class: 'small', style: 'overflow-wrap:anywhere' }, '恢复备份：' + row.backup)); });
+                if (result.recovery) renameReceipt.appendChild(h('div', { class: 'small', style: 'overflow-wrap:anywhere' }, '待核对步骤：' + (result.recovery.name || '')
+                  + '；发布状态：' + (result.recovery.published === true ? '已发布' : result.recovery.published === false ? '未发布' : '待核对')
+                  + '；写后核验：' + (result.recovery.verified === true ? '已通过' : '未通过')
+                  + (result.recovery.backup ? '；恢复备份：' + result.recovery.backup : '')));
+                var completion = result.completion || {};
+                if (job.status === 'done' && completion.complete === true && completion.ready === true && completion.paths && completion.paths.length) {
+                  var handoff = h('button', { class: 'btn', type: 'button' }, '进入投稿预检');
+                  function enterPublish() {
+                    if (uploading) return;
+                    selected.clear(); completion.paths.forEach(function (path) { selected.add(path); });
+                    precheckResult = null; syncPublish(); overlay.remove();
+                    checksHost.scrollIntoView({ block: 'center' }); precheckBtn.click();
+                  }
+                  handoff.addEventListener('click', enterPublish); renameReceipt.appendChild(handoff);
+                  if (namingPostAuto) enterPublish();
+                } else if (job.status === 'done' && namingPostAuto) renameReceipt.appendChild(h('div', { class: 'muted small' }, '该目录尚未确认全部命名完成，请刷新文件列表核对。'));
               }
-            });
+              unlock();
+            } });
           }).catch(function (error) {
-            running = false;
-            submit.disabled = false;
-            submit.textContent = '确认改名';
+            unlock();
             resultLine.textContent = '改名失败：' + error.message;
           });
         });
+        function unlock() {
+          running = false;
+          form.querySelectorAll('input,select,button').forEach(function (control) { control.disabled = false; });
+          titleEntry.disabled = titleMode.value !== 'manual'; copyrightBox.disabled = !copyrightText;
+          submit.textContent = '预览并改名';
+        }
 
         closeBtn.addEventListener('click', function () { overlay.remove(); });
         overlay.addEventListener('click', function (event) {
@@ -6371,7 +6643,9 @@
           danmuBox, ' 有弹幕'));
         form.appendChild(h('div', { class: 'muted small', style: 'margin-top:10px' }, '平台'));
         form.appendChild(platformSel);
-        form.appendChild(h('div', { class: 'muted small', style: 'margin-top:10px' }, '标题（留空用提取标题）'));
+        form.appendChild(h('div', { class: 'toolbar', style: 'margin-top:10px' },
+          h('label', { class: 'small' }, '标题 ', titleMode),
+          h('label', { class: 'small' }, '结束日期（留空自动推算） ', endDate)));
         form.appendChild(titleEntry);
         form.appendChild(h('label', {
           class: 'muted small', style: 'margin-top:10px; display:block'
@@ -6379,7 +6653,7 @@
         form.appendChild(h('div', { class: 'muted small' },
           copyrightText
             ? ('附加信息：' + copyrightText)
-            : '桌面端未配置版权附加信息，无法写入；可在桌面端命名投稿设置中填写。'));
+            : '尚未配置版权附加信息，可在本页命名参数中填写并保存。'));
         form.appendChild(resultLine);
         var footer = h('div', { style: 'margin-top:12px; text-align:right' });
         footer.appendChild(submit);
@@ -8209,13 +8483,15 @@
         return;
       }
       var stats = h('div', { class: 'grid cols-4', style: 'margin-bottom:12px' });
-      stats.appendChild(statCard('字幕文件', fmtNumber(sources.total), '工作目录内'));
+      stats.appendChild(statCard('字幕文件', (sources.total_is_lower_bound ? '至少 ' : '') + fmtNumber(sources.total), '本次安全识别'));
       var outputStat = statCard('输出位置', subtitleOutputLabel(), '与桌面端一致');
       stats.appendChild(outputStat);
       stats.appendChild(statCard('已列出', fmtNumber(sources.items.length),
-        sources.truncated ? '仅前 300 个' : '全部'));
+        sources.truncated ? '本次前 ' + sources.items.length + ' 个' : '本次全部'));
       stats.appendChild(statCard('转换', '只生成新文件', '同名输出会跳过'));
       host.appendChild(stats);
+      if (sources.limited || overview.limited) host.appendChild(h('div', { class: 'card small', role: 'status', style: 'margin-bottom:12px' },
+        '扫描未完成：数量是已安全识别的下界；受保护或无法核验的项目已排除。请缩小工作目录后刷新，不代表其余文件不存在。'));
       host.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
         h('div', { class: 'muted small' }, overview.note || '')));
       var selected = state.subtitle.selected;
@@ -8295,10 +8571,12 @@
       function updateButtons() {
         convert.disabled = running || deleting || savingSettings || selected.size === 0 || chosen.size === 0;
         convert.textContent = running ? '转换中…' : '转换选中字幕';
-        remove.disabled = subtitleSettings.can_delete === false || running || deleting || selected.size === 0;
-        remove.textContent = subtitleSettings.can_delete === false ? '选中删除暂不可用' : (deleting ? '移入回收站中…' : '删除选中');
-        remove.title = subtitleSettings.can_delete === false ? '系统回收操作尚未通过文件身份核验' : '';
+        remove.disabled = subtitleSettings.can_delete !== true || running || deleting || savingSettings || selected.size === 0;
+        remove.textContent = deleting ? '正在移入恢复备份…' : '移入恢复备份';
+        remove.title = '原件改名为同目录可恢复备份，保留全部内容';
         rescan.disabled = running || deleting || savingSettings;
+        selectAll.disabled = running || deleting || savingSettings;
+        listHost.querySelectorAll('input[type=checkbox]').forEach(function (control) { control.disabled = running || deleting || savingSettings; });
         sameDir.disabled = running || deleting || savingSettings;
         dateFolder.disabled = running || deleting || savingSettings;
         formatBoxes.forEach(function (entry) {
@@ -8417,23 +8695,44 @@
         renderSubtitle(host);
       });
       remove.addEventListener('click', function () {
-        if (subtitleSettings.can_delete === false || running || deleting || !selected.size) return;
+        if (subtitleSettings.can_delete !== true || running || deleting || savingSettings || !selected.size) return;
         var paths = Array.from(selected);
-        if (!window.confirm('将选中的 ' + paths.length +
-            ' 个字幕文件移入系统回收站？此操作需要从回收站恢复。')) return;
         deleting = true;
         updateButtons();
-        post('/api/tools/subtitle/delete', { paths: paths, confirmed: true })
-          .then(function (data) {
-            deleting = false;
-            selected.clear();
-            toast(data.summary || '字幕删除处理完成',
-              data.failed && data.failed.length ? 'warning' : 'success');
-            renderSubtitle(host);
+        post('/api/tools/subtitle/delete/preview', { paths: paths }).then(function (plan) {
+          if (!host.isConnected) return;
+          if (plan.mode !== 'backup_move' || typeof plan.plan_id !== 'string' || !/^[0-9a-f]{64}$/.test(plan.plan_id)) throw new Error('移除预览不可用，请刷新后重试');
+          if (!window.confirm('将以下 ' + plan.count + ' 个字幕文件移入可恢复备份？\n\n'
+              + (plan.items || []).map(function (item) { return item.path + ' · ' + fmtBytes(item.bytes); }).join('\n')
+              + '\n\n' + plan.note + '\n\n多个文件逐个处理；中途失败会保留已完成部分。确认继续？')) {
+            deleting = false; updateButtons(); return;
+          }
+          return post('/api/tools/subtitle/delete', { plan_id: plan.plan_id, confirmed: true }).then(function (data) {
+            watchJob(jobHost, data.job, function () {}, { cancelable: true, onSettled: function (job) {
+              if (!host.isConnected) return;
+              deleting = false;
+              var result = job.result || {};
+              var removedPaths = new Set();
+              resultHost.replaceChildren(h('div', { class: 'row-title', style: 'margin:12px 0 8px' },
+                result.summary || job.error || '移除未完成，请刷新并核对源文件'));
+              if (result.error) resultHost.appendChild(h('div', { class: 'muted small' }, result.error));
+              if (result.note) resultHost.appendChild(h('div', { class: 'muted small' }, result.note));
+              (result.results || []).forEach(function (item) {
+                if (item.removed === true) { removedPaths.add(item.file); selected.delete(item.file); }
+                resultHost.appendChild(h('div', { class: 'card small', style: 'margin:6px 0;overflow-wrap:anywhere' },
+                  h('div', null, item.file + (item.ok ? ' · 已移入恢复备份' : ' · 请核对状态')),
+                  item.backup ? h('div', null, '恢复路径：' + item.backup) : null,
+                  item.error ? h('div', null, item.error) : null));
+              });
+              sources.items = sources.items.filter(function (item) { return !removedPaths.has(item.path); });
+              draw();
+            } });
+          });
           }).catch(function (error) {
+            if (!host.isConnected) return;
             deleting = false;
             updateButtons();
-            toast('字幕删除失败：' + error.message, 'error');
+            toast('移入恢复备份失败：' + error.message, 'error');
           });
       });
       convert.addEventListener('click', function () {
@@ -8750,6 +9049,104 @@
     });
   }
 
+  function renderLauncherSettings(panel, onSaved) {
+    var rows = [], revision = '', fields = {}, busy = true, loaded = false;
+    var list = h('div');
+    var note = h('div', { class: 'muted small', style: 'margin:8px 0' });
+    var status = h('span', { class: 'muted small', 'aria-live': 'polite' }, '正在读取快捷项设置…');
+    var add = h('button', { class: 'btn', type: 'button' }, '新增快捷项');
+    var save = h('button', { class: 'btn primary', type: 'button' }, '保存快捷项');
+    var reload = h('button', { class: 'btn', type: 'button' }, '重新读取');
+    var maxItems = 128;
+    panel.appendChild(h('div', { class: 'row-title' }, '快捷项管理'));
+    panel.appendChild(note); panel.appendChild(list);
+    panel.appendChild(h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap' }, add, reload,
+      h('span', { style: 'flex:1' }), status, save));
+    function lock() {
+      list.querySelectorAll('input,select,button').forEach(function (control) { control.disabled = busy; });
+      add.disabled = busy || !loaded || rows.length >= maxItems;
+      save.disabled = busy || !loaded; reload.disabled = busy;
+    }
+    function draw() {
+      list.replaceChildren();
+      rows.forEach(function (row, index) {
+        var box = h('div', { class: 'card', style: 'margin-top:8px' });
+        var name = h('input', { class: 'input grow', value: row.name,
+          maxlength: (fields.name || {}).max_length || 256, 'aria-label': '快捷项名称' + (index + 1) });
+        var type = h('select', { class: 'select', 'aria-label': '快捷项类型' + (index + 1) });
+        var typeSpec = fields.type || {};
+        (typeSpec.values || []).forEach(function (value, i) { type.appendChild(h('option', { value: value }, (typeSpec.labels || [])[i] || value)); });
+        type.value = row.type;
+        name.addEventListener('input', function () { row.name = name.value; });
+        type.addEventListener('change', function () { row.type = type.value; });
+        function move(offset) {
+          if (busy || index + offset < 0 || index + offset >= rows.length) return;
+          rows.splice(index, 1); rows.splice(index + offset, 0, row); draw();
+        }
+        var up = h('button', { class: 'btn mini', type: 'button', 'aria-label': '快捷项上移' + (index + 1) }, '↑');
+        var down = h('button', { class: 'btn mini', type: 'button', 'aria-label': '快捷项下移' + (index + 1) }, '↓');
+        var remove = h('button', { class: 'btn mini', type: 'button' }, '移除此快捷项');
+        up.addEventListener('click', function () { move(-1); }); down.addEventListener('click', function () { move(1); });
+        remove.addEventListener('click', function () { if (!busy) { rows.splice(index, 1); draw(); } });
+        box.appendChild(h('div', { class: 'toolbar', style: 'flex-wrap:wrap' }, name, type, up, down, remove));
+        ['target', 'icon'].forEach(function (key) {
+          var spec = fields[key] || {};
+          var replace = h('input', { type: 'checkbox', checked: row['replace_' + key] === true });
+          var input = h('input', { class: 'input', value: row[key] || '',
+            style: 'width:100%;min-width:0', maxlength: spec.max_length || 4096,
+            'aria-label': (spec.label || key) + (index + 1),
+            placeholder: key === 'target' ? '输入运行 WebUI 电脑上的程序路径或 HTTP(S) 链接' : '输入运行 WebUI 电脑上的图片路径' });
+          function syncTarget() { input.readOnly = replace.checked !== true; }
+          replace.addEventListener('change', function () { row['replace_' + key] = replace.checked; syncTarget(); });
+          input.addEventListener('input', function () { row[key] = input.value; });
+          box.appendChild(h('div', { class: 'small', style: 'margin-top:8px;overflow-wrap:anywhere' },
+            (key === 'target' ? '当前目标：' : '当前图标：') + (row[key + '_label'] || '未设置')));
+          box.appendChild(h('label', { class: 'check small' }, replace, ' 替换' + (key === 'target' ? '目标' : '图标') + '（勾选后留空会清除）'));
+          box.appendChild(input); syncTarget();
+        });
+        var linked = h('input', { type: 'checkbox', checked: row.linked });
+        linked.addEventListener('change', function () { row.linked = linked.checked; });
+        box.appendChild(h('label', { class: 'check small', style: 'margin-top:8px' }, linked, ' ' + ((fields.linked || {}).label || '桌面启动时跟随进程树')));
+        list.appendChild(box);
+      });
+      if (!rows.length && loaded) list.appendChild(empty('当前没有快捷项，可新增后保存。'));
+      lock();
+    }
+    function load() {
+      busy = true; lock(); status.textContent = '正在读取快捷项设置…';
+      api('/api/tools/launcher/settings').then(function (data) {
+        if (!panel.isConnected) return;
+        fields = data.fields || {}; revision = data.revision; maxItems = data.max_items || 128;
+        rows = (data.items || []).map(function (item) { return Object.assign({}, item); });
+        loaded = true; note.textContent = data.note || ''; status.textContent = '编辑后保存；移除和排序在保存后生效。';
+      }).catch(function (error) { if (panel.isConnected) status.textContent = '快捷项读取失败：' + error.message; })
+        .finally(function () { if (panel.isConnected) { busy = false; draw(); } });
+    }
+    add.addEventListener('click', function () {
+      if (busy || !loaded || rows.length >= maxItems) return;
+      rows.push({ source_index: null, name: '', type: 'app', linked: true, replace_target: true, replace_icon: false }); draw();
+    });
+    reload.addEventListener('click', function () {
+      if (!busy && (!loaded || window.confirm('重新读取会丢弃当前未保存的快捷项修改，是否继续？'))) load();
+    });
+    save.addEventListener('click', function () {
+      if (busy || !loaded) return;
+      if (!window.confirm('保存当前 ' + rows.length + ' 个快捷项及其顺序？已移除的条目将从列表删除。保存不会启动程序或打开链接。')) return;
+      var items = rows.map(function (row) {
+        var item = { source_index: row.source_index, name: row.name, type: row.type, linked: row.linked };
+        ['target', 'icon'].forEach(function (key) { if (row['replace_' + key]) item[key] = row[key] || ''; });
+        return item;
+      });
+      busy = true; lock(); status.textContent = '正在核对并保存快捷项…';
+      post('/api/tools/launcher/settings', { revision: revision, confirmed: true, items: items }).then(function () {
+        if (panel.isConnected) { toast('快捷项已保存', 'success'); onSaved(); }
+      }).catch(function (error) {
+        if (panel.isConnected) status.textContent = '保存失败，当前修改已保留：' + error.message;
+      }).finally(function () { if (panel.isConnected) { busy = false; lock(); } });
+    });
+    lock(); load();
+  }
+
   function renderLauncher(host) {
     var generation = ++launcherRenderGeneration;
     function currentLauncher() {
@@ -8760,8 +9157,11 @@
     api('/api/tools/launcher/overview').then(function (data) {
       if (!currentLauncher()) return;
       host.replaceChildren();
+      var settingsPanel = h('div', { class: 'card', style: 'margin-bottom:12px' });
+      host.appendChild(settingsPanel);
+      renderLauncherSettings(settingsPanel, function () { if (currentLauncher()) renderLauncher(host); });
       if (!data.total) {
-        host.appendChild(empty('尚未配置快捷项。请在桌面端「继续操作」页添加。'));
+        host.appendChild(empty('尚未配置快捷项。请在上方新增并保存。'));
         return;
       }
       host.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
