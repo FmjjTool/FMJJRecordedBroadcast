@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 from toolbox import process_tree
-from . import install, launch_guard, settings
+from . import install, launch_guard, settings, snapshot
 
 CHILD_ENV_KEYS = frozenset({"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LOCALAPPDATA",
                             "APPDATA", "USERPROFILE", "PROGRAMDATA", "COMSPEC", "PATHEXT"})
@@ -121,9 +121,13 @@ def _launch_inputs(argv, cwd, env):
     data_dir = launch_guard.local_path(argv[2])
     runtime = launch_guard.local_path(argv[4])
     if (argv[1] != "-d" or argv[3] != "-f" or directory != settings.proxy_dir()
-            or data_dir != directory or runtime != settings.runtime_path()
+            or data_dir != directory
             or target != settings.bin_dir() / "mihomo.exe"):
         raise ProcessError("代理启动目标或配置路径不受控，已停止操作")
+    try:
+        snapshot.require(runtime)
+    except snapshot.SnapshotError:
+        raise ProcessError("代理运行快照未通过保护校验，已停止操作") from None
     normalized = {}
     for key, value in env.items():
         if (type(key) is not str or key.upper() not in CHILD_ENV_KEYS
@@ -146,6 +150,7 @@ def start(argv, *, cwd, env):
             # the exact image and every ancestor are held against replacement.
             if install.require_verified_core(target) != target:
                 raise ProcessError("代理内核未通过完整性校验，已停止操作")
+            snapshot.require(argv[4])
             proc, job = _spawn_owned(argv, cwd=cwd, env=env)
         return proc, job
     except BaseException as exc:
