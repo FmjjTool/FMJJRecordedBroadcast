@@ -559,13 +559,18 @@ def export_xlsx(info: dict, data: dict[str, list[dict]], path: str | Path | None
 
     def sheet_title(base: str) -> str:
         clean = re.sub(r"[\\/*?:\[\]]", "_", str(base))[:31] or "Sheet"
-        title, index = clean, 2
-        while title in used_titles:
-            suffix = f"({index})"
+        # Validate each final candidate after replacement, truncation and suffix
+        # composition; case-insensitive ownership prevents openpyxl renaming it.
+        for index in range(len(used_titles) + 1):
+            suffix = f"({index + 1})" if index else ""
             title = clean[:31 - len(suffix)] + suffix
-            index += 1
-        used_titles.add(title)
-        return title
+            if text(title) != title:
+                raise ValueError(failure)
+            key = title.lower()
+            if key not in used_titles:
+                used_titles.add(key)
+                return title
+        raise ValueError(failure)
 
     def write_sheet(name: str, headers: list[str], rows: list[list],
                     widths: list[int] | None = None):
@@ -590,7 +595,7 @@ def export_xlsx(info: dict, data: dict[str, list[dict]], path: str | Path | None
     # 汇总
     ws = wb.active
     ws.title = sheet_title("汇总")
-    used_titles.add(ws.title)
+    used_titles.add(ws.title.lower())
     summary_rows = [
         ("超话名称", info.get("nick") or ""),
         ("超话 ID", info.get("topic_id") or ""),
