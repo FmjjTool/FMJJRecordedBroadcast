@@ -82,17 +82,23 @@ class _QuotaFile:
                 # Reserve the entry, then use an unbuffered handle: closing must
                 # never flush previously uncounted bytes after task completion.
                 _disk_usage(base, _MAX_JOB_DISK_BYTES, _MAX_WORKSPACE_ENTRIES - 1)
+                job._checkpoint_state()
                 _disk_usage(job._storage_root or base, _MAX_RETAINED_DISK_BYTES,
                             _MAX_STORAGE_ENTRIES - 1)
+                job._checkpoint_state()
                 self._path = target
                 self._handle = target.open("xb", buffering=0)
+                job._checkpoint_state()
                 self._verify_identity()
-            except (OSError, ValueError, TypeError, JobLimitError):
+                job._checkpoint_state()
+            except (OSError, ValueError, TypeError, JobLimitError, JobCancelled) as exc:
                 if self._handle is not None:
                     try:
                         self._handle.close()
                     except OSError:
                         pass
+                if isinstance(exc, JobCancelled):
+                    raise
                 self._fail()
             self._closed = False
             job._outputs.add(self)
@@ -124,11 +130,14 @@ class _QuotaFile:
                     raise TypeError
                 view = memoryview(data).cast("B")
                 self._verify_identity()
+                job._checkpoint_state()
                 info = os.fstat(self._handle.fileno())
                 growth = max(0, self._handle.tell() + view.nbytes - info.st_size)
                 used = _disk_usage(job.workspace, _MAX_JOB_DISK_BYTES, _MAX_WORKSPACE_ENTRIES)
+                job._checkpoint_state()
                 total = _disk_usage(job._storage_root or job.workspace,
                                     _MAX_RETAINED_DISK_BYTES, _MAX_STORAGE_ENTRIES)
+                job._checkpoint_state()
                 if growth > min(_MAX_JOB_DISK_BYTES - used, _MAX_RETAINED_DISK_BYTES - total):
                     raise JobLimitError
                 written = 0
@@ -139,6 +148,7 @@ class _QuotaFile:
                     if type(count) is not int or not 0 < count <= part.nbytes:
                         raise OSError
                     written += count
+                    job._checkpoint_state()
                 self._handle.flush()
                 job.checkpoint()
                 return written
@@ -148,8 +158,11 @@ class _QuotaFile:
     def _position(self, method, *args):
         with self._job._disk_lock:
             self._ensure_open()
+            self._job._checkpoint_state()
             try:
-                return getattr(self._handle, method)(*args)
+                result = getattr(self._handle, method)(*args)
+                self._job._checkpoint_state()
+                return result
             except (OSError, ValueError, TypeError):
                 self._fail()
 
@@ -370,29 +383,44 @@ class Job:
                 self.message = "资源限制校验失败"
             self.error = "任务资源限制校验失败；操作可能已执行，请先核对状态"
 
+    def _check_time_limit(self):
+        # Filesystem calls can outlive the deadline. Recheck on their return
+        # without starting another scan; this does not interrupt native I/O.
+        with self._state_lock:
+            if self._limit_reason:
+                raise JobLimitError(self.error)
+            if not self._finished.is_set() and time.monotonic() >= self._deadline:
+                self._limit("deadline")
+                raise JobLimitError(self.error)
+
+    def _checkpoint_state(self):
+        with self._state_lock:
+            if self._finished.is_set():
+                raise JobLimitError("任务已结束，不能再写入产物")
+            self._check_time_limit()
+            if self.cancel_requested:
+                raise JobCancelled()
+
     def check_limits(self):
-        if self._limit_reason:
-            raise JobLimitError(self.error)
-        if not self._finished.is_set() and time.monotonic() >= self._deadline:
-            self._limit("deadline")
-            raise JobLimitError(self.error)
+        self._check_time_limit()
         try:
             with self._disk_lock:
+                self._check_time_limit()
                 _disk_usage(self.workspace, _MAX_JOB_DISK_BYTES, _MAX_WORKSPACE_ENTRIES)
+                self._check_time_limit()
                 if self._storage_root is not None:
                     _disk_usage(self._storage_root, _MAX_RETAINED_DISK_BYTES,
                                 _MAX_STORAGE_ENTRIES)
+                    self._check_time_limit()
         except JobLimitError:
             self._limit("disk")
             raise JobLimitError(self.error) from None
 
     def checkpoint(self):
         """Cooperative boundary for producers before each external side effect."""
-        if self._finished.is_set():
-            raise JobLimitError("任务已结束，不能再写入产物")
+        self._checkpoint_state()
         self.check_limits()
-        if self.cancel_requested:
-            raise JobCancelled()
+        self._checkpoint_state()
 
     def __setattr__(self, name, value) -> None:
         if name == "result":
@@ -441,6 +469,7 @@ class Job:
             except (OSError, ValueError, TypeError):
                 self._limit("artifact")
                 raise ValueError("任务产物校验失败") from None
+            self._checkpoint_state()
             self.files.append(target)
 
     def public(self) -> dict:

@@ -23,6 +23,7 @@ import ssl
 import sys
 import threading
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -31,7 +32,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 from toolbox.webui.errors import ApiError
 from toolbox.webui.jobs import JobResultError
 from toolbox.webui.privacy import (MAX_RESPONSE_BYTES, PrivacyError, json_bytes,
-                                  register_secret)
+                                  clean_text, register_secret)
 
 _log = logging.getLogger(__name__)
 
@@ -73,6 +74,30 @@ _CSP = ("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inli
         "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; "
         "base-uri 'none'; form-action 'none'")
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")
+_MIME_TOKEN = r"[!#$%&'*+.^_`|~0-9A-Za-z-]+"
+_CONTENT_TYPE_RE = re.compile(
+    rf'{_MIME_TOKEN}/{_MIME_TOKEN}(?: *; *{_MIME_TOKEN} *= *'
+    rf'(?:{_MIME_TOKEN}|"(?:[^"\\]|\\[ -~])*"))*')
+
+
+def _public_content_type(value):
+    if (type(value) is not str or not 0 < len(value) <= 256 or
+            any(not 32 <= ord(char) <= 126 for char in value) or
+            _CONTENT_TYPE_RE.fullmatch(value) is None or clean_text(value) != value):
+        raise PrivacyError("输出内容格式或资源限制校验失败")
+    return value
+
+
+def _public_filename(value):
+    if (type(value) is not str or len(value) > 4096 or
+            any(unicodedata.category(char) == "Cc" for char in value)):
+        raise PrivacyError("输出内容格式或资源限制校验失败")
+    try:
+        if len(value.encode("utf-8")) > 4096:
+            raise PrivacyError("输出内容格式或资源限制校验失败")
+    except UnicodeError:
+        raise PrivacyError("输出内容格式或资源限制校验失败") from None
+    return value if value and clean_text(value) == value else "download"
 
 
 @dataclass
@@ -554,6 +579,7 @@ def _make_handler(app: WebUIServer):
 
         def _headers(self, status: int, content_type: str, length: int,
                      extra: dict | None = None) -> None:
+            content_type = _public_content_type(content_type)
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(length))
@@ -597,37 +623,47 @@ def _make_handler(app: WebUIServer):
             self.wfile.write(body)
 
         def _send_range(self, response: RangeResponse) -> None:
+            content_type = _public_content_type(response.content_type)
             try:
-                size = response.path.stat().st_size
                 handle = response.path.open("rb")
             except OSError:
                 self._send(_error(404, "file not found"))
                 return
-            start, end = 0, max(0, size - 1)
-            ranged = False
-            match = _RANGE_RE.fullmatch((self.headers.get("Range") or "").strip())
-            if match and size > 0:
-                first, last = match.group(1), match.group(2)
-                if first:
-                    start = int(first)
-                    if last:
-                        end = min(int(last), size - 1)
-                elif last:
-                    length = min(int(last), size)
-                    start, end = size - length, size - 1
-                if start >= size or start > end:
-                    handle.close()
-                    self._headers(416, "text/plain; charset=utf-8", 0,
-                                  {"Content-Range": f"bytes */{size}"})
+            with handle:
+                size = os.fstat(handle.fileno()).st_size
+                mime = content_type.split(";", 1)[0].strip().lower()
+                if mime == "application/json" or mime.endswith("+json"):
+                    if size > MAX_RESPONSE_BYTES:
+                        raise PrivacyError("输出内容格式或资源限制校验失败")
+                    data = self._public_document(handle.read(MAX_RESPONSE_BYTES + 1),
+                                                 content_type)
+                    # Filtering changes offsets. Serve the complete public
+                    # document and do not advertise ranges over private bytes.
+                    self._headers(200, content_type, len(data))
+                    self.wfile.write(data)
                     return
-                ranged = True
-            length = end - start + 1 if size else 0
-            extra = {"Accept-Ranges": "bytes"}
-            if ranged:
-                extra["Content-Range"] = f"bytes {start}-{end}/{size}"
-            self._headers(206 if ranged else 200, response.content_type,
-                          length, extra)
-            try:
+                start, end = 0, max(0, size - 1)
+                ranged = False
+                match = _RANGE_RE.fullmatch((self.headers.get("Range") or "").strip())
+                if match and size > 0:
+                    first, last = match.group(1), match.group(2)
+                    if first:
+                        start = int(first)
+                        if last:
+                            end = min(int(last), size - 1)
+                    elif last:
+                        length = min(int(last), size)
+                        start, end = size - length, size - 1
+                    if start >= size or start > end:
+                        self._headers(416, "text/plain; charset=utf-8", 0,
+                                      {"Content-Range": f"bytes */{size}"})
+                        return
+                    ranged = True
+                length = end - start + 1 if size else 0
+                extra = {"Accept-Ranges": "bytes"}
+                if ranged:
+                    extra["Content-Range"] = f"bytes {start}-{end}/{size}"
+                self._headers(206 if ranged else 200, content_type, length, extra)
                 handle.seek(start)
                 remaining = length
                 while remaining > 0:
@@ -636,22 +672,23 @@ def _make_handler(app: WebUIServer):
                         break
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
-            finally:
-                handle.close()
 
         def _send_attachment(self, response: AttachmentResponse) -> None:
-            data = self._public_document(response.data or b"", response.content_type)
+            content_type = _public_content_type(response.content_type)
+            filename = _public_filename(response.filename)
+            data = self._public_document(response.data or b"", content_type)
             ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_",
-                                response.filename) or "download"
-            utf8_name = quote(response.filename, safe="")
+                                filename) or "download"
+            utf8_name = quote(filename, safe="")
             self._headers(
-                200, response.content_type, len(data),
+                200, content_type, len(data),
                 {"Content-Disposition":
                  f'attachment; filename="{ascii_name}"; '
                  f"filename*=UTF-8''{utf8_name}"})
             self.wfile.write(data)
 
         def _public_document(self, data, content_type):
+            content_type = _public_content_type(content_type)
             mime = content_type.split(";", 1)[0].strip().lower()
             if mime == "application/json" or mime.endswith("+json"):
                 # Download disposition is not an exemption for JSON DTOs.
@@ -664,6 +701,8 @@ def _make_handler(app: WebUIServer):
             return data
 
         def _send_file(self, response: FileResponse) -> None:
+            content_type = _public_content_type(response.content_type)
+            filename = _public_filename(response.filename)
             try:
                 handle = response.path.open("rb")
             except OSError:
@@ -672,18 +711,18 @@ def _make_handler(app: WebUIServer):
             with handle:
                 size = os.fstat(handle.fileno()).st_size
                 data = None
-                mime = response.content_type.split(";", 1)[0].strip().lower()
+                mime = content_type.split(";", 1)[0].strip().lower()
                 if mime == "application/json" or mime.endswith("+json"):
                     if size > MAX_RESPONSE_BYTES:
                         raise PrivacyError("输出内容格式或资源限制校验失败")
                     data = self._public_document(handle.read(MAX_RESPONSE_BYTES + 1),
-                                                 response.content_type)
+                                                 content_type)
                     size = len(data)
                 ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_",
-                                    response.filename) or "download"
-                utf8_name = quote(response.filename, safe="")
+                                    filename) or "download"
+                utf8_name = quote(filename, safe="")
                 self._headers(
-                    200, response.content_type, size,
+                    200, content_type, size,
                     {"Content-Disposition":
                      f'attachment; filename="{ascii_name}"; '
                      f"filename*=UTF-8''{utf8_name}"})

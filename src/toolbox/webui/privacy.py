@@ -14,6 +14,7 @@ import math
 import re
 import threading
 import sys
+import unicodedata
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -44,6 +45,9 @@ _AUTH_TEXT = re.compile(
     r"\bBearer\s+\S+|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----",
     re.IGNORECASE)
 _URL = re.compile(r"(?:https?:)?//[^\s<>\"'\[\]()]+", re.IGNORECASE)
+_TERMINAL_CONTROL = re.compile(r"[\x1b\x80-\x9f]")
+_LOG_TEXT_FIELDS = ("name", "pathname", "filename", "module", "funcName",
+                    "levelname", "threadName", "processName", "taskName")
 _secrets = set()
 _secret_lock = threading.Lock()
 
@@ -88,6 +92,42 @@ def _public_url(value):
         return "[已隐藏链接]"
 
 
+def _inspection_char(char):
+    code = ord(char)
+    # These default-ignorable marks are Mn, not Cc/Cf. Limit this view to
+    # explicitly handled invisibles rather than normalizing arbitrary text.
+    invisible_mark = (code == 0x034F or 0xFE00 <= code <= 0xFE0F or
+                      0xE0100 <= code <= 0xE01EF)
+    return (char in "\n\r\t" or
+            (not invisible_mark and unicodedata.category(char) not in ("Cc", "Cf")))
+
+
+def _public_urls_in_original(value, inspection):
+    # Map matches with two forward cursors; a per-character offset list would
+    # amplify the bounded text into a large array of Python integers.
+    parts = []
+    source_pos = inspection_pos = previous = 0
+    for match in _URL.finditer(inspection):
+        while inspection_pos < match.start():
+            if _inspection_char(value[source_pos]):
+                inspection_pos += 1
+            source_pos += 1
+        # Keep invisible marks belonging to preceding text/emoji outside the
+        # replaced URL span, including a variation selector adjacent to it.
+        while source_pos < len(value) and not _inspection_char(value[source_pos]):
+            source_pos += 1
+        start = source_pos
+        while inspection_pos < match.end():
+            if _inspection_char(value[source_pos]):
+                inspection_pos += 1
+            source_pos += 1
+        parts.append(value[previous:start])
+        parts.append(_public_url(match.group()))
+        previous = source_pos
+    parts.append(value[previous:])
+    return "".join(parts)
+
+
 def clean_text(value):
     if type(value) is not str or len(value) > MAX_TEXT_BYTES:
         raise PrivacyError("输出内容格式或资源限制校验失败")
@@ -96,13 +136,24 @@ def clean_text(value):
             raise PrivacyError("输出内容格式或资源限制校验失败")
     except UnicodeError:
         raise PrivacyError("输出内容格式或资源限制校验失败") from None
-    if _AUTH_TEXT.search(value):
+    # Inspect what a terminal/renderer can display, not just the raw spelling.
+    # Keep ordinary line breaks and harmless text (including joined emoji) in
+    # the returned value; this view is only for detecting disguised secrets.
+    # Terminal commands can consume separators or move/erase prior text. Do
+    # not attempt to reconstruct arbitrary display state from escape codes.
+    if _TERMINAL_CONTROL.search(value):
+        return _HIDDEN
+    inspection = "".join(char for char in value if _inspection_char(char))
+    if _AUTH_TEXT.search(value) or _AUTH_TEXT.search(inspection):
         return _HIDDEN
     with _secret_lock:
         secrets = tuple(_secrets)
     # Snapshot the bounded in-memory set; never read a credential file.
-    if any(secret in value for secret in secrets):
+    if any(secret in value or secret in inspection for secret in secrets):
         return _HIDDEN
+    if inspection != value and _URL.search(inspection):
+        # Obscuring the scheme or authority must not evade URL filtering.
+        return _public_urls_in_original(value, inspection)
     return _URL.sub(lambda match: _public_url(match.group()), value)
 
 
@@ -236,6 +287,22 @@ def install_logging_filter():
                 pass
         record.msg, record.args = message, ()
         record.exc_info = record.exc_text = record.stack_info = None
+        # Standard metadata is formatter input too. It can contain dynamic
+        # logger/thread names or caller-supplied paths and function names.
+        for key in _LOG_TEXT_FIELDS:
+            if key not in record.__dict__:
+                continue
+            value = record.__dict__[key]
+            if value is None:
+                continue
+            cleaned = "[日志字段已拒绝]"
+            if type(value) is str and len(value) <= 4096:
+                try:
+                    if len(value.encode("utf-8")) <= 4096:
+                        cleaned = clean_text(value)
+                except (PrivacyError, UnicodeError):
+                    pass
+            record.__dict__[key] = cleaned
         return record
     factory._fmjj_webui_private = True
     logging.setLogRecordFactory(factory)

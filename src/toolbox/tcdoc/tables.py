@@ -583,6 +583,123 @@ def resolve_links(sheets) -> list:
     return sheets
 
 
+def _validate_column_json(column):
+    """Count every persisted column field, including compatible extra metadata."""
+    budget = _RENDER_SCOPE.get()
+    active = set()
+
+    def check(value, depth=0):
+        budget.step()
+        if depth > 64:
+            budget.reject()
+        kind = type(value)
+        if kind is str:
+            if len(value) > budget.remaining():
+                budget.reject()
+            try:
+                if len(value.encode("utf-8")) > budget.remaining():
+                    budget.reject()
+            except UnicodeError:
+                budget.reject()
+        elif value is None or kind is bool:
+            return
+        elif kind is int:
+            if value.bit_length() > 4096:
+                budget.reject()
+        elif kind is float:
+            if not math.isfinite(value):
+                budget.reject()
+        elif kind in (dict, list):
+            if id(value) in active:
+                budget.reject()
+            active.add(id(value))
+            try:
+                for key in value:
+                    if kind is dict:
+                        if type(key) is not str:
+                            budget.reject()
+                        check(key, depth + 1)
+                        check(value[key], depth + 1)
+                    else:
+                        check(key, depth + 1)
+            finally:
+                active.remove(id(value))
+        else:
+            budget.reject()
+
+    if type(column) is not dict:
+        budget.reject()
+    check(column)
+    for key in ("id", "name", "typeName"):
+        if key in column and type(column[key]) is not str:
+            budget.reject()
+    # Match the actual JSON encoding, including escaped controls and field names.
+    # Check the exact tree first so the encoder cannot invoke foreign hooks.
+    encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False)
+    _render_text(_bounded_join(encoder.iterencode(column)))
+
+
+def _validate_storage_shape(result):
+    """Reject non-DTO SQLite values before init_db can create or change files."""
+    budget = _RENDER_SCOPE.get()
+
+    def mapping(value):
+        if type(value) is not dict:
+            budget.reject()
+        for key in value:
+            budget.step()
+            if type(key) is not str:
+                budget.reject()
+
+    mapping(result)
+    if type(result.get("doc_key")) is not str:
+        budget.reject()
+    for name in ("sheets", "skipped"):
+        if type(result.get(name, [])) is not list:
+            budget.reject()
+    for sheet in result.get("sheets", []):
+        budget.step()
+        mapping(sheet)
+        if (type(sheet.get("tab_id")) is not str
+                or type(sheet.get("tab_name")) is not str
+                or type(sheet.get("columns")) is not list
+                or type(sheet.get("rows")) is not list):
+            budget.reject()
+        expected = sheet.get("expected_rows")
+        if expected is not None and (type(expected) is not int
+                                     or not 0 <= expected < 2 ** 63):
+            budget.reject()
+        with _table_scope((_RENDER_TABLE.get(), sheet["tab_id"])):
+            for row in sheet["rows"]:
+                budget.step()
+                mapping(row)
+                if type(row.get("record_id")) is not str:
+                    budget.reject()
+                mapping(row.get("values"))
+                position = row.get("row_no")
+                if type(position) is not int or not -(2 ** 63) <= position < 2 ** 63:
+                    budget.reject()
+                _render_text(str(position))
+                timestamp = row.get("updated_ts")
+                kind = type(timestamp)
+                if timestamp is not None:
+                    if kind is int:
+                        if not -(2 ** 63) <= timestamp < 2 ** 63:
+                            budget.reject()
+                    elif kind is float:
+                        if not math.isfinite(timestamp):
+                            budget.reject()
+                    elif kind is not str:
+                        budget.reject()
+                    if kind is not str:
+                        _render_text(str(timestamp))
+    for item in result.get("skipped", []):
+        budget.step()
+        mapping(item)
+        if type(item.get("tab_id")) is not str:
+            budget.reject()
+
+
 @_render_limited
 def validate_rendered_sheets(sheets):
     """Validate direct storage callers before opening/creating any database."""
@@ -593,11 +710,14 @@ def validate_rendered_sheets(sheets):
                 value = sheet.get(key)
                 if value is not None:
                     _render_text(value)
-            for column in sheet.get("columns", []):
-                _RENDER_SCOPE.get().step()
-                for key in ("id", "name", "typeName"):
-                    if key in column:
-                        _render_text(column[key])
+            columns = sheet.get("columns", [])
+            if type(columns) is not list:
+                _RENDER_SCOPE.get().reject()
+            _render_text("[]")
+            for index, column in enumerate(columns):
+                if index:
+                    _render_text(", ")
+                _validate_column_json(column)
             for row in sheet["rows"]:
                 _RENDER_SCOPE.get().step()
                 _render_text(row["record_id"])
@@ -861,6 +981,7 @@ def save_doc(result: dict, path=None, tab_ids: set | None = None) -> dict:
     tab_ids：只落这些子表（自动维护按勾选范围同步）；None = 全部子表。
     未选中的子表既不写入也不删除，本地旧数据原样保留。
     """
+    _validate_storage_shape(result)
     validate_rendered_document(result)
     path = init_db(path)
     now = datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
