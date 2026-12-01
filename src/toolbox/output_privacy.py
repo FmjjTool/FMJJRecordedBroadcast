@@ -206,6 +206,34 @@ def public_payload(value):
         raise PrivacyError("输出内容格式或资源限制校验失败") from None
 
 
+def _check_serialized_json(data):
+    # Serialization can assemble a registered secret from escaped text or
+    # punctuation spanning otherwise public fields. Reject the document rather
+    # than replacing text inside it and risking invalid JSON.
+    with _secret_lock:
+        secrets = tuple(_secrets)
+    if not secrets:
+        return
+    value = data.decode("utf-8")
+    if any(secret in value for secret in secrets):
+        raise PrivacyError("输出内容格式或资源限制校验失败")
+    # Retain the existing display-inspection semantics without applying the
+    # 2 MiB per-field limit to this already bounded 8 MiB JSON document.
+    # Chunk the inspection view so its temporary character list stays bounded.
+    overlap = max(map(len, secrets)) - 1
+    tail = ""
+    previous_changed = False
+    for start in range(0, len(value), 65536):
+        fragment = value[start:start + 65536]
+        inspection = "".join(char for char in fragment if _inspection_char(char))
+        changed = inspection != fragment
+        window = tail + inspection
+        if (changed or previous_changed) and any(secret in window for secret in secrets):
+            raise PrivacyError("输出内容格式或资源限制校验失败")
+        tail = window[-overlap:] if overlap else ""
+        previous_changed = changed
+
+
 def json_bytes(value):
     clean = public_payload(value)
     data = bytearray()
@@ -214,6 +242,7 @@ def json_bytes(value):
         if len(encoded) > MAX_RESPONSE_BYTES - len(data):
             raise PrivacyError("输出内容格式或资源限制校验失败")
         data.extend(encoded)
+    _check_serialized_json(data)
     return bytes(data)
 
 

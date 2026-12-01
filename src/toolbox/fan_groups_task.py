@@ -5,21 +5,21 @@
 - 订阅名单：粉丝群账号与 QQ 群共用 config/fan_groups_targets.json，
   每行 {platform, input, name?}；QQ 群记录 platform=qqgroup、input=<分享链接>。
 - 定时任务逐个重新查询并保存快照（人数变化以上次快照对比）。
-- 日志：config/fan_groups_task.log（超过 1 MB 备份为 .1.log）；
+- 日志：config/fan_groups_task.log（1 MiB 写前上限，满额保留旧记录）；
   QQ 群日志只写群号/群名，不写含 token 的分享链接。
 """
 
 from __future__ import annotations
 
 import json
-import os
-from datetime import datetime
 from pathlib import Path
 
 from toolbox import task_scheduler as _scheduler
+from toolbox.task_file_log import append_line, clean_message
 
 TASK_NAME = _scheduler.TASK_NAMES["fangroups"]
 FLAG = _scheduler.CLI_FLAGS["fangroups"]
+LOG_MAX_BYTES = 1024 * 1024
 
 
 def _config_dir() -> Path:
@@ -119,16 +119,9 @@ def remove_target(platform: str, owner_input: str) -> bool:
 
 def log(message: str) -> None:
     try:
-        path = _config_dir() / "fan_groups_task.log"
-        try:
-            if path.stat().st_size > 1024 * 1024:
-                backup = path.with_suffix(".1.log")
-                os.replace(path, backup)
-        except OSError:
-            pass
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {message}\n")
-    except OSError:
+        append_line(_config_dir() / "fan_groups_task.log", message,
+                    max_bytes=LOG_MAX_BYTES)
+    except Exception:  # 日志保护失败不改变采集结果。
         pass
 
 
@@ -146,7 +139,7 @@ def snapshot_all(progress=None) -> tuple[int, int]:
         label = fg.PLATFORM_LABELS.get(platform, platform)
         safe = fg.safe_target_text(platform, value)
         if progress:
-            progress(f"[{index}/{len(targets)}] {label} {safe}")
+            progress(clean_message(f"[{index}/{len(targets)}] {label} {safe}"))
         try:
             owner_id, groups = fg.fetch_groups(platform, value)
             if platform == "qqgroup":

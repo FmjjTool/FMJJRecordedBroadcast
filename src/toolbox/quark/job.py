@@ -11,8 +11,9 @@ stdout 不存在，只能靠文件留痕。
 from __future__ import annotations
 
 import sys
-from datetime import datetime
 from pathlib import Path
+
+from toolbox.task_file_log import append_line
 
 LOG_MAX_BYTES = 2 * 1024 * 1024
 
@@ -23,20 +24,9 @@ def _log_path() -> Path:
 
 
 def log(message: str) -> None:
-    """追加一行备份日志（无控制台环境下也能留痕）。"""
+    """过滤后有界追加；满额或不可安全写入时保留现有日志。"""
     try:
-        path = _log_path()
-        if path.exists() and path.stat().st_size > LOG_MAX_BYTES:
-            backup = path.with_suffix(".1.log")
-            try:
-                if backup.exists():
-                    backup.unlink()
-                path.rename(backup)
-            except OSError:
-                pass
-        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with open(path, "a", encoding="utf-8") as handle:
-            handle.write(f"{stamp} {message}\n")
+        append_line(_log_path(), message, max_bytes=LOG_MAX_BYTES)
     except Exception:  # noqa: BLE001 - 日志失败不能打断备份
         pass
 

@@ -1336,10 +1336,17 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
     head_font = Font(color="FFFFFF", bold=True)
     used = set()
     for sheet in sheets:
-        title = re.sub(r"[\\/*?:\[\]]", "_", sheet["tab_name"])[:31] or sheet["tab_id"][:31]
-        while title in used:
-            title = (title[:28] + "_x")[:31]
-        used.add(title)
+        base_title = re.sub(r"[\\/*?:\[\]]", "_",
+                            sheet["tab_name"] or sheet["tab_id"])[:31] or "Sheet"
+        # N existing names can exclude at most N of these N + 1 candidates.
+        for number in range(len(used) + 1):
+            suffix = f"_{number}" if number else ""
+            title = base_title[:31 - len(suffix)] + suffix
+            if title.casefold() not in used:
+                used.add(title.casefold())
+                break
+        else:
+            raise ValueError("无法生成唯一的工作表名称")
         ws = wb.create_sheet(title)
         names = [c["name"] for c in sheet["columns"]]
         ws.append([safe(n) for n in names])

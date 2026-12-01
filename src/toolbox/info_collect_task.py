@@ -7,20 +7,20 @@
   增量抓取后由 `toolbox.collected_store.ingest_items` 入库；只入库不下载媒体文件，
   避免后台任务悄悄占满磁盘。
 - 单账号条数：COUNT_PER_ACCOUNT（默认 20，够覆盖停更账号的日常增量）
-- 日志：config/info_collect_task.log（超过 1 MB 备份为 .1.log）
+- 日志：config/info_collect_task.log（1 MiB 写前上限，满额保留旧记录）
 """
 
 from __future__ import annotations
 
-import os
-from datetime import datetime
 from pathlib import Path
 
 from toolbox import task_scheduler as _scheduler
+from toolbox.task_file_log import append_line, clean_message
 
 TASK_NAME = _scheduler.TASK_NAMES["info"]
 FLAG = _scheduler.CLI_FLAGS["info"]
 COUNT_PER_ACCOUNT = 20
+LOG_MAX_BYTES = 1024 * 1024
 
 
 def _config_dir() -> Path:
@@ -32,15 +32,9 @@ def _config_dir() -> Path:
 
 def log(message: str) -> None:
     try:
-        path = _config_dir() / "info_collect_task.log"
-        try:
-            if path.stat().st_size > 1024 * 1024:
-                os.replace(path, path.with_suffix(".1.log"))
-        except OSError:
-            pass
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {message}\n")
-    except OSError:
+        append_line(_config_dir() / "info_collect_task.log", message,
+                    max_bytes=LOG_MAX_BYTES)
+    except Exception:  # 日志保护失败不改变采集结果。
         pass
 
 
@@ -57,7 +51,8 @@ def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None) -> tuple[int, int
         return 0, 0
 
     def emit(line: str) -> None:
-        log(str(line)[:500])
+        line = clean_message(line)
+        log(line)
         if progress:
             progress(line)
 
@@ -67,10 +62,15 @@ def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None) -> tuple[int, int
 
     def on_event(event):
         if event.get("type") == "progress":
-            emit(f"进度 {event.get('done', 0)}/{event.get('total', 0)} "
-                 f"{event.get('label', '')}")
+            parts = []
+            for value in (event.get("done", 0), event.get("total", 0),
+                          event.get("label", "")):
+                if type(value) is int and value.bit_length() <= 64:
+                    value = str(value)
+                parts.append(clean_message(value))
+            emit(f"进度 {parts[0]}/{parts[1]} {parts[2]}")
         elif event.get("type") == "log":
-            text = str(event.get("text", "")).strip()
+            text = clean_message(event.get("text", "")).strip()
             if text:
                 emit(text)
 

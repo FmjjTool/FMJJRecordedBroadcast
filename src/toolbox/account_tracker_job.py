@@ -9,8 +9,9 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime
 from pathlib import Path
+
+from toolbox.task_file_log import append_line, clean_message
 
 LOG_MAX_BYTES = 2 * 1024 * 1024
 PARALLEL_WORKERS = 4   # 与 GUI 批量采集同款并发波次
@@ -24,20 +25,9 @@ def _log_path() -> Path:
 
 
 def log(message: str) -> None:
-    """追加一行采集日志（pythonw / 无控制台环境下也能留痕）。"""
+    """过滤后有界追加；满额或不可安全写入时保留现有日志。"""
     try:
-        path = _log_path()
-        if path.exists() and path.stat().st_size > LOG_MAX_BYTES:
-            backup = path.with_suffix(".1.log")
-            try:
-                if backup.exists():
-                    backup.unlink()
-                path.rename(backup)
-            except OSError:
-                pass
-        stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(f"{stamp} {message}\n")
+        append_line(_log_path(), message, max_bytes=LOG_MAX_BYTES)
     except Exception:  # noqa: BLE001 - 日志失败不能打断采集
         pass
 
@@ -103,6 +93,7 @@ def collect_tracker_all(on_message=None) -> tuple[int, int]:
             except Exception as exc:  # noqa: BLE001 - 正常已在 worker 内捕获
                 good, msg = False, f"采集异常：{exc}"
             ok += 1 if good else 0
+            msg = clean_message(msg)
             log(msg)
             if on_message is not None:
                 try:

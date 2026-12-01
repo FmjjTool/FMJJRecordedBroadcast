@@ -13,6 +13,7 @@ import re
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 from typing import Iterable, Mapping, Sequence
 
 from PIL import Image, ImageDraw, ImageFont
@@ -298,16 +299,36 @@ def build_output_path(output_dir, module: str, object_name: str,
     return path
 
 
-def save_png(image: Image.Image, path) -> str:
+def save_png(image: Image.Image, path, *, write_budget=None, output=None) -> str:
     """sRGB、不透明、144 DPI；先写临时文件再原子替换。"""
     path = Path(path)
+    if output is not None:
+        import secrets
+        temporary = path.with_name(".image_render_" + secrets.token_hex(12) + ".png")
+        try:
+            with output.open(temporary, max_bytes=32 * 1024 * 1024) as raw:
+                sink = write_budget.stream(raw) if write_budget is not None else raw
+                with image.convert("RGB") as converted:
+                    converted.save(sink, "PNG", dpi=(DPI, DPI), optimize=True)
+                sink.flush()
+            if write_budget is not None:
+                write_budget.check()
+            output.replace(temporary, path, overwrite=False)
+        finally:
+            output.remove_owned(temporary)
+        return str(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = tempfile.NamedTemporaryFile(
         prefix=".image_render_", suffix=".png", dir=path.parent, delete=False)
     tmp = Path(handle.name)
-    handle.close()
     try:
-        image.convert("RGB").save(tmp, "PNG", dpi=(DPI, DPI), optimize=True)
+        with handle:
+            sink = write_budget.stream(handle) if write_budget is not None else handle
+            with image.convert("RGB") as converted:
+                converted.save(sink, "PNG", dpi=(DPI, DPI), optimize=True)
+            sink.flush()
+        if write_budget is not None:
+            write_budget.check()
         os.replace(tmp, path)
     finally:
         if tmp.exists():
@@ -563,23 +584,187 @@ COMMENT_AVATAR = 56
 COMMENT_IMAGE_GAP = 8
 COMMENT_IMAGE_MAX_H = 640
 COMMENT_PAD = 24
+COMMENT_MAX_ITEMS = 1000
+COMMENT_MAX_IMAGES = 256
+COMMENT_MAX_IMAGE_PIXELS = 16_777_216
+COMMENT_MAX_INPUT_PIXELS = 40_000_000
+COMMENT_MAX_TEXT_BYTES = 2 * 1024 * 1024
+COMMENT_MAX_PAGES = 16
+COMMENT_MAX_CANVAS_PIXELS = 128_000_000
+COMMENT_MAX_PNG_BYTES = 32 * 1024 * 1024
+COMMENT_MAX_OUTPUT_BYTES = 128 * 1024 * 1024
+COMMENT_RENDER_SECONDS = 30
+
+
+class CommentRenderError(ValueError):
+    """A public-safe failure; never include input text or filesystem details."""
+
+
+def _comment_reject():
+    raise CommentRenderError("评论图片导出格式或资源限制校验失败") from None
+
+
+def _comment_checkpoint(deadline):
+    if monotonic() >= deadline:
+        _comment_reject()
+
+
+class _CommentPngBudget:
+    """One sticky encoded-byte budget for every page of a comment export."""
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.bytes = 0
+        self.failed = False
+
+    def reject(self):
+        self.failed = True
+        _comment_reject()
+
+    def check(self):
+        if self.failed:
+            _comment_reject()
+        if monotonic() >= self.deadline:
+            self.reject()
+
+    def stream(self, raw):
+        self.check()
+        return _CommentPngStream(self, raw)
+
+
+class _CommentPngStream:
+    # No fileno(): Pillow must not bypass the metered Python write interface.
+    def __init__(self, budget, raw):
+        self.budget, self.raw, self.bytes = budget, raw, 0
+
+    def write(self, data):
+        budget = self.budget
+        budget.check()
+        if (type(data) not in (bytes, bytearray)
+                or len(data) > COMMENT_MAX_PNG_BYTES - self.bytes
+                or len(data) > COMMENT_MAX_OUTPUT_BYTES - budget.bytes):
+            budget.reject()
+        self.bytes += len(data)
+        budget.bytes += len(data)  # Failed/partial writes never refund quota.
+        offset = 0
+        try:
+            while offset < len(data):
+                budget.check()
+                written = self.raw.write(data[offset:])
+                if type(written) is not int or not 0 < written <= len(data) - offset:
+                    budget.reject()
+                offset += written
+            budget.check()
+            return offset
+        except Exception:
+            budget.reject()
+
+    def flush(self):
+        self.budget.check()
+        try:
+            self.raw.flush()
+        except Exception:
+            self.budget.reject()
+        self.budget.check()
+
+
+def _comment_input(title, subtitle, comments, source, deadline):
+    """Bound data before layout/conversion; keep caller-owned images unchanged."""
+    from toolbox.output_privacy import clean_text
+
+    text_bytes = image_count = input_pixels = 0
+
+    def text(value, limit):
+        nonlocal text_bytes
+        if value is None:
+            value = ""
+        if type(value) is not str or len(value) > limit:
+            _comment_reject()
+        size = len(value.encode("utf-8"))
+        text_bytes += size
+        if size > limit or text_bytes > COMMENT_MAX_TEXT_BYTES:
+            _comment_reject()
+        # The renderer removes CR; inspect the exact normalized text too.
+        # URL percent-encoding can grow a short input, so charge final UTF-8.
+        cleaned = clean_text(value.replace("\r", ""))
+        cleaned_size = len(cleaned.encode("utf-8"))
+        if cleaned_size > limit:
+            _comment_reject()
+        text_bytes += max(0, cleaned_size - size)
+        if text_bytes > COMMENT_MAX_TEXT_BYTES:
+            _comment_reject()
+        return cleaned
+
+    def image(value):
+        nonlocal image_count, input_pixels
+        if value is None:
+            return
+        if type(value) is not Image.Image:
+            _comment_reject()
+        width, height = value.size
+        if type(width) is not int or type(height) is not int or min(width, height) <= 0:
+            _comment_reject()
+        pixels = width * height
+        image_count += 1
+        input_pixels += pixels
+        if (pixels > COMMENT_MAX_IMAGE_PIXELS or input_pixels > COMMENT_MAX_INPUT_PIXELS
+                or image_count > COMMENT_MAX_IMAGES):
+            _comment_reject()
+
+    if type(comments) not in (list, tuple) or len(comments) > COMMENT_MAX_ITEMS:
+        _comment_reject()
+    title, subtitle, source = (text(title, 4096), text(subtitle, 16384), text(source, 4096))
+    items = []
+    for item in comments:
+        _comment_checkpoint(deadline)
+        if type(item) is not dict:
+            _comment_reject()
+        images = item.get("images")
+        if images is None:
+            images = []
+        if type(images) not in (list, tuple) or len(images) > 9:
+            _comment_reject()
+        avatar = item.get("avatar")
+        image(avatar)
+        for value in images:
+            image(value)
+        likes = item.get("likes")
+        if likes is not None and type(likes) not in (str, int, float):
+            _comment_reject()
+        if type(likes) is int and likes.bit_length() > 64:
+            _comment_reject()
+        if type(likes) is float and not -1e18 <= likes <= 1e18:
+            _comment_reject()
+        if type(likes) is str:
+            likes = text(likes, 64)
+        items.append({"avatar": avatar, "images": list(images), "likes": likes,
+                      "user": text(item.get("user"), 1024),
+                      "text": text(item.get("text"), 16384),
+                      "extra": text(item.get("extra"), 4096)})
+    _comment_checkpoint(deadline)
+    return title, subtitle, items, source
 
 
 def _fit_image(image, max_w: int, max_h: int):
     """等比缩放到框内，不放大；坏图返回 None。"""
     if image is None:
         return None
+    converted = None
     try:
-        image = image.convert("RGB")
-        iw, ih = image.size
+        converted = image.convert("RGB")
+        iw, ih = converted.size
         if iw <= 0 or ih <= 0:
+            converted.close()
             return None
         scale = min(max_w / iw, max_h / ih, 1.0)
         if scale < 1.0:
-            image = image.resize(
+            fitted = converted.resize(
                 (max(1, int(iw * scale)), max(1, int(ih * scale))), Image.LANCZOS)
-        return image
+            converted.close()
+            return fitted
+        return converted
     except Exception:
+        if converted is not None:
+            converted.close()
         return None
 
 
@@ -588,17 +773,19 @@ def _avatar_image(image, size: int):
     if image is None:
         return None
     try:
-        image = image.convert("RGB")
-        w, h = image.size
-        side = min(w, h)
-        left, top = (w - side) // 2, (h - side) // 2
-        return image.crop((left, top, left + side, top + side)).resize(
-            (size, size), Image.LANCZOS)
+        with image.convert("RGB") as converted:
+            w, h = converted.size
+            side = min(w, h)
+            left, top = (w - side) // 2, (h - side) // 2
+            with converted.crop((left, top, left + side, top + side)) as cropped:
+                return cropped.resize((size, size), Image.LANCZOS)
     except Exception:
         return None
 
 
 def _comment_layout(item: Mapping, text_w: int) -> dict:
+    from toolbox.output_privacy import clean_text
+
     text = str(item.get("text") or "")
     extra = str(item.get("extra") or "")
     user = str(item.get("user") or "")
@@ -635,7 +822,7 @@ def _comment_layout(item: Mapping, text_w: int) -> dict:
 
     row_h = COMMENT_PAD * 2 + body_h + (images_h + 10 if images_h else 0)
     likes = item.get("likes")
-    like_text = (f"赞 {format_count(likes)}"
+    like_text = (clean_text(f"赞 {format_count(likes)}")
                  if likes not in (None, "", 0, "0") else "")
     return {
         "user": user,
@@ -651,12 +838,17 @@ def _comment_layout(item: Mapping, text_w: int) -> dict:
 def _draw_comment_row(draw: ImageDraw.ImageDraw, image: Image.Image,
                       item: Mapping, layout: Mapping, x: int, y: int,
                       content_w: int, theme: str) -> None:
+    from toolbox.output_privacy import clean_text
+
     palette = tokens(theme)
     avatar = _avatar_image(item.get("avatar"), COMMENT_AVATAR)
     if avatar is not None:
-        mask = Image.new("L", (COMMENT_AVATAR, COMMENT_AVATAR), 0)
-        ImageDraw.Draw(mask).ellipse((0, 0, COMMENT_AVATAR, COMMENT_AVATAR), fill=255)
-        image.paste(avatar, (x, y + COMMENT_PAD), mask)
+        try:
+            with Image.new("L", (COMMENT_AVATAR, COMMENT_AVATAR), 0) as mask:
+                ImageDraw.Draw(mask).ellipse((0, 0, COMMENT_AVATAR, COMMENT_AVATAR), fill=255)
+                image.paste(avatar, (x, y + COMMENT_PAD), mask)
+        finally:
+            avatar.close()
     else:
         box = (x, y + COMMENT_PAD, x + COMMENT_AVATAR, y + COMMENT_PAD + COMMENT_AVATAR)
         draw.ellipse(box, fill=palette["surface_alt"], outline=palette["border"], width=1)
@@ -674,7 +866,7 @@ def _draw_comment_row(draw: ImageDraw.ImageDraw, image: Image.Image,
     like_font = font(14)
     like_w = _font_length(like_font, layout["like_text"]) if layout["like_text"] else 0
     user_max = text_w - (like_w + 8 if like_w else 0)
-    user_text = ellipsize_rich(layout["user"], user_font, user_emoji, user_max)
+    user_text = clean_text(ellipsize_rich(layout["user"], user_font, user_emoji, user_max))
     draw_rich_text(draw, text_x, y + COMMENT_PAD + _ascent(user_font),
                    user_text, user_font, palette["text"], user_emoji)
     if layout["like_text"]:
@@ -705,12 +897,16 @@ def _draw_comment_row(draw: ImageDraw.ImageDraw, image: Image.Image,
 
 
 def _comment_pages(layouts: Sequence[Mapping]) -> list[list[Mapping]]:
+    if type(layouts) not in (list, tuple) or len(layouts) > COMMENT_MAX_ITEMS:
+        _comment_reject()
     available = MAX_HEIGHT - HEADER_H - FOOTER_H - BOTTOM_GAP
     pages: list[list[Mapping]] = []
     current: list[Mapping] = []
     current_h = 16
     for layout in layouts:
         needed = layout["row_h"]
+        if type(needed) is not int or needed <= 0 or needed + 32 > available:
+            _comment_reject()
         if current and current_h + needed + 16 > available:
             pages.append(current)
             current, current_h = [layout], 16 + needed
@@ -719,65 +915,147 @@ def _comment_pages(layouts: Sequence[Mapping]) -> list[list[Mapping]]:
             current_h += needed
     if current:
         pages.append(current)
-    return pages or [[]]
+    pages = pages or [[]]
+    if len(pages) > COMMENT_MAX_PAGES:
+        _comment_reject()
+    total_pixels = sum(WIDTH * (HEADER_H + FOOTER_H + BOTTOM_GAP +
+                               (32 + sum(row["row_h"] for row in page) if page else 120))
+                       for page in pages)
+    if total_pixels > COMMENT_MAX_CANVAS_PIXELS:
+        _comment_reject()
+    return pages
+
+
+def _comment_text_preflight(title, subtitle, layouts, source, total, stamp, text_w):
+    """Charge final layout text, including generated labels and repeated headers."""
+    from toolbox.output_privacy import clean_text
+
+    count = 0
+
+    def charge(value):
+        nonlocal count
+        count += len(value.encode("utf-8"))
+        if count > COMMENT_MAX_TEXT_BYTES:
+            _comment_reject()
+
+    # draw_header performs these transformations. Refuse a secret produced by
+    # truncation before the shared painter receives any canvas.
+    title_font, title_emoji = font(32, bold=True), font(32, emoji=True)
+    title_lines = wrap_rich_text(
+        ellipsize_rich(title or "未命名", title_font, title_emoji, WIDTH - 2 * MARGIN),
+        title_font, title_emoji, WIDTH - 2 * MARGIN)[:2] or ["未命名"]
+    header = [APP_NAME, *title_lines]
+    if subtitle:
+        header.append(ellipsize_rich(subtitle, font(13), font(13, emoji=True),
+                                     WIDTH - 2 * MARGIN))
+    for value in header:
+        if clean_text(value) != value:
+            _comment_reject()
+    for index in range(1, total + 1):
+        for value in header:
+            charge(value)
+        footer = footer_text(source, index if total > 1 else None,
+                             total if total > 1 else None, stamp)
+        if clean_text(footer) != footer:
+            _comment_reject()
+        charge(footer)
+    if not layouts:
+        charge("暂无评论")
+    for layout in layouts:
+        # get() also permits preflight-only layout test doubles; production
+        # layouts always contain these exact bounded strings.
+        like_text = layout.get("like_text", "")
+        user = layout.get("user", "")
+        like_w = _font_length(font(14), like_text) if like_text else 0
+        user = clean_text(ellipsize_rich(
+            user, font(16, bold=True), font(16, emoji=True),
+            text_w - (like_w + 8 if like_w else 0)))
+        for value in [user, like_text, layout.get("extra", ""),
+                      *layout.get("lines", [])]:
+            charge(value)
 
 
 def render_comment_feed(title: str, subtitle: str, comments: Sequence[Mapping],
                         output_path, theme: str = "light",
-                        source: str = "评论区采集") -> str:
+                        source: str = "评论区采集", output=None) -> str:
     """评论区长图：页头 → 评论卡片（头像/昵称/点赞/正文/图片）→ 页脚。
 
     comments 只传数据：avatar / user / likes / text / extra / images；
     图片已由调用方下载好，渲染阶段不发网络请求。超出 20000 px 自动分页。
     """
-    card_w = WIDTH - 2 * MARGIN
-    content_w = card_w - 2 * COMMENT_PAD
-    text_w = content_w - COMMENT_AVATAR - 16
-    source_items = list(comments or [])
-    layouts = [_comment_layout(item, text_w) for item in source_items]
-    pages = _comment_pages(layouts)
-    total = len(pages)
-    first_path = Path(output_path)
-    stamp = datetime.now()
-    source_text = source or "评论区采集"
-    item_cursor = 0
+    layouts = []
+    try:
+        deadline = monotonic() + COMMENT_RENDER_SECONDS
+        if type(theme) is not str:
+            _comment_reject()
+        title, subtitle, source_items, source_text = _comment_input(
+            title, subtitle, comments, source, deadline)
+        source_text = source_text or "评论区采集"
+        card_w = WIDTH - 2 * MARGIN
+        content_w = card_w - 2 * COMMENT_PAD
+        text_w = content_w - COMMENT_AVATAR - 16
+        for item in source_items:
+            _comment_checkpoint(deadline)
+            layouts.append(_comment_layout(item, text_w))
+        _comment_checkpoint(deadline)
+        pages = _comment_pages(layouts)
+        total = len(pages)
+        first_path = Path(output_path)
+        stamp = datetime.now()
+        item_cursor = 0
+        _comment_text_preflight(title, subtitle, layouts, source_text, total, stamp, text_w)
+        write_budget = _CommentPngBudget(deadline)
 
-    for page_index, page_layouts in enumerate(pages, 1):
-        page_items = source_items[item_cursor:item_cursor + len(page_layouts)]
-        item_cursor += len(page_layouts)
-        content_h = 16 + sum(layout["row_h"] for layout in page_layouts) + 16
-        if not page_layouts:
-            content_h = 120
-        height = HEADER_H + content_h + FOOTER_H + BOTTOM_GAP
-        image = Image.new("RGB", (WIDTH, height), tokens(theme)["bg"])
-        draw = ImageDraw.Draw(image)
-        draw_header(draw, title, subtitle, theme)
-        draw_card(draw, (MARGIN, HEADER_H, WIDTH - MARGIN, HEADER_H + content_h), theme)
-        if not page_layouts:
-            empty_font = font(16)
-            empty = "暂无评论"
-            draw.text(((WIDTH - _font_length(empty_font, empty)) / 2,
-                       HEADER_H + 46), empty, font=empty_font,
-                      fill=tokens(theme)["muted"])
-        else:
-            y = HEADER_H + 16
-            for index, (item, layout) in enumerate(zip(page_items, page_layouts)):
-                _draw_comment_row(draw, image, item, layout,
-                                  MARGIN + COMMENT_PAD, y, content_w, theme)
-                y += layout["row_h"]
-                if index < len(page_layouts) - 1:
-                    draw.line([(MARGIN + COMMENT_PAD, y),
-                               (WIDTH - MARGIN - COMMENT_PAD, y)],
-                              fill=tokens(theme)["border"], width=1)
-        draw_footer(draw, height - FOOTER_H - BOTTOM_GAP, source_text, theme,
-                    page=page_index if total > 1 else None,
-                    total=total if total > 1 else None, when=stamp)
-        path = first_path
-        if page_index > 1:
-            path = first_path.with_name(
-                f"{first_path.stem}_{page_index}{first_path.suffix}")
-        save_png(image, path)
-    return str(first_path)
+        for page_index, page_layouts in enumerate(pages, 1):
+            _comment_checkpoint(deadline)
+            page_items = source_items[item_cursor:item_cursor + len(page_layouts)]
+            item_cursor += len(page_layouts)
+            content_h = 32 + sum(layout["row_h"] for layout in page_layouts)
+            if not page_layouts:
+                content_h = 120
+            height = HEADER_H + content_h + FOOTER_H + BOTTOM_GAP
+            with Image.new("RGB", (WIDTH, height), tokens(theme)["bg"]) as image:
+                draw = ImageDraw.Draw(image)
+                draw_header(draw, title, subtitle, theme)
+                draw_card(draw, (MARGIN, HEADER_H, WIDTH - MARGIN, HEADER_H + content_h), theme)
+                if not page_layouts:
+                    empty_font = font(16)
+                    empty = "暂无评论"
+                    draw.text(((WIDTH - _font_length(empty_font, empty)) / 2,
+                               HEADER_H + 46), empty, font=empty_font,
+                              fill=tokens(theme)["muted"])
+                else:
+                    y = HEADER_H + 16
+                    for index, (item, layout) in enumerate(zip(page_items, page_layouts)):
+                        _comment_checkpoint(deadline)
+                        _draw_comment_row(draw, image, item, layout,
+                                          MARGIN + COMMENT_PAD, y, content_w, theme)
+                        y += layout["row_h"]
+                        if index < len(page_layouts) - 1:
+                            draw.line([(MARGIN + COMMENT_PAD, y),
+                                       (WIDTH - MARGIN - COMMENT_PAD, y)],
+                                      fill=tokens(theme)["border"], width=1)
+                draw_footer(draw, height - FOOTER_H - BOTTOM_GAP, source_text, theme,
+                            page=page_index if total > 1 else None,
+                            total=total if total > 1 else None, when=stamp)
+                path = first_path
+                if page_index > 1:
+                    path = first_path.with_name(
+                        f"{first_path.stem}_{page_index}{first_path.suffix}")
+                _comment_checkpoint(deadline)
+                save_png(image, path, write_budget=write_budget, output=output)
+                _comment_checkpoint(deadline)
+        return str(first_path)
+    except Exception:
+        _comment_reject()
+    finally:
+        for layout in layouts:
+            for column in layout.get("images", []):
+                for image in column:
+                    try:
+                        image.close()
+                    except Exception:
+                        pass
 
 
 # ==================== 账号追踪仪表盘 ====================
