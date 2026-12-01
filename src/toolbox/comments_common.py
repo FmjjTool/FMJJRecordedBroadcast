@@ -8,26 +8,284 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
 import re
+import secrets
+import stat
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-
-import requests
+from time import monotonic
+from urllib.parse import urlsplit
 
 from toolbox.output_privacy import (
     MAX_TEXT_BYTES, PrivacyError, clean_text, public_payload,
 )
 
+_MAX_COMMENT_IMAGE_BYTES = 8 * 1024 * 1024
+_MAX_COMMENT_TOTAL_IMAGE_BYTES = 64 * 1024 * 1024
+_MAX_COMMENT_IMAGE_PIXELS = 16_777_216
+_MAX_COMMENT_IMAGES = 256
+_MIN_COMMENT_IMAGE_BYTES = 500
+_COMMENT_IMAGE_FORMATS = {"jpeg", "png", "webp"}
+_SAFE_COMPONENT = re.compile(r'^[^\x00-\x1f\x7f/\\:<>"|?*]{1,180}$')
+_PLATFORM_BY_MODULE = {
+    "douyin_comments": "douyin",
+    "bili_comments": "bili",
+    "weibo_comments": "weibo",
+}
 
-def _http_img(be, url: str):
+
+def _reject() -> None:
+    raise PrivacyError("评论导出格式或资源限制校验失败") from None
+
+
+def _platform(be) -> str:
+    return _PLATFORM_BY_MODULE.get(
+        str(getattr(be, "__name__", "")).rsplit(".", 1)[-1], "")
+
+
+def _safe_component(value: object) -> str:
+    text = str(value or "")
+    if (not _SAFE_COMPONENT.fullmatch(text) or text in {".", ".."}
+            or text.endswith((".", " "))):
+        _reject()
+    return text
+
+
+class _LegacyCapability:
+    """Bounded desktop compatibility sink when no Web task capability exists."""
+
+    def __init__(self, root: Path):
+        self.root = Path(root).absolute()
+        self.total = 0
+        self.entries = 0
+        self.failed = False
+        self._owned = {}
+        self._dirs = {}
+
+    def checkpoint(self):
+        if self.failed:
+            _reject()
+
+    def _path(self, value, *, missing=False):
+        self.checkpoint()
+        path = Path(value).absolute()
+        try:
+            path.relative_to(self.root)
+        except ValueError:
+            self.failed = True
+            _reject()
+        for current in (*reversed(path.parents), path):
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                if missing:
+                    continue
+                self.failed = True
+                _reject()
+            if (stat.S_ISLNK(info.st_mode)
+                    or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))
+                    or (stat.S_ISREG(info.st_mode) and info.st_nlink != 1)
+                    or (current != path and not stat.S_ISDIR(info.st_mode))):
+                self.failed = True
+                _reject()
+        return path
+
+    def mkdir(self, value):
+        path = self._path(value, missing=True)
+        pending = []
+        current = path
+        while not current.exists():
+            pending.append(current)
+            current = current.parent
+        for item in reversed(pending):
+            self.entries += 1
+            if self.entries > 4096:
+                self.failed = True
+                _reject()
+            try:
+                item.mkdir()
+                info = item.lstat()
+                self._dirs[item] = (info.st_dev, info.st_ino)
+            except FileExistsError:
+                pass
+            except OSError:
+                self.failed = True
+                _reject()
+        return self._path(path)
+
+    def mkdir_exclusive(self, value):
+        path = self._path(value, missing=True)
+        self.mkdir(path.parent)
+        self.entries += 1
+        try:
+            path.mkdir()
+            info = path.lstat()
+            self._dirs[path] = (info.st_dev, info.st_ino)
+            return path
+        except OSError:
+            self.failed = True
+            _reject()
+
+    def open(self, value, *, max_bytes=32 * 1024 * 1024):
+        path = self._path(value, missing=True)
+        self.mkdir(path.parent)
+        self.entries += 1
+        try:
+            raw = open(path, "xb", buffering=0)
+            info = path.lstat()
+            self._owned[path] = (info.st_dev, info.st_ino)
+            return _LegacySink(self, raw, path, max_bytes, info)
+        except OSError:
+            self.failed = True
+            _reject()
+
+    def replace(self, source, target, *, overwrite=True):
+        source = self._path(source)
+        target = self._path(target, missing=True)
+        if target.exists():
+            self.failed = True
+            _reject()
+        identity = self._owned.get(source)
+        try:
+            info = source.lstat()
+            if identity != (info.st_dev, info.st_ino):
+                raise OSError
+            os.replace(source, target)
+            self._owned.pop(source, None)
+            self._owned[target] = identity
+        except OSError:
+            self.failed = True
+            _reject()
+
+    def remove_owned(self, value):
+        path = Path(value).absolute()
+        identity = self._owned.get(path)
+        if identity is None:
+            return
+        try:
+            info = path.lstat()
+            if (info.st_dev, info.st_ino) == identity and info.st_nlink == 1:
+                path.unlink()
+                self._owned.pop(path, None)
+        except OSError:
+            self.failed = True
+
+    def remove_tree_owned(self, value):
+        root = Path(value).absolute()
+        for path in list(self._owned):
+            if path.is_relative_to(root):
+                self.remove_owned(path)
+        for path in sorted((p for p in self._dirs if p.is_relative_to(root)),
+                           key=lambda p: len(p.parts), reverse=True):
+            try:
+                path.rmdir()
+                self._dirs.pop(path, None)
+            except OSError:
+                pass
+
+
+class _LegacySink:
+    def __init__(self, owner, raw, path, maximum, info):
+        self.owner, self.raw, self.path, self.maximum = owner, raw, path, maximum
+        self.identity = info.st_dev, info.st_ino
+        self.size = 0
+        self.closed = False
+
+    def write(self, data):
+        self.owner.checkpoint()
+        view = memoryview(data).cast("B")
+        end = self.size + view.nbytes
+        if end > self.maximum or self.owner.total + view.nbytes > 512 * 1024 * 1024:
+            self.owner.failed = True
+            _reject()
+        self.owner.total += view.nbytes
+        self.raw.write(view)
+        self.raw.flush()
+        self.size = end
+        return view.nbytes
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            self.raw.close()
+
+    def flush(self):
+        self.owner.checkpoint()
+        if self.closed:
+            self.owner.failed = True
+            _reject()
+        try:
+            self.raw.flush()
+        except Exception:
+            self.owner.failed = True
+            _reject()
+        self.owner.checkpoint()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.close()
+
+
+def _safe_image_url(url: str) -> bool:
+    """Only allow anonymous HTTPS URLs; host policy is enforced by transport."""
+    if type(url) is not str or not 1 <= len(url) <= 8192:
+        return False
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return False
+    if (parsed.username is not None or parsed.password is not None
+            or parsed.fragment or any(ord(c) <= 32 for c in url)):
+        return False
+    return True
+
+
+def _read_comment_image(url: str, *, platform: str, output=None) -> bytes | None:
+    if not _safe_image_url(url):
+        return None
+    try:
+        from toolbox.recording_cover_http import fetch_cover
+        payload = fetch_cover(
+            url, platform=platform, deadline=monotonic() + 12.0,
+            cancelled=(output.checkpoint if output is not None else None))
+        if not payload or len(payload) < _MIN_COMMENT_IMAGE_BYTES \
+                or len(payload) > _MAX_COMMENT_IMAGE_BYTES:
+            return None
+        from PIL import Image
+        with Image.open(io.BytesIO(payload)) as image:
+            if str(getattr(image, "format", "") or "").lower() not in _COMMENT_IMAGE_FORMATS:
+                return None
+            if image.width <= 0 or image.height <= 0 \
+                    or image.width * image.height > _MAX_COMMENT_IMAGE_PIXELS:
+                return None
+            image.load()
+        return payload
+    except Exception:
+        if output is not None and getattr(output, "failed", False):
+            raise
+        return None
+
+
+def _http_img(be, url: str, output=None):
     """下载并打开图片；失败返回 None。"""
     try:
-        r = requests.get(url, headers=be.IMG_HEADERS, timeout=20)
-        if r.status_code == 200 and len(r.content) > 500:
-            from PIL import Image, ImageOps
-            import io
-            return ImageOps.exif_transpose(Image.open(io.BytesIO(r.content))).convert("RGB")
+        payload = _read_comment_image(url, platform=_platform(be), output=output)
+        if payload is None:
+            return None
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(payload)) as source:
+            return ImageOps.exif_transpose(source).convert("RGB").copy()
     except Exception:
+        if output is not None and getattr(output, "failed", False):
+            raise
         pass
     return None
 
@@ -106,6 +364,8 @@ def _raw_text_data(be, comments):
             for url in be.image_urls(comment):
                 if type(url) is not str or len(url) > MAX_TEXT_BYTES:
                     raise PrivacyError("评论文本导出格式或资源限制校验失败")
+                if len(jobs) >= _MAX_COMMENT_IMAGES:
+                    raise PrivacyError("评论导出图片数量超过上限")
                 ext = ".jpg"
                 match = re.search(r"\.(jpe?g|png|webp|gif)(?:[?~]|$)", url, re.I)
                 if match:
@@ -124,18 +384,23 @@ def _raw_text_summary(lines, comments, images, downloaded):
 
 
 def save_raw(be, comments: list, out_dir: Path, progress=None,
-             task_event=None, threads: int = 4) -> dict:
+             task_event=None, threads: int = 4, *, output=None) -> dict:
     """保存原始数据：comments.json / comments.txt / images/。返回统计。
 
     评论图片并发下载（threads 控制并发数）；task_event 可选 → 下载浮窗
     进度（plan/start/done 协议，与 DownloadPanel 一致，任意线程可调）。
     """
+    cap = output or _LegacyCapability(Path(out_dir).absolute().parent)
     raw_json, lines, planned = _raw_text_data(be, comments)
-    jobs = [(url, out_dir / "images" / name) for url, name in planned]
-    (out_dir / "images").mkdir(parents=True, exist_ok=True)
-    (out_dir / "comments.json").write_text(
-        raw_json, encoding="utf-8", newline="")
+    out_dir = Path(out_dir).absolute()
+    cap.mkdir(out_dir)
+    stage = cap.mkdir_exclusive(out_dir / (".comments-" + secrets.token_hex(8)))
+    image_dir = stage / "images"
+    cap.mkdir(image_dir)
+    jobs = [(url, image_dir / name) for url, name in planned]
     n_img = len(jobs)
+    downloaded_bytes = 0
+    lock = threading.Lock()
 
     def _evt(*event):
         if task_event is not None:
@@ -149,61 +414,80 @@ def save_raw(be, comments: list, out_dir: Path, progress=None,
     def _fetch(job):
         u, path = job
         _evt("start", path.name)
-        ok = False
-        try:
-            r = requests.get(u, headers=be.IMG_HEADERS, timeout=30)
-            if r.status_code == 200 and len(r.content) > 1000:
-                path.write_bytes(r.content)
-                ok = True
-        except Exception:
-            pass
-        _evt("done", path.name, ok)
-        return ok
+        nonlocal downloaded_bytes
+        cap.checkpoint()
+        payload = _read_comment_image(u, platform=_platform(be), output=cap)
+        if payload is not None:
+            with lock:
+                if downloaded_bytes + len(payload) > _MAX_COMMENT_TOTAL_IMAGE_BYTES:
+                    _reject()
+                downloaded_bytes += len(payload)
+        _evt("done", path.name, payload is not None)
+        return path, payload
 
-    n_dl = 0
-    if threads > 1 and n_img > 1:
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=threads) as ex:
-            futs = [ex.submit(_fetch, j) for j in jobs]
-            for i, fut in enumerate(futs):
-                if fut.result():
-                    n_dl += 1
-                if progress and (i + 1) % 5 == 0:
-                    progress(f"图片 {n_dl}/{i + 1}", i + 1, n_img)
-    else:
-        for i, job in enumerate(jobs):
-            if _fetch(job):
+    try:
+        _evt("plan", "parallel", n_img, max(1, min(int(threads or 1), 8)))
+        worker_count = max(1, min(int(threads or 1), 8))
+        if jobs and worker_count > 1:
+            with ThreadPoolExecutor(max_workers=min(worker_count, len(jobs))) as ex:
+                results = [future.result() for future in
+                           [ex.submit(_fetch, job) for job in jobs]]
+        else:
+            results = [_fetch(job) for job in jobs]
+        cap.checkpoint()
+        with cap.open(stage / "comments.json", max_bytes=MAX_TEXT_BYTES) as sink:
+            sink.write(raw_json.encode("utf-8"))
+        n_dl = 0
+        for i, (path, payload) in enumerate(results, 1):
+            cap.checkpoint()
+            if payload is not None:
+                with cap.open(path, max_bytes=_MAX_COMMENT_IMAGE_BYTES) as sink:
+                    sink.write(payload)
                 n_dl += 1
-            if progress and (i + 1) % 5 == 0:
-                progress(f"图片 {n_dl}/{i + 1}", i + 1, n_img)
-
-    (out_dir / "comments.txt").write_text(
-        _raw_text_summary(lines, len(comments), n_img, n_dl),
-        encoding="utf-8", newline="")
-    return {"comments": len(comments), "images": n_img, "downloaded": n_dl}
+            if progress and (i % 5 == 0 or i == n_img):
+                progress(f"图片 {n_dl}/{i}", i, n_img)
+        summary = _raw_text_summary(lines, len(comments), n_img, n_dl)
+        with cap.open(stage / "comments.txt", max_bytes=MAX_TEXT_BYTES) as sink:
+            sink.write(summary.encode("utf-8"))
+        cap.mkdir(out_dir / "images")
+        targets = [(stage / "comments.json", out_dir / "comments.json"),
+                   (stage / "comments.txt", out_dir / "comments.txt")]
+        targets.extend((path, out_dir / "images" / path.name)
+                       for path, payload in results if payload is not None)
+        for source, target in targets:
+            if target.exists():
+                _reject()
+            cap.replace(source, target, overwrite=True)
+        cap.remove_tree_owned(stage)
+        return {"comments": len(comments), "images": n_img, "downloaded": n_dl}
+    except BaseException:
+        cap.remove_tree_owned(stage)
+        raise
 
 
 # ==================== 导出长图（PIL） ====================
 
 def export_comments_png(be, comments: list, meta: dict, out_path: Path,
-                        progress=None) -> Path:
+                        progress=None, *, output=None) -> Path:
     """评论列表导出为 1080 px 长图；绘制统一走 toolbox.image_render。
 
     meta: {platform, video_desc, filter_desc, stats}（页头信息）。
     评论图片与头像在这里下载；渲染阶段不再发网络请求。超过 20000 px 自动分页。
     """
     from toolbox import image_render
+    cap = output or _LegacyCapability(Path(out_path).absolute().parent)
+    cap.checkpoint()
 
     items = []
     for idx, c in enumerate(comments):
         images = [im for u in be.image_urls(c)[:9]
-                  if (im := _http_img(be, u)) is not None]
+                  if (im := _http_img(be, u, cap)) is not None]
         items.append({
-            "avatar": _http_img(be, be.avatar_url(c)),
-            "user": be.comment_user(c),
+            "avatar": _http_img(be, be.avatar_url(c), cap),
+            "user": clean_text(be.comment_user(c)),
             "likes": be.comment_likes(c),
-            "text": be.comment_text(c),
-            "extra": be.comment_extra(c),
+            "text": clean_text(be.comment_text(c)),
+            "extra": clean_text(be.comment_extra(c)),
             "images": images,
         })
         if progress and (idx + 1) % 5 == 0:
@@ -221,8 +505,9 @@ def export_comments_png(be, comments: list, meta: dict, out_path: Path,
         parts.append(f"筛选：{meta['filter_desc']}")
     subtitle = " · ".join(parts)
 
+    cap.mkdir(Path(out_path).absolute().parent)
     path = image_render.render_comment_feed(
-        title, subtitle, items, out_path, source=title)
+        title, subtitle, items, out_path, source=title, output=cap)
     if progress:
         progress("导出完成", 1, 1)
     return Path(path)
