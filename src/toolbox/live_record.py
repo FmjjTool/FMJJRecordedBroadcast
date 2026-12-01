@@ -1388,6 +1388,7 @@ class RecordManager:
         self._retry = {}       # key -> {"count": n, "next": ts}
         self._resume = {}      # key -> {"path": .., "offset_ms": ..}（TS 续录）
         self._timelines = {}   # key -> TimelineRecorder（P1 时间轴锚点）
+        self._cover_jobs = {}  # key -> 直播封面 CoverJob（按录制代次绑定）
         self._lock = threading.RLock()
         self._thread = None
         self._stop = threading.Event()
@@ -1803,14 +1804,15 @@ class RecordManager:
             a._record_serial = getattr(a, "_record_serial", 0) + 1
             self._tasks[a.key] = task
             self._task_info[a.key] = {"kind": kind, "out": path}
+            cover_serial = a._record_serial
             a.recording = True
             a.rec_state = "录制中"
             a.elapsed = 0
             if info.get("quality"):
                 a.quality_label = info["quality"]
-            # 录播姬的「保存直播封面」：开录时把封面存到该主播目录（失败不影响录制）
+            # 录播姬的「保存直播封面」：绑定本次 task/serial，失败不影响录制。
             if info.get("cover") and self.settings.get("save_cover", True):
-                self._save_cover(info["cover"], outdir, base)
+                self._submit_cover(a, task, cover_serial, info["cover"], outdir, base)
             # 录播姬的「弹幕录制」：和视频同名，B站 XML / 抖音 JSONL
             self._notify_record_state(a, True)
             if self.settings.get("save_danmaku") or self.settings.get("render_danmaku"):
@@ -1855,24 +1857,50 @@ class RecordManager:
             except Exception:
                 pass
 
-    @staticmethod
-    def _save_cover(url, outdir, base):
-        def work():
-            try:
-                import httpx
-                r = httpx.get(url, timeout=15, follow_redirects=True,
-                              headers={"User-Agent": UA})
-                if r.status_code == 200 and r.content:
-                    with open(os.path.join(outdir, base + "_封面.jpg"), "wb") as f:
-                        f.write(r.content)
-            except Exception:
-                pass
+    def _submit_cover(self, a, task, serial, url, outdir, base):
+        try:
+            from toolbox.recording_cover import submit_cover
+        except Exception:
+            self.emit("「%s」封面保存不可用（不影响视频）" % (a.name or a.room), "warn")
+            return None
 
-        threading.Thread(target=work, daemon=True).start()
+        def is_current():
+            return (self._tasks.get(a.key) is task
+                    and getattr(a, "_record_serial", 0) == serial
+                    and bool(a.recording))
+
+        def on_result(job):
+            with self._lock:
+                if self._cover_jobs.get(a.key) is job:
+                    self._cover_jobs.pop(a.key, None)
+            if job.code == "saved":
+                self.emit("「%s」封面已保存" % (a.name or a.room), "info")
+            elif job.code not in {"exists", "cancelled"}:
+                self.emit("「%s」封面保存失败（%s）" % (a.name or a.room, job.code), "warn")
+
+        try:
+            job = submit_cover(url, outdir, base, platform=a.platform,
+                               publication_lock=self._lock, is_current=is_current,
+                               on_result=on_result)
+        except Exception:
+            job = None
+        if job is not None:
+            with self._lock:
+                if not job.done.is_set():
+                    self._cover_jobs[a.key] = job
+                elif self._cover_jobs.get(a.key) is job:
+                    self._cover_jobs.pop(a.key, None)
+        return job
 
     def stop_record(self, a, reason=""):
         with self._lock:
             a._record_serial = getattr(a, "_record_serial", 0) + 1
+            cover_job = self._cover_jobs.pop(a.key, None)
+            if cover_job is not None:
+                try:
+                    cover_job.cancel()
+                except Exception:
+                    pass
             task = self._tasks.pop(a.key, None)
             info = self._task_info.pop(a.key, {})
             if task is not None:
@@ -1997,6 +2025,12 @@ class RecordManager:
                     or self._tasks.get(a.key) is not task):
                 return
             self._tasks.pop(a.key, None)
+            cover_job = self._cover_jobs.pop(a.key, None)
+            if cover_job is not None:
+                try:
+                    cover_job.cancel()
+                except Exception:
+                    pass
             err = getattr(task, "error", "") or ""
             a.elapsed = task.elapsed()
             self._stop_danmaku(a.key)
