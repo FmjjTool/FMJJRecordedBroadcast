@@ -4,6 +4,7 @@ import os
 import sys
 import tempfile
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from dataclasses import dataclass, field
@@ -72,6 +73,31 @@ def get_config_dir_readonly() -> Path:
     appdata = os.environ.get("APPDATA")
     base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
     return base / "FengMingToolbox" / "config"
+
+
+@contextmanager
+def open_config_readonly_snapshot(probe):
+    """专用安全只读入口；位置规则归 owner，原生打开与生命周期由 probe 负责。
+
+    此入口不解析路径、不探测文件系统、不创建目录或文件。probe 必须在
+    名字解析阶段拒绝链接并持有验证句柄；仅明确的安装目录 ACL 拒绝允许
+    yield None 选择 AppData，缺失、共享冲突及未知失败必须抛出并阻断。
+    旧配置读写调用者不接入本入口。
+    """
+    if not callable(probe):
+        raise TypeError("只读配置入口需要显式原生 probe")
+    root = (Path(sys.executable).parent if getattr(sys, "frozen", False)
+            else Path(__file__).parent.parent.parent)
+    with probe(root / "config", require_writable=True) as snapshot:
+        if snapshot is not None:
+            yield snapshot
+            return
+        appdata = os.environ.get("APPDATA")
+        base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+        with probe(base / "FengMingToolbox" / "config", require_writable=False) as fallback:
+            if fallback is None:
+                raise ValueError("config_unavailable")
+            yield fallback
 
 
 def performance_auto_start_readonly() -> bool:

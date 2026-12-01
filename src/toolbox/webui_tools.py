@@ -2303,32 +2303,634 @@ def migrate_overview() -> dict:
 
 
 def migrate_scan() -> dict:
-    """扫描工作目录下可迁移的日期文件夹（名称、日期、文件数、大小）。"""
+    """只读、有界地观察目录与同路径冲突；返回值不是迁移执行计划。"""
+    from contextlib import ExitStack
     from toolbox.date_folders import is_date_folder
 
-    root = _work_root()
-    if root is None:
-        raise ValueError("尚未设置工作目录，请先在桌面端全局设置中配置")
-    rows = []
+    scan = {"deadline": time.monotonic() + _MIGRATE_SCAN_SECONDS,
+            "scanned_entries": 0, "skipped": 0, "errors": [],
+            "scan_complete": True, "folders_complete": True,
+            "conflicts_complete": True, "conflicts_total": 0,
+            "conflicts_truncated": False, "limited": False,
+            "source_ready": False, "target_ready": False,
+            "source_label": "", "target_label": ""}
+    result = {"folders": [], "total": 0, "today": today_str(), "conflicts": [],
+              "note": "预检只读取目录与元数据；同路径冲突不表示内容相同，观察结果不能作为执行计划。"}
     try:
-        names = sorted(os.listdir(root))
-    except OSError as exc:
-        raise ValueError(f"无法读取工作目录: {exc}") from exc
-    today = today_str()
-    for name in names:
-        if not is_date_folder(name):
-            continue
-        files, size = _folder_stats_deep(root / name)
-        rows.append({
-            "folder": name,
-            "date": _folder_date_text(name),
-            "files": files,
-            "size": size,
-            "is_today": name[:8] == today,
-        })
-    return {"folders": rows, "total": len(rows),
-            "today": today,
-            "note": "默认勾选当天；迁移按文件级合并，同名跳过计重复。"}
+        native = _migrate_native()
+        with ExitStack() as stack:
+            cfg, config_snapshot = stack.enter_context(_migrate_config_snapshot(native, scan))
+            try:
+                root = _migrate_path(cfg[0])
+                root_info = stack.enter_context(_migrate_lock_chain(native, root, scan))
+                scan.update(source_ready=True, source_label=root.name or root.drive)
+            except (OSError, ValueError):
+                _migrate_mark(scan, "source_unavailable")
+                root = None
+            try:
+                target = _migrate_path(cfg[1])
+                target_info = stack.enter_context(_migrate_lock_chain(native, target, scan))
+                if (root is not None and root_info["volume"] == target_info["volume"]
+                        and os.path.commonpath([root_info["native_path"], target_info["native_path"]]) in (
+                        root_info["native_path"], target_info["native_path"])):
+                    _migrate_mark(scan, "nested_roots")
+                    target = None
+                else:
+                    scan.update(target_ready=True, target_label=target.name or target.drive)
+            except (OSError, ValueError):
+                _migrate_mark(scan, "target_unavailable")
+                target = None
+            if root is not None:
+                try:
+                    entries = _migrate_entries(native, root_info, scan)
+                    root_count = 0
+                    while _migrate_budget(scan, root_count, _MIGRATE_MAX_ROOT_ENTRIES,
+                                          "root_entry_budget"):
+                        try:
+                            entry = next(entries)
+                        except StopIteration:
+                            break
+                        root_count += 1
+                        scan["scanned_entries"] += 1
+                        name = entry["name"]
+                        if not is_date_folder(name):
+                            continue
+                        if len(result["folders"]) >= _MAX_MIGRATE_FOLDERS:
+                            _migrate_mark(scan, "folder_budget", limited=True)
+                            scan["folders_complete"] = False
+                            break
+                        row = {"folder": name, "date": _folder_date_text(name),
+                               "files": 0, "size": 0, "is_today": name[:8] == result["today"],
+                               "stats_complete": True, "conflicts": 0,
+                               "conflicts_complete": target is not None}
+                        if _migrate_visit(native, root / name,
+                                          target / name if target is not None else None,
+                                          (), row, scan, result["conflicts"], top=True,
+                                          source_parent=root_info, target_parent=target_info if target is not None else None,
+                                          expected=entry):
+                            result["folders"].append(row)
+                    else:
+                        scan["folders_complete"] = False
+                    if _migrate_info(native, root_info["handle"])["modified"] != root_info["modified"]:
+                        _migrate_mark(scan, "directory_changed")
+                        scan["folders_complete"] = False
+                except (OSError, ValueError):
+                    _migrate_mark(scan, "entry_unreadable_or_changed")
+                    scan["folders_complete"] = False
+            else:
+                scan["folders_complete"] = False
+        # Recheck only through the same safe owner context. The legacy locator
+        # follows paths and is never called by this preflight.
+        from toolbox.config_manager import open_config_readonly_snapshot
+        with open_config_readonly_snapshot(
+                lambda directory, **kwargs: _migrate_owner_probe(native, scan, directory, **kwargs)) as current:
+            if (os.path.normcase(str(current[1])) != os.path.normcase(str(config_snapshot["path"]))
+                    or any(current[0][key] != value for key, value in config_snapshot["identity"].items())):
+                _migrate_mark(scan, "config_changed")
+    except (OSError, ValueError) as exc:
+        reason = str(exc)
+        _migrate_mark(scan, reason if reason in {"native_unavailable", "config_invalid",
+                                               "config_unavailable", "unsafe_config_path"}
+                      else "entry_unreadable_or_changed")
+        scan["folders_complete"] = False
+    result["folders"].sort(key=lambda row: row["folder"])
+    result["conflicts"].sort(key=lambda row: (row["folder"], row["name"]))
+    result["total"] = len(result["folders"])
+    return _migrate_finish(result, scan)
+
+
+# Migration-only read boundary. No helpers below are used by the existing run,
+# other toolbox cores, configuration owner, or calendar; no executable handles
+# or paths are exposed in the observation DTO.
+_MIGRATE_SCAN_SECONDS = 4.0
+_MIGRATE_MAX_ROOT_ENTRIES = 4000
+_MIGRATE_MAX_SCAN_ENTRIES = 20000
+_MIGRATE_MAX_DEPTH = 32
+_MIGRATE_MAX_ANCESTORS = 64
+_MIGRATE_MAX_CONFLICTS = 500
+_MIGRATE_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_MIGRATE_MAX_CONFIG_BYTES = 2 * 1024 * 1024
+
+
+def _migrate_component(name: str) -> bool:
+    return (type(name) is str and 0 < len(name) <= 255
+            and len(name.encode("utf-8", errors="surrogatepass")) <= 1024
+            and name not in {".", ".."} and not name.endswith((" ", "."))
+            and not any(ord(ch) < 32 or ch in '\\/:*?"<>|'
+                        or 0xD800 <= ord(ch) <= 0xDFFF for ch in name)
+            and not re.fullmatch(r"(?i)(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:\..*)?", name))
+
+
+def _migrate_path(text) -> Path:
+    if (type(text) is not str or not text.strip() or len(text) > 32000
+            or not re.match(r"^[A-Za-z]:[\\/]", text.strip())):
+        raise ValueError("unsafe_entry")
+    text = text.strip()
+    if any(not _migrate_component(part) for part in re.split(r"[\\/]", text[3:]) if part):
+        raise ValueError("unsafe_entry")
+    path = Path(os.path.normpath(text))
+    if len(path.parts) > _MIGRATE_MAX_ANCESTORS:
+        raise ValueError("depth_budget")
+    return path
+
+
+def _migrate_native():
+    if os.name != "nt":
+        raise ValueError("native_unavailable")
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class Info(ctypes.Structure):
+            _fields_ = [("attributes", wintypes.DWORD), ("created", wintypes.FILETIME),
+                        ("accessed", wintypes.FILETIME), ("modified", wintypes.FILETIME),
+                        ("volume", wintypes.DWORD), ("size_high", wintypes.DWORD),
+                        ("size_low", wintypes.DWORD), ("links", wintypes.DWORD),
+                        ("index_high", wintypes.DWORD), ("index_low", wintypes.DWORD)]
+
+        class Identity(ctypes.Structure):
+            _fields_ = [("volume", ctypes.c_ulonglong), ("identifier", ctypes.c_ubyte * 16)]
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("created", ctypes.c_longlong), ("accessed", ctypes.c_longlong),
+                        ("modified", ctypes.c_longlong), ("changed", ctypes.c_longlong),
+                        ("attributes", wintypes.DWORD)]
+
+        class Unicode(ctypes.Structure):
+            _fields_ = [("length", wintypes.USHORT), ("maximum", wintypes.USHORT),
+                        ("buffer", wintypes.LPWSTR)]
+
+        class Attributes(ctypes.Structure):
+            _fields_ = [("length", wintypes.ULONG), ("root", wintypes.HANDLE),
+                        ("name", ctypes.POINTER(Unicode)), ("attributes", wintypes.ULONG),
+                        ("security", ctypes.c_void_p), ("quality", ctypes.c_void_p)]
+
+        class Status(ctypes.Union):
+            _fields_ = [("code", wintypes.LONG), ("pointer", ctypes.c_void_p)]
+
+        class IoStatus(ctypes.Structure):
+            _fields_ = [("status", Status), ("information", ctypes.c_size_t)]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        signatures = (
+            ("GetFileInformationByHandle", [wintypes.HANDLE, ctypes.POINTER(Info)], wintypes.BOOL),
+            ("GetFileInformationByHandleEx", [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                              wintypes.DWORD], wintypes.BOOL),
+            ("GetFinalPathNameByHandleW", [wintypes.HANDLE, wintypes.LPWSTR,
+                                          wintypes.DWORD, wintypes.DWORD], wintypes.DWORD),
+            ("GetFileType", [wintypes.HANDLE], wintypes.DWORD),
+            ("QueryDosDeviceW", [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD], wintypes.DWORD),
+            ("GetVolumeInformationByHandleW", [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD,
+                                                ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+                                                ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR,
+                                                wintypes.DWORD], wintypes.BOOL),
+            ("ReadFile", [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD,
+                           ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p], wintypes.BOOL),
+            ("CloseHandle", [wintypes.HANDLE], wintypes.BOOL))
+        for name, arguments, restype in signatures:
+            function = getattr(kernel, name)
+            function.argtypes, function.restype = arguments, restype
+        ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+        ntdll.NtCreateFile.argtypes = [ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD,
+                                     ctypes.POINTER(Attributes), ctypes.POINTER(IoStatus),
+                                     ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+                                     wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        ntdll.NtCreateFile.restype = wintypes.LONG
+        ntdll.NtQueryInformationFile.argtypes = [wintypes.HANDLE, ctypes.POINTER(IoStatus),
+                                                ctypes.c_void_p, wintypes.ULONG, ctypes.c_int]
+        ntdll.NtQueryInformationFile.restype = wintypes.LONG
+        return ctypes, kernel, Info, Identity, wintypes, ntdll, Unicode, Attributes, IoStatus, Basic
+    except Exception:
+        raise ValueError("native_unavailable") from None
+
+
+def _migrate_info(native, handle) -> dict:
+    ctypes, kernel, Info, Identity, _ = native[:5]
+    info, identity, basic = Info(), Identity(), native[9]()
+    if (kernel.GetFileType(handle) != 1
+            or not kernel.GetFileInformationByHandle(handle, ctypes.byref(info))
+            or not kernel.GetFileInformationByHandleEx(handle, 18, ctypes.byref(identity), ctypes.sizeof(identity))
+            or not kernel.GetFileInformationByHandleEx(handle, 0, ctypes.byref(basic), ctypes.sizeof(basic))):
+        raise ValueError("entry_unreadable_or_changed")
+    buffer = ctypes.create_unicode_buffer(32768)
+    length = kernel.GetFinalPathNameByHandleW(handle, buffer, 32768, 0)
+    if not 0 < length < 32768 or not re.match(r"^\\\\\?\\[A-Za-z]:\\", buffer.value):
+        raise ValueError("unsafe_entry")
+    dos_path = os.path.normcase(os.path.normpath(buffer.value[4:]))
+    length = kernel.GetFinalPathNameByHandleW(handle, buffer, 32768, 2)
+    if not 0 < length < 32768 or not re.match(r"^\\Device\\HarddiskVolume[1-9][0-9]*\\", buffer.value):
+        raise ValueError("unsafe_entry")
+    return {"path": dos_path, "native_path": os.path.normcase(os.path.normpath(buffer.value)),
+            "volume": int(identity.volume), "id": bytes(identity.identifier).hex(),
+            "attributes": int(info.attributes), "links": int(info.links),
+            "type": "directory" if info.attributes & 0x10 else "file",
+            "size": (int(info.size_high) << 32) | int(info.size_low),
+            "created": int(basic.created), "changed": int(basic.changed),
+            "modified": (int(info.modified.dwHighDateTime) << 32) | int(info.modified.dwLowDateTime)}
+
+
+def _migrate_volume(native, anchor):
+    ctypes, kernel = native[:2]
+    buffer = ctypes.create_unicode_buffer(1024)
+    count = kernel.QueryDosDeviceW(anchor[:2], buffer, 1024)
+    names = buffer[:count].split("\0") if 0 < count <= 1024 else []
+    names = [name for name in names if name]
+    if len(names) != 1 or not re.fullmatch(r"\\Device\\HarddiskVolume[1-9][0-9]*", names[0]):
+        raise ValueError("unsafe_entry")
+    return {"drive": os.path.normcase(anchor), "device": os.path.normcase(names[0])}
+
+
+@contextmanager
+def _migrate_lock(native, path: Path, scan: dict, *, directory=None, read=False,
+                  parent=None, volume=None, permission=0, expected=None, share=1):
+    ctypes, kernel = native[:2]
+    ntdll, Unicode, Attributes, IoStatus = native[5:9]
+    if time.monotonic() >= scan["deadline"]:
+        _migrate_mark(scan, "time_budget", limited=True)
+        raise ValueError("time_budget")
+    if parent is None:
+        if path != Path(path.anchor):
+            raise ValueError("unsafe_entry")
+        volume = volume or _migrate_volume(native, path.anchor)
+        name = volume["device"] + "\\"
+        expected_native = os.path.normcase(os.path.normpath(name))
+        parent_handle = None
+    else:
+        if not _migrate_component(path.name):
+            raise ValueError("unsafe_entry")
+        name = path.name
+        volume = parent["mapping"]
+        expected_native = os.path.normcase(os.path.normpath(parent["native_path"] + "\\" + name))
+        parent_handle = parent["handle"]
+    encoded = name.encode("utf-16-le")
+    if not encoded or len(encoded) > 65532:
+        raise ValueError("unsafe_entry")
+    buffer = ctypes.create_unicode_buffer(name)
+    unicode = Unicode(len(encoded), len(encoded) + 2, ctypes.cast(buffer, native[4].LPWSTR))
+    attributes = Attributes(ctypes.sizeof(Attributes), parent_handle, ctypes.pointer(unicode),
+                            0x1040, None, None)  # OBJ_DONT_REPARSE | OBJ_CASE_INSENSITIVE
+    io = IoStatus()
+    opened = native[4].HANDLE()
+    options = 0x20 | (1 if directory is True else 0x40 if directory is False else 0)
+    status = int(ntdll.NtCreateFile(ctypes.byref(opened), 0x100081 | permission,
+                                   ctypes.byref(attributes), ctypes.byref(io), None,
+                                   0, share, 1, options, None, 0)) & 0xFFFFFFFF
+    handle = opened.value
+    if status != 0 or io.status.code != 0 or io.information != 1 or handle in (None, 0, ctypes.c_void_p(-1).value):
+        if handle not in (None, 0, ctypes.c_void_p(-1).value) and not kernel.CloseHandle(handle):
+            raise ValueError("entry_unreadable_or_changed")
+        if status in (0xC000000F, 0xC0000034, 0xC000003A):
+            raise FileNotFoundError
+        if status == 0xC0000022:
+            raise PermissionError(5, "entry_unreadable_or_changed")
+        raise ValueError("entry_unreadable_or_changed")
+    try:
+        info = _migrate_info(native, handle)
+        if (info["attributes"] & 0x400 or (info["type"] == "file" and info["links"] != 1)
+                or info["native_path"] != expected_native
+                or info["path"] != os.path.normcase(os.path.normpath(str(path)))
+                or (parent is not None and info["volume"] != parent["volume"])
+                or (directory is not None and (info["type"] == "directory") != directory)):
+            raise ValueError("unsafe_entry")
+        if expected is not None:
+            # NTFS directory index EOF is not the directory size returned by
+            # GetFileInformationByHandle. Only files have comparable sizes.
+            keys = ("id", "attributes", "created", "modified", "changed")
+            if info["type"] == "file":
+                keys += ("size",)
+            if any(info[key] != expected[key] for key in keys):
+                raise ValueError("entry_unreadable_or_changed")
+        if parent is None:
+            filesystem = ctypes.create_unicode_buffer(32)
+            serial, maximum, flags = native[4].DWORD(), native[4].DWORD(), native[4].DWORD()
+            if (not kernel.GetVolumeInformationByHandleW(handle, None, 0, ctypes.byref(serial),
+                    ctypes.byref(maximum), ctypes.byref(flags), filesystem, 32)
+                    or filesystem.value != "NTFS" or _migrate_volume(native, path.anchor) != volume):
+                raise ValueError("unsafe_entry")
+        info["handle"] = handle
+        info["mapping"] = volume
+        if permission & 0x02000000:  # MAXIMUM_ALLOWED: query only, never write.
+            access, query = native[4].DWORD(), IoStatus()
+            if (ntdll.NtQueryInformationFile(handle, ctypes.byref(query), ctypes.byref(access),
+                                             ctypes.sizeof(access), 8) != 0
+                    or query.status.code != 0 or query.information != ctypes.sizeof(access)
+                    or access.value & 0x100081 != 0x100081):
+                raise ValueError("entry_unreadable_or_changed")
+            info["access"] = int(access.value)
+        yield info
+        current = _migrate_info(native, handle)
+        if any(current[key] != info[key] for key in ("path", "native_path", "volume", "id", "attributes", "links",
+                                                     "created", "changed", "modified", "size")):
+            raise ValueError("directory_changed" if info["type"] == "directory" else "entry_unreadable_or_changed")
+        if parent is None and _migrate_volume(native, path.anchor) != volume:
+            raise ValueError("entry_unreadable_or_changed")
+    finally:
+        if not kernel.CloseHandle(handle):
+            raise ValueError("entry_unreadable_or_changed")
+
+
+@contextmanager
+def _migrate_lock_chain(native, path: Path, scan: dict, *, file=False, permission=0):
+    from contextlib import ExitStack
+
+    volume = _migrate_volume(native, path.anchor)
+    with ExitStack() as stack:
+        current = Path(path.anchor)
+        info = stack.enter_context(_migrate_lock(native, current, scan, directory=True, volume=volume))
+        for index, component in enumerate(path.parts[1:], 1):
+            current = current / component
+            leaf = file and index == len(path.parts) - 1
+            final = index == len(path.parts) - 1
+            info = stack.enter_context(_migrate_lock(native, current, scan, parent=info,
+                                                     directory=not leaf, read=leaf,
+                                                     permission=permission if final else 0))
+        yield info
+
+
+@contextmanager
+def _migrate_owner_probe(native, scan, directory, *, require_writable):
+    from contextlib import ExitStack
+
+    try:
+        directory = _migrate_path(str(directory))
+    except (OSError, ValueError):
+        raise ValueError("unsafe_config_path") from None
+    with ExitStack() as stack:
+        parent = stack.enter_context(_migrate_lock_chain(native, directory.parent, scan))
+        folder = stack.enter_context(_migrate_lock(native, directory, scan, parent=parent,
+                                                  directory=True,
+                                                  permission=0x02000000 if require_writable else 0,
+                                                  share=3))
+        if require_writable and not folder["access"] & 2:
+            # The OS reports the rights granted to this same held object.
+            # Opening/query errors never become a fallback decision.
+            yield None
+            return
+        path = directory / "config.json"
+        info = stack.enter_context(_migrate_lock(native, path, scan, parent=folder,
+                                                 directory=False, read=True))
+        yield info, path
+
+
+def _migrate_entries(native, directory, scan):
+    """Enumerate the verified directory handle; never re-open its DOS path."""
+    import struct
+
+    ctypes, kernel = native[:2]
+    first = True
+    returned = 0
+    seen = set()
+    while True:
+        if not _migrate_budget(scan):
+            raise ValueError("entry_unreadable_or_changed")
+        buffer = ctypes.create_string_buffer(65536)
+        if not kernel.GetFileInformationByHandleEx(directory["handle"], 20 if first else 19,
+                                                   buffer, len(buffer)):
+            if ctypes.get_last_error() == 18:  # ERROR_NO_MORE_FILES
+                return
+            raise ValueError("entry_unreadable_or_changed")
+        first = False
+        offset = 0
+        while True:
+            returned += 1
+            if returned > _MIGRATE_MAX_SCAN_ENTRIES + 2 or time.monotonic() >= scan["deadline"]:
+                _migrate_mark(scan, "scan_entry_budget" if returned > _MIGRATE_MAX_SCAN_ENTRIES + 2
+                              else "time_budget", limited=True)
+                raise ValueError("entry_unreadable_or_changed")
+            if offset + 88 > len(buffer):
+                raise ValueError("entry_unreadable_or_changed")
+            next_offset, _ = struct.unpack_from("<II", buffer, offset)
+            created, _, modified, changed, size, _ = struct.unpack_from("<qqqqqq", buffer, offset + 8)
+            attributes, name_length, _, tag = struct.unpack_from("<IIII", buffer, offset + 56)
+            if (not name_length or name_length % 2 or offset + 88 + name_length > len(buffer)
+                    or (next_offset and (next_offset % 8 or next_offset < 88 + name_length
+                                         or offset + next_offset > len(buffer)))):
+                raise ValueError("entry_unreadable_or_changed")
+            try:
+                name = buffer.raw[offset + 88:offset + 88 + name_length].decode("utf-16-le")
+            except UnicodeError:
+                raise ValueError("unsafe_entry") from None
+            if name not in (".", ".."):
+                key = os.path.normcase(name)
+                if key in seen or not _migrate_component(name) or size < 0:
+                    raise ValueError("unsafe_entry")
+                seen.add(key)
+                yield {"name": name, "id": buffer.raw[offset + 72:offset + 88].hex(),
+                       "attributes": attributes, "size": size, "created": created,
+                       "modified": modified, "changed": changed, "tag": tag}
+            if not next_offset:
+                break
+            offset += next_offset
+
+
+@contextmanager
+def _migrate_config_snapshot(native, scan: dict):
+    from toolbox.config_manager import open_config_readonly_snapshot
+
+    try:
+        with open_config_readonly_snapshot(
+                lambda directory, **kwargs: _migrate_owner_probe(native, scan, directory, **kwargs)) as snapshot:
+            info, path = snapshot
+            if info["size"] > _MIGRATE_MAX_CONFIG_BYTES:
+                raise ValueError("config_invalid")
+            ctypes, kernel, _, _, wintypes = native[:5]
+            buffer = ctypes.create_string_buffer(info["size"] + 1)
+            count = wintypes.DWORD()
+            if not kernel.ReadFile(info["handle"], buffer, info["size"] + 1, ctypes.byref(count), None):
+                raise ValueError("config_unavailable")
+            if count.value != info["size"]:
+                raise ValueError("config_invalid")
+            try:
+                text = buffer.raw[:count.value].decode("utf-8-sig")
+                depth = nodes = 0
+                quoted = escaped = False
+                for char in text:
+                    if quoted:
+                        if escaped:
+                            escaped = False
+                        elif char == "\\":
+                            escaped = True
+                        elif char == '"':
+                            quoted = False
+                    elif char == '"':
+                        quoted = True
+                    elif char in "[{":
+                        depth += 1
+                        nodes += 1
+                    elif char in "]}":
+                        depth -= 1
+                    elif char in ",:":
+                        nodes += 1
+                    if depth > 32 or nodes > 50000:
+                        raise ValueError
+                def pairs(items):
+                    result = {}
+                    for key, value in items:
+                        if key in result:
+                            raise ValueError
+                        result[key] = value
+                    return result
+                def invalid_constant(_):
+                    raise ValueError
+                def finite_float(value):
+                    import math
+                    number = float(value)
+                    if not math.isfinite(number):
+                        raise ValueError
+                    return number
+                data = json.loads(text, object_pairs_hook=pairs, parse_constant=invalid_constant,
+                                  parse_float=finite_float)
+                if type(data) is not dict or type(data.get("convert", {})) is not dict:
+                    raise ValueError
+                convert = data.get("convert", {})
+                source = data.get("work_dir", convert.get("work_dir", ""))
+                target = convert.get("migrate_target_dir", "")
+                if type(source) is not str or type(target) is not str:
+                    raise ValueError
+            except (ValueError, UnicodeError, RecursionError, OverflowError):
+                raise ValueError("config_invalid") from None
+            yield (source, target), {"path": path,
+                                    "identity": {key: info[key] for key in ("path", "native_path", "volume", "id",
+                                        "attributes", "links", "created", "changed", "modified", "size")}}
+    except FileNotFoundError:
+        raise ValueError("config_unavailable") from None
+
+
+def _migrate_mark(scan: dict, reason: str, *, limited=False, skipped=0, incomplete=True):
+    scan["scan_complete"] = scan["scan_complete"] and not incomplete
+    scan["conflicts_complete"] = False
+    scan["limited"] = scan["limited"] or limited
+    scan["skipped"] += skipped
+    if reason not in scan["errors"] and len(scan["errors"]) < 16:
+        scan["errors"].append(reason)
+
+
+def _migrate_budget(scan: dict, count=0, maximum=None, reason="scan_entry_budget") -> bool:
+    if time.monotonic() >= scan["deadline"]:
+        _migrate_mark(scan, "time_budget", limited=True)
+        return False
+    if scan["scanned_entries"] >= _MIGRATE_MAX_SCAN_ENTRIES:
+        _migrate_mark(scan, "scan_entry_budget", limited=True)
+        return False
+    if maximum is not None and count >= maximum:
+        _migrate_mark(scan, reason, limited=True)
+        return False
+    return True
+
+
+def _migrate_metadata(info: dict) -> dict:
+    try:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(info["modified"] / 10000000 - 11644473600))
+    except (ValueError, OverflowError, OSError):
+        raise ValueError("entry_unreadable_or_changed") from None
+    return {"type": info["type"], "size": info["size"] if info["type"] == "file" else None,
+            "mtime": stamp}
+
+
+def _migrate_visit(native, source, target, relative, row, scan, conflicts, *, top=False,
+                    source_parent=None, target_parent=None, expected=None):
+    from contextlib import ExitStack
+
+    if len(relative) > _MIGRATE_MAX_DEPTH or len("/".join(relative)) > 4096:
+        _migrate_mark(scan, "depth_budget", limited=True, skipped=1)
+        row["stats_complete"] = row["conflicts_complete"] = False
+        return True
+    try:
+        with ExitStack() as stack:
+            left = stack.enter_context(_migrate_lock(native, source, scan, parent=source_parent, expected=expected))
+            if top and left["type"] != "directory":
+                return False
+            right = None
+            if target is not None:
+                try:
+                    right = stack.enter_context(_migrate_lock(native, target, scan, parent=target_parent))
+                except FileNotFoundError:
+                    pass
+                except (OSError, ValueError):
+                    _migrate_mark(scan, "entry_unreadable_or_changed", skipped=1)
+                    row["conflicts_complete"] = False
+            if right is not None and (left["type"] == "file" or right["type"] == "file"):
+                row["conflicts"] += 1
+                scan["conflicts_total"] += 1
+                if len(conflicts) < _MIGRATE_MAX_CONFLICTS:
+                    conflicts.append({"folder": row["folder"], "name": "/".join(relative) or ".",
+                                      "source": _migrate_metadata(left), "target": _migrate_metadata(right),
+                                      "content_checked": False})
+                else:
+                    _migrate_mark(scan, "conflict_detail_budget", limited=True, incomplete=False)
+                    scan["conflicts_truncated"] = True
+                    row["conflicts_complete"] = False
+                if left["type"] == "directory":
+                    _migrate_mark(scan, "target_branch_blocked")
+                    row["conflicts_complete"] = False
+            if left["type"] == "file":
+                row["files"] += 1
+                row["size"] += left["size"]
+            else:
+                destination = target if right is not None and right["type"] == "directory" else None
+                entries = _migrate_entries(native, left, scan)
+                while _migrate_budget(scan):
+                    try:
+                        entry = next(entries)
+                    except StopIteration:
+                        break
+                    scan["scanned_entries"] += 1
+                    name = entry["name"]
+                    _migrate_visit(native, source / name,
+                                   destination / name if destination is not None else None,
+                                   (*relative, name), row, scan, conflicts, source_parent=left,
+                                   target_parent=right if destination is not None else None, expected=entry)
+                else:
+                    row["stats_complete"] = row["conflicts_complete"] = False
+        return True
+    except (OSError, ValueError) as exc:
+        reason = str(exc)
+        _migrate_mark(scan, reason if reason in {"unsafe_entry", "directory_changed", "time_budget"}
+                      else "entry_unreadable_or_changed", skipped=1)
+        row["stats_complete"] = row["conflicts_complete"] = False
+        return True
+
+
+def _migrate_finish(result: dict, scan: dict) -> dict:
+    ready = scan["source_ready"] and scan["target_ready"]
+    scan["conflicts_complete"] = (ready and scan["conflicts_complete"] and scan["scan_complete"]
+                                   and all(row["conflicts_complete"] for row in result["folders"]))
+    complete = ready and scan["scan_complete"] and scan["folders_complete"] and scan["conflicts_complete"]
+    result["preflight"] = {"version": 1, "read_only": True, "observation_only": True,
+                           "status": "complete" if complete else "partial" if ready else "blocked",
+                           "complete": complete, "observed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                           **{key: scan[key] for key in ("source_ready", "target_ready", "source_label",
+                              "target_label", "scan_complete", "folders_complete", "conflicts_complete",
+                              "conflicts_total", "conflicts_truncated", "scanned_entries", "skipped", "errors")},
+                           "conflicts_total_is_lower_bound": not scan["scan_complete"], "limited": scan["limited"]}
+    def size():
+        return len(json.dumps(result, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+    if size() > _MIGRATE_MAX_RESPONSE_BYTES and result["conflicts"]:
+        conflicts = result["conflicts"]
+        result["preflight"].update(complete=False, conflicts_complete=False,
+                                    conflicts_truncated=True, limited=True)
+        if ready:
+            result["preflight"]["status"] = "partial"
+        if "response_size_budget" not in result["preflight"]["errors"]:
+            result["preflight"]["errors"] = (result["preflight"]["errors"] + ["response_size_budget"])[-16:]
+        low, high, best = 0, len(conflicts), 0
+        while low <= high:
+            middle = (low + high) // 2
+            result["conflicts"] = conflicts[:middle]
+            if size() <= _MIGRATE_MAX_RESPONSE_BYTES:
+                best, low = middle, middle + 1
+            else:
+                high = middle - 1
+        result["conflicts"] = conflicts[:best]
+        retained = {}
+        for item in result["conflicts"]:
+            retained[item["folder"]] = retained.get(item["folder"], 0) + 1
+        for row in result["folders"]:
+            if row["conflicts"] > retained.get(row["folder"], 0):
+                row["conflicts_complete"] = False
+    if size() > _MIGRATE_MAX_RESPONSE_BYTES:
+        raise ValueError("迁移预检响应超过安全大小限制")
+    return result
 
 
 def migrate_run(mode: str, folders, on_progress=None,

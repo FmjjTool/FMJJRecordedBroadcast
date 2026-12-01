@@ -8665,39 +8665,48 @@
     });
   }
 
+  var migrateRenderGeneration = 0;
   function renderMigrate(host) {
+    var generation = ++migrateRenderGeneration;
+    function currentMigrate() {
+      return host.isConnected && state.route === 'migrate' && generation === migrateRenderGeneration;
+    }
     host.replaceChildren();
-    setLoading(host, '正在读取迁移配置…');
-    Promise.all([
-      api('/api/tools/migrate/overview'),
-      api('/api/tools/migrate/scan')
-    ]).then(function (results) {
-      var overview = results[0];
-      var scan = results[1];
+    setLoading(host, '正在只读预检迁移目录…');
+    api('/api/tools/migrate/scan').then(function (scan) {
+      if (!currentMigrate()) return;
+      validatePreflight(scan);
+      var preflight = scan.preflight;
+      var overview = { has_work_dir: preflight.source_ready, has_target_dir: preflight.target_ready,
+        target_dir: preflight.target_label, note: '复制保留源文件，剪切移动并在迁移后清理空目录；同名文件跳过并计入重复，不覆盖目标。目标目录可在「全局设置 → 目录设置」里修改。预检明细不会绑定下方既有迁移操作。' };
       host.replaceChildren();
+      drawPreflight(scan);
       if (!overview.has_work_dir) {
-        host.appendChild(empty('尚未设置工作目录。请先在桌面端「全局设置」中配置工作目录。'));
+        host.appendChild(empty('工作目录未能安全读取，请检查「全局设置 → 目录设置」后刷新。'));
         return;
       }
       if (!overview.has_target_dir) {
-        host.appendChild(empty('尚未设置迁移目标目录。请先在桌面端「文件迁移」页选择目标目录。'));
+        host.appendChild(empty('迁移目标未能安全读取，请检查「全局设置 → 目录设置」后刷新。'));
         return;
       }
+      if (preflight.status === 'blocked') return;
       var stats = h('div', { class: 'grid cols-3', style: 'margin-bottom:12px' });
-      stats.appendChild(statCard('日期文件夹', fmtNumber(scan.total), '工作目录内'));
+      stats.appendChild(statCard('日期文件夹', (preflight.folders_complete ? '' : '≥ ') + fmtNumber(scan.total), '本次已读取'));
       var selectedCount = 0;
       var selectedSize = 0;
+      var selectedSizeComplete = true;
       scan.folders.forEach(function (item) {
-        if (item.is_today) { selectedCount++; selectedSize += item.size; }
+        if (item.is_today) { selectedCount++; selectedSize += item.size; selectedSizeComplete = selectedSizeComplete && item.stats_complete; }
       });
       stats.appendChild(statCard('默认勾选（当天）', fmtNumber(selectedCount),
-        fmtBytes(selectedSize)));
+        (selectedSizeComplete ? '' : '≥ ') + fmtBytes(selectedSize)));
       stats.appendChild(statCard('目标目录', overview.target_dir || '-', '桌面端设置'));
       host.appendChild(stats);
       host.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
         h('div', { class: 'muted small' }, overview.note || '')));
       if (!scan.folders.length) {
-        host.appendChild(empty('工作目录下没有日期文件夹。'));
+        host.appendChild(empty(preflight.complete ? '工作目录下没有日期文件夹。'
+          : '本次未读取到日期文件夹。预检不完整，不能据此判断没有日期文件夹；请检查上方提示后刷新。'));
         return;
       }
 
@@ -8715,13 +8724,13 @@
 
       var copyRadio = h('input', { type: 'radio', name: 'migrate-mode', checked: mode === 'copy' });
       var moveRadio = h('input', { type: 'radio', name: 'migrate-mode', checked: mode === 'move' });
-      copyRadio.addEventListener('change', function () { if (copyRadio.checked) { state.migrate.mode = 'copy'; updateButtons(); } });
-      moveRadio.addEventListener('change', function () { if (moveRadio.checked) { state.migrate.mode = 'move'; updateButtons(); } });
+      copyRadio.addEventListener('change', function () { if (currentMigrate() && copyRadio.isConnected && copyRadio.checked) { state.migrate.mode = 'copy'; updateButtons(); } });
+      moveRadio.addEventListener('change', function () { if (currentMigrate() && moveRadio.isConnected && moveRadio.checked) { state.migrate.mode = 'move'; updateButtons(); } });
       var selectedLabel = h('span', { class: 'muted small' });
       var selectAll = h('input', { type: 'checkbox' });
       var runBtn = h('button', { class: 'btn primary', type: 'button' }, '开始迁移');
       var rescan = h('button', { class: 'btn', type: 'button' }, '刷新');
-      host.appendChild(h('div', { class: 'toolbar' },
+      host.appendChild(h('div', { class: 'toolbar', style: 'flex-wrap:wrap' },
         h('label', { class: 'muted small' }, copyRadio, ' 复制（保留源）'),
         h('label', { class: 'muted small' }, moveRadio, ' 剪切（移动）'),
         h('span', { style: 'flex:1' }),
@@ -8754,6 +8763,7 @@
       }
 
       function draw() {
+        if (!currentMigrate()) return;
         var rows = sortRows(scan.folders, columns, state.migrate);
         var head = h('tr', null, h('th', { style: 'width:36px' }, ''));
         columns.forEach(function (column) {
@@ -8761,7 +8771,8 @@
             ? (state.migrate.asc ? ' ↑' : ' ↓') : '';
           head.appendChild(h('th', {
             class: 'sortable',
-            onclick: function () {
+            onclick: function (event) {
+              if (!currentMigrate() || !event.currentTarget.isConnected) return;
               cycleSort(state.migrate, column.key);
               draw();
             }
@@ -8773,22 +8784,24 @@
             type: 'checkbox', checked: selected.has(item.folder)
           });
           check.addEventListener('change', function () {
+            if (!currentMigrate() || !check.isConnected) return;
             if (check.checked) selected.add(item.folder);
             else selected.delete(item.folder);
             updateButtons();
           });
           body.appendChild(h('tr', null,
-            h('td', null, check),
-            h('td', null, (item.date || item.folder) + (item.is_today ? '（今天）' : '')),
-            h('td', { class: 'num' }, fmtNumber(item.files)),
-            h('td', { class: 'num' }, fmtBytes(item.size))));
+            h('td', { style: 'padding:4px' }, check),
+            h('td', { class: 'ellipsis', title: item.folder }, (item.date || item.folder) + (item.is_today ? '（今天）' : '')),
+            h('td', { class: 'num' }, (item.stats_complete ? '' : '≥ ') + fmtNumber(item.files)),
+            h('td', { class: 'num' }, (item.stats_complete ? '' : '≥ ') + fmtBytes(item.size))));
         });
         listHost.replaceChildren(h('div', { class: 'table-wrap' },
-          h('table', { class: 'db-table' }, h('thead', null, head), body)));
+          h('table', { class: 'db-table', style: 'min-width:0;table-layout:fixed' }, h('thead', null, head), body)));
         updateButtons();
       }
 
       selectAll.addEventListener('change', function () {
+        if (!currentMigrate() || !selectAll.isConnected) return;
         selected.clear();
         if (selectAll.checked) {
           scan.folders.forEach(function (item) { selected.add(item.folder); });
@@ -8796,11 +8809,12 @@
         draw();
       });
       rescan.addEventListener('click', function () {
+        if (!currentMigrate() || !rescan.isConnected) return;
         selected.clear();
         renderMigrate(host);
       });
       runBtn.addEventListener('click', function () {
-        if (!selected.size || running) return;
+        if (!currentMigrate() || !runBtn.isConnected || !selected.size || running) return;
         var modeText = state.migrate.mode === 'copy' ? '复制（保留源）' : '剪切（移动）';
         var folders = Array.from(selected);
         if (!window.confirm(
@@ -8809,12 +8823,15 @@
           (overview.target_dir || '目标目录') + '」。\n同名文件会跳过并计入重复，不会覆盖目标。\n\n确认继续？')) {
           return;
         }
+        if (!currentMigrate() || !runBtn.isConnected) return;
         running = true;
         updateButtons();
         post('/api/tools/migrate/run', {
           mode: state.migrate.mode, folders: folders, confirmed: true
         }).then(function (data) {
+          if (!currentMigrate()) return;
           watchJob(jobHost, data.job, function (job) {
+            if (!currentMigrate()) return;
             running = false;
             updateButtons();
             var summary = job.result && job.result.summary
@@ -8824,6 +8841,7 @@
           }, {
             cancelable: true,
             onSettled: function (job) {
+              if (!currentMigrate()) return;
               running = false;
               updateButtons();
               if (job.status === 'cancelled') {
@@ -8832,6 +8850,7 @@
             }
           });
         }).catch(function (error) {
+          if (!currentMigrate()) return;
           running = false;
           updateButtons();
           toast('迁移失败：' + error.message, 'error');
@@ -8839,8 +8858,182 @@
       });
       draw();
     }).catch(function (error) {
-      setError(host, error, function () { renderMigrate(host); });
+      if (!currentMigrate()) return;
+      setError(host, new Error('读取迁移预检失败：结果不完整或暂时不可用，请刷新重试。'),
+        function () { if (currentMigrate()) renderMigrate(host); });
     });
+
+    function validatePreflight(scan) {
+      function invalid() { throw new Error('迁移预检结果无效'); }
+      function object(value) { return value && typeof value === 'object' && !Array.isArray(value); }
+      function count(value) { return Number.isSafeInteger(value) && value >= 0; }
+      function text(value, max, allowEmpty) { return typeof value === 'string' && value.length <= max && (allowEmpty || value.length > 0); }
+      function stamp(value) { return value === null || typeof value === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value); }
+      if (!object(scan) || !Array.isArray(scan.folders) || scan.folders.length > 200
+        || !Array.isArray(scan.conflicts) || scan.conflicts.length > 500 || !count(scan.total)
+        || scan.total !== scan.folders.length || !object(scan.preflight)) invalid();
+      var p = scan.preflight;
+      if (p.version !== 1 || p.read_only !== true || p.observation_only !== true
+        || ['complete', 'partial', 'blocked'].indexOf(p.status) < 0
+        || !count(p.conflicts_total) || p.conflicts_total < scan.conflicts.length
+        || !count(p.scanned_entries) || !count(p.skipped) || !stamp(p.observed_at) || p.observed_at === null
+        || !text(p.source_label, 1024, true) || !text(p.target_label, 1024, true)
+        || !Array.isArray(p.errors) || p.errors.length > 64
+        || p.errors.some(function (code) { return !text(code, 100, false); })) invalid();
+      ['complete', 'scan_complete', 'folders_complete', 'conflicts_complete', 'conflicts_total_is_lower_bound',
+        'conflicts_truncated', 'limited', 'source_ready', 'target_ready'].forEach(function (key) { if (typeof p[key] !== 'boolean') invalid(); });
+      if (p.complete !== (p.status === 'complete') || !p.scan_complete && !p.conflicts_total_is_lower_bound
+        || p.conflicts_total > scan.conflicts.length && !p.conflicts_truncated
+        || /[\\/]/.test(p.source_label + p.target_label)
+        || p.complete && (p.limited || !p.scan_complete || !p.folders_complete
+        || !p.conflicts_complete || p.conflicts_total_is_lower_bound || p.conflicts_truncated || p.errors.length || p.skipped
+        || !p.source_ready || !p.target_ready || p.conflicts_total !== scan.conflicts.length)) invalid();
+      var folders = new Set(), keys = new Set();
+      scan.folders.forEach(function (row) {
+        if (!object(row) || !text(row.folder, 1024, false) || folders.has(row.folder)
+          || !text(row.date, 64, true) || !count(row.files) || !count(row.size) || !count(row.conflicts)
+          || typeof row.is_today !== 'boolean' || typeof row.stats_complete !== 'boolean'
+          || typeof row.conflicts_complete !== 'boolean'
+          || p.complete && (!row.stats_complete || !row.conflicts_complete)) invalid();
+        folders.add(row.folder);
+      });
+      scan.conflicts.forEach(function (row) {
+        if (!object(row) || !folders.has(row.folder) || !text(row.name, 32768, false) || row.content_checked !== false) invalid();
+        var key = JSON.stringify([row.folder, row.name]);
+        if (keys.has(key)) invalid();
+        keys.add(key);
+        ['source', 'target'].forEach(function (side) {
+          var entry = row[side];
+          if (!object(entry) || ['file', 'directory'].indexOf(entry.type) < 0
+            || !(entry.size === null || count(entry.size)) || !stamp(entry.mtime)) invalid();
+        });
+      });
+    }
+
+    function drawPreflight(scan) {
+      var p = scan.preflight;
+      var reasons = { config_unavailable: '配置暂时不可读', config_invalid: '目录配置无效', unsafe_config_path: '配置路径无法安全核验',
+        source_unavailable: '工作目录无法安全读取', target_unavailable: '目标目录无法安全读取', nested_roots: '源目录和目标目录相同或互相包含',
+        native_unavailable: '当前环境缺少安全读取能力', unsafe_entry: '已跳过无法安全核验的项目', entry_unreadable_or_changed: '部分项目不可读或已变化',
+        directory_changed: '目录在扫描期间发生变化', config_changed: '目录设置在扫描期间发生变化', time_budget: '已达到扫描时间预算',
+        scan_entry_budget: '已达到累计项目预算', root_entry_budget: '已达到工作目录项目预算', folder_budget: '已达到日期目录预算',
+        depth_budget: '已达到目录深度预算', conflict_detail_budget: '冲突明细已截断', response_size_budget: '已达到结果大小预算',
+        target_branch_blocked: '目标同名文件阻断了子目录核验' };
+      var labels = { complete: '预检已完成', partial: '预检部分完成', blocked: '预检已阻断' };
+      var refresh = h('button', { class: 'btn', type: 'button', onclick: function (event) {
+        if (currentMigrate() && event.currentTarget.isConnected) renderMigrate(host);
+      } }, '刷新预检');
+      var card = h('div', { id: 'migratePreflight', class: 'card', style: 'margin-bottom:12px;min-width:0', dataset: { migratePreflight: '' } },
+        h('div', { class: 'toolbar', style: 'flex-wrap:wrap' }, h('span', { class: 'row-title' }, '同名冲突预检'), h('span', { class: 'spacer' }), refresh),
+        h('div', { id: 'migratePreflightState', role: 'status', 'aria-live': 'polite', style: 'margin-top:8px;overflow-wrap:anywhere', dataset: { status: p.status } },
+          labels[p.status] + ' · 发现' + (p.conflicts_total_is_lower_bound ? '至少 ' : ' ') + fmtNumber(p.conflicts_total)
+          + ' 条冲突 · 已返回 ' + fmtNumber(scan.conflicts.length) + ' 条' + (p.conflicts_truncated ? '（明细截断）' : '')),
+        h('div', { class: 'muted small', style: 'margin-top:8px;overflow-wrap:anywhere' },
+          '源：' + (p.source_label || '未就绪') + ' · 目标：' + (p.target_label || '未就绪') + ' · 观察时间：' + p.observed_at),
+        h('div', { class: 'muted small', style: 'margin-top:8px' },
+          '仅核对同路径项目，未比较文件内容，不能据此认定内容相同。结果仅反映扫描时状态；明细勾选仅供查看，不用于复制、剪切、覆盖或删除。'));
+      if (p.errors.length) card.appendChild(h('div', { class: 'small', style: 'margin-top:8px;overflow-wrap:anywhere' },
+        Array.from(new Set(p.errors.map(function (code) { return reasons[code] || '部分内容未能安全核验'; }))).join('；') + '。请检查后刷新。'));
+      if (!p.complete) card.appendChild(h('div', { class: 'small', style: 'margin-top:8px' },
+        '预检不完整，冲突数量和目录统计可能仅为已读取下限；未返回的项目未作判断。'));
+      var conflictsHost = h('div', { dataset: { migrateConflicts: '' }, style: 'margin-top:12px;min-width:0' });
+      card.appendChild(conflictsHost); host.appendChild(card);
+      if (!scan.conflicts.length) {
+        conflictsHost.appendChild(empty(p.complete ? '本次未发现同路径冲突；文件内容未比较。'
+          : p.status === 'blocked' ? '预检已阻断，请检查目录设置或运行环境后刷新。'
+            : '本次尚无可显示的冲突明细，不能据此判断没有冲突。请检查扫描提示后刷新。'));
+        return;
+      }
+      // This local selection is observation-only and never enters state.migrate or migrate/run.
+      var selection = new Set(), order = { order: '', asc: true }, weights = [0.6, 2.8, 2.6, 2.6];
+      var page = 1, tableVersion = 0;
+      var records = scan.conflicts.map(function (row) {
+        return { key: JSON.stringify([row.folder, row.name]), path: row.folder + (row.name === '.' ? '' : '/' + row.name),
+          source_type: row.source.type === 'file' ? '文件' : '目录', target_type: row.target.type === 'file' ? '文件' : '目录',
+          source_size: row.source.size, target_size: row.target.size, source_mtime: row.source.mtime, target_mtime: row.target.mtime };
+      });
+      var compare = h('select', { id: 'migrateConflictCompare', class: 'input', 'aria-label': '冲突对比列', style: 'width:auto;min-width:100px' },
+        h('option', { value: 'size' }, '大小'), h('option', { value: 'type' }, '类型'), h('option', { value: 'mtime' }, '修改时间'));
+      var filter = h('input', { id: 'migrateConflictsFilter', class: 'input', type: 'search', placeholder: '筛选已返回的相对路径',
+        'aria-label': '筛选已返回的冲突', style: 'min-width:0;max-width:100%;flex:1' });
+      var selectionLabel = h('span', { class: 'muted small', 'aria-live': 'polite' });
+      var tableHost = h('div', { style: 'min-width:0' });
+      conflictsHost.appendChild(h('div', { class: 'toolbar', style: 'flex-wrap:wrap;margin-bottom:8px' },
+        h('label', { for: 'migrateConflictsFilter', class: 'small' }, '相对路径'), filter, selectionLabel));
+      conflictsHost.appendChild(h('div', { class: 'toolbar', style: 'flex-wrap:wrap;margin-bottom:8px' },
+        h('label', { for: 'migrateConflictCompare', class: 'small' }, '对比列'), compare));
+      conflictsHost.appendChild(tableHost);
+      filter.addEventListener('input', function () { if (currentMigrate() && filter.isConnected) { page = 1; draw(); } });
+      compare.addEventListener('change', function () {
+        if (!currentMigrate() || !compare.isConnected) return;
+        order.order = ''; order.asc = true; page = 1; weights = [0.6, 2.8, 2.6, 2.6]; draw();
+      });
+      function draw(focusKey) {
+        if (!currentMigrate() || !tableHost.isConnected) return;
+        var version = ++tableVersion;
+        function active(event) { return currentMigrate() && version === tableVersion && (!event || event.currentTarget.isConnected); }
+        var field = ['size', 'type', 'mtime'].indexOf(compare.value) >= 0 ? compare.value : 'size';
+        var fieldLabel = { size: '大小', type: '类型', mtime: '修改' }[field];
+        var columns = [{ key: 'select', label: '' }, { key: 'path', label: '相对路径' },
+          { key: 'source_' + field, label: '源' + fieldLabel }, { key: 'target_' + field, label: '目标' + fieldLabel }];
+        var query = filter.value.trim().toLocaleLowerCase();
+        var filtered = records.filter(function (row) { return !query || row.path.toLocaleLowerCase().indexOf(query) >= 0; });
+        selectionLabel.textContent = '已选 ' + selection.size + ' 条（仅供查看）';
+        if (!filtered.length) { tableHost.replaceChildren(empty('当前筛选无结果（已返回 ' + records.length + ' 条），清空筛选可查看全部。')); return; }
+        var sorted = sortRows(filtered, columns, order), pages = Math.max(1, Math.ceil(sorted.length / 200));
+        page = Math.min(page, pages);
+        var chosen = filtered.filter(function (row) { return selection.has(row.key); }).length;
+        var select = h('input', { id: 'migrateConflictSelect', type: 'checkbox', checked: chosen === filtered.length,
+          'aria-label': '选择全部筛选结果（仅供查看）' });
+        select.indeterminate = chosen > 0 && chosen < filtered.length;
+        select.addEventListener('change', function (event) {
+          if (!active(event)) return;
+          filtered.forEach(function (row) { if (select.checked) selection.add(row.key); else selection.delete(row.key); }); draw();
+        });
+        var head = h('tr', null, h('th', { style: 'padding:4px' }, select)), focusButton;
+        columns.slice(1).forEach(function (column) {
+          var selected = order.order === column.key;
+          var button = h('button', { class: 'btn ghost mini', type: 'button', title: column.label,
+            style: 'max-width:100%;padding:3px 0;white-space:normal', onclick: function (event) {
+              if (active(event)) { cycleSort(order, column.key); page = 1; draw(column.key); }
+            } }, column.label + (selected ? order.asc ? ' ↑' : ' ↓' : ''));
+          if (column.key === focusKey) focusButton = button;
+          head.appendChild(h('th', { 'aria-sort': selected ? order.asc ? 'ascending' : 'descending' : 'none' }, button));
+        });
+        var body = h('tbody', { id: 'migrateConflictsBody' });
+        sorted.slice((page - 1) * 200, page * 200).forEach(function (row) {
+          var check = h('input', { type: 'checkbox', checked: selection.has(row.key), 'aria-label': '选择冲突 ' + row.path });
+          check.addEventListener('change', function (event) {
+            if (!active(event)) return;
+            if (check.checked) selection.add(row.key); else selection.delete(row.key); draw();
+          });
+          var tr = h('tr', null, h('td', { style: 'padding:4px' }, check));
+          columns.slice(1).forEach(function (column) {
+            if (column.key === 'path') { tr.appendChild(h('td', { class: 'ellipsis', title: row.path }, row.path)); return; }
+            var side = column.key.indexOf('source_') === 0 ? 'source' : 'target';
+            var summary = row[side + '_type'] + ' · ' + (row[side + '_size'] === null ? '—' : fmtBytes(row[side + '_size']));
+            var stamp = row[side + '_mtime'] || '—';
+            tr.appendChild(h('td', { title: summary + ' · ' + stamp },
+              h('div', { class: 'ellipsis' }, field === 'mtime' ? stamp : summary),
+              h('div', { class: 'muted small ellipsis' }, field === 'mtime' ? summary : stamp)));
+          }); body.appendChild(tr);
+        });
+        var table = h('table', { class: 'db-table', 'aria-label': '同名冲突预检', style: 'min-width:0;table-layout:fixed' }, h('thead', null, head), body);
+        var wrap = h('div', { class: 'table-wrap', style: 'min-width:0' }, table);
+        var footer = h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap' },
+          h('span', { class: 'muted small' }, '第 ' + page + ' / ' + pages + ' 页 · 共 ' + filtered.length + ' 条（已返回 ' + records.length + ' 条）'),
+          h('span', { class: 'spacer' }));
+        if (pages > 1) [['首页', 1, page === 1], ['上一页', page - 1, page === 1], ['下一页', page + 1, page === pages], ['末页', pages, page === pages]].forEach(function (item) {
+          footer.appendChild(h('button', { class: 'btn mini', type: 'button', disabled: item[2], onclick: function (event) {
+            if (active(event)) { page = item[1]; draw(); }
+          } }, item[0]));
+        });
+        tableHost.replaceChildren(wrap, footer);
+        weights = weights.slice(); columnTools(table, footer, columns, records, weights, { menuHost: wrap });
+        if (focusButton) focusButton.focus();
+      }
+      draw();
+    }
 
     function showResult(job) {
       var result = job.result || {};
