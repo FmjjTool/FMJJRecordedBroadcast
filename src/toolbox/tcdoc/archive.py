@@ -56,37 +56,108 @@ def db_path() -> Path:
 
 
 def init_db(path=None) -> Path:
-    path = Path(path or db_path())
-    existed = path.is_file()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path)) as conn:
+    conn = None
+    failed = False
+    try:
+        _check_active()
+        path = Path(path or db_path())
+        _check_active()
+        existed = path.is_file()
+        _check_active()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _check_active()
+        conn = sqlite3.connect(path)
+        _check_active()
         conn.execute("PRAGMA busy_timeout=10000")
+        _check_active()
         if existed:
             names = {row[0] for row in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
+            _check_active()
             if "pages" in names and "page_assets" not in names:
                 _backup_before_images(conn, path)
+        _check_active()
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.executescript(_SCHEMA)
+        _check_active()
+        conn.execute("BEGIN IMMEDIATE")
+        _check_active()
+        # 固定 schema 不含分号字面量；逐句执行避免 executescript 隐式提交。
+        for statement in _SCHEMA.split(";"):
+            if statement.strip():
+                _check_active()
+                conn.execute(statement.strip())
+                _check_active()
+        _check_active()
         conn.commit()
+        _check_active()
+    except BaseException:
+        failed = True
+        if conn is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass  # 保留原失败；close 仍会释放连接，已提交数据不撤销。
+        _check_active()
+        raise
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                _check_active()
+                if not failed:
+                    raise
+        _check_active()
     return path
 
 
 def _backup_before_images(conn, path: Path) -> None:
     """旧库首次追加图片表前做一次一致性备份；失败则不开始升级。"""
-    backup = path.with_name(path.name + ".pre-body-images.bak")
-    if backup.exists():
-        return
-    fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".bak.tmp", dir=path.parent)
-    os.close(fd)
+    fd = temporary = destination = None
+    failed = False
     try:
-        with closing(sqlite3.connect(temporary)) as destination:
-            conn.backup(destination)
+        _check_active()
+        backup = path.with_name(path.name + ".pre-body-images.bak")
+        if backup.exists():
+            _check_active()
+            return
+        _check_active()
+        fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".bak.tmp", dir=path.parent)
+        _check_active()
+        os.close(fd)
+        fd = None
+        _check_active()
+        destination = sqlite3.connect(temporary)
+        _check_active()
+        conn.backup(destination, pages=64, progress=lambda *_: _check_active())
+        _check_active()
+        destination.close()
+        destination = None
+        _check_active()
         if not backup.exists():
+            _check_active()
             os.replace(temporary, backup)
+        # 发布后的完整备份保留；此时失效只阻止后续迁移。
+        _check_active()
+    except BaseException:
+        failed = True
+        _check_active()
+        raise
     finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+        cleanup_error = None
+        for resource, cleanup in (
+                (destination, lambda value: value.close()),
+                (fd, os.close),
+                (temporary, lambda value: os.unlink(value) if os.path.exists(value) else None)):
+            try:
+                if resource is not None:
+                    cleanup(resource)
+            except Exception as exc:
+                if cleanup_error is None:
+                    cleanup_error = exc
+        _check_active()
+        if cleanup_error is not None and not failed:
+            raise cleanup_error
 
 
 # ==================== 写入 ====================

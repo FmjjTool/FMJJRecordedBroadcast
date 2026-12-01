@@ -2,6 +2,19 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-01（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：归档迁移与采集版本发布内部身份（2026-12-01）
+
+本批继续 SEC-17，唯一生产代码范围为 `src/toolbox/tcdoc/archive.py` 的 `init_db` / `_backup_before_images` 与 `src/toolbox/tcdoc/versions.py` 的采集版本创建链；复用既有 JobIdentityScope，历史离线读取保持零身份依赖。未读取、复制、修改或清理真实 Cookie、登录快照、用户实例或真实腾讯文档数据。
+
+| 接口/实际调用链 | 风险与底层实现 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| `archive.init_db` → 旧 pages.db 迁移 → 固定 schema v2 | 路径、连接、旧表检测、WAL、BEGIN IMMEDIATE、每条 DDL、commit、rollback、close 前后检查；迁移失败不继续，commit 后观察到身份失效保留已提交结构。 | 原版 36 项中 30 failure/2 error；候选 **36/36**。真实 SQLite backup/DDL/authorizer 拒绝、锁竞争与共享 scope 均通过。证据：`_smoking/security13_20261201_tcdoc_publication_identity/archive_by_agent/green36_archive_init_report.json`。 | 仅覆盖已知 pages/page_changes 到 page_assets/archive_meta 的追加 schema；未知历史 schema、断电/崩溃持久性、WAL 物理字节回滚未验。 |
+| `archive._backup_before_images` → SQLite backup → 临时文件原子发布 | 分批 `pages=64` 与 progress 检查；源/目标连接、裸 fd、临时备份收尾；发布后失效保留完整备份并停止后续迁移。 | 备份中/完成后/replace 前后换号、close/unlink 故障、原生 writer 锁竞争均通过；清理异常不掩盖身份停止。 | 外部身份切换与文件/SQLite 操作仍非跨系统原子事务；不宣称跨进程单 writer。 |
+| `versions.capture_body / capture_tables` → `_database` / `_Assets.add` → `_write` | DB setup/逐行迭代/JSON、图片分块读取与 Pillow 校验、每个 ZIP entry、flush/fsync、close、发布前后及最终回执均检查；无 scope 保持纯本地；身份失效不降级为 missing。 | 原版 94 项中 80 failure；候选 **94/94**，调用者 `except` 上下文补测 **5/5**；实际 archive→versions 组合 **30/30**。候选 SHA-256：`a4ad5b08c5ea5020bbfd57220b91143c000a895553d727c03772d58eb19e1e51`。 | 已发布完整版本后才观察到换号时保留文件并拒绝成功回执；仍有检查点间 ABA、TOCTOU、跨进程互斥/账号分区/DB 单 writer、全 job 硬时限与磁盘总配额等缺口。 |
+
+- 证据根：`_smoking/security13_20261201_tcdoc_publication_identity/`；所有测试只使用虚构 auth/config、隔离 SQLite/PNG/ZIP，网络/子进程/目录外读写审计为 0，线程均收尾。报告、冻结源码与红测故障现场保留，未清理其它任务证据。
+- **SEC-17 仍未完成**：不经 job 的独立桌面/Web revision/member collect→save、Web preview 返回后的缓存/DTO/业务回执、ABA/TOCTOU/跨进程并发与真实平台兼容、恶意图片/Pillow 可达性、原生浏览器/Qt/WebUI/CLI/计划任务/完整 GUI、实际构建与发行隐私/许可审查仍待继续。
+
 ## 追加现行状态：腾讯文档浏览器持续请求、正文图片与存档身份（2026-12-01）
 
 本批新增 browser_identity.py，并修改 collector.py、body_images.py、archive.py；复用既有 JobIdentityScope，不增加账户库、不读取旧 state。下方历史节的“browser/preview/body_images/archive 尚未接入”由本节限定结论取代，SEC-17 整项仍未完成。
