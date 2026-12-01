@@ -260,6 +260,13 @@ class JobResultError(ValueError):
     """任务结果不满足有界 JSON 契约；不携带原始结果。"""
 
 
+class JobPublicationError(RuntimeError):
+    """An opt-in publication check failed; never includes checker details."""
+
+
+_PUBLICATION_ERROR = "任务身份或安全校验失败；结果已停止发布，操作可能已执行，请先核对状态"
+
+
 def _copy_result(value: dict | None) -> dict | None:
     """Bound work before serialization and detach all mutable result data."""
     if value is None:
@@ -360,10 +367,54 @@ class Job:
     _disk_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _storage_root: Path | None = field(default=None, init=False, repr=False)
     _outputs: set = field(default_factory=set, init=False, repr=False)
+    _publication_guard: object = field(default=None, init=False, repr=False)
+    _publication_bound: bool = field(default=False, init=False, repr=False)
+    _publication_rejected: bool = field(default=False, init=False, repr=False)
 
     @property
     def active(self):
         return not self._finished.is_set()
+
+    def bind_publication_guard(self, check) -> None:
+        """Bind one trusted publication check that returns None or raises.
+
+        The caller owns its policy and original scope. Jobs without a binding
+        retain their existing behavior and never read account state here.
+        """
+        with self._state_lock:
+            if self._finished.is_set():
+                raise JobPublicationError(_PUBLICATION_ERROR) from None
+            if self._publication_bound or not callable(check):
+                self._publication_bound = True
+                self._reject_publication()
+                raise JobPublicationError(_PUBLICATION_ERROR) from None
+            self._publication_bound = True
+            self._publication_guard = check
+            self._check_publication()
+
+    def _reject_publication(self) -> None:
+        self._publication_rejected = True
+        self.cancel_requested = True
+        # Cleanup must not re-enter result validation or a deadline-sensitive log.
+        object.__setattr__(self, "result", None)
+        self.files = []
+        if not self._limit_reason:
+            self.error = _PUBLICATION_ERROR
+        self.message = "资源限制校验失败" if self._limit_reason else "失败"
+        self.status = "error"
+
+    def _check_publication(self) -> None:
+        if not self._publication_bound:
+            return
+        with self._state_lock:
+            if self._publication_rejected:
+                raise JobPublicationError(_PUBLICATION_ERROR) from None
+            try:
+                if self._publication_guard is None or self._publication_guard() is not None:
+                    raise ValueError
+            except Exception:
+                self._reject_publication()
+                raise JobPublicationError(_PUBLICATION_ERROR) from None
 
     def open_output(self, path):
         return _QuotaFile(self, path)
@@ -424,15 +475,20 @@ class Job:
 
     def __setattr__(self, name, value) -> None:
         if name == "result":
+            if value is not None:
+                self._check_publication()
             try:
                 value = _copy_result(value)
             except JobResultError:
                 # Business exception wrappers must not turn a rejection into success.
                 object.__setattr__(self, "_result_rejected", True)
                 raise
+            if value is not None:
+                self._check_publication()
         object.__setattr__(self, name, value)
 
     def _check_result(self) -> None:
+        self._check_publication()
         if self._result_rejected:
             raise JobResultError("任务结果格式或资源限制校验失败")
         self.result = self.result
@@ -477,7 +533,8 @@ class Job:
         payload = {
             "id": self.id, "kind": self.kind, "status": self.status,
             "message": self.message, "progress": self.progress,
-            "result": _copy_result(self.result), "error": self.error,
+            "result": None if active and self._publication_bound else _copy_result(self.result),
+            "error": self.error,
             "logs": self.logs[-100:], "created": self.created,
         }
         if active and self._storage_root is not None and self.status in ("done", "error", "cancelled"):
@@ -559,7 +616,9 @@ class JobManager:
             try:
                 job.checkpoint()
                 result = fn(job)
+                job._check_publication()
                 job.check_limits()
+                job._check_publication()
                 if isinstance(result, dict):
                     job.result = result
             except JobCancelled:
@@ -567,9 +626,7 @@ class JobManager:
                 job.message = "已取消"
                 job.log("任务已取消")
                 job.status = "cancelled"
-            except JobResultError:
-                raise
-            except JobLimitError:
+            except (JobResultError, JobLimitError, JobPublicationError):
                 raise
             except Exception as exc:
                 job._check_result()
@@ -584,6 +641,8 @@ class JobManager:
                 completed = True
         except JobLimitError:
             job._limit(job._limit_reason or "resource")
+        except JobPublicationError:
+            job._reject_publication()
         except JobResultError:
             job.result = None
             job.error = "任务结果校验失败；操作可能已执行，请先核对状态"
@@ -611,22 +670,43 @@ class JobManager:
                     except JobLimitError:
                         pass
                 with job._state_lock:
-                    if not job._limit_reason and time.monotonic() >= job._deadline:
-                        job._limit("deadline")
-                    if job._limit_reason:
-                        job.result = None
-                        job.files = []
-                        job.status = "error"
-                        job.message = "资源限制校验失败"
-                    elif completed:
-                        if job.cancel_requested:
-                            job.status = "cancelled"
-                            job.message = "已取消"
-                        else:
-                            job.progress = 1.0
-                            job.message = "已完成"
-                            job.status = "done"
-                    job._finished.set()
+                    try:
+                        job._check_publication()
+                        if not job._limit_reason and time.monotonic() >= job._deadline:
+                            job._limit("deadline")
+                        if job._limit_reason:
+                            job.result = None
+                            job.files = []
+                            job.status = "error"
+                            job.message = "资源限制校验失败"
+                        elif completed:
+                            if job.cancel_requested:
+                                job.status = "cancelled"
+                                job.message = "已取消"
+                            else:
+                                job.progress = 1.0
+                                job.message = "已完成"
+                                job.status = "done"
+                        job._check_publication()
+                    except JobPublicationError:
+                        job._reject_publication()
+                    finally:
+                        if job._publication_bound:
+                            # A check may outlive the deadline or request stopping.
+                            # Preserve resource failures even if it also rejects.
+                            if not job._limit_reason and time.monotonic() >= job._deadline:
+                                job._limit("deadline")
+                            if job._limit_reason:
+                                job.result = None
+                                job.files = []
+                                job.status = "error"
+                                job.message = "资源限制校验失败"
+                            elif completed and job.cancel_requested and not job._publication_rejected:
+                                job.status = "cancelled"
+                                job.message = "已取消"
+                        job._finished.set()
+                        # Do not retain an account scope in a completed history job.
+                        job._publication_guard = None
             if monitor is not None and monitor.is_alive():
                 monitor.join(timeout=1)
             with self._lock:

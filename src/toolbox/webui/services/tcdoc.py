@@ -199,7 +199,8 @@ class TCDocService:
                     return execute(job, lambda callback: callback)
                 from toolbox.tcdoc import http_api
                 from toolbox.tcdoc.browser_identity import browser_step
-                with http_api.job_identity_scope():
+                with http_api.job_identity_scope() as scope:
+                    job.bind_publication_guard(scope.check)
                     return browser_step(execute)(job, browser_step)
             finally:
                 self._lock.release()
@@ -293,7 +294,8 @@ class TCDocService:
             try:
                 from toolbox.tcdoc import http_api
                 from toolbox.tcdoc.browser_identity import browser_step
-                with http_api.job_identity_scope():
+                with http_api.job_identity_scope() as scope:
+                    job.bind_publication_guard(scope.check)
                     return browser_step(execute)(job, browser_step)
             finally:
                 self._lock.release()

@@ -2,6 +2,21 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-01（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：腾讯文档 Web 任务结果与最终发布身份（2026-12-01）
+
+用户本次明确「授权并继续」前批指出的通用 JobManager 发布缺口；生产只改 `webui/jobs.py` 与必要的 `webui/services/tcdoc.py`。仅 revisions、members、body 三类任务显式接入，复用业务最初的同一个 `JobIdentityScope.check`；未接入任务不读取账户状态，不按 kind 自动扩大到核心八模块。本节限定取代下方历史记录中“业务返回后完全没有身份检查”的状态，SEC-17 整项仍未完成。
+
+| 接口/实际调用链 | 风险与底层实现 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| `TCDocService._start_admin(identity=True)` / `start_body_fetch` → `bind_publication_guard(scope.check)` | 单次显式绑定原 scope，退出 ContextVar 后仍复用其失效锁存；非 callable、重绑、异常或非 None 返回均拒绝。不新增 http_api/browser_identity/job owner 变更。reports 保持离线。 | 实际服务闭包及 JobManager **26/26**，原版同组 21 failure、0 error；三入口正常、业务返回后 limits/copy/最终结果窗口换号、取消与恢复原票、运行中轮询、服务锁释放均验。 | 业务 owner、账户、网络、配置为虚构替身；不是全应用或真实腾讯兼容验收。 |
+| `Job.result` / `_check_result` / `_run` → 结果复制、最终状态与 `_finished` | 结果私有复制前后、业务返回/资源扫描后及最终状态前后检查；观察失败永久锁存，清 result/files，拒绝下载和成功回执。结束后释放 callback，完成历史不因后续换号追溯失效。 | 真实 http_api/browser_identity/隐私代码的独立矩阵 **41/41**，最小原版真实红转绿；含6个发布窗口、吞错恢复、实际输出关闭后、初始 result、隐私拒绝、引用释放和未接入零身份读取。 | 最后检查→Event 发布非原子；观察间 ABA、已提交保存/发布不可撤回。安全检查本身同步执行，可能阻塞。 |
+| 最后 guard → deadline/resource/cancel → 最终资源终态 | guard 返回或抛错后，已绑定任务再核期限与取消；资源原因及固定资源错误优先，失败仍释放槽位。未接入任务不增加此分支。 | 独立最终组合 **8/8**，含跨 deadline、已有资源失败、取消及异常/返回值；每例失败后同 manager 的下一任务成功。候选1在41项中5失败、8项中5失败，修复后按相同严格断言全绿。 | cooperative 检查不是线程/原生 I/O 硬抢占，不证明全 job 硬时限或全局磁盘总配额。 |
+| `Job.public()` → HTTP 轮询 DTO | 仅 active 且已绑定任务隐藏临时 result；不从轮询读取身份，scope 不进入 DTO。非绑定结果与完成历史口径保留。 | 上述服务组覆盖各入口；独立精简复核 **30/30**，其中10组未绑定任务与原版逐字段相等，另5项复核最后 guard 期间期限/资源/取消。精简组使用假隐私依赖，不能代替前两组真实隐私验证。 | 日志历史、已完成存储及既有历史任务不做追溯撤回。 |
+
+- 精确来源：jobs SHA-256=`cb3bbddf8434a434ebc47d9cd5c628d25e2c4bbd1a1eafa49a7d715fb7b5cda8`；service=`718b4edae05438bcf056f9f876f3016eb7417a9929441ca2689246d145aab647`。证据在 `_smoking/sec17_job_publication_20261201/`：`service_reviewer/root_candidate2/report.json`、`storage_reviewer/green_matrix3/report.json`、`storage_reviewer/finalization_green_candidate2/report.json`、`static_reviewer/candidate2_report.json`；各组边界不同且有重复，不累计作覆盖率。原版/中间红测与环境夹具错误保留。
+- 隔离：选定代码副本、虚构 session/config/owner、自有输出与线程；服务/真实身份矩阵的 audit 违规与存活自有线程均为空。Python hook 不是 OS 沙箱，精简复核无 runtime audit hook。不读写或复制真实 Cookie/快照/配置/业务数据，不访问腾讯线上或用户实例。无额外目录清理；测试调用自身 manager.close 收尾，保留冻结源码、脚本和红绿报告，不重试历史被拒清理。
+- **仍未完成**：最后身份检查到请求/commit/replace/发布的原子性、ABA与路径 TOCTOU、owner 账号绑定提交、跨进程互斥/账号分区/DB 单 writer、全 job 硬期限与磁盘总配额；真实平台/Cookie-only/localStorage/API/CDN/编码、恶意图片/Pillow、原生浏览器/完整 Qt/WebUI/CLI/计划/全 GUI、实际构建与发行隐私/许可审查；未知旧 schema及断电持久性。
+
 ## 追加现行状态：桌面与 Web 历史任务身份及存储边界（2026-12-01）
 
 本批继续 SEC-17，生产范围为 `tcdoc/history.py`、桌面 `pages/tcdoc.py` 的两个历史采集入口、`tcdoc/revision.py` / `members.py`，以及用户本次明确授权的三个 Web L3 用例和 `webui/services/tcdoc.py`。下方历史节中的独立 collect→save、preview 后缓存/DTO 缺口由本节限定结论取代；通用 JobManager 的最终成功发布仍未闭环，SEC-17 不勾选。
