@@ -7,8 +7,9 @@
   gz / bz2 / xz / cab / iso / 分卷，还能压 7z（同体积比 zip 小）；
 - 许可为 LGPL（见同目录 `7-Zip-License.txt` 与 `THIRD_PARTY_NOTICES.md`）。
 
-定位顺序：内置二进制 → 系统 PATH → 常见安装目录。内置版永远优先，因为它是
-已知完整的 x64 26.06，不会被系统里残缺的 `7za.exe`（不支持 rar）顶替。
+定位顺序：内置二进制 → 绝对 PATH → 常见安装目录。内置/托管程序缺少独立可信
+清单时拒绝执行；本地安装的 PE/路径检查不是发布者证明。每次使用重新核对，
+不回退到当前目录、裸命令或不完整的 7za/7zr。
 
 命令行要点：
 - 列表：`7z l -slt -ba <包>`，`-slt` 输出 `键 = 值` 段落；
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import os
 import ctypes
+import math
 import re
 import shutil
 import stat
@@ -82,6 +84,8 @@ class Entry:
 # ==================== 可执行文件定位 ====================
 
 _found: dict[str, str] = {}
+_EXECUTION_BLOCKED = threading.Event()
+_RETAINED_PROGRAMS = []
 
 
 def bin_dir() -> Path:
@@ -92,33 +96,22 @@ def bin_dir() -> Path:
 
 
 def _is_usable(exe: Path) -> bool:
-    """exe 存在且同目录有 7z.dll（内置版）或本身就是独立版。"""
-    if not exe.is_file():
+    """Compatibility predicate: only the revalidated selected source is usable."""
+    try:
+        return Path(find_7z()) == exe
+    except SevenZipError:
         return False
-    dll = exe.with_name("7z.dll")
-    if dll.is_file():
-        return True
-    # 系统安装的 7z.exe 一定和 dll 同目录；7za.exe 独立但缺 rar，仅兜底可用
-    return exe.stem.lower() in ("7za", "7zr")
 
 
 def find_7z() -> str:
-    """返回可执行的 7z 路径；内置优先，其次系统。"""
-    if "exe" in _found:
-        return _found["exe"]
-
-    candidates: list[Path] = [bin_dir() / _EXE_NAME]
-    which = shutil.which("7z")
-    if which:
-        candidates.append(Path(which))
-    for root in (os.environ.get("ProgramFiles", r"C:\Program Files"),
-                 os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")):
-        candidates.append(Path(root) / "7-Zip" / _EXE_NAME)
-    for cand in candidates:
-        if _is_usable(cand):
-            _found["exe"] = str(cand)
-            return _found["exe"]
-    raise SevenZipError("未找到 7z 可执行文件（内置二进制缺失且系统未安装 7-Zip）")
+    """Select and recheck the current source; cache contents never grant trust."""
+    from .sevenzip_runtime import select, SevenZipRuntimeError
+    if _EXECUTION_BLOCKED.is_set():
+        raise SevenZipError('7-Zip 上次执行收尾不明，请重启程序后检查')
+    try:
+        return select(bin_dir())
+    except SevenZipRuntimeError as exc:
+        raise SevenZipError(str(exc)) from None
 
 
 def invalidate_cache() -> None:
@@ -136,17 +129,18 @@ def available() -> bool:
 
 def version() -> str:
     """形如 `7-Zip 26.06 (x64)`；探测失败返回空串。"""
-    if "version" in _found:
-        return _found["version"]
     try:
         raw, _ = _execute([], timeout=15, max_stdout=65536)
-        out = raw.decode('utf-8', 'replace')
-    except SevenZipError:
+        out = raw.decode('utf-8', 'strict')
+    except (SevenZipError, UnicodeError):
         return ""
     for line in out.splitlines():
-        if line.strip().lower().startswith("7-zip"):
-            _found["version"] = line.strip()
-            return _found["version"]
+        line = line.strip()
+        if len(line) > 256 or any(not 32 <= ord(c) < 127 for c in line):
+            continue
+        match = re.fullmatch(r'7-Zip ([0-9]{1,3}\.[0-9]{1,3})(?: \((x64|x86|arm64)\))?(?: : .*)?', line)
+        if match:
+            return '7-Zip ' + match[1] + (' (' + match[2] + ')' if match[2] else '')
     return ""
 
 
@@ -246,26 +240,45 @@ def _execute(args, *, password=None, timeout=120, stop_event=None,
              max_stdout=MAX_LIST_BYTES, stdout_sink=None, cwd=None, check_resources=None):
     """所有子进程共享硬输出上限、绝对期限、取消及进程树收尾。"""
     from .process_tree import create_kill_job, assign_job, terminate_job
-    if timeout <= 0 or max_stdout < 0:
+    from .sevenzip_runtime import Program
+    from .subprocess_guard import _resume_windows
+    if (type(timeout) not in (int, float) or not math.isfinite(timeout)
+            or not 0 < timeout <= OPERATION_TIMEOUT
+            or type(max_stdout) is not int or not 0 <= max_stdout <= MAX_FILE_BYTES
+            or (stdout_sink is None and max_stdout > MAX_LIST_BYTES)
+            or (stdout_sink is not None and not callable(stdout_sink))
+            or (check_resources is not None and not callable(check_resources))
+            or not isinstance(args, (list, tuple)) or len(args) > 512
+            or any(type(item) is not str or '\x00' in item for item in args)
+            or sum(len(item) + 1 for item in args) > 30000):
         raise SevenZipError('压缩包操作限制无效')
     data = _password_input(password)
+    if _EXECUTION_BLOCKED.is_set():
+        raise SevenZipError('7-Zip 上次执行收尾不明，请重启程序后检查')
     deadline = time.monotonic() + timeout
     _remaining(deadline, stop_event)
     if not _PROCESS_SLOTS.acquire(blocking=False):
         raise SevenZipError('压缩包操作繁忙，请稍后重试')
-    proc, job = None, None
+    proc, job, program = None, None, None
     threads, faults, captured, counts = [], [], bytearray(), [0, 0]
     try:
-        if sys.platform == 'win32':
-            job = create_kill_job()
-            if not job or not _limit_job(job):
-                raise SevenZipError('无法建立安全子进程边界')
-        proc = subprocess.Popen(
-            [find_7z(), '-sccUTF-8', *args], stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, stdin=subprocess.PIPE if data else subprocess.DEVNULL,
-            creationflags=_NO_WINDOW, bufsize=0, cwd=cwd)
-        if job and not assign_job(job, proc):
+        program = Program(bin_dir(), cwd)
+        program.__enter__()
+        _remaining(deadline, stop_event)
+        job = create_kill_job()
+        if not job or not _limit_job(job):
             raise SevenZipError('无法建立安全子进程边界')
+        program.check()
+        proc = subprocess.Popen(
+            [str(program.path), '-sccUTF-8', *args], stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, stdin=subprocess.PIPE if data else subprocess.DEVNULL,
+            creationflags=_NO_WINDOW | 4, bufsize=0, cwd=str(program.cwd),
+            env=program.env, shell=False, close_fds=True)
+        if not assign_job(job, proc):
+            raise SevenZipError('无法建立安全子进程边界')
+        _remaining(deadline, stop_event)
+        program.check()
+        _resume_windows(proc)
 
         def read_output(stream, index, limit):
             try:
@@ -287,8 +300,8 @@ def _execute(args, *, password=None, timeout=120, stop_event=None,
 
         for index, stream, limit in ((0, proc.stdout, max_stdout), (1, proc.stderr, 65536)):
             thread = threading.Thread(target=read_output, args=(stream, index, limit), daemon=True)
-            thread.start()
             threads.append(thread)
+            thread.start()
         if data:
             proc.stdin.write(data)
             proc.stdin.close()
@@ -313,6 +326,7 @@ def _execute(args, *, password=None, timeout=120, stop_event=None,
     except Exception:
         raise SevenZipError('压缩包操作失败，未发布输出') from None
     finally:
+        cleanup_ok = True
         if proc is not None:
             try:
                 if proc.poll() is None:
@@ -322,25 +336,38 @@ def _execute(args, *, password=None, timeout=120, stop_event=None,
                 try:
                     proc.kill(); proc.wait(timeout=2)
                 except Exception:
-                    pass
+                    cleanup_ok = False
         if job:
             try:
-                terminate_job(job)
+                if not terminate_job(job):
+                    cleanup_ok = False
             except Exception:
-                pass
+                cleanup_ok = False
         for thread in threads:
             try:
                 thread.join(2)
             except Exception:
-                pass
+                if thread.is_alive():
+                    cleanup_ok = False
+            if thread.is_alive():
+                cleanup_ok = False
         if proc is not None:
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None:
                     try:
                         stream.close()
                     except Exception:
-                        pass
-        _PROCESS_SLOTS.release()
+                        cleanup_ok = False
+        try:
+            if program is not None:
+                if not cleanup_ok or not program.close():
+                    _RETAINED_PROGRAMS.append(program)
+                    cleanup_ok = False
+        finally:
+            _PROCESS_SLOTS.release()
+        if not cleanup_ok:
+            _EXECUTION_BLOCKED.set()
+            raise SevenZipError('7-Zip 执行收尾不明，已阻止后续启动')
 
 
 def _is_link(info):

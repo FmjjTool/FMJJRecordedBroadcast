@@ -13,6 +13,9 @@ import threading
 import time
 
 from .utils import find_ffmpeg_exe
+from .media_runtime import media_process_environment
+from .media_stream_process import pinned_media_executable
+from .subprocess_guard import run as run_process
 
 _ffmpeg_path = [""]
 _ffmpeg_https = [False]
@@ -21,19 +24,19 @@ _ffmpeg_https = [False]
 def _is_full_ffmpeg(exe):
     """完整版判定：rawvideo 封装 + https 协议。
 
-    预览/回放解码需要 rawvideo；直播拉流全是 https，需要 TLS。
-    TRAE 等工具捆绑的精简版可能带 rawvideo 但没有 TLS——PATH 命中它时
-    直播预览/录制会全部静默失败（ffmpeg 报 Protocol not found、0 字节输出），
-    必须跳过。
+    只探测当前已选工具；能力不足不能改选其它来源。
     """
     try:
-        r = subprocess.run([exe, "-hide_banner", "-muxers"],
-                           capture_output=True, timeout=8)
-        if b"rawvideo" not in r.stdout:
-            return False
-        r = subprocess.run([exe, "-hide_banner", "-protocols"],
-                           capture_output=True, timeout=8)
-        return b"https" in r.stdout
+        with pinned_media_executable(exe) as executable:
+            r = run_process([executable, "-hide_banner", "-muxers"],
+                            capture_output=True, timeout=8, max_output_bytes=1024 * 1024,
+                            env=media_process_environment())
+            if r.returncode != 0 or b"rawvideo" not in r.stdout.split():
+                return False
+            r = run_process([executable, "-hide_banner", "-protocols"],
+                            capture_output=True, timeout=8, max_output_bytes=1024 * 1024,
+                            env=media_process_environment())
+            return r.returncode == 0 and b"https" in r.stdout.split()
     except Exception:
         return False
 
@@ -65,28 +68,18 @@ def _live_headers(url):
 
 
 def find_ffmpeg():
-    """定位 ffmpeg：缓存 → 候选中优先 rawvideo+https 完整版（PATH 可能命中
-    缺 TLS 的精简版）。找不到完整版时回退首个存在的候选（本地文件操作仍可用，
-    直播拉流会由调用方报「缺 https」错误）。"""
-    if _ffmpeg_path[0]:
-        return _ffmpeg_path[0]
-    candidates = [find_ffmpeg_exe(),
-                  "D:/Programs/ffmpeg/bin/ffmpeg.exe",
-                  "D:/Program/ffmpeg/bin/ffmpeg.exe",
-                  "C:/ffmpeg/bin/ffmpeg.exe"]
-    fallback = None
-    for exe in candidates:
-        if not exe or not os.path.exists(exe):
-            continue
-        if _is_full_ffmpeg(exe):
-            _ffmpeg_path[0] = exe
-            _ffmpeg_https[0] = True
-            return exe
-        if fallback is None:
-            fallback = exe
-    if fallback:
-        _ffmpeg_path[0] = fallback
-    return fallback
+    """每次按权威定位器重新验证选定来源，不以缓存或硬编码路径降级。
+
+    返回的工具即使不含网络能力仍可用于本地操作；直播调用方须核对能力。
+    """
+    _ffmpeg_path[0] = ""
+    _ffmpeg_https[0] = False
+    exe = find_ffmpeg_exe()
+    if not exe:
+        return None
+    _ffmpeg_https[0] = _is_full_ffmpeg(exe)
+    _ffmpeg_path[0] = exe
+    return exe
 
 
 class VideoStreamPlayer:

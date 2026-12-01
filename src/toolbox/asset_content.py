@@ -6,10 +6,20 @@ Markdown / HTML / DOCX / 纯文本 → 可嵌入的 HTML 片段。
 from __future__ import annotations
 
 import html as html_lib
+import io
 import os
 import re
-import zipfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from archive_safety import ArchiveSafetyError, BoundedZip
+
+MAX_DOCX_ARCHIVE_BYTES = 32 * 1024**2
+MAX_DOCX_XML_BYTES = 8 * 1024**2
+MAX_DOCX_TOTAL_BYTES = 96 * 1024**2
+MAX_DOCX_ENTRIES = 2048
+MAX_DOCX_RATIO = 300
+MAX_DOCX_HTML_BYTES = 4 * 1024**2
+MAX_DOCX_NODES = 100000
 
 
 def fmt_size(n) -> str:
@@ -111,20 +121,38 @@ def html_to_content(html_text: str):
 
 
 def docx_to_html(path: str) -> str:
-    """docx 正文提取（最小 OOXML 读取，失败返回空串）。"""
-    from xml.sax.saxutils import unescape as xml_unescape
+    """有界 DOCX 正文预览；包、XML 或输出超限时返回空串。"""
     try:
-        with zipfile.ZipFile(path) as z:
-            xml = z.read("word/document.xml").decode("utf-8", "ignore")
+        with BoundedZip(path, max_archive=MAX_DOCX_ARCHIVE_BYTES,
+                        max_entries=MAX_DOCX_ENTRIES, max_member=MAX_DOCX_TOTAL_BYTES,
+                        max_total=MAX_DOCX_TOTAL_BYTES, max_ratio=MAX_DOCX_RATIO, seconds=30) as archive:
+            xml = archive.read("word/document.xml", limit=MAX_DOCX_XML_BYTES)
+            if re.search(br"<!\s*(?:DOCTYPE|ENTITY)\b", xml.replace(b"\x00", b""), re.I):
+                raise ArchiveSafetyError()
+            ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+            out, used, depth, nodes = [], 0, 0, 0
+            for event, element in ET.iterparse(io.BytesIO(xml), events=("start", "end")):
+                archive.check()
+                if event == "start":
+                    nodes += 1
+                    depth += 1
+                    if (nodes > MAX_DOCX_NODES or depth > 64
+                            or nodes == 1 and element.tag != ns + "document"):
+                        raise ArchiveSafetyError()
+                else:
+                    depth -= 1
+                    if element.tag == ns + "p":
+                        line = "".join(node.text or "" for node in element.iter(ns + "t")).strip()
+                        if line:
+                            rendered = f"<p>{html_lib.escape(line)}</p>"
+                            used += len(rendered.encode("utf-8"))
+                            if used > MAX_DOCX_HTML_BYTES:
+                                raise ArchiveSafetyError()
+                            out.append(rendered)
+                        element.clear()
+            return "".join(out)
     except Exception:
         return ""
-    out = []
-    for p in re.findall(r"<w:p[ >].*?</w:p>", xml, re.S):
-        texts = re.findall(r"<w:t[^>]*>(.*?)</w:t>", p, re.S)
-        line = xml_unescape("".join(texts)).strip()
-        if line:
-            out.append(f"<p>{html_lib.escape(line)}</p>")
-    return "".join(out)
 
 
 def text_preview_html(text: str, limit: int = 200000) -> str:

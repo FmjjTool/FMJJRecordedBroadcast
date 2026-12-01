@@ -6,21 +6,21 @@
 - 视频元数据：cv2.VideoCapture → ffprobe JSON（走工具箱统一定位器
   toolbox.utils.find_ffprobe_exe：系统 PATH → 全局设置「FFmpeg 位置」）
 - 视频首帧：ffmpeg 抽帧优先（源实现已有），cv2 回退删除——ffmpeg 不在场时返回 None
-- LIVP 解包（zipfile）与 HEIC 解码（pillow-heif）路径原样保留
+- LIVP 使用有界 ZIP 读取；HEIC 解码仍由 pillow-heif 提供
 """
 
 import os
 import io
 import json
 import math
-import zipfile
 import tempfile
-import shutil
 import subprocess
 from pathlib import Path
 from datetime import datetime
 from typing import Dict, Optional
 from PIL import Image
+from archive_safety import (ArchiveSafetyError, BoundedZip, checked_path,
+                            decode_image, file_digest, identity, safe_component, unlink_owned)
 from image_sorter.constants import SIZE_UNITS, SIZE_UNIT_STEP, BITRATE_UNITS, BITRATE_UNIT_STEP
 from image_sorter.exceptions import CorruptedFileException
 from image_sorter._log import logger
@@ -43,6 +43,20 @@ except ImportError:
 
 LIVE_PHOTO_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".webp", ".bmp"}
 LIVE_PHOTO_VIDEO_SUFFIXES = {".mov", ".mp4", ".avi", ".m4v", ".flv"}
+MAX_LIVP_ARCHIVE_BYTES = 512 * 1024**2
+MAX_LIVP_IMAGE_BYTES = 64 * 1024**2
+MAX_LIVP_VIDEO_BYTES = 512 * 1024**2
+MAX_LIVP_TOTAL_BYTES = 768 * 1024**2
+MAX_LIVP_ENTRIES = 128
+MAX_LIVP_RATIO = 300
+MAX_LIVP_PIXELS = 32 * 1024**2
+
+
+def _live_archive(path):
+    return BoundedZip(path, max_archive=MAX_LIVP_ARCHIVE_BYTES,
+                      max_entries=MAX_LIVP_ENTRIES,
+                      max_member=max(MAX_LIVP_IMAGE_BYTES, MAX_LIVP_VIDEO_BYTES),
+                      max_total=MAX_LIVP_TOTAL_BYTES, max_ratio=MAX_LIVP_RATIO, seconds=60)
 
 
 class _ProbeUnavailable(Exception):
@@ -392,59 +406,57 @@ class MediaInfoExtractor:
             if file_path.suffix.lower() != ".livp":
                 return None
 
-            with zipfile.ZipFile(file_path, "r") as archive:
-                entries = [
-                    name for name in archive.namelist()
-                    if name and not name.endswith("/")
-                ]
+            with _live_archive(file_path) as archive:
+                entries = [name for name, item in archive.infos.items() if not item.is_dir()]
                 image_entry = MediaInfoExtractor._find_archive_entry(entries, LIVE_PHOTO_IMAGE_SUFFIXES)
                 if image_entry:
-                    with archive.open(image_entry, "r") as f:
-                        data = f.read()
-                    with Image.open(io.BytesIO(data)) as img:
-                        return img.convert("RGB").copy()
+                    data = archive.read(image_entry, limit=MAX_LIVP_IMAGE_BYTES)
+                    image = decode_image(data, max_bytes=MAX_LIVP_IMAGE_BYTES, max_pixels=MAX_LIVP_PIXELS)
+                    try:
+                        archive.check()
+                    except BaseException:
+                        image.close()
+                        raise
+                    return image
 
                 video_entry = MediaInfoExtractor._find_archive_entry(entries, LIVE_PHOTO_VIDEO_SUFFIXES)
                 if video_entry:
-                    with archive.open(video_entry, "r") as f:
-                        video_data = f.read()
-
-                    temp_path = None
+                    temp_path = stamp = None
                     try:
                         suffix = Path(video_entry).suffix or ".mp4"
                         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
-                            temp_file.write(video_data)
                             temp_path = Path(temp_file.name)
+                            stamp = identity(temp_path)
+                            archive.copy(video_entry, temp_file, limit=MAX_LIVP_VIDEO_BYTES)
+                            temp_file.flush()
+                            os.fsync(temp_file.fileno())
 
                         frame = MediaInfoExtractor.extract_video_first_frame(temp_path)
                         if frame is not None:
+                            if frame.width * frame.height > MAX_LIVP_PIXELS:
+                                frame.close()
+                                raise ArchiveSafetyError()
+                            archive.check()
                             return frame.convert("RGB")
                     finally:
-                        if temp_path and temp_path.exists():
-                            try:
-                                temp_path.unlink()
-                            except Exception:
-                                pass
-        except zipfile.BadZipFile:
-            logger.error(f"LIVP文件损坏或格式不支持: {file_path}")
-        except Exception as e:
-            logger.log_exception(e, f"提取LIVP封面失败: {file_path}")
+                        if temp_path is not None and stamp is not None:
+                            unlink_owned(temp_path, stamp)
+        except Exception:
+            logger.error("LIVP 封面格式或资源限制不安全")
 
         return None
 
     @staticmethod
     def extract_live_photo_video(file_path: Path, output_path: Path) -> Optional[Path]:
-        """从 LIVP 提取视频部分到指定路径。"""
-
+        """有界提取视频；仅发布完整新文件，不覆盖已有的不同内容。"""
+        staged = stamp = published = None
+        completed = False
         try:
             if file_path.suffix.lower() != ".livp":
                 return None
 
-            with zipfile.ZipFile(file_path, "r") as archive:
-                entries = [
-                    name for name in archive.namelist()
-                    if name and not name.endswith("/")
-                ]
+            with _live_archive(file_path) as archive:
+                entries = [name for name, item in archive.infos.items() if not item.is_dir()]
                 video_entry = MediaInfoExtractor._find_archive_entry(entries, LIVE_PHOTO_VIDEO_SUFFIXES)
                 if not video_entry:
                     return None
@@ -453,14 +465,38 @@ class MediaInfoExtractor:
                 if output_path.suffix.lower() != video_suffix:
                     output_path = output_path.with_suffix(video_suffix)
 
+                output_path = Path(output_path).absolute()
+                safe_component(output_path.name, max_length=240)
+                checked_path(output_path.parent, directory=True, missing=True)
                 output_path.parent.mkdir(parents=True, exist_ok=True)
-                with archive.open(video_entry, "r") as src, open(output_path, "wb") as dst:
-                    shutil.copyfileobj(src, dst)
-                return output_path
-        except zipfile.BadZipFile:
-            logger.error(f"LIVP文件损坏或格式不支持: {file_path}")
-        except Exception as e:
-            logger.log_exception(e, f"提取LIVP视频失败: {file_path}")
+                parent = checked_path(output_path.parent, directory=True)
+                parent_stamp = identity(parent)
+                fd, name = tempfile.mkstemp(prefix=".livp-", suffix=".part", dir=parent)
+                staged = Path(name)
+                stamp = identity(staged)
+                with os.fdopen(fd, "wb") as dst:
+                    archive.copy(video_entry, dst, limit=MAX_LIVP_VIDEO_BYTES)
+                    dst.flush()
+                    os.fsync(dst.fileno())
+                archive.check()
+                if identity(checked_path(parent, directory=True)) != parent_stamp:
+                    raise ArchiveSafetyError()
+                if output_path.exists() or output_path.is_symlink():
+                    # Repeated playback can reuse exactly the same validated cache.
+                    if file_digest(output_path, MAX_LIVP_VIDEO_BYTES) != file_digest(staged, MAX_LIVP_VIDEO_BYTES):
+                        raise ArchiveSafetyError()
+                    return output_path
+                os.link(staged, output_path)
+                published = output_path
+            completed = True
+            return output_path
+        except Exception:
+            logger.error("LIVP 视频格式或资源限制不安全")
+        finally:
+            if published is not None and not completed:
+                unlink_owned(published, stamp)
+            if staged is not None and stamp is not None:
+                unlink_owned(staged, stamp)
 
         return None
 

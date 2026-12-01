@@ -4,11 +4,29 @@ from __future__ import annotations
 
 import atexit
 import json
+import math
 import os
 import shutil
 import tempfile
+import time
 import zipfile
 from datetime import datetime
+from pathlib import Path
+from archive_safety import (ArchiveSafetyError, BoundedZip, checked_path, decode_image,
+                            identity, read_file, safe_component, unlink_owned)
+
+MAX_REPLAY_ARCHIVE_BYTES = 16 * 1024**3
+MAX_REPLAY_VIDEO_BYTES = 16 * 1024**3
+MAX_REPLAY_JSON_BYTES = 16 * 1024**2
+MAX_REPLAY_COVER_BYTES = 16 * 1024**2
+MAX_REPLAY_TOTAL_BYTES = 16 * 1024**3 + 64 * 1024**2
+MAX_REPLAY_ENTRIES = 2048
+MAX_REPLAY_RATIO = 300
+MAX_REPLAY_CASTS = 500000
+MAX_REPLAY_INPUTS = 64
+MAX_REPLAY_MERGE_BYTES = 64 * 1024**2
+MAX_REPLAY_SECONDS = 120
+_REPLAY_ERROR = "回放包格式或资源限制不安全，未生成合并包"
 
 CAST_TXT_TYPES = (
     ("WebcastChatMessage", "弹幕"),
@@ -19,16 +37,13 @@ CAST_TXT_TYPES = (
 )
 
 _tmp_dirs: list[str] = []
+_tmp_owners: dict[str, tuple[int, int]] = {}
 
 
 def cleanup_tmp_dirs():
     """清理解析回放包时解压出的临时视频目录。"""
     for path in list(_tmp_dirs):
-        shutil.rmtree(path, ignore_errors=True)
-        try:
-            _tmp_dirs.remove(path)
-        except ValueError:
-            pass
+        remove_tmp_dir(path)
 
 
 atexit.register(cleanup_tmp_dirs)
@@ -36,11 +51,53 @@ atexit.register(cleanup_tmp_dirs)
 
 def remove_tmp_dir(path):
     """停止回放时立即删除解压目录，并从退出清理列表移除。"""
-    shutil.rmtree(path, ignore_errors=True)
+    path = os.path.abspath(os.fspath(path))
+    stamp = _tmp_owners.get(path)
+    if stamp is None or path not in _tmp_dirs:
+        return
     try:
-        _tmp_dirs.remove(path)
-    except ValueError:
-        pass
+        if identity(checked_path(path, directory=True)) != stamp:
+            return
+        shutil.rmtree(path)
+    except (OSError, ArchiveSafetyError):
+        return
+    _tmp_owners.pop(path, None)
+    _tmp_dirs.remove(path)
+
+
+def _archive(path):
+    return BoundedZip(path, max_archive=MAX_REPLAY_ARCHIVE_BYTES,
+                      max_entries=MAX_REPLAY_ENTRIES,
+                      max_member=max(MAX_REPLAY_VIDEO_BYTES, MAX_REPLAY_JSON_BYTES, MAX_REPLAY_COVER_BYTES),
+                      max_total=MAX_REPLAY_TOTAL_BYTES, max_ratio=MAX_REPLAY_RATIO,
+                      seconds=MAX_REPLAY_SECONDS)
+
+
+def _json(raw):
+    def reject(_value):
+        raise ArchiveSafetyError()
+    return json.loads(raw.decode("utf-8-sig"), parse_constant=reject)
+
+
+def _checked_casts(casts):
+    if not isinstance(casts, list) or len(casts) > MAX_REPLAY_CASTS:
+        raise ArchiveSafetyError()
+    for cast in casts:
+        if not isinstance(cast, dict):
+            raise ArchiveSafetyError()
+        timestamp = cast.get("timestamp") or cast.get("ts") or 0
+        if (not isinstance(timestamp, (int, float)) or isinstance(timestamp, bool)
+                or not math.isfinite(timestamp) or not 0 < timestamp < 253402185600000):
+            raise ArchiveSafetyError()
+        for key in ("user", "gift"):
+            if cast.get(key) is not None and not isinstance(cast[key], dict):
+                raise ArchiveSafetyError()
+    return casts
+
+
+def _cover(raw):
+    with decode_image(raw, max_bytes=MAX_REPLAY_COVER_BYTES, max_pixels=32 * 1024**2):
+        return raw
 
 
 def cast_txt_line(c: dict):
@@ -100,39 +157,68 @@ def write_replay_zip(out_path, casts, *, room, anchor, title="", like_count=0,
     return str(out_path)
 
 
-def merge_replay_zips(paths, out_dir):
-    """读取多个回放包 → 按时间排序去重 → 写一个新的合并包。"""
+def _merge_replay_zips(paths, out_dir):
+    """Read bounded business members, then publish one new complete ZIP."""
+    if not isinstance(paths, (list, tuple)) or not 0 < len(paths) <= MAX_REPLAY_INPUTS:
+        raise ArchiveSafetyError()
+    deadline = time.monotonic() + MAX_REPLAY_SECONDS
+    consumed = 0
+
+    def check():
+        if time.monotonic() >= deadline:
+            raise ArchiveSafetyError()
+
+    def read_member(package, name, limit):
+        nonlocal consumed
+        check()
+        raw = package.read(name, limit=min(limit, MAX_REPLAY_MERGE_BYTES - consumed))
+        consumed += len(raw)
+        return raw
+
+    def add_bundle(data):
+        if isinstance(data, dict) and data.get("_bundle"):
+            # Retain metadata only; do not retain unused arbitrary JSON payloads.
+            bundles.append({key: data.get(key) for key in
+                            ("exportTime", "nickname", "roomId", "avatar", "title", "likeCount")})
+
     all_casts = []
     bundles = []
     cover = None
     skipped = []
     for path in paths:
+        check()
+        path = os.fspath(path)
         try:
             if path.lower().endswith(".json"):
-                with open(path, encoding="utf-8") as f:
-                    data = json.load(f)
+                raw = read_file(path, min(MAX_REPLAY_JSON_BYTES, MAX_REPLAY_MERGE_BYTES - consumed))
+                consumed += len(raw)
+                data = _json(raw)
                 casts = data.get("casts") if isinstance(data, dict) else data
-                if isinstance(data, dict) and data.get("_bundle"):
-                    bundles.append(data)
+                add_bundle(data)
             else:
-                with zipfile.ZipFile(path) as z:
-                    names = z.namelist()
+                with _archive(path) as z:
+                    names = z.infos
                     casts = None
                     if "全量弹幕.json" in names:
-                        casts = json.loads(z.read("全量弹幕.json").decode("utf-8"))
+                        casts = _json(read_member(z, "全量弹幕.json", MAX_REPLAY_JSON_BYTES))
                     if "data.json" in names:
-                        data = json.loads(z.read("data.json").decode("utf-8"))
+                        data = _json(read_member(z, "data.json", MAX_REPLAY_JSON_BYTES))
+                        if not isinstance(data, dict):
+                            raise ArchiveSafetyError()
                         if not casts:
                             casts = data.get("casts") or []
-                        if data.get("_bundle"):
-                            bundles.append(data)
+                        add_bundle(data)
                     if cover is None and "cover.jpg" in names:
-                        cover = z.read("cover.jpg")
+                        cover = _cover(read_member(z, "cover.jpg", MAX_REPLAY_COVER_BYTES))
             if not casts:
                 skipped.append(os.path.basename(path))
                 continue
-            all_casts.extend(c for c in casts
-                             if isinstance(c, dict) and c.get("timestamp"))
+            casts = _checked_casts(casts)
+            if len(all_casts) + len(casts) > MAX_REPLAY_CASTS:
+                raise ArchiveSafetyError()
+            all_casts.extend(c for c in casts if c.get("timestamp"))
+        except ArchiveSafetyError:
+            raise
         except Exception:
             skipped.append(os.path.basename(path))
     if len(all_casts) < 2:
@@ -142,6 +228,7 @@ def merge_replay_zips(paths, out_dir):
     seen = set()
     merged = []
     for c in all_casts:
+        check()
         key = (c.get("timestamp"), c.get("method"),
                (c.get("user") or {}).get("name"), c.get("content"),
                (c.get("gift") or {}).get("name"))
@@ -152,12 +239,16 @@ def merge_replay_zips(paths, out_dir):
 
     bundles.sort(key=lambda b: b.get("exportTime") or "")
     first = bundles[0] if bundles else {}
-    anchor = (first.get("nickname") or "未知主播").strip() or "未知主播"
-    room = str(first.get("roomId") or "room").strip() or "room"
+    anchor = safe_component(first.get("nickname") or "未知主播", max_length=100)
+    room = safe_component(str(first.get("roomId") or "room"), max_length=80)
     like = max((_as_int(b.get("likeCount")) for b in bundles), default=0)
+    out_dir = checked_path(out_dir, directory=True, missing=True)
     out_dir.mkdir(parents=True, exist_ok=True)
+    checked_path(out_dir, directory=True)
+    parent_stamp = identity(out_dir)
     ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
     out = out_dir / f"{anchor}-{room}-合并-{ts}-{len(merged)}条.zip"
+    safe_component(out.name, max_length=240)
     bundle = {
         "_bundle": True,
         "exportTime": datetime.now().isoformat(),
@@ -170,9 +261,43 @@ def merge_replay_zips(paths, out_dir):
         "likeCount": like,
         "casts": merged,
     }
-    _write_zip(out, bundle, merged, cover=cover)
+    # Bound final JSON/TXT expansion before _write_zip constructs its copies.
+    output_bytes = 0
+    encoder = json.JSONEncoder(ensure_ascii=False, indent=1, allow_nan=False)
+    for value in (bundle, merged):
+        for part in encoder.iterencode(value):
+            check()
+            output_bytes += len(part.encode("utf-8"))
+            if output_bytes > MAX_REPLAY_MERGE_BYTES:
+                raise ArchiveSafetyError()
+    for cast in merged:
+        check()
+        line = cast_txt_line(cast)
+        output_bytes += len((line or "").encode("utf-8")) + 1
+        if output_bytes + len(cover or b"") > MAX_REPLAY_MERGE_BYTES:
+            raise ArchiveSafetyError()
+    fd, temp_name = tempfile.mkstemp(prefix=".replay-merge-", suffix=".part", dir=out_dir)
+    os.close(fd)
+    staged = Path(temp_name)
+    stamp = identity(staged)
+    try:
+        _write_zip(staged, bundle, merged, cover=cover)
+        check()
+        if identity(checked_path(out_dir, directory=True)) != parent_stamp:
+            raise ArchiveSafetyError()
+        os.link(staged, out)  # Atomic, fails when any target already exists.
+    finally:
+        unlink_owned(staged, stamp)
     return {"out": str(out), "total": len(all_casts), "merged": len(merged),
             "skipped": skipped, "files": len(paths)}
+
+
+def merge_replay_zips(paths, out_dir):
+    """合并虚构/用户选择的本地包；拒绝不安全输入，错误不带路径或内容。"""
+    try:
+        return _merge_replay_zips(paths, out_dir)
+    except Exception:
+        raise ValueError(_REPLAY_ERROR) from None
 
 
 def _as_int(value) -> int:
@@ -184,41 +309,51 @@ def _as_int(value) -> int:
 
 def parse_replay_file(path):
     """解析回放包 → dict(casts/bundle/video/rec_meta/zip_dir/cover)，失败返回 None。"""
+    tmp = None
+    completed = False
     try:
+        path = os.fspath(path)
         if path.lower().endswith(".json"):
-            with open(path, "r", encoding="utf-8") as f:
-                bundle = json.load(f)
+            bundle = _json(read_file(path, MAX_REPLAY_JSON_BYTES))
             casts = (bundle or {}).get("casts") if isinstance(bundle, dict) else None
-            if isinstance(casts, list) and casts:
+            if casts:
+                _checked_casts(casts)
                 return {"casts": casts, "bundle": bundle}
             return None
-        with zipfile.ZipFile(path) as z:
-            names = set(z.namelist())
+        with _archive(path) as z:
+            names = z.infos
             if "data.json" not in names:
                 return None
-            bundle = json.loads(z.read("data.json").decode("utf-8"))
+            bundle = _json(z.read("data.json", limit=MAX_REPLAY_JSON_BYTES))
             casts = bundle.get("casts") if isinstance(bundle, dict) else None
-            if not isinstance(casts, list) or not casts:
+            if not casts:
                 return None
+            _checked_casts(casts)
             out = {"casts": casts, "bundle": bundle}
             if "recording_meta.json" in names:
-                try:
-                    out["rec_meta"] = json.loads(
-                        z.read("recording_meta.json").decode("utf-8"))
-                except Exception:
-                    pass
+                meta = _json(z.read("recording_meta.json", limit=MAX_REPLAY_JSON_BYTES))
+                if not isinstance(meta, dict):
+                    raise ArchiveSafetyError()
+                out["rec_meta"] = meta
             for name in names:
                 if name.lower().startswith("cover."):
-                    out["cover"] = z.read(name)
+                    out["cover"] = _cover(z.read(name, limit=MAX_REPLAY_COVER_BYTES))
                     break
             if "recording.flv" in names:
-                tmp = tempfile.mkdtemp(prefix="replay_")
+                tmp = os.path.abspath(tempfile.mkdtemp(prefix="replay_"))
+                _tmp_owners[tmp] = identity(tmp)
+                _tmp_dirs.append(tmp)  # Register before the first fallible copy.
                 vpath = os.path.join(tmp, "recording.flv")
-                with z.open("recording.flv") as src, open(vpath, "wb") as f:
-                    shutil.copyfileobj(src, f, 1024 * 1024)
+                with open(vpath, "xb") as f:
+                    z.copy("recording.flv", f, limit=MAX_REPLAY_VIDEO_BYTES)
+                    f.flush()
+                    os.fsync(f.fileno())
                 out["video"] = vpath
                 out["zip_dir"] = tmp
-                _tmp_dirs.append(tmp)
-            return out
+        completed = True
+        return out
     except Exception:
         return None
+    finally:
+        if tmp is not None and not completed:
+            remove_tmp_dir(tmp)

@@ -16,13 +16,39 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
-import tempfile
+import stat
+from contextlib import ExitStack
 from pathlib import Path
+
+from .media_process import run_media
+from .media_stream_process import pinned_media_executable
+from .recording_file_guard import locked_directory
+from .subprocess_guard import ProcessError
 
 # 音轨录制产物不转 mp4
 _AUDIO_EXTS = {".m4a", ".aac", ".mp3", ".wav"}
 _SEGMENT_RE = re.compile(r"^(?P<base>.+)_(?P<index>\d{3})$")
+_MAX_SEGMENTS = 4096
+_MAX_LIST_BYTES = 2 * 1024 * 1024
+_MAX_PACKAGE_BYTES = 1024 ** 4
+_FORMATS = {".ts": "mpegts", ".flv": "flv", ".mp4": "mov",
+            ".m4a": "mov", ".aac": "aac", ".mp3": "mp3", ".wav": "wav"}
+
+
+def _cancelled(cancel):
+    return bool(cancel is not None and (cancel.is_set() if hasattr(cancel, "is_set") else cancel()))
+
+
+def _source_path(value):
+    raw = os.fspath(value)
+    if (not isinstance(raw, str) or len(raw) > 16000
+            or not re.match(r"^[A-Za-z]:[\\/]", raw)
+            or any(ord(ch) < 32 for ch in raw)):
+        raise ValueError("invalid recording path")
+    path = Path(raw)
+    if path.suffix.lower() not in _FORMATS:
+        raise ValueError("unsupported recording format")
+    return path
 
 
 def _size(path: Path) -> int:
@@ -49,13 +75,21 @@ def collect_segments(path) -> list[Path]:
         return [path] if path.exists() else []
 
     found = []
-    for item in folder.iterdir():
-        if not item.is_file() or item.suffix.lower() != path.suffix.lower():
+    for scanned, item in enumerate(folder.iterdir(), 1):
+        if scanned > 100000:
+            raise ValueError("recording directory scan limit")
+        if item.suffix.lower() != path.suffix.lower():
             continue
         name = item.stem
         if name == base or re.match(r"^" + re.escape(base) + r"_\d{3}$", name):
-            if _size(item) > 0:
+            info = item.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or getattr(info, "st_file_attributes", 0) & 0x400):
+                raise ValueError("unsafe recording segment")
+            if info.st_size > 0:
                 found.append(item)
+                if len(found) > _MAX_SEGMENTS:
+                    raise ValueError("recording segment count limit")
     if not found:
         return [path] if _size(path) > 0 else []
     found.sort(key=lambda p: (0 if p.stem == base else 1, p.stem))
@@ -72,73 +106,110 @@ def output_path(source) -> Path:
         stem = stem[:-3]
     candidate = folder / f"{stem}_打包{suffix}"
     index = 2
-    while candidate.exists():
+    while os.path.lexists(candidate):
+        if index > _MAX_SEGMENTS:
+            raise ValueError("recording output name limit")
         candidate = folder / f"{stem}_打包_{index}{suffix}"
         index += 1
     return candidate
 
 
-def _concat_list(paths: list[Path], workdir: Path) -> Path:
-    """写 ffmpeg concat 清单（路径里的单引号按官方规则转义）。"""
-    list_path = workdir / "concat.txt"
+def _concat_text(paths: list[Path]) -> str:
+    if not 0 < len(paths) <= _MAX_SEGMENTS:
+        raise ValueError("recording segment count limit")
     lines = []
+    size = 0
     for p in paths:
-        safe = str(p).replace("'", "'\\''")
-        lines.append(f"file '{safe}'")
-    list_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        raw = os.fspath(p)
+        if not isinstance(raw, str) or any(ord(ch) < 32 for ch in raw):
+            raise ValueError("invalid recording segment path")
+        safe = raw.replace("\\", "/").replace("'", "'\\''")
+        entry = f"file '{safe}'\noption format_whitelist mpegts,flv,mov,aac,mp3,wav\n"
+        size += len(entry.encode("utf-8"))
+        if size > _MAX_LIST_BYTES:
+            raise ValueError("recording concat list limit")
+        lines.append(entry)
+    return "".join(lines)
+
+
+def _concat_list(paths: list[Path], workdir: Path) -> Path:
+    """兼容工具接口；清单有界且独占创建，不覆盖已有文件。"""
+    text = _concat_text(paths)
+    list_path = workdir / "concat.txt"
+    with list_path.open("x", encoding="utf-8") as stream:
+        stream.write(text)
     return list_path
 
 
-def package_file(path, progress=None) -> dict:
+def package_file(path, progress=None, cancel=None) -> dict:
     """把一场录制打包成 mp4。返回 {ok, source, output, message, segments}。"""
-    sources = collect_segments(path)
     result = {"ok": False, "source": str(path), "output": "", "message": "",
-              "segments": [str(p) for p in sources]}
-    if not sources:
-        result["message"] = "没有可打包的录制文件（可能还没写入内容）"
-        return result
-
-    from toolbox.live_video import find_ffmpeg
-    exe = find_ffmpeg()
-    if not exe:
-        result["message"] = "未找到 ffmpeg，无法打包（原文件已保留）"
-        return result
-
-    out = output_path(sources[0])
-    if progress:
-        progress(f"打包 {sources[0].stem}（{len(sources)} 个文件）…")
-
-    kwargs = {}
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-    with tempfile.TemporaryDirectory(prefix="fmjj_pack_") as tmp:
-        if len(sources) == 1:
-            cmd = [exe, "-y", "-hide_banner", "-loglevel", "error",
-                   "-i", str(sources[0]), "-c", "copy",
-                   "-movflags", "+faststart", str(out)]
-        else:
-            list_path = _concat_list(sources, Path(tmp))
-            cmd = [exe, "-y", "-hide_banner", "-loglevel", "error",
-                   "-f", "concat", "-safe", "0", "-i", str(list_path),
-                   "-c", "copy", "-movflags", "+faststart", str(out)]
-        try:
-            proc = subprocess.run(cmd, capture_output=True, timeout=1800, **kwargs)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            result["message"] = f"打包失败：{type(exc).__name__}"
-            return result
-
-    if proc.returncode != 0 or not out.exists() or _size(out) <= 0:
-        detail = (proc.stderr or b"").decode("utf-8", "ignore").strip().splitlines()
-        result["message"] = "打包失败：" + (detail[-1][:120] if detail else "ffmpeg 返回错误")
-        return result
-
-    result.update({"ok": True, "output": str(out),
-                   "message": f"已打包 {len(sources)} 个文件 → {out.name}"})
+              "segments": []}
+    try:
+        if _cancelled(cancel):
+            raise ProcessError("cancelled")
+        source = _source_path(path)
+        with locked_directory(source.parent) as directory, ExitStack() as pins:
+            sources = collect_segments(source)
+            result["segments"] = [str(p) for p in sources]
+            if not sources:
+                result["message"] = "没有可打包的录制文件（可能还没写入内容）"
+                return result
+            total_bytes = 0
+            for item in sources:
+                if _cancelled(cancel):
+                    raise ProcessError("cancelled")
+                pinned = pins.enter_context(directory.file(item.name))
+                total_bytes += pinned.size
+                if total_bytes > _MAX_PACKAGE_BYTES:
+                    raise ProcessError("output")
+            from .utils import find_ffmpeg_exe
+            exe = find_ffmpeg_exe()
+            if not exe:
+                result["message"] = "未找到 ffmpeg，无法打包（原文件已保留）"
+                return result
+            out = output_path(sources[0])
+            if progress:
+                progress(f"打包 {sources[0].stem}（{len(sources)} 个文件）…")
+            with directory.temporary(out.suffix) as temporary:
+                budget = min(_MAX_PACKAGE_BYTES, max(16 * 1024 * 1024, total_bytes * 2))
+                def checkpoint():
+                    if temporary.size > budget:
+                        raise ProcessError("output")
+                    return _cancelled(cancel)
+                cmd = [exe, "-y", "-hide_banner", "-loglevel", "error"]
+                options = {}
+                if len(sources) == 1:
+                    cmd += ["-f", _FORMATS[source.suffix.lower()], "-i", str(sources[0])]
+                else:
+                    cmd += ["-f", "concat", "-safe", "0", "-i", "-"]
+                    options["input"] = _concat_text(sources).encode("utf-8")
+                cmd += ["-c", "copy"]
+                if out.suffix.lower() in {".mp4", ".m4a"}:
+                    cmd += ["-movflags", "+faststart"]
+                cmd.append(str(temporary.path))
+                with pinned_media_executable(exe) as executable:
+                    cmd[0] = executable
+                    proc = run_media(cmd, capture_output=True, timeout=1800,
+                                     max_output_bytes=1024 * 1024, cancel=checkpoint, **options)
+                if proc.returncode != 0 or temporary.size <= 0:
+                    raise ProcessError("exit")
+                if checkpoint():
+                    raise ProcessError("cancelled")
+                published = temporary.publish(out.name)
+                result["output"] = str(published)
+        result.update({"ok": True, "output": str(published),
+                       "message": f"已打包 {len(sources)} 个文件 → {out.name}"})
+    except ProcessError as exc:
+        result["message"] = "打包失败：" + str(exc)
+    except FileExistsError:
+        result["message"] = "打包失败：输出文件已存在（原文件已保留）"
+    except Exception:
+        result["message"] = "打包失败：文件不可安全读写或工具不可用（原文件已保留）"
     return result
 
 
-def package_many(paths, progress=None) -> list[dict]:
+def package_many(paths, progress=None, cancel=None) -> list[dict]:
     """批量打包（按场次去重），progress(done, total, text) 用于界面进度。"""
     seen, results = set(), []
     files = []
@@ -157,5 +228,7 @@ def package_many(paths, progress=None) -> list[dict]:
             if progress:
                 progress(_i, _t, text)
         tick(f"准备打包 {Path(path).name}…")
-        results.append(package_file(path, progress=tick))
+        results.append(package_file(path, progress=tick, cancel=cancel))
+        if _cancelled(cancel):
+            break
     return results

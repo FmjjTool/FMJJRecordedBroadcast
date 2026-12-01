@@ -733,8 +733,7 @@ class _TsTimestamps:
 class FfmpegRecorder:
     """ffmpeg -c copy 录制（江湖「录制流」等价实现）。
 
-    stderr 必须落文件而不是 PIPE：长跑时 PIPE 写满 64KB 会让 ffmpeg 卡死，
-    表现为「显示录制中但文件不再增长」（参考项目踩过的坑）。
+    stderr 由进程 owner 持续有界读取并丢弃，不保存可能含签名的原生日志。
 
     fmt="ts"（抖音默认）走 MPEG-TS：TS 每个 PES 自带 PTS，播放器/Premiere
     遇到时间戳跳变会自行重新同步，不像 FLV 那样整段花屏；而且 TS 可以任意
@@ -773,7 +772,7 @@ class FfmpegRecorder:
 
     # ---------- 命令组装 ----------
     def _build_args(self, exe):
-        args = [exe, "-hide_banner", "-loglevel", "warning",
+        args = [exe, "-hide_banner", "-loglevel", "warning", "-n",
                 "-rw_timeout", "15000000"]
         hdr = "".join("%s: %s\r\n" % (k, v) for k, v in self.headers.items() if v)
         if hdr:
@@ -820,24 +819,24 @@ class FfmpegRecorder:
             return False
         os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
         args, use_pipe = self._build_args(exe)
+        if not use_pipe and not self.segment_minutes and os.path.lexists(self.path):
+            self.error = "录制输出已存在，已停止启动"
+            return False
         try:
-            os.makedirs(self.log_dir, exist_ok=True)
-            self._errf = open(os.path.join(
-                self.log_dir, os.path.basename(self.path) + ".ffmpeg.log"), "wb")
+            from .media_stream_process import spawn_media_stream
             if use_pipe:
                 # 管道 + 追加写：断流重连后接着原文件写，不截断已录内容
                 self._out = open(self.path, "ab")
-                self._proc = subprocess.Popen(
+                self._proc = spawn_media_stream(
                     args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    stderr=self._errf, bufsize=0,
-                    creationflags=CREATE_NO_WINDOW)
+                    timeout=86400)
                 self._pump_t = threading.Thread(target=self._pump, daemon=True,
                                                 name="ffmpeg-pump")
                 self._pump_t.start()
             else:
-                self._proc = subprocess.Popen(
+                self._proc = spawn_media_stream(
                     args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                    stderr=self._errf, creationflags=CREATE_NO_WINDOW)
+                    timeout=86400)
         except (OSError, RuntimeError):
             self.error = "录制进程启动失败"
             self._abort_start()
@@ -1019,6 +1018,14 @@ class FfmpegRecorder:
         except Exception:
             self._timestamps.reliable = False
             self.error = "录制进程未能完整收尾"
+            try:
+                p.terminate()
+                if self._pump_t is not None:
+                    self._pump_t.join(timeout=5)
+                if self._pump_t is None or not self._pump_t.is_alive():
+                    self._close_all()
+            except Exception:
+                pass
         finally:
             self._finished.set()
 
@@ -1046,6 +1053,7 @@ class FfmpegRecorder:
 
     def stop(self, timeout=20):
         """发 'q' 让 ffmpeg 写完文件尾；超时才 terminate（会丢尾）。"""
+        from .subprocess_guard import ProcessError
         p = self._proc
         if p is None:
             return True
@@ -1058,6 +1066,7 @@ class FfmpegRecorder:
                 p.stdin.close()
         except Exception:
             pass
+        owner_failed = False
         try:
             p.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -1070,6 +1079,14 @@ class FfmpegRecorder:
                     p.wait(timeout=5)
                 except Exception:
                     pass
+        except ProcessError:
+            owner_failed = True
+            self._timestamps.reliable = False
+            self.error = "录制进程未能完整收尾"
+            try:
+                p.terminate()
+            except Exception:
+                pass
         t = self._wait_t
         if t is not None and t is not threading.current_thread():
             t.join(timeout=7)
@@ -1077,10 +1094,16 @@ class FfmpegRecorder:
             self._timestamps.reliable = False
             self.error = "录制进程未能完整收尾"
             return False
-        return self._cleanup_ok
+        return self._cleanup_ok and not owner_failed
 
     def _close_all(self):
         closed = True
+        process = self._proc
+        if process is not None and hasattr(process, "close"):
+            try:
+                closed = bool(process.close())
+            except Exception:
+                closed = False
         for attr in ("_out", "_errf"):
             f = getattr(self, attr, None)
             setattr(self, attr, None)
