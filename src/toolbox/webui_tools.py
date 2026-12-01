@@ -724,9 +724,9 @@ def video_tracks(rel_path: str) -> dict:
             "note": "提取或删除轨道都只生成新文件，不修改源视频。"}
 
 
-def extract_video_tracks(rel_path: str, on_progress=None,
+def extract_video_tracks(rel_path: str, indices=None, on_progress=None,
                          is_cancelled=None) -> dict:
-    from toolbox.edit_engine import EditError, extract_all_tracks
+    from toolbox.edit_engine import EditError, extract_all_tracks, extract_track, probe_tracks
 
     root = _work_root()
     if root is None:
@@ -734,15 +734,40 @@ def extract_video_tracks(rel_path: str, on_progress=None,
     path = _resolve(root, str(rel_path or ""))
     if is_cancelled and is_cancelled():
         raise ToolCancelled("任务已取消")
+    chosen = None
+    if indices is not None:
+        if not isinstance(indices, list) or not indices:
+            raise ValueError("请先勾选要提取的轨道")
+        try:
+            chosen = sorted({int(value) for value in indices})
+        except (TypeError, ValueError) as exc:
+            raise ValueError("轨道编号不正确") from exc
+        if any(value < 0 for value in chosen):
+            raise ValueError("轨道编号不正确")
     try:
-        outputs = extract_all_tracks(
-            path, root,
-            progress=lambda percent, message: _report(
-                on_progress, max(0, min(100, int(percent))) / 100.0, 1,
-                message or "提取轨道"))
+        if chosen is None:
+            outputs = extract_all_tracks(
+                path, root,
+                progress=lambda percent, message: _report(
+                    on_progress, max(0, min(100, int(percent))) / 100.0, 1,
+                    message or "提取轨道"))
+        else:
+            tracks = {int(item.get("index", -1)): item
+                      for item in probe_tracks(path)}
+            if any(value not in tracks for value in chosen):
+                raise ValueError("所选轨道不存在，请刷新轨道列表")
+            outputs = []
+            total = len(chosen)
+            for position, value in enumerate(chosen, 1):
+                if is_cancelled and is_cancelled():
+                    raise ToolCancelled("任务已取消")
+                outputs.append(extract_track(path, tracks[value], root))
+                _report(on_progress, position / total, 1,
+                        f"提取轨道 {position}/{total}")
     except EditError as exc:
         raise RuntimeError(str(exc)) from exc
-    return {"summary": f"已提取 {len(outputs)} 条轨道",
+    scope = "选中" if chosen is not None else "全部"
+    return {"summary": f"已提取{scope} {len(outputs)} 条轨道",
             "outputs": [item.name for item in outputs], "ok": True}
 
 

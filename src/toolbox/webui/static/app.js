@@ -7763,6 +7763,7 @@
         var trackBoxes = [];
         var reloadBtn = h('button', { class: 'btn', type: 'button' }, '刷新轨道');
         var extractBtn = h('button', { class: 'btn primary', type: 'button' }, '提取全部轨道');
+        var extractSelectedBtn = h('button', { class: 'btn', type: 'button' }, '提取选中轨道');
         var removeBtn = h('button', { class: 'btn danger', type: 'button' }, '删除选中轨道');
         var audioSel = h('select', { class: 'select grow' });
         var subSel = h('select', { class: 'select grow' });
@@ -7771,7 +7772,7 @@
         var subtitleBtn = h('button', { class: 'btn', type: 'button' }, '添加字幕');
         tabHost.appendChild(h('div', { class: 'toolbar' },
           h('span', { class: 'muted small' }, '先在表格勾选 1 个视频；提取与删除都只生成新文件。'),
-          h('span', { style: 'flex:1' }), reloadBtn, extractBtn));
+          h('span', { style: 'flex:1' }), reloadBtn, extractSelectedBtn, extractBtn));
         tabHost.appendChild(infoHost);
         tabHost.appendChild(tableHost);
         tabHost.appendChild(h('div', { class: 'toolbar', style: 'margin-top:8px' },
@@ -7796,12 +7797,15 @@
           var one = !!currentPath();
           reloadBtn.disabled = running || !one;
           extractBtn.disabled = running || !one;
+          extractSelectedBtn.disabled = running || !one
+            || !trackBoxes.some(function (entry) { return entry.box.checked; });
           removeBtn.disabled = running || !one
             || !trackBoxes.some(function (entry) { return entry.box.checked; });
           audioAppendBtn.disabled = running || !one || !audioSel.value;
           audioReplaceBtn.disabled = running || !one || !audioSel.value;
           subtitleBtn.disabled = running || !one || !subSel.value;
           extractBtn.textContent = running ? '处理中…' : '提取全部轨道';
+          extractSelectedBtn.textContent = running ? '处理中…' : '提取选中轨道';
           removeBtn.textContent = running ? '处理中…' : '删除选中轨道';
         }
         actionRefreshers.push(sync);
@@ -7892,6 +7896,19 @@
           var path = currentPath();
           if (!path) return;
           runOp('/api/tools/video/tracks/extract', { path: path }, '提取轨道');
+        });
+        extractSelectedBtn.addEventListener('click', function () {
+          var path = currentPath();
+          if (!path) return;
+          var indices = trackBoxes.filter(function (entry) {
+            return entry.box.checked;
+          }).map(function (entry) { return entry.index; });
+          if (!indices.length) {
+            toast('请先勾选要提取的轨道', 'warning');
+            return;
+          }
+          runOp('/api/tools/video/tracks/extract',
+            { path: path, indices: indices }, '提取选中轨道');
         });
         removeBtn.addEventListener('click', function () {
           var path = currentPath();

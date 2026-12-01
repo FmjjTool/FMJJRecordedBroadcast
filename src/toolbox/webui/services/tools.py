@@ -396,10 +396,13 @@ class ToolService:
         rel = str(payload.get("path") or "").strip()
         if not rel:
             raise ValueError("请选择视频")
+        indices = payload.get("indices")
+        if indices is not None and (not isinstance(indices, list) or not indices):
+            raise ValueError("请先勾选要提取的轨道")
         return self._submit_video(
             "video_tracks_extract",
             lambda task: webui_tools.extract_video_tracks(
-                rel, on_progress=self._video_progress(task),
+                rel, indices=indices, on_progress=self._video_progress(task),
                 is_cancelled=self._video_cancelled(task)))
 
     def start_video_tracks_remove(self, payload: dict) -> dict:
