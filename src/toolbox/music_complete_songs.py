@@ -41,8 +41,39 @@ PLATFORM_SPECS = (
 )
 
 
+_NOVELFM_HOSTS = {"m.novelfm.com", "novelfm.com",
+                  "m.changdunovel.com", "changdunovel.com"}
+
+
+def _checked_novelfm_reference(mode: str, reference: str) -> str:
+    """番茄音乐只做单曲解析：允许整段分享口令，但只把其中官方 URL 交给适配器。
+
+    平台没有搜索接口，也不接受任意文本当歌曲 ID；服务边界在这里把
+    「书名号 + emoji + 口令码」的分享正文收敛成一个受信任的 HTTPS 链接。
+    """
+    if mode != "song":
+        raise ValueError("番茄音乐仅支持分享链接单曲解析")
+    if not isinstance(reference, str) or not reference.strip():
+        raise ValueError("请粘贴番茄音乐分享口令或分享链接")
+    if len(reference) > 2048:
+        raise ValueError("分享内容过长，请只粘贴一条分享口令")
+    from music.scrapers.novelfm import extract_share_url
+    url = extract_share_url(reference)
+    if not url:
+        raise ValueError("未识别到番茄音乐分享链接，请粘贴完整分享口令或 m.novelfm.com/s/ 链接")
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if (parts.scheme != "https" or host not in _NOVELFM_HOSTS
+            or parts.username or parts.password or parts.port not in {None, 443}
+            or any(char.isspace() for char in url)):
+        raise ValueError("请输入番茄音乐官方分享链接")
+    return url
+
+
 def _checked_platform_reference(platform: str, mode: str, reference: str) -> str:
     """在服务边界拒绝非官方 URL；适配器只接收当前平台的输入。"""
+    if platform == "novelfm":
+        return _checked_novelfm_reference(mode, reference)
     hosts = {
         "netease": {"music.163.com", "y.music.163.com", "m.music.163.com"},
         "qq": {"y.qq.com", "i.y.qq.com", "c.y.qq.com"},
@@ -81,6 +112,9 @@ def _platform_scraper(platform: str):
     if platform == "kugou_lite":
         from music.scrapers.kugou_lite import KuGouLiteScraper
         return KuGouLiteScraper()
+    if platform == "novelfm":
+        from music.scrapers.novelfm import NovelfmScraper
+        return NovelfmScraper()
     scraper_cls = next((spec[2] for spec in PLATFORM_SPECS if spec[0] == platform), None)
     if scraper_cls is None:
         raise ValueError("不支持的平台")
@@ -148,6 +182,8 @@ def fetch_platform_resource(platform: str, mode: str, reference: str,
             "qq": r"[A-Za-z0-9]{1,64}", "kuwo": r"[0-9]{1,20}",
             "kugou": r"[a-fA-F0-9]{32}", "kugou_lite": r"[a-fA-F0-9]{32}",
             "5sing": r"(?:[a-fA-F0-9]{32}|(?:yc|fc|bz)/[0-9]{1,20})",
+            # 短链 code 或完整的 music-share 长链（长链里含 share_id 等参数）
+            "novelfm": r"(?:[A-Za-z0-9_-]{4,64}|https://[A-Za-z0-9._/?=&%:+~-]{1,1024})",
         }
         if (not isinstance(song_id, str) or not re.fullmatch(patterns[platform], song_id)
                 or song_id.isdigit() and int(song_id) <= 0):

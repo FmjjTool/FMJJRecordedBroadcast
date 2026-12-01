@@ -56,6 +56,8 @@ PLATFORMS = [
     # 5sing 没有专辑，不提供「专辑解析」
     ("5sing", "5sing音乐", ["search", "song", "playlist", "artist"]),
     ("kugou_lite", "酷狗概念版", ["search", "song", "playlist", "album", "artist"]),
+    # 番茄音乐无开放 Web 搜索，只提供分享链接单曲解析
+    ("novelfm", "番茄音乐", ["song"]),
 ]
 
 MERGE_PLATFORM = "all"
@@ -109,6 +111,9 @@ PLACEHOLDERS = {
         "playlist": "歌单链接或 specialid（与酷狗同库，例：https://www.kugou.com/yy/special/single/9580287.html）",
         "album": "专辑链接 / 专辑 ID / 专辑名（与酷狗同库）",
         "artist": "歌手名或主页链接（与酷狗同库，例：https://www.kugou.com/singer/188254.html）",
+    },
+    "novelfm": {
+        "song": "粘贴番茄音乐整段分享口令，或 https://m.novelfm.com/s/xxx/ 链接",
     },
 }
 
@@ -808,8 +813,8 @@ class NeteasePage(BasePage):
                 self.quality_menu.addItem(name, value)
             self.quality_menu.setEnabled(self.quality_menu.count() > 1)
         self.quality_menu.blockSignals(False)
-        # 默认模式（album 仅网易云）
-        self._switch_mode("search")
+        # 默认模式（album 仅网易云）；只支持单曲解析的平台直接进该模式
+        self._switch_mode("search" if "search" in allowed else allowed[0])
         if platform == MERGE_PLATFORM:
             # 切到五平台对比就先把五个空框架摆出来，不等搜索
             self._result_kind = "multi"

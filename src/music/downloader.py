@@ -299,12 +299,19 @@ def _url_kugou_lite(song: SongInfo, quality: str) -> _UrlResult:
         return _UrlResult(error="酷狗概念版下载地址请求失败，请稍后重试")
 
 
+def _url_novelfm(song: SongInfo, quality: str) -> _UrlResult:
+    """番茄音乐：重新解析分享页拿新鲜签名直链（仅 128k AAC-LC）。"""
+    from .novelfm_download import resolve_novelfm_url
+    return resolve_novelfm_url(song, quality)
+
+
 _RESOLVERS = {
     "kugou": _url_kugou,
     "kuwo": _url_kuwo,
     "5sing": _url_fivesing,
     "qq": _url_qq,
     "kugou_lite": _url_kugou_lite,
+    "novelfm": _url_novelfm,
 }
 
 _REFERERS = {
@@ -313,6 +320,7 @@ _REFERERS = {
     "5sing": "https://5sing.kugou.com/",
     "qq": "https://y.qq.com/",
     "kugou_lite": "https://www.kugou.com/",
+    "novelfm": "https://m.novelfm.com/",
 }
 
 
@@ -356,6 +364,9 @@ def download_song(song: SongInfo, out_dir: str, quality: str = "",
 def quality_options(platform: str) -> list[tuple[str, str]]:
     """(值, 显示名) 列表。"""
     highest = [("highest", "最高可用")]
+    if platform == "novelfm":
+        # 实测只有 128k AAC-LC 一档，不列出平台并不存在的无损 / 320k 选项
+        return [("highest", "最高可用（128k AAC）"), ("128k", "128k 标准")]
     if platform == "5sing":
         return highest + [("320k", "320k SQ"), ("192k", "192k HQ"), ("128k", "128k 标准")]
     if platform in ("kugou", "kuwo", "kugou_lite", "qq"):

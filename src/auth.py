@@ -164,6 +164,7 @@ PLATFORM_NAMES = {
     "kugou_lite": "酷狗概念版",
     "kuwo": "酷我",
     "5sing": "5sing",
+    "novelfm": "番茄音乐",
     "xiaohongshu": "小红书",
     "kuaishou": "快手",
     "taobao": "淘宝",

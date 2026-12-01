@@ -8,6 +8,7 @@ from .kugou import KugouScraper
 from .kuwo import KuwoScraper
 from .fivesing import FiveSingScraper
 from .kugou_lite import KuGouLiteScraper
+from .novelfm import NovelfmScraper
 
 __all__ = [
     "QQMusicScraper",
@@ -16,4 +17,5 @@ __all__ = [
     "KuwoScraper",
     "FiveSingScraper",
     "KuGouLiteScraper",
+    "NovelfmScraper",
 ]

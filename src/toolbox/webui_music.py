@@ -20,7 +20,7 @@ def download_quality_options() -> dict:
     """桌面与 Web 共用平台音质声明，不在前端手抄参数映射。"""
     from music.downloader import quality_options
     catalog = {pid: [{"value": value, "label": label} for value, label in quality_options(pid)]
-               for pid in ("qq", "kugou", "kuwo", "5sing", "kugou_lite")}
+               for pid in ("qq", "kugou", "kuwo", "5sing", "kugou_lite", "novelfm")}
     catalog["all"] = [{"value": "highest", "label": "各平台最高可用"},
                       {"value": "flac", "label": "无损 FLAC / APE"},
                       {"value": "320k", "label": "320k 高音质"},
