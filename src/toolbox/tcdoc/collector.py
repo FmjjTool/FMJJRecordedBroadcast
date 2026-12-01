@@ -1,0 +1,1253 @@
+"""腾讯文档监控 · 浏览器能力（正文预览 / 登录 / 诊断 + 旧版指标兜底）。
+
+浏览量和表格同步已改走 `http_api` 纯 HTTP 直连，不再启动浏览器；
+本模块保留浏览器用于：
+1. 正文预览（AI 文档逐页抓取，页面交互无法用接口替代）；
+2. 统一管理器已提供的当前登录态注入；
+3. 页面改版时的诊断包；
+4. `collect()` 旧版浏览器指标采集，作为接口异常时的备用路径。
+
+浏览器统一走 toolbox.browser.launch（系统 Edge → Chrome → 本地内核），
+不单独维护渠道列表。
+"""
+
+from __future__ import annotations
+
+import re
+import os
+import tempfile
+import time
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from toolbox.browser import launch as pw_launch
+
+from . import config as cfg_mod
+from . import body_images
+from .browser_identity import (BrowserIdentityGuard, SessionStopped, browser_step,
+                               browser_task, check_active, current_scope,
+                               require_browser_context, validate_document)
+
+PAGE_TIMEOUT = 90_000
+LOGIN_TIMEOUT = 900
+
+# 页面可用性等待 / 登录态识别
+LOGIN_HINTS = ("登录腾讯文档", "立即登录", "扫码登录")
+
+# 弹层里的汇总文案，如「浏览量 16566」「文档成员 · 1704」
+VIEW_PATTERNS = (
+    r"浏览量\s*[:：]?\s*(\d{1,9})",
+    r"浏览(?:次数|人数|总量)\s*[:：]?\s*(\d{1,9})",
+)
+MEMBER_PATTERNS = (
+    r"文档成员\s*[·•:：]?\s*(\d{1,9})",
+    r"成员\s*[·•:]\s*(\d{1,9})",
+    r"共\s*(\d{1,9})\s*[个位]?成员",
+    r"(\d{1,9})\s*位成员",
+    r"成员数\s*[:：]?\s*(\d{1,9})",
+)
+
+MEMBER_ENTRIES = ["文档成员", "成员管理", "文档成员管理", "协作成员", "成员"]
+VIEW_ENTRIES = ["浏览记录", "浏览统计", "文档浏览", "浏览量"]
+
+OVERLAY_SELECTORS = (
+    ".dui-modal",
+    "[class*=dui-modal]",
+    "[class*=drawer]",
+    "[class*=dui-dialog]",
+    "[class*=dialog]",
+    "[class*=popover]",
+)
+
+CLICKABLE_ANCESTOR = (
+    "e => e.closest('button, [role=button], [class*=button], [class*=trigger]') || e"
+)
+
+_LAUNCH_ARGS = ["--disable-blink-features=AutomationControlled", "--disable-notifications",
+                "--no-proxy-server"]
+
+
+class LoginRequired(RuntimeError):
+    """登录态缺失或已过期。"""
+
+
+# ==================== 浏览器基础 ====================
+
+@browser_step
+def _sync_api():
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:  # noqa: BLE001 - 缺依赖时给可操作提示
+        raise RuntimeError(
+            "未安装 playwright，无法采集腾讯文档。\n"
+            "请执行：pip install playwright（首次还需重新打开本页）") from exc
+    return sync_playwright
+
+
+@browser_step
+def _new_context(browser, state: Path | None):
+    """只建全新上下文；state 仅兼容旧调用签名，不读取旧快照。"""
+    scope = current_scope()
+    kwargs = {
+        "locale": "zh-CN",
+        "timezone_id": "Asia/Shanghai",
+        "viewport": {"width": 1500, "height": 950},
+        "service_workers": "block", "accept_downloads": False,
+        "ignore_https_errors": False,
+    }
+    try:
+        context = browser.new_context(**kwargs)
+    except SessionStopped:
+        raise
+    except Exception:
+        check_active()
+        raise RuntimeError("无法创建文档浏览器会话") from None
+    try:
+        BrowserIdentityGuard(scope).install(context)
+    except BaseException:
+        try:
+            context.close()
+        finally:
+            raise
+    return context
+
+
+@browser_step
+def _emit(on_status, text: str) -> None:
+    if on_status:
+        try:
+            on_status(text)
+        except SessionStopped:
+            raise
+        except Exception:  # noqa: BLE001 - 状态回调不许影响采集
+            check_active()
+            pass
+
+
+@browser_step
+def _safe_text(page, selector: str) -> str:
+    try:
+        return page.inner_text(selector) or ""
+    except SessionStopped:
+        raise
+    except Exception:  # noqa: BLE001
+        check_active()
+        return ""
+
+
+@browser_step
+def _body_text(page, limit: int = 400_000) -> str:
+    try:
+        return (page.inner_text("body") or "")[:limit]
+    except SessionStopped:
+        raise
+    except Exception:  # noqa: BLE001
+        check_active()
+        return ""
+
+
+@browser_step
+def _wait_ready(page, timeout_ms: int = PAGE_TIMEOUT) -> None:
+    try:
+        page.wait_for_selector("#workbench-titlebar", timeout=timeout_ms)
+    except SessionStopped:
+        raise
+    except Exception:  # noqa: BLE001 - 页面结构可能改版，继续等待即可
+        check_active()
+        pass
+    deadline = time.time() + min(timeout_ms / 1000, 30)
+    while time.time() < deadline:
+        if "正在下载" not in _body_text(page, 5000):
+            break
+        page.wait_for_timeout(500)
+    page.wait_for_timeout(1500)
+
+
+@browser_step
+def _is_login_required(page) -> bool:
+    bar = _safe_text(page, "#workbench-titlebar")
+    if any(hint in bar for hint in LOGIN_HINTS):
+        return True
+    body = _body_text(page, 5000)
+    return any(hint in body for hint in LOGIN_HINTS) and "只能查看" in body
+
+
+# ==================== 页面交互 ====================
+
+@browser_step
+def _overlay_text(page) -> str:
+    chunks: list[str] = []
+    for selector in OVERLAY_SELECTORS:
+        try:
+            handles = page.query_selector_all(selector)
+        except SessionStopped:
+            raise
+        except Exception:  # noqa: BLE001
+            check_active()
+            continue
+        for handle in handles:
+            try:
+                if not handle.is_visible():
+                    continue
+                text = handle.inner_text()
+                if text and len(text) < 20_000:
+                    chunks.append(text)
+            except SessionStopped:
+                raise
+            except Exception:  # noqa: BLE001
+                check_active()
+                continue
+    return "\n".join(chunks)
+
+
+@browser_step
+def _scan(page, patterns, timeout: float = 20.0) -> int | None:
+    """轮询弹层与页面文本，命中「浏览量 16566」这类汇总文案。"""
+    deadline = time.time() + timeout
+    while True:
+        for text in (_overlay_text(page), _body_text(page)):
+            for pattern in patterns:
+                found = re.findall(pattern, text)
+                if found:
+                    return int(found[-1])
+        if time.time() > deadline:
+            return None
+        page.wait_for_timeout(500)
+
+
+@browser_step
+def _click_text(page, texts, exact: bool = False) -> bool:
+    """按可见短文本点击入口；跳过弹窗内部文本和说明性长文本。"""
+    for text in texts:
+        try:
+            locator = page.get_by_text(text, exact=exact)
+        except SessionStopped:
+            raise
+        except Exception:  # noqa: BLE001
+            check_active()
+            continue
+        for index in range(min(locator.count(), 12)):
+            element = locator.nth(index)
+            try:
+                if not element.is_visible():
+                    continue
+                label = (element.inner_text() or "").strip()
+                if len(label) > 12:
+                    continue
+                inside_overlay = element.evaluate(
+                    "e => !!e.closest('.dui-modal, [class*=drawer], [class*=dui-dialog]')")
+                if inside_overlay:
+                    continue
+                target = element.evaluate_handle(CLICKABLE_ANCESTOR)
+                target.as_element().click(timeout=4000)
+                page.wait_for_timeout(700)
+                return True
+            except SessionStopped:
+                raise
+            except Exception:  # noqa: BLE001
+                check_active()
+                continue
+    return False
+
+
+@browser_step
+def _click_avatars(page) -> bool:
+    """点击标题栏协作者头像，通常可打开「文档成员管理」。"""
+    selectors = (
+        "#workbench-titlebar [class*=avatar]",
+        "#workbench-titlebar [class*=avator]",
+        "[class*=collaborator]",
+    )
+    for selector in selectors:
+        try:
+            handles = page.query_selector_all(selector)
+        except SessionStopped:
+            raise
+        except Exception:  # noqa: BLE001
+            check_active()
+            continue
+        for handle in handles:
+            try:
+                if not handle.is_visible():
+                    continue
+                target = handle.evaluate_handle(CLICKABLE_ANCESTOR)
+                target.as_element().click(timeout=4000)
+                page.wait_for_timeout(800)
+                return True
+            except SessionStopped:
+                raise
+            except Exception:  # noqa: BLE001
+                check_active()
+                continue
+    return False
+
+
+@browser_step
+def _click_through_more(page, texts) -> bool:
+    """先展开「更多」菜单，再在里面找目标入口。"""
+    try:
+        more = page.get_by_text("更多", exact=True)
+    except SessionStopped:
+        raise
+    except Exception:  # noqa: BLE001
+        check_active()
+        return False
+    for index in range(min(more.count(), 6)):
+        element = more.nth(index)
+        try:
+            if not element.is_visible():
+                continue
+            element.click(timeout=3000)
+            page.wait_for_timeout(600)
+        except SessionStopped:
+            raise
+        except Exception:  # noqa: BLE001
+            check_active()
+            continue
+        if _click_text(page, texts, exact=True) or _click_text(page, texts):
+            return True
+        _close_overlays(page)
+    return False
+
+
+@browser_step
+def _close_overlays(page) -> None:
+    for _ in range(2):
+        try:
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(400)
+        except SessionStopped:
+            raise
+        except Exception:  # noqa: BLE001
+            check_active()
+            return
+
+
+@browser_step
+def _read_members(page) -> int:
+    value = _scan(page, MEMBER_PATTERNS, timeout=3)
+    if value:
+        return value
+    if not _click_text(page, MEMBER_ENTRIES):
+        if not _click_avatars(page):
+            _click_through_more(page, MEMBER_ENTRIES)
+    value = _scan(page, MEMBER_PATTERNS, timeout=20)
+    _close_overlays(page)
+    if not value:
+        raise RuntimeError("未能读取到「文档成员」数量，页面入口可能已改版"
+                           "（可在文档管理页生成诊断包）")
+    return value
+
+
+@browser_step
+def _read_views(page) -> int:
+    value = _scan(page, VIEW_PATTERNS, timeout=3)
+    if value:
+        return value
+    if not _click_text(page, VIEW_ENTRIES):
+        _click_through_more(page, VIEW_ENTRIES)
+    value = _scan(page, VIEW_PATTERNS, timeout=20)
+    _close_overlays(page)
+    if not value:
+        raise RuntimeError("未能读取到「浏览量」，页面入口可能已改版"
+                           "（可在文档管理页生成诊断包）")
+    return value
+
+
+# ==================== 接口取数 ====================
+
+@browser_step
+def _merge_api(responses, data: dict) -> None:
+    for response in responses:
+        try:
+            body = response.json()
+        except SessionStopped:
+            raise
+        except Exception:  # noqa: BLE001 - 非 JSON 或响应已释放
+            check_active()
+            continue
+        if not isinstance(body, dict):
+            continue
+        url = response.url
+        if "get_count" in url:
+            result = body.get("result") or {}
+            if isinstance(result.get("count"), int):
+                data["members"] = result["count"]
+        elif "browser_list" in url:
+            if isinstance(body.get("views"), int):
+                data["views"] = body["views"]
+            if isinstance(body.get("total"), int):
+                data["readers"] = body["total"]
+
+
+@browser_step
+def _wait_api(page, responses, timeout: float = 25.0, data: dict | None = None) -> dict:
+    deadline = time.time() + timeout
+    data = dict(data or {})
+    while True:
+        _merge_api(responses, data)
+        if data.get("members") is not None and data.get("views") is not None:
+            return data
+        if time.time() > deadline:
+            return data
+        page.wait_for_timeout(700)
+
+
+@browser_step
+def _fetch_web_views(page) -> dict:
+    """直接调文档自己的统计接口取浏览量 / 已查看人数。
+
+    智能表格新版分享面板已经不展示「浏览记录」，等页面自己发 browser_list 请求
+    会不稳定；这里用 opendoc 拿到真实 padId，再直接请求 browser_list。
+    """
+    try:
+        info = page.evaluate("""async () => {
+            const m = document.cookie.match(/(?:^|; )TOK=([^;]+)/);
+            const tok = m ? decodeURIComponent(m[1]) : '';
+            const key = location.pathname.split('/').filter(Boolean).pop() || '';
+            const r = await fetch('/dop-api/opendoc?u=&noEscape=1&id='
+                + encodeURIComponent(key) + '&normal=1&outformat=1&wb=1&nowb=0',
+                {credentials: 'include'});
+            if (!r.ok) return null;
+            const raw = (await r.text()).trim();
+            let data;
+            try {
+                // 大部分是纯 JSON；旧版接口可能包成 JSONP，先看首字符再剥壳
+                if (raw[0] === '{' || raw[0] === '[') {
+                    data = JSON.parse(raw);
+                } else {
+                    const i = raw.indexOf('('), j = raw.lastIndexOf(')');
+                    data = JSON.parse(i >= 0 && j > i ? raw.slice(i + 1, j) : raw);
+                }
+            } catch (e) { return null; }
+            const cv = data.clientVars || {};
+            if (!cv.padId) return null;
+            const url = '/cgi-bin/online_docs/browser_list?domain_id='
+                + encodeURIComponent(cv.domainId || '300000000')
+                + '&pad_id=' + encodeURIComponent(cv.padId)
+                + '&start=0&limit=15&xsrf=' + encodeURIComponent(tok);
+            const r2 = await fetch(url, {credentials: 'include'});
+            if (!r2.ok) return null;
+            const d2 = await r2.json();
+            return {views: d2.views, readers: d2.total, pad: cv.padId};
+        }""")
+    except SessionStopped:
+        raise
+    except Exception:  # noqa: BLE001 - 接口失败继续走界面兜底
+        check_active()
+        return {}
+    if not isinstance(info, dict):
+        return {}
+    out = {}
+    if isinstance(info.get("views"), int):
+        out["views"] = info["views"]
+    if isinstance(info.get("readers"), int):
+        out["readers"] = info["readers"]
+    return out
+
+
+@browser_step
+def _open_share_panel(page) -> bool:
+    """智能表格 / AI 文档等类型打开「分享」面板才会请求浏览统计接口。"""
+    try:
+        locator = page.get_by_text("分享", exact=True)
+    except SessionStopped:
+        raise
+    except Exception:  # noqa: BLE001
+        check_active()
+        return False
+    for index in range(min(locator.count(), 6)):
+        element = locator.nth(index)
+        try:
+            if not element.is_visible():
+                continue
+            element.click(timeout=3000)
+            page.wait_for_timeout(1200)
+            return True
+        except SessionStopped:
+            raise
+        except Exception:  # noqa: BLE001
+            check_active()
+            continue
+    return False
+
+
+# 文档正文预览：不同文档类型的正文容器（取不到就回退到整页文本）
+PREVIEW_SELECTORS = {
+    "aio": ("#sc-page-content", "#sc-page-edit-content", "#grid-root"),
+    "doc": ("#workbench-content-container", "#grid-root"),
+    "slide": ("#workbench-content-container",),
+    "form": ("#workbench-content-container",),
+    "pdf": ("#workbench-content-container",),
+}
+_ZW_SPACE = "\u200b\u200c\u200d\ufeff"
+
+
+_PREVIEW_TEXT_JS = """(selector) => {
+    const box = document.querySelector(selector);
+    if (!box) return null;
+    // 代码块的行号栏不属于正文：读取时临时隐藏，避免正文里混进 1/2/3…
+    const gutters = Array.from(box.querySelectorAll(
+        '.sc-code-linenumber-wrapper, .sc-block-code-linenumber-wrapper, .sc-code-linenumber-item'));
+    const saved = gutters.map(el => el.style.display);
+    try {
+        gutters.forEach(el => { el.style.display = 'none'; });
+        return box.innerText || '';
+    } finally {
+        gutters.forEach((el, i) => { el.style.display = saved[i]; });
+    }
+}"""
+
+
+@browser_step
+def _preview_text(page, selectors) -> str:
+    """按候选顺序取第一个存在的正文容器（容器未渲染时返回空串，外层会重试）。"""
+    for selector in selectors:
+        try:
+            text = page.evaluate(_PREVIEW_TEXT_JS, selector)
+        except SessionStopped:
+            raise
+        except Exception:  # noqa: BLE001 - 选择器/页面异常
+            check_active()
+            continue
+        if text is not None:
+            return text or ""
+    return ""
+
+
+def _clean_preview_text(text: str) -> str:
+    """去掉零宽字符与连续空行，避免预览框里出现大片空白。"""
+    lines: list[str] = []
+    for raw in str(text or "").translate({ord(ch): None for ch in _ZW_SPACE}).splitlines():
+        line = raw.strip()
+        if not line:
+            if lines and lines[-1]:
+                lines.append("")
+            continue
+        lines.append(line)
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
+
+
+# ==================== AI 文档多页面预览 ====================
+# /aio/ 是「一篇文档里挂着很多子页面」的结构，左侧页面树里每个节点对应 ?p=<id>。
+# 展开整棵树后逐页点击读取，才能拿到用户真正需要的全部正文。
+
+AIO_SIDEBAR = "#sc-sidebar-section"
+AIO_TREE_NODE = f"{AIO_SIDEBAR} .sc-tree-node"
+_AIO_TOGGLE = (':scope > div > [data-tid="sc-button"], '
+               '[data-tid="sc-tree-expand"], [aria-expanded], '
+               '.sc-tree-switcher')
+_AIO_TREE_JS = """() => {
+    const root = document.querySelector('#sc-sidebar-section');
+    if (!root) return [];
+    const rows = Array.from(root.querySelectorAll('.sc-tree-node, [role="treeitem"]'));
+    const seen = new Set();
+    return rows.map(e => {
+        const wrap = e.closest('[data-block-id]') || e;
+        const id = wrap.getAttribute('data-block-id') || e.getAttribute('data-page-id') || '';
+        if (!id || seen.has(id)) return null;
+        seen.add(id);
+        const title = e.querySelector('.sc-page-item-rich-title, .sc-page-title');
+        const arrow = e.querySelector(':scope > div > [data-tid="sc-button"], '
+            + '[data-tid="sc-tree-expand"], [aria-expanded], .sc-tree-switcher');
+        let expanded = null;
+        for (const candidate of [e, wrap, arrow]) {
+            if (!candidate) continue;
+            for (const name of ['aria-expanded', 'data-expanded', 'data-state']) {
+                const value = String(candidate.getAttribute(name) || '').toLowerCase();
+                if (['true', 'open', 'expanded'].includes(value)) expanded = true;
+                if (['false', 'closed', 'collapsed'].includes(value)) expanded = false;
+            }
+            const label = (candidate.getAttribute('aria-label') || '') + ' '
+                + (candidate.getAttribute('title') || '');
+            if (/收起|collapse/i.test(label)) expanded = true;
+            else if (/展开|expand/i.test(label)) expanded = false;
+        }
+        const ariaLevel = parseInt(e.getAttribute('aria-level') || wrap.getAttribute('aria-level'));
+        const pad = parseInt(getComputedStyle(e).paddingLeft) || 8;
+        return {id, title: (title ? title.innerText : e.innerText || '').trim(),
+            level: Number.isFinite(ariaLevel) ? Math.max(0, ariaLevel - 1)
+                : Math.max(0, Math.round((pad - 8) / 12)),
+            expanded, toggle: !!arrow};
+    }).filter(Boolean);
+}"""
+_AIO_SCROLL_JS = """(position) => {
+    const root = document.querySelector('#sc-sidebar-section');
+    if (!root) return {top: 0, max: 0, height: 0};
+    let box = null;
+    const candidates = [root, ...root.querySelectorAll('*')];
+    for (let p = root.parentElement, n = 0; p && n < 5; p = p.parentElement, n++) {
+        if (p === document.body || p === document.documentElement) break;
+        candidates.push(p);
+    }
+    for (const e of candidates) {
+        if (e.clientHeight > 0 && e.scrollHeight > e.clientHeight + 2
+                && /auto|scroll/.test(getComputedStyle(e).overflowY)) {
+            if (!box || e.clientHeight > box.clientHeight) box = e;
+        }
+    }
+    box = box || root;
+    if (position !== null) box.scrollTop = position;
+    return {top: box.scrollTop, max: Math.max(0, box.scrollHeight - box.clientHeight),
+        height: box.clientHeight};
+}"""
+_AIO_FIND_NODE_JS = """(id) => {
+    const root = document.querySelector('#sc-sidebar-section');
+    if (!root) return null;
+    return Array.from(root.querySelectorAll('.sc-tree-node, [role="treeitem"]')).find(e => {
+        const wrap = e.closest('[data-block-id]') || e;
+        return (wrap.getAttribute('data-block-id') || e.getAttribute('data-page-id')) === id;
+    }) || null;
+}"""
+
+
+@browser_step
+def _aio_tree_items(page) -> list[dict]:
+    return page.evaluate(_AIO_TREE_JS) or []
+
+
+@browser_step
+def _aio_scroll(page, position=None) -> dict:
+    return page.evaluate(_AIO_SCROLL_JS, position) or {"top": 0, "max": 0, "height": 0}
+
+
+@browser_step
+def _aio_node(page, page_id: str):
+    # 参数传递而不是把外部页面 ID 拼进 CSS，避免引号或相似 ID 定位到其它页。
+    handle = page.evaluate_handle(_AIO_FIND_NODE_JS, str(page_id))
+    return handle.as_element()
+
+
+@browser_step
+def _aio_pages(page) -> list[dict]:
+    """当前 DOM 窗口中的页面；不能据此判定整个目录完整。"""
+    try:
+        return [{key: item[key] for key in ("id", "title", "level")}
+                for item in _aio_tree_items(page)]
+    except SessionStopped:
+        raise
+    except Exception:  # noqa: BLE001
+        check_active()
+        return []
+
+
+def _merge_aio_items(collected: list[dict], visible: list[dict]) -> None:
+    """按重叠窗口中的邻居合并，保留虚拟树与展开后插入的目录顺序。"""
+    by_id = {item["id"]: item for item in collected}
+    for index, item in enumerate(visible):
+        page_id = item["id"]
+        value = {key: item[key] for key in ("id", "title", "level")}
+        if page_id in by_id:
+            by_id[page_id].update(value)
+            continue
+        previous = next((visible[i]["id"] for i in range(index - 1, -1, -1)
+                         if visible[i]["id"] in by_id), None)
+        following = next((row["id"] for row in visible[index + 1:]
+                          if row["id"] in by_id), None)
+        if previous is not None:
+            insertion = next(i for i, row in enumerate(collected)
+                             if row["id"] == previous) + 1
+        elif following is not None:
+            insertion = next(i for i, row in enumerate(collected)
+                             if row["id"] == following)
+        else:
+            insertion = len(collected)
+        collected.insert(insertion, value)
+        by_id[page_id] = value
+
+
+@browser_step
+def _aio_expand_visible(page, visible: list[dict], attempted: set[str],
+                        eligible: set[str] | None = None) -> bool:
+    """优先读语义展开态；未知态只作一次有界探测，不依赖哈希类名。"""
+    for index, item in enumerate(visible):
+        page_id = item["id"]
+        if (not item.get("toggle") or page_id in attempted
+                or (eligible is not None and page_id not in eligible)):
+            continue
+        expanded = item.get("expanded")
+        # 后面已有更深一层的行，是展开态的行为证据。
+        if expanded is True or (index + 1 < len(visible)
+                                and visible[index + 1]["level"] > item["level"]):
+            continue
+        attempted.add(page_id)
+        try:
+            node = _aio_node(page, page_id)
+            arrow = node.query_selector(_AIO_TOGGLE) if node is not None else None
+            if arrow is None:
+                continue
+            before_ids = {row["id"] for row in visible}
+            arrow.click(timeout=2000)
+            for _ in range(5):
+                page.wait_for_timeout(100)
+                after = _aio_tree_items(page)
+                current = next((row for row in after if row["id"] == page_id), {})
+                if current.get("expanded") is True or {row["id"] for row in after} != before_ids:
+                    break
+            if expanded is None and len(after) < len(visible):
+                # 无语义状态且探测实际收起了目录，恢复后不再猜测。
+                node = _aio_node(page, page_id)
+                arrow = node.query_selector(_AIO_TOGGLE) if node is not None else None
+                if arrow is not None:
+                    arrow.click(timeout=2000)
+                    page.wait_for_timeout(150)
+            return True
+        except SessionStopped:
+            raise
+        except Exception:  # noqa: BLE001 - 保留已经收集到的目录，不把失败当完整
+            check_active()
+            continue
+    return False
+
+
+@browser_step
+def _expand_aio_tree(page, is_cancelled=None,
+                     collected: list[dict] | None = None) -> tuple[int, bool]:
+    """展开并跨滚动窗口收集目录；DOM 没有全量凭据，永不据此删除历史页。
+
+    找不到箭头、到达滚动底部或节点数稳定都只能证明当前渲染窗口稳定，
+    不能证明云端页面树完整。返回的 complete 固定 False，直至有权威全量目录接口。
+    """
+    found = collected if collected is not None else []
+    attempted: set[str] = set()
+    deadline = time.monotonic() + 45
+    try:
+        previous_count = -1
+        for _sweep in range(3):
+            _aio_scroll(page, 0)
+            page.wait_for_timeout(100)
+            for _step in range(400):
+                body_images._check_cancelled(is_cancelled)
+                if time.monotonic() >= deadline or len(found) >= 2000:
+                    return len(found), False
+                visible = _aio_tree_items(page)
+                _merge_aio_items(found, visible)
+                if _aio_expand_visible(page, visible, attempted):
+                    continue
+                scroll = _aio_scroll(page)
+                if scroll["top"] >= scroll["max"] - 1:
+                    break
+                _aio_scroll(page, min(scroll["max"], scroll["top"]
+                                     + max(40, scroll["height"] * 0.75)))
+                page.wait_for_timeout(100)
+            if len(found) == previous_count:
+                break
+            previous_count = len(found)
+        # 把祖先 ID 固定在本次目录记录上，后续切页/图片滚动不依赖旧DOM句柄。
+        ancestors: list[dict] = []
+        for item in found:
+            while ancestors and ancestors[-1]["level"] >= item["level"]:
+                ancestors.pop()
+            item["ancestors"] = [parent["id"] for parent in ancestors]
+            ancestors.append(item)
+    except body_images.BodyImagesCancelled:
+        raise
+    except SessionStopped:
+        raise
+    except Exception:  # noqa: BLE001 - 页面树改版或中途卸载：保留部分目录，绝不推断删除
+        check_active()
+        pass
+    return len(found), False
+
+
+@browser_step
+def _locate_aio_node(page, item: dict, is_cancelled=None):
+    """图片加载与切页可能重绘虚拟树；每次按稳定 ID 从目录中重新定位。"""
+    target = str(item["id"])
+    deadline = time.monotonic() + 15
+    attempted: set[str] = set()
+    for _sweep in range(2):
+        _aio_scroll(page, 0)
+        page.wait_for_timeout(80)
+        for _step in range(300):
+            body_images._check_cancelled(is_cancelled)
+            if time.monotonic() >= deadline:
+                return None
+            node = _aio_node(page, target)
+            if node is not None:
+                return node
+            visible = _aio_tree_items(page)
+            if _aio_expand_visible(page, visible, attempted,
+                                   set(item.get("ancestors", []))):
+                continue
+            scroll = _aio_scroll(page)
+            if scroll["top"] >= scroll["max"] - 1:
+                break
+            _aio_scroll(page, min(scroll["max"], scroll["top"]
+                                 + max(40, scroll["height"] * 0.75)))
+            page.wait_for_timeout(80)
+    return None
+
+
+@browser_step
+def _aio_page_text(page, selectors, prev_text: str, is_cancelled=None) -> str:
+    """切页后等正文渲染完：内容非空、与上一篇不同，并稳定一小段时间再取。
+
+    子页面里的代码块 / 附件 / 子页面列表是分批渲染的，看到第一段文字就返回会截断，
+    所以用「连续几次读到的内容一致」作为完成信号。
+    """
+    start = time.time()
+    last, stable_since = "", 0.0
+    while True:
+        body_images._check_cancelled(is_cancelled)
+        text = _preview_text(page, selectors)
+        now = time.time()
+        elapsed = now - start
+        if text.strip() and text != prev_text:
+            if text == last:
+                if now - stable_since >= 0.4 and elapsed >= 0.85:
+                    return text
+            else:
+                last, stable_since = text, now
+        elif text.strip() and text == prev_text and elapsed >= 2.5:
+            return text  # 两篇内容完全相同（少见）：别无限等下去
+        if elapsed > 2.5 and not text.strip():
+            try:
+                if page.query_selector("#sc-page-content") is not None:
+                    return ""  # 容器已渲染但确实没有正文
+            except SessionStopped:
+                raise
+            except Exception:  # noqa: BLE001
+                check_active()
+                pass
+        if elapsed > 10:
+            return text
+        page.wait_for_timeout(150)
+
+
+@browser_step
+def _read_aio_pages(page, pages: list[dict], on_status, doc=None,
+                    is_cancelled=None, capture=None) -> list[dict]:
+    """逐页点击侧栏切换，抓取每篇正文（进度通过 on_status 汇报）。"""
+    selectors = PREVIEW_SELECTORS["aio"] + ("#workbench-content-container",)
+    results: list[dict] = []
+    prev = ""
+    total = len(pages)
+    for i, item in enumerate(pages, 1):
+        title = item.get("title") or f"第 {i} 篇"
+        _emit(on_status, f"正在读取第 {i}/{total} 篇：{title}")
+        text, error, images = "", "", []
+        try:
+            body_images._check_cancelled(is_cancelled)
+            node = _locate_aio_node(page, item, is_cancelled)
+            if node is None:
+                raise RuntimeError("侧栏中找不到该页面")
+            entry = node.query_selector(".sc-page-item-rich-title, .sc-page-title") or node
+            entry.click(timeout=4000)
+            page.wait_for_function(
+                "pid => new URLSearchParams(location.search).get('p') === pid",
+                arg=str(item["id"]), timeout=8000)
+            text = _aio_page_text(page, selectors, prev, is_cancelled)
+            prev = text or prev
+            images = body_images.collect_page_images(
+                page, doc or {}, item["id"], on_status, is_cancelled,
+                capture=capture)
+        except body_images.BodyImagesCancelled as exc:
+            # 本页尚未完成时不交给存档；携带此前已经读完的页面供外层保留。
+            exc.completed_pages = list(results)
+            raise
+        except SessionStopped:
+            raise
+        except Exception:  # noqa: BLE001 - 单页失败继续抓其余页面，不输出URL或本地路径
+            check_active()
+            error = "页面未能完成读取，已保留旧存档，可重新抓取"
+        check_active()
+        results.append({**item, "order": i, "text": _clean_preview_text(text), "error": error,
+                        "images": images})
+    return results
+
+
+def join_pages(pages: list[dict]) -> str:
+    """多篇正文合并成一段可滚动的文本，篇与篇之间带标题分隔。"""
+    chunks = []
+    for i, item in enumerate(pages, 1):
+        title = item.get("title") or f"第 {i} 篇"
+        body = item.get("error") or item.get("text") or "（空白页）"
+        chunks.append(f"━━━━━━━━ {i}. {title} ━━━━━━━━\n{body}")
+    return "\n\n".join(chunks)
+
+
+@browser_step
+def _save_cancelled_pages(doc: dict, exc, pages: list[dict], on_status=None) -> None:
+    """取消时只保存本轮完整成功页；不删除旧页面，不覆盖未完成页。"""
+    current_scope()
+    completed = [item for item in pages if isinstance(item, dict) and not item.get("error")]
+    if not completed:
+        return
+    try:
+        from . import archive
+        archive.save_preview(doc, completed, join_pages(completed), complete=False)
+        check_active()
+        exc.saved_pages = len(completed)
+        _emit(on_status, f"已取消，已保留本轮完成的 {len(completed)} 篇正文")
+    except SessionStopped:
+        raise
+    except Exception:  # noqa: BLE001 - 保留取消异常，不暴露本地路径
+        check_active()
+        exc.save_error = "已取消，本轮完成的正文未能保存"
+        _emit(on_status, exc.save_error)
+
+
+@browser_step
+def _finish_preview(doc: dict, page, text: str, pages: list[dict],
+                    complete: bool) -> dict:
+    """组装预览结果，并自动存档（落库 + Markdown 快照）；存档失败不影响预览。"""
+    current_scope()
+    result = {"ok": True, "title": doc.get("name") or page.title(),
+              "url": doc.get("url") or page.url, "text": text, "pages": pages}
+    try:
+        from . import archive
+        result["save"] = archive.save_preview(doc, pages, text, complete=complete)
+        check_active()
+    except SessionStopped:
+        raise
+    except Exception:  # noqa: BLE001 - 本地存档失败不能挡住预览
+        check_active()
+        result["save_error"] = "正文已读取，但本地存档保存失败"
+        return result
+    try:
+        # 失败页/暂时缺失的图片由存档层保留；立即用实际提交结果展示，
+        # 不让本次失败的临时清单遮住旧的完整正文和图片。
+        stored_pages = archive.pages_of(str(doc.get("key") or ""))
+        check_active()
+        if stored_pages:
+            result["pages"] = stored_pages
+            result["text"] = (join_pages(stored_pages) if len(stored_pages) > 1
+                              else str(stored_pages[0].get("text") or ""))
+    except SessionStopped:
+        raise
+    except Exception:  # noqa: BLE001 - 读回失败不回传完整路径
+        check_active()
+        result["save_error"] = "正文已保存，但本地存档读取失败"
+    return result
+
+
+@browser_task(safe_errors=(LoginRequired, body_images.BodyImagesCancelled))
+def preview(doc: dict, on_status=None, is_cancelled=None) -> dict:
+    """打开文档并提取正文（软件内只读预览；表格类请在「表格同步」里看）。"""
+    validate_document(doc)
+    body_images._check_cancelled(is_cancelled)
+    sync_playwright = _sync_api()
+    _emit(on_status, "正在打开文档……")
+    with sync_playwright() as p:
+        browser = pw_launch(p, headless=True, args=_LAUNCH_ARGS)
+        context = None
+        capture = None
+        try:
+            context = _new_context(browser, None)
+            check_active()
+            page = context.new_page()
+            check_active()
+            # 必须早于 goto：正文图片的首批响应可能在正文选择器出现之前完成。
+            capture = body_images.capture_page_responses(page)
+            page.set_default_timeout(20_000)
+            page.goto(doc["url"], wait_until="domcontentloaded", timeout=PAGE_TIMEOUT)
+            body_images._check_cancelled(is_cancelled)
+            # 预览不需要等完整初始化：给标题栏 15 秒，正文由下面的轮询等待
+            try:
+                page.wait_for_selector("#workbench-titlebar", timeout=15_000)
+            except SessionStopped:
+                raise
+            except Exception:  # noqa: BLE001 - 页面结构可能改版
+                check_active()
+                pass
+            page.wait_for_timeout(1200)
+            if _is_login_required(page):
+                raise LoginRequired("抓取正文失败：需要登录，请稍后重试")
+
+            _emit(on_status, "正在读取正文……")
+            kind = (doc.get("kind") or "").lower()
+            selectors = PREVIEW_SELECTORS.get(kind, ()) + ("#workbench-content-container",)
+
+            # AI 文档：展开左侧页面树，逐篇抓取（只抓当前页会漏掉其余子页面）
+            tree_complete = False
+            if kind == "aio":
+                completed_pages = []
+                try:
+                    _emit(on_status, "正在展开文档页面列表……")
+                    pages = []
+                    _, tree_complete = _expand_aio_tree(page, is_cancelled, pages)
+                    if not pages:
+                        pages = _aio_pages(page)
+                    if pages:
+                        _emit(on_status, f"发现 {len(pages)} 篇页面，正在逐篇读取……")
+                        _emit(on_status, "目录完整性尚未确认，本次只更新已读取页面并保留其余历史页")
+                        results = _read_aio_pages(page, pages, on_status, doc,
+                                                  is_cancelled, capture=capture)
+                        completed_pages = results
+                        body_images._check_cancelled(is_cancelled)
+                        return _finish_preview(doc, page, join_pages(results),
+                                               results, complete=tree_complete)
+                except body_images.BodyImagesCancelled as exc:
+                    _save_cancelled_pages(doc, exc,
+                                          getattr(exc, "completed_pages", completed_pages), on_status)
+                    raise
+                except SessionStopped:
+                    raise
+                except Exception:  # noqa: BLE001 - 页面树异常时退回单篇预览
+                    check_active()
+                    tree_complete = False
+
+            text = ""
+            deadline = time.time() + 15
+            while True:
+                body_images._check_cancelled(is_cancelled)
+                text = _preview_text(page, selectors)
+                if len(text.strip()) >= 80 or time.time() > deadline:
+                    break
+                page.wait_for_timeout(800)
+            # 容器存在但无文字可能是纯图片页，不用整页导航文案冒充正文。
+            if not text.strip() and not any(page.query_selector(selector) is not None
+                                            for selector in selectors):
+                text = _body_text(page, 200_000)
+            text = _clean_preview_text(text)
+            page_id = "main"
+            if kind == "aio":
+                try:
+                    page_id = (parse_qs(urlparse(page.url).query).get("p") or ["main"])[0]
+                except SessionStopped:
+                    raise
+                except Exception:  # noqa: BLE001
+                    check_active()
+                    page_id = "main"
+            images = body_images.collect_page_images(
+                page, doc, page_id, on_status, is_cancelled, capture=capture)
+            body_images._check_cancelled(is_cancelled)
+            if not text and not images:
+                raise RuntimeError("没有读取到文档正文，页面可能尚未加载完成或结构已改版")
+            page_item = {"id": page_id, "title": doc.get("name") or page.title(),
+                         "level": 0, "text": text, "error": "", "images": images}
+            return _finish_preview(doc, page, text, [page_item],
+                                   complete=(kind != "aio"))
+        finally:
+            try:
+                if capture is not None:
+                    capture.close()
+            finally:
+                try:
+                    if context is not None:
+                        context.close()
+                finally:
+                    browser.close()
+
+
+# ==================== 对外接口 ====================
+
+def login(docs: list[dict], on_status=None, timeout: int = LOGIN_TIMEOUT) -> bool:
+    """已停用的旧业务登录入口；登录能力仅由统一管理器提供。"""
+    return False
+
+
+@browser_task(safe_errors=(LoginRequired, body_images.BodyImagesCancelled))
+def collect(docs: list[dict], headless: bool = True, on_status=None,
+            debug: bool = True, save_session: bool = True) -> list[dict]:
+    """旧版浏览器指标采集（保留备用；正常链路走 http_api.collect_metrics）。
+
+    单文档失败不影响其它文档。save_session 仅保留签名兼容，业务无权回写登录态。
+    """
+    if not docs:
+        raise RuntimeError("尚未配置任何腾讯文档，请先在「文档管理」里添加")
+    if type(docs) is not list or len(docs) > 2000:
+        current_scope().stop()
+    for doc in docs:
+        validate_document(doc)
+    account = current_scope()._identity
+    if not account:
+        raise LoginRequired("腾讯文档登录状态不可用")
+    sync_playwright = _sync_api()
+
+    results: list[dict] = []
+    with sync_playwright() as p:
+        browser = pw_launch(p, headless=headless, args=_LAUNCH_ARGS)
+        context = None
+        try:
+            context = _new_context(browser, None)
+            check_active()
+            total = len(docs)
+            for index, doc in enumerate(docs, start=1):
+                check_active()
+                _emit(on_status, f"（{index}/{total}）正在采集：{doc['name']}")
+                result = _collect_one(context, doc, debug)
+                check_active()
+                results.append(result)
+        finally:
+            try:
+                if context is not None:
+                    context.close()
+            finally:
+                browser.close()
+    return results
+
+
+@browser_step
+def _collect_one(context, doc: dict, debug: bool) -> dict:
+    require_browser_context(context)
+    validate_document(doc)
+    page = context.new_page()
+    check_active()
+    page.set_default_timeout(20_000)
+    responses: list = []
+    page.on(
+        "response",
+        lambda r: responses.append(r)
+        if ("get_count" in r.url or "browser_list" in r.url) else None,
+    )
+    result = {"doc_key": doc["key"], "name": doc["name"], "url": doc["url"], "ok": False}
+    try:
+        page.goto(doc["url"], wait_until="domcontentloaded", timeout=PAGE_TIMEOUT)
+        _wait_ready(page)
+        if _is_login_required(page):
+            raise LoginRequired("登录态已失效：请到「Cookie 管理器」重新登录腾讯文档")
+
+        is_aio = (doc.get("kind") or "").lower() == "aio"
+        # 分享面板改版后不再主动请求浏览量；先直接查统计接口，再退回页面监听/界面兜底
+        api = {} if is_aio else _fetch_web_views(page)
+        api = _wait_api(page, responses,
+                        timeout=15 if api.get("views") is not None else 25, data=api)
+        if api.get("views") is None and not is_aio:
+            if _open_share_panel(page):
+                api = _wait_api(page, responses, timeout=10, data=api)
+
+        members, views = api.get("members"), api.get("views")
+        source = "接口"
+        if members is None:
+            members = _read_members(page)
+            source = "界面兜底"
+        if views is None and not is_aio:
+            try:
+                views = _read_views(page)
+                source = "界面兜底"
+            except SessionStopped:
+                raise
+            except Exception:  # noqa: BLE001 - 浏览量缺失不应让整篇文档失败
+                check_active()
+                source = "未读取到浏览量（按无浏览量记录）"
+        if views is None and is_aio:
+            source = "接口（该文档无浏览量）"
+
+        result.update(ok=True, views=views, members=members,
+                      readers=api.get("readers"), source=source, title=page.title())
+    except SessionStopped:
+        raise
+    except Exception as exc:  # noqa: BLE001 - 单文档失败只记录原因
+        check_active()
+        result["error"] = "文档指标未能完成读取，请稍后重试"
+        if debug:
+            try:
+                _dump_debug(page, doc["key"])
+            except SessionStopped:
+                raise
+            except Exception:  # noqa: BLE001
+                check_active()
+                pass
+    finally:
+        try:
+            page.close()
+        except SessionStopped:
+            raise
+        except Exception:  # noqa: BLE001
+            check_active()
+            pass
+    return result
+
+
+@browser_step
+def _write_diagnostic(lines: list[str]) -> Path:
+    """只写固定标签与有界计数；不含URL、正文、标题、DOM属性或截图。"""
+    current_scope()
+    out_dir = Path(cfg_mod.debug_dir()).absolute()
+    for item in (out_dir, *out_dir.parents):
+        info = item.lstat()
+        if item.is_symlink() or getattr(info, "st_file_attributes", 0) & 1024:
+            current_scope().stop()
+    check_active()
+    fd, name = tempfile.mkstemp(prefix="probe_", suffix=".txt", dir=out_dir)
+    out = Path(name)
+    failed = False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = None
+            check_active()
+            handle.write("\n".join(lines))
+            check_active()
+        check_active()
+        return out
+    except BaseException:
+        # 独占的新派生文件可保留失败现场；不删除既有文件或登录快照。
+        failed = True
+        raise
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                if not failed:
+                    raise
+
+
+@browser_step
+def _diagnostic_counts(page) -> list[str]:
+    current_scope()
+    lines = ["诊断格式: 2", "内容策略: 仅定位计数和交互结果"]
+    for label, selector in (("标题栏", "#workbench-titlebar"),
+                            ("侧栏", AIO_SIDEBAR), ("正文", "#workbench-content-container")):
+        check_active()
+        try:
+            count = min(len(page.query_selector_all(selector)), 2000)
+            check_active()
+            lines.append(f"{label}匹配数量: {count}")
+        except SessionStopped:
+            raise
+        except Exception:
+            check_active()
+            lines.append(f"{label}定位: 失败")
+    return lines
+
+
+@browser_step
+def _dump_debug(page, tag: str) -> Path:
+    """生成不含页面内容或请求信息的改版定位计数。tag不进入路径。"""
+    current_scope()
+    return _write_diagnostic(_diagnostic_counts(page))
+
+
+@browser_task(safe_errors=(LoginRequired, body_images.BodyImagesCancelled))
+def probe(doc: dict, on_status=None) -> Path:
+    """诊断页面入口；只保留固定标签、计数和点击结果。"""
+    validate_document(doc)
+    sync_playwright = _sync_api()
+    _emit(on_status, "正在打开浏览器生成诊断包……")
+    with sync_playwright() as p:
+        browser = pw_launch(p, headless=False, args=_LAUNCH_ARGS)
+        context = None
+        try:
+            context = _new_context(browser, None)
+            check_active()
+            page = context.new_page()
+            check_active()
+            page.set_default_timeout(20_000)
+            check_active()
+            page.goto(doc["url"], wait_until="domcontentloaded", timeout=PAGE_TIMEOUT)
+            _wait_ready(page)
+            lines = _diagnostic_counts(page)
+            lines.append(f"需要登录: {_is_login_required(page)}")
+            for label, entries in (("成员", MEMBER_ENTRIES), ("浏览", VIEW_ENTRIES)):
+                check_active()
+                clicked = _click_text(page, entries)
+                lines.append(f"{label}直接入口: {clicked}")
+                if not clicked:
+                    clicked = _click_through_more(page, entries)
+                    lines.append(f"{label}更多入口: {clicked}")
+                _close_overlays(page)
+            check_active()
+            out = _write_diagnostic(lines)
+        finally:
+            try:
+                if context is not None:
+                    context.close()
+            finally:
+                browser.close()
+    check_active()
+    return out

@@ -1,0 +1,309 @@
+# SEC-04 接口安全存量盘点与局部隔离验收
+
+初始盘点：2026-11-30；最新完成：2026-12-01（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
+
+## 追加现行状态：修订与成员分页、Excel 及增量判断一致快照（2026-12-01）
+
+本批接续 SEC-17，仅修改 `tcdoc/revision.py` 与 `tcdoc/members.py`，沿用用户本次清单内实施及必要 L3–L5 授权。下方前批“loader/Excel 一致性仅静态发现”的状态由本节限定更新；没有修改桌面/Web 调用方或界面，SEC-17 整项仍未完成。
+
+| 接口/实际调用链 | 风险与底层实现 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| `revision.load_rows` → `_read_rows` → COUNT/rows | 原先总数与记录可能跨代；首次 SELECT 前经既有 `_sql` 开 `BEGIN`，私有读取器复用同一连接/快照，保留原 SQL、字段、排序、limit/offset 与返回签名。 | 与下列接口共用最终 **100/100**；原版同一 harness 为 80 通过、20 个并发断言失败。此接口新旧 schema × 离线/任务 scope 的真实独立 writer 在第二 SELECT 前提交 B，返回仍为 A 的总数及记录。零/单条/负 limit、offset/负 offset、第二 SELECT 原生拒绝、身份停止与连接收尾通过。 | 只保证一次 loader 内一致，随后另行调用 `meta` 的页面展示仍可能跨代；没有改变既有负 limit 语义或新增查询限额。 |
+| `members.load_users` → `_read_users` → active COUNT/rows | 同型 `BEGIN` 固定 active 名单与总数；复用原权限/昵称排序和字段映射，不另开连接或初始化数据库。 | 上述 **100/100** 包含四种真实并发场景、已知旧 schema 迁移、排序/limit、正常/空库、原生查询拒绝和身份变化；成员 owner 独立兼容/安全 **10/10** 另验 active/其他文档过滤、映射、公式文本与默认导出路径。 | 不把接口返回 total 与独立元数据中的平台记录口径强行合并；跨调用展示一致性未实现。 |
+| `revision._load_known` → known rows / last_ts | 原先 A 已知记录与 B 最新时间可能混用并影响增量停止判断；首次 rows 查询前开读事务，两次查询共用快照。 | 上述组中四种真实并发场景均从原失败转绿；正常/空记录/缺失元数据、第二查询原生拒绝、查询中/实际 reader 关闭时换号均覆盖。 | 只固定本次增量判断输入，不保证网络采集期间外部数据库不再变化，也不保证采集/保存跨系统原子性。 |
+| 两模块 `export_excel` → 同连接 rows/meta → Workbook / `_save_workbook` | 各自初始化一次，在同一 `BEGIN` 中调用本模块私有读取器取得主表与说明，离开连接上下文后再创建工作簿；不再调用分别开连接的 public loader/meta。目标、样式、单元格字符串防护及原子发布代码保持不变。 | 上述组真实读取最终 xlsx 主表与说明，四种并发组合/模块均为同代；原生 authorizer 拒绝、SQL/reader close/ZIP write 身份失效、Windows 实际占用致 replace 失败均保留旧输出。成员 **10/10** 另验 Workbook 构造前连接关闭、公式文本及默认路径。 | 不保证多个导出进程按最新批次发布；已发布文件不因后来身份变化撤回，文件路径 TOCTOU 与发布 CAS 未完成。 |
+| 两模块 public `meta` → `_read_meta` → 单 SELECT/原映射 | 仅抽出同连接读取器供 Excel 复用；public meta 仍各自初始化、短连接、单 SELECT，保留原缺失/非法 JSON 回退和字段。 | 主组覆盖缺失元数据，成员 **10/10** 核对映射/非法 JSON；根侧 AST 核对原 SQL、元数据转换、public 签名及 Excel target 至发布后缀一致。返回表达式须先经过连接退出与身份复验后才能返回。 | 两个 public API 先后调用仍不属于同一个数据库快照；本批不提供跨调用快照会话。 |
+
+- 精确来源 SHA-256：revision=`ef7ca39b779116f5ecc9098ce3df755524b295a3cf8ebe4d4e33ca1b9d26e731`，members=`615d16788efe136989b2a7739fc913aed2ed8713217b68261b655ea3dee5c2e3`。session/http_api/browser_identity 三依赖与主组冻结副本和报告一致。红绿最终 harness SHA=`f3949f5abecabdec9bab907cbf367149b4ad90d392cac3207c580e2ccde295b9`，没有通过放宽断言修绿。
+- 证据根：`_smoking/sec17_snapshot_reads_20261201/`。主组 `storage_review/red_complete_report.json`、`green_complete_report.json`、`source_verification.json`、`REVIEW.md`；成员 `member_owner/candidate/fd834f1ad9554fc18c9c5fce493b49c2/report.json`；独立 `independent_review/report.json` 与 `REVIEW.md`；根侧 `root/ast_semantic_preservation.json`、`root/frozen_verification.json`。原20/90项中间结果保留，最终100项已包含这些范围；100、58与10组范围有重叠，不相加作总数或覆盖率。
+- 独立兼容与退出复核：最终 **58/58**，包括28项正常读取 DTO 精确对比、8项真实 Excel 全单元格/样式/说明对比、1项离线零身份读取、7项实际连接/SQL形状及14项真实复制 JobIdentityScope 在 SELECT 后/原生 close 后失效；234/234连接关闭、7次 rollback、22个 Workbook，审计拒绝及临时文件为空，旧输出保留。报告与 REVIEW 位于 independent_review/，报告 SHA-256=`f20a8d02bf24ed05157621021e68813e7f7ff6d04d75577170532c9eae5a3316`。首次准备导入因虚构 tables 依赖缺装饰器而停止、尚未执行用例，补齐夹具后在新目录一次通过；未执行的可选 BEGIN 拒绝准备脚本不计入证据。三组范围重叠，不相加作总数或覆盖率。
+- 主组使用完整源码副本、虚构内存身份/config、真实 SQLite/旧库迁移/OpenPyXL/ZIP 与独立 writer；绿测 200/200 连接关闭、33 次实际 rollback、20 个 writer 退出、2 个原生锁关闭；审计拒绝/回调错误/残留线程均为空，无 `.tmp` 及 OpenPyXL 临时文件残留，实际数据库与导出证据保留。所有阶段80个 writer 后续只读进程快照均已退出。Python audit hook 不等于 OS 沙箱。未读取/复制/改动真实 Cookie、快照、配置/业务库或腾讯线上，不启动/关闭用户实例；测试证据按本轮既有长期留存授权保留，未尝试清理或重试历史拒绝动作。
+- **仍未完成**：桌面 `pages/tcdoc.py` 的两个列表 work 与 Web `services/tcdoc.py` 列表 DTO 仍分别调用 loader/meta，跨调用展示可能不一致；最后身份检查到请求/commit/replace/发布的原子性、ABA/路径 TOCTOU、跨进程发布顺序 CAS/互斥、账号分区/DB 单 writer、全 job 硬期限/磁盘总配额、未知旧 schema/断电持久性、真实平台/完整桌面/WebUI/CLI/计划链及实际构建发行隐私/许可审查仍缺。
+
+## 追加现行状态：腾讯文档修订一致快照与图片读取边界（2026-12-01）
+
+本批接续 SEC-17，生产范围为 `tcdoc/revision.py`、`tcdoc/body_images.py`、`tcdoc/versions.py` 与既有 Web L3 `webui_tcdoc_body.py`，沿用用户本次清单内实施及必要底层授权。只验收下列局部执行边界，既有身份检查继续保留，SEC-17 整项不勾选。
+
+| 接口/实际调用链 | 风险与底层实现 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| `revision._write_json_snapshot` → rows/meta 两次 SELECT → JSON 原子发布 | 通过既有 `_sql` 在首次 SELECT 前开启读事务，使记录、标题、作者与抓取时间共用 SQLite 快照；复用原连接收尾、身份检查与发布保护。 | 旧版 22 项中 4 个真实多进程并发断言失败；当前 **22/22**。含新旧 schema、本地/任务身份、原生查询拒绝、Windows 真实发布占用失败；22/22 reader 关闭、6 次 rollback、8 个红绿 writer 已退出，无审计拒绝或残留线程。 | 不保证跨进程旧快照不会后发布；members/revision 的 COUNT→rows 与 Excel rows/meta 跨连接一致性仅静态发现，尚未修复或复现。 |
+| `collect_page_images` → 缓存/新图/已有内容目标；`_inspect_image` | 缓存与新取字节共用单页 128MiB 预算及 120 秒观察期限，读取/获取/解码后复验，失败不退额度；缓存和已有目标单次最多读取 `MAX_BYTES + 1`。解码前后观察到宽松截断模式均拒绝，不改全局 flag。 | 原预算 **26/26**；包含原组的扩展 **32/32**，审计违规 0。扩展旧版 31 项中 4 失败；真实 `open` 后追加文件验证有界读取、拒绝保旧且无 part，宽松模式坏图/有效图拒绝及解码后模式变化均覆盖。 | 预算覆盖图片输入与协作检查，不是原生 I/O/解码硬抢占或全局磁盘配额；已有目标比对读取有单图界限，不声明所有文件读取累计字节封顶。 |
+| `versions._image` → `_Assets.add` / `read_asset` → 版本 ZIP 留图/历史读取 | 结构与字节/像素限制后实际重新打开并解码首帧，拒绝无法解码的截断图片；宽松截断模式在入口及解码返回后拒绝，不修改全局设置。 | 与下一行共用独立最终 **33/33**，根侧复跑 **21/21**；真实 Pillow、文件与版本 ZIP。旧版扩展 25 项中 4 个入口宽松模式坏图断言失败；最终含 PNG/JPEG/BMP/GIF/WebP/可用 AVIF、实际 load 后模式变化。 | 只验首帧可解码，不是全部帧、全部格式完整性、Pillow 漏洞/许可或原生硬期限验收；全局开关观察间 ABA 未证明。 |
+| Web `read_image` → 已登记图片路径 → 字节读取/校验/返回 | 实际读取改为 `MAX_IMAGE_BYTES + 1`，将解压炸弹警告视为错误，verify 后重新 open/load 首帧；入口及 load 后拒绝宽松截断模式，沿用固定错误。 | 上述 **33/33** 与 **21/21** 包含 Web 路径，含 stat/open 后文件增长、恰界/超字节/超像素、bomb 警告、截断图片、正常/宽松/恢复严格模式。 | 是既有 L3 执行边界验收；没有新 UI/路由，无完整 Qt/Web/浏览器交互或真实平台验证，路径 TOCTOU 仍存在。 |
+
+- 精确来源 SHA-256：revision=`0c85d9ed394b2147370bcb560f5bee6f22cd570405c2e0497207c3a444338874`；body_images=`b36d33e6caab63e6fe292e6ed3273eac8e2d696c9059c884aff4db2abe10cb75`；versions=`229f27842111ce8482d4b4111a08f2d9b054cf65358e4e7c923ec9675e649b38`；Web body=`7a937f13000cfec2e73ee071b6a1a3e95b216e45511104150e58fe9cf96a3283`。存储依赖 http_api/session/browser_identity 与本组冻结证据逐份相符；根侧最终静态核验记录 `_smoking/sec17_finish_20261201/root/frozen_verification.json`。
+- 证据：`_smoking/sec17_finish_20261201/storage_review/green_current_report.json`、`verification_summary.json`；`image_review/candidate/0a6c47e7921242e3a5d2bec7f650ba5d/report.json`；`decode_review/final_postcheck/report.json`；根侧 `_smoking/sec17_remaining_20261201/root/delivery_final_20261201/report.json`。各组有重叠，不相加为总用例数或全软件覆盖率；同目录红测/中间候选及 REVIEW 保留。
+- 隔离与留存：选定完整源码副本、虚构配置/身份/DOM/SQLite/图像及自有输出；真实 Pillow/SQLite/ZIP，无腾讯线上、真实 Cookie/快照/业务数据或用户实例操作。Python audit hook 不是 OS 沙箱。两个自有虚构测试输出目录的清理被自动审批审查拒绝，原因为 `blocked by policy`；删除未执行、未换方式重试，100 个文件共 1,557,684 字节保留，详见 `storage_review/cleanup_summary.json`。其余测试证据按既有本地长期留存授权保留。
+- **仍未完成**：最后身份检查到请求/commit/replace/发布的原子性、观察间 ABA、路径 TOCTOU、跨进程发布顺序 CAS/互斥、账号分区、DB 单 writer、全 job 硬期限/磁盘总配额；本节静态发现的 loader/Excel 一致性；未知旧 schema 与断电持久性；真实腾讯登录/接口/CDN/编码兼容、全部动画帧/原生组件安全、完整桌面/WebUI/CLI/计划链、实际构建及发行隐私/许可审查。
+
+## 追加现行状态：腾讯文档 Web 任务结果与最终发布身份（2026-12-01）
+
+用户本次明确「授权并继续」前批指出的通用 JobManager 发布缺口；生产只改 `webui/jobs.py` 与必要的 `webui/services/tcdoc.py`。仅 revisions、members、body 三类任务显式接入，复用业务最初的同一个 `JobIdentityScope.check`；未接入任务不读取账户状态，不按 kind 自动扩大到核心八模块。本节限定取代下方历史记录中“业务返回后完全没有身份检查”的状态，SEC-17 整项仍未完成。
+
+| 接口/实际调用链 | 风险与底层实现 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| `TCDocService._start_admin(identity=True)` / `start_body_fetch` → `bind_publication_guard(scope.check)` | 单次显式绑定原 scope，退出 ContextVar 后仍复用其失效锁存；非 callable、重绑、异常或非 None 返回均拒绝。不新增 http_api/browser_identity/job owner 变更。reports 保持离线。 | 实际服务闭包及 JobManager **26/26**，原版同组 21 failure、0 error；三入口正常、业务返回后 limits/copy/最终结果窗口换号、取消与恢复原票、运行中轮询、服务锁释放均验。 | 业务 owner、账户、网络、配置为虚构替身；不是全应用或真实腾讯兼容验收。 |
+| `Job.result` / `_check_result` / `_run` → 结果复制、最终状态与 `_finished` | 结果私有复制前后、业务返回/资源扫描后及最终状态前后检查；观察失败永久锁存，清 result/files，拒绝下载和成功回执。结束后释放 callback，完成历史不因后续换号追溯失效。 | 真实 http_api/browser_identity/隐私代码的独立矩阵 **41/41**，最小原版真实红转绿；含6个发布窗口、吞错恢复、实际输出关闭后、初始 result、隐私拒绝、引用释放和未接入零身份读取。 | 最后检查→Event 发布非原子；观察间 ABA、已提交保存/发布不可撤回。安全检查本身同步执行，可能阻塞。 |
+| 最后 guard → deadline/resource/cancel → 最终资源终态 | guard 返回或抛错后，已绑定任务再核期限与取消；资源原因及固定资源错误优先，失败仍释放槽位。未接入任务不增加此分支。 | 独立最终组合 **8/8**，含跨 deadline、已有资源失败、取消及异常/返回值；每例失败后同 manager 的下一任务成功。候选1在41项中5失败、8项中5失败，修复后按相同严格断言全绿。 | cooperative 检查不是线程/原生 I/O 硬抢占，不证明全 job 硬时限或全局磁盘总配额。 |
+| `Job.public()` → HTTP 轮询 DTO | 仅 active 且已绑定任务隐藏临时 result；不从轮询读取身份，scope 不进入 DTO。非绑定结果与完成历史口径保留。 | 上述服务组覆盖各入口；独立精简复核 **30/30**，其中10组未绑定任务与原版逐字段相等，另5项复核最后 guard 期间期限/资源/取消。精简组使用假隐私依赖，不能代替前两组真实隐私验证。 | 日志历史、已完成存储及既有历史任务不做追溯撤回。 |
+
+- 精确来源：jobs SHA-256=`cb3bbddf8434a434ebc47d9cd5c628d25e2c4bbd1a1eafa49a7d715fb7b5cda8`；service=`718b4edae05438bcf056f9f876f3016eb7417a9929441ca2689246d145aab647`。证据在 `_smoking/sec17_job_publication_20261201/`：`service_reviewer/root_candidate2/report.json`、`storage_reviewer/green_matrix3/report.json`、`storage_reviewer/finalization_green_candidate2/report.json`、`static_reviewer/candidate2_report.json`；各组边界不同且有重复，不累计作覆盖率。原版/中间红测与环境夹具错误保留。
+- 隔离：选定代码副本、虚构 session/config/owner、自有输出与线程；服务/真实身份矩阵的 audit 违规与存活自有线程均为空。Python hook 不是 OS 沙箱，精简复核无 runtime audit hook。不读写或复制真实 Cookie/快照/配置/业务数据，不访问腾讯线上或用户实例。无额外目录清理；测试调用自身 manager.close 收尾，保留冻结源码、脚本和红绿报告，不重试历史被拒清理。
+- **仍未完成**：最后身份检查到请求/commit/replace/发布的原子性、ABA与路径 TOCTOU、owner 账号绑定提交、跨进程互斥/账号分区/DB 单 writer、全 job 硬期限与磁盘总配额；真实平台/Cookie-only/localStorage/API/CDN/编码、恶意图片/Pillow、原生浏览器/完整 Qt/WebUI/CLI/计划/全 GUI、实际构建与发行隐私/许可审查；未知旧 schema及断电持久性。
+
+## 追加现行状态：桌面与 Web 历史任务身份及存储边界（2026-12-01）
+
+本批继续 SEC-17，生产范围为 `tcdoc/history.py`、桌面 `pages/tcdoc.py` 的两个历史采集入口、`tcdoc/revision.py` / `members.py`，以及用户本次明确授权的三个 Web L3 用例和 `webui/services/tcdoc.py`。下方历史节中的独立 collect→save、preview 后缓存/DTO 缺口由本节限定结论取代；通用 JobManager 的最终成功发布仍未闭环，SEC-17 不勾选。
+
+| 接口/实际调用链 | 风险与底层实现 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| 桌面修订/成员 work → `history.fetch_revisions/fetch_members` → collect/save → done | 固定文档输入副本，验证可信 HTTP 来源、路径与文档键；同步嵌套复用任务身份，状态回调安全停止锁存。回执只在私有内存属性保留 scope，排队 done 在原成功逻辑前调用 `check_result`；普通上游错误固定化。 | 原 6 项有 5 failure，最终 **6/6**；排队回调/回执/链接兼容 **18/18**，含真实 QCoreApplication 排队信号但使用假页面。独立内存复核另 **16/16**，AST 确认原 done 后缀及 work 参数保留。 | 不构造完整 TcdocPage，不是原生整窗或全 GUI 验收。query/fragment/开放文档类型沿 HTTP 原契约；初版误用浏览器白名单导致 2 个兼容 error，修复后通过。 |
+| `revision/members.init_db/save/load/meta/export_excel` → SQLite/JSON/Excel | 只复用已有 scope；逐 SQL/行、commit/rollback/close、临时输出/ZIP 关闭和发布前后复验。已知旧结构迁移前分批备份，固定 DDL 事务化；显式数据库路径传至 Excel。默认目录改用既有只读配置解析，路径先验后建目录，拒绝静态重解析/硬链接/设备名/控制符；行与导出写入量有界，外部文本固定为 Excel 字符串。 | 最终 **75/75**，真实隔离 SQLite、迁移、JSON、openpyxl/ZIP，所有连接关闭、无 tmp/存活线程、审计拒绝 0。保留 56 项原版红测；新增路径组 66 项中 10 failure；解析/默认路径组 73 项中 4 failure/3 error，均修复。 | 校验与原生 I/O 仍有 TOCTOU，已完成 commit/replace 不撤回。仅已知 schema；未知旧库、断电/崩溃持久性、跨进程单 writer、账户分区与总磁盘预算未验。 |
+| Web revisions.fetch / maintenance.collect_members → collect/save/DTO | 同一身份贯穿取消、清单/文档键、既有 `_archive_guard(expected)`、指定路径保存和 artifact DTO；SessionStopped 穿透普通错误及状态回调捕获，原 full/增量/partial 行为保留。 | 同一完整源码替身 harness 旧版 **27/72** 通过、45 项红；修复后 **72/72**。root 独立副本复跑同 **72/72**，不相加当覆盖率。 | owners/网络/路径 guard 使用虚构替身；真实存储由上一行单独覆盖。无运行期 audit hook，只能声明替身隔离，不能写审计计数为零。 |
+| Web body.fetch → preview → cached → 页/图 DTO；service 三个实际 run 闭包 | 共用外层 job_identity_scope；逐页/图转换和业务状态/日志回调复验，安全失效优先于取消映射；初始身份拒绝仍释放服务锁。 | 同一 72 项组覆盖 preview/cache/DTO/日志中换号、显式安全停止、恢复原身份仍锁存、服务实际闭包和锁释放；真实 cached/报告函数与 reports run 在替身依赖下零凭据读取。 | `webui/jobs.py` 在 fn 返回后赋 result、发布 done，此时已退出业务 scope，仍可发布过时成功。该共享文件超本批授权，未改；不声称最终任务成功发布全链闭合。 |
+
+- 精确来源与证据：`_smoking/sec17_resume_20261201/` 中 storage_owner、desktop_red、web_by_agent、root_web_review；报告和冻结源码保留。最终 owner SHA-256：revision `04a70f0b9fae075005b3fba5b9590b49170c9900d3ee8ecdbfc3ee0da963ac2e`，members `22ba0e5e3fca28cc4f4ff91fd0cf90e28e266b9d5f05dab753ee194fe437ebc9`。交叉复核抓到的 3 处列表 append 误替换已恢复，并新增实际 parser/虚构网络 collect 回归；行尾空格清理后重跑 75 项，未用旧哈希冒充最终来源。
+- 上批 `f6c62efd` 已本地提交。因当前 tables 依赖与此前证据不同，另以当次八份精确源码复跑 archive→versions **30/30**；此前 36/94/5/20 结果仅属于各自记录的旧依赖组合，不重标为本轮全回归。
+- 隔离与清理：仅虚构 auth/config/数据、选定源码副本及自有输出，未读取/复制/修改真实 Cookie、快照、真实配置或业务数据，未接腾讯线上或用户实例。新测试输出清理命令被策略在 CreateProcess 前拒绝，删除 0，不重试绕过；保留故障/通过记录与可复用脚本，不清其他任务。
+- **仍未完成**：最终 JobManager 发布窗口、ABA、身份检查到请求/commit/replace 的窗口、路径 TOCTOU、跨进程互斥/账户分区/DB 单 writer、全 job 硬时限/磁盘总配额；真实腾讯及 Cookie-only/localStorage/接口/CDN/编码兼容、恶意图片/Pillow、原生浏览器/完整 Qt/WebUI/CLI/计划任务/全 GUI、实际构建和发行隐私/许可审查。
+
+## 追加现行状态：归档迁移与采集版本发布内部身份（2026-12-01）
+
+本批继续 SEC-17，唯一生产代码范围为 `src/toolbox/tcdoc/archive.py` 的 `init_db` / `_backup_before_images` 与 `src/toolbox/tcdoc/versions.py` 的采集版本创建链；复用既有 JobIdentityScope，历史离线读取保持零身份依赖。未读取、复制、修改或清理真实 Cookie、登录快照、用户实例或真实腾讯文档数据。
+
+| 接口/实际调用链 | 风险与底层实现 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| `archive.init_db` → 旧 pages.db 迁移 → 固定 schema v2 | 路径、连接、旧表检测、WAL、BEGIN IMMEDIATE、每条 DDL、commit、rollback、close 前后检查；迁移失败不继续，commit 后观察到身份失效保留已提交结构。 | 原版 36 项中 30 failure/2 error；候选 **36/36**。真实 SQLite backup/DDL/authorizer 拒绝、锁竞争与共享 scope 均通过。证据：`_smoking/security13_20261201_tcdoc_publication_identity/archive_by_agent/green36_archive_init_report.json`。 | 仅覆盖已知 pages/page_changes 到 page_assets/archive_meta 的追加 schema；未知历史 schema、断电/崩溃持久性、WAL 物理字节回滚未验。 |
+| `archive._backup_before_images` → SQLite backup → 临时文件原子发布 | 分批 `pages=64` 与 progress 检查；源/目标连接、裸 fd、临时备份收尾；发布后失效保留完整备份并停止后续迁移。 | 备份中/完成后/replace 前后换号、close/unlink 故障、原生 writer 锁竞争均通过；清理异常不掩盖身份停止。 | 外部身份切换与文件/SQLite 操作仍非跨系统原子事务；不宣称跨进程单 writer。 |
+| `versions.capture_body / capture_tables` → `_database` / `_Assets.add` → `_write` | DB setup/逐行迭代/JSON、图片分块读取与 Pillow 校验、每个 ZIP entry、flush/fsync、close、发布前后及最终回执均检查；无 scope 保持纯本地；身份失效不降级为 missing。 | 原版 94 项中 80 failure；候选 **94/94**，调用者 `except` 上下文补测 **5/5**；实际 archive→versions 组合 **30/30**。候选 SHA-256：`a4ad5b08c5ea5020bbfd57220b91143c000a895553d727c03772d58eb19e1e51`。 | 已发布完整版本后才观察到换号时保留文件并拒绝成功回执；仍有检查点间 ABA、TOCTOU、跨进程互斥/账号分区/DB 单 writer、全 job 硬时限与磁盘总配额等缺口。 |
+
+- 证据根：`_smoking/security13_20261201_tcdoc_publication_identity/`；所有测试只使用虚构 auth/config、隔离 SQLite/PNG/ZIP，网络/子进程/目录外读写审计为 0，线程均收尾。报告、冻结源码与红测故障现场保留，未清理其它任务证据。
+- **SEC-17 仍未完成**：不经 job 的独立桌面/Web revision/member collect→save、Web preview 返回后的缓存/DTO/业务回执、ABA/TOCTOU/跨进程并发与真实平台兼容、恶意图片/Pillow 可达性、原生浏览器/Qt/WebUI/CLI/计划任务/完整 GUI、实际构建与发行隐私/许可审查仍待继续。
+
+## 追加现行状态：腾讯文档浏览器持续请求、正文图片与存档身份（2026-12-01）
+
+本批新增 browser_identity.py，并修改 collector.py、body_images.py、archive.py；复用既有 JobIdentityScope，不增加账户库、不读取旧 state。下方历史节的“browser/preview/body_images/archive 尚未接入”由本节限定结论取代，SEC-17 整项仍未完成。
+
+| 接口/实际调用链 | 风险与实际执行边界 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| collector.collect / preview / probe → browser_task / browser_step → 新 context | 同步嵌套复用固定任务身份；私有 _collect_one 拒绝无绑定或异 scope context。旧指标、AIO、回调、单篇降级、普通取消保存、存档读回和成功回执前复验；SessionStopped 不降为普通失败，观察失效后永久停止。关闭 capture/context/browser/Playwright 后仍有 scope 最终复验。 | 主 collector75/75；实际 collector+body_images 组合6/6，覆盖正常捕获/内嵌PNG、读取换号、异scope、取消与身份优先；主原版75方法66失败子项、0errors。 | 组合 archive 是可观察替身；不是实际 Chromium、Qt、WebUI、CLI或计划任务整链验收。独立桌面/Web revision/member collect→save 和 Web preview 返回后外层发布仍待贯穿。 |
+| BrowserIdentityGuard.install / _route / _transfer / _response / _websocket | 全新 context 禁SW/下载，启用HTTPS校验；context.route 经独立httpx.Client.stream→iter_raw→fulfill，绝不continue_，避免浏览器自动重定向绕过route。HTTPS/443、精确docs主机及受控CDN、只读method/path、固定Cookie/CSRF/Referer、TLS、禁环境代理/跳转；CDN不发送账户Cookie/Authorization/自定义签名头。拒绝新Set-Cookie、非identity编码、3xx/206/407，docs401/403固定身份停止；普通有界4xx/5xx可交浏览器。声明/实际长度一致，合法HEAD无体除外。 | 独立transport49/49；截断、超发、混合大小写Set-Cookie在旧候选同组红测3失败；主三组最终Browser113/Context113/Page103/Capture76和HTTPX Client208/stream208均兜底前关闭，0回调错误/审计拒绝。 | 单响应24MiB、累计256MiB raw body、4096请求、900秒检查点观察预算；不是严格RSS/浏览器内存封顶、全job硬截止或磁盘配额。严格接口/CDN/压缩/Set-Cookie/WS限制的真实腾讯兼容尚未验。 |
+| ImageCapture事件 / collect_page_images → DOM / 捕获响应 / 嵌入图 / 匿名HTTP / 缓存与原子发布 | 事件核对显式绑定scope，不依赖EventGreenlet继承ContextVar；同步消费拒绝异scope capture。身份停止穿透匿名重试、单图失败、监听器安装/释放和缓存返回。fdopen成功才转移裸fd所有权，清理失败不掩盖主安全异常。 | 正文图片33/33；旧候选新增4边界中1failure+2errors留证；本机实际EventGreenlet探针确认无ambient，组合32/32 EventGreenlet结束，监听器0残留、27/27 Client和stream关闭。 | Pillow仅虚构小PNG，不代表恶意图/全格式/可达性或依赖安全审计；没有重构既有图片schema/路径规则，TOCTOU、跨进程、账号分区和上批同名并发发布完成率仍未闭合。 |
+| archive.save_preview / export_snapshot → SQLite事务 / Markdown暂存与replace | 采集scope内在init/事务/逐页/删除/commit/派生版本调用及返回前后检查；commit前拒绝回滚，commit后观察失效保留已提交结果。快照写入/fsync/replace前后检查，裸fd及自有temp收尾；普通快照错误固定化。无scope纯本地读存导出零身份读取。 | 归档边界12/12、真实session/tables/http_api/helper/archive有限集成10/10、已知旧schema门禁7/7；实际UPDATE后SQL失败/换号验证正文、历史与assets回滚；旧pages/page_changes补两表、备份、重复保存和数据保留通过。 | 不代表未知旧schema兼容；init_db内部迁移/备份与versions.capture_body内部资产/ZIP发布只有外围检查。已完成commit/replace不撤回；身份观察与I/O间非跨系统原子事务。 |
+| collector._dump_debug / probe / _write_diagnostic | 只记录固定定位计数/交互结果，不持久化标题、正文、DOM属性、原请求链接或截图；随机独占文件，静态reparse/链接检查。fdopen失败关闭裸fd，关闭失败不盖过IdentityChanged。 | diagnostic2/2，旧候选同2项均失败；另独立实际函数探针确认fd关闭。 | 只覆盖本批诊断；全应用成功业务字符串、DTO和日志脱敏仍按SEC-11/13各自最新范围继续。 |
+
+- 冻结SHA-256：collector=ebe6089781f0c57cc8efb0d2b161355014f0840af5abec303d647aaa09db5075；helper=1147ce0b47ae7af345128e35c779e160b0c62782e3ed7d3c9452aad6792f2a5a；body_images=1182cf5fb1b404378b00e5e73ee8290f15acba7329e077023daf1b3fe93e8839；archive=9c0ec3ee2dee0ee95fe95f2617675e6a10b875db5df61e210129bd365b12d430。root frozen_verification.json逐字节核对六份生产/冻结副本、AST/内存compile及定向diff通过；各组不相加当全应用覆盖率。
+- 证据根：_smoking/security12_20261201_tcdoc_browser_identity/。主 tests_by_agent/final_manifest.json；边界 boundaries_by_agent/HANDOFF.md、candidate9_final33_report.json、integration2_real_body6_report.json；归档 review_by_agent/9c0ec3ee2dee_archive_report.json、1147ce0b47ae_archive_actual_identity_report.json、9c0ec3ee2dee_archive_schema_report.json；终审 root_candidate_review.md。主/正文图组有隔离审计；归档12/7与选定函数探针无audit hook，归档10仅有限运行期审计，不作全文件/加载期审计声明。
+- 隔离：只用选定源码副本、虚构配置/凭据/SQLite/图像、MockTransport和假浏览器；未读取/复制/修改真实Cookie、登录快照或旧副本，无腾讯线上请求/写回，不启停用户实例。
+- 清理：仅拟清本批13个已释放可再生目录；原生PowerShell脚本在执行前因系统脚本策略UnauthorizedAccess被拒，预检未执行、删除0；未绕过策略或换工具执行删除，随后仅只读确认目标保留。后释放1个schema测试目录未尝试删除。红测、故障.part、冻结源码、harness与报告保留；security8–11历史拒删目录不重试。
+- **仍未完成**：上述独立GUI/Web身份贯穿及init/versions内部窗口；ABA、check到请求/commit/replace窗口、路径TOCTOU、跨进程/账号分区/DB单writer；全job时限/磁盘配额；Cookie-only/localStorage/受控接口/CDN等真实兼容；原生浏览器/完整GUI/其它入口、实际构建/发行隐私和完整依赖/许可审查。其它SEC保留各侧最新进展，不把本批局部通过写成全软件完成。
+
+## 追加现行状态：腾讯文档图片池共享身份与下载边界（2026-12-01）
+
+本批唯一生产修改为 src/toolbox/tcdoc/images.py，复用既有 job/HTTP 身份 scope。下方历史节中的“images 内部未继承 scope/尚未保护”由本节限定结论取代；保留历史观察，SEC-17 整项仍未完成。未修改或提交其它 writer 的 http_api.py / tables.py 在途改动。
+
+| 接口/实际调用链 | 风险与实际执行边界 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| download_doc / _download → job_identity_scope → run_with_job_identity → _login_cookies | 建立或复用固定身份，线程池显式继承；返回独立 jar，显式 cookies 须精确匹配快照，不失败降级匿名。私有 _download_doc 在建库/网络/文件副作用前拒绝无 ambient scope、scope 重绑及伪造/异 scope budget。安全停止穿透重试、单图 catch、future 和回调，永久共享失败、取消未开始 future 并等待运行线程收尾。 | 主当前/旧冻结 API 各45/45；独立边界46/47；终审8/8含 context reset、私有入口绕过拒绝及真实当前 RenderBudget 有限接线，各组不相加。 | 身份观察点之间 ABA、check 到请求/replace/commit 窗口仍在；已发请求、已发布文件和已提交数据不可撤回，不是原子身份事务。 |
+| _download → httpx.Client.stream → iter_raw | 严格 HTTPS/443、docs.qq.com 或合法 ASCII 子域；拒绝 userinfo/fragment（含空#）/控制符/反斜杠/伪域，仅精确 docs.qq.com 发送账户 Cookie。TLS 验证、禁环境代理/跳转，每次尝试独立 Client、不采纳 Set-Cookie。仅200，401/403身份停止；MIME白名单、identity编码、声明/实际长度和空体检查，逐原始块复验；只有 TransportError 和408/425/429/500/502/503/504最多重试一次，普通错误固定化。 | URL/凭据/状态/MIME/编码/长度、小块时限及重试矩阵；主每组45 Client/41 stream关闭。边界67 Client/67 Transport/63 Stream全部关闭、存活线程0。 | MockTransport不是实际DNS/TLS/CDN或慢网兼容；严格规则可能拒绝旧来源/编码。MIME不是恶意图片解码或Pillow安全证明。 |
+| _ImageBudget / download_doc → 缓存/回调/回执 | 单图128MiB/120秒；单次文档累计512MiB/900秒/10000图片。锁内累计及永久失败，缓存、回调、成功回执前后复验。 | 字节/数量/时限、缓存单图边界及真实线程池共享失效。原版43方法52失败断言，候选2新增私有入口45方法4失败断言，最终同45方法通过，均0errors；早期夹具初始化错误不计产品缺陷。 | 仅一次 download_doc 预算，不是整个job或全磁盘配额；同步OS/I/O不可任意抢占。 |
+| init_db / register_doc / download_doc → SQLite；_download → staging/replace | closing关闭实际DB连接；下载链登记与commit前后复验，默认纯本地登记零身份读取。images根内拒绝静态symlink/reparse/多硬链接、越根/保留名，净化image_key；mkstemp随机独占暂存，发布前复验身份/路径/暂存文件身份，fstat/fdopen失败关闭裸fd。 | 主每组240/240实际生产调用链SQLite在兜底前关闭；终审commit前换号回滚、发布后换号永久停止。真实NTFS junction于初次检查后、mkstemp前替换被拒，外部sentinel不变。 | 边界严格同目标并发用例失败，整组46/47；Windows os.replace偶发PermissionError(13/WinError5)，三个探针失败/通过/失败。每次2个不同独占temp、最终完整PNG，无碰撞/损坏/泄漏，原断言未放宽。跨进程互斥/账号分区/DB单writer与恶意替换TOCTOU未闭合；fstat彻底失败保留身份未确认的随机0字节part。 |
+
+- 冻结SHA-256：images=514147d2260bb359456d43695aae922695960feb07a957b25e66c07480931df6。证据根 _smoking/security11_20261130_tcdoc_images_identity/；主 tests_by_agent/green_final45_currentapi_report.json 与 green_final45_baselineapi_report.json；边界 boundaries_by_agent/final_report.json / HANDOFF.md；终审 review_by_agent/514147d2260b_complement_results.json / final_review.md；root frozen_verification.json。源码/副本hash、AST/内存compile及定向diff空白检查通过。
+- 组合范围：主45方法分别使用当前b3a69368与旧672f2467 API，同一集不算90个独立覆盖；当前渲染接口最小fake适配，不验其预算功能。边界支持API固定76afd3bc，与当前WIP不同；终审当前tables/http_api源码AST有限集成8项，不是完整应用导入，也无独立审计hook。主/边界审计无越界/真实网络/业务子进程事件，终审不作审计零违规声明。
+- 隔离：仅选定源码副本、虚构session/config/票据/记录与独立config/download/logs/AppData/temp；无真实Cookie、快照或旧副本读取/复制/修改，无腾讯线上请求/写回或用户实例启停。
+- 清理：14个已释放目标预检321文件/806目录/6514061逻辑字节，0 reparse/跟踪/活动自有Python；首次原生删除在CreateProcess前被自动审批 blocked by policy 拒绝，实际启动/删除0，14目标只读确认保留、不重试/换工具。后释放3个并发probe目录未尝试删除；reparse和故障现场、harness及全部红绿报告保留，前批拒删目录不动。
+- 仍未完成：browser collector持续请求及preview/body_images/archive；不经job的桌面/Web revision/member collect→save身份贯穿；上述竞态/并发限制、job/磁盘总预算、Cookie-only/localStorage/CDN真实兼容、恶意图片/Pillow可达性、完整GUI/实际构建与发行隐私扫描。其它SEC按最新task限定状态推进，不抹去已有Qt/历史令牌/代理进展。
+
+## 追加现行状态：腾讯文档 job 跨 collector 与并发身份（2026-11-30）
+
+本批只修改 `tcdoc/job.py` 与必要的 `http_api.py` 接线。在前批单个 HTTP client 固定身份之上，补齐 job 检查点间的身份继承与共享安全停止；下方历史节中的“job 跨 collector/并发待处理”由本节限定结论取代。SEC-17 整项仍未完成。
+
+| 接口/实际调用链 | 适用风险及执行边界 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| `collect_all / sync_tables / run_scheduled → _run_scheduled` → `job_identity_scope / JobIdentityScope` | 每轮只捕获一次有效原始票据，空票固定匿名；ContextVar 同步嵌套复用，同进程各独立任务互不污染。Lock 保护首次失败，观察身份变化或安全失败后永久停止；finally reset，显式嵌套换 scope 拒绝。关闭的计划直接跳过，不读取账户状态。 | 主23/23、独立29/29；正常手动/定时、普通可选失败、关闭计划、新任务换号、匿名不升级、load_docs 中换号、吞安全停止后恢复原票、同时两个独立任务、嵌套/异常/context 清理。独立终审 scope/client 43 条断言通过。 | 不提供跨进程互斥、账号分区或数据库单 writer；仍只观察当前票据，不能检测两次观察间恢复原票的 ABA。 |
+| `ThreadPoolExecutor.submit → run_with_job_identity → _fetch_history_one / _fetch_table_one → _SessionClient` | 线程池显式携带同一 scope，worker 进入/返回及客户端构造/既有逐请求检查均复验。客户端实际读到的票据必须等于任务快照，禁止排队任务创建新 client 改绑新账户；安全失败共享并穿透各层 catch，主线程取消未开始 future。 | 真实 ThreadPoolExecutor 与 Event/Barrier 控制排队/并发换号、一方观察失效后恢复原票、线程复用、并行独立任务；构造 A/B 窗口在候选1同组唯一失败、最终创建传输前拒绝。未出现新身份 B 请求或变化后的后续保存。 | 已开始的同步 I/O 等待返回，不能硬抢占/撤回。client 请求/字节/900秒预算没有合并为整个 job 总预算。 |
+| `_collect_browse / _store_history_results / _store_table_results / _store_tables / _collect_scheduled_archive` → 既有 collector/storage/report/tables/revision/members owner | `_identity_call` 在采集/保存阶段前后复验；浏览人、snapshot、daily、报告、表格 save/export/rev、修订/成员 collect/save 和成功回执检查点均接入。SessionStopped 不再当普通单项失败吞掉；日志失败兜底保留，CLI main 对安全停止返回1且固定文案。 | 换号前后、每个保存/导出/rev 阶段、归档 collect/save、最终日志/成功返回、安全错误 canary、无 scope 私有流水线拒绝；正常链与普通失败兼容用例保留。使用虚构 owner 记录副作用，不访问真实 DB/导出。 | 检查点不是原子事务；检查到 owner 内部写入仍有窗口，已提交数据/完成导出不回滚。tables.save_doc 内部图片登记不等于已保护图片 owner。独立 GUI/WebUI revision/members 的 collect→save 不经 job，仍开放。 |
+| job → `_download_images / _capture_table_version` → 既有 images/versions | 仅在调用 owner 前后核对任务身份，阻止已观察失效后的后续图片/版本阶段及成功回执。 | 假 images/versions 在调用或返回时换号、抛安全停止，后续动作被拒绝；未变更正常边界通过。 | images 内部另读票据、6-worker 请求、重试/跳转与文件/DB 副作用尚未继承 scope；浏览器持续请求也未覆盖。不能称内部请求固定或保存原子化。 |
+
+- 最终证据：`_smoking/security10_20261130_tcdoc_job_identity/`。公开入口 `tests_by_agent/green_final23_report.json` 为23/23；原版22方法20个失败断言，候选1新增构造项23方法仅该项失败，均0errors。独立 `boundaries_by_agent/final_report.json` 为29/29，候选1同29方法仅新增构造项失败；更早原版28方法36个失败子项。各组不相加作覆盖率。`review_by_agent/final_review.md` 为限定范围无阻断终审，43断言另计。
+- 原 HTTP 回归复制到本批独占目录重跑：`http_regression_primary/final_report.json` 为74/74，`http_regression_independent/final_report.json` 为69/69。独立解析 AST 保持前批冻结 tables 源，未把当前其它任务 tables WIP 纳入本批；不据此验收真实 tables owner。
+- 最终 SHA-256：job=`81081f028018b090c2b965f43f843f9de06a3a864e6fc28a5989d094094b0a76`；http_api=`672f246760d3b30acb93090727f3522f2250556108eb59362793c5c126a4ca4f`。`frozen_verification.json` 确认生产与通过副本一致，AST/内存编译和定向 diff 空白检查通过。
+- 隔离与资源：主测试34请求、34客户端/34响应流在兜底前全部关闭；独立63传输/3驱动线程全部结束且无存活非主线程。旧两HTTP回归仍全部关闭。选定源码副本、虚构 session/config/owner/数据、独立 config/download/logs/AppData/temp、MockTransport及自有线程池；真实网络/业务子进程/真实数据审计违规为0。无真实Cookie/快照读写、腾讯线上请求/写回或用户实例操作。
+- 清理预检仅7个已释放成功可再生目录：13文件、61子目录、291515字节，无reparse/跟踪/独占占用或活动测试Python。首次原生删除在CreateProcess前被自动审批 `blocked by policy` 拒绝，实际删除0；只读确认7目标仍在，不重试/换工具，不触碰security8/9历史拒删目录。harness、原版、红测、中间失败与全部报告保留。
+- 仍未完成：images内部、已开browser与不经job的独立collect→save、ABA、owner原子身份提交、跨进程并发及Cookie-only/localStorage真实兼容；SEC-11最终render/lookup/关联展开字节、全日志/成功DTO、整任务/磁盘预算；全入口/全库网络与其它子进程、真实平台、实际构建/发行扫描、完整GUI。
+
+## 追加现行状态：腾讯文档共享 HTTP collector 身份固定（2026-11-30）
+
+本批限定 `tcdoc/http_api.py`、`browse.py`、`members.py`、`revision.py`。前批已切断旧快照授权与回写；本批继续处理单个 HTTP client/collector 的缓存身份和传输边界。SEC-17 仍为部分完成，不把单个 client 的绑定称为整个 job、图片池或浏览器持续请求的身份生命周期。
+
+| 接口/实际调用链 | 适用风险及执行边界 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| 五个 collector → `_client / _SessionClient` → `_get_json / _post_json` | 构造时绑定当前有效原始票据，显式 jar 必须与当前票一致；复制字典、固定 Cookie 头，逐请求/逐响应块/解析后/DTO 返回前复验。匿名固定匿名；观察到关闭、清除、过期或换号后永久停止，不能恢复旧票继续。响应 Set-Cookie 仅在内存丢弃，不回写。 | 主74/74、独立69/69，涵盖构造/请求/响应/小块/迟到转换时换号，匿名不升级，调用方 jar 与响应 jar 污染拒绝，失败 client 不再产生 I/O；客户端与流均收尾。 | 只比较观察点的当前票据；不能撤回已发出请求或检测两次观察间恢复同一票据的 ABA。跨 collector/job、并发任务及 images/browser 未接入。 |
+| 共享传输 → 六个只读 method/path | 仅 HTTPS docs.qq.com:443，拒绝伪主机、userinfo、非默认端口、控制字符、反斜杠、fragment；只允许现有六组 GET/POST。TLS 开启、禁环境代理和自动跳转，Referer 去 query/fragment；查询值和 key 编码。限制请求数、URL/POST 字节、时限、单次/累计响应；只收指定 MIME 与 identity 编码，错误不含底层异常/URL/响应正文。 | 六组合法目标、非法协议/域/端口/路径、跳转、响应票据、MIME/编码/长度/截断、字节/请求/时限恰界与超界拒绝；原64KiB聚合拖延逐块时限检查的红测保留，同断言最终通过。 | MockTransport 不等于真实 DNS/TLS/慢网络；拒绝 gzip/其它编码及未知结构，真实平台兼容未验。同步 I/O/解析不能任意抢占，900秒是观察与传输预算，不是全任务硬截止。 |
+| `doc_skeleton / _fetch_sheet` → GET `/dop-api/opendoc` → 既有表格纯函数 | 结构转换错误固定化；表格要求显式 text/smartsheet/max_row，不能缺字段假空。JSON 在 loads 前扫描深度/节点，拒绝重复键/非有限数；内层 base64/zlib 有界解码且拒绝截断/尾随。字段/记录/唯一字符串顺序列表、稠密 cells 及二次 membership 工作量分别计费。 | 主边界矩阵；独立从真实 tables 源码 AST 抽取无 I/O 解析/render 函数接线，正常 inline/压缩和显式空表成功，结构/压缩炸弹/空维度/重复order拒绝；超节点/深度时 loads 调用为0。直接结构失败后 client 永久关闭并拒绝后续请求。 | 真实 tables 模块/存储与 resolve_links 未整链运行。options/users/lookup/render_cell/关联展开的最终字符串字节预算未闭环，继续记 SEC-11；不称全内存/CPU沙箱。 |
+| `_members` → POST `/api/permission/collaboration/get_count`；`_browse_metrics / browse.collect` → GET `/cgi-bin/online_docs/browser_list` | 指标 result/count、浏览 operaters=list(dict)、分页 next 校验；指标计数拒绝 bool/负数/小数/超范围，缺失可选 views/readers 仍为 None。SessionStopped 穿透单边部分成功；服务端 msg 不进入错误。 | 原非法计数与结构失败未毒化共17失败子项，最终同断言通过；合法指标/浏览翻页/空列表、结构和数值秘密字符串、失败后无新 I/O 均验。 | 其它成功业务字符串不据此称全面脱敏；浏览计数及展示字段的全部语义不等于全平台契约验收。 |
+| `members.collect` → POST `/api/collaboratorsearch/list` | result/total/collaborators/cursor 类型与限额；不足 total 且空页/游标提前结束，或100页耗尽仍不完整时停止，不返回可交给 save 的部分名单。 | 合法0人/1人/两页、缺result/字段、非法total/cursor、提前结束和100页耗尽拒绝；无真实保存/旧成员失活副作用。 | 未修改 save/DB；不证明上游 total 永远准确或成员不在分页间变化。 |
+| `revision.collect / _fetch_page / _login_user` → GET `/dop-api/get/history`、`/cgi-bin/online_docs/user_info` | history/items/pages 必需结构和页数预算；身份/安全失败穿透历史重试及可选用户名读取，不吞成空附加信息；retcode固定错误。 | 正常/空历史、分页/重试、缺结构/非法pages、用户名阶段换号及异常不含虚构秘密标记；最终返回前再核身份。 | 未验完整修订存储/导出、真实服务权限与账号；既有单项兼容解析不等于全字段契约已重写。 |
+
+- 默认预算：单次原始/内层解码各32MiB，累计各256MiB；4096请求、900秒观察预算、POST 1MiB、URL 128KiB；JSON 64层/500000节点（不计对象键）。单表512字段/10000记录/1000000 cells，累计2000000 cells；order工作量单表30000000、累计120000000。POST编码前先校验精确类型/树和字符下限预算，再核实际编码字节。
+- 最终证据：`_smoking/security9_20261130_tcdoc_identity/`。主 `tests_by_agent/final_report.json` 为74/74（原版同组192失败断言、0errors）；独立 `boundaries_by_agent/final_report.json` 为69/69（原版同组193失败子项、0errors）；中间滴流/结构/数值失败报告保留，不累加重叠测试作为全软件覆盖率。`review_by_agent/final_review.md` 与 `final_probe_results.json` 独立复验限定结论；`frozen_verification.json` 读回源码/通过副本一致及AST/内存编译。
+- 最终 SHA-256：http_api=`7f71a1a5edc991861db3877a8568ddf231492d8e6b6879bebf70c5fc9d83138e`；browse=`1a0744e9066c5193c37e7fb664a0d199f8a3e11cf477532e4793c11d1b1f3459`；members=`a528b12c89bf06ba9fd02deb9c715742f3c4bedeafbcd377275d077433ef5859`；revision=`ebf06e89ffc775c49a178a4845131d68b8abdd1807ba79be611123082bb17812`。
+- 隔离：只选定源码副本、虚构 session/config/auth/记录及独立 config/download/logs/AppData/temp；真实 httpx 只经 MockTransport。主395次请求、218客户端/394响应流在兜底清理前全部关闭；独立315响应流/207传输全部关闭，无越界、真实网络或业务子进程事件。无真实凭据/快照读写、无线上腾讯请求/写回、无用户实例启停。
+- 清理：所有者释放的两个成功副本及七个空隔离目录，预检共8文件/71子目录/9顶层目录/158553字节，无reparse/跟踪/占用。首次原生删除在CreateProcess前被自动审批 `blocked by policy` 拒绝，实际删除0，9目标只读确认仍在；未重试/换工具，不触碰前批拒删目录。harness、原版、红测、中间失败及最终报告全部保留。
+- 继续未完成：job跨collector/并发身份、images线程池、已开browser持续请求、ABA观察窗口、Cookie-only/localStorage站内兼容；SEC-11最终渲染/关联输出字节、全日志/成功DTO脱敏及全任务/磁盘配额；真实平台、实际构建/发行扫描和完整GUI。
+
+## 追加现行状态：腾讯文档旧快照授权与回写（2026-11-30）
+
+本批限定 `tcdoc/session.py`、`collector.py`、`tables.py`、`job.py`，修复旧快照复活、身份叠加和业务回写链。下方“尚未修复”的快照观察保留为当时记录，由本节限定结论取代；SEC-17 仍有长任务身份失效及真实平台兼容尾项，不记为腾讯文档全链安全完成。
+
+| 接口/调用链 | 适用风险及实际防护 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| `has_login / login_source → cookie_string → auth.get_cookie` | 只认当前有效管理票，不以快照存在授权；认证模块缺失/异常、关闭、清除或过期时无有效身份。Cookie 串按 64KiB UTF-8、256 项、名称 256 字符、单值 16384 字符及控制字符校验。 | 同组原 26 方法红测有 28 个失败断言（含子测），最终 26/26；独立精确配额测试含恰上限接受、+1 拒绝，无效管理票不进入认证采集。 | 不是站内有效性验证；服务端仍可拒绝当前票。管理层本身沿用既有加密实现，本批未调用真实认证。 |
+| `apply_to_context / cookie_list / cookie_string_from_state` | 显式 text 不能绕过当前票；域须精确为 qq.com 或其合法子域，拒绝 URL/端口/伪后缀/非法标签，规范小写且注入 secure Cookie。拒绝已有不一致登录 Cookie；读取/注入失败及注入前后票变化均固定拒绝。状态提取只接显式内存数据，不从磁盘默认加载。 | 独立 32/32 覆盖 27 类非法域、7 个合法大小写域、读 Cookie 后/注入后清除及换号、固定无秘密错误、64KiB/256 项及 context 256/257 条边界、中文及非法 Unicode。 | apply 的调用契约是全新上下文，不是任意已有浏览器/profile 的身份清洗器；不承诺消除检查到后续页面请求之间的竞争窗口。 |
+| `preview / collect / probe → _new_context`；`tables.collect_docs` | 永不传 storage_state、不探测旧快照；只使用新建内存 context。无票的公开读取为匿名；有票注入失败拒绝，context/browser 均收尾。旧 collect 绑定初始票，建 context 后与每文档开始前复验，save_session 不再回写。 | 主 26 和独立 32 逐入口验证：快照零预载、匿名零旧 Cookie/localStorage、注入/新 context 失败不导航且关闭所有权资源；7 个主公开入口收尾观测一致。 | 假浏览器验证，不是原生浏览器/Qt/站内验收。Cookie 无法保证重建 localStorage，相关浏览器功能可能失败；已打开页面及 HTTP 缓存 jar 的即时失效仍待补齐。 |
+| `save_from_context / save_state_snapshot / sync_from_state / read_state / collector.login` | 旧写入/补登记/业务登录入口退役，明确 False（read_state 为 {}），不读写快照、不调用 auth 写入，不伪报快照保存成功。统一管理器既有 auth.set_cookie 保存选定账号保留。 | 退役入口原断言 9/9；实际管理器 `_do_save` AST 成功/失败 2/2：选定 B、内存旧 A 时只保存 B 一次；auth 失败无快照及成功关闭。原版管理器对照 1/2 失败。 | AST 闭包验证不等于整窗。管理器旧快照用途注释未调整；存量快照保持原样，不代表已清除磁盘凭据副本。 |
+| 桌面预加载/Web 手动采集 → `ensure_ready / _migrate_legacy_once` | 删除旧登录快照复制及补登记，保留历史 DB 导入、增量重算与迁移标记。 | 主测试验证直接 ensure/migrate/sync 不恢复身份、不改虚构旧快照，正常历史导入保留；独立补测再次确认。 | 当前 run_scheduled/CLI 原已避开 ensure_ready，不把本次迁移链错误归给定时/CLI，也不声称其它腾讯 API 已逐一验收。 |
+
+- 最终证据：`_smoking/security8_20261130_tcdoc_session/`，主 `tests_by_agent/final_report.json`、补充 `boundaries_by_agent/final_limits_report.json`、独立 `review_by_agent/retired_final_report.json` 与 `manager_final_report.json`。各组计数独立，不相加作为全软件覆盖率。主审计只有真实路径/外网/进程三项主动阻断自测，补充无审计违规；全部用选定源码副本、虚构票据/快照、fake 依赖和独立 config/download/logs/AppData/temp，无真实平台请求或用户实例启停。
+- 最终 SHA-256：session=`6af9d68d55c94701c41cd29feba5423da4ca3107477119325a3c61cc670da33d`；collector=`9cd431f7f6c05917176627321d7d59e3e6caa91452c7cc786e8c9f6128cfbf4e`；tables=`7159e8ec24bd434efeb8bff0346b373d37a9bfa4f19d007dbefc0687fefbc5d8`；job=`468183ae1a153c4a06c816b2ee3290965b3c9e4f7fb7be1202adc9798dbc607d`。生产与最终测试副本一致，AST/内存编译及差异空白检查通过。
+- 清理预检六个成功副本共 29 文件/84 目录/730368 字节，无 reparse、跟踪文件或独占占用。首次原生删除在 CreateProcess 前被自动审批 `blocked by policy` 拒绝，实际删除 0；六目标仍在，未重试或换工具。harness、红绿/中间报告、原版与失败证据保留，不触碰历史拒删目录或他人测试。
+
+## 追加现行状态：录制桥客户端边界（2026-11-30）
+
+本批仅修改已获具体授权的 `src/toolbox/webui_record_bridge.py`。Qt controller、桥服务端及令牌文件创建/失效流程未改；不把客户端传输截止称为录制任务总时限，也不将成功字符串的原样保留称为脱敏完成。
+
+| 接口/调用链 | 适用风险与实际执行边界 | 实际隔离验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| `bridge_info()` → 固定应用根的 `logs/webui_desktop_bridge.json` | 最多读取 4097 字节并拒绝超过 4096 字节的文件；严格 JSON、字段白名单、精确整数端口/PID、16–128 位 URL-safe ASCII 令牌。父目录和文件拒绝符号链接/reparse，文件须普通单硬链接；打开后复验类型、链接数/reparse、设备/inode及大小。任何失败只返回不可用，不改文件。 | 主测试含虚构描述文件的正常/缺失/类型/端口/令牌/PID/未知字段/重复键/大小/编码拒绝。独立探针在 `lstat → open` 间真实新增第二硬链接，原候选 1 失败/0 错误，最终同用例 1/1 通过。 | Windows 符号链接动态测试因权限跳过，不能写成通过；不是操作系统级原子 NOFOLLOW，也不承诺消除同账户恶意目录替换竞争。历史令牌生命周期仍未修复。 |
+| `action()` / 直接 `_request()` → `_json_payload` | 只允许 GET `/status` 无 body 或 POST `/action` 精确 dict；连接构造前验证端口、令牌、方法、路径、0–30 秒内正有限预算及请求数据。请求最多 256 KiB UTF-8 JSON、10000 节点（键计入）、32 层；精确 JSON 类型、有限数、4096-bit 整数、字符串键，拒绝循环/子类型/非法 Unicode；构造私有副本后编码。 | 主 38 方法中 37 通过、1 符号链接权限跳过；原版同组 114 个失败子项、0 错误。独立补测 13/13 包含请求恰 262144 字节/10000 节点/32 层接受，+1 字节/节点/层在 helper 与 HTTP 对应边界拒绝；超限未构造连接。 | 不限制调用方预先分配的内存；JSON 深度计根、容器、键和标量。只验证既有桥协议，不扩展为全 Web 路由或真实平台兼容。 |
+| `_request()` → 固定 `127.0.0.1` 的 `HTTPConnection` → 有界响应 | 不使用代理、不跳转、不自动重试；从连接开始，发送/响应头/响应体共用一个 monotonic 截止，解码后复核。只接受 200、唯一合法 Content-Length、JSON Content-Type、无 Transfer-Encoding及无压缩；正文最多 2 MiB，拒绝截断、重复键、非有限数及超结构预算。响应最多 50000 节点/32 层；finally 关闭连接/响应，构造和关闭异常不回显。 | 真实自有回环慢头/慢体滴流及正常 GET/POST通过。补测响应恰 2097152 字节/50000 节点接受，+1 拒绝；connect 边界注入 0.15 秒延迟，再由真实回环服务头/体各延迟 0.15 秒，0.40 秒预算在 0.406 秒拒绝、0.75 秒预算在 0.469 秒成功。 | connect 延迟是 fixture，不能称为真实慢 TCP 建连验收；同步编码/解析有资源上限，不能抢占任意 Python/OS 调用。正文预算不等于整个 HTTP 报文或应用任务时限。 |
+| `status()` / `action()` → 既有 `DesktopBridge` → 虚构 controller | status 强制 platforms=list、open=bool；action 的 ok 必须 bool，失败结果只返回固定文案。网络、解析和服务失败不转发异常/远端错误原文；POST 提示“操作可能已执行，请先核对状态”，不暗示回滚或自动重试。 | 原 server/direct 42 项原断言回归，加客户端到真实桥服务端到 fake controller 的 12 方法，共 54/54。覆盖六动作、实际虚构 descriptor、正常状态、额外字段、认证失败/非法平台/参数不调用 controller、异常/失败固定化、关闭自有桥及成功字符串兼容。RecordService 与 app 既有接线另做静态核对。 | 未导入整套真实应用或执行真实录制/主播写入；Qt 迟到执行、成功业务字符串完整脱敏、真实平台/GUI仍未验。成功字符串保留的对照用例只证明兼容，不是隐私通过证据。 |
+
+- 证据根：`_smoking/security7_20261130_record_client/`；主红/最终报告为 `tests_by_agent/red_report.json` 与 `final_report.json`，边界报告为 `boundaries_by_agent/boundary_report.json`，硬链接复现/修复报告为 `review_by_agent/candidate_descriptor_report.json` / `final_descriptor_report.json`，整链报告为 `result_final.json`。最终客户端 SHA-256=`94e0444df8a85635e4282637d07d42b48fb45196066cc6c886bb648904d37550`，与通过测试的源码副本一致。
+- 全部使用选定源码副本、fake config/platform/controller、独立 config/download/logs/AppData/temp 与虚构数据。主 46、补测 11 个自有 HTTP 服务线程全部退出；整链自建服务正常关闭、无残留非 daemon 线程，测试 Python 已退出。审计拒绝外网、真实数据/非选定源码、业务子进程和越界写入；补测有三项审计自测预期拒绝，其它无违规。没有读取/复制/修改真实 Cookie、桥令牌文件、登录快照或用户实例。
+- 预检无跟踪文件、reparse或活动测试 Python后，原生删除五个本批成功运行的可再生副本，共12文件、53目录、84429字节；已复核目标均不存在。保留 harness、红绿报告、原版及中间失败证据；历史拒删目录与他人测试不动。
+- 后续 SEC-17 仅完成源码只读定位：桌面预加载及 Web 手动业务的 `ensure_ready` 仍有旧快照复制/补登记链，collector/tables 可预加载未绑定旧 state，注入边界存在 Cookie 域继承及子串域判断缺口。当前定时/CLI 的 `run_scheduled()` 已避开 `ensure_ready`，不将该复活链直接归给它。未执行迁移、未读取真实快照、未修复这些接口。SEC-13、SEC-17及全软件安全继续保持未完成。
+
+## 追加现行状态：WebUI 任务结果资源边界（2026-11-30）
+
+本节仅补齐已获具体授权的 `jobs.py` 结果接收/发布与 `server.py` 对应错误分类；不覆盖业务主动日志、所有成功 DTO 的秘密过滤、磁盘配额或业务总时长，也不将下方历史观察改写为全部完成。
+
+| 接口/调用链 | 适用风险与实际执行边界 | 本次验证 | 未覆盖/限制 |
+| --- | --- | --- | --- |
+| `Job(...)` / 业务直接赋 `job.result` / worker 返回字典 → `Job.__setattr__` → `_copy_result` | 顶层仅 `None` 或精确 dict；精确 JSON 类型、字符串键、有限数、整数最多 4096 bit。先按最多 20000 节点（键计入）、32 层及原始字节预限额构造私有副本，再按默认 JSON 空格格式核对 UTF-8 总量最多 1 MiB；拒绝循环、非法 Unicode、自定义子类型及不支持类型。赋值失败不替换此前有效值，不调用对象转换钩子。 | 原 26 方法红测为 28 个失败子项、0 错误；同组最终 26/26 通过。覆盖 ASCII/UTF-8/转义后精确字节边界、节点/深度/循环/类型/数值、实际默认上限和引用隔离。 | 不能限制生产者在调用前已分配的内存；并非进程内存沙箱。旧业务结果超限或带 tuple/Path 等会拒绝，未做全业务真实数据兼容验收。worker 非字典返回沿用原忽略语义，直接赋 result 则严格校验。 |
+| `JobManager._run` 成功 / `JobCancelled` / 普通异常 → `_check_result` | 三种终态前复验已有回执。拒绝标记不会因业务捕获/包装异常或随后写入合法结果而消失；统一 error、清空结果、无下载链接，固定提示“操作可能已执行，请先核对状态”。有效取消/失败部分回执仍保留，日志不带被拒结果。 | 独立 8 方法在原版复现 15 个失败子项、0 错误，最终 8/8 通过；包含吞拒绝后的三终态、内部变异后三终态、32/33 深度、别名重复计费、类型钩子和旧返回语义。该组只测 jobs，不是 HTTP 证据。 | 业务副作用可能已发生，不声明回滚或建议自动重试；不强杀同步业务。并非所有业务成功/日志字段脱敏。 |
+| `app.py:get_job` → `Job.public` → `server.py:Handler._handle` | app 既有任务轮询静态接线仍使用 public。public 再校验并返回独立快照；结果损坏不进入 HTTP 序列化。专用 `JobResultError` 捕获位于参数 ValueError 前，固定 HTTP 500 与核对状态提示，不将内部结果错误误报为 400。原认证与 Origin 规则不变。 | 26 方法中自有回环 HTTP 覆盖正常、未授权与内部损坏固定 500/无 canary；既有 server/jobs 40/40 回归重新通过，含头体绝对截止、连接/任务容量、认证、错误脱敏、取消及产物路径。 | HTTP 使用自建服务与虚构回调，app 整体仅核对实际轮询接线；没有启动真实应用，不等于 312 路由或所有 DTO 验收。结果 1 MiB 不等于完整 HTTP 响应或产物磁盘预算。 |
+
+- 证据目录：`_smoking/security6_20261130_job_results/`。主测试 `verify_results.py green`、独立 `reviewer/review_extra.py current_verified`、旧回归归属副本 `verify_web_regression.py`；采用 `red_results.json`、`green_results.json`、`reviewer/*_verified_extra_results.json`、`result_fixed.json` 及 `verification.json`。辅助补测最初测试上下文错误的报告保留，不计作产品缺陷；最终红测无错误。
+- 最终生产 SHA-256：`jobs.py=0414570cede04ca33987605a86e0c5ebc45cbb6afc017e66ce0f14f678dda04b`；`server.py=acedbe70d3dc8b46347449b261b49fae9358be66c5ac015194d9ed14d2e31654`。与已通过副本逐字节一致，AST/内存编译通过；不导入主工作区应用验证。
+- 仅使用选定源码副本、独立临时目录/AppData、虚构数据与自有临时回环端口；审计钩子拒绝外部网络、真实数据目录、业务子进程及隔离范围外写入。自建服务/任务正常关闭，收尾无本批活动 Python。未读取/复制/改动真实凭据，不操作用户实例。
+- 预检后原生删除本批两个成功运行的可再生副本（12 文件、86146 字节），复核两目录均不存在；保留可复用 harness、红绿报告及原版/中间失败和独立复核证据。历史被拒清理路径不触碰、不换工具重试。SEC-11 与全软件安全仍保持部分完成。
+
+## 第二至五批现行状态（2026-11-30）
+
+本节是后续修复的现行事实，覆盖下方首轮历史基线中对应的“未修复/待授权”。用户已授权本轮Web后端、FFprobe、解压、录制桥和供应链具体范围；局部通过不代表全软件安全完成。
+
+| 编号/执行边界 | 当前实现及隔离证据 | 未闭环范围 |
+| --- | --- | --- |
+| I-08 auth存储 | f482b386：严格旧值、合作限时锁、版本冲突、同盘临时替换与缓存提交顺序；存储25、前轮17、离屏总开关3通过 | 不承诺非合作进程并发/断电持久性；真实Cookie未参与 |
+| I-09 三个非Cookie密钥存储及保存调用方 | 加密失败拒绝、损坏旧值不覆盖、Key失败不再写普通配置；113通过 | 无两文件原子事务、全库秘密识别 |
+| I-15/I-16 备份导入/导出 | 导入41、DB18、面板10通过；导出40项中38通过/2权限跳过。白名单读取、字段过滤、排除凭据/profile/快照、原子发布 | 仅指定配置子集；不支持image_sorter/cover_maker/certificate_maker配置；Web备份缺既有后端能力 |
+| I-02/I-04 Web server/jobs | 15秒头体同一绝对截止、32连接、输入/framing及固定异常；4活跃/128保留任务产物/300×2000日志限制；40通过 | 全312字面路由、业务主动日志与成功DTO、业务总时长/磁盘字节配额、公网HTTPS强制未完成 |
+| I-05 Web启动 | 专用child环境传令牌且入口消费清除、旧argv拒绝、HMAC就绪门禁及自有进程生命周期；13项、独立复核、settings接线6项通过 | 非同OS账户隔离；真实旧URL文件未操作，未验公网/真实桌面部署 |
+| I-12/I-13/I-14 共享7-Zip与桌面自动解压 | 快照预检、路径/格式/资源拒绝、逐项计量、暂存新目录发布；四入口口令stdin；有界输出/时间、Windows Job内存及并发限制；主42、补充13通过，桌面实际方法AST接线包含在主测试内 | 已有输出目录、未知/可执行/脚本类型、分卷拒绝；非Windows内存/全格式兼容未验，未跑真实厂商7z |
+| I-21 FFprobe | 4MiB stdout、丢弃stderr、30秒绝对预算、终止等待与Windows Job；线程启动失败和NaN/Inf拒绝；原10、真实自有辅助进程12通过 | 辅助进程缩短预算验证；无真实媒体/系统FFprobe，其它子进程未全验 |
+| I-06 录制控制桥server/direct/client | server/direct入站256KiB、出站2MiB、8连接/4调用、头体同一10秒截止；客户端补齐描述文件/JSON预算、固定本机目标、传输总截止/有界响应与固定失败；主37通过/1权限跳过、补充13、硬链接1、整链含既有42项共54通过，详见上方现行节 | Qt迟到执行、历史令牌生命周期、全部成功业务字符串未闭环；不接真实录制，不外推全平台兼容 |
+| I-20 四网盘普通下载/本地落盘 | HTTPS/DNS/IP/TLS/逐跳凭据、代理拒绝、响应/重试/总量/时限；网络129、本地链接/元数据/替换保旧9通过 | 未知CDN、HTTP、代理、需CDN账户Cookie的115路径拒绝；无真实平台兼容，其它列表/账户/上传API未覆盖 |
+| SEC-15 打包隐私扫描 | f482b386：大小写/profile/高置信内容/一层ZIP有界扫描；75项中73通过/2权限跳过，376源码兼容及补充24通过 | 非完整构建；不识别任意秘密或PE/PYZ/模型内层 |
+| SEC-14/16 依赖及组件消费者 | 既有trust38、组件消费者29、代理安装器70通过/3权限跳过、离线pip/构建17、依赖进程9、代理执行链28及设置离屏5状态；第五批新增57个固定wheel完整复验与真实隔离离线安装、pip check、30模块导入和7项最小功能通过；26直接依赖/53有效依赖边核对及9705个安装文件内容比对通过，详见供应链审计现行节 | 全应用及其它平台/原生推理/工具链/许可未完成；冷缓存网络预取超时，不能声称自动全量下载时限通过；安装内容核对不覆盖66条排除记录、pip生成/额外文件或宿主；CLIP/browser自动下载与FULL拒绝；proxy API/网络/进程整体仍非本次闭环范围 |
+| I-10 腾讯文档快照、job/HTTP、图片及浏览器身份 | 旧快照授权/预载/补登记/业务回写已切断；HTTP主74/独立69、job主23/独立29、图片主当前/旧API各45/独立46/47/终审8；本批browser/preview/probe及body_images/archive接入，主75、传输49、诊断2、正文图33、组合6、归档12/10/7分别通过，详见顶部现行节，各组不相加 | SEC-17仍未完成：独立GUI/Web collect→save及Web最终回执、init/versions内部窗口，ABA/TOCTOU/原子提交/跨进程/账号分区/DB单writer与job总预算、真实兼容/恶意图片/全GUI/构建；上批Windows同目标并发replace偶发拒绝保留。真实Cookie/快照/旧副本禁止修改/删除/迁移/复制测试 |
+
+I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为已验收。579份Python源码AST通过只代表语法检查。测试使用_smoking下选定源码副本、虚构数据、独立目录及自有回环端口/进程；通过数不能相加当全软件覆盖率。详细命令、结果与Git记录见唯一当日总结。
+
+## 第四批：代理执行完整性（本次已具体授权）
+
+用户明确授权 core.py 的 resolve_core/start、设置页代理检测及必要 install.py 接线。未知来源旧内核可能不可启动；未授权并未实施代理 API、提供商、网络或通用进程生命周期重构。
+
+| 接口/调用链 | 执行边界及适用风险 | 实际隔离验证 | 限制 |
+| --- | --- | --- | --- |
+| install.require_verified_core → installed / core.resolve_core | 只读受控根、拒绝链接/多硬链接；固定官方 ZIP 长度/hash、受限 ZIP 派生 exe hash、逐次复验；固定失败且不回退 PATH/捆绑/自定义 | 正常、篡改/缺包/硬链接、校验依赖异常、无目录创建、显式越界路径拒绝；包含在28项 | candidates 仅保留历史候选查询，不再参与解析/执行；非完整主机文件系统或同账户攻击隔离 |
+| core.start / 既有 enable 与启动恢复调用链 | 独立执行强制校验，不信任解析器缓存；配置/运行文件/日志准备前及 Popen 前复验；失败关闭自有日志，拒绝创建进程；已运行分支不终止用户进程 | 假 Popen 正常路径、直接调用/解析器覆盖、准备中篡改、启动失败收尾；真实 enable 函数 AST 接线验证失败不启用环境/写启用状态；28项全通过 | 无真实代理执行、启动恢复线程、真实网络/提供商验证；校验到 CreateProcess 仍有外部同账户替换竞争窗口，不承诺操作系统级原子执行 |
+| settings._check_proxy_core_detail → installed/cache_ready → 依赖行渲染 | 未验证文件不显示已找到；完整可信 ZIP 仅显示待安装；部分下载不称可续传；校验异常固定状态 | 原22项红测19失败/2错误/1通过，修后原断言22通过，扩展后28通过；完整设置页离屏5状态通过 | 页面构造使用源码副本，on_show 与无关 LLM refresh 打桩，依赖列表限制为真实代理检测/渲染；非全设置页功能/真实桌面验收 |
+
+安装器最新回归70通过、3符号链接因WinError1314权限跳过，与前次统计独立。新验证只使用虚构包、假进程、独立config/download/logs/AppData/temp；无代理或真实用户实例启停。
+
+## 首轮历史基线（保留审计轨迹）
+
+> 以下为首轮当时观察，相关“未修复/未授权”描述由上方现行节取代；未明确闭环的缺口继续保留。
+
+## 范围、方法与结论限制
+
+- 首轮盘点只读 `src` 下 Python 源码，使用 `rg`、源码逐段阅读与标准库 AST；没有导入应用模块或启动应用。随后对备份导入做了局部隔离回归：仅精确复制所需源码到 `_smoking/` 独立程序根，使用全新虚构 SQLite、独立 config/download/logs/TEMP；没有读取真实配置、凭据、下载、日志、浏览器状态或数据库，也未启动用户应用、业务子进程或发起应用/平台网络请求。
+- 协作初始基线为 `53e7828a`；主 Agent 已完成本次远端检查并告知本地领先、远端独有为 0。本 Agent 未重复 fetch、暂存或提交；检查期间观察到共享主线前进至 `816d545f`，本文按实际函数名定位，不将并行变化计为自己的实现。
+- 语法候选扫描：574 个 `.py` 文件 AST 解析成功、解析失败 0；识别 91 个 `subprocess` 候选、418 个 SQL 调用候选、315 个网络调用候选。`webui/app.py` 检出 312 个使用字面路径的路由注册。计数不是独立接口数或完整调用图，名称别名、动态调用、第三方内部行为和所有参数流尚未逐一证明。
+- 对 AST 中的调用关键字检查，未发现字面量 `shell=True`、调用实参 `verify=False` 或 `os.system` / `os.popen` 调用。`optional_runtime.py` 的 `verify=False` 是自有函数默认参数，并非禁用 TLS。这一结果仅排除所检语法形态，不能证明没有命令注入、TLS 缺口或网络越界。
+- 首轮静态候选扫描不等于安全验收；后续仅 I-08 的本次加密保存与错误透传范围、I-15 的本次配置/资产导入范围补有对应隔离证据。其它条目保持各自的未验证或缺口状态，不能用认证/备份局部通过替代全软件或全部 Web 路由验收。
+- 本安全批次业务源码修改由相应 writer 完成，范围为 `src/auth.py`、`src/toolbox/backup.py`、`src/toolbox/tcdoc/openapi.py:clear_credentials` 的失败透传，以及 `src/gui_qt/pages/backup_panel.py` 的文案与真实统计键接入。本 Agent 仅维护本盘点和独占 DB harness，不把并行实现记为自己的改动；最终提交由主 Agent 汇总。
+
+状态口径：**已有未验证**表示读到实际防护代码、本轮未跑行为验证；**明确缺口**表示可定位的执行路径未符合现行安全基线，不表示已经发生真实泄漏；**受限阻塞**表示后续修改须先满足具体模块、底层或真实数据边界；**已有已验证**仅用于具有对应正常/拒绝/失败证据且版本适用的条目。
+
+## 首轮入口与执行链路
+
+| 编号 / 领域 | 实际入口与调用链 | 静态看到的底层保护 | 状态、缺口与下一步 |
+| --- | --- | --- | --- |
+| I-01 HTTP 认证 / 授权 | `src/toolbox/webui/server.py:WebUIServer._dispatch` → `_auth` / `_master_token_ok` / `_session_valid` → `webui/app.py` 注册服务 | Token 常量时间比较；短期会话内存保存、过期拒绝、数量上限；业务分发前统一认证；POST 校验 Origin 与 Host；公开健康检查只返回 `ok` | **已有未验证**。后续逐路由确认没有自行旁路，覆盖无 Token、错误 / 过期票据、错误 Origin、正常调用及零写入拒绝证据。不能将单主 Token 等同多用户资源隔离。 |
+| I-02 HTTP 输入 / 资源限制 | `server.py:_make_handler.Handler._handle` → JSON 解析 → `_dispatch` | 默认 2 MiB 请求体限制、显式上传上限最大 32 MiB、负长度和非对象 JSON 拒绝；较大上传先认证 | **已有未验证 + 明确缺口**。普通请求在认证前读取 body；`_ThreadingServer` 未见连接读取超时或并发连接上限。需隔离验证慢 body、不完整长度和超时收尾，不能把大小限制当耗时限制。 |
+| I-03 静态资源 / 浏览器边界 | `server.py:Handler.do_GET` → 固定 `_STATIC` → `_read_static` / `_headers` | 固定资源清单、resolve 后根目录包含检查、CSP、no-sniff、禁止框架嵌入、no-referrer；访问日志被禁用 | **已有未验证**。复核编码路径、异常读取、响应头和缓存；前端安全不替代业务执行边界。 |
+| I-04 后台任务与错误日志 | `webui/services/*` → `jobs.py:JobManager.submit` → `_run` → `Job.public` / `/api/jobs/<id>` | 任务目录独立，`Job.add_file` 检查产物位于 workspace 内；公开产物只用文件名；日志数量有界 | **明确缺口**。`Job.log` 接受原始文本；`_run` 将 `str(exc)[:500]` 放入公开 error/logs，并把原异常和 traceback 写日志；通用兜底没有脱敏。`submit` 每次起新线程，未见全局并发上限；过期清理未区分仍运行任务。需独立的横切错误与任务资源验收。 |
+| I-05 WebUI 启动凭据 | `src/toolbox/webui_launcher.py:WebUILauncher._spawn` → `subprocess.Popen` | 参数列表、明确解释器和 cwd、Windows 无窗口、独立微信能力通过子进程 env 传递 | **明确缺口**。第 224 行把主访问 Token 放入 `--webui-token=...` 命令行参数；进程参数暴露边界仍存在。不得读取当前运行进程参数来取证。 |
+| I-06 本机录制控制桥 | `webui/app.py:/api/record/control` → `services/record.py:RecordService.control` → `webui_record_bridge` → `live_record_bridge.py:Handler.do_POST` → 桌面 controller | 仅监听 127.0.0.1；随机 Token、常量时间比较、动作白名单；服务做平台 / 房间与动作基本校验 | **已有未验证 + 明确缺口 / 受限阻塞**。桥 handler 没有 body 大小 / 读取超时限制，异常原文返回客户端；后端桥改动须具体列明文件、录制行为和范围，不能借 WebUI L2 授权修改。未操作用户实例。 |
+| I-07 微信临时阅读会话桥 | `src/wechat_session.py:webui_environment` → `_BrokerServer` / `_BrokerHandler.do_GET` → `_local_session` | 仅回环；请求必须匹配固定路径、Host、客户端地址、Bearer capability；拒绝 Origin；连接 3 秒超时；能力只进主动创建的子进程环境 | **已有未验证**。返回内容是服务间敏感票据，不是公开 DTO；需 fake 会话验证边界、过期、换号失效和错误脱敏。本轮未读取任何会话。 |
+| I-08 Cookie 保存 / 有效读取 | `src/auth.py:get_cookie` / `save_cookies` / `_encrypt_cookie` → 统一存储；`tcdoc/openapi.py:save_credentials` / `clear_credentials` → 统一保存/清除；管理器错误路径 | 现已将加密异常的原文明文回退改为固定安全错误，失败发生在打开存储文件前；时间字典先复制以避免失败污染缓存；OpenAPI 清除入口不再吞掉保存失败 | **本次加密保存及关联错误透传范围已有已验证**。SEC-01 最终交接 17 项全绿，覆盖正常加密、缺依赖/加密失败、整文件与缓存时间保持、旧格式只读兼容、OpenAPI save/clear 和管理器清除失败无后续副作用。仅使用隔离虚构凭据；不扩大为全部登录能力/快照链已验收，I-10 缺口仍在；save_cookies/set_cookie_enabled 的普通 I/O 原子性与并发尚未修复，见根任务表 SEC-09。 |
+| I-09 非 Cookie Secret 保存 | `webwiki/credentials.py:save` → `_encrypt`；`livestream_summary/config.py:save_api_key` → `_encrypt`；`webwiki/analytics.py:save_password` → `_encrypt` | 使用各自 Fernet 密钥派生 / 独立盐；有密文前缀 | **明确缺口，建议 P0**。三个 `_encrypt` 均在加密异常时 `return text`，分别涉及 GitHub Token、模型 API Key、站点密码。仅证明存在代码路径，未确认真实文件内容。需按管理层范围单独修复并隔离验收，不迁移 / 重加密真实存储。 |
+| I-10 腾讯文档登录快照联动 | `tcdoc/session.py:has_login` → `cookie_string` / `state_path`；`apply_to_context` → 浏览器 context | 当前 `cookie_string()` 调用有效 `auth.get_cookie`；`stored_cookie_string()` 另用于展示 | **明确缺口 / 受限阻塞**。`has_login` 仍可由快照文件存在放行，`apply_to_context` 注入失败后依赖原快照继续。快照与当前账号 / 总开关 / 清除状态关联需逐调用方验证；不能误写为 `cookie_string` 直接绕过有效读取。真实快照禁写、禁删、禁复制测试。 |
+| I-11 本地产物下载 | `services/artifacts.py:ArtifactService.file` → `webui_artifacts.py:resolve_file` → FileResponse | kind 清单、resolve 后根目录检查；购物内部隐藏文件拒绝；预览限制图片后缀和 20 MiB | **已有未验证**。补相对 / 绝对 / 编码路径、符号链接 / junction、文件变更竞态与错误脱敏验证；初次路径检查不能单独证明打开时仍为同一文件。 |
+| I-12 网盘 Web 自动解压 | `services/netdisk.py` → `webui_netdisk.py:cloud_download` → `_validate_extract_paths` → `sevenzip.list_archive_limited` → `sevenzip.extract` | 输入 / 输出目录包含及 reparse 检查；目录输出、单行、条目、总量有界；拒绝链接、穿越、加密包；单文件 5 GiB、总量 10 GiB、10000 项、500 倍压缩比 | **已有未验证**。确认预检到执行无包替换 / 目录替换，并覆盖取消和实际写入限额；不能把“目录声明总量”当实际解压写入计量证明。 |
+| I-13 桌面网盘自动解压 | `gui_qt/pages/quark_download.py:_extract_results` → `sevenzip.extract` | 有取消事件、7-Zip 可用性检测 | **明确缺口**。与 Web 链不同，此处没有调用有界目录预检，直接 `overwrite=True` 解压。共享 extract 也未统一强制预检；需独立桌面范围及恶意包 / 上限 / 失败后数据完整性验收。 |
+| I-14 7-Zip 口令 / 子进程 | `sevenzip.py:list_archive` / `extract` / `test_archive` / `compress` → 7z subprocess | 参数列表、`--` 文件名分隔，部分调用有超时 / 取消 / 终止等待；`list_archive_limited` 有输出与时间限制 | **明确缺口**。口令以 `-p{password}` 传 argv（如 extract 第 477 行、compress 第 543 行）；与 Secret 不进命令行规则不符。须使用工具确实支持的安全输入方式，做不到则停用相应能力并明确提示，不能虚构 stdin 支持。 |
+| I-15 配置 / 资产备份导入 | 全局设置 / `gui_qt/pages/backup_panel.py` → `backup.py:import_config` / `import_assets` → 预检、暂存、事务及 `_merge_db` | ZIP/目录路径、重解析点/多链接、格式版本、条目/单文件/总量/压缩比及实际流字节限额；配置导入拒绝已列登录存储、带跨进程锁和哈希冲突检测的恢复日志；资产不覆盖已有文件；DB 源只读、trusted_schema 关闭、资源限额和有界分批，只用本地 canonical schema 建表与已知旧列演进，事务内按 dedup_key 跳过重复 | **本次导入范围已有已验证**：主 harness 41 项全绿；独立 DB 专项 18 项全绿，覆盖公开 ZIP/目录入口及直接执行边界，见下方证据。配置失败恢复与单 DB 合并具有对应隔离证据；资产跨文件/跨库不是全局回滚事务，失败/取消保留已完成项目并允许安全重试。WebUI 备份因缺既有 L3/API 受后端授权阻塞，本轮未改 Web。 |
+| I-16 备份导出凭据覆盖 | `backup.py:export_config` → `_collect_config_entries` → 全 config 枚举 → zip.write | 有资产 / 缓存 / 临时后缀排除，但当前导出仍未排除全部凭据文件；面板现已提示导出可能包含登录数据 | **明确缺口，未修复**。本次实现为导入防护，不包含导出过滤；代码仍存在将受保护账户存储及其它 Secret 纳入导出的路径。文案提示不替代底层过滤，也不构成 Agent 执行真实导出的授权；不得读取或复制真实凭据来取证。 |
+| I-17 SQL 查询 / 删除 | `services/assets.py` → `asset_query` / `webui_assets_db.py:delete_rows` → `increment_db` / `collected_store` | `increment_db._norm_platform` 清洗平台名；`_order_clause` 使用列白名单；查询数据参数绑定；`collected_store` 组合固定 SQL 条件并绑定值；删除确认、1–200 条和现有表校验位于服务 / L3 | **已有未验证**。f-string SQL 不直接等同注入，需逐一确认动态标识符来源；补恶意平台 / 排序键 / 数据值、损坏库、事务失败和零误删验证。未读取实际库。 |
+| I-18 平台公开网络抓取 | `wechat_library` / `webui_collect_tools` → `src/platforms/wechat_article.py:fetch_article` / `_read_url` / `download_images` | 精确平台 / 图片 host、限定协议、逐跳重验、关闭自动重定向；timeout、Content-Type、声明长度与实际流大小校验；公开请求去 Authorization / Cookie，网络异常转固定文案 | **已有未验证**。补恶意 URL、跨域跳转、无长度超大流、认证请求重定向及取消；DNS / 代理边界仍需假传输证据。 |
+| I-19 音乐 URL 与封面网络输入 | `services/music_download.py` → `webui_music_resolve.py:validate_payload` / `_checked_url` / `_cover_preview` | 精确 host、协议 / 端口 / userinfo / 控制字符限制；封面去签名 query；不随重定向、trust_env=False、有字节和耗时限制，图片解码复验 | **已有未验证**。需逐实体接口确认接入，不以 `_checked_url` 公共函数一项测试替代完整解析 / 导出调用链。 |
+| I-20 网盘直链与凭据目标 | `webui_netdisk.py:cloud_download` / 桌面下载 → `quark/download.py:Downloader._link` → `_stream` → provider `download_headers` / `headers_for_download` | 有连接 / 读取 timeout、分块 / 取消、断点续传；夸克 Cookie 刷新只在内存，不回写管理器 | **明确缺口 + 未验证**。初始直链未见统一 host / 地址范围与凭据目标白名单；夸克只对 `video-` / `video.` 前缀去 Cookie，139 直接生成账户 Cookie 头；共享 `_stream` 使用自动重定向。需 fake 传输证明每跳目标、敏感头与 jar 的作用域；不能因 requests 可能清头就声称已经安全，也不直接断言已实际跨域泄漏。 |
+| I-21 媒体探测子进程 | 多个媒体 / 核心模块 → `utils.py:get_video_info` → ffprobe `Popen.communicate` | 参数列表、受控查找可执行文件、30 秒 communicate 超时 | **明确缺口 / 受限阻塞**。超时走 generic except 返回错误，未见对应 terminate/kill + wait，输出也以完整 PIPE 收集。共享 utils 影响核心模块，须具体列受影响模块及范围后再改。 |
+| I-22 腾讯文档外部写入 | `tcdoc/import_local.py:LocalImportClient` 写方法 → `validate_target`；`import_pending.py` 写编排 → 跨进程 `_write_lock` | 执行层固定正式 doc + 两表白名单；测试签名参数不开放写入；未知写入结果有独立错误类别，避免盲目重试 | **已有未验证 / 外部操作受限**。静态白名单存在不授权执行；后续只以 fake 请求验证白名单、动作、失败回读和未知结果。完整歌曲等其它表始终禁止写入。 |
+
+## 可优先进入后续计划的缺口
+
+| 建议优先级 | 缺口及证据 | 允许的下一步与最小隔离验收 |
+| --- | --- | --- |
+| P0 | I-09 非 Cookie Secret 加密异常返回明文 | 按对应管理层范围修改；mock 缺依赖 / 加密异常，以全新虚构文件验证拒绝、原文件字节不变、无 Secret 错误和日志；不重新加密真实文件。 |
+| P1 | I-05 主 Token 与 I-14 压缩口令进入 argv | 核对实际可用的传输机制；fake Popen 检查参数无 Secret，正常 / 错误 / 取消路径无残留；不从用户进程参数读取验证。 |
+| P1 | I-04 通用任务错误 / 日志未脱敏 | 以虚构带路径、Authorization、Cookie、签名 URL 的异常验证公开 DTO、任务日志和服务日志均只含安全文案；保留错误类型与诊断编号。需独立授权相关横切后端。 |
+| P1 | I-13 桌面解压没接有界预检 | 只在隔离目录用虚构穿越、链接、超量、重复项及坏包；验证执行前拒绝和原数据不变，覆盖检查到写入竞态。 |
+| P1 | I-20 网盘初始直链 / 重定向凭据范围 | 用 fake provider + 传输，无真实网络；检查未知 host / 内网 / userinfo / 非 HTTP、跨域跳转、Cookie jar 域范围和每跳敏感头。先核定平台必须的目标清单，不能直接删除兼容性。 |
+| P1 / 按暴露面排序 | I-02 / I-06 HTTP 慢读和资源边界 | 新建隔离回环服务、假 controller、独立端口；慢请求 / 无完成 body / 过量并发后可超时收尾，未鉴权请求零业务副作用；不关闭用户服务。 |
+| P1 / 受限 | I-10 腾讯文档快照失效关联 | fake auth 与全新虚构 snapshot：关闭 / 清除 / 换号 / 过期均不能由旧 snapshot 继续授权；不触碰真实凭据或快照，不执行远程写入。 |
+| P2 / 核心受限 | I-21 媒体探测超时收尾及输出上限 | fake 子进程验证超时后的终止、等待和有界输出；如需真实辅助进程，只启动本任务隔离进程，并列清受影响核心模块后按具体授权执行。 |
+| P1 / 未修复 | I-16 配置导出仍可覆盖凭据 | 单独列明导出过滤范围并取得相应授权后，以全新虚构配置验证不读入/不复制凭据；导入拒绝和面板提示不等于导出已安全。 |
+
+## 本次局部实现与隔离证据
+
+- **认证加密与调用方验证**：`_smoking/security_20261130_auth/verify_auth.py`；SEC-01 经主 Agent 最终交接 17 项全绿。本 Agent 静态核对源码差异与 harness 用例，没有重复运行认证测试。覆盖正常保存、缺依赖/加密异常拒绝、首次失败不建文件、部分加密失败不改整文件、set/clear 失败后时间缓存与文件不变、旧密文与旧明文只读兼容；还从源码 AST 提取实际 OpenAPI save/clear 函数和管理器 `_clear` 方法在虚构环境验证，失败向上传递、管理器不报告成功、不刷新/通知或清缓存。AST 方法级验证不等于整窗/真实登录验收；真实 Cookie 存储未参与。
+- **配置/资产导入主验证**：`_smoking/security_20261130_backup/verify_backup.py`；主 Agent 提供并由本 Agent 回读 `result_original.json` / `result_fixed.json`。原 HEAD 的 35 项基线出现 51 个失败子项和 6 个错误；扩展后的当前工作源码 41 项、0 失败、0 错误、0 跳过，新增 6 方法未重新计入原版基线。覆盖正常配置/资产导入、版本/manifest、ZIP 路径与冲突/链接、声明及流式资源限额、凭据目标拒绝、配置暂存/替换/恢复故障及取消、目录模式与资产不覆盖。补充覆盖目标祖先冲突正反顺序、真实 Windows 导入锁占用、解析后的凭据路径拒绝（受控 Path.resolve 模拟，不是实际 NTFS 短名）、完整恢复日志预验、日志字节限额及旧文件增长的哈希读取上限。此为隔离虚构环境结果，不是对真实配置执行恢复。
+- **独立 DB 验证**：执行 `python -B _smoking/security_20261130_db/verify_db.py`，最新 18 项、0 失败、0 错误、退出 0；Python 3.12.0 / SQLite 3.42.0。被测 `src/toolbox/backup.py` SHA-256 为 `ee12418a15a9d35f75aec695ca9fa926d87b0c7be4a357ae9b5ba1b3906ad1fa`，结果存于该 harness 目录的 `latest_result.json`。源码仅精确复制六个 Python 文件，审计钩子禁止目录外写入、真实 config/download/logs 访问、网络和子进程。
+- **DB 正常/兼容接入证据**：公开 `import_assets` 的 ZIP 与目录两入口；目标不存在按本地结构创建、重复导入新增为 0 且原行不变；旧源缺 `content_key`、旧目标补此已知列后再次导入仍为 0；已有本地 `_meta` 标记保持，外部 `_meta` / `_content_keys` 不导入。正常 fixture 来自本地 `_CREATE_TABLE` / `COLUMNS`，包含虚构中文文本、JSON、整数及 NULL。
+- **DB 拒绝/失败证据**：未知表、额外普通 JSON 列、非 canonical JSON 类型、损坏库、空去重键、降低后的行数/单值限额均拒绝；预取消不创建目标库；首批写入后取消，以及后表故障，均保留原 DB 逻辑状态与 SHA-256，后者还验证前表新增行和已执行的 ALTER 同时回滚；新目标写入失败不留下目标库或临时 DB。源库只读、query_only、trusted_schema 及 ATTACH 限额另有直接执行边界验证。没有构造或执行外部恶意脚本，没有真实网络。
+- **清理与证据边界**：成功 run 的源码副本、虚构库与临时输出已清理；首轮 harness 自身 fixture 连接未显式关闭引起的清理错误已修复并清理，不计为业务缺陷。只保留可复用脚本和无敏感数据的结果摘要，均在被忽略的 `_smoking/`，不暂存/提交。该 DB harness 是修复后专项验证，不冒称其自身完成了修复前失败复现。
+- **桌面面板隔离验证**：主 Agent 最终交接 `_smoking/security_20261130_ui/verify_ui.py` 的 8 项全绿；本 Agent 回读 `latest_result.json` 确认 8 项、0 失败、0 错误、0 跳过。实际 `BackupPanel` 离屏构造，fake engine/common.run_bg，覆盖配置确认/成功/拒绝、资产真实统计/拒绝/取消/进度及标签 heightForWidth 几何。截图环境缺少中文字体，只能确认几何和回调，不能宣称完整视觉或原生 Windows 验收。
+- **WebUI 分层结论**：WebUI 备份缺少既有 L3/API，属于后端能力/授权阻塞，**不是桌面专属**；不能借 L2 同步新增后端，本轮没有 WebUI 修改，也不记为跨端同步完成。
+
+## 尚未覆盖和授权边界
+
+- 尚未逐一建立 312 个字面 Web 路由的完整输入到存储 / 平台副作用调用图；桌面所有信号连接、定时任务、CLI、动态路由、所有平台适配器与第三方内部重定向 / Cookie 行为仍需后续分批盘点。不能将本文件记为“全软件每接口已安全验收”。
+- 本轮没有做在线漏洞查询、依赖解析或发布产物检查；该方向由 SEC-06 writer 单独核实，不能据当前源码宣称存在某个已知 CVE，亦不能宣称无漏洞。
+- 核心八模块含共享代码的直接 / 间接影响仍须具体授权；WebUI 仅限 L2，新增安全规则和盘点不授权修改 L3–L5。真实 Cookie、登录快照和同源旧副本绝不写入、迁移、刷新、删除、复制测试或自动回滚。
+- 用户运行中实例保持原状；本轮没有接入真实实例、创建真实数据库快照、执行真实备份导出、调用腾讯文档写入、安装依赖、部署、推送或发布。隔离导入只读入新造虚构数据，不复制真实数据。
+- 主 Agent 在唯一日报与任务表中应保留首轮静态范围、I-08/I-15 局部通过证据、桌面面板离屏验证局限、I-16 仍未修复和其它未覆盖项；不能把局部通过、面板提示或规则更新合并表述为全软件底层安全完成。

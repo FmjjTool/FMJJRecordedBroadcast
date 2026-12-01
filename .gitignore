@@ -1,0 +1,102 @@
+__pycache__/
+*.pyc
+config/
+download/
+logs/
+dist/
+build/
+build_full_vendor/
+*.spec
+_test_replay.flv
+dycast-main/downloads/
+# 追踪页用户数据（账号/分组/采集记录），仅本地保留，不进仓库
+src/tracker/accounts.json
+src/tracker/groups.json
+src/tracker/data/
+# 音乐账号追踪页用户数据（同上，仅本地保留）
+src/music_account/music_accounts.json
+src/music_account/music_groups.json
+# 登录凭据（本地登录状态，含隐私，禁止入库）
+src/netease/cookie.txt
+# 本地数据备份（账号迁移前的快照，不进仓库）
+_backup/
+# 调试截图与工具目录（运行时产物，不进仓库）
+_taobao_debug/
+.workbuddy/
+# TRAE 工具生成的 HTML 分享包缓存（不进仓库）
+.trae-html-share-packages/
+# TRAE 本地工作区配置与规则（仅本地保留，不进仓库）
+.trae/
+# 外部参考项目源码（BililiveRecorder 等，仅本地学习用，不进仓库）
+_ref/
+BililiveRecorder-dev.zip
+# 旧版依赖自检脚本（引用已删除的 app_gui.py，无调用方，仅本地保留）
+check_deps.py
+# agent 探测输出（临时文件）
+_probe.txt
+
+# 抖音指数开发调试产物（抓包/截图，不进仓库）
+_dyx_debug/
+
+# 一次性探测/临时调试脚本不入库
+_probe_*
+_test_ks_*
+_tmp_*
+
+# 项目记忆/工作区数据（本地保留，不进仓库）
+.workbuddy-ai/
+
+# 一次性数据导出与抓取产物（本地保留，不进仓库）
+peachring_export/
+
+# 抖音直播录制/解析产物（封面图、主播数据，仅本地）
+/*_cover.png
+/*_主播数据.txt
+
+# 冒烟测试运行截图
+_smoke_*.png
+
+# 冒烟测试脚本（开发自测用，仅本地保留，一律不进仓库）
+_smoke/
+/_smoke_*.py
+
+# 烟测专用目录：脚本、harness、临时数据与过程截图统一放这里（仅本地，不提交/不推送）
+_smoking/
+
+# 腾讯文档表格同步实验产物（库文件/抓包，体积大，仅本地）
+test/_out/
+test/_dump/
+
+# 用户上传的第三方参考包（解压后体积大，仅本地学习用）
+.uploads/
+
+# 本地语音识别程序与模型（体积大，运行时下载，不进仓库）
+models/
+
+# 进度报告中的 UI 截图（可再生的展示素材，仅本地保留，不进仓库）
+Progress/*.png
+Progress/**/*.png
+
+# TRAE skills CLI 生成的锁文件（个人编辑器工具链，与工具箱运行无关）
+skills-lock.json
+
+# 根目录待办草稿（内容仅本地保留，不入库）
+task.md
+
+# 测试与开发文档不随仓库上传（仅本地保留）
+tests/
+docs/
+
+# Agent 输入附件（截图 / 临时文件，不进仓库）
+.qoder-input-files/
+.qoder-input-images/
+
+# 临时工作目录与抓取到的页面快照（本地调试产物，不进仓库）
+.tmp/
+/*_*.html
+
+# 本地导出的 5sing 作品清单（仅本地保留，不入库）
+/5sing-封茗囧菌-全部作品清单.xlsx
+
+# CodeArts Doer 本地工作区配置（编辑器工具链，与工具箱运行无关，不入库）
+.codeartsdoer/

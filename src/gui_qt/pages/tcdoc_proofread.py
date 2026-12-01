@@ -1,0 +1,1893 @@
+"""腾讯文档校对层：业务来源、字段规则和交接前逐行核对。"""
+
+from __future__ import annotations
+
+import copy
+import json
+import threading
+import time
+
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtWidgets import (
+    QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QLabel,
+    QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+    QSpinBox, QSplitter, QStyle, QStyleOptionButton, QTableWidget,
+    QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+)
+
+from gui_qt import table_columns, table_sort
+from gui_qt.common import post_to_main, run_bg
+from gui_qt.pages.tcdoc_proofread_navigation import ProofreadHierarchy
+from toolbox.tcdoc.proofreading import business, service
+
+
+def _text(value) -> str:
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, default=str)
+    return "" if value is None else str(value)
+
+
+class _ProofreadMatchFilterButton(QPushButton):
+    """按当前主题与字体的最长筛选文案占位，切换时不推动页签。"""
+
+    def sizeHint(self):
+        self.ensurePolished()
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        option.text = "筛选 未匹配"
+        text_size = self.fontMetrics().size(Qt.TextShowMnemonic, option.text)
+        return self.style().sizeFromContents(QStyle.CT_PushButton, option, text_size, self)
+
+
+class _ProofreadOptionsScroll(QScrollArea):
+    """配置按当前文字高度展开；高度不足时才在本区滚动。"""
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        widget = self.widget()
+        if widget is not None:
+            height = widget.sizeHint().height()
+            if widget.hasHeightForWidth():
+                height = max(height, widget.heightForWidth(max(1, self.viewport().width())))
+            hint.setHeight(height + 2 * self.frameWidth())
+        return hint
+
+    def eventFilter(self, watched, event):
+        if watched is self.widget() and event.type() == QEvent.LayoutRequest:
+            self.updateGeometry()
+        return super().eventFilter(watched, event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if event.size().width() != event.oldSize().width():
+            self.updateGeometry()
+
+
+class TcDocProofreadWindow(QDialog):
+    """复用校对面板的非模态工作窗口；关闭隐藏，保留本次会话。"""
+
+    def __init__(self, page):
+        super().__init__(page, Qt.Window | Qt.WindowMinMaxButtonsHint | Qt.WindowCloseButtonHint)
+        self.setWindowTitle("腾讯文档校对")
+        self.setWindowModality(Qt.NonModal)
+        self.setProperty("windowSurface", True)
+        self.setAttribute(Qt.WA_StyledBackground, True)
+        self._presented = False
+        self.panel = TcDocProofreadPanel(page)
+        self.panel.layout().setContentsMargins(0, 0, 0, 0)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+        layout.addWidget(self.panel, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.button(QDialogButtonBox.Close).setText("关闭")
+        buttons.rejected.connect(self.hide)
+        self.panel.action_row.insertWidget(2, buttons)
+        for button in self.findChildren(QPushButton):
+            button.setAutoDefault(False)
+            button.setDefault(False)
+        self.resize(1240, 820)
+        self.setMinimumSize(880, 560)
+
+    def present(self):
+        if not self._presented:
+            parent = self.parentWidget().window()
+            screen = parent.screen() or self.screen()
+            if screen is not None:
+                area = screen.availableGeometry()
+                width, height = max(420, area.width() - 32), max(300, area.height() - 64)
+                self.setMinimumSize(min(880, width), min(560, height))
+                self.resize(min(1240, width), min(820, height))
+                center = parent.frameGeometry().center() if parent.isVisible() else area.center()
+                x = max(area.left() + 16, min(center.x() - self.width() // 2,
+                                            area.right() - self.width() - 16))
+                y = max(area.top() + 16, min(center.y() - self.height() // 2,
+                                           area.bottom() - self.height() - 48))
+                self.move(x, y)
+            self._presented = True
+            self.showMaximized()
+        elif self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+
+
+class TcDocProofreadPanel(QWidget):
+    """只读取来源和本地目标快照；确认后交给已有中间层执行。"""
+
+    def __init__(self, page):
+        super().__init__(page)
+        self.page = page
+        self._closed = self._busy = self._loading = False
+        self._revision = 0
+        self._cancel = threading.Event()
+        self._datasets: list[dict] = []
+        self._fields: list[dict] = []
+        self._targets: list[dict] = []
+        self._plans: list[dict] = []
+        self._bindings: dict[str, dict] = {}
+        self._catalog: list[dict] = []
+        self._source_field_key = ""
+        self._target_field_id = ""
+        self._editor_state = None
+        self._editing_pair = False
+        self._pending_target_field = None
+        self._preview: dict | None = None
+        self._pending_plan: dict | None = None
+        self._default_state: dict | None = None
+        self._document_context: dict = {}
+        self._context_target: dict | None = None
+        self._context_dataset: dict | None = None
+        self._business_request: dict | None = None
+        self._page_size = 200
+        self._match_filter = "all"
+        self._binding_page = self._result_page = self._action_page = 1
+        self._widgets: list[QWidget] = []
+        self._build_ui()
+
+    @staticmethod
+    def _combo() -> QComboBox:
+        combo = QComboBox()
+        combo.setMinimumWidth(140)
+        combo.setMinimumContentsLength(10)
+        combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        combo.setEditable(True)
+        combo.setInsertPolicy(QComboBox.NoInsert)
+        return combo
+
+    def _table(self, labels, callback, *, skip=()):
+        table = QTableWidget(0, len(labels))
+        table.setHorizontalHeaderLabels(labels)
+        table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        table.setWordWrap(False)
+        table.setTextElideMode(Qt.ElideRight)
+        table.verticalHeader().setVisible(False)
+        table_sort.install_callback(table, callback, skip_columns=skip, tri_state=True)
+        table_columns.configure_table_columns(
+            table, fixed={0: 36 if skip else 48}, stretch=tuple(range(1, len(labels))),
+            minimums={col: 70 for col in range(1, len(labels))},
+            auto_fit=True, allow_horizontal_scroll=False)
+        return table
+
+    def _pager(self, key, callback):
+        bar = QHBoxLayout()
+        previous, following = QPushButton("上一页"), QPushButton("下一页")
+        label = QLabel("第 1 / 1 页 · 共 0 条")
+        label.setProperty("role", "caption")
+        previous.clicked.connect(lambda: self._turn_page(key, -1, callback))
+        following.clicked.connect(lambda: self._turn_page(key, 1, callback))
+        bar.addWidget(label, 1)
+        bar.addWidget(previous)
+        bar.addWidget(following)
+        setattr(self, f"_{key}_pager", (previous, following, label))
+        return bar
+
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 16, 16, 16)
+        root.setSpacing(12)
+        toolbar = QFrame()
+        toolbar.setProperty("variant", "toolbar")
+        bar = QVBoxLayout(toolbar)
+        bar.setContentsMargins(10, 8, 10, 8)
+        bar.setSpacing(8)
+        plans = QHBoxLayout()
+        plans.addWidget(QLabel("校对方案"))
+        self.plan_combo = self._combo()
+        self.plan_combo.currentIndexChanged.connect(self._choose_plan)
+        plans.addWidget(self.plan_combo, 1)
+        self.plan_name = QLineEdit()
+        self.plan_name.setPlaceholderText("方案名称")
+        plans.addWidget(self.plan_name, 1)
+        self.save_btn = QPushButton("保存方案")
+        self.save_btn.clicked.connect(self._save_plan)
+        plans.addWidget(self.save_btn)
+        self.delete_btn = QPushButton("删除方案")
+        self.delete_btn.setProperty("variant", "danger")
+        self.delete_btn.clicked.connect(self._delete_plan)
+        plans.addWidget(self.delete_btn)
+        bar.addLayout(plans)
+        # 下拉只保留为原状态机的载体，用户在两侧层级导航中选择。
+        self.source_combo = self._combo()
+        self.source_combo.currentIndexChanged.connect(self._source_changed)
+        self.dataset_combo = self._combo()
+        self.dataset_combo.currentIndexChanged.connect(self._dataset_changed)
+        self.reload_btn = QPushButton("重读来源")
+        self.reload_btn.clicked.connect(self._load_source)
+        self.defaults_btn = QPushButton("恢复原有默认")
+        self.defaults_btn.setToolTip("沿用原自动获取与字段对应作为当前默认；可调整后再保存方案")
+        self.defaults_btn.clicked.connect(self._restore_defaults)
+        self.source_path = QLabel("来源位置：尚未读取")
+        self.source_path.setWordWrap(True)
+        self.source_path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.target_combo = self._combo()
+        self.target_combo.currentIndexChanged.connect(self._target_changed)
+        self.target_check = QCheckBox("确认此表")
+        self.target_check.toggled.connect(lambda *_: self._invalidate("目标表确认已变化，请重新校对"))
+        self.cloud_btn = QPushButton("打开中间层")
+        self.cloud_btn.setToolTip("打开主页面当前文档的中间层云端数据页；不建立字段对应，仍需连接、比对和确认写入")
+        self.cloud_btn.clicked.connect(self.page.open_tcdoc_cloud)
+        self.refresh_btn = QPushButton("刷新目录")
+        self.refresh_btn.clicked.connect(self.refresh)
+        self.target_info = QLabel("目标表名、表ID和文档ID会在此显示")
+        self.target_info.setWordWrap(True)
+        self.target_info.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        for combo in (self.source_combo, self.dataset_combo, self.target_combo):
+            combo.setParent(self)
+            combo.hide()
+        rows = QHBoxLayout()
+        rows.addWidget(QLabel("行名称来源"))
+        self.row_name_combo = self._combo()
+        self.row_name_combo.currentIndexChanged.connect(
+            lambda *_: self._invalidate("行名称来源已变化，请重新校对"))
+        rows.addWidget(self.row_name_combo, 1)
+        rows.addWidget(QLabel("对应匹配字段"))
+        self.match_combo = self._combo()
+        self.match_combo.setToolTip("以目标字段匹配已有记录；应选择唯一编号或链接")
+        self.match_combo.currentIndexChanged.connect(
+            lambda *_: self._invalidate("行对应关系已变化，请重新校对"))
+        rows.addWidget(self.match_combo, 1)
+        bar.addLayout(rows)
+        policies = QHBoxLayout()
+        policies.addWidget(QLabel("已匹配行"))
+        self.matched_action_combo = QComboBox()
+        self.matched_action_combo.setMinimumWidth(140)
+        self.matched_action_combo.setFocusPolicy(Qt.StrongFocus)
+        self.matched_action_combo.setToolTip("唯一匹配已有行时，只更新有差异的映射字段或跳过；内容相同始终不写入")
+        policies.addWidget(self.matched_action_combo, 1)
+        policies.addWidget(QLabel("未匹配行"))
+        self.unmatched_action_combo = QComboBox()
+        self.unmatched_action_combo.setMinimumWidth(140)
+        self.unmatched_action_combo.setFocusPolicy(Qt.StrongFocus)
+        self.unmatched_action_combo.setToolTip("唯一标识有效且目标中没有对应行时，新增或跳过；空值及重复标识仍报错")
+        self.unmatched_action_combo.addItem("新增", "add")
+        self.unmatched_action_combo.addItem("跳过", "skip")
+        policies.addWidget(self.unmatched_action_combo, 1)
+        self._fill_row_policy()
+        for combo in (self.matched_action_combo, self.unmatched_action_combo):
+            combo.currentIndexChanged.connect(self._row_policy_changed)
+        bar.addLayout(policies)
+        self.attachment_row = QWidget()
+        attachments = QHBoxLayout(self.attachment_row)
+        attachments.setContentsMargins(0, 0, 0, 0)
+        attachments.addWidget(QLabel("封面图目标"))
+        self.cover_combo = self._combo()
+        attachments.addWidget(self.cover_combo, 1)
+        attachments.addWidget(QLabel("评论区图片目标"))
+        self.comment_combo = self._combo()
+        attachments.addWidget(self.comment_combo, 1)
+        self.attachment_info = QLabel()
+        self.attachment_info.setWordWrap(True)
+        bar.addWidget(self.attachment_row)
+        bar.addWidget(self.attachment_info)
+        self.attachment_row.hide()
+        self.attachment_info.hide()
+        for combo in (self.cover_combo, self.comment_combo):
+            combo.currentIndexChanged.connect(self._attachment_changed)
+        self.options_scroll = _ProofreadOptionsScroll()
+        self.options_scroll.setWidgetResizable(True)
+        self.options_scroll.setFrameShape(QFrame.NoFrame)
+        self.options_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.options_scroll.setSizeAdjustPolicy(QScrollArea.AdjustToContents)
+        self.options_scroll.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
+        self.options_scroll.setMinimumHeight(100)
+        self.options_scroll.setWidget(toolbar)
+        root.addWidget(self.options_scroll)
+        self.detail_tabs = QTabWidget()
+        self.detail_tabs.setObjectName("tcdocProofreadDetails")
+        self.detail_tabs.setStyleSheet(
+            "QTabWidget#tcdocProofreadDetails::pane { border: 0; }"
+            "QTabWidget#tcdocProofreadDetails::tab-bar { alignment: center; }"
+            "QTabWidget#tcdocProofreadDetails QTabBar::tab { border: 0;"
+            " border-bottom: 2px solid transparent; border-radius: 0; }"
+            "QTabWidget#tcdocProofreadDetails QTabBar::tab:selected {"
+            " border-bottom-color: palette(highlight); }")
+        self.binding_table = self._table(
+            ("A 来源字段", "处理规则", "B 腾讯目标列"),
+            lambda *_: self._sort_table("binding", self._render_bindings))
+        table_columns.configure_table_columns(
+            self.binding_table, stretch=(0, 1, 2), minimums={0: 80, 1: 70, 2: 80},
+            auto_fit=True, allow_horizontal_scroll=False)
+        self.binding_table.itemSelectionChanged.connect(self._binding_row_selected)
+        self.result_table = self._table(
+            ("行号", "行名称", "A来源值", "最终字段数据", "校对结果"),
+            lambda *_: self._sort_table("result", self._render_results))
+        self.action_table = self._table(
+            ("行号", "中间层操作", "对应匹配值", "差异说明"),
+            lambda *_: self._sort_table("action", self._render_actions))
+        for title, table, key, callback in (
+                ("字段对应", self.binding_table, "binding", self._render_bindings),
+                ("逐行结果", self.result_table, "result", self._render_results),
+                ("差异清单", self.action_table, "action", self._render_actions)):
+            table.setMinimumHeight(72 if key == "binding" else 120)
+            widget = QWidget()
+            box = QVBoxLayout(widget)
+            box.setContentsMargins(0, 8, 0, 0)
+            if key == "binding":
+                box.addWidget(self._build_mapping_editor(table, key, callback), 1)
+            else:
+                empty = QLabel("尚未生成校对结果\n选好来源和目标表、建立对应后，点击“生成校对结果”")
+                empty.setWordWrap(True)
+                empty.setAlignment(Qt.AlignCenter)
+                empty.setProperty("role", "muted")
+                empty.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                setattr(self, f"_{key}_empty", empty)
+                box.addWidget(empty, 1)
+                box.addWidget(table, 1)
+                table.hide()
+                box.addLayout(self._pager(key, callback))
+            self.detail_tabs.addTab(widget, title)
+        self.match_filter_btn = _ProofreadMatchFilterButton("筛选 全部")
+        self.match_filter_btn.clicked.connect(self._cycle_match_filter)
+        self.detail_tabs.setCornerWidget(self.match_filter_btn, Qt.TopRightCorner)
+        self.detail_tabs.currentChanged.connect(self._sync_match_filter)
+        self.workspace = QSplitter(Qt.Horizontal)
+        self.workspace.setChildrenCollapsible(False)
+        self.source_browser = ProofreadHierarchy("A 来源功能 / 数据集 / 字段")
+        self.target_browser = ProofreadHierarchy("B 腾讯文档 / 子表 / 列", mirrored=True)
+        self.source_browser.selected.connect(self._source_node_selected)
+        self.target_browser.selected.connect(self._target_node_selected)
+        for browser, info in ((self.source_browser, self.source_path),
+                              (self.target_browser, self.target_info)):
+            info.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+            browser.layout().addWidget(info)
+        source_actions = QHBoxLayout()
+        source_actions.addWidget(self.reload_btn)
+        source_actions.addWidget(self.defaults_btn)
+        self.source_browser.layout().addLayout(source_actions)
+        self.target_browser.layout().addWidget(self.target_check)
+        target_actions = QHBoxLayout()
+        target_actions.addWidget(self.cloud_btn)
+        target_actions.addWidget(self.refresh_btn)
+        self.target_browser.layout().addLayout(target_actions)
+        self.workspace.addWidget(self.source_browser)
+        self.workspace.addWidget(self.detail_tabs)
+        self.workspace.addWidget(self.target_browser)
+        self.workspace.setStretchFactor(0, 2)
+        self.workspace.setStretchFactor(1, 5)
+        self.workspace.setStretchFactor(2, 2)
+        self.workspace.setSizes([260, 640, 260])
+        self.detail_tabs.setMinimumWidth(330)
+        root.addWidget(self.workspace, 1)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setFixedHeight(6)
+        self.progress.setTextVisible(False)
+        self.progress.hide()
+        root.addWidget(self.progress)
+        self.status = QLabel("正在准备来源目录")
+        self.status.setWordWrap(True)
+        root.addWidget(self.status)
+        footer = self.action_row = QHBoxLayout()
+        self.proof_check = QCheckBox("已核对字段、行名称和对应关系")
+        self.proof_check.toggled.connect(self._update_buttons)
+        footer.addWidget(self.proof_check, 1)
+        self.cancel_btn = QPushButton("取消任务")
+        self.cancel_btn.clicked.connect(self._cancel.set)
+        self.cancel_btn.hide()
+        footer.addWidget(self.cancel_btn)
+        self.preview_btn = QPushButton("生成校对结果")
+        self.preview_btn.clicked.connect(self._run_preview)
+        footer.addWidget(self.preview_btn)
+        self.handoff_btn = QPushButton("交给中间层")
+        self.handoff_btn.setProperty("variant", "primary")
+        self.handoff_btn.clicked.connect(self._handoff)
+        footer.addWidget(self.handoff_btn)
+        root.addLayout(footer)
+        self._widgets = [self.plan_combo, self.plan_name, self.save_btn, self.delete_btn,
+                         self.source_combo, self.dataset_combo, self.reload_btn,
+                         self.defaults_btn,
+                         self.target_combo, self.target_check, self.cloud_btn,
+                         self.refresh_btn, self.row_name_combo, self.match_combo,
+                         self.matched_action_combo, self.unmatched_action_combo,
+                         self.cover_combo, self.comment_combo,
+                         self.source_browser, self.target_browser, self.mapping_editor,
+                         self.binding_table, self.proof_check, self.preview_btn]
+        self._update_buttons()
+
+    def _build_mapping_editor(self, table, key, callback):
+        splitter = QSplitter(Qt.Vertical)
+        splitter.setChildrenCollapsible(False)
+        self.mapping_editor = QWidget()
+        editor = QVBoxLayout(self.mapping_editor)
+        editor.setContentsMargins(0, 0, 0, 0)
+        editor.setSpacing(8)
+        editor.setAlignment(Qt.AlignTop)
+        names = QHBoxLayout()
+        self.mapping_source = QLineEdit()
+        self.mapping_target = QLineEdit()
+        for label, control in (("A 来源字段", self.mapping_source),
+                               ("B 腾讯目标列", self.mapping_target)):
+            column = QVBoxLayout()
+            column.setSpacing(4)
+            heading = QLabel(label)
+            if control is self.mapping_target:
+                heading.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            column.addWidget(heading)
+            control.setReadOnly(True)
+            control.setPlaceholderText("从左侧选择" if control is self.mapping_source else "从右侧选择")
+            column.addWidget(control)
+            names.addLayout(column, 1)
+        editor.addLayout(names)
+        values = QHBoxLayout()
+        self.source_value_label = QLabel("来源字段样例（可能截断）")
+        self.final_value_label = QLabel("校对后最终值")
+        self.final_value_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.source_value = QPlainTextEdit()
+        self.final_value = QPlainTextEdit()
+        for label, control in ((self.source_value_label, self.source_value),
+                               (self.final_value_label, self.final_value)):
+            column = QVBoxLayout()
+            column.setSpacing(4)
+            column.addWidget(label)
+            control.setReadOnly(True)
+            control.setMinimumHeight(48)
+            control.setMaximumHeight(96)
+            column.addWidget(control)
+            values.addLayout(column, 1)
+        editor.addLayout(values)
+        rules = QHBoxLayout()
+        rules.addWidget(QLabel("处理规则"))
+        self.rule_combo = self._combo()
+        self.rule_combo.setMinimumWidth(100)
+        self.rule_combo.setEditable(False)
+        for value, label in service.RULES.items():
+            self.rule_combo.addItem(label, value)
+        self.rule_combo.currentIndexChanged.connect(self._mapping_draft_changed)
+        rules.addWidget(self.rule_combo, 1)
+        self.rule_argument = QLineEdit()
+        self.rule_argument.setPlaceholderText("规则参数（可留空）")
+        self.rule_argument.setToolTip("数组分隔符、日期格式或空值默认值；完整结果以生成校对结果为准")
+        self.rule_argument.textChanged.connect(self._mapping_draft_changed)
+        rules.addWidget(self.rule_argument, 1)
+        editor.addLayout(rules)
+        actions = QHBoxLayout()
+        self.remove_binding_btn = QPushButton("取消对应")
+        self.remove_binding_btn.clicked.connect(self._unbind_selected)
+        self.discard_binding_btn = QPushButton("撤销选择")
+        self.discard_binding_btn.clicked.connect(self._discard_mapping_draft)
+        self.discard_binding_btn.hide()
+        self.apply_binding_btn = QPushButton("建立对应")
+        self.apply_binding_btn.clicked.connect(self._bind_selected)
+        self.value_row = QSpinBox()
+        self.value_row.setPrefix("第 ")
+        self.value_row.setSuffix(" 行")
+        self.value_row.setRange(1, 1)
+        self.value_row.setToolTip("查看这条对应在已生成结果中的原值与最终值")
+        self.value_row.valueChanged.connect(self._refresh_pair_values)
+        self.value_row.hide()
+        actions.addWidget(self.value_row)
+        actions.addStretch(1)
+        actions.addWidget(self.remove_binding_btn)
+        actions.addWidget(self.discard_binding_btn)
+        actions.addWidget(self.apply_binding_btn)
+        editor.addLayout(actions)
+        self.pair_status = QLabel("在左侧选来源字段，在右侧选目标列，再建立对应")
+        self.pair_status.setWordWrap(True)
+        self.pair_status.setAlignment(Qt.AlignCenter)
+        editor.addWidget(self.pair_status)
+        editor_scroll = _ProofreadOptionsScroll()
+        editor_scroll.setFrameShape(QFrame.NoFrame)
+        editor_scroll.setWidgetResizable(True)
+        editor_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        editor_scroll.setMinimumHeight(80)
+        editor_scroll.setWidget(self.mapping_editor)
+        listing = QWidget()
+        box = QVBoxLayout(listing)
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(8)
+        box.addWidget(table, 1)
+        box.addLayout(self._pager(key, callback))
+        splitter.addWidget(editor_scroll)
+        splitter.addWidget(listing)
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([editor_scroll.sizeHint().height(), 200])
+        return splitter
+
+    @staticmethod
+    def _node_id(*parts):
+        return json.dumps(parts, ensure_ascii=False, separators=(",", ":"))
+
+    def _render_navigation(self):
+        source_id = self.source_combo.currentData() or ""
+        dataset = self.dataset_combo.currentData() or {}
+        dataset_id = dataset.get("id") or ""
+        catalog = list(self._catalog)
+        if self._business_request is not None:
+            catalog = []
+        if source_id and not any(item.get("id") == source_id for item in catalog):
+            catalog.append({"id": source_id,
+                            "label": dataset.get("source_name") or self.source_combo.currentText(),
+                            "function_path": dataset.get("function_path") or "当前会话"})
+        roots, groups = [], {}
+        for entry in catalog:
+            sid = entry["id"]
+            path = [part.strip() for part in str(entry.get("function_path") or "业务来源").split("→")
+                    if part.strip()]
+            children = roots
+            for depth, part in enumerate(path[:-1]):
+                group_id = self._node_id("function", *path[:depth + 1])
+                if group_id not in groups:
+                    group = {"id": group_id, "text": part, "payload": {}, "children": []}
+                    children.append(group)
+                    groups[group_id] = group
+                children = groups[group_id]["children"]
+            source = {"id": self._node_id("source", sid),
+                      "text": path[-1] if path else entry.get("label") or sid,
+                      "detail": f"{entry.get('label') or sid}\n{entry.get('function_path') or ''}",
+                      "payload": {"kind": "source", "source_id": sid}, "children": []}
+            children.append(source)
+            if sid != source_id:
+                continue
+            for data in self._datasets:
+                did = data.get("id") or ""
+                count = len(data.get("rows") or [])
+                node = {"id": self._node_id("dataset", sid, did),
+                        "text": f"{data.get('name') or did} · {count} 行",
+                        "detail": f"{data.get('name') or did}\n{data.get('format') or ''} · {data.get('message') or ''}",
+                        "payload": {"kind": "dataset", "source_id": sid, "dataset_id": did},
+                        "children": []}
+                source["children"].append(node)
+                if did != dataset_id:
+                    continue
+                field_nodes = {}
+                for field in self._fields:
+                    key = field["key"]
+                    label = field.get("label") or key
+                    field_nodes[key] = {"id": self._node_id("source-field", sid, did, key),
+                        "text": f"{label.split(' / ')[-1]} · {_text(field.get('sample'))}",
+                        "detail": f"{label} [{key}]\n类型：{field.get('kind') or ''}"
+                                  f" · 有值 {field.get('present', 0)}/{field.get('total', 0)}"
+                                  f"\n字段样例（可能截断）：{_text(field.get('sample'))}",
+                        "payload": {"kind": "source-field", "key": key}, "children": []}
+                for key, field_node in field_nodes.items():
+                    parent_key = key.rsplit("/", 1)[0]
+                    parent = field_nodes.get(parent_key, node)
+                    parent["children"].append(field_node)
+        selected_source = (self._node_id("source-field", source_id, dataset_id, self._source_field_key)
+                           if self._source_field_key else
+                           self._node_id("dataset", source_id, dataset_id) if dataset_id else
+                           self._node_id("source", source_id))
+        self.source_browser.set_nodes(roots, selected_id=selected_source)
+        documents, document_nodes = [], {}
+        current = self.target_combo.currentData() or {}
+        for target in self._targets:
+            doc_key, tab_id = target.get("doc_key") or "", target.get("tab_id") or ""
+            if doc_key not in document_nodes:
+                doc = {"id": self._node_id("document", doc_key),
+                       "text": target.get("doc_name") or doc_key, "detail": f"文档 ID：{doc_key}",
+                       "payload": {}, "children": []}
+                document_nodes[doc_key] = doc
+                documents.append(doc)
+            scope = "本次固定" if self._business_request is not None else "可交接" if target.get("writable") else "只读"
+            table = {"id": self._node_id("target", doc_key, tab_id),
+                     "text": f"{target.get('tab_name') or '未命名表'} · {scope}",
+                     "detail": f"{target.get('tab_name') or '未命名表'}\n表 ID：{tab_id}\n{scope} · 使用本地快照",
+                     "payload": {"kind": "target", "doc_key": doc_key, "tab_id": tab_id}, "children": []}
+            document_nodes[doc_key]["children"].append(table)
+            for field in target.get("columns") or []:
+                fid = str(field.get("fieldID") or field.get("id") or "")
+                image = self._business_request is not None and int(field.get("fieldType") or 0) == 5
+                title = field.get("fieldTitle") or field.get("name") or fid
+                table["children"].append({"id": self._node_id("target-field", doc_key, tab_id, fid),
+                    "text": f"{title}（附件专用）" if image else str(title),
+                    "detail": f"{title}\n列 ID：{fid}\n表 ID：{tab_id}",
+                    "payload": {"kind": "target-field", "doc_key": doc_key,
+                                "tab_id": tab_id, "field_id": fid, "attachment": image}})
+        selected_target = self._node_id("target", current.get("doc_key") or "", current.get("tab_id") or "")
+        if self._target_field_id:
+            selected_target = self._node_id("target-field", current.get("doc_key") or "",
+                                            current.get("tab_id") or "", self._target_field_id)
+        self.target_browser.set_nodes(documents, selected_id=selected_target)
+
+    def _source_node_selected(self, node):
+        if self._busy or self._loading or self._closed:
+            return
+        kind = node.get("kind")
+        if kind == "source-field":
+            self._select_source_field(node.get("key") or "")
+            return
+        if self._business_request is not None:
+            return
+        if kind == "source":
+            index = self.source_combo.findData(node.get("source_id"))
+            if index >= 0 and index != self.source_combo.currentIndex():
+                if not self._allow_mapping_navigation():
+                    return
+                self.source_combo.setCurrentIndex(index)
+        elif kind == "dataset" and node.get("source_id") == self.source_combo.currentData():
+            index = next((i for i, data in enumerate(self._datasets)
+                          if data.get("id") == node.get("dataset_id")), -1)
+            if index >= 0 and index != self.dataset_combo.currentIndex():
+                if not self._allow_mapping_navigation():
+                    return
+                self.dataset_combo.setCurrentIndex(index)
+
+    def _target_node_selected(self, node):
+        if self._busy or self._loading or self._closed or node.get("kind") not in {"target", "target-field"}:
+            return
+        current = self.target_combo.currentData() or {}
+        identity = (node.get("doc_key"), node.get("tab_id"))
+        if identity != (current.get("doc_key"), current.get("tab_id")):
+            if self._business_request is not None:
+                return
+            if not self._allow_mapping_navigation():
+                return
+            index = next((i for i, target in enumerate(self._targets)
+                          if (target.get("doc_key"), target.get("tab_id")) == identity), -1)
+            if index < 0:
+                return
+            self.target_combo.setCurrentIndex(index)
+        if node.get("kind") == "target-field":
+            if node.get("attachment"):
+                self.status.setText("图片请在上方封面图或评论区图片目标中选择，标量字段不使用附件列")
+                return
+            if self._busy:
+                self._pending_target_field = (*identity, node.get("field_id") or "")
+            else:
+                self._pending_target_field = None
+                self._target_field_id = str(node.get("field_id") or "")
+                self._sync_mapping_editor()
+
+    def _select_source_field(self, key):
+        if key not in {field["key"] for field in self._fields} and key not in self._bindings:
+            return
+        if key != self._source_field_key and not self._allow_mapping_navigation():
+            return
+        self._source_field_key = key
+        self._sync_mapping_editor()
+        self.source_browser.select_node(self._node_id("source-field", self.source_combo.currentData() or "",
+            (self.dataset_combo.currentData() or {}).get("id") or "", key))
+        self.detail_tabs.setCurrentIndex(0)
+        self.binding_table.blockSignals(True)
+        self.binding_table.clearSelection()
+        for row in range(self.binding_table.rowCount()):
+            item = self.binding_table.item(row, 0)
+            if item is not None and item.data(Qt.UserRole) == key:
+                self.binding_table.selectRow(row)
+                break
+        self.binding_table.blockSignals(False)
+
+    def _allow_mapping_navigation(self):
+        if not self._has_mapping_draft():
+            return True
+        self.status.setText("请先应用或撤销当前字段选择，再切换来源字段、数据集或目标表")
+        self._render_bindings()
+        self.detail_tabs.setCurrentIndex(0)
+        return False
+
+    def _discard_mapping_draft(self):
+        if self._busy:
+            return
+        self._editor_state = None
+        self._sync_mapping_editor()
+        self._render_navigation()
+        self.status.setText("已撤销当前未应用的选择，已建立的对应关系保持原值")
+
+    def _sync_mapping_editor(self):
+        key = self._source_field_key
+        field = next((field for field in self._fields if field["key"] == key), {})
+        binding = self._bindings.get(key) or {}
+        target = self.target_combo.currentData() or {}
+        state = (self.source_combo.currentData(), (self.dataset_combo.currentData() or {}).get("id"),
+                 target.get("doc_key"), target.get("tab_id"), key, _text(binding))
+        self._editing_pair = True
+        if state != self._editor_state:
+            self._editor_state = state
+            self._target_field_id = str(binding.get("target") or "")
+            self.rule_combo.setCurrentIndex(max(0, self.rule_combo.findData(binding.get("rule") or "original")))
+            self.rule_argument.setText(str(binding.get("argument") or ""))
+        pending = self._pending_target_field
+        if pending and pending[:2] == (target.get("doc_key"), target.get("tab_id")):
+            self._target_field_id = pending[2]
+            self._pending_target_field = None
+        column = next((column for column in target.get("columns") or []
+                       if str(column.get("fieldID") or column.get("id")) == self._target_field_id), {})
+        self.mapping_source.setText(field.get("label") or key)
+        self.mapping_source.setToolTip(f"{field.get('label') or key} [{key}]\n{field.get('kind') or ''}")
+        title = column.get("fieldTitle") or column.get("name") or self._target_field_id
+        self.mapping_target.setText(str(title))
+        self.mapping_target.setToolTip(f"{title} [{self._target_field_id}]")
+        self.target_browser.select_node(self._node_id("target-field",
+            target.get("doc_key") or "", target.get("tab_id") or "", self._target_field_id))
+        self._editing_pair = False
+        self._refresh_pair_values()
+        self._mapping_draft_changed()
+
+    def _has_mapping_draft(self):
+        if not self._source_field_key or not self._target_field_id:
+            return False
+        binding = self._bindings.get(self._source_field_key) or {}
+        return (str(binding.get("target") or "") != self._target_field_id
+                or (binding.get("rule") or "original") != self.rule_combo.currentData()
+                or str(binding.get("argument") or "") != self.rule_argument.text())
+
+    def _mapping_draft_changed(self, *_args):
+        if self._editing_pair:
+            return
+        binding = self._bindings.get(self._source_field_key)
+        dirty = self._has_mapping_draft()
+        self.pair_status.setText(
+            "当前选择尚未应用，点击“建立对应”后重新生成校对结果" if dirty else
+            "已建立对应；下方列出本方案的全部对应关系" if binding else
+            "在左侧选来源字段，在右侧选目标列，再建立对应")
+        self.apply_binding_btn.setText("更新对应" if binding else "建立对应")
+        self.apply_binding_btn.setEnabled(not self._busy and dirty)
+        self.remove_binding_btn.setEnabled(not self._busy and bool(binding))
+        self.discard_binding_btn.setVisible(dirty)
+        self._refresh_pair_values()
+        self._update_buttons()
+
+    def _refresh_pair_values(self, *_args):
+        field = next((field for field in self._fields if field["key"] == self._source_field_key), {})
+        records = (self._preview or {}).get("details") or []
+        self.value_row.blockSignals(True)
+        self.value_row.setMaximum(max(1, len(records)))
+        self.value_row.setVisible(bool(records) and not self._has_mapping_draft())
+        self.value_row.blockSignals(False)
+        binding = self._bindings.get(self._source_field_key) or {}
+        column = next((column for column in (self.target_combo.currentData() or {}).get("columns") or []
+                       if str(column.get("fieldID") or column.get("id")) == str(binding.get("target"))), {})
+        title = column.get("fieldTitle") or column.get("name") or ""
+        if records and binding and not self._has_mapping_draft():
+            record = records[min(self.value_row.value() - 1, len(records) - 1)]
+            self.source_value_label.setText("已校对行的来源原值")
+            self.source_value.setPlainText(_text((record.get("source") or {}).get(title)))
+            final = record.get("final") or {}
+            self.final_value.setPlainText(_text(final[title]) if title in final else
+                "此行未生成该列的最终值，请查看逐行结果中的错误")
+        else:
+            self.source_value_label.setText("来源字段样例（可能截断）")
+            self.source_value.setPlainText(_text(field.get("sample")))
+            self.final_value.setPlainText("先应用对应并生成校对结果，显示实际转换后的值")
+
+    def _bind_selected(self):
+        if self._busy or not self._has_mapping_draft():
+            return
+        key, fid = self._source_field_key, self._target_field_id
+        if key not in {field["key"] for field in self._fields}:
+            self.status.setText("来源字段已失效，请重读来源后选择")
+            return
+        columns = (self.target_combo.currentData() or {}).get("columns") or []
+        column = next((column for column in columns
+                       if str(column.get("fieldID") or column.get("id")) == fid), None)
+        if column is None or (self._business_request is not None and int(column.get("fieldType") or 0) == 5):
+            self.status.setText("请选择有效的腾讯目标列；图片使用单独的附件对应")
+            return
+        if any(str(binding.get("target")) == fid and source != key
+               for source, binding in self._bindings.items()):
+            self.status.setText("此腾讯列已有来源对应，请先在下方选中并取消原对应，再建立新的对应")
+            return
+        self._bindings[key] = {**(self._bindings.get(key) or {}), "source": key, "target": fid,
+                               "rule": self.rule_combo.currentData() or "original",
+                               "argument": self.rule_argument.text()}
+        self._invalidate("字段对应已更新，请重新生成校对结果")
+        self._render_bindings()
+
+    def _unbind_selected(self):
+        if self._busy or self._source_field_key not in self._bindings:
+            return
+        self._bindings.pop(self._source_field_key)
+        self._invalidate("字段对应已取消，请重新生成校对结果")
+        self._render_bindings()
+
+    def _run(self, work, done, message):
+        if self._busy or self._closed:
+            return False
+        self._cancel.clear()
+        self._set_busy(True)
+        self.status.setText(message)
+
+        def finished(result, error):
+            if self._closed:
+                return
+            self._set_busy(False)
+            if self._cancel.is_set():
+                self._pending_target_field = None
+                self.status.setText("任务已取消")
+                return
+            if error:
+                self._pending_target_field = None
+                self.status.setText(f"任务未完成：{error}")
+                return
+            try:
+                done(result)
+            except Exception as exc:  # noqa: BLE001 - 保留已读内容及重试入口
+                self.status.setText(f"任务未完成：{exc}")
+
+        if run_bg(work, finished, owner=self.page) is None:
+            self._set_busy(False)
+            self.status.setText("任务未启动，请重试")
+            return False
+        return True
+
+    def _set_busy(self, busy):
+        self._busy = busy
+        for widget in self._widgets:
+            widget.setEnabled(not busy)
+        self._sync_mode_controls()
+        self.progress.setVisible(busy)
+        self.cancel_btn.setVisible(busy)
+        self._update_buttons()
+
+    def _sync_mode_controls(self):
+        fixed = self._business_request is not None
+        self.matched_action_combo.setEnabled(not self._busy and not fixed)
+        for widget in (self.plan_combo, self.plan_name, self.save_btn, self.delete_btn,
+                       self.source_combo, self.dataset_combo, self.reload_btn,
+                       self.target_combo, self.refresh_btn):
+            widget.setEnabled(not self._busy and not fixed)
+        self.defaults_btn.setText("恢复本次默认" if fixed else "恢复原有默认")
+        self.defaults_btn.setToolTip(
+            "恢复本次业务请求已冻结的字段与附件对应" if fixed else
+            "沿用原自动获取与字段对应作为当前默认；可调整后再保存方案")
+
+    def _update_buttons(self, *_args):
+        self._sync_match_filter()
+        draft = self._has_mapping_draft()
+        self.handoff_btn.setEnabled(
+            not self._busy and not draft and bool(self._preview)
+            and not bool((self._preview or {}).get("errors"))
+            and (self._business_request is not None
+                 or bool((self.target_combo.currentData() or {}).get("writable")))
+            and self.target_check.isChecked() and self.proof_check.isChecked())
+        self.proof_check.setEnabled(not self._busy and not draft and self._preview is not None)
+        self.preview_btn.setEnabled(not self._busy and not draft)
+        self.preview_btn.setToolTip("请先应用当前字段选择，再生成校对结果" if draft else "生成完整逐行原值、最终值与差异")
+        self.apply_binding_btn.setEnabled(not self._busy and draft)
+        self.remove_binding_btn.setEnabled(not self._busy and self._source_field_key in self._bindings)
+        self.save_btn.setEnabled(not self._busy and not draft and self._business_request is None)
+        self.defaults_btn.setEnabled(not self._busy and not draft)
+        self.discard_binding_btn.setEnabled(not self._busy and draft)
+        for widget in (self.plan_combo, self.plan_name, self.delete_btn, self.reload_btn, self.refresh_btn):
+            widget.setEnabled(not self._busy and not draft and self._business_request is None)
+
+    def _invalidate(self, message="来源或规则已变化，请重新校对"):
+        if self._loading:
+            return
+        self._revision += 1
+        self._preview = None
+        self._match_filter = "all"
+        self._refresh_pair_values()
+        self.proof_check.setChecked(False)
+        self._result_page = self._action_page = 1
+        self._render_results()
+        self._render_actions()
+        self.status.setText(message)
+        request_id = (self._business_request or {}).get("request_id")
+        if request_id:
+            self.page.invalidate_proofread_handoff(request_id)
+        else:
+            self.page.invalidate_proofread_handoff()
+        self._update_buttons()
+
+    def refresh(self):
+        if self._business_request is not None:
+            return
+        if self._busy:
+            return
+        self._invalidate("正在刷新来源与腾讯目标表目录")
+        current_source = self.source_combo.currentData()
+        current_target = self.target_combo.currentData() or {}
+        revision = self._revision
+        progress_time = [float("-inf")]
+
+        def report_progress(text, *_args):
+            now = time.monotonic()
+            if self._cancel.is_set() or now - progress_time[0] < 0.2:
+                return
+            progress_time[0] = now
+            message = str(text)
+
+            def show_progress():
+                if (not self._closed and self._busy and not self._cancel.is_set()
+                        and revision == self._revision):
+                    self.status.setText(message)
+
+            post_to_main(show_progress)
+
+        def done(result):
+            discovery, targets, plans = result
+            catalog, issues = discovery["sources"], discovery["issues"]
+            summary = (f"发现 {len(catalog)} 个已有成果文件的来源候选，请在左侧选择后读取校验" if catalog else
+                       "尚未发现可校对的数据成果；请先在来源功能采集、保存或导出，再刷新目录")
+            if issues:
+                summary += f"；{len(issues)} 个来源未能检查，原因见提示，处理后可刷新重试"
+            details = "\n".join([summary] + [
+                f"{item['label']}：{item['message']}" for item in issues])
+            self.status.setToolTip(details)
+            self.source_browser.setToolTip(details)
+            doc_key = self._document_context.get("doc_key")
+            if doc_key:
+                targets = [target for target in targets if target.get("doc_key") == doc_key]
+                plans = [plan for plan in plans
+                         if (plan.get("target") or {}).get("doc_key") == doc_key]
+            self._catalog = list(catalog)
+            self._targets, self._plans = targets, plans
+            self._loading = True
+            self.source_combo.clear()
+            for item in catalog:
+                self.source_combo.addItem(
+                    f"{item.get('label') or item['id']} · {item.get('function_path') or ''}", item["id"])
+            if self._context_dataset is not None:
+                self.source_combo.addItem("当前中间层候选行", "bridge-context")
+            index = self.source_combo.findData(current_source)
+            self.source_combo.setCurrentIndex(index)
+            if index < 0:
+                self._pending_plan = None
+            self.target_combo.clear()
+            for target in targets:
+                scope = "可交接" if target.get("writable") else "只读"
+                self.target_combo.addItem(
+                    f"{target.get('doc_name') or target.get('doc_key')} · "
+                    f"{target.get('tab_name') or '未命名表'} [{target.get('tab_id')}] · {scope}", target)
+            desired = (current_target if not doc_key or current_target.get("doc_key") == doc_key else {})
+            desired = desired or self._context_target or self._document_context
+            self._select_target(desired)
+            self._fill_plans()
+            self.dataset_combo.clear()
+            self.row_name_combo.clear()
+            self._loading = False
+            self._datasets, self._fields, self._bindings = [], [], {}
+            self._target_changed()
+            if targets and desired.get("tab_id") and self.target_combo.currentIndex() < 0:
+                self.target_info.setText(
+                    f"文档：{self._document_context.get('doc_name') or desired.get('doc_name') or doc_key}"
+                    f" [{doc_key or desired.get('doc_key')}]\n指定子表 [{desired['tab_id']}] 没有本地快照；"
+                    "请先同步该表，未自动选择其它子表")
+            elif not targets:
+                self.target_info.setText(
+                    f"当前文档《{self._document_context.get('doc_name') or doc_key}》[{doc_key}]暂无腾讯表快照；"
+                    "请先在主页面同步此文档的表格，再返回刷新目录" if doc_key else
+                    "暂无腾讯表快照；请先到“表格同步”抓取目标表，再返回刷新目录")
+            if self.source_combo.currentIndex() >= 0:
+                self._load_source()
+            else:
+                self.source_path.setText(
+                    "尚未选择 A 来源\n目录只列已发现数据文件的功能，请在左侧选择" if catalog
+                    or self._context_dataset is not None else
+                    "尚未发现可校对的数据成果\n请先在来源功能保存数据，再点“刷新目录”")
+                self.status.setText(summary)
+
+        self._run(lambda: (service.discover_sources(cancel=self._cancel.is_set,
+                                                   progress=report_progress),
+                           service.targets(cancel=self._cancel.is_set),
+                           service.list_plans()),
+                  done, "正在检查已保存数据、腾讯本地表快照与校对方案，可取消…")
+
+    def _fill_plans(self, selected=""):
+        doc_key = self._document_context.get("doc_key")
+        if doc_key:
+            self._plans = [plan for plan in self._plans
+                           if (plan.get("target") or {}).get("doc_key") == doc_key]
+        self.plan_combo.blockSignals(True)
+        self.plan_combo.clear()
+        self.plan_combo.addItem("新建校对方案", None)
+        for plan in self._plans:
+            self.plan_combo.addItem(plan.get("name") or plan.get("id") or "未命名方案", plan)
+        index = next((i + 1 for i, p in enumerate(self._plans) if p.get("id") == selected), 0)
+        self.plan_combo.setCurrentIndex(index)
+        self.plan_combo.blockSignals(False)
+
+    def _source_changed(self, *_args):
+        if not self._loading:
+            self._pending_plan = None
+            self._load_source()
+
+    def _load_source(self):
+        if self._business_request is not None:
+            return
+        source_id = self.source_combo.currentData()
+        if not source_id or self._busy:
+            return
+        self._invalidate("正在读取业务来源")
+        self._bindings, self._fields, self._datasets = {}, [], []
+        self._source_field_key = self._target_field_id = ""
+        self._pending_target_field = None
+        self._default_state = None
+        self.dataset_combo.blockSignals(True)
+        self.dataset_combo.clear()
+        self.dataset_combo.blockSignals(False)
+        self.row_name_combo.blockSignals(True)
+        self.row_name_combo.clear()
+        self.row_name_combo.blockSignals(False)
+        self.source_path.setText(f"当前来源：{self.source_combo.currentText()}\n正在读取数据集与字段")
+        self._render_bindings()
+        revision = self._revision
+        source_caption = self.source_combo.currentText()
+        progress_time = [float("-inf")]
+
+        def report_progress(text):
+            now = time.monotonic()
+            if self._cancel.is_set() or now - progress_time[0] < 0.2:
+                return
+            progress_time[0] = now
+            message = str(text)
+
+            def show_progress():
+                if (not self._closed and self._busy and not self._cancel.is_set()
+                        and revision == self._revision):
+                    self.status.setText(message)
+                    self.source_path.setText(f"当前来源：{source_caption}\n{message}")
+
+            post_to_main(show_progress)
+        if source_id == "bridge-context":
+            desired = {**(self._context_target or {}), **(self.target_combo.currentData() or {})}
+            snapshot = next((target for target in self._targets
+                             if target.get("doc_key") == desired.get("doc_key")
+                             and target.get("tab_id") == desired.get("tab_id")), {})
+            self._context_target = {**desired, **snapshot}
+
+        def work():
+            if source_id == "bridge-context":
+                legacy = service.legacy_plan(self._context_target, self._context_dataset.get("rows") or [])
+                legacy["dataset"]["evidence"] = copy.deepcopy(
+                    self._context_dataset.get("evidence") or [])
+                for key in ("source_name", "function_path"):
+                    if self._context_dataset.get(key):
+                        legacy["dataset"][key] = self._context_dataset[key]
+                return [legacy["dataset"]], legacy["plan"]
+            datasets = service.load_source(
+                source_id, cancel=self._cancel.is_set,
+                progress=report_progress)
+            return datasets, None
+
+        def done(result):
+            datasets, legacy_plan = result
+            if legacy_plan:
+                self._pending_plan = legacy_plan
+                self.plan_name.setText(legacy_plan.get("name") or "沿用原有字段对应")
+            self._datasets = list(datasets or [])
+            self.dataset_combo.blockSignals(True)
+            self.dataset_combo.clear()
+            for dataset in self._datasets:
+                status = {"ready": "已读取", "metadata": "元数据", "empty": "无记录",
+                          "missing": "未采集", "error": "读取失败", "skipped": "已跳过",
+                          "unsupported": "格式暂不支持",
+                          "missing_dependency": "缺少读取组件"}.get(
+                              dataset.get("status"), dataset.get("status") or "已读取")
+                self.dataset_combo.addItem(
+                    f"{dataset.get('name') or dataset.get('id')} · "
+                    f"{len(dataset.get('rows') or [])} 行 · {status}", dataset)
+            if self._pending_plan:
+                wanted = self._pending_plan.get("dataset_id")
+                index = next((i for i, d in enumerate(self._datasets) if d.get("id") == wanted), -1)
+                if index < 0:
+                    self.status.setText("方案来源数据集已不存在，请重新选择数据集")
+                    self._pending_plan = None
+                else:
+                    self.dataset_combo.setCurrentIndex(index)
+            self.dataset_combo.blockSignals(False)
+            self._dataset_changed()
+
+        self._run(work, done, "正在后台读取来源，可取消…")
+
+    def _dataset_changed(self, *_args):
+        if self._loading or self._business_request is not None:
+            return
+        dataset = self.dataset_combo.currentData() or {}
+        self._invalidate()
+        self._fields, self._bindings = [], {}
+        self._default_state = None
+        self.row_name_combo.blockSignals(True)
+        self.row_name_combo.clear()
+        self.row_name_combo.blockSignals(False)
+        self._render_bindings()
+        self.source_path.setText(
+            f"左侧功能位置：{dataset.get('function_path') or '未定位'}"
+            f"\n数据集：{dataset.get('name') or '无数据集'} · {dataset.get('format') or ''}"
+            f" · {dataset.get('message') or ''}")
+        self.source_path.setToolTip(
+            f"来源证据 {len(dataset.get('evidence') or [])} 项；来源变化后须重新校对")
+        if not dataset:
+            self._render_bindings()
+            self.status.setText("此来源没有可读取数据，请确认来源已有业务数据")
+            return
+
+        pending = copy.deepcopy(self._pending_plan)
+        target = copy.deepcopy(self.target_combo.currentData() or {})
+        missing_plan_target = False
+        if pending:
+            desired = pending.get("target") or {}
+            target = copy.deepcopy(next((item for item in self._targets
+                if item.get("doc_key") == desired.get("doc_key")
+                and item.get("tab_id") == desired.get("tab_id")), {}))
+            if not target:
+                missing_plan_target = True
+                self._pending_plan = pending = None
+                self._select_target(desired)
+
+        def work():
+            fields = service.fields(dataset, target=target, cancel=self._cancel.is_set)
+            defaults = None if pending or not target else service.default_plan(
+                dataset, target, cancel=self._cancel.is_set)
+            return fields, defaults
+
+        def done(result):
+            fields, defaults = result
+            self._loading = True
+            self._fill_source_fields(fields)
+            plan = self._pending_plan
+            if plan:
+                self._select_target(plan.get("target") or {})
+                self._apply_rule_plan(plan)
+                self._pending_plan = None
+            elif defaults is not None:
+                self._apply_rule_plan(defaults, is_default=True)
+            self._loading = False
+            self._binding_page = 1
+            self._render_bindings()
+            row_count = len(dataset.get("rows") or [])
+            source_status = dataset.get("status")
+            state = {"empty": "来源无记录", "missing": "来源未采集",
+                     "error": "来源读取失败", "skipped": "来源已跳过",
+                     "unsupported": "来源格式暂不支持",
+                     "missing_dependency": "缺少来源读取组件"}.get(source_status)
+            if state or not row_count:
+                self.status.setText(
+                    f"{state or '来源无可读记录'}：{dataset.get('message') or '暂无可映射数据'}")
+            elif missing_plan_target:
+                self.status.setText("方案目标表没有本地快照，未载入字段对应；请先同步原目标表")
+            else:
+                self.status.setText(
+                    f"来源已读取：{row_count} 行，{len(fields)} 个字段；请选择目标并校对规则")
+                if defaults:
+                    self.status.setText(self.status.text() + "\n" + self._default_message(defaults))
+
+        self._run(work, done, "正在整理来源字段与原有默认对应…")
+
+    def _rule_state(self):
+        state = {"bindings": sorted((dict(b) for b in self._bindings.values()),
+                                   key=lambda b: str(b.get("source") or "")),
+                "match_field": self.match_combo.currentData() or "",
+                "row_name_source": self.row_name_combo.currentData() or "",
+                "row_policy": self._row_policy()}
+        if self._business_request is not None:
+            state["attachment_targets"] = self._attachment_targets()
+        return state
+
+    def _fill_source_fields(self, fields):
+        self._fields = fields
+        self.row_name_combo.clear()
+        for field in fields:
+            self.row_name_combo.addItem(
+                f"{field.get('label') or field['key']} [{field['key']}]", field["key"])
+        self.row_name_combo.setCurrentIndex(-1)
+
+    @staticmethod
+    def _default_message(plan):
+        return plan.get("message") or (
+            "已生成字段对应默认，可调整" if plan.get("bindings")
+            else "未找到可沿用的字段对应，请选择来源字段与腾讯目标字段")
+
+    def _apply_rule_plan(self, plan, *, is_default=False):
+        self._editor_state = None
+        self._bindings = {b["source"]: dict(b) for b in plan.get("bindings") or []}
+        self._fill_match_fields(plan.get("match_field") or "")
+        self._fill_row_policy(plan.get("row_policy"))
+        self.row_name_combo.setCurrentIndex(
+            self.row_name_combo.findData(plan.get("row_name_source")))
+        self._default_state = self._rule_state() if is_default else None
+
+    def _load_defaults(self):
+        if self._business_request is not None:
+            return
+        dataset, target = self.dataset_combo.currentData(), self.target_combo.currentData()
+        if self._busy or not dataset or not target or not dataset.get("rows"):
+            return
+        self._invalidate("正在读取原有默认对应")
+        revision = self._revision
+
+        def work():
+            fields = service.fields(dataset, target=target, cancel=self._cancel.is_set)
+            return fields, service.default_plan(dataset, target, cancel=self._cancel.is_set)
+
+        def done(result):
+            fields, plan = result
+            if revision != self._revision:
+                return
+            self._loading = True
+            self._fill_source_fields(fields)
+            self._apply_rule_plan(plan, is_default=True)
+            self._loading = False
+            self._render_bindings()
+            self.status.setText(self._default_message(plan))
+
+        self._run(work, done, "正在读取原有自动获取与字段对应…")
+
+    def _restore_defaults(self):
+        current = self._rule_state()
+        has_rules = bool(current["bindings"] or current["match_field"] or current["row_name_source"])
+        if has_rules and current != self._default_state:
+            content = ("将替换当前字段规则、行对应关系和附件目标，未保存的调整会丢失。继续吗？"
+                       if self._business_request is not None else
+                       "将替换当前字段规则和行对应关系，未保存的调整会丢失。继续吗？")
+            answer = QMessageBox.question(
+                self, self.defaults_btn.text(), content,
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if answer != QMessageBox.Yes:
+                return
+        if self._business_request is not None:
+            if not self._fields:
+                self.set_business_context(self._business_request)
+                return
+            self._loading = True
+            self._fill_attachment_fields(self._business_request["attachment_targets"])
+            self._apply_rule_plan(self._business_request["plan"], is_default=True)
+            self._loading = False
+            self._render_bindings()
+            self._invalidate("已恢复本次业务请求的默认对应，请重新校对")
+            return
+        self._load_defaults()
+
+    def _select_target(self, desired):
+        index = next((i for i, target in enumerate(self._targets)
+                      if target.get("doc_key") == desired.get("doc_key")
+                      and target.get("tab_id") == desired.get("tab_id")), -1)
+        self.target_combo.setCurrentIndex(index)
+        self._target_caption()
+        return index >= 0
+
+    def _target_caption(self):
+        target = self.target_combo.currentData() or {}
+        if not target:
+            document = self._document_context
+            self.target_info.setText(
+                f"文档：{document.get('doc_name') or '尚未选择'} [{document.get('doc_key') or '—'}]"
+                "\n尚未选择目标子表；请在右侧展开该文档并选择子表，再建立字段对应")
+            return
+        scope = ("本次业务目标，交接前核验" if self._business_request is not None else
+                 "允许交接" if target.get("writable") else "只读预览，不允许交接写回")
+        self.target_info.setText(
+            f"文档：{target.get('doc_name') or '无本地快照'} [{target.get('doc_key') or '—'}]"
+            f"\n表名：{target.get('tab_name') or '—'} · 表ID：{target.get('tab_id') or '—'}"
+            f" · {scope}")
+
+    def _target_changed(self, *_args):
+        if self._loading or self._business_request is not None:
+            return
+        self.target_check.setChecked(False)
+        self._bindings = {}
+        self._target_field_id = ""
+        self._pending_target_field = None
+        self._default_state = None
+        self._target_caption()
+        self._fill_match_fields()
+        self._invalidate("目标表已变化，请勾选确认并校对字段与行对应关系")
+        self._render_bindings()
+        if self._fields and self._pending_plan is None:
+            self._load_defaults()
+
+    def _fill_match_fields(self, selected=""):
+        self.match_combo.blockSignals(True)
+        self.match_combo.clear()
+        for field in (self.target_combo.currentData() or {}).get("columns") or []:
+            if self._business_request is not None and int(field.get("fieldType") or 0) == 5:
+                continue
+            self.match_combo.addItem(
+                f"{field.get('fieldTitle') or field.get('name') or field.get('fieldID')}"
+                f" [{field.get('fieldID') or field.get('id')}]", field.get("fieldID") or field.get("id"))
+        self.match_combo.setCurrentIndex(self.match_combo.findData(selected))
+        self.match_combo.blockSignals(False)
+
+    @staticmethod
+    def _ordered(records, table, getter):
+        sorter = table._table_sorter
+        if sorter.col < 0:
+            return list(records)
+        from toolbox.table_sort_keys import sort_key, sort_records
+        return sort_records(records, lambda record: sort_key(getter(record, sorter.col)),
+                            ascending=sorter.ascending)
+
+    def _slice(self, records, key):
+        pages = max(1, (len(records) + self._page_size - 1) // self._page_size)
+        page = max(1, min(getattr(self, f"_{key}_page"), pages))
+        setattr(self, f"_{key}_page", page)
+        previous, following, label = getattr(self, f"_{key}_pager")
+        previous.setEnabled(page > 1 and not self._busy)
+        following.setEnabled(page < pages and not self._busy)
+        label.setText(f"第 {page} / {pages} 页 · 共 {len(records)} 条")
+        if (key in {"result", "action"} and self._preview is not None
+                and self._match_filter != "all" and not records):
+            label.setText(label.text() + "\n当前筛选无结果，可切回“全部”")
+        return records[(page - 1) * self._page_size:page * self._page_size]
+
+    def _turn_page(self, key, delta, callback):
+        setattr(self, f"_{key}_page", getattr(self, f"_{key}_page") + delta)
+        callback()
+
+    def _sort_table(self, key, callback):
+        setattr(self, f"_{key}_page", 1)
+        callback()
+
+    def _render_bindings(self):
+        table = self.binding_table
+        targets = {str(field.get("fieldID") or field.get("id")): field
+                   for field in (self.target_combo.currentData() or {}).get("columns") or []}
+        fields = {field["key"]: field for field in self._fields}
+
+        def values(binding):
+            key = binding.get("source") or ""
+            field = fields.get(key) or {}
+            target = targets.get(str(binding.get("target"))) or {}
+            return [field.get("label") or key,
+                    service.RULES.get(binding.get("rule"), binding.get("rule") or "")
+                    + (f" · {binding['argument']}" if binding.get("argument") else ""),
+                    target.get("fieldTitle") or target.get("name")
+                    or f"目标列失效 [{binding.get('target') or '未选择'}]"]
+
+        records = self._ordered(list(self._bindings.values()), table, lambda b, c: values(b)[c])
+        records = self._slice(records, "binding")
+        if self._source_field_key not in fields and self._source_field_key not in self._bindings:
+            self._source_field_key = next((key for key in self._bindings if key in fields),
+                                          next(iter(fields), ""))
+        self._loading = True
+        table.blockSignals(True)
+        table.setRowCount(0)
+        table.setRowCount(len(records))
+        for row, binding in enumerate(records):
+            self._fill_values(table, row, values(binding))
+            key = binding.get("source") or ""
+            table.item(row, 0).setData(Qt.UserRole, key)
+            table.item(row, 0).setToolTip(f"{values(binding)[0]} [{key}]")
+            if key == self._source_field_key:
+                table.selectRow(row)
+        table.blockSignals(False)
+        self._loading = False
+        table_columns.fit_table_columns(table)
+        self._sync_mapping_editor()
+        self._render_navigation()
+
+    def _binding_row_selected(self):
+        if self._loading or self._busy:
+            return
+        item = self.binding_table.item(self.binding_table.currentRow(), 0)
+        if item is not None:
+            self._select_source_field(item.data(Qt.UserRole))
+            target = self.target_combo.currentData() or {}
+            self.target_browser.select_node(self._node_id("target-field",
+                target.get("doc_key") or "", target.get("tab_id") or "", self._target_field_id))
+
+    def _binding_value(self, key, name, value):
+        if self._loading or self._busy:
+            return
+        binding = self._bindings.setdefault(
+            key, {"source": key, "target": "", "rule": "original", "argument": ""})
+        binding[name] = value or ""
+        self._invalidate()
+        self._render_bindings()
+
+    def _plan(self):
+        current = self.plan_combo.currentData() or {}
+        target = self.target_combo.currentData() or {}
+        dataset = self.dataset_combo.currentData() or {}
+        return {"id": current.get("id") or "", "revision": current.get("revision"),
+                "name": self.plan_name.text().strip(),
+                "source_id": dataset.get("source_id") or self.source_combo.currentData() or "",
+                "dataset_id": dataset.get("id") or "",
+                "target": {key: target.get(key) or "" for key in
+                           ("doc_key", "doc_name", "tab_id", "tab_name")},
+                "bindings": [dict(b) for b in self._bindings.values()],
+                "match_field": self.match_combo.currentData() or "",
+                "row_name_source": self.row_name_combo.currentData() or "",
+                "row_policy": self._row_policy()}
+
+    def _row_policy(self):
+        return {"matched": self.matched_action_combo.currentData(),
+                "unmatched": self.unmatched_action_combo.currentData()}
+
+    def _fill_row_policy(self, value=None):
+        policy = service.normalize_row_policy(value, add_only=self._business_request is not None)
+        self.matched_action_combo.blockSignals(True)
+        self.unmatched_action_combo.blockSignals(True)
+        self.matched_action_combo.clear()
+        if self._business_request is None:
+            self.matched_action_combo.addItem("更新", "update")
+        self.matched_action_combo.addItem("跳过", "skip")
+        self.matched_action_combo.setCurrentIndex(
+            self.matched_action_combo.findData(policy["matched"]))
+        self.unmatched_action_combo.setCurrentIndex(
+            self.unmatched_action_combo.findData(policy["unmatched"]))
+        self.matched_action_combo.setToolTip(
+            "业务上传仅新增记录，已匹配行保持跳过" if self._business_request is not None else
+            "唯一匹配已有行时，只更新有差异的映射字段或跳过；内容相同始终不写入")
+        self.matched_action_combo.blockSignals(False)
+        self.unmatched_action_combo.blockSignals(False)
+
+    def _row_policy_changed(self, *_args):
+        if not self._loading:
+            self._invalidate("行处理策略已变化，请重新生成校对结果并确认")
+
+    def _run_preview(self):
+        if self._has_mapping_draft():
+            self.status.setText("请先点击“建立对应”或“更新对应”，再生成校对结果")
+            return
+        dataset, target = self.dataset_combo.currentData(), self.target_combo.currentData()
+        if not dataset or not target:
+            self.status.setText("请先读取A来源并选择腾讯目标表")
+            return
+        if not self.target_check.isChecked():
+            self.status.setText("请先核对表名、表ID，再勾选“确认此表”")
+            return
+        if not self.row_name_combo.currentData() or not self.match_combo.currentData():
+            self.status.setText("请选择行名称来源和对应匹配字段，再生成校对结果")
+            return
+        self._invalidate("正在生成校对结果")
+        revision, plan = self._revision, self._plan()
+        request = copy.deepcopy(self._business_request)
+        attachment_targets = self._attachment_targets()
+
+        def done(preview):
+            if revision != self._revision:
+                return
+            self._preview = preview
+            self._refresh_pair_values()
+            self._render_results()
+            self._render_actions()
+            errors = preview.get("errors") or []
+            self.status.setText(
+                "校对未通过：" + "；".join(map(str, errors)) if errors else
+                f"已生成 {len(preview.get('details') or [])} 行最终字段值；请逐行核对后确认交接")
+            if preview.get("warnings"):
+                self.status.setText(self.status.text() + "\n" + "；".join(map(str, preview["warnings"])))
+            self.detail_tabs.setCurrentIndex(1)
+            self._update_buttons()
+
+        def work():
+            if request is not None:
+                return business.local_preview(
+                    request, plan, attachment_targets=attachment_targets, cancel=self._cancel.is_set)
+            return service.preview(
+                dataset, plan, target, cancel=self._cancel.is_set,
+                progress=lambda text: post_to_main(self.status.setText, str(text)))
+
+        self._run(work,
+            done, "正在转换字段并生成逐行差异…")
+
+    def _sync_match_filter(self, *_args):
+        labels = {"all": "全部", "matched": "已匹配", "unmatched": "未匹配"}
+        following = {"all": "matched", "matched": "unmatched", "unmatched": "all"}
+        self.match_filter_btn.setText(f"筛选 {labels[self._match_filter]}")
+        self.match_filter_btn.setToolTip(
+            f"当前显示{labels[self._match_filter]}行；点击显示{labels[following[self._match_filter]]}行\n"
+            "同时筛选逐行结果和差异清单，只改变显示，不改变交接范围\n"
+            "错误或待云端比对行仅在“全部”中显示"
+            if self._preview is not None else
+            "请先生成校对结果，再按“已匹配 → 未匹配 → 全部”循环筛选")
+        self.match_filter_btn.setEnabled(not self._busy and self._preview is not None)
+
+    def _cycle_match_filter(self):
+        if self._busy or self._preview is None:
+            return
+        self._match_filter = {"all": "matched", "matched": "unmatched",
+                              "unmatched": "all"}[self._match_filter]
+        self._result_page = self._action_page = 1
+        self._render_results()
+        self._render_actions()
+        self._sync_match_filter()
+        if self.detail_tabs.currentIndex() == 0:
+            self.detail_tabs.setCurrentIndex(1)
+
+    def _filter_match_rows(self, records):
+        if self._match_filter == "all":
+            return records
+        row_nos = set()
+        for action in (self._preview or {}).get("actions") or []:
+            op = action.get("op")
+            if op in {"更新", "不变"}:
+                state = "matched"
+            elif op == "新增":
+                state = "unmatched"
+            elif op == "跳过":
+                state = "matched" if action.get("record_id") else "unmatched"
+            else:
+                # 错误和待比对并不代表云端没有匹配，只在全部中展示。
+                continue
+            if state == self._match_filter:
+                row_nos.add(action.get("row_no"))
+        return [record for record in records if record.get("row_no") in row_nos]
+
+    def _render_results(self):
+        self._result_empty.setVisible(self._preview is None)
+        self.result_table.setVisible(self._preview is not None)
+        records = (self._preview or {}).get("details") or []
+        records = self._filter_match_rows(records)
+        records = self._ordered(records, self.result_table, lambda r, c: _text(self._result_values(r)[c]))
+        records = self._slice(records, "result")
+        self.result_table.setRowCount(len(records))
+        for row, record in enumerate(records):
+            self._fill_values(self.result_table, row, self._result_values(record))
+        table_columns.fit_table_columns(self.result_table)
+
+    def _result_values(self, record):
+        final = _text(record.get("final"))
+        for role, label in (("cover", "封面图"), ("comment", "评论区图片")):
+            attachment = (record.get("attachments") or {}).get(role)
+            if attachment is None:
+                continue
+            fid = attachment.get("target") or ""
+            names = "、".join(str(item.get("name") or "未命名图片")
+                              for item in attachment.get("files") or [])
+            destination = f"[{fid}] · {attachment.get('selected', 0)} 张" if fid else "不写入"
+            final += f"\n{label}：{destination}" + (f" · {names}" if names else "")
+        return [record.get("row_no"), record.get("row_name"), record.get("source"), final,
+                "；".join(map(str, record.get("errors") or [])) or "通过"]
+
+    def _render_actions(self):
+        self._action_empty.setVisible(self._preview is None)
+        self.action_table.setVisible(self._preview is not None)
+        records = (self._preview or {}).get("actions") or []
+        records = self._filter_match_rows(records)
+        keys = ("row_no", "op", "key", "message")
+        records = self._ordered(records, self.action_table, lambda r, c: r.get(keys[c]))
+        records = self._slice(records, "action")
+        self.action_table.setRowCount(len(records))
+        for row, record in enumerate(records):
+            self._fill_values(self.action_table, row, [record.get(key) for key in keys])
+            self.action_table.item(row, 3).setToolTip(_text(record.get("changes") or record.get("message") or ""))
+        table_columns.fit_table_columns(self.action_table)
+
+    @staticmethod
+    def _fill_values(table, row, values):
+        for col, value in enumerate(values):
+            text = _text(value)
+            item = QTableWidgetItem(text)
+            item.setToolTip(text)
+            table.setItem(row, col, item)
+
+    def _handoff(self):
+        if (self._has_mapping_draft() or not self._preview
+                or not self.proof_check.isChecked() or not self.target_check.isChecked()):
+            return
+        preview, revision = self._preview, self._revision
+
+        def done(payload):
+            if revision != self._revision:
+                self.status.setText("来源或规则已变化，请重新生成校对结果")
+                return
+            if self.page.accept_proofread(payload):
+                self.status.setText("已交给中间层；请在那里重新对比云端并明确勾选写入行")
+
+        handoff = business.handoff if self._business_request is not None else service.handoff
+        self._run(lambda: handoff(preview, cancel=self._cancel.is_set),
+                  done, "正在核验来源并交接中间层…")
+
+    def _choose_plan(self, *_args):
+        if self._loading or self._busy or self._business_request is not None:
+            return
+        plan = self.plan_combo.currentData()
+        if plan and not any(
+                (target.get("doc_key"), target.get("tab_id")) ==
+                ((plan.get("target") or {}).get("doc_key"),
+                 (plan.get("target") or {}).get("tab_id")) for target in self._targets):
+            self.plan_combo.blockSignals(True)
+            self.plan_combo.setCurrentIndex(0)
+            self.plan_combo.blockSignals(False)
+            self.status.setText("方案目标表不在当前文档快照中，未载入；请回到原文档并同步该表")
+            return
+        self._invalidate("校对方案已变化，请重新校对")
+        if not plan:
+            self.plan_name.clear()
+            self._pending_plan = None
+            return
+        self.plan_name.setText(plan.get("name") or "")
+        self._pending_plan = copy.deepcopy(plan)
+        self.source_combo.blockSignals(True)
+        index = self.source_combo.findData(plan.get("source_id"))
+        if index < 0:
+            entry = next((item for item in service.catalog()
+                          if item["id"] == plan.get("source_id")), None)
+            if entry is not None:
+                self._catalog.append(entry)
+                self.source_combo.addItem(
+                    f"{entry['label']} · {entry['function_path']}（方案来源，待读取）", entry["id"])
+                index = self.source_combo.count() - 1
+        self.source_combo.setCurrentIndex(index)
+        self.source_combo.blockSignals(False)
+        if index < 0:
+            self._pending_plan = None
+            self._datasets = []
+            self.dataset_combo.blockSignals(True)
+            self.dataset_combo.clear()
+            self.dataset_combo.blockSignals(False)
+            self._dataset_changed()
+            self.status.setText("方案来源当前不可用，请重新选择A来源")
+            return
+        self._load_source()
+
+    def _save_plan(self):
+        if self._business_request is not None:
+            return
+        if self._has_mapping_draft():
+            self.status.setText("请先应用当前字段对应，再保存方案")
+            return
+        plan = self._plan()
+        if not plan["name"]:
+            self.status.setText("请填写方案名称")
+            return
+        if self.source_combo.currentData() == "bridge-context":
+            self.status.setText("当前候选行只在本次会话有效；请选可自动定位的业务来源后保存方案")
+            return
+
+        def work():
+            saved = service.save_plan(plan)
+            return saved, service.list_plans()
+
+        def done(result):
+            saved, self._plans = result
+            self._fill_plans(saved.get("id") or "")
+            self.status.setText("校对方案已保存；只保存规则，不保存来源数据或登录信息")
+
+        self._run(work, done, "正在保存校对方案…")
+
+    def _delete_plan(self):
+        if self._business_request is not None:
+            return
+        plan = self.plan_combo.currentData() or {}
+        if not plan.get("id"):
+            return
+        if QMessageBox.question(self, "删除校对方案", f"删除“{plan.get('name') or plan['id']}”的校对规则？",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+
+        def work():
+            service.delete_plan(plan["id"])
+            return service.list_plans()
+
+        def done(plans):
+            self._plans = plans
+            self._fill_plans()
+            self.plan_name.clear()
+            self._invalidate("校对方案已删除")
+
+        self._run(work, done, "正在删除校对方案…")
+
+    def _attachment_targets(self):
+        return {"cover": self.cover_combo.currentData() or "",
+                "comment": self.comment_combo.currentData() or ""}
+
+    def _fill_attachment_fields(self, selected):
+        for role, combo in (("cover", self.cover_combo), ("comment", self.comment_combo)):
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem("不写入", "")
+            for field in (self.target_combo.currentData() or {}).get("columns") or []:
+                if int(field.get("fieldType") or 0) == 5:
+                    fid = field.get("fieldID") or field.get("id")
+                    combo.addItem(f"{field.get('fieldTitle') or field.get('name') or fid} [{fid}]", fid)
+            wanted = str((selected or {}).get(role) or "")
+            index = combo.findData(wanted)
+            if wanted and index < 0:
+                combo.addItem(f"原字段已失效 [{wanted}]", wanted)
+                index = combo.count() - 1
+            combo.setCurrentIndex(max(0, index))
+            combo.blockSignals(False)
+        self._refresh_attachment_summary()
+
+    def _refresh_attachment_summary(self):
+        summaries = []
+        for role, label, combo in (("cover", "封面图", self.cover_combo),
+                                   ("comment", "评论区图片", self.comment_combo)):
+            files = [image for record in (self._business_request or {}).get("records") or []
+                     for image in (record.get("attachments") or {}).get(role) or []]
+            names = [str(item.get("name") or "未命名图片") for item in files]
+            selected = bool(combo.currentData())
+            summaries.append(f"{label}：来源 {len(files)} 张 / 本次写入 {len(files) if selected else 0} 张")
+            combo.setToolTip(f"{combo.currentText()}\n{label}共 {len(files)} 张"
+                             + ("\n" + "\n".join(names) if names else ""))
+        self.attachment_info.setText("；".join(summaries))
+        self.attachment_info.setToolTip("\n\n".join(
+            combo.toolTip() for combo in (self.cover_combo, self.comment_combo)))
+
+    def _attachment_changed(self, *_args):
+        if self._loading:
+            return
+        self._refresh_attachment_summary()
+        self._invalidate("附件对应已变化，请重新校对")
+
+    def clear_business_context(self):
+        """返回普通校对入口时，恢复目录与来源控件。"""
+        if self._business_request is None:
+            return True
+        if self._busy:
+            self.status.setText("已有校对任务，请先取消或等待任务完成后切换来源")
+            return False
+        if not self._allow_mapping_navigation():
+            return False
+        self.page.invalidate_proofread_handoff(self._business_request["request_id"])
+        self._business_request = None
+        self._fill_row_policy()
+        self._pending_target_field = None
+        self._context_target = self._context_dataset = self._pending_plan = None
+        self._targets, self._datasets, self._fields, self._bindings = [], [], [], {}
+        self._default_state = None
+        self._loading = True
+        for combo in (self.source_combo, self.dataset_combo, self.target_combo,
+                      self.row_name_combo, self.match_combo):
+            combo.clear()
+        self._fill_plans()
+        self.plan_name.clear()
+        self.target_check.setChecked(False)
+        self._loading = False
+        self.attachment_row.hide()
+        self.attachment_info.hide()
+        self._sync_mode_controls()
+        self._invalidate("已返回普通校对来源")
+        self._render_bindings()
+        return True
+
+    def set_business_context(self, request):
+        """接收已冻结的业务上传请求，不重新生成旧字段对应。"""
+        if self._busy or self._closed:
+            self.status.setText("已有校对任务，请先取消或等待任务完成后重新进入")
+            return False
+        if (not isinstance(request, dict) or request.get("kind") != business.KIND
+                or not request.get("request_id") or not isinstance(request.get("dataset"), dict)
+                or not isinstance(request.get("plan"), dict) or not isinstance(request.get("target"), dict)):
+            self.status.setText("业务校对请求不完整，请从原功能重新进入")
+            return False
+        if not self._allow_mapping_navigation():
+            return False
+        if self._business_request is not None:
+            self.page.invalidate_proofread_handoff(self._business_request["request_id"])
+        self._business_request = frozen = copy.deepcopy(request)
+        self._pending_target_field = None
+        dataset, target, plan = frozen["dataset"], frozen["target"], frozen["plan"]
+        self._context_target = self._context_dataset = self._pending_plan = None
+        self._datasets, self._targets, self._fields, self._bindings = [dataset], [target], [], {}
+        self._default_state = None
+        self._loading = True
+        self.plan_combo.clear()
+        self.plan_combo.addItem("本次业务校对", None)
+        self.plan_name.setText(plan.get("name") or "本次业务校对")
+        self.source_combo.clear()
+        self.source_combo.addItem(dataset.get("source_name") or frozen.get("source") or "本次业务来源",
+                                  dataset.get("source_id") or "business_upload")
+        self.dataset_combo.clear()
+        self.dataset_combo.addItem(
+            f"{dataset.get('name') or '本次业务记录'} · {len(dataset.get('rows') or [])} 行", dataset)
+        self.target_combo.clear()
+        self.target_combo.addItem(
+            f"{target.get('doc_name') or target.get('doc_key')} · "
+            f"{target.get('tab_name') or '未命名表'} [{target.get('tab_id')}]", target)
+        self.target_check.setChecked(False)
+        self.row_name_combo.clear()
+        self._fill_match_fields()
+        self._target_caption()
+        self._fill_attachment_fields(frozen.get("attachment_targets") or {})
+        self.source_path.setText(
+            f"左侧功能位置：{dataset.get('function_path') or '业务上传入口'}"
+            f"\n来源：{dataset.get('source_name') or frozen.get('source') or '本次业务来源'}"
+            f" · {len(dataset.get('rows') or [])} 行 · 本次记录和目标表已固定")
+        self.source_path.setToolTip("字段与规则可调整；如需重选业务记录，请回到来源功能重新准备")
+        self._loading = False
+        self.attachment_row.show()
+        self.attachment_info.show()
+        self._sync_mode_controls()
+        self._invalidate("正在整理本次业务来源字段")
+        self._render_bindings()
+
+        def done(fields):
+            self._loading = True
+            self._fill_source_fields(fields)
+            self._apply_rule_plan(plan, is_default=True)
+            self._loading = False
+            self._binding_page = 1
+            self._render_bindings()
+            self.status.setText(
+                f"本次业务已读取：{len(dataset.get('rows') or [])} 行，{len(fields)} 个字段；"
+                "请确认目标表并校对字段、行对应及附件计划")
+            self._update_buttons()
+
+        return self._run(lambda: service.fields(dataset, cancel=self._cancel.is_set),
+                         done, "正在整理冻结来源字段，不重新读取旧对应…")
+
+    def set_document_context(self, doc, tab_id=""):
+        """普通入口沿用主页面文档；不把目录首项当作用户选择。"""
+        doc = doc or {}
+        key = str(doc.get("key") or doc.get("doc_key") or "")
+        if not key:
+            self.status.setText("主页面尚未选择腾讯文档，请先选择需要校对的文档")
+            return False
+        tab_id = str(tab_id or "")
+        same_document = self._document_context.get("doc_key") == key
+        current = self.target_combo.currentData() or {}
+        ordinary = self._business_request is None and self._context_dataset is None
+        if (same_document and ordinary and self._catalog
+                and (not tab_id or current.get("tab_id") == tab_id)):
+            return True
+        if self._busy:
+            self.status.setText("已有校对任务，请先取消或等待完成后再切换目标文档")
+            return False
+        if self._business_request is None and not self._allow_mapping_navigation():
+            return False
+        if not self.clear_business_context():
+            return False
+        self._document_context = {"doc_key": key,
+                                  "doc_name": str(doc.get("name") or doc.get("doc_name") or key),
+                                  "tab_id": tab_id}
+        self._context_target = self._context_dataset = self._pending_plan = None
+        self.plan_combo.blockSignals(True)
+        self.plan_combo.setCurrentIndex(0)
+        self.plan_combo.blockSignals(False)
+        self.plan_name.clear()
+        # Only an explicit, current-page tab may preselect a child table.
+        self._loading = True
+        self.target_combo.setCurrentIndex(-1)
+        self._loading = False
+        self.refresh()
+        return True
+
+    def set_context(self, target, rows, evidence=None):
+        """接受中间层内存候选行，不要求用户导出再选择文件。"""
+        if self._busy:
+            self.status.setText("已有读取任务，请先取消或等待读取完成后重新进入校对")
+            return False
+        if self._business_request is None and not self._allow_mapping_navigation():
+            return False
+        if not self.clear_business_context():
+            return False
+        self._context_target = dict(target or {})
+        self._document_context = {key: self._context_target.get(key) or ""
+                                  for key in ("doc_key", "doc_name", "tab_id")}
+        self.plan_combo.blockSignals(True)
+        self.plan_combo.setCurrentIndex(0)
+        self.plan_combo.blockSignals(False)
+        self._context_dataset = {
+            "id": "bridge-context", "name": "当前中间层候选行",
+            "source_id": "bridge-context",
+            "source_name": self._context_target.get("source_name") or "腾讯文档中间层",
+            "function_path": self._context_target.get("function_path") or "腾讯文档 → 中间层同步",
+            "format": "memory",
+            "status": "会话数据", "message": "使用当前候选行",
+            "rows": copy.deepcopy(rows or []), "evidence": copy.deepcopy(evidence or []),
+        }
+        self.source_combo.blockSignals(True)
+        index = self.source_combo.findData("bridge-context")
+        if index < 0:
+            self.source_combo.addItem("当前中间层候选行", "bridge-context")
+            index = self.source_combo.count() - 1
+        self.source_combo.setCurrentIndex(index)
+        self.source_combo.blockSignals(False)
+        self._loading = True
+        self.target_check.setChecked(False)
+        self._select_target(self._context_target)
+        self._loading = False
+        self._pending_plan = None
+        if (not self._targets or any(item.get("doc_key") != self._document_context["doc_key"]
+                                     for item in self._targets)
+                or not any((item.get("doc_key"), item.get("tab_id")) ==
+                           (self._context_target.get("doc_key"), self._context_target.get("tab_id"))
+                           for item in self._targets)):
+            self.refresh()
+        else:
+            self._load_source()
+        return True
+
+    def shutdown(self):
+        self._closed = True
+        self._cancel.set()

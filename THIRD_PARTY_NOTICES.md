@@ -1,0 +1,163 @@
+# 第三方组件与来源声明
+
+FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开发与分发过程中使用了下列第三方组件。
+各组件的著作权归其各自作者所有，本项目按其原始许可证使用，不改变其授权条件。
+
+本文件随 `LICENSE`（GPL-3.0）一并生效，是分发本项目的必要组成部分。
+
+---
+
+## 一、运行时依赖（随发布包分发）
+
+下表保留源码兼容范围。2026-11-30 新增 requirements.lock.cp312-win_amd64.txt，固定 CPython 3.12 / Windows AMD64 的运行时版本及官方 wheel SHA-256（包括 Pillow 13.0.0）；自动依赖安装与标准构建消费该锁。同日后续已在独立 venv 中真实离线安装全部57包并通过基础导入/最小运行验证，宿主环境未安装或升级，未生成发行包；其它平台、全部原生功能及构建工具链仍未完成审查。固定 wheel 中有53个的.dist-info包含LICENSE/NOTICE类文件，此清单不等于完整许可审查；分发前仍须逐包核对并保留对应版本的许可证与 NOTICE。
+
+| 组件 | 版本要求 | 许可证 | 项目地址 |
+|---|---|---|---|
+| PySide6 / Essentials / Addons / shiboken6（含 Qt 6 运行库） | 源码 >= 6.5.0；本次固定 6.11.2 | wheel 元数据：LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only；实际 Qt 模块及内嵌组件另核，分发审查未完成 | <https://code.qt.io/cgit/pyside/pyside-setup.git> |
+| mutagen | >= 1.46.0 | **GPL-2.0-or-later** | <https://github.com/quodlibet/mutagen> |
+| httpx | >= 0.27.0 | BSD-3-Clause | <https://github.com/encode/httpx> |
+| requests | >= 2.28.0 | Apache-2.0 | <https://github.com/psf/requests> |
+| pydantic / pydantic-core | >= 2.0.0 | MIT | <https://github.com/pydantic/pydantic> |
+| cryptography | >= 40.0.0 | Apache-2.0 OR BSD-3-Clause | <https://github.com/pyca/cryptography> |
+| pycryptodome | 最新 | BSD-2-Clause（部分为公有领域） | <https://github.com/Legrandin/pycryptodome> |
+| pyzipper（证书证据 AES ZIP） | == 0.4.0 | MIT（并保留 Python 标准库来源许可） | <https://github.com/danifus/pyzipper> |
+| pycryptodomex（pyzipper 加密后端，`Cryptodome` 命名空间） | == 3.24.2 | BSD-2-Clause（部分为公有领域） | <https://github.com/Legrandin/pycryptodome> |
+| openpyxl | >= 3.1.0 | MIT | <https://foss.heptapod.net/openpyxl/openpyxl> |
+| Pillow | >= 10.0.0 | MIT-CMU (HPND) | <https://github.com/python-pillow/Pillow> |
+| pillow-heif | 源码 >= 0.13.0；本次固定 wheel 1.7.0 | 源码 BSD-3-Clause；固定 wheel 的 LICENSES_bundled.txt 声明 binary wheels 为 GPLv2，另列 LGPLv3 / MinGW 等；不能以源码许可概括二进制 | <https://github.com/bigcat88/pillow_heif> |
+| numpy | 源码 >= 1.24.0；本次固定 2.5.4 | wheel 元数据：BSD-3-Clause AND 0BSD AND MIT AND Zlib AND CC0-1.0；内嵌声明另核 | <https://github.com/numpy/numpy> |
+| qrcode | >= 8.0 | BSD-3-Clause | <https://github.com/lincolnloop/python-qrcode> |
+| rich | >= 13.0.0 | MIT | <https://github.com/Textualize/rich> |
+| beautifulsoup4 | 最新 | MIT | <https://code.launchpad.net/beautifulsoup> |
+| lxml | 最新 | BSD-3-Clause | <https://github.com/lxml/lxml> |
+| playwright | >= 1.40.0（可选） | Apache-2.0 | <https://github.com/microsoft/playwright-python> |
+| onnxruntime | >= 1.17.0（可选） | MIT | <https://github.com/microsoft/onnxruntime> |
+| 7-Zip（内置 `7z.exe` / `7z.dll`） | 26.06 | LGPL-2.1-or-later（含 unRAR 限制条款） | <https://www.7-zip.org/> |
+| PyYAML | >= 6.0 | MIT | <https://github.com/yaml/pyyaml> |
+| PyMuPDF | 本次固定 2.0 | wheel 的 License 与 COPYING 声明为 GNU AFFERO GPL 3.0 或 Artifex Commercial；未推定商业授权，分发条件未核定 | 以固定 wheel METADATA / COPYING 为本次证据，见下方清单 |
+| pymupdf-layout / pymupdf4llm | 本次固定 2.0 | 本次两个 wheel 仅有元数据且未声明许可；不得套用旧版本代码/许可，分发依据待核 | 以固定 wheel METADATA 为本次证据，见下方清单 |
+
+固定 57 包的逐项声明、wheel 与 METADATA 摘要、114 个声明关联文件路径/长度/SHA-256，见 [固定生产 wheel 许可证据清单](Progress/security/2026-11-30_locked-wheel-license-inventory.md)。本批重新验证全部固定 wheel；54 包内发现候选文件（53 包在 .dist-info 内），88 条 License-File 均有对应文件。候选数量不等于完整许可覆盖，包级 MIT/BSD 不概括原生/内嵌组件。pillow-heif、PyMuPDF、Qt、flatbuffers、占位包和内嵌第三方声明共六组未决项详见清单；本文件不是发布放行或已履行全部义务的证明。
+
+2026-11-30 后续 SEC-14 修复已将 certifi 固定为 2026.11.20（MPL-2.0）、soupsieve 固定为 4.1.3（MIT）、urllib3 固定为 2.8.0（MIT），三份官方 wheel 的许可文件内容摘要与旧固定版相同；当前 57 包声明及更新证据见 [SEC-14 复查](Progress/security/2026-11-30_sec14-review.md)。同版本 Qt 的 LGPL3/GPL3 以及 flatbuffers 的 Apache2 全文已从可信上游取得，实际产物保留仍待验收。pillow-heif 随包汇总列 x265 4.2 / libde265 1.1.2，但本次实际加载为 4.3+1-e9b8812 / 1.1.1，源码与二进制对应仍未闭环；不据此宣称整体许可兼容或可发布。
+
+### 关于 mutagen 与 GPL-3.0
+
+`mutagen` 以 GPL-2.0-or-later 授权，是**本项目整体采用 GPL-3.0 的直接原因**。两者兼容
+（GPL-2.0-or-later 允许选择后续版本）。这只说明本项目选择 GPL-3.0 的历史依据，不能据此替代其余依赖、具体二进制和实际分发材料的逐项审查。
+
+### 关于 PySide6 与 LGPL-3.0
+
+本次四个 6.11.2 wheel 的许可表达式见上表；各包只找到 LicenseRef-Qt-Commercial.txt
+这一单独许可文件候选，文件内容为商业许可说明，不能替代开源许可全文与实际模块的第三方声明。
+本项目声明 GPL-3.0 不证明对应源码、许可保留、库替换等分发条件已落实；本批未构建或检查实际发行包，不能声称已完整覆盖全部义务或已验证库未经修改。
+
+### 关于内置 7-Zip
+
+- 文件：`src/toolbox/bin/7z.exe`、`src/toolbox/bin/7z.dll`，许可证原文见同目录 `7-Zip-License.txt`。
+- 版本与来源：7-Zip 26.06 x64 官方发行版，未修改二进制内容。
+- 许可证：主要部分按 **GNU LGPL-2.1-or-later** 分发；其中 unRAR 代码带有额外限制
+  （仅可用于解压 RAR，不得用于开发 RAR 压缩程序），本项目只调用其解压能力。
+- 用途：网盘下载完成后的可选解压，以及项目内的压缩包处理；发布包通过 `build.py`
+  的 `ADD_DATA` 一并携带，未改变其授权条件。
+
+---
+
+## 二、外部程序（不在本仓库内分发）
+
+当前下载器固定使用 gyan.dev FFmpeg 9.1 essentials、ModelScope 的固定转写程序/模型修订，以及 mihomo v1.19.34 官方 ZIP，具体 URL、长度与摘要见 component_assets.py 及 proxy/install.py。固定摘要只证明与选定发行文件一致，不替代该二进制及其依赖的许可审查；转写可执行文件的完整依赖/许可审查仍未闭环。CLIP、独立 headless shell 自动下载及 FULL 收集/构建因完整可信清单尚未验收而明确停止；不再默认复制宿主程序和浏览器缓存进入 FULL。用户主动选择的外部工具/模型仍是单独的来源边界。
+
+| 程序 | 说明 |
+|---|---|
+| **FFmpeg / ffprobe** | 视频转换、切割、合并、抽帧、元数据写入均调用用户本机已有的 FFmpeg。本项目不打包、不附带其二进制，用户需自行安装并遵守其许可证。若使用 `--enable-gpl` 构建版本，其 GPL 义务由使用者自行承担；建议使用 LGPL 构建版。 |
+| **faster-whisper** | 可选的字幕转写后端，由用户自行安装，本项目不随包分发。 |
+| **CLIP 图像编码器（ONNX）** | 资产页「图识别（以图搜图）」的可选本地模型，由用户自行下载，本项目不随包分发；模型许可证以下载来源的发布页为准（推荐 Xenova/clip-vit-base-patch32，其来源模型为 MIT）。 |
+| **必剪 / 剪映** | 字幕转换通过其公开接口调用，不包含任何其客户端代码或资源。 |
+| **mihomo（Clash Meta）内核** | 「网络代理」页的内置代理内核，可选组件，由用户在该页或全局设置中自行下载，本项目不随仓库分发其二进制。内核按 **GPL-3.0** 授权，来源：<https://github.com/MetaCubeX/mihomo>。本项目只以其命令行方式启动并调用其本地控制接口，未修改内核代码；分发该二进制时须同时提供其对应源码与许可证。节点（提供商）内容由用户自行提供，与本项目无关。 |
+| **llama.cpp（本地总结 CPU / Vulkan GPU 引擎）** | 可选的本地文本推理组件，固定官方版本 **b12758**，用户在全局设置中按需下载 CPU 或 Vulkan GPU 模块，标准版与 FULL 安装包均不内置。来源：<https://github.com/ggml-org/llama.cpp/releases/tag/b12758>；核心项目许可证为 **MIT**，原文：<https://github.com/ggml-org/llama.cpp/blob/b12758/LICENSE>。本项目只调用未修改的独立程序及本机接口，不引入 `llama-cpp-python`；下载组件必须保留其随附的 LICENSE、NOTICE 与第三方声明，Vulkan 等第三方库/驱动仍按各自许可证使用，不将核心 MIT 声明当作其全部依赖的统一许可。 |
+| **本地总结 GGUF 模型** | 与推理引擎分开配置，由用户按需下载或选择自行持有的本地文件，标准版与 FULL 均不附带。每个模型的许可、适用条件与来源以对应发布者的模型卡和 LICENSE 为准；GGUF 文件格式不改变模型权重原有的许可条件，不能把 llama.cpp 的 MIT 许可延伸到模型权重。 |
+
+---
+
+## 三、已并入本项目的第三方代码
+
+### Unlock Music（音乐解锁）
+
+- 项目地址：<https://git.unlock-music.dev/um/web>（原 GitHub 仓库已于 2022 年因 DMCA 投诉下架）
+- 许可证：**MIT**
+- 许可证原文：<https://git.unlock-music.dev/um/web/src/branch/master/LICENSE>
+- 引用范围：`src/music_unlock.py`（全格式解密算法移植）与 `src/toolbox/_unlock_keys.json`（密钥表）
+- 说明：本项目将 Unlock Music 的 TypeScript 解密算法移植为 Python，覆盖 ncm / qmc / mflac / mgg / kgm / kwm / xm / tm / x2m 等格式。MIT 与 GPL-3.0 兼容，此处保留其原始版权声明。
+
+```
+MIT License
+
+Copyright (c) Unlock Music contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+> 提示：该算法的用途受《中华人民共和国著作权法》关于「规避技术措施」条款的约束。本项目仅在
+> 用户对**自己合法持有**的音频文件做格式恢复时提供便利，不提供任何内容分发能力。
+
+---
+
+## 四、参考与致谢（未复制源代码）
+
+| 来源 | 用途 | 说明 |
+|---|---|---|
+| **dycast**（<https://github.com/skmcj/dycast>） | 抖音直播弹幕 | 仅参考其记录的 protobuf **字段号**（通信协议的事实性信息），解析逻辑为独立实现，未复制其源代码。原仓库未声明许可证，本项目与其无代码层面的派生关系。 |
+| **BililiveRecorder**（<https://github.com/Bililive/BililiveRecorder>，GPL-3.0） | 录播录制 | 参考其 FLV 流式转存与弹幕 XML 格式的设计思路，未复制其 C# 源代码。 |
+| **video-parser** | 多平台视频解析 | 参考多平台解析的整体思路，具体实现为本项目独立编写。 |
+
+如后续引入其他开源实现，须在此登记来源、许可证与引用范围。
+
+---
+
+## 五、构建工具链
+
+| 工具 | 许可证 | 说明 |
+|---|---|---|
+| PyInstaller | GPL-2.0-with-exception | 其许可证附带例外条款，明确允许用其打包任意许可的应用程序，不影响本项目的 GPL-3.0 授权。 |
+
+---
+
+## 六、本项目自身的许可
+
+- 许可证：**GNU General Public License v3.0**，全文见根目录 `LICENSE`。
+- 著作权人：歆慕（XINMU）及本项目贡献者。
+- 项目地址：<https://github.com/FmjjTool/FMJJRecordedBroadcast>
+
+在遵守 GPL-3.0 的前提下，你可以自由使用、修改和再分发本项目。再分发时须保留本文件与
+`LICENSE`，并在修改过的文件中注明修改内容与日期。
+
+---
+
+## 七、免责声明
+
+本项目为粉丝向的数据归档与录播后期辅助工具，仅供个人学习、研究与内容整理使用。
+
+- 使用者应遵守所访问平台的用户协议、robots 协议及所在地法律法规，不得用于批量抓取、
+  商业分发或其他侵害第三方权益的用途。
+- 本项目不提供、不存储任何账号凭据；所有登录态由使用者在本地自行配置并保管。
+- 因使用本项目产生的任何法律风险与后果，由使用者自行承担。
+
+---
+
+最后更新：2026-11-30
