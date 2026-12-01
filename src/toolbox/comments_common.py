@@ -14,6 +14,10 @@ from pathlib import Path
 
 import requests
 
+from toolbox.output_privacy import (
+    MAX_TEXT_BYTES, PrivacyError, clean_text, public_payload,
+)
+
 
 def _http_img(be, url: str):
     """下载并打开图片；失败返回 None。"""
@@ -64,6 +68,61 @@ def filter_comments(be, comments: list, keyword: str = "", user: str = "",
 
 # ==================== 保存原始数据 ====================
 
+def _raw_text_data(be, comments):
+    """Validate both text products before any directory, request or file write.
+
+    Images keep the original in-memory URLs: filtering a downloadable JSON copy
+    must not silently remove parameters required by the existing downloader.
+    This text preflight is not an image, network or historical-disk budget.
+    """
+    try:
+        if type(comments) is not list:
+            raise PrivacyError("评论文本导出格式或资源限制校验失败")
+        safe = public_payload(comments)
+        encoded = bytearray()
+        for fragment in json.JSONEncoder(ensure_ascii=False, allow_nan=False,
+                                         indent=2).iterencode(safe):
+            if len(fragment) > MAX_TEXT_BYTES - len(encoded):
+                raise PrivacyError("评论文本导出格式或资源限制校验失败")
+            chunk = fragment.encode("utf-8")
+            if len(chunk) > MAX_TEXT_BYTES - len(encoded):
+                raise PrivacyError("评论文本导出格式或资源限制校验失败")
+            encoded.extend(chunk)
+        raw_json = encoded.decode("utf-8")
+        # A registered secret may span JSON punctuation rather than one value.
+        # Reject instead of replacing the document with invalid JSON.
+        if clean_text(raw_json) != raw_json:
+            raise PrivacyError("评论文本导出格式或资源限制校验失败")
+        lines, jobs = [], []
+        text_bytes = 0
+        for comment in comments:
+            user = clean_text(be.comment_user(comment))
+            text = clean_text(be.comment_text(comment)).replace("\n", " ")
+            line = clean_text(f"[{user}] {text}")
+            text_bytes += len(line.encode("utf-8")) + 1
+            if text_bytes > MAX_TEXT_BYTES:
+                raise PrivacyError("评论文本导出格式或资源限制校验失败")
+            lines.append(line)
+            for url in be.image_urls(comment):
+                if type(url) is not str or len(url) > MAX_TEXT_BYTES:
+                    raise PrivacyError("评论文本导出格式或资源限制校验失败")
+                ext = ".jpg"
+                match = re.search(r"\.(jpe?g|png|webp|gif)(?:[?~]|$)", url, re.I)
+                if match:
+                    ext = "." + match.group(1).lower()
+                jobs.append((url, f"img_{len(jobs) + 1:03d}{ext}"))
+        # Success count cannot need more digits than the planned image count.
+        _raw_text_summary(lines, len(comments), len(jobs), len(jobs))
+        return raw_json, lines, jobs
+    except Exception:
+        raise PrivacyError("评论文本导出格式或资源限制校验失败") from None
+
+
+def _raw_text_summary(lines, comments, images, downloaded):
+    return clean_text("\n".join(lines) +
+                      f"\n\n共 {comments} 条评论，{images} 张图片，成功下载 {downloaded} 张")
+
+
 def save_raw(be, comments: list, out_dir: Path, progress=None,
              task_event=None, threads: int = 4) -> dict:
     """保存原始数据：comments.json / comments.txt / images/。返回统计。
@@ -71,22 +130,11 @@ def save_raw(be, comments: list, out_dir: Path, progress=None,
     评论图片并发下载（threads 控制并发数）；task_event 可选 → 下载浮窗
     进度（plan/start/done 协议，与 DownloadPanel 一致，任意线程可调）。
     """
+    raw_json, lines, planned = _raw_text_data(be, comments)
+    jobs = [(url, out_dir / "images" / name) for url, name in planned]
     (out_dir / "images").mkdir(parents=True, exist_ok=True)
     (out_dir / "comments.json").write_text(
-        json.dumps(comments, ensure_ascii=False, indent=2), encoding="utf-8")
-
-    lines, jobs = [], []  # jobs: (url, 落盘路径)
-    for c in comments:
-        user = be.comment_user(c)
-        text = be.comment_text(c).replace("\n", " ")
-        lines.append(f"[{user}] {text}")
-        for u in be.image_urls(c):
-            ext = ".jpg"
-            m = re.search(r"\.(jpe?g|png|webp|gif)(?:[?~]|$)", u, re.I)
-            if m:
-                ext = "." + m.group(1).lower()
-            path = out_dir / "images" / f"img_{len(jobs) + 1:03d}{ext}"
-            jobs.append((u, path))
+        raw_json, encoding="utf-8", newline="")
     n_img = len(jobs)
 
     def _evt(*event):
@@ -130,8 +178,8 @@ def save_raw(be, comments: list, out_dir: Path, progress=None,
                 progress(f"图片 {n_dl}/{i + 1}", i + 1, n_img)
 
     (out_dir / "comments.txt").write_text(
-        "\n".join(lines) + f"\n\n共 {len(comments)} 条评论，{n_img} 张图片，成功下载 {n_dl} 张",
-        encoding="utf-8")
+        _raw_text_summary(lines, len(comments), n_img, n_dl),
+        encoding="utf-8", newline="")
     return {"comments": len(comments), "images": n_img, "downloaded": n_dl}
 
 
