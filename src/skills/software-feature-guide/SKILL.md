@@ -19,8 +19,9 @@ description: "软件页面功能与使用说明。用于功能介绍、页面说
 1. 先用下面索引定位具体页面，只完整读取相应的 Markdown；跨页任务再读取相关页。
 2. 涉及页签命名、表格通用操作时读取 [通用页面说明](references/common.md)。
 3. 询问 WebUI 能力先读 [WebUI 服务与页面索引](references/webui.md)，再读其列出的对应 Web 页面，不默认展开全部 Web 功能。
-4. 腾讯文档写入先完整读 [范围约束](../tcdoc-sync-scope/SKILL.md)。页面内历史实现说明不能扩张当前两表白名单。
-5. 本 skill 目录整体导出即可携带全部页面说明；本 skill 的名称、入口路径与 ID 保持不变。
+4. 询问 HTTP API、鉴权、任务下载或后续 API 层设计先读 [WebUI API 接口参考](references/webui-api.md)，它记录现有路由基线和未版本化边界。
+5. 腾讯文档写入先完整读 [范围约束](../tcdoc-sync-scope/SKILL.md)。页面内历史实现说明不能扩张当前两表白名单。
+6. 本 skill 目录整体导出即可携带全部页面说明；本 skill 的名称、入口路径与 ID 保持不变。
 
 ## 页面索引
 
@@ -67,10 +68,11 @@ description: "软件页面功能与使用说明。用于功能介绍、页面说
 | [定时任务](references/scheduled-tasks.md) | `src/gui_qt/pages/tasks.py` | 统一计划任务设置、安装与删除；[静默执行与统一命令](references/scheduled-task-execution.md) |
 | [全局设置与后台运行](references/global-settings.md) | `src/gui_qt/pages/settings.py` | 目录、备份恢复、主题、依赖组件、更新与后台模式 |
 | [WebUI 独立服务](references/webui.md) | `src/toolbox/webui/` | 服务访问与按页面能力索引 |
+| [WebUI API 接口参考](references/webui-api.md) | `src/toolbox/webui/app.py`、`server.py` | HTTP 路由、鉴权、通用响应与后续版本化 API 层基线 |
 
 ## 维护约定
 
 -   页面新增或调整功能时，先改代码，再更新本 skill 对应 references 页面；不在页面重新加入功能介绍控件。
 -   页面顶端不显示页面标题与说明文字，页面身份由顶栏和侧栏提供；功能说明只在本 skill 维护。
 -   新增或调整页面交互（弹窗形态、空态、进度与取消、分页、按钮文案）时，同步核对 [ui-visual-spec](../ui-visual-spec/SKILL.md) 的交互与反馈分支；外观与布局按同一主入口的屏幕视觉分支核对。功能说明仍写在本 skill，不把交互规范复制进功能章节。
--   本文档不构成录播八模块、Cookie 数据、腾讯文档写入范围的改动授权。
+-   本文档不构成录播八模块、Cookie 数据、腾讯文档写入范围的改动授权。\n\n

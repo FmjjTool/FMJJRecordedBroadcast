@@ -1,0 +1,577 @@
+# WebUI API 接口参考（现状基线）
+
+> 更新时间：2026-12-01（北京时间）
+> 适用代码：src/toolbox/webui/
+> 文档性质：现有 WebUI HTTP 接口的统一目录与调用约定；尚未承诺为对外稳定 API，也不代表所有接口都适合直接开放到公网。
+
+## 1. 当前结论
+
+软件已经有一个独立的、与 Qt 解耦的 HTTP WebUI 服务。路由集中装配在 src/toolbox/webui/app.py，底层服务、鉴权、会话、TLS、请求限制和响应过滤在 src/toolbox/webui/server.py。本文件把这些现有能力整理成一个统一入口，供后续 API 层冻结范围、设计版本和生成 OpenAPI 规范。
+
+当前路由仍是未版本化的 /api/...，请求体和响应 DTO 主要由服务实现约束，尚未有完整的机器可读 schema。因此本目录可用于现状盘点和联调，不能直接当作长期兼容承诺。
+
+## 2. 连接与安全约定
+
+| 项目 | 当前行为 |
+| --- | --- |
+| 默认服务 | python main.py --webui --webui-port 8765；默认监听 127.0.0.1。实际端口以启动参数和设置页返回为准。 |
+| 回环 HTTP | 明文 HTTP 只允许回环 Host；不能用 Forwarded / X-Forwarded-* 头伪造远程 HTTPS。 |
+| 非回环访问 | 必须使用原生 TLS；服务端要求 TLS 1.2+ 的证书配置，不能通过关闭证书校验绕过。 |
+| 主令牌 | 通过 X-WebUI-Token 请求头传递。查询参数 token 是兼容旧地址的方式，后续公共 API 不建议继续使用。 |
+| 短期会话 | POST /api/auth/login 用主令牌换取内存会话票据，默认有效期 12 小时，服务重启失效。 |
+| 登出 | POST /api/auth/logout 撤销当前会话票据。 |
+| POST 来源校验 | 带 Origin 的 POST 必须与当前服务的 scheme 和 Host 完全一致；无 Origin 的调用仍需完成令牌鉴权。 |
+| 健康检查 | GET /api/health 可在未鉴权时返回基础健康状态；带 X-WebUI-Ready 时用于启动就绪挑战。 |
+
+### 鉴权示例
+
+请求头方式：
+
+    GET /api/dashboard/overview HTTP/1.1
+    Host: 127.0.0.1:8765
+    X-WebUI-Token: <主令牌>
+
+登录换取短期票据：
+
+    POST /api/auth/login HTTP/1.1
+    Host: 127.0.0.1:8765
+    Content-Type: application/json
+    Origin: http://127.0.0.1:8765
+
+    {"token":"<主令牌>"}
+
+成功响应形态为 {"ticket":"<短期票据>","expires_in":43200}；票据只保存在内存中，不写入配置文件。
+
+## 3. 通用请求与响应
+
+- GET 接口使用查询参数；POST 接口通常使用 JSON 请求体。字段名、值域和业务语义以对应 service / 用例实现为准。
+- 默认请求体上限为 2 MiB；个别导入接口在路由注册处提高了上限。JSON 深度、结构分隔符、并发连接数和请求读取时间均有限制。
+- 普通成功结果返回 JSON DTO。文件、图片、视频流和导出结果可能返回附件或字节流，不能假设所有接口都返回 JSON。
+- 错误通常返回对应 HTTP 状态码和 {"error":"面向用户的错误信息"}；错误文本不应包含令牌、Cookie、Authorization 头、签名 URL 或本地敏感路径。
+- 长任务通常先返回 {"job":"<12位小写十六进制ID>"}，再通过任务接口查询状态、下载产物或取消任务。
+
+### 长任务接口
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| GET | /api/jobs/{job_id} | 查询任务公开状态、进度、日志摘要和产物信息。 |
+| GET | /api/jobs/{job_id}/download | 下载已登记的任务产物；任务未完成、取消或产物不存在时拒绝。 |
+| POST | /api/jobs/{job_id}/cancel | 请求取消仍在运行的任务。取消是协作式的，不能当作立即终止底层 I/O 的保证。 |
+
+## 4. 路由索引
+
+下表由当前 app.py 的路由注册静态整理，并补充了服务端直接处理的认证路由和循环注册的动态路由。app.py 后续增删接口时，应在同一提交中更新本节。
+
+<!-- ROUTE_INDEX_START -->
+当前索引包含 321 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。
+
+### 账号配置（account-config）
+
+| 方法 | 路径 |
+| --- | --- |
+| POST | /api/account-config/account-groups |
+| POST | /api/account-config/add |
+| POST | /api/account-config/group-delete |
+| POST | /api/account-config/group-move |
+| POST | /api/account-config/group-save |
+| POST | /api/account-config/module |
+| POST | /api/account-config/move |
+| GET | /api/account-config/overview |
+| POST | /api/account-config/update |
+
+### 资产库（assets）
+
+| 方法 | 路径 |
+| --- | --- |
+| POST | /api/assets/db/delete |
+| GET | /api/assets/db/rows |
+| GET | /api/assets/db/tables |
+| POST | /api/assets/download |
+| GET | /api/assets/entries |
+| GET | /api/assets/entries-status |
+| POST | /api/assets/entries/refresh |
+| GET | /api/assets/entry |
+| GET | /api/assets/local/groups |
+| GET | /api/assets/local/preview |
+| POST | /api/assets/local/scan |
+| GET | /api/assets/local/stat |
+| GET | /api/assets/local/thumb |
+| POST | /api/assets/no-dl |
+| GET | /api/assets/offline/events |
+| POST | /api/assets/offline/search |
+| GET | /api/assets/summary |
+
+### 认证（auth）
+
+| 方法 | 路径 |
+| --- | --- |
+| POST | /api/auth/login |
+| POST | /api/auth/logout |
+
+### 证书（certificates）
+
+| 方法 | 路径 |
+| --- | --- |
+| POST | /api/certificates/evidence/cancel |
+| POST | /api/certificates/evidence/export |
+| POST | /api/certificates/evidence/prepare |
+| GET | /api/certificates/evidence/progress |
+| GET | /api/certificates/history |
+
+### 采集结果（collected）
+
+| 方法 | 路径 |
+| --- | --- |
+| POST | /api/collected/clear |
+| POST | /api/collected/delete |
+| POST | /api/collected/download |
+| POST | /api/collected/export |
+| GET | /api/collected/items |
+| GET | /api/collected/keys |
+| GET | /api/collected/overview |
+
+### 封面（cover）
+
+| 方法 | 路径 |
+| --- | --- |
+| POST | /api/cover/backfill/apply |
+| POST | /api/cover/backfill/preview |
+| GET | /api/cover/backfill/status |
+| POST | /api/cover/generate |
+| GET | /api/cover/overview |
+| POST | /api/cover/preview |
+
+### 工作台（dashboard）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/dashboard/overview |
+
+### 抖音指数（douyin-index）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/douyin-index |
+| POST | /api/douyin-index/fetch |
+| GET | /api/douyin-index/report |
+| POST | /api/douyin-index/search |
+
+### 粉丝群（fangroups）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/fangroups |
+| GET | /api/fangroups/avatar |
+| GET | /api/fangroups/history |
+| POST | /api/fangroups/query |
+
+### 文件时间（file-time）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/file-time |
+| POST | /api/file-time/apply |
+| POST | /api/file-time/preview |
+
+### 健康检查（health）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/health |
+
+### 媒体筛选（image-sorter）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/image-sorter |
+| POST | /api/image-sorter/delete |
+| POST | /api/image-sorter/duplicates |
+| POST | /api/image-sorter/md5-filter |
+| GET | /api/image-sorter/preview |
+| POST | /api/image-sorter/rename |
+| GET | /api/image-sorter/scan |
+| POST | /api/image-sorter/transfer |
+
+### 账号追踪（info-accounts）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/info-accounts |
+| POST | /api/info-accounts/collect |
+| POST | /api/info-accounts/parse |
+| POST | /api/info-accounts/settings |
+
+### 后台任务（jobs）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/jobs/{job_id} (12 lowercase hex characters) |
+| POST | /api/jobs/{job_id}/cancel (12 lowercase hex characters) |
+| GET | /api/jobs/{job_id}/download (12 lowercase hex characters) |
+
+### 直播总结（livestream-summary）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/livestream-summary |
+| GET | /api/livestream-summary/conversation |
+| GET | /api/livestream-summary/conversations |
+| GET | /api/livestream-summary/saved |
+
+### 资料站（localwiki）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/localwiki |
+
+### 模块（modules）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/modules |
+| GET | /api/modules/{key} (key matches [a-z_]+) |
+
+### 音乐下载（music-download）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/music-download |
+| GET | /api/music-download/qualities |
+
+### 歌单（music-playlist）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/music-playlist |
+| GET | /api/music-playlist/platforms |
+| GET | /api/music-playlist/report |
+| POST | /api/music-playlist/resume/apply |
+| GET | /api/music-playlist/resume/options |
+| POST | /api/music-playlist/resume/preview |
+
+### 音乐标签（music-tag）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/music-tag |
+| GET | /api/music-tag/detail |
+| POST | /api/music-tag/encoding-preview |
+| GET | /api/music-tag/encoding-profiles |
+| GET | /api/music-tag/history |
+| GET | /api/music-tag/match/options |
+| GET | /api/music-tag/picture |
+| GET | /api/music-tag/pictures |
+| GET | /api/music-tag/rename/options |
+| POST | /api/music-tag/unlock/candidates |
+| POST | /api/music-tag/unlock/decrypt |
+
+### 网络库（netdisk）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/netdisk |
+| POST | /api/netdisk/backup |
+| POST | /api/netdisk/cloud/download |
+| POST | /api/netdisk/cloud/list |
+| POST | /api/netdisk/mappings |
+| POST | /api/netdisk/mappings/delete |
+| POST | /api/netdisk/mappings/enabled |
+
+### 性能诊断（performance）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/performance |
+| GET | /api/performance/reports |
+| GET | /api/performance/reports/detail |
+| GET | /api/performance/reports/download |
+| POST | /api/performance/settings |
+
+### 投稿（publish）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/publish/categories |
+| GET | /api/publish/history |
+| POST | /api/publish/history/retry |
+| GET | /api/publish/overview |
+| POST | /api/publish/precheck |
+| GET | /api/publish/templates |
+| POST | /api/publish/templates |
+| POST | /api/publish/upload |
+
+### 直播录制（record）
+
+| 方法 | 路径 |
+| --- | --- |
+| POST | /api/record/add |
+| GET | /api/record/bridge |
+| POST | /api/record/control |
+| POST | /api/record/import |
+| POST | /api/record/inspect |
+| GET | /api/record/overview |
+| POST | /api/record/repair |
+| GET | /api/record/repair/sources |
+
+### 批量改名（rename-batch）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/rename-batch |
+| POST | /api/rename-batch/execute |
+| POST | /api/rename-batch/preview |
+
+### 系统（system）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/system |
+| GET | /api/system/deps |
+| POST | /api/system/deps/install |
+| POST | /api/system/dirs |
+| GET | /api/system/llm |
+| GET | /api/system/llm/sources |
+| POST | /api/system/llm/{action} (install-runtime, download-model, import-model, remove-runtime, remove-model) |
+| GET | /api/system/settings |
+| POST | /api/system/theme |
+
+### 定时任务（tasks）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/tasks |
+| POST | /api/tasks/install |
+| GET | /api/tasks/schedule |
+| POST | /api/tasks/uninstall |
+
+### 腾讯文档（tcdoc）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/tcdoc/body |
+| POST | /api/tcdoc/body/fetch |
+| GET | /api/tcdoc/body/image |
+| GET | /api/tcdoc/bridge |
+| GET | /api/tcdoc/bridge/events |
+| POST | /api/tcdoc/bridge/manual/schema |
+| POST | /api/tcdoc/bridge/manual/tsv |
+| POST | /api/tcdoc/bridge/options |
+| POST | /api/tcdoc/bridge/playlist |
+| POST | /api/tcdoc/bridge/preview |
+| POST | /api/tcdoc/bridge/refresh |
+| POST | /api/tcdoc/bridge/upload |
+| POST | /api/tcdoc/collect |
+| GET | /api/tcdoc/data-protection |
+| POST | /api/tcdoc/data-protection |
+| GET | /api/tcdoc/documents |
+| POST | /api/tcdoc/documents/add |
+| POST | /api/tcdoc/documents/remove |
+| POST | /api/tcdoc/documents/update |
+| POST | /api/tcdoc/edit/delete |
+| POST | /api/tcdoc/edit/preview |
+| GET | /api/tcdoc/edit/status |
+| POST | /api/tcdoc/edit/update |
+| GET | /api/tcdoc/mapping/cloud/rows |
+| POST | /api/tcdoc/mapping/cloud/{action} (schema, refresh, preview, apply) |
+| POST | /api/tcdoc/mapping/import |
+| GET | /api/tcdoc/mapping/rows |
+| POST | /api/tcdoc/mapping/{action} (schema, compare, apply) |
+| GET | /api/tcdoc/members |
+| POST | /api/tcdoc/members/fetch |
+| GET | /api/tcdoc/overview |
+| POST | /api/tcdoc/promo/apply |
+| POST | /api/tcdoc/promo/preview |
+| GET | /api/tcdoc/promo/status |
+| GET | /api/tcdoc/recent-changes |
+| POST | /api/tcdoc/reports/rebuild |
+| GET | /api/tcdoc/revisions |
+| POST | /api/tcdoc/revisions/fetch |
+| GET | /api/tcdoc/snapshots |
+| POST | /api/tcdoc/sync |
+| GET | /api/tcdoc/table-rows |
+| GET | /api/tcdoc/versions |
+| GET | /api/tcdoc/versions/image |
+| GET | /api/tcdoc/versions/open |
+| GET | /api/tcdoc/versions/rows |
+| GET | /api/tcdoc/writeback/preview |
+| GET | /api/tcdoc/writeback/status |
+| POST | /api/tcdoc/writeback/upload |
+
+### 票务（tickets）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/tickets |
+| POST | /api/tickets/export |
+| POST | /api/tickets/parse |
+
+### 工具与录播模块（tools）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/tools/artifacts |
+| POST | /api/tools/artifacts/comments |
+| GET | /api/tools/artifacts/file |
+| GET | /api/tools/artifacts/preview |
+| POST | /api/tools/artifacts/wechat |
+| POST | /api/tools/audio/extract |
+| GET | /api/tools/audio/overview |
+| GET | /api/tools/audio/sources |
+| POST | /api/tools/bili/emote/download |
+| POST | /api/tools/bili/emote/search |
+| POST | /api/tools/bili/garb/download |
+| POST | /api/tools/bili/up/download |
+| GET | /api/tools/calendar/day |
+| GET | /api/tools/calendar/days |
+| POST | /api/tools/douyin-emoji/download |
+| POST | /api/tools/douyin-emoji/fetch |
+| POST | /api/tools/fangroups/qq/avatars |
+| POST | /api/tools/fangroups/qq/export |
+| POST | /api/tools/fangroups/qq/query |
+| POST | /api/tools/fangroups/qq/refresh |
+| POST | /api/tools/fangroups/qq/remove |
+| POST | /api/tools/launcher/launch |
+| GET | /api/tools/launcher/overview |
+| POST | /api/tools/livestream-summary/chat |
+| POST | /api/tools/livestream-summary/models |
+| POST | /api/tools/livestream-summary/run |
+| POST | /api/tools/livestream-summary/settings |
+| POST | /api/tools/livestream-summary/sources |
+| POST | /api/tools/livestream-summary/tcdoc/apply |
+| POST | /api/tools/livestream-summary/tcdoc/preview |
+| POST | /api/tools/livestream-summary/test |
+| POST | /api/tools/livestream-summary/transcribe |
+| POST | /api/tools/localwiki/collect |
+| POST | /api/tools/localwiki/deploy |
+| POST | /api/tools/localwiki/password |
+| POST | /api/tools/localwiki/projects/start |
+| POST | /api/tools/localwiki/rebuild |
+| POST | /api/tools/localwiki/repositories/pull |
+| POST | /api/tools/localwiki/service/start |
+| POST | /api/tools/localwiki/service/stop |
+| GET | /api/tools/migrate/overview |
+| POST | /api/tools/migrate/run |
+| GET | /api/tools/migrate/scan |
+| POST | /api/tools/music-playlist/apply |
+| POST | /api/tools/music-playlist/preview |
+| POST | /api/tools/music-tag/cover/extract |
+| POST | /api/tools/music-tag/lyric/apply |
+| POST | /api/tools/music-tag/lyric/search |
+| POST | /api/tools/music-tag/match/apply |
+| POST | /api/tools/music-tag/match/preview |
+| POST | /api/tools/music-tag/rename/apply |
+| POST | /api/tools/music-tag/rename/preview |
+| POST | /api/tools/music-tag/scan |
+| POST | /api/tools/music-tag/write |
+| POST | /api/tools/music/download |
+| POST | /api/tools/music/export |
+| POST | /api/tools/music/resolve |
+| POST | /api/tools/music/search |
+| GET | /api/tools/organize/overview |
+| GET | /api/tools/organize/preview |
+| POST | /api/tools/organize/run |
+| POST | /api/tools/organize/sources |
+| POST | /api/tools/organize/sources/migrate |
+| GET | /api/tools/organize/sources/scan |
+| POST | /api/tools/rename/execute |
+| GET | /api/tools/rename/overview |
+| GET | /api/tools/rename/preview |
+| POST | /api/tools/shopping/export |
+| GET | /api/tools/shopping/options |
+| POST | /api/tools/shopping/parse |
+| POST | /api/tools/shopping/taobao/export |
+| POST | /api/tools/shopping/taobao/export-json |
+| GET | /api/tools/shopping/xianyu/preview |
+| POST | /api/tools/shopping/xianyu/save |
+| POST | /api/tools/shopping/xianyu/search |
+| POST | /api/tools/subtitle/convert |
+| POST | /api/tools/subtitle/delete |
+| GET | /api/tools/subtitle/overview |
+| GET | /api/tools/subtitle/settings |
+| POST | /api/tools/subtitle/settings |
+| GET | /api/tools/subtitle/sources |
+| POST | /api/tools/video/audio/add |
+| POST | /api/tools/video/chapters/write |
+| POST | /api/tools/video/compress |
+| POST | /api/tools/video/convert |
+| POST | /api/tools/video/convert-cache/clear |
+| POST | /api/tools/video/cut |
+| POST | /api/tools/video/detect |
+| GET | /api/tools/video/extras |
+| POST | /api/tools/video/merge |
+| GET | /api/tools/video/metadata |
+| POST | /api/tools/video/metadata/write |
+| GET | /api/tools/video/overview |
+| POST | /api/tools/video/segments/export |
+| POST | /api/tools/video/segments/import |
+| POST | /api/tools/video/snapshot |
+| GET | /api/tools/video/sources |
+| GET | /api/tools/video/stream |
+| POST | /api/tools/video/subtitle/add |
+| GET | /api/tools/video/tracks |
+| POST | /api/tools/video/tracks/extract |
+| POST | /api/tools/video/tracks/remove |
+| POST | /api/tools/weibo-chaohua/collect |
+| POST | /api/tools/weibo-chaohua/export |
+| POST | /api/tools/weibo-chaohua/parse |
+
+### 账户追踪（trackers）
+
+| 方法 | 路径 |
+| --- | --- |
+| POST | /api/trackers/collect |
+| POST | /api/trackers/export |
+| POST | /api/trackers/group-export |
+| GET | /api/trackers/groups |
+| GET | /api/trackers/media |
+| GET | /api/trackers/media/history |
+| GET | /api/trackers/media/live-history |
+| POST | /api/trackers/media/live-history/collect |
+| GET | /api/trackers/music |
+| GET | /api/trackers/music/history |
+
+### 公众号（wechat）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/wechat/accounts |
+| POST | /api/wechat/accounts/save |
+| GET | /api/wechat/articles |
+| POST | /api/wechat/collect |
+| POST | /api/wechat/export |
+| POST | /api/wechat/index |
+| POST | /api/wechat/retry |
+| GET | /api/wechat/schema |
+| POST | /api/wechat/sync |
+
+### 微博超话（weibo-chaohua）
+
+| 方法 | 路径 |
+| --- | --- |
+| GET | /api/weibo-chaohua |
+| GET | /api/weibo-chaohua/analysis |
+<!-- ROUTE_INDEX_END -->
+
+## 5. 暴露边界与后续 API 层建议
+
+现有 /api 同时包含查询、文件读写、媒体处理、平台请求、计划任务、账号配置和腾讯文档操作。它是桌面 WebUI 的内部能力集合，不能直接把全部路由复制成公网 API。
+
+后续正式 API 层建议按以下顺序冻结：
+
+1. 先选定业务范围，优先从只读查询和可撤销任务开始；录播八模块、账号配置、凭据相关接口、平台写入和腾讯文档写回必须逐项列明。
+2. 使用独立版本前缀，例如 /api/v1，保留现有 /api 作为 WebUI 兼容层，避免前端改动与公共契约互相牵制。
+3. 为每个公开接口补齐 request / response schema、错误码、权限范围、幂等性、分页、任务状态和产物下载约定，再生成 OpenAPI 3 文档。
+4. 将用户会话令牌与机器间调用凭证区分；如果需要局域网或公网多用户调用，不能直接把当前单启动令牌当作完整的多租户授权模型。
+5. 为公开接口补充隔离环境下的契约测试、未授权拒绝、越界输入、资源权限、超时/配额和失败后无越权副作用验证。
+
+## 6. 不属于本软件 API 文档的内容
+
+- src/toolbox/tcdoc/openapi.py 是腾讯文档官方 OpenAPI 客户端，不是本软件对外 API 规范。
+- api.py、src/bili/api.py、src/toolbox/*/api.py 等是平台或网盘适配器，不是统一服务入口。
+- src/skills/software-feature-guide/references/webui.md 说明页面功能和限制；本文件说明 HTTP 路由与调用边界，两者需要同步但用途不同。
+
+## 7. 维护要求
+
+- 路由新增、删除、重命名或方法改变时，更新本文件的路由索引和“稳定性/暴露边界”说明。
+- 只改变页面调用而未改变 HTTP 契约时，仍应确认请求字段、响应 DTO 和错误行为没有漂移。
+- 在 OpenAPI schema 尚未生成前，不要对外宣称“接口完全稳定”或“所有接口都支持公网调用”。
