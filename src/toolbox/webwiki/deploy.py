@@ -6,7 +6,7 @@ import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunsplit
 
 import httpx
 
@@ -15,6 +15,35 @@ from . import config, imgcache, localimages, runner
 
 class DeployError(RuntimeError):
     """部署步骤失败。"""
+
+
+_MAX_WARM_COVER_BYTES = 4 * 1024 * 1024
+_WARM_COVER_TYPES = {
+    "image/jpeg", "image/png", "image/webp", "image/gif",
+}
+_WARM_COVER_HOSTS = (
+    "docs.qq.com", "hdslb.com", "bilibili.com", "douyinpic.com",
+    "douyincdn.com", "kwaicdn.com", "kuaishou.com", "sinaimg.cn",
+    "weibo.com", "xiaohongshu.com", "xhscdn.com", "qpic.cn",
+)
+
+
+def _checked_cover_url(value: str) -> str:
+    raw = str(value or "").strip()
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    try:
+        parts = urlparse(raw)
+        host = (parts.hostname or "").casefold().rstrip(".")
+        if (parts.scheme != "https" or not host
+                or parts.username is not None or parts.password is not None
+                or parts.port not in (None, 443) or parts.fragment
+                or not any(host == allowed or host.endswith("." + allowed)
+                           for allowed in _WARM_COVER_HOSTS)):
+            raise ValueError
+        return urlunsplit(("https", host, parts.path or "/", parts.query, ""))
+    except (TypeError, ValueError):
+        raise DeployError("封面地址未通过安全校验") from None
 
 
 def ensure_python_env(root: Path | None = None, log=print) -> Path:
@@ -188,6 +217,10 @@ def warm_covers(root: Path | None = None, log=print, limit: int = 12) -> str:
         first = str(raw or "").strip().split(" ")[0]
         if not first:
             continue
+        try:
+            first = _checked_cover_url(first)
+        except DeployError:
+            continue
         host = (urlparse(first).hostname or "").lower()
         base = first.partition("?")[0]
         if host.endswith("docs.qq.com"):
@@ -216,12 +249,32 @@ def warm_covers(root: Path | None = None, log=print, limit: int = 12) -> str:
             return bool(localimages.serve(root, original, 320))
         for trust_env in (False, True):
             try:
-                with httpx.Client(trust_env=trust_env, timeout=20,
-                                  follow_redirects=True, headers=headers) as client:
-                    resp = client.get(url)
-                    if resp.status_code == 200 and resp.content:
-                        imgcache.save(root, original, 320, resp.content)
-                        return True
+                with httpx.Client(trust_env=trust_env, timeout=httpx.Timeout(20.0, connect=5.0),
+                                  follow_redirects=False, headers=headers) as client:
+                    with client.stream("GET", url) as resp:
+                        if resp.status_code != 200:
+                            continue
+                        media = (resp.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+                        if media not in _WARM_COVER_TYPES:
+                            continue
+                        length = resp.headers.get("content-length")
+                        if length is not None:
+                            try:
+                                if not 0 < int(length) <= _MAX_WARM_COVER_BYTES:
+                                    continue
+                            except ValueError:
+                                continue
+                        body = bytearray()
+                        for chunk in resp.iter_bytes(64 * 1024):
+                            if not chunk:
+                                continue
+                            body.extend(chunk)
+                            if len(body) > _MAX_WARM_COVER_BYTES:
+                                body = bytearray()
+                                break
+                        if body:
+                            imgcache.save(root, original, 320, bytes(body))
+                            return True
             except (httpx.HTTPError, OSError):
                 continue
         return False

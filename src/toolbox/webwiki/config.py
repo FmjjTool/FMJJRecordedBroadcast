@@ -204,14 +204,42 @@ def system_proxy() -> str:
 
 # 本机常见代理端口：Clash 7890、v2rayN 10809、旧配置 12450（常已失效）
 LOCAL_PROXY_PORTS = (7890, 10809, 12450)
-_PROXY_PREFIXES = ("http://", "https://", "socks5://", "socks5h://")
+_PROXY_SCHEMES = {"http", "https", "socks5", "socks5h"}
 
 
 def normalize_proxy(value: str) -> str:
     raw = str(value or "").strip()
     if not raw:
         return ""
-    return raw if raw.lower().startswith(_PROXY_PREFIXES) else f"http://{raw}"
+    if len(raw) > 2048 or any(ord(char) < 33 or ord(char) == 127 for char in raw):
+        return ""
+    candidate = raw if "://" in raw else f"http://{raw}"
+    try:
+        parts = urlsplit(candidate)
+        scheme = parts.scheme.casefold()
+        host = parts.hostname
+        port = parts.port or {"http": 80, "https": 443,
+                              "socks5": 1080, "socks5h": 1080}.get(scheme)
+        if (scheme not in _PROXY_SCHEMES or not host or parts.username is not None
+                or parts.password is not None or parts.path not in ("", "/")
+                or parts.query or parts.fragment or port is None
+                or not 1 <= port <= 65535):
+            return ""
+        if any(ord(char) < 33 or ord(char) == 127 for char in host):
+            return ""
+        authority = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        return f"{scheme}://{authority}:{port}"
+    except (TypeError, ValueError):
+        return ""
+
+
+def proxy_label(value: str) -> str:
+    """Return a log-safe proxy label without credentials or path components."""
+    normalized = normalize_proxy(value)
+    if not normalized:
+        return "已配置代理"
+    parts = urlsplit(normalized)
+    return f"{parts.scheme}://{parts.hostname}:{parts.port}"
 
 
 def proxy_alive(proxy: str, timeout: float = 0.4,
@@ -288,17 +316,19 @@ def child_env() -> dict:
     图片图床加入 NO_PROXY：本地站点经系统代理并发取图时会被串行拖慢
     （实测 10 张缩略图从 3.5s 变成 20s+），直连国内图床反而快。
     """
-    env = os.environ.copy()
-    proxy = system_proxy()
+    # Do not pass arbitrary process environment variables (tokens, cloud
+    # credentials, or user-specific proxy settings) into Git/npm/uvicorn.
+    allowed = {
+        "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "TEMP", "TMP",
+        "LOCALAPPDATA", "APPDATA", "USERPROFILE", "PROGRAMDATA", "COMSPEC",
+        "HOME",
+    }
+    env = {name: value for name, value in os.environ.items() if name in allowed}
+    proxy = normalize_proxy(system_proxy())
     if proxy:
         for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-            env.setdefault(name, proxy)
-    no_proxy = env.get("NO_PROXY") or env.get("no_proxy") or ""
-    parts = [part.strip() for part in no_proxy.split(",") if part.strip()]
-    if "*" not in parts:
-        for host in IMAGE_DIRECT_HOSTS:
-            if host not in parts:
-                parts.append(host)
+            env[name] = proxy
+    parts = ["127.0.0.1", "localhost", "::1", *IMAGE_DIRECT_HOSTS]
     if parts:
         value = ",".join(parts)
         env["NO_PROXY"] = value

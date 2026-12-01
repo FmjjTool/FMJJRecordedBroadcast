@@ -26,6 +26,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 from toolbox.config_manager import get_config_dir, get_export_subdir, load_convert_config
 from toolbox.durable_io import atomic_write_json
@@ -70,6 +71,8 @@ class StorageError(OSError):
 
 
 _MAX_STORE_BYTES = 1024 * 1024
+_MAX_REQUEST_BYTES = 4 * 1024
+_MAX_RESPONSE_BYTES = 1024 * 1024
 
 
 # ==================== 基础信息 ====================
@@ -81,7 +84,18 @@ def today() -> str:
 
 def api_url() -> str:
     url = str(load_convert_config().get("webwiki_analytics_api") or "").strip()
-    return url or API_URL
+    candidate = url or API_URL
+    try:
+        parts = urlsplit(candidate)
+        if (parts.scheme != "https" or parts.hostname != "mandisa.wiki"
+                or parts.username is not None or parts.password is not None
+                or parts.port not in (None, 443)
+                or parts.path != "/api/internal/analytics"
+                or parts.query or parts.fragment):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise AnalyticsError("统计接口地址未通过安全校验") from None
+    return urlunsplit(("https", "mandisa.wiki", "/api/internal/analytics", "", ""))
 
 
 def scope_label(scope: str) -> str:
@@ -506,6 +520,10 @@ def _http_message(error: urllib.error.HTTPError) -> str:
 def _post(body: dict, timeout: float, direct: bool) -> dict:
     """POST JSON；direct=True 时绕过系统代理（站点在国内，直连更快）。"""
     raw_body = json.dumps(body).encode("utf-8")
+    if len(raw_body) > _MAX_REQUEST_BYTES:
+        raise AnalyticsError("请求正文超过安全上限")
+    if type(timeout) not in (int, float) or not 0.1 <= float(timeout) <= 60.0:
+        raise AnalyticsError("网络超时参数不合法")
     request = urllib.request.Request(
         api_url(),
         data=raw_body,
@@ -516,11 +534,30 @@ def _post(body: dict, timeout: float, direct: bool) -> dict:
         },
         method="POST",
     )
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *_args, **_kwargs):
+            return None
+
     opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}) if direct else urllib.request.ProxyHandler())
+        urllib.request.ProxyHandler({}) if direct else urllib.request.ProxyHandler(),
+        _NoRedirect())
     try:
         with opener.open(request, timeout=timeout) as response:
-            raw = response.read()
+            if int(getattr(response, "status", 200) or 0) != 200:
+                raise AnalyticsError("统计接口返回异常状态")
+            content_type = str(response.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if content_type not in ("application/json", "text/json"):
+                raise AnalyticsError("统计接口返回类型不受支持")
+            length = response.headers.get("Content-Length")
+            if length is not None:
+                try:
+                    if not 0 <= int(length) <= _MAX_RESPONSE_BYTES:
+                        raise AnalyticsError("统计接口响应超过安全上限")
+                except ValueError:
+                    raise AnalyticsError("统计接口响应长度无效") from None
+            raw = response.read(_MAX_RESPONSE_BYTES + 1)
+            if len(raw) > _MAX_RESPONSE_BYTES:
+                raise AnalyticsError("统计接口响应超过安全上限")
     except urllib.error.HTTPError as error:
         raise AnalyticsError(_http_message(error)) from error
     try:
