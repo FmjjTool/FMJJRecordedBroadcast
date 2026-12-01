@@ -8,11 +8,13 @@ import math
 import os
 import shutil
 import stat
+import sys
 import tempfile
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from toolbox.webui.errors import ApiError
@@ -368,14 +370,16 @@ class Job:
     _storage_root: Path | None = field(default=None, init=False, repr=False)
     _outputs: set = field(default_factory=set, init=False, repr=False)
     _publication_guard: object = field(default=None, init=False, repr=False)
+    _publication_effect_factory: object = field(default=None, init=False, repr=False)
     _publication_bound: bool = field(default=False, init=False, repr=False)
     _publication_rejected: bool = field(default=False, init=False, repr=False)
 
     @property
     def active(self):
-        return not self._finished.is_set()
+        with self._state_lock:
+            return not self._finished.is_set()
 
-    def bind_publication_guard(self, check) -> None:
+    def bind_publication_guard(self, check, *, effect=None) -> None:
         """Bind one trusted publication check that returns None or raises.
 
         The caller owns its policy and original scope. Jobs without a binding
@@ -384,13 +388,46 @@ class Job:
         with self._state_lock:
             if self._finished.is_set():
                 raise JobPublicationError(_PUBLICATION_ERROR) from None
-            if self._publication_bound or not callable(check):
+            if (self._publication_bound or not callable(check)
+                    or effect is not None and not callable(effect)):
                 self._publication_bound = True
                 self._reject_publication()
                 raise JobPublicationError(_PUBLICATION_ERROR) from None
             self._publication_bound = True
             self._publication_guard = check
-            self._check_publication()
+            self._publication_effect_factory = effect
+            with self._publication_effect():
+                self._check_publication()
+
+    @contextmanager
+    def _publication_effect(self):
+        """Optional trusted lease; entry/exit failures never publish a receipt."""
+        factory = self._publication_effect_factory
+        if factory is None:
+            yield
+            return
+        try:
+            lease = factory()
+            lease.__enter__()
+        except Exception:
+            self._reject_publication()
+            raise JobPublicationError(_PUBLICATION_ERROR) from None
+        try:
+            yield
+        except BaseException:
+            details = sys.exc_info()
+            try:
+                lease.__exit__(*details)
+            except Exception:
+                self._reject_publication()
+                raise JobPublicationError(_PUBLICATION_ERROR) from None
+            raise
+        else:
+            try:
+                lease.__exit__(None, None, None)
+            except Exception:
+                self._reject_publication()
+                raise JobPublicationError(_PUBLICATION_ERROR) from None
 
     def _reject_publication(self) -> None:
         self._publication_rejected = True
@@ -475,16 +512,24 @@ class Job:
 
     def __setattr__(self, name, value) -> None:
         if name == "result":
-            if value is not None:
-                self._check_publication()
-            try:
-                value = _copy_result(value)
-            except JobResultError:
-                # Business exception wrappers must not turn a rejection into success.
-                object.__setattr__(self, "_result_rejected", True)
-                raise
-            if value is not None:
-                self._check_publication()
+            if value is None:
+                object.__setattr__(self, name, None)
+                return
+            # The private copy and assignment share the same optional identity
+            # lease. State observers also wait for a failing lease exit.
+            lock = getattr(self, "_state_lock", None)
+            with lock if lock is not None else nullcontext():
+                with self._publication_effect():
+                    self._check_publication()
+                    try:
+                        value = _copy_result(value)
+                    except JobResultError:
+                        # Wrappers must not turn a result rejection into success.
+                        object.__setattr__(self, "_result_rejected", True)
+                        raise
+                    self._check_publication()
+                    object.__setattr__(self, name, value)
+            return
         object.__setattr__(self, name, value)
 
     def _check_result(self) -> None:
@@ -529,6 +574,10 @@ class Job:
             self.files.append(target)
 
     def public(self) -> dict:
+        with self._state_lock:
+            return self._public_locked()
+
+    def _public_locked(self) -> dict:
         active = self.active
         payload = {
             "id": self.id, "kind": self.kind, "status": self.status,
@@ -671,29 +720,12 @@ class JobManager:
                         pass
                 with job._state_lock:
                     try:
-                        job._check_publication()
-                        if not job._limit_reason and time.monotonic() >= job._deadline:
-                            job._limit("deadline")
-                        if job._limit_reason:
-                            job.result = None
-                            job.files = []
-                            job.status = "error"
-                            job.message = "资源限制校验失败"
-                        elif completed:
-                            if job.cancel_requested:
-                                job.status = "cancelled"
-                                job.message = "已取消"
-                            else:
-                                job.progress = 1.0
-                                job.message = "已完成"
-                                job.status = "done"
-                        job._check_publication()
-                    except JobPublicationError:
-                        job._reject_publication()
-                    finally:
-                        if job._publication_bound:
-                            # A check may outlive the deadline or request stopping.
-                            # Preserve resource failures even if it also rejects.
+                        # Account writers wait until the final receipt, status
+                        # and completion event are staged under the same lease.
+                        # Public observers hold this state lock through lease
+                        # exit, so an exit refusal cannot expose a success DTO.
+                        with job._publication_effect():
+                            job._check_publication()
                             if not job._limit_reason and time.monotonic() >= job._deadline:
                                 job._limit("deadline")
                             if job._limit_reason:
@@ -701,12 +733,39 @@ class JobManager:
                                 job.files = []
                                 job.status = "error"
                                 job.message = "资源限制校验失败"
-                            elif completed and job.cancel_requested and not job._publication_rejected:
-                                job.status = "cancelled"
-                                job.message = "已取消"
-                        job._finished.set()
+                            elif completed:
+                                if job.cancel_requested:
+                                    job.status = "cancelled"
+                                    job.message = "已取消"
+                                else:
+                                    job.progress = 1.0
+                                    job.message = "已完成"
+                                    job.status = "done"
+                            job._check_publication()
+                            if job._publication_bound:
+                                # A check can itself outlive the deadline or
+                                # observe a concurrent cancellation request.
+                                if not job._limit_reason and time.monotonic() >= job._deadline:
+                                    job._limit("deadline")
+                                if job._limit_reason:
+                                    job.result = None
+                                    job.files = []
+                                    job.status = "error"
+                                    job.message = "资源限制校验失败"
+                                elif completed and job.cancel_requested:
+                                    job.status = "cancelled"
+                                    job.message = "已取消"
+                            job._finished.set()
+                    except JobPublicationError:
+                        job._reject_publication()
+                    finally:
+                        # Entry refusal never stages the event; exit refusal
+                        # replaces the staged receipt before releasing the lock.
+                        if not job._finished.is_set():
+                            job._finished.set()
                         # Do not retain an account scope in a completed history job.
                         job._publication_guard = None
+                        job._publication_effect_factory = None
             if monitor is not None and monitor.is_alive():
                 monitor.join(timeout=1)
             with self._lock:

@@ -40,6 +40,7 @@ from pathlib import Path
 
 from . import config as cfg_mod
 from . import http_api
+from . import storage_guard as guard
 from . import tables as t
 
 CST = timezone(timedelta(hours=8))
@@ -146,7 +147,8 @@ def _sql(conn, statement, parameters=()):
 
 def _commit(conn):
     _check_active()
-    conn.commit()
+    with guard.effect():
+        conn.commit()
     _check_active()
 
 
@@ -160,6 +162,7 @@ def _connection(path, *, write=False):
         conn = sqlite3.connect(path)
         _check_active()
         _sql(conn, "PRAGMA busy_timeout=10000")
+        _sql(conn, "PRAGMA synchronous=FULL")
         if write:
             _sql(conn, "BEGIN IMMEDIATE")
         yield conn
@@ -270,7 +273,9 @@ def _atomic_output(target, *, binary=False):
         stream = None
         _check_active()
         _output_path(target)
-        os.replace(temporary, target)
+        with guard.effect():
+            os.replace(temporary, target)
+            guard.sync_parent(target)
         _check_active()
     except BaseException:
         failed = True
@@ -356,56 +361,15 @@ def _append(sheet, values):
 
 @_storage_step
 def _migration_backup(conn, path):
-    """只在已知旧 schema 迁移前备份；完整备份发布后不撤销。"""
-    target = Path(path).with_name(Path(path).name + ".pre-history-storage.bak")
-    target = _output_path(target)
-    if target.exists():
-        _check_active()
-        return
-    fd = temporary = destination = None
-    failed = False
-    try:
-        _check_active()
-        fd, temporary = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
-        _check_active()
-        os.close(fd)
-        fd = None
-        _check_active()
-        destination = sqlite3.connect(temporary)
-        _check_active()
-        conn.backup(destination, pages=64, progress=lambda *_: _check_active())
-        _check_active()
-        destination.close()
-        destination = None
-        _check_active()
-        if not target.exists():
-            _output_path(target)
-            # 不覆盖已存在的迁移备份；与版本发布相同的跨平台策略。
-            if os.name == "nt":
-                os.rename(temporary, target)
-            else:
-                os.link(temporary, target)
-                _check_active()
-                os.unlink(temporary)
-        _check_active()
-    except BaseException:
-        failed = True
-        raise
-    finally:
-        cleanup_error = None
-        for resource, cleanup in ((destination, lambda item: item.close()),
-                                  (fd, os.close),
-                                  (temporary, lambda item: os.unlink(item) if os.path.exists(item) else None)):
-            try:
-                if resource is not None:
-                    cleanup(resource)
-            except Exception as exc:
-                stopped = _latch_stop(exc)
-                if cleanup_error is None or stopped:
-                    cleanup_error = exc
-        _check_active()
-        if cleanup_error is not None and (isinstance(cleanup_error, http_api.SessionStopped) or not failed):
-            raise cleanup_error
+    return guard.migration_backup(conn, path, ".pre-sec17-history-storage.bak",
+        lambda source: guard.validate_schema(source,
+            (_SCHEMA + guard.CAPTURE_SCHEMA, _SCHEMA, _legacy_schema(),
+             _legacy_schema() + guard.CAPTURE_SCHEMA), 2))
+
+
+def _legacy_schema():
+    return _SCHEMA.replace("PRIMARY KEY (doc_key, rev, sub_rev, author_uid)",
+                           "PRIMARY KEY (doc_key, rev, sub_rev)")
 
 
 def _emit(on_status, text: str) -> None:
@@ -696,45 +660,38 @@ def db_path() -> Path:
 
 
 @_storage_step
+@guard.serialized(db_path)
 def init_db(path=None) -> Path:
-    _check_active()
     path = _output_path(path or db_path())
-    _check_active()
     path.parent.mkdir(parents=True, exist_ok=True)
-    _check_active()
-    with _connection(path) as conn:
-        prior_info = _sql(conn, "PRAGMA table_info(revision_rows)").fetchall()
-        prior_pk = [row[1] for row in prior_info if row[5]]
-        if prior_info and "author_uid" not in prior_pk:
-            _migration_backup(conn, path)
-        _sql(conn, "PRAGMA journal_mode=WAL")
-        _sql(conn, "BEGIN IMMEDIATE")
-        for statement in _SCHEMA.split(";"):
-            if statement.strip():
-                _sql(conn, statement.strip())
-        # 旧库主键没有 author_uid：同修订号不同编辑人会被覆盖，必须重建表迁移。
+    def migrate(conn):
         info = _sql(conn, "PRAGMA table_info(revision_rows)").fetchall()
-        pk_columns = [row[1] for row in sorted(info, key=lambda row: row[5]) if row[5]]
-        if "author_uid" not in pk_columns:
+        pk = [row[1] for row in sorted(info, key=lambda row: row[5]) if row[5]]
+        if "author_uid" not in pk:
             _sql(conn, "ALTER TABLE revision_rows RENAME TO revision_rows_old")
+            _sql(conn, _SCHEMA.split(";")[0])
             _sql(conn,
-                "CREATE TABLE revision_rows ("
-                " doc_key TEXT, rev INTEGER, sub_rev INTEGER, version INTEGER,"
-                " ts_ms INTEGER, author_uid TEXT, author_name TEXT, rev_type INTEGER,"
-                " fetched_at TEXT,"
-                " PRIMARY KEY (doc_key, rev, sub_rev, author_uid))")
-            _sql(conn,
-                "INSERT OR IGNORE INTO revision_rows (doc_key, rev, sub_rev, version,"
-                " ts_ms, author_uid, author_name, rev_type, fetched_at)"
-                " SELECT doc_key, rev, sub_rev, version, ts_ms, author_uid,"
-                " author_name, rev_type, fetched_at FROM revision_rows_old")
+                "INSERT INTO revision_rows SELECT doc_key,rev,sub_rev,version,ts_ms,"
+                "author_uid,author_name,rev_type,fetched_at FROM revision_rows_old")
             _sql(conn, "DROP TABLE revision_rows_old")
-            _sql(conn,
-                "CREATE INDEX IF NOT EXISTS idx_rev_rows_ts "
-                "ON revision_rows (doc_key, ts_ms DESC)")
-        _commit(conn)
-    _check_active()
+            _sql(conn, "CREATE INDEX IF NOT EXISTS idx_rev_rows_ts ON revision_rows (doc_key, ts_ms DESC)")
+    with _connection(path) as conn:
+        guard.initialize(conn, path, _SCHEMA + guard.CAPTURE_SCHEMA, version=2,
+            legacy=(_SCHEMA, _legacy_schema(), _legacy_schema() + guard.CAPTURE_SCHEMA),
+            migrate=migrate)
     return path
+
+
+@guard.capture_input()
+@_storage_step
+@guard.serialized(db_path, 1)
+def capture_ticket(doc_key: str, path=None) -> int:
+    """网络采集开始前预约代次，迟到的旧代次不得覆盖当前产物。"""
+    path = init_db(path)
+    with _connection(path, write=True) as conn:
+        ticket = guard.issue_ticket(conn, doc_key)
+        _commit(conn)
+    return ticket
 
 
 @_storage_step
@@ -805,7 +762,8 @@ def _write_json_snapshot(doc_key: str, result: dict, db: Path, target: Path) -> 
 
 
 @_storage_step
-def save(result: dict, path=None) -> dict:
+@guard.serialized(db_path, 1)
+def save(result: dict, path=None, *, expected_generation: int | None = None) -> dict:
     """增量写入 SQLite，并导出 JSON / Excel。
 
     去重键 = (修订号, 子修订号, 编辑人)：同版本/同修订号但编辑人不同都会保留；
@@ -818,6 +776,7 @@ def save(result: dict, path=None) -> dict:
     now = result.get("fetched_at") or datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
     added = updated = 0
     with _connection(path, write=True) as conn:
+        guard.assert_ticket(conn, doc_key, expected_generation)
         for row in result.get("rows") or []:
             _check_active()
             cur = _sql(conn,
@@ -967,6 +926,7 @@ def meta(doc_key: str, path=None) -> dict:
 # ==================== 导出 ====================
 
 @_storage_step
+@guard.serialized(db_path, 2)
 def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
     """把本地修订记录导出成 Excel（时间倒序，含编辑人昵称）。"""
     from openpyxl import Workbook

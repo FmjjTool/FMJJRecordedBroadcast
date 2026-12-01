@@ -73,10 +73,12 @@ def _fetch(owner, doc, on_status, **options):
         scope.stop()
     snapshot["key"] = key
     status = browser_step(on_status) if on_status is not None else None
+    # 网络开始前领取 owner 代际；较新采集开始后，旧结果不得迟到覆盖。
+    generation = browser_step(owner.capture_ticket)(key)
     result = browser_step(owner.collect)(snapshot, on_status=status, **options)
     if type(result) is not dict or result.get("doc_key") != key:
         scope.stop()
-    saved = browser_step(owner.save)(result)
+    saved = browser_step(owner.save)(result, expected_generation=generation)
     if type(saved) is not dict:
         scope.stop()
     receipt = _Receipt(saved, scope)

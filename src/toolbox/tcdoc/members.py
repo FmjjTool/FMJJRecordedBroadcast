@@ -29,10 +29,11 @@ from pathlib import Path
 
 from . import config as cfg_mod
 from . import http_api
+from . import storage_guard as guard
 from . import tables as t
 from .revision import (RevisionError, _login_user, _check_active, _storage_step,
                        _connection, _sql, _commit, _json_snapshot, _save_workbook,
-                       _append, _migration_backup, _output_path, _history_dir,
+                       _append, _output_path, _history_dir,
                        _MAX_STORAGE_ROWS)
 
 CST = timezone(timedelta(hours=8))
@@ -190,32 +191,67 @@ def db_path() -> Path:
     return _history_dir() / "members.db"
 
 
+def _legacy_schema():
+    return _SCHEMA.replace("source TEXT, ", "")
+
+
+def _appended_schema():
+    return _legacy_schema() + "ALTER TABLE members ADD COLUMN source TEXT DEFAULT '';"
+
+
 @_storage_step
+@guard.serialized(db_path)
 def init_db(path=None) -> Path:
-    _check_active()
     path = _output_path(path or db_path())
-    _check_active()
     path.parent.mkdir(parents=True, exist_ok=True)
-    _check_active()
-    with _connection(path) as conn:
-        prior_cols = {row[1] for row in _sql(conn, "PRAGMA table_info(members)")}
-        if prior_cols and "source" not in prior_cols:
-            _migration_backup(conn, path)
-        _sql(conn, "PRAGMA journal_mode=WAL")
-        _sql(conn, "BEGIN IMMEDIATE")
-        for statement in _SCHEMA.split(";"):
-            if statement.strip():
-                _sql(conn, statement.strip())
+    def migrate(conn):
         cols = {row[1] for row in _sql(conn, "PRAGMA table_info(members)")}
         if "source" not in cols:
             _sql(conn, "ALTER TABLE members ADD COLUMN source TEXT DEFAULT ''")
-        _commit(conn)
+    with _connection(path) as conn:
+        guard.initialize(conn, path, _SCHEMA + guard.CAPTURE_SCHEMA, version=2,
+            current_variants=(_appended_schema() + guard.CAPTURE_SCHEMA,),
+            legacy=(_SCHEMA, _legacy_schema(), _appended_schema(),
+                    _legacy_schema() + guard.CAPTURE_SCHEMA), migrate=migrate)
     return path
 
 
+@guard.capture_input()
 @_storage_step
-def save(result: dict, path=None) -> dict:
+@guard.serialized(db_path, 1)
+def capture_ticket(doc_key: str, path=None) -> int:
+    path = init_db(path)
+    with _connection(path, write=True) as conn:
+        ticket = guard.issue_ticket(conn, doc_key)
+        _commit(conn)
+    return ticket
+
+
+@_storage_step
+def _write_json_snapshot(doc_key: str, db: Path, target: Path):
+    with _connection(db) as conn:
+        conn.row_factory = sqlite3.Row
+        _sql(conn, "BEGIN")
+        users = [dict(row) for row in _sql(conn,
+            "SELECT uid,name,role_id,role,avatar,uid_source,source,corp_name,"
+            "is_org,is_creator,type,first_seen,last_seen FROM members "
+            "WHERE doc_key=? AND active=1 ORDER BY role_id DESC,name", (doc_key,))]
+        info = _sql(conn, "SELECT * FROM member_meta WHERE doc_key=?", (doc_key,)).fetchone()
+        info = dict(info) if info else {}
+    _json_snapshot(target, {"doc_key": doc_key, "name": info.get("title"),
+        "title": info.get("title"), "pad_id": info.get("pad_id"), "users": users,
+        "total_records": info.get("total_records", 0), "unique_users": len(users),
+        "role_counts": json.loads(info.get("roles_json") or "{}"),
+        "login_user": {"name": info.get("login_user") or ""},
+        "fetched_at": info.get("fetched_at"), "complete": bool(info.get("complete"))})
+
+
+@_storage_step
+@guard.serialized(db_path, 1)
+def save(result: dict, path=None, *, expected_generation: int | None = None) -> dict:
     """当前名单快照入库（按 uid 去重，保留历史 first_seen）并导出 JSON/Excel。"""
+    if result.get("complete") is not True:
+        raise RevisionError("成员名单未完整返回，已保留原有名单")
     if len(result.get("users") or []) > _MAX_STORAGE_ROWS:
         raise RevisionError("成员记录数超出单次处理限制")
     path = init_db(path)
@@ -223,6 +259,7 @@ def save(result: dict, path=None) -> dict:
     now = result.get("fetched_at") or datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
     added = 0
     with _connection(path, write=True) as conn:
+        guard.assert_ticket(conn, doc_key, expected_generation)
         _sql(conn, "UPDATE members SET active=0 WHERE doc_key=?", (doc_key,))
         existing = {row[0] for row in _sql(conn,
             "SELECT uid FROM members WHERE doc_key=?", (doc_key,))}
@@ -246,26 +283,28 @@ def save(result: dict, path=None) -> dict:
                  user["avatar"], user["uid_source"], user["source"], user["corp_name"],
                  int(user["is_org"]), int(user["is_creator"]), user["type"],
                  json.dumps(user, ensure_ascii=False), now, now))
+        unique = int(_sql(conn, "SELECT COUNT(*) FROM members WHERE doc_key=? AND active=1", (doc_key,)).fetchone()[0])
+        roles = {row[0]: row[1] for row in _sql(conn, "SELECT role,COUNT(*) FROM members WHERE doc_key=? AND active=1 GROUP BY role", (doc_key,))}
         _sql(conn,
             "INSERT OR REPLACE INTO member_meta (doc_key, title, pad_id, total_records, "
             "unique_users, roles_json, login_user, fetched_at, complete) "
             "VALUES (?,?,?,?,?,?,?,?,?)",
             (doc_key, result.get("title") or result.get("name"), result.get("pad_id"),
-             int(result.get("total_records") or 0), len(result.get("users") or []),
-             json.dumps(result.get("role_counts") or {}, ensure_ascii=False),
+             int(result.get("total_records") or 0), unique,
+             json.dumps(roles, ensure_ascii=False),
              (result.get("login_user") or {}).get("name") or "",
              now, 1 if result.get("complete") else 0))
         _commit(conn)
 
     out = {"doc_key": doc_key, "added": added,
            "records": int(result.get("total_records") or 0),
-           "unique": len(result.get("users") or []),
-           "roles": result.get("role_counts") or {}, "json": None, "excel": None,
+           "unique": unique,
+           "roles": roles, "json": None, "excel": None,
            "excel_error": ""}
     stem = cfg_mod.doc_stem({"key": doc_key, "name": result.get("name")})
     try:
         target = _history_dir("成员名单") / f"{stem}.json"
-        _json_snapshot(target, result)
+        _write_json_snapshot(doc_key, path, target)
         out["json"] = target
     except http_api.SessionStopped:
         raise
@@ -343,6 +382,7 @@ def meta(doc_key: str, path=None) -> dict:
 # ==================== 导出 ====================
 
 @_storage_step
+@guard.serialized(db_path, 2)
 def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill

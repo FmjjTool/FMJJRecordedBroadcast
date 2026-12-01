@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import closing
+from contextlib import closing, ExitStack
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -32,6 +32,8 @@ import httpx
 from toolbox.utils import sanitize_filename
 
 from . import config as cfg_mod
+from . import storage_guard as guard
+from . import tables as tables_mod
 from .tables import row_summary
 
 CST = timezone(timedelta(hours=8))
@@ -44,6 +46,7 @@ MAX_TOTAL_BYTES = 512 * 1024 * 1024
 MAX_DOC_SECONDS = 900
 MAX_IMAGES_PER_DOC = 10_000
 MAX_URL_LENGTH = 128 * 1024
+MAX_IMAGE_PIXELS = 50_000_000
 
 HEADERS = {
     "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -92,11 +95,15 @@ CREATE INDEX IF NOT EXISTS idx_images_doc ON images (doc_key, tab_id, row_no);
 
 # ==================== 基础 ====================
 
+@guard.serialized(lambda: cfg_mod.tables_db_path())
 def init_db(path=None) -> Path:
-    path = Path(path or cfg_mod.tables_db_path())
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path)) as conn, conn:
-        conn.executescript(_SCHEMA)
+    # tables owns the shared base schema; exact images-only legacy layouts are
+    # accepted by its optional-schema contract, unknown layouts fail closed.
+    path = tables_mod.init_db(path)
+    with closing(sqlite3.connect(path)) as conn:
+        guard.initialize(conn, path, tables_mod._SCHEMA + guard.CAPTURE_SCHEMA + _SCHEMA,
+                         version=2, legacy=(tables_mod._SCHEMA + guard.CAPTURE_SCHEMA,),
+                         suffix=".pre-sec17-image-storage.bak")
     return path
 
 
@@ -275,15 +282,19 @@ def _register_rows(conn, doc_key: str, sheet: dict, now: str,
     return count
 
 
+@guard.serialized(lambda: cfg_mod.tables_db_path(), 2)
 def register_sheet(doc_key: str, sheet: dict, path=None, prune: bool = False) -> int:
     """把一张工作表里的图片 URL 登记（同步流程调用，只写库不下载）。"""
     db = init_db(path)
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
+        guard.configure(conn)
+        conn.execute("BEGIN IMMEDIATE")
         n = _register_rows(conn, str(doc_key), sheet, _now(), prune=prune)
-        conn.commit()
+        guard.commit(conn)
     return n
 
 
+@guard.serialized(lambda: cfg_mod.tables_db_path(), 1)
 def register_doc(doc_key: str, path=None, *, _check=None) -> int:
     """从本地已同步的表格数据补登记图片（供「采集图片」按钮补采旧数据）。"""
     if _check:
@@ -292,6 +303,8 @@ def register_doc(doc_key: str, path=None, *, _check=None) -> int:
     total = 0
     now = _now()
     with closing(sqlite3.connect(db)) as conn, conn:
+        guard.configure(conn)
+        conn.execute("BEGIN IMMEDIATE")
         metas = conn.execute(
             "SELECT tab_id, tab_name, cols_json FROM sheets WHERE doc_key=? AND skipped=0",
             (str(doc_key),)).fetchall()
@@ -322,7 +335,7 @@ def register_doc(doc_key: str, path=None, *, _check=None) -> int:
                 _check()
         if _check:
             _check()
-        conn.commit()
+        guard.commit(conn)
         if _check:
             _check()
     return total
@@ -422,9 +435,29 @@ def _remove_part(part: Path | None, owned) -> None:
         pass
 
 
+def _validate_file(path, check, *, extension=None):
+    """Bounded actual all-frame decoding, including pre-existing cache files."""
+    from .image_probe import probe_image
+    check()
+    path = _safe_image_path(path)
+    with path.open("rb") as stream:
+        content = stream.read(MAX_BYTES + 1)
+    check()
+    result = probe_image(content, max_bytes=MAX_BYTES,
+                         max_pixels=MAX_IMAGE_PIXELS, check=check)
+    expected = str(extension if extension is not None else path.suffix).lower()
+    if expected == ".jpeg":
+        expected = ".jpg"
+    if result["extension"] != expected:
+        raise RuntimeError("图片格式校验失败")
+    check()
+    return len(content)
+
+
 def _download(url: str, target: Path, cookies: dict | None = None,
               *, _budget=None) -> tuple[Path, int]:
     from . import http_api
+    from .resource_guard import ResourceLimitError, reserve
     with http_api.job_identity_scope() as scope:
         budget = _budget if _budget is not None else _ImageBudget(scope)
         if not isinstance(budget, _ImageBudget) or budget.scope is not scope:
@@ -444,9 +477,7 @@ def _download(url: str, target: Path, cookies: dict | None = None,
             scope.stop()
         target = _safe_image_path(target, scope)
         if target.is_file() and target.stat().st_size > 0:
-            size = target.stat().st_size
-            if size > MAX_BYTES:
-                scope.stop()
+            size = _validate_file(target, check)
             check()
             return target, size
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -458,22 +489,33 @@ def _download(url: str, target: Path, cookies: dict | None = None,
         for attempt in range(2):
             part = owned = None
             fd = None
+            reservation = ExitStack()
             try:
                 check()
                 remaining = min(TIMEOUT, MAX_DOWNLOAD_SECONDS - (time.monotonic() - started),
-                                MAX_DOC_SECONDS - (time.monotonic() - budget.started))
+                                MAX_DOC_SECONDS - (time.monotonic() - budget.started),
+                                scope.remaining())
                 if remaining <= 0:
                     scope.stop()
                 with httpx.Client(headers=HEADERS, timeout=remaining, verify=True,
                                   trust_env=False, follow_redirects=False) as client:
                     client.cookies.clear()
                     check()
-                    with client.stream("GET", url, headers=headers) as resp:
+                    with ExitStack() as response_scope:
+                        # Coordinate sending and response-header admission with account
+                        # changes; streaming the body must not hold the account lease.
+                        with scope.effect():
+                            scope.reserve_request()
+                            resp = response_scope.enter_context(client.stream(
+                                "GET", url, headers=headers,
+                                timeout=min(remaining, scope.remaining())))
                         check()
                         if 300 <= resp.status_code < 400:
                             scope.stop()
-                        if resp.status_code in (401, 403):
+                        if resp.status_code == 401:
                             scope.stop(http_api.IdentityChanged)
+                        if resp.status_code == 403:
+                            scope.stop(http_api.SessionStopped)
                         resp.raise_for_status()
                         if resp.status_code != 200:
                             scope.stop()
@@ -489,6 +531,8 @@ def _download(url: str, target: Path, cookies: dict | None = None,
                         if final != target and final.exists():
                             scope.stop()  # 不因服务器修改后缀覆盖另一份已有文件。
                         check()
+                        reservation.enter_context(reserve(int(length) if length is not None else MAX_BYTES,
+                                                          check=check))
                         fd, name = tempfile.mkstemp(prefix=".tcdoc-image-", suffix=".part",
                                                     dir=target.parent)
                         part = Path(name)
@@ -502,11 +546,16 @@ def _download(url: str, target: Path, cookies: dict | None = None,
                             for chunk in resp.iter_raw():
                                 check()
                                 done += len(chunk)
-                                if done > MAX_BYTES:
+                                # A dishonest short Content-Length must never allow a
+                                # part file to outgrow the disk space reserved for it.
+                                if done > MAX_BYTES or (length is not None and done > int(length)):
                                     scope.stop()
                                 budget.consume(len(chunk))
+                                scope.consume_bytes(len(chunk))
                                 fh.write(chunk)
                                 check()
+                            fh.flush()
+                            os.fsync(fh.fileno())
                         check()
                         if done <= 0 or (length is not None and done != int(length)):
                             scope.stop()
@@ -514,20 +563,29 @@ def _download(url: str, target: Path, cookies: dict | None = None,
                         current = part.lstat()
                         if (current.st_dev, current.st_ino) != owned:
                             scope.stop()
+                        _validate_file(part, check, extension=ext)
                         _safe_image_path(final, scope)
                         check()
-                        os.replace(part, final)
+                        with scope.effect():
+                            check()
+                            if os.name == "nt":
+                                os.rename(part, final)
+                            else:
+                                os.link(part, final)
+                                part.unlink()
                         part = None
                         check()
                         return final, done
             except http_api.SessionStopped as exc:
                 scope.stop(type(exc))
+            except ResourceLimitError:
+                scope.stop()
             except (httpx.TransportError, httpx.HTTPStatusError) as exc:
                 check()
                 transient = (isinstance(exc, httpx.TransportError)
                              or exc.response.status_code in (408, 425, 429, 500, 502, 503, 504))
                 if attempt == 0 and transient:
-                    time.sleep(0.8)
+                    scope.wait(0.8)
                     check()
                     continue
                 raise RuntimeError("图片下载失败，请稍后重试") from None
@@ -535,12 +593,15 @@ def _download(url: str, target: Path, cookies: dict | None = None,
                 check()
                 raise RuntimeError("图片保存失败，请稍后重试") from None
             finally:
-                if fd is not None:
-                    try:
-                        os.close(fd)
-                    except OSError:
-                        scope.stop()
-                _remove_part(part, owned)
+                try:
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            scope.stop()
+                    _remove_part(part, owned)
+                finally:
+                    reservation.close()
 
 
 def _update(conn, rec: dict, **fields) -> None:
@@ -552,6 +613,7 @@ def _update(conn, rec: dict, **fields) -> None:
          rec["record_id"], rec["field"], rec["idx"]))
 
 
+@guard.serialized(lambda: cfg_mod.tables_db_path(), 3)
 def download_doc(doc_key: str, doc_name: str, on_status=None, path=None,
                  limit: int = 0, tab_ids: set | None = None) -> dict:
     """下载该文档全部未落盘的图片，返回本次统计（limit 仅用于调试）。
@@ -605,6 +667,8 @@ def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, bud
     existing = 0
     pending: list[dict] = []
     with closing(sqlite3.connect(db)) as conn, conn:
+        guard.configure(conn)
+        conn.execute("BEGIN IMMEDIATE")
         for rec in rows:
             check()
             if not _allowed(rec.get("url")):
@@ -612,9 +676,7 @@ def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, bud
             local = (_safe_image_path(_absolute(rec["local_path"]), scope)
                      if rec.get("local_path") else None)
             if local is not None and local.is_file() and local.stat().st_size > 0:
-                size = local.stat().st_size
-                if size > MAX_BYTES:
-                    scope.stop()
+                size = _validate_file(local, check)
                 check()
                 existing += 1
                 if rec.get("status") != "done":
@@ -627,7 +689,7 @@ def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, bud
                 rec["local_path"] = ""
             pending.append(rec)
         check()
-        conn.commit()
+        guard.commit(conn)
         check()
 
     if limit and limit > 0:
@@ -644,6 +706,7 @@ def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, bud
     errors: list[str] = []
     cookies = _login_cookies(scope)
     with closing(sqlite3.connect(db)) as conn, conn:
+        guard.configure(conn)
         with ThreadPoolExecutor(max_workers=WORKERS) as pool:
             futures = {}
             try:
@@ -675,7 +738,7 @@ def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, bud
                             errors.append(f"图片 {i}：{message}")
                     if i % 10 == 0 or i == len(pending):
                         check()
-                        conn.commit()
+                        guard.commit(conn)
                         check()
                         emit(f"下载表格图片 {i}/{len(pending)}（失败 {failed}）")
             except http_api.SessionStopped as exc:
@@ -687,7 +750,7 @@ def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, bud
                     future.cancel()
                 scope.stop()
         check()
-        conn.commit()
+        guard.commit(conn)
         check()
 
     stats.update(downloaded=done, failed=failed, pending=0, errors=errors)
@@ -695,14 +758,17 @@ def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, bud
     return stats
 
 
+@guard.serialized(lambda: cfg_mod.tables_db_path(), 1)
 def clear_doc(doc_key: str, path=None) -> int:
     """删除该文档的图片登记（已下载文件保留，便于重新添加文档后继续用）。"""
     db = init_db(path)
-    with sqlite3.connect(db) as conn:
+    with closing(sqlite3.connect(db)) as conn, conn:
+        guard.configure(conn)
+        conn.execute("BEGIN IMMEDIATE")
         n = conn.execute("SELECT COUNT(*) FROM images WHERE doc_key=?",
                          (str(doc_key),)).fetchone()[0]
         conn.execute("DELETE FROM images WHERE doc_key=?", (str(doc_key),))
-        conn.commit()
+        guard.commit(conn)
     return int(n or 0)
 
 

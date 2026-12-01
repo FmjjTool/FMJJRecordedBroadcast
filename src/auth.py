@@ -25,8 +25,10 @@ console = Console()
 # 统一走 config_manager：exe 旁不可写（如装在 Program Files）时自动落 AppData
 COOKIE_FILE = str(get_config_dir() / "cookies.json")
 _cookie_lock = threading.RLock()
+_identity_lease_state = threading.local()
 _COOKIE_LOCK_TIMEOUT = 5.0
 _COOKIE_MAX_BYTES = 4 * 1024 * 1024
+_COOKIE_EPOCH_MAX = 2 ** 63 - 1
 
 
 # ==================== Cookie 加密（Fernet + 本机标识派生密钥） ====================
@@ -62,6 +64,35 @@ class CookieEncryptionError(RuntimeError):
 
 class CookieStorageError(RuntimeError):
     """凭据存储不可安全更新；不向调用方暴露路径或底层异常。"""
+
+
+class CookieIdentityError(CookieStorageError):
+    """无法严格确认当前身份或取得匹配的执行租约。"""
+
+
+class CookieIdentitySnapshot:
+    """单次严格读取的有效身份；值和版本仅留在内存，不参与 repr。"""
+
+    __slots__ = ("_platform", "_value", "_token")
+
+    def __init__(self, platform, value, token):
+        object.__setattr__(self, "_platform", platform)
+        object.__setattr__(self, "_value", value)
+        object.__setattr__(self, "_token", token)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("身份快照不可修改")
+
+    def __repr__(self):
+        return "CookieIdentitySnapshot(<protected>)"
+
+    @property
+    def value(self):
+        return self._value
+
+    @property
+    def token(self):
+        return self._token
 
 
 def _encrypt_cookie(s: str) -> str:
@@ -214,16 +245,22 @@ def _read_store() -> tuple[dict, tuple | None]:
             or not isinstance(raw.get("cookie_times", {}), dict)
             or any(not isinstance(v, str) for v in raw.get("cookie_times", {}).values())
             or ("cookie_enabled" in raw and type(raw["cookie_enabled"]) is not bool)
+            or ("cookie_identity_epoch" in raw and (
+                type(raw["cookie_identity_epoch"]) is not int
+                or not 1 <= raw["cookie_identity_epoch"] <= _COOKIE_EPOCH_MAX))
             or ("updated_at" in raw and not isinstance(raw["updated_at"], str))):
         raise CookieStorageError("凭据存储格式无效，未保存更改")
     return raw, (_file_stamp(after), hashlib.sha256(data).digest())
 
 
 @contextmanager
-def _write_scope():
+def _write_scope(*, identity=False):
     """同线程、跨线程和协作进程均在整个读改写期间持锁。"""
     with _cookie_lock:
+        if getattr(_identity_lease_state, "active", False):
+            raise CookieIdentityError("身份执行期间不能更新凭据")
         lock = None
+        entered = False
         try:
             path = Path(COOKIE_FILE).absolute()
             _check_storage_path(path, missing=True)
@@ -255,10 +292,13 @@ def _write_scope():
                     if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or time.monotonic() >= deadline:
                         raise CookieStorageError("凭据存储正忙或无法锁定，未保存更改") from None
                     time.sleep(0.025)
+            entered = True
             yield
         except (CookieEncryptionError, CookieStorageError):
             raise
         except Exception:
+            if identity and entered:
+                raise
             raise CookieStorageError("凭据存储更新失败，未保存更改") from None
         finally:
             if lock is not None:
@@ -271,7 +311,15 @@ def _write_scope():
 
 def _write_store(raw: dict, expected: tuple | None):
     """同盘暂存并 flush/fsync，校验原版本后发布；从不截断原文件。"""
-    payload = json.dumps(raw, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+    previous, current = _read_store()
+    if current != expected:
+        raise CookieStorageError("凭据存储已被其它操作修改，未保存更改")
+    epoch = previous.get("cookie_identity_epoch", 0)
+    if epoch >= _COOKIE_EPOCH_MAX:
+        raise CookieStorageError("凭据身份版本已达上限，未保存更改")
+    candidate = dict(raw)
+    candidate["cookie_identity_epoch"] = epoch + 1
+    payload = json.dumps(candidate, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
     if len(payload) > _COOKIE_MAX_BYTES:
         raise CookieStorageError("凭据存储超过限额，未保存更改")
     path = Path(COOKIE_FILE).absolute()
@@ -287,6 +335,7 @@ def _write_store(raw: dict, expected: tuple | None):
             raise CookieStorageError("凭据存储已被其它操作修改，未保存更改")
         os.replace(temporary, path)
         temporary = None
+        raw["cookie_identity_epoch"] = epoch + 1
         _invalidate_cache()
     finally:
         if temporary is not None:
@@ -351,6 +400,75 @@ def _cookie_times_from_raw(raw: dict) -> dict[str, str]:
         for p in raw.get("cookies", {}):
             times[p] = global_time
     return times
+
+
+def _identity_snapshot_locked(platform: str) -> CookieIdentitySnapshot:
+    try:
+        if (type(platform) is not str or not platform or len(platform) > 128
+                or any(ord(char) < 32 or ord(char) == 127 for char in platform)):
+            raise ValueError
+        raw, version = _read_store()
+        stored = raw.get("cookies", {}).get(platform, "")
+        value = _decrypt_cookie(stored)
+        if stored.startswith("enc:") and not value:
+            raise ValueError
+        ttl = COOKIE_TTL_DAYS.get(platform, 0)
+        expired = False
+        if value and ttl > 0:
+            saved_at = _cookie_times_from_raw(raw).get(platform, "")
+            if saved_at:
+                saved = datetime.strptime(saved_at, "%Y-%m-%d %H:%M:%S")
+                expired = datetime.now() - saved > timedelta(days=ttl)
+        if not raw.get("cookie_enabled", True) or expired:
+            value = ""
+        # Epoch detects cooperative A→B→A, including enable/disable within one
+        # timestamp tick. Legacy reads do not migrate; observed file versions
+        # also fail closed. Non-cooperative replacement is not an atomic lease.
+        token = (raw.get("cookie_identity_epoch"), version)
+        return CookieIdentitySnapshot(platform, value, token)
+    except Exception:
+        raise CookieIdentityError("登录身份不可安全读取") from None
+
+
+@contextmanager
+def cookie_identity_lease(platform: str, expected: CookieIdentitySnapshot | None = None):
+    """序列化协作管理器写入与一次受保护副作用；不撤回在途外部操作。
+
+    复用规范写入锁。只读身份不会改写凭据或迁移旧格式；缺少锁文件时
+    可能由现有锁协议创建非凭据锁文件。嵌套读取复用同线程租约。
+    """
+    def read():
+        snapshot = _identity_snapshot_locked(platform)
+        if expected is not None and (type(expected) is not CookieIdentitySnapshot
+                or expected._platform != platform or expected.token != snapshot.token
+                or expected.value != snapshot.value):
+            raise CookieIdentityError("登录身份已变化")
+        return snapshot
+
+    if getattr(_identity_lease_state, "active", False):
+        with _cookie_lock:
+            snapshot = read()
+            yield snapshot
+            current = read()
+            if current.token != snapshot.token or current.value != snapshot.value:
+                raise CookieIdentityError("登录身份已变化")
+        return
+    with _write_scope(identity=True):
+        _identity_lease_state.active = True
+        try:
+            snapshot = read()
+            yield snapshot
+            current = read()
+            if current.token != snapshot.token or current.value != snapshot.value:
+                raise CookieIdentityError("登录身份已变化")
+        finally:
+            _identity_lease_state.active = False
+
+
+def cookie_identity_snapshot(platform: str) -> CookieIdentitySnapshot:
+    """从同一 raw 读取开关、值和 TTL；读取失败绝不降级成匿名。"""
+    with cookie_identity_lease(platform) as snapshot:
+        return snapshot
 
 
 def save_cookies(cookies: dict[str, str], cookie_times: dict[str, str] | None = None):

@@ -24,6 +24,8 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 from . import config as cfg_mod
+from . import storage_guard as guard
+from .resource_guard import ResourceLimitError
 
 CST = timezone(timedelta(hours=8))
 CHANGE_TEXT_LIMIT = 4000   # 变更记录里的正文摘录上限，避免历史版本把库撑大
@@ -43,7 +45,6 @@ CREATE TABLE IF NOT EXISTS page_assets (
     doc_key TEXT NOT NULL, page_id TEXT NOT NULL, images_json TEXT NOT NULL,
     PRIMARY KEY (doc_key, page_id));
 CREATE TABLE IF NOT EXISTS archive_meta (key TEXT PRIMARY KEY, value TEXT);
-INSERT OR REPLACE INTO archive_meta VALUES ('schema_version', '2');
 """
 
 
@@ -55,109 +56,40 @@ def db_path() -> Path:
     return cfg_mod.pages_db_path()
 
 
+def _legacy_schemas():
+    core = _SCHEMA.split("CREATE TABLE IF NOT EXISTS page_assets")[0]
+    return (core, core + "CREATE TABLE IF NOT EXISTS archive_meta (key TEXT PRIMARY KEY, value TEXT);")
+
+
+@guard.serialized(db_path)
 def init_db(path=None) -> Path:
-    conn = None
-    failed = False
-    try:
-        _check_active()
-        path = Path(path or db_path())
-        _check_active()
-        existed = path.is_file()
-        _check_active()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        _check_active()
-        conn = sqlite3.connect(path)
-        _check_active()
-        conn.execute("PRAGMA busy_timeout=10000")
-        _check_active()
-        if existed:
-            names = {row[0] for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'")}
-            _check_active()
-            if "pages" in names and "page_assets" not in names:
-                _backup_before_images(conn, path)
-        _check_active()
-        conn.execute("PRAGMA journal_mode=WAL")
-        _check_active()
-        conn.execute("BEGIN IMMEDIATE")
-        _check_active()
-        # 固定 schema 不含分号字面量；逐句执行避免 executescript 隐式提交。
-        for statement in _SCHEMA.split(";"):
-            if statement.strip():
-                _check_active()
-                conn.execute(statement.strip())
-                _check_active()
-        _check_active()
-        conn.commit()
-        _check_active()
-    except BaseException:
-        failed = True
-        if conn is not None:
-            try:
-                conn.rollback()
-            except Exception:
-                pass  # 保留原失败；close 仍会释放连接，已提交数据不撤销。
-        _check_active()
-        raise
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                _check_active()
-                if not failed:
-                    raise
-        _check_active()
+    _check_active()
+    path = guard.checked_path(path or db_path())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path)) as conn:
+        guard.initialize(conn, path, _SCHEMA + guard.CAPTURE_SCHEMA, version=2,
+            legacy=(_SCHEMA, *_legacy_schemas()),
+            suffix=".pre-sec17-body-images.bak", meta_version=True)
+    _check_active()
     return path
 
 
+@guard.capture_input()
+@guard.serialized(db_path, 1)
+def capture_ticket(doc_key: str, path=None) -> int:
+    path = init_db(path)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        guard.configure(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        ticket = guard.issue_ticket(conn, doc_key)
+        guard.commit(conn)
+    return ticket
+
+
 def _backup_before_images(conn, path: Path) -> None:
-    """旧库首次追加图片表前做一次一致性备份；失败则不开始升级。"""
-    fd = temporary = destination = None
-    failed = False
-    try:
-        _check_active()
-        backup = path.with_name(path.name + ".pre-body-images.bak")
-        if backup.exists():
-            _check_active()
-            return
-        _check_active()
-        fd, temporary = tempfile.mkstemp(prefix=path.name + ".", suffix=".bak.tmp", dir=path.parent)
-        _check_active()
-        os.close(fd)
-        fd = None
-        _check_active()
-        destination = sqlite3.connect(temporary)
-        _check_active()
-        conn.backup(destination, pages=64, progress=lambda *_: _check_active())
-        _check_active()
-        destination.close()
-        destination = None
-        _check_active()
-        if not backup.exists():
-            _check_active()
-            os.replace(temporary, backup)
-        # 发布后的完整备份保留；此时失效只阻止后续迁移。
-        _check_active()
-    except BaseException:
-        failed = True
-        _check_active()
-        raise
-    finally:
-        cleanup_error = None
-        for resource, cleanup in (
-                (destination, lambda value: value.close()),
-                (fd, os.close),
-                (temporary, lambda value: os.unlink(value) if os.path.exists(value) else None)):
-            try:
-                if resource is not None:
-                    cleanup(resource)
-            except Exception as exc:
-                if cleanup_error is None:
-                    cleanup_error = exc
-        _check_active()
-        if cleanup_error is not None and not failed:
-            raise cleanup_error
+    guard.migration_backup(conn, path, ".pre-sec17-body-images.bak",
+        lambda source: guard.validate_schema(source, (_SCHEMA + guard.CAPTURE_SCHEMA, _SCHEMA, *_legacy_schemas()),
+            2, meta_version=True))
 
 
 # ==================== 写入 ====================
@@ -227,8 +159,9 @@ def _keep_downloaded_images(images: list[dict], previous: str | None) -> list[di
     return result
 
 
+@guard.serialized(db_path, 4)
 def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
-                 path=None) -> dict:
+                 path=None, *, expected_generation: int | None = None) -> dict:
     """把本次预览的逐页正文落库，并返回增量统计 + 自动快照路径。"""
     _check_active()
     doc_key = str(doc.get("key") or "")
@@ -246,8 +179,9 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
              "complete": bool(complete)}
     with closing(sqlite3.connect(path)) as conn, conn:
         _check_active()
-        conn.execute("PRAGMA busy_timeout=10000")
+        guard.configure(conn)
         conn.execute("BEGIN IMMEDIATE")
+        guard.assert_ticket(conn, doc_key, expected_generation)
         old = {row[0]: {"title": row[1], "level": row[2], "order": row[3],
                         "content": row[4], "hash": row[5]}
                for row in conn.execute(
@@ -341,7 +275,7 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
                     (now, doc_key, page_id, prev["title"], "删除",
                      prev["title"], _clip(prev["content"]), ""))
         _check_active()
-        conn.commit()
+        guard.commit(conn)
         _check_active()
 
     try:
@@ -354,6 +288,12 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
             doc, markdown_for_pages(saved_pages, relative_to=target.parent), path=target))
         _check_active()
         stats["images"] = sum(len(page.get("images") or []) for page in saved_pages)
+    except ResourceLimitError:
+        from . import http_api
+        scope = http_api._JOB_IDENTITY.get()
+        if scope is not None:
+            scope.stop()
+        raise
     except Exception as exc:  # noqa: BLE001 - 快照失败不影响预览
         from .http_api import SessionStopped
         if isinstance(exc, SessionStopped):
@@ -366,6 +306,12 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
         stats["version"] = versions.capture_body(
             doc, path=path, complete=bool(complete and not stats["skipped"]))
         _check_active()
+    except ResourceLimitError:
+        from . import http_api
+        scope = http_api._JOB_IDENTITY.get()
+        if scope is not None:
+            scope.stop()
+        raise
     except Exception as exc:  # noqa: BLE001 - 版本失败不能丢失刚提交的正文，调用方单独展示
         from .http_api import SessionStopped
         if isinstance(exc, SessionStopped):
@@ -383,7 +329,7 @@ def snapshot_path(doc: dict) -> Path:
 def export_snapshot(doc: dict, text: str, path=None) -> Path:
     """写一份自动更新的 Markdown 快照（每次预览覆盖，历史变化在 page_changes 里）。"""
     _check_active()
-    target = Path(path or snapshot_path(doc))
+    target = guard.checked_path(path or snapshot_path(doc))
     _check_active()
     target.parent.mkdir(parents=True, exist_ok=True)
     ts = now_str()
@@ -404,7 +350,10 @@ def export_snapshot(doc: dict, text: str, path=None) -> Path:
             stream.flush()
             os.fsync(stream.fileno())
         _check_active()
-        os.replace(temporary, target)
+        with guard.effect():
+            guard.checked_path(target)
+            os.replace(temporary, target)
+            guard.sync_parent(target)
         _check_active()
     except BaseException:
         failed = True
@@ -427,6 +376,7 @@ def pages_of(doc_key: str, path=None) -> list[dict]:
     """该文档本地存档的全部页面（按侧栏顺序）。"""
     path = init_db(path)
     with closing(sqlite3.connect(path)) as conn:
+        conn.execute("BEGIN")
         rows = conn.execute(
             "SELECT page_id, title, level, page_order, page_url, content, fetched_at "
             "FROM pages WHERE doc_key=? ORDER BY page_order", (doc_key,)).fetchall()
@@ -451,6 +401,7 @@ def recent_changes(doc_key: str, limit: int = 100, path=None) -> list[dict]:
 def stats(doc_key: str, path=None) -> dict:
     path = init_db(path)
     with closing(sqlite3.connect(path)) as conn:
+        conn.execute("BEGIN")
         n_pages, n_chars = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(LENGTH(content)),0) FROM pages WHERE doc_key=?",
             (doc_key,)).fetchone()
@@ -463,9 +414,11 @@ def clear_doc(doc_key: str, path=None) -> int:
     """删除该文档的全部正文存档与变更记录，返回删除的页数。"""
     path = init_db(path)
     with closing(sqlite3.connect(path)) as conn:
+        guard.configure(conn)
+        conn.execute("BEGIN IMMEDIATE")
         n = conn.execute("SELECT COUNT(*) FROM pages WHERE doc_key=?", (doc_key,)).fetchone()[0]
         conn.execute("DELETE FROM pages WHERE doc_key=?", (doc_key,))
         conn.execute("DELETE FROM page_changes WHERE doc_key=?", (doc_key,))
         conn.execute("DELETE FROM page_assets WHERE doc_key=?", (doc_key,))
-        conn.commit()
+        guard.commit(conn)
     return n

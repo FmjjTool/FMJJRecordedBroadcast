@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlparse
 from toolbox.browser import launch as pw_launch
 
 from . import config as cfg_mod
-from . import body_images
+from . import body_images, resource_guard
 from .browser_identity import (BrowserIdentityGuard, SessionStopped, browser_step,
                                browser_task, check_active, current_scope,
                                require_browser_context, validate_document)
@@ -848,6 +848,8 @@ def _read_aio_pages(page, pages: list[dict], on_status, doc=None,
             # 本页尚未完成时不交给存档；携带此前已经读完的页面供外层保留。
             exc.completed_pages = list(results)
             raise
+        except resource_guard.ResourceLimitError:
+            raise
         except SessionStopped:
             raise
         except Exception:  # noqa: BLE001 - 单页失败继续抓其余页面，不输出URL或本地路径
@@ -870,7 +872,8 @@ def join_pages(pages: list[dict]) -> str:
 
 
 @browser_step
-def _save_cancelled_pages(doc: dict, exc, pages: list[dict], on_status=None) -> None:
+def _save_cancelled_pages(doc: dict, exc, pages: list[dict], on_status=None,
+                          *, expected_generation: int | None = None) -> None:
     """取消时只保存本轮完整成功页；不删除旧页面，不覆盖未完成页。"""
     current_scope()
     completed = [item for item in pages if isinstance(item, dict) and not item.get("error")]
@@ -878,10 +881,13 @@ def _save_cancelled_pages(doc: dict, exc, pages: list[dict], on_status=None) -> 
         return
     try:
         from . import archive
-        archive.save_preview(doc, completed, join_pages(completed), complete=False)
+        archive.save_preview(doc, completed, join_pages(completed), complete=False,
+                             expected_generation=expected_generation)
         check_active()
         exc.saved_pages = len(completed)
         _emit(on_status, f"已取消，已保留本轮完成的 {len(completed)} 篇正文")
+    except resource_guard.ResourceLimitError:
+        raise
     except SessionStopped:
         raise
     except Exception:  # noqa: BLE001 - 保留取消异常，不暴露本地路径
@@ -892,15 +898,18 @@ def _save_cancelled_pages(doc: dict, exc, pages: list[dict], on_status=None) -> 
 
 @browser_step
 def _finish_preview(doc: dict, page, text: str, pages: list[dict],
-                    complete: bool) -> dict:
+                    complete: bool, *, expected_generation: int | None = None) -> dict:
     """组装预览结果，并自动存档（落库 + Markdown 快照）；存档失败不影响预览。"""
     current_scope()
     result = {"ok": True, "title": doc.get("name") or page.title(),
               "url": doc.get("url") or page.url, "text": text, "pages": pages}
     try:
         from . import archive
-        result["save"] = archive.save_preview(doc, pages, text, complete=complete)
+        result["save"] = archive.save_preview(doc, pages, text, complete=complete,
+                                              expected_generation=expected_generation)
         check_active()
+    except resource_guard.ResourceLimitError:
+        raise
     except SessionStopped:
         raise
     except Exception:  # noqa: BLE001 - 本地存档失败不能挡住预览
@@ -929,6 +938,8 @@ def preview(doc: dict, on_status=None, is_cancelled=None) -> dict:
     """打开文档并提取正文（软件内只读预览；表格类请在「表格同步」里看）。"""
     validate_document(doc)
     body_images._check_cancelled(is_cancelled)
+    from . import archive
+    generation = browser_step(archive.capture_ticket)(str(doc["key"]))
     sync_playwright = _sync_api()
     _emit(on_status, "正在打开文档……")
     with sync_playwright() as p:
@@ -979,10 +990,14 @@ def preview(doc: dict, on_status=None, is_cancelled=None) -> dict:
                         completed_pages = results
                         body_images._check_cancelled(is_cancelled)
                         return _finish_preview(doc, page, join_pages(results),
-                                               results, complete=tree_complete)
+                                               results, complete=tree_complete,
+                                               expected_generation=generation)
                 except body_images.BodyImagesCancelled as exc:
                     _save_cancelled_pages(doc, exc,
-                                          getattr(exc, "completed_pages", completed_pages), on_status)
+                                          getattr(exc, "completed_pages", completed_pages), on_status,
+                                          expected_generation=generation)
+                    raise
+                except resource_guard.ResourceLimitError:
                     raise
                 except SessionStopped:
                     raise
@@ -1020,7 +1035,7 @@ def preview(doc: dict, on_status=None, is_cancelled=None) -> dict:
             page_item = {"id": page_id, "title": doc.get("name") or page.title(),
                          "level": 0, "text": text, "error": "", "images": images}
             return _finish_preview(doc, page, text, [page_item],
-                                   complete=(kind != "aio"))
+                                   complete=(kind != "aio"), expected_generation=generation)
         finally:
             try:
                 if capture is not None:

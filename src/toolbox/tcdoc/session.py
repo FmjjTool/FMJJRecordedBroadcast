@@ -9,6 +9,8 @@ Cookie 不能保证重建站点的 localStorage，缺失时应明确失败，不
 from __future__ import annotations
 
 import re
+import sys
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -24,6 +26,79 @@ MAX_COOKIES = 256
 _COOKIE_NAME = re.compile(r"[!#$%&'*+.^_\x60|~0-9A-Za-z-]{1,256}\Z")
 _HOST_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _LOGIN_UNAVAILABLE = "登录状态不可用，请稍后重试"
+
+
+class IdentityUnavailable(RuntimeError):
+    """严格身份读取或租约不可用，不能退化成匿名。"""
+
+
+class IdentitySnapshot:
+    """不显示票据的不可变管理器快照。"""
+
+    __slots__ = ("_manager", "_value", "_token")
+
+    def __init__(self, manager):
+        object.__setattr__(self, "_manager", manager)
+        object.__setattr__(self, "_value", manager.value)
+        object.__setattr__(self, "_token", manager.token)
+
+    def __setattr__(self, name, value):
+        raise AttributeError("身份快照不可修改")
+
+    def __repr__(self):
+        return "IdentitySnapshot(<protected>)"
+
+    @property
+    def value(self):
+        return self._value
+
+    @property
+    def token(self):
+        return self._token
+
+
+def identity_snapshot() -> IdentitySnapshot:
+    """单次严格读取开关、票据、时间和持久版本，错误不当作未登录。"""
+    try:
+        mod = _auth()
+        if mod is None:
+            raise ValueError
+        snapshot = IdentitySnapshot(mod.cookie_identity_snapshot(PLATFORM))
+        parse_cookie_string(snapshot.value)
+        return snapshot
+    except Exception:
+        raise IdentityUnavailable(_LOGIN_UNAVAILABLE) from None
+
+
+@contextmanager
+def identity_lease(expected: IdentitySnapshot):
+    """与协作管理器写入互斥；副作用自身的异常保留原类型。"""
+    entered = False
+    try:
+        if type(expected) is not IdentitySnapshot:
+            raise ValueError
+        mod = _auth()
+        if mod is None:
+            raise ValueError
+        lease = mod.cookie_identity_lease(PLATFORM, expected._manager)
+        current = lease.__enter__()
+        entered = True
+        if current.value != expected.value or current.token != expected.token:
+            raise ValueError
+    except Exception:
+        if entered:
+            lease.__exit__(*sys.exc_info())
+        raise IdentityUnavailable(_LOGIN_UNAVAILABLE) from None
+    try:
+        yield expected
+    except BaseException:
+        lease.__exit__(*sys.exc_info())
+        raise
+    else:
+        try:
+            lease.__exit__(None, None, None)
+        except Exception:
+            raise IdentityUnavailable(_LOGIN_UNAVAILABLE) from None
 
 
 def _auth():
@@ -130,7 +205,15 @@ def apply_to_context(context, text: str | None = None) -> int:
     调用方须提供全新上下文，失败后关闭它。显式 text 只能匹配当前票据，
     不能绕过关闭/清除/失效；注入前后账号变化或浏览器失败均明确拒绝。
     """
-    current = cookie_string()
+    from .http_api import _JOB_IDENTITY
+
+    scope = _JOB_IDENTITY.get()
+    if scope is not None:
+        scope.check()
+        snapshot = scope._snapshot
+    else:
+        snapshot = identity_snapshot()
+    current = snapshot.value
     if text is not None and (not current or type(text) is not str or text != current):
         raise RuntimeError(_LOGIN_UNAVAILABLE)
     if not current:
@@ -164,7 +247,8 @@ def apply_to_context(context, text: str | None = None) -> int:
                 values[name] = value
     except Exception:  # noqa: BLE001 - 不在未知上下文上叠加账号
         raise RuntimeError(_LOGIN_UNAVAILABLE) from None
-    if cookie_string() != current:
+    observed = identity_snapshot()
+    if observed.token != snapshot.token or observed.value != current:
         raise RuntimeError(_LOGIN_UNAVAILABLE)
     cookies = []
     for name, value in jar.items():
@@ -178,9 +262,8 @@ def apply_to_context(context, text: str | None = None) -> int:
     if not cookies:
         return 0
     try:
-        context.add_cookies(cookies)
-        if cookie_string() != current:
-            raise RuntimeError
+        with scope.effect() if scope is not None else identity_lease(snapshot):
+            context.add_cookies(cookies)
         return len(cookies)
     except Exception:  # noqa: BLE001 - 注入失败不能继续业务
         raise RuntimeError(_LOGIN_UNAVAILABLE) from None

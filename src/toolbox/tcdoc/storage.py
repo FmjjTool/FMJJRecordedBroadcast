@@ -16,6 +16,8 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
+from . import storage_guard as guard
+
 DAILY_SCHEMA = """
 CREATE TABLE IF NOT EXISTS daily (
     id             INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -68,8 +70,10 @@ def today_str() -> str:
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
-    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+    db_path = guard.checked_path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(db_path), timeout=10)
+    guard.configure(conn)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -78,16 +82,36 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
 
 
+def _schemas():
+    current = DAILY_SCHEMA + ";" + SNAPSHOT_SCHEMA + ";" + BROWSER_SCHEMA
+    legacy, variants = [], []
+    for daily_old in (False, True):
+        for snapshot_old in (False, True):
+            daily = DAILY_SCHEMA.replace("    readers        INTEGER,", "") if daily_old else DAILY_SCHEMA
+            snapshot = SNAPSHOT_SCHEMA.replace("    readers    INTEGER,", "") if snapshot_old else SNAPSHOT_SCHEMA
+            base = daily + ";" + snapshot + ";"
+            legacy.extend((base, base + BROWSER_SCHEMA))
+            upgraded = base + BROWSER_SCHEMA
+            if daily_old:
+                upgraded += "ALTER TABLE daily ADD COLUMN readers INTEGER;"
+            if snapshot_old:
+                upgraded += "ALTER TABLE snapshots ADD COLUMN readers INTEGER;"
+            variants.append(upgraded)
+    return current, tuple(legacy), tuple(variants)
+
+
 def init_db(db_path: Path) -> None:
-    """建表；早期库缺列（readers）时自动补列，老库数据不丢。"""
-    with closing(_connect(db_path)) as conn, conn:
-        conn.execute(DAILY_SCHEMA)
-        conn.execute(SNAPSHOT_SCHEMA)
-        conn.executescript(BROWSER_SCHEMA)
-        if "readers" not in _columns(conn, "daily"):
-            conn.execute("ALTER TABLE daily ADD COLUMN readers INTEGER")
-        if "readers" not in _columns(conn, "snapshots"):
-            conn.execute("ALTER TABLE snapshots ADD COLUMN readers INTEGER")
+    """只迁移已知旧结构；任何未知版本在 DDL 与版本写入前拒绝。"""
+    with guard.workflow_gate(db_path):
+        with closing(_connect(db_path)) as conn:
+            schema, legacy, variants = _schemas()
+            def migrate(connection):
+                if "readers" not in _columns(connection, "daily"):
+                    connection.execute("ALTER TABLE daily ADD COLUMN readers INTEGER")
+                if "readers" not in _columns(connection, "snapshots"):
+                    connection.execute("ALTER TABLE snapshots ADD COLUMN readers INTEGER")
+            guard.initialize(conn, db_path, schema, version=2, legacy=legacy,
+                current_variants=variants, suffix=".pre-sec17-metrics-storage.bak", migrate=migrate)
 
 
 # ==================== 写入 ====================
@@ -100,6 +124,7 @@ def add_snapshot(db_path: Path, doc_key: str, ts: str, views, members,
             " VALUES (?, ?, ?, ?, ?, ?, ?)",
             (doc_key, ts, views, members, readers, 1 if ok else 0, message),
         )
+        guard.commit(conn)
 
 
 def previous_entry(db_path: Path, doc_key: str) -> sqlite3.Row | None:
@@ -111,18 +136,21 @@ def previous_entry(db_path: Path, doc_key: str) -> sqlite3.Row | None:
 
 def append_daily(db_path: Path, doc_key: str, ts: str, day: str,
                  views, members, readers) -> None:
-    """每次采集追加一行，增量相对该文档上一次采集计算。"""
-    prev = previous_entry(db_path, doc_key)
-    views_delta = (views - prev["views"]
-                   if (prev and views is not None and prev["views"] is not None) else None)
-    members_delta = (members - prev["members"]
-                     if (prev and members is not None and prev["members"] is not None) else None)
+    """同一 IMMEDIATE 事务中读前次并追加，避免并发采集共用旧增量。"""
     with closing(_connect(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        prev = conn.execute(
+            "SELECT * FROM daily WHERE doc_key=? ORDER BY ts DESC,id DESC LIMIT 1",
+            (doc_key,)).fetchone()
+        views_delta = (views - prev["views"]
+            if prev and views is not None and prev["views"] is not None else None)
+        members_delta = (members - prev["members"]
+            if prev and members is not None and prev["members"] is not None else None)
         conn.execute(
-            "INSERT INTO daily (doc_key, ts, date, views, members, readers,"
-            " views_delta, members_delta) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (doc_key, ts, day, views, members, readers, views_delta, members_delta),
-        )
+            "INSERT INTO daily (doc_key,ts,date,views,members,readers,views_delta,members_delta) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (doc_key,ts,day,views,members,readers,views_delta,members_delta))
+        guard.commit(conn)
 
 
 def save_browsers(db_path: Path, doc_key: str, rows: list[dict], ts: str) -> dict:
@@ -133,6 +161,7 @@ def save_browsers(db_path: Path, doc_key: str, rows: list[dict], ts: str) -> dic
     """
     added = updated = 0
     with closing(_connect(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         for row in rows:
             uid = str(row.get("uid") or "")
             if not uid:
@@ -158,12 +187,14 @@ def save_browsers(db_path: Path, doc_key: str, rows: list[dict], ts: str) -> dic
                 " last_seen = ? WHERE doc_key = ? AND uid = ?",
                 (row.get("nick"), row.get("avatar"), row.get("uid_source"),
                  last_ts, ts, doc_key, uid))
+        guard.commit(conn)
     return {"added": added, "updated": updated, "total": len(rows)}
 
 
 def refresh_deltas(db_path: Path, doc_key: str) -> None:
     """按采集顺序补算增量（历史数据被修正 / 导入后保持一致）。"""
     with closing(_connect(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         rows = conn.execute(
             "SELECT id, views, members FROM daily WHERE doc_key = ?"
             " ORDER BY ts, id", (doc_key,)
@@ -183,6 +214,7 @@ def refresh_deltas(db_path: Path, doc_key: str) -> None:
                 prev_views = views
             if members is not None:
                 prev_members = members
+        guard.commit(conn)
 
 
 # ==================== 读取 ====================
@@ -240,10 +272,12 @@ def doc_stats(db_path: Path, doc_key: str) -> tuple[int, str]:
 def clear_doc(db_path: Path, doc_key: str) -> int:
     """删除某文档的全部历史（文档清单里移除文档时可选）。返回删除行数。"""
     with closing(_connect(db_path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         n = conn.execute("SELECT COUNT(*) FROM daily WHERE doc_key = ?", (doc_key,)).fetchone()[0]
         conn.execute("DELETE FROM daily WHERE doc_key = ?", (doc_key,))
         conn.execute("DELETE FROM snapshots WHERE doc_key = ?", (doc_key,))
         conn.execute("DELETE FROM browsers WHERE doc_key = ?", (doc_key,))
+        guard.commit(conn)
     return int(n or 0)
 
 
@@ -279,6 +313,7 @@ def import_legacy(legacy_db_path: Path, target_db: Path) -> tuple[int, int]:
         return (row["doc_key"], str(row["ts"]))
 
     with closing(_connect(target_db)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
         exist_daily = {_mark(row) for row in conn.execute(
             "SELECT doc_key, ts FROM daily")}
         exist_snap = {_mark(row) for row in conn.execute(
@@ -315,4 +350,19 @@ def import_legacy(legacy_db_path: Path, target_db: Path) -> tuple[int, int]:
             )
             exist_snap.add(mark)
             snap_n += 1
+        guard.commit(conn)
     return (daily_n, snap_n)
+
+
+def report_snapshot(db_path: Path, doc_key: str) -> tuple[list[dict], list[dict], list[dict]]:
+    with closing(_connect(db_path)) as conn:
+        conn.execute("BEGIN")
+        daily = [dict(row) for row in conn.execute(
+            "SELECT * FROM daily WHERE doc_key=? ORDER BY ts,id", (doc_key,)).fetchall()]
+        snapshots = [dict(row) for row in conn.execute(
+            "SELECT * FROM snapshots WHERE doc_key=? ORDER BY id DESC LIMIT 5000",
+            (doc_key,)).fetchall()][::-1]
+        browsers = [dict(row) for row in conn.execute(
+            "SELECT * FROM browsers WHERE doc_key=? ORDER BY COALESCE(last_ts,0) DESC",
+            (doc_key,)).fetchall()]
+    return daily, snapshots, browsers

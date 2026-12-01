@@ -37,6 +37,7 @@ def _collect_members(doc_key, on_status, is_cancelled):
     paths = browser_step(_archive_guard)("members", doc)
     status("正在读取文档成员；可在落盘前取消")
     try:
+        generation = browser_step(members.capture_ticket)(doc["key"], path=paths["database"])
         result = browser_step(members.collect)(
             doc, on_status=lambda _text: status("正在读取成员名单；可在落盘前取消"))
     except http_api.SessionStopped:
@@ -50,7 +51,8 @@ def _collect_members(doc_key, on_status, is_cancelled):
     status("正在保存成员名单及导出文件")
     try:
         browser_step(_archive_guard)("members", doc, paths)
-        saved = browser_step(members.save)(result, path=paths["database"])
+        saved = browser_step(members.save)(
+            result, path=paths["database"], expected_generation=generation)
     except http_api.SessionStopped:
         raise
     except Exception:

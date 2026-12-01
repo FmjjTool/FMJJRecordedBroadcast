@@ -34,6 +34,7 @@ from functools import wraps
 from pathlib import Path
 
 from . import config as cfg_mod
+from . import storage_guard as guard
 
 API_BASE = ("https://docs.qq.com/dop-api/opendoc?u=&noEscape=1&enableSmartsheetSplit=1"
             "&supportOptimizedVer=4&chunkCellSize=15000&enableChunkRank=1"
@@ -746,21 +747,41 @@ def validate_rendered_document(result):
 
 # ==================== 抓取 ====================
 
+def _browser_entry(function):
+    # 延迟导入，避免 http_api→tables→browser_identity 的模块初始化循环。
+    @wraps(function)
+    def guarded(*args, **kwargs):
+        from .browser_identity import browser_task
+        return browser_task(function, safe_errors=(RenderLimitError,))(*args, **kwargs)
+    return guarded
+
+
 def _emit(on_status, text: str) -> None:
+    from .http_api import SessionStopped
+    guard.check_active()
     if on_status:
         try:
             on_status(text)
-        except Exception:  # noqa: BLE001 - 状态回调不许影响采集
-            pass
+        except SessionStopped:
+            raise
+        except Exception:
+            guard.check_active()
+    guard.check_active()
 
 
 def _fetch_json(page, url: str) -> dict:
+    from .browser_identity import require_browser_context
+    identity = require_browser_context(page.context)
+    identity.check()
     js = ("async (u) => { const r = await fetch(u, {credentials:'include'});"
           " return [r.status, await r.text()]; }")
     status, text = page.evaluate(js, url)
+    identity.check()
     if status != 200:
         raise RuntimeError(f"接口返回 HTTP {status}")
-    return json.loads(strip_jsonp(text))
+    value = json.loads(strip_jsonp(text))
+    identity.check()
+    return value
 
 
 def _list_tabs(page, base: str, tag: str, on_status=None) -> list[dict]:
@@ -781,6 +802,9 @@ def _list_tabs(page, base: str, tag: str, on_status=None) -> list[dict]:
 @_render_limited
 def collect_in_page(page, doc: dict, on_status=None) -> dict:
     """在一个已打开的文档页上抓取全部智能表格；page 必须已停在本文档。"""
+    from .browser_identity import require_browser_context, validate_document
+    identity = require_browser_context(page.context)
+    validate_document(doc)
     key = doc.get("key") or doc_key_of(doc.get("url"))
     base = API_BASE.format(key=key)
     _emit(on_status, f"读取表格清单：{doc['name']}")
@@ -800,6 +824,7 @@ def collect_in_page(page, doc: dict, on_status=None) -> dict:
     resolve_links(sheets)
     result = {"doc_key": key, "name": doc["name"], "sheets": sheets, "skipped": skipped}
     validate_rendered_document(result)
+    identity.check()
     return result
 
 
@@ -838,69 +863,101 @@ def _fetch_sheet(page, base: str, tab: dict) -> dict:
 @_render_limited
 def collect_in_context(context, docs: list[dict], on_status=None,
                        on_doc=None) -> list[dict]:
-    """在一个已有浏览器 context 里抓多个文档（复用会话，省一次浏览器启动）。"""
+    """只复用已绑定当前任务且安装路由边界的 context。"""
+    from .browser_identity import require_browser_context, validate_document
+    from .http_api import SessionStopped
+    identity = require_browser_context(context)
+    for doc in docs:
+        validate_document(doc)
     results = []
     for doc in docs:
         page = None
         try:
+            identity.check()
             page = context.new_page()
+            identity.check()
             page.set_default_timeout(20_000)
             page.goto(doc["url"], wait_until="domcontentloaded", timeout=PAGE_TIMEOUT)
-            # 页面初始化（大文档要 8~10s）后再打接口
+            identity.check()
             page.wait_for_timeout(4000)
+            identity.check()
             item = collect_in_page(page, doc, on_status)
+            identity.check()
             item["ok"] = True
-        except RenderLimitError:
+        except (RenderLimitError, SessionStopped):
             raise
-        except Exception as exc:  # noqa: BLE001 - 单文档失败不影响其它文档
+        except Exception:
+            identity.check()
             item = {"doc_key": doc.get("key"), "name": doc.get("name"),
-                    "sheets": [], "skipped": [], "ok": False, "error": str(exc)}
+                    "sheets": [], "skipped": [], "ok": False, "error": "文档读取失败，请稍后重试"}
         finally:
             if page is not None:
                 try:
                     page.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                except SessionStopped:
+                    raise
+                except Exception:
+                    identity.check()
+        identity.check()
         if on_doc:
             try:
                 on_doc(item)
-            except Exception:  # noqa: BLE001
-                pass
+            except SessionStopped:
+                raise
+            except Exception:
+                identity.check()
+            identity.check()
         results.append(item)
+    identity.check()
     return results
 
 
+@_browser_entry
 @_render_limited
 def collect_docs(docs: list[dict], headless: bool = True, on_status=None,
                  state=None) -> list[dict]:
-    """全新浏览器会话抓表格；state 仅兼容签名，公开模式不加载旧身份。"""
+    """全新任务身份抓表格；state 只兼容签名，不读取旧浏览器状态。"""
     from playwright.sync_api import sync_playwright
-
     from toolbox.browser import launch as pw_launch
+    from .browser_identity import BrowserIdentityGuard, current_scope, validate_document
+    from .http_api import SessionStopped
 
-    if not docs:
+    scope = current_scope()
+    if type(docs) is not list or not docs:
         raise RuntimeError("尚未配置任何腾讯文档")
+    for doc in docs:
+        validate_document(doc)
     with sync_playwright() as p:
+        scope.check()
         browser = pw_launch(p, headless=headless,
                             args=["--disable-blink-features=AutomationControlled",
                                   "--disable-notifications"])
         kwargs = {"locale": "zh-CN", "timezone_id": "Asia/Shanghai",
-                  "viewport": {"width": 1500, "height": 950}}
+                  "viewport": {"width": 1500, "height": 950},
+                  "service_workers": "block", "accept_downloads": False,
+                  "ignore_https_errors": False}
         context = None
         try:
+            scope.check()
             try:
                 context = browser.new_context(**kwargs)
+            except SessionStopped:
+                raise
             except Exception:
+                scope.check()
                 raise RuntimeError("无法创建文档浏览器会话") from None
-            from . import session as _session
-            _session.apply_to_context(context)
-            return collect_in_context(context, docs, on_status)
+            BrowserIdentityGuard(scope).install(context)
+            scope.check()
+            result = collect_in_context(context, docs, on_status)
+            scope.check()
+            return result
         finally:
             try:
                 if context is not None:
                     context.close()
             finally:
                 browser.close()
+                scope.check()
 
 
 # ==================== 存储 ====================
@@ -909,12 +966,63 @@ def db_path() -> Path:
     return cfg_mod.tables_db_path()
 
 
+# tables.db 也由 images owner 使用；只识别其已知结构，不代它建表/迁移。
+_IMAGE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS images (
+    doc_key TEXT NOT NULL,
+    tab_id TEXT NOT NULL,
+    record_id TEXT NOT NULL,
+    field TEXT NOT NULL,
+    idx INTEGER NOT NULL,
+    tab_name TEXT,
+    row_no INTEGER,
+    summary TEXT,
+    url TEXT,
+    image_key TEXT,
+    local_path TEXT DEFAULT '',
+    file_size INTEGER DEFAULT 0,
+    status TEXT DEFAULT 'pending',
+    error TEXT DEFAULT '',
+    updated_at TEXT,
+    PRIMARY KEY (doc_key, tab_id, record_id, field, idx));
+CREATE INDEX IF NOT EXISTS idx_images_doc ON images (doc_key, tab_id, row_no);
+"""
+
+
+@guard.serialized(db_path)
 def init_db(path=None) -> Path:
-    path = Path(path or db_path())
+    path = guard.checked_path(path or db_path())
     path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path)) as conn, conn:
-        conn.executescript(_SCHEMA)
+    with closing(sqlite3.connect(path)) as conn:
+        guard.initialize(conn, path, _SCHEMA + guard.CAPTURE_SCHEMA, version=2,
+                         legacy=(_SCHEMA,), optional=(_IMAGE_SCHEMA,),
+                         suffix=".pre-sec17-tables-storage.bak")
     return path
+
+
+@guard.capture_input()
+@guard.serialized(db_path, 1)
+def capture_ticket(doc_key: str, path=None) -> int:
+    path = init_db(path)
+    with closing(sqlite3.connect(path)) as conn, conn:
+        guard.configure(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        ticket = guard.issue_ticket(conn, doc_key)
+        guard.commit(conn)
+    return ticket
+
+
+@guard.capture_input(generation=True)
+@guard.serialized(db_path, 2)
+def assert_capture_ticket(doc_key: str, generation: int, path=None) -> None:
+    """只读复验采集代次；调用方可持 workflow_gate 覆盖后续派生发布。"""
+    path = guard.checked_path(path or db_path())
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.execute("BEGIN")
+        guard.validate_schema(conn, (_SCHEMA + guard.CAPTURE_SCHEMA,), 2,
+                              optional_scripts=(_IMAGE_SCHEMA,))
+        guard.assert_ticket(conn, doc_key, generation)
+        guard.check_active()
 
 
 def get_rev(doc_key: str, path=None) -> str:
@@ -930,9 +1038,11 @@ def set_rev(doc_key: str, rev: str, path=None) -> None:
     path = init_db(path)
     now = datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
     with closing(sqlite3.connect(path)) as conn, conn:
+        guard.configure(conn)
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute("INSERT OR REPLACE INTO doc_meta (doc_key, rev, updated_at) "
                      "VALUES (?,?,?)", (str(doc_key), str(rev or ""), now))
-        conn.commit()
+        guard.commit(conn)
 
 
 def has_data(doc_key: str, path=None) -> bool:
@@ -965,7 +1075,7 @@ def tab_ids_for(doc_key: str, names: list | None, path=None) -> set | None:
         return None
     path = init_db(path)
     out: set = set()
-    with sqlite3.connect(path) as conn:
+    with closing(sqlite3.connect(path)) as conn:
         for tab_id, tab_name in conn.execute(
                 "SELECT tab_id, tab_name FROM sheets WHERE doc_key=? AND skipped=0",
                 (str(doc_key),)):
@@ -975,7 +1085,9 @@ def tab_ids_for(doc_key: str, names: list | None, path=None) -> set | None:
 
 
 @_render_limited
-def save_doc(result: dict, path=None, tab_ids: set | None = None) -> dict:
+@guard.serialized(db_path, 1)
+def save_doc(result: dict, path=None, tab_ids: set | None = None, *,
+             expected_generation: int | None = None) -> dict:
     """落库并返回增量统计 {tab_name: (rows, added, updated, removed)}。
 
     tab_ids：只落这些子表（自动维护按勾选范围同步）；None = 全部子表。
@@ -990,6 +1102,9 @@ def save_doc(result: dict, path=None, tab_ids: set | None = None) -> dict:
               if tab_ids is None or s["tab_id"] in tab_ids]
     stats = []
     with closing(sqlite3.connect(path)) as conn, conn:
+        guard.configure(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        guard.assert_ticket(conn, doc_key, expected_generation)
         for sheet in sheets:
             tab_id, tab_name = sheet["tab_id"], sheet["tab_name"]
             old = {row[0]: (row[1], row[2]) for row in conn.execute(
@@ -1067,7 +1182,7 @@ def save_doc(result: dict, path=None, tab_ids: set | None = None) -> dict:
                 "INSERT OR REPLACE INTO sheets VALUES (?,?,?,?,?,?,?,?)",
                 (doc_key, item["tab_id"], item.get("name") or item["tab_id"],
                  item.get("kind") or "", "[]", 0, 1, now))
-        conn.commit()
+        guard.commit(conn)
     try:
         from . import images
     except Exception:  # noqa: BLE001 - 图片登记失败不影响表格数据落库
@@ -1077,8 +1192,10 @@ def save_doc(result: dict, path=None, tab_ids: set | None = None) -> dict:
             images.register_sheet(
                 doc_key, sheet, path,
                 prune=bool(stat.get("complete", True) and sheet.get("columns")))
-        except Exception:  # noqa: BLE001 - 单表登记失败不影响其它表
-            pass
+        except Exception as exc:  # noqa: BLE001 - 单表登记失败不影响其它表
+            from .http_api import SessionStopped
+            if isinstance(exc, SessionStopped):
+                raise
     return {"doc_key": doc_key, "name": result.get("name"), "tabs": stats}
 
 
@@ -1104,7 +1221,8 @@ def sheets_of(doc_key: str, path=None) -> list[dict]:
 def rows_page(doc_key: str, tab_id: str, offset: int = 0, limit: int = 200, path=None):
     """分页取行，返回 (rows[{row_no, values}], 总数)。"""
     path = init_db(path)
-    with closing(sqlite3.connect(path)) as conn, conn:
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("BEGIN")
         total = conn.execute(
             "SELECT COUNT(*) FROM rows WHERE doc_key=? AND tab_id=?",
             (doc_key, tab_id)).fetchone()[0]
@@ -1141,7 +1259,8 @@ def recent_changes(doc_key: str, limit: int = 100, tab_id: str | None = None,
 def stats(doc_key: str, path=None) -> dict:
     """该文档的表格概览：表数 / 行数 / 最近同步时间。"""
     path = init_db(path)
-    with closing(sqlite3.connect(path)) as conn, conn:
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("BEGIN")
         total_sheets = conn.execute(
             "SELECT COUNT(*) FROM sheets WHERE doc_key=? AND skipped=0", (doc_key,)).fetchone()[0]
         total_rows = conn.execute(
@@ -1155,12 +1274,14 @@ def clear_doc(doc_key: str, path=None) -> int:
     """删除该文档的全部表格数据与变更记录，返回删除的行数。"""
     path = init_db(path)
     with closing(sqlite3.connect(path)) as conn, conn:
+        guard.configure(conn)
+        conn.execute("BEGIN IMMEDIATE")
         n = conn.execute("SELECT COUNT(*) FROM rows WHERE doc_key=?", (doc_key,)).fetchone()[0]
         conn.execute("DELETE FROM rows WHERE doc_key=?", (doc_key,))
         conn.execute("DELETE FROM sheets WHERE doc_key=?", (doc_key,))
         conn.execute("DELETE FROM changes WHERE doc_key=?", (doc_key,))
         conn.execute("DELETE FROM doc_meta WHERE doc_key=?", (doc_key,))
-        conn.commit()
+        guard.commit(conn)
     try:
         from . import images
         images.clear_doc(doc_key, path)   # 图片文件保留，只清登记避免再次误下载
@@ -1171,6 +1292,7 @@ def clear_doc(doc_key: str, path=None) -> int:
 
 # ==================== 导出 ====================
 
+@guard.serialized(db_path, 2)
 def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
     """把该文档全部工作表导出成一个 Excel（每表一个 sheet）。"""
     from openpyxl import Workbook
@@ -1182,16 +1304,38 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
             return v
         return ILLEGAL_CHARACTERS_RE.sub("", v)[:32000]
 
-    target = Path(target or cfg_mod.table_file({"key": doc_key, "name": doc_name}))
+    # 一次短读事务物化所有表头/行；生成 ZIP 时已释放数据库连接。
+    path = init_db(path)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute("BEGIN")
+        sheet_rows = conn.execute(
+            "SELECT tab_id,tab_name,cols_json FROM sheets WHERE doc_key=? AND skipped=0 ORDER BY rowid",
+            (doc_key,)).fetchall()
+        raw_rows = conn.execute(
+            "SELECT tab_id,row_no,data_json FROM rows WHERE doc_key=? ORDER BY tab_id,row_no",
+            (doc_key,)).fetchall()
+    sheets = []
+    for tab_id, tab_name, cols_json in sheet_rows:
+        try:
+            columns = json.loads(cols_json or "[]")
+        except json.JSONDecodeError:
+            columns = []
+        sheets.append({"tab_id": tab_id, "tab_name": tab_name, "columns": columns})
+    rows_by_tab = {}
+    for tab_id, row_no, payload in raw_rows:
+        try:
+            values = json.loads(payload)
+        except json.JSONDecodeError:
+            values = {}
+        rows_by_tab.setdefault(tab_id, []).append(values)
+    target = guard.checked_path(target or cfg_mod.table_file({"key": doc_key, "name": doc_name}))
     target.parent.mkdir(parents=True, exist_ok=True)
     wb = Workbook()
     wb.remove(wb.active)
     head_fill = PatternFill("solid", fgColor="1F2937")
     head_font = Font(color="FFFFFF", bold=True)
     used = set()
-    for sheet in sheets_of(doc_key, path):
-        if sheet["skipped"]:
-            continue
+    for sheet in sheets:
         title = re.sub(r"[\\/*?:\[\]]", "_", sheet["tab_name"])[:31] or sheet["tab_id"][:31]
         while title in used:
             title = (title[:28] + "_x")[:31]
@@ -1200,31 +1344,31 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
         names = [c["name"] for c in sheet["columns"]]
         ws.append([safe(n) for n in names])
         for cell in ws[1]:
+            cell.data_type = "s"
             cell.fill = head_fill
             cell.font = head_font
             cell.alignment = Alignment(vertical="center")
-        offset = 0
         link_columns = {c["name"] for c in sheet["columns"]
                         if int(c.get("type") or 0) == 8}
-        while True:
-            rows, total = rows_page(doc_key, sheet["tab_id"], offset, 500, path)
-            for row in rows:
-                values = row["values"]
-                ws.append([None] * len(names))
-                excel_row = ws.max_row
-                for column, name in enumerate(names, start=1):
-                    raw = values.get(name, "")
-                    cell = ws.cell(row=excel_row, column=column)
-                    if name in link_columns and isinstance(raw, str) \
-                            and LINK_FIELD_SEP in raw:
-                        label, url = split_link(raw)
-                        cell.value = safe(label)
+        for values in rows_by_tab.get(sheet["tab_id"], []):
+            ws.append([None] * len(names))
+            excel_row = ws.max_row
+            for column, name in enumerate(names, start=1):
+                raw = values.get(name, "")
+                cell = ws.cell(row=excel_row, column=column)
+                if name in link_columns and isinstance(raw, str) and LINK_FIELD_SEP in raw:
+                    from urllib.parse import urlsplit
+                    label, url = split_link(raw)
+                    cell.value = safe(label)
+                    parsed = urlsplit(url)
+                    if (parsed.scheme in ("https", "http") and parsed.hostname
+                            and not parsed.username and not parsed.password
+                            and not any(ord(ch) <= 32 or ord(ch) == 127 or ch == "\\" for ch in url)):
                         cell.hyperlink = url
-                    else:
-                        cell.value = safe(raw)
-            offset += len(rows)
-            if not rows or offset >= total:
-                break
+                else:
+                    cell.value = safe(raw)
+                if isinstance(cell.value, str):
+                    cell.data_type = "s"
         for col in ws.columns:
             width = max((len(str(c.value or "")) for c in col), default=8)
             ws.column_dimensions[col[0].column_letter].width = min(max(width + 2, 10), 42)
@@ -1233,5 +1377,6 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
         # 空 workbook 保存会抛 IndexError，这里补一个占位表说明原因
         ws = wb.create_sheet("(空)")
         ws.append(["该文档暂无本地表格数据，请先执行一次「同步表格数据」"])
-    wb.save(target)
+    from .revision import _save_workbook
+    _save_workbook(wb, target)
     return target

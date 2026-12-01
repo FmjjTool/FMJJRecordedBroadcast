@@ -14,20 +14,19 @@ from __future__ import annotations
 
 import base64
 import hashlib
-import io
 import json
 import os
 import re
 import stat
 import tempfile
+import threading
 import time
-import warnings
+from contextlib import ExitStack, contextmanager, nullcontext
 from collections import OrderedDict
 from pathlib import Path, PurePosixPath
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
 import httpx
-from PIL import Image, ImageFile
 
 from . import config as cfg_mod
 from . import browser_identity
@@ -42,6 +41,8 @@ MAX_SCROLLS = 40
 MAX_REDIRECTS = 3
 MAX_CAPTURE_IMAGES = 200
 MAX_CAPTURE_BYTES = 128 * 1024 * 1024
+MAX_INDEX_BYTES = 512 * 1024
+_INDEX_GATE = threading.RLock()
 _SELECTION_VERSION = 2
 _EXTENSIONS = {"JPEG": ".jpg", "PNG": ".png", "GIF": ".gif", "WEBP": ".webp",
                "BMP": ".bmp", "AVIF": ".avif"}
@@ -59,6 +60,10 @@ _SAFE_FILE = re.compile(r"^[0-9a-f]{64}\.(?:jpg|png|gif|webp|bmp|avif)$")
 
 class BodyImagesCancelled(RuntimeError):
     """正文采集已取消；调用方不得把它降级成单页失败。"""
+
+
+class _ImageInputUnaccounted(RuntimeError):
+    """无法核实已读输入，不能降级成逐图失败后继续读取。"""
 
 
 def _check_cancelled(is_cancelled=None) -> None:
@@ -93,7 +98,7 @@ def _is_link(path: Path) -> bool:
         info = path.lstat()
     except FileNotFoundError:
         return False
-    return stat.S_ISLNK(info.st_mode) or bool(
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink != 1) or stat.S_ISLNK(info.st_mode) or bool(
         getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 1024))
 
 
@@ -133,37 +138,53 @@ def safe_image_path(relative_path, root=None) -> Path:
                         else cfg_mod.data_dir(), must_exist=True)
 
 
-def _inspect_image(content: bytes) -> tuple[str, int, int]:
+def _inspect_image(content: bytes, *, check=None) -> tuple[str, int, int]:
+    from .image_probe import ImageProbeError, probe_image
     if not content or len(content) > MAX_BYTES:
         raise ValueError("图片为空或超过 20MB")
-    if ImageFile.LOAD_TRUNCATED_IMAGES:
-        raise ValueError("图片损坏或格式不支持")
     try:
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(content)) as image:
-                width, height = image.size
-                ext = _EXTENSIONS.get(image.format or "")
-                if not ext:
-                    raise ValueError("不支持的图片格式")
-                if (width <= 0 or height <= 0 or max(width, height) > MAX_SIDE
-                        or width * height > MAX_PIXELS):
-                    raise ValueError("图片尺寸过大")
-                image.verify()
-            # verify() 对 JPEG 等格式只核对结构，实际解码再排除截断图片。
-            with Image.open(io.BytesIO(content)) as image:
-                image.load()
-                if ImageFile.LOAD_TRUNCATED_IMAGES:
-                    raise ValueError("图片损坏或格式不支持")
-        return ext, width, height
-    except (Image.DecompressionBombWarning, Image.DecompressionBombError) as exc:
-        raise ValueError("图片尺寸过大") from exc
-    except ValueError:
-        raise
-    except SessionStopped:
-        raise
-    except Exception as exc:  # noqa: BLE001 - 只返回不含来源地址的短错误
-        raise ValueError("图片损坏或格式不支持") from exc
+        result = probe_image(content, max_bytes=MAX_BYTES, max_pixels=MAX_PIXELS,
+                             max_side=MAX_SIDE, check=check or browser_identity.check_active)
+        return result["extension"], result["width"], result["height"]
+    except ImageProbeError as exc:
+        message = ("图片尺寸过大" if exc.reason in {"dimensions", "pixels", "frames"}
+                   else "图片校验超时" if exc.reason == "timeout" else "图片损坏或格式不支持")
+        raise ValueError(message) from None
+
+
+def _task_scope():
+    from .http_api import _JOB_IDENTITY
+    return _JOB_IDENTITY.get()
+
+
+def _consume_bytes(count, *, on_bytes=None):
+    scope = _task_scope()
+    if scope is not None:
+        scope.consume_bytes(count)
+    if on_bytes is not None:
+        on_bytes(count)
+
+
+def _reject_unaccounted_input(message):
+    scope = _task_scope()
+    if scope is not None:
+        scope.stop()
+    raise _ImageInputUnaccounted(message)
+
+
+def _read_image_bytes(stream, *, check, on_bytes=None):
+    chunks, size = [], 0
+    while size <= MAX_BYTES:
+        check()
+        chunk = stream.read(min(65536, MAX_BYTES + 1 - size))
+        if not chunk:
+            break
+        size += len(chunk)
+        if on_bytes is not None:
+            on_bytes(len(chunk))
+        check()
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def _allowed_url(url: str) -> bool:
@@ -277,15 +298,21 @@ class ImageCapture:
         finally:
             self._event_check()
 
-    def get(self, url: str, is_cancelled=None) -> bytes | None:
+    def get(self, url: str, is_cancelled=None, *, check=None, on_bytes=None) -> bytes | None:
         """仅返回当前 DOM 使用的同一来源的已加载原始图像字节。"""
+        def checkpoint():
+            _check_cancelled(is_cancelled)
+            if check is not None:
+                check()
         self._check_scope()
-        _check_cancelled(is_cancelled)
+        checkpoint()
         if self._closed or not _allowed_url(url):
             return None
         key = _sha(url)
         cached = self._bodies.get(key)
         if cached is not None:
+            if on_bytes is not None:
+                on_bytes(len(cached))
             self._bodies.move_to_end(key)
             self._check_scope()
             return cached
@@ -294,7 +321,7 @@ class ImageCapture:
             # 避免未完成的长响应阻塞取消；短暂等待让浏览器处理在途的原图。
             deadline = time.monotonic() + 1.5
             while key not in self._ready and time.monotonic() < deadline:
-                _check_cancelled(is_cancelled)
+                checkpoint()
                 try:
                     self._page.wait_for_timeout(100)
                     self._check_scope()
@@ -310,11 +337,22 @@ class ImageCapture:
         if response is None:
             return None
         try:
-            content = response.body()
-            _check_cancelled(is_cancelled)
-            if not isinstance(content, bytes) or not content or len(content) > MAX_BYTES:
+            try:
+                content = response.body()
+            except SessionStopped:
+                raise
+            except BodyImagesCancelled:
+                raise
+            except Exception:
+                # Opaque browser IPC failures cannot prove how much input was read.
+                _reject_unaccounted_input("页面内图片读取失败")
+            if not isinstance(content, bytes):
+                _reject_unaccounted_input("页面内图片数据无效")
+            _consume_bytes(len(content), on_bytes=on_bytes)
+            checkpoint()
+            if not content or len(content) > MAX_BYTES:
                 return None
-            _inspect_image(content)
+            _inspect_image(content, check=checkpoint)
             self._check_scope()
             if len(content) > MAX_CAPTURE_BYTES:
                 return None
@@ -330,8 +368,11 @@ class ImageCapture:
             raise
         except BodyImagesCancelled:
             raise
+        except _ImageInputUnaccounted:
+            raise
         except Exception:  # noqa: BLE001 - 拒绝坏图，不把 URL 或平台错误写进结果
             self._check_scope()
+            checkpoint()
             return None
 
     def close(self) -> None:
@@ -373,18 +414,40 @@ def _identity(source: dict) -> str:
     return _sha("embedded:" + str(source.get("node") or ""))
 
 
-def _http_image(url: str, is_cancelled=None) -> bytes:
-    deadline = time.monotonic() + 30
+def _http_image(url: str, is_cancelled=None, *, check=None, deadline=None, on_bytes=None) -> bytes:
+    deadline = min(time.monotonic() + 30, deadline if deadline is not None else float("inf"))
+    def checkpoint():
+        _check_cancelled(is_cancelled)
+        if check is not None:
+            check()
+        if time.monotonic() >= deadline:
+            raise ValueError("图片下载超时")
     headers = {"Accept": "image/*", "User-Agent": "Mozilla/5.0", "Accept-Encoding": "identity"}
     for redirect in range(MAX_REDIRECTS + 1):
-        _check_cancelled(is_cancelled)
+        checkpoint()
         if not _allowed_url(url):
             raise ValueError("非受支持的腾讯图床地址")
         try:
             # 每跳独立匿名请求：不复用浏览器 context，也不接受上一跳响应的票据。
-            with httpx.stream("GET", url, headers=headers, timeout=8,
-                              follow_redirects=False, trust_env=False) as response:
-                _check_cancelled(is_cancelled)
+            scope = _task_scope()
+            remaining = min(8, deadline - time.monotonic(),
+                            scope.remaining() if scope is not None else float("inf"))
+            if remaining <= 0:
+                raise ValueError("图片下载超时")
+            with ExitStack() as response_scope:
+                with scope.effect() if scope is not None else nullcontext():
+                    if scope is not None:
+                        scope.reserve_request()
+                        remaining = min(remaining, scope.remaining())
+                    response = response_scope.enter_context(httpx.stream(
+                        "GET", url, headers=headers, timeout=remaining,
+                        follow_redirects=False, trust_env=False))
+                checkpoint()
+                if response.status_code == 401 and scope is not None:
+                    from .http_api import IdentityChanged
+                    scope.stop(IdentityChanged)
+                if response.status_code == 403 and scope is not None:
+                    scope.stop(SessionStopped)
                 if response.status_code in (301, 302, 303, 307, 308):
                     if redirect == MAX_REDIRECTS:
                         raise ValueError("图片重定向次数过多")
@@ -395,26 +458,28 @@ def _http_image(url: str, is_cancelled=None) -> bytes:
                     continue
                 if response.status_code != 200:
                     raise ValueError(f"图片请求未成功（{response.status_code}）")
+                if str(response.headers.get("content-encoding", "identity")).lower() not in ("", "identity"):
+                    raise ValueError("返回内容不是图片")
                 content_type = response.headers.get("content-type", "").split(";", 1)[0].lower()
                 if content_type and not (content_type.startswith("image/")
                                          or content_type == "application/octet-stream"):
                     raise ValueError("返回内容不是图片")
-                try:
-                    declared = int(response.headers.get("content-length", "0"))
-                except ValueError:
-                    declared = 0
-                if declared > MAX_BYTES:
+                length = response.headers.get("content-length")
+                if length is not None and (not length.isascii() or not length.isdecimal()
+                        or len(length) > 12 or not 0 <= int(length) <= MAX_BYTES):
                     raise ValueError("图片超过 20MB")
+                declared = int(length) if length is not None else None
                 chunks, size = [], 0
-                for chunk in response.iter_bytes(65536):
-                    _check_cancelled(is_cancelled)
-                    if time.monotonic() > deadline:
-                        raise ValueError("图片下载超时")
+                for chunk in response.iter_raw(65536):
+                    _consume_bytes(len(chunk), on_bytes=on_bytes)
+                    checkpoint()
                     size += len(chunk)
-                    if size > MAX_BYTES:
+                    if size > MAX_BYTES or (declared is not None and size > declared):
                         raise ValueError("图片超过 20MB")
                     chunks.append(chunk)
-                _check_cancelled(is_cancelled)
+                checkpoint()
+                if declared is not None and size != declared:
+                    raise ValueError("图片网络请求失败")
                 return b"".join(chunks)
         except SessionStopped:
             raise
@@ -430,53 +495,76 @@ def _http_image(url: str, is_cancelled=None) -> bytes:
 _EMBEDDED_JS = """async ({src, limit}) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
+    let size = 0;
     try {
         if (!(src.startsWith('blob:') || src.startsWith('data:image/')))
-            return {error: 'source'};
+            return {error: 'source', bytes: size};
         const response = await fetch(src, {credentials: 'omit', redirect: 'error', signal: controller.signal});
-        if (!response.ok) return {error: 'response'};
+        if (!response.ok) return {error: 'response', bytes: size};
         const reader = response.body.getReader();
-        const chunks = []; let size = 0;
+        const chunks = [];
         while (true) {
             const next = await reader.read();
             if (next.done) break;
             size += next.value.length;
-            if (size > limit) { await reader.cancel(); return {error: 'large'}; }
+            if (size > limit) { await reader.cancel(); return {error: 'large', bytes: size}; }
             chunks.push(next.value);
         }
         const blob = new Blob(chunks);
         return await new Promise(resolve => {
             const file = new FileReader();
-            const timeout = setTimeout(() => { file.abort(); resolve({error: 'timeout'}); }, 5000);
-            file.onload = () => { clearTimeout(timeout); resolve({data: String(file.result).split(',')[1] || ''}); };
-            file.onerror = () => { clearTimeout(timeout); resolve({error: 'read'}); };
+            const timeout = setTimeout(() => { file.abort(); resolve({error: 'timeout', bytes: size}); }, 5000);
+            file.onload = () => { clearTimeout(timeout); resolve({data: String(file.result).split(',')[1] || '', bytes: size}); };
+            file.onerror = () => { clearTimeout(timeout); resolve({error: 'read', bytes: size}); };
             file.readAsDataURL(blob);
         });
-    } catch (_) { return {error: 'read'}; }
+    } catch (_) { return {error: 'read', bytes: size}; }
     finally { clearTimeout(timer); }
 }"""
 
 
-def _embedded_image(page, url: str, is_cancelled=None) -> bytes:
+def _embedded_image(page, url: str, is_cancelled=None, *, check=None, on_bytes=None) -> bytes:
     _check_cancelled(is_cancelled)
+    if check is not None:
+        check()
     if len(url) > MAX_BYTES * 4 // 3 + 1024:
         raise ValueError("图片超过 20MB")
     try:
         result = page.evaluate(_EMBEDDED_JS, {"src": url, "limit": MAX_BYTES})
+    except SessionStopped:
+        raise
+    except BodyImagesCancelled:
+        raise
+    except Exception:
+        _reject_unaccounted_input("页面内图片读取失败")
     finally:
         _check_cancelled(is_cancelled)
-    if not isinstance(result, dict) or result.get("error"):
+        if check is not None:
+            check()
+    count = result.get("bytes") if isinstance(result, dict) else None
+    if type(count) is not int or not 0 <= count <= 2 ** 53 - 1:
+        # Without an accountable read result, continuing could reset a failed attempt.
+        _reject_unaccounted_input("页面内图片数据无效")
+    _consume_bytes(count, on_bytes=on_bytes)
+    if result.get("error"):
         raise ValueError("页面内图片读取失败")
-    encoded = str(result.get("data") or "")
-    if len(encoded) > MAX_BYTES * 4 // 3 + 8:
-        raise ValueError("图片超过 20MB")
+    encoded = result.get("data")
+    if not isinstance(encoded, str) or len(encoded) > MAX_BYTES * 4 // 3 + 8:
+        _reject_unaccounted_input("页面内图片数据无效")
     try:
-        return base64.b64decode(encoded, validate=True)
-    except (ValueError, TypeError) as exc:
-        raise ValueError("页面内图片数据无效") from exc
+        content = base64.b64decode(encoded, validate=True)
+    except (ValueError, TypeError):
+        _reject_unaccounted_input("页面内图片数据无效")
+    if count != len(content):
+        if len(content) > count:
+            _consume_bytes(len(content) - count, on_bytes=on_bytes)
+        _reject_unaccounted_input("页面内图片数据无效")
+    if len(content) > MAX_BYTES:
+        raise ValueError("图片超过 20MB")
+    return content
 
 
-_SOURCES_JS = r"""({selectors, max, position}) => {
+_SOURCES_JS = r"""({selectors, max, position, sourceLimit}) => {
     const root = selectors.map(s => document.querySelector(s)).find(Boolean);
     if (!root) return {items: [], missing: true};
     let scroller = root;
@@ -487,7 +575,13 @@ _SOURCES_JS = r"""({selectors, max, position}) => {
     }
     scroller = scroller || document.scrollingElement || document.documentElement;
     if (position !== null) scroller.scrollTop = position;
-    const items = [];
+    const items = []; let sourceChars = 0;
+    if (max === 0) return {items, top: scroller.scrollTop};
+    const append = item => {
+        sourceChars += item.src.length;
+        if (sourceChars > sourceLimit) return false;
+        items.push(item); return true;
+    };
     const metadata = element => ['class', 'data-type', 'data-block-type', 'data-node-type',
         'data-tid', 'data-testid', 'role'].map(key => element.getAttribute(key) || '').join(' ');
     const imageBlock = element => /(?:^|[\s_-])(?:image|img|picture|photo)(?:[\s_-]|$)|image(?:block|container|wrapper|content)/i.test(metadata(element));
@@ -511,7 +605,16 @@ _SOURCES_JS = r"""({selectors, max, position}) => {
     };
     // 背景图只检查显式图像节点，不再扫描正文内所有元素的背景样式。
     const candidates = 'img,[data-block-type],[data-node-type],[data-type],[data-tid],[class*="image"],[class*="Image"],[class*="picture"],[class*="photo"]';
-    const elements = Array.from(root.querySelectorAll(candidates)).slice(0, 12000);
+    const elements = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+    let visited = 0, candidate;
+    while ((candidate = walker.nextNode())) {
+        if (++visited > 120000) return {items: [], oversized: true};
+        if (candidate.matches(candidates)) {
+            if (elements.length >= 12000) return {items: [], oversized: true};
+            elements.push(candidate);
+        }
+    }
     for (let index = 0; index < elements.length && items.length < max; index++) {
         const element = elements[index];
         if (excluded(element)) continue;
@@ -534,7 +637,8 @@ _SOURCES_JS = r"""({selectors, max, position}) => {
             if (!explicit && ((width <= 64 && height <= 64) || (rect.width <= 64 && rect.height <= 64))) continue;
             if (/\.(?:docx?|xlsx?|pptx?|pdf|zip|rar|7z)(?:\s|$)/i.test(element.alt || '')) continue;
             try { src = new URL(src, location.href).href; } catch (_) { continue; }
-            items.push({src: src.length <= 28000000 ? src : 'unsupported:large', node, classification: 'body-image-v2'});
+            if (!append({src, node, classification: 'body-image-v2'}))
+                return {items: [], oversized: true};
             continue;
         }
         if (!imageBlock(element)) continue;
@@ -544,7 +648,8 @@ _SOURCES_JS = r"""({selectors, max, position}) => {
         while ((match = matcher.exec(background)) && items.length < max) {
             try {
                 const src = new URL(match[1], location.href).href;
-                if (!decorativeUrl(src)) items.push({src, node: node + ':bg', classification: 'body-image-v2'});
+                if (!decorativeUrl(src) && !append({src, node: node + ':bg', classification: 'body-image-v2'}))
+                    return {items: [], oversized: true};
             } catch (_) {}
         }
     }
@@ -553,27 +658,36 @@ _SOURCES_JS = r"""({selectors, max, position}) => {
 }"""
 
 
-def _page_sources(page, doc: dict, is_cancelled=None) -> list[dict]:
+def _page_sources(page, doc: dict, is_cancelled=None, *, check=None, deadline=None) -> list[dict]:
     selectors = list(_SELECTORS.get(str(doc.get("kind") or "").lower(), ()))
     if "#workbench-content-container" not in selectors:
         selectors.append("#workbench-content-container")
     sources, seen, original = [], set(), None
+    source_chars = 0
     complete, last_end = False, None
-    deadline = time.monotonic() + 12
+    deadline = min(time.monotonic() + 12, deadline if deadline is not None else float("inf"))
+    def checkpoint():
+        _check_cancelled(is_cancelled)
+        if check is not None:
+            check()
+    def arguments(maximum, position):
+        return {"selectors": selectors, "max": maximum, "position": position,
+                "sourceLimit": MAX_BYTES * 4 // 3 + 1024}
     try:
         position = None
         for step in range(MAX_SCROLLS):
-            _check_cancelled(is_cancelled)
+            checkpoint()
             if position is not None:
-                page.evaluate(_SOURCES_JS, {"selectors": selectors, "max": 0, "position": position})
-                _check_cancelled(is_cancelled)
+                page.evaluate(_SOURCES_JS, arguments(0, position))
+                checkpoint()
                 page.wait_for_timeout(180)
-                _check_cancelled(is_cancelled)
-            result = page.evaluate(_SOURCES_JS, {"selectors": selectors,
-                                               "max": MAX_IMAGES + 1, "position": None})
-            _check_cancelled(is_cancelled)
+                checkpoint()
+            result = page.evaluate(_SOURCES_JS, arguments(MAX_IMAGES + 1, None))
+            checkpoint()
             if not isinstance(result, dict) or result.get("missing"):
                 raise RuntimeError("正文图片容器未能读取")
+            if result.get("oversized"):
+                raise RuntimeError("正文图片来源超过采集限制")
             if original is None:
                 original = result.get("top", 0)
                 if original:
@@ -584,6 +698,9 @@ def _page_sources(page, doc: dict, is_cancelled=None) -> list[dict]:
                     continue
                 identity = _identity(source)
                 if identity not in seen:
+                    source_chars += len(str(source["src"]))
+                    if source_chars > MAX_BYTES * 4 // 3 + 1024:
+                        raise RuntimeError("正文图片来源超过采集限制")
                     sources.append(source)
                     seen.add(identity)
             if len(sources) > MAX_IMAGES:
@@ -600,7 +717,7 @@ def _page_sources(page, doc: dict, is_cancelled=None) -> list[dict]:
         if original is not None:
             browser_identity.check_active()
             try:
-                page.evaluate(_SOURCES_JS, {"selectors": selectors, "max": 0, "position": original})
+                page.evaluate(_SOURCES_JS, arguments(0, original))
                 browser_identity.check_active()
             except SessionStopped:
                 raise
@@ -621,21 +738,94 @@ def _index_path(folder: Path, root: Path) -> Path:
     return target
 
 
-def _atomic_write(target: Path, content: bytes) -> None:
-    browser_identity.check_active()
+@contextmanager
+def _index_gate(target: Path, check):
+    """Serialize each index's read/merge/replace across cooperating processes."""
+    from toolbox.durable_io import exclusive_file_lock
+    from .resource_guard import reserve
+    check()
+    scope = _task_scope()
+    timeout = min(5.0, scope.remaining() / 2) if scope is not None else 5.0
+    lock = target.with_name(".index.lock")
+    if _is_link(lock):
+        raise ValueError("正文图片索引不允许链接")
+    with _INDEX_GATE, reserve(1, check=check), exclusive_file_lock(lock, timeout=timeout):
+        check()
+        if _is_link(lock) or _is_link(target) or _is_link(target.parent):
+            raise ValueError("正文图片索引不允许链接")
+        yield
+        check()
+
+
+def _load_index(target: Path, check) -> dict:
+    check()
+    if _is_link(target):
+        raise ValueError("正文图片索引不允许链接")
+    if not target.is_file():
+        return {}
+    try:
+        with target.open("rb") as stream:
+            data = stream.read(MAX_INDEX_BYTES + 1)
+        check()
+        if len(data) > MAX_INDEX_BYTES:
+            return {}
+        saved = json.loads(data.decode("utf-8"))
+        images = saved.get("images", {}) if saved.get("schema") == _SELECTION_VERSION else {}
+        return images if isinstance(images, dict) else {}
+    except (OSError, ValueError, AttributeError, RecursionError):
+        check()
+        return {}
+
+
+def _atomic_write(target: Path, content: bytes, *, replace=False, check=None) -> None:
+    from .resource_guard import ResourceLimitError, reserve
+    checkpoint = check or browser_identity.check_active
+    checkpoint()
+    try:
+        with reserve(len(content), check=checkpoint):
+            _atomic_write_reserved(target, content, replace=replace, check=checkpoint)
+    except ResourceLimitError:
+        scope = _task_scope()
+        if scope is not None:
+            scope.stop()
+        raise
+
+
+def _atomic_write_reserved(target, content, *, replace, check):
+    check()
     target.parent.mkdir(parents=True, exist_ok=True)
-    browser_identity.check_active()
+    check()
+    if _is_link(target) or _is_link(target.parent):
+        raise ValueError("正文图片目录不允许链接")
     fd, temporary = tempfile.mkstemp(prefix=".body-", suffix=".part", dir=target.parent)
+    owned = os.fstat(fd)
+    owned = (owned.st_dev, owned.st_ino)
     failed = False
     try:
         stream = os.fdopen(fd, "wb")
         fd = None  # fdopen 成功后描述符所有权才交给 stream。
         with stream:
-            browser_identity.check_active()
+            check()
             stream.write(content)
-        browser_identity.check_active()
-        os.replace(temporary, target)
-        browser_identity.check_active()
+            check()
+            stream.flush()
+            os.fsync(stream.fileno())
+        check()
+        current = Path(temporary).lstat()
+        if (_is_link(Path(temporary)) or (current.st_dev, current.st_ino) != owned
+                or _is_link(target) or _is_link(target.parent)):
+            raise ValueError("图片缓存校验失败")
+        scope = _task_scope()
+        with scope.effect() if scope is not None else nullcontext():
+            check()
+            if replace:
+                os.replace(temporary, target)
+            elif os.name == "nt":
+                os.rename(temporary, target)  # Atomic publication without clobbering existing content.
+            else:
+                os.link(temporary, target)
+                Path(temporary).unlink()
+        check()
     except BaseException:
         failed = True
         raise
@@ -647,7 +837,12 @@ def _atomic_write(target: Path, content: bytes) -> None:
             except OSError as exc:
                 cleanup_error = exc
         try:
-            Path(temporary).unlink(missing_ok=True)
+            part = Path(temporary)
+            if part.exists():
+                current = part.lstat()
+                if (_is_link(part) or (current.st_dev, current.st_ino) != owned):
+                    raise OSError("图片临时文件不可用")
+                part.unlink()
         except OSError as exc:
             cleanup_error = cleanup_error or exc
         if cleanup_error is not None and not failed:
@@ -658,34 +853,32 @@ def _atomic_write(target: Path, content: bytes) -> None:
 def collect_page_images(page, doc: dict, page_id, on_status=None, is_cancelled=None,
                         capture=None) -> list[dict]:
     """抓取一页正文图片；单图失败返回占位，取消直接传播，文字不被替换。"""
+    deadline = time.monotonic() + 120
+    from .resource_guard import ResourceLimitError
+    results, total_bytes, updates = [], 0, {}
+    def check_page_budget(*, before_read=False):
+        _check_cancelled(is_cancelled)
+        if (time.monotonic() >= deadline or total_bytes > MAX_PAGE_BYTES
+                or (before_read and total_bytes >= MAX_PAGE_BYTES)):
+            raise ValueError("已达到单页图片采集限额")
+    def consume_page_bytes(count):
+        nonlocal total_bytes
+        total_bytes += count
+        check_page_budget()
+
     _check_cancelled(is_cancelled)
     if capture is not None:
         if not isinstance(capture, ImageCapture):
             browser_identity.current_scope().stop()
         capture._check_scope()
-    sources = _page_sources(page, doc, is_cancelled)
-    _check_cancelled(is_cancelled)
+    sources = _page_sources(page, doc, is_cancelled, check=check_page_budget, deadline=deadline)
+    check_page_budget()
     root = Path(cfg_mod.data_dir()).absolute()
     folder = root / "正文图片" / _sha(str(doc.get("key") or doc.get("url") or "document")) / _sha(str(page_id))
     index_path = _index_path(folder, root)
-    cache = {}
-    if index_path.is_file() and index_path.stat().st_size <= 512 * 1024:
-        try:
-            saved = json.loads(index_path.read_text(encoding="utf-8"))
-            cache = saved.get("images", {}) if saved.get("schema") == _SELECTION_VERSION else {}
-            if not isinstance(cache, dict):
-                cache = {}
-        except (OSError, ValueError, AttributeError):
-            browser_identity.check_active()
-            cache = {}
-    _check_cancelled(is_cancelled)
-    results, total_bytes = [], 0
-    deadline = time.monotonic() + 120
-
-    def check_page_budget(*, before_read=False):
-        if (time.monotonic() > deadline or total_bytes > MAX_PAGE_BYTES
-                or (before_read and total_bytes >= MAX_PAGE_BYTES)):
-            raise ValueError("已达到单页图片采集限额")
+    with _INDEX_GATE:
+        cache = _load_index(index_path, check_page_budget)
+    check_page_budget()
 
     for number, source in enumerate(sources, 1):
         _check_cancelled(is_cancelled)
@@ -702,11 +895,11 @@ def collect_page_images(page, doc: dict, page_id, on_status=None, is_cancelled=N
                 try:
                     cached = safe_image_path(previous.get("path"), root)
                     with cached.open("rb") as stream:
-                        content = stream.read(MAX_BYTES + 1)
+                        content = _read_image_bytes(stream, check=check_page_budget,
+                                                    on_bytes=consume_page_bytes)
                     _check_cancelled(is_cancelled)
-                    total_bytes += len(content)
                     check_page_budget()
-                    ext, width, height = _inspect_image(content)
+                    ext, width, height = _inspect_image(content, check=check_page_budget)
                     check_page_budget()
                     if cached.stem != _sha(content) or cached.suffix != ext:
                         raise ValueError("图片缓存校验失败")
@@ -717,42 +910,63 @@ def collect_page_images(page, doc: dict, page_id, on_status=None, is_cancelled=N
                     continue
                 except (ValueError, OSError):
                     browser_identity.check_active()
+                    check_page_budget()
             check_page_budget(before_read=True)
             url = str(source.get("src") or "")
-            content = capture.get(url, is_cancelled) if capture is not None else None
+            content = capture.get(url, is_cancelled, check=check_page_budget,
+                                  on_bytes=consume_page_bytes) if capture is not None else None
             if content is None:
-                content = (_embedded_image(page, url, is_cancelled) if url.startswith(("blob:", "data:"))
-                           else _http_image(url, is_cancelled))
+                check_page_budget(before_read=True)
+                content = (_embedded_image(page, url, is_cancelled, check=check_page_budget,
+                                           on_bytes=consume_page_bytes)
+                           if url.startswith(("blob:", "data:")) else
+                           _http_image(url, is_cancelled, check=check_page_budget, deadline=deadline,
+                                       on_bytes=consume_page_bytes))
             _check_cancelled(is_cancelled)
-            total_bytes += len(content)
             check_page_budget()
-            ext, width, height = _inspect_image(content)
+            ext, width, height = _inspect_image(content, check=check_page_budget)
             check_page_budget()
             relative = (folder.relative_to(root) / (_sha(content) + ext)).as_posix()
             target = _scoped_path(relative, root, must_exist=False)
             _check_cancelled(is_cancelled)
             if not target.exists():
-                _atomic_write(target, content)
+                try:
+                    _atomic_write(target, content, check=check_page_budget)
+                except FileExistsError:
+                    # A concurrent publisher may have completed the same immutable blob.
+                    _scoped_path(relative, root, must_exist=True)
+                    with target.open("rb") as stream:
+                        if _read_image_bytes(stream, check=check_page_budget,
+                                             on_bytes=consume_page_bytes) != content:
+                            raise ValueError("图片缓存校验失败") from None
             else:
                 # 内容寻址文件不可被静默覆盖；已存在时必须验证一致。
                 if not target.is_file():
                     raise ValueError("图片缓存校验失败")
                 with target.open("rb") as stream:
-                    existing = stream.read(MAX_BYTES + 1)
+                    existing = _read_image_bytes(stream, check=check_page_budget,
+                                                 on_bytes=consume_page_bytes)
                 if existing != content:
                     raise ValueError("图片缓存校验失败")
             _check_cancelled(is_cancelled)
             item.update(path=relative, status="downloaded", width=width, height=height,
                         name=item["name"] + ext)
-            cache[key] = {key: value for key, value in item.items() if key != "error"}
+            updates[key] = {key: value for key, value in item.items() if key != "error"}
         except SessionStopped:
             raise
         except BodyImagesCancelled:
             raise
+        except _ImageInputUnaccounted:
+            raise
+        except ResourceLimitError:
+            scope = _task_scope()
+            if scope is not None:
+                scope.stop()
+            raise
         except ValueError as exc:
             browser_identity.check_active()
             item["error"] = str(exc) if str(exc) in {
-                "图片为空或超过 20MB", "不支持的图片格式", "图片尺寸过大", "图片损坏或格式不支持",
+                "图片为空或超过 20MB", "不支持的图片格式", "图片尺寸过大", "图片损坏或格式不支持", "图片校验超时",
                 "非受支持的腾讯图床地址", "图片重定向次数过多", "图片重定向地址缺失", "返回内容不是图片",
                 "图片超过 20MB", "图片下载超时", "图片网络请求失败", "页面内图片读取失败",
                 "页面内图片数据无效", "已达到单页图片采集限额", "图片缓存校验失败"} else "图片保存失败"
@@ -765,8 +979,20 @@ def collect_page_images(page, doc: dict, page_id, on_status=None, is_cancelled=N
     _check_cancelled(is_cancelled)
     if sources:
         try:
-            _atomic_write(index_path, json.dumps({"schema": _SELECTION_VERSION, "images": cache}, ensure_ascii=False).encode("utf-8"))
-        except OSError:
+            with _index_gate(index_path, check_page_budget):
+                merged = _load_index(index_path, check_page_budget)
+                merged.update(updates)
+                encoded = json.dumps({"schema": _SELECTION_VERSION, "images": merged}, ensure_ascii=False).encode("utf-8")
+                if len(encoded) > MAX_INDEX_BYTES:
+                    raise ValueError("正文图片索引超过采集限制")
+                _atomic_write(index_path, encoded, replace=True, check=check_page_budget)
+        except ResourceLimitError:
+            scope = _task_scope()
+            if scope is not None:
+                scope.stop()
+            raise
+        except (OSError, ValueError):
+            browser_identity.check_active()
             _emit(on_status, "正文图片已保存，缓存索引未能更新")
     _check_cancelled(is_cancelled)
     return results

@@ -43,6 +43,7 @@ def _fetch(doc_key, full, on_status, is_cancelled):
         # owner's known-row reader to create a DB before the network read.
         incremental = not full and browser_step(paths["database"].is_file)()
         browser_step(_archive_guard)("revisions", doc, paths)
+        generation = browser_step(revision.capture_ticket)(doc["key"], path=paths["database"])
         result = browser_step(revision.collect)(
             doc, incremental=incremental,
             on_status=lambda _text: status("正在读取修订记录；可在落盘前取消"))
@@ -57,7 +58,8 @@ def _fetch(doc_key, full, on_status, is_cancelled):
     status("正在保存修订记录及导出文件")
     try:
         browser_step(_archive_guard)("revisions", doc, paths)
-        saved = browser_step(revision.save)(result, path=paths["database"])
+        saved = browser_step(revision.save)(
+            result, path=paths["database"], expected_generation=generation)
     except http_api.SessionStopped:
         raise
     except Exception:

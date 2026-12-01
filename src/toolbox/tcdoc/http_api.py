@@ -20,7 +20,7 @@ import json
 import math
 import time
 import zlib
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from functools import wraps
 from threading import Lock
@@ -92,20 +92,24 @@ _JSON_TYPES = frozenset({
 
 
 class JobIdentityScope:
-    """一轮采集共享的内存身份；观察到失效后，即使票据恢复也永久拒绝。"""
+    """一轮采集共享的身份版本、协作租约和不可重置的资源预算。"""
 
     def __init__(self):
         self._lock = Lock()
         self._failure = None
         self._render_budget = t.RenderBudget()
+        self._deadline = time.monotonic() + MAX_SESSION_SECONDS
+        self._counts = {"requests": 0, "bytes": 0, "decoded": 0,
+                        "cells": 0, "order": 0}
+        self._limits = {"requests": MAX_REQUESTS, "bytes": MAX_TOTAL_RESPONSE_BYTES,
+                        "decoded": MAX_TOTAL_DECODED_BYTES,
+                        "cells": MAX_TOTAL_SHEET_CELLS,
+                        "order": MAX_TOTAL_SHEET_ORDER_WORK}
         try:
-            identity = session.cookie_string()
-            if type(identity) is not str:
-                raise ValueError
-            session.parse_cookie_string(identity)
+            self._snapshot = session.identity_snapshot()
         except Exception:
             raise IdentityChanged(_IDENTITY_UNAVAILABLE) from None
-        self._identity = identity  # 空串也是固定的匿名身份，不能中途升级。
+        self._identity = self._snapshot.value  # 匿名也固定版本，不能中途升级。
         self.check()
 
     def stop(self, error=SessionStopped) -> None:
@@ -120,21 +124,77 @@ class JobIdentityScope:
         raise failure(message) from None
 
     def check(self) -> None:
-        # 在锁内观察并固定首次失败，不调用stop以避免非重入锁互锁。
+        # 不在scope锁内等待管理器锁，避免与副作用租约形成反向锁序。
+        self._check_local()
+        try:
+            current = session.identity_snapshot()
+        except session.IdentityUnavailable:
+            self.stop(IdentityChanged)
+        if (current.token != self._snapshot.token
+                or current.value != self._identity):
+            self.stop(IdentityChanged)
+        self._check_local()
+
+    def _check_local(self) -> None:
         with self._lock:
-            if self._failure is None and self._render_budget.failed:
+            if self._failure is None and (self._render_budget.failed
+                    or time.monotonic() >= self._deadline):
                 self._failure = (SessionStopped, _JOB_STOPPED)
-            if self._failure is None:
-                try:
-                    current = session.cookie_string()
-                except Exception:
-                    current = None
-                if type(current) is not str or current != self._identity:
-                    self._failure = (IdentityChanged, _IDENTITY_UNAVAILABLE)
             failure = self._failure
         if failure is not None:
             error, message = failure
             raise error(message) from None
+
+    def remaining(self) -> float:
+        """可用于下一次合作式阻塞的剩余秒数，不承诺抢占在途调用。"""
+        self.check()
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            self.stop()
+        return remaining
+
+    @contextmanager
+    def effect(self):
+        """副作用准入到完成与协作管理器更新串行；不撤回既有副作用。"""
+        self._check_local()
+        try:
+            with session.identity_lease(self._snapshot):
+                self._check_local()
+                yield
+                self._check_local()
+        except session.IdentityUnavailable:
+            self.stop(IdentityChanged)
+
+    def _consume(self, name: str, amount: int) -> None:
+        self.check()
+        if type(amount) is not int or amount < 0:
+            self.stop()
+        with self._lock:
+            if self._failure is None:
+                if amount > self._limits[name] - self._counts[name]:
+                    self._failure = (SessionStopped, _JOB_STOPPED)
+                else:
+                    self._counts[name] += amount
+        self._check_local()
+
+    def reserve_request(self) -> None:
+        self._consume("requests", 1)
+
+    def consume_bytes(self, count: int) -> None:
+        self._consume("bytes", count)
+
+    def consume_decoded_bytes(self, count: int) -> None:
+        self._consume("decoded", count)
+
+    def consume_sheet_work(self, cells: int, order_work: int) -> None:
+        self._consume("cells", cells)
+        self._consume("order", order_work)
+
+    def wait(self, seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            time.sleep(max(0, min(.1, end - time.monotonic(), self.remaining())))
+        self.check()
 
 
 @contextmanager
@@ -195,11 +255,15 @@ def _invalid_constant(value):
     raise ValueError
 
 
-def _load_json(text: str):
+def _load_json(text: str, check=None):
     # 先以常量空间扫描，避免先创建海量对象后才发现节点/深度超限。
     depth = nodes = i = 0
     size = len(text)
+    next_check = 0
     while i < size:
+        if check is not None and i >= next_check:
+            check()
+            next_check = i + 4096
         char = text[i]
         if char.isspace() or char in ":,":
             i += 1
@@ -214,6 +278,9 @@ def _load_json(text: str):
         if char == '"':
             i += 1
             while i < size:
+                if check is not None and i >= next_check:
+                    check()
+                    next_check = i + 4096
                 if text[i] == "\\":
                     i += 2
                 elif text[i] == '"':
@@ -231,6 +298,9 @@ def _load_json(text: str):
             i += 1
         else:
             while i < size and not text[i].isspace() and text[i] not in ",]}:":
+                if check is not None and i >= next_check:
+                    check()
+                    next_check = i + 4096
                 i += 1
         nodes += 1
         if nodes > MAX_JSON_NODES or level > MAX_JSON_DEPTH:
@@ -271,7 +341,13 @@ def _integer(value, minimum=0, maximum=2 ** 53 - 1) -> int:
 
 def _cookie_jar() -> dict[str, str]:
     try:
-        return session.parse_cookie_string(session.cookie_string())
+        scope = _JOB_IDENTITY.get()
+        if scope is not None:
+            scope.check()
+            identity = scope._identity
+        else:
+            identity = session.identity_snapshot().value
+        return session.parse_cookie_string(identity)
     except Exception:  # noqa: BLE001 - 不把读取/校验失败当成匿名身份
         raise IdentityChanged(_IDENTITY_UNAVAILABLE) from None
 
@@ -310,23 +386,22 @@ def _referer(doc: dict) -> str:
 class _SessionClient:
     """固定一次有效身份的只读 HTTP 会话，不暴露原生传输客户端。
 
-    逐请求/逐块及发布前观察管理器；不能撤回已发出的请求，也不能检测
-    两次观察之间关闭后又恢复同一票据的瞬时变化。响应票据只在内存丢弃。
+    请求准入使用管理器协作租约；逐块和发布前复核固定持久版本。
+    不能撤回已发出的请求，响应票据只在内存丢弃。
     """
 
     def __init__(self, jar: dict[str, str] | None = None):
         self._scope = _JOB_IDENTITY.get()
-        if self._scope is not None:
-            self._scope.check()
+        if self._scope is None:
+            self._scope = JobIdentityScope()
+        self._scope.check()
         self._failure = None
         self._closed = False
         self._requests = self._bytes = self._decoded_bytes = self._cells = 0
         self._order_work = 0
         self._started = time.monotonic()
         try:
-            self._identity = session.cookie_string()
-            if self._scope is not None and self._identity != self._scope._identity:
-                raise ValueError
+            self._identity = self._scope._identity
             current = session.parse_cookie_string(self._identity)
             if jar is not None and (type(jar) is not dict or jar != current):
                 raise ValueError
@@ -369,12 +444,6 @@ class _SessionClient:
         if self._failure is not None:
             error, message = self._failure
             raise error(message) from None
-        try:
-            current = session.cookie_string()
-        except Exception:
-            current = None
-        if type(current) is not str or current != self._identity:
-            self._stop(IdentityChanged, _IDENTITY_UNAVAILABLE)
         if time.monotonic() - self._started >= MAX_SESSION_SECONDS:
             self._stop(SessionStopped, "采集超过时限，已停止")
 
@@ -411,6 +480,8 @@ class _SessionClient:
                 stack.pop()
                 continue
             count += 1
+            if count % 1024 == 0:
+                self.check()
             if byte_limit is not None:
                 if node is not None and type(node) not in (bool, int, float, str, dict, list):
                     self._stop(SessionStopped, "请求参数不可用")
@@ -459,16 +530,28 @@ class _SessionClient:
         headers = {"Referer": referer, "Cookie": self._cookie}
         if body is not None:
             headers["Content-Type"] = "application/json"
-        remaining = MAX_SESSION_SECONDS - (time.monotonic() - self._started)
+        remaining = min(self._scope.remaining(),
+                        MAX_SESSION_SECONDS - (time.monotonic() - self._started))
         if remaining <= 0:
             self._stop(SessionStopped, "采集超过时限，已停止")
         self.check()
         raw = bytearray()
         try:
             self._http.cookies.clear()
-            with self._http.stream(method, url, headers=headers, content=body,
-                                   timeout=min(TIMEOUT, remaining), follow_redirects=False) as resp:
+            with ExitStack() as response_scope:
+                # 锁只覆盖实际发送与响应头准入，不覆盖整段下载。管理器完成
+                # 撤销后，后续块和最终发布检查拒绝，但在途请求无法撤回。
+                with self._scope.effect():
+                    self._scope.reserve_request()
+                    remaining = min(remaining, self._scope.remaining())
+                    resp = response_scope.enter_context(self._http.stream(
+                        method, url, headers=headers, content=body,
+                        timeout=min(TIMEOUT, remaining), follow_redirects=False))
                 self.check()
+                if resp.status_code == 401:
+                    self._stop(IdentityChanged, _IDENTITY_UNAVAILABLE)
+                if resp.status_code == 403:
+                    self._stop(SessionStopped, _JOB_STOPPED)
                 if 300 <= resp.status_code < 400:
                     self._stop(SessionStopped, "接口重定向已拒绝")
                 if not 200 <= resp.status_code < 300:
@@ -488,9 +571,11 @@ class _SessionClient:
                         self._stop(SessionStopped, "接口响应超过限额")
                 for chunk in resp.iter_bytes():
                     self.check()
-                    if (len(raw) + len(chunk) > MAX_RESPONSE_BYTES
+                    if (type(chunk) is not bytes
+                            or len(raw) + len(chunk) > MAX_RESPONSE_BYTES
                             or self._bytes + len(chunk) > MAX_TOTAL_RESPONSE_BYTES):
                         self._stop(SessionStopped, "接口响应超过限额")
+                    self._scope.consume_bytes(len(chunk))
                     raw.extend(chunk)
                     self._bytes += len(chunk)
                 if length is not None and len(raw) != declared:
@@ -505,7 +590,8 @@ class _SessionClient:
         self.check()
         try:
             text = bytes(raw).decode("utf-8-sig")
-            data = _load_json(t.strip_jsonp(text) if method == "GET" else text)
+            data = _load_json(t.strip_jsonp(text) if method == "GET" else text,
+                              check=self.check)
         except (ValueError, RecursionError):
             self._stop(SessionStopped, "接口返回内容不可用")
         if type(data) is not dict:
@@ -552,7 +638,8 @@ def _bounded_sheet_chunk(client: _SessionClient, chunk: dict) -> dict:
                     or client._decoded_bytes + len(raw) > MAX_TOTAL_DECODED_BYTES):
                 raise ValueError
             client._decoded_bytes += len(raw)
-            data = _load_json(raw.decode("utf-8"))
+            client._scope.consume_decoded_bytes(len(raw))
+            data = _load_json(raw.decode("utf-8"), check=client.check)
         else:
             data = blob
         client._validate_tree(data)
@@ -562,6 +649,7 @@ def _bounded_sheet_chunk(client: _SessionClient, chunk: dict) -> dict:
         fields = records = 0
         field_order = record_order = 0
         for block in blocks:
+            client.check()
             if type(block) is not dict:
                 raise ValueError
             body = t.deep_unkey(block.get("c"))
@@ -595,6 +683,7 @@ def _bounded_sheet_chunk(client: _SessionClient, chunk: dict) -> dict:
             raise ValueError
         client._cells += cells
         client._order_work += order_work
+        client._scope.consume_sheet_work(cells, order_work)
         client.check()
         return {**chunk, "smartsheet": blocks}
     except SessionStopped:
@@ -623,7 +712,7 @@ def doc_skeleton(client: _SessionClient, doc: dict, retries: int = 1) -> dict:
     last: dict = {}
     for attempt in range(max(1, retries)):
         if attempt:
-            time.sleep(2.0)
+            client._scope.wait(2.0)
         data = _get_json(client, url, doc)
         cv, cc = _client_vars(data), _collab_vars(data)
         tabs = [tab for head in cc.get("header") or [] for tab in head.get("d") or []]
@@ -677,6 +766,7 @@ def _browse_metrics(client: _SessionClient, doc: dict, domain_id: str,
             _integer(readers) if readers is not None else None)
 
 
+@job_identity
 @_response_boundary
 def collect_metrics(docs: list[dict], on_status=None) -> list[dict]:
     """纯 HTTP 采集浏览量 / 成员数 / 已查看人数。"""
@@ -784,6 +874,7 @@ def _fetch_sheet(client: _SessionClient, doc: dict, tab: dict) -> dict:
             "expected_rows": expected}
 
 
+@job_identity
 @_response_boundary
 def collect_tables(docs: list[dict], on_status=None,
                    known_revs: dict[str, str] | None = None,

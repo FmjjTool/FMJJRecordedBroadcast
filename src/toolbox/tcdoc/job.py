@@ -17,7 +17,7 @@ from pathlib import Path
 from toolbox import output_privacy
 
 from . import (browse, config as cfg_mod, http_api, images, members, report,
-               revision, schedule_settings, session, storage, tables)
+               resource_guard, revision, schedule_settings, session, storage, storage_guard, tables)
 
 LOG_MAX_BYTES = 2 * 1024 * 1024
 PARALLEL_WORKERS = 2   # 定时任务并发路数（历史/表格混合，HTTP 请求）
@@ -205,13 +205,30 @@ def _store_history_results(results: list[dict],
     return results
 
 
+class _TableCapture(dict):
+    """仅内存携带本地签发代次，不信任远端响应中的同名字段。"""
+
+    def __init__(self, result: dict, generation: int):
+        super().__init__(result)
+        self.generation = generation
+
+
 def _store_tables(item: dict, info: dict, on_status=None) -> None:
+    with storage_guard.workflow_gate(tables.db_path()):
+        _store_tables_locked(item, info, on_status)
+
+
+def _store_tables_locked(item: dict, info: dict, on_status=None) -> None:
     """把表格同步结果落库并导出 Excel（失败只记录，不影响历史采集）。"""
     http_api.check_job_identity()
     if not info.get("ok"):
         item["tables_error"] = info.get("error") or "表格同步失败"
         log(f"[{item['name']}] 表格同步失败：{item['tables_error']}")
         return
+    if not isinstance(info, _TableCapture):
+        raise storage_guard.StaleCaptureError("表格采集回执无效，未保存")
+    generation = info.generation
+    _identity_call(tables.assert_capture_ticket, item["doc_key"], generation)
     # 子表范围（自动维护按勾选同步）；None = 全部子表
     selected = _identity_call(cfg_mod.selected_tabs, item["doc_key"])
     tab_ids = _identity_call(tables.tab_ids_for, item["doc_key"], selected)
@@ -231,7 +248,8 @@ def _store_tables(item: dict, info: dict, on_status=None) -> None:
         _capture_table_version(item, complete=selected is None)
         return
     try:
-        stats = _identity_call(tables.save_doc, info, tab_ids=tab_ids)
+        stats = _identity_call(tables.save_doc, dict(info), tab_ids=tab_ids,
+                               expected_generation=generation)
         item["tables_delta"] = stats["tabs"]
         detail = "  ".join(f"{t['tab_name']}({t['rows']})" for t in stats["tabs"][:6])
         added = sum(t["added"] for t in stats["tabs"])
@@ -266,6 +284,8 @@ def _store_tables(item: dict, info: dict, on_status=None) -> None:
         _capture_table_version(item, complete=not partial and selected is None)
     except http_api.SessionStopped:
         raise
+    except resource_guard.ResourceLimitError:
+        raise
     except Exception as exc:  # noqa: BLE001
         item["tables_error"] = f"表格落库失败：{exc}"
         log(f"[{item['name']}] {item['tables_error']}")
@@ -278,6 +298,8 @@ def _capture_table_version(item: dict, *, complete: bool) -> None:
         item["version"] = _identity_call(versions.capture_tables,
             {"key": item["doc_key"], "name": item.get("name")}, complete=complete)
     except http_api.SessionStopped:
+        raise
+    except resource_guard.ResourceLimitError:
         raise
     except Exception:  # noqa: BLE001 - 版本存档失败必须单独反馈，不覆盖当前采集结果
         item["version_error"] = "当前表格已保存，但采集版本保存失败，请检查磁盘空间后重试"
@@ -294,6 +316,8 @@ def _download_images(item: dict, on_status=None, tab_ids: set | None = None) -> 
             log(f"[{item['name']}] 表格图片：共 {image_stats['total']} 张，"
                 f"本次下载 {image_stats['downloaded']}，失败 {image_stats['failed']}")
     except http_api.SessionStopped:
+        raise
+    except resource_guard.ResourceLimitError:
         raise
     except Exception as exc:  # noqa: BLE001 - 图片采集失败不影响表格同步
         item["images_error"] = f"图片采集失败：{exc}"
@@ -344,9 +368,19 @@ def sync_tables(docs: list[dict] | None = None, on_status=None) -> list[dict]:
     if not docs:
         raise RuntimeError("清单里没有可同步的表格文档（需要「表格」或「智能表格」类型）")
     log(f"开始同步表格，共 {len(docs)} 个文档（纯 HTTP）")
+    generations = {}
+    for doc in docs:
+        key = str(doc.get("key") or tables.doc_key_of(doc.get("url")) or "")
+        generations[key] = _identity_call(tables.capture_ticket, key)
     results = _identity_call(http_api.collect_tables, docs, on_status=on_status,
                             known_revs=_identity_call(_known_revs, docs))
-    return _store_table_results(results, on_status=on_status)
+    captured = []
+    for result in results:
+        key = str(result.get("doc_key") or "")
+        if key not in generations:
+            raise storage_guard.StaleCaptureError("表格采集目标不一致，未保存")
+        captured.append(_TableCapture(result, generations[key]))
+    return _store_table_results(captured, on_status=on_status)
 
 
 def tables_excel_path(doc: dict) -> Path:
@@ -399,10 +433,13 @@ def _fetch_table_one(doc: dict, rev: str = "") -> dict:
     """定时任务的一个表格同步任务（纯 HTTP，只抓不落库）。"""
     try:
         key = doc.get("key") or tables.doc_key_of(doc.get("url"))
+        generation = _identity_call(tables.capture_ticket, key)
         known = {key: rev} if key and rev else {}
         items = _identity_call(http_api.collect_tables, [doc], known_revs=known)
         if items:
-            return items[0]
+            if items[0].get("doc_key") != key:
+                raise storage_guard.StaleCaptureError("表格采集目标不一致，未保存")
+            return _TableCapture(items[0], generation)
         return {"doc_key": key, "name": doc.get("name"),
                 "url": doc.get("url"), "ok": False, "error": "同步无返回",
                 "sheets": [], "skipped": []}
@@ -425,6 +462,7 @@ def _collect_scheduled_archive(action: str, doc: dict) -> bool:
             log(f"[{name}] {label}目标无效，未采集")
             return False
         owner = revision if action == "revisions" else members
+        generation = _identity_call(owner.capture_ticket, key)
         result = (_identity_call(owner.collect, doc, incremental=True)
                   if action == "revisions" else _identity_call(owner.collect, doc))
         if not isinstance(result, dict) or result.get("doc_key") != key:
@@ -441,7 +479,7 @@ def _collect_scheduled_archive(action: str, doc: dict) -> bool:
             log(f"[{name}] 成员名单为空或无效（可能无管理权限），"
                 "保留已有存档且不保存本次结果")
             return False
-        saved = _identity_call(owner.save, result)
+        saved = _identity_call(owner.save, result, expected_generation=generation)
         if (not isinstance(saved, dict) or saved.get("doc_key") != key
                 or saved.get("ok") is False or saved.get("error")):
             log(f"[{name}] {label}存档回执异常，可能已有部分本地结果，请检查")
@@ -568,6 +606,8 @@ def _run_scheduled() -> int:
             try:
                 _identity_call(store, [item])
             except http_api.SessionStopped:
+                raise
+            except resource_guard.ResourceLimitError:
                 raise
             except Exception as exc:  # noqa: BLE001 - 单文档落盘失败继续
                 item["ok"] = False

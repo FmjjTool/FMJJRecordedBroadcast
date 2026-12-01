@@ -13,6 +13,17 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "src"))
 
+# 私有图片解码入口必须早于任务、配置、账号与 Qt 初始化。打包后的
+# multiprocessing 子进程由 freeze_support 消费，不进入普通应用分流。
+if __name__ == "__main__":
+    import multiprocessing as _image_multiprocessing
+    _image_multiprocessing.freeze_support()
+
+if "--tcdoc-image-probe-worker" in sys.argv:
+    from toolbox.tcdoc.image_probe import worker_main as _image_probe_main
+
+    sys.exit(_image_probe_main())
+
 # 固定 WebUI 只读操作工作进程先于 Qt、配置与账号初始化，仅读私有管道。
 if "--webui-isolated-worker" in sys.argv:
     from toolbox.webui.isolated_worker import main as _webui_isolated_main

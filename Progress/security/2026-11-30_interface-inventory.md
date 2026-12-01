@@ -2,6 +2,26 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-01（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：SEC-17 身份租约、协作存储与受控图片解码（2026-12-01）
+
+本轮接续用户对 SEC-17 剩余接口及必要 owner/共享/L3–L5 的明确授权。以下结论限定更新下方历史记录中已被本轮替代的缺口，不删除历史证据；SEC-17 整项继续未完成。本轮仅代码与虚构数据隔离验收，没有真实账户或线上操作。
+
+| 接口/实际调用链 | 本轮执行边界与底层防护 | 实际隔离验证 | 限制与未覆盖 |
+| --- | --- | --- | --- |
+| `auth.cookie_identity_snapshot/lease` → `session.JobIdentityScope` → HTTP / browser | 不可变内存身份、受控 repr、统一管理器线程及跨进程租约；scope 固定 epoch/文件版本，识别协作 A→B→A；只在以后用户显式成功保存时更新代次，不迁移旧值。请求发送/响应头持租约，body 不长期占用；401/403 永久分类停止。900 秒及请求/字节/解码等计数在同 scope 累计，浏览器 context 受控且限制未知网络。 | 身份主组17/17、transport12/12、独立review8/8，真实虚构 manager 的线程/子进程互斥；四身份源冻结 SHA 最终复核一致。 | 仅协调参与协议的 manager writer，不阻止非协作写入、恶意替换锁目录或撤回在途请求；未证明服务器 principal，不能把 Cookie/hash 当持久账户键。 |
+| 四 owner `capture_ticket` → collect → `save(expected_generation)`；history / collector / job / Web 用例 | 文档键在建目录/加锁前严格类型、格式与长度校验；generation 为 SQLite 正整数 int64，溢出拒绝。正文、表格、修订、成员网络前签票，保存 CAS 拒绝过时结果；表格 unchanged 也复验。本地私有回执不信任远程 generation，完整 workflow gate 覆盖保存至派生输出，安全错误不降为普通取消或成功。 | 最终精确提交组合 owner40/40，caller33/33（另2个旧版 RED 观察单列）；最新编排只读复核8/8，含实际抽取 `_run_scheduled` 的 quota 原异常透传及后续动作0。 | 代次不是账号分区；多批次列表可跨时点；锁只约束参与方，不构成多文件整体事务。 |
+| revision / members / archive / tables / metrics SQLite 与备份 / JSON / Excel | 线程与跨进程可重入 DB 工作流锁；已知 schema 严格枚举，未知/未来结构在修改 DDL/journal 前拒绝。固定迁移单事务，独立 `.pre-sec17-*` 备份保留既有旧版文件，逻辑摘要一致才复用；BEGIN IMMEDIATE 后再核对。commit/replace 持身份租约，FULL/fsync；成员 incomplete 拒绝。页面/记录/统计及三个指标数据集在各自单读快照物化，关闭 DB 后生成 Excel，平台文本固定文本单元格。 | 上述40/40覆盖真实 SQLite、跨进程锁/CAS、旧库迁移、未知结构字节不变、备份冲突、写入/发布失败保旧与离线零身份；最终纯 tables blob 的 images→tables→Excel→versions18/18。全部连接关闭、网络0、audit0。 | 不是多 DB/JSON/Excel/Markdown 原子事务；FULL/fsync 和异常退出不代表实际断电耐久，未解决 SQLite sidecar/VFS 恶意路径交换。 |
+| `body_images/images/versions/webui_tcdoc_body` → `image_probe` → Windows Job | 主进程 stdlib gateway，只传图片字节和数字策略；spawn decoder 独占 Pillow，全帧 seek/load，不读改主进程 Pillow flags。默认10秒、最多256帧、单帧5000万/累计2亿像素；每应用进程2槽。先暂停创建→assign Job→resume；每进程768MiB、Job1GiB、最多2进程，超时/取消只终止自建树并确认收尾，否则隔离槽位。非 Windows/缺安全依赖拒绝。 | 图片主组15/15+probe16/16、网络/额度12/12、图片库7/7、限额5/5；最新依赖组合共享/精确提交候选分别18/18，同一18场景重复；最新Job/双进程索引5/5，审计空且自建进程收尾。 | 资源与生命周期隔离，不是文件/网络 OS 沙箱；2槽不是机器全局配额；Qt 显示仍可能原生二次解码；真实 frozen 构建仅有代码分流验证。 |
+| `resource_guard.reserve` → 图片/正文图片/采集版本；正文 index | 三树默认4GiB峰值预留；受控主锁与每预留 OS 锁，实际文件/残留part/tmp/活跃预留保守核账，失锁后回收协议元数据但不删历史资源。核账有条目/时间上限，静态reparse/hardlink拒绝；cleanup gate失败仍关闭租约。正文发现起120秒/单页128MiB共同预算，HTTP与缓存逐块计费，页面内异常亦保留已读计数；计数协议异常或内容长度不符失败拒绝，无法证明计数即停止后续图；失败不退额度，短Content-Length先拒绝再超写；index跨进程锁覆盖读合并至replace。 | 资源20/20，cleanup原实现泄漏句柄RED→GREEN（下一次核账可回收）；正文页预算RED旧版读取130MiB突破128MiB，修后25/25与独立32/32，64次共128MiB后第65次不请求；最新组合18/18与Job5/5含真实双进程索引合并、quota停止及过时保存后五业务表和PNG/XLSX/tcdoc SHA全保全。 | 不含DB/WAL/log/report，不能称全数据根配额；静态路径检查不是句柄级抗恶意junction交换。 |
+| Web 三类任务 → `bind_publication_guard(check,effect)` → result / state / finished | 原身份租约延续至业务返回后的复制、保存及最终可见状态；state lock下发布，租约进入/退出失败均清result/files并拒绝成功，结束释放身份引用；旧check-only兼容、未绑定任务零新增身份读取。 | Web最终13/13，含虚构真实manager并发writer、deadline/cancel/error与三个service入口；两个文件冻结SHA复核一致。Qt相关两tab11/11（真实PySide6/offscreen、完整页面源码，虚构app/config/owner）；总身份读取60，其中离线身份读取0。 | 不撤回已完成发布，不代表真实HTTP/前端/原生浏览器或全GUI验收；Qt用例不是生产线程池与真实SQL组合。 |
+
+- 最终精确来源：`_smoking/sec17_completion_20261201/root/final_snapshot.json`，25个生产文件及1个既有依赖复制、AST/编译26/26；纯 tables 提交候选 SHA=`a413cbdf37b30ee5bdab03ec358f09a46b926bb793e96022f78822ea00bf63c2`，共享源码另保留他人工作表标题修复。guide同样保留他人说明行但从本任务提交排除；本文件其它任务两处修改已由共享main先行提交，候选以最新HEAD重合并保留。
+- 精确提交组合复验：`storage/final_exact_root_report.json`（40/40）与 `root/callers_0274a67c26164811934e36bd0a98040d/report.json`（33当前通过+2旧版RED观察），均相对上述证据根。存储追加输入边界同harness旧版40组出现55失败/5错误，修后两轮40/40；subTest失败数不是独立用例数。
+- 图片最终组合索引：`images/page_budget/final_36ab02bc72f4426bb1dae6cb1c743dc2/page_budget_final_manifest.json`；历史17/18报告保留，原因是夹具误认为save_doc会写doc_meta.rev，最终改用专用StaleCaptureError及五表/三工件全保全断言。最终body SHA为2a02c3c9395c509b289f7d596a26bf25f9dae83d4ebcc116251ec9be9c951e26；页预算25/25、独立实际函数32/32、实际inline JS隔离执行6/6及图片主组15/15、共享/精确候选组合各18/18均绑定该源。旧Job/索引5/5绑定未改实现；既有图片55项与新增组合存在重叠，不相加作独立用例数或覆盖率。
+- 最新root审阅：`identity/final_root_1796132177596383700/report.json` 8/8；它的tables快照早于最后输入装饰器delta，仅用于未变的root编排/身份/Web检查。最终tables由40/40、18/18与33项精确组合覆盖。Qt11/11、身份组与Web13/13仍各自绑定冻结源码，不冒充新全应用回归。
+- 隔离与留存：只复制选定源码，所有配置/目录/账号/数据均虚构，真实Cookie/快照/配置/业务库、腾讯线上与用户实例均未触碰。历史拒绝的清理不重试，保留本任务脚本、红绿报告和虚构证据，不提交_smoking或测试产物；不push、构建、改版本、tag或Release。
+- **仍未闭环**：可靠服务器principal与账户分区；句柄级抗恶意路径/SQLite sidecar TOCTOU；跨文件不可变generation+manifest整体事务；全job硬截止与全数据根配额；Qt二次原生解码隔离。真实Cookie-only/localStorage/API/CDN/编码兼容、真实平台/完整桌面-WebUI-CLI-计划链、实际frozen构建、发行隐私/许可与其它OS均未验，当前图片worker非Windows明确拒绝。上述限制阻止SEC-17整项勾选。
+
 ## 追加现行状态：桌面与 Web 本地列表单次加载同快照（2026-12-01）
 
 本批接续 `cf217c18`，仅修改两个 owner、新增 `history` 本地读用例及桌面/Web 四处列表调用，沿用用户已明确的 SEC-17 剩余接口与必要 L3–L5 授权。下方历史“页面仍分别 loader/meta”的状态由本节限定更新；一次加载的三元组自洽，不将桌面多次滚动追加宣称为固定快照会话。

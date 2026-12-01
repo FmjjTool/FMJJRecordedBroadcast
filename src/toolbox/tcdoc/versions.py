@@ -19,7 +19,7 @@ import stat
 import tempfile
 import uuid
 import zipfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
@@ -105,7 +105,7 @@ def _is_link(path: Path) -> bool:
         info = path.lstat()
     except FileNotFoundError:
         return False
-    return stat.S_ISLNK(info.st_mode) or bool(
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink != 1) or stat.S_ISLNK(info.st_mode) or bool(
         getattr(info, "st_file_attributes", 0)
         & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 1024))
 
@@ -211,29 +211,12 @@ def _records(conn, statement, parameters=()):
 
 
 def _image(data: bytes) -> str:
-    from PIL import Image, ImageFile
-    import warnings
+    from .image_probe import ImageProbeError, probe_image
     try:
-        if not 0 < len(data) <= MAX_ASSET_BYTES:
-            raise ValueError
-        if ImageFile.LOAD_TRUNCATED_IMAGES:
-            raise ValueError
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(data)) as pic:
-                mime = _MIMES.get(str(pic.format or "").upper())
-                if (not mime or min(pic.size) < 1
-                        or pic.width * pic.height > MAX_IMAGE_PIXELS):
-                    raise ValueError
-                pic.verify()
-            with Image.open(io.BytesIO(data)) as pic:
-                pic.load()
-            if ImageFile.LOAD_TRUNCATED_IMAGES:
-                raise ValueError
-        return mime
-    except (OSError, ValueError, Image.DecompressionBombError,
-            Image.DecompressionBombWarning) as exc:
-        raise VersionError("本地图片不可用") from exc
+        return probe_image(data, max_bytes=MAX_ASSET_BYTES,
+                           max_pixels=MAX_IMAGE_PIXELS, check=_check_active)["mime"]
+    except ImageProbeError:
+        raise VersionError("本地图片不可用") from None
 
 
 class _Assets:
@@ -321,6 +304,21 @@ def _write(doc: dict, source: str, sheets: list, pages: list,
     if len(manifest) + len(content) + assets.total > MAX_TOTAL_BYTES:
         raise VersionError("采集版本总量超出限制")
     target = _target(key, version_id)
+    from .resource_guard import ResourceLimitError, reserve
+    # Includes local headers, UTF-8 entry names, central directory and EOCD.
+    peak = len(manifest) + len(content) + assets.total + (len(assets.files) + 2) * 1024 + 1024 * 1024
+    try:
+        with reserve(peak, check=_check_active):
+            return _publish_package(target, manifest, content, assets, meta)
+    except ResourceLimitError:
+        from .http_api import _JOB_IDENTITY
+        scope = _JOB_IDENTITY.get()
+        if scope is not None:
+            scope.stop()
+        raise
+
+
+def _publish_package(target, manifest, content, assets, meta):
     target.parent.mkdir(parents=True, exist_ok=True)
     _check_active()
     _scoped(target, target.parent)
@@ -351,13 +349,17 @@ def _write(doc: dict, source: str, sheets: list, pages: list,
         if target.exists():
             raise VersionError("采集版本标识重复，请重试")
         _check_active()
-        # Windows rename 在目标存在时失败；POSIX 用链接发布避免覆盖既有版本。
-        if os.name == "nt":
-            os.rename(temporary, target)
-        else:
-            os.link(temporary, target)
+        from .http_api import _JOB_IDENTITY
+        scope = _JOB_IDENTITY.get()
+        with scope.effect() if scope is not None else nullcontext():
             _check_active()
-            os.unlink(temporary)
+            # Windows rename 在目标存在时失败；POSIX 用链接发布避免覆盖既有版本。
+            if os.name == "nt":
+                os.rename(temporary, target)
+            else:
+                os.link(temporary, target)
+                _check_active()
+                os.unlink(temporary)
         # 发布完成后观察到换号时保留完整版本，但不能回执成功。
         _check_active()
         return meta

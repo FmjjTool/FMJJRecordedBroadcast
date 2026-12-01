@@ -13,7 +13,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import storage
+from . import revision, storage, storage_guard
 
 HEADER_BG = "2F5597"
 CST = timezone(timedelta(hours=8))
@@ -49,12 +49,16 @@ def _style_header(ws, columns: list[tuple[str, int]]) -> None:
 
 def build_report(db_path: Path, xlsx_path: Path, doc_key: str, doc_name: str = "") -> Path:
     """按数据库内容重建报表（保证与库里一致，可反复调用）。"""
+    with storage_guard.workflow_gate(db_path):
+        return _build_report(db_path, xlsx_path, doc_key, doc_name)
+
+
+def _build_report(db_path: Path, xlsx_path: Path, doc_key: str, doc_name: str) -> Path:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Font, Side
 
     xlsx_path = Path(xlsx_path)
-    daily = storage.all_daily(db_path, doc_key)
-    snaps = storage.all_snapshots(db_path, doc_key)
+    daily, snaps, browsers = storage.report_snapshot(db_path, doc_key)
 
     thin = Side(style="thin", color="D0D7E5")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
@@ -69,10 +73,13 @@ def build_report(db_path: Path, xlsx_path: Path, doc_key: str, doc_name: str = "
     _style_header(ws, [("日期", 14), ("采集时间", 20), ("浏览量", 12), ("浏览增量", 12),
                        ("成员数", 12), ("成员增量", 12), ("已查看人数", 12)])
     for r, row in enumerate(daily, start=2):
+        storage_guard.check_active()
         values = [row["date"], row["ts"], row["views"], row["views_delta"],
                   row["members"], row["members_delta"], row["readers"]]
         for c, value in enumerate(values, start=1):
             cell = ws.cell(row=r, column=c, value=value)
+            if type(value) is str:
+                cell.data_type = "s"
             cell.alignment = center
             cell.border = border
             cell.number_format = "0" if c >= 3 and value is not None else "General"
@@ -84,28 +91,32 @@ def build_report(db_path: Path, xlsx_path: Path, doc_key: str, doc_name: str = "
     _style_header(ws2, [("采集时间", 20), ("浏览量", 12), ("成员数", 12),
                         ("状态", 10), ("说明", 46)])
     for r, row in enumerate(snaps, start=2):
+        storage_guard.check_active()
         values = [row["ts"], row["views"], row["members"],
                   "成功" if row["ok"] else "失败", row["message"] or ""]
         for c, value in enumerate(values, start=1):
             cell = ws2.cell(row=r, column=c, value=value)
+            if type(value) is str:
+                cell.data_type = "s"
             cell.border = border
             cell.alignment = center if c <= 4 else Alignment(horizontal="left", vertical="center")
 
-    browsers = storage.all_browsers(db_path, doc_key)
     if browsers:
         ws3 = wb.create_sheet("浏览人")
         _style_header(ws3, [("昵称", 24), ("最近浏览时间", 21), ("来源", 8),
                             ("UID", 24), ("首次记录", 21)])
         for r, row in enumerate(browsers, start=2):
+            storage_guard.check_active()
             values = [row["nick"] or "", _ts_text(row["last_ts"]),
                       UID_SOURCE.get(row["uid_source"], ""), row["uid"],
                       row["first_seen"] or ""]
             for c, value in enumerate(values, start=1):
                 cell = ws3.cell(row=r, column=c, value=value)
+                if type(value) is str:
+                    cell.data_type = "s"
                 cell.border = border
                 cell.alignment = center
         ws3.auto_filter.ref = f"A1:E{max(len(browsers) + 1, 2)}"
 
-    xlsx_path.parent.mkdir(parents=True, exist_ok=True)
-    wb.save(xlsx_path)
+    revision._save_workbook(wb, xlsx_path)
     return xlsx_path

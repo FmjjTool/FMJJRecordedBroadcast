@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+from contextlib import ExitStack
 from functools import wraps
 from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
@@ -134,6 +135,14 @@ class BrowserIdentityGuard:
         if time.monotonic() - self._started > MAX_BROWSER_SECONDS:
             self.scope.stop()
 
+    def remaining(self):
+        self.check()
+        seconds = min(self.scope.remaining(),
+                      MAX_BROWSER_SECONDS - (time.monotonic() - self._started))
+        if seconds <= 0:
+            self.scope.stop()
+        return seconds
+
     def _latch(self, error=SessionStopped):
         try:
             self.scope.stop(error)
@@ -149,11 +158,12 @@ class BrowserIdentityGuard:
             # url形式创建host-only Cookie，不使用.qq.com域，也不依赖route改Cookie。
             cookies = [{"name": name, "value": value, "url": "https://docs.qq.com/",
                         "secure": True} for name, value in self._jar.items()]
-            self.check()
-            if cookies:
-                context.add_cookies(cookies)
-            self.check()
-            _BOUND_CONTEXTS[context] = self
+            with self.scope.effect():
+                self.check()
+                if cookies:
+                    context.add_cookies(cookies)
+                self.check()
+                _BOUND_CONTEXTS[context] = self
         except SessionStopped:
             raise
         except Exception:
@@ -230,14 +240,26 @@ class BrowserIdentityGuard:
         content = request.post_data_buffer if method == "POST" else None
         self.check()
         # 每请求独立内存jar；不接受环境代理、不读浏览器或磁盘快照。
+        remaining = self.remaining()
         with httpx.Client(trust_env=False, verify=True, follow_redirects=False,
-                          timeout=httpx.Timeout(15.0, connect=10.0)) as client:
+                          timeout=httpx.Timeout(min(15.0, remaining),
+                                                connect=min(10.0, remaining))) as client:
             self.check()
-            with client.stream(method, request.url, headers=headers, content=content) as response:
+            with ExitStack() as response_scope:
+                with self.scope.effect():
+                    self.scope.reserve_request()
+                    remaining = self.remaining()
+                    response = response_scope.enter_context(client.stream(
+                        method, request.url, headers=headers, content=content,
+                        timeout=httpx.Timeout(min(15.0, remaining),
+                                              connect=min(10.0, remaining))))
                 self.check()
                 status = response.status_code
-                if status in (401, 403) and parsed.hostname == "docs.qq.com":
-                    self.scope.stop(IdentityChanged)
+                if parsed.hostname == "docs.qq.com":
+                    if status == 401:
+                        self.scope.stop(IdentityChanged)
+                    if status == 403:
+                        self.scope.stop()
                 if not 200 <= status < 600 or 300 <= status < 400 or status in (206, 407):
                     self.scope.stop()
                 raw_headers = list(response.headers.multi_items())
@@ -259,6 +281,7 @@ class BrowserIdentityGuard:
                     self._received += len(chunk)
                     if len(data) + len(chunk) > MAX_BROWSER_RESPONSE or self._received > MAX_BROWSER_TOTAL:
                         self.scope.stop()
+                    self.scope.consume_bytes(len(chunk))
                     data.extend(chunk)
                 self.check()
                 if method != "HEAD" and size is not None and len(data) != int(size):
@@ -268,9 +291,10 @@ class BrowserIdentityGuard:
                             "proxy-authorization", "content-encoding"}
                 excluded.update(part.strip().lower() for part in response.headers.get("connection", "").split(","))
                 safe_headers = {k.lower(): v for k, v in raw_headers if k.lower() not in excluded}
-                self.check()
-                route.fulfill(status=status, headers=safe_headers, body=bytes(data))
-                self.check()
+                with self.scope.effect():
+                    self.check()
+                    route.fulfill(status=status, headers=safe_headers, body=bytes(data))
+                    self.check()
         self.check()
 
     def _websocket(self, route):
@@ -284,8 +308,11 @@ class BrowserIdentityGuard:
     def _response(self, response):
         try:
             self.check()
-            if response.status in (401, 403) and browser_url(response.url).hostname == "docs.qq.com":
-                self.scope.stop(IdentityChanged)
+            if browser_url(response.url).hostname == "docs.qq.com":
+                if response.status == 401:
+                    self.scope.stop(IdentityChanged)
+                if response.status == 403:
+                    self.scope.stop()
             if 300 <= response.status < 400:
                 self.scope.stop()
             # 不采纳新的浏览器身份；即使服务器回票也不能重新绑定当前任务。

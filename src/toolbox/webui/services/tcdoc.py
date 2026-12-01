@@ -201,7 +201,7 @@ class TCDocService:
                 from toolbox.tcdoc import http_api
                 from toolbox.tcdoc.browser_identity import browser_step
                 with http_api.job_identity_scope() as scope:
-                    job.bind_publication_guard(scope.check)
+                    job.bind_publication_guard(scope.check, effect=scope.effect)
                     return browser_step(execute)(job, browser_step)
             finally:
                 self._lock.release()
@@ -296,7 +296,7 @@ class TCDocService:
                 from toolbox.tcdoc import http_api
                 from toolbox.tcdoc.browser_identity import browser_step
                 with http_api.job_identity_scope() as scope:
-                    job.bind_publication_guard(scope.check)
+                    job.bind_publication_guard(scope.check, effect=scope.effect)
                     return browser_step(execute)(job, browser_step)
             finally:
                 self._lock.release()
