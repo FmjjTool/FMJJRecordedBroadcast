@@ -1,7 +1,7 @@
 """快手账号采集：严格读取 visionProfile GraphQL DTO。
 
-先使用统一账号管理器当前 Cookie；若没有可用资料，按原策略最多尝试一次游客票据。
-HTTP、GraphQL DTO 与统计校验错误直接拒绝，不会被伪装成零值或游客结果。
+先使用统一账号管理器当前 Cookie；仅在平台明确返回无资料时最多尝试一次游客票据。
+网络、HTTP、GraphQL DTO 与统计校验错误直接拒绝，不会被伪装成游客结果。
 """
 
 from __future__ import annotations
@@ -209,7 +209,10 @@ def _sync_collect(principal_id=None) -> dict:
                 "error": "快手接口响应异常或已变化，请稍后重试",
             }
         except _NetworkRequestError:
-            profile = None
+            return {
+                "platform": "kuaishou",
+                "error": "快手请求失败，请检查网络后重试",
+            }
         if profile is not None:
             return profile
 
