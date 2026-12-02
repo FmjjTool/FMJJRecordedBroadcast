@@ -163,7 +163,10 @@ def _bili(cookie: str) -> dict:
 
 
 def _douyin(cookie: str) -> dict:
+    import json
     import requests
+    import time
+    from urllib.parse import urlsplit
 
     from multi_downloader import _douyin_abogus
 
@@ -174,13 +177,102 @@ def _douyin(cookie: str) -> dict:
     url = f"https://www.douyin.com/aweme/v1/web/user/profile/self/?{query}&a_bogus={a_bogus}"
     h = _headers(cookie)
     h["Referer"] = "https://www.douyin.com/"
-    d = requests.get(url, headers=h, timeout=15).json()
-    user = d.get("user")
-    if d.get("status_code") == 0 and user:
-        return {"ok": True, "username": user.get("nickname") or ""}
-    if d.get("status_code") in (8, "8"):
+    h["Accept"] = "application/json"
+    h["Accept-Encoding"] = "identity"
+    deadline = time.monotonic() + 20.0
+    response = requests.get(
+        url, headers=h, timeout=(5, 10), allow_redirects=False, stream=True)
+    try:
+        if getattr(response, "status_code", None) != 200:
+            return {"ok": None, "username": ""}
+
+        final_url = urlsplit(str(getattr(response, "url", "") or ""))
+        if (final_url.scheme.lower() != "https"
+                or (final_url.hostname or "").lower() != "www.douyin.com"
+                or final_url.port not in (None, 443)
+                or final_url.username is not None
+                or final_url.password is not None):
+            return {"ok": None, "username": ""}
+
+        response_headers = getattr(response, "headers", {})
+        media_type = str(
+            response_headers.get("Content-Type",
+                                 response_headers.get("content-type", ""))
+            or "").split(";", 1)[0].strip().lower()
+        if (media_type != "application/json"
+                and not (media_type.startswith("application/")
+                         and media_type.endswith("+json"))):
+            return {"ok": None, "username": ""}
+        content_encoding = str(
+            response_headers.get("Content-Encoding",
+                                 response_headers.get("content-encoding", ""))
+            or "").strip().lower()
+        if content_encoding not in ("", "identity"):
+            return {"ok": None, "username": ""}
+
+        max_body_bytes = 256 * 1024
+        content_length = response_headers.get("Content-Length",
+                                               response_headers.get("content-length"))
+        if content_length is not None:
+            raw_length = str(content_length).strip()
+            if (len(raw_length) > 9 or not raw_length.isascii() or not raw_length.isdecimal()
+                    or int(raw_length) > max_body_bytes):
+                return {"ok": None, "username": ""}
+
+        body = bytearray()
+        for chunk in response.iter_content(chunk_size=16 * 1024):
+            if time.monotonic() >= deadline:
+                return {"ok": None, "username": ""}
+            if not chunk:
+                continue
+            if not isinstance(chunk, (bytes, bytearray)):
+                return {"ok": None, "username": ""}
+            if len(body) + len(chunk) > max_body_bytes:
+                return {"ok": None, "username": ""}
+            body.extend(chunk)
+        payload = json.loads(
+            bytes(body).decode("utf-8"),
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant)
+    finally:
+        close = getattr(response, "close", None)
+        if callable(close):
+            close()
+
+    if not isinstance(payload, dict):
+        return {"ok": None, "username": ""}
+    status_code = payload.get("status_code")
+    if type(status_code) not in (int, str) or (
+            isinstance(status_code, str)
+            and (len(status_code) > 16
+                 or any(ord(ch) < 32 or ord(ch) == 127 for ch in status_code))):
+        return {"ok": None, "username": ""}
+    if status_code in (8, "8"):
         return {"ok": False, "username": ""}
-    return {"ok": None, "username": ""}
+    if status_code != 0 and status_code != "0":
+        return {"ok": None, "username": ""}
+
+    user = payload.get("user")
+    if not isinstance(user, dict):
+        return {"ok": None, "username": ""}
+    nickname = user.get("nickname", "")
+    if (not isinstance(nickname, str) or len(nickname) > 256
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in nickname)):
+        return {"ok": None, "username": ""}
+    return {"ok": True, "username": nickname}
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value):
+    raise ValueError("invalid JSON constant")
 
 
 def _weibo(cookie: str) -> dict:
