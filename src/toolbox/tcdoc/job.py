@@ -17,7 +17,7 @@ from pathlib import Path
 from toolbox import output_privacy
 
 from . import (browse, config as cfg_mod, http_api, images, members, report,
-               resource_guard, revision, schedule_settings, session, storage, storage_guard, tables)
+               job_runtime, resource_guard, revision, schedule_settings, session, storage, storage_guard, tables)
 
 LOG_MAX_BYTES = 2 * 1024 * 1024
 PARALLEL_WORKERS = 2   # 定时任务并发路数（历史/表格混合，HTTP 请求）
@@ -102,6 +102,7 @@ def _identity_call(func, *args, **kwargs):
 
 
 @http_api.job_identity
+@job_runtime.supervised("collect_all")
 def collect_all(on_status=None) -> list[dict]:
     """采集全部文档的浏览/成员历史并落库 / 出报表；表格数据单独同步。
 
@@ -360,6 +361,7 @@ def _known_revs(docs: list[dict]) -> dict[str, str]:
 
 
 @http_api.job_identity
+@job_runtime.supervised("sync_tables")
 def sync_tables(docs: list[dict] | None = None, on_status=None) -> list[dict]:
     """只同步表格数据（不动浏览量）。公开文档不需要登录态也能读。"""
     _identity_call(ensure_ready)
@@ -522,6 +524,7 @@ def run_scheduled() -> int:
 
 
 @http_api.job_identity
+@job_runtime.supervised("run_scheduled")
 def _run_scheduled() -> int:
     """仅活动采集建立身份边界；关闭的计划不读取账户状态。"""
     try:

@@ -25,11 +25,12 @@ from contextvars import ContextVar
 from functools import wraps
 from threading import Lock
 from typing import Callable
-from urllib.parse import quote, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 
 import httpx
 
 from . import session
+from . import principal
 from . import tables as t
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -73,8 +74,15 @@ class IdentityChanged(SessionStopped):
     """启动身份已不可用；本会话永久停止，不能自动换号。"""
 
 
+class PrincipalUnavailable(SessionStopped):
+    """无可信服务器主体；不能选择账号持久化分区。"""
+
+
 _IDENTITY_UNAVAILABLE = "登录状态已变化，采集已停止"
 _JOB_STOPPED = "采集任务安全校验失败，已停止"
+_PRINCIPAL_UNAVAILABLE = "服务器账号身份暂不可核实，账户数据保存已停止"
+_SELF_PATH = "/cgi-bin/online_docs/user_info"
+_SELF_URL = "https://docs.qq.com" + _SELF_PATH
 _JOB_IDENTITY: ContextVar[JobIdentityScope | None] = ContextVar(
     "tcdoc_job_identity", default=None)
 _READ_ENDPOINTS = frozenset({
@@ -110,6 +118,9 @@ class JobIdentityScope:
         except Exception:
             raise IdentityChanged(_IDENTITY_UNAVAILABLE) from None
         self._identity = self._snapshot.value  # 匿名也固定版本，不能中途升级。
+        self._principal_binding = object()
+        self._principal = None
+        self._worker_budget_claimed = False
         self.check()
 
     def stop(self, error=SessionStopped) -> None:
@@ -117,9 +128,12 @@ class JobIdentityScope:
             if self._failure is None and self._render_budget.failed:
                 self._failure = (SessionStopped, _JOB_STOPPED)
             if self._failure is None:
-                self._failure = (IdentityChanged, _IDENTITY_UNAVAILABLE) if (
-                    isinstance(error, type) and issubclass(error, IdentityChanged)
-                ) else (SessionStopped, _JOB_STOPPED)
+                if isinstance(error, type) and issubclass(error, IdentityChanged):
+                    self._failure = (IdentityChanged, _IDENTITY_UNAVAILABLE)
+                elif isinstance(error, type) and issubclass(error, PrincipalUnavailable):
+                    self._failure = (PrincipalUnavailable, _PRINCIPAL_UNAVAILABLE)
+                else:
+                    self._failure = (SessionStopped, _JOB_STOPPED)
             failure, message = self._failure
         raise failure(message) from None
 
@@ -144,6 +158,108 @@ class JobIdentityScope:
         if failure is not None:
             error, message = failure
             raise error(message) from None
+
+    def export_token(self) -> dict:
+        """受控worker stdin的版本断言；不是可注入凭据的override。"""
+        self.check()
+        try:
+            value = session.export_identity_token(self._snapshot)
+        except session.IdentityUnavailable:
+            self.stop(IdentityChanged)
+        self.check()
+        return value
+
+    def verify_token(self, value) -> None:
+        self.check()
+        try:
+            session.verify_identity_token(self._snapshot, value)
+        except session.IdentityUnavailable:
+            self.stop(IdentityChanged)
+        self.check()
+
+    @property
+    def principal_status(self) -> str:
+        self.check()
+        if not self._identity:
+            return "anonymous"
+        with self._lock:
+            return "verified" if self._principal is not None else "unverified"
+
+    def require_principal(self) -> str:
+        """账户分区唯一准入；匿名公开数据由调用方选独立匿名分区。"""
+        self.check()
+        with self._lock:
+            proof = self._principal
+        try:
+            partition = principal._partition_for(proof, self._principal_binding)
+        except (ValueError, TypeError, AttributeError):
+            self.stop(PrincipalUnavailable)
+        self.check()
+        return partition
+
+    def _accept_api_response(self, data: dict) -> None:
+        """Inspect only the fixed API's outer auth envelope, never row data."""
+        self.check()
+        if type(data) is not dict:
+            self.stop()
+        for key in ("retcode", "cgicode"):
+            code = data.get(key)
+            if key in data and type(code) is not int:
+                self.stop()
+            if code == 12100:
+                self.stop(IdentityChanged)
+        if "login" in data:
+            if type(data["login"]) is not bool:
+                self.stop()
+            if self._identity and data["login"] is False:
+                self.stop(IdentityChanged)
+        self.check()
+
+    def _accept_self_response(self, target, data: dict) -> None:
+        """执行边界已验TLS/同源/self query/有界JSON后才可调用。"""
+        self.check()
+        _validate_self_target(target)
+        if type(data) is not dict:
+            self.stop()
+        codes = (data.get("retcode"), data.get("cgicode"))
+        login = data.get("login")
+        if not self._identity:
+            # 匿名冻结任务不因页面报告登录而升级，也不为游客状态签主体。
+            if login is not False or any(key in data and (
+                    type(data[key]) is not int or data[key] not in (0, 12100))
+                    for key in ("retcode", "cgicode")):
+                self.stop()
+            return
+        if login is False or any(type(code) is int and code == 12100 for code in codes):
+            self.stop(IdentityChanged)
+        # The official client also constructs a login:true guest. These known
+        # zero-subject sentinels cannot validate a credentialed task. They do
+        # not establish a stable principal contract for nonzero subjects.
+        if any(type(data.get(key)) in (int, str) and data[key] in (0, "0")
+               for key in ("uid", "tinyid")):
+            self.stop(IdentityChanged)
+        if login is not True or any(key in data and (
+                type(data[key]) is not int or data[key] != 0)
+                for key in ("retcode", "cgicode")):
+            self.stop()
+        try:
+            observed = principal._proof_from_self_response(
+                (target.scheme, target.hostname, target.path), data, self._principal_binding)
+        except Exception:
+            self.stop(PrincipalUnavailable)
+        changed = False
+        with self._lock:
+            if self._principal is not None:
+                try:
+                    changed = not principal._same_principal(
+                        self._principal, observed, self._principal_binding)
+                except (ValueError, TypeError, AttributeError):
+                    changed = True
+            elif observed is not None:
+                self._principal = observed
+        if changed:
+            self.stop(IdentityChanged)
+        self.check()
 
     def remaining(self) -> float:
         """可用于下一次合作式阻塞的剩余秒数，不承诺抢占在途调用。"""
@@ -171,11 +287,34 @@ class JobIdentityScope:
             self.stop()
         with self._lock:
             if self._failure is None:
-                if amount > self._limits[name] - self._counts[name]:
+                if (self._worker_budget_claimed
+                        or amount > self._limits[name] - self._counts[name]):
                     self._failure = (SessionStopped, _JOB_STOPPED)
                 else:
                     self._counts[name] += amount
         self._check_local()
+
+    def claim_worker_budget(self) -> None:
+        """Give one worker exclusive use of this unused task's budgets.
+
+        The parent retains identity checks and publication leases. It cannot
+        start another worker or perform later transport, parsing or rendering
+        work under the same scope, even after a successful child return.
+        """
+        self.check()
+        with self._lock:
+            if self._failure is None:
+                if self._worker_budget_claimed or any(self._counts.values()):
+                    self._failure = (SessionStopped, _JOB_STOPPED)
+                else:
+                    try:
+                        self._render_budget.delegate_to_worker()
+                    except t.RenderLimitError:
+                        self._failure = (SessionStopped, _JOB_STOPPED)
+                    else:
+                        self._worker_budget_claimed = True
+        self._check_local()
+        self.check()
 
     def reserve_request(self) -> None:
         self._consume("requests", 1)
@@ -255,6 +394,13 @@ def _invalid_constant(value):
     raise ValueError
 
 
+def _finite_float(value):
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError
+    return result
+
+
 def _load_json(text: str, check=None):
     # 先以常量空间扫描，避免先创建海量对象后才发现节点/深度超限。
     depth = nodes = i = 0
@@ -305,7 +451,8 @@ def _load_json(text: str, check=None):
         nodes += 1
         if nodes > MAX_JSON_NODES or level > MAX_JSON_DEPTH:
             raise ValueError
-    return json.loads(text, object_pairs_hook=_json_object, parse_constant=_invalid_constant)
+    return json.loads(text, object_pairs_hook=_json_object, parse_constant=_invalid_constant,
+                      parse_float=_finite_float)
 
 
 def _response_boundary(func):
@@ -373,6 +520,22 @@ def _trusted_url(value: str):
     return url
 
 
+def _validate_self_target(target) -> None:
+    """u必须唯一且为空；不能把另一用户查询或JSONP当self证明。"""
+    try:
+        if (target.scheme, target.hostname, target.path) != principal.SELF_SOURCE:
+            raise ValueError
+        pairs = parse_qsl(target.query, keep_blank_values=True, strict_parsing=True,
+                          max_num_fields=8, encoding="utf-8", errors="strict")
+        values = dict(pairs)
+        if (len(values) != len(pairs) or values.get("u") != ""
+                or set(values) - {"u", "xsrf", "get_vip_info"}
+                or values.get("get_vip_info", "1") != "1"):
+            raise ValueError
+    except (ValueError, TypeError, AttributeError, UnicodeError):
+        raise SessionStopped("服务器身份预检目标不可用，采集已停止") from None
+
+
 def _referer(doc: dict) -> str:
     # 文档链接可能带临时参数；Referer 仅保留可信来源与路径。
     value = doc.get("url") or "https://docs.qq.com/"
@@ -400,6 +563,7 @@ class _SessionClient:
         self._requests = self._bytes = self._decoded_bytes = self._cells = 0
         self._order_work = 0
         self._started = time.monotonic()
+        self._preflight_done = False
         try:
             self._identity = self._scope._identity
             current = session.parse_cookie_string(self._identity)
@@ -502,16 +666,21 @@ class _SessionClient:
                 stack.append((iter(node), depth + 1))
         self.check()
 
-    def _validate_user_info(self, data: dict) -> None:
-        """仅验证已知登录状态；uid/昵称不作为可靠服务器主体。"""
-        codes = (data.get("retcode"), data.get("cgicode"))
-        if (data.get("login") is False
-                or any(type(code) is int and code == 12100 for code in codes)):
-            self._stop(IdentityChanged, _IDENTITY_UNAVAILABLE)
-        if (data.get("login") is not True
-                or any(code is not None and (type(code) is not int or code != 0)
-                       for code in codes)):
-            self._stop(SessionStopped, _JOB_STOPPED)
+    def _validate_user_info(self, target, data: dict) -> None:
+        try:
+            self._scope._accept_self_response(target, data)
+        except SessionStopped as exc:
+            self._stop(type(exc), str(exc))
+        self._preflight_done = True
+
+    def preflight(self, doc: dict) -> None:
+        """每个传输client独立复验；游客公开请求不需要认证预检。"""
+        self.check()
+        if self._cookie and not self._preflight_done:
+            query = urlencode({"u": "", "xsrf": _xsrf(
+                session.parse_cookie_string(self._identity)), "get_vip_info": 1})
+            self.request_json("GET", _SELF_URL + "?" + query, doc)
+        self.check()
 
     def request_json(self, method: str, url: str, doc: dict, payload=None) -> dict:
         self.check()
@@ -522,6 +691,9 @@ class _SessionClient:
             referer = _referer(doc)
             if (method, target.path) not in _READ_ENDPOINTS:
                 raise SessionStopped("请求接口不可用")
+            is_self = target.path == _SELF_PATH
+            if is_self:
+                _validate_self_target(target)
             if method == "POST":
                 if type(payload) is not dict:
                     raise SessionStopped("请求参数不可用")
@@ -535,6 +707,8 @@ class _SessionClient:
             self._stop(SessionStopped, str(exc))
         except (TypeError, ValueError, RecursionError):
             self._stop(SessionStopped, "请求参数不可用")
+        if not is_self:
+            self.preflight(doc)
         if self._requests >= MAX_REQUESTS:
             self._stop(SessionStopped, "采集请求超过限额")
         self._requests += 1
@@ -566,6 +740,8 @@ class _SessionClient:
                 if 300 <= resp.status_code < 400:
                     self._stop(SessionStopped, "接口重定向已拒绝")
                 if not 200 <= resp.status_code < 300:
+                    if is_self:
+                        self._stop(SessionStopped, "服务器身份预检失败，采集已停止")
                     raise HttpError(f"HTTP {resp.status_code}")
                 mime = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
                 encoding = resp.headers.get("Content-Encoding", "identity").strip().lower()
@@ -594,6 +770,8 @@ class _SessionClient:
         except SessionStopped:
             raise
         except Exception:  # noqa: BLE001 - 传输/读取/关闭异常都不回显底层内容
+            if is_self:
+                self._stop(SessionStopped, "服务器身份预检失败，采集已停止")
             self.check()
             raise HttpError("网络异常，请稍后重试") from None
         finally:
@@ -601,15 +779,17 @@ class _SessionClient:
         self.check()
         try:
             text = bytes(raw).decode("utf-8-sig")
-            data = _load_json(t.strip_jsonp(text) if method == "GET" else text,
+            data = _load_json(t.strip_jsonp(text) if method == "GET" and not is_self else text,
                               check=self.check)
         except (ValueError, RecursionError):
             self._stop(SessionStopped, "接口返回内容不可用")
         if type(data) is not dict:
             self._stop(SessionStopped, "接口返回结构异常")
         self._validate_tree(data)
-        if target.path == "/cgi-bin/online_docs/user_info":
-            self._validate_user_info(data)
+        if is_self:
+            self._validate_user_info(target, data)
+        else:
+            self._scope._accept_api_response(data)
         return data
 
 

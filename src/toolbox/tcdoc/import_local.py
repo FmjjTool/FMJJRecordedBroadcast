@@ -14,6 +14,8 @@ import os
 import re
 import secrets
 import sys
+import threading
+import time
 import types
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -48,6 +50,9 @@ PLAYLIST_LINK_COLUMNS = frozenset({"活动歌单_网易云", "活动歌单_酷�
 TEST_TARGET = ("DRmFHc1dLcnBvbmtB", "ss_q4fwq4")
 BEIJING = timezone(timedelta(hours=8))
 MAX_IMAGE_BYTES = 20 * 1024 * 1024  # 脚本的内存限额，不代表服务端限额
+MAX_CONVERTED_IMAGE_BYTES = 64 * 1024 * 1024
+_converted_image_bytes = 0
+_CONVERTED_IMAGE_LOCK = threading.Lock()
 ALIASES = {
     "作品标题": ("作品标题",), "作品内容": ("作品内容",),
     "发布账号": ("发布账号",), "封面图": ("封面图",),
@@ -445,28 +450,101 @@ def image_mime(content: bytes) -> str:
     raise ImportErrorDetail("本地图片签名不支持（支持 JPEG、PNG、GIF、BMP、WebP）")
 
 
-def convert_to_png(data: bytes) -> bytes | None:
+class _ImageOperation:
+    def __init__(self, check=None):
+        self.deadline = time.monotonic() + 20.0
+        self.extra = check
+        api = sys.modules.get("toolbox.tcdoc.http_api")
+        variable = getattr(api, "_JOB_IDENTITY", None)
+        self.scope = variable.get() if variable is not None else None
+
+    def check(self):
+        if self.scope is not None:
+            self.scope.check()
+        if self.extra is not None:
+            self.extra()
+        if time.monotonic() >= self.deadline:
+            raise ImportErrorDetail("图片处理已超时，请重新准备")
+
+    def timeout(self):
+        self.check()
+        return min(10.0, max(.001, self.deadline - time.monotonic()))
+
+
+def _media_path(path, media_root):
+    path, root = Path(path), Path(media_root)
+    if any(part in {".", ".."} for part in (*path.parts, *root.parts)):
+        raise ImportErrorDetail("本地图片路径无效")
+    path, root = path.absolute(), root.absolute()
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        raise ImportErrorDetail("本地图片缺失或越出媒体目录") from None
+    if not relative.parts or any(c in path.name for c in '\r\n"'):
+        raise ImportErrorDetail("图片文件名不适用于上传")
+    return path, root
+
+
+def _read_media(path, root, operation, *, consume=None):
+    from toolbox.media_file_guard import locked_directory
+    path, root = _media_path(path, root)
+    operation.check()
+    content = bytearray()
+    try:
+        with locked_directory(root), locked_directory(path.parent) as directory, directory.file(path.name) as stream:
+            expected = os.fstat(stream.fileno()).st_size
+            if not 0 < expected <= MAX_IMAGE_BYTES:
+                raise ImportErrorDetail("本地图片为空或超过 20 MiB 限额")
+            while True:
+                operation.check()
+                chunk = stream.read(min(65536, MAX_IMAGE_BYTES + 1 - len(content)))
+                if not chunk:
+                    break
+                if consume is not None:
+                    consume(len(chunk))
+                content.extend(chunk)
+                if len(content) > MAX_IMAGE_BYTES:
+                    raise ImportErrorDetail("本地图片超过 20 MiB 限额")
+            if len(content) != expected or os.fstat(stream.fileno()).st_size != expected:
+                raise ImportErrorDetail("读取时本地图片发生变化")
+    except (OSError, ValueError):
+        operation.check()
+        raise ImportErrorDetail("本地图片不可读、被占用或路径不安全") from None
+    operation.check()
+    if not content:
+        raise ImportErrorDetail("本地图片为空")
+    return bytes(content)
+
+
+class _ConvertedImageLease:
+    def __init__(self, amount):
+        global _converted_image_bytes
+        self.amount = 0
+        with _CONVERTED_IMAGE_LOCK:
+            if amount > MAX_CONVERTED_IMAGE_BYTES - _converted_image_bytes:
+                raise ImportErrorDetail("转换图片已达到内存额度，请减少本批图片数量")
+            _converted_image_bytes += amount
+            self.amount = amount
+
+    def __del__(self):
+        global _converted_image_bytes
+        with _CONVERTED_IMAGE_LOCK:
+            _converted_image_bytes -= self.amount
+            self.amount = 0
+
+
+def convert_to_png(data: bytes, *, check=None) -> bytes | None:
     """非腾讯支持的图片格式（HEIC/AVIF/TIFF/SVG 等）转成 PNG 字节。
 
     上传时只在内存里转换，不改动本地原图；解码失败或转换后超出限额返回 None。
     """
+    from .image_probe import ImageProbeError, png_image
+    operation = _ImageOperation(check)
+    operation.check()
     try:
-        import io
-
-        from PIL import Image
-        try:  # HEIC/HEIF 需要先注册解码器（requirements 里已含 pillow-heif）
-            from pillow_heif import register_heif_opener
-            register_heif_opener()
-        except Exception:  # noqa: BLE001 - 没装也继续试其它格式
-            pass
-        with Image.open(io.BytesIO(data)) as img:
-            img.load()
-            alpha = img.mode in ("RGBA", "LA") or (
-                img.mode == "P" and "transparency" in img.info)
-            buffer = io.BytesIO()
-            img.convert("RGBA" if alpha else "RGB").save(buffer, "PNG", optimize=True)
-            png = buffer.getvalue()
-    except Exception:  # noqa: BLE001 - 任何解码/编码失败都按不支持处理
+        png = png_image(data, max_bytes=MAX_IMAGE_BYTES, png_bytes=MAX_IMAGE_BYTES,
+                        timeout=operation.timeout(), check=operation.check)
+    except ImageProbeError:
         return None
     if not 0 < len(png) <= MAX_IMAGE_BYTES:
         return None
@@ -482,47 +560,83 @@ class LocalImage:
     # 非支持格式转换出来的 PNG：只存在内存里，不落盘、不改原图
     data: bytes | None = field(default=None, repr=False, compare=False)
     name: str = ""
+    media_root: Path | None = field(default=None, repr=False, compare=False)
+    _lease: object = field(default=None, init=False, repr=False, compare=False)
+    _validated: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def __post_init__(self):
+        if (type(self.size) is not int or not 0 < self.size <= MAX_IMAGE_BYTES
+                or type(self.digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", self.digest)):
+            raise ImportErrorDetail("图片元数据无效")
+        if self.data is not None:
+            if type(self.data) is not bytes or len(self.data) != self.size:
+                raise ImportErrorDetail("图片内存数据无效")
+            object.__setattr__(self, "_lease", _ConvertedImageLease(len(self.data)))
 
     @classmethod
-    def inspect(cls, path: Path, media_root: Path):
-        resolved = path.resolve()
-        if not resolved.is_relative_to(media_root.resolve()) or not resolved.is_file():
-            raise ImportErrorDetail(f"本地图片缺失或越出媒体目录：{path.name}")
-        if any(c in path.name for c in '\r\n"'):
-            raise ImportErrorDetail("图片文件名不适用于上传")
-        if not 0 < resolved.stat().st_size <= MAX_IMAGE_BYTES:
-            raise ImportErrorDetail(f"本地图片为空或超过脚本 20 MiB 限额：{path.name}")
-        data = resolved.read_bytes()
+    def inspect(cls, path: Path, media_root: Path, *, check=None, consume=None):
+        operation = _ImageOperation(check)
+        path, root = _media_path(path, media_root)
+        data = _read_media(path, root, operation, consume=consume)
+        return cls._from_bytes(path, data, root, check=operation.check)
+
+    @classmethod
+    def _from_bytes(cls, path, data, media_root, *, check=None):
+        """Consume already bounded bytes; callers publish them via pinned IO."""
+        from .image_probe import ImageProbeError, probe_image
+        operation = _ImageOperation(check)
+        operation.check()
+        path, root = _media_path(path, media_root)
+        if type(data) is not bytes or not 0 < len(data) <= MAX_IMAGE_BYTES:
+            raise ImportErrorDetail("本地图片为空或超过 20 MiB 限额")
         try:
             mime = image_mime(data)
         except ImportErrorDetail:
             # 腾讯只收 JPEG/PNG/GIF/BMP/WebP：其它格式（HEIC/AVIF/TIFF…）自动转 PNG
-            png = convert_to_png(data)
+            png = convert_to_png(data, check=operation.check)
             if png is None:
                 raise ImportErrorDetail(
                     "本地图片格式不支持，自动转 PNG 也失败："
                     f"{path.name}（支持 JPEG、PNG、GIF、BMP、WebP）") from None
-            return cls(resolved, len(png), hashlib.sha256(png).hexdigest(), "image/png",
-                       data=png, name=resolved.stem[:80] + ".png")
-        return cls(resolved, len(data), hashlib.sha256(data).hexdigest(), mime)
+            result = cls(path, len(png), hashlib.sha256(png).hexdigest(), "image/png",
+                         data=png, name=path.stem[:80] + ".png", media_root=root)
+        else:
+            try:
+                metadata = probe_image(data, max_bytes=MAX_IMAGE_BYTES,
+                                       timeout=operation.timeout(), check=operation.check)
+            except ImageProbeError:
+                raise ImportErrorDetail("本地图片校验未通过") from None
+            if metadata["mime"] != mime:
+                raise ImportErrorDetail("本地图片格式与签名不一致")
+            result = cls(path, len(data), hashlib.sha256(data).hexdigest(), mime, media_root=root)
+        operation.check()
+        object.__setattr__(result, "_validated", True)
+        return result
 
     @property
     def upload_name(self) -> str:
         return self.name or self.path.name
 
     def read_verified(self) -> bytes:
+        operation = _ImageOperation()
+        operation.check()
         if self.data is not None:
-            if hashlib.sha256(self.data).hexdigest() != self.digest:
+            data = self.data
+        else:
+            data = _read_media(self.path, self.media_root or self.path.parent, operation)
+        if len(data) != self.size or hashlib.sha256(data).hexdigest() != self.digest:
+            raise ImportErrorDetail("预览后本地图片发生变化，请重新准备")
+        if not self._validated:
+            from .image_probe import ImageProbeError, probe_image
+            try:
+                metadata = probe_image(data, max_bytes=MAX_IMAGE_BYTES,
+                                       timeout=operation.timeout(), check=operation.check)
+            except ImageProbeError:
+                raise ImportErrorDetail("本地图片校验未通过") from None
+            if metadata["mime"] != self.mime:
                 raise ImportErrorDetail(f"转换后的 PNG 数据不一致：{self.upload_name}")
-            return self.data
-        try:
-            if not self.path.is_file() or self.path.stat().st_size != self.size:
-                raise ImportErrorDetail(f"预览后本地图片发生变化：{self.path.name}")
-            data = self.path.read_bytes()
-        except OSError:
-            raise ImportErrorDetail(f"预览后本地图片无法读取：{self.path.name}") from None
-        if hashlib.sha256(data).hexdigest() != self.digest:
-            raise ImportErrorDetail(f"预览后本地图片发生变化：{self.path.name}")
+            object.__setattr__(self, "_validated", True)
+        operation.check()
         return data
 
 

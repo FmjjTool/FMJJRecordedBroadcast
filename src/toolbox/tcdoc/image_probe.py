@@ -15,6 +15,7 @@ import io
 import json
 import math
 import multiprocessing
+import numbers
 import os
 from pathlib import Path
 import struct
@@ -23,6 +24,7 @@ import sys
 import threading
 import time
 import warnings
+import zlib
 
 _MAX_BYTES = 128 * 1024 * 1024
 _MAX_OUTPUT = 4096
@@ -30,6 +32,9 @@ _MAX_HEADER = 1024
 MAX_RASTER_SIDE = 2048
 MAX_RASTER_PIXELS = 4_194_304
 MAX_RASTER_BYTES = MAX_RASTER_PIXELS * 4
+MAX_UPLOAD_PNG_BYTES = 20 * 1024 * 1024
+MAX_METADATA_BYTES = 64 * 1024
+_METADATA_FORMATS = frozenset({"JPEG", "PNG", "GIF", "WEBP", "BMP", "TIFF", "HEIF", "AVIF", "ICO"})
 _FLAG = "--tcdoc-image-probe-worker"
 _SLOTS = threading.BoundedSemaphore(2)
 _QUARANTINED = []
@@ -37,7 +42,7 @@ _FORMATS = {"JPEG": (".jpg", "image/jpeg"), "PNG": (".png", "image/png"),
             "GIF": (".gif", "image/gif"), "WEBP": (".webp", "image/webp"),
             "BMP": (".bmp", "image/bmp"), "AVIF": (".avif", "image/avif")}
 _REASONS = {"input", "size", "format", "dimensions", "frames", "pixels", "decode",
-            "timeout", "busy", "start", "resources", "protocol", "cleanup"}
+            "timeout", "busy", "start", "resources", "protocol", "cleanup", "missing_dependency"}
 
 
 class ImageProbeError(ValueError):
@@ -81,6 +86,19 @@ def _json(data):
 def _request_policy(value):
     if type(value) is not dict or "operation" not in value:
         return _policy(value)
+    if value.get("operation") == "metadata":
+        extra = {"operation", "require_heif"}
+        source = _policy({key: val for key, val in value.items() if key not in extra})
+        if set(value) != set(source) | extra or type(value["require_heif"]) is not bool:
+            raise ImageProbeError("input")
+        return dict(value)
+    if value.get("operation") == "png":
+        extra = {"operation", "png_bytes"}
+        source = _policy({key: val for key, val in value.items() if key not in extra})
+        if (set(value) != set(source) | extra or type(value["png_bytes"]) is not int
+                or not 0 < value["png_bytes"] <= MAX_UPLOAD_PNG_BYTES):
+            raise ImageProbeError("input")
+        return dict(value)
     extra = {"operation", "raster_side", "raster_pixels", "raster_bytes"}
     source = _policy({key: val for key, val in value.items() if key not in extra})
     if (set(value) != set(source) | extra or value["operation"] != "raster"
@@ -136,7 +154,7 @@ def _decode_raster(data, policy):
     return struct.pack(">I", len(header)) + header + raw
 
 
-def _decode_bytes(data, policy):
+def _decode_info(data, policy, formats):
     # This function is called only inside the fresh decoder process.
     from PIL import Image, ImageFile
     ImageFile.LOAD_TRUNCATED_IMAGES = False
@@ -144,22 +162,18 @@ def _decode_bytes(data, policy):
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(data), formats=tuple(_FORMATS)) as image:
+            with Image.open(io.BytesIO(data), formats=tuple(formats)) as image:
                 image.verify()
-            with Image.open(io.BytesIO(data), formats=tuple(_FORMATS)) as image:
+            with Image.open(io.BytesIO(data), formats=tuple(formats)) as image:
                 kind = str(image.format or "").upper()
-                if kind not in _FORMATS:
+                if kind not in formats:
                     raise ImageProbeError("format")
                 width, height = image.size
                 frames = pixels = 0
-                while True:
-                    try:
-                        image.seek(frames)
-                    except EOFError:
-                        break
+                def frame_budget(frame_width, frame_height):
+                    nonlocal frames, pixels
                     if frames >= policy["max_frames"]:
                         raise ImageProbeError("frames")
-                    frame_width, frame_height = image.size
                     area = frame_width * frame_height
                     if (min(frame_width, frame_height) <= 0
                             or max(frame_width, frame_height) > policy["max_side"]
@@ -168,19 +182,166 @@ def _decode_bytes(data, policy):
                     pixels += area
                     if pixels > policy["max_total_pixels"]:
                         raise ImageProbeError("pixels")
-                    image.load()  # Every frame, including frames after a valid first frame.
                     frames += 1
+                if kind == "ICO":
+                    entries = image.ico.entry
+                    if not 0 < len(entries) <= policy["max_frames"]:
+                        raise ImageProbeError("frames")
+                    for index, entry in enumerate(entries):
+                        frame_budget(entry.width, entry.height)
+                        frame = image.ico.frame(index)
+                        if frame.size != (entry.width, entry.height):
+                            raise ImageProbeError("decode")
+                        frame.load()
+                while kind != "ICO":
+                    try:
+                        image.seek(frames)
+                    except EOFError:
+                        break
+                    frame_width, frame_height = image.size
+                    frame_budget(frame_width, frame_height)
+                    image.load()  # Every frame, including frames after a valid first frame.
                 if not frames:
                     raise ImageProbeError("decode")
-        extension, mime = _FORMATS[kind]
-        return {"format": kind, "extension": extension, "mime": mime,
-                "width": width, "height": height, "frames": frames, "pixels": pixels}
+        return {"format": kind, "width": width, "height": height,
+                "frames": frames, "pixels": pixels}
     except ImageProbeError:
         raise
     except (Image.DecompressionBombWarning, Image.DecompressionBombError):
         raise ImageProbeError("dimensions") from None
     except Exception:
         raise ImageProbeError("decode") from None
+
+
+def _decode_bytes(data, policy):
+    info = _decode_info(data, policy, _FORMATS)
+    extension, mime = _FORMATS[info["format"]]
+    return {**info, "extension": extension, "mime": mime}
+
+
+def _decode_png(data, policy):
+    """Upload conversion only: full size, first frame, all source frames checked."""
+    from PIL import Image
+    try:
+        from pillow_heif import register_heif_opener
+        register_heif_opener()
+    except ImportError:
+        pass  # HEIF remains optional; never fall back to application decoding.
+    Image.init()
+    formats = tuple(Image.OPEN)
+    source = _decode_info(data, policy, formats)
+    class BoundedOutput(io.BytesIO):
+        def write(self, block):
+            if len(block) > policy["png_bytes"] - self.tell():
+                raise ImageProbeError("size")
+            return super().write(block)
+    with Image.open(io.BytesIO(data), formats=formats) as image:
+        image.seek(0)
+        alpha = image.mode in ("RGBA", "LA") or (
+            image.mode == "P" and "transparency" in image.info)
+        converted = image.convert("RGBA" if alpha else "RGB")
+        converted.info.clear()
+        output = BoundedOutput()
+        converted.save(output, "PNG", optimize=True)
+        encoded = output.getvalue()
+    metadata = {key: source[key] for key in ("width", "height", "frames", "pixels")}
+    metadata["length"] = len(encoded)
+    header = json.dumps({"ok": True, "png": metadata}, separators=(",", ":")).encode("ascii")
+    return struct.pack(">I", len(header)) + header + encoded
+
+
+def _metadata_plain(value, depth=0, nodes=None):
+    """Reject the whole result on any overrun or non-plain plugin value."""
+    nodes = [0] if nodes is None else nodes
+    nodes[0] += 1
+    if depth > 8 or nodes[0] > 4096:
+        raise ImageProbeError("resources")
+    if value is None or type(value) is bool:
+        return value
+    if isinstance(value, str):
+        if len(value) > 4096:
+            raise ImageProbeError("resources")
+        return str(value)
+    if isinstance(value, int):
+        if value.bit_length() > 256:
+            raise ImageProbeError("resources")
+        return int(value)
+    if isinstance(value, numbers.Real):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ImageProbeError("format")
+        return number
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return {"binary_bytes": len(value)}
+    if isinstance(value, dict):
+        if len(value) > 4096:
+            raise ImageProbeError("resources")
+        result = {}
+        for key, item in value.items():
+            if not isinstance(key, (str, int)) or isinstance(key, bool):
+                raise ImageProbeError("format")
+            key = str(key)
+            nodes[0] += 1
+            if len(key) > 256 or key in result or nodes[0] > 4096:
+                raise ImageProbeError("resources")
+            result[key] = _metadata_plain(item, depth + 1, nodes)
+        return result
+    if isinstance(value, (tuple, list)):
+        if len(value) > 4096:
+            raise ImageProbeError("resources")
+        return [_metadata_plain(item, depth + 1, nodes) for item in value]
+    if isinstance(value, (set, frozenset)):
+        if len(value) > 4096:
+            raise ImageProbeError("resources")
+        plain = [_metadata_plain(item, depth + 1, nodes) for item in value]
+        return sorted(plain, key=lambda item: json.dumps(item, sort_keys=True,
+                      separators=(",", ":"), ensure_ascii=True, allow_nan=False))
+    raise ImageProbeError("format")
+
+
+def _decode_metadata(data, policy):
+    try:
+        from PIL import ExifTags, Image
+    except ImportError:
+        raise ImageProbeError("missing_dependency") from None
+    heif = (policy["require_heif"] or data[4:8] == b"ftyp" and
+            data[8:12] in {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1"})
+    try:
+        from pillow_heif import register_heif_opener
+        register_heif_opener()
+    except ImportError:
+        if heif:
+            raise ImageProbeError("missing_dependency") from None
+    source = _decode_info(data, policy, _METADATA_FORMATS)
+    with Image.open(io.BytesIO(data), formats=tuple(_METADATA_FORMATS)) as picture:
+        picture.seek(0)
+        picture.load()
+        exif = {}
+        for key, value in picture.getexif().items():
+            name = ExifTags.TAGS.get(key, key)
+            if type(name) not in (str, int) or str(name) in exif:
+                raise ImageProbeError("format")
+            exif[str(name)] = value
+        row = {key: source[key] for key in ("width", "height", "frames", "format")}
+        row.update({"mode": picture.mode, "exif": exif,
+                    "properties": {key: value for key, value in picture.info.items()
+                                   if key not in ("exif", "icc_profile")}})
+        row = _metadata_plain(row)
+    encoded = json.dumps({"ok": True, "metadata": row}, separators=(",", ":"),
+                         ensure_ascii=True, allow_nan=False).encode("ascii")
+    if len(encoded) > MAX_METADATA_BYTES:
+        raise ImageProbeError("resources")
+    return encoded
+
+
+def _wire_limit(policy):
+    if policy.get("operation") == "metadata":
+        return MAX_METADATA_BYTES
+    if policy.get("operation") == "raster":
+        return _MAX_OUTPUT + 4 + policy["raster_bytes"]
+    if policy.get("operation") == "png":
+        return _MAX_OUTPUT + 4 + policy["png_bytes"]
+    return _MAX_OUTPUT
 
 
 def _decode_worker(channel, data, policy):
@@ -190,6 +351,14 @@ def _decode_worker(channel, data, policy):
             channel.send_bytes(_decode_raster(data, policy))
             channel.close()
             return
+        if policy.get("operation") == "png":
+            channel.send_bytes(_decode_png(data, policy))
+            channel.close()
+            return
+        if policy.get("operation") == "metadata":
+            channel.send_bytes(_decode_metadata(data, policy))
+            channel.close()
+            return
         result = {"ok": True, "image": _decode_bytes(data, policy)}
     except ImageProbeError as exc:
         result = {"ok": False, "reason": exc.reason}
@@ -197,7 +366,7 @@ def _decode_worker(channel, data, policy):
         result = {"ok": False, "reason": "decode"}
     try:
         encoded = json.dumps(result, separators=(",", ":")).encode("ascii")
-        if type(policy) is dict and policy.get("operation") == "raster":
+        if type(policy) is dict and policy.get("operation") in {"raster", "png"}:
             encoded = struct.pack(">I", len(encoded)) + encoded
         channel.send_bytes(encoded)
     finally:
@@ -239,8 +408,7 @@ def worker_main() -> int:
         child = None
         data = None
         # The supervising caller owns the absolute wall deadline and Job tree.
-        limit = (_MAX_OUTPUT + 4 + policy["raster_bytes"]
-                 if policy.get("operation") == "raster" else _MAX_OUTPUT)
+        limit = _wire_limit(policy)
         result = channel.recv_bytes(limit)
         decoder.join(1.0)
         if decoder.is_alive() or decoder.exitcode != 0:
@@ -402,6 +570,118 @@ def _raster_result(data, policy):
                             "stride": raster["stride"], "data": data[4 + length:]})
 
 
+def _png_result(data, policy, check=None):
+    if len(data) < 4:
+        raise ImageProbeError("protocol")
+    length = struct.unpack(">I", data[:4])[0]
+    if not 0 < length <= _MAX_OUTPUT or len(data) < 4 + length:
+        raise ImageProbeError("protocol")
+    header = _json(data[4:4 + length])
+    if type(header) is not dict or type(header.get("ok")) is not bool:
+        raise ImageProbeError("protocol")
+    if not header["ok"]:
+        if len(data) != 4 + length:
+            raise ImageProbeError("protocol")
+        return _result(data[4:], policy)
+    info = header.get("png")
+    if (set(header) != {"ok", "png"} or type(info) is not dict
+            or set(info) != {"width", "height", "frames", "pixels", "length"}
+            or any(type(v) is not int for v in info.values())
+            or not 0 < min(info["width"], info["height"]) <= max(info["width"], info["height"]) <= policy["max_side"]
+            or info["width"] * info["height"] > policy["max_pixels"]
+            or not 0 < info["frames"] <= policy["max_frames"]
+            or not max(info["width"] * info["height"], info["frames"]) <= info["pixels"] <= policy["max_total_pixels"]
+            or not 0 < info["length"] <= policy["png_bytes"]
+            or info["length"] != len(data) - 4 - length):
+        raise ImageProbeError("protocol")
+    png = data[4 + length:]
+    if not png.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ImageProbeError("protocol")
+    offset, chunks, seen_data = 8, 0, False
+    while offset < len(png):
+        if check is not None:
+            check()
+        if chunks >= 512:
+            raise ImageProbeError("protocol")
+        if len(png) - offset < 12:
+            raise ImageProbeError("protocol")
+        size = struct.unpack(">I", png[offset:offset + 4])[0]
+        kind = png[offset + 4:offset + 8]
+        end = offset + size + 12
+        if end > len(png) or kind not in {b"IHDR", b"IDAT", b"IEND"}:
+            raise ImageProbeError("protocol")
+        body = png[offset + 8:end - 4]
+        if zlib.crc32(kind + body) != struct.unpack(">I", png[end - 4:end])[0]:
+            raise ImageProbeError("protocol")
+        if chunks == 0:
+            if (kind != b"IHDR" or size != 13
+                    or struct.unpack(">IIBBBBB", body) not in {
+                        (info["width"], info["height"], 8, 2, 0, 0, 0),
+                        (info["width"], info["height"], 8, 6, 0, 0, 0)}):
+                raise ImageProbeError("protocol")
+        elif kind == b"IHDR":
+            raise ImageProbeError("protocol")
+        elif kind == b"IDAT":
+            if not size:
+                raise ImageProbeError("protocol")
+            seen_data = True
+        elif size != 0 or end != len(png) or not seen_data:
+            raise ImageProbeError("protocol")
+        offset, chunks = end, chunks + 1
+    if chunks < 3 or kind != b"IEND":
+        raise ImageProbeError("protocol")
+    return png
+
+
+def _metadata_result(data, policy):
+    if not 0 < len(data) <= MAX_METADATA_BYTES:
+        raise ImageProbeError("protocol")
+    result = _json(data)
+    if type(result) is not dict or type(result.get("ok")) is not bool:
+        raise ImageProbeError("protocol")
+    if not result["ok"]:
+        return _result(data, policy)
+    row = result.get("metadata")
+    if (set(result) != {"ok", "metadata"} or type(row) is not dict
+            or set(row) != {"width", "height", "frames", "format", "mode", "exif", "properties"}
+            or any(type(row[key]) is not int for key in ("width", "height", "frames"))
+            or type(row["format"]) is not str or row["format"] not in _METADATA_FORMATS
+            or type(row["mode"]) is not str or not 0 < len(row["mode"]) <= 32
+            or any(not 32 <= ord(char) <= 126 for char in row["mode"])
+            or not 0 < min(row["width"], row["height"]) <= max(row["width"], row["height"]) <= policy["max_side"]
+            or row["width"] * row["height"] > policy["max_pixels"]
+            or not 0 < row["frames"] <= policy["max_frames"]
+            or type(row["exif"]) is not dict or type(row["properties"]) is not dict):
+        raise ImageProbeError("protocol")
+    # JSON parsing does not waive nesting, node, scalar or key limits.
+    return _metadata_plain(row)
+
+
+def metadata_image(data: bytes, *, max_bytes=32 * 1024 * 1024, max_pixels=50_000_000,
+                   max_side=32768, max_frames=256, max_total_pixels=200_000_000,
+                   require_heif=False, timeout=10.0, check=None) -> dict:
+    """Decode all source frames and return bounded plain offline metadata."""
+    if type(data) is not bytes or not data:
+        raise ImageProbeError("size")
+    policy = _request_policy({"length": len(data), "max_bytes": max_bytes,
+        "max_pixels": max_pixels, "max_side": max_side, "max_frames": max_frames,
+        "max_total_pixels": max_total_pixels, "operation": "metadata",
+        "require_heif": require_heif})
+    return _run_probe(data, policy, timeout, check)
+
+
+def png_image(data: bytes, *, max_bytes=20 * 1024 * 1024, max_pixels=50_000_000,
+              max_side=32768, max_frames=256, max_total_pixels=200_000_000,
+              png_bytes=MAX_UPLOAD_PNG_BYTES, timeout=10.0, check=None) -> bytes:
+    """Convert upload-only formats inside the owned Job without resizing."""
+    if type(data) is not bytes or not data:
+        raise ImageProbeError("size")
+    policy = _request_policy({"length": len(data), "max_bytes": max_bytes,
+        "max_pixels": max_pixels, "max_side": max_side, "max_frames": max_frames,
+        "max_total_pixels": max_total_pixels, "operation": "png", "png_bytes": png_bytes})
+    return _run_probe(data, policy, timeout, check)
+
+
 def probe_image(data: bytes, *, max_bytes=32 * 1024 * 1024, max_pixels=50_000_000,
                 max_side=32768, max_frames=256, max_total_pixels=200_000_000,
                 timeout=10.0, check=None) -> dict:
@@ -443,8 +723,7 @@ def _run_probe(data, policy, timeout, check):
     process = job = None
     threads, output = [], bytearray()
     done, fault, overflow = threading.Event(), threading.Event(), threading.Event()
-    output_limit = (_MAX_OUTPUT + 4 + policy["raster_bytes"]
-                    if policy.get("operation") == "raster" else _MAX_OUTPUT)
+    output_limit = _wire_limit(policy)
     def read_output():
         try:
             while True:
@@ -499,8 +778,15 @@ def _run_probe(data, policy, timeout, check):
         if process.returncode != 0 or fault.is_set() or overflow.is_set():
             raise ImageProbeError("decode")
         encoded = bytes(output)
-        return (_raster_result(encoded, policy) if policy.get("operation") == "raster"
-                else _result(encoded, policy))
+        if policy.get("operation") == "raster":
+            return _raster_result(encoded, policy)
+        if policy.get("operation") == "png":
+            return _png_result(encoded, policy, checkpoint)
+        if policy.get("operation") == "metadata":
+            value = _metadata_result(encoded, policy)
+            checkpoint()
+            return value
+        return _result(encoded, policy)
     finally:
         until = time.monotonic() + 2.0
         cleaned = True

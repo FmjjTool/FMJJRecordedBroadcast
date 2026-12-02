@@ -1,12 +1,9 @@
 """Offline metadata readers. No thumbnail extraction, conversion, OCR or ASR."""
 from __future__ import annotations
 
-import io
 import json
-import shutil
+import math
 import subprocess
-import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -47,54 +44,72 @@ def _plain(value, depth=0):
 
 def image_metadata(data, suffix, *, check, max_pixels=50000000):
     check()
+    from ..image_probe import ImageProbeError, metadata_image
     try:
-        from PIL import ExifTags, Image
-    except ImportError:
-        return dataset("media", "媒体属性", suffix.lstrip(".").upper(), [],
-                       status="missing_dependency", message="缺少图片读取组件 Pillow，请在全局设置中检查依赖")
-    if suffix in (".heic", ".heif"):
-        try:
-            from pillow_heif import register_heif_opener
-            register_heif_opener()
-        except ImportError:
-            return dataset("media", "媒体属性", "HEIF", [], status="missing_dependency",
-                           message="缺少 HEIC/HEIF 读取组件 pillow-heif，请在全局设置中检查依赖")
-    try:
-        with Image.open(io.BytesIO(data)) as picture:
-            width, height = picture.size
-            if width <= 0 or height <= 0 or width * height > max_pixels:
-                raise MediaError("图片像素数量超过安全上限")
-            row = {"format": picture.format or suffix.lstrip(".").upper(), "width": width,
-                   "height": height, "mode": picture.mode, "size_bytes": len(data),
-                   "frames": getattr(picture, "n_frames", 1)}
-            exif = picture.getexif()
-            row["exif"] = {str(ExifTags.TAGS.get(key, key)): _plain(value) for key, value in exif.items()}
-            row["properties"] = {str(k): _plain(v) for k, v in picture.info.items()
-                                 if k not in ("exif", "icc_profile")}
-            check()
-            return dataset("media", "媒体属性", row["format"], [row], status="metadata",
-                           message="只读取图片头和元数据；未执行 OCR 或图片内容识别")
-    except (MediaError, InterruptedError):
-        raise
-    except Exception as exc:
-        raise MediaError("图片损坏、格式无法识别或所需解码组件不可用") from exc
+        row = metadata_image(data, max_bytes=64 * 1024 * 1024,
+            max_pixels=max_pixels, max_total_pixels=200_000_000,
+            require_heif=suffix in (".heic", ".heif"), check=check)
+    except ImageProbeError as exc:
+        if exc.reason == "missing_dependency":
+            return dataset("media", "媒体属性", suffix.lstrip(".").upper(), [],
+                status="missing_dependency",
+                message="缺少图片读取组件 Pillow 或 HEIC/HEIF 组件，请在全局设置中检查依赖")
+        raise MediaError("图片损坏、格式无法识别或超过安全读取限额") from None
+    check()
+    row = {**row, "size_bytes": len(data)}
+    return dataset("media", "媒体属性", row["format"], [row], status="metadata",
+        message="受控进程已校验完整图片并读取元数据；未执行 OCR 或图片内容识别")
 
 
 def _ffprobe_path():
-    candidates = []
-    bundled = getattr(sys, "_MEIPASS", None)
-    if bundled:
-        candidates.extend(Path(bundled) / part for part in ("ffprobe.exe", "bin/ffprobe.exe", "ffmpeg/bin/ffprobe.exe"))
-    root = Path(__file__).resolve().parents[4]
-    candidates.extend(root / part for part in ("ffprobe.exe", "bin/ffprobe.exe", "ffmpeg/bin/ffprobe.exe"))
-    found = shutil.which("ffprobe")
-    if found:
-        candidates.append(Path(found))
-    return next((str(candidate) for candidate in candidates if candidate.is_file() and not candidate.is_symlink()), None)
+    from toolbox.media_runtime import media_executable_candidates
+    candidates = media_executable_candidates(probe=True)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _video_payload(data, check):
+    if type(data) is not bytes or not 0 < len(data) <= 4 * 1024 * 1024:
+        raise MediaError("媒体探测返回无效结构")
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise MediaError("媒体探测返回重复字段")
+            result[key] = value
+        return result
+    def constant(_value):
+        raise MediaError("媒体探测返回无效数值")
+    try:
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=pairs, parse_constant=constant)
+    except (ValueError, UnicodeError, RecursionError, OverflowError):
+        raise MediaError("媒体探测返回无效结构") from None
+    if type(value) is not dict:
+        raise MediaError("媒体探测返回无效结构")
+    stack, count = [(value, 0)], 0
+    while stack:
+        current, depth = stack.pop()
+        count += 1
+        if count % 256 == 0:
+            check()
+        if depth > 32 or count > 100000:
+            raise MediaError("媒体探测返回结构超过安全限额")
+        if type(current) is dict:
+            stack.extend((child, depth + 1) for child in current.values())
+        elif type(current) is list:
+            stack.extend((child, depth + 1) for child in current)
+        elif type(current) is float and not math.isfinite(current):
+            raise MediaError("媒体探测返回无效数值")
+    check()
+    return value
 
 
 def _video(path, check):
-    executable = _ffprobe_path()
+    check()
+    deadline = time.monotonic() + 20
+    try:
+        executable = _ffprobe_path()
+    except (OSError, ValueError, RuntimeError):
+        raise MediaError("FFprobe 工具来源无法安全确认，请在全局设置检查依赖") from None
     if not executable:
         return None, "missing_dependency", "未找到 FFprobe；请在全局设置检查现有依赖，媒体附件仍可登记"
     demuxer = _DEMUXERS.get(path.suffix.lower())
@@ -106,43 +121,30 @@ def _video(path, check):
                "format=format_name,duration,size,bit_rate:format_tags=title,artist,album,date,comment:"
                "stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,duration,bit_rate,sample_rate,channels:stream_tags=title,language",
                str(path)]
-    check()
-    with tempfile.TemporaryFile() as output, tempfile.TemporaryFile() as error:
-        try:
-            process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=output, stderr=error,
-                                       cwd=str(path.parent), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        except OSError as exc:
-            raise MediaError("无法启动已安装的 FFprobe 读取组件") from exc
-        deadline = time.monotonic() + 20
-        try:
-            while process.poll() is None:
-                check()
-                if time.monotonic() > deadline:
-                    raise MediaError("媒体元数据读取超时（20 秒），未执行转码")
-                if output.tell() > 4 * 1024 * 1024 or error.tell() > 1024 * 1024:
-                    raise MediaError("媒体探测输出超过安全上限")
-                time.sleep(0.05)
-            check()
-            if process.returncode:
-                raise MediaError("媒体封装损坏或 FFprobe 无法读取")
-            if output.tell() > 4 * 1024 * 1024:
-                raise MediaError("媒体探测输出超过安全上限")
-            output.seek(0)
-            try:
-                value = json.loads(output.read(4 * 1024 * 1024 + 1))
-            except (ValueError, UnicodeError) as exc:
-                raise MediaError("媒体探测返回无效结构") from exc
-            if not isinstance(value, dict):
-                raise MediaError("媒体探测返回无效结构")
-            return value, "metadata", "只读取媒体属性；未执行 ASR、转码、抽帧或网络请求"
-        finally:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=2)
+    from toolbox.media_file_guard import locked_directory
+    from toolbox.media_runtime import media_process_environment
+    from toolbox.media_stream_process import pinned_media_executable
+    from toolbox.subprocess_guard import ProcessError, run
+    def checkpoint():
+        check()
+        if time.monotonic() >= deadline:
+            raise MediaError("媒体元数据读取超时（20 秒），未执行转码")
+        return False
+    try:
+        with locked_directory(path.parent) as directory, directory.file(path.name):
+            with pinned_media_executable(executable, probe=True) as verified:
+                command[0] = verified
+                checkpoint()
+                result = run(command, timeout=deadline - time.monotonic(),
+                    env=media_process_environment(), cancel=checkpoint,
+                    stderr=subprocess.DEVNULL, check=True, max_output_bytes=4 * 1024 * 1024)
+        checkpoint()
+        value = _video_payload(result.stdout, checkpoint)
+        return value, "metadata", "只读取媒体属性；未执行 ASR、转码、抽帧或网络请求"
+    except (ProcessError, OSError, ValueError) as exc:
+        if isinstance(exc, (MediaError, InterruptedError)):
+            raise
+        raise MediaError("媒体封装、工具来源或安全读取校验失败，未返回部分数据") from None
 
 
 def _audio(path, check):

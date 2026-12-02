@@ -19,6 +19,82 @@ def qimage_from_pixels(pixels):
     return image
 
 
+def close_raster_preview(parent):
+    """Release this owner's extra Qt pixel copy before replacing its view."""
+    from PySide6.QtWidgets import QApplication
+    owner = parent if parent is not None else QApplication.instance()
+    dialog = getattr(owner, "_tcdoc_raster_dialog", None)
+    if owner is not None and getattr(owner, "_tcdoc_raster_dialog", None) is dialog:
+        owner._tcdoc_raster_dialog = None
+    if dialog is not None and isValid(dialog):
+        view = getattr(dialog, "_tcdoc_raster_view", None)
+        if view is not None and isValid(view):
+            view.clear()
+        dialog.close()
+        if isValid(dialog):
+            delete(dialog)
+
+
+def show_raster_preview(parent, pixels):
+    """Open a modeless view of the already decoded, bounded raster."""
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QApplication, QDialog, QDialogButtonBox, QLayout, QVBoxLayout
+    from toolbox.tcdoc.preview_images import PreviewBatch
+    if type(pixels) is not RasterPixels:
+        raise ValueError("图片预览不可用")
+    validate_raster(pixels.value)
+    owner = parent if parent is not None else QApplication.instance()
+    close_raster_preview(parent)
+    dialog = QDialog(parent)
+    dialog.setWindowTitle("图片预览")
+    dialog.setAttribute(Qt.WA_DeleteOnClose)
+    dialog.setProperty("windowSurface", True)
+    screen = parent.screen() if parent is not None else dialog.screen()
+    available = screen.availableGeometry()
+    dialog.setMinimumSize(min(420, available.width()), min(300, available.height()))
+    dialog.resize(min(900, available.width()), min(640, available.height()))
+    layout = QVBoxLayout(dialog)
+    layout.setSizeConstraint(QLayout.SetNoConstraint)
+    view = RasterTextBrowser(dialog)
+    view.setMinimumSize(0, 0)
+    dialog._tcdoc_raster_view = view
+    batch = PreviewBatch()
+    view.begin_pixels(batch)
+    resource = view.add_pixels(f"tcdoc-preview:/{batch.identity}/0/0", pixels)
+    width = min(resource["width"], max(80, dialog.width() - 60))
+    height = max(1, round(resource["height"] * width / resource["width"]))
+    view.setHtml(f'<img src="{resource["url"]}" width="{width}" height="{height}">')
+    layout.addWidget(view)
+    buttons = QDialogButtonBox(QDialogButtonBox.Close, dialog)
+    buttons.rejected.connect(dialog.close)
+    dialog.finished.connect(lambda *_: view.clear() if isValid(view) else None)
+    layout.addWidget(buttons)
+    if owner is not None:
+        owner._tcdoc_raster_dialog = dialog
+        def release_owner(*_):
+            if getattr(owner, "_tcdoc_raster_dialog", None) is dialog:
+                owner._tcdoc_raster_dialog = None
+        dialog.destroyed.connect(release_owner)
+    dialog.show()
+    # Include native titlebar/borders in the screen limit, even on a tiny screen.
+    frame = dialog.frameGeometry()
+    extra_width = frame.width() - dialog.width()
+    extra_height = frame.height() - dialog.height()
+    width = max(1, available.width() - extra_width)
+    height = max(1, available.height() - extra_height)
+    dialog.setMinimumSize(min(420, width), min(300, height))
+    dialog.resize(min(dialog.width(), width), min(dialog.height(), height))
+    frame = dialog.frameGeometry()
+    centre = (parent.mapToGlobal(parent.rect().center()) if parent is not None
+              else available.center())
+    x = max(available.left(), min(centre.x() - frame.width() // 2,
+                                 available.right() - frame.width() + 1))
+    y = max(available.top(), min(centre.y() - frame.height() // 2,
+                                available.bottom() - frame.height() + 1))
+    dialog.move(x, y)
+    return dialog
+
+
 class RasterTextBrowser(QTextBrowser):
     def __init__(self, parent=None):
         super().__init__(parent)

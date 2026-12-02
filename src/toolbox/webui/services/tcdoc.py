@@ -561,15 +561,21 @@ class TCDocService:
             raise BusyError("已有采集或同步任务在运行")
         def run(job):
             try:
-                job.log(f"{title}…")
-                result = action(on_status=lambda text: job.log(str(text)))
-                count = len(result) if isinstance(result, list) else 0
-                version_failures = sum(bool(item.get("version_error")) for item in result
-                                       if isinstance(item, dict)) if isinstance(result, list) else 0
-                if version_failures:
-                    job.log(f"当前数据已保存，但 {version_failures} 篇采集版本保存失败，请检查磁盘空间后重试")
-                job.log(f"{title}完成，处理 {count} 项")
-                return {"count": count, "version_failures": version_failures}
+                from toolbox.tcdoc import http_api, job_runtime
+                from toolbox.tcdoc.browser_identity import browser_step
+                with http_api.job_identity_scope() as scope:
+                    job.bind_publication_guard(scope.check, effect=scope.effect)
+                    job.log(f"{title}…")
+                    with job_runtime.bind_caller_checkpoint(job.checkpoint):
+                        result = action(on_status=browser_step(
+                            lambda text: job.log(str(text))))
+                    count = len(result) if isinstance(result, list) else 0
+                    version_failures = sum(bool(item.get("version_error")) for item in result
+                                           if isinstance(item, dict)) if isinstance(result, list) else 0
+                    if version_failures:
+                        job.log(f"当前数据已保存，但 {version_failures} 篇采集版本保存失败，请检查磁盘空间后重试")
+                    job.log(f"{title}完成，处理 {count} 项")
+                    return {"count": count, "version_failures": version_failures}
             finally:
                 self._lock.release()
         try:

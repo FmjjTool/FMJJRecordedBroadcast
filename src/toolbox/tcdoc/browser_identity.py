@@ -10,7 +10,11 @@ from urllib.parse import urlsplit
 from weakref import WeakKeyDictionary
 
 from . import session
-from .http_api import SessionStopped, IdentityChanged, _JOB_IDENTITY, job_identity_scope
+from .http_api import (SessionStopped, IdentityChanged, _JOB_IDENTITY, _JSON_TYPES,
+                       _SELF_PATH, _READ_ENDPOINTS, _client, _load_json,
+                       _validate_self_target,
+                       job_identity_scope)
+from .tables import strip_jsonp
 
 MAX_BROWSER_REQUESTS = 4096
 MAX_BROWSER_SECONDS = 900
@@ -129,6 +133,7 @@ class BrowserIdentityGuard:
         self._requests = 0
         self._received = 0
         self._jar = session.parse_cookie_string(scope._identity)
+        self._preflight_done = False
 
     def check(self):
         self.scope.check()
@@ -178,6 +183,10 @@ class BrowserIdentityGuard:
             if request.redirected_from is not None:
                 raise ValueError
             method = request.method
+            if parsed.hostname == "docs.qq.com" and parsed.path == _SELF_PATH:
+                if method != "GET":
+                    raise ValueError
+                _validate_self_target(parsed)
             if method not in ("GET", "HEAD") and not (
                     method == "POST" and parsed.hostname == "docs.qq.com"
                     and parsed.path in _READ_POSTS):
@@ -224,6 +233,18 @@ class BrowserIdentityGuard:
     def _transfer(self, route, request, parsed, method, browser_headers):
         import httpx
 
+        is_self = parsed.hostname == "docs.qq.com" and parsed.path == _SELF_PATH
+        if is_self:
+            _validate_self_target(parsed)
+            if method != "GET":
+                self.scope.stop()
+        elif parsed.hostname == "docs.qq.com" and self._jar and not self._preflight_done:
+            # 页面事件不能自行绕开认证预检；复验在真正发送文档请求之前。
+            with job_identity_scope(self.scope):
+                with _client() as client:
+                    client.preflight({"url": "https://docs.qq.com/"})
+            self._preflight_done = True
+        self.check()
         # 不转发页面自带Cookie、签名头、条件缓存或Range；仅使用必要标准头。
         headers = {key: browser_headers[key] for key in (
             "accept", "accept-language", "user-agent", "content-type",
@@ -262,6 +283,8 @@ class BrowserIdentityGuard:
                         self.scope.stop()
                 if not 200 <= status < 600 or 300 <= status < 400 or status in (206, 407):
                     self.scope.stop()
+                if is_self and not 200 <= status < 300:
+                    self.scope.stop()
                 raw_headers = list(response.headers.multi_items())
                 if (len(raw_headers) > 256 or sum(len(k) + len(v) for k, v in raw_headers) > 64 * 1024
                         or any(k.lower() == "set-cookie" for k, v in raw_headers)):
@@ -286,6 +309,23 @@ class BrowserIdentityGuard:
                 self.check()
                 if method != "HEAD" and size is not None and len(data) != int(size):
                     self.scope.stop()
+                is_api = (parsed.hostname == "docs.qq.com"
+                          and (method, parsed.path) in _READ_ENDPOINTS)
+                if is_api:
+                    mime = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                    if mime not in _JSON_TYPES:
+                        self.scope.stop()
+                    try:
+                        text = bytes(data).decode("utf-8-sig")
+                        decoded = _load_json(strip_jsonp(text)
+                            if method == "GET" and not is_self else text, check=self.check)
+                    except (ValueError, RecursionError, UnicodeError):
+                        self.scope.stop()
+                    if is_self:
+                        self.scope._accept_self_response(parsed, decoded)
+                        self._preflight_done = True
+                    else:
+                        self.scope._accept_api_response(decoded)
                 excluded = {"set-cookie", "content-length", "transfer-encoding", "connection",
                             "keep-alive", "te", "trailer", "upgrade", "proxy-authenticate",
                             "proxy-authorization", "content-encoding"}

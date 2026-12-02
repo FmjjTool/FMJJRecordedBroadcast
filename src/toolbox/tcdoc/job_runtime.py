@@ -1,0 +1,845 @@
+"""Bounded Tencent job process protocol and owned Windows Job deadline.
+
+The supervisor starts its worker suspended, assigns it to a kill-on-close Job,
+then resumes it. Deadline, identity or protocol failure terminates that entire
+owned process tree. Job limits bound process count and committed memory; they
+are not a filesystem/network sandbox or a replacement for storage guards.
+The worker reopens the configured physical data root and validates the parent's
+fixed root and identity version. Existing owner commits remain visible: failure
+does not roll back earlier commits or provide a multi-file publication boundary.
+Credentials are never serialized, logged or put in argv.
+"""
+from __future__ import annotations
+
+import ctypes
+from ctypes import wintypes
+import json
+import inspect
+import math
+import os
+import queue
+import re
+from pathlib import Path
+import stat
+import struct
+import subprocess
+import sys
+import threading
+import time
+from contextlib import contextmanager
+from contextvars import ContextVar, copy_context
+from functools import wraps
+
+MAX_SECONDS = 900.0
+MAX_IPC_BYTES = 32 * 1024 * 1024
+MAX_STATUS_BYTES = 4096
+MAX_STATUS_COUNT = 2048
+MAX_NODES = 500_000
+MAX_DEPTH = 48
+MAX_PROCESSES = 16
+PROCESS_MEMORY_BYTES = 768 * 1024 * 1024
+JOB_MEMORY_BYTES = 2 * 1024 * 1024 * 1024
+CLEANUP_SECONDS = 2.0
+_FLAG = "--tcdoc-job-worker"
+_OPERATIONS = frozenset(("collect_all", "sync_tables", "run_scheduled"))
+_REASONS = frozenset(("input", "resources", "start", "timeout", "protocol",
+                      "identity", "principal", "session", "quota",
+                      "operation", "cleanup", "busy"))
+_MESSAGES = {
+    "input": "采集任务输入无效，未执行",
+    "resources": "采集任务进程安全限制失败；已提交的本地结果可能保留",
+    "start": "采集任务工作进程无法启动，未执行",
+    "timeout": "采集任务已达到整轮时间上限；已提交的本地结果可能保留",
+    "protocol": "采集任务工作进程返回无效；已提交的本地结果可能保留",
+    "identity": "采集任务身份已失效；已提交的本地结果可能保留",
+    "principal": "采集任务服务器账号身份不可核实；已提交的本地结果可能保留",
+    "session": "采集任务安全校验失败，已停止；已提交的本地结果可能保留",
+    "quota": "采集任务数据限额已达到；已提交的本地结果可能保留",
+    "operation": "采集任务执行失败；已提交的本地结果可能保留",
+    "cleanup": "采集任务进程回收尚未确认；已提交的本地结果可能保留",
+    "busy": "采集任务工作进程繁忙，请稍后重试",
+}
+_SLOTS = threading.BoundedSemaphore(2)
+_STATUS_SLOTS = threading.BoundedSemaphore(2)
+_STATUS_QUEUE_SIZE = 64
+_QUARANTINED = []
+_IS_WORKER = False
+_CALLER_CHECKPOINT = ContextVar("tcdoc_runtime_caller_checkpoint", default=None)
+
+
+class JobRuntimeError(RuntimeError):
+    """Fixed safe error; child exception text is never forwarded."""
+
+    def __init__(self, reason):
+        self.reason = reason if reason in _REASONS else "operation"
+        super().__init__(_MESSAGES[self.reason])
+
+
+def is_worker() -> bool:
+    return _IS_WORKER
+
+
+@contextmanager
+def bind_caller_checkpoint(check):
+    """Bind caller-owned cancellation without serializing callback authority.
+
+    The parent supervisor polls this alongside its identity scope, including
+    when the worker emits no statuses. Nested callers retain outer checks.
+    """
+    if not callable(check):
+        raise JobRuntimeError("input")
+    previous = _CALLER_CHECKPOINT.get()
+    def checkpoint():
+        if previous is not None:
+            previous()
+        check()
+    token = _CALLER_CHECKPOINT.set(checkpoint)
+    try:
+        yield
+    finally:
+        _CALLER_CHECKPOINT.reset(token)
+
+
+def _pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise JobRuntimeError("protocol")
+        result[key] = value
+    return result
+
+
+def _constant(_value):
+    raise JobRuntimeError("protocol")
+
+
+def _validate(value):
+    pending, count = [(value, 0)], 0
+    while pending:
+        item, depth = pending.pop()
+        count += 1
+        if count > MAX_NODES or depth > MAX_DEPTH:
+            raise JobRuntimeError("protocol")
+        kind = type(item)
+        if item is None or kind is bool:
+            continue
+        if kind is str:
+            if len(item) > 4 * 1024 * 1024:
+                raise JobRuntimeError("protocol")
+        elif kind is int:
+            if not -(2**63) <= item <= 2**63 - 1:
+                raise JobRuntimeError("protocol")
+        elif kind is float:
+            if not math.isfinite(item):
+                raise JobRuntimeError("protocol")
+        elif kind is list:
+            pending.extend((part, depth + 1) for part in item)
+        elif kind is dict:
+            if any(type(key) is not str or len(key) > 4096 for key in item):
+                raise JobRuntimeError("protocol")
+            pending.extend((part, depth + 1) for part in item.values())
+        else:
+            raise JobRuntimeError("protocol")
+    return value
+
+
+def _decode(data):
+    if type(data) is not bytes or not 0 < len(data) <= MAX_IPC_BYTES:
+        raise JobRuntimeError("protocol")
+    try:
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=_pairs,
+                           parse_constant=_constant)
+        return _validate(value)
+    except (ValueError, UnicodeError, RecursionError, OverflowError):
+        raise JobRuntimeError("protocol") from None
+
+
+def _encode(value):
+    _validate(value)
+    try:
+        data = json.dumps(value, ensure_ascii=True, allow_nan=False,
+                          separators=(",", ":")).encode("ascii")
+    except (ValueError, RecursionError, OverflowError):
+        raise JobRuntimeError("protocol") from None
+    if not 0 < len(data) <= MAX_IPC_BYTES:
+        raise JobRuntimeError("protocol")
+    return struct.pack(">I", len(data)) + data
+
+
+def _data_root(value):
+    if type(value) is not str or not value or len(value) > 32760:
+        raise JobRuntimeError("input")
+    path = Path(value)
+    if (not path.is_absolute() or ".." in path.parts
+            or str(path).startswith(("\\\\", "//"))):
+        raise JobRuntimeError("input")
+    try:
+        for part in (path, *path.parents):
+            info = part.lstat()
+            if not stat.S_ISDIR(info.st_mode) or (
+                    stat.S_ISLNK(info.st_mode) or
+                    getattr(info, "st_file_attributes", 0) & 1024):
+                raise JobRuntimeError("input")
+        return path
+    except (OSError, ValueError):
+        raise JobRuntimeError("input") from None
+
+
+def _request(value):
+    if (type(value) is not dict or set(value) != {"schema", "operation", "args",
+            "kwargs", "data_root", "expected_token", "timeout"}
+            or type(value["schema"]) is not int or value["schema"] != 1
+            or type(value["operation"]) is not str
+            or value["operation"] not in _OPERATIONS
+            or type(value["args"]) is not list or value["args"]
+            or type(value["kwargs"]) is not dict
+            or type(value["expected_token"]) is not dict
+            or type(value["timeout"]) not in (int, float)
+            or not math.isfinite(value["timeout"])
+            or not 0 < value["timeout"] <= MAX_SECONDS):
+        raise JobRuntimeError("input")
+    allowed = {"docs"} if value["operation"] == "sync_tables" else set()
+    if not set(value["kwargs"]).issubset(allowed):
+        raise JobRuntimeError("input")
+    docs = value["kwargs"].get("docs")
+    if docs is not None:
+        if type(docs) is not list or len(docs) > 1000:
+            raise JobRuntimeError("input")
+        for doc in docs:
+            if (type(doc) is not dict or set(doc) != {"key", "name", "url", "kind"}
+                    or any(type(text) is not str or len(text) > 4096
+                           or any(ord(char) < 32 or ord(char) == 127 for char in text)
+                           for text in doc.values())
+                    or re.fullmatch(r"[A-Za-z0-9_-]{1,256}", doc["key"]) is None
+                    or re.fullmatch(r"[a-z]{1,32}", doc["kind"]) is None
+                    or doc["url"] != "https://docs.qq.com/" + doc["kind"] + "/" + doc["key"]):
+                raise JobRuntimeError("input")
+    _validate(value)
+    _data_root(value["data_root"])
+    return value
+
+
+class _StatusDelivery:
+    """At most two callback threads; a blocked callback retains its slot.
+
+    UI callbacks already enqueue to their owning thread. Arbitrary callbacks
+    cannot be forcibly stopped by Python; abandoned callbacks are bounded, and
+    no queued callback starts after this delivery is closed.
+    """
+
+    def __init__(self, callback):
+        self.queue = queue.Queue(maxsize=_STATUS_QUEUE_SIZE)
+        self.stopped = threading.Event()
+        self.failed = threading.Event()
+        self.done = threading.Event()
+        self.thread = None
+        self.callback = callback
+        if callback is None:
+            self.done.set()
+            return
+        if not _STATUS_SLOTS.acquire(blocking=False):
+            raise JobRuntimeError("busy")
+        context = copy_context()
+        def deliver():
+            try:
+                while not self.stopped.is_set():
+                    try:
+                        value = self.queue.get(timeout=.05)
+                    except queue.Empty:
+                        continue
+                    try:
+                        if value is None:
+                            return
+                        if not self.stopped.is_set():
+                            context.run(callback, value)
+                    finally:
+                        self.queue.task_done()
+            except BaseException:
+                self.failed.set()
+            finally:
+                self.done.set()
+                _STATUS_SLOTS.release()
+        try:
+            self.thread = threading.Thread(target=deliver, daemon=True,
+                                           name="tcdoc-status")
+            self.thread.start()
+        except BaseException:
+            _STATUS_SLOTS.release()
+            raise JobRuntimeError("resources") from None
+
+    def send(self, text):
+        if self.callback is None:
+            return
+        if self.failed.is_set() or self.done.is_set() or self.stopped.is_set():
+            raise JobRuntimeError("operation")
+        try:
+            self.queue.put_nowait(text)
+        except queue.Full:
+            raise JobRuntimeError("resources") from None
+
+    def finish(self, check):
+        if self.callback is None:
+            return
+        try:
+            self.queue.put_nowait(None)
+        except queue.Full:
+            raise JobRuntimeError("resources") from None
+        while not self.done.wait(.01):
+            check()
+        if self.failed.is_set():
+            raise JobRuntimeError("operation")
+        check()
+
+    def close(self):
+        self.stopped.set()
+        # No blocking join here: an uncooperative callback must not hold up
+        # process-tree cleanup or cause unbounded new callback threads.
+
+
+def supervised(operation):
+    """Wrap only the three public job entry points, preserving their scope.
+
+    Nested calls inside the already-owned worker execute locally; other
+    collectors remain outside this particular process-tree deadline boundary.
+    """
+    if operation not in _OPERATIONS:
+        raise ValueError("采集任务入口无效")
+    def decorate(function):
+        signature = inspect.signature(function)
+        @wraps(function)
+        def guarded(*args, **kwargs):
+            if is_worker():
+                return function(*args, **kwargs)
+            bound = signature.bind(*args, **kwargs)
+            values = dict(bound.arguments)
+            on_status = values.pop("on_status", None)
+            from . import config, http_api
+            with http_api.job_identity_scope() as scope:
+                root = _data_root(str(config.resource_root()))
+                caller_check = _CALLER_CHECKPOINT.get()
+                worker_claimed = False
+                def stop_scope(error=http_api.SessionStopped):
+                    try:
+                        scope.stop(error)
+                    except http_api.SessionStopped:
+                        pass
+                def checkpoint():
+                    scope.check()
+                    if caller_check is not None:
+                        try:
+                            caller_check()
+                        except BaseException:
+                            # Preserve JobCancelled (or another caller failure)
+                            # while making this identity scope non-reusable.
+                            stop_scope()
+                            raise
+                    scope.check()
+                def claim_worker():
+                    nonlocal worker_claimed
+                    scope.claim_worker_budget()
+                    worker_claimed = True
+                try:
+                    return run(operation, kwargs=values, data_root=root,
+                        expected_token=scope.export_token(), check=checkpoint,
+                        timeout=min(MAX_SECONDS, scope.remaining()),
+                        on_status=on_status, before_resume=claim_worker)
+                except JobRuntimeError as exc:
+                    # A child-only identity or budget failure must also poison
+                    # an enclosing parent scope. Preserving the fixed runtime
+                    # reason does not permit catching it and reusing that scope.
+                    if worker_claimed or exc.reason not in {"input", "busy", "start"}:
+                        error = {"identity": http_api.IdentityChanged,
+                                 "principal": http_api.PrincipalUnavailable}.get(
+                                     exc.reason, http_api.SessionStopped)
+                        stop_scope(error)
+                    raise
+        return guarded
+    return decorate
+
+
+@contextmanager
+def _configured_root(expected):
+    """Freeze child-only path providers from its own trusted configuration.
+
+    The IPC path is an equality assertion, never a directory override. Some
+    legacy owners resolve the export base directly; pin both providers in this
+    single-purpose worker so config changes cannot route later writes elsewhere.
+    """
+    from toolbox import config_manager
+    from toolbox.tcdoc import config
+    # config.resource_root() creates its directory. Resolve the saved base
+    # read-only and compare first, so drift cannot even create an unmatched
+    # empty directory before it is rejected.
+    base = _data_root(str(config_manager.get_export_dir_readonly()))
+    category = config_manager.EXPORT_CATEGORIES.get("tcdoc")
+    if type(category) is not str:
+        raise JobRuntimeError("input")
+    root = _data_root(str(base / category))
+    if os.path.normcase(str(root)) != os.path.normcase(str(expected)):
+        raise JobRuntimeError("input")
+    previous = (config.resource_root, config_manager.get_export_dir,
+                config_manager.get_export_dir_readonly)
+    try:
+        config.resource_root = lambda: root
+        config_manager.get_export_dir = lambda: base
+        config_manager.get_export_dir_readonly = lambda: base
+        yield root
+    finally:
+        (config.resource_root, config_manager.get_export_dir,
+         config_manager.get_export_dir_readonly) = previous
+
+
+class _WindowsJob:
+    """Owned process-tree memory/count limits; no ambient process is touched."""
+
+    def __init__(self):
+        self.handle = None
+        if os.name != "nt":
+            raise JobRuntimeError("resources")
+        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        signatures = {
+            "CreateJobObjectW": ([ctypes.c_void_p, wintypes.LPCWSTR], wintypes.HANDLE),
+            "SetInformationJobObject": ([wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD], wintypes.BOOL),
+            "AssignProcessToJobObject": ([wintypes.HANDLE, wintypes.HANDLE], wintypes.BOOL),
+            "TerminateJobObject": ([wintypes.HANDLE, wintypes.UINT], wintypes.BOOL),
+            "QueryInformationJobObject": ([wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p], wintypes.BOOL),
+            "CloseHandle": ([wintypes.HANDLE], wintypes.BOOL),
+        }
+        for name, (args, result) in signatures.items():
+            function = getattr(self.kernel, name)
+            function.argtypes, function.restype = args, result
+        class Basic(ctypes.Structure):
+            _fields_ = [("user", ctypes.c_int64), ("job_user", ctypes.c_int64),
+                        ("flags", wintypes.DWORD), ("minimum", ctypes.c_size_t),
+                        ("maximum", ctypes.c_size_t), ("processes", wintypes.DWORD),
+                        ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD),
+                        ("scheduling", wintypes.DWORD)]
+        class Counters(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_uint64) for name in
+                        ("read", "write", "other", "read_bytes", "write_bytes", "other_bytes")]
+        class Extended(ctypes.Structure):
+            _fields_ = [("basic", Basic), ("io", Counters), ("process_memory", ctypes.c_size_t),
+                        ("job_memory", ctypes.c_size_t), ("peak_process", ctypes.c_size_t),
+                        ("peak_job", ctypes.c_size_t)]
+        handle = self.kernel.CreateJobObjectW(None, None)
+        if not handle:
+            raise JobRuntimeError("resources")
+        self.handle = handle
+        limits = Extended()
+        limits.basic.flags = 0x2000 | 0x100 | 0x200 | 0x8
+        limits.basic.processes = MAX_PROCESSES
+        limits.process_memory = PROCESS_MEMORY_BYTES
+        limits.job_memory = JOB_MEMORY_BYTES
+        if not self.kernel.SetInformationJobObject(handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+            self.kernel.CloseHandle(handle)
+            self.handle = None
+            raise JobRuntimeError("resources")
+
+    def assign(self, process):
+        if not self.kernel.AssignProcessToJobObject(self.handle, int(process._handle)):
+            raise JobRuntimeError("resources")
+
+    def resume(self, process):
+        ntdll = ctypes.WinDLL("ntdll")
+        ntdll.NtResumeProcess.argtypes = [wintypes.HANDLE]
+        ntdll.NtResumeProcess.restype = ctypes.c_long
+        if ntdll.NtResumeProcess(int(process._handle)) != 0:
+            raise JobRuntimeError("start")
+
+    def terminate(self):
+        if self.handle is not None:
+            self.kernel.TerminateJobObject(self.handle, 1)
+
+    def stop(self, deadline):
+        if self.handle is None:
+            return True
+        class Account(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_int64) for name in
+                        ("user", "kernel", "period_user", "period_kernel")] + [
+                (name, wintypes.DWORD) for name in ("faults", "total", "active", "terminated")]
+        self.terminate()
+        while True:
+            account = Account()
+            if not self.kernel.QueryInformationJobObject(self.handle, 1, ctypes.byref(account), ctypes.sizeof(account), None):
+                return False
+            if account.active == 0:
+                if not self.kernel.CloseHandle(self.handle):
+                    return False
+                self.handle = None
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(.01)
+
+
+def _environment():
+    allowed = {"SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "TEMP", "TMP", "APPDATA",
+               "LOCALAPPDATA", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "PROGRAMDATA",
+               "PROGRAMFILES", "PROGRAMFILES(X86)", "COMMONPROGRAMFILES",
+               "COMMONPROGRAMFILES(X86)", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE"}
+    result = {key: value for key, value in os.environ.items() if key.upper() in allowed}
+    result["PYTHONDONTWRITEBYTECODE"] = "1"
+    return result
+
+
+def _command():
+    executable = str(Path(sys.executable).resolve())
+    return ([executable, _FLAG] if getattr(sys, "frozen", False) else
+            [executable, "-I", "-B", str(Path(__file__).resolve()), "--worker"])
+
+
+def run(operation, args=(), kwargs=None, *, data_root, expected_token,
+        check, timeout=MAX_SECONDS, on_status=None, before_resume=None):
+    """Return bounded JSON only after the worker tree has fully stopped.
+
+    Earlier owner commits may remain visible after any failure. The worker
+    tree is stopped independently of status callbacks. Manager checks or OS
+    launch calls that block can delay the supervisor's own return; this is not
+    an arbitrary Python-thread kill or a filesystem sandbox.
+    """
+    if (not callable(check) or (on_status is not None and not callable(on_status))
+            or (before_resume is not None and not callable(before_resume))):
+        raise JobRuntimeError("input")
+    if type(args) not in (list, tuple):
+        raise JobRuntimeError("input")
+    request = _request({"schema":1, "operation":operation, "args":list(args),
+        "kwargs":{} if kwargs is None else kwargs, "data_root":str(data_root),
+        "expected_token":expected_token, "timeout":timeout})
+    encoded = _encode(request)
+    deadline = time.monotonic() + timeout
+    def checkpoint():
+        if time.monotonic() >= deadline:
+            raise JobRuntimeError("timeout")
+        check()
+        if time.monotonic() >= deadline:
+            raise JobRuntimeError("timeout")
+    checkpoint()
+    if not _SLOTS.acquire(blocking=False):
+        raise JobRuntimeError("busy")
+    process = job = delivery = None
+    threads, output = [], bytearray()
+    done, fault, overflow = threading.Event(), threading.Event(), threading.Event()
+    stop_watchdog, timed_out = threading.Event(), threading.Event()
+    watchdog = None
+    def enforce_deadline():
+        # A slow status callback or manager read must not postpone stopping the
+        # owned worker tree. The supervisor still verifies full cleanup below.
+        if not stop_watchdog.wait(max(0, deadline - time.monotonic())):
+            timed_out.set()
+            job.terminate()
+    def read_output():
+        try:
+            while True:
+                chunk = process.stdout.read(65536)
+                if not chunk:
+                    break
+                if len(chunk) > MAX_IPC_BYTES - len(output):
+                    overflow.set()
+                    break
+                output.extend(chunk)
+        except (OSError, ValueError):
+            fault.set()
+        finally:
+            done.set()
+    def write_input():
+        try:
+            view = memoryview(encoded)
+            while view:
+                count = process.stdin.write(view[:65536])
+                if not count:
+                    raise OSError()
+                view = view[count:]
+            process.stdin.close()
+        except (OSError, ValueError):
+            fault.set()
+    result = None
+    try:
+        delivery = _StatusDelivery(on_status)
+        job = _WindowsJob()
+        checkpoint()
+        try:
+            process = subprocess.Popen(_command(), shell=False, stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+                cwd=str(Path(__file__).resolve().parent), env=_environment(),
+                creationflags=subprocess.CREATE_NO_WINDOW | 0x00000004)
+        except (OSError, ValueError):
+            raise JobRuntimeError("start") from None
+        # Attach the still-suspended process before a manager check can block.
+        # If launch itself consumed the deadline, business code never resumes.
+        job.assign(process)
+        watchdog = threading.Thread(target=enforce_deadline, daemon=True)
+        watchdog.start()
+        checkpoint()
+        # Budget ownership moves exactly once, after validation/assignment and
+        # before any business code runs. It is not released after resume fails.
+        if before_resume is not None:
+            before_resume()
+            checkpoint()
+        try:
+            job.resume(process)
+        except JobRuntimeError:
+            if timed_out.is_set() or time.monotonic() >= deadline:
+                raise JobRuntimeError("timeout") from None
+            raise
+        for target in (read_output, write_input):
+            thread = threading.Thread(target=target, daemon=True)
+            threads.append(thread)
+            thread.start()
+        consumed = statuses = 0
+        seen_result = False
+        while True:
+            checkpoint()
+            if timed_out.is_set():
+                raise JobRuntimeError("timeout")
+            if fault.is_set() or overflow.is_set():
+                raise JobRuntimeError("protocol")
+            if delivery.failed.is_set():
+                raise JobRuntimeError("operation")
+            while len(output) - consumed >= 4:
+                length = struct.unpack(">I", output[consumed:consumed + 4])[0]
+                if not 0 < length <= MAX_IPC_BYTES - 4:
+                    raise JobRuntimeError("protocol")
+                if len(output) - consumed - 4 < length:
+                    break
+                frame = _decode(bytes(output[consumed + 4:consumed + 4 + length]))
+                consumed += length + 4
+                if type(frame) is not dict or seen_result:
+                    raise JobRuntimeError("protocol")
+                if frame.get("type") == "status":
+                    statuses += 1
+                    if (set(frame) != {"type", "text"} or type(frame["text"]) is not str
+                            or len(frame["text"].encode("utf-8")) > MAX_STATUS_BYTES
+                            or statuses > MAX_STATUS_COUNT):
+                        raise JobRuntimeError("protocol")
+                    delivery.send(frame["text"])
+                    checkpoint()
+                elif frame.get("type") == "result":
+                    seen_result = True
+                    if type(frame.get("ok")) is not bool:
+                        raise JobRuntimeError("protocol")
+                    if frame["ok"]:
+                        if set(frame) != {"type", "ok", "result"}:
+                            raise JobRuntimeError("protocol")
+                        result = frame["result"]
+                    else:
+                        if (set(frame) != {"type", "ok", "reason"}
+                                or type(frame["reason"]) is not str
+                                or frame["reason"] not in _REASONS):
+                            raise JobRuntimeError("protocol")
+                        raise JobRuntimeError(frame["reason"])
+                else:
+                    raise JobRuntimeError("protocol")
+            checkpoint()
+            if process.poll() is not None and done.is_set():
+                if not seen_result or consumed != len(output) or process.returncode != 0:
+                    raise JobRuntimeError("protocol")
+                checkpoint()
+                break
+            time.sleep(.01)
+        delivery.finish(checkpoint)
+    finally:
+        until, cleaned = time.monotonic() + CLEANUP_SECONDS, True
+        try:
+            if delivery is not None:
+                delivery.close()
+            stop_watchdog.set()
+            if watchdog is not None:
+                watchdog.join(max(0, until - time.monotonic()))
+                cleaned = not watchdog.is_alive()
+            if job is not None:
+                cleaned = job.stop(until) and cleaned
+            if process is not None:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=max(.01, until - time.monotonic()))
+                for thread in threads:
+                    thread.join(max(0, until - time.monotonic()))
+                cleaned = cleaned and not any(thread.is_alive() for thread in threads)
+                if cleaned:
+                    for stream in (process.stdin, process.stdout):
+                        if stream is not None:
+                            stream.close()
+        except Exception:
+            cleaned = False
+        if cleaned:
+            _SLOTS.release()
+        else:
+            _QUARANTINED.append((process, job, threads, watchdog))
+            raise JobRuntimeError("cleanup") from None
+    check()
+    return result
+
+
+def _read_exact(stream, count):
+    data = bytearray()
+    while len(data) < count:
+        chunk = stream.read(min(65536, count - len(data)))
+        if not chunk:
+            raise JobRuntimeError("protocol")
+        data.extend(chunk)
+    return bytes(data)
+
+
+def _private_pipes():
+    """Reconstruct inherited pipes for windowed frozen executables."""
+    if os.name != "nt":
+        raise JobRuntimeError("resources")
+    import msvcrt
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetStdHandle.argtypes, kernel.GetStdHandle.restype = [wintypes.DWORD], wintypes.HANDLE
+    kernel.GetFileType.argtypes, kernel.GetFileType.restype = [wintypes.HANDLE], wintypes.DWORD
+    kernel.GetCurrentProcess.argtypes, kernel.GetCurrentProcess.restype = [], wintypes.HANDLE
+    kernel.DuplicateHandle.argtypes = [wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE,
+        ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.DuplicateHandle.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes, kernel.CloseHandle.restype = [wintypes.HANDLE], wintypes.BOOL
+    handles, reserved, streams = [], [], []
+    try:
+        # Preserve both OS handles before allocating CRT descriptors: opening
+        # fd 0 in a windowed executable can otherwise alter the other handle.
+        for number in (-10, -11):
+            handle = kernel.GetStdHandle(number & 0xffffffff)
+            if not handle or handle == ctypes.c_void_p(-1).value or kernel.GetFileType(handle) != 3:
+                raise JobRuntimeError("protocol")
+            current, duplicate = kernel.GetCurrentProcess(), wintypes.HANDLE()
+            if not kernel.DuplicateHandle(current, handle, current, ctypes.byref(duplicate), 0, False, 2):
+                raise JobRuntimeError("protocol")
+            handles.append(duplicate.value)
+        for _ in range(3):
+            reserved.append(os.open(os.devnull, os.O_RDWR | os.O_BINARY | os.O_NOINHERIT))
+        for index, mode in enumerate(("rb", "wb")):
+            flags = (os.O_RDONLY if mode == "rb" else os.O_WRONLY) | os.O_BINARY | os.O_NOINHERIT
+            descriptor = msvcrt.open_osfhandle(handles[index], flags)
+            handles[index] = None
+            try:
+                streams.append(os.fdopen(descriptor, mode, buffering=0))
+            except BaseException:
+                os.close(descriptor)
+                raise
+        return streams[0], streams[1]
+    except BaseException:
+        for stream in streams:
+            stream.close()
+        raise
+    finally:
+        for handle in handles:
+            if handle is not None:
+                kernel.CloseHandle(handle)
+        for descriptor in reserved:
+            if descriptor > 2:
+                os.close(descriptor)
+
+
+def _silence_output():
+    """Keep native libraries and their children off the protocol channel."""
+    import msvcrt
+    with open(os.devnull, "w", encoding="utf-8") as sink:
+        os.dup2(sink.fileno(), 1)
+        os.dup2(sink.fileno(), 2)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.SetStdHandle.argtypes = [wintypes.DWORD, wintypes.HANDLE]
+    kernel.SetStdHandle.restype = wintypes.BOOL
+    for number, descriptor in ((-11, 1), (-12, 2)):
+        if not kernel.SetStdHandle(number & 0xffffffff, msvcrt.get_osfhandle(descriptor)):
+            raise JobRuntimeError("protocol")
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+
+def _dispatch(request, on_status):
+    from toolbox.tcdoc import job
+    operations = {"collect_all":job.collect_all, "sync_tables":job.sync_tables,
+        "run_scheduled":job._run_scheduled}
+    function = operations[request["operation"]]
+    kwargs = dict(request["kwargs"])
+    if request["operation"] != "run_scheduled":
+        kwargs["on_status"] = on_status
+    result = function(*request["args"], **kwargs)
+    if request["operation"] != "run_scheduled":
+        # sync_tables carries its local capture ticket in a private dict
+        # subclass. Tickets stay in the worker; the public return is plain DTO.
+        if type(result) is not list or any(type(item) not in (dict, job._TableCapture)
+                                           for item in result):
+            raise JobRuntimeError("protocol")
+        result = [dict(item) for item in result]
+    return result
+
+
+def worker_main() -> int:
+    """Private fixed-operation worker; accepts a single bounded anonymous pipe."""
+    global _IS_WORKER
+    _IS_WORKER = True
+    try:
+        source, destination = _private_pipes()
+        _silence_output()
+    except BaseException:
+        return 1
+    # File execution under -I never imports from cwd or user site. The only
+    # inserted package root is computed from this trusted program source.
+    package_root = str(Path(__file__).resolve().parents[2])
+    if package_root not in sys.path:
+        sys.path.insert(0, package_root)
+    # Imported business entry points see the same worker flag as __main__.
+    sys.modules["toolbox.tcdoc.job_runtime"] = sys.modules[__name__]
+    from contextlib import redirect_stdout
+    sent = 0
+    lock = threading.Lock()
+    def send(value):
+        nonlocal sent
+        encoded = _encode(value)
+        with lock:
+            if sent + len(encoded) > MAX_IPC_BYTES:
+                raise JobRuntimeError("protocol")
+            destination.write(encoded)
+            destination.flush()
+            sent += len(encoded)
+    status_count = 0
+    def status(value):
+        nonlocal status_count
+        if (type(value) is not str or len(value.encode("utf-8")) > MAX_STATUS_BYTES
+                or status_count >= MAX_STATUS_COUNT):
+            raise JobRuntimeError("protocol")
+        status_count += 1
+        send({"type":"status", "text":value})
+    reason = "operation"
+    try:
+        length = struct.unpack(">I", _read_exact(source, 4))[0]
+        if not 0 < length <= MAX_IPC_BYTES - 4:
+            raise JobRuntimeError("protocol")
+        request = _request(_decode(_read_exact(source, length)))
+        if source.read(1):
+            raise JobRuntimeError("protocol")
+        with open(os.devnull, "w", encoding="utf-8") as quiet, redirect_stdout(quiet):
+            from toolbox.tcdoc import config, http_api
+            with http_api.job_identity_scope() as scope:
+                scope.verify_token(request["expected_token"])
+                with _configured_root(_data_root(request["data_root"])):
+                    result = _dispatch(request, status)
+                    scope.check()
+                scope.verify_token(request["expected_token"])
+                send({"type":"result", "ok":True, "result":result})
+        return 0
+    except BaseException as exc:
+        if isinstance(exc, JobRuntimeError):
+            reason = exc.reason
+        else:
+            # Deliberately avoid importing application modules just to classify
+            # malformed input, and never serialize arbitrary exception text.
+            from toolbox.tcdoc import http_api, resource_guard
+            if isinstance(exc, http_api.IdentityChanged):
+                reason = "identity"
+            elif isinstance(exc, http_api.PrincipalUnavailable):
+                reason = "principal"
+            elif isinstance(exc, http_api.SessionStopped):
+                reason = "session"
+            elif isinstance(exc, resource_guard.ResourceLimitError):
+                reason = "quota"
+        try:
+            send({"type":"result", "ok":False, "reason":reason})
+        except BaseException:
+            return 1
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(worker_main() if sys.argv[1:] == ["--worker"] else 1)

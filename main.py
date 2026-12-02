@@ -24,6 +24,12 @@ if "--tcdoc-image-probe-worker" in sys.argv:
 
     sys.exit(_image_probe_main())
 
+# 三类采集 Job 的自有工作进程早于 Qt 分流；不代表全部腾讯操作隔离。
+if "--tcdoc-job-worker" in sys.argv:
+    from toolbox.tcdoc.job_runtime import worker_main as _tcdoc_worker_main
+
+    sys.exit(_tcdoc_worker_main())
+
 # 固定 WebUI 只读操作工作进程先于 Qt、配置与账号初始化，仅读私有管道。
 if "--webui-isolated-worker" in sys.argv:
     from toolbox.webui.isolated_worker import main as _webui_isolated_main

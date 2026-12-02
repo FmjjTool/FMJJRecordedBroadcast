@@ -148,11 +148,19 @@ class _DocPreviewPanel(QWidget):
         self._cancel_fetch = Event()
         self._preview_width = 0
         self._image_sizes: dict[str, tuple[int, int]] = {}
+        self._image_pixels = {}
         self._resizing_images = False
-        self._preview_state = {"batch": None}
+        self._preview_state = {"batch": None, "alive": True,
+                               "fetch": self._cancel_fetch,
+                               "pixels": self._image_pixels}
         preview_state = self._preview_state
-        self.destroyed.connect(lambda *_: preview_state["batch"].cancel()
-                               if preview_state["batch"] is not None else None)
+        def retire_preview(*_):
+            preview_state["alive"] = False
+            preview_state["fetch"].set()
+            preview_state["pixels"].clear()
+            if preview_state["batch"] is not None:
+                preview_state["batch"].cancel()
+        self.destroyed.connect(retire_preview)
 
         v = QVBoxLayout(self)
         v.setContentsMargins(6, 8, 6, 6)
@@ -230,6 +238,9 @@ class _DocPreviewPanel(QWidget):
         if same and (self._pages or self._loading):
             self._doc = dict(doc)
             return
+        from gui_qt.tcdoc_image_resources import close_raster_preview
+        close_raster_preview(self)
+        self._image_pixels.clear()
         previous = getattr(self, "_preview_batch", None)
         if previous is not None:
             previous.cancel()
@@ -276,7 +287,8 @@ class _DocPreviewPanel(QWidget):
             return pages, tc_engine.collector.join_pages(pages), last, str(snap) if snap.exists() else ""
 
         def done(result, err):
-            if req != self._req or getattr(self._page_owner, "_closed", False):
+            if (not self._preview_state["alive"] or req != self._req
+                    or getattr(self._page_owner, "_closed", False)):
                 return
             self._loading = False
             self.fetch_btn.setEnabled(True)
@@ -304,6 +316,7 @@ class _DocPreviewPanel(QWidget):
         self._loading_key = key
         self._cancel_fetch = Event()
         cancel_fetch = self._cancel_fetch
+        self._preview_state["fetch"] = cancel_fetch
         self.fetch_btn.setEnabled(False)
         self.export_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
@@ -332,7 +345,8 @@ class _DocPreviewPanel(QWidget):
                         "save_error": bool(getattr(exc, "save_error", ""))}
 
         def done(result, err):
-            if req != self._req or getattr(self._page_owner, "_closed", False):
+            if (not self._preview_state["alive"] or req != self._req
+                    or getattr(self._page_owner, "_closed", False)):
                 return
             self._loading = False
             self._loading_key = ""
@@ -449,7 +463,8 @@ class _DocPreviewPanel(QWidget):
         self.text_view.verticalScrollBar().setValue(0)
 
     def _on_status(self, text: str, request: int | None = None):
-        if (self._loading and (request is None or request == self._req)
+        if (self._preview_state["alive"] and self._loading
+                and (request is None or request == self._req)
                 and self._loading_key == (self._doc or {}).get("key", "")):
             self.status.setText(f"{text}")
 
@@ -465,6 +480,14 @@ class _DocPreviewPanel(QWidget):
 
     def _render_current(self, preserve_scroll=False):
         if not self._pages:
+            from gui_qt.tcdoc_image_resources import close_raster_preview
+            close_raster_preview(self)
+            self._image_pixels.clear()
+            self._image_sizes = {}
+            previous = getattr(self, "_preview_batch", None)
+            if previous is not None:
+                previous.cancel()
+            self.text_view.clear()
             return
         pages = self._visible_pages()
         previous = getattr(self, "_preview_batch", None)
@@ -474,6 +497,7 @@ class _DocPreviewPanel(QWidget):
         self._preview_state["batch"] = batch
         doc_key = (self._doc or {}).get("key")
         self._image_sizes = {}
+        self._image_pixels.clear()
         scrollbar = self.text_view.verticalScrollBar()
         fraction = scrollbar.value() / max(1, scrollbar.maximum())
         self._preview_width = max(80, self.text_view.viewport().width() - 24)
@@ -499,6 +523,7 @@ class _DocPreviewPanel(QWidget):
                     resources[(page_index, image_index)] = self.text_view.add_pixels(url, value)
                     item = resources[(page_index, image_index)]
                     self._image_sizes[url] = (item["width"], item["height"])
+                    self._image_pixels[(page_index, image_index)] = value
                 except (ValueError, RuntimeError):
                     continue
             self.text_view.setHtml(preview_content.html_for_pages(
@@ -508,10 +533,17 @@ class _DocPreviewPanel(QWidget):
         run_bg(work, done, owner=self._page_owner)
 
     def closeEvent(self, event):
+        from gui_qt.tcdoc_image_resources import close_raster_preview
+        self._req += 1
+        self._loading = False
+        self._loading_key = ""
+        self._cancel_fetch.set()
+        close_raster_preview(self)
         batch = self._preview_state["batch"]
         if batch is not None:
             batch.cancel()
         self._resize_timer.stop()
+        self._image_pixels.clear()
         self.text_view.clear()
         super().closeEvent(event)
 
@@ -558,15 +590,11 @@ class _DocPreviewPanel(QWidget):
             self._resizing_images = False
 
     def _open_body_image(self, url):
-        for page_index, page in enumerate(self._visible_pages()):
-            for image_index, image in enumerate(page.get("images") or []):
-                try:
-                    path = preview_content.local_image_path(image)
-                except (OSError, ValueError):
-                    continue
-                if url == QUrl(f"tcdoc-original:/{page_index}/{image_index}"):
-                    QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
-                    return
+        from gui_qt.tcdoc_image_resources import show_raster_preview
+        for key, pixels in getattr(self, "_image_pixels", {}).items():
+            if url == QUrl(f"tcdoc-original:/{key[0]}/{key[1]}"):
+                show_raster_preview(self, pixels)
+                return
 
     def eventFilter(self, obj, event):
         if (obj is self.text_view.viewport() and event.type() == QEvent.Resize

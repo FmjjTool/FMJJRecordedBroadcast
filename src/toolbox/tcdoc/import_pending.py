@@ -16,6 +16,7 @@ import re
 import sqlite3
 import sys
 import threading
+import time
 from contextlib import closing, contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -32,8 +33,10 @@ from toolbox.tcdoc import bridge, comment_images, config as tc_cfg, data_protect
 from toolbox.tcdoc.import_local import (
     ALIASES, BEIJING, CHOICE_COLUMNS, MAX_IMAGE_BYTES, ImportErrorDetail, LocalImage,
     LocalImportClient, ManagedAuth, TEST_TARGET, UnknownWriteResult, field_options,
-    image_mime, install_readonly_guard, managed_cookie_reader, validate_target, weibo_key,
+    _ImageOperation, image_mime, install_readonly_guard, managed_cookie_reader, validate_target, weibo_key,
 )
+from toolbox.tcdoc.image_delivery import DeliveryBatch, MAX_IMAGES, fetch_source
+from toolbox.tcdoc.resource_guard import ResourceLimitError
 from toolbox.utils import PLATFORM_CN, sanitize_filename
 
 
@@ -412,20 +415,17 @@ def fetch_missing_images(records: list[dict], missing: list[dict], cache=None,
     if limit is not None:
         todo = todo[:limit]
     cache_dir = Path(cache) if cache else tc_cfg.data_dir() / "中间层/图片缓存"
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    batch = _CoverBatch()
 
     def one(pair):
         record, item = pair
-        return record, item, _fetch_cover(item["url"], cache_dir, timeout=12)
+        return record, item, _fetch_cover(item["url"], cache_dir, timeout=12, batch=batch)
 
     fetched = 0
-    with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
-        for record, item, path in pool.map(one, todo):
-            if path is None:
-                continue
-            try:
-                image = LocalImage.inspect(path, cache_dir)
-            except ImportErrorDetail:
+    with ThreadPoolExecutor(max_workers=min(8, max(1, int(workers)))) as pool:
+        for record, item, image in pool.map(one, todo):
+            batch.check()
+            if image is None:
                 continue
             record.setdefault("_images", []).append(image)
             gaps = record.get("missing_slots") or []
@@ -448,12 +448,15 @@ def prepare_comment_images(record: dict, *, export_root=None, cache_dir=None,
     """
     if record.get("_comment_images_prepared"):
         return
+    batch = _CoverBatch()
+    batch.check()
     record["_comment_images_prepared"] = True
     record["_comment_images"] = []
     notes: list[str] = []
     try:
         index = comment_images.find_artist_comments(
             record.get("columns") or {}, export_root=export_root, identities=identities)
+        batch.check()
         if not index.artist_comments:
             record["comment_note"] = index.reason or "本地评论中没有封茗囧菌本人评论"
             return
@@ -461,14 +464,21 @@ def prepare_comment_images(record: dict, *, export_root=None, cache_dir=None,
         media_root = Path(out_root) if out_root else tc_cfg.data_dir() / "中间层/评论区图片"
         pages: list[Path] = []
         try:
+            batch.check()
             pages = comment_images.render_index_image(index, out_root=out_root)
+            batch.check()
+        except ResourceLimitError:
+            raise
         except Exception:  # noqa: BLE001 - 生成图失败不阻断主记录
+            batch.check()
             notes.append("评论区长图生成失败")
 
         images: list[LocalImage] = []
         for page in pages:
             try:
-                images.append(LocalImage.inspect(Path(page), media_root))
+                batch.admit()
+                images.append(LocalImage.inspect(Path(page), media_root,
+                    check=batch.check, consume=batch.consume))
             except ImportErrorDetail:
                 notes.append("评论区长图无法上传")
 
@@ -477,13 +487,8 @@ def prepare_comment_images(record: dict, *, export_root=None, cache_dir=None,
         failed = 0
         seen: set[Path] = set()
         for url in urls:
-            path = _fetch_cover(url, cache, timeout=12)
-            if path is None:
-                failed += 1
-                continue
-            try:
-                image = LocalImage.inspect(path, cache)
-            except ImportErrorDetail:
+            image = _fetch_cover(url, cache, timeout=12, batch=batch)
+            if image is None:
                 failed += 1
                 continue
             if image.path in seen:
@@ -501,7 +506,11 @@ def prepare_comment_images(record: dict, *, export_root=None, cache_dir=None,
             record["comment_note"] = _join_notes(*notes)
         elif not images:
             record["comment_note"] = "没有可写入的评论区图片"
+    except ResourceLimitError:
+        batch.cancel()
+        raise
     except Exception:  # noqa: BLE001 - 评论区图片是补充项，不阻断上传
+        batch.check()
         record["_comment_images"] = []
         record["comment_note"] = "评论区图片准备失败"
 
@@ -510,55 +519,99 @@ def prepare_comment_images(record: dict, *, export_root=None, cache_dir=None,
 
 _MIME_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
              "image/bmp": ".bmp", "image/webp": ".webp"}
-_COVER_REFERERS = (("gtimg.cn", "https://y.qq.com/"), ("music.126.net", "https://music.163.com/"),
-                   ("kugou.com", "https://www.kugou.com/"), ("kuwo.cn", "https://www.kuwo.cn/"),
-                   ("sinaimg.cn", "https://weibo.com/"),
-                   ("hdslb.com", "https://www.bilibili.com/"),
-                   ("bilivideo.com", "https://www.bilibili.com/"),
-                   ("douyinpic.com", "https://www.douyin.com/"),
-                   ("kwaicdn.com", "https://www.kuaishou.com/"),
-                   ("xhscdn.com", "https://www.xiaohongshu.com/"))
+class _CoverBatch(DeliveryBatch):
+    """One caller-owned budget; capture the Job before entering its pool."""
+    def __init__(self):
+        operation = _ImageOperation()
+        super().__init__(check=operation.check)
+        self._budget_lock = threading.RLock()
+        self._attempts = 0
+
+    def admit(self, timeout=20):
+        self.check()
+        if type(timeout) not in (int, float) or not 0 < timeout <= 20:
+            raise ValueError("图片处理时限无效")
+        with self._budget_lock:
+            self.deadline = min(self.deadline, time.monotonic() + timeout)
+            self._attempts += 1
+            if self._attempts > MAX_IMAGES:
+                self.cancel()
+            self.check()
+
+    def consume(self, count):
+        with self._budget_lock:
+            super().consume(count)
 
 
-def _cover_referer(url: str) -> str:
-    host = urlsplit(url).hostname or ""
-    for key, referer in _COVER_REFERERS:
-        if host.endswith(key):
-            return referer
-    return "https://y.qq.com/"
+def _cache_root(cache):
+    root, cache = Path(tc_cfg.resource_root()), Path(cache)
+    if any(part in {".", ".."} for part in (*root.parts, *cache.parts)):
+        raise ValueError("图片缓存路径无效")
+    root, cache = root.absolute(), cache.absolute()
+    if cache not in {root / "中间层" / "图片缓存", root / "中间层" / "封面缓存"}:
+        raise ValueError("图片缓存越出允许目录")
+    return cache, root
 
 
-def _cover_path(url: str, cache: Path) -> Path | None:
-    for ext in _MIME_EXT.values():
-        path = cache / (hashlib.sha1(url.encode("utf-8")).hexdigest()[:20] + ext)
-        if path.is_file():
-            return path
+def _cover_path(url: str, cache: Path, *, batch=None) -> LocalImage | None:
+    """Legacy names are read-only candidates, never evidence of validity."""
+    batch = batch or _CoverBatch()
+    batch.check()
+    try:
+        from .image_delivery import _target
+        _target(url)
+        cache, root = _cache_root(cache)
+        names = (hashlib.sha256(url.encode("utf-8")).hexdigest(),
+                 hashlib.sha1(url.encode("utf-8")).hexdigest()[:20])
+        for name in names:
+            for ext in _MIME_EXT.values():
+                batch.check()
+                try:
+                    return LocalImage.inspect(cache / (name + ext), root,
+                        check=batch.check, consume=batch.consume)
+                except ImportErrorDetail:
+                    batch.check()
+    except (OSError, ValueError, ImportErrorDetail):
+        batch.check()
     return None
 
 
-def _fetch_cover(url: str, cache: Path, timeout: float = 20) -> Path | None:
-    """下载图片到缓存目录；失败返回 None，不输出 URL。"""
-    if not url.startswith(("https://", "http://")):
-        return None
-    cached = _cover_path(url, cache)
-    if cached:
-        return cached
+def _fetch_cover(url: str, cache: Path, timeout: float = 20, *, batch=None) -> LocalImage | None:
+    """Anonymous bounded download and no-clobber publish under full-root quota."""
+    from toolbox.media_file_guard import locked_directory
+    from . import resource_guard
+    batch = batch or _CoverBatch()
+    batch.admit(timeout)
     try:
-        import httpx
-
-        cache.mkdir(parents=True, exist_ok=True)
-        response = httpx.get(url, timeout=timeout, follow_redirects=True,
-                             headers={"User-Agent": "Mozilla/5.0",
-                                      "Referer": _cover_referer(url)})
-        response.raise_for_status()
-        content = response.content
-        if not content or len(content) > MAX_IMAGE_BYTES:
-            return None
-        ext = _MIME_EXT[image_mime(content)]
-        path = cache / (hashlib.sha1(url.encode("utf-8")).hexdigest()[:20] + ext)
-        path.write_bytes(content)
-        return path
-    except Exception:  # noqa: BLE001 - 单张封面失败按缺图处理
+        cache, root = _cache_root(cache)
+        cached = _cover_path(url, cache, batch=batch)
+        if cached is not None:
+            return cached
+        content = fetch_source(url, batch)
+        name = hashlib.sha256(url.encode("utf-8")).hexdigest()
+        image = LocalImage._from_bytes(cache / (name + ".img"), content, root, check=batch.check)
+        output = image.data if image.data is not None else content
+        path = cache / (name + _MIME_EXT[image.mime])
+        batch.check()
+        with locked_directory(root, create=True):
+            with resource_guard.reserve(len(output), root=root, check=batch.check):
+                with locked_directory(cache, create=True) as directory:
+                    try:
+                        directory.publish_bytes(path.name, output, MAX_IMAGE_BYTES)
+                    except FileExistsError:
+                        # Another caller won; only its fully revalidated bytes count.
+                        return LocalImage.inspect(path, root,
+                            check=batch.check, consume=batch.consume)
+        batch.check()
+        result = LocalImage(path, len(output), hashlib.sha256(output).hexdigest(),
+                            image.mime, media_root=root)
+        object.__setattr__(result, "_validated", True)
+        return result
+    except ResourceLimitError:
+        batch.cancel()
+        raise
+    except (OSError, ValueError, ImportErrorDetail):
+        batch.check()
         return None
 
 
@@ -568,16 +621,18 @@ def song_records_from_rows(project: Path, rows: list[dict]) -> list[dict]:
 
     project = Path(project).resolve()
     cache = tc_cfg.data_dir() / "中间层" / "封面缓存"
+    batch = _CoverBatch()
 
     def fetch(row):
         url = str(row.get("_cover_url") or "").strip()
-        return _fetch_cover(url, cache) if url else None
+        return _fetch_cover(url, cache, batch=batch) if url else None
 
     with ThreadPoolExecutor(max_workers=6) as pool:
         covers = list(pool.map(fetch, rows))
     records = []
     song_columns = bridge.song_columns()
     for row, cover in zip(rows, covers):
+        batch.check()
         columns = {name: str(row.get(name) or "") for name in song_columns}
         key = "song:" + bridge._song_title_key(columns["歌曲名称"])
         if key == "song:":
@@ -585,14 +640,7 @@ def song_records_from_rows(project: Path, rows: list[dict]) -> list[dict]:
         expected = 1 if str(row.get("_cover_url") or "").strip() else 0
         images, gaps = [], []
         if cover is not None:
-            try:
-                image = LocalImage.inspect(cover, cache)
-            except ImportErrorDetail:
-                image = None
-            if image is not None:
-                images.append(image)
-            else:
-                gaps.append(1)
+            images.append(cover)
         elif expected:
             gaps.append(1)
         records.append({

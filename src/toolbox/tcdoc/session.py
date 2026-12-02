@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import re
 import sys
+import hmac
+import json
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -64,10 +66,69 @@ def identity_snapshot() -> IdentitySnapshot:
         if mod is None:
             raise ValueError
         snapshot = IdentitySnapshot(mod.cookie_identity_snapshot(PLATFORM))
-        parse_cookie_string(snapshot.value)
+        parsed = parse_cookie_string(snapshot.value)
+        if snapshot.value and not parsed:
+            raise ValueError
         return snapshot
     except Exception:
         raise IdentityUnavailable(_LOGIN_UNAVAILABLE) from None
+
+
+def _identity_token_wire(token) -> dict:
+    """固定schema的进程内传输值；不包含票据，不落盘/日志或命令行。"""
+    if type(token) is not tuple or len(token) != 2:
+        raise IdentityUnavailable(_LOGIN_UNAVAILABLE)
+    epoch, version = token
+    if epoch is not None and (type(epoch) is not int or not 1 <= epoch <= 2 ** 63 - 1):
+        raise IdentityUnavailable(_LOGIN_UNAVAILABLE)
+    file = None
+    if version is not None:
+        if type(version) is not tuple or len(version) != 2:
+            raise IdentityUnavailable(_LOGIN_UNAVAILABLE)
+        stamp, digest = version
+        if (type(stamp) is not tuple or len(stamp) != 4
+                or any(type(item) is not int or not 0 <= item < 2 ** 128 for item in stamp)
+                or type(digest) is not bytes or len(digest) != 32):
+            raise IdentityUnavailable(_LOGIN_UNAVAILABLE)
+        file = {"stamp": list(stamp), "digest": digest.hex()}
+    return {"schema": 1, "epoch": epoch, "file": file}
+
+
+def _validate_identity_token_wire(value) -> dict:
+    if (type(value) is not dict or set(value) != {"schema", "epoch", "file"}
+            or type(value["schema"]) is not int or value["schema"] != 1):
+        raise IdentityUnavailable(_LOGIN_UNAVAILABLE)
+    epoch, file = value["epoch"], value["file"]
+    if epoch is not None and (type(epoch) is not int or not 1 <= epoch <= 2 ** 63 - 1):
+        raise IdentityUnavailable(_LOGIN_UNAVAILABLE)
+    if file is not None:
+        if (type(file) is not dict or set(file) != {"stamp", "digest"}
+                or type(file["stamp"]) is not list or len(file["stamp"]) != 4
+                or any(type(item) is not int or not 0 <= item < 2 ** 128 for item in file["stamp"])
+                or type(file["digest"]) is not str
+                or re.fullmatch(r"[0-9a-f]{64}", file["digest"]) is None):
+            raise IdentityUnavailable(_LOGIN_UNAVAILABLE)
+    # 重建，调用方随后修改其字典不会改变已比较的值。
+    return {"schema": 1, "epoch": epoch, "file": None if file is None else {
+        "stamp": list(file["stamp"]), "digest": file["digest"]}}
+
+
+def export_identity_token(snapshot: IdentitySnapshot) -> dict:
+    """仅供受控worker的stdin；不能用它覆盖管理器身份或恢复票据。"""
+    if type(snapshot) is not IdentitySnapshot:
+        raise IdentityUnavailable(_LOGIN_UNAVAILABLE)
+    return _identity_token_wire(snapshot.token)
+
+
+def verify_identity_token(snapshot: IdentitySnapshot, value) -> None:
+    if type(snapshot) is not IdentitySnapshot:
+        raise IdentityUnavailable(_LOGIN_UNAVAILABLE)
+    expected = _validate_identity_token_wire(value)
+    actual = _identity_token_wire(snapshot.token)
+    encode = lambda item: json.dumps(item, ensure_ascii=True, sort_keys=True,
+                                    separators=(",", ":")).encode("ascii")
+    if not hmac.compare_digest(encode(expected), encode(actual)):
+        raise IdentityUnavailable(_LOGIN_UNAVAILABLE)
 
 
 @contextmanager

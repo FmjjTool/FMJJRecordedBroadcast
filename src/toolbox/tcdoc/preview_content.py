@@ -75,7 +75,7 @@ def html_for_pages(pages: list[dict], max_width: int = 780, *, resources=None) -
             link = f"tcdoc-original:/{index}/{image_index - 1}"
             out.append(f'<p><a href="{link}"><img src="{src}" '
                        f'width="{shown_width}" height="{shown_height}" alt="{name}"></a></p>')
-            note = " · 点击用系统程序查看原图"
+            note = " · 点击查看受控图片预览"
             if image.get("error"):
                 note += " · " + escape(str(image["error"]))
             out.append(f"<p>{name}{note}</p>")

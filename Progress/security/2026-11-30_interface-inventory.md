@@ -2,6 +2,24 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-02（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：SEC-17 受控任务、图片交付与媒体读取（2026-12-02）
+
+本节接续下方历史批次，限定更新本轮已实施边界，历史证据保留；**SEC-17整项仍未完成**。用户已明确本地最新及本轮全部剩余开发授权，下面技术和证据缺口不记为待授权。实际22生产文件、完整接口矩阵与证据见[唯一当日日报本节](../2026-12-02_当日总结.md#sec-17-续批受控任务图片交付与媒体读取2026-12-02)。
+
+| 入口 / 实际防护位置 | 本轮实现与最终隔离证据 | 明确未覆盖 |
+| --- | --- | --- |
+| HTTP/browser → JobIdentityScope | credentialed client首业务前强制self预检、唯一空u、严格JSON及固定API外层状态；网络预检失败/失效/未知/guest零标识永久停止。独立35/35。 | 生产可信self契约表为空；require_principal仍只有定义，实际reader/writer分区未接，不能称账号持久化全部fail-closed。官方OAuth身份没有核实到Cookie self的映射。 |
+| collect_all/sync_tables/run_scheduled → job_runtime → main worker | Windows受控worker、2槽/900秒/单进程768MiB/整Job2GiB/16进程、固定IPC、独立watchdog、caller取消、状态线程/队列上限；硬失败旧scope锁存。整scope未消费预算一次性移交，父不续用/重派，根漂移在mkdir前拒绝。实际32/32。 | 仅三入口；manager/Popen/OS阻塞非绝对父返回保证；已提交本地结果可能保留，不是跨文件整体事务。 |
+| Web collect/sync → JobManager复制/终态/事件 | 同启动scope的check/effect及caller checkpoint延续至最终发布和lease退出；与既有修订/成员/正文共五类。Web29/29、预算26/26。 | 进程transport为替身，不能代替实际Windows32、完整Web或真实腾讯验收。 |
+| GUI/body/version/bridge → image_delivery → Web/clipboard/系统消费者 | 匿名受控TLS目标/逐跳白名单；workerRGBA再自编码无原元数据PNG。Qt raw pixel/默认资源拒绝、迟到回调拒绝与关闭释放，同父窗一额外dialog、剪贴板文件持续pin。新源delivery17/17、raster11/11、Qt离屏13/13及Windows13/13和附加终态/重复窗检查。 | 非完整应用GUI或原件导出验收；实际frozen/编码兼容/其它OS未验。 |
+| import_local/三补图caller → pinned read/worker/quota | 单20MiB、摘要/同句柄，转换PNG worker与64MiB生命周期额度；缓存也decode、全根预留和拒覆盖发布。缓存/comment/race按实际读块与网络共享批次输入预算，RED复现缓存漏计后修复，完整导入35/35刷新及独立预算组见最终manifest。 | 未执行真实OpenAPI写入、真实媒体/平台；协作读取预算不是OS总内存/磁盘硬quota。 |
+| proofreading.reader_media → image_probe.metadata_image / FFprobe受控runner | 图片metadata固定7键/JSON64KiB/深8/4096节点，父进程不解码；真实worker11/11。FFprobe固定程序和输入、20秒/4MiB输出、严格JSON，接线10/10、实际owned进程8/8。 | 音频mutagen仍主进程；FFprobe嵌套本地输入、原生内存/DLL来源和完整编码未闭环。缺HEIF为导入阻断/边界注入，非原生未安装环境。 |
+| resource_guard完整物理根 | DB/WAL/log/report/全部代/stage/残留均核账，加活跃峰值预留，12/12。 | DB/log等全部writer尚未接写前reserve；非OS硬quota/句柄级恶意路径交换保证。 |
+
+最终SHA与无导入AST/compile见本地_smoking/sec17_closure_20261202/final_source_manifest.json；各组重叠不累加。相关两份功能说明同步，最终虚构Qt证据位于Progress/ui/2026-12-02/sec17_*.png。没有真实凭据/配置/业务库/平台或用户实例接入；FFmpeg/FFprobe仅既有本地工具只读pin，owned Job处理隔离虚构MP4。本轮11:04:30北京时间直连fetch成功，当时本地7/远端0，随后main并行提交保留，精准本地提交不推送。
+
+仍缺可信Cookie服务器principal及实际账户存储/旧数据策略、SQLite主库/sidecar句柄级TOCTOU、跨DB/JSON/Excel/Markdown不可变generation+manifest/CAS/固定代reader整体事务、全部任务硬截止与全writer额度、音频/原生媒体边界、真实兼容/完整跨端/计划/frozen/发行隐私许可/其它OS。自动安全审核拒绝了SQLite路径保护后续只读专项（可能网络安全风险/Trusted Access for Cyber），该动作未执行且未替代重试；历史受拒清理也未重试，证据保留_smoking不入库。不能因本节局部绿色勾选SEC-17。
+
 ## 追加现行状态：SEC-17 认证响应、SQLite 附属文件与桌面像素预览（2026-12-02）
 
 本轮跨日完成，接续用户对 SEC-17 剩余接口和必要 owner/共享调用链的具体授权；Git 多档连接失败后，用户再次确认“本地最新，继续本地修改与提交”。以下限定更新历史缺口，不删除历史证据；SEC-17 整项继续未完成。生产修改为 15 个文件，全部仅用隔离源码副本及虚构数据验证。

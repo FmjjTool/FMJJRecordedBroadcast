@@ -639,6 +639,7 @@ class TcDocBridgePanel(QWidget):
         self._upload_images_total = 0
         self._image_busy = False
         self._image_temp_dir = None
+        self._image_batch = None
         self._closed = False
         self._targets_loading = False
         self._targets_pending = None
@@ -2881,6 +2882,8 @@ class TcDocBridgePanel(QWidget):
     def shutdown(self):
         self.invalidate_proofread_upload()
         self._closed = True
+        if self._image_batch is not None:
+            self._image_batch.cancel()
         self._acc_timer.stop()
         self._compare_watchdog.stop()
         self._targets_watchdog.stop()
@@ -2978,6 +2981,8 @@ class TcDocBridgePanel(QWidget):
         if self._image_busy:
             return
         self._image_busy = True
+        from toolbox.tcdoc.image_delivery import DeliveryBatch
+        batch = self._image_batch = DeliveryBatch()
         self.copy_images_btn.setEnabled(False)
         self.status.setText(f"正在准备{label}的 {len(urls)} 张图片…")
 
@@ -2985,20 +2990,28 @@ class TcDocBridgePanel(QWidget):
             return self._download_images(urls)
 
         def done(result, err):
-            if self._closed:
+            if self._closed or self._image_batch is not batch:
                 return
             self._image_busy = False
+            self._image_batch = None
             self.copy_images_btn.setEnabled(
                 any(row.get("_images") for row in self._rows)
                 and not self._busy and not self._targets_loading)
+            if batch.cancelled.is_set():
+                self.status.setText("图片处理已停止，请检查可用空间或减少图片数量后重试")
+                return
             if err:
-                self.status.setText(f"图片处理失败：{err}")
+                self.status.setText("图片处理未完成，请检查可用空间或减少图片数量后重试")
                 return
             paths, failed = result or ([], 0)
             if not paths:
                 self.status.setText("图片下载失败，未能复制")
                 return
-            self._set_image_clipboard(paths)
+            try:
+                self._set_image_clipboard(paths)
+            except (ValueError, RuntimeError):
+                self.status.setText("图片复制未完成，请重试")
+                return
             note = f"，失败 {failed} 张" if failed else ""
             self.status.setText(
                 f"已复制{label} {len(paths)} 张图片内容，可直接到腾讯文档粘贴{note}")
@@ -3011,86 +3024,26 @@ class TcDocBridgePanel(QWidget):
         run_bg(work, done, owner=self._task_owner)
 
     def _download_images(self, urls: list[str]):
-        """并发下载图片到临时目录，返回 (路径列表, 失败数)。"""
-        import mimetypes
-        import shutil
-        import tempfile
-        from concurrent.futures import ThreadPoolExecutor
-        from datetime import datetime
-        from pathlib import Path
+        """L3 delivers pinned, metadata-free PNGs and already decoded pixels."""
+        from toolbox.tcdoc.image_delivery import DeliveryBatch, prepare_copy_images
+        batch = getattr(self, "_image_batch", None) or DeliveryBatch()
+        return prepare_copy_images(urls, batch)
 
-        import httpx
-
-        if self._image_temp_dir is not None:
-            shutil.rmtree(self._image_temp_dir, ignore_errors=True)
-        root = (Path(tempfile.gettempdir()) / "fmjj_tcdoc_images"
-                / datetime.now().strftime("%Y%m%d_%H%M%S"))
-        root.mkdir(parents=True, exist_ok=True)
-        self._image_temp_dir = root
-
-        def referer(url: str) -> str:
-            host = url.lower()
-            for key, ref in (("hdslb", "https://www.bilibili.com/"),
-                             ("bilibili", "https://www.bilibili.com/"),
-                             ("sinaimg", "https://weibo.com/"),
-                             ("weibo", "https://weibo.com/"),
-                             ("douyin", "https://www.douyin.com/"),
-                             ("kuaishou", "https://www.kuaishou.com/"),
-                             ("xiaohongshu", "https://www.xiaohongshu.com/"),
-                             ("xhscdn", "https://www.xiaohongshu.com/")):
-                if key in host:
-                    return ref
-            return "https://www.bilibili.com/"
-
-        def fetch(item):
-            index, url = item
-            if not url.lower().startswith(("http://", "https://", "//")):
-                local = Path(url)
-                if not local.is_absolute():
-                    from toolbox.config_manager import get_app_root
-                    local = Path(get_app_root()) / local
-                if not local.is_file():
-                    return None
-                ext = local.suffix.lower() or ".jpg"
-                target = root / f"{index:03d}{ext}"
-                try:
-                    shutil.copyfile(local, target)
-                    return str(target)
-                except OSError:
-                    return None
-            try:
-                response = httpx.get(
-                    url, timeout=20, follow_redirects=True,
-                    headers={"User-Agent": "Mozilla/5.0", "Referer": referer(url)})
-                response.raise_for_status()
-                content_type = (response.headers.get("content-type") or "").split(";")[0].strip()
-                ext = mimetypes.guess_extension(content_type) or Path(url.split("?")[0]).suffix
-                if not ext or len(ext) > 6:
-                    ext = ".jpg"
-                if ext.lower() in (".jpe", ".jpeg"):
-                    ext = ".jpg"
-                target = root / f"{index:03d}{ext.lower()}"
-                target.write_bytes(response.content)
-                return str(target)
-            except Exception:  # noqa: BLE001 - 单张失败不影响其余图片
-                return None
-
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            results = list(pool.map(fetch, enumerate(urls, 1)))
-        paths = [path for path in results if path]
-        return paths, len(urls) - len(paths)
-
-    def _set_image_clipboard(self, paths: list[str]) -> None:
-        """文件列表写剪贴板；单张图片再附带图片数据，兼容只接收图片的目标。"""
+    def _set_image_clipboard(self, images) -> None:
+        """Only sealed use-case outputs reach native clipboard consumers."""
         from PySide6.QtCore import QMimeData, QUrl
-        from PySide6.QtGui import QImage
-
+        from toolbox.tcdoc.image_delivery import CopyImage
+        from gui_qt.tcdoc_image_resources import qimage_from_pixels
+        if (type(images) is not list or not images
+                or any(type(item) is not CopyImage for item in images)):
+            raise ValueError("图片复制结果无效")
         mime = QMimeData()
-        mime.setUrls([QUrl.fromLocalFile(path) for path in paths])
-        if len(paths) == 1:
-            image = QImage(paths[0])
-            if not image.isNull():
-                mime.setImageData(image)
+        owners = list(images)
+        mime._tcdoc_image_owners = owners
+        mime.destroyed.connect(lambda *_: owners.clear())
+        mime.setUrls([QUrl.fromLocalFile(item.path) for item in images])
+        if len(images) == 1 and images[0].pixels is not None:
+            mime.setImageData(qimage_from_pixels(images[0].pixels))
         QApplication.clipboard().setMimeData(mime)
 
     def _copy_selected_rows(self, *_args) -> None:

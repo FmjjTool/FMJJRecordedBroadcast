@@ -91,9 +91,31 @@ class PreviewBatch:
         return RasterPixels(value, lease)
 
 
+def body_resource(image, batch):
+    """Read one registered, digest-bound image through pinned NTFS handles."""
+    from .preview_content import local_image_path
+    from toolbox.media_file_guard import locked_directory
+    batch.check()
+    path = local_image_path(image)
+    data = bytearray()
+    with locked_directory(path.parent) as directory, directory.file(path.name) as stream:
+        while True:
+            batch.check()
+            chunk = stream.read(min(65536, 20 * 1024 * 1024 + 1 - len(data)))
+            if not chunk:
+                break
+            data.extend(chunk)
+            if len(data) > 20 * 1024 * 1024:
+                raise ValueError("图片预览不可用")
+    batch.check()
+    compressed = bytes(data)
+    if not compressed or hashlib.sha256(compressed).hexdigest() != path.stem:
+        raise ValueError("图片预览不可用")
+    return batch.decode(compressed, max_bytes=20 * 1024 * 1024)
+
+
 def body_resources(pages, batch):
     """Read each controlled cache file once; Qt never sees compressed bytes."""
-    from .preview_content import local_image_path
     result = {}
     selected = 0
     for page_index, page in enumerate(pages):
@@ -102,22 +124,7 @@ def body_resources(pages, batch):
             if selected > MAX_PREVIEW_IMAGES:
                 return result
             try:
-                batch.check()
-                path = local_image_path(image)
-                data = bytearray()
-                with path.open("rb") as stream:
-                    while True:
-                        batch.check()
-                        chunk = stream.read(min(65536, 20 * 1024 * 1024 + 1 - len(data)))
-                        if not chunk:
-                            break
-                        data.extend(chunk)
-                        if len(data) > 20 * 1024 * 1024:
-                            raise ValueError("图片预览不可用")
-                compressed = bytes(data)
-                if not compressed or hashlib.sha256(compressed).hexdigest() != path.stem:
-                    raise ValueError("图片预览不可用")
-                result[(page_index, image_index)] = batch.decode(compressed, max_bytes=20 * 1024 * 1024)
+                result[(page_index, image_index)] = body_resource(image, batch)
             except PreviewStopped:
                 return result
             except (OSError, ValueError):

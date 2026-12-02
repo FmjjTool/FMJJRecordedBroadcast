@@ -76,6 +76,7 @@ class RenderBudget:
         self.tables = {}
         self.operations = 0
         self.failed = False
+        self._worker_owned = False
         self._lock = threading.RLock()
 
     def reject(self):
@@ -86,18 +87,32 @@ class RenderBudget:
         if self.failed:
             self.reject()
 
-    def step(self):
+    def delegate_to_worker(self):
+        """Transfer an unused budget once; parent checks may still publish."""
         with self._lock:
             self.check()
+            if self._worker_owned or self.total or self.tables or self.operations:
+                self.reject()
+            self._worker_owned = True
+
+    def _require_local(self):
+        self.check()
+        if self._worker_owned:
+            self.reject()
+
+    def step(self):
+        with self._lock:
+            self._require_local()
             self.operations += 1
             if self.operations > MAX_RENDER_OPERATIONS:
                 self.reject()
 
     def remaining(self):
-        self.check()
-        table = self.tables.get(_RENDER_TABLE.get(), 0)
-        return min(MAX_CELL_TEXT_BYTES, MAX_RENDER_TEXT_BYTES - self.total,
-                   MAX_TABLE_TEXT_BYTES - table)
+        with self._lock:
+            self._require_local()
+            table = self.tables.get(_RENDER_TABLE.get(), 0)
+            return min(MAX_CELL_TEXT_BYTES, MAX_RENDER_TEXT_BYTES - self.total,
+                       MAX_TABLE_TEXT_BYTES - table)
 
     def charge(self, size):
         with self._lock:

@@ -117,9 +117,10 @@ def _fetch(doc_key, on_status, is_cancelled):
 
 def read_image(doc_key: str, page_id: str, image_key: str) -> tuple[bytes, str]:
     """只读取该文档/页面已经登记的图片，不接受客户端文件路径。"""
-    from toolbox.tcdoc import archive, body_images, config
+    from toolbox.tcdoc import archive, config
     from toolbox.tcdoc.browser_identity import check_active
-    from toolbox.tcdoc.image_probe import probe_image
+    from toolbox.tcdoc.image_delivery import DeliveryBatch, safe_png
+    from toolbox.tcdoc.preview_images import body_resource
 
     doc = _document(doc_key)
     page_id, image_key = str(page_id or ""), str(image_key or "")
@@ -135,15 +136,10 @@ def read_image(doc_key: str, page_id: str, image_key: str) -> tuple[bytes, str]:
     if entry is None:
         raise ValueError("图片尚未下载，请重新抓取正文")
     try:
-        target = body_images.safe_image_path(str(entry.get("path") or ""))
-        if not target.is_file() or not 0 < target.stat().st_size <= MAX_IMAGE_BYTES:
-            raise ValueError("图片不存在或大小超出预览限制")
-        with target.open("rb") as stream:
-            data = stream.read(MAX_IMAGE_BYTES + 1)
-        if len(data) > MAX_IMAGE_BYTES:
-            raise ValueError("图片大小超出预览限制")
-        mime = probe_image(data, max_bytes=MAX_IMAGE_BYTES,
-                           max_pixels=MAX_IMAGE_PIXELS, check=check_active)["mime"]
+        batch = DeliveryBatch(check_active)
+        pixels = body_resource(entry, batch)
+        data = safe_png(pixels, check=batch.check)
+        batch.check()
     except (OSError, ValueError) as exc:
         raise ValueError("本地图片不可用，请重新抓取正文后重试") from exc
-    return data, mime
+    return data, "image/png"

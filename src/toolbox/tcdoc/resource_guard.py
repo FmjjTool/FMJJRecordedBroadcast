@@ -1,7 +1,7 @@
-"""图片、正文图片与不可变版本的协作磁盘预留。
+"""腾讯文档完整物理数据根的协作磁盘预留。
 
-总额包含三棵目录的全部文件（包括遗留 part/tmp）与活跃预留。预留是
-新增峰值而非净增长，故并发写入时保守计费；不自动删除任何历史资源。
+总额包含全部代际、stage、数据库/WAL、日志、报表、图片及遗留 part/tmp。
+预留是新增峰值而非净增长，故并发写入时保守计费；不自动删除历史资源。
 锁只协调遵守本协议的 writer，不提供恶意目录替换或操作系统磁盘配额。
 """
 from __future__ import annotations
@@ -18,7 +18,6 @@ MAX_RESOURCE_BYTES = 4 * 1024 * 1024 * 1024
 MAX_RESOURCE_FILES = 200_000
 SCAN_SECONDS = 10.0
 LOCK_SECONDS = 10.0
-RESOURCE_FOLDERS = ("图片", "正文图片", "采集版本")
 _LOCK = threading.RLock()
 _PREFIX = ".tcdoc-resource-reservation-"
 
@@ -127,7 +126,7 @@ def _gate(root, check):
 def _used(root, check):
     used = count = 0
     deadline = time.monotonic() + SCAN_SECONDS
-    pending = [root / name for name in RESOURCE_FOLDERS]
+    pending = [root]
     while pending:
         check()
         if time.monotonic() >= deadline:
@@ -151,6 +150,40 @@ def _used(root, check):
                     used += info.st_size
                 else:
                     raise ResourceLimitError("采集资源文件无效")
+    return used
+
+
+def measure(root, *, check=None) -> int:
+    """只读核算完整物理数据根；不得以当前已发布代目录代替物理根。"""
+    check = check or (lambda: None)
+    root = _check_path(root, directory=True)
+    return _used(root, check)
+
+
+def _root(root):
+    if root is None:
+        from . import config
+        root = config.resource_root()
+    root = _check_path(root, directory=True)
+    root.mkdir(parents=True, exist_ok=True)
+    return _check_path(root, directory=True)
+
+
+def check_capacity(root=None, *, additional=0, check=None) -> int:
+    """核对全根实际文件、活跃预留与新增峰值；返回当前实际字节数。
+
+    此接口协调本应用 writer，不宣称阻止外部进程绕过协议直接写盘。
+    """
+    if type(additional) is not int or not 0 <= additional <= MAX_RESOURCE_BYTES:
+        raise ResourceLimitError("采集资源预留超出限制")
+    check = check or (lambda: None)
+    check()
+    root = _root(root)
+    with _gate(root, check):
+        used = _used(root, check)
+        if used + _reserved(root, check) + additional > MAX_RESOURCE_BYTES:
+            raise ResourceLimitError("腾讯文档数据总额已达到 4GiB，请手动管理历史资源")
+    check()
     return used
 
 
@@ -196,18 +229,13 @@ def reserve(peak_bytes: int, *, root=None, check=None):
         raise ResourceLimitError("采集资源预留超出限制")
     check = check or (lambda: None)
     check()
-    if root is None:
-        from . import config
-        root = config.data_dir()
-    root = _check_path(root, directory=True)
-    root.mkdir(parents=True, exist_ok=True)
-    _check_path(root, directory=True)
+    root = _root(root)
     lease = None
     lease_path = root / (_PREFIX + uuid.uuid4().hex + ".lease")
     try:
         with _gate(root, check):
             if _used(root, check) + _reserved(root, check) + peak_bytes > MAX_RESOURCE_BYTES:
-                raise ResourceLimitError("采集图片与版本资源总额已达到 4GiB，请手动管理历史资源")
+                raise ResourceLimitError("腾讯文档数据总额已达到 4GiB，请手动管理历史资源")
             lease = _open(lease_path, exclusive=True)
             if not _try_lock(lease):
                 raise ResourceLimitError("采集资源预留失败")

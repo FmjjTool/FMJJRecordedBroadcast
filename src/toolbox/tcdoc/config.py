@@ -208,9 +208,14 @@ def doc_stem(doc: dict) -> str:
     return f"{name}_{hashlib.md5(key.encode('utf-8')).hexdigest()[:6]}"
 
 
+def resource_root() -> Path:
+    """Physical Tencent data root; quota accounting never narrows to a subtree."""
+    return get_export_subdir("tcdoc")
+
+
 def data_dir() -> Path:
     """运行数据根目录：统一导出目录/腾讯文档数据。"""
-    return get_export_subdir("tcdoc")
+    return resource_root()
 
 
 def _ensure(path: Path) -> Path:
