@@ -961,7 +961,15 @@ def _snapshot_compress_inputs(items, root, work, guards, check):
             'empty_directories': tuple(empty_directories)}
 
 
-def _write_directory_zip(product, manifest, level, check):
+def _aes_zip_runtime():
+    try:
+        import pyzipper
+    except (ImportError, OSError):
+        raise SevenZipError('安全 ZIP 加密依赖不可用，未生成压缩包') from None
+    return pyzipper
+
+
+def _write_directory_zip(product, manifest, level, check, password=None):
     """Emit an exact manifest without giving a directory to a native scanner."""
     import zipfile
 
@@ -981,30 +989,226 @@ def _write_directory_zip(product, manifest, level, check):
             product.owner.api.flush(product.writer)
             product.check()
 
+    runtime = _aes_zip_runtime() if password else zipfile
+    factory = runtime.AESZipFile if password else zipfile.ZipFile
     compression = zipfile.ZIP_STORED if level == 0 else zipfile.ZIP_DEFLATED
-    with zipfile.ZipFile(ForwardWriter(), 'w', compression=compression,
-                         compresslevel=level, allowZip64=True) as archive:
+    with factory(ForwardWriter(), 'w', compression=compression,
+                 compresslevel=level, allowZip64=True) as archive:
+        if password:
+            archive.setpassword(password.encode('utf-8'))
+            archive.setencryption(runtime.WZ_AES, nbits=256, force_wz_aes_version=2)
+        info_class = archive.zipinfo_cls if password else zipfile.ZipInfo
         for name in manifest['directories']:
             check()
-            info = zipfile.ZipInfo(name + '/')
+            info = info_class(name + '/')
             info.external_attr = (stat.S_IFDIR | 0o755) << 16 | 0x10
+            info.compress_type, info.file_size = zipfile.ZIP_STORED, 0
             archive.writestr(info, b'')
         for name, member in manifest['files']:
             check()
-            info = zipfile.ZipInfo(name)
+            info = info_class(name)
             info.external_attr = (stat.S_IFREG | 0o600) << 16
             info.compress_type, info.file_size = compression, member.position
             info._compresslevel = level
             with archive.open(info, 'w', force_zip64=member.position > zipfile.ZIP64_LIMIT) as outgoing:
                 for block in member.blocks():
                     check()
-                    if outgoing.write(block) != len(block):
+                    written = outgoing.write(block)
+                    if type(written) is not int or written != len(block):
                         raise SevenZipError('ZIP 成员写入不完整')
     check()
 
 
-def _validate_directory_zip(product, manifest, check, seconds):
+def _validate_aes_zip_headers(stream, archive, entries, check):
+    """Check raw AES/ZIP64 metadata which pyzipper does not cross-check."""
+    import struct
+
+    def reject():
+        raise SevenZipError('ZIP 加密成员结构校验失败')
+
+    def read_at(offset, count, end):
+        check()
+        if offset < 0 or count < 0 or offset + count > end:
+            reject()
+        stream.seek(offset)
+        data = stream.read(count)
+        if len(data) != count:
+            reject()
+        return data
+
+    def extras(raw):
+        fields, position = {}, 0
+        while position < len(raw):
+            check()
+            if position + 4 > len(raw):
+                reject()
+            kind, size = struct.unpack_from('<2H', raw, position)
+            position += 4
+            if kind not in (0x0001, 0x9901) or kind in fields or position + size > len(raw):
+                reject()
+            fields[kind] = raw[position:position + size]
+            position += size
+        return fields
+
+    file_size = os.fstat(stream.fileno()).st_size
+    cursor, previous_end = archive.start_dir, 0
+    if archive.comment:
+        reject()
+    for info in entries:
+        central = read_at(cursor, 46, file_size)
+        if central[:4] != b'PK\x01\x02':
+            reject()
+        flags, method = struct.unpack_from('<2H', central, 8)
+        crc, packed, plain = struct.unpack_from('<3L', central, 16)
+        name_size, extra_size, comment_size, disk = struct.unpack_from('<4H', central, 28)
+        external, offset = struct.unpack_from('<2L', central, 38)
+        if (method != 99 or flags != info.flag_bits or flags & ~0x809 or flags & 9 != 9
+                or crc or disk or comment_size or info.comment or external != info.external_attr):
+            reject()
+        raw = read_at(cursor + 46, name_size + extra_size, file_size)
+        raw_name, extra = raw[:name_size], extras(raw[name_size:])
+        if not raw_name or raw_name != info.filename.encode('utf-8'):
+            reject()
+        aes = struct.pack('<H2sBH', 2, b'AE', 3, info.compress_type)
+        if extra.get(0x9901) != aes:
+            reject()
+        values = [plain, packed, offset]
+        extended = extra.get(0x0001, b'')
+        needed = sum(value == 0xffffffff for value in values)
+        if len(extended) != 8 * needed or (0x0001 in extra) != bool(needed):
+            reject()
+        position = 0
+        for index, value in enumerate(values):
+            if value == 0xffffffff:
+                values[index] = struct.unpack_from('<Q', extended, position)[0]
+                position += 8
+        plain, packed, offset = values
+        if ((plain, packed, offset) != (info.file_size, info.compress_size, info.header_offset)
+                or offset != previous_end):
+            reject()
+        cursor += 46 + name_size + extra_size
+        local = read_at(offset, 30, archive.start_dir)
+        local_flags, local_method = struct.unpack_from('<2H', local, 6)
+        local_crc, local_packed, local_plain = struct.unpack_from('<3L', local, 14)
+        local_name_size, local_extra_size = struct.unpack_from('<2H', local, 26)
+        if (local[:4] != b'PK\x03\x04' or local_flags != flags or local_method != 99
+                or local_crc or local[10:14] != central[12:16]):
+            reject()
+        local_raw = read_at(offset + 30, local_name_size + local_extra_size, archive.start_dir)
+        local_extra = extras(local_raw[local_name_size:])
+        if local_raw[:local_name_size] != raw_name or local_extra.get(0x9901) != aes:
+            reject()
+        zip64 = 0x0001 in local_extra
+        if zip64:
+            if (local_extra[0x0001] != struct.pack('<2Q', 0, 0)
+                    or (local_packed, local_plain) not in ((0, 0), (0xffffffff, 0xffffffff))):
+                reject()
+        elif local_packed or local_plain:
+            reject()
+        descriptor_at = offset + 30 + local_name_size + local_extra_size + packed
+        descriptor_size = 24 if zip64 else 16
+        descriptor = read_at(descriptor_at, descriptor_size, archive.start_dir)
+        signature, checksum, actual_packed, actual_plain = struct.unpack(
+            '<4sLQQ' if zip64 else '<4s3L', descriptor)
+        if (signature != b'PK\x07\x08' or checksum
+                or (actual_packed, actual_plain) != (packed, plain)):
+            reject()
+        previous_end = descriptor_at + descriptor_size
+    if previous_end != archive.start_dir:
+        reject()
+    check()
+
+
+def _validate_encrypted_directory_zip(product, manifest, check, seconds, password):
+    """Authenticate every AES member, including zero-length directories."""
+    from archive_safety import safe_component, zip_directory_input
+    import unicodedata
+    import zipfile
+
+    runtime = _aes_zip_runtime()
+    expected = {name + '/': (True, 0, None) for name in manifest['directories']}
+    expected.update({name: (False, member.position, member) for name, member in manifest['files']})
+    check()
+    with zip_directory_input(product.path, max_archive=MAX_FILE_BYTES,
+                             max_entries=MAX_ENTRIES, seconds=seconds) as stream:
+        with runtime.AESZipFile(stream, 'r') as archive:
+            entries = archive.infolist()
+            if not entries or len(entries) != len(expected) or len(entries) > MAX_ENTRIES:
+                raise SevenZipError('ZIP 输出成员与输入清单不一致')
+            seen, declared = set(), 0
+            for info in entries:
+                check()
+                name = info.filename
+                parts = name.rstrip('/').split('/')
+                folded = unicodedata.normalize('NFC', name.rstrip('/')).casefold()
+                if (name not in expected or folded in seen or not name or len(name) > 2048
+                        or getattr(info, 'orig_filename', name) != name or len(parts) > 32):
+                    raise SevenZipError('ZIP 输出成员名称不安全')
+                for part in parts:
+                    safe_component(part, max_length=255)
+                seen.add(folded)
+                directory, size, member = expected[name]
+                attributes = ((stat.S_IFDIR | 0o755) << 16 | 0x10 if directory
+                              else (stat.S_IFREG | 0o600) << 16)
+                if (info.is_dir() is not directory or info.file_size != size
+                        or info.external_attr != attributes or info.flag_bits & ~0x809
+                        or info.flag_bits & 9 != 9 or info.CRC
+                        or getattr(info, 'wz_aes_version', None) != 2
+                        or getattr(info, 'wz_aes_vendor_id', None) != b'AE'
+                        or getattr(info, 'wz_aes_strength', None) != 3
+                        or info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                        or not 0 <= size <= MAX_FILE_BYTES
+                        or not 28 <= info.compress_size <= MAX_FILE_BYTES
+                        or (directory and (info.compress_type != zipfile.ZIP_STORED
+                                          or info.compress_size != 28))
+                        or (info.compress_type == zipfile.ZIP_STORED and info.compress_size != size + 28)):
+                    raise SevenZipError('ZIP 输出加密、类型或大小校验失败')
+                declared += size
+                if declared > MAX_TOTAL_BYTES:
+                    raise SevenZipError('ZIP 输出总量超过安全上限')
+            _validate_aes_zip_headers(stream, archive, entries, check)
+            expanded = 0
+            for info in entries:
+                check()
+                directory, size, member = expected[info.filename]
+                digest, done = hashlib.sha256(), 0
+                with archive.open(info, pwd=password.encode('utf-8')) as incoming:
+                    # pyzipper 0.4 clips plaintext to central file_size before
+                    # returning it. One bounded sentinel byte exposes hidden
+                    # plaintext and lets real codec EOF trigger HMAC checking.
+                    if (type(getattr(incoming, '_left', None)) is not int
+                            or type(getattr(incoming, '_compress_left', None)) is not int
+                            or getattr(incoming, '_eof', None) is not False):
+                        raise SevenZipError('ZIP 加密读取接口不受支持')
+                    incoming._left = size + 1
+                    while True:
+                        check()
+                        block = incoming.read(min(65536, size - done + 1, MAX_TOTAL_BYTES - expanded + 1))
+                        if not block:
+                            break
+                        done += len(block)
+                        expanded += len(block)
+                        if done > size or expanded > MAX_TOTAL_BYTES:
+                            raise SevenZipError('ZIP 输出实际数据超过安全上限')
+                        digest.update(block)
+                    if done != size or incoming._eof is not True or incoming._compress_left != 0:
+                        raise SevenZipError('ZIP 加密成员未完整认证')
+                    if info.compress_type == zipfile.ZIP_DEFLATED:
+                        codec = getattr(incoming, '_decompressor', None)
+                        if (getattr(codec, 'eof', None) is not True
+                                or getattr(codec, 'unconsumed_tail', None) != b''
+                                or getattr(codec, 'unused_data', None) != b''):
+                            raise SevenZipError('ZIP 压缩流未完整结束')
+                if not directory and digest.digest() != member.digest.digest():
+                    raise SevenZipError('ZIP 输出成员内容不一致')
+                check()
+    check()
+
+
+def _validate_directory_zip(product, manifest, check, seconds, password=None):
     """Bound directory allocation, then verify the exact names, types and SHA."""
+    if password:
+        return _validate_encrypted_directory_zip(product, manifest, check, seconds, password)
     from archive_safety import BoundedZip
 
     check()
@@ -1044,8 +1248,9 @@ def compress(paths, out_file, fmt='7z', level=5, password=None, on_progress=None
 
     The supported native runtime rejects forward-only 7z output. That format
     and volumes fail closed. Empty directories use a manifest-only streaming
-    ZIP writer and full bounded payload verification; that branch rejects
-    passwords rather than dropping encryption. ZIP output is at most 16 GiB.
+    ZIP writer and full bounded payload verification. With a password every
+    member, including directories, uses AES-256 AE-2 and is authenticated.
+    ZIP output is at most 16 GiB.
     No pathname output or recursive
     cleanup fallback exists. Publication is a bounded no-clobber copy and may
     be visible partially; a sealed publication survives later close failure.
@@ -1090,8 +1295,6 @@ def compress(paths, out_file, fmt='7z', level=5, password=None, on_progress=None
         work.open()
         manifest = _snapshot_compress_inputs(items, root, work, guards, check)
         with_directories = bool(manifest['empty_directories'])
-        if with_directories and password:
-            raise SevenZipError('含空目录的安全 ZIP 暂不支持口令，请移除口令或空目录')
         names = [name for name, member in manifest['files']]
         data = ('\n'.join(names) + '\n').encode('utf-8')
         if len(data) > MAX_LIST_BYTES:
@@ -1104,7 +1307,10 @@ def compress(paths, out_file, fmt='7z', level=5, password=None, on_progress=None
         _progress(on_progress, 0, '正在压缩')
         work.verify_inventory()
         if with_directories:
-            _write_directory_zip(product, manifest, level, check)
+            if password:
+                _write_directory_zip(product, manifest, level, check, password=password)
+            else:
+                _write_directory_zip(product, manifest, level, check)
             written = product.position
         else:
             args = ['a', '-so', '-an', '-bso0', '-bsp0', '-bse0', '-tzip', '-r-', '-scsUTF-8',
@@ -1121,7 +1327,11 @@ def compress(paths, out_file, fmt='7z', level=5, password=None, on_progress=None
         product.seal()
         work.verify_inventory()
         if with_directories:
-            _validate_directory_zip(product, manifest, check, _remaining(deadline, stop_event))
+            if password:
+                _validate_directory_zip(product, manifest, check, _remaining(deadline, stop_event),
+                                        password=password)
+            else:
+                _validate_directory_zip(product, manifest, check, _remaining(deadline, stop_event))
             work.verify_inventory()
         output = _ExtractionTree(out.parent.parent, out.parent.name, MAX_FILE_BYTES, check,
                                  existing=True)

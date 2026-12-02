@@ -517,3 +517,12 @@ I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为�
 - ZIP恢复无口令非分卷空目录：sealed输入/目录manifest、native顺序writer、BoundedZip完整清单/类型/大小/目录零数据及文件SHA门禁后no-clobber有界复制；原native/AES保持，空目录＋口令、7z/分卷仍拒绝，compress暂无生产页面调用。
 - 原Web正向红2/3、补进度/DTO红4/13→终版107/107（含48重复卫生）；桌面80/80/20相关依赖精确绑定；空目录红0/1→45/45；现版解压32/32、原压缩27/27及写数5/5补验。组间重叠不相加；自有worker/媒体/7z均收尾、audit空。30源AST/内存compile及36证据冻结于_smoking/sec13_webrepair_20261202/final_acceptance_manifest.json，SHA-256 f647600915a82638e03397c64565d262116223a0d6378806927e012ee16e5423。
 - 非本批WIP依赖单列并保持原样，非clean-checkout全应用验收。无真实凭据/配置/媒体/平台或用户实例，全部证据留_smoking，不清理/重试受拒操作。仍缺高级格式/信任材料、真实平台/完整GUI/Web/CLI/计划/frozen/其它OS；非OS硬配额/硬抢占/原子发布，writer关闭后下载期pathname限制保留。
+
+## SEC-13 续批：空目录 ZIP 的 AES 口令（2026-12-02）
+
+- 本批仅archive_safety.py与sevenzip.py底层、netdisk说明；取代旧“空目录＋口令拒绝”状态，旧历史不改标。compress含空叶目录时支持全成员AES-256/AE-2；复用现有pyzipper0.4.0/pycryptodomex3.24.2，缺依赖/认证失败拒绝，无明文降级。
+- 逐接口：zip_directory_input同pin流在reader构造前限中央目录分配，旧BoundedZip加密拒绝不变；writer精确manifest/native受控sink；validator核raw local/central/AES/ZIP64/descriptor、目录零明文但也读EOF验HMAC、文件全SHA和实际预算。size+1与codec EOF拒绝有效HMAC下隐蔽额外明文/尾字节；取消/期限/额度/关闭/发布竞争沿原owner失败拒绝。
+- 同一正向RED0/1→GREEN1/1；最终AES/门禁68/68（含6嵌套原门禁断言）、旧目录44/44、解压32/32、原生压缩27/27、写数5/5。重叠不相加。9源AST/内存compile/快照及23份证据摘要冻结_smoking/sec13_zipaes_root_20261202/final_acceptance_manifest.json（43ee6818998a25a117210f72da41d235ed238dba49f5236b68f07bd209cf81e7），当前无非本批依赖WIP/漂移；不外推全应用。
+- 中间夹具修正与一次根因未明的正常ZIP64严格收尾拒绝全部留证，后者输出保留且无100%；后续针对与两全68同源通过，不放宽产品。写数脚本仅换行SHA差异由独立补充回执说明，未覆盖原回执。最终全部自有进程事件收尾，无真实数据/凭据/平台/用户实例操作，证据长期留_smoking不清理/入库。
+- 7z输出/分卷、原生信任/DLL、硬抢占/OS额度和既有真实环境验收仍open；Web修复writer关闭后的Path登记→下载重open/发送期身份及有界下载租约尚未闭环，本批未改jobs/server/app。ZIP名称可见、输出16GiB/非原子复制/partial；ZIP64小阈值不等于实际大容量验收。SEC-13整组[ ]保留，详见专项新节。
+- 本轮直连reset、候选代理不可达、SSH443 publickey失败，远端未验证，沿用户“本地最新”继续；只投影本批6路径正常本地提交，保留他人WIP/暂存，不push/改版/构建/tag/Release，实际哈希交付报告。

@@ -396,16 +396,22 @@ class BoundedZip:
             raise ArchiveSafetyError()
         self.check()
 
-    def __enter__(self):
+    def _open_directory(self):
+        """Pin and preflight once before any ZIP reader allocates member objects."""
         if self._used:
             raise ArchiveSafetyError()
         self._used = True
+        self._input = _ArchiveInput(self.path, self.max_archive)
+        self.stream = self._input.open()
+        self.stamp = self._input.stamp
+        self.check()
+        self._preflight_directory(self._input.size)
+
+    def __enter__(self):
+        if self._used:
+            raise ArchiveSafetyError()
         try:
-            self._input = _ArchiveInput(self.path, self.max_archive)
-            self.stream = self._input.open()
-            self.stamp = self._input.stamp
-            self.check()
-            self._preflight_directory(self._input.size)
+            self._open_directory()
             self.archive = zipfile.ZipFile(self.stream)
             entries = self.archive.infolist()
             if not entries or len(entries) > self.max_entries:
@@ -510,3 +516,23 @@ class BoundedZip:
                 self.check()
         finally:
             self._close()
+
+
+@contextmanager
+def zip_directory_input(path, *, max_archive, max_entries, seconds=60):
+    """Hold and preflight one input before another ZIP reader allocates.
+
+    This bounds central-directory allocation and input lifetime only. Callers
+    must validate member paths, encryption, sizes and every payload themselves.
+    The yielded stream is the same pinned stream used by the preflight.
+    """
+    gate = BoundedZip(path, max_archive=max_archive, max_entries=max_entries,
+                      max_member=max_archive, max_total=max_archive, max_ratio=1,
+                      seconds=seconds)
+    try:
+        gate._open_directory()
+        gate.stream.seek(0)
+        yield gate.stream
+        gate.check()
+    finally:
+        gate._close()
