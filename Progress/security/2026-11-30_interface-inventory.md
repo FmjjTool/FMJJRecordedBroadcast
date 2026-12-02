@@ -2,6 +2,14 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-02（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：SEC-17 三类caller非创建路径（2026-12-02）
+
+仅body_images、versions、image_delivery三生产文件，7个creating getter调用点改用既有EXPORT_CATEGORIES与get_export_dir_readonly。覆盖safe_image_path/collect_page_images、版本目录与资产根/默认tables.db与pages.db、prepare_copy_images。原路径保护、取消后owned cleanup、图片/索引/ZIP/NTFS发布sink及原reserve保持，不修改共享config/resource guard或DB owner。
+
+旧实际入口8/8先复现提前建根；最终同SHA正向32/32、逆序32/32，Root独立32/32。每轮6次实际Windows image worker，真实resource lease、atomic sink、只读SQLite→ZIP、NTFS source/publish/pin；坏路径/空结果/缺资源/预取消/身份/quota拒绝与原异常、owned临时清理覆盖。12源AST/无导入compile/SHA一致，Root完整diff审阅；源与红绿证据冻结 _smoking/sec17_remaining_callers_delivery_20261202/final_source_manifest.json。实际getter/browser decorator AST，scope/DOM/transport为明确虚构边界，不是完整应用或真实平台验证。
+
+仅三类caller子项，D4/SEC-17仍OPEN、12包不减；全writer、future entry/目录/metadata、DB/WAL及images._absolute等仍缺，既有有效reserve可留control lock。无OS硬配额或恶意目录/SQLite句柄专项承诺；历史受拒专项与清理未重试。只独立源码副本、config/download/logs/temp及虚构数据，无真实Cookie/账户/媒体/API/用户实例，未安装、构建或外部写入。
+
 ## 追加现行状态：SEC-17 FFprobe原生资源子包（2026-12-02）
 
 新增TCDoc专属ffprobe_process.py，reader_media仅_video委托与移除不用import；原18项固定argv、suffix/demuxer、fd单源、20秒原deadline、4MiB及strict JSON保持。owner独占目录/源/程序ExitStack pins；suspended创建→固定768MiB进程/1GiB Job/2进程限制→assign→resume，独立2槽/输出线程/watchdog。只有进程reap、整树empty、reader/watchdog停止与句柄关闭确认后释放pins/槽；pipe/native query/close/线程创建不确定均quarantine并阻后续成功，取消原异常实例保留。共享process_tree/media/subprocess模块未改。

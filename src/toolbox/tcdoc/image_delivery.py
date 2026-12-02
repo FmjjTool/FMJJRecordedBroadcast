@@ -251,8 +251,9 @@ def prepare_copy_images(values, batch, *, project_root=None):
     if project_root is None:
         from toolbox.config_manager import get_app_root
         project_root = get_app_root()
-    from . import config, resource_guard
-    root = config.resource_root()
+    from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
+    from . import resource_guard
+    root = Path(get_export_dir_readonly()) / EXPORT_CATEGORIES["tcdoc"]
     folder = root / "中间层" / "图片缓存" / "剪贴板"
     identity = uuid.uuid4().hex
     results = []
