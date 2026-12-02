@@ -1,5 +1,6 @@
 import asyncio
 import re
+from urllib.parse import parse_qs, urlsplit
 
 from ..config import DOUYIN_SEC_UID
 from ._http_safety import (
@@ -12,6 +13,8 @@ from toolbox.browser import launch as pw_launch
 # 统计有效性的最低要求：粉丝/获赞/作品至少一项有数字，否则整条记录不算成功。
 _STAT_KEYS = ("fans", "likes", "video_count")
 _SEC_UID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,256}\Z")
+_PLAYWRIGHT_PROFILE_MAX_BYTES = 1024 * 1024
+_PLAYWRIGHT_PROFILE_PATH = "/aweme/v1/web/user/profile/other/"
 
 
 def _normalized_sec_uid(value) -> str | None:
@@ -19,6 +22,40 @@ def _normalized_sec_uid(value) -> str | None:
         return None
     normalized = str(value).strip()
     return normalized if _SEC_UID_PATTERN.fullmatch(normalized) else None
+
+
+def _parse_playwright_profile_response(response, expected_sec_uid: str) -> dict:
+    """Parse only the expected same-origin profile response with bounded JSON."""
+    try:
+        url = urlsplit(response.url)
+        status = response.status
+        headers = response.headers
+        if (url.scheme != "https" or url.hostname != "www.douyin.com"
+                or url.port not in (None, 443) or url.username or url.password
+                or url.path != _PLAYWRIGHT_PROFILE_PATH
+                or parse_qs(url.query, keep_blank_values=True).get("sec_user_id") != [expected_sec_uid]
+                or type(status) is not int or status != 200
+                or not hasattr(headers, "items")):
+            raise ResponseValidationError("unexpected browser profile response")
+        content_type = next((str(value) for key, value in headers.items()
+                             if str(key).lower() == "content-type"), "")
+        if content_type.partition(";")[0].strip().lower() != "application/json":
+            raise ResponseValidationError("unexpected browser profile content type")
+        content_length = next((str(value).strip() for key, value in headers.items()
+                               if str(key).lower() == "content-length"), "")
+        if content_length:
+            if not re.fullmatch(r"[0-9]+", content_length):
+                raise ResponseValidationError("invalid browser profile content length")
+            if int(content_length) > _PLAYWRIGHT_PROFILE_MAX_BYTES:
+                raise ResponseValidationError("browser profile response exceeds size limit")
+        body = response.body()
+        if not isinstance(body, bytes) or len(body) > _PLAYWRIGHT_PROFILE_MAX_BYTES:
+            raise ResponseValidationError("browser profile response exceeds size limit")
+        return parse_json_document(body)
+    except ResponseValidationError:
+        raise
+    except Exception:
+        raise ResponseValidationError("browser profile response is invalid") from None
 
 
 def _to_int(value):
@@ -291,31 +328,36 @@ def _playwright_collect(sec_uid=None, cookie: str = "") -> dict:
         user_data = {}
 
         def on_response(response):
-            if "aweme/v1/web/user/profile/other/" in response.url:
-                try:
-                    data = response.json()
-                    if data.get("status_code") == 0 and data.get("user"):
-                        user_data.update(data["user"])
-                except Exception:
-                    pass
+            try:
+                data = _parse_playwright_profile_response(response, sec_uid)
+                if (type(data.get("status_code")) is int and data["status_code"] == 0
+                        and isinstance(data.get("user"), dict)):
+                    user_data.update(data["user"])
+            except ResponseValidationError:
+                pass
 
         page.on("response", on_response)
+        navigation_failed = False
         try:
-            page.goto(user_url, wait_until="domcontentloaded", timeout=PLAYWRIGHT_TIMEOUT)
-        except Exception:
             try:
-                page.goto(user_url, wait_until="commit", timeout=15000)
+                page.goto(user_url, wait_until="domcontentloaded", timeout=PLAYWRIGHT_TIMEOUT)
             except Exception:
+                try:
+                    page.goto(user_url, wait_until="commit", timeout=15000)
+                except Exception:
+                    navigation_failed = True
+            if not navigation_failed:
+                for _ in range(30):
+                    if user_data:
+                        break
+                    page.wait_for_timeout(500)
+        finally:
+            try:
                 context.close()
+            finally:
                 browser.close()
-                return {"platform": "douyin", "error": "page navigation failed"}
-
-        for _ in range(30):
-            if user_data:
-                break
-            page.wait_for_timeout(500)
-        context.close()
-        browser.close()
+        if navigation_failed:
+            return {"platform": "douyin", "error": "page navigation failed"}
 
         if not user_data:
             return {"platform": "douyin", "error": "未登录抖音：请在「Cookie 管理」中登录后再采集"}
