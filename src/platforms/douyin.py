@@ -458,16 +458,18 @@ class DouyinParser(PlatformBase):
     def fetch_user_posts(self, url_or_id: str, count: int = 10,
                          pause_every: int = 0, pause_secs: float = 0.0,
                          stop_check=None, on_items=None) -> list:
-        """用户作品列表。已启用的 Cookie 优先，游客 HTTP 与浏览器依次兜底。
+        """用户作品列表。存在统一管理的 Cookie 时只使用登录态。
 
         pause_every/pause_secs: 账号内部翻页限流（每抓 pause_every 条停 pause_secs 秒），
         0 = 不限流（仅保留翻页基础间隔）。
         stop_check: 返回 True 时停止翻页并保留已获取的部分（取消时断点保留）。
 
         层级（2026-09-21 Playwright 页面数据层被安全 SDK 拦死后改为 HTTP 直调优先）：
-        ① HTTP 直调 aweme/post + a_bogus 签名（Cookie 优先，游客也试一次；
-           被 Argus 风控拦截后进入冷却，后续账号直接走浏览器）
-        ② Playwright 浏览器兜底（Cookie → 游客；游客态可能缺少最新作品）
+        ① HTTP 直调 aweme/post + a_bogus 签名；
+        ② 同一身份的 Playwright 浏览器兜底。
+
+        已启用的登录态失败时不降级到游客态，避免把游客返回的旧作品
+        当作登录账号的最新作品；未配置登录态时才使用游客流程。
         """
         sec_uid = self.extract_user_id(url_or_id)
         if not sec_uid:
@@ -484,7 +486,8 @@ class DouyinParser(PlatformBase):
             cookie_str = get_cookie("douyin") or ""
         except Exception:
             cookie_str = ""
-        cookie_attempts = (cookie_str, "") if cookie_str else ("",)
+        has_managed_cookie = bool(cookie_str)
+        cookie_attempts = (cookie_str,) if has_managed_cookie else ("",)
         partial = []
         partial_keys = set()
 
@@ -548,9 +551,8 @@ class DouyinParser(PlatformBase):
                 return _partial_result()
             if results:
                 return results
-            if cookie:
-                print("[抖音] 登录态未获取到数据（可能失效或触发风控），"
-                      "回退游客态；游客态可能缺少最新作品")
+        if has_managed_cookie and not _stopped():
+            raise RuntimeError("抖音登录态未取得最新作品，请在账号与登录中重新登录")
         return _partial_result()
 
     def _fetch_user_posts_http(self, sec_uid: str, count: int, cookie_str: str = "",

@@ -63,7 +63,7 @@ def _record_from_user(user_data: dict) -> dict:
 
 
 def _sync_collect(sec_uid=None) -> dict:
-    """已启用 Cookie HTTP → 游客 HTTP → 分享接口 → 游客 Playwright。"""
+    """优先用统一管理的登录态获取精确统计，失败不降级为游客数据。"""
     def _attempt(collect_fn, **kwargs):
         try:
             return collect_fn(sec_uid, **kwargs)
@@ -81,8 +81,17 @@ def _sync_collect(sec_uid=None) -> dict:
     if cookie:
         print("[抖音采集] 使用已启用的登录态获取最新账号统计")
         cookie_result = _attempt(_http_collect, cookie=cookie)
-        if not cookie_result.get("error") and not cookie_result.get("fans_approximate"):
+        if (not cookie_result.get("error")
+                and not cookie_result.get("fans_approximate")):
             return cookie_result
+        # HTTP 直调被风控或签名链变化时，用同一 Cookie 打开临时浏览器上下文。
+        # 不能改用游客统计，否则可能把旧的公开值写成当前账号数据。
+        browser_result = _attempt(_playwright_collect, cookie=cookie)
+        if (not browser_result.get("error")
+                and not browser_result.get("fans_approximate")):
+            return browser_result
+        return {"platform": "douyin",
+                "error": "抖音登录态未取得最新账号统计，请在账号与登录中重新登录"}
 
     # 二级：登录态失败或只返回约数时，再试游客 HTTP。
     guest_result = _attempt(_http_collect, cookie="")
@@ -94,7 +103,7 @@ def _sync_collect(sec_uid=None) -> dict:
     if guest_result.get("error"):
         shared_result = _attempt(_share_collect)
 
-    # 末级：所有 HTTP 结果均无效时启动原有游客浏览器兜底。
+    # 未配置登录态时，所有游客 HTTP 结果均无效才启动游客浏览器兜底。
     browser_result = None
     candidates = (cookie_result, guest_result, shared_result)
     if not any(c and not c.get("error") for c in candidates):
@@ -184,12 +193,16 @@ def _http_collect(sec_uid=None, cookie: str = "") -> dict:
         return {"platform": "douyin", "error": str(exc)}
 
 
-def _playwright_collect(sec_uid=None) -> dict:
-    """游客态兜底：本机有 Playwright 时用无头浏览器过风控；没有则提示登录。"""
+def _playwright_collect(sec_uid=None, cookie: str = "") -> dict:
+    """在临时浏览器上下文取统计；带 Cookie 时保持同一登录身份。"""
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
         return {"platform": "douyin", "error": "未登录抖音：请在「Cookie 管理」中登录后再采集"}
+    cookie_items = []
+    if cookie:
+        from toolbox.douyin_cookie_capture import browser_cookie_items
+        cookie_items = browser_cookie_items(cookie)
 
     from ..config import BROWSER_USER_AGENT, PLAYWRIGHT_TIMEOUT
 
@@ -205,6 +218,19 @@ def _playwright_collect(sec_uid=None) -> dict:
             viewport={"width": 1920, "height": 1080},
             locale="zh-CN",
         )
+        if cookie_items:
+            try:
+                context.add_cookies(cookie_items)
+            except Exception:
+                try:
+                    context.close()
+                except Exception:
+                    pass
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+                raise RuntimeError("登录态未能注入临时浏览器") from None
         page = context.new_page()
         page.add_init_script(
             "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"

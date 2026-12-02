@@ -158,7 +158,7 @@ def _save_nick(plat: str, userid, name: str) -> None:
 
 # Cookie 名判不准、需要额外问站内接口确认登录态的平台
 # （5sing 的会话 Cookie 游客也有，只有 user/checkstatus 说得准）
-REMOTE_VERIFY_PLATFORMS = {"5sing", "acfun"}
+REMOTE_VERIFY_PLATFORMS = {"5sing", "acfun", "douyin"}
 
 
 def _kugou_lite_state() -> tuple[bool, str]:
@@ -791,7 +791,11 @@ class CookieManagerDialog(QDialog):
         dlg.resize(1100, 780)
         v = QVBoxLayout(dlg)
         v.setContentsMargins(0, 0, 0, 0)
-        hint = QLabel("  在下方页面完成登录后，点击「已获取」按钮保存 Cookie（页面已自动登录时可直接点击）"
+        capture_hint = (
+            "  在下方页面完成登录并等待验证后，点击「已获取」按钮保存 Cookie；已有登录态会自动回种"
+            if plat == "douyin" else
+            "  在下方页面完成登录后，点击「已获取」按钮保存 Cookie（页面已自动登录时可直接点击）")
+        hint = QLabel(capture_hint
                       + ("　登录态会自动向站内接口确认" if need_remote else "")
                       + (f"　{login_hint}" if login_hint else ""))
         hint.setStyleSheet("color: #555; padding: 4px; background: #ffffff;")
@@ -874,6 +878,7 @@ class CookieManagerDialog(QDialog):
         v.addWidget(bar_w)
 
         jar: dict[str, str] = {}
+        seeded_cookie_jar: dict[str, str] = {}
         # 同名不同域 Cookie（如 5sing 的会话 Cookie 可能同时挂在 5sing.kugou.com
         # 与 .kugou.com 上）：主值验证不过时逐个换着试
         jar_alt: dict[str, list[str]] = {}
@@ -882,6 +887,23 @@ class CookieManagerDialog(QDialog):
 
         def _jar_str(d: dict) -> str:
             return "; ".join(f"{k}={v}" for k, v in d.items())
+
+        def _capture_signature():
+            if plat == "douyin":
+                from toolbox.douyin_cookie_capture import cookie_capture_signature
+                return cookie_capture_signature(jar)
+            import hashlib
+            payload = repr(sorted((str(k), str(val)) for k, val in jar.items()))
+            return hashlib.sha256(payload.encode("utf-8", errors="replace")).digest()
+
+        def _capture_signature_for_seed():
+            if plat == "douyin":
+                from toolbox.douyin_cookie_capture import cookie_capture_signature
+                return cookie_capture_signature(seeded_cookie_jar)
+            import hashlib
+            payload = repr(sorted((str(k), str(val))
+                                  for k, val in seeded_cookie_jar.items()))
+            return hashlib.sha256(payload.encode("utf-8", errors="replace")).digest()
 
         def _variants():
             """捕获到的 Cookie 串候选：主值 + 同名备选（一次只换一个名）。"""
@@ -938,10 +960,12 @@ class CookieManagerDialog(QDialog):
             if not need_remote or not jar or probe["running"]:
                 return
             now = time.time()
-            sig = len(jar)
-            if not force and sig == probe["sig"] and now - probe["last"] < 5:
-                return
+            sig = _capture_signature()
+            if not force and sig == probe["sig"]:
+                if probe["ok"] is not None or now - probe["last"] < 5:
+                    return
             probe["sig"], probe["last"], probe["running"] = sig, now, True
+            probe["ok"], probe["name"], probe["best"] = None, "", ""
             candidates = list(_variants())[:4]
             _paint_cap()
 
@@ -958,6 +982,10 @@ class CookieManagerDialog(QDialog):
 
                 def done():
                     probe["running"] = False
+                    if _capture_signature() != sig:
+                        probe["ok"], probe["name"], probe["best"] = None, "", ""
+                        _remote_check(force=True)
+                        return
                     probe["ok"] = info.get("ok")
                     probe["name"] = info.get("username") or ""
                     probe["best"] = best
@@ -969,8 +997,9 @@ class CookieManagerDialog(QDialog):
         def _captured_login() -> bool:
             """本次捕获是否已经拿到登录态（供「已获取」判断要不要确认覆盖）。"""
             if plat == "douyin":
-                from toolbox.douyin_cookie_capture import has_login_cookie
-                return has_login_cookie(jar)
+                from toolbox.douyin_cookie_capture import is_verified_douyin_capture
+                return is_verified_douyin_capture(
+                    jar, probe["ok"], probe["sig"])
             if any(k in jar for k in auth_keys):
                 return True
             return need_remote and probe["ok"] is True
@@ -1303,7 +1332,7 @@ class CookieManagerDialog(QDialog):
                     # 回种到 .qq.com 会让旧票与扫码新票并存，干扰跨域登录跳转。
                     from toolbox.douyin_cookie_capture import browser_seed_cookie
                     stored = ("" if plat == "tcdoc" else browser_seed_cookie(
-                        plat, lambda: auth.load_cookies().get(plat, "")))
+                        plat, lambda: auth.get_cookie(plat)))
                     if plat == "kuaishou":
                         # 快手特例：过期的登录态票（web*_st/passToken/userId）与
                         # QQ 互联残留（pt_*/p_*/qrsig 等）回种后会同名覆盖新登录
@@ -1313,7 +1342,17 @@ class CookieManagerDialog(QDialog):
                         stored = "; ".join(
                             p.strip() for p in stored.split(";")
                             if p.strip().split("=")[0].strip() in keep)
-                    if stored:
+                    if stored and plat == "douyin":
+                        from toolbox.douyin_cookie_capture import browser_cookie_items
+                        try:
+                            seed_items = browser_cookie_items(stored)
+                        except ValueError:
+                            seed_items = []
+                        for item in seed_items:
+                            ctx.add_cookies([item])
+                            jar[item["name"]] = item["value"]
+                        seeded_cookie_jar.update(jar)
+                    elif stored:
                         from urllib.parse import urlparse
                         h = urlparse(url).hostname or ""
                         dom = "." + h.split(".", 1)[1] if h.count(".") >= 2 else h
@@ -1371,11 +1410,9 @@ class CookieManagerDialog(QDialog):
                         try:
                             captured_cookies = ctx.cookies()
                             if plat == "douyin":
-                                from toolbox.douyin_cookie_capture import capture_douyin_cookies
-                                captured_cookies = [
-                                    {"name": name, "value": value}
-                                    for name, value in capture_douyin_cookies(
-                                        captured_cookies).items()]
+                                from toolbox.douyin_cookie_capture import replace_douyin_capture_jar
+                                captured_cookies = replace_douyin_capture_jar(
+                                    jar, captured_cookies)
                             for c in captured_cookies:
                                 n, val = c.get("name"), c.get("value")
                                 if n and val:
@@ -1532,7 +1569,11 @@ class CookieManagerDialog(QDialog):
                 from toolbox.douyin_cookie_capture import save_cookie_capture
             try:
                 if plat == "douyin":
-                    save_cookie_capture(jar, auth.set_cookie)
+                    save_cookie_capture(
+                        jar, auth.set_cookie,
+                        verification_ok=probe["ok"],
+                        verification_signature=probe["sig"],
+                        initial_cookie_jar=seeded_cookie_jar)
                 else:
                     auth.set_cookie(plat, cookie_str)
                 if plat == "tcdoc":
@@ -1555,6 +1596,17 @@ class CookieManagerDialog(QDialog):
                 _info_box(QMessageBox.Warning, "无 Cookie",
                           "尚未捕获到任何 Cookie，请先在页面完成登录")
                 return
+            if plat == "douyin":
+                if probe["running"] or not _captured_login():
+                    if not probe["running"]:
+                        _remote_check(force=True)
+                    _info_box(QMessageBox.Information, "登录状态待确认",
+                              "抖音登录态尚未通过站内接口确认，请等待状态更新后再保存。")
+                    return
+                if _capture_signature() == _capture_signature_for_seed():
+                    _info_box(QMessageBox.Information, "没有新的登录数据",
+                              "当前登录状态与打开浏览器前相同，没有新的登录信息可保存；完成登录后重试。")
+                    return
             if not _captured_login():
                 # 只有用「没拿到登录态的捕获」覆盖「已存有效登录」时才确认；
                 # 其余直接保存（旧版每次都弹「仍要保存吗」，且模态弹窗会卡死）
