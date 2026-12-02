@@ -8,15 +8,16 @@ import io
 import json
 import math
 import os
-import shutil
 import tempfile
+import threading
 import time
 import uuid
 import zipfile
 from datetime import datetime
 from pathlib import Path
 from archive_safety import (ArchiveSafetyError, BoundedZip, checked_path, decode_image,
-                            identity, read_file, safe_component, unlink_owned)
+                            read_file, safe_component)
+from .archive_output import ArchiveTemporaryDirectory, archive_output_directory
 
 MAX_REPLAY_ARCHIVE_BYTES = 16 * 1024**3
 MAX_REPLAY_VIDEO_BYTES = 16 * 1024**3
@@ -43,13 +44,17 @@ CAST_TXT_TYPES = (
 )
 
 _tmp_dirs: list[str] = []
-_tmp_owners: dict[str, tuple[int, int]] = {}
+_tmp_owners: dict[str, ArchiveTemporaryDirectory] = {}
+_tmp_lock = threading.RLock()
+_tmp_preparing: set[str] = set()
+_tmp_cancelled: set[str] = set()
 
 
 def cleanup_tmp_dirs():
     """清理解析回放包时解压出的临时视频目录。"""
-    for path in list(_tmp_dirs):
-        remove_tmp_dir(path)
+    with _tmp_lock:
+        results = [remove_tmp_dir(path) for path in list(_tmp_dirs)]
+    return all(results)
 
 
 atexit.register(cleanup_tmp_dirs)
@@ -57,18 +62,23 @@ atexit.register(cleanup_tmp_dirs)
 
 def remove_tmp_dir(path):
     """停止回放时立即删除解压目录，并从退出清理列表移除。"""
-    path = os.path.abspath(os.fspath(path))
-    stamp = _tmp_owners.get(path)
-    if stamp is None or path not in _tmp_dirs:
-        return
     try:
-        if identity(checked_path(path, directory=True)) != stamp:
-            return
-        shutil.rmtree(path)
-    except (OSError, ArchiveSafetyError):
-        return
-    _tmp_owners.pop(path, None)
-    _tmp_dirs.remove(path)
+        path = os.path.abspath(os.fspath(path))
+    except (TypeError, ValueError, OSError):
+        return False
+    with _tmp_lock:
+        owner = _tmp_owners.get(path)
+        if owner is None or path not in _tmp_dirs:
+            return False
+        if path in _tmp_preparing:
+            _tmp_cancelled.add(path)
+            return False
+        if not owner.close():
+            return False
+        _tmp_owners.pop(path)
+        _tmp_dirs.remove(path)
+        _tmp_cancelled.discard(path)
+        return True
 
 
 def _archive(path):
@@ -565,10 +575,10 @@ def _merge_replay_zips(paths, out_dir):
     anchor = safe_component(first.get("nickname") or "未知主播", max_length=100)
     room = safe_component(str(first.get("roomId") or "room"), max_length=80)
     like = max((_as_int(b.get("likeCount")) for b in bundles), default=0)
-    out_dir = checked_path(out_dir, directory=True, missing=True)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    checked_path(out_dir, directory=True)
-    parent_stamp = identity(out_dir)
+    out_dir = Path(os.fspath(out_dir))
+    for component in out_dir.parts[1:] if out_dir.anchor else out_dir.parts:
+        safe_component(component, max_length=255)
+    out_dir = Path(os.path.abspath(out_dir))
     ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
     out = out_dir / f"{anchor}-{room}-合并-{ts}-{len(merged)}条.zip"
     safe_component(out.name, max_length=240)
@@ -588,10 +598,13 @@ def _merge_replay_zips(paths, out_dir):
     output_bytes = 0
     encoder = json.JSONEncoder(ensure_ascii=False, indent=1, allow_nan=False)
     for value in (bundle, merged):
+        member_bytes = 0
         for part in encoder.iterencode(value):
             check()
-            output_bytes += len(part.encode("utf-8"))
-            if output_bytes > MAX_REPLAY_MERGE_BYTES:
+            size = len(part.encode("utf-8"))
+            output_bytes += size
+            member_bytes += size
+            if member_bytes > MAX_REPLAY_JSON_BYTES or output_bytes > MAX_REPLAY_MERGE_BYTES:
                 raise ArchiveSafetyError()
     for cast in merged:
         check()
@@ -599,18 +612,11 @@ def _merge_replay_zips(paths, out_dir):
         output_bytes += len((line or "").encode("utf-8")) + 1
         if output_bytes + len(cover or b"") > MAX_REPLAY_MERGE_BYTES:
             raise ArchiveSafetyError()
-    fd, temp_name = tempfile.mkstemp(prefix=".replay-merge-", suffix=".part", dir=out_dir)
-    os.close(fd)
-    staged = Path(temp_name)
-    stamp = identity(staged)
-    try:
-        _write_zip(staged, bundle, merged, cover=cover)
-        check()
-        if identity(checked_path(out_dir, directory=True)) != parent_stamp:
-            raise ArchiveSafetyError()
-        os.link(staged, out)  # Atomic, fails when any target already exists.
-    finally:
-        unlink_owned(staged, stamp)
+    with archive_output_directory(out_dir, create=True) as directory:
+        with directory.stage(MAX_REPLAY_MERGE_BYTES + 65536, check=check) as staged:
+            _write_zip(staged, bundle, merged, cover=cover)
+            check()
+            staged.publish(out.name)
     return {"out": str(out), "total": len(all_casts), "merged": len(merged),
             "skipped": skipped, "files": len(paths)}
 
@@ -663,20 +669,36 @@ def parse_replay_file(path):
                     out["cover"] = _cover(z.read(name, limit=MAX_REPLAY_COVER_BYTES))
                     break
             if "recording.flv" in names:
-                tmp = os.path.abspath(tempfile.mkdtemp(prefix="replay_"))
-                _tmp_owners[tmp] = identity(tmp)
-                _tmp_dirs.append(tmp)  # Register before the first fallible copy.
+                with _tmp_lock:
+                    if len(_tmp_owners) >= 8:
+                        raise ArchiveSafetyError()
+                    owner = ArchiveTemporaryDirectory(tempfile.gettempdir())
+                    if not owner.open():
+                        raise ArchiveSafetyError()
+                    tmp = owner.path
+                    _tmp_owners[tmp] = owner
+                    _tmp_dirs.append(tmp)  # Register before the first fallible copy.
+                    _tmp_preparing.add(tmp)
                 vpath = os.path.join(tmp, "recording.flv")
-                with open(vpath, "xb") as f:
+                def check_copy():
+                    z.check()
+                    with _tmp_lock:
+                        if tmp in _tmp_cancelled:
+                            raise ArchiveSafetyError()
+                with owner.writer("recording.flv", MAX_REPLAY_VIDEO_BYTES, check=check_copy) as f:
                     z.copy("recording.flv", f, limit=MAX_REPLAY_VIDEO_BYTES)
-                    f.flush()
-                    os.fsync(f.fileno())
                 out["video"] = vpath
                 out["zip_dir"] = tmp
-        completed = True
-        return out
+        with _tmp_lock:
+            if tmp is not None and tmp in _tmp_cancelled:
+                raise ArchiveSafetyError()
+            _tmp_preparing.discard(tmp)
+            completed = True
+            return out
     except Exception:
         return None
     finally:
         if tmp is not None and not completed:
+            with _tmp_lock:
+                _tmp_preparing.discard(tmp)
             remove_tmp_dir(tmp)

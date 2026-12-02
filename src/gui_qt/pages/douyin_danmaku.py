@@ -174,6 +174,8 @@ class DouyinDanmakuPage(BasePage):
         self._session_casts = []        # 本场消息快照（含毫秒时间戳，用于导出回放包）
         self._replay = None             # 回放状态 dict
         self._replay_timer = None
+        self._replay_cleanup_pending = []
+        self._replay_load_generation = 0
         self._auto_stopped = False      # 因切走页面被自动断开（切回时自动重连）
         self._waiting_live = False      # 未开播/已下播（轮询开着则等开播自动接入）
         self._manual_stop = False       # 手动断开（下播后的 disconnected 不自动进入等待）
@@ -1005,11 +1007,28 @@ class DouyinDanmakuPage(BasePage):
             self.mode = "replay"
             self._apply_mode()
 
+        self._replay_load_generation += 1
+        generation = self._replay_load_generation
+        completed = False
+        handled_dirs = []
+
         def work():
             return self._parse_replay_file(path)
 
         def done(result, err=None):
-            if err or not result or not result.get("casts"):
+            nonlocal completed
+            zip_dir = result.get("zip_dir") if isinstance(result, dict) else None
+            if completed and (not zip_dir or zip_dir in handled_dirs):
+                return
+            duplicate, completed = completed, True
+            if zip_dir:
+                handled_dirs.append(zip_dir)
+            if duplicate or generation != self._replay_load_generation:
+                self._discard_replay_result(result)
+                return
+            if err or not isinstance(result, dict) or not result.get("casts"):
+                if not self._discard_replay_result(result):
+                    return
                 self.video_label.setText("回放包解析失败\n（未找到 data.json 或 casts 为空）")
                 self.app.toast("回放包解析失败", "error")
                 return
@@ -1021,6 +1040,23 @@ class DouyinDanmakuPage(BasePage):
     def _parse_replay_file(self, path):
         """解析回放包 → dict(casts/bundle/video/rec_meta/zip_dir/cover)，失败返回 None。"""
         return parse_replay_file(path)
+
+    def _discard_replay_result(self, data, *, notify=True):
+        """拒收结果只清理其临时目录，不触碰当前回放的所有者。"""
+        zip_dir = data.get("zip_dir") if isinstance(data, dict) else None
+        if not zip_dir or (self._replay and zip_dir == self._replay.get("zip_dir")):
+            return True
+        if zip_dir in self._replay_cleanup_pending:
+            return False
+        try:
+            cleaned = remove_tmp_dir(zip_dir) is True
+        except Exception:
+            cleaned = False
+        if not cleaned:
+            self._replay_cleanup_pending.append(zip_dir)
+            if notify:
+                self.app.toast("回放临时文件清理失败，请稍后重新导入", "error")
+        return cleaned
 
     @staticmethod
     def _norm_cast(c):
@@ -1051,14 +1087,17 @@ class DouyinDanmakuPage(BasePage):
 
     def _start_replay(self, data):
         """初始化回放状态并从 0 开始播放（弹幕与视频时间同步）。"""
-        self._stop_replay()
+        if self._stop_replay() is not True:
+            self._discard_replay_result(data, notify=False)
+            return False
         casts = sorted(
             (c for c in data["casts"]
              if isinstance(c, dict) and (c.get("timestamp") or c.get("ts"))),
             key=lambda c: c.get("timestamp") or c.get("ts"))
         if not casts:
-            self.app.toast("回放包中没有带时间戳的消息", "warning")
-            return
+            if self._discard_replay_result(data):
+                self.app.toast("回放包中没有带时间戳的消息", "warning")
+            return False
         first = casts[0].get("timestamp") or casts[0].get("ts")
         last = casts[-1].get("timestamp") or casts[-1].get("ts")
         self._replay = {
@@ -1298,6 +1337,7 @@ class DouyinDanmakuPage(BasePage):
 
     def _stop_replay(self):
         """退出回放模式：停定时器/视频，清理临时目录。"""
+        self._replay_load_generation += 1
         if self._replay_timer:
             self._replay_timer.stop()
             self._replay_timer = None
@@ -1307,12 +1347,27 @@ class DouyinDanmakuPage(BasePage):
         r, self._replay = self._replay, None
         if self._overlay and r:
             self._overlay.set_active(False)
-        if r and r.get("zip_dir"):
-            remove_tmp_dir(r["zip_dir"])
+        cleanup_dirs = []
+        for zip_dir in [*self._replay_cleanup_pending, (r or {}).get("zip_dir")]:
+            if zip_dir and zip_dir not in cleanup_dirs:
+                cleanup_dirs.append(zip_dir)
+        pending = []
+        for zip_dir in cleanup_dirs:
+            try:
+                cleaned = remove_tmp_dir(zip_dir) is True
+            except Exception:
+                cleaned = False
+            if not cleaned:
+                pending.append(zip_dir)
+        self._replay_cleanup_pending = pending
         self._set_replay_icon(playing=False)
         self.replay_slider.setRange(0, 0)
         self.replay_slider.setValue(0)
         self.replay_time_lbl.setText("00:00 / 00:00")
+        if pending:
+            self.app.toast("回放临时文件清理失败，请稍后重新导入", "error")
+            return False
+        return True
 
     # ======================== 右：5 块垂直 ========================
     def _build_right_panel(self, parent):

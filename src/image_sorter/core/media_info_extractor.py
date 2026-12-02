@@ -18,8 +18,7 @@ from pathlib import Path
 from datetime import datetime
 from typing import Dict, Optional
 from PIL import Image
-from archive_safety import (ArchiveSafetyError, BoundedZip, checked_path,
-                            decode_image, file_digest, identity, safe_component, unlink_owned)
+from archive_safety import ArchiveSafetyError, BoundedZip, decode_image, safe_component
 from image_sorter.constants import SIZE_UNITS, SIZE_UNIT_STEP, BITRATE_UNITS, BITRATE_UNIT_STEP
 from image_sorter.exceptions import CorruptedFileException
 from image_sorter._log import logger
@@ -390,6 +389,7 @@ class MediaInfoExtractor:
         Returns:
             PIL Image 对象，失败返回 None
         """
+        result = None
         try:
             if file_path.suffix.lower() != ".livp":
                 return None
@@ -399,37 +399,43 @@ class MediaInfoExtractor:
                 image_entry = MediaInfoExtractor._find_archive_entry(entries, LIVE_PHOTO_IMAGE_SUFFIXES)
                 if image_entry:
                     data = archive.read(image_entry, limit=MAX_LIVP_IMAGE_BYTES)
-                    image = decode_image(data, max_bytes=MAX_LIVP_IMAGE_BYTES, max_pixels=MAX_LIVP_PIXELS)
-                    try:
-                        archive.check()
-                    except BaseException:
-                        image.close()
-                        raise
-                    return image
+                    result = decode_image(data, max_bytes=MAX_LIVP_IMAGE_BYTES, max_pixels=MAX_LIVP_PIXELS)
+                    archive.check()
+                else:
+                    video_entry = MediaInfoExtractor._find_archive_entry(entries, LIVE_PHOTO_VIDEO_SUFFIXES)
+                    if video_entry:
+                        from toolbox.archive_output import ArchiveTemporaryDirectory
 
-                video_entry = MediaInfoExtractor._find_archive_entry(entries, LIVE_PHOTO_VIDEO_SUFFIXES)
-                if video_entry:
-                    temp_path = stamp = None
-                    try:
-                        suffix = Path(video_entry).suffix or ".mp4"
-                        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
-                            temp_path = Path(temp_file.name)
-                            stamp = identity(temp_path)
-                            archive.copy(video_entry, temp_file, limit=MAX_LIVP_VIDEO_BYTES)
-                            temp_file.flush()
-                            os.fsync(temp_file.fileno())
-
-                        frame = MediaInfoExtractor.extract_video_first_frame(temp_path)
-                        if frame is not None:
-                            if frame.width * frame.height > MAX_LIVP_PIXELS:
-                                frame.close()
+                        suffix = Path(video_entry).suffix.lower()
+                        name = "recording" + suffix
+                        temporary = ArchiveTemporaryDirectory(Path(tempfile.gettempdir()))
+                        try:
+                            if not temporary.open():
                                 raise ArchiveSafetyError()
+                            with temporary.writer(name, MAX_LIVP_VIDEO_BYTES, check=archive.check) as output:
+                                archive.copy(video_entry, output, limit=MAX_LIVP_VIDEO_BYTES)
+                            # The owner seals the exact written bytes before
+                            # exposing a read-pinned input to the media boundary.
                             archive.check()
-                            return frame.convert("RGB")
-                    finally:
-                        if temp_path is not None and stamp is not None:
-                            unlink_owned(temp_path, stamp)
+                            frame = MediaInfoExtractor.extract_video_first_frame(Path(temporary.path) / name)
+                            if frame is not None:
+                                try:
+                                    if frame.width * frame.height > MAX_LIVP_PIXELS:
+                                        raise ArchiveSafetyError()
+                                    result = frame.convert("RGB")
+                                    result.info.clear()
+                                finally:
+                                    frame.close()
+                            archive.check()
+                        finally:
+                            if not temporary.close():
+                                raise ArchiveSafetyError()
+            # Returning only after all contexts exit makes cleanup failures
+            # invalidate the image instead of silently returning stale success.
+            return result
         except Exception:
+            if result is not None:
+                result.close()
             logger.error("LIVP 封面格式或资源限制不安全")
 
         return None
@@ -437,8 +443,6 @@ class MediaInfoExtractor:
     @staticmethod
     def extract_live_photo_video(file_path: Path, output_path: Path) -> Optional[Path]:
         """有界提取视频；仅发布完整新文件，不覆盖已有的不同内容。"""
-        staged = stamp = published = None
-        completed = False
         try:
             if file_path.suffix.lower() != ".livp":
                 return None
@@ -453,38 +457,19 @@ class MediaInfoExtractor:
                 if output_path.suffix.lower() != video_suffix:
                     output_path = output_path.with_suffix(video_suffix)
 
-                output_path = Path(output_path).absolute()
+                output_path = Path(output_path)
                 safe_component(output_path.name, max_length=240)
-                checked_path(output_path.parent, directory=True, missing=True)
-                output_path.parent.mkdir(parents=True, exist_ok=True)
-                parent = checked_path(output_path.parent, directory=True)
-                parent_stamp = identity(parent)
-                fd, name = tempfile.mkstemp(prefix=".livp-", suffix=".part", dir=parent)
-                staged = Path(name)
-                stamp = identity(staged)
-                with os.fdopen(fd, "wb") as dst:
-                    archive.copy(video_entry, dst, limit=MAX_LIVP_VIDEO_BYTES)
-                    dst.flush()
-                    os.fsync(dst.fileno())
-                archive.check()
-                if identity(checked_path(parent, directory=True)) != parent_stamp:
-                    raise ArchiveSafetyError()
-                if output_path.exists() or output_path.is_symlink():
-                    # Repeated playback can reuse exactly the same validated cache.
-                    if file_digest(output_path, MAX_LIVP_VIDEO_BYTES) != file_digest(staged, MAX_LIVP_VIDEO_BYTES):
-                        raise ArchiveSafetyError()
-                    return output_path
-                os.link(staged, output_path)
-                published = output_path
-            completed = True
-            return output_path
+                from toolbox.archive_output import archive_output_directory
+
+                with archive_output_directory(output_path.parent, create=True) as outputs:
+                    with outputs.stage(MAX_LIVP_VIDEO_BYTES, check=archive.check) as staged:
+                        archive.copy(video_entry, staged, limit=MAX_LIVP_VIDEO_BYTES)
+                        staged.flush()
+                        archive.check()
+                        published = staged.publish(output_path.name, reuse=True)
+            return published
         except Exception:
             logger.error("LIVP 视频格式或资源限制不安全")
-        finally:
-            if published is not None and not completed:
-                unlink_owned(published, stamp)
-            if staged is not None and stamp is not None:
-                unlink_owned(staged, stamp)
 
         return None
 
