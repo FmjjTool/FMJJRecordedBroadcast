@@ -2,6 +2,18 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-02（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：SEC-17 CLI snapshot manifest（2026-12-02）
+
+本批仅接入 import_pending.main --snapshot 的本地清单落盘；D4/C1/D1与SEC-17保持未完成，已知剩余12包。
+
+| 实际接口与边界 | 实现/隔离验收 | 保留限制 |
+| --- | --- | --- |
+| main --snapshot → _snapshot_manifest_path → make_manifest → _write_snapshot_manifest → revision._atomic_output | 现有只读canonical根、专用中间层范围，producer前及writer前验证；PureWindowsPath设备名/穿越/链接/目录拒绝。逐chunk JSONEncoder继承实际128MiB sink、全根预留、fsync/replace保旧。实际main同套RED 21/25失败→GREEN25/25、零skip。 | producer/读取/认证/上传为虚构边界，不执行真实DB/API；不是全CLI/全writer/OSquota或抗恶意路径交换保证。 |
+
+覆盖非默认配置根与原格式/回执、坏路径零producer和零业务写、真实hardlink/junction、设备名、额度及实际128MiB上限、write/fsync/replace/编码失败保旧、生成后及chunk内身份/取消原对象。后期错误用例断言确实触达指定原生故障边界，未把早拒当作通过。SQLite/auth为0；urllib3导入的_has_ipv6触发1次socket创建尝试，审计在创建前拒绝，无对外请求；不能报告审计网络计数0。
+
+Root复核70个原有顶层定义（除main）AST未变，1生产+4关键依赖AST/无导入compile与字节SHA冻结于_smoking/sec17_cli_manifest_20261202/final_source_manifest.json。config_manager是已测精确共享WIP，不冒称clean-checkout全应用验收。子任务一次清理自有8路径/2191文件/575428519B，保留最终红绿源码、脚本与证据；不动他人活动文件或受拒专项。
+
 ## 追加现行状态：SEC-17 修订成员硬截止与主体契约核对（2026-12-02）
 
 本批仅闭合修订／成员四公开调用链的受管进程硬截止；D3、C1、D1 与 SEC-17 整体仍开放，已知剩余 12 包。
