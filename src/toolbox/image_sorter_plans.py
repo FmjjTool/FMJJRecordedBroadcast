@@ -51,7 +51,10 @@ def _trim(table, ttl):
     for key in list(table):
         item = table[key]
         age = now - item['created']
-        if not item.get('running') and age > (_RECEIPT_TTL if item.get('receipt') else ttl):
+        if (not item.get('running') and not item.get('undo_claim')
+                and age > (_RECEIPT_TTL if item.get('receipt') else ttl)):
+            if table is _PLANS and item.get('action')=='undo':
+                _release_undo(item,consumed=False)
             del table[key]
 
 
@@ -300,11 +303,13 @@ def _target_state(settings, name, *, allow_builtin=False,allow_missing=False):
 
 
 def plan(raw, *, is_cancelled=None, on_progress=None):
-    payload(raw, {'action','refs','target','name','new_name','options'}, {'action'})
+    payload(raw, {'action','refs','target','name','new_name','options','original_plan_id'}, {'action'})
     action=raw['action']
-    if type(action) is not str or action not in {'copy','move','delete','rename','output','folder_create','folder_rename','folder_archive'}:
+    if type(action) is not str or action not in {'copy','move','delete','rename','output','folder_create','folder_rename','folder_archive','undo'}:
         raise ValueError('媒体操作不正确')
     budget=guard.Budget(is_cancelled,on_progress)
+    if action=='undo':
+        return _plan_undo(raw,budget)
     with context() as ctx:
         settings=ctx['settings']
         folder=action.startswith('folder_')
@@ -398,7 +403,7 @@ def receipt(token):
         if item is None:
             raise ValueError('计划已过期或服务已重启；请先核对目录，勿自动重试')
         if item.get('receipt') is not None:
-            return copy.deepcopy(item['receipt'])
+            return _public_receipt(token,item)
         return {'plan_id':token,'status':'running' if item.get('running') else 'ready','ok':0,'failed':0,'items':[],
                 'summary':'操作正在执行，请等待实际回执' if item.get('running') else '计划尚未执行'}
 
@@ -436,6 +441,227 @@ def _open_execution(stored,stack,budget):
         stored['created_target']=True
         destination=acquire(target['base'],target['name'],True)
     return destination
+
+
+def _capture_undo(stored,destination,stack,budget,observed):
+    """Capture inverse authority before the original execution leases close.
+
+    Moved files remain owned by their original native pin. Reopening the new
+    pathname would both lose that authority and conflict with deny-delete
+    sharing, so all post-effect content checks use the retained file owner.
+    """
+    directories,owners,keys=[],[],{}
+    def directory(base,folder,owner):
+        key=(os.path.normcase(base),folder.casefold())
+        if key not in keys:
+            keys[key]=len(directories);owners.append(owner)
+            directories.append({'base':base,'folder':folder,'root_identity':owner.root_identity,
+                'state':{'identity':owner.directory_snapshot()['identity'],'names':owner.names(guard.MAX_ENTRIES)}})
+        return keys[key]
+    def endpoint(base,folder,name,namespace_owner,file_owner,snapshot):
+        index=directory(base,folder,namespace_owner)
+        if snapshot is None:
+            if name.casefold() in {value.casefold() for value in namespace_owner.names(guard.MAX_ENTRIES)}:
+                raise ValueError('原媒体位置未核实为空')
+            current=None
+        else:
+            current=file_owner.snapshot(name,expected=guard.meta(snapshot))
+            digest=guard.digest(file_owner,name,current,budget)
+            if digest!=snapshot['sha256']:
+                raise ValueError('媒体写后内容未核实')
+            current=dict(guard.meta(current),sha256=digest)
+        return {'directory':index,'name':name,'snapshot':current}
+    action=stored['action'];retained=action in {'copy','output'}
+    proof={'revision':stored['revision'],'action':action,'directories':directories,'rows':[]}
+    for row,actual,file_owner in observed:
+        budget.check();folder=row['rel'].rpartition('/')[0];source=row['owner']
+        original=endpoint(row['base'],folder,row['name'],source,source,row['snapshot'] if retained else None)
+        target=stored['target']
+        current=endpoint(target['base'] if target else row['base'],target['name'] if target else folder,
+            row['target_name'],destination if target else source,file_owner,actual)
+        proof['rows'].append({'ref':row['ref'],'name':row['target_name'],
+            'target_name':row['target_name'] if retained else row['name'],
+            'current':current,'original':original})
+    if retained:
+        base=stored['target']['base']
+        owner=stack.enter_context(recording_directory(base))
+        proof['work_directory']=directory(base,'',owner)
+    for descriptor,owner in zip(directories,owners):
+        guard.namespace(owner,descriptor['state'],root_identity=descriptor['root_identity'])
+    return proof
+
+
+def _release_undo(stored,*,consumed):
+    # Caller holds _LOCK. Expiry and a proven no-effect attempt may release a
+    # claim; any possible effect permanently consumes the original authority.
+    original=_PLANS.get(stored.get('original_plan_id'))
+    if (original is not None and original.get('undo_claim')==stored.get('claim')
+            and original.get('undo_version')==stored.get('original_version')):
+        original.pop('undo_claim',None);original.pop('undo_plan_id',None)
+        original['undo_version']+=1
+        if consumed:
+            original['undo_consumed']=True
+
+
+def _undo_info(stored):
+    if stored.get('action')=='undo':
+        return None
+    if stored.get('undo_consumed'):
+        return {'available':False,'state':'consumed','reason':'文件撤销已产生或可能产生变化；请核对回执，不能再次撤销。'}
+    if stored.get('undo_claim'):
+        child=_PLANS.get(stored.get('undo_plan_id'))
+        state='running' if child and child.get('running') else 'planned'
+        return {'available':False,'state':state,'reason':'此回执已有文件撤销计划，请完成该计划或等待计划过期。'}
+    if stored.get('receipt',{}).get('status')!='completed' or not stored.get('_undo_proof'):
+        return {'available':False,'state':'unavailable','reason':'仅本次服务中带完整文件证据的成功回执可预览文件撤销；目录操作与历史回执暂不支持。'}
+    return {'available':True,'state':'available','reason':'仅撤销文件变化；MD5 分类记录保留，已创建的分类目录保留。'}
+
+
+def _public_receipt(token,stored):
+    result=copy.deepcopy(stored['receipt'])
+    undo=_undo_info(stored)
+    if undo is not None:
+        result['undo']=undo
+    return result
+
+
+def _open_undo(proof,stack,budget):
+    """Pin and preflight the complete inverse batch before any effect."""
+    owners=[]
+    for descriptor in proof['directories']:
+        budget.check()
+        owner=stack.enter_context(recording_directory(descriptor['base'],descriptor['folder'],write=True))
+        guard.namespace(owner,descriptor['state'],root_identity=descriptor['root_identity'])
+        owners.append(owner)
+    for row in proof['rows']:
+        for endpoint in (row['original'],row['current']):
+            budget.check();owner=owners[endpoint['directory']];name=endpoint['name'];expected=endpoint['snapshot']
+            if expected is None:
+                if name.casefold() in {value.casefold() for value in owner.names(guard.MAX_ENTRIES)}:
+                    raise ValueError('原媒体位置已被占用，文件撤销不会覆盖')
+            else:
+                current=owner.snapshot(name,expected=guard.meta(expected))
+                if guard.digest(owner,name,current,budget)!=expected['sha256']:
+                    raise ValueError('媒体版本与原回执不一致，已拒绝文件撤销')
+        current=owners[row['current']['directory']]
+        target=owners[proof['work_directory'] if proof['action'] in {'copy','output'} else row['original']['directory']]
+        if current.root_identity[0]!=target.root_identity[0]:
+            raise ValueError('文件撤销目前仅支持同一 NTFS 卷')
+    for descriptor,owner in zip(proof['directories'],owners):
+        guard.namespace(owner,descriptor['state'],root_identity=descriptor['root_identity'])
+    budget.check()
+    return owners
+
+
+def _plan_undo(raw,budget):
+    payload(raw,{'action','original_plan_id'},{'action','original_plan_id'})
+    original_id=raw['original_plan_id']
+    if type(original_id) is not str or _TOKEN.fullmatch(original_id) is None:
+        raise ValueError('原回执标识不正确')
+    with _LOCK:
+        _trim(_PLANS,_TTL);original=_PLANS.get(original_id)
+        if (original is None or original.get('running') or original.get('action')=='undo'
+                or original.get('receipt',{}).get('status')!='completed'
+                or not original.get('_undo_proof') or original.get('undo_consumed')
+                or original.get('undo_claim')):
+            raise ValueError('此回执不能新建文件撤销计划；请核对原回执或已有撤销计划')
+        claim=secrets.token_hex(16);original['undo_claim']=claim
+        original['undo_version']=original.get('undo_version',0)+1
+        version=original['undo_version'];proof=copy.deepcopy(original['_undo_proof'])
+    stored={'revision':proof['revision'],'action':'undo','original_plan_id':original_id,
+        'claim':claim,'original_version':version,'proof':proof,'rows':[]}
+    try:
+        with context() as ctx:
+            if ctx['revision']!=proof['revision']:
+                raise ValueError('媒体设置已经变化，请核对原操作')
+            with ExitStack() as stack:
+                owners=_open_undo(proof,stack,budget)
+                recovery=None
+                if proof['action'] in {'copy','output'}:
+                    recovery=guard.leaf('撤销恢复-'+secrets.token_hex(12))
+                    root_owner=owners[proof['work_directory']]
+                    if recovery.casefold() in {value.casefold() for value in root_owner.names(guard.MAX_ENTRIES)}:
+                        raise ValueError('恢复目录名称冲突，请重新预览')
+                stored['recovery_dir']=recovery
+                visible=[{'ref':row['ref'],'name':row['name'],'target_name':row['target_name'],
+                    'target':recovery or '原目录'} for row in proof['rows']]
+                stored['rows']=visible
+                token=_put(_PLANS,stored)
+                with _LOCK:
+                    original['undo_plan_id']=token
+        return {'plan_id':token,'expires_in':_TTL,'action':'undo','count':len(visible),'items':visible,
+            'original_plan_id':original_id,'recovery_dir':recovery,'classification_records':'retained_unproven',
+            'summary':'待确认文件撤销；移动、删除及改名恢复原位置，复制和另存产物移入专用恢复目录。MD5 分类记录与已创建目录保留。'}
+    except Exception:
+        with _LOCK:
+            _release_undo(stored,consumed=False)
+        raise
+
+
+def _execute_undo(token,stored,budget):
+    proof=stored['proof'];rows=proof['rows'];effect=False;possible=False
+    result={'plan_id':token,'action':'undo','original_plan_id':stored['original_plan_id'],
+        'status':'rejected','ok':0,'failed':0,'items':[],'classification_records':'retained_unproven'}
+    try:
+        with context() as ctx:
+            if ctx['revision']!=stored['revision']:
+                raise ValueError('媒体设置已经变化，请重新核对原回执')
+            with ExitStack() as stack:
+                owners=_open_undo(proof,stack,budget)
+                recovery=None
+                if stored['recovery_dir']:
+                    root_owner=owners[proof['work_directory']];budget.check();possible=True
+                    actual=guard.create_folder(root_owner,stored['recovery_dir']);effect=True
+                    result['recovery_dir']=stored['recovery_dir']
+                    descriptor=proof['directories'][proof['work_directory']]
+                    recovery=stack.enter_context(recording_directory(descriptor['base'],stored['recovery_dir'],write=True))
+                    if recovery.directory_snapshot()['identity']!=actual['identity'] or recovery.names(guard.MAX_ENTRIES):
+                        raise RecordingPartialError({'recovery_created':True,'verified':False})
+                for index,row in enumerate(rows):
+                    budget.report(index,len(rows),'执行已确认的文件撤销')
+                    current=row['current'];owner=owners[current['directory']]
+                    target=recovery or owners[row['original']['directory']]
+                    item={key:row[key] for key in ('ref','name','target_name')}
+                    item.update(status='uncertain',verified=False,classified_recorded=False)
+                    result['items'].append(item);possible=True
+                    try:
+                        actual=guard.move_file(owner,current['name'],current['snapshot'],target,row['target_name'],budget)
+                        effect=True
+                        # The moved file is still pinned by owner. Validate that
+                        # pin and both namespace effects before releasing it.
+                        verified=owner.snapshot(row['target_name'],expected=guard.meta(actual))
+                        if (guard.digest(owner,row['target_name'],verified,budget)!=current['snapshot']['sha256']
+                                or current['name'].casefold() in {name.casefold() for name in owner.names(guard.MAX_ENTRIES)}
+                                or row['target_name'] not in target.names(guard.MAX_ENTRIES)):
+                            raise RecordingPartialError({'moved':True,'verified':False})
+                        item.update(status='completed',verified=True)
+                    except RecordingPartialError as exc:
+                        item['effect']=exc.receipt
+                        raise
+        result['status']='completed'
+    except (guard.Cancelled,media.MediaCancelled):
+        result['status']='partial' if effect else 'uncertain' if possible else 'cancelled'
+        result['reason']='文件撤销已取消，请核对逐项回执'
+    except RecordingPartialError as exc:
+        possible=True;result['status']='uncertain'
+        result['reason']='文件或恢复目录可能已变化，写后核对未完成；不能再次撤销'
+        result['effect']=exc.receipt
+    except Exception as exc:
+        result['status']='partial' if effect else 'uncertain' if possible else 'rejected'
+        result['reason']=str(exc) if isinstance(exc,ValueError) else '文件撤销未完成，请核对实际回执'
+    finally:
+        attempted={item['ref'] for item in result['items']}
+        for row in rows:
+            if row['ref'] not in attempted:
+                result['items'].append({key:row[key] for key in ('ref','name','target_name')}|
+                    {'status':'not_attempted','verified':False,'classified_recorded':False})
+        result['ok']=sum(item['status']=='completed' and item.get('verified') for item in result['items'])
+        result['failed']=len(rows)-result['ok'];result['can_repreview']=not (effect or possible)
+        result['summary']=f'文件撤销实际完成 {result["ok"]} 项，未完成 {result["failed"]} 项；MD5 分类记录保留。状态 {result["status"]}'
+        with _LOCK:
+            _release_undo(stored,consumed=effect or possible)
+            stored['running']=False;stored['receipt']=copy.deepcopy(result)
+    return result
 
 
 def _folder_effect(stored,budget):
@@ -480,8 +706,16 @@ def execute(raw, *, is_cancelled=None, on_progress=None):
             raise ValueError('计划已过期，请核对目录后重新预览')
         if stored.get('running') or stored.get('receipt'):
             raise ValueError('此计划已提交；请查看原计划回执，不要重复执行')
+        if stored['action']=='undo':
+            original=_PLANS.get(stored['original_plan_id'])
+            if (original is None or original.get('undo_claim')!=stored['claim']
+                    or original.get('undo_version')!=stored['original_version']
+                    or original.get('undo_consumed')):
+                raise ValueError('文件撤销授权已变化，请核对原回执')
         stored['running']=True
     budget=guard.Budget(is_cancelled,on_progress)
+    if stored['action']=='undo':
+        return _execute_undo(token,stored,budget)
     rows=stored['rows']
     result={'plan_id':token,'status':'rejected','ok':0,'failed':0,'items':[]}
     effect=False
@@ -505,6 +739,7 @@ def execute(raw, *, is_cancelled=None, on_progress=None):
                            if stored['action']!='rename' else None)
                     destination=_open_execution(stored,stack,budget)
                     effect=bool(stored.get('created_target'))
+                    observed=[]
                     for index,row in enumerate(rows):
                         budget.report(index,len(rows),'执行已确认的媒体操作')
                         owner=row['owner']
@@ -530,6 +765,8 @@ def execute(raw, *, is_cancelled=None, on_progress=None):
                             effect=True
                             item.update(status='completed',verified=True)
                             result['items'].append(item)
+                            observed.append((row,dict(guard.meta(actual),sha256=actual.get('sha256',row['snapshot']['sha256'])),
+                                destination if stored['action'] in {'copy','output'} else owner))
                             if cache is not None:
                                 # Another save is not the same content as its source.
                                 value=row['md5']
@@ -548,6 +785,13 @@ def execute(raw, *, is_cancelled=None, on_progress=None):
                                 item['status']='failed'
                                 result['items'].append(item)
                             raise
+                    try:
+                        stored['_undo_proof']=_capture_undo(stored,destination,stack,budget,observed)
+                    except Exception:
+                        # A file success is not inverse authority. If any final
+                        # proof cannot be retained under these leases, disable
+                        # undo without fabricating a post-lease observation.
+                        stored.pop('_undo_proof',None)
         result['status']='completed'
     except (guard.Cancelled,media.MediaCancelled):
         result['status']='partial' if effect else 'cancelled'
@@ -605,7 +849,7 @@ def execute(raw, *, is_cancelled=None, on_progress=None):
     with _LOCK:
         stored['running']=False
         stored['receipt']=copy.deepcopy(result)
-    return result
+        return _public_receipt(token,stored)
 
 
 def save_settings(raw):

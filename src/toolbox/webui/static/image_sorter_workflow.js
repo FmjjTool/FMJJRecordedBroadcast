@@ -50,9 +50,10 @@
       var content = h('div', {}, h('p', {}, p.summary || '请核对以下媒体操作范围。'), h('p', {}, '共 ' + p.count + ' 项；计划约五分钟内有效。执行后以逐项回执为准；同名文件不会覆盖。'));
       var list = h('ul', { class: 'is-plan-items' });
       (p.items || []).forEach(function (r) { list.appendChild(h('li', {}, (r.name || '分类目录') + ' → ' + (r.target ? r.target + '/' : '') + (r.target_name || r.name || ''))); }); content.appendChild(list);
-      var effects = { copy: '复制后源文件保留。', move: '移动后源文件离开原目录。', delete: '媒体移入工作目录的「删除」目录，可从该目录找回。', rename: '在源目录重命名媒体。', output: '生成新的媒体文件；不覆盖源文件。LIVP 和多帧 GIF 不另存静态图。', folder_create: '创建分类子目录。', folder_rename: '重命名分类目录，并核对同源设置。', folder_archive: '分类目录连同内容移入隐藏归档，可由本机人工恢复；不会永久删除。' };
+      var effects = { copy: '复制后源文件保留。', move: '移动后源文件离开原目录。', delete: '媒体移入工作目录的「删除」目录，可从该目录找回。', rename: '在源目录重命名媒体。', output: '生成新的媒体文件；不覆盖源文件。LIVP 和多帧 GIF 不另存静态图。', folder_create: '创建分类子目录。', folder_rename: '重命名分类目录，并核对同源设置。', folder_archive: '分类目录连同内容移入隐藏归档，可由本机人工恢复；不会永久删除。', undo: '移动、删除和改名恢复到空缺的原位置；复制和另存产物移入工作目录中的专用恢复目录。MD5 分类记录与已创建的分类目录保留。发生或可能发生变化后，不能再次撤销。' };
       content.appendChild(h('p', {}, effects[p.action] || '请核对操作范围。'));
-      dialogBox('确认媒体计划', content, '执行计划', function () { if (s.plan !== p || locked()) return; s.plan = null; submit('execute', '/api/image-sorter/execute', { plan_id: p.plan_id, confirmed: true }, { planId: p.plan_id }); }, ['move', 'delete', 'rename', 'folder_rename', 'folder_archive'].indexOf(p.action) >= 0);
+      if (p.action === 'undo' && p.recovery_dir) content.appendChild(h('p', {}, '本次专用恢复目录：' + p.recovery_dir + '。文件仍保留在此目录，可人工核对。'));
+      dialogBox(p.action === 'undo' ? '确认文件撤销' : '确认媒体计划', content, p.action === 'undo' ? '执行文件撤销' : '执行计划', function () { if (s.plan !== p || locked()) return; s.plan = null; submit('execute', '/api/image-sorter/execute', { plan_id: p.plan_id, confirmed: true }, { planId: p.plan_id }); }, ['move', 'delete', 'rename', 'folder_rename', 'folder_archive', 'undo'].indexOf(p.action) >= 0);
     }
     function acceptResult(a, result, job) {
       if (!result || (a.kind === 'scan' && (!Array.isArray(result.items) || !result.scan_id)) || (a.kind === 'plan' && (!result.plan_id || !result.action || !Array.isArray(result.items))) || (a.kind === 'md5' && !Array.isArray(result.refs)) || (a.kind === 'duplicates' && !Array.isArray(result.groups))) { s.message = '任务结果未核实；请核对原任务记录后重试读取。'; return; }
@@ -94,6 +95,7 @@
       api('/api/image-sorter/receipt?plan_id=' + encodeURIComponent(a.planId)).then(function (data) {
         if (s.activity !== a) return; if (!data || data.plan_id !== a.planId || ['completed','partial','cancelled','rejected','uncertain'].indexOf(data.status) < 0) throw new Error('回执格式未核实');
         s.receipt = data; s.activity = null; s.selected.clear(); s.scan = null; s.items = []; s.analysis = null; s.plan = null; s.message = '执行已结束，请核对逐项回执；继续操作前重新扫描。';
+        if (data.action === 'undo') s.message = data.can_repreview === true ? '文件撤销未产生变化；核对回执后可重新预览，原执行计划不会重复提交。' : '文件撤销已结束，请核对逐项回执与恢复目录；MD5 分类记录保留，不能再次撤销。';
         s.data = null; s.draft = null; s.targets = null; s.folder = ''; s.review = false; refresh();
       }).catch(function () { if (s.activity !== a) return; a.receiptPending = true; s.message = '执行回执暂不可读，结果未核实；请重试读取，页面不会重复执行。'; refresh(); }).finally(function () { a.reading = false; });
     }
@@ -122,7 +124,22 @@
       receiptHost.replaceChildren(); var r = s.receipt; if (!r) return;
       var labels = { completed: '已完成', partial: '部分完成', cancelled: '已取消', rejected: '已拒绝', uncertain: '结果未核实', failed: '失败', not_attempted: '未执行' };
       var card = h('section', { class: 'card is-receipt', 'data-is': 'receipt', 'data-plan-id': r.plan_id }, h('div', { class: 'row-title' }, '实际执行回执'), h('p', {}, labels[r.status] + ' · 已核实完成 ' + r.ok + ' 项，未完成 ' + r.failed + ' 项'), r.reason ? h('p', {}, r.reason) : null);
-      (r.items || []).forEach(function (row) { card.appendChild(h('p', { class: 'small' }, (row.name || '分类目录') + (row.target_name ? ' → ' + row.target_name : '') + '：' + (labels[row.status] || '待核对') + (row.verified ? '，写后已核实' : '，写后未核实') + (row.classified_recorded === false ? '，分类记录未写入' : ''))); });
+      (r.items || []).forEach(function (row) { card.appendChild(h('p', { class: 'small' }, (row.name || '分类目录') + (row.target_name ? ' → ' + row.target_name : '') + '：' + (labels[row.status] || '待核对') + (row.verified ? '，写后已核实' : '，写后未核实') + (r.action !== 'undo' && row.classified_recorded === false ? '，分类记录未写入' : ''))); });
+      function undoButton(label, originalId) {
+        var previewUndo = button(label, function () { if (s.receipt === r && !locked() && !s.plan) requestPlan({ action: 'undo', original_plan_id: originalId }); }, '', 'undo-preview');
+        previewUndo.disabled = locked() || !!s.plan; card.appendChild(h('div', { class: 'toolbar' }, previewUndo));
+      }
+      if (r.action === 'undo') {
+        card.appendChild(h('p', { class: 'small' }, '本次仅撤销文件变化；MD5 分类记录和已创建的分类目录保留。'));
+        if (r.recovery_dir) card.appendChild(h('p', { class: 'small' }, '产物恢复目录：' + r.recovery_dir + '。文件保留，可人工核对。'));
+        if (r.can_repreview === true && r.original_plan_id) {
+          card.appendChild(h('p', { class: 'small' }, '未产生文件或目录变化；可重新预览文件撤销，原执行计划不会再次提交。'));
+          undoButton('重新预览文件撤销', r.original_plan_id);
+        } else card.appendChild(h('p', { class: 'small' }, '已发生或可能发生变化，不能再次撤销；请以本回执和实际目录为准。'));
+      } else if (r.undo) {
+        card.appendChild(h('p', { class: 'small' }, r.undo.reason || '文件撤销仅在本次服务的完整成功回执上可用。'));
+        if (r.undo.available === true) undoButton('预览文件撤销', r.plan_id);
+      }
       receiptHost.appendChild(card);
     }
     function refreshTargets(folder) {

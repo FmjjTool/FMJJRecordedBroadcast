@@ -194,6 +194,8 @@ def session(cache_root, *, check=lambda: None):
     from toolbox.native_media_directory import locked_directory
     from toolbox.recording_file_store import _lifetime_lock
     connection = None
+    checkpoint_ready = False
+    settlement_error = '媒体记录整理未完成，已停止后续处理；请核对实际回执'
     with ExitStack() as stack:
         directory = stack.enter_context(locked_directory(cache_root, create=True))
         info, _ = directory.native.info(directory.handle)
@@ -230,6 +232,7 @@ def session(cache_root, *, check=lambda: None):
                 connection.execute(sql)
             _validate(connection)
             connection.commit()
+            checkpoint_ready = True
             denied = {sqlite3.SQLITE_ATTACH, sqlite3.SQLITE_DETACH,
                       sqlite3.SQLITE_CREATE_TRIGGER, sqlite3.SQLITE_CREATE_VTABLE,
                       sqlite3.SQLITE_ALTER_TABLE, sqlite3.SQLITE_DROP_TABLE,
@@ -240,17 +243,39 @@ def session(cache_root, *, check=lambda: None):
             yield Cache(connection, check)
             check()
             connection.commit()
-            for handle in pins:
-                current, _ = directory.native.info(handle)
-                if current.size_high << 32 | current.size_low > MAX_DATABASE:
-                    raise ValueError('媒体缓存超过大小预算')
         except (sqlite3.Error, OSError) as exc:
             raise ValueError('媒体缓存不可用，已停止处理；请核对实际回执') from exc
         finally:
             if connection is not None:
-                if connection.in_transaction:
-                    connection.rollback()
-                connection.close()
+                try:
+                    # A mark can already be committed when the caller cancels
+                    # or fails. Settle that connection under the original pins;
+                    # a cancelled business callback must not abort this cleanup.
+                    connection.set_progress_handler(None, 0)
+                    if connection.in_transaction:
+                        connection.rollback()
+                    if checkpoint_ready:
+                        for handle in pins:
+                            current, _ = directory.native.info(handle)
+                            if current.size_high << 32 | current.size_low > MAX_DATABASE:
+                                raise ValueError('媒体缓存超过大小预算')
+                        status = connection.execute('PRAGMA main.wal_checkpoint(TRUNCATE)').fetchone()
+                        if (type(status) is not tuple or len(status) != 3
+                                or any(type(value) is not int for value in status)
+                                or status != (0, 0, 0)):
+                            raise ValueError(settlement_error)
+                        for index, handle in enumerate(pins):
+                            current, _ = directory.native.info(handle)
+                            size = current.size_high << 32 | current.size_low
+                            if size > MAX_DATABASE or (index == 1 and size):
+                                raise ValueError(settlement_error)
+                except (sqlite3.Error, OSError) as exc:
+                    raise ValueError(settlement_error) from exc
+                finally:
+                    try:
+                        connection.close()
+                    except (sqlite3.Error, OSError) as exc:
+                        raise ValueError(settlement_error) from exc
 
 
 def _interrupted(check):

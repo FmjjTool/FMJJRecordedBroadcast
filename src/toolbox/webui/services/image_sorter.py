@@ -48,7 +48,7 @@ class ImageSorterService:
         return api.metadata(ref)
 
     def plan(self, raw):
-        api.validate_payload(raw,{'action','refs','target','name','new_name','options'},{'action'})
+        api.validate_payload(raw,{'action','refs','target','name','new_name','options','original_plan_id'},{'action'})
         raw=copy.deepcopy(raw)
         return self._job('image_sorter_plan',lambda cancel,progress:
             api.plan(raw,is_cancelled=cancel,on_progress=progress))
