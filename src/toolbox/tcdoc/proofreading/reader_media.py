@@ -116,11 +116,11 @@ def _video(path, check):
     if not demuxer:
         return None, "unsupported", "该媒体封装尚无受限探测适配；未执行附件"
     command = [executable, "-v", "error", "-max_alloc", "67108864", "-probesize", "8388608",
-               "-analyzeduration", "5000000", "-protocol_whitelist", "file", "-f", demuxer,
+               "-analyzeduration", "5000000", "-protocol_whitelist", "fd", "-f", demuxer,
                "-print_format", "json", "-show_entries",
                "format=format_name,duration,size,bit_rate:format_tags=title,artist,album,date,comment:"
                "stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,duration,bit_rate,sample_rate,channels:stream_tags=title,language",
-               str(path)]
+               "fd:"]
     from toolbox.media_file_guard import locked_directory
     from toolbox.media_runtime import media_process_environment
     from toolbox.media_stream_process import pinned_media_executable
@@ -131,12 +131,13 @@ def _video(path, check):
             raise MediaError("媒体元数据读取超时（20 秒），未执行转码")
         return False
     try:
-        with locked_directory(path.parent) as directory, directory.file(path.name):
+        with locked_directory(path.parent) as directory, directory.file(path.name) as source:
+            source.seek(0)
             with pinned_media_executable(executable, probe=True) as verified:
                 command[0] = verified
                 checkpoint()
                 result = run(command, timeout=deadline - time.monotonic(),
-                    env=media_process_environment(), cancel=checkpoint,
+                    env=media_process_environment(), cancel=checkpoint, stdin_file=source,
                     stderr=subprocess.DEVNULL, check=True, max_output_bytes=4 * 1024 * 1024)
         checkpoint()
         value = _video_payload(result.stdout, checkpoint)

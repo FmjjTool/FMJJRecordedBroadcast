@@ -2,6 +2,16 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-02（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：SEC-17 FFprobe 单源句柄输入（2026-12-02）
+
+本节取代历史“FFprobe仅限制网络、仍可打开嵌套本地路径”的现行状态。D6仅完成标准libavformat IO单源约束，**SEC-17整项仍未完成**；原生解析漏洞、OS文件/网络沙箱、内存与DLL/发布者信任不在本批结论内。
+
+- 实际执行边界：reader_media._video在本地NTFS原生只读目录/文件pin范围内新开source并seek(0)，仅把同一已打开常规文件作为stdin交给FFprobe；固定URL为fd:、protocol_whitelist为fd，不含媒体pathname、不传任意-fd、无file/pathname回退。原固定demuxer/entries、程序pin、环境、20秒合作预算、4MiB输出及严格JSON保留。
+- 共享runner默认关闭stdin_file，仅接受精确FileIO或BufferedReader及其精确FileIO raw，验证已打开/readable/not writable/seekable/regular；与任何非None input互斥。保留shell=False/close_fds/挂起→Job→恢复/树回收，runner不seek或关闭caller流。Python rb不能证明native句柄只读、缓冲逻辑offset可不同；此reader实际新开原生只读源且seek0，不把通用参数校验冒称OS访问控制。
+- 证据：旧reader合同RED及旧runner未知参数RED保留；runner36/36（34行为及2项限制诊断），旧默认同组10/10，独立真实FFprobe14/14。含>8MiB尾moov MP4/MOV、AVI/MKV/AMR、实际read_media/read_file、fd0 seek、根/嵌套file/http/https/concat白名单拒绝、fd:3拒绝、4MiB输出超限/8MiB对照、pin及post-Popen取消/超时。独立27个owned PID退出、Job成员确认、audit空；runner21个owned直接child及真实孙进程结束、源SHA不变。各组重叠不相加。
+- 复核：9种固定demuxer官方8.0完整主源码与通用IO复核未发现标准IO具体绕过；该源码不是本机开发commit，未穷举所有codec/第三方/DV helper。15源码及依赖AST/无导入compile、精确SHA与最终报告冻结于_smoking/sec17_fd_20261202/final_source_manifest.json。runner=6543eb4eeb11f18c7d4101e81a9e9467711e5961fdc5f4bacbcb6faac122d6c4；reader=e8a1e13ad79ea08af0313edb8c561313511c1b7f1ef61c824795a5f3632043a9。本机ffprobe SHA914e635de2360e124f9520f990bbdf3de04b021bff1b07f64867a957b4d3fffe，仅作本机能力证据，非publisher信任证明。
+- 已知剩余13→12包：开发5（D1账户分区/旧数据、D2跨文件generation事务、D3全部入口硬截止、D4全writer写前额度、D7原生资源/信任）、外部主体契约1、验收5、受拒专项1。SQLite句柄TOCTOU后续只读专项仍因自动安全审核拒绝而未重试；不是待用户授权。本批只用精确源码副本与虚构媒体，不接真实Cookie/配置/数据或网络、不启停用户实例；证据保留_smoking不入库，历史受拒操作不重试。
+
 ## 追加现行状态：SEC-17 音频标签受控隔离（2026-12-02）
 
 本节仅取代下方历史批次中“音频Mutagen仍在主进程”的现行状态；其余历史证据及限制保留，**SEC-17整项仍未完成**。新增audio_probe，reader_media实际音频入口和main最早分流接入；共享music标签实现、图片适配器和其它调用不改。
