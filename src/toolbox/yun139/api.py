@@ -20,8 +20,11 @@
 from __future__ import annotations
 
 import hashlib
+import math
+import re
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
@@ -81,6 +84,89 @@ class Yun139Error(RuntimeError):
     def is_auth(self) -> bool:
         text = str(self.message)
         return any(hint in text for hint in _AUTH_HINTS)
+
+
+class Yun139ParseChangedError(Yun139Error):
+    category = 'ParseChanged'
+
+    def __init__(self):
+        super().__init__(-1, '移动云盘列表响应结构已变化，已停止', '/file/list')
+
+
+def _list_id(value, *, root=False):
+    if root and value == '/':
+        return value
+    if (not isinstance(value, str) or not 0 < len(value) <= 1024
+            or value != value.strip() or value in ('.', '..')
+            or '/' in value or '\\' in value
+            or any(ord(c) < 32 or 127 <= ord(c) < 160 for c in value)):
+        raise Yun139ParseChangedError()
+    return value
+
+
+def _list_time(value):
+    if value is None or value == '':
+        return ''
+    number = value
+    if isinstance(value, str):
+        if value.isascii() and value.isdecimal() and len(value) <= 15:
+            number = int(value)
+        else:
+            # 原生 ISO（含本地时间、Z、时区及小数秒），不接受任意文本。
+            if not re.fullmatch(
+                    r'\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}:\d{2}'
+                    r'(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?)?',
+                    value, re.ASCII):
+                raise Yun139ParseChangedError()
+            try:
+                datetime.fromisoformat(value.replace('Z', '+00:00'))
+            except ValueError:
+                raise Yun139ParseChangedError() from None
+            return value
+    if (type(number) not in (int, float) or not 0 <= number <= 253402300799999
+            or not math.isfinite(number)):
+        raise Yun139ParseChangedError()
+    try:
+        # 避免以年份猜单位，也不依赖 Windows C 时间库的可表示范围。
+        epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+        epoch + (timedelta(seconds=number) if number <= 253402300799
+                 else timedelta(milliseconds=number))
+    except (ValueError, OverflowError, OSError):
+        raise Yun139ParseChangedError() from None
+    return value
+
+
+def _list_entry(item, parent_file_id=None):
+    if not isinstance(item, dict) or item.get('type') not in ('file', 'folder'):
+        raise Yun139ParseChangedError()
+    file_key = _list_id(item.get('fileId'))
+    if file_key == parent_file_id:
+        raise Yun139ParseChangedError()
+    name = item.get('name')
+    if (not isinstance(name, str) or not 0 < len(name) <= 255 or not name.strip()
+            or name in ('.', '..') or '/' in name or '\\' in name
+            or any(ord(c) < 32 or 127 <= ord(c) < 160 for c in name)):
+        raise Yun139ParseChangedError()
+    if 'parentFileId' in item:
+        parent = _list_id(item['parentFileId'], root=True)
+        if parent == file_key or (parent_file_id is not None and parent != parent_file_id):
+            raise Yun139ParseChangedError()
+    is_dir = item['type'] == 'folder'
+    size = item.get('size')
+    if size is None and is_dir:
+        size = 0
+    elif (isinstance(size, str) and size.isascii() and size.isdecimal()
+          and len(size) <= 19):
+        size = int(size)
+    if type(size) is not int or not 0 <= size <= 2 ** 63 - 1:
+        raise Yun139ParseChangedError()
+    updated = _list_time(item.get('updatedAt'))
+    created = _list_time(item.get('createdAt'))
+    return {
+        'file_name': name, 'fid': file_key, 'download_id': file_key,
+        'dir': is_dir, 'size': 0 if is_dir else size,
+        'updated_at': updated if updated != '' else created,
+    }
 
 
 class Yun139Client:
@@ -182,26 +268,58 @@ class Yun139Client:
 
     def iter_dir(self, file_id: str = "/", page_size: int = 100):
         """逐页列出一个目录的子项；调用方可边翻页边展示。"""
+        file_id = _list_id('/' if file_id is None or file_id == '' else file_id, root=True)
         guard = PageGuard(page_size, maximum=100)
         cursors = set()
+        seen_ids = set()
         cursor = None
         while True:
             data = self._post("/file/list", {
                 "pageInfo": {"pageSize": page_size, "pageCursor": cursor},
                 "orderBy": "updated_at", "orderDirection": "DESC",
-                "parentFileId": file_id or "/",
+                "parentFileId": file_id,
                 "imageThumbnailStyleList": ["Small", "Large"],
             }, timeout=guard.timeout(TIMEOUT))
+            if not isinstance(data, dict):
+                raise Yun139ParseChangedError()
             batch = data.get('items')
-            guard.take(batch)
-            if batch:
-                yield batch
-            cursor = (data.get("pageInfo") or {}).get("nextPageCursor")
-            if not cursor or not batch:
+            if not isinstance(batch, list) or len(batch) > page_size:
+                raise Yun139ParseChangedError()
+            page_ids = set()
+            checked_batch = []
+            for item in batch:
+                entry = _list_entry(item, file_id)
+                if entry['fid'] in page_ids or entry['fid'] in seen_ids:
+                    raise Yun139ParseChangedError()
+                page_ids.add(entry['fid'])
+                # 保留原生字段；统一大小类型，供上传完成确认等原始列表消费者使用。
+                checked_batch.append({**item, 'size': 0 if item.get('size') is None
+                                       else int(item['size'])})
+            info = data.get('pageInfo', {})
+            if not isinstance(info, dict):
+                raise Yun139ParseChangedError()
+            if ('pageSize' in info and (type(info['pageSize']) is not int
+                                        or info['pageSize'] != page_size)):
+                raise Yun139ParseChangedError()
+            if 'pageCursor' in info and info['pageCursor'] != cursor:
+                raise Yun139ParseChangedError()
+            next_cursor = info.get('nextPageCursor')
+            if next_cursor is not None and next_cursor != '':
+                if (not isinstance(next_cursor, str) or len(next_cursor) > 4096
+                        or next_cursor != next_cursor.strip() or next_cursor in cursors
+                        or any(ord(c) < 32 or 127 <= ord(c) < 160 for c in next_cursor)
+                        or not batch):
+                    raise Yun139ParseChangedError()
+            # 所有条目与分页元信息先验证，任何坏页均不暴露合法前缀。
+            guard.take(checked_batch)
+            seen_ids.update(page_ids)
+            if next_cursor:
+                cursors.add(next_cursor)
+            if checked_batch:
+                yield checked_batch
+            if not next_cursor:
                 break
-            if not isinstance(cursor, str) or len(cursor) > 4096 or cursor in cursors:
-                raise Yun139Error(-1, '列表游标停滞或异常，已停止')
-            cursors.add(cursor)
+            cursor = next_cursor
 
     def list_dir(self, file_id: str = "/") -> list[dict]:
         return [item for batch in self.iter_dir(file_id) for item in batch]
@@ -209,24 +327,11 @@ class Yun139Client:
     @staticmethod
     def _entry(item: dict) -> dict:
         """下载页使用的统一结构；`fid` 与 `download_id` 都是 fileId。"""
-        is_dir = item.get("type") == "folder"
-        try:
-            size = int(item.get("size") or 0)
-        except (TypeError, ValueError):
-            size = 0
-        file_key = str(item.get("fileId") or "")
-        return {
-            "file_name": str(item.get("name") or ""),
-            "fid": file_key,
-            "download_id": file_key,
-            "dir": is_dir,
-            "size": 0 if is_dir else size,
-            "updated_at": item.get("updatedAt") or item.get("createdAt") or "",
-        }
+        return _list_entry(item)
 
     def iter_entries(self, file_id: str = "/", page_size: int = 100):
         """逐页产出下载页统一结构，首分页返回后即可渲染。"""
-        for batch in self.iter_dir(file_id or "/", page_size):
+        for batch in self.iter_dir(file_id, page_size):
             yield [self._entry(item) for item in batch]
 
     def list_entries(self, file_id: str = "/") -> list[dict]:

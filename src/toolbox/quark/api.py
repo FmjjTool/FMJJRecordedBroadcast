@@ -45,7 +45,8 @@ from pathlib import Path
 
 import requests
 from toolbox.netdisk_http import (NetdiskSession, NetdiskHTTPError, PageGuard,
-                                 upload_guard, validate_remote_dir as checked_remote_dir)
+                                 upload_guard, load_json_object,
+                                 validate_remote_dir as checked_remote_dir)
 from toolbox.netdisk_progress import UploadProgress
 
 from .config import SHARE_EXPIRED_TYPE
@@ -68,6 +69,12 @@ TIMEOUT = 60
 PART_TIMEOUT = 300
 
 _AUTH_HINTS = ("未登录", "登录", "token", "授权", "认证")
+# Web schema 1 keeps ticket ciphertext in the existing ResumeHandle writer only
+# (config/quark_backup.db/resume). Legacy plaintext is never migrated or replaced.
+_WEB_SEAL_PREFIX = 'dpapi:fmjj-quark-web:v1:'
+_WEB_SEAL_LIMIT = 128 * 1024
+_WEB_SEAL_OVERHEAD = 4096
+_WEB_SEAL_ERROR = '网页上传断点加密保护不可用或校验失败，已保留并停止'
 
 
 class _Sha1StateReader:
@@ -163,6 +170,58 @@ class QuarkError(RuntimeError):
     def is_auth(self) -> bool:
         text = str(self.message).lower()
         return any(hint in text for hint in _AUTH_HINTS)
+
+
+def _web_resume_dpapi(data: bytes, entropy: bytes, *, decrypt: bool) -> bytes:
+    """只用当前 Windows 用户 DPAPI；无文件、密钥副本或明文回退。"""
+    from ctypes import wintypes
+    limit = _WEB_SEAL_LIMIT + _WEB_SEAL_OVERHEAD
+    input_limit = limit if decrypt is True else _WEB_SEAL_LIMIT
+    if (sys.platform != 'win32' or type(decrypt) is not bool
+            or type(data) is not bytes or not 0 < len(data) <= input_limit
+            or type(entropy) is not bytes or not 0 < len(entropy) <= 1024):
+        raise QuarkError(-1, _WEB_SEAL_ERROR)
+
+    class Blob(ctypes.Structure):
+        _fields_ = [('size', wintypes.DWORD), ('data', ctypes.POINTER(ctypes.c_ubyte))]
+
+    source_buffer = (ctypes.c_ubyte * len(data)).from_buffer_copy(data)
+    entropy_buffer = (ctypes.c_ubyte * len(entropy)).from_buffer_copy(entropy)
+    source, extra = Blob(len(data), source_buffer), Blob(len(entropy), entropy_buffer)
+    output, kernel, completed = Blob(), None, False
+    try:
+        # LOAD_LIBRARY_SEARCH_SYSTEM32，不从 cwd 或应用目录加载同名 DLL。
+        crypt = ctypes.WinDLL('crypt32.dll', use_last_error=True, winmode=0x00000800)
+        kernel = ctypes.WinDLL('kernel32.dll', use_last_error=True, winmode=0x00000800)
+        operation = crypt.CryptUnprotectData if decrypt else crypt.CryptProtectData
+        operation.argtypes = [ctypes.POINTER(Blob), ctypes.c_void_p, ctypes.POINTER(Blob),
+                              ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(Blob)]
+        operation.restype = wintypes.BOOL
+        kernel.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel.LocalFree.restype = ctypes.c_void_p
+        if not operation(ctypes.byref(source), None, ctypes.byref(extra),
+                         None, None, 1, ctypes.byref(output)):  # UI_FORBIDDEN，绝不 LOCAL_MACHINE。
+            raise QuarkError(-1, _WEB_SEAL_ERROR)
+        maximum = _WEB_SEAL_LIMIT if decrypt else limit
+        if not output.data or not 0 < output.size <= maximum:
+            raise QuarkError(-1, _WEB_SEAL_ERROR)
+        result = ctypes.string_at(output.data, output.size)
+        completed = True
+        return result
+    except Exception:
+        raise QuarkError(-1, _WEB_SEAL_ERROR) from None
+    finally:
+        try:
+            ctypes.memset(source_buffer, 0, len(source_buffer))
+            ctypes.memset(entropy_buffer, 0, len(entropy_buffer))
+            if output.data and kernel is not None:
+                if 0 < output.size <= limit:
+                    ctypes.memset(output.data, 0, output.size)
+                released = kernel.LocalFree(output.data) is None
+                if completed and not released:
+                    raise ValueError('native release failed')
+        except Exception:
+            raise QuarkError(-1, _WEB_SEAL_ERROR) from None
 
 
 def _mime_of(path: Path) -> str:
@@ -268,14 +327,107 @@ class QuarkClient:
 
     # ==================== 目录 ====================
 
+    @staticmethod
+    def _list_id(value) -> str:
+        if type(value) is int and 0 <= value <= 2 ** 63 - 1:
+            value = str(value)
+        if (not isinstance(value, str) or not 0 < len(value) <= 1024
+                or any(not (ch.isascii() and (ch.isalnum() or ch in '-_')) for ch in value)):
+            raise QuarkError(-1, '列表文件标识异常，已停止')
+        return value
+
+    @staticmethod
+    def _list_number(value) -> int:
+        if (isinstance(value, str) and value.isascii() and value.isdecimal()
+                and len(value) <= 19):
+            value = int(value)
+        if type(value) is not int or not 0 <= value <= 2 ** 63 - 1:
+            raise QuarkError(-1, '列表数值字段异常，已停止')
+        return value
+
+    @classmethod
+    def _checked_list_item(cls, item: dict, parent_fid: str | None = None) -> dict:
+        """校验原始列表入口，统一平台合法的布尔/整数字段表示。"""
+        if not isinstance(item, dict):
+            raise QuarkError(-1, '列表条目结构异常，已停止')
+        fid = cls._list_id(item.get('fid'))
+        if fid == '0' or fid == parent_fid:
+            raise QuarkError(-1, '列表子项与请求目录不一致，已停止')
+        if 'pdir_fid' in item:
+            claimed_parent = cls._list_id(item['pdir_fid'])
+            if claimed_parent == fid or parent_fid is not None and claimed_parent != parent_fid:
+                raise QuarkError(-1, '列表条目不属于请求目录，已停止')
+        name, directory = item.get('file_name'), item.get('dir')
+        if (not isinstance(name, str) or not 0 < len(name) <= 1024
+                or name in ('.', '..') or '/' in name or '\\' in name
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)):
+            raise QuarkError(-1, '列表文件名异常，已停止')
+        if type(directory) is bool:
+            pass
+        elif type(directory) is int and directory in (0, 1):
+            directory = directory == 1
+        elif type(directory) is str and directory in ('0', '1'):
+            directory = directory == '1'
+        else:
+            raise QuarkError(-1, '列表目录类型异常，已停止')
+        size = cls._list_number(item.get('size', 0 if directory else None))
+        for key in ('updated_at', 'created_at'):
+            value = item.get(key)
+            if value is None or type(value) is str and value == '':
+                continue
+            if type(value) is int or (isinstance(value, str) and value.isascii()
+                                     and value.isdecimal()):
+                from datetime import datetime, timedelta, timezone
+                stamp = cls._list_number(value)
+                if stamp > 253402300799999:
+                    raise QuarkError(-1, '列表时间字段超出范围，已停止')
+                # 支持秒与毫秒纪元值，并用整数运算确认其处于 datetime 范围。
+                epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+                epoch + (timedelta(seconds=stamp) if stamp <= 253402300799
+                         else timedelta(milliseconds=stamp))
+            elif isinstance(value, str) and len(value) <= 64:
+                from datetime import datetime
+                import re
+                pattern = (r'[0-9]{4}-[0-9]{2}-[0-9]{2}'
+                           r'(?:[T ][0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,6})?)?'
+                           r'(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?)?')
+                try:
+                    if not re.fullmatch(pattern, value):
+                        raise ValueError('time format')
+                    datetime.fromisoformat(value.replace('Z', '+00:00'))
+                except ValueError:
+                    raise QuarkError(-1, '列表时间字段异常，已停止') from None
+            else:
+                raise QuarkError(-1, '列表时间字段异常，已停止')
+        return {**item, 'fid': fid, 'file_name': name, 'dir': directory, 'size': size}
+
+    @classmethod
+    def _list_metadata(cls, payload: dict, data: dict, page: int, size: int):
+        totals = set()
+        for parent in (payload, data):
+            if 'metadata' in parent and not isinstance(parent['metadata'], dict):
+                raise QuarkError(-1, '列表分页结构异常，已停止')
+        for holder in (payload.get('metadata', {}), data.get('metadata', {}), data):
+            for key, expected in (('_page', page), ('_size', size)):
+                if key in holder and cls._list_number(holder[key]) != expected:
+                    raise QuarkError(-1, '列表分页位置不一致，已停止')
+            if '_total' in holder:
+                totals.add(cls._list_number(holder['_total']))
+        if len(totals) > 1:
+            raise QuarkError(-1, '列表分页总数不一致，已停止')
+        return next(iter(totals)) if totals else None
+
     def iter_dir(self, fid: str = "0", page_size: int = 100):
         """逐页列出一个目录的直接子项；调用方可边翻页边展示。"""
         guard = PageGuard(page_size, maximum=100)
+        fid = '0' if type(fid) is str and fid in ('', '/', '0') else self._list_id(fid)
         page = 1
         fetched = 0
+        known_total = None
+        seen_ids = set()
         while True:
             payload = self._request("GET", "/file/sort", timeout=guard.timeout(TIMEOUT), params={
-                "pdir_fid": fid or "0",
+                "pdir_fid": fid,
                 "_page": page,
                 "_size": page_size,
                 "_fetch_total": 1,
@@ -283,24 +435,31 @@ class QuarkClient:
                 "fetch_risk_file_name": 1,
                 "_sort": "file_type:asc,updated_at:desc",
             })
-            data = payload.get('data')
+            data = payload.get('data') if isinstance(payload, dict) else None
             if not isinstance(data, dict):
                 raise QuarkError(-1, '列表响应结构已变化')
             batch = data.get('list')
             guard.take(batch)
+            # 原始接口也在整页及分页元信息通过后才输出，不能漏出前半页。
+            batch = [self._checked_list_item(item, fid) for item in batch]
+            total = self._list_metadata(payload, data, page, page_size)
+            if total is not None:
+                if known_total is not None and total != known_total:
+                    raise QuarkError(-1, '列表分页总数已变化，已停止')
+                known_total = total
+            next_count = fetched + len(batch)
+            if known_total is not None and (next_count > known_total or (
+                    len(batch) < page_size and next_count != known_total)):
+                raise QuarkError(-1, '列表分页数量不完整或不一致，已停止')
+            ids = {item['fid'] for item in batch}
+            if len(ids) != len(batch) or seen_ids.intersection(ids):
+                raise QuarkError(-1, '列表文件标识重复，已停止')
+            seen_ids.update(ids)
             if batch:
-                fetched += len(batch)
+                fetched = next_count
                 yield batch
-            total = 0
-            for holder in (payload.get("metadata") or {}, data.get("metadata") or {},
-                           data if isinstance(data, dict) else {}):
-                try:
-                    total = int(holder.get("_total") or 0)
-                except (TypeError, ValueError):
-                    total = 0
-                if total:
-                    break
-            if not batch or len(batch) < page_size or (total and fetched >= total):
+            if (not batch or len(batch) < page_size
+                    or known_total is not None and fetched == known_total):
                 break
             page += 1
 
@@ -308,20 +467,17 @@ class QuarkClient:
         """列出一个目录的全部直接子项（自动翻页）。"""
         return [item for batch in self.iter_dir(fid, page_size) for item in batch]
 
-    @staticmethod
-    def _entry(item: dict) -> dict:
+    @classmethod
+    def _entry(cls, item: dict) -> dict:
         """下载页使用的统一结构，与百度 / 移动云盘字段对齐。"""
-        try:
-            size = int(item.get("size") or 0)
-        except (TypeError, ValueError):
-            size = 0
-        file_id = str(item.get("fid") or "")
+        item = cls._checked_list_item(item)
+        file_id = item['fid']
         return {
-            "file_name": str(item.get("file_name") or ""),
+            "file_name": item['file_name'],
             "fid": file_id,
             "download_id": file_id,
-            "dir": bool(item.get("dir")),
-            "size": size,
+            "dir": item['dir'],
+            "size": item['size'],
             "updated_at": item.get("updated_at") or item.get("created_at") or "",
         }
 
@@ -427,13 +583,18 @@ class QuarkClient:
             "size": path.stat().st_size,
         }
         payload = self._request("POST", "/file/upload/pre", body=body, retries=0)
-        data = payload.get("data") or {}
-        for field in ("task_id", "obj_key", "upload_id", "bucket", "auth_info"):
-            if not str(data.get(field) or ""):
-                raise QuarkError(-1, f"pre 返回缺少 {field}", "/file/upload/pre")
-        data["_part_size"] = int((payload.get("metadata") or {}).get("part_size")
-                                 or DEFAULT_PART_SIZE)
-        return data
+        data, metadata = payload.get('data'), payload.get('metadata', {})
+        if not isinstance(data, dict) or not isinstance(metadata, dict):
+            raise QuarkError(-1, '网页上传初始化结构异常，已保留断点并停止')
+        fields = ('task_id', 'obj_key', 'upload_id', 'bucket', 'auth_info',
+                  'upload_url', 'callback', 'fid')
+        pre = {key: data[key] for key in fields if key in data}
+        part_size = metadata.get('part_size', DEFAULT_PART_SIZE)
+        if (isinstance(part_size, str) and part_size.isascii() and part_size.isdecimal()
+                and len(part_size) <= 8):
+            part_size = int(part_size)
+        pre['_part_size'] = part_size
+        return self._checked_web_pre(pre, path.stat().st_size)
 
     # ==================== 上传 · 客户端 PDS 通路 ====================
     #
@@ -525,9 +686,15 @@ class QuarkClient:
             raise QuarkError(-1, 'PDS 未完成断点含异常回执，已保留并停止')
 
     def validate_upload_resume(self, path, remote_dir: str, *, resume) -> bool:
-        """供共用引擎在目录查询/去重前执行；只声明本适配器已核验的 PDS。"""
+        """供共用引擎在目录查询/去重前执行；只声明本适配器已核验的协议断点。"""
         self.session.check_active()
         saved = resume.load()
+        if saved and saved.get('kind') != 'pds':
+            path = Path(path)
+            md5, sha1 = self.digest(path)
+            self._checked_web_state(saved, path, path.stat().st_size, md5, sha1,
+                                    checked_remote_dir(remote_dir))
+            return True
         if self._resume_protocol(saved) != 'pds':
             return False
         path = Path(path)
@@ -901,11 +1068,12 @@ class QuarkClient:
 
     def _hash(self, md5: str, sha1: str, task_id: str) -> tuple[bool, str]:
         payload = self._request("POST", "/file/update/hash", body={
-            "md5": md5, "sha1": sha1, "task_id": task_id})
+            "md5": md5, "sha1": sha1, "task_id": task_id}, retries=0)
         data = payload.get("data") or {}
         if not isinstance(data, dict) or type(data.get('finish')) is not bool:
             raise QuarkError(-1, '秒传响应结构已变化，已停止')
-        return data['finish'], str(data.get('fid') or '')
+        fid = self._web_token(data.get('fid')) if data['finish'] else ''
+        return data['finish'], fid
 
     def _auth_key(self, auth_info: str, auth_meta: str, task_id: str) -> str:
         payload = self._request("POST", "/file/upload/auth", body={
@@ -1026,9 +1194,13 @@ class QuarkClient:
         if resp.status_code != 200:
             raise QuarkError(-1, '分片合并被拒绝')
 
-    def _finish(self, pre: dict) -> None:
-        self._request("POST", "/file/upload/finish", body={
-            "obj_key": pre["obj_key"], "task_id": pre["task_id"]})
+    def _finish(self, pre: dict) -> dict:
+        payload = self._request("POST", "/file/upload/finish", body={
+            "obj_key": pre["obj_key"], "task_id": pre["task_id"]}, retries=0)
+        data = payload.get('data')
+        if data is not None and not isinstance(data, dict):
+            raise QuarkError(-1, '网页上传完成回执结构异常，已保留断点并停止')
+        return data if data is not None else {}
 
     # ==================== 分享 ====================
 
@@ -1213,6 +1385,290 @@ class QuarkClient:
                 return False
             time.sleep(0.8)
 
+    def _web_resume_binding(self, saved: dict) -> dict:
+        """明文任务绑定与阶段摘要同时进入 DPAPI entropy 和密文内层。"""
+        try:
+            identity = self.session.identity
+            if not isinstance(identity, str) or not 0 < len(identity) <= 1024:
+                raise ValueError('identity')
+            digest = hashlib.sha256(identity.encode('utf-8')).hexdigest()
+            if saved.get('identity_sha256') != digest:
+                raise ValueError('identity')
+            fields = ('identity_sha256', 'md5', 'sha1', 'size', 'name',
+                      'remote_dir', 'parent_fid')
+            binding = {key: saved[key] for key in fields}
+            state = {key: saved[key] for key in ('phase', 'etags', 'receipt', 'instant')}
+            encoded = json.dumps(state, sort_keys=True, ensure_ascii=False,
+                                 separators=(',', ':'), allow_nan=False).encode('utf-8')
+            if len(encoded) > 3 * 1024 * 1024:
+                raise ValueError('state limit')
+            binding['state_sha256'] = hashlib.sha256(encoded).hexdigest()
+            return binding
+        except Exception:
+            raise QuarkError(-1, _WEB_SEAL_ERROR) from None
+
+    @staticmethod
+    def _seal_web_pre(pre: dict, binding: dict) -> str:
+        """ResumeHandle 是既有唯一 writer；交给它的 pre 必须先变成有界密文。"""
+        try:
+            data = json.dumps({'binding': binding, 'pre': pre}, sort_keys=True,
+                              ensure_ascii=False, separators=(',', ':'),
+                              allow_nan=False).encode('utf-8')
+            if not 0 < len(data) <= _WEB_SEAL_LIMIT:
+                raise ValueError('clear limit')
+            context = json.dumps(binding, sort_keys=True, ensure_ascii=False,
+                                 separators=(',', ':'), allow_nan=False).encode('utf-8')
+            entropy = b'FMJJRecordedBroadcast/quark-web/v1\0' + hashlib.sha256(context).digest()
+            cipher = _web_resume_dpapi(data, entropy, decrypt=False)
+            if not 0 < len(cipher) <= _WEB_SEAL_LIMIT + _WEB_SEAL_OVERHEAD:
+                raise ValueError('cipher limit')
+            return _WEB_SEAL_PREFIX + base64.b64encode(cipher).decode('ascii')
+        except Exception:
+            raise QuarkError(-1, _WEB_SEAL_ERROR) from None
+
+    @staticmethod
+    def _unseal_web_pre(value: str, binding: dict) -> dict:
+        try:
+            maximum = len(_WEB_SEAL_PREFIX) + 4 * ((_WEB_SEAL_LIMIT + _WEB_SEAL_OVERHEAD + 2) // 3)
+            if (not isinstance(value, str) or len(value) > maximum
+                    or not value.startswith(_WEB_SEAL_PREFIX)):
+                raise ValueError('cipher format')
+            cipher = base64.b64decode(value[len(_WEB_SEAL_PREFIX):], validate=True)
+            if not 0 < len(cipher) <= _WEB_SEAL_LIMIT + _WEB_SEAL_OVERHEAD:
+                raise ValueError('cipher limit')
+            context = json.dumps(binding, sort_keys=True, ensure_ascii=False,
+                                 separators=(',', ':'), allow_nan=False).encode('utf-8')
+            entropy = b'FMJJRecordedBroadcast/quark-web/v1\0' + hashlib.sha256(context).digest()
+            data = _web_resume_dpapi(cipher, entropy, decrypt=True)
+            if not 0 < len(data) <= _WEB_SEAL_LIMIT:
+                raise ValueError('clear limit')
+            payload = load_json_object(data)
+            if (set(payload) != {'binding', 'pre'} or payload['binding'] != binding
+                    or not isinstance(payload['pre'], dict)):
+                raise ValueError('binding')
+            return payload['pre']
+        except Exception:
+            raise QuarkError(-1, _WEB_SEAL_ERROR) from None
+
+    @staticmethod
+    def _web_token(value) -> str:
+        if (not isinstance(value, str) or not 0 < len(value) <= 8192
+                or any(not 33 <= ord(ch) <= 126 for ch in value)):
+            raise QuarkError(-1, '网页上传任务标识异常，已保留断点并停止')
+        return value
+
+    @classmethod
+    def _web_etag(cls, value) -> str:
+        value = cls._web_token(value)
+        inner = value[1:-1] if value.startswith('"') and value.endswith('"') else value
+        if not inner or len(value) > 256 or '"' in inner:
+            raise QuarkError(-1, '网页上传分片回执异常，已保留断点并停止')
+        return value
+
+    def _checked_web_pre(self, pre: dict, size: int) -> dict:
+        """网页上传任务的最小可恢复信息；不接受未知字段或任意对象存储目标。"""
+        fields = {'task_id', 'obj_key', 'upload_id', 'bucket', 'auth_info',
+                  'upload_url', 'callback', 'fid', '_part_size'}
+        if not isinstance(pre, dict) or set(pre) - fields:
+            raise QuarkError(-1, '网页上传任务结构异常，已保留断点并停止')
+        for key in ('task_id', 'obj_key', 'upload_id', 'bucket', 'auth_info', 'upload_url'):
+            self._web_token(pre.get(key))
+        if 'fid' in pre:
+            self._web_token(pre['fid'])
+        key = pre['obj_key']
+        if (len(key) > 2048 or any(ch in key for ch in '?%#\\')
+                or any(part in ('', '.', '..') for part in key.split('/'))):
+            raise QuarkError(-1, '网页上传对象路径异常，已保留断点并停止')
+        part_size = pre.get('_part_size')
+        if (type(part_size) is not int or not PDS_MIN_PART <= part_size <= 64 * 1024 * 1024
+                or part_size % PDS_MIN_PART or not 1 <= -(-size // part_size) <= 10000):
+            raise QuarkError(-1, '网页上传分片长度或数量异常，已保留断点并停止')
+        callback = pre.get('callback', {})
+        try:
+            valid_callback = (isinstance(callback, dict) and len(callback) <= 32
+                              and all(isinstance(k, str) and len(k) <= 128
+                                      and isinstance(v, (str, int, float, bool, type(None)))
+                                      for k, v in callback.items())
+                              and len(json.dumps(callback, ensure_ascii=False,
+                                                 allow_nan=False).encode('utf-8')) <= 16384)
+            from urllib.parse import urlsplit
+            base = self._oss_base(pre)
+            host, _path = NetdiskSession._target(f'{base}/{key}')
+            valid_target = (any(host.endswith('.' + suffix)
+                                for suffix in ('quark.cn', 'aliyuncs.com'))
+                            and urlsplit(base).hostname == host)
+        except (ValueError, TypeError, NetdiskHTTPError):
+            valid_callback = valid_target = False
+        if not valid_callback or not valid_target:
+            raise QuarkError(-1, '网页上传票据或存储地址异常，已保留断点并停止')
+        return dict(pre)
+
+    def _checked_web_state(self, saved: dict, path: Path, size: int,
+                           md5: str, sha1: str, remote_dir: str) -> dict:
+        """schema 1：只恢复绑定完整且结果明确的上传/确认阶段。"""
+        fields = {'schema', 'kind', 'md5', 'sha1', 'size', 'remote_dir', 'name',
+                  'parent_fid', 'phase', 'sealed_pre', 'etags', 'receipt', 'instant',
+                  'identity_sha256', '_identity'}
+        if (not isinstance(saved, dict) or set(saved) - fields
+                or type(saved.get('schema')) is not int or saved['schema'] != 1
+                or saved.get('kind') != 'web' or saved.get('md5') != md5
+                or saved.get('sha1') != sha1 or type(saved.get('size')) is not int
+                or saved['size'] != size or saved.get('remote_dir') != remote_dir
+                or saved.get('name') != path.name
+                or saved.get('phase') not in ('upload', 'confirm')
+                or type(saved.get('instant')) is not bool):
+            raise QuarkError(-1, '网页上传断点与文件、目标或阶段不符，已保留并停止')
+        self._web_token(saved.get('parent_fid'))
+        if not remote_dir and saved['parent_fid'] != '0':
+            raise QuarkError(-1, '网页上传原目标目录不一致，已保留断点并停止')
+        binding = self._web_resume_binding(saved)
+        pre = self._checked_web_pre(self._unseal_web_pre(saved.get('sealed_pre'), binding), size)
+        etags = saved.get('etags')
+        total = -(-size // pre['_part_size'])
+        if not isinstance(etags, dict) or len(etags) > total:
+            raise QuarkError(-1, '网页上传分片断点结构异常，已保留并停止')
+        for key, value in etags.items():
+            if (not isinstance(key, str) or not key.isascii() or not key.isdecimal()
+                    or len(key) > 5 or str(int(key)) != key or not 1 <= int(key) <= total):
+                raise QuarkError(-1, '网页上传分片序号异常，已保留并停止')
+            self._web_etag(value)
+        if saved['phase'] == 'confirm':
+            receipt = self._web_token(saved.get('receipt'))
+            if pre.get('fid') and receipt != pre['fid']:
+                raise QuarkError(-1, '网页上传完成回执与原任务不符，已保留并停止')
+        elif saved.get('receipt') != '' or saved['instant']:
+            raise QuarkError(-1, '网页上传未完成断点含异常回执，已保留并停止')
+        return pre
+
+    def _web_resume_parent(self, remote_dir: str, expected: str) -> str:
+        """已存在任务仅只读找原目录，不能在目录缺失时创建新目录。"""
+        fid = '0'
+        for name in remote_dir.split('/') if remote_dir else ():
+            matches = [item for item in self.list_dir(fid)
+                       if item['dir'] is True and item['file_name'] == name]
+            if len(matches) != 1:
+                raise QuarkError(-1, '网页上传原目标目录未确认，已保留断点并停止')
+            fid = self._list_id(matches[0]['fid'])
+        if fid != expected:
+            raise QuarkError(-1, '网页上传原目标目录已变化，已保留断点并停止')
+        return fid
+
+    def _upload_web(self, path: Path, size: int, md5: str, sha1: str,
+                    remote_dir: str, on_progress, on_stage, resume, saved: dict) -> dict:
+        """网页协议的阶段屏障：pre/hash/commit/finish 结果不明均禁止重放。"""
+        self.session.check_active()
+        if (md5, sha1) != self.digest(path):
+            raise QuarkError(-1, '网页上传摘要与实际文件不符，已保留断点并停止')
+        pre, etags = {}, {}
+        phase, receipt, instant = 'initializing', '', False
+        if saved:
+            pre = self._checked_web_state(saved, path, size, md5, sha1, remote_dir)
+            parent_fid = self._web_resume_parent(remote_dir, saved['parent_fid'])
+            etags = {int(key): value for key, value in saved['etags'].items()}
+            phase, receipt, instant = saved['phase'], saved['receipt'], saved['instant']
+        else:
+            parent_fid = ''
+
+        def persist() -> None:
+            if resume is not None:
+                snapshot = {'schema': 1, 'kind': 'web', 'md5': md5, 'sha1': sha1,
+                            'size': size, 'remote_dir': remote_dir, 'name': path.name,
+                            'parent_fid': parent_fid, 'phase': phase,
+                            'etags': {str(k): v for k, v in etags.items()},
+                            'receipt': receipt, 'instant': instant,
+                            'identity_sha256': hashlib.sha256(
+                                self.session.identity.encode('utf-8')).hexdigest()}
+                binding = self._web_resume_binding(snapshot)
+                snapshot['sealed_pre'] = self._seal_web_pre(pre, binding)
+                resume.save(snapshot)
+
+        def confirmed() -> dict:
+            if not self._wait_visible(parent_fid, path.name, fid=receipt, size=size):
+                raise QuarkError(-1, '网页上传完成文件尚未确认，断点已保留，须人工核对')
+            if resume is not None:
+                resume.clear()
+            self._name_cache.pop(remote_dir, None)
+            return {'fid': receipt, 'instant': instant, 'md5': md5,
+                    'size': size, 'visible': True}
+
+        def complete(fid: str, is_instant: bool) -> dict:
+            nonlocal phase, receipt, instant
+            fid = self._web_token(fid)
+            if pre.get('fid') and fid != pre['fid']:
+                raise QuarkError(-1, '网页上传完成回执与原文件不符，断点已保留')
+            phase, receipt, instant = 'confirm', fid, is_instant
+            persist()
+            return confirmed()
+
+        if phase == 'confirm':
+            return confirmed()
+        if not pre:
+            # 先持久化意图；连 mkdir 结果不明也不能在下次自动重建。
+            persist()
+            parent_fid = self._web_token(self.ensure_dir(remote_dir))
+            persist()
+            initialized = self._pre(path, parent_fid, md5, sha1)
+            pre = self._checked_web_pre(initialized, size)
+            phase = 'hashing'
+            persist()
+            finish, fid = self._hash(md5, sha1, pre['task_id'])
+            if finish:
+                return complete(fid, True)
+            phase = 'upload'
+            persist()
+
+        part_size = pre['_part_size']
+        total = -(-size // part_size)
+        mime = _mime_of(path)
+        if on_stage is not None:
+            on_stage('upload', path.name, size)
+
+        def part_length(number: int) -> int:
+            return min(part_size, size - (number - 1) * part_size)
+
+        transfer = UploadProgress(size, completed=sum(part_length(n) for n in etags),
+                                  callback=on_progress)
+
+        def upload_part(number: int) -> tuple[int, int, str]:
+            self.session.check_active()
+            with open(path, 'rb') as handle:
+                handle.seek((number - 1) * part_size)
+                blob = handle.read(part_length(number))
+            if len(blob) != part_length(number):
+                raise QuarkError(-1, '网页上传源文件长度已变化，断点已保留')
+            etag = self._web_etag(self._put_part(pre, number, blob, mime, transfer=transfer))
+            return number, len(blob), etag
+
+        def record_part(result):
+            number, length, etag = result
+            etags[number] = etag
+            persist()
+            transfer.finish(number, length)
+
+        pending = [n for n in range(1, total + 1) if n not in etags]
+        if len(pending) > 1 and self.lanes > 1:
+            with ThreadPoolExecutor(max_workers=min(self.lanes, len(pending))) as pool:
+                futures = [pool.submit(upload_part, n) for n in pending]
+                try:
+                    for future in as_completed(futures):
+                        record_part(future.result())
+                except Exception:
+                    for future in futures:
+                        future.cancel()
+                    raise
+        else:
+            for number in pending:
+                record_part(upload_part(number))
+        phase = 'committing'
+        persist()
+        self._commit(pre, [etags[n] for n in range(1, total + 1)])
+        phase = 'finishing'
+        persist()
+        data = self._finish(pre)
+        if data is not None and not isinstance(data, dict):
+            raise QuarkError(-1, '网页上传完成回执结构异常，已保留断点并停止')
+        return complete((data or {}).get('fid') or pre.get('fid'), False)
+
     @upload_guard
     def upload_file(self, local_path, remote_dir: str, on_progress=None,
                     on_stage=None, hashes: tuple[str, str] | None = None,
@@ -1236,6 +1692,10 @@ class QuarkClient:
             md5, sha1 = self.digest(path)
         remote_dir = checked_remote_dir(remote_dir)
         saved = resume.load() if resume is not None else {}
+        if ((saved and saved.get('kind') != 'pds')
+                or (not saved and not self._pds_enabled)):
+            return self._upload_web(path, size, md5, sha1, remote_dir,
+                                    on_progress, on_stage, resume, saved)
         protocol = self._resume_protocol(saved)
         use_pds = protocol == 'pds' or self._pds_enabled and not saved
         if use_pds:
@@ -1256,87 +1716,5 @@ class QuarkClient:
             return self._upload_pds(path, parent_fid, size, md5, sha1,
                                     remote_dir, on_progress, on_stage, resume)
 
-        pre: dict = {}
-        etags: dict[int, str] = {}
-        if (saved.get("md5") == md5 and int(saved.get("size") or -1) == size
-                and isinstance(saved.get("pre"), dict) and saved["pre"].get("obj_key")):
-            pre = dict(saved["pre"])
-            etags = {int(k): v for k, v in (saved.get("etags") or {}).items()}
-
-        def _persist() -> None:
-            if resume is None:
-                return
-            resume.save({"md5": md5, "size": size, "pre": pre,
-                         "etags": {str(k): v for k, v in etags.items()}})
-
-        try:
-            if not pre:
-                pre = self._pre(path, parent_fid, md5, sha1)
-                finish, fid = self._hash(md5, sha1, pre["task_id"])
-                if finish:
-                    if resume is not None:
-                        resume.clear()
-                    self._name_cache.pop(str(remote_dir or "").strip("/"), None)
-                    return {"fid": fid or str(pre.get("fid") or ""), "instant": True,
-                            "md5": md5, "size": size,
-                            "visible": self._wait_visible(parent_fid, path.name,
-                                fid=fid or str(pre.get('fid') or ''), size=size)}
-                _persist()
-
-            part_size = max(1024 * 1024, int(pre.get("_part_size") or DEFAULT_PART_SIZE))
-            if part_size > 64 * 1024 * 1024:
-                raise NetdiskHTTPError('平台上传分片超过内存上限')
-            total_parts = max(1, -(-size // part_size))
-            mime = _mime_of(path)
-            if on_stage is not None:
-                on_stage("upload", path.name, size)
-            def part_length(number: int) -> int:
-                offset = (number - 1) * part_size
-                return max(0, min(part_size, size - offset))
-
-            sent = sum(part_length(number) for number in etags)
-            transfer = UploadProgress(size, completed=sent, callback=on_progress)
-
-            def upload_part(number: int) -> tuple[int, int, str]:
-                with open(path, "rb") as handle:
-                    handle.seek((number - 1) * part_size)
-                    blob = handle.read(part_length(number))
-                etag = self._put_part(pre, number, blob, mime, transfer=transfer)
-                return number, len(blob), etag
-
-            pending = [n for n in range(1, total_parts + 1) if n not in etags]
-            lanes = min(self.lanes, len(pending)) if pending else 0
-            if lanes > 1:
-                with ThreadPoolExecutor(max_workers=lanes) as pool:
-                    futures = {pool.submit(upload_part, n): n for n in pending}
-                    try:
-                        for future in as_completed(futures):
-                            number, length, etag = future.result()
-                            etags[number] = etag
-                            sent += length
-                            _persist()
-                            transfer.finish(number, length)
-                    except Exception:
-                        for future in futures:
-                            future.cancel()
-                        raise
-            else:
-                for number in pending:
-                    done_number, length, etag = upload_part(number)
-                    etags[done_number] = etag
-                    sent += length
-                    _persist()
-                    transfer.finish(done_number, length)
-            if etags:
-                self._commit(pre, [etags[n] for n in sorted(etags)])
-            self._finish(pre)
-            if resume is not None:
-                resume.clear()
-            self._name_cache.pop(str(remote_dir or "").strip("/"), None)
-            return {"fid": str(pre.get("fid") or ""), "instant": False,
-                    "md5": md5, "size": size,
-                    "visible": self._wait_visible(parent_fid, path.name,
-                        fid=str(pre.get('fid') or ''), size=size)}
-        except Exception:
-            # 保留断点；响应丢失不能证明上传未发生，禁止清点后重建任务。
-            raise
+        return self._upload_web(path, size, md5, sha1, remote_dir,
+                                on_progress, on_stage, resume, saved)

@@ -48,6 +48,7 @@ import re
 import secrets
 import time
 import zlib
+from datetime import datetime
 from email.utils import formatdate
 from pathlib import Path
 from urllib.parse import quote, urlencode
@@ -156,6 +157,56 @@ def _credential_data(payload, path: str) -> dict:
     if not isinstance(data, dict):
         raise Drive115Error(-1, '凭证响应结构异常', path)
     return data
+
+
+def _list_integer(value, *, minimum: int = 0, maximum: int = 2 ** 63 - 1) -> int:
+    """列表数字只接受原生整数或规范十进制，不能把错误字段变成零。"""
+    if type(value) is int:
+        parsed = value
+    elif (isinstance(value, str) and 0 < len(value) <= 20
+          and value.isascii() and value.isdecimal()
+          and (value == '0' or not value.startswith('0'))):
+        parsed = int(value)
+    else:
+        raise Drive115Error(-1, '目录响应数字字段结构异常', '/files')
+    if not minimum <= parsed <= maximum:
+        raise Drive115Error(-1, '目录响应数字字段超出范围', '/files')
+    return parsed
+
+
+def _list_id(value, *, root: bool = False, aliases: bool = False) -> str:
+    if aliases and isinstance(value, str) and value in ('', '/'):
+        return ROOT_ID
+    return str(_list_integer(value, minimum=0 if root else 1, maximum=10 ** 20 - 1))
+
+
+def _list_text(value, maximum: int, *, empty: bool = False) -> str:
+    if (not isinstance(value, str) or (not value and not empty)
+            or len(value) > maximum
+            or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+        raise Drive115Error(-1, '目录响应文本字段结构异常', '/files')
+    return value
+
+
+def _list_date(value):
+    if value is None or (value == '' and isinstance(value, str)):
+        return value
+    if type(value) is int or (isinstance(value, str) and value.isascii() and value.isdecimal()):
+        _list_integer(value, maximum=253402300799999)
+        return value
+    text = _list_text(value, 128)
+    # fromisoformat 会归一越界时区并接受任意单字符分隔，先限定协议格式。
+    if not re.fullmatch(
+            r'\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}'
+            r'(?::\d{2}(?:\.\d{1,9})?)?'
+            r'(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?)?', text, re.ASCII):
+        raise Drive115Error(-1, '目录响应日期字段结构异常', '/files')
+    try:
+        # 115 的 t 为日期时间文本；u 也可能返回整数或十进制时间戳。
+        datetime.fromisoformat(text)
+    except ValueError:
+        raise Drive115Error(-1, '目录响应日期字段结构异常', '/files') from None
+    return value
 
 
 def _md5_hex(data: bytes) -> str:
@@ -429,8 +480,11 @@ class Drive115Client:
     def iter_dir(self, cid: str = ROOT_ID, page_size: int = PAGE_SIZE):
         """逐页列出目录（115 单页上限 1150，超过要翻页）。"""
         guard = PageGuard(page_size)
-        cid = str(cid or ROOT_ID)
+        cid = _list_id(cid, root=True, aliases=True)
         offset = 0
+        expected_total = None
+        expected_count_present = None
+        seen_ids: set[str] = set()
         while True:
             payload = self._request("GET", "/files", timeout=guard.timeout(TIMEOUT), params={
                 "aid": 1, "cid": cid, "o": "user_ptime", "asc": 0,
@@ -439,11 +493,34 @@ class Drive115Client:
             })
             batch = payload.get("data")
             guard.take(batch)
+            count_present = 'count' in payload
+            total = _list_integer(payload['count']) if count_present else None
+            if (expected_count_present is not None and count_present != expected_count_present
+                    or expected_total is not None and total != expected_total):
+                raise Drive115Error(-1, '目录总数在分页期间变化，已停止', '/files')
+            if 'offset' in payload and _list_integer(payload['offset']) != offset:
+                raise Drive115Error(-1, '目录分页偏移不一致，已停止', '/files')
+            limit = (_list_integer(payload['limit'], minimum=1, maximum=page_size)
+                     if 'limit' in payload else page_size)
+            if 'cid' in payload and _list_id(payload['cid'], root=True) != cid:
+                raise Drive115Error(-1, '目录响应所属资源不一致，已停止', '/files')
+            if (len(batch) > limit or (total is not None
+                    and (offset + len(batch) > total or (not batch and offset < total)))):
+                raise Drive115Error(-1, '目录分页数量不一致，已停止', '/files')
+            # 原始列表也供上传确认使用：整页完成契约验证后才暴露原字段或写缓存。
+            entries = [self._entry_data(raw, cid) for raw in batch]
+            page_ids = [entry['fid'] for entry in entries]
+            if len(set(page_ids)) != len(page_ids) or seen_ids.intersection(page_ids):
+                raise Drive115Error(-1, '目录分页包含重复资源，已停止', '/files')
+            self._pid_of.update({fid: cid for fid in page_ids})
+            seen_ids.update(page_ids)
+            expected_total = total
+            expected_count_present = count_present
             if batch:
                 yield batch
-            total = _int(payload.get("count"))
             offset += len(batch)
-            if not batch or len(batch) < page_size or (total and offset >= total):
+            if (total is not None and offset >= total
+                    or total is None and len(batch) < limit):
                 break
 
     def list_dir(self, cid: str = ROOT_ID) -> list[dict]:
@@ -453,27 +530,65 @@ class Drive115Client:
     @staticmethod
     def _is_dir(raw: dict) -> bool:
         """`fc == "0"` 是 115 的目录标记，`ico == "folder"` 是旧版口径。"""
-        return str(raw.get("fc")) == "0" or str(raw.get("ico") or "") == "folder"
+        if not isinstance(raw, dict):
+            raise Drive115Error(-1, '目录条目结构异常', '/files')
+        icon = _list_text(raw['ico'], 128, empty=True) if 'ico' in raw else ''
+        if 'fc' not in raw:
+            if not icon:
+                raise Drive115Error(-1, '目录条目缺少类型标记', '/files')
+            return icon == 'folder'
+        kind = _list_integer(raw['fc'], maximum=1)
+        if (kind == 1 and icon == 'folder') or (kind == 0 and icon not in ('', 'folder')):
+            raise Drive115Error(-1, '目录条目类型标记冲突', '/files')
+        return kind == 0
 
-    def _entry(self, raw: dict, parent: str) -> dict:
-        is_dir = self._is_dir(raw)
-        fid = str(raw.get("fid") or raw.get("cid") or "")
-        if fid:
-            self._pid_of[fid] = str(parent or ROOT_ID)
-        size = 0 if is_dir else _int(raw.get("s"))
+    @classmethod
+    def _entry_data(cls, raw: dict, parent: str) -> dict:
+        """纯解析，不写缓存；直接调用与整页列表共用相同字段契约。"""
+        parent = _list_id(parent, root=True, aliases=True)
+        is_dir = cls._is_dir(raw)
+        if is_dir:
+            identifiers = [_list_id(raw[key]) for key in ('fid', 'cid') if key in raw]
+            if not identifiers or len(set(identifiers)) != 1:
+                raise Drive115Error(-1, '目录条目标识不一致', '/files')
+            fid = identifiers[0]
+        else:
+            fid = _list_id(raw.get('fid'))
+            if 'cid' in raw and _list_id(raw['cid'], root=True) != parent:
+                raise Drive115Error(-1, '文件所属目录不一致', '/files')
+        if fid == parent:
+            raise Drive115Error(-1, '目录条目不能冒充父资源', '/files')
+        if 'pid' in raw and _list_id(raw['pid'], root=True) != parent:
+            raise Drive115Error(-1, '条目所属父目录不一致', '/files')
+        names = [_list_text(raw[key], 4096) for key in ('n', 'fn') if key in raw]
+        if (not names or len(set(names)) != 1 or names[0] in ('.', '..')
+                or '/' in names[0] or '\\' in names[0]):
+            raise Drive115Error(-1, '目录条目名称结构异常', '/files')
+        size = _list_integer(raw['s']) if 's' in raw else None
+        if not is_dir and size is None:
+            raise Drive115Error(-1, '目录文件缺少长度', '/files')
+        pick = _list_text(raw.get('pc', ''), 1024, empty=is_dir)
+        for key in ('t', 'u'):
+            if key in raw:
+                _list_date(raw[key])
         return {
-            "file_name": str(raw.get("n") or raw.get("fn") or ""),
+            "file_name": names[0],
             "fid": fid,
             # 直链按 pickcode 申请（下载页的 download_id 语义）
-            "download_id": str(raw.get("pc") or ""),
+            "download_id": pick,
             "dir": is_dir,
-            "size": size,
+            "size": 0 if is_dir else size,
             "updated_at": raw.get("t") or raw.get("u") or "",
         }
 
+    def _entry(self, raw: dict, parent: str) -> dict:
+        entry = self._entry_data(raw, parent)
+        self._pid_of[entry['fid']] = _list_id(parent, root=True, aliases=True)
+        return entry
+
     def iter_entries(self, cid: str = ROOT_ID, page_size: int = PAGE_SIZE):
         """逐页产出下载页统一结构，首分页返回后即可渲染。"""
-        cid = str(cid or ROOT_ID)
+        cid = _list_id(cid, root=True, aliases=True)
         for batch in self.iter_dir(cid, page_size):
             yield [self._entry(raw, cid) for raw in batch]
 
