@@ -11,10 +11,12 @@
 import os
 import re
 import time
+from contextlib import contextmanager
 from typing import Optional
 from pathlib import Path
 from dataclasses import dataclass
 from enum import Enum
+from urllib.parse import urlsplit
 
 import requests
 from mutagen.flac import FLAC
@@ -22,7 +24,7 @@ from mutagen.mp3 import MP3
 from mutagen.id3 import ID3, TIT2, TPE1, TALB, TRCK, APIC
 from mutagen.mp4 import MP4
 
-from .music_api import NeteaseAPI, APIException, HTTPClient
+from .music_api import NeteaseAPI, APIException
 from .cookie_manager import CookieManager, parse_cookie_string
 
 
@@ -66,6 +68,108 @@ class DownloadResult:
 class DownloadException(Exception):
     """下载异常类"""
     pass
+
+
+MAX_AUDIO_BYTES = 512 * 1024 * 1024
+MAX_COVER_BYTES = 20 * 1024 * 1024
+_MEDIA_HOST = "music.126.net"
+_MEDIA_CHUNK_BYTES = 64 * 1024
+
+
+class _MediaTransferInterrupted(DownloadException):
+    pass
+
+
+class _IncompleteMediaTransfer(DownloadException):
+    pass
+
+
+def _validate_media_url(url: str) -> None:
+    """Reject non-HTTPS and non-NetEase CDN targets before opening a socket."""
+    if (not isinstance(url, str) or not url or len(url) > 8192
+            or any(ord(char) <= 0x20 or ord(char) == 0x7f for char in url)):
+        raise DownloadException("媒体下载地址无效")
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except (TypeError, ValueError):
+        raise DownloadException("媒体下载地址无效") from None
+    host = (parsed.hostname or "").lower()
+    if (parsed.scheme.lower() != "https" or not host
+            or (host != _MEDIA_HOST and not host.endswith(f".{_MEDIA_HOST}"))
+            or port not in (None, 443) or parsed.username is not None
+            or parsed.password is not None or parsed.fragment):
+        raise DownloadException("媒体下载目标不受支持")
+
+
+@contextmanager
+def _open_bounded_media_response(url: str, *, timeout: tuple[int, int],
+                                 max_bytes: int):
+    _validate_media_url(url)
+    if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes <= 0:
+        raise DownloadException("媒体响应大小限制无效")
+    with requests.Session() as session:
+        response = None
+        try:
+            try:
+                # A fresh session has no API Cookie jar; redirects never carry
+                # credentials or move the request to an unreviewed host.
+                response = session.get(
+                    url, stream=True, timeout=timeout, allow_redirects=False)
+            except (requests.ConnectionError, requests.Timeout):
+                raise _MediaTransferInterrupted("媒体传输连接失败") from None
+            except requests.RequestException:
+                raise DownloadException("媒体服务请求失败") from None
+
+            if 300 <= response.status_code < 400:
+                raise DownloadException("媒体服务返回重定向，已拒绝请求")
+            try:
+                response.raise_for_status()
+            except requests.RequestException:
+                raise DownloadException("媒体服务拒绝请求") from None
+
+            content_length = response.headers.get("Content-Length")
+            if content_length is not None:
+                content_length = content_length.strip()
+                if (len(content_length) > len(str(max_bytes))
+                        or not content_length.isascii() or not content_length.isdecimal()
+                        or int(content_length) > max_bytes):
+                    raise DownloadException("媒体响应超过安全大小限制")
+            yield response
+        finally:
+            if response is not None:
+                response.close()
+
+
+def _iter_bounded_media_chunks(response, max_bytes: int):
+    total = 0
+    try:
+        for chunk in response.iter_content(chunk_size=_MEDIA_CHUNK_BYTES):
+            if not chunk:
+                continue
+            if not isinstance(chunk, (bytes, bytearray)):
+                raise DownloadException("媒体响应格式无效")
+            if total + len(chunk) > max_bytes:
+                raise DownloadException("媒体响应超过安全大小限制")
+            total += len(chunk)
+            yield bytes(chunk)
+    except requests.RequestException:
+        raise _MediaTransferInterrupted("媒体传输中断") from None
+
+
+def _expected_media_size(value) -> int:
+    if value is None or value == "" or value == "0" or (type(value) is int and value == 0):
+        return 0
+    if isinstance(value, int) and not isinstance(value, bool):
+        size = value
+    elif (isinstance(value, str) and len(value) <= 20
+            and value.isascii() and value.isdecimal()):
+        size = int(value)
+    else:
+        raise DownloadException("媒体文件大小无效")
+    if size < 0 or size > MAX_AUDIO_BYTES:
+        raise DownloadException("媒体文件超过安全大小限制")
+    return size
 
 
 class MusicDownloader:
@@ -284,31 +388,35 @@ class MusicDownloader:
             # 下载到 .part 临时文件，校验完整后再落成正式文件。
             # 网易 CDN 会随机中途掐断传输（留下半截文件），失败自动重试
             part_path = file_path.with_name(file_path.name + ".part")
-            last_err: Optional[Exception] = None
+            expected_size = _expected_media_size(music_info.file_size)
+            response_limit = expected_size or MAX_AUDIO_BYTES
             for attempt in range(4):
                 try:
-                    response = HTTPClient.get_session().get(
-                        music_info.download_url, stream=True, timeout=30)
-                    response.raise_for_status()
-
-                    with open(part_path, 'wb') as f:
-                        for chunk in response.iter_content(chunk_size=8192):
-                            if chunk:
+                    total = 0
+                    with _open_bounded_media_response(
+                            music_info.download_url, timeout=(10, 30),
+                            max_bytes=response_limit) as response:
+                        with open(part_path, 'wb') as f:
+                            for chunk in _iter_bounded_media_chunks(response, response_limit):
+                                total += len(chunk)
                                 f.write(chunk)
-
-                    actual_size = part_path.stat().st_size
-                    if music_info.file_size and actual_size != music_info.file_size:
-                        raise DownloadException(
-                            f"下载不完整（{actual_size}/{music_info.file_size} 字节）")
+                    if total == 0:
+                        raise DownloadException("媒体服务返回空文件")
+                    if expected_size and total != expected_size:
+                        raise _IncompleteMediaTransfer("下载数据不完整")
                     part_path.replace(file_path)
                     break
-                except (requests.RequestException, DownloadException) as e:
+                except (_MediaTransferInterrupted, _IncompleteMediaTransfer) as e:
                     part_path.unlink(missing_ok=True)
-                    last_err = e
                     if attempt < 3:
                         time.sleep(2 ** attempt)
+                    else:
+                        raise DownloadException("下载失败（媒体传输多次中断或不完整）") from None
+                except DownloadException:
+                    part_path.unlink(missing_ok=True)
+                    raise
             else:
-                raise DownloadException(f"下载失败（服务器多次中断连接）: {last_err}")
+                raise DownloadException("下载失败（媒体传输多次中断或不完整）") from None
 
             # 封面字节只下载一次：内嵌标签与独立封面文件共用
             cover_bytes = (self._fetch_cover_bytes(music_info.pic_url)
@@ -348,9 +456,12 @@ class MusicDownloader:
         if not pic_url:
             return None
         try:
-            r = requests.get(pic_url, timeout=10)
-            r.raise_for_status()
-            return r.content or None
+            body = bytearray()
+            with _open_bounded_media_response(
+                    pic_url, timeout=(5, 10), max_bytes=MAX_COVER_BYTES) as response:
+                for chunk in _iter_bounded_media_chunks(response, MAX_COVER_BYTES):
+                    body.extend(chunk)
+            return bytes(body) or None
         except Exception:
             return None
 
