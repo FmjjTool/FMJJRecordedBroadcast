@@ -14,7 +14,7 @@ from io import BytesIO
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QSize, Qt, QTimer
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView,
@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 from gui_qt import table_sort, theme
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.navigation import line_icon
+from gui_qt.safe_image import ImageSafetyError, image_qpixmap
 from music import tag_history, tag_search, tags_io
 from music.tag_match_rules import (
     NUMBER_FIELDS, TEXT_MATCH_FIELDS, build_query, build_update_plan,
@@ -551,6 +552,7 @@ class CombinedSearchDialog(QDialog):
         if not cand or not cand.cover_url:
             self.preview.setText("该候选没有封面")
             return
+        self._cover, self._cover_mime = b"", ""
         self.preview.setText("下载封面……")
 
         def done(res, err):
@@ -558,13 +560,19 @@ class CombinedSearchDialog(QDialog):
             if err or not data:
                 self.preview.setText(f"封面下载失败：{err or '空数据'}")
                 return
-            self._cover, self._cover_mime = data, mime
             dlg = QDialog(self)
             dlg.setWindowTitle(f"封面预览 — {cand.title}")
             lv = QVBoxLayout(dlg)
             lbl = QLabel()
-            pm = QPixmap()
-            pm.loadFromData(data)
+            try:
+                pm = image_qpixmap(data)
+            except ImageSafetyError:
+                pm = QPixmap()
+            if pm.isNull():
+                self._cover, self._cover_mime = b"", ""
+                self.preview.setText("封面无法安全显示")
+                return
+            self._cover, self._cover_mime = data, mime
             lbl.setPixmap(pm.scaled(480, 480, Qt.KeepAspectRatio, Qt.SmoothTransformation))
             lbl.setAlignment(Qt.AlignCenter)
             lv.addWidget(lbl)
@@ -708,6 +716,7 @@ class CoverSearchDialog(QDialog):
             return
         cand = self.candidates[rows[0].row()]
         self.info.setText(f"下载封面：{cand.title}")
+        self.cover, self.cover_mime = b"", ""
 
         def job():
             return tag_search.download_cover(cand.cover_url)
@@ -717,9 +726,15 @@ class CoverSearchDialog(QDialog):
             if err or not data:
                 self.preview.setText("封面下载失败")
                 return
+            try:
+                pm = image_qpixmap(data)
+            except ImageSafetyError:
+                pm = QPixmap()
+            if pm.isNull():
+                self.preview.setPixmap(QPixmap())
+                self.preview.setText("封面无法安全显示")
+                return
             self.cover, self.cover_mime = data, mime
-            pm = QPixmap()
-            pm.loadFromData(data)
             self.preview.setPixmap(pm.scaled(420, 420, Qt.KeepAspectRatio, Qt.SmoothTransformation))
             self.info.setText(f"{cand.source_name} · {mime} · {_fmt_size(len(data))}")
 
@@ -1243,6 +1258,7 @@ class PicturesDialog(QDialog):
         self.resize(900, 620)
         self.pictures = [tags_io.Pic(p.data, p.mime, p.type, p.desc) for p in pictures]
         self.result_pictures = list(self.pictures)
+        self._preview_row = -1
 
         v = QVBoxLayout(self)
         self.listw = QListWidget()
@@ -1279,10 +1295,8 @@ class PicturesDialog(QDialog):
         for i, pic in enumerate(self.pictures):
             type_name = PICTURE_TYPE_NAMES[pic.type] if 0 <= pic.type < len(PICTURE_TYPE_NAMES) else "Other"
             item = QListWidgetItem(f"{i + 1}. {type_name} · {pic.mime} · {_fmt_size(len(pic.data))}")
-            pm = QPixmap()
-            if pm.loadFromData(pic.data):
-                item.setIcon(pm.scaled(96, 96, Qt.KeepAspectRatio, Qt.SmoothTransformation))
             self.listw.addItem(item)
+        self._preview_row = -1
         if self.pictures:
             self.listw.setCurrentRow(0)
         else:
@@ -1293,12 +1307,23 @@ class PicturesDialog(QDialog):
         row = self.listw.currentRow()
         if row < 0 or row >= len(self.pictures):
             return
+        previous = self.listw.item(self._preview_row) if self._preview_row >= 0 else None
+        if previous is not None:
+            previous.setIcon(QIcon())
         pic = self.pictures[row]
-        pm = QPixmap()
-        if pm.loadFromData(pic.data):
+        try:
+            pm = image_qpixmap(pic.data, side=512)
+        except ImageSafetyError:
+            pm = QPixmap()
+        item = self.listw.item(row)
+        if not pm.isNull():
+            item.setIcon(QIcon(pm.scaled(96, 96, Qt.KeepAspectRatio, Qt.SmoothTransformation)))
             self.preview.setPixmap(pm.scaled(420, 420, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         else:
+            item.setIcon(QIcon())
+            self.preview.setPixmap(QPixmap())
             self.preview.setText("无法解码该图片")
+        self._preview_row = row
 
     def _add(self):
         files, _ = QFileDialog.getOpenFileNames(
