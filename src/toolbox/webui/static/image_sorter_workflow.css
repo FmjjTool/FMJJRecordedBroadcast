@@ -15,6 +15,18 @@
 .image-sorter-workflow .is-table td, .image-sorter-workflow .is-table th { overflow-wrap:anywhere; white-space:normal; }
 .image-sorter-workflow .is-table th button { max-width:100%; white-space:normal; }
 .image-sorter-workflow .is-row-actions { display:flex; flex-wrap:wrap; gap:4px; }
+.image-sorter-workflow [data-media-ref] { outline:1px solid transparent; outline-offset:-1px; }
+.image-sorter-workflow [data-media-ref].is-active-media { outline-color:var(--link); background:var(--panel-2); }
+.image-sorter-workflow [data-is=media-browser]:focus-visible { outline:1px solid var(--link); outline-offset:2px; }
+.image-sorter-workflow .is-drag-over { border-color:var(--link); background:var(--panel-2); }
+.image-sorter-workflow .is-drop-targets:empty, .image-sorter-workflow .is-current-media:empty { display:none; }
+.image-sorter-workflow .is-current-name { flex:1 1 200px; min-width:0; overflow-wrap:anywhere; }
+.image-sorter-workflow .is-thumbnail-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(min(100%,200px),1fr)); gap:12px; margin-top:8px; }
+.image-sorter-workflow .is-thumbnail-card { border:1px solid var(--border); border-radius:8px; padding:8px; min-width:0; display:grid; gap:8px; align-content:start; }
+.image-sorter-workflow .is-thumbnail-image { min-height:128px; aspect-ratio:4/3; background:var(--panel-2); }
+.image-sorter-workflow .is-thumbnail-image img { display:block; width:100%; height:100%; max-height:240px; object-fit:contain; }
+.image-sorter-workflow .is-thumbnail-image img:not([src]) { visibility:hidden; }
+.image-sorter-workflow .is-thumbnail-name { display:flex; align-items:start; gap:8px; overflow-wrap:anywhere; min-width:0; }
 .image-sorter-workflow p, .image-sorter-workflow .is-notice, .image-sorter-workflow li { overflow-wrap:anywhere; }
 .is-dialog { color:var(--text); background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:16px; width:min(720px,calc(100vw - 32px)); max-height:calc(100dvh - 32px); overflow:auto; }
 .is-dialog .row-title { font-size:18px; margin-bottom:12px; }
