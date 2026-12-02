@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import atexit
+from contextlib import ExitStack
+import io
 import json
 import math
 import os
 import shutil
 import tempfile
 import time
+import uuid
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -27,6 +30,9 @@ MAX_REPLAY_INPUTS = 64
 MAX_REPLAY_MERGE_BYTES = 64 * 1024**2
 MAX_REPLAY_SECONDS = 120
 _REPLAY_ERROR = "回放包格式或资源限制不安全，未生成合并包"
+_REPLAY_EXPORT_ERROR = "回放包导出失败，输入或资源限制不安全"
+_MAX_EXPORT_STRING_BYTES = 256 * 1024
+_MAX_EXPORT_DEPTH = 16
 
 CAST_TXT_TYPES = (
     ("WebcastChatMessage", "弹幕"),
@@ -134,27 +140,344 @@ def _write_zip(out_path, bundle, casts, cover=None, video_path=None, rec_meta=No
                 z.writestr("recording_meta.json", meta_json)
 
 
+def _export_path(value, *, directory=False):
+    """Reject unsafe spelling before abspath can erase dot components."""
+    raw = Path(os.fspath(value))
+    for component in raw.parts[1:] if raw.anchor else raw.parts:
+        safe_component(component, max_length=255)
+    path = Path(os.path.abspath(raw))
+    if directory:
+        return checked_path(path, directory=True)
+    if path.suffix.casefold() != ".zip":
+        raise ArchiveSafetyError()
+    safe_component(path.name, max_length=240)
+    checked_path(path.parent, directory=True)
+    return path
+
+
+def _export_text(value, limit, *, empty=True):
+    if type(value) is not str or (not empty and not value) or len(value) > limit:
+        raise ArchiveSafetyError()
+    if len(value.encode("utf-8")) > limit or "\x00" in value:
+        raise ArchiveSafetyError()
+    return value
+
+
+def _export_component(value, fallback, limit):
+    value = _export_text(value, 4096).strip() or fallback
+    value = "".join("_" if ord(ch) < 32 or ord(ch) == 127 or ch in '<>:"/\\|?*'
+                    else ch for ch in value).strip(" .") or fallback
+    # Limit UTF-16 units as well as Python characters for Windows filenames.
+    value = value.encode("utf-16-le")[:limit * 2].decode("utf-16-le", errors="ignore").rstrip(" .")
+    try:
+        return safe_component(value, max_length=limit)
+    except ArchiveSafetyError:
+        return safe_component("_" + value[:limit - 1], max_length=limit)
+
+
+def replay_export_path(output_dir, *, room, anchor, cast_count):
+    """Build a fresh replay filename inside the caller-selected output root."""
+    try:
+        if type(cast_count) is not int or not 0 < cast_count <= MAX_REPLAY_CASTS:
+            raise ArchiveSafetyError()
+        directory = _export_path(output_dir, directory=True)
+        anchor = _export_component(anchor, "未知主播", 80)
+        room = _export_component(room, "room", 60)
+        stamp = datetime.now().strftime("%Y-%m-%d_%H%M%S")
+        leaf = f"{anchor}-{room}-{stamp}-{cast_count}条-{uuid.uuid4().hex[:12]}.zip"
+        safe_component(leaf, max_length=240)
+        return directory / leaf
+    except Exception:
+        raise ValueError(_REPLAY_EXPORT_ERROR) from None
+
+
+def _export_json(value, check):
+    """Bound structure and strings before stdlib can allocate an encoded chunk."""
+    estimated = 0
+    active = set()
+
+    def walk(item, depth=0):
+        nonlocal estimated
+        check()
+        if depth > _MAX_EXPORT_DEPTH:
+            raise ArchiveSafetyError()
+        kind = type(item)
+        if kind is str:
+            if len(item) > _MAX_EXPORT_STRING_BYTES:
+                raise ArchiveSafetyError()
+            size = len(item.encode("utf-8"))
+            if size > _MAX_EXPORT_STRING_BYTES:
+                raise ArchiveSafetyError()
+            estimated += size + 2
+        elif item is None or kind is bool:
+            estimated += 5
+        elif kind is int:
+            if item.bit_length() > 64:
+                raise ArchiveSafetyError()
+            estimated += 22
+        elif kind is float:
+            if not math.isfinite(item):
+                raise ArchiveSafetyError()
+            estimated += 24
+        elif kind in (dict, list):
+            if id(item) in active:
+                raise ArchiveSafetyError()
+            active.add(id(item))
+            estimated += 2 + 2 * len(item)
+            if estimated > MAX_REPLAY_JSON_BYTES:
+                raise ArchiveSafetyError()
+            if kind is dict:
+                snapshot = {}
+                for key, child in item.items():
+                    if type(key) is not str or len(key) > 256:
+                        raise ArchiveSafetyError()
+                    walk(key, depth + 1)
+                    snapshot[key] = walk(child, depth + 1)
+            else:
+                snapshot = []
+                for child in item:
+                    snapshot.append(walk(child, depth + 1))
+            active.remove(id(item))
+            return snapshot
+        else:
+            raise ArchiveSafetyError()
+        if estimated > MAX_REPLAY_JSON_BYTES:
+            raise ArchiveSafetyError()
+        return item
+
+    snapshot = walk(value)
+    output = io.BytesIO()
+    encoder = json.JSONEncoder(ensure_ascii=False, indent=1, allow_nan=False)
+    for part in encoder.iterencode(snapshot):
+        check()
+        raw = part.encode("utf-8")
+        if output.tell() + len(raw) > MAX_REPLAY_JSON_BYTES:
+            raise ArchiveSafetyError()
+        output.write(raw)
+    return output.getvalue()
+
+
+class _ReplayCoverBuffer(io.BytesIO):
+    def __init__(self, check):
+        super().__init__()
+        self.check = check
+
+    def write(self, data):
+        self.check()
+        if self.tell() + len(data) > MAX_REPLAY_COVER_BYTES:
+            raise ArchiveSafetyError()
+        return super().write(data)
+
+
+class _ReplayZipSink:
+    """Forward-only ZIP output on one exclusive, directory-relative handle."""
+    def __init__(self, directory, handle, check):
+        self.directory, self.handle, self.check = directory, handle, check
+        self.position = 0
+        self.identity = directory._api.identity(handle)
+
+    def tell(self):
+        return self.position
+
+    def seek(self, *args):
+        raise OSError("forward-only replay output")
+
+    def write(self, data):
+        self.check()
+        view = memoryview(data).cast("B")
+        total = len(view)
+        if self.position + total > MAX_REPLAY_ARCHIVE_BYTES:
+            raise ArchiveSafetyError()
+        while view:
+            self.check()
+            chunk = bytes(view[:65536])
+            written = self.directory._api.write(self.handle, chunk)
+            if not 0 < written <= len(chunk):
+                raise ArchiveSafetyError()
+            self.position += written
+            view = view[written:]
+        return total
+
+    def flush(self):
+        self.check()
+        if self.directory._api.identity(self.handle) != self.identity:
+            raise ArchiveSafetyError()
+        self.directory._api.flush(self.handle)
+
+
+def _write_replay_zip(out_path, casts, *, room, anchor, title, like_count,
+                      cover_bytes, video_path, rec_meta, output_dir, is_cancelled):
+    from .recording_cover_storage import WindowsDirectoryGuard
+    from .recording_file_guard import locked_directory
+
+    if is_cancelled is not None and not callable(is_cancelled):
+        raise ArchiveSafetyError()
+    deadline = time.monotonic() + MAX_REPLAY_SECONDS
+
+    def check():
+        if time.monotonic() >= deadline or (is_cancelled is not None and is_cancelled()):
+            raise ArchiveSafetyError()
+
+    check()
+    out = _export_path(out_path)
+    if output_dir is not None and out.parent != _export_path(output_dir, directory=True):
+        raise ArchiveSafetyError()
+    if type(casts) is not list or not casts or len(casts) > MAX_REPLAY_CASTS:
+        raise ArchiveSafetyError()
+    room = _export_text(room, 4096, empty=False)
+    anchor = _export_text(anchor, 4096, empty=False)
+    title = _export_text(title, 16384)
+    if type(like_count) is not int or not 0 <= like_count <= 2**63 - 1:
+        raise ArchiveSafetyError()
+    if rec_meta is not None:
+        if type(rec_meta) is not dict:
+            raise ArchiveSafetyError()
+        rec_meta = _json(_export_json(rec_meta, check))
+        start = rec_meta.get("startTimestamp")
+        if (type(start) not in (int, float) or not math.isfinite(start)
+                or not 0 < start < 253402185600000):
+            raise ArchiveSafetyError()
+    # Serialize once into bounded immutable snapshots before writing any output.
+    casts_json = _export_json(casts, check)
+    casts = _checked_casts(_json(casts_json))
+    for cast in casts:
+        check()
+        for key in ("method", "content"):
+            if cast.get(key) is not None and type(cast[key]) is not str:
+                raise ArchiveSafetyError()
+        for part in (cast.get("user") or {}, cast.get("gift") or {}):
+            if part.get("name") is not None and type(part["name"]) is not str:
+                raise ArchiveSafetyError()
+    cover = None
+    if cover_bytes is not None:
+        if type(cover_bytes) is not bytes or not 0 < len(cover_bytes) <= MAX_REPLAY_COVER_BYTES:
+            raise ArchiveSafetyError()
+        with decode_image(cover_bytes, max_bytes=MAX_REPLAY_COVER_BYTES,
+                          max_pixels=32 * 1024**2) as image:
+            stream = _ReplayCoverBuffer(check)
+            image.save(stream, format="JPEG", quality=90)
+            cover = stream.getvalue()
+        if not 0 < len(cover) <= MAX_REPLAY_COVER_BYTES:
+            raise ArchiveSafetyError()
+    bundle = {"_bundle": True, "exportTime": datetime.now().isoformat(),
+              "roomId": room, "nickname": anchor, "avatar": "", "cover": "",
+              "title": title, "likeCount": like_count, "casts": casts}
+    data_json = _export_json(bundle, check)
+    content_bytes = len(casts_json) + len(data_json) + len(cover or b"")
+    text_sizes = {}
+    for method, label in CAST_TXT_TYPES:
+        size = 0
+        for cast in casts:
+            check()
+            if cast.get("method") == method:
+                line = cast_txt_line(cast)
+                if line:
+                    size += len(line.encode("utf-8")) + (1 if size else 0)
+                    if size > MAX_REPLAY_JSON_BYTES:
+                        raise ArchiveSafetyError()
+        text_sizes[method] = size
+        content_bytes += size
+    if content_bytes > MAX_REPLAY_MERGE_BYTES:
+        raise ArchiveSafetyError()
+
+    with ExitStack() as stack:
+        video = None
+        video_size = 0
+        if video_path is not None:
+            source = Path(os.fspath(video_path))
+            for component in source.parts[1:] if source.anchor else source.parts:
+                safe_component(component, max_length=255)
+            source = Path(os.path.abspath(source))
+            inputs = stack.enter_context(locked_directory(source.parent))
+            pinned = stack.enter_context(inputs.file(source.name))
+            if not 1024 < pinned.size <= MAX_REPLAY_VIDEO_BYTES:
+                raise ArchiveSafetyError()
+            video = stack.enter_context(open(pinned.path, "rb"))
+            info = os.fstat(video.fileno())
+            if info.st_nlink != 1 or info.st_size != pinned.size:
+                raise ArchiveSafetyError()
+            video_stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+            video_size = pinned.size
+            if rec_meta is None:
+                rec_meta = {"startTimestamp": casts[0].get("timestamp"), "file": "recording.flv"}
+        meta_json = _export_json(rec_meta, check) if rec_meta is not None else None
+        content_bytes += len(meta_json or b"")
+        if (content_bytes > MAX_REPLAY_MERGE_BYTES
+                or content_bytes + video_size > MAX_REPLAY_TOTAL_BYTES
+                or content_bytes + video_size + 65536 > MAX_REPLAY_ARCHIVE_BYTES):
+            raise ArchiveSafetyError()
+
+        directory = WindowsDirectoryGuard(str(out.parent))
+        if not directory.open():
+            raise ArchiveSafetyError()
+        staged = None
+        try:
+            if directory._api._drive_type(directory.path[:2] + "\\") != 3:
+                raise ArchiveSafetyError()
+            leaf = ".replay-export-" + uuid.uuid4().hex + ".part"
+            staged = Path(directory.path) / leaf
+            _, key = directory._leaf(str(staged))
+            handle = directory._api.open_relative(directory._handles[-1], leaf, directory=False)
+            directory._files[key] = {"handle": handle, "published": False, "delete_marked": False}
+            sink = _ReplayZipSink(directory, handle, check)
+            with zipfile.ZipFile(sink, "w", zipfile.ZIP_STORED, allowZip64=True) as archive:
+                archive.writestr("data.json", data_json)
+                archive.writestr("全量弹幕.json", casts_json)
+                for method, label in CAST_TXT_TYPES:
+                    if not text_sizes[method]:
+                        continue
+                    with archive.open(f"{label}.txt", "w") as target:
+                        first = True
+                        for cast in casts:
+                            check()
+                            if cast.get("method") != method:
+                                continue
+                            line = cast_txt_line(cast)
+                            if line:
+                                target.write((("" if first else "\n") + line).encode("utf-8"))
+                                first = False
+                if cover is not None:
+                    archive.writestr("cover.jpg", cover)
+                if video is not None:
+                    copied = 0
+                    with archive.open("recording.flv", "w", force_zip64=True) as target:
+                        while True:
+                            check()
+                            chunk = video.read(min(65536, video_size - copied + 1))
+                            if not chunk:
+                                break
+                            copied += len(chunk)
+                            if copied > video_size:
+                                raise ArchiveSafetyError()
+                            target.write(chunk)
+                    info = os.fstat(video.fileno())
+                    if (copied != video_size or
+                            (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns) != video_stamp):
+                        raise ArchiveSafetyError()
+                    archive.writestr("recording_meta.json", meta_json)
+            sink.flush()
+            check()
+            directory.publish(str(staged), str(out))
+            staged = None
+        finally:
+            if staged is not None and not directory.unlink(str(staged)):
+                directory.cleanup_ok = False
+            if not directory.close():
+                raise ArchiveSafetyError()
+    return str(out)
+
+
 def write_replay_zip(out_path, casts, *, room, anchor, title="", like_count=0,
-                     cover_bytes=None, video_path=None, rec_meta=None) -> str:
-    """写 dycast 全量格式回放包；返回输出路径。"""
-    has_video = bool(video_path and os.path.exists(video_path)
-                     and os.path.getsize(video_path) > 1024)
-    if has_video and not rec_meta:
-        rec_meta = {"startTimestamp": casts[0].get("timestamp"), "file": "recording.flv"}
-    bundle = {
-        "_bundle": True,
-        "exportTime": datetime.now().isoformat(),
-        "roomId": room,
-        "nickname": anchor,
-        "avatar": "",
-        "cover": "",
-        "title": title,
-        "likeCount": like_count,
-        "casts": casts,
-    }
-    _write_zip(out_path, bundle, casts, cover=cover_bytes,
-               video_path=video_path if has_video else None, rec_meta=rec_meta)
-    return str(out_path)
+                     cover_bytes=None, video_path=None, rec_meta=None,
+                     output_dir=None, is_cancelled=None) -> str:
+    """Export one bounded package atomically; refuse existing paths and unsafe inputs."""
+    try:
+        return _write_replay_zip(out_path, casts, room=room, anchor=anchor, title=title,
+                                 like_count=like_count, cover_bytes=cover_bytes,
+                                 video_path=video_path, rec_meta=rec_meta,
+                                 output_dir=output_dir, is_cancelled=is_cancelled)
+    except Exception:
+        raise ValueError(_REPLAY_EXPORT_ERROR) from None
 
 
 def _merge_replay_zips(paths, out_dir):

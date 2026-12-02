@@ -130,7 +130,7 @@ def available() -> bool:
 def version() -> str:
     """形如 `7-Zip 26.06 (x64)`；探测失败返回空串。"""
     try:
-        raw, _ = _execute([], timeout=15, max_stdout=65536)
+        raw, _ = _execute(['i'], timeout=15, max_stdout=65536)
         out = raw.decode('utf-8', 'strict')
     except (SevenZipError, UnicodeError):
         return ""

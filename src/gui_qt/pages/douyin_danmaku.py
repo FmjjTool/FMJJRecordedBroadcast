@@ -34,7 +34,7 @@ from gui_qt.pages.base import BasePage
 from gui_qt.row_widgets import ElidedLabel
 from gui_qt.theme import color as theme_color
 from toolbox.replay_bundle import (
-    merge_replay_zips, parse_replay_file, remove_tmp_dir, write_replay_zip,
+    merge_replay_zips, parse_replay_file, remove_tmp_dir, replay_export_path, write_replay_zip,
 )
 
 # ==================== 会员/粉丝团类礼物的打赏榜口径 ====================
@@ -881,19 +881,18 @@ class DouyinDanmakuPage(BasePage):
         d.mkdir(parents=True, exist_ok=True)
         room = self.room_entry.text().strip() or "room"
         anchor = (self.anchor_fields["anchor_name"].text() or "").strip() or "未知主播"
-        ts = datetime.now().strftime("%Y-%m-%d_%H%M%S")
-        out = d / f"{anchor}-{room}-{ts}-{len(casts)}条.zip"
         title = self.anchor_fields["live_title"].text().strip()
 
         def work():
             try:
+                out = replay_export_path(d, room=room, anchor=anchor, cast_count=len(casts))
                 return write_replay_zip(
                     out, casts, room=room, anchor=anchor, title=title,
                     like_count=self._like_count,
                     cover_bytes=getattr(self, "_cover_bytes", None),
-                    video_path=video_path, rec_meta=rec_meta)
-            except Exception as e:
-                return f"__error__{e}"
+                    video_path=video_path, rec_meta=rec_meta, output_dir=d)
+            except Exception:
+                return "__error__"
 
         def done(result, err=None):
             if result and not result.startswith("__error__"):

@@ -1181,19 +1181,23 @@ class MainWindow(QMainWindow):
                 return
             if lrw is not None:
                 lrw.stop_and_package(self)
+        # Finish live owners before closing pages or marking the shell closed.
+        if lrw is not None:
+            try:
+                live_closed = lrw.shutdown() is True
+            except Exception:
+                live_closed = False
+            if not live_closed:
+                self._quitting = False
+                self.toast("直播录制或预览尚未完成收尾，已取消退出，请稍后重试", "warning")
+                event.ignore()
+                return
         self._quitting = True
         self._closed = True
         self.page_preloader.stop()
         if self.performance_monitor is not None:
             self.performance_monitor.stop(reason="normal_exit")
         self.page_lifecycle.shutdown()
-        # 直播录制二级窗口（独立窗口，随主程序一起收尾）
-        if lrw is not None:
-            try:
-                lrw.shutdown()
-                lrw.close()
-            except Exception:
-                pass
         if self._tray is not None:
             self._tray.hide()
         super().closeEvent(event)

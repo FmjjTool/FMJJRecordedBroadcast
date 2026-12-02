@@ -231,6 +231,26 @@ def verify_media_executable(value, *, probe=False) -> str:
         raise ComponentTrustError(_LOCAL_ERROR) from None
 
 
+def verify_media_preview_executable(value) -> str:
+    """Only the ffplay sibling of the selected local FFmpeg installation.
+
+    Managed archives currently authenticate a pair, not ffplay. Do not treat
+    that pair's receipt, directory membership or an unrelated PATH hit as proof
+    for a third executable.
+    """
+    try:
+        candidates = media_executable_candidates()
+        if len(candidates) != 1:
+            raise ValueError
+        selected = Path(verify_media_executable(candidates[0]))
+        path = _absolute_path(value)
+        if path != selected.with_name('ffplay.exe') or media_executable_source(path) != 'local':
+            raise ValueError
+        return _verify_local_pe(path)
+    except Exception:
+        raise ComponentTrustError('直播预览程序来源或完整性无法确认，已停止执行') from None
+
+
 def media_process_environment() -> dict[str, str]:
     """Limit inherited execution inputs; local DLLs remain the user's trust boundary."""
     try:

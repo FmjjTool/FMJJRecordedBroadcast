@@ -10,7 +10,6 @@
 """
 
 import os
-import io
 import json
 import math
 import tempfile
@@ -306,38 +305,27 @@ class MediaInfoExtractor:
 
         seek_positions = [0.1, 1.0]
         for seek in seek_positions:
-            cmd = [
-                ffmpeg_bin,
-                "-v",
-                "error",
-                "-ss",
-                f"{seek:.1f}",
-                "-i",
-                str(file_path),
-                "-frames:v",
-                "1",
-                "-vf",
-                "scale=960:-2:flags=lanczos:force_original_aspect_ratio=decrease",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "mjpeg",
-                "-",
-            ]
             try:
-                from toolbox.media_process import run_media
-                result = run_media(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    timeout=20,
-                    check=False,
-                    max_output_bytes=8 * 1024 * 1024,
-                )
+                from toolbox.media_runtime import media_process_environment
+                from toolbox.media_stream_input import media_input
+                from toolbox.media_stream_process import pinned_media_executable
+                from toolbox.subprocess_guard import run
+                with pinned_media_executable(ffmpeg_bin) as executable:
+                    with media_input(str(Path(file_path).absolute()), timeout=20) as source:
+                        result = run(
+                            [executable, "-nostdin", "-v", "error", "-ss", f"{seek:.1f}",
+                             "-max_pixels", str(MAX_LIVP_PIXELS),
+                             *source.input_args, "-frames:v", "1", "-vf",
+                             "scale=960:-2:flags=lanczos:force_original_aspect_ratio=decrease",
+                             "-f", "image2pipe", "-vcodec", "mjpeg", "-"],
+                            env=media_process_environment(),
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            timeout=20, check=False, max_output_bytes=8 * 1024 * 1024,
+                        )
                 if result.returncode != 0 or (not result.stdout):
                     continue
-                with Image.open(io.BytesIO(result.stdout)) as frame:
-                    return frame.convert("RGB").copy()
+                return decode_image(result.stdout, max_bytes=8 * 1024 * 1024,
+                                    max_pixels=MAX_LIVP_PIXELS)
             except Exception:
                 continue
         return None
@@ -523,25 +511,20 @@ class MediaInfoExtractor:
         if not ffprobe_bin:
             raise _ProbeUnavailable()
 
-        cmd = [
-            ffprobe_bin,
-            "-v", "error",
-            "-print_format", "json",
-            "-show_format",
-            "-show_streams",
-            str(file_path),
-        ]
         try:
-            from toolbox.media_process import run_media
-            result = run_media(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=20,
-                check=False,
-                probe=True,
-                max_output_bytes=4 * 1024 * 1024,
-            )
+            from toolbox.media_runtime import media_process_environment
+            from toolbox.media_stream_input import media_input
+            from toolbox.media_stream_process import pinned_media_executable
+            from toolbox.subprocess_guard import run
+            with pinned_media_executable(ffprobe_bin, probe=True) as executable:
+                with media_input(str(Path(file_path).absolute()), timeout=20) as source:
+                    result = run(
+                        [executable, "-v", "error", "-print_format", "json",
+                         "-show_format", "-show_streams", *source.input_args],
+                        env=media_process_environment(),
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        timeout=20, check=False, max_output_bytes=4 * 1024 * 1024,
+                    )
         except Exception:
             logger.info("ffprobe 受控探测失败")
             return None

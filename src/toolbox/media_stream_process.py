@@ -17,7 +17,8 @@ import threading
 import time
 from contextlib import contextmanager
 
-from .media_runtime import media_process_environment, verify_media_executable
+from .media_runtime import (media_process_environment, verify_media_executable,
+                            verify_media_preview_executable)
 from .process_tree import assign_job, create_kill_job, terminate_job
 from .recording_cover_storage import (WindowsDirectoryGuard, _UnicodeString,
     _ObjectAttributes, _IoStatusBlock)
@@ -109,10 +110,11 @@ class OwnedMediaProcess:
     even a quiet or backpressured child. ``close`` must follow consumer joining;
     it reports uncertain cleanup rather than claiming the process was reaped.
     """
-    def __init__(self, command, *, stdin, stdout, timeout, max_stderr_bytes):
+    def __init__(self, command, *, stdin, stdout, timeout, max_stderr_bytes,
+                 preview=False):
         if _BLOCKED.is_set():
             raise ProcessError('cleanup')
-        if (os.name != 'nt' or not isinstance(command, (list, tuple))
+        if (os.name != 'nt' or type(preview) is not bool or not isinstance(command, (list, tuple))
                 or not command or len(command) > 512
                 or stdin not in (subprocess.PIPE, subprocess.DEVNULL)
                 or stdout not in (subprocess.PIPE, subprocess.DEVNULL)
@@ -143,7 +145,8 @@ class OwnedMediaProcess:
         self._deadline = time.monotonic() + timeout
         try:
             self._pin = _ExecutablePin(args[0])
-            args[0] = verify_media_executable(args[0])
+            args[0] = (verify_media_preview_executable(args[0]) if preview
+                       else verify_media_executable(args[0]))
             environment = media_process_environment()
             self._job = create_kill_job()
             if not self._job:
@@ -289,6 +292,6 @@ class OwnedMediaProcess:
 
 def spawn_media_stream(command, *, stdin=subprocess.DEVNULL,
                        stdout=subprocess.PIPE, timeout=86400,
-                       max_stderr_bytes=1024 * 1024):
+                       max_stderr_bytes=1024 * 1024, preview=False):
     return OwnedMediaProcess(command, stdin=stdin, stdout=stdout, timeout=timeout,
-                             max_stderr_bytes=max_stderr_bytes)
+                             max_stderr_bytes=max_stderr_bytes, preview=preview)

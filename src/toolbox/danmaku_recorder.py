@@ -5,8 +5,8 @@
       <?xml version="1.0" encoding="UTF-8"?><i>
       <d p="相对秒,模式,字号,颜色,时间戳ms,弹幕池,用户ID,行ID">内容</d>…
       </i>
-- 所有平台都额外写 JSONL（method/timestamp/content/user/gift），逐条 flush、
-  每秒同步磁盘；突发断电仍可能损失末尾未同步数据。B站 XML 每次保持闭合。
+- 所有平台都额外写 JSONL（method/timestamp/content/user/gift），逐条同步持有的
+  文件句柄；不覆盖既有文件。B站 XML 每次成功更新保持闭合，IO 失败保留部分文件。
 - 快手/微博/小红书/网易云由 live_chat.BrowserChatFetcher 采集页面消息通道，
   分类与字段对齐抖音/B站（弹幕/礼物/进场/点赞/关注）。
 
@@ -21,18 +21,8 @@ import os
 import threading
 import time
 from xml.sax.saxutils import escape
-from toolbox.durable_io import JsonlJournal
-
-
-class _DanmakuJournal(JsonlJournal):
-    """Close our owned stream even when the final sync reports an error."""
-
-    def close(self):
-        with self._lock:
-            try:
-                super().close()
-            finally:
-                self._stream.close()
+from .recording_sidecar_output import SidecarFile, SidecarJsonl
+from .recording_cover_storage import _valid_component
 
 
 def _checked_message(name, text, metadata):
@@ -120,6 +110,9 @@ class DanmakuRecorder:
         self._started = False
         self._stopped = False
         self._invalid_reported = False
+        self.cleanup_ok = True
+        self._write_failed = False
+        self._retained = []
         self.path = ""
         self._f = None
         self._lock = threading.RLock()
@@ -143,18 +136,19 @@ class DanmakuRecorder:
             with self._lock:
                 if self._stopped:
                     return False
-                os.makedirs(self.out_dir, exist_ok=True)
                 if self.save:
+                    if not isinstance(self.base, str) or not _valid_component(self.base + ".xml"):
+                        raise ValueError
                     self.path = os.path.join(self.out_dir, self.base + "_弹幕.jsonl")
-                    self._journal = _DanmakuJournal(self.path)
+                    self._journal = SidecarJsonl(self.path)
                     if self.platform == "bili":
-                        self._f = open(os.path.join(self.out_dir, self.base + ".xml"), "w+", encoding="utf-8")
-                        self._f.write('<?xml version="1.0" encoding="UTF-8"?><i>')
-                        self._xml_end = self._f.tell()
-                        self._f.write("</i>")
-                        self._f.flush()
+                        self._f = SidecarFile(os.path.join(self.out_dir, self.base + ".xml")).open()
+                        prefix = b'<?xml version="1.0" encoding="UTF-8"?><i>'
+                        self._f.write(prefix + b"</i>")
+                        self._xml_end = len(prefix)
                 self._start_ms = int(time.time() * 1000)
         except Exception:  # noqa: BLE001
+            self._write_failed = True
             self._log("弹幕文件创建失败（不影响视频录制）", "warn")
             self.stop()
             return False
@@ -194,31 +188,48 @@ class DanmakuRecorder:
             xml, self._f = self._f, None
             count = self._count
         # Fetchers may join their callback thread; never stop them under the write lock.
-        try:
-            if fetcher is not None:
+        if fetcher is not None:
+            deadline = time.monotonic() + 15.0
+            fetcher_ok = True
+            worker = None
+            try:
+                # Browser fetchers clear _thread inside stop; capture it first.
+                worker = getattr(fetcher, "_thread", None)
                 fetcher.stop()
-        except Exception:
-            pass
-        if journal is not None:
-            try:
-                journal.close()
             except Exception:
-                self._log("弹幕文件收尾失败（不影响视频录制）", "warn")
-        if xml is not None:
-            try:
-                xml.flush()
-                os.fsync(xml.fileno())
-            except Exception:
-                self._log("弹幕 XML 收尾失败（不影响视频录制）", "warn")
-            finally:
+                fetcher_ok = False
+            if worker is not None:
                 try:
-                    xml.close()
+                    if worker is threading.current_thread():
+                        raise RuntimeError
+                    worker.join(max(0.0, deadline - time.monotonic()))
+                    if worker.is_alive():
+                        raise RuntimeError
                 except Exception:
-                    pass
-        if self.path:
+                    fetcher_ok = False
+            if not fetcher_ok:
+                self.cleanup_ok = False
+                self._retained.append(fetcher)
+                self._log("弹幕连接尚未完整收尾（不影响视频录制）", "warn")
+        self._close_files(journal, xml)
+        if self.path and self.cleanup_ok and not self._write_failed:
             self._log("弹幕录制已结束（%d 条）：%s"
                       % (count, os.path.basename(self.path)), "info")
         return count
+
+    def _close_files(self, journal, xml):
+        for resource in (journal, xml):
+            if resource is None:
+                continue
+            try:
+                ok = resource.close() is True
+            except Exception:
+                ok = False
+            if not ok:
+                self.cleanup_ok = False
+                self._retained.append(resource)
+        if not self.cleanup_ok:
+            self._log("弹幕文件收尾失败（不影响视频录制）", "warn")
 
     # ---------- 回调 ----------
     def _on_status(self, status, msg):
@@ -260,17 +271,18 @@ class DanmakuRecorder:
                     body = _xml_text(m.get("content") or text or "")
                     line = ('<d p="%.3f,1,25,16777215,%d,0,0,%s">%s</d>'
                             % (rel, int(ts), rowid, body))
-                if self._journal:
+                if self._journal and not self._write_failed:
                     self._journal.write(rec)
-                if line is not None:
-                    self._f.seek(self._xml_end)
-                    self._f.write(line)
-                    self._xml_end = self._f.tell()
-                    self._f.write("</i>")
-                    self._f.truncate()
-                    self._f.flush()
+                if line is not None and not self._write_failed:
+                    encoded = line.encode("utf-8")
+                    self._f.write_tail(self._xml_end, encoded + b"</i>")
+                    self._xml_end += len(encoded)
                 self._count += 1
             except Exception:
+                self._write_failed = True
+                journal, self._journal = self._journal, None
+                xml, self._f = self._f, None
+                self._close_files(journal, xml)
                 self._log("弹幕写入失败（不影响视频录制）", "warn")
                 return
             if self.on_message:

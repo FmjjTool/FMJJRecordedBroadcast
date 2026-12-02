@@ -17,8 +17,6 @@
 from __future__ import annotations
 
 import os
-import shutil
-import subprocess
 import time
 from datetime import datetime
 
@@ -97,15 +95,6 @@ def _open_dir(path):
         os.startfile(path)  # noqa: S606
     except Exception:
         pass
-
-
-def _ffplay():
-    exe = LR.find_ffmpeg()
-    if exe:
-        p = os.path.join(os.path.dirname(exe), "ffplay.exe")
-        if os.path.isfile(p):
-            return p
-    return shutil.which("ffplay") or ""
 
 
 class AnchorModel(QAbstractTableModel):
@@ -314,6 +303,7 @@ class Bridge(QObject):
     changed = Signal()
     record_state = Signal(object, bool)
     danmaku = Signal(str, str, str, object)
+    preview_event = Signal(object, str, str)
 
 
 class PlatformPane(QWidget):
@@ -329,6 +319,9 @@ class PlatformPane(QWidget):
         self.bridge.changed.connect(self._on_changed, Qt.ConnectionType.QueuedConnection)
         self.bridge.record_state.connect(self._on_record_state, Qt.ConnectionType.QueuedConnection)
         self.bridge.danmaku.connect(self._on_danmaku, Qt.ConnectionType.QueuedConnection)
+        self.bridge.preview_event.connect(self._on_preview_event, Qt.ConnectionType.QueuedConnection)
+        from toolbox.live_preview import LivePreview
+        self.preview = LivePreview(on_event=self.bridge.preview_event.emit)
         self.overlays = {}
         self._login_state = None
         self._login_checked = 0.0
@@ -623,7 +616,7 @@ class PlatformPane(QWidget):
         new = not all(bool(getattr(a, field, False)) for a in items)
         for a in items:
             setattr(a, field, new)
-            if field == "_want_record" and not new and a.recording:
+            if field == "_want_record" and not new:
                 self.manager.stop_record(a, reason="退出录制")
         self.model.refresh_volatile()
         self.save()
@@ -708,7 +701,7 @@ class PlatformPane(QWidget):
             return
         for a in items:
             setattr(a, field, value)
-            if field == "_want_record" and not value and a.recording:
+            if field == "_want_record" and not value:
                 self.manager.stop_record(a, reason="退出录制")
         self.model.refresh_volatile()
         self.save()
@@ -896,6 +889,8 @@ class PlatformPane(QWidget):
     def on_stop_all(self):
         n = self.manager.active_count()
         if not n:
+            self.manager.stop_all()
+            self.model.refresh_volatile()
             self.win.toast("当前没有正在录制的任务", "info")
             return
         if QMessageBox.question(
@@ -1005,41 +1000,30 @@ class PlatformPane(QWidget):
             self.win.toast("请先选择主播", "warning")
             return
         a = items[0]
-        exe = _ffplay()
-        if not exe:
-            self.win.toast("未找到 ffplay（ffmpeg 同目录），无法预览直播源", "warning")
-            return
+        if not self.preview.start(a.platform, a.room, a.quality):
+            self.win.toast("直播预览无法安全启动或上次尚未收尾，请稍后重试", "warning")
 
-        def work():
-            info = LR.fetch_info(a.platform, a.room, a.quality)
-            url = info.get("stream") or ""
-            if not url:
-                self.bridge.logged.emit("warn", "「%s」未开播/取不到直播流"
-                                        % (a.name or a.room))
-                return
-            ref = LR.PLATFORMS[a.platform]["referer"]
-            try:
-                subprocess.Popen([exe, "-loglevel", "error", "-window_title",
-                                  "直播预览 - %s" % (a.name or a.room),
-                                  "-headers", "Referer: %s\r\nUser-Agent: %s\r\n"
-                                  % (ref, LR.UA), url])
-                self.bridge.logged.emit("ok", "已用 ffplay 打开「%s」直播源"
-                                        % (a.name or a.room))
-            except Exception as e:  # noqa: BLE001
-                self.bridge.logged.emit("error", "预览失败：%s" % e)
-
-        self._run_bg(work)
+    def _on_preview_event(self, token, level, text):
+        if self.preview.is_current(token):
+            self._log(text, level)
 
     def on_start_record(self):
         items = self._selected()
         if not items:
             self.win.toast("请先选择主播", "warning")
             return
+        manager = self.manager
+        intents = []
+        for a in items:
+            intent = manager.prepare_manual_start(a)
+            if intent is not None:
+                intents.append((a, *intent))
+        if not intents:
+            return
 
         def work():
-            for a in items:
-                a._want_record = True
-                self.manager.start_record(a)
+            for a, epoch, serial in intents:
+                manager.start_record(a, _intent_epoch=epoch, _intent_serial=serial)
 
         self._run_bg(work)
 
@@ -1143,8 +1127,7 @@ class PlatformPane(QWidget):
         ) != QMessageBox.StandardButton.Yes:
             return
         for a in items:
-            if a.recording:
-                self.manager.stop_record(a, reason="删除")
+            self.manager.stop_record(a, reason="删除")
             if a in self.manager.anchors:
                 self.manager.anchors.remove(a)
             overlay = self.overlays.pop(a.key, None)
@@ -2367,19 +2350,46 @@ class LiveRecordWindow(QMainWindow):
         if not self.confirm_shutdown(self):
             event.ignore()
             return
+        previews_closed = [p.preview.close() for p in self.panes.values()]
+        if not all(previews_closed):
+            self.toast("直播预览尚未完成收尾，请稍后重试关闭", "warning")
+            event.ignore()
+            return
+        managers_closed = True
+        for p in self.panes.values():
+            try:
+                if p.manager.shutdown() is not True:
+                    managers_closed = False
+            except Exception:
+                managers_closed = False
+        if not managers_closed:
+            self.toast("直播录制尚未完成收尾，请稍后重试关闭", "warning")
+            event.ignore()
+            return
         self._timer.stop()
         self.save_state()
-        for p in self.panes.values():
-            p.manager.shutdown()
         if self.app is not None and getattr(self.app, "live_record_win", None) is self:
             self.app.live_record_win = None
         super().closeEvent(event)
 
     def shutdown(self):
+        previews_closed = [p.preview.close() for p in self.panes.values()]
+        if not all(previews_closed):
+            self.toast("直播预览尚未完成收尾，请稍后重试关闭", "warning")
+            return False
+        managers_closed = True
+        for p in self.panes.values():
+            try:
+                if p.manager.shutdown() is not True:
+                    managers_closed = False
+            except Exception:
+                managers_closed = False
+        if not managers_closed:
+            self.toast("直播录制尚未完成收尾，请稍后重试关闭", "warning")
+            return False
         self._timer.stop()
         self.save_state()
-        for p in self.panes.values():
-            p.manager.shutdown()
+        return True
 
     # ==================== 关闭前收尾（停止录制 → 打包） ====================
     # ---------- 账号配置「用于直播录制」 ----------
