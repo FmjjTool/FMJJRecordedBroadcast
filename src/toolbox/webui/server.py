@@ -75,6 +75,8 @@ _STATIC = {
     "/performance_reports.js": ("performance_reports.js", "text/javascript; charset=utf-8"),
     "/cover_automation.js": ("cover_automation.js", "text/javascript; charset=utf-8"),
     "/local_llm.js": ("local_llm.js", "text/javascript; charset=utf-8"),
+    "/image_sorter_workflow.js": ("image_sorter_workflow.js", "text/javascript; charset=utf-8"),
+    "/image_sorter_workflow.css": ("image_sorter_workflow.css", "text/css; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
 _CSP = ("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "

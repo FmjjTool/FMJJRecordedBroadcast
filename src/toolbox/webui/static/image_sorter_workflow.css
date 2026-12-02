@@ -1,0 +1,38 @@
+.image-sorter-workflow { display:grid; gap:12px; min-width:0; }
+.image-sorter-workflow > div, .image-sorter-workflow section { min-width:0; }
+.image-sorter-workflow .card { margin-bottom:12px; }
+.image-sorter-workflow .row-title { margin-bottom:8px; }
+.image-sorter-workflow .toolbar { flex-wrap:wrap; gap:8px; margin-top:8px; }
+.image-sorter-workflow .is-notice:empty { display:none; }
+.image-sorter-workflow .is-activity-card[hidden] { display:none; }
+.image-sorter-workflow .is-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr)); gap:12px; }
+.image-sorter-workflow .is-field { display:flex; gap:8px; align-items:center; min-width:0; }
+.image-sorter-workflow .is-field > span { flex:0 0 104px; text-align:right; }
+.image-sorter-workflow .is-field > input:not([type=checkbox]), .image-sorter-workflow .is-field > textarea, .image-sorter-workflow .is-field > select { flex:1; width:100%; min-width:0; }
+.image-sorter-workflow .is-field textarea { min-height:80px; resize:vertical; }
+.image-sorter-workflow .toolbar > .select, .image-sorter-workflow .toolbar > .input { max-width:100%; min-width:0; }
+.image-sorter-workflow .is-table { width:100%; table-layout:fixed; }
+.image-sorter-workflow .is-table td, .image-sorter-workflow .is-table th { overflow-wrap:anywhere; white-space:normal; }
+.image-sorter-workflow .is-table th button { max-width:100%; white-space:normal; }
+.image-sorter-workflow .is-row-actions { display:flex; flex-wrap:wrap; gap:4px; }
+.image-sorter-workflow p, .image-sorter-workflow .is-notice, .image-sorter-workflow li { overflow-wrap:anywhere; }
+.is-dialog { color:var(--text); background:var(--panel); border:1px solid var(--border); border-radius:12px; padding:16px; width:min(720px,calc(100vw - 32px)); max-height:calc(100dvh - 32px); overflow:auto; }
+.is-dialog .row-title { font-size:18px; margin-bottom:12px; }
+.is-dialog::backdrop { background:var(--bg); opacity:.85; }
+.is-dialog p, .is-dialog li { overflow-wrap:anywhere; }
+.is-dialog img { display:block; max-width:100%; max-height:65dvh; object-fit:contain; margin:auto; }
+.is-dialog-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:16px; }
+.is-dialog .is-plan-items { padding-left:20px; max-height:40dvh; overflow:auto; }
+.is-metadata { display:grid; grid-template-columns:minmax(80px,auto) minmax(0,1fr); gap:8px 12px; }
+.is-metadata dt { color:var(--muted); }
+.is-metadata dd { margin:0; overflow-wrap:anywhere; }
+@media (max-width:650px) {
+  .image-sorter-workflow .is-table thead { display:none; }
+  .image-sorter-workflow .is-table, .image-sorter-workflow .is-table tbody, .image-sorter-workflow .is-table tr, .image-sorter-workflow .is-table td { display:block; width:100%; }
+  .image-sorter-workflow .is-table colgroup { display:none; }
+  .image-sorter-workflow .is-table tr { border-bottom:1px solid var(--border); padding:8px 0; }
+  .image-sorter-workflow .is-table td { display:grid; grid-template-columns:72px minmax(0,1fr); gap:8px; border:0; padding:4px 8px; }
+  .image-sorter-workflow .is-table td::before { content:attr(data-label); color:var(--muted); }
+  .image-sorter-workflow .is-fields { grid-template-columns:minmax(0,1fr); }
+  .image-sorter-workflow .is-field > span { flex-basis:96px; }
+}

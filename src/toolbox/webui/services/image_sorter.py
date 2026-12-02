@@ -1,10 +1,8 @@
-"""媒体筛选 WebUI 适配（L2）：源文件夹、扫描、预览与分类写操作。"""
-
+"""Thin WebUI bridge to the capability-bound media-sorter use cases."""
 from __future__ import annotations
 
-import sqlite3
-
-from toolbox import webui_image_sorter
+import copy
+from toolbox import webui_image_sorter as api
 from toolbox.webui.jobs import JobCancelled
 
 
@@ -12,69 +10,79 @@ class ImageSorterService:
     def __init__(self, jobs=None):
         self.jobs = jobs
 
-    def overview(self) -> dict:
-        return webui_image_sorter.overview()
-
-    def scan(self, kind: str, keyword: str, limit: int) -> dict:
-        return webui_image_sorter.scan(kind, keyword, limit)
-
-    def file(self, ref: str, preview: bool = False):
-        return webui_image_sorter.resolve(ref, preview=preview)
-
-    def transfer(self, payload: dict) -> dict:
-        return webui_image_sorter.transfer(
-            payload.get("refs") or [], str(payload.get("mode") or ""),
-            str(payload.get("target") or ""), payload.get("confirmed") is True)
-
-    def delete(self, payload: dict) -> dict:
-        return webui_image_sorter.delete_to_trash(
-            payload.get("refs") or [], payload.get("confirmed") is True)
-
-    def rename(self, payload: dict) -> dict:
-        return webui_image_sorter.rename(
-            str(payload.get("ref") or ""), str(payload.get("name") or ""),
-            payload.get("confirmed") is True)
-
-    def md5_filter(self, payload: dict) -> dict:
-        refs = payload.get("refs") or []
+    def _job(self, kind, action):
         if self.jobs is None:
-            return webui_image_sorter.md5_filter(refs)
-
+            return action(None, None)
         def work(task):
             try:
-                return webui_image_sorter.md5_filter(
-                    refs,
-                    is_cancelled=lambda: bool(task.cancel_requested),
-                    on_progress=lambda done, total, message: task.update(
-                        message, (done / total) if total else None),
-                )
-            except InterruptedError as exc:
+                return action(lambda: bool(task.cancel_requested),
+                              lambda done,total,message: task.update(message, done/total if total else None))
+            except (api.Cancelled, api.MediaCancelled, InterruptedError) as exc:
                 raise JobCancelled() from exc
-            except (OSError, sqlite3.Error) as exc:
-                raise ValueError("媒体分析失败：文件或缓存不可用，请刷新扫描后重试") from exc
+        return {'job':self.jobs.submit(kind,work).id}
 
-        return {"job": self.jobs.submit("image_sorter_md5", work).id}
+    def overview(self):
+        return api.overview()
 
-    def duplicates(self, payload: dict) -> dict:
-        refs = payload.get("refs") or []
-        keep_rule = str(payload.get("keep_rule") or "latest")
-        if keep_rule not in ("latest", "manual"):
-            raise ValueError("重复文件保留规则不正确")
-        if self.jobs is None:
-            return webui_image_sorter.duplicate_scan(refs, keep_rule=keep_rule)
+    def targets(self, folder=''):
+        return api.targets(folder)
 
-        def work(task):
-            try:
-                return webui_image_sorter.duplicate_scan(
-                    refs,
-                    keep_rule=keep_rule,
-                    is_cancelled=lambda: bool(task.cancel_requested),
-                    on_progress=lambda done, total, message: task.update(
-                        message, (done / total) if total else None),
-                )
-            except InterruptedError as exc:
-                raise JobCancelled() from exc
-            except (OSError, sqlite3.Error) as exc:
-                raise ValueError("媒体分析失败：文件或缓存不可用，请刷新扫描后重试") from exc
+    def scan(self, kind='all', keyword='', limit=500, **kwargs):
+        return api.scan(kind,keyword,limit,**kwargs)
 
-        return {"job": self.jobs.submit("image_sorter_duplicates", work).id}
+    def scan_payload(self, raw):
+        api.validate_payload(raw,{'kind','keyword','limit','sort_order','sample_size','review_target'})
+        raw=copy.deepcopy(raw)
+        return self._job('image_sorter_scan',lambda cancel,progress:
+            api.scan(**raw,is_cancelled=cancel,on_progress=progress))
+
+    def preview(self, ref):
+        return api.preview(ref)
+
+    def file(self, ref, preview=False):
+        if preview is not True:
+            raise ValueError('请使用媒体首帧预览接口')
+        return api.preview(ref)
+
+    def metadata(self, ref):
+        return api.metadata(ref)
+
+    def plan(self, raw):
+        api.validate_payload(raw,{'action','refs','target','name','new_name','options'},{'action'})
+        raw=copy.deepcopy(raw)
+        return self._job('image_sorter_plan',lambda cancel,progress:
+            api.plan(raw,is_cancelled=cancel,on_progress=progress))
+
+    def execute(self, raw):
+        api.validate_payload(raw,{'plan_id','confirmed'},{'plan_id','confirmed'})
+        raw=copy.deepcopy(raw)
+        return self._job('image_sorter_execute',lambda cancel,progress:
+            api.execute(raw,is_cancelled=cancel,on_progress=progress))
+
+    def receipt(self, plan_id):
+        return api.receipt(plan_id)
+
+    def settings(self, raw):
+        return api.save_settings(raw)
+
+    def transfer(self, raw):
+        return self.execute(raw)
+
+    def delete(self, raw):
+        return self.execute(raw)
+
+    def rename(self, raw):
+        return self.execute(raw)
+
+    def md5_filter(self, raw):
+        api.validate_payload(raw,{'refs'},{'refs'})
+        raw=copy.deepcopy(raw)
+        return self._job('image_sorter_md5',lambda cancel,progress:
+            api.md5_filter(raw['refs'],is_cancelled=cancel,on_progress=progress))
+
+    def duplicates(self, raw):
+        api.validate_payload(raw,{'refs','keep_rule'},{'refs'})
+        raw=copy.deepcopy(raw)
+        return self._job('image_sorter_duplicates',lambda cancel,progress:
+            api.duplicate_scan(raw['refs'],keep_rule=raw.get('keep_rule','latest'),
+                               is_cancelled=cancel,on_progress=progress))

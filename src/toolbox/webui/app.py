@@ -630,38 +630,60 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.post("/api/tools/livestream-summary/chat", start_livestream_chat)
 
     server.get("/api/image-sorter", lambda req: image_sorter.overview())
-    server.get("/api/image-sorter/scan", lambda req: image_sorter.scan(
-        req.q("kind") or "all", req.q("q"),
-        req.q_int("limit", 500, 1, 2000)))
+
+    def image_sorter_query(req, allowed):
+        values = {}
+        for key, entries in req.query.items():
+            if (key not in allowed | {"token"} or type(entries) is not list
+                    or len(entries) != 1 or type(entries[0]) is not str):
+                raise ValueError("媒体筛选查询参数无效")
+            if key != "token":
+                values[key] = entries[0]
+        return values
+
+    def image_sorter_scan(req):
+        values = image_sorter_query(req, {"kind", "q", "limit"})
+        raw = values.get("limit", "500")
+        if (not raw or len(raw) > 4 or not raw.isascii()
+                or not raw.isdigit() or raw.startswith("0")):
+            raise ValueError("扫描数量参数无效")
+        return image_sorter.scan(values.get("kind", "all"), values.get("q", ""), int(raw))
+
+    server.get("/api/image-sorter/scan", image_sorter_scan)
+    server.post("/api/image-sorter/scan", lambda req: image_sorter.scan_payload(req.json))
+    server.get("/api/image-sorter/targets", lambda req: image_sorter.targets(
+        image_sorter_query(req, {"folder"}).get("folder", "")))
+    server.get("/api/image-sorter/metadata", lambda req: image_sorter.metadata(
+        image_sorter_query(req, {"ref"}).get("ref", "")))
+    server.post("/api/image-sorter/plan", lambda req: image_sorter.plan(req.json))
+    server.post("/api/image-sorter/execute", lambda req: image_sorter.execute(req.json))
+    server.get("/api/image-sorter/receipt", lambda req: image_sorter.receipt(
+        image_sorter_query(req, {"plan_id"}).get("plan_id", "")))
+    server.post("/api/image-sorter/settings", lambda req: image_sorter.settings(req.json))
 
     def image_sorter_preview(req):
-        path = image_sorter.file(req.q("ref"), preview=True)
-        suffix = path.suffix.lower()
-        mime = {".png": "image/png", ".jpg": "image/jpeg",
-                ".jpeg": "image/jpeg", ".webp": "image/webp",
-                ".gif": "image/gif", ".bmp": "image/bmp"}.get(
-            suffix, "application/octet-stream")
-        return BytesResponse(path.read_bytes(), mime)
+        result = image_sorter.preview(image_sorter_query(req, {"ref"}).get("ref", ""))
+        return BytesResponse(result["body"], result["mime"])
     server.get("/api/image-sorter/preview", image_sorter_preview)
 
     def image_sorter_transfer(req):
-        return image_sorter.transfer(dict(req.json or {}))
+        return image_sorter.transfer(req.json)
     server.post("/api/image-sorter/transfer", image_sorter_transfer)
 
     def image_sorter_delete(req):
-        return image_sorter.delete(dict(req.json or {}))
+        return image_sorter.delete(req.json)
     server.post("/api/image-sorter/delete", image_sorter_delete)
 
     def image_sorter_rename(req):
-        return image_sorter.rename(dict(req.json or {}))
+        return image_sorter.rename(req.json)
     server.post("/api/image-sorter/rename", image_sorter_rename)
 
     def image_sorter_md5(req):
-        return image_sorter.md5_filter(dict(req.json or {}))
+        return image_sorter.md5_filter(req.json)
     server.post("/api/image-sorter/md5-filter", image_sorter_md5)
 
     def image_sorter_duplicates(req):
-        return image_sorter.duplicates(dict(req.json or {}))
+        return image_sorter.duplicates(req.json)
     server.post("/api/image-sorter/duplicates", image_sorter_duplicates)
 
     server.get("/api/rename-batch", lambda req: rename_batch.overview())
