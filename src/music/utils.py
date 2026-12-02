@@ -44,6 +44,10 @@ def make_headers(referer: str = "", extra: Optional[dict] = None) -> dict:
 
 def get_client(timeout: float = 15.0) -> httpx.Client:
     """获取 httpx Client"""
+    from .netease_fallback_transport import scoped_client
+    scoped = scoped_client(timeout)
+    if scoped is not None:
+        return scoped
     return httpx.Client(
         timeout=timeout,
         follow_redirects=True,

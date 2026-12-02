@@ -24,6 +24,7 @@ class DownloadResult:
     is_preview: bool = False
     quality: str = ""
     via_platform: str = ""  # 换源成功时记录实际提供文件的平台
+    error_code: str = ""
 
 
 @dataclass
@@ -147,6 +148,9 @@ def _download_cover(cover_url: str, referer: str, audio_path: str) -> str:
     path = os.path.splitext(audio_path)[0] + ext
     if os.path.exists(path):
         return path
+    from .netease_fallback_transport import fallback_scope_active
+    if fallback_scope_active():
+        return _download_netease_cover(cover_url, referer, audio_path, ext)
     try:
         with get_client(timeout=15) as client:
             resp = client.get(cover_url, headers=make_headers(referer=referer))
@@ -161,6 +165,10 @@ def _download_cover(cover_url: str, referer: str, audio_path: str) -> str:
 
 def _download_to(url: str, referer: str, base_name: str, ext: str, out_dir: str,
                  expected_seconds: int = 0, requested_quality: str = "highest") -> DownloadResult:
+    from .netease_fallback_transport import fallback_scope_active
+    if fallback_scope_active():
+        return _stream_netease_fallback(url, referer, base_name, out_dir,
+                                        expected_seconds, requested_quality)
     try:
         with get_client(timeout=60) as client:
             resp = client.get(url, headers=make_headers(referer=referer))
@@ -422,7 +430,7 @@ def _match_score(cand_name, cand_singer, cand_duration, song: SongInfo) -> int:
     return score
 
 
-def _find_on(platform: str, song: SongInfo):
+def _find_on(platform: str, song: SongInfo, *, strict: bool = False):
     """在指定平台搜索同名曲，返回最佳候选 SongInfo（无则 None）。"""
     from .scrapers.kuwo import KuwoScraper
     from .scrapers.kugou import KugouScraper
@@ -437,6 +445,8 @@ def _find_on(platform: str, song: SongInfo):
         else:
             cands = KugouScraper().search_song(keyword, 1, 20) or []
     except Exception:
+        if strict:
+            raise
         return None
     scored = []
     for c in cands:
@@ -543,3 +553,434 @@ def download_song_smart(song: SongInfo, out_dir: str, quality: str = "",
     if best is not None:
         return best
     return result
+
+
+def _netease_cancelled(is_cancelled) -> bool:
+    if is_cancelled is None:
+        return False
+    try:
+        return bool(is_cancelled())
+    except Exception:
+        return True
+
+
+class _CallbackCancelEvent:
+    """Let the native chunk/retry checks observe callback-only cancellation."""
+    def __init__(self, callback):
+        from threading import Event
+        self._callback = callback
+        self._event = Event()
+
+    def is_set(self):
+        if _netease_cancelled(self._callback):
+            self._event.set()
+        return self._event.is_set()
+
+    def wait(self, timeout=None):
+        from time import monotonic
+        deadline = None if timeout is None else monotonic() + max(0, timeout)
+        while not self.is_set():
+            remaining = None if deadline is None else deadline - monotonic()
+            if remaining is not None and remaining <= 0:
+                return False
+            self._event.wait(0.05 if remaining is None else min(0.05, remaining))
+        return True
+
+
+def _download_netease_cover(url: str, referer: str, audio_path: str, ext: str) -> str:
+    """Stream an optional cover only while this invocation's scope is active."""
+    from pathlib import Path
+    target = Path(audio_path).with_suffix(ext)
+    created = False
+    try:
+        with get_client(timeout=15) as client:
+            with client.stream("GET", url, headers=make_headers(referer=referer)) as response:
+                if response.status_code != 200:
+                    return ""
+                with target.open("xb") as output:
+                    created = True
+                    size = 0
+                    for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                        size += len(chunk)
+                        if size > 20 * 1024 * 1024:
+                            raise ValueError("封面超过安全大小限制")
+                        output.write(chunk)
+                if size < 100:
+                    raise ValueError("封面数据不完整")
+        return str(target)
+    except FileExistsError:
+        return str(target)
+    except Exception:
+        if created:
+            target.unlink(missing_ok=True)
+        return ""
+
+
+def _stream_netease_fallback(url: str, referer: str, base_name: str, out_dir: str,
+                              expected_seconds: int, requested: str) -> DownloadResult:
+    """The scoped transport validates targets; the service streams to its stage."""
+    from pathlib import Path
+    import tempfile
+    temporary = None
+    try:
+        with get_client(timeout=60) as client:
+            with client.stream("GET", url, headers=make_headers(referer=referer)) as response:
+                if response.status_code != 200:
+                    return DownloadResult(error_message="换源平台未提供可下载的音频",
+                                          error_code="unknown")
+                with tempfile.NamedTemporaryFile(prefix=".transfer-", suffix=".audio",
+                                                  dir=out_dir, delete=False) as output:
+                    temporary = Path(output.name)
+                    size = 0
+                    for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                        size += len(chunk)
+                        if size > 512 * 1024 * 1024:
+                            raise ValueError("音频超过安全大小限制")
+                        output.write(chunk)
+        result = DownloadResult(success=True, file_path=str(temporary))
+        ext = _inspect_netease_result(result, out_dir, expected_seconds, requested)
+        base = _safe_name(base_name, 170)
+        for number in range(10000):
+            name = base if number == 0 else f"{base}({number})"
+            target = Path(out_dir) / (name + ext)
+            if not target.exists() and not target.is_symlink():
+                temporary.rename(target)
+                temporary = None
+                result.file_path = str(target)
+                return result
+        raise ValueError("换源暂存文件重名过多")
+    except Exception as exc:
+        code = getattr(exc, "error_code", "")
+        return DownloadResult(error_message="换源音频未能安全下载或未达到所选音质",
+                              error_code=code if code in {"network", "media_transfer"} else "unknown")
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _download_netease_candidate(song: SongInfo, out_dir: str, quality: str,
+                                  include_cover: bool, expected_seconds: float = 0) -> DownloadResult:
+    """Use only each reviewed resolver; no legacy web/preview-channel retry."""
+    from .netease_fallback_transport import check_scope
+    if song.platform == "kuwo":
+        from .kuwo_download import resolve_url
+        got = resolve_url(song, quality)
+    elif song.platform == "kugou":
+        from .kugou_download import resolve_kugou_url
+        got = resolve_kugou_url(song, quality)
+    else:
+        return DownloadResult(error_message="换源平台不受支持", error_code="unknown")
+    check_scope()
+    if got.error or not got.url:
+        return DownloadResult(error_message="换源平台未提供可用的授权音频", error_code="unknown")
+    if got.quality and not _quality_matches(quality, got.ext, got.quality):
+        return DownloadResult(error_message="换源平台未提供所选音质", error_code="unknown")
+    base = f"{_safe_name(song.singer)} - {_safe_name(song.song_name)}".strip()
+    referer = _REFERERS[song.platform]
+    expected = _netease_expected_seconds(expected_seconds, song.duration)
+    result = _download_to(got.url, referer, base, got.ext, out_dir, expected, quality)
+    result.is_preview = result.is_preview or got.is_preview
+    if include_cover and result.success and song.cover_url:
+        _download_cover(song.cover_url, referer, result.file_path)
+    check_scope()
+    return result
+
+
+def _netease_owned_file(path, stage, maximum: int):
+    """Only inspect/publish regular files created inside this download's stage."""
+    import stat
+    from pathlib import Path
+    source = Path(path)
+    if source.is_symlink() or not stat.S_ISREG(source.lstat().st_mode):
+        raise ValueError("下载结果文件无效")
+    source = source.resolve(strict=True)
+    source.relative_to(Path(stage).resolve(strict=True))
+    size = source.stat().st_size
+    if size <= 0 or size > maximum:
+        raise ValueError("下载结果超过安全大小限制或为空")
+    return source
+
+
+def _inspect_netease_result(result: DownloadResult, stage, expected_seconds: int,
+                             requested: str) -> str:
+    """Inspect the file through mutagen's seekable reader, never read it all."""
+    import math
+    import mutagen
+    expected_seconds = _netease_expected_seconds(expected_seconds)
+    source = _netease_owned_file(result.file_path, stage, 512 * 1024 * 1024)
+    audio = mutagen.File(source)
+    if audio is None:
+        raise ValueError("下载失败：无法识别平台返回的音频文件")
+    kinds = {"FLAC": ".flac", "MonkeysAudio": ".ape", "MP3": ".mp3",
+             "MP4": ".m4a", "AAC": ".aac", "ASF": ".wma",
+             "WAVE": ".wav", "OggVorbis": ".ogg", "OggOpus": ".ogg"}
+    ext = kinds.get(type(audio).__name__)
+    length = float(getattr(audio.info, "length", 0) or 0)
+    rate = float(getattr(audio.info, "bitrate", 0) or 0)
+    if not ext or not math.isfinite(length) or length <= 0:
+        raise ValueError("下载失败：无法识别平台返回的音频文件")
+    actual = (ext[1:].upper() if ext in {".flac", ".ape"} else
+              f"{round(rate / 1000)}kbps" if math.isfinite(rate) and rate > 0 else "")
+    if not actual:
+        raise ValueError("下载失败：无法确认实际音质")
+    if not _quality_matches(requested, ext, actual):
+        raise ValueError("下载失败：实际文件未达到所选音质，请选择最高可用或其他档位")
+    if length > expected_seconds + 5:
+        raise ValueError("下载失败：音频时长与原曲不符")
+    result.quality = actual
+    result.is_preview = result.is_preview or length < expected_seconds - 5
+    return ext
+
+
+def _netease_expected_seconds(*values) -> float:
+    import math
+    for value in values:
+        if type(value) not in (int, float):
+            continue
+        try:
+            seconds = float(value)
+        except (ValueError, OverflowError):
+            continue
+        if math.isfinite(seconds) and seconds > 0:
+            return seconds
+    raise ValueError("无法确认原曲时长，未将下载标为完整歌曲")
+
+
+def _publish_netease_result(result: DownloadResult, stage, out_dir, ext: str,
+                            include_cover: bool, is_cancelled) -> DownloadResult:
+    """Publish with exclusive creation; rollback touches only files we created."""
+    from pathlib import Path
+    from contextlib import ExitStack
+    source = _netease_owned_file(result.file_path, stage, 512 * 1024 * 1024)
+    suffixes = (".lrc", ".tlrc", ".tlyric", ".translated.lrc")
+    if include_cover:
+        suffixes += _COVER_EXTS
+    companions = []
+    for suffix in suffixes:
+        candidate = source.with_name(source.stem + suffix)
+        if candidate.exists() or candidate.is_symlink():
+            maximum = 20 * 1024 * 1024 if suffix in _COVER_EXTS else 2 * 1024 * 1024
+            companions.append((_netease_owned_file(candidate, stage, maximum), suffix))
+    created = []
+    try:
+        for number in range(10000):
+            stem = source.stem if number == 0 else f"{source.stem}({number})"
+            targets = [(source, Path(out_dir) / (stem + ext), 512 * 1024 * 1024)]
+            targets += [(item, Path(out_dir) / (stem + suffix),
+                         20 * 1024 * 1024 if suffix in _COVER_EXTS else 2 * 1024 * 1024)
+                        for item, suffix in companions]
+            if any(target.exists() or target.is_symlink() for _, target, _ in targets):
+                continue
+            try:
+                # Keep the exclusively created handles; never reopen a user path
+                # for truncation after checking its existence.
+                with ExitStack() as handles:
+                    outputs = []
+                    for _, target, _ in targets:
+                        outputs.append(handles.enter_context(target.open("xb")))
+                        created.append(target)
+                    for (item, _, maximum), outgoing in zip(targets, outputs):
+                        written = 0
+                        with item.open("rb") as incoming:
+                            while True:
+                                if _netease_cancelled(is_cancelled):
+                                    raise ValueError("下载已取消")
+                                chunk = incoming.read(64 * 1024)
+                                if not chunk:
+                                    break
+                                written += len(chunk)
+                                if written > maximum:
+                                    raise ValueError("下载结果超过安全大小限制")
+                                outgoing.write(chunk)
+            except FileExistsError:
+                for target in created:
+                    target.unlink()
+                created.clear()
+                continue
+            result.file_path = str(targets[0][1])
+            return result
+        raise ValueError("下载文件重名过多，请更换输出目录")
+    except Exception:
+        for target in created:
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _netease_safe_error(code) -> str:
+    """Only local static messages cross the service boundary, never payloads."""
+    return {"network": "网易云连接失败，请稍后重试",
+            "media_transfer": "网易云媒体传输失败，请稍后重试",
+            "auth_required": "网易云当前登录状态不可用",
+            "entitlement_denied": "网易云未授权该歌曲下载",
+            "unsafe_target": "网易云媒体下载目标不受支持",
+            "tls": "网易云安全连接验证失败",
+            "cancelled": "下载已取消"}.get(code, "网易云下载失败，请稍后重试")
+
+
+def download_netease_song(song: SongInfo, out_dir: str, quality: str = "jymaster",
+                           fallback: bool = True, include_cover: bool = True,
+                           is_cancelled=None, cancel_event=None) -> DownloadResult:
+    """Download the original ID; typed transport failures may change source.
+
+    The native default/master and surround modes keep their existing highest
+    available behavior. Entitlement/auth/unknown failures and previews never
+    change source. Explicit lossless/Hi-Res require a lossless file; the
+    returned quality always describes the actual audio, never a platform mode.
+    A private stage makes cancellation/rejection cleanup independent of user
+    files. Publishing keeps the native basename and adds a suffix on collision.
+    A supplied event also reaches native chunk/retry checks; a callback alone
+    is bridged to the same native checks with a bounded polling wait.
+    """
+    from pathlib import Path
+    import tempfile
+    cancelled = DownloadResult(error_message="下载已取消", error_code="cancelled")
+    if is_cancelled is not None and not callable(is_cancelled):
+        return DownloadResult(error_message="取消参数无效")
+    if cancel_event is None and is_cancelled is not None:
+        cancel_event = _CallbackCancelEvent(is_cancelled)
+    if cancel_event is not None:
+        if (not callable(getattr(cancel_event, "is_set", None))
+                or not callable(getattr(cancel_event, "wait", None))):
+            return DownloadResult(error_message="取消参数无效")
+        caller_cancelled = is_cancelled
+
+        def is_cancelled():
+            return cancel_event.is_set() or (caller_cancelled is not None and caller_cancelled())
+
+    if _netease_cancelled(is_cancelled):
+        return cancelled
+    if (not isinstance(song, SongInfo) or song.platform != "netease"
+            or not isinstance(song.song_id, str)
+            or not song.song_id.isascii() or not song.song_id.isdecimal()
+            or len(song.song_id) > 19 or not 0 < int(song.song_id) <= 2 ** 63 - 1):
+        return DownloadResult(error_message="网易云歌曲 ID 无效，请重新解析歌曲")
+    if type(fallback) is not bool or type(include_cover) is not bool:
+        return DownloadResult(error_message="下载参数无效")
+    native_quality = quality or "jymaster"
+    targets = {"standard": "128k", "exhigh": "320k",
+               "lossless": "flac", "hires": "flac",
+               "sky": "highest", "jyeffect": "highest", "jymaster": "highest"}
+    requested = targets.get(native_quality) if isinstance(native_quality, str) else None
+    if requested is None:
+        return DownloadResult(error_message="不支持该音质，请重新选择")
+    try:
+        output = Path(out_dir).absolute()
+        output.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".netease-", dir=output) as stage:
+            original = DownloadResult(error_message="网易云下载失败，请稍后重试", error_code="unknown")
+            best, best_ext = None, ""
+            retry_allowed = False
+            transport_codes = {"network", "media_transfer"}
+            try:
+                from auth import get_netease_cookie
+                from netease import MusicDownloader
+                if _netease_cancelled(is_cancelled):
+                    return cancelled
+                native = MusicDownloader(download_dir=stage, cookie_string=get_netease_cookie())
+                native_options = {"include_cover": include_cover}
+                if cancel_event is not None:
+                    native_options["cancel_event"] = cancel_event
+                native_result = native.download_music_file(
+                    int(song.song_id), native_quality, **native_options)
+                if _netease_cancelled(is_cancelled):
+                    return cancelled
+                if getattr(native_result, "cancelled", False):
+                    return cancelled
+                if native_result and native_result.success:
+                    original = DownloadResult(success=True, file_path=native_result.file_path or "")
+                    info = getattr(native_result, "music_info", None)
+                    expected = _netease_expected_seconds(getattr(info, "duration", 0), song.duration)
+                    best_ext = _inspect_netease_result(original, stage, expected, requested)
+                    if not original.is_preview:
+                        return _publish_netease_result(original, stage, output, best_ext,
+                                                       include_cover, is_cancelled)
+                    best = original
+                elif native_result:
+                    code = getattr(native_result, "error_code", "")
+                    original.error_message = _netease_safe_error(code)
+                    retry_allowed = code in transport_codes
+                    original.error_code = code if retry_allowed else "unknown"
+            except Exception as exc:
+                code = getattr(exc, "error_code", "")
+                retry_allowed = code in transport_codes
+                original = DownloadResult(error_message=_netease_safe_error(code),
+                                          error_code=code if retry_allowed else "unknown")
+            if _netease_cancelled(is_cancelled):
+                return cancelled
+            if not fallback or not retry_allowed:
+                if best is not None:
+                    return _publish_netease_result(best, stage, output, best_ext,
+                                                   include_cover, is_cancelled)
+                return original
+            # Cross-platform identity requires complete, consistent metadata;
+            # the legacy smart-download fuzzy score alone is not sufficient.
+            if not _norm_text(song.song_name) or not _norm_text(song.singer):
+                return original
+            try:
+                original_seconds = _netease_expected_seconds(song.duration)
+            except ValueError:
+                return original
+            from .netease_fallback_transport import netease_fallback_network
+            for platform in ("kuwo", "kugou"):
+                with netease_fallback_network(is_cancelled, platform=platform) as network_scope:
+                    if _netease_cancelled(is_cancelled):
+                        return cancelled
+                    try:
+                        candidate = _find_on(platform, song, strict=True)
+                        network_scope.check()
+                        if _netease_cancelled(is_cancelled):
+                            return cancelled
+                        if candidate is None:
+                            continue
+                        if candidate.platform != platform:
+                            return original
+                        candidate_id = candidate.song_id
+                        valid_id = (bool(re.fullmatch(r"[0-9]{1,19}", candidate_id))
+                                    and 0 < int(candidate_id) <= 2 ** 63 - 1 if platform == "kuwo" else
+                                    bool(re.fullmatch(r"[a-fA-F0-9]{32}", candidate_id)))
+                        candidate_seconds = _netease_expected_seconds(candidate.duration)
+                        if (not valid_id or not _norm_text(candidate.song_name)
+                                or not _norm_text(candidate.singer)
+                                or _norm_text(candidate.song_name) != _norm_text(song.song_name)
+                                or _norm_text(candidate.singer) != _norm_text(song.singer)
+                                or abs(candidate_seconds - original_seconds) > 5
+                                or _match_score(candidate.song_name, candidate.singer,
+                                                candidate.duration, song) < 45):
+                            return original
+                        result = _download_netease_candidate(candidate, stage, requested,
+                                                             include_cover=include_cover,
+                                                             expected_seconds=song.duration)
+                        network_scope.check()
+                        if _netease_cancelled(is_cancelled):
+                            return cancelled
+                        if not result.success:
+                            if result.error_code in transport_codes:
+                                continue
+                            return original
+                        expected = _netease_expected_seconds(song.duration, candidate.duration)
+                        ext = _inspect_netease_result(result, stage, expected, requested)
+                        result.via_platform = _FALLBACK_NAMES[platform]
+                        if not result.is_preview:
+                            return _publish_netease_result(result, stage, output, ext,
+                                                           include_cover, is_cancelled)
+                        # A preview is an access/entitlement outcome, never a
+                        # reason to try a further source. Preserve it as preview.
+                        return _publish_netease_result(result, stage, output, ext,
+                                                       include_cover, is_cancelled)
+                    except Exception as exc:
+                        if _netease_cancelled(is_cancelled):
+                            return cancelled
+                        if getattr(exc, "error_code", "") in transport_codes:
+                            continue
+                        return original
+            if best is not None:
+                return _publish_netease_result(best, stage, output, best_ext,
+                                               include_cover, is_cancelled)
+            return original
+    except Exception:
+        if _netease_cancelled(is_cancelled):
+            return cancelled
+        return DownloadResult(error_message="下载文件保存失败，未覆盖已有文件，请稍后重试")

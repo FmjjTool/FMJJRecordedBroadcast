@@ -24,7 +24,7 @@ from mutagen.mp3 import MP3
 from mutagen.id3 import ID3, TIT2, TPE1, TALB, TRCK, APIC
 from mutagen.mp4 import MP4
 
-from .music_api import NeteaseAPI, APIException
+from .music_api import NeteaseAPI, APIException, _request_error_code
 from .cookie_manager import CookieManager, parse_cookie_string
 
 
@@ -64,11 +64,14 @@ class DownloadResult:
     error_message: str = ""
     music_info: Optional[MusicInfo] = None
     cancelled: bool = False
+    error_code: str = ""
 
 
 class DownloadException(Exception):
     """下载异常类"""
-    pass
+    def __init__(self, message: str, *, error_code: str = ""):
+        super().__init__(message)
+        self.error_code = error_code
 
 
 MAX_AUDIO_BYTES = 512 * 1024 * 1024
@@ -78,11 +81,13 @@ _MEDIA_CHUNK_BYTES = 64 * 1024
 
 
 class _MediaTransferInterrupted(DownloadException):
-    pass
+    def __init__(self, message: str):
+        super().__init__(message, error_code="media_transfer")
 
 
 class _IncompleteMediaTransfer(DownloadException):
-    pass
+    def __init__(self, message: str):
+        super().__init__(message, error_code="media_transfer")
 
 
 class _DownloadCancelled(DownloadException):
@@ -127,8 +132,17 @@ def _open_bounded_media_response(url: str, *, timeout: tuple[int, int],
                 # credentials or move the request to an unreviewed host.
                 response = session.get(
                     url, stream=True, timeout=timeout, allow_redirects=False)
-            except (requests.ConnectionError, requests.Timeout):
+            except requests.exceptions.SSLError:
                 _check_cancel(cancel_event)
+                raise DownloadException(
+                    "媒体服务 TLS 校验失败", error_code="tls") from None
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                _check_cancel(cancel_event)
+                code = _request_error_code(exc)
+                if code != "network":
+                    message = ("媒体服务 TLS 校验失败" if code == "tls"
+                               else "媒体服务请求失败")
+                    raise DownloadException(message, error_code=code) from None
                 raise _MediaTransferInterrupted("媒体传输连接失败") from None
             except requests.RequestException:
                 _check_cancel(cancel_event)
@@ -174,9 +188,22 @@ def _iter_bounded_media_chunks(response, max_bytes: int, cancel_event=None):
                 raise DownloadException("媒体响应超过安全大小限制")
             total += len(chunk)
             yield bytes(chunk)
+    except requests.exceptions.SSLError:
+        _check_cancel(cancel_event)
+        raise DownloadException(
+            "媒体服务 TLS 校验失败", error_code="tls") from None
+    except (requests.ConnectionError, requests.Timeout,
+            requests.exceptions.ChunkedEncodingError) as exc:
+        _check_cancel(cancel_event)
+        code = _request_error_code(exc)
+        if code != "network":
+            message = ("媒体服务 TLS 校验失败" if code == "tls"
+                       else "媒体服务响应读取失败")
+            raise DownloadException(message, error_code=code) from None
+        raise _MediaTransferInterrupted("媒体传输中断") from None
     except requests.RequestException:
         _check_cancel(cancel_event)
-        raise _MediaTransferInterrupted("媒体传输中断") from None
+        raise DownloadException("媒体服务响应读取失败") from None
 
 
 def _expected_media_size(value) -> int:
@@ -358,7 +385,9 @@ class MusicDownloader:
             
         except APIException as e:
             _check_cancel(cancel_event)
-            raise DownloadException(f"API调用失败: {e}")
+            raise DownloadException(
+                f"API调用失败: {e}",
+                error_code=getattr(e, "error_code", "")) from None
         except DownloadException:
             raise
         except Exception as e:
@@ -465,9 +494,13 @@ class MusicDownloader:
                             cancel_event.wait(2 ** attempt)
                             _check_cancel(cancel_event)
                     else:
-                        raise DownloadException("下载失败（媒体传输多次中断或不完整）") from None
+                        raise DownloadException(
+                            "下载失败（媒体传输多次中断或不完整）",
+                            error_code="media_transfer") from None
             else:
-                raise DownloadException("下载失败（媒体传输多次中断或不完整）") from None
+                raise DownloadException(
+                    "下载失败（媒体传输多次中断或不完整）",
+                    error_code="media_transfer") from None
 
             # 封面字节只下载一次：内嵌标签与独立封面文件共用
             _check_cancel(cancel_event)
