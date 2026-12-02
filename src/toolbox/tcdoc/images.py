@@ -186,7 +186,8 @@ def _doc_folder(doc_key: str, doc_name: str) -> str:
 
 def _target_path(doc_name: str, rec: dict) -> Path:
     """按文档 / 工作表 / 字段归档；文件名带行摘要 + 记录 ID 便于翻找。"""
-    field_dir = cfg_mod.images_dir() / _doc_folder(rec.get("doc_key"), doc_name)
+    from .revision import _history_dir
+    field_dir = _history_dir("图片") / _doc_folder(rec.get("doc_key"), doc_name)
     field_dir = field_dir / _folder_name(rec.get("tab_name") or rec.get("tab_id"), 24)
     field_dir = field_dir / _folder_name(rec.get("field"), 16)
     summary = _folder_name(rec.get("summary") or f"第{rec.get('row_no') or 1}行", 24)
@@ -198,8 +199,9 @@ def _target_path(doc_name: str, rec: dict) -> Path:
 
 
 def _relative(path: Path) -> str:
+    from .revision import _history_dir
     try:
-        return path.relative_to(cfg_mod.data_dir()).as_posix()
+        return path.relative_to(_history_dir()).as_posix()
     except ValueError:
         return str(path)
 
@@ -387,8 +389,11 @@ class _ImageBudget:
 def _safe_image_path(path: Path, scope=None) -> Path:
     """只允许图片根内普通路径；拒绝静态链接、重解析点和多硬链接。"""
     try:
+        # Owned-part cleanup must still validate paths after scope cancellation.
+        from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
         path = Path(path)
-        root = Path(os.path.abspath(cfg_mod.images_dir()))
+        root = Path(os.path.abspath(Path(get_export_dir_readonly())
+                                    / EXPORT_CATEGORIES["tcdoc"] / "图片"))
         if any(part == ".." for part in path.parts):
             raise ValueError
         path = Path(os.path.abspath(path))
@@ -480,8 +485,6 @@ def _download(url: str, target: Path, cookies: dict | None = None,
             size = _validate_file(target, check)
             check()
             return target, size
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _safe_image_path(target, scope)
         headers = dict(HEADERS)
         # 子域图床仅公开请求，账户 Cookie 绝不发往 CDN；响应 Cookie 不复用。
         if urlsplit(url).hostname == "docs.qq.com" and jar:
@@ -533,6 +536,11 @@ def _download(url: str, target: Path, cookies: dict | None = None,
                         check()
                         reservation.enter_context(reserve(int(length) if length is not None else MAX_BYTES,
                                                           check=check))
+                        with scope.effect():
+                            check()
+                            _safe_image_path(target, scope)
+                            target.parent.mkdir(parents=True, exist_ok=True)
+                            _safe_image_path(target, scope)
                         fd, name = tempfile.mkstemp(prefix=".tcdoc-image-", suffix=".part",
                                                     dir=target.parent)
                         part = Path(name)

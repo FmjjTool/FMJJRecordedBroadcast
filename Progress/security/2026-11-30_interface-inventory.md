@@ -2,6 +2,14 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-02（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：SEC-17 图片下载caller顺序（2026-12-02）
+
+仅images.py四定义：_target_path/_relative用只读canonical根；_safe_image_path用现有只读配置组合根，保留取消后owned part清理，不新增活动检查；_download原mkdir块移至响应头和真实reserve后，在scope.effect内复验并创建。DB/download_doc、HTTP/身份/MIME/长度/流量/decoder/并发/retry/发布规则未改。
+
+实际旧入口RED6/6→最终GREEN41/41。真实httpx MockTransport、文件sink/reserve与image_probe Windows Job/全帧decoder（8次gateway），成功未mock。覆盖早拒零业务目录、quota保旧、lease+effect先于mkdir、取消原异常/owned part、根外/设备/穿越/hardlink/替换inode、HTTP/TLS/头/坏图/短流/超长/预算/写盘/发布/缓存/重试。audit拒绝为空；Windows NUL只放行stdlib精确DEVNULL调用。初轮MD5夹具、DEVNULL审计误判与正常reserve一次creating getter的错误预期均留档，仅修定位并加强来源断言，生产未放宽。
+
+Root复核四定义外AST一致、10源AST/内存compile/SHA，冻结_smoking/sec17_image_caller_20261202/final_source_manifest.json。有效quota拒绝可留既有control lock，_absolute旧creating data_dir独立caller未改，future entry/metadata/全writer/DB-WAL仍缺。D4与SEC-17保持OPEN，已知12包不减。仅虚构独立根，无真实凭据/API/业务数据/用户实例；未重试受拒SQLite专项或历史清理。
+
 ## 追加现行状态：SEC-17 诊断整轮硬截止与剩余契约（2026-12-02）
 
 collector.probe→固定browser_probe→原诊断owner/真实_write_diagnostic→context/browser/Playwright关闭→严格相对artifact DTO，整轮位于现有suspended Windows worker/owned Job。公开入口先纯校验四字段，再创建根与worker；父端仅建立绑定原scope的私有回执，probe_path复验后纯Path重建，不stat/read/mkdir。桌面唯一caller的done先验原回执，结束busy不触发DB刷新尾链；未改Windows生命周期和诊断sink。
