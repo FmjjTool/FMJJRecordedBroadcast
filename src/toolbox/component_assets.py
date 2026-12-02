@@ -6,7 +6,24 @@ This module performs no downloads or application configuration access.
 """
 from __future__ import annotations
 
+from types import MappingProxyType
+
 from .component_trust import AssetSpec, ComponentTrustError
+
+# Official ip7z/7zip release 26.06, asset 720544336: API digest and size
+# authenticated the whole MSI before read-only MSI/CAB decoding (2026-12-02).
+# These two hashes come from that authenticated package, never a local receipt
+# or the candidate application directory. This does not verify a DLL closure.
+SEVENZIP_PACKAGE = AssetSpec(
+    '7zip-msi-x64', '26.06',
+    'https://github.com/ip7z/7zip/releases/download/26.06/7z2606-x64.msi',
+    2003456, '6dc822569e777d9a3ecd5ffcbc22b55600af87e6c5d9810a64e8566cf5a4af9f',
+)
+# MSI File IDs _7z.exe / _7z.dll, sequences 6 / 5 in embedded product.cab.
+SEVENZIP_MEMBERS = MappingProxyType({
+    '7z.exe': (574464, 'dc0493429fe28136fcb177a0e77c9875cbb3b0bff5f2f8eeba4df302e98cef76'),
+    '7z.dll': (1897984, '500db9eb17f3c21b729ba41dd02ecfe1823da05028c7e4ba129084cc74cc364e'),
+})
 
 # Gyan fixed release sidecar: packages/ffmpeg-9.1-essentials_build.zip.sha256
 FFMPEG_ARCHIVE = AssetSpec(

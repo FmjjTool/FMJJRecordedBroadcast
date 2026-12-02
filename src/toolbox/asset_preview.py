@@ -143,6 +143,10 @@ def extract_video_preview_frame(path: str) -> bytes | None:
     try:
         source, expected = _checked_local_file(
             path, _MAX_VIDEO_BYTES, "媒体视频超过安全大小限制")
+        source = os.path.abspath(source)
+        if (_checked_local_file(source, _MAX_VIDEO_BYTES,
+                                "媒体视频超过安全大小限制")[1] != expected):
+            return None
         from toolbox.utils import find_ffmpeg_exe
         exe = find_ffmpeg_exe(strict=True)
         if not exe:
@@ -193,6 +197,27 @@ def _normalize_detail_frame(data: bytes) -> bytes | None:
             return normalized if len(normalized) <= _MAX_DETAIL_FRAME_BYTES else None
         finally:
             rgb.close()
+    except Exception:
+        return None
+
+
+def extract_image_preview_frame(path: str) -> bytes | None:
+    """Return a bounded local-image frame for the asset detail view."""
+    try:
+        source, expected = _checked_media_file(path)
+        source = os.path.abspath(source)
+        if _checked_media_file(source)[1] != expected:
+            return None
+        with open(source, "rb") as stream:
+            if _file_identity(os.fstat(stream.fileno())) != expected:
+                return None
+            data = stream.read(_MAX_IMAGE_BYTES + 1)
+            if len(data) > _MAX_IMAGE_BYTES:
+                return None
+            if (_file_identity(os.fstat(stream.fileno())) != expected
+                    or _checked_media_file(source)[1] != expected):
+                return None
+        return _normalize_detail_frame(data)
     except Exception:
         return None
 

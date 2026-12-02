@@ -7,9 +7,19 @@ the existing webui_local_llm actions; this module only exposes their status.
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
+
+from toolbox import output_privacy
+
+
+def _safe_diagnostic(value, limit: int) -> str:
+    cleaned = output_privacy.clean_text(value)
+    if cleaned == "[已隐藏敏感信息]":
+        return cleaned
+    return cleaned[:limit]
 
 
 def _douyin_sign() -> tuple[bool, str]:
@@ -26,7 +36,7 @@ def _douyin_sign() -> tuple[bool, str]:
                 == os.path.normcase(os.path.abspath(which)))
         return True, f"node: {'PATH' if same else 'Playwright 内置'}"
     except Exception as exc:
-        return False, f"node 未找到: {str(exc)[:20]}"
+        return False, f"node 未找到: {_safe_diagnostic(str(exc), 20)}"
 
 
 def _browser_engine() -> tuple[bool, str]:
@@ -77,7 +87,7 @@ def _clip_model() -> tuple[bool, str]:
         return False, "缺 onnxruntime"
     status = image_embedding.model_status()
     if not status.get("ready"):
-        return False, str(status.get("reason") or "未下载")[:40]
+        return False, _safe_diagnostic(str(status.get("reason") or "未下载"), 40)
     size = status.get("size") or 0
     return True, (f"已就绪 {size / 1024 ** 2:.0f}MB" if size else "已就绪")
 
@@ -164,7 +174,7 @@ def dependency_status() -> dict:
         try:
             ok, detail = check()
         except Exception as exc:
-            ok, detail = False, f"检测异常: {str(exc)[:40]}"
+            ok, detail = False, f"检测异常: {_safe_diagnostic(str(exc), 40)}"
         items.append({"key": key, "name": name, "usage": usage,
                       "ok": bool(ok), "detail": detail})
     local = optional_runtime.status()
@@ -179,10 +189,14 @@ def dependency_status() -> dict:
                       "ok": ready, "optional": True,
                       "detail": "已就绪" if ready else "未下载",
                       "local_llm_kind": kind})
-    return {
+    result = {
         "items": items,
         "ready": sum(1 for item in items if item["ok"]),
         "total": len(items),
         "note": "源码运行时可安装缺失的 Python 依赖；打包版缺失内置组件请重装软件。"
                 "本地总结模块和模型可分别下载、卸载。",
     }
+    try:
+        return json.loads(output_privacy.json_bytes(result))
+    except (TypeError, ValueError, OverflowError, UnicodeError, RecursionError):
+        raise ValueError() from None

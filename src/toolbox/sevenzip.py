@@ -84,7 +84,9 @@ class Entry:
 
 _found: dict[str, str] = {}
 _EXECUTION_BLOCKED = threading.Event()
+_EXECUTION_GATE = threading.RLock()
 _RETAINED_PROGRAMS = []
+_RETAINED_EXECUTIONS = []
 _EXTRACTION_BLOCKED = threading.Event()
 _RETAINED_EXTRACTIONS = []
 
@@ -240,9 +242,8 @@ def _limit_job(job):
 def _execute(args, *, password=None, timeout=120, stop_event=None,
              max_stdout=MAX_LIST_BYTES, stdout_sink=None, cwd=None, check_resources=None):
     """所有子进程共享硬输出上限、绝对期限、取消及进程树收尾。"""
-    from .process_tree import create_kill_job, assign_job, terminate_job
-    from .sevenzip_runtime import Program
-    from .subprocess_guard import _resume_windows
+    from .process_tree import assign_job
+    from .sevenzip_runtime import Program, JobLease, ResumeLease, ensure_available
     if (type(timeout) not in (int, float) or not math.isfinite(timeout)
             or not 0 < timeout <= OPERATION_TIMEOUT
             or type(max_stdout) is not int or not 0 <= max_stdout <= MAX_FILE_BYTES
@@ -260,31 +261,64 @@ def _execute(args, *, password=None, timeout=120, stop_event=None,
     _remaining(deadline, stop_event)
     if not _PROCESS_SLOTS.acquire(blocking=False):
         raise SevenZipError('压缩包操作繁忙，请稍后重试')
-    proc, job, program = None, None, None
+    proc, job, program, lease, resume_owner = None, None, None, None, None
+    process_handle = None
+    process_handle_closed = False
+    spawn_started = spawn_returned = False
     threads, faults, captured, counts = [], [], bytearray(), [0, 0]
+    stream_closures = {}
+    candidate = None
+
+    def close_stream(stream):
+        # An uncertain close is never retried or relabelled as successful.
+        key = id(stream)
+        if key not in stream_closures:
+            stream_closures[key] = False
+            try:
+                stream.close()
+                stream_closures[key] = stream.closed is True
+            except BaseException:
+                pass
+        return stream_closures[key] is True
+
     try:
-        program = Program(bin_dir(), cwd)
+        program = Program(bin_dir(), cwd, deadline=deadline, stop_event=stop_event)
         program.__enter__()
         _remaining(deadline, stop_event)
-        job = create_kill_job()
-        if not job or not _limit_job(job):
+        lease = JobLease.create()
+        job = lease.handle
+        if not _limit_job(job):
             raise SevenZipError('无法建立安全子进程边界')
-        program.check()
-        proc = subprocess.Popen(
-            [str(program.path), '-sccUTF-8', *args], stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, stdin=subprocess.PIPE if data else subprocess.DEVNULL,
-            creationflags=_NO_WINDOW | 4, bufsize=0, cwd=str(program.cwd),
-            env=program.env, shell=False, close_fds=True)
-        if not assign_job(job, proc):
-            raise SevenZipError('无法建立安全子进程边界')
-        _remaining(deadline, stop_event)
-        program.check()
-        _resume_windows(proc)
+        # Block registration and the final spawn/resume admission share a gate.
+        # The runtime gate additionally serializes its own failed pin cleanup.
+        with _EXECUTION_GATE, program.admission():
+            _remaining(deadline, stop_event)
+            if _EXECUTION_BLOCKED.is_set():
+                raise SevenZipError('7-Zip 上次执行收尾不明，请重启程序后检查')
+            program.check()
+            spawn_started = True
+            proc = subprocess.Popen(
+                [str(program.path), '-sccUTF-8', *args], stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, stdin=subprocess.PIPE if data else subprocess.DEVNULL,
+                creationflags=_NO_WINDOW | 4, bufsize=0, cwd=str(program.cwd),
+                env=program.env, shell=False, close_fds=True)
+            spawn_returned = True
+            process_handle = proc._handle
+            if not assign_job(job, proc):
+                raise SevenZipError('无法建立安全子进程边界')
+            _remaining(deadline, stop_event)
+            if _EXECUTION_BLOCKED.is_set():
+                raise SevenZipError('7-Zip 上次执行收尾不明，请重启程序后检查')
+            program.check()
+            resume_owner = ResumeLease(proc, deadline=deadline, stop_event=stop_event)
+            resume_owner.resume()
 
         def read_output(stream, index, limit):
             try:
                 while True:
                     chunk = stream.read(min(65536, max(1, limit - counts[index] + 1)))
+                    if not isinstance(chunk, bytes):
+                        raise SevenZipError('读取或保存压缩包输出失败')
                     if not chunk:
                         break
                     counts[index] += len(chunk)
@@ -296,7 +330,7 @@ def _execute(args, *, password=None, timeout=120, stop_event=None,
                             captured.extend(chunk)
                         else:
                             stdout_sink(chunk)
-            except Exception:
+            except BaseException:
                 faults.append('读取或保存压缩包输出失败')
 
         for index, stream, limit in ((0, proc.stdout, max_stdout), (1, proc.stderr, 65536)):
@@ -304,8 +338,9 @@ def _execute(args, *, password=None, timeout=120, stop_event=None,
             threads.append(thread)
             thread.start()
         if data:
-            proc.stdin.write(data)
-            proc.stdin.close()
+            written = proc.stdin.write(data)
+            if type(written) is not int or written != len(data) or not close_stream(proc.stdin):
+                raise SevenZipError('压缩包口令输入失败')
         while True:
             _remaining(deadline, stop_event)
             if check_resources is not None:
@@ -319,46 +354,71 @@ def _execute(args, *, password=None, timeout=120, stop_event=None,
             raise SevenZipError(faults[0])
         if check_resources is not None:
             check_resources()
-        if proc.returncode != 0:
+        if type(proc.returncode) is not int or proc.returncode != 0:
             raise SevenZipError('压缩包操作失败，请检查完整性与口令', proc.returncode)
-        return bytes(captured), counts[0]
+        candidate = bytes(captured), counts[0]
     except SevenZipError:
         raise
     except Exception:
         raise SevenZipError('压缩包操作失败，未发布输出') from None
     finally:
-        cleanup_ok = True
+        # CPython can fail after CreateProcess but before Popen returns its
+        # owner. An empty Job is no proof about that unreturned suspended child.
+        cleanup_ok = not (spawn_started and not spawn_returned)
+        # Cleanup has a separate, bounded grace period after business expiry.
+        cleanup_deadline = time.monotonic() + 6.0
         if proc is not None:
             try:
                 if proc.poll() is None:
                     proc.terminate()
-                proc.wait(timeout=2)
-            except Exception:
+                status = proc.wait(timeout=max(0.0, min(2.0, cleanup_deadline - time.monotonic())))
+                if type(status) is not int or type(proc.returncode) is not int:
+                    cleanup_ok = False
+            except BaseException:
                 try:
-                    proc.kill(); proc.wait(timeout=2)
-                except Exception:
+                    proc.kill()
+                    status = proc.wait(timeout=max(0.0, min(2.0, cleanup_deadline - time.monotonic())))
+                    if type(status) is not int or type(proc.returncode) is not int:
+                        cleanup_ok = False
+                except BaseException:
                     cleanup_ok = False
-        if job:
+        if job is not None:
             try:
-                if not terminate_job(job):
+                # A main-process exit is insufficient: retain the pair until
+                # the still-owned Job has proved ActiveProcesses == 0.
+                if lease is None or lease.finish() is not True:
                     cleanup_ok = False
-            except Exception:
+            except BaseException:
+                cleanup_ok = False
+        if resume_owner is not None:
+            try:
+                if resume_owner.close() is not True:
+                    cleanup_ok = False
+            except BaseException:
                 cleanup_ok = False
         for thread in threads:
             try:
-                thread.join(2)
-            except Exception:
+                thread.join(max(0.0, cleanup_deadline - time.monotonic()))
                 if thread.is_alive():
                     cleanup_ok = False
-            if thread.is_alive():
+            except BaseException:
                 cleanup_ok = False
         if proc is not None:
             for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except Exception:
+                if stream is not None and not close_stream(stream):
+                    cleanup_ok = False
+            if cleanup_ok:
+                try:
+                    # Popen owns this wrapper. Never close its numeric handle
+                    # independently, and never retry a failed wrapper close.
+                    if process_handle is None or process_handle.closed is not False:
+                        raise SevenZipError('无法确认压缩包进程句柄')
+                    process_handle.Close()
+                    process_handle_closed = process_handle.closed is True
+                    if not process_handle_closed:
                         cleanup_ok = False
+                except BaseException:
+                    cleanup_ok = False
         try:
             if program is not None:
                 program_ok = False
@@ -368,13 +428,47 @@ def _execute(args, *, password=None, timeout=120, stop_event=None,
                     except BaseException:
                         pass
                 if not program_ok:
-                    _RETAINED_PROGRAMS.append(program)
                     cleanup_ok = False
         finally:
+            if not cleanup_ok:
+                # Register failure before reopening a process slot.
+                with _EXECUTION_GATE:
+                    _EXECUTION_BLOCKED.set()
+                    context = {'program': program, 'job': job, 'lease': lease,
+                               'proc': proc, 'resume_owner': resume_owner,
+                               'process_handle': process_handle,
+                               'process_handle_closed': process_handle_closed,
+                               'spawn_started': spawn_started,
+                               'spawn_returned': spawn_returned,
+                               'threads': threads,
+                               'stream_closures': stream_closures, 'faults': faults}
+                    _RETAINED_EXECUTIONS.append(context)
+                    if program is not None and not any(p is program for p in _RETAINED_PROGRAMS):
+                        _RETAINED_PROGRAMS.append(program)
             _PROCESS_SLOTS.release()
         if not cleanup_ok:
-            _EXECUTION_BLOCKED.set()
-            raise SevenZipError('7-Zip 执行收尾不明，已阻止后续启动')
+            # Preserve every owner, including failed/unassigned suspended
+            # processes and still-running output readers, without a retry.
+            raise SevenZipError('7-Zip 执行收尾不明，已阻止后续启动') from None
+    # A candidate is not a success until cleanup and the original budget agree.
+    try:
+        with _EXECUTION_GATE:
+            _remaining(deadline, stop_event)
+            if _EXECUTION_BLOCKED.is_set():
+                raise SevenZipError('7-Zip 上次执行收尾不明，请重启程序后检查')
+            if check_resources is not None:
+                check_resources()
+            _remaining(deadline, stop_event)
+            if _EXECUTION_BLOCKED.is_set():
+                raise SevenZipError('7-Zip 上次执行收尾不明，请重启程序后检查')
+            ensure_available()
+            if candidate is None:
+                raise SevenZipError('压缩包操作失败，未发布输出')
+            return candidate
+    except SevenZipError:
+        raise
+    except Exception:
+        raise SevenZipError('压缩包操作失败，未发布输出') from None
 
 
 def _is_link(info):

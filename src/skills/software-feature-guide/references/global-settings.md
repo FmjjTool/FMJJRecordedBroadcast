@@ -21,7 +21,7 @@
 -   「启动时自动检查更新（每天最多一次）」默认开启，可在同一行取消：启动约 15 秒后后台查询一次，失败静默、不阻塞启动；发现新版本只弹一次托盘气泡，不自动下载或安装。与「以后不再提醒这个版本」配合，写入 `config.json` 的 `auto_check_update` / `update_last_check` / `update_skip_version`。
 -   更新安装前必须先真正退出进程（关闭窗口只是隐藏到托盘，exe 被占用）：由 `updater.launch_installer` 写临时 cmd 等本进程 PID 消失后再运行安装器；直播录制/监控进行中会拒绝更新，提示先停止录制。
 -   「全局设置 → 运行环境与组件」默认收起，点击整行标题展开，再次点击收起，右侧箭头同步指示状态；支持键盘聚焦后按空格切换。展开 / 收起保留已填写的 FFmpeg 路径、组件选项与检测结果，不写入折叠偏好。WebUI「全局设置 → 依赖与组件」也默认收起，展开后沿用相同依赖状态、提供受控 Python 包安装任务，并就地显示进度、取消与重试。
--   「全局设置 → 运行环境与组件 → 依赖与可选组件」逐项显示 ffmpeg、ffprobe、PySide6、requests、Pillow、BeautifulSoup4、lxml、httpx、openpyxl、mutagen、websocket-client、playwright、抖音签名环境（node）的状态、版本与用途；缺失项标红。
+-   「全局设置 → 运行环境与组件 → 依赖与可选组件」逐项显示 ffmpeg、ffprobe、PySide6、requests、Pillow、BeautifulSoup4、lxml、httpx、openpyxl、mutagen、websocket-client、playwright、抖音签名环境（node）的状态、版本与用途；缺失项标红。依赖状态 DTO 在返回前执行最终有限 JSON 脱敏与序列化校验，无法安全表示时拒绝返回；这不限制检测过程本身的资源使用，也不改变组件检测或安装行为。
 -   可选依赖显示「可选」而非「缺失」、不计入缺失数量：Git（资料站拉代码）、Node.js（资料站前端构建，需 node + npm 同时在 PATH，内置 node 无 npm），点「下载」跳官方下载页，装完需加入系统 PATH。
 -   本地总结模块与 GGUF 模型同样标「可选」，不在 FULL 内置清单；依赖清单两行可直接选择下载/卸载 CPU / Vulkan GPU 模块或推荐/已准备模型，并与本卡片下方专用面板共用状态和确认流程；模型也可导入，详见「直播总结」一节。
 -   全软件的依赖安装与卸载入口统一在本卡片（约定 11）；功能页只提示所需依赖，不再单独提供安装或卸载按钮。

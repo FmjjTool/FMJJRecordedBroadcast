@@ -1017,12 +1017,8 @@ class AssetPage(BasePage):
 
         def work():
             if kind == "image":
-                from PIL import Image
-                img = Image.open(item["path"]).convert("RGB")
-                img.thumbnail((760, 420), Image.LANCZOS)
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                return buf.getvalue()
+                from toolbox.asset_preview import extract_image_preview_frame
+                return extract_image_preview_frame(item["path"])
             if kind == "video":
                 from toolbox.asset_preview import extract_video_preview_frame
                 return extract_video_preview_frame(item["path"])
