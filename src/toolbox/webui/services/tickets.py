@@ -24,23 +24,35 @@ class TicketsService:
                 is_cancelled=lambda: bool(task.cancel_requested)))
         return {"job": job.id}
 
+    def start_details(self, payload: dict) -> dict:
+        if self.jobs is None:
+            raise ValueError("任务服务不可用")
+        payload = webui_tickets.prepare_selection(payload)
+        job = self.jobs.submit(
+            "tickets_details", lambda task: self._selection_job(task, dict(payload), False))
+        return {"job": job.id}
+
     def start_export(self, payload: dict) -> dict:
         if self.jobs is None:
             raise ValueError("任务服务不可用")
-        payload = webui_tickets.prepare_payload(payload)
+        payload = webui_tickets.prepare_selection(payload)
         job = self.jobs.submit(
             "tickets_export",
-            lambda task: self._export_job(task, dict(payload)))
+            lambda task: self._selection_job(task, dict(payload), True))
         return {"job": job.id}
 
-    def _export_job(self, job, payload: dict) -> dict:
+    def _selection_job(self, job, payload: dict, exporting: bool) -> dict:
         def cancelled() -> bool:
             return bool(job.cancel_requested)
 
         try:
-            return webui_tickets.export(
+            result = (webui_tickets.export if exporting else webui_tickets.details)(
                 payload, on_log=job.log, is_cancelled=cancelled)
-        except ValueError as exc:
-            if "取消" in str(exc):
-                raise JobCancelled(str(exc)) from exc
+            job.result = result
+            return result
+        except webui_tickets.TicketOperationCancelled as exc:
+            job.result = exc.result
+            raise JobCancelled(str(exc)) from exc
+        except webui_tickets.TicketOperationFailure as exc:
+            job.result = exc.result
             raise

@@ -17,13 +17,16 @@
 from __future__ import annotations
 
 import re
+import time
+from functools import wraps
 
 from toolbox import account_tracker_task as _acc
 from toolbox import content_collect_task as _content
 from toolbox import fan_groups_task as _fan
 from toolbox import info_collect_task as _info
 from toolbox import quark_backup_task as _quark
-from toolbox.config_manager import load_convert_config, save_convert_config
+from toolbox.config_manager import (load_convert_config, load_convert_config_readonly,
+                                    save_convert_config)
 from toolbox.tcdoc import task as _tcdoc
 from toolbox.webwiki import analytics_task as _webwiki
 
@@ -52,6 +55,17 @@ _PAGE_KEYS = {
 }
 # 站点访问统计的两个补采时间点（空 = 不启用）
 _WEBWIKI_EXTRA_TIME_KEYS = ("webwiki_analytics_time2", "webwiki_analytics_time3")
+_LABELS = {
+    "tcdoc": ("腾讯文档监控", "指标 / 表格 / 修订记录 / 成员名单按选项采集"),
+    "tracker": ("网媒账号追踪", "粉丝 / 关注 / 获赞等指标定时采集"),
+    "music": ("音乐账号追踪", "网易云 / QQ音乐 / 酷狗等指标定时采集"),
+    "quark": ("夸克网盘备份", "本地目录增量备份到网盘指定文件夹"),
+    "webwiki": ("站点访问统计", "mandisa.wiki 后台访问统计每日采集"),
+    "fangroups": ("粉丝群快照", "已订阅粉丝群 / QQ群的人数定时快照"),
+    "info": ("作品增量", "信息获取账号的最新作品定时入库（只入库不下媒体）"),
+    "chaohua": ("微博超话采集", "已订阅超话的最新帖子与互动指标定时入库"),
+    "douyin_index": ("抖音指数快照", "已订阅达人的趋势与粉丝画像定时保存快照"),
+}
 
 
 def _webwiki_times(cfg: dict) -> list[str]:
@@ -79,46 +93,88 @@ def _next_run(data: dict) -> str:
 
 
 def list_tasks() -> list[dict]:
-    """返回本软件注册的全部计划任务（含未安装项），供管理页展示。"""
-    cfg = load_convert_config()
-    rows = [
-        ("tcdoc", "腾讯文档监控", "指标 / 表格 / 修订记录 / 成员名单按选项采集",
-         _tcdoc.TASK_NAME, _tcdoc.info()),
-        ("tracker", "网媒账号追踪", "粉丝 / 关注 / 获赞等指标定时采集",
-         _acc.TASK_NAMES["tracker"], _acc.info("tracker")),
-        ("music", "音乐账号追踪", "网易云 / QQ音乐 / 酷狗等指标定时采集",
-         _acc.TASK_NAMES["music"], _acc.info("music")),
-        ("quark", "夸克网盘备份", "本地目录增量备份到网盘指定文件夹",
-         _quark.TASK_NAME, _quark.info()),
-        ("webwiki", "站点访问统计", "mandisa.wiki 后台访问统计每日采集",
-         _webwiki.TASK_NAME, _webwiki.info()),
-        ("fangroups", "粉丝群快照", "已订阅粉丝群 / QQ群的人数定时快照",
-         _fan.TASK_NAME, _fan.info()),
-        ("info", "作品增量", "信息获取账号的最新作品定时入库（只入库不下媒体）",
-         _info.TASK_NAME, _info.info()),
-        ("chaohua", "微博超话采集", "已订阅超话的最新帖子与互动指标定时入库",
-         _content.TASK_NAMES["chaohua"], _content.info("chaohua")),
-        ("douyin_index", "抖音指数快照", "已订阅达人的趋势与粉丝画像定时保存快照",
-         _content.TASK_NAMES["douyin_index"], _content.info("douyin_index")),
-    ]
+    """Compatibility list; unknown queries retain rows with installed=None."""
+    return task_state()["tasks"]
+
+
+def task_state() -> dict:
+    """Strict read-only overview; an empty scheduler is distinct from query failure."""
+    from toolbox import task_scheduler as scheduler
+    cfg, config_ok, native = {}, True, []
+    try:
+        cfg = load_convert_config_readonly()
+    except Exception:
+        config_ok = False
+    deadline = time.monotonic() + 60
+    try:
+        with scheduler.operation_scope(deadline=deadline):
+            for task_id in _CFG_KEYS:
+                for name in scheduler.native_targets(task_id):
+                    try:
+                        item = scheduler.native_snapshot(name, deadline=deadline)
+                        native.append({"id": task_id, "name": name, "state": item["state"],
+                                       "next_run": item["next_run"], "error": ""})
+                    except Exception:
+                        native.append({"id": task_id, "name": name, "state": "unknown", "next_run": "-",
+                                       "error": "系统计划任务状态无法核实"})
+    except Exception:
+        known = {item["name"] for item in native}
+        native.extend({"id": task_id, "name": name, "state": "unknown", "next_run": "-",
+                       "error": "系统计划任务状态无法核实"}
+                      for task_id in _CFG_KEYS for name in scheduler.native_targets(task_id) if name not in known)
     out = []
-    for tid, label, usage, task_name, data in rows:
+    for tid, (label, usage) in _LABELS.items():
         mode_key, time_key, interval_key = _CFG_KEYS[tid]
-        if tid == "webwiki":
+        if not config_ok:
+            schedule = "设置不可读"
+        elif tid == "webwiki":
             schedule = "每天 " + " / ".join(sorted(_webwiki_times(cfg)))
         else:
             schedule = _schedule_text(cfg, mode_key, time_key, interval_key)
+        items = [item for item in native if item["id"] == tid]
+        unknown = any(item["state"] == "unknown" for item in items)
+        present = [item for item in items if item["state"] == "present"]
+        next_values = [(scheduler._next_run_dt(item["next_run"]), item["next_run"]) for item in present]
+        next_values = [item for item in next_values if item[0] is not None]
         out.append({
             "id": tid,
             "label": label,
             "usage": usage,
             "page": _PAGE_KEYS[tid],
-            "task_name": task_name,
+            "task_name": scheduler.TASK_NAMES[tid],
             "schedule": schedule,
-            "installed": bool(data),
-            "next_run": _next_run(data) if data else "-",
+            "installed": None if unknown else bool(present),
+            "query_state": "unknown" if unknown else "present" if present else "empty",
+            "next_run": min(next_values, key=lambda item: item[0])[1] if next_values else "-",
+            "native_tasks": [item["name"] for item in items],
         })
-    return out
+    unknown = any(item["state"] == "unknown" for item in native)
+    state = "unknown" if unknown else "present" if any(item["state"] == "present" for item in native) else "empty"
+    return {"tasks": out, "native_tasks": native, "query_state": state,
+            "complete": not unknown and config_ok, "config_readable": config_ok,
+            "error": "系统计划任务状态无法完整核实" if unknown else "计划设置不可读" if not config_ok else ""}
+
+
+def _deletion_plans():
+    from toolbox.task_deletion import PLANS
+    return PLANS
+
+
+def plan_task_deletion(payload) -> dict:
+    return _deletion_plans().plan(payload)
+
+
+def execute_task_deletion(payload, *, on_progress=None, is_cancelled=None) -> dict:
+    return _deletion_plans().execute(payload, on_progress=on_progress, is_cancelled=is_cancelled)
+
+
+def _scheduler_operation(function):
+    @wraps(function)
+    def wrapped(*args, **kwargs):
+        from toolbox.task_scheduler import operation_scope
+        with operation_scope(deadline=time.monotonic() + 90):
+            return function(*args, **kwargs)
+    return wrapped
 
 
 def get_schedule(task_id: str) -> dict:
@@ -222,6 +278,7 @@ def save_schedule(task_id: str, mode: str, time_text: str, interval: int,
     save_convert_config(cfg)
 
 
+@_scheduler_operation
 def install(task_id: str, mode: str, time_text: str, interval: int,
             extra_times=None, collection=None) -> tuple[bool, str]:
     """保存并注册 / 更新指定任务的 Windows 计划任务。"""
@@ -253,18 +310,16 @@ def install(task_id: str, mode: str, time_text: str, interval: int,
 
 
 def uninstall(task_id: str) -> tuple[bool, str]:
-    if task_id in _content.TASK_NAMES:
-        return _content.uninstall(task_id)
-    if task_id == "tcdoc":
-        return _tcdoc.uninstall()
-    if task_id == "quark":
-        return _quark.uninstall()
-    if task_id == "webwiki":
-        return _webwiki.uninstall()
-    if task_id == "fangroups":
-        return _fan.uninstall()
-    if task_id == "info":
-        return _info.uninstall()
-    if task_id in _acc.TASK_NAMES:
-        return _acc.uninstall(task_id)
-    return False, f"未知的定时任务：{task_id}"
+    """Compatibility single-group removal, using the same verified batch owner."""
+    if type(task_id) is not str or task_id not in TASK_IDS:
+        return False, "未知的定时任务"
+    try:
+        plan = plan_task_deletion({"scope": "selected", "ids": [task_id]})
+        result = execute_task_deletion({"plan_id": plan["plan_id"], "confirmed": True})
+    except ValueError:
+        return False, "计划任务状态无法核实，未继续删除"
+    if not result["ok"]:
+        return False, "计划任务未全部删除，请重新查询逐项状态"
+    if not result["deleted"]:
+        return False, "定时任务未安装"
+    return True, "定时任务已删除，订阅、采集历史和计划设置保留"

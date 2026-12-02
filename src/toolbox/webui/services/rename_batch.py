@@ -8,8 +8,7 @@ from toolbox.webui_rename_batch import FIELDS
 
 def _options(payload: dict) -> dict:
     """按中间层的字段表整表透传，不逐个点名，避免漏字段。"""
-    payload = payload or {}
-    return {name: payload.get(name) for name in FIELDS}
+    return {name: payload[name] for name in FIELDS if name in payload}
 
 
 class RenameBatchService:
@@ -20,23 +19,22 @@ class RenameBatchService:
         return webui_rename_batch.overview()
 
     def preview(self, payload: dict) -> dict:
-        payload = payload or {}
-        path = str(payload.get("path") or "").strip()
-        if not path:
+        if type(payload) is not dict or set(payload) - {"path", *FIELDS}:
+            raise ValueError("批量改名预览参数格式无效")
+        path = payload.get("path")
+        if type(path) is not str or not path:
             raise ValueError("请填写要扫描的文件夹")
         return webui_rename_batch.preview(path, _options(payload),
                                           isolated=self._isolated)
 
     def execute(self, payload: dict) -> dict:
-        payload = payload or {}
-        if not payload.get("confirmed"):
-            raise ValueError("缺少执行确认")
-        path = str(payload.get("path") or "").strip()
-        if not path:
-            raise ValueError("请填写要扫描的文件夹")
-        plan = payload.get("plan")
-        if plan is not None and not isinstance(plan, list):
-            raise ValueError("执行计划格式错误")
-        if isinstance(plan, list) and len(plan) > 2000:
-            raise ValueError("执行计划超过 2000 条")
-        return webui_rename_batch.execute(path, _options(payload), plan)
+        return webui_rename_batch.execute(payload)
+
+    def undo_preview(self, payload: dict) -> dict:
+        return webui_rename_batch.undo_preview(payload)
+
+    def undo_execute(self, payload: dict) -> dict:
+        return webui_rename_batch.undo_execute(payload)
+
+    def receipt(self, payload: dict) -> dict:
+        return webui_rename_batch.receipt(payload)

@@ -50,6 +50,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import requests
+from toolbox import fan_groups_http as _http
 
 PLATFORM_LABELS = {"douyin": "抖音", "weibo": "微博", "bilibili": "B站",
                    "qqgroup": "QQ群"}
@@ -213,11 +214,11 @@ def fetch_qqgroup(text: str, timeout: float = 20.0) -> "FanGroup":
     url = qq_share_url(text)
     group_no = extract_qq_group_no(url)
     try:
-        response = requests.get(
+        response = _http.get(
             url,
             headers={"User-Agent": UA_MOBILE, "Referer": "https://qun.qq.com/"},
             timeout=timeout,
-            allow_redirects=True,
+            allow_redirects=False,
         )
     except requests.RequestException as exc:
         raise ValueError(f"读取 QQ 群分享页失败：{type(exc).__name__}") from exc
@@ -317,7 +318,7 @@ def _fetch_qqgroup_qinfo(group_no: str, timeout: float = 20.0) -> "FanGroup":
     bkn = _qq_bkn(cookie)
     url = "https://qinfo.clt.qq.com/cgi-bin/qun_info/get_group_info_all"
     try:
-        response = requests.get(
+        response = _http.get(
             url,
             params={"gc": group_no, "bkn": bkn, "t": "basic",
                     "from": "1", "src": "qinfo_v3"},
@@ -417,7 +418,7 @@ def _fetch_qqgroup_search(group_no: str, timeout: float = 20.0) -> "FanGroup":
         "keyword": group_no, "sort": "0", "wantnum": "24", "page": "0", "ldw": bkn,
     }
     try:
-        response = requests.post(
+        response = _http.post(
             "https://qun.qq.com/cgi-bin/group_search/pc_group_search",
             data=data,
             headers={"User-Agent": UA_PC, "Cookie": cookie,
@@ -537,6 +538,7 @@ def fetch_qqgroup_by_cookie(group_no: str, timeout: float = 20.0) -> "FanGroup":
         raise ValueError("需要 QQ 群登录态，请先完成 QQ 群登录后重试")
     errors: list[str] = []
     for fetcher in (_fetch_qqgroup_search, _fetch_qqgroup_qinfo):
+        _http.check()
         try:
             return fetcher(group_no, timeout=timeout)
         except ValueError as exc:
@@ -587,10 +589,10 @@ def profile_url(platform: str, owner_id: str) -> str:
 
 def _cookie(platform: str) -> str:
     try:
-        from auth import get_cookie, is_cookie_enabled, load_cookies
+        from auth import get_cookie, is_cookie_enabled
         if not is_cookie_enabled():
             return ""
-        return get_cookie(platform) or load_cookies().get(platform, "")
+        return get_cookie(platform) or ""
     except Exception:
         return ""
 
@@ -651,7 +653,7 @@ def fetch_douyin(sec_uid: str, timeout: float = 20.0) -> list[FanGroup]:
     if not abogus:
         raise ValueError("抖音 a_bogus 签名失败（node 异常）")
 
-    r = requests.get(f"{DOUYIN_API}?{query}&a_bogus={abogus}",
+    r = _http.get(f"{DOUYIN_API}?{query}&a_bogus={abogus}",
                      headers={"User-Agent": UA_PC, "Cookie": ck,
                               "Referer": f"https://www.douyin.com/user/{sec_uid}"},
                      timeout=timeout)
@@ -667,7 +669,8 @@ def fetch_douyin(sec_uid: str, timeout: float = 20.0) -> list[FanGroup]:
                          f"{d.get('status_msg') or ''}".strip())
 
     out: list[FanGroup] = []
-    for g in d.get("group_list") or []:
+    from toolbox.fan_groups_store import group_rows
+    for g in group_rows(d.get("group_list")):
         tags = g.get("group_tags") or []
         out.append(FanGroup(
             platform="douyin",
@@ -697,7 +700,7 @@ def _int_or_none(v) -> int | None:
 
 def fetch_weibo(uid: str, timeout: float = 25.0) -> list[FanGroup]:
     ck = _require_cookie("weibo")
-    r = requests.get(WEIBO_API, params={"uid": uid},
+    r = _http.get(WEIBO_API, params={"uid": uid},
                      headers={"User-Agent": UA_PC, "Cookie": ck,
                               "Referer": f"https://weibo.com/u/{uid}"},
                      timeout=timeout)
@@ -708,7 +711,8 @@ def fetch_weibo(uid: str, timeout: float = 25.0) -> list[FanGroup]:
     except Exception:
         raise ValueError("微博接口返回的不是 JSON（登录态可能已失效）")
     fg = data.get("fansgroup") or {}
-    groups = fg.get("affiliated_groups") or []
+    from toolbox.fan_groups_store import group_rows
+    groups = group_rows(fg.get("affiliated_groups"))
     if not groups:
         raise ValueError("没有查到粉丝群（该账号未创建粉丝群，或粉丝群未公开）")
 
@@ -738,7 +742,7 @@ def fetch_weibo(uid: str, timeout: float = 25.0) -> list[FanGroup]:
 
 def fetch_bili(mid: str, timeout: float = 20.0) -> list[FanGroup]:
     ck = _require_cookie("bilibili")
-    r = requests.get(BILI_API,
+    r = _http.get(BILI_API,
                      params={"up_mid": mid, "build": "0",
                              "mobi_app": "web", "platform": "web"},
                      headers={"User-Agent": UA_PC, "Cookie": ck,
@@ -755,7 +759,8 @@ def fetch_bili(mid: str, timeout: float = 20.0) -> list[FanGroup]:
         raise ValueError(f"B站接口错误 code={d.get('code')} {d.get('message') or ''}".strip())
 
     out: list[FanGroup] = []
-    for g in (d.get("data") or {}).get("list") or []:
+    from toolbox.fan_groups_store import group_rows
+    for g in group_rows((d.get("data") or {}).get("list")):
         out.append(FanGroup(
             platform="bilibili",
             group_id=str(g.get("group_id") or ""),
@@ -779,6 +784,7 @@ def fetch_bili(mid: str, timeout: float = 20.0) -> list[FanGroup]:
 FETCHERS = {"douyin": fetch_douyin, "weibo": fetch_weibo, "bilibili": fetch_bili}
 
 
+@_http.bounded
 def fetch_groups(platform: str, text: str, progress=None) -> tuple[str, list[FanGroup]]:
     """输入主页链接/ID → (owner_id, 群列表)。"""
     if platform == "qqgroup":
@@ -823,14 +829,9 @@ def group_dir(platform: str, owner_id: str, create: bool = True) -> Path:
 
 
 def load_latest(platform: str, owner_id: str) -> dict | None:
-    """读取上一次快照（用于人数对比）；没有则返回 None。"""
-    p = group_dir(platform, owner_id, create=False) / "最新.json"
-    if not p.exists():
-        return None
-    try:
-        return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        return None
+    """Pinned read; malformed or active files are never disguised as missing."""
+    from toolbox.fan_groups_store import read_latest
+    return read_latest(platform, owner_id)
 
 
 def diff_members(groups: list[FanGroup], previous: dict | None) -> dict[str, int | None]:
@@ -860,30 +861,29 @@ def _snapshot_payload(platform: str, owner_id: str, groups: list[FanGroup],
         "owner_id": owner_id,
         "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "note": note,
-        "groups": [g.to_dict() for g in groups],
+        "groups": [{key:value for key,value in g.to_dict().items() if key != "raw"}
+                   for g in groups],
     }
 
 
 def save_snapshot(platform: str, owner_id: str, groups: list[FanGroup],
                   note: str = "") -> Path:
-    d = group_dir(platform, owner_id)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    text = json.dumps(_snapshot_payload(platform, owner_id, groups, note),
-                      ensure_ascii=False, indent=2)
-    path = d / f"快照_{ts}.json"
-    path.write_text(text, encoding="utf-8")
-    (d / "最新.json").write_text(text, encoding="utf-8")
-    return path
+    from toolbox.fan_groups_store import save_snapshot as publish, safe_groups
+    safe_groups(platform, owner_id, groups)
+    payload = _snapshot_payload(platform, owner_id, groups, note)
+    from toolbox.fan_groups_store import encoded
+    _http.reserve_output(2 * len(encoded(payload)))
+    return publish(platform, owner_id, payload)
 
 
 def update_latest(platform: str, owner_id: str, groups: list[FanGroup],
                   note: str = "") -> None:
-    """只刷新 最新.json（头像刷新等不新增带时间戳的快照）。"""
-    d = group_dir(platform, owner_id)
-    (d / "最新.json").write_text(
-        json.dumps(_snapshot_payload(platform, owner_id, groups, note),
-                   ensure_ascii=False, indent=2),
-        encoding="utf-8")
+    from toolbox.fan_groups_store import save_snapshot as publish, safe_groups
+    safe_groups(platform, owner_id, groups)
+    payload = _snapshot_payload(platform, owner_id, groups, note)
+    from toolbox.fan_groups_store import encoded
+    _http.reserve_output(len(encoded(payload)))
+    publish(platform, owner_id, payload, new_snapshot=False)
 
 
 # ==================== 群头像 ====================
@@ -920,26 +920,35 @@ def _avatar_ext(url: str, data: bytes) -> str:
 
 
 def _fetch_avatar(url: str, platform: str, timeout: float = 15.0) -> tuple[bytes, str]:
-    url = (url or "").strip()
+    if type(url) is not str:
+        raise ValueError("头像地址格式无效")
+    url = url.strip()
     if url.startswith("//"):
         url = "https:" + url
-    headers = {"User-Agent": UA_PC}
-    referer = _AVATAR_REFERER.get(platform)
-    if referer:
-        headers["Referer"] = referer
-    candidates = [url]
-    if url.startswith("http://"):
-        candidates.append("https://" + url[len("http://"):])
-    last = ""
-    for u in candidates:
-        try:
-            r = requests.get(u, headers=headers, timeout=timeout)
-            if r.status_code == 200 and len(r.content) > 100:
-                return r.content, u
-            last = f"HTTP {r.status_code}"
-        except Exception as e:  # noqa: BLE001
-            last = str(e)
-    raise RuntimeError(last or "下载失败")
+    response = _http.image(url, platform, headers={"User-Agent": UA_PC}, timeout=timeout)
+    return normalize_avatar(response.content), url
+
+
+def normalize_avatar(data):
+    import io
+    from PIL import Image
+    try:
+        if type(data) is not bytes or len(data)>2*1024**2:
+            raise ValueError
+        with Image.open(io.BytesIO(data)) as image:
+            if (image.format not in {"JPEG", "PNG", "WEBP", "GIF"}
+                    or max(image.size) > 4096 or image.width * image.height > 4_000_000
+                    or getattr(image, "n_frames", 1) > 1):
+                raise ValueError
+            image.load()
+            output = io.BytesIO()
+            image.convert("RGB").save(output, format="JPEG", quality=90)
+            data = output.getvalue()
+            if len(data) > 2 * 1024**2:
+                raise ValueError
+            return data
+    except Exception:
+        raise ValueError("头像格式或像素超过限制") from None
 
 
 def _find_avatars(d: Path, group_id: str) -> list[Path]:
@@ -950,43 +959,38 @@ def _find_avatars(d: Path, group_id: str) -> list[Path]:
     return [p for p in d.iterdir() if p.is_file() and p.stem.endswith(suffix)]
 
 
+@_http.bounded
 def download_avatars(platform: str, owner_id: str, groups: list[FanGroup],
                      progress=None, force: bool = False) -> tuple[int, int]:
     """下载群头像到 <群目录>/头像/，返回 (成功数, 有头像的群数)。
 
     默认复用已下载文件（按群 ID 匹配）；force=True 重新下载并覆盖。
     """
-    d = avatar_dir(platform, owner_id)
+    from toolbox.fan_groups_store import save_avatar, safe_groups
+    safe_groups(platform, owner_id, groups)
     ok = total = 0
     for idx, g in enumerate(groups, 1):
+        _http.check()
         if not g.avatar:
             g.avatar_path = ""
             continue
         total += 1
-        olds = _find_avatars(d, g.group_id)
-        if olds and not force:
-            g.avatar_path = str(olds[0])
-            ok += 1
-            continue
         if progress:
             progress(f"下载群头像 {idx}/{len(groups)}：{g.name or g.group_id}")
         try:
-            data, real_url = _fetch_avatar(g.avatar, platform)
-            for old in olds:
-                try:
-                    old.unlink()
-                except OSError:
-                    pass
+            data, _ = _fetch_avatar(g.avatar, platform)
+            _http.reserve_output(len(data))
             name = _safe_name(g.name, 30) or "群"
             gid = _safe_name(g.group_id, 40) or f"{idx:02d}"
-            path = d / f"{idx:02d}_{name}_{gid}{_avatar_ext(real_url, data)}"
-            path.write_bytes(data)
+            path = save_avatar(platform, owner_id, f"{idx:02d}_{name}_{gid}.jpg", data, force=force)
             g.avatar_path = str(path)
             ok += 1
-        except Exception as e:  # noqa: BLE001
+        except _http.FanGroupCancelled:
+            raise
+        except Exception:  # noqa: BLE001
             g.avatar_path = ""
             if progress:
-                progress(f"群头像下载失败（{g.name or g.group_id}）：{str(e)[:50]}")
+                progress(f"群头像 {idx}/{len(groups)} 下载未完成")
     return ok, total
 
 
@@ -999,27 +1003,7 @@ def download_group_avatar(group: FanGroup, force: bool = False) -> bool:
     if not group.avatar:
         group.avatar_path = ""
         return False
-    d = avatar_dir("qqgroup", group.group_id)
-    olds = [p for p in d.iterdir() if p.is_file()] if d.exists() else []
-    if olds and not force:
-        group.avatar_path = str(olds[0])
-        return True
-    try:
-        data, real_url = _fetch_avatar(group.avatar, "qqgroup")
-        for old in olds:
-            try:
-                old.unlink()
-            except OSError:
-                pass
-        name = _safe_name(group.name, 30) or "群"
-        gid = _safe_name(group.group_id, 40) or "group"
-        path = d / f"{name}_{gid}{_avatar_ext(real_url, data)}"
-        path.write_bytes(data)
-        group.avatar_path = str(path)
-        return True
-    except Exception:  # noqa: BLE001 - 头像下载失败不影响人数
-        group.avatar_path = ""
-        return False
+    return bool(download_avatars("qqgroup", group.group_id, [group], force=force)[0])
 
 
 # ==================== Excel ====================

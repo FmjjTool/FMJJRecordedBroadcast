@@ -53,7 +53,7 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     certificates = CertificateService()
     assets = AssetService(jobs)
     record = RecordService(jobs, isolated=isolated)
-    modules = ModuleService()
+    modules = ModuleService(jobs)
     dependencies = DependencyService(jobs)
     offline = OfflineService(jobs)
     tool_service = ToolService(jobs)
@@ -245,6 +245,8 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     def uninstall_task(req):
         return modules.uninstall_task(dict(req.json or {}))
     server.post("/api/tasks/uninstall", uninstall_task)
+    server.post("/api/tasks/delete-plan", lambda req: modules.plan_task_deletion(req.json))
+    server.post("/api/tasks/delete-execute", lambda req: modules.start_task_deletion(req.json))
 
     server.get("/api/system", lambda req: modules.system())
     server.get("/api/system/settings", lambda req: modules.system_settings())
@@ -313,8 +315,17 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.get("/api/fangroups/avatar", fangroup_avatar)
 
     def start_fangroups_query(req):
-        return fangroups.start_query(dict(req.json or {}))
+        return fangroups.start_query(req.json)
     server.post("/api/fangroups/query", start_fangroups_query)
+    server.post("/api/fangroups/qq/batch-preview", lambda req: fangroups.qq_batch_preview(req.json))
+    server.post("/api/fangroups/qq/batch", lambda req: fangroups.start_qq_batch(req.json))
+
+    def export_fangroups_result(req):
+        data = fangroups.export_result(req.json)
+        return AttachmentResponse(data["data"], data["filename"],
+                                  "application/vnd.openxmlformats-officedocument"
+                                  ".spreadsheetml.sheet")
+    server.post("/api/fangroups/export", export_fangroups_result)
 
     def export_qq_groups(req):
         data = fangroups.qq_export()
@@ -324,19 +335,19 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.post("/api/tools/fangroups/qq/export", export_qq_groups)
 
     def start_qq_query(req):
-        return fangroups.start_qq_query(dict(req.json or {}))
+        return fangroups.start_qq_query(req.json)
     server.post("/api/tools/fangroups/qq/query", start_qq_query)
 
     def start_qq_avatars(req):
-        return fangroups.start_qq_avatars(dict(req.json or {}))
+        return fangroups.start_qq_avatars(req.json)
     server.post("/api/tools/fangroups/qq/avatars", start_qq_avatars)
 
     def start_qq_refresh(req):
-        return fangroups.start_qq_refresh(dict(req.json or {}))
+        return fangroups.start_qq_refresh(req.json)
     server.post("/api/tools/fangroups/qq/refresh", start_qq_refresh)
 
     def remove_qq_subscription(req):
-        return fangroups.qq_remove(dict(req.json or {}))
+        return fangroups.qq_remove(req.json)
     server.post("/api/tools/fangroups/qq/remove", remove_qq_subscription)
 
 
@@ -600,12 +611,15 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.get("/api/rename-batch", lambda req: rename_batch.overview())
 
     def rename_batch_preview(req):
-        return rename_batch.preview(dict(req.json or {}))
+        return rename_batch.preview(req.json)
     server.post("/api/rename-batch/preview", rename_batch_preview)
 
     def rename_batch_execute(req):
-        return rename_batch.execute(dict(req.json or {}))
+        return rename_batch.execute(req.json)
     server.post("/api/rename-batch/execute", rename_batch_execute)
+    server.post("/api/rename-batch/undo-preview", lambda req: rename_batch.undo_preview(req.json))
+    server.post("/api/rename-batch/undo-execute", lambda req: rename_batch.undo_execute(req.json))
+    server.post("/api/rename-batch/receipt", lambda req: rename_batch.receipt(req.json))
 
     server.get("/api/file-time", lambda req: file_time.overview())
 
@@ -620,11 +634,12 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.get("/api/tickets", lambda req: tickets.overview())
 
     def start_tickets_parse(req):
-        return tickets.start_parse(dict(req.json or {}))
+        return tickets.start_parse(req.json)
     server.post("/api/tickets/parse", start_tickets_parse)
+    server.post("/api/tickets/details", lambda req: tickets.start_details(req.json))
 
     def start_tickets_export(req):
-        return tickets.start_export(dict(req.json or {}))
+        return tickets.start_export(req.json)
     server.post("/api/tickets/export", start_tickets_export)
 
     server.get("/api/tools/shopping/options", lambda req: shopping.options())

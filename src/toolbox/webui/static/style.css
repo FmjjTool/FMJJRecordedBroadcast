@@ -776,6 +776,16 @@ td.ellipsis { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white
 .home-metric-row dd { display: flex; align-items: baseline; justify-content: flex-end; flex-wrap: wrap; gap: 4px; min-width: 52px; max-width: 45%; margin: 0; text-align: right; }
 .home-metric-value { font-size: 18px; font-weight: bold; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .home-metric-unit { color: var(--muted); font-size: 11px; }
+.db-table.task-readable-table td { white-space: normal; overflow-wrap: anywhere; text-overflow: clip; }
+@media (max-width: 600px) {
+  .task-readable-table, .task-readable-table tbody { display: block; width: 100% !important; }
+  .task-readable-table colgroup, .task-receipt-table thead { display: none; }
+  .task-readable-table tbody tr { display: block; border: 1px solid var(--border); border-radius: 8px; margin: 8px 0; padding: 6px; }
+  .db-table.task-readable-table tbody td { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 8px; width: auto !important; min-width: 0; padding: 6px !important; border: 0; text-align: left; }
+  .task-readable-table tbody td::before { content: attr(data-label); color: var(--muted); font-size: 12px; }
+  .task-overview-table thead, .task-overview-table thead tr { display: flex; flex-wrap: wrap; gap: 4px; }
+  .task-overview-table thead th { display: block; width: auto !important; padding: 6px 8px; }
+}
 @media (max-width: 1180px) {
   .home-charts { grid-template-columns: minmax(0, 1fr); }
   .home-source-body { min-height: 236px; justify-content: flex-start; }

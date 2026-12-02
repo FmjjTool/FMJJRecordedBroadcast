@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -26,27 +27,24 @@ _RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL",
 
 
 def _name_error(name: str) -> str:
-    if not name or name in (".", ".."):
-        return "文件名为空"
-    if any(ch in _ILLEGAL_CHARS for ch in name):
-        return "文件名包含非法字符"
-    if name.split(".")[0].upper() in _RESERVED_NAMES:
-        return "文件名是系统保留名"
-    if len(name) > 240:
-        return "文件名过长"
-    return ""
+    from toolbox.media_file_guard import valid_name
+
+    return "" if valid_name(name) and not any(ord(ch) == 127 for ch in name) else "文件名格式无效"
 
 
 # 表单字段表：前端控件、L2 透传、L3 配置三处都从这里读，新增参数只改这一处。
 FIELDS: dict[str, dict] = {
     "recursive": {"type": "bool", "default": False},
-    "filter": {"type": "str", "default": "all"},
+    "filter": {"type": "enum", "default": "all", "allow": ("all", *_EXT_GROUPS)},
     "dir_rename": {"type": "bool", "default": False},
     "template": {"type": "str", "default": ""},
     "prefix": {"type": "str", "default": ""},
     "suffix": {"type": "str", "default": ""},
     "find": {"type": "str", "default": ""},
     "to": {"type": "str", "default": ""},
+    "regex": {"type": "bool", "default": False},
+    "replace_all": {"type": "bool", "default": True},
+    "replace_case": {"type": "bool", "default": False},
     "case": {"type": "enum", "default": "",
              "allow": ("", "upper", "lower", "capital")},
     "convert": {"type": "enum", "default": "",
@@ -71,6 +69,8 @@ FIELDS: dict[str, dict] = {
     "del_dir": {"type": "enum", "default": "right", "allow": ("right", "left")},
     "del_incl": {"type": "bool", "default": False},
     "numbering": {"type": "bool", "default": False},
+    "num_mode": {"type": "enum", "default": "suffix", "allow": ("suffix", "prefix")},
+    "step": {"type": "int", "default": 1, "min": 1, "max": 1000000},
     "random": {"type": "bool", "default": False},
     "start": {"type": "int", "default": 1, "min": 0},
     "width": {"type": "int", "default": 2, "min": 1, "max": 6},
@@ -81,32 +81,50 @@ FIELDS: dict[str, dict] = {
 
 
 def normalize(options: dict | None) -> dict:
-    """按 FIELDS 取值与校验，缺省或非法值回落到默认值。"""
-    options = options or {}
+    """Exact JSON form values; absent values use defaults, invalid values reject.
+
+    Browser number inputs submit decimal strings. No truthiness conversion,
+    clamping or dropping unknown keys is permitted at the execution boundary.
+    Regex compilation intentionally happens only in the isolated worker.
+    """
+    if options is None:
+        options = {}
+    if type(options) is not dict or set(options) - set(FIELDS):
+        raise ValueError("批量改名选项格式无效")
     out: dict = {}
     for name, spec in FIELDS.items():
         raw = options.get(name)
         kind = spec["type"]
+        if raw is None:
+            raw = list(spec["default"]) if kind == "strlist" else spec["default"]
         if kind == "bool":
-            out[name] = spec["default"] if raw is None else bool(raw)
+            if type(raw) is not bool:
+                raise ValueError("批量改名开关格式无效")
+            out[name] = raw
         elif kind == "int":
-            try:
-                value = int(raw)
-            except (TypeError, ValueError):
-                value = spec["default"]
-            value = max(value, spec.get("min", value))
-            if "max" in spec:
-                value = min(value, spec["max"])
+            if type(raw) is str and re.fullmatch(r"[0-9]{1,10}", raw):
+                raw = int(raw)
+            if (type(raw) is not int or not spec.get("min", 0) <= raw <= spec.get("max", 1000000000)):
+                raise ValueError("批量改名数字超出范围")
+            value = raw
             out[name] = value
         elif kind == "enum":
-            text = str(raw or "")
-            out[name] = text if text in spec["allow"] else spec["default"]
+            if type(raw) is not str or raw not in spec["allow"]:
+                raise ValueError("批量改名选项值无效")
+            out[name] = raw
         elif kind == "strlist":
-            items = raw if isinstance(raw, (list, tuple)) else []
-            out[name] = [str(item) for item in items
-                         if str(item) in spec["allow"]]
+            if (type(raw) is not list or len(raw) > len(spec["allow"])
+                    or any(type(item) is not str or item not in spec["allow"] for item in raw)
+                    or len(set(raw)) != len(raw)):
+                raise ValueError("批量改名删除类型格式无效")
+            out[name] = list(raw)
         else:
-            out[name] = str(raw or "")
+            limit = 1024 * 1024 if name == "textmode" else 4096
+            if (type(raw) is not str or len(raw) > limit or "\x00" in raw
+                    or any(0xD800 <= ord(char) <= 0xDFFF for char in raw)
+                    or len(raw.encode("utf8")) > limit):
+                raise ValueError("批量改名文本格式或大小无效")
+            out[name] = raw
     return out
 
 
@@ -119,7 +137,7 @@ def _cfg_from_options(options: dict) -> dict:
                   "ext_case": value["ext_case"],
                   "new_ext": value["new_ext"].strip()},
         "replace": {"find": value["find"], "to": value["to"],
-                    "all": True, "case": False, "regex": False},
+                    "all": value["replace_all"], "case": value["replace_case"], "regex": value["regex"]},
         "add": {"prefix": value["prefix"], "suffix": value["suffix"],
                 "pos_idx": value["pos_idx"] if value["pos_text"] else 0,
                 "pos_text": value["pos_text"],
@@ -132,8 +150,8 @@ def _cfg_from_options(options: dict) -> dict:
                 "kw": value["del_kw"], "kw_cnt": value["del_kw_cnt"],
                 "dir_right": value["del_dir"] != "left",
                 "incl_kw": value["del_incl"]},
-        "num": {"on": value["numbering"], "mode": "suffix",
-                "start": value["start"], "step": 1,
+        "num": {"on": value["numbering"], "mode": value["num_mode"],
+                "start": value["start"], "step": value["step"],
                 "width": value["width"]},
         "template": value["template"],
         "options": {"ignore_ext": value["ignore_ext"],
@@ -183,24 +201,37 @@ def _scan(path: str, recursive: bool, filter_key: str,
 def preview(path: str, options: dict | None = None, *,
             isolated=None, cancel=None) -> dict:
     from toolbox.webui_preview_operations import call_preview
+    from toolbox.batch_rename_plans import bind_preview, preview_slot
 
-    return call_preview("rename_batch_preview", {"path": path, "options": options},
-                        isolated=isolated, cancel=cancel)
+    options = normalize(options)
+    with preview_slot():
+        result = call_preview("rename_batch_preview", {"path": path, "options": options},
+                              isolated=isolated, cancel=cancel)
+        return bind_preview(path, options, result, cancel=cancel)
 
 
 def _preview_local(path: str, options: dict | None = None) -> dict:
-    options = options or {}
-    recursive = bool(options.get("recursive"))
-    filter_key = str(options.get("filter") or "all")
-    if filter_key not in tuple(["all", *_EXT_GROUPS]):
-        filter_key = "all"
-    root = Path(str(path or "").strip())
-    if not path or not root.is_dir():
-        raise ValueError("文件夹不存在或不可访问")
-    root = root.resolve()
-    include_dirs = bool(options.get("dir_rename"))
-    files, truncated = _scan(str(root), recursive, filter_key, include_dirs)
+    from toolbox.batch_rename_plans import capture
+
+    options = normalize(options)
+    recursive, filter_key = options["recursive"], options["filter"]
+    observed = capture(path, options)
+    root = Path(observed["root"])
+    files = [(root.joinpath(*rel.split("/")), observed["entries"][rel]["kind"])
+             for rel in observed["selection"]]
+    truncated = False
     cfg = _cfg_from_options(options)
+    # This private function is invoked by the fixed read-only worker operation.
+    # Validate pattern AND replacement before the canonical engine's legacy
+    # re.error fallback. No caller-controlled regex runs in the parent.
+    if cfg["replace"]["regex"] and cfg["replace"]["find"]:
+        pattern = cfg["replace"]["find"]
+        try:
+            compiled = re.compile(pattern, 0 if cfg["replace"]["case"] else re.IGNORECASE)
+            compiled.sub(cfg["replace"]["to"], "", count=1)
+        except (re.error, IndexError, OverflowError):
+            raise ValueError("正则表达式或替换引用无效") from None
+        cfg["replace"]["find"] = compiled
     dir_cfg = {**cfg, "whole": {**cfg["whole"], "ext_case": "",
                                 "new_ext": ""}}
     ignore_ext = cfg["options"]["ignore_ext"]
@@ -211,13 +242,13 @@ def _preview_local(path: str, options: dict | None = None) -> dict:
     rows = []
     used: dict[tuple[str, str], int] = {}
     changed = 0
-    name_counts: dict[tuple[str, str], int] = {}
-    for item, _kind in files:
-        key = (_rel_parent(item, root), item.name.lower())
-        name_counts[key] = name_counts.get(key, 0) + 1
+    # Include unselected files and directories so auto-numbering never hides
+    # a collision with a filtered-out existing destination.
+    occupied = {(str(Path(rel).parent).casefold(), Path(rel).name.casefold())
+                for rel in observed["entries"] if rel}
     for index, (file_path, kind) in enumerate(files):
         name = file_path.name
-        rel = str(file_path.relative_to(root))
+        rel = file_path.relative_to(root).as_posix()
         rel_parent = _rel_parent(file_path, root)
         if kind == "dir":
             # 目录没有扩展名：不拆扩展名，也不套用扩展名相关规则
@@ -229,29 +260,33 @@ def _preview_local(path: str, options: dict | None = None) -> dict:
             new_stem = name if kind == "dir" else (stem or "未命名")
         new_name = join_name(new_stem, new_ext)
         status = "不变"
-        if conflict:
-            key = (rel_parent, new_name.lower())
-            same_other = name_counts.get(key, 0) - (
-                1 if key == (rel_parent, name.lower()) else 0)
-            if key in used or same_other > 0:
-                used[key] = used.get(key, 0) + 1
-                dot = new_name.rfind(".")
-                base, suffix = ((new_name[:dot], new_name[dot:])
-                                if dot > 0 else (new_name, ""))
-                new_name = f"{base}_{used[key]}{suffix}"
-                status = "冲突已加序号"
         override = text_lines[index] if index < len(text_lines) else ""
         if override:
             new_name = override
             status = "文本模式" if override != name else "不变"
+        if _name_error(new_name):
+            raise ValueError("规则生成了无效文件名")
+        if conflict:
+            candidate = new_name
+            own = (rel_parent.casefold(), name.casefold())
+            dot = candidate.rfind(".") if kind == "file" else -1
+            base, suffix = ((candidate[:dot], candidate[dot:]) if dot > 0 else (candidate, ""))
+            number = 0
+            while ((rel_parent.casefold(), candidate.casefold()) in used
+                   or ((rel_parent.casefold(), candidate.casefold()) in occupied
+                       and (rel_parent.casefold(), candidate.casefold()) != own)):
+                number += 1
+                if number > _MAX_FILES:
+                    raise ValueError("重名数量超过处理预算")
+                candidate = f"{base}_{number}{suffix}"
+            if candidate != new_name:
+                new_name, status = candidate, "冲突已加序号"
+        used[(rel_parent.casefold(), new_name.casefold())] = 1
         if new_name != name:
             changed += 1
             if status == "不变":
                 status = "将改名"
-        try:
-            size = 0 if kind == "dir" else int(file_path.stat().st_size)
-        except OSError:
-            size = 0
+        size = 0 if kind == "dir" else observed["entries"][rel]["snapshot"]["size"]
         rows.append({
             "index": index + 1,
             "old": name,
@@ -284,7 +319,7 @@ def _rel_parent(path: Path, root: Path) -> str:
 
 
 def _mark_duplicates(rows: list[dict]) -> None:
-    """同一目录下最终重名的行标记出来（执行时会跳过）。"""
+    """标记最终重名；可信计划生成时会拒绝整批。"""
     counts: dict[tuple[str, str], int] = {}
     for row in rows:
         rel_parent = str(Path(row["rel"]).parent).lower()
@@ -294,14 +329,15 @@ def _mark_duplicates(rows: list[dict]) -> None:
         rel_parent = str(Path(row["rel"]).parent).lower()
         key = (rel_parent, row["new"].lower())
         if counts[key] > 1 and row["new"] != row["old"]:
-            row["status"] = "重名，执行会跳过"
+            row["status"] = "重名，无法执行"
 
 
 
 def overview() -> dict:
-    from toolbox.config_manager import load_convert_config
+    from toolbox.config_manager import load_convert_config_readonly
+    from toolbox.batch_rename_plans import recent_receipts
 
-    cfg = load_convert_config()
+    cfg = load_convert_config_readonly()
     work_dir = str(cfg.get("work_dir") or "").strip()
     return {
         "work_dir": work_dir,
@@ -311,126 +347,29 @@ def overview() -> dict:
                              ("audio", "音频"), ("subtitle", "字幕"),
                              ("doc", "文档"))],
         "note": "预览不执行改名；执行前会再次校验并二次确认。",
+        "receipts": recent_receipts(),
     }
 
 
-def _safe_rel(root: Path, rel: str) -> Path | None:
-    """把相对路径限定在 root 内，越界或指向目录返回 None。"""
-    try:
-        candidate = (root / str(rel or "")).resolve()
-    except (OSError, ValueError):
-        return None
-    if candidate == root or root not in candidate.parents:
-        return None
-    return candidate
+def execute(payload, *, cancel=None) -> dict:
+    from toolbox.batch_rename_plans import execute as execute_plan
+
+    return execute_plan(payload, cancel=cancel)
 
 
-def execute(path: str, options: dict | None = None,
-            plan_rows: list | None = None) -> dict:
-    """执行改名：两阶段改名（先临时名，失败回滚）。
+def undo_preview(payload, *, cancel=None) -> dict:
+    from toolbox.batch_rename_plans import undo_preview as prepare_undo
 
-    plan_rows 为预览行（`[{rel, new}]`），传入时按预览结果执行——随机数这类
-    每次重算都会变值的规则必须靠它才能「看到什么就改成什么」；不传则重算预览。
-    """
-    options = options or {}
-    root = Path(str(path or "").strip())
-    if not path or not root.is_dir():
-        raise ValueError("文件夹不存在或不可访问")
-    root = root.resolve()
-    if plan_rows:
-        rows = []
-        for item in plan_rows:
-            rel = str((item or {}).get("rel") or "")
-            new = str((item or {}).get("new") or "")
-            rows.append({"rel": rel, "old": Path(rel).name, "new": new})
-    else:
-        rows = _preview_local(str(root), options)["rows"]
-    plan = []
-    failures = []
-    for row in rows:
-        if row["new"] == row["old"]:
-            continue
-        error = _name_error(row["new"])
-        if error:
-            failures.append({"old": row["old"], "error": error})
-            continue
-        source = _safe_rel(root, row["rel"])
-        if source is None or not source.exists():
-            failures.append({"old": row["old"], "error": "源文件不存在或路径越界"})
-            continue
-        plan.append({"old": row["old"], "rel": row["rel"],
-                     "new": row["new"], "kind": row.get("kind")
-                     or ("dir" if source.is_dir() else "file")})
+    return prepare_undo(payload, cancel=cancel)
 
-    sources = {(str(Path(item["rel"]).parent).lower(), item["old"].lower())
-               for item in plan}
-    seen: set[tuple[str, str]] = set()
-    valid = []
-    for item in plan:
-        parent = Path(item["rel"]).parent
-        key = (str(parent).lower(), item["new"].lower())
-        if key in seen:
-            failures.append({"old": item["old"], "error": "目标文件名重复"})
-            continue
-        target = root / parent / item["new"]
-        if target.exists() and key not in sources:
-            failures.append({"old": item["old"], "error": "目标已存在"})
-            continue
-        seen.add(key)
-        valid.append(item)
 
-    renamed = 0
-    file_items = [item for item in valid if item["kind"] != "dir"]
-    dir_items = sorted([item for item in valid if item["kind"] == "dir"],
-                       key=lambda item: len(Path(item["rel"]).parts),
-                       reverse=True)
-    temp_paths: dict[str, Path] = {}
-    temp_names: dict[str, Path] = {}
-    try:
-        for index, item in enumerate(file_items):
-            source = root / item["rel"]
-            temp = source.parent / f".fmjj_rename_{os.getpid()}_{index}"
-            if temp.exists():
-                raise OSError("临时文件名冲突")
-            source.rename(temp)
-            temp_paths[item["rel"]] = temp
-        for item in file_items:
-            temp = temp_paths[item["rel"]]
-            final = root / Path(item["rel"]).parent / item["new"]
-            temp.rename(final)
-            temp_names[item["rel"]] = final
-            renamed += 1
-    except Exception as exc:  # noqa: BLE001 - 回滚后统一转成可读错误
-        for item in reversed(file_items):
-            final = temp_names.get(item["rel"])
-            temp = temp_paths.get(item["rel"])
-            original = root / item["rel"]
-            try:
-                if temp is not None and temp.exists():
-                    temp.rename(original)
-                elif final is not None and final.exists():
-                    final.rename(original)
-            except OSError:
-                pass
-        raise ValueError(f"改名失败，已尝试回滚：{str(exc)[:120]}") from exc
+def undo_execute(payload, *, cancel=None) -> dict:
+    from toolbox.batch_rename_plans import undo_execute as execute_undo
 
-    # 目录：先深后浅逐个改名（子目录先改，父目录路径才不会失效）
-    dir_done: list[tuple[Path, Path]] = []
-    for item in dir_items:
-        source = root / item["rel"]
-        target = root / Path(item["rel"]).parent / item["new"]
-        try:
-            source.rename(target)
-        except OSError as exc:
-            failures.append({"old": item["old"], "error": str(exc)[:120]})
-            for done_src, done_dst in reversed(dir_done):
-                try:
-                    done_dst.rename(done_src)
-                except OSError:
-                    pass
-            renamed -= len(dir_done)
-            break
-        dir_done.append((source, target))
-        renamed += 1
-    return {"path": str(root), "renamed": renamed, "failed": failures,
-            "total": len(valid) + len(failures), "ok": True}
+    return execute_undo(payload, cancel=cancel)
+
+
+def receipt(payload) -> dict:
+    from toolbox.batch_rename_plans import receipt as read_receipt
+
+    return read_receipt(payload)

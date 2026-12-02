@@ -14,9 +14,8 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
-import httpx
-
-from toolbox.browser import launch as pw_launch
+from toolbox import ticket_http as httpx
+from toolbox.ticket_http import browser_launch as pw_launch
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
@@ -32,6 +31,13 @@ _TICKET_PLATFORM_ALIASES = {
     "bilibili_show": "bilibili",
     "bili": "bilibili",
 }
+
+
+def _ticket_id(value):
+    value = str(value) if type(value) is int and not isinstance(value, bool) else value
+    if type(value) is not str or re.fullmatch(r'[1-9][0-9]{0,19}', value) is None:
+        raise ValueError('票务演出或艺人标识无效')
+    return value
 
 
 def ticket_platform_key(value: str) -> str:
@@ -237,8 +243,10 @@ def _walk_nodes(nodes: list):
             yield from _walk_nodes(n.get("nodes") or [])
 
 
+@httpx.bounded
 def parse_damai_artist(artist_id: str) -> tuple:
     """大麦艺人页 → (艺人名, [ShowEvent])。"""
+    artist_id = _ticket_id(artist_id)
     payload = {
         "args": json.dumps({"comboArtisteId": str(artist_id), "comboChannel": "2",
                             "dmChannel": "damai@damaih5_h5", "comboCityId": "852",
@@ -281,8 +289,10 @@ def parse_damai_artist(artist_id: str) -> tuple:
     return artist_name, events
 
 
+@httpx.bounded
 def parse_damai_item(item_id: str) -> ShowEvent:
     """大麦演出详情 → ShowEvent（含场次 ID、限购、退票规则、艺人阵容、演出介绍HTML）。"""
+    item_id = _ticket_id(item_id)
     payload = {"itemId": str(item_id), "platform": "8", "comboChannel": "2",
                "dmChannel": "damai@damaih5_h5"}
     d = _damai_mtop("mtop.damai.item.detail.getdetail", "1.0", payload)
@@ -293,6 +303,8 @@ def parse_damai_item(item_id: str) -> ShowEvent:
     item = data.get("item") or {}
     if not item:
         raise RuntimeError("大麦未返回演出数据")
+    if _ticket_id(item.get('itemId')) != item_id:
+        raise ValueError('大麦详情身份与请求不一致')
     guide = data.get("guide") or {}
     venue = data.get("venue") or {}
     artists = "、".join(a.get("name", "") for a in (guide.get("artists") or [])
@@ -410,8 +422,10 @@ def _strip_tags(s: str) -> str:
     return unescape(re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", s or ""))).strip()
 
 
+@httpx.bounded
 def parse_showstart_artist(artist_id: str) -> list:
     """秀动艺人页 → [ShowEvent]。"""
+    artist_id = _ticket_id(artist_id)
     html = _showstart_get(f"/artist/{artist_id}")
     events = []
     # 卡片结构：<a href="/event/306602"> <p class="name">..</p> <p class="performerName">..
@@ -440,12 +454,14 @@ def parse_showstart_artist(artist_id: str) -> list:
     return events
 
 
+@httpx.bounded
 def parse_showstart_event(event_id: str) -> ShowEvent:
     """秀动事件页 → ShowEvent（含票种列表）。
 
     页面为 Nuxt SSR，关键数据在 window.__NUXT__ 的 detail 对象里
     （IIFE 参数化压缩，用正则取字段而非整体 JSON 解析）。
     """
+    event_id = _ticket_id(event_id)
     html = _showstart_get(f"/event/{event_id}")
     m = re.search(r"<h1[^>]*>(.*?)</h1>", html, re.S)
     title = _strip_tags(m.group(1)) if m else ""
@@ -455,7 +471,7 @@ def parse_showstart_event(event_id: str) -> ShowEvent:
         if m:
             title = m.group(1).replace('\\"', '"')
     if not title:
-        title = f"秀动演出 {event_id}"
+        raise ValueError('秀动详情缺少可识别的演出标题')
     # ====== 时间（多种兜底） ======
     stime = ""
     plain = _strip_tags(html).replace("|", "｜")
@@ -607,11 +623,14 @@ def _bili_show_headers() -> dict:
     return {"User-Agent": UA, "Referer": "https://show.bilibili.com/"}
 
 
+@httpx.bounded
 def search_bilibili_show(keyword: str) -> list:
     """B站会员购关键词搜索 → [ShowEvent]。
     搜索接口要求 buvid cookie（游客可），先访问首页种 cookie 再搜；
     pagesize>20 接口返回空，固定 16。
     """
+    if type(keyword) is not str or not keyword.strip() or len(keyword) > 256:
+        raise ValueError('票务关键词无效或过长')
     s = httpx.Client(headers=_bili_show_headers(), timeout=20,
                      follow_redirects=True)
     try:
@@ -648,8 +667,10 @@ def search_bilibili_show(keyword: str) -> list:
     return events
 
 
+@httpx.bounded
 def parse_bilibili_project(project_id: str) -> ShowEvent:
     """B站会员购项目详情 → ShowEvent（含场次+票档+演出介绍+公告）。"""
+    project_id = _ticket_id(project_id)
     r = httpx.get("https://show.bilibili.com/api/ticket/project/get",
                   params={"id": project_id, "project_id": project_id},
                   headers=_bili_show_headers(), timeout=20)
@@ -657,6 +678,8 @@ def parse_bilibili_project(project_id: str) -> ShowEvent:
     if d.get("errno") != 0:
         raise RuntimeError(f"B站会员购详情获取失败：{d.get('msg')}")
     data = d.get("data") or {}
+    if _ticket_id(data.get('id')) != project_id:
+        raise ValueError('B站会员购详情身份与请求不一致')
 
     # ====== 演出介绍（performance_desc 新结构 {list:[{module,details}]}；
     #         旧项目为空，回退 description 字符串可能含 HTML） ======
@@ -961,39 +984,49 @@ def _bili_time(ts) -> str:
 # ==================== URL 路由 ====================
 
 def detect_ticket_platform(url: str) -> tuple:
-    """识别票务链接 → (platform, id)。
-    damai: artist.html?artistId= / detail/item.html?itemId=
-    showstart: /artist/8982311 / /event/306602
-    bilibili_show: show.bilibili.com detail?id= / search.html?searchValue=
-    """
-    url = (url or "").strip()
-    m = re.search(r"damai\.cn/shows/artist\.html\?artistId=(\d+)", url)
-    if m:
-        return "damai_artist", m.group(1)
-    m = re.search(r"damai\.cn/damai/detail/item\.html\?itemId=(\d+)", url)
-    if m:
-        return "damai_item", m.group(1)
-    m = re.search(r"showstart\.com/artist/(\d+)", url)
-    if m:
-        return "showstart_artist", m.group(1)
-    m = re.search(r"showstart\.com/event/(\d+)", url)
-    if m:
-        return "showstart_event", m.group(1)
-    m = re.search(r"show\.bilibili\.com/platform/detail\.html\?id=(\d+)", url)
-    if m:
-        return "bili_project", m.group(1)
-    m = re.search(r"show\.bilibili\.com/platform/detail\.html\?project_id=(\d+)", url)
-    if m:
-        return "bili_project", m.group(1)
-    m = re.search(r"show\.bilibili\.com/platform/search\.html\?searchValue=([^&#]+)", url)
-    if m:
-        from urllib.parse import unquote
-        return "bili_search", unquote(m.group(1))
-    if "damai.cn" in url or "showstart.com" in url or "show.bilibili.com" in url:
-        return "unknown_url", ""
-    return None, None
+    """Recognize only an exact first-party HTTPS ticket URL."""
+    from urllib.parse import urlsplit, parse_qs
+    if type(url) is not str or len(url) > 4096:
+        return None, None
+    url = url.strip()
+    if '://' not in url:
+        return None, None
+    try:
+        part = urlsplit(url)
+        if (part.scheme != 'https' or part.username is not None or part.password is not None
+                or part.port not in (None, 443) or part.fragment or '\\' in url
+                or any(ord(char) <= 32 or ord(char) == 127 for char in url)):
+            return 'unknown_url', ''
+        query = parse_qs(part.query, keep_blank_values=True, max_num_fields=20)
+        def one(name):
+            values = query.get(name, [])
+            if len(values) != 1 or re.fullmatch(r'[1-9][0-9]{0,19}', values[0]) is None:
+                return ''
+            return values[0]
+        host = part.hostname
+        if host in {'damai.cn', 'm.damai.cn', 'www.damai.cn'}:
+            if part.path == '/shows/artist.html' and one('artistId'):
+                return 'damai_artist', one('artistId')
+            if part.path == '/damai/detail/item.html':
+                value = one('itemId') or one('projectId')
+                if value: return 'damai_item', value
+        if host in {'showstart.com', 'www.showstart.com'}:
+            match = re.fullmatch(r'/(artist|event)/([1-9][0-9]{0,19})/?', part.path)
+            if match: return 'showstart_' + match[1], match[2]
+        if host == 'show.bilibili.com':
+            if part.path == '/platform/detail.html':
+                value = one('id') or one('project_id')
+                if value: return 'bili_project', value
+            if part.path == '/platform/search.html' and len(query.get('searchValue', [])) == 1:
+                value = query['searchValue'][0]
+                if value and len(value) <= 256: return 'bili_search', value
+    except (TypeError, ValueError):
+        pass
+    return 'unknown_url', ''
 
 
+
+@httpx.bounded
 def parse_ticket_url(url: str, keyword: str = "", *, scope: str = "all",
                      platforms=None) -> list:
     """统一入口：URL 或关键词 → [ShowEvent]。
@@ -1028,6 +1061,26 @@ def parse_ticket_url(url: str, keyword: str = "", *, scope: str = "all",
     else:
         raise ValueError("请输入票务链接或搜索关键词")
     return _filter_recent(events) if scope == "recent" else events
+
+
+@httpx.bounded
+def fetch_ticket_detail(event, *, platforms=None):
+    """Fetch a selected server-held event; identity never comes from a URL."""
+    selected = normalize_ticket_platforms(platforms)
+    key = ticket_platform_key(getattr(event, 'platform', ''))
+    event_id = getattr(event, 'event_id', '')
+    if (key not in selected or type(event_id) is not str
+            or re.fullmatch(r'[1-9][0-9]{0,19}', event_id) is None):
+        raise ValueError('所选演出平台或标识无效')
+    dispatch = {'damai': parse_damai_item, 'showstart': parse_showstart_event,
+                'bilibili': parse_bilibili_project}
+    httpx.check()
+    result = dispatch[key](event_id)
+    if (not isinstance(result, ShowEvent) or ticket_platform_key(result.platform) != key
+            or result.event_id != event_id or type(result.title) is not str or not result.title.strip()):
+        raise ValueError('票务详情与所选演出身份不一致，已拒绝复用')
+    httpx.check()
+    return result
 
 
 # ==================== 跨平台关键词搜索（统一入口） ====================
@@ -1531,6 +1584,7 @@ def _showstart_scope_events(keyword: str, scope: str, artist_id: str,
     return evts
 
 
+@httpx.bounded
 def search_tickets_by_keyword(keyword: str, *,
                               platform: str = "all",
                               damai_artist_id: str = "",
@@ -1655,105 +1709,32 @@ def _download_images(urls: list, folder: Path, prefix: str, log=None) -> list:
 
 
 def save_latest_events(events, base_dir=None) -> str:
-    """保存最近一次解析结果，供腾讯文档中间层直接读取（派生缓存）。
-
-    路径：`download/票务演出/_latest.json`；schema 1，kind=ticket_latest。
-    """
-    from toolbox.config_manager import get_export_dir
-    from toolbox.durable_io import atomic_write_json
-    base = Path(base_dir) if base_dir else Path(get_export_dir()) / "票务演出"
-    base.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "schema": 1,
-        "kind": "ticket_latest",
-        "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "events": [ev.to_dict() for ev in (events or [])[:300]],
-    }
-    path = base / "_latest.json"
-    atomic_write_json(path, payload)
-    return str(path)
+    """Save schema-1 derived ticket cache through its shared native owner."""
+    from toolbox.ticket_store import save_latest, public_data
+    rows = list(events or [])
+    if len(rows) > 300:
+        raise ValueError('票务缓存超过条目预算')
+    return save_latest([public_data(event.to_dict()) for event in rows], base=base_dir)
 
 
+
+@httpx.bounded
 def download_event_images(ev: ShowEvent, base_dir, log=None) -> ShowEvent:
-    """下载演出图片：封面 / 海报 / 宣传图 / 座位图 / 嘉宾头像 / 场馆图。
-
-    目录：base_dir/{演出标题}_{演出ID}_{获取时间}/{cover,poster,images,seat,guests,venue}/
-    """
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    folder_name = f"{_safe_folder_name(ev.title)}_{ev.event_id}_{ts}"
-    base = Path(base_dir) / folder_name
+    """Download selected-event images through the bounded ticket native owner."""
+    from toolbox.ticket_store import download_assets
+    groups = {
+        'cover': [ev.cover] if ev.cover else [], 'poster': [ev.poster] if ev.poster else [],
+        'images': list(ev.images), 'seat': list(ev.seat_images),
+        'guests': [url for guest in ev.guests_detail for url in
+                   (guest.get('头像'), guest.get('艺人海报')) if url],
+        'venue': [ev.venue_image] if ev.venue_image else [],
+    }
+    result = download_assets(groups, base=base_dir, metadata=ev.to_dict())
+    ev.image_dir = str(Path(base_dir) / result['folder'])
+    for field, group in (('local_cover', 'cover'), ('local_poster', 'poster'),
+                         ('local_images', 'images'), ('local_seat', 'seat'),
+                         ('local_guests', 'guests'), ('local_venue', 'venue')):
+        setattr(ev, field, [str(Path(base_dir) / name) for name in result['groups'][group]])
     if log:
-        log(f"下载图片到 {base} ...")
-    ev.local_cover = _download_images([ev.cover] if ev.cover else [],
-                                      base / "cover", "封面", log=log)
-    ev.local_poster = _download_images([ev.poster] if ev.poster else [],
-                                       base / "poster", "海报", log=log)
-    ev.local_images = _download_images(ev.images, base / "images",
-                                       "宣传", log=log)
-    ev.local_seat = _download_images(ev.seat_images, base / "seat",
-                                     "座位", log=log)
-    guest_urls = [g.get("头像") for g in ev.guests_detail if g.get("头像")]
-    # 嘉宾头像文件名带名字，便于对应
-    if guest_urls:
-        gdir = base / "guests"
-        gdir.mkdir(parents=True, exist_ok=True)
-        n = 0
-        for g in ev.guests_detail:
-            u = g.get("头像") or ""
-            if not u:
-                continue
-            n += 1
-            if u.startswith("//"):
-                u = "https:" + u
-            if "imageMogr2" in u:
-                u = u.split("?")[0]
-            safe = _safe_folder_name(g.get("名字", ""), 24)
-            path = gdir / f"{n:02d}_{safe}{_img_ext(u)}"
-            try:
-                r = httpx.get(u, timeout=30, follow_redirects=True,
-                              headers={"User-Agent": UA})
-                r.raise_for_status()
-                path.write_bytes(r.content)
-                ev.local_guests.append(str(path))
-            except Exception as e:
-                if log:
-                    log(f"嘉宾头像失败 {g.get('名字','')}: {str(e)[:40]}")
-            # 艺人海报（秀动 performers.poster，页面艺人卡片大图）
-            po = g.get("艺人海报") or ""
-            if po:
-                if po.startswith("//"):
-                    po = "https:" + po
-                if "imageMogr2" in po:
-                    po = po.split("?")[0]
-                ppath = gdir / f"{n:02d}_{safe}_海报{_img_ext(po)}"
-                try:
-                    r2 = httpx.get(po, timeout=30, follow_redirects=True,
-                                   headers={"User-Agent": UA})
-                    r2.raise_for_status()
-                    ppath.write_bytes(r2.content)
-                    ev.local_guests.append(str(ppath))
-                except Exception as e:
-                    if log:
-                        log(f"艺人海报失败 {g.get('名字','')}: {str(e)[:40]}")
-    ev.local_venue = _download_images([ev.venue_image] if ev.venue_image else [],
-                                      base / "venue", "场馆", log=log)
-    total = (len(ev.local_cover) + len(ev.local_poster) + len(ev.local_images)
-             + len(ev.local_seat) + len(ev.local_guests) + len(ev.local_venue))
-    if total:
-        ev.image_dir = str(base)
-    # 结构化旁车：腾讯文档「线下活动」直接读取，避免再从动态文本里猜活动
-    try:
-        from toolbox.durable_io import atomic_write_json
-        base.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(base / "event.json",
-                          {"schema": 1, "kind": "ticket_event",
-                           "data": ev.to_dict()})
-    except Exception as e:
-        if log:
-            log(f"活动数据保存失败: {str(e)[:60]}")
-    if log:
-        log(f"图片下载完成：共 {total} 张（封面 {len(ev.local_cover)} / "
-            f"海报 {len(ev.local_poster)} / 宣传 {len(ev.local_images)} / "
-            f"座位 {len(ev.local_seat)} / 嘉宾 {len(ev.local_guests)} / "
-            f"场馆 {len(ev.local_venue)}）")
+        log(f"图片下载完成：{result['saved']} 张，{result['failed']} 张未完成")
     return ev

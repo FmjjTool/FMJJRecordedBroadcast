@@ -54,6 +54,7 @@ _STATIC = {
     "/maintenance_actions.js": ("maintenance_actions.js", "text/javascript; charset=utf-8"),
     "/media_compare.js": ("media_compare.js", "text/javascript; charset=utf-8"),
     "/chaohua_results.js": ("chaohua_results.js", "text/javascript; charset=utf-8"),
+    "/fan_group_actions.js": ("fan_group_actions.js", "text/javascript; charset=utf-8"),
     "/account_config.css": ("account_config.css", "text/css; charset=utf-8"),
     "/music_pictures.js": ("music_pictures.js", "text/javascript; charset=utf-8"),
     "/music_match.js": ("music_match.js", "text/javascript; charset=utf-8"),

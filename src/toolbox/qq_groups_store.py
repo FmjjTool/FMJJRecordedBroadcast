@@ -251,3 +251,119 @@ def _ts_of(text: str) -> float:
         return datetime.strptime(text, "%Y-%m-%d %H:%M:%S").timestamp()
     except (TypeError, ValueError):
         return 0.0
+
+
+class SafeHistorySession:
+    """New batch connection: pinned bytes → bounded in-memory SQLite → owner CAS.
+
+    Existing desktop calls remain unchanged. Active WAL/journal is refused;
+    this path never opens SQLite against a live pathname or creates sidecars.
+    """
+    def __init__(self, owner, *, write=False, check=None,reserve=None):
+        import time
+        self.owner,self.write,self.check=owner,write,check
+        self.reserve=reserve
+        self.deadline=time.monotonic()+10
+        self.snapshot=owner.snapshot(DB_NAME,missing_ok=True)
+        for suffix in ('-wal','-shm','-journal'):
+            side=owner.snapshot(DB_NAME+suffix,missing_ok=True)
+            if side is not None and side['size']:
+                raise ValueError('QQ群历史库正被使用或存在待恢复日志，请稍后重试')
+        self.conn=sqlite3.connect(':memory:',timeout=2)
+        self.conn.row_factory=sqlite3.Row
+        self.conn.set_progress_handler(self._progress,1000)
+        try:
+            if self.snapshot is None:
+                self.conn.executescript(_SCHEMA)
+            else:
+                data=owner.read(DB_NAME,32*1024**2)
+                if len(data)<100 or not data.startswith(b'SQLite format 3\0'):
+                    raise ValueError('QQ群历史库格式无效')
+                # No WAL is active; normalize only this in-memory image's mode.
+                self.conn.deserialize(data[:18]+b'\x01\x01'+data[20:])
+            self.conn.execute('PRAGMA trusted_schema=OFF')
+            schema=self.conn.execute('SELECT type,name FROM sqlite_master').fetchall()
+            if any((row['type'],row['name']) not in {
+                    ('table','group_snapshot'),('table','sqlite_sequence'),
+                    ('index','idx_group_snapshot_no_ts')} for row in schema):
+                raise ValueError('QQ群历史库含未知结构，已保留原文件')
+            columns=[row['name'] for row in self.conn.execute('PRAGMA table_info(group_snapshot)')]
+            if columns!=['id','group_no','name','member_count','member_limit','avatar','avatar_path',
+                         'source','fetched_at','recorded_ts']:
+                raise ValueError('QQ群历史库字段结构已变化')
+            if self.conn.execute('PRAGMA quick_check').fetchone()[0]!='ok':
+                raise ValueError('QQ群历史库未通过完整性检查')
+            if self.conn.execute('SELECT COUNT(*) FROM group_snapshot').fetchone()[0]>100000:
+                raise ValueError('QQ群历史库超过行数预算')
+        except Exception:
+            self.conn.close()
+            raise
+
+    def _progress(self):
+        import time
+        try:
+            if self.check:self.check()
+            return int(time.monotonic()>=self.deadline)
+        except Exception:
+            return 1
+
+    def latest(self,no):
+        row=self.conn.execute('SELECT * FROM group_snapshot WHERE group_no=? ORDER BY recorded_ts DESC,id DESC LIMIT 1',(no,)).fetchone()
+        return _row_to_dict(row) if row is not None else None
+
+    def history(self,no,limit):
+        if type(no) is not str or type(limit) is not int or not 1<=limit<=500:
+            raise ValueError('QQ群历史查询参数无效')
+        rows=self.conn.execute('SELECT * FROM group_snapshot WHERE group_no=? ORDER BY recorded_ts DESC,id DESC LIMIT ?',
+                               (no,limit)).fetchall()
+        return [_row_to_dict(row) for row in rows]
+
+    def record(self,group,source):
+        if not self.write:
+            raise ValueError('QQ群历史会话只读')
+        from toolbox.fan_groups_store import safe_groups
+        safe_groups('qqgroup',group.group_id,[group])
+        if self.check:self.check()
+        now=datetime.now()
+        fetched=now.strftime('%Y-%m-%d %H:%M:%S')
+        values=(group.group_id,group.name,group.member_count,group.member_limit,
+                '', '', source, fetched,now.timestamp())
+        exists=self.conn.execute('SELECT id FROM group_snapshot WHERE group_no=? AND fetched_at=?',
+                                 (group.group_id,fetched)).fetchone()
+        if exists is None:
+            self.conn.execute('INSERT INTO group_snapshot (group_no,name,member_count,member_limit,avatar,avatar_path,source,fetched_at,recorded_ts) VALUES (?,?,?,?,?,?,?,?,?)',values)
+        else:
+            self.conn.execute('UPDATE group_snapshot SET name=?,member_count=?,member_limit=?,avatar=?,avatar_path=?,source=? WHERE id=?',
+                               (group.name,group.member_count,group.member_limit,'','',source,exists['id']))
+        self.conn.commit()
+        data=self.conn.serialize()
+        if len(data)>32*1024**2:
+            raise ValueError('QQ群历史库超过大小预算')
+        if self.check:self.check()
+        if self.reserve:self.reserve(len(data))
+        receipt=self.owner.backup_replace(DB_NAME,data,self.snapshot)
+        try:
+            self.snapshot=self.owner.snapshot(DB_NAME)
+            if self.owner.read(DB_NAME,32*1024**2)!=data:
+                raise ValueError
+        except Exception:
+            from toolbox.recording_file_store import RecordingPartialError
+            raise RecordingPartialError(dict(receipt,verified=False)) from None
+        return receipt
+
+    def close(self):
+        self.conn.close()
+
+
+def safe_history_session(*,write=False,check=None,reserve=None):
+    from contextlib import contextmanager
+    @contextmanager
+    def opened():
+        from toolbox.fan_groups_store import session
+        with session('qqgroup',write=write) as (owner,binding):
+            history=SafeHistorySession(owner,write=write,check=check,reserve=reserve)
+            try:
+                yield history,binding
+            finally:
+                history.close()
+    return opened()

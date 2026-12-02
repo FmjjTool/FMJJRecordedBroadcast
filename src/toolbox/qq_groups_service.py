@@ -122,6 +122,42 @@ def catalog() -> list[QQGroupRow]:
     return rows
 
 
+def safe_catalog() -> list[QQGroupRow]:
+    """Web readback for the batch owner, without a pathname SQLite connection."""
+    with task.safe_target_session() as session:
+        targets={fg.extract_qq_group_no(item['input']):item for item in session.items
+                 if item['platform']=='qqgroup'}
+    groups={}
+    try:
+        with store.safe_history_session() as (history,_):
+            for no in set(targets)|{row['no'] for row in fg.qq_group_catalog()}:
+                groups[no]=history.latest(no)
+    except FileNotFoundError:
+        pass
+    official=fg.qq_group_catalog()
+    order=[row['no'] for row in official]+[no for no in targets if no not in {row['no'] for row in official}]
+    names={row['no']:row['name'] for row in official}
+    rows=[]
+    for no in order:
+        target=targets.get(no,{})
+        latest=groups.get(no) or {}
+        value=target.get('input','')
+        from toolbox.fan_groups_store import read_avatar
+        avatar_available=bool(read_avatar('qqgroup',no,metadata_only=True))
+        rows.append(QQGroupRow(no=no,name=str(latest.get('name') or target.get('name') or names.get(no) or no),
+            share_url=value,source=('share' if fg.is_qq_share_text(value) else 'login') if value else '',
+            member_count=latest.get('member_count'),fetched_at=str(latest.get('fetched_at') or ''),
+            status='已订阅' if value else '未订阅',avatar_path='available' if avatar_available else ''))
+    return rows
+
+
+def safe_history(no,limit=200):
+    try:
+        with store.safe_history_session() as (history,_):return history.history(no,limit)
+    except FileNotFoundError:
+        return []
+
+
 def save_link(target_input: str, name: str = "") -> QQGroupRow:
     """读取分享页或登录态群资料并写入/更新订阅；立即保存一次快照。"""
     group = fg.fetch_qqgroup_any(target_input)
@@ -282,7 +318,7 @@ def db_file() -> Path:
     return store.db_path(create=False)
 
 
-def export_rows(rows: list[QQGroupRow]) -> Path:
+def export_rows(rows: list[QQGroupRow], *, path: Path | None = None) -> Path:
     """把当前展示行导出为 Excel（复用粉丝群导出格式）。"""
     failure = "粉丝群导出内容格式或资源限制校验失败，请减少数量后重试"
     if type(rows) is not list or len(rows) > 5000:
@@ -305,7 +341,7 @@ def export_rows(rows: list[QQGroupRow]) -> Path:
             member_count=row.member_count,
             group_no=row.no,
             avatar=row.avatar,
-            avatar_path=row.avatar_path,
+            avatar_path="" if row.avatar_path == "available" else row.avatar_path,
             entry_limit=row.status,
         ))
         if row.is_new:
@@ -313,9 +349,10 @@ def export_rows(rows: list[QQGroupRow]) -> Path:
         elif row.change is not None:
             changes[row.no] = row.change
     from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
-    path = (Path(get_export_dir_readonly()) / EXPORT_CATEGORIES["fan_groups"] /
-            fg.PLATFORM_LABELS["qqgroup"] / "all" /
-            f"QQ群人数_{datetime.now():%Y%m%d_%H%M%S}.xlsx")
+    if path is None:
+        path = (Path(get_export_dir_readonly()) / EXPORT_CATEGORIES["fan_groups"] /
+                fg.PLATFORM_LABELS["qqgroup"] / "all" /
+                f"QQ群人数_{datetime.now():%Y%m%d_%H%M%S}.xlsx")
     return fg.export_xlsx("qqgroup", "all", groups, changes, path=path, overwrite=False)
 
 

@@ -12,8 +12,12 @@ import subprocess
 import sys
 import threading
 import time
+import hashlib
+import math
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+from xml.etree import ElementTree
 
 from .subprocess_guard import ProcessError, run as run_guarded
 
@@ -43,6 +47,71 @@ _MAX_COMMAND_OUTPUT = 1024 * 1024
 _COMMAND_TIMEOUT = 30.0
 _COMMAND_ERROR = "系统计划任务操作未完成，请检查权限、任务状态或运行环境后重试"
 _TASK_MISSING = 2
+_OPERATION_LOCK = threading.RLock()
+_MUTEX_NAME = r"Global\FengMingToolbox.TaskScheduler.v1"
+
+
+@contextmanager
+def operation_scope(*, deadline=None, is_cancelled=None):
+    """Serialize this application's scheduler writers, including other processes.
+
+    This is not a transaction against changes made by Windows or administrators;
+    callers still recheck task definitions immediately before each mutation.
+    """
+    now = time.monotonic()
+    deadline = now + _COMMAND_TIMEOUT if deadline is None else deadline
+    if (type(deadline) not in (int, float) or not math.isfinite(deadline)
+            or not 0 < deadline - now <= 300
+            or is_cancelled is not None and not callable(is_cancelled)):
+        raise ValueError("计划任务时限或取消参数无效")
+    acquired = False
+    handle = None
+    owned = False
+    kernel = None
+    try:
+        while not acquired:
+            if (is_cancelled is not None and is_cancelled()) or time.monotonic() >= deadline:
+                raise ValueError("计划任务操作已取消或超过时限")
+            acquired = _OPERATION_LOCK.acquire(timeout=min(0.05, max(0, deadline - time.monotonic())))
+        if os.name != "nt":
+            raise ValueError("Windows 计划任务不可用")
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel.CreateMutexW.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        kernel.ReleaseMutex.argtypes = [wintypes.HANDLE]
+        kernel.ReleaseMutex.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        handle = kernel.CreateMutexW(None, False, _MUTEX_NAME)
+        if not handle:
+            raise ValueError("计划任务状态锁不可用")
+        while True:
+            if (is_cancelled is not None and is_cancelled()) or time.monotonic() >= deadline:
+                raise ValueError("计划任务操作已取消或超过时限")
+            status = kernel.WaitForSingleObject(handle, 50)
+            if status == 0:
+                owned = True
+                break
+            if status == 0x80:  # Previous writer died; require a new explicit attempt.
+                owned = True
+                raise ValueError("上次计划任务操作中断，请重新查询")
+            if status != 0x102:
+                raise ValueError("计划任务状态锁不可用")
+        yield
+    finally:
+        closed = True
+        if owned and not kernel.ReleaseMutex(handle):
+            closed = False
+        if handle and not kernel.CloseHandle(handle):
+            closed = False
+        if acquired:
+            _OPERATION_LOCK.release()
+        if not closed:
+            raise ValueError("计划任务状态锁收尾失败")
 
 
 def prepare_headless(argv=None) -> bool:
@@ -117,7 +186,8 @@ def _checked_command(args: list[str]) -> list[str]:
     if len(args) < 4 or args[2] != "/TN" or args[3] not in owned:
         raise ValueError("invalid task target")
     action = args[1]
-    if action == "/Query" and len(args) == 7 and args[4:] == ["/V", "/FO", "LIST"]:
+    if action == "/Query" and ((len(args) == 7 and args[4:] == ["/V", "/FO", "LIST"])
+                               or (len(args) == 5 and args[4:] == ["/XML"])):
         pass
     elif action == "/Delete" and len(args) == 5 and args[4:] == ["/F"]:
         pass
@@ -154,7 +224,7 @@ def _missing_task_error(output: bytes) -> bool:
         return False
 
 
-def _run(args: list[str]) -> subprocess.CompletedProcess:
+def _run(args: list[str], *, deadline=None, is_cancelled=None) -> subprocess.CompletedProcess:
     """Run an owned system command with bounded pipes and required tree cleanup."""
     failure = lambda: subprocess.CompletedProcess(args, 1, "", _COMMAND_ERROR)
     try:
@@ -162,15 +232,25 @@ def _run(args: list[str]) -> subprocess.CompletedProcess:
         folder = Path(command[0]).parent
         environment = {"SystemRoot": str(folder.parent), "WINDIR": str(folder.parent),
                        "PATH": str(folder)}
-        result = run_guarded(command, cwd=folder, env=environment,
-                             timeout=_COMMAND_TIMEOUT, max_output_bytes=_MAX_COMMAND_OUTPUT)
+        with operation_scope(deadline=deadline, is_cancelled=is_cancelled):
+            timeout = (_COMMAND_TIMEOUT if deadline is None else
+                       min(_COMMAND_TIMEOUT, deadline - time.monotonic()))
+            if timeout <= 0:
+                return failure()
+            result = run_guarded(command, cwd=folder, env=environment,
+                                 timeout=timeout, cancel=is_cancelled,
+                                 max_output_bytes=_MAX_COMMAND_OUTPUT)
         if result.returncode != 0:
             if (command[1] in ("/Query", "/Delete")
                     and _missing_task_error(result.stderr or result.stdout)):
                 return subprocess.CompletedProcess(command, _TASK_MISSING, "", "定时任务不存在")
             return failure()
-        return subprocess.CompletedProcess(command, 0, result.stdout.decode("gbk", "replace"),
-                                           result.stderr.decode("gbk", "replace"))
+        def decode(value):
+            if not isinstance(value, bytes) or len(value) > _MAX_COMMAND_OUTPUT:
+                raise ValueError
+            encoding = "utf-16" if value.startswith((b"\xff\xfe", b"\xfe\xff")) else "gbk"
+            return value.decode(encoding, "replace")
+        return subprocess.CompletedProcess(command, 0, decode(result.stdout), decode(result.stderr))
     except (OSError, ValueError, TypeError, IndexError, ProcessError):
         return failure()
 
@@ -279,8 +359,10 @@ def _uninstall_task(task_id: str) -> tuple[bool, str]:
     return True, "定时任务已删除"
 
 
-def _query_task(name: str) -> dict:
-    result = _run(["schtasks", "/Query", "/TN", name, "/V", "/FO", "LIST"])
+def _query_task(name: str, *, deadline=None, is_cancelled=None) -> dict:
+    options = ({"deadline": deadline, "is_cancelled": is_cancelled}
+               if deadline is not None or is_cancelled is not None else {})
+    result = _run(["schtasks", "/Query", "/TN", name, "/V", "/FO", "LIST"], **options)
     if result.returncode == _TASK_MISSING:
         return {}
     if result.returncode != 0:
@@ -290,7 +372,60 @@ def _query_task(name: str) -> dict:
         key, separator, value = line.partition(":")
         if separator:
             data[key.strip()] = value.strip()
+    identity = next((value for key, value in data.items()
+                     if key.lower() == "taskname" or key == "任务名"), None)
+    if identity not in (name, "\\" + name):
+        raise ValueError("系统计划任务查询结果不可解析，请重新查询")
     return data
+
+
+def native_targets(task_id: str) -> tuple[str, ...]:
+    name = _task_name(task_id)
+    return WEBWIKI_TASK_NAMES if task_id == "webwiki" else (name,)
+
+
+def native_snapshot(name: str, *, deadline=None, is_cancelled=None) -> dict:
+    """Return a bounded, definition-bound native snapshot; no XML leaves this layer."""
+    if type(name) is not str or name not in {value for key in TASK_NAMES for value in native_targets(key)}:
+        raise ValueError("未知的原生计划任务")
+    result = _run(["schtasks", "/Query", "/TN", name, "/XML"],
+                  deadline=deadline, is_cancelled=is_cancelled)
+    if result.returncode == _TASK_MISSING:
+        return {"name": name, "state": "absent", "definition": None, "next_run": "-"}
+    if result.returncode != 0:
+        raise ValueError(_COMMAND_ERROR)
+    text = result.stdout
+    if (type(text) is not str or not text or len(text.encode("utf-8")) > _MAX_COMMAND_OUTPUT
+            or "<!DOCTYPE" in text.upper() or "<!ENTITY" in text.upper()):
+        raise ValueError("系统计划任务定义不可解析")
+    try:
+        root = ElementTree.fromstring(text)
+        if root.tag != "{http://schemas.microsoft.com/windows/2004/02/mit/task}Task":
+            raise ValueError
+        pending, count = [(root, 0)], 0
+        while pending:
+            node, depth = pending.pop()
+            count += 1
+            if count > 4096 or depth > 32:
+                raise ValueError
+            pending.extend((child, depth + 1) for child in node)
+    except (ElementTree.ParseError, ValueError, TypeError):
+        raise ValueError("系统计划任务定义不可解析") from None
+    data = _query_task(name, deadline=deadline, is_cancelled=is_cancelled)
+    if not data:
+        raise ValueError("计划任务状态已变化，请重新查询")
+    next_run = str(data.get("Next Run Time") or data.get("下次运行时间") or "-")[:128]
+    return {"name": name, "state": "present", "definition": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "next_run": next_run}
+
+
+def delete_native(name: str, *, deadline=None, is_cancelled=None) -> bool:
+    """Delete exactly one whitelisted native target; caller must verify absence."""
+    if type(name) is not str or name not in {value for key in TASK_NAMES for value in native_targets(key)}:
+        raise ValueError("未知的原生计划任务")
+    result = _run(["schtasks", "/Delete", "/TN", name, "/F"],
+                  deadline=deadline, is_cancelled=is_cancelled)
+    return result.returncode in (0, _TASK_MISSING)
 
 
 def _next_run_dt(text: str):

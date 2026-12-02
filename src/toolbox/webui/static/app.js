@@ -29,6 +29,7 @@
       dirRename: false
     },
     shopping: { tab: 'taobao' },
+    tickets: { text: '', scope: 'all', order: '', asc: true, page: 1, selected: new Set(), activity: null, snapshot: null, lastJob: null },
     info_accounts: { platform: '', scope: 'all' },
     artifacts: { tab: 'comments' },
     netdisk: { tab: 'backup' },
@@ -2269,12 +2270,16 @@
   }
 
   function renderRenameBatch(root) {
+    var batchState = state.rename_batch;
+    var page = h('div', { 'data-rename-batch-page': 'true', style: 'min-width:0;max-width:100%' });
+    root.replaceChildren(page);
+    root = page;
+    function current() { return page.isConnected; }
     setLoading(root, '正在读取改名设置…');
     api('/api/rename-batch').then(function (data) {
+      if (!current()) return;
       root.replaceChildren();
-      if (!state.rename_batch.path) {
-        state.rename_batch.path = data.work_dir || '';
-      }
+      if (!state.rename_batch.path) state.rename_batch.path = data.work_dir || '';
       var pathInput = h('input', {
         class: 'input grow',
         placeholder: '要扫描的文件夹完整路径',
@@ -2360,30 +2365,12 @@
       });
       var ignoreExtCb = h('input', { type: 'checkbox', checked: true });
       var conflictCb = h('input', { type: 'checkbox', checked: true });
-      var stats = h('div', {
-        class: 'muted small', style: 'margin:8px 0'
-      });
-      var tableHost = h('div');
-      var resultHost = h('div');
-      var timer = null;
-      var lastRows = [];
-      var execBtn = h('button', {
-        class: 'btn primary', type: 'button', disabled: true
-      }, '执行改名');
-      var fillTmBtn = h('button', {
-        class: 'btn mini', type: 'button'
-      }, '填入当前预览');
-      fillTmBtn.addEventListener('click', function () {
-        if (!lastRows.length) {
-          toast('请先扫描预览', 'warning');
-          return;
-        }
-        textmode.value = lastRows.map(function (row) {
-          return row.new;
-        }).join('\n');
-        schedule();
-      });
-
+      var regexCb = h('input', { type: 'checkbox' });
+      var replaceAllCb = h('input', { type: 'checkbox', checked: true });
+      var replaceCaseCb = h('input', { type: 'checkbox' });
+      var numModeSel = h('select', { class: 'select' },
+        h('option', { value: 'suffix' }, '加在末尾'), h('option', { value: 'prefix' }, '加在开头'));
+      var stepInput = h('input', { class: 'input', type: 'number', value: '1', min: '1', max: '1000000', style: 'width:96px' });
       var delTypeBoxes = {};
       var delTypeRow = h('div', { class: 'toolbar' });
       [['space', '空格'], ['digit', '数字'], ['lower', '小写'],
@@ -2425,7 +2412,6 @@
         h('span', { class: 'muted small' }, '关键词'), delKw, delDir,
         delKwCnt, h('span', { class: 'muted small' }, '个字符'),
         h('label', { class: 'check' }, delIncl, ' 包含关键词本身'));
-
       function collect() {
         return {
           path: pathInput.value.trim(),
@@ -2437,6 +2423,9 @@
           suffix: suffix.value,
           find: find.value,
           to: replaceTo.value,
+          regex: regexCb.checked,
+          replace_all: replaceAllCb.checked,
+          replace_case: replaceCaseCb.checked,
           case: caseSel.value,
           convert: convertSel.value,
           ext_case: extCaseSel.value,
@@ -2459,6 +2448,8 @@
           del_incl: delIncl.checked,
           textmode: textmode.value,
           numbering: numberingCb.checked,
+          num_mode: numModeSel.value,
+          step: stepInput.value,
           random: randomCb.checked,
           start: startInput.value,
           width: widthInput.value,
@@ -2466,143 +2457,416 @@
           conflict: conflictCb.checked
         };
       }
-
-      function load() {
-        var payload = collect();
-        state.rename_batch.path = payload.path;
-        state.rename_batch.recursive = payload.recursive;
-        state.rename_batch.filter = payload.filter;
-        if (!payload.path) {
-          stats.textContent = '请填写要扫描的文件夹。';
-          tableHost.replaceChildren();
-          return;
-        }
-        setLoading(tableHost, '正在生成预览…');
-        post('/api/rename-batch/preview', payload).then(function (result) {
-          lastRows = result.rows || [];
-          execBtn.disabled = !result.changed;
-          stats.textContent = '共 ' + fmtNumber(result.total) + ' 个文件 · 将改名 '
-            + fmtNumber(result.changed) + ' 个'
-            + (result.truncated ? '（超过 2000 个，已截断）' : '')
-            + ' · 执行前会二次确认，只改名称不改内容';
-          if (!lastRows.length) {
-            tableHost.replaceChildren(empty('文件夹内没有符合条件的文件。'));
-            return;
-          }
-          var head = h('tr');
-          ['序号', '文件名', '新文件名', '状态', '扩展名', '大小']
-            .forEach(function (title, index) {
-              head.appendChild(h('th', {
-                class: index === 0 || index === 5 ? 'num' : ''
-              }, title));
-            });
-          var body = h('tbody');
-          lastRows.forEach(function (row) {
-            body.appendChild(h('tr', null,
-              h('td', { class: 'num' }, row.index),
-              h('td', { class: 'ellipsis' },
-                (row.kind === 'dir' ? '［目录］' : '') + row.old),
-              h('td', {
-                class: 'ellipsis',
-                style: row.status === '不变' ? '' : 'color: var(--link)'
-              }, row.new),
-              h('td', null, row.status),
-              h('td', null, row.ext),
-              h('td', { class: 'num' }, fmtBytes(row.size))));
+      var controls = {
+        path: pathInput, recursive: recursiveCb, filter: filterSel, dir_rename: dirRenameCb,
+        template: template, prefix: prefix, suffix: suffix, find: find, to: replaceTo,
+        regex: regexCb, replace_all: replaceAllCb, replace_case: replaceCaseCb,
+        case: caseSel, convert: convertSel, ext_case: extCaseSel, new_ext: newExt,
+        kw: kwInput, kw_text: kwText, kw_after: kwAfterCb, pos_idx: posIdx, pos_text: posText,
+        from_right: fromRightCb, del_pos: delPos, del_cnt: delCnt, del_from_right: delRight,
+        del_kw: delKw, del_kw_cnt: delKwCnt, del_dir: delDir, del_incl: delIncl,
+        textmode: textmode, numbering: numberingCb, num_mode: numModeSel, step: stepInput,
+        random: randomCb, start: startInput, width: widthInput, ignore_ext: ignoreExtCb, conflict: conflictCb
+      };
+      var names = { path: '文件夹', recursive: '包含子文件夹', filter: '文件类型', dir_rename: '文件夹改名',
+        template: '命名模板', prefix: '前缀', suffix: '后缀', find: '查找内容', to: '替换内容',
+        regex: '正则表达式', replace_all: '替换全部', replace_case: '区分大小写', case: '大小写规则',
+        convert: '全半角规则', ext_case: '扩展名规则', new_ext: '新扩展名', kw: '插入定位关键词',
+        kw_text: '关键词插入文本', kw_after: '在关键词后插入', pos_idx: '插入位置', pos_text: '位置插入文本',
+        from_right: '插入位置从右往左', del_pos: '删除起始位置', del_cnt: '删除字符数量',
+        del_from_right: '删除位置从右往左', del_kw: '删除定位关键词', del_kw_cnt: '关键词删除字符数量',
+        del_dir: '关键词删除方向', del_incl: '删除包含关键词', textmode: '逐行命名内容', numbering: '添加序号',
+        num_mode: '序号位置', step: '序号步长', random: '添加随机数', start: '序号起始值', width: '序号位数',
+        ignore_ext: '忽略扩展名', conflict: '冲突加序号' };
+      Object.keys(controls).forEach(function (key) {
+        controls[key].name = key;
+        controls[key].setAttribute('aria-label', names[key]);
+        controls[key].style.maxWidth = '100%';
+      });
+      Object.keys(delTypeBoxes).forEach(function (key) { delTypeBoxes[key].name = 'del_types'; delTypeBoxes[key].value = key; });
+      var stats = h('div', { class: 'small', role: 'status', 'aria-live': 'polite', style: 'margin:8px 0;overflow-wrap:anywhere' });
+      var tableHost = h('div', { 'data-rename-preview': 'true', style: 'min-width:0' });
+      var resultHost = h('div', { 'data-rename-receipt': 'true', style: 'min-width:0' });
+      var historySelect = h('select', { class: 'select', 'aria-label': '历史改名回执', style: 'min-width:0;max-width:100%;flex:1' });
+      var historyRead = h('button', { class: 'btn', type: 'button' }, '读取回执');
+      var historyRefresh = h('button', { class: 'btn', type: 'button' }, '刷新历史');
+      var recheckBtn = h('button', { class: 'btn', type: 'button', hidden: true }, '核对后重新预览');
+      var historyNote = h('div', { class: 'muted small', role: 'status', style: 'margin-top:6px;overflow-wrap:anywhere' });
+      var execBtn = h('button', { class: 'btn primary', type: 'button', disabled: true }, '执行改名');
+      var fillTmBtn = h('button', { class: 'btn mini', type: 'button', disabled: true }, '填入当前预览');
+      var timer = null, expiryTimer = null, previewSeq = 0, historySeq = 0;
+      var activePlan = null, previewFresh = false, previewLoading = false, lastRows = [];
+      var lastReceipt = null, undoButton = null, receiptReload = null, historyBusy = false;
+      batchState.needsReceiptCheck = !!batchState.needsReceiptCheck;
+      var closeConfirm = null, tableViews = {}, tableStates = {};
+      var compact = window.matchMedia('(max-width:600px)');
+      var statusLabels = { completed: '已完成并核对', partial: '部分完成', rejected: '已拒绝', cancelled: '已取消', running: '正在执行' };
+      var rowLabels = { unchanged: '未改动', pending: '未执行', renamed: '已改名', temporary: '停在临时名', uncertain: '位置未核实', restored: '已恢复' };
+      var reasonLabels = { cancelled: '已取消', state_changed_or_unavailable: '状态变化或不可访问' };
+      function signature() { return JSON.stringify(collect()); }
+      function validId(value) { return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value); }
+      function planReady() {
+        return !!activePlan && activePlan.signature === signature() && Date.now() < activePlan.expires;
+      }
+      function sync() {
+        if (!current()) { if (batchState.view && batchState.view.sync !== sync && batchState.view.current()) batchState.view.sync(); return; }
+        Object.keys(controls).forEach(function (key) { controls[key].disabled = !!batchState.activity; });
+        Object.keys(delTypeBoxes).forEach(function (key) { delTypeBoxes[key].disabled = !!batchState.activity; });
+        scanBtn.disabled = !!batchState.activity || previewLoading;
+        scanBtn.textContent = previewLoading ? '预览中…' : '扫描预览';
+        execBtn.disabled = !!batchState.activity || !planReady() || batchState.needsReceiptCheck;
+        execBtn.textContent = batchState.activity && batchState.activity.phase === 'execute' ? '正在改名…' : '执行改名';
+        execBtn.title = batchState.needsReceiptCheck ? '上次提交结果未核实，请先读取历史回执' : !planReady() ? '请先取得未过期的服务器预览' : '按当前服务器计划执行';
+        fillTmBtn.disabled = !!batchState.activity || !previewFresh || !lastRows.length;
+        historyRefresh.disabled = !!batchState.activity || historyBusy;
+        historyRead.disabled = !!batchState.activity || historyBusy || !validId(historySelect.value);
+        historySelect.disabled = !!batchState.activity || historyBusy;
+        recheckBtn.hidden = !batchState.needsReceiptCheck;
+        recheckBtn.disabled = !!batchState.activity || historyBusy;
+        if (undoButton) undoButton.disabled = !!batchState.activity || !lastReceipt || lastReceipt.undo_available !== true;
+        if (receiptReload) receiptReload.disabled = !!batchState.activity;
+      }
+      function invalidate(message) {
+        if (!current() && batchState.view && batchState.view.invalidate !== invalidate && batchState.view.current()) { batchState.view.invalidate(message); return; }
+        clearTimeout(expiryTimer); expiryTimer = null;
+        activePlan = null; previewFresh = false; previewLoading = false; previewSeq += 1;
+        if (message) stats.textContent = message;
+        if (closeConfirm) closeConfirm(false);
+        sync();
+      }
+      function notice(message) {
+        if (current()) stats.textContent = message;
+        else if (batchState.view && batchState.view.notice !== notice && batchState.view.current()) batchState.view.notice(message);
+      }
+      function historyStatus(message) {
+        if (current()) historyNote.textContent = message;
+        else if (batchState.view && batchState.view.historyStatus !== historyStatus && batchState.view.current()) batchState.view.historyStatus(message);
+      }
+      function expiry(plan) {
+        clearTimeout(expiryTimer);
+        expiryTimer = setTimeout(function () {
+          if (!current() || activePlan !== plan) return;
+          invalidate('改名预览已过期，原表格仅供参考；请重新扫描预览。');
+        }, Math.max(1, plan.expires - Date.now()));
+      }
+      function field(label, input) {
+        return h('label', { class: 'small', style: 'display:flex;align-items:center;gap:6px;min-width:0;max-width:100%' },
+          h('span', { style: 'flex:none' }, label), input);
+      }
+      function table(host, key, rows, columns, mobileColumns) {
+        rows = rows.map(function (row) { return Object.assign({ row_no: row.index }, row); });
+        var saved = tableStates[key] || { order: '', asc: true, page: 1, weights: [] };
+        tableStates[key] = saved;
+        function draw() {
+          if (!current() || !host.isConnected) return;
+          if (!rows.length) { host.replaceChildren(empty('没有可显示的项目，请重新核对范围。')); return; }
+          var shown = compact.matches && mobileColumns ? mobileColumns : columns;
+          if (saved.order && !shown.some(function (column) { return column.key === saved.order; })) { saved.order = ''; saved.asc = true; }
+          var ordered = sortRows(rows, columns, saved), pages = Math.max(1, Math.ceil(ordered.length / 200));
+          saved.page = Math.max(1, Math.min(pages, saved.page));
+          var head = h('tr'), body = h('tbody');
+          shown.forEach(function (column) {
+            var th = h('th', { class: 'sortable' + (column.numeric ? ' num' : ''), tabindex: '0',
+              'aria-sort': saved.order !== column.key ? 'none' : saved.asc ? 'ascending' : 'descending',
+              title: column.label + '：升序、降序、原顺序', style: 'white-space:normal;overflow-wrap:anywhere' },
+              column.label + (saved.order === column.key ? (saved.asc ? ' ↑' : ' ↓') : ''));
+            function order() { cycleSort(saved, column.key); saved.page = 1; draw(); }
+            th.addEventListener('click', order);
+            th.addEventListener('keydown', function (event) { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); order(); } });
+            head.appendChild(th);
           });
-          tableHost.replaceChildren(h('div', { class: 'table-wrap' },
-            h('table', { class: 'db-table' },
-              h('thead', null, head), body)));
+          ordered.slice((saved.page - 1) * 200, saved.page * 200).forEach(function (row) {
+            var tr = h('tr');
+            shown.forEach(function (column) {
+              var value = column.format ? column.format(row) : row[column.key];
+              var td = h('td', { class: column.numeric ? 'num' : '', title: value == null ? '' : String(value),
+                style: compact.matches ? 'white-space:normal;overflow-wrap:anywhere;max-width:none' : '' });
+              if (column.render) column.render(td, row);
+              else td.textContent = value == null ? '' : String(value);
+              tr.appendChild(td);
+            });
+            body.appendChild(tr);
+          });
+          var nativeTable = h('table', { class: 'db-table', style: 'min-width:0;table-layout:fixed;width:100%' }, h('thead', null, head), body);
+          var footer = h('div', { class: 'toolbar', style: 'margin-top:8px;justify-content:flex-end;flex-wrap:wrap' });
+          var paging = h('div', { class: 'pager', style: 'flex-wrap:wrap;margin:0' });
+          if (pages > 1) {
+            pager(paging, saved.page, pages, rows.length, function (value) { saved.page = value; draw(); });
+            footer.appendChild(paging);
+          }
+          host.replaceChildren(h('div', { class: 'table-wrap', style: 'max-width:100%;margin:0' }, nativeTable), footer);
+          columnTools(nativeTable, footer, shown, rows, saved.weights, { menuHost: host });
+        }
+        tableViews[key] = draw; draw();
+      }
+      function mobileNames(td, row) {
+        td.appendChild(h('div', { title: row.old }, String(row.index) + ' · ' + (row.kind === 'dir' ? '目录 · ' : '') + row.old));
+        td.appendChild(h('div', { title: row.new, style: 'margin-top:4px;color:var(--link)' }, '→ ' + row.new));
+      }
+      function showPreview() {
+        if (!lastRows.length) { tableHost.replaceChildren(empty('文件夹内没有符合当前类型的项目，可调整范围后重新扫描。')); return; }
+        table(tableHost, 'preview', lastRows, [
+          { key: 'row_no', label: '序号', numeric: true },
+          { key: 'old', label: '原名称', format: function (row) { return (row.kind === 'dir' ? '［目录］' : '') + row.old; } },
+          { key: 'new', label: '预览名称' }, { key: 'status', label: '状态' }, { key: 'ext', label: '扩展名' },
+          { key: 'size', label: '大小', numeric: true, format: function (row) { return fmtBytes(row.size); } }
+        ], [{ key: 'old', label: '原名称 → 预览名称', render: mobileNames }, { key: 'status', label: '状态' }]);
+      }
+      function load() {
+        if (!current() || batchState.activity) return;
+        clearTimeout(timer); timer = null;
+        invalidate();
+        var payload = collect(), captured = JSON.stringify(payload), sequence = previewSeq;
+        state.rename_batch.path = payload.path; state.rename_batch.recursive = payload.recursive;
+        state.rename_batch.filter = payload.filter; state.rename_batch.dirRename = payload.dir_rename;
+        if (!payload.path) {
+          lastRows = []; stats.textContent = '请填写要扫描的文件夹，再生成服务器预览。';
+          tableHost.replaceChildren(); sync(); return;
+        }
+        previewLoading = true; stats.textContent = '正在完整扫描并核对改名范围…'; sync();
+        setLoading(tableHost, '正在生成服务器预览…');
+        post('/api/rename-batch/preview', payload).then(function (result) {
+          if (!current() || sequence !== previewSeq || captured !== signature()) return;
+          previewLoading = false;
+          if (!result || !Array.isArray(result.rows)) throw new Error('服务器未返回有效预览');
+          lastRows = result.rows; previewFresh = true;
+          var seconds = Number(result.expires_in);
+          if (result.ready === true && result.truncated !== true && validId(result.plan_id) && Number.isFinite(seconds) && seconds > 0) {
+            activePlan = { id: result.plan_id, signature: captured, rows: lastRows.slice(), total: Number(result.changed || 0),
+              expires: Date.now() + Math.min(300, seconds) * 1000 };
+            expiry(activePlan);
+          }
+          stats.textContent = '共 ' + fmtNumber(result.total || 0) + ' 项 · 将改名 ' + fmtNumber(result.changed || 0) + ' 项'
+            + (activePlan ? ' · 计划 ' + Math.min(300, seconds) + ' 秒内有效，规则变化即失效' : ' · 当前预览不可执行')
+            + (result.note ? ' · ' + result.note : '')
+            + (batchState.needsReceiptCheck ? ' · 上次提交结果未核实，请先读取历史回执' : '');
+          showPreview(); sync();
         }).catch(function (error) {
+          if (!current() || sequence !== previewSeq) return;
+          invalidate('生成改名预览失败：' + error.message + '；请调整规则或重新扫描。');
           setError(tableHost, error, load);
         });
       }
-
       function schedule() {
-        clearTimeout(timer);
-        timer = setTimeout(load, 450);
+        if (batchState.activity) return;
+        invalidate('规则或范围已变化，旧预览不可执行；正在等待重新扫描…');
+        clearTimeout(timer); timer = setTimeout(load, 450);
       }
-      [template, prefix, suffix, find, replaceTo, startInput, widthInput,
-        posText, posIdx, textmode, newExt, kwInput, kwText]
-        .forEach(function (input) {
-          input.addEventListener('input', schedule);
+      Object.keys(controls).forEach(function (key) {
+        controls[key].addEventListener(controls[key].type === 'checkbox' || controls[key].tagName === 'SELECT' ? 'change' : 'input', function () {
+          if ((key === 'ext_case' || key === 'new_ext') && (extCaseSel.value || newExt.value.trim())) ignoreExtCb.checked = true;
+          schedule();
         });
-      [recursiveCb, numberingCb, randomCb, ignoreExtCb, conflictCb, filterSel,
-        caseSel, convertSel, fromRightCb, extCaseSel, kwAfterCb, dirRenameCb]
-        .forEach(function (input) {
-          input.addEventListener('change', schedule);
-        });
-      // 扩展名规则只在「忽略扩展名」开启时才作用到主名之外，切换时自动打开。
-      function extRuleChanged() {
-        if (extCaseSel.value || newExt.value.trim()) {
-          ignoreExtCb.checked = true;
-        }
-      }
-      extCaseSel.addEventListener('change', extRuleChanged);
-      newExt.addEventListener('input', extRuleChanged);
-      Object.keys(delTypeBoxes).forEach(function (key) {
-        delTypeBoxes[key].addEventListener('change', schedule);
       });
-      [delPos, delCnt, delKw, delKwCnt]
-        .forEach(function (input) {
-          input.addEventListener('input', schedule);
-        });
-      [delRight, delIncl, delDir]
-        .forEach(function (input) {
-          input.addEventListener('change', schedule);
-        });
+      Object.keys(delTypeBoxes).forEach(function (key) { delTypeBoxes[key].addEventListener('change', schedule); });
+      fillTmBtn.addEventListener('click', function () {
+        if (batchState.activity || !previewFresh || !lastRows.length) return;
+        textmode.value = lastRows.map(function (row) { return row.new; }).join('\n'); schedule();
+      });
       scanBtn.addEventListener('click', load);
-      execBtn.addEventListener('click', function () {
-        var changed = lastRows.filter(function (row) {
-          return row.new !== row.old;
-        }).length;
-        if (!changed) {
-          toast('没有需要改名的文件', 'warning');
-          return;
-        }
-        var payload = collect();
-        if (!window.confirm('将对「' + payload.path + '」的 ' + changed
-          + ' 个文件 / 文件夹执行改名。\n\n按当前预览执行（随机后缀不会再变）；'
-          + '只修改名称，不改内容；'
-          + '目标已存在或文件名非法的会跳过。\n\n确定继续？')) {
-          return;
-        }
-        var plan = lastRows.filter(function (row) {
-          return row.new !== row.old;
-        }).map(function (row) {
-          return { rel: row.rel, new: row.new };
-        });
-        execBtn.disabled = true;
-        resultHost.replaceChildren();
-        post('/api/rename-batch/execute', Object.assign(payload,
-          { confirmed: true, plan: plan })).then(function (result) {
-          var failed = result.failed || [];
-          toast('改名完成：成功 ' + result.renamed
-            + (failed.length ? '，失败 ' + failed.length : ''),
-            failed.length ? 'warning' : 'success');
-          if (failed.length) {
-            var body = h('tbody');
-            failed.forEach(function (item) {
-              body.appendChild(h('tr', null,
-                h('td', { class: 'ellipsis' }, item.old),
-                h('td', null, item.error)));
-            });
-            resultHost.replaceChildren(h('div', {
-              class: 'card', style: 'margin-bottom:12px'
-            }, h('div', { class: 'row-title', style: 'margin-bottom:8px' },
-              '未改名 · ' + failed.length + ' 个'),
-            h('div', { class: 'table-wrap' },
-              h('table', { class: 'db-table' }, h('thead', null, h('tr', null,
-                h('th', null, '文件'), h('th', null, '原因'))), body))));
-          } else if (textmode.value.trim()) {
-            textmode.value = '';
+      function confirmPlan(plan, undo, valid) {
+        return new Promise(function (resolve) {
+          var title = plan.review ? '核对后重新预览' : undo ? '确认撤销改名' : '确认批量改名';
+          var previous = document.activeElement, finished = false;
+          var dialog = h('dialog', { class: 'preview-overlay', 'aria-label': title, 'aria-modal': 'true',
+            style: 'width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;box-sizing:border-box;color:var(--text)' });
+          var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
+          var accept = h('button', { class: 'btn primary', type: 'button' }, plan.review ? '重新预览' : undo ? '确认撤销' : '确认改名');
+          var rowsHost = h('div', { style: 'min-width:0;margin-top:12px' });
+          var body = h('div', { style: 'padding:12px;overflow:auto;min-height:0;overflow-wrap:anywhere' },
+            h('div', null, plan.review ? '上次提交的文件操作结果仍未核实。' : (undo ? '按服务器回执反向恢复 ' : '按服务器预览改名 ') + fmtNumber(plan.total) + ' 项。'),
+            h('div', { class: 'small', style: 'margin-top:8px' }, plan.review
+              ? '请先核对服务端实际文件及历史回执。本操作只重新扫描当前状态，不会重发原计划，也不会自动改名；服务端既有回执和实际文件均保留。' : undo
+              ? '只使用实际已发生的改名步骤；文件、内容、目录范围或目标变化时拒绝。撤销也可能部分完成，请核对新的回执。'
+              : '范围：' + pathInput.value.trim() + '。只改文件或文件夹名称；执行中断可能留下部分结果或临时名称，请核对逐项回执。'),
+            h('div', { class: 'small', role: 'status', style: 'margin-top:8px' }, plan.review ? '完成核对后才继续；默认取消。' : '计划过期或页面变化会取消确认；默认取消。'), rowsHost);
+          var box = h('div', { class: 'preview-box', style: 'width:900px;max-width:100%;min-width:0' },
+            h('div', { class: 'preview-caption' }, title), body,
+            h('div', { class: 'toolbar', style: 'padding:12px;justify-content:flex-end;margin:0;flex-wrap:wrap' }, cancel, accept));
+          function close(value) {
+            if (finished) return; finished = true; clearTimeout(timeout);
+            if (closeConfirm === close) closeConfirm = null;
+            delete tableViews.confirm;
+            if (dialog.open) dialog.close(); dialog.remove();
+            if (previous && previous.isConnected) previous.focus();
+            resolve(value === true && current() && valid());
           }
-          load();
-        }).catch(function (error) {
-          execBtn.disabled = false;
-          toast('改名失败：' + error.message, 'error');
+          closeConfirm = close;
+          var timeout = setTimeout(function () { close(false); }, Math.max(1, plan.expires - Date.now()));
+          cancel.addEventListener('click', function () { close(false); });
+          accept.addEventListener('click', function () { close(true); });
+          dialog.addEventListener('cancel', function (event) { event.preventDefault(); close(false); });
+          dialog.addEventListener('click', function (event) { if (event.target === dialog) close(false); });
+          dialog.addEventListener('keydown', function (event) {
+            if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); }
+            if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(false); }
+          });
+          dialog.appendChild(box); page.appendChild(dialog);
+          if (typeof dialog.showModal !== 'function') { close(false); return; }
+          dialog.showModal();
+          if (plan.rows.length) table(rowsHost, 'confirm', plan.rows, [{ key: 'row_no', label: '序号', numeric: true },
+            { key: 'old', label: undo ? '当前位置' : '原名称' }, { key: 'new', label: undo ? '恢复目标' : '新名称' }],
+            [{ key: 'old', label: undo ? '当前位置 → 恢复目标' : '原名称 → 新名称', render: mobileNames }]);
+          cancel.focus();
         });
+      }
+      function populateHistory(items) {
+        var before = historySelect.value || state.rename_batch.receiptId || '';
+        batchState.knownReceipts = {};
+        historySelect.replaceChildren(h('option', { value: '' }, '选择服务器历史回执'));
+        (Array.isArray(items) ? items : []).forEach(function (item) {
+          if (!validId(item.receipt_id)) return;
+          batchState.knownReceipts[item.receipt_id] = true;
+          historySelect.appendChild(h('option', { value: item.receipt_id },
+            (item.action === 'undo' ? '撤销' : '改名') + ' · ' + (statusLabels[item.status] || '待核对')
+            + ' · ' + fmtNumber(item.total || 0) + ' 项 · ' + item.receipt_id.slice(0, 8)));
+        });
+        if (Array.from(historySelect.options).some(function (option) { return option.value === before; })) historySelect.value = before;
+        historyNote.textContent = '仅保留当前服务进程内最近 24 小时、最多 32 份回执。提交响应丢失时可刷新历史再读取；服务重启后不可恢复。';
+        sync();
+      }
+      function refreshHistory() {
+        if (!current()) {
+          if (batchState.view && batchState.view.refreshHistory !== refreshHistory && batchState.view.current()) return batchState.view.refreshHistory();
+          return Promise.resolve();
+        }
+        if (!current() || historyBusy) return Promise.resolve();
+        var sequence = ++historySeq; historyBusy = true; sync(); historyNote.textContent = '正在读取服务器回执历史…';
+        return api('/api/rename-batch').then(function (overview) {
+          if (current() && sequence === historySeq) populateHistory(overview.receipts);
+        }).catch(function (error) {
+          if (current() && sequence === historySeq) historyNote.textContent = '读取历史失败：' + error.message + '；请点击刷新历史重试。';
+        }).finally(function () { if (current() && sequence === historySeq) { historyBusy = false; sync(); } });
+      }
+      function showReceipt(result, preserved, submitted) {
+        if (!result || !validId(result.receipt_id) || !Array.isArray(result.rows) || !statusLabels[result.status]) throw new Error('未取得有效执行回执');
+        batchState.lastReceipt = result; state.rename_batch.receiptId = result.receipt_id;
+        if (!preserved && (submitted === true || !batchState.needsReceiptCheck
+          || (batchState.unknownPriorReceipts && !batchState.unknownPriorReceipts[result.receipt_id]))) {
+          batchState.needsReceiptCheck = false; batchState.unknownPriorReceipts = null;
+        }
+        if (!current()) {
+          if (batchState.view && batchState.view.showReceipt !== showReceipt && batchState.view.current()) batchState.view.showReceipt(result, preserved, submitted);
+          return;
+        }
+        lastReceipt = result;
+        var rowsHost = h('div', { style: 'margin-top:8px;min-width:0' });
+        undoButton = h('button', { class: 'btn', type: 'button', disabled: true }, '预览撤销');
+        var readAgain = h('button', { class: 'btn', type: 'button' }, '重新读取回执');
+        receiptReload = readAgain;
+        readAgain.addEventListener('click', function () { readReceipt(result.receipt_id); });
+        undoButton.addEventListener('click', function () { startUndo(result.receipt_id); });
+        var errors = {};
+        (result.failed || []).forEach(function (item) { errors[item.index] = reasonLabels[item.reason] || '未完成，请核对实际状态'; });
+        var rows = result.rows.map(function (row) { return Object.assign({}, row, { outcome: (rowLabels[row.state] || '未核实') + (errors[row.index] ? ' · ' + errors[row.index] : '') }); });
+        resultHost.replaceChildren(h('div', { class: 'card', style: 'margin-top:12px;min-width:0' },
+          h('div', { class: 'toolbar' }, h('span', { class: 'row-title' }, (result.action === 'undo' ? '撤销回执' : '改名回执') + ' · ' + statusLabels[result.status]),
+            h('span', { class: 'spacer' }), readAgain, undoButton),
+          h('div', { class: 'small', role: 'status', style: 'overflow-wrap:anywhere' },
+            '共 ' + fmtNumber(result.total || 0) + ' 项 · 当前已变化 ' + fmtNumber(result.renamed || 0) + ' 项 · 待处理或核实 ' + fmtNumber(result.remaining || 0) + ' 项'),
+          h('div', { class: 'small', style: 'margin-top:6px;overflow-wrap:anywhere' },
+            result.note || '请核对逐项实际位置；不会自动回滚或重发。'),
+          h('div', { class: 'muted small', style: 'margin-top:6px;overflow-wrap:anywhere' },
+            '下方“当前位置”按服务器实际步骤显示，可能是临时名。撤销前会重新核对并再次确认。'), rowsHost));
+        table(rowsHost, 'receipt', rows, [{ key: 'row_no', label: '序号', numeric: true },
+          { key: 'old', label: '原始路径' }, { key: 'new', label: '当前位置' }, { key: 'outcome', label: '结果' }],
+          [{ key: 'old', label: '原始路径 → 当前位置', render: mobileNames }, { key: 'outcome', label: '结果' }]);
+        sync();
+      }
+      function readReceipt(id) {
+        if (!current() || batchState.activity || !validId(id)) return;
+        var op = { phase: 'receipt', receiptId: id }; batchState.activity = op; sync();
+        historyNote.textContent = '正在读取已有回执；不会重新执行文件操作…';
+        post('/api/rename-batch/receipt', { receipt_id: id }).then(function (result) {
+          if (batchState.activity !== op) return;
+          invalidate('已读取实际回执；改名范围可能已变化，再次改名前请重新扫描。'); showReceipt(result);
+          historyStatus(batchState.needsReceiptCheck
+            ? '已显示历史回执；这份回执在本次提交前已存在，上次提交结果仍未核实。请核对实际文件及新的回执，必要时使用“核对后重新预览”。'
+            : '已读取服务器实际回执；请核对当前位置与结果。');
+        }).catch(function (error) {
+          if (batchState.activity === op) historyStatus('读取回执失败：' + error.message + '；执行可能尚未返回，请稍后刷新历史核对。');
+        }).finally(function () { if (batchState.activity === op) batchState.activity = null; sync(); });
+      }
+      function mutation(op, plan, undo) {
+        if (!current() || batchState.activity !== op) return Promise.resolve();
+        invalidate(); op.phase = undo ? 'undo-execute' : 'execute'; sync();
+        batchState.unknownPriorReceipts = Object.assign({}, batchState.knownReceipts || {});
+        if (batchState.lastReceipt) batchState.unknownPriorReceipts[batchState.lastReceipt.receipt_id] = true;
+        batchState.needsReceiptCheck = true;
+        stats.textContent = undo ? '正在按服务器计划撤销，请等待实际回执…' : '正在按服务器计划改名，请等待实际回执…';
+        return post('/api/rename-batch/' + (undo ? 'undo-execute' : 'execute'), { plan_id: plan.id, confirmed: true })
+          .then(function (result) {
+            if (result && validId(result.receipt_id)) state.rename_batch.receiptId = result.receipt_id;
+            if (batchState.activity !== op) return;
+            showReceipt(result, false, true);
+            notice((undo ? '撤销' : '改名') + statusLabels[result.status] + '；请核对回执，再扫描当前目录。');
+            return refreshHistory();
+          }).catch(function (error) {
+            batchState.needsReceiptCheck = true;
+            if (batchState.activity !== op) return;
+            notice('提交结果未核实：' + error.message + '。不会自动重发；请刷新历史并读取实际回执后再操作。');
+            return refreshHistory();
+          });
+      }
+      execBtn.addEventListener('click', function () {
+        if (batchState.activity || batchState.needsReceiptCheck || !planReady()) { sync(); return; }
+        clearTimeout(timer); timer = null;
+        var chosen = activePlan, op = { phase: 'confirm' }; batchState.activity = op; sync();
+        var plan = { id: chosen.id, total: chosen.total, expires: chosen.expires,
+          rows: chosen.rows.filter(function (row) { return row.old !== row.new; }) };
+        confirmPlan(plan, false, function () { return batchState.activity === op && activePlan === chosen && planReady(); }).then(function (accepted) {
+          if (!current() || batchState.activity !== op) return;
+          if (!accepted) { stats.textContent = planReady() ? '已取消确认，未提交改名。' : '确认已取消或计划已失效，请重新扫描。'; return; }
+          return mutation(op, plan, false);
+        }).finally(function () { if (batchState.activity === op) batchState.activity = null; sync(); });
       });
+      function startUndo(id) {
+        if (!current() || batchState.activity || !lastReceipt || lastReceipt.receipt_id !== id || !lastReceipt.undo_available) return;
+        clearTimeout(timer); timer = null; invalidate('正在重新核对实际改名步骤与撤销范围…');
+        var op = { phase: 'undo-preview' }; batchState.activity = op; sync();
+        post('/api/rename-batch/undo-preview', { receipt_id: id }).then(function (result) {
+          if (batchState.activity !== op) return;
+          if (!current()) { notice('页面已变化，撤销预览已失效；请重新读取回执并预览撤销。'); return; }
+          var seconds = Number(result && result.expires_in);
+          if (!result || result.ready !== true || !validId(result.plan_id) || !Array.isArray(result.rows) || !Number.isFinite(seconds) || seconds <= 0) throw new Error('未取得可执行的撤销计划');
+          var plan = { id: result.plan_id, rows: result.rows, total: result.total,
+            expires: Date.now() + Math.min(300, seconds) * 1000 };
+          op.phase = 'undo-confirm'; sync();
+          return confirmPlan(plan, true, function () { return batchState.activity === op && Date.now() < plan.expires; }).then(function (accepted) {
+            if (!current() || batchState.activity !== op) return;
+            if (!accepted) { stats.textContent = '已取消撤销确认或计划已过期；未提交撤销。'; return; }
+            return mutation(op, plan, true);
+          });
+        }).catch(function (error) {
+          if (current() && batchState.activity === op) stats.textContent = '撤销预览失败：' + error.message + '；保留现有回执，请重新读取并核对实际位置。';
+        }).finally(function () { if (batchState.activity === op) batchState.activity = null; sync(); });
+      }
+      historySelect.addEventListener('change', sync);
+      historyRead.addEventListener('click', function () { readReceipt(historySelect.value); });
+      historyRefresh.addEventListener('click', function () { if (!batchState.activity) refreshHistory(); });
+      recheckBtn.addEventListener('click', function () {
+        if (batchState.activity || !batchState.needsReceiptCheck) return;
+        invalidate();
+        var op = { phase: 'review' }; batchState.activity = op; sync();
+        confirmPlan({ review: true, rows: [], total: 0, expires: Date.now() + 60000 }, false,
+          function () { return batchState.activity === op; }).then(function (accepted) {
+          if (!current() || batchState.activity !== op) return;
+          if (!accepted) { notice('未核实状态保留；请先核对实际文件及历史回执。'); return; }
+          batchState.needsReceiptCheck = false; batchState.unknownPriorReceipts = null; batchState.activity = null; load();
+        }).finally(function () { if (batchState.activity === op) batchState.activity = null; sync(); });
+      });
+      function resizeTables() { Object.keys(tableViews).forEach(function (key) { tableViews[key](); }); }
+      if (compact.addEventListener) compact.addEventListener('change', resizeTables);
+      else compact.addListener(resizeTables);
+      var cleanupObserver = new MutationObserver(function () {
+        if (current()) return;
+        clearTimeout(timer); clearTimeout(expiryTimer); previewSeq += 1; historySeq += 1;
+        if (closeConfirm) closeConfirm(false);
+        if (compact.removeEventListener) compact.removeEventListener('change', resizeTables);
+        else compact.removeListener(resizeTables);
+        cleanupObserver.disconnect();
+      });
+      cleanupObserver.observe(document.body, { childList: true, subtree: true });
 
       function buildFileTimeCard(host) {
         var modeSel = h('select', { class: 'select' },
@@ -2742,13 +3006,10 @@
           tableHost));
       }
 
-      var renameHost = h('div');
+      var renameHost = h('div', { style: 'min-width:0' });
       var timeHost = h('div');
-      var tabRenameBtn = h('button', {
-        class: 'btn primary', type: 'button'
-      }, '批量改名');
+      var tabRenameBtn = h('button', { class: 'btn primary', type: 'button' }, '批量改名');
       var tabTimeBtn = h('button', { class: 'btn', type: 'button' }, '时间修改');
-
       function showTab(which) {
         renameHost.style.display = which === 'time' ? 'none' : '';
         timeHost.style.display = which === 'time' ? '' : 'none';
@@ -2758,87 +3019,54 @@
       }
       tabRenameBtn.addEventListener('click', function () { showTab('rename'); });
       tabTimeBtn.addEventListener('click', function () { showTab('time'); });
-
-      root.appendChild(h('div', {
-        class: 'toolbar', style: 'margin-bottom:12px'
-      }, tabRenameBtn, tabTimeBtn));
-      root.appendChild(renameHost);
-      root.appendChild(timeHost);
-      buildFileTimeCard(timeHost);
-      showTab(state.rename_batch.tab === 'time' ? 'time' : 'rename');
-
-      renameHost.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
-        h('div', { class: 'toolbar' },
-          h('span', { class: 'muted small' }, '文件夹'), pathInput,
-          h('label', { class: 'check' }, recursiveCb, ' 包含子文件夹'),
-          h('label', { class: 'check' }, dirRenameCb, ' 文件夹改名'),
-          h('span', { class: 'muted small' }, '类型'), filterSel,
-          scanBtn)));
-      renameHost.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
+      root.appendChild(h('div', { class: 'toolbar', style: 'margin-bottom:12px' }, tabRenameBtn, tabTimeBtn));
+      root.appendChild(renameHost); root.appendChild(timeHost);
+      buildFileTimeCard(timeHost); showTab(state.rename_batch.tab === 'time' ? 'time' : 'rename');
+      renameHost.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px;min-width:0' },
+        h('div', { class: 'toolbar', style: 'margin-bottom:0' }, field('文件夹', pathInput),
+          h('label', { class: 'check' }, recursiveCb, ' 包含子文件夹'), h('label', { class: 'check' }, dirRenameCb, ' 文件夹改名'),
+          field('类型', filterSel), h('span', { class: 'spacer' }), scanBtn)));
+      pathInput.parentElement.style.flex = '1 1 320px';
+      renameHost.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px;min-width:0' },
         h('div', { class: 'row-title', style: 'margin-bottom:8px' }, '改名规则'),
-        h('div', { class: 'toolbar' },
-          h('span', { class: 'muted small' }, '模板'), template),
-        h('div', { class: 'toolbar' },
-          prefix, suffix,
-          h('span', { class: 'muted small' }, '替换'), find,
-          h('span', { class: 'muted small' }, '为'), replaceTo),
-        h('div', { class: 'toolbar' },
-          h('span', { class: 'muted small' }, '大小写'), caseSel,
-          h('span', { class: 'muted small' }, '全半角'), convertSel),
-        h('div', { class: 'toolbar' },
-          h('span', { class: 'muted small' }, '扩展名'), extCaseSel,
-          h('span', { class: 'muted small' }, '改为'), newExt,
-          h('span', { class: 'muted small' },
-            '（扩展名规则生效时会自动勾选「忽略扩展名」）')),
-        h('div', { class: 'toolbar' },
-          h('span', { class: 'muted small' }, '关键词插入'), kwInput,
-          h('span', { class: 'muted small' }, '插入'), kwText,
+        h('div', { class: 'toolbar' }, field('模板', template)),
+        h('div', { class: 'toolbar' }, field('前缀', prefix), field('后缀', suffix)),
+        h('div', { class: 'toolbar' }, field('查找', find), field('替换为', replaceTo),
+          h('label', { class: 'check' }, regexCb, ' 正则表达式'), h('label', { class: 'check' }, replaceAllCb, ' 替换全部'),
+          h('label', { class: 'check' }, replaceCaseCb, ' 区分大小写')),
+        h('div', { class: 'toolbar' }, field('大小写', caseSel), field('全半角', convertSel)),
+        h('div', { class: 'toolbar' }, field('扩展名', extCaseSel), field('改为', newExt),
+          h('span', { class: 'muted small' }, '扩展名规则生效时自动勾选“忽略扩展名”。')),
+        h('div', { class: 'toolbar' }, field('关键词插入', kwInput), field('插入文本', kwText),
           h('label', { class: 'check' }, kwAfterCb, ' 关键词后面')),
-        h('div', { class: 'toolbar' },
-          h('span', { class: 'muted small' }, '插入'), posText,
-          h('span', { class: 'muted small' }, '位置'), posIdx,
-          h('label', { class: 'check' }, fromRightCb, ' 从右往左'),
-          h('span', { class: 'muted small' }, '（位置 0 表示开头 / 末尾）')),
-        h('div', { class: 'toolbar' },
-          h('label', { class: 'check' }, numberingCb, ' 序号'),
-          h('span', { class: 'muted small' }, '起始'), startInput,
-          h('span', { class: 'muted small' }, '位数'), widthInput,
-          h('label', { class: 'check' }, randomCb, ' 随机数'),
-          h('label', { class: 'check' }, ignoreExtCb, ' 忽略扩展名'),
-          h('label', { class: 'check' }, conflictCb, ' 冲突加序号')),
-        h('div', {
-          class: 'toolbar', style: 'margin-top:10px'
-        },
-          h('span', { class: 'row-title' }, '按类型删除'),
-          h('span', { class: 'muted small' },
-            '勾选后从文件名里删掉这类字符；只改文件名，不删文件')),
-        delTypeRow,
-        delPosRow,
-        delKwRow,
-        h('div', {
-          class: 'toolbar', style: 'margin-top:8px;margin-bottom:6px'
-        },
-          h('span', { class: 'row-title' }, '逐行命名'),
-          h('span', { class: 'muted small' },
-            '每行一个完整新文件名，优先于上面的规则'),
-          h('span', { style: 'flex:1' }),
-          fillTmBtn),
-        textmode,
-        h('div', { class: 'muted small', style: 'margin-top:6px' },
-          '随机数、改名时间与目录改名仍在桌面端。')));
-      renameHost.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
-        h('div', { class: 'toolbar' },
-          h('span', { class: 'row-title' }, '预览'),
-          h('span', { style: 'flex:1' }),
-          execBtn,
-          h('span', { class: 'muted small' },
-            '只改文件 / 文件夹名，不改内容；执行前二次确认'))));
-      renameHost.appendChild(stats);
-      renameHost.appendChild(tableHost);
+        h('div', { class: 'toolbar' }, field('位置插入', posText), field('位置', posIdx),
+          h('label', { class: 'check' }, fromRightCb, ' 从右往左'), h('span', { class: 'muted small' }, '位置 0 表示开头 / 末尾。')),
+        h('div', { class: 'toolbar' }, h('label', { class: 'check' }, numberingCb, ' 添加序号'), field('位置', numModeSel),
+          field('起始', startInput), field('步长', stepInput), field('位数', widthInput)),
+        h('div', { class: 'toolbar' }, h('label', { class: 'check' }, randomCb, ' 随机数'),
+          h('label', { class: 'check' }, ignoreExtCb, ' 忽略扩展名'), h('label', { class: 'check' }, conflictCb, ' 冲突加序号')),
+        h('div', { class: 'row-title', style: 'margin-top:12px;margin-bottom:8px' }, '删除字符'),
+        delTypeRow, delPosRow, delKwRow,
+        h('div', { class: 'toolbar', style: 'margin-top:12px;margin-bottom:8px' }, h('span', { class: 'row-title' }, '逐行命名'),
+          h('span', { class: 'muted small' }, '每行一个完整新文件名，按扫描原顺序匹配，优先于规则。'),
+          h('span', { class: 'spacer' }), fillTmBtn), textmode,
+        h('div', { class: 'muted small', style: 'margin-top:6px' }, '预览排序仅改变显示；逐行命名、执行范围和序号仍按扫描原顺序。')));
+      template.style.width = '100%'; template.style.minWidth = '0'; template.parentElement.style.width = '100%';
+      renameHost.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px;min-width:0' },
+        h('div', { class: 'toolbar' }, h('span', { class: 'row-title' }, '服务器预览'), h('span', { class: 'spacer' }), execBtn), stats, tableHost));
       renameHost.appendChild(resultHost);
-      load();
+      renameHost.appendChild(h('div', { class: 'card', style: 'margin-top:12px;min-width:0' },
+        h('div', { class: 'row-title', style: 'margin-bottom:8px' }, '历史回执'),
+        h('div', { class: 'toolbar', style: 'margin-bottom:0' }, historySelect, historyRead, historyRefresh, recheckBtn), historyNote));
+      batchState.view = { current: current, sync: sync, invalidate: invalidate, notice: notice, historyStatus: historyStatus,
+        showReceipt: showReceipt, refreshHistory: refreshHistory };
+      populateHistory(data.receipts);
+      if (batchState.lastReceipt) showReceipt(batchState.lastReceipt, true);
+      sync();
+      if (batchState.activity) notice('上次操作仍在等待服务器回执；不会重复提交。');
+      else load();
     }).catch(function (error) {
-      setError(root, error, function () { renderRenameBatch(root); });
+      if (current()) setError(root, error, function () { renderRenameBatch(root); });
     });
   }
 
@@ -9900,16 +10128,187 @@
     });
   }
 
+  function mountTaskDeletion(host, data, current) {
+    var taskState = state.tasks;
+    if (!taskState.selected) taskState.selected = new Set();
+    var selected = taskState.selected, checks = [], controls = [], activity = taskState.activity;
+    var available = new Set((data.tasks || []).map(function (row) { return row.id; }));
+    Array.from(selected).forEach(function (id) { if (!available.has(id)) selected.delete(id); });
+    var section = h('div', { class: 'card', style: 'margin-bottom:12px' });
+    var status = h('div', { class: 'small', role: 'status', style: 'margin-top:8px;overflow-wrap:anywhere' });
+    var receiptHost = h('div', { style: 'margin-top:12px;min-width:0' });
+    var progressHost = h('div', { style: 'margin-top:12px' });
+    var count = h('span', { class: 'small' });
+    var removeSelected = h('button', { class: 'btn danger', type: 'button' }, '删除所选任务');
+    var removeAll = h('button', { class: 'btn danger', type: 'button' }, '全部删除');
+    var refresh = h('button', { class: 'btn', type: 'button', onclick: function () { if (!busy()) renderTasks(host); } }, '刷新任务状态');
+    var all = h('input', { type: 'checkbox', 'aria-label': '选择全部任务组' });
+    section.appendChild(h('div', { class: 'toolbar', style: 'flex-wrap:wrap' }, count, removeSelected, removeAll, refresh));
+    section.appendChild(status); section.appendChild(progressHost); section.appendChild(receiptHost); host.appendChild(section);
+    taskState.needsRefresh = false;
+    var complete = data.complete === true && data.config_readable === true && data.query_state !== 'unknown';
+    status.textContent = complete ? (data.query_state === 'empty' ? '已完整查询：当前没有已安装的计划任务。' : '已完整查询计划任务。')
+      : (data.error || '任务状态无法完整核实') + '；未知状态不会当作未安装，删除已禁用。';
+    function busy() { return !!taskState.activity; }
+    function sync() {
+      if (!current()) { if (taskState.deletionView && taskState.deletionView.sync !== sync) taskState.deletionView.sync(); return; }
+      var locked = busy();
+      if (taskState.deletionError) status.textContent = taskState.deletionError;
+      count.textContent = '已选 ' + selected.size + ' 组 · 原生任务 ' + (data.native_tasks || []).length + ' 项';
+      all.checked = available.size > 0 && selected.size === available.size;
+      all.indeterminate = selected.size > 0 && selected.size < available.size;
+      all.disabled = locked || !complete || !available.size;
+      checks.forEach(function (entry) { entry.input.checked = selected.has(entry.id); entry.input.disabled = locked || !complete; });
+      controls.forEach(function (button) { button.disabled = locked; });
+      removeSelected.disabled = locked || !complete || taskState.needsRefresh || !selected.size;
+      removeAll.disabled = locked || !complete || taskState.needsRefresh; refresh.disabled = locked;
+    }
+    all.addEventListener('change', function () {
+      if (busy() || !complete || !current()) return;
+      available.forEach(function (id) { if (all.checked) selected.add(id); else selected.delete(id); }); sync();
+    });
+    function rowCheckbox(item) {
+      var input = h('input', { type: 'checkbox', 'aria-label': '选择任务 ' + item.label });
+      checks.push({ input: input, id: item.id });
+      input.addEventListener('change', function () {
+        if (busy() || !complete || !current()) return;
+        if (input.checked) selected.add(item.id); else selected.delete(item.id); sync();
+      });
+      sync(); return input;
+    }
+    function receipts(job) {
+      receiptHost.replaceChildren();
+      if (!job) return;
+      var result = job.result || {}, labels = { deleted: '已删除并核对', already_absent: '原本不存在', failed: '删除失败', uncertain: '结果不明', unprocessed: '未执行' };
+      receiptHost.appendChild(h('div', { class: 'row-title' }, '本次删除回执'));
+      receiptHost.appendChild(h('div', { class: 'small', style: 'margin-top:6px;overflow-wrap:anywhere' },
+        '已删除 ' + fmtNumber(result.deleted) + ' · 原本不存在 ' + fmtNumber(result.already_absent) + ' · 失败 ' + fmtNumber(result.failed)
+        + ' · 结果不明 ' + fmtNumber(result.uncertain) + ' · 未执行 ' + fmtNumber(result.unprocessed)));
+      if (job.error || result.error) receiptHost.appendChild(h('div', { class: 'error small', style: 'margin-top:8px' }, result.error || job.error));
+      var table = h('table', { class: 'db-table task-receipt-table task-readable-table', style: 'min-width:0;table-layout:fixed;width:100%' });
+      table.appendChild(h('thead', null, h('tr', null, h('th', null, '原生任务'), h('th', null, '删除前'), h('th', null, '写后核对'), h('th', null, '结果'))));
+      var body = h('tbody');
+      (result.receipts || []).forEach(function (row) {
+        body.appendChild(h('tr', null, h('td', { 'data-label': '原生任务', style: 'overflow-wrap:anywhere' }, row.name),
+          h('td', { 'data-label': '删除前' }, row.before === 'present' ? '存在' : row.before === 'absent' ? '不存在' : '未知'),
+          h('td', { 'data-label': '写后核对' }, row.after === 'present' ? '仍存在' : row.after === 'absent' ? '不存在' : '未知'),
+          h('td', { 'data-label': '结果', style: 'overflow-wrap:anywhere' }, labels[row.state] || '未核实')));
+      });
+      table.appendChild(body);
+      if ((result.receipts || []).length) {
+        var widths = h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap' });
+        receiptHost.appendChild(h('div', { class: 'table-wrap' }, table)); receiptHost.appendChild(widths);
+        columnTools(table, widths, [{ key: 'name', label: '原生任务' }, { key: 'before', label: '删除前' },
+          { key: 'after', label: '写后核对' }, { key: 'state', label: '结果' }], result.receipts, []);
+      }
+      receiptHost.appendChild(h('div', { class: 'small', style: 'margin-top:8px' }, result.note || '未取得完整回执时请核对系统任务；不会自动重试。'));
+      receiptHost.appendChild(h('div', { class: 'muted small', style: 'margin-top:6px' }, '刷新列表核对当前状态；订阅、历史和计划设置保留。'));
+    }
+    function settled(job) {
+      if (!current()) { if (taskState.deletionView && taskState.deletionView.settled !== settled) taskState.deletionView.settled(job); return; }
+      status.textContent = '删除任务已返回，请核对逐项回执并刷新状态。'; receipts(job); sync();
+    }
+    taskState.deletionView = { sync: sync, settled: settled, attach: attach };
+    function attach(op) {
+      if (!current()) { if (taskState.deletionView && taskState.deletionView.attach !== attach) taskState.deletionView.attach(op); return; }
+      if (taskState.activity !== op || !op.job) return;
+      watchJob(progressHost, op.job, null, { cancelable: true, clearPollErrorOnSuccess: true,
+        preserveCancelledProgress: true, preserveErrorProgress: true,
+        onPollError: function () {
+          if (!current() || taskState.activity !== op) return;
+          status.replaceChildren('任务状态读取失败；删除不会重新提交。', h('button', { class: 'btn mini', type: 'button',
+            onclick: function () { if (current() && taskState.activity === op) { status.textContent = '正在重新读取同一任务…'; attach(op); } } }, '重新读取任务状态'));
+        },
+        onSettled: function (job) {
+          if (taskState.activity !== op) return;
+          taskState.lastDeletion = job; taskState.activity = null;
+          settled(job);
+        } });
+    }
+    function confirm(plan) {
+      return new Promise(function (resolve) {
+        var overlay = h('div', { class: 'preview-overlay', role: 'dialog', 'aria-modal': 'true', 'aria-label': '确认删除计划任务' });
+        var box = h('div', { class: 'preview-box', style: 'width:650px;max-width:100%;min-width:0' });
+        var body = h('div', { style: 'padding:12px;overflow:auto;min-height:0;overflow-wrap:anywhere' },
+          h('div', null, '将在运行 WebUI 的电脑上删除以下原生计划。共 ' + plan.native_count + ' 项，其中已安装 ' + plan.installed_count + ' 项。'),
+          h('div', { class: 'small', style: 'margin-top:8px' }, plan.note || '订阅、历史和计划设置保留。'));
+        var list = h('ul', { style: 'padding-left:20px' });
+        (plan.items || []).forEach(function (item) { list.appendChild(h('li', null, item.name + ' · ' + (item.state === 'present' ? '存在，将删除' : '原本不存在'))); });
+        body.appendChild(list);
+        var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
+        var accept = h('button', { class: 'btn danger', type: 'button' }, '确认删除');
+        var closed = false, observer;
+        function close(value) {
+          if (closed) return; closed = true; if (observer) observer.disconnect(); overlay.remove();
+          if (current()) removeSelected.focus(); resolve(value);
+        }
+        cancel.addEventListener('click', function () { close(false); });
+        accept.addEventListener('click', function () { close(current()); });
+        overlay.addEventListener('keydown', function (event) {
+          if (event.key === 'Escape' || event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); if (event.key === 'Escape') close(false); }
+          if (event.key === 'Tab') { event.preventDefault(); (document.activeElement === cancel ? accept : cancel).focus(); }
+        });
+        box.appendChild(h('div', { class: 'preview-caption' }, '确认删除计划任务')); box.appendChild(body);
+        box.appendChild(h('div', { class: 'toolbar', style: 'padding:12px;justify-content:flex-end;flex-wrap:wrap' }, cancel, accept));
+        overlay.appendChild(box); host.appendChild(overlay); cancel.focus();
+        observer = new MutationObserver(function () { if (!current() || !overlay.isConnected) close(false); });
+        observer.observe(host, { childList: true });
+      });
+    }
+    function start(ids) {
+      if (busy() || !complete || taskState.needsRefresh || !current()) return;
+      var payload = ids ? { scope: 'selected', ids: ids.slice() } : { scope: 'all' };
+      if (ids && !ids.length) return;
+      var op = { phase: 'preview', job: '' }; taskState.deletionError = ''; taskState.activity = op; sync();
+      status.textContent = '正在由服务器核对删除范围…';
+      post('/api/tasks/delete-plan', payload).then(function (plan) {
+        if (!current() || taskState.activity !== op) return false;
+        if (!plan || !/^[a-f0-9]{64}$/.test(plan.plan_id) || !Array.isArray(plan.items)) throw new Error('未取得可确认的删除计划');
+        op.expires = Date.now() + Number(plan.expires_in || 0) * 1000;
+        return confirm(plan).then(function (accepted) {
+          if (!accepted || !current() || taskState.activity !== op) return;
+          if (Date.now() >= op.expires) throw new Error('删除计划已过期，请重新预览');
+          op.phase = 'submitting'; status.textContent = '正在提交一次性删除计划；不会自动重发。';
+          return post('/api/tasks/delete-execute', { plan_id: plan.plan_id, confirmed: true }).then(function (result) {
+            if (!result || !result.job) throw new Error('未取得任务标识，请核对系统状态；不要直接重发。');
+            op.job = result.job; op.phase = 'running'; attach(op);
+          });
+        });
+      }).catch(function (error) {
+        if (op.phase === 'submitting') taskState.needsRefresh = true;
+        taskState.deletionError = (op.phase === 'submitting' ? '提交结果未核实，请先核对系统任务，勿直接重试。' : '') + error.message;
+        if (current()) status.textContent = taskState.deletionError;
+      }).finally(function () {
+        if (taskState.activity === op && !op.job) {
+          taskState.activity = null;
+          if (current() && !taskState.deletionError) status.textContent = '已取消本次删除确认；未提交删除。';
+        }
+        sync();
+      });
+    }
+    removeSelected.addEventListener('click', function () { taskState.deletionError = ''; start(Array.from(selected)); });
+    removeAll.addEventListener('click', function () { taskState.deletionError = ''; start(null); });
+    if (taskState.deletionError) status.textContent = taskState.deletionError;
+    receipts(taskState.lastDeletion); if (activity && activity.job) attach(activity); sync();
+    return { all: all, checkbox: rowCheckbox, busy: busy, start: start,
+      register: function (button) { controls.push(button); sync(); } };
+  }
+
+  var tasksRenderGeneration = 0;
   function renderTasks(host) {
+    var generation = ++tasksRenderGeneration;
+    function current() { return state.route === 'tasks' && generation === tasksRenderGeneration && host.isConnected; }
     host.replaceChildren();
     setLoading(host, '正在读取计划任务…');
     api('/api/tasks').then(function (data) {
+      if (!current()) return;
       host.replaceChildren();
       var items = data.tasks || [];
       if (!items.length) {
         host.appendChild(empty('暂无计划任务。'));
         return;
       }
+      var deletion = mountTaskDeletion(host, data, current);
       var columns = [
         { key: 'label', label: '任务' },
         { key: 'usage', label: '用途' },
@@ -9918,7 +10317,7 @@
         { key: 'next_run', label: '下次运行' }
       ];
       var rows = sortRows(items, columns, state.tasks);
-      var head = h('tr');
+      var head = h('tr', null, h('th', { style: 'width:32px;padding:4px' }, deletion.all));
       columns.forEach(function (column) {
         var mark = state.tasks.order === column.key
           ? (state.tasks.asc ? ' ↑' : ' ↓') : '';
@@ -9933,20 +10332,24 @@
       head.appendChild(h('th', null, '操作'));
       var body = h('tbody');
       rows.forEach(function (item) {
-        var action = h('button', { class: 'btn', type: 'button' }, '设置');
+        var action = h('button', { class: 'btn mini', type: 'button' }, '设置');
+        deletion.register(action);
         action.addEventListener('click', function () {
-          openTaskForm(item);
+          if (!deletion.busy() && current()) openTaskForm(item);
         });
         body.appendChild(h('tr', null,
-          h('td', null, item.label || '-'),
-          h('td', { class: 'muted small' }, item.usage || '-'),
-          h('td', null, item.schedule || '-'),
-          h('td', null, item.installed ? '已安装' : '未安装'),
-          h('td', null, item.next_run || '-'),
-          h('td', null, action)));
+          h('td', { 'data-label': '选择', style: 'padding:4px' }, deletion.checkbox(item)),
+          h('td', { 'data-label': '任务', style: 'overflow-wrap:anywhere' }, item.label || '-'),
+          h('td', { 'data-label': '用途', class: 'muted small', style: 'overflow-wrap:anywhere' }, item.usage || '-'),
+          h('td', { 'data-label': '计划', style: 'overflow-wrap:anywhere' }, item.schedule || '-'),
+          h('td', { 'data-label': '状态' }, item.installed === null || item.query_state === 'unknown' ? '未知' : item.installed ? '已安装' : '未安装'),
+          h('td', { 'data-label': '下次运行', style: 'overflow-wrap:anywhere' }, item.next_run || '-'),
+          h('td', { 'data-label': '操作' }, action)));
       });
-      host.appendChild(h('div', { class: 'table-wrap' },
-        h('table', { class: 'db-table' }, h('thead', null, head), body)));
+      var taskTable = h('table', { class: 'db-table task-overview-table task-readable-table', style: 'min-width:0;table-layout:fixed;width:100%' }, h('thead', null, head), body);
+      var taskWidths = h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap' });
+      host.appendChild(h('div', { class: 'table-wrap' }, taskTable)); host.appendChild(taskWidths);
+      columnTools(taskTable, taskWidths, [{ key: 'row_no', label: '' }].concat(columns, [{ key: 'action', label: '操作' }]), rows, []);
       host.appendChild(h('div', { class: 'muted small', style: 'margin-top:8px' },
         '安装 / 更新 / 删除会操作运行 WebUI 电脑上的 Windows 计划任务；'
         + '计划设置与桌面端「任务」页共用。'));
@@ -9970,13 +10373,15 @@
         });
         var busy = false;
         var dirty = false;
-        var originalFocus = document.activeElement;
+        var originalFocus = document.activeElement, formObserver;
         function close(force) {
-          if (busy && !force) return;
-          if (!force && dirty && !window.confirm('放弃尚未保存的计划设置？')) return;
+          if (busy && !force) return false;
+          if (!force && dirty && !window.confirm('放弃尚未保存的计划设置？')) return false;
           document.removeEventListener('keydown', onKey);
+          if (formObserver) formObserver.disconnect();
           overlay.remove();
           if (originalFocus && originalFocus.isConnected) originalFocus.focus();
+          return true;
         }
         function onKey(event) {
           if (event.key === 'Escape') { event.preventDefault(); close(false); }
@@ -9995,7 +10400,9 @@
         box.appendChild(form);
         box.appendChild(footer);
         overlay.appendChild(box);
-        document.body.appendChild(overlay);
+        host.appendChild(overlay);
+        formObserver = new MutationObserver(function () { if (!current() || !overlay.isConnected) close(true); });
+        formObserver.observe(host, { childList: true });
         closeBtn.addEventListener('click', function () { close(false); });
         overlay.addEventListener('click', function (event) {
           if (event.target === overlay) close(false);
@@ -10267,22 +10674,7 @@
 
             function submitUninstall() {
               if (busy) return;
-              if (!window.confirm(
-                '将删除运行 WebUI 电脑上的计划任务「' + (item.label || '') +
-                '」，之后不再自动执行。\n确定吗？')) {
-                return;
-              }
-              setBusy(true);
-              post('/api/tasks/uninstall', {
-                id: item.id, confirmed: true
-              }).then(function (result) {
-                toast((result && result.message) || '已删除', 'success');
-                close(true);
-                renderTasks(host);
-              }).catch(function (error) {
-                setBusy(false);
-                status.textContent = '删除计划失败：' + error.message + '，请重试';
-              });
+              if (close(false)) deletion.start([item.id]);
             }
 
             installBtn.addEventListener('click', submitInstall);
@@ -10314,6 +10706,7 @@
           });
       }
     }).catch(function (error) {
+      if (!current()) return;
       setError(host, error, function () { renderTasks(host); });
     });
   }
@@ -11004,10 +11397,17 @@
       });
   }
 
+  var fanGroupsRenderGeneration = 0;
   function renderFanGroups(root) {
+    var generation = ++fanGroupsRenderGeneration;
+    function currentFanGroups() { return state.route === 'fan_groups' && generation === fanGroupsRenderGeneration && root.isConnected; }
     setLoading(root, '正在读取 QQ 群订阅列表…');
     api('/api/fangroups').then(function (data) {
+      if (!currentFanGroups()) return;
       root.replaceChildren();
+      var fanCallbacks = {};
+      var actions = window.FanGroupActions.mount(root, { h: h, post: post, watchJob: watchJob, downloadPost: downloadPost,
+        state: state.fangroups, current: currentFanGroups, callbacks: fanCallbacks });
       function copyGroupText(value, label) {
         function fallbackCopy() {
           var previousFocus = document.activeElement;
@@ -11196,91 +11596,58 @@
         '查询粉丝群');
       var queryHost = h('div', { style: 'margin-top:8px' });
       var queryJobHost = h('div');
-      var querying = false;
+      var publicExport = h('button', { class: 'btn', type: 'button' }, '导出本次粉丝群 Excel');
+      platformSel.value = state.fangroups.publicPlatform || 'douyin'; queryInput.value = state.fangroups.publicText || '';
+      queryInput.placeholder = QUERY_PLATFORMS[platformSel.value][1];
+      queryInput.addEventListener('input', function () { state.fangroups.publicText = queryInput.value; });
+      actions.register(platformSel); actions.register(queryInput); actions.register(platformQueryBtn);
+      actions.register(publicExport, function () { var result = state.fangroups.publicResult;
+        return !result || !/^[a-f0-9]{32}$/.test(result.result_id || '') || Date.now() >= Number(result.expires || 0); });
+      publicExport.addEventListener('click', function () { var result = state.fangroups.publicResult;
+        if (!result || Date.now() >= result.expires) { toast('本次结果已过期，请重新查询', 'info'); return; }
+        actions.download('/api/fangroups/export', { result_id: result.result_id }, '粉丝群结果.xlsx'); });
       platformSel.addEventListener('change', function () {
         queryInput.placeholder = QUERY_PLATFORMS[platformSel.value][1];
-        queryHost.replaceChildren();
+        state.fangroups.publicPlatform = platformSel.value; state.fangroups.publicResult = null; queryHost.replaceChildren(); actions.sync();
       });
-      platformQueryBtn.addEventListener('click', function () {
-        if (querying) return;
-        if (!queryInput.value.trim()) {
-          toast('请粘贴主页链接或输入 UID', 'warning');
-          return;
+      function displayPublic(job) {
+        if (!currentFanGroups()) return;
+        var outcome = job.result || {}, groups = outcome.groups || [];
+        if (outcome.result_id) {
+          if (!outcome.expires) outcome.expires = Date.now() + Number(outcome.result_expires_in || 0) * 1000;
+          state.fangroups.publicResult = outcome;
         }
-        querying = true;
-        platformQueryBtn.disabled = true;
-        platformQueryBtn.textContent = '查询中…';
-        post('/api/fangroups/query', {
-          platform: platformSel.value, text: queryInput.value.trim()
-        }).then(function (result) {
-          watchJob(queryJobHost, result.job, function (job) {
-            querying = false;
-            platformQueryBtn.disabled = false;
-            platformQueryBtn.textContent = '查询粉丝群';
-            var outcome = job.result || {};
-            toast(outcome.summary || '查询完成',
-              (outcome.groups || []).length ? 'success' : 'info');
-            var groups = outcome.groups || [];
-            if (!groups.length) {
-              queryHost.replaceChildren(empty('没有查到公开粉丝群。'));
-              return;
-            }
-            groups.forEach(function (row) {
-              var changeText = '-';
-              if (row.change === null) changeText = '新群';
-              else if (typeof row.change === 'number' && row.change !== 0) {
-                changeText = (row.change > 0 ? '+' : '') + row.change;
-              } else if (typeof row.change === 'number') changeText = '0';
-              row.change_text = changeText;
-            });
-            queryHost.replaceChildren(
-              h('div', { class: 'muted small', style: 'margin-bottom:6px' },
-                (outcome.platform_label || '') + ' ' + (outcome.owner_id || '')
-                + ' · ' + groups.length + ' 个群'
-                + (outcome.previous_at
-                  ? ' · 较 ' + outcome.previous_at : '')
-                + (outcome.avatars && outcome.avatars.total
-                  ? ' · 头像 ' + outcome.avatars.ok + '/'
-                    + outcome.avatars.total : '')),
-              groupTable('public', groups, [
-                { key: 'name', label: '群名', width: 180 },
-                { key: 'group_id', label: '群ID', extra: true, width: 150 },
-                { key: 'group_no', label: '群号', extra: true },
-                { key: 'members', label: '人数', numeric: true, width: 70,
-                  render: function (row) { return row.member_text || (row.members == null ? '-' : row.members); } },
-                { key: 'delta', label: '变化', numeric: true, width: 65,
-                  render: function (row) { return row.change_text; } },
-                { key: 'tags', label: '标签', extra: true },
-                { key: 'url', label: '链接', width: 70,
-                  render: function (row) { return row.url ? h('a', {
-                    href: row.url, target: '_blank', rel: 'noopener noreferrer'
-                  }, '打开') : '-'; } }
-              ], 'fg-query-table'));
-          }, {
-            cancelable: true,
-            onSettled: function (job) {
-              querying = false;
-              platformQueryBtn.disabled = false;
-              platformQueryBtn.textContent = '查询粉丝群';
-              if (job.status === 'error') {
-                toast('查询失败：' + (job.error || '未知错误'), 'error');
-              }
-            }
-          });
-        }).catch(function (error) {
-          querying = false;
-          platformQueryBtn.disabled = false;
-          platformQueryBtn.textContent = '查询粉丝群';
-          toast('查询失败：' + error.message, 'error');
+        if (!groups.length) { queryHost.replaceChildren(empty(job.status === 'error' ? '查询未完成，未取得可用结果。' : '本次没有返回公开粉丝群。')); actions.sync(); return; }
+        var rows = groups.map(function (row) {
+          var item = Object.assign({}, row); item.change_text = row.change === null ? '新群' : typeof row.change === 'number' ? (row.change > 0 ? '+' : '') + row.change : '-'; return item;
         });
+        queryHost.replaceChildren(h('div', { class: 'muted small', style: 'margin-bottom:6px;overflow-wrap:anywhere' },
+          (outcome.platform_label || '') + ' ' + (outcome.owner_id || '') + ' · ' + rows.length + ' 个群'
+          + (outcome.previous_at ? ' · 较 ' + outcome.previous_at : '') + ' · 本次结果最多保留 1 小时'),
+          groupTable('public', rows, [
+            { key: 'name', label: '群名', width: 180 }, { key: 'group_id', label: '群ID', extra: true, width: 150 },
+            { key: 'group_no', label: '群号', extra: true },
+            { key: 'members', label: '人数', numeric: true, width: 70, render: function (row) { return row.member_text || (row.members == null ? '-' : row.members); } },
+            { key: 'delta', label: '变化', numeric: true, width: 65, render: function (row) { return row.change_text; } },
+            { key: 'tags', label: '标签', extra: true },
+            { key: 'url', label: '链接', width: 70, render: function (row) { return row.url ? h('a', { href: row.url, target: '_blank', rel: 'noopener noreferrer' }, '打开') : '-'; } }
+          ], 'fg-query-table'));
+        actions.sync();
+      }
+      fanCallbacks.public = displayPublic;
+      platformQueryBtn.addEventListener('click', function () {
+        if (actions.busy() || !currentFanGroups()) return;
+        if (!queryInput.value.trim()) { toast('请粘贴主页链接或输入 UID', 'warning'); return; }
+        state.fangroups.publicPlatform = platformSel.value; state.fangroups.publicText = queryInput.value;
+        actions.run('public', '/api/fangroups/query', { platform: platformSel.value, text: queryInput.value.trim() });
       });
       root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
         h('div', { class: 'row-title' }, '查询粉丝群'),
         h('div', { class: 'toolbar', style: 'margin-top:8px' },
           h('span', { class: 'muted small' }, '平台'), platformSel,
-          queryInput, platformQueryBtn),
+          queryInput, platformQueryBtn, publicExport),
         h('div', { class: 'muted small', style: 'margin-top:6px' },
-          '抖音 / 微博 / B站 需要对应平台登录态；B站网页端只能列出当前账号'
+          '支持抖音 / 微博 / B站；B站网页端只能列出当前账号'
           + '已加入的应援团。查询会保存快照并加入定时快照名单。'),
         queryHost, queryJobHost));
       var groups = data.groups || [];
@@ -11289,12 +11656,11 @@
       var refreshListBtn = h('button', {
         class: 'btn', type: 'button'
       }, '刷新列表');
-      refreshListBtn.addEventListener('click', function () {
-        renderFanGroups(root);
-      });
+      refreshListBtn.addEventListener('click', function () { if (!actions.busy()) renderFanGroups(root); });
+      actions.register(refreshListBtn);
       var qqRefreshBtn = h('button', { class: 'btn', type: 'button' }, '刷新全部');
       var qqRefreshJobHost = h('div');
-      var qqRefreshing = false;
+      actions.register(qqRefreshBtn, function () { return !groups.some(function (row) { return row.subscribed; }); });
       var qqRefreshErrorsHost = h('div', { class: 'fg-qq-result' });
 
       function updateQqGroup(row) {
@@ -11327,37 +11693,23 @@
         }
       }
 
-      qqRefreshBtn.addEventListener('click', function () {
-        if (qqRefreshing) return;
-        qqRefreshing = true;
-        qqRefreshBtn.disabled = true;
-        qqRefreshBtn.textContent = '刷新中…';
-        post('/api/tools/fangroups/qq/refresh', {}).then(function (result) {
-          watchJob(qqRefreshJobHost, result.job, displayRefresh, {
-            cancelable: true,
-            onSettled: function (job) {
-              qqRefreshing = false;
-              qqRefreshBtn.disabled = false;
-              qqRefreshBtn.textContent = '刷新全部';
-              if (job.status === 'cancelled') displayRefresh(job);
-              else if (job.status === 'error') {
-                toast('刷新失败：' + (job.error || '请稍后重试'), 'error');
-                qqRefreshErrorsHost.replaceChildren(h('div', { class: 'error' },
-                  '刷新失败：' + (job.error || '请稍后重试')));
-              }
-            }
-          });
-        }).catch(function (error) {
-          qqRefreshing = false;
-          qqRefreshBtn.disabled = false;
-          qqRefreshBtn.textContent = '刷新全部';
-          toast('刷新失败：' + error.message, 'error');
-        });
-      });
+      fanCallbacks.unsubscribe = function (job) {
+        var outcome = job.result || {};
+        var sourceRow = groups.find(function (item) { return item.no === outcome.request_no; });
+        if (sourceRow) { sourceRow.subscribed = false; sourceRow.source = '未订阅'; }
+        data.subscribed_count = groups.filter(function (item) { return item.subscribed; }).length;
+        qqRefreshErrorsHost.replaceChildren(); draw();
+      };
+      fanCallbacks.refresh = displayRefresh;
+      fanCallbacks.batch = function (job) {
+        ((job.result || {}).results || []).forEach(updateQqGroup);
+        data.subscribed_count = groups.filter(function (row) { return row.subscribed; }).length; draw();
+      };
+      qqRefreshBtn.addEventListener('click', function () { actions.run('refresh', '/api/tools/fangroups/qq/refresh', {}); });
 
       function draw() {
         var subscribedGroups = groups.filter(function (row) { return row.subscribed; });
-        qqRefreshBtn.disabled = qqRefreshing || subscribedGroups.length === 0;
+        qqRefreshBtn.disabled = actions.busy() || subscribedGroups.length === 0;
         if (!subscribedGroups.length) {
           qqRefreshBtn.title = '请先查询并订阅 QQ 群';
         } else {
@@ -11411,9 +11763,9 @@
             { key: 'source', label: '来源', extra: true, width: 90 },
             { key: '', label: '操作', width: 88,
               render: function (row) {
-                var actions = h('div', { class: 'fg-row-actions' });
+                var rowActions = h('div', { class: 'fg-row-actions' });
                 var active = state.fangroups.open === row.no;
-                actions.appendChild(h('button', {
+                rowActions.appendChild(h('button', {
                   class: 'btn mini', type: 'button',
                   onclick: function () {
                     if (active) {
@@ -11427,37 +11779,23 @@
                   }
                 }, active ? '收起' : '历史'));
                 if (!row.subscribed) {
-                  actions.appendChild(h('span', { class: 'muted small' }, '未订阅'));
-                  return actions;
+                  rowActions.appendChild(h('span', { class: 'muted small' }, '未订阅'));
+                  return rowActions;
                 }
                 var button = h('button', {
                   class: 'btn mini danger', type: 'button',
                   'aria-label': '取消订阅',
                   title: '取消「' + (row.name || row.no) + '」订阅；保留人数历史和头像'
                 }, '取消订阅');
+                actions.register(button);
                 button.addEventListener('click', function () {
+                  if (actions.busy() || !currentFanGroups()) return;
                   if (!window.confirm('取消订阅「' + (row.name || row.no)
                     + '」？\n\n将停止后续刷新人数，已有历史和头像保留。')) return;
-                  button.disabled = true;
-                  post('/api/tools/fangroups/qq/remove', {
-                    no: row.no, confirmed: true
-                  }).then(function (result) {
-                    var sourceRow = groups.find(function (item) { return item.no === row.no; });
-                    if (sourceRow) {
-                      sourceRow.subscribed = false;
-                      sourceRow.source = '未订阅';
-                    }
-                    data.subscribed_count = Math.max(0, Number(data.subscribed_count || 0) - 1);
-                    qqRefreshErrorsHost.replaceChildren();
-                    draw();
-                    toast(result.summary || '已取消订阅，历史和头像保留', 'success');
-                  }).catch(function (error) {
-                    button.disabled = false;
-                    toast('取消订阅失败：' + error.message, 'error');
-                  });
+                  actions.request('unsubscribe', '/api/tools/fangroups/qq/remove', { no: row.no, confirmed: true });
                 });
-                actions.appendChild(button);
-                return actions;
+                rowActions.appendChild(button);
+                return rowActions;
               } }
           ], 'fg-qq-table'));
         tableHost.replaceChildren(card);
@@ -11476,6 +11814,7 @@
         api('/api/fangroups/history?no=' + encodeURIComponent(row.no)
           + '&limit=200')
           .then(function (result) {
+            if (!currentFanGroups() || state.fangroups.open !== row.no) return;
             if (!(result.rows || []).length) {
               historyHost.replaceChildren(empty(
                 '暂无人数历史。桌面端刷新群信息后生成。'));
@@ -11491,13 +11830,14 @@
                 { key: 'name', label: '群名', width: 160 }
               ], 'fg-history-table'));
           }).catch(function (error) {
+            if (!currentFanGroups() || state.fangroups.open !== row.no) return;
             setError(historyHost, error, function () { loadHistory(row); });
           });
       }
 
       var qqInput = h('input', {
         class: 'input grow',
-        placeholder: '粘贴 QQ 群号（需桌面端已登录 QQ 群）或群资料分享链接'
+        placeholder: '粘贴 QQ 群号或群资料分享链接', 'aria-label': '单个QQ群号或分享链接'
       });
       var queryBtn = h('button', { class: 'btn primary', type: 'button' },
         '查询 / 订阅');
@@ -11506,81 +11846,14 @@
       var avatarsBtn = h('button', { class: 'btn', type: 'button' },
         '下载头像');
       var qqJobHost = h('div');
-      var qqBusy = false;
+      actions.register(qqInput); actions.register(queryBtn); actions.register(avatarsBtn); actions.register(exportBtn);
 
       queryBtn.addEventListener('click', function () {
-        if (qqBusy) return;
-        if (!qqInput.value.trim()) {
-          toast('请粘贴群号或分享链接', 'warning');
-          return;
-        }
-        qqBusy = true;
-        queryBtn.disabled = true;
-        queryBtn.textContent = '查询中…';
-        post('/api/tools/fangroups/qq/query', { text: qqInput.value })
-          .then(function (result) {
-            watchJob(qqJobHost, result.job, function (job) {
-              var outcome = job.result || {};
-              toast(outcome.summary || '已查询', 'success');
-              qqInput.value = '';
-              renderFanGroups(root);
-            }, {
-              cancelable: true,
-              onSettled: function (job) {
-                qqBusy = false;
-                queryBtn.disabled = false;
-                queryBtn.textContent = '查询 / 订阅';
-                if (job.status === 'error') {
-                  toast('查询失败：' + (job.error || '未知错误'), 'error');
-                }
-              }
-            });
-          }).catch(function (error) {
-            qqBusy = false;
-            queryBtn.disabled = false;
-            queryBtn.textContent = '查询 / 订阅';
-            toast('查询失败：' + error.message, 'error');
-          });
+        if (!qqInput.value.trim()) { toast('请粘贴群号或分享链接', 'warning'); return; }
+        actions.preview('custom', qqInput.value);
       });
-
-      exportBtn.addEventListener('click', function () {
-        exportBtn.disabled = true;
-        downloadPost('/api/tools/fangroups/qq/export', {},
-          'QQ群人数.xlsx').then(function () {
-          toast('已导出 QQ 群人数 Excel', 'success');
-        }).catch(function (error) {
-          toast('导出失败：' + error.message, 'error');
-        }).then(function () { exportBtn.disabled = false; });
-      });
-
-      avatarsBtn.addEventListener('click', function () {
-        if (qqBusy) return;
-        qqBusy = true;
-        avatarsBtn.disabled = true;
-        avatarsBtn.textContent = '下载中…';
-        post('/api/tools/fangroups/qq/avatars', {}).then(function (result) {
-          watchJob(qqJobHost, result.job, function (job) {
-            var outcome = job.result || {};
-            toast(outcome.summary || '头像已下载', 'success');
-            renderFanGroups(root);
-          }, {
-            cancelable: true,
-            onSettled: function (job) {
-              qqBusy = false;
-              avatarsBtn.disabled = false;
-              avatarsBtn.textContent = '下载头像';
-              if (job.status === 'error') {
-                toast('下载失败：' + (job.error || '未知错误'), 'error');
-              }
-            }
-          });
-        }).catch(function (error) {
-          qqBusy = false;
-          avatarsBtn.disabled = false;
-          avatarsBtn.textContent = '下载头像';
-          toast('下载失败：' + error.message, 'error');
-        });
-      });
+      exportBtn.addEventListener('click', function () { actions.download('/api/tools/fangroups/qq/export', {}, 'QQ群人数.xlsx'); });
+      avatarsBtn.addEventListener('click', function () { actions.run('avatars', '/api/tools/fangroups/qq/avatars', {}); });
 
       root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
         h('div', { class: 'toolbar' },
@@ -11592,7 +11865,7 @@
           exportBtn, avatarsBtn,
           h('span', { style: 'flex:1' }), refreshListBtn),
         h('div', { class: 'muted small', style: 'margin-top:6px' },
-          '分享链接免登录；按群号查询需桌面端已登录 QQ 群。导出为桌面同格式 Excel，'
+          '分享链接与群号均先由服务器预览核对。导出为桌面同格式 Excel，'
           + '头像按群目录保存、已有文件复用。'),
         qqJobHost));
       root.appendChild(h('div', { class: 'card fg-qq-actions' },
@@ -11606,7 +11879,11 @@
       root.appendChild(tableHost);
       root.appendChild(historyHost);
       draw();
+      if (state.fangroups.publicResult) displayPublic({ status: 'done', result: state.fangroups.publicResult });
+      actions.activate();
+      var timer = setInterval(function () { if (!currentFanGroups()) clearInterval(timer); else actions.sync(); }, 1000);
     }).catch(function (error) {
+      if (!currentFanGroups()) return;
       setError(root, error, function () { renderFanGroups(root); });
     });
   }
@@ -12433,191 +12710,269 @@
   }
 
   function renderTickets(root) {
-    setLoading(root, '正在读取票务缓存…');
-    api('/api/tickets').then(function (data) {
-      root.replaceChildren();
-      var parseInput = h('input', {
-        class: 'input grow',
-        placeholder: '票务链接或关键词（留空搜索封茗囧菌）'
-      });
-      var scopeSel = h('select', { class: 'select' },
-        h('option', { value: 'recent' }, '近期（在售）'),
-        h('option', { value: 'all', selected: true }, '所有（含历史）'));
-      var parseBtn = h('button', { class: 'btn primary', type: 'button' }, '解析演出');
-      var exportBtn = h('button', { class: 'btn', type: 'button' }, '导出 JSON');
-      var resultHost = h('div', { style: 'margin-top:8px' });
-      var jobHost = h('div');
-      var running = false;
-      var platformHint = h('div', { class: 'muted small', style: 'margin-top:6px' });
-      var platformPicker = buildParserPlatformRange(
-        'tickets', data.platform_options, sync);
+    var model = state.tickets, view = {}, picker = null, expiryTimer;
+    model.view = view;
+    function current() { return state.route === 'tickets' && model.view === view && root.isConnected; }
+    function busy() { return !!model.activity; }
+    var input = h('input', { class: 'input grow', value: model.text, style: 'min-width:0;width:100%',
+      'aria-label': '票务链接或关键词', placeholder: '票务链接或关键词（留空搜索封茗囧菌）' });
+    var scope = h('select', { class: 'select', 'aria-label': '票务查询范围' },
+      h('option', { value: 'all' }, '所有（含历史）'), h('option', { value: 'recent' }, '近期（在售）'));
+    scope.value = model.scope;
+    var parse = h('button', { class: 'btn primary', type: 'button' }, '解析演出');
+    var details = h('button', { class: 'btn', type: 'button' }, '获取所选详情');
+    var exportButton = h('button', { class: 'btn', type: 'button' }, '导出所选演出');
+    var clear = h('button', { class: 'btn', type: 'button' }, '清除选择');
+    var count = h('span', { class: 'small', 'aria-live': 'polite' });
+    var status = h('div', { class: 'small', role: 'status', style: 'margin-top:8px;overflow-wrap:anywhere' });
+    var platforms = h('div'), progress = h('div', { style: 'margin-top:12px' });
+    var results = h('div', { style: 'margin-top:12px' }), outcome = h('div', { style: 'margin-top:12px' });
+    var archives = h('div', { style: 'margin-top:12px' });
+    root.replaceChildren(h('div', { class: 'card' },
+      h('div', { class: 'toolbar', style: 'flex-wrap:wrap' },
+        h('label', { class: 'small', style: 'flex:1;min-width:180px' }, '链接 / 关键词', input), scope, parse),
+      platforms, status, progress),
+      h('div', { class: 'toolbar', style: 'margin-top:12px;flex-wrap:wrap' }, count, clear, details, exportButton),
+      results, outcome, archives);
 
-      function sync() {
-        var emptySelection = !platformPicker.selected().length;
-        parseBtn.disabled = running || emptySelection;
-        exportBtn.disabled = running || emptySelection;
-        scopeSel.disabled = running;
-        platformPicker.setBusy(running);
-        platformHint.textContent = emptySelection ? '请至少勾选一个平台' : '';
-        parseBtn.textContent = running ? '解析中…' : '解析演出';
+    function platformsMatch() {
+      return !!picker && !!model.snapshot && JSON.stringify(picker.selected()) === JSON.stringify(model.snapshot.platforms);
+    }
+    function usable() {
+      return !!model.snapshot && !model.snapshot.invalidReason && Date.now() < model.snapshot.expiresAt && platformsMatch();
+    }
+    function invalidate(message) {
+      if (model.snapshot) model.snapshot.invalidReason = message;
+      model.selected.clear(); model.notice = message; refresh();
+    }
+    function sync() {
+      if (!current()) return;
+      var locked = busy(), selectedPlatforms = picker ? picker.selected() : [];
+      parse.disabled = locked || !selectedPlatforms.length; input.disabled = locked; scope.disabled = locked;
+      if (picker) picker.setBusy(locked);
+      var allowed = usable() && model.selected.size > 0 && model.selected.size <= 30;
+      details.disabled = locked || !allowed; exportButton.disabled = locked || !allowed;
+      clear.disabled = locked || !model.selected.size;
+      count.textContent = '已选 ' + model.selected.size + ' 场 · 每次最多 30 场 · 跨页保留选择';
+      if (!locked) {
+        var snapshot = model.snapshot;
+        status.textContent = model.notice || (snapshot && snapshot.invalidReason)
+          || (snapshot && Date.now() >= snapshot.expiresAt ? '本次结果已过期，请重新解析后再选择。'
+            : snapshot && !platformsMatch() ? '平台范围已变化，请重新解析。'
+            : snapshot ? '详情与导出仅处理所选演出；不会重新搜索。'
+            : '先解析演出，再勾选 1 至 30 场获取详情或导出。缓存仅供浏览。');
       }
-      function drawEvents(rows) {
-        if (!rows.length) {
-          resultHost.replaceChildren(empty('没有解析到演出。'));
-          return;
+      if (expiryTimer) clearTimeout(expiryTimer);
+      if (model.snapshot && Date.now() < model.snapshot.expiresAt) expiryTimer = setTimeout(function () {
+        if (current()) refresh();
+      }, Math.min(2147483647, model.snapshot.expiresAt - Date.now() + 20));
+    }
+    function label(key, value) {
+      return h('div', { class: 'small', style: 'margin-top:6px;overflow-wrap:anywhere;white-space:pre-wrap' },
+        h('span', { class: 'muted' }, key + '：'), value == null || value === '' ? '—' : String(value));
+    }
+    function title(row) {
+      var value = row.title || row.event_id || '未命名演出';
+      var link;
+      try { link = new URL(row.url); } catch (_error) { link = null; }
+      if (link && link.protocol === 'https:' && !link.username && !link.password && (!link.port || link.port === '443')
+          && /(^|[.])(damai[.]cn|showstart[.]com|bilibili[.]com)$/.test(link.hostname))
+        return h('a', { href: row.url, target: '_blank', rel: 'noopener noreferrer' }, value);
+      return value;
+    }
+    function drawResults() {
+      results.replaceChildren();
+      var snapshot = model.snapshot;
+      if (!snapshot) { results.appendChild(empty('尚无可操作的解析结果，请先解析所选平台。')); return; }
+      var columns = [{ key: 'title', label: '演出名称' }, { key: 'time', label: '演出时间' }, { key: 'platform_label', label: '平台' }];
+      var toolbar = h('div', { class: 'toolbar', style: 'flex-wrap:wrap;margin-bottom:8px' });
+      toolbar.appendChild(h('span', { class: 'row-title' }, '本次解析 · ' + snapshot.events.length + ' 场'));
+      columns.forEach(function (column) {
+        toolbar.appendChild(h('button', { class: 'btn mini', type: 'button', disabled: busy(),
+          onclick: function () { cycleSort(model, column.key); model.page = 1; drawResults(); } },
+          column.label + (model.order === column.key ? model.asc ? ' ↑' : ' ↓' : '')));
+      });
+      results.appendChild(toolbar);
+      if (snapshot.complete === false) results.appendChild(h('div', { class: 'small', style: 'margin-bottom:8px' },
+        '部分平台结果尚未完整核实；下方仅显示本次已返回的演出。'));
+      if (snapshot.cache_error) results.appendChild(h('div', { class: 'small', style: 'margin-bottom:8px' }, snapshot.cache_error));
+      if (!snapshot.events.length) { results.appendChild(empty(snapshot.query_state === 'unknown'
+        ? '本次平台响应未能核实，不能判断为没有演出。请稍后重新解析。' : '所选平台未返回匹配演出，可调整关键词后重新解析。')); return; }
+      var rows = sortRows(snapshot.events, columns, model), pages = Math.max(1, Math.ceil(rows.length / 20));
+      model.page = Math.min(pages, Math.max(1, model.page));
+      var visible = rows.slice((model.page - 1) * 20, model.page * 20);
+      var selectPage = h('input', { type: 'checkbox', 'aria-label': '选择本页演出', disabled: busy() || !usable(),
+        checked: visible.length > 0 && visible.every(function (row) { return model.selected.has(row.row_id); }) });
+      selectPage.addEventListener('change', function () {
+        if (busy() || !usable()) return;
+        var next = new Set(model.selected);
+        visible.forEach(function (row) { if (selectPage.checked) next.add(row.row_id); else next.delete(row.row_id); });
+        if (next.size > 30) { model.notice = '整页选择会超过 30 场，请逐场勾选或清除部分选择。'; refresh(); return; }
+        model.selected = next; model.notice = ''; refresh();
+      });
+      results.appendChild(h('label', { class: 'check', style: 'margin-bottom:8px' }, selectPage, '选择本页演出'));
+      var grid = h('div', { class: 'grid cols-2' });
+      visible.forEach(function (row) {
+        var check = h('input', { type: 'checkbox', 'aria-label': '选择演出 ' + (row.title || row.event_id),
+          checked: model.selected.has(row.row_id), disabled: busy() || !usable() });
+        check.addEventListener('change', function () {
+          if (busy() || !usable()) return;
+          if (check.checked && model.selected.size >= 30) { check.checked = false; model.notice = '每次最多选择 30 场，请先清除部分选择。'; sync(); return; }
+          if (check.checked) model.selected.add(row.row_id); else model.selected.delete(row.row_id);
+          model.notice = ''; sync(); selectPage.checked = visible.every(function (item) { return model.selected.has(item.row_id); });
+        });
+        grid.appendChild(h('article', { class: 'card', 'data-ticket-row': row.row_id, style: 'min-width:0' },
+          h('label', { class: 'check', style: 'align-items:flex-start;overflow-wrap:anywhere;white-space:normal' }, check,
+            h('span', { class: 'row-title', style: 'overflow-wrap:anywhere;min-width:0' }, title(row))),
+          label('平台 / 城市', (row.platform_label || row.platform || '—') + ' / ' + (row.city || '—')),
+          label('场馆', row.venue), label('演出时间', row.time), label('票价 / 状态', (row.price || '—') + ' / ' + (row.status || '—'))));
+      });
+      results.appendChild(grid);
+      var pagesHost = h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap' });
+      pager(pagesHost, model.page, pages, rows.length, function (number) { model.page = number; drawResults(); });
+      results.appendChild(pagesHost);
+    }
+    function drawOutcome() {
+      outcome.replaceChildren();
+      var job = model.lastJob;
+      if (!job || job.kind === 'tickets_parse') return;
+      var result = job.result || {}, events = result.events || [];
+      var box = h('div', { class: 'card', style: 'overflow-wrap:anywhere;min-width:0' },
+        h('div', { class: 'row-title' }, job.kind === 'tickets_export' ? '所选导出回执' : '所选详情回执'),
+        label('任务状态', job.status === 'done' ? '已完成' : job.status === 'cancelled' ? '已取消' : '失败'),
+        label('逐项结果', '成功 ' + fmtNumber(result.ok) + ' / ' + fmtNumber(result.total) + ' · 失败 ' + fmtNumber(result.failed) + ' · 未执行 ' + fmtNumber(result.unprocessed)));
+      if (result.summary || job.error) box.appendChild(label('说明', result.summary || job.error));
+      if (result.output && result.output.requires_check) box.appendChild(h('div', { class: 'error small', style: 'margin-top:8px;overflow-wrap:anywhere' },
+        'JSON 写入结果未核实：' + (result.output.name || '本次输出') + '。请核对服务端「票务演出」目录，不要直接重试。'));
+      else if (result.file) box.appendChild(label('JSON 输出', '票务演出 / ' + result.file));
+      var receipts = result.receipts || [], receiptGrid = h('div', { class: 'grid cols-2', style: 'margin-top:8px' });
+      var states = { complete: '已完成', failed: '失败', cancelled: '已取消', unprocessed: '未执行' };
+      receipts.forEach(function (receipt) {
+        var source = model.snapshot && model.snapshot.events.find(function (row) { return row.row_id === receipt.row_id; });
+        var card = h('div', { class: 'card', 'data-ticket-receipt': receipt.row_id, style: 'min-width:0;overflow-wrap:anywhere' },
+          h('div', { class: 'row-title' }, source && source.title || '演出 ' + (receipt.event_id || '—')),
+          label('结果', states[receipt.state] || '未核实'),
+          label('图片', '已保存 ' + fmtNumber(receipt.images_saved || (receipt.assets || {}).saved) + ' · 失败 ' + fmtNumber(receipt.images_failed || (receipt.assets || {}).failed)));
+        if (receipt.error) card.appendChild(label('原因', receipt.error));
+        if (receipt.folder || (receipt.assets || {}).folder) card.appendChild(label('相对目录', receipt.folder || receipt.assets.folder));
+        if ((receipt.assets || {}).uncertain) card.appendChild(label('需要核对', '部分图片或旁车输出结果未核实，请检查相对目录；不会自动重试。'));
+        receiptGrid.appendChild(card);
+      });
+      box.appendChild(receiptGrid);
+      events.forEach(function (item) {
+        var disclosure = h('details', { class: 'card', style: 'margin-top:8px;min-width:0' });
+        disclosure.appendChild(h('summary', { class: 'row-title', style: 'cursor:pointer;overflow-wrap:anywhere' },
+          (item.row || {}).title || '演出详情'));
+        var loaded = false;
+        disclosure.addEventListener('toggle', function () {
+          if (!disclosure.open || loaded) return; loaded = true;
+          Object.keys(item.detail || {}).forEach(function (key) {
+            var value = item.detail[key];
+            if (key === '演出介绍HTML' || value === '' || value == null || Array.isArray(value) && !value.length) return;
+            if (typeof value === 'object') disclosure.appendChild(h('div', { style: 'margin-top:8px;min-width:0' },
+              h('div', { class: 'small' }, key), h('pre', { class: 'job-log', style: 'white-space:pre-wrap;overflow-wrap:anywhere;max-height:320px' }, JSON.stringify(value, null, 2))));
+            else disclosure.appendChild(label(key, value));
+          });
+        });
+        box.appendChild(disclosure);
+      });
+      box.appendChild(label('保留范围', '已完成的图片和输出保留。失败、取消或未核实项请逐项核对，不会自动重新提交。'));
+      outcome.appendChild(box);
+    }
+    function refresh() { if (!current()) return; sync(); drawResults(); drawOutcome(); }
+    view.refresh = refresh;
+    function settle(op, job) {
+      if (model.activity !== op) return;
+      model.activity = null; model.lastJob = job;
+      var result = job.result || {};
+      if (op.kind === 'parse' && job.status === 'done' && /^[a-f0-9]{32}$/.test(result.result_id || '')
+          && Array.isArray(result.events) && Array.isArray(result.platforms)) {
+        model.snapshot = Object.assign({}, result, { expiresAt: Date.now() + Number(result.expires_in || 0) * 1000 });
+        model.selected.clear(); model.page = 1; model.notice = '';
+      } else model.notice = result.summary || (job.status === 'cancelled' ? '票务任务已取消，已完成部分保留，请核对回执。'
+        : job.status === 'error' ? '票务任务失败：' + (job.error || '请核对结果后重试。') : '所选演出任务已完成，请核对回执。');
+      if (model.view && model.view.refresh) model.view.refresh();
+    }
+    function attach(op) {
+      if (!current() || model.activity !== op || !op.job || view.attached === op) return;
+      view.attached = op; status.textContent = '正在读取同一票务任务的进度…';
+      watchJob(progress, op.job, null, { cancelable: true, clearPollErrorOnSuccess: true,
+        preserveCancelledProgress: true, preserveErrorProgress: true,
+        onPollError: function () {
+          if (!current() || model.activity !== op) return;
+          view.attached = null;
+          status.replaceChildren('任务状态读取失败；不会重新提交。', h('button', { class: 'btn mini', type: 'button',
+            onclick: function () { attach(op); } }, '重新读取票务任务'));
+        }, onSettled: function (job) { settle(op, job); } });
+    }
+    view.attach = attach;
+    function start(kind) {
+      if (busy() || !picker || !picker.selected().length) return;
+      var payload;
+      if (kind === 'parse') {
+        payload = { text: input.value.trim(), scope: scope.value, platforms: picker.selected() };
+        model.snapshot = null; model.selected.clear(); model.page = 1;
+      } else {
+        if (!usable() || !model.selected.size || model.selected.size > 30) { sync(); return; }
+        payload = { result_id: model.snapshot.result_id, row_ids: Array.from(model.selected), platforms: model.snapshot.platforms.slice() };
+      }
+      var op = { kind: kind, phase: 'submitting', job: '' };
+      model.activity = op; model.notice = ''; refresh();
+      status.textContent = '正在提交票务任务；不会自动重发…';
+      post('/api/tickets/' + kind, payload).then(function (result) {
+        if (model.activity !== op) return;
+        if (!result || !/^[a-f0-9]{12}$/.test(result.job || '')) throw new Error('未取得可读取的任务标识，请先核对服务端状态。');
+        op.job = result.job; op.phase = 'running';
+        if (model.view && model.view.attach) model.view.attach(op);
+      }).catch(function (error) {
+        if (model.activity !== op) return;
+        model.activity = null; model.notice = '提交结果未核实：' + error.message + '。请先核对服务端状态，不要直接重发。';
+        if (model.snapshot && kind === 'export') model.snapshot.invalidReason = '导出提交结果未核实，请先核对服务端目录，再重新解析。';
+        if (model.view && model.view.refresh) model.view.refresh();
+      });
+    }
+    parse.addEventListener('click', function () { start('parse'); });
+    details.addEventListener('click', function () { start('details'); });
+    exportButton.addEventListener('click', function () { start('export'); });
+    clear.addEventListener('click', function () { if (!busy()) { model.selected.clear(); model.notice = ''; refresh(); } });
+    input.addEventListener('input', function () { model.text = input.value; invalidate('查询内容已变化，请重新解析后再选择。'); });
+    scope.addEventListener('change', function () { model.scope = scope.value; invalidate('查询范围已变化，请重新解析后再选择。'); });
+
+    function loadArchives() {
+      setLoading(archives, '正在读取票务缓存与输出目录…');
+      api('/api/tickets').then(function (data) {
+        if (!current()) return;
+        if (!picker) {
+          picker = buildParserPlatformRange('tickets', data.platform_options, function () { invalidate('平台范围已变化，请重新解析后再选择。'); });
+          platforms.replaceChildren(picker.element);
         }
-        var head = h('tr', null, h('th', null, '标题'), h('th', null, '平台'),
-          h('th', null, '城市'), h('th', null, '场馆'), h('th', null, '时间'),
-          h('th', null, '票价'), h('th', null, '状态'));
-        var body = h('tbody');
-        rows.forEach(function (row) {
-          body.appendChild(h('tr', null,
-            h('td', { class: 'ellipsis' }, row.url
-              ? h('a', { href: row.url, target: '_blank',
-                rel: 'noopener noreferrer' }, row.title || '-')
-              : (row.title || '-')),
-            h('td', null, row.platform || '-'),
-            h('td', null, row.city || '-'),
-            h('td', { class: 'ellipsis' }, row.venue || '-'),
-            h('td', null, row.time || '-'),
-            h('td', null, row.price || '-'),
-            h('td', null, row.status || '-')));
+        archives.replaceChildren();
+        var archive = h('details', { class: 'card', 'data-ticket-cache': 'true', style: 'min-width:0' },
+          h('summary', { class: 'row-title', style: 'cursor:pointer' }, '解析缓存 · 仅供浏览 · ' + fmtNumber(data.total) + ' 场'));
+        if (data.cache_error) archive.appendChild(label('读取状态', data.cache_error));
+        if (data.saved_at) archive.appendChild(label('缓存时间', data.saved_at));
+        (data.events || []).forEach(function (row) {
+          archive.appendChild(h('div', { style: 'margin-top:8px;overflow-wrap:anywhere' },
+            h('div', { class: 'row-title' }, title(row)), label('平台 / 城市', (row.platform || '—') + ' / ' + (row.city || '—')),
+            label('场馆 / 时间', (row.venue || '—') + ' / ' + (row.show_time || '—'))));
         });
-        resultHost.replaceChildren(h('div', { class: 'muted small',
-          style: 'margin-bottom:6px' }, '解析结果 ' + rows.length + ' 场'),
-          h('div', { class: 'table-wrap' },
-            h('table', { class: 'db-table' },
-              h('thead', null, head), body)));
-      }
-      parseBtn.addEventListener('click', function () {
-        if (running) return;
-        if (!platformPicker.selected().length) { sync(); return; }
-        running = true;
-        sync();
-        post('/api/tickets/parse', {
-          text: parseInput.value.trim(), scope: scopeSel.value,
-          platforms: platformPicker.selected()
-        }).then(function (result) {
-          watchJob(jobHost, result.job, function (job) {
-            running = false;
-            sync();
-            var outcome = job.result || {};
-            toast(outcome.summary || '解析完成',
-              (outcome.events || []).length ? 'success' : 'info');
-            drawEvents(outcome.events || []);
-          }, {
-            cancelable: true,
-            onSettled: function (job) {
-              running = false;
-              sync();
-              if (job.status === 'error') {
-                toast('解析失败：' + (job.error || '未知错误'), 'error');
-              }
-            }
-          });
-        }).catch(function (error) {
-          running = false;
-          sync();
-          toast('解析失败：' + error.message, 'error');
-        });
+        if (!(data.events || []).length && !data.cache_error) archive.appendChild(empty('尚无解析缓存，可在上方解析演出。'));
+        archives.appendChild(archive);
+        var folders = h('details', { class: 'card', style: 'margin-top:12px;min-width:0' },
+          h('summary', { class: 'row-title', style: 'cursor:pointer' }, '服务端票务输出 · ' + fmtNumber(data.folder_total) + ' 项'));
+        (data.folders || []).forEach(function (row) { folders.appendChild(label(row.name || '输出',
+          row.images == null ? '图片数未统计' : '图片 ' + fmtNumber(row.images))); });
+        if (!(data.folders || []).length) folders.appendChild(empty('尚无可展示的输出；任务回执中的相对目录供核对。'));
+        var reload = h('button', { class: 'btn', type: 'button', disabled: busy(),
+          onclick: function () { if (!busy()) loadArchives(); } }, '刷新缓存与目录');
+        folders.appendChild(reload); archives.appendChild(folders); refresh();
+        if (model.activity && model.activity.job) attach(model.activity);
+      }).catch(function (error) {
+        if (current()) { setError(archives, error, loadArchives); model.notice = '票务平台与缓存信息未能读取，请重试。'; sync(); }
       });
-      exportBtn.addEventListener('click', function () {
-        if (running) return;
-        if (!platformPicker.selected().length) { sync(); return; }
-        running = true;
-        sync();
-        post('/api/tickets/export', {
-          text: parseInput.value.trim(), scope: scopeSel.value,
-          platforms: platformPicker.selected()
-        }).then(function (result) {
-          watchJob(jobHost, result.job, function (job) {
-            running = false;
-            sync();
-            var outcome = job.result || {};
-            toast(outcome.summary || '导出完成',
-              outcome.failed ? 'warning' : 'success');
-          }, {
-            cancelable: true,
-            onSettled: function (job) {
-              running = false;
-              sync();
-              if (job.status === 'error') {
-                toast('导出失败：' + (job.error || '未知错误'), 'error');
-              }
-            }
-          });
-        }).catch(function (error) {
-          running = false;
-          sync();
-          toast('导出失败：' + error.message, 'error');
-        });
-      });
-      parseInput.addEventListener('input', sync);
-      sync();
-      root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
-        h('div', { class: 'toolbar' },
-          h('span', { class: 'muted small' }, '链接 / 关键词'), parseInput,
-          scopeSel, parseBtn, exportBtn,
-          h('span', { style: 'flex:1' }),
-          h('span', { class: 'muted small' },
-            data.saved_at ? '最近解析 ' + data.saved_at : '尚未解析')),
-        platformPicker.element, platformHint,
-        h('div', { class: 'muted small', style: 'margin-top:6px' },
-          '支持大麦艺人/演出、秀动艺人/事件、B站会员购搜索或项目；'
-          + '关键词与链接仅请求勾选的平台。导出按相同平台范围写入全量 JSON 与图片到「票务演出」目录。'),
-        resultHost, jobHost));
-      var events = data.events || [];
-      if (!events.length) {
-        root.appendChild(empty(
-          '暂无解析缓存。桌面端「票务解析」搜索一次后会写入本地缓存。'));
-      } else {
-        var body = h('tbody');
-        events.forEach(function (row) {
-          body.appendChild(h('tr', null,
-            h('td', { class: 'ellipsis' }, row.url
-              ? h('a', { href: row.url, target: '_blank',
-                rel: 'noopener noreferrer' }, row.title)
-              : row.title),
-            h('td', null, row.platform),
-            h('td', null, row.city),
-            h('td', { class: 'ellipsis' }, row.venue),
-            h('td', null, row.show_time),
-            h('td', null, row.price),
-            h('td', null, row.status)));
-        });
-        root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
-          h('div', { class: 'row-title', style: 'margin-bottom:8px' },
-            '最近解析 · ' + fmtNumber(data.total) + ' 场'),
-          h('div', { class: 'table-wrap' },
-            h('table', { class: 'db-table' }, h('thead', null, h('tr', null,
-              h('th', null, '标题'), h('th', null, '平台'),
-              h('th', null, '城市'), h('th', null, '场馆'),
-              h('th', null, '演出时间'), h('th', null, '票价'),
-              h('th', null, '状态'))), body))));
-      }
-      var folders = data.folders || [];
-      var folderCard = h('div', { class: 'card' },
-        h('div', { class: 'row-title', style: 'margin-bottom:8px' },
-          '导出目录 · ' + fmtNumber(data.folder_total) + ' 场'));
-      if (!folders.length) {
-        folderCard.appendChild(empty('暂无导出的演出目录。'));
-      } else {
-        var fbody = h('tbody');
-        folders.forEach(function (row) {
-          fbody.appendChild(h('tr', null,
-            h('td', { class: 'ellipsis' }, row.name),
-            h('td', { class: 'num' }, fmtNumber(row.images)),
-            h('td', null, row.mtime)));
-        });
-        folderCard.appendChild(h('div', { class: 'table-wrap' },
-          h('table', { class: 'db-table' }, h('thead', null, h('tr', null,
-            h('th', null, '目录'), h('th', { class: 'num' }, '图片数'),
-            h('th', null, '时间'))), fbody)));
-      }
-      root.appendChild(folderCard);
-    }).catch(function (error) {
-      setError(root, error, function () { renderTickets(root); });
-    });
+    }
+    refresh(); loadArchives();
+    if (model.activity && model.activity.job) attach(model.activity);
   }
 
   function renderShoppingHub(root) {

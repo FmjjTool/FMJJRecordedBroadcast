@@ -17,6 +17,112 @@ from pathlib import Path
 from toolbox import task_scheduler as _scheduler
 from toolbox.task_file_log import append_line, clean_message
 
+
+def _validate_targets(value):
+    """Strict bounded validation for the new batch path; legacy readers unchanged."""
+    from toolbox.fan_groups_store import encoded
+    if type(value) is not list or len(value) > 2000:
+        raise ValueError('粉丝群订阅名单结构或数量无效')
+    seen = set()
+    for row in value:
+        if (type(row) is not dict or set(row)-{'platform','input','name'}
+                or row.get('platform') not in {'douyin','weibo','bilibili','qqgroup'}
+                or type(row.get('input')) is not str or not 0<len(row['input'])<=8192
+                or type(row.get('name','')) is not str or len(row.get('name',''))>300
+                or any(ord(ch)<32 for ch in row['input']+row.get('name',''))):
+            raise ValueError('粉丝群订阅名单含未知或无效条目，已保留原文件')
+        key=(row['platform'],row['input'].casefold())
+        if key in seen:
+            raise ValueError('粉丝群订阅名单含重复条目，已保留原文件')
+        seen.add(key)
+    if len(encoded(value))>2*1024**2:
+        raise ValueError('粉丝群订阅名单超过大小预算')
+    return value
+
+
+class TargetSession:
+    """Canonical owner for batch target CAS; never accesses account stores."""
+    def __init__(self, owner, config_hash):
+        import hashlib
+        from toolbox.fan_groups_store import decode, encoded
+        self.owner=owner
+        self.reserve=None
+        self.snapshot=owner.snapshot('fan_groups_targets.json',missing_ok=True)
+        self.items=(_validate_targets(decode(owner.read('fan_groups_targets.json',2*1024**2)))
+                    if self.snapshot is not None else [])
+        self.binding={'configuration':config_hash,'directory':owner.identity,
+                      'targets':hashlib.sha256(encoded(self.items)).hexdigest()}
+
+    def upsert_qq(self, no, value, name):
+        from platforms.fan_groups import extract_qq_group_no
+        from toolbox.fan_groups_store import encoded
+        items=[dict(row) for row in self.items]
+        existing=next((row for row in items if row['platform']=='qqgroup'
+                       and extract_qq_group_no(row['input'])==no),None)
+        row={'platform':'qqgroup','input':value,'name':name}
+        if existing is None:
+            items.append(row)
+        else:
+            existing.clear();existing.update(row)
+        return self._commit(items)
+
+    def upsert_profile(self, platform, value, name=''):
+        if platform not in {'douyin','weibo','bilibili'}:
+            raise ValueError('粉丝群订阅平台无效')
+        items=[dict(row) for row in self.items]
+        existing=next((row for row in items if row['platform']==platform
+                       and row['input'].casefold()==value.casefold()),None)
+        if existing is None:
+            items.append({'platform':platform,'input':value,'name':name})
+        elif name:
+            existing['name']=name
+        return self._commit(items)
+
+    def remove_qq(self,no):
+        from platforms.fan_groups import extract_qq_group_no
+        items=[dict(row) for row in self.items if row['platform']!='qqgroup'
+               or extract_qq_group_no(row['input'])!=no]
+        if len(items)==len(self.items):return None
+        return self._commit(items)
+
+    def _commit(self,items):
+        from toolbox.fan_groups_store import encoded
+        _validate_targets(items)
+        data=encoded(items)
+        if self.reserve:self.reserve(len(data))
+        receipt=self.owner.backup_replace('fan_groups_targets.json',data,self.snapshot)
+        # Re-read through the published native object, not a Python in-memory list.
+        try:
+            self.snapshot=self.owner.snapshot('fan_groups_targets.json')
+            if self.owner.read('fan_groups_targets.json',2*1024**2)!=encoded(items):
+                raise ValueError
+        except Exception:
+            from toolbox.recording_file_store import RecordingPartialError
+            raise RecordingPartialError(dict(receipt,verified=False)) from None
+        self.items=items
+        return receipt
+
+
+def safe_target_session(*, write=False):
+    """Select the existing config directory via its owner's safe protocol."""
+    from contextlib import contextmanager
+    @contextmanager
+    def opened():
+        import hashlib
+        from toolbox import config_manager
+        from toolbox.convert_cache_store import config_readonly_session_probe
+        from toolbox.fan_groups_store import encoded
+        from toolbox.recording_file_store import recording_directory
+        @contextmanager
+        def probe(directory, *, require_writable):
+            with config_readonly_session_probe(directory,require_writable=require_writable) as value:
+                yield (value,Path(directory)) if value is not None else None
+        with config_manager.open_config_readonly_snapshot(probe) as (document,path):
+            with recording_directory(path,write=write) as owner:
+                owner.names(4096)
+                yield TargetSession(owner,hashlib.sha256(encoded(document)).hexdigest())
+    return opened()
+
 TASK_NAME = _scheduler.TASK_NAMES["fangroups"]
 FLAG = _scheduler.CLI_FLAGS["fangroups"]
 LOG_MAX_BYTES = 1024 * 1024

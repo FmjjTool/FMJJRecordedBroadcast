@@ -112,11 +112,16 @@ def overview(key: str) -> dict:
 
 
 def task_rows() -> dict:
-    try:
-        rows = task_center.list_tasks()
-    except Exception:
-        rows = []
-    return {"tasks": rows}
+    return task_center.task_state()
+
+
+def plan_task_deletion(payload) -> dict:
+    return task_center.plan_task_deletion(payload)
+
+
+def execute_task_deletion(payload, *, on_progress=None, is_cancelled=None) -> dict:
+    return task_center.execute_task_deletion(payload, on_progress=on_progress,
+                                             is_cancelled=is_cancelled)
 
 
 def _task_ids() -> set[str]:

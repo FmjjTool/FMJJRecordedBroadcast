@@ -22,27 +22,53 @@ class FanGroupService:
     def start_query(self, payload: dict) -> dict:
         if self.jobs is None:
             raise ValueError("任务服务不可用")
-        platform = str(payload.get("platform") or "")
+        if type(payload) is not dict or set(payload) != {"platform", "text"}:
+            raise ValueError("粉丝群查询格式无效或含未知参数")
+        platform = payload.get("platform")
         if platform not in ("douyin", "weibo", "bilibili"):
             raise ValueError("平台只支持抖音 / 微博 / B站")
-        if not str(payload.get("text") or "").strip():
+        if type(payload.get("text")) is not str or not payload["text"].strip():
             raise ValueError("请粘贴主页链接或输入 UID")
-        job = self.jobs.submit(
-            "fangroups_query",
-            lambda task: webui_fangroups.query(
-                dict(payload), on_log=task.log,
-                is_cancelled=lambda: bool(task.cancel_requested)))
-        return {"job": job.id}
+        return self._submit("fangroups_query", payload, webui_fangroups.query)
+
+    def qq_batch_preview(self, payload: dict) -> dict:
+        return webui_fangroups.qq_batch_preview(payload)
+
+    def start_qq_batch(self, payload: dict) -> dict:
+        if self.jobs is None:
+            raise ValueError("任务服务不可用")
+        if (type(payload) is not dict or set(payload) != {"plan_id", "confirmed"}
+                or payload.get("confirmed") is not True):
+            raise ValueError("批量订阅需要有效计划与明确确认")
+
+        def run(task):
+            try:
+                result = webui_fangroups.qq_batch(payload,on_log=task.log,
+                    is_cancelled=lambda: bool(task.cancel_requested),
+                    on_progress=lambda fraction,message: task.update(message,fraction))
+            except Exception as exc:
+                if type(getattr(exc,"result",None)) is dict:
+                    task.result=exc.result
+                raise
+            task.result=result
+            if result.get("cancelled"):
+                raise JobCancelled("批次已取消，已完成记录与回执保留")
+            return result
+        job=self.jobs.submit("fangroups_qq_batch",run)
+        return {"job":job.id}
+
+    def export_result(self, payload: dict) -> dict:
+        return webui_fangroups.export_result(payload)
 
     def qq_export(self) -> dict:
         return webui_fangroups.qq_export()
 
     def start_qq_query(self, payload: dict) -> dict:
-        return self._submit("fangroups_qq_query", dict(payload),
+        return self._submit("fangroups_qq_query", payload,
                             webui_fangroups.qq_query)
 
     def start_qq_avatars(self, payload: dict) -> dict:
-        return self._submit("fangroups_qq_avatars", dict(payload),
+        return self._submit("fangroups_qq_avatars", payload,
                             webui_fangroups.qq_avatars)
 
     def start_qq_refresh(self, payload: dict | None = None) -> dict:
@@ -52,10 +78,15 @@ class FanGroupService:
             raise ValueError("还没有已订阅的QQ群，请先查询并订阅")
 
         def run(task):
-            result = webui_fangroups.qq_refresh(
-                dict(payload or {}), on_log=task.log,
-                on_progress=lambda fraction, message: task.update(message, fraction),
-                is_cancelled=lambda: bool(task.cancel_requested))
+            try:
+                result = webui_fangroups.qq_refresh(
+                    payload, on_log=task.log,
+                    on_progress=lambda fraction, message: task.update(message, fraction),
+                    is_cancelled=lambda: bool(task.cancel_requested))
+            except Exception as exc:
+                if type(getattr(exc,'result',None)) is dict:task.result=exc.result
+                raise
+            task.result=result
             if result.get("cancelled"):
                 task.result = result
                 raise JobCancelled("刷新已取消，已完成记录已保留")
@@ -65,15 +96,24 @@ class FanGroupService:
         return {"job": job.id}
 
     def qq_remove(self, payload: dict) -> dict:
-        return webui_fangroups.qq_remove(dict(payload))
+        return webui_fangroups.qq_remove(payload)
 
     def _submit(self, kind: str, payload: dict, handler) -> dict:
         if self.jobs is None:
             raise ValueError("任务服务不可用")
+        if type(payload) is not dict:
+            raise ValueError("粉丝群任务参数格式无效")
         if not str(payload.get("text") or "").strip() and kind == "fangroups_qq_query":
             raise ValueError("请粘贴群号或群资料分享链接")
-        job = self.jobs.submit(
-            kind,
-            lambda task: handler(payload, on_log=task.log,
-                                 is_cancelled=lambda: bool(task.cancel_requested)))
+        def run(task):
+            try:
+                result=handler(payload,on_log=task.log,is_cancelled=lambda:bool(task.cancel_requested))
+            except Exception as exc:
+                if type(getattr(exc,'result',None)) is dict:task.result=exc.result
+                raise
+            task.result=result
+            if result.get('cancelled'):
+                raise JobCancelled('任务已取消，已完成记录与回执保留')
+            return result
+        job = self.jobs.submit(kind,run)
         return {"job": job.id}
