@@ -63,6 +63,7 @@ class DownloadResult:
     file_size: int = 0
     error_message: str = ""
     music_info: Optional[MusicInfo] = None
+    cancelled: bool = False
 
 
 class DownloadException(Exception):
@@ -82,6 +83,15 @@ class _MediaTransferInterrupted(DownloadException):
 
 class _IncompleteMediaTransfer(DownloadException):
     pass
+
+
+class _DownloadCancelled(DownloadException):
+    pass
+
+
+def _check_cancel(cancel_event) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise _DownloadCancelled("下载已取消")
 
 
 def _validate_media_url(url: str) -> None:
@@ -104,7 +114,8 @@ def _validate_media_url(url: str) -> None:
 
 @contextmanager
 def _open_bounded_media_response(url: str, *, timeout: tuple[int, int],
-                                 max_bytes: int):
+                                 max_bytes: int, cancel_event=None):
+    _check_cancel(cancel_event)
     _validate_media_url(url)
     if not isinstance(max_bytes, int) or isinstance(max_bytes, bool) or max_bytes <= 0:
         raise DownloadException("媒体响应大小限制无效")
@@ -117,10 +128,13 @@ def _open_bounded_media_response(url: str, *, timeout: tuple[int, int],
                 response = session.get(
                     url, stream=True, timeout=timeout, allow_redirects=False)
             except (requests.ConnectionError, requests.Timeout):
+                _check_cancel(cancel_event)
                 raise _MediaTransferInterrupted("媒体传输连接失败") from None
             except requests.RequestException:
+                _check_cancel(cancel_event)
                 raise DownloadException("媒体服务请求失败") from None
 
+            _check_cancel(cancel_event)
             if 300 <= response.status_code < 400:
                 raise DownloadException("媒体服务返回重定向，已拒绝请求")
             try:
@@ -141,10 +155,17 @@ def _open_bounded_media_response(url: str, *, timeout: tuple[int, int],
                 response.close()
 
 
-def _iter_bounded_media_chunks(response, max_bytes: int):
+def _iter_bounded_media_chunks(response, max_bytes: int, cancel_event=None):
     total = 0
     try:
-        for chunk in response.iter_content(chunk_size=_MEDIA_CHUNK_BYTES):
+        chunks = iter(response.iter_content(chunk_size=_MEDIA_CHUNK_BYTES))
+        while True:
+            _check_cancel(cancel_event)
+            try:
+                chunk = next(chunks)
+            except StopIteration:
+                break
+            _check_cancel(cancel_event)
             if not chunk:
                 continue
             if not isinstance(chunk, (bytes, bytearray)):
@@ -154,6 +175,7 @@ def _iter_bounded_media_chunks(response, max_bytes: int):
             total += len(chunk)
             yield bytes(chunk)
     except requests.RequestException:
+        _check_cancel(cancel_event)
         raise _MediaTransferInterrupted("媒体传输中断") from None
 
 
@@ -252,13 +274,17 @@ class MusicDownloader:
         "sky": ["jymaster", "jyeffect", "hires", "lossless", "exhigh", "standard"],
     }
 
-    def get_music_info(self, music_id: int, quality: str = "jymaster") -> MusicInfo:
+    def get_music_info(self, music_id: int, quality: str = "jymaster",
+                       cancel_event=None) -> MusicInfo:
         """获取音乐详细信息（音质无下载链接时自动降级重试）。"""
         chain = [quality] + self._QUALITY_FALLBACK.get(quality, [])
         last_err = ""
         for q in chain:
+            _check_cancel(cancel_event)
             try:
-                return self._get_music_info_once(music_id, q)
+                if cancel_event is None:
+                    return self._get_music_info_once(music_id, q)
+                return self._get_music_info_once(music_id, q, cancel_event=cancel_event)
             except DownloadException as e:
                 last_err = str(e)
                 # 只有「无链接」类错误才降级；VIP/付费/其他错误直接抛出
@@ -268,9 +294,10 @@ class MusicDownloader:
                     raise
         raise DownloadException(last_err or f"音乐ID {music_id} 无可用的下载链接")
 
-    def _get_music_info_once(self, music_id: int, quality: str) -> MusicInfo:
+    def _get_music_info_once(self, music_id: int, quality: str, cancel_event=None) -> MusicInfo:
         """获取音乐详细信息（单次尝试，不降级）。"""
         try:
+            _check_cancel(cancel_event)
             # 获取cookies：优先使用内存凭据，旧文件只在显式传入 cookie_file 时读取
             if self._cookie_string:
                 cookies = parse_cookie_string(self._cookie_string)
@@ -281,6 +308,7 @@ class MusicDownloader:
             
             # 获取音乐URL信息
             url_result = self.api.get_song_url(music_id, quality, cookies)
+            _check_cancel(cancel_event)
             if not url_result.get('data') or not url_result['data']:
                 raise DownloadException(f"无法获取音乐ID {music_id} 的播放链接")
             
@@ -296,11 +324,13 @@ class MusicDownloader:
             
             # 获取音乐详情
             song_detail = self.api.get_song_detail(music_id)
+            _check_cancel(cancel_event)
             if not song_detail or not song_detail.get('name'):
                 raise DownloadException(f"无法获取音乐ID {music_id} 的详细信息")
 
             # 获取歌词
             lyric_result = self.api.get_lyric(music_id, cookies)
+            _check_cancel(cancel_event)
             lyric = lyric_result.get('lrc', '') if lyric_result else ''
             tlyric = lyric_result.get('tlyric', '') if lyric_result else ''
             
@@ -327,6 +357,7 @@ class MusicDownloader:
             return music_info
             
         except APIException as e:
+            _check_cancel(cancel_event)
             raise DownloadException(f"API调用失败: {e}")
         except DownloadException:
             raise
@@ -334,19 +365,28 @@ class MusicDownloader:
             raise DownloadException(f"获取音乐信息时发生错误: {e}")
     
     def download_music_file(self, music_id: int, quality: str = "jymaster",
-                            include_cover: bool = True) -> DownloadResult:
+                            include_cover: bool = True, cancel_event=None) -> DownloadResult:
         """下载音乐文件到本地
         
         Args:
             music_id: 音乐ID
             quality: 音质等级
+            cancel_event: 可选 threading.Event，取消时保留已完成文件
             
         Returns:
             下载结果对象
         """
+        part_path = None
+        part_started = False
+        music_info = None
         try:
+            _check_cancel(cancel_event)
             # 获取音乐信息
-            music_info = self.get_music_info(music_id, quality)
+            if cancel_event is None:
+                music_info = self.get_music_info(music_id, quality)
+            else:
+                music_info = self.get_music_info(music_id, quality, cancel_event=cancel_event)
+            _check_cancel(cancel_event)
             
             # 生成文件名：带歌曲 ID，避免同名不同曲（原版/Live/Remix）互相覆盖
             filename = f"{music_info.artists} - {music_info.name}"
@@ -363,7 +403,7 @@ class MusicDownloader:
                 legacy_size = legacy_path.stat().st_size
                 if not music_info.file_size or legacy_size >= music_info.file_size:
                     if include_cover:
-                        self._ensure_cover_file(legacy_path, music_info)
+                        self._ensure_cover_file(legacy_path, music_info, cancel_event=cancel_event)
                     return DownloadResult(
                         success=True,
                         file_path=str(legacy_path),
@@ -377,7 +417,7 @@ class MusicDownloader:
                 actual_size = file_path.stat().st_size
                 if not music_info.file_size or actual_size >= music_info.file_size:
                     if include_cover:
-                        self._ensure_cover_file(file_path, music_info)
+                        self._ensure_cover_file(file_path, music_info, cancel_event=cancel_event)
                     return DownloadResult(
                         success=True,
                         file_path=str(file_path),
@@ -392,40 +432,53 @@ class MusicDownloader:
             response_limit = expected_size or MAX_AUDIO_BYTES
             for attempt in range(4):
                 try:
+                    _check_cancel(cancel_event)
                     total = 0
                     with _open_bounded_media_response(
                             music_info.download_url, timeout=(10, 30),
-                            max_bytes=response_limit) as response:
+                            max_bytes=response_limit, cancel_event=cancel_event) as response:
+                        _check_cancel(cancel_event)
                         with open(part_path, 'wb') as f:
-                            for chunk in _iter_bounded_media_chunks(response, response_limit):
+                            part_started = True
+                            for chunk in _iter_bounded_media_chunks(
+                                    response, response_limit, cancel_event=cancel_event):
+                                _check_cancel(cancel_event)
                                 total += len(chunk)
                                 f.write(chunk)
+                    _check_cancel(cancel_event)
                     if total == 0:
                         raise DownloadException("媒体服务返回空文件")
                     if expected_size and total != expected_size:
                         raise _IncompleteMediaTransfer("下载数据不完整")
                     part_path.replace(file_path)
+                    part_started = False
                     break
                 except (_MediaTransferInterrupted, _IncompleteMediaTransfer) as e:
-                    part_path.unlink(missing_ok=True)
+                    if part_started:
+                        part_path.unlink(missing_ok=True)
+                        part_started = False
+                    _check_cancel(cancel_event)
                     if attempt < 3:
-                        time.sleep(2 ** attempt)
+                        if cancel_event is None:
+                            time.sleep(2 ** attempt)
+                        else:
+                            cancel_event.wait(2 ** attempt)
+                            _check_cancel(cancel_event)
                     else:
                         raise DownloadException("下载失败（媒体传输多次中断或不完整）") from None
-                except DownloadException:
-                    part_path.unlink(missing_ok=True)
-                    raise
             else:
                 raise DownloadException("下载失败（媒体传输多次中断或不完整）") from None
 
             # 封面字节只下载一次：内嵌标签与独立封面文件共用
-            cover_bytes = (self._fetch_cover_bytes(music_info.pic_url)
+            _check_cancel(cancel_event)
+            cover_bytes = (self._fetch_cover_bytes(music_info.pic_url, cancel_event=cancel_event)
                            if include_cover else None)
 
             # 写入音乐标签
+            _check_cancel(cancel_event)
             self._write_music_tags(file_path, music_info, cover_bytes)
             if include_cover:
-                self._ensure_cover_file(file_path, music_info, cover_bytes)
+                self._ensure_cover_file(file_path, music_info, cover_bytes, cancel_event=cancel_event)
             
             return DownloadResult(
                 success=True,
@@ -434,6 +487,9 @@ class MusicDownloader:
                 music_info=music_info
             )
             
+        except _DownloadCancelled:
+            return DownloadResult(success=False, error_message="下载已取消",
+                                  music_info=music_info, cancelled=True)
         except DownloadException:
             raise
         except requests.RequestException as e:
@@ -446,29 +502,40 @@ class MusicDownloader:
                 success=False,
                 error_message=f"下载过程中发生错误: {e}"
             )
+        finally:
+            # 只清理本次已经打开写入的暂存文件，不动原有文件。
+            if part_started and part_path is not None:
+                part_path.unlink(missing_ok=True)
     
     
     
     
     @staticmethod
-    def _fetch_cover_bytes(pic_url: str) -> Optional[bytes]:
+    def _fetch_cover_bytes(pic_url: str, cancel_event=None) -> Optional[bytes]:
         """下载封面图片字节；失败返回 None（不影响主流程）。"""
+        _check_cancel(cancel_event)
         if not pic_url:
             return None
         try:
             body = bytearray()
             with _open_bounded_media_response(
-                    pic_url, timeout=(5, 10), max_bytes=MAX_COVER_BYTES) as response:
-                for chunk in _iter_bounded_media_chunks(response, MAX_COVER_BYTES):
+                    pic_url, timeout=(5, 10), max_bytes=MAX_COVER_BYTES,
+                    cancel_event=cancel_event) as response:
+                for chunk in _iter_bounded_media_chunks(
+                        response, MAX_COVER_BYTES, cancel_event=cancel_event):
                     body.extend(chunk)
             return bytes(body) or None
+        except _DownloadCancelled:
+            raise
         except Exception:
+            _check_cancel(cancel_event)
             return None
 
     @staticmethod
     def _ensure_cover_file(file_path: Path, music_info: MusicInfo,
-                           cover_bytes: Optional[bytes] = None) -> None:
+                           cover_bytes: Optional[bytes] = None, cancel_event=None) -> None:
         """把封面另存为与音频同名的图片文件（已存在则跳过，失败静默）。"""
+        _check_cancel(cancel_event)
         if not music_info.pic_url:
             return
         from urllib.parse import urlparse
@@ -479,7 +546,9 @@ class MusicDownloader:
         if cover_path.exists():
             return
         if cover_bytes is None:
-            cover_bytes = MusicDownloader._fetch_cover_bytes(music_info.pic_url)
+            cover_bytes = MusicDownloader._fetch_cover_bytes(music_info.pic_url,
+                                                             cancel_event=cancel_event)
+        _check_cancel(cancel_event)
         if not cover_bytes:
             return
         try:

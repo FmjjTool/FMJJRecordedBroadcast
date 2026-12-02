@@ -166,6 +166,11 @@ class _SlotRow(QWidget):
             self.bar.setValue(100)
         self._set_state("ok" if ok else "fail", "已完成" if ok else "失败")
 
+    def cancel(self):
+        if self.bar.maximum() == 0:
+            self.bar.setRange(0, 100)
+        self._set_state("idle", "已取消")
+
 
 class DownloadPanel(QFrame):
     """下载进度面板：单文件 IDM 分段模式 / 批量文件名槽位模式。
@@ -346,6 +351,14 @@ class DownloadPanel(QFrame):
                 post_to_main(lambda: self._row_finish(slot, ok))
         self._refresh_batch_head(done, total)
 
+    def _on_cancelled(self, name: str):
+        """释放取消歌曲的槽位，保留已完成计数。"""
+        with self._lock:
+            slot = self._slot_by_name.pop(name, None)
+            if slot is not None:
+                self._free_slots.append(slot)
+                post_to_main(lambda: self._row_cancelled(slot))
+
     def _on_skip(self, name: str):
         with self._lock:
             self._done_cnt += 1
@@ -453,6 +466,10 @@ class DownloadPanel(QFrame):
     def _row_finish(self, slot: int, ok: bool):
         if 0 <= slot < len(self._rows):
             self._rows[slot].finish(ok)
+
+    def _row_cancelled(self, slot: int):
+        if 0 <= slot < len(self._rows):
+            self._rows[slot].cancel()
 
     def _single_started(self, name: str):
         self._single_name_label.set_full_text(f"{name}")
