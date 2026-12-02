@@ -813,55 +813,259 @@ def _safe_filename(text: str, limit: int = 40) -> str:
 
 
 def export_results_xlsx(event: OfflineEvent, results: list[VideoResult],
-                        target: Path | str | None = None) -> Path:
-    """导出当前结果为 Excel，默认写到 导出目录/线下现场视频/。"""
-    from openpyxl import Workbook
-    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
-    from openpyxl.utils import get_column_letter
+                        target: Path | str | None = None, *, output=None,
+                        checkpoint=None, is_cancelled=None) -> Path:
+    """导出已过滤的 Excel；限额与 120 秒期限在可合作检查点执行。"""
+    workbook = capability = temporary = None
+    returning = False
+    try:
+        deadline = time.monotonic() + 120.0
+        from urllib.parse import urlsplit
+        import secrets
+        import unicodedata
 
-    if target is None:
-        out_dir = get_export_dir() / "线下现场视频"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        target = out_dir / f"封茗囧菌_线下现场视频_{event.date}_{_safe_filename(event.name)}_{stamp}.xlsx"
-    path = Path(target)
-    path.parent.mkdir(parents=True, exist_ok=True)
+        from toolbox.config_manager import get_export_dir_readonly
+        from toolbox.export_output import ExportOutputs, save_workbook
+        from toolbox.output_privacy import clean_text, json_bytes
 
-    wb = Workbook()
-    ws = wb.active
-    ws.title = "视频清单"
-    headers = ["日期", "活动", "城市", "平台", "类别", "标题", "作者", "时长",
-               "发布日期", "匹配依据", "备注", "推荐", "链接"]
-    ws.append(headers)
-    header_fill = PatternFill("solid", fgColor="1F4E79")
-    header_font = Font(color="FFFFFF", bold=True)
-    thin = Side(style="thin", color="D9D9D9")
-    border = Border(left=thin, right=thin, top=thin, bottom=thin)
-    for cell in ws[1]:
-        cell.fill = header_fill
-        cell.font = header_font
-        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    for r in results:
-        ws.append([
-            event.date, event.name, _clean_city(event.city, event.province),
-            r.platform, r.kind, r.title, r.author, r.duration_text,
-            (r.publish_time or "")[:10], "；".join(r.reasons), r.note,
-            "推荐" if r.recommended else "", r.url,
-        ])
-    widths = {"A": 11, "B": 38, "C": 9, "D": 15, "E": 10, "F": 55, "G": 16,
-              "H": 9, "I": 11, "J": 38, "K": 30, "L": 7, "M": 45}
-    for col, w in widths.items():
-        ws.column_dimensions[col].width = w
-    for row in ws.iter_rows(min_row=2, max_row=ws.max_row, max_col=len(headers)):
-        for cell in row:
-            cell.border = border
-            cell.alignment = Alignment(wrap_text=True, vertical="top")
-        link_cell = row[-1]
-        if link_cell.value:
-            link_cell.hyperlink = link_cell.value
-            link_cell.font = Font(color="0563C1", underline="single")
-    ws.freeze_panes = "A2"
-    ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{ws.max_row}"
-    ws.row_dimensions[1].height = 28
-    wb.save(path)
-    return path
+        def refuse():
+            raise ValueError() from None
+
+        if ((checkpoint is not None and not callable(checkpoint))
+                or (is_cancelled is not None and not callable(is_cancelled))
+                or (output is not None and type(output) is not ExportOutputs)):
+            refuse()
+
+        def check():
+            if time.monotonic() >= deadline:
+                refuse()
+            if checkpoint is not None:
+                checkpoint()
+            if is_cancelled is not None:
+                cancelled = is_cancelled()
+                if type(cancelled) is not bool or cancelled:
+                    refuse()
+            if time.monotonic() >= deadline:
+                refuse()
+
+        maximum = 8 * 1024 * 1024
+        raw_size = clean_size = final_size = 0
+
+        def valid_string(value):
+            if type(value) is not str or len(value) > 32767:
+                refuse()
+            if len(value.encode("utf-16-le")) // 2 > 32767:
+                refuse()
+            if any((ord(char) < 32 and char not in "\t\r\n")
+                   or 0xD800 <= ord(char) <= 0xDFFF
+                   or ord(char) in (0xFFFE, 0xFFFF) for char in value):
+                refuse()
+            return len(value.encode("utf-8"))
+
+        def terminal(value):
+            check()
+            valid_string(value)
+            value = json.loads(json_bytes(clean_text(value)))
+            valid_string(value)
+            check()
+            return value
+
+        def text(value):
+            nonlocal raw_size, clean_size
+            raw_size += valid_string(value)
+            if raw_size > maximum:
+                refuse()
+            value = terminal(value)
+            clean_size += valid_string(value)
+            if clean_size > maximum:
+                refuse()
+            return value
+
+        def final_row(values):
+            nonlocal final_size
+            safe = [terminal(value) for value in values]
+            final_size += sum(valid_string(value) for value in safe)
+            if final_size > maximum:
+                refuse()
+            # Guard assembly across quoted cell boundaries too.
+            checked = json.loads(json_bytes(safe))
+            if checked != safe:
+                refuse()
+            return safe
+
+        def hyperlink(original, cleaned):
+            if original != cleaned or not cleaned or any(
+                    char.isspace() or unicodedata.category(char) in ("Cc", "Cf")
+                    for char in cleaned):
+                return None
+            parsed = urlsplit(cleaned)
+            if (parsed.scheme.lower() != "https" or not parsed.hostname
+                    or parsed.username is not None or parsed.password is not None
+                    or parsed.fragment or "\\" in cleaned):
+                return None
+            parsed.port  # Validate an explicitly supplied port before publication.
+            return cleaned
+
+        check()
+        if (type(event) is not OfflineEvent or type(results) not in (list, tuple)
+                or len(results) > 10000):
+            refuse()
+        sources = tuple(results)
+        date, name, city, province = (text(getattr(event, key))
+                                     for key in ("date", "name", "city", "province"))
+        city = terminal(_clean_city(city, province))
+        recommended = terminal("推荐")
+        headers = final_row(["日期", "活动", "城市", "平台", "类别", "标题", "作者", "时长",
+                             "发布日期", "匹配依据", "备注", "推荐", "链接"])
+        sheet_title = terminal("视频清单")
+        if sheet_title != "视频清单":
+            refuse()
+        rows, links = [], []
+        for source in sources:
+            check()
+            if type(source) is not VideoResult:
+                refuse()
+            fields = tuple(getattr(source, key) for key in
+                           ("platform", "kind", "title", "author", "duration_text",
+                            "publish_time", "note", "url", "reasons", "recommended"))
+            if type(fields[8]) not in (list, tuple) or len(fields[8]) > 256:
+                refuse()
+            reasons = tuple(fields[8])
+            if type(fields[9]) is not bool:
+                refuse()
+            reason_units = max(0, len(reasons) - 1)
+            for value in reasons:
+                valid_string(value)
+                reason_units += len(value.encode("utf-16-le")) // 2
+            if reason_units > 32767:
+                refuse()
+            platform, kind, title, author, duration, published, note, url = (
+                text(value) for value in fields[:8])
+            reason_values = [text(value) for value in reasons]
+            if sum(len(value.encode("utf-16-le")) // 2 for value in reason_values) + max(0, len(reason_values) - 1) > 32767:
+                refuse()
+            reasons_text = terminal("；".join(reason_values))
+            published = terminal(published[:10])
+            row = final_row([date, name, city, platform, kind, title, author, duration,
+                             published, reasons_text, note, recommended if fields[9] else "", url])
+            rows.append(row)
+            links.append(hyperlink(fields[7], row[-1]))
+
+        default_path = target is None
+        if default_path:
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            filename = f"封茗囧菌_线下现场视频_{date}_{_safe_filename(name)}_{stamp}.xlsx"
+            # Changing an assembled name can alter its extension or hierarchy.
+            if terminal(filename) != filename:
+                refuse()
+            requested_path = get_export_dir_readonly() / "线下现场视频" / filename
+        else:
+            if type(target) not in (str, type(Path())):
+                refuse()
+            if type(target) is str:
+                valid_string(target)
+            requested_path = Path(target)
+        path = requested_path.absolute()
+        path_text = str(path)
+        if terminal(path_text) != path_text:
+            refuse()
+
+        check()
+        if output is None:
+            root = path.parent
+            while not root.exists():
+                check()
+                root = root.parent
+            capability = ExportOutputs(
+                (root,), workspace=root,
+                open_output=lambda value: open(value, "xb", buffering=0),
+                checkpoint=check, max_total_bytes=32 * 1024 * 1024,
+                max_file_bytes=32 * 1024 * 1024,
+            )
+        else:
+            capability = output
+        capability.checkpoint()
+        capability.path(path, missing=True)
+        if default_path and path.exists():
+            refuse()
+        capability.mkdir(path.parent)
+        temporary = path.with_name("." + secrets.token_hex(12) + ".xlsx")
+        check()
+
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+        from openpyxl.utils import get_column_letter
+
+        workbook = Workbook()
+        # Do not leak the engine's default creator or local metadata timestamps.
+        for key in ("creator", "lastModifiedBy", "title", "subject", "description",
+                    "keywords", "category", "contentStatus", "identifier", "language",
+                    "version", "revision", "created", "modified", "lastPrinted"):
+            setattr(workbook.properties, key, None)
+        # QualifiedDateTime serializes None incorrectly in supported openpyxl.
+        # Scope omission to this workbook, leaving library/global classes intact.
+        workbook.properties.__elements__ = tuple(
+            key for key in workbook.properties.__elements__
+            if key not in ("created", "modified"))
+        ws = workbook.active
+        ws.title = sheet_title
+        ws.append(headers)
+        header_fill = PatternFill("solid", fgColor="1F4E79")
+        header_font = Font(color="FFFFFF", bold=True)
+        thin = Side(style="thin", color="D9D9D9")
+        border = Border(left=thin, right=thin, top=thin, bottom=thin)
+        for cell in ws[1]:
+            cell.data_type = "s"
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        for values in rows:
+            check()
+            ws.append(values)
+        widths = {"A": 11, "B": 38, "C": 9, "D": 15, "E": 10, "F": 55, "G": 16,
+                  "H": 9, "I": 11, "J": 38, "K": 30, "L": 7, "M": 45}
+        for col, width in widths.items():
+            ws.column_dimensions[col].width = width
+        for index, row in enumerate(ws.iter_rows(min_row=2, max_row=ws.max_row, max_col=len(headers))):
+            check()
+            for cell in row:
+                cell.data_type = "s"
+                cell.hyperlink = None
+                cell.border = border
+                cell.alignment = Alignment(wrap_text=True, vertical="top")
+            if links[index] is not None:
+                row[-1].hyperlink = links[index]
+                row[-1].font = Font(color="0563C1", underline="single")
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{ws.max_row}"
+        ws.row_dimensions[1].height = 28
+        check()
+        with capability.open(temporary, max_bytes=32 * 1024 * 1024) as stream:
+            save_workbook(workbook, stream, check,
+                          max_expanded_bytes=64 * 1024 * 1024,
+                          max_entry_bytes=32 * 1024 * 1024, max_entries=4096)
+        check()
+        capability.checkpoint()
+        if default_path and path.exists():
+            refuse()
+        capability.replace(temporary, path, overwrite=not default_path)
+        check()
+        capability.finish()
+        check()
+        temporary = None
+        returning = True
+        return requested_path
+    except BaseException:
+        raise ValueError() from None
+    finally:
+        try:
+            try:
+                if workbook is not None:
+                    workbook.close()
+            finally:
+                if capability is not None and temporary is not None:
+                    capability.remove_owned(temporary)
+            if returning:
+                check()
+        except BaseException:
+            raise ValueError() from None
