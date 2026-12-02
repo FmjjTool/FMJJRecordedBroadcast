@@ -314,8 +314,10 @@ class LauncherPage(BasePage):
         self.app.toast("已链接软件进程树已全部终止", "success")
 
     def shutdown(self):
-        """软件退出：跟随进程树的软件整树一并关闭（父关子关）。"""
+        """软件退出：取消图标任务并跟随进程树关闭已链接软件。"""
+        self.on_unload()
         self._stop_all_linked_silent()
+        super().shutdown()
 
     def has_active_tasks(self):
         # 已启动的软件由主程序持有，销毁启动器界面不能顺带杀掉它们。
@@ -542,11 +544,6 @@ class LauncherPage(BasePage):
             cancelled.set()
         self._icon_events.clear()
         super().on_unload()
-
-    def shutdown(self):
-        self.on_unload()
-        self._stop_all_linked_silent()
-        super().shutdown()
 
     def _on_item_change(self, idx, key, value):
         if 0 <= idx < len(self.items):
