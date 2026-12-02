@@ -498,45 +498,72 @@ class QuarkClient:
             "Accept": "*/*",
         }
 
-    def mkdir(self, parent_fid: str, name: str) -> str:
-        """建目录；同名已存在时返回已有 fid。"""
-        payload = self._request("POST", "/file", body={
-            "pdir_fid": parent_fid or "0",
-            "file_name": name,
-            "dir_path": "",
-            "dir_init_lock": False,
-        })
-        data = payload.get("data") or {}
-        fid = str(data.get("fid") or "")
-        if fid:
+    def _directory_child(self, parent_fid: str, name: str, *,
+                         ancestors=(), create: bool = False,
+                         allow_missing: bool = False) -> str | None:
+        """同名项须唯一且为目录；创建响应须由只读列表确认。"""
+        self.session.check_active()
+        parent_fid = self._list_id(parent_fid)
+        if (not isinstance(name, str) or not 0 < len(name) <= 255
+                or name in ('.', '..') or '/' in name or '\\' in name
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)):
+            raise QuarkError(-1, '目标目录名称异常，已停止')
+        forbidden = {'0', parent_fid, *ancestors}
+
+        def selected(matches) -> str:
+            if len(matches) != 1 or matches[0]['dir'] is not True:
+                raise QuarkError(-1, '目标目录不唯一或类型不符，已停止')
+            fid = self._list_id(matches[0]['fid'])
+            if fid in forbidden:
+                raise QuarkError(-1, '目标目录标识与路径不符，已停止')
             return fid
-        for item in self.list_dir(parent_fid):
-            if item.get("dir") and item.get("file_name") == name:
-                return str(item.get("fid") or "")
-        raise QuarkError(-1, f"创建目录失败：{name}", "/file")
+
+        matches = [item for item in self.list_dir(parent_fid)
+                   if item['file_name'] == name]
+        self.session.check_active()
+        if matches:
+            return selected(matches)
+        if not create:
+            if allow_missing:
+                return None
+            raise QuarkError(-1, '原目标目录未确认，已保留断点并停止')
+        payload = self._request('POST', '/file', body={
+            'pdir_fid': parent_fid, 'file_name': name,
+            'dir_path': '', 'dir_init_lock': False,
+        }, retries=0)
+        self.session.check_active()
+        data = payload.get('data')
+        if not isinstance(data, dict):
+            raise QuarkError(-1, '创建目录响应结构异常，已停止', '/file')
+        fid = self._list_id(data.get('fid'))
+        if fid in forbidden:
+            raise QuarkError(-1, '创建目录标识与路径不符，已停止', '/file')
+        matches = [item for item in self.list_dir(parent_fid)
+                   if item['file_name'] == name]
+        self.session.check_active()
+        if selected(matches) != fid:
+            raise QuarkError(-1, '创建目录回执尚未确认，已停止', '/file')
+        return fid
+
+    def mkdir(self, parent_fid: str, name: str) -> str:
+        """确认已有唯一同名目录；缺失时只创建一次并核对回执。"""
+        return self._directory_child(parent_fid, name, create=True)
 
     def ensure_dir(self, remote_dir: str) -> str:
         """把 `备份/2026` 这类相对路径逐级建好，返回最深一级的 fid。"""
+        self.session.check_active()
         remote_dir = checked_remote_dir(remote_dir or '')
         if not remote_dir:
             return "0"
-        if remote_dir in self._dir_cache:
-            return self._dir_cache[remote_dir]
         fid = "0"
-        walked = []
-        for part in [p for p in remote_dir.split("/") if p.strip()]:
+        walked, resolved, ancestors = [], {}, {'0'}
+        for part in remote_dir.split('/'):
             walked.append(part)
-            key = "/".join(walked)
-            if key in self._dir_cache:
-                fid = self._dir_cache[key]
-                continue
-            existing = ""
-            for item in self.list_dir(fid):
-                if item.get("dir") and item.get("file_name") == part:
-                    existing = str(item.get("fid") or "")
-                    break
-            fid = existing or self.mkdir(fid, part)
-            self._dir_cache[key] = fid
+            fid = self._directory_child(fid, part, ancestors=ancestors, create=True)
+            ancestors.add(fid)
+            resolved['/'.join(walked)] = fid
+        self.session.check_active()
+        self._dir_cache.update(resolved)
         return fid
 
     def list_names(self, remote_dir: str) -> dict[str, int]:
@@ -548,20 +575,27 @@ class QuarkClient:
 
         覆盖旧版本时要拿到云端那一份的 fid，光有大小不够。
         """
+        self.session.check_active()
         remote_dir = checked_remote_dir(remote_dir or '')
-        if remote_dir in self._name_cache:
-            return self._name_cache[remote_dir]
-        fid = self.ensure_dir(remote_dir)
+        fid, ancestors = '0', {'0'}
+        for name in remote_dir.split('/') if remote_dir else ():
+            fid = self._directory_child(fid, name, ancestors=ancestors, allow_missing=True)
+            if fid is None:
+                return {}
+            ancestors.add(fid)
         index: dict[str, dict] = {}
-        for item in self.list_dir(fid):
-            if item.get("dir"):
+        items = self.list_dir(fid)
+        self.session.check_active()
+        names = set()
+        for item in items:
+            name = item['file_name']
+            if name in names:
+                raise QuarkError(-1, '目标目录含同名条目，已停止建立索引')
+            names.add(name)
+            if item['dir']:
                 continue
-            try:
-                size = int(item.get("size") or 0)
-            except (TypeError, ValueError):
-                size = 0
-            index[str(item.get("file_name"))] = {
-                "fid": str(item.get("fid") or ""), "size": size}
+            index[name] = {'fid': item['fid'], 'size': item['size']}
+        self.session.check_active()
         self._name_cache[remote_dir] = index
         return index
 
@@ -717,13 +751,14 @@ class QuarkClient:
 
     def _pds_resume_parent(self, remote_dir: str, expected: str) -> str:
         """续传只读定位原目录，目录缺失/歧义不重新创建。"""
+        self.session.check_active()
+        remote_dir, expected = checked_remote_dir(remote_dir), self._list_id(expected)
         fid = '0'
+        ancestors = {'0'}
         for name in remote_dir.split('/') if remote_dir else ():
-            matches = [item for item in self.list_dir(fid)
-                       if item.get('dir') is True and item.get('file_name') == name]
-            if len(matches) != 1:
-                raise QuarkError(-1, 'PDS 原目标目录未确认，已保留断点并停止')
-            fid = self._pds_id(matches[0].get('fid'))
+            fid = self._directory_child(fid, name, ancestors=ancestors)
+            ancestors.add(fid)
+        self.session.check_active()
         if fid != expected:
             raise QuarkError(-1, 'PDS 原目标目录已变化，已保留断点并停止')
         return fid
@@ -931,6 +966,9 @@ class QuarkClient:
 
         if not pre:
             phase = 'initializing'
+            _persist()
+            # 建目录也可能结果不明；先保存意图，禁止下次自动重建。
+            parent_fid = self.ensure_dir(remote_dir)
             _persist()
             pre = self._pre_pds(path, parent_fid, size, md5, sha1)
             phase = 'upload'
@@ -1542,13 +1580,14 @@ class QuarkClient:
 
     def _web_resume_parent(self, remote_dir: str, expected: str) -> str:
         """已存在任务仅只读找原目录，不能在目录缺失时创建新目录。"""
+        self.session.check_active()
+        remote_dir, expected = checked_remote_dir(remote_dir), self._list_id(expected)
         fid = '0'
+        ancestors = {'0'}
         for name in remote_dir.split('/') if remote_dir else ():
-            matches = [item for item in self.list_dir(fid)
-                       if item['dir'] is True and item['file_name'] == name]
-            if len(matches) != 1:
-                raise QuarkError(-1, '网页上传原目标目录未确认，已保留断点并停止')
-            fid = self._list_id(matches[0]['fid'])
+            fid = self._directory_child(fid, name, ancestors=ancestors)
+            ancestors.add(fid)
+        self.session.check_active()
         if fid != expected:
             raise QuarkError(-1, '网页上传原目标目录已变化，已保留断点并停止')
         return fid
@@ -1707,7 +1746,7 @@ class QuarkClient:
             self._checked_pds_state(saved, path, size, md5, sha1, remote_dir)
             parent_fid = self._pds_resume_parent(remote_dir, saved['parent_fid'])
         else:
-            parent_fid = self.ensure_dir(remote_dir)
+            parent_fid = '' if use_pds else self.ensure_dir(remote_dir)
 
         # 客户端 PDS 通路优先：批量预签名 + 断点续传，比网页五步少往返。
         # 旧票据（无 kind）留在旧通路续传，避免中途换协议；

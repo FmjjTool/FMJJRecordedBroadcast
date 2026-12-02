@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -27,7 +28,8 @@ from pathlib import Path
 
 import requests
 from toolbox.netdisk_http import (NetdiskSession, PageGuard, upload_guard,
-                                 validate_remote_dir as checked_remote_dir)
+                                 validate_remote_dir as checked_remote_dir,
+                                 validate_upload_source, bind_resume)
 from urllib3.filepost import encode_multipart_formdata
 
 from toolbox.netdisk_progress import UploadProgress
@@ -90,24 +92,39 @@ class BaiduParseChangedError(BaiduError):
 
 
 def file_digests(path: Path, block_size: int = BLOCK_SIZE, check=None) -> tuple[str, list[str]]:
-    """一次读完同时算：整文件 md5 + 每 4 MB 块的 md5 列表。
-
-    - 整文件 md5 给状态库做「内容是否变化」判断
-    - 块 md5 列表是百度 `block_list` 的口径（大文件必须按块给）
-    3 GB 视频只读一遍盘，不做二次遍历。
-    """
-    whole = hashlib.md5()
-    blocks: list[str] = []
-    with open(path, "rb") as handle:
+    """实际读取整文件和分块摘要；读取期间的身份或文件变化均拒绝。"""
+    if type(block_size) is not int or not 0 < block_size <= BLOCK_SIZE:
+        raise BaiduError(-1, '摘要分块大小无效')
+    path, before = validate_upload_source(path)
+    def stamp(info):
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    if check is not None:
+        check()
+    whole, blocks, count = hashlib.md5(), [], 0
+    with open(path, 'rb') as handle:
+        opened = os.fstat(handle.fileno())
+        # Windows 的 stat/fstat 可能使用不同 ctime 口径，分别前后比较。
+        if stamp(opened)[:-1] != stamp(before)[:-1]:
+            raise BaiduError(-1, '摘要读取前文件变化，已停止')
         while True:
             if check is not None:
                 check()
             chunk = handle.read(block_size)
             if not chunk:
                 break
+            count += len(chunk)
+            if count > before.st_size:
+                raise BaiduError(-1, '摘要读取期间文件变化，已停止')
             whole.update(chunk)
             blocks.append(hashlib.md5(chunk).hexdigest())
-    return whole.hexdigest(), (blocks or [hashlib.md5(b"").hexdigest()])
+        after_handle = os.fstat(handle.fileno())
+    if check is not None:
+        check()
+    _path, after = validate_upload_source(path)
+    if (count != before.st_size or stamp(opened) != stamp(after_handle)
+            or stamp(before) != stamp(after)):
+        raise BaiduError(-1, '摘要读取期间文件变化，已停止')
+    return whole.hexdigest(), blocks
 
 
 class BaiduClient:
@@ -134,7 +151,7 @@ class BaiduClient:
         self._pcs_index = 0
         self._dir_cache: dict[str, str] = {"": "/", "/": "/"}
         self._index_cache: dict[str, dict] = {}
-        # (路径, 大小, mtime) → (整文件 md5, 4MB 块 md5 列表)
+        # 保留旧实例属性；摘要校验不再读取该缓存。
         self._digest_cache: dict[tuple, tuple[str, list[str]]] = {}
 
     def digest(self, path) -> tuple[str, str]:
@@ -143,12 +160,11 @@ class BaiduClient:
         return md5, blocks[0]
 
     def _digests(self, path) -> tuple[str, list[str]]:
-        p = Path(path)
-        stat = p.stat()
-        key = (str(p), stat.st_size, stat.st_mtime)
-        if key not in self._digest_cache:
-            self._digest_cache[key] = file_digests(p, check=self.session.check_active)
-        return self._digest_cache[key]
+        # path/size/mtime 相同不能证明内容没变；缓存不得决定续传身份。
+        self.session.check_active()
+        result = file_digests(Path(path), check=self.session.check_active)
+        self.session.check_active()
+        return result
 
     # ==================== 基础 ====================
 
@@ -343,49 +359,78 @@ class BaiduClient:
             "Accept": "*/*",
         }
 
+    def _directory_item(self, parent: str, name: str) -> dict | None:
+        """完整读取父目录；同名文件、重复目录或身份冲突不得选第一个。"""
+        self.session.check_active()
+        target = parent.rstrip('/') + '/' + name
+        items = self.list_dir(parent)
+        matches = [item for item in items
+                   if item['server_filename'] == name or item['path'] == target]
+        if not matches:
+            return None
+        if len(matches) != 1 or matches[0]['isdir'] != 1:
+            raise BaiduError(-1, '云端目录缺失、歧义或同名文件冲突，已停止')
+        return matches[0]
+
+    def _resolve_parent(self, remote_dir: str, *, create: bool = False,
+                        missing_ok: bool = False) -> tuple[str, str] | None:
+        """从根重新解析，不信目录缓存；恢复模式绝不创建替代目录。"""
+        remote_dir = checked_remote_dir(remote_dir)
+        parent, parent_id, seen = '/', '0', {'0'}
+        for name in remote_dir.split('/') if remote_dir else []:
+            self.session.check_active()
+            target = parent.rstrip('/') + '/' + name
+            item = self._directory_item(parent, name)
+            if item is None:
+                if not create:
+                    if missing_ok:
+                        self.session.check_active()
+                        return None
+                    raise BaiduError(-1, '原上传目录已不存在，断点已保留并停止')
+                response = self.session.post(f'{BASE}/api/create', data={
+                    'path': target, 'isdir': 1, 'block_list': '[]',
+                    'bdstoken': self.bdstoken, **self._common()}, timeout=TIMEOUT)
+                data = self._json(response, '/api/create')
+                if type(data.get('errno')) is not int or data['errno'] not in (0, -8):
+                    raise BaiduError(-1, '建目录结果未确认，已停止')
+                receipt_id = ''
+                if data['errno'] == 0:
+                    receipt_id = self._fsid(data.get('fs_id'))
+                    if (not receipt_id or data.get('path') != target
+                            or type(data.get('isdir')) is not int or data['isdir'] != 1):
+                        raise BaiduError(-1, '建目录回执未绑定目标，已停止')
+                item = self._directory_item(parent, name)
+                if item is None or (receipt_id and self._fsid(item['fs_id']) != receipt_id):
+                    raise BaiduError(-1, '新建目录身份未确认，已停止')
+            parent_id = self._fsid(item['fs_id'])
+            if not parent_id or parent_id in seen:
+                raise BaiduError(-1, '云端目录身份冲突，已停止')
+            seen.add(parent_id)
+            parent = target
+        self.session.check_active()
+        return parent, parent_id
+
     def list_index(self, remote_dir: str) -> dict[str, dict]:
-        """`文件名 → {fid: 路径, size}`（百度按路径删除，fid 直接放路径）。"""
+        """只读解析当前目录；缺失为空，歧义/错误拒绝，不创建目录。"""
         remote_dir = checked_remote_dir(remote_dir or '')
-        if remote_dir in self._index_cache:
-            return self._index_cache[remote_dir]
-        path = "/" + remote_dir if remote_dir else "/"
-        index: dict[str, dict] = {}
-        try:
-            items = self.list_dir(path)
-        except BaiduError as exc:
-            if int(exc.errno or 0) == -9:      # 目录还不存在，等价于空目录
-                self._index_cache[remote_dir] = index
-                return index
-            raise
-        for item in items:
-            if item["isdir"] == 1:
+        resolved = self._resolve_parent(remote_dir, missing_ok=True)
+        if resolved is None:
+            return {}
+        index, names = {}, set()
+        for item in self.list_dir(resolved[0]):
+            name = item['server_filename']
+            if name in names:
+                raise BaiduError(-1, '云端同名文件歧义，已停止')
+            names.add(name)
+            if item['isdir'] == 1:
                 continue
-            index[item["server_filename"]] = {
-                "fid": item["path"],
-                "size": item["size"],
-            }
-        self._index_cache[remote_dir] = index
+            index[name] = {'fid': item['path'], 'size': item['size']}
+        self.session.check_active()
         return index
 
     def ensure_dir(self, remote_dir: str) -> str:
-        """逐级建目录，返回最终路径（百度用路径而不是 fid）。"""
-        remote_dir = checked_remote_dir(remote_dir or '')
-        if not remote_dir:
-            return "/"
-        current = ""
-        for part in [p for p in remote_dir.split("/") if p.strip()]:
-            current = f"{current}/{part}"
-            if current in self._dir_cache:
-                continue
-            resp = self.session.post(f"{BASE}/api/create", data={
-                "path": current, "isdir": 1, "block_list": "[]",
-                "bdstoken": self.bdstoken, **self._common()}, timeout=TIMEOUT)
-            data = self._json(resp, "/api/create")
-            # errno -8 = 目录已存在
-            if type(data.get('errno')) is not int or data['errno'] not in (0, -8):
-                raise BaiduError(-1, '建目录失败')
-            self._dir_cache[current] = current
-        return "/" + remote_dir
+        """逐级确认唯一目录；创建回执与当前列表身份必须一致。"""
+        return self._resolve_parent(checked_remote_dir(remote_dir or ''), create=True)[0]
 
     def delete_files(self, fids: list[str]) -> bool:
         """按路径删到回收站（引擎传入的是 list_index 给的路径）。"""
@@ -434,6 +479,72 @@ class BaiduClient:
                 return
         raise BaiduError(-1, '上传文件身份或大小未确认，断点已保留，须人工核对')
 
+    def _checked_upload_state(self, saved: dict, path: Path, size: int,
+                              file_md5: str, remote_dir: str) -> dict:
+        fields = {'schema', 'md5', 'size', 'remote_path', 'parent_path', 'parent_fs_id',
+                  'uploadid', 'done', 'parts', 'phase', 'receipt', 'instant', '_identity'}
+        parent = '/' + remote_dir if remote_dir else '/'
+        target = parent.rstrip('/') + '/' + path.name
+        total = -(-size // BLOCK_SIZE)
+        if not isinstance(saved, dict) or set(saved) != fields:
+            raise BaiduError(-1, '上传断点缺少绑定或结构无效，已保留并停止')
+        parts, done, task = saved['parts'], saved['done'], saved['uploadid']
+        phase, parent_id = saved['phase'], saved['parent_fs_id']
+        valid_parent_id = (parent_id == '0' if not remote_dir else
+                           bool(self._fsid(parent_id)) and self._fsid(parent_id) == parent_id)
+        if (type(saved['schema']) is not int or saved['schema'] != 1
+                or saved['_identity'] != self.session.identity
+                or saved['md5'] != file_md5 or type(saved['size']) is not int
+                or saved['size'] != size or saved['remote_path'] != target
+                or saved['parent_path'] != parent
+                or not isinstance(parent_id, str)
+                or not valid_parent_id
+                or phase not in ('upload', 'confirm')
+                or not isinstance(task, str) or len(task) > 4096
+                or (phase == 'upload' and not task)
+                or any(ord(c) < 32 or ord(c) == 127 for c in task)
+                or type(done) is not int or not 0 <= done <= total
+                or not isinstance(parts, list) or len(parts) > total
+                or any(type(x) is not int or not 0 <= x < total for x in parts)
+                or len(set(parts)) != len(parts) or type(saved['instant']) is not bool):
+            raise BaiduError(-1, '上传断点与文件、目录或身份不符，已保留并停止')
+        completed = set(parts)
+        prefix = 0
+        while prefix in completed:
+            prefix += 1
+        if done != prefix:
+            raise BaiduError(-1, '上传断点分片进度不一致，已保留并停止')
+        if phase == 'upload':
+            if saved['instant'] or saved['receipt'] != {}:
+                raise BaiduError(-1, '上传断点阶段不一致，已保留并停止')
+        else:
+            instant = saved['instant']
+            if ((not instant and done != total) or (instant and (done or completed))
+                    or not isinstance(saved['receipt'], dict)
+                    or set(saved['receipt']) != {'path', 'fs_id'}):
+                raise BaiduError(-1, '上传断点完成状态不一致，已保留并停止')
+            self._completion_receipt(target, saved['receipt'])
+        return saved
+
+    def validate_upload_resume(self, path, remote_dir: str, *, resume) -> bool:
+        """引擎去重前的纯本地预检；不访问云端、不保存或清除记录。"""
+        self.session.check_active()
+        remote_dir = checked_remote_dir(remote_dir or '')
+        path, info = validate_upload_source(path)
+        resume = bind_resume(resume, self.session)
+        saved = resume.load()
+        if not saved:
+            return False
+        file_md5, _blocks = self._digests(path)
+        self._checked_upload_state(saved, path, info.st_size, file_md5, remote_dir)
+        self.session.check_active()
+        return True
+
+    def _resume_parent(self, saved: dict, remote_dir: str) -> None:
+        actual = self._resolve_parent(remote_dir)
+        if actual != (saved['parent_path'], saved['parent_fs_id']):
+            raise BaiduError(-1, '原上传目录身份已变化，断点已保留并停止')
+
     @upload_guard
     def upload_file(self, local_path, remote_dir: str, on_progress=None,
                     on_stage=None, hashes=None, resume=None) -> dict:
@@ -453,52 +564,40 @@ class BaiduClient:
             on_stage("hash", path.name, size)
         file_md5, blocks = self._digests(path)
 
+        if hashes is not None and (not isinstance(hashes, (tuple, list))
+                                   or tuple(hashes) != (file_md5, blocks[0])):
+            raise BaiduError(-1, '上传摘要与当前文件不符，已停止')
         saved = resume.load() if resume is not None else {}
-        uploadid = ""
-        done = 0
-        completed: set[int] = set()
-        phase, receipt, instant = 'upload', {}, False
-        total_parts = max(1, -(-size // BLOCK_SIZE))
+        uploadid, done, completed = '', 0, set()
+        phase, receipt, instant = 'initializing', {}, False
+        parent_path = '/' + remote_dir if remote_dir else '/'
+        parent_fs_id = ''
+        total_parts = -(-size // BLOCK_SIZE)
         if saved:
-            parts, done, uploadid = saved.get('parts'), saved.get('done'), saved.get('uploadid')
-            phase = saved.get('phase')
-            if (saved.get('md5') != file_md5 or type(saved.get('size')) is not int
-                    or saved['size'] != size or saved.get('remote_path') != remote_path
-                    or phase not in ('upload', 'confirm')
-                    or not isinstance(uploadid, str) or len(uploadid) > 4096
-                    or (phase == 'upload' and not uploadid)
-                    or any(ord(c) < 32 or ord(c) == 127 for c in uploadid)
-                    or type(done) is not int or not 0 <= done <= total_parts
-                    or not isinstance(parts, list) or len(parts) > total_parts
-                    or any(type(x) is not int or not 0 <= x < total_parts for x in parts)
-                    or len(set(parts)) != len(parts)):
-                raise BaiduError(-1, '上传断点与文件或目标不符，已保留并停止')
-            completed = set(parts)
-            prefix = 0
-            while prefix in completed:
-                prefix += 1
-            if done != prefix:
-                raise BaiduError(-1, '上传断点分片进度不一致，已保留并停止')
-            if phase == 'confirm':
-                receipt, instant = saved.get('receipt'), saved.get('instant')
-                if (type(instant) is not bool or (not instant and done != total_parts)
-                        or (instant and (done or completed))):
-                    raise BaiduError(-1, '上传断点完成状态不一致，已保留并停止')
-                receipt = self._completion_receipt(remote_path, receipt)
-
-        # 断点的来源、目标与分片结构验证必须先于任何建目录请求。
-        if not saved and self.ensure_dir(remote_dir) != ('/' + remote_dir if remote_dir else '/'):
-            raise BaiduError(-1, '上传目标目录未确认，已停止')
+            self._checked_upload_state(saved, path, size, file_md5, remote_dir)
+            uploadid, done, completed = saved['uploadid'], saved['done'], set(saved['parts'])
+            phase, receipt, instant = saved['phase'], saved['receipt'], saved['instant']
+            parent_path, parent_fs_id = saved['parent_path'], saved['parent_fs_id']
+            self._resume_parent(saved, remote_dir)
 
         def _persist() -> None:
             if resume is not None:
-                resume.save({"md5": file_md5, "size": size,
+                resume.save({"schema": 1, "md5": file_md5, "size": size,
+                             "parent_path": parent_path, "parent_fs_id": parent_fs_id,
                              "remote_path": remote_path, "uploadid": uploadid, "done": done,
                              "parts": sorted(completed), "phase": phase,
                              "receipt": receipt, "instant": instant})
 
+        if not saved:
+            # 目录创建也是云端写；意图必须在任何 mkdir 之前落盘。
+            _persist()
+            parent_path, parent_fs_id = self._resolve_parent(remote_dir, create=True)
+            _persist()
+
         def _finish() -> dict:
             self._confirm_upload(remote_path, size, receipt)
+            if self._digests(path) != (file_md5, blocks):
+                raise BaiduError(-1, '上传期间文件内容变化，断点已保留，须人工核对')
             if resume is not None:
                 resume.clear()
             self._index_cache.pop(remote_dir, None)
@@ -544,6 +643,9 @@ class BaiduClient:
                 with open(path, "rb") as handle:
                     handle.seek(partseq * BLOCK_SIZE)
                     blob = handle.read(BLOCK_SIZE)
+                if (len(blob) != part_length(partseq)
+                        or hashlib.md5(blob).hexdigest() != blocks[partseq]):
+                    raise BaiduError(-1, '上传分块与当前任务摘要不符，已停止')
                 last_error = None
                 tried = 0
                 for attempt in range(len(PCS_HOSTS)):

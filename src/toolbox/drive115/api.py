@@ -598,54 +598,84 @@ class Drive115Client:
         return [entry for batch in self.iter_entries(cid) for entry in batch]
 
     def ensure_dir(self, remote_dir: str) -> str:
-        """逐级建目录，返回最终 cid；已存在则复用同名目录。"""
+        """从根核对唯一目录；新目录须经父目录只读确认，不信路径缓存。"""
+        self.session.check_active()
         remote_dir = checked_remote_dir(remote_dir or '')
         if not remote_dir:
             return ROOT_ID
-        if remote_dir in self._dir_cache:
-            return self._dir_cache[remote_dir]
         cid = ROOT_ID
         walked = ""
-        for part in [p for p in remote_dir.split("/") if p.strip()]:
+        seen = {ROOT_ID}
+        resolved = {}
+        for part in remote_dir.split("/"):
             walked = f"{walked}/{part}" if walked else part
-            if walked in self._dir_cache:
-                cid = self._dir_cache[walked]
-                continue
-            existing = ""
-            for entry in self.list_entries(cid):
-                if entry["dir"] and entry["file_name"] == part:
-                    existing = entry["fid"]
-                    break
-            if existing:
-                cid = existing
+            matches = [entry for entry in self.list_entries(cid)
+                       if entry['file_name'] == part]
+            if matches:
+                if len(matches) != 1 or not matches[0]['dir']:
+                    raise Drive115Error(-1, '云端目标目录不唯一或类型异常，已停止')
+                next_id = _list_id(matches[0]['fid'])
             else:
                 payload = self._request("POST", "/files/add",
                                         data={"pid": cid, "cname": part})
                 data = payload.get("data")
+                if data is not None and not isinstance(data, dict):
+                    raise Drive115Error(-1, '新建目录响应结构异常，已停止', '/files/add')
                 nested = data if isinstance(data, dict) else {}
-                new_id = str(payload.get("cid") or nested.get("cid")
-                             or nested.get("file_id") or "")
-                if not new_id:
-                    raise Drive115Error(-1, f"创建目录失败：{part}", "/files/add")
-                cid = new_id
-            self._dir_cache[walked] = cid
+                try:
+                    ids = [_list_id(obj[key]) for obj, keys in (
+                        (payload, ('cid',)), (nested, ('cid', 'file_id')))
+                        for key in keys if key in obj]
+                    if not ids or len(set(ids)) != 1 or ids[0] in seen:
+                        raise ValueError('id')
+                    for obj in (payload, nested):
+                        if 'pid' in obj and _list_id(obj['pid'], root=True) != cid:
+                            raise ValueError('parent')
+                        if 'cname' in obj and obj['cname'] != part:
+                            raise ValueError('name')
+                except (Drive115Error, ValueError):
+                    raise Drive115Error(-1, '新建目录响应结构异常，已停止', '/files/add') from None
+                next_id = ids[0]
+                matches = [entry for entry in self.list_entries(cid)
+                           if entry['file_name'] == part]
+                if (len(matches) != 1 or not matches[0]['dir']
+                        or matches[0]['fid'] != next_id):
+                    raise Drive115Error(-1, '新建目录尚未唯一确认，已停止', '/files/add')
+            if next_id in seen:
+                raise Drive115Error(-1, '云端目录层级异常，已停止')
+            seen.add(next_id)
+            cid = next_id
+            resolved[walked] = cid
+        self.session.check_active()
+        self._dir_cache.update(resolved)
         return cid
 
     def list_index(self, remote_dir: str) -> dict[str, dict]:
         """`文件名 → {fid, size}`；目录不存在时按空目录处理。"""
+        self.session.check_active()
         remote_dir = checked_remote_dir(remote_dir or '')
-        if remote_dir in self._index_cache:
-            return self._index_cache[remote_dir]
+        cid = ROOT_ID
+        seen = {ROOT_ID}
+        for name in remote_dir.split('/') if remote_dir else ():
+            matches = [entry for entry in self.list_entries(cid) if entry['file_name'] == name]
+            if not matches:
+                self.session.check_active()
+                return {}
+            if len(matches) != 1 or not matches[0]['dir'] or matches[0]['fid'] in seen:
+                raise Drive115Error(-1, '云端目标目录不唯一或层级异常，已停止')
+            cid = matches[0]['fid']
+            seen.add(cid)
         index: dict[str, dict] = {}
-        try:
-            cid = self.ensure_dir(remote_dir)
-            for entry in self.list_entries(cid):
-                if entry["dir"]:
-                    continue
-                index[entry["file_name"]] = {
-                    "fid": entry["fid"], "size": entry["size"]}
-        except Drive115Error:
-            raise
+        names = set()
+        for entry in self.list_entries(cid):
+            if entry['file_name'] in names:
+                raise Drive115Error(-1, '云端目录存在同名条目，无法安全建立索引')
+            names.add(entry['file_name'])
+            if entry["dir"]:
+                continue
+            index[entry["file_name"]] = {
+                "fid": entry["fid"], "size": entry["size"]}
+        self.session.check_active()
         self._index_cache[remote_dir] = index
         return index
 
@@ -781,13 +811,19 @@ class Drive115Client:
 
     def _resume_parent(self, remote_dir: str, expected: str) -> str:
         """恢复只读逐级解析当前路径；不使用目录缓存，不创建替代目录。"""
+        self.session.check_active()
         cid = ROOT_ID
+        seen = {ROOT_ID}
         for name in remote_dir.split('/') if remote_dir else ():
             self.session.check_active()
             matches = [item for item in self.list_entries(cid) if item['file_name'] == name]
             if len(matches) != 1 or not matches[0]['dir']:
                 raise Drive115Error(-1, '原上传目录缺失或不唯一，断点已保留并停止')
             cid = _list_id(matches[0]['fid'])
+            if cid in seen:
+                raise Drive115Error(-1, '原上传目录层级异常，断点已保留并停止')
+            seen.add(cid)
+        self.session.check_active()
         if cid != expected:
             raise Drive115Error(-1, '原上传目录身份已变化，断点已保留并停止')
         return cid

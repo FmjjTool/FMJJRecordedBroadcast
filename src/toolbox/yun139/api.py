@@ -360,48 +360,79 @@ class Yun139Client:
         }
 
     def list_index(self, remote_dir: str) -> dict[str, dict]:
+        self.session.check_active()
         remote_dir = checked_remote_dir(remote_dir or '')
-        if remote_dir in self._index_cache:
-            return self._index_cache[remote_dir]
+        if remote_dir and any(not part.strip() or any(127 <= ord(c) < 160 for c in part)
+                              for part in remote_dir.split('/')):
+            raise Yun139Error(-1, '云端目标目录名称异常，已停止')
+        fid = '/'
+        seen = {'/'}
+        for name in remote_dir.split('/') if remote_dir else ():
+            matches = [item for item in self.list_dir(fid) if item.get('name') == name]
+            if not matches:
+                self.session.check_active()
+                return {}
+            if (len(matches) != 1 or matches[0].get('type') != 'folder'
+                    or matches[0].get('fileId') in seen):
+                raise Yun139Error(-1, '云端目标目录不唯一或层级异常，已停止')
+            fid = matches[0]['fileId']
+            seen.add(fid)
         index: dict[str, dict] = {}
-        try:
-            fid = self.ensure_dir(remote_dir)
-            for item in self.list_dir(fid):
-                if item.get("type") == "folder":
-                    continue
-                index[str(item.get("name"))] = {
-                    "fid": str(item.get("fileId") or ""),
-                    "size": int(item.get("size") or 0),
-                }
-        except Yun139Error:
-            raise
+        names = set()
+        for item in self.list_dir(fid):
+            if item['name'] in names:
+                raise Yun139Error(-1, '云端目录存在同名条目，无法安全建立索引')
+            names.add(item['name'])
+            if item.get("type") == "folder":
+                continue
+            index[item['name']] = {'fid': item['fileId'], 'size': item['size']}
+        self.session.check_active()
         self._index_cache[remote_dir] = index
         return index
 
     def ensure_dir(self, remote_dir: str) -> str:
+        self.session.check_active()
         remote_dir = checked_remote_dir(remote_dir or '')
+        if remote_dir and any(not part.strip() or any(127 <= ord(c) < 160 for c in part)
+                              for part in remote_dir.split('/')):
+            raise Yun139Error(-1, '云端目标目录名称异常，已停止')
         if not remote_dir:
             return "/"
-        if remote_dir in self._dir_cache:
-            return self._dir_cache[remote_dir]
         fid = "/"
         walked = ""
-        for part in [p for p in remote_dir.split("/") if p.strip()]:
+        seen = {'/'}
+        resolved = {}
+        for part in remote_dir.split("/"):
             walked = f"{walked}/{part}" if walked else part
-            if walked in self._dir_cache:
-                fid = self._dir_cache[walked]
-                continue
             matches = [item for item in self.list_dir(fid) if item.get('name') == part]
             if matches:
                 if len(matches) != 1 or matches[0].get('type') != 'folder':
                     raise Yun139Error(-1, '云端目标目录不唯一或类型异常，已停止')
-                fid = self._upload_id(matches[0].get('fileId'))
+                next_id = _list_id(matches[0].get('fileId'))
             else:
                 data = self._post("/file/create", {
                     "parentFileId": fid, "name": part, "description": "",
                     "type": "folder", "fileRenameMode": "force_rename"}, retries=0)
-                fid = self._upload_id(data.get('fileId'))
-            self._dir_cache[walked] = fid
+                try:
+                    next_id = _list_id(data.get('fileId'))
+                    if (next_id in seen
+                            or ('parentFileId' in data and _list_id(data['parentFileId'], root=True) != fid)
+                            or ('name' in data and data['name'] != part)
+                            or ('type' in data and data['type'] != 'folder')):
+                        raise ValueError('binding')
+                except (Yun139Error, ValueError):
+                    raise Yun139Error(-1, '新建目录响应结构异常，已停止', '/file/create') from None
+                matches = [item for item in self.list_dir(fid) if item.get('name') == part]
+                if (len(matches) != 1 or matches[0].get('type') != 'folder'
+                        or matches[0].get('fileId') != next_id):
+                    raise Yun139Error(-1, '新建目录尚未唯一确认，已停止', '/file/create')
+            if next_id in seen:
+                raise Yun139Error(-1, '云端目录层级异常，已停止')
+            seen.add(next_id)
+            fid = next_id
+            resolved[walked] = fid
+        self.session.check_active()
+        self._dir_cache.update(resolved)
         return fid
 
     def delete_files(self, fids: list[str]) -> bool:
@@ -485,13 +516,19 @@ class Yun139Client:
 
     def _resume_parent(self, remote_dir: str, expected: str) -> str:
         """从根只读核对原目标，不能用目录缓存或创建缺失目录。"""
+        self.session.check_active()
         parent = '/'
+        seen = {'/'}
         for name in remote_dir.split('/') if remote_dir else ():
             self.session.check_active()
             matches = [item for item in self.list_dir(parent) if item.get('name') == name]
             if len(matches) != 1 or matches[0].get('type') != 'folder':
                 raise Yun139Error(-1, '原上传目录缺失或不唯一，断点已保留并停止')
             parent = _list_id(matches[0].get('fileId'))
+            if parent in seen:
+                raise Yun139Error(-1, '原上传目录层级异常，断点已保留并停止')
+            seen.add(parent)
+        self.session.check_active()
         if parent != expected:
             raise Yun139Error(-1, '原上传目录身份已变化，断点已保留并停止')
         return parent
