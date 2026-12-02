@@ -78,7 +78,7 @@
 | DB / SQLite / SQLite3 | 列明业务表、一致快照与 JSON 列 | 不初始化业务 owner、不迁移源库；源文件和 WAL 先稳定复制，只在临时副本处理 SQLite |
 | TXT / MD / HTML / DOCX / PDF | 已保存正文、段落或页面 | 旧 DOC 不支持；扫描 PDF 和图片不做 OCR；缺组件明确提示 |
 | XML / BCC / SRT / ASS / SSA / VTT / TTML | 弹幕、字幕、原始 XML 节点和时间属性 | 保留已有内容，不重新转录；TTML 保留原始属性，不猜测时间口径 |
-| LRC / 明文 YRC / KRC / KRCD / KSC / TRC / ELRC / 明文 QRC | 歌词行、已有时间和元信息 | KRC 有界解码；加密 QRC 不支持，不绕过加密或访问控制 |
+| LRC / 明文 YRC / KRC / KRCD / KSC / TRC / ELRC / 明文 QRC | 歌词行、已有时间和元信息 | KRC 有界解码；加密 QRC 不支持，需要绕过加密或访问控制 |
 | EDL / ffmeta / ffmetadata | 原始帧时间码、片段、章节和属性 | EDL 不猜测帧率；章节按文件已有时间基准换算 |
 | ZIP / TCDOC / LIVP | 支持的包内业务记录、表格或附件属性 | 条目、路径、大小、压缩比受限；不任意解包，不覆盖本地文件 |
 | 7z 等外部归档 | 受限文件目录 | 依赖已有本地组件；目录可读不表示包内每份正文均已解析 |
