@@ -92,6 +92,45 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
         "ok": True, "name": "录播工具箱 WebUI", "version": APP_VERSION})
     server.get("/api/dashboard/overview", lambda req: dashboard.overview())
 
+    def dashboard_query(req, allowed):
+        if any(key not in allowed for key in req.query):
+            raise ValueError("工作台查询字段无效")
+        values = {}
+        for key, entries in req.query.items():
+            if (type(entries) is not list or len(entries) != 1
+                    or type(entries[0]) is not str):
+                raise ValueError("工作台查询字段必须唯一")
+            values[key] = entries[0]
+        return values
+
+    def dashboard_watch_settings(req):
+        dashboard_query(req, set())
+        return dashboard.watch_settings()
+
+    def dashboard_changes(req):
+        values = dashboard_query(req, {"source", "page", "page_size", "order", "direction"})
+        for key, default in (("page", 1), ("page_size", 20)):
+            value = values.get(key)
+            if value is None:
+                values[key] = default
+            elif (not value or len(value) > 6 or not value.isascii()
+                  or not value.isdigit() or value.startswith("0")):
+                raise ValueError("工作台分页参数无效")
+            else:
+                values[key] = int(value)
+        return dashboard.recent_changes(
+            values.get("source", "all"), values["page"], values["page_size"],
+            values.get("order", "time"), values.get("direction", "desc"))
+
+    def dashboard_record(req):
+        values = dashboard_query(req, {"record_id"})
+        return dashboard.record_detail(values.get("record_id", ""))
+
+    server.get("/api/dashboard/watch-settings", dashboard_watch_settings)
+    server.post("/api/dashboard/watch-settings", lambda req: dashboard.save_watch_settings(req.json))
+    server.get("/api/dashboard/changes", dashboard_changes)
+    server.get("/api/dashboard/record", dashboard_record)
+
     server.get("/api/account-config/overview", lambda req: account_config.overview())
     server.post("/api/account-config/add", lambda req: account_config.add(req.json))
     server.post("/api/account-config/update", lambda req: account_config.update(req.json))

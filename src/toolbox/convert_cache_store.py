@@ -1229,3 +1229,35 @@ def save_upload_template_settings(primary, fallback, name, settings_or_none, exp
             thread_lock.release()
         if failed:
             raise ConvertCacheError()
+
+
+def save_dashboard_watch_settings(primary, fallback, selection, expected_revision):
+    """CAS the complete config document, changing one existing dashboard key."""
+    if selection is not None:
+        if (type(selection) is not list or len(selection) > 500
+                or any(type(key) is not str or not key or len(key) > 4096
+                       or any(ord(char) < 32 or ord(char) == 127
+                              or 0xD800 <= ord(char) <= 0xDFFF for char in key)
+                       for key in selection)
+                or len(set(selection)) != len(selection)):
+            raise ValueError("invalid_dashboard_selection")
+    if type(expected_revision) is not str or re.fullmatch(r"[0-9a-f]{64}", expected_revision) is None:
+        raise ValueError("invalid_dashboard_revision")
+    with _open_document_transaction(primary, fallback, filename="config.json",
+                                     lock_name=".subtitle-settings.lock") as session:
+        document = copy.deepcopy(session._document)
+        raw = json.dumps(document, ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":"), allow_nan=False).encode("utf-8")
+        if hashlib.sha256(raw).hexdigest() != expected_revision:
+            raise ValueError("dashboard_settings_changed")
+        convert = document.get("convert", {})
+        if type(convert) is not dict:
+            raise ConvertCacheError()
+        document["convert"] = dict(convert, home_watch_accounts=copy.deepcopy(selection))
+        try:
+            session._save_document(document)
+        except ConvertCacheError:
+            raise
+        except Exception:
+            raise ConvertCacheError() from None
+        return copy.deepcopy(session._document["convert"]["home_watch_accounts"])

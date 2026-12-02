@@ -805,3 +805,29 @@ td.ellipsis { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white
   .home-donut { flex-basis: auto; width: 200px; max-width: 100%; }
   .home-source-legend { flex-basis: auto; width: 100%; }
 }
+
+.dashboard-watch, .dashboard-changes { margin-top: 16px; min-width: 0; }
+.dashboard-watch .home-card-head, .dashboard-changes .home-card-head { flex-wrap: wrap; }
+.dashboard-watch-accounts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr)); gap: 8px; margin-top: 10px; }
+.dashboard-watch-account { display: flex; align-items: flex-start; gap: 8px; min-width: 0; padding: 8px; border: 1px solid var(--border); border-radius: 6px; overflow-wrap: anywhere; }
+.dashboard-watch-account > span { display: grid; gap: 4px; min-width: 0; }
+.dashboard-record-table { table-layout: fixed; width: 100%; min-width: 0; }
+.dashboard-record-table td { white-space: normal; overflow-wrap: anywhere; overflow: visible; text-overflow: clip; vertical-align: top; }
+.dashboard-record-fields { margin: 10px 0 0; min-width: 0; }
+.dashboard-record-fields > div { display: grid; grid-template-columns: minmax(75px, 20%) minmax(0, 1fr); gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--border); }
+.dashboard-record-fields dt { color: var(--muted); overflow-wrap: anywhere; }
+.dashboard-record-fields dd { margin: 0; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.dashboard-record-fields .dashboard-record-fields { margin-top: 0; }
+.dashboard-confirm-backdrop { position: fixed; inset: 0; z-index: 110; display: flex; justify-content: center; align-items: center; padding: 16px; background: color-mix(in srgb, var(--text) 30%, transparent); }
+.dashboard-confirm { width: min(520px, 100%); max-height: calc(100dvh - 32px); overflow: auto; min-width: 0; overflow-wrap: anywhere; }
+@media (max-width: 600px) {
+  .dashboard-record-table thead { display: block; }
+  .dashboard-record-table thead tr { display: flex; flex-wrap: wrap; }
+  .dashboard-record-table th { flex: 1 1 auto; }
+  .dashboard-record-table colgroup { display: none; }
+  .dashboard-record-table tbody, .dashboard-record-table tbody tr, .dashboard-record-table td { display: block; width: auto; min-width: 0; }
+  .dashboard-record-table tbody tr { padding: 8px 0; border-bottom: 1px solid var(--border); }
+  .dashboard-record-table td { border: 0; padding: 5px 8px; }
+  .dashboard-record-table td::before { content: attr(data-label) '：'; color: var(--muted); margin-right: 6px; }
+  .dashboard-record-fields > div { grid-template-columns: 1fr; gap: 4px; }
+}

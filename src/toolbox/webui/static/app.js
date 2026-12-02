@@ -13,6 +13,7 @@
   var sidebar = document.getElementById('sidebar');
   var scrim = document.getElementById('scrim');
   var state = {
+    homeDetails: { source: 'all', page: 1, pageSize: 20 },
     route: 'home',
     theme: localStorage.getItem('webui-theme') || 'auto',
     collected: { q: '', pageSize: 100, formats: new Set(), overview: null, cols: {} },
@@ -442,6 +443,11 @@
     page.appendChild(notice);
     page.appendChild(body);
     host.replaceChildren(page);
+    if (window.DashboardDetails) window.DashboardDetails.mount(page, {
+      h: h, api: api, post: post, state: state.homeDetails,
+      current: function () { return page.isConnected && state.route === 'home'; },
+      cycleSort: cycleSort, columnTools: columnTools, onSaved: refresh
+    });
 
     function amount(value) {
       return value !== null && value !== undefined && Number.isFinite(Number(value))

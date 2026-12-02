@@ -10,8 +10,6 @@ collected_store 是平台主库 owner，increment_db 是派生归档；二者分
 
 from __future__ import annotations
 
-import json
-import os
 import sqlite3
 import sys
 import tempfile
@@ -20,12 +18,10 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from toolbox.config_manager import (
-    EXPORT_CATEGORIES, get_app_root, get_config_dir_readonly,
-)
+from toolbox.config_manager import EXPORT_CATEGORIES
+from toolbox import dashboard_store as store
 
 CST = timezone(timedelta(hours=8))
-_MAX_JSON = 32 * 1024 * 1024
 _MAX_ENTRIES = 20000
 _MAX_DB_SNAPSHOT = 512 * 1024 * 1024
 _READ_SESSION = ContextVar("dashboard_read_session", default=None)
@@ -36,30 +32,16 @@ class CatalogError(ValueError):
 
 
 def read_json(path, expected=None, default=None):
-    path = Path(path)
-    if not path.exists():
-        return default
     try:
-        if not path.is_file() or path.stat().st_size > _MAX_JSON:
-            raise CatalogError("数据文件过大或不可读取")
-        value = json.loads(path.read_text(encoding="utf-8-sig"))
-        if expected is not None and not isinstance(value, expected):
-            raise CatalogError("数据格式不支持")
-        return value
-    except (OSError, ValueError, UnicodeError) as exc:
-        raise CatalogError("本地数据暂时无法读取") from exc
+        return store.read_json(path, expected, default)
+    except Exception:
+        raise CatalogError("本地数据暂时无法安全完整读取") from None
 
 
 def readonly_roots():
     """复用配置 owner 的只读路径解析，不调用 mkdir/写探针/迁移。"""
-    root = get_app_root()
-    config = get_config_dir_readonly()
-    values = read_json(config / "config.json", dict, {})
-    export = Path(values.get("export_dir") or root / "download")
-    convert = values.get("convert", {})
-    if not isinstance(convert, dict):
-        raise CatalogError("本地设置格式不支持")
-    return root, config, export, convert
+    context = store.config_snapshot()
+    return tuple(context[key] for key in ("root", "config", "export", "convert"))
 
 
 def export_subdir(category):
@@ -76,32 +58,9 @@ class _ReadSession:
 
     def __init__(self):
         self.connections = {}
+        self.bindings = {}
+        self.bytes_read = 0
         self.temporary = None
-
-    @staticmethod
-    def copy_file(source, target):
-        remaining = _MAX_DB_SNAPSHOT
-        with source.open("rb") as reader, target.open("wb") as writer:
-            while True:
-                block = reader.read(min(1024 * 1024, remaining + 1))
-                if not block:
-                    return
-                remaining -= len(block)
-                if remaining < 0:
-                    raise CatalogError("数据文件正在更新或过大")
-                writer.write(block)
-
-    @staticmethod
-    def stamp(path):
-        try:
-            if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
-                raise CatalogError("数据文件含链接，未展开统计")
-            info = path.stat()
-            if not path.is_file():
-                raise CatalogError("本地数据暂时无法读取")
-            return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
-        except FileNotFoundError:
-            return None
 
     def open(self, source):
         source = Path(source).absolute()
@@ -111,43 +70,30 @@ class _ReadSession:
             if isinstance(cached, Exception):
                 raise cached
             return cached
+        connection = None
         try:
-            if self.stamp(source) is None:
-                self.connections[key] = None
-                return None
             if self.temporary is None:
                 self.temporary = tempfile.TemporaryDirectory(prefix="fmjj-dashboard-")
             folder = Path(self.temporary.name) / str(len(self.connections))
             folder.mkdir()
             target = folder / "data.db"
-            wal = Path(str(source) + "-wal")
-            journal = Path(str(source) + "-journal")
-            target_wal = Path(str(target) + "-wal")
-            for _ in range(2):
-                before = tuple(self.stamp(path) for path in (source, wal, journal))
-                if before[0] is None:
-                    raise CatalogError("数据文件正在更新")
-                if before[2] is not None and before[2][2]:
-                    raise CatalogError("数据文件正在更新")
-                if sum(stamp[2] for stamp in before[:2] if stamp) > _MAX_DB_SNAPSHOT:
-                    raise CatalogError("数据量较大，请在对应页面查看完整数据")
-                self.copy_file(source, target)
-                if before[1] is not None:
-                    self.copy_file(wal, target_wal)
-                elif target_wal.exists():
-                    target_wal.unlink()
-                after = tuple(self.stamp(path) for path in (source, wal, journal))
-                if before == after:
-                    break
-            else:
-                raise CatalogError("数据文件正在更新")
+            copied = store.copy_database(source, target,
+                                         maximum=_MAX_DB_SNAPSHOT-self.bytes_read)
+            if copied is None:
+                self.connections[key] = None
+                return None
+            self.bytes_read += copied["size"]
+            self.bindings[key] = copied["binding"]
             connection = sqlite3.connect(target.as_uri() + "?mode=ro",
                                          uri=True, timeout=2)
             self.connections[key] = connection
+            store.configure_query(connection)
             return connection
-        except (OSError, ValueError, sqlite3.Error) as exc:
+        except Exception:
+            if connection is not None: connection.close()
+            exc = CatalogError("历史数据暂时无法安全完整读取")
             self.connections[key] = exc
-            raise
+            raise exc from None
 
     def close(self):
         try:
@@ -175,7 +121,23 @@ def connect_ro(path):
 
 def query(path, sql, params=()):
     with connect_ro(path) as conn:
-        return conn.execute(sql, params).fetchall() if conn is not None else []
+        rows = conn.execute(sql, params).fetchmany(10001) if conn is not None else []
+        if len(rows)>10000: raise CatalogError("历史记录超过读取预算")
+        return rows
+
+
+def query_with_binding(path, sql, params=()):
+    """Record capabilities bind the pinned native source plus copied content."""
+    session = _READ_SESSION.get()
+    owned = session is None
+    session = session or _ReadSession()
+    try:
+        conn = session.open(path)
+        rows = conn.execute(sql, params).fetchmany(10001) if conn is not None else []
+        if len(rows)>10000: raise CatalogError("历史记录超过读取预算")
+        return rows, session.bindings.get(str(Path(path).absolute()))
+    finally:
+        if owned: session.close()
 
 
 def scalar(path, sql, params=()):
@@ -183,31 +145,21 @@ def scalar(path, sql, params=()):
     return max(0, int(rows[0][0] or 0)) if rows else 0
 
 
+@contextmanager
+def read_session():
+    """One cumulative DB copy budget and bounded lifetime per dashboard request."""
+    session = _ReadSession()
+    token = _READ_SESSION.set(session)
+    try:
+        yield session
+    finally:
+        _READ_SESSION.reset(token)
+        session.close()
+
+
 def _files(root, *, depth=2):
     """只读固定深度；不跟随 symlink/junction，不递归扫描任意媒体目录。"""
-    root = Path(root)
-    if not root.exists():
-        return []
-    pending = [(root, 0)]
-    out = []
-    visited = 0
-    while pending:
-        folder, level = pending.pop()
-        if folder.is_symlink() or (hasattr(folder, "is_junction") and folder.is_junction()):
-            raise CatalogError("目录含链接，未展开统计")
-        with os.scandir(folder) as entries:
-            for item in entries:
-                visited += 1
-                if visited > _MAX_ENTRIES:
-                    raise CatalogError("目录较大，请在对应页面查看完整数据")
-                path = Path(item.path)
-                if item.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
-                    continue
-                if item.is_file(follow_symlinks=False):
-                    out.append(path)
-                elif level < depth and item.is_dir(follow_symlinks=False):
-                    pending.append((path, level + 1))
-    return out
+    return store.files(root, depth=depth, maximum=_MAX_ENTRIES)
 
 
 def _metric(key, label, loader, unit="条", note=""):
@@ -307,7 +259,7 @@ def load_catalog(root, config, export, convert):
     sections = [
         _section("accounts", "账号与达人", "来自已保存的账号清单和指数快照，不触发采集", [
             _metric("info_accounts", "采集账号", lambda: sum(
-                1 for line in (config / "accounts.txt").read_text(encoding="utf-8-sig").splitlines()
+                1 for line in (store.read_bytes(config / "accounts.txt", default=b"") or b"").decode("utf-8-sig").splitlines()
                 if line.strip() and not line.lstrip().startswith("#"))
                 if (config / "accounts.txt").exists() else 0, "个"),
             _metric("media_accounts", "网媒追踪账号", lambda: len(account_entries(root, config, "tracker")), "个"),
@@ -379,13 +331,8 @@ def load_catalog(root, config, export, convert):
 
 def load_snapshot():
     """一次读取共用临时业务库快照，结束即清理；不触碰源数据。"""
-    session = _ReadSession()
-    token = _READ_SESSION.set(session)
-    try:
+    with read_session():
         return _load_snapshot()
-    finally:
-        _READ_SESSION.reset(token)
-        session.close()
 
 
 def _load_snapshot():
