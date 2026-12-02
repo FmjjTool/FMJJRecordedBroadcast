@@ -38,7 +38,7 @@ def _supervised_members(doc_key, *, confirmed=False, on_status=None):
 
 
 def _collect_members(doc_key, on_status, is_cancelled):
-    from toolbox.tcdoc import http_api, members
+    from toolbox.tcdoc import history, http_api
     from toolbox.tcdoc.browser_identity import browser_step
 
     http_api.check_job_identity()
@@ -47,30 +47,21 @@ def _collect_members(doc_key, on_status, is_cancelled):
     cancelled = browser_step(is_cancelled) if is_cancelled else None
     browser_step(_check_cancelled)(cancelled)
     doc = browser_step(validate_document)(doc_key)
-    paths = browser_step(_archive_guard)("members", doc)
     status("正在读取文档成员；可在落盘前取消")
+    def before_save():
+        browser_step(_check_cancelled)(cancelled)
+        browser_step(_same_document)(doc)
+        status("正在保存完整成员采集代")
     try:
-        generation = browser_step(members.capture_ticket)(doc["key"], path=paths["database"])
-        result = browser_step(members.collect)(
-            doc, on_status=lambda _text: status("正在读取成员名单；可在落盘前取消"))
+        saved = history.capture_current("members", doc,
+            on_status=lambda _text: status("正在读取成员名单；可在落盘前取消"),
+            before_save=before_save)
+        history.check_result(saved)
     except http_api.SessionStopped:
         raise
     except Exception:
-        raise ValueError("成员名单读取失败，请检查登录状态、文档权限或网络后重试") from None
-    browser_step(_check_cancelled)(cancelled)
-    browser_step(_same_document)(doc)
-    if not isinstance(result, dict) or result.get("doc_key") != doc["key"]:
-        raise ValueError("成员名单返回的目标不一致，未保存")
-    status("正在保存成员名单及导出文件")
-    try:
-        browser_step(_archive_guard)("members", doc, paths)
-        saved = browser_step(members.save)(
-            result, path=paths["database"], expected_generation=generation)
-    except http_api.SessionStopped:
-        raise
-    except Exception:
-        raise ValueError("成员存档未完成，可能已有部分本地结果；请检查后重试") from None
-    if type(saved) is not dict or saved.get("doc_key") != doc["key"]:
+        raise ValueError("成员采集代未确认成功；请检查当前存档，勿自动重试") from None
+    if saved.get("doc_key") != doc["key"]:
         http_api.check_job_identity()
         raise ValueError("成员存档回执的目标不一致；可能已有部分本地结果，请先检查")
     artifacts = {
@@ -80,11 +71,11 @@ def _collect_members(doc_key, on_status, is_cancelled):
         "excel": browser_step(_artifact)(
             saved.get("excel"), error=bool(saved.get("excel_error")), label="成员 Excel"),
     }
-    complete = result.get("complete") is True
+    complete = saved.get("complete") is True
     partial = not complete or any(a.get("error") for a in artifacts.values())
     return {
         "doc_key": doc["key"], "name": doc["name"], "complete": complete,
-        "pages": int(result.get("pages") or 0), "added": int(saved.get("added") or 0),
+        "pages": int(saved.get("pages") or 0), "added": int(saved.get("added") or 0),
         "records": int(saved.get("records") or 0), "unique": int(saved.get("unique") or 0),
         "roles": {str(k): int(v) for k, v in (saved.get("roles") or {}).items()},
         "status": "partial" if partial else "success", "artifacts": artifacts,

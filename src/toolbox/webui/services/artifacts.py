@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from toolbox import webui_artifacts
 
 
@@ -16,13 +18,34 @@ class ArtifactService:
         if self.jobs is None:
             raise ValueError("任务服务不可用")
         from toolbox import webui_collect_tools
+        from toolbox.config_manager import get_export_dir_readonly
+        from toolbox.export_output import ExportOutputs
         webui_collect_tools.ensure_comments(dict(payload))
-        job = self.jobs.submit(
-            "comments_fetch",
-            lambda task: webui_collect_tools.comments_run(
-                dict(payload), on_progress=self._progress(task),
-                on_log=task.log,
-                is_cancelled=lambda: bool(task.cancel_requested)))
+
+        def worker(task):
+            task.checkpoint()
+            export_root = Path(get_export_dir_readonly()).absolute()
+            output = ExportOutputs(
+                [task.workspace, export_root], workspace=task.workspace,
+                open_output=task.open_output, checkpoint=task.checkpoint,
+                is_cancelled=lambda: bool(task.cancel_requested))
+            try:
+                result = webui_collect_tools.comments_run(
+                    dict(payload), on_progress=self._progress(task),
+                    on_log=task.log,
+                    is_cancelled=lambda: bool(task.cancel_requested),
+                    output=output)
+                try:
+                    output.finish()
+                except BaseException:
+                    output.cleanup_owned()
+                    raise
+                return result
+            except BaseException:
+                output.cleanup_owned()
+                raise
+
+        job = self.jobs.submit("comments_fetch", worker)
         return {"job": job.id}
 
     def start_wechat(self, payload: dict) -> dict:

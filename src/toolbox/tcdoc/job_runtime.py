@@ -45,7 +45,9 @@ _JOB_OPERATIONS = frozenset(("collect_all", "sync_tables", "run_scheduled"))
 _HISTORY_OPERATIONS = frozenset(("history_revisions", "history_members"))
 _WEB_ARCHIVE_OPERATIONS = frozenset(("web_revisions", "web_members"))
 _PROBE_OPERATIONS = frozenset(("browser_probe",))
-_OPERATIONS = _JOB_OPERATIONS | _HISTORY_OPERATIONS | _WEB_ARCHIVE_OPERATIONS | _PROBE_OPERATIONS
+_IMAGE_OPERATIONS = frozenset(("images_download",))
+_OPERATIONS = (_JOB_OPERATIONS | _HISTORY_OPERATIONS | _WEB_ARCHIVE_OPERATIONS
+               | _PROBE_OPERATIONS | _IMAGE_OPERATIONS)
 _REASONS = frozenset(("input", "resources", "start", "timeout", "protocol",
                       "identity", "principal", "session", "quota",
                       "operation", "cleanup", "busy"))
@@ -211,6 +213,8 @@ def _request(value):
     elif operation in _WEB_ARCHIVE_OPERATIONS:
         allowed = {"doc_key", "confirmed", "full"} if operation == "web_revisions" else {"doc_key", "confirmed"}
         required = {"doc_key", "confirmed"}
+    elif operation in _IMAGE_OPERATIONS:
+        allowed = required = {"doc_key", "doc_name", "limit", "tab_ids"}
     if not required.issubset(options) or not set(options).issubset(allowed):
         raise JobRuntimeError("input")
     if operation in _HISTORY_OPERATIONS | _PROBE_OPERATIONS:
@@ -231,6 +235,17 @@ def _request(value):
                 or re.fullmatch(r"[A-Za-z0-9_-]{1,200}", options["doc_key"]) is None
                 or options["confirmed"] is not True
                 or ("full" in options and type(options["full"]) is not bool)):
+            raise JobRuntimeError("input")
+    elif operation in _IMAGE_OPERATIONS:
+        tabs = options["tab_ids"]
+        if (not _text(options["doc_key"], 256)
+                or re.fullmatch(r"[A-Za-z0-9_-]{1,256}", options["doc_key"]) is None
+                or not _text(options["doc_name"], 512)
+                or any(0xD800 <= ord(char) <= 0xDFFF for char in options["doc_name"])
+                or type(options["limit"]) is not int or not 0 <= options["limit"] <= 10_000
+                or (tabs is not None and (type(tabs) is not list or len(tabs) > 1000
+                    or any(type(tab) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,256}", tab) is None for tab in tabs)
+                    or tabs != sorted(set(tabs))))):
             raise JobRuntimeError("input")
     docs = value["kwargs"].get("docs")
     if docs is not None:
@@ -260,12 +275,28 @@ def _counter(value):
 
 
 def _archive_result(request, result):
-    """Validate only the four fixed archive DTOs, on both sides of IPC.
+    """Validate the fixed owner DTOs on both sides of IPC.
 
     Desktop paths are owner-produced local receipt values, never input paths;
     Web artifacts remain relative. No scope, ticket or callable crosses IPC.
     """
     operation = request["operation"]
+    if operation in _IMAGE_OPERATIONS:
+        _validate(result)
+        counts = {"total", "existing", "downloaded", "failed", "pending"}
+        if (type(result) is not dict or set(result) != {"doc_key", "errors"} | counts
+                or result["doc_key"] != request["kwargs"]["doc_key"]
+                or any(type(result[name]) is not int or not 0 <= result[name] <= 10_000 for name in counts)
+                or result["pending"] != 0
+                or result["existing"] + result["downloaded"] + result["failed"] > result["total"]
+                or result["downloaded"] + result["failed"] != min(
+                    result["total"] - result["existing"], request["kwargs"].get("limit", 0) or 10_000)
+                or type(result["errors"]) is not list or len(result["errors"]) != min(result["failed"], 20)
+                or any(type(error) is not str or re.fullmatch(r"图片 [1-9][0-9]{0,3}：图片下载失败，请稍后重试|图片 10000：图片下载失败，请稍后重试", error) is None for error in result["errors"])
+                or len(set(result["errors"])) != len(result["errors"])
+                or any(int(error.split(" ", 1)[1].split("：", 1)[0]) > result["downloaded"] + result["failed"] for error in result["errors"])):
+            raise JobRuntimeError("protocol")
+        return result
     if operation in _PROBE_OPERATIONS:
         _validate(result)
         if (type(result) is not dict or set(result) != {"doc_key", "artifact"}
@@ -494,6 +525,9 @@ def supervised(operation):
                     if operation in _PROBE_OPERATIONS:
                         from .collector import _probe_receipt
                         return _probe_receipt(result, scope, root)
+                    if operation in _IMAGE_OPERATIONS:
+                        from .images import _download_receipt
+                        return _download_receipt(result, scope, values["limit"])
                     return result
                 except JobRuntimeError as exc:
                     # A child-only identity or budget failure must also poison
@@ -917,9 +951,14 @@ def _dispatch(request, on_status):
     elif operation == "browser_probe":
         from toolbox.tcdoc.collector import probe
         function = probe
+    elif operation == "images_download":
+        from toolbox.tcdoc.images import download_doc
+        function = download_doc
     else:
         raise JobRuntimeError("input")
     kwargs = dict(request["kwargs"])
+    if operation in _IMAGE_OPERATIONS and kwargs["tab_ids"] is not None:
+        kwargs["tab_ids"] = set(kwargs["tab_ids"])
     if operation != "run_scheduled":
         kwargs["on_status"] = on_status
     result = function(*request["args"], **kwargs)

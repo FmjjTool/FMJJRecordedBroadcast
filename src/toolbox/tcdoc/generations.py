@@ -523,12 +523,15 @@ def _serialized(function):
 class Candidate:
     """Bounded private stage. Use only within begin(); publish at most once."""
 
-    def __init__(self, seal, context, doc_key, source, names, maximum, owner, expected):
+    def __init__(self, seal, context, doc_key, source, names, maximum, owner, expected, base):
         if seal is not _SEAL:
             raise _error()
         self._context, self._doc_key, self._source = context, doc_key, source
         self._names, self._maximum, self._owner = names, maximum, owner
         self._expected, self._generation = expected, uuid.uuid4().hex
+        self._base_view = (None if expected is None else GenerationView(
+            _SEAL, context, doc_key, source, expected, base["files"],
+            owner / "generations" / expected["generation"]))
         self._operation = threading.RLock()
         self._stage = owner / (".stage-" + self._generation)
         self._written, self._records, self._size = set(), {}, 0
@@ -542,6 +545,17 @@ class Candidate:
 
     def __repr__(self):
         return "Candidate(<protected>)"
+
+    @property
+    def base_view(self) -> GenerationView | None:
+        """The immutable baseline captured by this candidate's exact CAS read.
+
+        Owner preparation must consume this view after begin, never a separate
+        open_current call followed by a later begin. The view does not follow
+        current if another candidate publishes while preparation is running.
+        """
+        _context(self._context)
+        return self._base_view
 
     def _check(self):
         _context(self._context)
@@ -712,7 +726,7 @@ def begin(context, doc_key, source, *, files, max_bytes):
     if not _integer(max_bytes, 0, MAX_PAYLOAD_BYTES):
         raise _error()
     owner = _owner(context, doc_key, source)
-    expected, _ = _current(context, doc_key, source, owner)
+    expected, base = _current(context, doc_key, source, owner)
     peak = max_bytes + MAX_MANIFEST_BYTES + MAX_POINTER_BYTES + CONTROL_BYTES
     reservation = resource_guard.reserve(peak, root=context._root, check=context.check)
     candidate = None
@@ -725,7 +739,8 @@ def begin(context, doc_key, source, *, files, max_bytes):
         # admitted separately under the unchanged original scope's effect.
         reservation.__enter__()
         entered = True
-        candidate = Candidate(_SEAL, context, doc_key, source, names, max_bytes, owner, expected)
+        candidate = Candidate(_SEAL, context, doc_key, source, names, max_bytes, owner,
+                              expected, base)
         yield candidate
     except BaseException as exc:
         primary = exc

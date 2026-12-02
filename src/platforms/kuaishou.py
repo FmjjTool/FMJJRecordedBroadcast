@@ -12,15 +12,15 @@ import re
 from datetime import datetime
 from typing import Optional
 
-import httpx
-
 from .base import PlatformBase, VideoInfo, now_str
+from .page_http import (KUAISHOU_GUEST_COOKIE, _target as _validate_page_target,
+                        fetch_html)
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
 
 # 游客固定 Cookie（PC_WEB 票据，视频页解析用）
-_GUEST_COOKIE = "kpf=PC_WEB; clientid=3; did=web_66ce2b981cc6326ce81c6593ec91501c"
+_GUEST_COOKIE = KUAISHOU_GUEST_COOKIE
 
 _VIDEO_URL_RE = re.compile(r"kuaishou\.com/f/([a-zA-Z0-9_-]+)", re.I)
 _VIDEO_ID_RE = re.compile(r"kuaishou\.com/short-video/([a-zA-Z0-9]+)", re.I)
@@ -79,13 +79,8 @@ def _get_cookie() -> str:
 
 
 def _fetch(url: str, cookie: str = "") -> str:
-    headers = {"User-Agent": UA, "Referer": "https://www.kuaishou.com/",
-               "Accept-Language": "zh-CN,zh;q=0.9"}
-    headers["Cookie"] = cookie if cookie else _GUEST_COOKIE
-    resp = httpx.get(url, headers=headers, timeout=20, follow_redirects=True)
-    if resp.status_code != 200:
-        raise RuntimeError(f"快手页面请求失败（HTTP {resp.status_code}）")
-    return resp.text
+    return fetch_html("kuaishou", url, cookie=cookie, user_agent=UA,
+                      guest_cookie=_GUEST_COOKIE if not cookie else "")
 
 
 def _to_int(v) -> int:
@@ -250,6 +245,11 @@ class KuaishouParser(PlatformBase):
 
         stop_check: 返回 True 时停止滚动并保留已捕获的部分（取消时断点保留）。
         """
+        # 浏览器导航是实际网络执行边界；必须在导入/启动 Playwright 前
+        # 用与页面 HTTP 入口相同的纯 URL 校验，避免正则只要看到
+        # kuaishou.com/profile/... 就把任意主机交给浏览器。短链、
+        # 嵌入式主机、非登记路径均保守拒绝，不让浏览器自行跟随跳转。
+        _validate_page_target("kuaishou", url)
         try:
             from playwright.sync_api import sync_playwright
         except ImportError:
@@ -287,13 +287,33 @@ class KuaishouParser(PlatformBase):
             try:
                 ctx = browser.new_context(user_agent=UA,
                                           viewport={"width": 1280, "height": 900},
-                                          locale="zh-CN")
+                                          locale="zh-CN", service_workers="block")
                 ck = _get_cookie()
                 for pair in ck.split(";"):
                     n, eq, v = pair.strip().partition("=")
                     if n and eq:
                         ctx.add_cookies([{"name": n, "value": v,
                                           "domain": ".kuaishou.com", "path": "/"}])
+                def guard_document_route(route):
+                    request = route.request
+                    if getattr(request, "resource_type", "") == "document":
+                        try:
+                            html = fetch_html(
+                                "kuaishou", request.url, cookie=ck, user_agent=UA,
+                                guest_cookie=_GUEST_COOKIE if not ck else "")
+                            route.fulfill(status=200,
+                                          content_type="text/html; charset=utf-8",
+                                          body=html)
+                        except Exception:
+                            route.abort()
+                        return
+                    route.continue_()
+
+                # 路由回调不能保证在 HTTP 重定向链中逐跳重新执行；
+                # document 仅使用不跟随重定向的受控传输，再交浏览器渲染。
+                # context 路由也覆盖 popup 首次导航，禁用 service worker
+                # 防止 document 绕过该执行边界。
+                ctx.route("**/*", guard_document_route)
                 page = ctx.new_page()
                 page.on("response", on_response)
                 try:

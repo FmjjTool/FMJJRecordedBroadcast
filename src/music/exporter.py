@@ -17,7 +17,14 @@ from .models import SongInfo, AlbumInfo, SearchResult
 #  主入口
 # ================================================================
 def export_all_formats(result: SearchResult, base_dir: str = "music_data", *,
-                       literal_strings: bool = False):
+                       literal_strings: bool = False, output=None):
+    """Export unchanged formats, optionally through a caller-owned output boundary.
+
+    The optional, Qt-free capability provides mkdir(path), open(path) (an
+    exclusive binary context manager), and checkpoint(). It owns path, lifetime
+    and byte limits; the exporter never falls back to direct I/O when supplied.
+    """
+    _checkpoint(output)
     if not result.songs:
         print("  无歌曲数据，跳过导出")
         return {}
@@ -30,57 +37,98 @@ def export_all_formats(result: SearchResult, base_dir: str = "music_data", *,
 
     # ---- raw 目录（原始英文） ----
     raw_root = os.path.join(base_dir, safe_dir, "raw")
-    os.makedirs(raw_root, exist_ok=True)
-    _export_raw_json(result, os.path.join(raw_root, "full_raw.json"))
+    _mkdir(raw_root, output)
+    _export_raw_json(result, os.path.join(raw_root, "full_raw.json"), output=output)
 
     # ---- translated 目录（中文汉化） ----
     trans_root = os.path.join(base_dir, safe_dir, "translated")
-    os.makedirs(trans_root, exist_ok=True)
+    _mkdir(trans_root, output)
 
     results = {}
 
     # 目录结构
-    sp = _export_directory_structure(result, trans_root)
+    sp = _export_directory_structure(result, trans_root, output=output)
     results["汇总JSON"] = sp
 
     # 完整JSON
-    fp = _export_full_json(result, os.path.join(trans_root, f"{safe_dir}_full.json"))
+    fp = _export_full_json(result, os.path.join(trans_root, f"{safe_dir}_full.json"), output=output)
     results["完整JSON"] = fp
 
     # Excel
     xp = _export_excel(result, os.path.join(trans_root, f"{safe_dir}.xlsx"),
-                       literal_strings=literal_strings)
+                       literal_strings=literal_strings, output=output)
     results["Excel"] = xp
 
     # Markdown
-    mp = _export_markdown(result, os.path.join(trans_root, f"{safe_dir}.md"))
+    mp = _export_markdown(result, os.path.join(trans_root, f"{safe_dir}.md"), output=output)
     results["Markdown"] = mp
 
     results["原始JSON"] = os.path.join(raw_root, "full_raw.json")
     results["输出目录"] = os.path.join(base_dir, safe_dir)
 
+    _checkpoint(output)
     return results
+
+
+def _checkpoint(output):
+    if output is not None:
+        output.checkpoint()
+
+
+def _mkdir(path, output):
+    if output is None:
+        os.makedirs(path, exist_ok=True)
+    else:
+        output.mkdir(path)
+
+
+def _write_json(data, filepath, output=None, **kwargs):
+    if output is None:
+        with open(filepath, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2, **kwargs)
+    else:
+        chunks = json.JSONEncoder(ensure_ascii=False, indent=2, **kwargs).iterencode(data)
+        _write_chunks(chunks, filepath, output)
+
+
+def _write_chunks(chunks, filepath, output):
+    # JSON encoders yield punctuation-sized tokens. Keep filesystem admission
+    # checks at bounded blocks rather than rescanning a directory per token.
+    with output.open(filepath) as stream:
+        pending = bytearray()
+        for index, chunk in enumerate(chunks):
+            if index % 128 == 0:
+                output.checkpoint()
+            data = chunk.encode("utf-8")
+            for start in range(0, len(data), 64 * 1024):
+                pending.extend(data[start:start + 64 * 1024])
+                if len(pending) >= 64 * 1024:
+                    stream.write(pending)
+                    pending.clear()
+        if pending:
+            stream.write(pending)
 
 
 # ================================================================
 #  Raw JSON（原始 Pydantic 模型字段名）
 # ================================================================
-def _export_raw_json(result: SearchResult, filepath: str):
+def _export_raw_json(result: SearchResult, filepath: str, *, output=None):
+    _checkpoint(output)
     data = result.model_dump(exclude_defaults=False)
-    with open(filepath, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2, default=str)
+    _write_json(data, filepath, output, default=str)
 
 
 # ================================================================
 #  目录结构
 # ================================================================
-def _export_directory_structure(result: SearchResult, root: str) -> str:
+def _export_directory_structure(result: SearchResult, root: str, *, output=None) -> str:
     all_platforms_str = "、".join(result.platforms_available) if result.platforms_available else ""
     summary_songs = []
     platform_count = {}
     seq = {}
 
     for s in result.songs:
+        _checkpoint(output)
         plat = s.platform_name or s.platform or "未知"
         seq[plat] = seq.get(plat, 0) + 1
 
@@ -89,10 +137,9 @@ def _export_directory_structure(result: SearchResult, root: str) -> str:
         platform_count[plat] = platform_count.get(plat, 0) + 1
 
         plat_dir = os.path.join(root, plat)
-        os.makedirs(plat_dir, exist_ok=True)
+        _mkdir(plat_dir, output)
         fname = f"{seq[plat]:02d}_{_safe(s.song_name)}_{_safe(s.singer or '未知')}.json"
-        with open(os.path.join(plat_dir, fname), "w", encoding="utf-8") as f:
-            json.dump(record, f, ensure_ascii=False, indent=2)
+        _write_json(record, os.path.join(plat_dir, fname), output)
 
     summary = {
         "采集时间": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -101,8 +148,7 @@ def _export_directory_structure(result: SearchResult, root: str) -> str:
         "所有歌曲": summary_songs,
     }
     sp = os.path.join(root, "all_platforms_summary.json")
-    with open(sp, "w", encoding="utf-8") as f:
-        json.dump(summary, f, ensure_ascii=False, indent=2)
+    _write_json(summary, sp, output)
     return sp
 
 
@@ -187,7 +233,8 @@ def _album_type(s: SongInfo) -> str:
 # ================================================================
 #  完整JSON（全中文）
 # ================================================================
-def _export_full_json(result: SearchResult, filepath: str):
+def _export_full_json(result: SearchResult, filepath: str, *, output=None):
+    _checkpoint(output)
     data = {
         "检索关键词": result.keyword,
         "上线平台": "、".join(result.platforms_available) if result.platforms_available else "",
@@ -202,8 +249,7 @@ def _export_full_json(result: SearchResult, filepath: str):
             mode: [_song_to_chinese(s, "") for s in songs]
             for mode, songs in result.fivesing_results.items()
         }
-    with open(filepath, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2, default=str)
+    _write_json(data, filepath, output, default=str)
     return filepath
 
 
@@ -290,7 +336,9 @@ def _album_to_chinese(a: AlbumInfo) -> dict:
 # ================================================================
 #  Excel
 # ================================================================
-def _export_excel(result: SearchResult, filepath: str, *, literal_strings: bool = False):
+def _export_excel(result: SearchResult, filepath: str, *, literal_strings: bool = False,
+                  output=None):
+    _checkpoint(output)
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
     import json as _json
@@ -309,11 +357,13 @@ def _export_excel(result: SearchResult, filepath: str, *, literal_strings: bool 
             cell = ws.cell(row=1, column=c, value=h)
             cell.font, cell.fill, cell.alignment, cell.border = hf, (fill or hfill), ha, bd
     def row(ws, r, vals):
+        _checkpoint(output)
         for c, v in enumerate(vals, 1):
             cell = ws.cell(row=r, column=c, value=v)
             cell.alignment, cell.border = ca, bd
     def wid(ws, mn=8, mx=60):
         for col in ws.columns:
+            _checkpoint(output)
             lens = [sum(2 if ord(ch) > 127 else 1 for ch in str(c.value or "")[:100]) for c in col]
             ws.column_dimensions[col[0].column_letter].width = min(max((max(lens) if lens else mn) + 2, mn), mx)
 
@@ -348,6 +398,7 @@ def _export_excel(result: SearchResult, filepath: str, *, literal_strings: bool 
     for i, s in enumerate(result.songs, 1):
         if s.extra:
             for key, val in s.extra.items():
+                _checkpoint(output)
                 val_str = _json.dumps(val, ensure_ascii=False) if not isinstance(val, str) else str(val)
                 row(ws3, ri, [i, s.platform_name, s.song_name, key, val_str[:500]])
                 ri += 1
@@ -382,20 +433,58 @@ def _export_excel(result: SearchResult, filepath: str, *, literal_strings: bool 
         # values as text in every sheet, including overview and raw API cells.
         for sheet in wb.worksheets:
             for cells in sheet.iter_rows():
+                _checkpoint(output)
                 for cell in cells:
                     if isinstance(cell.value, str):
                         cell.data_type = "s"
-    wb.save(filepath)
+    if output is None:
+        wb.save(filepath)
+    else:
+        try:
+            with output.open(filepath) as stream:
+                _save_excel_stream(wb, stream, output)
+        finally:
+            wb.close()
     return filepath
+
+
+def _save_excel_stream(workbook, stream, output):
+    """Stream worksheet XML into the bounded XLSX, without disk temporaries."""
+    from zipfile import ZipFile, ZIP_DEFLATED
+    from openpyxl.writer.excel import ExcelWriter
+    from openpyxl.worksheet._writer import WorksheetWriter
+    from openpyxl.drawing.spreadsheet_drawing import SpreadsheetDrawing
+
+    class StreamWriter(ExcelWriter):
+        def write_worksheet(self, sheet):
+            output.checkpoint()
+            sheet._drawing = SpreadsheetDrawing()
+            sheet._drawing.charts = sheet._charts
+            sheet._drawing.images = sheet._images
+            with self._archive.open(sheet.path[1:], "w") as entry:
+                writer = WorksheetWriter(sheet, out=entry)
+                try:
+                    writer.write()
+                finally:
+                    writer.close()
+            sheet._rels = writer._rels
+            self.manifest.append(sheet)
+            output.checkpoint()
+
+    with ZipFile(stream, "w", compression=ZIP_DEFLATED, allowZip64=True) as archive:
+        StreamWriter(workbook, archive).write_data()
+    output.checkpoint()
 
 
 # ================================================================
 #  Markdown
 # ================================================================
-def _export_markdown(result: SearchResult, filepath: str):
+def _export_markdown(result: SearchResult, filepath: str, *, output=None):
     import json as _json
     lines = []
-    a = lines.append
+    def a(line):
+        _checkpoint(output)
+        lines.append(line)
     a("# 音乐信息获取报告")
     a("")
     a(f"- **关键词**: `{result.keyword}`")
@@ -473,8 +562,12 @@ def _export_markdown(result: SearchResult, filepath: str):
                 a(f"- **{k}**: {v}")
             a("")
 
-    with open(filepath, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+    if output is None:
+        with open(filepath, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines))
+    else:
+        _write_chunks((("\n" if index else "") + line for index, line in enumerate(lines)),
+                      filepath, output)
     return filepath
 
 

@@ -463,28 +463,21 @@ def _collect_scheduled_archive(action: str, doc: dict) -> bool:
         if not key:
             log(f"[{name}] {label}目标无效，未采集")
             return False
-        owner = revision if action == "revisions" else members
-        generation = _identity_call(owner.capture_ticket, key)
-        result = (_identity_call(owner.collect, doc, incremental=True)
-                  if action == "revisions" else _identity_call(owner.collect, doc))
-        if not isinstance(result, dict) or result.get("doc_key") != key:
-            log(f"[{name}] {label}返回目标不一致，未保存")
-            return False
-        if result.get("ok") is False or result.get("error"):
-            log(f"[{name}] {label}采集失败，未保存")
-            return False
-        if result.get("complete") is not True:
-            log(f"[{name}] {label}未采集完整，保留已有存档且不保存本次结果")
-            return False
-        if action == "members" and (not isinstance(result.get("users"), list)
-                                    or not result["users"]):
-            log(f"[{name}] 成员名单为空或无效（可能无管理权限），"
-                "保留已有存档且不保存本次结果")
-            return False
-        saved = _identity_call(owner.save, result, expected_generation=generation)
-        if (not isinstance(saved, dict) or saved.get("doc_key") != key
+        from . import history
+        def validate_result(result):
+            if (type(result) is not dict or result.get("doc_key") != key
+                    or result.get("ok") is False or result.get("error")
+                    or result.get("complete") is not True):
+                raise ValueError("定时历史采集结果不完整，保留完整旧代")
+            if action == "members" and (type(result.get("users")) is not list
+                                         or not result["users"]):
+                raise ValueError("定时成员名单为空或无效，保留完整旧代")
+        saved = _identity_call(history.capture_current, action, doc,
+                               incremental=True, validate_result=validate_result)
+        history.check_result(saved)
+        if (saved.get("doc_key") != key
                 or saved.get("ok") is False or saved.get("error")):
-            log(f"[{name}] {label}存档回执异常，可能已有部分本地结果，请检查")
+            log(f"[{name}] {label}采集代回执异常，请检查当前存档")
             return False
         failed_exports = [kind for kind in ("json", "excel")
                           if saved.get(f"{kind}_error")]
@@ -504,7 +497,7 @@ def _collect_scheduled_archive(action: str, doc: dict) -> bool:
         raise
     except Exception as exc:  # noqa: BLE001 - 单文档失败继续；不记录网络异常正文/凭据
         log(f"[{name}] {label}采集或存档失败（{type(exc).__name__}），"
-            "可能已有部分本地结果，继续其余任务")
+            "未确认采集代成功，保留现场且不自动重试；继续其余任务")
         return False
 
 

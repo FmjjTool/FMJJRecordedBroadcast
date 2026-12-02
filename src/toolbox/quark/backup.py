@@ -332,6 +332,9 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
             if isinstance(getattr(client, 'session', None), NetdiskSession):
                 resume = bind_resume(resume, client.session)
             has_resume = bool(resume.load())
+            preflight = getattr(client, 'validate_upload_resume', None)
+            validated_resume = bool(has_resume and callable(preflight)
+                                    and preflight(path, remote_dir, resume=resume))
         except Exception:  # noqa: BLE001 - 本地源和断点必须先于云端副作用验证
             result.failed += 1
             result.errors.append(f"{rel}：本地文件或上传断点校验失败，未访问云端")
@@ -346,7 +349,8 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
             continue
 
         try:
-            cloud_index = _cloud_index(remote_dir)
+            # 已核验的原任务必须先续传/确认，不能被同名大小去重或建目录替代。
+            cloud_index = {} if validated_resume else _cloud_index(remote_dir)
         except Exception as exc:  # noqa: BLE001 - 未知目录状态不得当作空目录上传
             result.failed += 1
             done_bytes += stat.st_size

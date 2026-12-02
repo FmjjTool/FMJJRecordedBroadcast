@@ -1046,7 +1046,6 @@ def save_dashboard_watch_settings(selection, expected_revision):
     from .convert_cache_store import save_dashboard_watch_settings as save
     return save(*_recording_config_locations(), selection, expected_revision)
 
-
 @contextmanager
 def image_sorter_context_readonly_session():
     """Pin the selected existing public settings and expose its canonical cache location."""

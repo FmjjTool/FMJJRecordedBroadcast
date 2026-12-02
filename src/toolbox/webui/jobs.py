@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -17,6 +18,7 @@ from dataclasses import dataclass, field
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
+from toolbox.recording_download import DownloadError, RecordingDownload, RecordingReceipt
 from toolbox.webui.errors import ApiError
 from toolbox.webui.privacy import PrivacyError, clean_text, public_payload
 
@@ -33,6 +35,9 @@ _MAX_JOB_DISK_BYTES = 512 * 1024 * 1024
 _MAX_RETAINED_DISK_BYTES = 2 * 1024 * 1024 * 1024
 _MAX_WORKSPACE_ENTRIES = 4096
 _MAX_STORAGE_ENTRIES = 16384
+_MAX_DOWNLOAD_LEASES = 4
+_MAX_JOB_DOWNLOAD_LEASES = 2
+_MAX_DOWNLOAD_SECONDS = 60.0
 
 
 class JobLimitError(RuntimeError):
@@ -96,6 +101,10 @@ class _RecordingHandle:
         self.verify()
         self._output.flush()
 
+    def snapshot(self):
+        self.verify()
+        return self._output.snapshot()
+
     def close(self):
         if not self._close_attempted:
             self._close_attempted = True
@@ -114,6 +123,8 @@ class _QuotaFile:
         self._native_recording = native_recording
         self._closed = True
         self._handle = None
+        self._digest = hashlib.sha256() if native_recording else None
+        self._written_size = 0
         with job._disk_lock:
             job.checkpoint()
             try:
@@ -212,9 +223,16 @@ class _QuotaFile:
                 while written < view.nbytes:
                     job.checkpoint()
                     part = view[written:written + 1024 * 1024]
+                    if self._native_recording:
+                        # The digest must cover the exact immutable bytes
+                        # submitted, even if the producer mutates its buffer.
+                        part = bytes(part)
                     count = self._handle.write(part)
-                    if type(count) is not int or not 0 < count <= part.nbytes:
+                    if type(count) is not int or not 0 < count <= len(part):
                         raise OSError
+                    if self._native_recording:
+                        self._digest.update(part[:count])
+                        self._written_size += count
                     written += count
                     job._checkpoint_state()
                 self._handle.flush()
@@ -250,17 +268,35 @@ class _QuotaFile:
                     self._fail()
                 return
             self._closed = True
-            close_ok = False
+            close_ok, receipt, failure = False, None, None
             try:
-                self._handle.close()
-                close_ok = True
-            except (OSError, ValueError):
-                self._fail()
+                if self._native_recording:
+                    self._handle.flush()
+                    identity, size = self._handle.snapshot()
+                    if size != self._written_size:
+                        raise DownloadError()
+                    receipt = RecordingReceipt(identity, size, self._digest.digest())
+            except BaseException as exc:
+                failure = exc
             finally:
+                # Snapshot/flush failure must still attempt the real close.
+                try:
+                    closed = self._handle.close()
+                    close_ok = closed is True if self._native_recording else True
+                except BaseException as exc:
+                    failure = failure or exc
+                    close_ok = False
                 if not self._native_recording or close_ok:
                     self._job._outputs.discard(self)
                 else:
                     self._job._limit("output_close")
+            if failure is not None or not close_ok:
+                if failure is not None and not isinstance(failure, Exception):
+                    self._job._limit("output_close")
+                    raise failure
+                self._fail()
+            if self._native_recording:
+                self._job._recording_receipts[self._path] = receipt
 
     def __enter__(self):
         return self
@@ -419,6 +455,12 @@ def _copy_result(value: dict | None) -> dict | None:
         raise JobResultError("任务结果格式或资源限制校验失败") from None
 
 
+@dataclass(frozen=True)
+class _RecordingArtifact:
+    path: Path
+    receipt: RecordingReceipt
+
+
 @dataclass
 class Job:
     id: str
@@ -442,10 +484,18 @@ class Job:
     _disk_lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
     _storage_root: Path | None = field(default=None, init=False, repr=False)
     _outputs: set = field(default_factory=set, init=False, repr=False)
+    _recording_receipts: dict = field(default_factory=dict, init=False, repr=False)
+    _recording_artifacts: list = field(default_factory=list, init=False, repr=False)
+    _download_leases: set = field(default_factory=set, init=False, repr=False)
+    _recording_download_required: bool = field(default=False, init=False, repr=False)
     _publication_guard: object = field(default=None, init=False, repr=False)
     _publication_effect_factory: object = field(default=None, init=False, repr=False)
     _publication_bound: bool = field(default=False, init=False, repr=False)
     _publication_rejected: bool = field(default=False, init=False, repr=False)
+
+    def __post_init__(self):
+        # Mutable public DTO fields must not downgrade a native output receipt.
+        self._recording_download_required = self.kind == "record_repair"
 
     @property
     def active(self):
@@ -641,13 +691,20 @@ class Job:
         with self._disk_lock:
             self.checkpoint()
             try:
-                if len(self.files) >= _MAX_JOB_FILES:
+                if (len(self.files) >= _MAX_JOB_FILES
+                        or self._recording_download_required
+                        and len(self._recording_artifacts) >= _MAX_JOB_FILES):
                     raise ValueError
                 target = _artifact_path(path, self.workspace)
+                receipt = self._recording_receipts.get(target)
+                if self._recording_download_required and type(receipt) is not RecordingReceipt:
+                    raise ValueError
             except (OSError, ValueError, TypeError):
                 self._limit("artifact")
                 raise ValueError("任务产物校验失败") from None
             self._checkpoint_state()
+            if self._recording_download_required:
+                self._recording_artifacts.append(_RecordingArtifact(target, receipt))
             self.files.append(target)
 
     def public(self) -> dict:
@@ -672,6 +729,97 @@ class Job:
         return public_payload(payload)
 
 
+class DownloadTicket:
+    """One-shot lazy admission; creating a response opens no native input."""
+    __slots__ = ("_manager", "_job", "_artifact", "_filename", "_kind",
+                 "_size", "_lock", "_used")
+
+    def __init__(self, manager, job, artifact):
+        self._manager, self._job, self._artifact = manager, job, artifact
+        self._filename, self._kind = artifact.path.name, "record_repair"
+        self._size = artifact.receipt.size
+        self._lock, self._used = threading.Lock(), False
+
+    @property
+    def filename(self):
+        return self._filename
+
+    @property
+    def kind(self):
+        return self._kind
+
+    @property
+    def size(self):
+        return self._size
+
+    def open(self):
+        with self._lock:
+            if self._used:
+                raise DownloadError()
+            self._used = True
+        return self._manager._open_download(self)
+
+
+class _DownloadLease:
+    """Manager-owned accounting survives every uncertain native close."""
+    def __init__(self, manager, job, artifact, *, deadline):
+        self._manager, self._job = manager, job
+        self._revoked = threading.Event()
+        self._reader = RecordingDownload(
+            artifact.path, artifact.receipt,
+            deadline=deadline,
+            check=self._check_current)
+
+    @property
+    def size(self):
+        return self._reader.size
+
+    @property
+    def deadline(self):
+        return self._reader.deadline
+
+    def _check_current(self):
+        manager, job = self._manager, self._job
+        if self._revoked.is_set():
+            raise DownloadError()
+        with manager._lock:
+            if (manager._closed or manager._jobs.get(job.id) is not job
+                    or self not in manager._download_leases
+                    or self not in job._download_leases):
+                raise DownloadError()
+            with job._state_lock:
+                if (not job._finished.is_set() or job.status != "done"
+                        or job.cancel_requested or job._limit_reason
+                        or job._publication_rejected):
+                    raise DownloadError()
+
+    def _open(self):
+        self._reader.open()
+        self._reader.check()
+        return self
+
+    def read(self, count):
+        return self._reader.read(count)
+
+    def check(self):
+        self._reader.check()
+
+    def verify_end(self):
+        self._reader.verify_end()
+
+    def close(self):
+        # Never enter manager -> reader: close/read take reader -> manager.
+        # Revocation only sets an Event, including during native synchronous IO.
+        if self._reader.close() is not True:
+            return False
+        self._manager._release_download(self)
+        return True
+
+
+def _job_retained(job):
+    return bool(job._download_leases or job._outputs)
+
+
 class JobManager:
     def __init__(self):
         self._jobs: dict[str, Job] = {}
@@ -679,6 +827,7 @@ class JobManager:
         self._root = Path(tempfile.mkdtemp(prefix="fmjj_webui_"))
         self._closed = False
         self._disk_lock = threading.RLock()
+        self._download_leases: set[_DownloadLease] = set()
 
     def submit(self, kind: str, fn) -> Job:
         now = time.time()
@@ -696,7 +845,7 @@ class JobManager:
                 raise ApiError("运行中任务过多，请稍后重试", status=429)
             while len(self._jobs) >= _MAX_RETAINED_JOBS:
                 completed = [item for item in self._jobs.values()
-                             if not item.active]
+                             if not item.active and not _job_retained(item)]
                 if not completed:
                     raise ApiError("任务容量已满，请稍后重试", status=429)
                 oldest = min(completed, key=lambda item: item.created)
@@ -847,10 +996,13 @@ class JobManager:
                 monitor.join(timeout=1)
             with self._lock:
                 closed = self._closed
-                if closed:
+                if closed and not _job_retained(job):
                     self._jobs.pop(job.id, None)
+                    remove_job = True
+                else:
+                    remove_job = False
                 remove_root = closed and not self._jobs
-            if closed:
+            if remove_job:
                 with self._disk_lock:
                     shutil.rmtree(job.workspace, ignore_errors=True)
             if remove_root:
@@ -894,8 +1046,19 @@ class JobManager:
                 job.message = "正在停止；等待当前操作退出，操作仍可能继续"
         return True
 
-    def download(self, job_id: str) -> Path | None:
+    def download(self, job_id: str) -> Path | DownloadTicket | None:
         job = self.get(job_id)
+        if job is not None and job._recording_download_required:
+            with self._lock:
+                if self._closed or self._jobs.get(str(job_id)) is not job:
+                    return None
+                with job._state_lock:
+                    if (not job._finished.is_set() or job.status != "done"
+                            or job.cancel_requested or job._limit_reason
+                            or job._publication_rejected or not job._recording_artifacts):
+                        return None
+                    # Public files/kind are mutable DTOs, never capabilities.
+                    return DownloadTicket(self, job, job._recording_artifacts[0])
         if job is None or job.active or job.status != "done" or not job.files:
             return None
         try:
@@ -904,9 +1067,60 @@ class JobManager:
         except (OSError, ValueError, JobLimitError):
             return None
 
+    def _open_download(self, ticket):
+        deadline = time.monotonic() + _MAX_DOWNLOAD_SECONDS
+        lease = None
+        try:
+            with self._lock:
+                job, artifact = ticket._job, ticket._artifact
+                if (self._closed or self._jobs.get(job.id) is not job
+                        or not job._recording_download_required
+                        or not any(item is artifact for item in job._recording_artifacts)
+                        or job._recording_receipts.get(artifact.path) is not artifact.receipt
+                        or len(self._download_leases) >= _MAX_DOWNLOAD_LEASES
+                        or len(job._download_leases) >= _MAX_JOB_DOWNLOAD_LEASES):
+                    raise DownloadError()
+                with job._state_lock:
+                    if (not job._finished.is_set() or job.status != "done"
+                            or job.cancel_requested or job._limit_reason
+                            or job._publication_rejected):
+                        raise DownloadError()
+                # Admission scans are bounded and precede the lease's native
+                # IO. No shared lock crosses hashing or network transmission.
+                job.check_limits()
+                lease = _DownloadLease(self, job, artifact, deadline=deadline)
+                self._download_leases.add(lease)
+                job._download_leases.add(lease)
+            return lease._open()
+        except BaseException as exc:
+            if lease is not None:
+                lease.close()
+            if not isinstance(exc, Exception):
+                raise
+            raise DownloadError() from None
+
+    def _release_download(self, lease):
+        job = lease._job
+        with self._lock:
+            if lease not in self._download_leases:
+                return
+            self._download_leases.remove(lease)
+            job._download_leases.discard(lease)
+            remove_job = (self._closed and not job.active and not _job_retained(job)
+                          and self._jobs.get(job.id) is job)
+            if remove_job:
+                self._jobs.pop(job.id, None)
+            remove_root = self._closed and not self._jobs
+        if remove_job:
+            with self._disk_lock:
+                shutil.rmtree(job.workspace, ignore_errors=True)
+        if remove_root:
+            shutil.rmtree(self._root, ignore_errors=True)
+
     def _prune_locked(self, now: float) -> None:
         expired = [job_id for job_id, job in self._jobs.items()
-                   if not job.active and now - job.created > 2 * 3600]
+                   if not job.active and not _job_retained(job)
+                   and now - job.created > 2 * 3600]
         for job_id in expired:
             job = self._jobs.pop(job_id, None)
             if job is not None:
@@ -917,10 +1131,12 @@ class JobManager:
         with self._lock:
             self._closed = True
             completed = []
+            for lease in self._download_leases:
+                lease._revoked.set()
             for job_id, job in list(self._jobs.items()):
                 if job.active:
                     job.cancel_requested = True
-                else:
+                elif not _job_retained(job):
                     completed.append(job)
                     self._jobs.pop(job_id, None)
             remove_root = not self._jobs

@@ -34,6 +34,7 @@ from toolbox.utils import sanitize_filename
 from . import config as cfg_mod
 from . import storage_guard as guard
 from . import tables as tables_mod
+from . import job_runtime
 from .tables import row_summary
 
 CST = timezone(timedelta(hours=8))
@@ -621,13 +622,92 @@ def _update(conn, rec: dict, **fields) -> None:
          rec["record_id"], rec["field"], rec["idx"]))
 
 
-@guard.serialized(lambda: cfg_mod.tables_db_path(), 3)
 def download_doc(doc_key: str, doc_name: str, on_status=None, path=None,
                  limit: int = 0, tab_ids: set | None = None) -> dict:
     """下载该文档全部未落盘的图片，返回本次统计（limit 仅用于调试）。
 
     tab_ids：只处理这些子表的图片（自动维护按勾选范围同步）；None = 全部。
     """
+    from . import http_api
+    # Freeze only plain bounded inputs before any directory, lock or worker.
+    if (tab_ids is not None and (type(tab_ids) not in (set, frozenset)
+                                or len(tab_ids) > 1000)):
+        raise job_runtime.JobRuntimeError("input")
+    frozen_tabs = tab_ids.copy() if tab_ids is not None else None
+    if (type(doc_key) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,256}", doc_key) is None
+            or not job_runtime._text(doc_name, 512)
+            or any(0xD800 <= ord(char) <= 0xDFFF for char in doc_name)
+            or type(limit) is not int or not 0 <= limit <= MAX_IMAGES_PER_DOC
+            or (on_status is not None and not callable(on_status))
+            or (frozen_tabs is not None and (len(frozen_tabs) > 1000
+                or any(type(tab) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,256}", tab) is None for tab in frozen_tabs)))):
+        raise job_runtime.JobRuntimeError("input")
+    if path is not None:
+        # The legacy parameter is an assertion of the configured database,
+        # never a worker-selected path or an additional storage capability.
+        if type(path) not in (str, type(Path())):
+            raise job_runtime.JobRuntimeError("input")
+        from toolbox import config_manager
+        expected = (Path(config_manager.get_export_dir_readonly())
+                    / config_manager.EXPORT_CATEGORIES["tcdoc"] / "tables.db")
+        if str(path) != str(expected):
+            raise job_runtime.JobRuntimeError("input")
+    frozen_tabs = sorted(frozen_tabs) if frozen_tabs is not None else None
+    with http_api.job_identity_scope():
+        result = _download_supervised(doc_key, doc_name, limit=limit,
+                                      tab_ids=frozen_tabs, on_status=on_status)
+        if not job_runtime.is_worker():
+            check_download_result(result)
+        return result
+
+
+class _DownloadReceipt(dict):
+    """Parent-only result bound to its original task, never sent over IPC."""
+
+    __slots__ = ("_scope", "_snapshot", "_limit")
+
+    def __init__(self, result, scope, limit):
+        super().__init__(result)
+        self["errors"] = list(result["errors"])
+        self._scope = scope
+        self._limit = limit
+        self._snapshot = {**result, "errors": list(result["errors"])}
+
+
+def check_download_result(result) -> None:
+    """Recheck the original task before publishing an asynchronous result."""
+    from . import http_api
+    if type(result) is not _DownloadReceipt:
+        raise http_api.SessionStopped("采集任务安全校验失败，已停止") from None
+    result._scope.check()
+    try:
+        job_runtime._archive_result({"operation": "images_download", "kwargs": {
+            "doc_key": result._snapshot["doc_key"], "limit": result._limit}}, dict(result))
+    except job_runtime.JobRuntimeError:
+        result._scope.stop()
+    if dict(result) != result._snapshot:
+        result._scope.stop()
+
+
+def _download_receipt(result, scope, limit):
+    from . import http_api
+    if scope is not http_api._JOB_IDENTITY.get() or type(result) is not dict:
+        scope.stop()
+    receipt = _DownloadReceipt(result, scope, limit)
+    check_download_result(receipt)
+    return receipt
+
+
+@job_runtime.supervised("images_download")
+def _download_supervised(doc_key, doc_name, *, limit, tab_ids, on_status=None):
+    # Supervision stays outside the durable workflow lock: the worker owns
+    # lock waiting, database/HTTP/pool lifetimes, decoding and result creation.
+    return _download_owned(doc_key, doc_name, on_status, limit=limit, tab_ids=tab_ids)
+
+
+@guard.serialized(lambda: cfg_mod.tables_db_path(), 3)
+def _download_owned(doc_key, doc_name, on_status=None, path=None,
+                    limit=0, tab_ids=None):
     from . import http_api
     with http_api.job_identity_scope() as scope:
         budget = _ImageBudget(scope)

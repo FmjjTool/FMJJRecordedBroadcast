@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from toolbox.webui.errors import NotFound
-from toolbox.webui.jobs import JobManager
+from toolbox.webui.jobs import DownloadTicket, JobManager
 from toolbox.webui.isolated_calls import IsolatedCalls
-from toolbox.webui.server import (AttachmentResponse, BytesResponse,
+from toolbox.webui.server import (AttachmentResponse, BytesResponse, ControlledDownloadResponse,
                                   FileResponse, RangeResponse, WebUIServer)
 from toolbox.webui.services.account_config import AccountConfigService
 from toolbox.webui.services.assets import AssetService
@@ -1261,6 +1261,11 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
         path = jobs.download(job_id)
         if path is None:
             raise NotFound("任务文件不存在")
+        if isinstance(path, DownloadTicket):
+            mime = ("video/mp2t" if path.filename.lower().endswith(".ts")
+                    else "video/x-flv" if path.filename.lower().endswith(".flv")
+                    else "application/octet-stream")
+            return ControlledDownloadResponse(path, mime)
         job = jobs.get(job_id)
         content_type = "application/zip"
         if job is not None and job.kind == "shopping_export" and path.suffix.lower() == ".xlsx":

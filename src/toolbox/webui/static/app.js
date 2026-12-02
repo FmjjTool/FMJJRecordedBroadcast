@@ -1003,9 +1003,192 @@
     load();
   }
 
+  function createCollectedDownloadUI(page, cap, changed, current) {
+    cap = cap || {};
+    var valid = cap.available === true && Array.isArray(cap.qualities)
+      && cap.qualities.length > 0 && cap.qualities.length <= 12
+      && cap.qualities.every(function (v) { return typeof v === 'string' && v.length <= 30; })
+      && Array.isArray(cap.threads) && cap.threads.length > 0
+      && cap.threads.every(function (v) { return Number.isInteger(v) && [1, 2, 4, 8, 16, 32, 64].indexOf(v) >= 0; })
+      && cap.qualities.indexOf(cap.default_quality) >= 0 && cap.threads.indexOf(cap.default_threads) >= 0
+      && Number.isInteger(cap.max_records) && cap.max_records > 0 && cap.max_records <= 500;
+    var quality = h('select', { class: 'input', 'aria-label': '下载画质', style: 'width:140px;max-width:100%' });
+    var threads = h('select', { class: 'input', 'aria-label': '下载线程', style: 'width:140px;max-width:100%' });
+    if (valid) {
+      cap.qualities.forEach(function (v) { quality.appendChild(h('option', { value: v }, v)); });
+      cap.threads.forEach(function (v) { threads.appendChild(h('option', { value: String(v) }, String(v))); });
+      var draft = state.collected.downloadDraft || {};
+      quality.value = cap.qualities.indexOf(draft.quality) >= 0 ? draft.quality : cap.default_quality;
+      threads.value = String(cap.threads.indexOf(draft.threads) >= 0 ? draft.threads : cap.default_threads);
+    }
+    function draftChanged() { state.collected.downloadDraft = { quality: quality.value, threads: Number(threads.value) }; }
+    quality.addEventListener('change', draftChanged); threads.addEventListener('change', draftChanged);
+    [quality, threads].forEach(function (field) { field.addEventListener('wheel', function () { field.blur(); }); });
+    var note = h('div', { class: 'muted small', style: 'overflow-wrap:anywhere' }, valid
+      ? [cap.thread_note, cap.quality_note, cap.unsupported_note].filter(Boolean).join(' ')
+      : '受控下载能力不可用，请刷新概览后重试。');
+    var controls = h('div', {}, h('div', { class: 'toolbar' },
+      h('label', { class: 'check' }, '下载画质', quality),
+      h('label', { class: 'check' }, '下载线程', threads)), note);
+    var host = h('div', { 'data-download-status': '', 'aria-live': 'polite' });
+    var markerKey = 'webui-collected-download-v1';
+    if (!state.collected.downloadTask) {
+      try {
+        var rawMarker = sessionStorage.getItem(markerKey);
+        if (rawMarker !== null) {
+          var marker = JSON.parse(rawMarker);
+          var known = marker && typeof marker === 'object' && !Array.isArray(marker)
+            && typeof marker.job === 'string' && /^[0-9a-f]{12}$/.test(marker.job)
+            && Number.isInteger(marker.count) && marker.count > 0 && marker.count <= cap.max_records;
+          state.collected.downloadTask = { phase: known ? 'running' : 'unknown', job: known ? marker.job : '', count: known ? marker.count : 0 };
+        }
+      } catch (ignored) { state.collected.downloadTask = { phase: 'unknown', job: '', count: 0 }; }
+    }
+    function remember(task) {
+      try { sessionStorage.setItem(markerKey, JSON.stringify({ job: task.job || '', count: task.count || 0 })); return true; }
+      catch (ignored) { return false; }
+    }
+    function forget() { try { sessionStorage.removeItem(markerKey); } catch (ignored) {} }
+    function active(task) { return !!task && ['submitting', 'running', 'unknown'].indexOf(task.phase) >= 0; }
+    var dialogOpen = false;
+    function locked() { return dialogOpen || active(state.collected.downloadTask); }
+    function busy() { return !valid || locked(); }
+    function sync() {
+      quality.disabled = threads.disabled = busy();
+      if (current()) changed();
+    }
+    function receipt(result, status) {
+      var box = h('div', { class: 'card', 'data-download-receipt': '', style: 'margin-top:12px;overflow-wrap:anywhere' });
+      var complete = result && result.complete === true && status === 'done';
+      box.appendChild(h('div', { class: 'row-title' }, complete ? '下载已完成' : status === 'cancelled' ? '下载已取消，已完成文件保留' : '下载未完整完成，请核对逐项回执'));
+      if (!result || typeof result !== 'object' || Array.isArray(result)) {
+        box.appendChild(h('div', { class: 'muted small' }, '任务已经结束，但下载回执不可用；请核对服务端文件。'));
+      } else {
+        box.appendChild(h('div', {}, String(result.summary || '请按逐项回执核对已完成和未完成内容。')));
+        if (Array.isArray(result.files)) {
+          var labels = { downloaded: '已下载', skipped: '已跳过', failed: '失败', unsupported: '不支持', cancelled: '已取消', unstarted: '未开始', published_unverified: '已发布待核对' };
+          var files = result.files.slice(0, 2000), at = 0;
+          var more = h('button', { type: 'button', class: 'btn', style: 'margin-top:8px' }, '显示更多回执');
+          box.appendChild(more);
+          function drawFiles() {
+            var end = Math.min(at + 20, files.length);
+            for (; at < end; at++) {
+              var file = files[at];
+              if (!file || typeof file !== 'object') continue;
+              box.insertBefore(h('div', { class: 'small', style: 'margin-top:4px;overflow-wrap:anywhere' },
+                (labels[file.status] || '待核对') + ' · ' + String(file.name || ('条目 ' + (Number.isInteger(file.record) && file.record >= 0 ? file.record + 1 : at + 1)))
+                + (file.message ? ' · ' + String(file.message) : '')), more);
+            }
+            more.hidden = at >= files.length;
+            more.textContent = '显示更多回执（已显示 ' + at + ' / ' + files.length + '）';
+          }
+          more.addEventListener('click', drawFiles); drawFiles();
+          if (result.files.length > files.length) box.appendChild(h('div', { class: 'muted small' }, '另有回执超过页面预算，请保留任务编号核对完整回执。'));
+        }
+      }
+      return box;
+    }
+    var timer = null;
+    function draw() {
+      if (!current()) return;
+      clearTimeout(timer); host.replaceChildren();
+      var task = state.collected.downloadTask;
+      if (!task) { sync(); return; }
+      if (task.phase === 'settled') { host.appendChild(receipt(task.result, task.status)); sync(); return; }
+      var box = h('div', { class: 'job', style: 'margin-top:12px;overflow-wrap:anywhere' });
+      var message = h('span', { class: 'job-status' });
+      var bar = h('div', { class: 'progress is-indeterminate' }, h('i', { style: 'width:35%' }));
+      box.appendChild(message);
+      if (task.phase === 'unknown') {
+        message.textContent = '下载提交结果未确认，可能已经开始。本页已锁定重复提交；请先在服务端核对本次下载。';
+        box.appendChild(h('div', { class: 'muted small' }, '当前接口没有按提交标识查询任务的能力，页面不会自动重发下载请求。'));
+      } else if (task.phase === 'submitting') {
+        message.textContent = '正在提交 ' + task.count + ' 条下载…'; box.appendChild(bar);
+      } else {
+        message.textContent = task.pollError || task.message || '下载进行中';
+        box.appendChild(h('div', { class: 'muted small' }, '任务编号：' + task.job)); box.appendChild(bar);
+        if (Number.isFinite(task.progress)) { bar.classList.remove('is-indeterminate'); bar.firstChild.style.width = Math.round(Math.max(0, Math.min(1, task.progress)) * 100) + '%'; }
+        var cancel = h('button', { class: 'btn', type: 'button', disabled: !!task.cancelRequested }, task.cancelRequested ? '取消中…' : '取消任务');
+        cancel.addEventListener('click', function () {
+          if (task !== state.collected.downloadTask || task.cancelRequested || !current()) return;
+          task.cancelRequested = true; draw();
+          post('/api/jobs/' + task.job + '/cancel', {}).then(function () {
+            if (task === state.collected.downloadTask && current()) poll(task);
+          }).catch(function () {
+            if (task !== state.collected.downloadTask) return;
+            task.pollError = '取消结果未确认，请重新读取任务状态；不会自动重发取消请求。'; if (current()) draw();
+          });
+        });
+        box.appendChild(h('div', { class: 'toolbar', style: 'margin-top:8px' }, cancel,
+          h('button', { class: 'btn', type: 'button', onclick: function () { poll(task); } }, '重新读取任务状态')));
+        if (task.logs) box.appendChild(h('pre', { class: 'job-log' }, task.logs));
+      }
+      host.appendChild(box); sync();
+    }
+    function poll(task) {
+      if (!current() || task !== state.collected.downloadTask || task.phase !== 'running' || task.polling) return;
+      clearTimeout(timer); task.polling = true;
+      var pollSequence = task.pollSequence = (task.pollSequence || 0) + 1;
+      api('/api/jobs/' + task.job).then(function (job) {
+        if (task !== state.collected.downloadTask || pollSequence !== task.pollSequence) return;
+        task.polling = false;
+        if (!job || job.id !== task.job || job.kind !== 'collected_download' || ['queued', 'pending', 'running', 'done', 'error', 'cancelled'].indexOf(job.status) < 0) throw new Error('下载任务回执不匹配');
+        task.pollError = ''; task.message = job.message; task.progress = job.progress;
+        task.logs = Array.isArray(job.logs) ? job.logs.slice(-300).join('\n') : '';
+        if (['done', 'error', 'cancelled'].indexOf(job.status) >= 0) { task.phase = 'settled'; task.status = job.status; task.result = job.result; forget(); }
+        if (!current()) return;
+        draw(); if (task.phase === 'running') timer = setTimeout(function () { poll(task); }, 700);
+      }).catch(function () {
+        if (task !== state.collected.downloadTask || pollSequence !== task.pollSequence) return;
+        task.polling = false;
+        task.pollError = '下载状态读取失败，任务可能仍在进行。请重新读取，页面不会重新提交下载。'; if (current()) draw();
+      });
+    }
+    function submit(keys, selectedQuality, selectedThreads) {
+      var task = { phase: 'submitting', job: '', count: keys.length };
+      if (!remember(task)) { host.replaceChildren(empty('下载未提交：无法保留本次提交状态，请允许会话存储后重试。')); return; }
+      state.collected.downloadTask = task; draw();
+      post('/api/collected/download', { keys: keys.slice(), quality: selectedQuality, threads: selectedThreads }).then(function (data) {
+        if (task !== state.collected.downloadTask) return;
+        if (!data || typeof data.job !== 'string' || !/^[0-9a-f]{12}$/.test(data.job)) throw new Error('任务编号缺失');
+        task.phase = 'running'; task.job = data.job; remember(task); if (current()) { draw(); poll(task); }
+      }).catch(function () { if (task !== state.collected.downloadTask) return; task.phase = 'unknown'; remember(task); if (current()) draw(); });
+    }
+    function start(keys) {
+      if (busy() || !current()) return;
+      var threadValue = Number(threads.value);
+      if (!Array.isArray(keys) || !keys.length || keys.length > cap.max_records
+          || keys.some(function (key) { return typeof key !== 'string' || !key || key.length > 2048 || /[\u0000-\u001f\u007f]/.test(key); })
+          || new Set(keys).size !== keys.length || cap.qualities.indexOf(quality.value) < 0
+          || !Number.isInteger(threadValue) || String(threadValue) !== threads.value || cap.threads.indexOf(threadValue) < 0) {
+        host.replaceChildren(empty('下载未提交：请选择有效条目、画质和线程；一次最多 ' + cap.max_records + ' 条。')); return;
+      }
+      var selectedQuality = quality.value, selectedThreads = threadValue, confirmedKeys = keys.slice(); draftChanged();
+      var dialog = h('dialog', { style: 'max-width:calc(100vw - 32px);width:520px;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:12px;padding:16px' });
+      var cancel = h('button', { class: 'btn', type: 'button', autofocus: true }, '取消');
+      var proceed = h('button', { class: 'btn primary', type: 'button' }, '开始下载');
+      dialog.appendChild(h('div', { class: 'row-title' }, '下载勾选媒体'));
+      dialog.appendChild(h('p', {}, '将下载 ' + keys.length + ' 条记录，画质「' + selectedQuality + '」，最多 ' + selectedThreads + ' 个文件并行，保存到服务端导出目录。已有同名文件保留；不支持的画质或格式会明确失败。'));
+      dialog.appendChild(h('div', { class: 'toolbar', style: 'justify-content:flex-end' }, cancel, proceed));
+      dialogOpen = true; sync();
+      function close() { dialog.close(); dialog.remove(); dialogOpen = false; sync(); }
+      cancel.addEventListener('click', close);
+      dialog.addEventListener('cancel', function (event) { event.preventDefault(); close(); });
+      dialog.addEventListener('keydown', function (event) { if (event.key === 'Enter') { event.preventDefault(); close(); } });
+      proceed.addEventListener('click', function () { if (!valid || active(state.collected.downloadTask) || !current()) { close(); return; } proceed.disabled = true; close(); submit(confirmedKeys, selectedQuality, selectedThreads); });
+      page.appendChild(dialog); dialog.showModal(); cancel.focus();
+    }
+    return { controls: controls, host: host, busy: busy, locked: locked, start: start,
+      restore: function () { draw(); var task = state.collected.downloadTask; if (task && task.phase === 'running') { task.pollSequence = (task.pollSequence || 0) + 1; task.polling = false; poll(task); } } };
+  }
+
   function renderCollected(root) {
+    var generation = (state.collected.generation || 0) + 1;
+    state.collected.generation = generation;
+    function current() { return root.isConnected && state.route === 'collected' && generation === state.collected.generation; }
     setLoading(root, '正在读取采集结果概览…');
     api('/api/collected/overview').then(function (overview) {
+      if (!current()) return;
       state.collected.overview = overview;
       if (!state.collected.formats.size) {
         overview.formats.forEach(function (fmt) { state.collected.formats.add(fmt); });
@@ -1053,6 +1236,7 @@
 
       var grid = h('div', { class: 'grid cols-4 collected-grid' });
       var cols = {};
+      var downloadUI = createCollectedDownloadUI(root, overview.download, updateInfo, current);
 
       function column(key) {
         return state.collected.cols[key];
@@ -1087,10 +1271,10 @@
           + (noFormats ? '未选择'
             : Array.from(state.collected.formats).join(' / '));
         if (total > maxDelete) info.textContent += ' · 删除上限 20,000 条';
-        exportSelected.disabled = total === 0 || noFormats || mutationBusy;
-        downloadSelected.disabled = total === 0 || mutationBusy;
-        deleteSelected.disabled = total === 0 || total > maxDelete || mutationBusy;
-        clearAll.disabled = totalItems() === 0 || mutationBusy;
+        exportSelected.disabled = total === 0 || noFormats || mutationBusy || downloadUI.locked();
+        downloadSelected.disabled = total === 0 || mutationBusy || downloadUI.busy();
+        deleteSelected.disabled = total === 0 || total > maxDelete || mutationBusy || downloadUI.locked();
+        clearAll.disabled = totalItems() === 0 || mutationBusy || downloadUI.locked();
         Object.keys(cols).forEach(updateColumnButtons);
       }
 
@@ -1098,9 +1282,9 @@
         var col = column(key);
         var count = col.selected.size;
         col.refs.exportBtn.disabled = count === 0
-          || state.collected.formats.size === 0 || mutationBusy;
-        col.refs.downloadBtn.disabled = count === 0 || mutationBusy;
-        col.refs.clearBtn.disabled = !col.total || mutationBusy;
+          || state.collected.formats.size === 0 || mutationBusy || downloadUI.locked();
+        col.refs.downloadBtn.disabled = count === 0 || mutationBusy || downloadUI.busy();
+        col.refs.clearBtn.disabled = !col.total || mutationBusy || downloadUI.locked();
       }
 
       function drawColumn(key) {
@@ -1173,15 +1357,18 @@
 
       function loadColumn(key) {
         var col = column(key);
+        var requestSequence = col.requestSequence = (col.requestSequence || 0) + 1;
         setLoading(col.refs.list, '正在读取条目…');
         api('/api/collected/items?platform=' + encodeURIComponent(key)
           + '&page=' + col.page
           + '&page_size=' + state.collected.pageSize
           + '&q=' + encodeURIComponent(state.collected.q))
           .then(function (data) {
+            if (!current() || requestSequence !== col.requestSequence) return;
             col.data = data;
             drawColumn(key);
           }).catch(function (error) {
+            if (!current() || requestSequence !== col.requestSequence) return;
             setError(col.refs.list, error, function () { loadColumn(key); });
           });
       }
@@ -1197,6 +1384,7 @@
         api('/api/collected/keys?platform=' + encodeURIComponent(key)
           + '&q=' + encodeURIComponent(state.collected.q))
           .then(function (data) {
+            if (!current()) return;
             var col = column(key);
             var keys = data.keys || [];
             if (mode === 'all') {
@@ -1212,11 +1400,13 @@
             if (col.data) drawColumn(key);
             updateInfo();
           }).catch(function (error) {
+            if (!current()) return;
             toast('选择失败：' + error.message, 'error');
           });
       }
 
       function startExport(keys, platform) {
+        if (!current() || downloadUI.locked() || mutationBusy) return;
         var formats = Array.from(state.collected.formats);
         if (!formats.length) {
           toast('请至少选择一种导出格式', 'error');
@@ -1232,36 +1422,21 @@
           keys: keys, platform: platform || '', keyword: '',
           formats: formats, comment_pages: Number(comment.value || 0)
         }).then(function (data) {
+          if (!current()) return;
           watchJob(jobHost, data.job, function () {
+            if (!current()) return;
             toast('导出完成', 'success');
             updateInfo();
             loadAll();
           });
         }).catch(function (error) {
+          if (!current()) return;
           updateInfo();
           toast(error.message, 'error');
         });
       }
 
-      function startDownload(keys) {
-        if (!keys.length) {
-          toast('请先勾选要下载的条目', 'warning');
-          return;
-        }
-        if (!confirm('将按最高画质、4 线程把勾选内容下载到服务端导出目录，继续？')) {
-          return;
-        }
-        exportSelected.disabled = true;
-        downloadSelected.disabled = true;
-        post('/api/collected/download', { keys: keys }).then(function (data) {
-          watchJob(jobHost, data.job, function () {
-            updateInfo();
-          });
-        }).catch(function (error) {
-          updateInfo();
-          toast(error.message, 'error');
-        });
-      }
+      function startDownload(keys) { downloadUI.start(keys); }
 
       function submitMutation(path, payload, successLabel) {
         if (mutationBusy) return;
@@ -1269,6 +1444,7 @@
         updateInfo();
         payload.confirmed = true;
         post(path, payload).then(function (data) {
+          if (!current()) return;
           mutationBusy = false;
           Object.keys(state.collected.cols).forEach(function (key) {
             var col = state.collected.cols[key];
@@ -1280,7 +1456,9 @@
           else toast('采集结果已变化，列表已刷新', 'info');
           renderCollected(root);
         }).catch(function (error) {
+          if (!current()) return;
           mutationBusy = false;
+          if (!current()) return;
           updateInfo();
           toast(error.message, 'error');
         });
@@ -1391,6 +1569,7 @@
       search.addEventListener('input', function () {
         clearTimeout(searchTimer);
         searchTimer = setTimeout(function () {
+          if (!current()) return;
           state.collected.q = search.value.trim();
           loadAll();
           updateInfo();
@@ -1403,12 +1582,15 @@
             exportSelected, downloadSelected, deleteSelected, clearAll,
             h('span', { class: 'spacer' }), info),
           h('div', { class: 'toolbar', style: 'margin-top:8px' },
-            search, formatBoxes)),
+            search, formatBoxes),
+          h('div', { style: 'margin-top:8px' }, downloadUI.controls)),
         grid,
-        jobHost);
+        jobHost, downloadUI.host);
       updateInfo();
       loadAll();
+      downloadUI.restore();
     }).catch(function (error) {
+      if (!current()) return;
       setError(root, error, function () { renderCollected(root); });
     });
   }

@@ -37,6 +37,8 @@ MAX_RETRY = 6                # 单个文件最多换链重试次数
 CONNECT_TIMEOUT = 30
 READ_TIMEOUT = 180           # 单块读取超时：慢速网络下也不能无限等
 PART_SUFFIX = ".part"
+MAX_WALK_DEPTH = 20
+MAX_WALK_ITEMS = 10000
 
 # Windows 文件名非法字符；云端文件名可能带 : * ? 之类
 _BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -207,34 +209,64 @@ class Downloader:
 
     # ==================== 远端遍历 ====================
 
-    def walk(self, fid: str = "0", rel_dir: str = "", depth: int = 0) -> list[DownloadItem]:
+    def walk(self, fid: str = "0", rel_dir: str = "", depth: int = 0,
+             _visited: set[str] | None = None, _count: list[int] | None = None) -> list[DownloadItem]:
         """把云端目录递归展开成文件清单（保持相对目录层级）。"""
-        if depth > 20:
-            self._log(f"目录层级过深，跳过：{rel_dir or '/'}")
-            return []
+        if depth > MAX_WALK_DEPTH:
+            raise DownloadError("云端目录层级超过安全上限")
+        if _visited is None:
+            _visited = set()
+        if _count is None:
+            _count = [0]
+        key = str(fid)
+        if key in _visited:
+            raise DownloadError("云端目录存在循环引用")
+        _visited.add(key)
         items: list[DownloadItem] = []
         try:
             listing = self.client.list_entries(fid)
-        except Exception as exc:  # noqa: BLE001 - 三个后端的异常类型不同
-            self._log(f"列目录失败 {rel_dir or '/'}：{exc}")
-            return []
+        except Exception:
+            raise DownloadError("列目录失败，请检查账户或网络后重试") from None
+        if not isinstance(listing, list):
+            raise DownloadError("云端目录响应格式不正确")
         for entry in listing:
             if self._stopped():
                 break
-            name = str(entry.get("file_name") or "")
-            sub_fid = str(entry.get("fid") or "")
-            if entry.get("dir"):
+            if not isinstance(entry, dict):
+                raise DownloadError("云端目录响应格式不正确")
+            name = entry.get("file_name")
+            sub_fid = entry.get("fid")
+            is_dir = entry.get("dir")
+            size = entry.get("size")
+            download_id = entry.get("download_id") or sub_fid
+            updated = entry.get("updated_at", "")
+            if (not isinstance(name, str) or not name.strip() or len(name) > 255
+                    or any(ord(char) < 32 or ord(char) == 127 for char in name)
+                    or "/" in name or chr(92) in name
+                    or name in (".", "..")
+                    or not isinstance(sub_fid, str) or not sub_fid.strip()
+                    or len(sub_fid) > 4096
+                    or any(ord(char) < 32 or ord(char) == 127 for char in sub_fid)
+                    or type(is_dir) is not bool
+                    or type(size) is not int or not 0 <= size <= MAX_FILE_BYTES
+                    or not isinstance(download_id, str) or not download_id.strip()
+                    or len(download_id) > 4096
+                    or any(ord(char) < 32 or ord(char) == 127 for char in download_id)
+                    or (updated not in (None, "") and type(updated) not in (int, str))
+                    or (type(updated) is int and (updated < 0 or updated > 10 ** 13))
+                    or (isinstance(updated, str) and len(updated) > 128)):
+                raise DownloadError("云端目录响应格式不正确")
+            _count[0] += 1
+            if _count[0] > MAX_WALK_ITEMS:
+                raise DownloadError("云端目录项目数量超过安全上限")
+            if is_dir:
                 child = f"{rel_dir}/{name}" if rel_dir else name
-                items.extend(self.walk(sub_fid, child, depth + 1))
+                items.extend(self.walk(sub_fid, child, depth + 1, _visited, _count))
                 continue
-            try:
-                size = int(entry.get("size") or 0)
-            except (TypeError, ValueError):
-                size = 0
             items.append(DownloadItem(
                 fid=sub_fid, name=name, size=size, rel_dir=rel_dir,
-                updated=str(entry.get("updated_at") or ""),
-                download_id=str(entry.get("download_id") or sub_fid),
+                updated=str(updated or ""),
+                download_id=download_id,
             ))
         return items
 

@@ -68,9 +68,12 @@ def ensure_wechat(payload: dict) -> list[str]:
 
 
 def comments_run(payload: dict, on_progress=None, on_log=None,
-                 is_cancelled=None) -> dict:
+                 is_cancelled=None, *, output=None) -> dict:
     """抓取评论区并按勾选导出长图 / 原始数据。"""
-    from toolbox.config_manager import get_export_dir, get_export_subdir
+    if output is None or not callable(getattr(output, "checkpoint", None)):
+        raise ValueError("导出资源保护不可用，请从任务服务启动") from None
+    output.checkpoint()
+    from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
 
     platform = str(payload.get("platform") or "douyin").strip()
     if platform not in _COMMENT_BACKENDS:
@@ -143,8 +146,9 @@ def comments_run(payload: dict, on_progress=None, on_log=None,
         plan = [(vid, desc or "", None)]
 
     total = len(plan)
-    root = get_export_subdir("video_comments")
-    export_root = get_export_dir()
+    output.checkpoint()
+    export_root = Path(get_export_dir_readonly()).absolute()
+    root = export_root / EXPORT_CATEGORIES["video_comments"]
     videos = []
     files = []
     for index, (fetch_id, desc, ctype) in enumerate(plan, 1):
@@ -153,6 +157,11 @@ def comments_run(payload: dict, on_progress=None, on_log=None,
                   f"视频 {index}/{total}：{desc or fetch_id}")
         _log(on_log, f"[{index}/{total}] 抓取评论：{desc or fetch_id}")
         display_id = str(vid if kind == "dynamic" else fetch_id)
+        if (not display_id or len(display_id) > 128 or display_id in {".", ".."}
+                or display_id.endswith((".", " "))
+                or any(ch in display_id for ch in "\\/:*?\"<>|\x00\r\n")
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in display_id)):
+            raise ValueError("平台对象标识不符合安全策略")
         kwargs = {"pages": pages, "progress": lambda msg, cur=0, tot=0:
                   _log(on_log, str(msg))}
         if ctype is not None:
@@ -168,13 +177,12 @@ def comments_run(payload: dict, on_progress=None, on_log=None,
             if hasattr(be, "image_urls") else 0
         out_dir = root / _PLATFORM_DIRS.get(platform, platform) / display_id
         produced = []
+        output.checkpoint()
         if save_raw and filtered:
-            try:
-                be.save_raw(filtered, out_dir,
-                            progress=lambda msg, cur=0, tot=0: None)
-                produced.append("原始数据")
-            except Exception as exc:  # noqa: BLE001 - 导出失败不阻断其它视频
-                _log(on_log, f"原始数据导出失败：{exc}")
+            be.save_raw(filtered, out_dir,
+                        progress=lambda msg, cur=0, tot=0: None,
+                        output=output)
+            produced.append("原始数据")
         if save_png and filtered:
             meta = {
                 "platform": platform_name,
@@ -183,12 +191,10 @@ def comments_run(payload: dict, on_progress=None, on_log=None,
                                             min_likes, sort_by),
                 "stats": {"total": len(comments)},
             }
-            try:
-                out_png = out_dir / f"评论区_{display_id}.png"
-                be.export_comments_png(filtered, meta, out_png)
-                produced.append(out_png.name)
-            except Exception as exc:  # noqa: BLE001
-                _log(on_log, f"评论区长图导出失败：{exc}")
+            out_png = out_dir / f"评论区_{display_id}.png"
+            be.export_comments_png(filtered, meta, out_png,
+                                   output=output)
+            produced.append(out_png.name)
         if produced:
             files.append({"video": display_id,
                           "dir": _rel(out_dir, export_root),

@@ -1,7 +1,7 @@
 """Qt-free collection requests, trusted account scopes and cooperative controls.
 
-No independent account/configuration store is created. Downloading remains closed
-until the existing media chain provides redirect, output and total-budget guards.
+No independent account/configuration store is created. Optional downloads consume
+only verified store read-backs through the shared controlled media owner.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ MAX_ITEMS = 10_000
 MAX_SECONDS = 1800
 QUALITY_LABELS = ("最高画质", "8K", "杜比视界", "HDR", "4K",
                   "1080P60", "1080P", "720P", "480P")
-DOWNLOAD_BLOCKED = "自动下载暂未开放：现有下载链路缺少受控重定向、输出与总量保护；采集入库仍可使用"
+THREAD_OPTIONS = (1, 2, 4, 8, 16, 32, 64)
 _FIELDS = frozenset({"scope", "urls", "group_id", "count", "rate_count",
                      "rate_interval", "incremental", "auto_download",
                      "date_start", "date_end", "quality", "threads"})
@@ -110,16 +110,19 @@ def _manager():
 def capabilities():
     return {"scopes": ["all", "selected", "group"], "pause": True,
             "pause_mode": "cooperative_checkpoint", "count_min": 0,
-            "pause_note": "暂停在账号/分页/入库检查点生效；在途平台请求返回前显示正在暂停",
+            "pause_note": "暂停在账号/分页/入库/下载检查点生效；在途请求返回或下载批次停稳前显示正在暂停",
             "count_max": 100_000, "rate_count_max": 100_000,
             "rate_interval_max": 3600, "zero_rate_disables": True,
             "item_budget": MAX_ITEMS, "seconds_budget": MAX_SECONDS,
             "unlimited_note": "0 不限请求条数，仍受平台分页能力及单次10000条/30分钟安全预算约束；达到预算明确标为不完整",
             "budget_resume": False,
             "budget_resume_reason": "现有平台接口没有可持久续传的游标；预算结束后重新采集仍受同一上限，不保证推进到更旧历史",
-            "auto_download": False, "auto_download_reason": DOWNLOAD_BLOCKED,
+            "auto_download": True,
+            "auto_download_note": "先完成本批采集入库与回读，再下载已核实记录；下载失败不会回滚采集结果。复用采集开始后的30分钟与累计下载预算，不自动重试未知回执",
+            "download_thread_mode": "parallel_files", "download_resume": False,
+            "download_note": "B站仅受控 progressive 流；DASH 合并、未核实画质及过期直链刷新明确返回不支持，不回退旧下载链路",
             "qualities": list(QUALITY_LABELS), "threads_min": 1,
-            "threads_max": 16, "default_quality": "最高画质",
+            "threads_max": 64, "threads": list(THREAD_OPTIONS), "default_quality": "最高画质",
             "default_threads": 8}
 
 
@@ -201,8 +204,8 @@ def prepare_collection(payload):
     threads = payload.get("threads", 8)
     if type(quality) is not str or quality not in QUALITY_LABELS:
         raise ValueError("画质选项不正确")
-    if type(threads) is not int or not 1 <= threads <= 16:
-        raise ValueError("下载线程须为 1–16 的整数")
+    if type(threads) is not int or threads not in THREAD_OPTIONS:
+        raise ValueError("下载线程须为 1、2、4、8、16、32 或 64")
     for name in ("incremental", "auto_download"):
         if name in payload:
             _boolean(payload[name], name)
@@ -212,13 +215,11 @@ def prepare_collection(payload):
     cfg = _config()
     incremental = _boolean(payload.get("incremental", cfg.get("inc_db_checked", True)), "增量模式")
     auto = _boolean(payload.get("auto_download", cfg.get("auto_dl_checked", False)), "自动下载")
-    if auto:
-        raise ValueError(DOWNLOAD_BLOCKED)
     start, end = _dates(payload.get("date_start", cfg.get("fetch_date_start", "")),
                         payload.get("date_end", cfg.get("fetch_date_end", "")))
     options = {"scope": scope, "urls": urls, "group_id": group, "count": count,
                "rate_count": rate_count, "rate_interval": interval,
-               "incremental": incremental, "auto_download": False,
+               "incremental": incremental, "auto_download": auto,
                "date_start": start, "date_end": end,
                "quality": quality, "threads": threads}
     return CollectionRequest(options, _selected(options))
@@ -326,6 +327,130 @@ class CollectionControl:
             self._condition.notify_all()
 
 
+class _AutomaticDownload:
+    """One collection owns one cumulative media session and bounded public receipt.
+
+    Records enter only after the collection owner persisted and read them back.
+    Download effects never determine whether that persistence is acknowledged.
+    """
+    def __init__(self, options, control):
+        self.options, self.control = options, control
+        self.items, self.keys = [], set()
+        self.session = None
+        self.result = {"enabled": options["auto_download"], "available": True,
+                       "complete": not options["auto_download"],
+                       "status": "pending" if options["auto_download"] else "disabled",
+                       "records": 0, "batches": 0, "resumable": False,
+                       "thread_mode": "parallel_files", "single_file_segments": False,
+                       "quality": options["quality"], "threads": options["threads"],
+                       "downloaded": 0, "skipped": 0, "failed": 0,
+                       "unsupported": 0, "cancelled_files": 0, "unstarted": 0,
+                       "published_unverified": 0, "unknown_records": 0,
+                       "files": [], "files_omitted": 0}
+        if options["auto_download"]:
+            try:
+                from toolbox.download_ops import ControlledDownloadSession
+                # Start this deadline with collection, not once per batch.
+                self.session = ControlledDownloadSession(
+                    is_cancelled=control.is_set, checkpoint=self._checkpoint)
+            except Exception:
+                self.result.update(available=False, reason="受控下载保护不可用；仅保留采集入库结果")
+
+    def _checkpoint(self):
+        # CollectionControl returns False rather than raising. The media budget
+        # requires an exception to prevent an effect after pause/cancel releases.
+        if not self.control.checkpoint():
+            raise ValueError("采集已停止，后续下载不再执行")
+
+    def remember(self, stored, keys):
+        if not self.result["enabled"]:
+            return
+        for key in keys:
+            if key not in self.keys:
+                if len(self.items) >= MAX_ITEMS:
+                    raise ValueError("已核实下载记录超过采集预算")
+                self.keys.add(key)
+                self.items.append(stored[key])
+
+    def _files(self, rows, offset=0):
+        for row in rows:
+            public = dict(row)
+            if type(public.get("record")) is int and public["record"] >= 0:
+                public["record"] += offset
+            if len(self.result["files"]) < 2000:
+                self.result["files"].append(public)
+            else:
+                self.result["files_omitted"] += 1
+
+    def execute(self, log=None, on_progress=None):
+        result = self.result
+        if not result["enabled"]:
+            return result
+        result["records"] = len(self.items)
+        limited = cancelled = False
+        incomplete = not result["available"]
+        for offset in range(0, len(self.items), 500):
+            remaining = len(self.items) - offset
+            reason = self.session.budget.reason if self.session is not None else None
+            if self.session is None or reason is not None or self.control.is_set():
+                result["unstarted"] += remaining
+                self._files([{"record": i, "status": "unstarted",
+                              "message": "采集或下载保护已停止后续执行；已入库记录保留"}
+                             for i in range(offset, len(self.items))])
+                incomplete = True
+                break
+            batch = self.items[offset:offset + 500]
+            try:
+                from toolbox.download_ops import download_trusted_items
+                # The coordinator remains a participant until every transfer
+                # returns. Pausing cannot prematurely report an in-flight media
+                # batch as fully quiescent; effects block at media checkpoints.
+                with self.control.participant():
+                    self._checkpoint()
+                    observed = download_trusted_items(
+                        batch, quality_label=self.options["quality"],
+                        threads=self.options["threads"], session=self.session,
+                        log=log, on_progress=on_progress)
+                result["batches"] += 1
+                for name in ("downloaded", "skipped", "failed", "unsupported",
+                             "cancelled_files", "unstarted", "published_unverified"):
+                    result[name] += observed[name]
+                self._files(observed["files"], offset)
+                limited = limited or observed.get("limited") is True
+                cancelled = cancelled or observed.get("cancelled") is True
+                incomplete = incomplete or observed.get("complete") is not True
+            except Exception:
+                # An exception may follow publication. Never label the affected
+                # batch as untouched or replay it, and never undo persistence.
+                result["unknown_records"] += len(batch)
+                self._files([{"record": offset+i, "status": "unknown",
+                              "message": "下载回执未确认，请核对服务端文件；不会自动重试"}
+                             for i in range(len(batch))])
+                incomplete = True
+                try:
+                    self.session.budget.stop("checkpoint", "下载回执未确认，剩余操作停止")
+                except Exception:
+                    pass
+        reason = self.session.budget.reason if self.session is not None else None
+        limited = limited or bool(reason and reason[0] in ("timeout", "budget", "checkpoint"))
+        cancelled = cancelled or bool(reason and reason[0] == "cancelled")
+        if self.control.is_set():
+            limited = limited or self.control.snapshot()["limited"]
+            cancelled = cancelled or not self.control.snapshot()["limited"]
+        cancelled = cancelled and not limited
+        result.update(complete=not (incomplete or limited or cancelled),
+                      cancelled=cancelled, limited=limited,
+                      status="limited" if limited else "cancelled" if cancelled else
+                             "partial" if incomplete else "done",
+                      bytes_received=self.session.budget.received if self.session else 0,
+                      requests=self.session.budget.requests if self.session else 0)
+        result["summary"] = (f"自动下载：已下载 {result['downloaded']}，保留已有 {result['skipped']}，"
+                             f"失败 {result['failed']}，不支持 {result['unsupported']}，"
+                             f"未开始 {result['unstarted']}，待核对 {result['published_unverified'] + result['unknown_records']}"
+                             + ("；已取消" if cancelled else "；达到安全预算或保护边界" if limited else ""))
+        return result
+
+
 def run_collection(request, *, log=None, on_progress=None, is_cancelled=None, control=None):
     from toolbox.account_collection import collect_accounts
     from toolbox import collected_store
@@ -333,10 +458,12 @@ def run_collection(request, *, log=None, on_progress=None, is_cancelled=None, co
 
     if type(request) is not CollectionRequest:
         raise ValueError("缺少已核验的采集请求")
-    if request.accounts != _selected(request.options):
+    validated = prepare_collection(request.options)
+    if request.accounts != validated.accounts or request.options != validated.options:
         raise ValueError("采集账号或分组已变化，请刷新后重新提交")
     control = control or CollectionControl(is_cancelled)
     control.start()
+    automatic = _AutomaticDownload(request.options, control)
     logs = deque(maxlen=300)
     events = {"limited": False, "completed": 0, "failed": 0}
 
@@ -365,13 +492,14 @@ def run_collection(request, *, log=None, on_progress=None, is_cancelled=None, co
         if any(type(key) is not str or not key or len(key) > 2048 for key in keys):
             raise ValueError("采集条目缺少稳定身份")
         added = collected_store.ingest_items(posts, incremental=incremental)
-        stored = collected_store.read_by_keys(keys, include_raw=False)
+        stored = collected_store.read_by_keys(keys, include_raw=request.options["auto_download"])
         if any(key not in stored for key in keys):
             raise ValueError("采集写入未通过回读核验；请先核对采集结果")
         for post, key in zip(posts, keys):
             if (getattr(stored[key], "platform", None) != getattr(post, "platform", None)
                     or collect_key(stored[key]) != key):
                 raise ValueError("采集写入身份核验失败；请先核对采集结果")
+        automatic.remember(stored, keys)
         return f"已入库并核对 {len(posts)} 条", added if incremental else len(posts)
 
     try:
@@ -383,11 +511,16 @@ def run_collection(request, *, log=None, on_progress=None, is_cancelled=None, co
             on_event=event, cancel_event=control, checkpoint=control.checkpoint,
             execution_scope=control.participant, max_items=MAX_ITEMS,
             max_seconds=MAX_SECONDS, persist_batch=persist)
-        stopped = control.is_set()
-        limited = events["limited"] or control.snapshot()["limited"]
-        cancelled = stopped and not limited
+        collection_limited = events["limited"] or control.snapshot()["limited"]
+        collection_cancelled = control.is_set() and not collection_limited
         failed = events["failed"]
-        status = "limited" if limited else "cancelled" if cancelled else "partial" if failed else "done"
+        download = automatic.execute(
+            log=lambda text: event({"type": "log", "text": text}), on_progress=on_progress)
+        limited = collection_limited or control.snapshot()["limited"] or download.get("limited", False)
+        cancelled = (control.is_set() and not limited) or download.get("cancelled", False)
+        download_incomplete = download["enabled"] and not download["complete"]
+        status = ("limited" if limited else "cancelled" if cancelled else
+                  "partial" if failed or download_incomplete else "done")
         return _public({"ok": status == "done", "status": status,
                         "cancelled": cancelled, "limited": limited,
                         "complete": status == "done", "accounts": len(request.accounts),
@@ -396,14 +529,17 @@ def run_collection(request, *, log=None, on_progress=None, is_cancelled=None, co
                         "resumable": False, "restartable": True,
                         "completed_accounts": events["completed"], "failed_accounts": failed,
                         "items": total, "logs": list(logs),
-                        "auto_download": {"enabled": False, "available": False,
-                                          "reason": DOWNLOAD_BLOCKED},
+                        "collection": {"complete": not (collection_limited or collection_cancelled or failed),
+                                       "cancelled": collection_cancelled,
+                                       "limited": collection_limited, "items": total},
+                        "auto_download": download,
                         "summary": (f"本次已入库并核对 {total} 条" +
                                     ("；达到安全预算，结果可能不完整；可重新采集但仍受同一上限（不是断点续传）" if limited
                                      else "；已取消，剩余账号跳过" if cancelled
                                      else f"；{failed} 个账号失败" if failed else
                                      "；本批完成，按平台现有分页能力返回，不保证账号历史完整" if options["count"] == 0
-                                     else "；采集完成"))})
+                                     else "；采集完成")
+                                    + ("；" + download["summary"] if download["enabled"] else ""))})
     finally:
         control.finish()
 
@@ -421,8 +557,6 @@ def save_settings(payload):
     for name in ("incremental", "auto_download"):
         if name in payload:
             _boolean(payload[name], name)
-    if payload.get("auto_download", False):
-        raise ValueError(DOWNLOAD_BLOCKED)
     # Missing fields are merged from the current document while the owner holds
     # its native transaction lock, never from an earlier whole-config snapshot.
     _dates(payload.get("date_start", ""), payload.get("date_end", ""))

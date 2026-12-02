@@ -13,15 +13,15 @@ import importlib
 import json
 import math
 import os
-import queue
 import re
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-from collections import deque
 from pathlib import Path
+
+from .subprocess_guard import ProcessError, run as run_guarded
 
 
 # key: (display name, fixed pip requirements, import checks, distribution name)
@@ -43,6 +43,7 @@ _DEPENDENCIES = {
 }
 _INSTALL_LOCK = threading.Lock()
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_MAX_PROCESS_OUTPUT_BYTES = 2 * 1024 * 1024
 
 
 class DependencyInstallError(RuntimeError):
@@ -86,34 +87,6 @@ def _report(progress, percent, message):
         progress(percent, message)
 
 
-def _own_process(process):
-    """Use the existing Job Object helper only for this newly created child."""
-    from toolbox.process_tree import assign_job, create_kill_job, terminate_job
-    job = create_kill_job()
-    if sys.platform == "win32" and job is None:
-        raise DependencyInstallError("无法建立安装子任务保护，已停止操作")
-    if job is not None and not assign_job(job, process):
-        terminate_job(job)
-        raise DependencyInstallError("无法建立安装子任务保护，已停止操作")
-    return job
-
-
-def _stop_process(process, job):
-    if job is not None:
-        from toolbox.process_tree import terminate_job
-        terminate_job(job)
-    if process.poll() is None:
-        try:
-            process.terminate()
-            process.wait(timeout=3)
-        except (OSError, subprocess.SubprocessError):
-            try:
-                process.kill()
-                process.wait(timeout=3)
-            except (OSError, subprocess.SubprocessError):
-                raise DependencyInstallError("安装子任务未能停止，请稍后检查安装状态") from None
-
-
 def _stage(line):
     line = line.lower()
     if "installing collected" in line or "attempting uninstall" in line:
@@ -146,79 +119,67 @@ def _error_reason(output):
     return "安装程序返回错误，请检查网络连接和环境权限后重试"
 
 
+def _timeout_budget(value):
+    # Check bounds before isfinite: converting an arbitrarily large integer to
+    # a float can itself overflow. Booleans and numeric strings are not limits.
+    if (type(value) not in (int, float) or not 0 < value <= 900
+            or not math.isfinite(value)):
+        raise DependencyInstallError("依赖安装时限无效，已停止操作")
+    return float(value)
+
+
 def _run_process(args, *, progress=None, cancel=None, timeout=300):
+    budget = _timeout_budget(timeout)
     _check_cancel(cancel)
+    # Wheel installation is offline and binary-only; neither arbitrary host
+    # secrets, proxy configuration nor a PATH-selected helper is needed.
+    allowed = {"systemroot", "windir", "systemdrive", "temp", "tmp",
+               "localappdata", "appdata", "userprofile", "programdata",
+               "home", "processor_architecture", "number_of_processors"}
     env = {key: value for key, value in os.environ.items()
-           if not key.upper().startswith(("PIP_", "PYTHON", "FMJJ_WEBUI_"))}
+           if key.casefold() in allowed and "\x00" not in value and len(value) <= 32760}
     env.update(PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8",
                PIP_NO_INPUT="1", PIP_DISABLE_PIP_VERSION_CHECK="1",
                PIP_CONFIG_FILE=os.devnull)
-    process = None
-    job = None
-    reader = None
-    reader_started = False
-    stopped = threading.Event()
-    finished = threading.Event()
-    messages = queue.Queue(maxsize=64)
-    output = deque(maxlen=64)
-    deadline = time.monotonic() + max(1.0, min(float(timeout), 900.0))
+    previous_stage = None
+
+    def cancelled():
+        _check_cancel(cancel)
+        return False
+
+    def on_output(line):
+        nonlocal previous_stage
+        stage = _stage(line)
+        if stage and stage != previous_stage:
+            _report(progress, None, stage)
+            previous_stage = stage
+
     try:
-        process = subprocess.Popen(
-            list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
-            bufsize=1, env=env, cwd=str(Path(args[0]).parent),
-            creationflags=_NO_WINDOW, shell=False)
-        job = _own_process(process)
-
-        def read_output():
-            try:
-                while not stopped.is_set():
-                    line = process.stdout.readline(4096)
-                    if not line:
-                        break
-                    while not stopped.is_set():
-                        try:
-                            messages.put(line, timeout=0.2)
-                            break
-                        except queue.Full:
-                            continue
-            except (OSError, ValueError):
-                pass
-            finally:
-                finished.set()
-
-        reader = threading.Thread(target=read_output, name="dependency-output", daemon=True)
-        reader.start()
-        reader_started = True
-        previous_stage = None
-        while True:
-            _check_cancel(cancel)
-            if time.monotonic() >= deadline:
-                raise DependencyInstallError("依赖安装超时，已停止安装；请检查网络后重试")
-            try:
-                line = messages.get(timeout=0.15)
-            except queue.Empty:
-                line = None
-            if line is not None:
-                output.append(line)
-                stage = _stage(line)
-                if stage and stage != previous_stage:
-                    _report(progress, None, stage)
-                    previous_stage = stage
-            if finished.is_set() and messages.empty() and process.poll() is not None:
-                return process.wait(timeout=3), "".join(output)
+        # The shared runner assigns a suspended Windows child to its Job before
+        # resuming it, bounds cumulative output and always reaps its own tree.
+        result = run_guarded(
+            args, timeout=budget, env=env, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+            creationflags=_NO_WINDOW, cancel=cancelled, on_stdout=on_output,
+            max_output_bytes=_MAX_PROCESS_OUTPUT_BYTES)
+        return result.returncode, result.stdout
     except DependencyInstallError:
         raise
+    except ProcessError as exc:
+        if exc.reason == "cancelled":
+            raise DependencyInstallCancelled("已取消依赖安装；已安装的部分保留，可重新安装") from None
+        messages = {
+            "input": "安装子任务参数无效，已停止操作",
+            "timeout": "依赖安装超时，已停止安装；请检查网络后重试",
+            "output": "依赖安装输出超过安全上限，已停止操作",
+            "pipe": "无法读取依赖安装输出，已停止操作",
+            "tree": "无法建立安装子任务保护，已停止操作",
+            "cleanup": "安装子任务未能安全收尾，请稍后检查安装状态",
+        }
+        raise DependencyInstallError(messages.get(
+            exc.reason, "无法启动依赖安装程序，请检查 Python 环境后重试")) from None
     except (OSError, subprocess.SubprocessError, RuntimeError):
         raise DependencyInstallError("无法启动依赖安装程序，请检查 Python 环境后重试") from None
-    finally:
-        stopped.set()
-        if process is not None:
-            _stop_process(process, job)
-            if reader_started:
-                reader.join(timeout=1)
-            if process.stdout is not None:
-                process.stdout.close()
 
 
 def _check_script(key):
@@ -291,12 +252,7 @@ def install_dependency(key, *, progress=None, cancel=None, timeout=300) -> dict:
         from . import dependency_lock
         from .component_trust import (ComponentCancelled, ComponentTrustError,
                                       download_asset, verify_asset)
-        try:
-            budget = float(timeout)
-            if not math.isfinite(budget) or not 0 < budget <= 900:
-                raise ValueError
-        except (TypeError, ValueError, OverflowError):
-            raise DependencyInstallError("依赖安装时限无效，已停止操作") from None
+        budget = _timeout_budget(timeout)
         started = time.monotonic()
         def remaining():
             _check_cancel(cancel)

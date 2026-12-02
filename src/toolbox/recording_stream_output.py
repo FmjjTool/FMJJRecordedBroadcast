@@ -350,6 +350,13 @@ class RecordingOutput:
         with state.lock:
             state.check()
 
+    def snapshot(self):
+        """Return immutable identity/size while the original writer is held."""
+        state = self._active()
+        with state.lock:
+            state.check()
+            return state.identity, state.size
+
     def flush(self):
         self._active().flush()
 

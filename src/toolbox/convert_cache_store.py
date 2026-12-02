@@ -1262,7 +1262,6 @@ def save_dashboard_watch_settings(primary, fallback, selection, expected_revisio
             raise ConvertCacheError() from None
         return copy.deepcopy(session._document["convert"]["home_watch_accounts"])
 
-
 # W18: scoped public image-sorter configuration; same config.json owner/lock.
 _IMAGE_SORTER_FIELDS = {
     "source_folders", "work_dir", "classified_target_folders",
@@ -1375,8 +1374,6 @@ def save_collection_settings(primary, fallback, patch):
     defaults = {"incremental": True, "auto_download": False, "date_start": "", "date_end": ""}
     submitted = dict(defaults, **patch)
     validate(submitted)
-    if patch.get("auto_download") is True:
-        raise ValueError("collection_download_unavailable")
     with _open_document_transaction(primary, fallback, filename="config.json",
                                      lock_name=".subtitle-settings.lock") as session:
         document = copy.deepcopy(session._document)

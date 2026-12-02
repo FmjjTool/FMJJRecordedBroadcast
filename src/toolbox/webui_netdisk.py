@@ -17,6 +17,9 @@ _AUTO_EXTRACT_MAX_ENTRIES = 10000
 _AUTO_EXTRACT_MAX_TOTAL_SIZE = 10 * 1024 ** 3
 _AUTO_EXTRACT_MAX_FILE_SIZE = 5 * 1024 ** 3
 _AUTO_EXTRACT_MAX_RATIO = 500
+_MAX_REMOTE_ID_LENGTH = 4096
+_MAX_REMOTE_NAME_LENGTH = 255
+_MAX_REMOTE_SIZE = 2 ** 63 - 1
 
 
 def _modules():
@@ -245,7 +248,7 @@ def backup(on_progress=None, on_log=None, is_cancelled=None) -> dict:
                "passcode": getattr(item, "share_passcode", "")}
               for item in results if getattr(item, "share_url", "")]
     return {
-        "ok": not stop_event.is_set(),
+        "ok": not stop_event.is_set() and not failed,
         "cancelled": stop_event.is_set(),
         "groups": len(results),
         "uploaded": uploaded,
@@ -265,29 +268,48 @@ def backup(on_progress=None, on_log=None, is_cancelled=None) -> dict:
 
 def ensure_cloud_list(payload: dict) -> dict:
     """列目录前置校验（请求线程执行，失败直接 400）。"""
+    if not isinstance(payload, dict):
+        raise ValueError("目录请求格式不正确")
     provider = str(payload.get("provider") or "quark").strip()
     if provider not in ROOT_IDS:
         raise ValueError("未知网盘类型")
-    fid = str(payload.get("fid") or ROOT_IDS[provider]).strip() or ROOT_IDS[provider]
+    if "fid" not in payload or payload.get("fid") is None:
+        raw_fid = ROOT_IDS[provider]
+    elif isinstance(payload.get("fid"), str) and not payload.get("fid").strip():
+        raw_fid = ROOT_IDS[provider]
+    else:
+        raw_fid = payload.get("fid")
+    fid = _safe_remote_text(raw_fid, "目录标识", allow_empty=False)
     return {"provider": provider, "fid": fid}
 
 
 def ensure_cloud_download(payload: dict) -> dict:
     """下载前置校验：网盘、清单与保存目录（不创建目录）。"""
+    if not isinstance(payload, dict):
+        raise ValueError("下载请求格式不正确")
     provider = str(payload.get("provider") or "quark").strip()
     if provider not in ROOT_IDS:
         raise ValueError("未知网盘类型")
     auto_extract = payload.get("auto_extract", False)
     if not isinstance(auto_extract, bool):
         raise ValueError("自动解压选项格式不正确")
-    files = payload.get("files") or []
-    folders = payload.get("folders") or []
+    files = payload.get("files", [])
+    folders = payload.get("folders", [])
+    if files is None:
+        files = []
+    if folders is None:
+        folders = []
     if not isinstance(files, list) or not isinstance(folders, list):
         raise ValueError("下载清单格式不正确")
     if not files and not folders:
         raise ValueError("请先勾选要下载的文件或文件夹")
     if len(files) > 500 or len(folders) > 50:
         raise ValueError("单次下载数量过多，请分批")
+    files = [_validate_download_file(item) for item in files]
+    folders = [_validate_download_folder(item) for item in folders]
+    identifiers = [item["fid"] for item in files + folders]
+    if len(set(identifiers)) != len(identifiers):
+        raise ValueError("下载清单包含重复项目")
     save_dir = _save_dir(payload.get("save_dir"), create=False)
     return {"provider": provider, "files": files, "folders": folders,
             "save_dir": str(save_dir), "auto_extract": auto_extract}
@@ -299,10 +321,10 @@ def cloud_list(provider: str, fid: str) -> dict:
 
     data = ensure_cloud_list({"provider": provider, "fid": fid})
     provider, fid = data["provider"], data["fid"]
-    client = qbackup.build_client(provider)
     entries = []
     truncated = False
     try:
+        client = qbackup.build_client(provider)
         for batch in client.iter_entries(fid):
             for entry in batch:
                 entries.append(_entry_row(entry))
@@ -312,7 +334,7 @@ def cloud_list(provider: str, fid: str) -> dict:
             if truncated:
                 break
     except Exception as exc:  # noqa: BLE001 - 各后端异常类型不同
-        raise ValueError(f"读取云端目录失败：{exc}") from exc
+        raise ValueError("读取云端目录失败，请检查账户或网络后重试") from exc
     entries.sort(key=lambda item: (not item["dir"], item["name"]))
     return {"provider": provider, "fid": fid, "entries": entries,
             "total": len(entries), "truncated": truncated,
@@ -320,14 +342,105 @@ def cloud_list(provider: str, fid: str) -> dict:
 
 
 def _entry_row(entry: dict) -> dict:
-    name = str(entry.get("file_name") or "")
-    return {"fid": str(entry.get("fid") or ""),
+    if not isinstance(entry, dict):
+        raise ValueError("云端目录响应格式不正确")
+    fid = _safe_remote_text(entry.get("fid"), "文件标识", allow_empty=False)
+    name = _safe_remote_text(
+        entry.get("file_name"), "文件名", max_length=_MAX_REMOTE_NAME_LENGTH,
+        allow_empty=False)
+    if name in (".", "..") or "/" in name or chr(92) in name:
+        raise ValueError("云端目录响应格式不正确")
+    is_dir = entry.get("dir")
+    size = entry.get("size")
+    if type(is_dir) is not bool:
+        raise ValueError("云端目录响应格式不正确")
+    if type(size) is not int or not 0 <= size <= _MAX_REMOTE_SIZE:
+        raise ValueError("云端目录响应格式不正确")
+    raw_download_id = entry.get("download_id", fid)
+    if raw_download_id in (None, ""):
+        raw_download_id = fid
+    download_id = _safe_remote_text(raw_download_id, "下载标识", allow_empty=False)
+    updated = _validate_remote_timestamp(entry.get("updated_at", ""))
+    return {"fid": fid,
             "name": name,
-            "dir": bool(entry.get("dir")),
-            "size": int(entry.get("size") or 0),
-            "updated": _fmt_time(entry.get("updated_at")),
-            "download_id": str(entry.get("download_id")
-                               or entry.get("fid") or "")}
+            "dir": is_dir,
+            "size": size,
+            "updated": _fmt_time(updated),
+            "download_id": download_id}
+
+
+def _safe_remote_text(value, label: str, *, max_length: int = _MAX_REMOTE_ID_LENGTH,
+                      allow_empty: bool = False) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label}格式不正确")
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError(f"{label}格式不正确")
+    text = value.strip()
+    if ((not allow_empty and not text) or len(text) > max_length
+            or any(ord(char) < 32 or ord(char) == 127 for char in text)):
+        raise ValueError(f"{label}格式不正确")
+    return text
+
+
+def _validate_remote_timestamp(value) -> int | str:
+    """Accept only bounded numeric or ISO timestamps; never echo raw responses."""
+    if value in (None, ""):
+        return ""
+    if type(value) is int:
+        if not 0 <= value <= 10 ** 13:
+            raise ValueError("云端目录响应格式不正确")
+        return value
+    if not isinstance(value, str):
+        raise ValueError("云端目录响应格式不正确")
+    text = value.strip()
+    if not text or len(text) > 128 or any(ord(char) < 32 or ord(char) == 127 for char in text):
+        raise ValueError("云端目录响应格式不正确")
+    if text.isdigit():
+        if len(text) > 13 or int(text) > 10 ** 13:
+            raise ValueError("云端目录响应格式不正确")
+        return text
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError("云端目录响应格式不正确") from exc
+    if parsed.year < 1970 or parsed.year > 9999:
+        raise ValueError("云端目录响应格式不正确")
+    return text
+
+
+def _validate_download_file(item: dict) -> dict:
+    if not isinstance(item, dict):
+        raise ValueError("下载文件条目格式不正确")
+    fid = _safe_remote_text(item.get("fid"), "文件标识", allow_empty=False)
+    name = _safe_remote_text(
+        item.get("name"), "文件名", max_length=_MAX_REMOTE_NAME_LENGTH,
+        allow_empty=False)
+    if name in (".", "..") or "/" in name or chr(92) in name:
+        raise ValueError("下载文件名格式不正确")
+    size = item.get("size")
+    if type(size) is not int or not 0 <= size <= _MAX_REMOTE_SIZE:
+        raise ValueError("下载文件大小格式不正确")
+    if "dir" in item and item["dir"] is not False:
+        raise ValueError("下载文件条目标志不正确")
+    raw_download_id = item.get("download_id", fid)
+    if raw_download_id in (None, ""):
+        raw_download_id = fid
+    download_id = _safe_remote_text(raw_download_id, "下载标识", allow_empty=False)
+    updated = _validate_remote_timestamp(item.get("updated", ""))
+    return {"fid": fid, "name": name, "size": size,
+            "updated": updated, "download_id": download_id}
+
+
+def _validate_download_folder(item: dict) -> dict:
+    if not isinstance(item, dict):
+        raise ValueError("下载文件夹条目格式不正确")
+    fid = _safe_remote_text(item.get("fid"), "文件夹标识", allow_empty=False)
+    name = _safe_remote_text(
+        item.get("name"), "文件夹名称", max_length=_MAX_REMOTE_NAME_LENGTH,
+        allow_empty=False)
+    if name in (".", "..") or "/" in name or chr(92) in name:
+        raise ValueError("下载文件夹名称格式不正确")
+    return {"fid": fid, "name": name}
 
 
 def _fmt_time(value) -> str:
@@ -336,17 +449,17 @@ def _fmt_time(value) -> str:
             return datetime.fromisoformat(
                 value.replace("Z", "+00:00")).strftime("%Y-%m-%d %H:%M")
         except ValueError:
-            return value[:16].replace("T", " ")
+            return ""
     try:
         num = int(value)
     except (TypeError, ValueError):
-        return str(value or "")
+        return ""
     if num > 10 ** 12:
         num //= 1000
     try:
         return datetime.fromtimestamp(num).strftime("%Y-%m-%d %H:%M")
     except (OSError, OverflowError, ValueError):
-        return str(value or "")
+        return ""
 
 
 def _save_dir(text: str, create: bool = True) -> Path:
@@ -376,7 +489,7 @@ def _save_dir(text: str, create: bool = True) -> Path:
         try:
             resolved.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            raise ValueError(f"保存目录不可用：{exc}") from exc
+            raise ValueError("保存目录不可用，请检查目录权限") from None
     return resolved
 
 
@@ -461,8 +574,11 @@ def cloud_download(payload: dict, on_progress=None, on_log=None,
     data = ensure_cloud_download(payload)
     provider = data["provider"]
     files, folders = data["files"], data["folders"]
+    try:
+        client = qbackup.build_client(provider)
+    except Exception:
+        raise ValueError("创建网盘会话失败，请检查账户或网络后重试") from None
     save_dir = _save_dir(data["save_dir"])
-    client = qbackup.build_client(provider)
     stop_event = threading.Event()
 
     def progress(name, done, total, speed=0.0) -> None:
@@ -489,8 +605,10 @@ def cloud_download(payload: dict, on_progress=None, on_log=None,
             download_id=str(entry.get("download_id")
                             or entry.get("fid") or "")))
     for folder in folders:
-        items.extend(downloader.walk(str(folder.get("fid") or ""),
-                                     str(folder.get("name") or "")))
+        try:
+            items.extend(downloader.walk(folder["fid"], folder["name"]))
+        except qdownload.DownloadError as exc:
+            raise ValueError(str(exc)) from None
     if not items:
         raise ValueError("没有可下载的文件（文件夹可能为空）")
     results = downloader.run(items)
@@ -598,7 +716,7 @@ def cloud_download(payload: dict, on_progress=None, on_log=None,
     if stop_event.is_set():
         summary += "（已停止）"
     return {
-        "ok": not stop_event.is_set(),
+        "ok": not stop_event.is_set() and not failed,
         "cancelled": stop_event.is_set(),
         "downloaded": len(ok),
         "failed": len(failed),
@@ -610,7 +728,7 @@ def cloud_download(payload: dict, on_progress=None, on_log=None,
         "extract_tool_unavailable": extract_tool_unavailable,
         "bytes": total_bytes,
         "save_dir": str(save_dir),
-        "failures": [{"name": item.name, "error": str(item.error or "")[:200]}
+        "failures": [{"name": item.name, "error": str(item.message or "")[:200]}
                      for item in failed][:50],
         "summary": summary,
     }

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import hashlib
 import hmac
+import codecs
 import http.client
 import ipaddress
 import logging
@@ -20,6 +21,7 @@ import socket
 import ssl
 import subprocess
 import sys
+import signal
 import threading
 import time
 import webbrowser
@@ -27,11 +29,144 @@ from pathlib import Path
 
 from toolbox.config_manager import (get_app_root, get_config_dir,
                                     load_convert_config, save_convert_config)
+from toolbox.process_tree import assign_job, create_kill_job, terminate_job
+from toolbox.subprocess_guard import _resume_windows
 
 _DEFAULT_PORT = 8765
 _START_TIMEOUT = 12.0
 _STOP_TIMEOUT = 4.0
 _log = logging.getLogger(__name__)
+_WINDOWS = os.name == "nt"
+_MAX_CHILD_LOG_BYTES = 16 * 1024 * 1024
+_MAX_CHILD_LINE_CHARS = 64 * 1024
+_MAX_CHILD_OUTPUT_BYTES = 32 * 1024 * 1024
+_CHILD_ENV_KEYS = frozenset({
+    "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LOCALAPPDATA", "APPDATA",
+    "USERPROFILE", "PROGRAMDATA", "COMSPEC", "HOMEDRIVE", "HOMEPATH", "HOME",
+})
+
+
+class _OwnedWebUIProcess:
+    """Own one WebUI process tree and drain only a bounded, filtered log."""
+
+    def __init__(self, proc, job, log_sink, token):
+        self._proc = proc
+        self._job = job
+        self._log_sink = log_sink
+        self._token = token
+        self._cleanup_ok = True
+        self._tree_closed = False
+        self._lock = threading.RLock()
+        self._reader = threading.Thread(target=self._drain, name="webui-log-drain", daemon=True)
+        self._reader.start()
+
+    @property
+    def pid(self):
+        return self._proc.pid
+
+    @property
+    def returncode(self):
+        return self._proc.returncode
+
+    def _close_tree(self):
+        with self._lock:
+            if self._tree_closed:
+                return self._cleanup_ok
+            if self._job is not None:
+                job, self._job = self._job, None
+                if not terminate_job(job):
+                    self._cleanup_ok = False
+            elif not _WINDOWS:
+                # start_new_session gives this process an exclusive group. Kill
+                # descendants even when the original WebUI parent already exited.
+                for signum in (signal.SIGTERM, signal.SIGKILL):
+                    try:
+                        os.killpg(self._proc.pid, signum)
+                    except ProcessLookupError:
+                        break
+                    except OSError:
+                        self._cleanup_ok = False
+                        break
+                    if signum == signal.SIGTERM:
+                        time.sleep(0.05)
+            self._tree_closed = True
+            return self._cleanup_ok
+
+    def _drain(self):
+        total = 0
+        pending = ""
+        dropping = False
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        try:
+            pipe = self._proc.stdout
+            while True:
+                chunk = pipe.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > _MAX_CHILD_OUTPUT_BYTES:
+                    continue
+                pending += decoder.decode(chunk)
+                while "\n" in pending:
+                    line, pending = pending.split("\n", 1)
+                    if dropping:
+                        self._log_sink.write("[WebUI 输出行超过安全上限，已省略]\n")
+                        dropping = False
+                    else:
+                        if len(line) <= _MAX_CHILD_LINE_CHARS:
+                            safe = line.replace(self._token, "[已隐藏]") if self._token else line
+                            self._log_sink.write(safe + "\n")
+                        else:
+                            self._log_sink.write("[WebUI 输出行超过安全上限，已省略]\n")
+                if len(pending) > _MAX_CHILD_LINE_CHARS:
+                    pending = ""
+                    dropping = True
+            pending += decoder.decode(b"", final=True)
+            if pending and not dropping and total <= _MAX_CHILD_OUTPUT_BYTES:
+                safe = pending.replace(self._token, "[已隐藏]") if self._token else pending
+                self._log_sink.write(safe + "\n")
+        except Exception:
+            # Never leave a child blocked on a pipe after a local log failure.
+            self._cleanup_ok = False
+        finally:
+            try:
+                self._log_sink.close()
+            except Exception:
+                self._cleanup_ok = False
+
+    def poll(self):
+        code = self._proc.poll()
+        if code is not None:
+            if not self._close_tree():
+                raise RuntimeError("WebUI 子进程树收尾失败")
+            self._reader.join(timeout=2)
+            if self._reader.is_alive():
+                self._cleanup_ok = False
+                raise RuntimeError("WebUI 日志管道收尾失败")
+        return code
+
+    def terminate(self):
+        if self._proc.poll() is None:
+            self._proc.terminate()
+
+    def kill(self):
+        tree_ok = self._close_tree()
+        try:
+            if self._proc.poll() is None:
+                self._proc.kill()
+        except Exception:
+            self._cleanup_ok = False
+        if not tree_ok:
+            self._cleanup_ok = False
+
+    def wait(self, timeout=None):
+        code = self._proc.wait(timeout=timeout)
+        if not self._close_tree():
+            raise RuntimeError("WebUI 子进程树收尾失败")
+        self._reader.join(timeout=2)
+        if self._reader.is_alive() or not self._cleanup_ok:
+            raise RuntimeError("WebUI 子进程收尾失败")
+        return code
 
 
 class WebUILauncher:
@@ -257,6 +392,9 @@ class WebUILauncher:
                 exited = False
             if not exited:
                 return False
+            # A leader exit is insufficient when tree or pipe cleanup failed.
+            if not getattr(proc, "_tree_closed", False) or not getattr(proc, "_cleanup_ok", False):
+                return False
         if self._proc is proc:
             self._clear_process()
         return True
@@ -304,10 +442,33 @@ class WebUILauncher:
 
     def _spawn(self, port: int, token: str, host: str, *,
                tls_cert: str = "", tls_key: str = "") -> subprocess.Popen:
+        if (type(port) is not int or not 1024 <= port <= 65535
+                or host not in ("127.0.0.1", "0.0.0.0")
+                or type(token) is not str or not 16 <= len(token) <= 512
+                or re.fullmatch(r"[A-Za-z0-9_-]+", token) is None):
+            raise ValueError("WebUI 启动参数无效")
+        for value in (tls_cert, tls_key):
+            if (type(value) is not str or len(value) > 1024
+                    or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+                raise ValueError("WebUI 证书路径无效")
+        if bool(tls_cert) != bool(tls_key):
+            raise ValueError("WebUI 证书配置不完整")
+        if tls_cert:
+            for value in (tls_cert, tls_key):
+                path = Path(value)
+                if (not path.is_absolute() or value.startswith(("\\\\", "//"))
+                        or ".." in path.parts):
+                    raise ValueError("WebUI 证书路径无效")
         root = get_app_root()
-        command = [sys.executable]
+        python = Path(sys.executable)
+        if not python.is_absolute() or not python.is_file() or not root.is_absolute():
+            raise RuntimeError("WebUI 启动程序未通过路径校验")
+        command = [str(python)]
         if not getattr(sys, "frozen", False):
-            command.append(str(root / "main.py"))
+            entry = root / "main.py"
+            if not entry.is_file() or entry.is_symlink() or ".." in entry.parts:
+                raise RuntimeError("WebUI 启动入口未通过路径校验")
+            command.append(str(entry))
         command += ["--webui", "--webui-port", str(port),
                     f"--webui-host={host}"]
         if tls_cert or tls_key:
@@ -315,34 +476,80 @@ class WebUILauncher:
         log_dir = root / "logs"
         log_dir.mkdir(parents=True, exist_ok=True)
         log_path = log_dir / "webui.log"
-        flags = 0
-        if os.name == "nt":
-            flags = subprocess.CREATE_NO_WINDOW
-            if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
-                flags |= subprocess.CREATE_NEW_PROCESS_GROUP
+        from app_logger import _BoundedLogSink, MAX_LOG_BYTES
         handle = open(log_path, "ab", buffering=0)
         try:
+            handle.seek(0, os.SEEK_END)
+            log_sink = _BoundedLogSink(handle, min(_MAX_CHILD_LOG_BYTES, MAX_LOG_BYTES))
+            log_sink._size = handle.tell()
+            if log_sink._size >= log_sink._maximum:
+                log_sink._saturated = True
+        except Exception:
+            handle.close()
+            raise RuntimeError("WebUI 日志未通过安全初始化") from None
+        child_env = {}
+        for key in _CHILD_ENV_KEYS:
+            value = os.environ.get(key)
+            if (type(value) is str and len(value) <= 32767
+                    and all(ord(char) >= 32 and ord(char) != 127 for char in value)):
+                child_env[key] = value
+        system_root = child_env.get("SYSTEMROOT") or child_env.get("WINDIR", "")
+        search_path = [str(python.parent)]
+        if system_root:
+            search_path.append(str(Path(system_root) / "System32"))
+        child_env.update({"PATH": os.pathsep.join(search_path),
+                          "PATHEXT": ".COM;.EXE",
+                          "PYTHONIOENCODING": "utf-8",
+                          "FMJJ_WEBUI_TOKEN": token})
+        job = proc = None
+        try:
             # 临时阅读会话仍由桌面内存唯一持有；子进程只得到只读本机能力。
-            child_env = os.environ.copy()
-            # 只交给本次子进程，接收入口在导入服务前即消费；不修改父环境。
-            child_env["FMJJ_WEBUI_TOKEN"] = token
-            child_env.pop("FMJJ_WECHAT_SESSION_ENDPOINT", None)
-            child_env.pop("FMJJ_WECHAT_SESSION_CAPABILITY", None)
             try:
                 from wechat_session import webui_environment
-                child_env.update(webui_environment())
+                optional = webui_environment()
+                if (type(optional) is dict and len(optional) == 2
+                        and set(optional) == {"FMJJ_WECHAT_SESSION_ENDPOINT",
+                                               "FMJJ_WECHAT_SESSION_CAPABILITY"}
+                        and all(type(value) is str and len(value) <= 512
+                                and not any(ord(char) < 32 or ord(char) == 127 for char in value)
+                                for value in optional.values())):
+                    child_env.update(optional)
             except Exception:
                 # 微信阅读为可选能力，本机临时通道异常不阻断既有 WebUI。
                 _log.warning("临时阅读共享通道不可用，WebUI 将以无阅读会话模式启动")
-            return subprocess.Popen(
-                command, cwd=str(root), stdin=subprocess.DEVNULL,
-                stdout=handle, stderr=subprocess.STDOUT,
-                creationflags=flags, close_fds=True, env=child_env)
-        finally:
+            if _WINDOWS:
+                job = create_kill_job()
+                if job is None:
+                    raise RuntimeError("无法建立 WebUI 子进程树保护")
+                flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | 0x00000004
+                proc = subprocess.Popen(
+                    command, cwd=str(root), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    creationflags=flags, close_fds=True, env=child_env, shell=False)
+                if not assign_job(job, proc):
+                    raise RuntimeError("无法绑定 WebUI 子进程树保护")
+                _resume_windows(proc)
+            else:
+                proc = subprocess.Popen(
+                    command, cwd=str(root), stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    close_fds=True, env=child_env, shell=False, start_new_session=True)
+            return _OwnedWebUIProcess(proc, job, log_sink, token)
+        except Exception:
+            if job is not None:
+                terminate_job(job)
+            if proc is not None:
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
             try:
-                handle.close()
-            except OSError:
-                pass  # 子进程可能已创建，不能因父侧日志收尾失败丢失其所有权。
+                log_sink.close()
+            except Exception:
+                pass
+            raise RuntimeError("WebUI 进程无法安全启动，请检查运行环境后重试") from None
 
 
 def _lan_ip() -> str:

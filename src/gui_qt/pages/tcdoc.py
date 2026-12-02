@@ -2383,7 +2383,12 @@ class TcDocPage(BasePage):
                 on_status=lambda s: post_to_main(self.status_label.setText, f"{s}"))
 
         def done(result, err):
-            self._set_busy(False)
+            self._set_busy(False, refresh=False)
+            if err is None:
+                try:
+                    tc_engine.images.check_download_result(result)
+                except Exception as exc:
+                    err = exc
             if err:
                 self.app.toast(f"图片采集失败：{err}"[:120], "error")
                 return
@@ -2403,7 +2408,6 @@ class TcDocPage(BasePage):
                     message += f"，失败 {failed} 张"
             self.status_label.setText(message + "　（图片/）")
             self.app.toast(message, "warning" if failed else "success")
-            self._load_sheet_page()
 
         run_bg(work, done)
 

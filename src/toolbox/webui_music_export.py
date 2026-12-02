@@ -13,7 +13,8 @@ from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 import json
 import math
-from pathlib import Path
+import os
+from pathlib import Path, PureWindowsPath
 import re
 import secrets
 import shutil
@@ -170,6 +171,154 @@ def _regular(path):
     return value
 
 
+class _ExportOutputs:
+    """Export-specific high-water budgets layered over the task output sink."""
+
+    def __init__(self, root, open_output, checkpoint, is_cancelled):
+        self.root = root
+        self._open_output = open_output
+        self._checkpoint = checkpoint
+        self._is_cancelled = is_cancelled
+        self.failed = False
+        self.raw_bytes = 0
+        self.files = 0
+        self.active = set()
+
+    def reject(self):
+        self.failed = True
+        raise _ExportError("导出写入或资源限制校验失败，请减少勾选歌曲后重试")
+
+    def checkpoint(self):
+        self._checkpoint()
+        _check_cancel(self._is_cancelled)
+        if self.failed:
+            self.reject()
+
+    def _path(self, value):
+        self.checkpoint()
+        path = Path(value)
+        try:
+            relative = path.relative_to(self.root)
+            if any(part == '..' or part.endswith(('.', ' ')) or
+                   PureWindowsPath(part).is_reserved() or
+                   any(char in '<>:"|?*' or ord(char) < 32 or ord(char) == 127 for char in part)
+                   for part in relative.parts):
+                self.reject()
+            current = self.root
+            for part in (None, *relative.parts[:-1]):
+                if part is not None:
+                    current /= part
+                if not stat.S_ISDIR(_regular(current).st_mode):
+                    self.reject()
+            return path
+        except (OSError, ValueError, TypeError):
+            self.reject()
+
+    def mkdir(self, value):
+        self.checkpoint()
+        path = Path(value)
+        try:
+            relative = path.relative_to(self.root)
+            current = self.root
+            for part in relative.parts:
+                current /= part
+                self._path(current)
+                self.checkpoint()
+                try:
+                    current.mkdir()
+                except FileExistsError:
+                    pass
+                if not stat.S_ISDIR(_regular(current).st_mode):
+                    self.reject()
+        except (OSError, ValueError, TypeError):
+            self.reject()
+
+    def open(self, value, *, archive=False):
+        path = self._path(value)
+        if self.files >= MAX_ROWS + 10:
+            self.reject()
+        try:
+            raw = self._open_output(path)
+        except Exception:
+            self.failed = True
+            raise
+        self.files += 1
+        stream = _ExportFile(self, raw, archive)
+        self.active.add(stream)
+        return stream
+
+    def finish(self):
+        self.checkpoint()
+        if self.active:
+            self.reject()
+
+
+class _ExportFile:
+    """Charge file growth before delegation, including ZIP seek/close writes."""
+
+    def __init__(self, owner, raw, archive):
+        self.owner, self.raw, self.archive = owner, raw, archive
+        self.size = 0
+        self.closed = False
+
+    def _call(self, method, *args):
+        try:
+            self.owner.checkpoint()
+            if self.closed:
+                self.owner.reject()
+            return getattr(self.raw, method)(*args)
+        except Exception:
+            self.owner.failed = True
+            raise
+
+    def write(self, data):
+        try:
+            if type(data) not in (bytes, bytearray, memoryview):
+                self.owner.reject()
+            length = memoryview(data).nbytes
+            end = self.tell() + length
+            growth = max(0, end - self.size)
+            if end > (MAX_ARCHIVE_BYTES if self.archive else MAX_FILE_BYTES):
+                self.owner.reject()
+            if not self.archive:
+                if self.owner.raw_bytes + growth > MAX_OUTPUT_BYTES:
+                    self.owner.reject()
+                self.owner.raw_bytes += growth
+            self.size = max(self.size, end)
+            if self._call('write', data) != length:
+                self.owner.reject()
+            return length
+        except Exception:
+            self.owner.failed = True
+            raise
+
+    def tell(self):
+        return self._call('tell')
+
+    def seek(self, *args):
+        return self._call('seek', *args)
+
+    def flush(self):
+        return self._call('flush')
+
+    def close(self):
+        if not self.closed:
+            self.closed = True
+            try:
+                self.raw.close()
+            except Exception:
+                self.owner.failed = True
+                raise
+            finally:
+                self.owner.active.discard(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self.close()
+
+
 class MusicSearchExports:
     """Search normally, retain safe full models, then export selected IDs only."""
 
@@ -242,7 +391,11 @@ class MusicSearchExports:
         return outcome
 
     def export_selected(self, payload, output_dir, *, on_progress=lambda message, value: None,
-                        is_cancelled=lambda: False):
+                        is_cancelled=lambda: False, open_output=None, checkpoint=None):
+        # There is no direct-file fallback, including calls that bypass HTTP.
+        if not callable(open_output) or not callable(checkpoint):
+            raise _ExportError("导出任务缺少受控写入边界，请重新启动任务后重试")
+        checkpoint()
         if (not isinstance(payload, dict) or set(payload) != {"result_id", "ids"}
                 or not isinstance(payload.get("result_id"), str)
                 or not 1 <= len(payload["result_id"]) <= 128):
@@ -270,7 +423,10 @@ class MusicSearchExports:
             if not stat.S_ISDIR(_regular(workspace).st_mode):
                 raise _ExportError("导出任务目录不可用，请重新导出")
             workspace = workspace.resolve(strict=True)
+            checkpoint()
             staging = Path(tempfile.mkdtemp(prefix="music-export-", dir=workspace))
+            output = _ExportOutputs(staging, open_output, checkpoint, is_cancelled)
+            output.checkpoint()
             songs = [SongInfo.model_validate(json.loads(song)) for song in chosen]
             labels = list(dict.fromkeys(song.platform_name for song in songs))
             result = SearchResult(keyword=keyword, songs=songs, total_songs=len(songs),
@@ -278,7 +434,8 @@ class MusicSearchExports:
             _progress(on_progress, "正在生成音乐信息文件", 0.1)
             _check_cancel(is_cancelled)
             from music.exporter import export_all_formats
-            outputs = export_all_formats(result, str(staging), literal_strings=True)
+            outputs = export_all_formats(result, str(staging), literal_strings=True, output=output)
+            output.finish()
             required = ("原始JSON", "汇总JSON", "完整JSON", "Excel", "Markdown")
             if not isinstance(outputs, dict) or any(key not in outputs for key in required):
                 raise _ExportError("音乐信息文件未完整生成，请重新导出")
@@ -291,36 +448,58 @@ class MusicSearchExports:
             manifest = {"schema_version": 1, "keyword": keyword, "songs": len(songs),
                         "platforms": labels, "sanitized": bool(redactions),
                         "created_at": datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")}
-            (staging / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2),
-                                                   encoding="utf-8")
+            with output.open(staging / "manifest.json") as stream:
+                stream.write(json.dumps(manifest, ensure_ascii=False, indent=2).encode("utf-8"))
             files = []
             total = 0
             for path in sorted(staging.rglob("*")):
+                output.checkpoint()
                 state = _regular(path)
                 if stat.S_ISDIR(state.st_mode):
                     continue
-                if not stat.S_ISREG(state.st_mode) or path.suffix.lower() not in (".json", ".md", ".xlsx"):
+                if (not stat.S_ISREG(state.st_mode) or state.st_nlink != 1 or
+                        path.suffix.lower() not in (".json", ".md", ".xlsx")):
                     raise _ExportError("导出产物类型不受支持，请重新导出")
                 if not path.resolve(strict=True).is_relative_to(staging):
                     raise _ExportError("导出产物位置不安全，请重新导出")
                 total += state.st_size
                 if state.st_size > MAX_FILE_BYTES or total > MAX_OUTPUT_BYTES:
                     raise _ExportError("导出内容过大，请减少勾选歌曲后重试")
-                files.append(path)
+                files.append((path, state))
             if not files or len(files) > MAX_ROWS + 10:
                 raise _ExportError("导出文件数量无效，请减少勾选歌曲后重试")
             archive = staging / "音乐搜索结果.zip"
             # Stored entries keep the decompressed and attachment budgets equal;
             # highly repetitive public metadata cannot form a compressed bomb.
-            with zipfile.ZipFile(archive, "x", compression=zipfile.ZIP_STORED) as package:
-                for index, path in enumerate(files, 1):
-                    _check_cancel(is_cancelled)
-                    package.write(path, path.relative_to(staging).as_posix())
+            with output.open(archive, archive=True) as stream, \
+                    zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_STORED) as package:
+                for index, (path, state) in enumerate(files, 1):
+                    output.checkpoint()
+                    # Copy in bounded chunks so a single large entry remains
+                    # cancellable and all ZIP headers/directory bytes are charged.
+                    info = zipfile.ZipInfo.from_file(path, path.relative_to(staging).as_posix())
+                    output._path(path)
+                    with path.open("rb") as source, package.open(info, "w") as entry:
+                        def verify_source():
+                            current = os.fstat(source.fileno())
+                            if (not os.path.samestat(state, current) or current.st_nlink != 1 or
+                                    current.st_size != state.st_size or current.st_mtime_ns != state.st_mtime_ns):
+                                output.reject()
+                        verify_source()
+                        while True:
+                            output.checkpoint()
+                            verify_source()
+                            chunk = source.read(64 * 1024)
+                            if not chunk:
+                                break
+                            entry.write(chunk)
+                        verify_source()
                     _progress(on_progress, f"已打包 {index}/{len(files)} 个文件",
                               0.55 + 0.4 * index / len(files))
                     if archive.stat().st_size > MAX_ARCHIVE_BYTES:
                         raise _ExportError("导出包过大，请减少勾选歌曲后重试")
             _check_cancel(is_cancelled)
+            output.finish()
             public = {"schema_version": 1, "count": len(songs), "formats": ["JSON", "Excel", "Markdown"],
                       "file_count": len(files), "sanitized": bool(redactions),
                       "summary": f"已导出 {len(songs)} 首歌曲的信息，可下载完整导出包"}
