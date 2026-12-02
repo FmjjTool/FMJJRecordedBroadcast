@@ -1,10 +1,24 @@
 import asyncio
+import re
 
 from ..config import DOUYIN_SEC_UID
+from ._http_safety import (
+    ResponseValidationError,
+    parse_json_document,
+    parse_json_response,
+)
 from toolbox.browser import launch as pw_launch
 
 # 统计有效性的最低要求：粉丝/获赞/作品至少一项有数字，否则整条记录不算成功。
 _STAT_KEYS = ("fans", "likes", "video_count")
+_SEC_UID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,256}\Z")
+
+
+def _normalized_sec_uid(value) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        return None
+    normalized = str(value).strip()
+    return normalized if _SEC_UID_PATTERN.fullmatch(normalized) else None
 
 
 def _to_int(value):
@@ -64,6 +78,12 @@ def _record_from_user(user_data: dict) -> dict:
 
 def _sync_collect(sec_uid=None) -> dict:
     """优先用统一管理的登录态获取精确统计，失败不降级为游客数据。"""
+    sec_uid = _normalized_sec_uid(
+        DOUYIN_SEC_UID if sec_uid is None else sec_uid
+    )
+    if sec_uid is None:
+        return {"platform": "douyin", "error": "抖音用户标识无效"}
+
     def _attempt(collect_fn, **kwargs):
         try:
             return collect_fn(sec_uid, **kwargs)
@@ -127,27 +147,41 @@ def _share_collect(sec_uid=None) -> dict:
 
     from ..config import MOBILE_USER_AGENT
 
-    sec_uid = sec_uid or DOUYIN_SEC_UID
+    sec_uid = _normalized_sec_uid(
+        DOUYIN_SEC_UID if sec_uid is None else sec_uid
+    )
+    if sec_uid is None:
+        return {"platform": "douyin", "error": "抖音用户标识无效"}
     url = f"https://www.iesdouyin.com/web/api/v2/user/info/?sec_uid={sec_uid}"
-    resp = requests.get(url, headers={
-        "User-Agent": MOBILE_USER_AGENT,
-        "Referer": "https://www.iesdouyin.com/",
-        "Accept": "application/json, text/plain, */*",
-    }, timeout=15)
-    resp.raise_for_status()
-    data = resp.json()
+    try:
+        resp = requests.get(url, headers={
+            "User-Agent": MOBILE_USER_AGENT,
+            "Referer": "https://www.iesdouyin.com/",
+            "Accept": "application/json, text/plain, */*",
+        }, timeout=15, stream=True, allow_redirects=False)
+        try:
+            data = parse_json_response(resp)
+        finally:
+            resp.close()
+    except ResponseValidationError:
+        return {"platform": "douyin", "error": "抖音分享接口响应无效"}
     if data.get("status_code") != 0 or not isinstance(data.get("user_info"), dict):
         return {"platform": "douyin", "error": "抖音分享接口没有返回用户"}
     return _record_from_user(data["user_info"])
 
 
 def _http_collect(sec_uid=None, cookie: str = "") -> dict:
+    sec_uid = _normalized_sec_uid(
+        DOUYIN_SEC_UID if sec_uid is None else sec_uid
+    )
+    if sec_uid is None:
+        return {"platform": "douyin", "error": "抖音用户标识无效"}
+
     import requests
     from urllib.parse import urlencode
 
     from multi_downloader import UA_PC, _douyin_abogus
 
-    sec_uid = sec_uid or DOUYIN_SEC_UID
     params = {
         "device_platform": "webapp",
         "aid": "6383",
@@ -171,15 +205,27 @@ def _http_collect(sec_uid=None, cookie: str = "") -> dict:
         else:
             # 游客态：先访问首页拿 ttwid 等游客 cookie，否则接口直接拒绝
             try:
-                s.get("https://www.douyin.com/", timeout=15)
+                seed_response = s.get(
+                    "https://www.douyin.com/",
+                    timeout=15,
+                    stream=True,
+                    allow_redirects=False,
+                )
+                try:
+                    if not 200 <= seed_response.status_code < 300:
+                        return {"platform": "douyin", "error": "抖音游客会话初始化失败"}
+                finally:
+                    seed_response.close()
             except Exception:
                 pass
 
-        r = s.get(url, timeout=15)
+        r = s.get(url, timeout=15, stream=True, allow_redirects=False)
     try:
-        data = r.json()
-    except ValueError:
-        return {"platform": "douyin", "error": "接口返回异常（非 JSON），请在 Cookie 管理中登录抖音后重试"}
+        data = parse_json_response(r)
+    except ResponseValidationError:
+        return {"platform": "douyin", "error": "抖音资料接口响应无效，请稍后重试"}
+    finally:
+        r.close()
     if data.get("status_code") != 0 or not data.get("user"):
         code = data.get("status_code")
         if code in (8, "8"):
@@ -195,6 +241,11 @@ def _http_collect(sec_uid=None, cookie: str = "") -> dict:
 
 def _playwright_collect(sec_uid=None, cookie: str = "") -> dict:
     """在临时浏览器上下文取统计；带 Cookie 时保持同一登录身份。"""
+    sec_uid = _normalized_sec_uid(
+        DOUYIN_SEC_UID if sec_uid is None else sec_uid
+    )
+    if sec_uid is None:
+        return {"platform": "douyin", "error": "抖音用户标识无效"}
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
@@ -206,7 +257,6 @@ def _playwright_collect(sec_uid=None, cookie: str = "") -> dict:
 
     from ..config import BROWSER_USER_AGENT, PLAYWRIGHT_TIMEOUT
 
-    sec_uid = sec_uid or DOUYIN_SEC_UID
     user_url = f"https://www.douyin.com/user/{sec_uid}"
     with sync_playwright() as pw:
         browser = pw_launch(

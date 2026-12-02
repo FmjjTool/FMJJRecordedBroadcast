@@ -1,8 +1,10 @@
 import asyncio
+import re
 import time
 
 import requests
 
+from ._http_safety import MAX_PROFILE_JSON_BYTES, parse_json_response
 from ..config import BILIBILI_MID, BROWSER_USER_AGENT, REQUEST_TIMEOUT
 
 HEADERS = {
@@ -15,17 +17,33 @@ _RETRY_CODES = {-352, -412, -509}
 _RETRY_DELAYS = (2, 5)
 
 
+def _validate_mid(mid: object) -> str:
+    if type(mid) not in (str, int):
+        raise ValueError("B站账号 ID 无效")
+    value = str(mid)
+    if (len(value) > 20 or not re.fullmatch(r"[0-9]{1,20}", value)
+            or not value.strip("0")):
+        raise ValueError("B站账号 ID 无效")
+    return value.lstrip("0")
+
+
 def _card(mid: str, cookie: str = "") -> dict:
     """请求一次 card 接口，返回原始 JSON（不抛业务错误）。"""
+    mid = _validate_mid(mid)
     headers = dict(HEADERS)
     if cookie:
         headers["Cookie"] = cookie
-    resp = requests.get(
-        f"https://api.bilibili.com/x/web-interface/card?mid={mid}",
-        headers=headers, timeout=REQUEST_TIMEOUT,
-    )
-    resp.raise_for_status()
-    return resp.json()
+    response = None
+    try:
+        response = requests.get(
+            "https://api.bilibili.com/x/web-interface/card",
+            params={"mid": mid}, headers=headers, timeout=REQUEST_TIMEOUT,
+            allow_redirects=False, stream=True,
+        )
+        return parse_json_response(response, max_bytes=MAX_PROFILE_JSON_BYTES)
+    finally:
+        if response is not None:
+            response.close()
 
 
 def _to_record(d: dict) -> dict:
@@ -48,7 +66,10 @@ def _to_record(d: dict) -> dict:
 
 
 def _sync_collect(mid=None) -> dict:
-    mid = mid or BILIBILI_MID
+    try:
+        mid = _validate_mid(BILIBILI_MID if mid is None else mid)
+    except ValueError as exc:
+        return {"platform": "bilibili", "error": str(exc)}
     try:
         from auth import get_cookie
         cookie = (get_cookie("bilibili") or "").strip()
