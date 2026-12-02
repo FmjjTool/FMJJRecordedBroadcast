@@ -1,0 +1,71 @@
+.mc-panel {
+  min-width: 0;
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--text);
+}
+.mc-panel[hidden], .mc-panel [hidden] { display: none !important; }
+.mc-panel .mc-wrap, .mc-panel td, .mc-panel th, .mc-panel p, .mc-panel label,
+.mc-panel .mc-message, .mc-panel .mc-status, .mc-panel .mc-notice {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+.mc-panel .mc-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: 8px;
+}
+.mc-panel .mc-form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 8px; }
+.mc-panel .mc-field { display: grid; gap: 4px; min-width: 0; }
+.mc-panel .mc-metadata { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 8px; margin: 0; }
+.mc-panel .mc-metadata dt { color: var(--muted); }
+.mc-panel .mc-metadata dd { margin: 0; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.mc-panel .mc-summary, .mc-panel .mc-notice { margin-top: 8px; }
+.mc-panel .mc-notice { color: var(--danger); }
+.mc-panel .mc-entity-batch:not(:empty) { margin-top: 12px; border-top: 1px solid var(--border); padding-top: 12px; }
+.mc-panel .mc-fields label { display: grid; gap: 4px; min-width: 0; }
+.mc-panel input:not([type="checkbox"]), .mc-panel select, .mc-panel textarea { min-width: 0; max-width: 100%; width: 100%; }
+.mc-panel .mc-actions, .mc-panel .mc-toolbar, .mc-panel .mc-controls, .mc-panel .mc-pager,
+.mc-panel .mc-table-tools, .mc-panel .mc-platforms {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+  min-width: 0;
+}
+.mc-panel .mc-actions > label { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; }
+.mc-panel .mc-actions select { width: auto; }
+.mc-panel .btn { white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
+.mc-panel .mc-actions input:not([type="checkbox"]) { width: auto; flex: 1 1 180px; }
+.mc-panel .mc-pager, .mc-panel .mc-widths, .mc-panel .mc-table-tools { justify-content: flex-end; }
+.mc-panel .mc-section, .mc-panel .mc-match-item { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); min-width: 0; }
+.mc-panel .mc-table-wrap { width: 100%; min-width: 0; margin-top: 8px; }
+.mc-panel .mc-table { table-layout: fixed; min-width: 0; width: 100%; }
+.mc-panel .mc-table th, .mc-panel .mc-table td { vertical-align: top; overflow: visible; text-overflow: clip; padding: 8px; }
+.mc-panel .mc-table th .btn { padding: 2px 4px; }
+.mc-panel .mc-platforms { border: 1px solid var(--border); border-radius: 6px; padding: 8px; }
+.mc-panel .mc-platforms label { display: inline-flex; gap: 4px; align-items: center; }
+.mc-panel .mc-job { min-width: 0; }
+.mc-panel .mc-job:not(:empty) { margin-top: 8px; padding: 8px; background: var(--panel-2); border-radius: 6px; }
+.mc-panel .mc-job-status { overflow-wrap: anywhere; }
+.mc-panel .mc-progress { display: block; margin-top: 8px; width: 100%; height: 8px; accent-color: var(--accent); }
+.mc-panel .mc-error { margin: 8px 0; color: var(--danger); overflow-wrap: anywhere; white-space: pre-wrap; }
+.mc-panel .mc-match-platform { margin-top: 8px; }
+.mc-panel .mc-candidate { margin-top: 4px; padding: 8px; border-radius: 6px; background: var(--panel-2); }
+@media (max-width: 600px) {
+  .mc-panel { padding: 8px; }
+  .mc-panel .mc-table, .mc-panel .mc-table tbody { display: block; width: 100%; }
+  .mc-panel .mc-table colgroup { display: none; }
+  .mc-panel .mc-table tr { display: grid; grid-template-columns: minmax(0, 1fr); width: 100%; padding: 8px 0; border-bottom: 1px solid var(--border); }
+  .mc-panel .mc-table thead tr { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 0; }
+  .mc-panel .mc-table thead th { display: block; }
+  .mc-panel .mc-table td { display: block; min-width: 0; padding: 4px; border-bottom: 0; }
+  .mc-panel .mc-table.mc-selectable tbody tr { grid-template-columns: 32px minmax(0, 1fr); }
+  .mc-panel .mc-table.mc-selectable td:first-child { grid-column: 1; grid-row: 1 / span 3; }
+  .mc-panel .mc-table.mc-selectable td:not(:first-child) { grid-column: 2; }
+}

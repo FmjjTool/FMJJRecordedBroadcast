@@ -13497,6 +13497,7 @@
     }, '下载选中（0）');
     var jobHost = h('div');
     var resultHost = h('div');
+    var completeControl = null, entityControl = null, searchCard = null;
     var rows = [];
     var detailResult = null;
     var modeDrafts = { search: '', single: '', playlist: '', album: '', artist: '' };
@@ -13577,14 +13578,17 @@
       refreshQualities();
       jobHost.replaceChildren();
       invalidateResult();
+      updateCompletePanels();
     });
     platformSel.addEventListener('change', function () {
       selectedEntityId = '';
       if (isResolveMode()) { jobHost.replaceChildren(); invalidateResult(); }
+      updateCompletePanels();
     });
     keyword.addEventListener('input', function () {
       selectedEntityId = '';
       if (isResolveMode() && detailResult) { jobHost.replaceChildren(); invalidateResult(); }
+      updateCompletePanels();
     });
 
     function syncSelection() {
@@ -13596,6 +13600,8 @@
       });
       resultHost.querySelectorAll('input,button').forEach(function (control) { control.disabled = busy; });
       exportControl.sync();
+      if (completeControl) completeControl.refreshContext();
+      if (entityControl) entityControl.refreshContext();
     }
 
     function renderRows() {
@@ -13684,6 +13690,11 @@
 
     searchBtn.addEventListener('click', function () {
       if (busy) return;
+      if (isEntityMode() && entityControl) {
+        updateCompletePanels();
+        entityControl.startFromContext();
+        return;
+      }
       if (!keyword.value.trim()) {
         toast(isSingle() ? '请输入歌曲链接或 ID' : '请输入歌曲关键词', 'warning');
         keyword.focus();
@@ -13806,13 +13817,34 @@
     keyword.addEventListener('keydown', function (event) {
       if (event.key === 'Enter') searchBtn.click();
     });
+    var completeContext = {
+      h: h, post: post, api: api, cycleSort: cycleSort, columnTools: columnTools,
+      onSelectSong: selectSong,
+      isBusy: function () { return busy; },
+      isCurrent: function () { return !!searchCard && searchCard.isConnected && state.route === 'music_download'; }
+    };
+    completeContext.jobPanel = function (namespace, onSummary, onChanged) {
+      return window.MusicCompleteUI.jobPanel(completeContext, namespace, onSummary, onChanged);
+    };
+    completeControl = window.createMusicCompleteControl(completeContext);
+    entityControl = window.createMusicEntityControl(completeContext);
+    function updateCompletePanels() {
+      if (!completeControl || !entityControl) return;
+      completeControl.setVisible(modeSel.value === 'search' && platformSel.value === 'all');
+      entityControl.setContext({ platform: platformSel.value, kind: modeSel.value,
+        target: keyword.value, visible: isEntityMode() });
+      resultHost.hidden = isEntityMode();
+      downloadSettings.hidden = isEntityMode();
+    }
     renderRows();
-    return h('div', { class: 'card music-search-card', style: 'margin-bottom:12px' },
+    searchCard = h('div', { class: 'card music-search-card', style: 'margin-bottom:12px' },
       h('div', { class: 'row-title' }, '搜索并下载'),
       h('div', { class: 'toolbar music-search-inputs', style: 'margin-top:8px' },
-        modeSel, platformSel, keyword, limitSel, searchBtn),
-      downloadSettings,
+        modeSel, platformSel, keyword, limitSel, completeControl.button, searchBtn),
+      downloadSettings, completeControl.host, entityControl.host,
       resultHost, jobHost);
+    updateCompletePanels();
+    return searchCard;
   }
 
   function renderMusicDownload(root) {

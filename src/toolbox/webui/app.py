@@ -24,6 +24,7 @@ from toolbox.webui.services.local_llm import LocalLLMService
 from toolbox.webui.services.localwiki import LocalWikiService
 from toolbox.webui.services.music_playlist import MusicPlaylistService
 from toolbox.webui.services.music_download import MusicDownloadService
+from toolbox.webui.services.music_complete import MusicCompleteService
 from toolbox.webui.services.music_tag import MusicTagService
 from toolbox.webui.services.performance import PerformanceService
 from toolbox.webui.services.rename_batch import RenameBatchService
@@ -77,13 +78,17 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     tickets = TicketsService(jobs)
     music_playlist = MusicPlaylistService(jobs)
     music_download = MusicDownloadService(jobs)
+    music_complete = MusicCompleteService(jobs)
     music_tag = MusicTagService(jobs)
     performance = PerformanceService()
     def close_workers():
         try:
-            isolated.close()
+            music_complete.close()
         finally:
-            jobs.close()
+            try:
+                isolated.close()
+            finally:
+                jobs.close()
 
     server = WebUIServer(token, host=host, port=port, on_stop=close_workers,
                          ssl_context=ssl_context)
@@ -742,6 +747,17 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
 
     server.get("/api/music-download", lambda req: music_download.overview())
     server.get("/api/music-download/qualities", lambda req: music_download.qualities())
+    server.post("/api/music-complete/local/query/start", lambda req: music_complete.start_local_query(req.json))
+    server.post("/api/music-complete/local/query", lambda req: music_complete.local_query(req.json))
+    server.post("/api/music-complete/local/batch", lambda req: music_complete.local_batch(req.json))
+    server.post("/api/music-complete/local/batch/page", lambda req: music_complete.batch_page(req.json))
+    server.post("/api/music-complete/match/start", lambda req: music_complete.start_match(req.json))
+    server.post("/api/music-complete/match/result", lambda req: music_complete.match_result(req.json))
+    server.post("/api/music-complete/entity/start", lambda req: music_complete.start_entity(req.json))
+    server.post("/api/music-complete/entity/continue", lambda req: music_complete.continue_entity(req.json))
+    server.post("/api/music-complete/entity/query", lambda req: music_complete.entity_query(req.json))
+    server.post("/api/music-complete/entity/batch", lambda req: music_complete.entity_batch(req.json))
+    server.post("/api/music-complete/entity/batch/page", lambda req: music_complete.entity_batch_page(req.json))
 
     def start_music_search(req):
         return music_download.start_search(dict(req.json or {}))
