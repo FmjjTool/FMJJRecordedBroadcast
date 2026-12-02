@@ -262,51 +262,40 @@ def _xlsx_path(name):
 
 
 def save_history(name, record):
-    """把采集结果追加到账号的 xlsx 缓存，返回文件路径。"""
-    import openpyxl
-    path = _xlsx_path(name)
-    headers = ["time"] + _RECORD_FIELDS
-    row = [datetime.now().strftime("%Y-%m-%d %H:%M:%S")] + [record.get(f, "") for f in _RECORD_FIELDS]
-    if path.exists():
-        wb = openpyxl.load_workbook(path)
-        ws = wb.active
-    else:
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        ws.append(headers)
-    ws.append(row)
-    wb.save(path)
-    return str(path)
+    """Compatibility append through the canonical native workbook owner."""
+    with open_history_session(name, write=True) as session:
+        session.append(record)
+        return str(Path(session.binding['context']) / session.name)
+
 
 
 def load_history(name):
-    """读取账号历史采集数据（xlsx），返回记录列表（最新在前，每条含 _time）。"""
-    import openpyxl
-    path = _xlsx_path(name)
-    if not path.exists():
-        return []
-    try:
-        wb = openpyxl.load_workbook(path)
-        ws = wb.active
-        rows = list(ws.iter_rows(values_only=True))
-    except Exception:
-        return []
-    if len(rows) < 2:
-        return []
-    headers = rows[0]
-    records = []
-    for row in rows[1:]:
-        if not any(v not in (None, "") for v in row):
-            continue
-        rec = dict(zip(headers, row))
-        time_str = rec.pop("time", "") or ""
-        rec["_time"] = time_str
-        for k in _NUM_FIELDS:
-            if rec.get(k) not in (None, ""):
+    """Safe complete legacy view with the original numeric normalization."""
+    records = load_history_snapshot(name)['rows']
+    for record in records:
+        for key in _NUM_FIELDS:
+            if record.get(key) not in (None, ''):
                 try:
-                    rec[k] = int(rec[k])
+                    record[key] = int(record[key])
                 except (ValueError, TypeError):
                     pass
-        records.append(rec)
-    records.reverse()  # 最新在前
     return records
+
+
+
+def open_history_session(name, *, write=False):
+    """Dedicated history owner; read mode never creates data directories."""
+    from toolbox.tracker_history_store import history_session
+    return history_session('music_tracker', name, _RECORD_FIELDS, write=write)
+
+
+def load_history_snapshot(name):
+    from copy import deepcopy
+    with open_history_session(name) as session:
+        return {'rows': deepcopy(session.records), 'binding': deepcopy(session.binding),
+                'complete': True, 'exists': session.snapshot is not None}
+
+
+def save_history_verified(name, record):
+    with open_history_session(name, write=True) as session:
+        return session.append(record)

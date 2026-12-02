@@ -355,13 +355,18 @@ class MusicDownloader:
                                         error_code="api_response")
             download_url = song_data.get('url', '')
             if not download_url:
-                fee = song_data.get('fee', 0)
+                fee = song_data.get('fee')
                 if type(fee) is not int or fee < 0:
                     raise DownloadException("网易云歌曲地址响应无法识别",
                                             error_code="api_response")
                 if fee in (1, 4, 8):
                     raise DownloadException("网易云未授权该歌曲下载",
                                             error_code="entitlement_denied")
+                if fee != 0:
+                    # Unknown fee codes are not evidence that a lower quality is
+                    # permitted. Stop instead of probing alternate quality tiers.
+                    raise DownloadException("网易云歌曲地址响应无法识别",
+                                            error_code="api_response")
                 raise DownloadException("网易云暂未提供该歌曲的下载地址",
                                         error_code="no_download_url")
             

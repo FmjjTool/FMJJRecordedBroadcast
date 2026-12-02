@@ -288,65 +288,28 @@ def _xlsx_path(name):
 
 
 def save_history(name, record):
-    """把采集结果追加到账号的 xlsx 缓存，返回文件路径。
+    """Compatibility append through the canonical native workbook owner."""
+    with open_history_session(name, write=True) as session:
+        session.append(record)
+        return str(Path(session.binding['context']) / session.name)
 
-    旧缓存缺少新字段时先补表头再按表头顺序写行，保证列不串位。
-    """
-    import openpyxl
-    path = _xlsx_path(name)
-    expected = ["time"] + _RECORD_FIELDS
-    if path.exists():
-        wb = openpyxl.load_workbook(path)
-        ws = wb.active
-        headers = [cell.value for cell in ws[1]] if ws.max_row >= 1 else []
-        headers = [h for h in headers if h]
-        for field in expected:
-            if field not in headers:
-                headers.append(field)
-                ws.cell(row=1, column=len(headers), value=field)
-    else:
-        wb = openpyxl.Workbook()
-        ws = wb.active
-        headers = expected
-        ws.append(headers)
-    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    ws.append([now if h == "time" else record.get(h, "") for h in headers])
-    wb.save(path)
-    return str(path)
 
 
 def load_history(name):
-    """读取账号历史采集数据（xlsx），返回记录列表（最新在前，每条含 _time）。无缓存返回 []。"""
-    import openpyxl
-    path = _xlsx_path(name)
-    if not path.exists():
-        return []
-    try:
-        wb = openpyxl.load_workbook(path)
-        ws = wb.active
-        rows = list(ws.iter_rows(values_only=True))
-    except Exception:
-        return []
-    if len(rows) < 2:
-        return []
-    headers = rows[0]
-    records = []
-    for row in rows[1:]:
-        rec = dict(zip(headers, row))
-        time_str = rec.pop("time", "") or ""
-        rec["_time"] = time_str
-        for k in ["fans", "following", "likes", "video_count", "weibo_count",
-                  "level", "interactions"]:
-            if rec.get(k) not in (None, ""):
+    """Safe complete legacy view with the original scalar normalization."""
+    records = load_history_snapshot(name)['rows']
+    for record in records:
+        for key in ('fans', 'following', 'likes', 'video_count', 'weibo_count',
+                    'level', 'interactions'):
+            if record.get(key) not in (None, ''):
                 try:
-                    rec[k] = int(rec[k])
+                    record[key] = int(record[key])
                 except (ValueError, TypeError):
                     pass
-        if rec.get("verified") == "False" or rec.get("verified") is False:
-            rec["verified"] = False
-        records.append(rec)
-    records.reverse()  # 最新在前
+        if record.get('verified') == 'False' or record.get('verified') is False:
+            record['verified'] = False
     return records
+
 
 
 # ==================== 从「账号获取」同步 ====================
@@ -455,3 +418,21 @@ def apply_sync_to_fm(new_items: list) -> int:
         if gid not in dst_groups and src_groups.get(gid):
             fm_save_group(gid, src_groups[gid])
     return len(new_items)
+
+
+def open_history_session(name, *, write=False):
+    """Dedicated history owner; read mode never creates data directories."""
+    from toolbox.tracker_history_store import history_session
+    return history_session('tracker', name, _RECORD_FIELDS, write=write)
+
+
+def load_history_snapshot(name):
+    from copy import deepcopy
+    with open_history_session(name) as session:
+        return {'rows': deepcopy(session.records), 'binding': deepcopy(session.binding),
+                'complete': True, 'exists': session.snapshot is not None}
+
+
+def save_history_verified(name, record):
+    with open_history_session(name, write=True) as session:
+        return session.append(record)

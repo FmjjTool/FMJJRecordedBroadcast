@@ -321,6 +321,7 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     def start_tracker_collect(req):
         return trackers.start_collect(dict(req.json or {}))
     server.post("/api/trackers/collect", start_tracker_collect)
+    server.post("/api/trackers/collect-one", lambda req: trackers.start_collect_one(req.json, admission_receipt=True))
 
     def export_tracker_png(req):
         data = trackers.export_png(dict(req.json or {}))
@@ -337,10 +338,15 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
 
     server.get("/api/trackers/music", lambda req: trackers.music())
     server.get("/api/trackers/media", lambda req: trackers.media())
-    server.get("/api/trackers/music/history", lambda req: trackers.music_history(
-        req.q("name"), req.q_int("limit", 50, 1, 200)))
-    server.get("/api/trackers/media/history", lambda req: trackers.media_history(
-        req.q("name"), req.q_int("limit", 50, 1, 200)))
+    def tracker_history(req, kind):
+        if any(len(values) != 1 for values in req.query.values()):
+            raise ValueError("历史参数不能重复")
+        payload = {key: values[0] for key, values in req.query.items()}
+        if "kind" in payload:
+            raise ValueError("账号类型由路由确定")
+        return trackers.history(dict(payload, kind=kind))
+    server.get("/api/trackers/music/history", lambda req: tracker_history(req, "music"))
+    server.get("/api/trackers/media/history", lambda req: tracker_history(req, "media"))
     server.get("/api/trackers/media/live-history", lambda req: trackers.media_live_history(
         req.q("name"), req.q_int("limit", 50, 1, 200),
         req.q_int("offset", 0, 0), req.q("sort"), req.q("direction")))

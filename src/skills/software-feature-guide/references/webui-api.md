@@ -1,6 +1,6 @@
 # WebUI API 接口参考（现状基线）
 
-> 更新时间：2026-12-01（北京时间）
+> 更新时间：2026-12-02（北京时间）
 > 适用代码：src/toolbox/webui/
 > 文档性质：现有 WebUI HTTP 接口的统一目录与调用约定；尚未承诺为对外稳定 API，也不代表所有接口都适合直接开放到公网。
 
@@ -66,7 +66,7 @@
 下表由当前 app.py 的路由注册静态整理，并补充了服务端直接处理的认证路由和循环注册的动态路由。app.py 后续增删接口时，应在同一提交中更新本节。
 
 <!-- ROUTE_INDEX_START -->
-当前索引包含 321 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。
+当前索引包含 322 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。
 
 ### 账号配置（account-config）
 
@@ -523,6 +523,7 @@
 | 方法 | 路径 |
 | --- | --- |
 | POST | /api/trackers/collect |
+| POST | /api/trackers/collect-one |
 | POST | /api/trackers/export |
 | POST | /api/trackers/group-export |
 | GET | /api/trackers/groups |
@@ -585,4 +586,16 @@
 
 公开结果沿用共享限制：单字段 2 MiB、最终 JSON 8 MiB、100000 节点、32 层深度；本文件追加行、分组文本和回执日志时另做累计计费，给固定结果结构预留 64 KiB。用于直播排序、分页和平台去重的值保留经过类型、字节及累计限额校验的原始快照，最终对外结果再过滤，避免敏感值提前隐藏改变顺序或去重。本批新增的展示字段投影只接受对应的精确 JSON 标量、字典、列表或元组，先校验再转换，不通过任意对象的字符串、布尔或比较方法生成展示文本；未改的内部目标选择不据此作同等保证。
 
-直播采集的日志与进度消息、普通采集的进度消息整条过滤、转义换行并作最终 JSON 检查，消息 UTF-8 最多 16 KiB；无法安全表示时停止这次结果传出。普通采集保留原有行为，不新增原本没有调用的日志回调。这里只保护上述 JSON 结果和实际回调；内部采集目标、账号读取、完整工作簿加载、PNG 导出及图片像素、所有入口的硬期限与全局磁盘配额仍须各自验收，也不能保证识别任意未登记的无标签或编码秘密。
+直播采集的日志与进度消息、普通采集的进度消息整条过滤、转义换行并作最终 JSON 检查，消息 UTF-8 最多 16 KiB；无法安全表示时停止这次结果传出。普通采集按账号输出经过同一保护的逐项回执日志。这里只保护上述 JSON 结果和实际回调；PNG 导出及图片像素、所有入口的硬期限与全局磁盘配额仍须各自验收，也不能保证识别任意未登记的无标签或编码秘密。
+
+
+## 9. 账户追踪单采与完整历史契约（2026-12-03）
+
+- 两类概览 GET /api/trackers/music、/media 返回服务端账号 id、清单 revision、历史可用状态与本次概览快照。
+- POST /api/trackers/collect-one 的 JSON 恰含 kind（music / media）、id（概览签发值）、revision（非空 64 位小写十六进制）。拒绝名称替代、额外字段、空版本或目标变化；接受后仅返回 {job: 任务 ID}。执行期持同一规范账号清单租约，最多四并发；只读目标，不保存账号或 UID。原批量 / 直播入口兼容既有字段，新页面同时传当前版本。
+- 单采仅在进入 jobs.submit 之前，可返回 HTTP 200 的精确未开始回执：{version:1, operation:"tracker_collect_one", status:"not_started", submitted:false, reason:...}。reason 只允许 selection_invalid（选择 / 清单不可用或已变化）、service_unavailable、category_busy。前端仅对该完整结构解除本次标记并要求重新确认；任何提交期异常、普通 HTTP 错误或损坏回执都保持不确定，不自动重放。
+- GET /api/trackers/{music|media}/history 的 kind 由路由确定。允许 id / 兼容 name、revision、history_revision、limit（1–200，默认 50）、offset（0–20000）、sort、direction；拒绝重复 / 未知字段（包括空字段）及显式 kind。排序键为返回 columns 的 key，direction 为 asc / desc / 空；默认采集时间倒序。新页面使用 id、revision、200/页。
+- 响应包含 columns、完整当前页 rows、total、分页 / 排序、complete、revision 与 history_revision。每行包含 source_index、原始 values、display、deltas、changes 与 error；changes 给 previous / current / delta / direction / text。相邻失败或粉丝口径改变时明确说明，不生成误导增减。先计算源记录相邻关系，再全库排序，最后只展开当前页详情。继续翻页绑定 history_revision；缓存变化时拒绝并要求刷新第一页。页面长普通值及 previous/current 只折叠预览，展开时才创建完整纯文本节点，收起即移除；不通过标题属性复制长值。
+- 保存回执区分 collected / saved / verified、失败 / 取消 / needs_review；发布或回读不确定时不自动重放。已知 job 仅 GET 重接，单采没有可用于自动重发的幂等令牌。相同 kind 的单采 / 批量 / 直播采集互斥，取消保留已核对部分。
+- 规范 XLSX owner 复用桌面原文件，限定 8 MiB 压缩 / 32 MiB 展开、128 个 ZIP 条目、8 表、每表 20,000 记录 / 64 列及全书 250,000 单元格；拒绝链接、公式、外部引用、损坏及超限，原生持锁 / 固定来源 / CAS 恢复发布后核对。同一文件最多 16 份恢复副本，达到后拒绝继续写，不自动删旧数据。5 秒扫描为合作式检查，openpyxl 包解析不具可抢占硬超时。
+- 实际验收为虚构平台边界的 L3 / owner、生产 AST 路由真实 TCP、隔离浏览器与跨进程测试；未运行完整 build_app、真实平台 / 账户、frozen 或公网验收，不代表全软件网络与硬资源边界已完成。

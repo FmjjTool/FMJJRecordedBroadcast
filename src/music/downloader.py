@@ -474,41 +474,77 @@ def _file_is_preview(path: str, expected_seconds: int) -> bool:
 
 def _try_netease(song: SongInfo, out_dir: str, quality: str = "highest",
                  include_cover: bool = True) -> Optional[DownloadResult]:
-    """网易云兜底：用已存 Cookie 搜索下载（Cookie 在则可用，无则跳过）。"""
+    """Use only an unambiguous exact NetEase match and the guarded shared path."""
     try:
-        from auth import get_netease_cookie
-        from netease import MusicDownloader, parse_cookie_string, search_music
-        content = get_netease_cookie()
-        cookies = parse_cookie_string(content) if content else {}
-        keyword = f"{song.song_name} {song.singer}".strip()
-        results = search_music(keyword, cookies, limit=20) or []
-    except Exception:
-        return None
-    best, best_score = None, 45
-    for it in results:
-        if not isinstance(it, dict):
-            continue
-        sc = _match_score(it.get("name", ""), it.get("artists", ""),
-                          (it.get("duration") or 0) // 1000, song)
-        if sc >= best_score:
-            best, best_score = it, sc
-    if not best:
-        return None
-    try:
-        dl = MusicDownloader(download_dir=out_dir, cookie_string=content)
-        level = {"highest": "jymaster", "flac": "lossless", "320k": "exhigh",
-                 "192k": "higher", "128k": "standard"}[quality]
-        r = dl.download_music_file(int(best["id"]), level, include_cover=include_cover)
-    except Exception:
-        return None
-    if r and r.success and r.file_path:
-        with open(r.file_path, "rb") as stream:
-            ext, actual = _audio_details(stream.read(), os.path.splitext(r.file_path)[1])
-        if not _quality_matches(quality, ext, actual):
+        from auth import cookie_identity_lease
+        from netease import get_song_detail, parse_cookie_string, search_music
+        native_quality = {"highest": "jymaster", "flac": "lossless",
+                          "320k": "exhigh", "192k": "exhigh",
+                          "128k": "standard"}[quality]
+        if (not _norm_text(song.song_name) or not _norm_text(song.singer)
+                or type(song.duration) is not int or song.duration <= 0):
             return None
-        return DownloadResult(success=True, file_path=r.file_path,
-                              quality=actual, via_platform="网易云",
-                              is_preview=_file_is_preview(r.file_path, song.duration or 0))
+        keyword = f"{song.song_name} {song.singer}".strip()
+        with cookie_identity_lease("netease") as identity:
+            cookies = parse_cookie_string(identity.value) if identity.value else {}
+            results = search_music(keyword, cookies, limit=20)
+            if not isinstance(results, list) or len(results) > 20:
+                return None
+            verified = []
+            for item in results:
+                if not isinstance(item, dict):
+                    return None
+                raw_id = item.get("id")
+                candidate_id = str(raw_id) if type(raw_id) in (int, str) else ""
+                if (not candidate_id.isascii() or not candidate_id.isdecimal()
+                        or len(candidate_id) > 19 or int(candidate_id) <= 0):
+                    continue
+                search_name, search_artists = item.get("name"), item.get("artists")
+                if (not isinstance(search_name, str) or not isinstance(search_artists, str)
+                        or _norm_text(search_name) != _norm_text(song.song_name)
+                        or _norm_text(search_artists) != _norm_text(song.singer)):
+                    continue
+                detail = get_song_detail(int(candidate_id))
+                if not isinstance(detail, dict) or not detail:
+                    continue
+                if str(detail.get("id")) != candidate_id:
+                    continue
+                artist_rows = detail.get("ar")
+                if (not isinstance(detail.get("name"), str)
+                        or not isinstance(artist_rows, list) or not artist_rows
+                        or any(not isinstance(row, dict) or not isinstance(row.get("name"), str)
+                               for row in artist_rows)):
+                    return None
+                artists = "/".join(row["name"] for row in artist_rows)
+                duration_ms = detail.get("dt")
+                if (type(duration_ms) is not int or duration_ms <= 0
+                        or _norm_text(detail["name"]) != _norm_text(song.song_name)
+                        or _norm_text(artists) != _norm_text(song.singer)
+                        or abs(duration_ms / 1000 - song.duration) > 5):
+                    continue
+                if (_norm_text(search_name) != _norm_text(detail["name"])
+                        or _norm_text(search_artists) != _norm_text(artists)):
+                    return None
+                album = detail.get("al")
+                if not isinstance(album, dict):
+                    return None
+                verified.append((candidate_id, detail, artists, album))
+            if len(verified) != 1:
+                return None
+            candidate_id, detail, artists, album = verified[0]
+            candidate = SongInfo(
+                song_id=candidate_id, song_name=detail["name"], singer=artists,
+                album_name=str(album.get("name") or ""),
+                duration=round(detail["dt"] / 1000),
+                cover_url=str(album.get("picUrl") or ""), platform="netease")
+            result = download_netease_song(
+                candidate, out_dir, native_quality, fallback=False,
+                include_cover=include_cover)
+    except Exception:
+        return None
+    if result and result.success and result.file_path:
+        result.via_platform = "网易云"
+        return result
     return None
 
 
@@ -749,9 +785,9 @@ def _netease_expected_seconds(*values) -> float:
 
 def _publish_netease_result(result: DownloadResult, stage, out_dir, ext: str,
                             include_cover: bool, is_cancelled) -> DownloadResult:
-    """Publish with exclusive creation; rollback touches only files we created."""
+    """Atomically publish complete staged files without replacing user files."""
     from pathlib import Path
-    from contextlib import ExitStack
+    import os
     source = _netease_owned_file(result.file_path, stage, 512 * 1024 * 1024)
     suffixes = (".lrc", ".tlrc", ".tlyric", ".translated.lrc")
     if include_cover:
@@ -763,6 +799,18 @@ def _publish_netease_result(result: DownloadResult, stage, out_dir, ext: str,
             maximum = 20 * 1024 * 1024 if suffix in _COVER_EXTS else 2 * 1024 * 1024
             companions.append((_netease_owned_file(candidate, stage, maximum), suffix))
     created = []
+
+    def remove_our_links():
+        for target, staged_file, identity in reversed(created):
+            try:
+                current = target.lstat()
+                if (not target.is_symlink()
+                        and (current.st_dev, current.st_ino) == identity):
+                    target.unlink()
+            except OSError:
+                pass
+        created.clear()
+
     try:
         for number in range(10000):
             stem = source.stem if number == 0 else f"{source.stem}({number})"
@@ -773,40 +821,33 @@ def _publish_netease_result(result: DownloadResult, stage, out_dir, ext: str,
             if any(target.exists() or target.is_symlink() for _, target, _ in targets):
                 continue
             try:
-                # Keep the exclusively created handles; never reopen a user path
-                # for truncation after checking its existence.
-                with ExitStack() as handles:
-                    outputs = []
-                    for _, target, _ in targets:
-                        outputs.append(handles.enter_context(target.open("xb")))
-                        created.append(target)
-                    for (item, _, maximum), outgoing in zip(targets, outputs):
-                        written = 0
-                        with item.open("rb") as incoming:
-                            while True:
-                                if _netease_cancelled(is_cancelled):
-                                    raise ValueError("下载已取消")
-                                chunk = incoming.read(64 * 1024)
-                                if not chunk:
-                                    break
-                                written += len(chunk)
-                                if written > maximum:
-                                    raise ValueError("下载结果超过安全大小限制")
-                                outgoing.write(chunk)
+                # The private stage lives under out_dir, so a hard link is a
+                # same-volume, atomic, no-overwrite publication on supported
+                # filesystems. Never fall back to a visible copy into the final
+                # name if the filesystem cannot provide that guarantee.
+                for item, target, maximum in targets:
+                    if _netease_cancelled(is_cancelled):
+                        raise ValueError("下载已取消")
+                    staged_stat = item.lstat()
+                    if item.is_symlink() or not item.is_file() or staged_stat.st_size > maximum:
+                        raise ValueError("下载结果文件无效或超过安全大小限制")
+                    os.link(item, target)
+                    staged_identity = (staged_stat.st_dev, staged_stat.st_ino)
+                    created.append((target, item, staged_identity))
+                    published_stat = target.lstat()
+                    if (target.is_symlink()
+                            or (published_stat.st_dev, published_stat.st_ino) != staged_identity):
+                        raise ValueError("下载目标在发布期间发生变化")
+                    if _netease_cancelled(is_cancelled):
+                        raise ValueError("下载已取消")
             except FileExistsError:
-                for target in created:
-                    target.unlink()
-                created.clear()
+                remove_our_links()
                 continue
             result.file_path = str(targets[0][1])
             return result
         raise ValueError("下载文件重名过多，请更换输出目录")
     except Exception:
-        for target in created:
-            try:
-                target.unlink()
-            except OSError:
-                pass
+        remove_our_links()
         raise
 
 
@@ -887,8 +928,10 @@ def download_netease_song(song: SongInfo, out_dir: str, quality: str = "jymaster
             retry_allowed = False
             transport_codes = _NETEASE_TRANSPORT_ERRORS
             NativeDownloadException = ()
+            CookieIdentityErrorType = ()
             try:
-                from auth import get_netease_cookie
+                from auth import cookie_identity_lease
+                from auth import CookieIdentityError as CookieIdentityErrorType
                 from netease import MusicDownloader
                 try:
                     from netease.music_downloader import DownloadException as NativeDownloadException
@@ -898,12 +941,13 @@ def download_netease_song(song: SongInfo, out_dir: str, quality: str = "jymaster
                     NativeDownloadException = ()
                 if _netease_cancelled(is_cancelled):
                     return cancelled
-                native = MusicDownloader(download_dir=stage, cookie_string=get_netease_cookie())
-                native_options = {"include_cover": include_cover}
-                if cancel_event is not None:
-                    native_options["cancel_event"] = cancel_event
-                native_result = native.download_music_file(
-                    int(song.song_id), native_quality, **native_options)
+                with cookie_identity_lease("netease") as identity:
+                    native = MusicDownloader(download_dir=stage, cookie_string=identity.value)
+                    native_options = {"include_cover": include_cover}
+                    if cancel_event is not None:
+                        native_options["cancel_event"] = cancel_event
+                    native_result = native.download_music_file(
+                        int(song.song_id), native_quality, **native_options)
                 if _netease_cancelled(is_cancelled):
                     return cancelled
                 if getattr(native_result, "cancelled", False):
@@ -927,10 +971,13 @@ def download_netease_song(song: SongInfo, out_dir: str, quality: str = "jymaster
                     retry_allowed = code in transport_codes
                     original.error_code = code
             except Exception as exc:
-                raw_code = (getattr(exc, "error_code", "")
-                            if isinstance(exc, NativeDownloadException) else "")
-                code = (raw_code if isinstance(raw_code, str)
-                        and raw_code in _NETEASE_SAFE_ERRORS else "unknown")
+                if isinstance(CookieIdentityErrorType, type) and isinstance(exc, CookieIdentityErrorType):
+                    code = "auth_required"
+                else:
+                    raw_code = (getattr(exc, "error_code", "")
+                                if isinstance(exc, NativeDownloadException) else "")
+                    code = (raw_code if isinstance(raw_code, str)
+                            and raw_code in _NETEASE_SAFE_ERRORS else "unknown")
                 retry_allowed = code in transport_codes
                 original = DownloadResult(error_message=_netease_safe_error(code),
                                           error_code=code)

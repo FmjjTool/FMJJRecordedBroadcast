@@ -10649,11 +10649,15 @@
     renderTrackerPage(root, 'media');
   }
 
+  var trackerRenderGeneration = 0;
   function renderTrackerPage(root, kind) {
+    var generation = ++trackerRenderGeneration;
+    function currentTracker() { return root.isConnected && state.route === kind + '_tracker' && generation === trackerRenderGeneration; }
     var label = kind === 'music' ? '音乐账号' : '网媒账号';
     setLoading(root, '正在读取' + label + '与历史缓存…');
     api(kind === 'music' ? '/api/trackers/music' : '/api/trackers/media')
       .then(function (data) {
+        if (!currentTracker()) return;
         root.replaceChildren();
         var platformSel = h('select', { class: 'select' });
         platformSel.appendChild(h('option', { value: '' }, '全部平台'));
@@ -10677,7 +10681,7 @@
             return;
           }
           rows.forEach(function (row) {
-            grid.appendChild(buildAccountCard(row, kind, liveHistory));
+            grid.appendChild(buildAccountCard(row, kind, liveHistory, trackerUI));
           });
         }
 
@@ -10732,9 +10736,23 @@
         }, '获取全部');
         var jobHost = h('div');
         var liveHost = h('div', { style: 'min-width:0' });
-        var liveHistory;
+        var liveHistory, trackerUI, liveBusy = false;
+        function syncTrackerActions() {
+          if (!currentTracker()) return;
+          var singleBusy = trackerUI && trackerUI.isBusy();
+          collectBtn.disabled = liveBusy || singleBusy;
+          collectBtn.textContent = liveBusy ? '采集中…' : '获取全部';
+          refreshBtn.disabled = liveBusy; platformSel.disabled = liveBusy;
+          grid.querySelectorAll('[data-tracker-single]').forEach(function (button) {
+            button.disabled = liveBusy || singleBusy || button.dataset.bindingValid !== '1';
+          });
+          grid.querySelectorAll('[data-tracker-live]').forEach(function (button) { button.disabled = liveBusy || singleBusy; });
+          if (liveHistory && liveHistory.allButton) liveHistory.allButton.disabled = liveBusy || singleBusy
+            || !(data.accounts || []).some(function (row) { return row.platform === 'douyin'; });
+        }
         collectBtn.addEventListener('click', function () {
-          liveHistory.collectMetrics({ kind: kind, platform: platformSel.value });
+          if (trackerUI && trackerUI.isBusy()) return;
+          liveHistory.collectMetrics({ kind: kind, platform: platformSel.value, revision: data.revision });
         });
         root.appendChild(h('div', { class: 'toolbar' },
           refreshBtn, groupSel, exportBtn, collectBtn,
@@ -10743,19 +10761,24 @@
           h('span', { class: 'muted small' },
             '共 ' + fmtNumber(data.total) + ' 个账号；'
             + '「获取全部」按当前平台筛选采集；单账号可导出变化对比图，选分组可整组合成一张 PNG。')));
+        var singleHost = h('div', { style: 'min-width:0' });
+        root.appendChild(singleHost);
         root.appendChild(jobHost);
         root.appendChild(liveHost);
         root.appendChild(grid);
+        trackerUI = window.createTrackerHistory({ page: root, host: singleHost,
+          kind: kind, h: h, api: api, post: post, cycleSort: cycleSort, columnTools: columnTools,
+          current: currentTracker, changed: syncTrackerActions,
+          externalBusy: function () { return !!liveHistory && liveHistory.isBusy(); }
+        });
         liveHistory = window.createTrackerLiveHistory(liveHost, {
           h: h, api: api, post: post, watchJob: watchJob,
           cycleSort: cycleSort, columnTools: columnTools
         }, {
           kind: kind, accounts: data.accounts || [], jobHost: jobHost,
           onBusyChange: function (busy) {
-            collectBtn.disabled = busy;
-            collectBtn.textContent = busy ? '采集中…' : '获取全部';
-            refreshBtn.disabled = busy;
-            platformSel.disabled = busy;
+            liveBusy = busy;
+            syncTrackerActions();
           },
           onMetricsDone: function (job) {
             var outcome = job.result || {};
@@ -10765,18 +10788,24 @@
         });
         if (liveHistory.allButton) collectBtn.after(liveHistory.allButton);
         draw();
+        syncTrackerActions();
       }).catch(function (error) {
+        if (!currentTracker()) return;
         setError(root, error, function () { renderTrackerPage(root, kind); });
       });
   }
 
-  function buildAccountCard(row, kind, liveHistory) {
+  function buildAccountCard(row, kind, liveHistory, trackerUI) {
+    row = Object.assign({}, row);
+    ['name', 'platform_name', 'platform', 'group', 'last_time', 'history_error'].forEach(function (key) {
+      row[key] = row[key] == null ? '' : trackerUI.text(row[key], key === 'history_error' ? 1500 : 128);
+    });
     var historyHost = h('div', { style: 'margin-top:8px' });
     var historyBtn = h('button', {
       class: 'btn mini', type: 'button'
     }, '历史');
     historyBtn.addEventListener('click', function () {
-      loadTrackerHistory(historyHost, kind, row.name);
+      loadTrackerHistory(historyHost, kind, row, trackerUI);
     });
     var exportBtn = h('button', {
       class: 'btn mini', type: 'button', title: '导出最近两次变化对比 PNG'
@@ -10793,12 +10822,15 @@
         toast('导出失败：' + error.message, 'error');
       });
     });
+    var liveButton = liveHistory ? liveHistory.makeButton(row) : null;
+    if (liveButton) liveButton.dataset.trackerLive = '';
     var metrics = h('div', { class: 'metric-grid' });
-    (row.metrics || []).forEach(function (metric) {
+    (Array.isArray(row.metrics) ? row.metrics.slice(0, 24) : []).forEach(function (metric) {
+      if (!metric || typeof metric !== "object") return;
       metrics.appendChild(h('div', { class: 'metric' },
-        h('div', { class: 'label' }, metric.label),
-        h('div', { class: 'value', title: String(metric.value) },
-          metric.value)));
+        h('div', { class: 'label' }, trackerUI.text(metric.label, 80)),
+        h('div', { class: 'value', title: trackerUI.text(metric.value, 200) },
+          trackerUI.text(metric.value, 200))));
     });
     return h('div', { class: 'card account-card' },
       h('div', { class: 'account-head' },
@@ -10810,111 +10842,13 @@
           row.last_time ? '最近 ' + row.last_time
             : (row.records ? row.records + ' 条记录' : '暂无采集'))),
       metrics,
-      h('div', { class: 'col-tools' }, historyBtn, exportBtn,
-        liveHistory ? liveHistory.makeButton(row) : null),
+      row.history_state === 'unavailable' ? h('div', { class: 'error small' }, row.history_error || '历史缓存不可读，请刷新重试。') : null,
+      h('div', { class: 'col-tools' }, historyBtn, exportBtn, liveButton, trackerUI.makeButton(row)),
       historyHost);
   }
 
-  function loadTrackerHistory(host, kind, name) {
-    var version = String(Number(host.dataset.historyVersion || 0) + 1);
-    host.dataset.historyVersion = version;
-    if (host.dataset.open === '1') {
-      host.replaceChildren();
-      host.dataset.open = '';
-      return;
-    }
-    host.dataset.open = '1';
-    setLoading(host, '正在读取历史…');
-    api('/api/trackers/' + kind + '/history?name='
-      + encodeURIComponent(name) + '&limit=50')
-      .then(function (result) {
-        if (!host.isConnected || host.dataset.open !== '1'
-            || host.dataset.historyVersion !== version) return;
-        if (!(result.rows || []).length) {
-          host.replaceChildren(empty(
-            '暂无历史缓存。桌面端点「采集」后生成。'));
-          return;
-        }
-        var sort = { order: '', asc: true };
-        var widths = [];
-        var viewKey = result.columns.length > 5 && host.clientWidth < 680
-          ? result.columns[1].key : '';
-        var numericKeys = ['fans', 'following', 'listens', 'songs', 'albums', 'mvs',
-          'works', 'likes', 'video_count', 'weibo_count', 'level'];
-        var records = result.rows.map(function (cells) {
-          var record = { source: cells };
-          result.columns.forEach(function (column) {
-            var value = cells[column.key];
-            if (value == null || value === '' || value === '-') value = null;
-            else if (numericKeys.indexOf(column.key) >= 0) {
-              var number = Number(String(value).replace(/,/g, ''));
-              value = Number.isFinite(number) ? number : null;
-            }
-            record[column.key] = value;
-          });
-          return record;
-        });
-        function drawHistory(focusKey) {
-          var columns = result.columns.filter(function (column) {
-            return !viewKey || column.key === 'time' || column.key === viewKey;
-          });
-          var metricSelect = h('select', { class: 'select', 'aria-label': '显示历史指标' },
-            h('option', { value: '', selected: !viewKey }, '全部指标（宽表）'));
-          result.columns.filter(function (column) { return column.key !== 'time'; })
-            .forEach(function (column) {
-              metricSelect.appendChild(h('option', { value: column.key, selected: viewKey === column.key }, column.label));
-            });
-          metricSelect.addEventListener('change', function () {
-            viewKey = metricSelect.value;
-            sort = { order: '', asc: true };
-            widths = [];
-            drawHistory();
-            host.querySelector('select').focus();
-          });
-          var head = h('tr');
-          var focusButton = null;
-          columns.forEach(function (column) {
-            var active = sort.order === column.key;
-            var button = h('button', { class: 'btn ghost mini', type: 'button',
-              title: column.label,
-              style: 'max-width:100%;padding:3px 0;overflow:hidden;text-overflow:ellipsis;vertical-align:top',
-              onclick: function () { cycleSort(sort, column.key); drawHistory(column.key); }
-            }, column.label + (active ? (sort.asc ? ' ↑' : ' ↓') : ''));
-            if (focusKey === column.key) focusButton = button;
-            head.appendChild(h('th', { 'aria-sort': active
-              ? (sort.asc ? 'ascending' : 'descending') : 'none' }, button));
-          });
-          var body = h('tbody');
-          sortRows(records, columns, sort).forEach(function (record) {
-            var tr = h('tr');
-            columns.forEach(function (column) {
-              var value = record.source[column.key];
-              tr.appendChild(h('td', { class: 'ellipsis', title: value == null ? '-' : String(value) },
-                value == null ? '-' : value));
-            });
-            body.appendChild(tr);
-          });
-          var table = h('table', { class: 'db-table', 'aria-label': name + '指标历史',
-            style: viewKey ? 'min-width:0;table-layout:fixed' : '' },
-            h('thead', null, head), body);
-          var footer = h('div', { class: 'toolbar', style: 'margin-top:8px' },
-            h('span', { class: 'muted small' }, '已载入 ' + result.rows.length
-              + ' 条（最多 50 条）；排序仅作用于此列表。'), h('span', { class: 'spacer' }));
-          host.replaceChildren(h('div', { class: 'toolbar', style: 'margin-bottom:8px' },
-            h('label', { class: 'check' }, '显示指标', metricSelect)),
-            h('div', { class: 'table-wrap' }, table), footer);
-          columnTools(table, footer, columns, result.rows, widths);
-          if (focusButton) focusButton.focus();
-        }
-        drawHistory();
-      }).catch(function (error) {
-        if (!host.isConnected || host.dataset.open !== '1'
-            || host.dataset.historyVersion !== version) return;
-        setError(host, error, function () {
-          host.dataset.open = '';
-          loadTrackerHistory(host, kind, name);
-        });
-      });
+  function loadTrackerHistory(host, kind, row, trackerUI) {
+    trackerUI.history(host, row);
   }
 
   var fanGroupsRenderGeneration = 0;

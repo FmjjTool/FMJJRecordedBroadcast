@@ -50,6 +50,7 @@ _STATIC = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/tracker_live.js": ("tracker_live.js", "text/javascript; charset=utf-8"),
+    "/tracker_history.js": ("tracker_history.js", "text/javascript; charset=utf-8"),
     "/account_config.js": ("account_config.js", "text/javascript; charset=utf-8"),
     "/maintenance_actions.js": ("maintenance_actions.js", "text/javascript; charset=utf-8"),
     "/media_compare.js": ("media_compare.js", "text/javascript; charset=utf-8"),
@@ -58,6 +59,7 @@ _STATIC = {
     "/dashboard_details.js": ("dashboard_details.js", "text/javascript; charset=utf-8"),
     "/info_accounts.js": ("info_accounts.js", "text/javascript; charset=utf-8"),
     "/account_config.css": ("account_config.css", "text/css; charset=utf-8"),
+    "/tracker_history.css": ("tracker_history.css", "text/css; charset=utf-8"),
     "/music_pictures.js": ("music_pictures.js", "text/javascript; charset=utf-8"),
     "/music_match.js": ("music_match.js", "text/javascript; charset=utf-8"),
     "/music_rename.js": ("music_rename.js", "text/javascript; charset=utf-8"),
@@ -994,7 +996,8 @@ def _make_handler(app: WebUIServer):
                 query = parse_qs(
                     parsed.query, max_num_fields=_MAX_QUERY_FIELDS,
                     # This endpoint rejects duplicate and unknown fields, including empty ones.
-                    keep_blank_values=(parsed.path == "/api/info-accounts/collect/state"))
+                    keep_blank_values=(parsed.path in {"/api/info-accounts/collect/state",
+                        "/api/trackers/music/history", "/api/trackers/media/history"}))
             except ValueError:
                 self.close_connection = True
                 self._send(_error(400, "too many query fields"))

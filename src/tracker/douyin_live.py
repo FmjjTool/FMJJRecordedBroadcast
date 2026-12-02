@@ -446,79 +446,19 @@ def _history_record(record):
 
 
 def save_live_history(name: str, rows: list) -> int:
-    """合并直播场次到账号 xlsx 的「直播历史」sheet（按房间号去重），返回新增条数。"""
-    import openpyxl
-    path = _xlsx_path(name)
-    existing = set()
-    if path.exists():
-        wb = openpyxl.load_workbook(path)
-        if "直播历史" in wb.sheetnames:
-            for row in wb["直播历史"].iter_rows(min_row=2, values_only=True):
-                if row and (row[4] or row[0]):
-                    rid = str(row[4] or "")
-                    existing.add(rid or f"{row[0]}|{row[3]}")
-                    # 无房间号的历史导入行与接口行可能同场，额外登记时间+标题键防重复
-                    if rid:
-                        existing.add(f"{row[0]}|{row[3]}")
-    else:
-        wb = openpyxl.Workbook()
-        ws0 = wb.active
-        ws0.title = "指标数据"
-        from .accounts import _RECORD_FIELDS
-        ws0.append(["time"] + _RECORD_FIELDS)  # 与 save_history 同结构，保证表头先落盘
-    if "直播历史" not in wb.sheetnames:
-        ws = wb.create_sheet("直播历史")
-        ws.append(_LIVE_HEADERS)
-    else:
-        ws = wb["直播历史"]
-    new = 0
-    for r in rows:  # 新场次追加到末尾；展示顺序由 load_live_history 统一处理
-        rid = str(r.get("room_id") or "")
-        # 折叠组等场次可能无 room_id，退化用「开播时间+标题」作合并键
-        key = rid or f"{r.get('start', '')}|{r.get('title', '')}"
-        if key in existing:
-            continue
-        existing.add(key)
-        ws.append([r.get("start", ""), r.get("end", ""), r.get("dur", ""),
-                   r.get("title", ""), rid, r.get("hide", "否")])
-        new += 1
-    if new:
-        wb.save(path)
-    return new
+    """Merge through the same native workbook owner as metric appends."""
+    from .accounts import open_history_session
+    with open_history_session(name, write=True) as session:
+        return session.merge_live(rows, _LIVE_HEADERS)
+
 
 
 def load_live_history(name: str) -> list:
-    """读取账号「直播历史」sheet，返回 [{start,end,dur,title,room_id,hide}]（最新在前）。无缓存返回 []。"""
-    import openpyxl
-    path = _xlsx_path(name)
-    if not path.exists():
-        return []
-    try:
-        wb = openpyxl.load_workbook(path)
-        if "直播历史" not in wb.sheetnames:
-            return []
-        rows = list(wb["直播历史"].iter_rows(min_row=2, values_only=True))
-    except Exception:
-        return []
-    out = []
-    for row in rows:
-        if not row or (not row[4] and not row[0]):
-            continue
-        out.append({"start": row[0] or "", "end": row[1] or "",
-                    "dur": row[2] if row[2] not in (None, "") else "",
-                    "title": row[3] or "", "room_id": str(row[4]),
-                    "hide": row[5] or "否"})
+    """Complete read-only live history; unavailable is an explicit failure."""
+    from .accounts import open_history_session
+    with open_history_session(name) as session:
+        return session.live_rows()
 
-    def start_key(record):
-        try:
-            value = datetime.fromisoformat(str(record["start"]).strip())
-            return (value.year, value.month, value.day,
-                    value.hour, value.minute, value.second, value.microsecond)
-        except (ValueError, TypeError):
-            return (0,) * 7
-
-    out.sort(key=start_key, reverse=True)
-    return out
 
 
 def collect_and_save(acc: dict, uid: str = None) -> dict:
