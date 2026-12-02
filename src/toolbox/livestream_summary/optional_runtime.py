@@ -87,7 +87,6 @@ _MAX_ZIP_FILES = 1024
 _MAX_ZIP_TOTAL = 2 * 1024 ** 3
 _MAX_ZIP_FILE = 512 * 1024 ** 2
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-_CREATE_SUSPENDED = 0x00000004
 
 
 class RuntimeErrorBase(RuntimeError):
@@ -936,23 +935,19 @@ class LocalSession:
                 command += ["--threads", str(opts["threads"])]
             env = {k: v for k, v in os.environ.items() if not k.startswith("LLAMA_")}
             env["LLAMA_API_KEY"] = token  # 临时会话令牌不放入命令行、配置或日志。
-            from toolbox.process_tree import create_kill_job, assign_job
-            self._job = create_kill_job()
-            if self._job is None:
-                raise RuntimeErrorBase("无法建立本地推理进程树保护，已拒绝启动")
             try:
                 self.process = subprocess.Popen(command, cwd=executable.parent, env=env, stdin=subprocess.DEVNULL,
                                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                                creationflags=_NO_WINDOW | _CREATE_SUSPENDED)
+                                                creationflags=_NO_WINDOW)
             except OSError as exc:
                 raise RuntimeErrorBase("本地推理模块无法启动，请检查文件、系统依赖与显卡驱动") from exc
-            if not assign_job(self._job, self.process):
-                raise RuntimeErrorBase("本地推理进程树保护未建立，已拒绝启动")
             try:
-                from toolbox.subprocess_guard import _resume_windows
-                _resume_windows(self.process)
+                from toolbox.process_tree import create_kill_job, assign_job
+                self._job = create_kill_job()
+                if self._job:
+                    assign_job(self._job, self.process)
             except Exception:
-                raise RuntimeErrorBase("本地推理进程无法安全恢复，已拒绝启动") from None
+                self._job = None
             threading.Thread(target=self._monitor_cancel, daemon=True).start()
             self.client = _LocalClient(self, f"http://127.0.0.1:{port}/v1", token)
             _report(self.progress, 5, "正在加载本地模型，首次加载可能需要一些时间…")

@@ -8,11 +8,13 @@ from __future__ import annotations
 import codecs
 import ctypes
 from ctypes import wintypes
+import io
 import math
 import os
 from pathlib import Path
 import queue
 import signal
+import stat
 import subprocess
 import threading
 import time
@@ -101,7 +103,7 @@ def _resume_windows(proc):
             raise ProcessError("cleanup")
 
 
-def run(cmd, *, timeout, cwd=None, env=None, input=None, capture_output=False,
+def run(cmd, *, timeout, cwd=None, env=None, input=None, stdin_file=None, capture_output=False,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=False, encoding="utf-8",
         errors="replace", check=False, creationflags=0, cancel=None,
         on_stdout=None, on_stderr=None, max_output_bytes=8 * 1024 * 1024):
@@ -110,6 +112,10 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, capture_output=False,
     Line callbacks receive decoded lines (including their newline) on the calling
     thread. Binary capture remains byte-for-byte. Failure messages contain no
     command or child output. Process creation itself is an OS blocking call.
+    stdin_file accepts only a caller-owned, read-only binary regular-file stream,
+    mutually exclusive with input. Its native descriptor offset is used without
+    seeking or closing the caller's stream. The caller owns native access rights
+    and file identity protection; a Python read-only wrapper does not prove them.
     """
     if (not isinstance(cmd, (list, tuple)) or not cmd or len(cmd) > 512
             or isinstance(timeout, bool) or not isinstance(timeout, (int, float))
@@ -135,6 +141,15 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, capture_output=False,
         payload = input.encode(encoding, errors) if isinstance(input, str) else input
         if payload is not None and (not isinstance(payload, bytes) or len(payload) > 8 * 1024 * 1024):
             raise ValueError
+        if stdin_file is not None:
+            if input is not None or type(stdin_file) not in (io.FileIO, io.BufferedReader):
+                raise ValueError
+            raw = stdin_file.raw if type(stdin_file) is io.BufferedReader else stdin_file
+            if (type(raw) is not io.FileIO or stdin_file.closed or raw.closed
+                    or not stdin_file.readable() or stdin_file.writable() or not stdin_file.seekable()
+                    or not raw.readable() or raw.writable() or not raw.seekable()
+                    or not stat.S_ISREG(os.fstat(raw.fileno()).st_mode)):
+                raise ValueError
         codecs.lookup(encoding)
     except (OSError, ValueError, TypeError, LookupError):
         raise ProcessError("input") from None
@@ -195,7 +210,8 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, capture_output=False,
             callback(line)
 
     try:
-        kwargs = dict(cwd=str(directory), env=env, stdin=subprocess.PIPE if payload is not None else subprocess.DEVNULL,
+        child_stdin = stdin_file if stdin_file is not None else (subprocess.PIPE if payload is not None else subprocess.DEVNULL)
+        kwargs = dict(cwd=str(directory), env=env, stdin=child_stdin,
                       stdout=stdout, stderr=stderr, shell=False, close_fds=True)
         if os.name == "nt":
             job = create_kill_job()

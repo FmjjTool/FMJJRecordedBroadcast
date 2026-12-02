@@ -311,6 +311,8 @@ def _fmt_duration_cn(sec) -> str:
 
 _DURATION_CACHE: dict = {}
 _DURATION_CACHE_MAX = 2048
+_ASSET_FFPROBE_OUTPUT_BYTES = 64 * 1024
+_ASSET_THUMB_OUTPUT_BYTES = 8 * 1024 * 1024
 
 
 def _probe_video_duration(path: str) -> int:
@@ -323,16 +325,18 @@ def _probe_video_duration(path: str) -> int:
         return _DURATION_CACHE[key]
     dur = 0
     try:
-        import subprocess
         from toolbox.live_video import find_ffmpeg
+        from toolbox.media_process import run_media
         ff = find_ffmpeg()
         if ff:
             probe = str(Path(ff)).replace("ffmpeg.exe", "ffprobe.exe")
             if os.path.exists(probe):
-                r = subprocess.run(
+                r = run_media(
                     [probe, "-v", "error", "-show_entries", "format=duration",
                      "-of", "default=noprint_wrappers=1:nokey=1", path],
-                    capture_output=True, timeout=15, encoding="utf-8", errors="replace")
+                    probe=True, capture_output=True, timeout=15,
+                    encoding="utf-8", errors="replace",
+                    max_output_bytes=_ASSET_FFPROBE_OUTPUT_BYTES)
                 if r.returncode == 0 and r.stdout.strip():
                     dur = int(float(r.stdout.strip()))
     except Exception:
@@ -5393,20 +5397,22 @@ class AssetPage(BasePage):
             try:
                 if is_video:
                     from toolbox.live_video import find_ffmpeg
+                    from toolbox.media_process import run_media
                     exe = find_ffmpeg()
                     if not exe:
                         return None
-                    import subprocess
-                    r = subprocess.run(
+                    r = run_media(
                         [exe, "-hide_banner", "-loglevel", "error", "-ss", "0.5",
                          "-i", path, "-vframes", "1", "-f", "image2", "pipe:1"],
-                        capture_output=True, timeout=15)
+                        capture_output=True, timeout=15,
+                        max_output_bytes=_ASSET_THUMB_OUTPUT_BYTES)
                     data = r.stdout if r.returncode == 0 and len(r.stdout) > 100 else b""
                     if not data:  # 首帧 0.5s 失败（短视频/0.5s 处黑帧），重试第 0 秒
-                        r = subprocess.run(
+                        r = run_media(
                             [exe, "-hide_banner", "-loglevel", "error", "-ss", "0",
                              "-i", path, "-vframes", "1", "-f", "image2", "pipe:1"],
-                            capture_output=True, timeout=15)
+                            capture_output=True, timeout=15,
+                            max_output_bytes=_ASSET_THUMB_OUTPUT_BYTES)
                         data = r.stdout if r.returncode == 0 else b""
                     return data or None
                 return _asset_thumbnail_bytes(path, size, size)

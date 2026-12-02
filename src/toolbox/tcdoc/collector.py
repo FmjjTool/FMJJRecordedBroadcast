@@ -1172,34 +1172,38 @@ def _collect_one(context, doc: dict, debug: bool) -> dict:
 def _write_diagnostic(lines: list[str]) -> Path:
     """只写固定标签与有界计数；不含URL、正文、标题、DOM属性或截图。"""
     current_scope()
-    out_dir = Path(cfg_mod.debug_dir()).absolute()
-    for item in (out_dir, *out_dir.parents):
-        info = item.lstat()
-        if item.is_symlink() or getattr(info, "st_file_attributes", 0) & 1024:
-            current_scope().stop()
+    body = "\n".join(lines)
+    peak = len(body.encode("utf-8")) + body.count("\n") * (len(os.linesep) - 1)
     check_active()
-    fd, name = tempfile.mkstemp(prefix="probe_", suffix=".txt", dir=out_dir)
-    out = Path(name)
-    failed = False
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            fd = None
-            check_active()
-            handle.write("\n".join(lines))
-            check_active()
+    with resource_guard.reserve_output(None, max(1, peak), check=check_active):
+        out_dir = Path(cfg_mod.debug_dir()).absolute()
+        for item in (out_dir, *out_dir.parents):
+            info = item.lstat()
+            if item.is_symlink() or getattr(info, "st_file_attributes", 0) & 1024:
+                current_scope().stop()
         check_active()
-        return out
-    except BaseException:
-        # 独占的新派生文件可保留失败现场；不删除既有文件或登录快照。
-        failed = True
-        raise
-    finally:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                if not failed:
-                    raise
+        fd, name = tempfile.mkstemp(prefix="probe_", suffix=".txt", dir=out_dir)
+        out = Path(name)
+        failed = False
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                fd = None
+                check_active()
+                handle.write(body)
+                check_active()
+            check_active()
+            return out
+        except BaseException:
+            # 独占的新派生文件可保留失败现场；不删除既有文件或登录快照。
+            failed = True
+            raise
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    if not failed:
+                        raise
 
 
 @browser_step

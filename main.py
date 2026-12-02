@@ -24,6 +24,12 @@ if "--tcdoc-image-probe-worker" in sys.argv:
 
     sys.exit(_image_probe_main())
 
+# 私有音频标签入口必须早于任务、配置、账号与 Qt 初始化。
+if "--tcdoc-audio-probe-worker" in sys.argv:
+    from toolbox.tcdoc.audio_probe import worker_main as _audio_probe_main
+
+    sys.exit(_audio_probe_main())
+
 # 三类采集 Job 的自有工作进程早于 Qt 分流；不代表全部腾讯操作隔离。
 if "--tcdoc-job-worker" in sys.argv:
     from toolbox.tcdoc.job_runtime import worker_main as _tcdoc_worker_main

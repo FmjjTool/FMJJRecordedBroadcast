@@ -116,11 +116,11 @@ def _video(path, check):
     if not demuxer:
         return None, "unsupported", "该媒体封装尚无受限探测适配；未执行附件"
     command = [executable, "-v", "error", "-max_alloc", "67108864", "-probesize", "8388608",
-               "-analyzeduration", "5000000", "-protocol_whitelist", "file", "-f", demuxer,
+               "-analyzeduration", "5000000", "-protocol_whitelist", "fd", "-f", demuxer,
                "-print_format", "json", "-show_entries",
                "format=format_name,duration,size,bit_rate:format_tags=title,artist,album,date,comment:"
                "stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,duration,bit_rate,sample_rate,channels:stream_tags=title,language",
-               str(path)]
+               "fd:"]
     from toolbox.media_file_guard import locked_directory
     from toolbox.media_runtime import media_process_environment
     from toolbox.media_stream_process import pinned_media_executable
@@ -131,12 +131,13 @@ def _video(path, check):
             raise MediaError("媒体元数据读取超时（20 秒），未执行转码")
         return False
     try:
-        with locked_directory(path.parent) as directory, directory.file(path.name):
+        with locked_directory(path.parent) as directory, directory.file(path.name) as source:
+            source.seek(0)
             with pinned_media_executable(executable, probe=True) as verified:
                 command[0] = verified
                 checkpoint()
                 result = run(command, timeout=deadline - time.monotonic(),
-                    env=media_process_environment(), cancel=checkpoint,
+                    env=media_process_environment(), cancel=checkpoint, stdin_file=source,
                     stderr=subprocess.DEVNULL, check=True, max_output_bytes=4 * 1024 * 1024)
         checkpoint()
         value = _video_payload(result.stdout, checkpoint)
@@ -149,28 +150,19 @@ def _video(path, check):
 
 def _audio(path, check):
     check()
-    if path.stat().st_size > 512 * 1024 * 1024:
-        return None, "error", "音频标签读取的源文件大小超过安全上限（512 MB）"
+    from ..audio_probe import AudioProbeError, metadata_audio
     try:
-        import mutagen
-        from music.tags_io import load_tags
-    except ImportError:
-        return None, "missing_dependency", "缺少音频标签读取组件 mutagen，请在全局设置中检查依赖"
-    try:
-        audio = mutagen.File(str(path))
-        if audio is None:
+        row = metadata_audio(path, check=check)
+    except AudioProbeError as exc:
+        if exc.reason == "size":
+            return None, "error", "音频源文件或标签元数据超过安全读取上限（源文件最多 512 MB）"
+        if exc.reason == "missing_dependency":
+            return None, "missing_dependency", "缺少音频标签读取组件 mutagen，请在全局设置中检查依赖"
+        if exc.reason == "unsupported":
             return None, "unsupported", "音频格式无法识别；未读取到可用标签"
-        info = getattr(audio, "info", None)
-        row = {"tags": load_tags(str(path)), "audio": {
-            "duration": getattr(info, "length", None), "bitrate": getattr(info, "bitrate", None),
-            "sample_rate": getattr(info, "sample_rate", None), "channels": getattr(info, "channels", None),
-            "bits_per_sample": getattr(info, "bits_per_sample", None)}}
-        check()
-        return _plain(row), "metadata", "只读取音频标签和属性；未修改标签或执行 ASR"
-    except InterruptedError:
-        raise
-    except Exception as exc:
-        raise MediaError("音频损坏或标签无法读取") from exc
+        raise MediaError("音频损坏或受控标签读取校验失败，未返回部分数据") from None
+    check()
+    return row, "metadata", "受控进程只读取音频标签和属性；未修改标签或执行 ASR"
 
 
 def read_media(path, *, check, read_bytes):

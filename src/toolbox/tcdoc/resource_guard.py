@@ -261,3 +261,67 @@ def reserve(peak_bytes: int, *, root=None, check=None):
                 # 在核账锁内确认失锁后回收，不带着活跃预留泄漏。
                 if not lease.closed:
                     lease.close()
+
+
+@contextmanager
+def reserve_output(target, peak_bytes: int, *, check=None):
+    """Reserve an output's added payload peak only inside the physical root.
+
+    None is for a caller whose default output is inside that root. Explicit
+    external exports keep their own sink limits and do not consume this quota.
+    Resolving the configured root here never creates it; reserve creates its
+    control files only after the output has been classified. This cooperative
+    payload reservation does not account for future directory/lease entries or
+    establish an OS disk quota. Callers must cap writes at the reserved peak.
+    """
+    if (type(peak_bytes) is not int or not 0 < peak_bytes <= MAX_RESOURCE_BYTES
+            or check is not None and not callable(check)):
+        raise ResourceLimitError("采集资源预留超出限制")
+    check = check or (lambda: None)
+    check()
+    from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
+    root = Path(get_export_dir_readonly()) / EXPORT_CATEGORIES["tcdoc"]
+    if ".." in root.parts or str(root).startswith(("\\\\", "//")):
+        raise ResourceLimitError("采集资源路径无效")
+    root = _check_path(root, directory=True)
+    inside = target is None
+    if target is not None:
+        path = Path(target)
+        if ".." in path.parts or str(path).startswith(("\\\\", "//")):
+            raise ResourceLimitError("采集资源路径无效")
+        path = _check_path(path)
+        try:
+            path.relative_to(root)
+            inside = True
+        except ValueError:
+            pass
+    check()
+    if not inside:
+        yield
+        check()
+        return
+    primary = None
+
+    def checkpoint():
+        nonlocal primary
+        try:
+            check()
+        except BaseException as exc:
+            if primary is None:
+                primary = exc
+            raise
+
+    try:
+        with reserve(peak_bytes, root=root, check=checkpoint):
+            try:
+                yield
+            except BaseException as exc:
+                if primary is None:
+                    primary = exc
+                raise
+    except BaseException:
+        if primary is not None:
+            # A failed lease cleanup must not replace the caller's identity or
+            # cancellation exception. Failed writes remain failed, never success.
+            raise primary from None
+        raise

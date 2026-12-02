@@ -1348,6 +1348,42 @@ class FileListPanel(QWidget):
 
 # ==================== 中栏：媒体预览（阶段二：图片缩放；阶段四：视频播放） ====================
 
+_RETAINED_VIDEO_SOURCE_LEASES = []
+
+
+class _VideoSourceLease:
+    """Qt-free lifetime state, also retained by the player's destroyed slot."""
+    def __init__(self):
+        self.owner = None
+        self.rejected = []
+        self.cleanup_ok = True
+
+    def _release(self, owner):
+        try:
+            ok = owner.close() is True
+        except Exception:
+            ok = False
+        if not ok:
+            self.cleanup_ok = False
+            if not any(item is self for item in _RETAINED_VIDEO_SOURCE_LEASES):
+                _RETAINED_VIDEO_SOURCE_LEASES.append(self)
+        return ok
+
+    def reject(self, owner):
+        if not any(item is owner for item in self.rejected):
+            self.rejected.append(owner)
+        if self._release(owner):
+            self.rejected = [item for item in self.rejected if item is not owner]
+
+    def close(self):
+        if self.owner is not None and self._release(self.owner):
+            self.owner = None
+        for owner in list(self.rejected):
+            if self._release(owner):
+                self.rejected = [item for item in self.rejected if item is not owner]
+        return self.cleanup_ok
+
+
 class MediaViewer(QWidget):
     """媒体查看器"""
 
@@ -1364,6 +1400,8 @@ class MediaViewer(QWidget):
         # 视频播放状态
         self._loaded_video_path: Optional[Path] = None
         self._requested_video_path: Optional[Path] = None
+        self._video_source_lease = _VideoSourceLease()
+        self._video_generation = 0
         self._user_seeking = False
         self._pending_seek_value: Optional[int] = None
         self._suppress_slider_value_changed = False
@@ -1460,6 +1498,11 @@ class MediaViewer(QWidget):
         self.layout.addWidget(self.video_widget)
 
         self.media_player = QMediaPlayer(self)
+        # Parent destruction can bypass closeEvent/shutdown. Release only after
+        # the native player has been destroyed, without invoking deleted UI.
+        self.media_player.destroyed.connect(
+            lambda _=None, lease=self._video_source_lease: lease.close()
+        )
         self.audio_output = QAudioOutput(self)
         self.media_player.setVideoOutput(self.video_widget)
         self.media_player.setAudioOutput(self.audio_output)
@@ -1540,7 +1583,7 @@ class MediaViewer(QWidget):
         self.center_play_btn.clicked.connect(self._on_center_play_clicked)
         self.center_play_btn.hide()
 
-        QTimer.singleShot(0, self._update_empty_hint_geometry)
+        QTimer.singleShot(0, self, self._update_empty_hint_geometry)
 
     def _init_video_controls(self):
         """视频控制条（深色半透明条：播放/暂停 + 时间 + 进度 + 音量）"""
@@ -1667,7 +1710,7 @@ class MediaViewer(QWidget):
         self.graphics_scene.setSceneRect(pixmap.rect().toRectF())
         self.graphics_view.resetTransform()
 
-        QTimer.singleShot(30, self._apply_fit_to_view)
+        QTimer.singleShot(30, self, self._apply_fit_to_view)
         self._current_file = source_path
         self._set_center_play_visible(show_play_button)
 
@@ -1722,9 +1765,23 @@ class MediaViewer(QWidget):
 
     # ==================== 视频播放（阶段四） ====================
 
-    def play_video(self, video_path: Path):
-        """播放视频（Enter 键 / 中央播放按钮触发）"""
+    def play_video(self, video_path: Path, *, source_owner=None):
+        """播放视频；接管可选持柄，清空 Qt 源或销毁播放器后才释放。"""
+        incoming_owner = source_owner
         try:
+            if not self._video_source_lease.cleanup_ok:
+                raise RuntimeError("video source cleanup failed")
+            if self._video_source_lease.owner is not None:
+                if not self._stop_video_playback():
+                    raise RuntimeError("video source cleanup failed")
+            if source_owner is not None:
+                source_owner.check()
+                if self._path_key(source_owner.path) != self._path_key(video_path):
+                    raise ValueError("video source owner mismatch")
+                self._video_source_lease.owner = source_owner
+                incoming_owner = None
+            self._video_generation += 1
+            generation = self._video_generation
             self._requested_video_path = video_path
             self._set_center_play_visible(False)
             self._set_empty_hint_visible(False)
@@ -1739,18 +1796,32 @@ class MediaViewer(QWidget):
             # 仅在视频切换时重新设置 source，减少卡顿
             if self._loaded_video_path is None or self._path_key(self._loaded_video_path) != self._path_key(video_path):
                 self.media_player.setSource(QUrl.fromLocalFile(str(video_path.absolute())))
+                # setSource can emit errors synchronously. A stop/error must
+                # invalidate this invocation before a late play() is issued.
+                if generation != self._video_generation:
+                    return False
                 self._loaded_video_path = video_path
             elif self.media_player.duration() > 0 and self.media_player.position() >= self.media_player.duration() - 200:
                 # 同视频重复播放且已到结尾时，从头开始
                 self.media_player.setPosition(0)
 
+            if source_owner is not None:
+                source_owner.check()
             self.media_player.play()
+            if generation != self._video_generation:
+                return False
             self._set_play_pause_icon("pause")
             self._qt_playback_probe_timer.start(900)
             logger.log_operation("播放视频", video_path.name)
+            return True
         except Exception as e:
+            if source_owner is self._video_source_lease.owner and source_owner is not None:
+                self._stop_video_playback()
+            if incoming_owner is not None:
+                self._video_source_lease.reject(incoming_owner)
             logger.log_exception(e, f"播放视频失败: {video_path}")
             self._report_playback_failure(video_path)
+            return False
 
     def toggle_video_play_pause(self, video_path: Path):
         """同一视频在播放界面时切换暂停/继续，否则开始播放"""
@@ -1782,13 +1853,37 @@ class MediaViewer(QWidget):
 
     def _stop_video_playback(self):
         """复位播放器状态（计时器/指针/按钮文案）。"""
+        self._video_generation += 1
         self._qt_playback_probe_timer.stop()
         if self.media_player.playbackState() != QMediaPlayer.PlaybackState.StoppedState:
             self.media_player.stop()
+        if self._video_source_lease.owner is not None:
+            self._requested_video_path = None
+            self._loaded_video_path = None
+            try:
+                self.media_player.setSource(QUrl())
+            except Exception:
+                # Never release a capability while Qt may still consume it.
+                self._video_source_lease.cleanup_ok = False
+                return False
+            if not self._video_source_lease.close():
+                logger.error("视频播放源释放失败")
+                return False
         self._set_play_pause_icon("play")
         self._pending_seek_value = None
         self._user_seeking = False
         self._suppress_slider_value_changed = False
+        return self._video_source_lease.cleanup_ok
+
+    def hideEvent(self, event):
+        if self._video_source_lease.owner is not None:
+            self._stop_video_playback()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        if self._video_source_lease.owner is not None:
+            self._stop_video_playback()
+        super().closeEvent(event)
 
     def _toggle_play_pause(self):
         """切换播放/暂停"""

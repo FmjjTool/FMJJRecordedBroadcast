@@ -1377,9 +1377,12 @@ class ImageSorterPage(LazyLoadMixin, BasePage):
                 safe = safe[-120:]
             out_path = live_cache_dir / f"{safe}.mp4"
 
-            extracted = MediaInfoExtractor.extract_live_photo_video(file_path, out_path)
-            if extracted and extracted.exists():
-                self.media_viewer.play_video(extracted)
+            extracted = MediaInfoExtractor.extract_live_photo_video(
+                file_path, out_path, keep_pinned=True
+            )
+            if extracted is not None:
+                # play_video consumes the owner even when source setup fails.
+                self.media_viewer.play_video(extracted.path, source_owner=extracted)
         except Exception as e:
             logger.log_exception(e, f"LIVP 播放失败: {file_path}")
 

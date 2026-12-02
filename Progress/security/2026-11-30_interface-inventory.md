@@ -2,6 +2,38 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-02（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：SEC-17 文本与原子导出额度（2026-12-02）
+
+本批只闭合非数据库输出 sink 的合作 payload 写前预留，不关闭 D4 或 SEC-17；已知剩余仍为 12 包。
+
+| 实际入口/执行边界 | 实现与隔离验证 | 保留边界 |
+| --- | --- | --- |
+| revision._json_snapshot / _save_workbook；members JSON/XLSX、tables XLSX、report.build_report实际caller | _atomic_output在业务mkdir/mkstemp前预留128MiB，原累计cap包含Windows文本CRLF；lease覆盖ZIP收尾、flush/fsync、replace及自有temp清理。真实JSON/openpyxl与caller成功/拒绝/根外/取消34/34。 | caller读库为虚构read adapter，未执行DB专项；部分caller提前建目录，未解决全默认路径fallback。 |
+| archive.export_snapshot / collector._write_diagnostic → resource_guard.reserve_output | Markdown UTF-8-sig及诊断UTF-8精确payload含Windows换行；默认sink目录在reserve后创建；根外显式输出不误计腾讯根。独立20/20，旧两writer超额RED和helper取消被cleanup覆盖FAIL均保留。 | archive自动上游snapshot_path等仍可先mkdir；诊断失败保留本次owned部分文件。 |
+| reserve_output → 既有reserve | 严格peak/check/path，解析canonical根不mkdir；active并发预留、body与reserve后check原异常优先级通过；成功body清理失败仍拒绝。 | 未改既有reserve/_gate/_reserved；lock/lease元数据、新entry名额、其它writer及DB/WAL缺口保留。不是OS quota或恶意路径交换保证。 |
+
+精确4生产/10静态依赖AST/无导入compile、源码及8份报告SHA冻结于_smoking/sec17_quota_20261202/final_source_manifest.json；各组不相加为覆盖率。真实配置、Cookie/账户、业务数据、网络及用户实例均未接入。原子writer的失败保旧结论限发布前，既有DB提交及发布后不可撤销；128MiB是保守预留，可能在实际输出更小时提前拒绝。SQLite句柄TOCTOU先前自动安全审核拒绝专项未重试，历史清理亦未重试。证据保留_smoking不入库。
+
+## 追加现行状态：SEC-17 FFprobe 单源句柄输入（2026-12-02）
+
+本节取代历史“FFprobe仅限制网络、仍可打开嵌套本地路径”的现行状态。D6仅完成标准libavformat IO单源约束，**SEC-17整项仍未完成**；原生解析漏洞、OS文件/网络沙箱、内存与DLL/发布者信任不在本批结论内。
+
+- 实际执行边界：reader_media._video在本地NTFS原生只读目录/文件pin范围内新开source并seek(0)，仅把同一已打开常规文件作为stdin交给FFprobe；固定URL为fd:、protocol_whitelist为fd，不含媒体pathname、不传任意-fd、无file/pathname回退。原固定demuxer/entries、程序pin、环境、20秒合作预算、4MiB输出及严格JSON保留。
+- 共享runner默认关闭stdin_file，仅接受精确FileIO或BufferedReader及其精确FileIO raw，验证已打开/readable/not writable/seekable/regular；与任何非None input互斥。保留shell=False/close_fds/挂起→Job→恢复/树回收，runner不seek或关闭caller流。Python rb不能证明native句柄只读、缓冲逻辑offset可不同；此reader实际新开原生只读源且seek0，不把通用参数校验冒称OS访问控制。
+- 证据：旧reader合同RED及旧runner未知参数RED保留；runner36/36（34行为及2项限制诊断），旧默认同组10/10，独立真实FFprobe14/14。含>8MiB尾moov MP4/MOV、AVI/MKV/AMR、实际read_media/read_file、fd0 seek、根/嵌套file/http/https/concat白名单拒绝、fd:3拒绝、4MiB输出超限/8MiB对照、pin及post-Popen取消/超时。独立27个owned PID退出、Job成员确认、audit空；runner21个owned直接child及真实孙进程结束、源SHA不变。各组重叠不相加。
+- 复核：9种固定demuxer官方8.0完整主源码与通用IO复核未发现标准IO具体绕过；该源码不是本机开发commit，未穷举所有codec/第三方/DV helper。15源码及依赖AST/无导入compile、精确SHA与最终报告冻结于_smoking/sec17_fd_20261202/final_source_manifest.json。runner=6543eb4eeb11f18c7d4101e81a9e9467711e5961fdc5f4bacbcb6faac122d6c4；reader=e8a1e13ad79ea08af0313edb8c561313511c1b7f1ef61c824795a5f3632043a9。本机ffprobe SHA914e635de2360e124f9520f990bbdf3de04b021bff1b07f64867a957b4d3fffe，仅作本机能力证据，非publisher信任证明。
+- 已知剩余13→12包：开发5（D1账户分区/旧数据、D2跨文件generation事务、D3全部入口硬截止、D4全writer写前额度、D7原生资源/信任）、外部主体契约1、验收5、受拒专项1。SQLite句柄TOCTOU后续只读专项仍因自动安全审核拒绝而未重试；不是待用户授权。本批只用精确源码副本与虚构媒体，不接真实Cookie/配置/数据或网络、不启停用户实例；证据保留_smoking不入库，历史受拒操作不重试。
+
+## 追加现行状态：SEC-17 音频标签受控隔离（2026-12-02）
+
+本节仅取代下方历史批次中“音频Mutagen仍在主进程”的现行状态；其余历史证据及限制保留，**SEC-17整项仍未完成**。新增audio_probe，reader_media实际音频入口和main最早分流接入；共享music标签实现、图片适配器和其它调用不改。
+
+- 底层边界：本地NTFS父子各自固定源目录/文件与必要程序源码，源最多512MiB，固定私管道请求；音频独立2槽、20秒期限、独立watchdog、自建Windows Job每进程768MiB/总1GiB/最多2进程。14个固定字符串标签和5个有限数字或None属性，单串2MiB UTF-8/总JSON4MiB、严格结构/重复键/深度/节点拒绝；错误固定化、取消原异常保留，收尾不确定保槽及pin，不回主进程解析。
+- 最终证据：旧read_media实际入口触发父Mutagen导入的RED保留；实现43/43，独立20/20，后者含真实WAV/FLAC、Unicode长歌词、实际readers.read_file、source main私有入口、真实-S缺依赖、原生pin/Job限额与成员、取消/超时/两槽复用及非音频分派。独立31个owned PID全退出，父decoder imports/audit/quarantine为空。实现故障模块另外保留2个预期隔离槽验证收尾不确定，原生树实际已结束。两组重叠不相加；父Python audit不是OS沙箱。
+- 精确来源：audio_probe SHA-256=5bbdae249978aca64a4ca05eba97e32c951473a28806417021a6867e084e91b5；main=0183095b540003d18e6770ff4003df127a839a7b63592d2f045b00d9e9a03ce1；reader_media=7537f3acd527b4c8880301167d63481fb88ea29fefca456d8646d2d2eade07d2。_smoking/sec17_audio_20261202/final_source_manifest.json绑定3生产/7依赖AST与compile及报告SHA；根侧确认reader除_audio、main除音频分流外AST一致。测试中两个包初始化器用空夹具，真实初始化器只做静态核验，不称完整应用启动验证。
+- 保留限制：load_tags原有部分异常返回空标签语义，非完整格式验证；音频与图片槽位分别计数；实际frozen、完整原生内存/DLL/发布者信任及OS文件/网络沙箱未由本批验收。没有真实Cookie/配置/媒体/业务数据、平台请求或用户实例操作。测试及失败现场保留_smoking不入库、不清理。
+- 已知剩余由14减为13包：开发6（账户分区/旧数据、跨文件generation事务、全部入口硬截止、全writer额度、FFprobe嵌套输入、原生资源/信任）、外部主体契约1、验收5（真实兼容、完整GUI/Web/CLI/计划、frozen、发行隐私/许可、其它OS）、受拒专项1。SQLite句柄级专项仍是自动安全审核拒绝，未重试或替代执行；不计为待用户授权。本轮14:22:31北京时间直连fetch成功，当时本地19/远端0；保留并行main及他人索引，仅精确路径本地提交，不推送。
+
 ## 追加现行状态：SEC-17 受控任务、图片交付与媒体读取（2026-12-02）
 
 本节接续下方历史批次，限定更新本轮已实施边界，历史证据保留；**SEC-17整项仍未完成**。用户已明确本地最新及本轮全部剩余开发授权，下面技术和证据缺口不记为待授权。实际22生产文件、完整接口矩阵与证据见[唯一当日日报本节](../2026-12-02_当日总结.md#sec-17-续批受控任务图片交付与媒体读取2026-12-02)。
@@ -405,3 +437,15 @@ I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为�
 | LIVP封面 / 视频 | 新owner缓存复核 / 发布 / 视频回退；严格退出后返回、失败关闭图像；18生命周期+7原生故障+23实际工具（21进程）绿。 | 永久缓存播放器消费期路径未持续pin；无真实LIVP、完整媒体筛选或全格式验收。 |
 
 最终`_smoking/sec13_followup_20261202/final_source_manifest.json`核验4本批源+21依赖AST/compile25/25、8最终报告及source_drift=[]；各组不相加覆盖率。新helper读取 / 写入只走受限owner，未仅加UI限制。其余真实平台/CDN/长录制、完整桌面/Web/CLI/计划/打包/构建、其它consumer、任意硬抢占/全局额度、DLL/厂商信任和7z内置信任缺口保留，**SEC-13整组仍未完成**。Web无现有对应L3接口，不新增后端或伪报同步。指南 / 唯一日报同步，真实凭据 / 配置 / 媒体和用户实例未接入；证据长期保留不入库，远端本次未验证，只本地提交不推送发布。
+
+## 追加现行状态：SEC-13 归档输入、LIVP消费与录制修复（2026-12-02）
+
+本节替代历史对应永久LIVP未pin、归档/7-Zip竞争、修复旧路径和主控制入口未验缺口，详见[SEC-13最后现行批](SEC-13_2026-12-01.md#2026-12-02-最后现行批归档输入livp-消费与录制修复)，SEC-13整组仍[ ]。
+
+- archive_input全程native文件/祖先pin、Python stream身份先验、严格收尾/sticky，接read/digest/ZIP。输入9、格式17、实际replay/DOCX/danmaku/LIVP7、收尾6、独立9组、回放11和真实弹幕工具3均绿，分组重叠不相加。
+- LIVP新发布/缓存reader owner直交实际播放器，clear source后释放、迟到play拒绝，41/17/23绿；默认Path调用者自行管理，不是完整可见音画验收。
+- I-13/I-14 list/test/extract：源/快照pin、逐成员native写前限额/SHA封存、不覆盖复制，32/32；compress仅非分卷ZIP受控stdout，28/28和写数5/5。7z/分卷/空目录拒绝，原真实十项9绿/第05因7z不可用error保留。最终复制可能partial可见，外来成员不递归删，flush失败拒绝；关闭或清理状态不明时持续阻断。
+- 桌面repair输入64GiB/输出32GiB/1800秒、FLV严格True、TS受控Job/本地输入/64KiB管道，84/84；最终检查后确定ok，完成通知不撤销结果。Web缺native+Job写前额度能力，实际L3/L2固定拒绝且0产物/0登记/无成功进度，当前不可用。
+- 实际build_app→server/service→桥HTTP→Qt→controller与9CLI路由/计划映射42/42；manager/platform/config为fake，不是实际计划、CLI业务/全GUI/真实平台。入口按共享server更新重跑，旧漂移报告不改标。
+
+精确消费者/余项见专项；54源AST/compile/SHA与最终报告/harness冻结，source_drift=[]，非本批在途依赖另列。真实目标/CDN/长录制、完整桌面/浏览器/手机/公网/CLI/计划/打包/构建、原生硬抢占/全局额度、DLL/发布者/内置7z可信清单和其它OS仍缺。6篇指南/唯一日报同步，task ignored不勾整组。未接真实凭据/配置/媒体/用户实例，证据长期保留不入库。前段网络失败后，收尾2026-12-02 15:18:47北京时间直连fetch成功，本地24/远端0；精准本地提交不推送。
