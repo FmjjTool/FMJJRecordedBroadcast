@@ -216,104 +216,22 @@ def parse_batch(payload: dict, log=None, on_progress=None,
 
 
 def ensure_collectable(payload: dict) -> list:
-    """提交采集任务前校验账号清单，避免先建任务再失败。"""
-    manager = _manager()
-    all_accounts = manager.load_accounts()
-    wanted = [str(url) for url in (payload.get("urls") or []) if str(url).strip()]
-    if wanted:
-        by_url = {account.url: account for account in all_accounts}
-        missing = [url for url in wanted if url not in by_url]
-        if missing:
-            raise ValueError(f"{len(missing)} 个账号已不存在，请刷新后重选")
-        accounts = [by_url[url] for url in wanted]
-        if not accounts:
-            raise ValueError("选中的账号已不在账号清单中，请刷新页面")
-    else:
-        accounts = list(all_accounts)
-    if not accounts:
-        raise ValueError("账号清单为空，请先添加账号")
-    return accounts
+    """Validate a trusted collection request before submitting a job."""
+    from toolbox.account_collection_runtime import prepare_collection
+    return list(prepare_collection(payload).accounts)
 
 
 def collect(payload: dict, log=None, on_progress=None,
             is_cancelled=None) -> dict:
-    """按勾选账号（或全部）采集最新内容，落库规则与桌面端一致。"""
-    from toolbox.account_collection import collect_accounts
-    from toolbox.collected_store import ingest_items, insert_items
-
-    accounts = ensure_collectable(payload)
-    try:
-        count = int(payload.get("count") or 10)
-    except (TypeError, ValueError):
-        count = 10
-    count = max(1, min(count, 200))
-    incremental = payload.get("incremental")
-    if incremental is None:
-        incremental = bool(load_convert_config().get("inc_db_checked", True))
-    date_start = str(payload.get("date_start") or "").strip()
-    date_end = str(payload.get("date_end") or "").strip()
-    logs = []
-    cancel_event = threading.Event()
-    total_accounts = len(accounts)
-    done = {"n": 0}
-
-    def on_event(event: dict) -> None:
-        if is_cancelled and is_cancelled():
-            cancel_event.set()
-        if event.get("type") == "log":
-            _log(log, logs, "", builder=lambda:
-                 _public_text(event.get("text"), ""))
-        elif event.get("type") == "progress":
-            done["n"] = int(event.get("done") or 0)
-            _progress(on_progress, done["n"], total_accounts,
-                      "", builder=lambda:
-                      _public_text(event.get("label"), "采集进度"))
-
-    def persist_batch(posts, inc) -> tuple:
-        try:
-            if inc:
-                added = ingest_items(posts, incremental=True)
-                parts = "、".join(f"{platform} +{number}"
-                                  for platform, number in added.items() if number)
-                return (f"已入库 {parts}" if parts else "无新增（已全部在库中）"), added
-            insert_items(posts)
-            return f"已入库 {len(posts)} 条", len(posts)
-        except Exception as exc:  # noqa: BLE001
-            return f"保存失败: {exc}", {}
-
-    total, run_log, _posts = collect_accounts(
-        accounts, count,
-        rate_count=int(payload.get("rate_count") or 10),
-        rate_interval=float(payload.get("rate_interval") or 10),
-        incremental=bool(incremental),
-        on_event=on_event, cancel_event=cancel_event,
-        date_start=date_start, date_end=date_end,
-        insert_items=insert_items, persist_batch=persist_batch)
-    _progress(on_progress, total_accounts, total_accounts, "采集完成")
-    return _public_output({
-        "ok": not cancel_event.is_set(),
-        "cancelled": cancel_event.is_set(),
-        "accounts": total_accounts,
-        "items": int(total or 0),
-        "logs": (logs + list(run_log or []))[-300:],
-        "summary": (f"{total_accounts} 个账号完成，共处理 {int(total or 0)} 条内容")
-                   + ("（已取消，剩余账号跳过）" if cancel_event.is_set() else ""),
-    })
+    """Delegate collection scopes, budgets and persistence to the shared use case."""
+    from toolbox.account_collection_runtime import collect as run
+    return run(payload, log=log, on_progress=on_progress, is_cancelled=is_cancelled)
 
 
 def save_settings(payload: dict) -> dict:
-    """保存会话级采集设置（增量模式、日期段）；账号与条数仍按次传入。"""
-    cfg = load_convert_config()
-    if "incremental" in payload:
-        cfg["inc_db_checked"] = bool(payload.get("incremental"))
-    if "date_start" in payload:
-        cfg["fetch_date_start"] = str(payload.get("date_start") or "")
-    if "date_end" in payload:
-        cfg["fetch_date_end"] = str(payload.get("date_end") or "")
-    save_convert_config(cfg)
-    return _public_output({"ok": True, "incremental": bool(cfg.get("inc_db_checked", True)),
-            "date_start": cfg.get("fetch_date_start") or "",
-            "date_end": cfg.get("fetch_date_end") or ""})
+    """Save only validated collection settings, then verify owner read-back."""
+    from toolbox.account_collection_runtime import save_settings as save
+    return save(payload)
 
 
 def _log(log, logs, text: str, *, builder=None) -> None:

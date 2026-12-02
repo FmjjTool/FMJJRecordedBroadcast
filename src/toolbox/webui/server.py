@@ -56,6 +56,7 @@ _STATIC = {
     "/chaohua_results.js": ("chaohua_results.js", "text/javascript; charset=utf-8"),
     "/fan_group_actions.js": ("fan_group_actions.js", "text/javascript; charset=utf-8"),
     "/dashboard_details.js": ("dashboard_details.js", "text/javascript; charset=utf-8"),
+    "/info_accounts.js": ("info_accounts.js", "text/javascript; charset=utf-8"),
     "/account_config.css": ("account_config.css", "text/css; charset=utf-8"),
     "/music_pictures.js": ("music_pictures.js", "text/javascript; charset=utf-8"),
     "/music_match.js": ("music_match.js", "text/javascript; charset=utf-8"),
@@ -822,7 +823,10 @@ def _make_handler(app: WebUIServer):
             if not self._unambiguous_headers():
                 return
             try:
-                query = parse_qs(parsed.query, max_num_fields=_MAX_QUERY_FIELDS)
+                query = parse_qs(
+                    parsed.query, max_num_fields=_MAX_QUERY_FIELDS,
+                    # This endpoint rejects duplicate and unknown fields, including empty ones.
+                    keep_blank_values=(parsed.path == "/api/info-accounts/collect/state"))
             except ValueError:
                 self.close_connection = True
                 self._send(_error(400, "too many query fields"))

@@ -427,16 +427,28 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.get("/api/info-accounts", lambda req: info_accounts.overview())
 
     def save_info_accounts_settings(req):
-        return info_accounts.save_settings(dict(req.json or {}))
+        return info_accounts.save_settings(req.json)
     server.post("/api/info-accounts/settings", save_info_accounts_settings)
 
     def start_info_parse(req):
-        return info_accounts.start_parse(dict(req.json or {}))
+        return info_accounts.start_parse(req.json)
     server.post("/api/info-accounts/parse", start_info_parse)
 
     def start_info_collect(req):
-        return info_accounts.start_collect(dict(req.json or {}))
+        return info_accounts.start_collect(req.json)
     server.post("/api/info-accounts/collect", start_info_collect)
+
+    def info_collection_state(req):
+        if set(req.query) - {"job", "token"}:
+            raise ValueError("采集状态参数不正确")
+        values = req.query.get("job", [])
+        if type(values) is not list or len(values) != 1 or type(values[0]) is not str:
+            raise ValueError("采集任务标识不正确")
+        return info_accounts.collection_state(values[0])
+
+    server.get("/api/info-accounts/collect/state", info_collection_state)
+    server.post("/api/info-accounts/collect/control",
+                lambda req: info_accounts.control_collect(req.json))
 
     def start_comments_fetch(req):
         return artifacts.start_comments(dict(req.json or {}))

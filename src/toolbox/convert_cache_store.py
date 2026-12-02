@@ -1261,3 +1261,59 @@ def save_dashboard_watch_settings(primary, fallback, selection, expected_revisio
         except Exception:
             raise ConvertCacheError() from None
         return copy.deepcopy(session._document["convert"]["home_watch_accounts"])
+
+
+def save_collection_settings(primary, fallback, patch):
+    """Merge explicitly submitted preferences into the current locked document."""
+    from datetime import datetime
+    keys = {"incremental": "inc_db_checked", "auto_download": "auto_dl_checked",
+            "date_start": "fetch_date_start", "date_end": "fetch_date_end"}
+    if type(patch) is not dict or not patch or set(patch) - keys.keys():
+        raise ValueError("invalid_collection_settings")
+
+    def validate(values):
+        for key in ("incremental", "auto_download"):
+            if type(values[key]) is not bool:
+                raise ValueError("invalid_collection_settings")
+        for key in ("date_start", "date_end"):
+            value = values[key]
+            if type(value) is not str or len(value) > 10:
+                raise ValueError("invalid_collection_settings")
+            if value:
+                try:
+                    if datetime.strptime(value, "%Y-%m-%d").strftime("%Y-%m-%d") != value:
+                        raise ValueError
+                except ValueError:
+                    raise ValueError("invalid_collection_settings") from None
+        if values["date_start"] and values["date_end"] and values["date_start"] > values["date_end"]:
+            raise ValueError("invalid_collection_settings")
+
+    defaults = {"incremental": True, "auto_download": False, "date_start": "", "date_end": ""}
+    submitted = dict(defaults, **patch)
+    validate(submitted)
+    if patch.get("auto_download") is True:
+        raise ValueError("collection_download_unavailable")
+    with _open_document_transaction(primary, fallback, filename="config.json",
+                                     lock_name=".subtitle-settings.lock") as session:
+        document = copy.deepcopy(session._document)
+        convert = document.get("convert", {})
+        if type(convert) is not dict:
+            raise ConvertCacheError()
+        values = {key: copy.deepcopy(convert.get(storage, defaults[key]))
+                  for key, storage in keys.items()}
+        values.update(patch)
+        validate(values)
+        updated = copy.deepcopy(convert)
+        for key, value in patch.items():
+            updated[keys[key]] = copy.deepcopy(value)
+        document["convert"] = updated
+        session._save_document(document)
+        observed = session._document.get("convert", {})
+        if type(observed) is not dict:
+            raise ConvertCacheError()
+        result = {key: copy.deepcopy(observed.get(storage, defaults[key]))
+                  for key, storage in keys.items()}
+        validate(result)
+        if any(result[key] != values[key] for key in keys):
+            raise ConvertCacheError()
+        return result

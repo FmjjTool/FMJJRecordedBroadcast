@@ -1045,3 +1045,9 @@ def save_dashboard_watch_settings(selection, expected_revision):
     """Save only the existing dashboard watch key through the native owner."""
     from .convert_cache_store import save_dashboard_watch_settings as save
     return save(*_recording_config_locations(), selection, expected_revision)
+
+
+def save_collection_config_settings(patch):
+    """Update only public collection preferences under the config owner's lock."""
+    from .convert_cache_store import save_collection_settings as save
+    return save(*_recording_config_locations(), patch)
