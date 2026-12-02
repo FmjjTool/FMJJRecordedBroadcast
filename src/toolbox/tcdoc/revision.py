@@ -42,6 +42,7 @@ from . import config as cfg_mod
 from . import http_api
 from . import storage_guard as guard
 from . import tables as t
+from .resource_guard import reserve_output
 
 CST = timezone(timedelta(hours=8))
 HISTORY_URL = "https://docs.qq.com/dop-api/get/history"
@@ -239,7 +240,12 @@ class _CheckedOutput:
     def write(self, value):
         if not self.cleanup:
             _check_active()
-        size = len(value.encode("utf-8")) if type(value) is str else len(value)
+        if type(value) is str:
+            size = len(value.encode("utf-8"))
+            if os.name == "nt":
+                size += value.count("\n")
+        else:
+            size = len(value)
         if self.written + size > _MAX_EXPORT_BYTES:
             raise RevisionError("导出文件超出单次大小限制")
         written = self.stream.write(value)
@@ -251,50 +257,51 @@ class _CheckedOutput:
 
 @contextmanager
 def _atomic_output(target, *, binary=False):
-    fd = temporary = stream = None
-    failed = False
-    try:
-        target = _output_path(target)
-        _check_active()
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _check_active()
-        fd, temporary = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
-        _check_active()
-        stream = os.fdopen(fd, "w+b" if binary else "w", **({} if binary else {"encoding": "utf-8"}))
-        fd = None
-        _check_active()
-        yield _CheckedOutput(stream)
-        _check_active()
-        stream.flush()
-        _check_active()
-        os.fsync(stream.fileno())
-        _check_active()
-        stream.close()
-        stream = None
-        _check_active()
-        _output_path(target)
-        with guard.effect():
-            os.replace(temporary, target)
-            guard.sync_parent(target)
-        _check_active()
-    except BaseException:
-        failed = True
-        raise
-    finally:
-        cleanup_error = None
-        for resource, cleanup in ((stream, lambda item: item.close()),
-                                  (fd, os.close),
-                                  (temporary, lambda item: os.unlink(item) if os.path.exists(item) else None)):
-            try:
-                if resource is not None:
-                    cleanup(resource)
-            except Exception as exc:
-                stopped = _latch_stop(exc)
-                if cleanup_error is None or stopped:
-                    cleanup_error = exc
-        _check_active()
-        if cleanup_error is not None and (isinstance(cleanup_error, http_api.SessionStopped) or not failed):
-            raise cleanup_error
+    target = _output_path(target)
+    _check_active()
+    with reserve_output(target, _MAX_EXPORT_BYTES, check=_check_active):
+        fd = temporary = stream = None
+        failed = False
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _check_active()
+            fd, temporary = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
+            _check_active()
+            stream = os.fdopen(fd, "w+b" if binary else "w", **({} if binary else {"encoding": "utf-8"}))
+            fd = None
+            _check_active()
+            yield _CheckedOutput(stream)
+            _check_active()
+            stream.flush()
+            _check_active()
+            os.fsync(stream.fileno())
+            _check_active()
+            stream.close()
+            stream = None
+            _check_active()
+            _output_path(target)
+            with guard.effect():
+                os.replace(temporary, target)
+                guard.sync_parent(target)
+            _check_active()
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            cleanup_error = None
+            for resource, cleanup in ((stream, lambda item: item.close()),
+                                      (fd, os.close),
+                                      (temporary, lambda item: os.unlink(item) if os.path.exists(item) else None)):
+                try:
+                    if resource is not None:
+                        cleanup(resource)
+                except Exception as exc:
+                    stopped = _latch_stop(exc)
+                    if cleanup_error is None or stopped:
+                        cleanup_error = exc
+            _check_active()
+            if cleanup_error is not None and (isinstance(cleanup_error, http_api.SessionStopped) or not failed):
+                raise cleanup_error
 
 
 @_storage_step

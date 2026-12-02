@@ -25,7 +25,7 @@ from pathlib import Path
 
 from . import config as cfg_mod
 from . import storage_guard as guard
-from .resource_guard import ResourceLimitError
+from .resource_guard import ResourceLimitError, reserve_output
 
 CST = timezone(timedelta(hours=8))
 CHANGE_TEXT_LIMIT = 4000   # 变更记录里的正文摘录上限，避免历史版本把库撑大
@@ -329,44 +329,47 @@ def snapshot_path(doc: dict) -> Path:
 def export_snapshot(doc: dict, text: str, path=None) -> Path:
     """写一份自动更新的 Markdown 快照（每次预览覆盖，历史变化在 page_changes 里）。"""
     _check_active()
-    target = guard.checked_path(path or snapshot_path(doc))
-    _check_active()
-    target.parent.mkdir(parents=True, exist_ok=True)
+    target = guard.checked_path(path) if path else None
     ts = now_str()
     body = (f"# {doc.get('name') or doc.get('key')}\n\n"
             f"> 来源：{doc.get('url') or ''}  \n"
             f"> 自动存档：{ts}\n\n"
             f"{str(text or '').strip()}\n")
     _check_active()
-    fd, temporary = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
-    failed = False
-    try:
+    peak = len(body.encode("utf-8-sig")) + body.count("\n") * (len(os.linesep) - 1)
+    with reserve_output(target, peak, check=_check_active):
+        target = guard.checked_path(target or snapshot_path(doc))
         _check_active()
-        with os.fdopen(fd, "w", encoding="utf-8-sig") as stream:
-            fd = None
-            _check_active()
-            stream.write(body)
-            _check_active()
-            stream.flush()
-            os.fsync(stream.fileno())
-        _check_active()
-        with guard.effect():
-            guard.checked_path(target)
-            os.replace(temporary, target)
-            guard.sync_parent(target)
-        _check_active()
-    except BaseException:
-        failed = True
-        raise
-    finally:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
+        failed = False
         try:
-            if fd is not None:
-                os.close(fd)
-            if os.path.exists(temporary):
-                os.unlink(temporary)
-        except OSError:
-            if not failed:
-                raise
+            _check_active()
+            with os.fdopen(fd, "w", encoding="utf-8-sig") as stream:
+                fd = None
+                _check_active()
+                stream.write(body)
+                _check_active()
+                stream.flush()
+                os.fsync(stream.fileno())
+            _check_active()
+            with guard.effect():
+                guard.checked_path(target)
+                os.replace(temporary, target)
+                guard.sync_parent(target)
+            _check_active()
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            try:
+                if fd is not None:
+                    os.close(fd)
+                if os.path.exists(temporary):
+                    os.unlink(temporary)
+            except OSError:
+                if not failed:
+                    raise
     return target
 
 

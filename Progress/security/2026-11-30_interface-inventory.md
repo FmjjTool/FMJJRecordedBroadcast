@@ -2,6 +2,18 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-02（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：SEC-17 文本与原子导出额度（2026-12-02）
+
+本批只闭合非数据库输出 sink 的合作 payload 写前预留，不关闭 D4 或 SEC-17；已知剩余仍为 12 包。
+
+| 实际入口/执行边界 | 实现与隔离验证 | 保留边界 |
+| --- | --- | --- |
+| revision._json_snapshot / _save_workbook；members JSON/XLSX、tables XLSX、report.build_report实际caller | _atomic_output在业务mkdir/mkstemp前预留128MiB，原累计cap包含Windows文本CRLF；lease覆盖ZIP收尾、flush/fsync、replace及自有temp清理。真实JSON/openpyxl与caller成功/拒绝/根外/取消34/34。 | caller读库为虚构read adapter，未执行DB专项；部分caller提前建目录，未解决全默认路径fallback。 |
+| archive.export_snapshot / collector._write_diagnostic → resource_guard.reserve_output | Markdown UTF-8-sig及诊断UTF-8精确payload含Windows换行；默认sink目录在reserve后创建；根外显式输出不误计腾讯根。独立20/20，旧两writer超额RED和helper取消被cleanup覆盖FAIL均保留。 | archive自动上游snapshot_path等仍可先mkdir；诊断失败保留本次owned部分文件。 |
+| reserve_output → 既有reserve | 严格peak/check/path，解析canonical根不mkdir；active并发预留、body与reserve后check原异常优先级通过；成功body清理失败仍拒绝。 | 未改既有reserve/_gate/_reserved；lock/lease元数据、新entry名额、其它writer及DB/WAL缺口保留。不是OS quota或恶意路径交换保证。 |
+
+精确4生产/10静态依赖AST/无导入compile、源码及8份报告SHA冻结于_smoking/sec17_quota_20261202/final_source_manifest.json；各组不相加为覆盖率。真实配置、Cookie/账户、业务数据、网络及用户实例均未接入。原子writer的失败保旧结论限发布前，既有DB提交及发布后不可撤销；128MiB是保守预留，可能在实际输出更小时提前拒绝。SQLite句柄TOCTOU先前自动安全审核拒绝专项未重试，历史清理亦未重试。证据保留_smoking不入库。
+
 ## 追加现行状态：SEC-17 FFprobe 单源句柄输入（2026-12-02）
 
 本节取代历史“FFprobe仅限制网络、仍可打开嵌套本地路径”的现行状态。D6仅完成标准libavformat IO单源约束，**SEC-17整项仍未完成**；原生解析漏洞、OS文件/网络沙箱、内存与DLL/发布者信任不在本批结论内。
