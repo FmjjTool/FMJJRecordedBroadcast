@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
 import ctypes
+import math
 import os
 from pathlib import Path
 import re
@@ -258,3 +259,134 @@ def _interrupted(check):
         return 0
     except Exception:
         return 1
+
+
+class GroupingCache:
+    """Read-only, stat-bound view of the desktop grouping table in memory."""
+    def __init__(self, connection, check):
+        self.connection, self.check = connection, check
+
+    def timestamp(self, path, size, mtime_ns, ctime_ns):
+        self.check()
+        if (type(path) is not str or len(path) > 16000
+                or type(size) is not int or not 0 <= size < 2**63
+                or any(type(value) is not int or not -2**63 <= value < 2**63
+                       for value in (mtime_ns, ctime_ns))):
+            raise ValueError('媒体分组快照无效')
+        if self.connection is None:
+            return None
+        normalized = os.path.normcase(os.path.normpath(os.path.abspath(path)))
+        rows = self.connection.execute(
+            'SELECT group_ts FROM media_group_time_cache '
+            'WHERE path=? AND size=? AND mtime_ns=? AND ctime_ns=?',
+            (normalized, size, mtime_ns, ctime_ns)).fetchmany(2)
+        self.check()
+        if not rows or rows[0][0] is None:
+            return None
+        if (len(rows) != 1 or type(rows[0][0]) not in (int, float)
+                or not math.isfinite(rows[0][0])):
+            raise ValueError('媒体日期缓存内容无效')
+        return float(rows[0][0])
+
+
+@contextmanager
+def grouping_session(cache_root, *, check=lambda: None):
+    """Read checkpointed canonical bytes without creating or opening source SQL.
+
+    The desktop remains the only grouping-cache writer. Missing cache is a miss;
+    pending WAL/journal is busy, never an older successful snapshot. SQLite only
+    sees an in-memory image. No initialization, migration or fallback write.
+    """
+    from toolbox.native_media_directory import locked_directory
+    connection = None
+    deadline, steps = time.monotonic() + 10, [0]
+    def bounded():
+        check()
+        if time.monotonic() >= deadline or steps[0] > 5000000:
+            raise ValueError('媒体日期缓存超过读取预算，请缩小范围')
+    def progress():
+        steps[0] += 1000
+        return _interrupted(bounded)
+    def stamp(stream):
+        info = os.fstat(stream.fileno())
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink
+    try:
+        with ExitStack() as stack:
+            bounded()
+            try:
+                directory = stack.enter_context(locked_directory(cache_root))
+            except FileNotFoundError:
+                yield GroupingCache(None, bounded)
+                bounded()
+                return
+            streams, before = {}, {}
+            for name in (*_SIDECARS, 'cache.db-journal'):
+                bounded()
+                try:
+                    stream = stack.enter_context(directory.file(name))
+                except FileNotFoundError:
+                    streams[name] = None
+                    continue
+                streams[name] = stream
+                before[name] = stamp(stream)
+                if before[name][2] > (1024**2 if name.endswith('-shm') else MAX_DATABASE):
+                    raise ValueError('媒体日期缓存超过大小预算')
+                if name.endswith(('-wal', '-journal')) and before[name][2]:
+                    raise ValueError('媒体日期缓存存在未合并日志，请稍后重新扫描')
+            source = streams['cache.db']
+            if source is None:
+                if any(stream is not None for stream in streams.values()):
+                    raise ValueError('媒体日期缓存缺少主库，请先核对')
+                yield GroupingCache(None, bounded)
+                bounded()
+                return
+            blocks, total = [], 0
+            while True:
+                bounded()
+                block = source.read(min(1024**2, MAX_DATABASE - total + 1))
+                if not block:
+                    break
+                total += len(block)
+                if total > MAX_DATABASE:
+                    raise ValueError('媒体日期缓存超过大小预算')
+                blocks.append(block)
+            for name, stream in streams.items():
+                bounded()
+                if (stream is None and directory.check(name, missing_ok=True)
+                        or stream is not None and stamp(stream) != before[name]):
+                    raise ValueError('媒体日期缓存状态未核实，请重新扫描')
+            blob = b''.join(blocks)
+            if (total != before['cache.db'][2] or len(blob) < 100
+                    or blob[:16] != b'SQLite format 3\0'
+                    or blob[18:20] not in (b'\1\1', b'\2\2')):
+                raise ValueError('媒体日期缓存格式无效')
+            page = int.from_bytes(blob[16:18], 'big')
+            page = 65536 if page == 1 else page
+            if not 512 <= page <= 65536 or page & (page - 1) or len(blob) % page:
+                raise ValueError('媒体日期缓存分页结构无效')
+            connection = sqlite3.connect(':memory:', timeout=0)
+            if not callable(getattr(connection, 'deserialize', None)):
+                raise ValueError('当前环境不支持媒体日期安全读取')
+            connection.enable_load_extension(False)
+            connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 1024**2)
+            connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 16384)
+            connection.setlimit(sqlite3.SQLITE_LIMIT_ATTACHED, 0)
+            connection.deserialize(blob[:18] + b'\1\1' + blob[20:])
+            connection.set_progress_handler(progress, 1000)
+            connection.execute('PRAGMA trusted_schema=OFF')
+            connection.execute('PRAGMA query_only=ON')
+            connection.execute('PRAGMA temp_store=MEMORY')
+            _validate(connection)
+            if connection.execute('PRAGMA quick_check(1)').fetchone() != ('ok',):
+                raise ValueError('媒体日期缓存校验失败')
+            if connection.execute('SELECT COUNT(*) FROM media_group_time_cache').fetchone()[0] > MAX_HASHES:
+                raise ValueError('媒体日期记录超过读取预算')
+            bounded()
+            yield GroupingCache(connection, bounded)
+            bounded()
+    except (sqlite3.Error, OSError):
+        bounded()
+        raise ValueError('媒体日期缓存无法安全完整读取，请核对后重新扫描') from None
+    finally:
+        if connection is not None:
+            connection.close()

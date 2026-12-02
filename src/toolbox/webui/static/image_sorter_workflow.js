@@ -56,7 +56,7 @@
     }
     function acceptResult(a, result, job) {
       if (!result || (a.kind === 'scan' && (!Array.isArray(result.items) || !result.scan_id)) || (a.kind === 'plan' && (!result.plan_id || !result.action || !Array.isArray(result.items))) || (a.kind === 'md5' && !Array.isArray(result.refs)) || (a.kind === 'duplicates' && !Array.isArray(result.groups))) { s.message = '任务结果未核实；请核对原任务记录后重试读取。'; return; }
-      if (a.kind === 'scan') { s.items = result.items || []; s.scan = result; s.selected.clear(); s.page = 1; s.analysis = null; }
+      if (a.kind === 'scan') { s.items = result.items || []; s.scan = result; s.selected.clear(); s.page = 1; s.dateKey = ''; s.analysis = null; }
       else if (a.kind === 'plan') s.plan = result;
       else if (a.kind === 'md5') { var scope = new Set(a.refs), kept = new Set(result.refs || []); s.items = s.items.filter(function (r) { return !scope.has(r.ref) || kept.has(r.ref); }); s.analysis = { summary: result.summary || '已排除已分类媒体' }; }
       else if (a.kind === 'duplicates') s.analysis = result;
@@ -150,6 +150,8 @@
     function sync() {
       if (!current() || !view) return; var lock = locked(), refsReady = !!s.scan && s.selected.size > 0, target = selectedTarget();
       view.inputs.forEach(function (el) { el.disabled = lock; });
+      view.grouping.disabled = lock || !s.scan || !Array.isArray(s.scan.date_groups);
+      view.dateTree.querySelectorAll('button').forEach(function (el) { el.disabled = lock; });
       view.selected.textContent = '已选 ' + s.selected.size + ' 个';
       view.copy.disabled = view.move.disabled = view.output.disabled = lock || !refsReady || !view.target.value || !s.data.can_write;
       view.remove.disabled = lock || !refsReady || !s.data.can_write; view.rename.disabled = lock || !s.scan || s.selected.size !== 1;
@@ -299,20 +301,56 @@
       function observe(record) { if (!valid()) return; session.images.push(record.img); record.retry.onclick = function () { if (valid() && !record.loading && !record.done) { record.img.removeAttribute('src'); session.queue.push(record); drain(); } }; session.observer.observe(record.el); }
       cards.forEach(observe); return observe;
     }
+    function dateRows(rows, stamp) {
+      var groups = s.scan && Array.isArray(s.scan.date_groups) ? s.scan.date_groups : null;
+      var active = s.groupMode === 'date' && !!groups, drawing = view;
+      view.dateTree.hidden = !active; view.browseLayout.classList.toggle('is-date-layout', active); view.dateTree.replaceChildren();
+      if (!active) return rows;
+      var byKey = new Map(), counts = new Map(), byDay = new Map();
+      groups.forEach(function (group) { byKey.set(group.key, group); });
+      rows.forEach(function (row) {
+        (row.date_keys || []).forEach(function (key) { counts.set(key, (counts.get(key) || 0) + 1); });
+        if (!byDay.has(row.date_key)) byDay.set(row.date_key, []); byDay.get(row.date_key).push(row);
+      });
+      if (!byKey.has(s.dateKey) || !counts.get(s.dateKey)) s.dateKey = '';
+      var selected = byKey.get(s.dateKey), parent = selected && selected.depth === 2 ? selected.parent : s.dateKey || '';
+      var trail = [], cursor = selected;
+      while (cursor && trail.length < 3) { trail.unshift(cursor.label); cursor = byKey.get(cursor.parent); }
+      view.dateTree.appendChild(h('div', { class: 'row-title' }, '日期分组'));
+      view.dateTree.appendChild(h('div', { class: 'small is-date-trail', role: 'status' }, trail.length ? trail.join(' / ') : '全部日期'));
+      function choose(key) { if (locked()) return; s.dateKey = key; s.page = 1; drawItems(); }
+      var all = button('全部日期 · ' + rows.length, function () { choose(''); }, 'ghost mini', 'date-all'); all.disabled = locked();
+      view.dateTree.appendChild(all);
+      if (selected) { var back = button('上一级日期', function () { choose(selected.parent); }, 'ghost mini', 'date-parent'); back.disabled = locked(); view.dateTree.appendChild(back); }
+      var list = h('div', { class: 'is-date-options' }); view.dateTree.appendChild(list);
+      var children = groups.filter(function (group) { return group.parent === parent && counts.get(group.key); });
+      function append(start) {
+        if (!current() || drawing !== view || stamp !== view.drawStamp) return;
+        children.slice(start, start + 20).forEach(function (group) {
+          var option = button(group.label + ' · ' + counts.get(group.key), function () { choose(group.key); }, 'ghost', 'date-group');
+          option.dataset.dateKey = group.key; option.setAttribute('aria-current', group.key === s.dateKey ? 'true' : 'false'); option.disabled = locked(); list.appendChild(option);
+        });
+        if (start + 20 < children.length) requestAnimationFrame(function () { append(start + 20); });
+      }
+      append(0);
+      var ordered = []; groups.forEach(function (group) { if (group.depth === 2 && byDay.has(group.key)) ordered = ordered.concat(byDay.get(group.key)); });
+      return ordered.filter(function (row) { return !s.dateKey || (row.date_keys || []).indexOf(s.dateKey) >= 0; });
+    }
     function drawItems() {
       if (!current() || !view) return;
-      var drawing = view;
+      var drawing = view, stamp = ++view.drawStamp;
       clearDrag(); releaseThumbnails();
       var known = new Set(s.items.map(function (r) { return r.ref; })); s.selected.forEach(function (ref) { if (!known.has(ref)) s.selected.delete(ref); });
       view.stats.textContent = s.scan ? '扫描 ' + s.scan.total_files + ' 个 · 当前列表 ' + s.items.length + ' 个' + (s.scan.truncated ? '；超过显示上限，请缩小范围' : '') + '；标识约五分钟有效' : '尚无有效扫描；请扫描源目录或选中分类目录复检。';
-      if (!s.items.length) { s.activeRef = ''; view.ordered = []; view.list.replaceChildren(h('p', { class: 'small' }, s.scan ? '当前筛选没有媒体，可调整筛选后重新扫描。' : '请先扫描媒体，再勾选需要操作的文件。')); sync(); return; }
+      if (!s.items.length) { dateRows([], stamp); s.activeRef = ''; view.ordered = []; view.list.replaceChildren(h('p', { class: 'small' }, s.scan ? '当前筛选没有媒体，可调整筛选后重新扫描。' : '请先扫描媒体，再勾选需要操作的文件。')); sync(); return; }
       var columns = [{ key:'selected',label:'选择' },{ key:'name',label:'文件名' },{ key:'kind',label:'类型' },{ key:'folder',label:'来源' },{ key:'size',label:'大小' },{ key:'mtime',label:'修改时间' },{ key:'actions',label:'操作' }];
-      var rows = ctx.sortRows(s.items, columns, s), max = Math.max(1, Math.ceil(rows.length / 200)); s.page = Math.min(s.page, max);
-      view.ordered = rows; if (!known.has(s.activeRef)) s.activeRef = rows[0].ref;
+      var rows = dateRows(ctx.sortRows(s.items, columns, s), stamp), max = Math.max(1, Math.ceil(rows.length / 200)); s.page = Math.min(s.page, max);
+      view.ordered = rows; if (!rows.some(function (row) { return row.ref === s.activeRef; })) s.activeRef = rows.length ? rows[0].ref : '';
       var head = h('tr'), tbody = h('tbody'); columns.forEach(function (col) { var th = h('th', { scope:'col' }); if (['selected','actions'].indexOf(col.key) >= 0) th.textContent = col.label; else th.appendChild(button(col.label + (s.order === col.key ? (s.asc ? ' ↑' : ' ↓') : ''), function () { ctx.cycleSort(s,col.key); s.page=1; drawItems(); }, 'ghost mini')); head.appendChild(th); });
       var table = h('table', { class:'db-table is-table' }, h('thead', {}, head), tbody), footer = h('div', { class:'toolbar is-table-footer' });
-      var shown = rows.slice((s.page-1)*200,s.page*200), stamp = ++view.drawStamp;
+      var shown = rows.slice((s.page-1)*200,s.page*200), lastTableDate = '', lastThumbnailDate = '';
       function chunk(start) { if (!current() || drawing !== view || stamp !== view.drawStamp) return; shown.slice(start,start+20).forEach(function (row) {
+        if (s.groupMode === 'date' && s.scan && Array.isArray(s.scan.date_groups) && lastTableDate !== row.date_key) { lastTableDate = row.date_key; tbody.appendChild(h('tr', { class: 'is-date-divider' }, h('td', { colspan: String(columns.length) }, row.date_label))); }
         var check = h('input', { type:'checkbox', checked:s.selected.has(row.ref), disabled:locked(), 'aria-label':'选择 ' + row.name }); check.onchange=function () { if (check.checked) s.selected.add(row.ref); else s.selected.delete(row.ref); activateMedia(row, false); };
         var action = h('div', { class:'is-row-actions' }, button('预览', function () { preview(row); }, 'mini'), button('信息', function () { metadata(row); }, 'mini'));
         var tr=h('tr'); wireMediaItem(tr,row); [check,row.name,row.is_image?'图片':'视频',row.folder,ctx.fmtBytes(row.size),row.mtime,action].forEach(function (value,i) { tr.appendChild(h('td',{ 'data-label':columns[i].label, title:typeof value==='string'?value:'' },value)); }); tbody.appendChild(tr);
@@ -323,6 +361,7 @@
         var grid = h('div', { class: 'is-thumbnail-grid' }), cards = [];
         view.list.replaceChildren(grid, footer); var observeThumbnail = beginThumbnails(cards);
         function thumbnailChunk(start) { if (!current() || drawing !== view || stamp !== view.drawStamp) return; shown.slice(start, start + 20).forEach(function (row) {
+          if (s.groupMode === 'date' && s.scan && Array.isArray(s.scan.date_groups) && lastThumbnailDate !== row.date_key) { lastThumbnailDate = row.date_key; grid.appendChild(h('div', { class: 'is-date-heading' }, row.date_label)); }
           var check = h('input', { type: 'checkbox', checked: s.selected.has(row.ref), disabled: locked(), 'aria-label': '选择 ' + row.name });
           check.onchange = function () { if (check.checked) s.selected.add(row.ref); else s.selected.delete(row.ref); activateMedia(row, false); };
           var img = h('img', { alt: row.name + '的首帧缩略图', decoding: 'async', draggable: false }), status = h('span', { class: 'small' }, '首帧未载入');
@@ -371,18 +410,19 @@
       var md5=button('排除已分类',function(){analysis('md5');}),duplicates=button('检测重复',function(){analysis('duplicates');}),keep=choices([['latest','优先最新'],['manual','手动核对']],'本次重复保留',settings.duplicate_keep||'latest');
       var compare=button('比较图片',function(){var pair=comparison();if(pair.length!==2)return;window.MediaCompare.open({items:s.items,reference:pair[0],candidate:pair[1],trigger:compare,previewUrl:function(row){return ctx.withToken('/api/image-sorter/preview?ref='+encodeURIComponent(row.ref));}});});
       var save=button('保存媒体设置',saveSettings,'primary','settings-save'),reread=button('重新读取设置',function(){load(true);},'','settings-reread'),confirmPlan=button('查看待确认计划',showPlan,'','plan-open'),selected=h('span',{class:'small'}),stats=h('div',{class:'small'}),list=h('div'),analysisHost=h('div'),activity=h('div',{class:'toolbar is-activity'});
-      var browse=choices([['list','列表'],['thumbnails','缩略浏览']],'媒体浏览方式',s.browseMode||'list'),fixedKeys=h('input',{type:'checkbox',checked:!!s.fixedKeys,'aria-label':'启用固定快捷键',title:'仅媒体浏览区聚焦时：1–9 分类；0/W/↑/Delete 移入删除；A/← 上一项；小键盘 1–9 进入目录、0 或 Backspace 返回。分类均先确认。'}),currentHost=h('div',{class:'toolbar is-current-media'});
+      var browse=choices([['list','列表'],['thumbnails','缩略浏览']],'媒体浏览方式',s.browseMode||'list'),grouping=choices([['flat','全部媒体'],['date','按日期分组']],'媒体分组方式',s.groupMode||'flat'),dateTree=h('nav',{class:'is-date-tree','aria-label':'媒体日期分组'}),browseLayout=h('div',{class:'is-media-layout'},dateTree,list),fixedKeys=h('input',{type:'checkbox',checked:!!s.fixedKeys,'aria-label':'启用固定快捷键',title:'仅媒体浏览区聚焦时：1–9 分类；0/W/↑/Delete 移入删除；A/← 上一项；小键盘 1–9 进入目录、0 或 Backspace 返回。分类均先确认。'}),currentHost=h('div',{class:'toolbar is-current-media'});
       browse.onchange=function(){s.browseMode=browse.value;drawItems();};fixedKeys.onchange=function(){s.fixedKeys=fixedKeys.checked;};list.setAttribute('data-is','media-browser');list.setAttribute('aria-label','媒体浏览区');list.tabIndex=0;
-      inputs.push(browse,fixedKeys);
+      grouping.onchange=function(){s.groupMode=grouping.value;s.page=1;drawItems();};
+      inputs.push(browse,grouping,fixedKeys);
       inputs.push(kind,search,sort,sample,review,target,outputKind,format,quality,width,height,crf,keep);
       var activityCard=h('section',{class:'card is-activity-card'},activity);
-      view={inputs:inputs,form:form,kind:kind,search:search,sort:sort,sample:sample,review:review,target:target,folderNote:folderNote,dropTargets:dropTargets,current:currentHost,copy:copy,move:move,remove:remove,rename:rename,output:output,md5:md5,duplicates:duplicates,keep:keep,compare:compare,open:open,up:up,home:home,create:create,folderRename:folderRename,folderArchive:folderArchive,save:save,reread:reread,confirmPlan:confirmPlan,selected:selected,stats:stats,list:list,analysis:analysisHost,activity:activity,activityCard:activityCard,drawStamp:0};
+      view={inputs:inputs,form:form,kind:kind,search:search,sort:sort,sample:sample,review:review,target:target,folderNote:folderNote,dropTargets:dropTargets,current:currentHost,copy:copy,move:move,remove:remove,rename:rename,output:output,md5:md5,duplicates:duplicates,keep:keep,compare:compare,open:open,up:up,home:home,create:create,folderRename:folderRename,folderArchive:folderArchive,save:save,reread:reread,confirmPlan:confirmPlan,selected:selected,stats:stats,list:list,grouping:grouping,dateTree:dateTree,browseLayout:browseLayout,analysis:analysisHost,activity:activity,activityCard:activityCard,drawStamp:0};
       var scanBtn=button('扫描媒体',scan,'primary','scan');inputs.push(scanBtn);
       body.replaceChildren(
         h('section',{class:'card'},h('div',{class:'row-title'},'媒体目录'),h('div',{class:'is-fields'},field('源目录（每行一个）',form.sources),field('分类工作目录',form.work),field('已分类目录（每行一个）',form.classified)),h('p',{class:'small'},'目录须已存在；只保存媒体设置，不导入或导出配置。'),h('div',{class:'is-fields'},field('默认分类方式',form.mode),field('自动命名',form.auto),field('命名模板',form.pattern),field('默认扫描排序',form.sort),field('桌面视图',form.viewMode),field('默认抽样数量',form.sample),field('默认重复保留',form.keep),field('排除已筛选标记',form.filtered)),h('div',{class:'toolbar'},reread,save)),
         h('section',{class:'card'},h('div',{class:'is-fields'},field('媒体类型',kind),field('搜索文件名',search),field('本次扫描排序',sort),field('本次抽样数量',sample),field('复检当前分类目录',review)),h('div',{class:'toolbar'},stats,scanBtn)),
         h('section',{class:'card'},h('div',{class:'row-title'},'分类目录'),folderNote,h('div',{class:'toolbar'},target,home,up,open),h('div',{class:'toolbar'},create,folderRename,folderArchive),dropTargets),
-        h('section',{class:'card'},h('div',{class:'toolbar'},selected,copy,move,rename,remove),h('div',{class:'toolbar'},md5,keep,duplicates,compare),h('div',{class:'toolbar'},field('浏览方式',browse),field('固定快捷键',fixedKeys)),currentHost,list,analysisHost),
+        h('section',{class:'card'},h('div',{class:'toolbar'},selected,copy,move,rename,remove),h('div',{class:'toolbar'},md5,keep,duplicates,compare),h('div',{class:'toolbar'},field('浏览方式',browse),field('媒体分组',grouping),field('固定快捷键',fixedKeys)),currentHost,browseLayout,analysisHost),
         h('section',{class:'card'},h('div',{class:'row-title'},'另存媒体'),h('div',{class:'is-fields'},field('媒体类型',outputKind),field('格式',format),field('图片质量',quality),field('最大宽度',width),field('最大高度',height),field('视频质量 CRF',crf)),h('p',{class:'small'},'宽高为 0 时保持原尺寸；图片质量 1–100，视频 CRF 18–35。视频输出 MP4；LIVP 和多帧 GIF 仅预览。'),h('div',{class:'toolbar'},confirmPlan,output)),
         activityCard);
       drawTargets();drawItems();drawAnalysis();drawReceipt();notice.textContent=s.message||'';sync();attachJob();

@@ -69,6 +69,45 @@ def _stamp(value):
     return datetime.fromtimestamp(value / 1e9).strftime('%Y-%m-%d %H:%M:%S')
 
 
+def _date_rows(rows, cache_root, budget):
+    # Desktop fast grouping: a stat-matching cached timestamp, otherwise mtime.
+    # Date strings are host-local, as in the desktop resolver; browsers must not
+    # reinterpret them in their own timezone. This read never persists misses.
+    with safe_cache.grouping_session(cache_root, check=budget.check) as cache:
+        for row in rows:
+            snapshot = row['snapshot']
+            value = cache.timestamp(str(Path(row['base']) / row['rel']),
+                                    snapshot['size'], snapshot['mtime_ns'], row['created_ns'])
+            row['grouping_timestamp'] = snapshot['mtime_ns'] / 1e9 if value is None else value
+            row['date_source'] = 'mtime' if value is None else 'cache'
+            try:
+                value = row['grouping_timestamp']
+                date = datetime.fromtimestamp(value) if value > 0 else None
+            except (ValueError, OSError, OverflowError):
+                date = None
+            if date is None:
+                row['date_keys'] = ['date/unknown', 'date/unknown/month', 'date/unknown/day']
+                row['date_labels'] = ['未知', '??', '??']
+                row['date_label'] = '未知日期'
+            else:
+                year, month, day = date.strftime('%Y'), date.strftime('%m'), date.strftime('%d')
+                row['date_keys'] = ['date/' + year, 'date/' + year + '/' + month,
+                                    'date/' + year + '/' + month + '/' + day]
+                row['date_labels'] = [year + '年', month + '月', day + '日']
+                row['date_label'] = date.strftime('%Y-%m-%d')
+
+
+def _date_groups(items, rows):
+    groups = {}
+    for index, row in rows:
+        for depth, key in enumerate(row['date_keys']):
+            group = groups.setdefault(key, {'key': key, 'parent': row['date_keys'][depth - 1] if depth else '',
+                'label': row['date_labels'][depth], 'depth': depth, 'count': 0})
+            group['count'] += 1
+    return sorted(groups.values(), key=lambda group: (group['key'].startswith('date/unknown'),
+                  tuple(-int(part) for part in group['key'].split('/')[1:]) if not group['key'].startswith('date/unknown') else (), group['depth']))
+
+
 def _target(root, name):
     return str(Path(root) / guard.relative(name))
 
@@ -157,11 +196,12 @@ def scan(kind='all', keyword='', limit=500, *, sort_order=None, sample_size=None
                                  directory=observed['entries'][parent], name=name,
                                  kind='image' if Path(name).suffix.lower() in SUPPORTED_IMAGE_FORMATS else 'video'))
             budget.report(len(rows), max(1, len(rows)), '媒体目录已完整扫描')
+        _date_rows(rows, ctx['cache_root'], budget)
         order = sort_order or settings['sort_order']
         if order == 'random':
             secrets.SystemRandom().shuffle(rows)
         elif order == 'create_time':
-            rows.sort(key=lambda row: (row['created_ns'], row['rel']), reverse=True)
+            rows.sort(key=lambda row: (-row['grouping_timestamp'], str(Path(row['base']) / row['rel']).lower()))
         else:
             rows.sort(key=lambda row: (row['base'].casefold(), row['rel'].casefold(), row['rel']))
         token = _put(_SCANS, {'revision': ctx['revision'], 'rows': rows})
@@ -173,9 +213,11 @@ def scan(kind='all', keyword='', limit=500, *, sort_order=None, sample_size=None
         items = [dict(ref=f'{token}:{index}', name=row['name'], folder=Path(row['base']).name,
                       kind=row['kind'], is_image=row['kind']=='image', size=row['snapshot']['size'],
                       mtime=_stamp(row['snapshot']['mtime_ns']),
-                      created=_stamp(row['created_ns']))
+                       created=_stamp(row['created_ns']), date_key=row['date_keys'][-1],
+                       date_keys=row['date_keys'], date_label=row['date_label'], date_source=row['date_source'])
                  for index, row in matches[:limit]]
         return {'scan_id': token, 'kind': kind, 'keyword': keyword, 'items': items,
+                'date_groups': _date_groups(items, matches[:limit]), 'date_groups_scope': 'shown',
                 'shown': len(items), 'total_files':len(rows),
                 'images':sum(row['kind']=='image' for row in rows),
                 'videos':sum(row['kind']=='video' for row in rows),
