@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from toolbox.tcdoc import job_runtime
 from toolbox.webui_tcdoc_docs import (
-    _archive_guard, _artifact, _check_cancelled, _confirmed, _key, _operation, _same_document,
+    _artifact, _check_cancelled, _confirmed, _key, _operation, _same_document,
     _status, validate_document,
 )
 
@@ -84,7 +84,7 @@ def _collect_members(doc_key, on_status, is_cancelled):
 
 def validate_report_documents(doc_keys) -> list[dict]:
     """Validate the entire explicit batch before any history/export mutation."""
-    if not isinstance(doc_keys, list) or not doc_keys:
+    if type(doc_keys) is not list or not 1 <= len(doc_keys) <= 1000:
         raise ValueError("请明确选择至少一个要重建指标报告的文档")
     keys = [_key(key) for key in doc_keys]
     if len(set(keys)) != len(keys):
@@ -94,46 +94,31 @@ def validate_report_documents(doc_keys) -> list[dict]:
 
 def rebuild_metric_reports(doc_keys, *, confirmed: bool = False,
                            on_status=None, is_cancelled=None) -> dict:
-    """Recompute deltas and Excel only for a nonempty, fully validated batch."""
+    """Publish complete metric generations for one explicit supervised batch.
+
+    A stopped or unconfirmed run returns no partial result DTO. Generations
+    already published by the owner remain retained and are never rolled back.
+    """
     _confirmed(confirmed)
     with _operation():
         _check_cancelled(is_cancelled)
         docs = validate_report_documents(doc_keys)
-        from toolbox.tcdoc import report, storage
+        for doc in docs:
+            _check_cancelled(is_cancelled)
+            _same_document(doc)
+        from toolbox.tcdoc import metrics_reader
 
-        paths = [_archive_guard("reports", doc) for doc in docs]
-        db = paths[0]["database"]
-        if not db.is_file():
-            raise ValueError("本地暂无指标历史，无法重建报告")
-        receipt = {"requested": len(docs), "succeeded": 0, "failed": 0,
-                   "complete": False, "cancelled": False, "results": []}
-        for index, doc in enumerate(docs, 1):
-            _check_cancelled(is_cancelled, receipt)
-            _status(on_status, f"正在重建指标报告 {index}/{len(docs)}")
-            item = {"doc_key": doc["key"], "name": doc["name"], "status": "failed",
-                    "deltas_updated": False,
-                    "report": {"saved": False, "path": "", "error": ""}}
-            try:
-                _same_document(doc)
-            except ValueError:
-                item["report"]["error"] = "目标文档清单已变化，未处理该文档；请刷新后重新确认"
-                receipt["failed"] += 1
-                receipt["results"].append(item)
-                continue
-            try:
-                current = _archive_guard("reports", doc, paths[index - 1])
-                storage.refresh_deltas(db, doc["key"])
-                item["deltas_updated"] = True
-                _archive_guard("reports", doc, paths[index - 1])
-                target = report.build_report(db, current["excel"], doc["key"], doc["name"])
-                item["report"] = _artifact(target, label="指标报告")
-                item["status"] = "success" if item["report"]["saved"] else "failed"
-            except Exception:
-                item["report"]["error"] = "指标重算或报告写入未完成，请检查历史库、可用空间及文件占用"
-            if item["status"] == "success":
-                receipt["succeeded"] += 1
-            else:
-                receipt["failed"] += 1
-            receipt["results"].append(item)
-        receipt["complete"] = receipt["failed"] == 0
-        return receipt
+        def checkpoint():
+            _check_cancelled(is_cancelled)
+
+        def status(text):
+            checkpoint()
+            _status(on_status, text)
+            checkpoint()
+
+        with job_runtime.bind_caller_checkpoint(checkpoint):
+            receipt = metrics_reader.rebuild_reports(docs, on_status=status)
+        result = metrics_reader.snapshot(receipt)
+        checkpoint()
+        metrics_reader.check_result(receipt)
+        return result

@@ -154,13 +154,14 @@ def _archive_root() -> Path:
 
 def _archive_guard(kind: str, doc: dict, expected=None) -> dict:
     """Preflight the owner's fixed DB, journal, JSON and Excel destinations."""
+    if kind == "reports":
+        raise ValueError("指标报告仅由当前账户的完整历史生成，请重新发起报告重建")
     from toolbox.tcdoc import config
 
     root = _archive_root()
     stem = config.doc_stem(doc)
     database, folder = {"revisions": ("revisions.db", "修订记录"),
-                        "members": ("members.db", "成员名单"),
-                        "reports": ("tcdoc.db", "报表")}[kind]
+                        "members": ("members.db", "成员名单")}[kind]
     output = _checked_path(root / folder, directory=True)
     paths = {"database": root / database, "excel": output / (stem + ".xlsx")}
     if kind != "reports":

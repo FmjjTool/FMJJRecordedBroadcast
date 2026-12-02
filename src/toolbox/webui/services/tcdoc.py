@@ -9,7 +9,7 @@ from __future__ import annotations
 import threading
 
 from toolbox.tcdoc import config, members as members_mod
-from toolbox.tcdoc import push_history, revision, storage, tables
+from toolbox.tcdoc import metrics_reader, push_history, revision, tables
 from toolbox.tcdoc import job as tcdoc_job
 from toolbox.webui.errors import Conflict
 from toolbox.webui.jobs import JobCancelled
@@ -39,15 +39,13 @@ class TCDocService:
         docs = config.load_docs()
         if doc_key not in {doc.get("key") for doc in docs}:
             doc_key = (docs[0].get("key") if docs else "")
-        latest, daily, doc_stats = {}, [], [0, ""]
-        browser_stats = [0, ""]
-        db_path = config.db_path()
-        if doc_key and db_path.exists():
-            row = storage.latest(db_path, doc_key)
-            latest = _row_dict(row)
-            daily = [dict(item) for item in storage.all_daily(db_path, doc_key)][-30:]
-            doc_stats = list(storage.doc_stats(db_path, doc_key))
-            browser_stats = list(storage.browser_stats(db_path, doc_key))
+        receipt = metrics_reader.read_overview(docs, selected_key=doc_key, daily_limit=30)
+        metrics = metrics_reader.snapshot(receipt)
+        view = metrics["view"]
+        latest = view["latest"] or {}
+        daily = list(reversed(view["daily"]))
+        doc_stats = [view["counts"]["daily"], view["counts"]["daily_last"]]
+        browser_stats = [view["browser_stats"]["total"], view["browser_stats"]["last"]]
         table_stats, sheets = {}, []
         tables_db = config.tables_db_path()
         if doc_key and tables_db.exists():
@@ -61,20 +59,14 @@ class TCDocService:
         except Exception:
             pushes = []
         doc_rows = []
-        for doc in docs:
+        for doc in metrics["documents"]:
             entry = {"key": doc.get("key"), "name": doc.get("name"),
                      "kind": doc.get("kind"),
                      "kind_label": config.kind_label(doc.get("kind")),
                      "url": str(doc.get("url") or ""),
-                     "records": 0, "last": ""}
-            if db_path.exists():
-                try:
-                    count, last = storage.doc_stats(db_path, doc.get("key"))
-                    entry["records"] = int(count or 0)
-                    entry["last"] = last or ""
-                except Exception:
-                    pass
+                     "records": doc["records"], "last": doc["last"]}
             doc_rows.append(entry)
+        metrics_reader.check_result(receipt)
         return {
             "docs": doc_rows,
             "selected": doc_key,
@@ -103,12 +95,13 @@ class TCDocService:
         doc_key = str(doc_key or "").strip()
         if not doc_key:
             raise ValueError("缺少文档")
-        db_path = config.db_path()
-        if not db_path.exists():
-            return {"rows": [], "total": 0}
         limit = max(1, min(5000, int(limit)))
-        rows = storage.all_snapshots(db_path, doc_key, limit=limit)
-        return {"rows": [dict(row) for row in rows], "total": len(rows)}
+        from toolbox.webui_tcdoc_docs import validate_document
+        receipt = metrics_reader.read_rows(validate_document(doc_key), "snapshots", limit=limit)
+        data = metrics_reader.snapshot(receipt)
+        rows = list(reversed(data["rows"]))
+        metrics_reader.check_result(receipt)
+        return {"rows": rows, "total": len(rows)}
 
     def revisions(self, doc_key: str, limit: int = 200) -> dict:
         """本地修订记录（只读）。"""
@@ -241,7 +234,7 @@ class TCDocService:
         return self._start_admin(
             "tcdoc_reports_rebuild",
             lambda **callbacks: webui_tcdoc_maintenance.rebuild_metric_reports(
-                body.get("doc_keys"), confirmed=body.get("confirmed"), **callbacks))
+                body.get("doc_keys"), confirmed=body.get("confirmed"), **callbacks), identity=True)
 
     def versions(self, doc_key: str) -> dict:
         from toolbox import webui_tcdoc_versions
