@@ -2,6 +2,17 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-02（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：SEC-17 桌面正文手动导出（2026-12-02）
+
+本批只闭合桌面正文三个现有动作经两个实际方法落盘的合作 payload 额度，D4 与 SEC-17 仍未完成，已知剩余仍为 12 包。
+
+| 实际接口/执行边界 | 实现与实际隔离证据 | 保留边界 |
+| --- | --- | --- |
+| _DocPreviewPanel._save_text / _export_each_page → text_exports.export_texts | 新 Qt-free L3 owner，默认目录只读解析；plain DTO/同父目录/去重/2000条/128MiB，编码前字符界限及64Ki字符块精确预核BOM/CRLF；全批先预留后mkdir/temp，全部stage后逐个replace。实际Qt离屏构造与两入口、真实sink最终36/36。 | 逐文件原子，非整批事务；已替换部分保留并报X/Y；非完整GUI/Windows视觉/真实平台验收。 |
+| owner checkpoint/effect/reserve与cleanup | 始终guard.check_active后才运行可选callback；停止身份+custom check的旧FAIL已修为任何root/control创建前拒绝。211006B实际分块暂存=整批预留，覆盖并发、旧目标空间、write/flush/fsync/replace、fdopen失败、身份取消、主异常及清理优先级。 | root entry/lease元数据与其它writer未闭合；路径检查是协作预检，不是句柄级抗交换或OSquota。 |
+
+RED中两真实GUI入口在虚构1024额度/已有900B时仍写至2451B与4002B；该证据及后续green_03中35/36的自定义callback缺口保留。最终36/36审计拒绝为空；root复核GUI除两方法外AST一致、L3无Qt依赖。精确2生产/6依赖AST/无导入compile、各源及报告SHA见_smoking/sec17_gui_export_20261202/final_source_manifest.json。应用/config-manager/browser边界为虚构adapter，不外推真实库/API。Web现有导出为响应下载，与桌面文件选择器落盘不同，本批只读核对，不新增writer。测试只在源码副本与fresh虚构root，未触碰真实凭据/配置/数据/用户实例；证据保留_smoking不入库。
+
 ## 追加现行状态：SEC-17 文本与原子导出额度（2026-12-02）
 
 本批只闭合非数据库输出 sink 的合作 payload 写前预留，不关闭 D4 或 SEC-17；已知剩余仍为 12 包。
