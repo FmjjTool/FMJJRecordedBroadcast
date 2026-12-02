@@ -4,7 +4,11 @@ import time
 
 import requests
 
-from ._http_safety import MAX_PROFILE_JSON_BYTES, parse_json_response
+from ._http_safety import (
+    MAX_PROFILE_JSON_BYTES,
+    ResponseValidationError,
+    parse_json_response,
+)
 from ..config import BILIBILI_MID, BROWSER_USER_AGENT, REQUEST_TIMEOUT
 
 HEADERS = {
@@ -83,6 +87,8 @@ def _sync_collect(mid=None) -> dict:
             time.sleep(delay)
         try:
             d = _card(mid)
+        except ResponseValidationError:
+            return {"platform": "bilibili", "error": "B站接口响应无效"}
         except Exception as e:  # noqa: BLE001 - 网络异常同样走重试/兜底
             last_err = str(e)
             continue
@@ -101,6 +107,8 @@ def _sync_collect(mid=None) -> dict:
             if d.get("code") == 0:
                 return _to_record(d)
             last_err = d.get("message") or str(d.get("code"))
+        except ResponseValidationError:
+            return {"platform": "bilibili", "error": "B站接口响应无效"}
         except Exception as e:  # noqa: BLE001
             last_err = str(e)
     return {"platform": "bilibili", "error": f"B站风控拦截（{last_err}），可稍后重试或检查 Cookie 管理中的 B站 登录"}
