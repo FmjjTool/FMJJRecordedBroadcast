@@ -708,6 +708,32 @@ def save_organize_auto_upload(enabled):
     save(*_recording_config_locations(), enabled)
 
 
+def _upload_context_from_documents(config, organize, organize_exists):
+    from .convert_cache_store import _upload_revision, _upload_templates, _upload_text
+    context = _organize_context_from_document(config)
+    templates, active = _upload_templates(organize)
+    context.update(ffmpeg_path=_upload_text(config.get("convert", {}).get("ffmpeg_path", ""), 16000),
+                   upload_templates=templates, active_upload_template=active,
+                   revision=_upload_revision(config, organize, organize_exists))
+    return context
+
+
+@contextmanager
+def upload_context_readonly_session():
+    """Pin both existing posting documents without creating or probe-writing."""
+    from .convert_cache_store import upload_readonly_probe
+    with open_config_readonly_snapshot(upload_readonly_probe) as documents:
+        yield _upload_context_from_documents(*documents)
+
+
+def save_upload_template_settings(name, settings_or_none, expected_revision):
+    """CAS only named posting templates; no account store or external action."""
+    from .convert_cache_store import save_upload_template_settings as save
+    documents = save(*_recording_config_locations(), name, settings_or_none, expected_revision,
+                     validate_documents=_upload_context_from_documents)
+    return _upload_context_from_documents(*documents)
+
+
 def load_launcher_items_readonly():
     """Read the shared launcher list without path probes or migrations."""
     from .convert_cache_store import _launcher_items

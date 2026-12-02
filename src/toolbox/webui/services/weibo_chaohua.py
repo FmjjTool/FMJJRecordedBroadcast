@@ -1,4 +1,4 @@
-"""微博超话 WebUI 适配（L2）：概览 / 分析 + 解析 / 采集 / 导出任务。"""
+"""微博超话 WebUI 薄适配：历史 / 本次结果 + 解析 / 采集 / 导出任务。"""
 
 from __future__ import annotations
 
@@ -14,6 +14,12 @@ class WeiboChaohuaService:
 
     def analysis(self, topic_id: str) -> dict:
         return webui_weibo_chaohua.analysis(topic_id)
+
+    def result(self, payload: dict) -> dict:
+        return webui_weibo_chaohua.result(payload)
+
+    def result_post(self, payload: dict) -> dict:
+        return webui_weibo_chaohua.result_post(payload)
 
     def start_parse(self, payload: dict) -> dict:
         payload = dict(payload)

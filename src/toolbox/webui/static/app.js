@@ -38,7 +38,8 @@
     rename: { order: '', asc: true },
     video: { tab: 'convert', order: '', asc: true, selected: new Set() },
     calendar: { day: '', order: '', asc: true, level: 'year', year: null, month: null, date: '', listOpen: false },
-    migrate: { order: '', asc: true, selected: new Set(), mode: 'copy', preflightHandle: '' },
+    migrate: { order: '', asc: true, selected: new Set(), mode: 'copy', preflightHandle: '',
+      activity: null, lastConflictJob: null, lastMigrationJob: null },
     subtitle: { order: '', asc: true, selected: new Set(), formats: new Set() },
     tasks: { order: '', asc: true },
     tcdoc: { docKey: '', tab: 'sync', rowsTab: '', rowsPage: 1, rowsNewest: true,
@@ -6048,22 +6049,322 @@
     });
   }
 
+  function mountRenamePublish(page, results, selected, isCurrent) {
+    var info = results[2] || {}, templates = results[3] || {}, categories = results[5] || {};
+    var tplItems = templates.items || [], historyData = results[4] || {};
+    var initial = Object.assign({}, info.settings || {});
+    var active = tplItems.filter(function (item) { return item.name === templates.active; })[0];
+    if (active) Object.assign(initial, active.settings || {});
+    var panel = h('div', { class: 'card', style: 'margin-bottom:12px' });
+    var historyPanel = h('div', { class: 'card', style: 'margin-bottom:12px' });
+    var form = h('div'), checks = h('div'), jobHost = h('div'), receipt = h('div', { role: 'status' });
+    var status = h('div', { class: 'small', role: 'status', style: 'margin-top:8px;overflow-wrap:anywhere' });
+    var tplStatus = h('span', { class: 'muted small' });
+    var prechecking = false, uploading = false, saving = false, confirming = false, retrying = false, externalBusy = false;
+    var request = 0, plan = null, frozen = null, expiryTimer = null;
+    var historyOrder = { order: '', asc: true };
+    var historyColumns = [{ key: 'task', label: '任务' }, { key: 'state', label: '状态' }, { key: 'title', label: '标题' }, { key: 'account', label: '账号' }, { key: 'action', label: '操作' }];
+    var controls = {};
+    function input(key, placeholder, type) {
+      var node = h('input', { class: 'input grow', type: type || 'text', 'aria-label': placeholder,
+        placeholder: placeholder, value: initial[key] == null ? '' : String(initial[key]) });
+      controls[key] = node; return node;
+    }
+    function line(label, node) { return h('div', { class: 'toolbar', style: 'margin-top:6px' }, h('span', { class: 'muted small' }, label), node); }
+    var title = input('title', '标题模板');
+    var desc = h('textarea', { class: 'textarea', rows: '2', 'aria-label': '简介模板', placeholder: '简介模板（可留空）' });
+    desc.value = initial.desc || ''; controls.desc = desc;
+    var tags = input('tags', '标签，逗号分隔（1–12 个）');
+    var tid = input('tid', '分区 ID', 'number'); tid.min = '1'; tid.style.width = '100px';
+    var category = h('select', { class: 'select', 'aria-label': '账号可用分区' }, h('option', { value: '' }, '选择分区'));
+    (categories.items || []).forEach(function (item) { category.appendChild(h('option', { value: String(item.id) }, item.name + '（' + item.id + '）')); });
+    category.value = String(initial.tid || '');
+    var statement = h('select', { class: 'select', 'aria-label': '创作声明' }); controls.creation_statement = statement;
+    (info.statements || []).forEach(function (item) { statement.appendChild(h('option', { value: item.value }, item.label)); });
+    statement.value = initial.creation_statement || 'self';
+    var season = input('season', '合集名（可留空）');
+    var source = input('source', '转载时必填原直播来源链接');
+    var date = input('date', '直播日期 YYYYMMDD（可留空）');
+    var cover = input('cover', '工作目录内封面相对路径（留空提取首帧）');
+    var platform = h('select', { class: 'select', 'aria-label': '投稿来源平台' }, h('option', { value: '抖子' }, '抖音'), h('option', { value: 'B站' }, 'B站'));
+    platform.value = initial.platform === 'B站' ? 'B站' : '抖子'; controls.platform = platform;
+    var threads = input('threads', '上传并发', 'number'); threads.min = '1'; threads.max = String(info.threads_max || 8); threads.value = String(initial.threads || 3); threads.style.width = '80px';
+    var auto = h('input', { type: 'checkbox', checked: initial.auto_publish !== false }); controls.auto_publish = auto;
+    var template = h('select', { class: 'select', 'aria-label': '投稿模板' });
+    var save = h('button', { class: 'btn', type: 'button' }, '保存设置');
+    var saveAs = h('button', { class: 'btn', type: 'button' }, '另存为模板');
+    var remove = h('button', { class: 'btn ghost', type: 'button' }, '删除模板');
+    var refreshTemplates = h('button', { class: 'btn', type: 'button' }, '刷新模板');
+    var selection = h('span', { class: 'muted small' }, '已选 0 个');
+    var precheck = h('button', { class: 'btn', type: 'button' }, '预检');
+    var upload = h('button', { class: 'btn primary', type: 'button', disabled: true }, '请先预检');
+    function busy() { return prechecking || uploading || saving || confirming || retrying || externalBusy; }
+    function settings() {
+      return { title: title.value.trim(), desc: desc.value, tags: tags.value.trim(), tid: Number(tid.value),
+        creation_statement: statement.value, season: season.value.trim(), source: source.value.trim(),
+        date: date.value.trim(), cover: cover.value.trim(), auto_publish: auto.checked,
+        platform: platform.value, threads: Number(threads.value) };
+    }
+    function signature() { return JSON.stringify({ paths: Array.from(selected).sort(), settings: settings() }); }
+    function revisionReady() { return /^[a-f0-9]{64}$/.test(templates.revision || ''); }
+    function readyPlan() { return plan && plan.signature === signature() && Date.now() < plan.until; }
+    function invalidate(message) {
+      request += 1; plan = null; if (expiryTimer) clearTimeout(expiryTimer);
+      checks.replaceChildren(); if (message) status.textContent = message;
+    }
+    function sync() {
+      if (!isCurrent()) return;
+      var locked = busy();
+      if (locked && !frozen) {
+        frozen = [];
+        page.querySelectorAll('input,select,textarea,button').forEach(function (node) {
+          if (jobHost.contains(node)) return;
+          frozen.push({ node: node, disabled: node.disabled }); node.disabled = true;
+        });
+      } else if (!locked && frozen) {
+        frozen.forEach(function (entry) { if (entry.node.isConnected) entry.node.disabled = entry.disabled; }); frozen = null;
+      }
+      page.querySelectorAll('[data-naming-settings]').forEach(function (node) { node.inert = locked; });
+      selection.textContent = '已选 ' + selected.size + ' 个';
+      precheck.disabled = locked || !selected.size;
+      precheck.textContent = prechecking ? '预检中…' : '预检';
+      upload.disabled = locked || !selected.size || !readyPlan();
+      upload.textContent = uploading ? '上传中…' : readyPlan() ? (auto.checked ? '确认投稿' : '确认上传') : '请先预检';
+      [save, saveAs].forEach(function (node) { node.disabled = locked || !revisionReady(); });
+      remove.disabled = locked || !revisionReady() || !template.value;
+      template.disabled = locked || !tplItems.length;
+      category.disabled = locked || !(categories.items || []).length;
+      refreshTemplates.disabled = locked;
+    }
+    function options(preferred) {
+      template.replaceChildren();
+      if (!tplItems.length) template.appendChild(h('option', { value: '' }, '（暂无模板）'));
+      tplItems.forEach(function (item) { template.appendChild(h('option', { value: item.name }, item.name)); });
+      template.value = preferred || templates.active || (tplItems[0] || {}).name || '';
+      tplStatus.textContent = revisionReady() ? '' : '模板读取失败或版本不可用，请刷新模板后保存；当前草稿保留。';
+      sync();
+    }
+    function applyTemplate() {
+      if (busy()) return;
+      var item = tplItems.filter(function (row) { return row.name === template.value; })[0];
+      if (!item) return;
+      Object.keys(controls).forEach(function (key) {
+        var value = (item.settings || {})[key]; if (value == null) return;
+        if (key === 'date') return;
+        if (key === 'auto_publish') auto.checked = value === true;
+        else controls[key].value = value;
+      });
+      category.value = String(tid.value); invalidate('已载入模板；请重新预检当前选择与设置。'); sync();
+    }
+    function confirmAction(message, label) {
+      return new Promise(function (resolve) {
+        var overlay = h('div', { class: 'preview-overlay', role: 'dialog', 'aria-modal': 'true', 'aria-label': label });
+        var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
+        var accept = h('button', { class: 'btn primary', type: 'button' }, label);
+        var content = h('div', { class: 'preview-box', style: 'max-width:600px' },
+          h('div', { class: 'preview-caption' }, label),
+          h('div', { class: 'small', style: 'padding:12px;white-space:pre-wrap;overflow:auto;overflow-wrap:anywhere' }, message),
+          h('div', { class: 'toolbar', style: 'padding:12px;justify-content:flex-end' }, cancel, accept));
+        var finished = false, observer;
+        function finish(value) { if (finished) return; finished = true; if (observer) observer.disconnect(); overlay.remove(); resolve(value && isCurrent()); }
+        cancel.addEventListener('click', function () { finish(false); });
+        accept.addEventListener('click', function () { finish(true); });
+        overlay.addEventListener('click', function (event) { if (event.target === overlay) finish(false); });
+        overlay.addEventListener('keydown', function (event) {
+          if (event.key === 'Escape' || event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); if (event.key === 'Escape') finish(false); }
+          if (event.key === 'Tab') { event.preventDefault(); (document.activeElement === cancel ? accept : cancel).focus(); }
+        });
+        overlay.appendChild(content); page.appendChild(overlay); cancel.focus();
+        observer = new MutationObserver(function () { if (!overlay.isConnected || !isCurrent()) finish(false); });
+        observer.observe(document.body, { childList: true, subtree: true });
+      });
+    }
+    function saveTemplate(action, name) {
+      if (busy() || !revisionReady() || !name) return;
+      saving = true; invalidate(); sync(); tplStatus.textContent = '正在保存模板…';
+      var payload = { name: name, action: action, revision: templates.revision };
+      if (action === 'save') payload.settings = settings();
+      post('/api/publish/templates', payload).then(function (result) {
+        if (!isCurrent()) return;
+        templates = result; tplItems = result.items || []; options(result.active);
+        tplStatus.textContent = result.summary || '模板已保存';
+      }).catch(function (error) {
+        if (!isCurrent()) return;
+        templates.revision = ''; tplStatus.textContent = '模板保存失败：' + error.message + '。草稿已保留，请刷新模板核对后再保存。';
+      }).finally(function () { if (isCurrent()) { saving = false; sync(); } });
+    }
+    save.addEventListener('click', function () { saveTemplate('save', template.value || '默认模板'); });
+    saveAs.addEventListener('click', function () { if (busy()) return; var name = window.prompt('模板名称（同名为覆盖）', template.value || ''); if (name && name.trim()) saveTemplate('save', name.trim()); });
+    remove.addEventListener('click', function () {
+      if (busy() || !template.value) return;
+      var name = template.value; confirming = true; sync();
+      confirmAction('删除投稿模板「' + name + '」？当前表单草稿保留。', '删除模板').then(function (accepted) {
+        confirming = false; sync(); if (accepted) saveTemplate('delete', name);
+      });
+    });
+    refreshTemplates.addEventListener('click', function () {
+      if (busy()) return; saving = true; invalidate(); sync();
+      api('/api/publish/templates').then(function (result) {
+        if (!isCurrent()) return;
+        templates = result; tplItems = result.items || []; options(result.active); tplStatus.textContent = '模板列表已刷新，当前表单草稿保留；不会自动覆盖保存。';
+      }).catch(function (error) { if (isCurrent()) { templates.revision = ''; tplStatus.textContent = '模板读取失败：' + error.message; } })
+        .finally(function () { if (isCurrent()) { saving = false; sync(); } });
+    });
+    template.addEventListener('change', applyTemplate);
+    category.addEventListener('change', function () { if (!busy() && category.value) { tid.value = category.value; invalidate('分区已修改，请重新预检。'); sync(); } });
+    Object.keys(controls).forEach(function (key) {
+      ['input', 'change'].forEach(function (event) { controls[key].addEventListener(event, function () { invalidate('选择或设置已修改，请重新预检。'); sync(); }); });
+    });
+    function renderChecks(data) {
+      checks.replaceChildren();
+      (data.checks || []).forEach(function (item) { checks.appendChild(h('div', { class: 'small' }, (item.ok ? '通过' : item.fatal ? '阻断' : '提示') + '：' + item.label + (item.detail ? '：' + item.detail : ''))); });
+      var meta = data.metadata || {};
+      checks.appendChild(h('div', { class: 'small', style: 'margin-top:8px;white-space:pre-wrap;overflow-wrap:anywhere' },
+        (meta.title || '') + '\n' + data.parts + ' P · 分区 ' + meta.tid + (meta.tid_name ? '「' + meta.tid_name + '」' : '')
+        + ' · 标签 ' + (meta.tag || '') + ' · 共 ' + fmtBytes(data.total_bytes)
+        + '\n账号：' + ((data.account || {}).name || '-') + (meta.desc ? '\n简介：' + meta.desc : '')));
+    }
+    precheck.addEventListener('click', function () {
+      if (busy() || !selected.size || !isCurrent()) return;
+      invalidate(); var seq = request, sig = signature();
+      var payload = { paths: Array.from(selected), settings: settings() };
+      prechecking = true; status.textContent = '正在核对文件、账号与投稿信息…'; sync();
+      post('/api/publish/precheck', payload).then(function (data) {
+        if (!isCurrent() || seq !== request || sig !== signature()) return;
+        if (data.ok !== true || !/^[a-f0-9]{64}$/.test(data.plan_id || '') || !(data.expires_in > 0)) throw new Error(data.blocking || '预检未提供有效确认计划');
+        plan = { id: data.plan_id, data: data, signature: sig, until: Date.now() + Math.min(300, data.expires_in) * 1000, settings: payload.settings };
+        renderChecks(data); status.textContent = '预检通过，确认计划最多 5 分钟有效；选择、设置或文件变化后须重新预检。';
+        expiryTimer = setTimeout(function () { if (isCurrent() && plan && plan.signature === sig && Date.now() >= plan.until) { invalidate('预检计划已过期，请重新预检。'); sync(); } }, Math.min(300, data.expires_in) * 1000 + 10);
+      }).catch(function (error) { if (isCurrent() && seq === request) status.textContent = '预检失败：' + error.message; })
+        .finally(function () { if (isCurrent()) { prechecking = false; sync(); } });
+    });
+    function showReceipt(job) {
+      var data = job.result || {}, stateNames = { published: '已投稿', uploaded: '仅已上传', uncertain: '结果不明，禁止重试', failed: '失败', cancelled: '已取消', submitting: '提交中，禁止重试' };
+      receipt.replaceChildren(h('div', { class: 'row-title', style: 'margin-top:8px' }, '本次上传回执'));
+      [data.summary || job.error || '', '状态：' + (stateNames[data.state] || data.state || job.status),
+        '任务：' + (data.task || '未返回；请先核对任务状态'),
+        data.aid ? '稿件 ID：' + data.aid : '', data.bvid ? '稿件编号：' + data.bvid : '',
+        '历史核验：' + (data.history_verified === true ? '通过' : '未确认，请核对官方投稿管理，勿直接重试'),
+        data.history_recovery ? '历史恢复：' + (typeof data.history_recovery === 'string' ? data.history_recovery : JSON.stringify(data.history_recovery)) : '']
+        .filter(Boolean).forEach(function (message) { receipt.appendChild(h('div', { class: 'small', style: 'overflow-wrap:anywhere;white-space:pre-wrap' }, message)); });
+      status.textContent = '本次确认已使用。请核对回执与官方投稿管理后再决定后续操作；页面保留当前结果。';
+    }
+    upload.addEventListener('click', function () {
+      if (busy() || !readyPlan()) { status.textContent = '请先预检当前选择与设置。'; return; }
+      var chosen = plan, meta = chosen.data.metadata || {}, config = chosen.settings;
+      confirming = true; sync();
+      confirmAction((config.auto_publish ? '确认上传并向 B站投稿' : '确认仅上传到 B站，本次不提交投稿')
+        + '\n\n' + (meta.title || '') + '\n' + chosen.data.parts + ' P · 分区 ' + meta.tid
+        + '\n账号：' + ((chosen.data.account || {}).name || '-') + '\n合集：' + (config.season || '不加入合集')
+        + '\n标签：' + (meta.tag || '') + '\n来源平台：' + (config.platform === '抖子' ? '抖音' : config.platform)
+        + '\n\n将执行真实上传。结果不明时不得自动重试。', config.auto_publish ? '确认投稿' : '确认上传').then(function (accepted) {
+        confirming = false;
+        if (!accepted) { sync(); return; }
+        if (!isCurrent() || plan !== chosen || !readyPlan()) { invalidate('确认期间计划已失效，请重新预检。'); sync(); return; }
+        plan = null; request += 1; uploading = true; sync(); receipt.replaceChildren();
+        post('/api/publish/upload', { plan_id: chosen.id, confirmed: true }).then(function (result) {
+          if (!isCurrent()) return;
+          watchJob(jobHost, result.job, function () {}, { cancelable: true, onSettled: function (job) {
+            if (!isCurrent()) return; uploading = false; showReceipt(job); sync();
+          } });
+        }).catch(function (error) { if (isCurrent()) { uploading = false; status.textContent = '上传请求未确认：' + error.message + '。原确认不再复用，请先核对任务与官方投稿管理。'; sync(); } });
+      });
+    });
+    form.appendChild(line('标题模板', title)); form.appendChild(line('简介', desc)); form.appendChild(line('标签', tags));
+    form.appendChild(h('div', { class: 'toolbar', style: 'margin-top:6px' }, h('span', { class: 'muted small' }, '账号可用分区'), category,
+      h('span', { class: 'muted small' }, '分区 ID'), tid, h('span', { class: 'muted small' }, '创作声明'), statement));
+    form.appendChild(h('div', { class: 'toolbar', style: 'margin-top:6px' }, h('span', { class: 'muted small' }, '合集'), season,
+      h('span', { class: 'muted small' }, '直播日期'), date));
+    form.appendChild(h('div', { class: 'toolbar', style: 'margin-top:6px' }, h('span', { class: 'muted small' }, '来源平台'), platform,
+      h('span', { class: 'muted small' }, '上传并发（1–8）'), threads, h('label', { class: 'check small' }, auto, ' 上传后自动投稿')));
+    form.appendChild(line('原直播来源', source)); form.appendChild(line('封面', cover));
+    form.appendChild(h('div', { class: 'toolbar', style: 'margin-top:6px' }, h('span', { class: 'muted small' }, '投稿模板'), template, save, saveAs, remove, refreshTemplates));
+    form.appendChild(tplStatus);
+    form.appendChild(h('div', { class: 'toolbar', style: 'margin-top:8px' }, selection, h('span', { style: 'flex:1' }), precheck, upload));
+    panel.appendChild(h('div', { class: 'row-title' }, 'B站投稿上传')); panel.appendChild(form);
+    [info._error && '投稿信息读取失败：' + info._error, categories._error && '分区读取失败：' + categories._error + '。可手填，服务端预检仍会核对账号可用分区。']
+      .filter(Boolean).forEach(function (message) { panel.appendChild(h('div', { class: 'small', role: 'status' }, message)); });
+    panel.appendChild(status); panel.appendChild(checks); panel.appendChild(jobHost); panel.appendChild(receipt); page.appendChild(panel);
+    var historyHost = h('div'), historyRefresh = h('button', { class: 'btn', type: 'button' }, '刷新历史');
+    historyPanel.appendChild(h('div', { class: 'toolbar' }, h('span', { class: 'row-title' }, '投稿历史'), h('span', { style: 'flex:1' }), historyRefresh));
+    historyPanel.appendChild(historyHost); page.appendChild(historyPanel);
+    function drawHistory() {
+      historyHost.replaceChildren();
+      if (historyData._error) { historyHost.appendChild(h('div', { class: 'small', role: 'status' }, '投稿历史读取失败：' + historyData._error + '。请刷新历史核对。')); return; }
+      var rows = sortRows(historyData.items || [], historyColumns, historyOrder), body = h('tbody');
+      var names = { published: '已投稿', uploaded: '已上传', uploading: '上传中', submitting: '提交中', uncertain: '结果不明', failed: '失败' };
+      rows.forEach(function (row) {
+        var action = h('td');
+        if (row.can_retry === true && ['failed', 'uploaded'].indexOf(row.state) >= 0 && /^[a-f0-9]{64}$/.test(row.task || '')) {
+          var retry = h('button', { class: 'btn mini', type: 'button' }, '允许重试');
+          retry.addEventListener('click', function () {
+            if (busy()) return; confirming = true; sync();
+            confirmAction('任务：' + row.task + '\n标题：' + (row.title || '-') + '\n请先核对 B站投稿管理没有相同稿件，再允许重试。此操作不会自动上传。', '允许重试').then(function (accepted) {
+              confirming = false; if (!accepted) { sync(); return; }
+              retrying = true; invalidate(); sync();
+              post('/api/publish/history/retry', { task: row.task, confirmed: true }).then(function (data) {
+                if (isCurrent()) { status.textContent = data.summary || '已允许重试；重新预检后才能上传。'; retry.disabled = true; }
+              }).catch(function (error) { if (isCurrent()) status.textContent = '重试设置失败：' + error.message; })
+                .finally(function () { if (isCurrent()) { retrying = false; sync(); } });
+            });
+          }); action.appendChild(retry);
+        }
+        body.appendChild(h('tr', null, h('td', { class: 'ellipsis', title: row.task || '' }, row.task || '-'), h('td', null, names[row.state] || row.state || '-'),
+          h('td', { class: 'ellipsis', title: row.title || '' }, row.title || '-'), h('td', { class: 'ellipsis' }, row.account || '-'), action));
+      });
+      if (!rows.length) historyHost.appendChild(empty('暂无投稿历史。'));
+      else {
+        var head = h('tr');
+        historyColumns.forEach(function (column) {
+          head.appendChild(h('th', { class: column.key === 'action' ? '' : 'sortable',
+            onclick: function () { if (!busy() && column.key !== 'action') { cycleSort(historyOrder, column.key); drawHistory(); } }
+          }, column.label + (historyOrder.order === column.key ? historyOrder.asc ? ' ↑' : ' ↓' : '')));
+        });
+        var wrap = h('div', { class: 'table-wrap' }, h('table', { class: 'db-table', style: 'min-width:0;table-layout:fixed;width:100%' }, h('thead', null, head), body));
+        var footer = h('div', { class: 'toolbar', style: 'margin-top:8px' });
+        historyHost.appendChild(wrap); historyHost.appendChild(footer);
+        columnTools(wrap.querySelector('table'), footer, historyColumns, rows, []);
+      }
+      historyHost.appendChild(h('div', { class: 'muted small', style: 'margin-top:6px' }, historyData.note || '已投稿、提交中和结果不明均禁止重试；只对服务端明确允许的失败或仅上传任务开放。'));
+    }
+    historyRefresh.addEventListener('click', function () {
+      if (busy()) return; retrying = true; sync();
+      api('/api/publish/history').then(function (data) { if (isCurrent()) { historyData = data; drawHistory(); } })
+        .catch(function (error) { if (isCurrent()) { historyData = { _error: error.message }; drawHistory(); } })
+        .finally(function () { if (isCurrent()) { retrying = false; sync(); } });
+    });
+    page.addEventListener('click', function (event) {
+      if (busy() && !panel.contains(event.target) && !historyPanel.contains(event.target) && !event.target.closest('.preview-overlay')) { event.preventDefault(); event.stopImmediatePropagation(); }
+    }, true);
+    options(); drawHistory(); sync();
+    return { isBusy: busy, checksHost: checks, precheckBtn: precheck,
+      setExternalBusy: function (value) { externalBusy = value === true; if (externalBusy) invalidate(); sync(); },
+      changed: function () { invalidate('选择或设置已修改，请重新预检。'); sync(); },
+      setPaths: function (paths) { if (busy()) return; selected.clear(); paths.forEach(function (path) { selected.add(path); }); invalidate(); sync(); } };
+  }
+
+
   function renderRename(host) {
+    var generation = (host._renameGeneration || 0) + 1;
+    host._renameGeneration = generation;
+    function currentRename() { return host.isConnected && host._renameGeneration === generation && state.route === 'rename'; }
     host.replaceChildren();
     setLoading(host, '正在读取工作目录…');
     api('/api/tools/rename/overview').then(function (overview) {
+      if (!currentRename()) return null;
       return Promise.all([
         Promise.resolve(overview),
         overview.has_work_dir
           ? api('/api/tools/rename/preview?limit=300')
           : Promise.resolve({ items: [], total: 0, truncated: false }),
-        api('/api/publish/overview').catch(function () { return null; }),
-        api('/api/publish/templates').catch(function () { return null; }),
-        api('/api/publish/history').catch(function () { return null; }),
-        api('/api/publish/categories').catch(function () { return null; }),
-        api('/api/tools/rename/post-settings').catch(function () { return null; })
+        api('/api/publish/overview').catch(function (error) { return { _error: error.message }; }),
+        api('/api/publish/templates').catch(function (error) { return { _error: error.message }; }),
+        api('/api/publish/history').catch(function (error) { return { _error: error.message }; }),
+        api('/api/publish/categories').catch(function (error) { return { _error: error.message }; }),
+        api('/api/tools/rename/post-settings').catch(function (error) { return { _error: error.message }; })
       ]);
     }).then(function (results) {
+      if (!results || !currentRename()) return;
       var overview = results[0];
       var preview = results[1];
       var publishInfo = results[2] || {};
@@ -6086,7 +6387,7 @@
         '扫描未完成：数量是已安全识别的下界；受保护或无法核验的项目已排除。请缩小工作目录后刷新，不代表其余文件不存在。'));
       host.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
         h('div', { class: 'muted small' }, overview.note || '')));
-      var namingSettingsPanel = h('div', { class: 'card', style: 'margin-bottom:12px' });
+      var namingSettingsPanel = h('div', { class: 'card', 'data-naming-settings': 'true', style: 'margin-bottom:12px' });
       host.appendChild(namingSettingsPanel);
       renderNamingSettings(namingSettingsPanel, function (values) {
         overview.accounts = values.account_list;
@@ -6119,395 +6420,13 @@
       host.appendChild(renameReceipt);
 
       var selected = new Set();
-      var precheckResult = null;
-      var uploading = false;
-      var publishJobHost = h('div');
-      var checksHost = h('div');
-      var pset = publishInfo.settings || {};
-      var activeTpl = (templateInfo.items || []).filter(function (item) {
-        return item.name === (templateInfo.active || '');
-      })[0];
-      if (activeTpl && activeTpl.settings) {
-        pset = Object.assign({}, pset, activeTpl.settings);
-      }
-      var titleInput = h('input', {
-        class: 'input', style: 'width:100%',
-        value: pset.title || '', placeholder: '标题模板'
-      });
-      var descInput = h('textarea', {
-        class: 'textarea', rows: '2',
-        placeholder: '简介模板（留空 = 不填）'
-      });
-      descInput.value = pset.desc || '';
-      var tagsInput = h('input', {
-        class: 'input', style: 'width:100%', value: pset.tags || '',
-        placeholder: '标签，逗号分隔（1–12 个）'
-      });
-      var tidInput = h('input', {
-        class: 'input', style: 'width:100px', type: 'number', min: '1',
-        value: String(pset.tid || ''), placeholder: '分区 ID'
-      });
-      var statementSel = h('select', { class: 'select' });
-      (publishInfo.statements || []).forEach(function (item) {
-        statementSel.appendChild(h('option', {
-          value: item.value,
-          selected: item.value === (pset.creation_statement || 'self')
-        }, item.label));
-      });
-      var seasonInput = h('input', {
-        class: 'input', style: 'width:200px', value: pset.season || '',
-        placeholder: '合集名（留空不加）'
-      });
-      var sourceInput = h('input', {
-        class: 'input grow', value: pset.source || '',
-        placeholder: '创作声明为转载时必填原直播来源链接'
-      });
-      var dateInput = h('input', {
-        class: 'input', style: 'width:150px', value: pset.date || '',
-        placeholder: '日期 YYYYMMDD（可留空）'
-      });
-      var coverInput = h('input', {
-        class: 'input grow', value: pset.cover || '',
-        placeholder: '封面图片完整路径（留空自动提取首帧，需要 FFmpeg）'
-      });
-      var templateSel = h('select', { class: 'select' });
-      var categorySel = h('select', { class: 'select' });
-      var categoryItems = (categoryInfo && categoryInfo.items) || [];
-      if (!categoryItems.length) {
-        categorySel.appendChild(h('option', { value: '' },
-          categoryInfo === null ? '分区读取失败，请手填分区 ID'
-            : '账号没有可用分区'));
-        categorySel.disabled = true;
-      } else {
-        categorySel.appendChild(h('option', { value: '' }, '选择分区'));
-        categoryItems.forEach(function (item) {
-          categorySel.appendChild(h('option', {
-            value: String(item.id),
-            selected: String(item.id) === String(pset.tid || '')
-          }, item.name + '（' + item.id + '）'));
-        });
-      }
-      categorySel.addEventListener('change', function () {
-        if (!categorySel.value) return;
-        tidInput.value = categorySel.value;
-        precheckResult = null;
-        checksHost.replaceChildren();
-        syncPublish();
-      });
-      var tplItems = templateInfo.items || [];
-      if (!tplItems.length) {
-        templateSel.appendChild(h('option', { value: '' }, '（暂无模板）'));
-        templateSel.disabled = true;
-      } else {
-        tplItems.forEach(function (item) {
-          templateSel.appendChild(h('option', {
-            value: item.name,
-            selected: item.name === (templateInfo.active || '')
-          }, item.name));
-        });
-      }
-      function applyTemplate(name) {
-        var found = tplItems.filter(function (item) {
-          return item.name === name;
-        })[0];
-        if (!found) return;
-        var conf = found.settings || {};
-        if (conf.title != null) titleInput.value = conf.title;
-        if (conf.desc != null) descInput.value = conf.desc;
-        if (conf.tags != null) tagsInput.value = conf.tags;
-        if (conf.tid != null) tidInput.value = String(conf.tid);
-        if (conf.creation_statement) statementSel.value = conf.creation_statement;
-        if (conf.season != null) seasonInput.value = conf.season;
-        if (conf.source != null) sourceInput.value = conf.source;
-        if (conf.cover != null) coverInput.value = conf.cover;
-        if (conf.auto_publish != null) autoCheck.checked = !!conf.auto_publish;
-        precheckResult = null;
-        checksHost.replaceChildren();
-        syncPublish();
-        toast('已载入模板：' + name, 'info');
-      }
-      templateSel.addEventListener('change', function () {
-        applyTemplate(templateSel.value);
-      });
-      var saveTplBtn = h('button', { class: 'btn', type: 'button' }, '另存为模板');
-      saveTplBtn.addEventListener('click', function () {
-        var name = window.prompt('模板名称（同名为覆盖）', templateSel.value || '');
-        if (!name || !name.trim()) return;
-        post('/api/publish/templates', {
-          name: name.trim(), action: 'save', settings: currentSettings()
-        }).then(function (result) {
-          toast(result.summary || '模板已保存', 'success');
-          renderRename(host);
-        }).catch(function (error) {
-          toast('模板保存失败：' + error.message, 'error');
-        });
-      });
-      var delTplBtn = h('button', { class: 'btn ghost', type: 'button' }, '删除模板');
-      var saveTplQuickBtn = h('button', {
-        class: 'btn', type: 'button', title: '保存当前表单到选中的模板'
-      }, '保存设置');
-      saveTplQuickBtn.addEventListener('click', function () {
-        var name = templateSel.value || '默认模板';
-        post('/api/publish/templates', {
-          name: name, action: 'save', settings: currentSettings()
-        }).then(function (result) {
-          toast(result.summary || '模板已保存', 'success');
-          renderRename(host);
-        }).catch(function (error) {
-          toast('模板保存失败：' + error.message, 'error');
-        });
-      });
-      tidInput.addEventListener('change', function () {
-        var value = String(Number(tidInput.value) || '');
-        var matched = categoryItems.some(function (item) {
-          return String(item.id) === value;
-        });
-        categorySel.value = matched ? value : '';
-      });
-      delTplBtn.addEventListener('click', function () {
-        var name = templateSel.value;
-        if (!name) return;
-        if (!window.confirm('删除投稿模板「' + name + '」？')) return;
-        post('/api/publish/templates', { name: name, action: 'delete' })
-          .then(function (result) {
-            toast(result.summary || '模板已删除', 'success');
-            renderRename(host);
-          }).catch(function (error) {
-            toast('模板删除失败：' + error.message, 'error');
-          });
-      });
-      var autoCheck = h('input', {
-        type: 'checkbox', checked: pset.auto_publish !== false
-      });
-      var selLabel = h('span', { class: 'muted small' }, '已选 0 个');
-      var precheckBtn = h('button', { class: 'btn', type: 'button' }, '预检');
-      var uploadBtn = h('button', {
-        class: 'btn primary', type: 'button', disabled: true
-      }, '确认投稿');
-
-      function currentSettings() {
-        return {
-          title: titleInput.value.trim(),
-          desc: descInput.value,
-          tags: tagsInput.value.trim(),
-          tid: Number(tidInput.value) || 0,
-          creation_statement: statementSel.value,
-          season: seasonInput.value.trim(),
-          source: sourceInput.value.trim(),
-          date: dateInput.value.trim(),
-          cover: coverInput.value.trim(),
-          auto_publish: autoCheck.checked
-        };
-      }
-
-      function signature() {
-        return JSON.stringify({
-          paths: Array.from(selected).sort(),
-          settings: currentSettings()
-        });
-      }
-
-      function syncPublish() {
-        selLabel.textContent = '已选 ' + selected.size + ' 个';
-        var ready = selected.size > 0;
-        precheckBtn.disabled = uploading || !ready;
-        uploadBtn.disabled = uploading || !ready || !precheckResult
-          || precheckResult.signature !== signature();
-        uploadBtn.textContent = uploading ? '上传中…'
-          : (precheckResult && precheckResult.signature === signature()
-            ? '确认投稿' : '请先预检');
-      }
-
-      function renderChecks(result) {
-        checksHost.replaceChildren();
-        var list = h('div', { class: 'muted small', style: 'margin-top:6px' });
-        (result.checks || []).forEach(function (check) {
-          var status = check.ok ? '通过' : (check.fatal ? '阻断' : '提示');
-          list.appendChild(h('div', null,
-            status + '：' + check.label
-            + (check.detail ? '：' + check.detail : '')));
-        });
-        checksHost.appendChild(list);
-        var meta = result.metadata || {};
-        if (result.ok) {
-          checksHost.appendChild(h('div', {
-            class: 'card', style: 'margin-top:8px'
-          },
-            h('div', { class: 'row-title' }, meta.title || '（无标题）'),
-            h('div', { class: 'muted small', style: 'margin-top:4px' },
-              result.parts + ' P · 分区 ' + meta.tid
-              + (meta.tid_name ? '「' + meta.tid_name + '」' : '')
-              + ' · 标签 ' + meta.tag + ' · 共 '
-              + fmtBytes(result.total_bytes)
-              + (result.account && result.account.name
-                ? ' · 账号 ' + result.account.name : '')),
-            meta.desc ? h('div', { class: 'muted small', style: 'margin-top:4px' },
-              meta.desc) : null));
-        } else if (result.blocking) {
-          checksHost.appendChild(h('div', {
-            class: 'muted small', style: 'margin-top:6px;color:var(--danger)'
-          }, result.blocking));
-        }
-      }
-
-      precheckBtn.addEventListener('click', function () {
-        if (!selected.size) return;
-        precheckBtn.disabled = true;
-        precheckBtn.textContent = '预检中…';
-        post('/api/publish/precheck', {
-          paths: Array.from(selected), settings: currentSettings()
-        }).then(function (result) {
-          precheckBtn.disabled = false;
-          precheckBtn.textContent = '预检';
-          result.signature = signature();
-          precheckResult = result;
-          renderChecks(result);
-          uploadBtn.disabled = !result.ok;
-          uploadBtn.textContent = result.ok ? '确认投稿' : '预检未通过';
-          toast(result.ok ? '预检通过，可确认投稿'
-            : ('预检未通过：' + (result.blocking || '')), result.ok ? 'success' : 'warning');
-        }).catch(function (error) {
-          precheckBtn.disabled = false;
-          precheckBtn.textContent = '预检';
-          toast('预检失败：' + error.message, 'error');
-        });
-      });
-
-      uploadBtn.addEventListener('click', function () {
-        if (!precheckResult || precheckResult.signature !== signature()) {
-          toast('请先预检当前选择与设置', 'warning');
-          return;
-        }
-        var meta = precheckResult.metadata || {};
-        var action = autoCheck.checked ? '上传并自动投稿' : '仅上传，不投稿';
-        if (!window.confirm('确认' + action + '\n\n'
-          + (meta.title || '') + '\n'
-          + precheckResult.parts + ' P · 分区 ' + meta.tid + '\n'
-          + '账号：' + ((precheckResult.account || {}).name || '-') + '\n'
-          + '合集：' + (seasonInput.value.trim() || '不加入合集') + '\n'
-          + '标签：' + (meta.tag || '') + '\n\n'
-          + '上传会真实发布到 B站，确认开始？')) {
-          return;
-        }
-        uploading = true;
-        syncPublish();
-        post('/api/publish/upload', {
-          paths: Array.from(selected), settings: currentSettings(), confirmed: true
-        }).then(function (result) {
-          watchJob(publishJobHost, result.job, function (job) {
-            uploading = false;
-            var outcome = job.result || {};
-            toast(outcome.summary || '上传完成',
-              outcome.state === 'uncertain' ? 'warning' : 'success');
-            precheckResult = null;
-            syncPublish();
-            setTimeout(function () { renderRename(host); }, 1200);
-          }, {
-            cancelable: true,
-            onSettled: function (job) {
-              uploading = false;
-              syncPublish();
-              if (job.status === 'error') {
-                toast('上传失败：' + (job.error || '未知错误'), 'error');
-              }
-            }
-          });
-        }).catch(function (error) {
-          uploading = false;
-          syncPublish();
-          toast('上传失败：' + error.message, 'error');
-        });
-      });
-
-      host.appendChild(h('div', {
-        class: 'card', style: 'margin-bottom:12px'
-      },
-        h('div', { class: 'row-title' }, 'B站投稿上传'),
-        h('div', { class: 'muted small', style: 'margin:4px 0 6px' },
-          '先在下方表格勾选已标准命名的视频（可多选成分 P），填好投稿信息后「预检」，'
-          + '通过后「确认投稿」才会真实上传。'
-          + (publishInfo.logged_in ? '' : ' 当前未登录 B站。')),
-        h('div', { class: 'toolbar' },
-          h('span', { class: 'muted small' }, '标题模板'), titleInput),
-        h('div', { style: 'margin-top:6px' }, descInput),
-        h('div', { class: 'toolbar', style: 'margin-top:6px' },
-          h('span', { class: 'muted small' }, '标签'), tagsInput),
-        h('div', { class: 'toolbar', style: 'margin-top:6px' },
-          h('span', { class: 'muted small' }, '账号可用分区'), categorySel,
-          h('span', { class: 'muted small' }, '分区 ID'), tidInput,
-          h('span', { class: 'muted small' }, '创作声明'), statementSel,
-          h('label', { class: 'muted small' }, autoCheck, ' 上传后自动投稿')),
-        h('div', { class: 'toolbar', style: 'margin-top:6px' },
-          h('span', { class: 'muted small' }, '合集'), seasonInput,
-          h('span', { class: 'muted small' }, '日期'), dateInput,
-          selLabel,
-          h('span', { style: 'flex:1' }), precheckBtn, uploadBtn),
-        h('div', { class: 'toolbar', style: 'margin-top:6px' },
-          h('span', { class: 'muted small' }, '原直播来源'), sourceInput),
-        h('div', { class: 'toolbar', style: 'margin-top:6px' },
-          h('span', { class: 'muted small' }, '封面'), coverInput),
-        h('div', { class: 'toolbar', style: 'margin-top:6px' },
-          h('span', { class: 'muted small' }, '投稿模板'), templateSel,
-          saveTplQuickBtn, saveTplBtn, delTplBtn),
-        checksHost, publishJobHost));
-
-      var STATE_LABELS = {
-        published: ['已投稿', 'ok'], uploaded: ['已上传', ''],
-        uploading: ['上传中', 'warn'], submitting: ['提交中', 'warn'],
-        uncertain: ['结果不明', 'warn'], failed: ['失败', 'danger']
-      };
-      var historyHost = h('div');
-      var historyRows = historyInfo.items || [];
-      if (historyRows.length) {
-        var hHead = h('tr', null, h('th', null, '任务'), h('th', null, '状态'),
-          h('th', null, '标题'), h('th', null, '账号'), h('th', null, '操作'));
-        var hBody = h('tbody');
-        historyRows.forEach(function (row) {
-          var badge = STATE_LABELS[row.state]
-            || [row.state || '-', ''];
-          var actionCell = h('td', null);
-          if (row.state !== 'published' && row.state !== 'uploading') {
-            var retryBtn = h('button', {
-              class: 'btn mini', type: 'button'
-            }, '允许重试');
-            retryBtn.addEventListener('click', function () {
-              if (!window.confirm('允许重试该投稿任务？\n\n请先确认 B站投稿管理里'
-                + '没有相同稿件，否则可能重复投稿。')) {
-                return;
-              }
-              retryBtn.disabled = true;
-              post('/api/publish/history/retry', {
-                task: row.task, confirmed: true
-              }).then(function (result) {
-                toast(result.summary || '已允许重试', 'success');
-                renderRename(host);
-              }).catch(function (error) {
-                retryBtn.disabled = false;
-                toast('操作失败：' + error.message, 'error');
-              });
-            });
-            actionCell.appendChild(retryBtn);
-          }
-          hBody.appendChild(h('tr', null,
-            h('td', { class: 'muted small' }, row.task),
-            h('td', null, h('span', { class: 'badge ' + badge[1] }, badge[0])),
-            h('td', { class: 'ellipsis' }, row.title || '-'),
-            h('td', { class: 'muted small' }, row.account || '-'),
-            actionCell));
-        });
-        historyHost.appendChild(h('div', { class: 'table-wrap' },
-          h('table', { class: 'db-table' },
-            h('thead', null, hHead), hBody)));
-      } else {
-        historyHost.appendChild(empty('暂无投稿历史。'));
-      }
-      host.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
-        h('div', { class: 'row-title' }, '投稿历史'),
-        h('div', { class: 'muted small', style: 'margin:4px 0 6px' },
-          historyInfo.note || '已投稿 / 结果不明的任务不能重复提交。'),
-        historyHost));
+      var publishing = mountRenamePublish(host, results, selected, currentRename);
+      var checksHost = publishing.checksHost;
+      var precheckBtn = publishing.precheckBtn;
+      function syncPublish() { publishing.changed(); }
 
       function openRenameForm(item) {
+        if (!currentRename() || publishing.isBusy()) return;
         var overlay = h('div', { class: 'preview-overlay' });
         var box = h('div', { class: 'preview-box', style: 'max-width:520px' });
         var caption = h('div', { class: 'preview-caption' },
@@ -6574,7 +6493,7 @@
           if (!account) { resultLine.textContent = '请选择直播账户'; return; }
           if (!types.length) { resultLine.textContent = '请至少选择一种直播类型'; return; }
           var title = titleEntry.value.trim();
-          running = true;
+          running = true; publishing.setExternalBusy(true);
           form.querySelectorAll('input,select,button').forEach(function (control) { control.disabled = true; });
           submit.textContent = '正在核对命名…';
           post('/api/tools/rename/preview', {
@@ -6592,6 +6511,8 @@
           }).then(function (data) {
             if (!data) { unlock(); return; }
             watchJob(jobHost, data.job, function () {}, { cancelable: true, onSettled: function (job) {
+              if (!currentRename()) return;
+              publishing.setExternalBusy(false);
               var result = job.result || {};
               var message = result.partial ? '命名未全部完成，请核对已执行步骤与恢复备份' : (result.message || job.error || (job.status === 'done' ? '命名完成' : job.status === 'cancelled' ? '命名已取消' : '命名失败'));
               resultLine.textContent = message;
@@ -6607,9 +6528,8 @@
                 if (job.status === 'done' && completion.complete === true && completion.ready === true && completion.paths && completion.paths.length) {
                   var handoff = h('button', { class: 'btn', type: 'button' }, '进入投稿预检');
                   function enterPublish() {
-                    if (uploading) return;
-                    selected.clear(); completion.paths.forEach(function (path) { selected.add(path); });
-                    precheckResult = null; syncPublish(); overlay.remove();
+                    if (publishing.isBusy()) return;
+                    publishing.setPaths(completion.paths); overlay.remove();
                     checksHost.scrollIntoView({ block: 'center' }); precheckBtn.click();
                   }
                   handoff.addEventListener('click', enterPublish); renameReceipt.appendChild(handoff);
@@ -6624,7 +6544,7 @@
           });
         });
         function unlock() {
-          running = false;
+          running = false; publishing.setExternalBusy(false);
           form.querySelectorAll('input,select,button').forEach(function (control) { control.disabled = false; });
           titleEntry.disabled = titleMode.value !== 'manual'; copyrightBox.disabled = !copyrightText;
           submit.textContent = '预览并改名';
@@ -6680,6 +6600,7 @@
         head.appendChild(h('th', {
           class: 'sortable',
           onclick: function () {
+            if (!currentRename() || publishing.isBusy()) return;
             cycleSort(state.rename, column.key);
             renderRename(host);
           }
@@ -6703,11 +6624,9 @@
           title: item.standard ? '' : '先标准命名后才能投稿'
         });
         check.addEventListener('change', function () {
-          if (!item.path) return;
+          if (!item.path || publishing.isBusy() || !currentRename()) return;
           if (check.checked) selected.add(item.path);
           else selected.delete(item.path);
-          precheckResult = null;
-          checksHost.replaceChildren();
           syncPublish();
         });
         body.appendChild(h('tr', null,
@@ -6730,7 +6649,7 @@
       }
       syncPublish();
     }).catch(function (error) {
-      setError(host, error, function () { renderRename(host); });
+      if (currentRename()) setError(host, error, function () { renderRename(host); });
     });
   }
 
@@ -9249,7 +9168,52 @@
     function currentMigrate() {
       return host.isConnected && state.route === 'migrate' && generation === migrateRenderGeneration;
     }
-    state.migrate.preflightHandle = '';
+    var migration = state.migrate;
+    if (migration.activity && migration.activity.kind === 'confirm') migration.activity = null;
+    var jobHost = h('div', { id: 'migrateJob' });
+    var resultHost = h('div', { id: 'migrateResults' });
+    var refreshButtons = [], normalControls = [];
+    var normalSync = function () {}, conflictSync = function () {}, conflictInvalidate = function () {};
+    function busy() { return !!migration.activity; }
+    function syncLocks() {
+      if (!currentMigrate()) return;
+      refreshButtons.forEach(function (button) { button.disabled = busy(); });
+      normalControls.forEach(function (control) { control.disabled = busy(); });
+      normalSync(); conflictSync();
+    }
+    function refreshMigrate() {
+      if (!currentMigrate() || busy()) return;
+      conflictInvalidate(); migration.selected.clear(); migration.preflightHandle = '';
+      renderMigrate(host);
+    }
+    function watchMigration(operation) {
+      if (!currentMigrate() || !jobHost.isConnected || !operation || !operation.job || operation.watcher === generation) return;
+      operation.watcher = generation;
+      watchJob(jobHost, operation.job, null, {
+        cancelable: true, preserveCancelledProgress: true, preserveErrorProgress: true, clearPollErrorOnSuccess: true,
+        onSettled: function (job) {
+          if (migration.activity !== operation) return;
+          if (operation.kind === 'conflict') migration.lastConflictJob = job;
+          else migration.lastMigrationJob = job;
+          migration.activity = null;
+          if (migration.refreshActivity) migration.refreshActivity();
+        },
+        onPollError: function (error, retry) {
+          if (!currentMigrate() || migration.activity !== operation) return;
+          var button = h('button', { class: 'btn', type: 'button' }, '重试读取任务状态');
+          button.addEventListener('click', function () {
+            if (!currentMigrate() || !button.isConnected || migration.activity !== operation) return;
+            button.remove(); retry();
+          });
+          jobHost.appendChild(button);
+        }
+      });
+    }
+    migration.refreshActivity = function () {
+      if (!currentMigrate() || !jobHost.isConnected) return;
+      showResults(); syncLocks(); watchMigration(migration.activity);
+    };
+    migration.preflightHandle = '';
     host.replaceChildren();
     setLoading(host, '正在只读预检迁移目录…');
     api('/api/tools/migrate/scan').then(function (scan) {
@@ -9261,6 +9225,8 @@
         target_dir: preflight.target_label, note: '复制保留源文件，剪切移动并在迁移后清理空目录；同名文件跳过并计入重复，不覆盖目标。目标目录可在「全局设置 → 目录设置」里修改。执行只接受本次完整预检句柄；配置、目录或句柄变化后必须刷新预检。' };
       host.replaceChildren();
       drawPreflight(scan);
+      host.appendChild(jobHost); host.appendChild(resultHost);
+      showResults(); watchMigration(migration.activity); syncLocks();
       if (!overview.has_work_dir) {
         host.appendChild(empty('工作目录未能安全读取，请检查「全局设置 → 目录设置」后刷新。'));
         return;
@@ -9304,12 +9270,13 @@
 
       var copyRadio = h('input', { type: 'radio', name: 'migrate-mode', checked: mode === 'copy' });
       var moveRadio = h('input', { type: 'radio', name: 'migrate-mode', checked: mode === 'move' });
-      copyRadio.addEventListener('change', function () { if (currentMigrate() && copyRadio.isConnected && copyRadio.checked) { state.migrate.mode = 'copy'; updateButtons(); } });
-      moveRadio.addEventListener('change', function () { if (currentMigrate() && moveRadio.isConnected && moveRadio.checked) { state.migrate.mode = 'move'; updateButtons(); } });
+      copyRadio.addEventListener('change', function () { if (currentMigrate() && copyRadio.isConnected && !busy() && copyRadio.checked) { state.migrate.mode = 'copy'; conflictInvalidate(); updateButtons(); } });
+      moveRadio.addEventListener('change', function () { if (currentMigrate() && moveRadio.isConnected && !busy() && moveRadio.checked) { state.migrate.mode = 'move'; conflictInvalidate(); updateButtons(); } });
       var selectedLabel = h('span', { class: 'muted small' });
       var selectAll = h('input', { type: 'checkbox' });
       var runBtn = h('button', { class: 'btn primary', type: 'button' }, '开始迁移');
       var rescan = h('button', { class: 'btn', type: 'button' }, '刷新');
+      refreshButtons.push(rescan); normalControls.push(copyRadio, moveRadio, selectAll);
       host.appendChild(h('div', { class: 'toolbar', style: 'flex-wrap:wrap' },
         h('label', { class: 'muted small' }, copyRadio, ' 复制（保留源）'),
         h('label', { class: 'muted small' }, moveRadio, ' 剪切（移动）'),
@@ -9317,14 +9284,11 @@
         h('label', { class: 'muted small' }, selectAll, ' 全选'),
         selectedLabel, rescan, runBtn));
 
-      var jobHost = h('div');
       var listHost = h('div');
-      var resultHost = h('div');
       host.appendChild(jobHost);
       host.appendChild(listHost);
       host.appendChild(resultHost);
 
-      var running = false;
       var columns = [
         { key: 'date', label: '日期' },
         { key: 'files', label: '文件' },
@@ -9332,9 +9296,9 @@
       ];
 
       function updateButtons() {
-        runBtn.disabled = running || selected.size === 0
+        runBtn.disabled = busy() || selected.size === 0
           || !state.migrate.preflightHandle || !scan.preflight.complete;
-        runBtn.textContent = running ? '迁移中…' : '开始迁移';
+        runBtn.textContent = migration.activity && migration.activity.kind === 'normal' ? '迁移中…' : '开始迁移';
         selectedLabel.textContent = '已选 ' + selected.size + ' 个文件夹';
         selectAll.checked = scan.folders.length > 0
           && selected.size === scan.folders.length;
@@ -9342,6 +9306,10 @@
           && selected.size < scan.folders.length;
         runBtn.classList.toggle('danger', state.migrate.mode === 'move');
       }
+      normalSync = function () {
+        listHost.querySelectorAll('input[type=checkbox]').forEach(function (check) { check.disabled = busy(); });
+        updateButtons();
+      };
 
       function draw() {
         if (!currentMigrate()) return;
@@ -9362,13 +9330,13 @@
         var body = h('tbody');
         rows.forEach(function (item) {
           var check = h('input', {
-            type: 'checkbox', checked: selected.has(item.folder)
+            type: 'checkbox', checked: selected.has(item.folder), disabled: busy()
           });
           check.addEventListener('change', function () {
-            if (!currentMigrate() || !check.isConnected) return;
+            if (!currentMigrate() || !check.isConnected || busy()) return;
             if (check.checked) selected.add(item.folder);
             else selected.delete(item.folder);
-            updateButtons();
+            conflictInvalidate(); updateButtons();
           });
           body.appendChild(h('tr', null,
             h('td', { style: 'padding:4px' }, check),
@@ -9382,7 +9350,8 @@
       }
 
       selectAll.addEventListener('change', function () {
-        if (!currentMigrate() || !selectAll.isConnected) return;
+        if (!currentMigrate() || !selectAll.isConnected || busy()) return;
+        conflictInvalidate();
         selected.clear();
         if (selectAll.checked) {
           scan.folders.forEach(function (item) { selected.add(item.folder); });
@@ -9390,13 +9359,11 @@
         draw();
       });
       rescan.addEventListener('click', function () {
-        if (!currentMigrate() || !rescan.isConnected) return;
-        selected.clear();
-        state.migrate.preflightHandle = '';
-        renderMigrate(host);
+        if (rescan.isConnected) refreshMigrate();
       });
       runBtn.addEventListener('click', function () {
-        if (!currentMigrate() || !runBtn.isConnected || !selected.size || running) return;
+        if (!currentMigrate() || !runBtn.isConnected || !selected.size || busy()
+          || !migration.preflightHandle || !scan.preflight.complete) return;
         var modeText = state.migrate.mode === 'copy' ? '复制（保留源）' : '剪切（移动）';
         var folders = Array.from(selected);
         if (!window.confirm(
@@ -9405,47 +9372,35 @@
           (overview.target_dir || '目标目录') + '」。\n同名文件会跳过并计入重复，不会覆盖目标。\n\n确认继续？')) {
           return;
         }
-        if (!currentMigrate() || !runBtn.isConnected) return;
-        running = true;
-        updateButtons();
+        if (!currentMigrate() || !runBtn.isConnected || busy()) return;
+        conflictInvalidate();
+        var operation = { kind: 'normal', job: '' };
+        migration.activity = operation;
+        selected.clear(); draw(); syncLocks();
         var preflightHandle = state.migrate.preflightHandle;
         state.migrate.preflightHandle = '';
         post('/api/tools/migrate/run', {
           mode: state.migrate.mode, folders: folders, confirmed: true,
           preflight_handle: preflightHandle
         }).then(function (data) {
-          if (!currentMigrate()) return;
-          watchJob(jobHost, data.job, function (job) {
-            if (!currentMigrate()) return;
-            running = false;
-            updateButtons();
-            var summary = job.result && job.result.summary
-              ? job.result.summary : '迁移完成';
-            toast(summary, 'success');
-            showResult(job);
-          }, {
-            cancelable: true,
-            onSettled: function (job) {
-              if (!currentMigrate()) return;
-              running = false;
-              updateButtons();
-              if (job.status === 'cancelled') {
-                toast('文件迁移已取消', 'info');
-              }
-            }
-          });
+          if (migration.activity !== operation) return;
+          if (!data || typeof data.job !== 'string' || !data.job) throw new Error('任务编号未能读取，请在任务页检查本次提交');
+          operation.job = data.job;
+          if (migration.refreshActivity) migration.refreshActivity();
         }).catch(function (error) {
-          if (!currentMigrate()) return;
-          running = false;
-          updateButtons();
-          toast('迁移失败：' + error.message, 'error');
+          if (migration.activity !== operation) return;
+          migration.activity = null;
+          migration.lastMigrationJob = { status: 'error', error: error.message, result: { summary: '迁移提交失败：' + error.message } };
+          if (migration.refreshActivity) migration.refreshActivity();
         });
       });
-      draw();
+      draw(); syncLocks();
     }).catch(function (error) {
       if (!currentMigrate()) return;
       setError(host, new Error('读取迁移预检失败：结果不完整或暂时不可用，请刷新重试。'),
-        function () { if (currentMigrate()) renderMigrate(host); });
+        function () { if (currentMigrate() && !busy()) renderMigrate(host); });
+      host.appendChild(jobHost); host.appendChild(resultHost);
+      showResults(); watchMigration(migration.activity);
     });
 
     function validatePreflight(scan) {
@@ -9508,8 +9463,9 @@
         target_branch_blocked: '目标同名文件阻断了子目录核验' };
       var labels = { complete: '预检已完成', partial: '预检部分完成', blocked: '预检已阻断' };
       var refresh = h('button', { class: 'btn', type: 'button', onclick: function (event) {
-        if (currentMigrate() && event.currentTarget.isConnected) renderMigrate(host);
+        if (event.currentTarget.isConnected) refreshMigrate();
       } }, '刷新预检');
+      refreshButtons.push(refresh);
       var card = h('div', { id: 'migratePreflight', class: 'card', style: 'margin-bottom:12px;min-width:0', dataset: { migratePreflight: '' } },
         h('div', { class: 'toolbar', style: 'flex-wrap:wrap' }, h('span', { class: 'row-title' }, '同名冲突预检'), h('span', { class: 'spacer' }), refresh),
         h('div', { id: 'migratePreflightState', role: 'status', 'aria-live': 'polite', style: 'margin-top:8px;overflow-wrap:anywhere', dataset: { status: p.status } },
@@ -9518,7 +9474,7 @@
         h('div', { class: 'muted small', style: 'margin-top:8px;overflow-wrap:anywhere' },
           '源：' + (p.source_label || '未就绪') + ' · 目标：' + (p.target_label || '未就绪') + ' · 观察时间：' + p.observed_at),
         h('div', { class: 'muted small', style: 'margin-top:8px' },
-          '仅核对同路径项目，未比较文件内容，不能据此认定内容相同。结果仅反映扫描时状态；明细勾选仅供查看，不用于复制、剪切、覆盖或删除。'));
+          '预检仅核对同路径项目，尚未比较内容。只有两端都是文件的冲突可勾选，最多 100 项；目录冲突仅供查看。执行前必须重新预览并核验内容。'));
       if (p.errors.length) card.appendChild(h('div', { class: 'small', style: 'margin-top:8px;overflow-wrap:anywhere' },
         Array.from(new Set(p.errors.map(function (code) { return reasons[code] || '部分内容未能安全核验'; }))).join('；') + '。请检查后刷新。'));
       if (!p.complete) card.appendChild(h('div', { class: 'small', style: 'margin-top:8px' },
@@ -9531,11 +9487,11 @@
             : '本次尚无可显示的冲突明细，不能据此判断没有冲突。请检查扫描提示后刷新。'));
         return;
       }
-      // This local selection is observation-only and never enters state.migrate or migrate/run.
       var selection = new Set(), order = { order: '', asc: true }, weights = [0.6, 2.8, 2.6, 2.6];
-      var page = 1, tableVersion = 0;
+      var page = 1, tableVersion = 0, previewSequence = 0, plan = null;
       var records = scan.conflicts.map(function (row) {
         return { key: JSON.stringify([row.folder, row.name]), path: row.folder + (row.name === '.' ? '' : '/' + row.name),
+          folder: row.folder, name: row.name, executable: p.status !== 'blocked' && p.source_ready && p.target_ready && row.source.type === 'file' && row.target.type === 'file',
           source_type: row.source.type === 'file' ? '文件' : '目录', target_type: row.target.type === 'file' ? '文件' : '目录',
           source_size: row.source.size, target_size: row.target.size, source_mtime: row.source.mtime, target_mtime: row.target.mtime };
       });
@@ -9545,16 +9501,200 @@
         'aria-label': '筛选已返回的冲突', style: 'min-width:0;max-width:100%;flex:1' });
       var selectionLabel = h('span', { class: 'muted small', 'aria-live': 'polite' });
       var tableHost = h('div', { style: 'min-width:0' });
+      var action = h('select', { id: 'migrateConflictAction', class: 'input', 'aria-label': '冲突操作', style: 'width:auto;min-width:120px;max-width:100%' },
+        h('option', { value: 'overwrite' }, '覆盖目标文件'), h('option', { value: 'delete_local' }, '删除源文件（可恢复）'));
+      var mode = h('select', { id: 'migrateConflictMode', class: 'input', 'aria-label': '覆盖模式', style: 'width:auto;min-width:120px;max-width:100%' },
+        h('option', { value: 'copy' }, '复制（保留源）'), h('option', { value: 'move' }, '剪切（目标核验后备份源）'));
+      var modeLabel = h('label', { for: 'migrateConflictMode', class: 'small' }, '覆盖模式');
+      var previewButton = h('button', { id: 'migrateConflictPreview', class: 'btn primary', type: 'button' }, '预览所选冲突');
+      var executeButton = h('button', { id: 'migrateConflictExecute', class: 'btn danger', type: 'button', disabled: true }, '确认执行…');
+      var planStatus = h('div', { id: 'migrateConflictStatus', role: 'status', 'aria-live': 'polite', class: 'small',
+        style: 'margin-top:8px;overflow-wrap:anywhere' });
+      var planHost = h('div', { id: 'migrateConflictPlan', style: 'min-width:0;margin-top:8px' });
       conflictsHost.appendChild(h('div', { class: 'toolbar', style: 'flex-wrap:wrap;margin-bottom:8px' },
         h('label', { for: 'migrateConflictsFilter', class: 'small' }, '相对路径'), filter, selectionLabel));
       conflictsHost.appendChild(h('div', { class: 'toolbar', style: 'flex-wrap:wrap;margin-bottom:8px' },
         h('label', { for: 'migrateConflictCompare', class: 'small' }, '对比列'), compare));
       conflictsHost.appendChild(tableHost);
+      conflictsHost.appendChild(h('div', { class: 'toolbar', style: 'flex-wrap:wrap;margin-top:12px' },
+        h('label', { for: 'migrateConflictAction', class: 'small' }, '冲突操作'), action, modeLabel, mode));
+      conflictsHost.appendChild(h('div', { class: 'small', style: 'margin-top:8px;overflow-wrap:anywhere' },
+        '覆盖前先保留旧目标的恢复备份；剪切仅在新目标写入并完整核验后，才把源文件移入恢复备份。删除源文件也只移入恢复备份，不永久删除；即使两端内容不同仍可选择删除源文件。'));
+      conflictsHost.appendChild(h('div', { class: 'toolbar', style: 'flex-wrap:wrap;margin-top:8px' },
+        h('span', { class: 'spacer' }), previewButton, executeButton));
+      conflictsHost.appendChild(planStatus); conflictsHost.appendChild(planHost);
+      function signature() { return JSON.stringify([action.value, action.value === 'overwrite' ? mode.value : 'copy', Array.from(selection).sort()]); }
+      function livePlan() { return plan && plan.signature === signature() && Date.now() < plan.expiresAt; }
+      function invalidate(message) {
+        previewSequence++; plan = null; planHost.replaceChildren();
+        planStatus.textContent = message || ''; conflictSync();
+      }
+      conflictInvalidate = function () { invalidate('选择或模式已变化，请重新预览冲突。'); };
+      conflictSync = function () {
+        if (!currentMigrate()) return;
+        var locked = busy(), deleting = action.value === 'delete_local';
+        action.disabled = locked; mode.disabled = locked || deleting;
+        modeLabel.classList.toggle('muted', deleting);
+        filter.disabled = locked; compare.disabled = locked;
+        previewButton.disabled = locked || selection.size < 1 || selection.size > 100;
+        previewButton.textContent = migration.activity && migration.activity.kind === 'preview' ? '核验内容中…' : '预览所选冲突';
+        executeButton.disabled = locked || !livePlan();
+        tableHost.querySelectorAll('input[data-conflict-key]').forEach(function (check) {
+          check.disabled = locked || check.dataset.executable !== 'true' || selection.size >= 100 && !selection.has(check.dataset.conflictKey);
+        });
+        var all = tableHost.querySelector('#migrateConflictSelect');
+        if (all) all.disabled = locked || all.dataset.empty === 'true';
+      };
+      action.addEventListener('change', function () {
+        if (!currentMigrate() || !action.isConnected || busy()) return;
+        invalidate('操作已变化，请重新预览冲突。');
+      });
+      mode.addEventListener('change', function () {
+        if (!currentMigrate() || !mode.isConnected || busy()) return;
+        invalidate('覆盖模式已变化，请重新预览冲突。');
+      });
+      previewButton.addEventListener('click', function () {
+        if (!currentMigrate() || !previewButton.isConnected || busy() || !selection.size || selection.size > 100) return;
+        var selectedRows = records.filter(function (row) { return selection.has(row.key); });
+        if (selectedRows.length !== selection.size || selectedRows.some(function (row) { return !row.executable; })) return;
+        invalidate();
+        var sequence = previewSequence, binding = signature();
+        var operation = { kind: 'preview' }; migration.activity = operation; syncLocks();
+        planStatus.textContent = '正在核验所选文件的两端内容…';
+        var payload = { action: action.value, mode: action.value === 'overwrite' ? mode.value : 'copy',
+          items: selectedRows.map(function (row) { return { folder: row.folder, name: row.name }; }) };
+        post('/api/tools/migrate/conflicts/preview', payload).then(function (data) {
+          if (!currentMigrate() || sequence !== previewSequence || binding !== signature() || migration.activity !== operation) return;
+          validatePlan(data, payload, selectedRows);
+          plan = { data: data, signature: binding, expiresAt: Date.now() + data.expires_in * 1000 };
+          drawPlan(data);
+          planStatus.textContent = '预览已核验 ' + data.count + ' 个文件，有效期 ' + data.expires_in + ' 秒；执行前将再次核验。';
+          setTimeout(function () {
+            if (currentMigrate() && plan && plan.data === data && Date.now() >= plan.expiresAt) invalidate('冲突预览已过期，请重新预览。');
+          }, data.expires_in * 1000 + 20);
+        }).catch(function (error) {
+          if (currentMigrate() && sequence === previewSequence && migration.activity === operation) {
+            plan = null; planHost.replaceChildren(); planStatus.textContent = '冲突预览失败：' + error.message + '。请检查后重试预览。';
+          }
+        }).finally(function () {
+          if (migration.activity === operation) migration.activity = null;
+          if (migration.refreshActivity) migration.refreshActivity();
+        });
+      });
+      executeButton.addEventListener('click', function () {
+        if (!currentMigrate() || !executeButton.isConnected || busy() || !livePlan()) return;
+        var chosen = plan, operation = { kind: 'confirm' }; migration.activity = operation; syncLocks();
+        confirmPlan(chosen.data).then(function (confirmed) {
+          if (migration.activity !== operation) return;
+          migration.activity = null;
+          if (!currentMigrate()) return;
+          if (!confirmed) { syncLocks(); executeButton.focus(); return; }
+          if (plan !== chosen || !livePlan()) { invalidate('确认期间预览已失效，请重新预览。'); syncLocks(); return; }
+          var id = chosen.data.plan_id;
+          operation.kind = 'conflict'; operation.job = ''; migration.activity = operation;
+          selection.clear(); invalidate('本次计划已提交；再次操作前请刷新预检并重新预览。');
+          migration.preflightHandle = ''; draw(); syncLocks();
+          post('/api/tools/migrate/conflicts/execute', { plan_id: id, confirmed: true }).then(function (data) {
+            if (migration.activity !== operation) return;
+            if (!data || typeof data.job !== 'string' || !data.job) throw new Error('任务编号未能读取，请在任务页检查本次提交');
+            operation.job = data.job;
+            if (migration.refreshActivity) migration.refreshActivity();
+          }).catch(function (error) {
+            if (migration.activity !== operation) return;
+            migration.activity = null;
+            migration.lastConflictJob = { status: 'error', error: error.message, result: { summary: '冲突处理提交失败：' + error.message } };
+            if (migration.refreshActivity) migration.refreshActivity();
+          });
+        });
+      });
       filter.addEventListener('input', function () { if (currentMigrate() && filter.isConnected) { page = 1; draw(); } });
       compare.addEventListener('change', function () {
         if (!currentMigrate() || !compare.isConnected) return;
         order.order = ''; order.asc = true; page = 1; weights = [0.6, 2.8, 2.6, 2.6]; draw();
       });
+      function validatePlan(data, requested, selectedRows) {
+        function fail() { throw new Error('服务端预览不完整或与选择不一致'); }
+        function count(value) { return Number.isSafeInteger(value) && value >= 0; }
+        function label(value) { return typeof value === 'string' && value.length > 0 && value.length <= 1024
+          && value.indexOf('/') < 0 && value.indexOf(String.fromCharCode(92)) < 0
+          && Array.from(value).every(function (ch) { var code = ch.charCodeAt(0); return code > 31 && code !== 127; }); }
+        if (!data || typeof data !== 'object' || !/^[0-9a-f]{64}$/.test(data.plan_id || '')
+          || data.action !== requested.action || data.mode !== requested.mode
+          || data.count !== selectedRows.length || data.count < 1 || data.count > 100
+          || !count(data.total_bytes) || !count(data.different) || data.different > data.count
+          || !Number.isSafeInteger(data.expires_in) || data.expires_in < 1 || data.expires_in > 300
+          || !label(data.source_label) || !label(data.target_label)
+          || typeof data.note !== 'string' || !data.note || data.note.length > 8192
+          || !Array.isArray(data.items) || data.items.length !== data.count) fail();
+        var expected = new Set(selectedRows.map(function (row) { return row.path; })), size = 0, different = 0;
+        data.items.forEach(function (row) {
+          if (!row || !expected.has(row.path) || !count(row.source_bytes) || !count(row.target_bytes) || typeof row.identical !== 'boolean') fail();
+          expected.delete(row.path); size += row.source_bytes + row.target_bytes; if (!row.identical) different++;
+        });
+        if (expected.size || size !== data.total_bytes || different !== data.different) fail();
+      }
+      function planAction(data) {
+        return data.action === 'delete_local' ? '删除源文件（移入恢复备份）'
+          : data.mode === 'move' ? '覆盖目标并剪切源文件' : '复制并覆盖目标文件';
+      }
+      function planWarnings(data) {
+        return data.action === 'delete_local'
+          ? '将把源目录中的所选文件移入同目录恢复备份，目标文件保持原状；不永久删除。'
+          : '覆盖前保留旧目标的恢复备份。' + (data.mode === 'move'
+            ? '新目标完整核验通过后，才把源文件移入恢复备份；不永久删除。' : '源文件保留。');
+      }
+      function drawPlan(data) {
+        var rows = data.items.map(function (row) {
+          return { path: row.path, source: row.source_bytes, target: row.target_bytes,
+            comparison: row.identical ? '内容相同' : '内容不同' };
+        });
+        planHost.replaceChildren(h('div', { class: 'small', style: 'overflow-wrap:anywhere;margin-bottom:8px' },
+          planAction(data) + ' · 源：' + data.source_label + ' · 目标：' + data.target_label
+          + ' · 两端合计 ' + fmtBytes(data.total_bytes) + ' · 相同 ' + (data.count - data.different) + ' 项 / 不同 ' + data.different + ' 项'));
+        if (data.action === 'delete_local' && data.different) planHost.appendChild(h('div', { class: 'error small', role: 'alert',
+          style: 'padding:12px;margin-bottom:8px;overflow-wrap:anywhere' },
+          '注意：' + data.different + ' 个源文件与目标内容不同，删除源文件会把这些不同内容移入恢复备份。目标文件不会因此补全。'));
+        planHost.appendChild(h('div', { class: 'small', style: 'margin-bottom:8px;overflow-wrap:anywhere' }, data.note));
+        drawResultTable(planHost, rows, [
+          { key: 'path', label: '相对路径' }, { key: 'source', label: '源大小', bytes: true },
+          { key: 'target', label: '目标大小', bytes: true }, { key: 'comparison', label: '内容核验' }], '冲突操作预览');
+      }
+      function confirmPlan(data) {
+        return new Promise(function (resolve) {
+          var overlay = h('div', { class: 'preview-overlay', role: 'dialog', 'aria-modal': 'true', 'aria-label': '确认冲突处理' });
+          var box = h('div', { class: 'preview-box', style: 'width:720px;max-width:100%;min-width:0' });
+          var body = h('div', { style: 'padding:12px;overflow:auto;min-height:0;overflow-wrap:anywhere' },
+            h('div', { class: 'row-title' }, planAction(data)),
+            h('div', { style: 'margin-top:8px' }, '源：' + data.source_label + ' · 目标：' + data.target_label),
+            h('div', { style: 'margin-top:8px' }, '共 ' + data.count + ' 个文件，两端合计 ' + fmtBytes(data.total_bytes)
+              + '；内容不同 ' + data.different + ' 项。'),
+            h('div', { style: 'margin-top:8px' }, planWarnings(data)),
+            h('div', { class: 'small', style: 'margin-top:8px' }, data.note));
+          if (data.action === 'delete_local' && data.different) body.appendChild(h('div', { class: 'error small', role: 'alert',
+            style: 'padding:12px;margin-top:8px' }, '注意：内容不同的 ' + data.different + ' 个源文件也将移入恢复备份，目标不会补全。'));
+          var details = h('ul', { class: 'small', style: 'padding-left:20px;margin-top:12px' });
+          data.items.forEach(function (row) { details.appendChild(h('li', null, row.path + ' · ' + (row.identical ? '内容相同' : '内容不同'))); });
+          body.appendChild(details);
+          var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
+          var accept = h('button', { class: 'btn danger', type: 'button' }, data.action === 'delete_local' ? '移入恢复备份' : '确认覆盖');
+          var closed = false, observer;
+          function close(value) {
+            if (closed) return; closed = true; if (observer) observer.disconnect(); overlay.remove();
+            if (currentMigrate() && executeButton.isConnected) executeButton.focus(); resolve(value);
+          }
+          cancel.addEventListener('click', function () { close(false); });
+          accept.addEventListener('click', function (event) { if (currentMigrate() && event.currentTarget.isConnected) close(true); });
+          overlay.addEventListener('keydown', function (event) {
+            if (event.key === 'Escape' || event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); if (event.key === 'Escape') close(false); }
+            if (event.key === 'Tab') { event.preventDefault(); (document.activeElement === cancel ? accept : cancel).focus(); }
+          });
+          box.appendChild(h('div', { class: 'preview-caption' }, '确认冲突处理')); box.appendChild(body);
+          box.appendChild(h('div', { class: 'toolbar', style: 'padding:12px;flex-wrap:wrap;justify-content:flex-end;flex-shrink:0' }, cancel, accept));
+          overlay.appendChild(box); host.appendChild(overlay); cancel.focus();
+          observer = new MutationObserver(function () { if (!currentMigrate() || !overlay.isConnected) close(false); });
+          observer.observe(host, { childList: true });
+        });
+      }
       function draw(focusKey) {
         if (!currentMigrate() || !tableHost.isConnected) return;
         var version = ++tableVersion;
@@ -9565,17 +9705,22 @@
           { key: 'source_' + field, label: '源' + fieldLabel }, { key: 'target_' + field, label: '目标' + fieldLabel }];
         var query = filter.value.trim().toLocaleLowerCase();
         var filtered = records.filter(function (row) { return !query || row.path.toLocaleLowerCase().indexOf(query) >= 0; });
-        selectionLabel.textContent = '已选 ' + selection.size + ' 条（仅供查看）';
+        selectionLabel.textContent = '已选 ' + selection.size + ' / 100 个文件';
         if (!filtered.length) { tableHost.replaceChildren(empty('当前筛选无结果（已返回 ' + records.length + ' 条），清空筛选可查看全部。')); return; }
         var sorted = sortRows(filtered, columns, order), pages = Math.max(1, Math.ceil(sorted.length / 200));
         page = Math.min(page, pages);
-        var chosen = filtered.filter(function (row) { return selection.has(row.key); }).length;
-        var select = h('input', { id: 'migrateConflictSelect', type: 'checkbox', checked: chosen === filtered.length,
-          'aria-label': '选择全部筛选结果（仅供查看）' });
-        select.indeterminate = chosen > 0 && chosen < filtered.length;
+        var eligible = filtered.filter(function (row) { return row.executable; });
+        var chosen = eligible.filter(function (row) { return selection.has(row.key); }).length;
+        var select = h('input', { id: 'migrateConflictSelect', type: 'checkbox', checked: eligible.length > 0 && chosen === eligible.length,
+          disabled: busy() || !eligible.length, dataset: { empty: String(!eligible.length) },
+          'aria-label': '选择筛选结果中的文件冲突（最多 100 项）' });
+        select.indeterminate = chosen > 0 && chosen < eligible.length;
         select.addEventListener('change', function (event) {
-          if (!active(event)) return;
-          filtered.forEach(function (row) { if (select.checked) selection.add(row.key); else selection.delete(row.key); }); draw();
+          if (!active(event) || busy()) return;
+          var proposed = new Set(selection);
+          eligible.forEach(function (row) { if (select.checked) proposed.add(row.key); else proposed.delete(row.key); });
+          if (proposed.size > 100) { planStatus.textContent = '一次最多选择 100 个文件，请先筛选或逐项选择。'; draw(); return; }
+          selection = proposed; invalidate('选择已变化，请重新预览冲突。'); draw();
         });
         var head = h('tr', null, h('th', { style: 'padding:4px' }, select)), focusButton;
         columns.slice(1).forEach(function (column) {
@@ -9589,10 +9734,13 @@
         });
         var body = h('tbody', { id: 'migrateConflictsBody' });
         sorted.slice((page - 1) * 200, page * 200).forEach(function (row) {
-          var check = h('input', { type: 'checkbox', checked: selection.has(row.key), 'aria-label': '选择冲突 ' + row.path });
+          var check = h('input', { type: 'checkbox', checked: selection.has(row.key), disabled: busy() || !row.executable || selection.size >= 100 && !selection.has(row.key),
+            title: row.executable ? '选择文件冲突' : p.status === 'blocked' ? '预检已阻断，请检查后刷新' : '目录冲突仅供查看，不能覆盖或删除',
+            dataset: { conflictKey: row.key, executable: String(row.executable) }, 'aria-label': '选择冲突 ' + row.path });
           check.addEventListener('change', function (event) {
-            if (!active(event)) return;
-            if (check.checked) selection.add(row.key); else selection.delete(row.key); draw();
+            if (!active(event) || busy() || !row.executable) return;
+            if (check.checked && selection.size < 100) selection.add(row.key); else selection.delete(row.key);
+            invalidate('选择已变化，请重新预览冲突。'); draw();
           });
           var tr = h('tr', null, h('td', { style: 'padding:4px' }, check));
           columns.slice(1).forEach(function (column) {
@@ -9618,34 +9766,84 @@
         tableHost.replaceChildren(wrap, footer);
         weights = weights.slice(); columnTools(table, footer, columns, records, weights, { menuHost: wrap });
         if (focusButton) focusButton.focus();
+        conflictSync();
       }
       draw();
     }
 
-    function showResult(job) {
-      var result = job.result || {};
-      var rows = result.results || [];
-      if (!rows.length) return;
-      var head = h('tr', null,
-        h('th', null, '文件夹'), h('th', null, '结果'),
-        h('th', { class: 'num' }, '迁移文件'), h('th', { class: 'num' }, '重复跳过'),
-        h('th', null, '错误'));
-      var body = h('tbody');
-      rows.forEach(function (row) {
-        body.appendChild(h('tr', null,
-          h('td', null, row.folder),
-          h('td', null, row.ok ? '成功' : '失败'),
-          h('td', { class: 'num' }, fmtNumber(row.moved || 0)),
-          h('td', { class: 'num' }, fmtNumber(row.duplicates || 0)),
-          h('td', { class: 'muted small' }, row.error || '-')));
+    function drawResultTable(container, records, columns, label) {
+      var order = { order: '', asc: true }, weights = columns.map(function (column) {
+        return column.key === 'path' ? 2 : column.key === 'detail' ? 3 : column.key === 'comparison' ? 1.5 : 1;
       });
-      resultHost.replaceChildren(h('div', {
-        class: 'card', style: 'margin-top:12px'
-      },
-        h('div', { class: 'row-title', style: 'margin-bottom:8px' },
-          result.summary || '迁移结果'),
-        h('div', { class: 'table-wrap' },
-          h('table', { class: 'db-table' }, h('thead', null, head), body))));
+      var tableHost = h('div', { style: 'min-width:0' }); container.appendChild(tableHost);
+      function draw(focusKey) {
+        if (!currentMigrate() || !tableHost.isConnected) return;
+        var head = h('tr'), focusButton;
+        columns.forEach(function (column) {
+          var sorted = order.order === column.key;
+          var button = h('button', { class: 'btn ghost mini', type: 'button',
+            style: 'max-width:100%;padding:3px 0;white-space:normal', onclick: function (event) {
+              if (currentMigrate() && event.currentTarget.isConnected) { cycleSort(order, column.key); draw(column.key); }
+            } }, column.label + (sorted ? order.asc ? ' ↑' : ' ↓' : ''));
+          if (column.key === focusKey) focusButton = button;
+          head.appendChild(h('th', { 'aria-sort': sorted ? order.asc ? 'ascending' : 'descending' : 'none' }, button));
+        });
+        var body = h('tbody');
+        sortRows(records, columns, order).forEach(function (row) {
+          var tr = h('tr'); columns.forEach(function (column) {
+            var text = row[column.key] == null ? '—' : column.bytes ? fmtBytes(row[column.key]) : String(row[column.key]);
+            tr.appendChild(h('td', { class: column.key === 'detail' ? 'small' : 'ellipsis', title: text,
+              style: column.key === 'detail' ? 'white-space:pre-wrap;overflow-wrap:anywhere' : '' }, text));
+          }); body.appendChild(tr);
+        });
+        var table = h('table', { class: 'db-table', 'aria-label': label, style: 'min-width:0;table-layout:fixed' }, h('thead', null, head), body);
+        var wrap = h('div', { class: 'table-wrap', style: 'min-width:0' }, table);
+        var footer = h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap' },
+          h('span', { class: 'muted small' }, '共 ' + records.length + ' 项'), h('span', { class: 'spacer' }));
+        tableHost.replaceChildren(wrap, footer); columnTools(table, footer, columns, records, weights, { menuHost: wrap });
+        if (focusButton) focusButton.focus();
+      }
+      draw();
+    }
+    function showResults() {
+      if (!currentMigrate() || !resultHost.isConnected) return;
+      resultHost.replaceChildren();
+      [['normal', migration.lastMigrationJob], ['conflict', migration.lastConflictJob]].forEach(function (entry) {
+        var job = entry[1]; if (!job) return;
+        var conflict = entry[0] === 'conflict', result = job.result || {};
+        var failed = job.status === 'error' || result.failed > 0 || result.partial || result.error;
+        var status = job.status === 'cancelled' || result.cancelled ? '已取消' : failed ? '失败' : '已完成';
+        if (result.partial) status += '（部分完成，需核对恢复回执）';
+        var card = h('div', { class: 'card', dataset: { migrateResult: entry[0] }, style: 'margin-top:12px;min-width:0' },
+          h('div', { class: 'row-title', style: 'overflow-wrap:anywhere' }, (conflict ? '冲突处理' : '普通迁移') + ' · ' + status),
+          h('div', { class: 'small', style: 'margin-top:8px;overflow-wrap:anywhere' }, result.summary || job.error || '请核对下方结果'));
+        resultHost.appendChild(card);
+        if (result.error || job.error) card.appendChild(h('div', { class: 'small', style: 'color:var(--danger);margin-top:8px;overflow-wrap:anywhere' },
+          result.error || job.error));
+        if (conflict) card.appendChild(h('div', { class: 'small', style: 'margin:8px 0;overflow-wrap:anywhere' },
+          '已完成 ' + fmtNumber(result.ok || 0) + ' / ' + fmtNumber(result.total || 0) + ' 项 · 失败 ' + fmtNumber(result.failed || 0)
+          + ' 项 · 未执行 ' + fmtNumber(result.unprocessed || 0) + ' 项。恢复回执在本页面会话中保留，刷新预检不会清除；文件留在回执所示源或目标目录。'));
+        var rows = Array.isArray(result.results) ? result.results : [];
+        if (rows.length) drawResultTable(card, rows.map(function (row) {
+          return { path: conflict ? row.path : row.folder, status: row.ok ? '已完成' : job.status === 'cancelled' || result.cancelled ? '已取消，未完成' : '失败',
+            detail: conflict ? row.error || (row.ok ? '请核对恢复回执' : '本项未完整完成，请核对原目录与恢复备份')
+              : '迁移 ' + fmtNumber(row.moved || 0) + ' 个 · 重复跳过 ' + fmtNumber(row.duplicates || 0) + ' 个' + (row.error ? '\n' + row.error : '') };
+        }), [{ key: 'path', label: conflict ? '相对路径' : '文件夹' }, { key: 'status', label: '结果' }, { key: 'detail', label: '明细' }], conflict ? '冲突处理结果' : '普通迁移结果');
+        var receipts = Array.isArray(result.receipts) ? result.receipts : [];
+        if (receipts.length) {
+          card.appendChild(h('div', { class: 'row-title', style: 'margin-top:12px;margin-bottom:8px' }, '恢复回执'));
+          drawResultTable(card, receipts.map(function (receipt) {
+            var flags = [['published', '目标已发布'], ['removed', '原文件已移入备份'], ['restored', '原文件已还原']];
+            var states = flags.filter(function (item) { return typeof receipt[item[0]] === 'boolean'; })
+              .map(function (item) { return item[1] + '：' + (receipt[item[0]] ? '是' : '否'); });
+            states.push('完整核验：' + (receipt.verified === true ? '已通过' : '未通过'));
+            states.push('状态不确定：' + (receipt.state_uncertain === true ? '是，请人工核对' : '未报告'));
+            return { path: (receipt.side === 'source' ? '源目录' : receipt.side === 'target' ? '目标目录' : '待核对') + ' · ' + receipt.path,
+              detail: '恢复备份：' + (receipt.backup || '未取得安全备份路径，请核对原目录') + '\n' + states.join('\n') };
+          }), [{ key: 'path', label: '所在端与路径' }, { key: 'detail', label: '备份与核验' }], '冲突恢复回执');
+        } else if (conflict) card.appendChild(h('div', { class: 'small', style: 'margin-top:8px' },
+          '本次尚无恢复回执。若任务提交或状态读取失败，请先在任务页核对结果，再重新预览。'));
+      });
     }
   }
 
@@ -11843,8 +12041,13 @@
   }
 
   function renderWeiboChaohua(root) {
+    if (root._chaohuaCleanup) root._chaohuaCleanup();
+    var generation = (root._chaohuaGeneration || 0) + 1;
+    root._chaohuaGeneration = generation;
+    function currentChaohua() { return root.isConnected && root._chaohuaGeneration === generation && state.route === 'weibo_chaohua'; }
     setLoading(root, '正在读取超话本地数据…');
     api('/api/weibo-chaohua').then(function (data) {
+      if (!currentChaohua()) return;
       root.replaceChildren();
       var topics = data.topics || [];
 
@@ -11864,7 +12067,15 @@
       var jobHost = h('div');
       var activeTopic = '';
       var channels = [];
-      var busy = false;
+      var busy = false, exportReady = false, historyRequest = 0;
+      var resultView = null;
+      function syncChaohua() {
+        if (!currentChaohua()) return;
+        parseBtn.disabled = busy; topicInput.disabled = busy;
+        collectBtn.disabled = busy || !channels.length;
+        exportBtn.disabled = busy || !exportReady;
+        parsedHost.querySelectorAll('input').forEach(function (node) { node.disabled = busy; });
+      }
 
       function renderChannels() {
         if (!channels.length) {
@@ -11908,7 +12119,7 @@
       var data2 = {};
 
       parseBtn.addEventListener('click', function () {
-        if (busy) return;
+        if (busy || !currentChaohua()) return;
         if (!topicInput.value.trim()) {
           toast('请输入超话链接或 ID', 'warning');
           return;
@@ -11916,9 +12127,12 @@
         busy = true;
         parseBtn.disabled = true;
         parseBtn.textContent = '解析中…';
+        exportReady = false; syncChaohua();
         post('/api/tools/weibo-chaohua/parse', { text: topicInput.value })
           .then(function (result) {
+            if (!currentChaohua()) return;
             watchJob(jobHost, result.job, function (job) {
+              if (!currentChaohua()) return;
               var outcome = job.result || {};
               data2 = outcome;
               activeTopic = outcome.topic_id || '';
@@ -11933,7 +12147,8 @@
             }, {
               cancelable: true,
               onSettled: function (job) {
-                busy = false;
+                if (!currentChaohua()) return;
+                busy = false; syncChaohua();
                 parseBtn.disabled = false;
                 parseBtn.textContent = '解析超话';
                 if (job.status === 'error') {
@@ -11942,7 +12157,8 @@
               }
             });
           }).catch(function (error) {
-            busy = false;
+            if (!currentChaohua()) return;
+            busy = false; syncChaohua();
             parseBtn.disabled = false;
             parseBtn.textContent = '解析超话';
             toast('解析失败：' + error.message, 'error');
@@ -11950,7 +12166,7 @@
       });
 
       collectBtn.addEventListener('click', function () {
-        if (busy) return;
+        if (busy || !currentChaohua()) return;
         var selected = channels.filter(function (channel) {
           return channel.checked;
         }).map(function (channel) {
@@ -11964,10 +12180,14 @@
         busy = true;
         collectBtn.disabled = true;
         collectBtn.textContent = '采集中…';
+        exportReady = false; syncChaohua();
+        if (resultView) resultView.clear('正在采集；本次结果将在任务结束后显示。');
         post('/api/tools/weibo-chaohua/collect', {
           topic_id: activeTopic, channels: selected
         }).then(function (result) {
+          if (!currentChaohua()) return;
           watchJob(jobHost, result.job, function (job) {
+            if (!currentChaohua()) return;
             var outcome = job.result || {};
             toast(outcome.summary || '采集完成',
               outcome.db_error ? 'warning' : 'success');
@@ -11975,11 +12195,18 @@
               jobHost.appendChild(h('div', { class: 'muted small' },
                 '入库失败：' + outcome.db_error));
             }
-            exportBtn.disabled = !(outcome.total > 0);
+            exportReady = outcome.total > 0;
           }, {
             cancelable: true,
             onSettled: function (job) {
-              busy = false;
+              if (!currentChaohua()) return;
+              var outcome = job.result || {};
+              busy = false; exportReady = outcome.total > 0; syncChaohua();
+              if (resultView) {
+                if (outcome.result_id) resultView.show(outcome.result_id);
+                else resultView.clear(outcome.result_error || '本次采集未生成可查看的结果；历史累计不能替代本次结果。');
+              }
+              if (outcome.result_error) jobHost.appendChild(h('div', { class: 'small', role: 'status' }, '本次结果不可用：' + outcome.result_error));
               collectBtn.disabled = false;
               collectBtn.textContent = '开始采集';
               if (job.status === 'error') {
@@ -11988,7 +12215,9 @@
             }
           });
         }).catch(function (error) {
-          busy = false;
+          if (!currentChaohua()) return;
+          busy = false; syncChaohua();
+          if (resultView) resultView.clear('采集请求未确认：' + error.message + '。请先核对任务状态。');
           collectBtn.disabled = false;
           collectBtn.textContent = '开始采集';
           toast('采集失败：' + error.message, 'error');
@@ -11996,14 +12225,14 @@
       });
 
       exportBtn.addEventListener('click', function () {
-        if (!activeTopic) return;
-        exportBtn.disabled = true;
+        if (!activeTopic || busy || !exportReady || !currentChaohua()) return;
+        busy = true; syncChaohua();
         downloadPost('/api/tools/weibo-chaohua/export',
           { topic_id: activeTopic }, '超话数据.xlsx').then(function () {
           toast('超话数据已导出', 'success');
         }).catch(function (error) {
           toast('导出失败：' + error.message, 'error');
-        }).then(function () { exportBtn.disabled = false; });
+        }).then(function () { if (currentChaohua()) { busy = false; syncChaohua(); } });
       });
 
       root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
@@ -12015,6 +12244,17 @@
           collectBtn, exportBtn,
           h('span', { style: 'flex:1' })),
         parsedHost, jobHost));
+
+      var currentResultsHost = h('div'); root.appendChild(currentResultsHost);
+      if (typeof window.createChaohuaResultsView === 'function') {
+        resultView = window.createChaohuaResultsView({ host: currentResultsHost, h: h, post: post,
+          pager: pager, statCard: statCard, fmtNumber: fmtNumber, columnTools: columnTools,
+          cycleSort: cycleSort, sortRows: sortRows, isCurrent: currentChaohua });
+        var observer = new MutationObserver(function () { if (!currentChaohua()) cleanup(); });
+        function cleanup() { observer.disconnect(); resultView.destroy(); if (root._chaohuaCleanup === cleanup) root._chaohuaCleanup = null; }
+        root._chaohuaCleanup = cleanup; observer.observe(document.body, { childList: true, subtree: true });
+      } else currentResultsHost.appendChild(h('div', { class: 'card small', role: 'status' }, '本次结果组件未加载，请刷新页面重试。'));
+      syncChaohua();
 
       if (!topics.length) {
         root.appendChild(empty(data.note || '本地暂无超话数据。'));
@@ -12049,6 +12289,7 @@
       var contentHost = h('div');
       root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
         h('div', { class: 'toolbar' },
+          h('span', { class: 'row-title' }, '历史累计'),
           h('span', { class: 'muted small' }, '超话'), select,
           h('span', { class: 'muted small', style: 'margin-left:8px' },
             '查看本地累计'),
@@ -12101,10 +12342,13 @@
       }
 
       function load() {
+        if (!currentChaohua()) return;
+        var sequence = ++historyRequest, topicId = state.chaohua.topic;
         setLoading(contentHost, '正在读取历史分析…');
         api('/api/weibo-chaohua/analysis?topic_id='
-          + encodeURIComponent(state.chaohua.topic))
+          + encodeURIComponent(topicId))
           .then(function (result) {
+            if (!currentChaohua() || sequence !== historyRequest || topicId !== state.chaohua.topic) return;
             var topic = result.topic || {};
             var lastRun = result.last_run || {};
             summary.textContent = topic.nick + '（' + topic.topic_id + '）'
@@ -12152,13 +12396,13 @@
                   num(row.max_likes), num(row.captures)];
               }, [3, 4, 5]));
           }).catch(function (error) {
-            setError(contentHost, error, load);
+            if (currentChaohua() && sequence === historyRequest) setError(contentHost, error, load);
           });
       }
 
       load();
     }).catch(function (error) {
-      setError(root, error, function () { renderWeiboChaohua(root); });
+      if (currentChaohua()) setError(root, error, function () { renderWeiboChaohua(root); });
     });
   }
 

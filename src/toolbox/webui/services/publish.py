@@ -14,7 +14,7 @@ class PublishService:
         return webui_bili_publish.overview()
 
     def precheck(self, payload: dict) -> dict:
-        return webui_bili_publish.precheck(dict(payload))
+        return webui_bili_publish.precheck(payload)
 
     def categories(self) -> dict:
         return webui_bili_publish.categories()
@@ -23,24 +23,22 @@ class PublishService:
         return webui_bili_publish.templates()
 
     def save_template(self, payload: dict) -> dict:
-        return webui_bili_publish.save_template(dict(payload))
+        return webui_bili_publish.save_template(payload)
 
     def history(self) -> dict:
         return webui_bili_publish.history()
 
     def allow_retry(self, payload: dict) -> dict:
-        return webui_bili_publish.allow_retry(dict(payload))
+        return webui_bili_publish.allow_retry(payload)
 
     def start_upload(self, payload: dict) -> dict:
         if self.jobs is None:
             raise ValueError("任务服务不可用")
-        if not payload.get("confirmed"):
-            raise ValueError("缺少投稿确认")
-        if not (payload.get("paths") or []):
-            raise ValueError("请先勾选要投稿的视频")
-        result = webui_bili_publish.precheck(dict(payload))
-        if not result["ok"]:
-            raise ValueError(result["blocking"] or "预检未通过，请先处理提示")
+        if (type(payload) is not dict or set(payload) != {"plan_id", "confirmed"}
+                or payload["confirmed"] is not True
+                or type(payload["plan_id"]) is not str or len(payload["plan_id"]) != 64
+                or any(char not in "0123456789abcdef" for char in payload["plan_id"])):
+            raise ValueError("请先预检并明确确认有效投稿计划")
         job = self.jobs.submit(
             "bili_publish",
             lambda task: self._upload_job(task, dict(payload)))
@@ -54,8 +52,14 @@ class PublishService:
             return bool(job.cancel_requested)
 
         try:
-            return webui_bili_publish.upload(
+            result = webui_bili_publish.upload(
                 payload, on_progress=progress, on_log=job.log,
                 is_cancelled=cancelled)
+            job.result = result
+            return result
         except webui_bili_publish.PublishCancelled as exc:
+            job.result = exc.result
             raise JobCancelled(str(exc)) from exc
+        except webui_bili_publish.PublishFailure as exc:
+            job.result = exc.result
+            raise ValueError(str(exc)) from exc

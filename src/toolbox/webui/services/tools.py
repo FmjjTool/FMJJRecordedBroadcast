@@ -702,6 +702,37 @@ class ToolService:
     def migrate_scan(self) -> dict:
         return webui_tools.migrate_scan()
 
+    def preview_migrate_conflicts(self, payload) -> dict:
+        from toolbox import webui_migrate_conflicts
+        if (type(payload) is not dict or not {"action", "items"}.issubset(payload)
+                or set(payload) - {"action", "items", "mode"}):
+            raise ValueError("迁移冲突预览请求格式不正确")
+        return webui_migrate_conflicts.preview(**payload)
+
+    def start_migrate_conflicts(self, payload) -> dict:
+        if self._jobs is None:
+            raise ValueError("任务服务不可用")
+        if (type(payload) is not dict or set(payload) != {"plan_id", "confirmed"}
+                or type(payload["plan_id"]) is not str or not payload["plan_id"]
+                or payload["confirmed"] is not True):
+            raise ValueError("请先预览并确认迁移冲突处理")
+        job = self._jobs.submit("migrate_conflicts",
+            lambda task: self._migrate_conflicts_job(task, payload["plan_id"]))
+        return {"job": job.id}
+
+    def _migrate_conflicts_job(self, job, plan_id) -> dict:
+        from toolbox import webui_migrate_conflicts
+        result = webui_migrate_conflicts.execute(plan_id, confirmed=True,
+            on_progress=lambda done, total, name: job.update(
+                f"正在处理迁移冲突 {done}/{total}: {name}", done / total if total else None),
+            is_cancelled=lambda: bool(job.cancel_requested))
+        job.result = result
+        if result.get("error") or result.get("failed"):
+            raise ValueError("迁移冲突未全部完成，请核对逐项状态与恢复备份回执")
+        if result.get("cancelled"):
+            raise JobCancelled("迁移冲突处理已取消，已发布内容与恢复备份保留")
+        return result
+
     def start_migrate(self, payload: dict) -> dict:
         if self._jobs is None:
             raise ValueError("任务服务不可用")

@@ -11,6 +11,8 @@
   topic_snapshots 每次采集的超话头部快照（今日签到/分类排名/帖子数/粉丝数）
 
 写入策略：帖子 upsert（不改 first_seen），每次采集追加一条互动指标与超话快照。
+唯一 writer/schema owner 为本模块；Web 只读入口不调用旧 _connect/db_path，
+由 weibo_chaohua_readonly 以持柄主库的有界内存副本提供，无初始化或迁移。
 """
 
 from __future__ import annotations
@@ -293,6 +295,119 @@ def load_analysis(topic_id: str, days: int = 90) -> dict:
         "growth": [dict(row) for row in growth],
         "db_path": str(db_path()),
     }
+
+
+def _readonly_schema(conn):
+    required = {
+        "topics": {"topic_id", "nick", "desc", "post_count_str",
+                   "fans_label", "fans_str", "url", "last_seen"},
+        "runs": {"run_id", "topic_id", "started_at", "finished_at",
+                 "channels", "raw_total", "unique_total", "new_posts", "status"},
+        "posts": {"topic_id", "post_id", "author", "dt", "text",
+                  "last_likes", "last_comments", "last_reposts", "url",
+                  "first_seen", "last_seen"},
+        "post_metrics": {"id", "topic_id", "post_id", "likes"},
+        "topic_snapshots": {"id", "topic_id", "captured_at", "checkin_text",
+                            "category_text", "post_count_str", "fans_label", "fans_str"},
+    }
+    from .weibo_chaohua_readonly import ChaohuaReadError
+    for table, columns in required.items():
+        row = conn.execute(
+            "SELECT type, sql FROM sqlite_master WHERE name=?", (table,)).fetchone()
+        if (row is None or row["type"] != "table"
+                or not str(row["sql"] or "").lstrip().upper().startswith("CREATE TABLE")):
+            raise ChaohuaReadError("超话数据库结构不支持，只读入口不会初始化或迁移")
+        # The table names are module-owned constants, never request input.
+        present = {item["name"] for item in conn.execute(
+            'PRAGMA table_info("' + table + '")')}
+        if not columns <= present:
+            raise ChaohuaReadError("超话数据库结构不支持，只读入口不会初始化或迁移")
+
+
+def load_topics_readonly(limit=500):
+    """Existing-topic choices only; strict cap and stable whole-store order."""
+    if type(limit) is not int or not 1 <= limit <= 500:
+        raise ValueError("超话列表数量无效")
+    from .weibo_chaohua_readonly import read_database
+    with read_database() as conn:
+        if conn is None:
+            return {"rows": [], "total": 0, "truncated": False}
+        _readonly_schema(conn)
+        total = conn.execute("SELECT COUNT(*) FROM topics").fetchone()[0]
+        rows = conn.execute(
+            "SELECT substr(topic_id,1,128) AS topic_id, substr(nick,1,300) AS nick,"
+            " substr(post_count_str,1,100) AS post_count_str,"
+            " substr(fans_label,1,100) AS fans_label, substr(fans_str,1,100) AS fans_str,"
+            " last_seen, substr(url,1,2048) AS url FROM topics"
+            " ORDER BY last_seen IS NULL, last_seen DESC, topic_id ASC LIMIT ?", (limit,)).fetchall()
+        return {"rows": [dict(row) for row in rows], "total": int(total),
+                "truncated": total > limit}
+
+
+def load_analysis_readonly(topic_id, days=90):
+    """Same historical metrics as load_analysis, with no write/path DTO."""
+    import re
+    if (type(topic_id) is not str
+            or re.fullmatch(r"10080[0-9a-fA-F]{10,64}", topic_id) is None
+            or type(days) is not int or not 1 <= days <= 366):
+        raise ValueError("超话历史分析参数无效")
+    from .weibo_chaohua_readonly import read_database
+    with read_database() as conn:
+        if conn is None:
+            return {"topic": None}
+        _readonly_schema(conn)
+        topic = conn.execute(
+            'SELECT topic_id, substr(nick,1,300) AS nick, substr("desc",1,200) AS "desc",'
+            " substr(url,1,2048) AS url FROM topics WHERE topic_id=?", (topic_id,)).fetchone()
+        if topic is None:
+            return {"topic": None}
+        total_posts = conn.execute(
+            "SELECT COUNT(*) FROM posts WHERE topic_id=?", (topic_id,)).fetchone()[0]
+        total_runs = conn.execute(
+            "SELECT COUNT(*) FROM runs WHERE topic_id=?", (topic_id,)).fetchone()[0]
+        span = conn.execute(
+            "SELECT MIN(first_seen), MAX(last_seen) FROM posts WHERE topic_id=?",
+            (topic_id,)).fetchone()
+        runs = conn.execute(
+            "SELECT run_id, started_at, finished_at, substr(channels,1,8192) AS channels,"
+            " raw_total, unique_total, new_posts, substr(status,1,100) AS status"
+            " FROM runs WHERE topic_id=? ORDER BY run_id DESC LIMIT 20", (topic_id,)).fetchall()
+        snapshots = conn.execute(
+            "SELECT captured_at, substr(checkin_text,1,300) AS checkin_text,"
+            " substr(category_text,1,300) AS category_text,"
+            " substr(post_count_str,1,100) AS post_count_str,"
+            " substr(fans_label,1,100) AS fans_label, substr(fans_str,1,100) AS fans_str"
+            " FROM topic_snapshots WHERE topic_id=?"
+            " ORDER BY captured_at DESC, id DESC LIMIT 60", (topic_id,)).fetchall()[::-1]
+        daily = conn.execute(
+            "SELECT date(first_seen,'unixepoch','+8 hours') AS day, COUNT(*) AS count"
+            " FROM posts WHERE topic_id=? AND first_seen>=? GROUP BY day ORDER BY day",
+            (topic_id, time.time() - days * 86400)).fetchall()
+        top = conn.execute(
+            "SELECT substr(author,1,300) AS author, substr(dt,1,32) AS dt,"
+            " substr(text,1,120) AS text, last_likes, last_comments, last_reposts,"
+            " substr(url,1,2048) AS url FROM posts WHERE topic_id=?"
+            " ORDER BY last_likes DESC, post_id ASC LIMIT 10", (topic_id,)).fetchall()
+        growth = conn.execute(
+            "SELECT substr(p.author,1,300) AS author, substr(p.dt,1,32) AS dt,"
+            " substr(p.text,1,120) AS text, p.last_likes, MIN(m.likes) AS min_likes,"
+            " MAX(m.likes) AS max_likes, COUNT(m.id) AS captures"
+            " FROM posts p JOIN post_metrics m"
+            " ON m.topic_id=p.topic_id AND m.post_id=p.post_id"
+            " WHERE p.topic_id=? GROUP BY p.topic_id,p.post_id"
+            " HAVING COUNT(m.id)>=2 AND MAX(m.likes)>MIN(m.likes)"
+            " ORDER BY (MAX(m.likes)-MIN(m.likes)) DESC,p.post_id ASC LIMIT 10",
+            (topic_id,)).fetchall()
+        return {
+            "topic": dict(topic), "total_posts": int(total_posts),
+            "total_runs": int(total_runs), "first_seen": span[0], "last_seen": span[1],
+            "last_run": dict(runs[0]) if runs else None,
+            "runs": [dict(row) for row in runs],
+            "snapshots": [dict(row) for row in snapshots],
+            "daily_new": [(row["day"], int(row["count"])) for row in daily],
+            "top_posts": [dict(row) for row in top],
+            "growth": [dict(row) for row in growth],
+        }
 
 
 def format_history(result: dict) -> str:

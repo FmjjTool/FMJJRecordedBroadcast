@@ -6,42 +6,43 @@
 
 from __future__ import annotations
 
-import sqlite3
-from datetime import datetime
+import hashlib
+import json
+import re
+import secrets
+import threading
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import MappingProxyType
 
 from platforms import weibo_chaohua_store as chs
+from .output_privacy import clean_text, json_bytes, public_payload
+
+_CST = timezone(timedelta(hours=8))
 
 
 def _ts(value) -> str:
     try:
-        return datetime.fromtimestamp(float(value)).strftime("%Y-%m-%d %H:%M:%S")
-    except (TypeError, ValueError, OSError):
+        return datetime.fromtimestamp(float(value), _CST).strftime("%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError, OverflowError, OSError):
         return ""
 
 
-def _connect_readonly():
-    path = chs.db_path()
-    if not path.is_file():
-        return None
-    conn = sqlite3.connect(str(path), timeout=10)
-    conn.row_factory = sqlite3.Row
-    return conn
+def _page_url(value):
+    if (type(value) is str and re.fullmatch(
+            r"https://(?:www\.)?weibo\.com/[A-Za-z0-9_/-]{1,300}", value) is not None):
+        return value
+    return ""
 
 
 def overview() -> dict:
-    conn = _connect_readonly()
-    if conn is None:
+    stored = chs.load_topics_readonly()
+    if not stored["total"]:
         return {"topics": [], "total": 0,
                 "note": "本地暂无超话数据库。桌面端完成一次采集后入库，刷新本页即可查看。"}
-    try:
-        rows = conn.execute(
-            "SELECT topic_id, nick, post_count_str, fans_label, fans_str,"
-            " last_seen, url FROM topics ORDER BY last_seen DESC").fetchall()
-    except sqlite3.Error:
-        rows = []
-    finally:
-        conn.close()
     topics = [{
         "topic_id": row["topic_id"],
         "nick": row["nick"] or row["topic_id"],
@@ -49,28 +50,26 @@ def overview() -> dict:
         "fans": (f'{row["fans_label"] or ""}{row["fans_str"] or ""}'.strip()
                  or "-"),
         "last_seen": _ts(row["last_seen"]),
-        "url": row["url"] or "",
-    } for row in rows]
-    return {"topics": topics, "total": len(topics),
-            "note": "只读：展示本地累计数据；解析超话与采集仍在桌面端。"}
+        "url": _page_url(row["url"]),
+    } for row in stored["rows"]]
+    return _response({"topics": topics, "total": stored["total"],
+                      "truncated": stored["truncated"],
+                      "note": "历史累计只读展示；本次采集明细与统计通过独立结果快照查看。"})
 
 
 def analysis(topic_id: str) -> dict:
-    topic_id = str(topic_id or "").strip()
-    if not topic_id:
-        raise ValueError("缺少超话 ID")
-    known = {item["topic_id"] for item in overview()["topics"]}
-    if topic_id not in known:
+    _topic_id(topic_id)
+    result = chs.load_analysis_readonly(topic_id)
+    if not result.get("topic"):
         raise ValueError("未找到该超话的本地记录")
-    result = chs.load_analysis(topic_id)
     topic = result.get("topic") or {}
     last_run = result.get("last_run") or {}
-    return {
+    return _response({
         "topic": {
             "topic_id": topic.get("topic_id") or topic_id,
             "nick": topic.get("nick") or topic_id,
             "desc": str(topic.get("desc") or "")[:200],
-            "url": topic.get("url") or "",
+            "url": _page_url(topic.get("url")),
         },
         "total_posts": result.get("total_posts") or 0,
         "total_runs": result.get("total_runs") or 0,
@@ -107,7 +106,7 @@ def analysis(topic_id: str) -> dict:
             "likes": row.get("last_likes"),
             "comments": row.get("last_comments"),
             "reposts": row.get("last_reposts"),
-            "url": row.get("url") or "",
+            "url": _page_url(row.get("url")),
         } for row in result.get("top_posts") or []],
         "growth": [{
             "author": row.get("author") or "-",
@@ -117,10 +116,248 @@ def analysis(topic_id: str) -> dict:
             "max_likes": row.get("max_likes"),
             "captures": row.get("captures"),
         } for row in result.get("growth") or []],
-    }
+    })
 
 
 _CACHE: dict[str, dict] = {}
+_RESULT_LOCK = threading.RLock()
+_RESULTS = OrderedDict()
+_RESULT_SECONDS = 3600
+_MAX_RESULT_BYTES = 8 * 1024 * 1024
+_MAX_CACHED_BYTES = 16 * 1024 * 1024
+_MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+_RESULT_SORTS = ("dt", "channel", "author", "likes", "comments", "reposts",
+                 "pics", "region", "source", "text")
+_RESULT_COLUMNS = [
+    {"key": key, "label": label} for key, label in (
+        ("dt", "时间"), ("channel", "频道"), ("author", "作者"),
+        ("likes", "赞"), ("comments", "评论"), ("reposts", "转发"),
+        ("pics", "图片"), ("region", "地区"), ("source", "设备"), ("text", "正文"))]
+
+
+@dataclass(frozen=True)
+class _ResultSnapshot:
+    result_id: str
+    topic_id: str
+    nick: str
+    captured_at: str
+    deadline: float
+    rows: tuple
+    channels: tuple
+    statistics_json: str
+    input_bytes: int
+    saved: bool
+    stopped: bool
+    run_id: int | None
+
+
+def _topic_id(value):
+    if type(value) is not str or re.fullmatch(r"10080[0-9a-fA-F]{10,64}", value) is None:
+        raise ValueError("超话 ID 格式无效")
+    return value
+
+
+def _response(value):
+    cleaned = public_payload(value)
+    data = json_bytes(cleaned)
+    if len(data) > _MAX_RESPONSE_BYTES:
+        raise ValueError("超话结果超过响应预算，请缩小分页数量")
+    return cleaned
+
+
+def _text(value, limit):
+    if type(value) is not str or len(value) > limit:
+        raise ValueError("超话本次结果字段格式或大小无效")
+    try:
+        if len(value.encode("utf-8")) > 65536:
+            raise ValueError("超话本次结果字段超过文本预算")
+    except UnicodeError:
+        raise ValueError("超话本次结果文本编码无效") from None
+    return clean_text(value)
+
+
+def _integer(value):
+    if type(value) is not int or not 0 <= value <= 2**53 - 1:
+        raise ValueError("超话本次结果计数字段无效")
+    return value
+
+
+def _prune_results(now):
+    for key in tuple(_RESULTS):
+        if _RESULTS[key].deadline <= now:
+            del _RESULTS[key]
+
+
+def _remember_result(topic_id, info, data, db_result, stopped):
+    """Freeze this crawl only; never query or merge historical post rows.
+
+    Rows follow the desktop detail view's per-channel occurrence semantics.
+    build_summary remains the sole statistics implementation: global metrics
+    use the first occurrence of each post ID; channel metrics keep occurrences.
+    """
+    _topic_id(topic_id)
+    if (type(data) is not dict or len(data) > 32 or type(info) is not dict
+            or sum(len(posts) if type(posts) is list else 5001
+                   for posts in data.values()) > 5000):
+        raise ValueError("超话本次结果超过 32 个频道或 5000 条原始记录预算")
+    result_id = secrets.token_hex(16)
+    rows, normalized, total_bytes, channel_names = [], {}, 0, set()
+    for channel_index, (name, posts) in enumerate(data.items()):
+        channel = _text(name, 200)
+        if not channel or channel in channel_names or type(posts) is not list:
+            raise ValueError("超话本次结果频道无效或脱敏后重名")
+        channel_names.add(channel)
+        normalized[channel] = []
+        for index, post in enumerate(posts):
+            if type(post) is not dict:
+                raise ValueError("超话本次结果帖子格式无效")
+            post_id = post.get("id")
+            if type(post_id) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", post_id) is None:
+                raise ValueError("超话本次结果帖子 ID 无效")
+            dt = post.get("dt")
+            if dt is not None:
+                if type(dt) is not datetime:
+                    raise ValueError("超话本次结果时间无效")
+                if dt.tzinfo is not None:
+                    dt = dt.astimezone(_CST).replace(tzinfo=None)
+                dt = dt.replace(microsecond=0)
+            item = {"id": post_id, "channel": channel,
+                    "dt": dt.isoformat(sep=" ", timespec="seconds") if dt else "",
+                    "author": _text(post.get("author", ""), 300),
+                    "text": _text(post.get("text", ""), 32767),
+                    "source": _text(post.get("source", ""), 300),
+                    "region": _text(post.get("region", ""), 300),
+                    "url": _text(post.get("url", ""), 2048)}
+            for field in ("likes", "comments", "reposts", "pics"):
+                item[field] = _integer(post.get(field, 0))
+            # Public links are display-only and must be platform page links.
+            item["url"] = _page_url(item["url"])
+            normalized[channel].append(dict(item, dt=dt))
+            item["row_id"] = hashlib.sha256(
+                f"{result_id}:{channel_index}:{index}:{post_id}".encode("ascii")).hexdigest()[:32]
+            # Charge original public fields before redaction; repeated hidden
+            # values must not evade the aggregate input/memory admission cap.
+            total_bytes += (sum(len(post.get(field, "").encode("utf-8"))
+                                for field in ("author", "text", "source", "region", "url"))
+                            + len(name.encode("utf-8")) + 256)
+            if total_bytes > _MAX_RESULT_BYTES:
+                raise ValueError("超话本次结果超过 8 MiB 文本预算")
+            rows.append(MappingProxyType(item))
+    summary = _wch().build_summary(normalized)
+    statistics = {
+        "unique": summary["unique"], "raw_total": summary["raw_total"],
+        "channels": summary["channels"],
+        "authors_top": [{"author": name, "count": count}
+                        for name, count in summary["authors_top"]],
+        "likes_top": [{"author": name, "likes": likes, "max_likes": maximum}
+                      for name, likes, maximum in summary["likes_top"]],
+        "months": [{"month": month, "count": row["count"], "likes": row["likes"],
+                    "avg_likes": row["likes"] / row["count"], "max_likes": row["max"]}
+                   for month, row in summary["months"][-12:]],
+        "sources_top": [{"name": name, "count": count} for name, count in summary["sources_top"]],
+        "regions_top": [{"name": name, "count": count} for name, count in summary["regions_top"]],
+        "hours": [{"hour": hour, "count": count} for hour, count in enumerate(summary["hours"])],
+        "weekdays": [{"day": day, "label": _wch().WEEKDAY_NAMES[day], "count": count}
+                     for day, count in enumerate(summary["weekdays"])],
+    }
+    statistics_json = json.dumps(_response(statistics), ensure_ascii=False, allow_nan=False)
+    snapshot = _ResultSnapshot(
+        result_id, topic_id, _text(info.get("nick") or topic_id, 300),
+        _ts(time.time()), time.monotonic() + _RESULT_SECONDS, tuple(rows),
+        tuple((name, len(posts)) for name, posts in normalized.items()),
+        statistics_json, total_bytes, not bool(db_result.get("error")), bool(stopped),
+        db_result.get("run_id") if type(db_result.get("run_id")) is int else None)
+    with _RESULT_LOCK:
+        _prune_results(time.monotonic())
+        while _RESULTS and (len(_RESULTS) >= 8 or
+                sum(item.input_bytes for item in _RESULTS.values()) + total_bytes > _MAX_CACHED_BYTES):
+            _RESULTS.popitem(last=False)
+        _RESULTS[snapshot.result_id] = snapshot
+    return snapshot.result_id
+
+
+def _result_request(payload, allowed):
+    if type(payload) is not dict or set(payload) - allowed:
+        raise ValueError("超话结果查询含未知参数或格式无效")
+    result_id = payload.get("result_id")
+    if type(result_id) is not str or re.fullmatch(r"[a-f0-9]{32}", result_id) is None:
+        raise ValueError("请选择已完成采集的本次结果")
+    with _RESULT_LOCK:
+        _prune_results(time.monotonic())
+        snapshot = _RESULTS.get(result_id)
+    if snapshot is None:
+        raise ValueError("本次结果已过期、被容量回收或服务已重启，请重新采集")
+    return snapshot
+
+
+def _post_dto(row, full=False):
+    result = {key: value for key, value in row.items() if key != "id"}
+    if not full:
+        result["text"] = row["text"][:2000]
+    result["text_truncated"] = not full and len(row["text"]) > 2000
+    result["text_length"] = len(row["text"])
+    return result
+
+
+def result(payload):
+    """Filter/sort the complete immutable current-run result, then paginate."""
+    snapshot = _result_request(payload, {
+        "result_id", "channel", "keyword", "page", "page_size", "sort", "direction"})
+    channel, keyword = payload.get("channel", ""), payload.get("keyword", "")
+    page, page_size = payload.get("page", 1), payload.get("page_size", 50)
+    sort, direction = payload.get("sort", "dt"), payload.get("direction", "desc")
+    if (type(channel) is not str or len(channel) > 200
+            or channel and channel not in dict(snapshot.channels)
+            or type(keyword) is not str or len(keyword) > 128
+            or any(ord(char) < 32 for char in keyword)
+            or type(page) is not int or not 1 <= page <= 10000
+            or type(page_size) is not int or not 1 <= page_size <= 100
+            or type(sort) is not str or sort not in _RESULT_SORTS
+            or type(direction) is not str or direction not in {"asc", "desc"}):
+        raise ValueError("超话结果筛选、排序或分页参数无效")
+    keyword = keyword.strip()
+    literal = keyword.casefold()
+    rows = [row for row in snapshot.rows
+            if (not channel or row["channel"] == channel) and
+            (not literal or literal in (row["author"] + " " + row["text"]).casefold())]
+    rows.sort(key=lambda row: row["row_id"])
+    filled = [row for row in rows if row[sort] != ""]
+    empty = [row for row in rows if row[sort] == ""]
+    filled.sort(key=lambda row: row[sort].casefold() if type(row[sort]) is str else row[sort],
+                reverse=direction == "desc")
+    rows = filled + empty
+    start = (page - 1) * page_size
+    statistics = json.loads(snapshot.statistics_json)
+    return _response({
+        "result_id": snapshot.result_id, "topic_id": snapshot.topic_id,
+        "nick": snapshot.nick, "captured_at": snapshot.captured_at,
+        "expires_in": max(0, int(snapshot.deadline - time.monotonic())),
+        "saved": snapshot.saved, "stopped": snapshot.stopped, "run_id": snapshot.run_id,
+        "raw_total": len(snapshot.rows), "unique_total": statistics["unique"],
+        "total": len(rows), "page": page, "page_size": page_size,
+        "pages": (len(rows) + page_size - 1) // page_size,
+        "sort": sort, "direction": direction, "channel": channel, "keyword": keyword,
+        "columns": _RESULT_COLUMNS,
+        "channels": [{"name": name, "count": count} for name, count in snapshot.channels],
+        "items": [_post_dto(row) for row in rows[start:start + page_size]],
+        "statistics": statistics,
+        "detail_scope": "本次采集的频道原始记录；同一帖子出现在不同频道时分别展示。筛选只影响明细。",
+        "statistics_scope": "统计针对本次完整结果，不混历史；全局按帖子 ID 去重并保留首次频道，频道统计保留原始记录。月份展示最近 12 个有记录月份。",
+        "note": "正文支持作者/正文的字面关键词搜索；表格正文预览最多 2000 字，可打开详情查看完整脱敏正文。结果仅内存保留最多 1 小时，容量回收或服务重启后需重新采集。",
+    })
+
+
+def result_post(payload):
+    """One public field whitelist row, bound to exactly one result identity."""
+    snapshot = _result_request(payload, {"result_id", "row_id"})
+    row_id = payload.get("row_id")
+    if type(row_id) is not str or re.fullmatch(r"[a-f0-9]{32}", row_id) is None:
+        raise ValueError("帖子明细标识无效")
+    for row in snapshot.rows:
+        if row["row_id"] == row_id:
+            return _response({"result_id": snapshot.result_id,
+                              "topic_id": snapshot.topic_id, "item": _post_dto(row, full=True)})
+    raise ValueError("本次结果中不存在该帖子明细")
 
 
 def _wch():
@@ -202,14 +439,21 @@ def collect(payload: dict, on_log=None, is_cancelled=None) -> dict:
     try:
         db_result = chs.save_crawl(info, data, started, time.time(),
                                    status="stopped" if stopped else "done")
-    except Exception as exc:  # noqa: BLE001 - 入库失败不影响本次结果
-        db_result = {"error": str(exc)}
-        log(f"入库失败：{exc}")
+    except Exception:  # 入库失败不影响本次结果，不暴露路径或数据库原始异常。
+        db_result = {"error": "本次采集入库失败；本次内存结果仍可查看"}
+        log(db_result["error"])
 
     _CACHE[topic_id] = {"info": info, "data": data}
     merged = wch.merge_posts(data)
     channel_counts = [{"name": name, "count": len(posts)}
                       for name, posts in (data or {}).items()]
+    result_id, result_error = "", ""
+    try:
+        result_id = _remember_result(topic_id, info, data, db_result, stopped)
+    except ValueError as error:
+        result_error = str(error)
+    except Exception:
+        result_error = "本次结果未能生成安全的只读快照；历史数据不作为本次结果展示"
     summary = (f"采集完成：{len(merged)} 条（{len(selected)} 个频道）"
                if not stopped else f"已停止：{len(merged)} 条")
     return {
@@ -219,6 +463,9 @@ def collect(payload: dict, on_log=None, is_cancelled=None) -> dict:
         "channels": channel_counts,
         "saved": not (db_result or {}).get("error"),
         "db_error": str((db_result or {}).get("error") or ""),
+        "run_id": db_result.get("run_id") if type(db_result.get("run_id")) is int else None,
+        "result_id": result_id,
+        "result_error": result_error,
         "stopped": stopped,
         "summary": summary,
     }

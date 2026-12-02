@@ -1,5 +1,6 @@
 """B站创作中心 UPOS 分片上传与可配置投稿。网页内部接口可能随站点变更。"""
 import base64
+from io import BytesIO
 import hashlib
 import json
 import math
@@ -17,6 +18,9 @@ from contextlib import contextmanager, ExitStack
 from urllib.parse import parse_qsl, urlparse
 
 import requests
+
+from .bili_upload_http import Budget as UploadBudget, Session as UploadSession, UploadHTTPError, target as _http_target
+from .bili_upload_history import UploadHistory as _UploadHistory, HistoryError
 
 from toolbox.date_folders import (
     DATE_RANGE_SEP, date_folder_range, format_date_range, split_date_range,
@@ -306,6 +310,11 @@ class UploadNodeError(UploadError):
     """单个 CDN 节点不可用（域名不通、连不上、初始化被拒）；还没传任何分片，可换节点重试。"""
 
 
+class UploadUncertainError(UploadError):
+    """An external write may have completed; automatic replay is forbidden."""
+    state = 'uncertain'
+
+
 def _failure_reason(error):
     """把 requests 异常翻成一句能直接定位的失败原因。"""
     text = str(error)
@@ -325,51 +334,25 @@ def _failure_reason(error):
     return type(error).__name__
 
 
-class UploadHistory:
-    """已投稿与响应不明的任务不能再次自动提交，避免重复发布。"""
-    def __init__(self, path=None):
-        if path is None:
-            from toolbox.config_manager import get_config_dir
-            path = get_config_dir() / "bili_upload.db"
-        self.path = str(path)
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        with self.connect() as db:
-            db.execute("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, state TEXT, data TEXT)")
-
+class UploadHistory(_UploadHistory):
+    """Compatibility owner; validation errors retain the upload error contract."""
     @contextmanager
-    def connect(self):
-        db = sqlite3.connect(self.path, timeout=15)
-        db.execute("PRAGMA synchronous=FULL")
+    def connect(self, **kwargs):
         try:
-            yield db
-            db.commit()
-        except Exception:
-            db.rollback()
-            raise
-        finally:
-            db.close()
+            with super().connect(**kwargs) as db:
+                yield db
+        except HistoryError as exc:
+            error = UploadError(str(exc))
+            if hasattr(exc, 'receipt'):error.receipt = dict(exc.receipt)
+            raise error from None
 
-    def claim(self, key, data):
-        with self.connect() as db:
-            db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT state, data FROM jobs WHERE id=?", (key,)).fetchone()
-            if row and row[0] in ("uploading", "submitting", "uncertain", "published"):
-                raise UploadError(f"任务状态为 {row[0]}，请先在投稿管理核对；已拦截重复投稿")
-            previous = json.loads(row[1]) if row else {}
-            data["videos"] = previous.get("videos", [])
-            db.execute("INSERT OR REPLACE INTO jobs VALUES (?, ?, ?)",
-                       (key, "uploading", json.dumps(data, ensure_ascii=False)))
-        return data
+    def claim(self, key, data, **kwargs):
+        try:return super().claim(key, data, **kwargs)
+        except HistoryError as exc:raise UploadError(str(exc)) from None
 
     def save(self, key, state, data):
-        with self.connect() as db:
-            db.execute("UPDATE jobs SET state=?, data=? WHERE id=?",
-                       (state, json.dumps(data, ensure_ascii=False), key))
-
-    def recent(self):
-        with self.connect() as db:
-            return [(key, state, json.loads(data)) for key, state, data in
-                    db.execute("SELECT id,state,data FROM jobs ORDER BY rowid DESC LIMIT 30")]
+        try:return super().save(key, state, data)
+        except HistoryError as exc:raise UploadError(str(exc)) from None
 
 
 class BiliUploader:
@@ -380,16 +363,27 @@ class BiliUploader:
             cookie = get_cookie("bilibili")
         from http.cookies import SimpleCookie
         parsed = SimpleCookie()
-        parsed.load(cookie or "")
+        if (type(cookie) is not str or len(cookie) > 16384
+                or any(ord(char) < 32 or ord(char) == 127 or 0xD800 <= ord(char) <= 0xDFFF for char in cookie)):
+            raise UploadError('账户认证状态无效或超过大小预算，请在统一账户管理中核对')
+        try:
+            parsed.load(cookie)
+        except Exception:
+            raise UploadError('账户认证状态无法安全解析，请在统一账户管理中核对') from None
         if "SESSDATA" not in parsed or "bili_jct" not in parsed:
             raise UploadError("请先在 Cookie 管理登录 B站并启用 Cookie，需要 SESSDATA 与 bili_jct")
         self.csrf = parsed["bili_jct"].value
+        if not 0 < len(self.csrf) <= 256 or any(ord(char) <= 32 or ord(char) >= 127 for char in self.csrf):
+            raise UploadError('账户认证状态缺少有效请求校验值，请在统一账户管理中核对')
         self.auth_identity = cookie_identity(cookie)
-        self.member = requests.Session()
+        self.cancel = cancel or threading.Event()
+        self._budget = UploadBudget(self._check_cancel)
+        self.member = UploadSession('member', self._budget)
         self.member.headers.update({"Cookie": cookie, "User-Agent": "Mozilla/5.0",
                                     "Referer": UPLOAD_PAGE, "Origin": "https://member.bilibili.com"})
         # UPOS 客户端只携带一次性上传授权，绝不转发账号 Cookie。
-        self.upos = requests.Session()
+        self.upos = UploadSession('upos', self._budget)
+        self.probe = UploadSession('probe', self._budget)
         # 上传节点一律直连：环境代理（HTTP_PROXY/HTTPS_PROXY）常让分片 PUT 连不上，
         # 且失败时只剩一句“网络错误”，很难判断是代理还是节点的问题。
         self.upos.trust_env = False
@@ -398,10 +392,12 @@ class BiliUploader:
         self.cancel = cancel or threading.Event()
         self.progress = on_progress or (lambda done, total, text: None)
         self.history = history or UploadHistory()
+        self.task_key, self.task_state = '', ''
 
     def close(self):
         self.member.close()
         self.upos.close()
+        self.probe.close()
 
     def _check_cancel(self):
         if self.cancel.is_set():
@@ -415,60 +411,98 @@ class BiliUploader:
         self._check_cancel()
         try:
             response = session.request(method, url, timeout=(15, 120), allow_redirects=False, **kwargs)
+        except UploadHTTPError as error:
+            if error.uncertain:
+                raise UploadUncertainError('外部上传请求结果不明；已停止自动重发，请核对任务状态') from None
+            if node and method == 'GET':
+                raise UploadNodeError('节点连接或响应未完整完成') from None
+            raise UploadError('投稿连接或响应未完整完成，请核对任务状态') from None
         except requests.RequestException as error:
             reason = _failure_reason(error)
             if node:
                 raise UploadNodeError(f"节点请求失败（{reason}）") from error
             raise UploadError(f"网络请求失败或超时（{reason}），请重试/检查任务状态") from error
-        if node and response.status_code >= 400:
+        if node and method == 'GET' and response.status_code >= 400:
             raise UploadNodeError(f"节点返回 HTTP {response.status_code}")
         if response.status_code == 412:
             raise UploadError("B站返回 412 风控；请在官方投稿页面检查登录和验证后重试")
+        if response.status_code >= 500 and method != 'GET':
+            raise UploadUncertainError('外部写入返回服务端错误，结果不明；已停止自动重发')
         if response.status_code >= 400 or 300 <= response.status_code < 400:
             raise UploadError(f"接口返回 HTTP {response.status_code}")
         try:
             data = response.json()
         except ValueError as error:
+            if method != 'GET':
+                raise UploadUncertainError('外部请求响应无效，结果不明；已停止自动重发') from None
             if node:
                 raise UploadNodeError("节点未返回 JSON") from error
             raise UploadError("接口未返回 JSON，可能需要网页登录验证") from error
-        if not isinstance(data, dict):
+        if type(data) is not dict:
+            if method != 'GET':
+                raise UploadUncertainError('外部请求响应结构无效，结果不明；已停止自动重发')
             raise UploadError("接口响应结构发生变化")
         return data
 
     @staticmethod
     def _require_ok(data):
-        if data.get("code") != 0:
-            raise UploadError(f"B站接口错误 {data.get('code')}：{data.get('message') or '请求被拒绝'}")
-        return data.get("data") or {}
+        if type(data.get("code")) is not int or data['code'] != 0:
+            raise UploadError('B站接口拒绝请求或响应状态无效')
+        result = data.get('data')
+        if type(result) is not dict:
+            raise UploadError('B站接口数据结构无效')
+        return result
 
     def check_account(self):
         data = self._require_ok(self._json(self.member, "GET", "https://api.bilibili.com/x/web-interface/nav"))
-        if not data.get("isLogin"):
+        if data.get('isLogin') is not True:
             raise UploadError("B站登录已失效，请重新登录")
-        return {"mid": data["mid"], "name": data.get("uname") or str(data["mid"])}
+        mid, name = data.get('mid'), data.get('uname')
+        if (type(mid) is not int or not 0 < mid < 2**63
+                or name is not None and (type(name) is not str or len(name) > 128
+                    or any(ord(char) < 32 or 127 <= ord(char) <= 159
+                           or 0xD800 <= ord(char) <= 0xDFFF for char in name))):
+            raise UploadError('账号验证响应结构无效')
+        return {'mid':mid, 'name':name or str(mid)}
 
     def creator_info(self):
         return self._require_ok(self._json(self.member, "GET",
                                            "https://member.bilibili.com/x/vupre/web/archive/pre"))
 
     def list_seasons(self):
-        """当前账号的合集列表：ID、标题与各小节。"""
-        data = self._require_ok(self._json(self.member, "GET", SEASON_LIST_API,
-                                           params={"pn": 1, "ps": 50}))
-        seasons = []
-        for item in data.get("seasons") or []:
-            if not isinstance(item, dict):
-                continue
-            season = item.get("season") if isinstance(item.get("season"), dict) else item
-            if not season.get("id"):
-                continue
-            sections = item.get("sections") if isinstance(item.get("sections"), dict) else {}
-            parts = [part for part in (sections.get("sections") or []) if isinstance(part, dict)]
-            seasons.append({"id": int(season["id"]), "title": str(season.get("title") or ""),
-                            "sections": [{"id": int(part["id"]), "title": str(part.get("title") or "")}
-                                         for part in parts if part.get("id")]})
-        return seasons
+        """Read a complete bounded list; incomplete or ambiguous pages fail closed."""
+        seasons, seen = [], set()
+        for page in range(1, 11):
+            data = self._require_ok(self._json(self.member, "GET", SEASON_LIST_API,
+                                               params={"pn": page, "ps": 50}))
+            raw = data.get('seasons')
+            if type(raw) is not list or len(raw) > 50:
+                raise UploadError('合集列表结构无效，无法核实完整目标')
+            for item in raw:
+                if type(item) is not dict:
+                    raise UploadError('合集列表结构无效')
+                season = item.get('season', item)
+                sections = item.get('sections', {})
+                if type(season) is not dict or type(sections) is not dict:
+                    raise UploadError('合集或小节结构无效')
+                sid, title, parts = season.get('id'), season.get('title'), sections.get('sections', [])
+                if (type(sid) is not int or not 0 < sid < 2**63 or sid in seen
+                        or type(title) is not str or not 0 < len(title) <= 128
+                        or any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF for char in title)
+                        or type(parts) is not list or len(parts) > 100):
+                    raise UploadError('合集目标无效或分页重复')
+                result, section_ids = [], set()
+                for part in parts:
+                    if (type(part) is not dict or type(part.get('id')) is not int
+                            or not 0 < part['id'] < 2**63 or part['id'] in section_ids
+                            or type(part.get('title')) is not str or len(part['title']) > 128
+                            or any(ord(char) < 32 or 0xD800 <= ord(char) <= 0xDFFF for char in part['title'])):
+                        raise UploadError('合集小节目标无效')
+                    section_ids.add(part['id']);result.append({'id':part['id'], 'title':part['title']})
+                seen.add(sid);seasons.append({'id':sid, 'title':title, 'sections':result})
+            if len(raw) < 50:
+                return seasons
+        raise UploadError('合集分页超过安全预算，无法核实完整目标')
 
     def resolve_season(self, name):
         """合集名称 → {id, title, section_id}：先精确匹配标题，再按包含匹配。"""
@@ -476,15 +510,15 @@ class BiliUploader:
         if not wanted:
             return None
         seasons = self.list_seasons()
-        found = ([season for season in seasons if season["title"] == wanted] or
-                 [season for season in seasons if wanted in season["title"]])
-        if not found:
-            raise UploadError(f"当前账号没有名为“{wanted}”的合集，请先在合集管理创建")
+        found = [season for season in seasons if season["title"] == wanted]
+        if len(found) != 1:
+            raise UploadError('合集名称不存在或不唯一，请在官方页面核对')
         season = found[0]
         section = next((part for part in season["sections"] if part["title"] == "正片"),
                        season["sections"][0] if season["sections"] else None)
-        return {"id": season["id"], "title": season["title"],
-                "section_id": section["id"] if section else 0}
+        if section is None:
+            raise UploadError('合集没有可核实的小节，已停止添加')
+        return {"id": season["id"], "title": season["title"], "section_id": section["id"]}
 
     def season_target(self, settings):
         """合集名称 → (目标, 提示)；查询失败只记提示，不打断这次投稿。"""
@@ -536,15 +570,32 @@ class BiliUploader:
         return self._lines or [{"upcdn": cdn, "probe_version": "20211012"} for cdn in UPLOAD_CDNS]
 
     def _probe_lines(self):
-        """问 B 站要可选上传线路，并行测延迟后按快慢排序；任何异常都退回空表。"""
+        """Bounded credential-free probes; fixed CDN fallback remains available."""
         try:
             data = self._json(self.member, "GET", "https://member.bilibili.com/preupload",
                               params={"r": "probe"})
         except UploadError:
             return []
-        lines = [line for line in (data.get("lines") or [])
-                 if isinstance(line, dict) and str(line.get("os") or "") == "upos"
-                 and line.get("query") and line.get("probe_url")]
+        raw = data.get('lines')
+        if type(raw) is not list or len(raw) > 32:
+            return []
+        lines = []
+        for line in raw:
+            if type(line) is not dict or line.get('os') != 'upos':
+                continue
+            query, url = line.get('query'), line.get('probe_url')
+            if type(query) is not str or len(query) > 256 or type(url) is not str or len(url) > 4096:
+                continue
+            try:pairs = parse_qsl(query, keep_blank_values=True, strict_parsing=True)
+            except ValueError:continue
+            values = dict(pairs)
+            if (len(values) != len(pairs) or set(values) - {'upcdn', 'probe_version'}
+                    or re.fullmatch('[A-Za-z0-9_-]{1,32}', values.get('upcdn', '')) is None
+                    or 'probe_version' in values and re.fullmatch('[0-9]{8}', values['probe_version']) is None):
+                continue
+            url = 'https:' + url if url.startswith('//') else url
+            lines.append({'query':query, 'probe_url':url, 'params':values})
+            if len(lines) == 8:break
         if not lines:
             return []
         costs = {}
@@ -552,8 +603,9 @@ class BiliUploader:
         def cost(line):
             start = time.monotonic()
             try:
-                self.member.get("https:" + str(line["probe_url"]), timeout=(2, 3))
-            except requests.RequestException:
+                response = self.probe.get(line['probe_url'], timeout=(2, 3), allow_redirects=False)
+                if not 200 <= response.status_code < 300:return None
+            except (UploadHTTPError, UploadError):
                 return None
             return time.monotonic() - start
 
@@ -570,70 +622,71 @@ class BiliUploader:
         except Exception:
             pass
         finally:
-            pool.shutdown(wait=False)
+            pool.shutdown(wait=True, cancel_futures=True)
         ordered = sorted(lines, key=lambda line: costs.get(str(line["query"]), float("inf")))
-        return [dict(parse_qsl(str(line["query"]))) for line in ordered]
+        return [dict(line['params']) for line in ordered if line['query'] in costs]
 
     def _upload_via_line(self, path, size, before, line, complete_before, total_size):
         pre = self._json(self.member, "GET", "https://member.bilibili.com/preupload", params={
             "profile": "ugcfx/bup", "name": path.name, "size": size, "r": "upos", "ssl": 0,
             "version": "2.14.0", "build": "2100400", "probe_version": "20211012", **line})
-        if pre.get("OK") != 1:
+        if type(pre.get('OK')) is not int or pre['OK'] != 1:
             raise UploadError("预上传被拒绝，请在官方投稿页面检查账号")
         endpoint = str(pre.get("endpoint") or "")
         endpoint = "https:" + endpoint if endpoint.startswith("//") else endpoint
         host = urlparse(endpoint)
-        if host.scheme != "https" or not (host.hostname or "").endswith(".bilivideo.com") or host.username:
+        try:_http_target(endpoint, 'upos', 'POST')
+        except UploadHTTPError:raise UploadNodeError('返回了无法识别的上传地址') from None
+        if host.path not in ('', '/') or host.query or host.fragment:
             raise UploadNodeError("返回了无法识别的上传地址")
         uri = str(pre.get("upos_uri") or "")
-        if not uri.startswith("upos://") or any(part in ("", ".", "..") for part in uri[7:].split("/")):
+        if (not uri.startswith("upos://") or len(uri) > 4096 or any(char in uri for char in '?#\\')
+                or any(ord(char) <= 32 or ord(char) >= 127 for char in uri)
+                or any(part in ("", ".", "..") for part in uri[7:].split("/"))):
             raise UploadNodeError("返回的文件标识不合法")
         url = endpoint.rstrip("/") + "/" + uri[7:]
-        headers = {"x-upos-auth": pre["auth"]}
-        chunk_size = int(pre["chunk_size"])
-        if not 1 <= chunk_size <= 64 * 1024 * 1024:
+        auth, chunk_size, biz_id = pre.get('auth'), pre.get('chunk_size'), pre.get('biz_id')
+        if type(auth) is not str or not 0 < len(auth) <= 8192 or any(ord(char) < 32 or ord(char) >= 127 for char in auth):
+            raise UploadNodeError('上传临时授权无效')
+        headers = {'x-upos-auth':auth}
+        if (type(chunk_size) is not int or not 1 <= chunk_size <= 64 * 1024 * 1024
+                or math.ceil(size / chunk_size) > 32768 or type(biz_id) is not int or not 0 < biz_id < 2**63):
             raise UploadNodeError("返回的分片大小不合法")
         init = self._json(self.upos, "POST", url, headers=headers, node=True, params={
             "uploads": "", "output": "json", "profile": "ugcfx/bup", "filesize": size,
             "partsize": chunk_size, "biz_id": pre["biz_id"]})
-        if init.get("OK") != 1 or not init.get("upload_id"):
-            raise UploadNodeError("上传任务初始化失败")
+        if (type(init.get('OK')) is not int or init['OK'] != 1 or type(init.get('upload_id')) is not str
+                or not 0 < len(init['upload_id']) <= 512 or any(ord(char) < 32 for char in init['upload_id'])):
+            raise UploadUncertainError('上传初始化响应未能确认结果，已停止自动重发')
         chunks = math.ceil(size / chunk_size)
         parts = self._upload_chunks(url, headers, path, chunk_size, chunks, size,
                                     init["upload_id"], complete_before, total_size)
         if (path.stat().st_size, path.stat().st_mtime_ns) != before:
             raise UploadError("上传期间视频变化，本次不投稿")
-        # 合并失败只影响这一条线路的重传成本，多试几次（biliup 也是重试合并）。
-        result = {}
-        for attempt in range(5):
-            try:
-                result = self._json(self.upos, "POST", url, headers=headers, json={"parts": parts}, params={
-                    "output": "json", "name": path.name, "profile": "ugcfx/bup",
-                    "uploadId": init["upload_id"], "biz_id": pre["biz_id"]})
-            except UploadError as error:
-                if attempt == 4 or "412" in str(error):
-                    raise
-                self.cancel.wait(5 + attempt * 5)
-                continue
-            if result.get("OK") == 1:
-                break
-            self.cancel.wait(5 + attempt * 5)
-        if result.get("OK") != 1:
-            raise UploadError("分片合并失败（" + str(result.get("message") or f"code {result.get('code')}") + "），本次不投稿")
-        if not result.get("key"):
-            raise UploadError("分片合并未返回文件标识，本次不投稿")
+        result = self._json(self.upos, 'POST', url, headers=headers, json={'parts':parts}, params={
+            'output':'json', 'name':path.name, 'profile':'ugcfx/bup',
+            'uploadId':init['upload_id'], 'biz_id':biz_id})
+        if type(result.get('OK')) is not int or result['OK'] != 1:
+            raise UploadUncertainError('分片合并未能确认完整成功，已停止自动重发')
+        key = result.get('key')
+        if (type(key) is not str or not 0 < len(key) <= 4096 or any(ord(char) <= 32 or ord(char) >= 127 for char in key)
+                or any(char in key for char in '?#\\') or any(part in ('', '.', '..') for part in key.lstrip('/').split('/'))):
+            raise UploadUncertainError('分片合并未返回有效文件标识，结果不明')
         return {"filename": os.path.splitext(str(result["key"]).lstrip("/"))[0],
                 "title": path.stem[:80], "desc": "", "cid": pre["biz_id"]}
 
     def _upload_chunks(self, url, headers, path, chunk_size, chunks, size, upload_id,
                        complete_before, total_size):
         """多线程并行传分片：单连接被限速、网关空闲超时时更快，也不容易整段卡住。"""
+        if type(chunks) is not int or not 1 <= chunks <= 32768:
+            raise UploadError('上传分片数量超过预算')
         parts = [None] * chunks
         errors, lock = [], threading.Lock()
+        fatal, stopped = [], threading.Event()
         cursor, finished = [0], [0]
 
         def worker():
-            while not self.cancel.is_set():
+            while not self.cancel.is_set() and not stopped.is_set():
                 with lock:
                     number = cursor[0]
                     if number >= chunks:
@@ -655,7 +708,9 @@ class BiliUploader:
                 try:
                     response, reason = self._put_chunk(url, headers, chunk, upload_id,
                                                        number, chunks, start, size)
-                except UploadCancelled:
+                except Exception as error:
+                    with lock:fatal.append(error)
+                    stopped.set()
                     return
                 if reason:
                     with lock:
@@ -663,13 +718,20 @@ class BiliUploader:
                             errors.append((number, reason,
                                            response.status_code if response is not None else 0))
                     return
-                parts[number] = {"partNumber": number + 1,
-                                 "eTag": response.headers.get("ETag", "etag").strip('"')}
+                etag = response.headers.get('ETag', '').strip('"')
+                if not etag or len(etag) > 1024 or any(ord(char) < 32 for char in etag):
+                    with lock:fatal.append(UploadUncertainError('分片未返回有效校验标识，结果不明'))
+                    stopped.set();return
+                parts[number] = {"partNumber": number + 1, "eTag": etag}
                 with lock:
                     finished[0] += 1
                     done = finished[0]
-                self.progress(min(total_size, complete_before + done * chunk_size), total_size,
-                              f"上传 {path.name} · {done}/{chunks}")
+                try:
+                    self.progress(min(total_size, complete_before + done * chunk_size), total_size,
+                                  f"上传 {path.name} · {done}/{chunks}")
+                except Exception:
+                    with lock:fatal.append(UploadError('上传进度回调未完整完成，已停止本次任务'))
+                    stopped.set();return
 
         threads = [threading.Thread(target=worker, daemon=True)
                    for _ in range(max(1, min(self.threads, chunks)))]
@@ -677,6 +739,11 @@ class BiliUploader:
             thread.start()
         for thread in threads:
             thread.join()
+        if fatal:
+            unknown = next((error for error in fatal if isinstance(error, UploadUncertainError)), None)
+            if unknown is not None:raise unknown
+            if isinstance(fatal[0], UploadError):raise fatal[0]
+            raise UploadError('上传工作线程未完整完成，已停止本次任务')
         self._check_cancel()
         if errors:
             number, reason, status = sorted(errors)[0]
@@ -684,69 +751,120 @@ class BiliUploader:
             # 4xx 多半是鉴权/参数问题，换线路没用；5xx、超时、断连、504 网关超时都算线路故障。
             if 400 <= status < 500 and status not in (408, 429):
                 raise UploadError(detail + "；本地视频保留")
-            raise UploadNodeError(detail)
+            raise UploadError(detail + '；已停止本次任务')
+        if any(part is None for part in parts):
+            raise UploadError('上传缺少完整分片，已拒绝合并')
         return parts
 
     def _put_chunk(self, url, headers, chunk, upload_id, number, chunks, start, size):
-        """分片 PUT：最多 4 次，退避等待，重试换新连接；返回（响应, 失败原因），成功时原因为空串。"""
-        reason, response = "", None
-        for attempt in range(UPLOAD_ATTEMPTS):
-            self._check_cancel()
-            # 重试时强制换新连接：网关/代理上的旧 keep-alive 连接常直接回 504。
-            request_headers = headers if not attempt else {**headers, "Connection": "close"}
-            try:
-                response = self.upos.put(url, data=chunk, headers=request_headers, timeout=(15, 120),
-                    allow_redirects=False, params={"partNumber": number + 1, "uploadId": upload_id,
-                        "chunk": number, "chunks": chunks, "size": len(chunk), "start": start,
-                        "end": start + len(chunk), "total": size})
-            except requests.RequestException as error:
-                reason, response = _failure_reason(error), None
-            else:
-                text = (response.text or "").strip()
-                if response.status_code < 300 and text in ("", "MULTIPART_PUT_SUCCESS"):
-                    return response, ""
-                reason = f"HTTP {response.status_code}" + (f"，响应 {text[:80]}" if text else "")
-            if attempt + 1 < UPLOAD_ATTEMPTS and self.cancel.wait(min(UPLOAD_BACKOFF * 2 ** attempt, 8)):
-                self._check_cancel()
-        return response, reason
+        """One bounded PUT; an unknown write outcome is never replayed."""
+        self._check_cancel()
+        response = None
+        try:
+            response = self.upos.put(url, data=chunk, headers=headers, timeout=(15, 120),
+                allow_redirects=False, params={"partNumber": number + 1, "uploadId": upload_id,
+                    "chunk": number, "chunks": chunks, "size": len(chunk), "start": start,
+                    "end": start + len(chunk), "total": size})
+            text = response.text.strip()
+        except UploadHTTPError as error:
+            if error.uncertain or response is not None:
+                raise UploadUncertainError('分片上传结果不明，已停止自动重发') from None
+            raise UploadError('分片连接未完整完成，已停止本次任务') from None
+        if 200 <= response.status_code < 300 and text in ('', 'MULTIPART_PUT_SUCCESS'):
+            return response, ''
+        if response.status_code >= 500 or 200 <= response.status_code < 400:
+            raise UploadUncertainError('分片响应未能确认写入结果，已停止自动重发')
+        return response, f'HTTP {response.status_code}'
 
     def _upload_cover(self, video, cover):
-        with tempfile.TemporaryDirectory(prefix="fmjj-cover-") as folder:
+        from PIL import Image
+        from .recording_file_store import recording_directory, recording_temporary_directory
+        from .utils import find_ffmpeg_exe
+        self._check_cancel()
+        def normalized(content):
+            with Image.open(BytesIO(content)) as image:
+                width, height = image.size
+                if not 0 < width <= 8192 or not 0 < height <= 8192 or width * height > 20000000:
+                    raise UploadError('封面像素数量超过安全预算')
+                image.load();rgb = image.convert('RGB');rgb.thumbnail((1920, 1080))
+                output = BytesIO();rgb.save(output, 'JPEG', quality=90);rgb.close()
+            data = output.getvalue()
+            if not 0 < len(data) <= 2 * 1024**2:
+                raise UploadError('封面超过大小预算')
+            return data
+        try:
             if cover:
-                from PIL import Image
-                image = Image.open(cover).convert("RGB")
-                image.thumbnail((1920, 1080))
-                path = Path(folder) / "cover.jpg"
-                image.save(path, quality=90)
+                path = Path(cover)
+                if not path.is_absolute() or path.suffix.lower() not in {'.jpg', '.jpeg', '.png', '.webp', '.bmp'}:
+                    raise UploadError('封面路径或格式无效')
+                with recording_directory(path.parent) as source:
+                    source.snapshot(path.name, for_external=True)
+                    image_data = normalized(source.read(path.name, 20 * 1024**2))
             else:
-                from toolbox.live_record import find_ffmpeg
-                exe = find_ffmpeg()
-                if not exe:
-                    raise UploadError("自动封面需要 FFmpeg，也可自行选择封面图片")
-                path = Path(folder) / "cover.jpg"
-                result = run_media([exe, "-v", "error", "-ss", "0", "-i", str(video),
-                    "-frames:v", "1", "-vf", "scale=1280:-2", "-y", str(path)],
-                    capture_output=True, timeout=60, cancel=self.cancel.is_set)
-                if result.returncode or not path.exists():
-                    raise UploadError("无法提取视频封面，请选择封面图片")
-            data_uri = "data:image/jpeg;base64," + base64.b64encode(path.read_bytes()).decode("ascii")
-            data = self._require_ok(self._json(self.member, "POST", "https://member.bilibili.com/x/vu/web/cover/up",
-                data={"cover": data_uri, "csrf": self.csrf}))
-            if not data.get("url"):
-                raise UploadError("封面上传未返回 URL")
-            return data["url"]
+                with recording_temporary_directory() as owner:
+                    with owner.external_output() as stage:
+                        result = run_media([find_ffmpeg_exe(), '-v', 'error', '-ss', '0', '-i', str(video),
+                            '-frames:v', '1', '-vf', 'scale=1280:-2', '-f', 'image2', '-vcodec', 'mjpeg',
+                            '-fs', str(2 * 1024**2), '-y', str(stage.path)],
+                            capture_output=True, timeout=60, cancel=self.cancel.is_set, max_output_bytes=65536)
+                        if result.returncode:raise UploadError('视频首帧提取未完整完成')
+                        with owner.seal_external(stage, 2 * 1024**2):
+                            with open(stage.path, 'rb') as stream:content = stream.read(2 * 1024**2 + 1)
+                            image_data = normalized(content)
+        except UploadError:
+            raise
+        except Exception:
+            self._check_cancel()
+            raise UploadError('封面未能安全读取或生成，已停止上传') from None
+        data_uri = 'data:image/jpeg;base64,' + base64.b64encode(image_data).decode('ascii')
+        data = self._require_ok(self._json(self.member, 'POST', 'https://member.bilibili.com/x/vu/web/cover/up',
+            data={'cover':data_uri, 'csrf':self.csrf}))
+        url = data.get('url')
+        if type(url) is not str or len(url) > 4096:
+            raise UploadUncertainError('封面响应缺少有效地址，结果不明')
+        url = 'https:' + url if url.startswith('//') else url
+        try:_http_target(url, 'cover', 'GET')
+        except UploadHTTPError:raise UploadUncertainError('封面响应地址不在受控范围，结果不明') from None
+        return url
 
-    def run(self, paths, settings):
+    def run(self, paths, settings, *, expected=None):
+        from .recording_file_store import recording_directory
+        if (type(paths) is not list or not 1 <= len(paths) <= 20 or type(settings) is not dict
+                or any(not isinstance(path, (str, Path)) for path in paths)):
+            raise UploadError('投稿参数格式无效')
+        if any(not Path(path).is_absolute() or '..' in Path(path).parts for path in paths):
+            raise UploadError('视频路径无效')
+        if len({str(Path(path)).casefold() for path in paths}) != len(paths):
+            raise UploadError('视频路径重复')
+        if expected is not None and (type(expected) is not dict
+                or set(expected) != {'account', 'metadata', 'season', 'auth_identity'}):
+            raise UploadError('投稿确认快照无效')
         validate_renamed_videos(paths)
         self.threads = upload_threads(settings.get("threads"))
         # 在封面/分片/提交期间阻止 Windows 写入，防止暂停写盘的录制视频被当成整场。
         with ExitStack() as readers:
-            for path in paths:
+            total_bytes, sources = 0, []
+            source_deadline = time.monotonic() + 240
+            def source_check():
                 self._check_cancel()
-                readers.enter_context(_locked_reader(path))
-            return self._run_locked(paths, settings)
+                if time.monotonic() >= source_deadline:
+                    raise UploadError('投稿内容校验超过时间预算，请缩小选择范围')
+            for path in paths:
+                source_check()
+                owner = readers.enter_context(recording_directory(Path(path).parent))
+                info = owner.snapshot(Path(path).name, for_external=True)
+                if not 0 < info['size'] <= 64 * 1024**3:
+                    raise UploadError('视频为空或超过大小预算')
+                total_bytes += info['size']
+                if total_bytes > 256 * 1024**3:
+                    raise UploadError('单次投稿视频总量超过安全预算')
+                digest = owner.hash(Path(path).name, 64 * 1024**3,
+                                    expected=info, check=source_check)
+                sources.append({'path':str(Path(path).resolve()), 'sha256':digest,
+                                **owner.snapshot(Path(path).name)})
+            return self._run_locked(paths, settings, expected=expected, sources=sources)
 
-    def _run_locked(self, paths, settings):
+    def _run_locked(self, paths, settings, *, expected=None, sources=None):
         paths = [Path(path).resolve() for path in paths]
         metadata = build_metadata(paths, settings)
         snapshots = []
@@ -761,12 +879,37 @@ class BiliUploader:
             snapshots.append((str(path), stat.st_size, stat.st_mtime_ns))
         account = self.check_account()
         season, season_note = self.season_target(settings)
-        identity = json.dumps([account["mid"], snapshots], ensure_ascii=False).encode("utf-8")
+        if expected is not None:
+            if (account != expected['account'] or metadata != expected['metadata']
+                    or self.auth_identity != expected['auth_identity']):
+                raise UploadError('账号或投稿内容已变化，请重新预检确认')
+            if season != expected['season'] or season_note:
+                raise UploadError('合集目标已变化或无法核实，请重新预检确认')
+        legacy_identity = json.dumps([account['mid'], snapshots], ensure_ascii=False).encode('utf-8')
+        legacy_key = hashlib.sha256(legacy_identity).hexdigest()
+        if type(sources) is not list or len(sources) != len(paths):
+            raise UploadError('投稿内容快照无效')
+        identity = json.dumps([account['mid'], 'sha256-v2', sources],
+                              ensure_ascii=False, sort_keys=True).encode('utf-8')
         key = hashlib.sha256(identity).hexdigest()
         task = self.history.claim(key, {"title": metadata["title"], "account": account,
-                                       "paths": [str(path) for path in paths], "videos": []})
+                                       "paths": [str(path) for path in paths], "sources":sources,
+                                       "videos": []}, legacy_key=legacy_key)
+        self.task_key, self.task_state = key, 'uploading'
         status = "failed"
         try:
+            videos = task.get('videos')
+            if type(videos) is not list or len(videos) > len(paths):
+                raise UploadError('投稿历史的分片列表无效，已停止复用')
+            for index, video in enumerate(videos):
+                if (type(video) is not dict or set(video) != {'filename', 'title', 'desc', 'cid'}
+                        or type(video['filename']) is not str or not 0 < len(video['filename']) <= 4096
+                        or any(ord(char) <= 32 or ord(char) >= 127 for char in video['filename'])
+                        or any(char in video['filename'] for char in '?#\\')
+                        or any(part in ('', '.', '..') for part in video['filename'].split('/'))
+                        or video['title'] != paths[index].stem[:80] or video['desc'] != ''
+                        or type(video['cid']) is not int or not 0 < video['cid'] < 2**63):
+                    raise UploadError('投稿历史的已上传内容无法安全核实，已停止复用')
             metadata["cover"] = self._upload_cover(paths[0], settings.get("cover") or "")
             total = sum(item[1] for item in snapshots)
             completed = 0
@@ -791,12 +934,19 @@ class BiliUploader:
             self.history.save(key, "submitting", task)
             response = self._json(self.member, "POST", "https://member.bilibili.com/x/vu/web/add/v3",
                                    params={"csrf": self.csrf}, json=metadata)
-            if response.get("code") != 0:
-                status = "failed"
+            if type(response.get('code')) is not int:
+                raise UploadUncertainError('投稿响应状态无效，结果不明')
+            if response['code'] != 0:
                 self._require_ok(response)
-            result = response.get("data") or {}
-            if not result.get("bvid") and not result.get("aid"):
-                raise UploadError("投稿响应没有稿件 ID，请在官方投稿管理核对")
+            raw_result = response.get('data')
+            if type(raw_result) is not dict:
+                raise UploadUncertainError('投稿响应缺少完整稿件标识，结果不明')
+            aid, bvid = raw_result.get('aid'), raw_result.get('bvid')
+            if (aid is not None and (type(aid) is not int or not 0 < aid < 2**63)
+                    or bvid is not None and (type(bvid) is not str or re.fullmatch(r'BV[0-9A-Za-z]{10}', bvid) is None)
+                    or aid is None and bvid is None):
+                raise UploadUncertainError('投稿响应没有有效稿件标识，结果不明')
+            result = {key:value for key,value in (('aid',aid), ('bvid',bvid)) if value is not None}
             if season and result.get("aid"):
                 try:
                     self.attach_season(result["aid"], season, metadata["title"])
@@ -806,5 +956,16 @@ class BiliUploader:
             status = "published"
             return {"state": status, **result, "task": key, "title": metadata["title"],
                     "season": (season or {}).get("title", ""), "season_note": season_note}
+        except UploadUncertainError:
+            status = 'uncertain'
+            task['uncertain_stage'] = 'external_write'
+            raise
         finally:
-            self.history.save(key, status, task)
+            self.task_state = status
+            try:
+                self.history.save(key, status, task)
+            except UploadError as error:
+                error.state = status
+                error.result = {'state':status, 'task':key, 'history_verified':False,
+                                **task.get('result', {})}
+                raise

@@ -303,12 +303,13 @@ class _WindowsApi:
         if not self._flush(handle):
             raise ctypes.WinError(ctypes.get_last_error())
 
-    def replace(self, handle, directory, name):
+    def replace(self, handle, directory, name, *, replace_existing=True):
         encoded = name.encode("utf-16-le")
         offset = _RenameInfo.filename.offset
         buffer = ctypes.create_string_buffer(max(ctypes.sizeof(_RenameInfo), offset + len(encoded)))
         info = _RenameInfo.from_buffer(buffer)
-        info.flags, info.root_directory, info.filename_length = 3, directory, len(encoded)
+        info.flags = 3 if replace_existing else 2
+        info.root_directory, info.filename_length = directory, len(encoded)
         ctypes.memmove(ctypes.addressof(buffer) + offset, encoded, len(encoded))
         status_block = _IoStatus()
         # Native FileRenameInformationEx supports a held RootDirectory.
@@ -536,6 +537,7 @@ class _CacheSession:
         self._document = None
         self._identity = None
         self._closed = False
+        self._allow_missing = False
 
     def _check_name(self, name, expected):
         handle = self.directory.file(name, access=_ATTRIBUTES | _SYNC, share=7)
@@ -546,14 +548,26 @@ class _CacheSession:
             self.api.close(handle)
 
     def _check_current(self):
-        if self._closed or self._cache_handle is None:
+        if self._closed or self._cache_handle is None and not self._allow_missing:
             raise ConvertCacheError()
         self.api.info(self._lock_handle, directory=False)
+        if self._cache_handle is None:
+            try:
+                handle = self.directory.file(self._filename, access=_ATTRIBUTES | _SYNC, share=7)
+            except OSError as exc:
+                if exc.winerror in _MISSING:
+                    return
+                raise
+            self.api.close(handle)
+            raise ConvertCacheError()
         self._check_name(self._filename, self._identity)
         if self.api.identity(self.api.info(self._cache_handle, directory=False)) != self._identity:
             raise ConvertCacheError()
 
-    def open(self):
+    def open(self, *, create_missing=True):
+        if type(create_missing) is not bool:
+            raise ConvertCacheError()
+        self._allow_missing = not create_missing
         try:
             self._lock_handle = self.directory.file(self._lock_name,
                 access=_FILE_ACCESS | _WRITE, share=0, disposition=3)
@@ -566,6 +580,10 @@ class _CacheSession:
         except OSError as exc:
             if exc.winerror not in _MISSING:
                 raise
+            if not create_missing:
+                self._document = {}
+                self._check_current()
+                return self
             created = cleanup = None
             try:
                 created = self.directory.file(self._filename,
@@ -643,7 +661,10 @@ class _CacheSession:
                 raise ConvertCacheError()
             self._check_current()
             self.api.info(staged, directory=False)
-            self.api.replace(deleter, self.directory.handle, self._filename)
+            if self._identity is None:
+                self.api.replace(deleter, self.directory.handle, self._filename, replace_existing=False)
+            else:
+                self.api.replace(deleter, self.directory.handle, self._filename)
             committed = True
             self._check_name(self._filename, identity)
             if self.api.read(staged) != data:
@@ -654,7 +675,8 @@ class _CacheSession:
             old, self._cache_handle = self._cache_handle, staged
             staged = None
             self._identity, self._document = identity, verified
-            self.api.close(old)
+            if old is not None:
+                self.api.close(old)
             self._check_current()
         finally:
             if staged is not None:
@@ -996,3 +1018,214 @@ def organize_readonly_probe(directory_path, *, require_writable):
     with _readonly_probe_fixed(directory_path, require_writable=require_writable,
                                 filename="organize.json") as document:
         yield document
+
+
+_UPLOAD_FIELDS = {"title", "desc", "tags", "tid", "creation_statement", "season",
+                  "source", "cover", "date", "auto_publish", "platform", "threads"}
+_UPLOAD_TEXT_LIMITS = {"title": 512, "desc": 4096, "tags": 1024, "season": 128,
+                       "source": 2048, "cover": 16000}
+
+
+def _upload_text(value, maximum, *, multiline=False):
+    if (type(value) is not str or len(value) > maximum
+            or any((ord(char) < 32 and not (multiline and char in "\n\r\t"))
+                   or 127 <= ord(char) <= 159 or 0xD800 <= ord(char) <= 0xDFFF
+                   for char in value)):
+        raise ValueError("invalid_upload_template")
+    return value
+
+
+def _upload_name(name):
+    _upload_text(name, 30)
+    if not name or name.strip() != name:
+        raise ValueError("invalid_upload_template_name")
+    return name
+
+
+def _upload_settings(settings):
+    if type(settings) is not dict or set(settings) != _UPLOAD_FIELDS:
+        raise ValueError("invalid_upload_template")
+    for key, maximum in _UPLOAD_TEXT_LIMITS.items():
+        _upload_text(settings[key], maximum, multiline=key == "desc")
+    if (type(settings["date"]) is not str or settings["date"] != ""
+            or type(settings["creation_statement"]) is not str
+            or settings["creation_statement"] not in {"self", "repost", "none", "ai", "fiction", "promotion", "opinion"}
+            or type(settings["platform"]) is not str or settings["platform"] not in {"抖子", "B站"}
+            or type(settings["tid"]) is not int or not 0 <= settings["tid"] <= 10_000_000
+            or type(settings["threads"]) is not int or not 1 <= settings["threads"] <= 8
+            or type(settings["auto_publish"]) is not bool):
+        raise ValueError("invalid_upload_template")
+    return copy.deepcopy(settings)
+
+
+def _upload_templates(document):
+    if type(document) is not dict:
+        raise ValueError("invalid_upload_templates")
+    templates = document.get("upload_templates", {})
+    active = document.get("active_upload_template", "")
+    if (type(templates) is not dict or len(templates) > 64 or type(active) is not str
+            or active and active not in templates):
+        raise ValueError("invalid_upload_templates")
+    if active:
+        _upload_name(active)
+    return {_upload_name(name): _upload_settings(value) for name, value in templates.items()}, active
+
+
+def _upload_revision(config, organize, organize_exists):
+    if type(config) is not dict or type(organize) is not dict or type(organize_exists) is not bool:
+        raise ConvertCacheError()
+    _validate(config)
+    _validate(organize)
+    encoded = json.dumps({"config": config, "organize": organize, "organize_exists": organize_exists},
+                         ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                         allow_nan=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _upload_read_document(directory, filename, *, missing=False):
+    """Pin one fixed document; only absent optional organize means empty data."""
+    if filename not in {"config.json", "organize.json"}:
+        raise ConvertCacheError()
+    handle = None
+    try:
+        try:
+            handle = directory.file(filename, share=1)
+        except OSError as exc:
+            if missing and exc.winerror in _MISSING:
+                return None, {}, False
+            raise
+        identity = directory.api.identity(directory.api.info(handle, directory=False))
+        document = _decode(directory.api.read(handle), cache=False)
+        check = directory.file(filename, access=_ATTRIBUTES | _SYNC, share=7)
+        try:
+            if directory.api.identity(directory.api.info(check, directory=False)) != identity:
+                raise ConvertCacheError()
+        finally:
+            directory.api.close(check)
+        result, handle = handle, None
+        return result, document, True
+    finally:
+        if handle is not None:
+            directory.api.close(handle)
+
+
+@contextmanager
+def upload_readonly_probe(directory_path, *, require_writable):
+    """Pin config first and optional organize next in one selected directory."""
+    directory, handles, denied = None, [], False
+    try:
+        try:
+            api = _WindowsApi()
+            directory = _PinnedDirectory(api, directory_path)
+            try:
+                directory.open(create=False, writable=require_writable)
+            except _DirectoryAccessDenied:
+                if not require_writable:
+                    raise ConvertCacheError() from None
+                directory.close()
+                directory, denied = None, True
+            if not denied:
+                handle, config, _ = _upload_read_document(directory, "config.json")
+                handles.append(handle)
+                handle, organize, exists = _upload_read_document(directory, "organize.json", missing=True)
+                if handle is not None:
+                    handles.append(handle)
+        except ConvertCacheError:
+            raise
+        except Exception:
+            raise ConvertCacheError() from None
+        yield None if denied else (config, organize, exists)
+    finally:
+        failed = False
+        for handle in reversed(handles):
+            try:
+                api.close(handle)
+            except Exception:
+                failed = True
+        if directory is not None:
+            try:
+                directory.close()
+            except Exception:
+                failed = True
+        if failed:
+            raise ConvertCacheError()
+
+
+def save_upload_template_settings(primary, fallback, name, settings_or_none, expected_revision,
+                                  *, validate_documents):
+    """CAS only organize template keys while config remains natively pinned.
+
+    The optional absent organize document is never seeded before validation.
+    Its first publication is no-clobber, so an intervening external creator is
+    preserved. Existing documents use the shared native atomic publication.
+    """
+    name = _upload_name(name)
+    settings = None if settings_or_none is None else _upload_settings(settings_or_none)
+    if type(expected_revision) is not str or re.fullmatch(r"[0-9a-f]{64}", expected_revision) is None:
+        raise ValueError("invalid_upload_revision")
+    if not callable(validate_documents):
+        raise ValueError("invalid_upload_context_validator")
+    directory = session = config_handle = None
+    thread_lock, acquired = _THREAD_LOCKS["organize.json"], False
+    try:
+        try:
+            api = _WindowsApi()
+            directory = _PinnedDirectory(api, primary)
+            try:
+                directory.open(create=False, writable=True)
+            except _DirectoryAccessDenied:
+                directory.close()
+                directory = _PinnedDirectory(api, fallback)
+                directory.open(create=False, writable=True)
+            config_handle, config, _ = _upload_read_document(directory, "config.json")
+            acquired = thread_lock.acquire(blocking=False)
+            if not acquired:
+                raise ConvertCacheBusyError()
+            session = _CacheSession(directory, filename="organize.json", lock_name=".organize-settings.lock")
+            session.open(create_missing=False)
+            document = copy.deepcopy(session._document)
+            exists = session._cache_handle is not None
+            if _upload_revision(config, document, exists) != expected_revision:
+                raise ValueError("upload_settings_changed")
+            validate_documents(config, document, exists)
+            templates, active = _upload_templates(document)
+            if settings is None:
+                if name not in templates:
+                    raise ValueError("upload_template_missing")
+                del templates[name]
+                if active == name:
+                    active = next(iter(templates), "")
+            else:
+                if name not in templates and len(templates) >= 64:
+                    raise ValueError("upload_template_limit")
+                templates[name], active = settings, name
+            document["upload_templates"], document["active_upload_template"] = templates, active
+            session._save_document(document)
+            # Return exactly the read-back document that survived native identity
+            # and byte verification; the public owner reduces it to its DTO.
+            return copy.deepcopy(config), copy.deepcopy(session._document), True
+        except (ConvertCacheError, ValueError):
+            raise
+        except Exception:
+            raise ConvertCacheError() from None
+    finally:
+        failed = False
+        if session is not None:
+            try:
+                session.close()
+            except Exception:
+                failed = True
+        if config_handle is not None:
+            try:
+                api.close(config_handle)
+            except Exception:
+                failed = True
+        if directory is not None:
+            try:
+                directory.close()
+            except Exception:
+                failed = True
+        if acquired:
+            thread_lock.release()
+        if failed:
+            raise ConvertCacheError()

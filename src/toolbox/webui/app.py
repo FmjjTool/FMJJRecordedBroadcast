@@ -356,6 +356,8 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.get("/api/weibo-chaohua", lambda req: chaohua.overview())
     server.get("/api/weibo-chaohua/analysis", lambda req: chaohua.analysis(
         req.q("topic_id")))
+    server.post("/api/weibo-chaohua/result", lambda req: chaohua.result(req.json))
+    server.post("/api/weibo-chaohua/result/post", lambda req: chaohua.result_post(req.json))
 
     def start_chaohua_parse(req):
         return chaohua.start_parse(dict(req.json or {}))
@@ -808,11 +810,11 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.get("/api/publish/overview", lambda req: publish.overview())
 
     def publish_precheck(req):
-        return publish.precheck(dict(req.json or {}))
+        return publish.precheck(req.json)
     server.post("/api/publish/precheck", publish_precheck)
 
     def start_publish_upload(req):
-        return publish.start_upload(dict(req.json or {}))
+        return publish.start_upload(req.json)
     server.post("/api/publish/upload", start_publish_upload)
 
     server.get("/api/publish/categories", lambda req: publish.categories())
@@ -820,13 +822,13 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.get("/api/publish/templates", lambda req: publish.templates())
 
     def save_publish_template(req):
-        return publish.save_template(dict(req.json or {}))
+        return publish.save_template(req.json)
     server.post("/api/publish/templates", save_publish_template)
 
     server.get("/api/publish/history", lambda req: publish.history())
 
     def publish_allow_retry(req):
-        return publish.allow_retry(dict(req.json or {}))
+        return publish.allow_retry(req.json)
     server.post("/api/publish/history/retry", publish_allow_retry)
 
 
@@ -975,6 +977,10 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     def start_migrate(req):
         return tool_service.start_migrate(dict(req.json or {}))
     server.post("/api/tools/migrate/run", start_migrate)
+    server.post("/api/tools/migrate/conflicts/preview",
+                lambda req: tool_service.preview_migrate_conflicts(req.json))
+    server.post("/api/tools/migrate/conflicts/execute",
+                lambda req: tool_service.start_migrate_conflicts(req.json))
 
     server.get("/api/tcdoc/overview",
                lambda req: tcdoc.overview(req.q("doc_key")))
