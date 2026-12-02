@@ -28,7 +28,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import requests
-from toolbox.netdisk_http import (NetdiskSession, PageGuard, upload_guard,
+from toolbox.netdisk_http import (NetdiskSession, PageGuard, bind_resume, upload_guard,
+                                 validate_upload_source,
                                  validate_remote_dir as checked_remote_dir)
 from toolbox.netdisk_progress import UploadProgress
 
@@ -416,20 +417,84 @@ class Yun139Client:
     # ==================== 上传 ====================
 
     def digest(self, path) -> tuple[str, str]:
-        """引擎要 (md5, 附加)：返回 (整文件 md5, sha256)。一次读完算两个。"""
-        p = Path(path)
-        stat = p.stat()
-        key = (str(p), stat.st_size, stat.st_mtime)
-        if key not in self._digest_cache:
-            md5 = hashlib.md5()
-            sha256 = hashlib.sha256()
-            with open(p, "rb") as handle:
-                for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                    self.session.check_active()
-                    md5.update(chunk)
-                    sha256.update(chunk)
-            self._digest_cache[key] = (md5.hexdigest(), sha256.hexdigest())
-        return self._digest_cache[key]
+        """实际重读当前源文件；相同大小/mtime 不能证明摘要缓存仍有效。"""
+        self.session.check_active()
+        p, before = validate_upload_source(path)
+        md5, sha256 = hashlib.md5(), hashlib.sha256()
+        read = 0
+        with open(p, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+                self.session.check_active()
+                read += len(chunk)
+                if read > before.st_size:
+                    raise Yun139Error(-1, '文件校验期间源文件变化，已停止')
+                md5.update(chunk)
+                sha256.update(chunk)
+        self.session.check_active()
+        _path, after = validate_upload_source(p)
+        fields = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
+        if read != before.st_size or any(getattr(before, key) != getattr(after, key)
+                                         for key in fields):
+            raise Yun139Error(-1, '文件校验期间源文件变化，已停止')
+        return md5.hexdigest(), sha256.hexdigest()
+
+    def validate_upload_resume(self, path, remote_dir: str, *, resume) -> bool:
+        """共用引擎目录查询/去重前的纯本地预检；不保存或清除断点。"""
+        self.session.check_active()
+        path, info = validate_upload_source(path)
+        remote_dir = checked_remote_dir(remote_dir or '')
+        saved = bind_resume(resume, self.session).load()
+        if not saved:
+            return False
+        md5, sha256 = self.digest(path)
+        self._checked_upload_state(saved, path, remote_dir, info.st_size, md5, sha256)
+        self.session.check_active()
+        return True
+
+    def _checked_upload_state(self, saved, path, remote_dir, size, md5, sha256) -> dict:
+        if not saved:
+            return {}
+        plan = self._plan_parts(size)
+        done, parts = saved.get('done'), saved.get('parts')
+        phase, instant = saved.get('phase'), saved.get('instant')
+        stored_plan = saved.get('plan')
+        fields = {'_identity', 'version', 'md5', 'sha256', 'size', 'remote_dir',
+                  'name', 'parent_id', 'file_id', 'upload_id', 'plan', 'done',
+                  'parts', 'phase', 'instant'}
+        if (set(saved) != fields or type(saved.get('version')) is not int or saved['version'] != 1
+                or saved.get('md5') != md5 or saved.get('sha256') != sha256
+                or type(saved.get('size')) is not int or saved['size'] != size
+                or saved.get('remote_dir') != remote_dir or saved.get('name') != path.name
+                or phase not in ('upload', 'confirm') or type(instant) is not bool
+                or not isinstance(stored_plan, list) or len(stored_plan) != len(plan)
+                or any(not isinstance(item, dict) or set(item) != set(expected)
+                       or any(type(item.get(key)) is not int or item[key] != value
+                              for key, value in expected.items())
+                       for item, expected in zip(stored_plan, plan))
+                or type(done) is not int or not 0 <= done <= len(plan)
+                or not isinstance(parts, list) or len(parts) != done
+                or any(type(x) is not int or x != i for i, x in enumerate(parts))
+                or (phase == 'upload' and instant)
+                or (phase == 'confirm' and done != (0 if instant else len(plan)))):
+            raise Yun139Error(-1, '上传断点与文件、目标或阶段不符，已保留并停止')
+        _list_id(saved.get('parent_id'), root=True)
+        _list_id(saved.get('file_id'))
+        if not (instant and saved.get('upload_id') == ''):
+            self._upload_id(saved.get('upload_id'))
+        return saved
+
+    def _resume_parent(self, remote_dir: str, expected: str) -> str:
+        """从根只读核对原目标，不能用目录缓存或创建缺失目录。"""
+        parent = '/'
+        for name in remote_dir.split('/') if remote_dir else ():
+            self.session.check_active()
+            matches = [item for item in self.list_dir(parent) if item.get('name') == name]
+            if len(matches) != 1 or matches[0].get('type') != 'folder':
+                raise Yun139Error(-1, '原上传目录缺失或不唯一，断点已保留并停止')
+            parent = _list_id(matches[0].get('fileId'))
+        if parent != expected:
+            raise Yun139Error(-1, '原上传目录身份已变化，断点已保留并停止')
+        return parent
 
     @staticmethod
     def _plan_parts(size: int) -> list[dict]:
@@ -474,16 +539,16 @@ class Yun139Client:
         """
         path = Path(local_path)
         size = path.stat().st_size
-        md5, sha256 = hashes if hashes else self.digest(path)
-        if any(not isinstance(value, str) or len(value) != length
-               or any(c not in '0123456789abcdef' for c in value)
-               for value, length in ((md5, 32), (sha256, 64))):
-            raise Yun139Error(-1, '上传文件摘要异常，已停止')
         remote_dir = checked_remote_dir(remote_dir or '')
         if on_stage is not None:
-            on_stage("upload", path.name, size)
+            on_stage("hash", path.name, size)
+        md5, sha256 = self.digest(path)
+        if hashes is not None and (not isinstance(hashes, (tuple, list)) or len(hashes) != 2
+                                   or hashes[0] != md5 or hashes[1] != sha256):
+            raise Yun139Error(-1, '上传摘要与当前文件不符，已停止')
 
-        saved = resume.load() if resume is not None else {}
+        saved = self._checked_upload_state(resume.load() if resume is not None else {},
+                                           path, remote_dir, size, md5, sha256)
         parent = ""
         file_id = ""
         upload_id = ""
@@ -492,33 +557,12 @@ class Yun139Client:
         completed: set[int] = set()
         phase, instant = 'upload', False
         if saved:
-            done, parts = saved.get('done'), saved.get('parts')
-            phase, instant = saved.get('phase'), saved.get('instant')
-            stored_plan = saved.get('plan')
-            if (type(saved.get('version')) is not int or saved['version'] != 1
-                    or saved.get('md5') != md5 or saved.get('sha256') != sha256
-                    or type(saved.get('size')) is not int or saved['size'] != size
-                    or saved.get('remote_dir') != remote_dir or saved.get('name') != path.name
-                    or phase not in ('upload', 'confirm') or type(instant) is not bool
-                    or not isinstance(stored_plan, list) or len(stored_plan) != len(plan)
-                    or any(not isinstance(item, dict) or set(item) != set(expected)
-                           or any(type(item.get(key)) is not int or item[key] != value
-                                  for key, value in expected.items())
-                           for item, expected in zip(stored_plan, plan))
-                    or type(done) is not int or not 0 <= done <= len(plan)
-                    or not isinstance(parts, list) or len(parts) != done
-                    or any(type(x) is not int or x != i for i, x in enumerate(parts))
-                    or (phase == 'upload' and instant)
-                    or (phase == 'confirm' and done != (0 if instant else len(plan)))):
-                raise Yun139Error(-1, '上传断点与文件、目标或阶段不符，已保留并停止')
-            parent = self._upload_id(saved.get('parent_id'))
-            file_id = self._upload_id(saved.get('file_id'))
-            upload_id = saved.get('upload_id')
-            if instant and upload_id == '':
-                pass
-            else:
-                upload_id = self._upload_id(upload_id)
-            completed = set(parts)
+            parent = self._resume_parent(remote_dir, saved['parent_id'])
+            file_id, upload_id = saved['file_id'], saved['upload_id']
+            done, completed = saved['done'], set(saved['parts'])
+            phase, instant = saved['phase'], saved['instant']
+        if on_stage is not None:
+            on_stage("upload", path.name, size)
 
         def _persist() -> None:
             if resume is not None:

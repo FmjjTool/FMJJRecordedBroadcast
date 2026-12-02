@@ -54,7 +54,8 @@ from pathlib import Path
 from urllib.parse import quote, urlencode
 
 import requests
-from toolbox.netdisk_http import (NetdiskSession, PageGuard, upload_guard,
+from toolbox.netdisk_http import (NetdiskSession, PageGuard, bind_resume, upload_guard,
+                                 validate_upload_source,
                                  load_json_object, validate_remote_dir as checked_remote_dir)
 from toolbox.netdisk_progress import UploadProgress
 
@@ -746,6 +747,51 @@ class Drive115Client:
             self._digest_cache[key] = file_hashes(p, self.session.check_active)
         return self._digest_cache[key]
 
+    def validate_upload_resume(self, path, remote_dir: str, *, resume) -> bool:
+        """目录操作/去重前只校验本地断点，不发请求、不改断点。"""
+        self.session.check_active()
+        path, info = validate_upload_source(path)
+        remote_dir = checked_remote_dir(remote_dir or '')
+        saved = bind_resume(resume, self.session).load()
+        if not saved:
+            return False
+        md5, sha1 = file_hashes(path, self.session.check_active)
+        self._checked_upload_state(saved, path, remote_dir, info.st_size, md5, sha1.upper())
+        self.session.check_active()
+        return True
+
+    @staticmethod
+    def _checked_upload_state(saved, path, remote_dir, size, md5, sha1) -> dict:
+        if not saved:
+            return {}
+        fields = {'_identity', 'schema', 'md5', 'sha1', 'size', 'name', 'remote_dir',
+                  'cid', 'phase', 'pick_code', 'instant'}
+        if (set(saved) != fields or type(saved.get('schema')) is not int or saved['schema'] != 1
+                or saved.get('md5') != md5 or saved.get('sha1') != sha1
+                or type(saved.get('size')) is not int or saved['size'] != size
+                or not 0 < size <= 5 * 1024 ** 3
+                or saved.get('name') != path.name or saved.get('remote_dir') != remote_dir
+                or not _bounded_text(saved.get('cid'), 1024)
+                or saved.get('phase') != 'confirm'
+                or not _bounded_text(saved.get('pick_code'), 1024)
+                or type(saved.get('instant')) is not bool):
+            raise Drive115Error(-1, '上传断点与文件或目标不符或结果不明，已保留并停止')
+        _list_id(saved['cid'], root=True)
+        return saved
+
+    def _resume_parent(self, remote_dir: str, expected: str) -> str:
+        """恢复只读逐级解析当前路径；不使用目录缓存，不创建替代目录。"""
+        cid = ROOT_ID
+        for name in remote_dir.split('/') if remote_dir else ():
+            self.session.check_active()
+            matches = [item for item in self.list_entries(cid) if item['file_name'] == name]
+            if len(matches) != 1 or not matches[0]['dir']:
+                raise Drive115Error(-1, '原上传目录缺失或不唯一，断点已保留并停止')
+            cid = _list_id(matches[0]['fid'])
+        if cid != expected:
+            raise Drive115Error(-1, '原上传目录身份已变化，断点已保留并停止')
+        return cid
+
     @upload_guard
     def upload_file(self, local_path, remote_dir: str, on_progress=None,
                     on_stage=None, hashes=None, resume=None) -> dict:
@@ -769,22 +815,13 @@ class Drive115Client:
                 or hashes[0] != md5 or not isinstance(hashes[1], str) or hashes[1].upper() != sha1):
             raise Drive115Error(-1, '上传摘要与当前文件不符，已停止')
 
-        saved = resume.load() if resume is not None else {}
+        saved = self._checked_upload_state(resume.load() if resume is not None else {},
+                                           path, remote_dir, size, md5, sha1)
         cid, pick_code, instant = '', '', False
         phase = 'initializing'
         if saved:
-            fields = {'_identity', 'schema', 'md5', 'sha1', 'size', 'name', 'remote_dir',
-                      'cid', 'phase', 'pick_code', 'instant'}
-            if (set(saved) != fields or type(saved.get('schema')) is not int or saved['schema'] != 1
-                    or saved.get('md5') != md5 or saved.get('sha1') != sha1
-                    or type(saved.get('size')) is not int or saved['size'] != size
-                    or saved.get('name') != path.name or saved.get('remote_dir') != remote_dir
-                    or not _bounded_text(saved.get('cid'), 1024)
-                    or saved.get('phase') != 'confirm'
-                    or not _bounded_text(saved.get('pick_code'), 1024)
-                    or type(saved.get('instant')) is not bool):
-                raise Drive115Error(-1, '上传断点与文件或目标不符或结果不明，已保留并停止')
-            cid, pick_code, instant = saved['cid'], saved['pick_code'], saved['instant']
+            cid = self._resume_parent(remote_dir, saved['cid'])
+            pick_code, instant = saved['pick_code'], saved['instant']
             phase = 'confirm'
 
         def _persist() -> None:
@@ -808,7 +845,8 @@ class Drive115Client:
 
         if phase == 'confirm':
             return _finish()
-        # 先验证旧记录，再进行任何建目录或领取上传票据请求。
+        # 目录请求前也保存意图；响应不明时后续任务不能重放目录创建。
+        _persist()
         cid = self.ensure_dir(remote_dir)
         if not _bounded_text(cid, 1024):
             raise Drive115Error(-1, '上传目标目录未确认，已停止')
