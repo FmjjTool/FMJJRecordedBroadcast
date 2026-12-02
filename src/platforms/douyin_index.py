@@ -18,7 +18,13 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import hmac
+import math
+import re
+import threading
 import time
+import weakref
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -44,6 +50,257 @@ FANS_KEYS = {
 }
 
 _GENDER_CN = {"male": "男性", "female": "女性"}
+_MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+_MAX_JSON_NODES = 100000
+_MAX_JSON_DEPTH = 32
+_MAX_JSON_TEXT = 1024 * 1024
+_MAX_SEARCH_TOTAL = 50
+_MAX_DAYS = 365
+# Application safety limits, not claims about the remote protocol's maxima.
+_MAX_TOP_VIDEOS = 1000
+_MAX_FETCH_REQUESTS = _MAX_TOP_VIDEOS + 6
+_MANAGED_CLIENTS = weakref.WeakKeyDictionary()
+_CLIENT_STATE_LOCK = threading.RLock()
+_ENDPOINTS = frozenset({
+    "get_sug_great_user_list", "get_author_info",
+    "get_great_user_mile_Info", "get_great_item_mile_Info",
+    "get_great_user_top_video", "item_index_exist",
+    "get_great_user_fans_info", "get_similar_users",
+})
+_PATHS = frozenset("/api/v2/daren/" + name for name in _ENDPOINTS)
+
+
+def _invalid_request() -> RuntimeError:
+    return RuntimeError("抖音指数请求参数无效或超出安全范围")
+
+
+def _identifier(value, *, digits_only=False):
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise _invalid_request()
+    if isinstance(value, str) and len(value) > 256 or isinstance(value, int) and (value < 0 or value.bit_length() > 1024):
+        raise _invalid_request()
+    text = str(value).strip()
+    if (not 1 <= len(text) <= 256 or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text)
+            or digits_only and not re.fullmatch(r"[0-9]+", text)):
+        raise _invalid_request()
+    return text if isinstance(value, str) else value
+
+
+def _days(value) -> int:
+    if type(value) is not int or not 1 <= value <= _MAX_DAYS:
+        raise _invalid_request()
+    return value
+
+
+def _dates(start, end) -> tuple[str, str]:
+    if not all(isinstance(value, str) and re.fullmatch(r"[0-9]{8}", value) for value in (start, end)):
+        raise _invalid_request()
+    try:
+        first, last = (datetime.strptime(value, "%Y%m%d") for value in (start, end))
+    except ValueError:
+        raise _invalid_request() from None
+    if not 0 <= (last - first).days < _MAX_DAYS:
+        raise _invalid_request()
+    return start, end
+
+
+def _request_payload(path: str, payload: dict) -> dict:
+    if not isinstance(path, str) or path not in _PATHS or not isinstance(payload, dict):
+        raise _invalid_request()
+    endpoint = path.rsplit("/", 1)[-1]
+    if endpoint == "get_sug_great_user_list":
+        if set(payload) != {"keyword", "total"}:
+            raise _invalid_request()
+        keyword, total = payload["keyword"], payload["total"]
+        if (not isinstance(keyword, str) or not 1 <= len(keyword) <= 256 or not keyword.strip()
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in keyword)):
+            raise _invalid_request()
+        if isinstance(total, str) and re.fullmatch(r"[0-9]{1,3}", total):
+            total = int(total)
+        if type(total) is not int or not 1 <= total <= _MAX_SEARCH_TOTAL:
+            raise _invalid_request()
+        return {"keyword": keyword.strip(), "total": str(total)}
+    if endpoint == "item_index_exist":
+        if set(payload) != {"itemId", "startDate", "endDate"}:
+            raise _invalid_request()
+        start, end = _dates(payload["startDate"], payload["endDate"])
+        return {"itemId": str(_identifier(payload["itemId"], digits_only=True)),
+                "startDate": start, "endDate": end}
+    keys = {"user_id", "start_date", "end_date"} if endpoint == "get_great_user_top_video" else {"user_id"}
+    if set(payload) != keys:
+        raise _invalid_request()
+    result = {"user_id": _identifier(payload["user_id"])}
+    if endpoint == "get_great_user_top_video":
+        result["start_date"], result["end_date"] = _dates(payload["start_date"], payload["end_date"])
+    return result
+
+
+def _identity_digest(cookie) -> bytes:
+    if not isinstance(cookie, str) or not cookie or len(cookie) > 4 * 1024 * 1024:
+        raise RuntimeError("抖音指数需要登录")
+    return hashlib.sha256(cookie.encode("utf-8")).digest()
+
+
+def _check_client_identity(client) -> None:
+    """Managed clients retain a sticky in-memory identity guard, even when injected.
+
+    A caller-created client is a trusted transport/credential injection boundary.
+    Merely passing a make_client() instance explicitly never bypasses this guard.
+    """
+    with _CLIENT_STATE_LOCK:
+        state = _MANAGED_CLIENTS.get(client)
+        if state is None:
+            return
+        if state["stopped"]:
+            raise RuntimeError("抖音登录状态已变化，本次任务已停止")
+        try:
+            current = _identity_digest(_cookie())
+            if not hmac.compare_digest(current, state["identity"]):
+                raise RuntimeError()
+        except Exception:
+            state["stopped"] = True
+            raise RuntimeError("抖音登录状态不可用或已变化，本次任务已停止") from None
+
+
+def _invalid_response() -> RuntimeError:
+    return RuntimeError("抖音指数接口响应格式已变化，请稍后重试")
+
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise _invalid_response()
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(_value):
+    raise _invalid_response()
+
+
+def _check_json_tree(value) -> None:
+    pending = [(value, 0)]
+    count = 0
+    while pending:
+        node, depth = pending.pop()
+        count += 1
+        if count > _MAX_JSON_NODES or depth > _MAX_JSON_DEPTH:
+            raise _invalid_response()
+        if isinstance(node, dict):
+            for key, item in node.items():
+                if not isinstance(key, str) or len(key) > 4096:
+                    raise _invalid_response()
+                pending.append((item, depth + 1))
+        elif isinstance(node, list):
+            pending.extend((item, depth + 1) for item in node)
+        elif isinstance(node, str):
+            if len(node) > _MAX_JSON_TEXT:
+                raise _invalid_response()
+        elif isinstance(node, float):
+            if not math.isfinite(node):
+                raise _invalid_response()
+        elif isinstance(node, int) and not isinstance(node, bool):
+            if node.bit_length() > 256:
+                raise _invalid_response()
+        elif node is not None and not isinstance(node, bool):
+            raise _invalid_response()
+
+
+def _strict_json(raw):
+    try:
+        value = json.loads(raw, object_pairs_hook=_unique_json_object,
+                           parse_constant=_reject_json_constant)
+        _check_json_tree(value)
+        return value
+    except Exception:
+        raise _invalid_response() from None
+
+
+def _list_of_objects(value) -> list[dict]:
+    # Optional list fields have historically used null or been omitted.
+    if value is None:
+        return []
+    if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
+        raise _invalid_response()
+    return value
+
+
+def _check_scalar_fields(row: dict, text=(), numeric=(), identifiers=()) -> None:
+    for key in text:
+        value = row.get(key)
+        if value is not None and not isinstance(value, str):
+            raise _invalid_response()
+    for key in identifiers:
+        value = row.get(key)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (str, int))):
+            raise _invalid_response()
+    for key in numeric:
+        value = row.get(key)
+        if value is None or value == "":
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+            raise _invalid_response()
+        try:
+            if not math.isfinite(float(value)):
+                raise _invalid_response()
+        except (ValueError, OverflowError):
+            raise _invalid_response() from None
+
+
+def _validate_data(path: str, data: dict) -> dict:
+    endpoint = path.rsplit("/", 1)[-1]
+    if endpoint in {"get_sug_great_user_list", "get_similar_users"}:
+        key = "userlist" if endpoint == "get_sug_great_user_list" else "similar_user_list"
+        for row in _list_of_objects(data.get(key)):
+            _check_scalar_fields(row,
+                text=("user_name", "first_tag_name", "second_tag_name", "avatar_uri", "avatar_url"),
+                identifiers=("user_id", "aweme_id"),
+                numeric=("rank", "follow_count", "fans_count", "like_count", "item_count"))
+    elif endpoint == "get_author_info":
+        _check_scalar_fields(data,
+            text=("user_name", "first_tag_name", "second_tag_name", "user_introduction"),
+            identifiers=("user_id", "aweme_id"),
+            numeric=("fans_count", "like_count", "item_count"))
+        milestone = data.get("fans_milestone")
+        if milestone is not None and not isinstance(milestone, dict):
+            raise _invalid_response()
+        if milestone:
+            _check_scalar_fields(milestone, identifiers=("first_1w_fans_date", "first_10w_fans_date",
+                                                        "first_30w_fans_date", "first_100w_fans_date"))
+    elif endpoint in {"get_great_user_mile_Info", "get_great_item_mile_Info"}:
+        for key in ("like_info", "fans_info", "share_info", "comment_info", "item_info"):
+            segment = data.get(key)
+            if segment is None:
+                continue
+            if endpoint == "get_great_item_mile_Info":
+                rows = _list_of_objects(segment)
+            elif isinstance(segment, dict):
+                rows = [segment]
+            else:
+                raise _invalid_response()
+            for row in rows:
+                keys = [name for name in row if name.startswith(("new_", "exchange_by_"))
+                        or "_average_count_by_" in name]
+                _check_scalar_fields(row, numeric=keys)
+        for key in ("likelistday", "fanslistday", "sharelistday", "commentlistday", "itemlistday"):
+            for row in _list_of_objects(data.get(key)):
+                _check_scalar_fields(row, identifiers=("date",), numeric=("count",))
+    elif endpoint == "get_great_user_top_video":
+        videos = _list_of_objects(data.get("like_list"))
+        if len(videos) > _MAX_TOP_VIDEOS:
+            raise RuntimeError("抖音指数作品数量超出安全上限，本次任务已停止")
+        for row in videos:
+            _check_scalar_fields(row, text=("video_text",),
+                identifiers=("item_id", "create_time"),
+                numeric=("like_cnt", "coment_cnt", "share_cnt", "follow_cnt"))
+    elif endpoint == "item_index_exist":
+        _check_scalar_fields(data, text=("item_statue",), numeric=("item_index",))
+    elif endpoint == "get_great_user_fans_info":
+        for key in FANS_KEYS:
+            _parse_dist(data.get(key))
+            _parse_dist(data.get(key + "_Tgi"))
+    return data
 
 
 def _cookie() -> str:
@@ -63,11 +320,12 @@ def _parse_cookie(s: str) -> dict:
 
 def make_client() -> httpx.Client:
     """带抖音登录态的 HTTP 客户端（无 Cookie 时抛清晰错误）。"""
-    cookie = _cookie()
-    if not cookie:
-        raise RuntimeError("未配置抖音 Cookie：请到「Cookie 管理」→ 抖音 → 浏览器登录"
-                           "（抖音指数接口需要登录态）")
-    return httpx.Client(
+    try:
+        cookie = _cookie()
+        identity = _identity_digest(cookie)
+    except Exception:
+        raise RuntimeError("抖音指数登录状态不可用") from None
+    client = httpx.Client(
         headers={
             "user-agent": UA_PC,
             "accept": "application/json, text/plain, */*",
@@ -75,23 +333,61 @@ def make_client() -> httpx.Client:
             "referer": _REFERER,
         },
         cookies=_parse_cookie(cookie),
-        timeout=20,
+        timeout=httpx.Timeout(20, connect=10),
+        follow_redirects=False,
+        trust_env=False,
     )
+    with _CLIENT_STATE_LOCK:
+        _MANAGED_CLIENTS[client] = {"identity": identity, "stopped": False}
+    return client
 
 
 def _post(client: httpx.Client, path: str, payload: dict) -> dict:
-    r = client.post(_BASE + path, json=payload,
-                    headers={"content-type": "application/json"})
-    if r.status_code == 401:
-        raise RuntimeError("抖音 Cookie 已失效（401 未登录）：请到「Cookie 管理」重新登录抖音")
-    r.raise_for_status()
+    payload = _request_payload(path, payload)
+    _check_client_identity(client)
     try:
-        d = r.json()
-    except Exception:
-        raise RuntimeError(f"接口返回非 JSON（{path}，HTTP {r.status_code}）") from None
-    if d.get("status") not in (0,):
-        raise RuntimeError(f"接口返回错误：{d.get('msg') or d.get('status')}（{path}）")
-    return d.get("data") or {}
+        with client.stream("POST", _BASE + path, json=payload,
+                           headers={"content-type": "application/json"},
+                           timeout=httpx.Timeout(20, connect=10), follow_redirects=False) as response:
+            status = response.status_code
+            if status == 401:
+                raise RuntimeError("抖音指数需要登录")
+            if type(status) is not int or not 200 <= status < 300:
+                raise RuntimeError("抖音指数请求未成功，请稍后重试")
+            media_types = response.headers.get_list("content-type")
+            if len(media_types) != 1 or media_types[0].partition(";")[0].strip().lower() != "application/json":
+                raise _invalid_response()
+            lengths = response.headers.get_list("content-length")
+            if len(lengths) > 1:
+                raise _invalid_response()
+            if lengths and (not re.fullmatch(r"[0-9]+", lengths[0].strip())
+                            or int(lengths[0]) > _MAX_RESPONSE_BYTES):
+                raise _invalid_response()
+            body = bytearray()
+            deadline = time.monotonic() + 30
+            for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                if time.monotonic() >= deadline or len(body) + len(chunk) > _MAX_RESPONSE_BYTES:
+                    raise RuntimeError("抖音指数响应超出安全限额")
+                body.extend(chunk)
+            d = _strict_json(bytes(body).decode("utf-8-sig", errors="strict"))
+    except httpx.HTTPError:
+        raise RuntimeError("抖音指数网络请求失败，请稍后重试") from None
+    except (UnicodeError, ValueError):
+        raise _invalid_response() from None
+    finally:
+        _check_client_identity(client)
+    if not isinstance(d, dict) or type(d.get("status")) is not int:
+        raise _invalid_response()
+    if d["status"] != 0:
+        raise RuntimeError("抖音指数接口拒绝本次请求，请检查登录状态或稍后重试")
+    data = d.get("data")
+    if data is None:
+        data = {}
+    if not isinstance(data, dict):
+        raise _invalid_response()
+    result = _validate_data(path, data)
+    _check_client_identity(client)
+    return result
 
 
 # ==================== 单接口 ====================
@@ -103,7 +399,7 @@ def search_daren(keyword: str, total: int = 20,
     c = client or make_client()
     try:
         data = _post(c, "/api/v2/daren/get_sug_great_user_list",
-                     {"keyword": keyword, "total": str(total)})
+                     {"keyword": keyword, "total": total})
         return data.get("userlist") or []
     finally:
         if own:
@@ -163,7 +459,7 @@ def get_item_index(item_id: str, start_date: str, end_date: str,
     c = client or make_client()
     try:
         data = _post(c, "/api/v2/daren/item_index_exist",
-                     {"itemId": str(item_id), "startDate": start_date, "endDate": end_date})
+                     {"itemId": item_id, "startDate": start_date, "endDate": end_date})
         return str(data.get("item_index") or "") if data.get("item_statue") == "succeed" else ""
     finally:
         if own:
@@ -208,22 +504,29 @@ def get_similar_users(uid: str, client: httpx.Client | None = None) -> list[dict
 
 
 def _parse_dist(raw) -> list[dict]:
-    """粉丝画像字段为 JSON 字符串（"[{\"name\":..,\"value\":..}]"），解析失败返回空。"""
-    if not raw:
+    """Validate secondary JSON; missing/null/empty fields remain legitimate empties."""
+    if raw is None or raw == "":
         return []
-    if isinstance(raw, list):
-        return [x for x in raw if isinstance(x, dict)]
-    try:
-        items = json.loads(raw)
-        return [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
-    except Exception:
+    if isinstance(raw, str):
+        if len(raw) > _MAX_JSON_TEXT:
+            raise _invalid_response()
+        items = _strict_json(raw)
+    else:
+        items = raw
+        _check_json_tree(items)
+    if items is None:
         return []
+    items = _list_of_objects(items)
+    for item in items:
+        _check_scalar_fields(item, text=("name",), numeric=("value",))
+    return items
 
 
 # ==================== 全量抓取 ====================
 
 def date_range(days: int = 30) -> tuple[str, str]:
     """视频统计时间范围：[今天-days+1, 今天]，格式 YYYYMMDD。"""
+    days = _days(days)
     end = datetime.now()
     start = end - timedelta(days=days - 1)
     return start.strftime("%Y%m%d"), end.strftime("%Y%m%d")
@@ -234,31 +537,47 @@ def fetch_daren_all(uid: str, days: int = 30, progress=None) -> dict:
 
     progress(msg) 可选回调（后台线程内调用）。
     """
+    uid = _identifier(uid)
+    days = _days(days)
+    if progress is not None and not callable(progress):
+        raise _invalid_request()
     say = progress or (lambda msg: None)
     start_date, end_date = date_range(days)
     client = make_client()
+    request_count = 0
+
+    def request(call, *args):
+        nonlocal request_count
+        request_count += 1
+        if request_count > _MAX_FETCH_REQUESTS:
+            raise RuntimeError("抖音指数请求数量超出安全上限，本次任务已停止")
+        return call(*args, client=client)
+
     try:
         say("获取达人信息...")
-        author = get_author_info(uid, client)
+        author = request(get_author_info, uid)
         time.sleep(0.4)
         say("获取核心指标（昨日/近7天/近15天/近30天）...")
-        core = get_core_metrics(uid, client)
+        core = request(get_core_metrics, uid)
         time.sleep(0.4)
         say("获取稿均指标...")
-        item_metrics = get_item_metrics(uid, client)
+        item_metrics = request(get_item_metrics, uid)
         time.sleep(0.4)
         say("获取达人视频列表...")
-        videos = get_top_videos(uid, start_date, end_date, client)
+        videos = request(get_top_videos, uid, start_date, end_date)
         for i, v in enumerate(videos):
             time.sleep(0.4)
             say(f"获取视频指数 {i + 1}/{len(videos)}...")
-            v["video_index"] = get_item_index(v.get("item_id", ""), start_date, end_date, client)
+            item_id = v.get("item_id")
+            # Removed/private rows without an ID have no index query target.
+            v["video_index"] = (request(get_item_index, item_id, start_date, end_date)
+                                if item_id not in (None, "") else "")
         time.sleep(0.4)
         say("获取粉丝画像（地域/年龄/性别/手机/兴趣）...")
-        fans = get_fans_profile(uid, client)
+        fans = request(get_fans_profile, uid)
         time.sleep(0.4)
         say("获取相似达人...")
-        similar = get_similar_users(uid, client)
+        similar = request(get_similar_users, uid)
     finally:
         client.close()
 
