@@ -7,13 +7,41 @@
 
 from __future__ import annotations
 
+import json
 import threading
 from urllib.parse import urlparse
 
 from toolbox.config_manager import load_convert_config, save_convert_config
+from toolbox.output_privacy import json_bytes, public_payload
 from toolbox.platform_names import MEDIA_PLATFORM_NAMES
+from toolbox.task_file_log import clean_message
 
 _MAX_BATCH_LINES = 200
+
+
+def _public_output(value):
+    """Return only a bounded, safe final JSON representation."""
+    try:
+        return json.loads(json_bytes(public_payload(value)))
+    except Exception:  # noqa: BLE001 - fixed failure text can also collide
+        raise ValueError() from None
+
+
+def _public_text(value, *fallbacks):
+    """Check output scalars before truth tests or string conversion."""
+    for value in (value, *fallbacks):
+        if type(value) not in (str, int, float, bool, type(None)):
+            raise ValueError() from None
+        if value:
+            break
+    return str(_public_output(value))
+
+
+def _message(value):
+    value = clean_message(value)
+    if type(value) is not str:
+        raise ValueError() from None
+    return _public_output(value)
 
 
 def _manager():
@@ -62,8 +90,8 @@ def overview() -> dict:
         except Exception:
             platform = ""
         group_text = "、".join(
-            (str(gid) + " " + str(groups.get(str(gid)) or "")).strip()
-            for gid in account.group_ids if str(gid))
+            (_public_text(gid) + " " + _public_text(groups.get(str(gid)), "")).strip()
+            for gid in account.group_ids if _public_text(gid))
         rows.append({
             "name": account.name or account.url,
             "url": account.url,
@@ -83,10 +111,10 @@ def overview() -> dict:
         "rate_interval": 10,
         "incremental": bool(cfg.get("inc_db_checked", True)),
         "auto_download": bool(cfg.get("auto_dl_checked", False)),
-        "date_start": str(cfg.get("fetch_date_start") or ""),
-        "date_end": str(cfg.get("fetch_date_end") or ""),
+        "date_start": _public_text(cfg.get("fetch_date_start"), ""),
+        "date_end": _public_text(cfg.get("fetch_date_end"), ""),
     }
-    return {
+    return _public_output({
         "accounts": rows,
         "total": len(rows),
         "by_platform": [
@@ -97,7 +125,7 @@ def overview() -> dict:
         "settings": settings,
         "note": ("可勾选账号后「获取最新」，或在下方批量解析链接；"
                  "运行日志与结果只在本次任务内显示。"),
-    }
+    })
 
 
 # ==================== 批量解析 / 采集 ====================
@@ -139,7 +167,8 @@ def parse_batch(payload: dict, log=None, on_progress=None,
         if _is_account_url(url):
             if url in existing:
                 counts["duplicate_accounts"] += 1
-                _log(log, logs, f"{line} 账号已存在，跳过：{url[:60]}")
+                _log(log, logs, "", builder=lambda:
+                     f"{line} 账号已存在，跳过：{_public_text(url)[:60]}")
                 continue
             name = ""
             try:
@@ -150,25 +179,29 @@ def parse_batch(payload: dict, log=None, on_progress=None,
             if manager.add_account(url, name=name):
                 existing.add(url)
                 counts["accounts"] += 1
-                _log(log, logs, f"{line} 已添加账号：{name or url[:60]}")
+                _log(log, logs, "", builder=lambda:
+                     f"{line} 已添加账号：{_public_text(name, '') or _public_text(url)[:60]}")
             else:
                 counts["duplicate_accounts"] += 1
-                _log(log, logs, f"{line} 账号已存在，跳过：{url[:60]}")
+                _log(log, logs, "", builder=lambda:
+                     f"{line} 账号已存在，跳过：{_public_text(url)[:60]}")
             continue
         try:
             info = download_ops.parse_url_info(raw)
         except Exception as exc:  # noqa: BLE001
             counts["failed"] += 1
-            _log(log, logs, f"{line} {url[:70]}（{exc}）")
+            _log(log, logs, "", builder=lambda:
+                 f"{line} {_public_text(url)[:70]}（{exc}）")
             continue
         added = int(insert_items([info]) or 0)
         counts["posts"] += 1
         counts["new_posts"] += added
-        _log(log, logs, f"{line} "
-                        + ("已存入「已获取」" if added else "已存在，未重复入库")
-                        + f"：{info.summary()}")
+        _log(log, logs, "", builder=lambda:
+             f"{line} "
+             + ("已存入「已获取」" if added else "已存在，未重复入库")
+             + f"：{info.summary()}")
     _progress(on_progress, len(lines), len(lines), "处理完成")
-    return {
+    return _public_output({
         "ok": not cancelled,
         "cancelled": cancelled,
         "total": len(lines),
@@ -179,7 +212,7 @@ def parse_batch(payload: dict, log=None, on_progress=None,
                     f"作品 {counts['posts']} 条（新入库 {counts['new_posts']}），"
                     f"失败 {counts['failed']}")
                   + ("（已取消）" if cancelled else ""),
-    }
+    })
 
 
 def ensure_collectable(payload: dict) -> list:
@@ -228,11 +261,13 @@ def collect(payload: dict, log=None, on_progress=None,
         if is_cancelled and is_cancelled():
             cancel_event.set()
         if event.get("type") == "log":
-            _log(log, logs, str(event.get("text") or ""))
+            _log(log, logs, "", builder=lambda:
+                 _public_text(event.get("text"), ""))
         elif event.get("type") == "progress":
             done["n"] = int(event.get("done") or 0)
             _progress(on_progress, done["n"], total_accounts,
-                      str(event.get("label") or "采集进度"))
+                      "", builder=lambda:
+                      _public_text(event.get("label"), "采集进度"))
 
     def persist_batch(posts, inc) -> tuple:
         try:
@@ -255,7 +290,7 @@ def collect(payload: dict, log=None, on_progress=None,
         date_start=date_start, date_end=date_end,
         insert_items=insert_items, persist_batch=persist_batch)
     _progress(on_progress, total_accounts, total_accounts, "采集完成")
-    return {
+    return _public_output({
         "ok": not cancel_event.is_set(),
         "cancelled": cancel_event.is_set(),
         "accounts": total_accounts,
@@ -263,7 +298,7 @@ def collect(payload: dict, log=None, on_progress=None,
         "logs": (logs + list(run_log or []))[-300:],
         "summary": (f"{total_accounts} 个账号完成，共处理 {int(total or 0)} 条内容")
                    + ("（已取消，剩余账号跳过）" if cancel_event.is_set() else ""),
-    }
+    })
 
 
 def save_settings(payload: dict) -> dict:
@@ -276,19 +311,34 @@ def save_settings(payload: dict) -> dict:
     if "date_end" in payload:
         cfg["fetch_date_end"] = str(payload.get("date_end") or "")
     save_convert_config(cfg)
-    return {"ok": True, "incremental": bool(cfg.get("inc_db_checked", True)),
+    return _public_output({"ok": True, "incremental": bool(cfg.get("inc_db_checked", True)),
             "date_start": cfg.get("fetch_date_start") or "",
-            "date_end": cfg.get("fetch_date_end") or ""}
+            "date_end": cfg.get("fetch_date_end") or ""})
 
 
-def _log(log, logs, text: str) -> None:
-    if not text:
+def _log(log, logs, text: str, *, builder=None) -> None:
+    try:
+        if builder is not None:
+            text = builder()
+        if type(text) is str and not text:
+            return
+        text = _message(text)
+    except Exception:  # noqa: BLE001 - output failure must not repeat business work
         return
-    logs.append(str(text))
+    logs.append(text)
     if log:
-        log(str(text))
+        log(text)
 
 
-def _progress(on_progress, done, total, text) -> None:
+def _progress(on_progress, done, total, text, *, builder=None) -> None:
     if on_progress:
-        on_progress(done, total, text)
+        try:
+            if builder is not None:
+                text = builder()
+            if type(done) is not int or type(total) is not int:
+                return
+            output = _public_output({"done": done, "total": total,
+                                     "text": _message(text)})
+        except Exception:  # noqa: BLE001 - unsafe progress is omitted
+            return
+        on_progress(output["done"], output["total"], output["text"])

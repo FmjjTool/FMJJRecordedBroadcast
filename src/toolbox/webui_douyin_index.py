@@ -11,6 +11,8 @@ import json
 from pathlib import Path
 
 from platforms import douyin_index as dxi
+from toolbox.output_privacy import json_bytes, public_payload
+from toolbox.task_file_log import clean_message
 
 _CORE_ROWS = [
     ("新增点赞量", "like_info", "new_like_count_by_"),
@@ -29,6 +31,24 @@ _AVG_ROWS = [
 ]
 _FANS_DIMS = ("省份分布", "城市级别", "城市分布", "年龄分布", "性别分布",
               "手机品牌", "手机价格", "兴趣标签")
+
+
+def _public_output(value):
+    """Return only a bounded, safe final JSON representation."""
+    try:
+        return json.loads(json_bytes(public_payload(value)))
+    except Exception:  # noqa: BLE001 - fixed failure text can also collide
+        raise ValueError() from None
+
+
+def _public_text(value, *fallbacks):
+    """Check scalar alternatives before truth tests or string conversion."""
+    for value in (value, *fallbacks):
+        if type(value) not in (str, int, float, bool, type(None)):
+            raise ValueError() from None
+        if value:
+            break
+    return str(_public_output(value))
 
 
 def _root() -> Path:
@@ -52,21 +72,24 @@ def _reports() -> list[dict]:
             continue
         meta = data.get("meta") or {}
         author = data.get("author") or {}
-        rows.append({
+        fetched_value = meta.get("fetched_at")
+        fetched_text = _public_text(fetched_value, "")
+        # Keep the validated raw key private so filtering cannot reorder rows.
+        rows.append((str(fetched_value or ""), {
             "name": folder.name,
-            "nick": str(author.get("user_name") or folder.name),
-            "uid": str(author.get("aweme_id") or meta.get("uid") or ""),
-            "fetched_at": str(meta.get("fetched_at") or ""),
+            "nick": _public_text(author.get("user_name"), folder.name),
+            "uid": _public_text(author.get("aweme_id"), meta.get("uid"), ""),
+            "fetched_at": fetched_text,
             "days": meta.get("days"),
-        })
-    rows.sort(key=lambda item: item["fetched_at"], reverse=True)
-    return rows
+        }))
+    rows.sort(key=lambda item: item[0], reverse=True)
+    return [row for _sort_key, row in rows]
 
 
 def overview() -> dict:
     rows = _reports()
-    return {"reports": rows, "total": len(rows),
-            "note": "抓取后保存指数快照，并按视频 ID 回写已有抖音资产；未匹配的作品不新建。"}
+    return _public_output({"reports": rows, "total": len(rows),
+            "note": "抓取后保存指数快照，并按视频 ID 回写已有抖音资产；未匹配的作品不新建。"})
 
 
 def _find(name: str) -> Path:
@@ -137,7 +160,7 @@ def load_report(name: str) -> dict:
     for key in ("likelistday", "fanslistday", "sharelistday",
                 "commentlistday", "itemlistday"):
         for item in core.get(key) or []:
-            day = str(item.get("date") or "")
+            day = _public_text(item.get("date"), "")
             if len(day) != 8:
                 continue
             label = f"{day[:4]}-{day[4:6]}-{day[6:]}"
@@ -158,13 +181,13 @@ def load_report(name: str) -> dict:
     for video in sorted(data.get("videos") or [],
                         key=lambda v: str(v.get("create_time") or ""),
                         reverse=True):
-        created = str(video.get("create_time") or "")
+        created = _public_text(video.get("create_time"), "")
         day = (f"{created[:4]}-{created[4:6]}-{created[6:]}"
                if len(created) == 8 else "-")
-        item_id = str(video.get("item_id") or "")
+        item_id = _public_text(video.get("item_id"), "")
         videos.append({
             "date": day,
-            "text": str(video.get("video_text") or ""),
+            "text": _public_text(video.get("video_text"), ""),
             "like": _count(video.get("like_cnt")),
             "comment": _count(video.get("coment_cnt")),
             "share": _count(video.get("share_cnt")),
@@ -183,7 +206,7 @@ def load_report(name: str) -> dict:
             value = item.get("value")
             fan_rows.append({
                 "dimension": label,
-                "name": str(item.get("name") or ""),
+                "name": _public_text(item.get("name"), ""),
                 "pct": (f"{value * 100:.2f}%"
                         if isinstance(value, (int, float)) else "-"),
                 "tgi": (f"{tgi.get(str(item.get('name'))):.2f}"
@@ -195,30 +218,30 @@ def load_report(name: str) -> dict:
     for user in data.get("similar_users") or []:
         similar.append({
             "rank": user.get("rank"),
-            "name": str(user.get("user_name") or ""),
-            "uid": str(user.get("aweme_id") or "-"),
+            "name": _public_text(user.get("user_name"), ""),
+            "uid": _public_text(user.get("aweme_id"), "-"),
             "fans": _count(user.get("follow_count")),
             "likes": _count(user.get("like_count")),
             "items": user.get("item_count"),
-            "tags": (f'{user.get("first_tag_name") or ""}/'
-                     f'{user.get("second_tag_name") or ""}'),
+            "tags": (f'{_public_text(user.get("first_tag_name"), "")}/'
+                     f'{_public_text(user.get("second_tag_name"), "")}'),
         })
 
-    return {
+    return _public_output({
         "name": name,
         "meta": {"fetched_at": meta.get("fetched_at") or "",
                  "days": meta.get("days"),
                  "start_date": meta.get("start_date") or "",
                  "end_date": meta.get("end_date") or ""},
         "author": {
-            "name": str(author.get("user_name") or name),
-            "uid": str(author.get("aweme_id") or ""),
-            "tags": (f'{author.get("first_tag_name") or ""}/'
-                     f'{author.get("second_tag_name") or ""}').strip("/"),
+            "name": _public_text(author.get("user_name"), name),
+            "uid": _public_text(author.get("aweme_id"), ""),
+            "tags": (f'{_public_text(author.get("first_tag_name"), "")}/'
+                     f'{_public_text(author.get("second_tag_name"), "")}').strip("/"),
             "fans": _count(author.get("fans_count")),
             "likes": _count(author.get("like_count")),
             "items": author.get("item_count"),
-            "intro": str(author.get("user_introduction") or "")[:200],
+            "intro": _public_text(author.get("user_introduction"), "")[:200],
         },
         "core": core_rows,
         "avg": avg_rows,
@@ -226,7 +249,7 @@ def load_report(name: str) -> dict:
         "videos": videos,
         "fans": fan_rows,
         "similar": similar,
-    }
+    })
 
 
 def search(payload: dict) -> dict:
@@ -247,7 +270,7 @@ def search(payload: dict) -> dict:
         raise ValueError("搜索失败：请检查登录状态与网络连接后重试") from exc
     items = []
     for row in rows:
-        uid = str(row.get("user_id") or row.get("uid") or "")
+        uid = _public_text(row.get("user_id"), row.get("uid"), "")
         if not uid:
             continue
         try:
@@ -257,13 +280,13 @@ def search(payload: dict) -> dict:
             fans = 0
         items.append({
             "uid": uid,
-            "name": str(row.get("user_name") or row.get("nick_name") or ""),
-            "douyin_id": str(row.get("aweme_id") or row.get("unique_id") or row.get("short_id") or ""),
+            "name": _public_text(row.get("user_name"), row.get("nick_name"), ""),
+            "douyin_id": _public_text(row.get("aweme_id"), row.get("unique_id"), row.get("short_id"), ""),
             "fans": fans,
-            "avatar": str(row.get("avatar_uri") or row.get("avatar_url") or ""),
+            "avatar": _public_text(row.get("avatar_uri"), row.get("avatar_url"), ""),
         })
-    return {"items": items, "total": len(items), "keyword": keyword,
-            "note": "只读搜索；选择达人并确认后抓取快照、回写已有资产。"}
+    return _public_output({"items": items, "total": len(items), "keyword": keyword,
+            "note": "只读搜索；选择达人并确认后抓取快照、回写已有资产。"})
 
 
 def fetch(payload: dict, on_progress=None, on_log=None,
@@ -285,24 +308,28 @@ def fetch(payload: dict, on_progress=None, on_log=None,
         raise ValueError("任务已取消")
 
     def say(message) -> None:
+        try:
+            message = _public_output(clean_message(message))
+        except Exception:  # noqa: BLE001 - unsafe output reaches neither callback
+            return
         if on_log:
-            on_log(str(message))
+            on_log(message)
         if on_progress:
-            on_progress(None, str(message))
+            on_progress(None, message)
 
     try:
         result = douyin_index_service.fetch_and_save(
             uid, days, progress=say, is_cancelled=is_cancelled)
     except douyin_index_service.FetchCancelled:
-        return {"cancelled": True, "warning": True, "summary": "已取消，未回写资产"}
+        return _public_output({"cancelled": True, "warning": True, "summary": "已取消，未回写资产"})
     except Exception as exc:  # noqa: BLE001
         raise ValueError("抓取或保存失败：请检查登录状态、网络连接与导出目录权限后重试") from exc
     data, path = result["data"], result["path"]
     outcome = result["writeback"]
-    name = str((data.get("author") or {}).get("user_name") or uid)
+    name = _public_text((data.get("author") or {}).get("user_name"), uid)
     videos = len(data.get("videos") or [])
-    fetched_at = str((data.get("meta") or {}).get("fetched_at") or "")
-    return {
+    fetched_at = _public_text((data.get("meta") or {}).get("fetched_at"), "")
+    return _public_output({
         "name": name,
         "file": Path(path).name,
         "videos": videos,
@@ -310,6 +337,6 @@ def fetch(payload: dict, on_progress=None, on_log=None,
         "fetched_at": fetched_at,
         "writeback": outcome,
         "warning": bool(outcome.get("errors") or outcome.get("invalid") or outcome.get("cancelled")),
-        "summary": f"「{name}」指数快照已保存（{videos} 个视频 · 近 {days} 天）；{outcome['summary']}",
+        "summary": f"「{name}」指数快照已保存（{videos} 个视频 · 近 {days} 天）；{_public_text(outcome['summary'])}",
         "note": "在资产库刷新查看；仅更新精确匹配的视频指标，保留作品内容与本地文件。",
-    }
+    })

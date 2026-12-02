@@ -44,12 +44,15 @@ class TrackerService:
                     if not result.get("cancelled"):
                         result = dict(result, cancelled=True,
                                       summary="采集已取消；已完成部分已保留")
+                    result = webui_trackers.public_result(result)
                     task.result = result
                     if result.get("summary"):
                         task.log(result["summary"])
                     raise JobCancelled()
                 return result
             except JobCancelled:
+                raise
+            except webui_trackers.TrackerOutputError:
                 raise
             except Exception:
                 raise ValueError("账号采集失败，请稍后重试") from None
