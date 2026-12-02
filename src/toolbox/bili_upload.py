@@ -777,18 +777,16 @@ class BiliUploader:
         return response, f'HTTP {response.status_code}'
 
     def _upload_cover(self, video, cover):
-        from PIL import Image
+        from .image_safety import image_jpeg
         from .recording_file_store import recording_directory, recording_temporary_directory
         from .utils import find_ffmpeg_exe
         self._check_cancel()
         def normalized(content):
-            with Image.open(BytesIO(content)) as image:
-                width, height = image.size
-                if not 0 < width <= 8192 or not 0 < height <= 8192 or width * height > 20000000:
-                    raise UploadError('封面像素数量超过安全预算')
-                image.load();rgb = image.convert('RGB');rgb.thumbnail((1920, 1080))
-                output = BytesIO();rgb.save(output, 'JPEG', quality=90);rgb.close()
-            data = output.getvalue()
+            data = image_jpeg(content, width=1920, height=1080, quality=90,
+                              jpeg_bytes=2 * 1024**2, max_bytes=20 * 1024**2,
+                              max_pixels=20000000, max_side=8192,
+                              allowed_formats=('JPEG', 'PNG', 'WEBP', 'BMP'),
+                              check=self._check_cancel)
             if not 0 < len(data) <= 2 * 1024**2:
                 raise UploadError('封面超过大小预算')
             return data
@@ -816,6 +814,7 @@ class BiliUploader:
         except Exception:
             self._check_cancel()
             raise UploadError('封面未能安全读取或生成，已停止上传') from None
+        self._check_cancel()
         data_uri = 'data:image/jpeg;base64,' + base64.b64encode(image_data).decode('ascii')
         data = self._require_ok(self._json(self.member, 'POST', 'https://member.bilibili.com/x/vu/web/cover/up',
             data={'cover':data_uri, 'csrf':self.csrf}))

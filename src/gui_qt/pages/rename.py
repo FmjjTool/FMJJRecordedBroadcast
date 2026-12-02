@@ -47,6 +47,8 @@ from gui_qt import theme
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
 from toolbox import bili_upload as BU
+from toolbox.image_safety import image_raster
+from gui_qt.safe_image import qimage_from_raster
 
 
 # Windows：ERROR_SHARING_VIOLATION / ERROR_LOCK_VIOLATION
@@ -675,10 +677,27 @@ class RenamePage(BasePage):
         self._clear_thumb()
         self.video_info_label.setText(f"{filename}\n加载中...")
 
+        def cancelled():
+            return self._load_token is not token
+
+        def checkpoint():
+            if cancelled():
+                raise RuntimeError("已停止加载预览")
+
         def work():
-            info = get_video_info(video_path)
-            thumb = capture_video_frame(video_path)
-            return info, thumb
+            info = get_video_info(video_path, cancel=cancelled)
+            checkpoint()
+            thumb = capture_video_frame(video_path, cancel=cancelled)
+            checkpoint()
+            raster = None
+            if thumb:
+                try:
+                    raster = image_raster(thumb, max_frames=1,
+                                          max_total_pixels=40_000_000,
+                                          allowed_formats=("JPEG",), check=checkpoint)
+                except Exception:
+                    checkpoint()
+            return info, raster
 
         def done(result, err):
             if self._load_token is not token:
@@ -701,8 +720,11 @@ class RenamePage(BasePage):
             self.video_info_label.setText(info_text)
             self._apply_video_date_range(video_path, duration)
 
-            if thumb and os.path.exists(thumb):
-                pm = QPixmap(thumb)
+            if thumb is not None:
+                try:
+                    pm = QPixmap.fromImage(qimage_from_raster(thumb))
+                except Exception:
+                    pm = QPixmap()
                 if not pm.isNull():
                     self._thumb_source = pm
                     self._thumb_pm = pm
