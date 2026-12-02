@@ -7,6 +7,7 @@ An agent's development/test authorization does not authorize real archive runs.
 
 from __future__ import annotations
 
+from toolbox.tcdoc import job_runtime
 from toolbox.webui_tcdoc_docs import (
     _archive_guard, _artifact, _check_cancelled, _confirmed, _key, _operation, _same_document,
     _status, validate_document,
@@ -17,11 +18,23 @@ def collect_members(doc_key: str, *, confirmed: bool = False,
                     on_status=None, is_cancelled=None) -> dict:
     """Keep the collector's real completeness, including its 100-page limit."""
     _confirmed(confirmed)
+    doc_key = _key(doc_key)
     from toolbox.tcdoc import http_api
     from toolbox.tcdoc.browser_identity import browser_step
 
     with _operation(), http_api.job_identity_scope():
-        return browser_step(_collect_members)(doc_key, on_status, is_cancelled)
+        if job_runtime.is_worker():
+            return browser_step(_collect_members)(doc_key, on_status, is_cancelled)
+        with job_runtime.bind_caller_checkpoint(lambda: _check_cancelled(is_cancelled)):
+            return _supervised_members(doc_key, confirmed=confirmed, on_status=on_status)
+
+
+@job_runtime.supervised("web_members")
+def _supervised_members(doc_key, *, confirmed=False, on_status=None):
+    _confirmed(confirmed)
+    from toolbox.tcdoc.browser_identity import browser_step
+
+    return browser_step(_collect_members)(doc_key, on_status, None)
 
 
 def _collect_members(doc_key, on_status, is_cancelled):
@@ -57,6 +70,9 @@ def _collect_members(doc_key, on_status, is_cancelled):
         raise
     except Exception:
         raise ValueError("成员存档未完成，可能已有部分本地结果；请检查后重试") from None
+    if type(saved) is not dict or saved.get("doc_key") != doc["key"]:
+        http_api.check_job_identity()
+        raise ValueError("成员存档回执的目标不一致；可能已有部分本地结果，请先检查")
     artifacts = {
         "database": {"saved": True},
         "json": browser_step(_artifact)(

@@ -198,11 +198,12 @@ class TCDocService:
             try:
                 if not identity:
                     return execute(job, lambda callback: callback)
-                from toolbox.tcdoc import http_api
+                from toolbox.tcdoc import http_api, job_runtime
                 from toolbox.tcdoc.browser_identity import browser_step
                 with http_api.job_identity_scope() as scope:
                     job.bind_publication_guard(scope.check, effect=scope.effect)
-                    return browser_step(execute)(job, browser_step)
+                    with job_runtime.bind_caller_checkpoint(job.checkpoint):
+                        return browser_step(execute)(job, browser_step)
             finally:
                 self._lock.release()
 

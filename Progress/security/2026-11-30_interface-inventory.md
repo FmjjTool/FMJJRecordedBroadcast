@@ -2,6 +2,18 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-02（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：SEC-17 修订成员硬截止与主体契约核对（2026-12-02）
+
+本批仅闭合修订／成员四公开调用链的受管进程硬截止；D3、C1、D1 与 SEC-17 整体仍开放，已知剩余 12 包。
+
+| 接口/实际执行边界 | 实现与隔离证据 | 未覆盖/失败语义 |
+| --- | --- | --- |
+| history.fetch_revisions / fetch_members → fixed worker → ticket/collect/save/_Receipt DTO | 固定 history_revisions/history_members；输入路径/文档/类型有界，原 scope 一次性预算移交，父仅重建 Path 回执、不重绑身份、不重跑 owner。 | 原 owner 为虚构 adapter；未验证真实 SQLite/平台；既有本地提交不整体回滚。 |
+| webui_tcdoc_revisions.fetch / maintenance.collect_members → fixed Web worker → artifact DTO → TCDocService/JobManager | fixed web_revisions/web_members；仅相对 artifact，公开入口先校验 key/full，父 job.checkpoint 绑定原 scope；固定状态错误锁存。最终真实受管 Windows worker 回归110/110；fresh-root非法输入3/3；状态线程9/9。 | 实际 JobManager 取消后 error、result=None；拒成功发布，可能已有部分 owner 结果。非完整GUI/Web/计划/frozen验收。 |
+| Cookie self → principal → storage账户准入（只读核对） | 已核对官方公开 OAuth 授权/userinfo/返回码文档；未获得内部 Cookie self uid/tinyid 与 OAuth 的可信映射。_VERIFIED_SELF_CONTRACTS 仍空，require_principal 未接 storage，data_dir 未分区。 | C1外部契约及D1实现未完成。OpenID绑定/解绑可能变，unionID文档唯一性限同开发者账号应用；不能自造稳定主体或凭昵称/摘要关联。未请求真实API。 |
+
+证据冻结于_smoking/sec17_history_members_20261202/final_source_manifest.json（5生产+13依赖），含RED、旧107/108失败、最终110/110及3/3和9/9。旧失败是非阻塞close后即时容量断言；最终有界等待自有状态线程后仍严格验worker/status各2槽，未改生产close语义。纯源码AST/内存compile不替代运行验收；owner/config/auth/http为虚构adapter。未触碰真实Cookie/配置/业务数据/用户实例或受拒SQLite句柄专项；未重试受拒清理。C1公开契约审阅全文及SHA回执一并冻结，保持缺口，不冒称D1接线。
+
 ## 追加现行状态：SEC-17 桌面正文手动导出（2026-12-02）
 
 本批只闭合桌面正文三个现有动作经两个实际方法落盘的合作 payload 额度，D4 与 SEC-17 仍未完成，已知剩余仍为 12 包。

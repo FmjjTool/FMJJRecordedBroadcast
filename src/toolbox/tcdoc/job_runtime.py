@@ -41,7 +41,10 @@ PROCESS_MEMORY_BYTES = 768 * 1024 * 1024
 JOB_MEMORY_BYTES = 2 * 1024 * 1024 * 1024
 CLEANUP_SECONDS = 2.0
 _FLAG = "--tcdoc-job-worker"
-_OPERATIONS = frozenset(("collect_all", "sync_tables", "run_scheduled"))
+_JOB_OPERATIONS = frozenset(("collect_all", "sync_tables", "run_scheduled"))
+_HISTORY_OPERATIONS = frozenset(("history_revisions", "history_members"))
+_WEB_ARCHIVE_OPERATIONS = frozenset(("web_revisions", "web_members"))
+_OPERATIONS = _JOB_OPERATIONS | _HISTORY_OPERATIONS | _WEB_ARCHIVE_OPERATIONS
 _REASONS = frozenset(("input", "resources", "start", "timeout", "protocol",
                       "identity", "principal", "session", "quota",
                       "operation", "cleanup", "busy"))
@@ -198,9 +201,32 @@ def _request(value):
             or not math.isfinite(value["timeout"])
             or not 0 < value["timeout"] <= MAX_SECONDS):
         raise JobRuntimeError("input")
-    allowed = {"docs"} if value["operation"] == "sync_tables" else set()
-    if not set(value["kwargs"]).issubset(allowed):
+    operation, options = value["operation"], value["kwargs"]
+    allowed = {"docs"} if operation == "sync_tables" else set()
+    required = set()
+    if operation in _HISTORY_OPERATIONS:
+        allowed = {"doc", "incremental"} if operation == "history_revisions" else {"doc"}
+        required = {"doc"}
+    elif operation in _WEB_ARCHIVE_OPERATIONS:
+        allowed = {"doc_key", "confirmed", "full"} if operation == "web_revisions" else {"doc_key", "confirmed"}
+        required = {"doc_key", "confirmed"}
+    if not required.issubset(options) or not set(options).issubset(allowed):
         raise JobRuntimeError("input")
+    if operation in _HISTORY_OPERATIONS:
+        doc = options["doc"]
+        if (type(doc) is not dict or set(doc) != {"key", "name", "url", "kind"}
+                or any(not _text(doc[name], limit) for name, limit in
+                       (("key", 256), ("name", 512), ("kind", 32), ("url", 4096)))
+                or re.fullmatch(r"[A-Za-z0-9_-]{1,256}", doc["key"]) is None
+                or re.fullmatch(r"https://docs\.qq\.com/[a-z]+/" + re.escape(doc["key"]) + r"/?", doc["url"]) is None
+                or ("incremental" in options and type(options["incremental"]) is not bool)):
+            raise JobRuntimeError("input")
+    elif operation in _WEB_ARCHIVE_OPERATIONS:
+        if (type(options["doc_key"]) is not str
+                or re.fullmatch(r"[A-Za-z0-9_-]{1,200}", options["doc_key"]) is None
+                or options["confirmed"] is not True
+                or ("full" in options and type(options["full"]) is not bool)):
+            raise JobRuntimeError("input")
     docs = value["kwargs"].get("docs")
     if docs is not None:
         if type(docs) is not list or len(docs) > 1000:
@@ -217,6 +243,114 @@ def _request(value):
     _validate(value)
     _data_root(value["data_root"])
     return value
+
+
+def _text(value, limit):
+    return (type(value) is str and len(value) <= limit
+            and not any(ord(char) < 32 or ord(char) == 127 for char in value))
+
+
+def _counter(value):
+    return type(value) is int and 0 <= value <= 2**63 - 1
+
+
+def _archive_result(request, result):
+    """Validate only the four fixed archive DTOs, on both sides of IPC.
+
+    Desktop paths are owner-produced local receipt values, never input paths;
+    Web artifacts remain relative. No scope, ticket or callable crosses IPC.
+    """
+    operation = request["operation"]
+    if operation not in _HISTORY_OPERATIONS | _WEB_ARCHIVE_OPERATIONS:
+        return result
+    _validate(result)
+    if type(result) is not dict:
+        raise JobRuntimeError("protocol")
+    desktop = operation in _HISTORY_OPERATIONS
+    revisions = operation.endswith("revisions")
+    expected = request["kwargs"]["doc"]["key"] if desktop else request["kwargs"]["doc_key"]
+    counts = ({"added", "updated", "versions", "total", "stopped_at_page"} if revisions
+              else {"added", "records", "unique"})
+    common = {"doc_key"} | counts
+    if desktop:
+        required = common | {"json", "excel", "excel_error"}
+        required |= {"db", "incremental"} if revisions else {"roles"}
+        allowed = required | {"json_error"} | ({"skipped_export"} if revisions else set())
+    else:
+        required = common | {"name", "complete", "pages", "status", "artifacts"}
+        required |= {"full", "skipped_export"} if revisions else {"roles"}
+        allowed = required
+        counts |= {"pages"}
+    if (not required.issubset(result) or not set(result).issubset(allowed)
+            or result.get("doc_key") != expected
+            or any(not _counter(result[name]) for name in counts)):
+        raise JobRuntimeError("protocol")
+    if not revisions:
+        roles = result["roles"]
+        if (type(roles) is not dict or len(roles) > 256
+                or any(not _text(role, 512) or not _counter(count)
+                       for role, count in roles.items())):
+            raise JobRuntimeError("protocol")
+    folder = "修订记录" if revisions else "成员名单"
+    if desktop:
+        for name in ("excel_error", "json_error"):
+            if name in result and not _text(result[name], 1024):
+                raise JobRuntimeError("protocol")
+        if revisions and (type(result["incremental"]) is not bool
+                or ("skipped_export" in result and type(result["skipped_export"]) is not bool)):
+            raise JobRuntimeError("protocol")
+        root = Path(request["data_root"])
+        for name in ("db", "json", "excel"):
+            if name not in result or result[name] is None:
+                if name == "db" and revisions:
+                    raise JobRuntimeError("protocol")
+                continue
+            if not _text(result[name], 32760):
+                raise JobRuntimeError("protocol")
+            path = Path(result[name])
+            try:
+                relative = path.relative_to(root)
+            except ValueError:
+                raise JobRuntimeError("protocol") from None
+            if (not path.is_absolute() or ".." in relative.parts
+                    or (name == "db" and relative != Path("revisions.db"))
+                    or (name != "db" and (len(relative.parts) != 2
+                        or relative.parts[0] != folder
+                        or relative.suffix != {"json": ".json", "excel": ".xlsx"}[name]))):
+                raise JobRuntimeError("protocol")
+    else:
+        if (not _text(result["name"], 512) or type(result["complete"]) is not bool
+                or result["status"] not in ("success", "partial")
+                or (revisions and (type(result["full"]) is not bool
+                    or result["full"] != request["kwargs"].get("full", False)
+                    or type(result["skipped_export"]) is not bool))):
+            raise JobRuntimeError("protocol")
+        artifacts = result["artifacts"]
+        if (type(artifacts) is not dict or set(artifacts) != {"database", "json", "excel"}
+                or type(artifacts["database"]) is not dict
+                or set(artifacts["database"]) != {"saved"}
+                or artifacts["database"]["saved"] is not True):
+            raise JobRuntimeError("protocol")
+        for name in ("json", "excel"):
+            artifact = artifacts[name]
+            if (type(artifact) is not dict or set(artifact) != {"saved", "path", "error", "skipped"}
+                    or type(artifact["saved"]) is not bool or type(artifact["skipped"]) is not bool
+                    or not _text(artifact["path"], 32760) or not _text(artifact["error"], 1024)):
+                raise JobRuntimeError("protocol")
+            path = Path(artifact["path"])
+            if artifact["saved"]:
+                if (path.is_absolute() or path.drive or ".." in path.parts
+                        or len(path.parts) != 2 or path.parts[0] != folder
+                        or path.as_posix() != artifact["path"]
+                        or path.suffix != {"json": ".json", "excel": ".xlsx"}[name]
+                        or artifact["error"]):
+                    raise JobRuntimeError("protocol")
+            elif artifact["path"]:
+                raise JobRuntimeError("protocol")
+        partial = not result["complete"] or any(item.get("error") for item in artifacts.values())
+        if result["status"] != ("partial" if partial else "success"):
+            raise JobRuntimeError("protocol")
+    return result
 
 
 class _StatusDelivery:
@@ -297,10 +431,10 @@ class _StatusDelivery:
 
 
 def supervised(operation):
-    """Wrap only the three public job entry points, preserving their scope.
+    """Wrap a fixed approved operation, preserving its caller's scope.
 
     Nested calls inside the already-owned worker execute locally; other
-    collectors remain outside this particular process-tree deadline boundary.
+    collectors not listed in _OPERATIONS remain outside this boundary.
     """
     if operation not in _OPERATIONS:
         raise ValueError("采集任务入口无效")
@@ -620,7 +754,7 @@ def run(operation, args=(), kwargs=None, *, data_root, expected_token,
                     if frame["ok"]:
                         if set(frame) != {"type", "ok", "result"}:
                             raise JobRuntimeError("protocol")
-                        result = frame["result"]
+                        result = _archive_result(request, frame["result"])
                     else:
                         if (set(frame) != {"type", "ok", "reason"}
                                 or type(frame["reason"]) is not str
@@ -747,22 +881,43 @@ def _silence_output():
 
 
 def _dispatch(request, on_status):
-    from toolbox.tcdoc import job
-    operations = {"collect_all":job.collect_all, "sync_tables":job.sync_tables,
-        "run_scheduled":job._run_scheduled}
-    function = operations[request["operation"]]
+    operation = request["operation"]
+    if operation in _JOB_OPERATIONS:
+        from toolbox.tcdoc import job
+        function = {"collect_all":job.collect_all, "sync_tables":job.sync_tables,
+            "run_scheduled":job._run_scheduled}[operation]
+    elif operation in _HISTORY_OPERATIONS:
+        from toolbox.tcdoc import history
+        function = {"history_revisions":history.fetch_revisions,
+                    "history_members":history.fetch_members}[operation]
+    elif operation == "web_revisions":
+        from toolbox.webui_tcdoc_revisions import fetch
+        function = fetch
+    elif operation == "web_members":
+        from toolbox.webui_tcdoc_maintenance import collect_members
+        function = collect_members
+    else:
+        raise JobRuntimeError("input")
     kwargs = dict(request["kwargs"])
-    if request["operation"] != "run_scheduled":
+    if operation != "run_scheduled":
         kwargs["on_status"] = on_status
     result = function(*request["args"], **kwargs)
-    if request["operation"] != "run_scheduled":
+    if operation in _JOB_OPERATIONS and operation != "run_scheduled":
         # sync_tables carries its local capture ticket in a private dict
         # subclass. Tickets stay in the worker; the public return is plain DTO.
         if type(result) is not list or any(type(item) not in (dict, job._TableCapture)
                                            for item in result):
             raise JobRuntimeError("protocol")
         result = [dict(item) for item in result]
-    return result
+    elif operation in _HISTORY_OPERATIONS:
+        if type(result) is not history._Receipt:
+            raise JobRuntimeError("protocol")
+        history.check_result(result)
+        result = dict(result)
+        for name in ("db", "json", "excel"):
+            if isinstance(result.get(name), Path):
+                result[name] = str(result[name])
+    return _archive_result(request, result)
 
 
 def worker_main() -> int:
@@ -794,13 +949,22 @@ def worker_main() -> int:
             destination.flush()
             sent += len(encoded)
     status_count = 0
+    status_failed = False
+    status_lock = threading.Lock()
     def status(value):
-        nonlocal status_count
-        if (type(value) is not str or len(value.encode("utf-8")) > MAX_STATUS_BYTES
-                or status_count >= MAX_STATUS_COUNT):
-            raise JobRuntimeError("protocol")
-        status_count += 1
-        send({"type":"status", "text":value})
+        nonlocal status_count, status_failed
+        try:
+            with status_lock:
+                if (type(value) is not str or len(value.encode("utf-8")) > MAX_STATUS_BYTES
+                        or status_count >= MAX_STATUS_COUNT):
+                    raise JobRuntimeError("protocol")
+                status_count += 1
+            send({"type":"status", "text":value})
+        except BaseException:
+            # Some legacy progress emitters swallow callback errors. A failed
+            # channel remains failed even if business code later returns.
+            status_failed = True
+            raise
     reason = "operation"
     try:
         length = struct.unpack(">I", _read_exact(source, 4))[0]
@@ -815,6 +979,8 @@ def worker_main() -> int:
                 scope.verify_token(request["expected_token"])
                 with _configured_root(_data_root(request["data_root"])):
                     result = _dispatch(request, status)
+                    if status_failed:
+                        raise JobRuntimeError("protocol")
                     scope.check()
                 scope.verify_token(request["expected_token"])
                 send({"type":"result", "ok":True, "result":result})

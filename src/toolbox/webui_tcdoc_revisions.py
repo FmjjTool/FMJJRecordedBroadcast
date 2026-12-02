@@ -2,13 +2,15 @@
 
 This is a development interface, not an authorization for an agent to operate on
 real documents. It never calls readiness, login-state migration, or cloud writes.
-Cancellation is checked before collection and before saving, not inside paging.
+The complete collect/save use case runs in a fixed owned worker. Cancellation
+remains caller authority in the parent supervisor and is never serialized.
 """
 
 from __future__ import annotations
 
+from toolbox.tcdoc import job_runtime
 from toolbox.webui_tcdoc_docs import (
-    _archive_guard, _artifact, _check_cancelled, _confirmed, _operation, _same_document, _status,
+    _archive_guard, _artifact, _check_cancelled, _confirmed, _key, _operation, _same_document, _status,
     validate_document,
 )
 
@@ -19,11 +21,24 @@ def fetch(doc_key: str, *, full: bool = False, confirmed: bool = False,
     _confirmed(confirmed)
     if not isinstance(full, bool):
         raise ValueError("修订拉取模式无效")
+    doc_key = _key(doc_key)
     from toolbox.tcdoc import http_api
     from toolbox.tcdoc.browser_identity import browser_step
 
     with _operation(), http_api.job_identity_scope():
-        return browser_step(_fetch)(doc_key, full, on_status, is_cancelled)
+        if job_runtime.is_worker():
+            return browser_step(_fetch)(doc_key, full, on_status, is_cancelled)
+        with job_runtime.bind_caller_checkpoint(lambda: _check_cancelled(is_cancelled)):
+            return _supervised_fetch(doc_key, full=full, confirmed=confirmed,
+                                     on_status=on_status)
+
+
+@job_runtime.supervised("web_revisions")
+def _supervised_fetch(doc_key, *, full=False, confirmed=False, on_status=None):
+    _confirmed(confirmed)
+    from toolbox.tcdoc.browser_identity import browser_step
+
+    return browser_step(_fetch)(doc_key, full, on_status, None)
 
 
 def _fetch(doc_key, full, on_status, is_cancelled):
@@ -64,6 +79,9 @@ def _fetch(doc_key, full, on_status, is_cancelled):
         raise
     except Exception:
         raise ValueError("修订存档未完成，可能已有部分本地结果；请检查后重试") from None
+    if type(saved) is not dict or saved.get("doc_key") != doc["key"]:
+        http_api.check_job_identity()
+        raise ValueError("修订存档回执的目标不一致；可能已有部分本地结果，请先检查")
     skipped = bool(saved.get("skipped_export"))
     artifacts = {
         "database": {"saved": True},
