@@ -13293,7 +13293,7 @@
     });
     var downloadSettings = h('div', { class: 'toolbar', style: 'margin-top:8px' },
       qualitySel,
-      h('label', { class: 'muted small' }, fallbackBox, ' 失败 / 试听时自动换源'),
+      h('label', { class: 'muted small' }, fallbackBox, ' 按平台规则自动换源'),
       h('label', { class: 'muted small' }, coverBox, ' 下载封面'),
       h('span', { style: 'flex:1' }), downloadBtn);
 
