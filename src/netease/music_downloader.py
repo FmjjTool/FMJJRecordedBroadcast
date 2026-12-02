@@ -92,7 +92,8 @@ class _IncompleteMediaTransfer(DownloadException):
 
 
 class _DownloadCancelled(DownloadException):
-    pass
+    def __init__(self, message: str):
+        super().__init__(message, error_code="cancelled")
 
 
 def _check_cancel(cancel_event) -> None:
@@ -104,18 +105,18 @@ def _validate_media_url(url: str) -> None:
     """Reject non-HTTPS and non-NetEase CDN targets before opening a socket."""
     if (not isinstance(url, str) or not url or len(url) > 8192
             or any(ord(char) <= 0x20 or ord(char) == 0x7f for char in url)):
-        raise DownloadException("媒体下载地址无效")
+        raise DownloadException("媒体下载地址无效", error_code="unsafe_target")
     try:
         parsed = urlsplit(url)
         port = parsed.port
     except (TypeError, ValueError):
-        raise DownloadException("媒体下载地址无效") from None
+        raise DownloadException("媒体下载地址无效", error_code="unsafe_target") from None
     host = (parsed.hostname or "").lower()
     if (parsed.scheme.lower() != "https" or not host
             or (host != _MEDIA_HOST and not host.endswith(f".{_MEDIA_HOST}"))
             or port not in (None, 443) or parsed.username is not None
             or parsed.password is not None or parsed.fragment):
-        raise DownloadException("媒体下载目标不受支持")
+        raise DownloadException("媒体下载目标不受支持", error_code="unsafe_target")
 
 
 @contextmanager
@@ -151,11 +152,13 @@ def _open_bounded_media_response(url: str, *, timeout: tuple[int, int],
 
             _check_cancel(cancel_event)
             if 300 <= response.status_code < 400:
-                raise DownloadException("媒体服务返回重定向，已拒绝请求")
+                raise DownloadException("媒体服务返回重定向，已拒绝请求",
+                                        error_code="unsafe_target")
             try:
                 response.raise_for_status()
             except requests.RequestException:
-                raise DownloadException("媒体服务拒绝请求") from None
+                raise DownloadException("媒体服务拒绝请求",
+                                        error_code="api_response") from None
 
             content_length = response.headers.get("Content-Length")
             if content_length is not None:
@@ -163,7 +166,8 @@ def _open_bounded_media_response(url: str, *, timeout: tuple[int, int],
                 if (len(content_length) > len(str(max_bytes))
                         or not content_length.isascii() or not content_length.isdecimal()
                         or int(content_length) > max_bytes):
-                    raise DownloadException("媒体响应超过安全大小限制")
+                    raise DownloadException("媒体响应超过安全大小限制",
+                                            error_code="api_response")
             yield response
         finally:
             if response is not None:
@@ -216,9 +220,9 @@ def _expected_media_size(value) -> int:
             and value.isascii() and value.isdecimal()):
         size = int(value)
     else:
-        raise DownloadException("媒体文件大小无效")
+        raise DownloadException("媒体文件大小无效", error_code="api_response")
     if size < 0 or size > MAX_AUDIO_BYTES:
-        raise DownloadException("媒体文件超过安全大小限制")
+        raise DownloadException("媒体文件超过安全大小限制", error_code="api_response")
     return size
 
 
@@ -306,7 +310,7 @@ class MusicDownloader:
                        cancel_event=None) -> MusicInfo:
         """获取音乐详细信息（音质无下载链接时自动降级重试）。"""
         chain = [quality] + self._QUALITY_FALLBACK.get(quality, [])
-        last_err = ""
+        last_error = None
         for q in chain:
             _check_cancel(cancel_event)
             try:
@@ -314,13 +318,12 @@ class MusicDownloader:
                     return self._get_music_info_once(music_id, q)
                 return self._get_music_info_once(music_id, q, cancel_event=cancel_event)
             except DownloadException as e:
-                last_err = str(e)
-                # 只有「无链接」类错误才降级；VIP/付费/其他错误直接抛出
-                is_no_link = ("下载链接" in last_err or "播放链接" in last_err)
-                is_fee_related = ("VIP" in last_err or "付费" in last_err)
-                if not is_no_link or is_fee_related:
+                last_error = e
+                # Only a typed missing-URL result permits quality downgrade.
+                if e.error_code != "no_download_url":
                     raise
-        raise DownloadException(last_err or f"音乐ID {music_id} 无可用的下载链接")
+        raise DownloadException("网易云暂未提供该歌曲的下载地址",
+                                error_code="no_download_url") from last_error
 
     def _get_music_info_once(self, music_id: int, quality: str, cancel_event=None) -> MusicInfo:
         """获取音乐详细信息（单次尝试，不降级）。"""
@@ -337,29 +340,40 @@ class MusicDownloader:
             # 获取音乐URL信息
             url_result = self.api.get_song_url(music_id, quality, cookies)
             _check_cancel(cancel_event)
-            if not url_result.get('data') or not url_result['data']:
-                raise DownloadException(f"无法获取音乐ID {music_id} 的播放链接")
+            data = url_result.get('data') if isinstance(url_result, dict) else None
+            if data is None or not isinstance(data, list) or len(data) > 1:
+                raise DownloadException("网易云歌曲地址响应无法识别",
+                                        error_code="api_response")
+            if not data:
+                raise DownloadException("网易云暂未提供该歌曲的下载地址",
+                                        error_code="no_download_url")
             
-            song_data = url_result['data'][0]
+            song_data = data[0]
             if (not isinstance(song_data, dict)
                     or not _same_song_id(music_id, song_data.get('id'))):
-                raise DownloadException("音乐地址与请求歌曲不一致")
+                raise DownloadException("网易云歌曲地址响应无法识别",
+                                        error_code="api_response")
             download_url = song_data.get('url', '')
             if not download_url:
                 fee = song_data.get('fee', 0)
-                if fee == 1:
-                    raise DownloadException(f"音乐ID {music_id} 是 VIP 付费歌曲，需登录 VIP 账号")
-                if fee in (4, 8):
-                    raise DownloadException(f"音乐ID {music_id} 是付费歌曲，需购买或登录")
-                raise DownloadException(f"音乐ID {music_id} 无可用的下载链接")
+                if type(fee) is not int or fee < 0:
+                    raise DownloadException("网易云歌曲地址响应无法识别",
+                                            error_code="api_response")
+                if fee in (1, 4, 8):
+                    raise DownloadException("网易云未授权该歌曲下载",
+                                            error_code="entitlement_denied")
+                raise DownloadException("网易云暂未提供该歌曲的下载地址",
+                                        error_code="no_download_url")
             
             # 获取音乐详情
             song_detail = self.api.get_song_detail(music_id)
             _check_cancel(cancel_event)
             if not song_detail or not song_detail.get('name'):
-                raise DownloadException(f"无法获取音乐ID {music_id} 的详细信息")
+                raise DownloadException("网易云歌曲详情响应无法识别",
+                                        error_code="api_response")
             if not _same_song_id(music_id, song_detail.get('id')):
-                raise DownloadException("音乐详情与请求歌曲不一致")
+                raise DownloadException("网易云歌曲详情响应无法识别",
+                                        error_code="api_response")
 
             # Lyrics are optional. A rejected lyric request is never retried via
             # another endpoint or used as a reason to replace the audio source.
@@ -399,13 +413,16 @@ class MusicDownloader:
             
         except APIException as e:
             _check_cancel(cancel_event)
+            code = getattr(e, "error_code", "")
+            if code not in {"network", "tls"}:
+                code = "api_response"
             raise DownloadException(
-                f"API调用失败: {e}",
-                error_code=getattr(e, "error_code", "")) from None
+                "网易云接口请求未能完成", error_code=code) from None
         except DownloadException:
             raise
-        except Exception as e:
-            raise DownloadException(f"获取音乐信息时发生错误: {e}")
+        except Exception:
+            raise DownloadException("网易云接口响应无法识别",
+                                    error_code="api_response") from None
     
     def download_music_file(self, music_id: int, quality: str = "jymaster",
                             include_cover: bool = True, cancel_event=None) -> DownloadResult:
@@ -490,7 +507,7 @@ class MusicDownloader:
                                 f.write(chunk)
                     _check_cancel(cancel_event)
                     if total == 0:
-                        raise DownloadException("媒体服务返回空文件")
+                        raise _IncompleteMediaTransfer("媒体服务未返回完整音频")
                     if expected_size and total != expected_size:
                         raise _IncompleteMediaTransfer("下载数据不完整")
                     part_path.replace(file_path)
@@ -536,18 +553,30 @@ class MusicDownloader:
             
         except _DownloadCancelled:
             return DownloadResult(success=False, error_message="下载已取消",
-                                  music_info=music_info, cancelled=True)
+                                  music_info=music_info, cancelled=True,
+                                  error_code="cancelled")
         except DownloadException:
             raise
         except requests.RequestException as e:
+            code = _request_error_code(e)
+            if code != "tls":
+                code = "unknown"
             return DownloadResult(
                 success=False,
-                error_message=f"下载请求失败: {e}"
+                error_message=("网易云安全连接验证失败" if code == "tls"
+                               else "网易云下载请求失败"),
+                music_info=music_info, error_code=code
             )
-        except Exception as e:
+        except OSError:
             return DownloadResult(
                 success=False,
-                error_message=f"下载过程中发生错误: {e}"
+                error_message="网易云下载文件保存失败",
+                music_info=music_info, error_code="output"
+            )
+        except Exception:
+            return DownloadResult(
+                success=False, error_message="网易云下载失败，请稍后重试",
+                music_info=music_info, error_code="unknown"
             )
         finally:
             # 只清理本次已经打开写入的暂存文件，不动原有文件。

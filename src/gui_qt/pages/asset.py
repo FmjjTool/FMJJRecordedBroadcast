@@ -1024,20 +1024,8 @@ class AssetPage(BasePage):
                 img.save(buf, format="PNG")
                 return buf.getvalue()
             if kind == "video":
-                from toolbox.live_video import find_ffmpeg
-                exe = find_ffmpeg()
-                if not exe:
-                    return None
-                import subprocess
-                for ss in ("0.5", "0"):
-                    r = subprocess.run(
-                        [exe, "-hide_banner", "-loglevel", "error", "-ss", ss,
-                         "-i", item["path"], "-vframes", "1", "-f", "image2",
-                         "pipe:1"],
-                        capture_output=True, timeout=20)
-                    if r.returncode == 0 and len(r.stdout) > 100:
-                        return r.stdout
-                return None
+                from toolbox.asset_preview import extract_video_preview_frame
+                return extract_video_preview_frame(item["path"])
             return None
 
         def done(data, err):

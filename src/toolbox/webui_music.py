@@ -261,17 +261,23 @@ def download(payload: dict, on_log: Callable[[str], None] | None = None,
                            "media_transfer": "网易云媒体传输未完成，请稍后重试",
                            "auth_required": "网易云当前登录状态不可用",
                            "entitlement_denied": "网易云未授权该歌曲下载",
+                           "no_download_url": "网易云暂未提供该歌曲的下载地址",
+                           "api_response": "网易云接口返回异常，请稍后重试",
                            "unsafe_target": "网易云媒体下载目标不受支持",
-                           "tls": "网易云安全连接验证失败"}
-                # The shared helper intentionally marks every non-retryable
-                # failure as unknown. Preserve only its exact static diagnostics.
+                           "tls": "网易云安全连接验证失败",
+                           "output": "网易云下载文件保存失败"}
+                # Expose only known codes or exact static diagnostics; never
+                # pass through exception text, malformed codes, or payloads.
                 by_safe_message = {
                     "网易云连接失败，请稍后重试": by_code["network"],
                     "网易云媒体传输失败，请稍后重试": by_code["media_transfer"],
                     "网易云当前登录状态不可用": by_code["auth_required"],
                     "网易云未授权该歌曲下载": by_code["entitlement_denied"],
+                    "网易云暂未提供该歌曲的下载地址": by_code["no_download_url"],
+                    "网易云接口返回异常，请稍后重试": by_code["api_response"],
                     "网易云媒体下载目标不受支持": by_code["unsafe_target"],
                     "网易云安全连接验证失败": by_code["tls"],
+                    "网易云下载文件保存失败": by_code["output"],
                     generic: generic,
                 }
                 raw_code = getattr(result, "error_code", "")

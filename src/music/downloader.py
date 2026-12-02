@@ -810,15 +810,26 @@ def _publish_netease_result(result: DownloadResult, stage, out_dir, ext: str,
         raise
 
 
+_NETEASE_SAFE_ERRORS = {
+    "network": "网易云连接失败，请稍后重试",
+    "media_transfer": "网易云媒体传输失败，请稍后重试",
+    "auth_required": "网易云当前登录状态不可用",
+    "entitlement_denied": "网易云未授权该歌曲下载",
+    "no_download_url": "网易云暂未提供该歌曲的下载地址",
+    "api_response": "网易云接口返回异常，请稍后重试",
+    "unsafe_target": "网易云媒体下载目标不受支持",
+    "tls": "网易云安全连接验证失败",
+    "output": "网易云下载文件保存失败",
+    "cancelled": "下载已取消",
+}
+_NETEASE_TRANSPORT_ERRORS = {"network", "media_transfer"}
+
+
 def _netease_safe_error(code) -> str:
-    """Only local static messages cross the service boundary, never payloads."""
-    return {"network": "网易云连接失败，请稍后重试",
-            "media_transfer": "网易云媒体传输失败，请稍后重试",
-            "auth_required": "网易云当前登录状态不可用",
-            "entitlement_denied": "网易云未授权该歌曲下载",
-            "unsafe_target": "网易云媒体下载目标不受支持",
-            "tls": "网易云安全连接验证失败",
-            "cancelled": "下载已取消"}.get(code, "网易云下载失败，请稍后重试")
+    """Only allowlisted static messages cross the service boundary."""
+    if not isinstance(code, str):
+        return "网易云下载失败，请稍后重试"
+    return _NETEASE_SAFE_ERRORS.get(code, "网易云下载失败，请稍后重试")
 
 
 def download_netease_song(song: SongInfo, out_dir: str, quality: str = "jymaster",
@@ -874,10 +885,17 @@ def download_netease_song(song: SongInfo, out_dir: str, quality: str = "jymaster
             original = DownloadResult(error_message="网易云下载失败，请稍后重试", error_code="unknown")
             best, best_ext = None, ""
             retry_allowed = False
-            transport_codes = {"network", "media_transfer"}
+            transport_codes = _NETEASE_TRANSPORT_ERRORS
+            NativeDownloadException = ()
             try:
                 from auth import get_netease_cookie
                 from netease import MusicDownloader
+                try:
+                    from netease.music_downloader import DownloadException as NativeDownloadException
+                except ImportError:
+                    # Lightweight adapters may expose the native downloader
+                    # without its package path; untyped exceptions stay terminal.
+                    NativeDownloadException = ()
                 if _netease_cancelled(is_cancelled):
                     return cancelled
                 native = MusicDownloader(download_dir=stage, cookie_string=get_netease_cookie())
@@ -902,15 +920,20 @@ def download_netease_song(song: SongInfo, out_dir: str, quality: str = "jymaster
                                                        include_cover, is_cancelled)
                     best = original
                 elif native_result:
-                    code = getattr(native_result, "error_code", "")
+                    raw_code = getattr(native_result, "error_code", "")
+                    code = (raw_code if isinstance(raw_code, str)
+                            and raw_code in _NETEASE_SAFE_ERRORS else "unknown")
                     original.error_message = _netease_safe_error(code)
                     retry_allowed = code in transport_codes
-                    original.error_code = code if retry_allowed else "unknown"
+                    original.error_code = code
             except Exception as exc:
-                code = getattr(exc, "error_code", "")
+                raw_code = (getattr(exc, "error_code", "")
+                            if isinstance(exc, NativeDownloadException) else "")
+                code = (raw_code if isinstance(raw_code, str)
+                        and raw_code in _NETEASE_SAFE_ERRORS else "unknown")
                 retry_allowed = code in transport_codes
                 original = DownloadResult(error_message=_netease_safe_error(code),
-                                          error_code=code if retry_allowed else "unknown")
+                                          error_code=code)
             if _netease_cancelled(is_cancelled):
                 return cancelled
             if not fallback or not retry_allowed:

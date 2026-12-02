@@ -19,6 +19,7 @@ from toolbox.utils import platform_cn
 
 _FFMPEG_CACHE = [""]
 _MAX_IMAGE_BYTES = 32 * 1024 * 1024
+_MAX_DETAIL_FRAME_BYTES = 8 * 1024 * 1024
 _MAX_VIDEO_BYTES = 8 * 1024 ** 3
 _MAX_IMAGE_PIXELS = 20_000_000
 _MAX_PREVIEW_HEIGHT = 20_000
@@ -133,6 +134,65 @@ def _video_cover(path: str, cell: int) -> Image.Image | None:
         if _checked_local_file(source, _MAX_VIDEO_BYTES, "媒体视频超过安全大小限制")[1] != expected:
             return None
         return _decode_preview_image(BytesIO(result.stdout), cell)
+    except Exception:
+        return None
+
+
+def extract_video_preview_frame(path: str) -> bytes | None:
+    """Return a bounded local-video frame for the asset detail view."""
+    try:
+        source, expected = _checked_local_file(
+            path, _MAX_VIDEO_BYTES, "媒体视频超过安全大小限制")
+        from toolbox.utils import find_ffmpeg_exe
+        exe = find_ffmpeg_exe(strict=True)
+        if not exe:
+            return None
+        exe = str(Path(exe).resolve(strict=True))
+    except Exception:
+        return None
+
+    for timestamp in ("0.5", "0"):
+        try:
+            if (_checked_local_file(source, _MAX_VIDEO_BYTES,
+                                    "媒体视频超过安全大小限制")[1] != expected):
+                return None
+            result = subprocess_guard.run(
+                [exe, "-hide_banner", "-loglevel", "error", "-ss", timestamp,
+                 "-protocol_whitelist", "file,pipe,fd", "-i", source,
+                 "-vframes", "1", "-f", "image2", "pipe:1"],
+                cwd=Path(exe).parent, timeout=20, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, text=False,
+                max_output_bytes=_MAX_DETAIL_FRAME_BYTES, check=False,
+                env=media_process_environment())
+            if result.returncode == 0 and len(result.stdout) > 100:
+                if (_checked_local_file(source, _MAX_VIDEO_BYTES,
+                                        "媒体视频超过安全大小限制")[1] != expected):
+                    return None
+                return _normalize_detail_frame(result.stdout)
+        except Exception:
+            return None
+    return None
+
+
+def _normalize_detail_frame(data: bytes) -> bytes | None:
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(data), formats=_SAFE_PREVIEW_FORMATS) as opened:
+                width, height = opened.size
+                if (width <= 0 or height <= 0
+                        or width * height > _MAX_IMAGE_PIXELS):
+                    return None
+                opened.load()
+                rgb = opened.convert("RGB")
+        try:
+            rgb.thumbnail((760, 420), Image.LANCZOS)
+            output = BytesIO()
+            rgb.save(output, format="PNG")
+            normalized = output.getvalue()
+            return normalized if len(normalized) <= _MAX_DETAIL_FRAME_BYTES else None
+        finally:
+            rgb.close()
     except Exception:
         return None
 
