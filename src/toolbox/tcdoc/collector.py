@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, urlparse
 from toolbox.browser import launch as pw_launch
 
 from . import config as cfg_mod
-from . import body_images, resource_guard
+from . import body_images, http_api, job_runtime, resource_guard
 from .browser_identity import (BrowserIdentityGuard, SessionStopped, browser_step,
                                browser_task, check_active, current_scope,
                                require_browser_context, validate_document)
@@ -1232,10 +1232,90 @@ def _dump_debug(page, tag: str) -> Path:
     return _write_diagnostic(_diagnostic_counts(page))
 
 
-@browser_task(safe_errors=(LoginRequired, body_images.BodyImagesCancelled))
-def probe(doc: dict, on_status=None) -> Path:
+class _ProbeReceipt(dict):
+    """诊断 artifact 的父进程回执；身份与可信根只保留在内存属性。"""
+
+    __slots__ = ("_scope", "_root", "_artifact", "_doc_key")
+
+    def __init__(self, result, scope, root):
+        super().__init__(result)
+        self._scope, self._root = scope, Path(root)
+        self._artifact, self._doc_key = result["artifact"], result["doc_key"]
+
+
+def check_probe_result(result) -> None:
+    """使用异步成功回执前复验原任务；不重新绑定当前身份。"""
+    if type(result) is not _ProbeReceipt:
+        raise SessionStopped("采集任务安全校验失败，已停止") from None
+    result._scope.check()
+    if (set(result) != {"doc_key", "artifact"}
+            or type(result.get("doc_key")) is not str
+            or type(result.get("artifact")) is not str
+            or result.get("doc_key") != result._doc_key
+            or result.get("artifact") != result._artifact):
+        result._scope.stop()
+
+
+def probe_path(result) -> Path:
+    """从受控回执纯路径重建；不创建目录、不探测或读取文件。"""
+    check_probe_result(result)
+    return result._root / result["artifact"]
+
+
+def _probe_receipt(result, scope, root):
+    if scope is not current_scope() or type(result) is not dict:
+        scope.stop()
+    receipt = _ProbeReceipt(result, scope, root)
+    check_probe_result(receipt)
+    return receipt
+
+
+def _probe_document(doc):
+    """在目录 / worker 启动前纯校验并固定诊断输入。"""
+    scope = current_scope()
+    try:
+        if type(doc) is not dict:
+            raise ValueError
+        snapshot = dict(doc)
+        for name, limit in (("key", 256), ("name", 512), ("kind", 32)):
+            value = snapshot.get(name, "")
+            if (type(value) is not str or len(value) > limit
+                    or any(ord(char) < 32 or ord(char) == 127 for char in value)):
+                raise ValueError
+        url = snapshot.get("url")
+        if (type(url) is not str or not url or len(url) > 4096
+                or "\\" in url or any(ord(char) <= 32 or ord(char) == 127 for char in url)):
+            raise ValueError
+        parsed = http_api._trusted_url(http_api._referer(snapshot))
+        match = re.fullmatch(
+            r"/(?:aio|doc|sheet|smartsheet|slide|form|pdf|mind)/([A-Za-z0-9_-]{1,256})/?",
+            parsed.path)
+        if match is None or snapshot.get("key") not in (None, "", match.group(1)):
+            raise ValueError
+        return {"key": match.group(1), "name": snapshot.get("name", ""),
+                "kind": snapshot.get("kind", ""), "url": parsed.geturl()}
+    except Exception:
+        scope.stop()
+
+
+@browser_task(safe_errors=(LoginRequired, body_images.BodyImagesCancelled,
+                          job_runtime.JobRuntimeError))
+def probe(doc: dict, on_status=None) -> dict:
+    """生成诊断 artifact 回执；桌面使用前经 probe_path 复验原任务。"""
+    snapshot = _probe_document(doc)
+    if on_status is not None and not callable(on_status):
+        current_scope().stop()
+    result = _probe(snapshot, on_status=on_status)
+    if not job_runtime.is_worker():
+        check_probe_result(result)
+    return result
+
+
+@job_runtime.supervised("browser_probe")
+def _probe(doc: dict, on_status=None) -> dict:
     """诊断页面入口；只保留固定标签、计数和点击结果。"""
     validate_document(doc)
+    root = Path(cfg_mod.resource_root())
     sync_playwright = _sync_api()
     _emit(on_status, "正在打开浏览器生成诊断包……")
     with sync_playwright() as p:
@@ -1269,4 +1349,4 @@ def probe(doc: dict, on_status=None) -> Path:
             finally:
                 browser.close()
     check_active()
-    return out
+    return {"doc_key": doc["key"], "artifact": out.relative_to(root).as_posix()}

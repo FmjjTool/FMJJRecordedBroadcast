@@ -2,6 +2,14 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-02（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：SEC-17 诊断整轮硬截止与剩余契约（2026-12-02）
+
+collector.probe→固定browser_probe→原诊断owner/真实_write_diagnostic→context/browser/Playwright关闭→严格相对artifact DTO，整轮位于现有suspended Windows worker/owned Job。公开入口先纯校验四字段，再创建根与worker；父端仅建立绑定原scope的私有回执，probe_path复验后纯Path重建，不stat/read/mkdir。桌面唯一caller的done先验原回执，结束busy不触发DB刷新尾链；未改Windows生命周期和诊断sink。
+
+旧实际公开入口/Qt方法在父PID及迟到换身份成功共3项RED；最终专项40/40、复测40/40、原三job与四history回归110/110，组间不相加覆盖率。覆盖8个静默阶段（含write/close）、子孙进程、原预算、父checkpoint、身份/迟到deadline、schema/恶意IPC、保护或依赖失败、callback阻塞/失败和两类2槽恢复。Qt为实际_probe AST与真实离屏QWidget/signal/event-loop，非整页或视觉验收；Playwright/auth/config/http为虚构边界，真实Windows worker与诊断sink。初轮扩展green_v2 16/37因测试误用内部reason；最终同时断言公开SessionStopped与context原reason，未放宽生产契约，失败证据保留。
+
+Root独立diff/AST复核和20源无导入compile/SHA冻结于_smoking/sec17_probe_20261202/final_source_manifest.json，绑定最新tables ae355696…；测试进程/线程已收尾。该子项不关闭D3或SEC-17，已知12包不减。D1/D2/D7只读复核另确认：D1尚无账户准入/分区，C1可信主体契约仍空；D2跨文件引擎与虚构验收可独立实施，不能整体归为等待C1，四owner及metrics/reader尚待接入；D7仍缺独立FFprobe总资源及DLL/publisher/frozen可信闭包。该审阅未当作运行通过。SQLite句柄TOCTOU自动安全审核拒绝专项及历史清理均未重试。
+
 ## 追加现行状态：SEC-17 表格导出caller顺序（2026-12-02）
 
 仅修改 tables.export_excel 的默认路径解析及删除 caller 预mkdir，复用 revision._history_dir 与原 doc_stem；Workbook、DB逻辑、共享sink均未改。实际调用链 export_excel→Workbook→_save_workbook/_atomic_output/reserve_output 验收最终17/17；旧入口4/4提前建目录RED保留。

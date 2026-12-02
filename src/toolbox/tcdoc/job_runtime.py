@@ -44,7 +44,8 @@ _FLAG = "--tcdoc-job-worker"
 _JOB_OPERATIONS = frozenset(("collect_all", "sync_tables", "run_scheduled"))
 _HISTORY_OPERATIONS = frozenset(("history_revisions", "history_members"))
 _WEB_ARCHIVE_OPERATIONS = frozenset(("web_revisions", "web_members"))
-_OPERATIONS = _JOB_OPERATIONS | _HISTORY_OPERATIONS | _WEB_ARCHIVE_OPERATIONS
+_PROBE_OPERATIONS = frozenset(("browser_probe",))
+_OPERATIONS = _JOB_OPERATIONS | _HISTORY_OPERATIONS | _WEB_ARCHIVE_OPERATIONS | _PROBE_OPERATIONS
 _REASONS = frozenset(("input", "resources", "start", "timeout", "protocol",
                       "identity", "principal", "session", "quota",
                       "operation", "cleanup", "busy"))
@@ -204,7 +205,7 @@ def _request(value):
     operation, options = value["operation"], value["kwargs"]
     allowed = {"docs"} if operation == "sync_tables" else set()
     required = set()
-    if operation in _HISTORY_OPERATIONS:
+    if operation in _HISTORY_OPERATIONS | _PROBE_OPERATIONS:
         allowed = {"doc", "incremental"} if operation == "history_revisions" else {"doc"}
         required = {"doc"}
     elif operation in _WEB_ARCHIVE_OPERATIONS:
@@ -212,7 +213,7 @@ def _request(value):
         required = {"doc_key", "confirmed"}
     if not required.issubset(options) or not set(options).issubset(allowed):
         raise JobRuntimeError("input")
-    if operation in _HISTORY_OPERATIONS:
+    if operation in _HISTORY_OPERATIONS | _PROBE_OPERATIONS:
         doc = options["doc"]
         if (type(doc) is not dict or set(doc) != {"key", "name", "url", "kind"}
                 or any(not _text(doc[name], limit) for name, limit in
@@ -220,6 +221,10 @@ def _request(value):
                 or re.fullmatch(r"[A-Za-z0-9_-]{1,256}", doc["key"]) is None
                 or re.fullmatch(r"https://docs\.qq\.com/[a-z]+/" + re.escape(doc["key"]) + r"/?", doc["url"]) is None
                 or ("incremental" in options and type(options["incremental"]) is not bool)):
+            raise JobRuntimeError("input")
+        if (operation in _PROBE_OPERATIONS and re.fullmatch(
+                r"https://docs\.qq\.com/(?:aio|doc|sheet|smartsheet|slide|form|pdf|mind)/"
+                + re.escape(doc["key"]) + r"/?", doc["url"]) is None):
             raise JobRuntimeError("input")
     elif operation in _WEB_ARCHIVE_OPERATIONS:
         if (type(options["doc_key"]) is not str
@@ -261,6 +266,15 @@ def _archive_result(request, result):
     Web artifacts remain relative. No scope, ticket or callable crosses IPC.
     """
     operation = request["operation"]
+    if operation in _PROBE_OPERATIONS:
+        _validate(result)
+        if (type(result) is not dict or set(result) != {"doc_key", "artifact"}
+                or result["doc_key"] != request["kwargs"]["doc"]["key"]
+                or not _text(result["artifact"], 256)
+                or re.fullmatch(r"调试/probe_[a-z0-9_]{1,128}\.txt",
+                                result["artifact"]) is None):
+            raise JobRuntimeError("protocol")
+        return result
     if operation not in _HISTORY_OPERATIONS | _WEB_ARCHIVE_OPERATIONS:
         return result
     _validate(result)
@@ -473,10 +487,14 @@ def supervised(operation):
                     scope.claim_worker_budget()
                     worker_claimed = True
                 try:
-                    return run(operation, kwargs=values, data_root=root,
+                    result = run(operation, kwargs=values, data_root=root,
                         expected_token=scope.export_token(), check=checkpoint,
                         timeout=min(MAX_SECONDS, scope.remaining()),
                         on_status=on_status, before_resume=claim_worker)
+                    if operation in _PROBE_OPERATIONS:
+                        from .collector import _probe_receipt
+                        return _probe_receipt(result, scope, root)
+                    return result
                 except JobRuntimeError as exc:
                     # A child-only identity or budget failure must also poison
                     # an enclosing parent scope. Preserving the fixed runtime
@@ -896,6 +914,9 @@ def _dispatch(request, on_status):
     elif operation == "web_members":
         from toolbox.webui_tcdoc_maintenance import collect_members
         function = collect_members
+    elif operation == "browser_probe":
+        from toolbox.tcdoc.collector import probe
+        function = probe
     else:
         raise JobRuntimeError("input")
     kwargs = dict(request["kwargs"])

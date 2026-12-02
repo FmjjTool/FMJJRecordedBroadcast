@@ -2819,8 +2819,13 @@ class TcDocPage(BasePage):
             return tc_engine.collector.probe(
                 doc, on_status=lambda s: post_to_main(self.status_label.setText, f"{s}"))
 
-        def done(path, err):
-            self._set_busy(False)
+        def done(result, err):
+            if err is None:
+                try:
+                    path = tc_engine.collector.probe_path(result)
+                except Exception as exc:
+                    err = exc
+            self._set_busy(False, refresh=False)
             if err:
                 self.app.toast(f"诊断失败：{err}"[:120], "error")
                 return
