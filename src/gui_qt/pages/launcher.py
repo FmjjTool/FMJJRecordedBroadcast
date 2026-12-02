@@ -545,6 +545,7 @@ class LauncherPage(BasePage):
 
     def shutdown(self):
         self.on_unload()
+        self._stop_all_linked_silent()
         super().shutdown()
 
     def _on_item_change(self, idx, key, value):
