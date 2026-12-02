@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import json
 import math
-import subprocess
 import time
 from pathlib import Path
 
@@ -121,28 +120,19 @@ def _video(path, check):
                "format=format_name,duration,size,bit_rate:format_tags=title,artist,album,date,comment:"
                "stream=index,codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,duration,bit_rate,sample_rate,channels:stream_tags=title,language",
                "fd:"]
-    from toolbox.media_file_guard import locked_directory
-    from toolbox.media_runtime import media_process_environment
-    from toolbox.media_stream_process import pinned_media_executable
-    from toolbox.subprocess_guard import ProcessError, run
+    from ..ffprobe_process import FFprobeProcessError, run_ffprobe
+    from toolbox.subprocess_guard import ProcessError
     def checkpoint():
         check()
         if time.monotonic() >= deadline:
             raise MediaError("媒体元数据读取超时（20 秒），未执行转码")
         return False
     try:
-        with locked_directory(path.parent) as directory, directory.file(path.name) as source:
-            source.seek(0)
-            with pinned_media_executable(executable, probe=True) as verified:
-                command[0] = verified
-                checkpoint()
-                result = run(command, timeout=deadline - time.monotonic(),
-                    env=media_process_environment(), cancel=checkpoint, stdin_file=source,
-                    stderr=subprocess.DEVNULL, check=True, max_output_bytes=4 * 1024 * 1024)
+        output = run_ffprobe(path, executable, command, deadline=deadline, check=checkpoint)
         checkpoint()
-        value = _video_payload(result.stdout, checkpoint)
+        value = _video_payload(output, checkpoint)
         return value, "metadata", "只读取媒体属性；未执行 ASR、转码、抽帧或网络请求"
-    except (ProcessError, OSError, ValueError) as exc:
+    except (FFprobeProcessError, ProcessError, OSError, ValueError) as exc:
         if isinstance(exc, (MediaError, InterruptedError)):
             raise
         raise MediaError("媒体封装、工具来源或安全读取校验失败，未返回部分数据") from None

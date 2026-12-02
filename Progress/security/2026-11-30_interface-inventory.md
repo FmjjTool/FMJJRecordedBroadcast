@@ -2,6 +2,14 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-02（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：SEC-17 FFprobe原生资源子包（2026-12-02）
+
+新增TCDoc专属ffprobe_process.py，reader_media仅_video委托与移除不用import；原18项固定argv、suffix/demuxer、fd单源、20秒原deadline、4MiB及strict JSON保持。owner独占目录/源/程序ExitStack pins；suspended创建→固定768MiB进程/1GiB Job/2进程限制→assign→resume，独立2槽/输出线程/watchdog。只有进程reap、整树empty、reader/watchdog停止与句柄关闭确认后释放pins/槽；pipe/native query/close/线程创建不确定均quarantine并阻后续成功，取消原异常实例保留。共享process_tree/media/subprocess模块未改。
+
+旧实际reader→shared guard→真实Windows child RED3资源断言失败（flags8192/额度0）；新59/59及逆序59/59，Root独立59/59。可信host Python受控子程序实际查询flags8968与805306368/1073741824/2；VirtualAlloc不触页commit实证单进程/聚合限额，active-process cap、子代、suspended/quiet/backpressure/close-block deadline、真实源共享写拒绝与程序NT pin。argv转host fixture/发现与来源验证明确fake，实际FFprobe未执行；故障注入独立标识，含owner/reader/watcher/cleaner start前后、assign/resume/pipe/query/close与原取消。中间57项fixture teardown过早查询失败保留，增加有界empty等待，生产未放宽。Root完整review、18无关AST节点与命令/deadline不变、七源AST/无导入compile/SHA冻结 _smoking/sec17_ffprobe_delivery_20261202/final_source_manifest.json；自有进程退出、线程0。
+
+D7仅资源子项完成，DLL/publisher/可信运行时加载闭包、真实FFprobe兼容、frozen与发行许可仍OPEN，SEC-17已知12包不减。不保证可抢占OS的Popen创建调用或任意阻塞native API/caller callback；watchdog实证仅child可用后的owned树。仅自有隔离副本和虚构媒体，无真实Cookie/业务库/平台/用户实例；未重试受拒专项/清理，无构建安装或未知EXE执行。
+
 ## 追加现行状态：SEC-17 不可变采集代引擎（2026-12-02）
 
 新增唯一owner generations.py，事务单位为可信账户+文档+source（body/tables/revisions/members/metrics）。只接受当前精确JobIdentityScope.require_principal封闭上下文，无字符串账户/root/proof覆盖或生产测试契约。声明文件集合及合计payload上限在stage前固定并全物理根reserve；write_bytes/copy_file限写并记录digest，manifest严格schema/path/size/hash/set，跨进程resource gate内复验原身份和expected generation+digest，以单current原子replace发布。旧代/失败候选保留、重启不晋升孤儿；只读view固定旧代，read_bytes再校验，sqlite_uri仅mode=ro&immutable=1桥。
