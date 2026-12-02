@@ -6,6 +6,9 @@ from toolbox import webui_file_time
 
 
 class FileTimeService:
+    def __init__(self, *, isolated=None):
+        self._isolated = isolated
+
     def overview(self) -> dict:
         return webui_file_time.overview()
 
@@ -14,7 +17,7 @@ class FileTimeService:
         path = str(payload.get("path") or "").strip()
         if not path:
             raise ValueError("请填写要扫描的文件夹")
-        return webui_file_time.preview(path, payload)
+        return webui_file_time.preview(path, payload, isolated=self._isolated)
 
     def apply(self, payload: dict) -> dict:
         payload = payload or {}

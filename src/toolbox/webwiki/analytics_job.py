@@ -24,22 +24,22 @@ def main() -> int:
     prepare_headless()
 
     def log(text):
-        analytics.append_job_log(str(text))
+        analytics.append_job_log(text)
 
-    log("定时采集开始")
-    if analytics.has_today_ro():
-        log("今天已有采集记录，跳过")
-        return 0
     try:
+        log("定时采集开始")
+        if analytics.has_today_ro():
+            log("今天已有采集记录，跳过")
+            return 0
         row = analytics.collect(log=log)
-    except analytics.AnalyticsError as error:
-        log(f"采集失败：{error}")
+        log(f"采集完成：{row['date']} 访客 {row['visitors']}"
+            f" · 打开 {row['sessions']} · 浏览量 {row['pageviews']}")
+    except analytics.AnalyticsError:
+        log("采集失败，请检查站点连接与配置")
         return 1
-    except Exception as error:  # noqa: BLE001 - 定时任务不弹窗，只写日志
-        log(f"采集异常：{error.__class__.__name__}: {error}")
+    except Exception:  # noqa: BLE001 - 定时任务不格式化底层异常
+        log("采集异常，本次任务未完成")
         return 1
-    log(f"采集完成：{row['date']} 访客 {row['visitors']}"
-        f" · 打开 {row['sessions']} · 浏览量 {row['pageviews']}")
     return 0
 
 

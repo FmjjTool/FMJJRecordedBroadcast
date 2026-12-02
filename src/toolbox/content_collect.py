@@ -8,10 +8,12 @@
 from __future__ import annotations
 
 import copy
+import json
 import re
 import time
 
 from toolbox import content_collect_store as store
+from toolbox.output_privacy import json_bytes, public_payload
 
 FIELDS = {
     "chaohua": [
@@ -111,6 +113,10 @@ class CollectCancelled(Exception):
     """停止后保留已经完成的目标，不把未完成目标记作成功。"""
 
 
+class _OutputRejected(ValueError):
+    """An output refusal with no message, distinct from a collector failure."""
+
+
 def _check_cancel(is_cancelled) -> None:
     if is_cancelled and is_cancelled():
         raise CollectCancelled("已取消后续采集，已保存结果保留")
@@ -186,11 +192,26 @@ def run(kind: str, on_log=None, is_cancelled=None) -> dict:
     """单类任务防重入；目标顺序执行，单目标异常不阻断其余目标。"""
     _kind(kind)
     outcome = _result(kind)
+    output_rejected = False
 
     def say(message):
+        try:
+            message = store.clean_log_message(message)
+        except Exception:  # noqa: BLE001 - unsafe output must reach neither sink
+            return
         store.log(kind, message)
         if on_log:
             on_log(message)
+
+    def _finalize():
+        nonlocal output_rejected
+        if output_rejected:
+            raise _OutputRejected() from None
+        try:
+            return json.loads(json_bytes(public_payload(outcome)))
+        except Exception:  # noqa: BLE001 - even fixed failure text may be a secret
+            output_rejected = True
+            raise _OutputRejected() from None
 
     try:
         with store.exclusive_lock("run-" + kind):
@@ -200,7 +221,7 @@ def run(kind: str, on_log=None, is_cancelled=None) -> dict:
             if not targets:
                 outcome.update(ok=True, status="skipped", summary="没有已订阅对象，本次跳过")
                 say(outcome["summary"])
-                return outcome
+                return _finalize()
             collect = _collect_topic if kind == "chaohua" else _collect_index
             say(f"{LABELS[kind]}开始：{len(targets)} 个订阅对象")
             for index, identity in enumerate(targets, 1):
@@ -230,7 +251,11 @@ def run(kind: str, on_log=None, is_cancelled=None) -> dict:
         outcome.update(status="busy", skipped=1, summary="同类采集任务正在运行，本次未重复执行")
     except CollectCancelled:
         outcome.update(status="cancelled", cancelled=True)
+    except _OutputRejected:
+        raise
     except Exception:
+        if output_rejected:
+            raise _OutputRejected() from None
         outcome.update(status="failed", failed=max(1, outcome["failed"]),
                        summary="采集任务无法开始，请检查订阅设置与写入权限")
     outcome["skipped"] = max(outcome["skipped"], outcome["total"] -
@@ -239,7 +264,7 @@ def run(kind: str, on_log=None, is_cancelled=None) -> dict:
                        f"失败 {outcome['failed']} / 未完成 {outcome['skipped']}"
                        + (" · 已取消" if outcome["cancelled"] else ""))
     say(outcome["summary"])
-    return outcome
+    return _finalize()
 
 
 def main(kind: str) -> int:

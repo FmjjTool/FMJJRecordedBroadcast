@@ -12,7 +12,7 @@ import threading
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
 
-from toolbox.output_privacy import clean_text
+from toolbox.output_privacy import clean_text, json_bytes
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_LINE_BYTES = 16 * 1024
@@ -103,6 +103,7 @@ def append_line(path, message, *, max_bytes=MAX_FILE_BYTES):
             return False
         message = _clean_message(message)
         line = clean_text(f"{datetime.now():%Y-%m-%d %H:%M:%S} {message}") + "\n"
+        json_bytes(line)
         data = line.encode("utf-8")
         if len(data) > MAX_LINE_BYTES or len(data) > max_bytes:
             return False

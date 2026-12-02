@@ -90,26 +90,36 @@ def main():
     try:
         reader, protocol = _private_pipes()
         _silence_output()
-        from toolbox.webui.isolated_calls import decode_json, validate_payload, validate_result
+        from toolbox.webui.isolated_calls import (decode_json, validate_payload, validate_result,
+                                                 _PREVIEW_OPERATIONS, _MAX_PREVIEW_INPUT,
+                                                 _MAX_PREVIEW_OUTPUT)
         from toolbox.webui.privacy import install_logging_filter
         install_logging_filter()
         data = bytearray()
-        while len(data) <= 16 * 1024:
-            block = reader.read(16 * 1024 + 1 - len(data))
+        while len(data) <= _MAX_PREVIEW_INPUT:
+            block = reader.read(_MAX_PREVIEW_INPUT + 1 - len(data))
             if not block:
                 break
             data.extend(block)
-        request = decode_json(data, 16 * 1024)
+        request = decode_json(data, _MAX_PREVIEW_INPUT)
         if (type(request) is not dict or set(request) != {"version", "operation", "payload"} or
                 type(request["version"]) is not int or request["version"] != 1 or
-                request["operation"] != "record_inspect_bili"):
+                type(request["operation"]) is not str or
+                request["operation"] not in ({"record_inspect_bili"} | _PREVIEW_OPERATIONS)):
             return 2
-        payload = validate_payload(request["payload"])
-        from toolbox.webui_record_inspect import inspect_bili
-        result = validate_result(inspect_bili(payload))
+        operation = request["operation"]
+        if operation == "record_inspect_bili":
+            if len(data) > 16 * 1024:
+                return 2
+            payload = validate_payload(request["payload"])
+            from toolbox.webui_record_inspect import inspect_bili
+            result = validate_result(inspect_bili(payload))
+        else:
+            from toolbox.webui_preview_operations import run_preview
+            result = run_preview(operation, request["payload"])
         data = json.dumps({"version": 1, "ok": True, "result": result}, ensure_ascii=False,
                           allow_nan=False).encode("utf-8")
-        if len(data) > 1024 * 1024:
+        if len(data) > (_MAX_PREVIEW_OUTPUT if operation in _PREVIEW_OPERATIONS else 1024 * 1024):
             return 2
         offset = 0
         while offset < len(data):

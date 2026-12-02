@@ -1,7 +1,8 @@
 """Bounded fixed-operation workers owned by the dedicated WebUI process.
 
 This is process lifecycle isolation, not a filesystem or network sandbox. Only
-the Bilibili room probe is admitted. A failed stop keeps its slot quarantined.
+fixed room-probe and read-only preview operations are admitted. A failed stop
+keeps its slot quarantined.
 """
 from __future__ import annotations
 
@@ -26,12 +27,15 @@ _FLAG = "--webui-isolated-worker"
 _OPERATION = "record_inspect_bili"
 _MAX_INPUT = 16 * 1024
 _MAX_OUTPUT = 1024 * 1024
+_PREVIEW_OPERATIONS = frozenset({"file_time_preview", "rename_batch_preview"})
+_MAX_PREVIEW_INPUT = 2 * 1024 * 1024
+_MAX_PREVIEW_OUTPUT = 8 * 1024 * 1024
 _RESULT_KEYS = {"platform", "room", "name", "live", "online", "title",
                 "qualities", "stream", "error"}
 
 
 class IsolatedCallError(ApiError):
-    def __init__(self, reason):
+    def __init__(self, reason, *, operation=_OPERATION):
         self.reason = reason
         messages = {"input": "房间探测参数无效", "start": "房间探测进程启动失败",
                     "timeout": "房间探测超过总时限", "cancelled": "房间探测已停止",
@@ -39,6 +43,9 @@ class IsolatedCallError(ApiError):
                     "exit": "房间探测执行失败", "tree": "无法建立房间探测进程树保护",
                     "cleanup": "房间探测进程停止未确认，执行槽位已保留",
                     "busy": "房间探测并发已满，请稍后重试", "closed": "房间探测服务已停止"}
+        if operation in _PREVIEW_OPERATIONS:
+            messages = {key: value.replace("房间探测", "文件预览")
+                        for key, value in messages.items()}
         status = 429 if reason == "busy" else 504 if reason == "timeout" else 503
         if reason == "input":
             status = 400
@@ -57,7 +64,7 @@ def validate_payload(payload):
     return {"platform": "bili", "room": room}
 
 
-def decode_json(data, limit):
+def decode_json(data, limit, *, max_nodes=4096, max_container=256):
     """Small exact JSON protocol: no duplicates, constants or deep structures."""
     def pairs(items):
         result = {}
@@ -85,14 +92,14 @@ def decode_json(data, limit):
         while pending:
             item, depth = pending.pop()
             nodes += 1
-            if depth > 12 or nodes > 4096:
+            if depth > 12 or nodes > max_nodes:
                 raise ValueError()
             if type(item) is dict:
-                if len(item) > 256:
+                if len(item) > max_container:
                     raise ValueError()
                 pending.extend((value, depth + 1) for value in item.values())
             elif type(item) is list:
-                if len(item) > 256:
+                if len(item) > max_container:
                     raise ValueError()
                 pending.extend((value, depth + 1) for value in item)
             elif type(item) is float and not math.isfinite(item):
@@ -116,6 +123,40 @@ def validate_result(value):
     return public_payload(value)
 
 
+def _limit_preview_job(job):
+    """Bound fixed preview workers before any business code is resumed."""
+    class Basic(ctypes.Structure):
+        _fields_ = [("process_time", ctypes.c_int64), ("job_time", ctypes.c_int64),
+                    ("flags", wintypes.DWORD), ("minimum_ws", ctypes.c_size_t),
+                    ("maximum_ws", ctypes.c_size_t), ("active_limit", wintypes.DWORD),
+                    ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD),
+                    ("scheduling", wintypes.DWORD)]
+
+    class Io(ctypes.Structure):
+        _fields_ = [(name, ctypes.c_uint64) for name in
+                    ("read_ops", "write_ops", "other_ops", "read_bytes",
+                     "write_bytes", "other_bytes")]
+
+    class Extended(ctypes.Structure):
+        _fields_ = [("basic", Basic), ("io", Io),
+                    ("process_memory", ctypes.c_size_t), ("job_memory", ctypes.c_size_t),
+                    ("peak_process", ctypes.c_size_t), ("peak_job", ctypes.c_size_t)]
+    try:
+        info = Extended()
+        # Keep KILL_ON_JOB_CLOSE; these read-only operations need no children.
+        info.basic.flags = 0x2000 | 0x200 | 0x8
+        info.basic.active_limit = 1
+        info.job_memory = 512 * 1024 * 1024
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                                 ctypes.c_void_p, wintypes.DWORD]
+        kernel.SetInformationJobObject.restype = wintypes.BOOL
+        return bool(kernel.SetInformationJobObject(job, 9, ctypes.byref(info),
+                                                   ctypes.sizeof(info)))
+    except Exception:
+        return False
+
+
 @dataclass(eq=False)
 class _OwnedCall:
     cancel: threading.Event = field(default_factory=threading.Event)
@@ -128,18 +169,23 @@ class _OwnedCall:
     pipe_error: threading.Event = field(default_factory=threading.Event)
     reader_done: threading.Event = field(default_factory=threading.Event)
     cleaned: bool = False
+    output_limit: int = _MAX_OUTPUT
 
 
 class IsolatedCalls:
-    def __init__(self, *, timeout=30.0, max_active=4, max_output_bytes=_MAX_OUTPUT):
+    def __init__(self, *, timeout=30.0, max_active=4, max_output_bytes=_MAX_OUTPUT,
+                 max_preview_output_bytes=_MAX_PREVIEW_OUTPUT):
         if (type(timeout) not in (int, float) or not math.isfinite(timeout) or
                 not 0 < timeout <= 300 or type(max_active) is not int or
                 not 1 <= max_active <= 4 or type(max_output_bytes) is not int or
-                not 1024 <= max_output_bytes <= _MAX_OUTPUT):
+                not 1024 <= max_output_bytes <= _MAX_OUTPUT or
+                type(max_preview_output_bytes) is not int or
+                not 1024 <= max_preview_output_bytes <= _MAX_PREVIEW_OUTPUT):
             raise IsolatedCallError("input")
         self._timeout = float(timeout)
         self._max_active = max_active
         self._max_output = max_output_bytes
+        self._max_preview_output = max_preview_output_bytes
         self._lock = threading.Lock()
         self._calls = set()
         self._closed = False
@@ -180,7 +226,7 @@ class IsolatedCalls:
                 block = owned.proc.stdout.read(65536)
                 if not block:
                     break
-                if len(block) > self._max_output - len(owned.output):
+                if len(block) > owned.output_limit - len(owned.output):
                     owned.overflow.set()
                 elif not owned.overflow.is_set():
                     owned.output.extend(block)
@@ -272,22 +318,30 @@ class IsolatedCalls:
 
     def call(self, operation, payload, *, cancel=None):
         deadline = time.monotonic() + self._timeout
-        if type(operation) is not str or operation != _OPERATION:
+        if type(operation) is not str or operation not in ({_OPERATION} | _PREVIEW_OPERATIONS):
             raise IsolatedCallError("input")
-        payload = validate_payload(payload)
+        preview = operation in _PREVIEW_OPERATIONS
+        if preview:
+            try:
+                from toolbox.webui_preview_operations import validate_payload as preview_payload
+                payload = preview_payload(operation, payload)
+            except Exception:
+                raise IsolatedCallError("input", operation=operation) from None
+        else:
+            payload = validate_payload(payload)
         try:
             data = json.dumps({"version": 1, "operation": operation, "payload": payload},
                               ensure_ascii=False, allow_nan=False).encode("utf-8")
         except (ValueError, UnicodeError):
-            raise IsolatedCallError("input") from None
-        if len(data) > _MAX_INPUT:
-            raise IsolatedCallError("input")
-        owned = _OwnedCall()
+            raise IsolatedCallError("input", operation=operation) from None
+        if len(data) > (_MAX_PREVIEW_INPUT if preview else _MAX_INPUT):
+            raise IsolatedCallError("input", operation=operation)
+        owned = _OwnedCall(output_limit=self._max_preview_output if preview else self._max_output)
         with self._lock:
             if self._closed:
-                raise IsolatedCallError("closed")
+                raise IsolatedCallError("closed", operation=operation)
             if len(self._calls) >= self._max_active:
-                raise IsolatedCallError("busy")
+                raise IsolatedCallError("busy", operation=operation)
             self._calls.add(owned)
         try:
             with owned.lifecycle:
@@ -296,6 +350,8 @@ class IsolatedCalls:
                     raise IsolatedCallError("tree")
                 owned.job = create_kill_job()
                 if owned.job is None:
+                    raise IsolatedCallError("tree")
+                if preview and not _limit_preview_job(owned.job):
                     raise IsolatedCallError("tree")
                 try:
                     owned.proc = subprocess.Popen(self._command(), shell=False, stdin=subprocess.PIPE,
@@ -329,23 +385,35 @@ class IsolatedCalls:
                 time.sleep(.01)
             if owned.proc.returncode != 0:
                 raise IsolatedCallError("exit")
-            envelope = decode_json(owned.output, self._max_output)
+            envelope = decode_json(owned.output, owned.output_limit,
+                                   max_nodes=25000 if preview else 4096,
+                                   max_container=2000 if preview else 256)
             if (type(envelope) is not dict or set(envelope) != {"version", "ok", "result"} or
                     type(envelope["version"]) is not int or envelope["version"] != 1 or
                     envelope["ok"] is not True):
                 raise IsolatedCallError("protocol")
-            result = validate_result(envelope["result"])
+            if preview:
+                try:
+                    from toolbox.webui_preview_operations import validate_result as preview_result
+                    result = public_payload(preview_result(operation, envelope["result"]))
+                    preview_result(operation, result)
+                except Exception:
+                    raise IsolatedCallError("protocol") from None
+            else:
+                result = validate_result(envelope["result"])
             self._checkpoint(owned, deadline, cancel)
             return result
-        except IsolatedCallError:
+        except IsolatedCallError as exc:
+            if preview:
+                raise IsolatedCallError(exc.reason, operation=operation) from None
             raise
         except Exception:
-            raise IsolatedCallError("exit") from None
+            raise IsolatedCallError("exit", operation=operation) from None
         finally:
             if self._cleanup(owned):
                 self._release(owned)
             else:
-                raise IsolatedCallError("cleanup") from None
+                raise IsolatedCallError("cleanup", operation=operation) from None
 
     def close(self):
         with self._lock:

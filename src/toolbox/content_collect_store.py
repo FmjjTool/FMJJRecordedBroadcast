@@ -4,7 +4,8 @@ primary: config/content_collect.json，schema_version=1，只存显式订阅 ID 
 readers: content_collect / task_center。按 kind + 规范 ID 去重，不迁移旧配置，
 不读取或写入任何登录存储；删除计划不会删除订阅或采集历史。
 本模块原子更新配置，进程/线程锁保护更新与每类任务防重入。
-config/content_collect_*.log 为可轮转运行日志，最多保留当前与一份 1 MiB 旧日志。
+config/content_collect_*.log 为派生运行日志，每文件最多 1 MiB，满后拒绝新增；
+既有日志及旧轮转副本保留，不为日志创建目录或改写历史。
 超话库与指数快照仅读元数据，历史仍由各自原有存储负责。
 """
 
@@ -16,10 +17,11 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from toolbox.durable_io import atomic_write_json
+from toolbox.output_privacy import json_bytes
+from toolbox.task_file_log import append_line, clean_message
 
 KINDS = ("chaohua", "douyin_index")
 SCHEMA_VERSION = 1
@@ -135,19 +137,22 @@ def save(kind: str, values: dict) -> None:
             raise SettingsError("采集订阅设置无法保存，请检查写入权限") from exc
 
 
+def clean_log_message(message) -> str:
+    """Filter a whole status message and reject unsafe final representations."""
+    return json.loads(json_bytes(clean_message(message)))
+
+
 def log(kind: str, message: str) -> None:
-    """调用方只传已脱敏的状态文本；日志失败不影响已保存的采集结果。"""
-    if kind not in KINDS:
+    """过滤后有界追加；满、忙或保护不可用时保留旧日志与采集结果。"""
+    if type(kind) is not str or kind not in KINDS:
         return
     try:
-        with exclusive_lock("log-" + kind, wait=1):
-            path = _config_dir() / ("content_collect_" + kind + ".log")
-            if path.exists() and path.stat().st_size > 1024 * 1024:
-                os.replace(path, path.with_suffix(".1.log"))
-            now = datetime.now(timezone(timedelta(hours=8)))
-            with path.open("a", encoding="utf-8") as stream:
-                stream.write(f"[{now:%Y-%m-%d %H:%M:%S}] {message[:500]}\n")
-    except (OSError, SettingsError):
+        message = clean_log_message(message)
+        from toolbox.config_manager import get_config_dir_readonly
+
+        path = Path(get_config_dir_readonly()) / ("content_collect_" + kind + ".log")
+        append_line(path, message, max_bytes=1024 * 1024)
+    except Exception:  # noqa: BLE001 - no unsafe diagnostic fallback
         pass
 
 

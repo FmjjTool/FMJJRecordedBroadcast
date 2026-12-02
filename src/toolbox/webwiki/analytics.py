@@ -29,6 +29,8 @@ from pathlib import Path
 
 from toolbox.config_manager import get_config_dir, get_export_subdir, load_convert_config
 from toolbox.durable_io import atomic_write_json
+from toolbox.output_privacy import PrivacyError, json_bytes, register_secret
+from toolbox.task_file_log import append_line, clean_message
 
 API_URL = "https://mandisa.wiki/api/internal/analytics"
 ADMIN_URL = "https://mandisa.wiki/admin"
@@ -70,6 +72,56 @@ class StorageError(OSError):
 
 
 _MAX_STORE_BYTES = 1024 * 1024
+_MAX_LOG_MESSAGE_BYTES = 2048
+_MAX_LOG_FIELD_BYTES = 64
+_MAX_FETCH_LOG_ROWS = 300
+_REJECTED_LOG_TEXT = "[日志内容已拒绝]"
+
+
+def _log_text(value, max_bytes: int = _MAX_LOG_MESSAGE_BYTES) -> str:
+    """Bound and filter the whole value; never format or truncate an object."""
+    message = _REJECTED_LOG_TEXT
+    if value is None:
+        message = ""
+    elif type(value) is str and len(value) <= max_bytes:
+        try:
+            if len(value.encode("utf-8")) <= max_bytes:
+                message = clean_message(value)
+                if len(message.encode("utf-8")) > max_bytes:
+                    message = _REJECTED_LOG_TEXT
+        except Exception:  # noqa: BLE001 - unavailable filtering fails closed
+            message = _REJECTED_LOG_TEXT
+    # A marker may itself equal an in-memory secret. Reject instead of
+    # publishing a replacement that still contains that secret.
+    return json.loads(json_bytes(message))
+
+
+def _public_error(message, error_type=AnalyticsError):
+    try:
+        message = _log_text(message)
+    except Exception:  # noqa: BLE001 - even a fixed error can collide with a secret
+        message = ""
+    return error_type(message)
+
+
+def _register_password(password) -> str:
+    """Register only the in-memory request secret before any public output."""
+    if type(password) is not str or not password or len(password) > 512:
+        raise _public_error("后台密码格式不合法")
+    try:
+        password.encode("utf-8")
+        register_secret(password)
+    except Exception:  # noqa: BLE001 - never send a secret without output protection
+        # Registration may have failed before this secret became known to the
+        # filter. Even a fixed error could equal it; expose no message here.
+        raise AnalyticsError() from None
+    return password
+
+
+def _error_message(error) -> str:
+    if type(error) is AnalyticsError and len(error.args) == 1:
+        return _public_error(error.args[0]).args[0]
+    return _public_error("接口调用失败").args[0]
 
 
 # ==================== 基础信息 ====================
@@ -337,9 +389,9 @@ def save_snapshot(data: dict, scope: str) -> dict:
 
 def _db_path_ro() -> Path:
     """只读定位统计库，不创建目录或空库。"""
-    from toolbox.config_manager import get_export_dir
+    from toolbox.config_manager import get_export_dir_readonly
 
-    return Path(get_export_dir()) / "站点监控数据" / DB_NAME
+    return Path(get_export_dir_readonly()) / "站点监控数据" / DB_NAME
 
 
 def load_latest_ro(scope: str | None = None) -> dict:
@@ -415,26 +467,48 @@ def has_today_ro(scope: str | None = None) -> bool:
 
 def load_fetch_log_ro(limit: int = 50) -> list[dict]:
     """只读采集历史（每次尝试的成功/失败记录）；不建库、不联网。"""
+    if type(limit) is not int or limit <= 0:
+        return []
+    limit = min(limit, _MAX_FETCH_LOG_ROWS)
     try:
         path = _db_path_ro()
-    except Exception:  # noqa: BLE001 - 路径不可用按无记录处理
-        return []
-    if not path.is_file():
-        return []
-    try:
-        conn = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=2)
+        if not path.is_file():
+            return []
+        conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=2)
         conn.row_factory = sqlite3.Row
-    except sqlite3.Error:
+    except Exception:  # noqa: BLE001 - 路径或只读存储不可用按无记录处理
         return []
     try:
+        # Limit transfer to Python before fetching legacy values; this is not a
+        # physical database/WAL quota or an OS memory-isolation guarantee.
+        columns = []
+        params = []
+        for name, cap in (("at", _MAX_LOG_FIELD_BYTES),
+                          ("stat_date", _MAX_LOG_FIELD_BYTES),
+                          ("scope", _MAX_LOG_FIELD_BYTES),
+                          ("message", _MAX_LOG_MESSAGE_BYTES)):
+            columns.append(
+                f"CASE WHEN typeof({name})='text' AND length(CAST({name} AS BLOB))<=?"
+                f" THEN {name} ELSE ? END AS {name}")
+            params.extend((cap, _REJECTED_LOG_TEXT))
+        columns.append("CASE WHEN typeof(ok)='integer' AND ok IN (0, 1)"
+                       " THEN ok ELSE 0 END AS ok")
+        params.append(limit)
         rows = conn.execute(
-            "SELECT at, stat_date, scope, ok, message FROM fetch_log"
-            " ORDER BY id DESC LIMIT ?", (max(1, int(limit)),)).fetchall()
+            "SELECT " + ", ".join(columns) + " FROM fetch_log ORDER BY id DESC LIMIT ?",
+            params).fetchall()
     except sqlite3.Error:
         return []
     finally:
         conn.close()
-    return [dict(row) for row in rows]
+    try:
+        result = [{"at": _log_text(row["at"], _MAX_LOG_FIELD_BYTES),
+                   "stat_date": _log_text(row["stat_date"], _MAX_LOG_FIELD_BYTES),
+                   "scope": _log_text(row["scope"], _MAX_LOG_FIELD_BYTES),
+                   "ok": row["ok"], "message": _log_text(row["message"])} for row in rows]
+        return json.loads(json_bytes(result))
+    except PrivacyError:
+        return []
 
 
 def load_history(limit: int = 14, scope: str | None = None) -> list[dict]:
@@ -474,17 +548,33 @@ def deltas(row: dict, rows: list[dict]) -> tuple[int | None, int | None]:
 
 def log_run(ok: bool, message: str, stat_date: str = "", scope: str = "") -> None:
     """记录每次采集结果，只保留最近 300 条。"""
-    conn = _connect()
+    if type(ok) is not bool:
+        raise _public_error("采集日志参数不合法", StorageError)
     try:
+        message = _log_text(message)
+        stat_date = _log_text(stat_date, _MAX_LOG_FIELD_BYTES)
+        scope = _log_text(scope, _MAX_LOG_FIELD_BYTES)
+        stamp = _log_text(datetime.now().strftime("%Y-%m-%d %H:%M:%S"), _MAX_LOG_FIELD_BYTES)
+        values = json.loads(json_bytes([stamp, stat_date, scope, 1 if ok else 0, message]))
+    except PrivacyError:
+        raise _public_error("采集日志参数不合法", StorageError) from None
+    conn = None
+    try:
+        conn = _connect()
         conn.execute(
             "INSERT INTO fetch_log (at, stat_date, scope, ok, message) VALUES (?, ?, ?, ?, ?)",
-            (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), str(stat_date or ""),
-             str(scope or ""), 1 if ok else 0, str(message or "")[:500]))
+            values)
         conn.execute(
             "DELETE FROM fetch_log WHERE id <= (SELECT MAX(id) FROM fetch_log) - 300")
         conn.commit()
+    except (OSError, sqlite3.Error):
+        raise _public_error("采集日志写入失败", StorageError) from None
     finally:
-        conn.close()
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                raise _public_error("采集日志写入失败", StorageError) from None
 
 
 # ==================== 接口调用 ====================
@@ -538,56 +628,82 @@ def _network_hint(error: BaseException) -> str:
 def fetch(password: str, date: str | None = None, scope: str = "human",
           timeout: float = 20.0) -> dict:
     """调用内部统计接口，返回 data（已拍平）。失败抛 AnalyticsError。"""
-    password = str(password or "")
-    if not password:
-        raise AnalyticsError("缺少后台密码")
-    scope = scope if scope in SCOPE_LABELS else "human"
+    if password is None or (type(password) is str and not password):
+        raise _public_error("缺少后台密码")
+    password = _register_password(password)
+    scope = scope if type(scope) is str and scope in SCOPE_LABELS else "human"
     body: dict = {"password": password, "scope": scope}
-    if date:
-        body["date"] = str(date)
+    if date is not None:
+        if type(date) is not str or len(date) > _MAX_LOG_FIELD_BYTES:
+            raise _public_error("统计日期格式不合法")
+        try:
+            if len(date.encode("utf-8")) > _MAX_LOG_FIELD_BYTES:
+                raise ValueError
+        except (UnicodeError, ValueError):
+            raise _public_error("统计日期格式不合法") from None
+        if date:
+            body["date"] = date
 
     try:
         result = _post(body, timeout, direct=True)
-    except AnalyticsError:
-        raise
+    except AnalyticsError as error:
+        raise AnalyticsError(_error_message(error)) from None
     except (urllib.error.URLError, OSError):
         # 直连不通（公司网络 / 需要代理）再走一次系统代理
         try:
             result = _post(body, timeout, direct=False)
-        except AnalyticsError:
-            raise
-        except (urllib.error.URLError, OSError) as error:
-            raise AnalyticsError(f"网络请求失败：{_network_hint(error)}") from error
+        except AnalyticsError as error:
+            raise AnalyticsError(_error_message(error)) from None
+        except (urllib.error.URLError, OSError):
+            raise _public_error("网络请求失败，请检查连接后重试") from None
 
     if not isinstance(result, dict):
-        raise AnalyticsError("接口返回格式异常")
+        raise _public_error("接口返回格式异常")
     if _as_int(result.get("code")) != 0:
-        raise AnalyticsError(str(result.get("msg") or "接口返回失败"))
+        raise _public_error(result.get("msg"))
     data = result.get("data")
     if not isinstance(data, dict):
-        raise AnalyticsError("接口没有返回统计数据")
+        raise _public_error("接口没有返回统计数据")
     return normalize(data, scope)
 
 
 def collect(scope: str | None = None, date: str | None = None, log=None) -> dict:
     """采集一次并落库，返回最新一行（含 totals / fetched_at）。"""
-    say = log or (lambda _message: None)
+    callback = log if callable(log) else (lambda _message: None)
+
+    def say(message):
+        try:
+            message = _log_text(message)
+        except PrivacyError:
+            raise AnalyticsError() from None
+        callback(message)
+
     cfg = load_convert_config()
-    scope = str(scope or cfg.get("webwiki_analytics_scope") or "human")
-    if scope not in SCOPE_LABELS:
+    if scope is None:
+        scope = cfg.get("webwiki_analytics_scope")
+    if type(scope) is not str or scope not in SCOPE_LABELS:
         scope = "human"
     password = load_password()
-    if not password:
-        raise AnalyticsError("还没有保存后台密码：先填密码点「保存密码」")
+    if password is None or (type(password) is str and not password):
+        raise _public_error("还没有保存后台密码：先填密码点「保存密码」")
+    password = _register_password(password)
 
-    target = str(date or today())
+    target = today() if date is None or (type(date) is str and not date) else date
+    if type(target) is not str or len(target) > _MAX_LOG_FIELD_BYTES:
+        raise _public_error("统计日期格式不合法")
+    try:
+        if len(target.encode("utf-8")) > _MAX_LOG_FIELD_BYTES:
+            raise ValueError
+    except (UnicodeError, ValueError):
+        raise _public_error("统计日期格式不合法") from None
     say(f"请求站点统计接口（{scope_label(scope)}，{target}）")
     try:
         # 今天是默认值：不带 date，让服务端按北京时间自行判定，避免跨零点偏差
         data = fetch(password, None if target == today() else target, scope)
     except AnalyticsError as error:
-        log_run(False, str(error), target, scope)
-        raise
+        message = _error_message(error)
+        log_run(False, message, target, scope)
+        raise AnalyticsError(message) from None
 
     row = save_snapshot(data, scope)
     message = (f"{row['date']} 访客 {row['visitors']} · 打开 {row['sessions']}"
@@ -598,10 +714,11 @@ def collect(scope: str | None = None, date: str | None = None, log=None) -> dict
 
 
 def append_job_log(text: str) -> None:
-    """定时任务的运行日志（无界面，只追加）。"""
-    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    """先脱敏再追加；单行16KiB、文件2MiB，满/忙/不可用拒绝新增。"""
     try:
-        with log_path().open("a", encoding="utf-8") as handle:
-            handle.write(f"[{stamp}] {text}\n")
-    except OSError:
+        message = json.loads(json_bytes(clean_message(text)))
+        # A missing directory refuses the record; logging does not create or
+        # migrate an export directory before the shared sink checks its path.
+        append_line(_db_path_ro().with_name("采集日志.log"), message)
+    except Exception:  # noqa: BLE001 - no raw diagnostic fallback
         pass

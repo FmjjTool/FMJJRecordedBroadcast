@@ -180,7 +180,15 @@ def _scan(path: str, recursive: bool, filter_key: str,
     return found + dirs, truncated
 
 
-def preview(path: str, options: dict | None = None) -> dict:
+def preview(path: str, options: dict | None = None, *,
+            isolated=None, cancel=None) -> dict:
+    from toolbox.webui_preview_operations import call_preview
+
+    return call_preview("rename_batch_preview", {"path": path, "options": options},
+                        isolated=isolated, cancel=cancel)
+
+
+def _preview_local(path: str, options: dict | None = None) -> dict:
     options = options or {}
     recursive = bool(options.get("recursive"))
     filter_key = str(options.get("filter") or "all")
@@ -336,7 +344,7 @@ def execute(path: str, options: dict | None = None,
             new = str((item or {}).get("new") or "")
             rows.append({"rel": rel, "old": Path(rel).name, "new": new})
     else:
-        rows = preview(str(root), options)["rows"]
+        rows = _preview_local(str(root), options)["rows"]
     plan = []
     failures = []
     for row in rows:

@@ -13,6 +13,9 @@ def _options(payload: dict) -> dict:
 
 
 class RenameBatchService:
+    def __init__(self, *, isolated=None):
+        self._isolated = isolated
+
     def overview(self) -> dict:
         return webui_rename_batch.overview()
 
@@ -21,7 +24,8 @@ class RenameBatchService:
         path = str(payload.get("path") or "").strip()
         if not path:
             raise ValueError("请填写要扫描的文件夹")
-        return webui_rename_batch.preview(path, _options(payload))
+        return webui_rename_batch.preview(path, _options(payload),
+                                          isolated=self._isolated)
 
     def execute(self, payload: dict) -> dict:
         payload = payload or {}

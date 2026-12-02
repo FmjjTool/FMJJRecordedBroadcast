@@ -62,7 +62,15 @@ def _root(path: str) -> Path:
     return root.resolve()
 
 
-def preview(path: str, options: dict | None = None) -> dict:
+def preview(path: str, options: dict | None = None, *,
+            isolated=None, cancel=None) -> dict:
+    from toolbox.webui_preview_operations import call_preview
+
+    return call_preview("file_time_preview", {"path": path, "options": options},
+                        isolated=isolated, cancel=cancel)
+
+
+def _preview_local(path: str, options: dict | None = None) -> dict:
     opts = _options(options)
     root = _root(path)
     found, truncated = _scan(str(root), opts["recursive"], opts["filter"])
