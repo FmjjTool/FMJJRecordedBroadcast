@@ -8,8 +8,12 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import datetime
 from pathlib import Path
+
+from toolbox.output_privacy import json_bytes, public_payload
+from toolbox.task_file_log import clean_message
 
 _MAX_IDS = 30
 _MAX_FILES = 3000
@@ -36,6 +40,37 @@ def _ts(value) -> str:
         return ""
 
 
+def _public_output(value):
+    try:
+        return json.loads(json_bytes(public_payload(value)))
+    except Exception:
+        raise ValueError() from None
+
+
+def _search_text(value, *fallbacks) -> str:
+    try:
+        for value in (value, *fallbacks):
+            if type(value) not in (str, int, float, bool, type(None)):
+                raise ValueError()
+            if value:
+                break
+        raw = str(value)
+        _public_output(raw)
+        return raw
+    except Exception:
+        raise ValueError() from None
+
+
+def _message(value) -> str:
+    value = clean_message(value)
+    if type(value) is not str:
+        raise ValueError()
+    message = _public_output(value)
+    if message != value:
+        raise ValueError()
+    return message
+
+
 def emote_search(payload: dict) -> dict:
     """搜索 B站表情包（只读，返回全量包名与 ID）。"""
     api = _api()
@@ -51,16 +86,16 @@ def emote_search(payload: dict) -> dict:
         raise ValueError(f"读取表情包列表失败：{exc}") from exc
     rows = []
     for item in panel or []:
-        name = str(item.get("text") or item.get("id") or "")
-        rows.append({"id": str(item.get("id") or ""), "name": name,
+        name = _search_text(item.get("text"), item.get("id"), "")
+        rows.append({"id": _search_text(item.get("id"), ""), "name": name,
                      "mtime": _ts(item.get("mtime"))})
     if keyword:
         rows = [row for row in rows if keyword in row["name"].lower()]
     total = len(rows)
-    return {"items": rows[:limit], "total": total,
+    return _public_output({"items": rows[:limit], "total": total,
             "truncated": total > limit, "panel_total": len(panel or []),
             "note": "只读搜索；勾选后下载到「B站资源/表情包」。"
-                    "长 ID（>8 位）按装扮表情包处理。"}
+                    "长 ID（>8 位）按装扮表情包处理。"})
 
 
 def emote_download(payload: dict, on_progress=None, on_log=None,
@@ -98,11 +133,11 @@ def emote_download(payload: dict, on_progress=None, on_log=None,
         saved += int(result.get("done") or 0)
         failed += len(result.get("failed") or [])
     _progress(on_progress, len(ids), len(ids), "下载完成")
-    return {"saved": saved, "failed": failed, "packages": titles,
+    return _public_output({"saved": saved, "failed": failed, "packages": titles,
             "hints": hints[:20],
             "summary": f"表情包下载完成：成功 {saved} 个文件"
                        + (f"，失败 {failed} 个" if failed else ""),
-            "note": "输出目录：B站资源/表情包；可在下方产物列表查看。"}
+            "note": "输出目录：B站资源/表情包；可在下方产物列表查看。"})
 
 
 def _emote_files(api, idx: str, hints: list) -> tuple[list, str]:
@@ -194,10 +229,10 @@ def garb_download(payload: dict, on_progress=None, on_log=None,
     result = task.run(5)
     saved = int(result.get("done") or 0)
     failed = len(result.get("failed") or [])
-    return {"saved": saved, "failed": failed, "title": title,
+    return _public_output({"saved": saved, "failed": failed, "title": title,
             "summary": f"装扮下载完成：{title}，成功 {saved} 个文件"
                        + (f"，失败 {failed} 个" if failed else ""),
-            "note": "输出目录：B站资源/装扮/<装扮名>；下载需要 B站 登录。"}
+            "note": "输出目录：B站资源/装扮/<装扮名>；下载需要 B站 登录。"})
 
 
 def up_download(payload: dict, on_progress=None, on_log=None,
@@ -232,10 +267,10 @@ def up_download(payload: dict, on_progress=None, on_log=None,
     result = task.run(5)
     saved = int(result.get("done") or 0)
     failed = len(result.get("failed") or [])
-    return {"saved": saved, "failed": failed, "title": title,
+    return _public_output({"saved": saved, "failed": failed, "title": title,
             "summary": f"空间资源下载完成：{title}，成功 {saved} 个文件"
                        + (f"，失败 {failed} 个" if failed else ""),
-            "note": "输出目录：B站资源/空间资源/<昵称> 空间。"}
+            "note": "输出目录：B站资源/空间资源/<昵称> 空间。"})
 
 
 def _check_cancelled(is_cancelled) -> None:
@@ -244,10 +279,28 @@ def _check_cancelled(is_cancelled) -> None:
 
 
 def _log(on_log, text) -> None:
-    if on_log and text:
-        on_log(str(text))
+    if not on_log:
+        return
+    if type(text) in (str, int, float, bool, type(None)) and not text:
+        return
+    try:
+        message = _message(text)
+    except Exception:
+        return
+    on_log(message)
 
 
 def _progress(on_progress, done, total, text) -> None:
-    if on_progress:
-        on_progress(done, total, text)
+    if not on_progress:
+        return
+    try:
+        for value in (done, total):
+            if type(value) is not int and not (
+                    type(value) is float and math.isfinite(value)):
+                return
+        event = _public_output({"done": done, "total": total,
+                                "text": _message(text)})
+        args = (event["done"], event["total"], event["text"])
+    except Exception:
+        return
+    on_progress(*args)

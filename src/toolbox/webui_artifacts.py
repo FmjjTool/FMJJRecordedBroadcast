@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 
 from toolbox.config_manager import get_export_dir, get_export_dir_readonly, get_export_subdir
+from toolbox.output_privacy import json_bytes, public_payload
 
 _KINDS = {
     "comments": ("视频评论区", "评论区"),
@@ -25,9 +27,16 @@ _MAX_PREVIEW = 20 * 1024 * 1024
 _SHOPPING = {"taobao", "douyin_shop", "bili_shop", "xianyu"}
 
 
+def _public_output(value):
+    try:
+        return json.loads(json_bytes(public_payload(value)))
+    except Exception:
+        raise ValueError() from None
+
+
 def kind_names() -> list[dict]:
-    return [{"key": key, "name": value[0], "folder": value[1]}
-            for key, value in _KINDS.items()]
+    return _public_output([{"key": key, "name": value[0], "folder": value[1]}
+                           for key, value in _KINDS.items()])
 
 
 def _root(kind: str) -> Path:
@@ -120,10 +129,10 @@ def list_artifacts(kind: str, group_limit: int = 200,
     root = _root(kind)
     label = _KINDS[kind][1]
     if not root.is_dir():
-        return {"kind": kind, "label": label, "groups": [], "total": 0,
-                "note": ("尚未保存闲鱼商品；搜索或解析后勾选商品，再点「入库并下载」。"
-                         if kind == "xianyu" else
-                         f"暂无产物目录（{root.name}）。桌面端导出后刷新。")}
+        return _public_output({"kind": kind, "label": label, "groups": [], "total": 0,
+                               "note": ("尚未保存闲鱼商品；搜索或解析后勾选商品，再点「入库并下载」。"
+                                        if kind == "xianyu" else
+                                        f"暂无产物目录（{root.name}）。桌面端导出后刷新。")})
     group_limit = max(1, min(500, int(group_limit)))
     file_limit = max(1, min(1000, int(file_limit)))
     groups = []
@@ -179,12 +188,12 @@ def list_artifacts(kind: str, group_limit: int = 200,
             })
             if len(groups) >= group_limit:
                 break
-    return {
+    return _public_output({
         "kind": kind, "label": label, "groups": groups,
         "total": sum(group["total"] for group in groups),
         "note": ("本地闲鱼商品资料与图片。" if kind == "xianyu"
                  else "只读浏览；抓取与导出仍在桌面端。"),
-    }
+    })
 
 
 def resolve_file(kind: str, rel: str, *, preview: bool = False) -> Path:

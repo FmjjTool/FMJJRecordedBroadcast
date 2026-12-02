@@ -339,6 +339,7 @@ def _progress(on_progress, done, total, text, *, builder=None) -> None:
                 return
             output = _public_output({"done": done, "total": total,
                                      "text": _message(text)})
+            values = output["done"], output["total"], output["text"]
         except Exception:  # noqa: BLE001 - unsafe progress is omitted
             return
-        on_progress(output["done"], output["total"], output["text"])
+        on_progress(*values)

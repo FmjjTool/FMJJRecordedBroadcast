@@ -5,15 +5,24 @@
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime
 from pathlib import Path
 
 from toolbox.config_manager import get_music_download_dir
+from toolbox.output_privacy import json_bytes, public_payload
 
 _AUDIO_EXTS = {".mp3", ".flac", ".m4a", ".wav", ".ogg", ".ape", ".wv",
                ".aac", ".opus", ".wma"}
 _MAX_FILES = 3000
+
+
+def _public_output(value):
+    try:
+        return json.loads(json_bytes(public_payload(value)))
+    except Exception:
+        raise ValueError() from None
 
 
 def _ts(value) -> str:
@@ -60,7 +69,7 @@ def overview() -> dict:
             if truncated:
                 break
     files.sort(key=lambda item: item["mtime"], reverse=True)
-    return {
+    return _public_output({
         "root": str(root),
         "files": files,
         "total": len(files),
@@ -69,4 +78,4 @@ def overview() -> dict:
                    for key, count in sorted(by_ext.items())],
         "truncated": truncated,
         "note": "只读：搜索、下载、解密与导出仍在桌面端。",
-    }
+    })

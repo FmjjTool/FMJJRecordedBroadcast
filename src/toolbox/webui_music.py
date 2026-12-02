@@ -7,7 +7,11 @@
 
 from __future__ import annotations
 
+import json
 from typing import Callable, Iterable
+
+from toolbox.output_privacy import json_bytes, public_payload
+from toolbox.task_file_log import clean_message
 
 MERGE = "all"
 MERGE_LABEL = "五平台对比"
@@ -16,8 +20,34 @@ _DOWNLOAD_META_KEYS = ("media_mid", "strMediaMid", "sqhash", "320hash", "HQFileH
                        "SQFileHash", "HQHash", "SQHash", "album_audio_id", "AlbumAudioID")
 
 
-def download_quality_options() -> dict:
-    """桌面与 Web 共用平台音质声明，不在前端手抄参数映射。"""
+def _public_output(value):
+    """Build a bounded public JSON value or refuse without diagnostic content."""
+    try:
+        return json.loads(json_bytes(public_payload(value)))
+    except Exception:
+        raise ValueError() from None
+
+
+def _logger(on_log):
+    consumer = on_log or (lambda _msg: None)
+
+    def log(message):
+        try:
+            message = _public_output(clean_message(message))
+        except Exception:
+            return
+        consumer(message)
+
+    return log
+
+
+def _error_text(error):
+    # Filtering a truncated prefix cannot recognize a longer registered value.
+    return _public_output(str(error))[:200]
+
+
+def _quality_catalog() -> dict:
+    """Keep internal quality selection separate from its public projection."""
     from music.downloader import quality_options
     catalog = {pid: [{"value": value, "label": label} for value, label in quality_options(pid)]
                for pid in ("qq", "kugou", "kuwo", "5sing", "kugou_lite", "novelfm")}
@@ -32,6 +62,11 @@ def download_quality_options() -> dict:
                           {"value": "higher", "label": "192k"},
                           {"value": "standard", "label": "标准"}]
     return {"platforms": catalog}
+
+
+def download_quality_options() -> dict:
+    """桌面与 Web 共用平台音质声明，不在前端手抄参数映射。"""
+    return _public_output(_quality_catalog())
 
 
 def _platforms() -> list[tuple[str, str, type]]:
@@ -87,7 +122,7 @@ def search(payload: dict, on_log: Callable[[str], None] | None = None,
            is_cancelled: Callable[[], bool] | None = None,
            on_songs: Callable[[list], None] | None = None) -> dict:
     """按关键词搜索歌曲；platform=all 时五平台依次搜并合并。"""
-    log = on_log or (lambda _msg: None)
+    log = _logger(on_log)
     keyword = str(payload.get("keyword") or "").strip()
     if not keyword:
         raise ValueError("请输入歌曲关键词")
@@ -114,7 +149,7 @@ def search(payload: dict, on_log: Callable[[str], None] | None = None,
             songs = scraper_cls().search_song(keyword, 1, limit) or []
         except Exception as exc:  # noqa: BLE001 - 单平台失败不影响整体
             failures.append({"platform": pid, "name": name,
-                             "error": str(exc)[:200]})
+                             "error": _error_text(exc)})
             log(f"{name} 失败：{exc}")
             continue
         for song in songs:
@@ -129,14 +164,15 @@ def search(payload: dict, on_log: Callable[[str], None] | None = None,
 
     if not items and failures:
         first = failures[0]
-        raise ValueError(f"{first['name']}搜索失败：{first['error']}")
+        raise ValueError(_public_output(
+            f"{first['name']}搜索失败：{first['error']}")) from None
     summary = f"{keyword} · {len(items)} 首"
     if failures:
         summary += f"（{len(failures)} 个平台失败）"
     if on_songs is not None:
         on_songs(captured_songs)
-    return {"keyword": keyword, "items": items, "total": len(items),
-            "failures": failures, "summary": summary}
+    return _public_output({"keyword": keyword, "items": items, "total": len(items),
+                           "failures": failures, "summary": summary})
 
 
 def download(payload: dict, on_log: Callable[[str], None] | None = None,
@@ -145,7 +181,7 @@ def download(payload: dict, on_log: Callable[[str], None] | None = None,
     from music.downloader import DownloadResult, _file_is_preview, download_song_smart
     from toolbox.config_manager import get_music_download_dir
 
-    log = on_log or (lambda _msg: None)
+    log = _logger(on_log)
     rows = payload.get("items") or []
     if not isinstance(rows, list) or not rows:
         raise ValueError("请先勾选要下载的歌曲")
@@ -189,7 +225,7 @@ def download(payload: dict, on_log: Callable[[str], None] | None = None,
                 info = getattr(raw, "music_info", None)
                 actual = getattr(info, "quality", "") or ""
                 labels = {item["value"]: item["label"] for item in
-                          download_quality_options()["platforms"]["netease"]}
+                          _quality_catalog()["platforms"]["netease"]}
                 path = getattr(raw, "file_path", "") or ""
                 result = DownloadResult(
                     success=bool(raw and raw.success), file_path=path,
@@ -201,7 +237,7 @@ def download(payload: dict, on_log: Callable[[str], None] | None = None,
                                              fallback=fallback,
                                              include_cover=include_cover)
         except Exception as exc:  # noqa: BLE001
-            failures.append({"title": title, "error": str(exc)[:200]})
+            failures.append({"title": title, "error": _error_text(exc)})
             continue
         if result.success and result.file_path:
             if result.is_preview:
@@ -223,6 +259,6 @@ def download(payload: dict, on_log: Callable[[str], None] | None = None,
         parts.append(f"试听 {preview}")
     if failures:
         parts.append(f"失败 {len(failures)}")
-    return {"files": files, "failures": failures, "total": total,
-            "preview": preview, "out_dir": out_dir,
-            "summary": " / ".join(parts)}
+    return _public_output({"files": files, "failures": failures, "total": total,
+                           "preview": preview, "out_dir": out_dir,
+                           "summary": " / ".join(parts)})
