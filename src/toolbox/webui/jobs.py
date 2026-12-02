@@ -269,8 +269,22 @@ class _QuotaFile:
                 return
             self._closed = True
             close_ok, receipt, failure = False, None, None
+            job = self._job
+
+            def can_issue_receipt():
+                # Called under the state lock. Cleanup of a failed/terminal
+                # job must release resources without minting a new receipt.
+                if (not job._finished.is_set() and not job._limit_reason
+                        and time.monotonic() >= job._deadline):
+                    job._limit("deadline")
+                return not (job._finished.is_set() or job._limit_reason
+                            or job.cancel_requested or job._publication_rejected
+                            or job.status in ("done", "error", "cancelled", "stopping"))
+
+            with job._state_lock:
+                seal_receipt = self._native_recording and can_issue_receipt()
             try:
-                if self._native_recording:
+                if seal_receipt:
                     self._handle.flush()
                     identity, size = self._handle.snapshot()
                     if size != self._written_size:
@@ -295,8 +309,12 @@ class _QuotaFile:
                     self._job._limit("output_close")
                     raise failure
                 self._fail()
-            if self._native_recording:
-                self._job._recording_receipts[self._path] = receipt
+            if receipt is not None:
+                with job._state_lock:
+                    # Cancellation/expiry during the real close also revokes
+                    # receipt issuance, even if native resources closed cleanly.
+                    if can_issue_receipt():
+                        job._recording_receipts[self._path] = receipt
 
     def __enter__(self):
         return self

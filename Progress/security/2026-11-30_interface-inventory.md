@@ -550,3 +550,14 @@ I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为�
 - 中间夹具修正与一次根因未明的正常ZIP64严格收尾拒绝全部留证，后者输出保留且无100%；后续针对与两全68同源通过，不放宽产品。写数脚本仅换行SHA差异由独立补充回执说明，未覆盖原回执。最终全部自有进程事件收尾，无真实数据/凭据/平台/用户实例操作，证据长期留_smoking不清理/入库。
 - 7z输出/分卷、原生信任/DLL、硬抢占/OS额度和既有真实环境验收仍open；Web修复writer关闭后的Path登记→下载重open/发送期身份及有界下载租约尚未闭环，本批未改jobs/server/app。ZIP名称可见、输出16GiB/非原子复制/partial；ZIP64小阈值不等于实际大容量验收。SEC-13整组[ ]保留，详见专项新节。
 - 本轮直连reset、候选代理不可达、SSH443 publickey失败，远端未验证，沿用户“本地最新”继续；只投影本批6路径正常本地提交，保留他人WIP/暂存，不push/改版/构建/tag/Release，实际哈希交付报告。
+
+## SEC-13 现行补齐：Web修复下载身份与租约（2026-12-02）
+
+本节取代旧“writer关闭后Path登记/下载期pathname”对应现行缺口，历史不改，详见[专项当前下载节](SEC-13_2026-12-01.md#2026-12-02-现行补齐web-修复产物下载身份与有界租约)。
+
+- writer实际成功字节全SHA、native FileId/size快照、flush/snapshot/literal True close才发receipt；失败/取消/终态/超期只strictclose、不新发回执。close中取消拒绝；False/1/异常sticky保留owner、不重试，cleanup原5断言0/5→5/5。
+- record_repair私有冻结清单和one-shot ticket；manager4/Job2租约、128登记、等锁前冻结60秒总期限。同native文件/祖先pin核原FileId/长度/全SHA/EOF后同stream发送；prune/evict/close延迟至strictclose才清workspace。普通Job的Path合同不变。
+- 原生/真实本机TCP63/63、原三RED逐字3/3；sender fake边界36/36；Web合同107/107、桌面80/80；旧Web106/107仅Path等式过时，预算/拒绝及桌面脚本原样。重叠不累加；66个最终native/TCP worker全回收，精确11个句柄关闭后逐个失效，未知close保留归属。
+- 根_smoking/sec13_download_root_20261202/final_acceptance_manifest.json，SHA-256 4a4adcba2a915e4a3a16a5aef5466f19914a2ff4d6accc45a76e7835aed9168d：31源AST/内存compile/副本SHA与23证据冻结，无漂移/非本批WIP依赖。原生总回执6b985edb…、兼容4ab5280c…及全部中间失败详见专项；旧证据保留。
+- deadline非OS硬抢占，HTTP末尾失败不能撤回已发字节。7z输出/分卷/独立可信成员/DLL/发布者、硬额度/硬抢占及已列真实平台/CDN/长录制与完整GUI/Web/CLI/计划/frozen/其它OS仍open，SEC-13保持[ ]。无真实Cookie/配置/媒体/用户实例操作，全部证据长期留_smoking。
+- 初版5源/2guide已被其它聊天1bdc6930纳入，不重提；本批仅jobs cleanup及三报告共4路径。本聊天远端未验证，沿用户本地最新继续本地提交，保留他人WIP/暂存，无push/构建/改版/tag/Release。
