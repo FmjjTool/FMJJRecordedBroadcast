@@ -27,6 +27,18 @@ _OPS = {'add', 'update', 'remove', 'module', 'groups', 'move', 'kind', 'live',
         'group_save', 'group_delete', 'group_move'}
 _MAX_PLANS, _PLAN_SECONDS = 32, 180
 _MAX_PLAN_BYTES, _MAX_PENDING_BYTES = 8 * 1024**2, 32 * 1024**2
+_NAME_ERRORS = {
+    'unsupported': '此平台暂不支持获取公开名称',
+    'busy': '公开名称查询繁忙，请稍后重试',
+    'unavailable': '公开名称查询未完成，请稍后重试',
+    'parse_changed': '公开名称内容无法核实',
+    'response_limited': '公开名称超过查询预算',
+}
+
+
+def _name_failure(status):
+    return {'ok': False, 'status': status, 'name': '', 'message': _NAME_ERRORS[status]}
+
 _SCHEMAS = {
     'add': (('name', 'url', 'modules', 'group_ids', 'kind'), ('name', 'url', 'modules', 'group_ids')),
     'update': (('id', 'name', 'url', 'kind'), ('id',)),
@@ -308,22 +320,46 @@ class AccountConfigOperations:
                 raise ValueError('账号配置已变化，请刷新后重新确认')
             after = deepcopy(documents)
             summary = self._transform(operation, data, after)
-            changes = [store for store in _STORES if not _same_document(after[store], documents[store])]
             now = self._clock()
             self._plans = {key: value for key, value in self._plans.items() if value['expires'] > now}
             if len(self._plans) >= _MAX_PLANS:
                 raise ValueError('待确认账号操作过多，请稍后刷新')
+            name_resolution = None
+            if operation == 'add':
+                # _transform has validated every input and target use before
+                # this guest-only lookup. apply only publishes this snapshot.
+                name_resolution = self._plan_add_name(data, after)
+                summary = '添加账号「' + name_resolution['name'] + '」到所选用途'
+            changes = [store for store in _STORES if not _same_document(after[store], documents[store])]
             planned = {store: after[store] for store in changes}
             size = len(json.dumps(planned, ensure_ascii=False).encode('utf-8'))
             if size > _MAX_PLAN_BYTES or sum(value['bytes'] for value in self._plans.values()) + size > _MAX_PENDING_BYTES:
                 raise ValueError('待确认账号数据超过内存预算，请稍后刷新')
+            now = self._clock()
             token = secrets.token_urlsafe(32)
             self._plans[token] = {'expires': now + _PLAN_SECONDS, 'bindings': bindings,
                                   'after': planned, 'bytes': size,
-                                  'operation': operation, 'summary': summary}
-            return {'ok': True, 'plan': token, 'operation': operation, 'summary': summary,
-                    'stores': changes, 'expires_in': _PLAN_SECONDS, 'single_use': True,
-                    'warning': '各存储依次保存；部分失败或结果未知时请刷新核对，不会自动重试'}
+                                  'operation': operation, 'summary': summary,
+                                  'name_resolution': deepcopy(name_resolution)}
+            result = {'ok': True, 'plan': token, 'operation': operation, 'summary': summary,
+                      'stores': changes, 'expires_in': _PLAN_SECONDS, 'single_use': True,
+                      'warning': '各存储依次保存；部分失败或结果未知时请刷新核对，不会自动重试'}
+            if name_resolution is not None:
+                result['name_resolution'] = name_resolution
+            return result
+
+    def _plan_add_name(self, data, documents):
+        name = _clean(data['name'], 120, empty=True)
+        resolution = {'status': 'manual', 'name': name, 'reason': ''}
+        if not name.strip():
+            public = self.auto_name({'url': data['url']})
+            if public['ok']:
+                resolution = {'status': 'resolved', 'name': public['name'], 'reason': ''}
+            else:
+                resolution = {'status': 'fallback', 'name': '未命名', 'reason': public['status']}
+        for module in data['modules']:
+            documents[module][-1]['name'] = resolution['name']
+        return resolution
 
     def apply(self, payload):
         data = _payload(payload, ('plan',), ('plan',))
@@ -604,9 +640,28 @@ class AccountConfigOperations:
         data = _payload(payload, ('url',), ('url',))
         url, platform = _url(data['url'])
         if self._adapter is None:
-            return {'ok': False, 'status': 'unsupported', 'name': '',
-                    'message': '此平台尚无经核验的安全取名适配器'}
-        return self._adapter.name(platform, url)
+            return _name_failure('unsupported')
+        try:
+            result = self._adapter.name(platform, url)
+        except Exception:
+            return _name_failure('unavailable')
+        if type(result) is not dict or type(result.get('ok')) is not bool:
+            return _name_failure('parse_changed')
+        status = result.get('status')
+        if result['ok'] is not True:
+            return _name_failure(status if type(status) is str and status in _NAME_ERRORS else 'unavailable')
+        try:
+            if status != 'complete':
+                raise ValueError
+            # Reuse only the desktop's pure suffix rule, never its legacy
+            # network/auth/browser lookup chain.
+            from platforms.account_names import _append_platform
+            name = _clean(result.get('name'), 120)
+            name = text(_append_platform(name, registry.platform_name(platform)), 120, empty=False)
+        except Exception:
+            return _name_failure('parse_changed')
+        return {'ok': True, 'status': 'complete', 'name': name,
+                'message': '已取得公开账号名称并附加平台标签'}
 
 
 _DEFAULT = None

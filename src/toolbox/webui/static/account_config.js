@@ -233,6 +233,29 @@
       var statuses = { done: '已核验保存', noop: '无需变更', rejected: '已拒绝', unknown: '结果未知', not_attempted: '未执行' };
       return receipts.map(function (row) { return (labels[row.store] || '存储') + '：' + (statuses[row.status] || '结果未知'); }).join('；');
     }
+    function plannedName(preview, payload, operation) {
+      if (operation !== 'add') return null;
+      var value = preview.name_resolution;
+      if (!value || typeof value !== 'object' || Array.isArray(value) ||
+          !same(Object.keys(value).sort(), ['name', 'reason', 'status']) ||
+          typeof value.name !== 'string' || !value.name.trim() || value.name.length > 120 ||
+          /[\x00-\x1f\x7f|\u0085\u2028\u2029]/.test(value.name) || typeof value.reason !== 'string') {
+        throw new Error('新增账号名称计划无法核实');
+      }
+      var manual = typeof payload.name === 'string' && !!payload.name.trim();
+      if (value.status === 'manual' && manual && value.name === payload.name && value.reason === '' ||
+          value.status === 'resolved' && !manual && value.reason === '' ||
+          value.status === 'fallback' && !manual && value.name === '未命名' &&
+            ['unsupported', 'busy', 'unavailable', 'parse_changed', 'response_limited'].indexOf(value.reason) >= 0) return value;
+      throw new Error('新增账号名称计划与输入不一致');
+    }
+    function namingNotice(value) {
+      if (!value || value.status === 'manual') return '';
+      if (value.status === 'resolved') return '；默认名称「' + value.name + '」';
+      var reasons = { unsupported: '此平台暂不支持获取公开名称', busy: '公开名称查询繁忙',
+        unavailable: '公开名称查询未完成', parse_changed: '公开名称内容无法核实', response_limited: '公开名称超过查询预算' };
+      return '；' + reasons[value.reason] + '，已按「未命名」保存';
+    }
     async function mutate(endpoint, payload, options) {
       if (locked() || !alive()) return;
       if (state.needsRead || !state.data) { state.error = '上次结果尚未核对，请先刷新，再决定下一步操作。'; render(); return; }
@@ -240,7 +263,7 @@
       var before = state.data.accounts.map(function (account) { return account.id; });
       var operation = endpoint === 'account-groups' ? 'groups' : endpoint.replace(/-/g, '_');
       var result, overview, succeeded = false;
-      state.busy = true; state.error = ''; state.notice = '核验保存计划…'; state.receipts = [];
+      state.busy = true; state.error = ''; state.notice = operation === 'add' && !payload.name.trim() ? '正在获取公开名称并核验保存计划…' : '核验保存计划…'; state.receipts = [];
       render();
       try {
         var preview = await deps.post(base + 'plan', Object.assign({ operation: operation, revision: state.data.revision }, payload));
@@ -248,6 +271,7 @@
         if (!preview || preview.ok !== true || preview.operation !== operation || typeof preview.plan !== 'string' || !preview.plan || preview.plan.length > 100 || preview.single_use !== true || preview.expires_in !== 180 || !Array.isArray(preview.stores) || preview.stores.some(function (store, index) { return typeof store !== 'string' || preview.stores.indexOf(store) !== index; })) {
           throw new Error(preview && preview.message || '保存计划无法核实');
         }
+        var naming = plannedName(preview, payload, operation);
         if (options.confirm && !await ask(options.confirm.title, options.confirm.body + String.fromCharCode(10) + safeReason({ message: preview.summary }) + String.fromCharCode(10) + safeReason({ message: preview.warning }), options.confirm.action, true)) return;
         state.notice = '保存中…'; render();
         result = await deps.post(base + 'apply', { plan: preview.plan });
@@ -262,10 +286,14 @@
         overview = await readOverview();
         if (!alive() || !overview) throw new Error('保存后列表未能核实');
         var verification = options.verify ? options.verify(overview) : '';
+        if (!verification && naming) {
+          var added = overview.accounts.filter(function (account) { return before.indexOf(account.id) < 0; });
+          if (added.length !== 1 || added[0].name !== naming.name) verification = '新增账号名称回读不一致，输入已保留。请刷新核对后再决定下一步。';
+        }
         if (verification) { state.needsRead = true; state.error = verification; }
         else {
           if (options.after) options.after(overview, before);
-          state.notice = options.success || '已保存并回读核对';
+          state.notice = (options.success || '已保存并回读核对') + namingNotice(naming);
           succeeded = true;
         }
       } catch (error) {
@@ -421,7 +449,7 @@
           state.additions[module] = emptyAddition(); state.adding[module] = false;
         } });
       } }, h('h3', { class: 'card-title', text: '新增' + moduleNames[module] }),
-        field('名称', name), paragraph('名称可留空；公开查询结果仅填入草稿，保存后生效。'), field('主页链接 *', url),
+        field('名称', name), paragraph('名称留空时尝试获取公开名称并附加平台标签；未取得时按「未命名」保存。手工名称保持原样。'), field('主页链接 *', url),
         paragraph('本次仅启用' + moduleNames[module] + '用途。'),
         module === 'info' ? kindPicker(draft.kind, function (value) { draft.kind = value; }) : null,
         h('div', { class: 'ac-field' }, h('span', { class: 'ac-field-label', text: '分组' }),
@@ -560,7 +588,7 @@
         try {
           var result = await deps.post(base + 'auto-name', { url: draft.url.trim() });
           if (!current(sequence) || draft.url !== originalUrl || draft.name !== originalName) return;
-          if (!result || result.ok !== true || typeof result.name !== 'string' || !result.name || result.name.length > 120) { status.textContent = safeReason({ message: result && result.message || '此平台暂不支持获取公开名称' }); return; }
+          if (!result || result.ok !== true || result.status !== 'complete' || typeof result.name !== 'string' || !result.name.trim() || result.name.length > 120 || /[\x00-\x1f\x7f|\u0085\u2028\u2029]/.test(result.name)) { status.textContent = safeReason({ message: result && result.message || '此平台暂不支持获取公开名称' }); return; }
           draft.name = result.name; render();
         } catch (error) { if (current(sequence)) status.textContent = '名称查询未完成：' + safeReason(error); }
         finally { if (trigger.isConnected) trigger.disabled = locked(); }
