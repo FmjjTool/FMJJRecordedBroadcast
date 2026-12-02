@@ -2,6 +2,14 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-02（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：SEC-17 不可变采集代引擎（2026-12-02）
+
+新增唯一owner generations.py，事务单位为可信账户+文档+source（body/tables/revisions/members/metrics）。只接受当前精确JobIdentityScope.require_principal封闭上下文，无字符串账户/root/proof覆盖或生产测试契约。声明文件集合及合计payload上限在stage前固定并全物理根reserve；write_bytes/copy_file限写并记录digest，manifest严格schema/path/size/hash/set，跨进程resource gate内复验原身份和expected generation+digest，以单current原子replace发布。旧代/失败候选保留、重启不晋升孤儿；只读view固定旧代，read_bytes再校验，sqlite_uri仅mode=ro&immutable=1桥。
+
+独立引擎最终同SHA两轮24/24，Root另复跑24/24。实际复制七源、真实JobIdentityScope/session/principal签发链，私有虚构self契约只装入复制源；生产契约仍空。覆盖A/B及doc/source/scope隔离、坏输入零账户写、严格集合/设备名/冲突/哈希/schema、关闭一致SQLite只读URI、源变动/hardlink、双进程CAS恰一赢家、固定旧view/重启、whole-root峰值、共享candidate竞写与锁交错/等待取消、发布前失败保旧、replace后取消保完整新代及主异常优先。网络audit拒绝、写入限自有_smoking；进程/线程正常收尾。Root完整静态review与七源AST/无导入compile/SHA绑定 _smoking/sec17_generation_delivery_20261202/final_source_manifest.json。
+
+仅引擎构件，不关闭D1/D2/D4/C1或SEC-17、已知12包不减。四owner+metrics前序准备stage另须写前reserve，所有派生/图片/版本及reader仍未接；跨source/多文档job不具聚合原子承诺。CONTROL_BYTES仅控制byte余量，未来目录/entry/OSmetadata和恶意文件系统native pin未证明；只读URI不监控外部连接寿命。未修复/重试受拒SQLite句柄专项，无真实Cookie/数据/API/用户实例，无GC或自动旧数据迁移。
+
 ## 追加现行状态：SEC-17 图片下载caller顺序（2026-12-02）
 
 仅images.py四定义：_target_path/_relative用只读canonical根；_safe_image_path用现有只读配置组合根，保留取消后owned part清理，不新增活动检查；_download原mkdir块移至响应头和真实reserve后，在scope.effect内复验并创建。DB/download_doc、HTTP/身份/MIME/长度/流量/decoder/并发/retry/发布规则未改。
