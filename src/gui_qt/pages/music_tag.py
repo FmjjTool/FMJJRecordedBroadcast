@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 from gui_qt import table_sort
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.pages.base import BasePage
+from gui_qt.safe_image import ImageSafetyError, image_qpixmap
 from gui_qt.pages.music_tag_dialogs import (
     AutoMatchDialog, BatchRenameDialog, CombinedSearchDialog, CoverSearchDialog,
     EncodingFixDialog, FindReplaceDialog, HistoryDialog, LyricSearchDialog,
@@ -1040,19 +1041,22 @@ class MusicTagPage(BasePage):
             self.cov_info.setText("")
             return
         data = front.data
-        pm = QPixmap()
-        pm.loadFromData(data)
-        self.cov_label.setText("")
-        self.cov_label.setPixmap(pm.scaled(138, 138, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         try:
-            from PIL import Image
-            from io import BytesIO
-            img = Image.open(BytesIO(data))
-            w, h = img.size
-        except Exception:
-            w = h = 0
+            pm = image_qpixmap(data)
+        except ImageSafetyError:
+            pm = QPixmap()
+        if pm.isNull():
+            self.cov_label.setPixmap(QPixmap())
+            self.cov_label.setText("封面无法安全显示")
+            dimensions = "无法解码"
+        else:
+            self.cov_label.setText("")
+            self.cov_label.setPixmap(
+                pm.scaled(138, 138, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            dimensions = f"{pm.width()}×{pm.height()}（预览）"
         ext = "PNG" if "png" in (front.mime or "") else "JPEG"
-        self.cov_info.setText(f"{ext}\n{w}×{h}\n{len(data) / 1024:.1f} kB\n共 {len(pics)} 张")
+        self.cov_info.setText(
+            f"{ext}\n{dimensions}\n{len(data) / 1024:.1f} kB\n共 {len(pics)} 张")
 
     # ==================== 编辑 / 保存 ====================
     def _on_edited(self, key: str):
