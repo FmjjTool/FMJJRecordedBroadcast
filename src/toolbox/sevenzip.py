@@ -874,11 +874,37 @@ def _level_args(fmt, level):
 
 
 def _snapshot_compress_inputs(items, root, work, guards, check):
-    """Copy selected files under source pins; native ZIP sees only exact files."""
-    from archive_safety import archive_input
+    """Freeze selected files and directories; native ZIP sees only exact files."""
+    from archive_safety import archive_input, safe_component
     from .recording_sidecar_output import ReadOnlyRecordingDirectory
+    import unicodedata
     pending = [(item, tuple(_relative(os.path.relpath(item, root)).parts), 0) for item in items]
-    count, total, names = 0, 0, []
+    count, total, manifest_bytes = 0, 0, 0
+    files, paths, selected, empty_directories = [], {}, set(), []
+
+    def register(parts, directory):
+        nonlocal manifest_bytes
+        for part in parts:
+            safe_component(part, max_length=255)
+        key = unicodedata.normalize('NFC', '/'.join(parts)).casefold()
+        if key in selected:
+            raise SevenZipError('压缩输入包含重复或重叠的路径')
+        selected.add(key)
+        for depth in range(1, len(parts) + 1):
+            name = '/'.join(parts[:depth])
+            folded = unicodedata.normalize('NFC', name).casefold()
+            kind = directory if depth == len(parts) else True
+            previous = paths.get(folded)
+            if previous is not None:
+                if previous != (name, kind):
+                    raise SevenZipError('压缩输入包含大小写或文件目录冲突')
+            else:
+                size = len(name.encode('utf-8')) + 2
+                if len(paths) >= MAX_ENTRIES or manifest_bytes + size > MAX_LIST_BYTES:
+                    raise SevenZipError('压缩输入清单超过安全上限')
+                manifest_bytes += size
+                paths[folded] = (name, kind)
+
     work.directory(('input',))
     while pending:
         check()
@@ -889,6 +915,7 @@ def _snapshot_compress_inputs(items, root, work, guards, check):
         count += 1
         if count > MAX_ENTRIES or depth > 32:
             raise SevenZipError('压缩输入条目或层级超过安全上限')
+        register(parts, directory)
         if directory:
             guard = ReadOnlyRecordingDirectory(path)
             guards.append(guard)
@@ -905,7 +932,7 @@ def _snapshot_compress_inputs(items, root, work, guards, check):
                     child = tuple(_relative('/'.join(parts + (entry.name,))).parts)
                     pending.append((Path(entry.path), child, depth + 1))
             if not found:
-                raise SevenZipError('安全 ZIP 压缩暂不支持空目录')
+                empty_directories.append('/'.join(parts))
         else:
             if not 0 <= info.st_size <= MAX_FILE_BYTES:
                 raise SevenZipError('压缩输入文件超过安全上限')
@@ -926,18 +953,99 @@ def _snapshot_compress_inputs(items, root, work, guards, check):
                 if member.position != pinned.st_size:
                     raise SevenZipError('压缩输入快照不完整')
                 member.seal()
-            names.append('/'.join(parts))
-    if not names:
-        raise SevenZipError('没有可压缩的文件')
-    return names
+            files.append(('/'.join(parts), member))
+    if not paths:
+        raise SevenZipError('没有可压缩的文件或目录')
+    return {'files': files,
+            'directories': tuple(sorted(name for name, directory in paths.values() if directory)),
+            'empty_directories': tuple(empty_directories)}
+
+
+def _write_directory_zip(product, manifest, level, check):
+    """Emit an exact manifest without giving a directory to a native scanner."""
+    import zipfile
+
+    class ForwardWriter:
+        def write(self, data):
+            check()
+            return product.write(data)
+
+        def tell(self):
+            return product.position
+
+        def seek(self, *args):
+            raise OSError('forward-only ZIP output')
+
+        def flush(self):
+            product.check()
+            product.owner.api.flush(product.writer)
+            product.check()
+
+    compression = zipfile.ZIP_STORED if level == 0 else zipfile.ZIP_DEFLATED
+    with zipfile.ZipFile(ForwardWriter(), 'w', compression=compression,
+                         compresslevel=level, allowZip64=True) as archive:
+        for name in manifest['directories']:
+            check()
+            info = zipfile.ZipInfo(name + '/')
+            info.external_attr = (stat.S_IFDIR | 0o755) << 16 | 0x10
+            archive.writestr(info, b'')
+        for name, member in manifest['files']:
+            check()
+            info = zipfile.ZipInfo(name)
+            info.external_attr = (stat.S_IFREG | 0o600) << 16
+            info.compress_type, info.file_size = compression, member.position
+            info._compresslevel = level
+            with archive.open(info, 'w', force_zip64=member.position > zipfile.ZIP64_LIMIT) as outgoing:
+                for block in member.blocks():
+                    check()
+                    if outgoing.write(block) != len(block):
+                        raise SevenZipError('ZIP 成员写入不完整')
+    check()
+
+
+def _validate_directory_zip(product, manifest, check, seconds):
+    """Bound directory allocation, then verify the exact names, types and SHA."""
+    from archive_safety import BoundedZip
+
+    check()
+    expected = {name + '/': (True, 0, None) for name in manifest['directories']}
+    expected.update({name: (False, member.position, member) for name, member in manifest['files']})
+    with BoundedZip(product.path, max_archive=MAX_FILE_BYTES, max_entries=MAX_ENTRIES,
+                    max_member=MAX_FILE_BYTES, max_total=MAX_TOTAL_BYTES,
+                    max_ratio=MAX_TOTAL_BYTES, seconds=seconds) as archive:
+        if archive.infos.keys() != expected.keys():
+            raise SevenZipError('ZIP 输出成员与输入清单不一致')
+        for name, (directory, size, member) in expected.items():
+            check()
+            info = archive.infos[name]
+            if info.is_dir() is not directory or info.file_size != size:
+                raise SevenZipError('ZIP 输出成员类型或大小不一致')
+            if directory:
+                if info.compress_size or info.CRC:
+                    raise SevenZipError('ZIP 目录成员包含非空数据')
+                continue
+            digest = hashlib.sha256()
+
+            class DigestSink:
+                def write(self, data):
+                    check()
+                    digest.update(data)
+                    return len(data)
+
+            if (archive.copy(name, DigestSink(), limit=max(1, size)) != size
+                    or digest.digest() != member.digest.digest()):
+                raise SevenZipError('ZIP 输出成员内容不一致')
+    check()
 
 
 def compress(paths, out_file, fmt='7z', level=5, password=None, on_progress=None,
              stop_event=None, volume_mb=0):
     """Stream non-volume ZIP to an owned, byte-bounded native writer.
 
-    The supported native runtime rejects forward-only 7z output. That format,
-    volumes and empty directories fail closed. ZIP output is at most 16 GiB.
+    The supported native runtime rejects forward-only 7z output. That format
+    and volumes fail closed. Empty directories use a manifest-only streaming
+    ZIP writer and full bounded payload verification; that branch rejects
+    passwords rather than dropping encryption. ZIP output is at most 16 GiB.
     No pathname output or recursive
     cleanup fallback exists. Publication is a bounded no-clobber copy and may
     be visible partially; a sealed publication survives later close failure.
@@ -980,7 +1088,11 @@ def compress(paths, out_file, fmt='7z', level=5, password=None, on_progress=None
         work = _ExtractionTree(out.parent, '.fmjj-compress-' + uuid.uuid4().hex,
                                MAX_TOTAL_BYTES + MAX_FILE_BYTES + MAX_LIST_BYTES, check)
         work.open()
-        names = _snapshot_compress_inputs(items, root, work, guards, check)
+        manifest = _snapshot_compress_inputs(items, root, work, guards, check)
+        with_directories = bool(manifest['empty_directories'])
+        if with_directories and password:
+            raise SevenZipError('含空目录的安全 ZIP 暂不支持口令，请移除口令或空目录')
+        names = [name for name, member in manifest['files']]
         data = ('\n'.join(names) + '\n').encode('utf-8')
         if len(data) > MAX_LIST_BYTES:
             raise SevenZipError('压缩输入清单超过安全上限')
@@ -989,21 +1101,28 @@ def compress(paths, out_file, fmt='7z', level=5, password=None, on_progress=None
             selection.write(data[start:start + 65536])
         selection.seal()
         product = work.file(('archive.zip',), MAX_FILE_BYTES)
-        args = ['a', '-so', '-an', '-bso0', '-bsp0', '-bse0', '-tzip', '-r-', '-scsUTF-8',
-                '-i@' + str(selection.path), *_level_args(fmt, level)]
-        if password:
-            args.extend(['-p', '-mem=AES256'])
-        args.append('--')
         _progress(on_progress, 0, '正在压缩')
         work.verify_inventory()
-        _, written = _execute(args, password=password, timeout=_remaining(deadline, stop_event),
-                              stop_event=stop_event, cwd=str(work.path / 'input'),
-                              max_stdout=MAX_FILE_BYTES, stdout_sink=product.write,
-                              check_resources=work.verify_inventory)
+        if with_directories:
+            _write_directory_zip(product, manifest, level, check)
+            written = product.position
+        else:
+            args = ['a', '-so', '-an', '-bso0', '-bsp0', '-bse0', '-tzip', '-r-', '-scsUTF-8',
+                    '-i@' + str(selection.path), *_level_args(fmt, level)]
+            if password:
+                args.extend(['-p', '-mem=AES256'])
+            args.append('--')
+            _, written = _execute(args, password=password, timeout=_remaining(deadline, stop_event),
+                                  stop_event=stop_event, cwd=str(work.path / 'input'),
+                                  max_stdout=MAX_FILE_BYTES, stdout_sink=product.write,
+                                  check_resources=work.verify_inventory)
         if not written or written != product.position:
             raise SevenZipError('压缩输出大小无效')
         product.seal()
         work.verify_inventory()
+        if with_directories:
+            _validate_directory_zip(product, manifest, check, _remaining(deadline, stop_event))
+            work.verify_inventory()
         output = _ExtractionTree(out.parent.parent, out.parent.name, MAX_FILE_BYTES, check,
                                  existing=True)
         output.open()

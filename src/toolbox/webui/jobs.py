@@ -63,10 +63,55 @@ def _artifact_location(path, workspace):
     return base, target, relative
 
 
+class _RecordingHandle:
+    """Append-only native recording handle; closure failures remain sticky."""
+    def __init__(self, path, *, maximum, timeout):
+        from toolbox.recording_stream_output import RecordingOutput
+
+        self._output = RecordingOutput(
+            path, max_file_bytes=maximum, max_total_bytes=maximum,
+            max_segments=1, timeout=timeout)
+        self._close_attempted = self._close_ok = False
+
+    def open(self):
+        self._output.open()
+
+    def verify(self):
+        if self._close_attempted:
+            raise OSError("任务原生输出已关闭或收尾状态不明")
+        self._output.check()
+
+    def write(self, data):
+        self.verify()
+        return self._output.write(data)
+
+    def tell(self):
+        self.verify()
+        return self._output.size
+
+    def seek(self, *_args):
+        raise OSError("任务原生输出只允许顺序写入")
+
+    def flush(self):
+        self.verify()
+        self._output.flush()
+
+    def close(self):
+        if not self._close_attempted:
+            self._close_attempted = True
+            self._close_ok = self._output.close() is True
+        if not self._close_ok:
+            raise OSError("任务原生输出未能完整收尾")
+        return True
+
+
 class _QuotaFile:
     """Exclusive output sink; reserve growth before each write under one lock."""
-    def __init__(self, job, path):
+    def __init__(self, job, path, *, native_recording=False):
+        if type(native_recording) is not bool:
+            raise ValueError("任务产物接口无效")
         self._job = job
+        self._native_recording = native_recording
         self._closed = True
         self._handle = None
         with job._disk_lock:
@@ -89,16 +134,30 @@ class _QuotaFile:
                             _MAX_STORAGE_ENTRIES - 1)
                 job._checkpoint_state()
                 self._path = target
-                self._handle = target.open("xb", buffering=0)
+                if native_recording:
+                    remaining = min(1800.0, job._deadline - time.monotonic())
+                    self._handle = _RecordingHandle(
+                        target, maximum=_MAX_JOB_DISK_BYTES, timeout=remaining)
+                    self._handle.open()
+                else:
+                    self._handle = target.open("xb", buffering=0)
                 job._checkpoint_state()
                 self._verify_identity()
                 job._checkpoint_state()
-            except (OSError, ValueError, TypeError, JobLimitError, JobCancelled) as exc:
+            except BaseException as exc:
+                cleanup_failed = False
                 if self._handle is not None:
                     try:
                         self._handle.close()
-                    except OSError:
-                        pass
+                    except BaseException:
+                        if native_recording:
+                            cleanup_failed = True
+                            job._outputs.add(self)
+                            job._limit("output_close")
+                if not isinstance(exc, (OSError, ValueError, TypeError, JobLimitError, JobCancelled)):
+                    raise
+                if cleanup_failed:
+                    self._fail()
                 if isinstance(exc, JobCancelled):
                     raise
                 self._fail()
@@ -117,6 +176,12 @@ class _QuotaFile:
 
     def _verify_identity(self):
         path = _artifact_path(self._path, self._job.workspace)
+        if self._native_recording:
+            self._handle.verify()
+            info = os.lstat(path)
+            if info.st_size != self._handle.tell():
+                raise ValueError
+            return
         opened = os.fstat(self._handle.fileno())
         if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1 or
                 not os.path.samestat(opened, os.lstat(path))):
@@ -133,7 +198,8 @@ class _QuotaFile:
                 view = memoryview(data).cast("B")
                 self._verify_identity()
                 job._checkpoint_state()
-                info = os.fstat(self._handle.fileno())
+                info = (os.lstat(self._path) if self._native_recording
+                        else os.fstat(self._handle.fileno()))
                 growth = max(0, self._handle.tell() + view.nbytes - info.st_size)
                 used = _disk_usage(job.workspace, _MAX_JOB_DISK_BYTES, _MAX_WORKSPACE_ENTRIES)
                 job._checkpoint_state()
@@ -180,14 +246,21 @@ class _QuotaFile:
     def close(self):
         with self._job._disk_lock:
             if self._closed:
+                if self._native_recording and self in self._job._outputs:
+                    self._fail()
                 return
             self._closed = True
+            close_ok = False
             try:
                 self._handle.close()
+                close_ok = True
             except (OSError, ValueError):
                 self._fail()
             finally:
-                self._job._outputs.discard(self)
+                if not self._native_recording or close_ok:
+                    self._job._outputs.discard(self)
+                else:
+                    self._job._limit("output_close")
 
     def __enter__(self):
         return self
@@ -455,6 +528,10 @@ class Job:
 
     def open_output(self, path):
         return _QuotaFile(self, path)
+
+    def open_recording_output(self, path):
+        """Native FILE_CREATE output with the same write-before Job quotas."""
+        return _QuotaFile(self, path, native_recording=True)
 
     def _limit(self, reason):
         with self._state_lock:

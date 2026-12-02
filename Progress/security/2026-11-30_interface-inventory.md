@@ -449,3 +449,12 @@ I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为�
 - 实际build_app→server/service→桥HTTP→Qt→controller与9CLI路由/计划映射42/42；manager/platform/config为fake，不是实际计划、CLI业务/全GUI/真实平台。入口按共享server更新重跑，旧漂移报告不改标。
 
 精确消费者/余项见专项；54源AST/compile/SHA与最终报告/harness冻结，source_drift=[]，非本批在途依赖另列。真实目标/CDN/长录制、完整桌面/浏览器/手机/公网/CLI/计划/打包/构建、原生硬抢占/全局额度、DLL/发布者/内置7z可信清单和其它OS仍缺。6篇指南/唯一日报同步，task ignored不勾整组。未接真实凭据/配置/媒体/用户实例，证据长期保留不入库。前段网络失败后，收尾2026-12-02 15:18:47北京时间直连fetch成功，本地24/远端0；精准本地提交不推送。
+
+## 追加现行状态：SEC-13 Web 原生修复与 ZIP 空目录（2026-12-02）
+
+本节取代此前Web修复保护未齐和空目录一律拒绝的现行状态，历史证据保留，SEC-13整组未完成。详见[专项现行节](SEC-13_2026-12-01.md#2026-12-02-现行补齐web-原生修复与-zip-空目录)。
+
+- 实际链RecordService→Web repair→共享repair→RecordingJobOutputs→真实Job/native writer：共享锁内写前512MiB任务/本次累计、2GiB保留根/条目/30分钟和Job剩余期限；普通路径能力拒绝。strict布尔/sticky close、源后置校验、DTO固定拒绝及finally保护，.99封顶到Job真正done；失败保留partial。
+- ZIP恢复无口令非分卷空目录：sealed输入/目录manifest、native顺序writer、BoundedZip完整清单/类型/大小/目录零数据及文件SHA门禁后no-clobber有界复制；原native/AES保持，空目录＋口令、7z/分卷仍拒绝，compress暂无生产页面调用。
+- 原Web正向红2/3、补进度/DTO红4/13→终版107/107（含48重复卫生）；桌面80/80/20相关依赖精确绑定；空目录红0/1→45/45；现版解压32/32、原压缩27/27及写数5/5补验。组间重叠不相加；自有worker/媒体/7z均收尾、audit空。30源AST/内存compile及36证据冻结于_smoking/sec13_webrepair_20261202/final_acceptance_manifest.json，SHA-256 f647600915a82638e03397c64565d262116223a0d6378806927e012ee16e5423。
+- 非本批WIP依赖单列并保持原样，非clean-checkout全应用验收。无真实凭据/配置/媒体/平台或用户实例，全部证据留_smoking，不清理/重试受拒操作。仍缺高级格式/信任材料、真实平台/完整GUI/Web/CLI/计划/frozen/其它OS；非OS硬配额/硬抢占/原子发布，writer关闭后下载期pathname限制保留。

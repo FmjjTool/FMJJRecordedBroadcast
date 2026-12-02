@@ -344,6 +344,12 @@ class RecordingOutput:
     def write(self, data):
         return self._active().write(data)
 
+    def check(self):
+        """Verify the held file under its lock without exporting its handle."""
+        state = self._active()
+        with state.lock:
+            state.check()
+
     def flush(self):
         self._active().flush()
 

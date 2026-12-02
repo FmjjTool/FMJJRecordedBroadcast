@@ -14,7 +14,7 @@ import time
 
 from toolbox import live_record
 from toolbox.config_manager import get_export_dir_readonly
-from toolbox.export_output import ExportOutputs
+from toolbox.recording_job_output import RecordingJobOutputs
 from toolbox.recording_repair import repair_recording
 
 _MAX_FILES = 200
@@ -175,7 +175,7 @@ def repair_sources(platform):
 
 def repair_job(platform, rel, workspace, on_progress=None, cancel=None, *, output=None):
     """只读源文件并写 Job workspace；返回不包含绝对路径的结果。"""
-    if not isinstance(output, ExportOutputs):
+    if type(output) is not RecordingJobOutputs:
         raise ValueError("修复资源保护不可用，请重新创建任务")
     output.checkpoint()
     platform, rel = _platform(platform), _relative(rel)
@@ -183,14 +183,21 @@ def repair_job(platform, rel, workspace, on_progress=None, cancel=None, *, outpu
     destination = output.path(
         Path(workspace) / (source.stem + "_修复" + source.suffix.lower()), missing=True)
     published = False
+
+    def progress(value):
+        # Only the Job terminal state may publish 100%; the wrapper still has
+        # cancellation and source-identity checks after the engine returns.
+        if callable(on_progress):
+            on_progress(min(0.99, value))
+
     try:
         before = source.stat()
         output.checkpoint()
-        result = repair_recording(source, destination, on_progress=on_progress, cancel=cancel,
+        result = repair_recording(source, destination, on_progress=progress, cancel=cancel,
                                   output=output)
-        if result.get("cancelled"):
+        if isinstance(result, dict) and result.get("cancelled") is True:
             raise RepairCancelled("已取消修复")
-        if not result.get("ok"):
+        if not isinstance(result, dict) or result.get("ok") is not True:
             raise ValueError("修复失败，请检查文件是否包含有效音视频、已停止录制，以及 FFmpeg 依赖是否可用")
         published = True
         output.checkpoint()
