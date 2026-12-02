@@ -25,6 +25,7 @@ class DownloadResult:
     quality: str = ""
     via_platform: str = ""  # 换源成功时记录实际提供文件的平台
     error_code: str = ""
+    warning_message: str = ""
 
 
 @dataclass
@@ -892,6 +893,8 @@ def download_netease_song(song: SongInfo, out_dir: str, quality: str = "jymaster
                 if native_result and native_result.success:
                     original = DownloadResult(success=True, file_path=native_result.file_path or "")
                     info = getattr(native_result, "music_info", None)
+                    if getattr(info, "warning_message", "") == "歌词暂未取得，音频已保存":
+                        original.warning_message = "歌词暂未取得，音频已保存"
                     expected = _netease_expected_seconds(getattr(info, "duration", 0), song.duration)
                     best_ext = _inspect_netease_result(original, stage, expected, requested)
                     if not original.is_preview:

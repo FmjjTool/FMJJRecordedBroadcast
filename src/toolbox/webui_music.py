@@ -177,8 +177,8 @@ def search(payload: dict, on_log: Callable[[str], None] | None = None,
 
 def download(payload: dict, on_log: Callable[[str], None] | None = None,
              is_cancelled: Callable[[], bool] | None = None) -> dict:
-    """下载勾选歌曲到音乐下载目录；失败或仅试听时自动换源。"""
-    from music.downloader import DownloadResult, _file_is_preview, download_song_smart
+    """下载勾选歌曲，网易云复用共享校验、保存与取消契约。"""
+    from music.downloader import download_netease_song, download_song_smart
     from toolbox.config_manager import get_music_download_dir
 
     log = _logger(on_log)
@@ -188,15 +188,18 @@ def download(payload: dict, on_log: Callable[[str], None] | None = None,
     if len(rows) > 100:
         raise ValueError("一次最多下载 100 首")
     quality = str(payload.get("quality") or "")
-    fallback = bool(payload.get("fallback", True))
+    fallback = payload.get("fallback", True)
+    if type(fallback) is not bool:
+        raise ValueError("换源选项无效，请重新选择")
     include_cover = payload.get("include_cover", True)
     if type(include_cover) is not bool:
         raise ValueError("封面选项无效，请重新选择")
     out_dir = str(get_music_download_dir())
-    log(f"下载目录：{out_dir}")
+    log("下载目录：歌曲下载目录")
 
     files: list[dict] = []
     failures: list[dict] = []
+    warnings: list[dict] = []
     preview = 0
     for index, row in enumerate(rows, 1):
         if is_cancelled and is_cancelled():
@@ -210,48 +213,72 @@ def download(payload: dict, on_log: Callable[[str], None] | None = None,
             continue
         try:
             if song.platform == "netease":
-                from auth import get_netease_cookie
-                from netease import MusicDownloader
                 level = {"": "jymaster", "default": "jymaster", "highest": "jymaster",
-                         "flac": "lossless", "320k": "exhigh", "192k": "higher",
+                         "flac": "lossless", "320k": "exhigh", "192k": "exhigh",
+                         "higher": "exhigh",
                          "128k": "standard"}.get(quality, quality)
                 if level not in {"jymaster", "jyeffect", "sky", "hires", "lossless",
-                                 "exhigh", "higher", "standard"}:
+                                 "exhigh", "standard"}:
                     raise ValueError("网易云不支持所选音质")
-                client = MusicDownloader(download_dir=out_dir,
-                                         cookie_string=get_netease_cookie())
-                raw = client.download_music_file(
-                    int(song.song_id), level, include_cover=include_cover)
-                info = getattr(raw, "music_info", None)
-                actual = getattr(info, "quality", "") or ""
-                labels = {item["value"]: item["label"] for item in
-                          _quality_catalog()["platforms"]["netease"]}
-                path = getattr(raw, "file_path", "") or ""
-                result = DownloadResult(
-                    success=bool(raw and raw.success), file_path=path,
-                    error_message=getattr(raw, "error_message", "") or "下载失败",
-                    quality=labels.get(actual, actual),
-                    is_preview=bool(path and _file_is_preview(path, song.duration)))
+                result = download_netease_song(
+                    song, out_dir, level, fallback=fallback,
+                    include_cover=include_cover, is_cancelled=is_cancelled)
             else:
                 result = download_song_smart(song, out_dir, quality,
                                              fallback=fallback,
                                              include_cover=include_cover)
         except Exception as exc:  # noqa: BLE001
-            failures.append({"title": title, "error": _error_text(exc)})
+            error = ("网易云下载失败，请稍后重试" if song.platform == "netease"
+                     else _error_text(exc))
+            failures.append({"title": title, "error": error})
             continue
+        if song.platform == "netease" and getattr(result, "error_code", "") == "cancelled":
+            log("已取消")
+            break
         if result.success and result.file_path:
             if result.is_preview:
                 preview += 1
+            warning = ("歌词暂未取得，音频已保存"
+                       if song.platform == "netease" and getattr(
+                           result, "warning_message", "") == "歌词暂未取得，音频已保存"
+                       else "")
+            if warning:
+                warnings.append({"title": title, "warning": warning})
             files.append({
                 "title": title,
-                "file": result.file_path,
+                "file": str(result.file_path).replace("\\", "/").rsplit("/", 1)[-1],
                 "quality": result.quality or "",
                 "preview": bool(result.is_preview),
                 "via": result.via_platform or song.platform,
+                "warning": warning,
             })
         else:
+            raw_error = getattr(result, "error_message", "")
+            error = raw_error if isinstance(raw_error, str) and raw_error else "下载失败"
+            if song.platform == "netease":
+                generic = "网易云下载失败，请稍后重试"
+                by_code = {"network": "网易云网络连接失败，请稍后重试",
+                           "media_transfer": "网易云媒体传输未完成，请稍后重试",
+                           "auth_required": "网易云当前登录状态不可用",
+                           "entitlement_denied": "网易云未授权该歌曲下载",
+                           "unsafe_target": "网易云媒体下载目标不受支持",
+                           "tls": "网易云安全连接验证失败"}
+                # The shared helper intentionally marks every non-retryable
+                # failure as unknown. Preserve only its exact static diagnostics.
+                by_safe_message = {
+                    "网易云连接失败，请稍后重试": by_code["network"],
+                    "网易云媒体传输失败，请稍后重试": by_code["media_transfer"],
+                    "网易云当前登录状态不可用": by_code["auth_required"],
+                    "网易云未授权该歌曲下载": by_code["entitlement_denied"],
+                    "网易云媒体下载目标不受支持": by_code["unsafe_target"],
+                    "网易云安全连接验证失败": by_code["tls"],
+                    generic: generic,
+                }
+                raw_code = getattr(result, "error_code", "")
+                code = raw_code if isinstance(raw_code, str) else ""
+                error = by_code.get(code, by_safe_message.get(error, generic))
             failures.append({"title": title,
-                             "error": result.error_message or "下载失败"})
+                             "error": error})
 
     total = len(files) + len(failures)
     parts = [f"成功 {len(files)}"]
@@ -259,6 +286,9 @@ def download(payload: dict, on_log: Callable[[str], None] | None = None,
         parts.append(f"试听 {preview}")
     if failures:
         parts.append(f"失败 {len(failures)}")
+    if warnings:
+        parts.append(f"歌词暂未取得，音频已保存（{len(warnings)} 首）")
     return _public_output({"files": files, "failures": failures, "total": total,
-                           "preview": preview, "out_dir": out_dir,
+                           "preview": preview, "out_dir": "歌曲下载目录",
+                           "warnings": warnings,
                            "summary": " / ".join(parts)})

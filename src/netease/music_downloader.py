@@ -24,7 +24,7 @@ from mutagen.mp3 import MP3
 from mutagen.id3 import ID3, TIT2, TPE1, TALB, TRCK, APIC
 from mutagen.mp4 import MP4
 
-from .music_api import NeteaseAPI, APIException, _request_error_code
+from .music_api import NeteaseAPI, APIException, _request_error_code, _same_song_id
 from .cookie_manager import CookieManager, parse_cookie_string
 
 
@@ -53,6 +53,7 @@ class MusicInfo:
     quality: str
     lyric: str = ""
     tlyric: str = ""
+    warning_message: str = ""
 
 
 @dataclass
@@ -340,6 +341,9 @@ class MusicDownloader:
                 raise DownloadException(f"无法获取音乐ID {music_id} 的播放链接")
             
             song_data = url_result['data'][0]
+            if (not isinstance(song_data, dict)
+                    or not _same_song_id(music_id, song_data.get('id'))):
+                raise DownloadException("音乐地址与请求歌曲不一致")
             download_url = song_data.get('url', '')
             if not download_url:
                 fee = song_data.get('fee', 0)
@@ -354,9 +358,18 @@ class MusicDownloader:
             _check_cancel(cancel_event)
             if not song_detail or not song_detail.get('name'):
                 raise DownloadException(f"无法获取音乐ID {music_id} 的详细信息")
+            if not _same_song_id(music_id, song_detail.get('id')):
+                raise DownloadException("音乐详情与请求歌曲不一致")
 
-            # 获取歌词
-            lyric_result = self.api.get_lyric(music_id, cookies)
+            # Lyrics are optional. A rejected lyric request is never retried via
+            # another endpoint or used as a reason to replace the audio source.
+            warning_message = ''
+            try:
+                lyric_result = self.api.get_lyric(music_id, cookies)
+            except APIException:
+                _check_cancel(cancel_event)
+                lyric_result = {}
+                warning_message = '歌词暂未取得，音频已保存'
             _check_cancel(cancel_event)
             lyric = lyric_result.get('lrc', '') if lyric_result else ''
             tlyric = lyric_result.get('tlyric', '') if lyric_result else ''
@@ -378,7 +391,8 @@ class MusicDownloader:
                 file_size=song_data.get('size', 0),
                 quality=song_data.get('level') or quality,
                 lyric=lyric,
-                tlyric=tlyric
+                tlyric=tlyric,
+                warning_message=warning_message
             )
             
             return music_info

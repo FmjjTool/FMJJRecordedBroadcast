@@ -637,8 +637,8 @@ class NeteasePage(BasePage):
         self.fallback_check.setChecked(self._load_fallback())
         self.fallback_check.toggled.connect(self._save_fallback)
         self.fallback_check.setToolTip(
-            "下载失败或仅试听时，自动到其他平台找同名曲：酷我→酷狗→酷狗概念版→网易云\n"
-            "（酷狗概念版需扫码登录；网易云需已登录）")
+            "其他平台按既有规则寻找同名歌曲。网易云仅明确的网络或媒体传输失败可寻找候选；\n"
+            "试听、权限不足和安全连接验证失败不换源。网易云的酷我、酷狗换源通道暂未开放。")
         bottom.addWidget(self.fallback_check)
         self.cover_check = QCheckBox("下载封面")
         self.cover_check.setChecked(self._load_cover_download())
@@ -2117,18 +2117,18 @@ class NeteasePage(BasePage):
 
         def work():
             if cancel_event.is_set():
-                return 0, 0, 0, {}, "", 0, len(selected), True
+                return 0, 0, 0, {}, "", 0, len(selected), True, 0
             from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
             from music.downloader import download_netease_song, download_song_smart
             from music.models import SongInfo
             from toolbox.config_manager import get_music_download_dir
             out_dir = str(get_music_download_dir())
             if cancel_event.is_set():
-                return 0, 0, 0, {}, "", 0, len(selected), True
+                return 0, 0, 0, {}, "", 0, len(selected), True, 0
 
             def _one(item):
                 if cancel_event.is_set():
-                    return False, False, "", "", True
+                    return False, False, "", "", True, False
                 key = item.get("_platform_key") or item.get("_platform") or ""
                 label = (f"{item.get('name', '')} - {item.get('artists', '')}".strip(" -")
                          or f"歌曲 {item.get('id', '')}")[:40]
@@ -2136,6 +2136,7 @@ class NeteasePage(BasePage):
                 ok = preview = was_cancelled = False
                 via = ""
                 err = ""
+                lyric_missing = False
                 try:
                     song = item.get("_song")
                     if not isinstance(song, SongInfo):
@@ -2164,6 +2165,9 @@ class NeteasePage(BasePage):
                     preview = bool(r and r.success and r.is_preview)
                     was_cancelled = bool(r and getattr(r, "error_code", "") == "cancelled")
                     via = (getattr(r, "via_platform", "") or "") if ok or preview else ""
+                    lyric_missing = bool(
+                        (ok or preview) and getattr(r, "warning_message", "")
+                        == "歌词暂未取得，音频已保存")
                     if not (ok or preview or was_cancelled):
                         err = "下载失败：当前歌曲暂不可用，请稍后重试"
                 except Exception:
@@ -2172,9 +2176,9 @@ class NeteasePage(BasePage):
                     card.handle_event("cancelled", label)
                 else:
                     card.handle_event("done", label, ok or preview)
-                return ok, preview, via, err, was_cancelled
+                return ok, preview, via, err, was_cancelled, lyric_missing
 
-            ok = fail = preview = completed = 0
+            ok = fail = preview = completed = lyric_missing_count = 0
             via_names = {}
             first_err = ""
             with ThreadPoolExecutor(max_workers=4) as ex:
@@ -2186,15 +2190,17 @@ class NeteasePage(BasePage):
                         for pending in futs:
                             pending.cancel()
                     try:
-                        got_ok, got_preview, got_via, got_err, was_cancelled = fut.result()
+                        got_ok, got_preview, got_via, got_err, was_cancelled, lyric_missing = fut.result()
                     except CancelledError:
                         continue
                     except Exception:
                         got_ok, got_preview, got_via, was_cancelled = False, False, "", False
                         got_err = "下载失败：当前歌曲暂不可用，请稍后重试"
+                        lyric_missing = False
                     if was_cancelled:
                         continue
                     completed += 1
+                    lyric_missing_count += int(lyric_missing)
                     if got_ok:
                         ok += 1
                     elif got_preview:
@@ -2207,7 +2213,7 @@ class NeteasePage(BasePage):
                         via_names[got_via] = via_names.get(got_via, 0) + 1
             planned = len(selected)
             cancelled = cancel_event.is_set() and completed < planned
-            return ok, fail, preview, via_names, first_err, completed, planned, cancelled
+            return ok, fail, preview, via_names, first_err, completed, planned, cancelled, lyric_missing_count
 
         def done(result, err):
             self.download_btn.setEnabled(True)
@@ -2215,7 +2221,7 @@ class NeteasePage(BasePage):
                 self.status_label.setText("下载失败：无法完成当前批次，请稍后重试")
                 card.finish("下载失败，请稍后重试")
                 return
-            ok, fail, preview, via_names, first_err, completed, planned, cancelled = result
+            ok, fail, preview, via_names, first_err, completed, planned, cancelled, lyric_missing_count = result
             parts = [f"成功 {ok}"]
             if via_names:
                 via = sum(via_names.values())
@@ -2225,6 +2231,8 @@ class NeteasePage(BasePage):
                 parts.append(f"试听 {preview}")
             if fail:
                 parts.append(f"失败 {fail}")
+            if lyric_missing_count:
+                parts.append(f"歌词未取得 {lyric_missing_count}")
             tip = " / ".join(parts)
             if first_err and (fail or preview):
                 tip += f"：{first_err}"
@@ -2257,7 +2265,7 @@ class NeteasePage(BasePage):
 
         def work():
             if cancel_event.is_set():
-                return 0, 0, 0, {}, "", 0, 0, True, 0, bool(album_rows)
+                return 0, 0, 0, {}, "", 0, 0, True, 0, bool(album_rows), 0
             from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
             from music.downloader import download_netease_song
             from music.models import SongInfo
@@ -2265,7 +2273,7 @@ class NeteasePage(BasePage):
             from toolbox.config_manager import get_music_download_dir
             out_dir = str(get_music_download_dir())
             if cancel_event.is_set():
-                return 0, 0, 0, {}, "", 0, 0, True, 0, bool(album_rows)
+                return 0, 0, 0, {}, "", 0, 0, True, 0, bool(album_rows), 0
             jobs = []
             fail = 0
             album_fail = 0
@@ -2327,7 +2335,7 @@ class NeteasePage(BasePage):
 
             def _one(song):
                 if cancel_event.is_set():
-                    return False, False, "", "", True
+                    return False, False, "", "", True, False
                 name = (song.song_name or f"歌曲{song.song_id}")[:40]
                 card.handle_event("start", name)
                 try:
@@ -2341,18 +2349,22 @@ class NeteasePage(BasePage):
                     errm = ("" if okf or is_preview else
                             "下载失败：当前歌曲暂不可用，请稍后重试")
                     was_cancelled = bool(r and getattr(r, "error_code", "") == "cancelled")
+                    lyric_missing = bool(
+                        (okf or is_preview) and getattr(r, "warning_message", "")
+                        == "歌词暂未取得，音频已保存")
                 except Exception:
                     okf = is_preview = False
                     via = ""
                     errm = "下载失败：当前歌曲暂不可用，请稍后重试"
                     was_cancelled = False
+                    lyric_missing = False
                 if was_cancelled:
                     card.handle_event("cancelled", name)
                 else:
                     card.handle_event("done", name, okf or is_preview)
-                return okf, is_preview, via, errm, was_cancelled
+                return okf, is_preview, via, errm, was_cancelled, lyric_missing
 
-            ok = preview = 0
+            ok = preview = lyric_missing_count = 0
             via_names = {}
             completed = 0
             if jobs:
@@ -2365,16 +2377,18 @@ class NeteasePage(BasePage):
                             for pending in futs:
                                 pending.cancel()
                         try:
-                            okf, is_preview, via, errm, was_cancelled = fut.result()
+                            okf, is_preview, via, errm, was_cancelled, lyric_missing = fut.result()
                         except CancelledError:
                             continue
                         except Exception:
                             okf = is_preview = was_cancelled = False
                             via = ""
                             errm = "下载失败：当前歌曲暂不可用，请稍后重试"
+                            lyric_missing = False
                         if was_cancelled:
                             continue
                         completed += 1
+                        lyric_missing_count += int(lyric_missing)
                         if okf:
                             ok += 1
                         elif is_preview:
@@ -2387,7 +2401,7 @@ class NeteasePage(BasePage):
                             via_names[via] = via_names.get(via, 0) + 1
             cancelled = cancel_event.is_set() and (completed < planned or album_cancelled)
             return (ok, fail, preview, via_names, first_err, completed, planned,
-                    cancelled, album_fail, album_cancelled)
+                    cancelled, album_fail, album_cancelled, lyric_missing_count)
 
         def done(result, err):
             self.download_btn.setEnabled(True)
@@ -2396,7 +2410,7 @@ class NeteasePage(BasePage):
                 card.finish("下载失败，请稍后重试")
                 return
             (ok, fail, preview, via_names, first_err, completed, planned,
-             cancelled, album_fail, album_cancelled) = result
+             cancelled, album_fail, album_cancelled, lyric_missing_count) = result
             album_tip = f"；专辑解析失败 {album_fail} 个" if album_fail else ""
             parts = [f"成功 {ok}"]
             if via_names:
@@ -2407,6 +2421,8 @@ class NeteasePage(BasePage):
                 parts.append(f"试听 {preview}")
             if fail or album_fail or cancelled:
                 parts.append(f"失败 {fail}")
+            if lyric_missing_count:
+                parts.append(f"歌词未取得 {lyric_missing_count}")
             summary = " / ".join(parts)
             destination = "；文件已保存到歌曲下载目录" if ok or preview else ""
             if cancelled:
