@@ -1107,15 +1107,16 @@ class AssetPage(BasePage):
                 exe = find_ffmpeg()
                 if not exe:
                     return None
-                import subprocess
+                from toolbox.media_process import run_media
                 for ss in ("0.5", "0"):
-                    r = subprocess.run(
+                    r = run_media(
                         [exe, "-hide_banner", "-loglevel", "error", "-ss", ss,
                          "-i", item["path"], "-vframes", "1", "-f", "image2",
                          "pipe:1"],
-                        capture_output=True, timeout=20)
+                        capture_output=True, timeout=20,
+                        max_output_bytes=_ASSET_THUMB_OUTPUT_BYTES)
                     if r.returncode == 0 and len(r.stdout) > 100:
-                        return r.stdout
+                        return _asset_thumbnail_bytes(r.stdout, 760, 420)
                 return None
             return None
 
