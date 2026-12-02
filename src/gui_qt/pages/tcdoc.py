@@ -2416,6 +2416,7 @@ class TcDocPage(BasePage):
     def _refresh_revisions(self):
         self._rev_loaded = 0
         self._rev_total = 0
+        self._rev_read_receipt = None
         self.rev_table.setRowCount(0)
         if not self.current_doc():
             self.rev_info.setText("")
@@ -2427,33 +2428,62 @@ class TcDocPage(BasePage):
         self._load_more_revisions(reset=True)
 
     def _load_more_revisions(self, reset: bool = False, count: int | None = None):
-        doc = self.current_doc()
+        doc = dict(self.current_doc() or {})
         if not doc:
             return
         if not reset and self._rev_total and self._rev_loaded >= self._rev_total:
             self._update_rev_info()
             return
-        limit = int(count or self._rev_batch)
+        limit = min(2000, int(count or self._rev_batch))
         offset = 0 if reset else self._rev_loaded
+        previous = None if reset else getattr(self, "_rev_read_receipt", None)
+        revision = self._data_revision
 
         def work():
-            from toolbox.tcdoc import history
-            return history.load_revisions(doc["key"], limit=limit, offset=offset)
+            from toolbox.tcdoc import history_reader
+            return history_reader.read_revisions(doc, limit=limit, offset=offset,
+                                                 previous=previous)
 
         def items(row):
             return (_cell(row["ts"]), _cell(f"第{row['version']}版" if row["version"] else ""),
                     _cell(row["author"], center=False), _cell(row["rev"]), _cell(row["type"]))
 
         def apply(result, done, valid):
-            rows, self._rev_total, self._rev_meta = result
+            from toolbox.tcdoc import history_reader
+            history_reader.check_result(result)
+            data = history_reader.snapshot(result)
+            rows = data["rows"]
+            self._rev_total, self._rev_meta = data["total"], data["meta"]
+            self._rev_read_receipt = result
+            failure = [None]
+
+            def read_valid():
+                if not valid():
+                    return False
+                try:
+                    history_reader.check_identity(result)
+                except Exception as exc:
+                    failure[0] = exc
+                    return False
+                return True
 
             def rendered(error=None):
+                error = error or failure[0]
+                continue_all = False
                 if valid() and not error:
                     self._rev_loaded = offset + len(rows)
                     self._update_rev_info()
+                    continue_all = count is not None and bool(rows) and self._rev_loaded < self._rev_total
                 done(error)
+                if continue_all:
+                    def next_page():
+                        if (revision == self._data_revision and self.current_doc() == doc
+                                and self._rev_read_receipt is result
+                                and self._rev_loaded == offset + len(rows)):
+                            self._load_more_revisions(count=self._rev_total - self._rev_loaded)
+                    self._defer(next_page)
 
-            self._render_table(self.rev_table, rows, items, rendered, valid, offset=offset)
+            self._render_table(self.rev_table, rows, items, rendered, read_valid, offset=offset)
 
         self._load_local(self.revision_tab_index, work, apply)
 
@@ -2557,13 +2587,13 @@ class TcDocPage(BasePage):
         run_bg(work, done)
 
     def _refresh_members(self):
-        doc = self.current_doc()
+        doc = dict(self.current_doc() or {})
 
         def work():
             if not doc:
-                return [], 0, None
-            from toolbox.tcdoc import history
-            return history.load_members(doc["key"], limit=5000)
+                return None
+            from toolbox.tcdoc import history_reader
+            return history_reader.read_members(doc, limit=5000)
 
         def items(user):
             return (_cell(user["name"], center=False, tip=user["name"]),
@@ -2572,9 +2602,31 @@ class TcDocPage(BasePage):
                     _cell(user["corp_name"], center=False))
 
         def apply(result, done, valid):
-            users, total, meta_info = result
+            from toolbox.tcdoc import history_reader
+            if result is None:
+                self._update_member_info(0, None)
+                self._render_table(self.mem_table, [], items, done, valid)
+                return
+            history_reader.check_result(result)
+            data = history_reader.snapshot(result)
+            users, total, meta_info = data["rows"], data["total"], data["meta"]
+            failure = [None]
+
+            def read_valid():
+                if not valid():
+                    return False
+                try:
+                    history_reader.check_identity(result)
+                except Exception as exc:
+                    failure[0] = exc
+                    return False
+                return True
+
+            def rendered(error=None):
+                done(error or failure[0])
+
             self._update_member_info(total, meta_info)
-            self._render_table(self.mem_table, users, items, done, valid)
+            self._render_table(self.mem_table, users, items, rendered, read_valid)
 
         self._load_local(self.members_tab_index, work, apply)
 

@@ -116,9 +116,12 @@ class TCDocService:
         if not doc_key:
             raise ValueError("缺少文档")
         limit = max(1, min(2000, int(limit)))
-        from toolbox.tcdoc import history
-        rows, total, meta_info = history.load_revisions(doc_key, limit=limit)
-        return {"rows": rows, "total": int(total), "meta": meta_info}
+        from toolbox.tcdoc import history_reader
+        from toolbox.webui_tcdoc_docs import validate_document
+        result = history_reader.read_revisions(validate_document(doc_key), limit=limit)
+        data = history_reader.snapshot(result)
+        history_reader.check_result(result)
+        return {"rows": data["rows"], "total": data["total"], "meta": data["meta"]}
 
     def members(self, doc_key: str, limit: int = 500) -> dict:
         """本地成员名单（只读）。"""
@@ -126,9 +129,12 @@ class TCDocService:
         if not doc_key:
             raise ValueError("缺少文档")
         limit = max(1, min(5000, int(limit)))
-        from toolbox.tcdoc import history
-        users, total, meta_info = history.load_members(doc_key, limit=limit)
-        return {"users": users, "total": int(total), "meta": meta_info}
+        from toolbox.tcdoc import history_reader
+        from toolbox.webui_tcdoc_docs import validate_document
+        result = history_reader.read_members(validate_document(doc_key), limit=limit)
+        data = history_reader.snapshot(result)
+        history_reader.check_result(result)
+        return {"users": data["rows"], "total": data["total"], "meta": data["meta"]}
 
     def body(self, doc_key: str) -> dict:
         return _body_module().cached(doc_key)

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import hashlib
 import json
 import inspect
 import math
@@ -46,8 +47,9 @@ _HISTORY_OPERATIONS = frozenset(("history_revisions", "history_members"))
 _WEB_ARCHIVE_OPERATIONS = frozenset(("web_revisions", "web_members"))
 _PROBE_OPERATIONS = frozenset(("browser_probe",))
 _IMAGE_OPERATIONS = frozenset(("images_download",))
+_READ_OPERATIONS = frozenset(("read_revisions", "read_members"))
 _OPERATIONS = (_JOB_OPERATIONS | _HISTORY_OPERATIONS | _WEB_ARCHIVE_OPERATIONS
-               | _PROBE_OPERATIONS | _IMAGE_OPERATIONS)
+               | _PROBE_OPERATIONS | _IMAGE_OPERATIONS | _READ_OPERATIONS)
 _REASONS = frozenset(("input", "resources", "start", "timeout", "protocol",
                       "identity", "principal", "session", "quota",
                       "operation", "cleanup", "busy"))
@@ -215,9 +217,11 @@ def _request(value):
         required = {"doc_key", "confirmed"}
     elif operation in _IMAGE_OPERATIONS:
         allowed = required = {"doc_key", "doc_name", "limit", "tab_ids"}
+    elif operation in _READ_OPERATIONS:
+        allowed = required = {"doc", "limit", "offset", "expected_generation"}
     if not required.issubset(options) or not set(options).issubset(allowed):
         raise JobRuntimeError("input")
-    if operation in _HISTORY_OPERATIONS | _PROBE_OPERATIONS:
+    if operation in _HISTORY_OPERATIONS | _PROBE_OPERATIONS | _READ_OPERATIONS:
         doc = options["doc"]
         if (type(doc) is not dict or set(doc) != {"key", "name", "url", "kind"}
                 or any(not _text(doc[name], limit) for name, limit in
@@ -230,6 +234,19 @@ def _request(value):
                 r"https://docs\.qq\.com/(?:aio|doc|sheet|smartsheet|slide|form|pdf|mind)/"
                 + re.escape(doc["key"]) + r"/?", doc["url"]) is None):
             raise JobRuntimeError("input")
+        if operation in _READ_OPERATIONS:
+            maximum = 2000 if operation == "read_revisions" else 5000
+            generation = options["expected_generation"]
+            if (type(options["limit"]) is not int or not 1 <= options["limit"] <= maximum
+                    or type(options["offset"]) is not int or not 0 <= options["offset"] <= 1_000_000
+                    or operation == "read_members" and options["offset"] != 0
+                    or type(generation) is not str
+                    or generation != "" and re.fullmatch(r"[0-9a-f]{32}", generation) is None
+                    or options["offset"] > 0 and not generation
+                    or re.fullmatch(r"(?:aio|doc|sheet|smartsheet|slide|form|pdf|mind)", doc["kind"]) is None
+                    or doc["url"] not in ("https://docs.qq.com/" + doc["kind"] + "/" + doc["key"],
+                                           "https://docs.qq.com/" + doc["kind"] + "/" + doc["key"] + "/")):
+                raise JobRuntimeError("input")
     elif operation in _WEB_ARCHIVE_OPERATIONS:
         if (type(options["doc_key"]) is not str
                 or re.fullmatch(r"[A-Za-z0-9_-]{1,200}", options["doc_key"]) is None
@@ -274,6 +291,32 @@ def _counter(value):
     return type(value) is int and 0 <= value <= 2**63 - 1
 
 
+def _history_location(request, value, source, leaf, *, desktop):
+    """Validate an owner receipt's spelling, never select an account or path."""
+    if not _text(value, 32760):
+        raise JobRuntimeError("protocol")
+    root = Path(request["data_root"])
+    path = Path(value)
+    try:
+        relative = path.relative_to(root) if desktop else path
+    except ValueError:
+        raise JobRuntimeError("protocol") from None
+    parts = relative.parts
+    doc_key = (request["kwargs"]["doc"]["key"] if desktop
+               else request["kwargs"]["doc_key"])
+    digest = hashlib.sha256(doc_key.encode("ascii")).hexdigest()
+    if (len(parts) != 8 or parts[0] != "accounts"
+            or re.fullmatch(r"account-[0-9a-f]{64}", parts[1]) is None
+            or parts[2] != "generations" or parts[3] != digest
+            or parts[4] != source or parts[5] != "generations"
+            or re.fullmatch(r"[0-9a-f]{32}", parts[6]) is None
+            or parts[7] != leaf
+            or (desktop and (not path.is_absolute() or value != str(root.joinpath(*parts))))
+            or (not desktop and (path.is_absolute() or path.drive or value != "/".join(parts)))):
+        raise JobRuntimeError("protocol")
+    return parts[1], parts[6]
+
+
 def _archive_result(request, result):
     """Validate the fixed owner DTOs on both sides of IPC.
 
@@ -281,6 +324,16 @@ def _archive_result(request, result):
     Web artifacts remain relative. No scope, ticket or callable crosses IPC.
     """
     operation = request["operation"]
+    if operation in _READ_OPERATIONS:
+        _validate(result)
+        from toolbox.tcdoc import history_reader
+        options = request["kwargs"]
+        source = "revisions" if operation == "read_revisions" else "members"
+        try:
+            return history_reader.validate_result(source, options["doc"]["key"],
+                options["limit"], options["offset"], options["expected_generation"], result)
+        except history_reader.HistoryReadError:
+            raise JobRuntimeError("protocol") from None
     if operation in _IMAGE_OPERATIONS:
         _validate(result)
         counts = {"total", "existing", "downloaded", "failed", "pending"}
@@ -318,9 +371,11 @@ def _archive_result(request, result):
               else {"added", "records", "unique"})
     common = {"doc_key"} | counts
     if desktop:
-        required = common | {"json", "excel", "excel_error"}
-        required |= {"db", "incremental"} if revisions else {"roles"}
+        required = common | {"db", "json", "excel", "excel_error", "generation",
+                             "sequence", "storage_mode", "complete", "pages"}
+        required |= {"incremental"} if revisions else {"roles"}
         allowed = required | {"json_error"} | ({"skipped_export"} if revisions else set())
+        counts |= {"pages"}
     else:
         required = common | {"name", "complete", "pages", "status", "artifacts"}
         required |= {"full", "skipped_export"} if revisions else {"roles"}
@@ -336,39 +391,31 @@ def _archive_result(request, result):
                 or any(not _text(role, 512) or not _counter(count)
                        for role, count in roles.items())):
             raise JobRuntimeError("protocol")
-    folder = "修订记录" if revisions else "成员名单"
+    source = "revisions" if revisions else "members"
     if desktop:
         for name in ("excel_error", "json_error"):
-            if name in result and not _text(result[name], 1024):
+            if name in result and result[name] != "":
                 raise JobRuntimeError("protocol")
-        if revisions and (type(result["incremental"]) is not bool
-                or ("skipped_export" in result and type(result["skipped_export"]) is not bool)):
+        if (type(result["complete"]) is not bool
+                or not _counter(result["sequence"]) or result["sequence"] < 1
+                or result["storage_mode"] != "account-generation"
+                or type(result["generation"]) is not str
+                or re.fullmatch(r"[0-9a-f]{32}", result["generation"]) is None
+                or (revisions and (type(result["incremental"]) is not bool
+                    or result["incremental"] != request["kwargs"].get("incremental", True)
+                    or ("skipped_export" in result and result["skipped_export"] is not False)))):
             raise JobRuntimeError("protocol")
-        root = Path(request["data_root"])
-        for name in ("db", "json", "excel"):
-            if name not in result or result[name] is None:
-                if name == "db" and revisions:
-                    raise JobRuntimeError("protocol")
-                continue
-            if not _text(result[name], 32760):
-                raise JobRuntimeError("protocol")
-            path = Path(result[name])
-            try:
-                relative = path.relative_to(root)
-            except ValueError:
-                raise JobRuntimeError("protocol") from None
-            if (not path.is_absolute() or ".." in relative.parts
-                    or (name == "db" and relative != Path("revisions.db"))
-                    or (name != "db" and (len(relative.parts) != 2
-                        or relative.parts[0] != folder
-                        or relative.suffix != {"json": ".json", "excel": ".xlsx"}[name]))):
-                raise JobRuntimeError("protocol")
+        locations = [_history_location(request, result[name], source, leaf, desktop=True)
+                     for name, leaf in (("db", "data.sqlite"), ("json", "snapshot.json"),
+                                        ("excel", "export.xlsx"))]
+        if (len(set(locations)) != 1 or locations[0][1] != result["generation"]):
+            raise JobRuntimeError("protocol")
     else:
         if (not _text(result["name"], 512) or type(result["complete"]) is not bool
                 or result["status"] not in ("success", "partial")
                 or (revisions and (type(result["full"]) is not bool
                     or result["full"] != request["kwargs"].get("full", False)
-                    or type(result["skipped_export"]) is not bool))):
+                    or result["skipped_export"] is not False))):
             raise JobRuntimeError("protocol")
         artifacts = result["artifacts"]
         if (type(artifacts) is not dict or set(artifacts) != {"database", "json", "excel"}
@@ -376,22 +423,16 @@ def _archive_result(request, result):
                 or set(artifacts["database"]) != {"saved"}
                 or artifacts["database"]["saved"] is not True):
             raise JobRuntimeError("protocol")
-        for name in ("json", "excel"):
+        locations = []
+        for name, leaf in (("json", "snapshot.json"), ("excel", "export.xlsx")):
             artifact = artifacts[name]
             if (type(artifact) is not dict or set(artifact) != {"saved", "path", "error", "skipped"}
-                    or type(artifact["saved"]) is not bool or type(artifact["skipped"]) is not bool
-                    or not _text(artifact["path"], 32760) or not _text(artifact["error"], 1024)):
+                    or artifact["saved"] is not True or artifact["skipped"] is not False
+                    or artifact["error"] != ""):
                 raise JobRuntimeError("protocol")
-            path = Path(artifact["path"])
-            if artifact["saved"]:
-                if (path.is_absolute() or path.drive or ".." in path.parts
-                        or len(path.parts) != 2 or path.parts[0] != folder
-                        or path.as_posix() != artifact["path"]
-                        or path.suffix != {"json": ".json", "excel": ".xlsx"}[name]
-                        or artifact["error"]):
-                    raise JobRuntimeError("protocol")
-            elif artifact["path"]:
-                raise JobRuntimeError("protocol")
+            locations.append(_history_location(request, artifact["path"], source, leaf, desktop=False))
+        if len(set(locations)) != 1:
+            raise JobRuntimeError("protocol")
         partial = not result["complete"] or any(item.get("error") for item in artifacts.values())
         if result["status"] != ("partial" if partial else "success"):
             raise JobRuntimeError("protocol")
@@ -934,6 +975,11 @@ def _silence_output():
 
 def _dispatch(request, on_status):
     operation = request["operation"]
+    if operation in _HISTORY_OPERATIONS | _WEB_ARCHIVE_OPERATIONS | _READ_OPERATIONS:
+        from toolbox.tcdoc import http_api
+        original_scope = http_api._JOB_IDENTITY.get()
+        if type(original_scope) is not http_api.JobIdentityScope:
+            raise JobRuntimeError("session")
     if operation in _JOB_OPERATIONS:
         from toolbox.tcdoc import job
         function = {"collect_all":job.collect_all, "sync_tables":job.sync_tables,
@@ -954,9 +1000,14 @@ def _dispatch(request, on_status):
     elif operation == "images_download":
         from toolbox.tcdoc.images import download_doc
         function = download_doc
+    elif operation in _READ_OPERATIONS:
+        from toolbox.tcdoc.history_reader import _read_owned
+        function = _read_owned
     else:
         raise JobRuntimeError("input")
     kwargs = dict(request["kwargs"])
+    if operation in _READ_OPERATIONS:
+        kwargs["source"] = "revisions" if operation == "read_revisions" else "members"
     if operation in _IMAGE_OPERATIONS and kwargs["tab_ids"] is not None:
         kwargs["tab_ids"] = set(kwargs["tab_ids"])
     if operation != "run_scheduled":
@@ -977,7 +1028,22 @@ def _dispatch(request, on_status):
         for name in ("db", "json", "excel"):
             if isinstance(result.get(name), Path):
                 result[name] = str(result[name])
-    return _archive_result(request, result)
+    result = _archive_result(request, result)
+    if operation in _HISTORY_OPERATIONS | _WEB_ARCHIVE_OPERATIONS | _READ_OPERATIONS:
+        if http_api._JOB_IDENTITY.get() is not original_scope:
+            raise JobRuntimeError("identity")
+        account = original_scope.require_principal()
+        if operation in _HISTORY_OPERATIONS:
+            partition = Path(result["db"]).relative_to(Path(request["data_root"])).parts[1]
+        elif operation in _WEB_ARCHIVE_OPERATIONS:
+            partition = result["artifacts"]["json"]["path"].split("/")[1]
+        else:
+            partition = account
+        if (type(account) is not str or re.fullmatch(r"account-[0-9a-f]{64}", account) is None
+                or account != partition):
+            raise JobRuntimeError("principal")
+        original_scope.check()
+    return result
 
 
 def worker_main() -> int:

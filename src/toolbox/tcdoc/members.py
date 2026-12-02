@@ -208,8 +208,9 @@ def init_db(path=None) -> Path:
     if work.initialized:
         return path
     with _connection(path) as conn:
-        guard.initialize(conn, path, _SCHEMA + guard.CAPTURE_SCHEMA, version=2,
-            current_variants=(_appended_schema() + guard.CAPTURE_SCHEMA,))
+        with guard.effect():
+            guard.initialize(conn, path, _SCHEMA + guard.CAPTURE_SCHEMA, version=2,
+                current_variants=(_appended_schema() + guard.CAPTURE_SCHEMA,))
     work.initialized = True
     return path
 
@@ -263,13 +264,13 @@ def save(result: dict, path=None, *, expected_generation: int | None = None) -> 
         raise RevisionError("旧成员保存票据已停用")
     if type(result) is not dict:
         raise RevisionError("成员结果结构不可用")
-    history_store.writer_path("members", result.get("doc_key"), supplied=path)
+    doc_key = guard.validate_capture_key(result.get("doc_key"))
+    history_store.writer_path("members", doc_key, supplied=path)
     if result.get("complete") is not True:
         raise RevisionError("成员名单未完整返回，已保留原有名单")
     if len(result.get("users") or []) > _MAX_STORAGE_ROWS:
         raise RevisionError("成员记录数超出单次处理限制")
-    path = init_db(path)
-    doc_key = str(result["doc_key"])
+    path = init_db()
     now = result.get("fetched_at") or datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
     added = 0
     with _connection(path, write=True) as conn:

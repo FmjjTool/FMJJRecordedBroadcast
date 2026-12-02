@@ -40,6 +40,8 @@ def _error():
 
 
 def _owner(source):
+    if type(source) is not str:
+        raise _error()
     if source == "revisions":
         from . import revision
         return revision
@@ -128,6 +130,12 @@ def output_reservation(target):
         if Path(target).absolute() not in (work.path / name for name in FILES[1:]):
             raise _error()
         return nullcontext()
+    # Public derived exports may not overwrite any owner-controlled account
+    # file (payload, manifest, current pointer or a future candidate).
+    reserved = g._root() / "accounts"
+    target = Path(target).absolute()
+    if target == reserved or reserved in target.parents:
+        raise _error()
     return resource_guard.reserve_output(target, EXPORT_BYTES,
                                          check=storage_guard.check_active)
 
@@ -214,7 +222,10 @@ def _prepare(context, candidate, source, doc_key):
             base = candidate.base_view
             if base is not None:
                 with reader(source, doc_key, view=base) as origin:
-                    if origin.execute("PRAGMA page_count").fetchone()[0] * 4096 > DB_BYTES:
+                    page_size = origin.execute("PRAGMA page_size").fetchone()[0]
+                    page_count = origin.execute("PRAGMA page_count").fetchone()[0]
+                    if (page_size != 4096 or page_count * page_size > DB_BYTES
+                            or g._stat(base._path / FILES[0]).st_size > DB_BYTES):
                         raise _error()
                     target = path / FILES[0]
                     with context._scope.effect():
@@ -277,11 +288,26 @@ def _seal(work, owner):
 
 def capture(source, doc, *, on_status=None, incremental=True, before_save=None,
             validate_result=None):
-    """Begin before baseline/network, prepare all artifacts, publish one CAS."""
+    """Self-verify before admission; prepare all artifacts and publish one CAS."""
     owner = _owner(source)
-    if type(doc) is not dict or type(incremental) is not bool:
+    if (type(doc) is not dict or type(incremental) is not bool
+            or any(value is not None and not callable(value)
+                   for value in (on_status, before_save, validate_result))):
         raise _error()
     doc_key = storage_guard.validate_capture_key(doc.get("key"))
+    from . import http_api
+    scope = http_api._JOB_IDENTITY.get()
+    if type(scope) is not http_api.JobIdentityScope:
+        raise _error()
+    # No path, directory, reservation or candidate exists before this actual
+    # self response and successful transport close in the original scope.
+    with http_api._client() as client:
+        if client._scope is not scope:
+            raise _error()
+        client.preflight(dict(doc))
+    if http_api._JOB_IDENTITY.get() is not scope:
+        raise _error()
+    scope.check()
     context = g.storage_context()
     with g.begin(context, doc_key, source, files=FILES, max_bytes=PAYLOAD_BYTES) as candidate:
         with _prepare(context, candidate, source, doc_key) as work:

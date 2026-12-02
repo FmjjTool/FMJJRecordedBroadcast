@@ -32,7 +32,7 @@ import stat
 import tempfile
 import time
 import zipfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import wraps
 from urllib.parse import urlencode
 from datetime import datetime, timedelta, timezone
@@ -253,7 +253,10 @@ class _CheckedOutput:
             size = len(value)
         if self.written + size > _MAX_EXPORT_BYTES:
             raise RevisionError("导出文件超出单次大小限制")
-        written = self.stream.write(value)
+        # The lease spans the actual write. ZIP finalization after a failed
+        # operation is confined to its unpublished owned temporary stream.
+        with (nullcontext() if self.cleanup else guard.effect()):
+            written = self.stream.write(value)
         self.written += size
         if not self.cleanup:
             _check_active()
@@ -268,21 +271,19 @@ def _atomic_output(target, *, binary=False):
         fd = temporary = stream = None
         failed = False
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            _check_active()
-            fd, temporary = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
-            _check_active()
-            stream = os.fdopen(fd, "w+b" if binary else "w", **({} if binary else {"encoding": "utf-8"}))
-            fd = None
+            with guard.effect():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                fd, temporary = tempfile.mkstemp(prefix=target.name + ".", suffix=".tmp", dir=target.parent)
+                stream = os.fdopen(fd, "w+b" if binary else "w", **({} if binary else {"encoding": "utf-8"}))
+                fd = None
             _check_active()
             yield _CheckedOutput(stream)
             _check_active()
-            stream.flush()
-            _check_active()
-            os.fsync(stream.fileno())
-            _check_active()
-            stream.close()
-            stream = None
+            with guard.effect():
+                stream.flush()
+                os.fsync(stream.fileno())
+                stream.close()
+                stream = None
             _check_active()
             _output_path(target)
             with guard.effect():
@@ -321,6 +322,26 @@ def _json_snapshot(target, data):
 @_storage_step
 def _save_workbook(wb, target):
     from openpyxl.writer.excel import ExcelWriter
+    from openpyxl.worksheet._writer import WorksheetWriter
+
+    class _HistoryExcelWriter(ExcelWriter):
+        def write_worksheet(self, sheet):
+            # These owner-created workbooks contain plain worksheets only.
+            # Stream bounded XML directly into the unpublished ZIP: the
+            # default writer would create an unreserved OS temporary file.
+            if self.workbook.write_only or sheet._charts or sheet._images:
+                raise RevisionError("历史工作簿结构不可用")
+            with self._archive.open(sheet.path[1:], "w") as entry:
+                output = _CheckedOutput(entry)
+                writer = WorksheetWriter(sheet, out=output)
+                try:
+                    writer.write()
+                    _check_active()
+                finally:
+                    output.cleanup = True
+                    writer.close()
+                sheet._rels = writer._rels
+            self.manifest.append(sheet)
 
     failed = False
     try:
@@ -329,7 +350,7 @@ def _save_workbook(wb, target):
                                       allowZip64=True)
             writing_failed = False
             try:
-                ExcelWriter(wb, package).write_data()
+                _HistoryExcelWriter(wb, package).write_data()
                 _check_active()
             except BaseException:
                 writing_failed = True
@@ -681,7 +702,8 @@ def init_db(path=None) -> Path:
     if work.initialized:
         return path
     with _connection(path) as conn:
-        guard.initialize(conn, path, _SCHEMA + guard.CAPTURE_SCHEMA, version=2)
+        with guard.effect():
+            guard.initialize(conn, path, _SCHEMA + guard.CAPTURE_SCHEMA, version=2)
     work.initialized = True
     return path
 
@@ -785,11 +807,11 @@ def save(result: dict, path=None, *, expected_generation: int | None = None) -> 
         raise RevisionError("旧修订保存票据已停用")
     if type(result) is not dict:
         raise RevisionError("修订结果结构不可用")
-    history_store.writer_path("revisions", result.get("doc_key"), supplied=path)
+    doc_key = guard.validate_capture_key(result.get("doc_key"))
+    history_store.writer_path("revisions", doc_key, supplied=path)
     if len(result.get("rows") or []) > _MAX_STORAGE_ROWS:
         raise RevisionError("修订记录数超出单次处理限制")
-    path = init_db(path)
-    doc_key = str(result["doc_key"])
+    path = init_db()
     now = result.get("fetched_at") or datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
     added = updated = 0
     with _connection(path, write=True) as conn:

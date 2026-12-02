@@ -2,6 +2,20 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-02（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：SEC-17 修订成员不可变代与固定代读取（2026-12-02）
+
+本批接入 revisions、members 两个实际 owner 及桌面／Web 列表 reader，不代表 D2 或 SEC-17 整体完成，已知剩余仍为 12 大包。初版引擎、owner 和 images 部分源码曾由共享 checkpoint `1bdc6930` 纳入历史；该 checkpoint 不作为验收。本批新增／修订八个生产文件并补齐以下边界。
+
+- 真实 self 预检及成功 close 后才取得 storage context／准备候选；同一 CAS 基线复制，封闭 workspace 限制写入，准备及发布分别预留全峰值。SQLite、JSON、Excel 全部成功才发布一个 current；两源发布前各阶段失败、换号、取消保留旧 current，已发布完整新代不自动回滚。DDL、实际 stream 写入、flush/fsync／替换持协作 effect；外部导出不得覆盖 accounts 命名空间，XLSX 不产生未预留的 OS worksheet 临时 XML。
+- 新 history_reader 在同一原 scope 预检后只读取得当前账户的固定 view，rows／total／meta 同代；续页 generation 只作相等断言，不选账户／历史路径。无 current 返回严格空 DTO，零 init／mkdir／reserve／legacy fallback。桌面每次最多 2000 条链式全部加载，成员最多 5000；迟到身份／刷新／导航／关闭后不追加。Web 旧 rows／users shape 保留，但 service 返回点检查不等于最终 HTTP 发送 lease。
+- runtime 两端严格验证 DTO、账户深路径及同代三文件，worker 只认可原 exact scope 的 principal；父进程不凭 IPC 账户字段制造 proof。两类 receipt 私有身份／快照不可普通重绑，递归预算、累计文本、键、整数及编码上限先于大复制／排序，篡改／并发异常永久 stop；显示／返回使用无别名副本。
+
+Owner 两轮 55/55、engine 两轮 25/25；Root 独立重跑 owner55/55、engine25/25、真实两 owner＋reader SQLite/JSON/XLSX 链26/26、纯协议39/39、runtime协议104/104及真实 Windows owned-worker82/82。GUI／Web 最小隔离宿主 offscreen、windows 各33/33；实际 QTimer／QTableWidget，业务dispatcher、身份及 run_bg 为 fixture。Native 的 capture/read owner 自然边界为 fixture，不能与另一组 SQLite 测试拼称完整原生存储整链。原 owner 资源边界 RED41/55 保留；部分早期 reader/native 失败为预期或 fixture 错误，未放宽生产。offscreen 字体缺字不计可读视觉验收，windows截图已回看。
+
+28 源 AST／无导入 compile／SHA 冻结 `_smoking/sec17_history_reader_20261202/final_source_manifest.json`，SHA `bfcd30d7dfb8542dfdce38a7f73ab3710c149a44dabc00ea67b875697a458ffe`；两轮 owner 修补 receipt `bdc2403563f406b540f73124ec3e643fb7163760b60b5416895fda92bc5c8710`，独立静态补审与 GUI 证据各自保留原摘要。Images 新 runtime 回归如实为原57/58＋1项限定 AST 补充，不改写成原58/58；唯一旧断言被本次三个获准 GUI 方法变化淘汰。
+
+生产 C1 合同仍为空：新增账户采集与读取明确 fail closed，绝不注册 fixture proof、猜 uid／昵称／票据摘要或认领旧未绑定库。旧库仅保留显式 legacy-unbound 只读接口，不自动迁移。D2 仍缺 body／tables／metrics；D1 全源、D3 全入口、D4 全 writer、D7 信任及五类整体验收仍开放。D3 只读映射另确认现有11个固定操作，Web generic worker并不兜底其它腾讯入口；计划采集本体已监督，缺完整入口验收。未触碰真实凭据／配置／业务库／API／用户实例，无线上写入、push、构建或发布；受拒 SQLite 句柄专项及清理均未重试。
+
 ## 追加现行状态：SEC-17 三类caller非创建路径（2026-12-02）
 
 仅body_images、versions、image_delivery三生产文件，7个creating getter调用点改用既有EXPORT_CATEGORIES与get_export_dir_readonly。覆盖safe_image_path/collect_page_images、版本目录与资产根/默认tables.db与pages.db、prepare_copy_images。原路径保护、取消后owned cleanup、图片/索引/ZIP/NTFS发布sink及原reserve保持，不修改共享config/resource guard或DB owner。

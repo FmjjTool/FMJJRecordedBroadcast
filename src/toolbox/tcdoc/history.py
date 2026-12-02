@@ -14,6 +14,11 @@ from . import history_generations as history_store, http_api, job_runtime, membe
 from .browser_identity import browser_step, browser_task, current_scope
 
 _DOCUMENT_PATH = re.compile(r"/[a-z]+/([A-Za-z0-9_-]{1,256})/?\Z")
+_RECEIPT_MAX_NODES = 4096
+_RECEIPT_MAX_DEPTH = 8
+_RECEIPT_MAX_KEY = 512
+_RECEIPT_MAX_STRING = 32760
+_RECEIPT_MAX_TEXT = 1024 * 1024
 
 
 def load_revisions(doc_key: str, limit: int = 2000, offset: int = 0,
@@ -42,18 +47,126 @@ def open_view(doc_key, source):
 class _Receipt(dict):
     """只在内存属性中保留身份边界，JSON / 字典字段仍是原存储 DTO。"""
 
-    __slots__ = ("_scope",)
+    __slots__ = ("_scope", "_snapshot")
 
     def __init__(self, result, scope):
-        super().__init__(result)
-        self._scope = scope
+        object.__setattr__(self, "_scope", scope)
+        try:
+            scope.check()
+            values = _receipt_copy(result)
+            snapshot = _receipt_snapshot(values)
+            super().__init__(values)
+            object.__setattr__(self, "_snapshot", snapshot)
+            scope.check()
+        except Exception:
+            scope.stop()
+
+    def __setattr__(self, name, value):
+        raise AttributeError("采集回执身份与快照不可修改")
+
+
+def _receipt_copy(result):
+    """Bound the top-level copy before allocating a receipt dictionary."""
+    if type(result) is not dict:
+        raise ValueError
+    size = len(result)
+    if size > _RECEIPT_MAX_NODES - 1:
+        raise ValueError
+    values = {}
+    text = 0
+    for key, value in result.items():
+        if (len(values) >= size or type(key) is not str
+                or len(key) > _RECEIPT_MAX_KEY):
+            raise ValueError
+        text += len(key)
+        if text > _RECEIPT_MAX_TEXT:
+            raise ValueError
+        values[key] = value
+    if len(values) != size or len(result) != size:
+        raise ValueError
+    return values
+
+
+def _receipt_snapshot(result):
+    """Freeze the bounded pure DTO, normalizing only the three Path fields."""
+    if type(result) not in (dict, _Receipt):
+        raise ValueError
+    nodes = 0
+    text = 0
+
+    def add_text(value, limit):
+        nonlocal text
+        if len(value) > limit:
+            raise ValueError
+        text += len(value)
+        if text > _RECEIPT_MAX_TEXT:
+            raise ValueError
+
+    def freeze(value, depth=0):
+        nonlocal nodes
+        nodes += 1
+        if nodes > _RECEIPT_MAX_NODES or depth > _RECEIPT_MAX_DEPTH:
+            raise ValueError
+        kind = type(value)
+        if value is None or kind in (bool, int, str):
+            if kind is int and not -(2 ** 63) <= value <= 2 ** 63 - 1:
+                raise ValueError
+            if kind is str:
+                add_text(value, _RECEIPT_MAX_STRING)
+            return (kind.__name__, value)
+        if kind is dict or (depth == 0 and kind is _Receipt):
+            size = len(value)
+            if size > _RECEIPT_MAX_NODES - nodes:
+                raise ValueError
+            keys = []
+            for key in value:
+                if len(keys) >= size or type(key) is not str:
+                    raise ValueError
+                add_text(key, _RECEIPT_MAX_KEY)
+                keys.append(key)
+            if len(keys) != size or len(value) != size:
+                raise ValueError
+            keys.sort()
+            items = []
+            for key in keys:
+                item = value[key]
+                if depth == 0 and key in ("db", "json", "excel") and item is not None:
+                    if type(item) not in (str, type(Path())):
+                        raise ValueError
+                    item = str(item)
+                items.append((key, freeze(item, depth + 1)))
+            if len(value) != size:
+                raise ValueError
+            return ("dict", tuple(items))
+        if kind is list:
+            size = len(value)
+            if size > _RECEIPT_MAX_NODES - nodes:
+                raise ValueError
+            items = []
+            for item in value:
+                if len(items) >= size:
+                    raise ValueError
+                items.append(freeze(item, depth + 1))
+            if len(items) != size or len(value) != size:
+                raise ValueError
+            return ("list", tuple(items))
+        raise ValueError
+    return freeze(result)
 
 
 def check_result(result) -> None:
     """后台函数返回后、使用成功回执前复验；不恢复或重新绑定身份。"""
     if type(result) is not _Receipt:
         raise http_api.SessionStopped("采集任务安全校验失败，已停止") from None
-    result._scope.check()
+    scope = result._scope
+    try:
+        scope.check()
+        unchanged = _receipt_snapshot(result) == result._snapshot
+        scope.check()
+    except Exception:
+        scope.stop()
+    if not unchanged:
+        scope.stop()
 
 
 @browser_step
@@ -122,11 +235,13 @@ def _parent_receipt(result):
         scope.stop()
     # Preserve the desktop owner's Path-valued receipt without serializing the
     # scope or rerunning any owner work after its budget has been delegated.
-    values = dict(result)
-    for name in ("db", "json", "excel"):
-        if values.get(name) is not None:
-            values[name] = Path(values[name])
-    receipt = _Receipt(values, scope)
+    receipt = _Receipt(result, scope)
+    try:
+        for name in ("db", "json", "excel"):
+            if receipt.get(name) is not None:
+                receipt[name] = Path(receipt[name])
+    except Exception:
+        scope.stop()
     check_result(receipt)
     return receipt
 
