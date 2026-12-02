@@ -2,6 +2,14 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-02（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：SEC-17 表格导出caller顺序（2026-12-02）
+
+仅修改 tables.export_excel 的默认路径解析及删除 caller 预mkdir，复用 revision._history_dir 与原 doc_stem；Workbook、DB逻辑、共享sink均未改。实际调用链 export_excel→Workbook→_save_workbook/_atomic_output/reserve_output 验收最终17/17；旧入口4/4提前建目录RED保留。
+
+覆盖默认/显式/根外路径、真实XLSX重新打开及原格式、invalid peak/设备/穿越的零根拒绝、保存前及ZIP写入后取消、实际已用额度拒绝、replace失败保旧、租约存在后才建业务目录及既有sink回归。DB init/connect/workflow与配置I/O为虚构adapter，真实sink/reserve未mock；无网络/SQLite/子进程/真实数据接入。Root复核除export_excel外AST一致，1生产+7依赖AST/无导入compile/SHA冻结于_smoking/sec17_table_caller_20261202/final_source_manifest.json。
+
+这只关闭该caller路径提前创建目录的子项；有效总额拒绝可创建既有.tcdoc-resource.lock，未来metadata/entry、其它writer及DB/WAL不在本批，D4及SEC-17仍open，已知12包不减。测试证据留_smoking，未重试历史受拒动作。
+
 ## 追加现行状态：SEC-17 CLI snapshot manifest（2026-12-02）
 
 本批仅接入 import_pending.main --snapshot 的本地清单落盘；D4/C1/D1与SEC-17保持未完成，已知剩余12包。

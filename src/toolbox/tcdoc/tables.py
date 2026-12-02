@@ -1343,8 +1343,9 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
         except json.JSONDecodeError:
             values = {}
         rows_by_tab.setdefault(tab_id, []).append(values)
-    target = guard.checked_path(target or cfg_mod.table_file({"key": doc_key, "name": doc_name}))
-    target.parent.mkdir(parents=True, exist_ok=True)
+    from .revision import _history_dir
+    target = guard.checked_path(target or (
+        _history_dir("表格数据") / f"{cfg_mod.doc_stem({'key': doc_key, 'name': doc_name})}.xlsx"))
     wb = Workbook()
     wb.remove(wb.active)
     head_fill = PatternFill("solid", fgColor="1F2937")
