@@ -3,7 +3,9 @@
 
   var activeWindow = null;
   var base = '/api/account-config/';
-  var moduleNames = { tracker: '网媒账号', music: '音乐账号' };
+  var moduleNames = { info: '信息获取', tracker: '网媒账号', music: '音乐账号', fan_groups: '粉丝群', live: '直播绑定' };
+  var moduleKeys = Object.keys(moduleNames);
+  function byModule(value) { var result = {}; moduleKeys.forEach(function (key) { result[key] = typeof value === 'function' ? value() : value; }); return result; }
 
   window.openAccountConfig = function (deps) {
     if (activeWindow && activeWindow.dialog.open) {
@@ -23,9 +25,9 @@
     var state = {
       tab: 'tracker', data: null, loading: false, busy: false, readSeq: 0,
       error: '', notice: '', needsRead: false,
-      selected: { tracker: '', music: '' }, query: { tracker: '', music: '' },
-      scope: { tracker: 'all', music: 'all' }, adding: { tracker: false, music: false },
-      additions: { tracker: emptyAddition(), music: emptyAddition() }, drafts: {},
+      selected: byModule(''), query: byModule(''), page: byModule(1),
+      scope: byModule('all'), adding: byModule(false),
+      additions: byModule(emptyAddition), drafts: {}, lookupSeq: 0, listSeq: 0, receipts: [],
       groupDraft: { gid: '', name: '', originalGid: '', originalName: '' },
       refs: {}, confirm: null
     };
@@ -50,21 +52,22 @@
     });
     dialog.addEventListener('close', dispose);
 
-    function emptyAddition() { return { name: '', url: '', group_ids: [] }; }
+    function emptyAddition() { return { name: '', url: '', group_ids: [], kind: '' }; }
     function locked() { return state.busy || state.loading; }
+    function extraDirty(draft) { return draft.kind !== draft.originalKind || draft.liveRoom !== draft.originalLiveRoom || draft.liveEnabled !== draft.originalLiveEnabled; }
     function alive() { return activeWindow === instance && dialog.isConnected && dialog.open; }
     function list(value) { return Array.isArray(value) ? value.map(String) : []; }
     function same(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
     function profileDirty(draft) { return draft.name !== draft.originalName || draft.url !== draft.originalUrl; }
     function groupsDirty(draft) { return !same(draft.group_ids, draft.originalGroups); }
-    function additionDirty(draft) { return !!(draft.name || draft.url || draft.group_ids.length); }
+    function additionDirty(draft) { return !!(draft.name || draft.url || draft.group_ids.length || draft.kind); }
     function groupDirty() {
       var draft = state.groupDraft;
       return draft.gid !== draft.originalGid || draft.name !== draft.originalName;
     }
     function hasDirty() {
-      return additionDirty(state.additions.tracker) || additionDirty(state.additions.music) || groupDirty() ||
-        Object.keys(state.drafts).some(function (id) { return profileDirty(state.drafts[id]) || groupsDirty(state.drafts[id]); });
+      return moduleKeys.some(function (key) { return additionDirty(state.additions[key]); }) || groupDirty() ||
+        Object.keys(state.drafts).some(function (id) { return profileDirty(state.drafts[id]) || groupsDirty(state.drafts[id]) || extraDirty(state.drafts[id]); });
     }
     function markDirty() { dirtyLabel.textContent = hasDirty() ? '有未保存修改' : ''; }
     function button(text, action, variant, disabled) {
@@ -79,7 +82,7 @@
       options = options || {};
       return h('input', { id: id, type: options.type || 'text', value: value, maxlength: options.maxlength || 120,
         autocomplete: 'off', disabled: locked() || options.disabled, placeholder: options.placeholder || '',
-        oninput: function (event) { onInput(event.target.value); markDirty(); } });
+        oninput: function (event) { state.lookupSeq += 1; onInput(event.target.value); markDirty(); } });
     }
     function safeReason(error) {
       var message = error && error.message ? String(error.message) : '';
@@ -101,26 +104,36 @@
     function draftFor(account) {
       if (!state.drafts[account.id]) {
         state.drafts[account.id] = { name: account.name, url: account.url, group_ids: account.group_ids.slice(),
-          originalName: account.name, originalUrl: account.url, originalGroups: account.group_ids.slice() };
+          originalName: account.name, originalUrl: account.url, originalGroups: account.group_ids.slice(),
+          kind: account.collection_kind, originalKind: account.collection_kind,
+          liveRoom: account.live_room, originalLiveRoom: account.live_room,
+          liveEnabled: account.modules.indexOf('live') >= 0, originalLiveEnabled: account.modules.indexOf('live') >= 0 };
       }
       return state.drafts[account.id];
     }
     function applyOverview(raw) {
-      if (!raw || !Array.isArray(raw.accounts) || !raw.groups || typeof raw.groups !== 'object' || Array.isArray(raw.groups)) {
+      if (!raw || raw.complete !== true || !/^[0-9a-f]{64}$/.test(raw.revision || '') || !Array.isArray(raw.accounts) || !raw.groups || typeof raw.groups !== 'object' || Array.isArray(raw.groups)) {
+        state.needsRead = true;
         throw new Error('账号列表内容不完整，请刷新重试');
       }
       state.data = { accounts: raw.accounts.map(function (account) {
         return { id: String(account.id || ''), name: String(account.name || ''), url: String(account.url || ''),
           platform: String(account.platform || ''), platform_name: String(account.platform_name || account.platform || ''),
           modules: list(account.modules), allowed_modules: list(account.allowed_modules), other_uses: list(account.other_uses),
-          group_ids: list(account.group_ids), profile_editable: account.profile_editable === true };
-      }), groups: raw.groups, group_order: list(raw.group_order) };
+          group_ids: list(account.group_ids), profile_editable: account.profile_editable === true, ambiguous: account.ambiguous === true,
+          collection_kind: String(account.collection_kind || ''), live_room: String(account.live_room || ''), uses: account.uses || {} };
+      }), groups: raw.groups, group_order: list(raw.group_order), revision: raw.revision, capabilities: raw.capabilities || {} };
       state.data.accounts.forEach(function (account) {
         var draft = state.drafts[account.id];
         if (!draft) return;
         if (!profileDirty(draft)) {
           draft.name = draft.originalName = account.name;
           draft.url = draft.originalUrl = account.url;
+        }
+        if (!extraDirty(draft)) {
+          draft.kind = draft.originalKind = account.collection_kind;
+          draft.liveRoom = draft.originalLiveRoom = account.live_room;
+          draft.liveEnabled = draft.originalLiveEnabled = account.modules.indexOf('live') >= 0;
         }
         if (!groupsDirty(draft)) {
           draft.group_ids = account.group_ids.slice();
@@ -133,7 +146,7 @@
           state.groupDraft.name = state.groupDraft.originalName = String(state.data.groups[gid]);
         } else state.groupDraft = { gid: '', name: '', originalGid: '', originalName: '' };
       }
-      ['tracker', 'music'].forEach(function (module) {
+      moduleKeys.forEach(function (module) {
         if (!getAccount(state.selected[module])) {
           var first = eligibleAccounts(module)[0];
           state.selected[module] = first ? first.id : '';
@@ -153,7 +166,7 @@
       refresh();
     }
     function dispose() {
-      state.readSeq += 1;
+      state.readSeq += 1; state.lookupSeq += 1; state.listSeq += 1;
       if (state.confirm) state.confirm.cancel();
       dialog.remove();
       if (activeWindow === instance) activeWindow = null;
@@ -214,41 +227,66 @@
         if (alive()) { state.loading = false; render(); }
       }
     }
+
+    function receiptText(receipts) {
+      var labels = { info: '信息获取', tracker: '网媒', music: '音乐', fan_groups: '粉丝群', live: '直播绑定', info_groups: '信息分组', tracker_groups: '网媒分组', music_groups: '音乐分组' };
+      var statuses = { done: '已核验保存', noop: '无需变更', rejected: '已拒绝', unknown: '结果未知', not_attempted: '未执行' };
+      return receipts.map(function (row) { return (labels[row.store] || '存储') + '：' + (statuses[row.status] || '结果未知'); }).join('；');
+    }
     async function mutate(endpoint, payload, options) {
       if (locked() || !alive()) return;
-      if (state.needsRead) { state.error = '上次保存结果尚未核对，请先刷新，再决定是否重试。'; render(); return; }
+      if (state.needsRead || !state.data) { state.error = '上次结果尚未核对，请先刷新，再决定下一步操作。'; render(); return; }
       options = options || {};
-      var before = state.data ? state.data.accounts.map(function (account) { return account.id; }) : [];
-      var result = null, writeError = null, readError = null, overview = null, succeeded = false;
-      state.busy = true; state.error = ''; state.notice = '保存中…';
+      var before = state.data.accounts.map(function (account) { return account.id; });
+      var operation = endpoint === 'account-groups' ? 'groups' : endpoint.replace(/-/g, '_');
+      var result, overview, succeeded = false;
+      state.busy = true; state.error = ''; state.notice = '核验保存计划…'; state.receipts = [];
       render();
-      try { result = await deps.post(base + endpoint, payload); } catch (error) { writeError = error; }
-      try { overview = await readOverview(); } catch (error) { readError = error; }
-      if (!alive()) return;
-      state.busy = false; state.notice = '';
-      if (readError || !overview) {
-        state.needsRead = true;
-        state.error = '保存后回读失败，输入已保留。请先刷新核对实际结果，再决定是否重试。' + (readError ? ' ' + safeReason(readError) : '');
-      } else if (writeError || !result || result.ok !== true) {
-        state.error = (options.label || '保存') + '失败：' + safeReason(writeError || { message: result && result.message }) + '。输入已保留，可核对后重试。';
-      } else {
+      try {
+        var preview = await deps.post(base + 'plan', Object.assign({ operation: operation, revision: state.data.revision }, payload));
+        if (!alive()) return;
+        if (!preview || preview.ok !== true || preview.operation !== operation || typeof preview.plan !== 'string' || !preview.plan || preview.plan.length > 100 || preview.single_use !== true || preview.expires_in !== 180 || !Array.isArray(preview.stores) || preview.stores.some(function (store, index) { return typeof store !== 'string' || preview.stores.indexOf(store) !== index; })) {
+          throw new Error(preview && preview.message || '保存计划无法核实');
+        }
+        if (options.confirm && !await ask(options.confirm.title, options.confirm.body + String.fromCharCode(10) + safeReason({ message: preview.summary }) + String.fromCharCode(10) + safeReason({ message: preview.warning }), options.confirm.action, true)) return;
+        state.notice = '保存中…'; render();
+        result = await deps.post(base + 'apply', { plan: preview.plan });
+        if (!alive()) return;
+        var receiptShape = result && Array.isArray(result.stores) && result.stores.every(function (row) { return row && typeof row.store === 'string' && typeof row.status === 'string'; });
+        state.receipts = receiptShape ? result.stores : [];
+        if (!result || result.ok !== true || result.operation !== operation || result.outcome !== 'complete' || !receiptShape || !same(preview.stores.slice().sort(), state.receipts.map(function (row) { return row.store; }).sort()) || state.receipts.some(function (row) { return ['done', 'noop'].indexOf(row.status) < 0 || row.verified !== true; })) {
+          state.needsRead = true;
+          state.error = '保存未完全核实，输入已保留。' + safeReason({ message: result && result.message }) + '。请先刷新并核对各项结果；不会自动重试。';
+          return;
+        }
+        overview = await readOverview();
+        if (!alive() || !overview) throw new Error('保存后列表未能核实');
         var verification = options.verify ? options.verify(overview) : '';
-        if (verification) state.error = verification;
+        if (verification) { state.needsRead = true; state.error = verification; }
         else {
           if (options.after) options.after(overview, before);
           state.notice = options.success || '已保存并回读核对';
           succeeded = true;
         }
+      } catch (error) {
+        if (!alive()) return;
+        state.needsRead = true;
+        state.error = (options.label || '保存') + '未能核实：' + safeReason(error) + '。输入已保留，请先刷新核对；不会自动重试。';
+      } finally {
+        if (alive()) {
+          state.busy = false;
+          if (!succeeded) state.notice = '';
+          if (!succeeded && options.failure) options.failure();
+          render();
+        }
       }
-      if (!succeeded && options.failure) options.failure();
-      render();
     }
     function render() {
       refreshButton.disabled = locked();
       closeButton.disabled = state.busy;
       closeButton.title = state.busy ? '保存进行中，完成后可关闭' : '';
       tabs.replaceChildren();
-      [['tracker', '网媒账号'], ['music', '音乐账号'], ['groups', '分组']].forEach(function (tab) {
+      moduleKeys.map(function (key) { return [key, moduleNames[key]]; }).concat([['groups', '分组']]).forEach(function (tab) {
         var tabButton = button(tab[1], function () { state.tab = tab[0]; state.error = ''; render(); }, '', state.busy);
         tabButton.id = 'ac-tab-' + tab[0];
         tabButton.setAttribute('role', 'tab');
@@ -261,6 +299,7 @@
       dialog.setAttribute('aria-busy', String(locked()));
       feedback.replaceChildren();
       feedback.classList.toggle('ac-feedback-error', !!state.error);
+      if (state.receipts.length) feedback.appendChild(h('span', { class: 'ac-receipts', text: receiptText(state.receipts) }));
       if (state.error) {
         feedback.append(h('span', { text: state.error }), button('刷新核对', refresh, '', locked()));
       } else if (state.notice) feedback.appendChild(h('span', { text: state.notice }));
@@ -272,27 +311,28 @@
     }
     function renderAccounts() {
       var module = state.tab;
-      var query = textInput('ac-search', state.query[module], function (value) { state.query[module] = value; renderAccountList(); }, { placeholder: '筛选名称、平台或分组' });
+      var query = textInput('ac-search', state.query[module], function (value) { state.query[module] = value; state.page[module] = 1; renderAccountList(); }, { placeholder: '筛选名称、平台或分组' });
       query.setAttribute('aria-label', '筛选' + moduleNames[module]);
       var scope = h('select', { 'aria-label': '用途状态', value: state.scope[module], disabled: state.busy, onchange: function (event) {
-        state.scope[module] = event.target.value; renderAccountList();
+        state.scope[module] = event.target.value; state.page[module] = 1; renderAccountList();
       } }, h('option', { value: 'all', text: '全部' }), h('option', { value: 'enabled', text: '已启用' }), h('option', { value: 'disabled', text: '未启用' }));
       scope.value = state.scope[module];
       var listHost = h('div', { class: 'ac-account-list', 'aria-label': moduleNames[module] + '列表' });
       var count = h('span', { class: 'small muted', 'aria-live': 'polite' });
-      state.refs = { module: module, list: listHost, count: count };
+      var pager = h('div', { class: 'ac-actions ac-pagination' });
+      state.refs = { module: module, list: listHost, count: count, pager: pager };
       var left = h('section', { class: 'card ac-list-card', 'aria-label': moduleNames[module] },
         h('div', { class: 'ac-list-toolbar' }, query, scope),
-        h('div', { class: 'ac-list-summary' }, count, button('新增账号', function () { state.adding[module] = true; render(); }, 'primary', locked())),
-        listHost);
+        h('div', { class: 'ac-list-summary' }, count, module === 'live' ? null : button('新增账号', function () { state.adding[module] = true; render(); }, 'primary', locked())),
+        listHost, pager);
       var detail = h('section', { class: 'ac-detail' });
       body.replaceChildren(h('div', { class: 'ac-layout' }, left, detail));
       renderAccountList();
-      if (state.adding[module]) renderAdd(detail, module);
+      if (state.adding[module] && module !== 'live') renderAdd(detail, module);
       else {
         var selected = getAccount(state.selected[module]);
         if (selected) renderAccount(detail, selected, module);
-        else detail.appendChild(h('div', { class: 'card' }, paragraph('该分类还没有账号，点击「新增账号」添加。')));
+        else detail.appendChild(h('div', { class: 'card' }, paragraph(module === 'live' ? '请先在信息获取或网媒账号中添加账号，再设置直播绑定。' : '该分类还没有账号，点击「新增账号」添加。')));
       }
     }
     function renderAccountList() {
@@ -307,12 +347,23 @@
         return !query || haystack.indexOf(query) >= 0;
       });
       refs.count.textContent = rows.length + ' / ' + all.length + ' 位账号';
-      refs.list.replaceChildren();
+      var listSequence = ++state.listSeq;
+      refs.list.replaceChildren(); refs.pager.replaceChildren();
+      var pages = Math.max(1, Math.ceil(rows.length / 200));
+      state.page[module] = Math.min(Math.max(1, state.page[module]), pages);
+      var currentPage = state.page[module];
+      refs.pager.append(button('上一页', function () { state.page[module] -= 1; renderAccountList(); }, '', locked() || currentPage <= 1),
+        h('span', { class: 'small muted', text: currentPage + ' / ' + pages + ' 页 · 每页 200 条' }),
+        button('下一页', function () { state.page[module] += 1; renderAccountList(); }, '', locked() || currentPage >= pages));
+      rows = rows.slice((currentPage - 1) * 200, currentPage * 200);
       if (!rows.length) {
         refs.list.appendChild(paragraph(all.length ? '当前筛选无结果，可清空筛选或切回「全部」。' : '该分类还没有账号，点击「新增账号」添加。'));
         return;
       }
-      rows.forEach(function (account) {
+      var offset = 0;
+      function appendChunk() {
+        if (!alive() || state.tab !== module || listSequence !== state.listSeq) return;
+        rows.slice(offset, offset + 20).forEach(function (account) {
         var enabled = account.modules.indexOf(module) >= 0;
         var row = button('', function () { state.selected[module] = account.id; state.adding[module] = false; state.error = ''; render(); }, '', state.busy);
         row.className = 'ac-account-row';
@@ -323,7 +374,11 @@
           h('span', { class: 'ac-badge', text: enabled ? '已启用' : '未启用' })),
           h('span', { class: 'small muted ac-ellipsis', title: account.url, text: account.platform_name + (account.group_ids.length ? ' · ' + account.group_ids.join('、') : ' · 未分组') }));
         refs.list.appendChild(row);
-      });
+        });
+        offset += 20;
+        if (offset < rows.length) window.setTimeout(appendChunk, 0);
+      }
+      appendChunk();
     }
     function groupPicker(values, onChange, idPrefix) {
       var order = groupOrder();
@@ -359,14 +414,16 @@
         event.preventDefault();
         if (!validUrl(draft.url.trim(), url)) return;
         var submitted = { name: draft.name.trim(), url: draft.url.trim(), modules: [module], group_ids: draft.group_ids.slice() };
+        if (module === 'info') submitted.kind = draft.kind;
         mutate('add', submitted, { label: '新增账号', success: '账号已保存并回读核对', after: function (overview, before) {
           var added = overview.accounts.filter(function (account) { return before.indexOf(account.id) < 0; });
           if (added.length === 1) state.selected[module] = added[0].id;
           state.additions[module] = emptyAddition(); state.adding[module] = false;
         } });
       } }, h('h3', { class: 'card-title', text: '新增' + moduleNames[module] }),
-        field('名称', name), paragraph('名称可留空；此处不会自动获取昵称。'), field('主页链接 *', url),
+        field('名称', name), paragraph('名称可留空；公开查询结果仅填入草稿，保存后生效。'), field('主页链接 *', url),
         paragraph('本次仅启用' + moduleNames[module] + '用途。'),
+        module === 'info' ? kindPicker(draft.kind, function (value) { draft.kind = value; }) : null,
         h('div', { class: 'ac-field' }, h('span', { class: 'ac-field-label', text: '分组' }),
           groupPicker(draft.group_ids, function (values) { draft.group_ids = values; }, 'ac-add-group')),
         module === 'music' ? paragraph('音乐账号仅保存所选列表中的首个分组；按勾选先后确定首组。') : null,
@@ -376,6 +433,7 @@
           state.additions[module] = emptyAddition(); state.adding[module] = false; render();
         }, '', locked()), h('button', { class: 'btn primary', type: 'submit', disabled: locked(), text: '保存账号' })));
       host.appendChild(form);
+      renderLookup(host, draft, url);
     }
     function renderAccount(host, account, module) {
       var draft = draftFor(account);
@@ -385,7 +443,7 @@
       var profile = h('form', { class: 'card ac-form', onsubmit: function (event) {
         event.preventDefault();
         if (!editable || !validUrl(draft.url.trim(), url)) return;
-        var selectedModules = ['tracker', 'music'].filter(function (key) { return state.selected[key] === account.id; });
+        var selectedModules = moduleKeys.filter(function (key) { return state.selected[key] === account.id; });
         mutate('update', { id: account.id, name: draft.name.trim(), url: draft.url.trim() }, {
           label: '保存名称链接', after: function (overview, before) {
             var updated = getAccount(account.id);
@@ -403,7 +461,7 @@
         });
       } }, h('h3', { class: 'card-title', text: '名称与链接' }),
         field('名称', name), field('主页链接 *', url),
-        paragraph(editable ? '名称与链接可能同步到该账号所在的信息获取名单。' : '该账号共享粉丝群或直播用途，名称与链接需在桌面统一编辑。'),
+        paragraph(editable ? '保存会同步该账号的已有用途；直播录制设置保留。' : '该账号的身份存在冲突，名称与链接暂不可编辑。'),
         account.other_uses.length ? paragraph('其他用途（只读）：' + account.other_uses.join('、')) : null,
         h('div', { class: 'ac-actions ac-actions-end' }, button('撤销输入', function () {
           draft.name = draft.originalName = account.name; draft.url = draft.originalUrl = account.url; render();
@@ -414,12 +472,12 @@
         paragraph('当前' + moduleNames[module] + '：' + (enabled ? '已启用' : '未启用')),
         paragraph('取消单一用途将保留其他用途和已有历史，不执行全局删除。'),
         h('div', { class: 'ac-actions ac-actions-end' }, button(enabled ? '取消' + moduleNames[module] : '启用' + moduleNames[module], async function () {
-          if (profileDirty(draft) || groupsDirty(draft)) {
+          if (profileDirty(draft) || groupsDirty(draft) || extraDirty(draft)) {
             state.error = '该账号还有未保存输入，请先保存或撤销名称、链接和分组输入，再更改用途。'; render(); return;
           }
-          if (enabled && !await ask('取消' + moduleNames[module], '取消「' + (account.name || account.platform_name) + '」的' + moduleNames[module] + '用途？只取消此用途，其他用途和已有历史保留。', '取消此用途', true)) return;
           mutate('module', { id: account.id, module: module, enabled: !enabled }, { label: '保存用途',
-            success: enabled ? '已取消此用途并回读核对，其他用途和历史保留' : '已启用此用途并回读核对' });
+            success: enabled ? '已取消此用途并回读核对，其他用途和历史保留' : '已启用此用途并回读核对',
+            confirm: enabled ? { title: '取消' + moduleNames[module], body: '取消「' + (account.name || account.platform_name) + '」的此项用途，其他用途与历史保留。', action: '取消此用途' } : null });
         }, enabled ? 'danger' : 'primary', locked() || (!enabled && !allowed))));
       var groupForm = h('form', { class: 'card ac-form', onsubmit: function (event) {
         event.preventDefault();
@@ -438,8 +496,102 @@
         h('div', { class: 'ac-actions ac-actions-end' },
           button('上移', function () { mutate('move', { id: account.id, delta: -1 }, { label: '上移账号' }); }, '', locked()),
           button('下移', function () { mutate('move', { id: account.id, delta: 1 }, { label: '下移账号' }); }, '', locked())));
-      host.append(profile, usage, groupForm, order);
+      host.appendChild(profile);
+      if (editable) renderLookup(host, draft, url);
+      if (module === 'live') renderLive(host, account, draft);
+      else host.appendChild(usage);
+      if (module === 'info' && enabled) renderKind(host, account, draft);
+      host.append(groupForm, order);
+      host.appendChild(h('div', { class: 'card ac-form' }, h('h3', { class: 'card-title', text: '移除账号' }),
+        paragraph('移除该账号的全部用途，已下载文件、采集历史与录制文件保留。'),
+        h('div', { class: 'ac-actions ac-actions-end' }, button('移除全部用途', function () {
+          mutate('remove', { id: account.id }, { label: '移除账号', confirm: { title: '移除账号全部用途',
+            body: '账号：「' + (account.name || account.platform_name) + '」\n主页：' + account.url + '\n当前用途：' + account.modules.map(function (key) { return moduleNames[key] || key; }).join('、') + '\n已下载文件、采集历史与录制文件保留。', action: '移除全部用途' },
+            after: function () { delete state.drafts[account.id]; } });
+        }, 'danger', locked() || account.ambiguous))));
     }
+
+    function kindPicker(value, onChange) {
+      var control = h('select', { 'aria-label': '信息采集类型', disabled: locked(), onchange: function (event) { onChange(event.target.value); markDirty(); } },
+        h('option', { value: '', text: '默认类型' }), h('option', { value: 'video', text: '仅视频' }),
+        h('option', { value: 'dynamic', text: '仅动态' }), h('option', { value: 'all', text: '视频和动态' }));
+      control.value = value; return control;
+    }
+    function renderKind(host, account, draft) {
+      host.appendChild(h('form', { class: 'card ac-form', onsubmit: function (event) {
+        event.preventDefault();
+        mutate('kind', { id: account.id, kind: draft.kind }, { label: '保存采集类型', after: function () {
+          var updated = getAccount(account.id); if (updated) draft.kind = draft.originalKind = updated.collection_kind;
+        } });
+      } }, h('h3', { class: 'card-title', text: '信息采集类型' }), kindPicker(draft.kind, function (value) { draft.kind = value; }),
+      h('div', { class: 'ac-actions ac-actions-end' }, button('撤销类型输入', function () { draft.kind = draft.originalKind; render(); }, '', locked()),
+        h('button', { class: 'btn primary', type: 'submit', text: '保存采集类型', disabled: locked() }))));
+    }
+    function renderLive(host, account, draft) {
+      var enabled = h('input', { id: 'ac-live-enabled', type: 'checkbox', checked: draft.liveEnabled, disabled: locked(), onchange: function (event) { draft.liveEnabled = event.target.checked; markDirty(); } });
+      var room = textInput('ac-live-room', draft.liveRoom, function (value) { draft.liveRoom = value; }, { maxlength: 64 });
+      host.appendChild(h('form', { class: 'card ac-form', onsubmit: function (event) {
+        event.preventDefault();
+        mutate('live', { id: account.id, room: draft.liveRoom.trim(), enabled: draft.liveEnabled }, { label: '保存直播绑定',
+          confirm: !draft.liveEnabled && draft.originalLiveEnabled ? { title: '解除直播绑定', body: '解除「' + (account.name || account.platform_name) + '」的账号绑定；录制文件保留。', action: '解除绑定' } : null,
+          after: function () { var updated = getAccount(account.id); if (updated) {
+            draft.liveRoom = draft.originalLiveRoom = updated.live_room;
+            draft.liveEnabled = draft.originalLiveEnabled = updated.modules.indexOf('live') >= 0;
+          } }
+        });
+      } }, h('h3', { class: 'card-title', text: '直播绑定' }), h('label', { class: 'ac-check', for: enabled.id }, enabled, h('span', { text: '启用账号直播绑定' })),
+        field('房间号', room), paragraph('可解析的平台允许先留空，保存为待解析绑定。新绑定不会开启监控或录制；正在监控或录制的绑定会拒绝修改。'),
+        h('div', { class: 'ac-actions ac-actions-end' }, button('撤销绑定输入', function () { draft.liveRoom = draft.originalLiveRoom; draft.liveEnabled = draft.originalLiveEnabled; render(); }, '', locked()),
+          h('button', { class: 'btn primary', type: 'submit', text: '保存直播绑定', disabled: locked() }))));
+    }
+    function renderLookup(host, draft, urlInput) {
+      var caps = state.data.capabilities;
+      if (!caps.search && !caps.auto_name) return;
+      var tab = state.tab, queryValue = '', platformValue = 'netease';
+      var status = paragraph('公开查询只填入当前草稿，需要另行保存。');
+      status.setAttribute('aria-live', 'polite');
+      var results = h('div', { class: 'ac-lookup-results' });
+      var card = h('div', { class: 'card ac-form' }, h('h3', { class: 'card-title', text: '公开账号查询' }));
+      function current(sequence) { return alive() && !locked() && state.tab === tab && card.isConnected && sequence === state.lookupSeq; }
+      if (caps.auto_name) card.appendChild(button('获取公开名称', async function (event) {
+        if (locked() || !validUrl(draft.url.trim(), urlInput)) return;
+        var sequence = ++state.lookupSeq, originalUrl = draft.url, originalName = draft.name;
+        var trigger = event.currentTarget; trigger.disabled = true; status.textContent = '查询名称中…';
+        try {
+          var result = await deps.post(base + 'auto-name', { url: draft.url.trim() });
+          if (!current(sequence) || draft.url !== originalUrl || draft.name !== originalName) return;
+          if (!result || result.ok !== true || typeof result.name !== 'string' || !result.name || result.name.length > 120) { status.textContent = safeReason({ message: result && result.message || '此平台暂不支持获取公开名称' }); return; }
+          draft.name = result.name; render();
+        } catch (error) { if (current(sequence)) status.textContent = '名称查询未完成：' + safeReason(error); }
+        finally { if (trigger.isConnected) trigger.disabled = locked(); }
+      }, '', locked()));
+      if (caps.search) {
+        var platform = h('select', { 'aria-label': '账号搜索平台', disabled: locked(), onchange: function (event) { platformValue = event.target.value; state.lookupSeq += 1; results.replaceChildren(); } },
+          h('option', { value: 'netease', text: '网易云音乐' }), h('option', { value: 'qq', text: 'QQ 音乐' }));
+        var query = textInput('ac-lookup-query', '', function (value) { queryValue = value; state.lookupSeq += 1; results.replaceChildren(); }, { placeholder: '搜索公开账号名称' });
+        card.append(h('div', { class: 'ac-list-toolbar' }, query, platform), button('搜索公开账号', async function (event) {
+          if (locked() || !queryValue.trim()) return;
+          var sequence = ++state.lookupSeq, originalQuery = queryValue, originalPlatform = platformValue, originalUrl = draft.url, originalName = draft.name;
+          var trigger = event.currentTarget; trigger.disabled = true; status.textContent = '搜索中…'; results.replaceChildren();
+          try {
+            var result = await deps.post(base + 'search', { query: queryValue.trim(), platform: platformValue });
+            if (!current(sequence) || queryValue !== originalQuery || platformValue !== originalPlatform || draft.url !== originalUrl || draft.name !== originalName) return;
+            if (!result || result.ok !== true || !Array.isArray(result.results) || result.results.length > 20) { status.textContent = safeReason({ message: result && result.message || '搜索结果无法核实' }); return; }
+            status.textContent = result.results.length ? '选择一个结果填入草稿；不会自动保存。' : '没有匹配账号，可修改关键词后重试。';
+            result.results.forEach(function (row) {
+              if (!row || typeof row.name !== 'string' || typeof row.url !== 'string' || row.name.length > 120 || row.url.length > 2048 || !/^https:\/\//.test(row.url)) return;
+              results.appendChild(button(row.name + ' · ' + row.url, function () {
+                if (!current(sequence) || queryValue !== originalQuery || platformValue !== originalPlatform || draft.url !== originalUrl || draft.name !== originalName) return;
+                draft.name = row.name; draft.url = row.url; state.lookupSeq += 1; render();
+              }, '', locked()));
+            });
+          } catch (error) { if (current(sequence)) status.textContent = '账号搜索未完成：' + safeReason(error); }
+          finally { if (trigger.isConnected) trigger.disabled = locked(); }
+        }, '', locked()), results);
+      }
+      card.appendChild(status); host.appendChild(card);
+    }
+
     async function selectGroup(gid) {
       if (locked()) return;
       if (groupDirty() && !await ask('放弃分组输入', '当前分组还有未保存修改，切换后将放弃这些输入。', '放弃修改', true)) return;
@@ -464,13 +616,13 @@
       if (!order.length) listHost.appendChild(paragraph('还没有分组，请在右侧填写编号和名称后保存。'));
       var left = h('section', { class: 'card ac-list-card' },
         h('div', { class: 'ac-list-summary' }, h('span', { class: 'small muted', text: order.length + ' 个分组' }), button('新增分组', function () { selectGroup(''); }, '', locked())), listHost);
-      var gidInput = textInput('ac-group-id', draft.gid, function (value) { draft.gid = value; }, { disabled: !!draft.originalGid, maxlength: 32 });
+      var gidInput = textInput('ac-group-id', draft.gid, function (value) { draft.gid = value; }, { disabled: !!draft.originalGid, maxlength: 2 });
       var nameInput = textInput('ac-group-name', draft.name, function (value) { draft.name = value; });
       var form = h('form', { class: 'card ac-form', onsubmit: function (event) {
         event.preventDefault();
         var gid = draft.gid.trim(), name = draft.name.trim();
-        if (!gid || !name) {
-          var input = !gid ? gidInput : nameInput; input.setCustomValidity('请填写分组编号和名称'); input.reportValidity(); input.focus();
+        if (!/^(\d)\1$/.test(gid) || !name) {
+          var input = !/^(\d)\1$/.test(gid) ? gidInput : nameInput; input.setCustomValidity('编号须为 00、11 至 99 之一，并填写分组名称'); input.reportValidity(); input.focus();
           input.addEventListener('input', function () { input.setCustomValidity(''); }, { once: true }); return;
         }
         mutate('group-save', { gid: gid, name: name }, { label: '保存分组', verify: function (overview) {
@@ -490,8 +642,7 @@
           h('div', { class: 'ac-actions ac-group-actions' }, button('删除分组', async function () {
             var gid = draft.originalGid;
             var retainedDraft = { gid: draft.gid, name: draft.name, originalGid: draft.originalGid, originalName: draft.originalName };
-            if (!await ask('删除分组', '删除「' + gid + ' · ' + draft.originalName + '」？将同步解绑信息获取、网媒和音乐名单中的该分组，账号保留。', '删除分组', true)) return;
-            mutate('group-delete', { gid: gid }, { label: '删除分组', verify: function (overview) {
+            mutate('group-delete', { gid: gid }, { label: '删除分组', confirm: { title: '删除分组', body: '删除「' + gid + ' · ' + draft.originalName + '」，同步解绑信息获取、网媒和音乐名单中的该分组，账号保留。', action: '删除分组' }, verify: function (overview) {
               return Object.prototype.hasOwnProperty.call(overview.groups, gid) || overview.accounts.some(function (account) { return account.group_ids.indexOf(gid) >= 0; })
                 ? '分组尚未完全删除或解绑，请核对各名单后重试。' : '';
             }, after: function () { state.groupDraft = { gid: '', name: '', originalGid: '', originalName: '' }; },
