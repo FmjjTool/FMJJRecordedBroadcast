@@ -7,16 +7,25 @@ from __future__ import annotations
 from copy import deepcopy
 from datetime import datetime
 import hashlib
+import json
 import re
 import secrets
 import threading
 import time
 from . import ticket_http as http, ticket_store as storage
-from .output_privacy import json_bytes
+from .output_privacy import json_bytes, public_payload
 
 _LOCK = threading.RLock()
 _SNAPSHOTS = {}
 _TTL = 3600
+
+
+def _public_output(value):
+    """Return only the JSON copy accepted by the shared output gate."""
+    try:
+        return json.loads(json_bytes(public_payload(value)))
+    except Exception:
+        raise ValueError() from None
 
 
 class TicketOperationFailure(ValueError):
@@ -160,6 +169,7 @@ def overview():
     result = {'platform_options': [{'key': key, 'label': label} for key, label in tickets.TICKET_PLATFORM_OPTIONS],
               'saved_at': '', 'events': [], 'total': 0, 'folders': [], 'folder_total': 0, 'base': '票务演出',
               'cache_error': '', 'note': '解析后勾选演出，可获取详情或导出；每次最多 30 场。'}
+    saved_at_raw = saved_at_full = None
     try:
         with storage.session() as store:
             payload = store.cache()
@@ -169,13 +179,20 @@ def overview():
                 result['events'].append({'title': data.get('标题', ''), 'platform': labels.get(data.get('平台'), ''),
                     'city': data.get('城市', ''), 'venue': data.get('场馆', ''), 'show_time': data.get('时间', ''),
                     'price': data.get('票价', ''), 'status': data.get('状态', ''), 'url': _public_url(data.get('链接', ''))})
-            result['saved_at'] = str(payload.get('saved_at', ''))[:32]
+            saved_at_raw = payload.get('saved_at', '')
+            saved_at_full = str(saved_at_raw)
+            result['saved_at'] = saved_at_full[:32]
             result['total'] = len(result['events'])
             result['folders'] = store.outputs()
             result['folder_total'] = len(result['folders'])
     except Exception:
         result['cache_error'] = '票务缓存或目录尚不存在，或未能安全读取；可重新解析。'
-    return result
+    if saved_at_full is not None:
+        # repr() can split a secret in a legacy container with escapes.
+        if type(saved_at_raw) in (dict, list) and _public_output(saved_at_raw) != saved_at_raw:
+            raise ValueError()
+        result['saved_at'] = _public_output(saved_at_full)[:32]
+    return _public_output(result)
 
 
 def parse(payload, on_log=None, is_cancelled=None):
@@ -184,7 +201,7 @@ def parse(payload, on_log=None, is_cancelled=None):
     with http.scope(is_cancelled):
         with storage.session(write=True) as store:
             kind, _ = tickets.detect_ticket_platform(query['text'])
-            if on_log: on_log('正在解析所选票务平台…')
+            if on_log: on_log(_public_output('正在解析所选票务平台…'))
             if kind:
                 if kind == 'unknown_url':
                     raise ValueError('无法识别的票务链接，请使用平台官方 HTTPS 链接')
@@ -207,12 +224,12 @@ def parse(payload, on_log=None, is_cancelled=None):
             safe_diag = {key: value if type(value) is int else '该平台返回不完整或不可用，请稍后重试'
                          for key, value in (diag.items() if type(diag) is dict else ()) if key in query['platforms']}
             complete = all(type(value) is int for value in safe_diag.values())
-            return {'result_id': result_id, 'events': rows, 'total': len(rows), 'platforms': query['platforms'],
+            return _public_output({'result_id': result_id, 'events': rows, 'total': len(rows), 'platforms': query['platforms'],
                     'complete': complete, 'query_state': 'present' if rows else 'empty' if complete else 'unknown',
                     'scope': query['scope'], 'scope_label': '近期（在售）' if query['scope'] == 'recent' else '所有（含历史）',
                     'expires_in': _TTL, 'diag': safe_diag, 'cache_error': cache_error,
                     'summary': f'解析到 {len(rows)} 场演出' + ('；部分平台结果未能确认' if not complete else ''),
-                    'note': '勾选后获取详情或导出；导出逐场补齐，不重新搜索，不截取前 30 场。'}
+                    'note': '勾选后获取详情或导出；导出逐场补齐，不重新搜索，不截取前 30 场。'})
 
 
 def _images(event):
@@ -248,7 +265,7 @@ def _operate(payload, *, exporting, on_log=None, is_cancelled=None):
                 for index, (row_id, event) in enumerate(selected, 1):
                     http.check()
                     if index > 1: http.pause(1.5)
-                    if on_log: on_log(f'正在补齐所选演出 {index}/{len(selected)}…')
+                    if on_log: on_log(_public_output(f'正在补齐所选演出 {index}/{len(selected)}…'))
                     receipt = {'row_id': row_id, 'event_id': event.event_id,
                                'platform': tickets.ticket_platform_key(event.platform), 'state': 'failed'}
                     try:
@@ -310,7 +327,7 @@ def _operate(payload, *, exporting, on_log=None, is_cancelled=None):
     if result['partial']:
         result['summary'] += '；部分详情或图片未完成，请核对回执。'
         raise TicketOperationFailure(result['summary'], result)
-    return result
+    return _public_output(result)
 
 
 def details(payload, on_log=None, is_cancelled=None):
