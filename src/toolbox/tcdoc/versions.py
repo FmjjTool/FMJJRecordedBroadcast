@@ -25,6 +25,7 @@ from functools import wraps
 from pathlib import Path
 
 from . import config as cfg_mod
+from . import storage_guard as guard
 
 CST = timezone(timedelta(hours=8))
 SCHEMA_VERSION = 1
@@ -174,7 +175,7 @@ def _database(path: Path):
     path = Path(path).absolute()
     if not path.is_file() or _is_link(path):
         raise VersionError("暂无可保存的本地采集内容")
-    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=10)
+    conn = guard.connect(path, readonly=True, timeout=10)
     try:
         _check_active()
         conn.row_factory = sqlite3.Row

@@ -502,6 +502,17 @@ class _SessionClient:
                 stack.append((iter(node), depth + 1))
         self.check()
 
+    def _validate_user_info(self, data: dict) -> None:
+        """仅验证已知登录状态；uid/昵称不作为可靠服务器主体。"""
+        codes = (data.get("retcode"), data.get("cgicode"))
+        if (data.get("login") is False
+                or any(type(code) is int and code == 12100 for code in codes)):
+            self._stop(IdentityChanged, _IDENTITY_UNAVAILABLE)
+        if (data.get("login") is not True
+                or any(code is not None and (type(code) is not int or code != 0)
+                       for code in codes)):
+            self._stop(SessionStopped, _JOB_STOPPED)
+
     def request_json(self, method: str, url: str, doc: dict, payload=None) -> dict:
         self.check()
         if self._closed:
@@ -597,6 +608,8 @@ class _SessionClient:
         if type(data) is not dict:
             self._stop(SessionStopped, "接口返回结构异常")
         self._validate_tree(data)
+        if target.path == "/cgi-bin/online_docs/user_info":
+            self._validate_user_info(data)
         return data
 
 

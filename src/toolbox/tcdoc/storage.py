@@ -72,10 +72,14 @@ def today_str() -> str:
 def _connect(db_path: Path) -> sqlite3.Connection:
     db_path = guard.checked_path(db_path)
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=10)
-    guard.configure(conn)
-    conn.row_factory = sqlite3.Row
-    return conn
+    conn = guard.connect(db_path, timeout=10)
+    try:
+        guard.configure(conn)
+        conn.row_factory = sqlite3.Row
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -295,7 +299,7 @@ def import_legacy(legacy_db_path: Path, target_db: Path) -> tuple[int, int]:
         return (0, 0)
     daily_n = snap_n = 0
     try:
-        with closing(sqlite3.connect(f"file:{legacy}?mode=ro", uri=True)) as src, src:
+        with closing(guard.connect(legacy, readonly=True)) as src, src:
             src.row_factory = sqlite3.Row
             tables = {row["name"] for row in src.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}

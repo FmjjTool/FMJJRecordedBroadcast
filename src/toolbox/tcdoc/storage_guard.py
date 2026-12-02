@@ -95,11 +95,40 @@ def checked_path(path) -> Path:
     return value
 
 
+def checked_sqlite_path(path) -> Path:
+    """连接前检查主库及已存在的 WAL/SHM/journal；不宣称消除路径竞态。"""
+    value = checked_path(path)
+    for suffix in ('', '-wal', '-shm', '-journal'):
+        candidate = checked_path(value.with_name(value.name + suffix))
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError('本地数据库及附属文件必须为普通单链接文件')
+    return value
+
+
+def connect(path, *, readonly=False, timeout=10.0):
+    """文件型 SQLite 连接的统一入口；拒绝检查与打开后已观察到的异常。"""
+    check_active()
+    path = checked_sqlite_path(path)
+    target = path.as_uri() + '?mode=ro' if readonly else str(path)
+    conn = sqlite3.connect(target, uri=readonly, timeout=timeout)
+    try:
+        checked_sqlite_path(path)
+        check_active()
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
 @contextmanager
 def workflow_gate(path):
     """按库串行化完整 save→派生产物；同线程的 owner 内部调用可重入。"""
     check_active()
-    path = checked_path(path)
+    path = checked_sqlite_path(path)
     key = os.path.normcase(str(path))
     held = getattr(_local, 'held', None)
     if held is None:
@@ -261,7 +290,7 @@ def migration_backup(conn, path, suffix, validate):
     try:
         source_digest = _logical_digest(conn)
         def verify(candidate):
-            with closing(sqlite3.connect(Path(candidate).as_uri() + '?mode=ro', uri=True)) as backup:
+            with closing(connect(candidate, readonly=True)) as backup:
                 backup.execute("BEGIN")
                 result = backup.execute('PRAGMA integrity_check').fetchall()
                 if result != [('ok',)]:
@@ -275,7 +304,7 @@ def migration_backup(conn, path, suffix, validate):
         fd, temporary = tempfile.mkstemp(prefix=target.name + '.', suffix='.tmp', dir=target.parent)
         os.close(fd)
         fd = None
-        with closing(sqlite3.connect(temporary)) as backup:
+        with closing(connect(temporary)) as backup:
             configure(backup)
             conn.backup(backup, pages=64, progress=lambda *_: check_active())
         verify(temporary)

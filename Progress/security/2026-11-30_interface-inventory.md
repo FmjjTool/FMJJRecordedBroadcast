@@ -1,6 +1,21 @@
 # SEC-04 接口安全存量盘点与局部隔离验收
 
-初始盘点：2026-11-30；最新完成：2026-12-01（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
+初始盘点：2026-11-30；最新完成：2026-12-02（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
+
+## 追加现行状态：SEC-17 认证响应、SQLite 附属文件与桌面像素预览（2026-12-02）
+
+本轮跨日完成，接续用户对 SEC-17 剩余接口和必要 owner/共享调用链的具体授权；Git 多档连接失败后，用户再次确认“本地最新，继续本地修改与提交”。以下限定更新历史缺口，不删除历史证据；SEC-17 整项继续未完成。生产修改为 15 个文件，全部仅用隔离源码副本及虚构数据验证。
+
+| 接口及调用链 | 本轮底层防护 | 实际证据与结果 | 限定 |
+| --- | --- | --- | --- |
+| `_SessionClient.request_json(user_info)` → revision / members `_login_user` | JSON/tree 验证后按 user_info 专属契约检查：`login is False` 或严格整数 `12100` 永久 IdentityChanged；未知、非 True、错误/非整数代码永久 SessionStopped，矛盾响应优先拒绝；共享 scope 与兄弟 client 一同停止，安全异常不被附加显示信息回退吞掉。 | identity `principal_review_20261201_8dc5ef08/red_final` 旧版 11/38，`green_final` 38/38；独立重跑同一集成 harness 38/38，另独立严格类型矩阵 1296 组合通过，均绑定 http_api SHA afc83a678959a227f9593d675120d4c55eb68a29d4bde306e940a99fb9272be0。 | 普通 HttpError 仍按原有附加信息不可用语义处理；不是所有网络失败均拒绝的强认证预检，没有把 uid、昵称、Cookie/hash 视为可靠服务器 principal。其它 endpoint 不套此登录契约。 |
+| `storage_guard.connect` → archive / revision / members / metrics / tables / images / versions 及迁移备份 | 统一文件型 SQLite 连接入口；连接前检查主库和已存在 `-wal/-shm/-journal` 的祖先链接、reparse、普通单链接类型，连接后复验路径与任务状态；workflow lock 创建前预检。只读使用受控 Path URI；images.stats 显式关闭，metrics 配置/row_factory 失败也关闭。 | `_smoking/sec17_followup_20261201/sidecars_setup_final_report.json` 7/7，含 15 owner×sidecar 硬链接分支、15 目录分支、普通活动 WAL、readonly 拒写、连接后停止、版本只读源及连接关闭；`storage_setup_final_report.json` 40/40。新增配置失败用例同 harness RED 7 中 1 失败→GREEN 7/7；独立复核 8/8，其中身份矩阵不另计为独立 1296 个方法。连接全关、network0、audit[]。 | 只拒绝被检查时已存在且被观察到的不安全文件；未提供 SQLite VFS/原生持柄 no-follow，路径交换及 sidecar TOCTOU 仍未闭环。FULL/fsync 不代表实际断电耐久。 |
+| Windows `image_probe.raster_image` → `preview_images` → Qt 正文 / 采集版本内嵌图片 | 原始压缩图仅在既有 Job 受控 worker 校验全帧后转为首帧 RGBA；父进程严格验证元数据、stride、精确长度，Qt 只用原始像素构造并 copy。单图边长≤2048、≤4194304 像素/16MiB，单预览≤200图/64MiB，进程级像素/拷贝保守账本 256MiB。拒绝默认 file/data/网络/qrc/未知资源回退；切换、关闭、销毁取消并释放，迟到回调不发布旧资源。 | `images/qt_raster_20261201` 主11/11、扩展6/6（真实worker协议拒绝、双槽、超时、Job内存与进程数限制）；旧metadata/wrapper 31/31；当前root依赖的保存→导出→版本组合18/18。独立 `raster_review_1201/final_green_01` 13/13，真实Qt绘制拒绝data/file。先RED复现父wrapper保留导致像素账本残留，以及None允许Qt默认解码，修后同边界GREEN；最终quota/quarantine均0。 | 20秒预览是合作检查，单worker至多10秒；版本仍先走既有metadata probe，再做RGBA worker，前段读取不能硬抢占。256MiB不是全应用RSS硬限制；Job不是文件/网络OS沙箱。外部原图、导出、剪贴板桥及Web浏览器解码不在此Qt预览闭环内。 |
+
+- 源码冻结：`_smoking/sec17_followup_20261201/final_source_manifest.json`；15生产源与5个未改依赖 AST/无导入编译20/20，当前源码与各组复制源SHA一致。图片三方冻结与独立报告见 `raster_review_1201/freeze_comparison.json`；存储与身份独立报告见 `review_20261201_b6182a/review.md`。各组有重复和交叉，不相加作独立测试总数或覆盖率。
+- 隔离与留存：真实Cookie/登录快照/账户/配置/业务库、腾讯线上与用户实例均未接入；自建隔离进程按对应报告收尾。测试基座与红绿证据按用户授权长期保留_smoking，不入库。独立存储review仅清理自有两个虚构SQLite目录的命令在进程创建前被自动策略以`blocked by policy`拒绝，0删除；图片组清理自有clones/__pycache__也在进程创建前被同策略拒绝，0删除。不重试、不换工具绕过，也不重试历史受拒实验/清理。
+- Git：本轮远端未验证，按用户确认本地最新在共享main继续；保留其它聊天提交、WIP及暂存。仅提交本轮15源、功能说明、专项本节与12-02唯一日报本节，不纳入他人guide说明行移动；不push、改版、构建、tag或Release。
+- **仍未闭环**：可靠服务器principal/账户分区；恶意路径及SQLite sidecar句柄级TOCTOU；跨DB/JSON/Excel/Markdown的不可变generation+manifest整体事务；全job硬截止、含DB/WAL/log/report的全数据根额度；bridge原始图片调用链及外部查看器的独立边界。真实Cookie-only/localStorage/API/CDN/编码兼容、完整GUI/Web/CLI/计划、frozen构建发行隐私/许可与其它OS均未验；非Windows worker仍失败拒绝。既有提交/发布及在途请求不可撤回。
 
 ## 追加现行状态：SEC-17 身份租约、协作存储与受控图片解码（2026-12-01）
 

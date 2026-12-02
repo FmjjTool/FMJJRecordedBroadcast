@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QFont, QImage, QTextCharFormat, QTextCursor, QTextDocument, QTextImageFormat
+from PySide6.QtGui import QFont, QTextCharFormat, QTextCursor, QTextDocument, QTextImageFormat
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QCompleter, QDialog, QDialogButtonBox,
     QHBoxLayout, QLabel, QProgressBar, QPushButton, QSplitter, QStackedWidget,
@@ -14,6 +14,8 @@ from shiboken6 import isValid
 from gui_qt import table_columns, table_sort
 from gui_qt.common import run_bg
 from toolbox.tcdoc import version_service
+from toolbox.tcdoc.preview_images import PreviewBatch, version_resources
+from gui_qt.tcdoc_image_resources import RasterTextBrowser
 
 PAGE_SIZE = 200
 
@@ -22,7 +24,7 @@ def _display(value):
     return "" if value is None else str(value)
 
 
-class _VersionText(QTextBrowser):
+class _VersionText(RasterTextBrowser):
     """只显示纯文字和已校验的内置资源，不加载 URL 或本地文件。"""
 
     def __init__(self, parent=None):
@@ -31,11 +33,11 @@ class _VersionText(QTextBrowser):
         self.setOpenExternalLinks(False)
         self._sizes = {}
 
-    def loadResource(self, kind, url):
-        return None
-
-    def show_content(self, title, text, images):
-        self.clear()
+    def show_content(self, title, text, images, batch=None):
+        if batch is None:
+            self.clear()
+        else:
+            self.begin_pixels(batch)
         self._sizes = {}
         cursor = self.textCursor()
         heading = QTextCharFormat()
@@ -44,22 +46,22 @@ class _VersionText(QTextBrowser):
         cursor.insertBlock()
         cursor.setCharFormat(QTextCharFormat())
         cursor.insertText(str(text or ""))
-        for index, (name, data) in enumerate(images):
+        for index, (name, pixels) in enumerate(images):
             cursor.insertBlock()
             cursor.insertText(str(name or "图片"))
             cursor.insertBlock()
-            picture = QImage.fromData(data) if data else QImage()
-            if picture.isNull():
+            try:
+                url = QUrl(f"tcdoc-preview:/{batch.identity}/{index}/0")
+                item = self.add_pixels(url.toString(), pixels)
+            except (ValueError, RuntimeError, AttributeError):
                 cursor.insertText("该图片未保存在此版本中")
                 continue
-            url = QUrl(f"tcdoc-version:/{index}")
-            self.document().addResource(QTextDocument.ImageResource, url, picture)
-            self._sizes[url.toString()] = (picture.width(), picture.height())
+            self._sizes[url.toString()] = (item["width"], item["height"])
             fmt = QTextImageFormat()
             fmt.setName(url.toString())
-            width = min(picture.width(), max(120, self.viewport().width() - 32))
+            width = min(item["width"], max(120, self.viewport().width() - 32))
             fmt.setWidth(width)
-            fmt.setHeight(width * picture.height() / max(1, picture.width()))
+            fmt.setHeight(width * item["height"] / max(1, item["width"]))
             cursor.insertImage(fmt)
         self.moveCursor(QTextCursor.Start)
 
@@ -430,6 +432,10 @@ class TcDocVersionsDialog(QDialog):
             self._load_images(self.body_view, page.get("title"), page.get("text"), page.get("images") or [])
 
     def _load_images(self, view, title, text, entries):
+        previous = getattr(self, "_asset_batch", None)
+        if previous is not None:
+            previous.cancel()
+        batch = self._asset_batch = PreviewBatch()
         self._asset_request += 1
         request, version = self._asset_request, self._version
         view.show_content(title, text, [])
@@ -437,33 +443,24 @@ class TcDocVersionsDialog(QDialog):
             return
 
         def work():
-            images = []
-            for entry in entries:
-                if self._closed or request != self._asset_request:
-                    break
-                name = str(entry.get("name") or entry.get("field") or "图片")
-                data = b""
-                if entry.get("asset_id"):
-                    try:
-                        data, _mime = version_service.read_asset(self._doc["key"], version, entry["asset_id"])
-                    except (OSError, ValueError):
-                        pass
-                images.append((name, data))
-            return images
+            return version_resources(self._doc["key"], version, entries, batch)
 
         def done(images, error):
             if self._closed or not isValid(self) or request != self._asset_request or version != self._version:
                 return
             if error:
-                view.show_content(title, text, [("图片读取失败，请重新打开此版本", b"")])
+                view.show_content(title, text, [("图片读取失败，请重新打开此版本", None)])
             else:
-                view.show_content(title, text, images)
+                view.show_content(title, text, images, batch)
         run_bg(work, done)
 
     def _retire(self):
         if self._closed:
             return
         self._closed = True
+        previous = getattr(self, "_asset_batch", None)
+        if previous is not None:
+            previous.cancel()
         self._request += 1
         self._asset_request += 1
         self._render += 1

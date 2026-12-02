@@ -100,7 +100,7 @@ def init_db(path=None) -> Path:
     # tables owns the shared base schema; exact images-only legacy layouts are
     # accepted by its optional-schema contract, unknown layouts fail closed.
     path = tables_mod.init_db(path)
-    with closing(sqlite3.connect(path)) as conn:
+    with closing(guard.connect(path)) as conn:
         guard.initialize(conn, path, tables_mod._SCHEMA + guard.CAPTURE_SCHEMA + _SCHEMA,
                          version=2, legacy=(tables_mod._SCHEMA + guard.CAPTURE_SCHEMA,),
                          suffix=".pre-sec17-image-storage.bak")
@@ -286,7 +286,7 @@ def _register_rows(conn, doc_key: str, sheet: dict, now: str,
 def register_sheet(doc_key: str, sheet: dict, path=None, prune: bool = False) -> int:
     """把一张工作表里的图片 URL 登记（同步流程调用，只写库不下载）。"""
     db = init_db(path)
-    with closing(sqlite3.connect(db)) as conn, conn:
+    with closing(guard.connect(db)) as conn, conn:
         guard.configure(conn)
         conn.execute("BEGIN IMMEDIATE")
         n = _register_rows(conn, str(doc_key), sheet, _now(), prune=prune)
@@ -302,7 +302,7 @@ def register_doc(doc_key: str, path=None, *, _check=None) -> int:
     db = init_db(path)
     total = 0
     now = _now()
-    with closing(sqlite3.connect(db)) as conn, conn:
+    with closing(guard.connect(db)) as conn, conn:
         guard.configure(conn)
         conn.execute("BEGIN IMMEDIATE")
         metas = conn.execute(
@@ -652,7 +652,7 @@ def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, bud
     check()
     register_doc(doc_key, db, _check=check)
     check()
-    with closing(sqlite3.connect(db)) as conn, conn:
+    with closing(guard.connect(db)) as conn, conn:
         conn.row_factory = sqlite3.Row
         rows = [dict(row) for row in conn.execute(
             "SELECT * FROM images WHERE doc_key=? "
@@ -666,7 +666,7 @@ def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, bud
     total = len(rows)
     existing = 0
     pending: list[dict] = []
-    with closing(sqlite3.connect(db)) as conn, conn:
+    with closing(guard.connect(db)) as conn, conn:
         guard.configure(conn)
         conn.execute("BEGIN IMMEDIATE")
         for rec in rows:
@@ -705,7 +705,7 @@ def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, bud
     done = failed = 0
     errors: list[str] = []
     cookies = _login_cookies(scope)
-    with closing(sqlite3.connect(db)) as conn, conn:
+    with closing(guard.connect(db)) as conn, conn:
         guard.configure(conn)
         with ThreadPoolExecutor(max_workers=WORKERS) as pool:
             futures = {}
@@ -762,7 +762,7 @@ def _download_doc(doc_key, doc_name, on_status, path, limit, tab_ids, scope, bud
 def clear_doc(doc_key: str, path=None) -> int:
     """删除该文档的图片登记（已下载文件保留，便于重新添加文档后继续用）。"""
     db = init_db(path)
-    with closing(sqlite3.connect(db)) as conn, conn:
+    with closing(guard.connect(db)) as conn, conn:
         guard.configure(conn)
         conn.execute("BEGIN IMMEDIATE")
         n = conn.execute("SELECT COUNT(*) FROM images WHERE doc_key=?",
@@ -780,7 +780,7 @@ def stats(doc_key: str, tab_id: str | None = None, path=None) -> dict:
     if tab_id:
         sql += " AND tab_id=?"
         args.append(str(tab_id))
-    with sqlite3.connect(db) as conn:
+    with closing(guard.connect(db)) as conn:
         total, done, failed = conn.execute(sql, args).fetchone()
     total, done, failed = int(total or 0), int(done or 0), int(failed or 0)
     return {"total": total, "done": done, "failed": failed,

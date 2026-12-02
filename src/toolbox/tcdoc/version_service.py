@@ -77,3 +77,11 @@ def read_asset(doc_key: str, version_id: str, asset_id: str) -> tuple[bytes, str
 
     doc = _document(doc_key)
     return versions.read_asset(doc["key"], version_id, asset_id)
+
+
+def preview_asset(doc_key: str, version_id: str, asset_id: str, batch):
+    """Decode the verified archive bytes only inside the bounded raster worker."""
+    batch.check()
+    data, _mime = read_asset(doc_key, version_id, asset_id)
+    batch.check()
+    return batch.decode(data, max_bytes=32 * 1024 * 1024)

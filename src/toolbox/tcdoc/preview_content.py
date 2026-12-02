@@ -1,12 +1,13 @@
 """正文图文展示与导出 DTO 格式化；不执行网络请求或修改凭据。
 
-图片只引用 body_images 验证后的本地派生文件；远程网页 HTML 不进入预览。
+桌面图片只引用受控进程解码并登记的 RGBA 资源；远程网页 HTML 不进入预览。
 正文、标题及图片说明始终转义，桌面与导出共用同一图片清单。
 """
 
 from __future__ import annotations
 
 import os
+import re
 from html import escape
 from pathlib import Path
 from urllib.parse import quote
@@ -40,8 +41,8 @@ def local_image_path(image: dict) -> Path:
     return safe_image_path(str(image["path"]))
 
 
-def html_for_pages(pages: list[dict], max_width: int = 780) -> str:
-    """仅产生受控本地图片与转义文字，图片按原顺序附于所属篇正文之后。"""
+def html_for_pages(pages: list[dict], max_width: int = 780, *, resources=None) -> str:
+    """Images reference registered RGBA resources, never compressed local files."""
     max_width = max(80, int(max_width))
     out = []
     if image_counts(pages)["uncaptured"]:
@@ -58,20 +59,23 @@ def html_for_pages(pages: list[dict], max_width: int = 780) -> str:
             out.append("<p>（空白页）</p>")
         for image_index, image in enumerate(page.get("images") or [], 1):
             name = escape(str(image.get("name") or f"图片 {image_index}"))
-            try:
-                uri = local_image_path(image).as_uri()
-            except (OSError, ValueError):
-                reason = escape(str(image.get("error") or "本地图片不可用，请重新抓取"))
+            resource = (resources or {}).get((index, image_index - 1))
+            if (type(resource) is not dict or set(resource) != {"url", "width", "height"}
+                    or type(resource["url"]) is not str
+                    or not re.fullmatch(r"tcdoc-preview:/[0-9a-f]{32}/[0-9]+/[0-9]+", resource["url"])
+                    or any(type(resource[key]) is not int or not 0 < resource[key] <= 2048
+                           for key in ("width", "height"))):
+                reason = escape(str(image.get("error") or "图片预览不可用或已达预览额度"))
                 out.append(f"<p>{name}：{reason}</p>")
                 continue
-            width = max(1, int(image.get("width") or max_width))
-            height = max(1, int(image.get("height") or width))
+            width, height = resource["width"], resource["height"]
             shown_width = min(width, max_width)
             shown_height = max(1, round(height * shown_width / width))
-            src = escape(uri, quote=True)
-            out.append(f'<p><a href="{src}"><img src="{src}" '
+            src = escape(resource["url"], quote=True)
+            link = f"tcdoc-original:/{index}/{image_index - 1}"
+            out.append(f'<p><a href="{link}"><img src="{src}" '
                        f'width="{shown_width}" height="{shown_height}" alt="{name}"></a></p>')
-            note = " · 点击查看原图"
+            note = " · 点击用系统程序查看原图"
             if image.get("error"):
                 note += " · " + escape(str(image["error"]))
             out.append(f"<p>{name}{note}</p>")

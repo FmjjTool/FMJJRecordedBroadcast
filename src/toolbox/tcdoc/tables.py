@@ -993,7 +993,7 @@ CREATE INDEX IF NOT EXISTS idx_images_doc ON images (doc_key, tab_id, row_no);
 def init_db(path=None) -> Path:
     path = guard.checked_path(path or db_path())
     path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path)) as conn:
+    with closing(guard.connect(path)) as conn:
         guard.initialize(conn, path, _SCHEMA + guard.CAPTURE_SCHEMA, version=2,
                          legacy=(_SCHEMA,), optional=(_IMAGE_SCHEMA,),
                          suffix=".pre-sec17-tables-storage.bak")
@@ -1004,7 +1004,7 @@ def init_db(path=None) -> Path:
 @guard.serialized(db_path, 1)
 def capture_ticket(doc_key: str, path=None) -> int:
     path = init_db(path)
-    with closing(sqlite3.connect(path)) as conn, conn:
+    with closing(guard.connect(path)) as conn, conn:
         guard.configure(conn)
         conn.execute("BEGIN IMMEDIATE")
         ticket = guard.issue_ticket(conn, doc_key)
@@ -1017,7 +1017,7 @@ def capture_ticket(doc_key: str, path=None) -> int:
 def assert_capture_ticket(doc_key: str, generation: int, path=None) -> None:
     """只读复验采集代次；调用方可持 workflow_gate 覆盖后续派生发布。"""
     path = guard.checked_path(path or db_path())
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+    with closing(guard.connect(path, readonly=True)) as conn:
         conn.execute("BEGIN")
         guard.validate_schema(conn, (_SCHEMA + guard.CAPTURE_SCHEMA,), 2,
                               optional_scripts=(_IMAGE_SCHEMA,))
@@ -1028,7 +1028,7 @@ def assert_capture_ticket(doc_key: str, generation: int, path=None) -> None:
 def get_rev(doc_key: str, path=None) -> str:
     """该文档上次成功同步的版本号（没有则空串）。"""
     path = init_db(path)
-    with closing(sqlite3.connect(path)) as conn, conn:
+    with closing(guard.connect(path)) as conn, conn:
         row = conn.execute("SELECT rev FROM doc_meta WHERE doc_key=?",
                            (str(doc_key),)).fetchone()
     return str(row[0] or "") if row else ""
@@ -1037,7 +1037,7 @@ def get_rev(doc_key: str, path=None) -> str:
 def set_rev(doc_key: str, rev: str, path=None) -> None:
     path = init_db(path)
     now = datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
-    with closing(sqlite3.connect(path)) as conn, conn:
+    with closing(guard.connect(path)) as conn, conn:
         guard.configure(conn)
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("INSERT OR REPLACE INTO doc_meta (doc_key, rev, updated_at) "
@@ -1048,7 +1048,7 @@ def set_rev(doc_key: str, rev: str, path=None) -> None:
 def has_data(doc_key: str, path=None) -> bool:
     """本地是否已有该文档的表格数据（rev 跳过必须以此为前提）。"""
     path = init_db(path)
-    with closing(sqlite3.connect(path)) as conn, conn:
+    with closing(guard.connect(path)) as conn, conn:
         return conn.execute(
             "SELECT 1 FROM sheets WHERE doc_key=? AND skipped=0 LIMIT 1",
             (str(doc_key),)).fetchone() is not None
@@ -1075,7 +1075,7 @@ def tab_ids_for(doc_key: str, names: list | None, path=None) -> set | None:
         return None
     path = init_db(path)
     out: set = set()
-    with closing(sqlite3.connect(path)) as conn:
+    with closing(guard.connect(path)) as conn:
         for tab_id, tab_name in conn.execute(
                 "SELECT tab_id, tab_name FROM sheets WHERE doc_key=? AND skipped=0",
                 (str(doc_key),)):
@@ -1101,7 +1101,7 @@ def save_doc(result: dict, path=None, tab_ids: set | None = None, *,
     sheets = [s for s in result.get("sheets", [])
               if tab_ids is None or s["tab_id"] in tab_ids]
     stats = []
-    with closing(sqlite3.connect(path)) as conn, conn:
+    with closing(guard.connect(path)) as conn, conn:
         guard.configure(conn)
         conn.execute("BEGIN IMMEDIATE")
         guard.assert_ticket(conn, doc_key, expected_generation)
@@ -1202,7 +1202,7 @@ def save_doc(result: dict, path=None, tab_ids: set | None = None, *,
 def sheets_of(doc_key: str, path=None) -> list[dict]:
     """该文档的全部工作表（含被跳过的），按界面顺序返回。"""
     path = init_db(path)
-    with closing(sqlite3.connect(path)) as conn, conn:
+    with closing(guard.connect(path)) as conn, conn:
         rows = conn.execute(
             "SELECT tab_id, tab_name, kind, cols_json, n_rows, skipped, fetched_at "
             "FROM sheets WHERE doc_key=? ORDER BY rowid", (doc_key,)).fetchall()
@@ -1221,7 +1221,7 @@ def sheets_of(doc_key: str, path=None) -> list[dict]:
 def rows_page(doc_key: str, tab_id: str, offset: int = 0, limit: int = 200, path=None):
     """分页取行，返回 (rows[{row_no, values}], 总数)。"""
     path = init_db(path)
-    with closing(sqlite3.connect(path)) as conn:
+    with closing(guard.connect(path)) as conn:
         conn.execute("BEGIN")
         total = conn.execute(
             "SELECT COUNT(*) FROM rows WHERE doc_key=? AND tab_id=?",
@@ -1250,7 +1250,7 @@ def recent_changes(doc_key: str, limit: int = 100, tab_id: str | None = None,
         args.append(tab_id)
     sql += " ORDER BY id DESC LIMIT ?"
     args.append(limit)
-    with closing(sqlite3.connect(path)) as conn, conn:
+    with closing(guard.connect(path)) as conn, conn:
         rows = conn.execute(sql, args).fetchall()
     return [{"ts": r[0], "tab_name": r[1], "kind": r[2], "record_id": r[3], "summary": r[4]}
             for r in rows]
@@ -1259,7 +1259,7 @@ def recent_changes(doc_key: str, limit: int = 100, tab_id: str | None = None,
 def stats(doc_key: str, path=None) -> dict:
     """该文档的表格概览：表数 / 行数 / 最近同步时间。"""
     path = init_db(path)
-    with closing(sqlite3.connect(path)) as conn:
+    with closing(guard.connect(path)) as conn:
         conn.execute("BEGIN")
         total_sheets = conn.execute(
             "SELECT COUNT(*) FROM sheets WHERE doc_key=? AND skipped=0", (doc_key,)).fetchone()[0]
@@ -1273,7 +1273,7 @@ def stats(doc_key: str, path=None) -> dict:
 def clear_doc(doc_key: str, path=None) -> int:
     """删除该文档的全部表格数据与变更记录，返回删除的行数。"""
     path = init_db(path)
-    with closing(sqlite3.connect(path)) as conn, conn:
+    with closing(guard.connect(path)) as conn, conn:
         guard.configure(conn)
         conn.execute("BEGIN IMMEDIATE")
         n = conn.execute("SELECT COUNT(*) FROM rows WHERE doc_key=?", (doc_key,)).fetchone()[0]
@@ -1306,7 +1306,7 @@ def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
 
     # 一次短读事务物化所有表头/行；生成 ZIP 时已释放数据库连接。
     path = init_db(path)
-    with closing(sqlite3.connect(path)) as conn:
+    with closing(guard.connect(path)) as conn:
         conn.execute("BEGIN")
         sheet_rows = conn.execute(
             "SELECT tab_id,tab_name,cols_json FROM sheets WHERE doc_key=? AND skipped=0 ORDER BY rowid",

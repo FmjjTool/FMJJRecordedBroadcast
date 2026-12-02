@@ -27,6 +27,9 @@ import warnings
 _MAX_BYTES = 128 * 1024 * 1024
 _MAX_OUTPUT = 4096
 _MAX_HEADER = 1024
+MAX_RASTER_SIDE = 2048
+MAX_RASTER_PIXELS = 4_194_304
+MAX_RASTER_BYTES = MAX_RASTER_PIXELS * 4
 _FLAG = "--tcdoc-image-probe-worker"
 _SLOTS = threading.BoundedSemaphore(2)
 _QUARANTINED = []
@@ -73,6 +76,64 @@ def _json(data):
                           parse_constant=lambda _: (_ for _ in ()).throw(ImageProbeError("protocol")))
     except (UnicodeError, ValueError, RecursionError, OverflowError):
         raise ImageProbeError("protocol") from None
+
+
+def _request_policy(value):
+    if type(value) is not dict or "operation" not in value:
+        return _policy(value)
+    extra = {"operation", "raster_side", "raster_pixels", "raster_bytes"}
+    source = _policy({key: val for key, val in value.items() if key not in extra})
+    if (set(value) != set(source) | extra or value["operation"] != "raster"
+            or any(type(value[key]) is not int for key in extra - {"operation"})
+            or not 0 < value["raster_side"] <= MAX_RASTER_SIDE
+            or not 0 < value["raster_pixels"] <= MAX_RASTER_PIXELS
+            or not 4 <= value["raster_bytes"] <= MAX_RASTER_BYTES):
+        raise ImageProbeError("input")
+    return dict(value)
+
+
+def validate_raster(value):
+    """Validate the only pixel DTO accepted by desktop code; no codec is used."""
+    if (type(value) is not dict or set(value) != {"width", "height", "stride", "data"}
+            or any(type(value[key]) is not int for key in ("width", "height", "stride"))
+            or type(value["data"]) is not bytes
+            or not 0 < min(value["width"], value["height"])
+            <= max(value["width"], value["height"]) <= MAX_RASTER_SIDE
+            or value["width"] * value["height"] > MAX_RASTER_PIXELS
+            or value["stride"] != value["width"] * 4
+            or len(value["data"]) != value["stride"] * value["height"]
+            or len(value["data"]) > MAX_RASTER_BYTES):
+        raise ImageProbeError("protocol")
+    return value
+
+
+def _decode_raster(data, policy):
+    from PIL import Image
+    source = _decode_bytes(data, policy)
+    with Image.open(io.BytesIO(data), formats=tuple(_FORMATS)) as image:
+        image.seek(0)
+        # The allocation from compressed input remains inside the owned Job.
+        image = image.convert("RGBA")
+        side = policy["raster_side"]
+        pixels = min(policy["raster_pixels"], policy["raster_bytes"] // 4)
+        width, height = image.size
+        scale = min(1.0, side / width, side / height, math.sqrt(pixels / (width * height)))
+        shown = (max(1, int(width * scale)), max(1, int(height * scale)))
+        shown = (min(shown[0], pixels), min(shown[1], pixels))
+        if shown[0] * shown[1] > pixels:
+            shown = ((max(1, pixels // shown[1]), shown[1]) if shown[0] >= shown[1]
+                     else (shown[0], max(1, pixels // shown[0])))
+        if shown != image.size:
+            image = image.resize(shown, Image.Resampling.LANCZOS)
+        width, height = image.size
+        raw = image.tobytes("raw", "RGBA")
+    raster = {"width": width, "height": height, "stride": width * 4,
+              "length": len(raw), "mode": "RGBA"}
+    header = json.dumps({"ok": True, "image": source, "raster": raster},
+                        separators=(",", ":")).encode("ascii")
+    if len(header) > _MAX_OUTPUT or len(raw) > policy["raster_bytes"]:
+        raise ImageProbeError("protocol")
+    return struct.pack(">I", len(header)) + header + raw
 
 
 def _decode_bytes(data, policy):
@@ -124,13 +185,21 @@ def _decode_bytes(data, policy):
 
 def _decode_worker(channel, data, policy):
     try:
-        result = {"ok": True, "image": _decode_bytes(data, _policy(policy))}
+        policy = _request_policy(policy)
+        if policy.get("operation") == "raster":
+            channel.send_bytes(_decode_raster(data, policy))
+            channel.close()
+            return
+        result = {"ok": True, "image": _decode_bytes(data, policy)}
     except ImageProbeError as exc:
         result = {"ok": False, "reason": exc.reason}
     except BaseException:
         result = {"ok": False, "reason": "decode"}
     try:
-        channel.send_bytes(json.dumps(result, separators=(",", ":")).encode("ascii"))
+        encoded = json.dumps(result, separators=(",", ":")).encode("ascii")
+        if type(policy) is dict and policy.get("operation") == "raster":
+            encoded = struct.pack(">I", len(encoded)) + encoded
+        channel.send_bytes(encoded)
     finally:
         channel.close()
 
@@ -153,7 +222,7 @@ def worker_main() -> int:
         length = struct.unpack(">I", _read_exact(source, 4))[0]
         if not 0 < length <= _MAX_HEADER:
             raise ImageProbeError("protocol")
-        policy = _policy(_json(_read_exact(source, length)))
+        policy = _request_policy(_json(_read_exact(source, length)))
         data = _read_exact(source, policy["length"])
         if source.read(1):
             raise ImageProbeError("protocol")
@@ -170,7 +239,9 @@ def worker_main() -> int:
         child = None
         data = None
         # The supervising caller owns the absolute wall deadline and Job tree.
-        result = channel.recv_bytes(_MAX_OUTPUT)
+        limit = (_MAX_OUTPUT + 4 + policy["raster_bytes"]
+                 if policy.get("operation") == "raster" else _MAX_OUTPUT)
+        result = channel.recv_bytes(limit)
         decoder.join(1.0)
         if decoder.is_alive() or decoder.exitcode != 0:
             raise ImageProbeError("decode")
@@ -280,7 +351,8 @@ def _result(data, policy):
     if type(result) is not dict or type(result.get("ok")) is not bool:
         raise ImageProbeError("protocol")
     if result["ok"] is False:
-        if set(result) != {"ok", "reason"} or result["reason"] not in _REASONS:
+        if (set(result) != {"ok", "reason"} or type(result["reason"]) is not str
+                or result["reason"] not in _REASONS):
             raise ImageProbeError("protocol")
         raise ImageProbeError(result["reason"])
     image = result.get("image")
@@ -292,9 +364,42 @@ def _result(data, policy):
             or not 0 < min(image["width"], image["height"]) <= max(image["width"], image["height"]) <= policy["max_side"]
             or image["width"] * image["height"] > policy["max_pixels"]
             or not 0 < image["frames"] <= policy["max_frames"]
-            or not 0 < image["pixels"] <= policy["max_total_pixels"]):
+            or not max(image["width"] * image["height"], image["frames"])
+            <= image["pixels"] <= policy["max_total_pixels"]):
         raise ImageProbeError("protocol")
     return image
+
+
+def _raster_result(data, policy):
+    if len(data) < 4:
+        raise ImageProbeError("protocol")
+    length = struct.unpack(">I", data[:4])[0]
+    if not 0 < length <= _MAX_OUTPUT or len(data) < 4 + length:
+        raise ImageProbeError("protocol")
+    header = _json(data[4:4 + length])
+    if type(header) is not dict or type(header.get("ok")) is not bool:
+        raise ImageProbeError("protocol")
+    if header["ok"] is False:
+        if len(data) != 4 + length:
+            raise ImageProbeError("protocol")
+        return _result(data[4:], policy)
+    if set(header) != {"ok", "image", "raster"}:
+        raise ImageProbeError("protocol")
+    source = _result(json.dumps({"ok": True, "image": header["image"]},
+                                separators=(",", ":")).encode("ascii"), policy)
+    raster = header["raster"]
+    if (type(raster) is not dict
+            or set(raster) != {"width", "height", "stride", "length", "mode"}
+            or any(type(raster[key]) is not int for key in ("width", "height", "stride", "length"))
+            or raster["mode"] != "RGBA"
+            or not 0 < raster["width"] <= min(source["width"], policy["raster_side"])
+            or not 0 < raster["height"] <= min(source["height"], policy["raster_side"])
+            or raster["width"] * raster["height"] > policy["raster_pixels"]
+            or raster["length"] > policy["raster_bytes"]
+            or raster["length"] != len(data) - 4 - length):
+        raise ImageProbeError("protocol")
+    return validate_raster({"width": raster["width"], "height": raster["height"],
+                            "stride": raster["stride"], "data": data[4 + length:]})
 
 
 def probe_image(data: bytes, *, max_bytes=32 * 1024 * 1024, max_pixels=50_000_000,
@@ -306,6 +411,24 @@ def probe_image(data: bytes, *, max_bytes=32 * 1024 * 1024, max_pixels=50_000_00
     policy = _policy({"length": len(data), "max_bytes": max_bytes, "max_pixels": max_pixels,
                       "max_side": max_side, "max_frames": max_frames,
                       "max_total_pixels": max_total_pixels})
+    return _run_probe(data, policy, timeout, check)
+
+
+def raster_image(data: bytes, *, max_bytes=32 * 1024 * 1024, max_pixels=50_000_000,
+                 max_side=32768, max_frames=256, max_total_pixels=200_000_000,
+                 raster_side=MAX_RASTER_SIDE, raster_pixels=MAX_RASTER_PIXELS,
+                 raster_bytes=MAX_RASTER_BYTES, timeout=10.0, check=None) -> dict:
+    """Return bounded fixed-layout RGBA, never a compressed image for Qt."""
+    if type(data) is not bytes or not data:
+        raise ImageProbeError("size")
+    policy = _request_policy({"length": len(data), "max_bytes": max_bytes,
+        "max_pixels": max_pixels, "max_side": max_side, "max_frames": max_frames,
+        "max_total_pixels": max_total_pixels, "operation": "raster",
+        "raster_side": raster_side, "raster_pixels": raster_pixels, "raster_bytes": raster_bytes})
+    return _run_probe(data, policy, timeout, check)
+
+
+def _run_probe(data, policy, timeout, check):
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 30:
         raise ImageProbeError("input")
     deadline = time.monotonic() + timeout
@@ -320,13 +443,15 @@ def probe_image(data: bytes, *, max_bytes=32 * 1024 * 1024, max_pixels=50_000_00
     process = job = None
     threads, output = [], bytearray()
     done, fault, overflow = threading.Event(), threading.Event(), threading.Event()
+    output_limit = (_MAX_OUTPUT + 4 + policy["raster_bytes"]
+                    if policy.get("operation") == "raster" else _MAX_OUTPUT)
     def read_output():
         try:
             while True:
                 chunk = process.stdout.read(1024)
                 if not chunk:
                     break
-                if len(chunk) > _MAX_OUTPUT - len(output):
+                if len(chunk) > output_limit - len(output):
                     overflow.set()
                 elif not overflow.is_set():
                     output.extend(chunk)
@@ -373,7 +498,9 @@ def probe_image(data: bytes, *, max_bytes=32 * 1024 * 1024, max_pixels=50_000_00
         checkpoint()
         if process.returncode != 0 or fault.is_set() or overflow.is_set():
             raise ImageProbeError("decode")
-        return _result(bytes(output), policy)
+        encoded = bytes(output)
+        return (_raster_result(encoded, policy) if policy.get("operation") == "raster"
+                else _result(encoded, policy))
     finally:
         until = time.monotonic() + 2.0
         cleaned = True

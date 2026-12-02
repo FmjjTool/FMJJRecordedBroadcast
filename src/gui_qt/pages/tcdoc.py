@@ -45,6 +45,8 @@ from gui_qt.skeleton import LoadingSkeleton
 from toolbox import tcdoc as tc_engine
 from toolbox.tcdoc import config as tc_cfg, storage, tables
 from toolbox.tcdoc import preview_content, table_preview
+from toolbox.tcdoc.preview_images import PreviewBatch, body_resources
+from gui_qt.tcdoc_image_resources import RasterTextBrowser
 
 DAILY_COLS = [("采集时间", 170), ("浏览量", 110), ("浏览增量", 110),
               ("成员数", 110), ("成员增量", 110), ("已查看人数", 110)]
@@ -147,6 +149,10 @@ class _DocPreviewPanel(QWidget):
         self._preview_width = 0
         self._image_sizes: dict[str, tuple[int, int]] = {}
         self._resizing_images = False
+        self._preview_state = {"batch": None}
+        preview_state = self._preview_state
+        self.destroyed.connect(lambda *_: preview_state["batch"].cancel()
+                               if preview_state["batch"] is not None else None)
 
         v = QVBoxLayout(self)
         v.setContentsMargins(6, 8, 6, 6)
@@ -193,7 +199,7 @@ class _DocPreviewPanel(QWidget):
         self.progress.hide()
         v.addWidget(self.progress)
 
-        self.text_view = QTextBrowser()
+        self.text_view = RasterTextBrowser()
         self.text_view.setReadOnly(True)
         self.text_view.setOpenLinks(False)
         self.text_view.setOpenExternalLinks(False)
@@ -224,6 +230,9 @@ class _DocPreviewPanel(QWidget):
         if same and (self._pages or self._loading):
             self._doc = dict(doc)
             return
+        previous = getattr(self, "_preview_batch", None)
+        if previous is not None:
+            previous.cancel()
         self._cancel_fetch.set()
         self.cancel_btn.hide()
         self.progress.hide()
@@ -458,23 +467,53 @@ class _DocPreviewPanel(QWidget):
         if not self._pages:
             return
         pages = self._visible_pages()
+        previous = getattr(self, "_preview_batch", None)
+        if previous is not None:
+            previous.cancel()
+        batch = self._preview_batch = PreviewBatch()
+        self._preview_state["batch"] = batch
+        doc_key = (self._doc or {}).get("key")
         self._image_sizes = {}
-        for page in pages:
-            for image in page.get("images") or []:
-                try:
-                    uri = preview_content.local_image_path(image).as_uri()
-                except (OSError, ValueError):
-                    continue
-                width = max(1, int(image.get("width") or 780))
-                height = max(1, int(image.get("height") or width))
-                self._image_sizes[uri] = (width, height)
         scrollbar = self.text_view.verticalScrollBar()
         fraction = scrollbar.value() / max(1, scrollbar.maximum())
         self._preview_width = max(80, self.text_view.viewport().width() - 24)
+        self.text_view.clear()
         self.text_view.setHtml(preview_content.html_for_pages(
-            pages, max_width=self._preview_width))
+            pages, max_width=self._preview_width, resources={}))
         if preserve_scroll:
             scrollbar.setValue(round(fraction * scrollbar.maximum()))
+
+        def work():
+            return body_resources(pages, batch)
+
+        def done(pixels, error):
+            if (getattr(self, "_preview_batch", None) is not batch
+                    or batch.cancelled.is_set() or doc_key != (self._doc or {}).get("key")):
+                return
+            fraction = scrollbar.value() / max(1, scrollbar.maximum())
+            self.text_view.begin_pixels(batch)
+            resources = {}
+            for (page_index, image_index), value in (pixels or {}).items():
+                url = f"tcdoc-preview:/{batch.identity}/{page_index}/{image_index}"
+                try:
+                    resources[(page_index, image_index)] = self.text_view.add_pixels(url, value)
+                    item = resources[(page_index, image_index)]
+                    self._image_sizes[url] = (item["width"], item["height"])
+                except (ValueError, RuntimeError):
+                    continue
+            self.text_view.setHtml(preview_content.html_for_pages(
+                pages, max_width=self._preview_width, resources=resources))
+            scrollbar.setValue(round(fraction * scrollbar.maximum()))
+
+        run_bg(work, done, owner=self._page_owner)
+
+    def closeEvent(self, event):
+        batch = self._preview_state["batch"]
+        if batch is not None:
+            batch.cancel()
+        self._resize_timer.stop()
+        self.text_view.clear()
+        super().closeEvent(event)
 
     def _resize_preview_images(self):
         """只调整现有图片尺寸；重建全文会反复触发滚动条显隐并打断阅读。"""
@@ -519,13 +558,13 @@ class _DocPreviewPanel(QWidget):
             self._resizing_images = False
 
     def _open_body_image(self, url):
-        for page in self._visible_pages():
-            for image in page.get("images") or []:
+        for page_index, page in enumerate(self._visible_pages()):
+            for image_index, image in enumerate(page.get("images") or []):
                 try:
                     path = preview_content.local_image_path(image)
                 except (OSError, ValueError):
                     continue
-                if url == QUrl.fromLocalFile(str(path)):
+                if url == QUrl(f"tcdoc-original:/{page_index}/{image_index}"):
                     QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
                     return
 

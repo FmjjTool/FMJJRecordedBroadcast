@@ -66,7 +66,7 @@ def init_db(path=None) -> Path:
     _check_active()
     path = guard.checked_path(path or db_path())
     path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path)) as conn:
+    with closing(guard.connect(path)) as conn:
         guard.initialize(conn, path, _SCHEMA + guard.CAPTURE_SCHEMA, version=2,
             legacy=(_SCHEMA, *_legacy_schemas()),
             suffix=".pre-sec17-body-images.bak", meta_version=True)
@@ -78,7 +78,7 @@ def init_db(path=None) -> Path:
 @guard.serialized(db_path, 1)
 def capture_ticket(doc_key: str, path=None) -> int:
     path = init_db(path)
-    with closing(sqlite3.connect(path)) as conn, conn:
+    with closing(guard.connect(path)) as conn, conn:
         guard.configure(conn)
         conn.execute("BEGIN IMMEDIATE")
         ticket = guard.issue_ticket(conn, doc_key)
@@ -177,7 +177,7 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
     stats = {"pages": len(pages), "chars": len(text or ""),
              "added": 0, "updated": 0, "removed": 0, "skipped": 0,
              "complete": bool(complete)}
-    with closing(sqlite3.connect(path)) as conn, conn:
+    with closing(guard.connect(path)) as conn, conn:
         _check_active()
         guard.configure(conn)
         conn.execute("BEGIN IMMEDIATE")
@@ -375,7 +375,7 @@ def export_snapshot(doc: dict, text: str, path=None) -> Path:
 def pages_of(doc_key: str, path=None) -> list[dict]:
     """该文档本地存档的全部页面（按侧栏顺序）。"""
     path = init_db(path)
-    with closing(sqlite3.connect(path)) as conn:
+    with closing(guard.connect(path)) as conn:
         conn.execute("BEGIN")
         rows = conn.execute(
             "SELECT page_id, title, level, page_order, page_url, content, fetched_at "
@@ -390,7 +390,7 @@ def pages_of(doc_key: str, path=None) -> list[dict]:
 def recent_changes(doc_key: str, limit: int = 100, path=None) -> list[dict]:
     """最近的正文变更（新增 / 修改 / 删除）。"""
     path = init_db(path)
-    with closing(sqlite3.connect(path)) as conn:
+    with closing(guard.connect(path)) as conn:
         rows = conn.execute(
             "SELECT ts, page_title, kind, page_id, summary FROM page_changes "
             "WHERE doc_key=? ORDER BY id DESC LIMIT ?", (doc_key, limit)).fetchall()
@@ -400,7 +400,7 @@ def recent_changes(doc_key: str, limit: int = 100, path=None) -> list[dict]:
 
 def stats(doc_key: str, path=None) -> dict:
     path = init_db(path)
-    with closing(sqlite3.connect(path)) as conn:
+    with closing(guard.connect(path)) as conn:
         conn.execute("BEGIN")
         n_pages, n_chars = conn.execute(
             "SELECT COUNT(*), COALESCE(SUM(LENGTH(content)),0) FROM pages WHERE doc_key=?",
@@ -413,7 +413,7 @@ def stats(doc_key: str, path=None) -> dict:
 def clear_doc(doc_key: str, path=None) -> int:
     """删除该文档的全部正文存档与变更记录，返回删除的页数。"""
     path = init_db(path)
-    with closing(sqlite3.connect(path)) as conn:
+    with closing(guard.connect(path)) as conn:
         guard.configure(conn)
         conn.execute("BEGIN IMMEDIATE")
         n = conn.execute("SELECT COUNT(*) FROM pages WHERE doc_key=?", (doc_key,)).fetchone()[0]

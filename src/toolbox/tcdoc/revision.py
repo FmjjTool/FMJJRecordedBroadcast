@@ -159,7 +159,7 @@ def _connection(path, *, write=False):
     try:
         _check_active()
         path = _output_path(path)
-        conn = sqlite3.connect(path)
+        conn = guard.connect(path)
         _check_active()
         _sql(conn, "PRAGMA busy_timeout=10000")
         _sql(conn, "PRAGMA synchronous=FULL")
