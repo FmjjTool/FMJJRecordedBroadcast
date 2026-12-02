@@ -570,24 +570,53 @@ class WeiboParser(PlatformBase):
     def _get_visitor_cookie(self) -> str:
         """自动获取微博访客通行证（SUB/SUBP），无需用户登录"""
         try:
-            resp = httpx.get(
+            max_bytes = 64 * 1024
+            with httpx.stream(
+                "GET",
                 "https://visitor.passport.weibo.cn/visitor/genvisitor2",
                 params={"cb": "visitor_callback", "from": "weibo", "tid": "",
                         "return_url": "https://m.weibo.cn/"},
                 headers={"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15"},
-                timeout=10, follow_redirects=True,
-            )
-            text = resp.text
-            m = re.search(r'visitor_callback\((.*)\)', text, re.DOTALL)
-            if m:
-                data = json.loads(m.group(1))
-                sub = data.get("data", {}).get("sub", "")
-                subp = data.get("data", {}).get("subp", "")
-                if sub:
-                    print("[微博] 访客通行证已获取")
-                    return f"SUB={sub}; SUBP={subp}"
+                timeout=10, follow_redirects=False,
+            ) as resp:
+                if not 200 <= resp.status_code < 300:
+                    return ""
+                media_type = resp.headers.get("content-type", "").partition(";")[0].strip().lower()
+                if media_type not in {"application/javascript", "text/javascript",
+                                      "application/json", "text/plain"}:
+                    return ""
+                content_length = resp.headers.get("content-length", "").strip()
+                if content_length:
+                    if not content_length.isascii() or not content_length.isdigit() or int(content_length) > max_bytes:
+                        return ""
+                body = bytearray()
+                for chunk in resp.iter_bytes(chunk_size=8192):
+                    if not chunk:
+                        continue
+                    body.extend(chunk)
+                    if len(body) > max_bytes:
+                        return ""
+            text = bytes(body).decode("utf-8", errors="strict")
+            match = re.fullmatch(r"\s*visitor_callback\((.*)\)\s*;?\s*", text, re.DOTALL)
+            if not match:
+                return ""
+            document = json.loads(match.group(1))
+            data = document.get("data") if isinstance(document, dict) else None
+            if not isinstance(data, dict):
+                return ""
+            sub = data.get("sub")
+            subp = data.get("subp", "")
+            if subp is None:
+                subp = ""
+            cookie_value_re = re.compile(r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]{1,4096}\Z")
+            if not isinstance(sub, str) or not cookie_value_re.fullmatch(sub):
+                return ""
+            if not isinstance(subp, str) or (subp and not cookie_value_re.fullmatch(subp)):
+                return ""
+            print("[微博] 访客通行证已获取")
+            return f"SUB={sub}; SUBP={subp}"
         except Exception as e:
-            print(f"[微博] 访客通行证获取失败: {e}")
+            print(f"[微博] 访客通行证获取失败: {type(e).__name__}")
         return ""
 
     def _fetch_http_page(self, uid: str, count: int = 10, extra_headers: dict = None) -> list:

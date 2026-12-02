@@ -3,10 +3,75 @@ import json
 import re
 
 from ..config import WEIBO_UID, MOBILE_USER_AGENT
+from ._http_safety import (
+    MAX_PROFILE_HTML_BYTES,
+    MAX_PROFILE_JSON_BYTES,
+    ResponseValidationError,
+    parse_json_document,
+    parse_json_response,
+    read_bounded_text_response,
+)
 from toolbox.browser import launch as pw_launch
 
 PC_USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                  "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
+_MAX_VISITOR_RESPONSE_BYTES = 256 * 1024
+_MAX_COOKIE_CHARS = 16_384
+_UID_RE = re.compile(r"[0-9]{1,20}\Z")
+_VISITOR_JSONP_RE = re.compile(
+    r"\s*gen_callback\s*\(\s*(\{.*\})\s*\)\s*;?\s*\Z",
+    re.DOTALL,
+)
+_VISITOR_TID_RE = re.compile(r"[^\x00-\x20\x7f]{1,1024}\Z")
+
+
+def _validate_uid(uid: object) -> str:
+    if type(uid) is bool:
+        raise ResponseValidationError("微博用户标识无效")
+    if type(uid) is int:
+        if uid < 0 or uid > 99_999_999_999_999_999_999:
+            raise ResponseValidationError("微博用户标识无效")
+    elif type(uid) is not str:
+        raise ResponseValidationError("微博用户标识无效")
+    value = str(uid).strip()
+    if not _UID_RE.fullmatch(value):
+        raise ResponseValidationError("微博用户标识无效")
+    return value
+
+
+def _validate_cookie(cookie: object) -> str:
+    if cookie is None:
+        return ""
+    if type(cookie) is not str:
+        raise ResponseValidationError("微博登录状态不可用")
+    if not cookie:
+        return ""
+    if (len(cookie) > _MAX_COOKIE_CHARS or "\r" in cookie or "\n" in cookie):
+        raise ResponseValidationError("微博登录状态不可用")
+    return cookie
+
+
+def _close_response(response) -> None:
+    if response is not None:
+        try:
+            response.close()
+        except Exception:
+            pass
+
+
+def _read_visitor_jsonp(response) -> dict:
+    body = read_bounded_text_response(
+        response,
+        _MAX_VISITOR_RESPONSE_BYTES,
+        allowed_media_types=(
+            "application/javascript", "text/javascript",
+            "application/json", "text/plain",
+        ),
+    )
+    match = _VISITOR_JSONP_RE.fullmatch(body)
+    if not match:
+        raise ResponseValidationError("微博访客响应结构无效")
+    return parse_json_document(match.group(1))
 
 
 def _parse_num(s: object) -> int | None:
@@ -85,6 +150,12 @@ def _precise_counts(uid: str, cookie: str = "") -> dict:
     """
     import requests
 
+    try:
+        uid = _validate_uid(uid)
+        cookie = _validate_cookie(cookie)
+    except ResponseValidationError:
+        return {}
+
     with requests.Session() as s:
         s.headers.update({"User-Agent": PC_USER_AGENT})
         if cookie:
@@ -98,35 +169,65 @@ def _precise_counts(uid: str, cookie: str = "") -> dict:
                                             "fonts": "undefined",
                                             "screenInfo": "1920*1080*24",
                                             "plugins": ""})},
-                    timeout=15)
-                m = re.search(r"\((\{.*\})\)\s*;?\s*$", rv.text, re.S)
-                tid = ((json.loads(m.group(1)).get("data") or {}).get("tid") or "") if m else ""
-                if not tid:
+                    timeout=15, allow_redirects=False, stream=True)
+                try:
+                    document = _read_visitor_jsonp(rv)
+                finally:
+                    _close_response(rv)
+                data = document.get("data")
+                tid = data.get("tid") if isinstance(data, dict) else None
+                if (not isinstance(tid, str) or not _VISITOR_TID_RE.fullmatch(tid)):
                     return {}
-                s.get(f"https://passport.weibo.com/visitor/visitor?a=incarnate&t={tid}"
-                      f"&w=2&c=095&gc=&cb=cross_domain&from=weibo&_rand=0.123",
-                      timeout=15)
+                incarnation = s.get(
+                    "https://passport.weibo.com/visitor/visitor",
+                    params={"a": "incarnate", "t": tid, "w": "2", "c": "095",
+                            "gc": "", "cb": "cross_domain", "from": "weibo",
+                            "_rand": "0.123"},
+                    timeout=15, allow_redirects=False, stream=True,
+                )
+                try:
+                    read_bounded_text_response(
+                        incarnation,
+                        MAX_PROFILE_HTML_BYTES,
+                        allowed_media_types=(
+                            "text/html", "application/xhtml+xml", "application/json",
+                            "application/javascript", "text/javascript", "text/plain",
+                        ),
+                    )
+                finally:
+                    _close_response(incarnation)
             except Exception:
                 return {}
         try:
             r = s.get(f"https://weibo.com/ajax/profile/info?uid={uid}",
                       headers={"Referer": f"https://weibo.com/u/{uid}/",
                                "X-Requested-With": "XMLHttpRequest"},
-                      timeout=15)
-            user = ((r.json().get("data") or {}).get("user")) or {}
+                      timeout=15, allow_redirects=False, stream=True)
+            try:
+                document = parse_json_response(r, max_bytes=MAX_PROFILE_JSON_BYTES)
+            finally:
+                _close_response(r)
+            data = document.get("data")
+            if not isinstance(data, dict):
+                return {}
+            user = data.get("user")
+            if not isinstance(user, dict):
+                return {}
             out = {}
-            if isinstance(user.get("followers_count"), int):
+            if type(user.get("followers_count")) is int and user["followers_count"] >= 0:
                 out["fans"] = user["followers_count"]
                 # PC 端是精确整数：来源标记同步更新，后续才能与上次记录比较。
                 out["fans_source"] = "pc:exact"
                 out["fans_approximate"] = False
-            if isinstance(user.get("friends_count"), int):
+            if type(user.get("friends_count")) is int and user["friends_count"] >= 0:
                 out["following"] = user["friends_count"]
-            if isinstance(user.get("statuses_count"), int):
+            if type(user.get("statuses_count")) is int and user["statuses_count"] >= 0:
                 out["weibo_count"] = user["statuses_count"]
             # 获赞数（m端接口无此字段）：status_total_counter.like_cnt，
             # 格式化字符串如 "6,138,945"
             stc = user.get("status_total_counter") or {}
+            if not isinstance(stc, dict):
+                stc = {}
             likes = _parse_num(stc.get("like_cnt"))
             if likes is not None:
                 out["likes"] = likes
@@ -161,6 +262,10 @@ def _sync_collect(uid=None) -> dict:
     游客成功时不读取已存 Cookie；HTTP 全部失败后才启动浏览器。
     """
     try:
+        uid = _validate_uid(WEIBO_UID if uid is None else uid)
+    except ResponseValidationError:
+        return {"platform": "weibo", "error": "微博用户标识无效"}
+    try:
         r = _http_collect(uid, cookie="")
         if not r.get("error"):
             return r
@@ -193,7 +298,11 @@ def _sync_collect(uid=None) -> dict:
 def _http_collect(uid=None, cookie: str = "") -> dict:
     import requests
 
-    uid = uid or WEIBO_UID
+    try:
+        uid = _validate_uid(WEIBO_UID if uid is None else uid)
+        cookie = _validate_cookie(cookie)
+    except ResponseValidationError as exc:
+        return {"platform": "weibo", "error": str(exc)}
     headers = {
         "User-Agent": MOBILE_USER_AGENT,
         "Referer": f"https://m.weibo.cn/u/{uid}/",
@@ -208,10 +317,21 @@ def _http_collect(uid=None, cookie: str = "") -> dict:
             s.headers["Cookie"] = cookie
         else:
             # 首页票据有时已足够；被拒时再补 SUB/SUBP，避免直接启动浏览器。
+            response = None
             try:
-                s.get("https://m.weibo.cn/", timeout=15)
+                response = s.get(
+                    "https://m.weibo.cn/", timeout=15,
+                    allow_redirects=False, stream=True,
+                )
+                read_bounded_text_response(
+                    response,
+                    MAX_PROFILE_HTML_BYTES,
+                    allowed_media_types=("text/html", "application/xhtml+xml"),
+                )
             except Exception:
                 pass
+            finally:
+                _close_response(response)
 
         for attempt in range(1 if cookie else 2):
             if attempt:
@@ -222,21 +342,32 @@ def _http_collect(uid=None, cookie: str = "") -> dict:
                     visitor_cookie = ""
                 if not visitor_cookie:
                     break
-                s.headers["Cookie"] = visitor_cookie
+                try:
+                    s.headers["Cookie"] = _validate_cookie(visitor_cookie)
+                except ResponseValidationError:
+                    break
+            response = None
             try:
-                response = s.get(url, timeout=15)
-                response.raise_for_status()
-                data = response.json()
-                if not isinstance(data, dict) or data.get("ok") != 1:
+                response = s.get(
+                    url, timeout=15, allow_redirects=False, stream=True,
+                )
+                data = parse_json_response(response, max_bytes=MAX_PROFILE_JSON_BYTES)
+                if type(data.get("ok")) is not int or data.get("ok") != 1:
                     error = "接口拒绝访问，请在 Cookie 管理中登录微博后重试"
                     continue
-                user = (data.get("data") or {}).get("userInfo")
+                payload = data.get("data")
+                user = payload.get("userInfo") if isinstance(payload, dict) else None
                 if isinstance(user, dict) and user:
                     ui = user
                     break
                 error = "no user data from API"
             except Exception as exc:
-                error = f"微博资料接口请求失败：{exc}"
+                if isinstance(exc, ResponseValidationError):
+                    error = "微博资料接口响应异常或已变化"
+                else:
+                    error = f"微博资料接口请求失败（{type(exc).__name__}）"
+            finally:
+                _close_response(response)
     if not ui:
         return {"platform": "weibo", "error": error}
 
@@ -256,7 +387,10 @@ def _playwright_collect(uid=None) -> dict:
 
     from ..config import PLAYWRIGHT_TIMEOUT
 
-    uid = uid or WEIBO_UID
+    try:
+        uid = _validate_uid(WEIBO_UID if uid is None else uid)
+    except ResponseValidationError:
+        return {"platform": "weibo", "error": "微博用户标识无效"}
     user_url = f"https://m.weibo.cn/u/{uid}"
     with sync_playwright() as pw:
         browser = pw_launch(
@@ -320,5 +454,5 @@ def _playwright_collect(uid=None) -> dict:
 async def collect(uid=None) -> dict:
     try:
         return await asyncio.to_thread(_sync_collect, uid)
-    except Exception as e:
-        return {"platform": "weibo", "error": str(e)}
+    except Exception:
+        return {"platform": "weibo", "error": "微博数据暂时不可用，请稍后重试"}
