@@ -13,7 +13,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import revision, storage, storage_guard
+from . import metrics_generations as metrics_store, storage, storage_guard
 
 HEADER_BG = "2F5597"
 CST = timezone(timedelta(hours=8))
@@ -47,18 +47,27 @@ def _style_header(ws, columns: list[tuple[str, int]]) -> None:
     ws.freeze_panes = "A2"
 
 
-def build_report(db_path: Path, xlsx_path: Path, doc_key: str, doc_name: str = "") -> Path:
-    """按数据库内容重建报表（保证与库里一致，可反复调用）。"""
-    with storage_guard.workflow_gate(db_path):
-        return _build_report(db_path, xlsx_path, doc_key, doc_name)
+def build_report(doc_key: str, xlsx_path: Path, doc_name: str = "") -> Path:
+    """Build only inside the sealed single-doc workspace, before publication."""
+    work = metrics_store._workspace(doc_key)
+    if Path(xlsx_path).absolute() != work.path / metrics_store.FILES[2]:
+        raise metrics_store._error()
+    return _build_report(xlsx_path, doc_key, doc_name)
 
 
-def _build_report(db_path: Path, xlsx_path: Path, doc_key: str, doc_name: str) -> Path:
+def _build_report(xlsx_path: Path, doc_key: str, doc_name: str) -> Path:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Font, Side
 
     xlsx_path = Path(xlsx_path)
-    daily, snaps, browsers = storage.report_snapshot(db_path, doc_key)
+    daily, snaps, browsers = storage.report_snapshot(doc_key)
+    storage._preflight(len(daily) * 7 + len(snaps) * 5 + len(browsers) * 5 + 17, 1)
+    budget = metrics_store._scope()._render_budget
+
+    def charge(value):
+        budget.step()
+        if type(value) is str:
+            budget.charge(len(value.encode("utf-8")))
 
     thin = Side(style="thin", color="D0D7E5")
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
@@ -77,6 +86,7 @@ def _build_report(db_path: Path, xlsx_path: Path, doc_key: str, doc_name: str) -
         values = [row["date"], row["ts"], row["views"], row["views_delta"],
                   row["members"], row["members_delta"], row["readers"]]
         for c, value in enumerate(values, start=1):
+            charge(value)
             cell = ws.cell(row=r, column=c, value=value)
             if type(value) is str:
                 cell.data_type = "s"
@@ -95,6 +105,7 @@ def _build_report(db_path: Path, xlsx_path: Path, doc_key: str, doc_name: str) -
         values = [row["ts"], row["views"], row["members"],
                   "成功" if row["ok"] else "失败", row["message"] or ""]
         for c, value in enumerate(values, start=1):
+            charge(value)
             cell = ws2.cell(row=r, column=c, value=value)
             if type(value) is str:
                 cell.data_type = "s"
@@ -111,6 +122,7 @@ def _build_report(db_path: Path, xlsx_path: Path, doc_key: str, doc_name: str) -
                       UID_SOURCE.get(row["uid_source"], ""), row["uid"],
                       row["first_seen"] or ""]
             for c, value in enumerate(values, start=1):
+                charge(value)
                 cell = ws3.cell(row=r, column=c, value=value)
                 if type(value) is str:
                     cell.data_type = "s"
@@ -118,5 +130,5 @@ def _build_report(db_path: Path, xlsx_path: Path, doc_key: str, doc_name: str) -
                 cell.alignment = center
         ws3.auto_filter.ref = f"A1:E{max(len(browsers) + 1, 2)}"
 
-    revision._save_workbook(wb, xlsx_path)
+    metrics_store.save_workbook(wb, xlsx_path)
     return xlsx_path

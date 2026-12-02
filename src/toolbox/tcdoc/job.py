@@ -3,7 +3,7 @@
 链路：读文档清单 → 纯 HTTP 采集（指标 + 表格）→ 落库 → 生成各自 Excel → 写日志。
 登录、正文预览、诊断仍走 Playwright；浏览量和表格同步不再启动浏览器。
 
-首次调用时只导入旧版独立工具的历史数据，历史曲线保持连续。
+指标只写已验证账户的完整采集代；旧版独立库不自动导入或归属账户。
 旧登录快照不复制、不补登记，授权只由统一管理器当前有效凭据决定。
 """
 
@@ -17,7 +17,7 @@ from pathlib import Path
 from toolbox import output_privacy
 
 from . import (browse, config as cfg_mod, http_api, images, members, report,
-               job_runtime, resource_guard, revision, schedule_settings, session, storage, storage_guard, tables)
+               job_runtime, metrics_generations as metrics_store, resource_guard, revision, schedule_settings, session, storage, storage_guard, tables)
 
 LOG_MAX_BYTES = 2 * 1024 * 1024
 PARALLEL_WORKERS = 2   # 定时任务并发路数（历史/表格混合，HTTP 请求）
@@ -58,31 +58,13 @@ def log(message: str) -> None:
 # ==================== 首次就绪：导旧数据 + 建库 ====================
 
 def _migrate_legacy_once() -> str:
-    """旧版数据导入（只跑一次）。返回给用户看的说明，无动作时返回空串。"""
-    if cfg_mod.load_cfg().get("tcdoc_legacy_migrated"):
-        return ""
-    legacy = cfg_mod.find_legacy_dir()
-    messages: list[str] = []
-    if legacy is not None:
-        history = cfg_mod.legacy_db(legacy)
-        daily_n, snap_n = storage.import_legacy(history, cfg_mod.db_path())
-        if daily_n:
-            # 并入旧行后，新旧行之间的增量要按时间顺序重算（否则增量是导入时的旧口径）
-            db = cfg_mod.db_path()
-            for doc in cfg_mod.load_docs():
-                storage.refresh_deltas(db, doc["key"])
-            messages.append(f"已导入旧版历史记录 {daily_n} 条")
-    cfg_mod.save_cfg(tcdoc_legacy_migrated=True)
-    if messages:
-        log("旧版数据导入：" + "；".join(messages))
-    return "；".join(messages)
+    """Legacy roots remain unbound; collection never adopts or marks them."""
+    return ""
 
 
 def ensure_ready() -> str:
-    """建库 + 一次性旧数据导入，返回迁移说明（可能为空串）。"""
-    storage.init_db(cfg_mod.db_path())
-    note = _migrate_legacy_once()
-    return note
+    """Compatibility no-op: opening pages/tables must not create metrics data."""
+    return ""
 
 
 # ==================== 采集 ====================
@@ -103,105 +85,33 @@ def _identity_call(func, *args, **kwargs):
 
 @http_api.job_identity
 @job_runtime.supervised("collect_all")
-def collect_all(on_status=None) -> list[dict]:
-    """采集全部文档的浏览/成员历史并落库 / 出报表；表格数据单独同步。
-
-    手动入口会额外拉取「已查看」浏览人明细（昵称 + 最近浏览时间），
-    只在这里执行，不进每日定时任务（浏览记录重翻页，耗时约 5 秒/千条）。
-    """
-    _identity_call(ensure_ready)
-    docs = _identity_call(cfg_mod.load_docs)
-    if not docs:
-        raise RuntimeError("尚未配置任何腾讯文档，请先在「文档管理」里添加")
-
-    log(f"开始采集历史记录，共 {len(docs)} 个文档（纯 HTTP）")
-    results = _identity_call(http_api.collect_metrics, docs, on_status=on_status)
-    browse_map = _collect_browse(docs, results, on_status)
-    return _store_history_results(results, browse_map)
+def collect_all(*, docs=None, on_status=None) -> list[dict]:
+    """Sample the fixed ordered request batch, then publish complete packages."""
+    selected = metrics_store.normalize_docs(_identity_call(cfg_mod.load_docs) if docs is None else docs)
+    log(f"开始采集历史记录，共 {len(selected)} 个文档（纯 HTTP）")
+    samples = [_identity_call(metrics_store.collect_sample, doc,
+                 include_browsers=True, on_status=on_status) for doc in selected]
+    return _store_history_results(samples)
 
 
-def _collect_browse(docs: list[dict], results: list[dict], on_status=None) -> dict[str, dict]:
-    """逐文档拉浏览人明细；失败只记录，不影响浏览量 / 成员数采集。"""
-    ok_keys = {str(item.get("doc_key") or "") for item in results if item.get("ok")}
-    by_key = {str(item.get("doc_key") or ""): item for item in results}
-    out: dict[str, dict] = {}
-    for doc in docs:
-        key = str(doc.get("key") or tables.doc_key_of(doc.get("url")) or "")
-        if key not in ok_keys:
-            continue
-        try:
-            out[key] = _identity_call(browse.collect, doc, on_status=on_status)
-        except http_api.SessionStopped:
-            raise
-        except Exception as exc:  # noqa: BLE001 - 浏览记录失败不阻断指标采集
-            item = by_key.get(key)
-            if item is not None:
-                item["browse_error"] = str(exc)
-            log(f"[{doc.get('name')}] 浏览记录采集失败：{exc}")
+def _collect_browse(*args, **kwargs):
+    """Unsealed raw browse maps cannot acquire metrics write authority."""
+    raise metrics_store._error()
+
+
+def _store_history_results(samples) -> list[dict]:
+    """Only owner-issued samples; publication errors stop with prior currents kept."""
     http_api.check_job_identity()
-    return out
-
-
-def _store_history_results(results: list[dict],
-                           browse_map: dict[str, dict] | None = None) -> list[dict]:
-    """把历史采集结果落库并出报表；调用方保证在主线程/单线程执行。"""
-    http_api.check_job_identity()
-    browse_map = browse_map or {}
-    db = cfg_mod.db_path()
     ts, day = storage.now_str(), storage.today_str()
-    for item in results:
-        if not item.get("ok"):
-            _identity_call(storage.add_snapshot, db, item["doc_key"], ts, None, None, None,
-                                 False, item.get("error", ""))
-            item["date"] = day
-            log(f"[{item['name']}] 采集失败：{item.get('error') or '未知错误'}")
-            continue
-
-        browse_info = browse_map.get(str(item.get("doc_key") or ""))
-        if browse_info is not None:
-            try:
-                stats = _identity_call(storage.save_browsers, db, item["doc_key"],
-                                              browse_info.get("rows") or [], ts)
-                item["browse"] = stats
-                log(f"[{item['name']}] 浏览记录：{stats['total']} 人"
-                    f"（新增 {stats['added']}，更新 {stats['updated']}）")
-            except http_api.SessionStopped:
-                raise
-            except Exception as exc:  # noqa: BLE001 - 浏览人入库失败不影响报表主体
-                item["browse_error"] = f"浏览记录入库失败：{exc}"
-                log(f"[{item['name']}] {item['browse_error']}")
-
-        note = ""
-        if item.get("views") is None and "未读取到浏览量" in (item.get("source") or ""):
-            note = item["source"]
-        _identity_call(storage.add_snapshot, db, item["doc_key"], ts, item["views"], item["members"],
-                             item.get("readers"), True, note)
-        _identity_call(storage.append_daily, db, item["doc_key"], ts, day,
-                             item["views"], item["members"], item.get("readers"))
-        item["date"] = day
-        try:
-            out = _identity_call(report.build_report, db, cfg_mod.report_file(item),
-                                      item["doc_key"], item["name"])
-            item["report"] = str(out)
-        except http_api.SessionStopped:
-            raise
-        except Exception as exc:  # noqa: BLE001 - Excel 被 WPS 占用等
-            item["report_error"] = f"报表写入失败（文件可能正被打开）：{exc}"
-            log(f"[{item['name']}] {item['report_error']}")
-
-        row = _identity_call(storage.latest, db, item["doc_key"])
-        views = "-" if row["views"] is None else row["views"]
-        vdelta = "-" if row["views_delta"] is None else f"{row['views_delta']:+d}"
-        mdelta = "-" if row["members_delta"] is None else f"{row['members_delta']:+d}"
-        browse = item.get("browse") or {}
-        browse_note = (f" 浏览人={browse.get('total')}(新增 {browse.get('added')}"
-                       f" 更新 {browse.get('updated')})" if browse else "")
-        log(f"[{item['name']}] 日期={day} 浏览量={views}({vdelta}) "
-            f"成员数={row['members']}({mdelta}) 已查看={item.get('readers')} "
-            f"来源={item.get('source')}{browse_note}")
-
-    ok_n = sum(1 for item in results if item.get("ok"))
-    log(f"历史采集结束：成功 {ok_n}，失败 {len(results) - ok_n}")
+    results = []
+    for sample in samples:
+        result = _identity_call(metrics_store.publish_sample, sample, ts=ts, day=day)
+        metrics_store.check_result(result)
+        results.append(result)
+        state = "成功" if result["ok"] else "失败已留档"
+        log(f"[{result['name']}] 指标采集{state}，完整采集代 {result['sequence']}")
+    ok_n = sum(1 for item in results if item["ok"])
+    log(f"历史采集结束：成功 {ok_n}，失败 {len(results)-ok_n}")
     http_api.check_job_identity()
     return results
 
@@ -364,7 +274,6 @@ def _known_revs(docs: list[dict]) -> dict[str, str]:
 @job_runtime.supervised("sync_tables")
 def sync_tables(docs: list[dict] | None = None, on_status=None) -> list[dict]:
     """只同步表格数据（不动浏览量）。公开文档不需要登录态也能读。"""
-    _identity_call(ensure_ready)
     docs = docs or [d for d in _identity_call(cfg_mod.load_docs)
                     if (d.get("kind") or "").lower() in tables.SYNC_KINDS]
     if not docs:
@@ -393,42 +302,39 @@ def tables_excel_path(doc: dict) -> Path:
     return path
 
 
-def rebuild_reports() -> int:
-    """按数据库重建全部文档报表，返回文档数。"""
-    ensure_ready()
-    db, count = cfg_mod.db_path(), 0
-    for doc in cfg_mod.load_docs():
-        storage.refresh_deltas(db, doc["key"])
-        report.build_report(db, cfg_mod.report_file(doc), doc["key"], doc["name"])
-        count += 1
+def rebuild_reports(*, docs=None) -> int:
+    """Rebuild configured documents from fixed views; retain removed history."""
+    selected = _identity_call(cfg_mod.load_docs) if docs is None else docs
+    if not selected:
+        return 0
+    selected = metrics_store.normalize_docs(selected)
+    # Complete input/view preflight before publishing the first replacement.
+    fixed = [(doc, metrics_store.open_view(doc["key"])) for doc in selected]
+    count = 0
+    for doc, view in fixed:
+        if view is not None:
+            result = metrics_store.rebuild(doc["key"], view=view, doc_name=doc["name"])
+            metrics_store.check_result(result)
+            count += 1
     log(f"已重建 {count} 个文档的报表")
     return count
 
 
-def report_path(doc: dict) -> Path:
-    """取当前文档报表路径；不存在则按库里数据即时生成。"""
-    path = cfg_mod.report_file(doc)
-    if not path.exists():
-        storage.refresh_deltas(cfg_mod.db_path(), doc["key"])
-        report.build_report(cfg_mod.db_path(), path, doc["key"], doc["name"])
-    return path
+def report_path(doc: dict, *, view=None) -> Path:
+    """Return the validated artifact in one fixed generation; never lazy-write."""
+    doc = metrics_store.normalize_doc(doc)
+    fixed = metrics_store.open_view(doc["key"]) if view is None else view
+    if fixed is None:
+        raise FileNotFoundError("该文档尚无已发布的指标历史")
+    metrics_store._view_metadata(fixed, doc["key"])
+    return fixed._path / metrics_store.FILES[2]
 
 
 # ==================== 定时任务入口 ====================
 
-def _fetch_history_one(doc: dict) -> dict:
-    """定时任务的一个历史指标任务（纯 HTTP）。"""
-    try:
-        items = _identity_call(http_api.collect_metrics, [doc])
-        if items:
-            return items[0]
-        return {"doc_key": doc.get("key"), "name": doc.get("name"),
-                "url": doc.get("url"), "ok": False, "error": "采集无返回"}
-    except http_api.SessionStopped:
-        raise
-    except Exception as exc:  # noqa: BLE001 - 单篇失败不影响其它任务
-        return {"doc_key": doc.get("key"), "name": doc.get("name"),
-                "url": doc.get("url"), "ok": False, "error": str(exc)}
+def _fetch_history_one(doc: dict):
+    """HTTP pool returns only a same-scope sealed sample, never a raw dict."""
+    return _identity_call(metrics_store.collect_sample, doc, include_browsers=False)
 
 
 def _fetch_table_one(doc: dict, rev: str = "") -> dict:
@@ -534,15 +440,6 @@ def _run_scheduled() -> int:
                    if (d.get("kind") or "").lower() in tables.SYNC_KINDS]
                   if "tables" in actions else [])
     failed = False
-    if history_docs:
-        try:
-            _identity_call(storage.init_db, cfg_mod.db_path())
-        except http_api.SessionStopped:
-            raise
-        except Exception as exc:  # noqa: BLE001 - 不阻断其他动作
-            log(f"指标历史库初始化失败（{type(exc).__name__}），本轮跳过指标采集")
-            history_docs = []
-            failed = True
     known = _identity_call(_known_revs, table_docs) if table_docs else {}
 
     tasks: list[tuple[str, dict]] = []
@@ -577,14 +474,18 @@ def _run_scheduled() -> int:
                     item = fut.result()
                 except http_api.SessionStopped:
                     raise
-                except Exception as exc:  # noqa: BLE001 - 普通单项失败保留
+                except Exception as exc:  # noqa: BLE001 - 普通表格失败保留
                     scope.check()
+                    if kind == "history":
+                        # No sample means no proof to record a failure snapshot.
+                        raise
                     item = {"doc_key": doc.get("key"), "name": doc.get("name"),
                             "url": doc.get("url"), "ok": False, "error": str(exc)}
                 scope.check()
                 label = "历史" if kind == "history" else "表格"
-                state = "成功" if item.get("ok") else (item.get("error") or "失败")
-                if item.get("tables_unchanged"):
+                status = item._values() if kind == "history" else item
+                state = "成功" if status.get("ok") else (status.get("error") or "失败")
+                if status.get("tables_unchanged"):
                     state = "未变化"
                 log(f"[{doc.get('name')}] {label}采集{state}")
                 (history_results if kind == "history" else table_results).append(item)
@@ -595,9 +496,9 @@ def _run_scheduled() -> int:
             raise
 
     # 逐文档交给既有 owner，避免某篇落库异常中断后续动作。
+    history_results = _store_history_results(history_results) if history_results else []
     for results, store, label in (
-            (history_results, _store_history_results, "指标历史"),
-            (table_results, _store_table_results, "表格")):
+            (table_results, _store_table_results, "表格"),):
         for item in results:
             try:
                 _identity_call(store, [item])

@@ -48,8 +48,11 @@ _WEB_ARCHIVE_OPERATIONS = frozenset(("web_revisions", "web_members"))
 _PROBE_OPERATIONS = frozenset(("browser_probe",))
 _IMAGE_OPERATIONS = frozenset(("images_download",))
 _READ_OPERATIONS = frozenset(("read_revisions", "read_members"))
+_METRICS_READ_OPERATIONS = frozenset(("read_metrics_overview", "read_metrics_rows", "read_metrics_catalog"))
+_METRICS_WRITE_OPERATIONS = frozenset(("metrics_rebuild",))
 _OPERATIONS = (_JOB_OPERATIONS | _HISTORY_OPERATIONS | _WEB_ARCHIVE_OPERATIONS
-               | _PROBE_OPERATIONS | _IMAGE_OPERATIONS | _READ_OPERATIONS)
+               | _PROBE_OPERATIONS | _IMAGE_OPERATIONS | _READ_OPERATIONS
+               | _METRICS_READ_OPERATIONS | _METRICS_WRITE_OPERATIONS)
 _REASONS = frozenset(("input", "resources", "start", "timeout", "protocol",
                       "identity", "principal", "session", "quota",
                       "operation", "cleanup", "busy"))
@@ -72,6 +75,7 @@ _STATUS_SLOTS = threading.BoundedSemaphore(2)
 _STATUS_QUEUE_SIZE = 64
 _QUARANTINED = []
 _IS_WORKER = False
+_WORKER_MODE = None
 _CALLER_CHECKPOINT = ContextVar("tcdoc_runtime_caller_checkpoint", default=None)
 
 
@@ -84,7 +88,7 @@ class JobRuntimeError(RuntimeError):
 
 
 def is_worker() -> bool:
-    return _IS_WORKER
+    return _IS_WORKER and _WORKER_MODE != "local"
 
 
 @contextmanager
@@ -207,8 +211,8 @@ def _request(value):
             or not 0 < value["timeout"] <= MAX_SECONDS):
         raise JobRuntimeError("input")
     operation, options = value["operation"], value["kwargs"]
-    allowed = {"docs"} if operation == "sync_tables" else set()
-    required = set()
+    allowed = {"docs"} if operation in {"collect_all", "sync_tables", "metrics_rebuild"} else set()
+    required = {"docs"} if operation in {"collect_all", "metrics_rebuild"} else set()
     if operation in _HISTORY_OPERATIONS | _PROBE_OPERATIONS:
         allowed = {"doc", "incremental"} if operation == "history_revisions" else {"doc"}
         required = {"doc"}
@@ -219,6 +223,13 @@ def _request(value):
         allowed = required = {"doc_key", "doc_name", "limit", "tab_ids"}
     elif operation in _READ_OPERATIONS:
         allowed = required = {"doc", "limit", "offset", "expected_generation"}
+    elif operation in _METRICS_READ_OPERATIONS:
+        from . import metrics_reader
+        try:
+            metrics_reader.validate_options(operation, options)
+        except (ValueError, TypeError, RuntimeError, RecursionError, OverflowError):
+            raise JobRuntimeError("input") from None
+        allowed = required = set(options)
     if not required.issubset(options) or not set(options).issubset(allowed):
         raise JobRuntimeError("input")
     if operation in _HISTORY_OPERATIONS | _PROBE_OPERATIONS | _READ_OPERATIONS:
@@ -265,6 +276,13 @@ def _request(value):
                     or tabs != sorted(set(tabs))))):
             raise JobRuntimeError("input")
     docs = value["kwargs"].get("docs")
+    if operation in {"collect_all", "metrics_rebuild"}:
+        from . import metrics_reader
+        try:
+            if metrics_reader._documents(docs) != docs or operation == "metrics_rebuild" and not docs:
+                raise ValueError
+        except (ValueError, TypeError, RuntimeError, RecursionError, OverflowError):
+            raise JobRuntimeError("input") from None
     if docs is not None:
         if type(docs) is not list or len(docs) > 1000:
             raise JobRuntimeError("input")
@@ -317,6 +335,14 @@ def _history_location(request, value, source, leaf, *, desktop):
     return parts[1], parts[6]
 
 
+def _metrics_result(request, result):
+    from . import metrics_reader
+    try:
+        return metrics_reader.validate_capture(request["kwargs"]["docs"], result, request["data_root"])
+    except (ValueError, TypeError, RuntimeError, RecursionError, OverflowError):
+        raise JobRuntimeError("protocol") from None
+
+
 def _archive_result(request, result):
     """Validate the fixed owner DTOs on both sides of IPC.
 
@@ -324,6 +350,20 @@ def _archive_result(request, result):
     Web artifacts remain relative. No scope, ticket or callable crosses IPC.
     """
     operation = request["operation"]
+    if operation == "collect_all":
+        return _metrics_result(request, result)
+    if operation == "metrics_rebuild":
+        from . import metrics_reader
+        try:
+            return metrics_reader.validate_rebuild(request["kwargs"]["docs"], result, request["data_root"])
+        except (ValueError, TypeError, RuntimeError, RecursionError, OverflowError):
+            raise JobRuntimeError("protocol") from None
+    if operation in _METRICS_READ_OPERATIONS:
+        from . import metrics_reader
+        try:
+            return metrics_reader.validate_result(operation, request["kwargs"], result)
+        except (ValueError, TypeError, RuntimeError, RecursionError, OverflowError):
+            raise JobRuntimeError("protocol") from None
     if operation in _READ_OPERATIONS:
         _validate(result)
         from toolbox.tcdoc import history_reader
@@ -528,14 +568,25 @@ def supervised(operation):
         signature = inspect.signature(function)
         @wraps(function)
         def guarded(*args, **kwargs):
+            if _WORKER_MODE == "local":
+                raise JobRuntimeError("input")
             if is_worker():
                 return function(*args, **kwargs)
             bound = signature.bind(*args, **kwargs)
             values = dict(bound.arguments)
             on_status = values.pop("on_status", None)
             from . import config, http_api
+            if operation == "collect_all":
+                from . import metrics_reader
+                values["docs"] = metrics_reader._documents(
+                    config.load_docs() if values.get("docs") is None else values["docs"])
             with http_api.job_identity_scope() as scope:
-                root = _data_root(str(config.resource_root()))
+                from toolbox import config_manager
+                base = _data_root(str(config_manager.get_export_dir_readonly()))
+                category = config_manager.EXPORT_CATEGORIES.get("tcdoc")
+                if type(category) is not str:
+                    raise JobRuntimeError("input")
+                root = _data_root(str(base / category))
                 caller_check = _CALLER_CHECKPOINT.get()
                 worker_claimed = False
                 def stop_scope(error=http_api.SessionStopped):
@@ -732,6 +783,47 @@ def run(operation, args=(), kwargs=None, *, data_root, expected_token,
     request = _request({"schema":1, "operation":operation, "args":list(args),
         "kwargs":{} if kwargs is None else kwargs, "data_root":str(data_root),
         "expected_token":expected_token, "timeout":timeout})
+    return _run_request(request, check=check, on_status=on_status, before_resume=before_resume)
+
+
+def run_local(request, *, check, on_status=None):
+    """Run a fixed read-only operation without importing online identity.
+
+    Both permission tags share the same native slots, Job, IPC, watchdog and
+    cleanup. Local requests never select an account or accept a root override.
+    An active online scope cannot open a fresh local budget.
+    """
+    from . import local_access
+    if (_IS_WORKER or not callable(check)
+            or on_status is not None and not callable(on_status)):
+        raise local_access.LocalAccessError("input")
+    module = sys.modules.get("toolbox.tcdoc.http_api")
+    identity = getattr(module, "_JOB_IDENTITY", None)
+    if identity is not None and identity.get() is not None:
+        raise local_access.LocalAccessError("input")
+    request = local_access.validate_request(request)
+    caller = _CALLER_CHECKPOINT.get()
+    def checkpoint():
+        if caller is not None:
+            caller()
+        check()
+    try:
+        return _run_request(request, check=checkpoint, on_status=on_status)
+    except JobRuntimeError as exc:
+        reason = {"start": "unavailable", "cleanup": "resources"}.get(exc.reason, exc.reason)
+        raise local_access.LocalAccessError(reason) from None
+
+
+def _native_result(request, result):
+    if request["schema"] == 2:
+        from . import local_access
+        return local_access.validate_result(request, result)
+    return _archive_result(request, result)
+
+
+def _run_request(request, *, check, on_status=None, before_resume=None):
+    """One native lifecycle for already validated permission envelopes."""
+    timeout = request["timeout"]
     encoded = _encode(request)
     deadline = time.monotonic() + timeout
     def checkpoint():
@@ -847,8 +939,15 @@ def run(operation, args=(), kwargs=None, *, data_root, expected_token,
                     if frame["ok"]:
                         if set(frame) != {"type", "ok", "result"}:
                             raise JobRuntimeError("protocol")
-                        result = _archive_result(request, frame["result"])
+                        result = _native_result(request, frame["result"])
                     else:
+                        if request["schema"] == 2:
+                            from . import local_access
+                            if (set(frame) != {"type", "ok", "reason"}
+                                    or type(frame["reason"]) is not str
+                                    or frame["reason"] not in local_access._ERRORS):
+                                raise JobRuntimeError("protocol")
+                            raise local_access.LocalAccessError(frame["reason"])
                         if (set(frame) != {"type", "ok", "reason"}
                                 or type(frame["reason"]) is not str
                                 or frame["reason"] not in _REASONS):
@@ -975,7 +1074,9 @@ def _silence_output():
 
 def _dispatch(request, on_status):
     operation = request["operation"]
-    if operation in _HISTORY_OPERATIONS | _WEB_ARCHIVE_OPERATIONS | _READ_OPERATIONS:
+    principal_operations = (_HISTORY_OPERATIONS | _WEB_ARCHIVE_OPERATIONS | _READ_OPERATIONS
+                            | _METRICS_READ_OPERATIONS | _METRICS_WRITE_OPERATIONS | {"collect_all"})
+    if operation in principal_operations:
         from toolbox.tcdoc import http_api
         original_scope = http_api._JOB_IDENTITY.get()
         if type(original_scope) is not http_api.JobIdentityScope:
@@ -1003,9 +1104,17 @@ def _dispatch(request, on_status):
     elif operation in _READ_OPERATIONS:
         from toolbox.tcdoc.history_reader import _read_owned
         function = _read_owned
+    elif operation in _METRICS_READ_OPERATIONS:
+        from toolbox.tcdoc.metrics_reader import _owned
+        function = _owned
+    elif operation == "metrics_rebuild":
+        from toolbox.tcdoc.metrics_reader import _rebuild_owned
+        function = _rebuild_owned
     else:
         raise JobRuntimeError("input")
     kwargs = dict(request["kwargs"])
+    if operation in _METRICS_READ_OPERATIONS:
+        kwargs = {"operation": operation, "options": kwargs}
     if operation in _READ_OPERATIONS:
         kwargs["source"] = "revisions" if operation == "read_revisions" else "members"
     if operation in _IMAGE_OPERATIONS and kwargs["tab_ids"] is not None:
@@ -1013,7 +1122,21 @@ def _dispatch(request, on_status):
     if operation != "run_scheduled":
         kwargs["on_status"] = on_status
     result = function(*request["args"], **kwargs)
-    if operation in _JOB_OPERATIONS and operation != "run_scheduled":
+    if operation == "collect_all":
+        from toolbox.tcdoc import metrics_generations as metrics_owner
+        if type(result) is not list or len(result) != len(request["kwargs"]["docs"]):
+            raise JobRuntimeError("protocol")
+        plain = []
+        for item in result:
+            if type(item) is not metrics_owner._Receipt:
+                raise JobRuntimeError("protocol")
+            metrics_owner.check_result(item)
+            value = dict(item)
+            for name in ("db", "json", "report"):
+                value[name] = str(value[name])
+            plain.append(value)
+        result = plain
+    elif operation in _JOB_OPERATIONS and operation != "run_scheduled":
         # sync_tables carries its local capture ticket in a private dict
         # subclass. Tickets stay in the worker; the public return is plain DTO.
         if type(result) is not list or any(type(item) not in (dict, job._TableCapture)
@@ -1029,7 +1152,7 @@ def _dispatch(request, on_status):
             if isinstance(result.get(name), Path):
                 result[name] = str(result[name])
     result = _archive_result(request, result)
-    if operation in _HISTORY_OPERATIONS | _WEB_ARCHIVE_OPERATIONS | _READ_OPERATIONS:
+    if operation in principal_operations:
         if http_api._JOB_IDENTITY.get() is not original_scope:
             raise JobRuntimeError("identity")
         account = original_scope.require_principal()
@@ -1037,6 +1160,16 @@ def _dispatch(request, on_status):
             partition = Path(result["db"]).relative_to(Path(request["data_root"])).parts[1]
         elif operation in _WEB_ARCHIVE_OPERATIONS:
             partition = result["artifacts"]["json"]["path"].split("/")[1]
+        elif operation == "collect_all":
+            partitions = {Path(item["db"]).relative_to(Path(request["data_root"])).parts[1] for item in result}
+            if partitions and partitions != {account}:
+                raise JobRuntimeError("principal")
+            partition = account
+        elif operation == "metrics_rebuild":
+            partitions = {item["report"]["path"].split("/")[1] for item in result["results"] if item["status"] == "success"}
+            if partitions and partitions != {account}:
+                raise JobRuntimeError("principal")
+            partition = account
         else:
             partition = account
         if (type(account) is not str or re.fullmatch(r"account-[0-9a-f]{64}", account) is None
@@ -1048,8 +1181,9 @@ def _dispatch(request, on_status):
 
 def worker_main() -> int:
     """Private fixed-operation worker; accepts a single bounded anonymous pipe."""
-    global _IS_WORKER
+    global _IS_WORKER, _WORKER_MODE
     _IS_WORKER = True
+    _WORKER_MODE = "starting"
     try:
         source, destination = _private_pipes()
         _silence_output()
@@ -1091,15 +1225,30 @@ def worker_main() -> int:
             # channel remains failed even if business code later returns.
             status_failed = True
             raise
-    reason = "operation"
+    reason, local_mode = "operation", False
     try:
         length = struct.unpack(">I", _read_exact(source, 4))[0]
         if not 0 < length <= MAX_IPC_BYTES - 4:
             raise JobRuntimeError("protocol")
-        request = _request(_decode(_read_exact(source, length)))
+        value = _decode(_read_exact(source, length))
+        local_mode = type(value) is dict and value.get("schema") == 2
+        if local_mode:
+            from toolbox.tcdoc import local_access
+            request = local_access.validate_request(value)
+        else:
+            request = _request(value)
         if source.read(1):
             raise JobRuntimeError("protocol")
         with open(os.devnull, "w", encoding="utf-8") as quiet, redirect_stdout(quiet):
+            if local_mode:
+                _WORKER_MODE = "local"
+                result = local_access.execute(request)
+                if status_failed:
+                    raise JobRuntimeError("protocol")
+                result = local_access.validate_result(request, result)
+                send({"type":"result", "ok":True, "result":result})
+                return 0
+            _WORKER_MODE = "online"
             from toolbox.tcdoc import config, http_api
             with http_api.job_identity_scope() as scope:
                 scope.verify_token(request["expected_token"])
@@ -1112,7 +1261,19 @@ def worker_main() -> int:
                 send({"type":"result", "ok":True, "result":result})
         return 0
     except BaseException as exc:
-        if isinstance(exc, JobRuntimeError):
+        if local_mode:
+            # Do not import auth, self or resource owners just to classify a
+            # local read error. Arbitrary exception text never crosses IPC.
+            local_module = sys.modules.get("toolbox.tcdoc.local_access")
+            local_error = getattr(local_module, "LocalAccessError", ())
+            local_reasons = getattr(local_module, "_ERRORS", {})
+            if isinstance(exc, local_error):
+                reason = exc.reason
+            elif isinstance(exc, JobRuntimeError):
+                reason = {"start": "unavailable", "cleanup": "resources"}.get(exc.reason, exc.reason)
+                if reason not in local_reasons:
+                    reason = "operation"
+        elif isinstance(exc, JobRuntimeError):
             reason = exc.reason
         else:
             # Deliberately avoid importing application modules just to classify

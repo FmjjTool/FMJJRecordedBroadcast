@@ -137,6 +137,10 @@ def _scoped(path: Path, root: Path) -> Path:
 
 
 def _data_root() -> Path:
+    from .local_access import current_root
+    local = current_root()
+    if local is not None:
+        return local
     from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
     return Path(get_export_dir_readonly()) / EXPORT_CATEGORIES["tcdoc"]
 
@@ -632,3 +636,256 @@ def read_asset(doc_key: str, version_id: str, asset_id: str) -> tuple[bytes, str
     if mime != entry["mime"]:
         raise VersionError("采集版本图片格式校验失败")
     return data, mime
+
+
+# Fixed local-read owner APIs. Existing full-content compatibility readers above
+# retain their old behavior until their desktop/Web callers are migrated. These
+# APIs require the private operation established by local_access.execute().
+def _local_manifest(manifest, version_id, operation):
+    from . import local_access as access
+    access.bounded_tree(manifest, max_nodes=100_000, max_string=access.MAX_CELL_BYTES)
+    if (type(manifest) is not dict or set(manifest) != {"schema_version",
+            "doc_key", "meta", "files", "assets"}
+            or type(manifest["schema_version"]) is not int
+            or manifest["schema_version"] != SCHEMA_VERSION):
+        raise VersionError("采集版本索引格式无效")
+    access.validate_meta(manifest["meta"], version_id)
+    if manifest["meta"]["images"] != len(manifest["assets"]):
+        raise VersionError("采集版本图片计数无效")
+    # Canonical manifest bytes bind both the metadata and declared content hash.
+    # A later read still verifies the actual content before returning any page.
+    operation.check()
+    stamp = _sha(_json_bytes(manifest))
+    operation.check()
+    return _meta(manifest), stamp
+
+
+def _local_info(path):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 1024):
+        raise VersionError("采集版本文件类型无效")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _local_content(doc_key, version_id, expected_stamp):
+    from . import local_access as access
+    operation = access.active_operation()
+    target = _target(doc_key, version_id)
+    before = _local_info(target)
+    operation.check()
+    package, manifest = _package(doc_key, version_id)
+    try:
+        meta, stamp = _local_manifest(manifest, version_id, operation)
+        if expected_stamp and stamp != expected_stamp:
+            raise access.LocalAccessError("changed")
+        operation.check()
+        content = _json_read(_checked(package, manifest, "content.json"))
+        operation.check()
+    finally:
+        package.close()
+    operation.check()
+    if _local_info(target) != before:
+        raise access.LocalAccessError("changed")
+    access.bounded_tree(content, operation=operation, max_nodes=access.MAX_OPERATIONS,
+                        max_string=MAX_CONTENT_BYTES)
+    if (type(content) is not dict or set(content) != {"sheets", "pages"}
+            or type(content["sheets"]) is not list or type(content["pages"]) is not list
+            or len(content["sheets"]) > access.MAX_DESCRIPTORS
+            or len(content["pages"]) > access.MAX_DESCRIPTORS):
+        raise VersionError("采集版本内容结构或数量无效")
+    if (meta["source"] == "tables" and content["pages"]
+            or meta["source"] == "body" and content["sheets"]):
+        raise VersionError("采集版本来源与内容不匹配")
+    sheets, pages, rows, seen_tabs, seen_pages = [], [], 0, set(), set()
+    for sheet in content["sheets"]:
+        operation.step()
+        if (type(sheet) is not dict or set(sheet) != {"tab_id", "tab_name",
+                "kind", "columns", "skipped", "fetched_at", "rows"}
+                or type(sheet["rows"]) is not list):
+            raise VersionError("采集版本工作表结构无效")
+        descriptor = {key: sheet[key] for key in ("tab_id", "tab_name",
+                       "kind", "columns", "skipped", "fetched_at")}
+        descriptor["total"] = len(sheet["rows"])
+        access.validate_sheet(descriptor)
+        if sheet["tab_id"] in seen_tabs:
+            raise VersionError("采集版本工作表标识重复")
+        seen_tabs.add(sheet["tab_id"])
+        seen_records = set()
+        for row in sheet["rows"]:
+            operation.step()
+            if (type(row) is not dict or set(row) != {"record_id", "row_no",
+                    "values", "updated_ts", "synced_at", "images"}
+                    or type(row["values"]) is not dict
+                    or not access._text(row["record_id"], 256)
+                    or not access._int(row["row_no"], 0, MAX_RECORDS)
+                    or not access._text(row["updated_ts"], 64)
+                    or not access._text(row["synced_at"], 64)):
+                raise VersionError("采集版本行结构无效")
+            if row["record_id"] in seen_records:
+                raise VersionError("采集版本记录标识重复")
+            seen_records.add(row["record_id"])
+            for value in row["values"].values():
+                access.validate_cell(value, operation=operation)
+            _validate_images(row["images"], manifest)
+            access._images(row["images"])
+            rows += 1
+            if rows > MAX_RECORDS:
+                raise access.LocalAccessError("resources")
+        sheets.append(descriptor)
+    for page in content["pages"]:
+        operation.step()
+        if (type(page) is not dict or set(page) != {"id", "title", "text",
+                "level", "order", "fetched_at", "images_captured", "images"}
+                or type(page["text"]) is not str):
+            raise VersionError("采集版本正文结构无效")
+        descriptor = {key: page[key] for key in ("id", "title", "level",
+                      "order", "fetched_at", "images_captured", "images")}
+        descriptor["total_chars"] = len(page["text"])
+        access.validate_page(descriptor)
+        _validate_images(page["images"], manifest)
+        if page["id"] in seen_pages:
+            raise VersionError("采集版本页面标识重复")
+        seen_pages.add(page["id"])
+        pages.append(descriptor)
+    if meta["sheets"] != len(sheets) or meta["pages"] != len(pages) or meta["rows"] != rows:
+        raise VersionError("采集版本内容与计数不匹配")
+    operation.check()
+    return content, meta, stamp, sheets, pages
+
+
+def _local_scan(doc_key, source):
+    from . import local_access as access
+    operation = access.active_operation()
+    folder = _folder(doc_key)
+    rows, evidence, invalid, count = [], [], 0, 0
+    try:
+        if not folder.is_dir():
+            if folder.exists():
+                raise VersionError("采集版本目录类型无效")
+            return rows, evidence, invalid
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                operation.step()
+                count += 1
+                if count > access.MAX_INDEX_ENTRIES:
+                    raise access.LocalAccessError("resources")
+                path = _scoped(Path(entry.path), folder)
+                info = _local_info(path)
+                if not entry.name.endswith(".tcdoc"):
+                    continue
+                version_id = entry.name[:-6]
+                if not access._version(version_id):
+                    evidence.append((entry.name, info, "invalid-name"))
+                    invalid += 1
+                    continue
+                try:
+                    package, manifest = _package(doc_key, version_id)
+                    try:
+                        meta, stamp = _local_manifest(manifest, version_id, operation)
+                    finally:
+                        package.close()
+                    operation.check()
+                    if _local_info(path) != info:
+                        raise access.LocalAccessError("changed")
+                    evidence.append((entry.name, info, stamp))
+                    if not source or source == meta["source"]:
+                        rows.append(meta)
+                except access.LocalAccessError as exc:
+                    if exc.reason not in {"input", "protocol"}:
+                        raise
+                    evidence.append((entry.name, info, "invalid-package"))
+                    invalid += 1
+                except (VersionError, ValueError, TypeError, KeyError):
+                    evidence.append((entry.name, info, "invalid-package"))
+                    invalid += 1
+    except FileNotFoundError:
+        raise access.LocalAccessError("changed") from None
+    operation.check()
+    return rows, sorted(evidence), invalid
+
+
+def _local_version_index(doc_key, source="", offset=0, limit=200, expected_index=""):
+    from . import local_access as access
+    operation = access.active_operation()
+    # Validation is mandatory even for private owner calls. No path is accepted.
+    access.make_request("local_version_index", {"doc_key": doc_key},
+        {"source": source, "offset": offset, "limit": limit, "expected_index": expected_index})
+    for _attempt in range(3):
+        rows, first, invalid = _local_scan(doc_key, source)
+        _later_rows, second, later_invalid = _local_scan(doc_key, source)
+        if first == second and invalid == later_invalid:
+            break
+        operation.check()
+    else:
+        raise access.LocalAccessError("busy")
+    stamp = _sha(_json_bytes({"doc_key": doc_key, "source": source, "entries": first}))
+    if expected_index and expected_index != stamp:
+        raise access.LocalAccessError("changed")
+    operation.check()
+    rows.sort(key=lambda item: item["version_id"], reverse=True)
+    selected = rows[offset:offset + limit]
+    return {"rows": selected, "index_stamp": stamp, "offset": offset, "limit": limit,
+            "total": len(rows), "invalid_count": invalid,
+            "next_offset": offset + len(selected) if offset + len(selected) < len(rows) else -1}
+
+
+def _local_version_open(doc_key, version_id, expected_stamp=""):
+    from . import local_access as access
+    access.active_operation()
+    access.make_request("local_version_open", {"doc_key": doc_key, "version_id": version_id},
+                        {"expected_stamp": expected_stamp})
+    _content, meta, stamp, sheets, pages = _local_content(doc_key, version_id, expected_stamp)
+    return {"meta": meta, "package_stamp": stamp, "sheets": sheets, "pages": pages}
+
+
+def _local_version_table_page(doc_key, version_id, tab_id, page=1, page_size=200,
+                              sort_column="", descending=False, expected_stamp=""):
+    from toolbox.table_sort_keys import sort_key, sort_records
+    from . import local_access as access
+    operation = access.active_operation()
+    access.make_request("local_version_table_page", {"doc_key": doc_key,
+        "version_id": version_id, "tab_id": tab_id}, {"page": page, "page_size": page_size,
+        "sort_column": sort_column, "descending": descending, "expected_stamp": expected_stamp})
+    content, meta, stamp, sheets, _pages = _local_content(doc_key, version_id, expected_stamp)
+    sheet = next((item for item in content["sheets"] if item["tab_id"] == tab_id), None)
+    descriptor = next((item for item in sheets if item["tab_id"] == tab_id), None)
+    if sheet is None or descriptor is None:
+        raise VersionError("该采集版本没有此工作表")
+    rows = sheet["rows"]
+    if sort_column != "":
+        index = int(sort_column)
+        if not 0 <= index <= len(sheet["columns"]):
+            raise VersionError("排序列无效")
+        column = sheet["columns"][index - 1] if index else None
+        name = column.get("name") if type(column) is dict else str(column or "")
+        def key(row):
+            operation.step()
+            return sort_key(row["values"].get(name) if index else row["row_no"])
+        rows = sort_records(rows, key, ascending=not descending)
+    operation.check()
+    pages = max(1, (len(rows) + page_size - 1) // page_size)
+    page = min(page, pages)
+    start = (page - 1) * page_size
+    return {"meta": meta, "package_stamp": stamp, "sheet": descriptor,
+            "rows": rows[start:start + page_size], "total": len(rows),
+            "page": page, "pages": pages, "page_size": page_size}
+
+
+def _local_version_body_chunk(doc_key, version_id, page_id, offset=0, limit=65536, expected_stamp=""):
+    from . import local_access as access
+    operation = access.active_operation()
+    access.make_request("local_version_body_chunk", {"doc_key": doc_key,
+        "version_id": version_id, "page_id": page_id},
+        {"offset": offset, "limit": limit, "expected_stamp": expected_stamp})
+    content, meta, stamp, _sheets, pages = _local_content(doc_key, version_id, expected_stamp)
+    page = next((item for item in content["pages"] if item["id"] == page_id), None)
+    descriptor = next((item for item in pages if item["id"] == page_id), None)
+    if page is None or descriptor is None or offset > len(page["text"]):
+        raise VersionError("正文页或片段位置无效")
+    text = page["text"][offset:offset + limit]
+    operation.check()
+    return {"meta": meta, "package_stamp": stamp, "page": descriptor,
+            "offset": offset, "next_offset": offset + len(text),
+            "total_chars": len(page["text"]), "text": text,
+            "complete": offset + len(text) == len(page["text"])}

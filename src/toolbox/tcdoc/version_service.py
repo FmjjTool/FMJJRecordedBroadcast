@@ -85,3 +85,38 @@ def preview_asset(doc_key: str, version_id: str, asset_id: str, batch):
     data, _mime = read_asset(doc_key, version_id, asset_id)
     batch.check()
     return batch.decode(data, max_bytes=32 * 1024 * 1024)
+
+
+# New bounded facades are opt-in while the desktop/Web caller batch is pending.
+# In particular they never fall back to the legacy full-content reader when the
+# native local transport has not yet been installed.
+def read_local_index(doc_key: str, *, source: str = "", offset: int = 0,
+                     limit: int = 200, expected_index: str = "", check=None) -> dict:
+    from . import local_access
+    return local_access.call("local_version_index", {"doc_key": doc_key},
+        {"source": source, "offset": offset, "limit": limit, "expected_index": expected_index},
+        check=check)
+
+
+def read_local_version(doc_key: str, version_id: str, *, expected_stamp: str = "", check=None) -> dict:
+    from . import local_access
+    return local_access.call("local_version_open", {"doc_key": doc_key, "version_id": version_id},
+                             {"expected_stamp": expected_stamp}, check=check)
+
+
+def read_local_table_page(doc_key: str, version_id: str, tab_id: str, *,
+                          expected_stamp: str, page: int = 1, page_size: int = 200,
+                          sort_column: str = "", descending: bool = False, check=None) -> dict:
+    from . import local_access
+    return local_access.call("local_version_table_page", {"doc_key": doc_key,
+        "version_id": version_id, "tab_id": tab_id}, {"expected_stamp": expected_stamp,
+        "page": page, "page_size": page_size, "sort_column": sort_column,
+        "descending": descending}, check=check)
+
+
+def read_local_body_chunk(doc_key: str, version_id: str, page_id: str, *,
+                          expected_stamp: str, offset: int = 0, limit: int = 65536, check=None) -> dict:
+    from . import local_access
+    return local_access.call("local_version_body_chunk", {"doc_key": doc_key,
+        "version_id": version_id, "page_id": page_id},
+        {"expected_stamp": expected_stamp, "offset": offset, "limit": limit}, check=check)
