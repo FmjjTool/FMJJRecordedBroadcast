@@ -831,3 +831,25 @@ td.ellipsis { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white
   .dashboard-record-table td::before { content: attr(data-label) '：'; color: var(--muted); margin-right: 6px; }
   .dashboard-record-fields > div { grid-template-columns: 1fr; gap: 4px; }
 }
+
+.account-collection { min-width: 0; overflow-wrap: anywhere; }
+.account-collection > *, .account-collection .card { min-width: 0; }
+.account-collection .card { margin: 12px 0; }
+.account-collection .account-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 10px; margin: 10px 0; }
+.account-collection .account-field { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.account-collection .account-field[hidden] { display: none; }
+.account-collection .account-field > span { flex: 0 0 84px; color: var(--muted); font-size: 12px; text-align: right; }
+.account-collection .account-field .input, .account-collection .account-field .select { min-width: 0; width: 100%; }
+.account-collection .account-table { width: 100%; min-width: 0; table-layout: fixed; }
+.account-collection .account-table td, .account-collection .account-table th { white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
+.account-collection .account-table th .btn { padding: 2px; max-width: 100%; }
+.account-collection .job-log { overflow-wrap: anywhere; white-space: pre-wrap; }
+@media (max-width: 600px) {
+  .account-collection .account-table thead, .account-collection .account-table thead tr { display: flex; flex-wrap: wrap; }
+  .account-collection .account-table th { display: block; }
+  .account-collection .account-table colgroup { display: none; }
+  .account-collection .account-table tbody, .account-collection .account-table tr, .account-collection .account-table td { display: block; width: auto; }
+  .account-collection .account-table tbody tr { border-bottom: 1px solid var(--border); padding: 6px 0; }
+  .account-collection .account-table td { border: 0; padding: 4px 6px; }
+  .account-collection .account-table td::before { content: attr(data-label) '：'; color: var(--muted); }
+}

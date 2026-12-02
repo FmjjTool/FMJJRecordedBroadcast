@@ -44,6 +44,15 @@ ACCOUNTS_FILE = _data_dir() / "music_accounts.json"
 GROUPS_FILE = _data_dir() / "music_groups.json"
 
 
+def open_registry_session(store="accounts", *, write=False):
+    """Dedicated native/CAS entry; malformed input never becomes empty truth."""
+    from toolbox.account_config_store import JsonCodec, owner_session
+    if store not in ("accounts", "groups"):
+        raise ValueError("未知音乐账号存储")
+    return owner_session(ACCOUNTS_FILE if store == "accounts" else GROUPS_FILE,
+                         JsonCodec(store), write=write)
+
+
 def _norm_account(a):
     """补全账号字段默认值，保证加载后的账号结构统一。"""
     a = dict(a)

@@ -29,7 +29,7 @@
 .ac-title { margin: 0; font-size: 18px; font-weight: 600; }
 .ac-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .ac-actions-end { justify-content: flex-end; margin-top: 4px; }
-.ac-tabs { display: grid; flex: none; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; padding: 8px 16px 0; }
+.ac-tabs { display: grid; flex: none; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 4px; padding: 8px 16px 0; }
 .ac-tabs .btn { border-radius: 6px 6px 0 0; border-color: var(--input); background: var(--panel-2); }
 .ac-tabs .btn.active { color: var(--link); background: var(--panel); border-bottom: 2px solid var(--link); font-weight: 600; }
 .ac-feedback { display: flex; flex: none; align-items: center; flex-wrap: wrap; gap: 8px; padding: 0 16px; font-size: 12px; overflow-wrap: anywhere; }
@@ -88,3 +88,10 @@
   .ac-field > label, .ac-field-label { padding-top: 0; text-align: left; }
   .ac-footer { padding: 10px 12px; }
 }
+
+.ac-receipts { width: 100%; color: var(--text); }
+.ac-lookup-results { display: flex; flex-direction: column; gap: 4px; max-height: 200px; overflow: auto; }
+.ac-lookup-results .btn { text-align: left; overflow-wrap: anywhere; white-space: normal; }
+.ac-pagination { justify-content: space-between; }
+.ac-confirm p { white-space: pre-line; }
+@media (max-width: 640px) { .ac-tabs { grid-template-columns: repeat(3, minmax(0, 1fr)); } }

@@ -19,7 +19,7 @@ import threading
 import time
 from contextlib import closing, contextmanager
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from urllib.parse import quote, urlsplit
 from unittest.mock import patch
 
@@ -2407,6 +2407,43 @@ def run_proofread(payload, cloud_preview, selected_ids, *, approved_options=None
     return receipt
 
 
+def _snapshot_manifest_path(target) -> Path:
+    from toolbox.tcdoc import revision
+
+    try:
+        directory = revision._history_dir("中间层")
+        target = revision._output_path(target)
+        if (any(PureWindowsPath(part).is_reserved() for part in target.parts[1:])
+                or target == directory or not target.is_relative_to(directory)
+                or target.exists() and not target.is_file()):
+            raise ValueError("invalid manifest output")
+    except InterruptedError:
+        raise
+    except (OSError, TypeError, ValueError):
+        revision._check_active()
+        raise ImportErrorDetail("中间层清单路径无效，只能保存在专用目录") from None
+    return target
+
+
+def _write_snapshot_manifest(target, data) -> Path:
+    from toolbox.tcdoc import revision
+
+    target = _snapshot_manifest_path(target)
+    try:
+        with revision._atomic_output(target) as stream:
+            for chunk in json.JSONEncoder(ensure_ascii=False, indent=2).iterencode(data):
+                revision._check_active()
+                stream.write(chunk)
+        revision._check_active()
+    except InterruptedError:
+        raise
+    except (OSError, TypeError, ValueError, revision.RevisionError):
+        revision._check_active()
+        raise ImportErrorDetail(
+            "生成中间层清单失败，请检查资源限额、磁盘空间与文件占用") from None
+    return target
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--doc-key", required=True)
@@ -2429,12 +2466,10 @@ def main(argv=None):
         if args.snapshot and args.fill_choices:
             raise ImportErrorDetail("生成清单与补写单选列不能同时执行")
         if args.snapshot:
-            if not args.manifest.resolve().is_relative_to(ROOT / "download/腾讯文档数据/中间层"):
-                raise ImportErrorDetail("中间层清单只能保存在专用目录")
+            target = _snapshot_manifest_path(args.manifest)
             data, missing = make_manifest(days=args.days)
-            args.manifest.parent.mkdir(parents=True, exist_ok=True)
-            args.manifest.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-            emit({"phase": "snapshot", "file": str(args.manifest.resolve()), "stats": data["source"]["stats"],
+            target = _write_snapshot_manifest(target, data)
+            emit({"phase": "snapshot", "file": str(target), "stats": data["source"]["stats"],
                   "local_images": sum(len(r["images"]) for r in data["records"]),
                   "missing_images": len(missing), "missing": [{"key": i["key"], "slot": i["slot"],
                     "name": i["path"].name if i["path"] else None} for i in missing]})

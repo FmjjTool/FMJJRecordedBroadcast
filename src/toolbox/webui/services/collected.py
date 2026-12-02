@@ -36,6 +36,7 @@ class CollectedService:
             "formats": formats or ["json", "xlsx", "md"],
             "comment_pages": int(cfg.get("weibo_comment_pages", 2) or 0),
             "revision": revision,
+            "download": download_ops.download_capabilities(),
         }
 
     def items(self, platform: str, page: int, page_size: int,
@@ -194,26 +195,23 @@ class CollectedService:
         return result
 
     def download_job(self, job, payload: dict) -> dict:
-        keys = [str(key) for key in payload.get("keys") or [] if str(key)]
-        if not keys:
-            raise ValueError("请先勾选要下载的条目")
-        if len(keys) > 500:
-            raise ValueError("一次最多下载 500 条")
-        items_map = collected_store.read_by_keys(keys, include_raw=True)
-        items = [items_map[key] for key in keys if key in items_map]
-        if not items:
-            raise ValueError("条目已不存在，请刷新后重试")
-        quality = str(payload.get("quality") or "最高画质")
-        try:
-            threads = max(1, min(16, int(payload.get("threads") or 4)))
-        except (TypeError, ValueError):
-            threads = 4
-        job.update(f"正在下载 {len(items)} 条到服务端导出目录…")
-        summary = download_ops.download_items_mixed(
-            items, quality_label=quality, threads=threads,
-            log=lambda line: job.log(str(line)))
-        job.update("下载完成", 1.0)
-        return {"count": len(items), "summary": summary or "下载完成"}
+        from toolbox.webui.jobs import JobCancelled
+        if not callable(getattr(job,'checkpoint',None)):
+            raise ValueError('下载任务资源保护不可用')
+        request = download_ops.validate_download_request(payload)
+        job.checkpoint()
+        job.update(f"正在准备 {len(request['keys'])} 条受控下载…")
+        result = download_ops.download_collected(
+            request, log=job.log, checkpoint=job.checkpoint,
+            is_cancelled=lambda:bool(job.cancel_requested),
+            on_progress=lambda done,total,text:job.update(text,done/total if total else None))
+        if not result.get('complete'):
+            job.result=result
+            if result.get('cancelled'):
+                raise JobCancelled('下载已取消，已完成文件保留')
+            raise ValueError('下载未完整完成，请核对逐项回执')
+        job.update(result['summary'],1.0)
+        return result
 
 
 def _num(value) -> int:

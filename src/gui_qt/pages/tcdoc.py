@@ -637,21 +637,34 @@ class _DocPreviewPanel(QWidget):
         self._save_text(f"{self._doc['name']}_全部", self._doc["name"], self._full_text)
 
     def _export_each_page(self):
+        from toolbox.tcdoc import text_exports
+        try:
+            default = text_exports.default_export_dir()
+        except Exception:  # noqa: BLE001
+            QMessageBox.warning(self, "导出失败", "导出位置不可用，请检查保存位置后重试")
+            return
         folder = QFileDialog.getExistingDirectory(
-            self, "选择导出文件夹", str(tc_cfg.data_dir()))
+            self, "选择导出文件夹", str(default))
         if not folder:
             return
         stamp = time.strftime("%Y%m%d_%H%M%S")
         out_dir = Path(folder) / f"{tc_cfg.safe_name(self._doc['name'])}_正文_{stamp}"
+        total = len(self._pages) if type(self._pages) is list else 0
         try:
-            out_dir.mkdir(parents=True, exist_ok=True)
+            if not 1 <= total <= text_exports.MAX_EXPORT_FILES:
+                raise text_exports.TextExportError("每次最多导出 2000 篇正文，请缩小范围后重试")
+            entries = []
             for i, item in enumerate(self._pages, 1):
                 title = item.get("title") or f"第 {i} 篇"
                 body = item.get("error") or item.get("text") or "（空白页）"
                 path = out_dir / f"{i:02d}_{tc_cfg.safe_name(title, f'第{i}篇')}.md"
-                path.write_text(self._export_body(title, body, ".md"), encoding="utf-8-sig")
+                entries.append((path, self._export_body(title, body, ".md")))
+            text_exports.export_texts(entries)
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "导出失败", str(exc))
+            completed = getattr(exc, "export_completed", 0)
+            message = (str(exc) if isinstance(exc, (text_exports.TextExportError, text_exports.ResourceLimitError))
+                       else "保存位置不可写或文件被占用，请检查后重试")
+            QMessageBox.warning(self, "导出失败", f"已导出 {completed}/{total} 篇；{message}")
             return
         self.status.setText(f"已导出 {len(self._pages)} 篇到 {out_dir.name}")
         self.status.setToolTip(str(out_dir))
@@ -661,7 +674,12 @@ class _DocPreviewPanel(QWidget):
             self.status.setText("当前没有可导出的正文")
             return
         stamp = time.strftime("%Y%m%d_%H%M%S")
-        default = tc_cfg.data_dir() / f"{tc_cfg.safe_name(name)}_{stamp}.md"
+        from toolbox.tcdoc import text_exports
+        try:
+            default = text_exports.default_export_dir() / f"{tc_cfg.safe_name(name)}_{stamp}.md"
+        except Exception:  # noqa: BLE001
+            QMessageBox.warning(self, "导出失败", "导出位置不可用，请检查保存位置后重试")
+            return
         path, selected = QFileDialog.getSaveFileName(
             self, "导出正文", str(default), "Markdown (*.md);;文本文件 (*.txt)")
         if not path:
@@ -670,9 +688,11 @@ class _DocPreviewPanel(QWidget):
             path += ".md" if "Markdown" in (selected or "") else ".txt"
         ext = ".md" if path.lower().endswith(".md") else ".txt"
         try:
-            Path(path).write_text(self._export_body(heading, text, ext), encoding="utf-8-sig")
+            text_exports.export_texts([(Path(path), self._export_body(heading, text, ext))])
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "导出失败", str(exc))
+            message = (str(exc) if isinstance(exc, (text_exports.TextExportError, text_exports.ResourceLimitError))
+                       else "保存位置不可写或文件被占用，请检查后重试")
+            QMessageBox.warning(self, "导出失败", message)
             return
         self.status.setText(f"已导出：{Path(path).name}")
         self.status.setToolTip(path)
@@ -2363,7 +2383,12 @@ class TcDocPage(BasePage):
                 on_status=lambda s: post_to_main(self.status_label.setText, f"{s}"))
 
         def done(result, err):
-            self._set_busy(False)
+            self._set_busy(False, refresh=False)
+            if err is None:
+                try:
+                    tc_engine.images.check_download_result(result)
+                except Exception as exc:
+                    err = exc
             if err:
                 self.app.toast(f"图片采集失败：{err}"[:120], "error")
                 return
@@ -2383,7 +2408,6 @@ class TcDocPage(BasePage):
                     message += f"，失败 {failed} 张"
             self.status_label.setText(message + "　（图片/）")
             self.app.toast(message, "warning" if failed else "success")
-            self._load_sheet_page()
 
         run_bg(work, done)
 
@@ -2799,8 +2823,13 @@ class TcDocPage(BasePage):
             return tc_engine.collector.probe(
                 doc, on_status=lambda s: post_to_main(self.status_label.setText, f"{s}"))
 
-        def done(path, err):
-            self._set_busy(False)
+        def done(result, err):
+            if err is None:
+                try:
+                    path = tc_engine.collector.probe_path(result)
+                except Exception as exc:
+                    err = exc
+            self._set_busy(False, refresh=False)
             if err:
                 self.app.toast(f"诊断失败：{err}"[:120], "error")
                 return

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from toolbox.webui.errors import NotFound
-from toolbox.webui.jobs import JobManager
+from toolbox.webui.jobs import DownloadTicket, JobManager
 from toolbox.webui.isolated_calls import IsolatedCalls
-from toolbox.webui.server import (AttachmentResponse, BytesResponse,
+from toolbox.webui.server import (AttachmentResponse, BytesResponse, ControlledDownloadResponse,
                                   FileResponse, RangeResponse, WebUIServer)
 from toolbox.webui.services.account_config import AccountConfigService
 from toolbox.webui.services.assets import AssetService
@@ -24,6 +24,7 @@ from toolbox.webui.services.local_llm import LocalLLMService
 from toolbox.webui.services.localwiki import LocalWikiService
 from toolbox.webui.services.music_playlist import MusicPlaylistService
 from toolbox.webui.services.music_download import MusicDownloadService
+from toolbox.webui.services.music_complete import MusicCompleteService
 from toolbox.webui.services.music_tag import MusicTagService
 from toolbox.webui.services.performance import PerformanceService
 from toolbox.webui.services.rename_batch import RenameBatchService
@@ -77,13 +78,17 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     tickets = TicketsService(jobs)
     music_playlist = MusicPlaylistService(jobs)
     music_download = MusicDownloadService(jobs)
+    music_complete = MusicCompleteService(jobs)
     music_tag = MusicTagService(jobs)
     performance = PerformanceService()
     def close_workers():
         try:
-            isolated.close()
+            music_complete.close()
         finally:
-            jobs.close()
+            try:
+                isolated.close()
+            finally:
+                jobs.close()
 
     server = WebUIServer(token, host=host, port=port, on_stop=close_workers,
                          ssl_context=ssl_context)
@@ -132,6 +137,10 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.get("/api/dashboard/record", dashboard_record)
 
     server.get("/api/account-config/overview", lambda req: account_config.overview())
+    server.post("/api/account-config/plan", lambda req: account_config.plan(req.json))
+    server.post("/api/account-config/apply", lambda req: account_config.apply(req.json))
+    server.post("/api/account-config/search", lambda req: account_config.search(req.json))
+    server.post("/api/account-config/auto-name", lambda req: account_config.auto_name(req.json))
     server.post("/api/account-config/add", lambda req: account_config.add(req.json))
     server.post("/api/account-config/update", lambda req: account_config.update(req.json))
     server.post("/api/account-config/module", lambda req: account_config.module(req.json))
@@ -427,16 +436,28 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.get("/api/info-accounts", lambda req: info_accounts.overview())
 
     def save_info_accounts_settings(req):
-        return info_accounts.save_settings(dict(req.json or {}))
+        return info_accounts.save_settings(req.json)
     server.post("/api/info-accounts/settings", save_info_accounts_settings)
 
     def start_info_parse(req):
-        return info_accounts.start_parse(dict(req.json or {}))
+        return info_accounts.start_parse(req.json)
     server.post("/api/info-accounts/parse", start_info_parse)
 
     def start_info_collect(req):
-        return info_accounts.start_collect(dict(req.json or {}))
+        return info_accounts.start_collect(req.json)
     server.post("/api/info-accounts/collect", start_info_collect)
+
+    def info_collection_state(req):
+        if set(req.query) - {"job", "token"}:
+            raise ValueError("采集状态参数不正确")
+        values = req.query.get("job", [])
+        if type(values) is not list or len(values) != 1 or type(values[0]) is not str:
+            raise ValueError("采集任务标识不正确")
+        return info_accounts.collection_state(values[0])
+
+    server.get("/api/info-accounts/collect/state", info_collection_state)
+    server.post("/api/info-accounts/collect/control",
+                lambda req: info_accounts.control_collect(req.json))
 
     def start_comments_fetch(req):
         return artifacts.start_comments(dict(req.json or {}))
@@ -613,38 +634,60 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.post("/api/tools/livestream-summary/chat", start_livestream_chat)
 
     server.get("/api/image-sorter", lambda req: image_sorter.overview())
-    server.get("/api/image-sorter/scan", lambda req: image_sorter.scan(
-        req.q("kind") or "all", req.q("q"),
-        req.q_int("limit", 500, 1, 2000)))
+
+    def image_sorter_query(req, allowed):
+        values = {}
+        for key, entries in req.query.items():
+            if (key not in allowed | {"token"} or type(entries) is not list
+                    or len(entries) != 1 or type(entries[0]) is not str):
+                raise ValueError("媒体筛选查询参数无效")
+            if key != "token":
+                values[key] = entries[0]
+        return values
+
+    def image_sorter_scan(req):
+        values = image_sorter_query(req, {"kind", "q", "limit"})
+        raw = values.get("limit", "500")
+        if (not raw or len(raw) > 4 or not raw.isascii()
+                or not raw.isdigit() or raw.startswith("0")):
+            raise ValueError("扫描数量参数无效")
+        return image_sorter.scan(values.get("kind", "all"), values.get("q", ""), int(raw))
+
+    server.get("/api/image-sorter/scan", image_sorter_scan)
+    server.post("/api/image-sorter/scan", lambda req: image_sorter.scan_payload(req.json))
+    server.get("/api/image-sorter/targets", lambda req: image_sorter.targets(
+        image_sorter_query(req, {"folder"}).get("folder", "")))
+    server.get("/api/image-sorter/metadata", lambda req: image_sorter.metadata(
+        image_sorter_query(req, {"ref"}).get("ref", "")))
+    server.post("/api/image-sorter/plan", lambda req: image_sorter.plan(req.json))
+    server.post("/api/image-sorter/execute", lambda req: image_sorter.execute(req.json))
+    server.get("/api/image-sorter/receipt", lambda req: image_sorter.receipt(
+        image_sorter_query(req, {"plan_id"}).get("plan_id", "")))
+    server.post("/api/image-sorter/settings", lambda req: image_sorter.settings(req.json))
 
     def image_sorter_preview(req):
-        path = image_sorter.file(req.q("ref"), preview=True)
-        suffix = path.suffix.lower()
-        mime = {".png": "image/png", ".jpg": "image/jpeg",
-                ".jpeg": "image/jpeg", ".webp": "image/webp",
-                ".gif": "image/gif", ".bmp": "image/bmp"}.get(
-            suffix, "application/octet-stream")
-        return BytesResponse(path.read_bytes(), mime)
+        result = image_sorter.preview(image_sorter_query(req, {"ref"}).get("ref", ""))
+        return BytesResponse(result["body"], result["mime"])
     server.get("/api/image-sorter/preview", image_sorter_preview)
 
     def image_sorter_transfer(req):
-        return image_sorter.transfer(dict(req.json or {}))
+        return image_sorter.transfer(req.json)
     server.post("/api/image-sorter/transfer", image_sorter_transfer)
 
     def image_sorter_delete(req):
-        return image_sorter.delete(dict(req.json or {}))
+        return image_sorter.delete(req.json)
     server.post("/api/image-sorter/delete", image_sorter_delete)
 
     def image_sorter_rename(req):
-        return image_sorter.rename(dict(req.json or {}))
+        return image_sorter.rename(req.json)
     server.post("/api/image-sorter/rename", image_sorter_rename)
 
     def image_sorter_md5(req):
-        return image_sorter.md5_filter(dict(req.json or {}))
+        return image_sorter.md5_filter(req.json)
     server.post("/api/image-sorter/md5-filter", image_sorter_md5)
 
     def image_sorter_duplicates(req):
-        return image_sorter.duplicates(dict(req.json or {}))
+        return image_sorter.duplicates(req.json)
     server.post("/api/image-sorter/duplicates", image_sorter_duplicates)
 
     server.get("/api/rename-batch", lambda req: rename_batch.overview())
@@ -730,6 +773,17 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
 
     server.get("/api/music-download", lambda req: music_download.overview())
     server.get("/api/music-download/qualities", lambda req: music_download.qualities())
+    server.post("/api/music-complete/local/query/start", lambda req: music_complete.start_local_query(req.json))
+    server.post("/api/music-complete/local/query", lambda req: music_complete.local_query(req.json))
+    server.post("/api/music-complete/local/batch", lambda req: music_complete.local_batch(req.json))
+    server.post("/api/music-complete/local/batch/page", lambda req: music_complete.batch_page(req.json))
+    server.post("/api/music-complete/match/start", lambda req: music_complete.start_match(req.json))
+    server.post("/api/music-complete/match/result", lambda req: music_complete.match_result(req.json))
+    server.post("/api/music-complete/entity/start", lambda req: music_complete.start_entity(req.json))
+    server.post("/api/music-complete/entity/continue", lambda req: music_complete.continue_entity(req.json))
+    server.post("/api/music-complete/entity/query", lambda req: music_complete.entity_query(req.json))
+    server.post("/api/music-complete/entity/batch", lambda req: music_complete.entity_batch(req.json))
+    server.post("/api/music-complete/entity/batch/page", lambda req: music_complete.entity_batch_page(req.json))
 
     def start_music_search(req):
         return music_download.start_search(dict(req.json or {}))
@@ -1207,6 +1261,11 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
         path = jobs.download(job_id)
         if path is None:
             raise NotFound("任务文件不存在")
+        if isinstance(path, DownloadTicket):
+            mime = ("video/mp2t" if path.filename.lower().endswith(".ts")
+                    else "video/x-flv" if path.filename.lower().endswith(".flv")
+                    else "application/octet-stream")
+            return ControlledDownloadResponse(path, mime)
         job = jobs.get(job_id)
         content_type = "application/zip"
         if job is not None and job.kind == "shopping_export" and path.suffix.lower() == ".xlsx":

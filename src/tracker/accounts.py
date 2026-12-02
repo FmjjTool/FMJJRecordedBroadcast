@@ -32,6 +32,16 @@ def _data_dir() -> Path:
 
 ACCOUNTS_FILE = _data_dir() / "accounts.json"
 GROUPS_FILE = _data_dir() / "groups.json"
+
+
+def open_registry_session(store="accounts", *, write=False):
+    """Read persisted truth without default-account fallback; verified writes."""
+    from toolbox.account_config_store import JsonCodec, owner_session
+    if store not in ("accounts", "groups"):
+        raise ValueError("未知网媒账号存储")
+    return owner_session(ACCOUNTS_FILE if store == "accounts" else GROUPS_FILE,
+                         JsonCodec(store), write=write)
+
 DATA_DIR = BASE_DIR / "data"
 
 PLATFORM_NAMES = MEDIA_PLATFORM_NAMES

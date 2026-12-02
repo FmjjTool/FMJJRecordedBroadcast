@@ -11,7 +11,7 @@ from toolbox import (live_record, live_record_status, webui_record_bridge,
                      webui_recording_repair)
 from toolbox.webui.jobs import JobCancelled
 from toolbox.webui.isolated_calls import IsolatedCalls
-from toolbox.export_output import ExportOutputs, MAX_TOTAL_BYTES
+from toolbox.recording_job_output import RecordingJobOutputs
 
 
 class RecordService:
@@ -36,32 +36,36 @@ class RecordService:
     def _repair_job(self, job, platform: str, rel: str) -> dict:
         # Admit the task before even resolving its configured source directory.
         job.checkpoint()
-        output = ExportOutputs(
-            [job.workspace], workspace=job.workspace, open_output=job.open_output,
-            checkpoint=job.checkpoint, max_file_bytes=MAX_TOTAL_BYTES)
+        output = RecordingJobOutputs(job)
         result = None
+        result_path = None
         completed = False
 
         def progress(value):
-            # TS 只有开始 / 结束两个已知端点，其间保留不确定进度。
-            job.update("修复已完成" if value >= 1 else "修复中…",
-                       value if value > 0 else None)
+            # 100% belongs to the Job terminal state, after file registration,
+            # output finish and the manager's final quota/publication checks.
+            job.update("修复结果校验中…" if value >= 0.99 else "修复中…",
+                       min(0.99, value) if value > 0 else None)
 
         try:
             result = webui_recording_repair.repair_job(
                 platform, rel, job.workspace, on_progress=progress,
                 cancel=lambda: bool(job.cancel_requested), output=output)
+            if (not isinstance(result, dict) or result.get("ok") is not True
+                    or type(result.get("output")) is not str or not result["output"]):
+                raise ValueError("修复未完成，请检查任务结果")
             job.checkpoint()
-            job.add_file(job.workspace / result["output"])
+            result_path = job.workspace / result["output"]
+            job.add_file(result_path)
             output.finish()
             completed = True
             return result
         except webui_recording_repair.RepairCancelled as exc:
             raise JobCancelled(str(exc)) from exc
         finally:
-            if not completed and result is not None:
+            if not completed and result_path is not None:
                 try:
-                    output.remove_owned(job.workspace / result["output"])
+                    output.remove_owned(result_path)
                 except OSError:
                     pass
 

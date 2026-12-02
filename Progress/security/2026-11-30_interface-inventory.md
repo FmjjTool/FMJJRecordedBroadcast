@@ -2,6 +2,89 @@
 
 初始盘点：2026-11-30；最新完成：2026-12-02（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
+## 追加现行状态：SEC-17 三类caller非创建路径（2026-12-02）
+
+仅body_images、versions、image_delivery三生产文件，7个creating getter调用点改用既有EXPORT_CATEGORIES与get_export_dir_readonly。覆盖safe_image_path/collect_page_images、版本目录与资产根/默认tables.db与pages.db、prepare_copy_images。原路径保护、取消后owned cleanup、图片/索引/ZIP/NTFS发布sink及原reserve保持，不修改共享config/resource guard或DB owner。
+
+旧实际入口8/8先复现提前建根；最终同SHA正向32/32、逆序32/32，Root独立32/32。每轮6次实际Windows image worker，真实resource lease、atomic sink、只读SQLite→ZIP、NTFS source/publish/pin；坏路径/空结果/缺资源/预取消/身份/quota拒绝与原异常、owned临时清理覆盖。12源AST/无导入compile/SHA一致，Root完整diff审阅；源与红绿证据冻结 _smoking/sec17_remaining_callers_delivery_20261202/final_source_manifest.json。实际getter/browser decorator AST，scope/DOM/transport为明确虚构边界，不是完整应用或真实平台验证。
+
+仅三类caller子项，D4/SEC-17仍OPEN、12包不减；全writer、future entry/目录/metadata、DB/WAL及images._absolute等仍缺，既有有效reserve可留control lock。无OS硬配额或恶意目录/SQLite句柄专项承诺；历史受拒专项与清理未重试。只独立源码副本、config/download/logs/temp及虚构数据，无真实Cookie/账户/媒体/API/用户实例，未安装、构建或外部写入。
+
+## 追加现行状态：SEC-17 FFprobe原生资源子包（2026-12-02）
+
+新增TCDoc专属ffprobe_process.py，reader_media仅_video委托与移除不用import；原18项固定argv、suffix/demuxer、fd单源、20秒原deadline、4MiB及strict JSON保持。owner独占目录/源/程序ExitStack pins；suspended创建→固定768MiB进程/1GiB Job/2进程限制→assign→resume，独立2槽/输出线程/watchdog。只有进程reap、整树empty、reader/watchdog停止与句柄关闭确认后释放pins/槽；pipe/native query/close/线程创建不确定均quarantine并阻后续成功，取消原异常实例保留。共享process_tree/media/subprocess模块未改。
+
+旧实际reader→shared guard→真实Windows child RED3资源断言失败（flags8192/额度0）；新59/59及逆序59/59，Root独立59/59。可信host Python受控子程序实际查询flags8968与805306368/1073741824/2；VirtualAlloc不触页commit实证单进程/聚合限额，active-process cap、子代、suspended/quiet/backpressure/close-block deadline、真实源共享写拒绝与程序NT pin。argv转host fixture/发现与来源验证明确fake，实际FFprobe未执行；故障注入独立标识，含owner/reader/watcher/cleaner start前后、assign/resume/pipe/query/close与原取消。中间57项fixture teardown过早查询失败保留，增加有界empty等待，生产未放宽。Root完整review、18无关AST节点与命令/deadline不变、七源AST/无导入compile/SHA冻结 _smoking/sec17_ffprobe_delivery_20261202/final_source_manifest.json；自有进程退出、线程0。
+
+D7仅资源子项完成，DLL/publisher/可信运行时加载闭包、真实FFprobe兼容、frozen与发行许可仍OPEN，SEC-17已知12包不减。不保证可抢占OS的Popen创建调用或任意阻塞native API/caller callback；watchdog实证仅child可用后的owned树。仅自有隔离副本和虚构媒体，无真实Cookie/业务库/平台/用户实例；未重试受拒专项/清理，无构建安装或未知EXE执行。
+
+## 追加现行状态：SEC-17 不可变采集代引擎（2026-12-02）
+
+新增唯一owner generations.py，事务单位为可信账户+文档+source（body/tables/revisions/members/metrics）。只接受当前精确JobIdentityScope.require_principal封闭上下文，无字符串账户/root/proof覆盖或生产测试契约。声明文件集合及合计payload上限在stage前固定并全物理根reserve；write_bytes/copy_file限写并记录digest，manifest严格schema/path/size/hash/set，跨进程resource gate内复验原身份和expected generation+digest，以单current原子replace发布。旧代/失败候选保留、重启不晋升孤儿；只读view固定旧代，read_bytes再校验，sqlite_uri仅mode=ro&immutable=1桥。
+
+独立引擎最终同SHA两轮24/24，Root另复跑24/24。实际复制七源、真实JobIdentityScope/session/principal签发链，私有虚构self契约只装入复制源；生产契约仍空。覆盖A/B及doc/source/scope隔离、坏输入零账户写、严格集合/设备名/冲突/哈希/schema、关闭一致SQLite只读URI、源变动/hardlink、双进程CAS恰一赢家、固定旧view/重启、whole-root峰值、共享candidate竞写与锁交错/等待取消、发布前失败保旧、replace后取消保完整新代及主异常优先。网络audit拒绝、写入限自有_smoking；进程/线程正常收尾。Root完整静态review与七源AST/无导入compile/SHA绑定 _smoking/sec17_generation_delivery_20261202/final_source_manifest.json。
+
+仅引擎构件，不关闭D1/D2/D4/C1或SEC-17、已知12包不减。四owner+metrics前序准备stage另须写前reserve，所有派生/图片/版本及reader仍未接；跨source/多文档job不具聚合原子承诺。CONTROL_BYTES仅控制byte余量，未来目录/entry/OSmetadata和恶意文件系统native pin未证明；只读URI不监控外部连接寿命。未修复/重试受拒SQLite句柄专项，无真实Cookie/数据/API/用户实例，无GC或自动旧数据迁移。
+
+## 追加现行状态：SEC-17 图片下载caller顺序（2026-12-02）
+
+仅images.py四定义：_target_path/_relative用只读canonical根；_safe_image_path用现有只读配置组合根，保留取消后owned part清理，不新增活动检查；_download原mkdir块移至响应头和真实reserve后，在scope.effect内复验并创建。DB/download_doc、HTTP/身份/MIME/长度/流量/decoder/并发/retry/发布规则未改。
+
+实际旧入口RED6/6→最终GREEN41/41。真实httpx MockTransport、文件sink/reserve与image_probe Windows Job/全帧decoder（8次gateway），成功未mock。覆盖早拒零业务目录、quota保旧、lease+effect先于mkdir、取消原异常/owned part、根外/设备/穿越/hardlink/替换inode、HTTP/TLS/头/坏图/短流/超长/预算/写盘/发布/缓存/重试。audit拒绝为空；Windows NUL只放行stdlib精确DEVNULL调用。初轮MD5夹具、DEVNULL审计误判与正常reserve一次creating getter的错误预期均留档，仅修定位并加强来源断言，生产未放宽。
+
+Root复核四定义外AST一致、10源AST/内存compile/SHA，冻结_smoking/sec17_image_caller_20261202/final_source_manifest.json。有效quota拒绝可留既有control lock，_absolute旧creating data_dir独立caller未改，future entry/metadata/全writer/DB-WAL仍缺。D4与SEC-17保持OPEN，已知12包不减。仅虚构独立根，无真实凭据/API/业务数据/用户实例；未重试受拒SQLite专项或历史清理。
+
+## 追加现行状态：SEC-17 诊断整轮硬截止与剩余契约（2026-12-02）
+
+collector.probe→固定browser_probe→原诊断owner/真实_write_diagnostic→context/browser/Playwright关闭→严格相对artifact DTO，整轮位于现有suspended Windows worker/owned Job。公开入口先纯校验四字段，再创建根与worker；父端仅建立绑定原scope的私有回执，probe_path复验后纯Path重建，不stat/read/mkdir。桌面唯一caller的done先验原回执，结束busy不触发DB刷新尾链；未改Windows生命周期和诊断sink。
+
+旧实际公开入口/Qt方法在父PID及迟到换身份成功共3项RED；最终专项40/40、复测40/40、原三job与四history回归110/110，组间不相加覆盖率。覆盖8个静默阶段（含write/close）、子孙进程、原预算、父checkpoint、身份/迟到deadline、schema/恶意IPC、保护或依赖失败、callback阻塞/失败和两类2槽恢复。Qt为实际_probe AST与真实离屏QWidget/signal/event-loop，非整页或视觉验收；Playwright/auth/config/http为虚构边界，真实Windows worker与诊断sink。初轮扩展green_v2 16/37因测试误用内部reason；最终同时断言公开SessionStopped与context原reason，未放宽生产契约，失败证据保留。
+
+Root独立diff/AST复核和20源无导入compile/SHA冻结于_smoking/sec17_probe_20261202/final_source_manifest.json，绑定最新tables ae355696…；测试进程/线程已收尾。该子项不关闭D3或SEC-17，已知12包不减。D1/D2/D7只读复核另确认：D1尚无账户准入/分区，C1可信主体契约仍空；D2跨文件引擎与虚构验收可独立实施，不能整体归为等待C1，四owner及metrics/reader尚待接入；D7仍缺独立FFprobe总资源及DLL/publisher/frozen可信闭包。该审阅未当作运行通过。SQLite句柄TOCTOU自动安全审核拒绝专项及历史清理均未重试。
+
+## 追加现行状态：SEC-17 表格导出caller顺序（2026-12-02）
+
+仅修改 tables.export_excel 的默认路径解析及删除 caller 预mkdir，复用 revision._history_dir 与原 doc_stem；Workbook、DB逻辑、共享sink均未改。实际调用链 export_excel→Workbook→_save_workbook/_atomic_output/reserve_output 验收最终17/17；旧入口4/4提前建目录RED保留。
+
+覆盖默认/显式/根外路径、真实XLSX重新打开及原格式、invalid peak/设备/穿越的零根拒绝、保存前及ZIP写入后取消、实际已用额度拒绝、replace失败保旧、租约存在后才建业务目录及既有sink回归。DB init/connect/workflow与配置I/O为虚构adapter，真实sink/reserve未mock；无网络/SQLite/子进程/真实数据接入。Root复核除export_excel外AST一致，1生产+7依赖AST/无导入compile/SHA冻结于_smoking/sec17_table_caller_20261202/final_source_manifest.json。
+
+这只关闭该caller路径提前创建目录的子项；有效总额拒绝可创建既有.tcdoc-resource.lock，未来metadata/entry、其它writer及DB/WAL不在本批，D4及SEC-17仍open，已知12包不减。测试证据留_smoking，未重试历史受拒动作。
+
+## 追加现行状态：SEC-17 CLI snapshot manifest（2026-12-02）
+
+本批仅接入 import_pending.main --snapshot 的本地清单落盘；D4/C1/D1与SEC-17保持未完成，已知剩余12包。
+
+| 实际接口与边界 | 实现/隔离验收 | 保留限制 |
+| --- | --- | --- |
+| main --snapshot → _snapshot_manifest_path → make_manifest → _write_snapshot_manifest → revision._atomic_output | 现有只读canonical根、专用中间层范围，producer前及writer前验证；PureWindowsPath设备名/穿越/链接/目录拒绝。逐chunk JSONEncoder继承实际128MiB sink、全根预留、fsync/replace保旧。实际main同套RED 21/25失败→GREEN25/25、零skip。 | producer/读取/认证/上传为虚构边界，不执行真实DB/API；不是全CLI/全writer/OSquota或抗恶意路径交换保证。 |
+
+覆盖非默认配置根与原格式/回执、坏路径零producer和零业务写、真实hardlink/junction、设备名、额度及实际128MiB上限、write/fsync/replace/编码失败保旧、生成后及chunk内身份/取消原对象。后期错误用例断言确实触达指定原生故障边界，未把早拒当作通过。SQLite/auth为0；urllib3导入的_has_ipv6触发1次socket创建尝试，审计在创建前拒绝，无对外请求；不能报告审计网络计数0。
+
+Root复核70个原有顶层定义（除main）AST未变，1生产+4关键依赖AST/无导入compile与字节SHA冻结于_smoking/sec17_cli_manifest_20261202/final_source_manifest.json。config_manager是已测精确共享WIP，不冒称clean-checkout全应用验收。子任务一次清理自有8路径/2191文件/575428519B，保留最终红绿源码、脚本与证据；不动他人活动文件或受拒专项。
+
+## 追加现行状态：SEC-17 修订成员硬截止与主体契约核对（2026-12-02）
+
+本批仅闭合修订／成员四公开调用链的受管进程硬截止；D3、C1、D1 与 SEC-17 整体仍开放，已知剩余 12 包。
+
+| 接口/实际执行边界 | 实现与隔离证据 | 未覆盖/失败语义 |
+| --- | --- | --- |
+| history.fetch_revisions / fetch_members → fixed worker → ticket/collect/save/_Receipt DTO | 固定 history_revisions/history_members；输入路径/文档/类型有界，原 scope 一次性预算移交，父仅重建 Path 回执、不重绑身份、不重跑 owner。 | 原 owner 为虚构 adapter；未验证真实 SQLite/平台；既有本地提交不整体回滚。 |
+| webui_tcdoc_revisions.fetch / maintenance.collect_members → fixed Web worker → artifact DTO → TCDocService/JobManager | fixed web_revisions/web_members；仅相对 artifact，公开入口先校验 key/full，父 job.checkpoint 绑定原 scope；固定状态错误锁存。最终真实受管 Windows worker 回归110/110；fresh-root非法输入3/3；状态线程9/9。 | 实际 JobManager 取消后 error、result=None；拒成功发布，可能已有部分 owner 结果。非完整GUI/Web/计划/frozen验收。 |
+| Cookie self → principal → storage账户准入（只读核对） | 已核对官方公开 OAuth 授权/userinfo/返回码文档；未获得内部 Cookie self uid/tinyid 与 OAuth 的可信映射。_VERIFIED_SELF_CONTRACTS 仍空，require_principal 未接 storage，data_dir 未分区。 | C1外部契约及D1实现未完成。OpenID绑定/解绑可能变，unionID文档唯一性限同开发者账号应用；不能自造稳定主体或凭昵称/摘要关联。未请求真实API。 |
+
+证据冻结于_smoking/sec17_history_members_20261202/final_source_manifest.json（5生产+13依赖），含RED、旧107/108失败、最终110/110及3/3和9/9。旧失败是非阻塞close后即时容量断言；最终有界等待自有状态线程后仍严格验worker/status各2槽，未改生产close语义。纯源码AST/内存compile不替代运行验收；owner/config/auth/http为虚构adapter。未触碰真实Cookie/配置/业务数据/用户实例或受拒SQLite句柄专项；未重试受拒清理。C1公开契约审阅全文及SHA回执一并冻结，保持缺口，不冒称D1接线。
+
+## 追加现行状态：SEC-17 桌面正文手动导出（2026-12-02）
+
+本批只闭合桌面正文三个现有动作经两个实际方法落盘的合作 payload 额度，D4 与 SEC-17 仍未完成，已知剩余仍为 12 包。
+
+| 实际接口/执行边界 | 实现与实际隔离证据 | 保留边界 |
+| --- | --- | --- |
+| _DocPreviewPanel._save_text / _export_each_page → text_exports.export_texts | 新 Qt-free L3 owner，默认目录只读解析；plain DTO/同父目录/去重/2000条/128MiB，编码前字符界限及64Ki字符块精确预核BOM/CRLF；全批先预留后mkdir/temp，全部stage后逐个replace。实际Qt离屏构造与两入口、真实sink最终36/36。 | 逐文件原子，非整批事务；已替换部分保留并报X/Y；非完整GUI/Windows视觉/真实平台验收。 |
+| owner checkpoint/effect/reserve与cleanup | 始终guard.check_active后才运行可选callback；停止身份+custom check的旧FAIL已修为任何root/control创建前拒绝。211006B实际分块暂存=整批预留，覆盖并发、旧目标空间、write/flush/fsync/replace、fdopen失败、身份取消、主异常及清理优先级。 | root entry/lease元数据与其它writer未闭合；路径检查是协作预检，不是句柄级抗交换或OSquota。 |
+
+RED中两真实GUI入口在虚构1024额度/已有900B时仍写至2451B与4002B；该证据及后续green_03中35/36的自定义callback缺口保留。最终36/36审计拒绝为空；root复核GUI除两方法外AST一致、L3无Qt依赖。精确2生产/6依赖AST/无导入compile、各源及报告SHA见_smoking/sec17_gui_export_20261202/final_source_manifest.json。应用/config-manager/browser边界为虚构adapter，不外推真实库/API。Web现有导出为响应下载，与桌面文件选择器落盘不同，本批只读核对，不新增writer。测试只在源码副本与fresh虚构root，未触碰真实凭据/配置/数据/用户实例；证据保留_smoking不入库。
+
 ## 追加现行状态：SEC-17 文本与原子导出额度（2026-12-02）
 
 本批只闭合非数据库输出 sink 的合作 payload 写前预留，不关闭 D4 或 SEC-17；已知剩余仍为 12 包。
@@ -449,3 +532,21 @@ I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为�
 - 实际build_app→server/service→桥HTTP→Qt→controller与9CLI路由/计划映射42/42；manager/platform/config为fake，不是实际计划、CLI业务/全GUI/真实平台。入口按共享server更新重跑，旧漂移报告不改标。
 
 精确消费者/余项见专项；54源AST/compile/SHA与最终报告/harness冻结，source_drift=[]，非本批在途依赖另列。真实目标/CDN/长录制、完整桌面/浏览器/手机/公网/CLI/计划/打包/构建、原生硬抢占/全局额度、DLL/发布者/内置7z可信清单和其它OS仍缺。6篇指南/唯一日报同步，task ignored不勾整组。未接真实凭据/配置/媒体/用户实例，证据长期保留不入库。前段网络失败后，收尾2026-12-02 15:18:47北京时间直连fetch成功，本地24/远端0；精准本地提交不推送。
+
+## 追加现行状态：SEC-13 Web 原生修复与 ZIP 空目录（2026-12-02）
+
+本节取代此前Web修复保护未齐和空目录一律拒绝的现行状态，历史证据保留，SEC-13整组未完成。详见[专项现行节](SEC-13_2026-12-01.md#2026-12-02-现行补齐web-原生修复与-zip-空目录)。
+
+- 实际链RecordService→Web repair→共享repair→RecordingJobOutputs→真实Job/native writer：共享锁内写前512MiB任务/本次累计、2GiB保留根/条目/30分钟和Job剩余期限；普通路径能力拒绝。strict布尔/sticky close、源后置校验、DTO固定拒绝及finally保护，.99封顶到Job真正done；失败保留partial。
+- ZIP恢复无口令非分卷空目录：sealed输入/目录manifest、native顺序writer、BoundedZip完整清单/类型/大小/目录零数据及文件SHA门禁后no-clobber有界复制；原native/AES保持，空目录＋口令、7z/分卷仍拒绝，compress暂无生产页面调用。
+- 原Web正向红2/3、补进度/DTO红4/13→终版107/107（含48重复卫生）；桌面80/80/20相关依赖精确绑定；空目录红0/1→45/45；现版解压32/32、原压缩27/27及写数5/5补验。组间重叠不相加；自有worker/媒体/7z均收尾、audit空。30源AST/内存compile及36证据冻结于_smoking/sec13_webrepair_20261202/final_acceptance_manifest.json，SHA-256 f647600915a82638e03397c64565d262116223a0d6378806927e012ee16e5423。
+- 非本批WIP依赖单列并保持原样，非clean-checkout全应用验收。无真实凭据/配置/媒体/平台或用户实例，全部证据留_smoking，不清理/重试受拒操作。仍缺高级格式/信任材料、真实平台/完整GUI/Web/CLI/计划/frozen/其它OS；非OS硬配额/硬抢占/原子发布，writer关闭后下载期pathname限制保留。
+
+## SEC-13 续批：空目录 ZIP 的 AES 口令（2026-12-02）
+
+- 本批仅archive_safety.py与sevenzip.py底层、netdisk说明；取代旧“空目录＋口令拒绝”状态，旧历史不改标。compress含空叶目录时支持全成员AES-256/AE-2；复用现有pyzipper0.4.0/pycryptodomex3.24.2，缺依赖/认证失败拒绝，无明文降级。
+- 逐接口：zip_directory_input同pin流在reader构造前限中央目录分配，旧BoundedZip加密拒绝不变；writer精确manifest/native受控sink；validator核raw local/central/AES/ZIP64/descriptor、目录零明文但也读EOF验HMAC、文件全SHA和实际预算。size+1与codec EOF拒绝有效HMAC下隐蔽额外明文/尾字节；取消/期限/额度/关闭/发布竞争沿原owner失败拒绝。
+- 同一正向RED0/1→GREEN1/1；最终AES/门禁68/68（含6嵌套原门禁断言）、旧目录44/44、解压32/32、原生压缩27/27、写数5/5。重叠不相加。9源AST/内存compile/快照及23份证据摘要冻结_smoking/sec13_zipaes_root_20261202/final_acceptance_manifest.json（43ee6818998a25a117210f72da41d235ed238dba49f5236b68f07bd209cf81e7），当前无非本批依赖WIP/漂移；不外推全应用。
+- 中间夹具修正与一次根因未明的正常ZIP64严格收尾拒绝全部留证，后者输出保留且无100%；后续针对与两全68同源通过，不放宽产品。写数脚本仅换行SHA差异由独立补充回执说明，未覆盖原回执。最终全部自有进程事件收尾，无真实数据/凭据/平台/用户实例操作，证据长期留_smoking不清理/入库。
+- 7z输出/分卷、原生信任/DLL、硬抢占/OS额度和既有真实环境验收仍open；Web修复writer关闭后的Path登记→下载重open/发送期身份及有界下载租约尚未闭环，本批未改jobs/server/app。ZIP名称可见、输出16GiB/非原子复制/partial；ZIP64小阈值不等于实际大容量验收。SEC-13整组[ ]保留，详见专项新节。
+- 本轮直连reset、候选代理不可达、SSH443 publickey失败，远端未验证，沿用户“本地最新”继续；只投影本批6路径正常本地提交，保留他人WIP/暂存，不push/改版/构建/tag/Release，实际哈希交付报告。

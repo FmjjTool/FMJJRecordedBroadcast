@@ -10,6 +10,8 @@
 """
 
 import json
+import re
+import ssl
 import urllib.parse
 import time
 from random import randrange
@@ -90,6 +92,29 @@ class CryptoUtils:
         enc = encryptor.update(padded_data) + encryptor.finalize()
         
         return CryptoUtils.hex_digest(enc)
+
+
+def _request_error_code(error: BaseException) -> str:
+    """Keep wrapped TLS failures out of the transport-retry permission."""
+    pending, visited = [error], set()
+    tls_types = (requests.exceptions.SSLError, ssl.SSLError,
+                 requests.packages.urllib3.exceptions.SSLError)
+    while pending:
+        current = pending.pop()
+        if id(current) in visited:
+            continue
+        if len(visited) >= 32:
+            return ""
+        visited.add(id(current))
+        if isinstance(current, tls_types):
+            return "tls"
+        if len(current.args) > 32:
+            return ""
+        related = (current.__cause__, current.__context__,
+                   getattr(current, "reason", None),
+                   getattr(current, "original_error", None), *current.args)
+        pending.extend(item for item in related if isinstance(item, BaseException))
+    return "network"
 
 
 class HTTPClient:
@@ -180,7 +205,15 @@ class HTTPClient:
                 response._content = bytes(body)
                 response._content_consumed = True
                 return response
-            except (requests.ConnectionError, requests.Timeout):
+            except requests.exceptions.SSLError:
+                raise APIException(
+                    "音乐 API TLS 校验失败", error_code="tls") from None
+            except (requests.ConnectionError, requests.Timeout) as exc:
+                code = _request_error_code(exc)
+                if code != "network":
+                    message = ("音乐 API TLS 校验失败" if code == "tls"
+                               else "音乐 API 网络请求失败")
+                    raise APIException(message, error_code=code) from None
                 if attempt < HTTPClient.RETRY_TIMES - 1:
                     time.sleep(2 ** attempt)
             except requests.RequestException:
@@ -188,7 +221,7 @@ class HTTPClient:
             finally:
                 if response is not None:
                     response.close()
-        raise APIException("音乐 API 连接失败，重试后仍不可用") from None
+        raise APIConnectionError("音乐 API 连接失败，重试后仍不可用") from None
 
     @staticmethod
     def post_retry(url: str, data: Dict[str, Any],
@@ -218,7 +251,59 @@ class HTTPClient:
 
 class APIException(Exception):
     """API异常类"""
-    pass
+    def __init__(self, message: str, *, error_code: str = ""):
+        super().__init__(message)
+        self.error_code = error_code
+
+
+class APIConnectionError(APIException):
+    """连接/超时重试耗尽；TLS 与业务拒绝不属于此类。"""
+    def __init__(self, message: str):
+        super().__init__(message, error_code="network")
+
+
+def _normalize_media_url(value: Any) -> Optional[str]:
+    """只把网易官方 CDN 的标准 HTTP 地址升级为 HTTPS。"""
+    if value is None or value == "":
+        return value
+    if (not isinstance(value, str) or len(value) > 8192 or "\\" in value
+            or any(ord(char) <= 0x20 or ord(char) == 0x7f for char in value)):
+        raise APIException("媒体下载地址无效")
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+        host = (parsed.hostname or "").lower()
+    except (TypeError, ValueError):
+        raise APIException("媒体下载地址无效") from None
+    scheme = parsed.scheme.lower()
+    if (scheme not in {"http", "https"}
+            or port not in (None, 80 if scheme == "http" else 443)
+            or parsed.netloc.endswith(":") or parsed.username is not None
+            or parsed.password is not None or parsed.fragment
+            or len(host) > 253 or not host.isascii()
+            or not re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", host)
+            or any(not label or len(label) > 63 or label.startswith("-")
+                   or label.endswith("-") for label in host.split("."))
+            or (host != "music.126.net" and not host.endswith(".music.126.net"))):
+        raise APIException("媒体下载目标不受支持")
+    if scheme == "http":
+        return urllib.parse.urlunsplit(("https", host, parsed.path, parsed.query, ""))
+    return value
+
+
+def _same_song_id(requested, returned) -> bool:
+    """Match only positive, bounded platform IDs without coercing other types."""
+    def number(value):
+        if type(value) is int:
+            return value if 0 < value <= 2 ** 63 - 1 else None
+        if (isinstance(value, str) and 0 < len(value) <= 19
+                and value.isascii() and value.isdecimal()):
+            parsed = int(value)
+            return parsed if 0 < parsed <= 2 ** 63 - 1 else None
+        return None
+
+    expected = number(requested)
+    return expected is not None and expected == number(returned)
 
 
 class NeteaseAPI:
@@ -243,6 +328,8 @@ class NeteaseAPI:
             APIException: API调用失败时抛出
         """
         try:
+            if not _same_song_id(song_id, song_id):
+                raise APIException("歌曲 ID 无效")
             config = APIConstants.DEFAULT_CONFIG.copy()
             config["requestId"] = str(randrange(20000000, 30000000))
             
@@ -260,12 +347,24 @@ class NeteaseAPI:
             response_text = self.http_client.post_request(APIConstants.SONG_URL_V1, params, cookies)
             
             result = json.loads(response_text)
+            if not isinstance(result, dict):
+                raise APIException("解析音乐地址响应失败")
             if result.get('code') != 200:
-                raise APIException(f"获取歌曲URL失败: {result.get('message', '未知错误')}")
+                raise APIException("获取歌曲URL失败，平台暂未提供可用结果")
+            data = result.get('data')
+            if data is not None:
+                if not isinstance(data, list) or len(data) > 1:
+                    raise APIException("解析音乐地址响应失败")
+                for item in data:
+                    if (not isinstance(item, dict)
+                            or not _same_song_id(song_id, item.get('id'))):
+                        raise APIException("解析音乐地址响应失败")
+                    if 'url' in item:
+                        item['url'] = _normalize_media_url(item['url'])
             
             return result
-        except (json.JSONDecodeError, KeyError) as e:
-            raise APIException(f"解析响应数据失败: {e}")
+        except (json.JSONDecodeError, KeyError):
+            raise APIException("解析音乐地址响应失败") from None
     
     def get_song_detail(self, song_id: int) -> Dict[str, Any]:
         """获取歌曲详细信息
@@ -281,19 +380,29 @@ class NeteaseAPI:
             APIException: API 调用失败（code != 200）时抛出
         """
         try:
+            if not _same_song_id(song_id, song_id):
+                raise APIException("歌曲 ID 无效")
             data = {'c': json.dumps([{"id": song_id, "v": 0}])}
             response = HTTPClient.post_retry(APIConstants.SONG_DETAIL_V3, data)
 
             result = response.json()
+            if not isinstance(result, dict):
+                raise APIException("解析歌曲详情响应失败")
             if result.get('code') != 200:
-                raise APIException(f"获取歌曲详情失败: {result.get('message', '未知错误')}")
+                raise APIException("获取歌曲详情失败，平台暂未提供可用结果")
 
-            songs = result.get('songs') or []
+            songs = result.get('songs')
+            if songs is None:
+                return {}
+            if (not isinstance(songs, list) or len(songs) > 1
+                    or any(not isinstance(song, dict)
+                           or not _same_song_id(song_id, song.get('id')) for song in songs)):
+                raise APIException("解析歌曲详情响应失败")
             return songs[0] if songs else {}
-        except requests.RequestException as e:
-            raise APIException(f"获取歌曲详情请求失败: {e}")
-        except json.JSONDecodeError as e:
-            raise APIException(f"解析歌曲详情响应失败: {e}")
+        except requests.RequestException:
+            raise APIException("获取歌曲详情请求失败") from None
+        except json.JSONDecodeError:
+            raise APIException("解析歌曲详情响应失败") from None
     
     def get_lyric(self, song_id: int, cookies: Dict[str, str]) -> Dict[str, Any]:
         """获取歌词信息
@@ -303,12 +412,14 @@ class NeteaseAPI:
             cookies: 用户cookies
 
         Returns:
-            {'lric': str, 'tlyric': str} 干净结构（lrc 可能为空字符串）
+            {'lrc': str, 'tlyric': str} 干净结构（歌词可能为空字符串）
 
         Raises:
             APIException: API调用失败时抛出
         """
         try:
+            if not _same_song_id(song_id, song_id):
+                raise APIException("歌曲 ID 无效")
             data = {
                 'id': song_id,
                 'cp': 'false',
@@ -324,20 +435,29 @@ class NeteaseAPI:
             response = HTTPClient.post_retry(APIConstants.LYRIC_API, data, cookies)
 
             result = response.json()
+            if not isinstance(result, dict):
+                raise APIException("解析歌词响应失败")
             if result.get('code') != 200:
-                raise APIException(f"获取歌词失败: {result.get('message', '未知错误')}")
+                raise APIException("获取歌词失败，平台暂未提供可用结果")
 
-            # 返回干净结构（与 playlist_detail/album_detail 风格一致）
-            lrc_obj = result.get('lrc') or {}
-            tlyric_obj = result.get('tlyric') or {}
-            return {
-                'lrc': lrc_obj.get('lyric', '') or '',
-                'tlyric': tlyric_obj.get('lyric', '') or '',
-            }
-        except requests.RequestException as e:
-            raise APIException(f"获取歌词请求失败: {e}")
-        except json.JSONDecodeError as e:
-            raise APIException(f"解析歌词响应失败: {e}")
+            lyrics = {}
+            for name in ('lrc', 'tlyric'):
+                item = result.get(name)
+                if item is None:
+                    item = {}
+                if not isinstance(item, dict):
+                    raise APIException("解析歌词响应失败")
+                text = item.get('lyric')
+                if text is None:
+                    text = ''
+                if not isinstance(text, str):
+                    raise APIException("解析歌词响应失败")
+                lyrics[name] = text
+            return lyrics
+        except requests.RequestException:
+            raise APIException("获取歌词请求失败") from None
+        except json.JSONDecodeError:
+            raise APIException("解析歌词响应失败") from None
     
     def search_music(self, keywords: str, cookies: Dict[str, str], limit: int = 10) -> List[Dict[str, Any]]:
         """搜索音乐

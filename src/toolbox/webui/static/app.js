@@ -636,273 +636,10 @@
   }
 
   function renderInfoAccounts(root) {
-    setLoading(root, '正在读取账号清单…');
-    api('/api/info-accounts').then(function (data) {
-      root.replaceChildren();
-      var accounts = data.accounts || [];
-      var settings = data.settings || {};
-      var selected = new Set();
-      var platformSel = h('select', { class: 'select' });
-      platformSel.appendChild(h('option', { value: '' }, '全部平台'));
-      (data.by_platform || []).forEach(function (item) {
-        platformSel.appendChild(h('option', { value: item.key },
-          item.name + '（' + item.count + '）'));
-      });
-      platformSel.value = state.info_accounts.platform || '';
-      var tableHost = h('div');
-      var jobHost = h('div');
-      var resultHost = h('div');
-      var selectedLabel = h('span', { class: 'muted small' }, '已选 0 个');
-      var scopeSel = h('select', { class: 'select' },
-        h('option', { value: 'all' }, '全部账号'),
-        h('option', { value: 'selected' }, '选中账号'));
-      scopeSel.value = state.info_accounts.scope || 'all';
-      var countInput = h('input', {
-        class: 'input', style: 'width:80px', value: String(settings.count || 10)
-      });
-      var incCheck = h('input', {
-        type: 'checkbox', checked: !!settings.incremental
-      });
-      var dateStart = h('input', {
-        class: 'input', style: 'width:130px', type: 'date',
-        value: settings.date_start || ''
-      });
-      var dateEnd = h('input', {
-        class: 'input', style: 'width:130px', type: 'date',
-        value: settings.date_end || ''
-      });
-      var parseText = h('textarea', {
-        class: 'textarea', rows: '3',
-        placeholder: '一行一个链接或整段分享文案（最多 200 行）'
-      });
-      var parseBtn = h('button', { class: 'btn primary', type: 'button' }, '开始处理');
-      var fetchBtn = h('button', { class: 'btn primary', type: 'button' }, '获取最新');
-      var busy = false;
-
-      function visibleRows() {
-        return accounts.filter(function (row) {
-          return !state.info_accounts.platform
-            || row.platform === state.info_accounts.platform;
-        });
-      }
-
-      function syncRun() {
-        selectedLabel.textContent = '已选 ' + selected.size + ' 个';
-        var target = scopeSel.value === 'selected' ? selected.size : accounts.length;
-        scopeSel.options[1].textContent = '选中账号（' + selected.size + '）';
-        fetchBtn.disabled = busy || target === 0;
-        fetchBtn.textContent = busy ? '处理中…' : '获取最新';
-        parseBtn.disabled = busy;
-        parseBtn.textContent = busy ? '处理中…' : '开始处理';
-        scopeSel.disabled = busy;
-      }
-
-      function draw() {
-        var rows = visibleRows();
-        if (!rows.length) {
-          tableHost.replaceChildren(empty(
-            accounts.length
-              ? '当前平台没有账号。'
-              : '暂无账号。可在上方批量粘贴账号主页链接后点「开始处理」。'));
-          syncRun();
-          return;
-        }
-        var head = h('tr');
-        ['', '平台', '账号', '链接', '分组', '备注', '类型']
-          .forEach(function (title) {
-            head.appendChild(h('th', null, title));
-          });
-        var body = h('tbody');
-        rows.forEach(function (row) {
-          var kindLabels = { auto: '自动', video: '只视频',
-            dynamic: '只动态', all: '全部' };
-          var check = h('input', {
-            type: 'checkbox', checked: selected.has(row.url)
-          });
-          check.addEventListener('change', function () {
-            if (check.checked) selected.add(row.url);
-            else selected.delete(row.url);
-            syncRun();
-          });
-          body.appendChild(h('tr', null,
-            h('td', { style: 'width:32px' }, check),
-            h('td', null, h('span', { class: 'badge' },
-              row.platform_name || '未知')),
-            h('td', null, row.name || '-'),
-            h('td', { class: 'ellipsis' }, row.url
-              ? h('a', { href: row.url, target: '_blank',
-                rel: 'noopener noreferrer' }, row.url)
-              : '-'),
-            h('td', { class: 'muted small' }, row.groups || '-'),
-            h('td', { class: 'muted small' }, row.note || '-'),
-            h('td', null, kindLabels[row.kind] || row.kind || '-')));
-        });
-        tableHost.replaceChildren(h('div', { class: 'table-wrap' },
-          h('table', { class: 'db-table' },
-            h('thead', null, head), body)));
-        syncRun();
-      }
-
-      platformSel.addEventListener('change', function () {
-        state.info_accounts.platform = platformSel.value;
-        draw();
-      });
-      scopeSel.addEventListener('change', function () {
-        state.info_accounts.scope = scopeSel.value;
-        syncRun();
-      });
-      incCheck.addEventListener('change', function () {
-        post('/api/info-accounts/settings', {
-          incremental: incCheck.checked
-        }).catch(function (error) {
-          toast('增量模式保存失败：' + error.message, 'error');
-        });
-      });
-      function saveDates() {
-        post('/api/info-accounts/settings', {
-          date_start: dateStart.value, date_end: dateEnd.value
-        }).then(function () {
-          toast('日期段已保存', 'success');
-        }).catch(function (error) {
-          toast('日期段保存失败：' + error.message, 'error');
-        });
-      }
-      dateStart.addEventListener('change', saveDates);
-      dateEnd.addEventListener('change', saveDates);
-
-      function runJob(path, body) {
-        busy = true;
-        syncRun();
-        post(path, body).then(function (data) {
-          watchJob(jobHost, data.job, function (job) {
-            busy = false;
-            var result = job.result || {};
-            toast(result.summary || '完成',
-              result.cancelled ? 'info' : 'success');
-            resultHost.replaceChildren();
-            if (result.counts) {
-              var c = result.counts;
-              resultHost.appendChild(h('div', {
-                class: 'muted small', style: 'margin-top:6px'
-              }, '新增账号 ' + c.accounts + '，重复账号 '
-                + c.duplicate_accounts + '，作品 ' + c.posts
-                + ' 条（新入库 ' + c.new_posts + '），失败 ' + c.failed));
-            }
-            syncRun();
-            if (path.indexOf('parse') >= 0) {
-              setTimeout(function () { renderInfoAccounts(root); }, 600);
-            }
-          }, {
-            cancelable: true,
-            onSettled: function (job) {
-              busy = false;
-              syncRun();
-              if (job.status === 'error') {
-                toast('任务失败：' + (job.error || '未知错误'), 'error');
-              }
-            }
-          });
-        }).catch(function (error) {
-          busy = false;
-          syncRun();
-          toast('任务失败：' + error.message, 'error');
-        });
-      }
-
-      parseBtn.addEventListener('click', function () {
-        if (!parseText.value.trim()) {
-          toast('请粘贴账号主页或作品链接', 'warning');
-          return;
-        }
-        runJob('/api/info-accounts/parse', { text: parseText.value });
-      });
-      fetchBtn.addEventListener('click', function () {
-        var urls = scopeSel.value === 'selected'
-          ? Array.from(selected) : [];
-        if (scopeSel.value === 'selected' && !urls.length) {
-          toast('请勾选要采集的账号，或把采集范围改为「全部账号」', 'warning');
-          return;
-        }
-        runJob('/api/info-accounts/collect', {
-          urls: urls,
-          count: Number(countInput.value) || 10,
-          incremental: incCheck.checked,
-          date_start: dateStart.value,
-          date_end: dateEnd.value
-        });
-      });
-
-      function setting(label, value) {
-        return h('div', { class: 'metric' },
-          h('div', { class: 'label' }, label),
-          h('div', { class: 'value' }, value));
-      }
-
-      root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
-        h('div', { class: 'row-title' }, '批量添加 / 解析'),
-        h('div', { class: 'muted small', style: 'margin:4px 0 6px' },
-          '一行一个，支持整段分享文案：账号主页链接 → 添加账号；'
-          + '作品 / 视频链接 → 解析并存入采集结果。'),
-        parseText,
-        h('div', { class: 'toolbar', style: 'margin-top:8px' },
-          parseBtn,
-          h('span', { class: 'muted small' },
-            '处理过程与结果见下方运行日志；最多 200 行。'))));
-      root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
-        h('div', { class: 'toolbar' },
-          h('span', { class: 'row-title' }, '账号列表'),
-          h('span', { class: 'muted small' },
-            '共 ' + fmtNumber(data.total) + ' 个账号'),
-          h('button', {
-            class: 'btn', type: 'button',
-            onclick: function () {
-              visibleRows().forEach(function (row) { selected.add(row.url); });
-              draw();
-            }
-          }, '全选本页'),
-          h('button', {
-            class: 'btn', type: 'button',
-            onclick: function () {
-              visibleRows().forEach(function (row) { selected.delete(row.url); });
-              draw();
-            }
-          }, '全不选'),
-          h('span', { style: 'flex:1' }),
-          selectedLabel,
-          h('span', { class: 'muted small' }, '平台'), platformSel),
-        tableHost));
-      root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
-        h('div', { class: 'row-title' }, '采集设置'),
-        h('div', { class: 'toolbar', style: 'margin-top:8px' },
-          h('span', { class: 'muted small' }, '采集范围'), scopeSel,
-          h('span', { class: 'muted small' }, '每账号条数'), countInput,
-          h('label', { class: 'muted small' }, incCheck, ' 增量模式'),
-          h('span', { class: 'muted small' }, '日期段'), dateStart,
-          h('span', { class: 'muted small' }, '~'), dateEnd),
-        h('div', { class: 'metric-grid', style: 'margin-top:8px' },
-          setting('平台数', String((data.by_platform || []).length)),
-          setting('限流', '每 ' + (settings.rate_count || 10) + ' 个停 '
-            + (settings.rate_interval || 10) + ' 秒'),
-          setting('获取后自动下载', settings.auto_download ? '开' : '关'),
-          setting('账号配置', '桌面端维护')),
-        h('div', { class: 'muted small', style: 'margin-top:8px' },
-          '增量模式表示只把新内容投影到增量库；关闭时按作品导出文件。'
-          + '账号增删改仍在桌面端。')));
-      root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
-        h('div', { class: 'toolbar' },
-          fetchBtn,
-          h('span', { class: 'muted small' },
-            scopeSel.value === 'selected'
-              ? '只采集勾选的账号' : '采集全部账号的最新内容'),
-          h('span', { class: 'spacer' }),
-          h('span', { class: 'muted small' }, '会话定时仍在桌面端'))));
-      root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
-        h('div', { class: 'card-title' }, '运行'),
-        jobHost,
-        resultHost));
-      draw();
-    }).catch(function (error) {
-      setError(root, error, function () { renderInfoAccounts(root); });
+    window.renderInfoAccountCollection(root, {
+      h: h, api: api, post: post, watchJob: watchJob, state: state.info_accounts,
+      cycleSort: cycleSort, sortRows: sortRows, columnTools: columnTools,
+      isCurrent: function () { return state.route === 'info_accounts'; }
     });
   }
 
@@ -1266,9 +1003,192 @@
     load();
   }
 
+  function createCollectedDownloadUI(page, cap, changed, current) {
+    cap = cap || {};
+    var valid = cap.available === true && Array.isArray(cap.qualities)
+      && cap.qualities.length > 0 && cap.qualities.length <= 12
+      && cap.qualities.every(function (v) { return typeof v === 'string' && v.length <= 30; })
+      && Array.isArray(cap.threads) && cap.threads.length > 0
+      && cap.threads.every(function (v) { return Number.isInteger(v) && [1, 2, 4, 8, 16, 32, 64].indexOf(v) >= 0; })
+      && cap.qualities.indexOf(cap.default_quality) >= 0 && cap.threads.indexOf(cap.default_threads) >= 0
+      && Number.isInteger(cap.max_records) && cap.max_records > 0 && cap.max_records <= 500;
+    var quality = h('select', { class: 'input', 'aria-label': '下载画质', style: 'width:140px;max-width:100%' });
+    var threads = h('select', { class: 'input', 'aria-label': '下载线程', style: 'width:140px;max-width:100%' });
+    if (valid) {
+      cap.qualities.forEach(function (v) { quality.appendChild(h('option', { value: v }, v)); });
+      cap.threads.forEach(function (v) { threads.appendChild(h('option', { value: String(v) }, String(v))); });
+      var draft = state.collected.downloadDraft || {};
+      quality.value = cap.qualities.indexOf(draft.quality) >= 0 ? draft.quality : cap.default_quality;
+      threads.value = String(cap.threads.indexOf(draft.threads) >= 0 ? draft.threads : cap.default_threads);
+    }
+    function draftChanged() { state.collected.downloadDraft = { quality: quality.value, threads: Number(threads.value) }; }
+    quality.addEventListener('change', draftChanged); threads.addEventListener('change', draftChanged);
+    [quality, threads].forEach(function (field) { field.addEventListener('wheel', function () { field.blur(); }); });
+    var note = h('div', { class: 'muted small', style: 'overflow-wrap:anywhere' }, valid
+      ? [cap.thread_note, cap.quality_note, cap.unsupported_note].filter(Boolean).join(' ')
+      : '受控下载能力不可用，请刷新概览后重试。');
+    var controls = h('div', {}, h('div', { class: 'toolbar' },
+      h('label', { class: 'check' }, '下载画质', quality),
+      h('label', { class: 'check' }, '下载线程', threads)), note);
+    var host = h('div', { 'data-download-status': '', 'aria-live': 'polite' });
+    var markerKey = 'webui-collected-download-v1';
+    if (!state.collected.downloadTask) {
+      try {
+        var rawMarker = sessionStorage.getItem(markerKey);
+        if (rawMarker !== null) {
+          var marker = JSON.parse(rawMarker);
+          var known = marker && typeof marker === 'object' && !Array.isArray(marker)
+            && typeof marker.job === 'string' && /^[0-9a-f]{12}$/.test(marker.job)
+            && Number.isInteger(marker.count) && marker.count > 0 && marker.count <= cap.max_records;
+          state.collected.downloadTask = { phase: known ? 'running' : 'unknown', job: known ? marker.job : '', count: known ? marker.count : 0 };
+        }
+      } catch (ignored) { state.collected.downloadTask = { phase: 'unknown', job: '', count: 0 }; }
+    }
+    function remember(task) {
+      try { sessionStorage.setItem(markerKey, JSON.stringify({ job: task.job || '', count: task.count || 0 })); return true; }
+      catch (ignored) { return false; }
+    }
+    function forget() { try { sessionStorage.removeItem(markerKey); } catch (ignored) {} }
+    function active(task) { return !!task && ['submitting', 'running', 'unknown'].indexOf(task.phase) >= 0; }
+    var dialogOpen = false;
+    function locked() { return dialogOpen || active(state.collected.downloadTask); }
+    function busy() { return !valid || locked(); }
+    function sync() {
+      quality.disabled = threads.disabled = busy();
+      if (current()) changed();
+    }
+    function receipt(result, status) {
+      var box = h('div', { class: 'card', 'data-download-receipt': '', style: 'margin-top:12px;overflow-wrap:anywhere' });
+      var complete = result && result.complete === true && status === 'done';
+      box.appendChild(h('div', { class: 'row-title' }, complete ? '下载已完成' : status === 'cancelled' ? '下载已取消，已完成文件保留' : '下载未完整完成，请核对逐项回执'));
+      if (!result || typeof result !== 'object' || Array.isArray(result)) {
+        box.appendChild(h('div', { class: 'muted small' }, '任务已经结束，但下载回执不可用；请核对服务端文件。'));
+      } else {
+        box.appendChild(h('div', {}, String(result.summary || '请按逐项回执核对已完成和未完成内容。')));
+        if (Array.isArray(result.files)) {
+          var labels = { downloaded: '已下载', skipped: '已跳过', failed: '失败', unsupported: '不支持', cancelled: '已取消', unstarted: '未开始', published_unverified: '已发布待核对' };
+          var files = result.files.slice(0, 2000), at = 0;
+          var more = h('button', { type: 'button', class: 'btn', style: 'margin-top:8px' }, '显示更多回执');
+          box.appendChild(more);
+          function drawFiles() {
+            var end = Math.min(at + 20, files.length);
+            for (; at < end; at++) {
+              var file = files[at];
+              if (!file || typeof file !== 'object') continue;
+              box.insertBefore(h('div', { class: 'small', style: 'margin-top:4px;overflow-wrap:anywhere' },
+                (labels[file.status] || '待核对') + ' · ' + String(file.name || ('条目 ' + (Number.isInteger(file.record) && file.record >= 0 ? file.record + 1 : at + 1)))
+                + (file.message ? ' · ' + String(file.message) : '')), more);
+            }
+            more.hidden = at >= files.length;
+            more.textContent = '显示更多回执（已显示 ' + at + ' / ' + files.length + '）';
+          }
+          more.addEventListener('click', drawFiles); drawFiles();
+          if (result.files.length > files.length) box.appendChild(h('div', { class: 'muted small' }, '另有回执超过页面预算，请保留任务编号核对完整回执。'));
+        }
+      }
+      return box;
+    }
+    var timer = null;
+    function draw() {
+      if (!current()) return;
+      clearTimeout(timer); host.replaceChildren();
+      var task = state.collected.downloadTask;
+      if (!task) { sync(); return; }
+      if (task.phase === 'settled') { host.appendChild(receipt(task.result, task.status)); sync(); return; }
+      var box = h('div', { class: 'job', style: 'margin-top:12px;overflow-wrap:anywhere' });
+      var message = h('span', { class: 'job-status' });
+      var bar = h('div', { class: 'progress is-indeterminate' }, h('i', { style: 'width:35%' }));
+      box.appendChild(message);
+      if (task.phase === 'unknown') {
+        message.textContent = '下载提交结果未确认，可能已经开始。本页已锁定重复提交；请先在服务端核对本次下载。';
+        box.appendChild(h('div', { class: 'muted small' }, '当前接口没有按提交标识查询任务的能力，页面不会自动重发下载请求。'));
+      } else if (task.phase === 'submitting') {
+        message.textContent = '正在提交 ' + task.count + ' 条下载…'; box.appendChild(bar);
+      } else {
+        message.textContent = task.pollError || task.message || '下载进行中';
+        box.appendChild(h('div', { class: 'muted small' }, '任务编号：' + task.job)); box.appendChild(bar);
+        if (Number.isFinite(task.progress)) { bar.classList.remove('is-indeterminate'); bar.firstChild.style.width = Math.round(Math.max(0, Math.min(1, task.progress)) * 100) + '%'; }
+        var cancel = h('button', { class: 'btn', type: 'button', disabled: !!task.cancelRequested }, task.cancelRequested ? '取消中…' : '取消任务');
+        cancel.addEventListener('click', function () {
+          if (task !== state.collected.downloadTask || task.cancelRequested || !current()) return;
+          task.cancelRequested = true; draw();
+          post('/api/jobs/' + task.job + '/cancel', {}).then(function () {
+            if (task === state.collected.downloadTask && current()) poll(task);
+          }).catch(function () {
+            if (task !== state.collected.downloadTask) return;
+            task.pollError = '取消结果未确认，请重新读取任务状态；不会自动重发取消请求。'; if (current()) draw();
+          });
+        });
+        box.appendChild(h('div', { class: 'toolbar', style: 'margin-top:8px' }, cancel,
+          h('button', { class: 'btn', type: 'button', onclick: function () { poll(task); } }, '重新读取任务状态')));
+        if (task.logs) box.appendChild(h('pre', { class: 'job-log' }, task.logs));
+      }
+      host.appendChild(box); sync();
+    }
+    function poll(task) {
+      if (!current() || task !== state.collected.downloadTask || task.phase !== 'running' || task.polling) return;
+      clearTimeout(timer); task.polling = true;
+      var pollSequence = task.pollSequence = (task.pollSequence || 0) + 1;
+      api('/api/jobs/' + task.job).then(function (job) {
+        if (task !== state.collected.downloadTask || pollSequence !== task.pollSequence) return;
+        task.polling = false;
+        if (!job || job.id !== task.job || job.kind !== 'collected_download' || ['queued', 'pending', 'running', 'done', 'error', 'cancelled'].indexOf(job.status) < 0) throw new Error('下载任务回执不匹配');
+        task.pollError = ''; task.message = job.message; task.progress = job.progress;
+        task.logs = Array.isArray(job.logs) ? job.logs.slice(-300).join('\n') : '';
+        if (['done', 'error', 'cancelled'].indexOf(job.status) >= 0) { task.phase = 'settled'; task.status = job.status; task.result = job.result; forget(); }
+        if (!current()) return;
+        draw(); if (task.phase === 'running') timer = setTimeout(function () { poll(task); }, 700);
+      }).catch(function () {
+        if (task !== state.collected.downloadTask || pollSequence !== task.pollSequence) return;
+        task.polling = false;
+        task.pollError = '下载状态读取失败，任务可能仍在进行。请重新读取，页面不会重新提交下载。'; if (current()) draw();
+      });
+    }
+    function submit(keys, selectedQuality, selectedThreads) {
+      var task = { phase: 'submitting', job: '', count: keys.length };
+      if (!remember(task)) { host.replaceChildren(empty('下载未提交：无法保留本次提交状态，请允许会话存储后重试。')); return; }
+      state.collected.downloadTask = task; draw();
+      post('/api/collected/download', { keys: keys.slice(), quality: selectedQuality, threads: selectedThreads }).then(function (data) {
+        if (task !== state.collected.downloadTask) return;
+        if (!data || typeof data.job !== 'string' || !/^[0-9a-f]{12}$/.test(data.job)) throw new Error('任务编号缺失');
+        task.phase = 'running'; task.job = data.job; remember(task); if (current()) { draw(); poll(task); }
+      }).catch(function () { if (task !== state.collected.downloadTask) return; task.phase = 'unknown'; remember(task); if (current()) draw(); });
+    }
+    function start(keys) {
+      if (busy() || !current()) return;
+      var threadValue = Number(threads.value);
+      if (!Array.isArray(keys) || !keys.length || keys.length > cap.max_records
+          || keys.some(function (key) { return typeof key !== 'string' || !key || key.length > 2048 || /[\u0000-\u001f\u007f]/.test(key); })
+          || new Set(keys).size !== keys.length || cap.qualities.indexOf(quality.value) < 0
+          || !Number.isInteger(threadValue) || String(threadValue) !== threads.value || cap.threads.indexOf(threadValue) < 0) {
+        host.replaceChildren(empty('下载未提交：请选择有效条目、画质和线程；一次最多 ' + cap.max_records + ' 条。')); return;
+      }
+      var selectedQuality = quality.value, selectedThreads = threadValue, confirmedKeys = keys.slice(); draftChanged();
+      var dialog = h('dialog', { style: 'max-width:calc(100vw - 32px);width:520px;background:var(--panel);color:var(--text);border:1px solid var(--border);border-radius:12px;padding:16px' });
+      var cancel = h('button', { class: 'btn', type: 'button', autofocus: true }, '取消');
+      var proceed = h('button', { class: 'btn primary', type: 'button' }, '开始下载');
+      dialog.appendChild(h('div', { class: 'row-title' }, '下载勾选媒体'));
+      dialog.appendChild(h('p', {}, '将下载 ' + keys.length + ' 条记录，画质「' + selectedQuality + '」，最多 ' + selectedThreads + ' 个文件并行，保存到服务端导出目录。已有同名文件保留；不支持的画质或格式会明确失败。'));
+      dialog.appendChild(h('div', { class: 'toolbar', style: 'justify-content:flex-end' }, cancel, proceed));
+      dialogOpen = true; sync();
+      function close() { dialog.close(); dialog.remove(); dialogOpen = false; sync(); }
+      cancel.addEventListener('click', close);
+      dialog.addEventListener('cancel', function (event) { event.preventDefault(); close(); });
+      dialog.addEventListener('keydown', function (event) { if (event.key === 'Enter') { event.preventDefault(); close(); } });
+      proceed.addEventListener('click', function () { if (!valid || active(state.collected.downloadTask) || !current()) { close(); return; } proceed.disabled = true; close(); submit(confirmedKeys, selectedQuality, selectedThreads); });
+      page.appendChild(dialog); dialog.showModal(); cancel.focus();
+    }
+    return { controls: controls, host: host, busy: busy, locked: locked, start: start,
+      restore: function () { draw(); var task = state.collected.downloadTask; if (task && task.phase === 'running') { task.pollSequence = (task.pollSequence || 0) + 1; task.polling = false; poll(task); } } };
+  }
+
   function renderCollected(root) {
+    var generation = (state.collected.generation || 0) + 1;
+    state.collected.generation = generation;
+    function current() { return root.isConnected && state.route === 'collected' && generation === state.collected.generation; }
     setLoading(root, '正在读取采集结果概览…');
     api('/api/collected/overview').then(function (overview) {
+      if (!current()) return;
       state.collected.overview = overview;
       if (!state.collected.formats.size) {
         overview.formats.forEach(function (fmt) { state.collected.formats.add(fmt); });
@@ -1316,6 +1236,7 @@
 
       var grid = h('div', { class: 'grid cols-4 collected-grid' });
       var cols = {};
+      var downloadUI = createCollectedDownloadUI(root, overview.download, updateInfo, current);
 
       function column(key) {
         return state.collected.cols[key];
@@ -1350,10 +1271,10 @@
           + (noFormats ? '未选择'
             : Array.from(state.collected.formats).join(' / '));
         if (total > maxDelete) info.textContent += ' · 删除上限 20,000 条';
-        exportSelected.disabled = total === 0 || noFormats || mutationBusy;
-        downloadSelected.disabled = total === 0 || mutationBusy;
-        deleteSelected.disabled = total === 0 || total > maxDelete || mutationBusy;
-        clearAll.disabled = totalItems() === 0 || mutationBusy;
+        exportSelected.disabled = total === 0 || noFormats || mutationBusy || downloadUI.locked();
+        downloadSelected.disabled = total === 0 || mutationBusy || downloadUI.busy();
+        deleteSelected.disabled = total === 0 || total > maxDelete || mutationBusy || downloadUI.locked();
+        clearAll.disabled = totalItems() === 0 || mutationBusy || downloadUI.locked();
         Object.keys(cols).forEach(updateColumnButtons);
       }
 
@@ -1361,9 +1282,9 @@
         var col = column(key);
         var count = col.selected.size;
         col.refs.exportBtn.disabled = count === 0
-          || state.collected.formats.size === 0 || mutationBusy;
-        col.refs.downloadBtn.disabled = count === 0 || mutationBusy;
-        col.refs.clearBtn.disabled = !col.total || mutationBusy;
+          || state.collected.formats.size === 0 || mutationBusy || downloadUI.locked();
+        col.refs.downloadBtn.disabled = count === 0 || mutationBusy || downloadUI.busy();
+        col.refs.clearBtn.disabled = !col.total || mutationBusy || downloadUI.locked();
       }
 
       function drawColumn(key) {
@@ -1436,15 +1357,18 @@
 
       function loadColumn(key) {
         var col = column(key);
+        var requestSequence = col.requestSequence = (col.requestSequence || 0) + 1;
         setLoading(col.refs.list, '正在读取条目…');
         api('/api/collected/items?platform=' + encodeURIComponent(key)
           + '&page=' + col.page
           + '&page_size=' + state.collected.pageSize
           + '&q=' + encodeURIComponent(state.collected.q))
           .then(function (data) {
+            if (!current() || requestSequence !== col.requestSequence) return;
             col.data = data;
             drawColumn(key);
           }).catch(function (error) {
+            if (!current() || requestSequence !== col.requestSequence) return;
             setError(col.refs.list, error, function () { loadColumn(key); });
           });
       }
@@ -1460,6 +1384,7 @@
         api('/api/collected/keys?platform=' + encodeURIComponent(key)
           + '&q=' + encodeURIComponent(state.collected.q))
           .then(function (data) {
+            if (!current()) return;
             var col = column(key);
             var keys = data.keys || [];
             if (mode === 'all') {
@@ -1475,11 +1400,13 @@
             if (col.data) drawColumn(key);
             updateInfo();
           }).catch(function (error) {
+            if (!current()) return;
             toast('选择失败：' + error.message, 'error');
           });
       }
 
       function startExport(keys, platform) {
+        if (!current() || downloadUI.locked() || mutationBusy) return;
         var formats = Array.from(state.collected.formats);
         if (!formats.length) {
           toast('请至少选择一种导出格式', 'error');
@@ -1495,36 +1422,21 @@
           keys: keys, platform: platform || '', keyword: '',
           formats: formats, comment_pages: Number(comment.value || 0)
         }).then(function (data) {
+          if (!current()) return;
           watchJob(jobHost, data.job, function () {
+            if (!current()) return;
             toast('导出完成', 'success');
             updateInfo();
             loadAll();
           });
         }).catch(function (error) {
+          if (!current()) return;
           updateInfo();
           toast(error.message, 'error');
         });
       }
 
-      function startDownload(keys) {
-        if (!keys.length) {
-          toast('请先勾选要下载的条目', 'warning');
-          return;
-        }
-        if (!confirm('将按最高画质、4 线程把勾选内容下载到服务端导出目录，继续？')) {
-          return;
-        }
-        exportSelected.disabled = true;
-        downloadSelected.disabled = true;
-        post('/api/collected/download', { keys: keys }).then(function (data) {
-          watchJob(jobHost, data.job, function () {
-            updateInfo();
-          });
-        }).catch(function (error) {
-          updateInfo();
-          toast(error.message, 'error');
-        });
-      }
+      function startDownload(keys) { downloadUI.start(keys); }
 
       function submitMutation(path, payload, successLabel) {
         if (mutationBusy) return;
@@ -1532,6 +1444,7 @@
         updateInfo();
         payload.confirmed = true;
         post(path, payload).then(function (data) {
+          if (!current()) return;
           mutationBusy = false;
           Object.keys(state.collected.cols).forEach(function (key) {
             var col = state.collected.cols[key];
@@ -1543,7 +1456,9 @@
           else toast('采集结果已变化，列表已刷新', 'info');
           renderCollected(root);
         }).catch(function (error) {
+          if (!current()) return;
           mutationBusy = false;
+          if (!current()) return;
           updateInfo();
           toast(error.message, 'error');
         });
@@ -1654,6 +1569,7 @@
       search.addEventListener('input', function () {
         clearTimeout(searchTimer);
         searchTimer = setTimeout(function () {
+          if (!current()) return;
           state.collected.q = search.value.trim();
           loadAll();
           updateInfo();
@@ -1666,12 +1582,15 @@
             exportSelected, downloadSelected, deleteSelected, clearAll,
             h('span', { class: 'spacer' }), info),
           h('div', { class: 'toolbar', style: 'margin-top:8px' },
-            search, formatBoxes)),
+            search, formatBoxes),
+          h('div', { style: 'margin-top:8px' }, downloadUI.controls)),
         grid,
-        jobHost);
+        jobHost, downloadUI.host);
       updateInfo();
       loadAll();
+      downloadUI.restore();
     }).catch(function (error) {
+      if (!current()) return;
       setError(root, error, function () { renderCollected(root); });
     });
   }
@@ -3077,417 +2996,12 @@
   }
 
   function renderImageSorter(root) {
-    setLoading(root, '正在读取源文件夹…');
-    api('/api/image-sorter').then(function (data) {
-      root.replaceChildren();
-      var folders = data.folders || [];
-      var targets = data.targets || [];
-      var canWrite = !!data.can_write;
-      var workDir = data.work_dir || '';
-      var selected = new Set();
-      var currentItems = [];
-      var scanInfo = null;
-      var busy = null;
-      var checks = [];
-      var kindSel = h('select', { class: 'select' });
-      [['all', '全部'], ['image', '图片'], ['video', '视频']]
-        .forEach(function (pair) {
-          kindSel.appendChild(h('option', {
-            value: pair[0],
-            selected: pair[0] === state.image_sorter.kind
-          }, pair[1]));
-        });
-      var search = h('input', {
-        class: 'input grow', placeholder: '搜索文件名',
-        value: state.image_sorter.q || ''
-      });
-      var refreshBtn = h('button', {
-        class: 'btn', type: 'button'
-      }, '刷新扫描');
-      var stats = h('div', {
-        class: 'muted small', style: 'margin:8px 0'
-      });
-      var listHost = h('div');
-      var failHost = h('div');
-      var analysisHost = h('div');
-      var timer = null;
-
-      var targetSel = h('select', { class: 'select' });
-      if (!targets.length) {
-        targetSel.appendChild(h('option', { value: '' },
-          canWrite ? '工作目录下暂无子文件夹' : '未设置分类工作目录'));
-        targetSel.disabled = true;
-      } else {
-        targets.forEach(function (item) {
-          targetSel.appendChild(h('option', { value: item.name }, item.name));
-        });
-      }
-      var moveBtn = h('button', { class: 'btn', type: 'button', disabled: true }, '移动');
-      var copyBtn = h('button', { class: 'btn', type: 'button', disabled: true }, '复制');
-      var renameBtn = h('button', { class: 'btn', type: 'button', disabled: true }, '重命名');
-      var deleteBtn = h('button', {
-        class: 'btn danger', type: 'button', disabled: true
-      }, '移入删除');
-      var md5Btn = h('button', { class: 'btn', type: 'button', disabled: true }, '排除已分类');
-      var duplicateBtn = h('button', { class: 'btn', type: 'button', disabled: true }, '检测重复');
-      var compareBtn = h('button', {
-        class: 'btn', type: 'button', disabled: true,
-        title: '勾选两张 JPG / PNG / WEBP / BMP 图片，每张不超过 20 MB'
-      }, '比较图片');
-      var selectedLabel = h('span', { class: 'muted small' }, '已选 0 个');
-
-      function comparisonSelection() {
-        if (selected.size !== 2 || !window.MediaCompare) return [];
-        var pair = currentItems.filter(function (item) { return selected.has(item.ref); });
-        return pair.length === 2 && pair.every(window.MediaCompare.canPreview) ? pair : [];
-      }
-
-      function syncWrite() {
-        selectedLabel.textContent = '已选 ' + selected.size + ' 个';
-        var locked = busy !== null;
-        var listReady = !!scanInfo && !locked && timer === null;
-        var ready = listReady && canWrite && targets.length > 0;
-        moveBtn.disabled = !ready || selected.size === 0;
-        copyBtn.disabled = !ready || selected.size === 0;
-        deleteBtn.disabled = !ready || selected.size === 0;
-        renameBtn.disabled = !listReady || selected.size !== 1;
-        var analysisReady = listReady && currentItems.length > 0;
-        md5Btn.disabled = !analysisReady;
-        duplicateBtn.disabled = !analysisReady;
-        compareBtn.disabled = !listReady || comparisonSelection().length !== 2;
-        kindSel.disabled = locked;
-        search.disabled = locked;
-        refreshBtn.disabled = locked;
-        targetSel.disabled = locked || !targets.length;
-        checks.forEach(function (check) { check.disabled = locked; });
-      }
-
-      function analysisRefs() {
-        return selected.size
-          ? Array.from(selected)
-          : currentItems.map(function (item) { return item.ref; });
-      }
-
-      function itemName(ref) {
-        var item = currentItems.find(function (candidate) { return candidate.ref === ref; });
-        return item ? item.name : ref;
-      }
-
-      function runAnalysis(path, label, renderResult) {
-        if (busy || timer !== null || !scanInfo) return;
-        var refs = analysisRefs();
-        if (!refs.length) {
-          toast('请先扫描媒体文件', 'warning');
-          return;
-        }
-        busy = 'analysis';
-        syncWrite();
-        var pollRetry = null;
-        analysisHost.replaceChildren(h('div', { class: 'muted small' }, '正在提交分析任务…'));
-        post(path, { refs: refs }).then(function (result) {
-          if (!result.job) throw new Error('未取得分析任务，请重试');
-          watchJob(analysisHost, result.job, function (job) {
-            renderResult(job.result || {}, refs);
-            toast(label + '已完成', 'success');
-          }, { cancelable: true, preserveCancelledProgress: true,
-            clearPollErrorOnSuccess: true,
-            onPollError: function (_error, retry) {
-              if (pollRetry) return;
-              var retryBtn = h('button', { class: 'btn', type: 'button' }, '重试读取任务状态');
-              pollRetry = h('div', { class: 'toolbar', style: 'margin-top:6px' },
-                h('span', { class: 'muted small' }, '任务可能仍在运行，请重试读取状态。'), retryBtn);
-              retryBtn.addEventListener('click', function () {
-                pollRetry.remove();
-                pollRetry = null;
-                retry();
-              });
-              analysisHost.appendChild(pollRetry);
-            },
-            onSettled: function (job) {
-              if (pollRetry) pollRetry.remove();
-              busy = null;
-              if (job.status === 'cancelled') toast('已取消，当前列表保持不变', 'warning');
-              syncWrite();
-            } });
-        }).catch(function (error) {
-          busy = null;
-          analysisHost.replaceChildren(h('div', { class: 'badge warn' }, label + '失败：' + error.message));
-          toast(label + '失败：' + error.message, 'error');
-          syncWrite();
-        });
-      }
-
-      md5Btn.addEventListener('click', function () {
-        runAnalysis('/api/image-sorter/md5-filter', 'MD5排除',
-          function (result, refs) {
-            var scope = new Set(refs);
-            var kept = new Set(result.refs || []);
-            currentItems = currentItems.filter(function (item) {
-              return !scope.has(item.ref) || kept.has(item.ref);
-            });
-            renderItems();
-            analysisHost.appendChild(h('div', { class: 'muted small', style: 'margin-top:6px' },
-              result.summary || '已完成 MD5 排除'));
-          });
-      });
-      duplicateBtn.addEventListener('click', function () {
-        runAnalysis('/api/image-sorter/duplicates', '重复检测',
-          function (result) {
-            var groups = result.groups || [];
-            if (!groups.length) {
-              analysisHost.appendChild(h('div', { class: 'muted small', style: 'margin-top:6px' },
-                result.summary || '未发现重复文件'));
-              return;
-            }
-            var list = h('div', { class: 'artifact-list', style: 'margin-top:6px' });
-            groups.forEach(function (group, index) {
-              list.appendChild(h('div', { class: 'artifact-row' },
-                h('span', { class: 'badge warn' }, '重复组 ' + (index + 1)),
-                h('span', { class: 'artifact-name' }, group.map(itemName).join('、'))));
-            });
-            analysisHost.replaceChildren(h('div', { class: 'muted small' }, result.summary || '重复检测完成'), list);
-          });
-      });
-
-      function runWrite(path, body) {
-        if (busy || timer !== null || !scanInfo) return;
-        busy = 'write';
-        syncWrite();
-        post(path, body).then(function (result) {
-          toast(result.summary || '已完成', 'success');
-          if (result.failed && result.failed.length) {
-            failHost.replaceChildren(h('div', {
-              class: 'muted small', style: 'margin-top:6px'
-            }, '未处理 ' + result.failed.length + ' 个：'
-              + result.failed.map(function (item) {
-                return (item.name || item.ref) + '（' + item.reason + '）';
-              }).join('；')));
-          } else {
-            failHost.replaceChildren();
-          }
-          selected.clear();
-          busy = null;
-          load();
-        }).catch(function (error) {
-          busy = null;
-          toast('操作失败：' + error.message, 'error');
-          syncWrite();
-        });
-      }
-
-      moveBtn.addEventListener('click', function () {
-        if (!selected.size || !targetSel.value) return;
-        var ok = window.confirm('确定把选中的 ' + selected.size + ' 个文件移动到「'
-          + targetSel.value + '」？\n源文件会离开当前文件夹，可在分类工作目录找回。');
-        if (!ok) return;
-        runWrite('/api/image-sorter/transfer', {
-          refs: Array.from(selected), mode: 'move',
-          target: targetSel.value, confirmed: true
-        });
-      });
-      copyBtn.addEventListener('click', function () {
-        if (!selected.size || !targetSel.value) return;
-        var ok = window.confirm('确定把选中的 ' + selected.size + ' 个文件复制到「'
-          + targetSel.value + '」？\n源文件保留在原处；同名文件会自动加 (1)(2) 后缀。');
-        if (!ok) return;
-        runWrite('/api/image-sorter/transfer', {
-          refs: Array.from(selected), mode: 'copy',
-          target: targetSel.value, confirmed: true
-        });
-      });
-      deleteBtn.addEventListener('click', function () {
-        if (!selected.size) return;
-        var ok = window.confirm('确定把选中的 ' + selected.size
-          + ' 个文件移入「删除」文件夹？\n不会永久删除，可在分类工作目录的「删除」文件夹找回。');
-        if (!ok) return;
-        runWrite('/api/image-sorter/delete', {
-          refs: Array.from(selected), confirmed: true
-        });
-      });
-      renameBtn.addEventListener('click', function () {
-        if (selected.size !== 1) {
-          toast('请先勾选 1 个文件', 'warning');
-          return;
-        }
-        var ref = Array.from(selected)[0];
-        var base = ref.split(':').slice(1).join(':').split('/').pop();
-        var name = window.prompt('新文件名（不填扩展名则沿用原扩展名）', base);
-        if (!name || !name.trim() || name.trim() === base) return;
-        runWrite('/api/image-sorter/rename', {
-          ref: ref, name: name.trim(), confirmed: true
-        });
-      });
-
-      function previewItem(item) {
-        var overlay = h('div', { class: 'preview-overlay' });
-        overlay.addEventListener('click', function (event) {
-          if (event.target === overlay) overlay.remove();
-        });
-        overlay.appendChild(h('div', { class: 'preview-box' },
-          h('div', { class: 'preview-caption' },
-            h('span', null, item.name),
-            h('button', {
-              class: 'btn mini', type: 'button',
-              onclick: function () { overlay.remove(); }
-            }, '关闭')),
-          h('div', { class: 'preview-body' },
-            h('img', {
-              alt: '',
-              src: '/api/image-sorter/preview?ref='
-                + encodeURIComponent(item.ref) + '&token='
-                + encodeURIComponent(token)
-            }))));
-        document.body.appendChild(overlay);
-      }
-
-      compareBtn.addEventListener('click', function () {
-        var pair = comparisonSelection();
-        if (compareBtn.disabled || pair.length !== 2) return;
-        window.MediaCompare.open({
-          items: currentItems, reference: pair[0], candidate: pair[1], trigger: compareBtn,
-          previewUrl: function (item) {
-            return '/api/image-sorter/preview?ref=' + encodeURIComponent(item.ref)
-              + '&token=' + encodeURIComponent(token);
-          }
-        });
-      });
-
-      function renderItems() {
-        var known = new Set(currentItems.map(function (item) { return item.ref; }));
-        Array.from(selected).forEach(function (ref) {
-          if (!known.has(ref)) selected.delete(ref);
-        });
-        var images = currentItems.filter(function (item) { return item.is_image; }).length;
-        var bytes = currentItems.reduce(function (sum, item) { return sum + item.size; }, 0);
-        stats.textContent = '扫描共 ' + fmtNumber(scanInfo.total_files)
-          + ' 个文件 · 当前列表 ' + fmtNumber(currentItems.length)
-          + ' 个（图片 ' + fmtNumber(images) + ' / 视频 '
-          + fmtNumber(currentItems.length - images) + '）· ' + fmtBytes(bytes)
-          + (scanInfo.truncated ? '（结果已截断，可缩小范围）' : '');
-        checks = [];
-        if (!currentItems.length) {
-          listHost.replaceChildren(empty(
-            folders.length
-              ? '当前列表没有符合条件的文件，可刷新扫描。'
-              : '未设置源文件夹。桌面端「媒体筛选」里添加后刷新。'));
-          syncWrite();
-          return;
-        }
-        var list = h('div', { class: 'artifact-list' });
-        currentItems.forEach(function (item) {
-          var check = h('input', {
-            type: 'checkbox', checked: selected.has(item.ref)
-          });
-          check.addEventListener('change', function () {
-            if (check.checked) selected.add(item.ref);
-            else selected.delete(item.ref);
-            syncWrite();
-          });
-          checks.push(check);
-          var actions = [];
-          if (item.is_image) {
-            actions.push(h('button', {
-              class: 'btn mini', type: 'button',
-              onclick: function () { previewItem(item); }
-            }, '预览'));
-          }
-          list.appendChild(h('div', { class: 'artifact-row' },
-            h('span', { style: 'width:22px' }, check),
-            h('span', {
-              class: 'badge' + (item.is_image ? ' ok' : '')
-            }, item.is_image ? '图片' : '视频'),
-            h('span', {
-              class: 'artifact-name',
-              title: item.folder + '/' + item.name
-            }, item.name),
-            h('span', { class: 'muted small' }, item.folder),
-            h('span', { class: 'muted small' }, fmtBytes(item.size)),
-            h('span', { class: 'muted small' }, item.mtime),
-            actions));
-        });
-        listHost.replaceChildren(list);
-        syncWrite();
-      }
-
-      function load() {
-        if (busy) return;
-        if (timer !== null) {
-          clearTimeout(timer);
-          timer = null;
-          state.image_sorter.q = search.value.trim();
-        }
-        busy = 'scan';
-        analysisHost.replaceChildren();
-        syncWrite();
-        setLoading(listHost, '正在扫描源文件夹…');
-        api('/api/image-sorter/scan?kind=' + encodeURIComponent(kindSel.value)
-          + '&q=' + encodeURIComponent(state.image_sorter.q)
-          + '&limit=500')
-          .then(function (result) {
-            busy = null;
-            currentItems = result.items || [];
-            scanInfo = result;
-            renderItems();
-          }).catch(function (error) {
-            busy = null;
-            currentItems = [];
-            scanInfo = null;
-            selected.clear();
-            checks = [];
-            stats.textContent = '扫描失败，请重试后再分析文件';
-            syncWrite();
-            setError(listHost, error, load);
-          });
-      }
-
-      kindSel.addEventListener('change', function () {
-        state.image_sorter.kind = kindSel.value;
-        load();
-      });
-      refreshBtn.addEventListener('click', load);
-      search.addEventListener('input', function () {
-        clearTimeout(timer);
-        timer = setTimeout(function () {
-          timer = null;
-          state.image_sorter.q = search.value.trim();
-          load();
-        }, 320);
-        syncWrite();
-      });
-
-      root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
-        h('div', { class: 'toolbar' },
-          h('span', { class: 'muted small' }, '类型'), kindSel,
-          search, refreshBtn),
-        h('div', { class: 'muted small', style: 'margin-top:6px' },
-          '源文件夹：' + (folders.length
-            ? folders.map(function (item) { return item.path; }).join('　')
-            : '未设置（桌面端「媒体筛选」添加）'))));
-      root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
-        h('div', { class: 'toolbar' },
-          h('span', { class: 'muted small' }, '目标文件夹'), targetSel,
-          moveBtn, copyBtn, renameBtn, deleteBtn,
-          h('span', { style: 'flex:1' }), selectedLabel),
-        h('div', { class: 'toolbar', style: 'margin-top:8px' },
-          md5Btn, duplicateBtn, compareBtn,
-          h('span', { class: 'muted small' },
-            '比较需勾选两张 JPG / PNG / WEBP / BMP 图片，单张不超过 20 MB。')),
-        h('div', { class: 'muted small', style: 'margin-top:6px' },
-          canWrite
-            ? '分类工作目录：' + workDir
-              + '　·　删除 = 移入「删除」文件夹（可找回）；单次最多 200 个文件；分析默认作用于当前列表。'
-            : '复制 / 移动 / 删除需要先在桌面端「媒体筛选」设置分类工作目录；重命名可直接使用。'),
-        failHost));
-      root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
-        h('div', { class: 'muted small' }, '分析结果'), analysisHost));
-      root.appendChild(stats);
-      root.appendChild(listHost);
-      load();
-    }).catch(function (error) {
-      setError(root, error, function () { renderImageSorter(root); });
+    window.renderImageSorterWorkflow(root, {
+      h: h, api: api, post: post, watchJob: watchJob, state: state.image_sorter,
+      withToken: withToken, fmtBytes: fmtBytes, cycleSort: cycleSort, sortRows: sortRows, columnTools: columnTools,
+      isCurrent: function () { return state.route === 'image_sorter'; }
     });
   }
-
   function createSummaryTcdocForward(text, sourceName, onBusyChange) {
     var hasText = !!String(text || '').trim();
     var openBtn = h('button', { class: 'btn', type: 'button', disabled: !hasText },
@@ -13760,6 +13274,7 @@
     }, '下载选中（0）');
     var jobHost = h('div');
     var resultHost = h('div');
+    var completeControl = null, entityControl = null, searchCard = null;
     var rows = [];
     var detailResult = null;
     var modeDrafts = { search: '', single: '', playlist: '', album: '', artist: '' };
@@ -13840,14 +13355,17 @@
       refreshQualities();
       jobHost.replaceChildren();
       invalidateResult();
+      updateCompletePanels();
     });
     platformSel.addEventListener('change', function () {
       selectedEntityId = '';
       if (isResolveMode()) { jobHost.replaceChildren(); invalidateResult(); }
+      updateCompletePanels();
     });
     keyword.addEventListener('input', function () {
       selectedEntityId = '';
       if (isResolveMode() && detailResult) { jobHost.replaceChildren(); invalidateResult(); }
+      updateCompletePanels();
     });
 
     function syncSelection() {
@@ -13859,6 +13377,8 @@
       });
       resultHost.querySelectorAll('input,button').forEach(function (control) { control.disabled = busy; });
       exportControl.sync();
+      if (completeControl) completeControl.refreshContext();
+      if (entityControl) entityControl.refreshContext();
     }
 
     function renderRows() {
@@ -13947,6 +13467,11 @@
 
     searchBtn.addEventListener('click', function () {
       if (busy) return;
+      if (isEntityMode() && entityControl) {
+        updateCompletePanels();
+        entityControl.startFromContext();
+        return;
+      }
       if (!keyword.value.trim()) {
         toast(isSingle() ? '请输入歌曲链接或 ID' : '请输入歌曲关键词', 'warning');
         keyword.focus();
@@ -14069,13 +13594,34 @@
     keyword.addEventListener('keydown', function (event) {
       if (event.key === 'Enter') searchBtn.click();
     });
+    var completeContext = {
+      h: h, post: post, api: api, cycleSort: cycleSort, columnTools: columnTools,
+      onSelectSong: selectSong,
+      isBusy: function () { return busy; },
+      isCurrent: function () { return !!searchCard && searchCard.isConnected && state.route === 'music_download'; }
+    };
+    completeContext.jobPanel = function (namespace, onSummary, onChanged) {
+      return window.MusicCompleteUI.jobPanel(completeContext, namespace, onSummary, onChanged);
+    };
+    completeControl = window.createMusicCompleteControl(completeContext);
+    entityControl = window.createMusicEntityControl(completeContext);
+    function updateCompletePanels() {
+      if (!completeControl || !entityControl) return;
+      completeControl.setVisible(modeSel.value === 'search' && platformSel.value === 'all');
+      entityControl.setContext({ platform: platformSel.value, kind: modeSel.value,
+        target: keyword.value, visible: isEntityMode() });
+      resultHost.hidden = isEntityMode();
+      downloadSettings.hidden = isEntityMode();
+    }
     renderRows();
-    return h('div', { class: 'card music-search-card', style: 'margin-bottom:12px' },
+    searchCard = h('div', { class: 'card music-search-card', style: 'margin-bottom:12px' },
       h('div', { class: 'row-title' }, '搜索并下载'),
       h('div', { class: 'toolbar music-search-inputs', style: 'margin-top:8px' },
-        modeSel, platformSel, keyword, limitSel, searchBtn),
-      downloadSettings,
+        modeSel, platformSel, keyword, limitSel, completeControl.button, searchBtn),
+      downloadSettings, completeControl.host, entityControl.host,
       resultHost, jobHost);
+    updateCompletePanels();
+    return searchCard;
   }
 
   function renderMusicDownload(root) {

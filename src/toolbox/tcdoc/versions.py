@@ -24,7 +24,6 @@ from datetime import datetime, timedelta, timezone
 from functools import wraps
 from pathlib import Path
 
-from . import config as cfg_mod
 from . import storage_guard as guard
 
 CST = timezone(timedelta(hours=8))
@@ -137,8 +136,13 @@ def _scoped(path: Path, root: Path) -> Path:
     return path
 
 
+def _data_root() -> Path:
+    from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
+    return Path(get_export_dir_readonly()) / EXPORT_CATEGORIES["tcdoc"]
+
+
 def _folder(doc_key: str) -> Path:
-    data = Path(cfg_mod.data_dir())
+    data = _data_root()
     root = _scoped(data / "采集版本", data)
     return _scoped(root / _sha(_key(doc_key).encode("utf-8")), root)
 
@@ -232,7 +236,7 @@ class _Assets:
         try:
             if status != "downloaded" or not local_path:
                 raise VersionError("图片尚未下载")
-            root = Path(cfg_mod.data_dir()).absolute()
+            root = _data_root().absolute()
             given = Path(str(local_path))
             path = given if given.is_absolute() else root / given
             controlled = root / ("正文图片" if source == "body" else "图片")
@@ -392,7 +396,7 @@ def capture_tables(doc: dict, *, path=None, complete: bool = True) -> dict:
     assets = _Assets()
     sheets = []
     count = 0
-    with _read_database(Path(path or cfg_mod.tables_db_path())) as conn:
+    with _read_database(Path(path or _data_root() / "tables.db")) as conn:
         names = {r[0] for r in _records(conn, "SELECT name FROM sqlite_master WHERE type='table'")}
         if not {"sheets", "rows"} <= names:
             raise VersionError("暂无可保存的本地表格")
@@ -431,7 +435,7 @@ def capture_body(doc: dict, *, path=None, complete: bool = True) -> dict:
     key = _key(doc.get("key") or doc.get("doc_key"))
     assets = _Assets()
     pages = []
-    with _read_database(Path(path or cfg_mod.pages_db_path())) as conn:
+    with _read_database(Path(path or _data_root() / "pages.db")) as conn:
         names = {r[0] for r in _records(conn, "SELECT name FROM sqlite_master WHERE type='table'")}
         if "pages" not in names:
             raise VersionError("暂无可保存的本地正文")

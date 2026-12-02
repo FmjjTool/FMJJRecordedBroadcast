@@ -1261,3 +1261,140 @@ def save_dashboard_watch_settings(primary, fallback, selection, expected_revisio
         except Exception:
             raise ConvertCacheError() from None
         return copy.deepcopy(session._document["convert"]["home_watch_accounts"])
+
+# W18: scoped public image-sorter configuration; same config.json owner/lock.
+_IMAGE_SORTER_FIELDS = {
+    "source_folders", "work_dir", "classified_target_folders",
+    "file_operation_mode", "auto_rename_enabled", "auto_rename_pattern",
+    "sort_order", "view_mode", "random_sample_size", "duplicate_keep",
+    "filter_screened_files",
+}
+
+
+def _image_sorter_patch(patch):
+    if type(patch) is not dict or not patch or set(patch) - _IMAGE_SORTER_FIELDS:
+        raise ValueError("invalid_image_sorter_settings")
+    enums = {"file_operation_mode": {"copy", "move"},
+             "sort_order": {"path", "create_time", "random"},
+             "view_mode": {"default", "date", "random"},
+             "duplicate_keep": {"latest", "manual"}}
+    def path(value, empty=False):
+        if empty and value == "":
+            return True
+        return (type(value) is str and 3 < len(value) <= 16000
+                and re.match(r"^[A-Za-z]:[\\/]", value) is not None
+                and not any(ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in value))
+    for key, value in patch.items():
+        if key in {"source_folders", "classified_target_folders"}:
+            valid = (type(value) is list and len(value) <= (32 if key == "source_folders" else 128)
+                     and all(path(item) for item in value)
+                     and len({ntpath.normcase(ntpath.normpath(item)) for item in value}) == len(value))
+        elif key == "work_dir":
+            valid = path(value, empty=True)
+        elif key in {"auto_rename_enabled", "filter_screened_files"}:
+            valid = type(value) is bool
+        elif key in enums:
+            valid = type(value) is str and value in enums[key]
+        elif key == "random_sample_size":
+            valid = type(value) is int and 1 <= value <= 2000
+        else:
+            valid = (type(value) is str and len(value) <= 1000
+                     and not any(ord(c) < 32 or 0xD800 <= ord(c) <= 0xDFFF for c in value))
+        if not valid:
+            raise ValueError("invalid_image_sorter_settings")
+    return copy.deepcopy(patch)
+
+
+def _image_sorter_context(document, directory_path):
+    from pathlib import Path
+    from image_sorter.settings import DEFAULT_SETTINGS
+    section = document.get("image_sorter", {})
+    if type(section) is not dict:
+        raise ValueError("invalid_image_sorter_settings")
+    selected = {key: copy.deepcopy(section.get(key, DEFAULT_SETTINGS[key]))
+                for key in _IMAGE_SORTER_FIELDS}
+    _image_sorter_patch(selected)
+    raw = json.dumps(section, ensure_ascii=False, sort_keys=True,
+                     separators=(",", ":"), allow_nan=False).encode("utf-8")
+    if len(raw) > 1024 * 1024:
+        raise ValueError("invalid_image_sorter_settings")
+    return {"settings": selected, "revision": hashlib.sha256(raw).hexdigest(),
+            "cache_root": str(Path(directory_path) / "image_sorter")}
+
+
+@contextmanager
+def image_sorter_readonly_probe(directory_path, *, require_writable):
+    with _readonly_probe_fixed(directory_path, require_writable=require_writable,
+                               filename="config.json", pin_name=True) as document:
+        yield None if document is None else _image_sorter_context(document, directory_path)
+
+
+def save_image_sorter_settings(primary, fallback, patch, expected_revision):
+    patch = _image_sorter_patch(patch)
+    if type(expected_revision) is not str or re.fullmatch(r"[0-9a-f]{64}", expected_revision) is None:
+        raise ValueError("invalid_image_sorter_revision")
+    with _open_document_transaction(primary, fallback, filename="config.json",
+                                     lock_name=".subtitle-settings.lock") as session:
+        document = copy.deepcopy(session._document)
+        # Only the selected section participates in CAS; unrelated sections stay intact.
+        before = _image_sorter_context(document, primary)
+        if before["revision"] != expected_revision:
+            raise ValueError("image_sorter_settings_changed")
+        section = dict(document.get("image_sorter", {}), **patch)
+        document["image_sorter"] = section
+        _image_sorter_context(document, primary)
+        session._save_document(document)
+
+
+def save_collection_settings(primary, fallback, patch):
+    """Merge explicitly submitted preferences into the current locked document."""
+    from datetime import datetime
+    keys = {"incremental": "inc_db_checked", "auto_download": "auto_dl_checked",
+            "date_start": "fetch_date_start", "date_end": "fetch_date_end"}
+    if type(patch) is not dict or not patch or set(patch) - keys.keys():
+        raise ValueError("invalid_collection_settings")
+
+    def validate(values):
+        for key in ("incremental", "auto_download"):
+            if type(values[key]) is not bool:
+                raise ValueError("invalid_collection_settings")
+        for key in ("date_start", "date_end"):
+            value = values[key]
+            if type(value) is not str or len(value) > 10:
+                raise ValueError("invalid_collection_settings")
+            if value:
+                try:
+                    if datetime.strptime(value, "%Y-%m-%d").strftime("%Y-%m-%d") != value:
+                        raise ValueError
+                except ValueError:
+                    raise ValueError("invalid_collection_settings") from None
+        if values["date_start"] and values["date_end"] and values["date_start"] > values["date_end"]:
+            raise ValueError("invalid_collection_settings")
+
+    defaults = {"incremental": True, "auto_download": False, "date_start": "", "date_end": ""}
+    submitted = dict(defaults, **patch)
+    validate(submitted)
+    with _open_document_transaction(primary, fallback, filename="config.json",
+                                     lock_name=".subtitle-settings.lock") as session:
+        document = copy.deepcopy(session._document)
+        convert = document.get("convert", {})
+        if type(convert) is not dict:
+            raise ConvertCacheError()
+        values = {key: copy.deepcopy(convert.get(storage, defaults[key]))
+                  for key, storage in keys.items()}
+        values.update(patch)
+        validate(values)
+        updated = copy.deepcopy(convert)
+        for key, value in patch.items():
+            updated[keys[key]] = copy.deepcopy(value)
+        document["convert"] = updated
+        session._save_document(document)
+        observed = session._document.get("convert", {})
+        if type(observed) is not dict:
+            raise ConvertCacheError()
+        result = {key: copy.deepcopy(observed.get(storage, defaults[key]))
+                  for key, storage in keys.items()}
+        validate(result)
+        if any(result[key] != values[key] for key in keys):
+            raise ConvertCacheError()
+        return result

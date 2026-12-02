@@ -16,6 +16,7 @@ import html
 import math
 import os
 import re
+import threading
 import time
 import weakref
 from datetime import datetime, timezone
@@ -636,8 +637,8 @@ class NeteasePage(BasePage):
         self.fallback_check.setChecked(self._load_fallback())
         self.fallback_check.toggled.connect(self._save_fallback)
         self.fallback_check.setToolTip(
-            "下载失败或仅试听时，自动到其他平台找同名曲：酷我→酷狗→酷狗概念版→网易云\n"
-            "（酷狗概念版需扫码登录；网易云需已登录）")
+            "其他平台按既有规则寻找同名歌曲。网易云仅明确的网络或媒体传输失败可寻找候选；\n"
+            "试听、权限不足和安全连接验证失败不换源。网易云的酷我、酷狗换源通道暂未开放。")
         bottom.addWidget(self.fallback_check)
         self.cover_check = QCheckBox("下载封面")
         self.cover_check.setChecked(self._load_cover_download())
@@ -2102,73 +2103,104 @@ class NeteasePage(BasePage):
         run_bg(work, done)
 
     def _download_selected_multi(self, selected):
-        """五平台勾选批量下载：网易云走 MusicDownloader，其余走 download_song_smart。"""
+        """五平台勾选批量下载，保留试听、换源与实际完成结果。"""
         use_fallback = self.fallback_check.isChecked()
         include_cover = self.cover_check.isChecked()
         self.download_btn.setEnabled(False)
         self.status_label.setText(
-            "下载中（五平台混合，失败将自动换源）..." if use_fallback
+            "下载中（五平台混合，按平台规则尝试换源）..." if use_fallback
             else "下载中（五平台混合）...")
         from gui_qt.download_float import get_float
-        card = get_float().add_batch("音乐下载 · 五平台", total=len(selected), threads=4)
+        cancel_event = threading.Event()
+        card = get_float().add_batch("音乐下载 · 五平台", total=len(selected), threads=4,
+                                     cancel_cb=cancel_event.set)
 
         def work():
-            from concurrent.futures import ThreadPoolExecutor, as_completed
-            from music.downloader import download_song_smart
+            if cancel_event.is_set():
+                return 0, 0, 0, {}, "", 0, len(selected), True, 0
+            from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
+            from music.downloader import download_netease_song, download_song_smart
             from music.models import SongInfo
             from toolbox.config_manager import get_music_download_dir
             out_dir = str(get_music_download_dir())
+            if cancel_event.is_set():
+                return 0, 0, 0, {}, "", 0, len(selected), True, 0
 
             def _one(item):
+                if cancel_event.is_set():
+                    return False, False, "", "", True, False
                 key = item.get("_platform_key") or item.get("_platform") or ""
                 label = (f"{item.get('name', '')} - {item.get('artists', '')}".strip(" -")
                          or f"歌曲 {item.get('id', '')}")[:40]
                 card.handle_event("start", label)
-                ok = preview = via = False
+                ok = preview = was_cancelled = False
+                via = ""
                 err = ""
+                lyric_missing = False
                 try:
+                    song = item.get("_song")
+                    if not isinstance(song, SongInfo):
+                        duration = item.get("duration") or 0
+                        if not _netease_number_is_finite(duration) or duration < 0:
+                            duration = 0
+                        album = item.get("album")
+                        song = SongInfo(
+                            song_id=str(item.get("id") or ""),
+                            song_name=str(item.get("name") or ""),
+                            singer=_netease_names(item.get("artists")),
+                            album_name=(str(album.get("name") or "")
+                                        if isinstance(album, dict) else str(album or "")),
+                            duration=int(duration) // 1000,
+                            cover_url=str(item.get("picUrl") or ""),
+                            platform=key)
                     if key == "netease":
-                        from auth import get_netease_cookie
-                        from netease import MusicDownloader
-                        dl = MusicDownloader(download_dir=out_dir,
-                                             cookie_string=get_netease_cookie())
-                        r = dl.download_music_file(
-                            int(item.get("id")), "jymaster", include_cover=include_cover)
-                        ok = bool(r and r.success)
-                        if not ok:
-                            err = getattr(r, "error_message", "") or "失败"
+                        r = download_netease_song(
+                            song, out_dir, "jymaster", fallback=use_fallback,
+                            include_cover=include_cover, is_cancelled=cancel_event.is_set,
+                            cancel_event=cancel_event)
                     else:
-                        song = item.get("_song")
-                        if not isinstance(song, SongInfo):
-                            song = SongInfo(
-                                song_id=str(item.get("id", "")),
-                                song_name=item.get("name", ""),
-                                singer=item.get("artists", ""),
-                                album_name=item.get("album", ""),
-                                duration=(item.get("duration") or 0) // 1000,
-                                cover_url=item.get("picUrl") or "",
-                                platform=key)
                         r = download_song_smart(song, out_dir, "", fallback=use_fallback,
                                                 include_cover=include_cover)
-                        ok = bool(r and r.success and not r.is_preview)
-                        preview = bool(r and r.success and r.is_preview)
-                        via = bool(getattr(r, "via_platform", ""))
-                        if r and not r.success:
-                            err = r.error_message or "失败"
-                except Exception as exc:
-                    err = str(exc)
-                card.handle_event("done", label, ok or preview)
-                return ok, preview, via, err
+                    ok = bool(r and r.success and not r.is_preview)
+                    preview = bool(r and r.success and r.is_preview)
+                    was_cancelled = bool(r and getattr(r, "error_code", "") == "cancelled")
+                    via = (getattr(r, "via_platform", "") or "") if ok or preview else ""
+                    lyric_missing = bool(
+                        (ok or preview) and getattr(r, "warning_message", "")
+                        == "歌词暂未取得，音频已保存")
+                    if not (ok or preview or was_cancelled):
+                        err = "下载失败：当前歌曲暂不可用，请稍后重试"
+                except Exception:
+                    err = "下载失败：当前歌曲暂不可用，请稍后重试"
+                if was_cancelled:
+                    card.handle_event("cancelled", label)
+                else:
+                    card.handle_event("done", label, ok or preview)
+                return ok, preview, via, err, was_cancelled, lyric_missing
 
-            ok = fail = preview = via = 0
+            ok = fail = preview = completed = lyric_missing_count = 0
+            via_names = {}
             first_err = ""
             with ThreadPoolExecutor(max_workers=4) as ex:
                 futs = [ex.submit(_one, item) for item in selected]
+                queue_cancelled = False
                 for fut in as_completed(futs):
+                    if cancel_event.is_set() and not queue_cancelled:
+                        queue_cancelled = True
+                        for pending in futs:
+                            pending.cancel()
                     try:
-                        got_ok, got_preview, got_via, got_err = fut.result()
-                    except Exception as exc:
-                        got_ok, got_preview, got_via, got_err = False, False, False, str(exc)
+                        got_ok, got_preview, got_via, got_err, was_cancelled, lyric_missing = fut.result()
+                    except CancelledError:
+                        continue
+                    except Exception:
+                        got_ok, got_preview, got_via, was_cancelled = False, False, "", False
+                        got_err = "下载失败：当前歌曲暂不可用，请稍后重试"
+                        lyric_missing = False
+                    if was_cancelled:
+                        continue
+                    completed += 1
+                    lyric_missing_count += int(lyric_missing)
                     if got_ok:
                         ok += 1
                     elif got_preview:
@@ -2178,33 +2210,45 @@ class NeteasePage(BasePage):
                         if not first_err:
                             first_err = got_err
                     if got_via:
-                        via += 1
-            return ok, fail, preview, via, first_err
+                        via_names[got_via] = via_names.get(got_via, 0) + 1
+            planned = len(selected)
+            cancelled = cancel_event.is_set() and completed < planned
+            return ok, fail, preview, via_names, first_err, completed, planned, cancelled, lyric_missing_count
 
         def done(result, err):
             self.download_btn.setEnabled(True)
             if err:
-                self.status_label.setText(f"{err}")
-                card.finish(f"下载失败: {str(err)[:50]}")
+                self.status_label.setText("下载失败：无法完成当前批次，请稍后重试")
+                card.finish("下载失败，请稍后重试")
                 return
-            ok, fail, preview, via, first_err = result
+            ok, fail, preview, via_names, first_err, completed, planned, cancelled, lyric_missing_count = result
             parts = [f"成功 {ok}"]
-            if via:
-                parts.append(f"换源 {via}")
+            if via_names:
+                via = sum(via_names.values())
+                sources = "、".join(f"{name} {count}" for name, count in sorted(via_names.items()))
+                parts.append(f"换源 {via}（{sources}）")
             if preview:
                 parts.append(f"试听 {preview}")
             if fail:
                 parts.append(f"失败 {fail}")
+            if lyric_missing_count:
+                parts.append(f"歌词未取得 {lyric_missing_count}")
             tip = " / ".join(parts)
             if first_err and (fail or preview):
-                tip += f"：{first_err[:40]}"
-            self.status_label.setText(f"下载完成（{tip}）")
+                tip += f"：{first_err}"
+            if cancelled:
+                tip = f"已取消（已处理 {completed}/{planned} 首；{tip}）"
+            else:
+                tip = f"下载已完成（{tip}）"
+            destination = "；文件已保存到歌曲下载目录" if ok or preview else ""
+            self.status_label.setText(tip + destination)
             card.finish(tip)
 
         run_bg(work, done)
 
     def _download_selected_netease(self, selected):
         quality = [k for k, v in QUALITY_NAMES.items() if v == self.quality_menu.currentText()][0]
+        use_fallback = self.fallback_check.isChecked()
         include_cover = self.cover_check.isChecked()
         # 歌手主页/专辑搜索结果：行上带 _kind=album 的展开成整张专辑
         album_rows = [r for r in selected if r.get("_kind") == "album"]
@@ -2214,81 +2258,186 @@ class NeteasePage(BasePage):
         self.status_label.setText("下载中...")
         from gui_qt.download_float import get_float
         # total 先按歌曲数估（专辑要拉详情后才知道总数，plan 由实际任务数修正）
+        cancel_event = threading.Event()
         card = get_float().add_batch("音乐下载 · 网易云",
-                                     total=len(selected), threads=4)
+                                     total=len(selected), threads=4,
+                                     cancel_cb=cancel_event.set)
 
         def work():
-            from concurrent.futures import ThreadPoolExecutor, as_completed
-            from netease import MusicDownloader, album_detail
+            if cancel_event.is_set():
+                return 0, 0, 0, {}, "", 0, 0, True, 0, bool(album_rows), 0
+            from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
+            from music.downloader import download_netease_song
+            from music.models import SongInfo
+            from netease import album_detail
             from toolbox.config_manager import get_music_download_dir
-            from auth import get_netease_cookie
             out_dir = str(get_music_download_dir())
-            cookie_string = get_netease_cookie()
-            jobs = []  # (song_id, 显示名)
+            if cancel_event.is_set():
+                return 0, 0, 0, {}, "", 0, 0, True, 0, bool(album_rows), 0
+            jobs = []
             fail = 0
+            album_fail = 0
             first_err = ""
-            if album_rows:
+            album_cancelled = False
+
+            def as_song(item, album=None):
+                song = item.get("_song")
+                if isinstance(song, SongInfo):
+                    return song
+                album = album if isinstance(album, dict) else {}
+                album_data = item.get("al") or item.get("album") or album
+                album_name = (str(album_data.get("name") or "")
+                              if isinstance(album_data, dict) else str(album_data or ""))
+                album_cover = (album_data.get("picUrl", "")
+                               if isinstance(album_data, dict) else "")
+                duration = item.get("dt") or item.get("duration") or 0
+                if not _netease_number_is_finite(duration) or duration < 0:
+                    duration = 0
+                return SongInfo(
+                    song_id=str(item.get("id") or ""),
+                    song_name=str(item.get("name") or ""),
+                    singer=_netease_names(item.get("artists") or item.get("ar")
+                                          or album.get("artists") or album.get("artist")),
+                    album_name=album_name, duration=int(duration) // 1000,
+                    cover_url=str(item.get("picUrl") or album_cover or album.get("picUrl") or ""),
+                    platform="netease")
+
+            if album_rows and not cancel_event.is_set():
                 cookies = self._cookies()
                 for alb in album_rows:
+                    if cancel_event.is_set():
+                        album_cancelled = True
+                        break
                     try:
                         info = album_detail(int(alb["id"]), cookies)
-                        for song in info.get("songs", []):
-                            jobs.append((song["id"],
-                                         (song.get("name") or f"歌曲{song['id']}")[:40]))
-                    except Exception as e:
-                        fail += 1
+                        if cancel_event.is_set():
+                            album_cancelled = True
+                            break
+                        songs = info.get("songs", [])
+                        if not songs:
+                            album_fail += 1
+                            if not first_err:
+                                first_err = "专辑内无可下载歌曲，请重新选择"
+                            continue
+                        jobs.extend(as_song(song, info.get("album")) for song in songs)
+                    except Exception:
+                        if cancel_event.is_set():
+                            album_cancelled = True
+                            break
+                        album_fail += 1
                         if not first_err:
-                            first_err = str(e)
-                if not jobs and not fail:
-                    first_err = "专辑内无歌曲"
-            jobs.extend((int(s["id"]),
-                         (s.get("name") or f"歌曲{s['id']}")[:40]) for s in song_rows)
-            card.plan(len(jobs) + fail, 4)
+                            first_err = "专辑展开失败，请稍后重试"
+            elif album_rows:
+                album_cancelled = True
+            jobs.extend(as_song(song) for song in song_rows)
+            card.plan(len(jobs), 4)
+            planned = len(jobs)
 
-            def _one(job):
-                sid, name = job
+            def _one(song):
+                if cancel_event.is_set():
+                    return False, False, "", "", True, False
+                name = (song.song_name or f"歌曲{song.song_id}")[:40]
                 card.handle_event("start", name)
                 try:
-                    dl = MusicDownloader(download_dir=out_dir, cookie_string=cookie_string)
-                    r = dl.download_music_file(sid, quality, include_cover=include_cover)
-                    okf = bool(r and r.success)
-                    errm = (r.error_message if r else "失败")
-                except Exception as e:
-                    okf = False
-                    errm = str(e)
-                card.handle_event("done", name, okf)
-                return okf, errm
+                    r = download_netease_song(
+                        song, out_dir, quality, fallback=use_fallback,
+                        include_cover=include_cover, is_cancelled=cancel_event.is_set,
+                        cancel_event=cancel_event)
+                    okf = bool(r and r.success and not r.is_preview)
+                    is_preview = bool(r and r.success and r.is_preview)
+                    via = (getattr(r, "via_platform", "") or "") if okf or is_preview else ""
+                    errm = ("" if okf or is_preview else
+                            "下载失败：当前歌曲暂不可用，请稍后重试")
+                    was_cancelled = bool(r and getattr(r, "error_code", "") == "cancelled")
+                    lyric_missing = bool(
+                        (okf or is_preview) and getattr(r, "warning_message", "")
+                        == "歌词暂未取得，音频已保存")
+                except Exception:
+                    okf = is_preview = False
+                    via = ""
+                    errm = "下载失败：当前歌曲暂不可用，请稍后重试"
+                    was_cancelled = False
+                    lyric_missing = False
+                if was_cancelled:
+                    card.handle_event("cancelled", name)
+                else:
+                    card.handle_event("done", name, okf or is_preview)
+                return okf, is_preview, via, errm, was_cancelled, lyric_missing
 
-            ok = 0
+            ok = preview = lyric_missing_count = 0
+            via_names = {}
+            completed = 0
             if jobs:
                 with ThreadPoolExecutor(max_workers=4) as ex:
                     futs = [ex.submit(_one, j) for j in jobs]
+                    queue_cancelled = False
                     for fut in as_completed(futs):
+                        if cancel_event.is_set() and not queue_cancelled:
+                            queue_cancelled = True
+                            for pending in futs:
+                                pending.cancel()
                         try:
-                            okf, errm = fut.result()
-                        except Exception as e:
-                            okf, errm = False, str(e)
+                            okf, is_preview, via, errm, was_cancelled, lyric_missing = fut.result()
+                        except CancelledError:
+                            continue
+                        except Exception:
+                            okf = is_preview = was_cancelled = False
+                            via = ""
+                            errm = "下载失败：当前歌曲暂不可用，请稍后重试"
+                            lyric_missing = False
+                        if was_cancelled:
+                            continue
+                        completed += 1
+                        lyric_missing_count += int(lyric_missing)
                         if okf:
                             ok += 1
+                        elif is_preview:
+                            preview += 1
                         else:
                             fail += 1
                             if not first_err:
                                 first_err = errm
-            return ok, fail, first_err
+                        if via:
+                            via_names[via] = via_names.get(via, 0) + 1
+            cancelled = cancel_event.is_set() and (completed < planned or album_cancelled)
+            return (ok, fail, preview, via_names, first_err, completed, planned,
+                    cancelled, album_fail, album_cancelled, lyric_missing_count)
 
         def done(result, err):
             self.download_btn.setEnabled(True)
             if err:
-                self.status_label.setText(f"{err}")
-                card.finish(f"下载失败: {str(err)[:50]}")
+                self.status_label.setText("下载失败：无法完成当前批次，请稍后重试")
+                card.finish("下载失败，请稍后重试")
                 return
-            ok, fail, first_err = result
-            if fail:
-                tip = f"完成（成功 {ok} / 失败 {fail}）" + (f"：{first_err[:50]}" if first_err else "")
-                self.status_label.setText(tip)
-                card.finish(f"成功 {ok} / 失败 {fail}")
-            else:
-                self.status_label.setText(f"下载完成（成功 {ok}）")
-                card.finish(f"成功 {ok}")
+            (ok, fail, preview, via_names, first_err, completed, planned,
+             cancelled, album_fail, album_cancelled, lyric_missing_count) = result
+            album_tip = f"；专辑解析失败 {album_fail} 个" if album_fail else ""
+            parts = [f"成功 {ok}"]
+            if via_names:
+                via = sum(via_names.values())
+                sources = "、".join(f"{name} {count}" for name, count in sorted(via_names.items()))
+                parts.append(f"换源 {via}（{sources}）")
+            if preview:
+                parts.append(f"试听 {preview}")
+            if fail or album_fail or cancelled:
+                parts.append(f"失败 {fail}")
+            if lyric_missing_count:
+                parts.append(f"歌词未取得 {lyric_missing_count}")
+            summary = " / ".join(parts)
+            destination = "；文件已保存到歌曲下载目录" if ok or preview else ""
+            if cancelled:
+                tip = (f"已取消（已处理 {completed}/{planned} 首；{summary}）"
+                       if planned else "已取消（尚未开始下载）")
+                tip += album_tip
+                if album_cancelled:
+                    tip += "；专辑曲目未全部解析"
+                self.status_label.setText(tip + destination)
+                card.finish(tip)
+                return
+            tip = f"下载已完成（{summary}）" + album_tip
+            if first_err:
+                tip += f"：{first_err}"
+            self.status_label.setText(tip + destination)
+            card.finish(tip)
 
         run_bg(work, done)

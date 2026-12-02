@@ -6,9 +6,19 @@
 
 from __future__ import annotations
 
+import json
+
 from toolbox import increment_db
+from toolbox.output_privacy import json_bytes, public_payload
 
 _MAX_DELETE_ROWS = 200
+
+
+def _public_output(value):
+    try:
+        return json.loads(json_bytes(public_payload(value)))
+    except Exception:
+        raise ValueError() from None
 
 
 def delete_rows(payload: dict) -> dict:
@@ -29,8 +39,8 @@ def delete_rows(payload: dict) -> dict:
         raise ValueError("平台表不存在，请刷新列表后重试")
     deleted = sum(1 for key in dict.fromkeys(keys)
                   if increment_db.delete_row(platform, key))
-    return {
+    return _public_output({
         "deleted": deleted,
         "tables": [{"name": name, "rows": int(count)}
                    for name, count in increment_db.list_tables()],
-    }
+    })

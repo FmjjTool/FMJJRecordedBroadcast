@@ -40,6 +40,7 @@ from pathlib import Path
 
 from . import config as cfg_mod
 from . import http_api
+from . import history_generations as history_store
 from . import storage_guard as guard
 from . import tables as t
 from .resource_guard import reserve_output
@@ -141,7 +142,8 @@ class _CheckedCursor:
 
 def _sql(conn, statement, parameters=()):
     _check_active()
-    cursor = conn.execute(statement, parameters)
+    with guard.effect():
+        cursor = conn.execute(statement, parameters)
     _check_active()
     return _CheckedCursor(cursor)
 
@@ -160,7 +162,10 @@ def _connection(path, *, write=False):
     try:
         _check_active()
         path = _output_path(path)
-        conn = guard.connect(path)
+        history_store.writer_connection(path)
+        with guard.effect():
+            conn = guard.connect(path)
+            history_store.configure_connection(conn)
         _check_active()
         _sql(conn, "PRAGMA busy_timeout=10000")
         _sql(conn, "PRAGMA synchronous=FULL")
@@ -259,7 +264,7 @@ class _CheckedOutput:
 def _atomic_output(target, *, binary=False):
     target = _output_path(target)
     _check_active()
-    with reserve_output(target, _MAX_EXPORT_BYTES, check=_check_active):
+    with history_store.output_reservation(target):
         fd = temporary = stream = None
         failed = False
         try:
@@ -507,11 +512,11 @@ def _cut_index(items: list[dict], known: dict[tuple[int, str], int],
 
 
 @_storage_step
-def _load_known(doc_key: str) -> tuple[dict[tuple[int, str], int], int]:
+def _load_known(doc_key: str, *, view) -> tuple[dict[tuple[int, str], int], int]:
     """本地已拉取的 (修订号, 编辑人) → 时间，以及上次最近修订时间。"""
-    path = init_db()
-    with _connection(path) as conn:
-        _sql(conn, "BEGIN")
+    if view is None:
+        return {}, 0
+    with history_store.reader("revisions", doc_key, view=view) as conn:
         rows = _sql(conn,
             "SELECT rev, author_uid, ts_ms FROM revision_rows WHERE doc_key=?",
             (str(doc_key),)).fetchall()
@@ -524,7 +529,7 @@ def _load_known(doc_key: str) -> tuple[dict[tuple[int, str], int], int]:
 
 @http_api._response_boundary
 def collect(doc: dict, on_status=None, max_pages: int | None = None,
-            incremental: bool = True) -> dict:
+            incremental: bool = True, *, base_view=None) -> dict:
     """拉取该文档修订记录。
 
     incremental=True（默认）：先从本地库读上次拉取位置，从第 1 页开始翻，
@@ -540,7 +545,9 @@ def collect(doc: dict, on_status=None, max_pages: int | None = None,
 
     name = doc.get("name") or doc.get("key")
     key = str(doc.get("key") or t.doc_key_of(doc.get("url")) or "")
-    known, last_ts = _load_known(key) if incremental else ({}, 0)
+    if type(incremental) is not bool:
+        raise RevisionError("修订拉取模式无效")
+    known, last_ts = _load_known(key, view=base_view) if incremental else ({}, 0)
     if incremental:
         _emit(on_status, f"增量拉取「{name}」：本地已有 {len(known)} 条，"
                          f"翻到上次拉取位置即停")
@@ -667,38 +674,37 @@ def db_path() -> Path:
 
 
 @_storage_step
-@guard.serialized(db_path)
 def init_db(path=None) -> Path:
-    path = _output_path(path or db_path())
-    path.parent.mkdir(parents=True, exist_ok=True)
-    def migrate(conn):
-        info = _sql(conn, "PRAGMA table_info(revision_rows)").fetchall()
-        pk = [row[1] for row in sorted(info, key=lambda row: row[5]) if row[5]]
-        if "author_uid" not in pk:
-            _sql(conn, "ALTER TABLE revision_rows RENAME TO revision_rows_old")
-            _sql(conn, _SCHEMA.split(";")[0])
-            _sql(conn,
-                "INSERT INTO revision_rows SELECT doc_key,rev,sub_rev,version,ts_ms,"
-                "author_uid,author_name,rev_type,fetched_at FROM revision_rows_old")
-            _sql(conn, "DROP TABLE revision_rows_old")
-            _sql(conn, "CREATE INDEX IF NOT EXISTS idx_rev_rows_ts ON revision_rows (doc_key, ts_ms DESC)")
+    """Initialize only the current sealed private generation workspace."""
+    path = history_store.writer_path("revisions", supplied=path)
+    work = history_store.writer_connection(path)
+    if work.initialized:
+        return path
     with _connection(path) as conn:
-        guard.initialize(conn, path, _SCHEMA + guard.CAPTURE_SCHEMA, version=2,
-            legacy=(_SCHEMA, _legacy_schema(), _legacy_schema() + guard.CAPTURE_SCHEMA),
-            migrate=migrate)
+        guard.initialize(conn, path, _SCHEMA + guard.CAPTURE_SCHEMA, version=2)
+    work.initialized = True
     return path
 
 
-@guard.capture_input()
 @_storage_step
-@guard.serialized(db_path, 1)
 def capture_ticket(doc_key: str, path=None) -> int:
-    """网络采集开始前预约代次，迟到的旧代次不得覆盖当前产物。"""
-    path = init_db(path)
-    with _connection(path, write=True) as conn:
-        ticket = guard.issue_ticket(conn, doc_key)
-        _commit(conn)
-    return ticket
+    """Removed mutable-current protocol; callers must use history.capture."""
+    raise RevisionError("修订记录须通过完整采集代保存")
+
+
+def _validate_read_schema(conn, doc_key, *, canonical):
+    current = _SCHEMA + guard.CAPTURE_SCHEMA
+    if canonical:
+        if (conn.execute("PRAGMA user_version").fetchone()[0] != 2
+                or guard._layout(conn) != guard._template(current)):
+            raise guard.StorageSchemaError("修订采集代结构不可用")
+        for table in ("revision_rows", "revision_meta", "_tcdoc_capture_state"):
+            if conn.execute("SELECT 1 FROM " + table + " WHERE doc_key IS NULL OR doc_key<>? LIMIT 1",
+                            (doc_key,)).fetchone() is not None:
+                raise guard.StorageSchemaError("修订采集代目标不一致")
+    else:
+        guard.validate_schema(conn, (current, _SCHEMA, _legacy_schema(),
+            _legacy_schema() + guard.CAPTURE_SCHEMA), version=2)
 
 
 @_storage_step
@@ -769,13 +775,17 @@ def _write_json_snapshot(doc_key: str, result: dict, db: Path, target: Path) -> 
 
 
 @_storage_step
-@guard.serialized(db_path, 1)
 def save(result: dict, path=None, *, expected_generation: int | None = None) -> dict:
     """增量写入 SQLite，并导出 JSON / Excel。
 
     去重键 = (修订号, 子修订号, 编辑人)：同版本/同修订号但编辑人不同都会保留；
     已存在且内容一致的行不重复插入，内容有变化则更新时间和昵称。
     """
+    if expected_generation is not None:
+        raise RevisionError("旧修订保存票据已停用")
+    if type(result) is not dict:
+        raise RevisionError("修订结果结构不可用")
+    history_store.writer_path("revisions", result.get("doc_key"), supplied=path)
     if len(result.get("rows") or []) > _MAX_STORAGE_ROWS:
         raise RevisionError("修订记录数超出单次处理限制")
     path = init_db(path)
@@ -783,7 +793,6 @@ def save(result: dict, path=None, *, expected_generation: int | None = None) -> 
     now = result.get("fetched_at") or datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
     added = updated = 0
     with _connection(path, write=True) as conn:
-        guard.assert_ticket(conn, doc_key, expected_generation)
         for row in result.get("rows") or []:
             _check_active()
             cur = _sql(conn,
@@ -844,27 +853,12 @@ def save(result: dict, path=None, *, expected_generation: int | None = None) -> 
            "versions": versions_total, "total": total, "json": None, "excel": None,
            "excel_error": "", "incremental": bool(result.get("incremental")),
            "stopped_at_page": result.get("stopped_at_page") or 0}
-    if result.get("incremental") and added == 0 and updated == 0:
-        # 增量拉取且内容没变：数据库已是最新，不再重写几万行 JSON / Excel。
-        out["skipped_export"] = True
-        return out
-    stem = cfg_mod.doc_stem({"key": doc_key, "name": result.get("name")})
-    try:
-        target = _history_dir("修订记录") / f"{stem}.json"
-        _write_json_snapshot(doc_key, result, path, target)
-        out["json"] = target
-    except http_api.SessionStopped:
-        raise
-    except OSError:
-        _check_active()
-        out["json_error"] = "JSON 导出失败，请检查磁盘空间与文件占用"
-    try:
-        out["excel"] = export_excel(doc_key, result.get("name") or doc_key, path=path)
-    except http_api.SessionStopped:
-        raise
-    except Exception:  # noqa: BLE001 - Excel 被占用不影响入库与 JSON
-        _check_active()
-        out["excel_error"] = "Excel 导出失败，请检查磁盘空间与文件占用"
+    # Every published generation carries a matching complete DB/JSON/Excel set,
+    # including an incremental network fetch that found no new rows.
+    target = history_store.artifact_path("revisions", "snapshot.json")
+    _write_json_snapshot(doc_key, result, path, target)
+    out["json"] = target
+    out["excel"] = export_excel(doc_key, result.get("name") or doc_key)
     return out
 
 
@@ -903,49 +897,71 @@ def _read_meta(conn, doc_key: str) -> dict:
 
 @_storage_step
 def load_rows(doc_key: str, limit: int = 2000, offset: int = 0,
-              path=None) -> tuple[list[dict], int]:
+              path=None, *, view=None, legacy_unbound=False) -> tuple[list[dict], int]:
     """本地修订记录（时间倒序），返回同一读快照的 (rows, total)。"""
-    path = init_db(path)
-    with _connection(path) as conn:
-        _sql(conn, "BEGIN")
+    _read_limits(limit, offset)
+    with history_store.reader("revisions", doc_key, view=view, path=path,
+                              legacy_unbound=legacy_unbound) as conn:
+        if conn is None:
+            return [], 0
         return _read_rows(conn, doc_key, limit, offset)
 
 
 @_storage_step
 def load_rows_with_meta(doc_key: str, limit: int = 2000, offset: int = 0,
-                        path=None) -> tuple[list[dict], int, dict]:
+                        path=None, *, view=None, legacy_unbound=False) -> tuple[list[dict], int, dict]:
     """在一次读快照中取得修订记录、总数与元数据。"""
-    path = init_db(path)
-    with _connection(path) as conn:
-        _sql(conn, "BEGIN")
+    _read_limits(limit, offset)
+    with history_store.reader("revisions", doc_key, view=view, path=path,
+                              legacy_unbound=legacy_unbound) as conn:
+        if conn is None:
+            return [], 0, {"storage_mode": "legacy-unbound"}
         rows, total = _read_rows(conn, doc_key, limit, offset)
         meta_info = _read_meta(conn, doc_key)
+        meta_info["storage_mode"] = "legacy-unbound" if legacy_unbound else "account-generation"
+        if view is not None:
+            meta_info["generation"] = view.generation
         return rows, total, meta_info
 
 
 @_storage_step
-def meta(doc_key: str, path=None) -> dict:
-    path = init_db(path)
-    with _connection(path) as conn:
-        return _read_meta(conn, doc_key)
+def meta(doc_key: str, path=None, *, view=None, legacy_unbound=False) -> dict:
+    return load_rows_with_meta(doc_key, limit=0, path=path, view=view,
+                               legacy_unbound=legacy_unbound)[2]
+
+
+def _read_limits(limit, offset=0):
+    if (type(limit) is not int or not 0 <= limit <= _MAX_STORAGE_ROWS
+            or type(offset) is not int or not 0 <= offset <= _MAX_STORAGE_ROWS):
+        raise RevisionError("历史分页范围无效")
 
 
 # ==================== 导出 ====================
 
 @_storage_step
-@guard.serialized(db_path, 2)
-def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
+def export_excel(doc_key: str, doc_name: str, path=None, target=None, *,
+                 view=None, legacy_unbound=False) -> Path:
     """把本地修订记录导出成 Excel（时间倒序，含编辑人昵称）。"""
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
 
-    path = init_db(path)
-    with _connection(path) as conn:
-        _sql(conn, "BEGIN")
+    if history_store._ACTIVE.get() is not None:
+        path = history_store.writer_path("revisions", doc_key, supplied=path)
+        if target is not None or view is not None or legacy_unbound:
+            raise RevisionError("修订导出目标无效")
+        connection = _connection(path)
+        target = history_store.artifact_path("revisions", "export.xlsx")
+    else:
+        if target is None:
+            raise RevisionError("请明确选择导出目标")
+        connection = history_store.reader("revisions", doc_key, view=view, path=path,
+                                           legacy_unbound=legacy_unbound)
+    with connection as conn:
+        if conn is None:
+            raise RevisionError("本地暂无修订记录")
         rows, _total = _read_rows(conn, doc_key, 1_000_000, 0)
         meta_info = _read_meta(conn, doc_key)
-    target = Path(target or (_history_dir("修订记录")
-                             / f"{cfg_mod.doc_stem({'key': doc_key, 'name': doc_name})}.xlsx"))
+    target = Path(target)
     _check_active()
 
     wb = Workbook()

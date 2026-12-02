@@ -1045,3 +1045,24 @@ def save_dashboard_watch_settings(selection, expected_revision):
     """Save only the existing dashboard watch key through the native owner."""
     from .convert_cache_store import save_dashboard_watch_settings as save
     return save(*_recording_config_locations(), selection, expected_revision)
+
+@contextmanager
+def image_sorter_context_readonly_session():
+    """Pin the selected existing public settings and expose its canonical cache location."""
+    from .convert_cache_store import image_sorter_readonly_probe
+    with open_config_readonly_snapshot(image_sorter_readonly_probe) as context:
+        yield context
+
+
+def save_image_sorter_settings(patch, expected_revision):
+    """CAS only public image_sorter keys; no legacy config locator or broad save."""
+    from .convert_cache_store import save_image_sorter_settings as save
+    save(*_recording_config_locations(), patch, expected_revision)
+    with image_sorter_context_readonly_session() as context:
+        return context
+
+
+def save_collection_config_settings(patch):
+    """Update only public collection preferences under the config owner's lock."""
+    from .convert_cache_store import save_collection_settings as save
+    return save(*_recording_config_locations(), patch)

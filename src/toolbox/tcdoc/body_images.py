@@ -28,7 +28,6 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
 import httpx
 
-from . import config as cfg_mod
 from . import browser_identity
 from .http_api import SessionStopped
 
@@ -132,10 +131,15 @@ def _scoped_path(relative_path: str, root: Path, *, must_exist: bool) -> Path:
     return target
 
 
+def _data_root() -> Path:
+    from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
+    return Path(get_export_dir_readonly()) / EXPORT_CATEGORIES["tcdoc"]
+
+
 def safe_image_path(relative_path, root=None) -> Path:
     """只允许受控目录内、无链接、有效后缀及大小的已存在图片。"""
     return _scoped_path(str(relative_path or ""), Path(root) if root is not None
-                        else cfg_mod.data_dir(), must_exist=True)
+                        else _data_root(), must_exist=True)
 
 
 def _inspect_image(content: bytes, *, check=None) -> tuple[str, int, int]:
@@ -873,7 +877,7 @@ def collect_page_images(page, doc: dict, page_id, on_status=None, is_cancelled=N
         capture._check_scope()
     sources = _page_sources(page, doc, is_cancelled, check=check_page_budget, deadline=deadline)
     check_page_budget()
-    root = Path(cfg_mod.data_dir()).absolute()
+    root = _data_root().absolute()
     folder = root / "正文图片" / _sha(str(doc.get("key") or doc.get("url") or "document")) / _sha(str(page_id))
     index_path = _index_path(folder, root)
     with _INDEX_GATE:

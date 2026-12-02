@@ -12,18 +12,15 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
-import logging
 import os
-import re
 import shutil
 import subprocess
 import threading
-import time
-from pathlib import Path
 
-from toolbox.config_manager import (get_app_root, load_convert_config,
-                                    save_convert_config)
+from toolbox.config_manager import load_convert_config, save_convert_config
+from toolbox.subprocess_guard import ProcessError, run as run_guarded
 
 TUNNELS = {
     "cloudflare": {"name": "Cloudflare 快速隧道", "exe": "cloudflared",
@@ -33,9 +30,11 @@ TUNNELS = {
     "frp": {"name": "frp", "exe": "frpc",
             "note": "自建服务器中转，需要 frpc 配置文件"},
 }
-_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
-_START_TIMEOUT = 30.0
-_log = logging.getLogger(__name__)
+_PUBLIC_TUNNEL_ERROR = (
+    "公网隧道缺少可验证的 HTTPS 强制策略，已拒绝启动；请使用原生 TLS 入口")
+_TAILSCALE_ENV_NAMES = frozenset({
+    "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "PROGRAMDATA", "LOCALAPPDATA",
+})
 
 
 class WebUITunnel:
@@ -88,7 +87,7 @@ class WebUITunnel:
             # A displayed https:// URL and untrusted forwarding headers cannot
             # prove that the edge refuses HTTP before receiving credentials.
             # Do not spawn a public relay until that policy can be enforced.
-            raise ValueError("公网隧道缺少可验证的 HTTPS 强制策略，已拒绝启动；请使用原生 TLS 入口")
+            raise ValueError(_PUBLIC_TUNNEL_ERROR)
         with self._lock:
             current = self.status()
             if current["running"]:
@@ -135,59 +134,21 @@ class WebUITunnel:
             self._public_url = ""
 
     def _start_cloudflare(self, local_port: int) -> dict:
-        exe = _find_exe("cloudflared")
-        if not exe:
-            raise ValueError("未检测到 cloudflared，请先在全局设置安装")
-        _validate_port(local_port)
-        log_path = _log_path()
-        proc = _spawn([exe, "tunnel", "--url",
-                       f"http://127.0.0.1:{local_port}",
-                       "--no-autoupdate", "--loglevel", "info"], log_path)
-        self._proc = proc
-        self._mode = "cloudflare"
-        self._public_url = ""
-        self._last_error = ""
-        deadline = time.time() + _START_TIMEOUT
-        while time.time() < deadline:
-            if proc.poll() is not None:
-                self._last_error = (
-                    f"Cloudflare 隧道启动失败（代码 {proc.returncode}），"
-                    "详见 logs/webui_tunnel.log")
-                self._proc = None
-                self._mode = ""
-                raise RuntimeError(self._last_error)
-            match = _URL_RE.search(_read_tail(log_path))
-            if match:
-                self._public_url = match.group(0)
-                return self.status()
-            time.sleep(0.3)
-        proc.terminate()
-        try:
-            proc.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        self._proc = None
-        self._mode = ""
-        self._last_error = "Cloudflare 隧道启动超时，详见 logs/webui_tunnel.log"
-        raise RuntimeError(self._last_error)
+        # Keep the denial at the execution method as well as the public entry.
+        raise ValueError(_PUBLIC_TUNNEL_ERROR)
 
     def _start_tailscale(self, local_port: int) -> dict:
+        _validate_port(local_port)
         exe = _find_exe("tailscale")
         if not exe:
             raise ValueError("未检测到 Tailscale，请先在全局设置安装")
-        _validate_port(local_port)
         try:
-            result = subprocess.run(
-                [exe, "up"], capture_output=True, text=True, timeout=60)
-        except subprocess.TimeoutExpired as exc:
-            self._last_error = (
-                "Tailscale 登录未完成：请在浏览器完成登录后重试")
-            raise RuntimeError(self._last_error) from exc
-        if result.returncode != 0:
-            message = ((result.stderr or result.stdout or "").strip()[:300]
-                       or "需要先登录 Tailscale")
-            self._last_error = f"Tailscale 启动失败：{message}"
-            raise RuntimeError(self._last_error)
+            run_guarded(
+                [exe, "up"], timeout=60, text=True, errors="strict",
+                env=_tailscale_env(), check=True, max_output_bytes=64 * 1024)
+        except (ProcessError, OSError, UnicodeError):
+            self._last_error = "Tailscale 启动未完成，请检查系统客户端状态后重试"
+            raise RuntimeError(self._last_error) from None
         self._mode = "tailscale"
         self._last_error = ""
         ip = _tailscale_ip(exe)
@@ -195,57 +156,12 @@ class WebUITunnel:
         return self.status()
 
     def _start_frp(self, local_port: int) -> dict:
-        exe = _find_exe("frpc")
-        if not exe:
-            raise ValueError("未检测到 frpc，请先在全局设置安装")
-        _validate_port(local_port)
-        cfg = self.config()
-        config_path = str(cfg["frp_config"] or "").strip()
-        if not config_path:
-            raise ValueError("请先选择 frpc 配置文件")
-        if not Path(config_path).is_file():
-            raise ValueError("frpc 配置文件不存在，请重新选择")
-        log_path = _log_path()
-        proc = _spawn([exe, "-c", config_path], log_path)
-        self._proc = proc
-        self._mode = "frp"
-        self._public_url = str(cfg["frp_public_url"] or "")
-        self._last_error = ""
-        time.sleep(0.8)
-        if proc.poll() is not None:
-            self._last_error = (
-                f"frp 启动失败（代码 {proc.returncode}），"
-                "详见 logs/webui_tunnel.log")
-            self._proc = None
-            self._mode = ""
-            self._public_url = ""
-            raise RuntimeError(self._last_error)
-        return self.status()
+        raise ValueError(_PUBLIC_TUNNEL_ERROR)
 
 
 def _validate_port(port: int) -> None:
-    if not 1 <= int(port) <= 65535:
+    if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("WebUI 端口无效")
-
-
-def _log_path() -> Path:
-    log_dir = get_app_root() / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    return log_dir / "webui_tunnel.log"
-
-
-def _spawn(command: list, log_path: Path) -> subprocess.Popen:
-    flags = 0
-    if os.name == "nt":
-        flags = subprocess.CREATE_NO_WINDOW
-    handle = open(log_path, "ab", buffering=0)
-    try:
-        return subprocess.Popen(
-            command, cwd=str(get_app_root()), stdin=subprocess.DEVNULL,
-            stdout=handle, stderr=subprocess.STDOUT,
-            creationflags=flags, close_fds=True)
-    finally:
-        handle.close()
 
 
 def _find_exe(name: str) -> str:
@@ -264,37 +180,45 @@ def _tailscale_running(exe: str) -> bool:
     if not exe:
         return False
     try:
-        result = subprocess.run(
-            [exe, "status", "--json"], capture_output=True, text=True,
-            timeout=10)
+        result = run_guarded(
+            [exe, "status", "--json"], timeout=10, text=True, errors="strict",
+            env=_tailscale_env(), check=True, max_output_bytes=1024 * 1024)
         payload = json.loads(result.stdout or "{}")
-        return str(payload.get("BackendState") or "") == "Running"
-    except Exception:
+        return (isinstance(payload, dict)
+                and type(payload.get("BackendState")) is str
+                and payload["BackendState"] == "Running")
+    except (ProcessError, OSError, UnicodeError, ValueError, TypeError, RecursionError):
         return False
 
 
 def _tailscale_ip(exe: str) -> str:
+    if not exe:
+        return ""
     try:
-        result = subprocess.run(
-            [exe, "ip", "-4"], capture_output=True, text=True, timeout=10)
-        for line in (result.stdout or "").splitlines():
-            text = line.strip()
-            if text:
-                return text
-    except Exception:
+        result = run_guarded(
+            [exe, "ip", "-4"], timeout=10, text=True, errors="strict",
+            env=_tailscale_env(), check=True, max_output_bytes=4096)
+        if type(result.stdout) is not str:
+            return ""
+        lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        if len(lines) != 1:
+            return ""
+        address = ipaddress.IPv4Address(lines[0])
+        if address not in ipaddress.IPv4Network("100.64.0.0/10"):
+            return ""
+        if (address.is_loopback or address.is_unspecified or address.is_multicast
+                or address.is_link_local or address.is_reserved):
+            return ""
+        return address.compressed
+    except (ProcessError, OSError, UnicodeError, ValueError, TypeError):
         return ""
     return ""
 
 
-def _read_tail(path: Path, limit: int = 64 * 1024) -> str:
-    try:
-        size = path.stat().st_size
-        with path.open("rb") as handle:
-            if size > limit:
-                handle.seek(size - limit)
-            return handle.read().decode("utf-8", errors="replace")
-    except OSError:
-        return ""
+def _tailscale_env() -> dict[str, str]:
+    """Do not give an optional system client the host's arbitrary secrets."""
+    return {key: value for key, value in os.environ.items()
+            if key.upper() in _TAILSCALE_ENV_NAMES}
 
 
 _tunnel: WebUITunnel | None = None

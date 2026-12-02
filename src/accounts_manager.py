@@ -25,6 +25,16 @@ GROUPS_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__fil
 GROUP_ID_PATTERN = re.compile(r"^(\d)\1$")  # 匹配 11, 22, 33, ...
 
 
+def open_registry_session(store="accounts", *, write=False):
+    """Dedicated native/CAS entry; legacy load/save callers remain unchanged."""
+    from toolbox.account_config_store import InfoCodec, JsonCodec, owner_session
+    if store == "accounts":
+        return owner_session(ACCOUNT_FILE, InfoCodec(Account), write=write)
+    if store == "groups":
+        return owner_session(GROUPS_FILE, JsonCodec("groups"), write=write)
+    raise ValueError("未知信息账号存储")
+
+
 @dataclass
 class Account:
     url: str

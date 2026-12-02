@@ -324,6 +324,21 @@ class ExportOutputs:
                     continue
                 self._directories.pop(path, None)
 
+    def cleanup_owned(self):
+        """Best-effort failure cleanup of only files/directories claimed here."""
+        with self._lock:
+            for path in list(self._owned):
+                self.remove_owned(path)
+            for path in sorted(self._directories, key=lambda p: len(p.parts), reverse=True):
+                info = self._cleanup_path(path)
+                if info is None or not stat.S_ISDIR(info.st_mode):
+                    continue
+                try:
+                    path.rmdir()
+                except OSError:
+                    continue
+                self._directories.pop(path, None)
+
     def atomic_json(self, value, data, *, max_bytes=2 * 1024 * 1024):
         path = self.path(value, missing=True)
         temporary = path.with_name("." + secrets.token_hex(12) + ".tmp")

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""录制文件修复用例（Qt-free；Web 输出能力未就绪时明确拒绝执行）。
+"""录制文件修复用例（Qt-free；Web 只接受原生任务输出能力）。
 
 FLV 复用既有 tag 修复器；TS 由 FFmpeg 丢弃损坏包、补生成时间戳并流复制重封装。
 这不恢复已经丢失的画面或声音。源文件只读，结果使用同格式的新文件，不覆盖既有文件。
@@ -143,13 +143,13 @@ def repair_recording(src, dst=None, on_progress=None, cancel=None, *, output=Non
     源文件全程持有原生只读固定，结果由原生独占句柄直接创建，单文件最大
     32 GiB、单次最长 30 分钟；失败/取消保留本次部分结果，不按路径回滚删除。
     ``cancel`` 接收 threading.Event 或无参数布尔回调，读写块至多 64 KiB。
-    Web 的输出能力尚不能组合原生句柄与 Job 写前额度，在媒体读取或创建
-    结果前明确拒绝；不回落到旧的路径写入链。
+    Web 只接受绑定真实 Job 的原生输出能力，另受任务、本次累计及保留目录
+    写前额度约束；普通导出能力在读取媒体或创建结果前拒绝，不回落到路径写入。
     """
     if output is not None:
-        from .export_output import ExportOutputs
+        from .recording_job_output import RecordingJobOutputs
 
-        if not isinstance(output, ExportOutputs):
+        if type(output) is not RecordingJobOutputs:
             raise ValueError("修复资源保护不可用，请重新创建任务")
     result = {"ok": False, "out": "", "error": "", "cancelled": False, "format": ""}
     started = time.monotonic()
@@ -164,8 +164,6 @@ def repair_recording(src, dst=None, on_progress=None, cancel=None, *, output=Non
 
     try:
         checkpoint()
-        if output is not None:
-            raise ValueError("Web 录制修复的原生输出与任务额度保护暂不可用，请使用桌面修复")
         from archive_safety import archive_input
         from .recording_stream_output import RecordingOutput
 
@@ -186,7 +184,7 @@ def repair_recording(src, dst=None, on_progress=None, cancel=None, *, output=Non
             checkpoint()
             _notify(on_progress, 0.0, strict=True)
             checkpoint()
-            native_sink = RecordingOutput(destination,
+            native_sink = output.open_recording(destination) if output is not None else RecordingOutput(destination,
                 max_file_bytes=_MAX_OUTPUT_BYTES, max_total_bytes=_MAX_OUTPUT_BYTES,
                 max_segments=1, timeout=_MAX_REPAIR_SECONDS).open()
             try:

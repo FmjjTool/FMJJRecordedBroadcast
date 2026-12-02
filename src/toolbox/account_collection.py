@@ -7,10 +7,71 @@
 from __future__ import annotations
 
 import io
+import math
 import sys
 import threading
 import time
+from collections import deque
+from contextlib import nullcontext
 from datetime import datetime, timedelta
+
+_STDOUT_LOCK = threading.RLock()
+_STDOUT_USERS = 0
+_STDOUT_PROXY = None
+
+
+def validate_collection_limits(count, rate_count=0, rate_interval=0):
+    """Validate the actual execution boundary, including bool and nonfinite values."""
+    if type(count) is not int or not 0 <= count <= 100_000:
+        raise ValueError("每账号条数须为 0–100000 的整数（0 为不限）")
+    if type(rate_count) is not int or not 0 <= rate_count <= 100_000:
+        raise ValueError("限流条数须为 0–100000 的整数")
+    if (type(rate_interval) not in (int, float)
+            or not 0 <= rate_interval <= 3600
+            or not math.isfinite(rate_interval)):
+        raise ValueError("限流秒数须为 0–3600 的有限数值")
+    # Either zero explicitly disables throttling; never replace zero with a default.
+    return count, rate_count, float(rate_interval)
+
+
+class _ThreadStdout(io.TextIOBase):
+    def __init__(self, original):
+        self.original = original
+        self.local = threading.local()
+
+    def write(self, value):
+        target = getattr(self.local, "buffer", None)
+        if target is None:
+            return self.original.write(value) if self.original is not None else len(value)
+        self.local.buffer = None
+        try:
+            return target.write(value)
+        finally:
+            self.local.buffer = target
+
+    def flush(self):
+        if getattr(self.local, "buffer", None) is None and self.original is not None:
+            self.original.flush()
+
+
+def _capture_stdout():
+    global _STDOUT_PROXY, _STDOUT_USERS
+    with _STDOUT_LOCK:
+        if _STDOUT_USERS == 0:
+            _STDOUT_PROXY = _ThreadStdout(sys.stdout)
+            sys.stdout = _STDOUT_PROXY
+        _STDOUT_USERS += 1
+        return _STDOUT_PROXY
+
+
+def _release_stdout(proxy):
+    global _STDOUT_PROXY, _STDOUT_USERS
+    with _STDOUT_LOCK:
+        _STDOUT_USERS -= 1
+        if _STDOUT_USERS == 0:
+            if sys.stdout is proxy:
+                sys.stdout = proxy.original
+            _STDOUT_PROXY = None
 
 
 def _parse_publish_ts(text):
@@ -57,7 +118,10 @@ def _date_bound_ts(date_str, is_start):
         d = datetime.strptime(date_str, "%Y-%m-%d")
     except ValueError:
         return None
-    return d.timestamp() if is_start else (d + timedelta(days=1)).timestamp() - 1
+    try:
+        return d.timestamp() if is_start else d.replace(hour=23, minute=59, second=59).timestamp()
+    except (ValueError, OSError, OverflowError):
+        raise ValueError("日期超出系统支持范围") from None
 
 
 def _filter_posts_by_date(posts, lo_ts, hi_ts):
@@ -131,6 +195,7 @@ def collect_accounts(
     on_event=None, pause_event=None, cancel_event=None,
     date_start="", date_end="", round_id=0,
     insert_items=None, reveal_items=None, export_batch=None, persist_batch=None,
+    checkpoint=None, execution_scope=None, max_items=None, max_seconds=None,
 ):
     """采集账号最新内容，返回 (total, log, all_posts)。
 
@@ -142,16 +207,61 @@ def collect_accounts(
     persist_batch(posts, incremental)：单账号最终入库回调，返回 (msg, saved)；
     提供时优先于 insert_items / export_batch，主数据与派生投影由它一次完成。
     """
+    count, rate_count, rate_interval = validate_collection_limits(
+        count, rate_count, rate_interval)
+    if type(incremental) is not bool:
+        raise ValueError("增量模式须为布尔值")
+    for value in (date_start, date_end):
+        if type(value) is not str or len(value) > 10:
+            raise ValueError("日期须为 YYYY-MM-DD 或留空")
+        if value:
+            try:
+                if datetime.strptime(value, "%Y-%m-%d").strftime("%Y-%m-%d") != value:
+                    raise ValueError
+            except ValueError:
+                raise ValueError("日期须为有效 YYYY-MM-DD") from None
+    if date_start and date_end and date_start > date_end:
+        raise ValueError("开始日期不能晚于结束日期")
+    if (max_items is not None
+            and (type(max_items) is not int or not 1 <= max_items <= 100_000)):
+        raise ValueError("采集条目预算不正确")
+    if (max_seconds is not None and (type(max_seconds) not in (int, float)
+            or not 0 < max_seconds <= 86400 or not math.isfinite(max_seconds))):
+        raise ValueError("采集时间预算不正确")
     from accounts_manager import infer_kind_from_url
     from platforms import URLRecognizer, get_parser
+    from toolbox.task_file_log import clean_message
 
     total = 0
-    log = []
+    log = deque(maxlen=300)
+    event_lock = threading.RLock()
+    deadline = time.monotonic() + max_seconds if max_seconds is not None else None
+    limited = threading.Event()
+
+    def _cancelled():
+        if deadline is not None and time.monotonic() >= deadline:
+            limited.set()
+        return limited.is_set() or (cancel_event is not None and cancel_event.is_set())
+
+    def _ready():
+        if _cancelled():
+            return False
+        if checkpoint is not None and not checkpoint():
+            return False
+        while pause_event is not None and not pause_event.wait(.05):
+            if _cancelled():
+                return False
+        return not _cancelled()
+
+    def _scope():
+        return execution_scope() if execution_scope is not None else nullcontext()
 
     def emit(line):
-        log.append(line)
-        if on_event is not None:
-            on_event({"type": "log", "text": line})
+        line = clean_message(line)
+        with event_lock:
+            log.append(line)
+            if on_event is not None:
+                on_event({"type": "log", "text": line})
 
     date_lo = _date_bound_ts(date_start, True)
     date_hi = _date_bound_ts(date_end, False)
@@ -163,71 +273,63 @@ def collect_accounts(
         on_event({"type": "progress", "done": 0, "total": n, "label": "准备中..."})
     all_posts = []
     fetch_count = count if count > 0 else 99999999999999
-
-    class _TLStdout(io.TextIOBase):
-        def __init__(self, orig):
-            self._local = threading.local()
-            self._orig = orig
-
-        def write(self, s):
-            buf = getattr(self._local, "buf", None)
-            if buf is not None:
-                buf.write(s)
-            else:
-                self._orig.write(s)
-            return len(s)
-
-        def flush(self):
-            pass
+    if max_items is not None:
+        fetch_count = min(fetch_count, max_items)
 
     class _LiveBuf(io.TextIOBase):
         def __init__(self, on_line, prefix):
-            self._buf = io.StringIO()
             self._pending = ""
+            self._discarding = False
             self._on_line = on_line
             self._prefix = prefix
 
         def write(self, s):
-            self._buf.write(s)
-            self._pending += s
-            self._drain()
+            # Providers may write arbitrarily long lines; retain only bounded chunks.
+            for offset in range(0, len(s), 2048):
+                self._pending += s[offset:offset + 2048]
+                self._drain()
+                if len(self._pending) > 4096:
+                    self._pending = ""
+                    if not self._discarding:
+                        self._on_line(f"{self._prefix}[日志行超限已省略]")
+                    self._discarding = True
             return len(s)
 
         def _drain(self):
             while "\n" in self._pending:
                 line, self._pending = self._pending.split("\n", 1)
-                if line.strip():
+                if self._discarding:
+                    self._discarding = False
+                elif len(line) > 4096:
+                    self._on_line(f"{self._prefix}[日志行超限已省略]")
+                elif line.strip():
                     self._on_line(f"{self._prefix}{line.rstrip()}")
 
         def flush_pending(self):
-            if self._pending.strip():
+            if not self._discarding and self._pending.strip():
                 self._on_line(f"{self._prefix}{self._pending.strip()}")
             self._pending = ""
 
-        def getvalue(self):
-            return self._buf.getvalue()
-
-    proxy = _TLStdout(sys.stdout)
+    proxy = _capture_stdout()
 
     plat_lock = threading.Lock()
     plat_fetched = {}
     plat_cooldown = {}
+    plat_slots = {}
     rate_on = rate_count > 0 and rate_interval > 0
 
     def _throttle_before(platform: str):
         if not rate_on:
             return
         while True:
-            if cancel_event is not None and cancel_event.is_set():
-                return
-            if pause_event is not None:
-                pause_event.wait()
+            if not _ready():
+                return False
             with plat_lock:
                 until = plat_cooldown.get(platform, 0.0)
-            remain = until - time.time()
+            remain = until - time.monotonic()
             if remain <= 0:
-                return
-            time.sleep(min(remain, 1.0))
+                return True
+            time.sleep(min(remain, .05))
 
     def _throttle_after(platform: str, n_items: int) -> bool:
         if not rate_on or n_items <= 0:
@@ -236,7 +338,7 @@ def collect_accounts(
             plat_fetched[platform] = plat_fetched.get(platform, 0) + n_items
             if plat_fetched[platform] >= rate_count:
                 plat_fetched[platform] = 0
-                plat_cooldown[platform] = time.time() + rate_interval
+                plat_cooldown[platform] = time.monotonic() + rate_interval
                 return True
         return False
 
@@ -249,10 +351,28 @@ def collect_accounts(
             reveal_items(items, round_id)
 
     def _fetch_one(job):
+        with _scope():
+            i, account = job
+            if not _ready():
+                return i, account, "", [], "__cancelled__"
+            platform = URLRecognizer.recognize(account.url)
+            # Per-platform accounting must reach the next actual call. Otherwise
+            # four accounts can all start before the first cooldown is recorded.
+            if not rate_on:
+                return _fetch_one_scoped(job)
+            with plat_lock:
+                slot = plat_slots.setdefault(platform, threading.Lock())
+            while not slot.acquire(timeout=.05):
+                if not _ready():
+                    return i, account, platform, [], "__cancelled__"
+            try:
+                return _fetch_one_scoped(job)
+            finally:
+                slot.release()
+
+    def _fetch_one_scoped(job):
         i, a = job
-        if pause_event is not None:
-            pause_event.wait()
-        if cancel_event is not None and cancel_event.is_set():
+        if not _ready():
             return i, a, "", [], "__cancelled__"
         platform = URLRecognizer.recognize(a.url)
         name = a.name or (a.url[:36] if a.url else "未命名")
@@ -262,6 +382,8 @@ def collect_accounts(
         if not parser or not hasattr(parser, "fetch_user_posts"):
             return i, a, platform, [], "不支持时间线"
         _throttle_before(platform)
+        if not _ready():
+            return i, a, platform, [], "__cancelled__"
         account_kind = getattr(a, "kind", "") or infer_kind_from_url(a.url)
         kwargs = {}
         if platform == "bilibili" and account_kind in ("video", "dynamic", "all"):
@@ -269,28 +391,35 @@ def collect_accounts(
         if rate_on and platform in ("douyin", "weibo", "bilibili"):
             kwargs["pause_every"] = rate_count
             kwargs["pause_secs"] = rate_interval
-        if platform in ("douyin", "weibo", "bilibili", "kuaishou") and cancel_event is not None:
-            kwargs["stop_check"] = cancel_event.is_set
+        if platform in ("douyin", "weibo", "bilibili", "kuaishou", "acfun"):
+            kwargs["stop_check"] = lambda: not _ready()
         name_s = (name[:16] + "…") if len(name) > 16 else name
         buf = _LiveBuf(emit, f"    [{name_s}] ")
-        proxy._local.buf = buf
+        proxy.local.buffer = buf
         try:
             posts = parser.fetch_user_posts(a.url, count=fetch_count, **kwargs)
+            if type(posts) is not list:
+                raise ValueError("平台结果格式不正确")
+            if len(posts) > fetch_count:
+                posts = posts[:fetch_count]
+                limited.set()
+            if (max_items is not None and (count == 0 or count > max_items)
+                    and len(posts) >= max_items):
+                limited.set()
+                emit("达到单次条目安全预算；结果可能不完整，未宣称平台已耗尽")
             warn = _freshness_warning(platform, parser, a, posts)
             if warn:
                 print(warn)
                 return i, a, platform, [], f"抖音作品未更新：{warn}"
-        except Exception as e:  # noqa: BLE001
-            return i, a, platform, [], str(e)
+        except Exception:  # noqa: BLE001 - provider errors may contain credentials
+            return i, a, platform, [], "平台采集失败，请检查平台状态或稍后重试"
         finally:
-            proxy._local.buf = None
+            proxy.local.buffer = None
             buf.flush_pending()
         if _throttle_after(platform, len(posts)):
             emit(f"    [{name_s}] 限流：{platform} 已抓满 {rate_count} 条，冷却 {rate_interval}s")
         return i, a, platform, posts, ""
 
-    old_stdout = sys.stdout
-    sys.stdout = proxy
     per_platform = {}
     done_order = []
     results = {}
@@ -312,15 +441,23 @@ def collect_accounts(
                               "label": f"[{done_cnt}/{n}] {platform} · {name}"})
                 if error == "__cancelled__":
                     emit(f"[{i}/{n}] ⊘ 已取消，跳过")
+                    if on_event is not None:
+                        on_event({"type": "account", "status": "cancelled"})
                     continue
                 if error == "无法识别链接":
                     emit(f"[{i}/{n}] 无法识别: {a.url[:50]}")
+                    if on_event is not None:
+                        on_event({"type": "account", "status": "error"})
                     continue
                 if error == "不支持时间线":
                     emit(f"[{i}/{n}] {platform} 不支持时间线")
+                    if on_event is not None:
+                        on_event({"type": "account", "status": "error"})
                     continue
                 if error:
                     emit(f"[{i}/{n}] {platform} 失败: {error}")
+                    if on_event is not None:
+                        on_event({"type": "account", "status": "error"})
                     continue
                 if date_lo is not None or date_hi is not None:
                     before_n = len(posts)
@@ -328,16 +465,26 @@ def collect_accounts(
                     if len(posts) != before_n:
                         emit(f"[{i}/{n}] 日期段过滤: {before_n} → {len(posts)} 条（范围外 {before_n - len(posts)} 条）")
                     results[i] = (a, platform, posts, error)
+                if max_items is not None and len(posts) > max_items - total:
+                    posts = posts[:max(0, max_items - total)]
+                    results[i] = (a, platform, posts, error)
+                    limited.set()
+                    emit("达到本次条目安全预算；剩余内容未保存，未宣称平台已耗尽")
                 emit(f"[{i}/{n}] {platform} · {name} → 获取到 {len(posts)} 条")
                 saved = {}
                 save_msg = ""
-                if persist_batch is not None:
-                    save_msg, saved = persist_batch(posts, incremental)
-                else:
-                    if insert_items is not None:
-                        insert_items(posts)
-                    if export_batch is not None:
-                        save_msg, saved = export_batch(posts, incremental)
+                # A pause blocks new persistence. Cancellation retains already fetched
+                # partial results, matching the desktop's existing cancellation contract.
+                with _scope():
+                    if not _cancelled():
+                        _ready()
+                    if persist_batch is not None:
+                        save_msg, saved = persist_batch(posts, incremental)
+                    else:
+                        if insert_items is not None:
+                            insert_items(posts)
+                        if export_batch is not None:
+                            save_msg, saved = export_batch(posts, incremental)
                 if reveal_items is not None:
                     reveal_items(posts, round_id)
                 if save_msg:
@@ -349,6 +496,8 @@ def collect_accounts(
                     total_files += saved
                 all_posts.extend(posts)
                 total += len(posts)
+                if on_event is not None:
+                    on_event({"type": "account", "status": "done"})
                 per_platform[platform] = per_platform.get(platform, 0) + len(posts)
                 dyns = sum(1 for p in posts if getattr(p, "kind", "") == "dynamic")
                 videos = len(posts) - dyns
@@ -368,21 +517,24 @@ def collect_accounts(
                 if len(posts) > 8:
                     emit(f"      …等共 {len(posts)} 条")
     finally:
-        sys.stdout = old_stdout
+        _release_stdout(proxy)
     all_posts = [p for i in sorted(results) for p in results[i][2]]
     if all_posts:
-        if incremental:
+        if incremental and persist_batch is None:
             from toolbox import increment_db
             if any(total_added.values()):
                 parts = "、".join(f"{p} +{v}" for p, v in total_added.items() if v)
                 emit(f"已增量写入数据库: {increment_db.db_path()}（{parts}）")
             else:
                 emit(f"无新增（已全部在库中）: {increment_db.db_path()}")
-        else:
+        elif persist_batch is None:
             from toolbox.config_manager import get_export_subdir
             emit(f"已单独导出 {total_files} 个文件到 {get_export_subdir('video_data')}")
     if on_event is not None:
-        cancelled = cancel_event is not None and cancel_event.is_set()
+        cancelled = _cancelled()
         on_event({"type": "progress", "done": n, "total": n,
-                  "label": "已取消" if cancelled else "全部完成"})
-    return total, log, all_posts
+                  "label": ("达到安全预算，结果可能不完整" if limited.is_set()
+                            else "已取消" if cancelled else "全部完成")})
+        if limited.is_set():
+            on_event({"type": "limited", "reason": "collection_budget"})
+    return total, list(log), all_posts

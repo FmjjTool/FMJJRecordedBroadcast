@@ -106,7 +106,23 @@ def _is_link(info):
 
 
 def _checked_path(path):
-    path = Path(path)
+    try:
+        raw = os.fspath(path)
+    except (TypeError, ValueError, OSError):
+        raise ComponentTrustError("组件目标路径不安全，已停止操作") from None
+    if isinstance(raw, bytes):
+        raise ComponentTrustError("组件目标路径不安全，已停止操作")
+    raw = str(raw)
+    normalized = raw.replace("/", "\\").casefold()
+    if (normalized.startswith("\\\\.\\\\")
+            or normalized.startswith("\\device\\")
+            or normalized.startswith("\\??\\")
+            or (normalized.startswith("\\\\?\\\\")
+                and not (len(normalized) >= 7 and normalized[4].isalpha()
+                         and normalized[5:7] == ":\\\\"))
+            or (normalized.startswith("\\\\") and not normalized.startswith("\\\\?\\\\"))):
+        raise ComponentTrustError("组件目标路径不安全，已停止操作")
+    path = Path(raw)
     if (not path.name or any(part in (".", "..") for part in path.parts)
             or any(part.rstrip(" .") != part or ":" in part
                    or part.split(".", 1)[0].casefold() in _RESERVED
@@ -132,6 +148,19 @@ def _checked_path(path):
 
 def _identity(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _report_progress(progress, done, total, started, cancel):
+    if progress is None:
+        return
+    _deadline(started, cancel)
+    try:
+        progress(done, total)
+    except ComponentCancelled:
+        raise
+    except Exception:
+        raise ComponentTrustError("组件进度通知失败，已停止操作") from None
+    _deadline(started, cancel)
 
 
 def verify_asset(path, spec: AssetSpec, *, cancel=None) -> Path:
@@ -413,15 +442,19 @@ def download_asset(spec: AssetSpec, target, *, progress=None, cancel=None) -> Pa
                     done += len(chunk)
                     if done > spec.size:
                         raise ComponentTrustError("组件下载超过受信任大小，已停止操作")
+                    _deadline(started, cancel)
                     handle.write(chunk)
                     digest.update(chunk)
-                    if progress is not None:
-                        progress(done, spec.size)
+                    _report_progress(progress, done, spec.size, started, cancel)
                 if done != spec.size or not hmac.compare_digest(digest.hexdigest(), spec.sha256):
                     raise ComponentTrustError("组件下载完整性校验失败，原有文件保持不变")
+                _deadline(started, cancel)
                 handle.flush()
+                _deadline(started, cancel)
                 os.fsync(handle.fileno())
+                _deadline(started, cancel)
         verify_asset(temporary, spec, cancel=cancel)
+        _deadline(started, cancel)
         _checked_path(target)
         _deadline(started, cancel)
         os.replace(temporary, target)
@@ -462,11 +495,17 @@ def copy_verified_asset(source, target, spec: AssetSpec, *, cancel=None) -> Path
                 copied += len(chunk)
                 if copied > spec.size:
                     raise ComponentTrustError("组件复制期间发生变化，已停止操作")
+                _deadline(started, cancel)
                 outgoing.write(chunk)
+            _deadline(started, cancel)
             outgoing.flush()
+            _deadline(started, cancel)
             os.fsync(outgoing.fileno())
+            _deadline(started, cancel)
         verify_asset(temporary, spec, cancel=cancel)
+        _deadline(started, cancel)
         verify_asset(source, spec, cancel=cancel)
+        _deadline(started, cancel)
         _checked_path(target)
         _deadline(started, cancel)
         os.replace(temporary, target)

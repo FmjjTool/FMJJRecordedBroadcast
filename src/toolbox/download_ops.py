@@ -425,3 +425,153 @@ def summarize_download(paths, draw_stats, other_stats, errors):
     if errors:
         msg += f"（失败 {len(errors)} 条）"
     return msg
+
+
+def download_capabilities():
+    """The controlled Web/automatic-download contract, separate from legacy UI."""
+    from toolbox.media_download_engine import capabilities
+    from toolbox.media_download_http import (MAX_FILE_BYTES, MAX_TOTAL_BYTES,
+                                            MAX_SECONDS, MAX_FILES, MAX_REQUESTS)
+    return {**capabilities(), 'max_records': 500, 'max_files': MAX_FILES,
+            'max_file_bytes': MAX_FILE_BYTES, 'max_total_bytes': MAX_TOTAL_BYTES,
+            'max_seconds': MAX_SECONDS, 'max_requests': MAX_REQUESTS,
+            'cancel': True, 'output_mode': 'native_ntfs_no_clobber',
+            'resume': False, 'available': True}
+
+
+def validate_download_request(payload):
+    """No browser media URLs, filenames, credentials or output paths accepted."""
+    from toolbox.media_download_engine import options
+    if type(payload) is not dict or not set(payload) <= {'keys','quality','threads'}:
+        raise ValueError('下载参数格式不正确')
+    keys = payload.get('keys')
+    if (type(keys) is not list or not 0 < len(keys) <= 500
+            or any(type(key) is not str or not key or len(key)>2048
+                   or any(ord(char)<32 or ord(char)==127 for char in key) for key in keys)):
+        raise ValueError('请选择 1–500 个有效采集条目')
+    if len(set(keys)) != len(keys):
+        raise ValueError('所选采集条目不能重复')
+    quality, threads = options(payload.get('quality','最高画质'),payload.get('threads',4))
+    return {'keys':list(keys),'quality':quality,'threads':threads}
+
+
+def download_collected(payload, *, log=None, on_progress=None, is_cancelled=None,
+                       checkpoint=None):
+    """L3 Web entry: resolve trusted records by stored keys before execution."""
+    from toolbox import collected_store
+    request = validate_download_request(payload)
+    if checkpoint is not None:
+        checkpoint()
+    if is_cancelled is not None and is_cancelled():
+        from toolbox.media_download_http import MediaDownloadError
+        raise MediaDownloadError('cancelled','下载已取消，尚未开始')
+    stored = collected_store.read_by_keys(request['keys'],include_raw=True)
+    if any(key not in stored for key in request['keys']):
+        raise ValueError('所选条目已变化或不存在，请刷新后重新勾选')
+    return download_trusted_items([stored[key] for key in request['keys']],
+        quality_label=request['quality'],threads=request['threads'],log=log,
+        on_progress=on_progress,is_cancelled=is_cancelled,checkpoint=checkpoint)
+
+
+class ControlledDownloadSession:
+    """One automatic-download operation retains quotas and managed identities."""
+    def __init__(self, *, is_cancelled=None,checkpoint=None,budget=None):
+        from toolbox.media_download_http import Budget
+        self.budget=budget or Budget(cancelled=is_cancelled,checkpoint=checkpoint)
+        if type(self.budget) is not Budget:
+            raise ValueError('受控下载预算无效')
+        self.identities={}
+        self.root=None
+
+
+def download_trusted_items(items, quality_label='最高画质', threads=4, *, log=None,
+                           on_progress=None,is_cancelled=None,checkpoint=None,
+                           budget=None,session=None):
+    """L3 shared owner for W21 and W20's server-owned collected records.
+
+    Call once per collection, or pass one Budget across batches. Each batch is
+    bounded to 500 records. Pass one ControlledDownloadSession across batches
+    to retain quotas, managed identity and the owner-selected output root.
+    Never pass browser-created records to this entry.
+    """
+    from toolbox import media_download_engine as engine
+    from toolbox.media_download_http import Budget, MediaDownloadError
+    from toolbox.config_manager import get_export_subdir_path
+    from platforms.base import VideoInfo
+
+    engine.options(quality_label,threads)
+    if (type(items) is not list or not 0 < len(items) <= 500
+            or any(type(info) is not VideoInfo for info in items)):
+        raise ValueError('受控下载需要 1–500 条服务端采集记录')
+    if session is not None and (type(session) is not ControlledDownloadSession or budget is not None):
+        raise ValueError('受控下载会话无效')
+    session=session or ControlledDownloadSession(is_cancelled=is_cancelled,checkpoint=checkpoint,budget=budget)
+    budget=session.budget
+    tasks, outcomes = [],[]
+    root = None
+    workers = 0
+    planned_records = 0
+    for index,info in enumerate(items):
+        try:
+            budget.check(effect=True)
+            batch,rejected = engine.plan(info,index,quality_label,budget,session.identities)
+            tasks.extend(batch)
+            outcomes.extend(rejected)
+            planned_records += 1
+        except MediaDownloadError as exc:
+            outcomes.append({'record':index,'kind':'record','status':
+                'unsupported' if exc.code=='unsupported' else 'cancelled' if exc.code=='cancelled' else 'failed',
+                'code':exc.code,'message':str(exc)})
+            if budget.reason is not None:
+                for remaining in range(index+1,len(items)):
+                    outcomes.append({'record':remaining,'kind':'record','status':'unstarted',
+                                     'code':exc.code,'message':'资源或取消边界已停止后续条目'})
+                break
+        except Exception:
+            outcomes.append({'record':index,'kind':'record','status':'failed',
+                             'code':'record','message':'采集记录无法安全解析'})
+    if tasks:
+        if budget.reason is None:
+            try:
+                budget.check(effect=True)
+                if session.root is None:
+                    session.root=get_export_subdir_path('video_data')
+                root=session.root
+                transferred,workers = engine.download_tasks(tasks,root,budget,threads,
+                    on_progress=on_progress,log=log)
+                outcomes.extend(transferred)
+                tasks=[]
+            except Exception as exc:
+                # Engine returns individual I/O failures; an exception here is
+                # pre-execution setup/resource failure. No legacy fallback.
+                code=exc.code if isinstance(exc,MediaDownloadError) else 'output'
+                message=str(exc) if isinstance(exc,MediaDownloadError) else '受控输出目录不可用，下载未能完整执行'
+                outcomes.append({'record':-1,'kind':'batch','status':'failed',
+                                 'code':code,'message':message})
+        if tasks:
+            code=budget.reason[0] if budget.reason else 'output'
+            outcomes.extend({'record':task.record,'kind':task.kind,'status':'unstarted',
+                             'code':code,'message':'下载执行已停止，该文件未确认完成'} for task in tasks)
+    counts={name:sum(row['status']==name for row in outcomes) for name in
+            ('downloaded','skipped','failed','unsupported','cancelled','unstarted','published_unverified')}
+    cancelled=bool(budget.reason and budget.reason[0]=='cancelled')
+    limited=bool(budget.reason and budget.reason[0] in {'timeout','budget','checkpoint'})
+    incomplete=any(counts[name] for name in ('failed','unsupported','cancelled','unstarted','published_unverified'))
+    status=('cancelled' if cancelled else 'limited' if limited else
+            'partial' if incomplete and (counts['downloaded'] or counts['skipped']) else
+            'error' if incomplete else 'done')
+    summary=(f"已下载 {counts['downloaded']}，保留已有 {counts['skipped']}，失败 {counts['failed']}，"
+             f"不支持 {counts['unsupported']}，未开始 {counts['unstarted']}"
+             + ('；已取消，已完成文件保留' if cancelled else '；达到安全预算' if limited else '')
+             + (f"；{counts['published_unverified']} 个文件已发布但需核对" if counts['published_unverified'] else ''))
+    if log:
+        log(summary)
+    file_counts={key:value for key,value in counts.items() if key!='cancelled'}
+    return {'version':1,'ok':status=='done','complete':status=='done','status':status,
+            'count':len(items),'planned_records':planned_records,'cancelled':cancelled,
+            'cancelled_files':counts['cancelled'],'limited':limited,**file_counts,
+            'bytes_received':budget.received,'requests':budget.requests,
+            'requested_threads':threads,'effective_workers':workers,
+            'thread_mode':'parallel_files','single_file_segments':False,
+            'quality':quality_label,'quality_scope':engine.capabilities()['quality_note'],
+            'resumable':False,'files':outcomes,'summary':summary}

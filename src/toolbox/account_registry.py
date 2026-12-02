@@ -302,35 +302,17 @@ def subscribe_fan_groups(platform: str, owner_input: str,
 
 def update_account(account_id: str, name=None, url=None, kind=None) -> tuple[bool, str]:
     """修改账号名/链接/采集类型；改动会写回该账号所在的每个功能。"""
-    account = get_account(account_id)
-    if account is None:
-        return False, "账号不存在（可能已被删除）"
-    old_name = account["name"]
-    new_name = old_name if name is None else str(name).strip()
-    new_url = None if url is None else str(url).strip()
-    if new_url is not None:
-        if not new_url:
-            return False, "链接不能为空"
-        platform = platform_of(new_url)
-        if not platform:
-            return False, "无法识别新链接的平台"
-        if _account_id(platform, new_url) != account_id:
-            if any(_account_id(platform, new_url) == a["id"] for a in list_accounts()):
-                return False, "该链接已存在（链接是账号唯一标识）"
-    if new_url is None and name is None and kind is None:
-        return False, "没有修改"
-
-    raw = _raw_url(account)
-    for module in account["modules"]:
-        if module == "info":
-            _update_info(account, raw, new_name, new_url, kind)
-        elif module == "tracker":
-            _update_tracker(account, raw, new_name, new_url)
-        elif module == "music":
-            _update_music(account, raw, new_name, new_url)
-        elif module == "fan_groups":
-            _update_fan(account, raw, new_name, new_url)
-    return True, "已保存账号修改"
+    # Keep the desktop tuple contract, but success now requires verified
+    # receipts from every affected canonical owner. Never infer it from a
+    # save function returning None or swallowing an error.
+    from toolbox.account_config_operations import default_operations
+    values = {key: value for key, value in (("name", name), ("url", url), ("kind", kind))
+              if value is not None}
+    try:
+        result = default_operations().execute("update", id=account_id, **values)
+        return result.get("ok") is True, result["message"]
+    except Exception:
+        return False, "保存未完成，请刷新并核对全部用途；不会自动重试"
 
 
 def _update_info(account, raw, new_name, new_url, kind):
@@ -499,17 +481,11 @@ def _remove_from_module(account, module, raw) -> bool:
 
 def remove_account(account_id: str) -> bool:
     """从所有功能中删除该账号。"""
-    account = get_account(account_id)
-    if account is None:
+    from toolbox.account_config_operations import default_operations
+    try:
+        return default_operations().execute("remove", id=account_id).get("ok") is True
+    except Exception:
         return False
-    raw = _raw_url(account)
-    changed = False
-    for module in list(account["modules"]):
-        changed = _remove_from_module(account, module, raw) or changed
-    if "live" in account["modules"]:
-        from toolbox import live_record
-        changed = live_record.remove_account_anchor(account["id"]) or changed
-    return changed
 
 
 def set_group(account_id: str, group_ids) -> bool:

@@ -30,7 +30,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
 from toolbox.webui.errors import ApiError
-from toolbox.webui.jobs import JobResultError
+from toolbox.webui.jobs import DownloadTicket, JobResultError
 from toolbox.webui.privacy import (MAX_RESPONSE_BYTES, PrivacyError, json_bytes,
                                   clean_text, register_secret)
 
@@ -56,12 +56,16 @@ _STATIC = {
     "/chaohua_results.js": ("chaohua_results.js", "text/javascript; charset=utf-8"),
     "/fan_group_actions.js": ("fan_group_actions.js", "text/javascript; charset=utf-8"),
     "/dashboard_details.js": ("dashboard_details.js", "text/javascript; charset=utf-8"),
+    "/info_accounts.js": ("info_accounts.js", "text/javascript; charset=utf-8"),
     "/account_config.css": ("account_config.css", "text/css; charset=utf-8"),
     "/music_pictures.js": ("music_pictures.js", "text/javascript; charset=utf-8"),
     "/music_match.js": ("music_match.js", "text/javascript; charset=utf-8"),
     "/music_rename.js": ("music_rename.js", "text/javascript; charset=utf-8"),
     "/music_export.js": ("music_export.js", "text/javascript; charset=utf-8"),
     "/music_resolve.js": ("music_resolve.js", "text/javascript; charset=utf-8"),
+    "/music_complete.js": ("music_complete.js", "text/javascript; charset=utf-8"),
+    "/music_entity.js": ("music_entity.js", "text/javascript; charset=utf-8"),
+    "/music_complete.css": ("music_complete.css", "text/css; charset=utf-8"),
     "/shopping_export.js": ("shopping_export.js", "text/javascript; charset=utf-8"),
     "/video_comments.js": ("video_comments.js", "text/javascript; charset=utf-8"),
     "/wechat_library.js": ("wechat_library.js", "text/javascript; charset=utf-8"),
@@ -71,6 +75,8 @@ _STATIC = {
     "/performance_reports.js": ("performance_reports.js", "text/javascript; charset=utf-8"),
     "/cover_automation.js": ("cover_automation.js", "text/javascript; charset=utf-8"),
     "/local_llm.js": ("local_llm.js", "text/javascript; charset=utf-8"),
+    "/image_sorter_workflow.js": ("image_sorter_workflow.js", "text/javascript; charset=utf-8"),
+    "/image_sorter_workflow.css": ("image_sorter_workflow.css", "text/css; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
 _CSP = ("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
@@ -136,6 +142,13 @@ class Request:
 class FileResponse:
     path: Path
     filename: str
+    content_type: str = "application/octet-stream"
+
+
+@dataclass(frozen=True)
+class ControlledDownloadResponse:
+    """Send only through the task's single-use, identity-bound capability."""
+    ticket: DownloadTicket
     content_type: str = "application/octet-stream"
 
 
@@ -595,6 +608,9 @@ def _make_handler(app: WebUIServer):
             self.end_headers()
 
         def _send(self, result) -> None:
+            if isinstance(result, ControlledDownloadResponse):
+                self._send_controlled_download(result)
+                return
             if isinstance(result, FileResponse):
                 self._send_file(result)
                 return
@@ -702,6 +718,159 @@ def _make_handler(app: WebUIServer):
                 except (ValueError, TypeError, UnicodeError, RecursionError):
                     raise PrivacyError("输出内容格式或资源限制校验失败") from None
             return data
+
+        def _send_controlled_download(self, response: ControlledDownloadResponse) -> None:
+            # Opening is deliberately deferred until this try/finally owns the
+            # capability. A route that is never sent does not leak a file pin.
+            lease = timer = None
+            headers_started = failed = False
+            send_active = send_expired = False
+            timer_started = have_timeout = False
+            original_timeout = deadline = None
+            failure_status = 409
+            connection = self.connection
+            send_lock = threading.Lock()
+
+            def expire_send():
+                nonlocal send_expired
+                # Cancellation alone cannot stop an already-running callback.
+                # Serialize deactivation so it cannot close the next request.
+                with send_lock:
+                    if send_active:
+                        send_expired = True
+                        try:
+                            connection.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+
+            def budget():
+                lease.check()
+                remaining = deadline - time.monotonic()
+                with send_lock:
+                    expired = send_expired
+                if expired or remaining <= 0:
+                    raise OSError("download deadline")
+                connection.settimeout(min(_REQUEST_TIMEOUT, remaining))
+
+            def read_chunk(remaining):
+                budget()
+                chunk = lease.read(min(64 * 1024, remaining))
+                budget()
+                if type(chunk) is not bytes or not 0 < len(chunk) <= min(64 * 1024, remaining):
+                    raise OSError("download length")
+                return chunk
+
+            def write_all(data):
+                view, offset = memoryview(data), 0
+                while offset < len(view):
+                    budget()
+                    count = self.wfile.write(view[offset:])
+                    if type(count) is not int or not 0 < count <= len(view) - offset:
+                        raise OSError("download write")
+                    offset += count
+                    budget()
+
+            try:
+                if not isinstance(response.ticket, DownloadTicket):
+                    raise ValueError("download capability")
+                content_type = _public_content_type(response.content_type)
+                filename = _public_filename(response.ticket.filename)
+                original_timeout = connection.gettimeout()
+                have_timeout = True
+                # Admission, native identity and full SHA verification happen
+                # here, before any response headers, within the lease deadline.
+                lease = response.ticket.open()
+                size, deadline = lease.size, lease.deadline
+                if (type(size) is not int or size < 0 or size != response.ticket.size
+                        or type(deadline) not in (int, float) or not math.isfinite(deadline)):
+                    raise ValueError("download metadata")
+                budget()
+                timer = threading.Timer(max(0.001, deadline - time.monotonic()), expire_send)
+                timer.daemon = True
+                with send_lock:
+                    send_active = True
+                timer.start()
+                timer_started = True
+                data = None
+                mime = content_type.split(";", 1)[0].strip().lower()
+                if mime == "application/json" or mime.endswith("+json"):
+                    if size > MAX_RESPONSE_BYTES:
+                        raise PrivacyError("输出内容格式或资源限制校验失败")
+                    chunks, remaining = [], size
+                    while remaining:
+                        chunk = read_chunk(remaining)
+                        chunks.append(chunk)
+                        remaining -= len(chunk)
+                    lease.verify_end()
+                    budget()
+                    data = self._public_document(b"".join(chunks), content_type)
+                    size = len(data)
+                ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename) or "download"
+                utf8_name = quote(filename, safe="")
+                budget()
+                # _headers itself can partially write before raising.
+                headers_started = True
+                self._headers(
+                    200, content_type, size,
+                    {"Content-Disposition":
+                     f'attachment; filename="{ascii_name}"; '
+                     f"filename*=UTF-8''{utf8_name}"})
+                budget()
+                if data is not None:
+                    write_all(data)
+                else:
+                    remaining = size
+                    while remaining:
+                        chunk = read_chunk(remaining)
+                        write_all(chunk)
+                        remaining -= len(chunk)
+                    lease.verify_end()
+                budget()
+                self.wfile.flush()
+                budget()
+            except Exception as exc:
+                failed = True
+                if isinstance(exc, PrivacyError):
+                    failure_status = 500
+                elif isinstance(exc, ApiError) and 400 <= exc.status <= 599:
+                    failure_status = exc.status
+                _log.error("WebUI download rejected; error_type=%s", type(exc).__name__)
+            finally:
+                with send_lock:
+                    send_active = False
+                    failed = failed or send_expired
+                if timer is not None:
+                    try:
+                        timer.cancel()
+                        if timer_started:
+                            timer.join(timeout=1)
+                    except BaseException:
+                        failed = True
+                        self.close_connection = True
+                        _log.error("WebUI download timer failed; error_type=DownloadTimerError")
+                if lease is not None:
+                    try:
+                        closed = lease.close() is True
+                    except BaseException:
+                        closed = False
+                    if not closed:
+                        # The capability retains its owner/registration on an
+                        # uncertain close. Never retry it or claim release.
+                        failed = True
+                        self.close_connection = True
+                        _log.error("WebUI download close failed; error_type=DownloadCloseError")
+                if deadline is not None and type(deadline) in (int, float):
+                    failed = failed or time.monotonic() >= deadline
+                if have_timeout:
+                    try:
+                        connection.settimeout(original_timeout)
+                    except OSError:
+                        failed = True
+                        self.close_connection = True
+            if failed:
+                self.close_connection = True
+                if not headers_started:
+                    self._send(_error(failure_status, "下载校验失败或下载已停止，请先核对任务状态"))
 
         def _send_file(self, response: FileResponse) -> None:
             content_type = _public_content_type(response.content_type)
@@ -822,7 +991,10 @@ def _make_handler(app: WebUIServer):
             if not self._unambiguous_headers():
                 return
             try:
-                query = parse_qs(parsed.query, max_num_fields=_MAX_QUERY_FIELDS)
+                query = parse_qs(
+                    parsed.query, max_num_fields=_MAX_QUERY_FIELDS,
+                    # This endpoint rejects duplicate and unknown fields, including empty ones.
+                    keep_blank_values=(parsed.path == "/api/info-accounts/collect/state"))
             except ValueError:
                 self.close_connection = True
                 self._send(_error(400, "too many query fields"))

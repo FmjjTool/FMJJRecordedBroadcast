@@ -29,12 +29,13 @@ from pathlib import Path
 
 from . import config as cfg_mod
 from . import http_api
+from . import history_generations as history_store
 from . import storage_guard as guard
 from . import tables as t
 from .revision import (RevisionError, _login_user, _check_active, _storage_step,
                        _connection, _sql, _commit, _json_snapshot, _save_workbook,
                        _append, _output_path, _history_dir,
-                       _MAX_STORAGE_ROWS)
+                       _MAX_STORAGE_ROWS, _read_limits)
 
 CST = timezone(timedelta(hours=8))
 LIST_URL = "https://docs.qq.com/api/collaboratorsearch/list"
@@ -200,31 +201,40 @@ def _appended_schema():
 
 
 @_storage_step
-@guard.serialized(db_path)
 def init_db(path=None) -> Path:
-    path = _output_path(path or db_path())
-    path.parent.mkdir(parents=True, exist_ok=True)
-    def migrate(conn):
-        cols = {row[1] for row in _sql(conn, "PRAGMA table_info(members)")}
-        if "source" not in cols:
-            _sql(conn, "ALTER TABLE members ADD COLUMN source TEXT DEFAULT ''")
+    """Initialize only the current sealed private generation workspace."""
+    path = history_store.writer_path("members", supplied=path)
+    work = history_store.writer_connection(path)
+    if work.initialized:
+        return path
     with _connection(path) as conn:
         guard.initialize(conn, path, _SCHEMA + guard.CAPTURE_SCHEMA, version=2,
-            current_variants=(_appended_schema() + guard.CAPTURE_SCHEMA,),
-            legacy=(_SCHEMA, _legacy_schema(), _appended_schema(),
-                    _legacy_schema() + guard.CAPTURE_SCHEMA), migrate=migrate)
+            current_variants=(_appended_schema() + guard.CAPTURE_SCHEMA,))
+    work.initialized = True
     return path
 
 
-@guard.capture_input()
 @_storage_step
-@guard.serialized(db_path, 1)
 def capture_ticket(doc_key: str, path=None) -> int:
-    path = init_db(path)
-    with _connection(path, write=True) as conn:
-        ticket = guard.issue_ticket(conn, doc_key)
-        _commit(conn)
-    return ticket
+    """Removed mutable-current protocol; callers must use history.capture."""
+    raise RevisionError("成员名单须通过完整采集代保存")
+
+
+def _validate_read_schema(conn, doc_key, *, canonical):
+    current = (_SCHEMA + guard.CAPTURE_SCHEMA,
+               _appended_schema() + guard.CAPTURE_SCHEMA)
+    if canonical:
+        if (conn.execute("PRAGMA user_version").fetchone()[0] != 2
+                or not any(guard._layout(conn) == guard._template(script)
+                           for script in current)):
+            raise guard.StorageSchemaError("成员采集代结构不可用")
+        for table in ("members", "member_meta", "_tcdoc_capture_state"):
+            if conn.execute("SELECT 1 FROM " + table + " WHERE doc_key IS NULL OR doc_key<>? LIMIT 1",
+                            (doc_key,)).fetchone() is not None:
+                raise guard.StorageSchemaError("成员采集代目标不一致")
+    else:
+        guard.validate_schema(conn, (*current, _SCHEMA, _legacy_schema(),
+            _appended_schema(), _legacy_schema() + guard.CAPTURE_SCHEMA), version=2)
 
 
 @_storage_step
@@ -247,9 +257,13 @@ def _write_json_snapshot(doc_key: str, db: Path, target: Path):
 
 
 @_storage_step
-@guard.serialized(db_path, 1)
 def save(result: dict, path=None, *, expected_generation: int | None = None) -> dict:
     """当前名单快照入库（按 uid 去重，保留历史 first_seen）并导出 JSON/Excel。"""
+    if expected_generation is not None:
+        raise RevisionError("旧成员保存票据已停用")
+    if type(result) is not dict:
+        raise RevisionError("成员结果结构不可用")
+    history_store.writer_path("members", result.get("doc_key"), supplied=path)
     if result.get("complete") is not True:
         raise RevisionError("成员名单未完整返回，已保留原有名单")
     if len(result.get("users") or []) > _MAX_STORAGE_ROWS:
@@ -259,7 +273,6 @@ def save(result: dict, path=None, *, expected_generation: int | None = None) -> 
     now = result.get("fetched_at") or datetime.now(CST).strftime("%Y-%m-%d %H:%M:%S")
     added = 0
     with _connection(path, write=True) as conn:
-        guard.assert_ticket(conn, doc_key, expected_generation)
         _sql(conn, "UPDATE members SET active=0 WHERE doc_key=?", (doc_key,))
         existing = {row[0] for row in _sql(conn,
             "SELECT uid FROM members WHERE doc_key=?", (doc_key,))}
@@ -296,28 +309,15 @@ def save(result: dict, path=None, *, expected_generation: int | None = None) -> 
              now, 1 if result.get("complete") else 0))
         _commit(conn)
 
-    out = {"doc_key": doc_key, "added": added,
+    out = {"doc_key": doc_key, "added": added, "db": path,
            "records": int(result.get("total_records") or 0),
            "unique": unique,
            "roles": roles, "json": None, "excel": None,
            "excel_error": ""}
-    stem = cfg_mod.doc_stem({"key": doc_key, "name": result.get("name")})
-    try:
-        target = _history_dir("成员名单") / f"{stem}.json"
-        _write_json_snapshot(doc_key, path, target)
-        out["json"] = target
-    except http_api.SessionStopped:
-        raise
-    except OSError:
-        _check_active()
-        out["json_error"] = "JSON 导出失败，请检查磁盘空间与文件占用"
-    try:
-        out["excel"] = export_excel(doc_key, result.get("name") or doc_key, path=path)
-    except http_api.SessionStopped:
-        raise
-    except Exception:  # noqa: BLE001 - Excel 被占用不影响入库与 JSON
-        _check_active()
-        out["excel_error"] = "Excel 导出失败，请检查磁盘空间与文件占用"
+    target = history_store.artifact_path("members", "snapshot.json")
+    _write_json_snapshot(doc_key, path, target)
+    out["json"] = target
+    out["excel"] = export_excel(doc_key, result.get("name") or doc_key)
     return out
 
 
@@ -325,8 +325,12 @@ def _read_users(conn, doc_key: str, limit: int) -> tuple[list[dict], int]:
     total = _sql(conn,
         "SELECT COUNT(*) FROM members WHERE doc_key=? AND active=1",
         (str(doc_key),)).fetchone()[0]
+    # Known legacy schemas without the derived source label remain readable;
+    # the explicit legacy-unbound reader never adds that column in place.
+    source = "source" if any(row[1] == "source" for row in _sql(conn,
+        "PRAGMA table_info(members)")) else "''"
     rows = _sql(conn,
-        "SELECT uid, name, role, role_id, source, corp_name, avatar, "
+        "SELECT uid, name, role, role_id, " + source + ", corp_name, avatar, "
         "first_seen, last_seen FROM members WHERE doc_key=? AND active=1 "
         "ORDER BY role_id DESC, name LIMIT ?",
         (str(doc_key), int(limit))).fetchall()
@@ -337,11 +341,14 @@ def _read_users(conn, doc_key: str, limit: int) -> tuple[list[dict], int]:
 
 
 @_storage_step
-def load_users(doc_key: str, limit: int = 5000, path=None) -> tuple[list[dict], int]:
+def load_users(doc_key: str, limit: int = 5000, path=None, *, view=None,
+               legacy_unbound=False) -> tuple[list[dict], int]:
     """当前名单快照（权限高→低、昵称排序），返回 (users, total)。"""
-    path = init_db(path)
-    with _connection(path) as conn:
-        _sql(conn, "BEGIN")
+    _read_limits(limit)
+    with history_store.reader("members", doc_key, view=view, path=path,
+                              legacy_unbound=legacy_unbound) as conn:
+        if conn is None:
+            return [], 0
         return _read_users(conn, doc_key, limit)
 
 
@@ -362,38 +369,52 @@ def _read_meta(conn, doc_key: str) -> dict:
 
 @_storage_step
 def load_users_with_meta(doc_key: str, limit: int = 5000,
-                         path=None) -> tuple[list[dict], int, dict]:
+                         path=None, *, view=None, legacy_unbound=False) -> tuple[list[dict], int, dict]:
     """在一次读快照中取得当前成员、总数与元数据。"""
-    path = init_db(path)
-    with _connection(path) as conn:
-        _sql(conn, "BEGIN")
+    _read_limits(limit)
+    with history_store.reader("members", doc_key, view=view, path=path,
+                              legacy_unbound=legacy_unbound) as conn:
+        if conn is None:
+            return [], 0, {"storage_mode": "legacy-unbound"}
         users, total = _read_users(conn, doc_key, limit)
         meta_info = _read_meta(conn, doc_key)
+        meta_info["storage_mode"] = "legacy-unbound" if legacy_unbound else "account-generation"
+        if view is not None:
+            meta_info["generation"] = view.generation
         return users, total, meta_info
 
 
 @_storage_step
-def meta(doc_key: str, path=None) -> dict:
-    path = init_db(path)
-    with _connection(path) as conn:
-        return _read_meta(conn, doc_key)
+def meta(doc_key: str, path=None, *, view=None, legacy_unbound=False) -> dict:
+    return load_users_with_meta(doc_key, limit=0, path=path, view=view,
+                                legacy_unbound=legacy_unbound)[2]
 
 
 # ==================== 导出 ====================
 
 @_storage_step
-@guard.serialized(db_path, 2)
-def export_excel(doc_key: str, doc_name: str, path=None, target=None) -> Path:
+def export_excel(doc_key: str, doc_name: str, path=None, target=None, *,
+                 view=None, legacy_unbound=False) -> Path:
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Font, PatternFill
 
-    path = init_db(path)
-    with _connection(path) as conn:
-        _sql(conn, "BEGIN")
+    if history_store._ACTIVE.get() is not None:
+        path = history_store.writer_path("members", doc_key, supplied=path)
+        if target is not None or view is not None or legacy_unbound:
+            raise RevisionError("成员导出目标无效")
+        connection = _connection(path)
+        target = history_store.artifact_path("members", "export.xlsx")
+    else:
+        if target is None:
+            raise RevisionError("请明确选择导出目标")
+        connection = history_store.reader("members", doc_key, view=view, path=path,
+                                           legacy_unbound=legacy_unbound)
+    with connection as conn:
+        if conn is None:
+            raise RevisionError("本地暂无成员名单")
         users, total = _read_users(conn, doc_key, limit=1_000_000)
         meta_info = _read_meta(conn, doc_key)
-    target = Path(target or (_history_dir("成员名单")
-                             / f"{cfg_mod.doc_stem({'key': doc_key, 'name': doc_name})}.xlsx"))
+    target = Path(target)
     _check_active()
 
     wb = Workbook()

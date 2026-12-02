@@ -6,16 +6,26 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import shutil
 import sys
 import threading
 from pathlib import Path
 
+from toolbox.output_privacy import json_bytes, public_payload
+
 
 FIELDS = {
     "auto_start": {"type": "bool", "label": "启动桌面软件后自动监控", "default": False},
 }
+
+
+def _public_output(value):
+    try:
+        return json.loads(json_bytes(public_payload(value)))
+    except Exception:
+        raise ValueError() from None
 
 
 def save_settings(payload: dict) -> dict:
@@ -171,7 +181,7 @@ def overview() -> dict:
     process = process_memory()
     note = ("本机读数只读；自动监控选项将在下次启动桌面软件时生效，不控制当前桌面进程。"
             "已自动保存的报告可在下方查看和下载；实时采样、标记与 Python 快照仍在桌面端。")
-    return {
+    return _public_output({
         "fields": FIELDS,
         "settings": {"auto_start": auto_start_enabled()},
         "cpu": {"percent": _cpu_percent(), "cores": os.cpu_count()},
@@ -186,4 +196,4 @@ def overview() -> dict:
         },
         "platform": sys.platform,
         "note": note,
-    }
+    })

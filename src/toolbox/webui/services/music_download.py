@@ -74,6 +74,7 @@ class MusicDownloadService:
             try:
                 public, archive = self.search_exports.export_selected(
                     body, task.workspace,
+                    open_output=task.open_output, checkpoint=task.checkpoint,
                     is_cancelled=lambda: bool(task.cancel_requested),
                     on_progress=lambda message, value: task.update(message, value))
                 if task.cancel_requested:
@@ -82,6 +83,10 @@ class MusicDownloadService:
                 return public
             except InterruptedError:
                 raise JobCancelled() from None
+            except Exception:
+                # Preserve cancellation/deadline failures wrapped by exporters.
+                task.checkpoint()
+                raise
 
         job = self.jobs.submit("music_export", run)
         return {"job": job.id}

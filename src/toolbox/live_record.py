@@ -2639,3 +2639,112 @@ def remove_account_anchor(account_id: str) -> bool:
     if changed:
         save_state(state)
     return changed
+
+def open_account_binding_session(*, write=False):
+    """Dedicated verified owner entry; only idle account-binding changes.
+
+    Does not discover/start/stop recorder instances, resolve rooms or call auth.
+    Existing load/save callers retain their behavior.
+    """
+    from contextlib import contextmanager
+    from pathlib import Path
+    from copy import deepcopy
+    import hashlib
+    from toolbox import config_manager
+    from toolbox.convert_cache_store import config_readonly_session_probe
+    from toolbox.account_config_store import JsonCodec, json_encode, owner_session, text
+
+    def idle(row):
+        if any(row.get(key) for key in ('recording', 'monitoring', 'want_record')):
+            raise ValueError('该主播仍有监控或录制设置，请先在直播端核对')
+
+    def validate(document):
+        if type(document) is not dict or type(document.get('platforms', {})) is not dict:
+            raise ValueError('直播绑定文档结构无效')
+        count, seen = 0, set()
+        for platform, state in document.get('platforms', {}).items():
+            if type(state) is not dict or type(state.get('anchors', [])) is not list:
+                raise ValueError('直播主播列表结构无效')
+            for row in state.get('anchors', []):
+                count += 1
+                if count > 2000 or type(row) is not dict:
+                    raise ValueError('直播主播列表超限或无效')
+                aid = row.get('account_id')
+                if aid:
+                    if type(aid) is not str or re.fullmatch(r'acc_[0-9a-f]{12}', aid) is None or aid in seen:
+                        raise ValueError('直播账号绑定无效或重复')
+                    seen.add(aid)
+                    text(row.get('name', ''), 300)
+                    text(str(row.get('room') or ''), 128)
+                    text(row.get('url', ''), 2048)
+
+    class BindingSession:
+        def __init__(self, session):
+            validate(session.items)
+            self._session = session
+            self.items, self.binding = session.items, session.binding
+
+        def commit(self, document):
+            # Validate at the canonical owner, even for direct non-Web callers.
+            validate(document)
+            before, after = deepcopy(self.items), deepcopy(document)
+            old_platforms, new_platforms = before.pop('platforms', {}), after.pop('platforms', {})
+            if before != after:
+                raise ValueError('账号绑定不能修改录制设置')
+            for platform in set(old_platforms) | set(new_platforms):
+                old = deepcopy(old_platforms.get(platform, {}))
+                new = deepcopy(new_platforms.get(platform, {}))
+                old_rows, new_rows = old.pop('anchors', []), new.pop('anchors', [])
+                if old != new or platform not in PLATFORMS:
+                    raise ValueError('账号绑定不能修改平台录制设置')
+                # Existing unrelated anchors must remain byte-semantic identical.
+                # Changed/removed rows must be account-bound and persistently idle.
+                remaining = list(new_rows)
+                changed = []
+                placements, added = [], []
+                for index, row in enumerate(old_rows):
+                    if row in remaining:
+                        placements.append((new_rows.index(row), index))
+                        remaining.remove(row)
+                    else:
+                        if not row.get('account_id'):
+                            raise ValueError('不能修改无账号归属的主播')
+                        idle(row)
+                        changed.append(row)
+                binding_keys = {'account_id', 'room', 'name', 'url'}
+                for row in remaining:
+                    idle(row)
+                    if not row.get('account_id'):
+                        raise ValueError('缺少主播账号归属')
+                    protected = {key: value for key, value in row.items() if key not in binding_keys}
+                    original = next((item for item in changed if
+                        {key: value for key, value in item.items() if key not in binding_keys} == protected), None)
+                    if original is not None:
+                        placements.append((new_rows.index(row), old_rows.index(original)))
+                        changed.remove(original)
+                    elif changed:
+                        raise ValueError('账号绑定不能改变既有主播的录制设置')
+                    elif (set(row) - binding_keys - {'platform', 'monitoring', 'recording'}
+                          or row.get('platform', platform) != platform
+                          or row.get('monitoring', False) is not False
+                          or row.get('recording', False) is not False):
+                        raise ValueError('新增绑定不能携带录制设置')
+                    else:
+                        added.append(new_rows.index(row))
+                order = [index for _, index in sorted(placements)]
+                if order != sorted(order) or (added and placements and min(added) < max(position for position, _ in placements)):
+                    raise ValueError('账号绑定不能重排主播列表')
+            return self._session.commit(document)
+
+    @contextmanager
+    def opened():
+        @contextmanager
+        def probe(directory, *, require_writable):
+            with config_readonly_session_probe(directory, require_writable=require_writable) as value:
+                yield (value, Path(directory)) if value is not None else None
+        with _state_lock:
+            with config_manager.open_config_readonly_snapshot(probe) as (document, path):
+                with owner_session(path / 'live_record.json', JsonCodec('document'),
+                                   write=write, context=hashlib.sha256(json_encode(document)).hexdigest()) as session:
+                    yield BindingSession(session)
+    return opened()
