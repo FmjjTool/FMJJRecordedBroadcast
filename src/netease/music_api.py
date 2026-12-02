@@ -15,6 +15,7 @@ import time
 from random import randrange
 from typing import Dict, List, Optional, Tuple, Any
 from hashlib import md5
+from urllib.parse import urlsplit
 
 import requests
 from cryptography.hazmat.primitives import padding
@@ -97,6 +98,18 @@ class HTTPClient:
     # 网易会随机掐断新建的连接（实测约 30% 在 TLS 握手阶段被断开），
     # 但已建立的长连接不会被掐 → 复用 Session + 小退避重试兜底
     RETRY_TIMES = 4
+    ALLOWED_API_HOSTS = frozenset({"interface3.music.163.com", "music.163.com"})
+    ALLOWED_API_ROUTES = frozenset({
+        ("POST", "interface3.music.163.com", "/eapi/song/enhance/player/url/v1"),
+        ("POST", "interface3.music.163.com", "/api/v3/song/detail"),
+        ("POST", "interface3.music.163.com", "/api/song/lyric"),
+        ("POST", "interface3.music.163.com", "/eapi/login/qrcode/unikey"),
+        ("POST", "interface3.music.163.com", "/eapi/login/qrcode/client/login"),
+        ("POST", "music.163.com", "/api/cloudsearch/pc"),
+        ("POST", "music.163.com", "/api/v6/playlist/detail"),
+        ("GET", "music.163.com", "/api/artist/top/song"),
+    })
+    MAX_RESPONSE_BYTES = 16 * 1024 * 1024
     _session: Optional["requests.Session"] = None
 
     @staticmethod
@@ -107,6 +120,77 @@ class HTTPClient:
         return HTTPClient._session
 
     @staticmethod
+    def request(method: str, url: str, **kwargs) -> requests.Response:
+        """通过固定 HTTPS API 主机执行无重定向、有限响应的请求。"""
+        try:
+            parsed = urlsplit(url)
+            port = parsed.port
+        except (TypeError, ValueError):
+            raise APIException("音乐 API 目标地址无效") from None
+        if (method not in {"GET", "POST"} or parsed.scheme.lower() != "https"
+                or (parsed.hostname or "").lower() not in HTTPClient.ALLOWED_API_HOSTS
+                or port not in (None, 443) or parsed.username is not None
+                or parsed.password is not None or parsed.fragment
+                or any(key in kwargs for key in ("timeout", "allow_redirects", "stream",
+                                                  "proxies", "verify", "cert"))):
+            raise APIException("音乐 API 请求目标或参数不受支持")
+        host = (parsed.hostname or "").lower()
+        path = parsed.path
+        allowed_route = (method, host, path) in HTTPClient.ALLOWED_API_ROUTES
+        if not allowed_route and host == "music.163.com":
+            for prefix in ("/api/v1/album/", "/api/artist/albums/",
+                           "/api/artist/"):
+                if path.startswith(prefix):
+                    suffix = path[len(prefix):]
+                    if suffix.isascii() and suffix.isdecimal():
+                        allowed_route = ((method, prefix) in {
+                            ("GET", "/api/v1/album/"),
+                            ("GET", "/api/artist/"),
+                            ("GET", "/api/artist/albums/"),
+                        })
+                    break
+        if not allowed_route:
+            raise APIException("音乐 API 请求目标或参数不受支持")
+
+        session = HTTPClient.get_session()
+        session.trust_env = True
+        for attempt in range(HTTPClient.RETRY_TIMES):
+            response = None
+            try:
+                # Keep the existing system/application proxy behavior explicit.
+                # A proxy failure is returned to the caller; there is no direct fallback.
+                response = session.request(
+                    method, url, timeout=(10, 30), allow_redirects=False,
+                    stream=True, **kwargs)
+                if 300 <= response.status_code < 400:
+                    raise APIException("音乐 API 返回了重定向，已拒绝继续请求")
+                response.raise_for_status()
+                declared = response.headers.get("Content-Length")
+                if declared is not None:
+                    declared = declared.strip()
+                    if not declared.isdecimal() or int(declared) > HTTPClient.MAX_RESPONSE_BYTES:
+                        raise APIException("音乐 API 响应超过安全大小限制")
+                body = bytearray()
+                for chunk in response.iter_content(chunk_size=64 * 1024):
+                    if not chunk:
+                        continue
+                    if len(body) + len(chunk) > HTTPClient.MAX_RESPONSE_BYTES:
+                        raise APIException("音乐 API 响应超过安全大小限制")
+                    body.extend(chunk)
+                response._content = bytes(body)
+                response._content_consumed = True
+                return response
+            except (requests.ConnectionError, requests.Timeout):
+                if attempt < HTTPClient.RETRY_TIMES - 1:
+                    time.sleep(2 ** attempt)
+            except requests.RequestException:
+                raise APIException("音乐 API 网络请求失败") from None
+            finally:
+                if response is not None:
+                    response.close()
+        raise APIException("音乐 API 连接失败，重试后仍不可用") from None
+
+    @staticmethod
     def post_retry(url: str, data: Dict[str, Any],
                    cookies: Optional[Dict[str, str]] = None) -> requests.Response:
         """通用POST请求：连接被服务器掐断时自动重试"""
@@ -115,20 +199,7 @@ class HTTPClient:
             'Referer': APIConstants.REFERER,
         }
 
-        last_exc: Optional[Exception] = None
-        for attempt in range(HTTPClient.RETRY_TIMES):
-            try:
-                response = HTTPClient.get_session().post(
-                    url, headers=headers, cookies=cookies, data=data, timeout=30)
-                response.raise_for_status()
-                return response
-            except (requests.ConnectionError, requests.Timeout) as e:
-                last_exc = e
-                if attempt < HTTPClient.RETRY_TIMES - 1:
-                    time.sleep(2 ** attempt)
-            except requests.RequestException as e:
-                raise APIException(f"HTTP请求失败: {e}")
-        raise APIException(f"HTTP请求失败（重试{HTTPClient.RETRY_TIMES}次后仍被服务器断开）: {last_exc}")
+        return HTTPClient.request("POST", url, headers=headers, cookies=cookies, data=data)
 
     @staticmethod
     def post_request(url: str, params: str, cookies: Dict[str, str]) -> str:
@@ -289,9 +360,8 @@ class NeteaseAPI:
                 'Referer': APIConstants.REFERER
             }
             
-            response = requests.post(APIConstants.SEARCH_API, data=data, 
-                                   headers=headers, cookies=cookies, timeout=30)
-            response.raise_for_status()
+            response = HTTPClient.request("POST", APIConstants.SEARCH_API, data=data,
+                                         headers=headers, cookies=cookies)
             
             result = response.json()
             if result.get('code') != 200:
@@ -326,9 +396,8 @@ class NeteaseAPI:
                 'User-Agent': APIConstants.USER_AGENT,
                 'Referer': APIConstants.REFERER
             }
-            response = requests.post(APIConstants.SEARCH_API, data=data,
-                                   headers=headers, cookies=cookies, timeout=30)
-            response.raise_for_status()
+            response = HTTPClient.request("POST", APIConstants.SEARCH_API, data=data,
+                                         headers=headers, cookies=cookies)
             result = response.json()
             if result.get('code') != 200:
                 raise APIException(f"搜索专辑失败: {result.get('message', '未知错误')}")
@@ -364,9 +433,8 @@ class NeteaseAPI:
                 'Referer': APIConstants.REFERER
             }
             
-            response = requests.post(APIConstants.PLAYLIST_DETAIL_API, data=data, 
-                                   headers=headers, cookies=cookies, timeout=30)
-            response.raise_for_status()
+            response = HTTPClient.request("POST", APIConstants.PLAYLIST_DETAIL_API, data=data,
+                                         headers=headers, cookies=cookies)
             
             result = response.json()
             if result.get('code') != 200:
@@ -433,8 +501,7 @@ class NeteaseAPI:
                 'Referer': APIConstants.REFERER
             }
             
-            response = requests.get(url, headers=headers, cookies=cookies, timeout=30)
-            response.raise_for_status()
+            response = HTTPClient.request("GET", url, headers=headers, cookies=cookies)
             
             result = response.json()
             if result.get('code') != 200:
@@ -495,9 +562,8 @@ class NeteaseAPI:
                 'User-Agent': APIConstants.USER_AGENT,
                 'Referer': APIConstants.REFERER,
             }
-            response = requests.post(APIConstants.SEARCH_API, data=data,
-                                     headers=headers, cookies=cookies, timeout=30)
-            response.raise_for_status()
+            response = HTTPClient.request("POST", APIConstants.SEARCH_API, data=data,
+                                         headers=headers, cookies=cookies)
             result = response.json()
             if result.get('code') != 200:
                 raise APIException(f"搜索歌手失败: {result.get('message', '未知错误')}")
@@ -525,8 +591,7 @@ class NeteaseAPI:
                 'User-Agent': APIConstants.USER_AGENT,
                 'Referer': APIConstants.REFERER,
             }
-            response = requests.get(url, headers=headers, cookies=cookies, timeout=30)
-            response.raise_for_status()
+            response = HTTPClient.request("GET", url, headers=headers, cookies=cookies)
             result = response.json()
             artist = result.get('artist') or {}
             return {
@@ -551,9 +616,8 @@ class NeteaseAPI:
                 'User-Agent': APIConstants.USER_AGENT,
                 'Referer': APIConstants.REFERER,
             }
-            response = requests.get(url, params={'id': artist_id},
-                                    headers=headers, timeout=30)
-            response.raise_for_status()
+            response = HTTPClient.request("GET", url, params={'id': artist_id},
+                                         headers=headers)
             result = response.json()
             raw_songs = result.get('songs') or []
             if limit is not None:
@@ -584,9 +648,8 @@ class NeteaseAPI:
                 'User-Agent': APIConstants.USER_AGENT,
                 'Referer': APIConstants.REFERER,
             }
-            response = requests.get(url, params={'limit': limit},
-                                    headers=headers, timeout=30)
-            response.raise_for_status()
+            response = HTTPClient.request("GET", url, params={'limit': limit},
+                                         headers=headers)
             result = response.json()
             albums = []
             for album in result.get('hotAlbums') or []:
