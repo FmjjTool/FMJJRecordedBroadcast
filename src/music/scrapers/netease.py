@@ -10,10 +10,73 @@ from __future__ import annotations
 import re
 from datetime import datetime
 from typing import Optional
+from urllib.parse import urlsplit
+
+import httpx
 
 from ..base_scraper import BaseScraper
 from ..models import SongInfo, AlbumInfo, FileInfo, MVInfo, PayInfo
 from ..utils import get_client, make_headers, safe_json, parse_duration
+
+_API_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+_API_STATIC_ROUTES = frozenset({
+    ("GET", ""),
+    ("GET", "/"),
+    ("POST", "/api/search/get"),
+    ("POST", "/api/cloudsearch/pc"),
+    ("GET", "/api/song/detail"),
+    ("GET", "/api/song/lyric"),
+})
+
+
+class NeteaseRequestError(RuntimeError):
+    """网易云请求越界或响应不符合传输安全限制。"""
+
+
+def _request_bounded(client, method: str, url: str, **kwargs):
+    """在抓取器传输边界校验网易云目标、重定向和响应体预算。"""
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except (TypeError, ValueError):
+        raise NeteaseRequestError("网易云请求目标无效") from None
+    method = str(method or "").upper()
+    path = parsed.path
+    route_ok = (method, path) in _API_STATIC_ROUTES
+    if (not route_ok and method == "GET" and path.startswith("/api/album/")):
+        route_ok = path[len("/api/album/"):].isascii() and path[len("/api/album/"):].isdecimal()
+    if (method not in {"GET", "POST"} or parsed.scheme.lower() != "https"
+            or (parsed.hostname or "").lower() != "music.163.com"
+            or port not in (None, 443) or parsed.username is not None
+            or parsed.password is not None or parsed.fragment or not route_ok
+            or any(key in kwargs for key in ("follow_redirects", "timeout", "verify",
+                                              "stream", "proxies"))):
+        raise NeteaseRequestError("网易云请求目标或参数不受支持")
+
+    try:
+        with client.stream(method, url, follow_redirects=False, **kwargs) as response:
+            if 300 <= response.status_code < 400:
+                raise NeteaseRequestError("网易云返回重定向，已拒绝继续请求")
+            response.raise_for_status()
+            declared = response.headers.get("content-length")
+            if declared is not None:
+                declared = declared.strip()
+                if (not declared.isascii() or not declared.isdecimal()
+                        or int(declared) > _API_MAX_RESPONSE_BYTES):
+                    raise NeteaseRequestError("网易云响应超过安全大小限制")
+            body = bytearray()
+            for chunk in response.iter_bytes(chunk_size=64 * 1024):
+                if not chunk:
+                    continue
+                if len(body) + len(chunk) > _API_MAX_RESPONSE_BYTES:
+                    raise NeteaseRequestError("网易云响应超过安全大小限制")
+                body.extend(chunk)
+            response._content = bytes(body)
+        return response
+    except NeteaseRequestError:
+        raise
+    except httpx.HTTPError:
+        raise NeteaseRequestError("网易云网络请求失败") from None
 
 
 class NeteaseScraper(BaseScraper):
@@ -29,7 +92,7 @@ class NeteaseScraper(BaseScraper):
     # ------------------------------------------------------------------
     def _init_cookies(self, client) -> None:
         try:
-            client.get(self.BASE, headers=make_headers())
+            _request_bounded(client, "GET", self.BASE, headers=make_headers())
         except Exception:
             pass
 
@@ -41,7 +104,8 @@ class NeteaseScraper(BaseScraper):
         headers = make_headers(referer=f"{self.BASE}/search/", extra={"X-Requested-With": "XMLHttpRequest"})
         with get_client() as client:
             self._init_cookies(client)
-            resp = client.post(f"{self.BASE}/api/search/get", data=params, headers=headers)
+            resp = _request_bounded(client, "POST", f"{self.BASE}/api/search/get",
+                                    data=params, headers=headers)
         data = safe_json(resp.text)
         if not data or data.get("code") != 200:
             return []
@@ -90,7 +154,8 @@ class NeteaseScraper(BaseScraper):
         try:
             with get_client() as client:
                 self._init_cookies(client)
-                resp = client.get(self.SONG_URL, params=params, headers=headers)
+                resp = _request_bounded(client, "GET", self.SONG_URL,
+                                        params=params, headers=headers)
             data = safe_json(resp.text) or {}
             covers = {
                 str(item.get("id", "")): (
@@ -108,7 +173,8 @@ class NeteaseScraper(BaseScraper):
         headers = make_headers(referer=f"{self.BASE}/", extra={"X-Requested-With": "XMLHttpRequest"})
         with get_client() as client:
             self._init_cookies(client)
-            resp = client.get(self.SONG_URL, params=params, headers=headers)
+            resp = _request_bounded(client, "GET", self.SONG_URL,
+                                    params=params, headers=headers)
         data = safe_json(resp.text)
         if not data or data.get("code") != 200:
             return None
@@ -169,7 +235,8 @@ class NeteaseScraper(BaseScraper):
         headers = make_headers(referer=f"{self.BASE}/", extra={"X-Requested-With": "XMLHttpRequest"})
         with get_client() as client:
             self._init_cookies(client)
-            resp = client.get(self.LYRIC_URL, params=params, headers=headers)
+            resp = _request_bounded(client, "GET", self.LYRIC_URL,
+                                    params=params, headers=headers)
         data = safe_json(resp.text)
         if not data or data.get("code") != 200:
             return ""
@@ -180,7 +247,8 @@ class NeteaseScraper(BaseScraper):
         headers = make_headers(referer=f"{self.BASE}/", extra={"X-Requested-With": "XMLHttpRequest"})
         with get_client() as client:
             self._init_cookies(client)
-            resp = client.get(f"{self.ALBUM_URL}/{album_id}", headers=headers)
+            resp = _request_bounded(client, "GET", f"{self.ALBUM_URL}/{album_id}",
+                                    headers=headers)
         data = safe_json(resp.text)
         if not data or data.get("code") != 200:
             return None
@@ -260,7 +328,8 @@ class NeteaseScraper(BaseScraper):
         headers = make_headers(referer=f"{self.BASE}/search/", extra={"X-Requested-With": "XMLHttpRequest"})
         with get_client() as client:
             self._init_cookies(client)
-            resp = client.post(self.SEARCH_URL, data=params, headers=headers)
+            resp = _request_bounded(client, "POST", self.SEARCH_URL,
+                                    data=params, headers=headers)
         data = safe_json(resp.text)
         if data and data.get("code") == 200:
             for alb in data.get("result", {}).get("albums", []):
