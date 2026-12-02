@@ -3,8 +3,9 @@
 Staging, cache comparisons, no-clobber publication and deletion use relative
 handles. Only registered files are deleted; directories are never traversed
 for cleanup. First cleanup failures remain sticky. Returned permanent paths
-are not pinned after the operation; disposable videos retain read pins until
-their owner closes. Cooperative limits do not interrupt blocking native IO.
+are not pinned after the operation unless publish_pinned transfers the output
+directory and verified reader to a consumer owner. Disposable videos retain
+read pins until their owner closes. Cooperative limits do not interrupt IO.
 """
 from __future__ import annotations
 
@@ -156,15 +157,87 @@ class _Stage:
         return Path(directory.path) / name
 
 
+    def publish_pinned(self, name, *, reuse=False):
+        """Transfer this directory and a sealed publication to one consumer."""
+        directory, api = self.directory, self.directory._api
+        if (directory._lease is not None or not _valid_component(name) or
+                name.casefold() == self.leaf.casefold()):
+            raise ArchiveSafetyError()
+        self.flush()
+        if not self.position:
+            raise ArchiveSafetyError()
+        reader = None
+        if reuse:
+            try:
+                reader = api.relative(directory._handles[-1], name)
+            except OSError as error:
+                if getattr(error, 'winerror', None) not in {2, 3}:
+                    raise
+        if reader is not None:
+            directory._readers.append(reader)
+            stamp = api.file_info(reader)
+            if (stamp[1] != self.position or
+                    self._digest(reader, stamp) != self.written_digest.digest()):
+                raise ArchiveSafetyError()
+        else:
+            self._check()
+            api.rename(self.entry['handle'], directory._handles[-1], name)
+            self.entry['published'] = True
+            if not directory._dispose(self.key, self.entry):
+                raise ArchiveSafetyError()
+            # The exclusive writer cannot share a Qt reader. Reopen relative
+            # to the still-pinned directory, then verify the exact written
+            # identity and digest before any consumer receives the capability.
+            reader = api.relative(directory._handles[-1], name)
+            directory._readers.append(reader)
+            stamp = (self.identity, self.position)
+            if (api.file_info(reader) != stamp or
+                    _handle_digest(api, reader, stamp, self.check) != self.written_digest.digest()):
+                raise ArchiveSafetyError()
+        self.check()
+        owner = ArchivePublishedFile(directory, Path(directory.path) / name, reader, stamp)
+        directory._lease = owner
+        return owner
+
+
+class ArchivePublishedFile:
+    """Permanent derived output; retains all pins until its consumer closes."""
+    def __init__(self, directory, path, reader, stamp):
+        self.directory, self.path = directory, path
+        self._reader, self._stamp = reader, stamp
+        self._closed = False
+
+    def check(self):
+        directory = self.directory
+        if (self._closed or not directory._opened or directory._closed or
+                not directory.cleanup_ok or self._reader not in directory._readers or
+                directory._api.file_info(self._reader) != self._stamp):
+            raise ArchiveSafetyError()
+        directory._check_directory(directory._handles[-1])
+
+    def close(self):
+        self._closed = True
+        ok = self.directory.close() is True
+        if not ok and not any(item is self for item in _RETAINED):
+            _RETAINED.append(self)
+        return ok
+
+
 class ArchiveOutputDirectory(WindowsDirectoryGuard):
     def __init__(self, path, *, create=False):
         super().__init__(os.fspath(path))
         self.create = create
         self._readers = []
+        self._lease = None
 
     def open(self):
+        if self._opened or self._closed:
+            return False
         expected = None
-        if self.create:
+        # Creation's narrower pin conflicts with an existing output owner.
+        # This is only a creation hint: the same relative no-reparse walk below
+        # remains mandatory for every existing directory and race outcome.
+        if self.create and not os.path.isdir(self.path):
             creator = ReadOnlyRecordingDirectory(self.path, create=True)
             if not creator.open():
                 raise ArchiveSafetyError()
@@ -192,7 +265,7 @@ class ArchiveOutputDirectory(WindowsDirectoryGuard):
 
     @contextmanager
     def stage(self, max_bytes, *, check):
-        if not self._opened or self._closed:
+        if not self._opened or self._closed or self._lease is not None:
             raise ArchiveSafetyError()
         staged = _Stage(self, '.archive-' + uuid.uuid4().hex + '.part', max_bytes, check)
         try:
@@ -203,12 +276,16 @@ class ArchiveOutputDirectory(WindowsDirectoryGuard):
                 raise ArchiveSafetyError()
 
     def close(self):
+        self._closed, self._opened = True, False
         for handle in list(self._readers):
             try:
                 self._close_reader(handle)
             except BaseException:
                 self.cleanup_ok = False
-        ok = super().close() and not self._readers
+        for key, entry in list(self._files.items()):
+            self._dispose(key, entry)
+        # A failed child close retains its ancestor capabilities for retry.
+        ok = False if self._readers or self._files else super().close()
         if not ok and not any(item is self for item in _RETAINED):
             _RETAINED.append(self)
         return ok

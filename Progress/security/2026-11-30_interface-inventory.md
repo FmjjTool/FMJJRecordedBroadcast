@@ -415,3 +415,15 @@ I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为�
 | LIVP封面 / 视频 | 新owner缓存复核 / 发布 / 视频回退；严格退出后返回、失败关闭图像；18生命周期+7原生故障+23实际工具（21进程）绿。 | 永久缓存播放器消费期路径未持续pin；无真实LIVP、完整媒体筛选或全格式验收。 |
 
 最终`_smoking/sec13_followup_20261202/final_source_manifest.json`核验4本批源+21依赖AST/compile25/25、8最终报告及source_drift=[]；各组不相加覆盖率。新helper读取 / 写入只走受限owner，未仅加UI限制。其余真实平台/CDN/长录制、完整桌面/Web/CLI/计划/打包/构建、其它consumer、任意硬抢占/全局额度、DLL/厂商信任和7z内置信任缺口保留，**SEC-13整组仍未完成**。Web无现有对应L3接口，不新增后端或伪报同步。指南 / 唯一日报同步，真实凭据 / 配置 / 媒体和用户实例未接入；证据长期保留不入库，远端本次未验证，只本地提交不推送发布。
+
+## 追加现行状态：SEC-13 归档输入、LIVP消费与录制修复（2026-12-02）
+
+本节替代历史对应永久LIVP未pin、归档/7-Zip竞争、修复旧路径和主控制入口未验缺口，详见[SEC-13最后现行批](SEC-13_2026-12-01.md#2026-12-02-最后现行批归档输入livp-消费与录制修复)，SEC-13整组仍[ ]。
+
+- archive_input全程native文件/祖先pin、Python stream身份先验、严格收尾/sticky，接read/digest/ZIP。输入9、格式17、实际replay/DOCX/danmaku/LIVP7、收尾6、独立9组、回放11和真实弹幕工具3均绿，分组重叠不相加。
+- LIVP新发布/缓存reader owner直交实际播放器，clear source后释放、迟到play拒绝，41/17/23绿；默认Path调用者自行管理，不是完整可见音画验收。
+- I-13/I-14 list/test/extract：源/快照pin、逐成员native写前限额/SHA封存、不覆盖复制，32/32；compress仅非分卷ZIP受控stdout，28/28和写数5/5。7z/分卷/空目录拒绝，原真实十项9绿/第05因7z不可用error保留。最终复制可能partial可见，外来成员不递归删，flush失败拒绝；关闭或清理状态不明时持续阻断。
+- 桌面repair输入64GiB/输出32GiB/1800秒、FLV严格True、TS受控Job/本地输入/64KiB管道，84/84；最终检查后确定ok，完成通知不撤销结果。Web缺native+Job写前额度能力，实际L3/L2固定拒绝且0产物/0登记/无成功进度，当前不可用。
+- 实际build_app→server/service→桥HTTP→Qt→controller与9CLI路由/计划映射42/42；manager/platform/config为fake，不是实际计划、CLI业务/全GUI/真实平台。入口按共享server更新重跑，旧漂移报告不改标。
+
+精确消费者/余项见专项；54源AST/compile/SHA与最终报告/harness冻结，source_drift=[]，非本批在途依赖另列。真实目标/CDN/长录制、完整桌面/浏览器/手机/公网/CLI/计划/打包/构建、原生硬抢占/全局额度、DLL/发布者/内置7z可信清单和其它OS仍缺。6篇指南/唯一日报同步，task ignored不勾整组。未接真实凭据/配置/媒体/用户实例，证据长期保留不入库。前段网络失败后，收尾2026-12-02 15:18:47北京时间直连fetch成功，本地24/远端0；精准本地提交不推送。

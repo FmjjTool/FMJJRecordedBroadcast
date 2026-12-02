@@ -441,10 +441,11 @@ class MediaInfoExtractor:
         return None
 
     @staticmethod
-    def extract_live_photo_video(file_path: Path, output_path: Path) -> Optional[Path]:
-        """有界提取视频；仅发布完整新文件，不覆盖已有的不同内容。"""
+    def extract_live_photo_video(file_path: Path, output_path: Path, *, keep_pinned=False):
+        """有界发布；播放消费者可接管持续只读持柄，必须在停用源后 close。"""
+        outputs = None
         try:
-            if file_path.suffix.lower() != ".livp":
+            if type(keep_pinned) is not bool or file_path.suffix.lower() != ".livp":
                 return None
 
             with _live_archive(file_path) as archive:
@@ -459,16 +460,28 @@ class MediaInfoExtractor:
 
                 output_path = Path(output_path)
                 safe_component(output_path.name, max_length=240)
-                from toolbox.archive_output import archive_output_directory
+                from toolbox.archive_output import ArchiveOutputDirectory
 
-                with archive_output_directory(output_path.parent, create=True) as outputs:
-                    with outputs.stage(MAX_LIVP_VIDEO_BYTES, check=archive.check) as staged:
-                        archive.copy(video_entry, staged, limit=MAX_LIVP_VIDEO_BYTES)
-                        staged.flush()
-                        archive.check()
-                        published = staged.publish(output_path.name, reuse=True)
+                outputs = ArchiveOutputDirectory(output_path.parent, create=True)
+                if not outputs.open():
+                    raise ArchiveSafetyError()
+                with outputs.stage(MAX_LIVP_VIDEO_BYTES, check=archive.check) as staged:
+                    archive.copy(video_entry, staged, limit=MAX_LIVP_VIDEO_BYTES)
+                    staged.flush()
+                    archive.check()
+                    publish = staged.publish_pinned if keep_pinned else staged.publish
+                    published = publish(output_path.name, reuse=True)
+            # Archive and stage cleanup must succeed before transfer. The
+            # consumer then owns the same reader used to seal the publication.
+            if keep_pinned:
+                published.check()
+            elif not outputs.close():
+                raise ArchiveSafetyError()
+            outputs = None
             return published
         except Exception:
+            if outputs is not None:
+                outputs.close()
             logger.error("LIVP 视频格式或资源限制不安全")
 
         return None

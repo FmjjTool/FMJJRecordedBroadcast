@@ -25,3 +25,4 @@
 -   详情窗可导出预览拼贴图，复用 `toolbox.asset_preview.render_asset_preview` 与共享 `toolbox.image_render`，遵守 [统一生成图片规范](../../ui-visual-spec/references/generated-images.md) 的版式与设计令牌。
 
 - DOCX 正文预览限制压缩包 32 MiB、2048 项、累计展开 96 MiB、300 倍压缩比；正文 XML 最多 8 MiB、10 万节点、64 层，最终 HTML 最多 4 MiB。ZIP / 标准 ZIP64 目录在解析分配前有界核验，拒绝路径穿越、链接、重复项、加密及不支持结构；拒绝 XML DTD / 实体声明，异常或超限返回空预览。这不包含 Office 全部功能、全部 XML 原生阻塞或完整资产页 GUI 验收。
+- DOCX 读取仅接受 Windows 本地固定盘中稳定的普通单链接文件，读取期间保持文件与祖先目录保护，拒绝活动写入、链接或路径替换。其它系统或保护建立、校验、收尾失败时返回空预览，不回退到普通路径读取。
