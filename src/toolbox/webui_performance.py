@@ -33,7 +33,11 @@ def save_settings(payload: dict) -> dict:
 
     if set(payload) != set(FIELDS):
         raise ValueError("请提供自动监控选项")
-    return {"auto_start": save_auto_start(payload["auto_start"])}
+    enabled = save_auto_start(payload["auto_start"])
+    output = _public_output({"auto_start": enabled})
+    if type(enabled) is not bool or output.get("auto_start") is not enabled:
+        raise ValueError() from None
+    return output
 
 
 def reports(limit: int = 30) -> dict:
@@ -42,14 +46,14 @@ def reports(limit: int = 30) -> dict:
 
     if type(limit) is not int or not 1 <= limit <= 30:
         raise ValueError("报告条数需在 1–30 之间")
-    return performance_reports.list_reports(limit=limit)
+    return _public_output(performance_reports.list_reports(limit=limit))
 
 
 def report_detail(report_id: str) -> dict:
     """报告标识和读取边界由唯一存储 owner 校验。"""
     from toolbox import performance_reports
 
-    return performance_reports.load_report(report_id)
+    return _public_output(performance_reports.load_report(report_id))
 
 
 def report_download(report_id: str) -> dict:

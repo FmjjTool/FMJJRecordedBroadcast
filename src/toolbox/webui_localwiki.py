@@ -7,6 +7,7 @@ GitHub 登录态、后台密码都复用桌面端已保存的凭据，不在页�
 
 from __future__ import annotations
 
+import json
 import threading
 import ntpath
 import re
@@ -15,6 +16,7 @@ from pathlib import Path
 from datetime import datetime
 
 from toolbox.webwiki import projects as wiki_projects
+from toolbox.output_privacy import clean_text, json_bytes, public_payload
 
 _SERVICE = None
 _LOCK = threading.Lock()
@@ -193,6 +195,20 @@ def _ts(value) -> str:
     return str(value or "")
 
 
+def _public_result(value):
+    try:
+        return json.loads(json_bytes(public_payload(value)))
+    except Exception:
+        raise ValueError() from None
+
+
+def _display_text(value, limit):
+    try:
+        return _public_result(clean_text(value))[:limit]
+    except Exception:
+        raise ValueError() from None
+
+
 def _repo_rows(gitops, wiki_cfg) -> list[dict]:
     rows = []
     for name in ("mandisa-miniprogram", "webwiki-api", "webwiki"):
@@ -201,7 +217,7 @@ def _repo_rows(gitops, wiki_cfg) -> list[dict]:
             state = gitops.repo_state(name)
         except Exception as exc:
             rows.append({"name": name, "label": label, "exists": False,
-                         "text": f"{label}：{str(exc)[:60]}"})
+                         "text": f"{label}：{_display_text(str(exc), 60)}"})
             continue
         if state.get("exists"):
             extra = "（有本地改动）" if state.get("dirty") else ""
@@ -268,7 +284,7 @@ def overview() -> dict:
                 for doc in tcdoc_cfg.load_docs()]
     except Exception:
         docs = []
-    return {
+    return _public_result({
         "github": {"logged_in": logged_in},
         "repos": repos,
         "repo_options": list(wiki_cfg.REPO_OPTIONS),
@@ -314,14 +330,14 @@ def overview() -> dict:
             "fetch_log": [{
                 "time": _ts(row.get("at") or row.get("created_at")),
                 "ok": bool(row.get("ok")),
-                "message": str(row.get("message") or "")[:120],
+                "message": _display_text(str(row.get("message") or ""), 120),
             } for row in fetch_log],
         },
         "docs": docs,
         "has_password": bool(analytics.has_password()),
         "note": ("微信小程序与 Wiki 网站可单独运行，也可同时运行；"
                  "更新仓库和一键部署是另一组操作。"),
-    }
+    })
 
 
 @_site_operation
