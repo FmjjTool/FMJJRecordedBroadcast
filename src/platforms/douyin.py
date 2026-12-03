@@ -473,7 +473,7 @@ class DouyinParser(PlatformBase):
         """
         sec_uid = self.extract_user_id(url_or_id)
         if not sec_uid:
-            print(f"[抖音] 无法提取用户ID: {url_or_id}")
+            print("[抖音] 无法提取用户ID")
             return []
 
         def _stopped():
@@ -483,9 +483,32 @@ class DouyinParser(PlatformBase):
             return []
         try:
             from auth import get_cookie
-            cookie_str = get_cookie("douyin") or ""
+            cookie_str = get_cookie("douyin")
+            if cookie_str is None:
+                cookie_str = ""
         except Exception:
-            cookie_str = ""
+            raise RuntimeError("抖音登录状态读取失败，本次采集已停止") from None
+        if type(cookie_str) is not str:
+            raise RuntimeError("抖音登录状态读取失败，本次采集已停止")
+        identity_changed = False
+
+        def _check_identity():
+            nonlocal identity_changed
+            try:
+                current = get_cookie("douyin")
+                if current is None:
+                    current = ""
+                if type(current) is not str or current != cookie_str:
+                    identity_changed = True
+            except Exception:
+                identity_changed = True
+            if identity_changed:
+                raise RuntimeError("抖音登录状态已变化，本次采集已停止")
+
+        def _stage_stopped():
+            _check_identity()
+            return _stopped()
+
         has_managed_cookie = bool(cookie_str)
         cookie_attempts = (cookie_str,) if has_managed_cookie else ("",)
         partial = []
@@ -500,11 +523,16 @@ class DouyinParser(PlatformBase):
                     partial.append(item)
 
         def _partial_result():
+            _check_identity()
             return partial[:count] if count > 0 else list(partial)
 
         def _run_stage(fetch, cookie):
-            # 失败仍尝试下一层补足目标；全部失败/取消时再用已经获取的作品兜底。
+            _check_identity()
+            # 登录态只发布该层最终确认的结果，失败层的早期回调不落入部分结果。
             def _on_items(items):
+                _check_identity()
+                if has_managed_cookie:
+                    return
                 _remember(items)
                 if on_items is not None:
                     on_items(items)
@@ -512,15 +540,22 @@ class DouyinParser(PlatformBase):
             try:
                 result = fetch(sec_uid, count, cookie_str=cookie,
                                pause_every=pause_every, pause_secs=pause_secs,
-                               stop_check=stop_check, on_items=_on_items)
+                               stop_check=_stage_stopped, on_items=_on_items)
             except Exception as exc:
-                print(f"[抖音] 当前采集方式失败: {exc}")
+                print(f"[抖音] 当前采集方式失败（{type(exc).__name__}）")
                 result = []
+            _check_identity()
             if result:
                 _remember(result)
+                if has_managed_cookie and on_items is not None:
+                    try:
+                        on_items(result)
+                    except Exception:
+                        pass
+                    _check_identity()
             return result
 
-        # 一级：各登录态 HTTP 只试一次，Cookie 不可用时仍尝试游客 HTTP。
+        # 一级：同一管理态 HTTP 只试一次；只有未登录时才走游客 HTTP。
         # 接口被 Argus 拦死后冷却期内跳过整级，避免每个账号都白打两轮请求。
         # 冷却期直接走浏览器（首个账号被拦时已提示，这里不再逐账号刷日志）。
         if _post_http_blocked_for() <= 0:
@@ -541,7 +576,10 @@ class DouyinParser(PlatformBase):
         try:
             from playwright.sync_api import sync_playwright  # noqa: F401
         except Exception as exc:
-            print(f"[抖音] Playwright 不可用: {exc}")
+            print(f"[抖音] Playwright 不可用（{type(exc).__name__}）")
+            _check_identity()
+            if has_managed_cookie and not _stopped():
+                raise RuntimeError("抖音登录态未取得最新作品") from None
             return _partial_result()
         for cookie in cookie_attempts:
             if _stopped():
@@ -751,6 +789,10 @@ class DouyinParser(PlatformBase):
                              pause_secs: float = 0.0, stop_check=None,
                              on_items=None) -> list:
         """在池线程内抓取单个账号（cookie_str 为空即游客态）。"""
+        from urllib.parse import parse_qs, urlsplit
+
+        if type(sec_uid) is not str or not re.fullmatch(r"[A-Za-z0-9._-]{1,256}", sec_uid):
+            raise ValueError("抖音用户标识无效")
         if stop_check is not None and stop_check():
             return []
         context = self._pw_context(browser, contexts, cookie_str)
@@ -760,11 +802,14 @@ class DouyinParser(PlatformBase):
         revealed = 0
         first_timeline = threading.Event()
         login_state = "unknown"
+        timeline_failed = False
+        seen_ids = set()
 
         def _reveal(raw_items):
             """把新解析到的作品立即回调给采集层（主线程按账号节奏揭示）。"""
             nonlocal revealed
-            if on_items is None:
+            # 管理态在本层结束且登录确认后统一发布，防止稍后失效却已提前落库。
+            if on_items is None or cookie_str:
                 return
             items = []
             for a in raw_items:
@@ -785,44 +830,97 @@ class DouyinParser(PlatformBase):
                 pass
 
         def on_response(response):
-            nonlocal login_state
-            if response.status != 200:
-                return
-            url = response.url
-            if "user/profile/self" in url and login_state == "unknown":
-                try:
-                    login_state = "ok" if (response.json() or {}).get("status_code") == 0 else "expired"
-                except Exception:
-                    login_state = "expired"
-            # 匹配多种用户作品列表 API 端点
-            if any(p in url for p in ["aweme/v1/web/aweme/post", "/aweme/post/", "user/profile"]):
-                try:
-                    data = response.json()
-                    aweme_list = data.get("aweme_list", [])
-                    # 只把「有作品」的列表响应当作首屏就绪；空响应多为预取/风控，
-                    # 不能因此提前结束等待
-                    if aweme_list and ("aweme/v1/web/aweme/post" in url or "/aweme/post/" in url):
-                        first_timeline.set()
-                    new_raw = []
-                    for a in aweme_list:
-                        if a not in collected:
-                            collected.append(a)
-                            new_raw.append(a)
-                    if new_raw:
-                        _reveal(new_raw)
-                except Exception:
-                    pass
+            nonlocal login_state, timeline_failed
+            is_self = False
+            is_timeline = False
+            try:
+                url_text = response.url
+                if (type(url_text) is not str or len(url_text) > 16384
+                        or any(ord(ch) < 32 or ord(ch) == 127 for ch in url_text)):
+                    return
+                url = urlsplit(url_text)
+                if (url.scheme != "https" or url.hostname != "www.douyin.com"
+                        or url.port not in (None, 443) or url.username is not None
+                        or url.password is not None or url.fragment):
+                    return
+                is_self = url.path in ("/aweme/v1/web/user/profile/self/",
+                                       "/aweme/v1/web/user/profile/self")
+                is_timeline = url.path in ("/aweme/v1/web/aweme/post/",
+                                           "/aweme/v1/web/aweme/post",
+                                           "/aweme/post/", "/aweme/post")
+                if not is_self and not is_timeline:
+                    return
+                if is_timeline and parse_qs(
+                        url.query, keep_blank_values=True, max_num_fields=128
+                ).get("sec_user_id") != [sec_uid]:
+                    return
+                if type(response.status) is not int or response.status != 200:
+                    if is_self:
+                        login_state = "unavailable"
+                    elif cookie_str:
+                        timeline_failed = True
+                    return
+                data = response.json()
+                valid = (type(data) is dict and type(data.get("status_code")) is int
+                         and data["status_code"] == 0)
+                if is_self:
+                    if not valid or type(data.get("user")) is not dict:
+                        login_state = "unavailable"
+                    elif login_state != "unavailable":
+                        login_state = "ok"
+                    return
+                if not valid or type(data.get("aweme_list")) is not list:
+                    if cookie_str:
+                        timeline_failed = True
+                    return
+                aweme_list = data["aweme_list"]
+                if len(aweme_list) > 200:
+                    if cookie_str:
+                        timeline_failed = True
+                    return
+                new_raw = []
+                for a in aweme_list:
+                    if type(a) is not dict:
+                        if cookie_str:
+                            timeline_failed = True
+                        continue
+                    vid = a.get("aweme_id")
+                    if type(vid) not in (str, int) or not re.fullmatch(r"[0-9]{1,30}", str(vid)):
+                        if cookie_str:
+                            timeline_failed = True
+                        continue
+                    author = a.get("author")
+                    if (type(author) is dict and "sec_uid" in author
+                            and author["sec_uid"] != sec_uid):
+                        if cookie_str:
+                            timeline_failed = True
+                        continue
+                    if str(vid) not in seen_ids:
+                        seen_ids.add(str(vid))
+                        collected.append(a)
+                        new_raw.append(a)
+                if new_raw:
+                    first_timeline.set()
+                    _reveal(new_raw)
+            except Exception:
+                if is_self:
+                    login_state = "unavailable"
+                elif cookie_str and is_timeline:
+                    timeline_failed = True
 
         page.on("response", on_response)
 
         try:
             user_url = f"https://www.douyin.com/user/{sec_uid}"
-            _log(f"[抖音-Playwright] 加载: {user_url[:60]}...")
+            _log("[抖音-Playwright] 正在加载目标账号主页")
             # 抖音主页资源重、加载慢，20s 实测会超时（2026-09-18），放宽到 60s
             page.goto(user_url, wait_until="domcontentloaded", timeout=60000)
 
             # 页面内嵌数据（RENDER_DATA/SSR 首屏）合并进 collected（与 API 拦截去重）
             def _merge_html_items():
+                # 页面首屏可为公开缓存；不能用它补成登录态的最新作品。
+                if cookie_str:
+                    return
                 html = page.content()
                 new_raw = []
                 for item in self._extract_aweme_list_from_html(html):
@@ -836,13 +934,19 @@ class DouyinParser(PlatformBase):
                 # 首个作品列表响应可能晚于 DOM 就绪，最多等 12s，
                 # 避免慢响应被后面的停滞检测误判成空结果
                 for _ in range(24):
-                    if collected or first_timeline.is_set():
+                    if cookie_str and (login_state == "unavailable" or timeline_failed):
+                        return
+                    if ((collected or first_timeline.is_set())
+                            and (not cookie_str or login_state == "ok")):
                         return
                     if stop_check is not None and stop_check():
                         return
                     page.wait_for_timeout(500)
 
             _wait_first_timeline()
+            if cookie_str and (login_state == "unavailable" or timeline_failed):
+                _log("[抖音] 登录状态或作品响应无法确认，本次结果未发布")
+                return []
             if not collected:
                 # 只有 API 没数据时才解析页面 HTML（page.content 在大页面上开销明显）
                 _merge_html_items()
@@ -858,7 +962,11 @@ class DouyinParser(PlatformBase):
                     if not collected:
                         _merge_html_items()
                 except Exception as e:
-                    _log(f"[抖音-Playwright] 重载失败: {e}")
+                    _log(f"[抖音-Playwright] 重载失败（{type(e).__name__}）")
+
+            if cookie_str and (login_state == "unavailable" or timeline_failed):
+                _log("[抖音] 登录状态或作品响应无法确认，本次结果未发布")
+                return []
 
             # 滚动触发 API 翻页加载，凑够 count 条即停；0=无上限（count≥10^12）
             # 放开轮数护栏，靠停滞检测收尾（连续 3 轮无新数据 = 已到底）
@@ -889,16 +997,19 @@ class DouyinParser(PlatformBase):
                 page.wait_for_timeout(5000)
                 _merge_html_items()
 
-            if collected and cookie_str and login_state == "expired":
-                _log("[抖音] 登录状态已失效，本次仅获取公开作品，可能缺少最新内容")
+            if cookie_str and (login_state != "ok" or timeline_failed):
+                _log("[抖音] 未确认有效登录状态，本次作品结果未发布")
+                return []
 
             for item in collected[:count]:
                 info = self._build_from_aweme(item, str(item.get("aweme_id", "")))
                 info.raw_url = self._aweme_url(item)
                 results.append(info)
+            if cookie_str and results and on_items is not None:
+                on_items(results)
 
         except Exception as e:
-            _log(f"[抖音-Playwright] 页面加载失败: {e}")
+            _log(f"[抖音-Playwright] 页面加载失败（{type(e).__name__}）")
         finally:
             try:
                 page.close()
