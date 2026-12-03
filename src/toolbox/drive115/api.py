@@ -44,10 +44,13 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import secrets
+import stat
 import time
 import zlib
+from contextlib import contextmanager
 from datetime import datetime
 from email.utils import formatdate
 from pathlib import Path
@@ -111,16 +114,52 @@ class Drive115Error(RuntimeError):
         return any(hint in text for hint in _AUTH_HINTS)
 
 
+def _source_identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+@contextmanager
+def _open_upload_source(path, check=None):
+    """路径与实际句柄分别前后复核；Windows 的两种 ctime 不跨 API 比较。"""
+    if check is not None:
+        check()
+    path, before = validate_upload_source(path)
+    if before.st_size > 5 * 1024 ** 3:
+        raise Drive115Error(-1, '115 单文件直传上限 5 GB')
+    with open(path, 'rb') as handle:
+        opened = os.fstat(handle.fileno())
+        if not stat.S_ISREG(opened.st_mode) or _source_identity(opened) != _source_identity(before):
+            raise Drive115Error(-1, '上传源文件身份发生变化，已停止')
+        yield handle, before
+        if check is not None:
+            check()
+        after_handle = os.fstat(handle.fileno())
+        _, after = validate_upload_source(path)
+        if (_source_identity(after_handle) != _source_identity(opened)
+                or after_handle.st_ctime_ns != opened.st_ctime_ns
+                or _source_identity(after) != _source_identity(before)
+                or after.st_ctime_ns != before.st_ctime_ns):
+            raise Drive115Error(-1, '上传读取期间源文件发生变化，已停止')
+        if check is not None:
+            check()
+
+
 def file_hashes(path, check=None) -> tuple[str, str]:
-    """一次读完算 md5 + sha1（引擎判内容用 md5，115 上传口径是 sha1）。"""
+    """每次实际读取并复核长度、身份；返回小写 MD5 / SHA1。"""
     md5 = hashlib.md5()
     sha1 = hashlib.sha1()
-    with open(path, "rb") as handle:
+    with _open_upload_source(path, check) as (handle, info):
+        total = 0
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             if check is not None:
                 check()
+            total += len(chunk)
+            if total > info.st_size:
+                raise Drive115Error(-1, '上传源文件长度发生变化，已停止')
             md5.update(chunk)
             sha1.update(chunk)
+        if total != info.st_size:
+            raise Drive115Error(-1, '上传源文件读取不完整，已停止')
     return md5.hexdigest(), sha1.hexdigest()
 
 
@@ -232,13 +271,17 @@ def _upload_token(user_id: str, file_id: str, file_size, sign_key: str,
 def _sha1_range_file(path: Path, start: int, end: int) -> str:
     """算文件 [start, end] 区间的 SHA1（大写），用于二次校验。"""
     digest = hashlib.sha1()
-    with open(path, "rb") as handle:
+    with _open_upload_source(path) as (handle, info):
+        if (type(start) is not int or type(end) is not int
+                or not 0 <= start <= end < info.st_size
+                or end - start + 1 > 8 * 1024 * 1024):
+            raise Drive115Error(-1, '二次校验范围超限', '/initupload')
         handle.seek(start)
         left = end - start + 1
         while left > 0:
             chunk = handle.read(min(1024 * 1024, left))
             if not chunk:
-                break
+                raise Drive115Error(-1, '二次校验读取不完整', '/initupload')
             digest.update(chunk)
             left -= len(chunk)
     return digest.hexdigest().upper()
@@ -770,12 +813,12 @@ class Drive115Client:
         return headers
 
     def digest(self, path) -> tuple[str, str]:
-        p = Path(path)
-        stat = p.stat()
-        key = (str(p), stat.st_size, stat.st_mtime)
-        if key not in self._digest_cache:
-            self._digest_cache[key] = file_hashes(p, self.session.check_active)
-        return self._digest_cache[key]
+        return file_hashes(path, self.session.check_active)
+
+    def _assert_upload_content(self, path, size, hashes):
+        current = file_hashes(path, self.session.check_active)
+        if (path.stat().st_size != size or current != hashes):
+            raise Drive115Error(-1, '上传内容与初始摘要不符，断点已保留并停止')
 
     def validate_upload_resume(self, path, remote_dir: str, *, resume) -> bool:
         """目录操作/去重前只校验本地断点，不发请求、不改断点。"""
@@ -846,6 +889,7 @@ class Drive115Client:
         if on_stage is not None:
             on_stage("hash", path.name, size)
         md5, sha1 = file_hashes(path, self.session.check_active)
+        content_hashes = (md5, sha1)
         sha1 = sha1.upper()
         if hashes is not None and (not isinstance(hashes, (tuple, list)) or len(hashes) != 2
                 or hashes[0] != md5 or not isinstance(hashes[1], str) or hashes[1].upper() != sha1):
@@ -867,15 +911,17 @@ class Drive115Client:
                              'phase': phase, 'pick_code': pick_code, 'instant': instant})
 
         def _finish() -> dict:
+            self._assert_upload_content(path, size, content_hashes)
             confirmed_fid = self._confirm_upload(cid, path.name, size, pick_code)
-            if resume is not None:
-                resume.clear()
-            self._index_cache.pop(remote_dir, None)
             if on_progress is not None:
                 try:
                     on_progress(size, size)
                 except Exception:  # noqa: BLE001 - 界面回调不改变已完成结果
                     pass
+            self._assert_upload_content(path, size, content_hashes)
+            if resume is not None:
+                resume.clear()
+            self._index_cache.pop(remote_dir, None)
             return {'fid': confirmed_fid, 'instant': instant, 'visible': True,
                     'md5': md5, 'size': size}
 
@@ -899,8 +945,10 @@ class Drive115Client:
             attempts = 2 if app_ver == candidates[0] else 1
             for _ in range(attempts):
                 try:
+                    self._assert_upload_content(path, size, content_hashes)
                     payload, data, status, pick_code, bucket, obj, callback = self._init_upload(
-                        path, sha1, size, target, user_id, userkey, app_ver, on_stage)
+                        path, sha1, size, target, user_id, userkey, app_ver, on_stage,
+                        expected_hashes=content_hashes)
                 except Drive115Error as exc:
                     text = str(exc)
                     if "升级到最新版本" in text:
@@ -911,6 +959,7 @@ class Drive115Client:
                         continue         # 同版本重签再试一次
                     raise
                 self._version_confirmed = True
+                self._assert_upload_content(path, size, content_hashes)
                 if status == 2:
                     phase, instant = 'confirm', True
                     _persist()
@@ -920,9 +969,11 @@ class Drive115Client:
                         -1, '上传初始化未返回有效存储信息', '/initupload')
                 if on_stage is not None:
                     on_stage("upload", path.name, size)
+                self._assert_upload_content(path, size, content_hashes)
                 phase = 'uploading'
                 _persist()
-                self._oss_put(path, bucket, obj, callback, size, on_progress)
+                self._oss_put(path, bucket, obj, callback, size, on_progress,
+                              expected_hashes=content_hashes)
                 phase = 'confirm'
                 _persist()
                 return _finish()
@@ -986,7 +1037,7 @@ class Drive115Client:
 
     def _init_upload(self, path: Path, sha1: str, size: int, target: str,
                      user_id: int, userkey: str, app_ver: str, on_stage,
-                     filename: str | None = None):
+                     filename: str | None = None, *, expected_hashes=None):
         """一次上传初始化（含二次校验重试），成功返回响应拆好的字段。"""
         name = filename or path.name
         sign_key, sign_val = "", ""
@@ -994,6 +1045,9 @@ class Drive115Client:
         payload: dict = {}
         data: dict = {}
         for attempt in range(2):
+            self.session.check_active()
+            if expected_hashes is not None:
+                self._assert_upload_content(path, size, expected_hashes)
             stamp = int(time.time() * 1000)
             user_id_str = str(user_id)
             sig = _upload_sig(user_id_str, sha1, target, userkey)
@@ -1055,6 +1109,7 @@ class Drive115Client:
                 if on_stage is not None:
                     on_stage("hash", path.name, size)
                 sign_val = self._sha1_range(path, sign_check)
+                self.session.check_active()
                 continue
             break
 
@@ -1179,8 +1234,13 @@ class Drive115Client:
         return token
 
     def _oss_put(self, path: Path, bucket: str, obj: str, callback: dict,
-                 size: int, on_progress=None) -> None:
+                 size: int, on_progress=None, *, expected_hashes=None) -> None:
         """单次 PUT 到阿里云 OSS；回调由 115 校验，成功即入库。"""
+        current = file_hashes(path, self.session.check_active)
+        if expected_hashes is None:
+            expected_hashes = current
+        if current != expected_hashes or path.stat().st_size != size:
+            raise Drive115Error(-1, '上传内容与初始化摘要不符，已停止')
         token = self._oss_token()
         oss_headers = {
             "x-oss-security-token": token["security"],
@@ -1205,12 +1265,57 @@ class Drive115Client:
         self.session.authorize_upload(url)
 
         transfer = UploadProgress(size, callback=on_progress)
+        session = self.session
+
+        class CheckedReader:
+            def __init__(self, handle):
+                self.handle, self.position = handle, 0
+                self.md5, self.sha1 = hashlib.md5(), hashlib.sha1()
+
+            def tell(self):
+                return self.position
+
+            def seek(self, offset, whence=0):
+                position = offset if whence == 0 else self.position + offset if whence == 1 else size + offset
+                if position != self.position:
+                    raise Drive115Error(-1, '上传请求体不能重放，结果须人工核对')
+                return position
+
+            def verify(self):
+                session.check_active()
+                if (self.position != size
+                        or (self.md5.hexdigest(), self.sha1.hexdigest()) != expected_hashes):
+                    raise Drive115Error(-1, '实际上传内容或长度不符，断点已保留并停止')
+
+            def read(self, amount=-1):
+                session.check_active()
+                if self.position == size:
+                    self.verify()
+                    return b''
+                remaining = size - self.position
+                amount = min(remaining, 1024 * 1024, amount) if amount is not None and amount >= 0 else min(remaining, 1024 * 1024)
+                if amount == 0:
+                    return b''
+                data = self.handle.read(amount)
+                if not data or len(data) > amount:
+                    raise Drive115Error(-1, '实际上传源文件读取不完整，已停止')
+                self.position += len(data)
+                self.md5.update(data)
+                self.sha1.update(data)
+                if self.position == size:
+                    self.verify()
+                session.check_active()
+                return data
 
         def _send():
-            with open(path, "rb") as handle:
-                body = transfer.reader(handle, size, 0)
-                return self.session.put(url, data=body, headers=headers,
-                                        timeout=(30, 600))
+            with _open_upload_source(path, session.check_active) as (handle, info):
+                if info.st_size != size:
+                    raise Drive115Error(-1, '上传源文件长度发生变化，已停止')
+                reader = CheckedReader(handle)
+                body = transfer.reader(reader, size, 0)
+                response = session.put(url, data=body, headers=headers, timeout=(30, 600))
+                reader.verify()
+                return response
 
         try:
             resp = _send()
@@ -1218,6 +1323,7 @@ class Drive115Client:
             raise Drive115Error(-1, 'OSS 上传中断，结果须人工核对', '/oss') from None
         if resp.status_code == 200:
             transfer.finish(0, size)
+            self._assert_upload_content(path, size, expected_hashes)
             return
         raise Drive115Error(resp.status_code,
                             '上传被拒绝', '/oss')

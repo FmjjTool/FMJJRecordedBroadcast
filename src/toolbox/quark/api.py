@@ -36,10 +36,13 @@ import ctypes.util
 import hashlib
 import json
 import mimetypes
+import os
+import stat as stat_module
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from email.utils import formatdate
 from pathlib import Path
 
@@ -133,7 +136,7 @@ class _Sha1StateReader:
 
     @classmethod
     def states(cls, path: Path, part_size: int, total: int,
-               size: int, check=None) -> dict[int, list[int]]:
+               size: int, check=None, *, expected_hashes=None, expected_identity=None) -> dict[int, list[int]]:
         """返回 `{分片号: [h0, h1, h2, h3, h4]}`，第 1 片不在结果里。"""
         lib = cls._library()
         if lib is None:
@@ -141,7 +144,10 @@ class _Sha1StateReader:
         ctx = cls._Ctx()
         lib.SHA1_Init(ctypes.byref(ctx))
         out: dict[int, list[int]] = {}
-        with open(path, "rb") as handle:
+        md5, sha1 = hashlib.md5(), hashlib.sha1()
+        with _source_reader(path, check, expected_identity) as (handle, identity):
+            if size != identity[2] or total != -(-size // part_size):
+                raise QuarkError(-1, _SOURCE_ERROR)
             for number in range(1, total + 1):
                 if number > 1:
                     out[number] = [ctx.h0, ctx.h1, ctx.h2, ctx.h3, ctx.h4]
@@ -150,10 +156,15 @@ class _Sha1StateReader:
                     if check is not None:
                         check()
                     chunk = handle.read(min(4 * 1024 * 1024, left))
-                    if not chunk:
-                        break
+                    if not chunk or len(chunk) > left:
+                        raise QuarkError(-1, _SOURCE_ERROR)
                     lib.SHA1_Update(ctypes.byref(ctx), chunk, len(chunk))
+                    md5.update(chunk); sha1.update(chunk)
                     left -= len(chunk)
+            if handle.read(1):
+                raise QuarkError(-1, _SOURCE_ERROR)
+        if expected_hashes is not None and (md5.hexdigest(), sha1.hexdigest()) != expected_hashes:
+            raise QuarkError(-1, _SOURCE_ERROR)
         return out
 
 
@@ -229,17 +240,125 @@ def _mime_of(path: Path) -> str:
     return guess or "application/octet-stream"
 
 
-def file_hashes(path: Path, check=None) -> tuple[str, str]:
-    """一次读完算 md5 + sha1（备份场景文件已落盘，顺序读最快）。"""
-    md5 = hashlib.md5()
-    sha1 = hashlib.sha1()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+_SOURCE_ERROR = '上传源文件内容、身份或读取状态已变化，断点已保留并停止'
+
+
+def _source_identity(path: Path, handle) -> tuple:
+    """核对路径与实际句柄；Windows 额外读取 ChangeTime，不能用创建时间代替。"""
+    def fields(info):
+        if not stat_module.S_ISREG(info.st_mode) or info.st_size < 0:
+            raise QuarkError(-1, _SOURCE_ERROR)
+        # Windows stat/fstat 的 ctime 口径并不一致，统一使用下方原生 ChangeTime。
+        return (info.st_dev, info.st_ino, info.st_size,
+                info.st_mtime_ns, info.st_ctime_ns if sys.platform != 'win32' else None)
+    current = path.lstat()
+    if (stat_module.S_ISLNK(current.st_mode)
+            or getattr(current, 'st_file_attributes', 0) & 0x400):
+        raise QuarkError(-1, _SOURCE_ERROR)
+    value = fields(os.fstat(handle.fileno()))
+    if value != fields(current):
+        raise QuarkError(-1, _SOURCE_ERROR)
+    change = None
+    if sys.platform == 'win32':
+        import msvcrt
+        from ctypes import wintypes
+        class BasicInfo(ctypes.Structure):
+            _fields_ = [('creation', ctypes.c_longlong), ('access', ctypes.c_longlong),
+                        ('write', ctypes.c_longlong), ('change', ctypes.c_longlong),
+                        ('attributes', wintypes.DWORD)]
+        kernel = ctypes.WinDLL('kernel32.dll', use_last_error=True, winmode=0x00000800)
+        query = kernel.GetFileInformationByHandleEx
+        query.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        query.restype = wintypes.BOOL
+        info = BasicInfo()
+        if (not query(msvcrt.get_osfhandle(handle.fileno()), 0, ctypes.byref(info), ctypes.sizeof(info))
+                or info.change <= 0):
+            raise QuarkError(-1, _SOURCE_ERROR)
+        change = info.change
+    return value + (change,)
+
+
+@contextmanager
+def _source_reader(path: Path, check=None, expected=None):
+    """所有源文件读取都验证实际句柄，失败只给受控错误，不回显本地路径。"""
+    try:
+        if check is not None:
+            check()
+        with open(path, 'rb') as handle:
+            before = _source_identity(path, handle)
+            if expected is not None and before != expected:
+                raise QuarkError(-1, _SOURCE_ERROR)
+            yield handle, before
             if check is not None:
                 check()
-            md5.update(chunk)
-            sha1.update(chunk)
-    return md5.hexdigest(), sha1.hexdigest()
+            if before != _source_identity(path, handle):
+                raise QuarkError(-1, _SOURCE_ERROR)
+        if check is not None:
+            check()
+    except (OSError, ValueError, AttributeError):
+        raise QuarkError(-1, _SOURCE_ERROR) from None
+
+
+def _scan_source(path: Path, check=None, expected=None, part_size=None):
+    md5, sha1 = hashlib.md5(), hashlib.sha1()
+    parts = []
+    with _source_reader(path, check, expected) as (handle, identity):
+        remaining = identity[2]
+        while remaining:
+            length = min(part_size or 1024 * 1024, remaining)
+            part = hashlib.sha256() if part_size is not None else None
+            left = length
+            while left:
+                if check is not None:
+                    check()
+                chunk = handle.read(min(1024 * 1024, left))
+                if not chunk or len(chunk) > left:
+                    raise QuarkError(-1, _SOURCE_ERROR)
+                md5.update(chunk); sha1.update(chunk)
+                if part is not None:
+                    part.update(chunk)
+                left -= len(chunk)
+            remaining -= length
+            if part is not None:
+                parts.append(part.digest())
+        if handle.read(1):
+            raise QuarkError(-1, _SOURCE_ERROR)
+    return (md5.hexdigest(), sha1.hexdigest()), identity, parts
+
+
+def file_hashes(path: Path, check=None) -> tuple[str, str]:
+    """新鲜读取真实普通文件，保持平台要求的 MD5/SHA1，不缓存元数据命中。"""
+    return _scan_source(Path(path), check)[0]
+
+
+class _UploadContent:
+    """一次上传的内容基线；按服务端分片建指纹，最多 10000 条而非按文件大小增长。"""
+    def __init__(self, path: Path, check):
+        self.path, self.check = path, check
+        self.hashes, self.identity, _ = _scan_source(path, check)
+        self.part_size, self.parts = None, []
+
+    def verify(self) -> None:
+        hashes, _, _ = _scan_source(self.path, self.check, self.identity)
+        if hashes != self.hashes:
+            raise QuarkError(-1, _SOURCE_ERROR)
+
+    def prepare(self, part_size: int) -> None:
+        hashes, _, parts = _scan_source(self.path, self.check, self.identity, part_size)
+        if hashes != self.hashes:
+            raise QuarkError(-1, _SOURCE_ERROR)
+        self.part_size, self.parts = part_size, parts
+
+    def read(self, number: int) -> bytes:
+        if self.part_size is None or not 1 <= number <= len(self.parts):
+            raise QuarkError(-1, _SOURCE_ERROR)
+        size = min(self.part_size, self.identity[2] - (number - 1) * self.part_size)
+        with _source_reader(self.path, self.check, self.identity) as (handle, _):
+            handle.seek((number - 1) * self.part_size)
+            blob = handle.read(size)
+            if len(blob) != size or hashlib.sha256(blob).digest() != self.parts[number - 1]:
+                raise QuarkError(-1, _SOURCE_ERROR)
+        return blob
 
 
 class QuarkClient:
@@ -257,20 +376,13 @@ class QuarkClient:
         self.session = NetdiskSession('quark', cookie)
         self._dir_cache: dict[str, str] = {"": "0", "/": "0"}
         self._name_cache: dict[str, dict[str, int]] = {}
-        # (路径, 大小, mtime) → (md5, sha1)：引擎判内容与上传前算校验只读一遍盘
-        self._digest_cache: dict[tuple, tuple[str, str]] = {}
         # 客户端 PDS 通路开关；已经发出的任务不能通过切协议重建。
         self._pds_enabled = True
         self._pds_last_error = ""
 
     def digest(self, path) -> tuple[str, str]:
-        """算 (md5, sha1)，同一 (路径, 大小, mtime) 只算一次。"""
-        p = Path(path)
-        stat = p.stat()
-        key = (str(p), stat.st_size, stat.st_mtime)
-        if key not in self._digest_cache:
-            self._digest_cache[key] = file_hashes(p, self.session.check_active)
-        return self._digest_cache[key]
+        """新鲜计算 (md5, sha1)；元数据相同不能证明内容未变化。"""
+        return file_hashes(Path(path), self.session.check_active)
 
     # ==================== 基础请求 ====================
 
@@ -914,8 +1026,11 @@ class QuarkClient:
 
     def _upload_pds(self, path: Path, parent_fid: str, size: int, md5: str,
                     sha1: str, remote_dir: str, on_progress, on_stage,
-                    resume) -> dict:
+                    resume, *, content=None) -> dict:
         """PDS 主流程；内部处理续传票据与进度落库。"""
+        content = content or _UploadContent(path, self.session.check_active)
+        if content.hashes != (md5, sha1) or content.identity[2] != size:
+            raise QuarkError(-1, _SOURCE_ERROR)
         saved = resume.load() if resume is not None else {}
         pre: dict = {}
         etags: dict[int, str] = {}
@@ -981,6 +1096,7 @@ class QuarkClient:
 
         if on_stage is not None:
             on_stage("upload", path.name, size)
+        content.verify()
 
         def part_length(number: int) -> int:
             offset = (number - 1) * part_size
@@ -1019,8 +1135,12 @@ class QuarkClient:
                 raise QuarkError(404, "PDS 不可用：缺少 libcrypto，无法计算分片 SHA1")
             if on_stage is not None:
                 on_stage("hash", path.name, size)
-            states = _Sha1StateReader.states(path, part_size, total, size, self.session.check_active)
+            states = _Sha1StateReader.states(
+                path, part_size, total, size, self.session.check_active,
+                expected_hashes=content.hashes, expected_identity=content.identity)
             _persist()
+        if pending:
+            content.prepare(part_size)
 
         def _part_body(number: int) -> dict:
             body = {"content_type": "application/json",
@@ -1036,10 +1156,7 @@ class QuarkClient:
         def _put_one(number: int, url: str, signature: str,
                      headers: dict) -> tuple[int, int, str]:
             """PUT 一片；签名过期就重新申请这一片的地址再试一次。"""
-            blob = b""
-            with open(path, "rb") as handle:
-                handle.seek((number - 1) * part_size)
-                blob = handle.read(part_length(number))
+            blob = content.read(number)
             try:
                 return number, len(blob), self._pds_put(
                     url, signature, blob, headers, transfer=transfer, part_key=number)
@@ -1098,6 +1215,7 @@ class QuarkClient:
                                  f"（首个缺失 {missing[0]}）", "/file/upload/finish")
 
         phase = 'committing'
+        content.verify()
         _persist()
         data = self._pds_finish(task_id, etags)
         if not isinstance(data, dict):
@@ -1593,10 +1711,11 @@ class QuarkClient:
         return fid
 
     def _upload_web(self, path: Path, size: int, md5: str, sha1: str,
-                    remote_dir: str, on_progress, on_stage, resume, saved: dict) -> dict:
+                    remote_dir: str, on_progress, on_stage, resume, saved: dict, *, content=None) -> dict:
         """网页协议的阶段屏障：pre/hash/commit/finish 结果不明均禁止重放。"""
         self.session.check_active()
-        if (md5, sha1) != self.digest(path):
+        content = content or _UploadContent(path, self.session.check_active)
+        if (md5, sha1) != content.hashes or size != content.identity[2]:
             raise QuarkError(-1, '网页上传摘要与实际文件不符，已保留断点并停止')
         pre, etags = {}, {}
         phase, receipt, instant = 'initializing', '', False
@@ -1669,12 +1788,7 @@ class QuarkClient:
                                   callback=on_progress)
 
         def upload_part(number: int) -> tuple[int, int, str]:
-            self.session.check_active()
-            with open(path, 'rb') as handle:
-                handle.seek((number - 1) * part_size)
-                blob = handle.read(part_length(number))
-            if len(blob) != part_length(number):
-                raise QuarkError(-1, '网页上传源文件长度已变化，断点已保留')
+            blob = content.read(number)
             etag = self._web_etag(self._put_part(pre, number, blob, mime, transfer=transfer))
             return number, len(blob), etag
 
@@ -1685,6 +1799,8 @@ class QuarkClient:
             transfer.finish(number, length)
 
         pending = [n for n in range(1, total + 1) if n not in etags]
+        if pending:
+            content.prepare(part_size)
         if len(pending) > 1 and self.lanes > 1:
             with ThreadPoolExecutor(max_workers=min(self.lanes, len(pending))) as pool:
                 futures = [pool.submit(upload_part, n) for n in pending]
@@ -1699,6 +1815,7 @@ class QuarkClient:
             for number in pending:
                 record_part(upload_part(number))
         phase = 'committing'
+        content.verify()
         persist()
         self._commit(pre, [etags[n] for n in range(1, total + 1)])
         phase = 'finishing'
@@ -1715,33 +1832,34 @@ class QuarkClient:
         """上传一个文件到 `remote_dir`（相对路径，自动建目录）。
 
         - `on_stage("hash" | "upload", 文件名, 字节数)`：大文件算校验、开始传输时给界面反馈
-        - `hashes=(md5, sha1)`：上层已算过就直接复用，避免 3 GB 视频重复读盘
+        - `hashes=(md5, sha1)`：仅作预期值，仍新鲜核对本次实际文件
         - `resume`：`state.ResumeHandle`，分片进度落库；中断后下次从断点续传
 
         返回 `{"fid", "instant", "md5", "size"}`；秒传时 instant=True。
         """
         path = Path(local_path)
-        stat = path.stat()
-        size = stat.st_size
-        if hashes:
-            md5, sha1 = hashes
-        else:
-            if on_stage is not None:
-                on_stage("hash", path.name, size)
-            md5, sha1 = self.digest(path)
+        if hashes is not None and (type(hashes) is not tuple or len(hashes) != 2
+                or any(type(value) is not str or len(value) != length
+                       or any(c not in '0123456789abcdef' for c in value)
+                       for value, length in zip(hashes, (32, 40)))):
+            raise QuarkError(-1, '上传摘要格式异常，已保留断点并停止')
+        if on_stage is not None:
+            on_stage("hash", path.name, path.stat().st_size)
+        content = _UploadContent(path, self.session.check_active)
+        size = content.identity[2]
+        md5, sha1 = content.hashes
+        if hashes is not None and hashes != content.hashes:
+            raise QuarkError(-1, '上传摘要与实际文件不符，已保留断点并停止')
         remote_dir = checked_remote_dir(remote_dir)
         saved = resume.load() if resume is not None else {}
         if ((saved and saved.get('kind') != 'pds')
                 or (not saved and not self._pds_enabled)):
-            return self._upload_web(path, size, md5, sha1, remote_dir,
-                                    on_progress, on_stage, resume, saved)
+            result = self._upload_web(path, size, md5, sha1, remote_dir,
+                                      on_progress, on_stage, resume, saved, content=content)
+            content.verify()
+            return result
         protocol = self._resume_protocol(saved)
         use_pds = protocol == 'pds' or self._pds_enabled and not saved
-        if use_pds:
-            # 上层提供的摘要不能替代本适配器对实际文件的摘要确认。
-            actual_md5, actual_sha1 = self.digest(path)
-            if (md5, sha1) != (actual_md5, actual_sha1):
-                raise QuarkError(-1, '上传摘要与实际文件不符，已保留断点并停止')
         if protocol == 'pds':
             self._checked_pds_state(saved, path, size, md5, sha1, remote_dir)
             parent_fid = self._pds_resume_parent(remote_dir, saved['parent_fid'])
@@ -1752,8 +1870,11 @@ class QuarkClient:
         # 旧票据（无 kind）留在旧通路续传，避免中途换协议；
         # 即使实例关闭 PDS，已有 PDS 断点也不得送到网页协议重建。
         if use_pds:
-            return self._upload_pds(path, parent_fid, size, md5, sha1,
-                                    remote_dir, on_progress, on_stage, resume)
-
-        return self._upload_web(path, size, md5, sha1, remote_dir,
-                                on_progress, on_stage, resume, saved)
+            result = self._upload_pds(path, parent_fid, size, md5, sha1,
+                                      remote_dir, on_progress, on_stage, resume, content=content)
+        else:
+            result = self._upload_web(path, size, md5, sha1, remote_dir,
+                                      on_progress, on_stage, resume, saved, content=content)
+        # 所有平台/进度/可见性回调之后，在共享 guard 真正清断点之前新鲜复验。
+        content.verify()
+        return result
