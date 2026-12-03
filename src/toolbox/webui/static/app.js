@@ -34,6 +34,7 @@
     info_accounts: { platform: '', scope: 'all' },
     artifacts: { tab: 'comments' },
     netdisk: { tab: 'backup' },
+    localwiki: { draft: null, checkRequired: false },
     audio: { order: '', asc: true, selected: new Set() },
     summaryHandoff: null,
     organize: { order: '', asc: true, selected: new Set() },
@@ -112,7 +113,7 @@
   }
   var playlistRenderGeneration = 0;
   window.addEventListener('beforeunload', function (event) {
-    if (!Object.keys(musicTagDrafts).length) return;
+    if (!Object.keys(musicTagDrafts).length && !state.localwiki.draft) return;
     event.preventDefault();
     event.returnValue = '';
   });
@@ -4003,8 +4004,16 @@
   }
 
   function renderLocalWiki(root) {
+    var generation = (root._localwikiGeneration || 0) + 1;
+    root._localwikiGeneration = generation;
+    function currentWiki() {
+      return root.isConnected && state.route === 'localwiki' && root._localwikiGeneration === generation;
+    }
     setLoading(root, '正在读取资料站状态…');
-    api('/api/localwiki').then(function (data) {
+    Promise.all([api('/api/localwiki'), api('/api/localwiki/settings')]).then(function (results) {
+      if (!currentWiki()) return;
+      var data = results[0];
+      var wikiSettings = results[1];
       root.replaceChildren();
       var d = data.data || {};
       var service = data.service || {};
@@ -4021,7 +4030,7 @@
       var stats = h('div', { class: 'grid cols-4', style: 'margin-bottom:12px' });
       stats.appendChild(statCard('GitHub 登录',
         data.github.logged_in ? '已登录' : '未登录',
-        '登录后可部署'));
+        data.github.logged_in ? '可更新仓库' : '仓库更新需要登录'));
       stats.appendChild(statCard('服务状态',
         service.site_running ? '运行中'
           : (service.api_running ? 'API 运行中' : '未运行'),
@@ -4053,6 +4062,13 @@
       pullBtn.disabled = !data.github.logged_in;
       var rebuildBtn = h('button', { class: 'btn', type: 'button' },
         '重建站点数据');
+      var buildBtn = h('button', { class: 'btn', type: 'button' }, '构建前端');
+      var buildCapability = wikiSettings.build || {};
+      buildBtn.disabled = buildCapability.available !== true;
+      buildBtn.title = buildCapability.reason || '';
+      deployBtn.disabled = !data.github.logged_in || buildCapability.available !== true;
+      rebuildBtn.disabled = buildCapability.available !== true;
+      deployBtn.title = rebuildBtn.title = buildCapability.reason || '';
       var projectSelect = h('select', {
         class: 'select',
         style: 'min-width:220px',
@@ -4066,6 +4082,15 @@
       });
       var startProjectBtn = h('button', { class: 'btn', type: 'button' },
         '启动所选项目');
+      var startReason = h('div', { class: 'muted small', style: 'margin-bottom:8px;overflow-wrap:anywhere' });
+      function syncProjectStart() {
+        var capability = (wikiSettings.project_start || {})[projectSelect.value] || {};
+        startProjectBtn.disabled = capability.available !== true;
+        startProjectBtn.title = capability.reason || '项目启动状态尚未核实，请刷新后重试。';
+        startReason.textContent = capability.reason || '项目启动状态尚未核实，请刷新后重试。';
+      }
+      projectSelect.addEventListener('change', syncProjectStart);
+      syncProjectStart();
       var stopBtn = h('button', { class: 'btn', type: 'button' },
         '停止 Wiki 网站 + API');
       var collectBtn = h('button', { class: 'btn', type: 'button' },
@@ -4078,10 +4103,124 @@
       openSiteBtn.title = openSiteBtn.disabled ? '请先启动 Wiki 网站' : '';
       var wikiBusy = false;
 
+      var wikiDraft = state.localwiki.draft;
+      if (wikiDraft && wikiDraft.revision !== wikiSettings.revision) state.localwiki.checkRequired = true;
+      var initialValues = wikiDraft ? wikiDraft.values : wikiSettings.values;
+      var rootInput = h('input', { class: 'input grow', type: 'text',
+        value: initialValues.webwiki_dir, placeholder: wikiSettings.default_root,
+        'aria-label': '资料站目录', style: 'min-width:0;width:100%' });
+      var apiPortInput = h('input', { class: 'input', type: 'number', min: '1024', max: '65535', step: '1',
+        value: String(initialValues.webwiki_backend_port), 'aria-label': 'API 端口', style: 'width:110px' });
+      var sitePortInput = h('input', { class: 'input', type: 'number', min: '1024', max: '65535', step: '1',
+        value: String(initialValues.webwiki_site_port), 'aria-label': '站点端口', style: 'width:110px' });
+      var settingsStatus = h('div', { class: 'small', role: 'status', style: 'margin-top:8px;overflow-wrap:anywhere' });
+      var runtimeStatus = h('div', { class: 'muted small', style: 'margin-top:6px;overflow-wrap:anywhere' });
+      var savedRootValue = h('span', { class: 'ellipsis',
+        style: 'flex:1;min-width:0;text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' });
+      var savedPortsValue = h('span');
+      var saveSettingsBtn = h('button', { class: 'btn primary', type: 'button' }, '保存目录与端口');
+      var checkSettingsBtn = h('button', { class: 'btn', type: 'button' }, '核对已保存设置');
+      var settingsSaving = false;
+      function inputValues() {
+        return { webwiki_dir: rootInput.value.trim(),
+          webwiki_backend_port: Number(apiPortInput.value), webwiki_site_port: Number(sitePortInput.value) };
+      }
+      function sameValues(left, right) { return JSON.stringify(left) === JSON.stringify(right); }
+      function rememberDraft() {
+        var values = inputValues();
+        state.localwiki.draft = sameValues(values, wikiSettings.values) ? null
+          : { values: values, revision: wikiDraft ? wikiDraft.revision : wikiSettings.revision };
+      }
+      function settingsMessage(text, failed) {
+        settingsStatus.textContent = text;
+        settingsStatus.style.color = failed ? 'var(--danger)' : 'var(--text)';
+      }
+      function syncSettingsControls() {
+        [rootInput, apiPortInput, sitePortInput, checkSettingsBtn].forEach(function (control) {
+          control.disabled = settingsSaving || wikiBusy;
+        });
+        saveSettingsBtn.disabled = settingsSaving || wikiBusy || wikiSettings.busy || state.localwiki.checkRequired;
+        saveSettingsBtn.textContent = settingsSaving ? '保存中…' : '保存目录与端口';
+        savedRootValue.textContent = wikiSettings.root;
+        savedRootValue.title = wikiSettings.root;
+        savedPortsValue.textContent = 'API ' + wikiSettings.values.webwiki_backend_port
+          + ' / 站点 ' + wikiSettings.values.webwiki_site_port;
+        var runtime = wikiSettings.runtime || {};
+        runtimeStatus.textContent = (runtime.active ? '网站当前使用：' : '下次启动使用：')
+          + (runtime.root || wikiSettings.root) + '；API ' + runtime.api_port + ' / 站点 ' + runtime.site_port
+          + (wikiSettings.restart_required ? '。新端口已保存，手动停止并再次启动网站后生效。' : '。');
+      }
+      [rootInput, apiPortInput, sitePortInput].forEach(function (control) {
+        control.addEventListener('input', rememberDraft);
+      });
+      [apiPortInput, sitePortInput].forEach(function (control) {
+        control.addEventListener('wheel', function () { control.blur(); }, { passive: true });
+      });
+      saveSettingsBtn.addEventListener('click', function () {
+        if (!currentWiki() || settingsSaving || wikiBusy || state.localwiki.checkRequired) return;
+        var values = inputValues();
+        var invalid = [apiPortInput, sitePortInput].find(function (input) {
+          return !/^\d+$/.test(input.value) || Number(input.value) < 1024 || Number(input.value) > 65535;
+        });
+        if (invalid || values.webwiki_backend_port === values.webwiki_site_port) {
+          settingsMessage('端口未保存：请输入 1024–65535 的两个不同整数。', true);
+          (invalid || sitePortInput).focus();
+          return;
+        }
+        if (!window.confirm('保存资料站目录和端口？更换目录只选择新的现有目录，不会迁移文件。'
+            + '网站运行时不能更换目录；新端口会在手动停止并再次启动网站后生效。')) return;
+        rememberDraft();
+        var submittedDraft = state.localwiki.draft;
+        settingsSaving = true;
+        syncSettingsControls();
+        post('/api/tools/localwiki/settings', { values: values, revision: wikiSettings.revision, confirmed: true })
+          .then(function (result) {
+            if (state.localwiki.draft === submittedDraft) state.localwiki.draft = null;
+            state.localwiki.checkRequired = false;
+            if (!currentWiki()) return;
+            wikiSettings = result;
+            wikiDraft = null;
+            rootInput.value = result.values.webwiki_dir;
+            apiPortInput.value = String(result.values.webwiki_backend_port);
+            sitePortInput.value = String(result.values.webwiki_site_port);
+            settingsMessage(result.summary || '资料站设置已保存。');
+          }).catch(function (error) {
+            state.localwiki.checkRequired = true;
+            if (currentWiki()) settingsMessage('保存结果需要核对：' + error.message
+              + '。输入已保留，请先核对已保存设置；不会自动重复保存。', true);
+          }).then(function () {
+            settingsSaving = false;
+            if (currentWiki()) syncSettingsControls();
+          });
+      });
+      checkSettingsBtn.addEventListener('click', function () {
+        if (!currentWiki() || settingsSaving || wikiBusy) return;
+        settingsSaving = true;
+        syncSettingsControls();
+        api('/api/localwiki/settings').then(function (result) {
+          if (!currentWiki()) return;
+          wikiSettings = result;
+          wikiDraft = null;
+          state.localwiki.checkRequired = false;
+          rememberDraft();
+          settingsMessage(state.localwiki.draft
+            ? '已核对保存值：目录 ' + (result.values.webwiki_dir || result.default_root)
+              + '；API ' + result.values.webwiki_backend_port + ' / 站点 ' + result.values.webwiki_site_port
+              + '。表单内容已保留，请核对差异后再保存。'
+            : '已核对：当前表单与已保存设置一致。');
+        }).catch(function (error) {
+          if (currentWiki()) settingsMessage('核对设置失败：' + error.message + '。请重试核对。', true);
+        }).then(function () { settingsSaving = false; if (currentWiki()) syncSettingsControls(); });
+      });
+      syncSettingsControls();
+      if (state.localwiki.checkRequired) settingsMessage('保留了未保存内容；请先核对已保存设置，再决定是否保存。', true);
+      else if (wikiSettings.busy) settingsMessage('资料站已有操作进行中；完成后请核对已保存设置，再决定是否保存。');
+
       function wikiAction(button, url, body, confirmText, extraControls, cancelable) {
-        if (wikiBusy) return;
+        if (!currentWiki() || wikiBusy || settingsSaving) return;
         if (confirmText && !window.confirm(confirmText)) return;
         wikiBusy = true;
+        syncSettingsControls();
         var label = button.textContent;
         var controls = [button].concat(extraControls || []);
         controls.forEach(function (control) { control.disabled = true; });
@@ -4089,8 +4228,11 @@
         function unlock() {
           controls.forEach(function (control) { control.disabled = false; });
           button.textContent = label;
+          syncSettingsControls();
+          syncProjectStart();
         }
         post(url, body || {}).then(function (result) {
+          if (!currentWiki()) return;
           if (!result || !result.job) {
             toast((result && result.summary) || '已完成', 'success');
             wikiBusy = false;
@@ -4099,12 +4241,14 @@
             return;
           }
           watchJob(wikiJobHost, result.job, function (job) {
+            if (!currentWiki()) return;
             var outcome = job.result || {};
             toast(outcome.summary || '已完成', 'success');
             renderLocalWiki(root);
           }, {
             cancelable: cancelable !== false,
             onSettled: function (job) {
+              if (!currentWiki()) return;
               wikiBusy = false;
               unlock();
               if (job.status === 'error') {
@@ -4114,6 +4258,7 @@
             }
           });
         }).catch(function (error) {
+          if (!currentWiki()) return;
           wikiBusy = false;
           unlock();
           toast('执行失败：' + error.message, 'error');
@@ -4137,6 +4282,10 @@
           + '需要桌面端已登录 GitHub。确认继续？');
       });
       startProjectBtn.addEventListener('click', function () {
+        if (((wikiSettings.project_start || {})[projectSelect.value] || {}).available !== true) {
+          syncProjectStart();
+          return;
+        }
         wikiAction(startProjectBtn, '/api/tools/localwiki/projects/start', {
           scope: projectSelect.value
         }, '', [projectSelect], false);
@@ -4145,6 +4294,11 @@
         wikiAction(rebuildBtn, '/api/tools/localwiki/rebuild',
           { confirmed: true },
           '将重新读取本地腾讯文档快照并重建站点数据库、重新构建前端。确认继续？');
+      });
+      buildBtn.addEventListener('click', function () {
+        wikiAction(buildBtn, '/api/tools/localwiki/build',
+          { confirmed: true, revision: wikiSettings.revision },
+          '仅构建资料站前端，将替换前端构建产物；不会同步资料、更新仓库、安装依赖或重启网站。确认继续？');
       });
       stopBtn.addEventListener('click', function () {
         if (!window.confirm('停止本地站点服务？WebUI 本身不受影响。')) return;
@@ -4167,13 +4321,18 @@
           h('span', { class: 'muted' }, '仓库'),
           h('span', { style: 'text-align:right' }, repoText || '-')),
         h('div', { class: 'kv' },
-          h('span', { class: 'muted' }, '资料站目录'),
-          h('span', { class: 'ellipsis', title: data.paths.root || '' },
-            data.paths.root || '-')),
+          h('span', { class: 'muted', style: 'flex-shrink:0;white-space:nowrap' }, '已保存目录'), savedRootValue),
         h('div', { class: 'kv' },
-          h('span', { class: 'muted' }, '端口'),
-          h('span', null, 'API ' + (service.api_port || '-')
-            + ' / 站点 ' + (service.site_port || '-'))),
+          h('span', { class: 'muted', style: 'flex-shrink:0;white-space:nowrap' }, '已保存端口'), savedPortsValue),
+        h('div', { style: 'margin-top:10px' },
+          h('label', { class: 'small' }, '资料站目录', rootInput),
+          h('div', { class: 'muted small', style: 'margin:6px 0' },
+            '填写运行软件的电脑上已存在的本机目录；留空使用默认目录。更换目录不会迁移文件。'),
+          h('div', { class: 'toolbar' },
+            h('label', null, 'API 端口 ', apiPortInput), h('label', null, '站点端口 ', sitePortInput)),
+          runtimeStatus,
+          h('div', { class: 'toolbar', style: 'justify-content:flex-end;margin-top:8px' }, checkSettingsBtn, saveSettingsBtn),
+          settingsStatus),
         h('div', { class: 'kv' },
           h('span', { class: 'muted' }, '数据量'),
           h('span', null, d.exists
@@ -4188,9 +4347,10 @@
             + '全部会执行两项。启动项目不会更新仓库，也不会上传或发布小程序。'),
         h('div', { class: 'toolbar', style: 'margin-bottom:8px' },
           h('span', { class: 'muted small' }, '启动范围'), projectSelect, startProjectBtn),
+        startReason,
         h('div', { class: 'toolbar' },
-          deployBtn, rebuildBtn, stopBtn, collectBtn, openSiteBtn,
-          h('span', { class: 'muted small' }, '改端口仍在桌面端')),
+          deployBtn, rebuildBtn, buildBtn, stopBtn, collectBtn, openSiteBtn),
+        h('div', { class: 'muted small', style: 'margin-top:6px;overflow-wrap:anywhere' }, buildCapability.reason || ''),
         wikiJobHost));
 
       var analyticsCard = h('div', {
@@ -4306,9 +4466,9 @@
           h('span', { class: 'muted small' }, '源文档'), docSelect, openDoc),
         h('div', { class: 'muted small', style: 'margin-top:6px' },
           '站点数据直接读取「腾讯文档」已同步的本地表格；'
-          + '改端口仍在桌面端。')));
+          + '独立构建前端不会重新同步资料。')));
     }).catch(function (error) {
-      setError(root, error, function () { renderLocalWiki(root); });
+      if (currentWiki()) setError(root, error, function () { renderLocalWiki(root); });
     });
   }
 

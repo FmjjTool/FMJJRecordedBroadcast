@@ -13,6 +13,15 @@ class LocalWikiService:
     def overview(self) -> dict:
         return webui_localwiki.overview()
 
+    def settings(self) -> dict:
+        return webui_localwiki.settings()
+
+    def save_settings(self, payload: dict) -> dict:
+        return webui_localwiki.save_settings(payload)
+
+    def start_build(self, payload: dict) -> dict:
+        return webui_localwiki.build_frontend(payload)
+
     def start_deploy(self, payload: dict) -> dict:
         payload = dict(payload)
         if not payload.get("confirmed"):
@@ -27,6 +36,7 @@ class LocalWikiService:
                             webui_localwiki.pull_repositories)
 
     def start_projects(self, payload: dict) -> dict:
+        webui_localwiki.check_project_start(payload)
         return self._submit("wiki_projects_start", dict(payload),
                             webui_localwiki.start_projects)
 

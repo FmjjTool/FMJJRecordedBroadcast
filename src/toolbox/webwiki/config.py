@@ -65,6 +65,18 @@ def set_root_dir(path: str) -> None:
     save_convert_config(cfg)
 
 
+def settings_context() -> dict:
+    """Public settings snapshot; unlike root_dir(), this never creates paths."""
+    from toolbox.config_manager import webwiki_settings_readonly_session
+    with webwiki_settings_readonly_session() as context:
+        return context
+
+
+def save_settings(values: dict, expected_revision: str) -> dict:
+    from toolbox.config_manager import save_webwiki_settings
+    return save_webwiki_settings(values, expected_revision)
+
+
 def web_dir(root: Path | None = None) -> Path:
     return Path(root or root_dir()) / "webwiki"
 

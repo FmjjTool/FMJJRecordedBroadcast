@@ -565,6 +565,15 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.post("/api/netdisk/cloud/download", start_netdisk_cloud_download)
 
     server.get("/api/localwiki", lambda req: localwiki.overview())
+    server.get("/api/localwiki/settings", lambda req: localwiki.settings())
+
+    def save_wiki_settings(req):
+        return localwiki.save_settings(req.json)
+    server.post("/api/tools/localwiki/settings", save_wiki_settings)
+
+    def start_wiki_build(req):
+        return localwiki.start_build(req.json)
+    server.post("/api/tools/localwiki/build", start_wiki_build)
 
     def start_wiki_deploy(req):
         return localwiki.start_deploy(dict(req.json or {}))

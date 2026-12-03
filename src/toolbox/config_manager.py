@@ -1066,3 +1066,19 @@ def save_collection_config_settings(patch):
     """Update only public collection preferences under the config owner's lock."""
     from .convert_cache_store import save_collection_settings as save
     return save(*_recording_config_locations(), patch)
+
+
+@contextmanager
+def webwiki_settings_readonly_session():
+    """Read public site settings without mkdir, legacy locators or credentials."""
+    from .convert_cache_store import config_readonly_session_probe, _webwiki_settings_context
+    primary, _fallback = _recording_config_locations()
+    with open_config_readonly_snapshot(config_readonly_session_probe) as document:
+        yield _webwiki_settings_context(document, primary.parent / "download")
+
+
+def save_webwiki_settings(values, expected_revision):
+    """Merge only the three site keys using the native owner's CAS publication."""
+    from .convert_cache_store import save_webwiki_settings as save
+    primary, fallback = _recording_config_locations()
+    return save(primary, fallback, values, expected_revision, primary.parent / "download")

@@ -706,7 +706,7 @@ class _CacheSession:
 
 
 @contextmanager
-def _open_document_transaction(primary, fallback, *, filename, lock_name):
+def _open_document_transaction(primary, fallback, *, filename, lock_name, create_missing=True):
     """Yield load/save with nonblocking thread and process lifetime locks.
 
     The owner supplies both lexical locations. Only explicit installation-
@@ -718,6 +718,8 @@ def _open_document_transaction(primary, fallback, *, filename, lock_name):
             ("config.json", ".subtitle-settings.lock"),
             ("organize.json", ".organize-settings.lock")}:
         raise ConvertCacheError()
+    if type(create_missing) is not bool:
+        raise ConvertCacheError()
     thread_lock = _THREAD_LOCKS[filename]
     if not thread_lock.acquire(blocking=False):
         raise ConvertCacheBusyError()
@@ -727,13 +729,13 @@ def _open_document_transaction(primary, fallback, *, filename, lock_name):
             api = _WindowsApi()
             directory = _PinnedDirectory(api, primary)
             try:
-                directory.open()
+                directory.open(create=create_missing)
             except _DirectoryAccessDenied:
                 directory.close()
                 directory = _PinnedDirectory(api, fallback)
-                directory.open()
+                directory.open(create=create_missing)
             session = _CacheSession(directory, filename=filename, lock_name=lock_name)
-            session.open()
+            session.open(create_missing=create_missing)
         except ConvertCacheError:
             raise
         except Exception:
@@ -1398,3 +1400,85 @@ def save_collection_settings(primary, fallback, patch):
         if any(result[key] != values[key] for key in keys):
             raise ConvertCacheError()
         return result
+
+
+_WEBWIKI_FIELDS = {"webwiki_dir", "webwiki_backend_port", "webwiki_site_port"}
+
+
+def _webwiki_values(values):
+    if type(values) is not dict or set(values) != _WEBWIKI_FIELDS:
+        raise ValueError("invalid_webwiki_settings")
+    root = values["webwiki_dir"]
+    if type(root) is not str:
+        raise ValueError("invalid_webwiki_root")
+    if root:
+        try:
+            root, _ = _local_path(root)
+        except (ConvertCacheError, UnicodeError, TypeError):
+            raise ValueError("invalid_webwiki_root") from None
+    api, site = values["webwiki_backend_port"], values["webwiki_site_port"]
+    if (type(api) is not int or type(site) is not int
+            or not 1024 <= api <= 65535 or not 1024 <= site <= 65535 or api == site):
+        raise ValueError("invalid_webwiki_ports")
+    return {"webwiki_dir": root, "webwiki_backend_port": api, "webwiki_site_port": site}
+
+
+def _webwiki_settings_context(document, default_export):
+    convert = document.get("convert", {})
+    if type(convert) is not dict:
+        raise ValueError("invalid_webwiki_settings")
+    values = _webwiki_values({"webwiki_dir": convert.get("webwiki_dir", ""),
+                             "webwiki_backend_port": convert.get("webwiki_backend_port", 8000),
+                             "webwiki_site_port": convert.get("webwiki_site_port", 8090)})
+    export = document.get("export_dir", "")
+    if type(export) is not str:
+        raise ValueError("invalid_webwiki_root")
+    try:
+        export, _ = _local_path(export or default_export)
+        default_root, _ = _local_path(ntpath.join(export, "本地资料站"))
+    except (ConvertCacheError, UnicodeError, TypeError):
+        raise ValueError("invalid_webwiki_root") from None
+    raw = json.dumps({"values": values, "export_dir": export}, sort_keys=True,
+                     ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return {"values": values, "root": values["webwiki_dir"] or default_root,
+            "default_root": default_root, "revision": hashlib.sha256(raw).hexdigest()}
+
+
+def save_webwiki_settings(primary, fallback, values, expected_revision, default_export):
+    """CAS only the three public site keys; never migrate a selected directory."""
+    values = _webwiki_values(values)
+    if type(expected_revision) is not str or re.fullmatch(r"[0-9a-f]{64}", expected_revision) is None:
+        raise ValueError("invalid_webwiki_revision")
+    try:
+        return _commit_webwiki_settings(primary, fallback, values, expected_revision, default_export)
+    except (ValueError, ConvertCacheError):
+        raise
+    except Exception:
+        raise ConvertCacheError() from None
+
+
+def _commit_webwiki_settings(primary, fallback, values, expected_revision, default_export):
+    with _open_document_transaction(primary, fallback, filename="config.json",
+                                     lock_name=".subtitle-settings.lock", create_missing=False) as session:
+        if session._identity is None:
+            raise ConvertCacheError()
+        document = copy.deepcopy(session._document)
+        before = _webwiki_settings_context(document, default_export)
+        if before["revision"] != expected_revision:
+            raise ValueError("webwiki_settings_changed")
+        document["convert"] = dict(document.get("convert", {}), **values)
+        after = _webwiki_settings_context(document, default_export)
+        directory = None
+        try:
+            if ntpath.normcase(after["root"]) != ntpath.normcase(before["root"]):
+                directory = _PinnedDirectory(_WindowsApi(), after["root"])
+                try:
+                    directory.open(create=False, writable=True)
+                except Exception:
+                    raise ValueError("webwiki_root_unavailable") from None
+            if document != session._document:
+                session._save_document(document)
+            return _webwiki_settings_context(session._document, default_export)
+        finally:
+            if directory is not None:
+                directory.close()

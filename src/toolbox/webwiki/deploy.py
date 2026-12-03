@@ -92,6 +92,19 @@ def ensure_node_deps(root: Path | None = None, log=print, force: bool = False) -
     return web
 
 
+def frontend_build_capability() -> dict:
+    """No reviewed Node/npm/project-script trust closure is available yet."""
+    return {"available": False,
+            "reason": "前端构建未开放：Node/npm 与项目脚本的可信校验材料尚未齐全，请等待校验支持。"}
+
+
+def build_frontend_only(root: Path, log=print, *, cancel=None) -> Path:
+    """Independent Web build fails before filesystem, network or process work."""
+    if cancel is not None and cancel():
+        raise DeployError("前端构建已取消")
+    raise DeployError(frontend_build_capability()["reason"])
+
+
 def build_frontend(root: Path | None = None, log=print) -> Path:
     """npm run build，产物必须在 webwiki/dist/index.html。"""
     web = config.web_dir(root)
