@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 from gui_qt import table_sort
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.pages.base import BasePage
+from gui_qt.safe_image import ImageSafetyError, image_qpixmap
 from gui_qt.toolbox_common import ToolSectionCard
 from platforms import bili_shop as bs
 
@@ -301,7 +302,10 @@ class BiliShopPage(BasePage):
         ]
         self.detail.setPlainText("\n".join(lines))
         if it.local_dir and it.image_file:
-            pm = QPixmap(os.path.join(it.local_dir, it.image_file))
+            try:
+                pm = image_qpixmap(os.path.join(it.local_dir, it.image_file))
+            except ImageSafetyError:
+                pm = QPixmap()
             if not pm.isNull():
                 self.preview.setPixmap(pm.scaled(_PREVIEW_W - 8, _PREVIEW_H - 8,
                                                 Qt.KeepAspectRatio, Qt.SmoothTransformation))

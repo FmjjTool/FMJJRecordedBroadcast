@@ -151,20 +151,20 @@ class MediaInfoExtractor:
             return "未知"
 
     @staticmethod
-    def _extract_exif(img: Image.Image) -> Dict[str, str]:
+    def _extract_exif(metadata: dict) -> Dict[str, str]:
         """提取图片的 Exif 详细信息"""
         exif_info = {}
         try:
             # 获取 Exif 数据
-            exif_data = img.getexif()
+            exif_data = metadata['exif']
             if not exif_data:
                 return exif_info
 
             # 先拿基础项 (0x010f: Make, 0x0110: Model, 0x0131: Software)
             base_tags = {
-                0x010f: "制造商",
-                0x0110: "相机型号",
-                0x0131: "软件",
+                'Make': "制造商",
+                'Model': "相机型号",
+                'Software': "软件",
             }
             for tag_id, label in base_tags.items():
                 if tag_id in exif_data:
@@ -172,14 +172,14 @@ class MediaInfoExtractor:
 
             # 拿子项 (拍摄参数，通常在 0x8769 子分支)
             try:
-                detailed_exif = exif_data.get_ifd(0x8769)
+                detailed_exif = exif_data
                 detail_tags = {
-                    0x9003: "拍摄时间",
-                    0x829a: "曝光时间",
-                    0x829d: "光圈",
-                    0x8827: "ISO",
-                    0x920a: "焦距",
-                    0xa434: "镜头型号"
+                    'DateTimeOriginal': "拍摄时间",
+                    'ExposureTime': "曝光时间",
+                    'FNumber': "光圈",
+                    'ISOSpeedRatings': "ISO",
+                    'FocalLength': "焦距",
+                    'LensModel': "镜头型号"
                 }
                 for tag_id, label in detail_tags.items():
                     if tag_id in detailed_exif:
@@ -237,24 +237,15 @@ class MediaInfoExtractor:
         # 仅对常见图片尝试 Exif
         if suffix in {".jpg", ".jpeg", ".heic", ".heif", ".png", ".webp", ".bmp"}:
             try:
-                with Image.open(file_path) as img:
-                    exif = img.getexif()
-                    if exif:
-                        try:
-                            detailed = exif.get_ifd(0x8769)
-                        except Exception:
-                            detailed = {}
-                        raw = None
-                        if isinstance(detailed, dict) and 0x9003 in detailed:
-                            raw = str(detailed.get(0x9003) or "").strip()
-                        if not raw and 0x9003 in exif:
-                            raw = str(exif.get(0x9003) or "").strip()
-                        if raw:
-                            formatted = MediaInfoExtractor._format_exif_datetime(raw)
-                            try:
-                                return datetime.strptime(formatted, "%Y-%m-%d %H:%M:%S")
-                            except Exception:
-                                pass
+                from toolbox.image_safety import image_metadata
+                exif = image_metadata(file_path)['exif']
+                raw = str(exif.get('DateTimeOriginal') or '').strip()
+                if raw:
+                    formatted = MediaInfoExtractor._format_exif_datetime(raw)
+                    try:
+                        return datetime.strptime(formatted, "%Y-%m-%d %H:%M:%S")
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
@@ -351,11 +342,11 @@ class MediaInfoExtractor:
                 width, height = live_cover.size
                 format_ = "LIVP"
             else:
-                with Image.open(file_path) as img:
-                    width, height = img.size
-                    format_ = img.format or file_path.suffix[1:].upper()
-                    # 一次打开同时提取 Exif，避免二次解码
-                    exif_data = MediaInfoExtractor._extract_exif(img)
+                from toolbox.image_safety import image_metadata
+                metadata = image_metadata(file_path)
+                width, height = metadata['width'], metadata['height']
+                format_ = metadata['format'] or file_path.suffix[1:].upper()
+                exif_data = MediaInfoExtractor._extract_exif(metadata)
 
             file_size = file_path.stat().st_size
             create_time = MediaInfoExtractor.get_creation_time(file_path)

@@ -11,8 +11,11 @@ from __future__ import annotations
 
 import hashlib
 import mimetypes
+import os
 import sqlite3
+import stat
 import threading
+import warnings
 from io import BytesIO
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -24,6 +27,9 @@ from . import imgcache
 _URL_CACHE: dict = {"key": None, "by_url": {}, "by_key": {}}
 _CACHE_LOCK = threading.Lock()
 _ALLOWED_SIZES = (320, 960)
+_MAX_IMAGE_BYTES = 20 * 1024 * 1024
+_MAX_IMAGE_PIXELS = 40_000_000
+_ALLOWED_IMAGE_FORMATS = {"jpeg", "png", "webp", "gif", "bmp"}
 
 
 def _data_dir() -> Path:
@@ -104,12 +110,21 @@ def find(url: str) -> Path | None:
     if not local_path:
         return None
     path = Path(local_path)
+    root = _data_dir()
     if not path.is_absolute():
-        path = _data_dir() / path
+        path = root / path
     try:
-        if path.is_file() and path.stat().st_size > 0:
-            return path
+        if path.is_symlink():
+            return None
+        resolved = path.resolve(strict=True)
+        resolved.relative_to(root.resolve(strict=False))
+        info = resolved.lstat()
+        if (info.st_size > 0 and info.st_size <= _MAX_IMAGE_BYTES
+                and info.st_nlink == 1 and stat.S_ISREG(info.st_mode)):
+            return resolved
     except OSError:
+        pass
+    except ValueError:
         pass
     return None
 
@@ -127,27 +142,95 @@ def _content_type(path: Path, data: bytes) -> str:
     return guessed or "application/octet-stream"
 
 
+def _bounded_image_bytes(path: Path) -> bytes | None:
+    """Read and validate a local image before any thumbnail or raw response."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        before = path.lstat()
+        if (not stat.S_ISREG(before.st_mode) or stat.S_ISLNK(before.st_mode)
+                or before.st_nlink != 1 or before.st_size <= 0
+                or before.st_size > _MAX_IMAGE_BYTES):
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(path, flags)
+        try:
+            opened = os.fstat(descriptor)
+            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                    or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)
+                    or opened.st_size <= 0 or opened.st_size > _MAX_IMAGE_BYTES):
+                return None
+            with os.fdopen(descriptor, "rb") as stream:
+                descriptor = -1
+                data = stream.read(_MAX_IMAGE_BYTES + 1)
+            after = path.lstat()
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+        if (opened.st_dev, opened.st_ino, opened.st_size) != (
+                after.st_dev, after.st_ino, after.st_size):
+            return None
+        if not 0 < len(data) <= _MAX_IMAGE_BYTES:
+            return None
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(data)) as image:
+                if (str(getattr(image, "format", "") or "").lower()
+                        not in _ALLOWED_IMAGE_FORMATS):
+                    return None
+                if (image.width <= 0 or image.height <= 0
+                        or image.width * image.height > _MAX_IMAGE_PIXELS):
+                    return None
+                image.load()
+        if len(data) > _MAX_IMAGE_BYTES:
+            return None
+        return data
+    except (OSError, ValueError, Image.DecompressionBombError,
+            Image.DecompressionBombWarning):
+        return None
+
+
 def _thumbnail(path: Path, size: int) -> tuple[bytes, str] | None:
     try:
         from PIL import Image, ImageOps
     except ImportError:
         return None
+    data = _bounded_image_bytes(path)
+    if data is None:
+        return None
     try:
-        with Image.open(path) as image:
-            image = ImageOps.exif_transpose(image)
-            image.thumbnail((size, size), Image.LANCZOS)
-            if image.mode not in ("RGB", "RGBA"):
-                image = image.convert("RGB")
-            buffer = BytesIO()
+        with Image.open(BytesIO(data)) as source:
+            image = ImageOps.exif_transpose(source)
             try:
-                image.save(buffer, format="WEBP", quality=82, method=4)
-                return buffer.getvalue(), "image/webp"
-            except (OSError, ValueError):
-                buffer = BytesIO()
-                if image.mode == "RGBA":
-                    image = image.convert("RGB")
-                image.save(buffer, format="JPEG", quality=86)
-                return buffer.getvalue(), "image/jpeg"
+                image.thumbnail((size, size), Image.Resampling.LANCZOS)
+                if image.mode not in ("RGB", "RGBA"):
+                    converted = image.convert("RGB")
+                else:
+                    converted = image.copy()
+                try:
+                    buffer = BytesIO()
+                    try:
+                        converted.save(buffer, format="WEBP", quality=82, method=4)
+                        return buffer.getvalue(), "image/webp"
+                    except (OSError, ValueError):
+                        buffer = BytesIO()
+                        if converted.mode == "RGBA":
+                            fallback = converted.convert("RGB")
+                        else:
+                            fallback = converted
+                        try:
+                            fallback.save(buffer, format="JPEG", quality=86)
+                            return buffer.getvalue(), "image/jpeg"
+                        finally:
+                            if fallback is not converted:
+                                fallback.close()
+                finally:
+                    converted.close()
+            finally:
+                if image is not source:
+                    image.close()
     except (OSError, ValueError):
         return None
 
@@ -163,6 +246,8 @@ def serve(cache_root: Path | str, url: str, size: int) -> tuple[bytes, str] | No
     path = find(first)
     if path is None:
         return None
+    if size not in (0, *_ALLOWED_SIZES):
+        return None
     if size in _ALLOWED_SIZES:
         cached = imgcache.load(cache_root, first, size)
         if cached:
@@ -171,10 +256,7 @@ def serve(cache_root: Path | str, url: str, size: int) -> tuple[bytes, str] | No
         if thumb:
             imgcache.save(cache_root, first, size, thumb[0])
             return thumb
-    try:
-        data = path.read_bytes()
-    except OSError:
-        return None
-    if not data:
+    data = _bounded_image_bytes(path)
+    if data is None:
         return None
     return data, _content_type(path, data)

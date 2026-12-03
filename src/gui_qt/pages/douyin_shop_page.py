@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 from gui_qt import table_sort
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.pages.base import BasePage
+from gui_qt.safe_image import ImageSafetyError, image_qpixmap
 from gui_qt.toolbox_common import ToolSectionCard
 from platforms import douyin_shop as ds
 
@@ -328,7 +329,10 @@ class DouyinShopPage(BasePage):
         run_bg(work, done)
 
     def _set_pixmap_from_file(self, path: str):
-        pm = QPixmap(path)
+        try:
+            pm = image_qpixmap(path)
+        except ImageSafetyError:
+            pm = QPixmap()
         if pm.isNull():
             self.preview.setText("（主图读取失败）")
             return

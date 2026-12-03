@@ -5,6 +5,8 @@ FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开�
 
 本文件随 `LICENSE`（GPL-3.0）一并生效，是分发本项目的必要组成部分。
 
+2026-12-02 SEC-14 复核已核验运行57行与构建8行固定wheel（64个唯一版本）的SHA-256和顶层METADATA；运行许可候选115个、构建67个，全部118条License-File均能解析。完整逐包清单、精确上游全文与仍缺的实际分发材料见[许可复核](Progress/security/2026-12-02_sec14-license-review.md)，Qt组件见[Qt矩阵](Progress/security/2026-12-02_sec14-qt-review.md)。下文早期114个路径是历史口径；新增索引的是pywin32同一isapi声明的第二路径，并非新增依赖。未生成最终产物，本文不证明发行条件已经全部落实。
+
 ---
 
 ## 一、运行时依赖（随发布包分发）
@@ -34,8 +36,9 @@ FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开�
 | onnxruntime | >= 1.17.0（可选） | MIT | <https://github.com/microsoft/onnxruntime> |
 | 7-Zip（内置 `7z.exe` / `7z.dll`） | 26.06 | LGPL-2.1-or-later（含 unRAR 限制条款） | <https://www.7-zip.org/> |
 | PyYAML | >= 6.0 | MIT | <https://github.com/yaml/pyyaml> |
-| PyMuPDF | 本次固定 2.0 | wheel 的 License 与 COPYING 声明为 GNU AFFERO GPL 3.0 或 Artifex Commercial；未推定商业授权，分发条件未核定 | 以固定 wheel METADATA / COPYING 为本次证据，见下方清单 |
-| pymupdf-layout / pymupdf4llm | 本次固定 2.0 | 本次两个 wheel 仅有元数据且未声明许可；不得套用旧版本代码/许可，分发依据待核 | 以固定 wheel METADATA 为本次证据，见下方清单 |
+| PyMuPDF | 本次固定 2.0 | 精确tag完整AGPLv3已取得；AGPLv3 §13允许与GPLv3组合。按开源路径核对应源码、保留与实际网络义务，不以缺商业购买证明为必然阻塞 | 见2026-12-02许可复核L-02 |
+| pymupdf4llm | 本次固定 2.0 | 占位wheel仅含元数据；精确tag2.0完整AGPLv3已取得，代码已迁入PyMuPDF2.x；生成映射与实际随包材料待验 | 见2026-12-02许可复核L-05 |
+| pymupdf-layout | 本次固定 2.0 | 占位wheel仅含元数据，明确授权/生成映射未取得；仓库重定向后的Layout-Demos MIT不能套用 | 见2026-12-02许可复核L-05 |
 
 固定 57 包的逐项声明、wheel 与 METADATA 摘要、114 个声明关联文件路径/长度/SHA-256，见 [固定生产 wheel 许可证据清单](Progress/security/2026-11-30_locked-wheel-license-inventory.md)。本批重新验证全部固定 wheel；54 包内发现候选文件（53 包在 .dist-info 内），88 条 License-File 均有对应文件。候选数量不等于完整许可覆盖，包级 MIT/BSD 不概括原生/内嵌组件。pillow-heif、PyMuPDF、Qt、flatbuffers、占位包和内嵌第三方声明共六组未决项详见清单；本文件不是发布放行或已履行全部义务的证明。
 
@@ -50,7 +53,9 @@ FengMingToolbox（封茗囧菌数据汇总库 · 统一维护工具箱）在开�
 
 本次四个 6.11.2 wheel 的许可表达式见上表；各包只找到 LicenseRef-Qt-Commercial.txt
 这一单独许可文件候选，文件内容为商业许可说明，不能替代开源许可全文与实际模块的第三方声明。
-本项目声明 GPL-3.0 不证明对应源码、许可保留、库替换等分发条件已落实；本批未构建或检查实际发行包，不能声称已完整覆盖全部义务或已验证库未经修改。
+同版本LGPL3/GPL3全文及Core/Multimedia/Svg/SpatialAudio源码头已取得，这些样本支持项目既有GPL3路径；不把备选LGPL路径的重链接要求同时作为GPL3路径的必然义务。最终模块/插件/native闭包、对应源码及适用安装信息与声明保留尚未验，未构建或检查实际发行包，不能声称全部义务已履行。
+
+补充：pillow-heif实际x265短修订已解析为`e9b88125dc21393b3fd8d68e98083bdfb89778a8`，源码头为GPL-2.0-or-later；Windows MSYS2动态依赖解释其与Linux/macOS配方版本差异，实际DLL对应包修订/补丁仍缺。flatbuffers同tag完整tree未发现NOTICE，无须补造；Apache2全文实际随包仍待验。PyInstaller及hooks-contrib的精确COPYING和bootloader exception已取得，授权未知这一调查子项已澄清；完整native/tool/model闭包和最终保留不能由顶层许可替代。
 
 ### 关于内置 7-Zip
 

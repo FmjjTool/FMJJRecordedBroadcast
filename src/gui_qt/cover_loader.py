@@ -14,10 +14,10 @@
 from __future__ import annotations
 
 import queue
-import re
 import threading
 import weakref
 from collections import OrderedDict
+from urllib.parse import urlsplit
 
 from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize, Qt
 from PySide6.QtGui import QImage, QImageReader, QPixmap
@@ -26,8 +26,11 @@ from gui_qt.common import post_to_main
 
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
-
-_HOST_RE = re.compile(r"https?://([^/]+)/")
+_MAX_COVER_BYTES = 8 * 1024 * 1024
+_MAX_COVER_PIXELS = 40_000_000
+_MAX_COVER_DIMENSION = 40_000
+_MAX_COVER_SIZE = 1024
+_COVER_FORMATS = {"bmp", "gif", "jpeg", "jpg", "png", "webp"}
 
 
 def _alive(widget) -> bool:
@@ -74,23 +77,37 @@ class _WorkerPool:
 
 
 def _decode(data: bytes, size: int):
-    """按目标尺寸解码：小封面不把原图整张解出来。"""
+    """按目标尺寸解码封面；无有效元数据或读取失败时拒绝，不全量回退。"""
+    if (not isinstance(data, (bytes, bytearray, memoryview))
+            or not 0 < len(data) <= _MAX_COVER_BYTES
+            or isinstance(size, bool) or not isinstance(size, int)
+            or not 16 <= size <= _MAX_COVER_SIZE):
+        return None
     buf = QBuffer()
     buf.setData(QByteArray(data))
     buf.open(QIODevice.ReadOnly)
     reader = QImageReader(buf)
     try:
         reader.setAutoTransform(True)
+        reader.setDecideFormatFromContent(True)
+        image_format = bytes(reader.format()).decode("ascii", "ignore").lower()
+        if image_format not in _COVER_FORMATS:
+            return None
         orig = reader.size()
-        if orig.isValid() and orig.width() > size and orig.height() > size:
-            reader.setScaledSize(orig.scaled(QSize(size, size), Qt.KeepAspectRatio))
+        if (not orig.isValid() or orig.width() <= 0 or orig.height() <= 0
+                or orig.width() > _MAX_COVER_DIMENSION
+                or orig.height() > _MAX_COVER_DIMENSION
+                or orig.width() * orig.height() > _MAX_COVER_PIXELS):
+            return None
+        if orig.width() > size or orig.height() > size:
+            scaled = orig.scaled(QSize(size, size), Qt.KeepAspectRatio)
+            reader.setScaledSize(QSize(max(1, scaled.width()), max(1, scaled.height())))
         img = reader.read()
     finally:
         buf.close()
     if img.isNull():
-        img = QImage.fromData(data)
-        if img.isNull():
-            return None
+        return None
+    if img.width() > size or img.height() > size:
         img = img.scaled(size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
     return img
 
@@ -140,20 +157,15 @@ class CoverLoader:
 
     def _fetch(self, url: str, size: int):
         try:
-            import requests
-            session = getattr(self._local, "session", None)
-            if session is None:
-                session = requests.Session()
-                session.headers.update({"User-Agent": _UA})
-                self._local.session = session
-            headers = {}
-            host = _HOST_RE.match(url)
-            if host and host.group(1).endswith("126.net"):
-                headers["Referer"] = "https://music.163.com/"
-            resp = session.get(url, timeout=(5, 10), headers=headers)
-            if resp.status_code != 200 or not resp.content:
-                return None
-            return _decode(resp.content, size)
+            from toolbox.image_fetch import fetch_image
+            parsed = urlsplit(url)
+            host = (parsed.hostname or "").lower().rstrip(".")
+            referer = ("https://music.163.com/"
+                       if host == "126.net" or host.endswith(".126.net") else "")
+            payload = fetch_image(
+                url, user_agent=_UA, referer=referer, timeout=10,
+                max_bytes=_MAX_COVER_BYTES)
+            return _decode(payload, size)
         except Exception:
             return None
 
