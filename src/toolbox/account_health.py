@@ -21,6 +21,9 @@
 from __future__ import annotations
 
 import json
+import math
+import os
+import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -29,6 +32,8 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 CACHE_NAME = "account_health.json"
 CACHE_VERSION = 2  # v2：记录键从「账号」改为「平台登录态」
+MAX_CACHE_BYTES = 64 * 1024
+MAX_PLATFORM_ENTRIES = 32
 # 登录态多久算「过期」：只用于界面标注（stale），不再驱动自动重测——
 # 自动检测只在进入软件时跑一遍、以及单个平台刚登录时补测一次。
 STALE_SECONDS = 6 * 3600
@@ -42,7 +47,9 @@ STATE_UNKNOWN = "unknown"
 STATE_TEXT = {STATE_OK: "已登录", STATE_WARN: "无法验证", STATE_BAD: "未登录",
               STATE_UNKNOWN: "未检测"}
 
-_LOCK = threading.Lock()
+_LOCK = threading.RLock()
+_FORGOTTEN_PLATFORMS: set[str] = set()
+_CACHE_INVALID = False
 
 
 # ==================== 缓存读写 ====================
@@ -56,26 +63,90 @@ def _empty() -> dict:
     return {"v": CACHE_VERSION, "platforms": {}}
 
 
+def _valid_cache_data(data) -> bool:
+    if (not isinstance(data, dict) or type(data.get("v")) is not int
+            or data["v"] != CACHE_VERSION):
+        return False
+    platforms = data.get("platforms")
+    if not isinstance(platforms, dict) or len(platforms) > MAX_PLATFORM_ENTRIES:
+        return False
+    for platform, entry in platforms.items():
+        if not isinstance(platform, str) or not platform or not isinstance(entry, dict):
+            return False
+        login = entry.get("login", STATE_UNKNOWN)
+        if not isinstance(login, str) or login not in STATE_TEXT:
+            return False
+        for field in ("platform", "username", "detail"):
+            if field in entry and not isinstance(entry[field], str):
+                return False
+        for field in ("checked_at", "ok_at"):
+            if field in entry:
+                value = entry[field]
+                if type(value) not in (int, float):
+                    return False
+                try:
+                    finite = math.isfinite(float(value))
+                except (OverflowError, ValueError):
+                    finite = False
+                if not finite:
+                    return False
+    return True
+
+
 def _read() -> dict:
-    try:
-        data = json.loads(_cache_path().read_text(encoding="utf-8"))
-    except Exception:
-        return _empty()
-    if not isinstance(data, dict) or int(data.get("v") or 0) != CACHE_VERSION:
-        return _empty()  # 结构升级（旧版记录的是账号主页探测）：旧结果不可信，重测
-    data.setdefault("platforms", {})
-    return data
+    with _LOCK:
+        if _CACHE_INVALID:
+            return _empty()
+        try:
+            with _cache_path().open("rb") as cache_file:
+                raw = cache_file.read(MAX_CACHE_BYTES + 1)
+            if len(raw) > MAX_CACHE_BYTES:
+                return _empty()
+            data = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return _empty()
+        if not _valid_cache_data(data):
+            return _empty()  # 结构升级（旧版记录的是账号主页探测）：旧结果不可信，重测
+        data["platforms"] = {
+            platform: entry for platform, entry in data["platforms"].items()
+            if platform not in _FORGOTTEN_PLATFORMS
+        }
+        return data
 
 
-def _write(data: dict) -> None:
-    data["v"] = CACHE_VERSION
+def _write(data: dict) -> bool:
+    global _CACHE_INVALID
+    temporary_path = None
     try:
+        if not isinstance(data, dict):
+            return False
+        payload_data = dict(data)
+        payload_data["v"] = CACHE_VERSION
+        if not _valid_cache_data(payload_data):
+            return False
+        payload = json.dumps(payload_data, ensure_ascii=False, indent=2).encode("utf-8")
+        if len(payload) > MAX_CACHE_BYTES:
+            return False
         path = _cache_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
-                        encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+                mode="wb", prefix=f".{path.name}.", suffix=".tmp",
+                dir=path.parent, delete=False) as cache_file:
+            temporary_path = cache_file.name
+            cache_file.write(payload)
+        os.replace(temporary_path, path)
+        temporary_path = None
+        _FORGOTTEN_PLATFORMS.clear()
+        _CACHE_INVALID = False
+        return True
     except Exception:
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except Exception:
+                pass
         pass  # 缓存写不进去不影响本次检测结果的使用
+    return False
 
 
 def records() -> dict:
@@ -85,10 +156,22 @@ def records() -> dict:
 
 def forget_platform_login(platform: str) -> None:
     """平台重新登录/清除 Cookie 后：缓存立刻作废，下次检测重问。"""
+    global _CACHE_INVALID
     with _LOCK:
         data = _read()
         if data["platforms"].pop(str(platform), None) is not None:
-            _write(data)
+            platform = str(platform)
+            if not _write(data):
+                if (platform in _FORGOTTEN_PLATFORMS
+                        or len(_FORGOTTEN_PLATFORMS) < MAX_PLATFORM_ENTRIES):
+                    _FORGOTTEN_PLATFORMS.add(platform)
+                else:
+                    _FORGOTTEN_PLATFORMS.clear()
+                    _CACHE_INVALID = True
+                try:
+                    _cache_path().unlink()
+                except Exception:
+                    pass
 
 
 # ==================== 时间与文案 ====================
