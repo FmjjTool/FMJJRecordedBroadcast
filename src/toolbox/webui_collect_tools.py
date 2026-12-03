@@ -10,8 +10,15 @@
 from __future__ import annotations
 
 import importlib
+import json
+import math
 import time
 from pathlib import Path
+
+from .output_privacy import (
+    MAX_RESPONSE_BYTES, MAX_RESPONSE_DEPTH, MAX_RESPONSE_NODES, MAX_TEXT_BYTES,
+    clean_text, json_bytes, public_payload,
+)
 
 _COMMENT_BACKENDS = {
     "douyin": ("toolbox.douyin_comments", "抖音"),
@@ -26,6 +33,173 @@ _WECHAT_FORMATS = {"html": "HTML", "docx": "Word", "md": "Markdown"}
 
 class CollectToolCancelled(Exception):
     """抓取任务被取消。"""
+
+
+def _public_text(value):
+    try:
+        cleaned = clean_text(value)
+        if type(cleaned) is not str or json.loads(json_bytes(cleaned)) != cleaned:
+            raise ValueError
+        return cleaned
+    except Exception:
+        raise ValueError() from None
+
+def _require_control(original, public, path):
+    if not path:
+        if (type(original) not in (str, int, float, bool, type(None))
+                or type(public) is not type(original) or public != original):
+            raise ValueError
+        return
+    key, *rest = path
+    if key == "*":
+        if (type(original) is not list or type(public) is not list
+                or len(public) != len(original)):
+            raise ValueError
+        for before, after in zip(original, public):
+            _require_control(before, after, rest)
+        return
+    if (type(original) is not dict or type(public) is not dict
+            or key not in original or key not in public):
+        raise ValueError
+    _require_control(original[key], public[key], rest)
+
+def _public_response(value, controls=()):
+    try:
+        result = json.loads(json_bytes(public_payload(value)))
+        if type(result) is not dict:
+            raise ValueError
+        for path in controls:
+            _require_control(value, result, path)
+        return result
+    except Exception:
+        raise ValueError() from None
+
+class _OutputCallback:
+    def __init__(self, consumer, emit):
+        self._consumer = consumer
+        self._emit = emit
+
+    def __bool__(self):
+        return bool(self._consumer)
+
+    def __call__(self, *args):
+        return self._emit(*args)
+
+def _public_log(consumer):
+    if consumer is None:
+        return None
+
+    def log(message):
+        try:
+            text = _public_text(message)
+            if len(text.encode("utf-8")) > 16 * 1024:
+                return
+            output = _public_response({"message": text})
+            final = output["message"]
+            if type(final) is not str or final != text:
+                return
+        except Exception:
+            return
+        consumer(final)
+    return _OutputCallback(consumer, log)
+
+def _public_progress(consumer):
+    if consumer is None:
+        return None
+
+    def progress(done, total, message):
+        try:
+            if (type(done) not in (int, float) or type(total) not in (int, float)
+                    or type(done) is float and not math.isfinite(done)
+                    or type(total) is float and not math.isfinite(total)):
+                return
+            text = _public_text(message)
+            if len(text.encode("utf-8")) > 16 * 1024:
+                return
+            output = _public_response({"done": done, "total": total, "text": text})
+            values = output["done"], output["total"], output["text"]
+            if (type(values[0]) is not type(done) or values[0] != done
+                    or type(values[1]) is not type(total) or values[1] != total
+                    or type(values[2]) is not str or values[2] != text):
+                return
+        except Exception:
+            return
+        consumer(*values)
+    return _OutputCallback(consumer, progress)
+
+def _emoji_snapshot(value):
+    """Freeze only bounded built-in JSON output, without object protocols."""
+    nodes = size = 0
+    active = set()
+    def walk(item, depth=0):
+        nonlocal nodes, size
+        nodes += 1
+        if nodes > MAX_RESPONSE_NODES or depth > MAX_RESPONSE_DEPTH:
+            raise ValueError()
+        kind = type(item)
+        if kind is str:
+            if len(item) > MAX_TEXT_BYTES:
+                raise ValueError()
+            encoded_size = len(item.encode("utf-8"))
+            size += encoded_size
+            if encoded_size > MAX_TEXT_BYTES or size > MAX_RESPONSE_BYTES:
+                raise ValueError()
+            return item
+        if item is None or kind is bool:
+            return item
+        if kind is int and item.bit_length() <= 4096:
+            return item
+        if kind is float and math.isfinite(item):
+            return item
+        if kind not in (dict, list) or id(item) in active:
+            raise ValueError()
+        if len(item) * (2 if kind is dict else 1) > MAX_RESPONSE_NODES - nodes:
+            raise ValueError()
+        active.add(id(item))
+        try:
+            if kind is list:
+                return [walk(child, depth + 1) for child in item]
+            result = {}
+            for key, child in item.items():
+                if type(key) is not str:
+                    raise ValueError()
+                result[walk(key, depth + 1)] = walk(child, depth + 1)
+            return result
+        finally:
+            active.remove(id(item))
+    return walk(value)
+
+
+def _same_emoji_output(before, after, path=()):
+    if type(before) is not type(after):
+        return False
+    kind = type(before)
+    if kind is dict:
+        return (list(before) == list(after) and
+                all(_same_emoji_output(before[key], after[key], path + (key,))
+                    for key in before))
+    if kind is list:
+        return (len(before) == len(after) and
+                all(_same_emoji_output(left, right, path + (index,))
+                    for index, (left, right) in enumerate(zip(before, after))))
+    if kind is str and (path == ("describe",) or
+            len(path) == 3 and path[0] == "items" and
+            type(path[1]) is int and path[2] == "name"):
+        return True
+    if kind is float and before == 0 and after == 0:
+        return math.copysign(1.0, before) == math.copysign(1.0, after)
+    return before == after
+
+
+def _emoji_response(value):
+    try:
+        snapshot = _emoji_snapshot(value)
+        public = json.loads(json_bytes(public_payload(snapshot)))
+        if type(public) is not dict or not _same_emoji_output(snapshot, public):
+            raise ValueError()
+        return public
+    except Exception:
+        raise ValueError() from None
 
 
 def _comments_mode(payload: dict, platform: str) -> str:
@@ -206,7 +380,7 @@ def comments_run(payload: dict, on_progress=None, on_log=None,
     _progress(on_progress, total, total, "抓取完成")
     comment_total = sum(item["total"] for item in videos)
     exported_total = sum(item["exported"] for item in videos)
-    return {
+    return _public_response({
         "platform": platform,
         "platform_name": platform_name,
         "videos": videos,
@@ -217,17 +391,21 @@ def comments_run(payload: dict, on_progress=None, on_log=None,
                     f"导出 {exported_total} 条"
                     + ("（可在「产物浏览」查看）" if files else "")),
         "note": "抓取依赖登录态与网络；长图与原始数据写入评论区导出目录。",
-    }
+    }, controls=(('platform',), ('total',), ('exported',),
+                 ('videos', '*', 'id'), ('videos', '*', 'total'),
+                 ('videos', '*', 'exported'), ('videos', '*', 'images'),
+                 ('files', '*', 'video'), ('files', '*', 'dir'),
+                 ('files', '*', 'items', '*')))
 
 
 def douyin_emoji_fetch(payload: dict, *, workflow) -> dict:
     """Thin L2 delegation; the L3 owner retains trusted URLs and identity."""
-    return workflow.fetch(payload)
+    return _emoji_response(workflow.fetch(payload))
 
 
 def douyin_emoji_download(payload: dict, *, workflow, submit) -> dict:
     """Download the selected server snapshot; never refetch from room input."""
-    return workflow.start_download(payload, submit=submit)
+    return _emoji_response(workflow.start_download(payload, submit=submit))
 
 
 def _filter_desc(keyword, user, image_mode, min_likes, sort_by) -> str:
@@ -254,10 +432,11 @@ def wechat_run(payload: dict, on_progress=None, on_log=None,
                if str(f) in _WECHAT_FORMATS]
     result = wechat_library.export_links(
         str(payload.get("text") or ""), formats,
-        on_progress=on_progress, on_log=on_log, is_cancelled=is_cancelled)
+        on_progress=_public_progress(on_progress), on_log=_public_log(on_log),
+        is_cancelled=is_cancelled)
     if result.get("cancelled"):
         raise CollectToolCancelled("任务已取消")
-    return {key: result[key] for key in ("ok", "failed", "summary")}
+    return _public_response({key: result[key] for key in ("ok", "failed", "summary")}, controls=(('ok',), ('failed',)))
 
 
 def _rel(path: Path, root: Path) -> str:
@@ -274,9 +453,9 @@ def _check_cancelled(is_cancelled) -> None:
 
 def _log(on_log, text) -> None:
     if on_log and text:
-        on_log(str(text))
+        _public_log(on_log)(str(text))
 
 
 def _progress(on_progress, done, total, text) -> None:
     if on_progress:
-        on_progress(done, total, text)
+        _public_progress(on_progress)(done, total, text)
