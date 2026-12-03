@@ -136,7 +136,8 @@ def image_validate(source, *, max_bytes=_DEFAULT_BYTES, max_pixels=40_000_000,
 
 def image_raster(source, *, max_bytes=_DEFAULT_BYTES, max_pixels=40_000_000,
                  max_side=8192, max_frames=128, max_total_pixels=80_000_000,
-                 side=2048, allowed_formats=None, timeout=10.0, check=None) -> dict:
+                 side=2048, allowed_formats=None, auto_orient=False,
+                 timeout=10.0, check=None) -> dict:
     """Return strict RGBA ``{width, height, stride, data}`` after all-frame checks.
 
     The default is a 2048-side preview. Explicit ``side=8192`` preserves source
@@ -148,7 +149,8 @@ def image_raster(source, *, max_bytes=_DEFAULT_BYTES, max_pixels=40_000_000,
     ``allowed_formats`` is a non-empty subset of the fixed Pillow format names;
     it is applied before opening compressed input in the worker.
     """
-    if type(side) is not int or not 0 < side <= MAX_GENERAL_RASTER_SIDE:
+    if (type(side) is not int or not 0 < side <= MAX_GENERAL_RASTER_SIDE
+            or type(auto_orient) is not bool):
         raise ImageSafetyError("input")
     formats = _formats(allowed_formats)
     data, remaining, checkpoint = _source(source, max_bytes, timeout, check)
@@ -156,7 +158,7 @@ def image_raster(source, *, max_bytes=_DEFAULT_BYTES, max_pixels=40_000_000,
     return raster_image(data, max_bytes=max_bytes, max_pixels=max_pixels, max_side=max_side,
         max_frames=max_frames, max_total_pixels=max_total_pixels, raster_side=side,
         raster_pixels=pixels, raster_bytes=pixels * 4, extended_formats=True,
-        allowed_formats=formats, timeout=remaining, check=checkpoint)
+        allowed_formats=formats, auto_orient=auto_orient, timeout=remaining, check=checkpoint)
 
 
 def image_metadata(source, *, max_bytes=_DEFAULT_BYTES, max_pixels=40_000_000,

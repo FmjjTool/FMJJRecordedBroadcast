@@ -9,12 +9,11 @@ L2：只负责交互与渲染，图片收集、缓存与相似度由 toolbox.ass
 from __future__ import annotations
 
 import os
-import stat
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QSize, Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QImageReader, QPixmap
+from PySide6.QtCore import QSize, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
     QLabel, QMessageBox, QProgressBar, QPushButton, QTableWidget,
@@ -23,6 +22,7 @@ from PySide6.QtWidgets import (
 
 from gui_qt import common, table_sort, theme
 from gui_qt.common import run_bg
+from gui_qt.safe_image import ImageSafetyError, image_qimage
 from toolbox import asset_image_search, image_embedding
 from toolbox.config_manager import load_convert_config, save_convert_config
 
@@ -31,80 +31,21 @@ _HF_REPO = "https://huggingface.co/Xenova/clip-vit-base-patch32/tree/main/onnx"
 _HF_MIRROR = "https://hf-mirror.com/Xenova/clip-vit-base-patch32/tree/main/onnx"
 _IMAGE_MAX_BYTES = 32 * 1024 * 1024
 _IMAGE_MAX_PIXELS = 20_000_000
-_IMAGE_MAX_DIMENSION = 40_000
-_IMAGE_FORMATS = {"bmp", "gif", "jpeg", "jpg", "png", "webp"}
+_IMAGE_MAX_DIMENSION = 32_768
+_IMAGE_FORMATS = ("JPEG", "PNG", "GIF", "WEBP", "BMP")
 
 
-def _read_bounded_file(path: str) -> bytes:
-    """Read a stable, regular local image file within the decode byte budget."""
-    try:
-        source = Path(path)
-        info = source.lstat()
-    except (OSError, TypeError) as exc:
-        raise ValueError("图片文件不可用") from exc
-    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
-            or info.st_nlink != 1 or info.st_size <= 0
-            or info.st_size > _IMAGE_MAX_BYTES):
-        raise ValueError("图片文件超过大小限制")
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        descriptor = os.open(source, flags)
-    except OSError as exc:
-        raise ValueError("图片文件不可用") from exc
-    try:
-        opened = os.fstat(descriptor)
-        identity = (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns)
-        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
-                or identity != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-                or opened.st_size <= 0 or opened.st_size > _IMAGE_MAX_BYTES):
-            raise ValueError("图片文件已发生变化")
-        with os.fdopen(descriptor, "rb") as stream:
-            descriptor = -1
-            data = stream.read(_IMAGE_MAX_BYTES + 1)
-        after = source.lstat()
-        if ((after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != identity
-                or len(data) != opened.st_size):
-            raise ValueError("图片文件在读取期间发生变化")
-    except ValueError:
-        raise
-    except OSError as exc:
-        raise ValueError("图片文件不可用") from exc
-    finally:
-        if descriptor >= 0:
-            os.close(descriptor)
-    if not 0 < len(data) <= _IMAGE_MAX_BYTES:
-        raise ValueError("图片文件超过大小限制")
-    return data
-
-
-def _bounded_image(path: str, size: QSize | None = None):
-    """Decode a bounded local image; never fall back to an unbounded path read."""
-    data = _read_bounded_file(path)
-    buffer = QBuffer()
-    buffer.setData(QByteArray(data))
-    if not buffer.open(QIODevice.ReadOnly):
-        raise ValueError("图片读取失败")
-    reader = QImageReader(buffer)
-    try:
-        reader.setAutoTransform(True)
-        reader.setDecideFormatFromContent(True)
-        image_format = bytes(reader.format()).decode("ascii", "ignore").lower()
-        source = reader.size()
-        if (image_format not in _IMAGE_FORMATS or not source.isValid()
-                or source.width() <= 0 or source.height() <= 0
-                or source.width() > _IMAGE_MAX_DIMENSION
-                or source.height() > _IMAGE_MAX_DIMENSION
-                or source.width() * source.height() > _IMAGE_MAX_PIXELS):
-            raise ValueError("图片尺寸或格式超过限制")
-        if size is not None and (source.width() > size.width() or source.height() > size.height()):
-            scaled = source.scaled(size, Qt.KeepAspectRatio)
-            reader.setScaledSize(QSize(max(1, scaled.width()), max(1, scaled.height())))
-        image = reader.read()
-    finally:
-        buffer.close()
-    if (image.isNull() or image.width() <= 0 or image.height() <= 0
-            or image.width() * image.height() > _IMAGE_MAX_PIXELS):
-        raise ValueError("图片解码失败或尺寸超过限制")
+def _bounded_image(path: str, size: QSize, *, check=None):
+    """Decode one bounded local image in the owned worker and return RGBA."""
+    image = image_qimage(
+        path, max_bytes=_IMAGE_MAX_BYTES, max_pixels=_IMAGE_MAX_PIXELS,
+        max_side=_IMAGE_MAX_DIMENSION, max_frames=128, max_total_pixels=80_000_000,
+        side=max(size.width(), size.height()), allowed_formats=_IMAGE_FORMATS,
+        auto_orient=True, timeout=10.0, check=check)
+    if image.isNull():
+        raise ImageSafetyError("decode")
+    if image.width() > size.width() or image.height() > size.height():
+        return image.scaled(size, Qt.KeepAspectRatio, Qt.SmoothTransformation)
     return image
 
 
@@ -148,6 +89,15 @@ class ImageSearchDialog(QDialog):
         self._partial_count = 0
         self._partial_indexed = 0
         self._thumb_cache: dict[str, QPixmap | None] = {}
+        self._preview_generation = 0
+        self._preview_active_generation = None
+        self._preview_pending = False
+        self._preview_cancel: threading.Event | None = None
+        self._thumb_generation = 0
+        self._thumb_active_generation = None
+        self._thumb_pending = False
+        self._thumb_cancel: threading.Event | None = None
+        self._thumb_pending_paths: tuple[str, ...] = ()
         self._last_result_signature = None
 
         self._build_ui()
@@ -368,34 +318,136 @@ class ImageSearchDialog(QDialog):
         if Path(str(path)).suffix.lower() not in image_embedding.IMAGE_EXTS:
             QMessageBox.information(self, "格式不支持", "请选择 JPG / PNG / WebP / GIF / BMP 图片。")
             return
-        if not os.path.isfile(path):
-            QMessageBox.warning(self, "图片不存在", "选中的图片已不存在，请重新选择。")
-            return
         self._query_path = path
-        pixmap = self._scaled_pixmap(path, QSize(126, 126))
-        if pixmap is None:
-            self.preview.setText("无法预览")
-        else:
-            self.preview.setPixmap(pixmap)
+        self.preview.clear()
+        self.preview.setText("正在读取预览…")
         self.query_path_label.setText(path)
         self.query_path_label.setToolTip(path)
+        self._preview_generation += 1
+        if self._preview_pending:
+            if self._preview_cancel is not None:
+                self._preview_cancel.set()
+        else:
+            self._start_query_preview(self._preview_generation, path)
         self._sync_run_buttons()
 
-    def _thumb(self, path: str) -> QPixmap | None:
-        if path in self._thumb_cache:
-            return self._thumb_cache[path]
-        pixmap = self._scaled_pixmap(path, QSize(64, 40))
+    def _start_query_preview(self, generation: int, path: str) -> None:
+        if self._closed:
+            return
+        cancel = threading.Event()
+        self._preview_cancel = cancel
+        self._preview_pending = True
+        self._preview_active_generation = generation
+
+        def check():
+            if cancel.is_set():
+                raise ImageSafetyError("decode")
+
+        def work():
+            return _bounded_image(path, QSize(126, 126), check=check)
+
+        try:
+            thread = run_bg(work, self._finish_query_preview, owner=self._owner)
+        except Exception:
+            thread = None
+        if thread is None:
+            self._preview_pending = False
+            self._preview_cancel = None
+            self._preview_active_generation = None
+            if not self._closed and generation == self._preview_generation:
+                self.preview.setText("无法预览")
+            self._dispose_when_idle()
+
+    def _finish_query_preview(self, image, err) -> None:
+        generation = self._preview_active_generation
+        self._preview_pending = False
+        self._preview_active_generation = None
+        self._preview_cancel = None
+        if self._closed:
+            self._dispose_when_idle()
+            return
+        if generation != self._preview_generation:
+            self._start_query_preview(self._preview_generation, self._query_path)
+            return
+        if err or image is None or image.isNull():
+            self.preview.setText("无法预览")
+        else:
+            self.preview.setPixmap(QPixmap.fromImage(image))
+
+    def _queue_thumbnails(self, paths) -> None:
+        unique = tuple(dict.fromkeys(path for path in paths if path))
+        self._thumb_generation += 1
+        self._thumb_pending_paths = unique
+        if self._thumb_pending:
+            if self._thumb_cancel is not None:
+                self._thumb_cancel.set()
+            return
+        self._start_thumbnail_batch(self._thumb_generation, unique)
+
+    def _start_thumbnail_batch(self, generation: int, paths: tuple[str, ...]) -> None:
+        if self._closed or not paths:
+            return
+        cancel = threading.Event()
+        self._thumb_cancel = cancel
+        self._thumb_pending = True
+        self._thumb_active_generation = generation
+
+        def check():
+            if cancel.is_set():
+                raise ImageSafetyError("decode")
+
+        def work():
+            images = []
+            for path in paths:
+                if cancel.is_set():
+                    break
+                try:
+                    image = _bounded_image(path, QSize(64, 40), check=check)
+                except Exception:
+                    if cancel.is_set():
+                        break
+                    image = None
+                images.append((path, image))
+            return images
+
+        try:
+            thread = run_bg(work, self._finish_thumbnail_batch, owner=self._owner)
+        except Exception:
+            thread = None
+        if thread is None:
+            self._thumb_pending = False
+            self._thumb_cancel = None
+            self._thumb_active_generation = None
+            self._dispose_when_idle()
+
+    def _finish_thumbnail_batch(self, images, err) -> None:
+        generation = self._thumb_active_generation
+        self._thumb_pending = False
+        self._thumb_active_generation = None
+        self._thumb_cancel = None
+        if self._closed:
+            self._dispose_when_idle()
+            return
+        if generation != self._thumb_generation:
+            self._start_thumbnail_batch(self._thumb_generation, self._thumb_pending_paths)
+            return
+        if err or not isinstance(images, list):
+            self._dispose_when_idle()
+            return
         if len(self._thumb_cache) > 300:
             self._thumb_cache.clear()
-        self._thumb_cache[path] = pixmap
-        return pixmap
-
-    @staticmethod
-    def _scaled_pixmap(path: str, size: QSize) -> QPixmap | None:
-        try:
-            return QPixmap.fromImage(_bounded_image(path, size))
-        except (OSError, ValueError, RuntimeError):
-            return None
+        for path, image in images:
+            pixmap = (QPixmap.fromImage(image)
+                      if image is not None and not image.isNull() else None)
+            self._thumb_cache[path] = pixmap
+        for row in range(self.table.rowCount()):
+            item = self.table.item(row, 3)
+            if item is None:
+                continue
+            path = item.data(Qt.UserRole)
+            pixmap = self._thumb_cache.get(path)
+            if pixmap is not None:
+                item.setIcon(pixmap)
 
     def dragEnterEvent(self, event) -> None:
         if self._dropped_image(event.mimeData()):
@@ -646,6 +698,7 @@ class ImageSearchDialog(QDialog):
         if signature == self._last_result_signature:
             return
         self._last_result_signature = signature
+        missing_thumbnails = []
         self.table.setRowCount(len(rows))
         for row, result in enumerate(rows):
             entry = result.get("entry") or {}
@@ -668,11 +721,15 @@ class ImageSearchDialog(QDialog):
             image_path = str(result.get("image") or "")
             image_item = QTableWidgetItem(os.path.basename(image_path))
             image_item.setToolTip(image_path)
-            pixmap = self._thumb(image_path)
+            image_item.setData(Qt.UserRole, image_path)
+            pixmap = self._thumb_cache.get(image_path)
             if pixmap is not None:
                 image_item.setIcon(pixmap)
+            elif image_path and image_path not in self._thumb_cache:
+                missing_thumbnails.append(image_path)
             self.table.setItem(row, 3, image_item)
         self._sorter.reapply()
+        self._queue_thumbnails(missing_thumbnails)
 
     def _open_row(self, row: int, _column: int) -> None:
         item = self.table.item(row, 0)
@@ -690,6 +747,10 @@ class ImageSearchDialog(QDialog):
         self._closed = True
         self._cancel.set()
         self._index_cancel.set()
+        if self._preview_cancel is not None:
+            self._preview_cancel.set()
+        if self._thumb_cancel is not None:
+            self._thumb_cancel.set()
         self._entries = ()
         self._entries_provider = None
         self._open_detail = None
@@ -701,5 +762,6 @@ class ImageSearchDialog(QDialog):
 
     def _dispose_when_idle(self):
         # worker/已排队的回调可能还持有此对象，先等正常取消收尾再销毁 Qt 子树。
-        if self._closed and not self._running and not self._indexing:
+        if (self._closed and not self._running and not self._indexing
+                and not self._preview_pending and not self._thumb_pending):
             self.deleteLater()

@@ -131,14 +131,15 @@ def _request_policy(value):
             raise ImageProbeError("input")
         return dict(value)
     extra = {"operation", "raster_side", "raster_pixels", "raster_bytes"}
-    if "extended_formats" in value:
-        extra.add("extended_formats")
-        if type(value["extended_formats"]) is not bool:
-            raise ImageProbeError("input")
+    for flag in ("extended_formats", "auto_orient"):
+        if flag in value:
+            extra.add(flag)
+            if type(value[flag]) is not bool:
+                raise ImageProbeError("input")
     extended = value.get("extended_formats", False)
     source = _policy({key: val for key, val in value.items() if key not in extra})
     if (set(value) != set(source) | extra or value["operation"] != "raster"
-            or any(type(value[key]) is not int for key in extra - {"operation", "extended_formats"})
+            or any(type(value[key]) is not int for key in extra - {"operation", "extended_formats", "auto_orient"})
             or not 0 < value["raster_side"] <= (MAX_GENERAL_RASTER_SIDE if extended else MAX_RASTER_SIDE)
             or not 0 < value["raster_pixels"] <= (MAX_GENERAL_RASTER_PIXELS if extended else MAX_RASTER_PIXELS)
             or not 4 <= value["raster_bytes"] <= (MAX_GENERAL_RASTER_BYTES if extended else MAX_RASTER_BYTES)):
@@ -164,17 +165,26 @@ def validate_raster(value, *, extended=False):
 
 
 def _decode_raster(data, policy):
-    from PIL import Image
+    from PIL import Image, ImageOps
     formats = _FORMATS
     if policy.get("extended_formats", False):
         _register_heif(data)
         formats = _GENERAL_FORMATS
     formats = _allowed_formats(policy, formats)
     source = _decode_bytes(data, policy, formats)
-    with Image.open(io.BytesIO(data), formats=tuple(formats)) as image:
-        image.seek(0)
-        # The allocation from compressed input remains inside the owned Job.
-        image = image.convert("RGBA")
+    with Image.open(io.BytesIO(data), formats=tuple(formats)) as source_image:
+        source_image.seek(0)
+        # EXIF auto-orientation is opt-in to preserve each existing caller's behavior.
+        oriented = (ImageOps.exif_transpose(source_image)
+                    if policy.get("auto_orient", False) else source_image)
+        try:
+            if oriented is not source_image:
+                source = {**source, "width": oriented.width, "height": oriented.height}
+            # The allocation from compressed input remains inside the owned Job.
+            image = oriented.convert("RGBA")
+        finally:
+            if oriented is not source_image:
+                oriented.close()
         side = policy["raster_side"]
         pixels = min(policy["raster_pixels"], policy["raster_bytes"] // 4)
         width, height = image.size
@@ -674,8 +684,9 @@ def _raster_result(data, policy):
     raster = header["raster"]
     if (type(raster) is not dict
             or set(raster) != {"width", "height", "stride", "length", "mode"}
-            or any(type(raster[key]) is not int for key in ("width", "height", "stride", "length"))
-            or raster["mode"] != "RGBA"
+            or any(type(raster[key]) is not int for key in ("width", "height", "stride", "length"))):
+        raise ImageProbeError("protocol")
+    if (raster["mode"] != "RGBA"
             or not 0 < raster["width"] <= min(source["width"], policy["raster_side"])
             or not 0 < raster["height"] <= min(source["height"], policy["raster_side"])
             or raster["width"] * raster["height"] > policy["raster_pixels"]
@@ -924,6 +935,7 @@ def raster_image(data: bytes, *, max_bytes=32 * 1024 * 1024, max_pixels=50_000_0
                  max_side=32768, max_frames=256, max_total_pixels=200_000_000,
                  raster_side=MAX_RASTER_SIDE, raster_pixels=MAX_RASTER_PIXELS,
                  raster_bytes=MAX_RASTER_BYTES, extended_formats=False, allowed_formats=None,
+                 auto_orient=False,
                  timeout=10.0, check=None) -> dict:
     """Return bounded fixed-layout RGBA, never a compressed image for Qt."""
     if type(data) is not bytes or not data:
@@ -934,8 +946,12 @@ def raster_image(data: bytes, *, max_bytes=32 * 1024 * 1024, max_pixels=50_000_0
         "raster_side": raster_side, "raster_pixels": raster_pixels, "raster_bytes": raster_bytes}
     if type(extended_formats) is not bool:
         raise ImageProbeError("input")
+    if type(auto_orient) is not bool:
+        raise ImageProbeError("input")
     if extended_formats:
         request["extended_formats"] = True
+    if auto_orient:
+        request["auto_orient"] = True
     if allowed_formats is not None:
         request["allowed_formats"] = list(allowed_formats) if type(allowed_formats) in (list, tuple) else allowed_formats
     policy = _request_policy(request)
