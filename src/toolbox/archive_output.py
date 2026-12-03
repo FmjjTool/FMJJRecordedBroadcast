@@ -14,6 +14,7 @@ import ctypes
 import hashlib
 import os
 from pathlib import Path
+import threading
 import uuid
 
 from archive_safety import ArchiveSafetyError
@@ -22,6 +23,21 @@ from .recording_cover_storage import (WindowsDirectoryGuard, _UnicodeString,
 from .recording_sidecar_output import ReadOnlyRecordingDirectory, _SidecarApi
 
 _RETAINED = []
+_BLOCKED = threading.Event()
+
+
+def ensure_archive_output_available():
+    if _BLOCKED.is_set():
+        raise ArchiveSafetyError()
+
+
+def _retain(owner, resource=None):
+    owner.cleanup_ok = False
+    _BLOCKED.set()
+    if resource is not None and not any(item is resource for item in owner._archive_retained):
+        owner._archive_retained.append(resource)
+    if not any(item is owner for item in _RETAINED):
+        _RETAINED.append(owner)
 
 
 def _handle_digest(api, handle, stamp, check):
@@ -66,6 +82,136 @@ class _ArchiveApi(_SidecarApi):
         return handle.value
 
 
+class _ArchiveLifecycle:
+    def _init_archive_lifecycle(self):
+        self._archive_lock = threading.RLock()
+        self._close_started = self._close_ok = False
+        self._archive_retained = []
+        self._readers, self._reader_entries = [], {}
+        self._lease = None
+
+    def _check_open(self, *, lease=None):
+        ensure_archive_output_available()
+        if (not self._opened or self._closed or not self.cleanup_ok
+                or not self._handles or self._lease is not lease):
+            raise ArchiveSafetyError()
+
+    def _dispose(self, key, entry, *, delete=True):
+        with self._archive_lock:
+            if entry.get('_dispose_started'):
+                return entry['_dispose_ok']
+            if not self.cleanup_ok or self._files.get(key) is not entry:
+                _retain(self, entry)
+                return False
+            # Cache failure before native IO. An unknown disposition or close
+            # is never retried, even by a suspended stage's finally block.
+            entry['_dispose_started'], entry['_dispose_ok'] = True, False
+            try:
+                if delete and not entry['published'] and not entry['delete_marked']:
+                    self._api.delete(entry['handle'])
+                    entry['delete_marked'] = True
+                self._api.close(entry['handle'])
+                if self._files.get(key) is not entry:
+                    raise ArchiveSafetyError()
+                del self._files[key]
+                entry['_dispose_ok'] = True
+                return True
+            except BaseException:
+                _retain(self, entry)
+                return False
+
+    def _register_reader(self, handle):
+        entry = {'handle': handle, 'close_started': False, 'close_ok': False}
+        if handle in self._reader_entries or handle in self._readers:
+            _retain(self, entry)
+            raise ArchiveSafetyError()
+        self._readers.append(handle)
+        self._reader_entries[handle] = entry
+        return entry
+
+    def _check_reader_capability(self, entry):
+        handle = entry['handle']
+        if (self._reader_entries.get(handle) is not entry
+                or handle not in self._readers or entry['close_started']):
+            _retain(self, entry)
+            raise ArchiveSafetyError()
+        return handle
+
+    def _check_reader(self, entry, stamp, check, *, lease=None):
+        check()
+        self._check_open(lease=lease)
+        handle = self._check_reader_capability(entry)
+        self._check_directory(self._handles[-1])
+        if self._api.file_info(handle) != stamp:
+            _retain(self, entry)
+            raise ArchiveSafetyError()
+
+    def _close_reader(self, handle, entry=None):
+        with self._archive_lock:
+            entry = self._reader_entries.get(handle) if entry is None else entry
+            if entry is not None and entry['close_started']:
+                return entry['close_ok']
+            if (not self.cleanup_ok or entry is None
+                    or self._reader_entries.get(handle) is not entry
+                    or handle not in self._readers):
+                _retain(self, entry)
+                return False
+            entry['close_started'] = True
+            try:
+                self._api.close(handle)
+                del self._reader_entries[handle]
+                self._readers.remove(handle)
+                entry['close_ok'] = True
+                return True
+            except BaseException:
+                _retain(self, entry)
+                return False
+
+    def _close_pins(self):
+        while self._handles:
+            try:
+                self._api.close(self._handles[-1])
+                self._handles.pop()
+            except BaseException:
+                _retain(self)
+                return False
+        return True
+
+
+class _ArchiveReadOnlyDirectory(_ArchiveLifecycle, ReadOnlyRecordingDirectory):
+    """Archive-only pin; unknown child close freezes every ancestor."""
+    def __init__(self, path, *, create=False):
+        super().__init__(path, create=create)
+        self._init_archive_lifecycle()
+
+    def open(self):
+        with self._archive_lock:
+            ensure_archive_output_available()
+            return super().open()
+
+    def close(self):
+        with self._archive_lock:
+            if self._close_started:
+                return self._close_ok
+            self._close_started = True
+            self._closed, self._opened = True, False
+            try:
+                if not self.cleanup_ok:
+                    return False
+                for key, entry in list(self._files.items()):
+                    if not self._dispose(key, entry):
+                        return False
+                for handle in list(getattr(self._api, 'files', ())):
+                    self._api.close(handle)
+                self._close_ok = self._close_pins()
+                return self._close_ok
+            except BaseException:
+                return False
+            finally:
+                if not self._close_ok:
+                    _retain(self)
+
+
 class _Stage:
     def __init__(self, directory, leaf, max_bytes, check):
         if type(max_bytes) is not int or not 0 < max_bytes <= 16 * 1024**3 or not callable(check):
@@ -77,6 +223,7 @@ class _Stage:
         self.written_digest = hashlib.sha256()
         self.key = directory._leaf(str(self.path))[1]
         check()
+        self._check_owner()
         handle = directory._api.relative(directory._handles[-1], leaf, create=True)
         self.entry = {'handle': handle, 'published': False, 'delete_marked': False}
         directory._files[self.key] = self.entry
@@ -90,205 +237,235 @@ class _Stage:
     def seek(self, *args):
         raise OSError('forward-only archive output')
 
-    def _check(self):
+    def _check_owner(self):
+        self.directory._check_open()
+
+    def _check(self, reader_entry=None, reader_stamp=None):
         self.check()
-        self.directory._check_directory(self.directory._handles[-1])
-        if self.key not in self.directory._files or self.entry['published']:
+        self._check_owner()
+        directory = self.directory
+        if (directory._files.get(self.key) is not self.entry
+                or self.entry['published']):
+            _retain(directory, self.entry)
             raise ArchiveSafetyError()
-        if self.directory._api.file_info(self.entry['handle']) != (self.identity, self.position):
+        if reader_entry is not None:
+            directory._check_reader_capability(reader_entry)
+        directory._check_directory(directory._handles[-1])
+        if directory._api.file_info(self.entry['handle']) != (self.identity, self.position):
+            _retain(directory, self.entry)
+            raise ArchiveSafetyError()
+        if (reader_entry is not None and
+                directory._api.file_info(reader_entry['handle']) != reader_stamp):
+            _retain(directory, reader_entry)
             raise ArchiveSafetyError()
 
     def write(self, data):
-        self._check()
-        view = memoryview(data).cast('B')
-        size = len(view)
-        if self.position + size > self.limit:
-            raise ArchiveSafetyError()
-        while view:
+        with self.directory._archive_lock:
             self._check()
-            self.directory._api.seek(self.entry['handle'], self.position)
-            block = bytes(view[:65536])
-            written = self.directory._api.write(self.entry['handle'], block)
-            if not 0 < written <= len(block):
+            view = memoryview(data).cast('B')
+            size = len(view)
+            if self.position + size > self.limit:
                 raise ArchiveSafetyError()
-            self.written_digest.update(block[:written])
-            self.position += written
-            view = view[written:]
-        return size
+            while view:
+                self._check()
+                self.directory._api.seek(self.entry['handle'], self.position)
+                block = bytes(view[:65536])
+                written = self.directory._api.write(self.entry['handle'], block)
+                if not 0 < written <= len(block):
+                    raise ArchiveSafetyError()
+                self.written_digest.update(block[:written])
+                self.position += written
+                view = view[written:]
+            return size
 
     def flush(self):
-        self._check()
-        self.directory._api.flush(self.entry['handle'])
-        self._check()
+        with self.directory._archive_lock:
+            self._check()
+            self.directory._api.flush(self.entry['handle'])
+            self._check()
 
-    def _digest(self, handle, stamp):
-        return _handle_digest(self.directory._api, handle, stamp, self._check)
+    def _digest(self, handle, stamp, reader_entry=None, reader_stamp=None):
+        checkpoint = (self._check if reader_entry is None else
+                      lambda: self._check(reader_entry, reader_stamp))
+        return _handle_digest(self.directory._api, handle, stamp, checkpoint)
 
     def publish(self, name, *, reuse=False):
-        if not _valid_component(name) or name.casefold() == self.leaf.casefold():
-            raise ArchiveSafetyError()
-        self.flush()
-        if not self.position:
-            raise ArchiveSafetyError()
         directory, api = self.directory, self.directory._api
-        if reuse:
-            existing = None
-            try:
-                existing = api.relative(directory._handles[-1], name)
-            except OSError as error:
-                if getattr(error, 'winerror', None) not in {2, 3}:
-                    raise
-            if existing is not None:
-                directory._readers.append(existing)
+        with directory._archive_lock:
+            if not _valid_component(name) or name.casefold() == self.leaf.casefold():
+                raise ArchiveSafetyError()
+            self.flush()
+            if not self.position:
+                raise ArchiveSafetyError()
+            if reuse:
+                existing = None
                 try:
-                    stamp = api.file_info(existing)
-                    if (stamp[1] != self.position or
-                            self._digest(existing, stamp) != self._digest(self.entry['handle'], (self.identity, self.position))):
-                        raise ArchiveSafetyError()
-                finally:
-                    directory._close_reader(existing)
-                return Path(directory.path) / name
-        self._check()
-        api.rename(self.entry['handle'], directory._handles[-1], name)
-        self.entry['published'] = True
-        # Retain a publication on any close failure; never roll it back by path.
-        if not directory._dispose(self.key, self.entry):
-            raise ArchiveSafetyError()
-        return Path(directory.path) / name
+                    existing = api.relative(directory._handles[-1], name)
+                except OSError as error:
+                    if getattr(error, 'winerror', None) not in {2, 3}:
+                        raise
+                if existing is not None:
+                    reader_entry = directory._register_reader(existing)
+                    try:
+                        stamp = api.file_info(existing)
+                        if (stamp[1] != self.position or
+                                self._digest(existing, stamp, reader_entry, stamp) !=
+                                self._digest(self.entry['handle'], (self.identity, self.position), reader_entry, stamp)):
+                            raise ArchiveSafetyError()
+                    finally:
+                        if not directory._close_reader(existing, reader_entry):
+                            raise ArchiveSafetyError()
+                    return Path(directory.path) / name
+            self._check()
+            api.rename(self.entry['handle'], directory._handles[-1], name)
+            self.entry['published'] = True
+            # Retain a publication on any close failure; never delete it.
+            if not directory._dispose(self.key, self.entry):
+                raise ArchiveSafetyError()
+            return Path(directory.path) / name
 
 
     def publish_pinned(self, name, *, reuse=False):
         """Transfer this directory and a sealed publication to one consumer."""
         directory, api = self.directory, self.directory._api
-        if (directory._lease is not None or not _valid_component(name) or
-                name.casefold() == self.leaf.casefold()):
-            raise ArchiveSafetyError()
-        self.flush()
-        if not self.position:
-            raise ArchiveSafetyError()
-        reader = None
-        if reuse:
-            try:
+        with directory._archive_lock:
+            if (directory._lease is not None or not _valid_component(name) or
+                    name.casefold() == self.leaf.casefold()):
+                raise ArchiveSafetyError()
+            self.flush()
+            if not self.position:
+                raise ArchiveSafetyError()
+            reader = None
+            if reuse:
+                try:
+                    reader = api.relative(directory._handles[-1], name)
+                except OSError as error:
+                    if getattr(error, 'winerror', None) not in {2, 3}:
+                        raise
+            if reader is not None:
+                reader_entry = directory._register_reader(reader)
+                stamp = api.file_info(reader)
+                if (stamp[1] != self.position or
+                        self._digest(reader, stamp, reader_entry, stamp) != self.written_digest.digest()):
+                    raise ArchiveSafetyError()
+            else:
+                self._check()
+                api.rename(self.entry['handle'], directory._handles[-1], name)
+                self.entry['published'] = True
+                if not directory._dispose(self.key, self.entry):
+                    raise ArchiveSafetyError()
+                # The exclusive writer must close before a consumer reader.
                 reader = api.relative(directory._handles[-1], name)
-            except OSError as error:
-                if getattr(error, 'winerror', None) not in {2, 3}:
-                    raise
-        if reader is not None:
-            directory._readers.append(reader)
-            stamp = api.file_info(reader)
-            if (stamp[1] != self.position or
-                    self._digest(reader, stamp) != self.written_digest.digest()):
-                raise ArchiveSafetyError()
-        else:
-            self._check()
-            api.rename(self.entry['handle'], directory._handles[-1], name)
-            self.entry['published'] = True
-            if not directory._dispose(self.key, self.entry):
-                raise ArchiveSafetyError()
-            # The exclusive writer cannot share a Qt reader. Reopen relative
-            # to the still-pinned directory, then verify the exact written
-            # identity and digest before any consumer receives the capability.
-            reader = api.relative(directory._handles[-1], name)
-            directory._readers.append(reader)
-            stamp = (self.identity, self.position)
-            if (api.file_info(reader) != stamp or
-                    _handle_digest(api, reader, stamp, self.check) != self.written_digest.digest()):
-                raise ArchiveSafetyError()
-        self.check()
-        owner = ArchivePublishedFile(directory, Path(directory.path) / name, reader, stamp)
-        directory._lease = owner
-        return owner
+                reader_entry = directory._register_reader(reader)
+                stamp = (self.identity, self.position)
+                checkpoint = lambda: directory._check_reader(reader_entry, stamp, self.check)
+                if (api.file_info(reader) != stamp or
+                        _handle_digest(api, reader, stamp, checkpoint) != self.written_digest.digest()):
+                    raise ArchiveSafetyError()
+            directory._check_reader(reader_entry, stamp, self.check)
+            owner = ArchivePublishedFile(directory, Path(directory.path) / name, reader_entry, stamp)
+            directory._lease = owner
+            return owner
 
 
 class ArchivePublishedFile:
     """Permanent derived output; retains all pins until its consumer closes."""
-    def __init__(self, directory, path, reader, stamp):
+    def __init__(self, directory, path, reader_entry, stamp):
         self.directory, self.path = directory, path
-        self._reader, self._stamp = reader, stamp
+        self._reader_entry, self._stamp = reader_entry, stamp
+        self._reader = reader_entry['handle']
         self._closed = False
+        self._close_started = self._close_ok = False
 
     def check(self):
         directory = self.directory
-        if (self._closed or not directory._opened or directory._closed or
-                not directory.cleanup_ok or self._reader not in directory._readers or
-                directory._api.file_info(self._reader) != self._stamp):
-            raise ArchiveSafetyError()
-        directory._check_directory(directory._handles[-1])
+        with directory._archive_lock:
+            if self._closed:
+                raise ArchiveSafetyError()
+            directory._check_reader(self._reader_entry, self._stamp, lambda: None, lease=self)
 
     def close(self):
-        self._closed = True
-        ok = self.directory.close() is True
-        if not ok and not any(item is self for item in _RETAINED):
-            _RETAINED.append(self)
-        return ok
+        with self.directory._archive_lock:
+            if self._close_started:
+                return self._close_ok
+            self._close_started, self._closed = True, True
+            self._close_ok = self.directory.close() is True
+            if not self._close_ok and not any(item is self for item in _RETAINED):
+                _RETAINED.append(self)
+            return self._close_ok
 
 
-class ArchiveOutputDirectory(WindowsDirectoryGuard):
+class ArchiveOutputDirectory(_ArchiveLifecycle, WindowsDirectoryGuard):
     def __init__(self, path, *, create=False):
         super().__init__(os.fspath(path))
         self.create = create
-        self._readers = []
-        self._lease = None
+        self._init_archive_lifecycle()
+        self._creator = None
 
     def open(self):
-        if self._opened or self._closed:
-            return False
-        expected = None
-        # Creation's narrower pin conflicts with an existing output owner.
-        # This is only a creation hint: the same relative no-reparse walk below
-        # remains mandatory for every existing directory and race outcome.
-        if self.create and not os.path.isdir(self.path):
-            creator = ReadOnlyRecordingDirectory(self.path, create=True)
-            if not creator.open():
-                raise ArchiveSafetyError()
-            expected = creator.identity
-            if not creator.close():
-                raise ArchiveSafetyError()
-        if not super().open():
-            return False
-        try:
-            self._api = _ArchiveApi()
-            if self._api._drive_type(self.path[:2] + chr(92)) != 3 or (expected is not None and self.identity != expected):
-                raise ArchiveSafetyError()
-            return True
-        except BaseException:
-            self.close()
-            raise
-
-    def _close_reader(self, handle):
-        try:
-            self._api.close(handle)
-            self._readers.remove(handle)
-        except BaseException:
-            self.cleanup_ok = False
-            raise
+        with self._archive_lock:
+            ensure_archive_output_available()
+            if self._opened or self._closed:
+                return False
+            expected = None
+            # Creation is only a hint; every existing directory and race
+            # outcome must still pass the relative no-reparse walk below.
+            if self.create and not os.path.isdir(self.path):
+                creator = self._creator = _ArchiveReadOnlyDirectory(self.path, create=True)
+                if not creator.open():
+                    if not creator.cleanup_ok:
+                        _retain(self, creator)
+                    raise ArchiveSafetyError()
+                expected = creator.identity
+                if not creator.close():
+                    _retain(self, creator)
+                    raise ArchiveSafetyError()
+                self._creator = None
+            if not super().open():
+                return False
+            try:
+                self._api = _ArchiveApi()
+                if self._api._drive_type(self.path[:2] + chr(92)) != 3 or (expected is not None and self.identity != expected):
+                    raise ArchiveSafetyError()
+                return True
+            except BaseException:
+                self.close()
+                raise
 
     @contextmanager
     def stage(self, max_bytes, *, check):
-        if not self._opened or self._closed or self._lease is not None:
-            raise ArchiveSafetyError()
-        staged = _Stage(self, '.archive-' + uuid.uuid4().hex + '.part', max_bytes, check)
+        with self._archive_lock:
+            self._check_open()
+            staged = _Stage(self, '.archive-' + uuid.uuid4().hex + '.part', max_bytes, check)
         try:
             yield staged
         finally:
-            entry = self._files.get(staged.key)
-            if entry is not None and not self._dispose(staged.key, entry):
-                raise ArchiveSafetyError()
+            with self._archive_lock:
+                if not self._dispose(staged.key, staged.entry):
+                    raise ArchiveSafetyError()
 
     def close(self):
-        self._closed, self._opened = True, False
-        for handle in list(self._readers):
+        with self._archive_lock:
+            if self._close_started:
+                return self._close_ok
+            self._close_started = True
+            self._closed, self._opened = True, False
             try:
-                self._close_reader(handle)
+                if not self.cleanup_ok:
+                    return False
+                for handle in list(self._readers):
+                    if not self._close_reader(handle):
+                        return False
+                for key, entry in list(self._files.items()):
+                    if not self._dispose(key, entry):
+                        return False
+                self._close_ok = self._close_pins()
+                return self._close_ok
             except BaseException:
-                self.cleanup_ok = False
-        for key, entry in list(self._files.items()):
-            self._dispose(key, entry)
-        # A failed child close retains its ancestor capabilities for retry.
-        ok = False if self._readers or self._files else super().close()
-        if not ok and not any(item is self for item in _RETAINED):
-            _RETAINED.append(self)
-        return ok
+                return False
+            finally:
+                if not self._close_ok:
+                    _retain(self)
 
 
 @contextmanager
@@ -303,124 +480,150 @@ def archive_output_directory(path, *, create=False):
             raise ArchiveSafetyError()
 
 
-class ArchiveTemporaryDirectory(WindowsDirectoryGuard):
+class ArchiveTemporaryDirectory(_ArchiveLifecycle, WindowsDirectoryGuard):
     """One disposable file, pinned for reading; close never recursively deletes."""
     def __init__(self, parent):
-        self.parent = ReadOnlyRecordingDirectory(os.fspath(parent))
+        self.parent = _ArchiveReadOnlyDirectory(os.fspath(parent))
         self.leaf = 'replay_' + uuid.uuid4().hex
         super().__init__(str(Path(parent) / self.leaf))
+        self._init_archive_lifecycle()
         self._reader = self._owned = None
+        self._reader_entry = self._writer_active = None
+        self._directory_created = False
         self._cleanup_handles = []
+        self._cleanup_entries = {}
+
+    def _check_open(self, *, lease=None):
+        parent = self.parent
+        if (not parent._opened or parent._closed or not parent.cleanup_ok
+                or not parent._handles):
+            _retain(self, parent)
+            raise ArchiveSafetyError()
+        super()._check_open(lease=lease)
+
+    def _register_cleanup_handle(self, handle):
+        self._cleanup_handles.append(handle)
+        self._cleanup_entries[handle] = {'close_started': False, 'close_ok': False}
 
     def _close_cleanup_handle(self, handle):
+        entry = self._cleanup_entries[handle]
+        if entry['close_started']:
+            return entry['close_ok']
+        entry['close_started'] = True
         try:
             self._api.close(handle)
             self._cleanup_handles.remove(handle)
-        except BaseException:
-            self.cleanup_ok = False
-
-    def open(self):
-        if self._opened or self._closed:
-            return False
-        try:
-            if not self.parent.open():
-                raise ArchiveSafetyError()
-            self._api = _ArchiveApi()
-            handle = self._api.relative(self.parent._handles[-1], self.leaf, create=True, directory=True)
-            self._handles.append(handle)
-            self._check_directory(handle)
-            self.identity = self._api.identity(handle)
-            self._opened = True
+            del self._cleanup_entries[handle]
+            entry['close_ok'] = True
             return True
         except BaseException:
-            self.close()
-            raise
+            _retain(self, entry)
+            return False
+
+    def open(self):
+        with self._archive_lock:
+            ensure_archive_output_available()
+            if self._opened or self._closed:
+                return False
+            try:
+                if not self.parent.open():
+                    raise ArchiveSafetyError()
+                self._api = _ArchiveApi()
+                handle = self._api.relative(self.parent._handles[-1], self.leaf, create=True, directory=True)
+                self._handles.append(handle)
+                self._directory_created = True
+                self._check_directory(handle)
+                self.identity = self._api.identity(handle)
+                self._opened = True
+                return True
+            except BaseException:
+                self.close()
+                raise
 
     @contextmanager
     def writer(self, name, max_bytes, *, check):
-        if not self._opened or self._closed or self._owned is not None:
-            raise ArchiveSafetyError()
-        staged = _Stage(self, name, max_bytes, check)
-        self._owned = (name, staged.identity, 0)
-        yield staged
-        staged.flush()
-        self._owned = (name, staged.identity, staged.position)
+        with self._archive_lock:
+            self._check_open()
+            if self._owned is not None or self._writer_active is not None:
+                raise ArchiveSafetyError()
+            reservation = self._writer_active = object()
         try:
-            self._api.close(staged.entry['handle'])
-        except BaseException:
-            self.cleanup_ok = False
-            raise
-        del self._files[staged.key]
-        self._reader = self._api.relative(self._handles[-1], name)
-        stamp = (staged.identity, staged.position)
-        if (self._api.file_info(self._reader) != stamp or
-                _handle_digest(self._api, self._reader, stamp, check) != staged.written_digest.digest()):
-            raise ArchiveSafetyError()
-        check()
+            with self._archive_lock:
+                staged = _Stage(self, name, max_bytes, check)
+                self._owned = (name, staged.identity, 0)
+            yield staged
+            with self._archive_lock:
+                staged.flush()
+                self._owned = (name, staged.identity, staged.position)
+                if not self._dispose(staged.key, staged.entry, delete=False):
+                    raise ArchiveSafetyError()
+                self._reader = self._api.relative(self._handles[-1], name)
+                self._reader_entry = self._register_reader(self._reader)
+                stamp = (staged.identity, staged.position)
+                checkpoint = lambda: self._check_reader(self._reader_entry, stamp, check)
+                if (self._api.file_info(self._reader) != stamp or
+                        _handle_digest(self._api, self._reader, stamp, checkpoint) != staged.written_digest.digest()):
+                    raise ArchiveSafetyError()
+                checkpoint()
+        finally:
+            with self._archive_lock:
+                if self._writer_active is reservation:
+                    self._writer_active = None
 
     def close(self):
-        self._closed, self._opened = True, False
-        for handle in list(self._cleanup_handles):
-            self._close_cleanup_handle(handle)
-        for key, entry in list(self._files.items()):
-            if self._dispose(key, entry):
-                self._owned = None
-        if self._reader is not None:
+        with self._archive_lock:
+            if self._close_started:
+                return self._close_ok
+            self._close_started = True
+            self._closed, self._opened = True, False
             try:
-                self._api.close(self._reader)
-                self._reader = None
+                if (not self.cleanup_ok or not self.parent.cleanup_ok
+                        or (self._directory_created and (self.identity is None
+                            or not self.parent._opened or self.parent._closed
+                            or not self.parent._handles))):
+                    return False
+                for key, entry in list(self._files.items()):
+                    if not self._dispose(key, entry):
+                        return False
+                    self._owned = None
+                if self._reader is not None:
+                    if not self._close_reader(self._reader, self._reader_entry):
+                        return False
+                    self._reader = self._reader_entry = None
+                if self._owned is not None:
+                    if not self._handles or self._files:
+                        return False
+                    name, identity, size = self._owned
+                    handle = self._api.relative(self._handles[-1], name, delete=True)
+                    self._register_cleanup_handle(handle)
+                    if self._api.file_info(handle) != (identity, size):
+                        raise ArchiveSafetyError()
+                    self._api.delete(handle)
+                    self._owned = None
+                    if not self._close_cleanup_handle(handle):
+                        return False
+                if not self._close_pins():
+                    return False
+                if self.identity is not None:
+                    if not self.parent._handles:
+                        return False
+                    handle = self._api.relative(self.parent._handles[-1], self.leaf, directory=True, delete=True)
+                    self._register_cleanup_handle(handle)
+                    self._check_directory(handle)
+                    if self._api.identity(handle) != self.identity:
+                        raise ArchiveSafetyError()
+                    self._api.delete(handle)
+                    self.identity, self._directory_created = None, False
+                    if not self._close_cleanup_handle(handle):
+                        return False
+                if self._cleanup_handles or self._files or self._readers:
+                    return False
+                if not self.parent.close():
+                    return False
+                self._close_ok = True
+                return True
             except BaseException:
-                self.cleanup_ok = False
-        if self._owned is not None and self._reader is None and self._handles and not self._files:
-            handle = None
-            try:
-                name, identity, size = self._owned
-                handle = self._api.relative(self._handles[-1], name, delete=True)
-                self._cleanup_handles.append(handle)
-                if self._api.file_info(handle) != (identity, size):
-                    raise ArchiveSafetyError()
-                self._api.delete(handle)
-                self._owned = None
-            except BaseException:
-                self.cleanup_ok = False
+                return False
             finally:
-                if handle is not None:
-                    self._close_cleanup_handle(handle)
-        for handle in list(self._cleanup_handles):
-            self._close_cleanup_handle(handle)
-        # A failed child close must retain the ancestor capabilities needed
-        # to finish that child's cleanup on a later call. Failure stays sticky.
-        while (self._handles and not self._files and self._reader is None and
-               self._owned is None and not self._cleanup_handles):
-            try:
-                self._api.close(self._handles[-1])
-                self._handles.pop()
-            except BaseException:
-                self.cleanup_ok = False
-                break
-        if self.identity is not None and not self._handles and self.parent._handles:
-            handle = None
-            try:
-                handle = self._api.relative(self.parent._handles[-1], self.leaf, directory=True, delete=True)
-                self._cleanup_handles.append(handle)
-                self._check_directory(handle)
-                if self._api.identity(handle) != self.identity:
-                    raise ArchiveSafetyError()
-                self._api.delete(handle)
-                self.identity = None
-            except BaseException:
-                self.cleanup_ok = False
-            finally:
-                if handle is not None:
-                    self._close_cleanup_handle(handle)
-        for handle in list(self._cleanup_handles):
-            self._close_cleanup_handle(handle)
-        if (self.identity is None and not self._handles and not self._files and
-                self._reader is None and not self._cleanup_handles):
-            if not self.parent.close():
-                self.cleanup_ok = False
-        ok = (self.cleanup_ok and not self._files and not self._handles and
-              not self._cleanup_handles and self._reader is None and self.identity is None)
-        if not ok and not any(item is self for item in _RETAINED):
-            _RETAINED.append(self)
-        return ok
+                if not self._close_ok:
+                    _retain(self)

@@ -102,9 +102,9 @@ def _retain_archive_resources(*owners):
 
 def _archive_return_gate(check):
     with _EXECUTION_GATE:
+        _ensure_execution_available()
         check()
-        if _EXECUTION_BLOCKED.is_set() or _EXTRACTION_BLOCKED.is_set():
-            raise SevenZipError('归档资源收尾不明，已阻止后续操作')
+        _ensure_execution_available()
 
 
 def _close_archive_resources(output, work, guards=()):
@@ -163,13 +163,16 @@ def _is_usable(exe: Path) -> bool:
 
 
 def _ensure_execution_available():
-    from .sevenzip_runtime import ensure_available, SevenZipRuntimeError
     with _EXECUTION_GATE:
         if _EXECUTION_BLOCKED.is_set() or _EXTRACTION_BLOCKED.is_set():
             raise SevenZipError('7-Zip 上次执行收尾不明，请重启程序后检查')
+        from archive_safety import ArchiveSafetyError
+        from .archive_output import ensure_archive_output_available
+        from .sevenzip_runtime import ensure_available, SevenZipRuntimeError
         try:
+            ensure_archive_output_available()
             ensure_available()
-        except SevenZipRuntimeError as exc:
+        except (ArchiveSafetyError, SevenZipRuntimeError) as exc:
             raise SevenZipError(str(exc)) from None
 
 
@@ -820,9 +823,8 @@ class _ExtractionFile:
 class _ExtractionTree:
     """Relative FILE_CREATE tree; cleanup never enumerates or recursively deletes."""
     def __init__(self, parent, leaf, limit, check, *, existing=False):
-        from .archive_output import _ArchiveApi
-        from .recording_sidecar_output import ReadOnlyRecordingDirectory
-        self.parent = ReadOnlyRecordingDirectory(os.fspath(parent))
+        from .archive_output import _ArchiveApi, _ArchiveReadOnlyDirectory
+        self.parent = _ArchiveReadOnlyDirectory(os.fspath(parent))
         self.path, self.leaf = Path(parent) / leaf, leaf
         self.limit, self.checkpoint = limit, check
         self.existing = existing
@@ -962,9 +964,9 @@ def extract(archive, out_dir, password=None, on_progress=None,
     deadline = time.monotonic() + OPERATION_TIMEOUT
     work = output = None
     def check():
-        _remaining(deadline, stop_event)
+        _archive_return_gate(lambda: _remaining(deadline, stop_event))
     try:
-        _archive_return_gate(check)
+        check()
         source = _safe_path(archive)
         out = Path(out_dir).absolute()
         _relative(out.name)
@@ -1035,9 +1037,9 @@ def extract(archive, out_dir, password=None, on_progress=None,
     finally:
         if not _close_archive_resources(output, work):
             raise SevenZipError('解压文件收尾不明，已保留现场并阻止后续解压')
-    _archive_return_gate(check)
+    check()
     _progress(on_progress, 100, '完成')
-    _archive_return_gate(check)
+    check()
 
 
 def test_archive(archive, password=None):
@@ -1062,7 +1064,7 @@ def _level_args(fmt, level):
 def _snapshot_compress_inputs(items, root, work, guards, check):
     """Freeze selected files and directories; native ZIP sees only exact files."""
     from archive_safety import archive_input, safe_component
-    from .recording_sidecar_output import ReadOnlyRecordingDirectory
+    from .archive_output import _ArchiveReadOnlyDirectory
     import unicodedata
     pending = [(item, tuple(_relative(os.path.relpath(item, root)).parts), 0) for item in items]
     count, total, manifest_bytes = 0, 0, 0
@@ -1103,7 +1105,7 @@ def _snapshot_compress_inputs(items, root, work, guards, check):
             raise SevenZipError('压缩输入条目或层级超过安全上限')
         register(parts, directory)
         if directory:
-            guard = ReadOnlyRecordingDirectory(path)
+            guard = _ArchiveReadOnlyDirectory(path)
             guards.append(guard)
             if guard.open() is not True:
                 raise SevenZipError('无法建立压缩输入目录保护')
@@ -1445,9 +1447,9 @@ def compress(paths, out_file, fmt='7z', level=5, password=None, on_progress=None
     guards = []
     deadline = time.monotonic() + OPERATION_TIMEOUT
     def check():
-        _remaining(deadline, stop_event)
+        _archive_return_gate(lambda: _remaining(deadline, stop_event))
     try:
-        _archive_return_gate(check)
+        check()
         if _EXTRACTION_BLOCKED.is_set():
             raise SevenZipError('上次归档文件收尾不明，已阻止后续压缩')
         _password_input(password)
@@ -1537,9 +1539,9 @@ def compress(paths, out_file, fmt='7z', level=5, password=None, on_progress=None
     finally:
         if not _close_archive_resources(output, work, guards):
             raise SevenZipError('压缩文件收尾不明，已保留现场并阻止后续归档')
-    _archive_return_gate(check)
+    check()
     _progress(on_progress, 100, '完成')
-    _archive_return_gate(check)
+    check()
 
 
 def default_extract_dir(archive) -> Path:

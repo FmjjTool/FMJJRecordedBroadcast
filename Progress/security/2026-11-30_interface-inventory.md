@@ -610,3 +610,16 @@ I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为�
 - 旧桥test_25要求idle成功，与unknown新合同冲突，旧脚本未改未跑，旧fake的None未伪造True；desktop80属repair原生验收不改标。旧7z passed=False、六条后继、两次未知原生首错及留存例外保留；本批夹具/封存修正与失败证据详专项。
 - 前置12-03 11:18:00直连fetch成功，HEAD bb3e16e5、origin/main/基线733dc293，本地8/远端0；保留后续main/WIP/index，仅八路径自有内容本地提交。无push/安装/构建/改版/发布，无真实Cookie/配置/媒体/用户实例操作，证据留_smoking。
 - 7z输出/分卷安全owner、发布者/完整DLL、native硬抢占/全局OS额度、未知Popen创建证明及既有真实平台/CDN/长录制、完整GUI/Web/手机/公网/CLI/计划/frozen/其它OS仍缺，非原子/partial与历史失败不变。
+
+## SEC-13 现行补齐：归档单次收尾与返回门禁（2026-12-03）
+
+详见[本批专项](SEC-13_2026-12-01.md#2026-12-03-现行补齐归档-owner-单次收尾与返回门禁)。SEC-13仍[ ]，本批只改 archive_output/sevenzip 与三指南，不改标旧native/兼容/桥证据。
+
+- 四入口及每个返回检查点复核 execution/extraction/archive-output/runtime blocker、原取消/期限，外部 callback 前后再核；archive Event 只读且不反调 runtime。首错强 retain，后续新执行/成功回执被拒。
+- Output/Temporary/Published/acquisition 首次 close/dispose 缓存，成功才 True；失败停止兄弟/祖先、整组强保留，重复零 IO，不按整数 handle 去重。局部 archive pin 成功才 pop；共享 cover/file/sidecar 基类未改。关联 parent 失效拒绝 child IO，无关健康 owner 仍正常 close。
+- writer 预占防重入；stage finally 不误删 replacement；sealed-reader 与 reuse 的两遍 digest 在外部 callback 后复判 owner/entry/lease/stamp，reader ABA/关闭后不继续 native IO。
+- 同脚本 RED/GREEN：门禁7/51→51/51（557断言）、父链2/8→8/8（116断言）；archive 原stage19/47→47/47、生命周期5/32→32/32、亲缘2/7→7/7、reuse1/5→5/5；消费者后继12/12。组间重叠不相加。原46案486断言及stage47断言AST不变，全部纯 fake raw 边界，未验真实 native/7z/Qt/FFmpeg/应用。
+- 固定组合两源＋稳定9依赖，component_trust 采用旧稳定副本而非并行在途源，不称 live-main 全量通过。最终 archive1c32e2db…/sevenzip9286adb9…；总回执fadb8de7…、archive manifest2d34d92f…、消费者3e4b5014…；根 _smoking/sec13_runtime_returns_20261203/source_acceptance.json SHA-256 e79dc5bea93ad8bef7d7292571f2e3df3f7dd68344183b6c695ac550cc59d8de，15源AST/无导入compile/精确副本与34证据/3指南冻结，source_drift=[]。独立静态复审未发现本轮阻断，非独立动态测试。
+- 无效 lifecycle_red_001 是 raw factory 构造器审计提前拒绝，expanded32重冻有效RED；consumer首轮7/12仅夹具WinError/package缺失，非产品RED，修夹具后最终12/12。全部中间失败与旧 passed=False 保留，历史两项留存例外不隐去。
+- 连续批前置12-03 13:08:36直连 fetch 成功，当时HEAD cb6883da、origin/main/基线733dc293，本地16/远端0；保留后续main/WIP/index，仅八路径自有内容本地提交，task不勾选。无push/构建/发布/真实数据/用户实例操作，证据长期留_smoking不清理。
+- 7z输出/分卷owner与增长前额度、发布者/完整DLL闭包、硬抢占/OS额度、未知Popen创建证明、ZIP非原子/partial、两次旧native root清理首错及既有真实平台/全GUI/Web/CLI/计划/frozen/其它OS验收仍open，不能据此关闭整组。
