@@ -656,3 +656,13 @@ I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为�
 - 双源fc3c4c1d…/c3cb3a3f…；独测总回执f3cc5ca87b7f2064a1cb4ca9b140dbb9f71e6633d5f9ebdf4275cd5e0faa9d1c，writer manifest401187d0…，静态review756e91a3…（审查者未跑测试）。根source_acceptance_v1.json 15e761796aa60f70bfdc2ed6bc426ffa375cf5912d0c6f347b57e36b30bba8d3冻结9源AST/无导入compile/副本与1684证据，无漂移；package init未执行/无系统audit hook，不外推native/whole-main。
 - 16:46:54北京时间直连fetch成功，当时main898978d9、origin/main/基线733dc293、本地63/远端0；后续main/WIP/index保留。仅两新源＋三报告本节5路径本地提交，task仍[ ]。无push/安装/构建/发布/真实数据/用户实例操作，证据_smoking保留；两次报告工具错误在写入前终止。
 - 仍缺可信worker/transport/输入/ABI、volume-group/精确卷验证发布、完整DLL/发布者认证、硬抢占/OS额度/未知Popen证明与既列真实平台/完整各端/其它OS验收。旧failed/idle、ZIP非原子partial和旧native首错不改标。
+
+## SEC-13 现行补齐：随机访问 owner 创建前父目录身份绑定（2026-12-03）
+
+详见[本批专项](SEC-13_2026-12-01.md#2026-12-03-现行补齐随机访问-owner-的创建前父目录身份绑定)。仅改archive_seekable_output.py，新增expected_parent_identity可选exact tuple2/uint64+uint128；None旧顺序/费用/身份表示保持，未接卷组/encoder/7z，SEC-13仍[ ]。
+
+- 原post-open checkpoint实际父身份先strict验证actual/cached，再与expected纯比较，0新增native/callback/path reopen；匹配后相对固定父句柄创建。合法mismatch已知拒绝、0 create/健康cleanup；畸形/漂移/native unknown强保留/global。stamp不是pin转移，host须始终持来源live anchor。
+- 新v1的sealed-reader close原equality存在bool/int及子类真缺口；同25案18 RED→v2全25/25、464断言，材料逐字节一致。旧c56 keyword TypeError只算能力缺口RED。最终三矩阵146/146、2225断言，0harness error/drift=[]；writer82/82、878断言重叠不相加，FF路径harness失败保留。
+- root固定源用原driver验证None：128/128、1283断言与211/211、3490断言，均全绿无漂移。独测receipt616f0410…、静态review e1a71311…（未跑测试）；源1f0b986c…，根acceptance33984c3b…冻结10源/792证据、AST/无导入compile及精确副本。首封存schema假设错误在写入前止，后继按原逐案checks核验，没有改测试/报告。
+- 本批18:07:43直连reset、三候选代理端口不可达、已告知后SSH443认证失败，远端本次未验证；77/0仅缓存，依用户“本地是最新”继续本地提交4路径，保留并行main/index/WIP，task仍[ ]。不push/构建/发布/真实数据/用户实例操作，证据_smoking长期保留。
+- 后继volume-group/精确卷验证发布、worker/transport/输入/ABI、完整DLL/发布者认证、硬抢占/OS额度/未知Popen与既列真实环境/完整各端/其它OS仍open；7z/volume/split仍拒绝，旧failed/idle/ZIP partial/native首错不改标。

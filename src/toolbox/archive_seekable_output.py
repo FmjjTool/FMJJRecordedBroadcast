@@ -30,6 +30,14 @@ def _integer(value, maximum, *, zero=False):
     return value
 
 
+def _parent_identity(value):
+    if type(value) is not tuple or len(value) != 2:
+        raise ArchiveSafetyError()
+    _integer(value[0], (1 << 64) - 1, zero=True)
+    _integer(value[1], (1 << 128) - 1, zero=True)
+    return value
+
+
 class ArchiveSeekableBudget:
     """Exact-type group ledger; cumulative costs never refund.
 
@@ -89,15 +97,19 @@ class ArchiveSeekableOutput:
     Lock order is budget then directory. An operation token is reserved before
     any caller checkpoint; nested operations reject, close may revoke. Each
     checkpoint rechecks pure ownership before inspecting any native handle.
+    An expected parent stamp checks this acquisition only; its host must keep
+    the source anchor live through cleanup to prevent cross-lifetime reuse.
     """
     def __init__(self, parent, *, max_bytes, max_write_bytes, max_operations,
-                 check, budget=None, timeout=1800):
+                 check, budget=None, timeout=1800, expected_parent_identity=None):
         self.limit = _integer(max_bytes, _FILE_BYTES)
         self.write_limit = _integer(max_write_bytes, _FLOW_BYTES)
         self.operation_limit = _integer(max_operations, _OPERATIONS)
         self.timeout = _integer(timeout, 1800)
         if not callable(check) or (budget is not None and type(budget) is not ArchiveSeekableBudget):
             raise ArchiveSafetyError()
+        self._expected_parent_identity = (None if expected_parent_identity is None
+                                          else _parent_identity(expected_parent_identity))
         self._budget = (ArchiveSeekableBudget(max_bytes=max_bytes,
                         max_write_bytes=max_write_bytes, max_operations=max_operations)
                         if budget is None else budget)
@@ -200,7 +212,15 @@ class ArchiveSeekableOutput:
         if opening and not directory._opened:
             return
         self._raw(token, directory._check_directory, directory._handles[-1], opening=opening)
-        if self._raw(token, api.identity, directory._handles[-1], opening=opening) != directory.identity:
+        parent_identity = self._raw(token, api.identity, directory._handles[-1], opening=opening)
+        if self._expected_parent_identity is not None:
+            try:
+                _parent_identity(parent_identity)
+                _parent_identity(directory.identity)
+            except ArchiveSafetyError:
+                self._fail(self._reader_entry or self._writer_entry)
+                raise
+        if parent_identity != directory.identity:
             self._fail(self._reader_entry or self._writer_entry)
             raise ArchiveSafetyError()
         entry = self._reader_entry if self._state == 'sealed' else self._writer_entry
@@ -210,6 +230,7 @@ class ArchiveSeekableOutput:
                     or type(stamp[1]) is not int or stamp != (self._identity, self._size)):
                 self._fail(entry)
                 raise ArchiveSafetyError()
+        return parent_identity
 
     @contextmanager
     def _operation(self, *, opening=False):
@@ -243,7 +264,10 @@ class ArchiveSeekableOutput:
                 if not self._directory.open():
                     raise ArchiveSafetyError()
                 self._directory._lease = self
-                self._checkpoint(token, opening=True)
+                parent_identity = self._checkpoint(token, opening=True)
+                if (self._expected_parent_identity is not None
+                        and parent_identity != self._expected_parent_identity):
+                    raise ArchiveSafetyError()
                 api = self._directory._api
                 handle = self._acquire(token)
                 stamp = self._raw(token, api.file_info, handle, opening=True)
@@ -453,7 +477,11 @@ class ArchiveSeekableOutput:
                             or directory._lease is not self):
                         return False
                     directory._check_directory(directory._handles[-1])
-                    if (directory._api.identity(directory._handles[-1]) != directory.identity
+                    parent_identity = directory._api.identity(directory._handles[-1])
+                    if self._expected_parent_identity is not None:
+                        _parent_identity(parent_identity)
+                        _parent_identity(directory.identity)
+                    if (parent_identity != directory.identity
                             or directory._api.file_info(handle) != (self._identity, self._size)):
                         return False
                     if not keep:
