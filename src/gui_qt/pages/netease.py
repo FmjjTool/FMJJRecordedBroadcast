@@ -2160,7 +2160,9 @@ class NeteasePage(BasePage):
                             cancel_event=cancel_event)
                     else:
                         r = download_song_smart(song, out_dir, "", fallback=use_fallback,
-                                                include_cover=include_cover)
+                                                include_cover=include_cover,
+                                                is_cancelled=cancel_event.is_set,
+                                                cancel_event=cancel_event)
                     ok = bool(r and r.success and not r.is_preview)
                     preview = bool(r and r.success and r.is_preview)
                     was_cancelled = bool(r and getattr(r, "error_code", "") == "cancelled")
