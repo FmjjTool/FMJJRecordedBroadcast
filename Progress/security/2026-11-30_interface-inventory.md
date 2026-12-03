@@ -687,3 +687,13 @@ I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为�
 - root原P0 exact拒group/cap/receipt及独立owner/组图组合35断言通过（9bb0e5a9…），首sys.path隔离拦截harness error保留。新源257076d7…；acceptance01cbea74…冻结11源/588证据、AST/无导入compile/精确副本。A旧128/211回执只核SHA，本B未重复运行。
 - B前置18:51:55直连fetch成功，当时main0abdc2e0、origin/main/基线733dc293，本地83/远端0；与A此前网络失败分开。保留并行main/index/WIP，仅新源＋三报告本节4路径正常本地提交，task仍[ ]。不push/构建/发布/真实数据/用户实例操作，全部_smoking保留。
 - 精确卷组逻辑reader/验证发布、输入/worker/transport/ABI、完整DLL/发布者、硬抢占/OS额度/未知Popen及已列真实环境仍open；7z/volume/split继续拒绝，旧failed/idle/ZIP partial/native首错不改标。
+
+## SEC-13 现行补齐：固定借用来源输入 registry（2026-12-03）
+
+详见[本批专项](SEC-13_2026-12-01.md#2026-12-03-现行补齐固定借用来源输入-registry)。仅新增L5 archive_input_registry.py，P0/P1-A/P1-B和sevenzip门禁不改。固定exact来源借用、归档内部名、完整sealed reader扫描、不可变历史manifest、逐目标read/check、每next新token与内存本地close已验；未接wire/worker/transport/SDK/7z/发布或UI/Web，SEC-13仍[ ]。
+
+- exact schema/强引用去重、NFC(casefold)全prefix冲突、10000节点/4MiB序列化名称预算；单16GiB/总64GiB/requested256GiB/N100万上限合取，EOF亦预扣64KiB不退款。constructor零来源调用，不偷seal、不代source生命周期，不冒称同时live或OS硬额度。
+- 一处额外每source收费合同差异按独立原材料3/6→6/6闭环，仅删一行，其余字节不变；属过度收费非安全绕过。最终独测279/279、2470断言，含60自然额度临界/4末clock并发撤销，最终0harness error/drift/意外audit拒绝。回执7e307081…；旧None oracle/六read实参错误及root/writer ctypes预载遗漏原run保留。
+- writer11/90、root组合55断言均通过，重叠不相加；静态终审220d4b57…无本批阻断。最终源b5313395…，root acceptance4914e7b7…冻结12源/743证据、AST/无导入compile/精确副本。11依赖未变，旧P0/P1动态矩阵不虚称重跑。
+- P2前置19:53:37直连fetch成功，当时main b85200a6、origin/main/基线733dc293，本地91/远端0。仅四路径自有内容正常本地提交，保留并行main/index/WIP，task仍[ ]；不push/构建/发布/真实数据/用户实例操作，_smoking留证不清理。
+- 输入wire仅设计，可信worker/双向transport/ABI、精确卷逻辑reader/验证发布、完整DLL/发布者/硬抢占/OS额度/未知Popen及既列真实环境仍open，7z/volume/split继续拒绝，旧failed/idle/ZIP partial/native首错不改标。
