@@ -47,12 +47,13 @@ _HISTORY_OPERATIONS = frozenset(("history_revisions", "history_members"))
 _WEB_ARCHIVE_OPERATIONS = frozenset(("web_revisions", "web_members"))
 _PROBE_OPERATIONS = frozenset(("browser_probe",))
 _IMAGE_OPERATIONS = frozenset(("images_download",))
+_BODY_OPERATIONS = frozenset(("body_preview",))
 _READ_OPERATIONS = frozenset(("read_revisions", "read_members"))
 _METRICS_READ_OPERATIONS = frozenset(("read_metrics_overview", "read_metrics_rows", "read_metrics_catalog"))
 _METRICS_WRITE_OPERATIONS = frozenset(("metrics_rebuild",))
 _OPERATIONS = (_JOB_OPERATIONS | _HISTORY_OPERATIONS | _WEB_ARCHIVE_OPERATIONS
                | _PROBE_OPERATIONS | _IMAGE_OPERATIONS | _READ_OPERATIONS
-               | _METRICS_READ_OPERATIONS | _METRICS_WRITE_OPERATIONS)
+               | _METRICS_READ_OPERATIONS | _METRICS_WRITE_OPERATIONS | _BODY_OPERATIONS)
 _REASONS = frozenset(("input", "resources", "start", "timeout", "protocol",
                       "identity", "principal", "session", "quota",
                       "operation", "cleanup", "busy"))
@@ -77,6 +78,12 @@ _QUARANTINED = []
 _IS_WORKER = False
 _WORKER_MODE = None
 _CALLER_CHECKPOINT = ContextVar("tcdoc_runtime_caller_checkpoint", default=None)
+_BODY_CANCEL = ContextVar("tcdoc_runtime_body_cancel", default=None)
+_BODY_ROOT = ContextVar("tcdoc_runtime_body_root", default=None)
+
+
+class _BodyCancelDeadline(Exception):
+    """Private supervisor control flow, never a worker protocol reason."""
 
 
 class JobRuntimeError(RuntimeError):
@@ -213,7 +220,13 @@ def _request(value):
     operation, options = value["operation"], value["kwargs"]
     allowed = {"docs"} if operation in {"collect_all", "sync_tables", "metrics_rebuild"} else set()
     required = {"docs"} if operation in {"collect_all", "metrics_rebuild"} else set()
-    if operation in _HISTORY_OPERATIONS | _PROBE_OPERATIONS:
+    if operation in _BODY_OPERATIONS:
+        from toolbox.tcdoc import body_preview
+        if set(options) != {"doc"}:
+            raise JobRuntimeError("input")
+        body_preview.validate_doc(options["doc"])
+        allowed = required = {"doc"}
+    elif operation in _HISTORY_OPERATIONS | _PROBE_OPERATIONS:
         allowed = {"doc", "incremental"} if operation == "history_revisions" else {"doc"}
         required = {"doc"}
     elif operation in _WEB_ARCHIVE_OPERATIONS:
@@ -350,6 +363,9 @@ def _archive_result(request, result):
     Web artifacts remain relative. No scope, ticket or callable crosses IPC.
     """
     operation = request["operation"]
+    if operation in _BODY_OPERATIONS:
+        from toolbox.tcdoc import body_preview
+        return body_preview.validate_result(request["kwargs"]["doc"], result)
     if operation == "collect_all":
         return _metrics_result(request, result)
     if operation == "metrics_rebuild":
@@ -832,7 +848,7 @@ def _command():
 
 
 def run(operation, args=(), kwargs=None, *, data_root, expected_token,
-        check, timeout=MAX_SECONDS, on_status=None, before_resume=None):
+        check, timeout=MAX_SECONDS, on_status=None, before_resume=None, is_cancelled=None):
     """Return bounded JSON only after the worker tree has fully stopped.
 
     Earlier owner commits may remain visible after any failure. The worker
@@ -841,14 +857,16 @@ def run(operation, args=(), kwargs=None, *, data_root, expected_token,
     an arbitrary Python-thread kill or a filesystem sandbox.
     """
     if (not callable(check) or (on_status is not None and not callable(on_status))
-            or (before_resume is not None and not callable(before_resume))):
+            or (before_resume is not None and not callable(before_resume))
+            or (is_cancelled is not None and (operation not in _BODY_OPERATIONS or not callable(is_cancelled)))):
         raise JobRuntimeError("input")
     if type(args) not in (list, tuple):
         raise JobRuntimeError("input")
     request = _request({"schema":1, "operation":operation, "args":list(args),
         "kwargs":{} if kwargs is None else kwargs, "data_root":str(data_root),
         "expected_token":expected_token, "timeout":timeout})
-    return _run_request(request, check=check, on_status=on_status, before_resume=before_resume)
+    return _run_request(request, check=check, on_status=on_status, before_resume=before_resume,
+                        is_cancelled=is_cancelled)
 
 
 def run_local(request, *, check, on_status=None):
@@ -886,18 +904,44 @@ def _native_result(request, result):
     return _archive_result(request, result)
 
 
-def _run_request(request, *, check, on_status=None, before_resume=None):
+def _run_request(request, *, check, on_status=None, before_resume=None, is_cancelled=None):
     """One native lifecycle for already validated permission envelopes."""
     timeout = request["timeout"]
     encoded = _encode(request)
+    body = request["operation"] in _BODY_OPERATIONS
+    if body and len(encoded) > 16384:
+        raise JobRuntimeError("input")
     deadline = time.monotonic() + timeout
+    cancel_requested, finish_input = threading.Event(), threading.Event()
+    watchdog_wakeup, cancel_timed_out = threading.Event(), threading.Event()
+    cancel_deadline = [None]
+    resumed = False
+    def poll_cancel():
+        if is_cancelled is None or cancel_requested.is_set():
+            return
+        value = is_cancelled()
+        if type(value) is not bool:
+            raise JobRuntimeError("input")
+        if value:
+            from toolbox.tcdoc.body_preview import CANCEL_SECONDS
+            cancel_deadline[0] = min(deadline, time.monotonic() + CANCEL_SECONDS)
+            cancel_requested.set()
+            watchdog_wakeup.set()
     def checkpoint():
         if time.monotonic() >= deadline:
             raise JobRuntimeError("timeout")
         check()
+        poll_cancel()
         if time.monotonic() >= deadline:
             raise JobRuntimeError("timeout")
+        if cancel_timed_out.is_set() or (cancel_deadline[0] is not None
+                and time.monotonic() >= cancel_deadline[0]):
+            raise _BodyCancelDeadline()
     checkpoint()
+    if cancel_requested.is_set():
+        from toolbox.tcdoc.body_preview import cancelled_result
+        check()
+        return cancelled_result(request["kwargs"]["doc"], known=True)
     if not _SLOTS.acquire(blocking=False):
         raise JobRuntimeError("busy")
     process = job = delivery = None
@@ -908,9 +952,19 @@ def _run_request(request, *, check, on_status=None, before_resume=None):
     def enforce_deadline():
         # A slow status callback or manager read must not postpone stopping the
         # owned worker tree. The supervisor still verifies full cleanup below.
-        if not stop_watchdog.wait(max(0, deadline - time.monotonic())):
-            timed_out.set()
-            job.terminate()
+        while not stop_watchdog.is_set():
+            until = min(deadline, cancel_deadline[0]) if cancel_deadline[0] is not None else deadline
+            watchdog_wakeup.wait(max(0, until - time.monotonic()))
+            watchdog_wakeup.clear()
+            if stop_watchdog.is_set():
+                return
+            if time.monotonic() >= until:
+                if until < deadline:
+                    cancel_timed_out.set()
+                else:
+                    timed_out.set()
+                job.terminate()
+                return
     def read_output():
         try:
             while True:
@@ -933,6 +987,14 @@ def _run_request(request, *, check, on_status=None, before_resume=None):
                 if not count:
                     raise OSError()
                 view = view[count:]
+            if body:
+                while not finish_input.is_set():
+                    if cancel_requested.wait(.01):
+                        if not finish_input.is_set():
+                            if process.stdin.write(b"C") != 1:
+                                raise OSError()
+                            process.stdin.flush()
+                        break
             process.stdin.close()
         except (OSError, ValueError):
             fault.set()
@@ -954,13 +1016,18 @@ def _run_request(request, *, check, on_status=None, before_resume=None):
         watchdog = threading.Thread(target=enforce_deadline, daemon=True)
         watchdog.start()
         checkpoint()
+        if cancel_requested.is_set():
+            raise _BodyCancelDeadline()
         # Budget ownership moves exactly once, after validation/assignment and
         # before any business code runs. It is not released after resume fails.
         if before_resume is not None:
             before_resume()
             checkpoint()
+            if cancel_requested.is_set():
+                raise _BodyCancelDeadline()
         try:
             job.resume(process)
+            resumed = True
         except JobRuntimeError:
             if timed_out.is_set() or time.monotonic() >= deadline:
                 raise JobRuntimeError("timeout") from None
@@ -969,7 +1036,7 @@ def _run_request(request, *, check, on_status=None, before_resume=None):
             thread = threading.Thread(target=target, daemon=True)
             threads.append(thread)
             thread.start()
-        consumed = statuses = 0
+        consumed = statuses = status_bytes = 0
         seen_result = False
         while True:
             checkpoint()
@@ -985,7 +1052,17 @@ def _run_request(request, *, check, on_status=None, before_resume=None):
                     raise JobRuntimeError("protocol")
                 if len(output) - consumed - 4 < length:
                     break
-                frame = _decode(bytes(output[consumed + 4:consumed + 4 + length]))
+                raw_frame = bytes(output[consumed + 4:consumed + 4 + length])
+                if body:
+                    from toolbox.tcdoc import body_preview
+                    if length + 4 > body_preview.MAX_RESULT_BYTES:
+                        raise JobRuntimeError('protocol')
+                    try:
+                        body_preview.json_preflight(raw_frame.decode('utf-8'),
+                            maximum=body_preview.MAX_RESULT_BYTES)
+                    except (ValueError, UnicodeError, RecursionError, OverflowError):
+                        raise JobRuntimeError('protocol') from None
+                frame = _decode(raw_frame)
                 consumed += length + 4
                 if type(frame) is not dict or seen_result:
                     raise JobRuntimeError("protocol")
@@ -995,6 +1072,12 @@ def _run_request(request, *, check, on_status=None, before_resume=None):
                             or len(frame["text"].encode("utf-8")) > MAX_STATUS_BYTES
                             or statuses > MAX_STATUS_COUNT):
                         raise JobRuntimeError("protocol")
+                    if body:
+                        status_bytes += length + 4
+                        from toolbox.tcdoc import body_preview
+                        if (len(frame["text"]) > 1024 or len(frame["text"].encode("utf-8")) > 1024
+                                or statuses > 512 or status_bytes > body_preview.MAX_STATUS_ENCODED):
+                            raise JobRuntimeError("protocol")
                     delivery.send(frame["text"])
                     checkpoint()
                 elif frame.get("type") == "result":
@@ -1005,6 +1088,8 @@ def _run_request(request, *, check, on_status=None, before_resume=None):
                         if set(frame) != {"type", "ok", "result"}:
                             raise JobRuntimeError("protocol")
                         result = _native_result(request, frame["result"])
+                        if body:
+                            finish_input.set()
                     else:
                         if request["schema"] == 2:
                             from toolbox.tcdoc import local_access
@@ -1028,12 +1113,17 @@ def _run_request(request, *, check, on_status=None, before_resume=None):
                 break
             time.sleep(.01)
         delivery.finish(checkpoint)
+    except _BodyCancelDeadline:
+        from toolbox.tcdoc.body_preview import cancelled_result
+        result = cancelled_result(request["kwargs"]["doc"], known=not resumed)
     finally:
         until, cleaned = time.monotonic() + CLEANUP_SECONDS, True
         try:
             if delivery is not None:
                 delivery.close()
+            finish_input.set()
             stop_watchdog.set()
+            watchdog_wakeup.set()
             if watchdog is not None:
                 watchdog.join(max(0, until - time.monotonic()))
                 cleaned = not watchdog.is_alive()
@@ -1058,6 +1148,9 @@ def _run_request(request, *, check, on_status=None, before_resume=None):
             _QUARANTINED.append((process, job, threads, watchdog))
             raise JobRuntimeError("cleanup") from None
     check()
+    if body and cancel_requested.is_set():
+        from toolbox.tcdoc.body_preview import as_cancelled
+        result = as_cancelled(request["kwargs"]["doc"], result)
     return result
 
 
@@ -1166,6 +1259,9 @@ def _dispatch(request, on_status):
     elif operation == "images_download":
         from toolbox.tcdoc.images import download_doc
         function = download_doc
+    elif operation in _BODY_OPERATIONS:
+        from toolbox.tcdoc.body_preview import _owned
+        function = _owned
     elif operation in _READ_OPERATIONS:
         from toolbox.tcdoc.history_reader import _read_owned
         function = _read_owned
@@ -1178,6 +1274,8 @@ def _dispatch(request, on_status):
     else:
         raise JobRuntimeError("input")
     kwargs = dict(request["kwargs"])
+    if operation in _BODY_OPERATIONS:
+        kwargs["is_cancelled"] = _BODY_CANCEL.get()
     if operation in _METRICS_READ_OPERATIONS:
         kwargs = {"operation": operation, "options": kwargs}
     if operation in _READ_OPERATIONS:
@@ -1276,10 +1374,23 @@ def worker_main() -> int:
     status_count = 0
     status_failed = False
     status_lock = threading.Lock()
+    body_control_failed, body_control_done = threading.Event(), threading.Event()
+    body_control_finished = threading.Event()
+    body_mode = False
+    body_status_bytes = 0
     def status(value):
-        nonlocal status_count, status_failed
+        nonlocal status_count, status_failed, body_status_bytes
         try:
             with status_lock:
+                if body_mode:
+                    if body_control_failed.is_set() or type(value) is not str or len(value) > 1024:
+                        raise JobRuntimeError("protocol")
+                    encoded_status = _encode({"type": "status", "text": value})
+                    body_status_bytes += len(encoded_status)
+                    from toolbox.tcdoc.body_preview import MAX_STATUS_ENCODED
+                    if (len(value.encode("utf-8")) > 1024 or status_count >= 512
+                            or body_status_bytes > MAX_STATUS_ENCODED):
+                        raise JobRuntimeError("protocol")
                 if (type(value) is not str or len(value.encode("utf-8")) > MAX_STATUS_BYTES
                         or status_count >= MAX_STATUS_COUNT):
                     raise JobRuntimeError("protocol")
@@ -1302,7 +1413,32 @@ def worker_main() -> int:
             request = local_access.validate_request(value)
         else:
             request = _request(value)
-        if source.read(1):
+        body_mode = not local_mode and request["operation"] in _BODY_OPERATIONS
+        if body_mode:
+            if length + 4 > 16384:
+                raise JobRuntimeError("input")
+            body_cancelled = threading.Event()
+            def control():
+                try:
+                    marker = source.read(1)
+                    if marker == b"C":
+                        body_cancelled.set()
+                        if source.read(1):
+                            body_control_failed.set()
+                    elif marker or not body_control_done.is_set():
+                        body_control_failed.set()
+                except BaseException:
+                    body_control_failed.set()
+                finally:
+                    body_control_finished.set()
+            def cancelled():
+                if body_control_failed.is_set():
+                    raise JobRuntimeError("protocol")
+                return body_cancelled.is_set()
+            _BODY_CANCEL.set(cancelled)
+            _BODY_ROOT.set(request["data_root"])
+            threading.Thread(target=control, daemon=True, name="tcdoc-body-control").start()
+        elif source.read(1):
             raise JobRuntimeError("protocol")
         with open(os.devnull, "w", encoding="utf-8") as quiet, redirect_stdout(quiet):
             if local_mode:
@@ -1319,13 +1455,24 @@ def worker_main() -> int:
                 scope.verify_token(request["expected_token"])
                 with _configured_root(_data_root(request["data_root"])):
                     result = _dispatch(request, status)
-                    if status_failed:
+                    if status_failed or body_control_failed.is_set():
                         raise JobRuntimeError("protocol")
                     scope.check()
                 scope.verify_token(request["expected_token"])
+                body_control_done.set()
                 send({"type":"result", "ok":True, "result":result})
+                if body_mode:
+                    # Parent closes stdin after seeing this result. Confirm
+                    # EOF and every trailing control byte before exit code 0;
+                    # a delayed reader cannot publish an unchecked success.
+                    while not body_control_finished.wait(.01):
+                        scope.check()
+                    if body_control_failed.is_set():
+                        return 1
+                    scope.check()
         return 0
     except BaseException as exc:
+        body_control_done.set()
         if local_mode:
             # Do not import auth, self or resource owners just to classify a
             # local read error. Arbitrary exception text never crosses IPC.

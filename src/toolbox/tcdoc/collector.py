@@ -103,7 +103,19 @@ def _new_context(browser, state: Path | None):
         check_active()
         raise RuntimeError("无法创建文档浏览器会话") from None
     try:
-        BrowserIdentityGuard(scope).install(context)
+        cancel = job_runtime._BODY_CANCEL.get()
+        if cancel is None:
+            BrowserIdentityGuard(scope).install(context)
+        else:
+            class PreviewGuard(BrowserIdentityGuard):
+                def _route(self, route, request=None):
+                    # Cancel blocks new browser requests without poisoning the
+                    # identity lease needed to retain completed local pages.
+                    if cancel():
+                        route.abort()
+                        return
+                    return super()._route(route, request)
+            PreviewGuard(scope).install(context)
     except BaseException:
         try:
             context.close()
@@ -492,7 +504,8 @@ _PREVIEW_TEXT_JS = """(selector) => {
     const saved = gutters.map(el => el.style.display);
     try {
         gutters.forEach(el => { el.style.display = 'none'; });
-        return box.innerText || '';
+        const text = box.innerText || '';
+        return text.length > 1048576 ? {oversized: true} : text;
     } finally {
         gutters.forEach((el, i) => { el.style.display = saved[i]; });
     }
@@ -505,7 +518,12 @@ def _preview_text(page, selectors) -> str:
     for selector in selectors:
         try:
             text = page.evaluate(_PREVIEW_TEXT_JS, selector)
-        except SessionStopped:
+            from .body_preview import check_page_text, quota
+            if type(text) is dict and text.get('oversized') is True:
+                quota()
+            if text is not None:
+                check_page_text(text)
+        except (SessionStopped, resource_guard.ResourceLimitError, job_runtime.JobRuntimeError):
             raise
         except Exception:  # noqa: BLE001 - 选择器/页面异常
             check_active()
@@ -542,7 +560,9 @@ _AIO_TOGGLE = (':scope > div > [data-tid="sc-button"], '
 _AIO_TREE_JS = """() => {
     const root = document.querySelector('#sc-sidebar-section');
     if (!root) return [];
-    const rows = Array.from(root.querySelectorAll('.sc-tree-node, [role="treeitem"]'));
+    const selected = root.querySelectorAll('.sc-tree-node, [role="treeitem"]');
+    if (selected.length > 2000) return {oversized: true};
+    const rows = Array.from(selected);
     const seen = new Set();
     return rows.map(e => {
         const wrap = e.closest('[data-block-id]') || e;
@@ -567,7 +587,9 @@ _AIO_TREE_JS = """() => {
         }
         const ariaLevel = parseInt(e.getAttribute('aria-level') || wrap.getAttribute('aria-level'));
         const pad = parseInt(getComputedStyle(e).paddingLeft) || 8;
-        return {id, title: (title ? title.innerText : e.innerText || '').trim(),
+        const labelText = (title ? title.innerText : e.innerText || '').trim();
+        if (labelText.length > 512 || id.length > 256) return {oversized: true};
+        return {id, title: labelText,
             level: Number.isFinite(ariaLevel) ? Math.max(0, ariaLevel - 1)
                 : Math.max(0, Math.round((pad - 8) / 12)),
             expanded, toggle: !!arrow};
@@ -605,7 +627,14 @@ _AIO_FIND_NODE_JS = """(id) => {
 
 @browser_step
 def _aio_tree_items(page) -> list[dict]:
-    return page.evaluate(_AIO_TREE_JS) or []
+    from .body_preview import quota
+    items = page.evaluate(_AIO_TREE_JS) or []
+    if (type(items) is not list or len(items) > 2000
+            or any(type(item) is not dict or item.get('oversized')
+                   or type(item.get('level')) is not int or not 0 <= item['level'] <= 32
+                   for item in items)):
+        quota()
+    return items
 
 
 @browser_step
@@ -626,7 +655,7 @@ def _aio_pages(page) -> list[dict]:
     try:
         return [{key: item[key] for key in ("id", "title", "level")}
                 for item in _aio_tree_items(page)]
-    except SessionStopped:
+    except (SessionStopped, resource_guard.ResourceLimitError, job_runtime.JobRuntimeError):
         raise
     except Exception:  # noqa: BLE001
         check_active()
@@ -654,6 +683,9 @@ def _merge_aio_items(collected: list[dict], visible: list[dict]) -> None:
                              if row["id"] == following)
         else:
             insertion = len(collected)
+        if len(collected) >= 2000:
+            from .body_preview import quota
+            quota()
         collected.insert(insertion, value)
         by_id[page_id] = value
 
@@ -694,7 +726,7 @@ def _aio_expand_visible(page, visible: list[dict], attempted: set[str],
                     arrow.click(timeout=2000)
                     page.wait_for_timeout(150)
             return True
-        except SessionStopped:
+        except (SessionStopped, resource_guard.ResourceLimitError, job_runtime.JobRuntimeError):
             raise
         except Exception:  # noqa: BLE001 - 保留已经收集到的目录，不把失败当完整
             check_active()
@@ -744,7 +776,7 @@ def _expand_aio_tree(page, is_cancelled=None,
             ancestors.append(item)
     except body_images.BodyImagesCancelled:
         raise
-    except SessionStopped:
+    except (SessionStopped, resource_guard.ResourceLimitError, job_runtime.JobRuntimeError):
         raise
     except Exception:  # noqa: BLE001 - 页面树改版或中途卸载：保留部分目录，绝不推断删除
         check_active()
@@ -807,7 +839,7 @@ def _aio_page_text(page, selectors, prev_text: str, is_cancelled=None) -> str:
             try:
                 if page.query_selector("#sc-page-content") is not None:
                     return ""  # 容器已渲染但确实没有正文
-            except SessionStopped:
+            except (SessionStopped, resource_guard.ResourceLimitError, job_runtime.JobRuntimeError):
                 raise
             except Exception:  # noqa: BLE001
                 check_active()
@@ -823,6 +855,7 @@ def _read_aio_pages(page, pages: list[dict], on_status, doc=None,
     """逐页点击侧栏切换，抓取每篇正文（进度通过 on_status 汇报）。"""
     selectors = PREVIEW_SELECTORS["aio"] + ("#workbench-content-container",)
     results: list[dict] = []
+    text_bytes = image_count = 0
     prev = ""
     total = len(pages)
     for i, item in enumerate(pages, 1):
@@ -850,14 +883,19 @@ def _read_aio_pages(page, pages: list[dict], on_status, doc=None,
             raise
         except resource_guard.ResourceLimitError:
             raise
-        except SessionStopped:
+        except (SessionStopped, resource_guard.ResourceLimitError, job_runtime.JobRuntimeError):
             raise
         except Exception:  # noqa: BLE001 - 单页失败继续抓其余页面，不输出URL或本地路径
             check_active()
             error = "页面未能完成读取，已保留旧存档，可重新抓取"
         check_active()
-        results.append({**item, "order": i, "text": _clean_preview_text(text), "error": error,
-                        "images": images})
+        from . import body_preview
+        text = _clean_preview_text(body_preview.check_page_text(text))
+        text_bytes += body_preview.text_bytes(text, body_preview.MAX_PAGE_BYTES, multiline=True)
+        image_count += len(images)
+        if text_bytes > body_preview.MAX_PAGE_TEXT_BYTES or image_count > body_preview.MAX_IMAGES:
+            body_preview.quota()
+        results.append({**item, "order": i, "text": text, "error": error, "images": images})
     return results
 
 
@@ -878,17 +916,18 @@ def _save_cancelled_pages(doc: dict, exc, pages: list[dict], on_status=None,
     current_scope()
     completed = [item for item in pages if isinstance(item, dict) and not item.get("error")]
     if not completed:
+        exc.saved_pages = 0
         return
     try:
         from . import archive
+        from .body_preview import pages_from_owner
+        pages_from_owner(doc, completed)
         archive.save_preview(doc, completed, join_pages(completed), complete=False,
                              expected_generation=expected_generation)
         check_active()
         exc.saved_pages = len(completed)
         _emit(on_status, f"已取消，已保留本轮完成的 {len(completed)} 篇正文")
-    except resource_guard.ResourceLimitError:
-        raise
-    except SessionStopped:
+    except (SessionStopped, resource_guard.ResourceLimitError, job_runtime.JobRuntimeError):
         raise
     except Exception:  # noqa: BLE001 - 保留取消异常，不暴露本地路径
         check_active()
@@ -903,14 +942,14 @@ def _finish_preview(doc: dict, page, text: str, pages: list[dict],
     current_scope()
     result = {"ok": True, "title": doc.get("name") or page.title(),
               "url": doc.get("url") or page.url, "text": text, "pages": pages}
+    from .body_preview import _finish
+    _finish(doc, result)  # Refuse DTO/text expansion before any archive write.
     try:
         from . import archive
         result["save"] = archive.save_preview(doc, pages, text, complete=complete,
                                               expected_generation=expected_generation)
         check_active()
-    except resource_guard.ResourceLimitError:
-        raise
-    except SessionStopped:
+    except (SessionStopped, resource_guard.ResourceLimitError, job_runtime.JobRuntimeError):
         raise
     except Exception:  # noqa: BLE001 - 本地存档失败不能挡住预览
         check_active()
@@ -919,13 +958,13 @@ def _finish_preview(doc: dict, page, text: str, pages: list[dict],
     try:
         # 失败页/暂时缺失的图片由存档层保留；立即用实际提交结果展示，
         # 不让本次失败的临时清单遮住旧的完整正文和图片。
-        stored_pages = archive.pages_of(str(doc.get("key") or ""))
+        stored_pages = archive.preview_pages(str(doc.get("key") or ""))
         check_active()
         if stored_pages:
             result["pages"] = stored_pages
             result["text"] = (join_pages(stored_pages) if len(stored_pages) > 1
                               else str(stored_pages[0].get("text") or ""))
-    except SessionStopped:
+    except (SessionStopped, resource_guard.ResourceLimitError, job_runtime.JobRuntimeError):
         raise
     except Exception:  # noqa: BLE001 - 读回失败不回传完整路径
         check_active()
@@ -933,9 +972,18 @@ def _finish_preview(doc: dict, page, text: str, pages: list[dict],
     return result
 
 
-@browser_task(safe_errors=(LoginRequired, body_images.BodyImagesCancelled))
 def preview(doc: dict, on_status=None, is_cancelled=None) -> dict:
+    """Bounded public body preview; online owner work stays in one worker."""
+    from .body_preview import preview as body_preview
+    return body_preview(doc, on_status=on_status, is_cancelled=is_cancelled)
+
+
+@browser_task(safe_errors=(LoginRequired, body_images.BodyImagesCancelled,
+                          resource_guard.ResourceLimitError, job_runtime.JobRuntimeError))
+def _preview_owned(doc: dict, on_status=None, is_cancelled=None) -> dict:
     """打开文档并提取正文（软件内只读预览；表格类请在「表格同步」里看）。"""
+    if not job_runtime.is_worker():
+        raise job_runtime.JobRuntimeError('input')
     validate_document(doc)
     body_images._check_cancelled(is_cancelled)
     from . import archive
@@ -959,7 +1007,7 @@ def preview(doc: dict, on_status=None, is_cancelled=None) -> dict:
             # 预览不需要等完整初始化：给标题栏 15 秒，正文由下面的轮询等待
             try:
                 page.wait_for_selector("#workbench-titlebar", timeout=15_000)
-            except SessionStopped:
+            except (SessionStopped, resource_guard.ResourceLimitError, job_runtime.JobRuntimeError):
                 raise
             except Exception:  # noqa: BLE001 - 页面结构可能改版
                 check_active()
@@ -999,7 +1047,7 @@ def preview(doc: dict, on_status=None, is_cancelled=None) -> dict:
                     raise
                 except resource_guard.ResourceLimitError:
                     raise
-                except SessionStopped:
+                except (SessionStopped, resource_guard.ResourceLimitError, job_runtime.JobRuntimeError):
                     raise
                 except Exception:  # noqa: BLE001 - 页面树异常时退回单篇预览
                     check_active()
@@ -1016,13 +1064,13 @@ def preview(doc: dict, on_status=None, is_cancelled=None) -> dict:
             # 容器存在但无文字可能是纯图片页，不用整页导航文案冒充正文。
             if not text.strip() and not any(page.query_selector(selector) is not None
                                             for selector in selectors):
-                text = _body_text(page, 200_000)
+                text = _preview_text(page, ('body',))
             text = _clean_preview_text(text)
             page_id = "main"
             if kind == "aio":
                 try:
                     page_id = (parse_qs(urlparse(page.url).query).get("p") or ["main"])[0]
-                except SessionStopped:
+                except (SessionStopped, resource_guard.ResourceLimitError, job_runtime.JobRuntimeError):
                     raise
                 except Exception:  # noqa: BLE001
                     check_active()

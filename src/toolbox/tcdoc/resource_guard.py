@@ -7,11 +7,14 @@
 from __future__ import annotations
 
 import os
+import json
+import re
 import stat
 import threading
 import time
 import uuid
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 MAX_RESOURCE_BYTES = 4 * 1024 * 1024 * 1024
@@ -325,3 +328,350 @@ def reserve_output(target, peak_bytes: int, *, check=None):
             # cancellation exception. Failed writes remain failed, never success.
             raise primary from None
         raise
+
+
+# Additive v2 foundation only. The v1 writers above keep their existing payload
+# reservation contract until every same-root writer has been migrated together.
+# P1-b must supply real deployment/version exclusion and owner-side create plans;
+# a caller flag or a file marker is not proof that an old binary cannot write.
+MAX_LEASE_V2_BYTES = 4096
+_V2_KIND = re.compile(r"[a-z][a-z0-9_-]{0,47}\Z", re.ASCII)
+_V2_NONCE = re.compile(r"[0-9a-f]{32}\Z", re.ASCII)
+_V2_RESERVED = frozenset(("CON", "PRN", "AUX", "NUL", "CLOCK$") + tuple(
+    prefix + suffix for prefix in ("COM", "LPT")
+    for suffix in ("1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³")))
+
+
+def _v2_amount(value, maximum):
+    if type(value) is not int or not 0 <= value <= maximum:
+        raise ResourceLimitError("采集资源计划无效")
+
+
+@dataclass(frozen=True, slots=True)
+class ResourcePlan:
+    """Declared added peaks, not net growth; no admission token is implied.
+
+    Owners must derive these amounts from their actual bounded creation set.
+    Control bytes and all new filesystem entries are explicit, even when the
+    payload is empty. Existing v1 reserve(int) does not gain this contract.
+    """
+
+    payload_bytes: int
+    control_bytes: int
+    new_files: int
+    new_dirs: int
+    kind: str
+    schema: int = 2
+
+    def __post_init__(self):
+        for amount in (self.payload_bytes, self.control_bytes):
+            _v2_amount(amount, MAX_RESOURCE_BYTES)
+        for amount in (self.new_files, self.new_dirs):
+            _v2_amount(amount, MAX_RESOURCE_FILES)
+        if (self.payload_bytes + self.control_bytes > MAX_RESOURCE_BYTES or
+                self.new_files + self.new_dirs > MAX_RESOURCE_FILES or
+                type(self.schema) is not int or self.schema != 2 or
+                type(self.kind) is not str or not _V2_KIND.fullmatch(self.kind)):
+            raise ResourceLimitError("采集资源计划无效")
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceUsage:
+    """Read-only usage; an existing root itself counts as one directory."""
+
+    file_bytes: int
+    files: int
+    dirs: int
+    entries: int
+    root_exists: bool
+
+    def __post_init__(self):
+        _v2_amount(self.file_bytes, MAX_RESOURCE_BYTES)
+        for amount in (self.files, self.dirs, self.entries):
+            _v2_amount(amount, MAX_RESOURCE_FILES)
+        if (type(self.root_exists) is not bool or self.entries != self.files + self.dirs or
+                (not self.root_exists and (self.file_bytes or self.entries)) or
+                (self.root_exists and self.dirs < 1)):
+            raise ResourceLimitError("采集资源核账无效")
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceLeaseV2:
+    """An immutable, validated amount record; it does not prove liveness."""
+
+    nonce: str
+    plan: ResourcePlan
+    schema: int = 2
+
+    def __post_init__(self):
+        _v2_validate_plan(self.plan)
+        _v2_validate_nonce(self.nonce)
+        if type(self.schema) is not int or self.schema != 2:
+            raise ResourceLimitError("采集资源预留损坏")
+
+
+def _v2_validate_plan(plan):
+    if type(plan) is not ResourcePlan:
+        raise ResourceLimitError("采集资源计划无效")
+    plan.__post_init__()
+
+
+def _v2_validate_nonce(nonce):
+    if type(nonce) is not str or not _V2_NONCE.fullmatch(nonce):
+        raise ResourceLimitError("采集资源预留损坏")
+
+
+class _V2Checkpoint:
+    def __init__(self, callback):
+        self.callback = callback
+        self.error = None
+
+    def __call__(self):
+        if self.callback is not None:
+            try:
+                self.callback()
+            except BaseException as exc:
+                self.error = exc
+                raise
+
+
+def _v2_check(check):
+    if check is not None and not callable(check):
+        raise ResourceLimitError("采集资源检查无效")
+    return _V2Checkpoint(check)
+
+
+def resolve_root_readonly(root=None) -> Path:
+    """Resolve a local root without creating it or reading account state.
+
+    Only the final directory may be absent. Every existing ancestor must be an
+    ordinary directory; reparse points, aliases through them, UNC/device paths,
+    dot segments and reserved components are refused. This lexical/lstat check
+    is not a substitute for the native canonical identity used by the v2 gate.
+    """
+    try:
+        if root is None:
+            from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
+            root = Path(get_export_dir_readonly()) / EXPORT_CATEGORIES["tcdoc"]
+        raw = os.fspath(root)
+        if (type(raw) is not str or not raw or len(raw) > 32760 or "\0" in raw or
+                raw.startswith(("\\\\", "//")) or
+                any(part in (".", "..") for part in re.split(r"[\\/]", raw))):
+            raise ResourceLimitError("采集资源路径无效")
+        path = Path(raw)
+        if not path.is_absolute() or len(path.parts) > 128:
+            raise ResourceLimitError("采集资源路径无效")
+        for component in path.parts[1:]:
+            if (component.endswith((" ", ".")) or
+                    any(char in component for char in '<>:"|?*') or
+                    any(ord(char) < 32 for char in component) or
+                    component.split(".", 1)[0].upper() in _V2_RESERVED):
+                raise ResourceLimitError("采集资源路径无效")
+        for current in (*reversed(path.parents), path):
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                if current != path:
+                    raise ResourceLimitError("采集资源父目录不存在") from None
+                continue
+            if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or
+                    getattr(info, "st_file_attributes", 0) & 1024):
+                raise ResourceLimitError("采集资源路径无效")
+        return path
+    except (OSError, TypeError, ValueError, ImportError, KeyError) as exc:
+        if isinstance(exc, ResourceLimitError):
+            raise
+        raise ResourceLimitError("采集资源路径无效") from None
+
+
+def _v2_stamp(info):
+    # Windows Python 3.12 lstat/fstat disagree on ctime (birth/change time).
+    # birthtime is consistent across both; mtime still detects content writes.
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            getattr(info, "st_birthtime_ns", info.st_ctime_ns), info.st_nlink)
+
+
+def measure_usage(root=None, *, check=None) -> ResourceUsage:
+    """Bounded read-only scan, including the root and all control entries.
+
+    This helper never creates/removes files or treats inactive leases as free.
+    A consistent admission snapshot additionally requires the v2 native gate
+    and complete cooperation from every writer; neither is implied by a scan.
+    Individual lstat observations are not an atomic filesystem snapshot: an
+    uncooperative writer may change a previously visited file afterwards. This
+    helper cannot establish a hard quota or police an old/noncooperating binary.
+    """
+    check = _v2_check(check)
+    check()
+    root = resolve_root_readonly(root)
+    deadline = time.monotonic() + SCAN_SECONDS
+    try:
+        initial = root.lstat()
+    except FileNotFoundError:
+        check()
+        return ResourceUsage(0, 0, 0, 0, False)
+    except OSError as exc:
+        if check.error is exc:
+            raise
+        raise ResourceLimitError("采集资源核账失败") from None
+    used = files = 0
+    dirs = 1
+    pending = [(root, initial)]
+    try:
+        while pending:
+            check()
+            if time.monotonic() >= deadline:
+                raise ResourceLimitError("采集资源核账超时")
+            folder, observed = pending.pop()
+            before = folder.lstat()
+            if (not stat.S_ISDIR(before.st_mode) or stat.S_ISLNK(before.st_mode) or
+                    getattr(before, "st_file_attributes", 0) & 1024 or
+                    _v2_stamp(before) != _v2_stamp(observed)):
+                raise ResourceLimitError("采集资源核账期间发生变化")
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    check()
+                    if time.monotonic() >= deadline:
+                        raise ResourceLimitError("采集资源核账超时")
+                    info = os.lstat(entry.path)
+                    if (stat.S_ISLNK(info.st_mode) or
+                            getattr(info, "st_file_attributes", 0) & 1024):
+                        raise ResourceLimitError("采集资源路径无效")
+                    if stat.S_ISDIR(info.st_mode):
+                        dirs += 1
+                        pending.append((Path(entry.path), info))
+                    elif _regular(info):
+                        files += 1
+                        used += info.st_size
+                    else:
+                        raise ResourceLimitError("采集资源文件无效")
+                    if used > MAX_RESOURCE_BYTES or files + dirs > MAX_RESOURCE_FILES:
+                        raise ResourceLimitError("采集资源核账超出限制")
+            if _v2_stamp(folder.lstat()) != _v2_stamp(before):
+                raise ResourceLimitError("采集资源核账期间发生变化")
+        check()
+        return ResourceUsage(used, files, dirs, files + dirs, True)
+    except OSError as exc:
+        if check.error is exc:
+            raise
+        raise ResourceLimitError("采集资源核账失败") from None
+
+
+def encode_lease_v2(plan: ResourcePlan, nonce: str) -> bytes:
+    """Canonical ASCII v2 record, including reserved lock byte and newline."""
+    _v2_validate_plan(plan)
+    _v2_validate_nonce(nonce)
+    record = {"schema": 2, "nonce": nonce, "payload_bytes": plan.payload_bytes,
+              "control_bytes": plan.control_bytes, "new_files": plan.new_files,
+              "new_dirs": plan.new_dirs, "kind": plan.kind}
+    data = b"0" + json.dumps(record, ensure_ascii=True, sort_keys=True,
+                            separators=(",", ":"), allow_nan=False).encode("ascii") + b"\n"
+    if len(data) > MAX_LEASE_V2_BYTES:
+        raise ResourceLimitError("采集资源预留损坏")
+    return data
+
+
+def _v2_unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ResourceLimitError("采集资源预留损坏")
+        result[key] = value
+    return result
+
+
+def parse_lease_v2(data: bytes, *, expected_nonce=None) -> ResourceLeaseV2:
+    """Reject unknown/v1, duplicate, noncanonical, damaged or overlong records."""
+    if (type(data) is not bytes or not 3 <= len(data) <= MAX_LEASE_V2_BYTES or
+            not data.startswith(b"0{") or not data.endswith(b"\n")):
+        raise ResourceLimitError("采集资源预留损坏")
+    if expected_nonce is not None:
+        _v2_validate_nonce(expected_nonce)
+    try:
+        record = json.loads(data[1:-1].decode("ascii"), object_pairs_hook=_v2_unique_object)
+        fields = {"schema", "nonce", "payload_bytes", "control_bytes",
+                  "new_files", "new_dirs", "kind"}
+        if type(record) is not dict or set(record) != fields:
+            raise ResourceLimitError("采集资源预留损坏")
+        plan = ResourcePlan(**{key: value for key, value in record.items() if key != "nonce"})
+        lease = ResourceLeaseV2(record["nonce"], plan, record["schema"])
+        if ((expected_nonce is not None and lease.nonce != expected_nonce) or
+                encode_lease_v2(plan, lease.nonce) != data):
+            raise ResourceLimitError("采集资源预留损坏")
+        return lease
+    except (UnicodeError, ValueError, TypeError, RecursionError):
+        raise ResourceLimitError("采集资源预留损坏") from None
+
+
+def read_lease_v2(root, name: str, *, check=None) -> ResourceLeaseV2:
+    """Read an existing record only; never recreate or reclaim a lost lease.
+
+    Byte zero is reserved for a future live lease lock and intentionally not
+    read: an active Windows writer may hold it. All declared amounts are
+    in the bounded canonical record beginning at byte one.
+    """
+    check = _v2_check(check)
+    check()
+    if (type(name) is not str or not name.startswith(_PREFIX) or
+            not name.endswith(".lease")):
+        raise ResourceLimitError("采集资源预留损坏")
+    nonce = name[len(_PREFIX):-len(".lease")]
+    _v2_validate_nonce(nonce)
+    path = resolve_root_readonly(root) / name
+    fd = None
+    primary = None
+    try:
+        before = path.lstat()
+        if not _regular(before) or not 3 <= before.st_size <= MAX_LEASE_V2_BYTES:
+            raise ResourceLimitError("采集资源预留损坏")
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0))
+        opened = os.fstat(fd)
+        if not _regular(opened) or _v2_stamp(opened) != _v2_stamp(before):
+            raise ResourceLimitError("采集资源预留发生变化")
+        os.lseek(fd, 1, os.SEEK_SET)
+        chunks = []
+        size = 1
+        while True:
+            check()
+            chunk = os.read(fd, min(1024, MAX_LEASE_V2_BYTES + 1 - size))
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > MAX_LEASE_V2_BYTES:
+                raise ResourceLimitError("采集资源预留损坏")
+            chunks.append(chunk)
+        if (_v2_stamp(os.fstat(fd)) != _v2_stamp(opened) or
+                _v2_stamp(path.lstat()) != _v2_stamp(opened)):
+            raise ResourceLimitError("采集资源预留发生变化")
+        check()
+        return parse_lease_v2(b"0" + b"".join(chunks), expected_nonce=nonce)
+    except OSError as exc:
+        primary = exc
+        if check.error is exc:
+            raise
+        raise ResourceLimitError("采集资源预留读取失败") from None
+    except BaseException as exc:
+        primary = exc
+        raise
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                if primary is None:
+                    raise ResourceLimitError("采集资源预留关闭失败") from None
+
+
+@contextmanager
+def reserve_plan(plan: ResourcePlan, *, root=None, check=None):
+    """Fail closed until all-writer v2 deployment and owner wiring are proven.
+
+    This P1-a additive foundation deliberately has no enable flag, marker-file
+    bypass, v1 fallback, disk mutation or functioning admission token. P1-b and
+    the remaining owners must be completed before a write can be admitted.
+    """
+    check = _v2_check(check)
+    check()
+    _v2_validate_plan(plan)
+    raise ResourceLimitError("资源条目预留尚未启用：需要统一版本写入方部署与接线验证")
+    yield  # pragma: no cover - preserve contextmanager shape without admission

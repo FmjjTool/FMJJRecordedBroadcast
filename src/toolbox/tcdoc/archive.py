@@ -182,6 +182,7 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
         guard.configure(conn)
         conn.execute("BEGIN IMMEDIATE")
         guard.assert_ticket(conn, doc_key, expected_generation)
+        _preview_read_limits(conn, doc_key)
         old = {row[0]: {"title": row[1], "level": row[2], "order": row[3],
                         "content": row[4], "hash": row[5]}
                for row in conn.execute(
@@ -281,7 +282,7 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
     try:
         _check_active()
         # 不完整抓取时从已提交库生成快照，失败页面继续保留上次成功内容。
-        saved_pages = pages_of(doc_key, path=path)
+        saved_pages = preview_pages(doc_key, path=path)
         from .preview_content import markdown_for_pages
         target = snapshot_path(doc)
         stats["file"] = str(export_snapshot(
@@ -296,7 +297,8 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
         raise
     except Exception as exc:  # noqa: BLE001 - 快照失败不影响预览
         from .http_api import SessionStopped
-        if isinstance(exc, SessionStopped):
+        from .job_runtime import JobRuntimeError
+        if isinstance(exc, (SessionStopped, JobRuntimeError)):
             raise
         _check_active()
         stats["file_error"] = "当前正文已保存，但自动快照保存失败，请检查磁盘空间后重试"
@@ -314,7 +316,8 @@ def save_preview(doc: dict, pages: list[dict], text: str, complete: bool = True,
         raise
     except Exception as exc:  # noqa: BLE001 - 版本失败不能丢失刚提交的正文，调用方单独展示
         from .http_api import SessionStopped
-        if isinstance(exc, SessionStopped):
+        from .job_runtime import JobRuntimeError
+        if isinstance(exc, (SessionStopped, JobRuntimeError)):
             raise
         _check_active()
         stats["version_error"] = "当前正文已保存，但采集版本保存失败，请检查磁盘空间后重试"
@@ -374,6 +377,132 @@ def export_snapshot(doc: dict, text: str, path=None) -> Path:
 
 
 # ==================== 读取 ====================
+
+def _preview_read_limits(conn, doc_key):
+    """Bound selected columns before Python/JSON materialization.
+
+    This online-preview check does not migrate/account-bind legacy data or
+    change the separate offline reader contract. Native SQL still lives within
+    its caller's owned worker deadline.
+    """
+    from . import body_preview as limits, job_runtime
+    _check_active()
+    row = conn.execute(
+        "SELECT COUNT(*),COALESCE(SUM(length(CAST(content AS BLOB))),0),"
+        "COALESCE(MAX(length(CAST(content AS BLOB))),0),"
+        "COALESCE(MAX(length(CAST(title AS BLOB))),0),"
+        "COALESCE(MAX(length(CAST(page_id AS BLOB))),0) FROM pages WHERE doc_key=?",
+        (doc_key,)).fetchone()
+    if (not row or row[0] > limits.MAX_PAGES or row[1] > limits.MAX_PAGE_TEXT_BYTES
+            or row[2] > limits.MAX_PAGE_BYTES or row[3] > 2048 or row[4] > 256):
+        limits.quota()
+    invalid = conn.execute(
+        "SELECT COUNT(*) FROM pages WHERE doc_key=? AND ("
+        "typeof(page_id)!='text' OR typeof(title)!='text' OR typeof(content)!='text' OR "
+        "typeof(content_hash)!='text' OR length(CAST(content_hash AS BLOB))!=32 OR "
+        "typeof(fetched_at)!='text' OR length(CAST(fetched_at AS BLOB))!=19 OR "
+        "typeof(level)!='integer' OR level<0 OR level>32 OR "
+        "typeof(page_order)!='integer' OR page_order<0 OR page_order>?)",
+        (doc_key, limits.MAX_PAGES)).fetchone()
+    if not invalid or invalid[0]:
+        limits._fail()
+    image = conn.execute(
+        "SELECT COUNT(*),COALESCE(SUM(length(CAST(images_json AS BLOB))),0),"
+        "COALESCE(MAX(length(CAST(images_json AS BLOB))),0),"
+        "COALESCE(MAX(length(CAST(page_id AS BLOB))),0) FROM page_assets WHERE doc_key=?",
+        (doc_key,)).fetchone()
+    if (not image or image[0] > limits.MAX_PAGES or image[1] > limits.MAX_IMAGE_JSON_TOTAL
+            or image[2] > limits.MAX_IMAGE_JSON_BYTES or image[3] > 256):
+        limits.quota()
+    invalid = conn.execute(
+        "SELECT COUNT(*) FROM page_assets WHERE doc_key=? AND "
+        "(typeof(page_id)!='text' OR typeof(images_json)!='text')", (doc_key,)).fetchone()
+    if not invalid or invalid[0]:
+        limits._fail()
+    # Both save_preview's old-image merge and preview_pages decode only after
+    # this snapshot-scoped, cumulative structure and image budget has passed.
+    nodes = images = 0
+    cursor = conn.execute('SELECT page_id,images_json FROM page_assets WHERE doc_key=? LIMIT ?',
+                          (doc_key, limits.MAX_PAGES + 1))
+    while True:
+        _check_active()
+        rows = cursor.fetchmany(16)
+        if not rows:
+            break
+        for page_id, encoded in rows:
+            if type(page_id) is not str or limits._KEY.fullmatch(page_id) is None:
+                limits._fail()
+            nodes = limits.json_preflight(encoded, nodes=nodes)
+            try:
+                entries = json.loads(encoded, object_pairs_hook=job_runtime._pairs,
+                                     parse_constant=job_runtime._constant)
+            except (ValueError, UnicodeError, RecursionError, OverflowError):
+                limits._fail()
+            if type(entries) is not list or len(entries) > 200:
+                limits.quota()
+            images += len(entries)
+            if images > limits.MAX_IMAGES:
+                limits.quota()
+            limits._pages({'key': doc_key}, [{'id': page_id, 'title': '', 'level': 0,
+                'order': 0, 'text': '', 'error': '', 'fetched_at': '',
+                'images_captured': True, 'images': entries}])
+    _check_active()
+
+
+def preview_pages(doc_key: str, path=None) -> list[dict]:
+    """Bounded readback for the owned online preview, never a new writer."""
+    from . import body_preview as limits, job_runtime
+    if not job_runtime.is_worker():
+        limits._fail('input')
+    if type(doc_key) is not str or limits._KEY.fullmatch(doc_key) is None:
+        limits._fail('input')
+    path = init_db(path)
+    with closing(guard.connect(path)) as conn:
+        conn.execute('BEGIN')
+        _preview_read_limits(conn, doc_key)
+        assets, total_images = {}, 0
+        cursor = conn.execute('SELECT page_id,images_json FROM page_assets WHERE doc_key=? LIMIT ?',
+                              (doc_key, limits.MAX_PAGES + 1))
+        while True:
+            _check_active()
+            rows = cursor.fetchmany(16)
+            if not rows:
+                break
+            for page_id, encoded in rows:
+                # SQL preflight and this transaction share a snapshot; still
+                # validate concrete bytes/types before invoking a JSON decoder.
+                limits.text_bytes(encoded, limits.MAX_IMAGE_JSON_BYTES, multiline=True)
+                try:
+                    images = json.loads(encoded, object_pairs_hook=job_runtime._pairs,
+                                        parse_constant=job_runtime._constant)
+                except (ValueError, UnicodeError, RecursionError, OverflowError):
+                    limits._fail()
+                if type(images) is not list or len(images) > 200:
+                    limits.quota()
+                total_images += len(images)
+                if total_images > limits.MAX_IMAGES:
+                    limits.quota()
+                assets[page_id] = images
+        pages, total_text = [], 0
+        cursor = conn.execute(
+            'SELECT page_id,title,level,page_order,content,fetched_at FROM pages '
+            'WHERE doc_key=? ORDER BY page_order,page_id LIMIT ?', (doc_key, limits.MAX_PAGES + 1))
+        while True:
+            _check_active()
+            rows = cursor.fetchmany(16)
+            if not rows:
+                break
+            for row in rows:
+                if len(pages) >= limits.MAX_PAGES:
+                    limits.quota()
+                total_text += limits.text_bytes(row[4], limits.MAX_PAGE_BYTES, multiline=True)
+                if total_text > limits.MAX_PAGE_TEXT_BYTES:
+                    limits.quota()
+                pages.append({'id': row[0], 'title': row[1], 'level': row[2], 'order': row[3],
+                    'text': row[4], 'fetched_at': row[5], 'error': '',
+                    'images': assets.get(row[0], []), 'images_captured': row[0] in assets})
+        _check_active()
+    return pages
 
 def pages_of(doc_key: str, path=None) -> list[dict]:
     """该文档本地存档的全部页面（按侧栏顺序）。"""

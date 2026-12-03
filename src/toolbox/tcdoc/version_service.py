@@ -8,49 +8,200 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import math
 import time
 
 
-def _document(doc_key: str) -> dict:
-    from . import config
+class _CompatibilityRead:
+    """One deadline and cumulative DTO budget for a legacy-shaped result."""
+    def __init__(self, *, check=None, timeout=60.0):
+        started = time.monotonic()
+        from . import local_access as access
+        self.access = access
+        if (type(timeout) not in (int, float) or not math.isfinite(timeout)
+                or not 0 < timeout <= access.MAX_SECONDS
+                or check is not None and not callable(check)):
+            raise access.LocalAccessError("input")
+        self.deadline, self.checkpoint = started + timeout, check
+        self.nodes = self.text = self.encoded = 0
+        self.max_nodes, self.max_text = access.MAX_NODES, access.MAX_TEXT_BYTES
+        self.max_encoded, self.stopped = access.MAX_RESULT_BYTES, False
+        self.check()
 
-    key = str(doc_key or "").strip()
-    if not key or len(key) > 200:
-        raise ValueError("请选择文档")
-    doc = next((item for item in config.load_docs() if item.get("key") == key), None)
-    if doc is None:
-        raise ValueError("文档不在当前清单中，请刷新后重试")
-    return doc
+    def reject(self, reason):
+        self.stopped = True
+        raise self.access.LocalAccessError(reason)
+
+    def fail(self):
+        self.stopped = True
+
+    def check(self):
+        if self.stopped:
+            self.reject("resources")
+        if time.monotonic() >= self.deadline:
+            self.reject("timeout")
+        if self.checkpoint is not None:
+            try:
+                self.checkpoint()
+            except BaseException:
+                self.stopped = True
+                raise
+        if time.monotonic() >= self.deadline:
+            self.reject("timeout")
+
+    def remaining(self):
+        self.check()
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            self.reject("timeout")
+        return min(self.access.MAX_SECONDS, left)
+
+    def step(self):
+        self.check()
+        self.nodes += 1
+        if self.nodes > self.max_nodes:
+            self.reject("resources")
+
+    def charge(self, size):
+        self.check()
+        if size > self.max_text - self.text:
+            self.reject("resources")
+        self.text += size
+
+    def _encoded(self, size):
+        self.check()
+        if size > self.max_encoded - self.encoded:
+            self.reject("resources")
+        self.encoded += size
+
+    def accept(self, value):
+        # Check cumulative nodes/text before retaining a chunk or constructing a
+        # larger result. Count JSON bytes in bounded string pieces, never by
+        # encoding the reconstructed full document and checking it afterwards.
+        self.access.bounded_tree(value, operation=self, max_nodes=self.max_nodes,
+                                 max_string=self.max_text)
+        pending = [value]
+        while pending:
+            self.check()
+            item = pending.pop()
+            kind = type(item)
+            if kind is str:
+                self._encoded(2)
+                for start in range(0, len(item), 16384):
+                    part = json.dumps(item[start:start + 16384], ensure_ascii=True)
+                    self._encoded(len(part.encode("utf-8")) - 2)
+            elif kind in (list, dict):
+                self._encoded(2 + max(0, len(item) - 1) + (len(item) if kind is dict else 0))
+                if kind is dict:
+                    for key, part in item.items():
+                        pending.append(key)
+                        pending.append(part)
+                else:
+                    pending.extend(item)
+            else:
+                self._encoded(len(json.dumps(item, allow_nan=False)))
+        self.check()
+
+    def read(self, function, *args, **kwargs):
+        value = function(*args, **kwargs, check=self.check, timeout=self.remaining())
+        self.check()
+        self.accept(value)
+        return value["result"]
 
 
-def list_versions(doc_key: str, source: str | None = None) -> list[dict]:
-    from . import versions
-
-    doc = _document(doc_key)
+def list_versions(doc_key: str, source: str | None = None, *,
+                  check=None, timeout: float = 60.0) -> list[dict]:
+    """Assemble the complete old index shape under one bounded local read."""
+    budget = _CompatibilityRead(check=check, timeout=timeout)
     if source not in (None, "tables", "body"):
         raise ValueError("采集版本类型无效，请刷新后重试")
-    return versions.list_versions(doc["key"], source=source)
+    rows, offset, stamp, signature, seen = [], 0, "", None, set()
+    while True:
+        data = budget.read(read_local_index, doc_key, source=source or "",
+                           offset=offset, limit=200, expected_index=stamp)
+        current = (data["index_stamp"], data["total"], data["invalid_count"])
+        if signature is None:
+            signature, stamp = current, data["index_stamp"]
+        if current != signature:
+            budget.reject("changed")
+        for item in data["rows"]:
+            budget.check()
+            version_id = item["version_id"]
+            if version_id in seen or rows and rows[-1]["version_id"] <= version_id:
+                budget.reject("changed")
+            seen.add(version_id)
+            rows.append(item)
+        if data["next_offset"] == -1:
+            budget.check()
+            return rows
+        offset = data["next_offset"]
 
 
-def read_version(doc_key: str, version_id: str) -> dict:
-    from . import versions
-
-    doc = _document(doc_key)
-    return versions.read_version(doc["key"], version_id)
+def read_version(doc_key: str, version_id: str, *, check=None,
+                 timeout: float = 60.0) -> dict:
+    """Reconstruct the legacy DTO only from pinned, bounded schema-2 pages."""
+    budget = _CompatibilityRead(check=check, timeout=timeout)
+    opened = budget.read(read_local_version, doc_key, version_id)
+    stamp = opened["package_stamp"]
+    if (sum(sheet["total"] for sheet in opened["sheets"]) != opened["meta"]["rows"]
+            or len({sheet["tab_id"] for sheet in opened["sheets"]}) != len(opened["sheets"])
+            or len({page["id"] for page in opened["pages"]}) != len(opened["pages"])
+            or opened["meta"]["source"] == "tables" and opened["pages"]
+            or opened["meta"]["source"] == "body" and opened["sheets"]):
+        budget.reject("protocol")
+    if (sum(sheet["total"] for sheet in opened["sheets"]) > budget.max_nodes
+            or sum(page["total_chars"] for page in opened["pages"]) > budget.max_text):
+        budget.reject("resources")
+    result = {"meta": opened["meta"], "sheets": [], "pages": []}
+    for sheet in opened["sheets"]:
+        rows, seen, page = [], set(), 1
+        while True:
+            data = budget.read(read_local_table_page, doc_key, version_id,
+                sheet["tab_id"], expected_stamp=stamp, page=page, page_size=200)
+            if (data["meta"] != opened["meta"] or data["package_stamp"] != stamp
+                    or data["sheet"] != sheet):
+                budget.reject("changed")
+            for row in data["rows"]:
+                budget.check()
+                if row["record_id"] in seen:
+                    budget.reject("changed")
+                seen.add(row["record_id"])
+                rows.append(row)
+            if data["page"] == data["pages"]:
+                break
+            page += 1
+        result["sheets"].append({**{key: value for key, value in sheet.items()
+                                     if key != "total"}, "rows": rows})
+    for page in opened["pages"]:
+        parts, offset = [], 0
+        while True:
+            data = budget.read(read_local_body_chunk, doc_key, version_id, page["id"],
+                expected_stamp=stamp, offset=offset, limit=65536)
+            if (data["meta"] != opened["meta"] or data["package_stamp"] != stamp
+                    or data["page"] != page):
+                budget.reject("changed")
+            parts.append(data["text"])
+            if data["complete"]:
+                break
+            offset = data["next_offset"]
+        result["pages"].append({**{key: value for key, value in page.items()
+                                    if key != "total_chars"}, "text": "".join(parts)})
+    budget.check()
+    return result
 
 
 def table_page(doc_key: str, version_id: str, tab_id: str,
                page: int = 1, page_size: int = 200, *,
-               sort_column: str = "", descending: bool = False) -> dict:
+               sort_column: str = "", descending: bool = False,
+               check=None, timeout: float = 60.0) -> dict:
     """先按共享显示键排整个历史子表，再分页；不改历史原始顺序。"""
-    from toolbox.table_sort_keys import sort_key, sort_records
-    content = read_version(doc_key, version_id)
-    sheet = next((item for item in content.get("sheets", [])
+    budget = _CompatibilityRead(check=check, timeout=timeout)
+    opened = budget.read(read_local_version, doc_key, version_id)
+    sheet = next((item for item in opened["sheets"]
                   if item.get("tab_id") == tab_id), None)
     if sheet is None:
         raise ValueError("该采集版本没有此工作表，请重新选择")
-    rows = sheet.get("rows") or []
     if sort_column != "":
         columns = sheet.get("columns") or []
         try:
@@ -59,26 +210,31 @@ def table_page(doc_key: str, version_id: str, tab_id: str,
                 raise ValueError
         except (TypeError, ValueError) as exc:
             raise ValueError("排序列无效，请重新选择") from exc
-        column = columns[index - 1] if index else None
-        name = column.get("name") if isinstance(column, dict) else str(column or "")
-        rows = sort_records(rows, lambda row: sort_key(
-            (row.get("values") or {}).get(name) if index else row.get("row_no")),
-            ascending=not descending)
+        sort_column = str(index)
     try:
         page_size = max(1, min(200, int(page_size)))
-        pages = max(1, (len(rows) + page_size - 1) // page_size)
-        page = max(1, min(pages, int(page)))
+        page = max(1, min(1_000_000, int(page)))
     except (TypeError, ValueError) as exc:
         raise ValueError("页码无效，请重新选择") from exc
-    offset = (page - 1) * page_size
-    return {"sheet": {key: value for key, value in sheet.items() if key != "rows"},
-            "rows": rows[offset:offset + page_size], "total": len(rows),
-            "page": page, "pages": pages, "page_size": page_size}
+    data = budget.read(read_local_table_page, doc_key, version_id, tab_id,
+        expected_stamp=opened["package_stamp"], page=page, page_size=page_size,
+        sort_column=sort_column, descending=bool(descending))
+    if (data["meta"] != opened["meta"] or data["package_stamp"] != opened["package_stamp"]
+            or data["sheet"] != sheet):
+        budget.reject("changed")
+    budget.check()
+    return {"sheet": {key: value for key, value in sheet.items() if key != "total"},
+            **{key: data[key] for key in ("rows", "total", "page", "pages", "page_size")}}
 
 
-def read_asset(doc_key: str, version_id: str, asset_id: str) -> tuple[bytes, str]:
-    """Read digest-bound bytes only through the bounded local worker."""
-    return read_local_asset(doc_key, version_id, asset_id)
+def read_asset(doc_key: str, version_id: str, asset_id: str, *,
+               check=None, timeout: float = 60.0) -> tuple[bytes, str]:
+    """Digest-bound encoded bytes/MIME, not pixel-certified; no parent decoder."""
+    budget = _CompatibilityRead(check=check, timeout=timeout)
+    value = read_local_asset(doc_key, version_id, asset_id,
+                             check=budget.check, timeout=budget.remaining())
+    budget.check()
+    return value
 
 
 def preview_asset(doc_key: str, version_id: str, asset_id: str, batch, *, expected_stamp: str = ""):
@@ -90,39 +246,44 @@ def preview_asset(doc_key: str, version_id: str, asset_id: str, batch, *, expect
     return batch.decode(data, max_bytes=32 * 1024 * 1024)
 
 
-# New bounded facades are opt-in while the desktop/Web caller batch is pending.
-# In particular they never fall back to the legacy full-content reader when the
-# native local transport has not yet been installed.
+# Every public compatibility reader above uses these bounded facades. Missing
+# native transport or any failed chunk is a refusal, never a full-content or
+# in-process archive fallback.
 def read_local_index(doc_key: str, *, source: str = "", offset: int = 0,
-                     limit: int = 200, expected_index: str = "", check=None) -> dict:
+                     limit: int = 200, expected_index: str = "", check=None,
+                     timeout: float = 60.0) -> dict:
     from . import local_access
     return local_access.call("local_version_index", {"doc_key": doc_key},
         {"source": source, "offset": offset, "limit": limit, "expected_index": expected_index},
-        check=check)
+        check=check, timeout=timeout)
 
 
-def read_local_version(doc_key: str, version_id: str, *, expected_stamp: str = "", check=None) -> dict:
+def read_local_version(doc_key: str, version_id: str, *, expected_stamp: str = "", check=None,
+                       timeout: float = 60.0) -> dict:
     from . import local_access
     return local_access.call("local_version_open", {"doc_key": doc_key, "version_id": version_id},
-                             {"expected_stamp": expected_stamp}, check=check)
+                             {"expected_stamp": expected_stamp}, check=check, timeout=timeout)
 
 
 def read_local_table_page(doc_key: str, version_id: str, tab_id: str, *,
                           expected_stamp: str, page: int = 1, page_size: int = 200,
-                          sort_column: str = "", descending: bool = False, check=None) -> dict:
+                          sort_column: str = "", descending: bool = False, check=None,
+                          timeout: float = 60.0) -> dict:
     from . import local_access
     return local_access.call("local_version_table_page", {"doc_key": doc_key,
         "version_id": version_id, "tab_id": tab_id}, {"expected_stamp": expected_stamp,
         "page": page, "page_size": page_size, "sort_column": sort_column,
-        "descending": descending}, check=check)
+        "descending": descending}, check=check, timeout=timeout)
 
 
 def read_local_body_chunk(doc_key: str, version_id: str, page_id: str, *,
-                          expected_stamp: str, offset: int = 0, limit: int = 65536, check=None) -> dict:
+                          expected_stamp: str, offset: int = 0, limit: int = 65536, check=None,
+                          timeout: float = 60.0) -> dict:
     from . import local_access
     return local_access.call("local_version_body_chunk", {"doc_key": doc_key,
         "version_id": version_id, "page_id": page_id},
-        {"expected_stamp": expected_stamp, "offset": offset, "limit": limit}, check=check)
+        {"expected_stamp": expected_stamp, "offset": offset, "limit": limit},
+        check=check, timeout=timeout)
 
 
 def read_local_asset_chunk(doc_key: str, version_id: str, asset_id: str, *,

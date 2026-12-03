@@ -555,61 +555,43 @@ def _meta(manifest: dict) -> dict:
             "name": str(meta.get("name") or manifest["doc_key"])}
 
 
-def list_versions(doc_key: str, source=None) -> list[dict]:
-    """按采集时间新到旧列出可读索引；损坏版本不影响其它版本显示。"""
-    key = _key(doc_key)
+def _compatibility_read(function, *args, **kwargs):
+    from .local_access import LocalAccessError
+    checkpoint, caller_errors = kwargs.get("check"), []
+    if callable(checkpoint):
+        def preserve_checkpoint_error():
+            try:
+                checkpoint()
+            except BaseException as exc:
+                caller_errors.append(exc)
+                raise
+        kwargs["check"] = preserve_checkpoint_error
+    try:
+        return function(*args, **kwargs)
+    except LocalAccessError as exc:
+        if caller_errors and exc is caller_errors[-1]:
+            raise
+        error = VersionError(str(exc))
+        error.reason = exc.reason
+        raise error from None
+
+
+def list_versions(doc_key: str, source=None, *, check=None,
+                  timeout: float = 60.0) -> list[dict]:
+    """Bounded compatibility index; archive reads belong to the local worker."""
     if source is not None and source not in ("tables", "body"):
         raise VersionError("采集版本来源无效")
-    folder = _folder(key)
-    if not folder.is_dir():
-        return []
-    result = []
-    for target in sorted(folder.glob("*.tcdoc"), reverse=True):
-        if not _VERSION_RE.fullmatch(target.stem):
-            continue
-        try:
-            package, manifest = _package(key, target.stem)
-            with package:
-                meta = _meta(manifest)
-            if source is None or meta["source"] == source:
-                result.append(meta)
-        except (VersionError, TypeError, ValueError):
-            continue
-    return result
+    from . import version_service
+    return _compatibility_read(version_service.list_versions, doc_key, source,
+                                check=check, timeout=timeout)
 
 
-def read_version(doc_key: str, version_id: str) -> dict:
-    """校验内容摘要后返回完整表格 / 正文 DTO；不改变当前采集状态。"""
-    package, manifest = _package(doc_key, version_id)
-    with package:
-        data = _json_read(_checked(package, manifest, "content.json"))
-    if (not isinstance(data, dict) or not isinstance(data.get("sheets"), list)
-            or not isinstance(data.get("pages"), list)):
-        raise VersionError("采集版本内容结构无效")
-    # 归档仅有本模块生成的显示 DTO；拒绝图片中的额外路径 / URL，保持读取边界。
-    sheets, pages = [], []
-    for sheet in data["sheets"]:
-        if not isinstance(sheet, dict) or not isinstance(sheet.get("rows"), list) or not isinstance(sheet.get("columns"), list):
-            raise VersionError("采集版本表格结构无效")
-        rows = []
-        for row in sheet["rows"]:
-            if not isinstance(row, dict) or not isinstance(row.get("values"), dict):
-                raise VersionError("采集版本行结构无效")
-            _validate_images(row.get("images", []), manifest)
-            rows.append({key: row.get(key) for key in
-                         ("record_id", "row_no", "values", "updated_ts", "synced_at", "images")})
-        sheets.append({**{key: sheet.get(key) for key in
-                          ("tab_id", "tab_name", "kind", "columns", "skipped", "fetched_at")}, "rows": rows})
-    for page in data["pages"]:
-        if not isinstance(page, dict) or not isinstance(page.get("text"), str):
-            raise VersionError("采集版本正文结构无效")
-        _validate_images(page.get("images", []), manifest)
-        pages.append({key: page.get(key) for key in
-                      ("id", "title", "text", "level", "order", "fetched_at", "images_captured", "images")})
-    if ((manifest["meta"]["source"] == "tables" and pages)
-            or (manifest["meta"]["source"] == "body" and sheets)):
-        raise VersionError("采集版本来源与内容不匹配")
-    return {"meta": _meta(manifest), "sheets": sheets, "pages": pages}
+def read_version(doc_key: str, version_id: str, *, check=None,
+                 timeout: float = 60.0) -> dict:
+    """Return the old DTO shape only when bounded worker pages can rebuild it."""
+    from . import version_service
+    return _compatibility_read(version_service.read_version, doc_key, version_id,
+                                check=check, timeout=timeout)
 
 
 def _validate_images(images, manifest):
@@ -622,26 +604,17 @@ def _validate_images(images, manifest):
             raise VersionError("采集版本图片结构无效")
 
 
-def read_asset(doc_key: str, version_id: str, asset_id: str) -> tuple[bytes, str]:
-    """只读归档中已登记的图片字节；无网络、无文件提取。"""
-    asset_id = str(asset_id or "")
-    if not _ASSET_RE.fullmatch(asset_id):
-        raise VersionError("采集版本图片标识无效")
-    package, manifest = _package(doc_key, version_id)
-    with package:
-        entry = manifest["assets"].get(asset_id)
-        if not entry:
-            raise VersionError("采集版本中没有该图片")
-        data = _checked(package, manifest, entry["entry"])
-    mime = _image(data)
-    if mime != entry["mime"]:
-        raise VersionError("采集版本图片格式校验失败")
-    return data, mime
+def read_asset(doc_key: str, version_id: str, asset_id: str, *,
+               check=None, timeout: float = 60.0) -> tuple[bytes, str]:
+    """Bounded encoded bytes/MIME, not pixel-certified; display uses raster."""
+    from . import version_service
+    return _compatibility_read(version_service.read_asset, doc_key, version_id,
+                                asset_id, check=check, timeout=timeout)
 
 
-# Fixed local-read owner APIs. Existing full-content compatibility readers above
-# retain their old behavior until their desktop/Web callers are migrated. These
-# APIs require the private operation established by local_access.execute().
+# Fixed local-read owner APIs. Public compatibility readers above delegate to
+# the bounded service; these private owner APIs alone read archive contents and
+# require the operation established by local_access.execute().
 def _local_manifest(manifest, version_id, operation):
     from . import local_access as access
     access.bounded_tree(manifest, max_nodes=100_000, max_string=access.MAX_CELL_BYTES)

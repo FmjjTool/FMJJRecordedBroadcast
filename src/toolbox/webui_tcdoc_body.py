@@ -101,16 +101,30 @@ def _fetch(doc_key, on_status, is_cancelled):
         raise ValueError("抓取正文失败：需要登录，请稍后重试") from exc
     except Exception as exc:
         raise ValueError("抓取正文失败：网络或文档读取未完成，请重试") from exc
-    if result.get("save_error"):
+    from toolbox.tcdoc.body_preview import check_result
+    check_result(result, doc)
+    if result.get("outcome") == "cancelled":
+        exc = body_images.BodyImagesCancelled("正文抓取已取消")
+        exc.saved_pages = result.get("saved_pages")
+        raise exc
+    saved = result.get("archive")
+    if saved is None or "readback" in saved.get("error", ""):
         raise ValueError("正文已读取，但本地存档失败，请检查可用空间后重试")
-    saved = result.get("save") or {}
-    outcome = cached(doc["key"])
+    # The worker already performed bounded readback. Projection has no owner
+    # calls and cannot start a new read/budget after the one-shot delegation.
+    from toolbox.tcdoc.preview_content import image_counts
+    pages = [{name: page[name] for name in ('id', 'title', 'level', 'text', 'fetched_at', 'images_captured')}
+             | {"images": [{name: image[name] for name in ('key', 'name', 'status', 'error', 'width', 'height')}
+                            for image in page["images"]]} for page in result["pages"]]
+    outcome = {"doc_key": doc["key"], "name": result["title"], "pages": pages,
+               "images": image_counts(pages),
+               "last": max((page["fetched_at"] for page in pages), default="")}
     outcome["capture"] = {
         "pages": int(saved.get("pages") or 0),
         "skipped": int(saved.get("skipped") or 0),
         "complete": bool(saved.get("complete", True)),
-        "snapshot_failed": bool(saved.get("file_error")),
-        "version_failed": bool(saved.get("version_error")),
+        "snapshot_failed": not saved["snapshot_saved"],
+        "version_failed": not saved["version_saved"],
     }
     return outcome
 

@@ -144,6 +144,7 @@ class _DocPreviewPanel(QWidget):
         self._req = 0
         self._pages: list[dict] = []
         self._full_text = ""
+        self._body_receipt = None
         self._summary = ""
         self._cancel_fetch = Event()
         self._preview_width = 0
@@ -253,6 +254,7 @@ class _DocPreviewPanel(QWidget):
         self._doc = dict(doc) if doc else None
         self._pages = []
         self._full_text = ""
+        self._body_receipt = None
         self._summary = ""
         self._resize_timer.stop()
         self._image_sizes = {}
@@ -329,20 +331,9 @@ class _DocPreviewPanel(QWidget):
         self._text_stack.setCurrentWidget(self._skeleton)
 
         def work():
-            from toolbox.tcdoc.body_images import BodyImagesCancelled
-            try:
-                return tc_engine.collector.preview(
-                    doc, on_status=lambda s: post_to_main(self._on_status, s, req),
-                    is_cancelled=cancel_fetch.is_set)
-            except BodyImagesCancelled as exc:
-                try:
-                    saved_pages = (tc_engine.archive.pages_of(key)
-                                   if tc_cfg.pages_db_path().is_file() else [])
-                except Exception:  # noqa: BLE001 - 取消不得被本地读回错误替换
-                    saved_pages = []
-                return {"cancelled": True, "pages": saved_pages,
-                        "saved_pages": int(getattr(exc, "saved_pages", 0)),
-                        "save_error": bool(getattr(exc, "save_error", ""))}
+            return tc_engine.collector.preview(
+                doc, on_status=lambda s: post_to_main(self._on_status, s, req),
+                is_cancelled=cancel_fetch.is_set)
 
         def done(result, err):
             if (not self._preview_state["alive"] or req != self._req
@@ -357,34 +348,35 @@ class _DocPreviewPanel(QWidget):
             self.fetch_btn.setEnabled(True)
             self.fetch_btn.setText("重新抓取")
             self._text_stack.setCurrentWidget(self.text_view)
-            if result and result.get("cancelled"):
-                count = result.get("saved_pages") or 0
-                note = f"已取消（本轮保存 {count} 篇），已有存档保留"
-                if result.get("save_error"):
-                    note = "已取消，本轮完成的正文未能保存；已有存档保留"
-                pages = result.get("pages") or []
+            if not err:
+                try:
+                    from toolbox.tcdoc.body_preview import check_result
+                    check_result(result, doc)
+                except Exception:  # Late identity/DTO failure must not publish.
+                    err = True
+            cancelled_result = bool(result and result.get("outcome") == "cancelled")
+            if not err and (cancelled_result or cancel_fetch.is_set()):
+                count = result.get("saved_pages") if cancelled_result else None
+                note = (f"已取消（本轮保存 {count} 篇），已有存档保留" if count is not None else
+                        "已取消；本轮保存数量未确认，已提交的本地结果可能保留")
+                pages = (result.get("pages") or []) if cancelled_result else []
                 if pages:
-                    text = (tc_engine.collector.join_pages(pages) if len(pages) > 1
-                            else pages[0].get("text") or "")
-                    self._apply_pages(pages, text, note)
+                    self._apply_pages(pages, result.get("text") or "", note, receipt=result)
                 else:
                     self.status.setText(note)
                 self.export_btn.setEnabled(bool(self._full_text.strip()))
                 return
             if err:
-                from toolbox.tcdoc.body_images import BodyImagesCancelled
-                cancelled = cancel_fetch.is_set() or isinstance(err, BodyImagesCancelled)
-                completed = int(getattr(err, "saved_pages", 0))
-                cancel_note = (f"已取消（完成 {completed} 篇），已有存档保留" if completed
-                               else "已取消，已有存档保留")
-                self.status.setText(cancel_note if cancelled else "抓取正文失败，请重新抓取后重试")
+                # A concurrent cancel must not hide identity/protocol/cleanup
+                # failure behind a successful cancellation message.
+                self.status.setText("抓取正文已停止；已提交的本地结果可能保留，请重新抓取后重试")
                 if not self._pages:
                     self.text_view.setPlaceholderText("抓取失败，可点「重新抓取」重试")
                 self.export_btn.setEnabled(bool(self._full_text.strip()))
                 return
             text = result.get("text") or ""
             pages = result.get("pages") or []
-            save = result.get("save") or {}
+            save = result.get("archive") or {}
             if save:
                 added, updated, removed = (save.get("added", 0), save.get("updated", 0),
                                            save.get("removed", 0))
@@ -396,24 +388,29 @@ class _DocPreviewPanel(QWidget):
                     save_note += f" · {save['skipped']} 篇抓取失败，保留旧存档"
                 if save.get("complete") is False:
                     save_note += " · 页面列表未完整读取，缺失页面旧存档保留"
-                if save.get("file_error"):
+                if not save.get("snapshot_saved"):
                     save_note += " · Markdown 快照未能更新"
-                if save.get("version_error"):
+                if not save.get("version_saved"):
                     save_note += " · 采集版本保存失败，请检查磁盘空间后重新抓取"
             else:
-                save_note = " · 自动存档失败" if result.get("save_error") else ""
+                save_note = " · 自动存档未能确认，请检查可用空间后重新抓取"
             count = f"共 {len(pages)} 篇 · " if len(pages) > 1 else ""
             summary = (f"{count}{len(text)} 字 · "
                        f"{result.get('title') or doc['name']} · "
                        f"{time.strftime('%H:%M:%S')} 抓取{save_note}")
-            tip = (f"自动存档：{save['file']}" if save.get("file") else
-                   (f"自动存档失败：{result['save_error']}"
-                    if result.get("save_error") else ""))
-            self._apply_pages(pages, text, summary, tip)
+            if "readback" in save.get("error", ""):
+                summary += " · 存档读取失败，当前显示本轮预览"
+            tip = f"自动存档：{save['artifact']}" if save.get("artifact") else ""
+            self._apply_pages(pages, text, summary, tip, receipt=result)
 
         run_bg(work, done, owner=self._page_owner)
 
-    def _apply_pages(self, pages: list[dict], text: str, summary: str, tooltip: str = ""):
+    def _apply_pages(self, pages: list[dict], text: str, summary: str, tooltip: str = "",
+                     *, receipt=None):
+        if receipt is not None:
+            from toolbox.tcdoc.body_preview import check_result
+            check_result(receipt, self._doc)
+        self._body_receipt = receipt
         self._pages = pages
         self._full_text = text
         self._summary = summary + " · " + preview_content.image_summary(pages)
@@ -479,6 +476,17 @@ class _DocPreviewPanel(QWidget):
                 else self._pages)
 
     def _render_current(self, preserve_scroll=False):
+        receipt = self._body_receipt
+        doc = dict(self._doc) if self._doc else None
+        if receipt is not None:
+            try:
+                from toolbox.tcdoc.body_preview import check_result
+                check_result(receipt, doc)
+            except Exception:
+                previous = getattr(self, "_preview_batch", None)
+                if previous is not None:
+                    previous.cancel()
+                return
         if not self._pages:
             from gui_qt.tcdoc_image_resources import close_raster_preview
             close_raster_preview(self)
@@ -493,7 +501,19 @@ class _DocPreviewPanel(QWidget):
         previous = getattr(self, "_preview_batch", None)
         if previous is not None:
             previous.cancel()
-        batch = self._preview_batch = PreviewBatch()
+        if receipt is None:
+            batch = PreviewBatch()
+        else:
+            class OnlineBodyBatch(PreviewBatch):
+                def check(self):
+                    super().check()
+                    try:
+                        check_result(receipt, doc)
+                    except Exception:
+                        self.cancel()
+                        raise
+            batch = OnlineBodyBatch()
+        self._preview_batch = batch
         self._preview_state["batch"] = batch
         doc_key = (self._doc or {}).get("key")
         self._image_sizes = {}
@@ -501,33 +521,61 @@ class _DocPreviewPanel(QWidget):
         scrollbar = self.text_view.verticalScrollBar()
         fraction = scrollbar.value() / max(1, scrollbar.maximum())
         self._preview_width = max(80, self.text_view.viewport().width() - 24)
+        html = preview_content.html_for_pages(pages, max_width=self._preview_width, resources={})
+        try:
+            batch.check()
+        except Exception:
+            return
         self.text_view.clear()
-        self.text_view.setHtml(preview_content.html_for_pages(
-            pages, max_width=self._preview_width, resources={}))
+        self.text_view.setHtml(html)
         if preserve_scroll:
             scrollbar.setValue(round(fraction * scrollbar.maximum()))
 
         def work():
-            return body_resources(pages, batch)
+            batch.check()
+            result = body_resources(pages, batch)
+            batch.check()
+            return result
 
         def done(pixels, error):
             if (getattr(self, "_preview_batch", None) is not batch
                     or batch.cancelled.is_set() or doc_key != (self._doc or {}).get("key")):
                 return
+            try:
+                batch.check()
+            except Exception:
+                return
             fraction = scrollbar.value() / max(1, scrollbar.maximum())
             self.text_view.begin_pixels(batch)
+            try:
+                batch.check()
+            except Exception:
+                return
             resources = {}
             for (page_index, image_index), value in (pixels or {}).items():
+                try:
+                    batch.check()
+                except Exception:
+                    return
                 url = f"tcdoc-preview:/{batch.identity}/{page_index}/{image_index}"
                 try:
-                    resources[(page_index, image_index)] = self.text_view.add_pixels(url, value)
-                    item = resources[(page_index, image_index)]
-                    self._image_sizes[url] = (item["width"], item["height"])
-                    self._image_pixels[(page_index, image_index)] = value
+                    item = self.text_view.add_pixels(url, value)
                 except (ValueError, RuntimeError):
                     continue
-            self.text_view.setHtml(preview_content.html_for_pages(
-                pages, max_width=self._preview_width, resources=resources))
+                try:
+                    batch.check()
+                except Exception:
+                    return
+                resources[(page_index, image_index)] = item
+                self._image_sizes[url] = (item["width"], item["height"])
+                self._image_pixels[(page_index, image_index)] = value
+            html = preview_content.html_for_pages(
+                pages, max_width=self._preview_width, resources=resources)
+            try:
+                batch.check()
+            except Exception:
+                return
+            self.text_view.setHtml(html)
             scrollbar.setValue(round(fraction * scrollbar.maximum()))
 
         run_bg(work, done, owner=self._page_owner)
@@ -549,6 +597,12 @@ class _DocPreviewPanel(QWidget):
 
     def _resize_preview_images(self):
         """只调整现有图片尺寸；重建全文会反复触发滚动条显隐并打断阅读。"""
+        if self._body_receipt is not None:
+            try:
+                from toolbox.tcdoc.body_preview import check_result
+                check_result(self._body_receipt, self._doc)
+            except Exception:
+                return
         width = max(80, self.text_view.viewport().width() - 24)
         if width == self._preview_width or self._resizing_images:
             return
@@ -590,6 +644,12 @@ class _DocPreviewPanel(QWidget):
             self._resizing_images = False
 
     def _open_body_image(self, url):
+        if self._body_receipt is not None:
+            try:
+                from toolbox.tcdoc.body_preview import check_result
+                check_result(self._body_receipt, self._doc)
+            except Exception:
+                return
         from gui_qt.tcdoc_image_resources import show_raster_preview
         for key, pixels in getattr(self, "_image_pixels", {}).items():
             if url == QUrl(f"tcdoc-original:/{key[0]}/{key[1]}"):
@@ -605,9 +665,22 @@ class _DocPreviewPanel(QWidget):
 
     # ==================== 导出 ====================
 
+    def _online_preview_current(self):
+        if self._body_receipt is None:
+            return True
+        try:
+            from toolbox.tcdoc.body_preview import check_result
+            check_result(self._body_receipt, self._doc)
+        except Exception:
+            batch = getattr(self, "_preview_batch", None)
+            if batch is not None:
+                batch.cancel()
+            return False
+        return True
+
     def _export(self):
         """导出当前预览；多篇 AI 文档提供「合并 / 每篇一个文件」两种方式。"""
-        if not self._pages or not self._doc:
+        if not self._pages or not self._doc or not self._online_preview_current():
             return
         idx = self.page_combo.currentData()
         if len(self._pages) > 1:
@@ -637,44 +710,78 @@ class _DocPreviewPanel(QWidget):
         self._save_text(f"{self._doc['name']}_全部", self._doc["name"], self._full_text)
 
     def _export_each_page(self):
-        from toolbox.tcdoc import text_exports
+        if not self._online_preview_current():
+            return
+        from toolbox.tcdoc import body_preview, text_exports
+        receipt, doc = self._body_receipt, dict(self._doc)
+        request, state = self._req, self._preview_state
+
+        def check():
+            if receipt is not None:
+                body_preview.check_result(receipt, doc)
+            if (self._body_receipt is not receipt or self._doc != doc
+                    or self._req != request or self._preview_state is not state
+                    or not state["alive"]):
+                raise text_exports.TextExportError("当前正文预览已变化，请重新选择正文后导出")
+
         try:
             default = text_exports.default_export_dir()
         except Exception:  # noqa: BLE001
             QMessageBox.warning(self, "导出失败", "导出位置不可用，请检查保存位置后重试")
             return
-        folder = QFileDialog.getExistingDirectory(
-            self, "选择导出文件夹", str(default))
-        if not folder:
-            return
-        stamp = time.strftime("%Y%m%d_%H%M%S")
-        out_dir = Path(folder) / f"{tc_cfg.safe_name(self._doc['name'])}_正文_{stamp}"
         total = len(self._pages) if type(self._pages) is list else 0
         try:
+            check()
             if not 1 <= total <= text_exports.MAX_EXPORT_FILES:
                 raise text_exports.TextExportError("每次最多导出 2000 篇正文，请缩小范围后重试")
+            selected_pages = tuple((item.get("title") or f"第 {i} 篇",
+                                    item.get("error") or item.get("text") or "（空白页）")
+                                   for i, item in enumerate(self._pages, 1))
+            folder = QFileDialog.getExistingDirectory(
+                self, "选择导出文件夹", str(default))
+            if not folder or not self._online_preview_current():
+                return
+            check()
+            stamp = time.strftime("%Y%m%d_%H%M%S")
+            out_dir = Path(folder) / f"{tc_cfg.safe_name(doc['name'])}_正文_{stamp}"
             entries = []
-            for i, item in enumerate(self._pages, 1):
-                title = item.get("title") or f"第 {i} 篇"
-                body = item.get("error") or item.get("text") or "（空白页）"
+            for i, (title, body) in enumerate(selected_pages, 1):
+                check()
                 path = out_dir / f"{i:02d}_{tc_cfg.safe_name(title, f'第{i}篇')}.md"
                 entries.append((path, self._export_body(title, body, ".md")))
-            text_exports.export_texts(entries)
+            check()
+            if receipt is None:
+                text_exports.export_texts(entries, check=check)
+            else:
+                body_preview.export_texts(receipt, doc, entries, check=check)
         except Exception as exc:  # noqa: BLE001
             completed = getattr(exc, "export_completed", 0)
             message = (str(exc) if isinstance(exc, (text_exports.TextExportError, text_exports.ResourceLimitError))
                        else "保存位置不可写或文件被占用，请检查后重试")
             QMessageBox.warning(self, "导出失败", f"已导出 {completed}/{total} 篇；{message}")
             return
-        self.status.setText(f"已导出 {len(self._pages)} 篇到 {out_dir.name}")
+        self.status.setText(f"已导出 {total} 篇到 {out_dir.name}")
         self.status.setToolTip(str(out_dir))
 
     def _save_text(self, name: str, heading: str, text: str):
+        if not self._online_preview_current():
+            return
         if not (text or "").strip():
             self.status.setText("当前没有可导出的正文")
             return
         stamp = time.strftime("%Y%m%d_%H%M%S")
-        from toolbox.tcdoc import text_exports
+        from toolbox.tcdoc import body_preview, text_exports
+        receipt, doc = self._body_receipt, dict(self._doc)
+        request, state = self._req, self._preview_state
+
+        def check():
+            if receipt is not None:
+                body_preview.check_result(receipt, doc)
+            if (self._body_receipt is not receipt or self._doc != doc
+                    or self._req != request or self._preview_state is not state
+                    or not state["alive"]):
+                raise text_exports.TextExportError("当前正文预览已变化，请重新选择正文后导出")
+
         try:
             default = text_exports.default_export_dir() / f"{tc_cfg.safe_name(name)}_{stamp}.md"
         except Exception:  # noqa: BLE001
@@ -682,13 +789,20 @@ class _DocPreviewPanel(QWidget):
             return
         path, selected = QFileDialog.getSaveFileName(
             self, "导出正文", str(default), "Markdown (*.md);;文本文件 (*.txt)")
-        if not path:
+        if not path or not self._online_preview_current():
             return
         if not path.lower().endswith((".md", ".txt")):
             path += ".md" if "Markdown" in (selected or "") else ".txt"
         ext = ".md" if path.lower().endswith(".md") else ".txt"
         try:
-            text_exports.export_texts([(Path(path), self._export_body(heading, text, ext))])
+            check()
+            value = self._export_body(heading, text, ext)
+            check()
+            entries = [(Path(path), value)]
+            if receipt is None:
+                text_exports.export_texts(entries, check=check)
+            else:
+                body_preview.export_texts(receipt, doc, entries, check=check)
         except Exception as exc:  # noqa: BLE001
             message = (str(exc) if isinstance(exc, (text_exports.TextExportError, text_exports.ResourceLimitError))
                        else "保存位置不可写或文件被占用，请检查后重试")

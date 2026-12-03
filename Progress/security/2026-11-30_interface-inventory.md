@@ -1,5 +1,15 @@
 # SEC-04 接口安全存量盘点与局部隔离验收
 
+## 追加现行状态：SEC-17正文受管整轮、旧版本桥与额度基础（2026-12-03）
+
+本节限定取代旧正文父尾链及旧完整版本公开读取未受管观察；**SEC-17仍OPEN，已知12大包不减**。[专项现行续批](SEC-17_2026-12-03.md#续批正文整轮硬截止旧公开版本桥与额度基础2026-12-03)详列逐接口实现、证据与限制。
+
+- collector.preview→body_preview固定worker，capture ticket至保存/读回/snapshot/version/capture/context/browser close同原scope/一次预算；父pages_of及Web cached尾链移除。strict DTO、SQL类型/累计/JSON预检；单字节C取消最多2秒且不延原deadline，未确认保存数null/unknown，安全停止不转取消成功。
+- parent-only原scope/doc/digest receipt贯穿Qt异步像素/真实document.destroyed重入/resize/open；导出冻结receipt/doc/req/liveness/正文，逐sink check与原scope.effect，set_doc/close/destroy重入拒绝，原异常及已发布进度保留。Web纯投影保留最终guard/effect。原2秒stage62/62（全部armed/预持两HANDLE/API返回signal）、6秒61/61、control尾字节2/2；原caller45正逆保留，导出RED后当前15源69正逆均通过；Root DTO/SQL36/36、旧schema1实际metrics链15/15。边界不同不相加，history/probe/images未全重跑。
+- 旧公开version_service/versions list/read/table/asset委托schema2，≤60秒整链、跨块stamp和node/text/ASCII总量限额，禁父owner fallback；协议/Root各24、实际native11。credential-free legacy-unbound保持；encoded asset不冒称像素认证。
+- D4 P1-a只增只读Usage/Plan、strict v2 lease、当前SID/root无落盘Global mutex及DACL复核，协议/Root各24及Win3211；旧14定义不变，reserve_plan始终拒绝、零v2 writer启用，既有漏洞RED仍0/5，不声称配额修复。
+- 原53/61、58/61、身份/像素/Qt重入RED保留；正文7源/支持/caller/fixture分列_smoking/sec17_body_worker_20261203/FINAL_MANIFEST.json，Root汇总/独审在sec17_body_delivery_20261203。D1/D2/D3离线/D4全writer/D7、C1空合同及五类整体验收仍缺；受拒SQLite句柄专项/历史清理未重试。仅虚构隔离数据，无真实Cookie/配置/库/媒体/API/用户实例，无push/安装/构建/改版/发布。
+
 ## 追加现行状态：SEC-17 指标采集代与本地版本受管读取（2026-12-03）
 
 本批只关闭指标来源与本地版本读取的已验子项，SEC-17 整项仍 OPEN，已知剩余仍为12大包。完整接口、失败边界、逐组证据与未覆盖项见 [SEC-17 本批专项](SEC-17_2026-12-03.md)。

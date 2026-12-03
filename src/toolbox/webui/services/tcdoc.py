@@ -287,7 +287,7 @@ class TCDocService:
             from toolbox.tcdoc.body_images import BodyImagesCancelled
             try:
                 result = step(_body_module().fetch)(
-                    doc_key, on_status=step(lambda text: job.update(str(text))),
+                    doc_key, on_status=step(lambda text: None if job.cancel_requested else job.update(str(text))),
                     is_cancelled=step(lambda: bool(job.cancel_requested)))
                 log = step(job.log)
                 capture = result.get("capture") or {}
@@ -301,7 +301,10 @@ class TCDocService:
                     log("正文与图片已存入数据库，采集版本保存失败，请检查磁盘空间后重试")
                 return result
             except BodyImagesCancelled as exc:
-                raise JobCancelled("正文抓取已取消") from exc
+                saved = getattr(exc, "saved_pages", None)
+                message = (f"正文抓取已取消（本轮保存 {saved} 篇）" if saved is not None else
+                           "正文抓取已取消；本轮保存数量未确认，已提交的本地结果可能保留")
+                raise JobCancelled(message) from exc
 
         def run(job):
             try:
