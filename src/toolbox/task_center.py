@@ -254,14 +254,13 @@ def save_schedule(task_id: str, mode: str, time_text: str, interval: int,
     mode, time_text, interval, extra_times = _validate_schedule(
         task_id, mode, time_text, interval, extra_times)
     mode_key, time_key, interval_key = _CFG_KEYS[task_id]
+    validated_collection = None
     if task_id in _content.TASK_NAMES:
         from toolbox.content_collect import get_settings, save_settings, validate_settings
         values = get_settings(task_id)["values"] if collection is None else collection
-        # 在触碰任一设置前验证对象与参数；不把空订阅登记成可执行计划。
-        values = validate_settings(task_id, values)
-        save_settings(task_id, values)
-        if get_settings(task_id)["values"] != values:
-            raise ValueError("采集设置保存后无法核实")
+        # 先完整校验但暂不写入订阅。这样计划配置的写入/读回失败时，
+        # 不会留下已经变更的内容采集设置。
+        validated_collection = validate_settings(task_id, values)
     cfg = load_convert_config()
     if task_id == "tcdoc":
         from toolbox.tcdoc.schedule_settings import (
@@ -292,6 +291,11 @@ def save_schedule(task_id: str, mode: str, time_text: str, interval: int,
         from toolbox.tcdoc.schedule_settings import CONFIG_KEY
         if persisted.get(CONFIG_KEY) != cfg.get(CONFIG_KEY):
             raise ValueError("采集选项保存后无法核实")
+    if validated_collection is not None:
+        from toolbox.content_collect import get_settings, save_settings
+        save_settings(task_id, validated_collection)
+        if get_settings(task_id)["values"] != validated_collection:
+            raise ValueError("采集设置保存后无法核实")
 
 
 def _native_install_receipt(task_id: str) -> str:
