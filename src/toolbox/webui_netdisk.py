@@ -6,10 +6,14 @@
 
 from __future__ import annotations
 
+import json
+import math
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
+
+from toolbox.output_privacy import json_bytes, public_payload
 
 ROOT_IDS = {"quark": "0", "baidu": "/", "yun139": "/", "115": "0"}
 _MAX_LIST = 3000
@@ -20,6 +24,117 @@ _AUTO_EXTRACT_MAX_RATIO = 500
 _MAX_REMOTE_ID_LENGTH = 4096
 _MAX_REMOTE_NAME_LENGTH = 255
 _MAX_REMOTE_SIZE = 2 ** 63 - 1
+
+
+_OUTPUT_CONTROLS = {
+    "overview": {
+        "total": int,
+        "mappings": [{"id": str, "provider": str, "enabled": bool,
+                      "share": bool, "max_file_mb": int, "files": int, "bytes": int}],
+        "runs": [{"scanned": int, "uploaded": int, "skipped": int,
+                  "failed": int, "bytes": int, "ok": bool}],
+        "schedule": {"mode": str, "time": str, "interval_minutes": int},
+        "providers": [{"value": str}],
+        "root_ids": {"quark": str, "baidu": str, "yun139": str, "115": str},
+    },
+    "save_mapping": {"ok": bool, "id": str},
+    "set_mapping_enabled": {"ok": bool, "id": str, "enabled": bool},
+    "delete_mapping": {"ok": bool, "id": str},
+    "backup": {"ok": bool, "cancelled": bool, "groups": int,
+               "uploaded": int, "skipped": int, "failed": int, "bytes": int,
+               "shares": [{}], "failures": [{}]},
+    "cloud_list": {"provider": str, "fid": str, "total": int, "truncated": bool,
+                   "entries": [{"fid": str, "name": str, "download_id": str,
+                                "dir": bool, "size": int}]},
+    "cloud_download": {"ok": bool, "cancelled": bool, "downloaded": int,
+                       "failed": int, "auto_extract": bool, "extracted": int,
+                       "extract_failed": int, "extract_skipped": int,
+                       "extract_tool_unavailable": bool, "bytes": int,
+                       "failures": [{}], "extract_failures": [{}]},
+}
+
+
+def _output_controls(value, schema):
+    remaining = 100_000
+
+    def snapshot(item, shape):
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0:
+            raise ValueError()
+        if shape in (str, int, bool):
+            if type(item) is not shape:
+                raise ValueError()
+            if shape is int and (item < 0 or item.bit_length() > 4096):
+                raise ValueError()
+            if shape is str and len(item) > 2 * 1024 * 1024:
+                raise ValueError()
+            return item
+        if type(shape) is list:
+            if type(item) is not list or len(item) > remaining:
+                raise ValueError()
+            return tuple(snapshot(child, shape[0]) for child in item)
+        if (type(item) is not dict or len(item) > 100_000
+                or any(type(key) is not str for key in item)):
+            raise ValueError()
+        return tuple((key, snapshot(item[key], child))
+                     for key, child in shape.items())
+
+    return snapshot(value, schema)
+
+
+def _public_output(kind, value):
+    try:
+        schema = _OUTPUT_CONTROLS[kind]
+        controls = _output_controls(value, schema)
+        clean = public_payload(value)
+        # Inspect complete text before retaining the original display length.
+        if kind == "overview":
+            for row in clean.get("runs", []):
+                if "message" in row:
+                    row["message"] = row["message"][:200]
+        elif kind == "save_mapping":
+            if "summary" in clean:
+                clean["summary"] = clean["summary"][:200]
+        elif kind in ("backup", "cloud_download"):
+            field = "message" if kind == "backup" else "error"
+            for row in clean.get("failures", []):
+                if field in row:
+                    row[field] = row[field][:200]
+        output = json.loads(json_bytes(clean))
+        if _output_controls(output, schema) != controls:
+            raise ValueError()
+        return output
+    except Exception:
+        raise ValueError() from None
+
+
+def _callback_text(value):
+    clean = public_payload(value)
+    if type(clean) is not str:
+        raise ValueError()
+    clean = clean.replace("\r", "\\r").replace("\n", "\\n").replace("\t", "\\t")
+    data = json_bytes(clean)
+    output = json.loads(data)
+    if len(data) > 16 * 1024 or type(output) is not str or output != clean:
+        raise ValueError()
+    return output
+
+
+def _callback_progress(fraction, text):
+    if fraction is not None:
+        if (type(fraction) not in (int, float)
+                or (type(fraction) is int and fraction.bit_length() > 4096)
+                or (type(fraction) is float and not math.isfinite(fraction))):
+            raise ValueError()
+    text = _callback_text(text)
+    data = json_bytes({"fraction": fraction, "text": text})
+    output = json.loads(data)
+    if (len(data) > 16 * 1024 or type(output) is not dict
+            or type(output["fraction"]) is not type(fraction)
+            or output["fraction"] != fraction or output["text"] != text):
+        raise ValueError()
+    return output["fraction"], output["text"]
 
 
 def _modules():
@@ -91,7 +206,7 @@ def overview() -> dict:
         "failed": row.get("failed") or 0,
         "bytes": row.get("bytes") or 0,
         "ok": bool(row.get("ok")),
-        "message": str(row.get("message") or "")[:200],
+        "message": str(row.get("message") or ""),
     } for row in runs]
     try:
         schedule = qconfig.load_schedule()
@@ -101,7 +216,7 @@ def overview() -> dict:
         log_lines = _tail(qjob._log_path())
     except Exception:
         log_lines = []
-    return {
+    return _public_output("overview", {
         "mappings": rows,
         "total": len(rows),
         "runs": run_rows,
@@ -113,7 +228,7 @@ def overview() -> dict:
         "default_save_dir": str(_default_save_dir()),
         "note": ("可新增 / 编辑 / 启停 / 删除备份映射，并「立即备份」；"
                  "「文件下载」可浏览云端目录并下载到导出目录或工作目录内。"),
-    }
+    })
 
 
 def _default_save_dir() -> Path:
@@ -169,8 +284,8 @@ def save_mapping(payload: dict) -> dict:
     mapping.share_expire = expire
     mapping.share_passcode = bool(payload.get("share_passcode"))
     qconfig.update_mapping(mapping)
-    return {"ok": True, "id": mapping.id,
-            "summary": ("已保存映射：" + mapping.title())[:200]}
+    return _public_output("save_mapping", {"ok": True, "id": mapping.id,
+            "summary": ("已保存映射：" + mapping.title())})
 
 
 def set_mapping_enabled(payload: dict) -> dict:
@@ -182,8 +297,8 @@ def set_mapping_enabled(payload: dict) -> dict:
         raise ValueError("映射不存在，可能已被删除")
     mapping.enabled = bool(payload.get("enabled"))
     qconfig.update_mapping(mapping)
-    return {"ok": True, "id": mapping.id, "enabled": mapping.enabled,
-            "summary": "已" + ("启用" if mapping.enabled else "停用") + "该映射"}
+    return _public_output("set_mapping_enabled", {"ok": True, "id": mapping.id, "enabled": mapping.enabled,
+            "summary": "已" + ("启用" if mapping.enabled else "停用") + "该映射"})
 
 
 def delete_mapping(payload: dict) -> dict:
@@ -194,7 +309,7 @@ def delete_mapping(payload: dict) -> dict:
     mapping_id = str(payload.get("id") or "").strip()
     if not qconfig.delete_mapping(mapping_id):
         raise ValueError("映射不存在，可能已被删除")
-    return {"ok": True, "id": mapping_id, "summary": "已删除该备份映射"}
+    return _public_output("delete_mapping", {"ok": True, "id": mapping_id, "summary": "已删除该备份映射"})
 
 
 def backup(on_progress=None, on_log=None, is_cancelled=None) -> dict:
@@ -213,18 +328,26 @@ def backup(on_progress=None, on_log=None, is_cancelled=None) -> dict:
             stop_event.set()
         if not on_progress:
             return
-        percent = int(payload.get("percent") or 0)
-        phase = str(payload.get("phase") or "")
-        name = str(payload.get("name") or "")
-        text = {"mapping": "第 %d/%d 组：%s" % (int(payload.get("current") or 0) + 1,
-                                               int(payload.get("total") or 0), name),
-                "hash": "校验中 · " + name,
-                "file": "上传中 · " + name}.get(phase) or name or "备份中"
-        on_progress(percent / 100, text)
+        try:
+            percent = int(payload.get("percent") or 0)
+            phase = str(payload.get("phase") or "")
+            name = str(payload.get("name") or "")
+            text = {"mapping": "第 %d/%d 组：%s" % (int(payload.get("current") or 0) + 1,
+                                                   int(payload.get("total") or 0), name),
+                    "hash": "校验中 · " + name,
+                    "file": "上传中 · " + name}.get(phase) or name or "备份中"
+            args = _callback_progress(percent / 100, text)
+        except Exception:
+            return
+        on_progress(*args)
 
     def log(message) -> None:
         if on_log:
-            on_log(str(message))
+            try:
+                text = _callback_text(str(message))
+            except Exception:
+                return
+            on_log(text)
 
     started = time.strftime("%Y-%m-%d %H:%M:%S")
     results = qbackup.run_all(mappings, progress=progress, log=log,
@@ -247,7 +370,7 @@ def backup(on_progress=None, on_log=None, is_cancelled=None) -> dict:
     shares = [{"url": item.share_url,
                "passcode": getattr(item, "share_passcode", "")}
               for item in results if getattr(item, "share_url", "")]
-    return {
+    return _public_output("backup", {
         "ok": not stop_event.is_set() and not failed,
         "cancelled": stop_event.is_set(),
         "groups": len(results),
@@ -257,13 +380,13 @@ def backup(on_progress=None, on_log=None, is_cancelled=None) -> dict:
         "bytes": total_bytes,
         "shares": shares,
         "failures": [{"local_dir": item.local_dir,
-                      "message": str(item.message or "")[:200]}
+                      "message": str(item.message or "")}
                      for item in failed],
         "summary": (f"备份完成：上传 {uploaded} · 跳过 {skipped} · "
                     f"{_human_size(total_bytes)}"
                     + (f" · {len(failed)} 组失败" if failed else ""))
                    + ("（已停止）" if stop_event.is_set() else ""),
-    }
+    })
 
 
 def ensure_cloud_list(payload: dict) -> dict:
@@ -336,9 +459,9 @@ def cloud_list(provider: str, fid: str) -> dict:
     except Exception as exc:  # noqa: BLE001 - 各后端异常类型不同
         raise ValueError("读取云端目录失败，请检查账户或网络后重试") from exc
     entries.sort(key=lambda item: (not item["dir"], item["name"]))
-    return {"provider": provider, "fid": fid, "entries": entries,
+    return _public_output("cloud_list", {"provider": provider, "fid": fid, "entries": entries,
             "total": len(entries), "truncated": truncated,
-            "note": "只读列目录；勾选文件或进入文件夹后可下载。"}
+            "note": "只读列目录；勾选文件或进入文件夹后可下载。"})
 
 
 def _entry_row(entry: dict) -> dict:
@@ -585,12 +708,21 @@ def cloud_download(payload: dict, on_progress=None, on_log=None,
         if is_cancelled and is_cancelled():
             stop_event.set()
         if on_progress:
-            on_progress(done / total if total else None,
-                        f"{name} {_human_size(done)}/{_human_size(total)}")
+            try:
+                args = _callback_progress(
+                    done / total if total else None,
+                    f"{name} {_human_size(done)}/{_human_size(total)}")
+            except Exception:
+                return
+            on_progress(*args)
 
     def log(message) -> None:
         if on_log:
-            on_log(str(message))
+            try:
+                text = _callback_text(str(message))
+            except Exception:
+                return
+            on_log(text)
 
     downloader = qdownload.Downloader(
         client, save_dir, on_progress=progress, on_log=log,
@@ -644,11 +776,16 @@ def cloud_download(payload: dict, on_progress=None, on_log=None,
                         stop_event.set()
                     if on_progress:
                         try:
-                            pct = max(0, min(100, int(percent)))
-                        except (TypeError, ValueError):
-                            pct = 0
-                        fraction = (index + pct / 100) / len(archives)
-                        on_progress(fraction, f"解压 {item.name} · {pct}%")
+                            try:
+                                pct = max(0, min(100, int(percent)))
+                            except (TypeError, ValueError):
+                                pct = 0
+                            fraction = (index + pct / 100) / len(archives)
+                            args = _callback_progress(
+                                fraction, f"解压 {item.name} · {pct}%")
+                        except Exception:
+                            return
+                        on_progress(*args)
 
                 try:
                     archive_path, out_dir = _validate_extract_paths(
@@ -715,7 +852,7 @@ def cloud_download(payload: dict, on_progress=None, on_log=None,
             summary += " · 没有新下载的压缩包需要解压"
     if stop_event.is_set():
         summary += "（已停止）"
-    return {
+    return _public_output("cloud_download", {
         "ok": not stop_event.is_set() and not failed,
         "cancelled": stop_event.is_set(),
         "downloaded": len(ok),
@@ -728,10 +865,10 @@ def cloud_download(payload: dict, on_progress=None, on_log=None,
         "extract_tool_unavailable": extract_tool_unavailable,
         "bytes": total_bytes,
         "save_dir": str(save_dir),
-        "failures": [{"name": item.name, "error": str(item.message or "")[:200]}
+        "failures": [{"name": item.name, "error": str(item.message or "")}
                      for item in failed][:50],
         "summary": summary,
-    }
+    })
 
 
 def _human_size(value) -> str:

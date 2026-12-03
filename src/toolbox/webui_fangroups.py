@@ -5,9 +5,133 @@
 
 from __future__ import annotations
 
+import json
+import math
 import re
 
-from toolbox.output_privacy import public_payload as _public
+from toolbox.output_privacy import clean_text, json_bytes, public_payload as _public
+
+
+_QQ_ROW_CONTROLS = {
+    "no": (str,), "members": (int, type(None)), "delta": (int, type(None)),
+    "status": (str,), "has_avatar": (bool,), "subscribed": (bool,),
+}
+_BATCH_CONTROLS = {
+    "total": (int,), "ok": (int,), "failed": (int,), "skipped": (int,),
+    "unprocessed": (int,), "cancelled": (bool,), "partial": (bool,),
+    "receipts": [{"index": (int,), "no": (str,), "name": (str,),
+                  "state": (str,), "history_saved": (bool,),
+                  "subscribed": (bool,), "verified": (bool,), "recovery": [(str,)]}],
+    "results": [{"no": (str,), "name": (str,), "members": (int, type(None)),
+                 "delta": (int, type(None)), "subscribed": (bool,)}],
+}
+_PLAN_CONTROLS = {
+    "plan_id": (str,), "expires_in": (int,), "total": (int,),
+    "items": [{"index": (int,), "no": (str,), "source": (str,), "action": (str,)}],
+}
+
+
+def _output_controls(value, schema):
+    """Snapshot only materialized JSON controls; never invoke model protocols."""
+    nodes = 0
+    def project(item, rule):
+        nonlocal nodes
+        nodes += 1
+        if nodes > 100000:
+            raise ValueError
+        if type(rule) is dict:
+            if type(item) is not dict:
+                raise ValueError
+            return {key: project(item[key], child) for key, child in rule.items()}
+        if type(rule) is list:
+            if type(item) is not list or len(item) > 100000 - nodes:
+                raise ValueError
+            return [project(child, rule[0]) for child in item]
+        kind = type(item)
+        if kind not in rule or kind is float and not math.isfinite(item):
+            raise ValueError
+        return (kind.__name__, item.hex() if kind is float else item)
+    return project(value, schema)
+
+
+def _output_success(value, controls=None):
+    try:
+        expected = _output_controls(value, controls) if controls is not None else None
+        cleaned = _public(value)
+        result = json.loads(json_bytes(cleaned))
+        if type(result) is not dict or result != cleaned:
+            raise ValueError
+        if controls is not None and _output_controls(result, controls) != expected:
+            raise ValueError
+        return result
+    except Exception:
+        raise ValueError() from None
+
+
+def _output_batch_check(value):
+    try:
+        _output_controls(value, _BATCH_CONTROLS)
+        for receipt in value["receipts"]:
+            if (not re.fullmatch(r"[0-9]{5,12}", receipt["no"])
+                    or receipt["state"] not in (
+                        "completed", "skipped", "failed", "partial", "uncertain",
+                        "cancelled", "unprocessed")):
+                raise ValueError
+        for row in value["results"]:
+            if not re.fullmatch(r"[0-9]{5,12}", row["no"]):
+                raise ValueError
+    except Exception:
+        raise ValueError() from None
+
+
+def _output_batch(value, single=False):
+    _output_batch_check(value)
+    controls = _BATCH_CONTROLS
+    if single:
+        if value["results"]:
+            controls = dict(controls, group_no=(str,), name=(str,), members=(int, type(None)))
+    return _output_success(value, controls)
+
+
+def _output_text(value):
+    cleaned = clean_text(value)
+    if (type(cleaned) is not str or len(cleaned.encode("utf-8")) > 16 * 1024
+            or json.loads(json_bytes(cleaned)) != cleaned):
+        raise ValueError
+    return cleaned
+
+
+class _OutputCallback:
+    """Keep the owner's original truth test and external consumer exception path."""
+    def __init__(self, consumer, progress):
+        self.consumer, self.progress = consumer, progress
+
+    def __bool__(self):
+        return bool(self.consumer)
+
+    def __call__(self, *values):
+        try:
+            if self.progress:
+                fraction, message = values
+                if (type(fraction) not in (int, float)
+                        or type(fraction) is float and not math.isfinite(fraction)):
+                    return
+                text = _output_text(message)
+                output = _output_success({"fraction": fraction, "message": text},
+                    {"fraction": (int, float), "message": (str,)})
+                arguments = (output["fraction"], output["message"])
+            else:
+                message, = values
+                text = _output_text(message)
+                output = _output_success({"message": text}, {"message": (str,)})
+                arguments = (output["message"],)
+        except Exception:
+            return
+        self.consumer(*arguments)
+
+
+def _output_callback(consumer, progress=False):
+    return consumer if consumer is None else _OutputCallback(consumer, progress)
 
 
 def _service():
@@ -17,7 +141,7 @@ def _service():
 
 def _qq_public_row(row) -> dict:
     """只输出展示字段，分享输入与本地头像路径不离开服务端。"""
-    return _public({
+    return _output_success({
         "no": row.no,
         "name": row.name,
         "members": row.member_count,
@@ -28,14 +152,15 @@ def _qq_public_row(row) -> dict:
         "updated": row.fetched_at,
         "has_avatar": bool(row.avatar_path),
         "subscribed": bool(row.share_url),
-    })
+    }, _QQ_ROW_CONTROLS)
 
 
 def overview() -> dict:
     groups = [_qq_public_row(row) for row in _service().safe_catalog()]
-    return {"groups": groups, "total": len(groups),
+    return _output_success({"groups": groups, "total": len(groups),
             "subscribed_count": sum(row["subscribed"] for row in groups),
-            "note": "QQ群支持查询订阅、刷新、取消订阅、人数历史、导出与头像下载；取消订阅保留历史和头像。"}
+            "note": "QQ群支持查询订阅、刷新、取消订阅、人数历史、导出与头像下载；取消订阅保留历史和头像。"},
+            {"groups": [_QQ_ROW_CONTROLS], "total": (int,), "subscribed_count": (int,)})
 
 
 def _qq_refresh_error(message: str) -> str:
@@ -63,10 +188,12 @@ def qq_refresh(payload: dict | None = None, on_log=None, is_cancelled=None,
     if not values:
         raise ValueError("还没有已订阅的QQ群，请先查询并订阅")
     plan=batch.preview({'mode':'custom','text':'\n'.join(values)})
-    result=batch.execute({'plan_id':plan['plan_id'],'confirmed':True},on_log,is_cancelled,on_progress)
+    result=batch.execute({'plan_id':plan['plan_id'],'confirmed':True},
+        _output_callback(on_log),is_cancelled,_output_callback(on_progress,True))
+    _output_batch_check(result)
     result['errors']=[{'name':row['name'] or row['no'],'error':row.get('error','未完成')}
                       for row in result['receipts'] if row['state'] in {'failed','partial','uncertain'}]
-    return result
+    return _output_batch(result)
 
 
 def qq_remove(payload: dict) -> dict:
@@ -86,7 +213,8 @@ def qq_remove(payload: dict) -> dict:
     except Exception as exc:  # noqa: BLE001 - 不透传存储路径等内部信息
         raise ValueError("取消订阅失败，请稍后重试") from exc
     summary = "已取消订阅，人数历史与头像已保留" if removed else "该群未订阅，人数历史与头像已保留"
-    return {"removed": removed, "group_no": group_no, "summary": summary}
+    return _output_success({"removed": removed, "group_no": group_no, "summary": summary},
+                           {"removed": (bool,), "group_no": (str,)})
 
 
 def history(group_no: str, limit: int = 200) -> dict:
@@ -100,7 +228,8 @@ def history(group_no: str, limit: int = 200) -> dict:
             "members": row.get("member_count"),
             "name": row.get("name") or "",
         })
-    return _public({"group_no": group_no, "rows": rows, "total": len(rows)})
+    return _output_success({"group_no": group_no, "rows": rows, "total": len(rows)},
+        {"group_no": (str,), "total": (int,), "rows": [{"members": (int, type(None))}]})
 
 
 class AvatarData:
@@ -140,9 +269,10 @@ def query(payload: dict, on_log=None, is_cancelled=None) -> dict:
     if is_cancelled and is_cancelled():
         raise ValueError("任务已取消")
 
+    log = _output_callback(on_log)
     def say(message) -> None:
         if on_log:
-            on_log("正在读取粉丝群资料")
+            log("正在读取粉丝群资料")
 
     with net.scope(is_cancelled) as budget, files.configuration_scope():
         try:
@@ -192,7 +322,7 @@ def query(payload: dict, on_log=None, is_cancelled=None) -> dict:
         })
     label = fg.PLATFORM_LABELS.get(platform, platform)
     previous_at = str((previous or {}).get("fetched_at") or "")
-    return _public({
+    return _output_success({
         "platform": platform,
         "platform_label": label,
         "owner_id": owner_id,
@@ -210,17 +340,22 @@ def query(payload: dict, on_log=None, is_cancelled=None) -> dict:
                     + (f"，人数变化 {len(changes)} 个" if previous_at else "")
                     + ("，已加入定时快照" if subscribed else "")),
         "note": "快照已保存到粉丝群导出目录；查询不会修改群资料。",
-    })
+    }, {"platform": (str,), "owner_id": (str,), "total": (int,), "changes": (int,),
+        "result_id": (str,), "result_expires_in": (int,), "subscribed": (bool,),
+        "avatars": {"ok": (int,), "total": (int,)},
+        "groups": [{"group_id": (str,), "group_no": (str,),
+                    "members": (int, type(None)), "change": (int, type(None)), "avatar": (bool,)}]})
 
 
 def qq_batch_preview(payload):
     from toolbox.fan_groups_batch import preview
-    return preview(payload)
+    return _output_success(preview(payload), _PLAN_CONTROLS)
 
 
 def qq_batch(payload, on_log=None, is_cancelled=None, on_progress=None):
     from toolbox.fan_groups_batch import execute
-    return execute(payload,on_log,is_cancelled,on_progress)
+    return _output_batch(execute(payload,_output_callback(on_log),is_cancelled,
+                                 _output_callback(on_progress,True)))
 
 
 def export_result(payload):
@@ -252,7 +387,7 @@ def qq_avatars(payload: dict, on_log=None, is_cancelled=None) -> dict:
     from toolbox.fan_groups_task import safe_target_session
     from toolbox import fan_groups_http as net
     from platforms import fan_groups as fg
-    log = on_log or (lambda _msg: None)
+    log = _output_callback(on_log or (lambda _msg: None))
     force = payload.get("force",False)
     log("重新下载全部群头像" if force else "补齐缺失的群头像")
 
@@ -276,10 +411,11 @@ def qq_avatars(payload: dict, on_log=None, is_cancelled=None) -> dict:
     summary = f"已下载 {ok}/{total} 个群头像"
     if errors:
         summary += f"，失败 {len(errors)} 个"
-    return {"ok": ok, "total": total,
+    return _output_success({"ok": ok, "total": total,
             "errors": [{"name": name, "error": message}
                        for name, message in errors][:20],
-            "summary": summary,"cancelled":cancelled,"unprocessed":total-ok-len(errors)}
+            "summary": summary,"cancelled":cancelled,"unprocessed":total-ok-len(errors)},
+        {"ok": (int,), "total": (int,), "cancelled": (bool,), "unprocessed": (int,)})
 
 
 def qq_query(payload: dict, on_log=None, is_cancelled=None) -> dict:
@@ -293,8 +429,9 @@ def qq_query(payload: dict, on_log=None, is_cancelled=None) -> dict:
         raise ValueError("请粘贴群号或群资料分享链接")
     from toolbox import fan_groups_batch as batch
     plan=batch.preview({'mode':'custom','text':text},name=payload.get('name',''))
-    result=batch.execute({'plan_id':plan['plan_id'],'confirmed':True},on_log,is_cancelled)
+    result=batch.execute({'plan_id':plan['plan_id'],'confirmed':True},_output_callback(on_log),is_cancelled)
+    _output_batch_check(result)
     if result['results']:
         row=result['results'][0]
         result.update(group_no=row['no'],name=row['name'],members=row['members'])
-    return result
+    return _output_batch(result,single=True)
