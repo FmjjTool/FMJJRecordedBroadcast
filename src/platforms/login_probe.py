@@ -1,6 +1,6 @@
 """Read-only, bounded login probes for the account manager's candidate cookies.
 
-Only the two registered routes may receive the supplied in-memory credential.
+Only the registered fixed routes may receive the supplied in-memory credential.
 Uses direct pinned sockets, never environment/system proxies, a cookie jar,
 redirects, retries, browser state or authentication storage.
 """
@@ -20,6 +20,7 @@ _SLOTS = threading.BoundedSemaphore(4)
 _ROUTES = {
     'bilibili': ('api.bilibili.com', '/x/web-interface/nav', 'https://www.bilibili.com/'),
     'acfun': ('www.acfun.cn', '/rest/pc-direct/user/personalInfo', 'https://www.acfun.cn/'),
+    'weibo': ('m.weibo.cn', '/api/config', 'https://m.weibo.cn/'),
 }
 
 
@@ -37,6 +38,7 @@ class _Budget:
         self.cancelled = cancelled
         self.revoked = False
         self.lock = threading.RLock()
+        self.body_bytes = 0
 
     def check(self):
         with self.lock:
@@ -114,8 +116,12 @@ def _json(content, budget):
     return value
 
 
-def _exchange(provider, cookie, user_agent, budget):
+def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
     host, path, referer = _ROUTES[provider]
+    if weibo_uid is not None:
+        if provider != 'weibo':
+            raise _ProbeError('Invalid login profile route')
+        path = '/api/users/show?uid=' + _weibo_uid(weibo_uid)
     connection = raw = None
     try:
         budget.check()
@@ -157,13 +163,15 @@ def _exchange(provider, cookie, user_agent, budget):
             raise _ProbeError('Login response unavailable')
         if response.headers.get('content-type', '').split(';', 1)[0].strip().lower() != 'application/json':
             raise _ProbeError('Invalid login response type')
-        if response.content_length is not None and response.content_length > MAX_BODY_BYTES:
+        if (response.content_length is not None
+                and response.content_length > MAX_BODY_BYTES - budget.body_bytes):
             raise _ProbeError('Login response exceeded budget')
         content = bytearray()
         for chunk in response.iter_content(8192):
             budget.check()
-            if len(content) + len(chunk) > MAX_BODY_BYTES:
+            if len(chunk) > MAX_BODY_BYTES - budget.body_bytes:
                 raise _ProbeError('Login response exceeded budget')
+            budget.body_bytes += len(chunk)
             content.extend(chunk)
         budget.check()
         return _json(bytes(content), budget)
@@ -176,6 +184,65 @@ def _name(value):
             or any(ord(ch) < 32 or ord(ch) == 127 or ch in '\u0085\u2028\u2029' for ch in value)):
         raise _ProbeError('Invalid login profile name')
     return value.strip()
+
+
+def _weibo_uid(value):
+    if type(value) is int:
+        value = str(value)
+    if (type(value) is not str or not 0 < len(value) <= 40
+            or any(ch < '0' or ch > '9' for ch in value)):
+        raise _ProbeError('Invalid login profile identity')
+    value = value.lstrip('0')
+    if not value:
+        raise _ProbeError('Invalid login profile identity')
+    return value
+
+
+def _weibo_data(payload):
+    # Existing responses may omit the envelope code; when present it must agree.
+    if 'ok' in payload and (type(payload['ok']) is not int or payload['ok'] != 1):
+        raise _ProbeError('Unrecognized login response code')
+    data = payload.get('data')
+    if type(data) is not dict:
+        raise _ProbeError('Invalid login profile structure')
+    return data
+
+
+def _weibo_identity(data, user):
+    identities = [_weibo_uid(data[key]) for key in ('uid',) if key in data]
+    identities.extend(_weibo_uid(user[key]) for key in ('id', 'idstr') if key in user)
+    if identities and any(value != identities[0] for value in identities):
+        raise _ProbeError('Inconsistent login profile identity')
+    return identities[0] if identities else None
+
+
+def _weibo_profile(payload, cookie, user_agent, budget):
+    data = _weibo_data(payload)
+    if type(data.get('login')) is not bool:
+        raise _ProbeError('Invalid login profile structure')
+    if data['login'] is False:
+        return {'ok': False, 'username': ''}
+    user = data.get('user')
+    if user is None:
+        user = {}
+    if type(user) is not dict:
+        raise _ProbeError('Invalid login profile structure')
+    uid = _weibo_identity(data, user)
+    name = _name(user.get('screen_name', ''))
+    if not name and uid is not None:
+        # config can identify the session without embedding a user profile.
+        # This optional nickname lookup shares its slot, deadline and body cap.
+        try:
+            profile = _weibo_data(_exchange('weibo', cookie, user_agent, budget,
+                                            weibo_uid=uid))
+            returned_uid = _weibo_identity({}, profile)
+            if returned_uid != uid:
+                raise _ProbeError('Inconsistent login profile identity')
+            name = _name(profile.get('screen_name', ''))
+        except Exception:
+            budget.check()
+            name = ''
+    return {'ok': True, 'username': name}
 
 
 def _profile(provider, payload):
@@ -228,7 +295,9 @@ def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
         return unknown
     try:
         budget = _Budget(cancelled)
-        result = _profile(provider, _exchange(provider, cookie, user_agent, budget))
+        payload = _exchange(provider, cookie, user_agent, budget)
+        result = (_weibo_profile(payload, cookie, user_agent, budget)
+                  if provider == 'weibo' else _profile(provider, payload))
         budget.check()
         return result
     except _AuthRequired:

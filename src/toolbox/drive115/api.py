@@ -880,15 +880,26 @@ class Drive115Client:
         `hashes` 可提供引擎摘要，但必须与当前源文件重新计算结果一致。
         """
         path = Path(local_path)
-        size = path.stat().st_size
+        source_info = path.stat()
+        size = source_info.st_size
         if size <= 0:
             raise Drive115Error(-1, "115 不允许上传 0 字节文件")
         if size > 5 * 1024 ** 3:
             raise Drive115Error(-1, "115 单文件直传上限 5 GB（更大的文件暂未支持分片）")
         remote_dir = checked_remote_dir(remote_dir or '')
+
+        def _assert_initial_source() -> None:
+            self.session.check_active()
+            _checked_path, current = validate_upload_source(path)
+            if (_source_identity(current) != _source_identity(source_info)
+                    or current.st_ctime_ns != source_info.st_ctime_ns):
+                raise Drive115Error(-1, '上传源文件在初始校验期间变化，断点已保留并停止')
+
         if on_stage is not None:
             on_stage("hash", path.name, size)
+        _assert_initial_source()
         md5, sha1 = file_hashes(path, self.session.check_active)
+        _assert_initial_source()
         content_hashes = (md5, sha1)
         sha1 = sha1.upper()
         if hashes is not None and (not isinstance(hashes, (tuple, list)) or len(hashes) != 2

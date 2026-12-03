@@ -271,25 +271,9 @@ def _reject_json_constant(value):
 
 
 def _weibo(cookie: str) -> dict:
-    import requests
+    from platforms.login_probe import verify_login
 
-    d = requests.get("https://m.weibo.cn/api/config",
-                     headers=_headers(cookie), timeout=10).json()
-    data = d.get("data") or {}
-    if not data.get("login"):
-        return {"ok": False, "username": ""}
-    user = data.get("user") or {}
-    name = (user.get("screen_name") or "").strip()
-    uid = data.get("uid") or user.get("id")
-    if not name and uid:
-        # 2026-10 实测 config 里 user 恒为 null（只剩 uid），昵称改问 users/show
-        try:
-            u = requests.get(f"https://m.weibo.cn/api/users/show?uid={uid}",
-                             headers=_headers(cookie), timeout=10).json()
-            name = ((u.get("data") or {}).get("screen_name") or "").strip()
-        except Exception:
-            name = ""
-    return {"ok": True, "username": name}
+    return verify_login('weibo', cookie, user_agent=_headers(cookie)['User-Agent'])
 
 
 def _netease(cookie: str) -> dict:
