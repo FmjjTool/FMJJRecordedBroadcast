@@ -32,7 +32,11 @@ _MAX_HEADER = 1024
 MAX_RASTER_SIDE = 2048
 MAX_RASTER_PIXELS = 4_194_304
 MAX_RASTER_BYTES = MAX_RASTER_PIXELS * 4
+MAX_GENERAL_RASTER_SIDE = 8192
+MAX_GENERAL_RASTER_PIXELS = 40_000_000
+MAX_GENERAL_RASTER_BYTES = MAX_GENERAL_RASTER_PIXELS * 4
 MAX_UPLOAD_PNG_BYTES = 20 * 1024 * 1024
+MAX_JPEG_BYTES = 20 * 1024 * 1024
 MAX_METADATA_BYTES = 64 * 1024
 _METADATA_FORMATS = frozenset({"JPEG", "PNG", "GIF", "WEBP", "BMP", "TIFF", "HEIF", "AVIF", "ICO"})
 _FLAG = "--tcdoc-image-probe-worker"
@@ -41,6 +45,8 @@ _QUARANTINED = []
 _FORMATS = {"JPEG": (".jpg", "image/jpeg"), "PNG": (".png", "image/png"),
             "GIF": (".gif", "image/gif"), "WEBP": (".webp", "image/webp"),
             "BMP": (".bmp", "image/bmp"), "AVIF": (".avif", "image/avif")}
+_GENERAL_FORMATS = {**_FORMATS, "TIFF": (".tiff", "image/tiff"),
+                    "HEIF": (".heif", "image/heif"), "ICO": (".ico", "image/x-icon")}
 _REASONS = {"input", "size", "format", "dimensions", "frames", "pixels", "decode",
             "timeout", "busy", "start", "resources", "protocol", "cleanup", "missing_dependency"}
 
@@ -84,12 +90,26 @@ def _json(data):
 
 
 def _request_policy(value):
+    if type(value) is dict and "allowed_formats" in value:
+        formats = value["allowed_formats"]
+        if (type(formats) is not list or not 0 < len(formats) <= len(_GENERAL_FORMATS)
+                or any(type(kind) is not str or kind not in _GENERAL_FORMATS for kind in formats)
+                or len(set(formats)) != len(formats) or "operation" not in value):
+            raise ImageProbeError("input")
+        rest = _request_policy({key: val for key, val in value.items() if key != "allowed_formats"})
+        return {**rest, "allowed_formats": list(formats)}
     if type(value) is not dict or "operation" not in value:
         return _policy(value)
+    if value.get("operation") == "validate":
+        source = _policy({key: val for key, val in value.items() if key != "operation"})
+        return {**source, "operation": "validate"}
     if value.get("operation") == "metadata":
         extra = {"operation", "require_heif"}
+        if "include_exif_ifd" in value:
+            extra.add("include_exif_ifd")
         source = _policy({key: val for key, val in value.items() if key not in extra})
-        if set(value) != set(source) | extra or type(value["require_heif"]) is not bool:
+        if (set(value) != set(source) | extra or type(value["require_heif"]) is not bool
+                or ("include_exif_ifd" in value and type(value["include_exif_ifd"]) is not bool)):
             raise ImageProbeError("input")
         return dict(value)
     if value.get("operation") == "png":
@@ -99,36 +119,59 @@ def _request_policy(value):
                 or not 0 < value["png_bytes"] <= MAX_UPLOAD_PNG_BYTES):
             raise ImageProbeError("input")
         return dict(value)
+    if value.get("operation") == "jpeg":
+        extra = {"operation", "jpeg_width", "jpeg_height", "jpeg_quality", "jpeg_bytes"}
+        source = _policy({key: val for key, val in value.items() if key not in extra})
+        if (set(value) != set(source) | extra
+                or any(type(value[key]) is not int for key in extra - {"operation"})
+                or not 0 < value["jpeg_width"] <= MAX_GENERAL_RASTER_SIDE
+                or not 0 < value["jpeg_height"] <= MAX_GENERAL_RASTER_SIDE
+                or not 1 <= value["jpeg_quality"] <= 100
+                or not 0 < value["jpeg_bytes"] <= MAX_JPEG_BYTES):
+            raise ImageProbeError("input")
+        return dict(value)
     extra = {"operation", "raster_side", "raster_pixels", "raster_bytes"}
+    if "extended_formats" in value:
+        extra.add("extended_formats")
+        if type(value["extended_formats"]) is not bool:
+            raise ImageProbeError("input")
+    extended = value.get("extended_formats", False)
     source = _policy({key: val for key, val in value.items() if key not in extra})
     if (set(value) != set(source) | extra or value["operation"] != "raster"
-            or any(type(value[key]) is not int for key in extra - {"operation"})
-            or not 0 < value["raster_side"] <= MAX_RASTER_SIDE
-            or not 0 < value["raster_pixels"] <= MAX_RASTER_PIXELS
-            or not 4 <= value["raster_bytes"] <= MAX_RASTER_BYTES):
+            or any(type(value[key]) is not int for key in extra - {"operation", "extended_formats"})
+            or not 0 < value["raster_side"] <= (MAX_GENERAL_RASTER_SIDE if extended else MAX_RASTER_SIDE)
+            or not 0 < value["raster_pixels"] <= (MAX_GENERAL_RASTER_PIXELS if extended else MAX_RASTER_PIXELS)
+            or not 4 <= value["raster_bytes"] <= (MAX_GENERAL_RASTER_BYTES if extended else MAX_RASTER_BYTES)):
         raise ImageProbeError("input")
     return dict(value)
 
 
-def validate_raster(value):
+def validate_raster(value, *, extended=False):
     """Validate the only pixel DTO accepted by desktop code; no codec is used."""
+    if type(extended) is not bool:
+        raise ImageProbeError("input")
     if (type(value) is not dict or set(value) != {"width", "height", "stride", "data"}
             or any(type(value[key]) is not int for key in ("width", "height", "stride"))
             or type(value["data"]) is not bytes
             or not 0 < min(value["width"], value["height"])
-            <= max(value["width"], value["height"]) <= MAX_RASTER_SIDE
-            or value["width"] * value["height"] > MAX_RASTER_PIXELS
+            <= max(value["width"], value["height"]) <= (MAX_GENERAL_RASTER_SIDE if extended else MAX_RASTER_SIDE)
+            or value["width"] * value["height"] > (MAX_GENERAL_RASTER_PIXELS if extended else MAX_RASTER_PIXELS)
             or value["stride"] != value["width"] * 4
             or len(value["data"]) != value["stride"] * value["height"]
-            or len(value["data"]) > MAX_RASTER_BYTES):
+            or len(value["data"]) > (MAX_GENERAL_RASTER_BYTES if extended else MAX_RASTER_BYTES)):
         raise ImageProbeError("protocol")
     return value
 
 
 def _decode_raster(data, policy):
     from PIL import Image
-    source = _decode_bytes(data, policy)
-    with Image.open(io.BytesIO(data), formats=tuple(_FORMATS)) as image:
+    formats = _FORMATS
+    if policy.get("extended_formats", False):
+        _register_heif(data)
+        formats = _GENERAL_FORMATS
+    formats = _allowed_formats(policy, formats)
+    source = _decode_bytes(data, policy, formats)
+    with Image.open(io.BytesIO(data), formats=tuple(formats)) as image:
         image.seek(0)
         # The allocation from compressed input remains inside the owned Job.
         image = image.convert("RGBA")
@@ -213,10 +256,55 @@ def _decode_info(data, policy, formats):
         raise ImageProbeError("decode") from None
 
 
-def _decode_bytes(data, policy):
-    info = _decode_info(data, policy, _FORMATS)
-    extension, mime = _FORMATS[info["format"]]
+def _decode_bytes(data, policy, formats=None):
+    formats = _FORMATS if formats is None else formats
+    info = _decode_info(data, policy, formats)
+    extension, mime = formats[info["format"]]
     return {**info, "extension": extension, "mime": mime}
+
+
+def _allowed_formats(policy, defaults):
+    allowed = policy.get("allowed_formats")
+    if allowed is None:
+        return defaults
+    if isinstance(defaults, dict):
+        return {kind: value for kind, value in defaults.items() if kind in allowed}
+    return tuple(kind for kind in defaults if kind in allowed)
+
+
+def _register_heif(data, require=False):
+    heif = require or (data[4:8] == b"ftyp" and data[8:12] in
+        {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"mif1", b"msf1"})
+    try:
+        from pillow_heif import register_heif_opener
+        register_heif_opener()
+    except ImportError:
+        if heif:
+            raise ImageProbeError("missing_dependency") from None
+
+
+def _decode_jpeg(data, policy):
+    from PIL import Image
+    _register_heif(data)
+    formats = _allowed_formats(policy, _GENERAL_FORMATS)
+    _decode_info(data, policy, formats)
+    class BoundedOutput(io.BytesIO):
+        def write(self, block):
+            if len(block) > policy["jpeg_bytes"] - self.tell():
+                raise ImageProbeError("size")
+            return super().write(block)
+    with Image.open(io.BytesIO(data), formats=tuple(formats)) as image:
+        image.seek(0)
+        converted = image.convert("RGB")
+        converted.thumbnail((policy["jpeg_width"], policy["jpeg_height"]), Image.Resampling.LANCZOS)
+        converted.info.clear()
+        output = BoundedOutput()
+        converted.save(output, "JPEG", quality=policy["jpeg_quality"])
+        encoded = output.getvalue()
+        width, height = converted.size
+    header = json.dumps({"ok": True, "jpeg": {"width": width, "height": height,
+                        "length": len(encoded)}}, separators=(",", ":")).encode("ascii")
+    return struct.pack(">I", len(header)) + header + encoded
 
 
 def _decode_png(data, policy):
@@ -228,7 +316,7 @@ def _decode_png(data, policy):
     except ImportError:
         pass  # HEIF remains optional; never fall back to application decoding.
     Image.init()
-    formats = tuple(Image.OPEN)
+    formats = _allowed_formats(policy, tuple(Image.OPEN))
     source = _decode_info(data, policy, formats)
     class BoundedOutput(io.BytesIO):
         def write(self, block):
@@ -312,16 +400,29 @@ def _decode_metadata(data, policy):
     except ImportError:
         if heif:
             raise ImageProbeError("missing_dependency") from None
-    source = _decode_info(data, policy, _METADATA_FORMATS)
-    with Image.open(io.BytesIO(data), formats=tuple(_METADATA_FORMATS)) as picture:
+    formats = _allowed_formats(policy, _METADATA_FORMATS)
+    source = _decode_info(data, policy, formats)
+    with Image.open(io.BytesIO(data), formats=tuple(formats)) as picture:
         picture.seek(0)
         picture.load()
         exif = {}
-        for key, value in picture.getexif().items():
+        source_exif = picture.getexif()
+        for key, value in source_exif.items():
             name = ExifTags.TAGS.get(key, key)
             if type(name) not in (str, int) or str(name) in exif:
                 raise ImageProbeError("format")
             exif[str(name)] = value
+        if policy.get("include_exif_ifd", False):
+            # Ordinary camera timestamps live in ExifIFD rather than the root.
+            # Keep this explicit so existing tcdoc metadata contracts do not change.
+            details = source_exif.get_ifd(0x8769)
+            if len(details) > 4096:
+                raise ImageProbeError("resources")
+            for key, value in details.items():
+                name = ExifTags.TAGS.get(key, key)
+                if type(name) not in (str, int):
+                    raise ImageProbeError("format")
+                exif[str(name)] = value
         row = {key: source[key] for key in ("width", "height", "frames", "format")}
         row.update({"mode": picture.mode, "exif": exif,
                     "properties": {key: value for key, value in picture.info.items()
@@ -341,6 +442,8 @@ def _wire_limit(policy):
         return _MAX_OUTPUT + 4 + policy["raster_bytes"]
     if policy.get("operation") == "png":
         return _MAX_OUTPUT + 4 + policy["png_bytes"]
+    if policy.get("operation") == "jpeg":
+        return _MAX_OUTPUT + 4 + policy["jpeg_bytes"]
     return _MAX_OUTPUT
 
 
@@ -359,14 +462,23 @@ def _decode_worker(channel, data, policy):
             channel.send_bytes(_decode_metadata(data, policy))
             channel.close()
             return
-        result = {"ok": True, "image": _decode_bytes(data, policy)}
+        if policy.get("operation") == "jpeg":
+            channel.send_bytes(_decode_jpeg(data, policy))
+            channel.close()
+            return
+        if policy.get("operation") == "validate":
+            _register_heif(data)
+            formats = _allowed_formats(policy, _GENERAL_FORMATS)
+        else:
+            formats = _FORMATS
+        result = {"ok": True, "image": _decode_bytes(data, policy, formats)}
     except ImageProbeError as exc:
         result = {"ok": False, "reason": exc.reason}
     except BaseException:
         result = {"ok": False, "reason": "decode"}
     try:
         encoded = json.dumps(result, separators=(",", ":")).encode("ascii")
-        if type(policy) is dict and policy.get("operation") in {"raster", "png"}:
+        if type(policy) is dict and policy.get("operation") in {"raster", "png", "jpeg"}:
             encoded = struct.pack(">I", len(encoded)) + encoded
         channel.send_bytes(encoded)
     finally:
@@ -466,7 +578,9 @@ class _WindowsJob:
         self.handle = handle
         limits = Extended()
         limits.basic.flags = 0x2000 | 0x100 | 0x200 | 0x8
-        limits.basic.processes = 2
+        # Fixed gateway/decoder startup can also retain Windows venv redirectors
+        # and a console host. Keep that owned startup tree bounded as one Job.
+        limits.basic.processes = 4
         limits.process_memory = 768 * 1024 * 1024
         limits.job_memory = 1024 * 1024 * 1024
         if not self.kernel.SetInformationJobObject(handle, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
@@ -524,10 +638,12 @@ def _result(data, policy):
             raise ImageProbeError("protocol")
         raise ImageProbeError(result["reason"])
     image = result.get("image")
+    general = policy.get("extended_formats", False) or policy.get("operation") == "validate"
+    formats = _allowed_formats(policy, _GENERAL_FORMATS if general else _FORMATS)
     if (set(result) != {"ok", "image"} or type(image) is not dict
             or set(image) != {"format", "extension", "mime", "width", "height", "frames", "pixels"}
-            or type(image["format"]) is not str or image["format"] not in _FORMATS
-            or (image["extension"], image["mime"]) != _FORMATS[image["format"]]
+            or type(image["format"]) is not str or image["format"] not in formats
+            or (image["extension"], image["mime"]) != formats[image["format"]]
             or any(type(image[key]) is not int for key in ("width", "height", "frames", "pixels"))
             or not 0 < min(image["width"], image["height"]) <= max(image["width"], image["height"]) <= policy["max_side"]
             or image["width"] * image["height"] > policy["max_pixels"]
@@ -567,7 +683,8 @@ def _raster_result(data, policy):
             or raster["length"] != len(data) - 4 - length):
         raise ImageProbeError("protocol")
     return validate_raster({"width": raster["width"], "height": raster["height"],
-                            "stride": raster["stride"], "data": data[4 + length:]})
+                            "stride": raster["stride"], "data": data[4 + length:]},
+                           extended=policy.get("extended_formats", False))
 
 
 def _png_result(data, policy, check=None):
@@ -633,6 +750,70 @@ def _png_result(data, policy, check=None):
     return png
 
 
+def _jpeg_result(data, policy, check=None):
+    if len(data) < 4:
+        raise ImageProbeError("protocol")
+    length = struct.unpack(">I", data[:4])[0]
+    if not 0 < length <= _MAX_OUTPUT or len(data) < 4 + length:
+        raise ImageProbeError("protocol")
+    header = _json(data[4:4 + length])
+    if type(header) is not dict or type(header.get("ok")) is not bool:
+        raise ImageProbeError("protocol")
+    if not header["ok"]:
+        if len(data) != 4 + length:
+            raise ImageProbeError("protocol")
+        return _result(data[4:], policy)
+    row = header.get("jpeg")
+    if (set(header) != {"ok", "jpeg"} or type(row) is not dict
+            or set(row) != {"width", "height", "length"}
+            or any(type(value) is not int for value in row.values())
+            or not 0 < row["width"] <= min(policy["jpeg_width"], policy["max_side"])
+            or not 0 < row["height"] <= min(policy["jpeg_height"], policy["max_side"])
+            or row["width"] * row["height"] > policy["max_pixels"]
+            or not 0 < row["length"] <= policy["jpeg_bytes"]
+            or row["length"] != len(data) - 4 - length):
+        raise ImageProbeError("protocol")
+    jpeg = data[4 + length:]
+    if not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9"):
+        raise ImageProbeError("protocol")
+    offset, seen_frame, seen_scan = 2, False, False
+    while offset < len(jpeg):
+        if check is not None:
+            check()
+        if seen_scan:
+            offset = jpeg.find(b"\xff", offset)
+            if offset < 0 or offset + 1 >= len(jpeg):
+                raise ImageProbeError("protocol")
+            marker = jpeg[offset + 1]
+            if marker == 0 or 0xD0 <= marker <= 0xD7:
+                offset += 2
+                continue
+            if marker == 0xD9 and offset + 2 == len(jpeg):
+                return jpeg
+            raise ImageProbeError("protocol")
+        if offset + 4 > len(jpeg) or jpeg[offset] != 0xFF:
+            raise ImageProbeError("protocol")
+        marker = jpeg[offset + 1]
+        size = struct.unpack(">H", jpeg[offset + 2:offset + 4])[0]
+        end = offset + size + 2
+        if size < 2 or end > len(jpeg) or marker not in {0xE0, 0xDB, 0xC0, 0xC4, 0xDA}:
+            raise ImageProbeError("protocol")
+        body = jpeg[offset + 4:end]
+        if marker == 0xE0 and (len(body) != 14 or not body.startswith(b"JFIF\0")):
+            raise ImageProbeError("protocol")
+        if marker == 0xC0:
+            if (seen_frame or len(body) != 15 or body[0] != 8 or body[5] != 3
+                    or struct.unpack(">HH", body[1:5]) != (row["height"], row["width"])):
+                raise ImageProbeError("protocol")
+            seen_frame = True
+        if marker == 0xDA:
+            if not seen_frame or len(body) != 10 or body[0] != 3:
+                raise ImageProbeError("protocol")
+            seen_scan = True
+        offset = end
+    raise ImageProbeError("protocol")
+
+
 def _metadata_result(data, policy):
     if not 0 < len(data) <= MAX_METADATA_BYTES:
         raise ImageProbeError("protocol")
@@ -645,7 +826,8 @@ def _metadata_result(data, policy):
     if (set(result) != {"ok", "metadata"} or type(row) is not dict
             or set(row) != {"width", "height", "frames", "format", "mode", "exif", "properties"}
             or any(type(row[key]) is not int for key in ("width", "height", "frames"))
-            or type(row["format"]) is not str or row["format"] not in _METADATA_FORMATS
+            or type(row["format"]) is not str
+            or row["format"] not in _allowed_formats(policy, _METADATA_FORMATS)
             or type(row["mode"]) is not str or not 0 < len(row["mode"]) <= 32
             or any(not 32 <= ord(char) <= 126 for char in row["mode"])
             or not 0 < min(row["width"], row["height"]) <= max(row["width"], row["height"]) <= policy["max_side"]
@@ -659,26 +841,55 @@ def _metadata_result(data, policy):
 
 def metadata_image(data: bytes, *, max_bytes=32 * 1024 * 1024, max_pixels=50_000_000,
                    max_side=32768, max_frames=256, max_total_pixels=200_000_000,
-                   require_heif=False, timeout=10.0, check=None) -> dict:
+                   require_heif=False, include_exif_ifd=False, allowed_formats=None,
+                   timeout=10.0, check=None) -> dict:
     """Decode all source frames and return bounded plain offline metadata."""
     if type(data) is not bytes or not data:
         raise ImageProbeError("size")
-    policy = _request_policy({"length": len(data), "max_bytes": max_bytes,
+    request = {"length": len(data), "max_bytes": max_bytes,
         "max_pixels": max_pixels, "max_side": max_side, "max_frames": max_frames,
         "max_total_pixels": max_total_pixels, "operation": "metadata",
-        "require_heif": require_heif})
+        "require_heif": require_heif}
+    if type(include_exif_ifd) is not bool:
+        raise ImageProbeError("input")
+    if include_exif_ifd:
+        request["include_exif_ifd"] = True
+    if allowed_formats is not None:
+        request["allowed_formats"] = list(allowed_formats) if type(allowed_formats) in (list, tuple) else allowed_formats
+    policy = _request_policy(request)
     return _run_probe(data, policy, timeout, check)
 
 
 def png_image(data: bytes, *, max_bytes=20 * 1024 * 1024, max_pixels=50_000_000,
               max_side=32768, max_frames=256, max_total_pixels=200_000_000,
-              png_bytes=MAX_UPLOAD_PNG_BYTES, timeout=10.0, check=None) -> bytes:
+              png_bytes=MAX_UPLOAD_PNG_BYTES, allowed_formats=None, timeout=10.0, check=None) -> bytes:
     """Convert upload-only formats inside the owned Job without resizing."""
     if type(data) is not bytes or not data:
         raise ImageProbeError("size")
-    policy = _request_policy({"length": len(data), "max_bytes": max_bytes,
+    request = {"length": len(data), "max_bytes": max_bytes,
         "max_pixels": max_pixels, "max_side": max_side, "max_frames": max_frames,
-        "max_total_pixels": max_total_pixels, "operation": "png", "png_bytes": png_bytes})
+        "max_total_pixels": max_total_pixels, "operation": "png", "png_bytes": png_bytes}
+    if allowed_formats is not None:
+        request["allowed_formats"] = list(allowed_formats) if type(allowed_formats) in (list, tuple) else allowed_formats
+    policy = _request_policy(request)
+    return _run_probe(data, policy, timeout, check)
+
+
+def jpeg_image(data: bytes, *, max_bytes=20 * 1024 * 1024, max_pixels=40_000_000,
+               max_side=8192, max_frames=128, max_total_pixels=80_000_000,
+               width=1920, height=1080, quality=90, jpeg_bytes=2 * 1024 * 1024,
+               allowed_formats=None, timeout=10.0, check=None) -> bytes:
+    """Decode/check every frame and generate one bounded metadata-free JPEG."""
+    if type(data) is not bytes or not data:
+        raise ImageProbeError("size")
+    request = {"length": len(data), "max_bytes": max_bytes,
+        "max_pixels": max_pixels, "max_side": max_side, "max_frames": max_frames,
+        "max_total_pixels": max_total_pixels, "operation": "jpeg",
+        "jpeg_width": width, "jpeg_height": height, "jpeg_quality": quality,
+        "jpeg_bytes": jpeg_bytes}
+    if allowed_formats is not None:
+        request["allowed_formats"] = list(allowed_formats) if type(allowed_formats) in (list, tuple) else allowed_formats
+    policy = _request_policy(request)
     return _run_probe(data, policy, timeout, check)
 
 
@@ -694,22 +905,45 @@ def probe_image(data: bytes, *, max_bytes=32 * 1024 * 1024, max_pixels=50_000_00
     return _run_probe(data, policy, timeout, check)
 
 
+def validate_image(data: bytes, *, max_bytes=20 * 1024 * 1024, max_pixels=40_000_000,
+                   max_side=8192, max_frames=128, max_total_pixels=80_000_000,
+                   allowed_formats=None, timeout=10.0, check=None) -> dict:
+    """Check all source frames without imposing metadata collection limits."""
+    if type(data) is not bytes or not data:
+        raise ImageProbeError("size")
+    request = {"length": len(data), "max_bytes": max_bytes,
+        "max_pixels": max_pixels, "max_side": max_side, "max_frames": max_frames,
+        "max_total_pixels": max_total_pixels, "operation": "validate"}
+    if allowed_formats is not None:
+        request["allowed_formats"] = list(allowed_formats) if type(allowed_formats) in (list, tuple) else allowed_formats
+    policy = _request_policy(request)
+    return _run_probe(data, policy, timeout, check)
+
+
 def raster_image(data: bytes, *, max_bytes=32 * 1024 * 1024, max_pixels=50_000_000,
                  max_side=32768, max_frames=256, max_total_pixels=200_000_000,
                  raster_side=MAX_RASTER_SIDE, raster_pixels=MAX_RASTER_PIXELS,
-                 raster_bytes=MAX_RASTER_BYTES, timeout=10.0, check=None) -> dict:
+                 raster_bytes=MAX_RASTER_BYTES, extended_formats=False, allowed_formats=None,
+                 timeout=10.0, check=None) -> dict:
     """Return bounded fixed-layout RGBA, never a compressed image for Qt."""
     if type(data) is not bytes or not data:
         raise ImageProbeError("size")
-    policy = _request_policy({"length": len(data), "max_bytes": max_bytes,
+    request = {"length": len(data), "max_bytes": max_bytes,
         "max_pixels": max_pixels, "max_side": max_side, "max_frames": max_frames,
         "max_total_pixels": max_total_pixels, "operation": "raster",
-        "raster_side": raster_side, "raster_pixels": raster_pixels, "raster_bytes": raster_bytes})
+        "raster_side": raster_side, "raster_pixels": raster_pixels, "raster_bytes": raster_bytes}
+    if type(extended_formats) is not bool:
+        raise ImageProbeError("input")
+    if extended_formats:
+        request["extended_formats"] = True
+    if allowed_formats is not None:
+        request["allowed_formats"] = list(allowed_formats) if type(allowed_formats) in (list, tuple) else allowed_formats
+    policy = _request_policy(request)
     return _run_probe(data, policy, timeout, check)
 
 
 def _run_probe(data, policy, timeout, check):
-    if type(timeout) not in (int, float) or not math.isfinite(timeout) or not 0 < timeout <= 30:
+    if type(timeout) not in (int, float) or not 0 < timeout <= 30 or not math.isfinite(timeout):
         raise ImageProbeError("input")
     deadline = time.monotonic() + timeout
     def checkpoint():
@@ -779,9 +1013,13 @@ def _run_probe(data, policy, timeout, check):
             raise ImageProbeError("decode")
         encoded = bytes(output)
         if policy.get("operation") == "raster":
-            return _raster_result(encoded, policy)
+            value = _raster_result(encoded, policy)
+            checkpoint()
+            return value
         if policy.get("operation") == "png":
             return _png_result(encoded, policy, checkpoint)
+        if policy.get("operation") == "jpeg":
+            return _jpeg_result(encoded, policy, checkpoint)
         if policy.get("operation") == "metadata":
             value = _metadata_result(encoded, policy)
             checkpoint()

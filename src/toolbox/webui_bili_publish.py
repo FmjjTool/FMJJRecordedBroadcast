@@ -299,14 +299,12 @@ def _cover_relative(value, context):
     return relative
 
 
-def _image(content):
-    from PIL import Image
+def _image(content, *, check=None):
+    from .image_safety import ImageSafetyError, image_validate
     try:
-        with Image.open(BytesIO(content)) as image:
-            width, height = image.size
-            if not 0 < width <= 8192 or not 0 < height <= 8192 or width * height > 20000000:raise ValueError
-            image.load()
-    except Exception:
+        image_validate(content, max_bytes=_MAX_COVER, max_pixels=20000000, max_side=8192,
+                       allowed_formats=('JPEG', 'PNG', 'WEBP', 'BMP'), check=check)
+    except ImageSafetyError:
         raise ValueError('封面无法完整解码或超过像素预算') from None
 
 
@@ -337,7 +335,7 @@ def _local(stack, context, paths, settings, check, expected=None):
         if not 0 < snapshot['size'] <= _MAX_COVER:raise ValueError('封面为空或超过 20 MiB')
         reference = expected['snapshots'].get(cover) if expected is not None else snapshot
         if expected is not None and reference is None:raise ValueError('封面确认快照不存在')
-        content = owner.read(name, _MAX_COVER, expected=reference);_image(content)
+        content = owner.read(name, _MAX_COVER, expected=reference);_image(content, check=check)
         snapshots[cover] = owner.snapshot(name);cover_path = str(owner.path / name)
     else:
         from .utils import find_ffmpeg_exe

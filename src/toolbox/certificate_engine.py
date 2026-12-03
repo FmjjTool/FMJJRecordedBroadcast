@@ -24,7 +24,11 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import io
+import os
 import re
+import stat
+import warnings
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from functools import lru_cache
@@ -44,6 +48,10 @@ DPI = 300
 PAGE_MARGIN = 150
 FRAME_GAP = 46                   # 外框与内框间距
 MAX_IMAGES = 6                   # 图片页最多 6 张，超出部分提示另存
+MAX_IMAGE_INPUT_BYTES = 32 * 1024 * 1024
+MAX_IMAGE_INPUT_PIXELS = 40_000_000
+_IMAGE_INPUT_FORMATS = {"jpeg", "png", "gif", "webp", "bmp"}
+_REPARSE_POINT = 0x400
 
 DEFAULT_LICENSEE = "封茗囧菌数据汇总库管理组"
 APP_NAME = image_render.APP_NAME
@@ -1595,18 +1603,84 @@ def _grid_shape(count: int) -> tuple[int, int]:
     return 3, 2
 
 
+def _read_image_input(path: str | Path) -> bytes:
+    candidate = Path(path)
+    try:
+        for item in (candidate, *candidate.parents):
+            info = item.lstat()
+            if (stat.S_ISLNK(info.st_mode)
+                    or getattr(info, "st_file_attributes", 0) & _REPARSE_POINT):
+                raise ValueError("图片路径不能包含链接或重解析点")
+        before = candidate.lstat()
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                or before.st_size <= 0 or before.st_size > MAX_IMAGE_INPUT_BYTES):
+            raise ValueError("证书图片超过安全限制")
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(candidate, flags)
+        try:
+            opened = os.fstat(descriptor)
+            if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                    or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino)
+                    or opened.st_size <= 0 or opened.st_size > MAX_IMAGE_INPUT_BYTES):
+                raise ValueError("证书图片不可用")
+            with os.fdopen(descriptor, "rb") as stream:
+                descriptor = -1
+                data = stream.read(MAX_IMAGE_INPUT_BYTES + 1)
+            after = candidate.lstat()
+            if (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns) != (
+                    after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+                raise ValueError("证书图片在读取期间发生变化")
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+    except OSError as exc:
+        raise ValueError("证书图片不可用") from exc
+    if not 0 < len(data) <= MAX_IMAGE_INPUT_BYTES:
+        raise ValueError("证书图片超过安全限制")
+    return data
+
+
+def _image_dimensions(data: bytes) -> tuple[int, int]:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", Image.DecompressionBombWarning)
+        with Image.open(io.BytesIO(data)) as probe:
+            fmt = str(getattr(probe, "format", "") or "").lower()
+            width, height = probe.size
+            if fmt not in _IMAGE_INPUT_FORMATS:
+                raise ValueError("证书图片格式不受支持")
+            if width <= 0 or height <= 0 or width * height > MAX_IMAGE_INPUT_PIXELS:
+                raise ValueError("证书图片像素超过安全限制")
+            return width, height
+
+
 def _load_image(path: str | Path) -> Image.Image | None:
     try:
-        with Image.open(path) as source:
-            image = ImageOps.exif_transpose(source)
-            image.load()
-            if image.mode in ("RGBA", "LA", "P"):
-                image = image.convert("RGBA")
-                background = Image.new("RGB", image.size, "#ffffff")
-                background.paste(image, mask=image.split()[-1])
-                return background
-            return image.convert("RGB")
-    except (OSError, ValueError):
+        data = _read_image_input(path)
+        _image_dimensions(data)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(data)) as source:
+                source.load()
+                corrected = ImageOps.exif_transpose(source)
+                try:
+                    if corrected.mode in ("RGBA", "LA", "P"):
+                        foreground = corrected.convert("RGBA")
+                        try:
+                            background = Image.new("RGB", foreground.size, "#ffffff")
+                            alpha = foreground.getchannel("A")
+                            try:
+                                background.paste(foreground, mask=alpha)
+                            finally:
+                                alpha.close()
+                            return background
+                        finally:
+                            foreground.close()
+                    return corrected.convert("RGB")
+                finally:
+                    if corrected is not source:
+                        corrected.close()
+    except (OSError, ValueError, Image.DecompressionBombError,
+            Image.DecompressionBombWarning):
         return None
 
 
@@ -1669,9 +1743,10 @@ def render_image_page(data: CertificateData, images: Sequence[str | Path]) -> Im
         ratios: list[float] = []
         for path in paths:
             try:
-                with Image.open(path) as probe:
-                    ratios.append(probe.width / max(1, probe.height))
-            except (OSError, ValueError):
+                width, height = _image_dimensions(_read_image_input(path))
+                ratios.append(width / height)
+            except (OSError, ValueError, Image.DecompressionBombError,
+                    Image.DecompressionBombWarning):
                 continue
         median_ratio = sorted(ratios)[len(ratios) // 2] if ratios else 1.4
         median_ratio = max(0.4, min(3.0, median_ratio))

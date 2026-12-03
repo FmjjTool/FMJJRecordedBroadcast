@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from PySide6.QtCore import QRectF, QSize, Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
@@ -53,12 +53,14 @@ from toolbox.edit_engine import (
 )
 from toolbox.utils import format_size, is_video_file
 from toolbox.video_details import read_video_details
+from toolbox.image_safety import image_raster
 
 from gui_qt import table_sort, theme
 from gui_qt.common import FlowLayout, post_to_main, run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
 from gui_qt.row_widgets import ElidedLabel
+from gui_qt.safe_image import qimage_from_raster
 
 COMPRESS_PRESETS = {
     "light": ("轻度（画质优先）", 88, 12),
@@ -2615,15 +2617,33 @@ class EditorPage(BasePage):
                          self.player.position() or self.slider.value())
 
     def _copy_frame(self, src: Path, position: int, saved_name: str = ""):
+        token = object()
+        self._frame_copy_token = token
+        cancel_event = self._cancel
+
+        def cancelled():
+            return (self._frame_copy_token is not token
+                    or (cancel_event is not None and cancel_event.is_set()))
+
+        def checkpoint():
+            if cancelled():
+                raise RuntimeError("已停止复制帧")
+
         def job():
-            return frame_bytes(src, position, "png")
+            data = frame_bytes(src, position, "png", cancel=cancelled)
+            return image_raster(data, side=8192, max_frames=1,
+                                max_total_pixels=40_000_000,
+                                allowed_formats=("PNG",), check=checkpoint)
 
         def done(data, err):
+            if cancelled():
+                return
             if err:
                 self.app.toast(f"复制失败: {err}", "error")
                 return
-            image = QImage()
-            if not image.loadFromData(data or b""):
+            try:
+                image = qimage_from_raster(data)
+            except Exception:
                 self.app.toast("复制失败：帧数据无法解码", "error")
                 return
             QApplication.clipboard().setImage(image)

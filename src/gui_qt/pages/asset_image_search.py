@@ -9,10 +9,11 @@ L2：只负责交互与渲染，图片收集、缓存与相似度由 toolbox.ass
 from __future__ import annotations
 
 import os
+import stat
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QUrl
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QSize, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
@@ -28,6 +29,83 @@ from toolbox.config_manager import load_convert_config, save_convert_config
 _IMAGE_FILTER = "图片 (*.jpg *.jpeg *.png *.webp *.gif *.bmp)"
 _HF_REPO = "https://huggingface.co/Xenova/clip-vit-base-patch32/tree/main/onnx"
 _HF_MIRROR = "https://hf-mirror.com/Xenova/clip-vit-base-patch32/tree/main/onnx"
+_IMAGE_MAX_BYTES = 32 * 1024 * 1024
+_IMAGE_MAX_PIXELS = 20_000_000
+_IMAGE_MAX_DIMENSION = 40_000
+_IMAGE_FORMATS = {"bmp", "gif", "jpeg", "jpg", "png", "webp"}
+
+
+def _read_bounded_file(path: str) -> bytes:
+    """Read a stable, regular local image file within the decode byte budget."""
+    try:
+        source = Path(path)
+        info = source.lstat()
+    except (OSError, TypeError) as exc:
+        raise ValueError("图片文件不可用") from exc
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_nlink != 1 or info.st_size <= 0
+            or info.st_size > _IMAGE_MAX_BYTES):
+        raise ValueError("图片文件超过大小限制")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(source, flags)
+    except OSError as exc:
+        raise ValueError("图片文件不可用") from exc
+    try:
+        opened = os.fstat(descriptor)
+        identity = (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns)
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                or identity != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+                or opened.st_size <= 0 or opened.st_size > _IMAGE_MAX_BYTES):
+            raise ValueError("图片文件已发生变化")
+        with os.fdopen(descriptor, "rb") as stream:
+            descriptor = -1
+            data = stream.read(_IMAGE_MAX_BYTES + 1)
+        after = source.lstat()
+        if ((after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != identity
+                or len(data) != opened.st_size):
+            raise ValueError("图片文件在读取期间发生变化")
+    except ValueError:
+        raise
+    except OSError as exc:
+        raise ValueError("图片文件不可用") from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    if not 0 < len(data) <= _IMAGE_MAX_BYTES:
+        raise ValueError("图片文件超过大小限制")
+    return data
+
+
+def _bounded_image(path: str, size: QSize | None = None):
+    """Decode a bounded local image; never fall back to an unbounded path read."""
+    data = _read_bounded_file(path)
+    buffer = QBuffer()
+    buffer.setData(QByteArray(data))
+    if not buffer.open(QIODevice.ReadOnly):
+        raise ValueError("图片读取失败")
+    reader = QImageReader(buffer)
+    try:
+        reader.setAutoTransform(True)
+        reader.setDecideFormatFromContent(True)
+        image_format = bytes(reader.format()).decode("ascii", "ignore").lower()
+        source = reader.size()
+        if (image_format not in _IMAGE_FORMATS or not source.isValid()
+                or source.width() <= 0 or source.height() <= 0
+                or source.width() > _IMAGE_MAX_DIMENSION
+                or source.height() > _IMAGE_MAX_DIMENSION
+                or source.width() * source.height() > _IMAGE_MAX_PIXELS):
+            raise ValueError("图片尺寸或格式超过限制")
+        if size is not None and (source.width() > size.width() or source.height() > size.height()):
+            scaled = source.scaled(size, Qt.KeepAspectRatio)
+            reader.setScaledSize(QSize(max(1, scaled.width()), max(1, scaled.height())))
+        image = reader.read()
+    finally:
+        buffer.close()
+    if (image.isNull() or image.width() <= 0 or image.height() <= 0
+            or image.width() * image.height() > _IMAGE_MAX_PIXELS):
+        raise ValueError("图片解码失败或尺寸超过限制")
+    return image
 
 
 def _styles() -> str:
@@ -314,13 +392,10 @@ class ImageSearchDialog(QDialog):
 
     @staticmethod
     def _scaled_pixmap(path: str, size: QSize) -> QPixmap | None:
-        reader = QImageReader(path)
-        reader.setAutoTransform(True)
-        source = reader.size()
-        if source.isValid():
-            reader.setScaledSize(source.scaled(size, Qt.KeepAspectRatio))
-        image = reader.read()
-        return None if image.isNull() else QPixmap.fromImage(image)
+        try:
+            return QPixmap.fromImage(_bounded_image(path, size))
+        except (OSError, ValueError, RuntimeError):
+            return None
 
     def dragEnterEvent(self, event) -> None:
         if self._dropped_image(event.mimeData()):

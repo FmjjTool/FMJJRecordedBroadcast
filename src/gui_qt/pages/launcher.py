@@ -11,6 +11,8 @@
 
 import os
 import subprocess
+import threading
+import time
 import webbrowser
 
 from PySide6.QtCore import QEvent, QSize, Qt
@@ -85,6 +87,7 @@ class LauncherPage(BasePage):
         # 已链接进程树的任务列表 [(job 或 None, proc 或 None), ...]
         self._linked = []
         self._page = 0  # 当前面板页码（0 起）
+        self._icon_events = {}
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
@@ -176,6 +179,7 @@ class LauncherPage(BasePage):
         return super().eventFilter(watched, event)
 
     def _refresh_panel(self):
+        icons = []
         while self.panel_grid.count():
             item = self.panel_grid.takeAt(0)
             if item.widget():
@@ -202,17 +206,18 @@ class LauncherPage(BasePage):
             card.setCursor(Qt.PointingHandCursor)
             card.setStyleSheet(CARD_LINK_QSS if is_link else CARD_SOFT_QSS)
             pix = None
-            if icon and os.path.isfile(icon):
-                pix = QPixmap(icon)
             if pix is None or pix.isNull():
                 pix = line_icon("link" if is_link else "package",
                                 theme.color("link"), ICON_MIN).pixmap(ICON_MIN, ICON_MIN)
             card.set_icon_pixmap(pix)
+            if icon:
+                icons.append((icon, card))
             card.setText(name)
             card.clicked.connect(lambda _c=False, idx=abs_idx: self._launch_item(idx))
             cv.addWidget(card, 1)
 
             self.panel_grid.addWidget(cell, row, col)
+        self._load_icons(icons, 'panel', ICON_MAX)
         # 补满空格子保持网格均匀
         for i in range(shown, self.PAGE_SIZE):
             row, col = divmod(i, 4)
@@ -309,8 +314,10 @@ class LauncherPage(BasePage):
         self.app.toast("已链接软件进程树已全部终止", "success")
 
     def shutdown(self):
-        """软件退出：跟随进程树的软件整树一并关闭（父关子关）。"""
+        """软件退出：取消图标任务并跟随进程树关闭已链接软件。"""
+        self.on_unload()
         self._stop_all_linked_silent()
+        super().shutdown()
 
     def has_active_tasks(self):
         # 已启动的软件由主程序持有，销毁启动器界面不能顺带杀掉它们。
@@ -399,6 +406,7 @@ class LauncherPage(BasePage):
             if item.widget():
                 item.widget().deleteLater()
         self._icon_refs = []
+        icons = []
         for i, item in enumerate(self.items):
             is_link = item.get("type") == "link"
             card = QFrame()
@@ -433,12 +441,8 @@ class LauncherPage(BasePage):
             icon_lbl.setFixedSize(28, 24)
             icon_lbl.setAlignment(Qt.AlignCenter)
             icon_lbl.setStyleSheet("background: transparent; border: none;")
-            if icon_path and os.path.isfile(icon_path):
-                pm = QPixmap(icon_path)
-                if not pm.isNull():
-                    pm = pm.scaled(22, 22, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-                    icon_lbl.setPixmap(pm)
-                    self._icon_refs.append(pm)
+            if icon_path:
+                icons.append((icon_path, icon_lbl))
             h.addWidget(icon_lbl)
 
             # 路径输入（实时同步）
@@ -475,6 +479,71 @@ class LauncherPage(BasePage):
                 lambda _c=False, idx=i: self._delete_launcher_item(idx), danger=True))
 
             self.cfg_layout.addWidget(card)
+        self._load_icons(icons, 'config', 22)
+
+    def _load_icons(self, entries, kind, side):
+        """Decode bounded icon batches outside Qt; late results cannot replace a refresh."""
+        previous = self._icon_events.pop(kind, None)
+        if previous is not None:
+            previous.set()
+        if not entries:
+            return
+        cancelled = threading.Event()
+        self._icon_events[kind] = cancelled
+        deadline = time.monotonic() + 15.0
+        entries = tuple(entries[:128])
+
+        def check():
+            if cancelled.is_set() or time.monotonic() >= deadline:
+                raise ValueError('图标读取已取消或超过时间预算')
+
+        def work():
+            from toolbox.image_safety import image_raster, read_image_bytes
+            results = []
+            remaining = 64 * 1024 * 1024
+            for index, (path, _target) in enumerate(entries):
+                check()
+                if remaining <= 0:
+                    break
+                try:
+                    data = read_image_bytes(path, min(20 * 1024 * 1024, remaining), check)
+                    remaining -= len(data)
+                    raster = image_raster(data, side=side,
+                        allowed_formats=('PNG', 'JPEG', 'WEBP', 'BMP', 'GIF', 'ICO', 'TIFF'),
+                        timeout=max(0.000001, min(10.0, deadline - time.monotonic())), check=check)
+                except Exception:
+                    check()
+                    continue
+                results.append((index, raster))
+            check()
+            return results
+
+        def done(results, error):
+            if cancelled.is_set() or self._icon_events.get(kind) is not cancelled:
+                return
+            self._icon_events.pop(kind, None)
+            if error or results is None:
+                return
+            from gui_qt.safe_image import qimage_from_raster
+            from shiboken6 import isValid
+            for index, raster in results:
+                target = entries[index][1]
+                if not isValid(target):
+                    continue
+                pixmap = QPixmap.fromImage(qimage_from_raster(raster))
+                if kind == 'panel':
+                    target.set_icon_pixmap(pixmap)
+                else:
+                    target.setPixmap(pixmap)
+                    self._icon_refs.append(pixmap)
+
+        common.run_bg(work, done, owner=self)
+
+    def on_unload(self):
+        for cancelled in self._icon_events.values():
+            cancelled.set()
+        self._icon_events.clear()
+        super().on_unload()
 
     def _on_item_change(self, idx, key, value):
         if 0 <= idx < len(self.items):

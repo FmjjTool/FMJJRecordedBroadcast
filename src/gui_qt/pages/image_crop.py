@@ -12,11 +12,12 @@ Shift 加速、边界吸附（预计算行/列边缘画像，后台线程分析�
 
 import math
 import os
+import stat
 import threading
 from dataclasses import dataclass, field, replace
 from typing import Optional
 
-from PySide6.QtCore import QPointF, QPoint, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QPointF, QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor, QFont, QIcon, QImage, QImageReader, QKeySequence, QPainter, QPalette, QPen, QPixmap,
     QShortcut,
@@ -58,6 +59,10 @@ MAGNIFIER_ZOOM_MAX = 64
 EXPORT_QUALITY = 92               # JPEG/WebP 导出质量（PNG 无损）
 VALID_EXTS = (".png", ".jpg", ".jpeg", ".webp")
 FMT_BY_EXT = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".webp": "WEBP"}
+_IMAGE_MAX_BYTES = 32 * 1024 * 1024
+_IMAGE_MAX_PIXELS = 20_000_000
+_IMAGE_MAX_DIMENSION = 40_000
+_IMAGE_FORMATS = {"jpeg", "jpg", "png", "webp"}
 
 C_CANVAS_BG = QColor(30, 30, 35)        # 画布深底（深浅色主题下均固定）
 C_MASK = QColor(0, 0, 0, 140)           # 裁切区外遮罩
@@ -127,18 +132,86 @@ def _image_stamp(path):
     return stat.st_mtime_ns, stat.st_size
 
 
+def _read_bounded_image(path, target_size=None):
+    """Read a stable local image with byte, format and pixel limits.
+
+    The decoder receives an in-memory bounded payload so a malformed or replaced
+    path cannot make QImageReader fall back to an unbounded full-file read.
+    Returns ``(image, source_size)`` where ``source_size`` is the metadata size
+    before optional thumbnail scaling.
+    """
+    try:
+        source_path = os.fspath(path)
+        info = os.lstat(source_path)
+    except (OSError, TypeError) as exc:
+        raise RuntimeError("图片文件不可用") from exc
+    if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_nlink", 1) != 1 or info.st_size <= 0
+            or info.st_size > _IMAGE_MAX_BYTES):
+        raise RuntimeError("图片文件超过安全限制")
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(source_path, flags)
+    except OSError as exc:
+        raise RuntimeError("图片文件不可用") from exc
+    try:
+        opened = os.fstat(descriptor)
+        identity = (opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns)
+        expected = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+        if (not stat.S_ISREG(opened.st_mode) or getattr(opened, "st_nlink", 1) != 1
+                or identity != expected or opened.st_size <= 0
+                or opened.st_size > _IMAGE_MAX_BYTES):
+            raise RuntimeError("图片文件已发生变化")
+        with os.fdopen(descriptor, "rb") as stream:
+            descriptor = -1
+            data = stream.read(_IMAGE_MAX_BYTES + 1)
+        after = os.lstat(source_path)
+        if ((after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != identity
+                or len(data) != opened.st_size):
+            raise RuntimeError("图片文件在读取期间发生变化")
+    except RuntimeError:
+        raise
+    except OSError as exc:
+        raise RuntimeError("图片文件不可用") from exc
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
+    if not 0 < len(data) <= _IMAGE_MAX_BYTES:
+        raise RuntimeError("图片文件超过安全限制")
+
+    buffer = QBuffer()
+    buffer.setData(QByteArray(data))
+    if not buffer.open(QIODevice.ReadOnly):
+        raise RuntimeError("图片读取失败")
+    reader = QImageReader(buffer)
+    try:
+        reader.setAutoTransform(True)
+        reader.setDecideFormatFromContent(True)
+        image_format = bytes(reader.format()).decode("ascii", "ignore").lower()
+        source_size = reader.size()
+        if (image_format not in _IMAGE_FORMATS or not source_size.isValid()
+                or source_size.width() <= 0 or source_size.height() <= 0
+                or source_size.width() > _IMAGE_MAX_DIMENSION
+                or source_size.height() > _IMAGE_MAX_DIMENSION
+                or source_size.width() * source_size.height() > _IMAGE_MAX_PIXELS):
+            raise RuntimeError("图片尺寸或格式超过安全限制")
+        if target_size is not None and (source_size.width() > target_size.width()
+                                        or source_size.height() > target_size.height()):
+            scaled = source_size.scaled(target_size, Qt.KeepAspectRatio)
+            reader.setScaledSize(QSize(max(1, scaled.width()), max(1, scaled.height())))
+        image = reader.read()
+    finally:
+        buffer.close()
+    if (image.isNull() or image.width() <= 0 or image.height() <= 0
+            or image.width() * image.height() > _IMAGE_MAX_PIXELS):
+        raise RuntimeError("图片解码失败或尺寸超过安全限制")
+    return image, source_size
+
+
 def read_image_slot(path, sid=0):
     """只读尺寸与小缩略图；导入一批图片时不保留本批所有原图。"""
     stamp = _image_stamp(path)
-    reader = QImageReader(path)
-    size = reader.size()
-    if not size.isValid():
-        raise RuntimeError("图片尺寸无效")
-    if size.width() > 160 or size.height() > 160:
-        reader.setScaledSize(size.scaled(QSize(160, 160), Qt.KeepAspectRatio))
-    thumbnail = reader.read()
-    if thumbnail.isNull():
-        raise RuntimeError("图片解码失败")
+    thumbnail, size = _read_bounded_image(path, QSize(160, 160))
     if _image_stamp(path) != stamp:
         raise RuntimeError("图片已发生变化，请重新导入")
     crop = make_initial_crop(size.width(), size.height())
@@ -152,9 +225,9 @@ def read_original(slot):
     """原图只在当前编辑/逐张导出时读取，禁止把旧坐标套到已变化的文件上。"""
     if slot.stamp is not None and _image_stamp(slot.path) != slot.stamp:
         raise RuntimeError("原图已发生变化，请重新导入后再裁切")
-    image = QImageReader(slot.path).read()
-    if image.isNull():
-        raise RuntimeError("无法读取原图，请检查源文件")
+    image, source_size = _read_bounded_image(slot.path)
+    if slot.source_size is not None and source_size != slot.source_size:
+        raise RuntimeError("原图尺寸已发生变化，请重新导入后再裁切")
     if slot.stamp is not None and _image_stamp(slot.path) != slot.stamp:
         raise RuntimeError("原图已发生变化，请重新导入后再裁切")
     return image
