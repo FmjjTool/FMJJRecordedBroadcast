@@ -10,6 +10,8 @@ import json
 import os
 import threading
 import time
+from collections import OrderedDict
+from io import BytesIO
 from pathlib import Path
 
 from toolbox import asset_groups, asset_index, increment_db
@@ -42,11 +44,13 @@ _LOCAL_CACHE_TTL = 300
 _ENTRY_CACHE_TTL = 60
 _LOCAL_GROUP_LIMIT = 200
 _PREVIEW_IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
-_PREVIEW_IMAGE_MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-                       ".png": "image/png", ".gif": "image/gif",
-                       ".webp": "image/webp", ".bmp": "image/bmp"}
 _PREVIEW_VIDEO_EXTS = {".mp4", ".flv", ".mkv", ".ts", ".mov", ".webm"}
 _PREVIEW_MAX_BYTES = 20 * 1024 * 1024
+_THUMB_CACHE_MAX_ITEMS = 240
+_THUMB_CACHE_MAX_BYTES = 8 * 1024 * 1024
+_THUMB_CACHE_TTL = 300
+_THUMB_MAX_OUTPUT_BYTES = 256 * 1024
+_PREVIEW_SLOTS = threading.BoundedSemaphore(2)
 
 
 class AssetQueryService:
@@ -306,14 +310,29 @@ class AssetQueryService:
             size = target.stat().st_size
             if size > _PREVIEW_MAX_BYTES:
                 raise ValueError("图片过大，请在桌面端查看")
-            return target.read_bytes(), _PREVIEW_IMAGE_MIME.get(
-                ext, "application/octet-stream")
+            from toolbox import asset_preview
+            if not _PREVIEW_SLOTS.acquire(blocking=False):
+                raise ValueError("预览任务较多，请稍后重试")
+            try:
+                image = asset_preview.read_local_preview_image(
+                    target, max_bytes=_PREVIEW_MAX_BYTES)
+            finally:
+                _PREVIEW_SLOTS.release()
+            if image is None:
+                raise ValueError("图片无法安全预览")
+            return image
         if ext in _PREVIEW_VIDEO_EXTS:
-            return _video_first_frame(target), "image/jpeg"
+            if not _PREVIEW_SLOTS.acquire(blocking=False):
+                raise ValueError("预览任务较多，请稍后重试")
+            try:
+                return _video_first_frame(target), "image/png"
+            finally:
+                _PREVIEW_SLOTS.release()
         raise ValueError("该文件类型不支持预览")
 
     def thumbnail_local(self, category: str, rel_dir: str, name: str) -> tuple:
         """缩略图：图片或视频首帧经 ffmpeg 缩放到 200px，内存缓存 300 秒。"""
+        global _thumb_cache_bytes
         root = self.category_root(category)
         rel = str(rel_dir or "").replace("\\", "/").strip("/")
         file_name = str(name or "").strip()
@@ -331,19 +350,61 @@ class AssetQueryService:
         ext = target.suffix.lower()
         if ext not in _PREVIEW_IMAGE_EXTS and ext not in _PREVIEW_VIDEO_EXTS:
             raise ValueError("该文件类型不支持缩略图")
+        is_video = ext in _PREVIEW_VIDEO_EXTS
+        from toolbox import asset_preview
         try:
-            stamp = int(target.stat().st_mtime)
+            identity = asset_preview.local_media_identity(
+                target, is_video=is_video,
+                max_bytes=None if is_video else _PREVIEW_MAX_BYTES)
         except OSError:
-            stamp = 0
-        cache_key = (str(target), stamp)
-        cached = _thumb_cache.get(cache_key)
-        if cached is not None:
-            return cached, "image/jpeg"
-        data = _scaled_frame(target, is_video=ext in _PREVIEW_VIDEO_EXTS)
-        _thumb_cache[cache_key] = data
-        if len(_thumb_cache) > 240:
-            for key in list(_thumb_cache)[:80]:
-                _thumb_cache.pop(key, None)
+            raise ValueError("媒体文件无法安全预览") from None
+        cache_key = (os.path.normcase(os.path.abspath(target)), identity)
+        now = time.monotonic()
+        with _thumb_lock:
+            for key, (cached_at, cached_data) in list(_thumb_cache.items()):
+                if now - cached_at > _THUMB_CACHE_TTL:
+                    _thumb_cache.pop(key, None)
+                    _thumb_cache_bytes -= len(cached_data)
+            cached = _thumb_cache.get(cache_key)
+            if cached is not None:
+                cached_at, cached_data = cached
+                if now - cached_at <= _THUMB_CACHE_TTL:
+                    _thumb_cache.move_to_end(cache_key)
+                    return cached_data, "image/jpeg"
+                _thumb_cache.pop(cache_key, None)
+                _thumb_cache_bytes -= len(cached_data)
+        if not _PREVIEW_SLOTS.acquire(blocking=False):
+            raise ValueError("预览任务较多，请稍后重试")
+        try:
+            data = _scaled_frame(target, is_video=is_video)
+        finally:
+            _PREVIEW_SLOTS.release()
+        try:
+            current = asset_preview.local_media_identity(
+                target, is_video=is_video,
+                max_bytes=None if is_video else _PREVIEW_MAX_BYTES)
+        except OSError:
+            raise ValueError("媒体文件在生成预览期间发生变化") from None
+        if current != identity:
+            raise ValueError("媒体文件在生成预览期间发生变化")
+        if len(data) <= _THUMB_CACHE_MAX_BYTES:
+            with _thumb_lock:
+                existing = _thumb_cache.get(cache_key)
+                if existing is not None:
+                    existing_at, existing_data = existing
+                    if now - existing_at <= _THUMB_CACHE_TTL:
+                        _thumb_cache.move_to_end(cache_key)
+                        return existing_data, "image/jpeg"
+                    _thumb_cache.pop(cache_key, None)
+                    _thumb_cache_bytes -= len(existing_data)
+                while _thumb_cache and (
+                        len(_thumb_cache) >= _THUMB_CACHE_MAX_ITEMS
+                        or _thumb_cache_bytes + len(data) > _THUMB_CACHE_MAX_BYTES):
+                    _, (_, removed) = _thumb_cache.popitem(last=False)
+                    _thumb_cache_bytes -= len(removed)
+                if _THUMB_CACHE_MAX_ITEMS > 0:
+                    _thumb_cache[cache_key] = (now, data)
+                    _thumb_cache_bytes += len(data)
         return data, "image/jpeg"
 
     def local_groups(self, category: str, page: int = 1,
@@ -584,45 +645,44 @@ def _num(value) -> int:
         return 0
 
 def _video_first_frame(path: Path) -> bytes:
-    """ffmpeg 抽视频首帧（stdout 管道输出 mjpeg，不写任何目录）。"""
-    import subprocess
-
-    from toolbox.utils import find_ffmpeg_exe
-    ffmpeg = find_ffmpeg_exe()
-    if not ffmpeg:
-        raise ValueError("未找到 ffmpeg，无法生成视频预览")
-    command = [ffmpeg, "-hide_banner", "-loglevel", "error",
-               "-ss", "1", "-i", str(path), "-frames:v", "1",
-               "-f", "mjpeg", "pipe:1"]
-    try:
-        result = subprocess.run(command, capture_output=True, timeout=20)
-    except subprocess.TimeoutExpired as exc:
-        raise ValueError("视频预览超时") from exc
-    frame = result.stdout
+    """Extract one bounded frame through the shared local-media boundary."""
+    from toolbox import asset_preview
+    frame = asset_preview.extract_video_preview_frame(path)
     if not frame:
-        raise ValueError("视频首帧提取失败（文件可能损坏）")
+        raise ValueError("视频首帧无法安全提取")
     return frame
 
-_thumb_cache: dict[tuple[str, int], bytes] = {}
+_thumb_cache: OrderedDict[
+    tuple[str, tuple[int, int, int, int]], tuple[float, bytes]
+] = OrderedDict()
+_thumb_cache_bytes = 0
+_thumb_lock = threading.Lock()
 
 
 def _scaled_frame(path: Path, is_video: bool) -> bytes:
-    """ffmpeg 缩放生成 200px 缩略图（stdout 管道，不写任何目录）。"""
-    import subprocess
-
-    from toolbox.utils import find_ffmpeg_exe
-    ffmpeg = find_ffmpeg_exe()
-    if not ffmpeg:
-        raise ValueError("未找到 ffmpeg，无法生成缩略图")
-    command = [ffmpeg, "-hide_banner", "-loglevel", "error"]
-    if is_video:
-        command += ["-ss", "1"]
-    command += ["-i", str(path), "-vf", "scale=200:-2", "-frames:v", "1",
-                "-f", "mjpeg", "-q:v", "6", "pipe:1"]
+    """Return a small JPEG made from a decoder-checked bounded preview."""
+    from PIL import Image
+    from toolbox import asset_preview
+    source = (asset_preview.extract_video_preview_frame(path) if is_video
+              else asset_preview.extract_image_preview_frame(path))
+    if not source:
+        raise ValueError("缩略图无法安全生成")
     try:
-        result = subprocess.run(command, capture_output=True, timeout=20)
-    except subprocess.TimeoutExpired as exc:
-        raise ValueError("缩略图生成超时") from exc
-    if not result.stdout:
-        raise ValueError("缩略图生成失败")
-    return result.stdout
+        with Image.open(BytesIO(source), formats=("PNG",)) as opened:
+            width, height = opened.size
+            if width <= 0 or height <= 0 or width * height > 20_000_000:
+                raise ValueError
+            opened.load()
+            image = opened.convert("RGB")
+        try:
+            image.thumbnail((200, 200), Image.LANCZOS)
+            output = BytesIO()
+            image.save(output, format="JPEG", quality=78, optimize=True)
+            data = output.getvalue()
+        finally:
+            image.close()
+    except Exception:
+        raise ValueError("缩略图无法安全生成") from None
+    if not 0 < len(data) <= _THUMB_MAX_OUTPUT_BYTES:
+        raise ValueError("缩略图超过安全输出上限")
+    return data

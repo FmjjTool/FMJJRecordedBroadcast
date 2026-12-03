@@ -24,6 +24,12 @@ _MAX_VIDEO_BYTES = 8 * 1024 ** 3
 _MAX_IMAGE_PIXELS = 20_000_000
 _MAX_PREVIEW_HEIGHT = 20_000
 _SAFE_PREVIEW_FORMATS = ("JPEG", "PNG", "BMP", "GIF", "WEBP")
+_PREVIEW_IMAGE_MIME = {
+    "JPEG": "image/jpeg", "PNG": "image/png",
+    "BMP": "image/bmp", "GIF": "image/gif",
+    "WEBP": "image/webp",
+}
+_MAX_IMAGE_FRAMES = 120
 _REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 
@@ -59,6 +65,59 @@ def _checked_local_file(path, max_bytes: int, too_large_message: str):
 
 def _checked_media_file(path):
     return _checked_local_file(path, _MAX_IMAGE_BYTES, "媒体图片超过安全大小限制")
+
+
+def local_media_identity(path, *, is_video: bool, max_bytes: int | None = None):
+    """Validate one local media file and return its stable stat identity."""
+    if type(is_video) is not bool:
+        raise OSError("媒体文件类型无效")
+    hard_limit = _MAX_VIDEO_BYTES if is_video else _MAX_IMAGE_BYTES
+    limit = hard_limit if max_bytes is None else max_bytes
+    if type(limit) is not int or not 0 < limit <= hard_limit:
+        raise OSError("媒体文件大小限制无效")
+    message = "媒体视频超过安全大小限制" if is_video else "媒体图片超过安全大小限制"
+    return _checked_local_file(path, limit, message)[1]
+
+
+def read_local_preview_image(path, max_bytes: int = _MAX_IMAGE_BYTES):
+    """Read bounded original image bytes after identity and decoder checks."""
+    if type(max_bytes) is not int or not 0 < max_bytes <= _MAX_IMAGE_BYTES:
+        return None
+    try:
+        source, expected = _checked_local_file(
+            path, max_bytes, "媒体图片超过安全大小限制")
+        source = os.path.abspath(source)
+        with open(source, "rb") as stream:
+            if _file_identity(os.fstat(stream.fileno())) != expected:
+                return None
+            data = stream.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                return None
+            if (_file_identity(os.fstat(stream.fileno())) != expected
+                    or _checked_local_file(source, max_bytes,
+                                           "媒体图片超过安全大小限制")[1] != expected):
+                return None
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(data), formats=_SAFE_PREVIEW_FORMATS) as opened:
+                width, height = opened.size
+                frame_count = getattr(opened, "n_frames", 1)
+                if (width <= 0 or height <= 0 or type(frame_count) is not int
+                        or frame_count <= 0 or frame_count > _MAX_IMAGE_FRAMES
+                        or width * height * frame_count > _MAX_IMAGE_PIXELS):
+                    return None
+                mime = _PREVIEW_IMAGE_MIME.get(opened.format)
+                if mime is None:
+                    return None
+                for frame in range(frame_count):
+                    opened.seek(frame)
+                    opened.load()
+        if _checked_local_file(source, max_bytes,
+                               "媒体图片超过安全大小限制")[1] != expected:
+            return None
+        return data, mime
+    except Exception:
+        return None
 
 
 def _decode_preview_image(source, cell: int) -> Image.Image:
