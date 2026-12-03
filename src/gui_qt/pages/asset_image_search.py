@@ -434,7 +434,7 @@ class ImageSearchDialog(QDialog):
         if err or not isinstance(images, list):
             self._dispose_when_idle()
             return
-        if len(self._thumb_cache) > 300:
+        if len(self._thumb_cache) + len(images) > 300:
             self._thumb_cache.clear()
         for path, image in images:
             pixmap = (QPixmap.fromImage(image)
