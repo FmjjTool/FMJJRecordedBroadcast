@@ -297,7 +297,7 @@ class PostsSession:
             raise PostsHTTPError('Douyin signing unavailable')
         return query + '&' + urlencode({'a_bogus': signature})
 
-    def _exchange(self, route, query='', *, homepage=False):
+    def _exchange(self, route, query='', *, homepage=False, strict_cleanup=False):
         self._check()
         if ((homepage and (route != '/' or query or self._managed))
                 or (not homepage and route not in (_SELF, _PROFILE, _POSTS, _SHARE))
@@ -389,7 +389,47 @@ class PostsSession:
             self._budget.check()
             raise PostsHTTPError('Douyin transport failed') from None
         finally:
-            wire._close_transport(connection, raw)
+            if strict_cleanup:
+                failed = False
+                try:
+                    stopped = getattr(connection, '_download_watch_stop', None)
+                    if stopped is not None:
+                        stopped.set()
+                except Exception:
+                    failed = True
+                for resource in (raw, connection):
+                    if resource is not None:
+                        try:
+                            resource.close()
+                        except Exception:
+                            failed = True
+                if failed:
+                    self._budget.failure = 'check'
+                    raise PostsHTTPError('Douyin login cleanup failed') from None
+            else:
+                wire._close_transport(connection, raw)
+
+    def login_status(self):
+        """One short manager probe; publish only after strict transport cleanup."""
+        self._check()
+        if not self._managed:
+            raise PostsHTTPError('Douyin login not configured')
+        self._budget.deadline = min(self._budget.deadline, time.monotonic() + 20.0)
+        query = self._signed({'device_platform': 'webapp', 'aid': '6383',
+                              'version_code': '170808'})
+        payload = self._exchange(_SELF, query, strict_cleanup=True)
+        self._check()
+        if type(payload.get('status_code')) is int and payload['status_code'] == 8:
+            return {'ok': False, 'username': ''}
+        _identity(payload)
+        nickname = payload['user'].get('nickname', '')
+        if (type(nickname) is not str or len(nickname) > 256
+                or any(ord(ch) < 32 or 127 <= ord(ch) <= 159
+                       or 0xD800 <= ord(ch) <= 0xDFFF or ch in '\u2028\u2029'
+                       for ch in nickname)):
+            raise PostsHTTPError('Invalid Douyin login display name')
+        self._check()
+        return {'ok': True, 'username': nickname}
 
     def self_identity(self):
         self._check()

@@ -40,6 +40,15 @@ def probe(platform: str) -> dict:
 
     # whoami 仅服务于 Cookie 管理弹窗的"状态展示/验证"——读已存储 Cookie，
     # 不受总开关限制（总开关只控制采集功能是否用 Cookie）
+    if platform == "douyin":
+        try:
+            stored = auth.load_cookies()
+            if type(stored) is not dict:
+                return {"ok": None, "username": ""}
+            cookie = stored.get(platform, "")
+        except Exception:
+            return {"ok": None, "username": ""}
+        return verify(platform, cookie)
     if platform == "netease":
         cookie = (auth.get_netease_cookie_stored() or "").strip()
     else:
@@ -49,6 +58,8 @@ def probe(platform: str) -> dict:
 
 def verify(platform: str, cookie: str) -> dict:
     """用指定 Cookie 串验证登录态（不读存储；弹窗捕获中即时校验用）。"""
+    if platform == "douyin":
+        return _douyin(cookie)
     cookie = (cookie or "").strip()
     if not cookie:
         return {"ok": False, "username": ""}
@@ -158,103 +169,22 @@ def _bili(cookie: str) -> dict:
 
 
 def _douyin(cookie: str) -> dict:
-    import json
-    import requests
-    import time
-    from urllib.parse import urlsplit
-
-    from multi_downloader import _douyin_abogus
-
-    query = urlencode({"device_platform": "webapp", "aid": "6383", "version_code": "170808"})
-    a_bogus = _douyin_abogus(query)
-    if not a_bogus:
-        return {"ok": None, "username": ""}
-    url = f"https://www.douyin.com/aweme/v1/web/user/profile/self/?{query}&a_bogus={a_bogus}"
-    h = _headers(cookie)
-    h["Referer"] = "https://www.douyin.com/"
-    h["Accept"] = "application/json"
-    h["Accept-Encoding"] = "identity"
-    deadline = time.monotonic() + 20.0
-    response = requests.get(
-        url, headers=h, timeout=(5, 10), allow_redirects=False, stream=True)
-    try:
-        if getattr(response, "status_code", None) != 200:
-            return {"ok": None, "username": ""}
-
-        final_url = urlsplit(str(getattr(response, "url", "") or ""))
-        if (final_url.scheme.lower() != "https"
-                or (final_url.hostname or "").lower() != "www.douyin.com"
-                or final_url.port not in (None, 443)
-                or final_url.username is not None
-                or final_url.password is not None):
-            return {"ok": None, "username": ""}
-
-        response_headers = getattr(response, "headers", {})
-        media_type = str(
-            response_headers.get("Content-Type",
-                                 response_headers.get("content-type", ""))
-            or "").split(";", 1)[0].strip().lower()
-        if (media_type != "application/json"
-                and not (media_type.startswith("application/")
-                         and media_type.endswith("+json"))):
-            return {"ok": None, "username": ""}
-        content_encoding = str(
-            response_headers.get("Content-Encoding",
-                                 response_headers.get("content-encoding", ""))
-            or "").strip().lower()
-        if content_encoding not in ("", "identity"):
-            return {"ok": None, "username": ""}
-
-        max_body_bytes = 256 * 1024
-        content_length = response_headers.get("Content-Length",
-                                               response_headers.get("content-length"))
-        if content_length is not None:
-            raw_length = str(content_length).strip()
-            if (len(raw_length) > 9 or not raw_length.isascii() or not raw_length.isdecimal()
-                    or int(raw_length) > max_body_bytes):
-                return {"ok": None, "username": ""}
-
-        body = bytearray()
-        for chunk in response.iter_content(chunk_size=16 * 1024):
-            if time.monotonic() >= deadline:
-                return {"ok": None, "username": ""}
-            if not chunk:
-                continue
-            if not isinstance(chunk, (bytes, bytearray)):
-                return {"ok": None, "username": ""}
-            if len(body) + len(chunk) > max_body_bytes:
-                return {"ok": None, "username": ""}
-            body.extend(chunk)
-        payload = json.loads(
-            bytes(body).decode("utf-8"),
-            object_pairs_hook=_unique_json_object,
-            parse_constant=_reject_json_constant)
-    finally:
-        close = getattr(response, "close", None)
-        if callable(close):
-            close()
-
-    if not isinstance(payload, dict):
-        return {"ok": None, "username": ""}
-    status_code = payload.get("status_code")
-    if type(status_code) not in (int, str) or (
-            isinstance(status_code, str)
-            and (len(status_code) > 16
-                 or any(ord(ch) < 32 or ord(ch) == 127 for ch in status_code))):
-        return {"ok": None, "username": ""}
-    if status_code in (8, "8"):
+    unknown = {"ok": None, "username": ""}
+    if (type(cookie) is not str or len(cookie) > 16384
+            or (cookie and not cookie.strip())
+            or any(ord(ch) < 32 or ord(ch) > 126 for ch in cookie)):
+        return unknown
+    if not cookie:
         return {"ok": False, "username": ""}
-    if status_code != 0 and status_code != "0":
-        return {"ok": None, "username": ""}
+    try:
+        from multi_downloader import UA_PC, _douyin_abogus
+        from platforms.douyin_posts_http import PostsSession
 
-    user = payload.get("user")
-    if not isinstance(user, dict):
-        return {"ok": None, "username": ""}
-    nickname = user.get("nickname", "")
-    if (not isinstance(nickname, str) or len(nickname) > 256
-            or any(ord(ch) < 32 or ord(ch) == 127 for ch in nickname)):
-        return {"ok": None, "username": ""}
-    return {"ok": True, "username": nickname}
+        with PostsSession(cookie, user_agent=UA_PC, signer=_douyin_abogus) as session:
+            result = session.login_status()
+        return result
+    except Exception:
+        return unknown
 
 
 def _unique_json_object(pairs):
