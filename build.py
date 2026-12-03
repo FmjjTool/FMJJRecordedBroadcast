@@ -22,6 +22,7 @@
 """
 
 import argparse
+import hashlib
 import os
 import re
 import shutil
@@ -110,6 +111,51 @@ _PRIVACY_PLACEHOLDERS = {
     b"your_api_key", b"your_token", b"your_password", b"replace_me",
     b"<api_key>", b"<token>", b"<password>", b"${api_key}", b"${token}",
 }
+
+# Only reviewed public false-positive findings are deferred, never whole files.
+# Raw file SHA-256, exact byte count AND the complete finding set must match.
+# Provenance/review: Progress/security/SEC-15_2026-12-03.md. No path exception.
+_PRIVACY_REVIEWED_PUBLIC = {
+    # CPython 3.12.0 sqlite3.dll (official Windows AMD64 distribution).
+    "8aa8b909a39fcc33d1ec2ad51eac6714a318c6efd04f963d21b75d8f64809ad6": (1504024, frozenset({
+        ("quoted", "88fe05620c41b3f766545ded3e521944eeda74e2652b43881346632b9a2a3432"),
+    })),
+    # playwright 1.62.0: driver/node.exe.
+    "ac51903c4c111815d52280b1fdcc8da067cbb37e2fe1a765097b85c3292c8582": (92540232, frozenset({
+        ("private", "2fe8cf4d6ad40f486c939dab0fac44eff3a373c06c670cd10f886ffbe90fb93c"),
+        ("quoted", "88fe05620c41b3f766545ded3e521944eeda74e2652b43881346632b9a2a3432"),
+        ("quoted", "8ae98686084cc6b028ca96f944209dbbefa5f6b54140aff3bc52ef954c8ab250"),
+        ("quoted", "e7a19a1fbb2068b5ed254d1d7352533bb79441045d0752d2ab287cebc3a9b9da"),
+    })),
+    # playwright 1.62.0: driver/package/lib/coreBundle.js.
+    "3258d1cf334c6afc95f22aa9c292436cb976b391e0437f1359c83b84f0cb9d66": (3425217, frozenset({
+        ("quoted", "3ba4d5270d8694d215c5b8cefb1c2436be10c677756dc6744dc4656adca14e3e"),
+        ("quoted", "cdc18f34e0cabf5a8f7f2950050f3adafeda8f40dfe4364f7f83772b11881d61"),
+    })),
+    # playwright 1.62.0: playwright-cli/references/request-mocking.md.
+    "54e801c9663fc2b6d68ceb058cb1c360724c2499f42acc7852a68e83e5b5f37c": (2182, frozenset({
+        ("quoted", "99cdea8447979782384b4617178ec57bcef321c0c083b2091ee5bb0790166048"),
+    })),
+    # PySide6 Essentials 6.11.2: Qt6Network.dll.
+    "dd3512d1c5ed062d30c98426cd0a850f13e0cf31437afb5b0b474132b9c52922": (1751352, frozenset({
+        ("private", "07b213c05939fb7f3f763f3ff68e73ba65d602ab7c027b9a535cb60e845ffcbb"),
+        ("private", "3021d90eb9437b2d8f30e8363695c4418b5e5f1870801b5c317e9398ee0f572d"),
+        ("private", "33ea101ddbe7c33be8f143a2779736d0264a4f4c8f323331a4aa9a1f72d8ab2a"),
+        ("private", "8bcac7908eb950419537b91e19adc83ce2c9cbfdacf4f81157fdadfec11f7017"),
+    })),
+    # PySide6 Essentials 6.11.2: plugins/tls/qopensslbackend.dll.
+    "7a0727417b8e21e64d9a7cf0f390bc85b3e337b4eef5ac977f49659d97e6b552": (314168, frozenset({
+        ("private", "3021d90eb9437b2d8f30e8363695c4418b5e5f1870801b5c317e9398ee0f572d"),
+        ("private", "dec643eed02d96980d7003df682d77b28a23f90a6d2a0961886c8953c2e8cb4e"),
+    })),
+    # PySide6 Essentials 6.11.2: plugins/tls/qschannelbackend.dll.
+    "14abc5b245c0f2e03f7bc0b474a8db2ecb441c7300a8a8b16fb865eaf2674619": (247608, frozenset({
+        ("private", "3021d90eb9437b2d8f30e8363695c4418b5e5f1870801b5c317e9398ee0f572d"),
+        ("private", "dec643eed02d96980d7003df682d77b28a23f90a6d2a0961886c8953c2e8cb4e"),
+    })),
+}
+_PRIVACY_REVIEWED_SIGNATURES = frozenset(
+    item for _size, findings in _PRIVACY_REVIEWED_PUBLIC.values() for item in findings)
 
 # 本地总结引擎与 GGUF 始终由用户按需下载，标准版和 FULL 均不得携带。
 OPTIONAL_LLM_BINARY = re.compile(
@@ -493,16 +539,23 @@ def _privacy_path_rule(parts, is_dir):
         raise _PrivacyScanError("选装推理组件")
 
 
-def _privacy_check_content(data):
+def _privacy_check_content(data, pending=None):
     # Removing NULs also covers UTF-16/32 ASCII credentials without decoding binaries.
     data = data.replace(b"\x00", b"")
-    if _PRIVACY_PRIVATE_KEY.search(data):
-        raise _PrivacyScanError("私钥或高置信密钥内容")
-    for pattern, group in ((_PRIVACY_QUOTED_SECRET, 2),
-                           (_PRIVACY_ENV_SECRET, 1), (_PRIVACY_AUTH_SECRET, 1)):
+    def finding(label, match, rule):
+        signature = (label, hashlib.sha256(match.group(0)).hexdigest())
+        if pending is not None and signature in _PRIVACY_REVIEWED_SIGNATURES:
+            pending.add(signature)
+            return
+        raise _PrivacyScanError(rule)
+    for match in _PRIVACY_PRIVATE_KEY.finditer(data):
+        finding("private", match, "私钥或高置信密钥内容")
+    for label, pattern, group in (("quoted", _PRIVACY_QUOTED_SECRET, 2),
+                                  ("env", _PRIVACY_ENV_SECRET, 1),
+                                  ("auth", _PRIVACY_AUTH_SECRET, 1)):
         for match in pattern.finditer(data):
             if match.group(group).strip().lower() not in _PRIVACY_PLACEHOLDERS:
-                raise _PrivacyScanError("疑似凭据赋值或认证头内容")
+                finding(label, match, "疑似凭据赋值或认证头内容")
 
 
 def _privacy_archive_kind(head, suffix):
@@ -518,6 +571,7 @@ def _privacy_archive_kind(head, suffix):
 
 def _privacy_read_stream(stream, limit, state, *, expanded=False, nested=False):
     actual, tail, head = 0, b"", b""
+    digest, pending = hashlib.sha256(), set()
     while True:
         _privacy_tick(state)
         chunk = stream.read(min(_PRIVACY_CHUNK, limit - actual + 1))
@@ -534,8 +588,13 @@ def _privacy_read_stream(stream, limit, state, *, expanded=False, nested=False):
         if (actual > limit or state["bytes"] > _PRIVACY_MAX_TOTAL
                 or state["expanded"] > _PRIVACY_ZIP_MAX_TOTAL):
             raise _PrivacyScanError("扫描读取大小超过限额")
-        _privacy_check_content(tail + chunk)
+        digest.update(chunk)
+        _privacy_check_content(tail + chunk, pending)
         tail = (tail + chunk)[-_PRIVACY_OVERLAP:]
+    if pending:
+        reviewed = _PRIVACY_REVIEWED_PUBLIC.get(digest.hexdigest())
+        if reviewed is None or actual != reviewed[0] or pending != reviewed[1]:
+            raise _PrivacyScanError("疑似凭据内容不匹配已核对公开字节")
     return actual, head
 
 

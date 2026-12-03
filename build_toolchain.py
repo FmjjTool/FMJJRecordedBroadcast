@@ -172,6 +172,23 @@ def _installation_roots():
     return tuple(dict.fromkeys(_local_path(paths[key]) for key in ("purelib", "platlib")))
 
 
+def _runtime_import_paths(roots):
+    """Restore only pywin32's fixed paths, without interpreting any .pth."""
+    layouts = []
+    for root in roots:
+        paths = tuple(root / part for part in ("win32", "win32/lib", "pythonwin"))
+        markers = (root / "pythoncom.py", *paths)
+        if not any(path.exists() or path.is_symlink() for path in markers):
+            continue  # The build-tools-only --version check needs no pywin32.
+        paths = tuple(_local_path(path) for path in paths)
+        if not all(path.is_dir() for path in paths):
+            _fail("pywin32 固定导入目录不完整，已停止构建")
+        layouts.append(paths)
+    if len(layouts) > 1:
+        _fail("pywin32 固定导入目录重复，已停止构建")
+    return (*roots, *(layouts[0] if layouts else ()))
+
+
 def _lock():
     text = _read(ROOT / LOCK_NAME, 16384).decode("utf-8")
     actual = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")]
@@ -277,7 +294,7 @@ def run_verified_pyinstaller(args, *, cwd, capture_output=False, text=False, tim
                 destination = site / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes(data)
-            config = {"paths": [str(site), *(str(p) for p in roots)],
+            config = {"paths": [str(site), *(str(p) for p in _runtime_import_paths(roots))],
                       "prefix": sys.prefix, "exec_prefix": sys.exec_prefix}
             command = [sys.executable, "-I", "-S", "-B", "-X",
                        "pycache_prefix=" + str(temporary / "pycache"),
