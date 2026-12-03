@@ -378,6 +378,238 @@ def export_snapshot(doc: dict, text: str, path=None) -> Path:
 
 # ==================== 读取 ====================
 
+def _local_body_files(path):
+    """Observe a closed DB; this is not handle-level TOCTOU isolation."""
+    from . import local_access as local
+    result = []
+    for suffix in ('', '-wal', '-shm', '-journal'):
+        local.active_operation().step()
+        candidate = local._local_path(path.with_name(path.name + suffix), file=True)
+        try:
+            info = candidate.stat()
+        except FileNotFoundError:
+            result.append(None)
+            continue
+        if suffix in ('-wal', '-journal') and info.st_size:
+            local._reject('busy')
+        result.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
+    return tuple(result)
+
+
+def _local_body_schema(conn):
+    from . import local_access as local
+    local.active_operation().check()
+    declared = conn.execute('PRAGMA user_version').fetchone()[0]
+    if type(declared) is not int or declared not in (0, 1, 2):
+        local._reject()
+    bounds = conn.execute("SELECT COUNT(*),COALESCE(MAX(length(CAST(sql AS BLOB))),0),"
+        "COALESCE(SUM(length(CAST(sql AS BLOB))),0) FROM sqlite_master "
+        "WHERE name NOT GLOB 'sqlite_autoindex_*' AND name!='sqlite_sequence'").fetchone()
+    if not bounds or bounds[0] > 32 or bounds[1] > 65536 or bounds[2] > 262144:
+        local._reject('resources')
+    rows = conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_master "
+                        "WHERE name NOT GLOB 'sqlite_autoindex_*' AND name!='sqlite_sequence' LIMIT 33").fetchmany(33)
+    if any(any(type(value) is not str for value in row) for row in rows):
+        local._reject()
+    actual = {(row[0], row[1]): (row[2], guard._normalize(row[3])) for row in rows}
+    if not actual and declared == 0:
+        return False, False
+    known = (_SCHEMA, _SCHEMA + guard.CAPTURE_SCHEMA, *_legacy_schemas())
+    if not any(actual == guard._template(script) for script in known):
+        local._reject()
+    if ('table', 'archive_meta') in actual:
+        row = conn.execute("SELECT typeof(value),length(CAST(value AS BLOB)) "
+                           "FROM archive_meta WHERE key='schema_version' LIMIT 1").fetchone()
+        if row:
+            if row[0] != 'text' or row[1] != 1:
+                local._reject()
+            value = conn.execute("SELECT value FROM archive_meta WHERE key='schema_version' LIMIT 1").fetchone()[0]
+            if value not in ('1', '2'):
+                local._reject()
+    return True, ('table', 'page_assets') in actual
+
+
+def _local_body_pages(conn, doc_key, has_assets):
+    from . import local_access as local, body_cache, body_preview as limits
+    operation = local.active_operation()
+    operation.check()
+    # Quota/type SQL and bounded materialization use the same read transaction.
+    row = conn.execute("SELECT COUNT(*),COALESCE(SUM(length(CAST(content AS BLOB))),0),"
+        "COALESCE(MAX(length(CAST(content AS BLOB))),0),COALESCE(MAX(length(CAST(title AS BLOB))),0),"
+        "COALESCE(MAX(length(CAST(page_id AS BLOB))),0),COALESCE(MAX(length(CAST(fetched_at AS BLOB))),0) "
+        "FROM pages WHERE doc_key=?", (doc_key,)).fetchone()
+    if (not row or row[0] > limits.MAX_PAGES or row[1] > limits.MAX_PAGE_TEXT_BYTES
+            or row[2] > limits.MAX_PAGE_BYTES or row[3] > 2048 or row[4] > 256 or row[5] > 19):
+        local._reject('resources')
+    invalid = conn.execute("SELECT COUNT(*) FROM pages WHERE doc_key=? AND ("
+        "typeof(page_id)!='text' OR typeof(title)!='text' OR typeof(content)!='text' OR "
+        "typeof(fetched_at)!='text' OR typeof(level)!='integer' OR level<0 OR level>32 OR "
+        "typeof(page_order)!='integer' OR page_order<0 OR page_order>?)", (doc_key, limits.MAX_PAGES)).fetchone()
+    if not invalid or invalid[0]:
+        local._reject()
+    assets, nodes, total_images = {}, 0, 0
+    if has_assets:
+        row = conn.execute("SELECT COUNT(*),COALESCE(SUM(length(CAST(images_json AS BLOB))),0),"
+            "COALESCE(MAX(length(CAST(images_json AS BLOB))),0),COALESCE(MAX(length(CAST(page_id AS BLOB))),0) "
+            "FROM page_assets WHERE doc_key=?", (doc_key,)).fetchone()
+        if (not row or row[0] > limits.MAX_PAGES or row[1] > limits.MAX_IMAGE_JSON_TOTAL
+                or row[2] > limits.MAX_IMAGE_JSON_BYTES or row[3] > 256):
+            local._reject('resources')
+        invalid = conn.execute("SELECT COUNT(*) FROM page_assets a WHERE doc_key=? AND ("
+            "typeof(page_id)!='text' OR typeof(images_json)!='text' OR NOT EXISTS "
+            "(SELECT 1 FROM pages p WHERE p.doc_key=a.doc_key AND p.page_id=a.page_id))", (doc_key,)).fetchone()
+        if not invalid or invalid[0]:
+            local._reject()
+        cursor = conn.execute('SELECT page_id,images_json FROM page_assets WHERE doc_key=? LIMIT ?',
+                              (doc_key, limits.MAX_PAGES + 1))
+        def pairs(values):
+            result = {}
+            for key, value in values:
+                if key in result:
+                    local._reject()
+                result[key] = value
+            return result
+        while True:
+            operation.check()
+            rows = cursor.fetchmany(16)
+            if not rows:
+                break
+            for page_id, encoded in rows:
+                operation.step()
+                if not body_cache._key(page_id):
+                    local._reject()
+                nodes = body_cache._guarded(limits.json_preflight, encoded, nodes=nodes)
+                try:
+                    images = json.loads(encoded, object_pairs_hook=pairs,
+                                        parse_constant=lambda _: local._reject())
+                except (ValueError, UnicodeError, RecursionError, OverflowError):
+                    local._reject()
+                if type(images) is not list or len(images) > 200:
+                    local._reject('resources')
+                total_images += len(images)
+                if total_images > limits.MAX_IMAGES:
+                    local._reject('resources')
+                body_cache._guarded(limits._pages, {'key': doc_key}, [{'id': page_id,
+                    'title': '', 'level': 0, 'order': 0, 'text': '', 'error': '', 'fetched_at': '',
+                    'images_captured': True, 'images': images}])
+                assets[page_id] = images
+    pages = []
+    cursor = conn.execute('SELECT page_id,title,level,page_order,content,fetched_at FROM pages '
+        'WHERE doc_key=? ORDER BY page_order,page_id LIMIT ?', (doc_key, limits.MAX_PAGES + 1))
+    while True:
+        operation.check()
+        rows = cursor.fetchmany(16)
+        if not rows:
+            break
+        for row in rows:
+            operation.step()
+            pages.append({'id': row[0], 'title': row[1], 'level': row[2], 'order': row[3],
+                'text': row[4], 'fetched_at': row[5], 'error': '',
+                'images': assets.get(row[0], []), 'images_captured': row[0] in assets})
+    return pages
+
+
+def _local_body_asset(root, cache, page_id, image_key, expected_stamp, offset, limit):
+    import base64
+    from . import local_access as local, body_cache
+    operation = local.active_operation()
+    if cache['cache_stamp'] != expected_stamp:
+        local._reject('changed')
+    page = next((page for page in cache['pages'] if page['id'] == page_id), None)
+    image = next((image for image in (page or {}).get('images', []) if image['key'] == image_key), None)
+    if image is None or image['status'] != 'downloaded':
+        local._reject('input')
+    path = root / '正文图片' / hashlib.sha256(cache['doc_key'].encode('ascii')).hexdigest()
+    path = path / hashlib.sha256(page_id.encode('ascii')).hexdigest() / (image['asset_id'] + '.' + image['ext'])
+    path = local._local_path(path, file=True)
+    before = path.stat()
+    if not 0 < before.st_size <= body_cache.MAX_ASSET_BYTES or offset > before.st_size:
+        local._reject('resources')
+    digest, selected, total = hashlib.sha256(), bytearray(), 0
+    with path.open('rb') as stream:
+        while True:
+            operation.check()
+            chunk = stream.read(min(65536, body_cache.MAX_ASSET_BYTES + 1 - total))
+            if not chunk:
+                break
+            start, end = max(0, offset - total), min(len(chunk), offset + limit - total)
+            if end > start:
+                selected.extend(chunk[start:end])
+            total += len(chunk)
+            if total > body_cache.MAX_ASSET_BYTES:
+                local._reject('resources')
+            digest.update(chunk)
+    local._local_path(path, file=True)
+    after = path.stat()
+    if (total != before.st_size or digest.hexdigest() != image['asset_id']
+            or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) !=
+               (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)):
+        local._reject('changed')
+    operation.check()
+    return {'cache_stamp': expected_stamp, 'page_id': page_id, 'image_key': image_key,
+        'asset_id': image['asset_id'], 'mime': body_cache._EXT_MIMES[image['ext']],
+        'sha256': image['asset_id'], 'total_bytes': total, 'offset': offset,
+        'next_offset': offset + len(selected), 'data_base64': base64.b64encode(selected).decode('ascii'),
+        'complete': offset + len(selected) == total}
+
+
+def _local_body_read(doc_key, *, asset=None):
+    from . import local_access as local, body_cache
+    operation = local.active_operation()
+    doc, root = local.current_document(), local.current_root()
+    if doc['key'] != doc_key:
+        local._reject('input')
+    body_cache._guarded(body_cache._limits().validate_doc, doc)
+    path = root / 'pages.db'
+    before = _local_body_files(path)
+    try:
+        pages = []
+        if before[0] is not None and before[0][2]:
+            # Immutable is used only for observed closed standalone legacy DBs.
+            # Nonempty WAL/journal is rejected, never silently ignored.
+            with closing(sqlite3.connect(path.as_uri() + '?mode=ro&immutable=1', uri=True, timeout=.1)) as conn:
+                conn.set_progress_handler(lambda: (operation.check(), 0)[1], 1000)
+                if hasattr(conn, 'setlimit'):
+                    conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2 * 1024 * 1024)
+                    conn.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 65536)
+                conn.execute('PRAGMA query_only=ON')
+                conn.execute('PRAGMA trusted_schema=OFF')
+                conn.execute('PRAGMA temp_store=MEMORY')
+                conn.execute('PRAGMA busy_timeout=100')
+                conn.execute('BEGIN')
+                populated, has_assets = _local_body_schema(conn)
+                if populated:
+                    pages = _local_body_pages(conn, doc_key, has_assets)
+                cache = body_cache.from_owner(doc, pages)
+                result = _local_body_asset(root, cache, **asset) if asset is not None else cache
+                operation.check()
+        else:
+            cache = body_cache.from_owner(doc, pages)
+            result = _local_body_asset(root, cache, **asset) if asset is not None else cache
+        if before != _local_body_files(path):
+            local._reject('changed')
+        if asset is None:
+            relative = '正文存档/' + cfg_mod.doc_stem(doc) + '.md'
+            snapshot = local._local_path(root / relative, file=True)
+            result['snapshot'] = relative if snapshot.is_file() else ''
+        operation.check()
+        return result
+    except local.LocalAccessError:
+        raise
+    except (OSError, sqlite3.Error, ValueError, UnicodeError, OverflowError, RecursionError):
+        operation.check()
+        local._reject('operation')
+
+
+def _local_body_cache(doc_key):
+    return _local_body_read(doc_key)
+
+
+def _local_body_asset_chunk(doc_key, page_id, image_key, expected_stamp, offset, limit):
+    return _local_body_read(doc_key, asset={'page_id': page_id, 'image_key': image_key,
+        'expected_stamp': expected_stamp, 'offset': offset, 'limit': limit})
+
+
 def _preview_read_limits(conn, doc_key):
     """Bound selected columns before Python/JSON materialization.
 

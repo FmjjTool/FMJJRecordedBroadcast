@@ -270,8 +270,8 @@ class TCDocService:
             expected_stamp=expected_stamp, offset=offset, limit=limit)
 
     def body_image(self, doc_key: str, page_id: str,
-                   image_key: str) -> tuple[bytes, str]:
-        return _body_module().read_image(doc_key, page_id, image_key)
+                   image_key: str, *, expected_stamp: str) -> tuple[bytes, str]:
+        return _body_module().read_image(doc_key, page_id, image_key, expected_stamp=expected_stamp)
 
     def start_body_fetch(self, payload: dict) -> dict:
         if self.jobs is None:

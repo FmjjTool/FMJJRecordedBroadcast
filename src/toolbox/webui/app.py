@@ -1266,7 +1266,8 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
 
     def tcdoc_body_image(req):
         data, mime = tcdoc.body_image(
-            req.q("doc_key"), req.q("page_id"), req.q("image_key"))
+            req.q("doc_key"), req.q("page_id"), req.q("image_key"),
+            expected_stamp=req.q("expected_stamp"))
         return BytesResponse(data, mime)
     server.get("/api/tcdoc/body/image", tcdoc_body_image)
 

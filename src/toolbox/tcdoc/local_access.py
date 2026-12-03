@@ -36,7 +36,7 @@ _ASSET_MIMES = frozenset(("image/png", "image/jpeg", "image/gif",
 OPERATIONS = frozenset((
     "local_version_index", "local_version_open",
     "local_version_table_page", "local_version_body_chunk",
-    "local_version_asset_chunk"))
+    "local_version_asset_chunk", "local_body_cache", "local_body_asset_chunk"))
 _SEAL = object()
 _ACTIVE = ContextVar("tcdoc_local_read_operation", default=None)
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -240,13 +240,13 @@ def _snapshot(value):
         _reject()
 
 
-def _encoded_limit(value):
+def _encoded_limit(value, maximum=MAX_RESULT_BYTES):
     size = 0
     try:
         encoder = json.JSONEncoder(ensure_ascii=True, allow_nan=False, separators=(",", ":"))
         for chunk in encoder.iterencode(value):
             size += len(chunk)
-            if size > MAX_RESULT_BYTES:
+            if size > maximum:
                 _reject("resources")
     except (UnicodeError, RecursionError, OverflowError, TypeError):
         _reject()
@@ -267,6 +267,21 @@ def validate_request(value):
             or type(value["selector"]) is not dict or type(value["options"]) is not dict):
         _reject("input")
     op, selector, options = value["operation"], value["selector"], value["options"]
+    if op in ("local_body_cache", "local_body_asset_chunk"):
+        from . import body_cache
+        keys = {"doc_key"} if op == "local_body_cache" else {"doc_key", "page_id", "image_key"}
+        if set(selector) != keys or not body_cache._key(selector["doc_key"]):
+            _reject("input")
+        if op == "local_body_cache":
+            if options:
+                _reject("input")
+        elif (not body_cache._key(selector["page_id"]) or not _stamp(selector["image_key"])
+                or set(options) != {"expected_stamp", "offset", "limit"}
+                or not _stamp(options["expected_stamp"])
+                or not _int(options["offset"], 0, body_cache.MAX_ASSET_BYTES)
+                or not _int(options["limit"], 1, body_cache.MAX_ASSET_CHUNK)):
+            _reject("input")
+        return _snapshot(value)
     keys = {"doc_key"}
     if op != "local_version_index":
         keys.add("version_id")
@@ -395,6 +410,14 @@ def validate_result(request, value):
             or value["doc_key"] != request["selector"]["doc_key"]):
         _reject()
     op, options, data = request["operation"], request["options"], value["result"]
+    if op in ("local_body_cache", "local_body_asset_chunk"):
+        from . import body_cache
+        if op == "local_body_cache":
+            body_cache.validate_cache(request["selector"]["doc_key"], data)
+        else:
+            body_cache.validate_chunk(request["selector"], options, data)
+        _encoded_limit(value, body_cache.MAX_RESULT_BYTES)
+        return _snapshot(value)
     if op == "local_version_index":
         _exact(data, ("rows", "index_stamp", "offset", "limit", "total", "invalid_count", "next_offset"))
         if (type(data["rows"]) is not list or len(data["rows"]) > options["limit"]
@@ -499,14 +522,14 @@ def validate_result(request, value):
 
 
 class _LocalOperation:
-    __slots__ = ("_seal", "_deadline", "_failed", "_steps", "_text", "_check", "_lock", "_root")
+    __slots__ = ("_seal", "_deadline", "_failed", "_steps", "_text", "_check", "_lock", "_root", "_doc")
 
     def __init__(self, seal, timeout, check=None, root=None):
         if seal is not _SEAL:
             _reject("input")
         for name, value in (("_seal", seal), ("_deadline", time.monotonic() + timeout),
                 ("_failed", False), ("_steps", 0), ("_text", 0),
-                ("_check", check), ("_lock", threading.RLock()), ("_root", root)):
+                ("_check", check), ("_lock", threading.RLock()), ("_root", root), ("_doc", None)):
             object.__setattr__(self, name, value)
 
     def __setattr__(self, name, value):
@@ -561,6 +584,14 @@ def current_root():
         operation.fail()
         _reject("input")
     return operation._root
+
+
+def current_document():
+    operation = active_operation()
+    if type(operation._doc) is not tuple or len(operation._doc) != 4:
+        operation.fail()
+        _reject("input")
+    return dict(zip(("key", "name", "url", "kind"), operation._doc))
 
 
 def _local_path(path, *, file=False):
@@ -631,6 +662,7 @@ def _resolve(doc_key, operation):
     root = _local_path(base / category)
     operation.check()
     object.__setattr__(operation, "_root", root)
+    object.__setattr__(operation, "_doc", tuple(selected[0][name] for name in ("key", "name", "url", "kind")))
 
 
 def config_json(raw):
@@ -661,12 +693,17 @@ def execute(request):
     token = _ACTIVE.set(operation)
     try:
         _resolve(request["selector"]["doc_key"], operation)
-        from . import versions
-        function = {"local_version_index": versions._local_version_index,
-                    "local_version_open": versions._local_version_open,
-                    "local_version_table_page": versions._local_version_table_page,
-                    "local_version_body_chunk": versions._local_version_body_chunk,
-                    "local_version_asset_chunk": versions._local_version_asset_chunk}[request["operation"]]
+        if request["operation"] in ("local_body_cache", "local_body_asset_chunk"):
+            from . import archive
+            function = {"local_body_cache": archive._local_body_cache,
+                        "local_body_asset_chunk": archive._local_body_asset_chunk}[request["operation"]]
+        else:
+            from . import versions
+            function = {"local_version_index": versions._local_version_index,
+                        "local_version_open": versions._local_version_open,
+                        "local_version_table_page": versions._local_version_table_page,
+                        "local_version_body_chunk": versions._local_version_body_chunk,
+                        "local_version_asset_chunk": versions._local_version_asset_chunk}[request["operation"]]
         data = function(**request["selector"], **request["options"])
         operation.check()
         result = validate_result(request, {"schema": 2, "permission": "local-read-v1",

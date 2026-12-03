@@ -453,6 +453,8 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 | GET | /api/tcdoc/writeback/status |
 | POST | /api/tcdoc/writeback/upload |
 
+本地正文 GET /api/tcdoc/body?doc_key=... 返回本次规范文档及最终页面／图片登记的 cache_stamp。POST /api/tcdoc/body/fetch 的成功任务结果也包含该标识。后续 GET /api/tcdoc/body/image 必须提供 doc_key、page_id、image_key 和 expected_stamp（原结果的64位小写十六进制标识）；缺失、非法或与当前所选内容不符时拒绝，不回落到其它存档。图片响应仅为受控规范PNG，不返回本地路径或原附件。缓存读取保持 credential-free／legacy-unbound，只读已配置文档，不据标识授予账户或路径权限；该逻辑内容标识不是文件句柄或数据库与Markdown原子同代证明。
+
 ### 票务（tickets）
 
 | 方法 | 路径 |

@@ -17157,6 +17157,8 @@ function renderMusicTag(root) {
         function renderBodyTab() {
           var docKey = state.tcdoc.docKey;
           var pages = [];
+          var cacheStamp = '';
+          var bodyRequest = 0;
           var busy = false;
           var pageSelect = h('select', { class: 'select grow', 'aria-label': '正文页面' });
           var exportText = h('button', { class: 'btn', type: 'button', disabled: true,
@@ -17179,7 +17181,8 @@ function renderMusicTag(root) {
           function imageUrl(pageId, imageKey) {
             return withToken('/api/tcdoc/body/image?doc_key=' + encodeURIComponent(docKey)
               + '&page_id=' + encodeURIComponent(pageId)
-              + '&image_key=' + encodeURIComponent(imageKey));
+              + '&image_key=' + encodeURIComponent(imageKey)
+              + '&expected_stamp=' + encodeURIComponent(cacheStamp));
           }
 
           function draw() {
@@ -17214,7 +17217,7 @@ function renderMusicTag(root) {
                     rel: 'noopener noreferrer', title: '打开原图' }, picture);
                   picture.addEventListener('error', function () {
                     original.replaceWith(h('div', { class: 'error' },
-                      label + '：本地图片不可用，请重新抓取正文后重试。'));
+                      label + '：本地图片不可用或存档已更新，请刷新文档后重试。'));
                   });
                   figure.appendChild(original);
                   if (item.error) figure.appendChild(h('div', {
@@ -17236,6 +17239,7 @@ function renderMusicTag(root) {
 
           function applyBody(result) {
             if (state.tcdoc.docKey !== docKey || !toolbar.isConnected) return;
+            cacheStamp = result.cache_stamp || '';
             pages = result.pages || [];
             var selected = pageSelect.value;
             pageSelect.replaceChildren(h('option', { value: 'all' },
@@ -17261,10 +17265,15 @@ function renderMusicTag(root) {
           }
 
           function loadBody() {
+            var request = ++bodyRequest;
             setLoading(content, '正在读取本地正文与图片…');
             api('/api/tcdoc/body?doc_key=' + encodeURIComponent(docKey))
-              .then(applyBody).catch(function (error) {
-                if (toolbar.isConnected) setError(content, error, loadBody);
+              .then(function (result) {
+                if (request === bodyRequest) applyBody(result);
+              }).catch(function (error) {
+                if (request === bodyRequest && state.tcdoc.docKey === docKey && toolbar.isConnected) {
+                  setError(content, error, loadBody);
+                }
               });
           }
 
@@ -17287,15 +17296,19 @@ function renderMusicTag(root) {
           });
           fetchBody.addEventListener('click', function () {
             if (busy) return;
+            var request = ++bodyRequest;
             busy = true;
             fetchBody.disabled = true;
             exportText.disabled = true;
             fetchBody.textContent = '抓取中…';
             post('/api/tcdoc/body/fetch', { doc_key: docKey }).then(function (result) {
+              if (request !== bodyRequest || state.tcdoc.docKey !== docKey || !toolbar.isConnected) return;
               watchJob(jobHost, result.job, function (job) {
+                if (request !== bodyRequest || state.tcdoc.docKey !== docKey || !toolbar.isConnected) return;
                 busy = false;
                 applyBody(job.result || {});
               }, { cancelable: true, onSettled: function (job) {
+                if (request !== bodyRequest || state.tcdoc.docKey !== docKey || !toolbar.isConnected) return;
                 busy = false;
                 fetchBody.disabled = false;
                 exportText.disabled = !pages.length;
@@ -17307,6 +17320,7 @@ function renderMusicTag(root) {
                 }
               } });
             }).catch(function (error) {
+              if (request !== bodyRequest || state.tcdoc.docKey !== docKey || !toolbar.isConnected) return;
               busy = false;
               fetchBody.disabled = false;
               exportText.disabled = !pages.length;

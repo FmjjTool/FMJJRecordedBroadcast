@@ -1,5 +1,14 @@
 # SEC-04 接口安全存量盘点与局部隔离验收
 
+## 追加现行状态：SEC-17离线正文受管读取与同内容图片（2026-12-03）
+
+本节只更新D3本地正文子项，[专项报告](SEC-17_2026-12-03.md#续批离线正文固定读取同内容图片与迟到响应拒绝2026-12-03)记录逐接口底层与证据；SEC-17仍OPEN、已知12大包不减。
+
+- 新schema2固定local_body_cache／local_body_asset_chunk，credential-free、legacy-unbound，无客户端path/account/proof。archive已知闭合schema、immutable短连接、SQL先验/JSON预检；缺/空库不创建、不迁移，非空WAL/journal拒绝。stamp绑定规范doc+最终pages/assets，chunk复验整图SHA；逻辑标识不是SQLite HANDLE或MD/DB同代证明。
+- GUI离线及在线图片统一受管worker，纯投影不再补读旧库；原receipt与三种文字导出保留。Web route/service/JS透传expected_stamp，缺/陈旧拒绝并只返回规范PNG；同doc重绘迟到POST启动watchJob的真实RED已最小修复。name字节漏计8MiB由原1/3到同组3/3，8388608允许／8388609拒绝。
+- 当前源native18/18、旧version bridge11/11、lazy package3/3；独立56fixture为55符合+1未选MD5列N/A，26请求拒绝/10补充/80execute目录及文件hash不变。Qt offscreen14/14（L3/async/export fake）；Web精确Python12/12+Node假DOM23/25→25/25。各组不相加，非完整应用或浏览器验收。V3九源清单7df3d841...在_smoking/sec17_body_cache_20261203。
+- D2输入候选150/150但原65仍61/65，merge候选136/136及legacy62/62均未生产提升；path小包装20配对median−1.4247%无收益，不提升、不重跑2016。大集合原失败、D1/D2/其余D3/D4/D7、C1空生产合同、五类整体验收和受拒句柄专项均保留。64MiB仅协议返回压缩bytes，不是实际磁盘IO硬限额。全部虚构隔离数据，无真实凭据/数据/API/用户实例或发布；受拒专项/历史清理未重试。
+
 ## 追加现行状态：SEC-17正文source文件数合同与最大集合失败（2026-12-03）
 
 本节只增加[专项本批](SEC-17_2026-12-03.md#续批正文source文件数合同与封包首错最大集合未验收2026-12-03)事实；SEC-17仍OPEN、已知12大包不减。

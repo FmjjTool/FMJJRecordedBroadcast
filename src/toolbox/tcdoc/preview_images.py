@@ -60,6 +60,7 @@ class PreviewBatch:
         self.cancelled = threading.Event()
         self.identity = uuid.uuid4().hex
         self.bytes = 0
+        self.body_transferred = 0
         self.images = 0
         self.deadline = time.monotonic() + 20.0
 
@@ -89,6 +90,39 @@ class PreviewBatch:
         self.bytes -= remaining - actual
         lease.shrink(actual * _PIXEL_COPIES)
         return RasterPixels(value, lease)
+
+
+def cached_body_resource(doc_key, page_id, image_key, cache_stamp, batch):
+    """Resolve the original registered selection in an owned local worker."""
+    from . import body_cache
+    batch.check()
+    data = body_cache.read_asset(doc_key, page_id, image_key,
+                                 expected_stamp=cache_stamp, batch=batch)
+    batch.check()
+    return batch.decode(data, max_bytes=body_cache.MAX_ASSET_BYTES)
+
+
+def cached_body_resources(doc_key, pages, cache_stamp, batch):
+    from .local_access import LocalAccessError
+    result, selected = {}, 0
+    for page_index, page in enumerate(pages):
+        for image_index, image in enumerate(page['images']):
+            if image['status'] != 'downloaded':
+                continue
+            selected += 1
+            if selected > MAX_PREVIEW_IMAGES:
+                return result
+            try:
+                result[(page_index, image_index)] = cached_body_resource(
+                    doc_key, page['id'], image['key'], cache_stamp, batch)
+            except LocalAccessError as exc:
+                if exc.reason in ('changed', 'timeout', 'resources', 'busy'):
+                    raise
+            except PreviewStopped:
+                return result
+            except (OSError, ValueError):
+                continue
+    return result
 
 
 def body_resource(image, batch):

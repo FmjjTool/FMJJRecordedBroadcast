@@ -45,7 +45,7 @@ from gui_qt.skeleton import LoadingSkeleton
 from toolbox import tcdoc as tc_engine
 from toolbox.tcdoc import config as tc_cfg, metrics_reader, tables
 from toolbox.tcdoc import preview_content, table_preview
-from toolbox.tcdoc.preview_images import PreviewBatch, body_resources
+from toolbox.tcdoc.preview_images import PreviewBatch, PreviewStopped, cached_body_resources
 from gui_qt.tcdoc_image_resources import RasterTextBrowser
 
 DAILY_COLS = [("采集时间", 170), ("浏览量", 110), ("浏览增量", 110),
@@ -145,6 +145,7 @@ class _DocPreviewPanel(QWidget):
         self._pages: list[dict] = []
         self._full_text = ""
         self._body_receipt = None
+        self._body_cache_stamp = ""
         self._summary = ""
         self._cancel_fetch = Event()
         self._preview_width = 0
@@ -239,6 +240,7 @@ class _DocPreviewPanel(QWidget):
         if same and (self._pages or self._loading):
             self._doc = dict(doc)
             return
+        doc = dict(doc) if doc else None
         from gui_qt.tcdoc_image_resources import close_raster_preview
         close_raster_preview(self)
         self._image_pixels.clear()
@@ -255,6 +257,7 @@ class _DocPreviewPanel(QWidget):
         self._pages = []
         self._full_text = ""
         self._body_receipt = None
+        self._body_cache_stamp = ""
         self._summary = ""
         self._resize_timer.stop()
         self._image_sizes = {}
@@ -282,11 +285,11 @@ class _DocPreviewPanel(QWidget):
         self._text_stack.setCurrentWidget(self._skeleton)
 
         def work():
-            cached = tc_engine.archive.pages_of(doc["key"])
-            pages = [{**p, "error": ""} for p in cached]
-            last = max((p.get("fetched_at") or "" for p in cached), default="")
-            snap = tc_engine.archive.snapshot_path(doc)
-            return pages, tc_engine.collector.join_pages(pages), last, str(snap) if snap.exists() else ""
+            from toolbox.tcdoc import body_cache
+            def checkpoint():
+                if not self._preview_state["alive"] or req != self._req:
+                    raise PreviewStopped()
+            return body_cache.read(doc["key"], check=checkpoint)
 
         def done(result, err):
             if (not self._preview_state["alive"] or req != self._req
@@ -298,12 +301,13 @@ class _DocPreviewPanel(QWidget):
             if err:
                 self.status.setText(f"本地正文读取失败：{err}"[:200])
                 return
-            pages, text, last, tip = result
+            pages, text, last, tip = (result["pages"], result["text"], result["last"], result["snapshot"])
             if not pages:
                 self.status.setText("本地暂无存档")
                 return
             self._apply_pages(pages, text,
-                              f"本地存档于 {last} · 共 {len(pages)} 篇 · 点「重新抓取」更新", tip)
+                              f"本地存档于 {last} · 共 {len(pages)} 篇 · 点「重新抓取」更新", tip,
+                              cache_stamp=result["cache_stamp"])
 
         run_bg(work, done, owner=self._page_owner)
 
@@ -406,11 +410,15 @@ class _DocPreviewPanel(QWidget):
         run_bg(work, done, owner=self._page_owner)
 
     def _apply_pages(self, pages: list[dict], text: str, summary: str, tooltip: str = "",
-                     *, receipt=None):
+                     *, receipt=None, cache_stamp=""):
         if receipt is not None:
             from toolbox.tcdoc.body_preview import check_result
+            from toolbox.tcdoc import body_cache
+            check_result(receipt, self._doc)
+            cache_stamp = body_cache.from_owner(self._doc, pages)["cache_stamp"]
             check_result(receipt, self._doc)
         self._body_receipt = receipt
+        self._body_cache_stamp = cache_stamp
         self._pages = pages
         self._full_text = text
         self._summary = summary + " · " + preview_content.image_summary(pages)
@@ -477,6 +485,7 @@ class _DocPreviewPanel(QWidget):
 
     def _render_current(self, preserve_scroll=False):
         receipt = self._body_receipt
+        cache_stamp = self._body_cache_stamp
         doc = dict(self._doc) if self._doc else None
         if receipt is not None:
             try:
@@ -533,13 +542,16 @@ class _DocPreviewPanel(QWidget):
 
         def work():
             batch.check()
-            result = body_resources(pages, batch)
+            result = cached_body_resources(doc_key, pages, cache_stamp, batch)
             batch.check()
             return result
 
         def done(pixels, error):
             if (getattr(self, "_preview_batch", None) is not batch
                     or batch.cancelled.is_set() or doc_key != (self._doc or {}).get("key")):
+                return
+            if error:
+                self.status.setText("本地图片读取已停止，存档可能已更新，请刷新文档后重试")
                 return
             try:
                 batch.check()
