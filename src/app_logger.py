@@ -16,7 +16,7 @@ import time
 import types
 from pathlib import Path
 
-from toolbox.output_privacy import PrivacyStream, clean_text, install_logging_filter
+from toolbox.output_privacy import PrivacyStream, clean_text, final_log_text, install_logging_filter
 
 # logs 目录 = 应用根/logs（源码=项目根，打包后=exe 旁）
 try:
@@ -114,7 +114,7 @@ class _BoundedLogSink:
                 data = text.encode("utf-8")
                 note = _CAPACITY_NOTE.encode("utf-8")
                 if len(data) > owner._maximum - len(note) - owner._size:
-                    data = note
+                    data = final_log_text(_CAPACITY_NOTE).encode("utf-8")
                     owner._saturated = True
                 offset = 0
                 while offset < len(data):

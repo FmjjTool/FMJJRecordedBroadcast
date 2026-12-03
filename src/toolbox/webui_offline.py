@@ -7,10 +7,23 @@
 
 from __future__ import annotations
 
+import json
+import math
+
 from toolbox import offline_events
+from toolbox.output_privacy import json_bytes, public_payload
+from toolbox.task_file_log import clean_message
 
 PLATFORMS = ("bilibili", "douyin_archive")
 _MAX_RESULTS = 200
+
+
+def _public_output(value):
+    """Build a bounded public JSON value or refuse without diagnostic content."""
+    try:
+        return json.loads(json_bytes(public_payload(value)))
+    except Exception:
+        raise ValueError() from None
 
 
 def overview() -> dict:
@@ -18,8 +31,8 @@ def overview() -> dict:
     try:
         events = offline_events.load_events()
     except offline_events.OfflineEventsUnavailable as exc:
-        return {"available": False, "error": str(exc), "events": [],
-                "years": [], "total": 0}
+        return _public_output({"available": False, "error": str(exc), "events": [],
+                               "years": [], "total": 0})
     rows = [{
         "date": event.date,
         "name": event.name,
@@ -33,9 +46,9 @@ def overview() -> dict:
         "existing": len(event.existing_links),
     } for event in events]
     years = sorted({row["year"] for row in rows if row["year"]}, reverse=True)
-    return {"available": True, "error": "", "events": rows,
-            "years": years, "total": len(rows),
-            "note": "清单来自腾讯文档本地快照；搜索会实时访问 B站并读取抖音本地归档。"}
+    return _public_output({"available": True, "error": "", "events": rows,
+                           "years": years, "total": len(rows),
+                           "note": "清单来自腾讯文档本地快照；搜索会实时访问 B站并读取抖音本地归档。"})
 
 
 def search(event_date: str, event_name: str, platforms,
@@ -63,8 +76,24 @@ def search(event_date: str, event_name: str, platforms,
             return bool(is_cancelled and is_cancelled())
 
     def progress(done, total, text):
-        if on_progress:
-            on_progress(done, total, text)
+        if not on_progress:
+            return
+        try:
+            for value in (done, total):
+                if type(value) is not int and not (
+                        type(value) is float and math.isfinite(value)):
+                    return
+            message = clean_message(text)
+            if type(message) is not str:
+                return
+            output = _public_output({"done": done, "total": total,
+                                     "text": message})
+            args = (output["done"], output["total"], output["text"])
+            if args[2] != message:
+                return
+        except Exception:
+            return
+        on_progress(*args)
 
     outcome = offline_events.search_event_videos(
         event, platforms=chosen, progress=progress, cancel=_Cancel())
@@ -73,9 +102,12 @@ def search(event_date: str, event_name: str, platforms,
     results = results[:_MAX_RESULTS]
     errors = [str(item) for item in (getattr(outcome, "errors", None) or [])]
     cancelled = bool(getattr(outcome, "cancelled", False))
-    return {"summary": f"找到 {len(results)} 条现场视频",
-            "results": results, "errors": errors[:3],
-            "cancelled": cancelled, "platforms": chosen}
+    output = _public_output({"summary": f"找到 {len(results)} 条现场视频",
+                             "results": results, "errors": errors[:3],
+                             "cancelled": cancelled, "platforms": chosen})
+    if output.get("cancelled") is not cancelled:
+        raise ValueError() from None
+    return output
 
 
 def _result_payload(item) -> dict:

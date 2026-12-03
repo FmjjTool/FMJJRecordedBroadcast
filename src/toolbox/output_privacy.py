@@ -246,6 +246,19 @@ def json_bytes(value):
     return bytes(data)
 
 
+def final_log_text(value, fallback=""):
+    """Release only a bounded text value stable at the existing final gate."""
+    for candidate in (value, fallback):
+        if type(candidate) is not str or len(candidate) > MAX_TEXT_BYTES:
+            continue
+        try:
+            if json.loads(json_bytes(candidate)) == candidate:
+                return candidate
+        except (PrivacyError, json.JSONDecodeError, UnicodeError, OverflowError, RecursionError):
+            pass
+    return ""
+
+
 class PrivacyStream:
     """Buffer complete lines so split writes cannot separate a key and value."""
     def __init__(self, stream):
@@ -266,7 +279,7 @@ class PrivacyStream:
                     if end - start + len(self._pending) > 65536:
                         self._pending = ""
                         self._discard = True
-                        self._stream.write("[日志内容已拒绝]\n")
+                        self._stream.write(final_log_text("[日志内容已拒绝]\n"))
                     else:
                         self._pending += data[start:end]
                 if newline:
@@ -275,7 +288,7 @@ class PrivacyStream:
                             line = clean_text(self._pending.rstrip("\r\n"))
                         except PrivacyError:
                             line = "[日志内容已拒绝]"
-                        self._stream.write(line + "\n")
+                        self._stream.write(final_log_text(line + "\n", "[日志内容已拒绝]\n"))
                     self._pending = ""
                     self._discard = False
                 start = end
@@ -324,7 +337,7 @@ def install_logging_filter():
                 message = clean_text(record.msg % values if values else record.msg)
             except (PrivacyError, ValueError, TypeError, OverflowError):
                 pass
-        record.msg, record.args = message, ()
+        record.msg, record.args = final_log_text(message, "[日志内容已拒绝]"), ()
         record.exc_info = record.exc_text = record.stack_info = None
         # Standard metadata is formatter input too. It can contain dynamic
         # logger/thread names or caller-supplied paths and function names.
@@ -341,7 +354,7 @@ def install_logging_filter():
                         cleaned = clean_text(value)
                 except (PrivacyError, UnicodeError):
                     pass
-            record.__dict__[key] = cleaned
+            record.__dict__[key] = final_log_text(cleaned, "[日志字段已拒绝]")
         return record
     factory._fmjj_webui_private = True
     logging.setLogRecordFactory(factory)
@@ -360,15 +373,16 @@ def install_logging_filter():
                         continue
                     if type(value) is str and len(value) <= 4096:
                         try:
-                            safe_extra[key] = clean_text(value)
+                            safe_extra[key] = final_log_text(clean_text(value), "[日志字段已拒绝]")
                         except PrivacyError:
-                            safe_extra[key] = "[日志字段已拒绝]"
+                            safe_extra[key] = final_log_text("[日志字段已拒绝]")
                     elif value is None or type(value) is bool or (
                             type(value) is int and value.bit_length() <= 4096) or (
                             type(value) is float and math.isfinite(value)):
-                        safe_extra[key] = value
+                        rendered = str(value)
+                        safe_extra[key] = value if final_log_text(rendered) == rendered else ""
                     else:
-                        safe_extra[key] = "[日志字段已拒绝]"
+                        safe_extra[key] = final_log_text("[日志字段已拒绝]")
             return previous_make(logger, name, level, fn, lno, msg, args,
                                  exc_info, func=func, extra=safe_extra, sinfo=sinfo)
         make_record._fmjj_webui_private = True
