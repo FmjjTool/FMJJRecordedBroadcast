@@ -164,27 +164,32 @@ def fetch_streams(ac_id: str, cookie: str = "") -> list[tuple]:
 
 def download_video(ac_id: str, out_path: str, cookie: str = "", on_log=None) -> str:
     """用 ffmpeg 把 m3u8 拉成 mp4（-c copy，不转码）。返回输出路径。"""
-    import subprocess
-
     from toolbox.utils import find_ffmpeg_exe
+    from toolbox.media_runtime import media_process_environment
+    from toolbox.subprocess_guard import ProcessError, run
 
-    exe = find_ffmpeg_exe() or "ffmpeg"
+    exe = find_ffmpeg_exe(strict=True)
     streams = fetch_streams(ac_id, cookie)
     url = streams[0][2]
     headers = f"Referer: https://www.acfun.cn/\r\nUser-Agent: {UA}\r\n"
     args = [exe, "-y", "-loglevel", "error",
             "-headers", headers,
             "-allowed_extensions", "ALL",
+            "-protocol_whitelist", "https,tls,tcp,crypto",
             "-i", url,
             "-c", "copy", "-bsf:a", "aac_adtstoasc",
             "-movflags", "+faststart",
             out_path]
     if on_log:
         on_log(f"  清晰度 {streams[0][0]}p")
-    proc = subprocess.run(args, capture_output=True)
+    try:
+        proc = run(args, capture_output=True, timeout=3600,
+                   max_output_bytes=64 * 1024,
+                   env=media_process_environment())
+    except (ProcessError, OSError, ValueError, RuntimeError):
+        raise RuntimeError("AcFun 视频下载未能安全完成") from None
     if proc.returncode != 0:
-        err = (proc.stderr or b"").decode("utf-8", "replace")[-300:]
-        raise RuntimeError(f"ffmpeg 失败：{err}")
+        raise RuntimeError("AcFun 视频下载失败")
     return out_path
 
 
