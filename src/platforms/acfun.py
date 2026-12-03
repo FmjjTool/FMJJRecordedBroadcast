@@ -13,8 +13,8 @@ from __future__ import annotations
 
 import json
 import ipaddress
+import math
 import re
-import time
 from datetime import datetime
 from typing import Optional
 from urllib.parse import urlsplit
@@ -28,11 +28,12 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 USER_URL_RE = re.compile(r"acfun\.cn/u/(\d+)", re.I)
 VIDEO_URL_RE = re.compile(r"acfun\.cn/v/(ac\d+)", re.I)
 API = "https://www.acfun.cn/u/{uid}/dynamics"
-MAX_PLAY_PAGE_BYTES = 4 * 1024 * 1024
-MAX_PLAY_PAGE_SECONDS = 30
 MAX_ADAPTATION_SETS = 32
 MAX_REPRESENTATIONS = 128
 MAX_STREAM_URL_LENGTH = 8192
+MAX_JSON_DEPTH = 32
+MAX_JSON_TOKENS = 8192
+MAX_JSON_NUMBER_LENGTH = 64
 
 
 def _cookie() -> str:
@@ -103,35 +104,87 @@ def _item_to_info(item: dict, uid: str) -> Optional[VideoInfo]:
     return info
 
 
+def _strict_json(text: str):
+    """Bound structure before decoding and reject ambiguous JSON values."""
+    depth = tokens = 0
+    in_string = escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char in "{}[],:":
+            tokens += 1
+            if char in "{[":
+                depth += 1
+            elif char in "}]":
+                depth -= 1
+            if (tokens > MAX_JSON_TOKENS or depth < 0
+                    or depth > MAX_JSON_DEPTH):
+                raise ValueError("JSON structure limit")
+
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError("Duplicate JSON key")
+            result[key] = value
+        return result
+
+    def number(value, *, floating=False):
+        if len(value) > MAX_JSON_NUMBER_LENGTH:
+            raise ValueError("JSON number limit")
+        parsed = float(value) if floating else int(value)
+        if floating and not math.isfinite(parsed):
+            raise ValueError("Non-finite JSON number")
+        return parsed
+
+    def constant(_value):
+        raise ValueError("Non-finite JSON number")
+
+    return json.loads(text, object_pairs_hook=pairs, parse_int=number,
+                      parse_float=lambda value: number(value, floating=True),
+                      parse_constant=constant)
+
+
 def _balanced_json(text: str, marker: str):
-    """取 marker 之后第一个配平的 {...}（字符串内的花括号不计数）。"""
-    i = text.find(marker)
-    if i < 0:
+    """Decode the first complete JSON object immediately after marker."""
+    start = text.find(marker)
+    if start < 0:
         return None
-    i += len(marker)
-    depth, j, instr, esc = 0, i, False, False
-    while j < len(text):
-        c = text[j]
-        if esc:
-            esc = False
-        elif c == "\\":
-            esc = True
-        elif instr:
-            if c == '"':
-                instr = False
-        elif c == '"':
-            instr = True
-        elif c == "{":
+    start += len(marker)
+    while start < len(text) and text[start] in " \t\r\n":
+        start += 1
+    if start == len(text) or text[start] != "{":
+        raise ValueError("Missing JSON object")
+    depth = 0
+    in_string = escaped = False
+    for index in range(start, len(text)):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "{[":
             depth += 1
-        elif c == "}":
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError("JSON structure limit")
+        elif char in "}]":
             depth -= 1
             if depth == 0:
-                break
-        j += 1
-    try:
-        return json.loads(text[i:j + 1])
-    except Exception:
-        return None
+                return _strict_json(text[start:index + 1])
+    raise ValueError("Incomplete JSON object")
 
 
 def fetch_streams(ac_id: str, cookie: str = "") -> list[tuple]:
@@ -143,92 +196,58 @@ def fetch_streams(ac_id: str, cookie: str = "") -> list[tuple]:
         ac_id = str(ac_id)
     if (not isinstance(ac_id, str)
             or re.fullmatch(r"[0-9]{1,20}", ac_id, re.ASCII) is None):
-        raise ValueError("AcFun 稿件 ID 无效")
+        raise ValueError("AcFun 稿件 ID 无效") from None
 
-    page_url = f"https://www.acfun.cn/v/ac{ac_id}"
-    deadline = time.monotonic() + MAX_PLAY_PAGE_SECONDS
-    headers = {
-        "User-Agent": UA,
-        "Referer": f"https://www.acfun.cn/v/ac{ac_id}",
-        "Accept-Encoding": "identity",
-    }
-    if cookie:
-        headers["Cookie"] = cookie
+    from .acfun_play_page import fetch_play_page
+
+    body = fetch_play_page(ac_id, cookie)
+
     try:
-        body = bytearray()
-        with httpx.Client(timeout=httpx.Timeout(10.0, connect=10.0),
-                          follow_redirects=False, verify=True,
-                          trust_env=True) as cli:
-            with cli.stream("GET", page_url, headers=headers) as resp:
-                if resp.status_code != 200:
-                    raise RuntimeError(
-                        f"AcFun 作品页请求失败（HTTP {resp.status_code}）")
-                content_type = resp.headers.get("Content-Type", "")
-                if content_type.split(";", 1)[0].strip().lower() != "text/html":
-                    raise RuntimeError("AcFun 作品页响应类型不受支持")
-                content_encoding = resp.headers.get("Content-Encoding", "")
-                if content_encoding.strip().lower() not in ("", "identity"):
-                    raise RuntimeError("AcFun 作品页响应编码不受支持")
-                content_length = resp.headers.get("Content-Length")
-                if content_length is not None:
-                    content_length = content_length.strip()
-                    if (not content_length.isascii()
-                            or not content_length.isdecimal()
-                            or int(content_length) > MAX_PLAY_PAGE_BYTES):
-                        raise RuntimeError("AcFun 作品页响应超过安全大小限制")
-                for chunk in resp.iter_raw(chunk_size=64 * 1024):
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("AcFun 作品页请求超过时间限制")
-                    if len(body) + len(chunk) > MAX_PLAY_PAGE_BYTES:
-                        raise RuntimeError("AcFun 作品页响应超过安全大小限制")
-                    body.extend(chunk)
-                if time.monotonic() >= deadline:
-                    raise RuntimeError("AcFun 作品页请求超过时间限制")
-    except (httpx.HTTPError, OSError, ValueError):
-        raise RuntimeError("AcFun 作品页请求失败") from None
-
-    page = _balanced_json(body.decode("utf-8-sig", errors="replace"),
-                          "window.pageInfo = window.videoInfo = ")
+        page = _balanced_json(body.decode("utf-8-sig", errors="strict"),
+                              "window.pageInfo = window.videoInfo = ")
+    except (ValueError, TypeError, RecursionError):
+        raise RuntimeError("AcFun 作品页数据结构不受支持") from None
     if not isinstance(page, dict):
-        raise RuntimeError("AcFun 作品页未解析到 pageInfo（可能已下架或需要登录）")
-    cvi = page.get("currentVideoInfo") or {}
+        raise RuntimeError("AcFun 作品页未解析到 pageInfo（可能已下架或需要登录）") from None
+    cvi = page.get("currentVideoInfo", {})
     if not isinstance(cvi, dict):
-        raise RuntimeError("AcFun 作品页数据结构不受支持")
-    ks_raw = cvi.get("ksPlayJson") or ""
+        raise RuntimeError("AcFun 作品页数据结构不受支持") from None
+    ks_raw = cvi.get("ksPlayJson", "")
     try:
-        ks = json.loads(ks_raw) if isinstance(ks_raw, str) else ks_raw
-    except (TypeError, ValueError):
-        raise RuntimeError("AcFun ksPlayJson 解析失败")
+        ks = _strict_json(ks_raw) if isinstance(ks_raw, str) else ks_raw
+    except (TypeError, ValueError, RecursionError):
+        raise RuntimeError("AcFun 作品页数据结构不受支持") from None
     if not isinstance(ks, dict):
-        raise RuntimeError("AcFun ksPlayJson 结构不受支持")
-    adaptation_sets = ks.get("adaptationSet") or []
-    if (not isinstance(adaptation_sets, list)
-            or len(adaptation_sets) > MAX_ADAPTATION_SETS):
-        raise RuntimeError("AcFun 播放流数量超过安全限制")
+        raise RuntimeError("AcFun 作品页数据结构不受支持") from None
+    adaptation_sets = ks.get("adaptationSet", [])
+    if not isinstance(adaptation_sets, list):
+        raise RuntimeError("AcFun 作品页数据结构不受支持") from None
+    if len(adaptation_sets) > MAX_ADAPTATION_SETS:
+        raise RuntimeError("AcFun 播放流数量超过安全限制") from None
     out = []
     representation_count = 0
     for adaptation in adaptation_sets:
         if not isinstance(adaptation, dict):
-            raise RuntimeError("AcFun 播放流数据结构不受支持")
-        representations = adaptation.get("representation") or []
+            raise RuntimeError("AcFun 播放流数据结构不受支持") from None
+        representations = adaptation.get("representation", [])
         if not isinstance(representations, list):
-            raise RuntimeError("AcFun 播放流数据结构不受支持")
+            raise RuntimeError("AcFun 作品页数据结构不受支持") from None
         representation_count += len(representations)
         if representation_count > MAX_REPRESENTATIONS:
-            raise RuntimeError("AcFun 播放流数量超过安全限制")
+            raise RuntimeError("AcFun 播放流数量超过安全限制") from None
         for representation in representations:
             if not isinstance(representation, dict):
-                raise RuntimeError("AcFun 播放流数据结构不受支持")
+                raise RuntimeError("AcFun 播放流数据结构不受支持") from None
             url = representation.get("url")
             if url is None:
                 continue
             if not isinstance(url, str) or len(url) > MAX_STREAM_URL_LENGTH:
-                raise RuntimeError("AcFun 播放地址格式不受支持")
+                raise RuntimeError("AcFun 播放地址格式不受支持") from None
             if not url:
                 continue
             if chr(92) in url or any(ord(char) <= 0x20 or ord(char) == 0x7F
                                      for char in url):
-                raise RuntimeError("AcFun 播放地址格式不受支持")
+                raise RuntimeError("AcFun 播放地址格式不受支持") from None
             try:
                 parsed = urlsplit(url)
                 port = parsed.port
@@ -237,61 +256,38 @@ def fetch_streams(ac_id: str, cookie: str = "") -> list[tuple]:
             if (parsed.scheme.lower() != "https" or not parsed.hostname
                     or parsed.username is not None or parsed.password is not None
                     or port not in (None, 443) or parsed.fragment):
-                raise RuntimeError("AcFun 播放地址格式不受支持")
+                raise RuntimeError("AcFun 播放地址格式不受支持") from None
             try:
                 address = ipaddress.ip_address(parsed.hostname)
             except ValueError:
                 address = None
             if address is not None and not address.is_global:
-                raise RuntimeError("AcFun 播放地址目标不受支持")
-            height = representation.get("height") or 0
-            bitrate = representation.get("avgBitrate") or 0
+                raise RuntimeError("AcFun 播放地址目标不受支持") from None
+            height = representation.get("height", 0)
+            bitrate = representation.get("avgBitrate", 0)
             if (type(height) not in (int, str) or type(bitrate) not in (int, str)
-                    or (isinstance(height, str) and not height.isascii())
-                    or (isinstance(bitrate, str) and not bitrate.isascii())):
-                raise RuntimeError("AcFun 播放流数据结构不受支持")
+                    or (isinstance(height, str)
+                        and re.fullmatch(r"[0-9]{1,10}", height) is None)
+                    or (isinstance(bitrate, str)
+                        and re.fullmatch(r"[0-9]{1,10}", bitrate) is None)):
+                raise RuntimeError("AcFun 播放流数据结构不受支持") from None
             try:
                 height, bitrate = int(height), int(bitrate)
             except ValueError:
                 raise RuntimeError("AcFun 播放流数据结构不受支持") from None
             if not 0 <= height <= 16384 or not 0 <= bitrate <= 1_000_000_000:
-                raise RuntimeError("AcFun 播放流数据结构不受支持")
+                raise RuntimeError("AcFun 播放流数据结构不受支持") from None
             out.append((height, bitrate, url))
     out.sort(key=lambda x: (-x[0], -x[1]))
     if not out:
-        raise RuntimeError("AcFun 未返回可用播放地址")
+        raise RuntimeError("AcFun 未返回可用播放地址") from None
     return out
 
 
 def download_video(ac_id: str, out_path: str, cookie: str = "", on_log=None) -> str:
-    """用 ffmpeg 把 m3u8 拉成 mp4（-c copy，不转码）。返回输出路径。"""
-    from toolbox.utils import find_ffmpeg_exe
-    from toolbox.media_runtime import media_process_environment
-    from toolbox.subprocess_guard import ProcessError, run
-
-    exe = find_ffmpeg_exe(strict=True)
-    streams = fetch_streams(ac_id, cookie)
-    url = streams[0][2]
-    headers = f"Referer: https://www.acfun.cn/\r\nUser-Agent: {UA}\r\n"
-    args = [exe, "-y", "-loglevel", "error",
-            "-headers", headers,
-            "-allowed_extensions", "ALL",
-            "-protocol_whitelist", "https,tls,tcp,crypto",
-            "-i", url,
-            "-c", "copy", "-bsf:a", "aac_adtstoasc",
-            "-movflags", "+faststart",
-            out_path]
-    if on_log:
-        on_log(f"  清晰度 {streams[0][0]}p")
-    try:
-        proc = run(args, capture_output=True, timeout=3600,
-                   max_output_bytes=64 * 1024,
-                   env=media_process_environment())
-    except (ProcessError, OSError, ValueError, RuntimeError):
-        raise RuntimeError("AcFun 视频下载未能安全完成") from None
-    if proc.returncode != 0:
-        raise RuntimeError("AcFun 视频下载失败")
-    return out_path
+    """在播放清单、子资源及输出边界完成验收前拒绝下载。"""
+    raise RuntimeError(
+        "AcFun 视频下载暂不可用：播放资源的安全校验尚未完成") from None
 
 
 class AcfunPlatform(PlatformBase):
