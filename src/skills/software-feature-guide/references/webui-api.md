@@ -191,6 +191,8 @@
 
 ### 媒体筛选（image-sorter）
 
+GET /api/image-sorter 返回 rename_library_spec（21种同源占位符、显式默认模板、限额、valid/reason）及受控 settings.rename_templates/rename_tags；无效旧库仅返回受控空视图，不迁移存储。POST /api/image-sorter/settings 的词库patch必须且仅包含这两个字段，仍要求revision/confirmed并回读，不能混入普通设置或快捷键。POST /api/image-sorter/plan 的rename要求name与template_name二选一，可带最多32个已保存tags；服务器按当前已保存库与持柄来源元数据生成最终文件名，计划冻结版本、摘要和身份，execute继续复核。其它action拒绝模板及分类词字段。
+
 GET /api/image-sorter 另返回 version=1 的 shortcut_spec（28动作、有效性、默认/已存映射、网页可执行/可编辑能力）；无效旧映射不回传原值且自定义模式停用。POST /api/image-sorter/settings 允许独立 patch.shortcuts，仍须 revision 与 confirmed=true，执行边界严格检查动作、1–4按键、类型、冲突及网页保留组合；play_or_keep 的存在性和值必须与原配置完全一致。设置变化使旧扫描和计划失效；保存后须GET回读核对，不自动重放未知保存。
 
 根分类目标 DTO 的 semantic_key 由既有内置分类常量给出；嵌套或自定义目录没有根语义。网页固定保留/收藏键只使用唯一、完整且为根内置的对应目标，仍提交一次性分类计划并显式确认，不直接执行文件变更。

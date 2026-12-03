@@ -20,6 +20,7 @@ from image_sorter.constants import BUILTIN_FOLDERS, SUPPORTED_IMAGE_FORMATS, SUP
 from image_sorter.core.classification import render_auto_rename_stem
 from image_sorter.core import safe_cache
 from image_sorter.core.shortcut_spec import browser_spec
+from image_sorter.core import rename_library_spec as library
 from . import image_sorter_guard as guard
 from . import image_sorter_media as media
 from .image_sorter_guard import recording_directory
@@ -167,6 +168,9 @@ def overview():
                 'settings': settings, 'revision': ctx['revision'],
                 'shortcut_spec': browser_spec(settings.get('shortcuts', {}),
                                               valid=ctx.get('shortcuts_valid', False)),
+                'rename_library_spec': dict(library.browser_spec(),
+                    valid=ctx.get('rename_library_valid', False),
+                    reason=ctx.get('rename_library_reason', '')),
                 'note': '写操作先预览再确认；删除移入「删除」目录。视频预览为首帧，另存不会覆盖源文件。'}
 
 
@@ -379,7 +383,7 @@ def _target_state(settings, name, *, allow_builtin=False,allow_missing=False):
 
 
 def plan(raw, *, is_cancelled=None, on_progress=None):
-    payload(raw, {'action','refs','target','name','new_name','options','original_plan_id','next_ref'}, {'action'})
+    payload(raw, {'action','refs','target','name','new_name','options','original_plan_id','next_ref','template_name','tags'}, {'action'})
     action=raw['action']
     if type(action) is not str or action not in {'copy','move','delete','rename','output','folder_create','folder_rename','folder_archive','undo'}:
         raise ValueError('媒体操作不正确')
@@ -391,7 +395,7 @@ def plan(raw, *, is_cancelled=None, on_progress=None):
         folder=action.startswith('folder_')
         allowed=({'action','name','new_name'} if action=='folder_rename' else
                  {'action','name'} if folder else
-                 {'action','refs','name'} if action=='rename' else
+                 {'action','refs','name','template_name','tags'} if action=='rename' else
                  {'action','refs','options','target'} if action=='output' else
                  {'action','refs'} if action=='delete' else {'action','refs','target'})
         if action in {'copy','move','delete'}:
@@ -451,11 +455,27 @@ def plan(raw, *, is_cancelled=None, on_progress=None):
             if action=='rename' and len(rows)!=1:
                 raise ValueError('每次只能重命名一个媒体')
             if action=='rename':
-                name=guard.leaf(raw.get('name'))
-                if not Path(name).suffix:
-                    name+=Path(rows[0]['name']).suffix
-                if Path(name).suffix.lower() != Path(rows[0]['name']).suffix.lower():
-                    raise ValueError('重命名不能改变媒体扩展名')
+                if ('name' in raw) == ('template_name' in raw):
+                    raise ValueError('请在手动名称与已保存模板中选择一种')
+                template = None
+                if 'template_name' in raw or 'tags' in raw:
+                    if not ctx.get('rename_library_valid', False):
+                        raise ValueError('重命名库无法核实，请先明确重置并保存')
+                    selected_tags = library.selected_tags(raw.get('tags', []), settings['rename_tags'])
+                else:
+                    selected_tags = []
+                if 'template_name' in raw:
+                    key = raw['template_name']
+                    if type(key) is not str or key not in settings['rename_templates']:
+                        raise ValueError('所选模板不存在，请重新读取设置')
+                    template = settings['rename_templates'][key]
+                    name = None
+                else:
+                    name=guard.leaf(raw['name'])
+                    if not Path(name).suffix:
+                        name+=Path(rows[0]['name']).suffix
+                    if Path(name).suffix.lower() != Path(rows[0]['name']).suffix.lower():
+                        raise ValueError('重命名不能改变媒体扩展名')
                 target=None
             else:
                 target=_target_state(settings,BUILTIN_FOLDERS['deleted'] if action=='delete' else raw.get('target'),allow_builtin=True)
@@ -474,7 +494,18 @@ def plan(raw, *, is_cancelled=None, on_progress=None):
                     if action!='rename':
                         row['md5']=guard.digest(owner,source,snapshot,budget,'md5')
                     output_name=name if action=='rename' else row['name']
-                    if action=='output':
+                    if action=='rename':
+                        suffix = Path(row['name']).suffix if template is not None else Path(name).suffix
+                        if template is not None:
+                            info=media.metadata(owner,source,snapshot,cancel=is_cancelled)
+                            source_path=Path(row['base'])/row['rel']
+                            stem=render_auto_rename_stem(template,source_path,source_path,info)
+                            if not stem:
+                                raise ValueError('模板命名结果为空，请修改模板')
+                        else:
+                            stem=Path(name).stem
+                        output_name=library.append_tags(stem,selected_tags,settings['rename_tags'])+suffix
+                    elif action=='output':
                         if row['kind']!=options['kind']:
                             raise ValueError('另存选项与媒体类型不一致')
                         output_name=Path(row['name']).stem+'.'+options['format']

@@ -1269,13 +1269,16 @@ _IMAGE_SORTER_FIELDS = {
     "source_folders", "work_dir", "classified_target_folders",
     "file_operation_mode", "auto_rename_enabled", "auto_rename_pattern",
     "sort_order", "view_mode", "random_sample_size", "duplicate_keep",
-    "filter_screened_files", "shortcuts",
+    "filter_screened_files", "shortcuts", "rename_templates", "rename_tags",
 }
 
 
 def _image_sorter_patch(patch):
     if type(patch) is not dict or not patch or set(patch) - _IMAGE_SORTER_FIELDS:
         raise ValueError("invalid_image_sorter_settings")
+    library_fields = {"rename_templates", "rename_tags"}
+    if set(patch) & library_fields and set(patch) != library_fields:
+        raise ValueError("invalid_image_sorter_library_patch")
     enums = {"file_operation_mode": {"copy", "move"},
              "sort_order": {"path", "create_time", "random"},
              "view_mode": {"default", "date", "random"},
@@ -1301,6 +1304,10 @@ def _image_sorter_patch(patch):
             from image_sorter.core.shortcut_spec import validate_shortcuts
             validate_shortcuts(value, for_browser=True)
             valid = True
+        elif key in {"rename_templates", "rename_tags"}:
+            from image_sorter.core import rename_library_spec as library
+            (library.templates if key == "rename_templates" else library.tags)(value)
+            valid = True
         elif key == "random_sample_size":
             valid = type(value) is int and 1 <= value <= 2000
         else:
@@ -1318,7 +1325,8 @@ def _image_sorter_context(document, directory_path):
     if type(section) is not dict:
         raise ValueError("invalid_image_sorter_settings")
     selected = {key: copy.deepcopy(section.get(key, DEFAULT_SETTINGS[key]))
-                for key in _IMAGE_SORTER_FIELDS if key != "shortcuts"}
+                for key in _IMAGE_SORTER_FIELDS
+                if key not in {"shortcuts", "rename_templates", "rename_tags"}}
     _image_sorter_patch(selected)
     from image_sorter.core.shortcut_spec import validate_shortcuts
     try:
@@ -1329,12 +1337,25 @@ def _image_sorter_context(document, directory_path):
         # preferences remain usable; only custom shortcut editing is blocked.
         selected["shortcuts"] = {}
         shortcuts_valid = False
+    from image_sorter.core import rename_library_spec as library
+    try:
+        selected["rename_templates"] = library.templates(section.get("rename_templates", {}))
+        selected["rename_tags"] = library.tags(section.get("rename_tags", []))
+        rename_library_valid = True
+    except ValueError:
+        # This empty view is never a patch. Only an explicit library save may
+        # replace invalid legacy contents; unrelated preferences stay usable.
+        selected["rename_templates"], selected["rename_tags"] = {}, []
+        rename_library_valid = False
     raw = json.dumps(section, ensure_ascii=False, sort_keys=True,
                      separators=(",", ":"), allow_nan=False).encode("utf-8")
     if len(raw) > 1024 * 1024:
         raise ValueError("invalid_image_sorter_settings")
     return {"settings": selected, "revision": hashlib.sha256(raw).hexdigest(),
             "shortcuts_valid": shortcuts_valid,
+            "rename_library_valid": rename_library_valid,
+            "rename_library_reason": ("" if rename_library_valid else
+                "现有模板或分类词库无法核实，请明确重置后保存。"),
             "cache_root": str(Path(directory_path) / "image_sorter")}
 
 

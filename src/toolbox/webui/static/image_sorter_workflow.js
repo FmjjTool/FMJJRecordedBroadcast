@@ -235,6 +235,11 @@
         view.customKeys.disabled = lock || !view.shortcutValid;
         view.shortcutsSave.disabled = view.shortcutsReset.disabled = lock || !view.shortcutValid;
       }
+      if (view.librarySave) {
+        view.librarySave.disabled = lock || !view.libraryEditable;
+        view.libraryControls.forEach(function (el) { el.disabled = lock || !view.libraryEditable; });
+        view.libraryResets.forEach(function (el) { el.disabled = lock || !view.libraryAvailable; });
+      }
       view.confirmPlan.disabled = lock || !s.plan;
       view.dropTargets.querySelectorAll('button').forEach(function (el) { el.disabled = lock || !s.scan || !operationRefs().length || !s.data.can_write; });
       if (view.current) drawCurrent();
@@ -519,7 +524,7 @@
     function confirmSettings(patch, title, description) {
       var revision=s.data.revision;dialogBox(title,h('div',{},h('p',{},description),h('p',{},'新设置会使旧扫描和计划失效；保存后重新读取核对。')),'保存',function(){
         if(locked())return;s.saving=true;s.pendingSettings=patch;sync();
-        post('/api/image-sorter/settings',{revision:revision,patch:patch,confirmed:true}).then(function(data){if(!data||!data.revision)throw new Error('保存结果未核实');s.saveUnknown=true;s.message='设置已提交，正在重新读取核对…';return api('/api/image-sorter');}).then(function(data){if(!data.settings||Object.keys(patch).some(function(key){return !settingEqual(data.settings[key],patch[key]);}))throw new Error('设置回读不一致');s.data=data;if(Object.prototype.hasOwnProperty.call(patch,'shortcuts'))s.shortcutDraft=null;else s.draft=null;s.saveUnknown=false;s.pendingSettings=null;s.items=[];s.scan=null;s.plan=null;s.selected.clear();s.folder='';s.targets=data.targets||[];s.message='媒体设置已保存并重新读取；请重新扫描。';}).catch(function(){s.saveUnknown=true;s.message='设置保存结果未核实，请重新读取后核对；不会自动重放保存。';}).finally(function(){s.saving=false;refresh();});
+        post('/api/image-sorter/settings',{revision:revision,patch:patch,confirmed:true}).then(function(data){if(!data||!data.revision)throw new Error('保存结果未核实');s.saveUnknown=true;s.message='设置已提交，正在重新读取核对…';return api('/api/image-sorter');}).then(function(data){if(!data.settings||Object.keys(patch).some(function(key){return !settingEqual(data.settings[key],patch[key]);}))throw new Error('设置回读不一致');s.data=data;clearSavedDraft(patch);s.saveUnknown=false;s.pendingSettings=null;s.items=[];s.scan=null;s.plan=null;s.selected.clear();s.folder='';s.targets=data.targets||[];s.message='媒体设置已保存并重新读取；请重新扫描。';}).catch(function(){s.saveUnknown=true;s.message='设置保存结果未核实，请重新读取后核对；不会自动重放保存。';}).finally(function(){s.saving=false;refresh();});
       });
     }
     function saveShortcuts() {
@@ -545,6 +550,77 @@
       }catch(error){return tell(error.message);}
       confirmSettings({shortcuts:mapping},'保存自定义快捷键','将保存与桌面共享的快捷键映射。网页固定模式保持现有按键；播放/保留映射保持原状。');
     }
+    function clearSavedDraft(patch) {
+      if (Object.prototype.hasOwnProperty.call(patch,'shortcuts')) { s.shortcutDraft = null; s.shortcutDraftBase = null; }
+      else if (Object.prototype.hasOwnProperty.call(patch,'rename_templates')) { s.libraryDraft = null; s.libraryDraftBase = null; s.libraryRepair = false; }
+      else { s.draft = null; s.draftBase = null; }
+    }
+    function refreshPristineDrafts() {
+      if (s.draft && settingEqual(s.draft,s.draftBase)) { s.draft=null; s.draftBase=null; }
+      if (s.shortcutDraft && settingEqual(s.shortcutDraft,s.shortcutDraftBase)) { s.shortcutDraft=null; s.shortcutDraftBase=null; }
+      if (s.libraryDraft && !s.libraryRepair && settingEqual(s.libraryDraft,s.libraryDraftBase)) { s.libraryDraft=null; s.libraryDraftBase=null; }
+    }
+    function renameMedia() {
+      if (locked() || s.selected.size !== 1 || !s.scan) return;
+      var refs=Array.from(s.selected), settings=s.data.settings, spec=s.data.rename_library_spec;
+      var valid=!!(spec&&spec.valid===true), templates=valid?Object.keys(settings.rename_templates||{}):[];
+      var mode=choices([['manual','手动输入'],['template','已保存模板']],'命名方式','manual');
+      var input=h('input',{class:'input','aria-label':'新文件名',value:names(refs[0])});
+      var template=choices(templates.map(function(name){return [name,name];}),'使用已保存模板',templates[0]||'');
+      if (!templates.length) mode.options[1].disabled=true;
+      function selectMode(){input.disabled=mode.value!=='manual';template.disabled=mode.value!=='template';}
+      mode.onchange=selectMode;selectMode();
+      var selected=[], tagHost=h('div',{class:'toolbar','aria-label':'追加分类词'});
+      (valid?settings.rename_tags||[]:[]).forEach(function(tag){
+        var tick=h('input',{type:'checkbox','aria-label':'追加分类词：'+tag});
+        tick.onchange=function(){if(tick.checked){if(selected.length>=spec.limits.selection){tick.checked=false;tell('每次最多选择 '+spec.limits.selection+' 个分类词。');return;}selected.push(tag);}else selected=selected.filter(function(value){return value!==tag;});};
+        tagHost.appendChild(field(tag,tick));
+      });
+      dialogBox('重命名媒体',h('div',{},field('命名方式',mode),field('新文件名',input),field('已保存模板',template),h('p',{class:'small'},valid?'模板与分类词仅使用已保存内容；未保存的词库草稿不会用于改名。分类词按选中顺序追加。':'现有重命名库无法核实；仍可手动改名，请在词库中明确重置并保存后使用模板。'),tagHost),'预览计划',function(){
+        if (locked() || refs[0]!==Array.from(s.selected)[0] || s.selected.size!==1) return;
+        var payload={action:'rename',refs:refs};
+        if(mode.value==='template')payload.template_name=template.value;
+        else {if(!input.value.trim()){tell('名称不能为空，请重新输入。');return;}payload.name=input.value.trim();}
+        if(selected.length)payload.tags=selected.slice();
+        requestPlan(payload);
+      });
+    }
+    function saveLibrary() {
+      if(locked() || !view.libraryEditable)return;
+      var draft=s.libraryDraft,limits=s.data.rename_library_spec.limits,seen=new Set(),tags=new Set();
+      try {
+        if(draft.templates.length>limits.templates||draft.tags.length>limits.tags)throw new Error('模板或分类词数量超出允许范围');
+        draft.templates.forEach(function(row){if(!row.name||row.name!==row.name.trim()||row.name.length>limits.name||seen.has(row.name))throw new Error('模板名称不能为空、重复或带首尾空白，最多 '+limits.name+' 字');seen.add(row.name);if(!row.pattern||row.pattern!==row.pattern.trim()||row.pattern.length>limits.pattern)throw new Error('模板内容不能为空或带首尾空白，最多 '+limits.pattern+' 字');});
+        draft.tags.forEach(function(tag){if(!tag||tag!==tag.trim()||tag.length>limits.name||tags.has(tag))throw new Error('分类词不能为空、重复或带首尾空白，最多 '+limits.name+' 字');tags.add(tag);});
+      } catch(error){return tell(error.message);}
+      confirmSettings({rename_templates:Object.fromEntries(draft.templates.map(function(row){return [row.name,row.pattern];})),rename_tags:draft.tags.slice()},'保存重命名词库','将保存模板与分类词，并替换当前已保存词库。只保存词库，不会重命名媒体；其他未保存的设置与快捷键草稿保留。');
+    }
+    function libraryEditor(data) {
+      var spec=data.rename_library_spec, available=!!(spec&&Array.isArray(spec.tokens)&&spec.limits&&spec.defaults);
+      var valid=available&&spec.valid===true, editable=available&&(valid||s.libraryRepair===true);
+      var controls=[],resets=[],editor=h('details',{'data-is':'rename-library-editor'});
+      editor.open=!!s.libraryEditorOpen;editor.ontoggle=function(){s.libraryEditorOpen=editor.open;};
+      if(!s.libraryDraft) { s.libraryDraft={templates:Object.entries(valid?data.settings.rename_templates||{}:{}).map(function(row){return {name:row[0],pattern:row[1]};}),tags:(valid?data.settings.rename_tags||[]:[]).slice()}; s.libraryDraftBase=JSON.parse(JSON.stringify(s.libraryDraft)); }
+      var draft=s.libraryDraft,templateHost=h('div'),tagHost=h('div');
+      draft.templates.forEach(function(row,index){
+        var name=h('input',{class:'input',type:'text','aria-label':'模板名称 '+(index+1),maxlength:String(spec.limits.name)}),pattern=h('input',{class:'input',type:'text','aria-label':'模板内容 '+(index+1),maxlength:String(spec.limits.pattern)});name.value=row.name;pattern.value=row.pattern;
+        name.oninput=function(){row.name=name.value;};pattern.oninput=function(){row.pattern=pattern.value;};
+        var remove=button('删除模板',function(){draft.templates.splice(index,1);refresh();},'danger');controls.push(name,pattern,remove);
+        templateHost.appendChild(h('div',{},h('div',{class:'is-fields'},field('模板名称',name),field('模板内容',pattern)),h('div',{class:'toolbar'},remove)));
+      });
+      draft.tags.forEach(function(value,index){
+        var tag=h('input',{class:'input',type:'text','aria-label':'分类词 '+(index+1),maxlength:String(spec.limits.name)});tag.value=value;tag.oninput=function(){draft.tags[index]=tag.value;};
+        var remove=button('删除分类词',function(){draft.tags.splice(index,1);refresh();},'danger');controls.push(tag,remove);tagHost.appendChild(h('div',{},field('分类词',tag),h('div',{class:'toolbar'},remove)));
+      });
+      var addTemplate=button('新增模板',function(){if(draft.templates.length>=spec.limits.templates)return tell('模板数量已达上限。');draft.templates.push({name:'',pattern:'{source_name}'});refresh();},'','library-template-add');
+      var addTag=button('新增分类词',function(){if(draft.tags.length>=spec.limits.tags)return tell('分类词数量已达上限。');draft.tags.push('');refresh();},'','library-tag-add');controls.push(addTemplate,addTag);
+      var empty=button('重置为空库',function(){s.libraryDraft={templates:[],tags:[]};s.libraryRepair=true;refresh();tell('空库已填入草稿；确认保存后才会替换已保存词库。');},'','library-empty');
+      var defaults=button('恢复桌面默认模板',function(){s.libraryDraft={templates:Object.entries(spec.defaults).map(function(row){return {name:row[0],pattern:row[1]};}),tags:valid||s.libraryRepair?draft.tags.slice():[]};s.libraryRepair=true;refresh();tell('桌面默认模板已填入草稿；确认保存后生效。');},'','library-defaults');resets.push(empty,defaults);
+      var save=button('保存重命名词库',saveLibrary,'primary','library-save');
+      editor.append(h('summary',{},'编辑重命名模板与分类词'),h('p',{class:'small',role:'status'},valid?'与桌面共享已保存词库；增删改先保留为草稿，保存不会改变媒体文件。':available?spec.reason||'现有词库无法核实，请明确重置后保存；其它媒体操作仍可使用。':'词库设置尚未核实，请重新读取。'),h('p',{class:'small'},available?'可用占位符：'+spec.tokens.map(function(token){return '{'+token+'}';}).join('、'):''),h('div',{class:'toolbar'},empty,defaults),h('div',{class:'row-title'},'重命名模板'),templateHost,h('div',{class:'toolbar'},addTemplate),h('div',{class:'row-title'},'分类词'),tagHost,h('div',{class:'toolbar'},addTag,save));
+      controls.forEach(function(el){el.disabled=!editable;});resets.forEach(function(el){el.disabled=!available;});
+      return {element:editor,controls:controls,resets:resets,save:save,editable:editable,available:available};
+    }
     function saveSettings() {
       if(locked())return; var f=view.form, patch;
       try{patch={source_folders:f.sources.value.split(/\r?\n/).map(function(v){return v.trim();}).filter(Boolean),work_dir:f.work.value.trim(),classified_target_folders:f.classified.value.split(/\r?\n/).map(function(v){return v.trim();}).filter(Boolean),file_operation_mode:f.mode.value,auto_rename_enabled:f.auto.checked,auto_rename_pattern:f.pattern.value,sort_order:f.sort.value,view_mode:f.viewMode.value,random_sample_size:integer(f.sample,'默认抽样数量',1,2000),duplicate_keep:f.keep.value,filter_screened_files:f.filtered.checked};}catch(error){return tell(error.message);}
@@ -552,7 +628,7 @@
     }
     function render(data) {
       if(!current())return;clearDrag();releaseThumbnails();++targetSequence;s.data=data;if(!s.targets)s.targets=data.targets||[];var settings=data.settings||{};
-      if(!s.draft)s.draft=JSON.parse(JSON.stringify(settings));var draft=s.draft,inputs=[];
+      if(!s.draft){s.draft=JSON.parse(JSON.stringify(settings));s.draftBase=JSON.parse(JSON.stringify(settings));}var draft=s.draft,inputs=[];
       function input(key,label,value,type){var el=h(type==='textarea'?'textarea':'input',{class:type==='textarea'?'textarea':'input',rows:type==='textarea'?'3':null,type:type==='textarea'?null:'text','aria-label':label});el.value=value||'';el.oninput=function(){draft[key]=type==='textarea'?el.value.split(/\r?\n/):el.value;};inputs.push(el);return el;}
       function opt(key,label,values,value){var el=choices(values,label,value);el.onchange=function(){draft[key]=el.value;};inputs.push(el);return el;}
       function tick(key,label,value){var el=h('input',{type:'checkbox',checked:!!value,'aria-label':label});el.onchange=function(){draft[key]=el.checked;};inputs.push(el);return el;}
@@ -561,7 +637,7 @@
       search.oninput=function(){s.q=search.value;};kind.onchange=function(){s.kind=kind.value;};sort.onchange=function(){s.sortOrder=sort.value;};sample.oninput=function(){s.sample=sample.value;};review.onchange=function(){s.review=review.checked;};
       var target=h('select',{class:'select','aria-label':'目标分类目录'}),folderNote=h('div',{class:'small'}),dropTargets=h('div',{class:'toolbar is-drop-targets','aria-label':'内部拖拽分类目录'});target.onchange=function(){clearDrag();drawTargets();};
       var copy=button('复制',function(){requestPlan({action:'copy',refs:Array.from(s.selected),target:target.value});}),move=button('移动',function(){requestPlan({action:'move',refs:Array.from(s.selected),target:target.value});}),remove=button('移入删除',function(){requestPlan({action:'delete',refs:Array.from(s.selected)});},'danger');
-      var rename=button('重命名',function(){if(s.selected.size!==1)return;inputDialog('重命名媒体','新文件名',names(Array.from(s.selected)[0]),function(name){requestPlan({action:'rename',refs:Array.from(s.selected),name:name});});});
+      var rename=button('重命名',renameMedia);
       var outputDraft=s.outputOptions,outputKind=choices([['image','图片'],['video','视频']],'另存媒体类型',outputDraft.kind),format=choices([['jpg','JPG'],['png','PNG'],['webp','WEBP']],'另存格式',outputDraft.format),quality=number(outputDraft.quality,'图片质量',100,1),width=number(outputDraft.max_width,'最大宽度',7680),height=number(outputDraft.max_height,'最大高度',4320),crf=number(outputDraft.video_crf,'视频质量 CRF',35,18);
       outputKind.onchange=function(){outputDraft.kind=outputKind.value;format.replaceChildren();(outputKind.value==='video'?[['mp4','MP4']]:[['jpg','JPG'],['png','PNG'],['webp','WEBP']]).forEach(function(r){format.appendChild(h('option',{value:r[0]},r[1]));});if(Array.from(format.options).some(function(o){return o.value===outputDraft.format;}))format.value=outputDraft.format;outputDraft.format=format.value;};outputKind.onchange();format.onchange=function(){outputDraft.format=format.value;};
       [[quality,'quality'],[width,'max_width'],[height,'max_height'],[crf,'video_crf']].forEach(function(row){row[0].oninput=function(){outputDraft[row[1]]=row[0].value;};});
@@ -587,25 +663,27 @@
         if(row.editable){inputs.push(el);el.oninput=function(){s.shortcutDraft[row.id]=el.value;};}else{el.disabled=true;el.readOnly=true;}
         shortcutFields.appendChild(h('div',{},field(row.label+(row.id==='play_or_keep'?'（网页暂不可用）':''),el),row.reason?h('p',{class:'small'},row.reason):null));
       });
+      if(!s.shortcutDraftBase)s.shortcutDraftBase=JSON.parse(JSON.stringify(s.shortcutDraft));
       shortcutEditor.append(h('summary',{},'编辑自定义快捷键'),h('p',{class:'small'},shortcutValid?'与桌面共享映射；每项最多 4 个按键，用英文逗号分隔，留空恢复该动作默认值。支持字母、数字、方向与导航键、Shift 组合、Ctrl+Z 和 Num+0–9。浏览器及系统保留组合不可用。未保存的草稿不会改变操作。':'现有快捷键配置无法核实，自定义模式已停用；固定模式仍可使用，请在桌面核对映射。'),shortcutFields,h('div',{class:'toolbar'},shortcutsReset,shortcutsSave));
+      var library=libraryEditor(data);
       grouping.onchange=function(){s.groupMode=grouping.value;s.page=1;drawItems();};
       inputs.push(browse,grouping,fixedKeys);
       inputs.push(kind,search,sort,sample,review,target,outputKind,format,quality,width,height,crf,keep);
       var activityCard=h('section',{class:'card is-activity-card'},activity);
-      view={inputs:inputs,form:form,kind:kind,search:search,sort:sort,sample:sample,review:review,target:target,folderNote:folderNote,dropTargets:dropTargets,current:currentHost,copy:copy,move:move,remove:remove,rename:rename,output:output,md5:md5,duplicates:duplicates,keep:keep,compare:compare,open:open,up:up,home:home,create:create,folderRename:folderRename,folderArchive:folderArchive,save:save,reread:reread,confirmPlan:confirmPlan,selected:selected,stats:stats,list:list,grouping:grouping,dateTree:dateTree,browseLayout:browseLayout,analysis:analysisHost,activity:activity,activityCard:activityCard,drawStamp:0,customKeys:customKeys,shortcutValid:shortcutValid,shortcutsSave:shortcutsSave,shortcutsReset:shortcutsReset};
+      view={inputs:inputs,form:form,kind:kind,search:search,sort:sort,sample:sample,review:review,target:target,folderNote:folderNote,dropTargets:dropTargets,current:currentHost,copy:copy,move:move,remove:remove,rename:rename,output:output,md5:md5,duplicates:duplicates,keep:keep,compare:compare,open:open,up:up,home:home,create:create,folderRename:folderRename,folderArchive:folderArchive,save:save,reread:reread,confirmPlan:confirmPlan,selected:selected,stats:stats,list:list,grouping:grouping,dateTree:dateTree,browseLayout:browseLayout,analysis:analysisHost,activity:activity,activityCard:activityCard,drawStamp:0,customKeys:customKeys,shortcutValid:shortcutValid,shortcutsSave:shortcutsSave,shortcutsReset:shortcutsReset,librarySave:library.save,libraryControls:library.controls,libraryResets:library.resets,libraryEditable:library.editable,libraryAvailable:library.available};
       var scanBtn=button('扫描媒体',scan,'primary','scan');inputs.push(scanBtn);
       body.replaceChildren(
         h('section',{class:'card'},h('div',{class:'row-title'},'媒体目录'),h('div',{class:'is-fields'},field('源目录（每行一个）',form.sources),field('分类工作目录',form.work),field('已分类目录（每行一个）',form.classified)),h('p',{class:'small'},'目录须已存在；只保存媒体设置，不导入或导出配置。'),h('div',{class:'is-fields'},field('默认分类方式',form.mode),field('自动命名',form.auto),field('命名模板',form.pattern),field('默认扫描排序',form.sort),field('桌面视图',form.viewMode),field('默认抽样数量',form.sample),field('默认重复保留',form.keep),field('排除已筛选标记',form.filtered)),h('div',{class:'toolbar'},reread,save)),
         h('section',{class:'card'},h('div',{class:'is-fields'},field('媒体类型',kind),field('搜索文件名',search),field('本次扫描排序',sort),field('本次抽样数量',sample),field('复检当前分类目录',review)),h('div',{class:'toolbar'},stats,scanBtn)),
         h('section',{class:'card'},h('div',{class:'row-title'},'分类目录'),folderNote,h('div',{class:'toolbar'},target,home,up,open),h('div',{class:'toolbar'},create,folderRename,folderArchive),dropTargets),
-        h('section',{class:'card'},h('div',{class:'toolbar'},selected,copy,move,rename,remove),h('div',{class:'toolbar'},md5,keep,duplicates,compare),h('div',{class:'toolbar'},field('浏览方式',browse),field('媒体分组',grouping),field('固定快捷键',fixedKeys),field('自定义快捷键',customKeys)),shortcutModeNote,shortcutEditor,currentHost,browseLayout,analysisHost),
+        h('section',{class:'card'},h('div',{class:'toolbar'},selected,copy,move,rename,remove),h('div',{class:'toolbar'},md5,keep,duplicates,compare),h('div',{class:'toolbar'},field('浏览方式',browse),field('媒体分组',grouping),field('固定快捷键',fixedKeys),field('自定义快捷键',customKeys)),shortcutModeNote,shortcutEditor,library.element,currentHost,browseLayout,analysisHost),
         h('section',{class:'card'},h('div',{class:'row-title'},'另存媒体'),h('div',{class:'is-fields'},field('媒体类型',outputKind),field('格式',format),field('图片质量',quality),field('最大宽度',width),field('最大高度',height),field('视频质量 CRF',crf)),h('p',{class:'small'},'宽高为 0 时保持原尺寸；图片质量 1–100，视频 CRF 18–35。视频输出 MP4；LIVP 和多帧 GIF 仅预览。'),h('div',{class:'toolbar'},confirmPlan,output)),
         activityCard);
       drawTargets();drawItems();drawAnalysis();drawReceipt();notice.textContent=s.message||'';sync();attachJob();
     }
     function load(reread) {
       var sequence=++readSequence;tell('正在读取媒体设置…');
-      api('/api/image-sorter').then(function(data){if(!current()||sequence!==readSequence)return;if(reread){s.draft=null;s.shortcutDraft=null;s.saveUnknown=false;s.pendingSettings=null;s.plan=null;s.scan=null;s.items=[];s.selected.clear();s.folder='';s.targets=data.targets||[];s.message='已重新读取媒体设置；请核对目录与选项后重新扫描。';}render(data);notice.textContent=s.message==='正在读取媒体设置…'?'':s.message;}).catch(function(error){if(!current()||sequence!==readSequence)return;notice.replaceChildren(h('span',{},plainError('媒体设置读取失败',error)),button('重试读取',function(){load(reread);}));});
+      api('/api/image-sorter').then(function(data){if(!current()||sequence!==readSequence)return;if(reread){var pending=s.pendingSettings,matched=pending&&data.settings&&Object.keys(pending).every(function(key){return settingEqual(data.settings[key],pending[key]);});refreshPristineDrafts();if(matched)clearSavedDraft(pending);s.saveUnknown=false;s.pendingSettings=null;s.plan=null;s.scan=null;s.items=[];s.selected.clear();s.folder='';s.targets=data.targets||[];s.message=pending?(matched?'已只读核对保存内容；其它未保存草稿保留，请重新扫描。':'已重新读取，保存内容未完全匹配；草稿保留，请核对后再手动决定是否保存。'):'已重新读取已保存设置；未保存草稿保留，请核对后重新扫描。';}render(data);notice.textContent=s.message==='正在读取媒体设置…'?'':s.message;}).catch(function(error){if(!current()||sequence!==readSequence)return;notice.replaceChildren(h('span',{},plainError('媒体设置读取失败',error)),button('重试读取',function(){load(reread);}));});
     }
     s.refresh=function(){if(!current())return;if(s.data)render(s.data);else load();};
     page.addEventListener('keydown',mediaKey);
