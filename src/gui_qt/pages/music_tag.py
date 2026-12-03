@@ -9,25 +9,29 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 
 from PySide6.QtCore import QEvent, QSize, Qt
 from PySide6.QtGui import QAction, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
     QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMenu, QMenuBar,
-    QMessageBox, QPlainTextEdit, QPushButton, QScrollArea, QSizePolicy, QSplitter, QStyle,
+    QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+    QSplitter, QStyle,
     QTableWidget, QTableWidgetItem, QToolBar, QVBoxLayout, QWidget,
 )
 
 from gui_qt import table_sort
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.pages.base import BasePage
+from gui_qt.safe_image import ImageSafetyError, image_qpixmap
 from gui_qt.pages.music_tag_dialogs import (
     AutoMatchDialog, BatchRenameDialog, CombinedSearchDialog, CoverSearchDialog,
     EncodingFixDialog, FindReplaceDialog, HistoryDialog, LyricSearchDialog,
     PicturesDialog, TagSettingsDialog, clean_lrc, adjust_lrc_offset,
 )
 from music import tag_history, tag_search, tags_io
+from music.picture_import import PictureImportError, import_picture_files
 from toolbox.music_tag_match import (
     XLSX_FIELD_LABELS, XLSX_MATCH_MIN, auto_map_field, cell_str, xlsx_match_score,
 )
@@ -295,6 +299,7 @@ class MusicTagPage(BasePage):
         self._settings = _load_settings()
         self._clipboard: tuple[dict, list[tags_io.Pic]] | None = None
         self._pending_encrypted: list[str] = []
+        self._cover_import_cancel = None
 
         v = QVBoxLayout(self)
         v.setContentsMargins(16, 16, 16, 16)
@@ -803,6 +808,14 @@ class MusicTagPage(BasePage):
         self.status.setWordWrap(True)
         self.status.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         row.addWidget(self.status, 1)
+        self.cover_import_progress = QProgressBar()
+        self.cover_import_progress.setMaximumWidth(120)
+        self.cover_import_progress.hide()
+        row.addWidget(self.cover_import_progress)
+        self.cover_import_cancel_button = QPushButton("取消")
+        self.cover_import_cancel_button.hide()
+        self.cover_import_cancel_button.clicked.connect(self._cancel_cover_import)
+        row.addWidget(self.cover_import_cancel_button)
         row.addWidget(QLabel("过滤："))
         self.filter_edit = QLineEdit()
         self.filter_edit.setPlaceholderText("按文件名/标题/艺术家/专辑过滤")
@@ -1040,19 +1053,22 @@ class MusicTagPage(BasePage):
             self.cov_info.setText("")
             return
         data = front.data
-        pm = QPixmap()
-        pm.loadFromData(data)
-        self.cov_label.setText("")
-        self.cov_label.setPixmap(pm.scaled(138, 138, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         try:
-            from PIL import Image
-            from io import BytesIO
-            img = Image.open(BytesIO(data))
-            w, h = img.size
-        except Exception:
-            w = h = 0
+            pm = image_qpixmap(data)
+        except ImageSafetyError:
+            pm = QPixmap()
+        if pm.isNull():
+            self.cov_label.setPixmap(QPixmap())
+            self.cov_label.setText("封面无法安全显示")
+            dimensions = "无法解码"
+        else:
+            self.cov_label.setText("")
+            self.cov_label.setPixmap(
+                pm.scaled(138, 138, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            dimensions = f"{pm.width()}×{pm.height()}（预览）"
         ext = "PNG" if "png" in (front.mime or "") else "JPEG"
-        self.cov_info.setText(f"{ext}\n{w}×{h}\n{len(data) / 1024:.1f} kB\n共 {len(pics)} 张")
+        self.cov_info.setText(
+            f"{ext}\n{dimensions}\n{len(data) / 1024:.1f} kB\n共 {len(pics)} 张")
 
     # ==================== 编辑 / 保存 ====================
     def _on_edited(self, key: str):
@@ -1241,6 +1257,8 @@ class MusicTagPage(BasePage):
         self._update_status()
 
     def _cover_set(self):
+        if self._cover_import_cancel is not None:
+            return
         i = self._current_row()
         if i is None:
             self.app.toast("请先选中一个文件", "warning")
@@ -1249,22 +1267,120 @@ class MusicTagPage(BasePage):
                                            "图片 (*.jpg *.jpeg *.png *.gif *.webp *.bmp)")
         if not f:
             return
-        try:
-            with open(f, "rb") as fh:
-                data = fh.read()
-        except OSError as exc:
-            self.app.toast(f"读取图片失败：{exc}", "error")
+        targets = tuple(dict.fromkeys(self._edit_targets))
+        if (not targets or any(j < 0 or j >= len(self._rows) for j in targets)
+                or i not in targets):
+            self.status.setText("封面更换失败：所选文件已变化，请重新选择后重试")
             return
-        pic = tags_io.Pic(data, "", 3, "")
-        for j in self._edit_targets:
-            pics = [p for p in self._rows[j]["pictures"] if p.type != 3]
-            pics.insert(0, tags_io.Pic(pic.data, pic.mime, 3, ""))
-            self._rows[j]["pictures"] = pics
-            self._rows[j]["pictures_dirty"] = True
-            self._rows[j]["dirty"] = True
-            self._mark_row(j)
-        self._show_cover(self._rows[i])
-        self._update_status()
+        rows = tuple(self._rows[j] for j in targets)
+        original = tuple(tuple(row.get("pictures") or ()) for row in rows)
+        groups = tuple(tuple(pic for pic in pictures if pic.type != 3)
+                       for pictures in original)
+        state = tuple(tuple((pic, pic.data, pic.mime, pic.type, pic.desc)
+                            for pic in pictures) for pictures in original)
+        cancel = threading.Event()
+        self._cover_import_cancel = cancel
+        self._set_cover_import_busy(True)
+        self.status.setText("正在校验封面")
+
+        def check():
+            if cancel.is_set():
+                raise PictureImportError("cancelled")
+
+        def progress(done, total):
+            def update():
+                if self._cover_import_cancel is cancel and not cancel.is_set():
+                    self.cover_import_progress.setRange(0, total)
+                    self.cover_import_progress.setValue(done)
+                    self.status.setText("正在校验封面")
+            post_to_main(update)
+
+        def work():
+            try:
+                pictures = import_picture_files(
+                    [f], existing_groups=groups, check=check, progress=progress)
+                return pictures, ""
+            except PictureImportError as exc:
+                return None, exc.reason
+            except Exception:
+                return None, "unavailable"
+
+        def done(result, err):
+            if self._cover_import_cancel is not cancel:
+                return
+            self._cover_import_cancel = None
+            self._set_cover_import_busy(False)
+            if cancel.is_set():
+                self.status.setText("已取消更换封面，原图片保持不变")
+                return
+            additions, reason = result if not err and result else (None, "unavailable")
+            if reason:
+                messages = {
+                    "count": "目标图片数量已达上限，请先移除图片后重试",
+                    "size": "单张或目标图片总大小超限，请减少图片后重试",
+                    "timeout": "校验超时，请更换较小的图片后重试",
+                    "input": "无法安全读取所选图片，请选择本地普通图片后重试",
+                    "dimensions": "图片尺寸过大，请缩小后重试",
+                    "frames": "图片帧数过多，请改用静态图片后重试",
+                    "pixels": "图片解码量过大，请更换较小的图片后重试",
+                    "decode": "图片内容损坏，请更换后重试",
+                    "format": "图片格式不支持，请更换后重试",
+                }
+                self.status.setText("封面更换失败：" + messages.get(
+                    reason, "图片校验不可用，请稍后重试"))
+                return
+            unchanged = (tuple(self._edit_targets) == targets
+                         and all(j < len(self._rows) and self._rows[j] is row
+                                 for j, row in zip(targets, rows)))
+            for row, pictures, before in zip(rows, original, state):
+                current = tuple(row.get("pictures") or ())
+                unchanged &= (len(current) == len(pictures)
+                              and all(now is old and now.data is data
+                                      and (now.mime, now.type, now.desc) == tuple(fields)
+                                      for now, (old, data, *fields)
+                                      in zip(current, before)))
+            if not unchanged:
+                self.status.setText("封面更换失败：所选文件或图片已变化，请重新选择后重试")
+                return
+            imported = additions[0]
+            for j, row, retained in zip(targets, rows, groups):
+                row["pictures"] = [tags_io.Pic(imported.data, imported.mime, 3, ""), *retained]
+                row["pictures_dirty"] = True
+                row["dirty"] = True
+                self._mark_row(j)
+            self._show_cover(rows[0])
+            self._update_status()
+            self.status.setText(f"封面已应用到 {len(targets)} 个文件，记得保存")
+
+        try:
+            worker = run_bg(work, done, owner=self)
+            if worker is None:
+                cancel.set()
+                if self._cover_import_cancel is cancel:
+                    self._cover_import_cancel = None
+                    try:
+                        self._set_cover_import_busy(False)
+                        self.status.setText("封面更换失败：图片校验无法开始，请重试")
+                    except RuntimeError:
+                        # run_bg can reject a disposed Qt owner before it starts.
+                        pass
+        except Exception:
+            cancel.set()
+            self._cover_import_cancel = None
+            self._set_cover_import_busy(False)
+            self.status.setText("封面更换失败：图片校验无法开始，请重试")
+
+    def _set_cover_import_busy(self, busy):
+        self.cover_import_progress.setRange(0, 0)
+        self.cover_import_progress.setVisible(busy)
+        self.cover_import_cancel_button.setVisible(busy)
+        self.cover_import_cancel_button.setEnabled(busy)
+
+    def _cancel_cover_import(self):
+        if self._cover_import_cancel is not None:
+            self._cover_import_cancel.set()
+            self.cover_import_cancel_button.setEnabled(False)
+            self.status.setText("正在取消更换封面")
 
     def _cover_export(self):
         i = self._current_row()

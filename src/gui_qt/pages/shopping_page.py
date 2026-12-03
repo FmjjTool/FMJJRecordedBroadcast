@@ -25,6 +25,7 @@ from gui_qt import theme
 from gui_qt.common import first_number, post_to_main, run_bg, sales_number, stable_sort
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
+from gui_qt.safe_image import ImageSafetyError, image_qpixmap
 from gui_qt.toolbox_common import ToolSectionCard
 
 import shopping as shopping_mod
@@ -727,7 +728,10 @@ class ShoppingPage(BasePage):
         self.pic_label.setText("图片加载中...")
 
         if local:
-            pm = QPixmap(url)
+            try:
+                pm = image_qpixmap(url)
+            except ImageSafetyError:
+                pm = QPixmap()
             if not pm.isNull():
                 self.pic_label.setText("")
                 self.pic_label.setPixmap(

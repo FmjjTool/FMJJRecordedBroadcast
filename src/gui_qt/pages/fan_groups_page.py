@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 from gui_qt import table_sort
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.pages.base import BasePage
+from gui_qt.safe_image import ImageSafetyError, image_qpixmap
 from platforms import fan_groups as fg
 
 _PLATFORMS = [
@@ -445,8 +446,11 @@ class FanGroupsPage(BasePage):
 
     def _avatar_icon(self, g: fg.FanGroup) -> QIcon:
         path = g.avatar_path
-        if path and os.path.exists(path):
-            pm = QPixmap(path)
+        if path:
+            try:
+                pm = image_qpixmap(path, side=_AVATAR_SIZE)
+            except ImageSafetyError:
+                pm = QPixmap()
             if not pm.isNull():
                 return QIcon(pm.scaled(_AVATAR_SIZE, _AVATAR_SIZE,
                                        Qt.KeepAspectRatio, Qt.SmoothTransformation))

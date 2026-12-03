@@ -147,7 +147,7 @@ def _pin_target(stack, value):
     stack.enter_context(_launcher_locked_target(value))
 
 
-def _pin_icon(stack, value, remaining):
+def _pin_icon(stack, value, remaining, *, check=None, timeout=10.0):
     from .recording_file_store import recording_directory
     from .sidecar_merge import validate_cover_bytes
     from .webui_tools import _launcher_target_path
@@ -158,8 +158,10 @@ def _pin_icon(stack, value, remaining):
     owner = stack.enter_context(recording_directory(target.parent))
     if remaining <= 0:
         raise ValueError("本次新图标总大小超过64MiB，请分批修改")
+    if check is not None:
+        check()
     data = owner.read(target.name, max_bytes=min(MAX_ICON_BYTES, remaining))
-    validate_cover_bytes(data, suffix)
+    validate_cover_bytes(data, suffix, check=check, timeout=timeout)
     return len(data)
 
 
@@ -209,7 +211,8 @@ def save_settings(payload):
                 elif target != old_target or source is None:
                     _pin_target(stack, target)
             if icon and (icon != old_icon or source is None):
-                icon_bytes += _pin_icon(stack, icon, MAX_TOTAL_ICON_BYTES - icon_bytes)
+                icon_bytes += _pin_icon(stack, icon, MAX_TOTAL_ICON_BYTES - icon_bytes,
+                    check=lambda: _check(deadline), timeout=max(0.000001, min(10.0, deadline - time.monotonic())))
             item.update(name=name, path=target, icon=icon, type=row["type"], linked=row["linked"])
             updated.append(item)
         _check(deadline)

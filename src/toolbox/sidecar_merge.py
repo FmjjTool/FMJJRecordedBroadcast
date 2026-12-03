@@ -458,31 +458,16 @@ def build_timeline_payload(sources, target_video, *, duration_of=None,
                   "target_duration_ms": int(round(target_duration * 1000)), "invalid": invalid}
 
 
-def validate_cover_bytes(data, suffix):
+def validate_cover_bytes(data, suffix, *, check=None, timeout=10.0):
     """Verify bounded cover bytes without changing image metadata or pixel content."""
-    if type(data) is not bytes or len(data) > MAX_COVER_BYTES or suffix not in COVER_SUFFIXES:
+    if type(data) is not bytes or not 0 < len(data) <= MAX_COVER_BYTES or suffix not in COVER_SUFFIXES:
         raise ValueError("封面格式或大小无效")
+    from .image_safety import ImageSafetyError, image_validate
     try:
-        import warnings
-        from PIL import Image, ImageFile
-        if ImageFile.LOAD_TRUNCATED_IMAGES:
-            raise ValueError
         expected = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG", ".webp": "WEBP"}[suffix]
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(data)) as image:
-                width, height = image.size
-                if (image.format != expected or width <= 0 or height <= 0
-                        or width * height > MAX_COVER_PIXELS or max(width, height) > 20000):
-                    raise ValueError
-                image.verify()
-            # JPEG verify() alone accepts a truncated scan/EOI. Decode the
-            # bounded first frame as well before publishing the original bytes.
-            with Image.open(io.BytesIO(data)) as image:
-                image.load()
-            if ImageFile.LOAD_TRUNCATED_IMAGES:
-                raise ValueError
-    except Exception:
+        image_validate(data, max_bytes=MAX_COVER_BYTES, max_pixels=MAX_COVER_PIXELS,
+                       max_side=20000, allowed_formats=(expected,), check=check, timeout=timeout)
+    except ImageSafetyError:
         raise ValueError("封面无法安全读取或图像超过大小上限") from None
     return data
 

@@ -457,7 +457,7 @@ def is_media_file(filepath: str) -> bool:
 
 # ==================== 视频信息 (ffprobe) ====================
 
-def get_video_info(file_path: str) -> dict:
+def get_video_info(file_path: str, *, cancel=None) -> dict:
     """获取视频详细信息（分辨率、时长、编码等）"""
     import math
     from .media_process import run_media
@@ -469,7 +469,7 @@ def get_video_info(file_path: str) -> dict:
             file_path
         ]
         result = run_media(cmd, probe=True, timeout=30, capture_output=True,
-                           max_output_bytes=4 * 1024 * 1024, check=True)
+                           max_output_bytes=4 * 1024 * 1024, check=True, cancel=cancel)
         data = json.loads(result.stdout.decode("utf-8"))
         if (not isinstance(data, dict) or not isinstance(data.get("streams"), list)
                 or any(not isinstance(s, dict) for s in data["streams"])
@@ -527,21 +527,45 @@ def get_video_info(file_path: str) -> dict:
 
 # ==================== 视频截图 ====================
 
-def capture_video_frame(file_path: str, output_path: str = None, time_seconds: float = None) -> str:
+def capture_video_frame(file_path: str, output_path: str = None, time_seconds: float = None,
+                        *, cancel=None) -> str:
     """截取视频的一帧画面，返回截图路径"""
     import tempfile
     import math
     from .media_process import run_media
+    from .image_safety import image_metadata
+    from .media_file_guard import locked_directory, valid_name
+
+    def checkpoint():
+        if cancel is not None and cancel():
+            raise RuntimeError("已停止取帧")
+
     try:
+        if cancel is not None and not callable(cancel):
+            return ""
+        checkpoint()
         if time_seconds is not None and (isinstance(time_seconds, bool)
                 or not isinstance(time_seconds, (int, float))
                 or not math.isfinite(time_seconds) or not 0 <= time_seconds <= 604800):
             return ""
         if output_path is None:
             output_path = os.path.join(tempfile.gettempdir(), f"thumb_{os.path.basename(file_path)}.jpg")
+        output_path = os.fspath(output_path)
+        if (type(output_path) is not str or not output_path or "\0" in output_path
+                or ".." in output_path.replace("\\", "/").split("/")):
+            return ""
+        target = Path(os.path.abspath(output_path))
+        formats = {".jpg": ("mjpeg", "JPEG"), ".jpeg": ("mjpeg", "JPEG"),
+                   ".png": ("png", "PNG"), ".bmp": ("bmp", "BMP"),
+                   ".tif": ("tiff", "TIFF"), ".tiff": ("tiff", "TIFF"),
+                   ".webp": ("libwebp", "WEBP"), ".gif": ("gif", "GIF")}
+        if not valid_name(target.name) or target.suffix.lower() not in formats:
+            return ""
+        codec, kind = formats[target.suffix.lower()]
 
         # 先获取时长
-        info = get_video_info(file_path)
+        info = get_video_info(file_path, cancel=cancel)
+        checkpoint()
         duration = info.get("duration", 0)
 
         # 默认截取 10% 位置或 30 秒
@@ -549,19 +573,42 @@ def capture_video_frame(file_path: str, output_path: str = None, time_seconds: f
             time_seconds = min(duration * 0.1, 30) if duration > 0 else 5
 
         cmd = [
-            find_ffmpeg_exe(), "-y",
+            find_ffmpeg_exe(),
             "-ss", str(time_seconds),
             "-i", file_path,
             "-vframes", "1",
             "-q:v", "2",
             "-hide_banner",
             "-loglevel", "error",
-            output_path
+            "-f", "image2pipe", "-vcodec", codec, "pipe:1"
         ]
-        run_media(cmd, capture_output=True, timeout=30,
-                  max_output_bytes=4 * 1024 * 1024, check=True)
-        if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
-            return output_path
-        return ""
+        result = run_media(cmd, capture_output=True, timeout=30, cancel=cancel,
+                           max_output_bytes=20 * 1024 * 1024, check=True)
+        checkpoint()
+        if result.returncode != 0:
+            return ""
+        data = result.stdout or b""
+        image = image_metadata(data, max_frames=1, max_total_pixels=40_000_000,
+                               allowed_formats=(kind,), timeout=10.0, check=checkpoint)
+        if image["format"] != kind or image["frames"] != 1:
+            return ""
+        # Parent components stay pinned during atomic publication. No bytes are
+        # written to the old image; a failed/cancelled extraction preserves it.
+        with locked_directory(target.parent) as directory:
+            directory.check(target.name, missing_ok=True)
+            fd, temporary = tempfile.mkstemp(prefix=".fmjj-frame-", suffix=".tmp",
+                                              dir=directory.path)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                checkpoint()
+                os.replace(temporary, target)
+                temporary = None
+            finally:
+                if temporary is not None:
+                    os.unlink(temporary)
+        return output_path
     except Exception:
         return ""
