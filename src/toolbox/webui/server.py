@@ -49,6 +49,7 @@ _STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/analytics_workflow.js": ("analytics_workflow.js", "text/javascript; charset=utf-8"),
     "/tracker_live.js": ("tracker_live.js", "text/javascript; charset=utf-8"),
     "/tracker_history.js": ("tracker_history.js", "text/javascript; charset=utf-8"),
     "/account_config.js": ("account_config.js", "text/javascript; charset=utf-8"),
@@ -996,7 +997,7 @@ def _make_handler(app: WebUIServer):
                 query = parse_qs(
                     parsed.query, max_num_fields=_MAX_QUERY_FIELDS,
                     # This endpoint rejects duplicate and unknown fields, including empty ones.
-                    keep_blank_values=(parsed.path in {"/api/info-accounts/collect/state",
+                    keep_blank_values=(parsed.path in {"/api/localwiki/analytics", "/api/info-accounts/collect/state",
                         "/api/trackers/music/history", "/api/trackers/media/history"}))
             except ValueError:
                 self.close_connection = True

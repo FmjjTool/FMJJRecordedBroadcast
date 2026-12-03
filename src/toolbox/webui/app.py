@@ -565,6 +565,12 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.post("/api/netdisk/cloud/download", start_netdisk_cloud_download)
 
     server.get("/api/localwiki", lambda req: localwiki.overview())
+    def wiki_analytics(req):
+        if set(req.query)-{"scope"} or any(len(values)!=1 for values in req.query.values()):
+            raise ValueError("统计查询格式无效")
+        return localwiki.analytics({key:values[0] for key,values in req.query.items()})
+    server.get("/api/localwiki/analytics", wiki_analytics)
+
     server.get("/api/localwiki/settings", lambda req: localwiki.settings())
 
     def save_wiki_settings(req):
@@ -592,7 +598,7 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.post("/api/tools/localwiki/rebuild", start_wiki_rebuild)
 
     def start_wiki_collect(req):
-        return localwiki.start_collect(dict(req.json or {}))
+        return localwiki.start_collect(req.json)
     server.post("/api/tools/localwiki/collect", start_wiki_collect)
 
     server.post("/api/tools/localwiki/service/start",
