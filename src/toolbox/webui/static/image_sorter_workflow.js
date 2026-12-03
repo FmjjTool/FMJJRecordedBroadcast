@@ -53,34 +53,46 @@
       var effects = { copy: '复制后源文件保留。', move: '移动后源文件离开原目录。', delete: '媒体移入工作目录的「删除」目录，可从该目录找回。', rename: '在源目录重命名媒体。', output: '生成新的媒体文件；不覆盖源文件。LIVP 和多帧 GIF 不另存静态图。', folder_create: '创建分类子目录。', folder_rename: '重命名分类目录，并核对同源设置。', folder_archive: '分类目录连同内容移入隐藏归档，可由本机人工恢复；不会永久删除。', undo: '移动、删除和改名恢复到空缺的原位置；复制和另存产物移入工作目录中的专用恢复目录。MD5 分类记录与已创建的分类目录保留。发生或可能发生变化后，不能再次撤销。' };
       content.appendChild(h('p', {}, effects[p.action] || '请核对操作范围。'));
       if (p.action === 'undo' && p.recovery_dir) content.appendChild(h('p', {}, '本次专用恢复目录：' + p.recovery_dir + '。文件仍保留在此目录，可人工核对。'));
-      dialogBox(p.action === 'undo' ? '确认文件撤销' : '确认媒体计划', content, p.action === 'undo' ? '执行文件撤销' : '执行计划', function () { if (s.plan !== p || locked()) return; s.plan = null; submit('execute', '/api/image-sorter/execute', { plan_id: p.plan_id, confirmed: true }, { planId: p.plan_id }); }, ['move', 'delete', 'rename', 'folder_rename', 'folder_archive', 'undo'].indexOf(p.action) >= 0);
+      dialogBox(p.action === 'undo' ? '确认文件撤销' : '确认媒体计划', content, p.action === 'undo' ? '执行文件撤销' : '执行计划', function () { if (s.plan !== p || locked()) return; s.plan = null; submit('execute', '/api/image-sorter/execute', { plan_id: p.plan_id, confirmed: true }, { planId: p.plan_id, action: p.action, expectedRefs: (p.items || []).map(function (row) { return row.ref; }) }); }, ['move', 'delete', 'rename', 'folder_rename', 'folder_archive', 'undo'].indexOf(p.action) >= 0);
     }
     function acceptResult(a, result, job) {
       if (!result || (a.kind === 'scan' && (!Array.isArray(result.items) || !result.scan_id)) || (a.kind === 'plan' && (!result.plan_id || !result.action || !Array.isArray(result.items))) || (a.kind === 'md5' && !Array.isArray(result.refs)) || (a.kind === 'duplicates' && !Array.isArray(result.groups))) { s.message = '任务结果未核实；请核对原任务记录后重试读取。'; return; }
+      if (a.afterPlanId && (result.after_plan_id !== a.afterPlanId || result.scan_id === a.priorScanId ||
+          !/^[a-f0-9]{32}$/.test(result.scan_id) || typeof result.next_ref !== 'string' ||
+          result.items.some(function (row) { return !row || typeof row.ref !== 'string' || !/^[a-f0-9]{32}:[0-9]{1,5}$/.test(row.ref) || row.ref.indexOf(result.scan_id + ':') !== 0; }) ||
+          new Set(result.items.map(function (row) { return row.ref; })).size !== result.items.length ||
+          (result.items.length ? !result.items.some(function (row) { return row.ref === result.next_ref; }) : result.next_ref !== ''))) {
+        s.message = '原操作已结束，但续扫描结果未核实；请手动重新扫描，不会重复执行。'; return;
+      }
       if (a.kind === 'scan') { s.items = result.items || []; s.scan = result; s.selected.clear(); s.page = 1; s.dateKey = ''; s.analysis = null; }
       else if (a.kind === 'plan') s.plan = result;
       else if (a.kind === 'md5') { var scope = new Set(a.refs), kept = new Set(result.refs || []); s.items = s.items.filter(function (r) { return !scope.has(r.ref) || kept.has(r.ref); }); s.analysis = { summary: result.summary || '已排除已分类媒体' }; }
       else if (a.kind === 'duplicates') s.analysis = result;
       s.lastJob = job;
+      if (a.afterPlanId) { s.activeRef = result.next_ref; s.focusFreshRef = result.next_ref; s.message = result.items.length ? '分类已完整核实，已重新扫描并定位下一项；继续分类仍须预览并确认新计划。' : '本轮媒体已处理完毕；原操作回执保留在下方。'; }
     }
     function attachJob() {
       var a = s.activity; if (!current() || !a || !a.job || a.finished || mountedJob === a.job) return; mountedJob = a.job;
       ctx.watchJob(jobHost, a.job, null, { cancelable: true, indeterminate: true, preserveCancelledProgress: true, preserveErrorProgress: true, clearPollErrorOnSuccess: true,
         onPollError: function (_error, retry) {
-          if (s.activity !== a) return; a.pollFailed = true;
+          if (s.activity !== a) return; a.pollFailed = true; a.noAuto = true;
           if (!current()) return refresh();
           view.activityCard.hidden = false;
           view.activity.replaceChildren(h('span', {}, '任务状态读取失败；操作仍保持锁定。'), button('重试读取任务状态', function () { a.pollFailed = false; retry(); sync(); }, '', 'job-retry'));
         },
         onSettled: function (job) {
-          if (s.activity !== a) return; a.finished = true; s.lastJob = job;
+          if (s.activity !== a) return; a.finished = true; a.settledStatus = job.status; s.lastJob = job;
           if (a.kind === 'execute') { a.receiptPending = true; readReceipt(a); return; }
           s.activity = null;
           if (job.status === 'done') acceptResult(a, job.result || {}, job);
-          else s.message = job.status === 'cancelled' ? '已取消；当前列表保持不变。' : '任务失败；请核对任务记录后重新读取或扫描。';
+          else s.message = a.afterPlanId ? '原操作已结束，但续扫描未完成；请手动重新扫描，不会重复执行。' : job.status === 'cancelled' ? '已取消；当前列表保持不变。' : '任务失败；请核对任务记录后重新读取或扫描。';
           refresh();
           if (a.kind === 'plan' && job.status === 'done' && current()) showPlan();
         } });
+      // The existing watcher creates this sole header button for cancellation.
+      // Observe intent before its handler, including a late or failed cancel.
+      var cancel = jobHost.querySelector('.job-head button');
+      if (cancel) cancel.addEventListener('click', function () { a.noAuto = true; }, true);
     }
     function submit(kind, path, payload, extra) {
       if (locked()) return;
@@ -88,18 +100,50 @@
       post(path, payload).then(function (data) {
         if (s.activity !== a) return; if (!data || typeof data.job !== 'string' || !data.job) throw new Error('任务编号未核实');
         a.job = data.job; refresh();
-      }).catch(function () { if (s.activity !== a) return; a.unknown = true; s.message = '任务提交结果未核实，已停止重复提交；请读取原计划回执或重接原任务。'; refresh(); if (a.planId) readReceipt(a); });
+      }).catch(function () {
+        if (s.activity !== a) return; a.unknown = true; a.noAuto = true;
+        if (a.afterPlanId) { s.activity = null; s.message = '原操作已结束，但续扫描提交结果未核实；请手动重新扫描，不会重复执行。'; refresh(); return; }
+        s.message = '任务提交结果未核实，已停止重复提交；请读取原计划回执或重接原任务。'; refresh(); if (a.planId) readReceipt(a);
+      });
+    }
+    function canAdvance(a, data) {
+      var refs = a.expectedRefs;
+      return current() && !a.noAuto && !a.unknown && a.finished && a.settledStatus === 'done' &&
+        ['copy','move','delete'].indexOf(a.action) >= 0 && (!data.action || data.action === a.action) &&
+        data.status === 'completed' && Number.isInteger(data.ok) && Number.isInteger(data.failed) && data.failed === 0 &&
+        Array.isArray(refs) && refs.length > 0 && refs.every(function (ref) { return typeof ref === 'string' && /^[a-f0-9]{32}:[0-9]{1,5}$/.test(ref); }) && new Set(refs).size === refs.length &&
+        data.ok === refs.length && Array.isArray(data.items) && data.items.length === refs.length &&
+        data.items.every(function (row, index) { return row && row.ref === refs[index] && row.status === 'completed' && row.verified === true && row.classified_recorded === true; });
     }
     function readReceipt(a) {
       a = a || s.activity; if (!a || !a.planId || a.reading) return; a.reading = true;
       api('/api/image-sorter/receipt?plan_id=' + encodeURIComponent(a.planId)).then(function (data) {
         if (s.activity !== a) return; if (!data || data.plan_id !== a.planId || ['completed','partial','cancelled','rejected','uncertain'].indexOf(data.status) < 0) throw new Error('回执格式未核实');
-        s.receipt = data; s.activity = null; s.selected.clear(); s.scan = null; s.items = []; s.analysis = null; s.plan = null; s.message = '执行已结束，请核对逐项回执；继续操作前重新扫描。';
+        var advance = canAdvance(a, data), oldScanId = s.scan && s.scan.scan_id;
+        s.receipt = data; s.selected.clear(); s.scan = null; s.items = []; s.analysis = null; s.plan = null; s.activeRef = ''; s.focusFreshRef = ''; s.message = '执行已结束，请核对逐项回执；继续操作前重新扫描。';
         if (data.action === 'undo') s.message = data.can_repreview === true ? '文件撤销未产生变化；核对回执后可重新预览，原执行计划不会重复提交。' : '文件撤销已结束，请核对逐项回执与恢复目录；MD5 分类记录保留，不能再次撤销。';
-        s.data = null; s.draft = null; s.targets = null; s.folder = ''; s.review = false; refresh();
-      }).catch(function () { if (s.activity !== a) return; a.receiptPending = true; s.message = '执行回执暂不可读，结果未核实；请重试读取，页面不会重复执行。'; refresh(); }).finally(function () { a.reading = false; });
+        // Revoke the old rendered refs while the execute lock still holds;
+        // settings reread failure must neither hide its receipt nor retain them.
+        if (current() && view && s.data) { drawItems(); drawAnalysis(); }
+        s.activity = null; s.data = null; s.draft = null; a.expectedRefs = null;
+        if (advance) { if (!s.folder) s.targets = null; s.message = '分类已完整核实，正在只读重新扫描剩余媒体…'; submit('scan', '/api/image-sorter/scan', { after_plan_id: data.plan_id }, { afterPlanId: data.plan_id, priorScanId: oldScanId }); }
+        else { s.targets = null; s.folder = ''; s.review = false; refresh(); }
+        if (current()) drawReceipt();
+      }).catch(function () { if (s.activity !== a) return; a.receiptPending = true; a.noAuto = true; s.message = '执行回执暂不可读，结果未核实；请重试读取，页面不会重复执行。'; refresh(); }).finally(function () { a.reading = false; });
     }
-    function requestPlan(payload) { if (!locked() && !dialog) { clearDrag(); submit('plan', '/api/image-sorter/plan', payload); } }
+    function requestPlan(payload) {
+      if (!locked() && !dialog) {
+        clearDrag();
+        if (['copy','move','delete'].indexOf(payload.action) >= 0 && s.scan && Array.isArray(payload.refs)) {
+          var ordered = view && view.ordered || s.items, removed = new Set(payload.refs), anchor = ordered.findIndex(function (row) { return row.ref === s.activeRef; }), next = null;
+          if (anchor < 0) anchor = ordered.findIndex(function (row) { return removed.has(row.ref); });
+          for (var i = anchor + 1; i < ordered.length; i++) if (!removed.has(ordered[i].ref)) { next = ordered[i]; break; }
+          if (!next) for (var j = anchor - 1; j >= 0; j--) if (!removed.has(ordered[j].ref)) { next = ordered[j]; break; }
+          payload = Object.assign({}, payload, { next_ref: next ? next.ref : '' });
+        }
+        submit('plan', '/api/image-sorter/plan', payload);
+      }
+    }
     function scan() {
       if (locked() || !view) return;
       try { var n = view.sample.value ? integer(view.sample, '抽样数量', 1, 2000) : null;
@@ -251,6 +295,7 @@
       sync();
     }
     function wireMediaItem(el, row) {
+      if (s.focusFreshRef === row.ref) requestAnimationFrame(function () { if (current() && el.isConnected && s.activeRef === row.ref) { s.focusFreshRef = ''; activateMedia(row, true); } });
       el.dataset.mediaRef = row.ref; el.setAttribute('data-is', 'media-browser'); el.tabIndex = s.activeRef === row.ref ? 0 : -1;
       el.setAttribute('aria-current', s.activeRef === row.ref ? 'true' : 'false'); el.classList.toggle('is-active-media', s.activeRef === row.ref); el.draggable = true;
       el.addEventListener('focus', function () { activateMedia(row, false); });
@@ -378,6 +423,7 @@
       var columns = [{ key:'selected',label:'选择' },{ key:'name',label:'文件名' },{ key:'kind',label:'类型' },{ key:'folder',label:'来源' },{ key:'size',label:'大小' },{ key:'mtime',label:'修改时间' },{ key:'actions',label:'操作' }];
       var rows = dateRows(ctx.sortRows(s.items, columns, s), stamp), max = Math.max(1, Math.ceil(rows.length / 200)); s.page = Math.min(s.page, max);
       view.ordered = rows; if (!rows.some(function (row) { return row.ref === s.activeRef; })) s.activeRef = rows.length ? rows[0].ref : '';
+      if (s.focusFreshRef && s.focusFreshRef === s.activeRef) s.page = Math.floor(rows.findIndex(function (row) { return row.ref === s.activeRef; }) / 200) + 1;
       var head = h('tr'), tbody = h('tbody'); columns.forEach(function (col) { var th = h('th', { scope:'col' }); if (['selected','actions'].indexOf(col.key) >= 0) th.textContent = col.label; else th.appendChild(button(col.label + (s.order === col.key ? (s.asc ? ' ↑' : ' ↓') : ''), function () { ctx.cycleSort(s,col.key); s.page=1; drawItems(); }, 'ghost mini')); head.appendChild(th); });
       var table = h('table', { class:'db-table is-table' }, h('thead', {}, head), tbody), footer = h('div', { class:'toolbar is-table-footer' });
       var shown = rows.slice((s.page-1)*200,s.page*200), lastTableDate = '', lastThumbnailDate = '';
@@ -465,7 +511,7 @@
     }
     s.refresh=function(){if(!current())return;if(s.data)render(s.data);else load();};
     page.addEventListener('keydown',mediaKey);
-    var lifetime=new MutationObserver(function(){if(!page.isConnected){clearDrag();releaseThumbnails();lifetime.disconnect();}});lifetime.observe(root,{childList:true});
+    var lifetime=new MutationObserver(function(){if(!page.isConnected){if(s.activity&&s.activity.kind==='execute')s.activity.noAuto=true;clearDrag();releaseThumbnails();lifetime.disconnect();}});lifetime.observe(root,{childList:true});
     if(s.data)render(s.data);else load();
   };
 }());

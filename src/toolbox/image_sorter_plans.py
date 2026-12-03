@@ -29,6 +29,7 @@ _SCANS, _PLANS = {}, {}
 _TTL, _RECEIPT_TTL, _CAP = 300, 86400, 32
 _TOKEN = re.compile(r'^[a-f0-9]{32}$')
 _MAX_BATCH = 200
+_NO_CONTINUATION = object()
 
 
 def payload(raw, allowed, required=()):
@@ -166,8 +167,51 @@ def overview():
                 'note': '写操作先预览再确认；删除移入「删除」目录。视频预览为首帧，另存不会覆盖源文件。'}
 
 
+def _take_continuation(token):
+    if type(token) is not str or _TOKEN.fullmatch(token) is None:
+        raise ValueError('续扫描回执标识不正确')
+    with _LOCK:
+        _trim(_PLANS, _TTL)
+        stored = _PLANS.get(token)
+        if (stored is None or stored.get('running') or stored.get('after_scan_used')
+                or stored.get('undo_claim') or stored.get('undo_consumed')
+                or stored.get('undo_version', 0) != 0):
+            raise ValueError('续扫描回执已失效或已经使用，请手动重新扫描')
+        result, rows = stored.get('receipt'), stored.get('rows', [])
+        info = stored.get('_continuation')
+        if (stored.get('action') not in {'copy', 'move', 'delete'} or not info
+                or type(result) is not dict or result.get('status') != 'completed'
+                or result.get('plan_id') != token or not rows
+                or type(result.get('ok')) is not int or result['ok'] != len(rows)
+                or type(result.get('failed')) is not int or result['failed'] != 0
+                or type(result.get('items')) is not list or len(result['items']) != len(rows)):
+            raise ValueError('仅完整核实的分类成功回执可自动前进')
+        expected = [row['ref'] for row in rows]
+        actual = result['items']
+        if (len(set(expected)) != len(expected)
+                or [item.get('ref') for item in actual if type(item) is dict] != expected
+                or any(type(item) is not dict or item.get('status') != 'completed'
+                       or item.get('verified') is not True
+                       or item.get('classified_recorded') is not True for item in actual)):
+            raise ValueError('分类逐项回执不完整，请手动核对后重新扫描')
+        # Consume before any scan, cancellation or filesystem read. A lost
+        # response authorizes manual reread, never another automatic attempt.
+        stored['after_scan_used'] = True
+        _SCANS.pop(info['source_scan'], None)
+        return copy.deepcopy(info)
+
+
 def scan(kind='all', keyword='', limit=500, *, sort_order=None, sample_size=None,
-         review_target='', is_cancelled=None, on_progress=None):
+         review_target='', after_plan_id=_NO_CONTINUATION,
+         is_cancelled=None, on_progress=None):
+    continuation = None
+    if after_plan_id is not _NO_CONTINUATION:
+        if (kind, keyword, limit, sort_order, sample_size, review_target) != ('all', '', 500, None, None, ''):
+            raise ValueError('续扫描不能覆盖原会话查询')
+        continuation = _take_continuation(after_plan_id)
+        query = continuation['query']
+        kind, keyword, limit = query['kind'], query['keyword'], query['limit']
+        sort_order, sample_size, review_target = query['sort_order'], query['sample_size'], query['review_target']
     if type(kind) is not str or kind not in {'all', 'image', 'video'}:
         raise ValueError('媒体类型不正确')
     if type(keyword) is not str or len(keyword) > 200 or any(ord(c) < 32 for c in keyword):
@@ -183,14 +227,24 @@ def scan(kind='all', keyword='', limit=500, *, sort_order=None, sample_size=None
     budget = guard.Budget(is_cancelled, on_progress)
     with context() as ctx:
         settings = ctx['settings']
+        if continuation:
+            if ctx['revision'] != continuation['revision']:
+                raise ValueError('媒体设置已经变化，请手动重新扫描')
+            target = continuation['work_root']
+            with recording_directory(target['base']) as owner:
+                if owner.root_identity != target['identity']:
+                    raise ValueError('分类工作根目录已经变化，请手动重新扫描')
         bases = settings['source_folders']
         if review_target:
             if not settings['work_dir']:
                 raise ValueError('请先设置分类工作目录')
             bases = [_target(settings['work_dir'], review_target)]
-        rows, seen = [], set()
+        rows, seen, roots = [], set(), []
         for base in bases:
             observed = guard.observe(base, formats=SUPPORTED_FORMATS, budget=budget)
+            roots.append({'base': observed['root'], 'identity': observed['identity']})
+            if continuation and roots[-1] not in continuation['roots']:
+                raise ValueError('媒体源根目录已经变化，请手动重新扫描')
             for row in observed['rows']:
                 identity = tuple(row['snapshot']['identity'])
                 if identity in seen:
@@ -201,6 +255,8 @@ def scan(kind='all', keyword='', limit=500, *, sort_order=None, sample_size=None
                                  directory=observed['entries'][parent], name=name,
                                  kind='image' if Path(name).suffix.lower() in SUPPORTED_IMAGE_FORMATS else 'video'))
             budget.report(len(rows), max(1, len(rows)), '媒体目录已完整扫描')
+        if continuation and roots != continuation['roots']:
+            raise ValueError('媒体源根目录已经变化，请手动重新扫描')
         _date_rows(rows, ctx['cache_root'], budget)
         order = sort_order or settings['sort_order']
         if order == 'random':
@@ -209,19 +265,27 @@ def scan(kind='all', keyword='', limit=500, *, sort_order=None, sample_size=None
             rows.sort(key=lambda row: (-row['grouping_timestamp'], str(Path(row['base']) / row['rel']).lower()))
         else:
             rows.sort(key=lambda row: (row['base'].casefold(), row['rel'].casefold(), row['rel']))
-        token = _put(_SCANS, {'revision': ctx['revision'], 'rows': rows})
         matches = [(index, row) for index, row in enumerate(rows)
                    if (kind == 'all' or row['kind'] == kind)
                    and keyword.casefold() in row['name'].casefold()]
-        if sample_size is not None:
+        if continuation:
+            by_identity = {tuple(row['snapshot']['identity']): (index, row) for index, row in matches}
+            matches = [by_identity[tuple(identity)] for identity in continuation['members']
+                       if tuple(identity) in by_identity]
+        elif sample_size is not None:
             matches = secrets.SystemRandom().sample(matches, min(sample_size, len(matches)))
+        session = {'revision': ctx['revision'], 'roots': roots,
+                   'query': {'kind': kind, 'keyword': keyword, 'limit': limit,
+                             'sort_order': order, 'sample_size': sample_size, 'review_target': review_target},
+                   'members': [row['snapshot']['identity'] for _, row in matches[:limit]]}
+        token = _put(_SCANS, {'revision': ctx['revision'], 'rows': rows, 'continuation': session})
         items = [dict(ref=f'{token}:{index}', name=row['name'], folder=Path(row['base']).name,
                       kind=row['kind'], is_image=row['kind']=='image', size=row['snapshot']['size'],
                       mtime=_stamp(row['snapshot']['mtime_ns']),
                        created=_stamp(row['created_ns']), date_key=row['date_keys'][-1],
                        date_keys=row['date_keys'], date_label=row['date_label'], date_source=row['date_source'])
                  for index, row in matches[:limit]]
-        return {'scan_id': token, 'kind': kind, 'keyword': keyword, 'items': items,
+        result = {'scan_id': token, 'kind': kind, 'keyword': keyword, 'items': items,
                 'date_groups': _date_groups(items, matches[:limit]), 'date_groups_scope': 'shown',
                 'shown': len(items), 'total_files':len(rows),
                 'images':sum(row['kind']=='image' for row in rows),
@@ -230,6 +294,13 @@ def scan(kind='all', keyword='', limit=500, *, sort_order=None, sample_size=None
                 'truncated':len(matches)>limit, 'limit':limit, 'sort_order':order,
                 'review_target':review_target, 'sample_size':sample_size,
                 'note':'扫描标识五分钟内有效；复检与抽样不改变源目录设置。'}
+        if continuation:
+            preferred = tuple(continuation.get('preferred') or ())
+            result['after_plan_id'] = after_plan_id
+            result['next_ref'] = next((f'{token}:{index}' for index, row in matches[:limit]
+                                       if tuple(row['snapshot']['identity']) == preferred),
+                                      items[0]['ref'] if items else '')
+        return result
 
 
 def _selected(refs, revision, maximum=_MAX_BATCH):
@@ -305,7 +376,7 @@ def _target_state(settings, name, *, allow_builtin=False,allow_missing=False):
 
 
 def plan(raw, *, is_cancelled=None, on_progress=None):
-    payload(raw, {'action','refs','target','name','new_name','options','original_plan_id'}, {'action'})
+    payload(raw, {'action','refs','target','name','new_name','options','original_plan_id','next_ref'}, {'action'})
     action=raw['action']
     if type(action) is not str or action not in {'copy','move','delete','rename','output','folder_create','folder_rename','folder_archive','undo'}:
         raise ValueError('媒体操作不正确')
@@ -320,6 +391,8 @@ def plan(raw, *, is_cancelled=None, on_progress=None):
                  {'action','refs','name'} if action=='rename' else
                  {'action','refs','options','target'} if action=='output' else
                  {'action','refs'} if action=='delete' else {'action','refs','target'})
+        if action in {'copy','move','delete'}:
+            allowed = allowed | {'next_ref'}
         payload(raw,allowed,{'action','name'} if folder else {'action','refs'})
         if folder:
             name=guard.relative(raw.get('name'))
@@ -346,6 +419,32 @@ def plan(raw, *, is_cancelled=None, on_progress=None):
                     'new_name':new_name,'new_leaf':new_leaf,'rows':rows}
         else:
             rows=_selected(raw['refs'],ctx['revision'])
+            continuation = None
+            if 'next_ref' in raw:
+                hint = raw['next_ref']
+                if type(hint) is not str:
+                    raise ValueError('下一媒体提示不正确')
+                source_scan = rows[0]['ref'].split(':')[0]
+                if any(row['ref'].split(':')[0] != source_scan for row in rows):
+                    raise ValueError('自动前进仅支持同一次扫描的媒体')
+                with _LOCK:
+                    source = _SCANS.get(source_scan)
+                    continuation = copy.deepcopy((source or {}).get('continuation'))
+                if not continuation or continuation['revision'] != ctx['revision']:
+                    raise ValueError('自动前进会话已失效，请重新扫描')
+                members = {tuple(identity) for identity in continuation['members']}
+                removed = {tuple(row['snapshot']['identity']) for row in rows}
+                if not removed.issubset(members):
+                    raise ValueError('自动前进媒体不在本轮显示范围')
+                preferred = None
+                if hint:
+                    candidate = _selected([hint],ctx['revision'])[0]
+                    preferred = tuple(candidate['snapshot']['identity'])
+                    if hint.split(':')[0] != source_scan or preferred not in members or preferred in removed:
+                        raise ValueError('下一媒体提示不属于本轮剩余媒体')
+                continuation['members'] = [identity for identity in continuation['members']
+                                           if tuple(identity) not in removed]
+                continuation.update(source_scan=source_scan, preferred=preferred)
             if action=='rename' and len(rows)!=1:
                 raise ValueError('每次只能重命名一个媒体')
             if action=='rename':
@@ -391,6 +490,9 @@ def plan(raw, *, is_cancelled=None, on_progress=None):
                         row['target_name']=_unique(output_name,occupied)
                 visible.append({'ref':row['ref'],'name':row['name'],'target_name':row['target_name'],'target':target['name'] if target else '原目录'})
             stored={'revision':ctx['revision'],'action':action,'target':target,'options':options,'rows':rows,'cache_root':ctx['cache_root']}
+            if continuation is not None:
+                continuation['work_root'] = {'base': target['base'], 'identity': target['root_identity']}
+                stored['_continuation'] = continuation
         token=_put(_PLANS,stored)
         return {'plan_id':token,'expires_in':_TTL,'action':action,'count':len(visible),'items':visible,
                 'summary':f'待确认 {len(visible)} 项媒体操作；执行前将重新核验内容与目标目录。'}

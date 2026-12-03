@@ -31,7 +31,9 @@ class ImageSorterService:
         return api.scan(kind,keyword,limit,**kwargs)
 
     def scan_payload(self, raw):
-        api.validate_payload(raw,{'kind','keyword','limit','sort_order','sample_size','review_target'})
+        api.validate_payload(raw,{'kind','keyword','limit','sort_order','sample_size','review_target','after_plan_id'})
+        if 'after_plan_id' in raw and set(raw) != {'after_plan_id'}:
+            raise ValueError('续扫描不能覆盖原会话查询')
         raw=copy.deepcopy(raw)
         return self._job('image_sorter_scan',lambda cancel,progress:
             api.scan(**raw,is_cancelled=cancel,on_progress=progress))
@@ -48,7 +50,7 @@ class ImageSorterService:
         return api.metadata(ref)
 
     def plan(self, raw):
-        api.validate_payload(raw,{'action','refs','target','name','new_name','options','original_plan_id'},{'action'})
+        api.validate_payload(raw,{'action','refs','target','name','new_name','options','original_plan_id','next_ref'},{'action'})
         raw=copy.deepcopy(raw)
         return self._job('image_sorter_plan',lambda cancel,progress:
             api.plan(raw,is_cancelled=cancel,on_progress=progress))
