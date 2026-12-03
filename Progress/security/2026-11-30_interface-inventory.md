@@ -623,3 +623,15 @@ I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为�
 - 无效 lifecycle_red_001 是 raw factory 构造器审计提前拒绝，expanded32重冻有效RED；consumer首轮7/12仅夹具WinError/package缺失，非产品RED，修夹具后最终12/12。全部中间失败与旧 passed=False 保留，历史两项留存例外不隐去。
 - 连续批前置12-03 13:08:36直连 fetch 成功，当时HEAD cb6883da、origin/main/基线733dc293，本地16/远端0；保留后续main/WIP/index，仅八路径自有内容本地提交，task不勾选。无push/构建/发布/真实数据/用户实例操作，证据长期留_smoking不清理。
 - 7z输出/分卷owner与增长前额度、发布者/完整DLL闭包、硬抢占/OS额度、未知Popen创建证明、ZIP非原子/partial、两次旧native root清理首错及既有真实平台/全GUI/Web/CLI/计划/frozen/其它OS验收仍open，不能据此关闭整组。
+
+## SEC-13 现行补齐：有界随机访问归档 owner（2026-12-03）
+
+详见[本批专项](SEC-13_2026-12-01.md#2026-12-03-现行补齐有界随机访问归档-owner)。仅新增L5 archive_seekable_output.py；前批45fe6d33已提交，两旧产品未改。未接encoder/7z/分卷，SEC-13仍[ ]。
+
+- Budget/owner提供有界open/tell/seek/write/set_size/flush/check/seal/read/blocks/close；exact int/bytes、64KiB块，禁止洞区/扩展。写前增长/累计成本预留，正常只退live/pending；16GiB单文件、64GiB共享EOF、256GiB累计增长/流量、100万操作/1024成员/1800秒均为合作预算，非OS硬额度。
+- 原目录/entry/活动token/reader代次复判；同身份writer摘要→strictclose→独立reader同FileId/EOF再次摘要，双摘要完成前拒keep，keep仅留scratch。已知拒绝允许健康一次收尾、不熔断全局；未知native/身份/能力或首close失败强保留＋blocker、后续零IO。
+- 真实两RED为摘要未完callback/取消后keep：相同106案104/106→106/106、1089断言；最终128/128、1283断言，0 harness error。writer12/14→14/14、最终14/14；覆盖重叠不相加。首轮三项oracle/触发修正、新增22无旧RED与旧/新fake副本均如实留证。
+- 新源c56de680…；独测总回执9322f1a8…、最终report b4225150…、writer manifest4bfa48d1…原等待status不改。根_smoking/sec13_seekable_root_20261203/source_acceptance_v1.json SHA-256 075f01784158d6ab1256911106dcd9fd30dc71388d3db715a7211c86053e3973：13源AST/无导入compile/副本与54证据冻结，source_drift=[]。独立静态复审无新阻断，非独立再执行/native/whole-main验收。
+- 另补已提交main71ae325c的11源兼容：原runtime51/51、557断言＋parent8/8、116断言；component_trust74eb955d…，总回执5b5b8baf57b8e43f4f88cc0a9200e9c33444020eedf2e1ce8f0029e5bb588b28。仅59案子矩阵，不改旧稳定组合/历史failed/桥合同。
+- 连续批15:40:43北京时间直连fetch成功，HEAD20621bfe、origin/main/基线733dc293，本地56/远端0，exit1非失败。后续main/WIP/index及netdisk指南并行提交保留，仅新owner＋三报告本节4路径本地提交；task仍[ ]。无push/安装/构建/发布、真实数据/用户实例/native/Qt/7z/网络，证据留_smoking不清理，历史留存例外保留。
+- 仍缺encoder worker/broker、volume-group owner及精确卷组reader/验证/发布；7z/volume/split继续拒绝。发布者/完整DLL、硬抢占/OS额度/未知Popen创建、ZIP非原子/partial、两次旧native首错与既列真实平台/完整各端/构建/其它OS仍open，不能关闭整组。
