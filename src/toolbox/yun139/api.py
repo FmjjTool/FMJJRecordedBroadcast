@@ -19,11 +19,16 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import math
+import os
 import re
+import stat
+import sys
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -50,26 +55,53 @@ DEVICE_INFO = f"||9|7.18.1|edge||{DEVICE_ID}||windows 10||zh-CN|||"
 CLIENT_INFO = f"{DEVICE_INFO}ZWRnZQ==||"
 
 _AUTH_HINTS = ("认证失败", "登录")
+_SOURCE_ERROR = '上传源文件内容、身份或读取状态已变化，断点已保留并停止'
 
 
 class _PartReader:
-    """把文件的一段作为流式请求体，避免 100/512 MB 的分片整片读进内存。"""
+    """逐块绑定实际发送内容；保持 100/512 MB 分片流式，不允许未读完就成功。"""
 
-    def __init__(self, handle, length: int):
+    def __init__(self, handle, length: int, expected: bytes, check):
         self._handle = handle
-        self._left = max(0, int(length))
-        self._length = self._left
+        self._left = self._length = length
+        self._expected, self._check = expected, check
+        self._sha256 = hashlib.sha256()
 
     def __len__(self) -> int:
         return self._length
 
+    def tell(self) -> int:
+        return self._length - self._left
+
+    def seek(self, offset, whence=0):
+        position = (offset if whence == 0 else self.tell() + offset
+                    if whence == 1 else self._length + offset if whence == 2 else -1)
+        if position != self.tell():
+            raise Yun139Error(-1, '上传请求体不能重放，断点已保留并停止')
+        return position
+
+    def verify(self) -> None:
+        self._check()
+        if self._left or self._sha256.digest() != self._expected:
+            raise Yun139Error(-1, _SOURCE_ERROR)
+
     def read(self, size: int = -1) -> bytes:
+        self._check()
         if self._left <= 0:
+            self.verify()
             return b""
-        if size is None or size < 0 or size > self._left:
-            size = self._left
+        size = (min(size, self._left, 1024 * 1024) if size is not None and size >= 0
+                else min(self._left, 1024 * 1024))
+        if size == 0:
+            return b""
         data = self._handle.read(size)
+        if not isinstance(data, bytes) or not data or len(data) > size:
+            raise Yun139Error(-1, _SOURCE_ERROR)
         self._left -= len(data)
+        self._sha256.update(data)
+        if self._left == 0:
+            self.verify()
+        self._check()
         return data
 
 
@@ -92,6 +124,117 @@ class Yun139ParseChangedError(Yun139Error):
 
     def __init__(self):
         super().__init__(-1, '移动云盘列表响应结构已变化，已停止', '/file/list')
+
+
+def _source_identity(path: Path, handle) -> tuple:
+    """路径与实际句柄必须相同；Windows 用 ChangeTime，不能用创建时间替代。"""
+    def fields(info):
+        if not stat.S_ISREG(info.st_mode) or info.st_size < 0:
+            raise Yun139Error(-1, _SOURCE_ERROR)
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                info.st_ctime_ns if sys.platform != 'win32' else None)
+    current = path.lstat()
+    if (stat.S_ISLNK(current.st_mode)
+            or getattr(current, 'st_file_attributes', 0) & 0x400):
+        raise Yun139Error(-1, _SOURCE_ERROR)
+    value = fields(os.fstat(handle.fileno()))
+    if value != fields(current):
+        raise Yun139Error(-1, _SOURCE_ERROR)
+    change = None
+    if sys.platform == 'win32':
+        import msvcrt
+        from ctypes import wintypes
+        class BasicInfo(ctypes.Structure):
+            _fields_ = [('creation', ctypes.c_longlong), ('access', ctypes.c_longlong),
+                        ('write', ctypes.c_longlong), ('change', ctypes.c_longlong),
+                        ('attributes', wintypes.DWORD)]
+        kernel = ctypes.WinDLL('kernel32.dll', use_last_error=True, winmode=0x00000800)
+        query = kernel.GetFileInformationByHandleEx
+        query.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        query.restype = wintypes.BOOL
+        info = BasicInfo()
+        if (not query(msvcrt.get_osfhandle(handle.fileno()), 0, ctypes.byref(info), ctypes.sizeof(info))
+                or info.change <= 0):
+            raise Yun139Error(-1, _SOURCE_ERROR)
+        change = info.change
+    return value + (change,)
+
+
+@contextmanager
+def _source_reader(path: Path, check, expected=None):
+    """每次打开源都校验受控普通文件与句柄，错误不携带本地路径。"""
+    try:
+        check()
+        path, _ = validate_upload_source(path)
+        with open(path, 'rb') as handle:
+            before = _source_identity(path, handle)
+            if expected is not None and before != expected:
+                raise Yun139Error(-1, _SOURCE_ERROR)
+            yield handle, before
+            check()
+            if before != _source_identity(path, handle):
+                raise Yun139Error(-1, _SOURCE_ERROR)
+        check()
+    except requests.RequestException:
+        # 请求异常交回既有分片重试分支，不能误判为本地源读取失败。
+        raise
+    except (OSError, ValueError, AttributeError):
+        raise Yun139Error(-1, _SOURCE_ERROR) from None
+
+
+def _scan_source(path: Path, check, expected=None, part_size=None):
+    md5, sha256, parts = hashlib.md5(), hashlib.sha256(), []
+    with _source_reader(path, check, expected) as (handle, identity):
+        remaining = identity[2]
+        while remaining:
+            length = min(part_size or 1024 * 1024, remaining)
+            part = hashlib.sha256() if part_size is not None else None
+            left = length
+            while left:
+                check()
+                chunk = handle.read(min(1024 * 1024, left))
+                if not isinstance(chunk, bytes) or not chunk or len(chunk) > left:
+                    raise Yun139Error(-1, _SOURCE_ERROR)
+                md5.update(chunk)
+                sha256.update(chunk)
+                if part is not None:
+                    part.update(chunk)
+                left -= len(chunk)
+            remaining -= length
+            if part is not None:
+                parts.append(part.digest())
+                if len(parts) > 10000:
+                    raise Yun139Error(-1, _SOURCE_ERROR)
+        if handle.read(1):
+            raise Yun139Error(-1, _SOURCE_ERROR)
+    return (md5.hexdigest(), sha256.hexdigest()), identity, parts
+
+
+class _UploadContent:
+    """本次摘要与每个计划分片的指纹；空间按分片数有界，不缓存文件字节。"""
+    def __init__(self, path: Path, check):
+        self.path, self.check = path, check
+        _, info = validate_upload_source(path)
+        self.part_size = BIG_PART_SIZE if info.st_size > 30 * 1024 ** 3 else PART_SIZE
+        self.hashes, self.identity, self.parts = _scan_source(path, check, part_size=self.part_size)
+        if self.identity[2] != info.st_size:
+            raise Yun139Error(-1, _SOURCE_ERROR)
+
+    def verify(self) -> None:
+        hashes, _, _ = _scan_source(self.path, self.check, self.identity)
+        if hashes != self.hashes:
+            raise Yun139Error(-1, _SOURCE_ERROR)
+
+    @contextmanager
+    def part(self, index: int):
+        if type(index) is not int or not 0 <= index < len(self.parts):
+            raise Yun139Error(-1, _SOURCE_ERROR)
+        length = min(self.part_size, self.identity[2] - index * self.part_size)
+        with _source_reader(self.path, self.check, self.identity) as (handle, _):
+            handle.seek(index * self.part_size)
+            reader = _PartReader(handle, length, self.parts[index], self.check)
+            yield reader
+            reader.verify()
 
 
 def _list_id(value, *, root=False):
@@ -185,7 +328,6 @@ class Yun139Client:
         self.session = NetdiskSession('yun139', cookie)
         self._dir_cache: dict[str, str] = {"": "/", "/": "/"}
         self._index_cache: dict[str, dict] = {}
-        self._digest_cache: dict[tuple, tuple[str, str]] = {}
         self._authz = ""
         for part in cookie.split(";"):
             if "=" in part:
@@ -448,26 +590,8 @@ class Yun139Client:
     # ==================== 上传 ====================
 
     def digest(self, path) -> tuple[str, str]:
-        """实际重读当前源文件；相同大小/mtime 不能证明摘要缓存仍有效。"""
-        self.session.check_active()
-        p, before = validate_upload_source(path)
-        md5, sha256 = hashlib.md5(), hashlib.sha256()
-        read = 0
-        with open(p, "rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                self.session.check_active()
-                read += len(chunk)
-                if read > before.st_size:
-                    raise Yun139Error(-1, '文件校验期间源文件变化，已停止')
-                md5.update(chunk)
-                sha256.update(chunk)
-        self.session.check_active()
-        _path, after = validate_upload_source(p)
-        fields = ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
-        if read != before.st_size or any(getattr(before, key) != getattr(after, key)
-                                         for key in fields):
-            raise Yun139Error(-1, '文件校验期间源文件变化，已停止')
-        return md5.hexdigest(), sha256.hexdigest()
+        """新鲜读取 MD5/SHA256，验证实际句柄、长度与 EOF，不信元数据缓存。"""
+        return _scan_source(Path(path), self.session.check_active)[0]
 
     def validate_upload_resume(self, path, remote_dir: str, *, resume) -> bool:
         """共用引擎目录查询/去重前的纯本地预检；不保存或清除断点。"""
@@ -492,7 +616,7 @@ class Yun139Client:
         fields = {'_identity', 'version', 'md5', 'sha256', 'size', 'remote_dir',
                   'name', 'parent_id', 'file_id', 'upload_id', 'plan', 'done',
                   'parts', 'phase', 'instant'}
-        if (set(saved) != fields or type(saved.get('version')) is not int or saved['version'] != 1
+        if (set(saved) != fields or type(saved.get('version')) is not int or saved['version'] not in (1, 2)
                 or saved.get('md5') != md5 or saved.get('sha256') != sha256
                 or type(saved.get('size')) is not int or saved['size'] != size
                 or saved.get('remote_dir') != remote_dir or saved.get('name') != path.name
@@ -508,6 +632,8 @@ class Yun139Client:
                 or (phase == 'upload' and instant)
                 or (phase == 'confirm' and done != (0 if instant else len(plan)))):
             raise Yun139Error(-1, '上传断点与文件、目标或阶段不符，已保留并停止')
+        if saved['version'] == 1 and done > 0:
+            raise Yun139Error(-1, '旧版上传断点缺少分片内容校验，已保留并停止，须人工核对')
         _list_id(saved.get('parent_id'), root=True)
         _list_id(saved.get('file_id'))
         if not (instant and saved.get('upload_id') == ''):
@@ -579,7 +705,10 @@ class Yun139Client:
         remote_dir = checked_remote_dir(remote_dir or '')
         if on_stage is not None:
             on_stage("hash", path.name, size)
-        md5, sha256 = self.digest(path)
+        content = _UploadContent(path, self.session.check_active)
+        if content.identity[2] != size:
+            raise Yun139Error(-1, _SOURCE_ERROR)
+        md5, sha256 = content.hashes
         if hashes is not None and (not isinstance(hashes, (tuple, list)) or len(hashes) != 2
                                    or hashes[0] != md5 or hashes[1] != sha256):
             raise Yun139Error(-1, '上传摘要与当前文件不符，已停止')
@@ -600,17 +729,21 @@ class Yun139Client:
             phase, instant = saved['phase'], saved['instant']
         if on_stage is not None:
             on_stage("upload", path.name, size)
+        content.verify()
 
         def _persist() -> None:
+            self.session.check_active()
             if resume is not None:
-                resume.save({"version": 1, "md5": md5, "sha256": sha256, "size": size,
+                resume.save({"version": 2, "md5": md5, "sha256": sha256, "size": size,
                              "remote_dir": remote_dir, "name": path.name, "parent_id": parent,
                              "file_id": file_id, "upload_id": upload_id, "plan": plan,
                              "done": done, "parts": sorted(completed),
                              "phase": phase, "instant": instant})
 
         def _finish() -> dict:
+            content.verify()
             self._confirm_upload(parent, file_id, path.name, size)
+            content.verify()
             if resume is not None:
                 resume.clear()
             self._index_cache.pop(remote_dir, None)
@@ -654,6 +787,7 @@ class Yun139Client:
                 _persist()
                 parent = self._upload_id(self.ensure_dir(remote_dir))
                 _persist()
+                content.verify()
                 data = self._post("/file/create", {
                     "contentHash": sha256,
                     "contentHashAlgorithm": "SHA256",
@@ -692,12 +826,6 @@ class Yun139Client:
             def part_length(index: int) -> int:
                 return max(0, int(plan[index]["partSize"]))
 
-            offsets: list[int] = []
-            cursor = 0
-            for index in range(len(plan)):
-                offsets.append(cursor)
-                cursor += part_length(index)
-
             sent = sum(part_length(i) for i in completed if 0 <= i < len(plan))
             transfer = UploadProgress(size, completed=sent, callback=on_progress)
 
@@ -718,9 +846,8 @@ class Yun139Client:
                     try:
                         def _send():
                             # 每次重建 reader：重试时旧 body 已经消费过，不能复用
-                            with open(path, "rb") as handle:
-                                handle.seek(offsets[offset_index])
-                                body = transfer.reader(handle, length, offset_index)
+                            with content.part(offset_index) as reader:
+                                body = transfer.reader(reader, length, offset_index)
                                 return self.session.put(
                                     url, data=body,
                                     headers={"Content-Type": "application/octet-stream",
@@ -765,8 +892,11 @@ class Yun139Client:
                 _persist()
                 transfer.finish(offset_index, length)
 
+            # 末次进度回调可能取消、换号或改源；先拒绝，保留仍可恢复的 upload 阶段。
+            content.verify()
             phase = 'committing'
             _persist()
+            content.verify()
             completed_file = self._post("/file/complete", {
                 "contentHash": sha256, "contentHashAlgorithm": "SHA256",
                 "fileId": file_id, "uploadId": upload_id}, retries=0)

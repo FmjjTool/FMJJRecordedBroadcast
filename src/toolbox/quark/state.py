@@ -167,6 +167,9 @@ def recent_runs(limit: int = 20) -> list[dict]:
 # ==================== 断点续传 ====================
 
 MAX_RESUME_BYTES = 4 * 1024 * 1024
+# 四盘共用同一断点表；限额只针对逻辑载荷，不代表 SQLite 文件大小。
+MAX_RESUME_RECORDS = 1000
+MAX_RESUME_TOTAL_BYTES = 64 * 1024 * 1024
 
 
 class ResumeStateError(RuntimeError):
@@ -237,6 +240,28 @@ class ResumeHandle:
         except (TypeError, ValueError, RecursionError, OverflowError):
             raise ResumeStateError('上传断点格式或大小无效，原记录已保留') from None
         with connect() as conn:
+            # 先取得写锁，容量检查与 upsert 才不会被另一短连接穿透。
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
+                "SELECT token=?, typeof(payload), length(CAST(payload AS BLOB))"
+                " FROM resume LIMIT ?",
+                (self.token, MAX_RESUME_RECORDS + 1),
+            ).fetchall()
+            total = 0
+            previous = 0
+            found = False
+            for matches, kind, length in rows:
+                if kind != 'text' or not isinstance(length, int) or not 0 < length <= MAX_RESUME_BYTES:
+                    raise ResumeStateError('上传断点存储损坏或超限，已保留并停止，须人工核对')
+                total += length
+                if matches:
+                    found = True
+                    previous = length
+            if (len(rows) > MAX_RESUME_RECORDS
+                    or total > MAX_RESUME_TOTAL_BYTES
+                    or len(rows) + (0 if found else 1) > MAX_RESUME_RECORDS
+                    or total - previous + len(encoded.encode('utf-8')) > MAX_RESUME_TOTAL_BYTES):
+                raise ResumeStateError('上传断点存储损坏或超限，已保留并停止，须人工核对')
             conn.execute(
                 "INSERT INTO resume (token, provider, local_path, size, mtime, payload,"
                 " updated_at) VALUES (?,?,?,?,?,?,?)"

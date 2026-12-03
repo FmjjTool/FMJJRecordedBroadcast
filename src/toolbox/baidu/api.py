@@ -562,7 +562,15 @@ class BaiduClient:
 
         if on_stage is not None:
             on_stage("hash", path.name, size)
+        _checked_path, hash_info = validate_upload_source(path)
+        if hash_info.st_size != size:
+            raise BaiduError(-1, '上传期间文件内容变化，断点已保留，须人工核对')
         file_md5, blocks = self._digests(path)
+
+        def _assert_content() -> None:
+            _checked_path, info = validate_upload_source(path)
+            if info.st_size != size or self._digests(path) != (file_md5, blocks):
+                raise BaiduError(-1, '上传期间文件内容变化，断点已保留，须人工核对')
 
         if hashes is not None and (not isinstance(hashes, (tuple, list))
                                    or tuple(hashes) != (file_md5, blocks[0])):
@@ -594,10 +602,13 @@ class BaiduClient:
             parent_path, parent_fs_id = self._resolve_parent(remote_dir, create=True)
             _persist()
 
+        upload_token = self.bdstoken if phase != 'confirm' else ''
+        _assert_content()
+
         def _finish() -> dict:
+            _assert_content()
             self._confirm_upload(remote_path, size, receipt)
-            if self._digests(path) != (file_md5, blocks):
-                raise BaiduError(-1, '上传期间文件内容变化，断点已保留，须人工核对')
+            _assert_content()
             if resume is not None:
                 resume.clear()
             self._index_cache.pop(remote_dir, None)
@@ -614,7 +625,7 @@ class BaiduClient:
                 resp = self.session.post(f"{BASE}/api/precreate", data={
                     "path": remote_path, "size": size, "isdir": 0,
                     "block_list": json.dumps(blocks), "autoinit": 1, "rtype": 0,
-                    "bdstoken": self.bdstoken, **self._common()}, timeout=TIMEOUT)
+                    "bdstoken": upload_token, **self._common()}, timeout=TIMEOUT)
                 pre = self._check(self._json(resp, "/api/precreate"), "/api/precreate")
                 if type(pre.get('return_type')) is not int or pre['return_type'] not in (1, 2):
                     raise BaiduError(-1, '上传初始化结果不明确，已停止')
@@ -632,6 +643,7 @@ class BaiduClient:
 
             if on_stage is not None:
                 on_stage("upload", path.name, size)
+                _assert_content()
 
             def part_length(partseq: int) -> int:
                 return max(0, min(BLOCK_SIZE, size - partseq * BLOCK_SIZE))
@@ -711,12 +723,13 @@ class BaiduClient:
                     _persist()
                     transfer.finish(partseq, length)
 
+            _assert_content()
             phase = 'committing'
             _persist()
             resp = self.session.post(f"{BASE}/api/create", data={
                 "path": remote_path, "size": size, "isdir": 0,
                 "block_list": json.dumps(blocks), "uploadid": uploadid, "rtype": 0,
-                "bdstoken": self.bdstoken, **self._common()}, timeout=TIMEOUT * 2)
+                "bdstoken": upload_token, **self._common()}, timeout=TIMEOUT * 2)
             created = self._check(self._json(resp, "/api/create"), "/api/create")
             receipt = self._completion_receipt(remote_path, created)
             phase = 'confirm'
