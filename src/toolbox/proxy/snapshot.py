@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes as w
+from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -20,6 +21,7 @@ import threading
 from . import launch_guard, settings, storage
 
 _LIMIT = 8 * 1024 * 1024
+_MAX_DIRECTORY_ENTRIES = 4096
 _MESSAGE = "代理运行快照保护或校验失败，已停止操作"
 _CLEANUP = "代理运行快照清理状态未确认，已阻止新的启动，请检查本次操作状态"
 _owned = {}
@@ -53,6 +55,9 @@ class _Native:
         pointer = ctypes.c_void_p
         pp = ctypes.POINTER(pointer)
         self._bind(self.k, "CreateFileW", [w.LPCWSTR, w.DWORD, w.DWORD, pointer, w.DWORD, w.DWORD, w.HANDLE], w.HANDLE)
+        self._bind(self.k, "CreateMutexW", [pointer, w.BOOL, w.LPCWSTR], w.HANDLE)
+        self._bind(self.k, "WaitForSingleObject", [w.HANDLE, w.DWORD], w.DWORD)
+        self._bind(self.k, "ReleaseMutex", [w.HANDLE], w.BOOL)
         self._bind(self.k, "CloseHandle", [w.HANDLE], w.BOOL)
         self._bind(self.k, "LocalFree", [pointer], pointer)
         self._bind(self.k, "GetCurrentProcess", [], w.HANDLE)
@@ -112,10 +117,10 @@ class _Native:
         finally:
             self.close(token)
 
-    def security(self, handle):
+    def security(self, handle, object_type=1):
         owner, acl, descriptor = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
         try:
-            if self.a.GetSecurityInfo(handle, 1, 5, ctypes.byref(owner), None,
+            if self.a.GetSecurityInfo(handle, object_type, 5, ctypes.byref(owner), None,
                                       ctypes.byref(acl), None, ctypes.byref(descriptor)):
                 raise SnapshotError()
             control, revision = w.WORD(), w.DWORD()
@@ -133,14 +138,45 @@ class _Native:
                     raise SnapshotError()
                 header = (ctypes.c_ubyte * 4).from_address(ace.value)
                 length = int.from_bytes(bytes(header[2:4]), "little")
+                access = 0x1f0001 if object_type == 6 else 0x1f01ff
                 if (header[0] or header[1] or not 16 <= length <= 1024
-                        or ctypes.c_uint32.from_address(ace.value + 4).value != 0x1f01ff):
+                        or ctypes.c_uint32.from_address(ace.value + 4).value != access):
                     raise SnapshotError()
                 principals.add(self._sid(ace.value + 8))
             if principals != {self.sid, "S-1-5-18"}:
                 raise SnapshotError()
         finally:
             self.free(descriptor)
+
+    def create_gate(self, root):
+        descriptor, handle = ctypes.c_void_p(), None
+        try:
+            sddl = f"O:{self.sid}D:P(A;;FA;;;{self.sid})(A;;FA;;;SY)"
+            if not self.a.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl, 1, ctypes.byref(descriptor), None):
+                raise SnapshotError()
+            name = "Global\\FMJJ.ProxySnapshot." + hashlib.sha256(
+                os.path.normcase(str(root)).encode("utf-8")).hexdigest()
+            attributes = _Security(ctypes.sizeof(_Security), descriptor.value, False)
+            handle = self.k.CreateMutexW(ctypes.byref(attributes), False, name)
+        finally:
+            try:
+                self.free(descriptor)
+            except Exception:
+                if handle is not None:
+                    self.close(handle)
+                raise
+        if handle is None:
+            raise SnapshotError()
+        try:
+            # CreateMutexW ignores the supplied ACL when the named object exists.
+            self.security(handle, object_type=6)
+            if self.k.WaitForSingleObject(handle, 0) not in (0, 0x80):
+                raise SnapshotError()
+            return handle
+        except Exception:
+            self.close(handle)
+            raise
 
     def open(self, path, access, share, *, new=False, attributes=None):
         handle = self.k.CreateFileW(str(path), access, share, attributes,
@@ -292,6 +328,66 @@ class _Snapshot:
                 raise SnapshotError(_CLEANUP, cleanup_incomplete=True) from None
 
 
+@contextmanager
+def _directory_gate(root):
+    native = _Native()
+    handle = native.create_gate(root)
+    try:
+        yield
+    finally:
+        try:
+            if not native.k.ReleaseMutex(handle):
+                raise SnapshotError(_CLEANUP, cleanup_incomplete=True)
+        finally:
+            native.close(handle)
+
+
+def _path_key(path):
+    return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
+def _check_runtime_inventory(root):
+    registered = {}
+    total_bytes = 0
+    for raw_path, item in list(_owned.items()):
+        try:
+            if type(item.size) is not int or not 0 < item.size <= _LIMIT:
+                raise SnapshotError(_CLEANUP, cleanup_incomplete=True)
+            item.verify()
+            total_bytes += item.size
+            if os.path.normcase(str(Path(raw_path).parent)) == os.path.normcase(str(root)):
+                key = _path_key(raw_path)
+                if key in registered:
+                    raise SnapshotError(_CLEANUP, cleanup_incomplete=True)
+                registered[key] = item
+        except Exception:
+            raise SnapshotError(_CLEANUP, cleanup_incomplete=True) from None
+    if len(registered) > 4 or total_bytes > 4 * _LIMIT:
+        raise SnapshotError(_CLEANUP, cleanup_incomplete=True)
+
+    seen = set()
+    try:
+        with os.scandir(root) as entries:
+            for index, entry in enumerate(entries, 1):
+                if index > _MAX_DIRECTORY_ENTRIES:
+                    raise SnapshotError(_CLEANUP, cleanup_incomplete=True)
+                name = entry.name.casefold()
+                if not name.startswith("runtime") or not name.endswith(".yaml"):
+                    continue
+                key = _path_key(Path(root) / entry.name)
+                item = registered.get(key)
+                if item is None:
+                    raise SnapshotError(_CLEANUP, cleanup_incomplete=True)
+                item.verify()
+                seen.add(key)
+    except SnapshotError:
+        raise
+    except Exception:
+        raise SnapshotError(_CLEANUP, cleanup_incomplete=True) from None
+    if seen != set(registered):
+        raise SnapshotError(_CLEANUP, cleanup_incomplete=True)
+
+
 def create(data: bytes) -> Path:
     """Create and retain a bounded private snapshot. Caller must release it."""
     global _blocked
@@ -305,15 +401,18 @@ def create(data: bytes) -> Path:
         try:
             root = storage.checked(settings.proxy_dir(), directory=True)
             root.mkdir(parents=True, exist_ok=True)
-            path = launch_guard.local_path(str(root / f"runtime-{secrets.token_hex(16)}.yaml"))
-            item = _Snapshot(path, data)
-            item.write(data)
-            _owned[str(path)] = item
-            return path
+            with _directory_gate(root):
+                _check_runtime_inventory(root)
+                path = launch_guard.local_path(str(root / f"runtime-{secrets.token_hex(16)}.yaml"))
+                item = _Snapshot(path, data)
+                item.write(data)
+                _owned[str(path)] = item
+                return path
         except BaseException as exc:
             if item is not None:
                 try:
                     item.close()
+                    _owned.pop(str(item.path), None)
                 except Exception:
                     _blocked = True
                     _owned[str(item.path)] = item
