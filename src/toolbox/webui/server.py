@@ -74,6 +74,7 @@ _STATIC = {
     "/shopping_export.js": ("shopping_export.js", "text/javascript; charset=utf-8"),
     "/video_comments.js": ("video_comments.js", "text/javascript; charset=utf-8"),
     "/douyin_emoji.js": ("douyin_emoji.js", "text/javascript; charset=utf-8"),
+    "/bili_resources.js": ("bili_resources.js", "text/javascript; charset=utf-8"),
     "/wechat_library.js": ("wechat_library.js", "text/javascript; charset=utf-8"),
     "/tcdoc_versions.js": ("tcdoc_versions.js", "text/javascript; charset=utf-8"),
     "/tcdoc_mapping.js": ("tcdoc_mapping.js", "text/javascript; charset=utf-8"),

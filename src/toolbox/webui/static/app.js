@@ -695,6 +695,16 @@
 
     function fileRow(kind, file) {
       var actions = [];
+      if (kind === 'comments' && file.name === 'comments.json') {
+        actions.push(h('button', {
+          class: 'btn mini', type: 'button',
+          onclick: function () {
+            window.openSavedCommentsResults({
+              h: h, post: post, toast: toast, watchJob: watchJob
+            }, file.rel);
+          }
+        }, '再次筛选'));
+      }
       if (file.is_image) {
         actions.push(h('button', {
           class: 'btn mini', type: 'button',
@@ -736,9 +746,16 @@
       var modeSel = h('select', { class: 'select' },
         h('option', { value: 'emote' }, '表情包'),
         h('option', { value: 'garb' }, '装扮'),
-        h('option', { value: 'up' }, '用户空间'));
+        h('option', { value: 'up' }, '用户空间'),
+        h('option', { value: 'room' }, '直播间资源'));
       var modeHost = h('div', { style: 'margin-top:8px' });
       var jobHost = h('div');
+
+      function renderRoom() {
+        modeHost.replaceChildren(window.createBiliRoomResources({
+          h: h, api: api, post: post, toast: toast, watchJob: watchJob
+        }));
+      }
 
       function jobRun(path, body, label) {
         post(path, body).then(function (result) {
@@ -860,6 +877,7 @@
 
       modeSel.addEventListener('change', function () {
         if (modeSel.value === 'emote') renderEmote();
+        else if (modeSel.value === 'room') renderRoom();
         else renderIdInput(modeSel.value);
       });
       renderEmote();
@@ -868,7 +886,7 @@
         h('div', { class: 'toolbar', style: 'margin-top:8px' },
           h('span', { class: 'muted small' }, '类型'), modeSel,
           h('span', { class: 'muted small' },
-            '需要 B站 登录；输出到「B站资源/表情包 | 装扮 | 空间资源」。')),
+            '按类型抓取与下载资源；直播间资源支持勾选并生成 ZIP。')),
         modeHost, jobHost);
     }
 

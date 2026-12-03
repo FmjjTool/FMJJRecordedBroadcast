@@ -475,6 +475,16 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     def start_comments_fetch(req):
         return artifacts.start_comments(dict(req.json or {}))
     server.post("/api/tools/artifacts/comments", start_comments_fetch)
+    server.post("/api/tools/artifacts/comments/saved/open",
+                lambda req: artifacts.open_saved_comments(req.json))
+    server.post("/api/tools/artifacts/comments/saved/query",
+                lambda req: artifacts.query_saved_comments(req.json))
+    server.post("/api/tools/artifacts/comments/saved/prepare",
+                lambda req: artifacts.prepare_saved_comments(req.json))
+    server.post("/api/tools/artifacts/comments/saved/export",
+                lambda req: artifacts.export_saved_comments(req.json))
+    server.post("/api/tools/artifacts/comments/saved/release",
+                lambda req: artifacts.release_saved_comments(req.json))
 
     def start_wechat_parse(req):
         return artifacts.start_wechat(dict(req.json or {}))
@@ -514,6 +524,31 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     def start_bili_up_download(req):
         return artifacts.start_bili_up_download(dict(req.json or {}))
     server.post("/api/tools/bili/up/download", start_bili_up_download)
+
+    def bili_room_params(req, allowed, integers=()):
+        if type(req.query) is not dict or set(req.query) - set(allowed):
+            raise ValueError("直播间资源查询字段无效")
+        values = {}
+        for key, entries in req.query.items():
+            if type(entries) is not list or len(entries) != 1 or type(entries[0]) is not str:
+                raise ValueError("直播间资源查询字段必须唯一")
+            value = entries[0]
+            if key in integers:
+                if not value.isascii() or not value.isdecimal() or len(value) > 10:
+                    raise ValueError("直播间资源查询序号无效")
+                value = int(value)
+            values[key] = value
+        return values
+
+    server.post("/api/tools/bili/room/fetch", lambda req: artifacts.bili_room_fetch(req.json))
+    server.get("/api/tools/bili/room/query", lambda req: artifacts.bili_room_query(
+        bili_room_params(req, {"collection_id", "revision", "page", "page_size"},
+                         {"revision", "page", "page_size"})))
+    server.post("/api/tools/bili/room/select", lambda req: artifacts.bili_room_select(req.json))
+    server.post("/api/tools/bili/room/clear", lambda req: artifacts.bili_room_clear(req.json))
+    server.get("/api/tools/bili/room/request-state", lambda req: artifacts.bili_room_request_state(
+        bili_room_params(req, {"request_id"})))
+    server.post("/api/tools/bili/room/download", lambda req: artifacts.start_bili_room_download(req.json))
 
     def douyin_emoji_params(req, allowed, integers=()):
         if type(req.query) is not dict or set(req.query) - set(allowed):

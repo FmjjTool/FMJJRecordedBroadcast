@@ -214,6 +214,190 @@ def live_master_info(uid: str) -> dict:
     return api_get("https://api.live.bilibili.com/live_user/v1/Master/info", {"uid": uid})
 
 
+def normalize_room_controlled(value: str) -> str:
+    """Web 直播间输入只接受数字与精确 HTTPS 房间链接，不解析短链。"""
+    import re
+    if type(value) is not str or not 1 <= len(value) <= 128:
+        raise ValueError("请填写数字直播间号或 HTTPS 直播间链接")
+    value = value.strip()
+    if re.fullmatch(r"[1-9][0-9]{0,17}", value):
+        return value
+    match = re.fullmatch(r"https://live[.]bilibili[.]com/([1-9][0-9]{0,17})/?", value)
+    if match:
+        return match.group(1)
+    raise ValueError("请填写数字直播间号或 HTTPS 直播间链接")
+
+
+def _room_document_controlled(url, *, budget, cookie="") -> dict:
+    """独立受控链；不走 api_get、设备票据、磁盘、缓存或默认客户端。"""
+    from toolbox import media_download_http as transport
+    result = transport.get_json(url, "bilibili", budget, cookie=cookie)
+    stack, count, strings = [(result, 0)], 0, 0
+    while stack:
+        value, depth = stack.pop()
+        count += 1
+        if count > 20000 or depth > 12:
+            raise ValueError("直播间响应结构超过安全上限")
+        if type(value) is dict:
+            if len(value) > 2000 or any(type(key) is not str or len(key) > 256 for key in value):
+                raise ValueError("直播间响应结构超过安全上限")
+            strings += sum(len(key) for key in value)
+            stack.extend((item, depth + 1) for item in value.values())
+        elif type(value) is list:
+            if len(value) > 2000:
+                raise ValueError("直播间响应列表超过安全上限")
+            stack.extend((item, depth + 1) for item in value)
+        elif type(value) is str:
+            if len(value) > 16384:
+                raise ValueError("直播间响应文本超过安全上限")
+            strings += len(value)
+        elif value is not None and type(value) not in (int, float, bool):
+            raise ValueError("直播间响应结构已变化")
+        if strings > 1024 * 1024:
+            raise ValueError("直播间响应文本超过安全上限")
+        if count % 128 == 0:
+            budget.check(effect=True)
+    if type(result.get("code")) is not int or result["code"] != 0:
+        raise ValueError("平台拒绝了本段直播间资源请求")
+    data = result.get("data")
+    if type(data) is not dict:
+        raise ValueError("直播间响应字段已变化")
+    budget.check(effect=True)
+    return data
+
+
+def collect_room_controlled(room_id: str, *, budget, cookie="") -> dict:
+    """有界四接口房间清单；公共图片匿名，表情失败独立报告。"""
+    import re
+    import unicodedata
+    from toolbox import bili_assets
+    from toolbox import media_download_http as transport
+    room_id = normalize_room_controlled(room_id)
+    if (type(cookie) is not str or len(cookie) > 16384
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in cookie)):
+        raise ValueError("直播间账户状态不可安全使用")
+    try:
+        cookie.encode("latin-1")
+    except UnicodeError:
+        raise ValueError("直播间账户状态不可安全使用") from None
+
+    def ident(value):
+        if type(value) is int and value > 0:
+            value = str(value)
+        if type(value) is not str or not re.fullmatch(r"[1-9][0-9]{0,17}", value):
+            raise ValueError("直播间来源标识已变化")
+        return value
+
+    def node(value):
+        if type(value) is not dict:
+            raise ValueError("直播间响应字段已变化")
+        return value
+
+    def text(value, default=""):
+        if value is None:
+            return default
+        if type(value) is not str or len(value) > 1024:
+            raise ValueError("直播间资源名称已变化")
+        return "".join(ch for ch in value if not unicodedata.category(ch).startswith("C"))[:120] or default
+
+    def image(value):
+        if not value:
+            return ""
+        if type(value) is not str or len(value) > 4096:
+            raise ValueError("直播间资源地址已变化")
+        if value.startswith("http://"):
+            value = "https://" + value[7:]
+        transport.target(value, "bilibili")
+        return value
+
+    def get(path, params, *, auth="", app=False):
+        budget.check(effect=True)
+        if app:
+            params = wbi.sign_app(params)
+        return _room_document_controlled("https://api.live.bilibili.com" + path + "?"
+            + urllib.parse.urlencode(params), budget=budget, cookie=auth)
+
+    def critical(error):
+        return isinstance(error, transport.MediaDownloadError) and error.code in {
+            "cancelled", "timeout", "checkpoint", "budget"}
+
+    room = get("/room/v1/Room/get_info", {"room_id": room_id})
+    canonical, uid = ident(room.get("room_id")), ident(room.get("uid"))
+    notes, public_state = [], "ok"
+    name = text(room.get("title"))
+    images = {"封面": image(room.get("user_cover")), "关键帧": image(room.get("keyframe")),
+              "网页端背景图": image(room.get("background"))}
+    try:
+        app = get("/xlive/app-room/v1/index/getInfoByRoom",
+                  {"room_id": canonical, "platform": "android", "device": "android"}, app=True)
+        info = node(app.get("room_info"))
+        # If the server supplies identifiers, it must describe this same room.
+        if "room_id" in info and ident(info["room_id"]) != canonical:
+            raise ValueError("直播间来源不一致")
+        anchor = node(node(app.get("anchor_info")).get("base_info"))
+        if "uid" in anchor and ident(anchor["uid"]) != uid:
+            raise ValueError("直播间主播来源不一致")
+        name = text(anchor.get("uname")) or name
+        images = {"主播头像": image(anchor.get("face")), "封面": image(info.get("cover")),
+                  "网页端背景图": image(info.get("background")),
+                  "App端背景图": image(info.get("app_background")), "关键帧": image(info.get("keyframe"))}
+    except Exception as error:
+        if critical(error):
+            raise
+        public_state = "partial"
+        notes.append("App端房间信息未完成，已使用网页端公共图片")
+        try:
+            master = node(get("/live_user/v1/Master/info", {"uid": uid}).get("info"))
+            if "uid" in master and ident(master["uid"]) != uid:
+                raise ValueError("直播间主播来源不一致")
+            name = text(master.get("uname")) or name
+            images = {"主播头像": image(master.get("face")), **images}
+        except Exception as error:
+            if critical(error):
+                raise
+            notes.append("主播资料未完成，公共房间图片仍可使用")
+    packages = []
+    emotes_state = "auth_required" if not cookie else "error"
+    if cookie:
+        try:
+            data = get("/xlive/web-ucenter/v2/emoticon/GetEmoticons",
+                       {"platform": "pc", "room_id": canonical}, auth=cookie)
+            rows = data.get("data")
+            if type(rows) is not list or len(rows) > 100:
+                raise ValueError("直播间表情分组结构已变化")
+            count = 0
+            for package in rows:
+                package = node(package)
+                emotes = package.get("emoticons")
+                if type(emotes) is not list or len(emotes) > 2000:
+                    raise ValueError("直播间表情结构已变化")
+                count += len(emotes)
+                if count > 2000:
+                    raise ValueError("直播间表情超过安全上限")
+                entries = []
+                for entry in emotes:
+                    budget.check(effect=True)
+                    entry = node(entry)
+                    url = image(entry.get("url"))
+                    if not url:
+                        raise ValueError("直播间表情缺少资源地址")
+                    entries.append({"emoji": text(entry.get("emoji"), "表情"), "url": url})
+                packages.append({"pkg_name": text(package.get("pkg_name"), "房间表情"), "emoticons": entries})
+            emotes_state = "ok" if count else "empty"
+        except Exception as error:
+            if critical(error):
+                raise
+            packages = []
+            notes.append("直播间表情获取失败，公共图片仍可使用")
+    elif not cookie:
+        notes.append("当前无可用账户状态，仅抓取公共图片；表情尚未抓取")
+    result = bili_assets.room_files(canonical, name, images, packages, notes)
+    if not result["preview_urls"] and public_state == "ok":
+        public_state = "empty"
+    result.update({"room_id": canonical, "segments": {"public": public_state, "emotes": emotes_state}})
+    return result
+
+
 # ==================== 空间 ====================
 
 def user_card(mid: str) -> dict:

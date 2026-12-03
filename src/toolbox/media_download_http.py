@@ -43,6 +43,10 @@ _REFERERS = {
 _ROUTES = {
     ('bilibili', 'api.bilibili.com', '/x/web-interface/view'),
     ('bilibili', 'api.bilibili.com', '/x/player/playurl'),
+    ('bilibili', 'api.live.bilibili.com', '/room/v1/Room/get_info'),
+    ('bilibili', 'api.live.bilibili.com', '/xlive/app-room/v1/index/getInfoByRoom'),
+    ('bilibili', 'api.live.bilibili.com', '/live_user/v1/Master/info'),
+    ('bilibili', 'api.live.bilibili.com', '/xlive/web-ucenter/v2/emoticon/GetEmoticons'),
     ('weibo', 'm.weibo.cn', '/api/statuses/show'),
     ('douyin', 'webcast.amemv.com', '/webcast/room/reflow/info/'),
     ('douyin', 'live.douyin.com', '/webcast/room/web/enter/'),
@@ -52,6 +56,7 @@ _EMOJI_AUTH_ROUTES = {
     ('live.douyin.com', '/webcast/room/web/enter/'),
     ('live.douyin.com', '/webcast/privilege/subscribe/info/'),
 }
+_BILI_ROOM_AUTH_ROUTE = ('api.live.bilibili.com', '/xlive/web-ucenter/v2/emoticon/GetEmoticons')
 _EMOJI_PAGE = re.compile(r'/[1-9][0-9]{7,21}\Z')
 
 
@@ -250,6 +255,9 @@ def open_response(url, platform, budget, *, api=False, cookie='', page=False):
     host, path = target(url, platform, api=api, page=page)
     if cookie and platform == 'douyin' and (host, urlsplit(url).path) not in _EMOJI_AUTH_ROUTES:
         raise MediaDownloadError('identity', '该表情端点不接受身份信息')
+    if (cookie and platform == 'bilibili' and host == 'api.live.bilibili.com'
+            and (host, urlsplit(url).path) != _BILI_ROOM_AUTH_ROUTE):
+        raise MediaDownloadError('identity', '该B站端点不接受身份信息')
     headers = _headers(platform, cookie, api=api)
     with _slot(_TRANSFERS, budget):
         for hop in range(MAX_REDIRECTS+1):

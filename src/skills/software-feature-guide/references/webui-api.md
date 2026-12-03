@@ -66,7 +66,7 @@
 下表由当前 app.py 的路由注册静态整理，并补充了服务端直接处理的认证路由和循环注册的动态路由。app.py 后续增删接口时，应在同一提交中更新本节。
 
 <!-- ROUTE_INDEX_START -->
-当前索引包含 356 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。
+当前索引包含 367 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。
 
 ### 账号配置（account-config）
 
@@ -467,6 +467,11 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 | --- | --- |
 | GET | /api/tools/artifacts |
 | POST | /api/tools/artifacts/comments |
+| POST | /api/tools/artifacts/comments/saved/export |
+| POST | /api/tools/artifacts/comments/saved/open |
+| POST | /api/tools/artifacts/comments/saved/prepare |
+| POST | /api/tools/artifacts/comments/saved/query |
+| POST | /api/tools/artifacts/comments/saved/release |
 | GET | /api/tools/artifacts/file |
 | GET | /api/tools/artifacts/preview |
 | POST | /api/tools/artifacts/wechat |
@@ -476,6 +481,12 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 | POST | /api/tools/bili/emote/download |
 | POST | /api/tools/bili/emote/search |
 | POST | /api/tools/bili/garb/download |
+| POST | /api/tools/bili/room/clear |
+| POST | /api/tools/bili/room/download |
+| POST | /api/tools/bili/room/fetch |
+| GET | /api/tools/bili/room/query |
+| GET | /api/tools/bili/room/request-state |
+| POST | /api/tools/bili/room/select |
 | POST | /api/tools/bili/up/download |
 | GET | /api/tools/calendar/day |
 | GET | /api/tools/calendar/days |
@@ -669,3 +680,15 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 - fetch 创建或按 collection_id / revision 追加服务端内存结果；query 只读分页，select 按不透明 item_ids 或 all / none 更新选择，clear 按结果版本清空。query 的 revision / page / page_size 只接受唯一十进制参数；所有入口拒绝未知字段和不匹配版本。结果地址、身份与路径不返回浏览器。
 - download 只接受 collection_id、revision、request_id，先登记请求再提交固定 douyin_emoji_download 任务；重复同一请求只返回原回执。未知提交不自动重放，request-state 只读核对原请求。worker 返回尚不代表最终成功，必须通过可信 Job 的 active / done / error / cancelled 再判终态；状态无法核实保持 pending / unknown。
 - 每次最多 300 项、原图 64 MiB、ZIP 65 MiB，PNG / JPEG / GIF / WebP 全帧受控检查；原生 ZIP 回执经任务下载通道验证。此限额与合作期限不是 OS 硬磁盘配额或原生 I/O 硬抢占，也不代表真实平台与完整应用验收完成。
+
+### 已保存评论复用
+
+- 五条 saved POST 路由分别接 open / query / prepare / export / release。open 只接受标准平台视频目录的 comments.json 相对路径，服务端持有源身份、摘要与不透明 dataset / row_id；不接受客户端原评论或任意输出路径。query 先筛选、整集排序再分页，返回 export_owner.state（idle / active / unknown）与原 Job 标识。
+- prepare 只接受 dataset、row_ids、formats，返回 60 秒单次 intent；export 只接受 intent，先消费再提交 comments_reexport，未知提交不会重放。只有可信 Job 的 active=false 且终态明确时才释放已排队快照，公开任务回调与手动确认不能代替 owner 核对。release 释放窗口引用，活动或未知快照继续计费。
+- 2 MiB / 2000 条源、4 数据集 / 32 MiB / 10 分钟；输出只在新 Job workspace，最多两个文件 / 合计 4 MiB，JSON/TXT 均受最终隐私门禁。仅复用已保存子集，首次完整内存集与 PNG 再导出未接。
+
+### B站直播间资源
+
+- 六条 room 路由分别接 fetch / query / select / clear / download / request-state。fetch 只接受数字房间或精确 HTTPS 链接；query、request-state 拒绝重复和未知参数，分页与 revision 只接受严格十进制。全部资源地址、身份与冻结选择由 owner 持有。
+- download 只接受 collection_id、revision、request_id，登记后提交 bili_room_download；同绑定请求返回原回执，未知请求不自动重放。query / select / clear 绑定服务端结果，替换与清空须核对原下载真正终态。公共资源匿名、表情独立使用统一账户，分段失败不冒作全成功。
+- 最多 8 组 / 2005 项 / 8 MiB / 15 分钟；下载最多 300 项、原图 64 MiB、ZIP 65 MiB。复用受控 HTTPS、图片 worker、原生写入回执与持柄任务下载。公开 DTO 在字段与最终序列化两门保持身份和值一致，变化即拒绝；这些限制不是 OS 硬配额或原生 I/O 硬抢占，未代表真实平台或完整应用验收。

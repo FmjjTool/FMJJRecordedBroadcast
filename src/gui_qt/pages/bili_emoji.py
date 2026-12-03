@@ -19,6 +19,7 @@ from bili import api
 from bili.links import parse_link
 from bili.download import DownloadTask
 from toolbox.config_manager import get_export_dir
+from toolbox.bili_assets import room_files
 from toolbox.image_fetch import fetch_thumbnail
 from toolbox.memory_cache import ByteLRU
 from gui_qt import table_sort
@@ -597,30 +598,7 @@ class BiliEmojiPage(BasePage):
                     })
                 except api.BiliApiError:
                     notes.append("房间信息获取失败")
-            base = api.sanitize(f"{name}直播间" if name else f"直播间{rid}")
-            seen = set()
-            image_preview_urls = []
-            for label, u in images.items():
-                if u and u not in seen:
-                    seen.add(u)
-                    files.append({"path": f"{base}/{label}", "url": u})
-                    image_preview_urls.append(u)
-            # 表情目录：{主播名}直播间/{包名}/{表情名}
-            # 专属包（UP主大表情等）排前，通用表情置底——一眼看到直播间专属大表情
-            ordered = sorted(pkgs, key=lambda p: (p.get("pkg_name") == "通用表情",))
-            for pkg in ordered:
-                pkg_dir = api.sanitize(pkg.get("pkg_name", "房间表情"))
-                for e in pkg.get("emoticons", []) or []:
-                    u = e.get("url", "")
-                    if u and u not in seen:
-                        seen.add(u)
-                        files.append({"path": f"{base}/{pkg_dir}/{api.sanitize(e.get('emoji', '表情'))}",
-                                      "url": u})
-            if pkgs:
-                parts = [f"{p.get('pkg_name', '?')}({len(p.get('emoticons') or [])})" for p in ordered]
-                notes.append("表情包：" + "、".join(parts) + "（专属在前，通用在后）")
-            return {"title": f"直播间{rid}", "files": files, "notes": notes,
-                    "preview_urls": image_preview_urls}
+            return room_files(rid, name, images, pkgs, notes)
 
         def done(result, err):
             if err:

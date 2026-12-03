@@ -244,3 +244,31 @@ def space_files(card: dict, appinfo: dict, emotes: list) -> list[dict]:
                 or "收藏集")
             files.append({"path": f"收藏集封面/{title}", "url": row["cover"]})
     return [item for item in files if item["url"]]
+
+
+def room_files(room_id: str, name: str, images: dict, packages: list,
+               notes: list | None = None) -> dict:
+    """直播间纯映射；取数与下载仍由各端既有 owner 负责。"""
+    files, preview, seen = [], [], set()
+    notes = list(notes or [])
+    base = sanitize(f"{name}直播间" if name else f"直播间{room_id}")
+    for label, url in images.items():
+        if url and url not in seen:
+            seen.add(url)
+            files.append({"path": f"{base}/{label}", "url": url})
+            preview.append(url)
+    ordered = sorted(packages, key=lambda package: (package.get("pkg_name") == "通用表情",))
+    for package in ordered:
+        directory = sanitize(package.get("pkg_name", "房间表情"))
+        for emote in package.get("emoticons", []) or []:
+            url = emote.get("url", "")
+            if url and url not in seen:
+                seen.add(url)
+                files.append({"path": f"{base}/{directory}/{sanitize(emote.get('emoji', '表情'))}",
+                              "url": url})
+    if packages:
+        parts = [f"{package.get('pkg_name', '?')}({len(package.get('emoticons') or [])})"
+                 for package in ordered]
+        notes.append("表情包：" + "、".join(parts) + "（专属在前，通用在后）")
+    return {"title": f"直播间{room_id}", "files": files, "notes": notes,
+            "preview_urls": preview}

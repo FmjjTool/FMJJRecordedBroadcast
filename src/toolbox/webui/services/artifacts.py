@@ -8,10 +8,14 @@ from toolbox import webui_artifacts
 
 
 class ArtifactService:
-    def __init__(self, jobs=None, *, emoji_workflow=None):
+    def __init__(self, jobs=None, *, emoji_workflow=None, bili_room_workflow=None):
         from toolbox.douyin_emoji_workflow import DouyinEmojiWorkflow
+        from toolbox.bili_room_workflow import BiliRoomWorkflow
+        from toolbox.comments_result_operations import CommentsResultOperations
         self.jobs = jobs
         self.emoji_workflow = emoji_workflow or DouyinEmojiWorkflow(job_probe=self._emoji_job_state)
+        self.bili_room_workflow = bili_room_workflow or BiliRoomWorkflow(job_probe=self._emoji_job_state)
+        self._comments_results = CommentsResultOperations(job_probe=self._comments_job_state)
 
     def _emoji_job_state(self, job_id):
         job = self.jobs.get(job_id) if self.jobs is not None else None
@@ -21,7 +25,77 @@ class ArtifactService:
         return {'state': value.get('status'), 'active': bool(job.active)}
 
     def close(self):
-        self.emoji_workflow.close()
+        try:
+            self.emoji_workflow.close()
+        finally:
+            try:
+                self.bili_room_workflow.close()
+            finally:
+                self._comments_results.close()
+
+    def _comments_job_state(self, job_id):
+        job = self.jobs.get(job_id) if self.jobs is not None else None
+        if job is None:
+            return None
+        # Job stages its final receipt and completion event under this lock.
+        # Capture both observations together, including final gate failures.
+        with job._state_lock:
+            value = job.public()
+            return {"state": value.get("status"), "active": job.active}
+
+
+    def open_saved_comments(self, payload):
+        return self._comments_results.open_saved(payload)
+
+
+    def query_saved_comments(self, payload):
+        return self._comments_results.query(payload)
+
+
+    def prepare_saved_comments(self, payload):
+        return self._comments_results.prepare_export(payload)
+
+
+    def release_saved_comments(self, payload):
+        return self._comments_results.release(payload)
+
+
+    def export_saved_comments(self, payload):
+        if self.jobs is None:
+            raise ValueError("任务服务不可用")
+        from toolbox.export_output import ExportOutputs
+        from toolbox.webui.errors import ApiError
+        from toolbox.webui.jobs import JobManager
+        submit_method = self.jobs.submit
+        trusted_submit = (type(self.jobs) is JobManager
+                          and getattr(submit_method, "__func__", None) is JobManager.submit)
+
+        def worker(task, ticket):
+            output = None
+            try:
+                task.checkpoint()
+                output = ExportOutputs(
+                    [task.workspace], workspace=task.workspace,
+                    open_output=task.open_output, checkpoint=task.checkpoint,
+                    is_cancelled=lambda: bool(task.cancel_requested),
+                    max_total_bytes=4 * 1024 * 1024, max_entries=2,
+                    max_file_bytes=2 * 1024 * 1024)
+                result = self._comments_results.export(
+                    ticket, output=output, add_file=task.add_file)
+                output.finish()
+                return result
+            except BaseException:
+                if output is not None:
+                    output.cleanup_owned()
+                raise
+
+        def enqueue(ticket):
+            return submit_method("comments_reexport", lambda task: worker(task, ticket)).id
+
+        return self._comments_results.queue_export(
+            payload, enqueue,
+            known_rejected=lambda error: trusted_submit and type(error) is ApiError)
+
 
     def kinds(self) -> list[dict]:
         return webui_artifacts.kind_names()
@@ -140,6 +214,33 @@ class ArtifactService:
                 on_log=task.log,
                 is_cancelled=lambda: bool(task.cancel_requested)))
         return {"job": job.id}
+
+    def bili_room_fetch(self, payload: dict) -> dict:
+        return self.bili_room_workflow.fetch(payload)
+
+
+    def bili_room_query(self, payload: dict) -> dict:
+        return self.bili_room_workflow.query(payload)
+
+
+    def bili_room_select(self, payload: dict) -> dict:
+        return self.bili_room_workflow.select(payload)
+
+
+    def bili_room_clear(self, payload: dict) -> dict:
+        return self.bili_room_workflow.clear(payload)
+
+
+    def bili_room_request_state(self, payload: dict) -> dict:
+        return self.bili_room_workflow.request_state(payload)
+
+
+    def start_bili_room_download(self, payload: dict) -> dict:
+        if self.jobs is None:
+            raise ValueError("任务服务不可用")
+        return self.bili_room_workflow.start_download(payload,
+            submit=lambda worker: self.jobs.submit("bili_room_download", worker).id)
+
 
     def douyin_emoji_fetch(self, payload: dict) -> dict:
         from toolbox import webui_collect_tools
