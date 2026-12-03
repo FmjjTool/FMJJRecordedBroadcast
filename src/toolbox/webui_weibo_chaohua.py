@@ -68,7 +68,7 @@ def analysis(topic_id: str) -> dict:
         "topic": {
             "topic_id": topic.get("topic_id") or topic_id,
             "nick": topic.get("nick") or topic_id,
-            "desc": str(topic.get("desc") or "")[:200],
+            "desc": _output_text(str(topic.get("desc") or ""))[:200],
             "url": _page_url(topic.get("url")),
         },
         "total_posts": result.get("total_posts") or 0,
@@ -102,7 +102,7 @@ def analysis(topic_id: str) -> dict:
         "top_posts": [{
             "author": row.get("author") or "-",
             "dt": row.get("dt") or "-",
-            "text": str(row.get("text") or "")[:120],
+            "text": _output_text(str(row.get("text") or ""))[:120],
             "likes": row.get("last_likes"),
             "comments": row.get("last_comments"),
             "reposts": row.get("last_reposts"),
@@ -111,7 +111,7 @@ def analysis(topic_id: str) -> dict:
         "growth": [{
             "author": row.get("author") or "-",
             "dt": row.get("dt") or "-",
-            "text": str(row.get("text") or "")[:120],
+            "text": _output_text(str(row.get("text") or ""))[:120],
             "min_likes": row.get("min_likes"),
             "max_likes": row.get("max_likes"),
             "captures": row.get("captures"),
@@ -293,7 +293,7 @@ def _result_request(payload, allowed):
 def _post_dto(row, full=False):
     result = {key: value for key, value in row.items() if key != "id"}
     if not full:
-        result["text"] = row["text"][:2000]
+        result["text"] = _output_text(row["text"])[:2000]
     result["text_truncated"] = not full and len(row["text"]) > 2000
     result["text_length"] = len(row["text"])
     return result

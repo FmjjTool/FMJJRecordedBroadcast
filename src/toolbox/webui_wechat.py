@@ -4,9 +4,12 @@ from __future__ import annotations
 
 from copy import deepcopy
 from datetime import date
+import json
+import math
 import re
 
 from toolbox.wechat_store import ACCOUNT_SORTS, ARTICLE_SORTS, STATUS_LABELS, article_id
+from .output_privacy import clean_text, json_bytes, public_payload
 
 
 class WebWechatError(ValueError):
@@ -60,8 +63,72 @@ FIELDS = {
 }
 
 
+def _public_text(value):
+    try:
+        cleaned = clean_text(value)
+        if type(cleaned) is not str or json.loads(json_bytes(cleaned)) != cleaned:
+            raise ValueError
+        return cleaned
+    except Exception:
+        raise ValueError() from None
+
+
+def _public_response(value):
+    try:
+        result = json.loads(json_bytes(public_payload(value)))
+        if type(result) is not dict:
+            raise ValueError
+        return result
+    except Exception:
+        raise ValueError() from None
+
+
+def _public_log(consumer):
+    if consumer is None:
+        return None
+
+    def log(message):
+        try:
+            text = _public_text(message)
+            if len(text.encode("utf-8")) > 16 * 1024:
+                return
+            output = _public_response({"message": text})
+            final = output["message"]
+            if type(final) is not str or final != text:
+                return
+        except Exception:
+            return
+        consumer(final)
+    return log
+
+
+def _public_progress(consumer):
+    if consumer is None:
+        return None
+
+    def progress(done, total, message):
+        try:
+            if (type(done) not in (int, float) or type(total) not in (int, float)
+                    or type(done) is float and not math.isfinite(done)
+                    or type(total) is float and not math.isfinite(total)):
+                return
+            text = _public_text(message)
+            if len(text.encode("utf-8")) > 16 * 1024:
+                return
+            output = _public_response({"done": done, "total": total, "text": text})
+            values = output["done"], output["total"], output["text"]
+            if (type(values[0]) is not type(done) or values[0] != done
+                    or type(values[1]) is not type(total) or values[1] != total
+                    or type(values[2]) is not str or values[2] != text):
+                return
+        except Exception:
+            return
+        consumer(*values)
+    return progress
+
+
 def schema() -> dict:
-    return {"groups": deepcopy(FIELDS), "statuses": dict(STATUS_LABELS)}
+    return _public_response({"groups": deepcopy(FIELDS), "statuses": dict(STATUS_LABELS)})
 
 
 def normalize(group: str, payload: dict | None = None) -> dict:
@@ -125,16 +192,16 @@ def safe_message(value, fallback: str = "操作失败，请稍后重试") -> str
     """Web 可见错误与任务日志不携带外部异常、会话参数或本机路径。"""
     text = str(value or "")
     if "需要登录" in text or "未登录" in text or "登录已失效" in text:
-        return "需要登录"
+        return _public_text("需要登录")
     if re.search(r"(?:[A-Za-z]:[\\/]|\\\\|/(?:[A-Za-z0-9_.-]+/)+|https?://|cookie|token|secret|authorization|pass_ticket|[?&](?:key|uin|ticket)=)", text, re.I):
-        return fallback
+        return _public_text(fallback)
     if len(text) > 160 or not text.strip():
-        return fallback
-    return text.strip()
+        return _public_text(fallback)
+    return _public_text(text.strip())
 
 
 def _text(value, limit=1000) -> str:
-    return str(value or "")[:limit]
+    return _public_text(str(value or ""))[:limit]
 
 
 def _account(item: dict) -> dict:
@@ -160,18 +227,18 @@ def _article(item: dict) -> dict:
 
 def list_accounts(payload=None) -> dict:
     result = _library().list_accounts(**normalize("accounts", payload))
-    return {"items": [_account(item) for item in result.get("items", [])],
-            "total": int(result.get("total") or 0)}
+    return _public_response({"items": [_account(item) for item in result.get("items", [])],
+            "total": int(result.get("total") or 0)})
 
 
 def list_articles(payload=None) -> dict:
     result = _library().list_articles(**normalize("articles", payload))
-    return {"items": [_article(item) for item in result.get("items", [])],
-            "total": int(result.get("total") or 0)}
+    return _public_response({"items": [_article(item) for item in result.get("items", [])],
+            "total": int(result.get("total") or 0)})
 
 
 def save_account(payload=None) -> dict:
-    return _account(_library().save_account(**normalize("account", payload)))
+    return _public_response(_account(_library().save_account(**normalize("account", payload))))
 
 
 def index_csv(payload=None) -> bytes:
@@ -181,7 +248,8 @@ def index_csv(payload=None) -> bytes:
 def run(action: str, payload: dict, *, on_progress, on_log, is_cancelled) -> dict:
     args = normalize(action, payload)
     library = _library()
-    callbacks = {"on_progress": on_progress, "on_log": on_log, "is_cancelled": is_cancelled}
+    callbacks = {"on_progress": _public_progress(on_progress), "on_log": _public_log(on_log),
+                 "is_cancelled": is_cancelled}
     if action == "collect":
         result = library.collect_links(**args, **callbacks)
     elif action == "sync":
@@ -192,5 +260,5 @@ def run(action: str, payload: dict, *, on_progress, on_log, is_cancelled) -> dic
         result = library.retry_failed(**args, out_dir=library.current_export_dir(), **callbacks)
     else:
         raise ValueError("不支持的操作")
-    return {"ok": int(result.get("ok") or 0), "failed": int(result.get("failed") or 0),
-            "summary": safe_message(result.get("summary"), "任务完成")}
+    return _public_response({"ok": int(result.get("ok") or 0), "failed": int(result.get("failed") or 0),
+            "summary": safe_message(result.get("summary"), "任务完成")})

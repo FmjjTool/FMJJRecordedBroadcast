@@ -45,6 +45,45 @@ def _public_output(value):
         raise ValueError() from None
 
 
+def _public_receipt(value):
+    def controls(receipt):
+        if (type(receipt) is not dict or len(receipt) > 32
+                or any(type(key) is not str for key in receipt)):
+            raise ValueError()
+        fields = ('version', 'scope', 'mode', 'status', 'requested', 'saved',
+                  'failed', 'needs_review', 'cancelled')
+        header = tuple(receipt[key] for key in fields)
+        if (type(header[0]) is not int or header[0] != 1
+                or any(type(item) is not str for item in header[1:4])
+                or any(type(item) is not int for item in header[4:])
+                or not 1 <= header[4] <= 7
+                or any(not 0 <= item <= header[4] for item in header[5:])):
+            raise ValueError()
+        rows = receipt['results']
+        if type(rows) is not list or len(rows) != header[4]:
+            raise ValueError()
+        detail = []
+        for row in rows:
+            if (type(row) is not dict or len(row) > 32
+                    or any(type(key) is not str for key in row)):
+                raise ValueError()
+            identity = tuple(row[key] for key in ('date', 'scope', 'status', 'verified'))
+            if (any(type(item) is not str for item in identity[:3])
+                    or type(identity[3]) is not bool):
+                raise ValueError()
+            detail.append(identity)
+        return header, tuple(detail)
+
+    try:
+        expected = controls(value)
+        output = _public_output(value)
+        if controls(output) != expected:
+            raise ValueError()
+        return output
+    except Exception:
+        raise ValueError() from None
+
+
 def overview(query):
     if type(query) is not dict or set(query)-{'scope'}:
         raise ValueError('统计查询格式无效')
@@ -78,12 +117,13 @@ class Reservation:
                 raise ValueError('本次统计任务已失效，请重新确认')
             self.started = True
         try:
-            return _execute(self.selected, on_log, is_cancelled)
+            result = _execute(self.selected, on_log, is_cancelled)
         finally:
             with self.lock:
                 if not self.closed:
                     self.closed = True
                     _RUN_LOCK.release()
+        return _public_receipt(result)
 
 
 def reserve(payload):
