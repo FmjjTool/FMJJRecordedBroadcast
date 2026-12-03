@@ -630,11 +630,7 @@ def _playwright_one(url: str, ua: str, cookie: str, count: int, log) -> tuple:
             p, headless=True,
             args=[
                 "--disable-blink-features=AutomationControlled",
-                "--disable-features=IsolateOrigins,site-per-process,AutomationControlled",
-                "--no-sandbox",
-                "--disable-web-security",
                 "--disable-dev-shm-usage",
-                "--window-size=1400,900",
             ])
         try:
             ctx = browser.new_context(
