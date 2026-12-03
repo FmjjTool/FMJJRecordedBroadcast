@@ -21,6 +21,7 @@ _ROUTES = {
     'bilibili': ('api.bilibili.com', '/x/web-interface/nav', 'https://www.bilibili.com/'),
     'acfun': ('www.acfun.cn', '/rest/pc-direct/user/personalInfo', 'https://www.acfun.cn/'),
     'weibo': ('m.weibo.cn', '/api/config', 'https://m.weibo.cn/'),
+    '5sing': ('5sservice.kugou.com', '/user/checkstatus', 'https://5sing.kugou.com/'),
 }
 
 
@@ -157,6 +158,9 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
                        ('content-type', 'content-encoding', 'content-length', 'transfer-encoding'))):
             raise _ProbeError('Invalid login response headers')
         response = wire.DownloadResponse(connection, raw, budget.stopped, budget.deadline)
+        if provider == '5sing' and (type(response.status_code) is not int
+                                    or 'content-range' in response.headers):
+            raise _ProbeError('Invalid login response status')
         if response.status_code == 401:
             raise _AuthRequired('Login required')
         if response.status_code != 200:
@@ -176,7 +180,25 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
         budget.check()
         return _json(bytes(content), budget)
     finally:
-        wire._close_transport(connection, raw)
+        if provider == '5sing':
+            failed = False
+            try:
+                stopped = getattr(connection, '_download_watch_stop', None)
+                if stopped is not None:
+                    stopped.set()
+            except Exception:
+                failed = True
+            for resource in (raw, connection):
+                if resource is not None:
+                    try:
+                        resource.close()
+                    except Exception:
+                        failed = True
+            if failed:
+                budget.revoked = True
+                raise _ProbeError('Login probe cleanup failed') from None
+        else:
+            wire._close_transport(connection, raw)
 
 
 def _name(value):
@@ -245,6 +267,32 @@ def _weibo_profile(payload, cookie, user_agent, budget):
     return {'ok': True, 'username': name}
 
 
+def _fivesing_profile(payload):
+    if type(payload.get('isLogin')) is not bool:
+        raise _ProbeError('Invalid login profile structure')
+    if payload['isLogin'] is False:
+        return {'ok': False, 'username': ''}
+    uid = payload.get('id')
+    if type(uid) is int:
+        uid = str(uid)
+    if (type(uid) is not str or not 0 < len(uid) <= 20 or uid[0] == '0'
+            or any(ch < '0' or ch > '9' for ch in uid)):
+        raise _ProbeError('Invalid login profile identity')
+    names = []
+    for key in ('NickName', 'nickName', 'nickname', 'UserName', 'userName',
+                'username', 'name'):
+        if key not in payload:
+            continue
+        value = payload[key]
+        if (type(value) is not str or len(value) > 256
+                or any(ord(ch) < 32 or 127 <= ord(ch) <= 159
+                       or 0xD800 <= ord(ch) <= 0xDFFF or ch in '\u2028\u2029'
+                       for ch in value)):
+            raise _ProbeError('Invalid login profile name')
+        names.append(value.strip())
+    return {'ok': True, 'username': next((name for name in names if name), '')}
+
+
 def _profile(provider, payload):
     field = 'code' if provider == 'bilibili' else 'result'
     code = payload.get(field)
@@ -284,7 +332,11 @@ def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
             or any(ord(ch) < 32 or ord(ch) >= 127 for ch in user_agent)
             or (cancelled is not None and not callable(cancelled))):
         return unknown
-    cookie = cookie.strip()
+    if provider == '5sing':
+        if ((cookie and not cookie.strip()) or any(ord(ch) > 126 for ch in cookie)):
+            return unknown
+    else:
+        cookie = cookie.strip()
     if not cookie:
         return {'ok': False, 'username': ''}
     try:
@@ -296,8 +348,11 @@ def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
     try:
         budget = _Budget(cancelled)
         payload = _exchange(provider, cookie, user_agent, budget)
-        result = (_weibo_profile(payload, cookie, user_agent, budget)
-                  if provider == 'weibo' else _profile(provider, payload))
+        if provider == '5sing':
+            result = _fivesing_profile(payload)
+        else:
+            result = (_weibo_profile(payload, cookie, user_agent, budget)
+                      if provider == 'weibo' else _profile(provider, payload))
         budget.check()
         return result
     except _AuthRequired:

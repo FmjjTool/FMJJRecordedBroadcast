@@ -40,7 +40,7 @@ def probe(platform: str) -> dict:
 
     # whoami 仅服务于 Cookie 管理弹窗的"状态展示/验证"——读已存储 Cookie，
     # 不受总开关限制（总开关只控制采集功能是否用 Cookie）
-    if platform == "douyin":
+    if platform in ("douyin", "5sing"):
         try:
             stored = auth.load_cookies()
             if type(stored) is not dict:
@@ -60,6 +60,8 @@ def verify(platform: str, cookie: str) -> dict:
     """用指定 Cookie 串验证登录态（不读存储；弹窗捕获中即时校验用）。"""
     if platform == "douyin":
         return _douyin(cookie)
+    if platform == "5sing":
+        return _fivesing(cookie)
     cookie = (cookie or "").strip()
     if not cookie:
         return {"ok": False, "username": ""}
@@ -788,36 +790,13 @@ def fivesing_identity(raw: str, *, transport=None, deadline: float | None = None
 
 
 def _five_checkstatus(cookie: str) -> dict | None:
-    """5sing 站内登录态接口（页面自己用的那个）。不可达返回 None。"""
-    import requests
+    """Read one fixed HTTPS identity route without changing authentication state."""
+    try:
+        from platforms.login_probe import verify_login
 
-    h = _headers(cookie)
-    h["Referer"] = "http://5sing.kugou.com/"
-    for url in ("http://service.5sing.kugou.com/user/checkstatus",
-                "https://5sservice.kugou.com/user/checkstatus"):
-        try:
-            d = requests.get(url, headers=h, timeout=12).json()
-        except Exception:
-            continue
-        if not isinstance(d, dict):
-            continue
-        if not d.get("isLogin"):
-            return {"ok": False, "username": ""}
-        nick = ""
-        for k in ("NickName", "nickName", "nickname", "UserName", "userName",
-                  "username", "name"):
-            v = d.get(k)
-            if isinstance(v, str) and v.strip():
-                nick = v.strip()
-                break
-        if not nick:
-            uid = d.get("UserId") or d.get("userid")
-            if uid:
-                nick = f"用户ID {uid}"
-        if not nick:
-            nick = _find_nick(d)  # 返回体可能把用户信息套在子对象里
-        return {"ok": True, "username": nick}
-    return None
+        return verify_login('5sing', cookie, user_agent=_headers(cookie)['User-Agent'])
+    except Exception:
+        return {"ok": None, "username": ""}
 
 
 def _fivesing(cookie: str) -> dict:
