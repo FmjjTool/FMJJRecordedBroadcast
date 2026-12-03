@@ -725,3 +725,13 @@ I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为�
 最终独测296/296、1686唯一断言（主完整矩阵1683，末clock替换仅加3条同步观测）、零harness/drift/意外audit拒绝；主report9ed2cce6…。原9项helper op参数重名错误在产品调用前发生，后继driver修工具后原矩阵通过，无产品RED或改源码。重叠roundtrip11/末clock15不重复相加。writer7案121断言、root输入→独立P0输出/host seal组合79断言均过；静态cb67081e无本批阻断。14源/776证据封存56c1ae5d4e4edc0b6adf7bed29b187b7fbe87e508b434948b72869393bbeea5b，12依赖未变，旧P0/P1/P2-A未虚称重跑。
 
 21:29:37直连fetch成功，main3bfc6de0、origin/main/基线733dc293，本地103/远端0；仅5路径自有内容正常本地提交，保留并行main/index/WIP，task仍[ ]。隔离虚构raw native/clock，无真实账户/数据/用户实例/业务网络，不push/构建/发布，_smoking长期保留。后继卷组逻辑reader仅设计，worker/transport/ABI/验证发布、DLL/发布者/硬抢占/OS额度和既列真实环境仍open；7z/volume/split继续拒绝，旧failed/idle/ZIP partial/native首错不改标，SEC-13整组未完成。
+
+## SEC-13 现行补齐：精确卷组逻辑读取器（2026-12-03）
+
+详见[本批专项](SEC-13_2026-12-01.md#2026-12-03-现行补齐精确卷组逻辑读取器)。仅新增L5 archive_volume_reader.py，借用exact sealed卷组、真实公开group.read/零长EOF、有界跨卷/正short、同helper锁内iterator推进、末clock撤销、自然N预算及本地close已实施并隔离验收；14依赖不变，不接worker/transport/ABI/7z/验证发布或UI，SEC-13仍[ ]。
+
+独测220/1931＋合成iterator slots32/389构成唯一252案2320断言，零harness/drift/意外audit，逐案线程join均过、最终测试进程0；10/97预检的bisect懒导入audit诊断不重复计数。tester在完整报告落盘后汇总被平台内容检查中断，root逐案只读核验并组装回执62e8f567…；无产品RED/修补。writer9/143与root三卷→独立P0/host seal组合74断言均过、重叠不相加，静态e4e8ef3d…无本批阻断。root首cleanup API误调用原run保留并仅修driver。
+
+最终源5c9a3641…248行，15源/441证据AST/无导入compile/副本封存54c5589948371a8a452c753279fc4bc318341857c30ffc56027524e16b8b111d；旧P0/P1/P2矩阵未重跑。构造M+2、每read4+3K，requested整次预扣不退，receipt仅历史、借用close不碰来源。实施前generator重入冲突经v3私有iterator解决，属设计非产品RED。
+
+本轮初直连超时/代理端口不可达/SSH publickey失败保留，22:41:27直连重试成功main36e228f3、origin/main/基线733dc293、本地111/远端0。仅4路径自有内容正常hooks本地提交，保留并行main/index/WIP和日报他人段，task仍[ ]。不push/构建/发布/真实数据/用户实例操作，全部_smoking留证不清理。可信worker/双向session/SDK ABI/完整验证发布、输入空目录类型与owner快照接线、DLL/发布者/硬抢占/OS额度及既列真实环境仍open；7z/volume/split继续拒绝，旧failed/idle/ZIP partial/native首错不改标。
