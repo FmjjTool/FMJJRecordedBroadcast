@@ -99,6 +99,10 @@ def _video_cover(path: str, cell: int) -> Image.Image | None:
     try:
         source, expected = _checked_local_file(
             path, _MAX_VIDEO_BYTES, "媒体视频超过安全大小限制")
+        source = os.path.abspath(source)
+        if (_checked_local_file(source, _MAX_VIDEO_BYTES,
+                                "媒体视频超过安全大小限制")[1] != expected):
+            return None
     except OSError:
         return None
     try:
@@ -119,7 +123,8 @@ def _video_cover(path: str, cell: int) -> Image.Image | None:
     except OSError:
         return None
     args_base = ["-hide_banner", "-loglevel", "error", "-nostdin",
-                 "-y", "-ss", "1", "-i", source, "-frames:v", "1",
+                 "-y", "-ss", "1", "-protocol_whitelist",
+                 "file,pipe,fd", "-i", source, "-frames:v", "1",
                  "-vf", f"scale={cell}:{cell}:force_original_aspect_ratio=increase,"
                         f"crop={cell}:{cell}",
                  "-f", "image2", "-c:v", "mjpeg", "-"]

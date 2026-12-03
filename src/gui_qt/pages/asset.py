@@ -1119,12 +1119,8 @@ class AssetPage(BasePage):
 
         def load():
             try:
-                from PIL import Image
-                img = Image.open(path).convert("RGB")
-                img.thumbnail((w, h), Image.LANCZOS)
-                buf = io.BytesIO()
-                img.save(buf, format="PNG")
-                return buf.getvalue()
+                from toolbox.asset_preview import extract_image_preview_frame
+                return extract_image_preview_frame(path)
             except Exception:
                 return None
 
