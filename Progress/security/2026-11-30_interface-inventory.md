@@ -676,3 +676,14 @@ I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为�
 - root固定源用原driver验证None：128/128、1283断言与211/211、3490断言，均全绿无漂移。独测receipt616f0410…、静态review e1a71311…（未跑测试）；源1f0b986c…，根acceptance33984c3b…冻结10源/792证据、AST/无导入compile及精确副本。首封存schema假设错误在写入前止，后继按原逐案checks核验，没有改测试/报告。
 - 本批18:07:43直连reset、三候选代理端口不可达、已告知后SSH443认证失败，远端本次未验证；77/0仅缓存，依用户“本地是最新”继续本地提交4路径，保留并行main/index/WIP，task仍[ ]。不push/构建/发布/真实数据/用户实例操作，证据_smoking长期保留。
 - 后继volume-group/精确卷验证发布、worker/transport/输入/ABI、完整DLL/发布者认证、硬抢占/OS额度/未知Popen与既列真实环境/完整各端/其它OS仍open；7z/volume/split仍拒绝，旧failed/idle/ZIP partial/native首错不改标。
+
+## SEC-13 现行补齐：成员式归档 scratch 卷组（2026-12-03）
+
+详见[本批专项](SEC-13_2026-12-01.md#2026-12-03-现行补齐成员式归档-scratch-卷组)。仅新增L5 archive_volume_output.py；P0/P1-A及sevenzip门禁不改，未接worker/transport/输入/SDK/7z/发布或UI/Web，SEC-13仍[ ]。
+
+- group独占首开末关live anchor、逐child创建前stamp、shared预算及不复用index/cap/entry；所有同代cap仅writing且绑定自己原entry，shadow cursor≠EOF。全child seal后实际重读，非末满/末非空，成员及原始字节连接hash、immutable receipt；reader≤64KiB/每next新token。
+- C/O固定分区不借额退款，N仅业务charged attempts；active先占/最后clock后纯复核；abort先撤销，callback close不吞首次正常cleanup。unknown完整强保留，close逆序首错停/anchor最后，重复缓存零IO。cleanup有界quota豁免，不冒称硬抢占/OS全局额度。
+- 最终clock公开abort七真RED，同材料0/7、121/128→7/7、128/128；完整独测228/228、3106断言含22自然配额临界案，0harness error/drift/意外audit拒绝。回执59dedf66…，report aa4e0847…；原171案三oracle/28预检一oracle错误分别保留校正，不虚列产品RED。writer40/40、410断言重叠不相加，静态终审04bd4198…未见本批阻断。
+- root原P0 exact拒group/cap/receipt及独立owner/组图组合35断言通过（9bb0e5a9…），首sys.path隔离拦截harness error保留。新源257076d7…；acceptance01cbea74…冻结11源/588证据、AST/无导入compile/精确副本。A旧128/211回执只核SHA，本B未重复运行。
+- B前置18:51:55直连fetch成功，当时main0abdc2e0、origin/main/基线733dc293，本地83/远端0；与A此前网络失败分开。保留并行main/index/WIP，仅新源＋三报告本节4路径正常本地提交，task仍[ ]。不push/构建/发布/真实数据/用户实例操作，全部_smoking保留。
+- 精确卷组逻辑reader/验证发布、输入/worker/transport/ABI、完整DLL/发布者、硬抢占/OS额度/未知Popen及已列真实环境仍open；7z/volume/split继续拒绝，旧failed/idle/ZIP partial/native首错不改标。
