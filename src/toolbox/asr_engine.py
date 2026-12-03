@@ -36,7 +36,7 @@ from .config_manager import get_app_root
 from .component_assets import ASR_PROGRAM, model_specs
 from .component_install import _directory, install_files, verify_files
 from .component_trust import (ComponentCancelled, ComponentTrustError,
-                              download_asset, verify_asset)
+                              download_asset, lock_component_paths, verify_asset)
 from .utils import find_ffmpeg_exe, find_ffprobe_exe
 
 # ==================== 引擎 ====================
@@ -702,12 +702,12 @@ class LocalWhisperClient:
             raise AsrError("本地识别输入文件无效") from None
         self._cancel_event.clear()
         stopped = lambda: self._cancel_event.is_set() or bool(cancel and cancel())
-        exe = local_program_path()
         try:
+            specs = model_specs(self.model_key)
+            models_root = get_models_dir()
+            exe = models_root / PROGRAM_FILE
+            model_dir = models_root / f"faster-whisper-{self.model_key}"
             progress(1, "校验本地程序与模型完整性")
-            verify_asset(exe, ASR_PROGRAM, cancel=stopped)
-            verify_files(local_model_dir(self.model_key), model_specs(self.model_key),
-                         cancel=stopped, allow_legacy_marker=True)
         except ComponentCancelled:
             raise AsrCancelled("已停止") from None
         except ComponentTrustError as exc:
@@ -720,7 +720,7 @@ class LocalWhisperClient:
                 # whisper-faster 的 -m 是模型名（tiny/base/small...），
                 # 实际目录由 --model_dir 拼成 {model_dir}/faster-whisper-{模型名}
                 str(exe), "-m", self.model_key,
-                "--model_dir", str(get_models_dir()),
+                "--model_dir", str(models_root),
                 str(audio_path), "-d", "cpu",
                 "--output_format", "srt", "-o", tmp,
                 "--vad_filter", "true",
@@ -735,9 +735,17 @@ class LocalWhisperClient:
                     percent = min(95, int(5 + float(match.group(1)) * 0.85))
                     progress(percent, "本地识别中")
             try:
-                result = run_guarded(cmd, timeout=timeout, text=True,
-                                     stderr=subprocess.STDOUT, on_stdout=on_line,
-                                     cancel=stopped, max_output_bytes=8 * 1024 * 1024)
+                with lock_component_paths(
+                        [exe, *(model_dir / name for name in specs)], directories=[model_dir]):
+                    verify_asset(exe, ASR_PROGRAM, cancel=stopped)
+                    verify_files(model_dir, specs, cancel=stopped, allow_legacy_marker=True)
+                    result = run_guarded(cmd, timeout=timeout, text=True,
+                                         stderr=subprocess.STDOUT, on_stdout=on_line,
+                                         cancel=stopped, max_output_bytes=8 * 1024 * 1024)
+            except ComponentCancelled:
+                raise AsrCancelled("已停止") from None
+            except ComponentTrustError as exc:
+                raise AsrError(str(exc)) from None
             except ProcessError as exc:
                 if exc.reason == "cancelled":
                     raise AsrCancelled("已停止") from None

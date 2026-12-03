@@ -6,6 +6,7 @@ Every cache hit and copy is checked against the independent publisher digest.
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import hmac
 import http.client
@@ -17,12 +18,15 @@ import select
 import socket
 import ssl
 import stat
+import sys
 import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
+from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,6 +39,14 @@ _MAX_REDIRECTS = 4
 _DNS_SLOTS = threading.BoundedSemaphore(4)
 _RESERVED = {"con", "prn", "aux", "nul", "clock$",
              *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
+
+
+class _LockedFileInfo(ctypes.Structure):
+    _fields_ = [("attributes", wintypes.DWORD), ("created", wintypes.FILETIME),
+                ("accessed", wintypes.FILETIME), ("written", wintypes.FILETIME),
+                ("volume", wintypes.DWORD), ("size_high", wintypes.DWORD),
+                ("size_low", wintypes.DWORD), ("links", wintypes.DWORD),
+                ("index_high", wintypes.DWORD), ("index_low", wintypes.DWORD)]
 
 
 class ComponentTrustError(RuntimeError):
@@ -201,6 +213,111 @@ def verify_asset(path, spec: AssetSpec, *, cancel=None) -> Path:
         raise
     except Exception:
         raise ComponentTrustError("无法安全读取或校验组件，已停止操作") from None
+
+
+@contextmanager
+def lock_component_paths(files, *, directories=()):
+    """Hold Windows sharing locks while callers verify and consume components.
+
+    File handles permit read access only. Ancestor directory objects cannot be
+    renamed while held. Directory handles do not freeze their entry namespace,
+    so callers must verify every listed file inside this context.
+    """
+    handles = []
+    close = None
+    try:
+        if (sys.platform != "win32" or type(files) not in (list, tuple) or not files
+                or type(directories) not in (list, tuple)):
+            raise ComponentTrustError("当前环境无法安全固定组件文件，已停止操作")
+        file_paths = tuple(_checked_path(path) for path in files)
+        directory_paths = tuple(Path(os.fspath(path)).absolute() for path in directories)
+        file_keys = [os.path.normcase(os.path.normpath(str(path))) for path in file_paths]
+        directory_keys = [os.path.normcase(os.path.normpath(str(path))) for path in directory_paths]
+        if (len(set(file_keys)) != len(file_keys) or len(set(directory_keys)) != len(directory_keys)
+                or any(not path.is_absolute() or not path.anchor
+                       for path in (*file_paths, *directory_paths))):
+            raise ComponentTrustError("组件文件清单或路径不合法，已停止操作")
+        for path in directory_paths:
+            _checked_path(path / ".fmjj-component-boundary")
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateFileW
+        create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+                           wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        create.restype = wintypes.HANDLE
+        close = kernel.CloseHandle
+        close.argtypes, close.restype = [wintypes.HANDLE], wintypes.BOOL
+        info_of = kernel.GetFileInformationByHandle
+        info_of.argtypes = [wintypes.HANDLE, ctypes.POINTER(_LockedFileInfo)]
+        info_of.restype = wintypes.BOOL
+        final = kernel.GetFinalPathNameByHandleW
+        final.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+        final.restype = wintypes.DWORD
+        drive_type = kernel.GetDriveTypeW
+        drive_type.argtypes, drive_type.restype = [wintypes.LPCWSTR], wintypes.UINT
+        file_type = kernel.GetFileType
+        file_type.argtypes, file_type.restype = [wintypes.HANDLE], wintypes.DWORD
+
+        directory_modes = {}
+
+        def add_directory(path, share):
+            key = os.path.normcase(os.path.normpath(str(path)))
+            current = directory_modes.get(key)
+            if current is None or share == 1:
+                directory_modes[key] = (path, share)
+
+        for path in file_paths:
+            for parent in path.parents:
+                add_directory(parent, 3)  # READ | WRITE; never share DELETE.
+        for path in directory_paths:
+            for parent in path.parents:
+                add_directory(parent, 3)
+            add_directory(path, 1)  # Pin the directory object, not its namespace.
+
+        def pin(path, *, is_directory, share):
+            if drive_type(path.anchor) != 3:  # DRIVE_FIXED only.
+                raise ComponentTrustError("组件必须位于本机固定磁盘，已停止操作")
+            flags = 0x00200000 | (0x02000000 if is_directory else 0)
+            handle = create(str(path), 0x81, share, None, 3, flags, None)
+            if handle in (None, ctypes.c_void_p(-1).value):
+                raise ComponentTrustError("组件文件正在使用或无法安全固定，已停止操作")
+            handles.append(handle)
+            info = _LockedFileInfo()
+            if (not info_of(handle, ctypes.byref(info)) or file_type(handle) != 1
+                    or info.attributes & 0x400
+                    or bool(info.attributes & 0x10) != is_directory
+                    or not (info.index_high or info.index_low)
+                    or not is_directory and info.links != 1):
+                raise ComponentTrustError("组件路径包含链接或无法核验的文件，已停止操作")
+            buffer = ctypes.create_unicode_buffer(4097)
+            length = final(handle, buffer, len(buffer), 0)
+            actual = buffer.value
+            if actual.startswith("\\\\?\\"):
+                actual = actual[4:]
+            if (not 0 < length < len(buffer)
+                    or os.path.normcase(os.path.normpath(actual))
+                    != os.path.normcase(os.path.normpath(str(path)))):
+                raise ComponentTrustError("组件路径在固定期间发生变化，已停止操作")
+
+        for path, share in sorted(directory_modes.values(), key=lambda item: len(item[0].parts)):
+            pin(path, is_directory=True, share=share)
+        for path in file_paths:
+            pin(path, is_directory=False, share=1)
+        yield file_paths
+    except ComponentTrustError:
+        raise
+    except Exception:
+        raise ComponentTrustError("无法安全固定组件文件与目录，已停止操作") from None
+    finally:
+        release_failed = False
+        if close is not None:
+            for handle in reversed(handles):
+                try:
+                    release_failed = not close(handle) or release_failed
+                except Exception:
+                    release_failed = True
+        if release_failed:
+            raise ComponentTrustError("组件保护句柄未能释放，已停止操作") from None
 
 
 class _NetworkBudget:
