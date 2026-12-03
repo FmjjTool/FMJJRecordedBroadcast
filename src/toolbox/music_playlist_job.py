@@ -253,9 +253,7 @@ def _default_report_dir() -> Path:
 
 
 def _write_report(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as stream:
-        json.dump(data, stream, ensure_ascii=False, indent=2)
+    service.write_report(path, data)
 
 
 if __name__ == "__main__":

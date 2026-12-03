@@ -527,10 +527,8 @@ def report_dir() -> Path:
 
 
 def write_report(path: str | Path, data: dict) -> None:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with target.open("w", encoding="utf-8") as stream:
-        json.dump(data, stream, ensure_ascii=False, indent=2)
+    from toolbox.playlist_report_output import write_report_json
+    write_report_json(path, data)
 
 
 def plan_fingerprint(platform: str, playlist_name: str, selected: list[dict]) -> str:
@@ -945,13 +943,17 @@ def _write_journal(path, result: ApplyResult, *, metadata: dict | None = None) -
     """
     if not path:
         return
+    from toolbox.playlist_report_output import ReportOutputError, write_report_json
     try:
-        from toolbox.durable_io import atomic_write_json
-        atomic_write_json(path, {
+        write_report_json(path, {
             **result.to_dict(),
             **(metadata or {}),
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        })
+        }, indent=1)
+    except ReportOutputError:
+        if metadata:
+            raise OSError("执行日志保存失败，已停止后续添加；请核对歌单与执行报告") from None
+        raise
     except Exception:
         if metadata:
             raise OSError("执行日志保存失败，已停止后续添加；请核对歌单与执行报告") from None
