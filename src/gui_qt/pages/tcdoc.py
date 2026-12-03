@@ -43,7 +43,7 @@ from gui_qt.pages.base import BasePage
 from gui_qt.pages.tcdoc_bridge import TcDocBridgePanel
 from gui_qt.skeleton import LoadingSkeleton
 from toolbox import tcdoc as tc_engine
-from toolbox.tcdoc import config as tc_cfg, storage, tables
+from toolbox.tcdoc import config as tc_cfg, metrics_reader, tables
 from toolbox.tcdoc import preview_content, table_preview
 from toolbox.tcdoc.preview_images import PreviewBatch, body_resources
 from gui_qt.tcdoc_image_resources import RasterTextBrowser
@@ -723,6 +723,9 @@ class TcDocPage(BasePage):
         self._local_errors = {}
         self._local_running = set()
         self._data_revision = 0
+        self._metric_doc_snapshot = None
+        self._metric_summary_request = None
+        self._metric_task_request = None
         self._reload_pending = False
         self._reload_doc_key = ""
         self.mapping_panel = None
@@ -1862,23 +1865,63 @@ class TcDocPage(BasePage):
             else f"已保存子表范围：{len(chosen)}/{len(names)} 张", "success")
 
     def _fill_doc_table(self):
-        db = tc_cfg.db_path()
         docs = [dict(doc) for doc in self.docs]
         self._doc_rows = list(docs)
         self._doc_sorter.attach(self._doc_rows)
 
         def work():
-            return [(doc, *storage.doc_stats(db, doc["key"])) for doc in docs]
+            return metrics_reader.read_overview(docs)
 
         def items(row):
-            doc, count, last = row
-            return (QTableWidgetItem(doc["name"]), _cell(tc_cfg.kind_label(doc.get("kind"))),
-                    _cell(count), _cell(last or "-"),
-                    _cell(doc["url"], center=False, tip=doc["url"]))
+            return (QTableWidgetItem(row["name"]), _cell(tc_cfg.kind_label(row.get("kind"))),
+                    _cell(row["records"]), _cell(row["last"] or "-"),
+                    _cell(row["url"], center=False, tip=row["url"]))
 
-        self._load_local(self.doc_tab_index, work,
-                         lambda rows, done, valid: self._render_table(
-                             self.doc_table, rows, items, done, valid))
+        def apply(receipt, done, valid):
+            data = metrics_reader.snapshot(receipt)
+            metrics_reader.check_result(receipt)
+            if not valid():
+                done()
+                return
+            self._metric_doc_snapshot = (receipt, {row["key"]: row for row in data["documents"]})
+            self._render_metric_table(self.doc_table, data["documents"], items,
+                                      [receipt], done, valid)
+
+        self._load_local(self.doc_tab_index, work, apply)
+
+    def _render_metric_table(self, table, rows, make_items, receipts, finish, valid):
+        """Bind every queued chunk to its original read receipts and page request."""
+        failure = []
+        budget = tables.RenderBudget()
+        for receipt in receipts:
+            metrics_reader.check_result(receipt)
+
+        def guarded():
+            if not valid():
+                return False
+            try:
+                for receipt in receipts:
+                    metrics_reader.check_identity(receipt)
+                budget.check()
+            except Exception as exc:
+                failure[:] = [exc]
+                return False
+            return True
+
+        def complete(error=None):
+            error = error or (failure[0] if failure else None)
+            if error is not None and valid():
+                table.setRowCount(0)
+            finish(error)
+
+        def bounded_items(row):
+            values = row.values() if isinstance(row, dict) else row
+            for value in values:
+                budget.step()
+                budget.charge(len(str(value).encode("utf-8")))
+            return make_items(row)
+
+        self._render_table(table, rows, bounded_items, complete, guarded)
 
     def _refresh_tables(self, index=None):
         """填指定历史/明细页；预载隐藏页时不改变当前页签。"""
@@ -1886,25 +1929,53 @@ class TcDocPage(BasePage):
         daily = index == self.daily_tab_index
         table = self.table_daily if daily else self.table_snap
         doc = self.current_doc()
-        db = tc_cfg.db_path()
+        revision = self._data_revision
 
         def work():
-            data = []
+            data, receipts = [], []
             if not doc:
-                return data
+                return receipts, data
+            rows, previous, offset, total = [], None, 0, None
+            while True:
+                request = self._local_requests.get(index)
+                if (self._closed or self._disposed or revision != self._data_revision
+                        or request is None or request[1] is not work):
+                    raise ValueError("显示请求已变化，完整指标历史未加载")
+                # Each facade call owns a distinct native invocation. Never
+                # wrap this chain in a shared already-claimed identity scope.
+                receipt = metrics_reader.read_rows(
+                    doc, "daily" if daily else "snapshots", limit=2000,
+                    offset=offset, previous=previous)
+                page = metrics_reader.snapshot(receipt)
+                metrics_reader.check_result(receipt)
+                if total is not None and page["total"] != total:
+                    raise ValueError("指标历史已变化，完整记录未加载，请刷新后重试")
+                total = page["total"]
+                # Whole-display budget: an over-limit chain never becomes a
+                # successful truncated history table.
+                rows = metrics_reader.bounded_snapshot(rows + page["rows"])
+                receipts.append(receipt)
+                offset += len(page["rows"])
+                if not daily or offset >= total:
+                    break
+                if not page["rows"]:
+                    raise ValueError("指标历史未完整读取，请刷新后重试")
+                previous = receipt
             if daily:
-                for row in reversed(storage.all_daily(db, doc["key"])):
+                for row in rows:
                     data.append((row["ts"], "-" if row["views"] is None else row["views"],
                                  _fmt_delta(row["views_delta"]), row["members"],
                                  _fmt_delta(row["members_delta"]),
                                  "-" if row["readers"] is None else row["readers"]))
             else:
-                for row in reversed(storage.all_snapshots(db, doc["key"], limit=2000)):
+                for row in rows:
                     data.append((row["ts"], "成功" if row["ok"] else "失败",
                                  "-" if row["views"] is None else row["views"],
                                  "-" if row["members"] is None else row["members"],
                                  row["message"] or ""))
-            return data
+            for receipt in receipts:
+                metrics_reader.check_result(receipt)
+            return receipts, data
 
         def items(values):
             return [_cell(value, center=not (not daily and c == 4),
@@ -1912,8 +1983,8 @@ class TcDocPage(BasePage):
                     for c, value in enumerate(values)]
 
         self._load_local(self.daily_tab_index if daily else self.snapshot_tab_index,
-                         work, lambda rows, done, valid: self._render_table(
-                             table, rows, items, done, valid))
+                         work, lambda result, done, valid: self._render_metric_table(
+                             table, result[1], items, result[0], done, valid))
 
     def _refresh_summary(self):
         doc = self.current_doc()
@@ -1926,12 +1997,20 @@ class TcDocPage(BasePage):
         self.link_btn.setToolTip(f"在浏览器打开：{url}" if url else "当前文档没有链接")
         self.latest_label.setText("正在读取最新记录…")
         revision = self._data_revision
-        db = tc_cfg.db_path()
-        self.latest_label.setText("正在读取最新记录…")
+        request = self._metric_summary_request = object()
 
-        def done(row, err):
-            if self._closed or revision != self._data_revision:
+        def done(receipt, err):
+            if (self._closed or revision != self._data_revision
+                    or self._metric_summary_request is not request
+                    or (self.current_doc() or {}).get("key") != doc["key"]):
                 return
+            row = None
+            if not err:
+                try:
+                    row = metrics_reader.snapshot(receipt)["view"]["latest"]
+                    metrics_reader.check_result(receipt)
+                except Exception as exc:
+                    err = exc
             if err:
                 self.latest_label.setText(f"最新记录读取失败：{err}"[:200])
             elif not row:
@@ -1942,7 +2021,8 @@ class TcDocPage(BasePage):
                     f"最新记录 {row['date']} · 浏览量 {views} · 成员 {row['members']}"
                     f" · 已查看 {row['readers'] if row['readers'] is not None else '-'}")
 
-        run_bg(lambda: storage.latest(db, doc["key"]), done, owner=self)
+        run_bg(lambda: metrics_reader.read_overview(
+            [doc], selected_key=doc["key"], daily_limit=0), done, owner=self)
 
     # ==================== 状态 ====================
 
@@ -2723,55 +2803,87 @@ class TcDocPage(BasePage):
             self.app.toast("请先添加至少一个腾讯文档", "warning")
             return
         self._set_busy(True, "正在采集历史记录……")
+        docs = [dict(doc) for doc in self.docs]
+        request = self._metric_task_request = object()
+
+        def status(text):
+            def apply():
+                if not self._closed and self._metric_task_request is request:
+                    self.status_label.setText(text)
+            post_to_main(apply)
 
         def work():
-            return tc_engine.job.collect_all(
-                on_status=lambda s: post_to_main(self.status_label.setText, f"{s}"))
+            return metrics_reader.capture_all(docs=docs, on_status=status)
 
-        def done(results, err):
-            self._set_busy(False)
+        def done(receipt, err):
+            if self._closed or self._metric_task_request is not request:
+                return
+            results = []
+            if not err:
+                try:
+                    results = metrics_reader.snapshot(receipt)["results"]
+                    metrics_reader.check_result(receipt)
+                except Exception as exc:
+                    err = exc
+            self._metric_task_request = None
+            self._set_busy(False, refresh=False)
             if err:
-                self.app.toast(f"采集失败：{err}"[:120], "error")
+                self.app.toast(f"采集未确认完成：{err}；已发布的本地结果保留，请先检查"[:200], "error")
                 return
             ok = [r for r in results if r.get("ok")]
             failed = [r for r in results if not r.get("ok")]
-            report_err = [r for r in ok if r.get("report_error")]
             self.reload()
             browse_total = sum((r.get("browse") or {}).get("total") or 0 for r in ok)
             browse_added = sum((r.get("browse") or {}).get("added") or 0 for r in ok)
             browse_note = (f"，浏览人 {browse_total}（新增 {browse_added}）"
                            if browse_total else "")
             self.status_label.setText(
-                f"历史采集完成：成功 {len(ok)}/{len(results)}"
-                f"，已写入数据库与报表{browse_note}")
+                f"历史采集已完成：成功 {len(ok)}/{len(results)}"
+                f"，历史记录与报表已完整保存{browse_note}")
             if failed:
-                detail = "\n".join(f"· {r['name']}：{r.get('error') or '未知错误'}" for r in failed)
+                detail = "\n".join(f"· {r['name']}：{r.get('error') or '采集未返回可用指标'}" for r in failed)
                 QMessageBox.warning(self, "部分文档采集失败",
                                     f"成功 {len(ok)}/{len(results)}。\n\n{detail}")
                 self.app.toast(f"{len(failed)} 个文档采集失败", "warning")
-            elif report_err:
-                self.app.toast("数据已入库，但报表写入失败（文件可能被打开）", "warning")
             else:
                 self.app.toast(f"历史采集完成 {len(ok)}/{len(results)}", "success")
 
-        run_bg(work, done)
+        run_bg(work, done, owner=self)
 
     # ==================== 报表 / 目录 ====================
 
     def _rebuild_reports(self):
         if self._busy:
             return
+        docs = [dict(doc) for doc in self.docs]
+        if not docs:
+            self.app.toast("请先添加至少一个腾讯文档", "warning")
+            return
         self._set_busy(True, "正在重建全部报表……")
+        request = self._metric_task_request = object()
 
-        def done(count, err):
-            self._set_busy(False)
+        def done(receipt, err):
+            if self._closed or self._metric_task_request is not request:
+                return
+            result = None
+            if not err:
+                try:
+                    result = metrics_reader.snapshot(receipt)
+                    metrics_reader.check_result(receipt)
+                except Exception as exc:
+                    err = exc
+            self._metric_task_request = None
+            self._set_busy(False, refresh=False)
             if err:
-                self.app.toast(f"重建失败：{err}"[:120], "error")
+                self.app.toast(f"重建未确认完成：{err}；已发布的本地结果保留，请先检查"[:200], "error")
                 return
             self.reload()
-            self.app.toast(f"已重建 {count} 个文档的报表", "success")
+            count, failed = result["succeeded"], result["failed"]
+            self.app.toast(
+                f"报表重建已完成：成功 {count}/{result['requested']}，失败 {failed}",
+                "warning" if failed else "success")
 
-        run_bg(tc_engine.job.rebuild_reports, done)
+        run_bg(lambda: metrics_reader.rebuild_reports(docs), done, owner=self)
 
     def _open_data_dir(self):
         path = tc_cfg.data_dir()
@@ -2834,34 +2946,37 @@ class TcDocPage(BasePage):
         if not doc:
             self.app.toast("请先选择要删除的文档", "warning")
             return
-        count, _last = storage.doc_stats(tc_cfg.db_path(), doc["key"])
+        count = None
+        cached = self._metric_doc_snapshot
+        if cached is not None:
+            receipt, rows = cached
+            try:
+                metrics_reader.check_result(receipt)
+                if doc["key"] in rows:
+                    count = rows[doc["key"]]["records"]
+            except Exception:
+                pass
         box = QMessageBox(self)
         box.setWindowTitle("删除文档")
         box.setIcon(QMessageBox.Question)
         box.setText(f"确定从清单中删除「{doc['name']}」？")
-        box.setInformativeText(f"该文档现有 {count} 条历史记录；不勾选下面的选项时记录会保留"
-                               "（重新添加同一文档即可找回）。")
+        note = f"最近读取到 {count} 条指标历史；" if count is not None else "当前历史数量未确认；"
+        box.setInformativeText(note + "本操作只删除清单项，全部本地历史保留。"
+                               "重新添加同一文档后，可在当前账户下读取已有记录。")
         del_data = QCheckBox("同时删除该文档的历史记录与采集明细")
         box.setCheckBox(del_data)
         yes = box.addButton("删除", QMessageBox.YesRole)
-        box.addButton("取消", QMessageBox.NoRole)
+        cancel = box.addButton("取消", QMessageBox.NoRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
         box.exec()
         if box.clickedButton() is not yes:
             return
-        tc_cfg.save_docs([d for d in self.docs if d["key"] != doc["key"]])
         if del_data.isChecked():
-            removed = storage.clear_doc(tc_cfg.db_path(), doc["key"])
-            table_rows = tables.clear_doc(doc["key"])
-            page_rows = tc_engine.archive.clear_doc(doc["key"])
-            try:
-                tc_engine.archive.snapshot_path(doc).unlink(missing_ok=True)
-            except OSError:
-                pass
-            self.app.toast(f"已删除文档与其 {removed} 条历史记录"
-                           f"（表格数据 {table_rows} 行，正文存档 {page_rows} 页；"
-                           "已下载图片文件保留）", "success")
-        else:
-            self.app.toast(f"已删除文档「{doc['name']}」", "success")
+            self.app.toast("历史删除不可用，清单尚未修改；如只删除清单项，请取消勾选后重试", "warning")
+            return
+        tc_cfg.save_docs([d for d in self.docs if d["key"] != doc["key"]])
+        self.app.toast(f"已从清单删除文档「{doc['name']}」，本地历史保留", "success")
         self.reload()
 
     def _probe(self):
