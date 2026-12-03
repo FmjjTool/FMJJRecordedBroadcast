@@ -10,10 +10,10 @@
 """
 
 import os
-import subprocess
 import threading
 import time
 import webbrowser
+from dataclasses import dataclass
 
 from PySide6.QtCore import QEvent, QSize, Qt
 from PySide6.QtGui import QIcon, QPalette, QPixmap
@@ -28,7 +28,10 @@ from toolbox.config_manager import load_convert_config, save_convert_config
 from gui_qt import common, theme
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
-from toolbox.process_tree import assign_job, create_kill_job, terminate_job
+from toolbox.process_tree import (
+    assign_job, close_job, create_kill_job, create_suspended_process,
+    resume_suspended_process, terminate_job_preserving_handle,
+)
 
 CARD_SOFT_QSS = (
     "QToolButton { background: palette(alternate-base);"
@@ -44,6 +47,14 @@ CARD_LINK_QSS = (
 
 # 图标浮动缩放区间：下限保证小窗口也清晰可见，上限防止大窗口溢出卡片
 ICON_MIN, ICON_MAX = 88, 168
+
+
+@dataclass
+class _LinkedProcess:
+    job: object
+    proc: object
+    assigned: bool
+    terminated: bool = False
 
 
 class _CardButton(QToolButton):
@@ -84,7 +95,7 @@ class LauncherPage(BasePage):
     def __init__(self, app):
         super().__init__(app)
         self.items = load_convert_config().get("launcher_items", [])
-        # 已链接进程树的任务列表 [(job 或 None, proc 或 None), ...]
+        # Job handle 与 leader 的所有权记录；失败收尾项会继续保留供重试。
         self._linked = []
         self._page = 0  # 当前面板页码（0 起）
         self._icon_events = {}
@@ -263,55 +274,151 @@ class LauncherPage(BasePage):
             except Exception as e:
                 self.app.toast(f"打开失败: {str(e)[:60]}", "error")
             return
+        extension = os.path.splitext(path)[1].lower()
+        if extension in (".bat", ".cmd"):
+            self.app.toast("不支持启动批处理文件", "error")
+            return
+        if not os.path.isabs(path):
+            self.app.toast("程序路径必须是绝对路径", "error")
+            return
         if not os.path.isfile(path):
             self.app.toast(f"文件不存在: {path}", "error")
             return
         if linked:
             self._launch_linked(path)
         else:
-            os.startfile(path)  # noqa: S606 (Windows) 独立运行，不随本工具退出
+            try:
+                os.startfile(path)  # noqa: S606 (Windows) 用户显式选择独立启动
+            except Exception:
+                self.app.toast("启动失败，系统未能打开所选文件", "error")
 
     def _launch_linked(self, path):
-        """纳入进程树启动：exe 直接 Popen；bat/cmd 经 cmd /c；其余退回 startfile。"""
-        try:
-            if path.lower().endswith((".exe", ".com")):
-                proc = subprocess.Popen([path])
-            elif path.lower().endswith((".bat", ".cmd")):
-                proc = subprocess.Popen(
-                    ["cmd", "/c", path], cwd=os.path.dirname(path),
-                    creationflags=subprocess.CREATE_NEW_CONSOLE)
-            else:
-                # 文档等非可执行文件无法纳入 Job → 独立打开
-                os.startfile(path)  # noqa: S606 (Windows)
-                return
-        except Exception as e:
-            self.app.toast(f"启动失败: {str(e)[:60]}", "error")
+        """先挂入 KILL_ON_JOB_CLOSE Job，再恢复新建的暂停进程。"""
+        extension = os.path.splitext(path)[1].lower()
+        if extension not in (".exe", ".com") or not os.path.isabs(path):
+            self.app.toast("跟随进程树仅支持绝对路径 EXE / COM 文件", "error")
             return
+
         job = create_kill_job()
-        if job and assign_job(job, proc):
-            self._linked.append((job, proc))
-            self.app.toast(f"已启动（跟随进程树）: {os.path.basename(path)}", "success")
-        else:
-            # Job 绑定失败：退化为 taskkill /T 兜底跟踪
-            if job:
-                terminate_job(job)
-            self._linked.append((None, proc))
-            self.app.toast(f"已启动（进程树链接降级）: {os.path.basename(path)}", "warning")
+        if not job:
+            self.app.toast("无法建立进程树保护，已拒绝启动", "error")
+            return
+
+        proc = None
+        try:
+            proc = create_suspended_process(path)
+            if proc is None:
+                raise OSError("suspended process creation was refused")
+        except Exception:
+            if not close_job(job):
+                self._linked.append(_LinkedProcess(job, None, False))
+                self._refresh_linked_lbl()
+            self.app.toast("启动失败，系统未能创建所选程序", "error")
+            return
+
+        record = _LinkedProcess(job, proc, False)
+        if not assign_job(job, proc):
+            self._finish_linked_record(record)
+            if record.job is not None or record.proc is not None:
+                self._linked.append(record)
+                self._refresh_linked_lbl()
+                self.app.toast("进程树绑定失败，启动已拒绝；清理仍待重试", "error")
+            else:
+                self.app.toast("进程树绑定失败，启动已拒绝", "error")
+            return
+        record.assigned = True
+
+        if not resume_suspended_process(proc):
+            self._finish_linked_record(record)
+            if record.job is not None or record.proc is not None:
+                self._linked.append(record)
+                self._refresh_linked_lbl()
+                self.app.toast("无法安全恢复所选程序；进程树清理仍待重试", "error")
+            else:
+                self.app.toast("无法安全恢复所选程序，已拒绝启动", "error")
+            return
+
+        self._linked.append(record)
+        self.app.toast(f"已启动（跟随进程树）: {os.path.basename(path)}", "success")
         self._refresh_linked_lbl()
 
+    @staticmethod
+    def _proc_exited(proc):
+        try:
+            return proc.poll() is not None
+        except Exception:
+            return False
+
+    @staticmethod
+    def _stop_unassigned_process(proc):
+        """Stop a suspended child that never entered a Job or was resumed."""
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+            proc.wait(timeout=10)
+            return proc.poll() is not None
+        except Exception:
+            return False
+
+    def _finish_linked_record(self, record):
+        """Release ownership only after tree termination and leader exit confirm."""
+        if record.assigned and record.job is not None:
+            if (not record.terminated
+                    and not terminate_job_preserving_handle(record.job)):
+                return False
+            record.terminated = True
+            if not close_job(record.job):
+                return False
+            record.job = None
+            record.assigned = False
+        elif not record.assigned and record.proc is not None:
+            if not self._stop_unassigned_process(record.proc):
+                # The child remained suspended and unassigned; safely close the
+                # empty Job, but retain the process handle for another cleanup.
+                if record.job is not None and close_job(record.job):
+                    record.job = None
+                return False
+            record.proc = None
+            if record.job is not None:
+                if not close_job(record.job):
+                    return False
+                record.job = None
+            return True
+        elif record.job is not None:
+            if not close_job(record.job):
+                return False
+            record.job = None
+
+        if record.proc is None:
+            return record.job is None
+        if not self._proc_exited(record.proc):
+            # Assigned trees were already terminated by the Job. An unassigned
+            # child is known to have been created suspended, so this only retries
+            # termination of that one process.
+            if not self._stop_unassigned_process(record.proc):
+                return False
+        record.proc = None
+        return record.job is None
+
     def _refresh_linked_lbl(self):
-        # 清理已退出的任务
-        self._linked = [(job, p) for job, p in self._linked
-                        if p.poll() is None]
+        # Keep every Job handle: the leader may exit while descendants remain.
+        # Records without a Job can be dropped only after the leader is confirmed
+        # exited; poll failures remain owned and visible.
+        self._linked = [record for record in self._linked
+                        if record.job is not None or record.proc is None
+                        or not self._proc_exited(record.proc)]
         n = len(self._linked)
-        self.linked_lbl.setText(f"已链接 {n} 个进程" if n else "")
+        self.linked_lbl.setText(f"已跟踪 {n} 个进程树/待清理项" if n else "")
         self.stop_all_btn.setEnabled(n > 0)
 
     def _stop_all_linked(self):
         """手动停止：终止全部已链接进程树。"""
         self._stop_all_linked_silent()
         self._refresh_linked_lbl()
-        self.app.toast("已链接软件进程树已全部终止", "success")
+        if self._linked:
+            self.app.toast(f"仍有 {len(self._linked)} 项未确认清理；可再次重试", "error")
+        else:
+            self.app.toast("已确认停止全部已链接进程树", "success")
 
     def shutdown(self):
         """软件退出：取消图标任务并跟随进程树关闭已链接软件。"""
@@ -320,20 +427,15 @@ class LauncherPage(BasePage):
         super().shutdown()
 
     def has_active_tasks(self):
-        # 已启动的软件由主程序持有，销毁启动器界面不能顺带杀掉它们。
-        return any(proc.poll() is None for _job, proc in self._linked)
+        # Keep the owner alive while any Job handle or uncertain process remains.
+        return bool(self._linked)
 
     def _stop_all_linked_silent(self):
-        for job, proc in self._linked:
-            if job is not None:
-                terminate_job(job)
-            else:
-                try:
-                    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                                   capture_output=True, timeout=10)
-                except Exception:
-                    pass
-        self._linked = []
+        remaining = []
+        for record in self._linked:
+            if not self._finish_linked_record(record):
+                remaining.append(record)
+        self._linked = remaining
 
     def on_show(self):
         # 切回页面时同步已链接进程状态（软件可能已被用户手动关闭）

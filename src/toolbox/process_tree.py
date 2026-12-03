@@ -8,6 +8,8 @@
 
 import ctypes
 from ctypes import wintypes
+import os
+import subprocess
 import sys
 
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
@@ -22,6 +24,14 @@ def _kernel32():
         ("AssignProcessToJobObject", [wintypes.HANDLE, wintypes.HANDLE], wintypes.BOOL),
         ("TerminateJobObject", [wintypes.HANDLE, wintypes.UINT], wintypes.BOOL),
         ("CloseHandle", [wintypes.HANDLE], wintypes.BOOL),
+        ("CreateProcessW", [wintypes.LPCWSTR, wintypes.LPWSTR,
+                             ctypes.c_void_p, ctypes.c_void_p, wintypes.BOOL,
+                             wintypes.DWORD, ctypes.c_void_p, wintypes.LPCWSTR,
+                             ctypes.c_void_p, ctypes.c_void_p], wintypes.BOOL),
+        ("ResumeThread", [wintypes.HANDLE], wintypes.DWORD),
+        ("WaitForSingleObject", [wintypes.HANDLE, wintypes.DWORD], wintypes.DWORD),
+        ("GetExitCodeProcess", [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
+        ("TerminateProcess", [wintypes.HANDLE, wintypes.UINT], wintypes.BOOL),
     )
     for name, arguments, result in signatures:
         function = getattr(kernel32, name)
@@ -103,8 +113,181 @@ def assign_job(job, proc):
         return False
 
 
+class _StartupInfo(ctypes.Structure):
+    _fields_ = [
+        ("cb", wintypes.DWORD),
+        ("lpReserved", wintypes.LPWSTR),
+        ("lpDesktop", wintypes.LPWSTR),
+        ("lpTitle", wintypes.LPWSTR),
+        ("dwX", wintypes.DWORD),
+        ("dwY", wintypes.DWORD),
+        ("dwXSize", wintypes.DWORD),
+        ("dwYSize", wintypes.DWORD),
+        ("dwXCountChars", wintypes.DWORD),
+        ("dwYCountChars", wintypes.DWORD),
+        ("dwFillAttribute", wintypes.DWORD),
+        ("dwFlags", wintypes.DWORD),
+        ("wShowWindow", wintypes.WORD),
+        ("cbReserved2", wintypes.WORD),
+        ("lpReserved2", ctypes.POINTER(wintypes.BYTE)),
+        ("hStdInput", wintypes.HANDLE),
+        ("hStdOutput", wintypes.HANDLE),
+        ("hStdError", wintypes.HANDLE),
+    ]
+
+
+class _ProcessInformation(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", wintypes.HANDLE),
+        ("hThread", wintypes.HANDLE),
+        ("dwProcessId", wintypes.DWORD),
+        ("dwThreadId", wintypes.DWORD),
+    ]
+
+
+class _SuspendedProcess:
+    """Small Popen-compatible owner for a child created in suspended state."""
+
+    _WAIT_OBJECT_0 = 0
+    _WAIT_TIMEOUT = 0x102
+    _INFINITE = 0xFFFFFFFF
+
+    def __init__(self, info):
+        self._handle = int(info.hProcess)
+        self._thread_handle = int(info.hThread)
+        self.pid = int(info.dwProcessId)
+        self.returncode = None
+
+    def _close_handle(self, attr):
+        handle = getattr(self, attr)
+        if not _valid_handle(handle):
+            return True
+        try:
+            if not _kernel32().CloseHandle(handle):
+                return False
+            setattr(self, attr, None)
+            return True
+        except Exception:
+            return False
+
+    def _close_exited_handles(self):
+        thread_closed = self._close_handle("_thread_handle")
+        process_closed = self._close_handle("_handle")
+        return thread_closed and process_closed
+
+    def poll(self):
+        if self.returncode is not None:
+            self._close_exited_handles()
+            return self.returncode
+        if not _valid_handle(self._handle):
+            raise OSError("process handle is unavailable")
+        kernel32 = _kernel32()
+        result = int(kernel32.WaitForSingleObject(self._handle, 0))
+        if result == self._WAIT_TIMEOUT:
+            return None
+        if result != self._WAIT_OBJECT_0:
+            raise OSError(ctypes.get_last_error(), "WaitForSingleObject failed")
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(self._handle, ctypes.byref(code)):
+            raise OSError(ctypes.get_last_error(), "GetExitCodeProcess failed")
+        self.returncode = int(code.value)
+        self._close_exited_handles()
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if self.returncode is not None:
+            self._close_exited_handles()
+            return self.returncode
+        if not _valid_handle(self._handle):
+            raise OSError("process handle is unavailable")
+        milliseconds = self._INFINITE if timeout is None else max(
+            0, min(self._INFINITE - 1, int(float(timeout) * 1000)))
+        result = int(_kernel32().WaitForSingleObject(self._handle, milliseconds))
+        if result == self._WAIT_TIMEOUT:
+            raise subprocess.TimeoutExpired(self.pid, timeout)
+        if result != self._WAIT_OBJECT_0:
+            raise OSError(ctypes.get_last_error(), "WaitForSingleObject failed")
+        code = self.poll()
+        if code is None:
+            raise OSError("process signaled without an exit code")
+        return code
+
+    def terminate(self):
+        if self.poll() is not None:
+            return
+        if not _kernel32().TerminateProcess(self._handle, 1):
+            if self.poll() is None:
+                raise OSError(ctypes.get_last_error(), "TerminateProcess failed")
+
+    def __del__(self):
+        try:
+            self._close_handle("_thread_handle")
+            self._close_handle("_handle")
+        except Exception:
+            pass
+
+
+def create_suspended_process(executable):
+    """Create one exact-path executable suspended for pre-resume Job binding."""
+    if sys.platform != "win32":
+        return None
+    if (not isinstance(executable, str) or not executable
+            or "\x00" in executable or not os.path.isabs(executable)):
+        return None
+    info = _ProcessInformation()
+    startup = _StartupInfo()
+    startup.cb = ctypes.sizeof(startup)
+    command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline([executable]))
+    try:
+        created = _kernel32().CreateProcessW(
+            executable, command_line, None, None, False, 0x00000004,
+            None, None, ctypes.byref(startup), ctypes.byref(info))
+        if not created:
+            return None
+        try:
+            return _SuspendedProcess(info)
+        except Exception:
+            kernel32 = _kernel32()
+            kernel32.TerminateProcess(info.hProcess, 1)
+            kernel32.CloseHandle(info.hThread)
+            kernel32.CloseHandle(info.hProcess)
+            return None
+    except Exception:
+        return None
+
+
+def close_job(job):
+    """Close an owned Job handle without changing its process state.
+
+    Callers use this only when no process was assigned or after a confirmed
+    termination. A failed close leaves ownership with the caller for retry.
+    """
+    if sys.platform != "win32" or not _valid_handle(job):
+        return False
+    try:
+        return bool(_kernel32().CloseHandle(job))
+    except Exception:
+        return False
+
+
+def resume_suspended_process(proc):
+    """Resume the retained primary thread after it has joined its Job."""
+    if sys.platform != "win32":
+        return False
+    try:
+        thread_handle = int(proc._thread_handle)
+        if not _valid_handle(thread_handle):
+            return False
+        previous_count = int(_kernel32().ResumeThread(thread_handle))
+        if previous_count != 1:
+            return False
+        return proc._close_handle("_thread_handle")
+    except Exception:
+        return False
+
+
 def terminate_job(job):
-    """终止整棵进程树并释放句柄。"""
+    """Terminate the Job and release the handle (legacy ownership contract)."""
     if sys.platform != "win32" or not _valid_handle(job):
         return False
     kernel32 = None
@@ -121,3 +304,13 @@ def terminate_job(job):
             except Exception:
                 pass
     return terminated and closed
+
+
+def terminate_job_preserving_handle(job):
+    """Terminate a Job without closing it, for callers retaining failed ownership."""
+    if sys.platform != "win32" or not _valid_handle(job):
+        return False
+    try:
+        return bool(_kernel32().TerminateJobObject(job, 0))
+    except Exception:
+        return False
