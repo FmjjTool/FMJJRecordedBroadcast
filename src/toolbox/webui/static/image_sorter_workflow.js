@@ -163,7 +163,16 @@
       });
       view.folderNote.textContent = '当前分类目录：' + (s.folder || '工作目录') + '；浏览与复检不会修改源目录设置。'; sync();
     }
-    function selectedTarget() { var value = view.target.value; var row = (s.targets || []).concat(s.data.targets || []).find(function (r) { return r.target === value; }); return row || (s.folder === value ? { target: value, name: value.split('/').pop(), exists: true, builtin: false } : null); }
+    function selectedTarget() { var value = view.target.value; if (!value) return null; var row = (s.targets || []).concat(s.data.targets || []).find(function (r) { return r.target === value; }); return row || (s.folder === value ? { target: value, name: value.split('/').pop(), exists: true, builtin: false } : null); }
+    function semanticTarget(key) {
+      var rows = s.data && Array.isArray(s.data.targets) ? s.data.targets.filter(function (row) {
+        return row && row.semantic_key === key;
+      }) : [];
+      if (rows.length !== 1) return null;
+      var row = rows[0];
+      return row.builtin === true && typeof row.target === 'string' && row.target.length > 0 &&
+        row.target === row.name && !/[\\/]/.test(row.target) && row.target !== '.' && row.target !== '..' ? row : null;
+    }
     function sync() {
       if (!current() || !view) return; var lock = locked(), refsReady = !!s.scan && s.selected.size > 0, target = selectedTarget();
       view.inputs.forEach(function (el) { el.disabled = lock; });
@@ -202,7 +211,8 @@
     }
     function classify(target, refs) {
       if (!current() || locked() || dialog || !s.scan || !s.data.can_write || !refs.length) return;
-      if (!(s.targets || []).some(function (row) { return row.target === target.target; }) && (!s.folder || s.folder !== target.target)) return;
+      if (!(s.targets || []).some(function (row) { return row.target === target.target; }) && (!s.folder || s.folder !== target.target) &&
+          target !== semanticTarget('default') && target !== semanticTarget('favorite')) return;
       var mode = s.data.settings && s.data.settings.file_operation_mode;
       if (mode !== 'copy' && mode !== 'move') return tell('分类方式未核实，请重新读取媒体设置。');
       view.target.value = target.target;
@@ -285,6 +295,11 @@
         if (s.folder) { refreshTargets(s.folder.split('/').slice(0, -1).join('/')); handled = true; }
       } else if (!keypad && ['0', 'w', 'delete', 'arrowup'].indexOf(key) >= 0) {
         var refs = operationRefs(); if (refs.length && s.data.can_write) { requestPlan({ action: 'delete', refs: refs }); handled = true; }
+      } else if (!keypad && ['d', 's', 'arrowright', 'arrowdown', 'f'].indexOf(key) >= 0) {
+        target = key === 'f' ? semanticTarget('favorite') : selectedTarget() || semanticTarget('default');
+        if (target) classify(target, operationRefs());
+        else tell(key === 'f' ? '收藏目录尚未核实，请重新读取媒体设置。' : '保留目录尚未核实，请选择分类目录或重新读取媒体设置。');
+        handled = true;
       } else if (key === 'a' || key === 'arrowleft') { navigateMedia(-1); handled = true; }
       if (handled) { event.preventDefault(); event.stopPropagation(); }
     }
@@ -427,7 +442,7 @@
       var md5=button('排除已分类',function(){analysis('md5');}),duplicates=button('检测重复',function(){analysis('duplicates');}),keep=choices([['latest','优先最新'],['manual','手动核对']],'本次重复保留',settings.duplicate_keep||'latest');
       var compare=button('比较图片',function(){var pair=comparison();if(pair.length!==2)return;window.MediaCompare.open({items:s.items,reference:pair[0],candidate:pair[1],trigger:compare,previewUrl:function(row){return ctx.withToken('/api/image-sorter/preview?ref='+encodeURIComponent(row.ref));}});});
       var save=button('保存媒体设置',saveSettings,'primary','settings-save'),reread=button('重新读取设置',function(){load(true);},'','settings-reread'),confirmPlan=button('查看待确认计划',showPlan,'','plan-open'),selected=h('span',{class:'small'}),stats=h('div',{class:'small'}),list=h('div'),analysisHost=h('div'),activity=h('div',{class:'toolbar is-activity'});
-      var browse=choices([['list','列表'],['thumbnails','缩略浏览']],'媒体浏览方式',s.browseMode||'list'),grouping=choices([['flat','全部媒体'],['date','按日期分组']],'媒体分组方式',s.groupMode||'flat'),dateTree=h('nav',{class:'is-date-tree','aria-label':'媒体日期分组'}),browseLayout=h('div',{class:'is-media-layout'},dateTree,list),fixedKeys=h('input',{type:'checkbox',checked:!!s.fixedKeys,'aria-label':'启用固定快捷键',title:'仅媒体浏览区聚焦时：1–9 分类；0/W/↑/Delete 移入删除；A/← 上一项；小键盘 1–9 进入目录、0 或 Backspace 返回。分类均先确认。'}),currentHost=h('div',{class:'toolbar is-current-media'});
+      var browse=choices([['list','列表'],['thumbnails','缩略浏览']],'媒体浏览方式',s.browseMode||'list'),grouping=choices([['flat','全部媒体'],['date','按日期分组']],'媒体分组方式',s.groupMode||'flat'),dateTree=h('nav',{class:'is-date-tree','aria-label':'媒体日期分组'}),browseLayout=h('div',{class:'is-media-layout'},dateTree,list),fixedKeys=h('input',{type:'checkbox',checked:!!s.fixedKeys,'aria-label':'启用固定快捷键',title:'仅媒体浏览区聚焦时：D/S/→/↓ 保留到所选目录，无所选时使用默认目录；F 到工作目录收藏；1–9 分类；0/W/↑/Delete 移入删除；A/← 上一项；小键盘 1–9 进入目录、0 或 Backspace 返回。分类均先确认。'}),currentHost=h('div',{class:'toolbar is-current-media'});
       browse.onchange=function(){s.browseMode=browse.value;drawItems();};fixedKeys.onchange=function(){s.fixedKeys=fixedKeys.checked;};list.setAttribute('data-is','media-browser');list.setAttribute('aria-label','媒体浏览区');list.tabIndex=0;
       grouping.onchange=function(){s.groupMode=grouping.value;s.page=1;drawItems();};
       inputs.push(browse,grouping,fixedKeys);

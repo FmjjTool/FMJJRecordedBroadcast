@@ -137,6 +137,8 @@ def targets(settings, folder=''):
     for name in dict.fromkeys([*(BUILTIN_FOLDERS.values() if not folder else []), *observed]):
         result.append({'name': name, 'target': folder+'/'+name if folder else name,
                        'builtin': not folder and name in BUILTIN_FOLDERS.values(),
+                       'semantic_key': next((key for key, value in BUILTIN_FOLDERS.items()
+                                             if not folder and value == name), ''),
                        'exists': name in observed})
     return result
 
