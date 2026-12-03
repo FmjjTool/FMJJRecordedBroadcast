@@ -231,6 +231,10 @@
       view.folderRename.disabled = view.folderArchive.disabled = lock || !target || target.builtin || !target.exists;
       view.create.disabled = lock || !s.data.can_write; view.up.disabled = lock || !s.folder; view.home.disabled = lock || !s.folder;
       view.save.disabled = lock; view.reread.disabled = !!(s.activity || s.saving);
+      if (view.customKeys) {
+        view.customKeys.disabled = lock || !view.shortcutValid;
+        view.shortcutsSave.disabled = view.shortcutsReset.disabled = lock || !view.shortcutValid;
+      }
       view.confirmPlan.disabled = lock || !s.plan;
       view.dropTargets.querySelectorAll('button').forEach(function (el) { el.disabled = lock || !s.scan || !operationRefs().length || !s.data.can_write; });
       if (view.current) drawCurrent();
@@ -328,10 +332,59 @@
       previous.disabled = locked() || index <= 0; next.disabled = locked() || index < 0 || index >= rows.length - 1; show.disabled = locked();
       view.current.append(h('span', { class: 'is-current-name' }, '当前媒体：' + row.name), previous, next, show);
     }
+    function normalizeShortcut(value) {
+      if (typeof value !== 'string' || !value.length || value.length > 40 || /[^\x20-\x7e]/.test(value)) throw new Error('按键格式不正确');
+      var parts = value.split('+').map(function (part) { return part.trim().toUpperCase(); }), last = parts.pop();
+      var aliases = { LEFT:'Left', RIGHT:'Right', UP:'Up', DOWN:'Down', DELETE:'Delete', BACKSPACE:'Backspace', SPACE:'Space', RETURN:'Return', ENTER:'Enter', HOME:'Home', END:'End', PAGEUP:'PageUp', PGUP:'PageUp', PAGEDOWN:'PageDown', PGDN:'PageDown', INSERT:'Insert', TAB:'Tab', ESC:'Escape', ESCAPE:'Escape' };
+      var key = /^[A-Z0-9]$/.test(last) ? last : aliases[last] || (/^F([1-9]|1[0-9]|2[0-4])$/.test(last) ? last : null);
+      var mods = { CTRL:'Ctrl', CONTROL:'Ctrl', ALT:'Alt', SHIFT:'Shift', META:'Meta', CMD:'Meta', NUM:'Num', KEYPAD:'Num', NUMPAD:'Num' }, found = parts.map(function (part) { return mods[part]; });
+      if (!key || found.some(function (mod) { return !mod; }) || new Set(found).size !== found.length) throw new Error('按键格式不正确');
+      return ['Ctrl','Alt','Shift','Meta','Num'].filter(function (mod) { return found.indexOf(mod) >= 0; }).concat(key).join('+');
+    }
+    function browserShortcut(value) {
+      var parts = normalizeShortcut(value).split('+'), key = parts.pop(), mods = parts.join('+');
+      if (mods === 'Ctrl') return key === 'Z';
+      if (mods === 'Num') return /^[0-9]$/.test(key);
+      return (mods === '' || mods === 'Shift') && ['Tab','Escape','Enter'].indexOf(key) < 0 && !/^F[0-9]+$/.test(key) && !(mods === 'Shift' && /^[0-9]$/.test(key));
+    }
+    function eventShortcut(event) {
+      if (event.getModifierState && event.getModifierState('AltGraph')) return '';
+      var key = event.key, code = event.code || '', keypad = code.indexOf('Numpad') === 0;
+      if (/^Numpad[0-9]$/.test(code)) key = code.slice(-1);
+      else if (/^[a-z0-9]$/i.test(key)) key = key.toUpperCase();
+      else key = { ArrowLeft:'Left', ArrowRight:'Right', ArrowUp:'Up', ArrowDown:'Down', ' ':'Space', Enter:keypad ? 'Enter' : 'Return', Delete:'Delete', Backspace:'Backspace', Home:'Home', End:'End', PageUp:'PageUp', PageDown:'PageDown', Insert:'Insert' }[key];
+      if (!key) return '';
+      return [event.ctrlKey?'Ctrl':'',event.altKey?'Alt':'',event.shiftKey?'Shift':'',event.metaKey?'Meta':'',keypad?'Num':'',key].filter(Boolean).join('+');
+    }
+    function customKey(event) {
+      var spec = s.data && s.data.shortcut_spec;
+      if (!spec || spec.version !== 1 || spec.valid !== true || !Array.isArray(spec.actions)) return false;
+      var key = eventShortcut(event), matches = spec.actions.filter(function (row) { return row.available === true && Array.isArray(row.keys) && row.keys.indexOf(key) >= 0; });
+      if (!key || matches.length !== 1) return false;
+      var action = matches[0].id, target, refs;
+      if (action === 'undo') {
+        var receipt = s.receipt, original = receipt && (receipt.action === 'undo' ? receipt.can_repreview === true && receipt.original_plan_id : receipt.undo && receipt.undo.available === true && receipt.plan_id);
+        if (original && !s.plan) requestPlan({action:'undo',original_plan_id:original});
+        else tell('当前没有可预览的文件撤销；请核对原操作回执。');
+        return true;
+      }
+      if (!s.scan) return false;
+      if (action === 'prev_file' || action === 'next_file') { navigateMedia(action === 'prev_file' ? -1 : 1); return true; }
+      if (action === 'go_parent_folder' || action === 'enter_parent_folder_keypad') { if (s.folder) refreshTargets(s.folder.split('/').slice(0,-1).join('/')); return true; }
+      if (/^enter_subfolder_[1-9]$/.test(action)) { target = (s.targets || [])[Number(action.slice(-1))-1]; if (target && target.exists) refreshTargets(target.target); return true; }
+      if (/^quick_classify_[1-9]$/.test(action)) target = (s.targets || [])[Number(action.slice(-1))-1];
+      else if (action === 'keep_file' || action === 'favorite_file') target = action === 'keep_file' ? selectedTarget() || semanticTarget('default') : semanticTarget('favorite');
+      else if (action === 'delete_file' || action === 'quick_delete_0') { refs = operationRefs(); if (refs.length && s.data.can_write) requestPlan({action:'delete',refs:refs}); return true; }
+      else return false;
+      if (target) classify(target,operationRefs()); else tell('分类目录尚未核实，请重新读取媒体设置或选择有效目录。');
+      return true;
+    }
     function mediaKey(event) {
-      if (event.defaultPrevented || event.isComposing || event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || !current() || locked() || dialog || !view || !s.fixedKeys || !s.scan) return;
+      if (event.defaultPrevented || event.isComposing || event.repeat || !current() || locked() || dialog || !view || (!s.fixedKeys && !s.customKeys)) return;
       var origin = event.target;
       if (!origin.closest('[data-is=media-browser]') || origin.closest('input,textarea,select,button,a,summary,[role=textbox],[contenteditable]:not([contenteditable=false])') || document.querySelector('dialog[open],[aria-modal=true],.media-compare')) return;
+      if (s.customKeys) { if (customKey(event)) { event.preventDefault(); event.stopPropagation(); } return; }
+      if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || !s.scan) return;
       var key = event.key.toLowerCase(), keypad = event.code.indexOf('Numpad') === 0, digit = keypad && /^Numpad[0-9]$/.test(event.code) ? event.code.slice(-1) : key, target, handled = false;
       if (/^[1-9]$/.test(digit)) {
         target = (s.targets || [])[Number(digit) - 1];
@@ -457,13 +510,45 @@
       view.analysis.replaceChildren(); var result=s.analysis;if(!result)return;view.analysis.appendChild(h('p',{},result.summary||'分析已完成'));
       (result.groups||[]).forEach(function(group,i){view.analysis.appendChild(h('p',{class:'small'},'重复组 '+(i+1)+'：'+group.map(names).join('、')));});
     }
+    function settingEqual(left, right) {
+      if (left === right) return true;
+      if (!left || !right || typeof left !== 'object' || typeof right !== 'object' || Array.isArray(left) !== Array.isArray(right)) return false;
+      var a = Object.keys(left).sort(), b = Object.keys(right).sort();
+      return JSON.stringify(a) === JSON.stringify(b) && a.every(function (key) { return settingEqual(left[key],right[key]); });
+    }
+    function confirmSettings(patch, title, description) {
+      var revision=s.data.revision;dialogBox(title,h('div',{},h('p',{},description),h('p',{},'新设置会使旧扫描和计划失效；保存后重新读取核对。')),'保存',function(){
+        if(locked())return;s.saving=true;s.pendingSettings=patch;sync();
+        post('/api/image-sorter/settings',{revision:revision,patch:patch,confirmed:true}).then(function(data){if(!data||!data.revision)throw new Error('保存结果未核实');s.saveUnknown=true;s.message='设置已提交，正在重新读取核对…';return api('/api/image-sorter');}).then(function(data){if(!data.settings||Object.keys(patch).some(function(key){return !settingEqual(data.settings[key],patch[key]);}))throw new Error('设置回读不一致');s.data=data;if(Object.prototype.hasOwnProperty.call(patch,'shortcuts'))s.shortcutDraft=null;else s.draft=null;s.saveUnknown=false;s.pendingSettings=null;s.items=[];s.scan=null;s.plan=null;s.selected.clear();s.folder='';s.targets=data.targets||[];s.message='媒体设置已保存并重新读取；请重新扫描。';}).catch(function(){s.saveUnknown=true;s.message='设置保存结果未核实，请重新读取后核对；不会自动重放保存。';}).finally(function(){s.saving=false;refresh();});
+      });
+    }
+    function saveShortcuts() {
+      var spec=s.data&&s.data.shortcut_spec;if(locked()||!spec||spec.valid!==true)return;
+      var mapping=JSON.parse(JSON.stringify(s.data.settings.shortcuts||{})),seen={};
+      try {
+        spec.actions.forEach(function(row){
+          if(!row.editable)return;var value=s.shortcutDraft[row.id];
+          if(value===row.bindings.join(', '))return;
+          if(!value.trim()){delete mapping[row.id];return;}
+          var keys=value.split(',').map(function(key){return normalizeShortcut(key.trim());});
+          if(!keys.length||keys.length>spec.max_bindings)throw new Error(row.label+'最多设置 '+spec.max_bindings+' 个按键');
+          mapping[row.id]=keys;
+        });
+        spec.actions.forEach(function(row){
+          (mapping[row.id]||row.defaults).forEach(function(key){
+            var normalized=normalizeShortcut(key);
+            if(seen[normalized])throw new Error(row.label+'与「'+seen[normalized]+'」按键冲突');
+            if(row.editable&&!browserShortcut(key))throw new Error(row.label+'包含浏览器或系统保留组合');
+            seen[normalized]=row.label;
+          });
+        });
+      }catch(error){return tell(error.message);}
+      confirmSettings({shortcuts:mapping},'保存自定义快捷键','将保存与桌面共享的快捷键映射。网页固定模式保持现有按键；播放/保留映射保持原状。');
+    }
     function saveSettings() {
       if(locked())return; var f=view.form, patch;
       try{patch={source_folders:f.sources.value.split(/\r?\n/).map(function(v){return v.trim();}).filter(Boolean),work_dir:f.work.value.trim(),classified_target_folders:f.classified.value.split(/\r?\n/).map(function(v){return v.trim();}).filter(Boolean),file_operation_mode:f.mode.value,auto_rename_enabled:f.auto.checked,auto_rename_pattern:f.pattern.value,sort_order:f.sort.value,view_mode:f.viewMode.value,random_sample_size:integer(f.sample,'默认抽样数量',1,2000),duplicate_keep:f.keep.value,filter_screened_files:f.filtered.checked};}catch(error){return tell(error.message);}
-      var revision=s.data.revision;dialogBox('保存媒体设置',h('div',{},h('p',{},'将保存源目录、工作目录、已分类目录与命名扫描选项。仅保存媒体设置，其他配置保持原状。'),h('p',{},'新设置会使旧扫描和计划失效；保存后重新读取核对。')),'保存',function(){
-        if(locked())return;s.saving=true;s.pendingSettings=patch;sync();
-        post('/api/image-sorter/settings',{revision:revision,patch:patch,confirmed:true}).then(function(data){if(!data||!data.revision)throw new Error('保存结果未核实');s.saveUnknown=true;s.message='设置已提交，正在重新读取核对…';return api('/api/image-sorter');}).then(function(data){if(!data.settings||Object.keys(patch).some(function(key){return JSON.stringify(data.settings[key])!==JSON.stringify(patch[key]);}))throw new Error('设置回读不一致');s.data=data;s.draft=null;s.saveUnknown=false;s.pendingSettings=null;s.items=[];s.scan=null;s.plan=null;s.selected.clear();s.folder='';s.targets=data.targets||[];s.message='媒体设置已保存并重新读取；请重新扫描。';}).catch(function(){s.saveUnknown=true;s.message='设置保存结果未核实，请重新读取后核对；不会自动重放保存。';}).finally(function(){s.saving=false;refresh();});
-      });
+      confirmSettings(patch,'保存媒体设置','将保存源目录、工作目录、已分类目录与命名扫描选项。仅保存媒体设置，其他配置保持原状。');
     }
     function render(data) {
       if(!current())return;clearDrag();releaseThumbnails();++targetSequence;s.data=data;if(!s.targets)s.targets=data.targets||[];var settings=data.settings||{};
@@ -489,25 +574,38 @@
       var compare=button('比较图片',function(){var pair=comparison();if(pair.length!==2)return;window.MediaCompare.open({items:s.items,reference:pair[0],candidate:pair[1],trigger:compare,previewUrl:function(row){return ctx.withToken('/api/image-sorter/preview?ref='+encodeURIComponent(row.ref));}});});
       var save=button('保存媒体设置',saveSettings,'primary','settings-save'),reread=button('重新读取设置',function(){load(true);},'','settings-reread'),confirmPlan=button('查看待确认计划',showPlan,'','plan-open'),selected=h('span',{class:'small'}),stats=h('div',{class:'small'}),list=h('div'),analysisHost=h('div'),activity=h('div',{class:'toolbar is-activity'});
       var browse=choices([['list','列表'],['thumbnails','缩略浏览']],'媒体浏览方式',s.browseMode||'list'),grouping=choices([['flat','全部媒体'],['date','按日期分组']],'媒体分组方式',s.groupMode||'flat'),dateTree=h('nav',{class:'is-date-tree','aria-label':'媒体日期分组'}),browseLayout=h('div',{class:'is-media-layout'},dateTree,list),fixedKeys=h('input',{type:'checkbox',checked:!!s.fixedKeys,'aria-label':'启用固定快捷键',title:'仅媒体浏览区聚焦时：D/S/→/↓ 保留到所选目录，无所选时使用默认目录；F 到工作目录收藏；1–9 分类；0/W/↑/Delete 移入删除；A/← 上一项；小键盘 1–9 进入目录、0 或 Backspace 返回。分类均先确认。'}),currentHost=h('div',{class:'toolbar is-current-media'});
-      browse.onchange=function(){s.browseMode=browse.value;drawItems();};fixedKeys.onchange=function(){s.fixedKeys=fixedKeys.checked;};list.setAttribute('data-is','media-browser');list.setAttribute('aria-label','媒体浏览区');list.tabIndex=0;
+      var shortcutSpec=data.shortcut_spec,shortcutValid=!!(shortcutSpec&&shortcutSpec.version===1&&shortcutSpec.valid===true&&Array.isArray(shortcutSpec.actions)),customKeys=h('input',{type:'checkbox',checked:shortcutValid&&!!s.customKeys,'aria-label':'启用自定义快捷键'}),shortcutModeNote=h('p',{class:'small',role:'status','data-is':'shortcut-mode'});
+      if(!shortcutValid)s.customKeys=false;
+      function modeNote(){shortcutModeNote.textContent=s.customKeys?'自定义模式：使用已保存映射；默认 D/→ 下一项，S/↓ 保留到所选目录（无所选时使用默认目录），F 收藏。分类与撤销均先预览确认。':s.fixedKeys?'固定模式：D/S/→/↓ 保留到所选目录，无所选时使用默认目录；F 收藏；1–9 分类；0/W/↑/Delete 移入删除；A/← 上一项。':'快捷键未启用；可选择固定模式或自定义模式，仅媒体浏览区聚焦时生效。';}
+      browse.onchange=function(){s.browseMode=browse.value;drawItems();};fixedKeys.onchange=function(){s.fixedKeys=fixedKeys.checked;if(s.fixedKeys){s.customKeys=false;customKeys.checked=false;}modeNote();};customKeys.onchange=function(){s.customKeys=shortcutValid&&customKeys.checked;if(s.customKeys){s.fixedKeys=false;fixedKeys.checked=false;}modeNote();};modeNote();list.setAttribute('data-is','media-browser');list.setAttribute('aria-label','媒体浏览区');list.tabIndex=0;
+      var shortcutsSave=button('保存自定义快捷键',saveShortcuts,'primary','shortcuts-save'),shortcutsReset=button('恢复默认草稿',function(){if(locked()||!shortcutValid)return;shortcutSpec.actions.forEach(function(row){if(row.editable)s.shortcutDraft[row.id]=row.defaults.join(', ');});refresh();tell('默认映射已填入草稿；保存并重新读取后生效，播放映射保持原状。');},'','shortcuts-reset'),shortcutFields=h('div',{class:'is-fields'}),shortcutEditor=h('details',{'data-is':'shortcut-editor'});
+      shortcutEditor.open=!!s.shortcutEditorOpen;shortcutEditor.ontoggle=function(){s.shortcutEditorOpen=shortcutEditor.open;};
+      if(!s.shortcutDraft)s.shortcutDraft={};
+      if(shortcutValid)shortcutSpec.actions.forEach(function(row){
+        if(typeof s.shortcutDraft[row.id]!=='string')s.shortcutDraft[row.id]=row.bindings.join(', ');
+        var el=h('input',{class:'input',type:'text',maxlength:'170','aria-label':'快捷键：'+row.label,'data-shortcut-action':row.id});el.value=s.shortcutDraft[row.id];
+        if(row.editable){inputs.push(el);el.oninput=function(){s.shortcutDraft[row.id]=el.value;};}else{el.disabled=true;el.readOnly=true;}
+        shortcutFields.appendChild(h('div',{},field(row.label+(row.id==='play_or_keep'?'（网页暂不可用）':''),el),row.reason?h('p',{class:'small'},row.reason):null));
+      });
+      shortcutEditor.append(h('summary',{},'编辑自定义快捷键'),h('p',{class:'small'},shortcutValid?'与桌面共享映射；每项最多 4 个按键，用英文逗号分隔，留空恢复该动作默认值。支持字母、数字、方向与导航键、Shift 组合、Ctrl+Z 和 Num+0–9。浏览器及系统保留组合不可用。未保存的草稿不会改变操作。':'现有快捷键配置无法核实，自定义模式已停用；固定模式仍可使用，请在桌面核对映射。'),shortcutFields,h('div',{class:'toolbar'},shortcutsReset,shortcutsSave));
       grouping.onchange=function(){s.groupMode=grouping.value;s.page=1;drawItems();};
       inputs.push(browse,grouping,fixedKeys);
       inputs.push(kind,search,sort,sample,review,target,outputKind,format,quality,width,height,crf,keep);
       var activityCard=h('section',{class:'card is-activity-card'},activity);
-      view={inputs:inputs,form:form,kind:kind,search:search,sort:sort,sample:sample,review:review,target:target,folderNote:folderNote,dropTargets:dropTargets,current:currentHost,copy:copy,move:move,remove:remove,rename:rename,output:output,md5:md5,duplicates:duplicates,keep:keep,compare:compare,open:open,up:up,home:home,create:create,folderRename:folderRename,folderArchive:folderArchive,save:save,reread:reread,confirmPlan:confirmPlan,selected:selected,stats:stats,list:list,grouping:grouping,dateTree:dateTree,browseLayout:browseLayout,analysis:analysisHost,activity:activity,activityCard:activityCard,drawStamp:0};
+      view={inputs:inputs,form:form,kind:kind,search:search,sort:sort,sample:sample,review:review,target:target,folderNote:folderNote,dropTargets:dropTargets,current:currentHost,copy:copy,move:move,remove:remove,rename:rename,output:output,md5:md5,duplicates:duplicates,keep:keep,compare:compare,open:open,up:up,home:home,create:create,folderRename:folderRename,folderArchive:folderArchive,save:save,reread:reread,confirmPlan:confirmPlan,selected:selected,stats:stats,list:list,grouping:grouping,dateTree:dateTree,browseLayout:browseLayout,analysis:analysisHost,activity:activity,activityCard:activityCard,drawStamp:0,customKeys:customKeys,shortcutValid:shortcutValid,shortcutsSave:shortcutsSave,shortcutsReset:shortcutsReset};
       var scanBtn=button('扫描媒体',scan,'primary','scan');inputs.push(scanBtn);
       body.replaceChildren(
         h('section',{class:'card'},h('div',{class:'row-title'},'媒体目录'),h('div',{class:'is-fields'},field('源目录（每行一个）',form.sources),field('分类工作目录',form.work),field('已分类目录（每行一个）',form.classified)),h('p',{class:'small'},'目录须已存在；只保存媒体设置，不导入或导出配置。'),h('div',{class:'is-fields'},field('默认分类方式',form.mode),field('自动命名',form.auto),field('命名模板',form.pattern),field('默认扫描排序',form.sort),field('桌面视图',form.viewMode),field('默认抽样数量',form.sample),field('默认重复保留',form.keep),field('排除已筛选标记',form.filtered)),h('div',{class:'toolbar'},reread,save)),
         h('section',{class:'card'},h('div',{class:'is-fields'},field('媒体类型',kind),field('搜索文件名',search),field('本次扫描排序',sort),field('本次抽样数量',sample),field('复检当前分类目录',review)),h('div',{class:'toolbar'},stats,scanBtn)),
         h('section',{class:'card'},h('div',{class:'row-title'},'分类目录'),folderNote,h('div',{class:'toolbar'},target,home,up,open),h('div',{class:'toolbar'},create,folderRename,folderArchive),dropTargets),
-        h('section',{class:'card'},h('div',{class:'toolbar'},selected,copy,move,rename,remove),h('div',{class:'toolbar'},md5,keep,duplicates,compare),h('div',{class:'toolbar'},field('浏览方式',browse),field('媒体分组',grouping),field('固定快捷键',fixedKeys)),currentHost,browseLayout,analysisHost),
+        h('section',{class:'card'},h('div',{class:'toolbar'},selected,copy,move,rename,remove),h('div',{class:'toolbar'},md5,keep,duplicates,compare),h('div',{class:'toolbar'},field('浏览方式',browse),field('媒体分组',grouping),field('固定快捷键',fixedKeys),field('自定义快捷键',customKeys)),shortcutModeNote,shortcutEditor,currentHost,browseLayout,analysisHost),
         h('section',{class:'card'},h('div',{class:'row-title'},'另存媒体'),h('div',{class:'is-fields'},field('媒体类型',outputKind),field('格式',format),field('图片质量',quality),field('最大宽度',width),field('最大高度',height),field('视频质量 CRF',crf)),h('p',{class:'small'},'宽高为 0 时保持原尺寸；图片质量 1–100，视频 CRF 18–35。视频输出 MP4；LIVP 和多帧 GIF 仅预览。'),h('div',{class:'toolbar'},confirmPlan,output)),
         activityCard);
       drawTargets();drawItems();drawAnalysis();drawReceipt();notice.textContent=s.message||'';sync();attachJob();
     }
     function load(reread) {
       var sequence=++readSequence;tell('正在读取媒体设置…');
-      api('/api/image-sorter').then(function(data){if(!current()||sequence!==readSequence)return;if(reread){s.draft=null;s.saveUnknown=false;s.pendingSettings=null;s.plan=null;s.scan=null;s.items=[];s.selected.clear();s.folder='';s.targets=data.targets||[];s.message='已重新读取媒体设置；请核对目录与选项后重新扫描。';}render(data);notice.textContent=s.message==='正在读取媒体设置…'?'':s.message;}).catch(function(error){if(!current()||sequence!==readSequence)return;notice.replaceChildren(h('span',{},plainError('媒体设置读取失败',error)),button('重试读取',function(){load(reread);}));});
+      api('/api/image-sorter').then(function(data){if(!current()||sequence!==readSequence)return;if(reread){s.draft=null;s.shortcutDraft=null;s.saveUnknown=false;s.pendingSettings=null;s.plan=null;s.scan=null;s.items=[];s.selected.clear();s.folder='';s.targets=data.targets||[];s.message='已重新读取媒体设置；请核对目录与选项后重新扫描。';}render(data);notice.textContent=s.message==='正在读取媒体设置…'?'':s.message;}).catch(function(error){if(!current()||sequence!==readSequence)return;notice.replaceChildren(h('span',{},plainError('媒体设置读取失败',error)),button('重试读取',function(){load(reread);}));});
     }
     s.refresh=function(){if(!current())return;if(s.data)render(s.data);else load();};
     page.addEventListener('keydown',mediaKey);

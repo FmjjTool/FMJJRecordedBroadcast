@@ -191,6 +191,8 @@
 
 ### 媒体筛选（image-sorter）
 
+GET /api/image-sorter 另返回 version=1 的 shortcut_spec（28动作、有效性、默认/已存映射、网页可执行/可编辑能力）；无效旧映射不回传原值且自定义模式停用。POST /api/image-sorter/settings 允许独立 patch.shortcuts，仍须 revision 与 confirmed=true，执行边界严格检查动作、1–4按键、类型、冲突及网页保留组合；play_or_keep 的存在性和值必须与原配置完全一致。设置变化使旧扫描和计划失效；保存后须GET回读核对，不自动重放未知保存。
+
 根分类目标 DTO 的 semantic_key 由既有内置分类常量给出；嵌套或自定义目录没有根语义。网页固定保留/收藏键只使用唯一、完整且为根内置的对应目标，仍提交一次性分类计划并显式确认，不直接执行文件变更。
 
 copy/move/delete计划可额外接受next_ref（空串表示本轮无指定下一项），必须属于同一原扫描已显示且不在本批处理范围内的成员。POST /api/image-sorter/scan可单独接受{after_plan_id}，不能混入任何查询覆盖；只对同一进程完整逐项verified/classified_recorded成功、未撤销且设置/源根/工作根未变的回执开放一次只读续扫。先消费资格并撤销旧scan，再完整观察，只返回原显示剩余成员的新refs、after_plan_id与fresh next_ref；未知/取消/部分/重放/过期均拒绝。页面取消意图、离页/重挂载或状态/回执故障不自动续扫，原回执保留，新写操作仍须新计划确认。

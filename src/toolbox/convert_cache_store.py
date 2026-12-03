@@ -1269,7 +1269,7 @@ _IMAGE_SORTER_FIELDS = {
     "source_folders", "work_dir", "classified_target_folders",
     "file_operation_mode", "auto_rename_enabled", "auto_rename_pattern",
     "sort_order", "view_mode", "random_sample_size", "duplicate_keep",
-    "filter_screened_files",
+    "filter_screened_files", "shortcuts",
 }
 
 
@@ -1297,6 +1297,10 @@ def _image_sorter_patch(patch):
             valid = type(value) is bool
         elif key in enums:
             valid = type(value) is str and value in enums[key]
+        elif key == "shortcuts":
+            from image_sorter.core.shortcut_spec import validate_shortcuts
+            validate_shortcuts(value, for_browser=True)
+            valid = True
         elif key == "random_sample_size":
             valid = type(value) is int and 1 <= value <= 2000
         else:
@@ -1314,13 +1318,23 @@ def _image_sorter_context(document, directory_path):
     if type(section) is not dict:
         raise ValueError("invalid_image_sorter_settings")
     selected = {key: copy.deepcopy(section.get(key, DEFAULT_SETTINGS[key]))
-                for key in _IMAGE_SORTER_FIELDS}
+                for key in _IMAGE_SORTER_FIELDS if key != "shortcuts"}
     _image_sorter_patch(selected)
+    from image_sorter.core.shortcut_spec import validate_shortcuts
+    try:
+        selected["shortcuts"] = validate_shortcuts(section.get("shortcuts", {}))
+        shortcuts_valid = True
+    except ValueError:
+        # Do not expose or rewrite invalid legacy mappings. Other scoped
+        # preferences remain usable; only custom shortcut editing is blocked.
+        selected["shortcuts"] = {}
+        shortcuts_valid = False
     raw = json.dumps(section, ensure_ascii=False, sort_keys=True,
                      separators=(",", ":"), allow_nan=False).encode("utf-8")
     if len(raw) > 1024 * 1024:
         raise ValueError("invalid_image_sorter_settings")
     return {"settings": selected, "revision": hashlib.sha256(raw).hexdigest(),
+            "shortcuts_valid": shortcuts_valid,
             "cache_root": str(Path(directory_path) / "image_sorter")}
 
 
@@ -1342,6 +1356,16 @@ def save_image_sorter_settings(primary, fallback, patch, expected_revision):
         before = _image_sorter_context(document, primary)
         if before["revision"] != expected_revision:
             raise ValueError("image_sorter_settings_changed")
+        if "shortcuts" in patch:
+            if not before["shortcuts_valid"]:
+                raise ValueError("invalid_image_sorter_shortcuts")
+            old = document.get("image_sorter", {}).get("shortcuts", {})
+            new = patch["shortcuts"]
+            # Web cannot execute this action, so it must not edit/remove its
+            # desktop mapping, including the distinction between absent/set.
+            if (("play_or_keep" in old) != ("play_or_keep" in new)
+                    or old.get("play_or_keep") != new.get("play_or_keep")):
+                raise ValueError("unsupported_image_sorter_shortcut_change")
         section = dict(document.get("image_sorter", {}), **patch)
         document["image_sorter"] = section
         _image_sorter_context(document, primary)

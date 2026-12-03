@@ -19,6 +19,7 @@ import time
 from image_sorter.constants import BUILTIN_FOLDERS, SUPPORTED_IMAGE_FORMATS, SUPPORTED_FORMATS
 from image_sorter.core.classification import render_auto_rename_stem
 from image_sorter.core import safe_cache
+from image_sorter.core.shortcut_spec import browser_spec
 from . import image_sorter_guard as guard
 from . import image_sorter_media as media
 from .image_sorter_guard import recording_directory
@@ -164,6 +165,8 @@ def overview():
                 'work_dir_name': Path(settings['work_dir']).name if settings['work_dir'] else '',
                 'targets': targets(settings), 'can_write': bool(settings['work_dir']),
                 'settings': settings, 'revision': ctx['revision'],
+                'shortcut_spec': browser_spec(settings.get('shortcuts', {}),
+                                              valid=ctx.get('shortcuts_valid', False)),
                 'note': '写操作先预览再确认；删除移入「删除」目录。视频预览为首帧，另存不会覆盖源文件。'}
 
 
