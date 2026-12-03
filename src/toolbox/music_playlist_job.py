@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -28,6 +29,12 @@ from music.playlist_service import PlaylistWriteError
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    try:
+        _validate_args(args)
+        targets = _resolve_targets(args.target)
+    except ValueError as exc:
+        print(f"参数无效：{exc}")
+        return 2
 
     if args.capabilities:
         for row in service.capabilities():
@@ -56,7 +63,6 @@ def main(argv: list[str] | None = None) -> int:
         print("歌曲清单为空，未生成任何计划。")
         return 1
 
-    targets = _resolve_targets(args.target)
     if not targets:
         print("没有可执行的目标平台。")
         return 1
@@ -200,15 +206,41 @@ def _load_sources(args) -> tuple[list[service.SourceSong], str]:
 
 
 def _resolve_targets(value: str) -> list[str]:
+    if type(value) is not str:
+        raise ValueError("目标平台格式不正确")
     value = (value or "all").strip().lower()
     if value == "all":
         return service.supported_targets()
     targets = []
     for part in value.replace("，", ",").split(","):
         platform = part.strip()
-        if platform and platform not in targets:
-            targets.append(platform)
-    return [platform for platform in targets if platform in service.WRITERS]
+        if not platform:
+            raise ValueError("目标平台列表含空项")
+        if platform in targets:
+            raise ValueError(f"目标平台重复：{platform}")
+        if platform not in service.supported_targets():
+            raise ValueError(f"未知或不支持的目标平台：{platform}")
+        targets.append(platform)
+    return targets
+
+
+def _validate_args(args) -> None:
+    if type(args.limit) is not int or not 0 <= args.limit <= 10000:
+        raise ValueError("--limit 必须为 0 到 10000 之间的整数")
+    if (type(args.min_score) not in (int, float) or not math.isfinite(args.min_score)
+            or not 0 <= args.min_score <= 1):
+        raise ValueError("--min-score 必须是 0 到 1 之间的有限数值")
+    if type(args.search_limit) is not int or not 1 <= args.search_limit <= 20:
+        raise ValueError("--search-limit 必须为 1 到 20 之间的整数")
+    for name, value, maximum in (("--search-interval", args.search_interval, 10.0),
+                                 ("--add-interval", args.add_interval, 30.0)):
+        if (type(value) not in (int, float) or not math.isfinite(value)
+                or not 0 <= value <= maximum):
+            raise ValueError(f"{name} 必须是 0 到 {maximum:g} 之间的有限数值")
+    if type(args.show) is not int or not 0 <= args.show <= 200:
+        raise ValueError("--show 必须为 0 到 200 之间的整数")
+    if args.resume and not args.apply:
+        raise ValueError("--resume 只能与 --apply 一起使用")
 
 
 def _print_match_progress(index: int, total: int, source, item) -> None:

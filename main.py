@@ -19,6 +19,45 @@ if __name__ == "__main__":
     import multiprocessing as _image_multiprocessing
     _image_multiprocessing.freeze_support()
 
+# Reject ambiguous early entry points before importing workers, initializing
+# scheduled-process state, or starting any business handler.  The selectors
+# below mirror the dispatch branches in this module; aliases that choose a
+# different target are intentionally separate selectors.
+_EARLY_ENTRY_SELECTORS = (
+    "--tcdoc-image-probe-worker",
+    "--tcdoc-audio-probe-worker",
+    "--tcdoc-job-worker",
+    "--webui-isolated-worker",
+    "--wechat-unified-capture-worker",
+    "--wechat-video-capture-worker",
+    "--wechat-reading-detect-worker",
+    "--webui",
+    "--tcdoc-collect",
+    "--tracker-collect",
+    "--music-collect",
+    "--quark-backup",
+    "--webwiki-analytics",
+    "--fan-groups-snapshot",
+    "--info-collect",
+    "--chaohua-collect",
+    "--douyin-index-collect",
+    "--music-playlist",
+)
+
+def _reject_ambiguous_early_entry(argv):
+    selected = [flag for flag in _EARLY_ENTRY_SELECTORS if flag in argv]
+    repeated = any(argv.count(flag) > 1 for flag in selected)
+    if len(selected) > 1 or repeated:
+        try:
+            if sys.stderr is not None:
+                sys.stderr.write("入口参数冲突：一次只能指定一个运行模式。\n")
+        except Exception:
+            pass
+        raise SystemExit(2)
+
+
+_reject_ambiguous_early_entry(sys.argv)
+
 if "--tcdoc-image-probe-worker" in sys.argv:
     from toolbox.tcdoc.image_probe import worker_main as _image_probe_main
 
