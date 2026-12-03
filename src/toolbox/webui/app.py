@@ -1156,16 +1156,24 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
 
     server.get("/api/tcdoc/body", lambda req: tcdoc.body(req.q("doc_key")))
 
-    server.get("/api/tcdoc/versions", lambda req: tcdoc.versions(req.q("doc_key")))
+    server.get("/api/tcdoc/versions", lambda req: tcdoc.versions(
+        req.q("doc_key"), offset=req.q_int("offset", 0, 0),
+        limit=req.q_int("limit", 200, 1, 200), expected_index=req.q("expected_index")))
     server.get("/api/tcdoc/versions/open", lambda req: tcdoc.open_version(
-        req.q("doc_key"), req.q("version_id")))
+        req.q("doc_key"), req.q("version_id"), expected_stamp=req.q("expected_stamp")))
     server.get("/api/tcdoc/versions/rows", lambda req: tcdoc.version_table_page(
         req.q("doc_key"), req.q("version_id"), req.q("tab_id"),
-        req.q_int("page", 1, 1), req.q("sort_column"), req.q("direction")))
+        req.q_int("page", 1, 1), req.q("sort_column"), req.q("direction"),
+        expected_stamp=req.q("expected_stamp")))
+    server.get("/api/tcdoc/versions/body", lambda req: tcdoc.version_body_chunk(
+        req.q("doc_key"), req.q("version_id"), req.q("page_id"),
+        expected_stamp=req.q("expected_stamp"), offset=req.q_int("offset", 0, 0),
+        limit=req.q_int("limit", 65536, 1, 65536)))
 
     def tcdoc_version_image(req):
         data, mime = tcdoc.version_image(
-            req.q("doc_key"), req.q("version_id"), req.q("asset_id"))
+            req.q("doc_key"), req.q("version_id"), req.q("asset_id"),
+            expected_stamp=req.q("expected_stamp"))
         return BytesResponse(data, mime)
     server.get("/api/tcdoc/versions/image", tcdoc_version_image)
 

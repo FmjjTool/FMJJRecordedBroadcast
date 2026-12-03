@@ -1865,6 +1865,10 @@ class TcDocPage(BasePage):
             else f"已保存子表范围：{len(chosen)}/{len(names)} 张", "success")
 
     def _fill_doc_table(self):
+        # A refused refresh must not reveal rows from an older identity when
+        # the loading placeholder gives way to the existing panel.
+        self.doc_table.setRowCount(0)
+        self._metric_doc_snapshot = None
         docs = [dict(doc) for doc in self.docs]
         self._doc_rows = list(docs)
         self._doc_sorter.attach(self._doc_rows)
@@ -1928,6 +1932,7 @@ class TcDocPage(BasePage):
         index = self.tabs.currentIndex() if index is None else index
         daily = index == self.daily_tab_index
         table = self.table_daily if daily else self.table_snap
+        table.setRowCount(0)
         doc = self.current_doc()
         revision = self._data_revision
 
@@ -1964,7 +1969,8 @@ class TcDocPage(BasePage):
             if daily:
                 for row in rows:
                     data.append((row["ts"], "-" if row["views"] is None else row["views"],
-                                 _fmt_delta(row["views_delta"]), row["members"],
+                                 _fmt_delta(row["views_delta"]),
+                                 "-" if row["members"] is None else row["members"],
                                  _fmt_delta(row["members_delta"]),
                                  "-" if row["readers"] is None else row["readers"]))
             else:
@@ -2018,7 +2024,7 @@ class TcDocPage(BasePage):
             else:
                 views = "-" if row["views"] is None else row["views"]
                 self.latest_label.setText(
-                    f"最新记录 {row['date']} · 浏览量 {views} · 成员 {row['members']}"
+                    f"最新记录 {row['date']} · 浏览量 {views} · 成员 {row['members'] if row['members'] is not None else '-'}"
                     f" · 已查看 {row['readers'] if row['readers'] is not None else '-'}")
 
         run_bg(lambda: metrics_reader.read_overview(

@@ -132,7 +132,7 @@ def body_resources(pages, batch):
     return result
 
 
-def version_resources(doc_key, version, entries, batch):
+def version_resources(doc_key, version, entries, batch, *, expected_stamp=""):
     from . import version_service
     result = []
     for entry in entries[:MAX_PREVIEW_IMAGES]:
@@ -141,7 +141,8 @@ def version_resources(doc_key, version, entries, batch):
         try:
             batch.check()
             if entry.get("asset_id"):
-                pixels = version_service.preview_asset(doc_key, version, entry["asset_id"], batch)
+                pixels = version_service.preview_asset(doc_key, version, entry["asset_id"], batch,
+                                                       expected_stamp=expected_stamp)
         except PreviewStopped:
             result.append(("已达图片预览额度，请选择单篇或稍后重试", None))
             break

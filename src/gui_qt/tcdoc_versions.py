@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QFont, QTextCharFormat, QTextCursor, QTextDocument, QTextImageFormat
 from PySide6.QtWidgets import (
@@ -18,6 +21,58 @@ from toolbox.tcdoc.preview_images import PreviewBatch, version_resources
 from gui_qt.tcdoc_image_resources import RasterTextBrowser
 
 PAGE_SIZE = 200
+BODY_CHUNK_SIZE = 65536
+BODY_DISPLAY_CHARS = 8 * 1024 * 1024
+BODY_DISPLAY_BYTES = 32 * 1024 * 1024
+_READ_FAILURES = frozenset(("resources", "timeout", "changed", "busy", "unavailable", "cancelled"))
+
+
+class _PreviewError(ValueError):
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__(reason)
+
+
+def _checkpoint(cancelled, deadline=None):
+    # The worker only captures an Event and a clock, never a Qt object.
+    def check():
+        if cancelled.is_set():
+            raise _PreviewError("cancelled")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _PreviewError("timeout")
+    return check
+
+
+def _failure(action, error):
+    reason = getattr(error, "reason", "")
+    messages = {
+        "resources": "超过显示或读取资源上限，请选择较小的工作表或正文后重试",
+        "timeout": "超过读取时间上限，请刷新后重试",
+        "changed": "采集版本发生变化，请刷新后重试",
+        "busy": "采集版本正在更新，请稍后重试",
+        "unavailable": "受控读取暂不可用，请稍后重试",
+        "cancelled": "读取已取消，请重新选择",
+    }
+    return f"{action}失败：{messages.get(reason, '文件可能损坏或已移走，请刷新后重试')}"
+
+
+def _run_preview(work, done):
+    # common.run_bg transports failures as text. Preserve only known categories,
+    # without exposing native messages, file paths or arbitrary exception text.
+    def guarded():
+        try:
+            return work()
+        except Exception as error:
+            reason = getattr(error, "reason", "")
+            raise _PreviewError(reason if type(reason) is str and reason in _READ_FAILURES
+                                else "operation") from None
+
+    def delivered(value, error):
+        if error:
+            reason = error if type(error) is str and error in _READ_FAILURES else "operation"
+            error = _PreviewError(reason)
+        done(value, error)
+    return run_bg(guarded, delivered)
 
 
 def _display(value):
@@ -33,7 +88,7 @@ class _VersionText(RasterTextBrowser):
         self.setOpenExternalLinks(False)
         self._sizes = {}
 
-    def show_content(self, title, text, images, batch=None):
+    def begin_content(self, title, batch=None):
         if batch is None:
             self.clear()
         else:
@@ -45,7 +100,16 @@ class _VersionText(RasterTextBrowser):
         cursor.insertText(str(title or ""), heading)
         cursor.insertBlock()
         cursor.setCharFormat(QTextCharFormat())
-        cursor.insertText(str(text or ""))
+        self.setTextCursor(cursor)
+
+    def append_text(self, text):
+        cursor = QTextCursor(self.document())
+        cursor.movePosition(QTextCursor.End)
+        cursor.insertText(str(text or ""), QTextCharFormat())
+
+    def append_images(self, images, batch):
+        cursor = QTextCursor(self.document())
+        cursor.movePosition(QTextCursor.End)
         for index, (name, pixels) in enumerate(images):
             cursor.insertBlock()
             cursor.insertText(str(name or "图片"))
@@ -64,6 +128,11 @@ class _VersionText(RasterTextBrowser):
             fmt.setHeight(width * item["height"] / max(1, item["width"]))
             cursor.insertImage(fmt)
         self.moveCursor(QTextCursor.Start)
+
+    def show_content(self, title, text, images, batch=None):
+        self.begin_content(title, batch)
+        self.append_text(text)
+        self.append_images(images, batch)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -131,11 +200,16 @@ class TcDocVersionsDialog(QDialog):
         self._closed = False
         self._loading = False
         self._request = 0
+        self._request_cancel = threading.Event()
+        self._view_request = 0
+        self._view_cancel = threading.Event()
         self._asset_request = 0
         self._version = ""
+        self._package_stamp = ""
         self._content = {}
-        self._ordered_rows = []
         self._shown_rows = []
+        self._sort_column, self._descending = "", False
+        self._history_status = ""
         self._page = self._pages = 1
         self._render = 0
         self._positioned = False
@@ -273,19 +347,83 @@ class TcDocVersionsDialog(QDialog):
         self.version_combo.setEnabled(not value)
         self.open_btn.setEnabled(not value and bool(self._selected_id()))
 
-    def refresh(self):
+    def _cancel_view(self):
+        self._view_cancel.set()
+        self._view_cancel = threading.Event()
+        self._view_request += 1
+        self._render += 1
+        self._asset_request += 1
+        previous = getattr(self, "_asset_batch", None)
+        if previous is not None:
+            previous.cancel()
+        self._asset_batch = None
+        self._shown_rows = []
+        self.table.clearContents()
+        self.table.setRowCount(0)
+        self.table.horizontalHeader().setVisible(False)
+        self.detail.clear()
+        self.body_view.clear()
+        self.page_label.clear()
+        for button in (self.first_btn, self.prev_btn, self.next_btn, self.last_btn):
+            button.setEnabled(False)
+
+    def _begin_request(self):
+        self._request_cancel.set()
+        self._request_cancel = threading.Event()
         self._request += 1
-        request = self._request
+        self._cancel_view()
+        self._version = self._package_stamp = ""
+        self._content = {}
+        self.sheet_combo.clear()
+        self.page_combo.clear()
+        self.stack.setCurrentWidget(self.empty)
+        return self._request, _checkpoint(self._request_cancel, time.monotonic() + 60)
+
+    def _view_alive(self, request, view_request):
+        return self._alive(request) and view_request == self._view_request
+
+    def refresh(self):
         keep = self._selected_id()
+        request, check = self._begin_request()
+        doc_key = self._doc["key"]
+        self.version_combo.clear()
         self._busy(True)
         self.status.setText("正在读取采集版本…")
+
+        def work():
+            rows, seen = [], set()
+            offset, stamp, signature = 0, "", None
+            while True:
+                check()
+                data = version_service.read_local_index(doc_key, offset=offset,
+                    limit=PAGE_SIZE, expected_index=stamp, check=check)["result"]
+                check()
+                current = (data["index_stamp"], data["total"], data["invalid_count"])
+                if signature is None:
+                    signature = current
+                if (current != signature or data["offset"] != offset
+                        or data["total"] > 20000):
+                    raise _PreviewError("changed")
+                for row in data["rows"]:
+                    if row["version_id"] in seen:
+                        raise _PreviewError("changed")
+                    seen.add(row["version_id"])
+                    rows.append(row)
+                next_offset = data["next_offset"]
+                if next_offset == -1:
+                    if len(rows) != data["total"]:
+                        raise _PreviewError("changed")
+                    return rows
+                if next_offset != len(rows) or next_offset <= offset:
+                    raise _PreviewError("changed")
+                offset, stamp = next_offset, data["index_stamp"]
 
         def done(rows, error):
             if not self._alive(request):
                 return
             self._busy(False)
             if error:
-                self.status.setText("读取采集版本失败，请点「刷新」重试")
+                self.status.setText(_failure("读取采集版本", error))
                 return
             self.version_combo.blockSignals(True)
             self.version_combo.clear()
@@ -303,16 +441,15 @@ class TcDocVersionsDialog(QDialog):
                 self.stack.setCurrentWidget(self.empty)
                 self.status.setText("当前文档还没有采集版本，完成一次采集后可在此打开")
 
-        run_bg(lambda: version_service.list_versions(self._doc["key"]), done)
+        _run_preview(work, done)
 
     def open_selected(self):
         version = self._selected_id()
         if not version:
             self.status.setText("请从列表选择采集版本后再打开")
             return
-        self._request += 1
-        self._asset_request += 1
-        request = self._request
+        request, check = self._begin_request()
+        doc_key = self._doc["key"]
         self._busy(True)
         self.status.setText("正在打开采集版本…")
 
@@ -321,15 +458,17 @@ class TcDocVersionsDialog(QDialog):
                 return
             self._busy(False)
             if error:
-                self.status.setText("打开采集版本失败：文件可能损坏或已移走，请刷新后重试")
+                self.status.setText(_failure("打开采集版本", error))
                 return
             self._version = version
             self._content = content
+            self._package_stamp = content["package_stamp"]
             meta = content.get("meta") or {}
             state = "部分采集，含此前保留内容" if meta.get("complete") is False else "采集已完成"
             missing = int(meta.get("missing_images") or 0)
-            self.status.setText(f"历史只读 · {meta.get('label') or version} · {state}"
-                                + (f" · 缺图 {missing} 张" if missing else ""))
+            self._history_status = (f"历史只读 · {meta.get('label') or version} · {state}"
+                                    + (f" · 缺图 {missing} 张" if missing else ""))
+            self.status.setText(self._history_status)
             self.sheet_combo.clear()
             self.page_combo.clear()
             for index, sheet in enumerate(content.get("sheets") or []):
@@ -347,7 +486,12 @@ class TcDocVersionsDialog(QDialog):
                 self.empty.setText("该次采集没有可预览的表格或正文，请选择其他版本")
                 self.stack.setCurrentWidget(self.empty)
 
-        run_bg(lambda: version_service.read_version(self._doc["key"], version), done)
+        def work():
+            check()
+            data = version_service.read_local_version(doc_key, version, check=check)["result"]
+            check()
+            return data
+        _run_preview(work, done)
 
     def _sheet(self):
         number = _combo_data(self.sheet_combo)
@@ -355,23 +499,13 @@ class TcDocVersionsDialog(QDialog):
         return sheets[number] if isinstance(number, int) and 0 <= number < len(sheets) else {}
 
     def _show_sheet(self, *_args):
-        self._asset_request += 1
-        self.detail.clear()
         self.sorter.col, self.sorter.ascending = -1, True
         self.table.horizontalHeader().setSortIndicatorShown(False)
         self._sort_changed(-1, True)
 
     def _sort_changed(self, column, ascending):
-        sheet = self._sheet()
-        columns = sheet.get("columns") or []
-        rows = list(sheet.get("rows") or [])
-        if 0 <= column <= len(columns):
-            name = (columns[column - 1].get("name") if isinstance(columns[column - 1], dict)
-                    else str(columns[column - 1])) if column else None
-            rows = table_sort.sort_records(rows, lambda row: table_sort.sort_key(
-                (row.get("values") or {}).get(name) if column else row.get("row_no")), ascending)
-        self._ordered_rows = rows
-        self._pages = max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE)
+        self._sort_column = str(column) if 0 <= column <= len(self._sheet().get("columns") or []) else ""
+        self._descending = not ascending
         self._page = 1
         self._fill_table()
 
@@ -381,19 +515,53 @@ class TcDocVersionsDialog(QDialog):
         self._fill_table()
 
     def _fill_table(self):
-        self._render += 1
-        self._asset_request += 1
-        self.detail.clear()
+        self._cancel_view()
+        sheet = self._sheet()
+        if not sheet or not self._version:
+            self.progress.setVisible(False)
+            self.status.setText("请从列表选择历史工作表后重试")
+            return
+        request, view_request = self._request, self._view_request
+        doc_key, version, stamp = self._doc["key"], self._version, self._package_stamp
+        tab_id, page = sheet["tab_id"], self._page
+        sort_column, descending = self._sort_column, self._descending
+        check = _checkpoint(self._view_cancel, time.monotonic() + 60)
+        self.progress.setVisible(True)
+        self.status.setText("正在读取历史工作表…")
+
+        def work():
+            check()
+            data = version_service.read_local_table_page(doc_key, version, tab_id,
+                expected_stamp=stamp, page=page, page_size=PAGE_SIZE,
+                sort_column=sort_column, descending=descending, check=check)["result"]
+            check()
+            if data["package_stamp"] != stamp or data["sheet"] != sheet:
+                raise _PreviewError("changed")
+            return data
+
+        def done(data, error):
+            if not self._view_alive(request, view_request):
+                return
+            self.progress.setVisible(False)
+            if error:
+                self.status.setText(_failure("读取历史工作表", error))
+                return
+            self._page, self._pages = data["page"], data["pages"]
+            self._shown_rows = data["rows"]
+            self.status.setText(self._history_status)
+            self._render_table(data["sheet"], data["total"])
+        _run_preview(work, done)
+
+    def _render_table(self, sheet, total):
         serial = self._render
-        columns = self._sheet().get("columns") or []
+        columns = sheet.get("columns") or []
         names = [str(c.get("name") or "") if isinstance(c, dict) else str(c) for c in columns]
-        self._shown_rows = self._ordered_rows[(self._page - 1) * PAGE_SIZE:self._page * PAGE_SIZE]
         self.table.setColumnCount(len(names) + 1)
         self.table.setHorizontalHeaderLabels(["行号"] + names)
         self.table.clearContents()
         self.table.setRowCount(len(self._shown_rows))
         self.table.horizontalHeader().setVisible(bool(self._shown_rows))
-        self.page_label.setText(f"第 {self._page} / {self._pages} 页 · 共 {len(self._ordered_rows):,} 条".replace(",", " "))
+        self.page_label.setText(f"第 {self._page} / {self._pages} 页 · 共 {total:,} 条".replace(",", " "))
         for button in (self.first_btn, self.prev_btn):
             button.setEnabled(self._page > 1)
         for button in (self.next_btn, self.last_btn):
@@ -427,37 +595,105 @@ class TcDocVersionsDialog(QDialog):
     def _show_body(self, *_args):
         number = _combo_data(self.page_combo)
         pages = self._content.get("pages") or []
-        if isinstance(number, int) and 0 <= number < len(pages):
-            page = pages[number]
-            self._load_images(self.body_view, page.get("title"), page.get("text"), page.get("images") or [])
+        self._cancel_view()
+        if not isinstance(number, int) or not 0 <= number < len(pages):
+            self.progress.setVisible(False)
+            self.status.setText("请从列表选择正文页面后重试")
+            return
+        page = pages[number]
+        total = page["total_chars"]
+        if total > BODY_DISPLAY_CHARS:
+            self.progress.setVisible(False)
+            self.status.setText(_failure("读取历史正文", _PreviewError("resources")))
+            return
+        request, view_request = self._request, self._view_request
+        doc_key, version, stamp = self._doc["key"], self._version, self._package_stamp
+        page_id = page["id"]
+        check = _checkpoint(self._view_cancel, time.monotonic() + 60)
+        self.body_view.begin_content(page.get("title"))
+        self.progress.setVisible(True)
+        self.status.setText("正在读取历史正文 · 0 字…")
+        used_bytes = 0
 
-    def _load_images(self, view, title, text, entries):
+        def read_chunk(offset):
+            def work():
+                check()
+                data = version_service.read_local_body_chunk(doc_key, version, page_id,
+                    expected_stamp=stamp, offset=offset, limit=BODY_CHUNK_SIZE, check=check)["result"]
+                check()
+                if (data["package_stamp"] != stamp or data["page"] != page
+                        or data["offset"] != offset or data["total_chars"] != total
+                        or data["next_offset"] != offset + len(data["text"])
+                        or data["complete"] != (data["next_offset"] == total)
+                        or not data["complete"] and data["next_offset"] <= offset):
+                    raise _PreviewError("changed")
+                return data, len(data["text"].encode("utf-8"))
+
+            def done(value, error):
+                nonlocal used_bytes
+                if not self._view_alive(request, view_request):
+                    return
+                try:
+                    check()
+                    if error:
+                        raise error
+                    data, size = value
+                    if (size > BODY_DISPLAY_BYTES - used_bytes
+                            or data["next_offset"] > BODY_DISPLAY_CHARS):
+                        raise _PreviewError("resources")
+                    used_bytes += size
+                except Exception as exc:
+                    self._view_cancel.set()
+                    self.body_view.clear()
+                    self.progress.setVisible(False)
+                    self.status.setText(_failure("读取历史正文", exc))
+                    return
+                self.body_view.append_text(data["text"])
+                if data["complete"]:
+                    self.progress.setVisible(False)
+                    self.status.setText(self._history_status)
+                    self.body_view.moveCursor(QTextCursor.Start)
+                    self._load_images(self.body_view, page.get("title"), "",
+                                      page.get("images") or [], append_only=True)
+                else:
+                    self.status.setText(f"正在读取历史正文 · {data['next_offset']:,} / {total:,} 字…".replace(",", " "))
+                    read_chunk(data["next_offset"])
+            _run_preview(work, done)
+        read_chunk(0)
+
+    def _load_images(self, view, title, text, entries, *, append_only=False):
         previous = getattr(self, "_asset_batch", None)
         if previous is not None:
             previous.cancel()
+        # Start the image deadline after text collection. This dialog owns and
+        # cancels the batch on every replacement and close, including append mode.
         batch = self._asset_batch = PreviewBatch()
+        if not append_only:
+            view.show_content(title, text, [], batch)
         self._asset_request += 1
-        request, version = self._asset_request, self._version
-        view.show_content(title, text, [])
+        request, version, stamp = self._asset_request, self._version, self._package_stamp
+        doc_key = self._doc["key"]
         if not entries:
             return
 
         def work():
-            return version_resources(self._doc["key"], version, entries, batch)
+            return version_resources(doc_key, version, entries, batch, expected_stamp=stamp)
 
         def done(images, error):
-            if self._closed or not isValid(self) or request != self._asset_request or version != self._version:
+            if (self._closed or not isValid(self) or request != self._asset_request
+                    or version != self._version or stamp != self._package_stamp):
                 return
             if error:
-                view.show_content(title, text, [("图片读取失败，请重新打开此版本", None)])
-            else:
-                view.show_content(title, text, images, batch)
-        run_bg(work, done)
+                images = [("图片读取失败，请重新打开此版本", None)]
+            view.append_images(images, batch)
+        _run_preview(work, done)
 
     def _retire(self):
         if self._closed:
             return
         self._closed = True
+        self._request_cancel.set()
+        self._view_cancel.set()
         previous = getattr(self, "_asset_batch", None)
         if previous is not None:
             previous.cancel()

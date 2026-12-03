@@ -236,26 +236,38 @@ class TCDocService:
             lambda **callbacks: webui_tcdoc_maintenance.rebuild_metric_reports(
                 body.get("doc_keys"), confirmed=body.get("confirmed"), **callbacks), identity=True)
 
-    def versions(self, doc_key: str) -> dict:
+    def versions(self, doc_key: str, *, offset: int = 0, limit: int = 200,
+                 expected_index: str = "") -> dict:
         from toolbox import webui_tcdoc_versions
-        return webui_tcdoc_versions.overview(doc_key)
+        return webui_tcdoc_versions.overview(
+            doc_key, offset=offset, limit=limit, expected_index=expected_index)
 
-    def open_version(self, doc_key: str, version_id: str) -> dict:
+    def open_version(self, doc_key: str, version_id: str, *,
+                     expected_stamp: str = "") -> dict:
         from toolbox import webui_tcdoc_versions
-        return webui_tcdoc_versions.open_version(doc_key, version_id)
+        return webui_tcdoc_versions.open_version(
+            doc_key, version_id, expected_stamp=expected_stamp)
 
     def version_image(self, doc_key: str, version_id: str,
-                      asset_id: str) -> tuple[bytes, str]:
+                      asset_id: str, *, expected_stamp: str = "") -> tuple[bytes, str]:
         from toolbox import webui_tcdoc_versions
-        return webui_tcdoc_versions.image(doc_key, version_id, asset_id)
+        return webui_tcdoc_versions.image(
+            doc_key, version_id, asset_id, expected_stamp=expected_stamp)
 
     def version_table_page(self, doc_key: str, version_id: str, tab_id: str,
-                           page: int, sort_column: str, direction: str) -> dict:
+                           page: int, sort_column: str, direction: str, *,
+                           expected_stamp: str = "") -> dict:
         from toolbox import webui_tcdoc_versions
         if direction not in ("", "asc", "desc"):
             raise ValueError("排序方向无效，请重新选择")
         return webui_tcdoc_versions.table_page(doc_key, version_id, tab_id, page,
-                                               sort_column, direction == "desc")
+            sort_column, direction == "desc", expected_stamp=expected_stamp)
+
+    def version_body_chunk(self, doc_key: str, version_id: str, page_id: str, *,
+                           expected_stamp: str, offset: int = 0, limit: int = 65536) -> dict:
+        from toolbox import webui_tcdoc_versions
+        return webui_tcdoc_versions.body_chunk(doc_key, version_id, page_id,
+            expected_stamp=expected_stamp, offset=offset, limit=limit)
 
     def body_image(self, doc_key: str, page_id: str,
                    image_key: str) -> tuple[bytes, str]:

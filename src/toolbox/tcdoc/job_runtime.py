@@ -672,6 +672,9 @@ class _WindowsJob:
 
     def __init__(self):
         self.handle = None
+        self._stop_lock = threading.RLock()
+        self._members = {}
+        self._cleanup_failed = False
         if os.name != "nt":
             raise JobRuntimeError("resources")
         self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -682,6 +685,12 @@ class _WindowsJob:
             "TerminateJobObject": ([wintypes.HANDLE, wintypes.UINT], wintypes.BOOL),
             "QueryInformationJobObject": ([wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p], wintypes.BOOL),
             "CloseHandle": ([wintypes.HANDLE], wintypes.BOOL),
+            "GetCurrentProcess": ([], wintypes.HANDLE),
+            "DuplicateHandle": ([wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE,
+                ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.BOOL),
+            "OpenProcess": ([wintypes.DWORD, wintypes.BOOL, wintypes.DWORD], wintypes.HANDLE),
+            "IsProcessInJob": ([wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)], wintypes.BOOL),
+            "WaitForSingleObject": ([wintypes.HANDLE, wintypes.DWORD], wintypes.DWORD),
         }
         for name, (args, result) in signatures.items():
             function = getattr(self.kernel, name)
@@ -716,6 +725,14 @@ class _WindowsJob:
     def assign(self, process):
         if not self.kernel.AssignProcessToJobObject(self.handle, int(process._handle)):
             raise JobRuntimeError("resources")
+        # Keep an owned synchronization handle even if the worker exits before
+        # the final Job accounting query reports zero active processes.
+        current, held = self.kernel.GetCurrentProcess(), wintypes.HANDLE()
+        if not self.kernel.DuplicateHandle(current, int(process._handle), current,
+                ctypes.byref(held), 0, False, 2):
+            self._cleanup_failed = True
+            raise JobRuntimeError("resources")
+        self._members[process.pid] = held.value
 
     def resume(self, process):
         ntdll = ctypes.WinDLL("ntdll")
@@ -724,9 +741,45 @@ class _WindowsJob:
         if ntdll.NtResumeProcess(int(process._handle)) != 0:
             raise JobRuntimeError("start")
 
+    def _capture_members(self):
+        """Hold only verified members before stopping this owned Job.
+
+        This also runs in the watchdog, before termination makes the Job's
+        active-process list empty. No PID is ever individually terminated.
+        """
+        class Members(ctypes.Structure):
+            _fields_ = [("assigned", wintypes.DWORD), ("listed", wintypes.DWORD),
+                        ("pids", ctypes.c_size_t * MAX_PROCESSES)]
+        members = Members()
+        if (not self.kernel.QueryInformationJobObject(self.handle, 3, ctypes.byref(members),
+                ctypes.sizeof(members), None) or members.assigned != members.listed
+                or members.listed > MAX_PROCESSES):
+            self._cleanup_failed = True
+            return
+        for pid in members.pids[:members.listed]:
+            if pid in self._members:
+                continue
+            held = self.kernel.OpenProcess(0x100000 | 0x1000, False, pid)
+            if not held:
+                self._cleanup_failed = True
+                continue
+            belongs = wintypes.BOOL()
+            if (not self.kernel.IsProcessInJob(held, self.handle, ctypes.byref(belongs))
+                    or not belongs.value):
+                self._cleanup_failed = True
+                self.kernel.CloseHandle(held)
+                continue
+            self._members[int(pid)] = held
+
     def terminate(self):
-        if self.handle is not None:
-            self.kernel.TerminateJobObject(self.handle, 1)
+        with self._stop_lock:
+            if self.handle is not None:
+                try:
+                    self._capture_members()
+                except Exception:
+                    self._cleanup_failed = True
+                if not self.kernel.TerminateJobObject(self.handle, 1):
+                    self._cleanup_failed = True
 
     def stop(self, deadline):
         if self.handle is None:
@@ -736,11 +789,23 @@ class _WindowsJob:
                         ("user", "kernel", "period_user", "period_kernel")] + [
                 (name, wintypes.DWORD) for name in ("faults", "total", "active", "terminated")]
         self.terminate()
+        # Job accounting can reach active==0 before process handles signal.
+        # Keep the original cleanup deadline and quarantine on uncertainty.
+        for held in tuple(self._members.values()):
+            remaining = max(0, int((deadline - time.monotonic()) * 1000))
+            if self.kernel.WaitForSingleObject(held, remaining) != 0:
+                return False
+        if self._cleanup_failed:
+            return False
         while True:
             account = Account()
             if not self.kernel.QueryInformationJobObject(self.handle, 1, ctypes.byref(account), ctypes.sizeof(account), None):
                 return False
             if account.active == 0:
+                for pid, held in tuple(self._members.items()):
+                    if not self.kernel.CloseHandle(held):
+                        return False
+                    del self._members[pid]
                 if not self.kernel.CloseHandle(self.handle):
                     return False
                 self.handle = None

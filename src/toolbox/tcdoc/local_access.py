@@ -6,6 +6,8 @@ proofs are never accepted as input. Existing callers are not redirected here.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import math
 from pathlib import Path
@@ -27,9 +29,14 @@ MAX_OPERATIONS = 2_000_000
 MAX_SETTINGS_BYTES = 32 * 1024 * 1024
 MAX_INDEX_ENTRIES = 20_000
 MAX_DESCRIPTORS = 2000
+MAX_ASSET_BYTES = 32 * 1024 * 1024
+MAX_ASSET_CHUNK = 65536
+_ASSET_MIMES = frozenset(("image/png", "image/jpeg", "image/gif",
+                          "image/webp", "image/bmp", "image/avif"))
 OPERATIONS = frozenset((
     "local_version_index", "local_version_open",
-    "local_version_table_page", "local_version_body_chunk"))
+    "local_version_table_page", "local_version_body_chunk",
+    "local_version_asset_chunk"))
 _SEAL = object()
 _ACTIVE = ContextVar("tcdoc_local_read_operation", default=None)
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -267,11 +274,15 @@ def validate_request(value):
         keys.add("tab_id")
     if op == "local_version_body_chunk":
         keys.add("page_id")
+    if op == "local_version_asset_chunk":
+        keys.add("asset_id")
     if (set(selector) != keys or type(selector["doc_key"]) is not str
             or _KEY.fullmatch(selector["doc_key"]) is None
             or "version_id" in selector and not _version(selector["version_id"])
             or any(not _text(selector[name], 256, empty=False) for name in
                    (keys - {"doc_key", "version_id"}))):
+        _reject("input")
+    if op == "local_version_asset_chunk" and not _stamp(selector["asset_id"]):
         _reject("input")
     if op == "local_version_index":
         if (set(options) != {"source", "offset", "limit", "expected_index"}
@@ -284,7 +295,7 @@ def validate_request(value):
         expected = {"expected_stamp"}
         if op == "local_version_table_page":
             expected |= {"page", "page_size", "sort_column", "descending"}
-        elif op == "local_version_body_chunk":
+        elif op in ("local_version_body_chunk", "local_version_asset_chunk"):
             expected |= {"offset", "limit"}
         if set(options) != expected or not _stamp(options["expected_stamp"], empty=op == "local_version_open"):
             _reject("input")
@@ -298,6 +309,10 @@ def validate_request(value):
         if op == "local_version_body_chunk" and (
                 not _int(options["offset"], 0, 128 * 1024 * 1024)
                 or not _int(options["limit"], 1, 262144)):
+            _reject("input")
+        if op == "local_version_asset_chunk" and (
+                not _int(options["offset"], 0, MAX_ASSET_BYTES)
+                or not _int(options["limit"], 1, MAX_ASSET_CHUNK)):
             _reject("input")
     return _snapshot(value)
 
@@ -406,7 +421,9 @@ def validate_result(request, value):
         common = {"meta", "package_stamp"}
         keys = {"local_version_open": {"sheets", "pages"},
                 "local_version_table_page": {"sheet", "rows", "total", "page", "pages", "page_size"},
-                "local_version_body_chunk": {"page", "offset", "next_offset", "total_chars", "text", "complete"}}[op]
+                "local_version_body_chunk": {"page", "offset", "next_offset", "total_chars", "text", "complete"},
+                "local_version_asset_chunk": {"asset_id", "mime", "sha256", "total_bytes",
+                    "offset", "next_offset", "data_base64", "complete"}}[op]
         _exact(data, common | keys)
         validate_meta(data["meta"], request["selector"]["version_id"])
         if (not _stamp(data["package_stamp"]) or options["expected_stamp"]
@@ -441,7 +458,7 @@ def validate_result(request, value):
                 for part in row["values"].values():
                     validate_cell(part)
                 _images(row["images"])
-        else:
+        elif op == "local_version_body_chunk":
             validate_page(data["page"])
             if (data["meta"]["source"] != "body"
                     or data["page"]["id"] != request["selector"]["page_id"]
@@ -455,6 +472,27 @@ def validate_result(request, value):
                     or data["next_offset"] != data["offset"] + len(data["text"])
                     or type(data["complete"]) is not bool
                     or data["complete"] != (data["next_offset"] == data["total_chars"])):
+                _reject()
+        else:
+            if (data["asset_id"] != request["selector"]["asset_id"]
+                    or data["sha256"] != data["asset_id"]
+                    or type(data["mime"]) is not str or data["mime"] not in _ASSET_MIMES
+                    or not _int(data["total_bytes"], 1, MAX_ASSET_BYTES)
+                    or not _int(data["offset"], 0, data["total_bytes"])
+                    or data["offset"] != options["offset"]
+                    or type(data["data_base64"]) is not str
+                    or len(data["data_base64"]) > 4 * ((options["limit"] + 2) // 3)):
+                _reject()
+            try:
+                decoded = base64.b64decode(data["data_base64"], validate=True)
+            except (ValueError, binascii.Error):
+                _reject()
+            if (base64.b64encode(decoded).decode("ascii") != data["data_base64"]
+                    or len(decoded) != min(options["limit"], data["total_bytes"] - data["offset"])
+                    or type(data["next_offset"]) is not int
+                    or data["next_offset"] != data["offset"] + len(decoded)
+                    or type(data["complete"]) is not bool
+                    or data["complete"] != (data["next_offset"] == data["total_bytes"])):
                 _reject()
     _encoded_limit(value)
     return _snapshot(value)
@@ -627,7 +665,8 @@ def execute(request):
         function = {"local_version_index": versions._local_version_index,
                     "local_version_open": versions._local_version_open,
                     "local_version_table_page": versions._local_version_table_page,
-                    "local_version_body_chunk": versions._local_version_body_chunk}[request["operation"]]
+                    "local_version_body_chunk": versions._local_version_body_chunk,
+                    "local_version_asset_chunk": versions._local_version_asset_chunk}[request["operation"]]
         data = function(**request["selector"], **request["options"])
         operation.check()
         result = validate_result(request, {"schema": 2, "permission": "local-read-v1",

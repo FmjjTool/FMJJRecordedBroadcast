@@ -6,6 +6,11 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import math
+import time
+
 
 def _document(doc_key: str) -> dict:
     from . import config
@@ -72,17 +77,15 @@ def table_page(doc_key: str, version_id: str, tab_id: str,
 
 
 def read_asset(doc_key: str, version_id: str, asset_id: str) -> tuple[bytes, str]:
-    """只提供校验通过的内置位图，绝不从历史记录里的 URL 或路径补读。"""
-    from . import versions
-
-    doc = _document(doc_key)
-    return versions.read_asset(doc["key"], version_id, asset_id)
+    """Read digest-bound bytes only through the bounded local worker."""
+    return read_local_asset(doc_key, version_id, asset_id)
 
 
-def preview_asset(doc_key: str, version_id: str, asset_id: str, batch):
+def preview_asset(doc_key: str, version_id: str, asset_id: str, batch, *, expected_stamp: str = ""):
     """Decode the verified archive bytes only inside the bounded raster worker."""
     batch.check()
-    data, _mime = read_asset(doc_key, version_id, asset_id)
+    data, _mime = read_local_asset(doc_key, version_id, asset_id,
+                                  expected_stamp=expected_stamp, check=batch.check)
     batch.check()
     return batch.decode(data, max_bytes=32 * 1024 * 1024)
 
@@ -120,3 +123,79 @@ def read_local_body_chunk(doc_key: str, version_id: str, page_id: str, *,
     return local_access.call("local_version_body_chunk", {"doc_key": doc_key,
         "version_id": version_id, "page_id": page_id},
         {"expected_stamp": expected_stamp, "offset": offset, "limit": limit}, check=check)
+
+
+def read_local_asset_chunk(doc_key: str, version_id: str, asset_id: str, *,
+                           expected_stamp: str, offset: int = 0, limit: int = 65536,
+                           check=None, timeout: float = 60.0) -> dict:
+    """Return one strictly validated, digest-bound local archive chunk."""
+    from . import local_access
+    return local_access.call("local_version_asset_chunk", {"doc_key": doc_key,
+        "version_id": version_id, "asset_id": asset_id},
+        {"expected_stamp": expected_stamp, "offset": offset, "limit": limit},
+        check=check, timeout=timeout)
+
+
+def read_local_asset(doc_key: str, version_id: str, asset_id: str, *,
+                     expected_stamp: str = "", check=None, timeout: float = 60.0) -> tuple[bytes, str]:
+    """Reassemble a local asset under one deadline, including descriptor lookup.
+
+    Any failed chunk discards the accumulated bytes. No legacy archive reader,
+    online credential, URL or caller-supplied filesystem path is consulted.
+    """
+    started = time.monotonic()
+    from . import local_access as access
+    if (type(timeout) not in (int, float) or not math.isfinite(timeout)
+            or not 0 < timeout <= access.MAX_SECONDS
+            or check is not None and not callable(check)
+            or not access._stamp(expected_stamp, empty=True)
+            or not access._stamp(asset_id)):
+        raise access.LocalAccessError("input")
+    deadline = started + timeout
+    def checkpoint():
+        if time.monotonic() >= deadline:
+            raise access.LocalAccessError("timeout")
+        if check is not None:
+            check()
+        if time.monotonic() >= deadline:
+            raise access.LocalAccessError("timeout")
+    def remaining():
+        checkpoint()
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise access.LocalAccessError("timeout")
+        return min(access.MAX_SECONDS, left)
+    # Validate the selectors before any native launch, even when the package
+    # descriptor must first supply its expected stamp.
+    access.make_request("local_version_asset_chunk", {"doc_key": doc_key,
+        "version_id": version_id, "asset_id": asset_id},
+        {"expected_stamp": expected_stamp or "0" * 64, "offset": 0,
+         "limit": access.MAX_ASSET_CHUNK}, timeout=timeout)
+    if not expected_stamp:
+        descriptor = access.call("local_version_open", {"doc_key": doc_key,
+            "version_id": version_id}, {"expected_stamp": ""},
+            check=checkpoint, timeout=remaining())
+        expected_stamp = descriptor["result"]["package_stamp"]
+    offset, signature, buffer = 0, None, bytearray()
+    while True:
+        value = read_local_asset_chunk(doc_key, version_id, asset_id,
+            expected_stamp=expected_stamp, offset=offset,
+            limit=access.MAX_ASSET_CHUNK, check=checkpoint, timeout=remaining())
+        checkpoint()
+        data = value["result"]
+        current = tuple(data[name] for name in ("meta", "package_stamp",
+            "asset_id", "mime", "sha256", "total_bytes"))
+        if signature is None:
+            signature = current
+        if current != signature or data["offset"] != offset:
+            raise access.LocalAccessError("changed")
+        part = base64.b64decode(data["data_base64"], validate=True)
+        if len(part) > access.MAX_ASSET_BYTES - len(buffer):
+            raise access.LocalAccessError("resources")
+        buffer.extend(part)
+        offset = data["next_offset"]
+        if data["complete"]:
+            if len(buffer) != data["total_bytes"] or hashlib.sha256(buffer).hexdigest() != asset_id:
+                raise access.LocalAccessError("protocol")
+            checkpoint()
+            return bytes(buffer), data["mime"]

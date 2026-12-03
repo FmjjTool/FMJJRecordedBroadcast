@@ -9,6 +9,7 @@ owner 管理。版本永久保留，不自动删除；无凭据、浏览器状�
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -889,3 +890,64 @@ def _local_version_body_chunk(doc_key, version_id, page_id, offset=0, limit=6553
             "offset": offset, "next_offset": offset + len(text),
             "total_chars": len(page["text"]), "text": text,
             "complete": offset + len(text) == len(page["text"])}
+
+
+def _local_version_asset_chunk(doc_key, version_id, asset_id, offset=0,
+                               limit=65536, expected_stamp=""):
+    """Verify an entire declared member while retaining only the selected bytes.
+
+    This credential-free archive worker never imports an image decoder. The
+    caller verifies the complete byte stream before its bounded raster worker
+    handles the image format and pixels.
+    """
+    from . import local_access as access
+    operation = access.active_operation()
+    access.make_request("local_version_asset_chunk", {"doc_key": doc_key,
+        "version_id": version_id, "asset_id": asset_id},
+        {"offset": offset, "limit": limit, "expected_stamp": expected_stamp})
+    target = _target(doc_key, version_id)
+    before = _local_info(target)
+    operation.check()
+    package, manifest = _package(doc_key, version_id)
+    try:
+        meta, stamp = _local_manifest(manifest, version_id, operation)
+        if stamp != expected_stamp:
+            raise access.LocalAccessError("changed")
+        asset = manifest["assets"].get(asset_id)
+        if asset is None:
+            raise VersionError("采集版本中没有该图片")
+        entry = asset["entry"]
+        declared = manifest["files"][entry]["size"]
+        if (type(declared) is not int or not 0 < declared <= access.MAX_ASSET_BYTES
+                or offset > declared):
+            raise VersionError("采集版本图片大小或片段位置无效")
+        digest, consumed, selected = hashlib.sha256(), 0, bytearray()
+        with package.open(entry) as stream:
+            while True:
+                operation.step()
+                chunk = stream.read(min(access.MAX_ASSET_CHUNK, declared - consumed + 1))
+                operation.check()
+                if not chunk:
+                    break
+                start = consumed
+                consumed += len(chunk)
+                if consumed > declared:
+                    raise VersionError("采集版本图片完整性校验失败")
+                operation.charge(len(chunk))
+                digest.update(chunk)
+                left, right = max(start, offset), min(consumed, offset + limit)
+                if left < right:
+                    selected.extend(chunk[left - start:right - start])
+        if consumed != declared or digest.hexdigest() != asset_id:
+            raise VersionError("采集版本图片完整性校验失败")
+        operation.check()
+    finally:
+        package.close()
+    operation.check()
+    if _local_info(target) != before:
+        raise access.LocalAccessError("changed")
+    return {"meta": meta, "package_stamp": stamp, "asset_id": asset_id,
+            "mime": asset["mime"], "sha256": asset_id, "total_bytes": declared,
+            "offset": offset, "next_offset": offset + len(selected),
+            "data_base64": base64.b64encode(selected).decode("ascii"),
+            "complete": offset + len(selected) == declared}
