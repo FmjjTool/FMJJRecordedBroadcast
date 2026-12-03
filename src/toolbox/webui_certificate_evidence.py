@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import json
 import ntpath
 
 from toolbox import certificate_evidence
+from toolbox.output_privacy import json_bytes, public_payload
+
+
+def _public_output(value):
+    try:
+        return json.loads(json_bytes(public_payload(value)))
+    except Exception:
+        raise ValueError() from None
 
 
 def overview() -> dict:
-    return certificate_evidence.list_exports(
-        output_root=certificate_evidence.configured_output_root())
+    return _public_output(certificate_evidence.list_exports(
+        output_root=certificate_evidence.configured_output_root()))
 
 
 def export(payload: dict, *, is_cancelled=lambda: False,

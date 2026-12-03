@@ -7,18 +7,46 @@ No Web-specific copy of model settings or component state is maintained.
 
 from __future__ import annotations
 
+import json
+import math
 import os
 from pathlib import Path
 
 from toolbox.config_manager import load_convert_config
+from toolbox.output_privacy import json_bytes, public_payload
 from toolbox.livestream_summary import optional_runtime
 from toolbox.livestream_summary.local_options import FIELD_SPECS
 
 
+def _public_result(value):
+    try:
+        return json.loads(json_bytes(public_payload(value)))
+    except Exception:
+        raise ValueError() from None
+
+
+def _progress_callback(consumer):
+    def progress(percent, message):
+        try:
+            if (type(percent) not in (int, float)
+                    or (type(percent) is float and not math.isfinite(percent))
+                    or type(message) is not str or len(message) > 16384
+                    or len(message.encode("utf-8")) > 16384):
+                return
+            output = _public_result({"percent": percent, "message": message})
+            percent, message = output["percent"], output["message"]
+            if len(message.encode("utf-8")) > 16384:
+                return
+        except Exception:
+            return
+        consumer(percent, message)
+    return progress
+
+
 def overview() -> dict:
     data = optional_runtime.status()
-    return {**data, "fields": FIELD_SPECS,
-            "note": "CPU / GPU 模块与 GGUF 模型均为可选下载，标准版及 FULL 版均不内置。"}
+    return _public_result({**data, "fields": FIELD_SPECS,
+            "note": "CPU / GPU 模块与 GGUF 模型均为可选下载，标准版及 FULL 版均不内置。"})
 
 
 def _work_root() -> Path:
@@ -36,7 +64,7 @@ def model_sources() -> dict:
     try:
         root = _work_root()
     except ValueError as exc:
-        return {"items": [], "note": str(exc)}
+        return _public_result({"items": [], "note": str(exc)})
     items = []
     visited = 0
     for base, dirs, files in os.walk(root, followlinks=False):
@@ -62,8 +90,8 @@ def model_sources() -> dict:
                 continue
             items.append({"id": relative, "name": relative, "size": size})
             if len(items) >= 200:
-                return {"items": items, "note": "仅列出前 200 个 GGUF 首文件。"}
-    return {"items": items, "note": "从工作目录导入；分片模型请选择首文件并保留其余分片。"}
+                return _public_result({"items": items, "note": "仅列出前 200 个 GGUF 首文件。"})
+    return _public_result({"items": items, "note": "从工作目录导入；分片模型请选择首文件并保留其余分片。"})
 
 
 def _source_path(value) -> Path:
@@ -124,7 +152,7 @@ def run_action(action: str, payload: dict, *, on_progress=None,
                is_cancelled=None) -> dict:
     payload = prepare_action(action, payload)
     cancel = _CancelFlag(is_cancelled or (lambda: False))
-    progress = on_progress or (lambda _percent, _message: None)
+    progress = _progress_callback(on_progress or (lambda _percent, _message: None))
     if action == "install-runtime":
         item = optional_runtime.install_runtime(payload["backend"],
                                                 progress=progress, cancel=cancel)
@@ -143,4 +171,4 @@ def run_action(action: str, payload: dict, *, on_progress=None,
     else:
         item = {"removed": optional_runtime.remove_model(payload["id"])}
         summary = "所选模型已删除，导入源文件与推理模块保留"
-    return {"summary": summary, "item": item}
+    return _public_result({"summary": summary, "item": item})
