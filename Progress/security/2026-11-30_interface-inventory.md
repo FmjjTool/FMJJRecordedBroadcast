@@ -1,5 +1,16 @@
 # SEC-04 接口安全存量盘点与局部隔离验收
 
+## 追加现行状态：SEC-17正文历史、额度候选与运行时独审（2026-12-03）
+
+本节仅补充候选实现与反例结论，**SEC-17仍OPEN、原口径12大包不减，未提升任何候选生产能力**；详见[专项现行独审节](SEC-17_2026-12-03.md#续批正文历史-sql额度候选与运行时声明独审2026-12-03)。
+
+- D2原owner四表v3最终80/80；history独立v4九字段、删除页历史保留、last+1 ID、20000条/16MiB/4000批次、26个真实archive AST golden及SQL往返，原同组1/64→64/64、扩展72/72。后续独审仍找到三处cleanup首错覆盖和doc_key子类计量缺口，旧通过数不抵销反例。新history_cleanup_successor同组2/12→12/12、补充5/5、原72原字节回归72/72；失败清理仅一次、如实未确认、受保护阶段失败session拒复用。没有fixed-base authority/online raw sink/bundle/caller/CAS或SQLite峰值证明。
+- D4 token/创建集合/真实Windows文件sink与copied Q22仅隔离接缝；最终普通同组57项基线17pass/6fail/34error，正逆各57/57，但独立描述符/stream归属仍实际RED。后续专项自动安全审核拒绝后停止，无修复、复测或重委派；candidate_qualified=false，生产reserve_plan仍拒绝。DPL01–07、其它writer/DB全峰值/跨进程部署均缺。
+- D7纯声明与lease模型纠正frozen FFprobe独立工具映射：固定同组3/6→6/6；原99未改98/99保留旧错误fixture冲突，只修fixture的V2为99/99、附加19/19。Root核83项清单、8生产源、除fixture外AST一致；无实际loader/执行lease/runtime/DLL/publisher/frozen验收，production profile仍空。
+- 证据分别在_smoking/sec17_body_generation_20261203/{owner_successor,history_successor,root_history_review,history_cleanup_successor}、sec17_entry_budget_20261203/token_successor、sec17_runtime_closure_20261203/policy_successor及其Root读回目录。大括号仅为目录简写，不是执行命令。候选均未接生产，不把纯模型/SQL/AST/普通套件拼成全应用覆盖。
+- 前一离线正文/图片D3子项已实际提交f790bd53b1d1568804c1d87144d3de8360350ab0；并行Web增量后提交前再次Python12/12、Node25/25，自有14路径已入库。此次仅三报告自有段本地提交，沿用本轮10:36:46成功fetch，不是重新fetch；保留他人WIP/index，不push/构建/发布。
+- C1空合同、五类整体验收及原受拒HANDLE专项仍阻塞；本次D4专项拒绝另作为该包内部阻塞如实保留。无真实Cookie/配置/业务数据/API/用户实例操作，受拒专项与历史受拒清理未换工具重试。
+
 ## 追加现行状态：SEC-17离线正文受管读取与同内容图片（2026-12-03）
 
 本节只更新D3本地正文子项，[专项报告](SEC-17_2026-12-03.md#续批离线正文固定读取同内容图片与迟到响应拒绝2026-12-03)记录逐接口底层与证据；SEC-17仍OPEN、已知12大包不减。
