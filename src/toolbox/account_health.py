@@ -50,6 +50,9 @@ STATE_TEXT = {STATE_OK: "已登录", STATE_WARN: "无法验证", STATE_BAD: "未
 _LOCK = threading.RLock()
 _FORGOTTEN_PLATFORMS: set[str] = set()
 _CACHE_INVALID = False
+# Only the latest in-flight check may publish a platform's derived status.
+# Tickets contain no credentials and exist only while a check is running.
+_PROBE_TICKETS: dict[str, object] = {}
 
 
 # ==================== 缓存读写 ====================
@@ -158,9 +161,10 @@ def forget_platform_login(platform: str) -> None:
     """平台重新登录/清除 Cookie 后：缓存立刻作废，下次检测重问。"""
     global _CACHE_INVALID
     with _LOCK:
+        platform = str(platform)
+        _PROBE_TICKETS.pop(platform, None)
         data = _read()
-        if data["platforms"].pop(str(platform), None) is not None:
-            platform = str(platform)
+        if data["platforms"].pop(platform, None) is not None:
             if not _write(data):
                 if (platform in _FORGOTTEN_PLATFORMS
                         or len(_FORGOTTEN_PLATFORMS) < MAX_PLATFORM_ENTRIES):
@@ -287,8 +291,8 @@ def probe_platform(platform: str) -> tuple[str, str, str]:
     try:
         from tracker import whoami
         info = whoami.probe(platform) or {}
-    except Exception as exc:  # noqa: BLE001 - 单个平台异常不影响整批
-        return STATE_WARN, "", f"检测失败：{exc}"
+    except Exception:  # noqa: BLE001 - 单个平台异常不影响整批
+        return STATE_WARN, "", "检测失败，暂时无法验证"
     ok = info.get("ok")
     username = str(info.get("username") or "")
     if ok is True:
@@ -323,8 +327,21 @@ def _store_platform(platform: str, state: str, username: str, detail: str) -> No
 
 
 def _probe_and_store(platform: str) -> None:
-    state, username, detail = probe_platform(platform)
-    _store_platform(platform, state, username, detail)
+    ticket = object()
+    with _LOCK:
+        if (platform not in _PROBE_TICKETS
+                and len(_PROBE_TICKETS) >= MAX_PLATFORM_ENTRIES):
+            return
+        _PROBE_TICKETS[platform] = ticket
+    try:
+        state, username, detail = probe_platform(platform)
+        with _LOCK:
+            if _PROBE_TICKETS.get(platform) is ticket:
+                _store_platform(platform, state, username, detail)
+    finally:
+        with _LOCK:
+            if _PROBE_TICKETS.get(platform) is ticket:
+                _PROBE_TICKETS.pop(platform, None)
 
 
 def refresh(accounts=None, only_platforms=None, progress=None,

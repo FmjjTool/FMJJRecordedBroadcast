@@ -1,0 +1,243 @@
+"""Read-only, bounded login probes for the account manager's candidate cookies.
+
+Only the two registered routes may receive the supplied in-memory credential.
+Uses direct pinned sockets, never environment/system proxies, a cookie jar,
+redirects, retries, browser state or authentication storage.
+"""
+from __future__ import annotations
+
+import json
+import math
+import ssl
+import threading
+import time
+
+from toolbox.quark import download_http as wire
+
+MAX_BODY_BYTES = 256 * 1024
+MAX_SECONDS = 10.0
+_SLOTS = threading.BoundedSemaphore(4)
+_ROUTES = {
+    'bilibili': ('api.bilibili.com', '/x/web-interface/nav', 'https://www.bilibili.com/'),
+    'acfun': ('www.acfun.cn', '/rest/pc-direct/user/personalInfo', 'https://www.acfun.cn/'),
+}
+
+
+class _ProbeError(ValueError):
+    """Fixed, local failure; no remote text, URL or credential is exposed."""
+
+
+class _AuthRequired(_ProbeError):
+    pass
+
+
+class _Budget:
+    def __init__(self, cancelled):
+        self.deadline = time.monotonic() + MAX_SECONDS
+        self.cancelled = cancelled
+        self.revoked = False
+        self.lock = threading.RLock()
+
+    def check(self):
+        with self.lock:
+            if not self.revoked and self.cancelled is not None:
+                try:
+                    self.revoked = bool(self.cancelled())
+                except Exception:
+                    self.revoked = True
+            if self.revoked or time.monotonic() >= self.deadline:
+                self.revoked = True
+                raise _ProbeError('Login probe stopped')
+
+    def stopped(self):
+        try:
+            self.check()
+            return False
+        except _ProbeError:
+            return True
+
+
+def _json(content, budget):
+    # Bound nesting and container allocation before the JSON decoder runs.
+    depth = separators = 0
+    quoted = escaped = False
+    for index, byte in enumerate(content):
+        if index % 8192 == 0:
+            budget.check()
+        if quoted:
+            if escaped:
+                escaped = False
+            elif byte == 92:
+                escaped = True
+            elif byte == 34:
+                quoted = False
+        elif byte == 34:
+            quoted = True
+        elif byte in (91, 123):
+            depth += 1
+            if depth > 20:
+                raise _ProbeError('Login response structure exceeded budget')
+        elif byte in (93, 125):
+            depth -= 1
+        elif byte in (44, 58):
+            separators += 1
+            if separators > 8192:
+                raise _ProbeError('Login response structure exceeded budget')
+
+    def pairs(values):
+        result = {}
+        for key, value in values:
+            if key in result:
+                raise _ProbeError('Duplicate login response field')
+            result[key] = value
+        return result
+
+    def integer(value):
+        if len(value) > 40:
+            raise _ProbeError('Login response number exceeded budget')
+        return int(value)
+
+    def number(value):
+        result = float(value)
+        if not math.isfinite(result):
+            raise _ProbeError('Invalid login response number')
+        return result
+
+    def constant(_value):
+        raise _ProbeError('Invalid login response number')
+
+    value = json.loads(content.decode('utf-8-sig'), object_pairs_hook=pairs,
+                       parse_int=integer, parse_float=number, parse_constant=constant)
+    budget.check()
+    if type(value) is not dict:
+        raise _ProbeError('Invalid login response structure')
+    return value
+
+
+def _exchange(provider, cookie, user_agent, budget):
+    host, path, referer = _ROUTES[provider]
+    connection = raw = None
+    try:
+        budget.check()
+        addresses = wire._addresses(host, budget.stopped, budget.deadline)
+        budget.check()
+        # Unlike create_default_context, this does not enable SSLKEYLOGFILE.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_default_certs()
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        # The shared connection applies this timeout to TCP and then TLS.
+        # Reserve room for both blocking phases inside the remaining budget.
+        connection = wire._PinnedHTTPSConnection(
+            host, addresses, min(5.0, max(.001, (budget.deadline - time.monotonic()) / 2)),
+            context, budget.stopped, budget.deadline)
+        connection.connect()
+        budget.check()
+        connection._download_socket = connection.sock
+        connection._download_socket.settimeout(min(5.0, max(.01, budget.deadline - time.monotonic())))
+        wire._watch_transfer(connection, budget.stopped, budget.deadline)
+        connection.putrequest('GET', path, skip_accept_encoding=True)
+        for key, value in {'User-Agent': user_agent, 'Accept': 'application/json',
+                           'Referer': referer, 'Cookie': cookie,
+                           'Accept-Encoding': 'identity', 'Connection': 'close'}.items():
+            budget.check()
+            connection.putheader(key, value)
+        budget.check()
+        connection.endheaders()
+        raw = connection.getresponse()
+        budget.check()
+        pairs = raw.getheaders()
+        if (len(pairs) > 64 or sum(len(k) + len(v) + 4 for k, v in pairs) > 16384
+                or any(sum(k.lower() == name for k, _ in pairs) > 1 for name in
+                       ('content-type', 'content-encoding', 'content-length', 'transfer-encoding'))):
+            raise _ProbeError('Invalid login response headers')
+        response = wire.DownloadResponse(connection, raw, budget.stopped, budget.deadline)
+        if response.status_code == 401:
+            raise _AuthRequired('Login required')
+        if response.status_code != 200:
+            raise _ProbeError('Login response unavailable')
+        if response.headers.get('content-type', '').split(';', 1)[0].strip().lower() != 'application/json':
+            raise _ProbeError('Invalid login response type')
+        if response.content_length is not None and response.content_length > MAX_BODY_BYTES:
+            raise _ProbeError('Login response exceeded budget')
+        content = bytearray()
+        for chunk in response.iter_content(8192):
+            budget.check()
+            if len(content) + len(chunk) > MAX_BODY_BYTES:
+                raise _ProbeError('Login response exceeded budget')
+            content.extend(chunk)
+        budget.check()
+        return _json(bytes(content), budget)
+    finally:
+        wire._close_transport(connection, raw)
+
+
+def _name(value):
+    if (type(value) is not str or len(value) > 256
+            or any(ord(ch) < 32 or ord(ch) == 127 or ch in '\u0085\u2028\u2029' for ch in value)):
+        raise _ProbeError('Invalid login profile name')
+    return value.strip()
+
+
+def _profile(provider, payload):
+    field = 'code' if provider == 'bilibili' else 'result'
+    code = payload.get(field)
+    if type(code) is not int:
+        raise _ProbeError('Invalid login response code')
+    if code in ((-101,) if provider == 'bilibili' else (-401, 401)):
+        return {'ok': False, 'username': ''}
+    if code != 0:
+        raise _ProbeError('Unrecognized login response code')
+    if provider == 'bilibili':
+        data = payload.get('data')
+        if type(data) is not dict or type(data.get('isLogin')) is not bool:
+            raise _ProbeError('Invalid login profile structure')
+        if data['isLogin'] is False:
+            return {'ok': False, 'username': ''}
+        return {'ok': True, 'username': _name(data.get('uname', ''))}
+    info = payload.get('info', payload.get('userInfo'))
+    if type(info) is not dict:
+        raise _ProbeError('Invalid login profile structure')
+    names = [_name(info[key]) for key in ('userName', 'name') if key in info]
+    if 'user' in info:
+        if type(info['user']) is not dict:
+            raise _ProbeError('Invalid login profile structure')
+        if 'name' in info['user']:
+            names.append(_name(info['user']['name']))
+    return {'ok': True, 'username': next((name for name in names if name), '')}
+
+
+def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
+                 cancelled=None) -> dict:
+    """Verify an unsaved candidate; ambiguity stays unknown, without side effects."""
+    unknown = {'ok': None, 'username': ''}
+    if (type(provider) is not str or provider not in _ROUTES
+            or type(cookie) is not str or len(cookie) > 16384
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in cookie)
+            or type(user_agent) is not str or not 0 < len(user_agent) <= 1024
+            or any(ord(ch) < 32 or ord(ch) >= 127 for ch in user_agent)
+            or (cancelled is not None and not callable(cancelled))):
+        return unknown
+    cookie = cookie.strip()
+    if not cookie:
+        return {'ok': False, 'username': ''}
+    try:
+        cookie.encode('latin-1')
+    except UnicodeError:
+        return unknown
+    if not _SLOTS.acquire(blocking=False):
+        return unknown
+    try:
+        budget = _Budget(cancelled)
+        result = _profile(provider, _exchange(provider, cookie, user_agent, budget))
+        budget.check()
+        return result
+    except _AuthRequired:
+        try:
+            budget.check()
+        except _ProbeError:
+            return unknown
+        return {'ok': False, 'username': ''}
+    except Exception:
+        return unknown
+    finally:
+        _SLOTS.release()
