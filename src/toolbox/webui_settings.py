@@ -3,7 +3,9 @@
 与桌面端共用同一份配置；可选本地推理组件由独立的共享用例管理。
 """
 
-from pathlib import Path
+import json
+import math
+from pathlib import Path, PosixPath, WindowsPath
 
 from toolbox.config_manager import (get_export_dir, load_convert_config,
                                    save_convert_config, set_export_dir)
@@ -26,20 +28,71 @@ def _check_dir(text: str, label: str) -> Path:
     return path
 
 
-def system_settings() -> dict:
+def _settings_scalar(value):
+    kind = type(value)
+    if value is None or kind is bool:
+        return value
+    if kind is str:
+        try:
+            if len(value) <= 2 * 1024 * 1024 and len(value.encode("utf-8")) <= 2 * 1024 * 1024:
+                return value
+        except UnicodeError:
+            pass
+    elif kind is int and value.bit_length() <= 4096:
+        return value
+    elif kind is float and math.isfinite(value):
+        return value
+    raise ValueError() from None
+
+
+def _settings_export(value):
+    if type(value) is str:
+        return _settings_scalar(value)
+    if type(value) in (PosixPath, WindowsPath):
+        parts = value.parts
+        if len(parts) <= 100_000 and sum(len(part) + 1 for part in parts) <= 2 * 1024 * 1024:
+            return value
+    raise ValueError() from None
+
+
+def _public_settings(data):
+    try:
+        from toolbox.output_privacy import json_bytes
+        public = json.loads(json_bytes(data))
+        if type(public) is not dict:
+            raise ValueError()
+        # These values drive editable settings; do not return a redacted path
+        # or a removed/changed control that could be saved back as real data.
+        for key, value in data.items():
+            if key != "note" and (key not in public or type(public[key]) is not type(value)
+                                   or public[key] != value):
+                raise ValueError()
+        return public
+    except Exception:
+        raise ValueError() from None
+
+
+def _raw_system_settings() -> dict:
     """当前目录、迁移目标与主题设置（只读）。"""
     cfg = load_convert_config()
+    if type(cfg) is not dict or len(cfg) > 100_000 or any(type(key) is not str for key in cfg):
+        raise ValueError() from None
     return {
-        "work_dir": _dir_text(cfg.get("work_dir")),
-        "export_dir": str(get_export_dir()),
-        "migrate_target_dir": _dir_text(cfg.get("migrate_target_dir")),
-        "work_dir_locked": bool(cfg.get("work_dir_locked")),
-        "export_dir_locked": bool(cfg.get("export_dir_locked")),
-        "theme": str(cfg.get("theme") or "light"),
-        "theme_follow_system": bool(cfg.get("theme_follow_system")),
+        "work_dir": _dir_text(_settings_scalar(cfg.get("work_dir"))),
+        "export_dir": str(_settings_export(get_export_dir())),
+        "migrate_target_dir": _dir_text(_settings_scalar(cfg.get("migrate_target_dir"))),
+        "work_dir_locked": bool(_settings_scalar(cfg.get("work_dir_locked"))),
+        "export_dir_locked": bool(_settings_scalar(cfg.get("export_dir_locked"))),
+        "theme": str(_settings_scalar(cfg.get("theme")) or "light"),
+        "theme_follow_system": bool(_settings_scalar(cfg.get("theme_follow_system"))),
         "note": "目录、迁移目标与主题与桌面端共用同一配置；本地推理模块与模型可在本页按需准备，"
                 "其他依赖沿用桌面端的管理入口。",
     }
+
+
+def system_settings() -> dict:
+    """当前目录、迁移目标与主题设置（只读）。"""
+    return _public_settings(_raw_system_settings())
 
 
 def save_system_dirs(work_dir=None, export_dir=None,
@@ -85,10 +138,10 @@ def save_system_dirs(work_dir=None, export_dir=None,
         save_convert_config(cfg)
     if "export_dir" in changed:
         set_export_dir(changed["export_dir"])
-    data = system_settings()
+    data = _raw_system_settings()
     data["changed"] = changed
     data["ok"] = True
-    return data
+    return _public_settings(data)
 
 
 def save_system_theme(theme) -> dict:
@@ -103,7 +156,7 @@ def save_system_theme(theme) -> dict:
         cfg["theme_follow_system"] = False
         cfg["theme"] = value
     save_convert_config(cfg)
-    data = system_settings()
+    data = _raw_system_settings()
     data["changed"] = {"theme": value}
     data["ok"] = True
-    return data
+    return _public_settings(data)

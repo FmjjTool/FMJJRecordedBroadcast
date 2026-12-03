@@ -83,6 +83,18 @@ def _public_response(value):
         raise ValueError() from None
 
 
+class _PublicCallback:
+    def __init__(self, consumer, protected):
+        self._consumer = consumer
+        self._protected = protected
+
+    def __bool__(self):
+        return bool(self._consumer)
+
+    def __call__(self, *args, **kwargs):
+        return self._protected(*args, **kwargs)
+
+
 def _public_log(consumer):
     if consumer is None:
         return None
@@ -99,7 +111,7 @@ def _public_log(consumer):
         except Exception:
             return
         consumer(final)
-    return log
+    return _PublicCallback(consumer, log)
 
 
 def _public_progress(consumer):
@@ -124,7 +136,7 @@ def _public_progress(consumer):
         except Exception:
             return
         consumer(*values)
-    return progress
+    return _PublicCallback(consumer, progress)
 
 
 def schema() -> dict:
@@ -260,5 +272,13 @@ def run(action: str, payload: dict, *, on_progress, on_log, is_cancelled) -> dic
         result = library.retry_failed(**args, out_dir=library.current_export_dir(), **callbacks)
     else:
         raise ValueError("不支持的操作")
-    return _public_response({"ok": int(result.get("ok") or 0), "failed": int(result.get("failed") or 0),
-            "summary": safe_message(result.get("summary"), "任务完成")})
+    response = {"ok": int(result.get("ok") or 0), "failed": int(result.get("failed") or 0),
+                "summary": safe_message(result.get("summary"), "任务完成")}
+    output = _public_response(response)
+    try:
+        if any(type(output.get(name)) is not int or output[name] != response[name]
+               for name in ("ok", "failed")):
+            raise ValueError
+    except Exception:
+        raise ValueError() from None
+    return output

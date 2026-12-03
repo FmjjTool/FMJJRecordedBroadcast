@@ -6,6 +6,14 @@ AI 总结走共享流水线：读取完整转录、提取信息点、核对参�
 
 from __future__ import annotations
 
+import json
+import math
+
+from toolbox.output_privacy import (
+    MAX_RESPONSE_BYTES, MAX_RESPONSE_DEPTH, MAX_RESPONSE_NODES, MAX_TEXT_BYTES,
+    clean_text, json_bytes, public_payload,
+)
+
 from datetime import datetime
 from dataclasses import replace
 from pathlib import Path
@@ -23,6 +31,217 @@ from toolbox.livestream_summary.session import (
 )
 
 _MAX_TEXT = 512 * 1024
+
+# Operation fields are fixed by each public response schema.
+_OVERVIEW_OUTPUT_CONTROLS = (('work_dir_set',),
+ ('groups', '*', 'key'),
+ ('groups', '*', 'rels'),
+ ('groups', '*', 'input_rels'),
+ ('groups', '*', 'fingerprint'),
+ ('groups', '*', 'selection_mode'),
+ ('groups', '*', 'sources', '*', 'rel'),
+ ('transcripts', '*', 'rel'),
+ ('saved', '*', 'name'),
+ ('local_fields',),
+ ('local_runtime', 'runtimes', '*', 'id'),
+ ('local_runtime', 'runtimes', '*', 'version'),
+ ('local_runtime', 'models', '*', 'id'),
+ ('local_runtime', 'model_catalog', '*', 'id'),
+ ('settings', 'mode'),
+ ('settings', 'base_url'),
+ ('settings', 'api_format'),
+ ('settings', 'api_formats', '*', 'value'),
+ ('settings', 'default_base_urls'),
+ ('settings', 'model'),
+ ('settings', 'has_key'),
+ ('settings', 'local', 'backend'),
+ ('settings', 'local', 'model'))
+
+_SAVED_TEXT_OUTPUT_CONTROLS = (('name',), ('source_name',))
+
+_CONVERSATION_LIST_OUTPUT_CONTROLS = (('items', '*', 'id'),
+ ('items', '*', 'conversation_id'),
+ ('items', '*', 'revision'),
+ ('items', '*', 'mode'),
+ ('items', '*', 'export_name'))
+
+_CONVERSATION_DETAIL_OUTPUT_CONTROLS = (('id',),
+ ('conversation_id',),
+ ('revision',),
+ ('mode',),
+ ('export_name',),
+ ('source_name',),
+ ('messages', '*', 'role'),
+ ('messages', '*', 'kind'))
+
+_SETTINGS_SNAPSHOT_OUTPUT_CONTROLS = (('mode',),
+ ('base_url',),
+ ('api_format',),
+ ('api_formats', '*', 'value'),
+ ('default_base_urls',),
+ ('model',),
+ ('has_key',),
+ ('local', 'backend'),
+ ('local', 'model'),
+ ('local_fields',),
+ ('modes',),
+ ('default_base_url',))
+
+_SAVE_SETTINGS_OUTPUT_CONTROLS = (('settings', 'mode'),
+ ('settings', 'base_url'),
+ ('settings', 'api_format'),
+ ('settings', 'api_formats', '*', 'value'),
+ ('settings', 'default_base_urls'),
+ ('settings', 'model'),
+ ('settings', 'has_key'),
+ ('settings', 'local', 'backend'),
+ ('settings', 'local', 'model'),
+ ('settings', 'local_fields'),
+ ('settings', 'modes'),
+ ('settings', 'default_base_url'))
+
+_FETCH_MODELS_OUTPUT_CONTROLS = (('models',),)
+
+_RUN_SUMMARY_OUTPUT_CONTROLS = (('name',),
+ ('conversation_id',),
+ ('revision',),
+ ('source_name',),
+ ('mode',),
+ ('sources', '*', 'rel'),
+ ('sources', '*', 'name'))
+
+_RUN_CHAT_OUTPUT_CONTROLS = (('conversation_id',), ('revision',))
+
+
+def _output_snapshot(value):
+    """Copy only bounded built-in JSON values; tuples keep old JSON semantics."""
+    nodes = size = 0
+    active = set()
+    def walk(item, depth=0):
+        nonlocal nodes, size
+        nodes += 1
+        if nodes > MAX_RESPONSE_NODES or depth > MAX_RESPONSE_DEPTH:
+            raise ValueError()
+        kind = type(item)
+        if kind is str:
+            if len(item) > MAX_TEXT_BYTES:
+                raise ValueError()
+            encoded_size = len(item.encode("utf-8"))
+            size += encoded_size
+            if encoded_size > MAX_TEXT_BYTES or size > MAX_RESPONSE_BYTES:
+                raise ValueError()
+            return item
+        if item is None or kind is bool:
+            return item
+        if kind is int and item.bit_length() <= 4096:
+            return item
+        if kind is float and math.isfinite(item):
+            return item
+        if kind not in (dict, list, tuple) or id(item) in active:
+            raise ValueError()
+        if len(item) * (2 if kind is dict else 1) > MAX_RESPONSE_NODES - nodes:
+            raise ValueError()
+        active.add(id(item))
+        try:
+            if kind in (list, tuple):
+                return [walk(child, depth + 1) for child in item]
+            result = {}
+            for key, child in item.items():
+                if type(key) is not str:
+                    raise ValueError()
+                result[walk(key, depth + 1)] = walk(child, depth + 1)
+            return result
+        finally:
+            active.remove(id(item))
+    return walk(value)
+
+
+def _same_output_shape(before, after):
+    if type(before) is not type(after):
+        return False
+    kind = type(before)
+    if kind is dict:
+        return (list(before) == list(after) and
+                all(_same_output_shape(before[key], after[key]) for key in before))
+    if kind is list:
+        return (len(before) == len(after) and
+                all(_same_output_shape(left, right) for left, right in zip(before, after)))
+    if kind is float and before == 0 and after == 0:
+        return math.copysign(1.0, before) == math.copysign(1.0, after)
+    return kind is str or before == after
+
+
+def _same_output_value(before, after):
+    if not _same_output_shape(before, after):
+        return False
+    kind = type(before)
+    if kind is dict:
+        return all(_same_output_value(before[key], after[key]) for key in before)
+    if kind is list:
+        return all(_same_output_value(left, right) for left, right in zip(before, after))
+    return before == after
+
+
+def _require_output_control(before, after, path):
+    if not path:
+        if not _same_output_value(before, after):
+            raise ValueError()
+        return
+    part, *rest = path
+    if part == "*":
+        if type(before) is not list:
+            raise ValueError()
+        for left, right in zip(before, after):
+            _require_output_control(left, right, rest)
+    elif type(before) is dict and part in before:
+        _require_output_control(before[part], after[part], rest)
+
+
+def _public_response(value, controls=()):
+    try:
+        snapshot = _output_snapshot(value)
+        output = json.loads(json_bytes(public_payload(snapshot)))
+        if type(output) is not dict or not _same_output_shape(snapshot, output):
+            raise ValueError()
+        for path in controls:
+            _require_output_control(snapshot, output, path)
+        return output
+    except Exception:
+        raise ValueError() from None
+
+
+def _emit_log(consumer, message):
+    try:
+        text = clean_text(message)
+        if type(text) is not str or len(text.encode("utf-8")) > 16 * 1024:
+            return
+        expected = {"message": text}
+        output = json.loads(json_bytes(expected))
+        if not _same_output_value(expected, output):
+            return
+        safe_text = output["message"]
+    except Exception:
+        return
+    consumer(safe_text)
+
+
+def _emit_progress(consumer, percent, message):
+    try:
+        if percent is not None and not (
+                type(percent) is int and percent.bit_length() <= 4096 or
+                type(percent) is float and math.isfinite(percent)):
+            return
+        text = clean_text(message)
+        if type(text) is not str or len(text.encode("utf-8")) > 16 * 1024:
+            return
+        expected = {"percent": percent, "message": text}
+        output = json.loads(json_bytes(expected))
+        if not _same_output_value(expected, output):
+            return
+        safe_percent, safe_text = output["percent"], output["message"]
+    except Exception:
+        return
+    consumer(safe_percent, safe_text)
 
 
 def _ts(value) -> str:
@@ -117,7 +336,7 @@ def overview(rel: str = "", rels=None) -> dict:
         api_format = ls_config.API_FORMAT_CHAT_COMPLETIONS
         local = defaults()
     from toolbox.livestream_summary import optional_runtime
-    return {
+    return _public_response({
         "work_dir_set": bool(work),
         "transcripts": transcripts,
         "groups": group_dtos,
@@ -134,7 +353,7 @@ def overview(rel: str = "", rels=None) -> dict:
         "local_runtime": optional_runtime.status(),
         "output_label": "直播总结输出目录",
         "note": "本地推理模块与模型在全局设置中按需准备，标准版与 FULL 版均不内置。",
-    }
+    }, controls=_OVERVIEW_OUTPUT_CONTROLS)
 
 
 def saved_text(name: str) -> dict:
@@ -155,24 +374,24 @@ def saved_text(name: str) -> dict:
         text = target.read_text(encoding="utf-8", errors="ignore")
     except OSError as exc:
         raise ValueError("总结文件读取失败") from exc
-    return {"name": target.name, "source_name": target.name, "text": text}
+    return _public_response({"name": target.name, "source_name": target.name, "text": text}, controls=_SAVED_TEXT_OUTPUT_CONTROLS)
 
 
 def conversation_list(query="", offset=0, limit=30) -> dict:
     query = str(query or "").strip()
     if len(query) > 300:
         raise ValueError("搜索关键词过长")
-    return conversations.list_conversations(
-        query=query, offset=max(0, int(offset)), limit=max(1, min(100, int(limit))))
+    return _public_response(conversations.list_conversations(
+        query=query, offset=max(0, int(offset)), limit=max(1, min(100, int(limit)))), controls=_CONVERSATION_LIST_OUTPUT_CONTROLS)
 
 
 def conversation_detail(conversation_id: str) -> dict:
-    return conversations.get_conversation(str(conversation_id or "").strip())
+    return _public_response(conversations.get_conversation(str(conversation_id or "").strip()), controls=_CONVERSATION_DETAIL_OUTPUT_CONTROLS)
 
 
 def settings_snapshot() -> dict:
     settings = ls_config.load_settings()
-    return {
+    return _public_response({
         "mode": settings.mode,
         "base_url": settings.base_url,
         "api_format": settings.api_format,
@@ -187,7 +406,7 @@ def settings_snapshot() -> dict:
         "has_key": bool(ls_config.has_api_key()),
         "modes": ls_config.MODES,
         "default_base_url": ls_config.DEFAULT_BASE_URL,
-    }
+    }, controls=_SETTINGS_SNAPSHOT_OUTPUT_CONTROLS)
 
 
 def save_settings(payload: dict) -> dict:
@@ -221,8 +440,8 @@ def save_settings(payload: dict) -> dict:
         mode=mode,
         local=local,
     ))
-    return {"settings": settings_snapshot(),
-            "summary": "设置已保存" + ("（含新 API Key）" if api_key else "")}
+    return _public_response({"settings": settings_snapshot(),
+            "summary": "设置已保存" + ("（含新 API Key）" if api_key else "")}, controls=_SAVE_SETTINGS_OUTPUT_CONTROLS)
 
 
 def test_connection(on_log=None, is_cancelled=None, on_progress=None) -> dict:
@@ -230,14 +449,14 @@ def test_connection(on_log=None, is_cancelled=None, on_progress=None) -> dict:
     log = on_log or (lambda _message: None)
     cancel = _CancelFlag(is_cancelled or (lambda: False))
     def progress(percent, message):
-        log(message)
+        _emit_log(log, message)
         if on_progress:
-            on_progress(percent, message)
+            _emit_progress(on_progress, percent, message)
     with client_session(settings, cancel=cancel, progress=progress) as client:
         message = client.test_connection(cancel=cancel)
-    return {"message": str(message or "连接正常"),
+    return _public_response({"message": str(message or "连接正常"),
             "summary": "本地模型连接正常" if settings.mode == "local"
-            else f"连接正常 · {settings.model}"}
+            else f"连接正常 · {settings.model}"})
 
 
 def fetch_models(payload: dict, is_cancelled=None) -> dict:
@@ -253,7 +472,7 @@ def fetch_models(payload: dict, is_cancelled=None) -> dict:
     result = fetch_available_models(
         base_url, api_format, api_key,
         cancel=_CancelFlag(is_cancelled or (lambda: False)))
-    return result
+    return _public_response(result, controls=_FETCH_MODELS_OUTPUT_CONTROLS)
 
 
 def _transcript_path(rel: str) -> Path:
@@ -322,16 +541,16 @@ def run_summary(payload: dict, on_log=None, is_cancelled=None, on_progress=None)
     selected = sources.read_group(group, cancel=flag)
     text, source_name = selected.text, selected.source_name
     folder = group.date
-    log(f"开始总结（{ls_config.MODES[mode]}）：{group.label}")
+    _emit_log(log, f"开始总结（{ls_config.MODES[mode]}）：{group.label}")
     for index, item in enumerate(selected.sources, 1):
-        log(f"来源 {index}/{len(selected.sources)}：{item['rel']}")
+        _emit_log(log, f"来源 {index}/{len(selected.sources)}：{item['rel']}")
 
     def progress(stage: str, percent: int | None, message: str) -> None:
         if flag.is_set():
             raise CancelledError("已停止")
-        log(f"{message}")
+        _emit_log(log, f"{message}")
         if on_progress:
-            on_progress(percent, message)
+            _emit_progress(on_progress, percent, message)
 
     if mode == "rule":
         result = pipeline.run_rule(text, source_name, folder=folder)
@@ -339,7 +558,7 @@ def run_summary(payload: dict, on_log=None, is_cancelled=None, on_progress=None)
         with client_session(settings, cancel=flag,
                             progress=lambda percent, message: progress(
                                 "load", None, message)) as client:
-            log("读取完整转录，不分段、不截断")
+            _emit_log(log, "读取完整转录，不分段、不截断")
             result = pipeline.run(
                 text, source_name, client,
                 progress=progress, cancel=flag,
@@ -357,15 +576,15 @@ def run_summary(payload: dict, on_log=None, is_cancelled=None, on_progress=None)
         result, source_name, text, settings, cancel=flag)
     export_error = conversation.get("export_error") or ""
     if export_error:
-        log("会话已保存；TXT 导出失败，请查看历史会话")
+        _emit_log(log, "会话已保存；TXT 导出失败，请查看历史会话")
     else:
-        log(f"已保存：{conversation.get('export_name', '')}")
+        _emit_log(log, f"已保存：{conversation.get('export_name', '')}")
     if on_progress:
-        on_progress(100, "已完成，会话已保存")
+        _emit_progress(on_progress, 100, "已完成，会话已保存")
 
     summary = (f"完成：全文 · {stats.get('requests', 0)} 次请求"
                if mode != "rule" else f"完成：本地规则 · {stats.get('chars', 0)} 字")
-    return {
+    return _public_response({
         "name": conversation.get("export_name", ""),
         "conversation_id": conversation["id"],
         "revision": conversation["revision"],
@@ -380,7 +599,7 @@ def run_summary(payload: dict, on_log=None, is_cancelled=None, on_progress=None)
         "export_error": export_error,
         "summary": summary + (" · 会话已保存，TXT 导出失败"
                               if export_error else " · 会话与 TXT 已保存"),
-    }
+    }, controls=_RUN_SUMMARY_OUTPUT_CONTROLS)
 
 
 def run_chat(payload: dict, on_log=None, is_cancelled=None, on_progress=None) -> dict:
@@ -393,18 +612,18 @@ def run_chat(payload: dict, on_log=None, is_cancelled=None, on_progress=None) ->
     flag = _CancelFlag(is_cancelled or (lambda: False))
 
     def progress(_stage, percent, message):
-        log(message)
+        _emit_log(log, message)
         if on_progress:
-            on_progress(percent, message)
+            _emit_progress(on_progress, percent, message)
 
     detail = conversations.continue_conversation(
         str(payload.get("conversation_id") or ""),
         str(payload.get("text") or ""), settings,
         expected_revision=payload.get("revision"), cancel=flag, progress=progress)
     if on_progress:
-        on_progress(100, "续聊完成，问答已保存")
-    return {"conversation_id": detail["id"], "revision": detail["revision"],
-            "summary": "续聊完成，问答已保存"}
+        _emit_progress(on_progress, 100, "续聊完成，问答已保存")
+    return _public_response({"conversation_id": detail["id"], "revision": detail["revision"],
+            "summary": "续聊完成，问答已保存"}, controls=_RUN_CHAT_OUTPUT_CONTROLS)
 
 
 class _CancelFlag:
