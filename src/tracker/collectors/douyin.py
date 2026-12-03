@@ -309,12 +309,22 @@ def _sync_collect(sec_uid=None) -> dict:
 
     identity_failed = False
 
+    def _read_cookie():
+        value = get_cookie("douyin")
+        if value is None:
+            return ""
+        if (type(value) is not str or len(value) > 16384
+                or (value and not value.strip())
+                or any(ord(ch) < 32 or ord(ch) > 126 for ch in value)):
+            raise ValueError("抖音登录状态无效")
+        return value
+
     def _identity_matches():
         nonlocal identity_failed
         if identity_failed:
             return False
         try:
-            if (get_cookie("douyin") or "") != cookie:
+            if _read_cookie() != cookie:
                 identity_failed = True
         except Exception:
             identity_failed = True
@@ -335,7 +345,7 @@ def _sync_collect(sec_uid=None) -> dict:
     # 提前结束流程而跳过登录态刷新。
     try:
         from auth import get_cookie
-        cookie = get_cookie("douyin") or ""
+        cookie = _read_cookie()
     except Exception:
         return {"platform": "douyin", "error": "抖音登录状态读取失败"}
     cookie_result = None
@@ -426,52 +436,19 @@ def _http_collect(sec_uid=None, cookie: str = "") -> dict:
     if sec_uid is None:
         return {"platform": "douyin", "error": "抖音用户标识无效"}
 
-    import requests
-    from urllib.parse import urlencode
-
-    from multi_downloader import UA_PC, _douyin_abogus
-
-    params = {
-        "device_platform": "webapp",
-        "aid": "6383",
-        "version_code": "170808",
-        "sec_user_id": sec_uid,
-        "personal_center_strategy": "1",
-    }
-    query = urlencode(params)
-    a_bogus = _douyin_abogus(query)
-    if not a_bogus:
-        return {"platform": "douyin", "error": "a_bogus 签名失败（需要本机安装 node.js）"}
-
-    url = f"https://www.douyin.com/aweme/v1/web/user/profile/other/?{query}&a_bogus={a_bogus}"
     try:
-        with requests.Session() as s:
-            s.trust_env = False
-            s.headers.update({
-                "User-Agent": UA_PC,
-                "Referer": "https://www.douyin.com/",
-                "Accept-Encoding": "identity",
-            })
-            if cookie:
-                s.headers["Cookie"] = cookie
-            else:
-                # 游客态：首页只接收当次会话票据，不读取或持久化正文。
-                seed_response = s.get(
-                    "https://www.douyin.com/", timeout=(10, 15),
-                    stream=True, allow_redirects=False,
-                )
-                try:
-                    if (type(seed_response.status_code) is not int or seed_response.status_code != 200
-                            or seed_response.url != "https://www.douyin.com/"):
-                        return {"platform": "douyin", "error": "抖音游客会话初始化失败"}
-                finally:
-                    seed_response.close()
+        from multi_downloader import UA_PC, _douyin_abogus
+        from platforms.douyin_posts_http import PostsSession
 
-            r = s.get(url, timeout=(10, 15), stream=True, allow_redirects=False)
-            try:
-                return _parse_http_profile_response(r, sec_uid)
-            finally:
-                r.close()
+        with PostsSession(cookie, user_agent=UA_PC, signer=_douyin_abogus) as session:
+            initial_identity = session.self_identity() if cookie else None
+            data = session.profile(sec_uid)
+            if type(data.get("status_code")) is not int or data["status_code"] != 0:
+                raise ResponseValidationError("profile API status is invalid")
+            record = _record_from_user(data.get("user"), sec_uid)
+            if cookie and session.self_identity() != initial_identity:
+                raise ResponseValidationError("profile login identity changed")
+            return record
     except ResponseValidationError:
         return {"platform": "douyin", "error": "抖音资料接口响应无效，请稍后重试"}
     except Exception:

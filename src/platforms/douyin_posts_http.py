@@ -1,4 +1,4 @@
-"""Bounded, read-only transport for Douyin's self and user-post routes.
+"""Bounded, read-only transport for Douyin's self, profile and user-post routes.
 
 Credentials and optional guest tickets live only in this single operation.
 The direct pinned TLS connection never consults proxies or follows redirects.
@@ -19,12 +19,14 @@ from toolbox.quark import download_http as wire
 
 _HOST = 'www.douyin.com'
 _SELF = '/aweme/v1/web/user/profile/self/'
+_PROFILE = '/aweme/v1/web/user/profile/other/'
 _POSTS = '/aweme/v1/web/aweme/post/'
 MAX_REQUEST_SECONDS = 20.0
 MAX_SECONDS = 1800.0
 MAX_REQUESTS = 5004
 MAX_TOTAL_BYTES = 64 * 1024 * 1024
 MAX_SELF_BYTES = 256 * 1024
+MAX_PROFILE_BYTES = 1024 * 1024
 MAX_POST_BYTES = 4 * 1024 * 1024
 _SLOTS = threading.BoundedSemaphore(4)
 _SEC_UID = re.compile(r'[A-Za-z0-9._-]{1,256}\Z')
@@ -296,7 +298,7 @@ class PostsSession:
     def _exchange(self, route, query='', *, homepage=False):
         self._check()
         if ((homepage and (route != '/' or query or self._managed))
-                or (not homepage and route not in (_SELF, _POSTS))):
+                or (not homepage and route not in (_SELF, _PROFILE, _POSTS))):
             raise PostsHTTPError('Invalid Douyin request route')
         deadline = self._budget.request()
         connection = raw = None
@@ -353,7 +355,8 @@ class PostsSession:
             if media != 'application/json' and not (media.startswith('application/')
                                                      and media.endswith('+json')):
                 raise PostsHTTPError('Invalid Douyin response type', blocked=True)
-            cap = MAX_SELF_BYTES if route == _SELF else MAX_POST_BYTES
+            cap = {_SELF: MAX_SELF_BYTES, _PROFILE: MAX_PROFILE_BYTES,
+                   _POSTS: MAX_POST_BYTES}[route]
             if (response.content_length is not None
                     and response.content_length > min(cap, MAX_TOTAL_BYTES - self._budget.body_bytes)):
                 raise PostsHTTPError('Douyin response exceeded budget')
@@ -391,6 +394,18 @@ class PostsSession:
         query = self._signed({'device_platform': 'webapp', 'aid': '6383',
                               'version_code': '170808'})
         return _identity(self._exchange(_SELF, query))
+
+    def profile(self, sec_uid):
+        self._check()
+        if type(sec_uid) is not str or not _SEC_UID.fullmatch(sec_uid):
+            raise PostsHTTPError('Invalid Douyin profile target')
+        query = self._signed({'device_platform': 'webapp', 'aid': '6383',
+                              'version_code': '170808', 'sec_user_id': sec_uid,
+                              'personal_center_strategy': '1'})
+        if not self._managed and not self._bootstrapped:
+            self._exchange('/', homepage=True)
+            self._bootstrapped = True
+        return self._exchange(_PROFILE, query)
 
     def posts(self, sec_uid, cursor):
         self._check()
