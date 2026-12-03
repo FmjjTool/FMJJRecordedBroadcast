@@ -1,10 +1,12 @@
 """L3 naming parameters; persistent data remains owned by config_manager."""
 from __future__ import annotations
 
+import json
 import math
 import re
 
 from . import config_manager
+from .output_privacy import json_bytes
 
 FIELDS = {
     "account_list": {"label": "账户列表", "type": "strlist", "min_items": 1, "max_items": 128, "max_length": 120},
@@ -60,39 +62,76 @@ def validate_settings(payload):
     return result
 
 
-def settings():
+def _same_output_value(original, output, path=()):
+    if type(original) is not type(output):
+        return False
+    if type(original) is dict:
+        return (list(original) == list(output)
+                and all(_same_output_value(value, output[key], path + (key,))
+                        for key, value in original.items()))
+    if type(original) is list:
+        return (len(original) == len(output)
+                and all(_same_output_value(left, right, path + (index,))
+                        for index, (left, right) in enumerate(zip(original, output))))
+    if type(original) is str and (path == ("message",) or
+            len(path) == 3 and path[0] == "fields" and path[2] == "label"):
+        return True
+    if type(original) is float:
+        return original.hex() == output.hex()
+    return (original is None or type(original) in (str, bool, int)) and original == output
+
+
+def _public_response(value):
+    try:
+        output = json.loads(json_bytes(value))
+        if not _same_output_value(value, output):
+            raise ValueError
+        return output
+    except Exception:
+        raise ValueError() from None
+
+
+def _settings_raw():
     config = config_manager.load_rename_config_readonly()
     values = validate_settings({key: getattr(config, key) for key in FIELDS})
     return {"fields": {key: dict(value) for key, value in FIELDS.items()},
             "values": values, "default_platform": config.default_platform}
 
 
+def settings():
+    return _public_response(_settings_raw())
+
+
 def save_settings(payload):
     values = validate_settings(payload)
     try:
         config_manager.save_rename_config_settings(values)
-        current = settings()
+        current = _settings_raw()
     except Exception:
         raise ValueError("命名设置无法安全保存，请刷新后重试") from None
     if any(current["values"].get(key) != value for key, value in values.items()):
         raise ValueError("命名设置保存后校验不一致，请刷新后核对")
-    return dict(current, ok=True, message="命名参数已保存")
+    return _public_response(dict(current, ok=True, message="命名参数已保存"))
 
 
 def options():
-    values = settings()["values"]
-    return {"accounts": values["account_list"], "types": values["live_types"],
+    values = _settings_raw()["values"]
+    return _public_response({"accounts": values["account_list"], "types": values["live_types"],
             "platforms": values["platform_list"],
             "copyright_enabled": values["append_extra_info"],
-            "copyright_text": values["extra_info"]}
+            "copyright_text": values["extra_info"]})
 
 
-def post_settings():
+def _post_settings_raw():
     current = config_manager.load_organize_config_readonly()
     enabled = current.get("auto_upload", False)
     if type(enabled) is not bool:
         raise ValueError("完成后投稿开关格式无效")
     return {"auto_upload": enabled}
+
+
+def post_settings():
+    return _public_response(_post_settings_raw())
 
 
 def save_post_settings(payload):
@@ -101,9 +140,9 @@ def save_post_settings(payload):
         raise ValueError("完成后投稿设置格式无效")
     try:
         config_manager.save_organize_auto_upload(payload["auto_upload"])
-        current = post_settings()
+        current = _post_settings_raw()
     except Exception:
         raise ValueError("完成后投稿设置无法安全保存，请刷新后重试") from None
     if current["auto_upload"] is not payload["auto_upload"]:
         raise ValueError("完成后投稿设置保存后校验不一致")
-    return dict(current, ok=True)
+    return _public_response(dict(current, ok=True))

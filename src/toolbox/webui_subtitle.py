@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import json
+
 from toolbox.config_manager import (load_convert_config_readonly,
                                     save_subtitle_config_settings)
 
@@ -21,7 +23,35 @@ SUBTITLE_FORMATS = {
 _SETTING_KEYS = {"selected_formats", "use_same_dir", "use_date_folder"}
 
 
-def settings() -> dict:
+
+def _same_output(before, after, path=()):
+    if type(before) is not type(after):
+        return False
+    if type(before) is dict:
+        return (list(before) == list(after) and
+                all(_same_output(before[key], after[key], path + (key,))
+                    for key in before))
+    if type(before) is list:
+        return (len(before) == len(after) and
+                all(_same_output(left, right, path + (index,))
+                    for index, (left, right) in enumerate(zip(before, after))))
+    if type(before) is str and len(path) == 3 and path[0] == "formats" and path[2] == "label":
+        return True
+    return before == after
+
+
+def _public_settings(value):
+    try:
+        from toolbox.output_privacy import json_bytes
+        result = json.loads(json_bytes(value))
+        if type(result) is not dict or not _same_output(value, result):
+            raise ValueError()
+        return result
+    except Exception:
+        raise ValueError() from None
+
+
+def _raw_settings() -> dict:
     """Return the current subtitle settings without exposing file paths."""
     cfg = load_convert_config_readonly()
     formats = [item for item in (cfg.get("subtitle_formats") or [])
@@ -37,6 +67,10 @@ def settings() -> dict:
         "can_delete": True,
         "delete_mode": "backup_move",
     }
+
+
+def settings() -> dict:
+    return _public_settings(_raw_settings())
 
 
 def save_settings(payload: dict) -> dict:
@@ -64,12 +98,12 @@ def save_settings(payload: dict) -> dict:
         save_subtitle_config_settings(formats, same_dir, date_folder)
     except Exception:
         raise ValueError("字幕设置无法安全保存，请稍后重试") from None
-    current = settings()
+    current = _raw_settings()
     if (current["selected_formats"] != formats
             or current["use_same_dir"] is not same_dir
             or current["use_date_folder"] is not date_folder):
         raise ValueError("字幕设置保存失败，请重试")
-    return current
+    return _public_settings(current)
 
 
 def delete_selected(plan_token, confirmed=False, **callbacks) -> dict:
