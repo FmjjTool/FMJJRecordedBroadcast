@@ -1,4 +1,4 @@
-"""Fixed AcFun playback-page transport; no account storage or ambient proxy.
+"""Fixed AcFun playback/posts transport; no account storage or ambient proxy.
 
 Only the caller's in-memory Cookie can reach the one fixed HTTPS page host.
 The transport owns its connection and never follows redirects or stores tickets.
@@ -9,6 +9,7 @@ import re
 import ssl
 import threading
 import time
+from urllib.parse import urlencode
 
 from toolbox.quark import download_http as wire
 
@@ -16,6 +17,7 @@ _HOST = 'www.acfun.cn'
 _USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
                '(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36')
 MAX_PAGE_BYTES = 4 * 1024 * 1024
+MAX_POSTS_PAGE_BYTES = 1024 * 1024
 MAX_SECONDS = 30.0
 MAX_STAGE_SECONDS = 10.0
 _SLOTS = threading.BoundedSemaphore(2)
@@ -25,6 +27,7 @@ _CRITICAL_HEADERS = frozenset({
     'content-range', 'location',
 })
 _FAILURE = 'AcFun 作品页请求未能安全完成'
+_POSTS_FAILURE = 'AcFun 主页请求未能安全完成'
 
 
 class _Budget:
@@ -91,6 +94,22 @@ def _close_owned_transport(connection, raw):
 
 def fetch_play_page(ac_id, cookie='') -> bytes:
     """Return at most 4 MiB from GET /v/ac<ID> on the fixed AcFun host."""
+    return _fetch_page(ac_id, cookie)
+
+
+def fetch_posts_page(uid, cursor='', cookie='') -> bytes:
+    """Return at most 1 MiB of JSON from one fixed user-dynamics route."""
+    # None is the internal playback discriminator, never a valid posts cursor.
+    if type(cursor) is not str:
+        raise RuntimeError(_POSTS_FAILURE) from None
+    return _fetch_page(uid, cookie, cursor=cursor)
+
+
+def _fetch_page(ac_id, cookie='', *, cursor=None) -> bytes:
+    posts = cursor is not None
+    failure = _POSTS_FAILURE if posts else _FAILURE
+    max_bytes = MAX_POSTS_PAGE_BYTES if posts else MAX_PAGE_BYTES
+    content_type = 'application/json' if posts else 'text/html'
     connection = raw = None
     acquired = False
     try:
@@ -98,10 +117,19 @@ def fetch_play_page(ac_id, cookie='') -> bytes:
             ac_id = str(ac_id)
         if (type(ac_id) is not str or re.fullmatch(r'[0-9]{1,20}', ac_id) is None
                 or type(cookie) is not str or len(cookie) > 16384
-                or any(ord(char) < 32 or ord(char) > 126 for char in cookie)):
-            raise RuntimeError(_FAILURE)
+                or any(ord(char) < 32 or ord(char) > 126 for char in cookie)
+                or (posts and (type(cursor) is not str or len(cursor) > 2048
+                    or any(ord(char) < 32 or ord(char) > 126 for char in cursor)))):
+            raise RuntimeError(failure)
+        if posts:
+            referer_path = '/u/' + ac_id
+            path = referer_path + '/dynamics'
+            if cursor:
+                path += '?' + urlencode({'pcursor': cursor})
+        else:
+            path = referer_path = '/v/ac' + ac_id
         if not _SLOTS.acquire(blocking=False):
-            raise RuntimeError(_FAILURE)
+            raise RuntimeError(failure)
         acquired = True
         budget = _Budget()
         # DNS, CA setup and pinned TCP/TLS share the first stage. Native calls
@@ -124,11 +152,13 @@ def fetch_play_page(ac_id, cookie='') -> bytes:
             budget.deadline - time.monotonic())))
         budget.stage()
         wire._watch_transfer(connection, budget.stopped, budget.deadline)
-        connection.putrequest('GET', '/v/ac' + ac_id, skip_accept_encoding=True)
+        connection.putrequest('GET', path, skip_accept_encoding=True)
         headers = {
-            'User-Agent': _USER_AGENT, 'Referer': 'https://www.acfun.cn/v/ac' + ac_id,
-            'Accept': 'text/html', 'Accept-Encoding': 'identity', 'Connection': 'close',
+            'User-Agent': _USER_AGENT, 'Referer': 'https://' + _HOST + referer_path,
+            'Accept': content_type, 'Accept-Encoding': 'identity', 'Connection': 'close',
         }
+        if posts:
+            headers['X-Requested-With'] = 'XMLHttpRequest'
         if cookie:
             headers['Cookie'] = cookie
         for key, value in headers.items():
@@ -141,25 +171,25 @@ def fetch_play_page(ac_id, cookie='') -> bytes:
         checked_headers = _headers(raw)
         response = wire.DownloadResponse(connection, raw, budget.stopped, budget.deadline)
         if (type(response.status_code) is not int or response.status_code != 200
-                or checked_headers.get('content-type', '').split(';', 1)[0].strip().lower() != 'text/html'
-                or (response.content_length is not None and response.content_length > MAX_PAGE_BYTES)):
-            raise RuntimeError(_FAILURE)
+                or checked_headers.get('content-type', '').split(';', 1)[0].strip().lower() != content_type
+                or (response.content_length is not None and response.content_length > max_bytes)):
+            raise RuntimeError(failure)
         budget.stage()
         body = bytearray()
         for chunk in response.iter_content(16384):
             budget.check()
-            if len(chunk) > MAX_PAGE_BYTES - len(body):
-                raise RuntimeError(_FAILURE)
+            if len(chunk) > max_bytes - len(body):
+                raise RuntimeError(failure)
             body.extend(chunk)
         budget.check()
         return bytes(body)
     except Exception:
-        raise RuntimeError(_FAILURE) from None
+        raise RuntimeError(failure) from None
     finally:
         try:
             _close_owned_transport(connection, raw)
         except Exception:
-            raise RuntimeError(_FAILURE) from None
+            raise RuntimeError(failure) from None
         finally:
             if acquired:
                 _SLOTS.release()

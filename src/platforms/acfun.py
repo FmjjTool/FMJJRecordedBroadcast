@@ -15,11 +15,10 @@ import json
 import ipaddress
 import math
 import re
+import time
 from datetime import datetime
 from typing import Optional
 from urllib.parse import urlsplit
-
-import httpx
 
 from .base import PlatformBase, VideoInfo, now_str
 
@@ -34,14 +33,101 @@ MAX_STREAM_URL_LENGTH = 8192
 MAX_JSON_DEPTH = 32
 MAX_JSON_TOKENS = 8192
 MAX_JSON_NUMBER_LENGTH = 64
+MAX_POSTS_PAGES = 200
+MAX_POSTS_ITEMS_PER_PAGE = 1000
+MAX_POSTS_BYTES = 32 * 1024 * 1024
+MAX_POSTS_PAGE_BYTES = 1024 * 1024
+MAX_POSTS_SECONDS = 120.0
+_POSTS_SHAPE = "AcFun 主页数据结构不受支持"
+_POSTS_LIMIT = "AcFun 主页采集超过安全限制"
 
 
 def _cookie() -> str:
     try:
         from auth import get_cookie
-        return get_cookie("acfun") or ""
+        value = get_cookie("acfun")
+        if (type(value) is not str or len(value) > 16384
+                or any(ord(char) < 32 or ord(char) > 126 for char in value)):
+            raise ValueError("Invalid account state")
+        return value
     except Exception:
-        return ""
+        raise RuntimeError("AcFun 账户状态无法确认") from None
+
+
+def _posts_uid(url, count, stop_check):
+    try:
+        if (type(url) is not str or len(url) > 4096
+                or any(ord(char) <= 32 or ord(char) == 127 for char in url)
+                or "\\" in url or type(count) is not int or abs(count) > 10 ** 14
+                or (stop_check is not None and not callable(stop_check))):
+            raise ValueError
+        parts = urlsplit(url)
+        if (parts.scheme not in ("https", "http")
+                or parts.hostname not in ("acfun.cn", "www.acfun.cn")
+                or parts.username is not None or parts.password is not None
+                or parts.port not in (None, 443 if parts.scheme == "https" else 80)):
+            raise ValueError
+        match = re.fullmatch(r"/u/([0-9]{1,20})/?", parts.path)
+        if match is None:
+            raise ValueError
+        return match.group(1)
+    except Exception:
+        raise ValueError("AcFun 主页采集参数无效") from None
+
+
+def _posts_stopped(stop_check):
+    try:
+        value = False if stop_check is None else stop_check()
+        if type(value) is not bool:
+            raise ValueError
+        return value
+    except Exception:
+        raise RuntimeError("AcFun 主页采集停止状态无法确认") from None
+
+
+def _post_mapping(parent, key):
+    value = parent.get(key, {})
+    if type(value) is not dict:
+        raise ValueError("Invalid post mapping")
+    return value
+
+
+def _post_leaf(parent, key, limit, *, numeric=False, identity=False):
+    value = parent.get(key)
+    if value is None:
+        return
+    if type(value) is str and len(value) <= limit:
+        return
+    if (numeric and type(value) is int and len(str(value)) <= limit
+            and (not identity or value >= 0)):
+        return
+    raise ValueError("Invalid post field")
+
+
+def _validate_post(item):
+    if type(item) is not dict:
+        raise ValueError("Invalid post")
+    for key, limit in (("caption", 8192), ("detail", 65536), ("coverUrl", 8192)):
+        _post_leaf(item, key, limit)
+    for key in ("videoId", "resourceId", "authorId"):
+        _post_leaf(item, key, 64, numeric=True, identity=True)
+    for key in ("viewCount", "likeCount", "commentCount", "shareCount", "stowCount",
+                "playDuration", "createTime", "time", "bananaCount"):
+        _post_leaf(item, key, 64, numeric=True)
+    user = _post_mapping(item, "user")
+    for key in ("userName", "name"):
+        _post_leaf(user, key, 2048)
+    _post_leaf(user, "userImg", 8192)
+    _post_leaf(user, "userId", 64, numeric=True, identity=True)
+    cover = _post_mapping(item, "coverImgInfo")
+    thumbnail = _post_mapping(cover, "thumbnailImage")
+    urls = thumbnail.get("cdnUrls", [])
+    if type(urls) is not list:
+        raise ValueError("Invalid post cover list")
+    for row in urls:
+        if type(row) is not dict:
+            raise ValueError("Invalid post cover")
+        _post_leaf(row, "url", 8192)
 
 
 def _to_int(v) -> int:
@@ -309,48 +395,78 @@ class AcfunPlatform(PlatformBase):
     # ==================== 主页作品 ====================
 
     def fetch_user_posts(self, url: str, count: int = 20, **kwargs) -> list:
-        m = USER_URL_RE.search(url or "")
-        if not m:
-            raise ValueError("不是 AcFun 主页链接（应形如 https://www.acfun.cn/u/550551）")
-        uid = m.group(1)
-        want = max(1, count)
-        ck = _cookie()
-        headers = {
-            "User-Agent": UA,
-            "Referer": f"https://www.acfun.cn/u/{uid}",
-            "Accept": "application/json, text/plain, */*",
-            "X-Requested-With": "XMLHttpRequest",
-        }
-        if ck:
-            headers["Cookie"] = ck
-        out, cursor, seen = [], "", set()
         stop_check = kwargs.get("stop_check")
-        with httpx.Client(timeout=20, follow_redirects=True) as cli:
-            for page in range(200):
-                if stop_check is not None and stop_check():
-                    break
-                params = {"pcursor": cursor} if cursor else {}
-                resp = cli.get(API.format(uid=uid), params=params, headers=headers)
-                if resp.status_code != 200:
-                    raise RuntimeError(f"AcFun 接口失败（HTTP {resp.status_code}）")
-                data = resp.json()
-                if data.get("result") not in (0, None):
-                    raise RuntimeError(f"AcFun 接口返回异常：{data.get('error_msg') or data.get('result')}")
-                feeds = data.get("feedList") or []
-                if not feeds:
-                    break
+        uid = _posts_uid(url, count, stop_check)
+        want = max(1, count)
+        cookie = _cookie()
+        deadline = time.monotonic() + MAX_POSTS_SECONDS
+        out, cursor, seen, cursors = [], "", set(), set()
+        received = 0
+        try:
+            from .acfun_play_page import fetch_posts_page
+        except Exception:
+            raise RuntimeError("AcFun 主页请求未能安全完成") from None
+
+        for _page in range(MAX_POSTS_PAGES):
+            # Cancellation returns only whole pages confirmed in this session.
+            stopped = _posts_stopped(stop_check)
+            if _cookie() != cookie:
+                raise RuntimeError("AcFun 账户状态已变化，请重新采集") from None
+            if stopped:
+                return out
+            if time.monotonic() >= deadline:
+                raise RuntimeError(_POSTS_LIMIT) from None
+            try:
+                body = fetch_posts_page(uid, cursor, cookie)
+            except Exception:
+                raise RuntimeError("AcFun 主页请求未能安全完成") from None
+            if time.monotonic() >= deadline:
+                raise RuntimeError(_POSTS_LIMIT) from None
+            if type(body) is not bytes or len(body) > MAX_POSTS_PAGE_BYTES:
+                raise RuntimeError(_POSTS_SHAPE) from None
+            received += len(body)
+            if received > MAX_POSTS_BYTES:
+                raise RuntimeError(_POSTS_LIMIT) from None
+            try:
+                data = _strict_json(body.decode("utf-8-sig", errors="strict"))
+                if type(data) is not dict:
+                    raise ValueError("Invalid posts page")
+            except Exception:
+                raise RuntimeError(_POSTS_SHAPE) from None
+            if "result" in data and (type(data["result"]) is not int or data["result"] != 0):
+                raise RuntimeError("AcFun 主页接口返回异常") from None
+            try:
+                feeds = data.get("feedList", [])
+                nxt = data.get("pcursor", "")
+                if (type(feeds) is not list or len(feeds) > MAX_POSTS_ITEMS_PER_PAGE
+                        or type(nxt) is not str or len(nxt) > 2048
+                        or any(ord(char) < 32 or ord(char) > 126 for char in nxt)):
+                    raise ValueError("Invalid posts pagination")
+                page_infos = []
                 for item in feeds:
+                    _validate_post(item)
                     info = _item_to_info(item, uid)
-                    if info and info.video_id not in seen:
-                        seen.add(info.video_id)
-                        out.append(info)
-                        if len(out) >= want:
-                            return out
-                nxt = str(data.get("pcursor") or "")
-                if not nxt or nxt == cursor:
-                    break
-                cursor = nxt
-        return out
+                    if info:
+                        page_infos.append(info)
+            except Exception:
+                raise RuntimeError(_POSTS_SHAPE) from None
+            if _cookie() != cookie:
+                raise RuntimeError("AcFun 账户状态已变化，请重新采集") from None
+            if time.monotonic() >= deadline:
+                raise RuntimeError(_POSTS_LIMIT) from None
+            if nxt and nxt != cursor and nxt in cursors:
+                raise RuntimeError(_POSTS_LIMIT) from None
+            for info in page_infos:
+                if info.video_id not in seen:
+                    seen.add(info.video_id)
+                    out.append(info)
+                    if len(out) >= want:
+                        return out
+            if not feeds or not nxt or nxt == cursor:
+                return out
+            cursors.add(nxt)
+            cursor = nxt
+        raise RuntimeError(_POSTS_LIMIT) from None
 
     # ==================== 单条解析（基类接口） ====================
 

@@ -16,8 +16,13 @@ import subprocess
 import sys
 from pathlib import Path
 
-# 第三级仅作明确阻断；不能执行未验证的旧缓存。
-_CHANNELS = ["msedge", "chrome", None]
+# 仅允许系统渠道；不能执行未验证的旧缓存。
+_CHANNELS = ("msedge", "chrome")
+_LAUNCH_ARGS = frozenset({
+    "--disable-blink-features=AutomationControlled", "--disable-notifications",
+    "--no-proxy-server", "--disable-dev-shm-usage", "--mute-audio",
+})
+_LAUNCH_TIMEOUT_MS = 30000
 
 # 下载来源须先有固定版本与独立摘要；当前未通过验收。
 _DOWNLOAD_HOSTS = ()  # No mirror or moving browser archive is a trust source.
@@ -53,33 +58,37 @@ def ensure_env() -> None:
 def launch(p, headless: bool = True, **kwargs):
     """按 Edge → Chrome 顺序启动，未知来源的本地内核明确拒绝。
 
-    参数与 playwright.chromium.launch 一致（args/timeout/proxy 等透传）。
-    三级全失败时抛出最后一次的异常（调用方原有的 except 分支照常工作）。
+    仅接收已审查的 args 和有限正 timeout（最多 30000 毫秒）。旧调用方的
+    精确 --no-sandbox token 在此兼容转换并丢弃，实际启动始终开启沙箱，
+    调用方不能通过 kwargs 或其它参数关闭。每次渠道尝试使用独立参数副本。
     """
     from .component_trust import ComponentTrustError
-    if any(key in kwargs for key in ("executable_path", "channel", "env", "ignore_default_args")):
-        raise ComponentTrustError("浏览器启动参数不能替换可信启动路径，已停止操作")
+    if type(headless) is not bool or any(key not in {"args", "timeout"} for key in kwargs):
+        raise ComponentTrustError("浏览器启动参数不在已审查范围内，已停止操作") from None
     args = kwargs.get("args", [])
-    if not isinstance(args, (list, tuple)) or any(
-            not isinstance(arg, str) or arg not in {
-                "--disable-blink-features=AutomationControlled", "--disable-notifications",
-                "--no-proxy-server", "--no-sandbox", "--disable-dev-shm-usage", "--mute-audio"}
-            for arg in args):
-        raise ComponentTrustError("浏览器启动参数不在已审查范围内，已停止操作")
-    ensure_env()
-    last_err: Exception | None = None
+    if type(args) not in (list, tuple):
+        raise ComponentTrustError("浏览器启动参数不在已审查范围内，已停止操作") from None
+    args = tuple(args)
+    if any(type(arg) is not str or (arg not in _LAUNCH_ARGS and arg != "--no-sandbox")
+           for arg in args):
+        raise ComponentTrustError("浏览器启动参数不在已审查范围内，已停止操作") from None
+    args = tuple(arg for arg in args if arg != "--no-sandbox")
+    timeout = kwargs.get("timeout", _LAUNCH_TIMEOUT_MS)
+    if type(timeout) not in (int, float) or not 0 < timeout <= _LAUNCH_TIMEOUT_MS:
+        raise ComponentTrustError("浏览器启动超时不在已审查范围内，已停止操作") from None
+    try:
+        ensure_env()
+    except Exception:
+        raise ComponentTrustError("浏览器启动准备失败，已停止操作") from None
     for ch in _CHANNELS:
         try:
-            kw = dict(kwargs)
-            if ch:
-                kw["channel"] = ch
-            else:
-                from .component_assets import require_browser_assets
-                require_browser_assets()
-            return p.chromium.launch(headless=headless, **kw)
-        except Exception as e:  # noqa: BLE001 - 逐级降级，最终抛出
-            last_err = e
-    raise last_err  # type: ignore[misc]
+            return p.chromium.launch(
+                headless=headless, channel=ch, chromium_sandbox=True,
+                args=list(args), timeout=timeout,
+            )
+        except Exception:  # noqa: BLE001 - 仅在系统渠道间降级，不暴露底层参数
+            continue
+    raise ComponentTrustError("系统 Edge / Chrome 启动失败，未验证的采集内核不可执行，已停止操作") from None
 
 
 def _driver_paths() -> tuple[Path, Path] | None:
