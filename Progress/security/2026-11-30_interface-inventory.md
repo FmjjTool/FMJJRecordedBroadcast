@@ -1,5 +1,15 @@
 # SEC-04 接口安全存量盘点与局部隔离验收
 
+## 追加现行状态：SEC-17正文source文件数合同与最大集合失败（2026-12-03）
+
+本节只增加[专项本批](SEC-17_2026-12-03.md#续批正文source文件数合同与封包首错最大集合未验收2026-12-03)事实；SEC-17仍OPEN、已知12大包不减。
+
+- generations三处数量门禁统一exact source：body私有2016，其它四source1024，无公共max_files参数；Candidate/CAS/锁/字节/60秒不变。Root纯验证器45/45、独审131；五source各2文件完整小回归6/6。均不证明生产认证、大集合或D4 entry额度。
+- 原样StorageContext代码与私有固定context的两组各41/61→60/61，2016整链均未通过，1076.375/460.563秒GenerationError，现场各2016 payload+1 manifest+0 current。约60秒后窗口仅推断，未捕获traceback触发行；不放宽deadline/删检查，准备性WIP保存不构成2016整链GO。
+- ZIP后继只修候选首错/收尾：Root同组48/50→50/50，扩展65/65；故障后raw IO为0、字节不变、原IdentityChanged对象及abort1/finish0。Root精确AST/真实stdlibZIP/私有work另15/15。未提升生产，无owner/SQL闭包/CAS/D4通过；各组不相加。冻结与旧RED均在_smoking/sec17_body_generation_20261203。
+- D2 caller同代reader/输入兼容、D4 writer图及D7 runtime差距仅只读盘点；重复stat热点仅小N只读计数，优化尚无生产GO。D1/D2/D3离线/D4全writer/D7、C1空生产合同与五类验收仍缺；受拒SQLite句柄专项与历史受拒清理未重试。
+- 仅1生产源＋三报告自有节本地WIP提交，沿用本轮10:36:46直连fetch成功事实，保留并行main/WIP/index。虚构隔离副本，无真实Cookie/配置/库/媒体/API/用户实例，无push/安装/构建/版本或发布动作，证据长期留存。
+
 ## 追加现行状态：SEC-17正文受管整轮、旧版本桥与额度基础（2026-12-03）
 
 本节限定取代旧正文父尾链及旧完整版本公开读取未受管观察；**SEC-17仍OPEN，已知12大包不减**。[专项现行续批](SEC-17_2026-12-03.md#续批正文整轮硬截止旧公开版本桥与额度基础2026-12-03)详列逐接口实现、证据与限制。

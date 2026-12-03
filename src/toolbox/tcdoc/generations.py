@@ -35,6 +35,7 @@ from . import resource_guard
 
 SCHEMA_VERSION = 1
 MAX_FILES = 1024
+_BODY_MAX_FILES = 2016
 MAX_MANIFEST_BYTES = 1024 * 1024
 MAX_POINTER_BYTES = 2048
 MAX_READ_BYTES = 32 * 1024 * 1024
@@ -88,8 +89,11 @@ def _name(value):
     return value
 
 
-def _names(values):
-    if type(values) not in (tuple, list) or not 1 <= len(values) <= MAX_FILES:
+def _names(values, source):
+    if type(source) is not str or source not in SOURCES:
+        raise _error()
+    maximum = _BODY_MAX_FILES if source == "body" else MAX_FILES
+    if type(values) not in (tuple, list) or not 1 <= len(values) <= maximum:
         raise _error()
     result = tuple(sorted(_name(value) for value in values))
     folded = [value.casefold() for value in result]
@@ -300,7 +304,7 @@ def _manifest(value, context, doc_key, source, stamp):
             or not _integer(value["payload_bytes"], 0, MAX_PAYLOAD_BYTES)
             or type(value["files"]) is not dict):
         raise _error()
-    names = _names(list(value["files"]))
+    names = _names(list(value["files"]), source)
     previous = value["previous"]
     if stamp["sequence"] == 1:
         if previous is not None:
@@ -408,7 +412,7 @@ class GenerationView:
         for key, value in (("_seal", seal), ("_context", context),
                            ("_doc_key", doc_key), ("_source", source),
                            ("_stamp_json", _encode(stamp, MAX_POINTER_BYTES)),
-                           ("_path", path), ("_names", tuple(sorted(names)))):
+                           ("_path", path), ("_names", _names(list(names), source))):
             object.__setattr__(self, key, value)
 
     def __setattr__(self, name, value):
@@ -722,7 +726,7 @@ def begin(context, doc_key, source, *, files, max_bytes):
     """
     context = _context(context)
     _inputs(doc_key, source)
-    names = _names(files)
+    names = _names(files, source)
     if not _integer(max_bytes, 0, MAX_PAYLOAD_BYTES):
         raise _error()
     owner = _owner(context, doc_key, source)
