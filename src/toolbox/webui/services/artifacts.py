@@ -74,12 +74,14 @@ class ArtifactService:
             output = None
             try:
                 task.checkpoint()
+                has_png = "png" in ticket.formats
                 output = ExportOutputs(
                     [task.workspace], workspace=task.workspace,
                     open_output=task.open_output, checkpoint=task.checkpoint,
                     is_cancelled=lambda: bool(task.cancel_requested),
-                    max_total_bytes=4 * 1024 * 1024, max_entries=2,
-                    max_file_bytes=2 * 1024 * 1024)
+                    max_total_bytes=(132 if has_png else 4) * 1024 * 1024,
+                    max_entries=18 if has_png else 2,
+                    max_file_bytes=(32 if has_png else 2) * 1024 * 1024)
                 result = self._comments_results.export(
                     ticket, output=output, add_file=task.add_file)
                 output.finish()

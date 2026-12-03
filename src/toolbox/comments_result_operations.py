@@ -1,7 +1,9 @@
-"""Bounded reuse of an already saved comments.json (L3, no platform I/O).
+"""Bounded reuse of saved comments.json (L3, no comment fetch/auth).
 
 This owner deliberately cannot recover comments omitted by the original save.
-Only server-held rows can be selected; exports are fresh JSON/TXT task files.
+Only server-held rows can be selected; exports are fresh JSON/TXT/PNG task files.
+PNG reuses shared platform field adapters and bounded public image downloads;
+it never re-fetches comments or calls authentication.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ import html
 import json
 import math
 import os
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 import re
 import secrets
 import sys
@@ -32,6 +34,11 @@ MAX_MEMORY_BYTES = 32 * 1024 * 1024
 MAX_DATASETS = 4
 DATASET_TTL = 600
 INTENT_TTL = 60
+MAX_PNG_ITEMS = 1000
+MAX_PNG_PAGES = 16
+MAX_PNG_BYTES = 32 * 1024 * 1024
+MAX_PNG_TOTAL_BYTES = 128 * 1024 * 1024
+PNG_SECONDS = 120.0
 _PLATFORMS = {"抖音": "douyin", "B站": "bili", "微博": "weibo"}
 _TOKEN = re.compile(r"[A-Za-z0-9_-]{32}")
 _FAILURE = "已保存评论格式、来源或资源限制校验失败，请重新打开产物"
@@ -325,6 +332,73 @@ class _Export:
     observed: str = "unknown"
 
 
+class _SavedPngOutput:
+    """Narrow shared-renderer capability; register only successful fixed pages."""
+
+    def __init__(self, output):
+        self._output = output
+        self._root = Path(output.workspace)
+        self._temporaries = set()
+        self._pages = []
+        self._bytes = 0
+        self._deadline = time.monotonic() + PNG_SECONDS
+
+    @property
+    def failed(self):
+        # Shared image loading must propagate cancellation/resource failure.
+        return self._output.failed
+
+    @property
+    def pages(self):
+        return tuple(self._pages)
+
+    def checkpoint(self):
+        self._output.checkpoint()
+        if time.monotonic() >= self._deadline:
+            self._output.reject()
+
+    def mkdir(self, value):
+        self.checkpoint()
+        if Path(value) != self._root:
+            self._output.reject()
+        return self._output.mkdir(value)
+
+    def open(self, value, *, max_bytes=None):
+        self.checkpoint()
+        path = Path(value)
+        if (path.parent != self._root
+                or re.fullmatch(r"\.image_render_[0-9a-f]{24}\.png", path.name) is None
+                or path in self._temporaries or len(self._temporaries) >= MAX_PNG_PAGES
+                or type(max_bytes) is not int or not 0 < max_bytes <= MAX_PNG_BYTES):
+            self._output.reject()
+        sink = self._output.open(path, max_bytes=max_bytes)
+        self._temporaries.add(path)
+        return sink
+
+    def replace(self, source, target, *, overwrite=True):
+        self.checkpoint()
+        source, target = Path(source), Path(target)
+        page = len(self._pages) + 1
+        expected = self._root / ("comments_selected.png" if page == 1
+                                 else "comments_selected_{}.png".format(page))
+        if (source not in self._temporaries or target != expected
+                or overwrite is not False or page > MAX_PNG_PAGES):
+            self._output.reject()
+        info = self._output.path(source).lstat()
+        if not 0 < info.st_size <= MAX_PNG_BYTES or self._bytes + info.st_size > MAX_PNG_TOTAL_BYTES:
+            self._output.reject()
+        self._output.replace(source, target, overwrite=False)
+        self._pages.append(target)
+        self._bytes += info.st_size
+
+    def remove_owned(self, value):
+        # The renderer calls this in finally, including after cancellation.
+        path = Path(value)
+        if path not in self._temporaries:
+            self._output.reject()
+        self._output.remove_owned(path)
+
+
 class CommentsResultOperations:
     def __init__(self, *, job_probe=None):
         self._lock = threading.RLock()
@@ -454,9 +528,11 @@ class CommentsResultOperations:
         if (type(ids) is not list or not 1 <= len(ids) <= MAX_ITEMS
                 or any(type(key) is not str or _TOKEN.fullmatch(key) is None for key in ids)
                 or len(set(ids)) != len(ids) or type(formats) is not list
-                or not 1 <= len(formats) <= 2 or any(type(value) is not str or value not in ("json", "txt") for value in formats)
+                or not 1 <= len(formats) <= 3 or any(type(value) is not str or value not in ("json", "txt", "png") for value in formats)
                 or len(set(formats)) != len(formats)):
             _reject()
+        if "png" in formats and len(ids) > MAX_PNG_ITEMS:
+            _reject("长图最多导出 1000 条选中评论，请减少选择或取消长图")
         with self._lock:
             state = self._get(payload["dataset"])
             self._check_source(state)
@@ -471,7 +547,7 @@ class CommentsResultOperations:
                     self._intents.pop(key)
             key = secrets.token_urlsafe(24)
             result = _dto({"intent": key, "count": len(indexes), "formats": sorted(formats),
-                           "ttl_seconds": INTENT_TTL, "note": "按源文件顺序导出新文件；JSON保留原字段并执行敏感信息过滤，TXT不下载图片。"})
+                           "ttl_seconds": INTENT_TTL, "note": "按源文件顺序生成新文件；JSON过滤敏感信息，TXT不下载图片。PNG仅呈现已保存子集，最多1000条/16页，头像和配图经受控下载，失效图片使用占位。"})
             self._intents[key] = _Export(state, indexes, tuple(sorted(formats)), time.monotonic() + INTENT_TTL)
             return result
 
@@ -569,11 +645,32 @@ class CommentsResultOperations:
                 products["txt"] = clean_text(text.decode("utf-8")).encode("utf-8")
             paths = []
             for kind in ticket.formats:
+                if kind == "png":
+                    continue
                 output.checkpoint()
                 path = output.workspace / ("comments_selected." + kind)
                 with output.open(path, max_bytes=MAX_SOURCE_BYTES) as sink:
                     sink.write(products[kind])
                 paths.append(path)
+            if "png" in ticket.formats:
+                from importlib import import_module
+                from toolbox import comments_common
+                # Only existing pure field adapters are used. Shared comments
+                # export owns all image I/O; never invoke fetch or auth helpers.
+                backend = import_module("toolbox." + {
+                    "bili": "bili_comments", "douyin": "douyin_comments",
+                    "weibo": "weibo_comments"}[state.platform])
+                cap = _SavedPngOutput(output)
+                first = output.workspace / "comments_selected.png"
+                rendered = comments_common.export_comments_png(
+                    backend, chosen,
+                    {"platform": {"bili": "B站", "douyin": "抖音", "weibo": "微博"}[state.platform],
+                     "video_desc": "已保存评论的选中子集",
+                     "filter_desc": "已保存{}条中选择{}条，不代表完整评论区".format(len(state.items), len(chosen))},
+                    first, output=cap)
+                if Path(rendered) != first or not cap.pages:
+                    _reject()
+                paths.extend(cap.pages)
             with self._lock:
                 if self._closed or state.expires <= time.monotonic():
                     _reject(_STALE)

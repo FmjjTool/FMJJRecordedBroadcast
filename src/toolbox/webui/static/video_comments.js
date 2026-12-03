@@ -210,6 +210,7 @@
     var pageText = h('span', { class: 'small' });
     var json = h('input', { type: 'checkbox', checked: true, 'aria-label': '导出原始字段 JSON' });
     var txt = h('input', { type: 'checkbox', checked: true, 'aria-label': '导出纯文本 TXT' });
+    var png = h('input', { type: 'checkbox', checked: false, 'aria-label': '导出评论长图 PNG' });
     var prepare = h('button', { class: 'btn primary', type: 'button' }, '准备导出选中评论');
     var confirmText = h('span', { class: 'small' });
     var confirm = h('button', { class: 'btn primary', type: 'button' }, '确认生成新文件');
@@ -229,28 +230,30 @@
       sourceText,
       h('div', { class: 'muted small', style: 'margin-top:6px' },
         '仅复用此文件已经保存的评论，无法恢复首次保存时过滤掉的评论。单文件上限 2 MiB / 2000 条，有效期 10 分钟。'
-        + '选中项跨页保留，导出按源文件顺序生成新 JSON/TXT；JSON 执行敏感信息过滤，TXT 不下载图片。此处暂不支持重新生成长图。'),
+        + '选中项跨页保留，按源文件顺序生成新 JSON/TXT/PNG。JSON 过滤敏感信息，TXT 不下载图片；PNG 仅呈现已保存子集，最多 1000 条 / 16 页，头像和配图经受控下载，失效图片使用占位。'),
       form, status, table,
       h('div', { class: 'toolbar', style: 'margin:10px 0' }, selectPage, clear, selectedText, prev, pageText, next),
       h('div', { class: 'toolbar' }, h('label', { class: 'small' }, json, ' 原始字段 JSON'),
-        h('label', { class: 'small' }, txt, ' 纯文本 TXT'), prepare),
+        h('label', { class: 'small' }, txt, ' 纯文本 TXT'),
+        h('label', { class: 'small' }, png, ' 评论长图 PNG'), prepare),
       confirmation, checkedUnknown, observeJob, jobHost));
 
     function count() { return Object.keys(selected).length; }
-    function formats() { return (json.checked ? ['json'] : []).concat(txt.checked ? ['txt'] : []); }
+    function formats() { return (json.checked ? ['json'] : []).concat(txt.checked ? ['txt'] : [], png.checked ? ['png'] : []); }
     function resetIntent() { operation += 1; intent = null; confirmation.classList.add('hidden'); }
     function sync() {
       var blocked = !dataset || loading || dirty || submitting;
       selectedText.textContent = '已选 ' + count() + ' 条（含其它页及当前筛选外的选中项）';
+      if (png.checked && count() > 1000) selectedText.textContent += '；长图最多 1000 条，请减少选择或取消长图。';
       pageText.textContent = '第 ' + page + ' / ' + pages + ' 页';
       prev.disabled = blocked || page <= 1;
       next.disabled = blocked || page >= pages;
       selectPage.disabled = blocked || !rows.length;
       clear.disabled = submitting || !count();
       apply.disabled = !dataset || submitting;
-      prepare.disabled = blocked || preparing || unknown || !count() || !formats().length;
+      prepare.disabled = blocked || preparing || unknown || !count() || !formats().length || (png.checked && count() > 1000);
       confirm.disabled = blocked || !intent;
-      json.disabled = txt.disabled = submitting;
+      json.disabled = txt.disabled = png.disabled = submitting;
       checkedUnknown.classList.toggle('hidden', !unknown);
       checkedUnknown.disabled = submitting;
       observeJob.classList.toggle('hidden', !unknown || !knownJob);
@@ -283,7 +286,7 @@
       resetIntent(); status.textContent = '筛选条件已变化，请点击筛选。'; sync();
     }
     [keyword, user, likes, images, sort].forEach(function (control) { control.addEventListener('input', invalidate); });
-    [json, txt].forEach(function (control) { control.addEventListener('change', changeSelection); });
+    [json, txt, png].forEach(function (control) { control.addEventListener('change', changeSelection); });
     function load(target) {
       if (!dataset || closed || submitting) return;
       if (!likes.checkValidity() || likes.value === '' || !Number.isSafeInteger(Number(likes.value))) {

@@ -469,6 +469,8 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 
 ### 工具与录播模块（tools）
 
+已保存评论 prepare 的formats可选json/txt/png，PNG最多1000个服务端row_ids且默认不选；export仍消费一次性intent并提交comments_reexport任务，不接受客户端原始评论或元数据。PNG复用三平台纯字段适配和同源长图输出，最多16页、单页32MiB/总128MiB；JSON/TXT各2MiB不变，含PNG任务18条/132MiB。完整页集、来源身份/摘要、最终DTO及任务输出门禁通过后公开附件，失败/取消不自动重放。
+
 | 方法 | 路径 |
 | --- | --- |
 | GET | /api/tools/artifacts |
