@@ -257,3 +257,189 @@ def fetch_vip_emojis(room_num, timeout=20):
     if not res["items"]:
         res["error"] = res["error"] or "接口没有返回表情（该主播可能未开通会员表情）"
     return res
+
+
+def normalize_emoji_room(value):
+    """Strict Web workflow input, kept separate from the legacy desktop API."""
+    if type(value) is not str or len(value) > 128:
+        raise ValueError('请填写有效的数字直播间号或 HTTPS 直播间链接')
+    value = value.strip()
+    if re.fullmatch(r'[1-9][0-9]{7,21}', value):
+        return value
+    match = re.fullmatch(r'https://live\.douyin\.com/([1-9][0-9]{7,21})/?', value)
+    if not match:
+        raise ValueError('请填写有效的数字直播间号或 HTTPS 直播间链接')
+    return match.group(1)
+
+
+def _emoji_id(value, *, optional=False):
+    if optional and value in (None, ''):
+        return ''
+    if type(value) not in (str, int) or not re.fullmatch(r'[0-9]{1,32}', str(value)):
+        raise ValueError('表情接口标识结构已变化')
+    return str(value)
+
+
+def _emoji_status(document):
+    code = document.get('status_code', 0)
+    if type(code) is not int:
+        raise ValueError('表情接口状态结构已变化')
+    if code == 20003:
+        raise ValueError('需要登录抖音才能拉取会员表情')
+    if code != 0:
+        raise ValueError('平台暂未返回可用的会员表情')
+
+
+def _controlled_emoji_page_ids(page, room):
+    # Only the requested room can authorize the following authenticated call.
+    # Recommendation snippets elsewhere on the page are never a fallback.
+    pattern = re.compile(
+        r'"roomId"\s*:\s*"([0-9]+)"\s*,\s*"web_rid"\s*:\s*"([0-9]*)"'
+        r'\s*,\s*"anchor"\s*:\s*\{\s*"id_str"\s*:\s*"([0-9]+)"')
+    matches = set()
+    for match in pattern.finditer(page.replace('\\"', '"')):
+        room_id, web_rid, anchor_id = match.groups()
+        if (room_id if len(room) >= 17 else web_rid) == room:
+            matches.add((_emoji_id(room_id), _emoji_id(anchor_id)))
+    if len(matches) != 1:
+        raise ValueError('直播间页面未能唯一对应请求房间，已停止表情拉取')
+    return next(iter(matches))
+
+
+def fetch_vip_emojis_controlled(room, *, cookie, budget):
+    """L3 read-only fetch using existing field contracts and a caller budget.
+
+    No account lookup occurs here. Cookie is supplied by the workflow identity
+    owner and used only on the two exact live.douyin.com API routes.
+    """
+    from urllib.parse import urlencode
+    from . import media_download_http as http
+
+    room = normalize_emoji_room(room)
+    if type(cookie) is not str or not cookie:
+        raise ValueError('需要登录抖音才能拉取会员表情')
+    if type(budget) is not http.Budget:
+        raise ValueError('缺少表情采集预算')
+    budget.check(effect=True)
+    room_id = anchor_id = ''
+    if len(room) >= 17:
+        document = http.get_douyin_emoji_json(
+            'https://webcast.amemv.com/webcast/room/reflow/info/?' + urlencode(
+                {'type_id': '0', 'live_id': '1', 'app_id': '1128', 'room_id': room}),
+            budget)
+        _emoji_status(document)
+        data = document.get('data')
+        if type(data) is not dict:
+            raise ValueError('直播间接口结构已变化')
+        node = data.get('room') or {}
+        if type(node) is not dict or type(node.get('owner') or {}) is not dict:
+            raise ValueError('直播间接口结构已变化')
+        room_id = _emoji_id(node.get('id_str') or node.get('id') or room)
+        if room_id != room:
+            raise ValueError('直播间响应与请求房间不一致，已停止表情拉取')
+        anchor_id = _emoji_id((node.get('owner') or {}).get('id_str')
+                              or node.get('owner_user_id'), optional=True)
+    base = dict(_ENTER_BASE, browser_version=_UA)
+    if not anchor_id:
+        document = http.get_douyin_emoji_json(
+            'https://live.douyin.com/webcast/room/web/enter/?' +
+            urlencode(dict(base, web_rid=room)), budget, cookie=cookie)
+        _emoji_status(document)
+        data = document.get('data')
+        if type(data) is not dict:
+            raise ValueError('直播间接口结构已变化')
+        nodes = data.get('data')
+        if type(nodes) is not list or len(nodes) > 32:
+            raise ValueError('直播间接口结构已变化')
+        if nodes:
+            node = nodes[0]
+            if type(node) is not dict or type(node.get('owner') or {}) is not dict:
+                raise ValueError('直播间接口结构已变化')
+            room_id = _emoji_id(node.get('id_str'), optional=True) or room_id
+            anchor_id = _emoji_id((node.get('owner') or {}).get('id_str'), optional=True)
+    if not anchor_id:
+        page = http.get_douyin_emoji_page('https://live.douyin.com/' + room, budget)
+        room_id, anchor_id = _controlled_emoji_page_ids(page, room)
+    if not anchor_id:
+        raise ValueError('未取得直播间主播标识，平台可能暂未提供该房间信息')
+    document = http.get_douyin_emoji_json(
+        'https://live.douyin.com/webcast/privilege/subscribe/info/?' + urlencode(
+            dict(base, purchase_type='1', room_id=room_id or '0', anchor_id=anchor_id)),
+        budget, cookie=cookie)
+    _emoji_status(document)
+    data = document.get('data')
+    if type(data) is not dict or type(data.get('emoji_list')) is not list:
+        raise ValueError('会员表情接口结构已变化')
+    rows = data['emoji_list']
+    if len(rows) > 512:
+        raise ValueError('单个直播间表情超过 512 个安全上限')
+    tab, user = data.get('emoji_tab_info') or {}, data.get('user_data') or {}
+    if type(tab) is not dict or type(user) is not dict:
+        raise ValueError('会员表情接口结构已变化')
+    describe = tab.get('describe') or data.get('emoji_tip') or ''
+    if type(describe) is not str or len(describe) > 512:
+        raise ValueError('会员表情说明结构已变化')
+    member, expired = data.get('is_member', False), user.get('expired_time', 0)
+    if type(member) not in (bool, int) or type(expired) not in (str, int):
+        raise ValueError('会员表情状态结构已变化')
+    items, seen = [], set()
+    for row in rows:
+        budget.check(effect=True)
+        if type(row) is not dict or type(row.get('img')) is not dict:
+            raise ValueError('会员表情条目结构已变化')
+        image = row['img']
+        urls = image.get('url_list')
+        if type(urls) is not list or not 0 < len(urls) <= 16:
+            raise ValueError('会员表情地址结构已变化')
+        url = urls[0]
+        if type(url) is not str or len(url) > 4096:
+            raise ValueError('会员表情地址结构已变化')
+        http.target(url, 'douyin')
+        key = url_key(url)
+        if key in seen:
+            continue
+        seen.add(key)
+        text = row.get('text') or image.get('uri') or '会员表情'
+        if type(text) is not str or len(text) > 512:
+            raise ValueError('会员表情名称结构已变化')
+        ident = row.get('id')
+        if ident is not None and type(ident) is not int:
+            raise ValueError('会员表情标识结构已变化')
+        name = _VIP_NAMES.get(ident) or _clean_name(text.rsplit('/', 1)[-1])
+        items.append({'url': url, 'key': key, 'name': name})
+    budget.check(effect=True)
+    return {'items': items, 'describe': describe, 'member': bool(member or expired),
+            'room': room}
+
+
+def read_emoji_controlled(url, *, budget, validator=None):
+    """Anonymous bounded image bytes; all frames are checked in image worker."""
+    from . import media_download_http as http
+    if validator is None:
+        from .image_safety import image_validate
+        validator = image_validate
+    maximum = 8 * 1024 * 1024
+    formats = {'image/jpeg': ('JPEG', '.jpg'), 'image/png': ('PNG', '.png'),
+               'image/gif': ('GIF', '.gif'), 'image/webp': ('WEBP', '.webp')}
+    budget.check(effect=True)
+    budget.consume(files=1)
+    with http.open_response(url, 'douyin', budget) as response:
+        mime = response.headers.get('content-type', '').split(';', 1)[0].strip().lower()
+        if mime not in formats:
+            raise ValueError('表情图片响应类型不受支持')
+        data = bytearray()
+        for chunk in response.chunks(maximum=maximum):
+            budget.check(effect=True)
+            data.extend(chunk)
+    data = bytes(data)
+    expected, extension = formats[mime]
+    if _sniff_ext(data) != extension:
+        raise ValueError('表情图片类型与内容不一致')
+    result = validator(data, max_bytes=maximum, max_pixels=16_000_000, max_side=4096,
+        max_frames=128, max_total_pixels=64_000_000,
+        allowed_formats=('JPEG', 'PNG', 'GIF', 'WEBP'), timeout=10.,
+        check=lambda: budget.check(effect=True))
+    if type(result) is not dict or result.get('format') != expected:
+        raise ValueError('表情图片内容未通过安全验证')
+    budget.check(effect=True)
+    return data, extension

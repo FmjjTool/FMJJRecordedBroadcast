@@ -9,6 +9,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import json
 import math
+import re
 import ssl
 import threading
 import time
@@ -43,7 +44,15 @@ _ROUTES = {
     ('bilibili', 'api.bilibili.com', '/x/web-interface/view'),
     ('bilibili', 'api.bilibili.com', '/x/player/playurl'),
     ('weibo', 'm.weibo.cn', '/api/statuses/show'),
+    ('douyin', 'webcast.amemv.com', '/webcast/room/reflow/info/'),
+    ('douyin', 'live.douyin.com', '/webcast/room/web/enter/'),
+    ('douyin', 'live.douyin.com', '/webcast/privilege/subscribe/info/'),
 }
+_EMOJI_AUTH_ROUTES = {
+    ('live.douyin.com', '/webcast/room/web/enter/'),
+    ('live.douyin.com', '/webcast/privilege/subscribe/info/'),
+}
+_EMOJI_PAGE = re.compile(r'/[1-9][0-9]{7,21}\Z')
 
 
 class MediaDownloadError(ValueError):
@@ -137,13 +146,18 @@ def _slot(semaphore, budget):
         semaphore.release()
 
 
-def target(url, platform, *, api=False):
+def target(url, platform, *, api=False, page=False):
     try:
         if type(url) is not str or platform not in _CDNS:
             raise ValueError
         host = urlsplit(url).hostname or ''
         host, path = wire._target(url, wire._Policy(host, frozenset(), ''))
-        if api:
+        if page:
+            parts = urlsplit(url)
+            allowed = (not api and platform == 'douyin' and host == 'live.douyin.com'
+                       and parts.netloc == 'live.douyin.com' and not parts.query
+                       and _EMOJI_PAGE.fullmatch(parts.path) is not None)
+        elif api:
             allowed = (platform, host, urlsplit(url).path) in _ROUTES
         else:
             allowed = any(host == suffix or host.endswith('.' + suffix)
@@ -229,11 +243,13 @@ class Response:
 
 
 @contextmanager
-def open_response(url, platform, budget, *, api=False, cookie=''):
+def open_response(url, platform, budget, *, api=False, cookie='', page=False):
     """GET only; API redirects reject, CDN redirects are revalidated each hop."""
     if type(budget) is not Budget:
         raise MediaDownloadError('input', '缺少受控下载预算')
-    host, path = target(url, platform, api=api)
+    host, path = target(url, platform, api=api, page=page)
+    if cookie and platform == 'douyin' and (host, urlsplit(url).path) not in _EMOJI_AUTH_ROUTES:
+        raise MediaDownloadError('identity', '该表情端点不接受身份信息')
     headers = _headers(platform, cookie, api=api)
     with _slot(_TRANSFERS, budget):
         for hop in range(MAX_REDIRECTS+1):
@@ -247,7 +263,7 @@ def open_response(url, platform, budget, *, api=False, cookie=''):
                 except Exception:
                     raise MediaDownloadError('headers', '下载响应头或编码不符合安全策略') from None
                 if response.status_code in _REDIRECTS:
-                    if api or hop == MAX_REDIRECTS:
+                    if api or page or hop == MAX_REDIRECTS:
                         raise MediaDownloadError('redirect', '下载接口跳转不受支持或跳转次数超限')
                     location = response.headers.get('location', '')
                     if not location:
@@ -300,4 +316,76 @@ def get_json(url, platform, budget, *, cookie=''):
         except (ValueError, UnicodeError, RecursionError):
             raise MediaDownloadError('parse', '平台下载接口响应结构已变化') from None
         budget.check()
+        return result
+
+
+def _emoji_document(result):
+    """Bound structure before platform field traversal, in addition to bytes."""
+    stack, nodes, strings = [(result, 0)], 0, 0
+    while stack:
+        value, depth = stack.pop()
+        nodes += 1
+        if nodes > 20000 or depth > 16:
+            raise MediaDownloadError('parse', '表情接口结构超过安全上限')
+        if type(value) is dict:
+            if len(value) > 2048:
+                raise MediaDownloadError('parse', '表情接口结构超过安全上限')
+            for key, child in value.items():
+                if type(key) is not str:
+                    raise MediaDownloadError('parse', '表情接口结构已变化')
+                stack.extend(((key, depth + 1), (child, depth + 1)))
+        elif type(value) is list:
+            if len(value) > 4096:
+                raise MediaDownloadError('parse', '表情接口列表超过安全上限')
+            stack.extend((child, depth + 1) for child in value)
+        elif type(value) is str:
+            strings += len(value.encode('utf-8'))
+            if len(value) > 32768 or strings > MAX_JSON_BYTES:
+                raise MediaDownloadError('parse', '表情接口文本超过安全上限')
+        elif value is not None and type(value) not in (int, float, bool):
+            raise MediaDownloadError('parse', '表情接口结构已变化')
+    return result
+
+
+def get_douyin_emoji_json(url, budget, *, cookie=''):
+    """The three fixed emoji GETs; no redirect, jar or environment session."""
+    host, _ = target(url, 'douyin', api=True)
+    if (host, urlsplit(url).path) not in _EMOJI_AUTH_ROUTES | {
+            ('webcast.amemv.com', '/webcast/room/reflow/info/')}:
+        raise MediaDownloadError('target', '表情接口不在受控范围')
+    with open_response(url, 'douyin', budget, api=True, cookie=cookie) as response:
+        mime = response.headers.get('content-type', '').split(';', 1)[0].strip().lower()
+        if mime not in {'application/json', 'text/json', 'text/javascript'}:
+            raise MediaDownloadError('parse', '表情接口响应类型已变化')
+        body = bytearray()
+        for chunk in response.chunks(maximum=MAX_JSON_BYTES):
+            budget.check(effect=True)
+            body.extend(chunk)
+        try:
+            result = json.loads(body.decode('utf-8-sig'), object_pairs_hook=_pairs,
+                parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
+            if type(result) is not dict:
+                raise ValueError
+            result = _emoji_document(result)
+        except (ValueError, UnicodeError, RecursionError):
+            raise MediaDownloadError('parse', '表情接口响应结构已变化') from None
+        budget.check(effect=True)
+        return result
+
+
+def get_douyin_emoji_page(url, budget):
+    """Anonymous, exact numeric room SSR; bounded UTF-8 and no redirect."""
+    with open_response(url, 'douyin', budget, page=True) as response:
+        mime = response.headers.get('content-type', '').split(';', 1)[0].strip().lower()
+        if mime != 'text/html':
+            raise MediaDownloadError('parse', '直播间页面响应类型已变化')
+        body = bytearray()
+        for chunk in response.chunks(maximum=1024 * 1024):
+            budget.check(effect=True)
+            body.extend(chunk)
+        try:
+            result = body.decode('utf-8-sig')
+        except UnicodeError:
+            raise MediaDownloadError('parse', '直播间页面编码已变化') from None
+        budget.check(effect=True)
         return result

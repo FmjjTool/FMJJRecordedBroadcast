@@ -666,7 +666,7 @@
     root.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
       h('div', { class: 'muted small' },
         '视频评论与公众号文章可直接抓取并导出到本地产物目录；'
-        + 'B站资源（表情包 / 装扮 / 用户空间）与抖音表情抓取仍在桌面端。'
+        + '抖音会员表情支持累积拉取、勾选后下载 ZIP。'
         + '下方列表读取桌面端与 Web 端导出的本地产物。')));
     root.appendChild(tabs);
     root.appendChild(host);
@@ -873,84 +873,9 @@
     }
 
     function emojiCard(reload) {
-      var room = h('input', {
-        class: 'input grow',
-        placeholder: '直播间号或 live.douyin.com 链接'
+      return window.createDouyinEmojiCard({
+        h: h, api: api, post: post, toast: toast, watchJob: watchJob, reload: reload
       });
-      var fetchBtn = h('button', { class: 'btn', type: 'button' }, '拉取表情');
-      var dlBtn = h('button', {
-        class: 'btn primary', type: 'button', disabled: true
-      }, '下载全部');
-      var info = h('div', { class: 'muted small', style: 'margin-top:6px' });
-      var listHost = h('div');
-      var jobHost = h('div');
-      var items = [];
-      fetchBtn.addEventListener('click', function () {
-        if (!room.value.trim()) {
-          toast('请填写直播间号或链接', 'warning');
-          return;
-        }
-        fetchBtn.disabled = true;
-        info.textContent = '正在拉取会员表情栏…';
-        post('/api/tools/douyin-emoji/fetch', { room: room.value.trim() })
-          .then(function (data) {
-            fetchBtn.disabled = false;
-            items = data.items || [];
-            dlBtn.disabled = items.length === 0;
-            info.textContent = '共 ' + fmtNumber(data.total) + ' 个会员表情'
-              + (data.describe ? ' · ' + data.describe : '')
-              + (data.error ? ' · ' + data.error : '');
-            if (!items.length) {
-              listHost.replaceChildren(empty('没有拉到会员表情。'));
-              return;
-            }
-            var list = h('div', { class: 'artifact-list' });
-            items.slice(0, 40).forEach(function (item) {
-              list.appendChild(h('div', { class: 'artifact-row' },
-                h('span', { class: 'artifact-name', title: item.url },
-                  item.name)));
-            });
-            listHost.replaceChildren(list,
-              items.length > 40
-                ? h('div', { class: 'muted small', style: 'margin-top:6px' },
-                  '仅列前 40 个，共 ' + fmtNumber(items.length) + ' 个。')
-                : null);
-          }).catch(function (error) {
-            fetchBtn.disabled = false;
-            info.textContent = '';
-            toast('拉取失败：' + error.message, 'error');
-          });
-      });
-      dlBtn.addEventListener('click', function () {
-        if (!room.value.trim()) return;
-        dlBtn.disabled = true;
-        post('/api/tools/douyin-emoji/download', { room: room.value.trim() })
-          .then(function (result) {
-            watchJob(jobHost, result.job, function (job) {
-              var outcome = job.result || {};
-              toast(outcome.summary || '下载完成', 'success');
-              reload();
-            }, {
-              cancelable: true,
-              onSettled: function (job) {
-                if (job.status === 'error') {
-                  dlBtn.disabled = false;
-                  toast('下载失败：' + (job.error || '未知错误'), 'error');
-                }
-              }
-            });
-          }).catch(function (error) {
-            dlBtn.disabled = false;
-            toast('下载失败：' + error.message, 'error');
-          });
-      });
-      return h('div', { class: 'card', style: 'margin-bottom:12px' },
-        h('div', { class: 'row-title' }, '抖音会员表情'),
-        h('div', { class: 'toolbar', style: 'margin-top:8px' },
-          room, fetchBtn, dlBtn),
-        h('div', { class: 'muted small', style: 'margin-top:6px' },
-          '抓取直播间的「会员表情栏」（需要登录），下载到「抖音表情包」导出目录。'),
-        info, listHost, jobHost);
     }
 
     function load() {

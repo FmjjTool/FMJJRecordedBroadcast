@@ -514,7 +514,7 @@ class Job:
 
     def __post_init__(self):
         # Mutable public DTO fields must not downgrade a native output receipt.
-        self._native_export_receipts_allowed = self.kind == "music_entity_basic_export"
+        self._native_export_receipts_allowed = self.kind in ("music_entity_basic_export", "douyin_emoji_download")
         self._recording_download_required = self.kind == "record_repair" or self._native_export_receipts_allowed
 
     @property

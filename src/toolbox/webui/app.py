@@ -84,7 +84,10 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     def close_workers():
         try:
             try:
-                music_tag.close()
+                try:
+                    artifacts.close()
+                finally:
+                    music_tag.close()
             finally:
                 music_complete.close()
         finally:
@@ -512,13 +515,35 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
         return artifacts.start_bili_up_download(dict(req.json or {}))
     server.post("/api/tools/bili/up/download", start_bili_up_download)
 
-    def douyin_emoji_fetch(req):
-        return artifacts.douyin_emoji_fetch(dict(req.json or {}))
-    server.post("/api/tools/douyin-emoji/fetch", douyin_emoji_fetch)
+    def douyin_emoji_params(req, allowed, integers=()):
+        if type(req.query) is not dict or set(req.query) - set(allowed):
+            raise ValueError("表情查询字段无效")
+        values = {}
+        for key, entries in req.query.items():
+            if type(entries) is not list or len(entries) != 1 or type(entries[0]) is not str:
+                raise ValueError("表情查询字段必须唯一")
+            value = entries[0]
+            if key in integers:
+                if not value.isascii() or not value.isdecimal() or len(value) > 10:
+                    raise ValueError("表情查询序号无效")
+                value = int(value)
+            values[key] = value
+        return values
 
-    def start_douyin_emoji_download(req):
-        return artifacts.start_douyin_emoji_download(dict(req.json or {}))
-    server.post("/api/tools/douyin-emoji/download", start_douyin_emoji_download)
+    server.post("/api/tools/douyin-emoji/fetch",
+                lambda req: artifacts.douyin_emoji_fetch(req.json))
+    server.get("/api/tools/douyin-emoji/query", lambda req: artifacts.douyin_emoji_query(
+        douyin_emoji_params(req, {"collection_id", "revision", "page", "page_size"},
+                            {"revision", "page", "page_size"})))
+    server.post("/api/tools/douyin-emoji/select",
+                lambda req: artifacts.douyin_emoji_select(req.json))
+    server.post("/api/tools/douyin-emoji/clear",
+                lambda req: artifacts.douyin_emoji_clear(req.json))
+    server.get("/api/tools/douyin-emoji/request-state",
+               lambda req: artifacts.douyin_emoji_request_state(
+                   douyin_emoji_params(req, {"request_id"})))
+    server.post("/api/tools/douyin-emoji/download",
+                lambda req: artifacts.start_douyin_emoji_download(req.json))
 
     server.get("/api/tools/artifacts", lambda req: artifacts.list(
         req.q("kind"), req.q_int("group_limit", 200, 1, 500),

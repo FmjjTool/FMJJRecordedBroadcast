@@ -8,8 +8,20 @@ from toolbox import webui_artifacts
 
 
 class ArtifactService:
-    def __init__(self, jobs=None):
+    def __init__(self, jobs=None, *, emoji_workflow=None):
+        from toolbox.douyin_emoji_workflow import DouyinEmojiWorkflow
         self.jobs = jobs
+        self.emoji_workflow = emoji_workflow or DouyinEmojiWorkflow(job_probe=self._emoji_job_state)
+
+    def _emoji_job_state(self, job_id):
+        job = self.jobs.get(job_id) if self.jobs is not None else None
+        if job is None:
+            return None
+        value = job.public()
+        return {'state': value.get('status'), 'active': bool(job.active)}
+
+    def close(self):
+        self.emoji_workflow.close()
 
     def kinds(self) -> list[dict]:
         return webui_artifacts.kind_names()
@@ -131,21 +143,29 @@ class ArtifactService:
 
     def douyin_emoji_fetch(self, payload: dict) -> dict:
         from toolbox import webui_collect_tools
-        return webui_collect_tools.douyin_emoji_fetch(dict(payload))
+        return webui_collect_tools.douyin_emoji_fetch(
+            payload, workflow=self.emoji_workflow)
+
+    def douyin_emoji_query(self, payload: dict) -> dict:
+        return self.emoji_workflow.query(payload)
+
+    def douyin_emoji_select(self, payload: dict) -> dict:
+        return self.emoji_workflow.select(payload)
+
+    def douyin_emoji_clear(self, payload: dict) -> dict:
+        return self.emoji_workflow.clear(payload)
+
+    def douyin_emoji_request_state(self, payload: dict) -> dict:
+        return self.emoji_workflow.request_state(payload)
 
     def start_douyin_emoji_download(self, payload: dict) -> dict:
         if self.jobs is None:
             raise ValueError("任务服务不可用")
-        if not str(payload.get("room") or "").strip():
-            raise ValueError("请填写直播间号或链接")
         from toolbox import webui_collect_tools
-        job = self.jobs.submit(
-            "douyin_emoji_download",
-            lambda task: webui_collect_tools.douyin_emoji_download(
-                dict(payload), on_progress=self._progress(task),
-                on_log=task.log,
-                is_cancelled=lambda: bool(task.cancel_requested)))
-        return {"job": job.id}
+        return webui_collect_tools.douyin_emoji_download(
+            payload, workflow=self.emoji_workflow,
+            submit=lambda worker: self.jobs.submit(
+                "douyin_emoji_download", worker).id)
 
     @staticmethod
     def _progress(task):

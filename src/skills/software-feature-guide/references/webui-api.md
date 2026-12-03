@@ -66,7 +66,7 @@
 下表由当前 app.py 的路由注册静态整理，并补充了服务端直接处理的认证路由和循环注册的动态路由。app.py 后续增删接口时，应在同一提交中更新本节。
 
 <!-- ROUTE_INDEX_START -->
-当前索引包含 352 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。
+当前索引包含 356 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。
 
 ### 账号配置（account-config）
 
@@ -479,8 +479,12 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 | POST | /api/tools/bili/up/download |
 | GET | /api/tools/calendar/day |
 | GET | /api/tools/calendar/days |
+| POST | /api/tools/douyin-emoji/clear |
 | POST | /api/tools/douyin-emoji/download |
 | POST | /api/tools/douyin-emoji/fetch |
+| GET | /api/tools/douyin-emoji/query |
+| GET | /api/tools/douyin-emoji/request-state |
+| POST | /api/tools/douyin-emoji/select |
 | POST | /api/tools/fangroups/qq/avatars |
 | POST | /api/tools/fangroups/qq/export |
 | POST | /api/tools/fangroups/qq/query |
@@ -659,3 +663,9 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 - 保存回执区分 collected / saved / verified、失败 / 取消 / needs_review；发布或回读不确定时不自动重放。已知 job 仅 GET 重接，单采没有可用于自动重发的幂等令牌。相同 kind 的单采 / 批量 / 直播采集互斥，取消保留已核对部分。
 - 规范 XLSX owner 复用桌面原文件，限定 8 MiB 压缩 / 32 MiB 展开、128 个 ZIP 条目、8 表、每表 20,000 记录 / 64 列及全书 250,000 单元格；拒绝链接、公式、外部引用、损坏及超限，原生持锁 / 固定来源 / CAS 恢复发布后核对。同一文件最多 16 份恢复副本，达到后拒绝继续写，不自动删旧数据。5 秒扫描为合作式检查，openpyxl 包解析不具可抢占硬超时。
 - 实际验收为虚构平台边界的 L3 / owner、生产 AST 路由真实 TCP、隔离浏览器与跨进程测试；未运行完整 build_app、真实平台 / 账户、frozen 或公网验收，不代表全软件网络与硬资源边界已完成。
+
+### 抖音会员表情结果与下载
+
+- fetch 创建或按 collection_id / revision 追加服务端内存结果；query 只读分页，select 按不透明 item_ids 或 all / none 更新选择，clear 按结果版本清空。query 的 revision / page / page_size 只接受唯一十进制参数；所有入口拒绝未知字段和不匹配版本。结果地址、身份与路径不返回浏览器。
+- download 只接受 collection_id、revision、request_id，先登记请求再提交固定 douyin_emoji_download 任务；重复同一请求只返回原回执。未知提交不自动重放，request-state 只读核对原请求。worker 返回尚不代表最终成功，必须通过可信 Job 的 active / done / error / cancelled 再判终态；状态无法核实保持 pending / unknown。
+- 每次最多 300 项、原图 64 MiB、ZIP 65 MiB，PNG / JPEG / GIF / WebP 全帧受控检查；原生 ZIP 回执经任务下载通道验证。此限额与合作期限不是 OS 硬磁盘配额或原生 I/O 硬抢占，也不代表真实平台与完整应用验收完成。
