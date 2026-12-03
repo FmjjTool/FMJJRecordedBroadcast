@@ -256,7 +256,7 @@ def save_schedule(task_id: str, mode: str, time_text: str, interval: int,
     mode_key, time_key, interval_key = _CFG_KEYS[task_id]
     validated_collection = None
     if task_id in _content.TASK_NAMES:
-        from toolbox.content_collect import get_settings, save_settings, validate_settings
+        from toolbox.content_collect import get_settings, validate_settings
         values = get_settings(task_id)["values"] if collection is None else collection
         # 先完整校验但暂不写入订阅。这样计划配置的写入/读回失败时，
         # 不会留下已经变更的内容采集设置。
