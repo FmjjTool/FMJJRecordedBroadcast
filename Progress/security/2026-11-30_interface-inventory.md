@@ -1,5 +1,15 @@
 # SEC-04 接口安全存量盘点与局部隔离验收
 
+## 追加现行状态：SEC-17 指标采集代与本地版本受管读取（2026-12-03）
+
+本批只关闭指标来源与本地版本读取的已验子项，SEC-17 整项仍 OPEN，已知剩余仍为12大包。完整接口、失败边界、逐组证据与未覆盖项见 [SEC-17 本批专项](SEC-17_2026-12-03.md)。
+
+- metrics 实际 owner 在可信 self／close 后准备并验证 SQL／JSON／XLSX，以单 current CAS 发布；metrics_reader 四类受管读取／重建及桌面、Web、工作台／校对聚合接线，不再自行直读旧库。父 receipt 不制造账户 proof；C1生产契约仍空，依赖账户的入口明确拒绝，无 legacy 自动认领。
+- schema2 五个 credential-free 本地读取操作覆盖索引／metadata／整表分页／Unicode正文块／asset块；桌面与Web均接入，stamp贯穿图片到受控像素／安全PNG。legacy-unbound只读保持显式；桌面60秒整链、Web前端取消只停续读与迟到显示，不宣称杀死服务器在途GET。
+- Root 当前源 owner50/50、asset76/76、协议54/54、聚合13/13、metrics caller39/39；实际M-core native整链15/15（43worker退出）、asset native两轮各18/18、桌面版本两平台各33/33、Web adapter7/7／Edge15/15／实际native到raster14/14、HTTP薄层18/18；Root最终local native20/20、metrics native18/18。各组重叠且fixture不同，不相加或拼称完整应用验收。
+- Windows Job收尾增加持有成员HANDLE并验证signaled；实际12轮及15项故障边界通过。原schema1回归保持history82/82、probe39/40、images57/58；后两组各一旧AST冻结断言失效，另有补充，不改标全绿。41源AST／内存compile／SHA及29证据无漂移冻结：`_smoking/sec17_metrics_delivery_20261203/seal-1796277369861723400/FINAL_MANIFEST.json`，SHA `0de017bd0faaf80d02140f6926d6d26541449ca02395b588d3db22aea349c1dc`。
+- D1全源准入、D2正文／表格generation、D3全入口截止、D4全writer／entry／metadata、D7信任及五类整体验收仍缺；旧完整读取Python入口不因GUI接线通过而算受管。SQLite句柄TOCTOU受拒专项与历史受拒清理未重试；无真实Cookie／数据／API／用户实例，无push／构建／安装／发布。
+
 初始盘点：2026-11-30；最新完成：2026-12-02（北京时间）。本文件是专项盘点证据；唯一当日日报与 `task.md` 由主 Agent 汇总。
 
 ## 追加现行状态：SEC-17 修订成员不可变代与固定代读取（2026-12-02）
