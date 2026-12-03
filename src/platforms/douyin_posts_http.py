@@ -18,6 +18,8 @@ from urllib.parse import urlencode
 from toolbox.quark import download_http as wire
 
 _HOST = 'www.douyin.com'
+_SHARE_HOST = 'www.iesdouyin.com'
+_SHARE = '/web/api/v2/user/info/'
 _SELF = '/aweme/v1/web/user/profile/self/'
 _PROFILE = '/aweme/v1/web/user/profile/other/'
 _POSTS = '/aweme/v1/web/aweme/post/'
@@ -298,12 +300,14 @@ class PostsSession:
     def _exchange(self, route, query='', *, homepage=False):
         self._check()
         if ((homepage and (route != '/' or query or self._managed))
-                or (not homepage and route not in (_SELF, _PROFILE, _POSTS))):
+                or (not homepage and route not in (_SELF, _PROFILE, _POSTS, _SHARE))
+                or (route == _SHARE and self._managed)):
             raise PostsHTTPError('Invalid Douyin request route')
+        host = _SHARE_HOST if route == _SHARE else _HOST
         deadline = self._budget.request()
         connection = raw = None
         try:
-            addresses = wire._addresses(_HOST, self._budget.stopped, deadline)
+            addresses = wire._addresses(host, self._budget.stopped, deadline)
             self._budget.check()
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             context.load_default_certs()
@@ -311,7 +315,7 @@ class PostsSession:
             if time.monotonic() >= deadline:
                 raise PostsHTTPError('Douyin request timed out')
             connection = wire._PinnedHTTPSConnection(
-                _HOST, addresses, min(5.0, max(.001, (deadline - time.monotonic()) / 2)),
+                host, addresses, min(5.0, max(.001, (deadline - time.monotonic()) / 2)),
                 context, self._budget.stopped, deadline)
             connection.connect()
             self._budget.check()
@@ -322,10 +326,10 @@ class PostsSession:
             wire._watch_transfer(connection, self._budget.stopped, deadline)
             connection.putrequest('GET', route + ('?' + query if query else ''),
                                   skip_accept_encoding=True)
-            headers = {'User-Agent': self._ua, 'Referer': 'https://www.douyin.com/',
+            headers = {'User-Agent': self._ua, 'Referer': 'https://' + host + '/',
                        'Accept': 'text/html' if homepage else 'application/json',
                        'Accept-Encoding': 'identity', 'Connection': 'close'}
-            if self._cookie:
+            if host == _HOST and self._cookie:
                 headers['Cookie'] = self._cookie
             for key, value in headers.items():
                 self._budget.check()
@@ -355,7 +359,7 @@ class PostsSession:
             if media != 'application/json' and not (media.startswith('application/')
                                                      and media.endswith('+json')):
                 raise PostsHTTPError('Invalid Douyin response type', blocked=True)
-            cap = {_SELF: MAX_SELF_BYTES, _PROFILE: MAX_PROFILE_BYTES,
+            cap = {_SELF: MAX_SELF_BYTES, _PROFILE: MAX_PROFILE_BYTES, _SHARE: MAX_PROFILE_BYTES,
                    _POSTS: MAX_POST_BYTES}[route]
             if (response.content_length is not None
                     and response.content_length > min(cap, MAX_TOTAL_BYTES - self._budget.body_bytes)):
@@ -406,6 +410,13 @@ class PostsSession:
             self._exchange('/', homepage=True)
             self._bootstrapped = True
         return self._exchange(_PROFILE, query)
+
+    def shared_profile(self, sec_uid):
+        """One anonymous share request; no signer, bootstrap or ticket forwarding."""
+        self._check()
+        if self._managed or type(sec_uid) is not str or not _SEC_UID.fullmatch(sec_uid):
+            raise PostsHTTPError('Invalid Douyin share target')
+        return self._exchange(_SHARE, urlencode({'sec_uid': sec_uid}))
 
     def posts(self, sec_uid, cursor):
         self._check()

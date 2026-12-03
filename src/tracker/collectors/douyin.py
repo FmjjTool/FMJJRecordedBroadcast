@@ -1,13 +1,14 @@
 import asyncio
 import base64
+from contextlib import ExitStack
 import re
+import threading
 import time
 from urllib.parse import parse_qs, urlsplit
 
 from ..config import DOUYIN_SEC_UID
 from ._http_safety import (
     ResponseValidationError,
-    parse_json_document,
     parse_json_response,
 )
 from toolbox.browser import launch as pw_launch
@@ -17,6 +18,11 @@ _STAT_KEYS = ("fans", "likes", "video_count")
 _SEC_UID_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,256}\Z")
 _PLAYWRIGHT_PROFILE_MAX_BYTES = 1024 * 1024
 _PLAYWRIGHT_PROFILE_PATH = "/aweme/v1/web/user/profile/other/"
+_PLAYWRIGHT_SELF_PATH = "/aweme/v1/web/user/profile/self/"
+_PLAYWRIGHT_SELF_MAX_BYTES = 256 * 1024
+_PLAYWRIGHT_SLOTS = threading.BoundedSemaphore(4)
+_PLAYWRIGHT_OPERATION_SECONDS = 90
+_HEADER_TOKEN = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}\Z")
 _PLAYWRIGHT_CDP_READ_SIZE = 64 * 1024
 _PLAYWRIGHT_CDP_MAX_READS = 4096
 _PROFILE_INT_FIELDS = (
@@ -39,9 +45,10 @@ def _normalized_sec_uid(value) -> str | None:
 def _header_entries(headers) -> list[tuple[str, str]]:
     if isinstance(headers, dict):
         headers = list(headers.items())
-    if not isinstance(headers, (list, tuple)) or len(headers) > 100:
+    if not isinstance(headers, (list, tuple)) or len(headers) > 64:
         return []
     entries = []
+    total = 0
     for item in headers:
         if isinstance(item, dict):
             name, value = item.get("name"), item.get("value")
@@ -50,9 +57,12 @@ def _header_entries(headers) -> list[tuple[str, str]]:
         else:
             name = getattr(item, "name", None)
             value = getattr(item, "value", None)
-        if (not isinstance(name, str) or not isinstance(value, str)
-                or not name or len(name) > 128 or len(value) > 4096
-                or any(ord(ch) < 32 or ord(ch) == 127 for ch in name + value)):
+        if (type(name) is not str or type(value) is not str
+                or not _HEADER_TOKEN.fullmatch(name) or len(value) > 4096
+                or any(ord(ch) < 32 or ord(ch) > 126 for ch in value)):
+            return []
+        total += len(name) + len(value) + 4
+        if total > 16384:
             return []
         entries.append((name, value.strip()))
     return entries
@@ -61,17 +71,19 @@ def _header_entries(headers) -> list[tuple[str, str]]:
 def _validate_playwright_profile_metadata(
     url_text: str, status: int, headers, expected_sec_uid: str,
     *, expected_host="www.douyin.com", expected_path=_PLAYWRIGHT_PROFILE_PATH,
-    user_query_key="sec_user_id",
+    user_query_key="sec_user_id", max_bytes=_PLAYWRIGHT_PROFILE_MAX_BYTES,
 ) -> list[tuple[str, str]]:
     try:
-        if not isinstance(url_text, str) or len(url_text) > 16384:
+        if (type(url_text) is not str or len(url_text) > 16384
+                or any(ord(ch) < 32 or ord(ch) > 126 for ch in url_text)):
             raise ResponseValidationError("unexpected browser profile response")
         url = urlsplit(url_text)
+        query = parse_qs(url.query, keep_blank_values=True, max_num_fields=128)
         if (url.scheme != "https" or url.hostname != expected_host
                 or url.port not in (None, 443) or url.username or url.password
                 or url.fragment
                 or url.path != expected_path
-                or parse_qs(url.query, keep_blank_values=True, max_num_fields=128).get(user_query_key) != [expected_sec_uid]
+                or (user_query_key is not None and query.get(user_query_key) != [expected_sec_uid])
                 or type(status) is not int or status != 200):
             raise ResponseValidationError("unexpected browser profile response")
     except ResponseValidationError:
@@ -85,6 +97,13 @@ def _validate_playwright_profile_metadata(
     grouped = {}
     for name, value in entries:
         grouped.setdefault(name.lower(), []).append(value)
+    for name in ("content-type", "content-length", "content-encoding",
+                 "transfer-encoding", "content-range", "location"):
+        if len(grouped.get(name, [])) > 1:
+            raise ResponseValidationError("duplicate browser profile response header")
+    if ("content-range" in grouped or ("content-length" in grouped
+            and "transfer-encoding" in grouped)):
+        raise ResponseValidationError("unexpected browser profile response framing")
     content_types = grouped.get("content-type", [])
     if len(content_types) != 1 or content_types[0].partition(";")[0].strip().lower() != "application/json":
         raise ResponseValidationError("unexpected browser profile content type")
@@ -95,7 +114,7 @@ def _validate_playwright_profile_metadata(
         content_length = content_lengths[0]
         if not re.fullmatch(r"[0-9]{1,12}", content_length):
             raise ResponseValidationError("invalid browser profile content length")
-        if int(content_length) > _PLAYWRIGHT_PROFILE_MAX_BYTES:
+        if int(content_length) > max_bytes:
             raise ResponseValidationError("browser profile response exceeds size limit")
     return entries
 
@@ -177,10 +196,12 @@ def _validated_profile_user(value: dict, expected_sec_uid: str | None = None) ->
     return result
 
 
-def _read_cdp_profile_body(cdp, stream_handle: str) -> bytes:
+def _read_cdp_profile_body(cdp, stream_handle: str, *,
+                           max_bytes=_PLAYWRIGHT_PROFILE_MAX_BYTES, deadline=None) -> bytes:
     chunks = []
     total = 0
-    deadline = time.monotonic() + _PLAYWRIGHT_CDP_READ_TIMEOUT
+    deadline = min(time.monotonic() + _PLAYWRIGHT_CDP_READ_TIMEOUT,
+                   deadline if deadline is not None else float("inf"))
     try:
         for _ in range(_PLAYWRIGHT_CDP_MAX_READS):
             if time.monotonic() >= deadline:
@@ -203,8 +224,10 @@ def _read_cdp_profile_body(cdp, stream_handle: str) -> bytes:
                     raise ResponseValidationError("browser profile stream is invalid") from None
             else:
                 chunk = data.encode("utf-8")
+            if len(chunk) > _PLAYWRIGHT_CDP_READ_SIZE:
+                raise ResponseValidationError("browser profile stream exceeded read size")
             total += len(chunk)
-            if total > _PLAYWRIGHT_PROFILE_MAX_BYTES:
+            if total > max_bytes:
                 raise ResponseValidationError("browser profile response exceeds size limit")
             if chunk:
                 chunks.append(chunk)
@@ -215,25 +238,43 @@ def _read_cdp_profile_body(cdp, stream_handle: str) -> bytes:
         try:
             cdp.send("IO.close", {"handle": stream_handle})
         except Exception:
-            pass
+            raise ResponseValidationError("browser profile stream close failed") from None
 
 
-def _parse_cdp_profile_payload(event: dict, cdp, expected_sec_uid: str) -> dict:
+def _parse_cdp_payload(event: dict, cdp, expected_sec_uid=None, *, identity=False, deadline=None) -> dict:
+    from platforms.douyin_posts_http import _Budget, _json
+
     request = event.get("request")
     url = request.get("url") if isinstance(request, dict) else None
     status = event.get("responseStatusCode")
     headers = event.get("responseHeaders")
     if not isinstance(url, str):
         raise ResponseValidationError("browser profile response URL is invalid")
-    _validate_playwright_profile_metadata(url, status, headers, expected_sec_uid)
+    cap = _PLAYWRIGHT_SELF_MAX_BYTES if identity else _PLAYWRIGHT_PROFILE_MAX_BYTES
+    _validate_playwright_profile_metadata(
+        url, status, headers, expected_sec_uid,
+        expected_path=_PLAYWRIGHT_SELF_PATH if identity else _PLAYWRIGHT_PROFILE_PATH,
+        user_query_key=None if identity else "sec_user_id", max_bytes=cap,
+    )
     request_id = event.get("requestId")
-    if not isinstance(request_id, str) or not request_id:
+    if (type(request_id) is not str or not 0 < len(request_id) <= 256
+            or any(ord(ch) < 32 or ord(ch) > 126 for ch in request_id)):
         raise ResponseValidationError("browser profile request id is invalid")
     stream = cdp.send("Fetch.takeResponseBodyAsStream", {"requestId": request_id})
     stream_handle = stream.get("stream") if isinstance(stream, dict) else None
-    if not isinstance(stream_handle, str) or not stream_handle:
+    if (type(stream_handle) is not str or not 0 < len(stream_handle) <= 256
+            or any(ord(ch) < 32 or ord(ch) > 126 for ch in stream_handle)):
         raise ResponseValidationError("browser profile response stream is unavailable")
-    data = parse_json_document(_read_cdp_profile_body(cdp, stream_handle))
+    # CDP supplies decoded bytes; compressed wire lengths are not decoded lengths.
+    content = _read_cdp_profile_body(cdp, stream_handle, max_bytes=cap, deadline=deadline)
+    budget = _Budget(None)
+    if deadline is not None:
+        budget.deadline = min(budget.deadline, deadline)
+    return _json(content, budget)
+
+
+def _parse_cdp_profile_payload(event: dict, cdp, expected_sec_uid: str, *, deadline=None) -> dict:
+    data = _parse_cdp_payload(event, cdp, expected_sec_uid, deadline=deadline)
     if type(data.get("status_code")) is not int or data.get("status_code") != 0:
         raise ResponseValidationError("browser profile API status is invalid")
     user = _validated_profile_user(data.get("user"), expected_sec_uid)
@@ -400,29 +441,21 @@ def _sync_collect(sec_uid=None) -> dict:
 
 def _share_collect(sec_uid=None) -> dict:
     """官方分享接口：不需要签名与登录，只暴露平台公开约数粉丝。"""
-    import requests
-
-    from ..config import MOBILE_USER_AGENT
-
     sec_uid = _normalized_sec_uid(
         DOUYIN_SEC_UID if sec_uid is None else sec_uid
     )
     if sec_uid is None:
         return {"platform": "douyin", "error": "抖音用户标识无效"}
-    url = f"https://www.iesdouyin.com/web/api/v2/user/info/?sec_uid={sec_uid}"
     try:
-        with requests.Session() as session:
-            session.trust_env = False
-            resp = session.get(url, headers={
-                "User-Agent": MOBILE_USER_AGENT,
-                "Referer": "https://www.iesdouyin.com/",
-                "Accept": "application/json, text/plain, */*",
-                "Accept-Encoding": "identity",
-            }, timeout=(10, 15), stream=True, allow_redirects=False)
-            try:
-                return _parse_http_profile_response(resp, sec_uid, shared=True)
-            finally:
-                resp.close()
+        from ..config import MOBILE_USER_AGENT
+        from platforms.douyin_posts_http import PostsSession
+
+        # This fixed anonymous route never invokes the signing callback.
+        with PostsSession("", user_agent=MOBILE_USER_AGENT, signer=lambda *_args: None) as session:
+            data = session.shared_profile(sec_uid)
+            if type(data.get("status_code")) is not int or data["status_code"] != 0:
+                raise ResponseValidationError("share API status is invalid")
+            return _record_from_user(data.get("user_info"), sec_uid)
     except ResponseValidationError:
         return {"platform": "douyin", "error": "抖音分享接口响应无效"}
     except Exception:
@@ -456,33 +489,65 @@ def _http_collect(sec_uid=None, cookie: str = "") -> dict:
 
 
 def _playwright_collect(sec_uid=None, cookie: str = "") -> dict:
-    """在临时浏览器上下文取统计；带 Cookie 时保持同一登录身份。"""
+    """临时上下文取统计；管理态须观察到有效且一致的自然 self 响应。"""
     sec_uid = _normalized_sec_uid(
         DOUYIN_SEC_UID if sec_uid is None else sec_uid
     )
     if sec_uid is None:
         return {"platform": "douyin", "error": "抖音用户标识无效"}
+    if (type(cookie) is not str or len(cookie) > 16384
+            or (cookie and not cookie.strip())
+            or any(ord(ch) < 32 or ord(ch) > 126 for ch in cookie)):
+        return {"platform": "douyin", "error": "抖音登录状态无效"}
     try:
         from playwright.sync_api import sync_playwright
     except ImportError:
         return {"platform": "douyin", "error": "抖音采集浏览器不可用"}
-    cookie_items = []
-    if cookie:
-        from toolbox.douyin_cookie_capture import browser_cookie_items
-        cookie_items = browser_cookie_items(cookie)
+    try:
+        cookie_items = []
+        if cookie:
+            from toolbox.douyin_cookie_capture import browser_cookie_items
+            cookie_items = browser_cookie_items(cookie)
+            if not cookie_items:
+                raise ValueError("invalid browser login input")
+    except Exception:
+        return {"platform": "douyin", "error": "抖音登录状态无效"}
 
     from ..config import BROWSER_USER_AGENT, PLAYWRIGHT_TIMEOUT
 
     user_url = f"https://www.douyin.com/user/{sec_uid}"
-    with sync_playwright() as pw:
-        browser = None
-        context = None
-        cdp = None
-        try:
+    if not _PLAYWRIGHT_SLOTS.acquire(blocking=False):
+        return {"platform": "douyin", "error": "抖音采集浏览器繁忙"}
+    browser = context = cdp = None
+    deadline = time.monotonic() + _PLAYWRIGHT_OPERATION_SECONDS
+    profile_error = False
+
+    def remaining_timeout(limit):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ResponseValidationError("browser operation timed out")
+        return max(1, min(limit, int(remaining * 1000)))
+
+    def close_browser():
+        nonlocal profile_error
+        for resource, method in ((cdp, "detach"), (context, "close"), (browser, "close")):
+            if resource is not None:
+                try:
+                    getattr(resource, method)()
+                except Exception:
+                    profile_error = True
+
+    try:
+        with sync_playwright() as pw, ExitStack() as cleanup:
+            cleanup.callback(close_browser)
+            from platforms.douyin_posts_http import _identity
+
+            remaining_timeout(PLAYWRIGHT_TIMEOUT)
             browser = pw_launch(
                 pw, headless=True,
                 args=["--disable-blink-features=AutomationControlled", "--no-proxy-server"],
             )
+            remaining_timeout(PLAYWRIGHT_TIMEOUT)
             context = browser.new_context(
                 user_agent=BROWSER_USER_AGENT,
                 viewport={"width": 1920, "height": 1080},
@@ -492,26 +557,43 @@ def _playwright_collect(sec_uid=None, cookie: str = "") -> dict:
             )
             if cookie_items:
                 context.add_cookies(cookie_items)
+            remaining_timeout(PLAYWRIGHT_TIMEOUT)
             page = context.new_page()
             page.add_init_script(
                 "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
                 "window.chrome={runtime:{}};"
             )
-            page.set_default_timeout(PLAYWRIGHT_TIMEOUT * 2)
+            page.set_default_timeout(remaining_timeout(PLAYWRIGHT_TIMEOUT * 2))
             cdp = context.new_cdp_session(page)
             user_data = {}
-            profile_error = False
-            profile_attempts = 0
+            attempts = {"profile": 0, "self": 0}
+            viewer = None
 
             def on_request_paused(event):
-                nonlocal profile_error, profile_attempts
+                nonlocal profile_error, viewer
                 request_id = event.get("requestId") if isinstance(event, dict) else None
                 try:
-                    profile_attempts += 1
-                    if profile_attempts > 4 or user_data:
+                    if profile_error:
                         return
-                    user = _parse_cdp_profile_payload(event, cdp, sec_uid)
-                    user_data.update(user)
+                    if time.monotonic() >= deadline or not isinstance(event, dict):
+                        raise ResponseValidationError("browser response budget exceeded")
+                    request = event.get("request")
+                    url = request.get("url") if isinstance(request, dict) else None
+                    path = urlsplit(url).path if isinstance(url, str) else None
+                    kind = "self" if path == _PLAYWRIGHT_SELF_PATH else "profile"
+                    attempts[kind] += 1
+                    if attempts[kind] > 4:
+                        raise ResponseValidationError("browser response budget exceeded")
+                    if kind == "self":
+                        current = _identity(_parse_cdp_payload(
+                            event, cdp, identity=True, deadline=deadline))
+                        if viewer is not None and current != viewer:
+                            raise ResponseValidationError("browser login identity changed")
+                        viewer = current
+                    else:
+                        user = _parse_cdp_profile_payload(event, cdp, sec_uid, deadline=deadline)
+                        user_data.clear()
+                        user_data.update(user)
                 except Exception:
                     profile_error = True
                 finally:
@@ -524,49 +606,51 @@ def _playwright_collect(sec_uid=None, cookie: str = "") -> dict:
                             profile_error = True
 
             cdp.on("Fetch.requestPaused", on_request_paused)
-            cdp.send("Fetch.enable", {"patterns": [{
+            patterns = [{
                 "urlPattern": f"https://www.douyin.com{_PLAYWRIGHT_PROFILE_PATH}*",
                 "requestStage": "Response",
-            }]})
+            }]
+            if cookie:
+                patterns.append({
+                    "urlPattern": f"https://www.douyin.com{_PLAYWRIGHT_SELF_PATH}*",
+                    "requestStage": "Response",
+                })
+            cdp.send("Fetch.enable", {"patterns": patterns})
             navigation_failed = False
             try:
-                page.goto(user_url, wait_until="domcontentloaded", timeout=PLAYWRIGHT_TIMEOUT)
+                page.goto(user_url, wait_until="domcontentloaded",
+                          timeout=remaining_timeout(PLAYWRIGHT_TIMEOUT))
             except Exception:
                 try:
-                    page.goto(user_url, wait_until="commit", timeout=15000)
+                    page.goto(user_url, wait_until="commit", timeout=remaining_timeout(15000))
                 except Exception:
                     navigation_failed = True
             if not navigation_failed:
                 for _ in range(30):
-                    if user_data:
+                    if time.monotonic() >= deadline:
+                        profile_error = True
+                    if profile_error or (user_data and (not cookie or viewer is not None)):
                         break
                     page.wait_for_timeout(500)
+            if time.monotonic() >= deadline:
+                profile_error = True
             if navigation_failed:
                 return {"platform": "douyin", "error": "page navigation failed"}
+            if profile_error:
+                return {"platform": "douyin", "error": "抖音资料接口响应校验失败"}
             if not user_data:
-                message = "抖音资料接口响应校验失败" if profile_error else "抖音资料接口未返回账号统计"
-                return {"platform": "douyin", "error": message}
-            return _record_from_user(user_data, sec_uid)
-        except ValueError as exc:
-            if isinstance(exc, ResponseValidationError):
-                return {"platform": "douyin", "error": "抖音资料接口响应无效"}
-            return {"platform": "douyin", "error": "抖音资料接口未返回有效统计"}
-        finally:
-            if cdp is not None:
-                try:
-                    cdp.detach()
-                except Exception:
-                    pass
-            if context is not None:
-                try:
-                    context.close()
-                except Exception:
-                    pass
-            if browser is not None:
-                try:
-                    browser.close()
-                except Exception:
-                    pass
+                return {"platform": "douyin", "error": "抖音资料接口未返回账号统计"}
+            if cookie and viewer is None:
+                return {"platform": "douyin", "error": "抖音登录身份未确认"}
+        # Synchronous close/detach may dispatch queued responses. Publish only
+        # after those callbacks and all cleanup have passed the same barrier.
+        if profile_error or time.monotonic() >= deadline:
+            return {"platform": "douyin", "error": "抖音资料接口响应校验失败"}
+        return _record_from_user(user_data, sec_uid)
+    except Exception:
+        return {"platform": "douyin", "error": "抖音采集浏览器请求失败"}
+    finally:
+        _PLAYWRIGHT_SLOTS.release()
 
 
 async def collect(sec_uid=None) -> dict:
