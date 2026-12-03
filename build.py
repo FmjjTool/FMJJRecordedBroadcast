@@ -77,6 +77,7 @@ _PRIVACY_MAX_TOTAL = 32 * 1024 ** 3
 _PRIVACY_MAX_SECONDS = 300
 _PRIVACY_CHUNK = 64 * 1024
 _PRIVACY_OVERLAP = 16 * 1024
+_PRIVACY_MAX_PREFIX = _PRIVACY_OVERLAP // 2
 _PRIVACY_ZIP_MAX_CONTAINER = 128 * 1024 ** 2
 _PRIVACY_ZIP_MAX_ENTRIES = 10_000
 _PRIVACY_ZIP_MAX_FILE = 128 * 1024 ** 2
@@ -93,10 +94,13 @@ _PRIVACY_SECRET_KEY = (
 )
 # Quoted keys must end before the delimiter; bare keys cannot start in a URL
 # query fragment such as '&token=' + encodeURIComponent(token).
-_PRIVACY_QUOTED_SECRET = re.compile(
+_PRIVACY_QUOTED_KEY = (
     rb"(?<![a-z0-9_])(?:[\"']" + _PRIVACY_SECRET_KEY
     + rb"[\"']|(?<![^\s{,;(\[\x00-\x20])" + _PRIVACY_SECRET_KEY
-    + rb")\s*[:=]\s*([\"'])([^\"'\r\n]{1,512})(?:\1|(?=[^\"'\r\n]))", re.I)
+    + rb")")
+_PRIVACY_QUOTED_SECRET = re.compile(
+    _PRIVACY_QUOTED_KEY
+    + rb"\s*[:=]\s*([\"'])([^\"'\r\n]{1,512})(?:\1|(?=[^\"'\r\n]))", re.I)
 _PRIVACY_ENV_SECRET = re.compile(
     rb"(?:^|[\r\n])[ \t]*" + _PRIVACY_SECRET_KEY
     # Bare ENV assignments use '=' and occupy the line; JS expressions do not.
@@ -107,6 +111,17 @@ _PRIVACY_AUTH_SECRET = re.compile(
 _PRIVACY_PRIVATE_KEY = re.compile(
     rb"-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----|"
     rb"(?<![a-z0-9])(?:sk-[a-z0-9_-]{20,}|gh[pousr]_[a-z0-9]{20,})", re.I)
+# Assignment rules allow unbounded whitespace before a bounded value. Refuse
+# overlong candidate prefixes before they can fall out of the streaming tail.
+# The bounded value (at most 4097 bytes) fits in the other half. ENV trailing
+# whitespace already ends its lookahead at each buffer's end-of-input.
+_PRIVACY_ASSIGNMENT_PREFIXES = (
+    (re.compile(_PRIVACY_QUOTED_KEY + rb"\s*(?:[:=]\s*)?", re.I), 0),
+    (re.compile(rb"(?:^|[\r\n])[ \t]*(" + _PRIVACY_SECRET_KEY
+                + rb"[ \t]*(?:=[ \t]*)?)", re.I), 1),
+    (re.compile(rb"authorization[\"']?\s*(?:[:=]\s*[\"']?"
+                rb"(?:(?:bearer|basic)\s*)?)?", re.I), 0),
+)
 _PRIVACY_PLACEHOLDERS = {
     b"your_api_key", b"your_token", b"your_password", b"replace_me",
     b"<api_key>", b"<token>", b"<password>", b"${api_key}", b"${token}",
@@ -542,6 +557,10 @@ def _privacy_path_rule(parts, is_dir):
 def _privacy_check_content(data, pending=None):
     # Removing NULs also covers UTF-16/32 ASCII credentials without decoding binaries.
     data = data.replace(b"\x00", b"")
+    for pattern, group in _PRIVACY_ASSIGNMENT_PREFIXES:
+        for match in pattern.finditer(data):
+            if match.end(group) - match.start(group) > _PRIVACY_MAX_PREFIX:
+                raise _PrivacyScanError("凭据候选前缀超过扫描限额")
     def finding(label, match, rule):
         signature = (label, hashlib.sha256(match.group(0)).hexdigest())
         if pending is not None and signature in _PRIVACY_REVIEWED_SIGNATURES:
@@ -577,8 +596,8 @@ def _privacy_read_stream(stream, limit, state, *, expanded=False, nested=False):
         chunk = stream.read(min(_PRIVACY_CHUNK, limit - actual + 1))
         if not chunk:
             break
-        if not head:
-            head = chunk[:512]
+        if len(head) < 512:
+            head = (head + chunk)[:512]
             if nested and _privacy_archive_kind(head, ""):
                 raise _PrivacyScanError("不支持的嵌套归档")
         actual += len(chunk)
@@ -589,8 +608,11 @@ def _privacy_read_stream(stream, limit, state, *, expanded=False, nested=False):
                 or state["expanded"] > _PRIVACY_ZIP_MAX_TOTAL):
             raise _PrivacyScanError("扫描读取大小超过限额")
         digest.update(chunk)
-        _privacy_check_content(tail + chunk, pending)
-        tail = (tail + chunk)[-_PRIVACY_OVERLAP:]
+        # Retain the same NUL-free view that the rules inspect. Raw NUL padding
+        # must not evict a candidate that is still adjacent in that view.
+        view = tail + chunk.replace(b"\x00", b"")
+        _privacy_check_content(view, pending)
+        tail = view[-_PRIVACY_OVERLAP:]
     if pending:
         reviewed = _PRIVACY_REVIEWED_PUBLIC.get(digest.hexdigest())
         if reviewed is None or actual != reviewed[0] or pending != reviewed[1]:
