@@ -473,7 +473,8 @@ def _file_is_preview(path: str, expected_seconds: int) -> bool:
 
 
 def _try_netease(song: SongInfo, out_dir: str, quality: str = "highest",
-                 include_cover: bool = True) -> Optional[DownloadResult]:
+                 include_cover: bool = True, is_cancelled=None,
+                 cancel_event=None) -> Optional[DownloadResult]:
     """Use only an unambiguous exact NetEase match and the guarded shared path."""
     try:
         from auth import cookie_identity_lease
@@ -484,14 +485,20 @@ def _try_netease(song: SongInfo, out_dir: str, quality: str = "highest",
         if (not _norm_text(song.song_name) or not _norm_text(song.singer)
                 or type(song.duration) is not int or song.duration <= 0):
             return None
+        if _smart_download_cancelled(is_cancelled, cancel_event):
+            return _cancelled_download_result()
         keyword = f"{song.song_name} {song.singer}".strip()
         with cookie_identity_lease("netease") as identity:
             cookies = parse_cookie_string(identity.value) if identity.value else {}
             results = search_music(keyword, cookies, limit=20)
+            if _smart_download_cancelled(is_cancelled, cancel_event):
+                return _cancelled_download_result()
             if not isinstance(results, list) or len(results) > 20:
                 return None
             verified = []
             for item in results:
+                if _smart_download_cancelled(is_cancelled, cancel_event):
+                    return _cancelled_download_result()
                 if not isinstance(item, dict):
                     return None
                 raw_id = item.get("id")
@@ -505,6 +512,8 @@ def _try_netease(song: SongInfo, out_dir: str, quality: str = "highest",
                         or _norm_text(search_artists) != _norm_text(song.singer)):
                     continue
                 detail = get_song_detail(int(candidate_id))
+                if _smart_download_cancelled(is_cancelled, cancel_event):
+                    return _cancelled_download_result()
                 if not isinstance(detail, dict) or not detail:
                     continue
                 if str(detail.get("id")) != candidate_id:
@@ -539,54 +548,109 @@ def _try_netease(song: SongInfo, out_dir: str, quality: str = "highest",
                 cover_url=str(album.get("picUrl") or ""), platform="netease")
             result = download_netease_song(
                 candidate, out_dir, native_quality, fallback=False,
-                include_cover=include_cover)
+                include_cover=include_cover, is_cancelled=is_cancelled,
+                cancel_event=cancel_event)
     except Exception:
+        if _smart_download_cancelled(is_cancelled, cancel_event):
+            return _cancelled_download_result()
         return None
+    if result and getattr(result, "error_code", "") == "cancelled":
+        return result
     if result and result.success and result.file_path:
         result.via_platform = "网易云"
         return result
+    if _smart_download_cancelled(is_cancelled, cancel_event):
+        return _cancelled_download_result()
     return None
 
 
 def download_song_smart(song: SongInfo, out_dir: str, quality: str = "",
-                        fallback: bool = True, include_cover: bool = True) -> DownloadResult:
+                        fallback: bool = True, include_cover: bool = True,
+                        is_cancelled=None, cancel_event=None) -> DownloadResult:
     """下载一首歌，失败或仅试听时自动换源：酷我→酷狗→网易云。"""
     try:
         quality = normalize_quality(quality)
     except ValueError as exc:
         return DownloadResult(error_message=str(exc))
-    result = download_song(song, out_dir, quality, include_cover=include_cover)
+    if is_cancelled is not None and not callable(is_cancelled):
+        return DownloadResult(error_message="取消参数无效")
+    if cancel_event is not None:
+        try:
+            valid_cancel_event = (
+                callable(getattr(cancel_event, "is_set", None))
+                and callable(getattr(cancel_event, "wait", None)))
+        except Exception:
+            valid_cancel_event = False
+        if not valid_cancel_event:
+            return DownloadResult(error_message="取消参数无效")
+    if _smart_download_cancelled(is_cancelled, cancel_event):
+        return _cancelled_download_result()
+    try:
+        result = download_song(song, out_dir, quality, include_cover=include_cover)
+    except Exception:
+        if _smart_download_cancelled(is_cancelled, cancel_event):
+            return _cancelled_download_result()
+        raise
+    if _smart_download_cancelled(is_cancelled, cancel_event):
+        # A source may finish while the user requests cancellation. Preserve its
+        # completed result and stop before starting another source.
+        return result if result.success else _cancelled_download_result()
     if result.success and not result.is_preview:
         return result
     if not fallback:
         return result
+    if _smart_download_cancelled(is_cancelled, cancel_event):
+        return _cancelled_download_result()
 
     # 保底：至少拿到试听片段也比纯失败强
     best = result if result.success else None
     for pf in _FALLBACK_ORDER:
+        if _smart_download_cancelled(is_cancelled, cancel_event):
+            return _cancelled_download_result()
         if pf == song.platform:
             continue
-        cand = _find_on(pf, song)
+        try:
+            cand = _find_on(pf, song)
+        except Exception:
+            if _smart_download_cancelled(is_cancelled, cancel_event):
+                return _cancelled_download_result()
+            continue
+        if _smart_download_cancelled(is_cancelled, cancel_event):
+            return _cancelled_download_result()
         if cand is None:
             continue
         try:
             target_quality = "320k" if quality == "192k" and pf != "5sing" else quality
             r = download_song(cand, out_dir, target_quality, include_cover=include_cover)
         except Exception:
+            if _smart_download_cancelled(is_cancelled, cancel_event):
+                return _cancelled_download_result()
             continue
+        if getattr(r, "error_code", "") == "cancelled":
+            return r
+        if _smart_download_cancelled(is_cancelled, cancel_event):
+            if r.success:
+                r.via_platform = _FALLBACK_NAMES.get(pf, pf)
+                return r
+            return _cancelled_download_result()
         if r.success and not r.is_preview:
             r.via_platform = _FALLBACK_NAMES.get(pf, pf)
             return r
         if r.success and best is None:
             best = r
 
-    nr = _try_netease(song, out_dir, quality, include_cover=include_cover)
+    nr = _try_netease(song, out_dir, quality, include_cover=include_cover,
+                       is_cancelled=is_cancelled, cancel_event=cancel_event)
     if nr is not None:
+        if getattr(nr, "error_code", "") == "cancelled":
+            return nr
         if nr.success and not nr.is_preview:
             return nr
         if nr.success and best is None:
             best = nr
 
+    if _smart_download_cancelled(is_cancelled, cancel_event):
+        return best if best is not None else _cancelled_download_result()
     if best is not None:
         return best
     return result
@@ -599,6 +663,21 @@ def _netease_cancelled(is_cancelled) -> bool:
         return bool(is_cancelled())
     except Exception:
         return True
+
+
+def _smart_download_cancelled(is_cancelled, cancel_event) -> bool:
+    if _netease_cancelled(is_cancelled):
+        return True
+    if cancel_event is None:
+        return False
+    try:
+        return bool(cancel_event.is_set())
+    except Exception:
+        return True
+
+
+def _cancelled_download_result() -> DownloadResult:
+    return DownloadResult(error_message="下载已取消", error_code="cancelled")
 
 
 class _CallbackCancelEvent:

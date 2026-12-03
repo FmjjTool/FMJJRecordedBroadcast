@@ -66,7 +66,7 @@
 下表由当前 app.py 的路由注册静态整理，并补充了服务端直接处理的认证路由和循环注册的动态路由。app.py 后续增删接口时，应在同一提交中更新本节。
 
 <!-- ROUTE_INDEX_START -->
-当前索引包含 330 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。
+当前索引包含 331 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。
 
 ### 账号配置（account-config）
 
@@ -237,9 +237,12 @@ copy/move/delete计划可额外接受next_ref（空串表示本轮无指定下�
 | 方法 | 路径 |
 | --- | --- |
 | GET | /api/localwiki |
+| GET | /api/localwiki/analytics |
 | GET | /api/localwiki/settings |
 
 settings 只读返回三项公开设置、revision、默认／实际目录、当前自有服务端口及待生效状态，不创建目录或探测健康。POST /api/tools/localwiki/settings 严格接受 {values,revision,confirmed:true}，values 仅为 webwiki_dir / webwiki_backend_port / webwiki_site_port；由原配置 owner 执行 CAS 合并及读回，不迁移目录。POST /api/tools/localwiki/build 严格接受 {revision,confirmed:true}。当前可信启动／构建材料未齐：网站、小程序及全部启动范围、独立构建和依赖构建的部署／重建均在副作用前拒绝；启动拒绝不创建任务，已捕获自有服务仍可停止。设置保存通过不等于执行链开放或整页验收。
+
+analytics 是独立严格只读查询，只接受可选单个非空 scope=human/qualified/all；重复或未知字段拒绝，不调用旧 overview、不读取访问凭据、不建库。POST /api/tools/localwiki/collect 严格接受 {scope,mode,confirmed:true}，mode=today/date/recent7；date模式还须且仅可增加ISO date（北京时间今天至向前90天），recent7为昨天起七日。返回任务绑定口径、模式、日期顺序与逐日 saved/failed/needs_review/cancelled/not_started及verified，不把部分保存说成整批完成。全局互斥覆盖真实worker生命周期，未知提交不重放。响应必须包含实际整数code=0及相同scope/date；固定公网HTTPS、IP/TLS绑定和有界响应，存储原生持锁/CAS/读回、16MiB/2万快照/300日志/16恢复副本与非空WAL拒绝。页面/服务/Windows隔离链通过，真实公网、完整build_app及frozen未验。
 
 ### 模块（modules）
 

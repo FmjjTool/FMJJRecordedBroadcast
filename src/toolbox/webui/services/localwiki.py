@@ -46,9 +46,22 @@ class LocalWikiService:
             raise ValueError("重建会覆盖站点数据，请先确认")
         return self._submit("wiki_rebuild", payload, webui_localwiki.rebuild)
 
+    def analytics(self, query: dict) -> dict:
+        from toolbox import webui_analytics
+        return webui_analytics.overview(query)
+
     def start_collect(self, payload: dict) -> dict:
-        return self._submit("wiki_collect", dict(payload),
-                            webui_localwiki.collect_today)
+        from toolbox import webui_analytics
+        if self.jobs is None:
+            raise ValueError("任务服务不可用")
+        reservation=webui_analytics.reserve(payload)
+        try:
+            job=self.jobs.submit("wiki_collect",lambda task: reservation.run(
+                task.log,lambda: bool(task.cancel_requested)))
+        except Exception:
+            reservation.abort()
+            raise
+        return {"job":job.id}
 
     def start_service(self) -> dict:
         return webui_localwiki.start_service()

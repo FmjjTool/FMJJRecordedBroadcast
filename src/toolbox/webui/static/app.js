@@ -4017,8 +4017,6 @@
       root.replaceChildren();
       var d = data.data || {};
       var service = data.service || {};
-      var a = data.analytics || {};
-      var latest = a.latest || {};
       function metric(label, value) {
         return h('div', { class: 'metric' },
           h('div', { class: 'label' }, label),
@@ -4093,8 +4091,6 @@
       syncProjectStart();
       var stopBtn = h('button', { class: 'btn', type: 'button' },
         '停止 Wiki 网站 + API');
-      var collectBtn = h('button', { class: 'btn', type: 'button' },
-        '采集今日');
       var openSiteBtn = h('button', { class: 'btn', type: 'button' },
         '打开 Wiki 网站');
       stopBtn.disabled = !(service.site_running || service.api_running);
@@ -4304,9 +4300,6 @@
         if (!window.confirm('停止本地站点服务？WebUI 本身不受影响。')) return;
         wikiAction(stopBtn, '/api/tools/localwiki/service/stop', {});
       });
-      collectBtn.addEventListener('click', function () {
-        wikiAction(collectBtn, '/api/tools/localwiki/collect', {});
-      });
       openSiteBtn.addEventListener('click', function () {
         if (service.url) window.open(service.url, '_blank', 'noopener');
       });
@@ -4349,99 +4342,15 @@
           h('span', { class: 'muted small' }, '启动范围'), projectSelect, startProjectBtn),
         startReason,
         h('div', { class: 'toolbar' },
-          deployBtn, rebuildBtn, buildBtn, stopBtn, collectBtn, openSiteBtn),
+          deployBtn, rebuildBtn, buildBtn, stopBtn, openSiteBtn),
         h('div', { class: 'muted small', style: 'margin-top:6px;overflow-wrap:anywhere' }, buildCapability.reason || ''),
         wikiJobHost));
 
-      var analyticsCard = h('div', {
-        class: 'card', style: 'margin-bottom:12px'
-      }, h('div', { class: 'row-title', style: 'margin-bottom:8px' },
-        '站点访问统计'));
-      analyticsCard.appendChild(h('div', {
-        class: 'metric-grid', style: 'margin-bottom:8px'
-      },
-        metric('统计口径', a.scope_label || '-'),
-        metric('最近日期', latest.date || '-'),
-        metric('访客', num(latest.visitors)),
-        metric('打开', num(latest.sessions)),
-        metric('浏览量', num(latest.pageviews)),
-        metric('在线', num(latest.online))));
-      var pwdInput = h('input', {
-        class: 'input', type: 'password', placeholder: '后台访问密码',
-        style: 'flex:1;min-width:140px'
-      });
-      var pwdBtn = h('button', { class: 'btn', type: 'button' },
-        data.has_password ? '更新密码' : '保存密码');
-      pwdBtn.addEventListener('click', function () {
-        if (!pwdInput.value.trim()) {
-          toast('请填写后台密码', 'warning');
-          return;
-        }
-        pwdBtn.disabled = true;
-        post('/api/tools/localwiki/password',
-          { password: pwdInput.value }).then(function (result) {
-            pwdInput.value = '';
-            toast(result.summary || '已保存', 'success');
-          }).catch(function (error) {
-            toast('保存失败：' + error.message, 'error');
-          }).then(function () { pwdBtn.disabled = false; });
-      });
-      var collectBtn2 = h('button', { class: 'btn primary', type: 'button' },
-        '采集今日');
-      collectBtn2.addEventListener('click', function () {
-        wikiAction(collectBtn2, '/api/tools/localwiki/collect', {});
-      });
-      analyticsCard.appendChild(h('div', { class: 'toolbar',
-        style: 'margin-bottom:8px' },
-        h('span', { class: 'muted small' },
-          data.has_password ? '后台密码已保存（加密，不回显）' : '尚未保存后台密码'),
-        pwdInput, pwdBtn, collectBtn2));
-      analyticsCard.appendChild(h('div', {
-        class: 'muted small', style: 'margin-bottom:8px'
-      }, a.has_today ? '今日已采集'
-        : '今日未采集（点「采集今日」立即采集）'));
-      var history = a.history || [];
-      if (history.length) {
-        var head = h('tr', null,
-          h('th', null, '日期'), h('th', null, '口径'),
-          h('th', { class: 'num' }, '访客'), h('th', { class: 'num' }, '打开'),
-          h('th', { class: 'num' }, '浏览量'));
-        var body = h('tbody');
-        history.forEach(function (row) {
-          body.appendChild(h('tr', null,
-            h('td', null, row.date || '-'),
-            h('td', null, row.scope || '-'),
-            h('td', { class: 'num' }, num(row.visitors)),
-            h('td', { class: 'num' }, num(row.opens)),
-            h('td', { class: 'num' }, num(row.views))));
-        });
-        analyticsCard.appendChild(h('div', { class: 'table-wrap' },
-          h('table', { class: 'db-table' },
-            h('thead', null, head), body)));
-      } else {
-        analyticsCard.appendChild(empty('暂无访问统计。桌面端采集后生成。'));
-      }
-      var fetchLog = a.fetch_log || [];
-      if (fetchLog.length) {
-        analyticsCard.appendChild(h('div', {
-          class: 'row-title', style: 'margin:12px 0 6px'
-        }, '采集日志'));
-        var logBody = h('tbody');
-        fetchLog.slice(0, 5).forEach(function (row) {
-          logBody.appendChild(h('tr', null,
-            h('td', null, row.time || '-'),
-            h('td', null, h('span', {
-              class: 'badge ' + (row.ok ? 'ok' : 'warn')
-            }, row.ok ? '成功' : '失败')),
-            h('td', { class: 'ellipsis' }, row.message || '')));
-        });
-        analyticsCard.appendChild(h('div', { class: 'table-wrap' },
-          h('table', { class: 'db-table' },
-            h('thead', null, h('tr', null,
-              h('th', null, '时间'), h('th', null, '结果'),
-              h('th', null, '说明'))), logBody)));
-      }
-      root.appendChild(analyticsCard);
+      var analyticsHost=h('div', { 'data-wiki-analytics': '' });
+      root.appendChild(analyticsHost);
+      window.mountWikiAnalytics(analyticsHost,{h:h,api:api,post:post,
+        cycleSort:cycleSort,sortRows:sortRows,columnTools:columnTools,
+        current:function(){return analyticsHost.isConnected;}});
 
       var docs = data.docs || [];
       var docSelect = h('select', { class: 'select grow' });

@@ -439,19 +439,8 @@ def stop_service() -> dict:
 
 
 def collect_today(payload: dict, on_log=None, is_cancelled=None) -> dict:
-    analytics, wiki_cfg, _c, _d, _g, _i, _s = _webwiki()
-    log = on_log or (lambda _msg: None)
-    scope = str(payload.get("scope") or wiki_cfg.analytics_scope() or "human")
-    row = analytics.collect(scope=scope, log=log)
-    return {
-        "date": row.get("date") or "",
-        "visitors": row.get("visitors"),
-        "sessions": row.get("sessions"),
-        "pageviews": row.get("pageviews"),
-        "online": row.get("online"),
-        "summary": (f"{row.get('date')} 访客 {row.get('visitors')} · "
-                    f"打开 {row.get('sessions')} · 浏览量 {row.get('pageviews')}"),
-    }
+    from toolbox import webui_analytics
+    return webui_analytics.collect(payload,on_log,is_cancelled)
 
 
 def save_password(payload: dict) -> dict:

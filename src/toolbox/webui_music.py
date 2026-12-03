@@ -226,13 +226,14 @@ def download(payload: dict, on_log: Callable[[str], None] | None = None,
             else:
                 result = download_song_smart(song, out_dir, quality,
                                              fallback=fallback,
-                                             include_cover=include_cover)
+                                             include_cover=include_cover,
+                                             is_cancelled=is_cancelled)
         except Exception as exc:  # noqa: BLE001
             error = ("网易云下载失败，请稍后重试" if song.platform == "netease"
                      else _error_text(exc))
             failures.append({"title": title, "error": error})
             continue
-        if song.platform == "netease" and getattr(result, "error_code", "") == "cancelled":
+        if getattr(result, "error_code", "") == "cancelled":
             log("已取消")
             break
         if result.success and result.file_path:
