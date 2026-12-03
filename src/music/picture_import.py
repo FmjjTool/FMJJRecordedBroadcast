@@ -30,7 +30,8 @@ class PictureImportError(ValueError):
         super().__init__("图片导入未通过")
 
 
-def import_picture_files(paths, *, existing=(), check=None, progress=None) -> list[Pic]:
+def import_picture_files(paths, *, existing=(), existing_groups=None,
+                         check=None, progress=None) -> list[Pic]:
     """Validate an entire batch before returning any new pictures.
 
     ``check`` may raise to cancel; ``progress(done, total)`` receives counts.
@@ -39,12 +40,19 @@ def import_picture_files(paths, *, existing=(), check=None, progress=None) -> li
     Worker failures never fall back to an in-process or unbounded decoder.
     """
     if (type(paths) not in (list, tuple) or type(existing) not in (list, tuple)
+            or (existing_groups is not None and
+                (type(existing_groups) not in (list, tuple) or not existing_groups
+                 or any(type(group) not in (list, tuple) for group in existing_groups)
+                 or existing))
             or (check is not None and not callable(check))
             or (progress is not None and not callable(progress))):
         raise PictureImportError("input")
-    if len(existing) + len(paths) > MAX_PICTURES:
+    groups = ((tuple(existing),) if existing_groups is None else
+              tuple(tuple(group) for group in existing_groups))
+    if any(len(group) + len(paths) > MAX_PICTURES for group in groups):
         raise PictureImportError("count")
-    paths, existing = tuple(paths), tuple(existing)
+    paths = tuple(paths)
+    groups = tuple(tuple(group) for group in groups)
     deadline = time.monotonic() + BATCH_TIMEOUT
 
     def checkpoint():
@@ -54,24 +62,28 @@ def import_picture_files(paths, *, existing=(), check=None, progress=None) -> li
             raise PictureImportError("timeout")
 
     checkpoint()
-    if len(existing) + len(paths) > MAX_PICTURES:
+    if any(len(group) + len(paths) > MAX_PICTURES for group in groups):
         raise PictureImportError("count")
-    used_bytes = 0
-    for picture in existing:
-        if type(picture) is not Pic or type(picture.data) is not bytes:
-            raise PictureImportError("input")
-        used_bytes += len(picture.data)
-        if used_bytes > MAX_DRAFT_BYTES:
-            raise PictureImportError("size")
+    group_bytes = []
+    for group in groups:
+        used = 0
+        for picture in group:
+            if type(picture) is not Pic or type(picture.data) is not bytes:
+                raise PictureImportError("input")
+            used += len(picture.data)
+            if used > MAX_DRAFT_BYTES:
+                raise PictureImportError("size")
+        group_bytes.append(used)
     if any(type(path) is not str for path in paths):
         raise PictureImportError("input")
     imported = []
     pixels_left = MAX_BATCH_PIXELS
+    imported_bytes = 0
     if progress is not None:
         progress(0, len(paths))
     for path in paths:
         checkpoint()
-        byte_limit = min(MAX_IMAGE_BYTES, MAX_DRAFT_BYTES - used_bytes)
+        byte_limit = min(MAX_IMAGE_BYTES, MAX_DRAFT_BYTES - imported_bytes)
         if byte_limit <= 0:
             raise PictureImportError("size")
         if pixels_left <= 0:
@@ -89,7 +101,10 @@ def import_picture_files(paths, *, existing=(), check=None, progress=None) -> li
         except ImageSafetyError as exc:
             raise PictureImportError(exc.reason) from None
         checkpoint()
-        used_bytes += len(data)
+        if any(used + imported_bytes + len(data) > MAX_DRAFT_BYTES
+               for used in group_bytes):
+            raise PictureImportError("size")
+        imported_bytes += len(data)
         pixels_left -= info["pixels"]
         imported.append(Pic(data, info["mime"], 3, os.path.basename(path)))
         if progress is not None:
