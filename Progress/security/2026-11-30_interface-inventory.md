@@ -588,3 +588,15 @@ I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为�
 - 两次旧fc8b mixed_empty/zip64原生root清理首错仍未定位，各16次诊断未复现及后续旧绿不构成已修证明；所有旧失败/trace保留。证据留存例外：自建material.pyc删除被自动审批拒绝未执行不重试；先前selfcheck.py误删无精确备份，未伪造恢复，报告/旧runtime备份仍在。
 - 初版4路径已被并行c71a1b01纳入，本次仅新增caller/guide与三报告5路径本地提交，不重复收初版。前置12-02 22:03:01直连fetch成功，本地5/远端0；保留并行main/WIP/index，无本聊天push/安装/构建/改版/tag/Release，无真实凭据/配置/媒体/用户实例操作。
 - 7z输出/分卷、发布者/完整DLL、原生硬抢占/全局OS额度及既有真实目标/平台/CDN/长录制、完整GUI/Web/手机/公网/CLI/系统计划/frozen/其它OS仍open。非原子/partial、无整个清理硬限6秒及未知创建边界保留。
+
+## SEC-13 现行补齐：严格成功回执与探测门禁（2026-12-03）
+
+详见[本批专项](SEC-13_2026-12-01.md#2026-12-03-现行补齐控制桥严格成功回执与归档探测门禁)。SEC-13仍[ ]，不重标旧Qt/令牌、native或兼容矩阵。
+
+- 控制桥两处start只接受literal True；stop非True先沿原流程保存撤销的开录意图后固定unknown，保存/异常同样失败。False含idle和收尾失败，不由UI flag猜成功、不转述业务字符串、不伪造回滚。既有Web L2/路由/consumer拒绝unknown，未改产品接线。
+- File/Tree关闭不明现在同样阻止find/available/version/直接_execute，共用execution/extraction/runtime gate；选择/版本、spawn/resume和最终回调前后复判适用的原预算/取消与状态。锁序execution→runtime、未知owner强保留，不通过重复检测/close洗白。
+- 桥56/83→83/83（含8项manager精确AST），实际L2/路由回调16/25→25/25；忠实门禁17/44→44/44，0 harness error。原fake lifecycle31/31、owner30/30、block8/8重跑，自有worker全部reaped无timeout；重叠不累加。native/Qt/transport为fake，HTTP400/浏览器仅静态，不冒称全GUI/真实7z。
+- 根 _smoking/sec13_receipt_gates_20261203/source_acceptance.json SHA-256 81bd51621b90615f88f56716615a166c650ff0d9aefdf5103e9e1d1ce24acbee，20源精确副本/Python AST与无导入compile、19证据、source_drift=[]；controller3ddbff7c…、sevenzipf32a2dfc…、runtimefc8b22c0…。并行app.py只读WIP未提交，完整SHA见专项。
+- 旧桥test_25要求idle成功，与unknown新合同冲突，旧脚本未改未跑，旧fake的None未伪造True；desktop80属repair原生验收不改标。旧7z passed=False、六条后继、两次未知原生首错及留存例外保留；本批夹具/封存修正与失败证据详专项。
+- 前置12-03 11:18:00直连fetch成功，HEAD bb3e16e5、origin/main/基线733dc293，本地8/远端0；保留后续main/WIP/index，仅八路径自有内容本地提交。无push/安装/构建/改版/发布，无真实Cookie/配置/媒体/用户实例操作，证据留_smoking。
+- 7z输出/分卷安全owner、发布者/完整DLL、native硬抢占/全局OS额度、未知Popen创建证明及既有真实平台/CDN/长录制、完整GUI/Web/手机/公网/CLI/计划/frozen/其它OS仍缺，非原子/partial与历史失败不变。

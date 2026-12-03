@@ -207,12 +207,17 @@ class DesktopRecordController:
         elif action == "start_record":
             anchor._want_record = True
             ok, text = manager.start_record(anchor)
-            if not ok:
+            if ok is not True:
                 return {"ok": False, "execution": "unknown"}
             message = "已开始录制"
         elif action == "stop_record":
             anchor._want_record = False
-            manager.stop_record(anchor)
+            stopped = manager.stop_record(anchor)
+            if stopped is not True:
+                # False also covers an idle room. Persist the revoked intent,
+                # but do not infer successful cleanup from a cleared UI flag.
+                _save_pane(pane, self._checkpoint)
+                return {"ok": False, "execution": "unknown"}
             message = "已请求停止录制"
         else:
             return {"ok": False, "message": "不支持的操作"}
@@ -257,7 +262,7 @@ def _add_anchor(pane, manager, platform: str, room: str,
     if anchor._want_record:
         checkpoint()
         ok, _text = manager.start_record(anchor)
-        if not ok:
+        if ok is not True:
             return {"ok": False, "execution": "unknown"}
     _save_pane(pane, checkpoint)
     return {"ok": True, "room": room, "message": "已添加主播"}

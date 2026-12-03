@@ -162,15 +162,27 @@ def _is_usable(exe: Path) -> bool:
         return False
 
 
+def _ensure_execution_available():
+    from .sevenzip_runtime import ensure_available, SevenZipRuntimeError
+    with _EXECUTION_GATE:
+        if _EXECUTION_BLOCKED.is_set() or _EXTRACTION_BLOCKED.is_set():
+            raise SevenZipError('7-Zip 上次执行收尾不明，请重启程序后检查')
+        try:
+            ensure_available()
+        except SevenZipRuntimeError as exc:
+            raise SevenZipError(str(exc)) from None
+
+
 def find_7z() -> str:
     """Select and recheck the current source; cache contents never grant trust."""
     from .sevenzip_runtime import select, SevenZipRuntimeError
-    if _EXECUTION_BLOCKED.is_set():
-        raise SevenZipError('7-Zip 上次执行收尾不明，请重启程序后检查')
+    _ensure_execution_available()
     try:
-        return select(bin_dir())
+        selected = select(bin_dir())
     except SevenZipRuntimeError as exc:
         raise SevenZipError(str(exc)) from None
+    _ensure_execution_available()
+    return selected
 
 
 def invalidate_cache() -> None:
@@ -199,6 +211,10 @@ def version() -> str:
             continue
         match = re.fullmatch(r'7-Zip ([0-9]{1,3}\.[0-9]{1,3})(?: \((x64|x86|arm64)\))?(?: : .*)?', line)
         if match:
+            try:
+                _ensure_execution_available()
+            except SevenZipError:
+                return ""
             return '7-Zip ' + match[1] + (' (' + match[2] + ')' if match[2] else '')
     return ""
 
@@ -299,7 +315,7 @@ def _execute(args, *, password=None, timeout=120, stop_event=None,
              max_stdout=MAX_LIST_BYTES, stdout_sink=None, cwd=None, check_resources=None):
     """所有子进程共享硬输出上限、绝对期限、取消及进程树收尾。"""
     from .process_tree import assign_job
-    from .sevenzip_runtime import Program, JobLease, ResumeLease, ensure_available
+    from .sevenzip_runtime import Program, JobLease, ResumeLease
     if (type(timeout) not in (int, float) or not math.isfinite(timeout)
             or not 0 < timeout <= OPERATION_TIMEOUT
             or type(max_stdout) is not int or not 0 <= max_stdout <= MAX_FILE_BYTES
@@ -311,8 +327,7 @@ def _execute(args, *, password=None, timeout=120, stop_event=None,
             or sum(len(item) + 1 for item in args) > 30000):
         raise SevenZipError('压缩包操作限制无效')
     data = _password_input(password)
-    if _EXECUTION_BLOCKED.is_set():
-        raise SevenZipError('7-Zip 上次执行收尾不明，请重启程序后检查')
+    _ensure_execution_available()
     deadline = time.monotonic() + timeout
     _remaining(deadline, stop_event)
     if not _PROCESS_SLOTS.acquire(blocking=False):
@@ -349,9 +364,9 @@ def _execute(args, *, password=None, timeout=120, stop_event=None,
         # The runtime gate additionally serializes its own failed pin cleanup.
         with _EXECUTION_GATE, program.admission():
             _remaining(deadline, stop_event)
-            if _EXECUTION_BLOCKED.is_set():
-                raise SevenZipError('7-Zip 上次执行收尾不明，请重启程序后检查')
             program.check()
+            _remaining(deadline, stop_event)
+            _ensure_execution_available()
             spawn_started = True
             proc = subprocess.Popen(
                 [str(program.path), '-sccUTF-8', *args], stdout=subprocess.PIPE,
@@ -363,9 +378,9 @@ def _execute(args, *, password=None, timeout=120, stop_event=None,
             if not assign_job(job, proc):
                 raise SevenZipError('无法建立安全子进程边界')
             _remaining(deadline, stop_event)
-            if _EXECUTION_BLOCKED.is_set():
-                raise SevenZipError('7-Zip 上次执行收尾不明，请重启程序后检查')
             program.check()
+            _remaining(deadline, stop_event)
+            _ensure_execution_available()
             resume_owner = ResumeLease(proc, deadline=deadline, stop_event=stop_event)
             resume_owner.resume()
 
@@ -516,14 +531,11 @@ def _execute(args, *, password=None, timeout=120, stop_event=None,
     try:
         with _EXECUTION_GATE:
             _remaining(deadline, stop_event)
-            if _EXECUTION_BLOCKED.is_set():
-                raise SevenZipError('7-Zip 上次执行收尾不明，请重启程序后检查')
+            _ensure_execution_available()
             if check_resources is not None:
                 check_resources()
             _remaining(deadline, stop_event)
-            if _EXECUTION_BLOCKED.is_set():
-                raise SevenZipError('7-Zip 上次执行收尾不明，请重启程序后检查')
-            ensure_available()
+            _ensure_execution_available()
             if candidate is None:
                 raise SevenZipError('压缩包操作失败，未发布输出')
             return candidate
