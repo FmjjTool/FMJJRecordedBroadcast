@@ -1,6 +1,7 @@
 """工作台本地数据目录（L3，只读 DTO）。
 
-本模块不保留数据副本、不迁移 schema、不初始化 owner、不触发网络或录制。
+本模块不保留数据副本、不迁移 schema、不初始化 owner、不触发录制。
+账户文档指标经受控 reader 复验当前身份；其它本地统计不触发网络。
 collected_store 是平台主库 owner，increment_db 是派生归档；二者分别展示，
 不相加。其余库仍由各业务模块独占写入。目录统计只遍历已知业务目录的
 固定层级，拒绝链接目录，并限制条目数；出错/超过上限返回未知而非部分值。
@@ -449,10 +450,16 @@ def _load_snapshot():
         (start.strftime("%Y-%m-%d 00:00:00"),)))
 
     def doc_totals():
-        rows = query(tcdoc / "tcdoc.db",
-            "SELECT views, members, readers FROM daily d WHERE id=("
-            " SELECT id FROM daily x WHERE x.doc_key=d.doc_key ORDER BY ts DESC,id DESC LIMIT 1)")
-        return [sum(int(r[column] or 0) for r in rows) for column in range(3)] + [len(rows)]
+        from .tcdoc import metrics_reader
+        try:
+            receipt = metrics_reader.read_catalog(mode="summary")
+            data = metrics_reader.snapshot(receipt)
+            rows = [item["latest"] for item in data["documents"] if item["latest"] is not None]
+            totals = [sum(row[column] or 0 for row in rows) for column in ("views", "members", "readers")]
+            metrics_reader.check_result(receipt)
+            return totals + [len(rows)]
+        except Exception:
+            raise CatalogError("文档指标暂时无法核实，请刷新后重试") from None
     assign(["doc_views", "doc_members", "doc_readers", "doc_count"], doc_totals)
 
     def account_totals():

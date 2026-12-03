@@ -2,7 +2,8 @@
 
 只定位各功能已经保存的成果，不导入会初始化、建库或迁移的业务 owner。
 格式解析由 readers 负责；菜单按业务与表/嵌套记录集聚合，而非按文件展开。
-本模块不包含网络、凭据、设置写入或腾讯文档写回能力。
+显式读取账户文档指标经受监督 reader 复验当前身份，不接收凭据或账户路径；
+目录发现仍只检查本地候选。所有来源均不写设置或回写腾讯文档。
 """
 from __future__ import annotations
 
@@ -161,6 +162,9 @@ def discover_sources(*, roots=None, cancel=None, progress=None) -> dict:
         sid = source["id"]
         if sid in _ATTACHMENT_ONLY:
             continue
+        if sid == "tcdoc_history":
+            result["issues"].append({"id": sid, "label": source["label"],
+                "message": "账户文档指标需验证当前身份，未纳入本地目录发现；请从腾讯文档历史来源显式读取"})
         try:
             budget.check()
             _notify(progress, "正在检查已保存数据：" + source["label"])
@@ -586,7 +590,6 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
     if sid == "tcdoc_history":
         root = export / "腾讯文档数据"
         specifications = (
-            ("tcdoc.db", "指标与采集", ("daily", "snapshots", "browsers")),
             ("tables.db", "表格同步", ("sheets", "rows", "changes", "doc_meta", "images")),
             ("pages.db", "正文存档", ("pages", "page_changes", "page_assets", "archive_meta")),
             ("revisions.db", "修订记录", ("revision_rows", "revision_meta")),
@@ -1033,10 +1036,53 @@ def _read(sid, inputs, cancel, progress):
     return list(groups.values())
 
 
+def _metrics_source(cancel, progress):
+    """Adapt complete fixed datasets; parent never reopens the worker DB."""
+    from .. import job_runtime, metrics_reader
+    _check(cancel)
+    _notify(progress, "正在核实文档指标历史")
+    with job_runtime.bind_caller_checkpoint(lambda: _check(cancel)):
+        receipt = metrics_reader.read_catalog(mode="datasets")
+    data = metrics_reader.snapshot(receipt)
+    names = {entry["doc_key"]: entry["name"] for entry in data["documents"]}
+    result, count = [], 0
+    for item in data["datasets"]:
+        _check(cancel)
+        key, table = item["doc_key"], item["table"]
+        proof = {"source_id": "tcdoc_history", "function_path": _BY_ID["tcdoc_history"][2],
+                 "storage_mode": "account-generation", "catalog_stamp": data["catalog_stamp"],
+                 "doc_key": key, "generation": item["generation"], "sequence": item["sequence"],
+                 "table": table, "format": "SQLite"}
+        label = "指标与采集 / " + names[key] + " / " + key + " / " + table
+        target = _dataset("tcdoc_history", label, status="empty", format="SQLite", evidence=[proof])
+        for index, original in enumerate(item["rows"]):
+            if index % 100 == 0:
+                _check(cancel)
+                metrics_reader.check_identity(receipt)
+            row = _unpack(original, strict=True, extra_json=_TCDOC_JSON_FIELDS)
+            row["_source_context"] = {"文档ID": key, "文档名称": names[key],
+                                      "采集代次": item["generation"]}
+            row["_source_evidence"] = {**proof, "row": index + 1}
+            target["rows"].append(row)
+            count += 1
+            if count > _MAX_ROWS:
+                raise SourceError("文档指标超过来源读取上限，未返回不完整数据")
+            if count % 100 == 0:
+                metrics_reader.bounded_snapshot({"datasets": result, "current": target})
+        if target["rows"]:
+            target["status"] = "ready"
+        result.append(target)
+    metrics_reader.bounded_snapshot(result)
+    metrics_reader.check_result(receipt)
+    _check(cancel)
+    return result
+
+
 def load_source(source_id, *, roots=None, cancel=None, progress=None) -> list[dict]:
     """自动读取某一业务来源；全量记录留在数据集，UI 自行分页。
 
-    roots 可完全注入隔离目录；取消抛出 InterruptedError。读取上限、损坏、
+    roots 注入本地格式来源目录；账户指标始终走当前账户的受控 reader，不能
+    用 roots 指定账户或历史代。取消抛出 InterruptedError。读取上限、损坏、
     不支持格式及缺依赖均明确返回状态，绝不把部分成果冒充完整空结果。
     """
     sid = str(source_id or "")
@@ -1044,11 +1090,16 @@ def load_source(source_id, *, roots=None, cancel=None, progress=None) -> list[di
         raise SourceError("未知业务来源，请重新选择软件功能")
     _check(cancel)
     try:
+        metrics = _metrics_source(cancel, progress) if sid == "tcdoc_history" else []
         r = _roots(roots)
         primary, fallback = _plan(sid, r, cancel, progress)
         result = _read(sid, primary, cancel, progress)
         if fallback and not any(item["rows"] and item["status"] in {"ready", "metadata"} for item in result):
             result += _read(sid, fallback() if callable(fallback) else fallback, cancel, progress)
+        if metrics:
+            if sum(len(item["rows"]) for item in metrics + result) > _MAX_ROWS:
+                raise SourceError("文档历史超过来源读取上限，未返回不完整数据")
+            result = metrics + result
         _check(cancel)
         if result:
             return result

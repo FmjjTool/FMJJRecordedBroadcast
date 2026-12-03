@@ -231,14 +231,23 @@ def _doc_names(context):
 
 
 def _database_records(context,source):
+    if source=="tcdoc":
+        from .tcdoc import metrics_reader
+        receipt=metrics_reader.read_catalog(mode="recent",limit=WINDOW+1)
+        data=metrics_reader.snapshot(receipt)
+        names={item["doc_key"]:item["name"] for item in data["documents"]}
+        result=[]
+        for item in data["rows"]:
+            row=item["row"]
+            identity=[data["catalog_stamp"],item["doc_key"],item["generation"],row["id"]]
+            result.append(_record(context,source,identity,row["ts"],names[item["doc_key"]],
+                "浏览量 "+str(row["views"])+" · 成员 "+str(row["members"]),
+                {key:row[key] for key in ("date","views","members","readers","views_delta","members_delta")}))
+        metrics_reader.check_result(receipt)
+        return result
     from .dashboard_catalog import query_with_binding
     base=context["export"]/config_manager.EXPORT_CATEGORIES["tcdoc"]
     names=_doc_names(context)
-    if source=="tcdoc":
-        rows,binding=query_with_binding(base/"tcdoc.db","SELECT id,doc_key,ts,date,views,members,readers,views_delta,members_delta FROM daily ORDER BY ts DESC,id DESC LIMIT ?",(WINDOW+1,))
-        return [_record(context,source,[binding,row[0],row[1]],row[2],names.get(row[1],"文档指标"),
-                        "浏览量 "+str(row[4])+" · 成员 "+str(row[5]),
-                        dict(zip(("date","views","members","readers","views_delta","members_delta"),row[3:]))) for row in rows]
     rows,binding=query_with_binding(base/"tables.db","SELECT id,ts,doc_key,tab_id,tab_name,kind,record_id,summary,before_json,after_json FROM changes ORDER BY ts DESC,id DESC LIMIT ?",(WINDOW+1,))
     result=[]
     for row in rows:

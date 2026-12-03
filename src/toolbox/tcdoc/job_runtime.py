@@ -224,7 +224,7 @@ def _request(value):
     elif operation in _READ_OPERATIONS:
         allowed = required = {"doc", "limit", "offset", "expected_generation"}
     elif operation in _METRICS_READ_OPERATIONS:
-        from . import metrics_reader
+        from toolbox.tcdoc import metrics_reader
         try:
             metrics_reader.validate_options(operation, options)
         except (ValueError, TypeError, RuntimeError, RecursionError, OverflowError):
@@ -277,7 +277,7 @@ def _request(value):
             raise JobRuntimeError("input")
     docs = value["kwargs"].get("docs")
     if operation in {"collect_all", "metrics_rebuild"}:
-        from . import metrics_reader
+        from toolbox.tcdoc import metrics_reader
         try:
             if metrics_reader._documents(docs) != docs or operation == "metrics_rebuild" and not docs:
                 raise ValueError
@@ -336,7 +336,7 @@ def _history_location(request, value, source, leaf, *, desktop):
 
 
 def _metrics_result(request, result):
-    from . import metrics_reader
+    from toolbox.tcdoc import metrics_reader
     try:
         return metrics_reader.validate_capture(request["kwargs"]["docs"], result, request["data_root"])
     except (ValueError, TypeError, RuntimeError, RecursionError, OverflowError):
@@ -353,13 +353,13 @@ def _archive_result(request, result):
     if operation == "collect_all":
         return _metrics_result(request, result)
     if operation == "metrics_rebuild":
-        from . import metrics_reader
+        from toolbox.tcdoc import metrics_reader
         try:
             return metrics_reader.validate_rebuild(request["kwargs"]["docs"], result, request["data_root"])
         except (ValueError, TypeError, RuntimeError, RecursionError, OverflowError):
             raise JobRuntimeError("protocol") from None
     if operation in _METRICS_READ_OPERATIONS:
-        from . import metrics_reader
+        from toolbox.tcdoc import metrics_reader
         try:
             return metrics_reader.validate_result(operation, request["kwargs"], result)
         except (ValueError, TypeError, RuntimeError, RecursionError, OverflowError):
@@ -577,7 +577,7 @@ def supervised(operation):
             on_status = values.pop("on_status", None)
             from . import config, http_api
             if operation == "collect_all":
-                from . import metrics_reader
+                from toolbox.tcdoc import metrics_reader
                 values["docs"] = metrics_reader._documents(
                     config.load_docs() if values.get("docs") is None else values["docs"])
             with http_api.job_identity_scope() as scope:
@@ -793,7 +793,7 @@ def run_local(request, *, check, on_status=None):
     cleanup. Local requests never select an account or accept a root override.
     An active online scope cannot open a fresh local budget.
     """
-    from . import local_access
+    from toolbox.tcdoc import local_access
     if (_IS_WORKER or not callable(check)
             or on_status is not None and not callable(on_status)):
         raise local_access.LocalAccessError("input")
@@ -816,7 +816,7 @@ def run_local(request, *, check, on_status=None):
 
 def _native_result(request, result):
     if request["schema"] == 2:
-        from . import local_access
+        from toolbox.tcdoc import local_access
         return local_access.validate_result(request, result)
     return _archive_result(request, result)
 
@@ -942,7 +942,7 @@ def _run_request(request, *, check, on_status=None, before_resume=None):
                         result = _native_result(request, frame["result"])
                     else:
                         if request["schema"] == 2:
-                            from . import local_access
+                            from toolbox.tcdoc import local_access
                             if (set(frame) != {"type", "ok", "reason"}
                                     or type(frame["reason"]) is not str
                                     or frame["reason"] not in local_access._ERRORS):
