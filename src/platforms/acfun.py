@@ -12,9 +12,12 @@ detail(正文) / user.userName(作者)。
 from __future__ import annotations
 
 import json
+import ipaddress
 import re
+import time
 from datetime import datetime
 from typing import Optional
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -25,6 +28,11 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 USER_URL_RE = re.compile(r"acfun\.cn/u/(\d+)", re.I)
 VIDEO_URL_RE = re.compile(r"acfun\.cn/v/(ac\d+)", re.I)
 API = "https://www.acfun.cn/u/{uid}/dynamics"
+MAX_PLAY_PAGE_BYTES = 4 * 1024 * 1024
+MAX_PLAY_PAGE_SECONDS = 30
+MAX_ADAPTATION_SETS = 32
+MAX_REPRESENTATIONS = 128
+MAX_STREAM_URL_LENGTH = 8192
 
 
 def _cookie() -> str:
@@ -131,31 +139,124 @@ def fetch_streams(ac_id: str, cookie: str = "") -> list[tuple]:
 
     ac_id 是作品页 `ac` 后面的数字（即 feed 里的 resourceId）。
     """
+    if type(ac_id) is int:
+        ac_id = str(ac_id)
+    if (not isinstance(ac_id, str)
+            or re.fullmatch(r"[0-9]{1,20}", ac_id, re.ASCII) is None):
+        raise ValueError("AcFun 稿件 ID 无效")
+
+    page_url = f"https://www.acfun.cn/v/ac{ac_id}"
+    deadline = time.monotonic() + MAX_PLAY_PAGE_SECONDS
     headers = {
         "User-Agent": UA,
         "Referer": f"https://www.acfun.cn/v/ac{ac_id}",
+        "Accept-Encoding": "identity",
     }
     if cookie:
         headers["Cookie"] = cookie
-    resp = httpx.get(f"https://www.acfun.cn/v/ac{ac_id}", headers=headers,
-                     timeout=25, follow_redirects=True)
-    if resp.status_code != 200:
-        raise RuntimeError(f"AcFun 作品页请求失败（HTTP {resp.status_code}）")
-    page = _balanced_json(resp.text, "window.pageInfo = window.videoInfo = ")
-    if not page:
+    try:
+        body = bytearray()
+        with httpx.Client(timeout=httpx.Timeout(10.0, connect=10.0),
+                          follow_redirects=False, verify=True,
+                          trust_env=True) as cli:
+            with cli.stream("GET", page_url, headers=headers) as resp:
+                if resp.status_code != 200:
+                    raise RuntimeError(
+                        f"AcFun 作品页请求失败（HTTP {resp.status_code}）")
+                content_type = resp.headers.get("Content-Type", "")
+                if content_type.split(";", 1)[0].strip().lower() != "text/html":
+                    raise RuntimeError("AcFun 作品页响应类型不受支持")
+                content_encoding = resp.headers.get("Content-Encoding", "")
+                if content_encoding.strip().lower() not in ("", "identity"):
+                    raise RuntimeError("AcFun 作品页响应编码不受支持")
+                content_length = resp.headers.get("Content-Length")
+                if content_length is not None:
+                    content_length = content_length.strip()
+                    if (not content_length.isascii()
+                            or not content_length.isdecimal()
+                            or int(content_length) > MAX_PLAY_PAGE_BYTES):
+                        raise RuntimeError("AcFun 作品页响应超过安全大小限制")
+                for chunk in resp.iter_raw(chunk_size=64 * 1024):
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("AcFun 作品页请求超过时间限制")
+                    if len(body) + len(chunk) > MAX_PLAY_PAGE_BYTES:
+                        raise RuntimeError("AcFun 作品页响应超过安全大小限制")
+                    body.extend(chunk)
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("AcFun 作品页请求超过时间限制")
+    except (httpx.HTTPError, OSError, ValueError):
+        raise RuntimeError("AcFun 作品页请求失败") from None
+
+    page = _balanced_json(body.decode("utf-8-sig", errors="replace"),
+                          "window.pageInfo = window.videoInfo = ")
+    if not isinstance(page, dict):
         raise RuntimeError("AcFun 作品页未解析到 pageInfo（可能已下架或需要登录）")
     cvi = page.get("currentVideoInfo") or {}
+    if not isinstance(cvi, dict):
+        raise RuntimeError("AcFun 作品页数据结构不受支持")
     ks_raw = cvi.get("ksPlayJson") or ""
     try:
-        ks = json.loads(ks_raw) if isinstance(ks_raw, str) else (ks_raw or {})
-    except Exception:
+        ks = json.loads(ks_raw) if isinstance(ks_raw, str) else ks_raw
+    except (TypeError, ValueError):
         raise RuntimeError("AcFun ksPlayJson 解析失败")
+    if not isinstance(ks, dict):
+        raise RuntimeError("AcFun ksPlayJson 结构不受支持")
+    adaptation_sets = ks.get("adaptationSet") or []
+    if (not isinstance(adaptation_sets, list)
+            or len(adaptation_sets) > MAX_ADAPTATION_SETS):
+        raise RuntimeError("AcFun 播放流数量超过安全限制")
     out = []
-    for a in ks.get("adaptationSet") or []:
-        for r in a.get("representation") or []:
-            url = r.get("url") or ""
-            if url:
-                out.append((int(r.get("height") or 0), int(r.get("avgBitrate") or 0), url))
+    representation_count = 0
+    for adaptation in adaptation_sets:
+        if not isinstance(adaptation, dict):
+            raise RuntimeError("AcFun 播放流数据结构不受支持")
+        representations = adaptation.get("representation") or []
+        if not isinstance(representations, list):
+            raise RuntimeError("AcFun 播放流数据结构不受支持")
+        representation_count += len(representations)
+        if representation_count > MAX_REPRESENTATIONS:
+            raise RuntimeError("AcFun 播放流数量超过安全限制")
+        for representation in representations:
+            if not isinstance(representation, dict):
+                raise RuntimeError("AcFun 播放流数据结构不受支持")
+            url = representation.get("url")
+            if url is None:
+                continue
+            if not isinstance(url, str) or len(url) > MAX_STREAM_URL_LENGTH:
+                raise RuntimeError("AcFun 播放地址格式不受支持")
+            if not url:
+                continue
+            if chr(92) in url or any(ord(char) <= 0x20 or ord(char) == 0x7F
+                                     for char in url):
+                raise RuntimeError("AcFun 播放地址格式不受支持")
+            try:
+                parsed = urlsplit(url)
+                port = parsed.port
+            except ValueError:
+                raise RuntimeError("AcFun 播放地址格式不受支持") from None
+            if (parsed.scheme.lower() != "https" or not parsed.hostname
+                    or parsed.username is not None or parsed.password is not None
+                    or port not in (None, 443) or parsed.fragment):
+                raise RuntimeError("AcFun 播放地址格式不受支持")
+            try:
+                address = ipaddress.ip_address(parsed.hostname)
+            except ValueError:
+                address = None
+            if address is not None and not address.is_global:
+                raise RuntimeError("AcFun 播放地址目标不受支持")
+            height = representation.get("height") or 0
+            bitrate = representation.get("avgBitrate") or 0
+            if (type(height) not in (int, str) or type(bitrate) not in (int, str)
+                    or (isinstance(height, str) and not height.isascii())
+                    or (isinstance(bitrate, str) and not bitrate.isascii())):
+                raise RuntimeError("AcFun 播放流数据结构不受支持")
+            try:
+                height, bitrate = int(height), int(bitrate)
+            except ValueError:
+                raise RuntimeError("AcFun 播放流数据结构不受支持") from None
+            if not 0 <= height <= 16384 or not 0 <= bitrate <= 1_000_000_000:
+                raise RuntimeError("AcFun 播放流数据结构不受支持")
+            out.append((height, bitrate, url))
     out.sort(key=lambda x: (-x[0], -x[1]))
     if not out:
         raise RuntimeError("AcFun 未返回可用播放地址")
