@@ -78,6 +78,13 @@ ALIGN_ITEMS = [("居中", "center"), ("左对齐", "left"), ("右对齐", "right
 
 EXPORT_RESOLUTIONS = ["1920x1080", "2560x1440", "3840x2160", "1280x720"]
 JPG_QUALITY_MIN, JPG_QUALITY_MAX, JPG_QUALITY_DEFAULT = 60, 100, 95
+_SAFE_BACKGROUND_EXTS = {
+    "jpg", "jpeg", "jpe", "jfif", "png", "gif", "webp", "bmp",
+    "avif", "tif", "tiff", "heif", "heic", "ico",
+}
+_SAFE_BACKGROUND_FORMATS = (
+    "JPEG", "PNG", "GIF", "WEBP", "BMP", "AVIF", "TIFF", "HEIF", "ICO",
+)
 
 # 滚轮拦截/弹窗主题控件（见 NoWheelMixin / force_combo_popup_theme）
 COMBO_POPUP_BG = {"light": "#ffffff", "dark": "#23262f"}
@@ -163,7 +170,7 @@ def _supported_image_exts() -> set:
         except Exception:
             continue
     exts.update({"jpg", "jpeg"})
-    return exts
+    return exts & _SAFE_BACKGROUND_EXTS
 
 
 def _resolve_font_family(family: str) -> str:
@@ -445,8 +452,24 @@ class BackgroundProvider:
         key = str(path)
         if self._original_path == key and self._original is not None:
             return self._original
-        img = QImage(key)
+        try:
+            img = image_qimage(
+                path,
+                max_bytes=20 * 1024 * 1024,
+                max_pixels=40_000_000,
+                max_side=8192,
+                max_frames=128,
+                max_total_pixels=80_000_000,
+                side=8192,
+                allowed_formats=_SAFE_BACKGROUND_FORMATS,
+            )
+        except ImageSafetyError:
+            return None
+        except Exception:
+            return None
         if img.isNull() or img.width() <= 0 or img.height() <= 0:
+            self._original = None
+            self._original_path = None
             return None
         if img.sizeInBytes() <= 64 * 1024 * 1024:
             self._original = img

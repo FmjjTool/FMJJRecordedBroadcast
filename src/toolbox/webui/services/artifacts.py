@@ -160,3 +160,9 @@ class ArtifactService:
 
     def file(self, kind: str, rel: str, preview: bool = False):
         return webui_artifacts.resolve_file(kind, rel, preview=preview)
+
+    def read_preview(self, kind: str, rel: str) -> bytes:
+        return webui_artifacts.read_preview(kind, rel)
+
+    def open_download(self, kind: str, rel: str):
+        return webui_artifacts.open_download(kind, rel)

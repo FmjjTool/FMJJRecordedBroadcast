@@ -6,7 +6,7 @@ from toolbox.webui.errors import NotFound
 from toolbox.webui.jobs import DownloadTicket, JobManager
 from toolbox.webui.isolated_calls import IsolatedCalls
 from toolbox.webui.server import (AttachmentResponse, BytesResponse, ControlledDownloadResponse,
-                                  FileResponse, RangeResponse, WebUIServer)
+                                  FileHandleResponse, FileResponse, RangeResponse, WebUIServer)
 from toolbox.webui.services.account_config import AccountConfigService
 from toolbox.webui.services.assets import AssetService
 from toolbox.webui.services.artifacts import ArtifactService
@@ -531,14 +531,16 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
                 ".jpeg": "image/jpeg", ".webp": "image/webp",
                 ".gif": "image/gif", ".bmp": "image/bmp"}.get(
             suffix, "application/octet-stream")
-        return BytesResponse(path.read_bytes(), mime)
+        return BytesResponse(artifacts.read_preview(req.q("kind"), req.q("rel")), mime)
     server.get("/api/tools/artifacts/preview", artifact_preview)
 
     def artifact_download(req):
-        path = artifacts.file(req.q("kind"), req.q("rel"))
+        kind, rel = req.q("kind"), req.q("rel")
+        path = artifacts.file(kind, rel)
         mime = ("application/json; charset=utf-8" if path.suffix.lower() == ".json"
                 else "application/octet-stream")
-        return FileResponse(path, path.name, mime)
+        handle, identity = artifacts.open_download(kind, rel)
+        return FileHandleResponse(handle, identity, 2 * 1024**3, path.name, mime)
     server.get("/api/tools/artifacts/file", artifact_download)
 
     server.get("/api/netdisk", lambda req: netdisk.overview())

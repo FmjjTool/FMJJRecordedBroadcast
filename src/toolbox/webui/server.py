@@ -20,6 +20,7 @@ import re
 import secrets
 import socket
 import ssl
+import stat
 import sys
 import threading
 import time
@@ -147,6 +148,17 @@ class FileResponse:
     path: Path
     filename: str
     content_type: str = "application/octet-stream"
+
+
+@dataclass
+class FileHandleResponse:
+    """A file already opened and identity-checked by its owner."""
+    handle: object
+    identity: tuple[int, int, int, int]
+    max_bytes: int
+    filename: str
+    content_type: str = "application/octet-stream"
+    timeout_seconds: int = 600
 
 
 @dataclass(frozen=True)
@@ -618,6 +630,9 @@ def _make_handler(app: WebUIServer):
             if isinstance(result, FileResponse):
                 self._send_file(result)
                 return
+            if isinstance(result, FileHandleResponse):
+                self._send_file_handle(result)
+                return
             if isinstance(result, AttachmentResponse):
                 self._send_attachment(result)
                 return
@@ -912,6 +927,136 @@ def _make_handler(app: WebUIServer):
                         break
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
+
+        def _send_file_handle(self, response: FileHandleResponse) -> None:
+            handle = response.handle
+            headers_started = False
+            timer = None
+            timer_started = have_timeout = False
+            active = expired = False
+            send_lock = threading.Lock()
+            connection = self.connection
+            original_timeout = deadline = None
+
+            def expire_send():
+                nonlocal expired
+                with send_lock:
+                    if active:
+                        expired = True
+                        try:
+                            connection.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+
+            def budget():
+                remaining = deadline - time.monotonic()
+                with send_lock:
+                    is_expired = expired
+                if is_expired or remaining <= 0:
+                    raise OSError("file transfer deadline")
+                connection.settimeout(min(_REQUEST_TIMEOUT, remaining))
+
+            def write_all(data):
+                view, offset = memoryview(data), 0
+                while offset < len(view):
+                    budget()
+                    count = self.wfile.write(view[offset:])
+                    if type(count) is not int or not 0 < count <= len(view) - offset:
+                        raise OSError("file transfer write")
+                    offset += count
+                    budget()
+
+            try:
+                content_type = _public_content_type(response.content_type)
+                filename = _public_filename(response.filename)
+                if (type(response.max_bytes) is not int or not 0 < response.max_bytes <= 2 * 1024**3
+                        or type(response.timeout_seconds) is not int
+                        or not 1 <= response.timeout_seconds <= 1800
+                        or type(response.identity) is not tuple or len(response.identity) != 4):
+                    raise ValueError("invalid bounded file response")
+                original_timeout = connection.gettimeout()
+                have_timeout = True
+                before = os.fstat(handle.fileno())
+                identity = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+                if (identity != response.identity or not stat.S_ISREG(before.st_mode)
+                        or getattr(before, "st_file_attributes", 0) & 0x400
+                        or before.st_nlink != 1 or before.st_size > response.max_bytes):
+                    self._send(_error(404, "file not found"))
+                    return
+                mime = content_type.split(";", 1)[0].strip().lower()
+                data = None
+                if mime == "application/json" or mime.endswith("+json"):
+                    if before.st_size > MAX_RESPONSE_BYTES:
+                        raise PrivacyError("输出内容格式或资源限制校验失败")
+                    data = self._public_document(handle.read(MAX_RESPONSE_BYTES + 1),
+                                                 content_type)
+                    if (handle.read(1) or
+                            (len(data) > MAX_RESPONSE_BYTES)):
+                        raise PrivacyError("输出内容格式或资源限制校验失败")
+                deadline = time.monotonic() + response.timeout_seconds
+                timer = threading.Timer(response.timeout_seconds, expire_send)
+                timer.daemon = True
+                with send_lock:
+                    active = True
+                timer.start()
+                timer_started = True
+                budget()
+                ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_", filename) or "download"
+                utf8_name = quote(filename, safe="")
+                headers_started = True
+                self._headers(
+                    200, content_type, len(data) if data is not None else before.st_size,
+                    {"Content-Disposition":
+                     f'attachment; filename="{ascii_name}"; '
+                     f"filename*=UTF-8''{utf8_name}"})
+                if data is not None:
+                    write_all(data)
+                else:
+                    remaining = before.st_size
+                    while remaining > 0:
+                        budget()
+                        chunk = handle.read(min(64 * 1024, remaining))
+                        if not chunk:
+                            raise OSError("short read")
+                        write_all(chunk)
+                        remaining -= len(chunk)
+                    if handle.read(1):
+                        raise OSError("file grew during transfer")
+                after = os.fstat(handle.fileno())
+                if (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != response.identity:
+                    raise OSError("file changed during transfer")
+            except BaseException as exc:
+                self.close_connection = True
+                _log.error("WebUI bounded file transfer failed; error_type=%s",
+                           type(exc).__name__)
+                if not headers_started:
+                    try:
+                        self._send(_error(404, "file not found"))
+                    except BaseException:
+                        pass
+            finally:
+                with send_lock:
+                    active = False
+                if timer is not None:
+                    try:
+                        timer.cancel()
+                        if timer_started:
+                            timer.join(timeout=1)
+                    except BaseException as exc:
+                        self.close_connection = True
+                        _log.error("WebUI bounded file timer failed; error_type=%s",
+                                   type(exc).__name__)
+                if have_timeout:
+                    try:
+                        connection.settimeout(original_timeout)
+                    except OSError:
+                        self.close_connection = True
+                try:
+                    handle.close()
+                except BaseException as exc:
+                    self.close_connection = True
+                    _log.error("WebUI bounded file close failed; error_type=%s",
+                               type(exc).__name__)
 
         def _serve_static(self, path: str) -> None:
             name, mime = _STATIC[path]
