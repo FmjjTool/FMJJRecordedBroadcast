@@ -66,7 +66,7 @@
 下表由当前 app.py 的路由注册静态整理，并补充了服务端直接处理的认证路由和循环注册的动态路由。app.py 后续增删接口时，应在同一提交中更新本节。
 
 <!-- ROUTE_INDEX_START -->
-当前索引包含 331 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。
+当前索引包含 338 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。
 
 ### 账号配置（account-config）
 
@@ -282,8 +282,17 @@ analytics 是独立严格只读查询，只接受可选单个非空 scope=human/
 | GET | /api/music-tag/picture |
 | GET | /api/music-tag/pictures |
 | GET | /api/music-tag/rename/options |
+| GET | /api/music-tag/settings |
+| POST | /api/music-tag/settings |
 | POST | /api/music-tag/unlock/candidates |
 | POST | /api/music-tag/unlock/decrypt |
+
+
+音乐草稿新增七条路由：settings GET 返回受限设置与 revision；POST 严格接收 {settings,revision}，64 KiB 请求上限，配置 owner 原生持锁、CAS 和写后读回，未知结果须 GET 核对，不能自动重放。公开键只含 ID3 版本、连接符、并发、搜索条件、来源及字段 modes/overwrite；不接受路径、任意配置键或凭据。
+
+五条草稿 POST 返回 job，沿用任务查询/取消。text/preview 接收 rows/fields/find/replacement/regex/match_case；xlsx/upload 接收 filename 与 base64 data；xlsx/preview 接收服务端 workbook、mapping 与 rows；前三条请求上限各 2 MiB。manual/search 接收 context/title/artist/album/sources，manual/preview 接收 search/candidate/context/fields/lyrics/cover，后两条各 64 KiB。所有 DTO 拒绝额外键、错类型、超界和过期标识；预览不会写媒体，候选载入后仍须原写标签确认。
+
+固定 worker 操作使用应用注入的四槽隔离池及关闭生命周期；共享正则/XLSX输入与结果上限100文件、500行、32列、单字段16 KiB、累计文字512 KiB、比较20,000次，XLSX1 MiB及ZIP展开8 MiB/128项限制。表格和搜索会话各最多4个、各累计4 MiB、TTL300秒；歌词128 KiB、候选封面512 KiB。四来源固定公开HTTPS、DNS/IP固定与原域TLS、禁止重定向/代理和账号头，60秒合作请求预算、20请求/累计32 MiB；独立进程超时/取消终止受控调用。这里仅说明本批范围，不代表既有全音乐链路或公网/完整应用安全验收。
 
 ### 网络库（netdisk）
 
@@ -484,6 +493,11 @@ analytics 是独立严格只读查询，只接受可选单个非空 scope=human/
 | POST | /api/tools/music-tag/rename/apply |
 | POST | /api/tools/music-tag/rename/preview |
 | POST | /api/tools/music-tag/scan |
+| POST | /api/tools/music-tag/text/preview |
+| POST | /api/tools/music-tag/xlsx/upload |
+| POST | /api/tools/music-tag/xlsx/preview |
+| POST | /api/tools/music-tag/manual/search |
+| POST | /api/tools/music-tag/manual/preview |
 | POST | /api/tools/music-tag/write |
 | POST | /api/tools/music/download |
 | POST | /api/tools/music/export |

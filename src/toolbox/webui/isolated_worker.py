@@ -91,7 +91,7 @@ def main():
         reader, protocol = _private_pipes()
         _silence_output()
         from toolbox.webui.isolated_calls import (decode_json, validate_payload, validate_result,
-                                                 _PREVIEW_OPERATIONS, _MAX_PREVIEW_INPUT,
+                                                 _PREVIEW_OPERATIONS, _MUSIC_OPERATIONS, _MAX_PREVIEW_INPUT,
                                                  _MAX_PREVIEW_OUTPUT)
         from toolbox.webui.privacy import install_logging_filter
         install_logging_filter()
@@ -105,7 +105,7 @@ def main():
         if (type(request) is not dict or set(request) != {"version", "operation", "payload"} or
                 type(request["version"]) is not int or request["version"] != 1 or
                 type(request["operation"]) is not str or
-                request["operation"] not in ({"record_inspect_bili"} | _PREVIEW_OPERATIONS)):
+                request["operation"] not in ({"record_inspect_bili"} | _PREVIEW_OPERATIONS | _MUSIC_OPERATIONS)):
             return 2
         operation = request["operation"]
         if operation == "record_inspect_bili":
@@ -114,12 +114,21 @@ def main():
             payload = validate_payload(request["payload"])
             from toolbox.webui_record_inspect import inspect_bili
             result = validate_result(inspect_bili(payload))
+        elif operation in _MUSIC_OPERATIONS:
+            if operation == "music_tag_xlsx_read":
+                # openpyxl optionally imports NumPy. Bound its native helper
+                # pools before that first import, within this private worker.
+                for name in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
+                             "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+                    os.environ[name] = "1"
+            from toolbox.music_tag_operations import run_operation
+            result = run_operation(operation, request["payload"])
         else:
             from toolbox.webui_preview_operations import run_preview
             result = run_preview(operation, request["payload"])
         data = json.dumps({"version": 1, "ok": True, "result": result}, ensure_ascii=False,
                           allow_nan=False).encode("utf-8")
-        if len(data) > (_MAX_PREVIEW_OUTPUT if operation in _PREVIEW_OPERATIONS else 1024 * 1024):
+        if len(data) > (_MAX_PREVIEW_OUTPUT if operation in (_PREVIEW_OPERATIONS | _MUSIC_OPERATIONS) else 1024 * 1024):
             return 2
         offset = 0
         while offset < len(data):

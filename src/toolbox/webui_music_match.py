@@ -255,13 +255,14 @@ class MusicMatchPlans:
         settings = _settings({}, strict_sources=False)
         # The same configuration owner supplies desktop defaults. No writes or
         # credential reads are needed to show these non-secret options.
+        from toolbox.config_manager import music_tag_settings_readonly_session
         try:
-            saved = tag_api.load_convert_config().get("music_tag", {})
-            if isinstance(saved, dict):
+            with music_tag_settings_readonly_session() as context:
+                saved = context["settings"]
                 selected = {key: saved[key] for key in settings if key in saved}
                 settings = _settings(selected, strict_sources=False)
         except Exception:
-            pass
+            raise _PlanError("音乐标签设置暂无法安全读取，请稍后重试") from None
         return {"settings": settings, "max_files": MAX_FILES,
                 "sources": [{"key": key, "label": tag_search.SOURCE_NAMES[key]}
                             for key in tag_search.DEFAULT_SOURCES],

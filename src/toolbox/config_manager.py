@@ -1082,3 +1082,17 @@ def save_webwiki_settings(values, expected_revision):
     from .convert_cache_store import save_webwiki_settings as save
     primary, fallback = _recording_config_locations()
     return save(primary, fallback, values, expected_revision, primary.parent / "download")
+
+
+@contextmanager
+def music_tag_settings_readonly_session():
+    """Pinned public tag preferences; no legacy migration or mkdir."""
+    from .convert_cache_store import config_readonly_session_probe, _music_tag_settings_context
+    with open_config_readonly_snapshot(config_readonly_session_probe) as document:
+        yield _music_tag_settings_context(document)
+
+
+def save_music_tag_settings(patch, expected_revision, *, columns=False):
+    """Scoped owner for known public tag keys; preserves all unrelated data."""
+    from .convert_cache_store import save_music_tag_settings as save
+    return save(*_recording_config_locations(), patch, expected_revision, columns=columns)

@@ -11,6 +11,8 @@
     var reading = false;
     var busy = false;
     var requestVersion = 0;
+    var draftVersion = 0;
+    var readyPromise = null;
     var note = h('div', { class: 'muted small', role: 'status' });
     var list = h('div', { class: 'music-picture-grid' });
     var title = h('span', { class: 'row-title' }, '内嵌图片');
@@ -51,7 +53,8 @@
         + '&index=' + item.source + '&revision=' + encodeURIComponent(revision)
         + (thumbnail ? '&thumbnail=1' : '&download=1'));
     }
-    function markDirty() { dirty = true; render(); }
+    function markDirty() { draftVersion++; dirty = true; render(); }
+    function identity() { return JSON.stringify([options.rel, revision, requestVersion, draftVersion]); }
     function render() {
       list.replaceChildren();
       if (!draft.length) {
@@ -104,6 +107,7 @@
       changed();
     }
     function setSnapshot(state) {
+      draftVersion++;
       revision = state.revision || '';
       limits = state.limits || {};
       original = (state.pictures || []).map(function (item) {
@@ -118,8 +122,9 @@
       reading = true;
       changed();
       note.textContent = '正在读取内嵌图片…';
-      options.api('/api/music-tag/pictures?rel=' + encodeURIComponent(options.rel))
+      readyPromise = options.api('/api/music-tag/pictures?rel=' + encodeURIComponent(options.rel))
         .then(function (state) {
+          if (options.isActive && !options.isActive()) return;
           if (version === requestVersion) { reading = false; setSnapshot(state); }
         }).catch(function (error) {
           if (version !== requestVersion) return;
@@ -128,6 +133,7 @@
           note.replaceChildren(h('span', null, '读取图片失败：' + error.message + ' '),
             h('button', { class: 'btn mini', type: 'button', onclick: load }, '重试'));
         });
+      return readyPromise;
     }
     function selectImages(replacing) {
       if (unavailable()) return;
@@ -147,6 +153,7 @@
       if (unavailable()) return;
       draft = original.map(function (item) { return Object.assign({}, item); });
       dirty = false;
+      draftVersion++;
       render();
     });
     reload.addEventListener('click', function () {
@@ -191,6 +198,7 @@
       })).then(function (images) {
         draft = replaceMode ? images.concat(base) : base.concat(images);
         dirty = true;
+        draftVersion++;
       }).catch(function (error) {
         options.toast('添加图片失败：' + error.message, 'error');
       }).then(function () { reading = false; render(); });
@@ -202,6 +210,33 @@
       setBusy: function (value) { busy = value; changed(); },
       commit: function (state) { ++requestVersion; reading = false; setSnapshot(state); },
       reload: load,
+      identity: identity,
+      ready: function () {
+        return Promise.resolve(readyPromise).then(function () {
+          if (!revision || reading || (options.isActive && !options.isActive())) {
+            throw new Error('图片尚未就绪，请重新读取后重试');
+          }
+          return identity();
+        });
+      },
+      stageFront: function (picture, expected) {
+        if (unavailable() || !revision || expected !== identity()
+            || (options.isActive && !options.isActive())) throw new Error('图片或文件已变化，请重新预览');
+        if (!picture || typeof picture.data !== 'string' || !picture.data
+            || picture.data.length % 4 || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(picture.data)
+            || !/^image\/(jpeg|png|gif|webp|bmp|tiff)$/.test(picture.mime || '')
+            || typeof picture.name !== 'string' || !picture.name || picture.name.length > 180
+            || /[\\/:\x00-\x1f]/.test(picture.name)) throw new Error('候选封面格式无法核实，请重新预览');
+        var size = picture.data.length * 3 / 4 - (picture.data.endsWith('==') ? 2 : picture.data.endsWith('=') ? 1 : 0);
+        var base = draft.filter(function (item) { return item.type !== 3; });
+        var total = base.filter(function (item) { return item.data; }).reduce(function (sum, item) { return sum + item.size; }, 0);
+        if (!size || size > 2 * 1024 * 1024 || size > limits.max_bytes
+            || base.length + 1 > limits.max_pictures || total + size > limits.max_upload_bytes) {
+          throw new Error('候选封面超过图片数量或大小上限');
+        }
+        draft = [Object.assign({}, picture, { type: 3, size: size, desc: '匹配封面' })].concat(base);
+        markDirty();
+      },
       payload: function () {
         if (reading) throw new Error('图片尚未读取完成，请稍后重试');
         if (!dirty) return null;

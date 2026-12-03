@@ -18,10 +18,12 @@ import re
 import string
 import io
 import warnings
+import math
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
 import httpx
+from music import tag_transport as _tag_transport
 
 try:
     from Crypto.Cipher import AES
@@ -101,26 +103,26 @@ class MatchResult:
 
 # ==================== HTTP ====================
 
-def _client(timeout: float = 20.0, headers: dict | None = None) -> httpx.Client:
-    h = {"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"}
-    if headers:
-        h.update(headers)
-    return httpx.Client(timeout=timeout, follow_redirects=False, headers=h)
+def _client(timeout: float = 20.0, headers: dict | None = None):
+    return _tag_transport.Client(timeout=timeout, headers=headers)
 
 
-def _json(resp: httpx.Response):
-    try:
-        return resp.json()
-    except Exception:
-        text = (resp.text or "").strip()
-        if text.startswith("MusicJsonCallback"):
-            text = text[text.find("(") + 1:]
-            if text.endswith(")"):
-                text = text[:-1]
-        try:
-            return json.loads(text)
-        except Exception:
-            return None
+def _json(resp):
+    text = (resp.text or "").strip()
+    if text.startswith("MusicJsonCallback"):
+        match = re.fullmatch(r"MusicJsonCallback[0-9]*\((.*)\);?", text, re.S)
+        if match is None:
+            raise _tag_transport.TagHTTPError("音乐响应包装无法核实")
+        data = match[1].encode("utf-8")
+    else:
+        data = resp.content
+    return _tag_transport.decode_json(data, _tag_transport.check)
+
+
+def _list_result(value):
+    if type(value) is not list or len(value) > 100 or any(type(item) is not dict for item in value):
+        raise _tag_transport.TagHTTPError("音乐候选响应结构无法核实")
+    return value
 
 
 def referer_for(url: str) -> str:
@@ -224,11 +226,13 @@ def _netease_search_raw(query: str, limit: int) -> list[dict]:
     with _client(headers=_ne_headers()) as client:
         resp = client.post("https://music.163.com/weapi/cloudsearch/pc", content=body.encode("utf-8"))
     data = _json(resp)
-    if not isinstance(data, dict):
-        return []
-    result = data.get("result") if isinstance(data.get("result"), dict) else None
-    songs = (result or {}).get("songs") if result else data.get("songs")
-    return songs if isinstance(songs, list) else []
+    if type(data.get("code")) is not int or data["code"] != 200 or type(data.get("result")) is not dict:
+        raise _tag_transport.TagHTTPError("网易云候选响应结构无法核实")
+    result = data["result"]
+    songs = result.get("songs")
+    if songs is None and type(result.get("songCount")) is int and result["songCount"] == 0:
+        songs = []
+    return _list_result(songs)
 
 
 def _urlencode(value: str) -> str:
@@ -300,11 +304,12 @@ def _qq_search_raw(query: str, limit: int, retries: int = 4) -> list[dict]:
         if isinstance(data, dict):
             req = data.get("req_0") or {}
             if req.get("code") == 2001 and attempt + 1 < retries:
-                _time.sleep(2 ** (attempt + 1))
+                _tag_transport.pause(2 ** (attempt + 1))
                 continue
+            if type(req) is not dict or type(req.get("code")) is not int or req["code"] != 0:
+                raise _tag_transport.TagHTTPError("QQ 音乐候选响应结构无法核实")
             songs = ((req.get("data") or {}).get("body") or {}).get("song") or {}
-            items = songs.get("list") if isinstance(songs, dict) else None
-            return items if isinstance(items, list) else []
+            return _list_result(songs.get("list") if isinstance(songs, dict) else None)
     return []
 
 
@@ -359,12 +364,13 @@ def _kugou_headers() -> dict:
 def _kugou_search_raw(query: str, limit: int) -> list[dict]:
     with _client(headers=_kugou_headers()) as client:
         resp = client.get(
-            "http://mobilecdn.kugou.com/api/v3/search/song",
+            "https://mobilecdn.kugou.com/api/v3/search/song",
             params={"format": "json", "keyword": query, "page": 1,
                     "pagesize": limit, "showtype": 1})
     data = _json(resp)
-    info = ((data or {}).get("data") or {}).get("info")
-    return info if isinstance(info, list) else []
+    if type(data.get("status")) is not int or data["status"] != 1 or type(data.get("data")) is not dict:
+        raise _tag_transport.TagHTTPError("酷狗候选响应结构无法核实")
+    return _list_result(data["data"].get("info"))
 
 
 def _kugou_candidate(item: dict, connector: str) -> TagCandidate:
@@ -403,8 +409,7 @@ def _kuwo_search_raw(query: str, limit: int) -> list[dict]:
         resp = client.get(url)
     data = _json(resp)
     items = (data or {}).get("abslist")
-    if not isinstance(items, list):
-        return []
+    items = _list_result(items)
     out = []
     for item in items:
         if not isinstance(item, dict):
@@ -460,8 +465,13 @@ def _netease_lyric(candidate: TagCandidate) -> tuple[str, str]:
                           params={"os": "pc", "id": candidate.source_id,
                                   "lv": -1, "kv": -1, "tv": -1})
     data = _json(resp)
-    if not isinstance(data, dict):
-        return "", ""
+    if type(data.get("code")) is not int or data["code"] != 200:
+        raise _tag_transport.TagHTTPError("网易云歌词响应结构无法核实")
+    if not any(key in data for key in ("lrc", "nolyric", "uncollected")):
+        raise _tag_transport.TagHTTPError("网易云歌词响应结构无法核实")
+    for key in ("lrc", "tlyric"):
+        if key in data and (type(data[key]) is not dict or type(data[key].get("lyric", "")) is not str):
+            raise _tag_transport.TagHTTPError("网易云歌词响应结构无法核实")
     lyric = ((data.get("lrc") or {}).get("lyric") or "")
     trans = ((data.get("tlyric") or {}).get("lyric") or "")
     return ("" if lyric == "null" else lyric,
@@ -478,10 +488,10 @@ def _qq_lyric(candidate: TagCandidate) -> tuple[str, str]:
     text = resp.text or ""
     m = re.search(re.escape(_QQ_CALLBACK) + r"\((.+)\)\s*$", text.strip(), re.S)
     if not m:
-        return "", ""
-    data = _json_text(m.group(1))
-    if not isinstance(data, dict):
-        return "", ""
+        raise _tag_transport.TagHTTPError("QQ 音乐歌词包装无法核实")
+    data = _tag_transport.decode_json(m.group(1).encode("utf-8"), _tag_transport.check)
+    if type(data.get("code")) is not int or data["code"] != 0 or type(data.get("lyric")) is not str:
+        raise _tag_transport.TagHTTPError("QQ 音乐歌词响应结构无法核实")
     encoded = data.get("lyric") or ""
     encoded_trans = data.get("trans") or ""
     if encoded == "null":
@@ -490,6 +500,14 @@ def _qq_lyric(candidate: TagCandidate) -> tuple[str, str]:
         encoded_trans = ""
     if encoded == _QQ_EMPTY_LYRIC:
         return "", ""
+    for value in (encoded, encoded_trans):
+        if type(value) is not str:
+            raise _tag_transport.TagHTTPError("QQ 音乐歌词编码无法核实")
+        if value:
+            try:
+                base64.b64decode(value, validate=True).decode("utf-8")
+            except Exception:
+                raise _tag_transport.TagHTTPError("QQ 音乐歌词编码无法核实") from None
     lyric = _b64_text(encoded)
     trans = _b64_text(encoded_trans)
     return _decode_html(lyric), _decode_html(trans)
@@ -504,9 +522,9 @@ def _kugou_lyric(candidate: TagCandidate) -> tuple[str, str]:
                           params={"keyword": keyword, "hash": candidate.kugou_hash,
                                   "timelength": candidate.duration})
     data = _json(resp)
-    if not isinstance(data, dict):
-        return "", ""
-    lrc = ((data.get("data") or {}).get("lrc") or "")
+    if type(data.get("data")) is not dict or type(data["data"].get("lrc")) is not str:
+        raise _tag_transport.TagHTTPError("酷狗歌词响应结构无法核实")
+    lrc = data["data"]["lrc"]
     return str(lrc), ""
 
 
@@ -517,24 +535,29 @@ def _kuwo_lyric(candidate: TagCandidate) -> tuple[str, str]:
         resp = client.get("https://m.kuwo.cn/newh5/singles/songinfoandlrc",
                           params={"musicId": candidate.source_id})
     data = _json(resp)
-    if not isinstance(data, dict):
-        return "", ""
-    payload = data.get("data") or {}
+    if type(data.get("data")) is not dict or type(data["data"].get("lrclist")) is not list:
+        raise _tag_transport.TagHTTPError("酷我歌词响应结构无法核实")
+    payload = data["data"]
     info = payload.get("songinfo") or {}
+    if type(info) is not dict or ("pic" in info and type(info["pic"]) is not str):
+        raise _tag_transport.TagHTTPError("酷我歌词封面结构无法核实")
     if info.get("pic"):
         candidate.cover_url = _kuwo_cover(str(info["pic"]).replace("http://", "https://"))
     lines = payload.get("lrclist") or []
-    if not isinstance(lines, list):
-        return "", ""
+    if len(lines) > 10_000:
+        raise _tag_transport.TagHTTPError("歌词行数超过安全上限")
     grouped: dict[int, list[str]] = {}
     for line in lines:
-        if not isinstance(line, dict):
-            continue
+        if type(line) is not dict or type(line.get("lineLyric")) is not str or type(line.get("time")) not in (str, int, float):
+            raise _tag_transport.TagHTTPError("酷我歌词行结构无法核实")
         try:
-            ms = int(float(line.get("time") or 0) * 1000)
-        except (TypeError, ValueError):
-            continue
-        text = _decode_html(str(line.get("lineLyric") or ""))
+            seconds = float(line["time"])
+            if not math.isfinite(seconds) or not 0 <= seconds <= 86400:
+                raise ValueError()
+            ms = int(seconds * 1000)
+        except (TypeError, ValueError, OverflowError):
+            raise _tag_transport.TagHTTPError("酷我歌词时间无法核实") from None
+        text = _decode_html(line["lineLyric"])
         grouped.setdefault(ms, []).append(text)
     if not grouped:
         return "", ""
@@ -554,7 +577,8 @@ def _kuwo_lyric(candidate: TagCandidate) -> tuple[str, str]:
     return "\n".join(primary), "\n".join(trans)
 
 
-def load_lyric(candidate: TagCandidate) -> tuple[str, str]:
+@_tag_transport.bounded
+def load_lyric(candidate: TagCandidate, *, strict=False) -> tuple[str, str]:
     """返回 (原文 LRC, 翻译 LRC)。"""
     try:
         if candidate.source == "netease":
@@ -566,6 +590,8 @@ def load_lyric(candidate: TagCandidate) -> tuple[str, str]:
         if candidate.source == "kuwo":
             return _kuwo_lyric(candidate)
     except Exception:
+        if strict:
+            raise _tag_transport.TagHTTPError("歌词未能安全加载，请稍后重试") from None
         return "", ""
     return "", ""
 
@@ -618,9 +644,12 @@ def _has_chinese(text: str) -> bool:
 
 # ==================== 封面 ====================
 
-def download_cover(url: str, timeout: float = 15.0) -> tuple[bytes, str]:
+@_tag_transport.bounded
+def download_cover(url: str, timeout: float = 15.0, *, strict=False) -> tuple[bytes, str]:
     url = (url or "").strip()
     if not url or not _cover_host_allowed(url):
+        if strict:
+            raise _tag_transport.TagHTTPError("封面目标不在受控范围")
         return b"", ""
     headers = {"User-Agent": UA}
     ref = referer_for(url)
@@ -643,6 +672,8 @@ def download_cover(url: str, timeout: float = 15.0) -> tuple[bytes, str]:
                     chunks.append(chunk)
                 data = b"".join(chunks)
     except Exception:
+        if strict:
+            raise _tag_transport.TagHTTPError("封面未能安全加载，请稍后重试") from None
         return b"", ""
     if len(data) < 500:
         return b"", ""
@@ -899,12 +930,18 @@ _SOURCE_FUNCS = {
 }
 
 
+@_tag_transport.bounded
 def search_tracks(title: str, artist: str = "", album: str = "",
                   sources: list[str] | None = None, *, used_filename: bool = False,
                   connector: str = DEFAULT_CONNECTOR,
                   errors: dict | None = None,
                   progress=None) -> list[TagCandidate]:
     """多源多趟搜索并排序（对齐 musictag SearchCurrentContextTracks）。"""
+    if (type(title) is not str or type(artist) is not str or type(album) is not str
+            or any(len(value) > 512 or any(ord(c) < 32 for c in value) for value in (title, artist, album))
+            or (sources is not None and (type(sources) is not list or not sources
+                or any(type(source) is not str or source not in _SOURCE_FUNCS for source in sources)))):
+        raise _tag_transport.TagHTTPError("音乐查询条件无效")
     sources = [s for s in (sources or DEFAULT_SOURCES) if s in _SOURCE_FUNCS]
     title = (title or "").strip()
     artist = (artist or "").strip()
@@ -936,6 +973,7 @@ def search_tracks(title: str, artist: str = "", album: str = "",
 
         def run_query(query: str, limit: int, q_index: int):
             nonlocal got_any
+            _tag_transport.check()
             if not query:
                 return
             if progress:
@@ -949,7 +987,12 @@ def search_tracks(title: str, artist: str = "", album: str = "",
                 if errors is not None:
                     errors[source] = f"{type(exc).__name__}: {exc}"
                 results = []
+            _tag_transport.check()
+            if len(results) > 100 or len(all_candidates) + len(results) > 200:
+                raise _tag_transport.TagHTTPError("音乐候选数量超过安全上限")
             for r_index, cand in enumerate(results):
+                if any(type(getattr(cand, field)) is not str or len(getattr(cand, field)) > 512 for field in ("title", "artist", "album")):
+                    raise _tag_transport.TagHTTPError("候选文字超过安全上限")
                 key = (cand.source, cand.source_id)
                 if not cand.source_id or key in seen:
                     continue
@@ -970,6 +1013,7 @@ def search_tracks(title: str, artist: str = "", album: str = "",
     return rank_candidates(all_candidates, title, artist, album, used_filename)
 
 
+@_tag_transport.bounded
 def auto_match(title: str, artist: str = "", album: str = "",
                sources: list[str] | None = None, *, used_filename: bool = False,
                need_lyric: bool = True, need_cover: bool = True,

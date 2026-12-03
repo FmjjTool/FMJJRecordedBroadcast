@@ -28,6 +28,8 @@ _OPERATION = "record_inspect_bili"
 _MAX_INPUT = 16 * 1024
 _MAX_OUTPUT = 1024 * 1024
 _PREVIEW_OPERATIONS = frozenset({"file_time_preview", "rename_batch_preview"})
+_MUSIC_OPERATIONS = frozenset({"music_tag_text_preview", "music_tag_xlsx_read", "music_tag_xlsx_match",
+                               "music_tag_manual_search", "music_tag_manual_preview"})
 _MAX_PREVIEW_INPUT = 2 * 1024 * 1024
 _MAX_PREVIEW_OUTPUT = 8 * 1024 * 1024
 _RESULT_KEYS = {"platform", "room", "name", "live", "online", "title",
@@ -45,6 +47,9 @@ class IsolatedCallError(ApiError):
                     "busy": "房间探测并发已满，请稍后重试", "closed": "房间探测服务已停止"}
         if operation in _PREVIEW_OPERATIONS:
             messages = {key: value.replace("房间探测", "文件预览")
+                        for key, value in messages.items()}
+        elif operation in _MUSIC_OPERATIONS:
+            messages = {key: value.replace("房间探测", "音乐草稿处理")
                         for key, value in messages.items()}
         status = 429 if reason == "busy" else 504 if reason == "timeout" else 503
         if reason == "input":
@@ -318,10 +323,17 @@ class IsolatedCalls:
 
     def call(self, operation, payload, *, cancel=None):
         deadline = time.monotonic() + self._timeout
-        if type(operation) is not str or operation not in ({_OPERATION} | _PREVIEW_OPERATIONS):
+        if type(operation) is not str or operation not in ({_OPERATION} | _PREVIEW_OPERATIONS | _MUSIC_OPERATIONS):
             raise IsolatedCallError("input")
-        preview = operation in _PREVIEW_OPERATIONS
-        if preview:
+        music = operation in _MUSIC_OPERATIONS
+        preview = operation in _PREVIEW_OPERATIONS or music
+        if music:
+            try:
+                from toolbox.music_tag_operations import validate_payload as music_payload
+                payload = music_payload(operation, payload)
+            except Exception:
+                raise IsolatedCallError("input", operation=operation) from None
+        elif preview:
             try:
                 from toolbox.webui_preview_operations import validate_payload as preview_payload
                 payload = preview_payload(operation, payload)
@@ -392,7 +404,14 @@ class IsolatedCalls:
                     type(envelope["version"]) is not int or envelope["version"] != 1 or
                     envelope["ok"] is not True):
                 raise IsolatedCallError("protocol")
-            if preview:
+            if music:
+                try:
+                    from toolbox.music_tag_operations import validate_result as music_result
+                    result = public_payload(music_result(operation, envelope["result"]))
+                    music_result(operation, result)
+                except Exception:
+                    raise IsolatedCallError("protocol", operation=operation) from None
+            elif preview:
                 try:
                     from toolbox.webui_preview_operations import validate_result as preview_result
                     result = public_payload(preview_result(operation, envelope["result"]))

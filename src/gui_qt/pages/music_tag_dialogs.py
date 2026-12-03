@@ -206,7 +206,7 @@ class AutoMatchDialog(QDialog):
             table.setItem(i, 0, QTableWidgetItem(label))
             combo = QComboBox()
             combo.addItems(modes.get(key, ["写入标签", "不写入"]))
-            combo.setCurrentIndex(0)
+            combo.setCurrentIndex(settings.get("modes", {}).get(key, 0))
             table.setCellWidget(i, 1, combo)
             cb = QCheckBox()
             cb.setChecked(settings.get("overwrite", {}).get(key, False))
@@ -247,6 +247,7 @@ class AutoMatchDialog(QDialog):
             "threads": self.threads.value(),
             "sources": [k for k, cb in self.source_checks.items() if cb.isChecked()],
             "overwrite": {k: cb.isChecked() for k, cb in self.field_overwrite.items()},
+            "modes": {k: combo.currentIndex() for k, combo in self.field_modes.items()},
         }
 
     def _mode(self, key: str) -> int:
@@ -1056,10 +1057,19 @@ class FindReplaceDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("查找与替换")
         self.resize(680, 460)
+        self.setMinimumSize(420, 300)
         self.rows = rows
         self.result_updates: dict[int, dict] = {}
+        self._busy = False
+        self._closed = False
+        self._preview_snapshot = None
+        self._cancel = threading.Event()
 
         v = QVBoxLayout(self)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.hide()
+        v.addWidget(self.progress)
         form = QFormLayout()
         self.find_edit = QLineEdit()
         self.replace_edit = QLineEdit()
@@ -1096,80 +1106,97 @@ class FindReplaceDialog(QDialog):
 
         bar = QHBoxLayout()
         self.info = QLabel("")
-        self.info.setStyleSheet("color:#888;")
+        self.info.setProperty("role", "muted")
         bar.addWidget(self.info, 1)
-        bar.addWidget(_blue("预览", self._preview))
-        bar.addWidget(_green("应用到选中行", self._apply))
+        self.preview_btn = QPushButton("预览")
+        self.preview_btn.clicked.connect(self._preview)
+        self.apply_btn = QPushButton("应用到选中行")
+        self.apply_btn.setProperty("variant", "primary")
+        self.apply_btn.clicked.connect(self._apply)
+        self.apply_btn.setEnabled(False)
+        bar.addWidget(self.preview_btn)
+        bar.addWidget(self.apply_btn)
         bar.addWidget(_plain("关闭", self.reject))
         v.addLayout(bar)
+        for control in (self.find_edit, self.replace_edit):
+            control.textChanged.connect(self._invalidate)
+        for control in (self.regex_cb, self.case_cb, *self.field_checks.values()):
+            control.toggled.connect(self._invalidate)
+        self.finished.connect(self._finish)
 
-    def _matcher(self):
-        text = self.find_edit.text()
-        if not text:
-            return None
-        if self.regex_cb.isChecked():
-            flags = 0 if self.case_cb.isChecked() else re.I
-            try:
-                return re.compile(text, flags)
-            except re.error as exc:
-                QMessageBox.warning(self, "正则错误", str(exc))
-                return None
-        return text
+    def _finish(self, *_args):
+        self._closed = True
+        self._cancel.set()
 
-    def _repl(self, value: str) -> str:
-        m = self._matcher()
-        if m is None:
-            return value
-        if isinstance(m, str):
-            if self.case_cb.isChecked():
-                return value.replace(m, self.replace_edit.text())
-            return re.sub(re.escape(m), lambda _x: self.replace_edit.text(), value, flags=re.I)
-        return m.sub(self.replace_edit.text(), value)
+    def _invalidate(self, *_args):
+        self._preview_snapshot = None
+        self.apply_btn.setEnabled(False)
 
-    def _changed_fields(self):
-        return [k for k, cb in self.field_checks.items() if cb.isChecked()]
+    def _payload(self):
+        from toolbox.music_tag_operations import FIELDS
+        return {"rows": [{"id": str(index), "filename": os.path.basename(row["path"]),
+                  "fields": {key: str((row.get("tags") or {}).get(key) or "") for key in FIELDS}}
+                 for index, row in enumerate(self.rows)],
+                "fields": [key for key, control in self.field_checks.items() if control.isChecked()],
+                "find": self.find_edit.text(), "replacement": self.replace_edit.text(),
+                "regex": self.regex_cb.isChecked(), "match_case": self.case_cb.isChecked()}
+
+    def _signature(self, payload):
+        import json
+        return json.dumps(payload, sort_keys=True, ensure_ascii=False)
 
     def _preview(self):
-        fields = self._changed_fields()
-        lines = []
-        count = 0
-        for i, row in enumerate(self.rows):
-            tags = row.get("tags") or {}
-            changes = []
-            for key in fields:
-                old = str(tags.get(key) or "")
-                if not old:
-                    continue
-                new = self._repl(old)
-                if new != old:
-                    changes.append((key, old, new))
-            if changes:
-                count += 1
-                lines.append(f"{os.path.basename(row['path'])}")
-                for key, old, new in changes:
-                    lines.append(f"  {key}: {old[:80]} → {new[:80]}")
-        self.preview.setPlainText("\n".join(lines[:400]))
-        self.info.setText(f"命中 {count} 个文件")
+        if self._busy:
+            return
+        payload = self._payload()
+        signature = self._signature(payload)
+        self._invalidate()
+        self._busy = True
+        self.progress.show()
+        self.preview_btn.setEnabled(False)
+        self.info.setText("正在预览；超过时限将停止，不改文件")
+        self._cancel = threading.Event()
+        cancel = self._cancel
+        def job():
+            from toolbox.music_tag_workflow import preview_text_owned
+            return preview_text_owned(payload, is_cancelled=cancel.is_set)
+        def done(result, error):
+            self._busy = False
+            self.progress.hide()
+            if self._closed:
+                return
+            self.preview_btn.setEnabled(True)
+            if error:
+                self.info.setText("预览失败：" + error)
+                return
+            if self._signature(self._payload()) != signature:
+                self.info.setText("内容已变化，请重新预览")
+                return
+            changes = [(entry, change) for entry in result["rows"] for change in entry["changes"]]
+            self.preview.setPlainText("\n".join(
+                f"{self.rows[int(entry['id'])]['path'].rsplit(os.sep, 1)[-1]} · {change['field']}: "
+                f"{change['before'][:80]} → {change['after'][:80]}" for entry, change in changes))
+            self.info.setText(f"命中 {sum(bool(row['changes']) for row in result['rows'])} 个文件；仅生成草稿")
+            self._preview_snapshot = (signature, result)
+            self.apply_btn.setEnabled(bool(changes))
+        run_bg(job, done, owner=self)
 
     def _apply(self):
-        fields = self._changed_fields()
-        if not fields:
+        if self._busy or self._preview_snapshot is None:
+            self.info.setText("请先预览并核对替换结果")
+            return
+        signature, result = self._preview_snapshot
+        if self._signature(self._payload()) != signature:
+            self._invalidate()
+            self.info.setText("内容已变化，请重新预览")
             return
         self.result_updates = {}
-        for i, row in enumerate(self.rows):
-            tags = dict(row.get("tags") or {})
-            changed = False
-            for key in fields:
-                old = str(tags.get(key) or "")
-                if not old:
-                    continue
-                new = self._repl(old)
-                if new != old:
-                    tags[key] = new
-                    changed = True
-            if changed:
-                self.result_updates[i] = tags
-        self.info.setText(f"已生成 {len(self.result_updates)} 个文件的修改")
+        for entry in result["rows"]:
+            if entry["changes"]:
+                index = int(entry["id"])
+                tags = dict(self.rows[index].get("tags") or {})
+                tags.update(entry["fields"])
+                self.result_updates[index] = tags
         if self.result_updates:
             self.accept()
 

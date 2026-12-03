@@ -62,6 +62,7 @@ _STATIC = {
     "/account_config.css": ("account_config.css", "text/css; charset=utf-8"),
     "/tracker_history.css": ("tracker_history.css", "text/css; charset=utf-8"),
     "/music_pictures.js": ("music_pictures.js", "text/javascript; charset=utf-8"),
+    "/music_tag_workflow.js": ("music_tag_workflow.js", "text/javascript; charset=utf-8"),
     "/music_match.js": ("music_match.js", "text/javascript; charset=utf-8"),
     "/music_rename.js": ("music_rename.js", "text/javascript; charset=utf-8"),
     "/music_export.js": ("music_export.js", "text/javascript; charset=utf-8"),

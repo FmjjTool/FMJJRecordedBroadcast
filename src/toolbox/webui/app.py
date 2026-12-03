@@ -79,11 +79,14 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     music_playlist = MusicPlaylistService(jobs)
     music_download = MusicDownloadService(jobs)
     music_complete = MusicCompleteService(jobs)
-    music_tag = MusicTagService(jobs)
+    music_tag = MusicTagService(jobs, isolated=isolated)
     performance = PerformanceService()
     def close_workers():
         try:
-            music_complete.close()
+            try:
+                music_tag.close()
+            finally:
+                music_complete.close()
         finally:
             try:
                 isolated.close()
@@ -834,6 +837,13 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
 
     server.get("/api/music-tag/detail",
                lambda req: music_tag.detail(req.q("rel", "")))
+    server.get("/api/music-tag/settings", lambda req: music_tag.settings())
+    server.post("/api/music-tag/settings", lambda req: music_tag.save_settings(req.json), max_body=64 * 1024)
+    server.post("/api/tools/music-tag/text/preview", lambda req: music_tag.start_text_preview(req.json), max_body=2 * 1024 * 1024)
+    server.post("/api/tools/music-tag/xlsx/upload", lambda req: music_tag.start_xlsx_upload(req.json), max_body=2 * 1024 * 1024)
+    server.post("/api/tools/music-tag/xlsx/preview", lambda req: music_tag.start_xlsx_preview(req.json), max_body=2 * 1024 * 1024)
+    server.post("/api/tools/music-tag/manual/search", lambda req: music_tag.start_manual_search(req.json), max_body=64 * 1024)
+    server.post("/api/tools/music-tag/manual/preview", lambda req: music_tag.start_manual_preview(req.json), max_body=64 * 1024)
     server.get("/api/music-tag/history",
                lambda req: music_tag.history(req.q("rel", "")))
     server.get("/api/music-tag/match/options", lambda req: music_tag.match_options())

@@ -6,12 +6,54 @@ from toolbox import webui_music_tag
 
 
 class MusicTagService:
-    def __init__(self, jobs=None):
+    def __init__(self, jobs=None, *, isolated=None):
         self.jobs = jobs
+        from toolbox.music_tag_workflow import MusicTagWorkflow, MusicTagPreferences
+        self.workflow = MusicTagWorkflow(isolated=isolated) if isolated is not None else None
+        self.preferences = MusicTagPreferences()
         from toolbox.webui_music_match import MusicMatchPlans
         self.match_plans = MusicMatchPlans()
         from toolbox.webui_music_rename import MusicRenamePlans
         self.rename_plans = MusicRenamePlans()
+
+    def close(self):
+        if self.workflow is not None:
+            self.workflow.close()
+
+    def settings(self):
+        return self.preferences.read()
+
+    def save_settings(self, payload):
+        return self.preferences.save(payload)
+
+    def _start_workflow(self, kind, payload, handler):
+        from toolbox.webui.jobs import JobCancelled
+        if self.jobs is None or self.workflow is None:
+            raise ValueError("音乐草稿处理服务不可用")
+        if type(payload) is not dict:
+            raise ValueError("音乐草稿参数格式无效")
+        body = dict(payload)
+        def run(task):
+            try:
+                return handler(body, is_cancelled=lambda: bool(task.cancel_requested))
+            except InterruptedError:
+                raise JobCancelled() from None
+        return {"job": self.jobs.submit(kind, run).id}
+
+    def start_text_preview(self, payload):
+        return self._start_workflow("tag_text_preview", payload, self.workflow.text_preview if self.workflow else None)
+
+    def start_xlsx_upload(self, payload):
+        return self._start_workflow("tag_xlsx_upload", payload, self.workflow.xlsx_upload if self.workflow else None)
+
+    def start_xlsx_preview(self, payload):
+        return self._start_workflow("tag_xlsx_preview", payload, self.workflow.xlsx_preview if self.workflow else None)
+
+    def start_manual_search(self, payload):
+        return self._start_workflow("tag_manual_search", payload, self.workflow.manual_search if self.workflow else None)
+
+    def start_manual_preview(self, payload):
+        return self._start_workflow("tag_manual_preview", payload, self.workflow.manual_preview if self.workflow else None)
 
     def rename_options(self) -> dict:
         return self.rename_plans.options()

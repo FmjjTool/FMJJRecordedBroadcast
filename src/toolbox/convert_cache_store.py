@@ -1482,3 +1482,54 @@ def _commit_webwiki_settings(primary, fallback, values, expected_revision, defau
         finally:
             if directory is not None:
                 directory.close()
+
+
+def _music_tag_settings_context(document):
+    """Only public tag preferences, never locators or credential stores."""
+    from music.tag_settings import PUBLIC_KEYS, settings_from_section
+    convert = document.get("convert", {})
+    if type(convert) is not dict:
+        raise ValueError("invalid_music_tag_settings")
+    section = convert.get("music_tag", {})
+    settings = settings_from_section(section)
+    raw = json.dumps(section, sort_keys=True, ensure_ascii=False,
+                     separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return {"settings": {key: copy.deepcopy(settings[key]) for key in PUBLIC_KEYS},
+            "columns": copy.deepcopy(settings["columns"]),
+            "revision": hashlib.sha256(raw).hexdigest()}
+
+
+def save_music_tag_settings(primary, fallback, patch, expected_revision, *, columns=False):
+    """CAS patch only convert.music_tag, using the existing native owner/lock."""
+    from music.tag_settings import validate_patch
+    patch = validate_patch(patch, columns=columns)
+    if type(expected_revision) is not str or re.fullmatch(r"[0-9a-f]{64}", expected_revision) is None:
+        raise ValueError("invalid_music_tag_revision")
+    try:
+        return _commit_music_tag_settings(primary, fallback, patch, expected_revision)
+    except (ValueError, ConvertCacheError):
+        raise
+    except Exception:
+        raise ConvertCacheError() from None
+
+
+def _commit_music_tag_settings(primary, fallback, patch, expected_revision):
+    with _open_document_transaction(primary, fallback, filename="config.json",
+            lock_name=".subtitle-settings.lock", create_missing=False) as session:
+        if session._identity is None:
+            raise ConvertCacheError()
+        document = copy.deepcopy(session._document)
+        before = _music_tag_settings_context(document)
+        if before["revision"] != expected_revision:
+            raise ValueError("music_tag_settings_changed")
+        convert = document.get("convert", {})
+        section = dict(convert.get("music_tag", {}))
+        section.update(copy.deepcopy(patch))
+        document["convert"] = dict(convert, music_tag=section)
+        desired = _music_tag_settings_context(document)
+        if document != session._document:
+            session._save_document(document)
+        observed = _music_tag_settings_context(session._document)
+        if observed != desired:
+            raise ConvertCacheError()
+        return observed

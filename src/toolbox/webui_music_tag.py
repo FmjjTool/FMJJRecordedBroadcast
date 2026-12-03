@@ -79,15 +79,13 @@ def _history() -> list[dict]:
 
 
 def _settings() -> dict:
+    from toolbox.config_manager import music_tag_settings_readonly_session
     try:
-        section = load_convert_config().get("music_tag")
-    except Exception:  # noqa: BLE001
-        section = {}
-    section = section if isinstance(section, dict) else {}
-    return {
-        "connector": str(section.get("connector") or "/"),
-        "id3_version": int(section.get("id3_version") or 3),
-    }
+        with music_tag_settings_readonly_session() as context:
+            section = context["settings"]
+            return {"connector": section["connector"], "id3_version": section["id3_version"]}
+    except Exception:
+        raise ValueError("音乐标签设置暂无法安全读取，请稍后重试") from None
 
 
 def _root() -> Path:

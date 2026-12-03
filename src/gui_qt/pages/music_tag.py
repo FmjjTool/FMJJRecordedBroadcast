@@ -10,6 +10,8 @@ from __future__ import annotations
 import os
 import re
 import threading
+import json
+import copy
 
 from PySide6.QtCore import QEvent, QSize, Qt
 from PySide6.QtGui import QAction, QIcon, QPixmap
@@ -31,6 +33,7 @@ from gui_qt.pages.music_tag_dialogs import (
     PicturesDialog, TagSettingsDialog, clean_lrc, adjust_lrc_offset,
 )
 from music import tag_history, tag_search, tags_io
+from music.tag_settings import DEFAULTS as _TAG_DEFAULTS
 from music.picture_import import PictureImportError, import_picture_files
 from toolbox.music_tag_match import (
     XLSX_FIELD_LABELS, XLSX_MATCH_MIN, auto_map_field, cell_str, xlsx_match_score,
@@ -71,17 +74,7 @@ def _numeric_sort_key(key: str, text: str):
     return float(m.group()) if m else None
 
 
-DEFAULT_SETTINGS = {
-    "id3_version": 3,
-    "connector": "/",
-    "threads": 3,
-    "use_filename_only": False,
-    "use_artist": True,
-    "use_album": True,
-    "sources": list(tag_search.DEFAULT_SOURCES),
-    "overwrite": {},
-    "columns": {},
-}
+DEFAULT_SETTINGS = copy.deepcopy(_TAG_DEFAULTS)
 
 EDIT_FIELDS = [
     ("title", "标题"), ("artist", "艺术家"), ("album", "专辑"),
@@ -106,27 +99,25 @@ ENCRYPTED_EXTS = {
 
 
 def _load_settings() -> dict:
+    from toolbox.config_manager import music_tag_settings_readonly_session
     try:
-        from toolbox.config_manager import load_convert_config
-        section = load_convert_config().get("music_tag")
-        merged = dict(DEFAULT_SETTINGS)
-        if isinstance(section, dict):
-            for key, value in section.items():
-                if key in merged:
-                    merged[key] = value
-        return merged
+        with music_tag_settings_readonly_session() as context:
+            settings = dict(context["settings"], columns=context["columns"])
+            settings["_revision"] = context["revision"]
+            return settings
     except Exception:
-        return dict(DEFAULT_SETTINGS)
+        return dict(copy.deepcopy(DEFAULT_SETTINGS), _revision="")
 
 
 def _save_settings(settings: dict):
+    from toolbox.config_manager import save_music_tag_settings
     try:
-        from toolbox.config_manager import load_convert_config, save_convert_config
-        cfg = load_convert_config()
-        cfg["music_tag"] = {k: v for k, v in settings.items() if k in DEFAULT_SETTINGS}
-        save_convert_config(cfg)
+        patch = {key: value for key, value in settings.items() if key in DEFAULT_SETTINGS}
+        context = save_music_tag_settings(patch, settings.get("_revision", ""), columns=True)
+        settings["_revision"] = context["revision"]
+        return True
     except Exception:
-        pass
+        return False
 
 
 # ==================== XLSX 导入匹配 ====================
@@ -151,14 +142,23 @@ class _XlsxDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("导入 XLSX 匹配歌曲")
         self.resize(960, 640)
+        self.setMinimumSize(420, 300)
         self.headers = headers
         self.rows = rows
-        self.page_rows = page_rows
+        self.page_rows = list(page_rows)
         self.applied = 0
+        self._closed = self._running = self._pending = False
+        self._cancel = threading.Event()
+        self._snapshot = None
+        self.finished.connect(self._finish)
         v = QVBoxLayout(self)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.hide()
+        v.addWidget(self.progress)
 
         lbl = QLabel("列映射（用于匹配的字段：文件名 / 标题+艺术家；其余列按需映射）：")
-        lbl.setStyleSheet("color:#666;")
+        lbl.setProperty("role", "muted")
         v.addWidget(lbl)
         grid = QGridLayout()
         grid.setHorizontalSpacing(10)
@@ -183,7 +183,11 @@ class _XlsxDialog(QDialog):
             self.map_cbs.append(cb)
         wrap = QWidget()
         wrap.setLayout(grid)
-        v.addWidget(wrap)
+        mapping_scroll = QScrollArea()
+        mapping_scroll.setWidgetResizable(True)
+        mapping_scroll.setMaximumHeight(180)
+        mapping_scroll.setWidget(wrap)
+        v.addWidget(mapping_scroll)
 
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["音频文件", "匹配到", "匹配分", "状态"])
@@ -197,10 +201,12 @@ class _XlsxDialog(QDialog):
 
         row2 = QHBoxLayout()
         self.info = QLabel("")
-        self.info.setStyleSheet("color:#666;")
+        self.info.setProperty("role", "muted")
         row2.addWidget(self.info, 1)
         apply_btn = QPushButton("填充匹配文件")
-        apply_btn.setStyleSheet("background:#2e7d32;color:white;padding:5px 18px;")
+        apply_btn.setProperty("variant", "primary")
+        self.apply_btn = apply_btn
+        self.apply_btn.setEnabled(False)
         apply_btn.clicked.connect(self._apply)
         row2.addWidget(apply_btn)
         cancel = QPushButton("取消")
@@ -209,77 +215,92 @@ class _XlsxDialog(QDialog):
         v.addLayout(row2)
         self._rematch()
 
-    def _mapping(self) -> dict[str, int]:
-        out: dict[str, int] = {}
-        for c, cb in enumerate(self.map_cbs):
-            key = cb.currentData()
-            if key and key not in out:
-                out[key] = c
-        return out
+    def _finish(self, *_args):
+        self._closed = True
+        self._cancel.set()
 
-    def _row_vals(self, r: int, mapping: dict[str, int]) -> dict:
-        return {k: self.rows[r][c] for k, c in mapping.items()
-                if c < len(self.rows[r])}
+    def _payload(self):
+        from toolbox.music_tag_operations import FIELDS
+        return {"matrix": {"headers": self.headers, "rows": self.rows},
+                "mapping": [cb.currentData() or "" for cb in self.map_cbs],
+                "rows": [{"id": str(id(row)), "filename": os.path.basename(row["path"]),
+                    "fields": {key: str((row.get("tags") or {}).get(key) or "") for key in FIELDS}}
+                    for row in self.page_rows]}
 
-    def _matches(self) -> list[int]:
-        mapping = self._mapping()
-        out = []
-        for pr in self.page_rows:
-            best_i, best_s = -1, 0
-            for r in range(len(self.rows)):
-                s = xlsx_match_score(pr, self._row_vals(r, mapping))
-                if s > best_s:
-                    best_i, best_s = r, s
-            out.append(best_i if best_s >= XLSX_MATCH_MIN else -1)
-        return out
+    def _signature(self, payload):
+        # A display sort may reorder rows; bind the original objects and values.
+        value = dict(payload, rows=sorted(payload["rows"], key=lambda row: row["id"]))
+        return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
     def _rematch(self):
-        matches = self._matches()
-        self.table.setRowCount(0)
-        for i, m in enumerate(matches):
-            self.table.insertRow(i)
-            pr = self.page_rows[i]
-            self.table.setItem(i, 0, QTableWidgetItem(os.path.basename(pr["path"])))
-            if m < 0:
-                self.table.setItem(i, 1, QTableWidgetItem("—"))
-                self.table.setItem(i, 2, QTableWidgetItem(""))
-                self.table.setItem(i, 3, QTableWidgetItem("未匹配"))
-            else:
-                vals = self._row_vals(m, self._mapping())
-                desc = " - ".join(x for x in (vals.get("title", ""),
-                                              vals.get("artist", "")) if x) or \
-                    vals.get("filename", "")
-                self.table.setItem(i, 1, QTableWidgetItem(desc))
-                self.table.setItem(i, 2, QTableWidgetItem(
-                    f"{xlsx_match_score(pr, vals):.0f}"))
-                self.table.setItem(i, 3, QTableWidgetItem("待填充"))
-        self._sorter.attach(self.page_rows).reapply()
-        n = sum(1 for m in matches if m >= 0)
-        if not self._mapping().get("title") and not self._mapping().get("filename"):
-            self.info.setText("请先把某一列映射为「文件名」或「标题」用于匹配")
-        else:
-            self.info.setText(f"匹配 {n}/{len(self.page_rows)} 个文件 · "
-                              f"表格 {len(self.rows)} 行 · 仅写入非空单元格")
+        if not hasattr(self, "apply_btn") or self._closed:
+            return
+        self._snapshot = None
+        self.apply_btn.setEnabled(False)
+        if self._running:
+            self._pending = True
+            self._cancel.set()
+            return
+        payload = self._payload()
+        signature = self._signature(payload)
+        self._running = True
+        self.progress.show()
+        self._pending = False
+        self._cancel = threading.Event()
+        cancel = self._cancel
+        self.info.setText("正在匹配；仅生成草稿，关闭可取消")
+        def job():
+            from toolbox.music_tag_workflow import preview_matrix_owned
+            return preview_matrix_owned(payload, is_cancelled=cancel.is_set)
+        def done(result, error):
+            self._running = False
+            self.progress.hide()
+            if self._closed:
+                return
+            if self._pending:
+                self._rematch()
+                return
+            if error:
+                self.info.setText("匹配失败：" + error)
+                return
+            if self._signature(self._payload()) != signature:
+                self.info.setText("文件或映射已变化，请调整映射后重新预览")
+                return
+            matches = {entry["id"]: entry for entry in result["rows"]}
+            self.table.setRowCount(0)
+            for index, row in enumerate(self.page_rows):
+                match = matches[str(id(row))]
+                self.table.insertRow(index)
+                values = (os.path.basename(row["path"]),
+                    f"表格数据行 {match['source_row']-1}" if match["matched"] else "—",
+                    f"{match['score']:.0f}" if match["matched"] else "",
+                    "待填充" if match["matched"] else "未匹配")
+                for column, value in enumerate(values):
+                    self.table.setItem(index, column, QTableWidgetItem(value))
+            self._sorter.attach(self.page_rows).reapply()
+            self._snapshot = (signature, matches)
+            count = sum(entry["matched"] for entry in result["rows"])
+            self.info.setText(f"匹配 {count}/{len(self.page_rows)} 个文件 · 表格 {len(self.rows)} 行 · 仅填非空草稿")
+            self.apply_btn.setEnabled(bool(count))
+        run_bg(job, done, owner=self)
 
     def _apply(self):
-        mapping = self._mapping()
-        matches = self._matches()
-        n = 0
-        for i, m in enumerate(matches):
-            if m < 0:
-                continue
-            vals = self._row_vals(m, mapping)
-            pr = self.page_rows[i]
-            for k, val in vals.items():
-                if k != "filename" and val:
-                    pr["tags"][k] = val
-            pr["dirty"] = True
-            n += 1
-        if not n:
-            QMessageBox.information(self, "表格匹配", "当前映射下没有任何文件匹配成功，可调整列映射后重试")
+        if self._running or self._snapshot is None:
             return
-        self.applied = n
-        self.accept()
+        signature, matches = self._snapshot
+        if self._signature(self._payload()) != signature:
+            self._snapshot = None
+            self.apply_btn.setEnabled(False)
+            self.info.setText("文件或映射已变化，请重新预览")
+            return
+        for row in self.page_rows:
+            match = matches[str(id(row))]
+            if match["matched"]:
+                row["tags"].update(match["patch"])
+                row["dirty"] = True
+                self.applied += 1
+        if self.applied:
+            self.accept()
 
 
 # ==================== 页面 ====================
@@ -572,7 +593,8 @@ class MusicTagPage(BasePage):
             cols = self._settings.setdefault("columns", {})
             for key, cb in checks.items():
                 cols[key] = cb.isChecked()
-            _save_settings(self._settings)
+            if not _save_settings(self._settings):
+                self.app.toast("列设置未保存，请重新打开页面后核对", "warning")
             self._apply_column_visibility()
             dlg.accept()
 
@@ -1452,7 +1474,8 @@ class MusicTagPage(BasePage):
         dlg = AutoMatchDialog(self, [self._rows[i] for i in rows], self._settings)
         dlg.exec()
         self._settings.update(dlg.current_settings())
-        _save_settings(self._settings)
+        if not _save_settings(self._settings):
+            self.app.toast("匹配设置未保存，请重新打开页面后核对", "warning")
         for index, update in dlg.updated_rows:
             if index < 0 or index >= len(rows):
                 continue
@@ -1684,33 +1707,22 @@ class MusicTagPage(BasePage):
 
     # ==================== 表格 / 搜索 / 修复 ====================
     def _xlsx_import(self):
+        previous = getattr(self, "_xlsx_dialog", None)
+        if previous is not None and previous.isVisible():
+            previous.raise_()
+            previous.activateWindow()
+            return
         if not self._rows:
             self.app.toast("请先添加音频文件，再导入表格匹配", "warning")
             return
         f, _ = QFileDialog.getOpenFileName(self, "选择 XLSX 表格", "",
-                                           "表格 (*.xlsx *.xlsm)")
+                                           "表格 (*.xlsx)")
         if not f:
             return
 
         def job():
-            from openpyxl import load_workbook
-            wb = load_workbook(f, read_only=True, data_only=True)
-            try:
-                ws = wb.active
-                matrix = [[cell_str(c) for c in row]
-                          for row in ws.iter_rows(values_only=True)]
-            finally:
-                wb.close()
-            while matrix and not any(matrix[0]):
-                matrix.pop(0)
-            if not matrix:
-                raise ValueError("表格为空")
-            headers = matrix[0]
-            data = [(r + [""] * max(0, len(headers) - len(r)))[:len(headers)]
-                    for r in matrix[1:] if any(r)]
-            if not data:
-                raise ValueError("表格没有数据行")
-            return headers, data
+            from toolbox.music_tag_workflow import read_xlsx_owned
+            return read_xlsx_owned(f)
 
         def done(res, err):
             if err:
@@ -1718,14 +1730,20 @@ class MusicTagPage(BasePage):
                 return
             headers, data = res
             dlg = _XlsxDialog(self, headers, data, self._rows)
-            if dlg.exec() != QDialog.DialogCode.Accepted or not dlg.applied:
-                return
-            for i in range(len(self._rows)):
-                self._mark_row(i)
-            if self._edit_targets:
-                self._fill_form(self._rows[self._edit_targets[0]])
-            self._update_status()
-            self.app.toast(f"已按表格填充 {dlg.applied} 个文件（记得保存）", "success")
+            self._xlsx_dialog = dlg
+            def finished(code):
+                if code != QDialog.DialogCode.Accepted or not dlg.applied:
+                    return
+                for i in range(len(self._rows)):
+                    self._mark_row(i)
+                if self._edit_targets:
+                    self._fill_form(self._rows[self._edit_targets[0]])
+                self._update_status()
+                self.app.toast(f"已按表格填充 {dlg.applied} 个文件（记得保存）", "success")
+            dlg.finished.connect(finished)
+            dlg.setWindowFlag(Qt.Window, True)
+            dlg.setModal(False)
+            dlg.show()
 
         run_bg(job, done)
 
@@ -1749,21 +1767,38 @@ class MusicTagPage(BasePage):
         self.app.toast(f"已改名 {len(dlg.renamed)} 个文件", "success")
 
     def _find_replace(self):
+        previous = getattr(self, "_replace_dialog", None)
+        if previous is not None and previous.isVisible():
+            previous.raise_()
+            previous.activateWindow()
+            return
         rows = sorted({i.row() for i in self.table.selectionModel().selectedRows()})
         if not rows:
             self.app.toast("请先选中要查找替换的文件行", "warning")
             return
-        dlg = FindReplaceDialog(self, [self._rows[i] for i in rows])
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        for local_i, tags in dlg.result_updates.items():
-            i = rows[local_i]
-            self._rows[i]["tags"].update(tags)
-            self._rows[i]["dirty"] = True
-            self._refresh_row_cells(i)
-        if self._edit_targets:
-            self._fill_form(self._rows[self._edit_targets[0]])
-        self.app.toast(f"已修改 {len(dlg.result_updates)} 个文件（记得保存）", "success")
+        targets = [self._rows[i] for i in rows]
+        dlg = FindReplaceDialog(self, targets)
+        self._replace_dialog = dlg
+        def finished(code):
+            if code != QDialog.DialogCode.Accepted:
+                return
+            count = 0
+            for local_i, tags in dlg.result_updates.items():
+                target = targets[local_i]
+                index = next((i for i, row in enumerate(self._rows) if row is target), None)
+                if index is None:
+                    continue
+                target["tags"].update(tags)
+                target["dirty"] = True
+                self._refresh_row_cells(index)
+                count += 1
+            if self._edit_targets:
+                self._fill_form(self._rows[self._edit_targets[0]])
+            self.app.toast(f"已修改 {count} 个文件（记得保存）", "success")
+        dlg.finished.connect(finished)
+        dlg.setWindowFlag(Qt.Window, True)
+        dlg.setModal(False)
+        dlg.show()
 
     def _encoding_fix(self):
         rows = sorted({i.row() for i in self.table.selectionModel().selectedRows()})
@@ -1829,8 +1864,10 @@ class MusicTagPage(BasePage):
         dlg = TagSettingsDialog(self, dict(self._settings))
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self._settings.update(dlg.settings)
-            _save_settings(self._settings)
-            self.app.toast("设置已保存", "success")
+            if _save_settings(self._settings):
+                self.app.toast("设置已保存", "success")
+            else:
+                self.app.toast("设置未保存，请重新打开页面并核对后重试", "warning")
 
     # ==================== 列 / 排序 ====================
     def _row_menu(self, pos):
@@ -1867,14 +1904,16 @@ class MusicTagPage(BasePage):
     def _toggle_column(self, key: str, visible: bool):
         cols = self._settings.setdefault("columns", {})
         cols[key] = bool(visible)
-        _save_settings(self._settings)
+        if not _save_settings(self._settings):
+            self.app.toast("列设置未保存，请重新打开页面后核对", "warning")
         self._apply_column_visibility()
 
     def _toggle_all_columns(self, visible: bool):
         cols = self._settings.setdefault("columns", {})
         for key, _label, _width in COLUMNS:
             cols[key] = bool(visible)
-        _save_settings(self._settings)
+        if not _save_settings(self._settings):
+            self.app.toast("列设置未保存，请重新打开页面后核对", "warning")
         self._apply_column_visibility()
 
     def _apply_column_visibility(self):
