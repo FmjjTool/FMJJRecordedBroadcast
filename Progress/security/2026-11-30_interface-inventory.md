@@ -645,3 +645,14 @@ I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为�
 - 另补已提交main71ae325c的11源兼容：原runtime51/51、557断言＋parent8/8、116断言；component_trust74eb955d…，总回执5b5b8baf57b8e43f4f88cc0a9200e9c33444020eedf2e1ce8f0029e5bb588b28。仅59案子矩阵，不改旧稳定组合/历史failed/桥合同。
 - 连续批15:40:43北京时间直连fetch成功，HEAD20621bfe、origin/main/基线733dc293，本地56/远端0，exit1非失败。后续main/WIP/index及netdisk指南并行提交保留，仅新owner＋三报告本节4路径本地提交；task仍[ ]。无push/安装/构建/发布、真实数据/用户实例/native/Qt/7z/网络，证据留_smoking不清理，历史留存例外保留。
 - 仍缺encoder worker/broker、volume-group owner及精确卷组reader/验证/发布；7z/volume/split继续拒绝。发布者/完整DLL、硬抢占/OS额度/未知Popen创建、ZIP非原子/partial、两次旧native首错与既列真实平台/完整各端/构建/其它OS仍open，不能关闭整组。
+
+## SEC-13 现行补齐：有界编码器帧协议与父端 broker（2026-12-03）
+
+详见[本批专项](SEC-13_2026-12-01.md#2026-12-03-现行补齐有界编码器帧协议与父端-broker)。仅新增archive_encoder_protocol/broker两份L5，未接worker/transport/7z/分卷/发布，SEC-13仍[ ]。
+
+- 48字节固定帧、exact类型/长度/代次/严格seq/stream1；固定数字回执，FAIL无reply。feed64KiB/pending65584，wire256GiB/100万frames/400万feeds/1800秒合作上限；FINISH＋end_input仅协议完成，不是业务成功。
+- token先占/重入撤销，独立Event跨线程abort不抢先close，在途IO和合并feed前缀可partial。五data操作最后broker callback后output.check，真实预算/identity成本收费；已知拒绝健康收尾，unknown沿c56/global强保留。
+- 三真实RED为FAIL codec ACK、finished提前可见、postcallback公开close后仍ACK。同205为203→205通过；同208为205→206→208通过。最终211/211、3490断言、0harness error/drift=[]，新增三案仅GREEN；writer79/79、688断言重叠不相加。首轮错误oracle与全部旧证据保留。
+- 双源fc3c4c1d…/c3cb3a3f…；独测总回执f3cc5ca87b7f2064a1cb4ca9b140dbb9f71e6633d5f9ebdf4275cd5e0faa9d1c，writer manifest401187d0…，静态review756e91a3…（审查者未跑测试）。根source_acceptance_v1.json 15e761796aa60f70bfdc2ed6bc426ffa375cf5912d0c6f347b57e36b30bba8d3冻结9源AST/无导入compile/副本与1684证据，无漂移；package init未执行/无系统audit hook，不外推native/whole-main。
+- 16:46:54北京时间直连fetch成功，当时main898978d9、origin/main/基线733dc293、本地63/远端0；后续main/WIP/index保留。仅两新源＋三报告本节5路径本地提交，task仍[ ]。无push/安装/构建/发布/真实数据/用户实例操作，证据_smoking保留；两次报告工具错误在写入前终止。
+- 仍缺可信worker/transport/输入/ABI、volume-group/精确卷验证发布、完整DLL/发布者认证、硬抢占/OS额度/未知Popen证明与既列真实平台/完整各端/其它OS验收。旧failed/idle、ZIP非原子partial和旧native首错不改标。
