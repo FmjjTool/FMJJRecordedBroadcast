@@ -413,7 +413,7 @@ class AccountConfigOperations:
                 'plan_ttl_seconds': _PLAN_SECONDS, 'single_use': True,
                 'search': bool(self._adapter), 'auto_name': bool(self._adapter),
                 'live_room_parse': True,
-                'search_platforms': ['netease', 'qq'] if self._adapter else [],
+                'search_platforms': ['netease', 'qq', 'kuwo'] if self._adapter else [],
                 'auto_name_platforms': ['bilibili', 'netease'] if self._adapter else []}
 
     def parse_live_room(self, payload):

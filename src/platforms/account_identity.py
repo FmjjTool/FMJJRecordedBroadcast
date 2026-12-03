@@ -1,6 +1,6 @@
 """L4 bounded guest-only account identity lookup; never reads authentication.
 
-Only the existing NetEase/QQ search and Bili/NetEase name contracts are used.
+Only existing NetEase/QQ/Kuwo search and Bili/NetEase name contracts are used.
 No browser fallback, redirect, retry, credential jar or response persistence.
 """
 from __future__ import annotations
@@ -15,8 +15,13 @@ from music import complete_transport as transport
 
 _REFERERS = {'music.163.com': 'https://music.163.com/',
              'c.y.qq.com': 'https://y.qq.com/',
+             'www.kuwo.cn': 'https://www.kuwo.cn/',
              'api.bilibili.com': 'https://www.bilibili.com/'}
 _SLOTS = threading.BoundedSemaphore(2)
+_KUWO_SEARCH = '/search/searchMusicBykeyWord'
+_KUWO_FIXED = {'vipver': 1, 'client': 'kt', 'ft': 'music', 'cluster': 0,
+               'strategy': 2012, 'encoding': 'utf8', 'rformat': 'json',
+               'mobi': 1, 'issubtitle': 1, 'show_copyright_off': 1}
 
 
 def _text(value, maximum=120):
@@ -65,6 +70,14 @@ def target(host, path, params):
                  and type(params['type']) is int and params['type'] == 1)
     elif host == 'api.bilibili.com' and path == '/x/web-interface/card':
         valid = set(params) == {'mid'} and bool(_number(params['mid']))
+    elif host == 'www.kuwo.cn' and path == _KUWO_SEARCH:
+        # The existing metadata allowlist owns the full fixed HTTPS contract.
+        # Account lookup is narrower: one page of ten song-derived candidates.
+        valid = (type(params.get('pn')) is int and params['pn'] == 0
+                 and type(params.get('rn')) is int and params['rn'] == 10
+                 and bool(_text(params.get('all'))))
+        if valid:
+            transport.target('GET', 'https://www.kuwo.cn' + _KUWO_SEARCH, params=params)
     if not valid or host not in _REFERERS:
         raise ValueError('账号查询目标不在受控范围')
     return path + ('?' + urlencode(params) if params else '')
@@ -74,6 +87,10 @@ class GuestWire:
     """Reuse the metadata transport's pinned socket/TLS/response primitives."""
     def request(self, host, path, params, budget):
         path = target(host, path, params)
+        if host == 'www.kuwo.cn':
+            # Public request rechecks its allowlist and charges exactly once.
+            return transport.Client().request('GET', 'https://www.kuwo.cn' + _KUWO_SEARCH,
+                                              params=params, budget=budget)
         budget.charge(request=True)
         # Known metadata hosts use the original, unmodified audited exchange.
         if host in ('music.163.com', 'c.y.qq.com'):
@@ -147,7 +164,7 @@ class AccountIdentityAdapter:
     def search(self, platform, query):
         try:
             _text(query)
-            if platform not in ('netease', 'qq'):
+            if platform not in ('netease', 'qq', 'kuwo'):
                 return {'ok': False, 'status': 'unsupported', 'results': [], 'message': '此平台暂不支持安全搜索'}
             if not _SLOTS.acquire(blocking=False):
                 return {'ok': False, 'status': 'busy', 'results': [], 'message': '账号查询繁忙，请稍后重试'}
@@ -172,7 +189,7 @@ class AccountIdentityAdapter:
                                 rows.append({'name': name, 'url': url, 'platform': platform,
                                              'kind': 'artist' if kind == 100 else 'user'})
                                 seen.add(url)
-                else:
+                elif platform == 'qq':
                     value = self._json('c.y.qq.com', '/soso/fcgi-bin/client_search_cp',
                         {'w': query, 'format': 'json', 'p': 1, 'n': 10, 'type': 1}, budget)
                     if value.get('code') != 0:
@@ -192,7 +209,27 @@ class AccountIdentityAdapter:
                                 rows.append({'name': name, 'url': 'https://y.qq.com/n/ryqq/singer/' + mid,
                                              'platform': platform, 'kind': 'singer'})
                                 seen.add(mid)
-                return {'ok': True, 'status': 'complete', 'results': rows[:20], 'message': '公开账号查询完成'}
+                else:
+                    value = self._json('www.kuwo.cn', _KUWO_SEARCH,
+                        dict(_KUWO_FIXED, pn=0, rn=10, all=_text(query)), budget)
+                    source = value.get('abslist')
+                    if type(source) is not list or len(source) > 10:
+                        raise ValueError
+                    identities = {}
+                    for item in source:
+                        if type(item) is not dict:
+                            raise ValueError
+                        pid, name = _number(item.get('ARTISTID')), _text(item.get('ARTIST'))
+                        name.encode('utf-8')
+                        if pid in identities and identities[pid] != name:
+                            raise ValueError
+                        if pid not in identities:
+                            identities[pid] = name
+                            rows.append({'name': name, 'url': 'https://www.kuwo.cn/singer_detail/' + pid,
+                                         'platform': platform, 'kind': 'singer'})
+                message = ('已从歌曲匹配结果提取歌手候选，可能不完整'
+                           if platform == 'kuwo' else '公开账号查询完成')
+                return {'ok': True, 'status': 'complete', 'results': rows[:20], 'message': message}
             finally:
                 _SLOTS.release()
         except transport.MetadataHTTPError as error:

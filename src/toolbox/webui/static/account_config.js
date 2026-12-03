@@ -710,6 +710,9 @@
       if (caps.search) {
         var platform = h('select', { 'aria-label': '账号搜索平台', disabled: locked(), onchange: function (event) { platformValue = event.target.value; state.lookupSeq += 1; results.replaceChildren(); } },
           h('option', { value: 'netease', text: '网易云音乐' }), h('option', { value: 'qq', text: 'QQ 音乐' }));
+        if (Array.isArray(caps.search_platforms) && caps.search_platforms.indexOf('kuwo') >= 0) {
+          platform.appendChild(h('option', { value: 'kuwo', text: '酷我音乐（歌手候选）' }));
+        }
         var query = textInput('ac-lookup-query', '', function (value) { queryValue = value; state.lookupSeq += 1; results.replaceChildren(); }, { placeholder: '搜索公开账号名称' });
         card.append(h('div', { class: 'ac-list-toolbar' }, query, platform), button('搜索公开账号', async function (event) {
           if (locked() || !queryValue.trim()) return;
@@ -719,7 +722,14 @@
             var result = await deps.post(base + 'search', { query: queryValue.trim(), platform: platformValue });
             if (!current(sequence) || queryValue !== originalQuery || platformValue !== originalPlatform || draft.url !== originalUrl || draft.name !== originalName) return;
             if (!result || result.ok !== true || !Array.isArray(result.results) || result.results.length > 20) { status.textContent = safeReason({ message: result && result.message || '搜索结果无法核实' }); return; }
-            status.textContent = result.results.length ? '选择一个结果填入草稿；不会自动保存。' : '没有匹配账号，可修改关键词后重试。';
+            if (originalPlatform === 'kuwo') {
+              var seenSingers = {};
+              if (result.status !== 'complete' || result.results.length > 10 || result.results.some(function (row) {
+                if (!row || row.platform !== 'kuwo' || row.kind !== 'singer' || typeof row.name !== 'string' || !row.name.trim() || row.name.length > 120 || /[\x00-\x1f\x7f|\u0085\u2028\u2029]/.test(row.name) || typeof row.url !== 'string' || !/^https:\/\/www\.kuwo\.cn\/singer_detail\/[1-9][0-9]{0,19}$/.test(row.url) || seenSingers[row.url]) return true;
+                seenSingers[row.url] = true; return false;
+              })) { status.textContent = '歌手候选无法核实，请修改关键词后重试。'; return; }
+              status.textContent = result.results.length ? '酷我歌曲匹配的歌手候选可能不完整；选择后填入草稿，不会自动保存。' : '没有歌曲匹配的歌手候选，可修改关键词后重试。';
+            } else status.textContent = result.results.length ? '选择一个结果填入草稿；不会自动保存。' : '没有匹配账号，可修改关键词后重试。';
             result.results.forEach(function (row) {
               if (!row || typeof row.name !== 'string' || typeof row.url !== 'string' || row.name.length > 120 || row.url.length > 2048 || !/^https:\/\//.test(row.url)) return;
               results.appendChild(button(row.name + ' · ' + row.url, function () {
