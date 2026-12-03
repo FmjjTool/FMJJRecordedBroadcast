@@ -46,6 +46,37 @@ class DownloadCancelled(Exception):
         self.result = result or {}
 
 
+class _CancelSignal:
+    """Expose the job's cancellation predicate using the media engine contract."""
+
+    def __init__(self, predicate):
+        self._predicate = predicate
+
+    def is_set(self) -> bool:
+        try:
+            return bool(self._predicate())
+        except Exception:
+            # A failed cancellation check must stop further downloads.
+            return True
+
+
+_SAFE_DOWNLOAD_ERRORS = {
+    "条目不在已获取数据目录内",
+    "条目文件不存在或已被移动",
+    "条目文件格式不正确",
+    "已标记不可下载；如需下载请先解除标记",
+    "此条目无可下载媒体（无图片且无视频源）",
+}
+
+
+def _public_download_error(exc: Exception) -> str:
+    """Keep controlled validation errors; never reflect transport exception text."""
+    message = str(exc)
+    if isinstance(exc, ValueError) and message in _SAFE_DOWNLOAD_ERRORS:
+        return message
+    return "下载失败，请检查条目来源后重试"
+
+
 def _raw_has_video(raw) -> bool:
     if not isinstance(raw, dict):
         return False
@@ -96,10 +127,19 @@ def download_entries(paths, quality: str = "最高画质", on_progress=None,
     """批量下载条目媒体（对齐桌面 `_download_for_item` 路由）。"""
     from media_downloader import _is_direct_media_url
 
-    raw_paths = [str(item or "").strip() for item in (paths or [])]
-    raw_paths = [item for item in raw_paths if item][:_MAX_TASK_ITEMS]
-    if not raw_paths:
+    if not isinstance(paths, (list, tuple)):
+        raise ValueError("下载条目列表格式不正确")
+    if not paths:
         raise ValueError("请选择要下载的条目")
+    if len(paths) > _MAX_TASK_ITEMS:
+        raise ValueError(f"单次最多下载 {_MAX_TASK_ITEMS} 个条目")
+    if (any(not isinstance(item, str) or not item or not item.strip()
+            or len(item) > 4096 for item in paths)):
+        raise ValueError("下载条目路径格式不正确")
+    if is_cancelled is not None and not callable(is_cancelled):
+        raise ValueError("取消状态无效")
+    raw_paths = list(paths)
+    cancel_event = _CancelSignal(is_cancelled) if is_cancelled is not None else None
     if quality not in _QUALITY_LABELS:
         quality = "最高画质"
     query = query or _default_query()
@@ -108,7 +148,7 @@ def download_entries(paths, quality: str = "最高画质", on_progress=None,
     ok = 0
     flagged = _flagged_no_dl()
     for index, rel in enumerate(raw_paths, 1):
-        if is_cancelled and is_cancelled():
+        if cancel_event is not None and cancel_event.is_set():
             raise DownloadCancelled("任务已取消", _download_result(results, ok, True))
         title = rel
         try:
@@ -118,17 +158,35 @@ def download_entries(paths, quality: str = "最高画质", on_progress=None,
                 results.append({"file": rel, "title": title, "ok": False,
                                 "error": "已标记不可下载；如需下载请先解除标记"})
             else:
-                stats = _download_one(entry, quality, _is_direct_media_url)
+                stats = _download_one(entry, quality, _is_direct_media_url,
+                                      cancel_event=cancel_event)
+                item_cancelled = bool(stats.pop("cancelled", False))
                 output_paths = stats.pop("paths", [])
+                if not output_paths:
+                    if item_cancelled or (cancel_event is not None and cancel_event.is_set()):
+                        results.append({"file": rel, "title": title, "ok": False,
+                                        "cancelled": True,
+                                        "error": "任务已取消"})
+                        raise DownloadCancelled(
+                            "任务已取消", _download_result(results, ok, True))
+                    raise ValueError("下载未生成可用文件")
                 public_paths = _remember_download(root, rel, entry, output_paths, query)
+                if not public_paths:
+                    raise ValueError("下载未生成可用文件")
                 results.append({"file": rel, "title": title, "ok": True,
                                 **stats, "paths": public_paths})
                 ok += 1
+                if item_cancelled or (cancel_event is not None and cancel_event.is_set()):
+                    raise DownloadCancelled(
+                        "任务已取消", _download_result(results, ok, True))
         except DownloadCancelled:
             raise DownloadCancelled("任务已取消", _download_result(results, ok, True))
         except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                raise DownloadCancelled(
+                    "任务已取消", _download_result(results, ok, True)) from None
             results.append({"file": rel, "title": title, "ok": False,
-                            "error": str(exc).replace(str(root), "导出目录")[:300]})
+                            "error": _public_download_error(exc)})
         if on_progress:
             on_progress(index, len(raw_paths), title)
     return _download_result(results, ok)
@@ -142,9 +200,8 @@ def _download_result(results: list[dict], ok: int, cancelled: bool = False) -> d
             "failed": len(results) - ok}
 
 
-def _download_one(entry: dict, quality: str, is_direct) -> dict:
+def _download_one(entry: dict, quality: str, is_direct, *, cancel_event=None) -> dict:
     """单条目路由下载：B站 / 视频 / 图片（对齐桌面三条通道）。"""
-    cancel = None
     platform = entry.get("platform", "")
     if platform == "bilibili":
         dtype = dynamic_type(entry)
@@ -158,10 +215,13 @@ def _download_one(entry: dict, quality: str, is_direct) -> dict:
             path = download_video(
                 entry, qn=quality_to_qn(quality),
                 cookie=get_cookie("bilibili") or "",
-                out_dir=str(get_export_subdir("video_data")))
+                out_dir=str(get_export_subdir("video_data")),
+                cancel_event=cancel_event)
             return {"kind": "video", "videos": 1, "path": os.path.basename(path),
-                    "paths": [(path, "视频")]}
-        return _download_images(entry)
+                    "paths": [(path, "视频")],
+                    "cancelled": bool(cancel_event is not None
+                                      and cancel_event.is_set())}
+        return _download_images(entry, cancel_event=cancel_event)
 
     has_video = is_direct(entry.get("video_url") or "")
     if not has_video and platform == "xiaohongshu":
@@ -176,16 +236,17 @@ def _download_one(entry: dict, quality: str, is_direct) -> dict:
             raw_data=entry.get("raw_data"), quality=quality)
         stats = download_item_media(
             entry, resolved, base_dir=str(get_export_subdir("video_data")),
-            threads=4, cancel_event=cancel)
+            threads=4, cancel_event=cancel_event)
         return {"kind": "video",
                 "videos": int(stats.get("videos", 0) or 0),
                 "skipped": int(stats.get("skipped", 0) or 0),
                 "covers": int(stats.get("covers", 0) or 0),
-                "paths": stats.get("paths") or []}
-    return _download_images(entry)
+                "paths": stats.get("paths") or [],
+                "cancelled": bool(stats.get("cancelled"))}
+    return _download_images(entry, cancel_event=cancel_event)
 
 
-def _download_images(entry: dict) -> dict:
+def _download_images(entry: dict, *, cancel_event=None) -> dict:
     pics, lives = extract_pic_urls(entry)
     cover = entry.get("cover_url", "")
     if cover and cover not in pics:
@@ -196,13 +257,14 @@ def _download_images(entry: dict) -> dict:
     stats = download_item_images(
         entry, pics=pics, lives=lives, cover=cover,
         base_dir=str(get_export_subdir("video_data")), threads=4,
-        skip_existing=True) or {}
+        cancel_event=cancel_event, skip_existing=True) or {}
     return {"kind": "images",
             "images": int(stats.get("images", 0) or 0),
             "covers": int(stats.get("covers", 0) or 0),
             "live": int(stats.get("live", 0) or 0),
             "skipped": int(stats.get("skipped", 0) or 0),
-            "paths": stats.get("paths") or []}
+            "paths": stats.get("paths") or [],
+            "cancelled": bool(stats.get("cancelled"))}
 
 # ==================== 媒体完整度（P1.2，只读） ====================
 

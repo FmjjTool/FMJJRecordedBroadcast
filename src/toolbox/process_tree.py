@@ -8,6 +8,7 @@
 
 import ctypes
 from ctypes import wintypes
+import ntpath
 import os
 import subprocess
 import sys
@@ -43,6 +44,19 @@ def _kernel32():
 def _valid_handle(handle):
     return (type(handle) is int and 0 < handle
             < (1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1)
+
+
+def is_fully_qualified_windows_path(path):
+    """Accept only local drive-rooted paths; reject UNC and device namespaces."""
+    if not isinstance(path, str) or not path or "\x00" in path:
+        return False
+    try:
+        drive, tail = ntpath.splitdrive(path)
+        return (len(drive) == 2 and drive[0].isascii() and drive[0].isalpha()
+                and drive[1] == ":"
+                and tail.startswith(("\\", "/")) and ntpath.isabs(path))
+    except (TypeError, ValueError):
+        return False
 
 
 def create_kill_job():
@@ -175,6 +189,19 @@ class _SuspendedProcess:
         process_closed = self._close_handle("_handle")
         return thread_closed and process_closed
 
+    def has_open_handles(self):
+        return (_valid_handle(getattr(self, "_thread_handle", None))
+                or _valid_handle(getattr(self, "_handle", None)))
+
+    def release_exited_handles(self):
+        """Retry releasing native handles after the process has exited."""
+        try:
+            if self.poll() is None:
+                return False
+            return self._close_exited_handles()
+        except Exception:
+            return False
+
     def poll(self):
         if self.returncode is not None:
             self._close_exited_handles()
@@ -229,10 +256,10 @@ class _SuspendedProcess:
 
 def create_suspended_process(executable):
     """Create one exact-path executable suspended for pre-resume Job binding."""
-    if sys.platform != "win32":
-        return None
-    if (not isinstance(executable, str) or not executable
-            or "\x00" in executable or not os.path.isabs(executable)):
+    if (sys.platform != "win32"
+            or not is_fully_qualified_windows_path(executable)
+            or os.path.splitext(executable)[1].lower() not in (".exe", ".com")
+            or not os.path.isfile(executable)):
         return None
     info = _ProcessInformation()
     startup = _StartupInfo()

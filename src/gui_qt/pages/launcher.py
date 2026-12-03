@@ -30,7 +30,8 @@ from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
 from toolbox.process_tree import (
     assign_job, close_job, create_kill_job, create_suspended_process,
-    resume_suspended_process, terminate_job_preserving_handle,
+    is_fully_qualified_windows_path, resume_suspended_process,
+    terminate_job_preserving_handle,
 )
 
 CARD_SOFT_QSS = (
@@ -264,7 +265,8 @@ class LauncherPage(BasePage):
             return
         item = self.items[idx]
         path = item.get("path", "")
-        if not path:
+        if not isinstance(path, str) or not path:
+            self.app.toast("程序路径无效", "error")
             return
         linked = bool(item.get("linked", True))
         # 链接模式：http/https 链接直接跳浏览器（无进程树概念）
@@ -278,7 +280,7 @@ class LauncherPage(BasePage):
         if extension in (".bat", ".cmd"):
             self.app.toast("不支持启动批处理文件", "error")
             return
-        if not os.path.isabs(path):
+        if not is_fully_qualified_windows_path(path):
             self.app.toast("程序路径必须是绝对路径", "error")
             return
         if not os.path.isfile(path):
@@ -294,9 +296,13 @@ class LauncherPage(BasePage):
 
     def _launch_linked(self, path):
         """先挂入 KILL_ON_JOB_CLOSE Job，再恢复新建的暂停进程。"""
-        extension = os.path.splitext(path)[1].lower()
-        if extension not in (".exe", ".com") or not os.path.isabs(path):
+        if (not isinstance(path, str) or not path
+                or os.path.splitext(path)[1].lower() not in (".exe", ".com")
+                or not is_fully_qualified_windows_path(path)):
             self.app.toast("跟随进程树仅支持绝对路径 EXE / COM 文件", "error")
+            return
+        if not os.path.isfile(path):
+            self.app.toast("所选程序文件不存在", "error")
             return
 
         job = create_kill_job()
@@ -350,6 +356,27 @@ class LauncherPage(BasePage):
             return False
 
     @staticmethod
+    def _release_exited_proc_handles(proc):
+        """Retain ownership if native process handles could not be closed."""
+        release = getattr(proc, "release_exited_handles", None)
+        if not callable(release):
+            return True
+        try:
+            return bool(release())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _proc_has_open_handles(proc):
+        has_open_handles = getattr(proc, "has_open_handles", None)
+        if not callable(has_open_handles):
+            return False
+        try:
+            return bool(has_open_handles())
+        except Exception:
+            return True
+
+    @staticmethod
     def _stop_unassigned_process(proc):
         """Stop a suspended child that never entered a Job or was resumed."""
         try:
@@ -372,11 +399,14 @@ class LauncherPage(BasePage):
             record.job = None
             record.assigned = False
         elif not record.assigned and record.proc is not None:
-            if not self._stop_unassigned_process(record.proc):
+            if (not self._proc_exited(record.proc)
+                    and not self._stop_unassigned_process(record.proc)):
                 # The child remained suspended and unassigned; safely close the
                 # empty Job, but retain the process handle for another cleanup.
                 if record.job is not None and close_job(record.job):
                     record.job = None
+                return False
+            if not self._release_exited_proc_handles(record.proc):
                 return False
             record.proc = None
             if record.job is not None:
@@ -397,6 +427,8 @@ class LauncherPage(BasePage):
             # termination of that one process.
             if not self._stop_unassigned_process(record.proc):
                 return False
+        if not self._release_exited_proc_handles(record.proc):
+            return False
         record.proc = None
         return record.job is None
 
@@ -406,7 +438,8 @@ class LauncherPage(BasePage):
         # exited; poll failures remain owned and visible.
         self._linked = [record for record in self._linked
                         if record.job is not None or record.proc is None
-                        or not self._proc_exited(record.proc)]
+                        or not self._proc_exited(record.proc)
+                        or self._proc_has_open_handles(record.proc)]
         n = len(self._linked)
         self.linked_lbl.setText(f"已跟踪 {n} 个进程树/待清理项" if n else "")
         self.stop_all_btn.setEnabled(n > 0)

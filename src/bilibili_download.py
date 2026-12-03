@@ -15,6 +15,22 @@ import httpx
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36"
 PLAYURL_API = "https://api.bilibili.com/x/player/playurl"
 
+
+class DownloadCancelled(Exception):
+    """B站下载在安全边界检查时收到取消请求。"""
+
+
+def _check_cancel(cancel_check=None) -> None:
+    if cancel_check is None:
+        return
+    try:
+        cancelled = bool(cancel_check())
+    except Exception:
+        # A broken cancellation callback must fail closed before more IO.
+        cancelled = True
+    if cancelled:
+        raise DownloadCancelled("下载任务已取消")
+
 # 画质描述兜底（优先用 API 返回的 accept_description）
 QUALITY_DESC = {
     127: "8K 超高清", 126: "杜比视界", 125: "HDR 真彩",
@@ -88,29 +104,36 @@ def _pick_audio_stream(audio_list):
 
 def _download_to_file(url: str, path: str, headers: dict, progress_cb=None,
                       backup_urls: list | None = None, threads: int = 1,
-                      seg_progress_cb=None) -> str:
+                      seg_progress_cb=None, cancel_check=None) -> str:
     """下载到文件，返回文件路径。主链接失败自动尝试 backupUrl 镜像。
 
     threads > 1 时主链接先尝试 IDM 风格分段并行下载（复用 media_downloader
     的分段核心）；远端不支持 Range / 分段失败则回退单流 + 镜像回退。
     """
+    _check_cancel(cancel_check)
     urls = [url] + (backup_urls or [])
     if threads > 1:
         from media_downloader import (
             SEG_MIN_CHUNK, SEG_MIN_FILE_SIZE, _download_ranged, _probe_range)
         try:
             total, rng_ok, _ct = _probe_range(urls[0], headers)
+            _check_cancel(cancel_check)
             if (rng_ok and total and total >= SEG_MIN_FILE_SIZE
                     and total // threads >= SEG_MIN_CHUNK):
                 _fp, ok = _download_ranged(urls[0], path, headers, threads,
                                            total, progress_cb=progress_cb,
-                                           seg_progress_cb=seg_progress_cb)
+                                           seg_progress_cb=seg_progress_cb,
+                                           cancel_check=cancel_check)
+                _check_cancel(cancel_check)
                 if ok:
                     return path
+        except DownloadCancelled:
+            raise
         except Exception:
             pass  # 分段失败 → 回退单流（含镜像回退）
     last_err = None
     for i, u in enumerate(urls):
+        _check_cancel(cancel_check)
         try:
             with httpx.Client(headers=headers, timeout=60, follow_redirects=True) as client:
                 with client.stream("GET", u) as resp:
@@ -119,11 +142,15 @@ def _download_to_file(url: str, path: str, headers: dict, progress_cb=None,
                     done = 0
                     with open(path, "wb") as f:
                         for chunk in resp.iter_bytes(chunk_size=65536):
+                            _check_cancel(cancel_check)
                             f.write(chunk)
                             done += len(chunk)
                             if progress_cb:
                                 progress_cb(done, total)
+                    _check_cancel(cancel_check)
                     return path
+        except DownloadCancelled:
+            raise
         except Exception as e:
             last_err = e
             if i < len(urls) - 1:
@@ -157,15 +184,18 @@ def download_bilibili_by_bvid(
     publish_time: str = "",
     threads: int = 1,
     seg_progress_cb=None,
+    cancel_check=None,
 ) -> str:
     """便捷入口：根据 bvid/av 号下载（内部自动拿 cid）。quality=None 表示最高画质。
 
     threads > 1 时视频流 / 音频流走 IDM 风格分段并行下载（复用 media_downloader）。
     """
+    _check_cancel(cancel_check)
     cid, bvid = get_cid(video_id, cookie)
+    _check_cancel(cancel_check)
     return download_bilibili_video(bvid, cid, quality, cookie, out_dir, title,
                                    progress_cb, author, publish_time, threads,
-                                   seg_progress_cb)
+                                   seg_progress_cb, cancel_check=cancel_check)
 
 
 def _stream_urls(stream: dict) -> list:
@@ -198,6 +228,7 @@ def download_bilibili_video(
     publish_time: str = "",
     threads: int = 1,
     seg_progress_cb=None,
+    cancel_check=None,
 ) -> str:
     """下载 B站视频（视频流 + 音频流 ffmpeg 合并），返回输出文件路径。
 
@@ -205,7 +236,9 @@ def download_bilibili_video(
     author / publish_time: 用于组织目录与文件名（[平台][用户]{datetime}_{发布者}_{标题}.mp4）
     threads: >1 时视频/音频流分段并行下载（IDM 风格）
     """
+    _check_cancel(cancel_check)
     info = get_bilibili_play_info(bvid, cid, cookie)
+    _check_cancel(cancel_check)
     video_streams = info["video_streams"]
     audio_streams = info["audio_streams"]
     if not video_streams:
@@ -238,12 +271,15 @@ def download_bilibili_video(
         # 下载视频流（主链接 503/超时自动回退 backupUrl 镜像）
         vurls = _stream_urls(video)
         _download_to_file(vurls[0], video_tmp, headers, progress_cb, vurls[1:],
-                          threads=threads, seg_progress_cb=seg_progress_cb)
+                          threads=threads, seg_progress_cb=seg_progress_cb,
+                          cancel_check=cancel_check)
         # 下载音频流
         if audio and audio.get("baseUrl"):
             aurls = _stream_urls(audio)
             _download_to_file(aurls[0], audio_tmp, headers, progress_cb, aurls[1:],
-                              threads=threads, seg_progress_cb=seg_progress_cb)
+                              threads=threads, seg_progress_cb=seg_progress_cb,
+                              cancel_check=cancel_check)
+        _check_cancel(cancel_check)
         # ffmpeg 合并
         from toolbox.utils import find_ffmpeg_exe
         from toolbox.media_process import run_media
@@ -258,7 +294,9 @@ def download_bilibili_video(
             if audio and os.path.exists(audio_tmp):
                 cmd.extend(["-f", "mov", "-i", audio_tmp])
             cmd.extend(["-c", "copy", merged_tmp])
-            run_media(cmd, timeout=1800, max_output_bytes=1024 * 1024, check=True)
+            run_media(cmd, timeout=1800, max_output_bytes=1024 * 1024,
+                      check=True, cancel=cancel_check)
+            _check_cancel(cancel_check)
             if not os.path.isfile(merged_tmp) or os.path.getsize(merged_tmp) == 0:
                 raise RuntimeError("视频合并未生成有效输出，请检查媒体后重试")
             os.replace(merged_tmp, out_path)

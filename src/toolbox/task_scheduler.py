@@ -289,6 +289,139 @@ def _error(result: subprocess.CompletedProcess) -> str:
     return _COMMAND_ERROR
 
 
+def _capture_owned_tasks(names, *, deadline=None):
+    """Read the exact owned definitions before/after a scheduler mutation.
+
+    A missing, malformed, or unreadable result is represented as unknown.  The
+    caller must never infer that a failed command left a task untouched.
+    """
+    captured = {}
+    for name in names:
+        try:
+            value = native_snapshot(name, deadline=deadline)
+            if (type(value) is not dict or value.get("name") != name
+                    or value.get("state") not in ("present", "absent")
+                    or value.get("state") == "present"
+                    and (type(value.get("definition")) is not str
+                         or not re.fullmatch(r"[0-9a-f]{64}", value["definition"]))):
+                raise ValueError
+            captured[name] = value
+        except Exception:
+            captured[name] = None
+    return captured
+
+
+def _same_snapshot(first, second) -> bool:
+    return (first is not None and second is not None
+            and (first.get("name"), first.get("state"), first.get("definition"))
+            == (second.get("name"), second.get("state"), second.get("definition")))
+
+
+def _task_receipt(names, before, after) -> tuple[str, bool, bool]:
+    """Return a fixed, credential-free receipt plus (changed, unknown)."""
+    values = []
+    changed = False
+    unknown = False
+    for name in names:
+        old, new = before.get(name), after.get(name)
+        if new is None:
+            state = "unknown"
+            unknown = True
+        elif old is None:
+            state = new["state"]
+            unknown = True
+        elif _same_snapshot(old, new):
+            state = "unchanged/" + new["state"]
+        else:
+            state = "changed/" + new["state"]
+            changed = True
+        values.append(name + "=" + state)
+    return "原生状态收据[" + "; ".join(values) + "]", changed, unknown
+
+
+def _apply_owned_schedule(create_specs, delete_names=()) -> tuple[bool, str]:
+    """Apply a bounded task plan and return post-checked evidence on failure.
+
+    Windows task definitions and the app config cannot share an atomic
+    transaction.  Do not attempt blind rollback: report the observed partial or
+    unknown state and let the caller keep configuration unchanged.
+    """
+    create_specs = tuple(create_specs)
+    delete_names = tuple(delete_names)
+    names = tuple(dict.fromkeys([name for name, _ in create_specs] + list(delete_names)))
+    deadline = time.monotonic() + 90
+    mutation_attempted = False
+    before = {name: None for name in names}
+    after = {name: None for name in names}
+    operation_failed = False
+    expected_present = {name for name, _ in create_specs}
+    expected_absent = set(delete_names)
+
+    try:
+        with operation_scope(deadline=deadline):
+            before = _capture_owned_tasks(names, deadline=deadline)
+            if any(value is None for value in before.values()):
+                receipt, _, _ = _task_receipt(names, before, before)
+                return False, "系统计划任务状态无法核实，未执行修改。" + receipt
+
+            # Stop at the first failed or unverifiable write.  Later tasks are
+            # left alone; successful earlier writes are reported, never blindly
+            # deleted or overwritten as an assumed rollback.
+            for name, args in create_specs:
+                current = _capture_owned_tasks((name,), deadline=deadline)[name]
+                if not _same_snapshot(before.get(name), current):
+                    operation_failed = True
+                    break
+                mutation_attempted = True
+                try:
+                    result = _run(args, deadline=deadline)
+                    check = _capture_owned_tasks((name,), deadline=deadline)[name]
+                    if result.returncode != 0 or check is None or check["state"] != "present":
+                        operation_failed = True
+                        break
+                except Exception:
+                    operation_failed = True
+                    break
+
+            if not operation_failed:
+                for name in delete_names:
+                    current = _capture_owned_tasks((name,), deadline=deadline)[name]
+                    if not _same_snapshot(before.get(name), current):
+                        operation_failed = True
+                        break
+                    mutation_attempted = True
+                    try:
+                        result = _run(["schtasks", "/Delete", "/TN", name, "/F"],
+                                      deadline=deadline)
+                        check = _capture_owned_tasks((name,), deadline=deadline)[name]
+                        if (result.returncode not in (0, _TASK_MISSING)
+                                or check is None or check["state"] != "absent"):
+                            operation_failed = True
+                            break
+                    except Exception:
+                        operation_failed = True
+                        break
+
+            after = _capture_owned_tasks(names, deadline=deadline)
+    except Exception:
+        operation_failed = True
+        if mutation_attempted:
+            # The command may have completed before an exception escaped.  A
+            # fresh bounded query is evidence only; failure stays unknown.
+            after = _capture_owned_tasks(names, deadline=time.monotonic() + 30)
+
+    receipt, changed, unknown = _task_receipt(names, before, after)
+    desired = all(after.get(name) is not None and after[name]["state"] == "present"
+                  for name in expected_present)
+    desired = desired and all(after.get(name) is not None and after[name]["state"] == "absent"
+                              for name in expected_absent)
+    if not operation_failed and not unknown and desired:
+        return True, ""
+
+    state = "unknown" if unknown else "partial" if changed else "failed"
+    return False, f"计划任务操作未完整完成（{state}）；{receipt}。请重新查询后再操作。"
+
+
 def _install_daily(task_id: str, time_str: str, extra_times=()) -> tuple[bool, str]:
     name = _task_name(task_id)
     if task_id == "webwiki":
@@ -304,20 +437,13 @@ def _install_daily(task_id: str, time_str: str, extra_times=()) -> tuple[bool, s
     except ValueError as exc:
         return False, str(exc)
     names = WEBWIKI_TASK_NAMES if task_id == "webwiki" else (name,)
-    errors = []
-    for task_name, value in zip(names, times):
-        result = _run(["schtasks", "/Create", "/TN", task_name, "/TR", command,
-                       "/SC", "DAILY", "/ST", value, "/F"])
-        if result.returncode != 0:
-            errors.append(_error(result))
-    # 注册成功后再删掉取消的补采时间，避免安装失败时破坏原计划。
-    if not errors and task_id == "webwiki":
-        for unused in names[len(times):]:
-            result = _run(["schtasks", "/Delete", "/TN", unused, "/F"])
-            if result.returncode not in (0, _TASK_MISSING):
-                errors.append(_error(result))
-    if errors:
-        return False, errors[0]
+    creates = [(task_name, ["schtasks", "/Create", "/TN", task_name, "/TR", command,
+                            "/SC", "DAILY", "/ST", value, "/F"])
+               for task_name, value in zip(names, times)]
+    unused = names[len(times):] if task_id == "webwiki" else ()
+    ok, error = _apply_owned_schedule(creates, unused)
+    if not ok:
+        return False, error
     action = "采集站点统计" if task_id == "webwiki" else _ACTIONS.get(task_id, "采集")
     return True, "每天 " + " / ".join(sorted(times)) + " 自动" + action
 
@@ -338,10 +464,11 @@ def _install_interval(task_id: str, minutes: int) -> tuple[bool, str]:
         command = _runner_command(task_id)
     except ValueError as exc:
         return False, str(exc)
-    result = _run(["schtasks", "/Create", "/TN", name, "/TR", command,
-                   "/SC", "MINUTE", "/MO", str(minutes), "/ST", "00:00", "/F"])
-    if result.returncode != 0:
-        return False, _error(result)
+    args = ["schtasks", "/Create", "/TN", name, "/TR", command,
+            "/SC", "MINUTE", "/MO", str(minutes), "/ST", "00:00", "/F"]
+    ok, error = _apply_owned_schedule([(name, args)])
+    if not ok:
+        return False, error
     desc = f"每 {minutes // 60} 小时" if minutes % 60 == 0 else f"每 {minutes} 分钟"
     return True, desc + "自动" + _ACTIONS.get(task_id, "采集")
 

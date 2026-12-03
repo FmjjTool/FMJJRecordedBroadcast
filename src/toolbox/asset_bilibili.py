@@ -51,7 +51,8 @@ def quality_to_qn(label: str):
 
 
 def download_video(item: dict, *, qn, cookie: str, out_dir: str, threads: int = 4,
-                   progress_cb=None, seg_progress_cb=None) -> str:
+                   progress_cb=None, seg_progress_cb=None,
+                   cancel_event=None) -> str:
     """下载 B站视频并同步保存同名封面；返回视频路径。"""
     from bilibili_download import download_bilibili_by_bvid
     vid = (item or {}).get("video_id", "")
@@ -67,9 +68,10 @@ def download_video(item: dict, *, qn, cookie: str, out_dir: str, threads: int = 
         title=item.get("title", ""), author=item.get("author", ""),
         publish_time=item.get("publish_time", ""), threads=threads,
         progress_cb=progress_cb, seg_progress_cb=seg_progress_cb,
+        cancel_check=(cancel_event.is_set if cancel_event is not None else None),
     )
     cover = str(item.get("cover_url") or "").strip()
-    if cover and vpath:
+    if cover and vpath and not (cancel_event is not None and cancel_event.is_set()):
         try:
             from media_downloader import _download_one
             if cover.startswith("//"):
@@ -78,7 +80,9 @@ def download_video(item: dict, *, qn, cookie: str, out_dir: str, threads: int = 
                 cover, os.path.splitext(vpath)[0] + ".jpg",
                 {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                                "AppleWebKit/537.36",
-                 "Referer": "https://www.bilibili.com/"})
+                 "Referer": "https://www.bilibili.com/"},
+                cancel_check=(cancel_event.is_set
+                              if cancel_event is not None else None))
         except Exception:
             pass
     return vpath

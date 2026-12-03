@@ -260,6 +260,8 @@ def save_schedule(task_id: str, mode: str, time_text: str, interval: int,
         # 在触碰任一设置前验证对象与参数；不把空订阅登记成可执行计划。
         values = validate_settings(task_id, values)
         save_settings(task_id, values)
+        if get_settings(task_id)["values"] != values:
+            raise ValueError("采集设置保存后无法核实")
     cfg = load_convert_config()
     if task_id == "tcdoc":
         from toolbox.tcdoc.schedule_settings import (
@@ -276,37 +278,90 @@ def save_schedule(task_id: str, mode: str, time_text: str, interval: int,
         for index, key in enumerate(_WEBWIKI_EXTRA_TIME_KEYS):
             cfg[key] = str(values[index] or "").strip() if index < len(values) else ""
     save_convert_config(cfg)
+    # config_manager._write_json historically swallows filesystem errors.
+    # Read back only the effective scheduling keys so install cannot claim that
+    # persistence succeeded when the native task has already changed.
+    persisted = load_convert_config()
+    keys = ([time_key] + ([mode_key] if mode_key else [])
+            + ([interval_key] if interval_key else []))
+    if task_id == "webwiki":
+        keys.extend(_WEBWIKI_EXTRA_TIME_KEYS)
+    if any(persisted.get(key) != cfg.get(key) for key in keys):
+        raise ValueError("计划设置保存后无法核实")
+    if task_id == "tcdoc":
+        from toolbox.tcdoc.schedule_settings import CONFIG_KEY
+        if persisted.get(CONFIG_KEY) != cfg.get(CONFIG_KEY):
+            raise ValueError("采集选项保存后无法核实")
+
+
+def _native_install_receipt(task_id: str) -> str:
+    """Return a credential-free snapshot for partial install outcomes."""
+    from toolbox import task_scheduler as scheduler
+
+    states = []
+    try:
+        names = scheduler.native_targets(task_id)
+    except Exception:
+        return "原生状态收据[unknown]"
+    deadline = time.monotonic() + 25
+    for name in names:
+        try:
+            snapshot = scheduler.native_snapshot(name, deadline=deadline)
+            state = snapshot.get("state") if type(snapshot) is dict else None
+            if state not in ("present", "absent"):
+                state = "unknown"
+        except Exception:
+            state = "unknown"
+        states.append(name + "=" + state)
+    return "原生状态收据[" + "; ".join(states) + "]"
 
 
 @_scheduler_operation
 def install(task_id: str, mode: str, time_text: str, interval: int,
             extra_times=None, collection=None) -> tuple[bool, str]:
-    """保存并注册 / 更新指定任务的 Windows 计划任务。"""
+    """Register first, then persist settings so native failure preserves config."""
     mode, time_text, interval, extra_times = _validate_schedule(
         task_id, mode, time_text, interval, extra_times)
-    save_schedule(task_id, mode, time_text, interval, extra_times, collection)
     if task_id == "webwiki":
-        return _webwiki.install_daily(time_text, extra_times or [])
-    use_interval = mode == "interval" and _CFG_KEYS[task_id][2] is not None
-    if task_id in _content.TASK_NAMES:
-        return (_content.install_interval(task_id, interval) if use_interval
-                else _content.install_daily(task_id, time_text))
-    if task_id == "tcdoc":
-        return (_tcdoc.install_interval(interval) if use_interval
-                else _tcdoc.install_daily(time_text))
-    if task_id == "quark":
-        return (_quark.install_interval(interval) if use_interval
-                else _quark.install_daily(time_text))
-    if task_id == "fangroups":
-        return (_fan.install_interval(interval) if use_interval
-                else _fan.install_daily(time_text))
-    if task_id == "info":
-        return (_info.install_interval(interval) if use_interval
-                else _info.install_daily(time_text))
-    if task_id in _acc.TASK_NAMES:
-        return (_acc.install_interval(task_id, interval) if use_interval
-                else _acc.install_daily(task_id, time_text))
-    return False, f"未知的定时任务：{task_id}"
+        registration = _webwiki.install_daily(time_text, extra_times or [])
+    else:
+        use_interval = mode == "interval" and _CFG_KEYS[task_id][2] is not None
+        if task_id in _content.TASK_NAMES:
+            registration = (_content.install_interval(task_id, interval) if use_interval
+                            else _content.install_daily(task_id, time_text))
+        elif task_id == "tcdoc":
+            registration = (_tcdoc.install_interval(interval) if use_interval
+                            else _tcdoc.install_daily(time_text))
+        elif task_id == "quark":
+            registration = (_quark.install_interval(interval) if use_interval
+                            else _quark.install_daily(time_text))
+        elif task_id == "fangroups":
+            registration = (_fan.install_interval(interval) if use_interval
+                            else _fan.install_daily(time_text))
+        elif task_id == "info":
+            registration = (_info.install_interval(interval) if use_interval
+                            else _info.install_daily(time_text))
+        elif task_id in _acc.TASK_NAMES:
+            registration = (_acc.install_interval(task_id, interval) if use_interval
+                            else _acc.install_daily(task_id, time_text))
+        else:
+            return False, "未知的定时任务"
+
+    if (type(registration) not in (tuple, list) or len(registration) != 2
+            or type(registration[0]) is not bool or type(registration[1]) is not str):
+        return False, "计划任务注册结果不可核实，计划设置未保存"
+    if not registration[0]:
+        return False, registration[1] + "；计划设置未保存"
+
+    try:
+        save_schedule(task_id, mode, time_text, interval, extra_times, collection)
+    except Exception:
+        # Native tasks may now be new while configuration remains old or was
+        # only partly saved.  Do not claim success or attempt an unproven
+        # rollback; return a fresh, fixed-name state receipt for reconciliation.
+        return False, ("原生计划任务已注册，但计划设置保存失败；状态为 partial/unknown，"
+                       "请重新查询并核对设置。" + _native_install_receipt(task_id))
+    return True, registration[1]
 
 
 def uninstall(task_id: str) -> tuple[bool, str]:
