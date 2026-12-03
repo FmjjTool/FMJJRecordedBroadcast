@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import threading
@@ -30,12 +31,115 @@ from toolbox.asset_media import download_item_images, download_item_media
 from toolbox.asset_video import resolve_video_source
 from toolbox.config_manager import (EXPORT_CATEGORIES, get_config_dir_readonly,
                                     get_export_dir_readonly, get_export_subdir)
+from toolbox.output_privacy import (
+    MAX_RESPONSE_BYTES, MAX_RESPONSE_DEPTH, MAX_RESPONSE_NODES, MAX_TEXT_BYTES,
+    clean_text, json_bytes, public_payload,
+)
 
 _MAX_TASK_ITEMS = 50
 _QUALITY_LABELS = ("最高画质", "8K", "杜比视界", "HDR", "4K",
                    "1080P60", "1080P", "720P", "480P")
 _IMG_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 _NO_DL_FILE = "no_download_keys.json"
+
+
+def _output_snapshot(value):
+    """Copy only bounded built-in JSON values, without object protocols."""
+    nodes = size = 0
+    active = set()
+
+    def walk(item, depth=0):
+        nonlocal nodes, size
+        nodes += 1
+        if nodes > MAX_RESPONSE_NODES or depth > MAX_RESPONSE_DEPTH:
+            raise ValueError()
+        kind = type(item)
+        if kind is str:
+            if len(item) > MAX_TEXT_BYTES:
+                raise ValueError()
+            encoded_size = len(item.encode("utf-8"))
+            size += encoded_size
+            if encoded_size > MAX_TEXT_BYTES or size > MAX_RESPONSE_BYTES:
+                raise ValueError()
+            return item
+        if item is None or kind is bool:
+            return item
+        if kind is int and item.bit_length() <= 4096:
+            return item
+        if kind is float and math.isfinite(item):
+            return item
+        if kind not in (dict, list) or id(item) in active:
+            raise ValueError()
+        if len(item) * (2 if kind is dict else 1) > MAX_RESPONSE_NODES - nodes:
+            raise ValueError()
+        active.add(id(item))
+        try:
+            if kind is list:
+                return [walk(child, depth + 1) for child in item]
+            result = {}
+            for key, child in item.items():
+                if type(key) is not str:
+                    raise ValueError()
+                result[walk(key, depth + 1)] = walk(child, depth + 1)
+            return result
+        finally:
+            active.remove(id(item))
+
+    return walk(value)
+
+
+def _same_output(before, after, view, path=()):
+    if type(before) is not type(after):
+        return False
+    kind = type(before)
+    if kind is dict:
+        return (list(before) == list(after) and
+                all(_same_output(before[key], after[key], view, path + (key,))
+                    for key in before))
+    if kind is list:
+        return (len(before) == len(after) and
+                all(_same_output(left, right, view, path + (index,))
+                    for index, (left, right) in enumerate(zip(before, after))))
+    if kind is str and (
+            view == "entries" and len(path) == 2 and path[0] == "labels" or
+            view == "mark" and path == ("message",) or
+            view == "download" and (path == ("summary",) or
+                len(path) == 3 and path[0] == "results" and
+                type(path[1]) is int and path[2] in ("title", "error"))):
+        return True
+    if kind is float and before == 0 and after == 0:
+        return math.copysign(1.0, before) == math.copysign(1.0, after)
+    return before == after
+
+
+def _public_output(value, view):
+    """Keep every control value exact; refuse if the final gate changes it."""
+    try:
+        snapshot = _output_snapshot(value)
+        output = json.loads(json_bytes(public_payload(snapshot)))
+        if type(output) is not dict or not _same_output(snapshot, output, view):
+            raise ValueError()
+        return output
+    except Exception:
+        raise ValueError() from None
+
+
+def _emit_progress(consumer, done, total, message):
+    try:
+        for value in (done, total):
+            if not (type(value) is int and value.bit_length() <= 4096 or
+                    type(value) is float and math.isfinite(value)):
+                return
+        if type(message) is not str:
+            return
+        text = clean_text(message).replace("\r", "\\r").replace("\n", "\\n")
+        if len(text.encode("utf-8")) > 16 * 1024:
+            return
+        output = _public_output({"done": done, "total": total, "text": text}, "progress")
+        safe_done, safe_total, safe_text = output["done"], output["total"], output["text"]
+    except Exception:
+        return
+    consumer(safe_done, safe_total, safe_text)
 
 
 class DownloadCancelled(Exception):
@@ -188,8 +292,8 @@ def download_entries(paths, quality: str = "最高画质", on_progress=None,
             results.append({"file": rel, "title": title, "ok": False,
                             "error": _public_download_error(exc)})
         if on_progress:
-            on_progress(index, len(raw_paths), title)
-    return _download_result(results, ok)
+            _emit_progress(on_progress, index, len(raw_paths), title)
+    return _public_output(_download_result(results, ok), "download")
 
 
 def _download_result(results: list[dict], ok: int, cancelled: bool = False) -> dict:
@@ -352,8 +456,8 @@ def set_entry_no_dl(rel_path: str, marked: bool) -> dict:
         store["manual"].discard(key)
         store["allow"].add(key)
     _save_no_dl(store)
-    return {"ok": True, "marked": bool(marked),
-            "message": "已标记为不可下载" if marked else "已解除不可下载标记"}
+    return _public_output({"ok": True, "marked": bool(marked),
+            "message": "已标记为不可下载" if marked else "已解除不可下载标记"}, "mark")
 
 
 def entries_with_status(page: int = 1, page_size: int = 20,
@@ -385,12 +489,12 @@ def entries_with_status(page: int = 1, page_size: int = 20,
     counts = {}
     for row in rows:
         counts[row["status"]] = counts.get(row["status"], 0) + 1
-    return {"items": rows[start:start + page_size], "total": total,
+    return _public_output({"items": rows[start:start + page_size], "total": total,
             "page": page, "page_size": page_size,
             "pages": max(1, (total + page_size - 1) // page_size),
             "counts": counts,
             "truncated": bool(truncated),
-            "labels": _STATUS_LABELS}
+            "labels": _STATUS_LABELS}, "entries")
 
 
 def _status_key(row: dict, root: str | Path) -> str:
@@ -445,6 +549,11 @@ def _status_snapshot(query) -> dict:
 
 
 def refresh_entries(paths, *, query=None) -> dict:
+    """Refresh the raw cache before releasing a separate public response."""
+    return _public_output(_refresh_entries_raw(paths, query=query), "refresh")
+
+
+def _refresh_entries_raw(paths, *, query=None) -> dict:
     """仅重读指定条目并修补状态快照；不重新扫描 JSON 或媒体根目录。"""
     if (not isinstance(paths, list) or not 1 <= len(paths) <= 200
             or any(not isinstance(path, str) or not path.strip() for path in paths)):
@@ -558,7 +667,7 @@ def _remember_download(root: Path, rel: str, entry: dict, paths, query) -> list:
                 date, _author, title = _parse_media_name(media["name"])
                 key = (date, _sanitize(title)[:20], media["subdir"])
                 cached[1][key] = _merge_media(cached[1].get(key, []), [media])
-        refresh_entries([rel], query=query)
+        _refresh_entries_raw([rel], query=query)
     return public
 
 
