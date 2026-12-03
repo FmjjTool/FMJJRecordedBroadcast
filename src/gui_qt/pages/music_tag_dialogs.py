@@ -28,6 +28,7 @@ from gui_qt.common import post_to_main, run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.safe_image import ImageSafetyError, image_qpixmap
 from music import tag_history, tag_search, tags_io
+from music.picture_import import PictureImportError, import_picture_files
 from music.tag_match_rules import (
     NUMBER_FIELDS, TEXT_MATCH_FIELDS, build_query, build_update_plan,
 )
@@ -1259,6 +1260,7 @@ class PicturesDialog(QDialog):
         self.pictures = [tags_io.Pic(p.data, p.mime, p.type, p.desc) for p in pictures]
         self.result_pictures = list(self.pictures)
         self._preview_row = -1
+        self._import_cancel = None
 
         v = QVBoxLayout(self)
         self.listw = QListWidget()
@@ -1273,19 +1275,33 @@ class PicturesDialog(QDialog):
         v.addWidget(self.preview, 2)
 
         row = QHBoxLayout()
-        row.addWidget(_plain("添加图片", self._add, icon="plus"))
-        row.addWidget(_plain("移除", self._remove))
-        row.addWidget(_plain("设为前置封面", self._front))
-        row.addWidget(_plain("导出", self._export))
+        self._picture_buttons = [
+            _plain("添加图片", self._add, icon="plus"),
+            _plain("移除", self._remove),
+            _plain("设为前置封面", self._front),
+            _plain("导出", self._export),
+        ]
+        for button in self._picture_buttons:
+            row.addWidget(button)
         row.addStretch(1)
         self.info = QLabel("")
         self.info.setStyleSheet("color:#888;")
+        self.info.setWordWrap(True)
         row.addWidget(self.info)
         v.addLayout(row)
+        import_row = QHBoxLayout()
+        self.import_progress = QProgressBar()
+        self.import_progress.hide()
+        import_row.addWidget(self.import_progress, 1)
+        self.cancel_import_button = _plain("取消添加", self._cancel_import)
+        self.cancel_import_button.hide()
+        import_row.addWidget(self.cancel_import_button)
+        v.addLayout(import_row)
 
         bar = QHBoxLayout()
         bar.addStretch(1)
-        bar.addWidget(_green("确定", self._accept))
+        self._save_button = _green("确定", self._accept)
+        bar.addWidget(self._save_button)
         bar.addWidget(_plain("取消", self.reject))
         v.addLayout(bar)
         self._reload()
@@ -1326,24 +1342,117 @@ class PicturesDialog(QDialog):
         self._preview_row = row
 
     def _add(self):
+        if self._import_cancel is not None:
+            return
         files, _ = QFileDialog.getOpenFileNames(
             self, "选择图片", "", "图片 (*.jpg *.jpeg *.png *.gif *.webp *.bmp)")
-        for f in files:
+        if not files:
+            return
+        from shiboken6 import isValid
+
+        original = tuple(self.pictures)
+        state = tuple((p.data, p.mime, p.type, p.desc) for p in original)
+        cancel = threading.Event()
+        self._import_cancel = cancel
+        self._set_import_busy(True)
+        self.info.setText("正在校验图片")
+
+        def check():
+            if cancel.is_set():
+                raise PictureImportError("cancelled")
+
+        def progress(done, total):
+            def update():
+                if isValid(self) and self._import_cancel is cancel and not cancel.is_set():
+                    self.import_progress.setRange(0, total)
+                    self.import_progress.setValue(done)
+                    self.info.setText(f"正在校验图片 {done}/{total}")
+            post_to_main(update)
+
+        def work():
             try:
-                with open(f, "rb") as fh:
-                    data = fh.read()
-            except OSError:
-                continue
-            self.pictures.append(tags_io.Pic(data, "", 3, os.path.basename(f)))
-        self._reload()
+                return import_picture_files(files, existing=original, check=check,
+                                            progress=progress), ""
+            except PictureImportError as exc:
+                return None, exc.reason
+
+        def done(result, err):
+            if not isValid(self) or self._import_cancel is not cancel:
+                return
+            self._import_cancel = None
+            self._set_import_busy(False)
+            if cancel.is_set():
+                self.info.setText("已取消添加，原图片保持不变")
+                return
+            additions, reason = result if not err and result else (None, "unavailable")
+            if reason:
+                messages = {
+                    "count": "图片总数不能超过 64 张，请减少图片后重试",
+                    "size": "单张不能超过 20 MiB、全部图片不能超过 64 MiB，请减少图片后重试",
+                    "timeout": "图片校验超时，请减少图片后重试",
+                    "input": "文件无法安全读取，请选择本地普通图片后重试",
+                    "dimensions": "图片尺寸过大，请缩小图片后重试",
+                    "frames": "图片帧数过多，请改用静态图片后重试",
+                    "pixels": "本批图片解码量过大，请减少图片后重试",
+                    "decode": "图片内容损坏，请更换图片后重试",
+                    "format": "图片格式不支持，请更换图片后重试",
+                }
+                self.info.setText("添加图片失败：" + messages.get(
+                    reason, "图片校验不可用，请稍后重试"))
+                return
+            unchanged = (len(self.pictures) == len(original)
+                         and all(p is old and p.data is values[0]
+                                 and (p.mime, p.type, p.desc) == values[1:]
+                                 for p, old, values in zip(self.pictures, original, state)))
+            if not unchanged:
+                self.info.setText("添加图片失败：图片列表已变化，请重试")
+                return
+            self.pictures.extend(additions)
+            self._reload()
+            self.info.setText(f"已添加 {len(additions)} 张，共 {len(self.pictures)} 张")
+
+        try:
+            run_bg(work, done)
+        except Exception:
+            cancel.set()
+            self._import_cancel = None
+            self._set_import_busy(False)
+            self.info.setText("添加图片失败：图片校验无法开始，请重试")
+
+    def _set_import_busy(self, busy):
+        for button in (*self._picture_buttons, self._save_button):
+            button.setEnabled(not busy)
+        self.listw.setEnabled(not busy)
+        self.import_progress.setRange(0, 0)
+        self.import_progress.setVisible(busy)
+        self.cancel_import_button.setVisible(busy)
+        self.cancel_import_button.setEnabled(busy)
+
+    def _cancel_import(self):
+        if self._import_cancel is not None:
+            self._import_cancel.set()
+            self.cancel_import_button.setEnabled(False)
+            self.info.setText("正在取消添加")
+
+    def reject(self):
+        self._cancel_import()
+        super().reject()
+
+    def closeEvent(self, event):
+        self._cancel_import()
+        super().closeEvent(event)
 
     def _remove(self):
+        if self._import_cancel is not None:
+            return
         row = self.listw.currentRow()
         if 0 <= row < len(self.pictures):
             self.pictures.pop(row)
             self._reload()
 
     def _front(self):
+        if self._import_cancel is not None:
+            return
         row = self.listw.currentRow()
         if 0 <= row < len(self.pictures):
             pic = self.pictures.pop(row)
@@ -1352,6 +1461,8 @@ class PicturesDialog(QDialog):
             self._reload()
 
     def _export(self):
+        if self._import_cancel is not None:
+            return
         row = self.listw.currentRow()
         if not (0 <= row < len(self.pictures)):
             return
@@ -1363,6 +1474,8 @@ class PicturesDialog(QDialog):
                 fp.write(pic.data)
 
     def _accept(self):
+        if self._import_cancel is not None:
+            return
         self.result_pictures = list(self.pictures)
         self.accept()
 

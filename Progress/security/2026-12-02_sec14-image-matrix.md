@@ -264,3 +264,23 @@ QTextBrowser/QTextDocument可隐式读取本地压缩图片，所以这里只列
 自检结果：{"head_at_validation": "86e54147834d7f3a93d6c9036cb8709b67d882d0", "source_files": 654, "pillow": 42, "qt_candidates": 120, "qt_compressed_rows": 40, "qt_excluded_rows": 80, "qicon": 18, "html_candidates": 11, "classified": 191, "unclassified": 0, "duplicate_ids": 0, "changed_sources": [], "dynamic_tests_run": false, "production_mutations": false, "real_data_access": false, "checked_at": "2026-12-02T17:51:00.577938+08:00"}
 
 具体核心授权面与保护区外最小修复建议见 next_scope.md；仅建议，不扩大本轮只读授权。
+
+## 2026-12-03 跟进：冻结矩阵之后的局部接入
+
+本节按当前本地提交和工作区源码补记后续状态，未重新枚举全应用。上文的 654 个源文件、191 个候选、0 未分类/重复及 `changed_sources=[]` 仅绑定 `86e54147834d7f3a93d6c9036cb8709b67d882d0`；旧表的 ID、源码行号、风险描述和自检 JSON 保留冻结含义，不能据此宣称当前工作区已经完成全量扫描或全应用安全验收。本次按用户“本地最新，离线继续”推进，远端本次未验证。
+
+| 后续提交 / 接口 | 实际接入范围 | 仍保留的边界 |
+| --- | --- | --- |
+| `b3ee4118`：商品本地图与头像预览 | B站小店、抖音小店、淘宝购物、粉丝群的本地图片/头像改用 `gui_qt.safe_image.image_qpixmap`，由既有受控 decoder worker 处理外部压缩图，失败显示占位。 | B站远程封面回退保留；淘宝等远程路径未由该提交修改，不能将本地分支的接入扩张到整个页面。 |
+| `7088f2c5`：音乐标签页封面预览 | `MusicTagPage._show_cover` 移除 `QPixmap.loadFromData` 与 Pillow `Image.open`，使用同一 safe helper；失败固定占位，界面尺寸标注为“预览”。 | 只处理封面展示，不改变媒体内嵌图读取、外部封面导入或标签保存契约。 |
+| `4e2d40ea`：音乐标签对话框预览 | `CombinedSearchDialog` 与 `CoverSearchDialog` 的网络封面预览接入 safe helper；`PicturesDialog._reload` 不再逐张解码，`_show_current` 只为当前行获取最长边 512 的 worker 预览，并清除上一行图标。 | 避免列表持有全部解码结果；本地新增图片读取与共享 `load_pictures` 的数量/字节契约不由该提交解决。 |
+| 本轮 `PicturesDialog._add` → `music.picture_import.import_picture_files` | 新 L3 服务统一执行本地图片批量读取和 worker 全帧校验：已有图片计入 64 张/64 MiB 草稿预算，新图单张 20 MiB，整批累计解码像素 160 MP；原图 bytes 保留，仅整批成功后返回新增草稿。UI 后台调用并提供进度/取消，失败或取消不局部追加。 | 本节只登记当前实现范围；逐接口测试证据与实际通过项以[当前 SEC-14 报告](2026-11-30_sec14-review.md)为准，不以文档静态登记替代验收。服务不写标签或原媒体。 |
+
+仍未完成的读取与闭包如下：
+
+- `MusicTagPage._cover_set` 仍通过无界 `fh.read()` 读取外部封面，不能用 `_show_cover` 受控预览替代导入阶段的数量、字节和读取边界。
+- 共享 `music/tags_io.py:load_pictures` 的图片数量和累计压缩字节读取契约未改；它同时被 WebUI 使用，本轮新增本地导入服务不等于已经调整该共享读取链。
+- 远程购物分支及其它尚未接入 worker 的显式解码、富文本图片、资源图标和第三方隐式读取链仍须按入口逐项核对与验收。
+- 同步本地 I/O、预览等待与自有 worker 收尾不构成端到端硬墙钟证明；完整 GUI、真实平台、全应用、原生组件、实际发行和许可闭包均未因本节关闭。
+
+本节仅静态核对本地提交、调用位置和报告引用，没有启动应用、读取真实媒体/配置/Cookie、请求真实平台或启停用户实例；没有新增动态测试，也没有把旧矩阵自检作为当前源码的重新验证。
