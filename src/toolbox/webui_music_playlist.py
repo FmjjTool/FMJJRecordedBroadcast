@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import time
 import uuid
@@ -16,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 from music import playlist_service as service
+from toolbox.output_privacy import clean_text, json_bytes, public_payload as _public
 
 _MAX_TEXT = 512 * 1024
 
@@ -30,6 +32,89 @@ _STATE_LABELS = {
     "missing": "未找到",
     "duplicate": "重复",
 }
+
+
+_EXACT = object()
+_CAPABILITY_CONTROLS = [{
+    "platform": (str,), "supports_create": (bool,),
+    "available": (bool,), "experimental": (bool,),
+}]
+_EVENT_CONTROLS = [{
+    "row_no": (int,), "name": (str,), "song_count": (int,),
+    "default_playlist_name": (str,),
+}]
+_PREVIEW_CONTROLS = {
+    "preview_id": (str,), "name": (str,), "source_count": (int,),
+    "plans": [{"platform": (str,), "playlist_name": (str,),
+               "counts": _EXACT, "selected": (int,)}],
+    "rows": [{"platform": (str,), "index": (int,), "status": (str,),
+              "score": (int, float, type(None)),
+              "selectable": (bool,), "selected": (bool,)}],
+    "total": (int,), "matched": (int,), "truncated": (bool,), "chosen": (int,),
+}
+
+
+def _output_controls(value, schema):
+    """Read only bounded materialized JSON controls, with exact scalar types."""
+    nodes = 0
+    def project(item, rule, depth=0):
+        nonlocal nodes
+        nodes += 1
+        if nodes > 100000 or depth > 32:
+            raise ValueError
+        kind = type(item)
+        if rule is _EXACT:
+            if kind is dict:
+                if len(item) * 2 > 100000 - nodes or any(type(key) is not str for key in item):
+                    raise ValueError
+                return ("dict", [(key, project(child, _EXACT, depth + 1))
+                                 for key, child in item.items()])
+            if kind is list:
+                if len(item) > 100000 - nodes:
+                    raise ValueError
+                return ("list", [project(child, _EXACT, depth + 1) for child in item])
+            rule = (str, int, float, bool, type(None))
+        if type(rule) is dict:
+            if (kind is not dict or len(item) * 2 > 100000 - nodes
+                    or any(type(key) is not str for key in item)):
+                raise ValueError
+            return {key: project(item[key], child, depth + 1) for key, child in rule.items()}
+        if type(rule) is list:
+            if kind is not list or len(item) > 100000 - nodes:
+                raise ValueError
+            return [project(child, rule[0], depth + 1) for child in item]
+        if kind not in rule or kind is float and not math.isfinite(item):
+            raise ValueError
+        return (kind.__name__, item.hex() if kind is float else item)
+    return project(value, schema)
+
+
+def _output_success(value, controls):
+    try:
+        expected = _output_controls(value, controls)
+        cleaned = _public(value)
+        result = json.loads(json_bytes(cleaned))
+        if type(result) is not type(value) or result != cleaned:
+            raise ValueError
+        if _output_controls(result, controls) != expected:
+            raise ValueError
+        return result
+    except Exception:
+        raise ValueError() from None
+
+
+def _output_log(consumer):
+    def emit(message):
+        try:
+            text = clean_text(message)
+            if type(text) is not str or len(text.encode("utf-8")) > 16 * 1024:
+                return
+            output = _output_success({"message": text}, {"message": (str,)})
+            text = output["message"]
+        except Exception:
+            return
+        consumer(text)
+    return emit
 
 
 def _ts(value) -> str:
@@ -73,12 +158,12 @@ def overview() -> dict:
                 "mtime": _ts(stat.st_mtime),
             })
     reports.sort(key=lambda item: item["mtime"], reverse=True)
-    return {
+    return _output_success({
         "report_dir": str(root),
         "reports": reports,
         "total": len(reports),
         "note": "可生成预览并创建歌单；写入需要对应平台登录态。",
-    }
+    }, {"reports": [{"name": (str,), "size": (int,)}], "total": (int,)})
 
 
 def report_text(name: str) -> dict:
@@ -100,7 +185,9 @@ def report_text(name: str) -> dict:
         text = json.dumps(data, ensure_ascii=False, indent=2)
     except (OSError, ValueError) as exc:
         raise ValueError("报告文件读取失败") from exc
-    return {"name": target.name, "text": text}
+    _output_success(data, _EXACT)
+    return _output_success({"name": target.name, "text": text},
+                           {"name": (str,), "text": (str,)})
 
 
 def _prune() -> None:
@@ -111,7 +198,7 @@ def _prune() -> None:
             _PLANS.pop(key, None)
 
 
-def capabilities() -> list[dict]:
+def _capabilities_raw() -> list[dict]:
     rows = []
     for row in service.capabilities():
         rows.append({
@@ -123,6 +210,10 @@ def capabilities() -> list[dict]:
             "note": row.get("note") or "",
         })
     return rows
+
+
+def capabilities() -> list[dict]:
+    return _output_success(_capabilities_raw(), _CAPABILITY_CONTROLS)
 
 
 def events() -> list[dict]:
@@ -137,7 +228,7 @@ def events() -> list[dict]:
             "default_playlist_name": service.default_playlist_name(
                 event.get("name")),
         })
-    return out
+    return _output_success(out, _EVENT_CONTROLS)
 
 
 def prepare_preview_payload(payload: dict) -> dict:
@@ -236,14 +327,14 @@ def has_preview(preview_id: str) -> bool:
 
 
 def preview(payload: dict, on_log=None, is_cancelled=None) -> dict:
-    log = on_log or (lambda _msg: None)
+    log = _output_log(on_log or (lambda _msg: None))
     _prune()
     payload = prepare_preview_payload(payload)
     name = payload["name"]
     targets = [str(p) for p in (payload.get("platforms") or [])]
     if not targets:
         raise ValueError("请至少选择一个目标平台")
-    available = {row["platform"]: row for row in capabilities()}
+    available = {row["platform"]: row for row in _capabilities_raw()}
     for platform in targets:
         row = available.get(platform)
         if row is None or not row["supports_create"] or not row["available"]:
@@ -291,7 +382,7 @@ def preview(payload: dict, on_log=None, is_cancelled=None) -> dict:
         "plans": [plan.to_dict() for plan in plans],
     })
     log(f"预览完成：{len(plans)} 个平台，已匹配 {matched}/{total} 首")
-    return {
+    return _output_success({
         "preview_id": preview_id,
         "name": name,
         "source": label,
@@ -310,7 +401,7 @@ def preview(payload: dict, on_log=None, is_cancelled=None) -> dict:
         "report": report,
         "chosen": chosen,
         "summary": f"{label} · {matched}/{total} 首可写入",
-    }
+    }, _PREVIEW_CONTROLS)
 
 
 def _journal_identity(platform: str, cookie: dict) -> dict:
@@ -338,7 +429,7 @@ def _journal_identity(platform: str, cookie: dict) -> dict:
 
 
 def apply(payload: dict, on_log=None, is_cancelled=None) -> dict:
-    log = on_log or (lambda _msg: None)
+    log = _output_log(on_log or (lambda _msg: None))
     _prune()
     preview_id = str(payload.get("preview_id") or "")
     with _LOCK:
@@ -484,8 +575,8 @@ def apply(payload: dict, on_log=None, is_cancelled=None) -> dict:
     summary = f"已添加 {added} 首"
     if stopped:
         summary += f"，{stopped} 个平台未写入"
-    return {"results": results, "report": report, "summary": summary,
-            "writeback": writeback}
+    return _output_success({"results": results, "report": report, "summary": summary,
+            "writeback": writeback}, {"results": _EXACT, "writeback": _EXACT})
 
 
 class _CancelFlag:
