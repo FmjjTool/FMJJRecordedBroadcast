@@ -45,6 +45,7 @@ from toolbox.config_manager import get_config_dir, get_export_dir
 from gui_qt.common import icon_btn_style, post_to_main, run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
+from gui_qt.safe_image import ImageSafetyError, image_qimage
 from gui_qt.theme import current_palette, is_dark
 from gui_qt.toolbox_common import ElidedLabel
 
@@ -571,7 +572,7 @@ class BackgroundPickerDialog(QDialog):
     """底图选择：统一方块平铺浏览扫描到的全部图片，指定哪张作为底图（蒙版）。
 
     每张图片占据固定尺寸的方块格（图标区内等比缩放居中），网格整齐不随
-    图片宽高比参差；缩略图在后台线程逐张生成（QImageReader 按目标尺寸
+    图片宽高比参差；缩略图在后台线程逐张生成（受控图片 worker 按目标尺寸
     解码，避免整图解码大图），当前底图优先加载并预选中；支持按文件名
     实时筛选。
     """
@@ -664,16 +665,17 @@ class BackgroundPickerDialog(QDialog):
         按屏幕 DPR 放大解码保证高分屏清晰；解码失败返回 None。
         """
         try:
-            reader = QImageReader(str(path))
-            reader.setAutoTransform(True)
-            side = int(round(self.TILE * self._dpr))
-            size = reader.size()
-            if size.isValid():
-                scaled = size.scaled(side, side,
-                                     Qt.AspectRatioMode.KeepAspectRatio)
-                if scaled.width() > 0 and scaled.height() > 0:
-                    reader.setScaledSize(scaled)
-            img = reader.read()
+            side = min(2048, max(1, int(round(self.TILE * self._dpr))))
+            img = image_qimage(
+                path,
+                max_bytes=20 * 1024 * 1024,
+                max_pixels=40_000_000,
+                max_side=8192,
+                max_frames=128,
+                max_total_pixels=80_000_000,
+                side=side,
+                allowed_formats=("JPEG", "PNG", "GIF", "WEBP", "BMP"),
+            )
             if img.isNull():
                 return None
             canvas = QImage(side, side, QImage.Format.Format_ARGB32)
@@ -685,6 +687,8 @@ class BackgroundPickerDialog(QDialog):
             painter.end()
             canvas.setDevicePixelRatio(self._dpr)
             return canvas
+        except ImageSafetyError:
+            return None
         except Exception:
             return None
 
