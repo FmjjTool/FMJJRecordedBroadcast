@@ -9,13 +9,14 @@
 import os
 import re
 import shutil
+import threading
 from datetime import datetime
 
 from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QPushButton, QRadioButton, QTableWidget,
+    QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QRadioButton, QTableWidget,
     QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
 )
 
@@ -30,10 +31,11 @@ from gui_qt.theme import current_palette
 # ==================== 规则引擎（Qt-free，实现在 toolbox.rename_rules） ====================
 
 from toolbox.rename_rules import apply_rules, join_name, split_name
+from toolbox.desktop_batch_rename import RenameRequest, execute, prepare, undo
 
 
 class RenameBatchPage(BasePage):
-    SESSION_FIELDS = ("files", "history", "cfg")
+    SESSION_FIELDS = ("files", "history", "cfg", "_undo_pending")
 
     def session_restored(self):
         self._collect()
@@ -43,9 +45,11 @@ class RenameBatchPage(BasePage):
     def __init__(self, app):
         super().__init__(app)
         self.files: list[dict] = []       # {path, stem, ext, new, status}
-        self.history: list[tuple[str, str]] = []   # (旧path, 新path)
+        self.history = []   # L3 verified move receipts; never raw path pairs
         self.cfg: dict = {}
         self._icons: list = []
+        self._busy = False
+        self._undo_pending = False
         self.setAcceptDrops(True)
 
         layout = QVBoxLayout(self)
@@ -205,6 +209,16 @@ class RenameBatchPage(BasePage):
         h.addWidget(self._separator(vertical=True))
         self.status = self._caption("")
         h.addWidget(self.status, 1)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setFixedWidth(90)
+        self.progress.hide()
+        h.addWidget(self.progress)
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.setProperty("variant", "secondary")
+        self.cancel_btn.clicked.connect(self._cancel)
+        self.cancel_btn.hide()
+        h.addWidget(self.cancel_btn)
 
         run_btn = self._icon_button("执行改名", "check", "primary")
         run_btn.setToolTip("对将要改名的文件执行重命名（有选中行时只改选中行）")
@@ -534,7 +548,8 @@ class RenameBatchPage(BasePage):
         self.o_sub.setToolTip("添加文件夹时是否递归扫描子文件夹")
         grid.addWidget(self.o_sub, 0, 1)
         self.o_dir_rename = QCheckBox("文件夹改名")
-        self.o_dir_rename.setToolTip("添加文件夹时把子文件夹本身也加入改名列表")
+        self.o_dir_rename.setToolTip("文件夹改名暂不可用；仍可添加文件夹内的文件进行改名")
+        self.o_dir_rename.setEnabled(False)
         grid.addWidget(self.o_dir_rename, 1, 0)
         self.o_conflict = QCheckBox("解决同名冲突（自动加序号）")
         self.o_conflict.setChecked(True)
@@ -553,6 +568,8 @@ class RenameBatchPage(BasePage):
             return default
 
     def _collect(self, *_):
+        if self._busy:
+            return
         self.cfg = {
             "whole": {
                 "case": ["", "upper", "lower", "capital"][self.w_case.currentIndex()],
@@ -610,7 +627,7 @@ class RenameBatchPage(BasePage):
         return [x for x in self.files if x["ext"].lower() in keep or ("." + x["ext"].lower()) in keep]
 
     def _refresh(self):
-        if getattr(self, "_tm_busy", False):
+        if self._busy or getattr(self, "_tm_busy", False):
             return
         now = datetime.now()
         items = self._filter_files()
@@ -634,6 +651,8 @@ class RenameBatchPage(BasePage):
         self._render()
 
     def _textmode_apply(self):
+        if self._busy or getattr(self, "_tm_busy", False):
+            return
         lines = self.tm_edit.toPlainText().splitlines()
         items = self._filter_files()
         for i, item in enumerate(items):
@@ -671,6 +690,8 @@ class RenameBatchPage(BasePage):
 
     # ==================== 文件管理 ====================
     def _add(self, from_dir: bool):
+        if self._busy:
+            return
         if from_dir:
             d = QFileDialog.getExistingDirectory(self, "选择文件夹")
             if not d:
@@ -708,11 +729,16 @@ class RenameBatchPage(BasePage):
             self._tm_busy = False
 
     def _clear(self):
+        if self._busy:
+            return
         self.files.clear()
         self.history.clear()
+        self._undo_pending = False
         self._render()
 
     def _invert(self):
+        if self._busy:
+            return
         sm = self.table.selectionModel()
         for r in range(self.table.rowCount()):
             idx = self.table.model().index(r, 0)
@@ -726,7 +752,61 @@ class RenameBatchPage(BasePage):
                 sm.select(idx, Qt.ItemIsSelectable | Qt.Deselect)
 
     # ==================== 执行 / 撤销 ====================
+    def has_active_tasks(self):
+        return self._busy
+
+    def _set_busy(self, busy):
+        self._busy = busy
+        self.progress.setVisible(busy)
+        self.cancel_btn.setVisible(busy)
+        self.cancel_btn.setEnabled(busy)
+        if busy:
+            widgets = [btn for btn, _name, _role in self._icons] + [self.tabs, self.table]
+            self._busy_enabled = [(widget, widget.isEnabled()) for widget in widgets]
+            for widget, _enabled in self._busy_enabled:
+                widget.setEnabled(False)
+        else:
+            for widget, enabled in getattr(self, "_busy_enabled", ()):
+                widget.setEnabled(enabled)
+            self._busy_enabled = []
+
+    def _cancel(self):
+        if self._busy and getattr(self, "_cancel_event", None) is not None:
+            self._cancel_event.set()
+            self.cancel_btn.setEnabled(False)
+            self.status.setText("正在取消，已完成的记录会保留…")
+
+    def _confirm(self, title, message):
+        self._cancel_event = threading.Event()
+        self._set_busy(True)
+        try:
+            accepted = QMessageBox.question(self, title, message,
+                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Cancel) == QMessageBox.Yes
+        except Exception:
+            self._set_busy(False)
+            self.status.setText("确认未完成，文件未改动")
+            return False
+        if not accepted:
+            self._set_busy(False)
+        return accepted
+
+    def _apply_outcomes(self, outcomes, *, restoring=False):
+        by_path = {os.path.normcase(item["path"]): item for item in self.files}
+        for result in outcomes:
+            item = by_path.get(os.path.normcase(result.source))
+            if item is None:
+                continue
+            if result.moved:
+                item["path"] = result.destination
+                item["stem"], item["ext"] = split_name(os.path.basename(result.destination), True)
+            item["status"] = "已撤销" if restoring and result.success else result.message
+
     def _run(self):
+        if self._busy:
+            return
+        if self._undo_pending:
+            self.app.toast("上次撤销或核验尚未完成，请先重试撤销或核对文件", "warning")
+            return
         items = self._filter_files()
         pending = [x for x in items if x.get("new") and x["new"] != os.path.basename(x["path"])]
         if not pending:
@@ -737,77 +817,97 @@ class RenameBatchPage(BasePage):
         # 选中行号按表格当前显示顺序（可能已排序）取记录
         shown = self._shown or items
         batch = pending if sel_rows is None else [x for i, x in enumerate(shown) if i in sel_rows and x in pending]
+        if not batch:
+            self.app.toast("选中行中没有需要改名的文件", "warning")
+            return
+        requests = tuple(RenameRequest(item["path"], item["new"]) for item in batch)
+        if not self._confirm("执行改名",
+                f"将对预览中的 {len(requests)} 个文件在各自原目录执行改名。\n"
+                "目标已存在时该项会失败；执行后可撤销。是否执行？"):
+            return
+        cancel = self._cancel_event.is_set
 
         def job():
-            ok, fail = 0, []
-            self.history.clear()
-            for item in batch:
-                folder = os.path.dirname(item["path"])
-                dst = os.path.join(folder, item["new"])
-                try:
-                    if os.path.exists(dst):
-                        fail.append((item, "目标已存在"))
-                        item["status"] = "冲突"
-                        continue
-                    os.rename(item["path"], dst)
-                    self.history.append((dst, item["path"]))   # 撤销用
-                    item["path"] = dst
-                    item["status"] = "成功"
-                    ok += 1
-                except OSError as e:
-                    fail.append((item, str(e)))
-                    item["status"] = "失败"
-            return ok, fail
+            return execute(prepare(requests, cancel=cancel), cancel=cancel)
 
         def done(res, err):
+            self._set_busy(False)
             if err:
-                self.status.setText(f"执行出错：{err}")
+                self.status.setText(f"改名未执行：{err}")
+                self.app.toast(f"改名未执行：{err}", "warning")
                 return
-            ok, fail = res
-            stem_, ext_ = split_name(os.path.basename(batch[0]["path"]), True)
-            self.status.setText(f"改名完成 {ok}/{len(batch)}" + (f"，{len(fail)} 失败" if fail else ""))
-            self.app.toast(f"批量改名完成 {ok}/{len(batch)}", "success" if not fail else "warning")
+            self._apply_outcomes(res.outcomes)
+            receipts = [result.receipt for result in res.outcomes if result.receipt is not None]
+            if receipts:
+                self.history = receipts
+                self._undo_pending = any(not receipt.verified for receipt in receipts)
+            ok = sum(result.success for result in res.outcomes)
+            state = "已取消" if res.cancelled else "改名完成"
+            self.status.setText(f"{state} {ok}/{len(requests)}" + ("，请查看逐项状态" if ok < len(requests) else ""))
+            self.app.toast(f"{state} {ok}/{len(requests)}", "success" if ok == len(requests) else "warning")
             self._render()
             self._fill_textmode()
 
-        run_bg(job, done)
+        self.status.setText("正在校验并改名…")
+        try:
+            run_bg(job, done, owner=self)
+        except Exception:
+            self._set_busy(False)
+            self.status.setText("改名任务未能启动，文件未改动")
 
     def _undo(self):
+        if self._busy:
+            return
         if not self.history:
             self.app.toast("没有可撤销的改名记录", "warning")
             return
-        pairs = list(self.history)
+        receipts = tuple(self.history)
+        if not self._confirm("撤销改名",
+                f"将尝试把上次改名的 {len(receipts)} 个文件恢复原名。\n"
+                "文件变化或原名被占用时该项会失败，未完成记录将保留。是否撤销？"):
+            return
+        cancel = self._cancel_event.is_set
 
         def job():
-            ok = 0
-            for new, old in reversed(pairs):
-                try:
-                    os.rename(new, old)
-                    ok += 1
-                except OSError:
-                    pass
-            self.history.clear()
-            return ok
+            return undo(receipts, cancel=cancel)
 
-        def done(ok, err):
+        def done(res, err):
+            self._set_busy(False)
             if err:
                 self.status.setText(f"撤销出错：{err}")
+                self._undo_pending = True
+                self.app.toast(f"撤销未完成：{err}，记录已保留", "warning")
                 return
-            self.status.setText(f"已撤销 {ok} 个")
-            self.app.toast(f"撤销 {ok} 个改名", "info")
-            for x in self.files:
-                x["status"] = ""
+            self._apply_outcomes(res.outcomes, restoring=True)
+            self.history = list(res.remaining)
+            self._undo_pending = bool(self.history)
+            ok = sum(result.success for result in res.outcomes)
+            detail = f"，{len(self.history)} 条未完成记录已保留" if self.history else ""
+            state = "已取消撤销，已还原" if res.cancelled else "已撤销"
+            self.status.setText(f"{state} {ok} 个" + detail)
+            self.app.toast(f"撤销 {ok} 个改名" + detail, "warning" if self.history else "info")
             self._collect()
             self._fill_textmode()
 
-        run_bg(job, done)
+        self.status.setText("正在校验并撤销…")
+        try:
+            run_bg(job, done, owner=self)
+        except Exception:
+            self._set_busy(False)
+            self.status.setText("撤销任务未能启动，记录已保留")
 
     # ==================== 拖放 ====================
     def dragEnterEvent(self, e):
+        if self._busy:
+            e.ignore()
+            return
         if e.mimeData().hasUrls():
             e.acceptProposedAction()
 
     def dropEvent(self, e):
+        if self._busy:
+            e.ignore()
+            return
         from PySide6.QtCore import QUrl
         added = False
         for u in e.mimeData().urls():
