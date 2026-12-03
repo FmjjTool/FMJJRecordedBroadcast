@@ -706,3 +706,11 @@ I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为�
 - writer11/90、root组合55断言均通过，重叠不相加；静态终审220d4b57…无本批阻断。最终源b5313395…，root acceptance4914e7b7…冻结12源/743证据、AST/无导入compile/精确副本。11依赖未变，旧P0/P1动态矩阵不虚称重跑。
 - P2前置19:53:37直连fetch成功，当时main b85200a6、origin/main/基线733dc293，本地91/远端0。仅四路径自有内容正常本地提交，保留并行main/index/WIP，task仍[ ]；不push/构建/发布/真实数据/用户实例操作，_smoking留证不清理。
 - 输入wire仅设计，可信worker/双向transport/ABI、精确卷逻辑reader/验证发布、完整DLL/发布者/硬抢占/OS额度/未知Popen及既列真实环境仍open，7z/volume/split继续拒绝，旧failed/idle/ZIP partial/native首错不改标。
+
+## SEC-13 现行补齐：有界输入查询协议与父端 broker（2026-12-03）
+
+详见[本批专项](SEC-13_2026-12-01.md#2026-12-03-现行补齐有界输入查询协议与父端-broker)。仅新增两个L5输入codec/broker，12依赖不变；一dispatch一exact request/reply，仅COUNT/ENTRY/READ，无FINISH/业务成功字符串。固定A7IQ/A7IP、原request全关联、exact flat frozen DTO、请求≤64/回复≤65596，先总长后复制。broker只借用exact已open registry，序号/额度/单token/最后clock flags均受控；潜在完整reply在read前预扣，short不退款，本地close零来源生命周期，历史结果按最后getter/read线性化。
+
+最终独测296/296、1686唯一断言（主完整矩阵1683，末clock替换仅加3条同步观测）、零harness/drift/意外audit拒绝；主report9ed2cce6…。原9项helper op参数重名错误在产品调用前发生，后继driver修工具后原矩阵通过，无产品RED或改源码。重叠roundtrip11/末clock15不重复相加。writer7案121断言、root输入→独立P0输出/host seal组合79断言均过；静态cb67081e无本批阻断。14源/776证据封存56c1ae5d4e4edc0b6adf7bed29b187b7fbe87e508b434948b72869393bbeea5b，12依赖未变，旧P0/P1/P2-A未虚称重跑。
+
+21:29:37直连fetch成功，main3bfc6de0、origin/main/基线733dc293，本地103/远端0；仅5路径自有内容正常本地提交，保留并行main/index/WIP，task仍[ ]。隔离虚构raw native/clock，无真实账户/数据/用户实例/业务网络，不push/构建/发布，_smoking长期保留。后继卷组逻辑reader仅设计，worker/transport/ABI/验证发布、DLL/发布者/硬抢占/OS额度和既列真实环境仍open；7z/volume/split继续拒绝，旧failed/idle/ZIP partial/native首错不改标，SEC-13整组未完成。
