@@ -44,6 +44,8 @@
       state.polling = true;
       return ctx.api('/api/jobs/' + encodeURIComponent(id)).then(function (job) {
         if (state.epoch !== epoch || state.id !== id) return;
+        if (!job || job.id !== id || ['queued','running','stopping','done','error','cancelled'].indexOf(job.status) < 0
+            || namespace === 'music-entity-export' && job.kind !== 'music_entity_basic_export') throw new Error('任务编号或类型未匹配');
         state.job = job;
         state.error = '';
         state.unknown = false;
@@ -62,11 +64,14 @@
       var epoch = ++state.epoch;
       state.pending = true; state.active = false; state.id = ''; state.job = null;
       state.summary = null; state.error = ''; state.unknown = false;
+      state.exportSubmission = namespace === 'music-entity-export' && path === '/api/music-complete/entity/export/start'
+        ? { plan_id: payload.plan_id, batch_id: payload.batch_id, revision: payload.revision,
+          offset: payload.offset, count: payload.count, format: payload.format } : null;
       notify();
       return ctx.post(path, payload).then(function (result) {
         if (epoch !== state.epoch) return false;
         var id = typeof result.job === 'string' ? result.job : result.job && result.job.id;
-        if (!id || typeof id !== 'string') throw new Error('未收到任务编号');
+        if (typeof id !== 'string' || !/^[0-9a-f]{12}$/.test(id)) throw new Error('未收到有效任务编号');
         state.id = id; state.active = true; state.unknown = false;
         return true;
       }).catch(function (error) {
@@ -81,6 +86,45 @@
       });
     }
     function resume() { state.error = ''; notify(); return poll(); }
+    function settleExportStatus(result) {
+      var submitted = state.exportSubmission, p = result && result.plan;
+      if (namespace !== 'music-entity-export' || !state.unknown || state.pending || state.id || !submitted || !p
+          || ['failed','cancelled'].indexOf(result.status) < 0 || p.status !== result.status
+          || result.batch_id !== submitted.batch_id || result.revision !== submitted.revision
+          || result.completed_count !== submitted.offset
+          || Object.keys(submitted).some(function (key) { return p[key] !== submitted[key]; })) return false;
+      // The caller already validated this frozen batch DTO. Only an explicit
+      // terminal read for the same submitted plan can unlock manual preparation.
+      state.unknown = false; state.error = ''; state.exportSubmission = null;
+      state.epoch += 1; notify(); return true;
+    }
+    function reconnectExport(id) {
+      if (state.pending || state.polling || !state.unknown || state.id || !state.exportSubmission) return Promise.resolve(false);
+      var epoch = ++state.epoch, submitted = state.exportSubmission;
+      state.pending = true; state.error = ''; notify();
+      return ctx.api('/api/jobs/' + encodeURIComponent(id)).then(function (job) {
+        if (state.epoch !== epoch) return false;
+        var result = job && job.result, p = result && result.plan;
+        // An entered ID is only a candidate. Do not expose its cancellation or
+        // attachment capability until the completed receipt proves this plan.
+        if (!job || job.id !== id || job.kind !== 'music_entity_basic_export' || job.status !== 'done'
+            || !result || !p || result.batch_id !== submitted.batch_id || result.revision !== submitted.revision
+            || result.format !== submitted.format || result.basic_fields_only !== true
+            || result.status !== 'awaiting_job' || p.status !== 'awaiting_job' || result.completed_count !== submitted.offset
+            || Object.keys(submitted).some(function (key) { return p[key] !== submitted[key]; })
+            || !p.range || p.range.start !== submitted.offset + 1 || p.range.end !== submitted.offset + submitted.count) {
+          throw new Error('原导出任务尚未完成或任务回执未匹配');
+        }
+        state.id = id; state.job = job; state.active = false; state.unknown = false;
+        state.summary = result; state.summaryVersion += 1; state.error = '';
+        return true;
+      }).catch(function () {
+        if (state.epoch === epoch) state.error = '重接任务未确认。请核对原任务编号，待原任务完成后重读；导出仍保持锁定。';
+        return false;
+      }).finally(function () {
+        if (state.epoch === epoch) { state.pending = false; notify(); }
+      });
+    }
     function cancel() {
       if (!state.id || !state.active || state.pending) return Promise.resolve();
       state.pending = true; notify();
@@ -111,11 +155,18 @@
       if (state.unknown) {
         var handle = h('input', { class: 'input', 'aria-label': '原任务编号', placeholder: '任务页中的原任务编号', maxlength: '128' });
         actions.appendChild(handle);
-        actions.appendChild(h('button', { class: 'btn small', type: 'button', onclick: function () {
+        actions.appendChild(h('button', { class: 'btn small', type: 'button', disabled: state.pending || state.polling, onclick: function () {
+          if (state.pending || state.polling) return;
           var id = handle.value.trim();
-          if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) { handle.focus(); return; }
+          if (!/^[0-9a-f]{12}$/.test(id)) { handle.focus(); return; }
+          if (namespace === 'music-entity-export') { reconnectExport(id); return; }
           state.id = id; state.active = true; state.unknown = false; state.error = ''; state.epoch += 1; resume();
         } }, '重接任务'));
+      }
+      if (state.job && state.job.id === state.id && state.job.status === 'done'
+          && /^[0-9a-f]{12}$/.test(state.id) && state.job.download === '/api/jobs/' + state.id + '/download'
+          && Array.isArray(state.job.files) && state.job.files.length && typeof ctx.withToken === 'function') {
+        actions.appendChild(h('a', { class: 'btn primary', href: ctx.withToken(state.job.download), download: '' }, '导出结果包'));
       }
       node.appendChild(actions);
     }
@@ -123,7 +174,7 @@
     setTimeout(function () { if (current()) { changed(); if (state.active && !state.error) poll(); } }, 0);
     return { node: node, busy: function () { return state.pending || state.active; },
       unknown: function () { return state.unknown; }, start: start, resume: resume, cancel: cancel,
-      getState: function () { return state; } };
+      getState: function () { return state; }, settleExportStatus: settleExportStatus };
   }
 
   window.MusicCompleteUI = { jobPanel: makeJobPanel };

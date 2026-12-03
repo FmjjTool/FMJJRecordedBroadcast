@@ -1,8 +1,9 @@
 """L3 owner for one WebUI app's read-only music snapshots and matching.
 
 The frozen catalog, matcher and entity catalog remain the sole business owners.
-This facade adds lifecycle and DTO boundaries only; it has no cloud write,
-export, media download, legacy resolver, account or configuration mutation path.
+This facade owns lifecycle and DTO boundaries and delegates explicitly confirmed
+bounded basic-field exports. It has no cloud write, media download, legacy
+resolver, account or configuration mutation path.
 """
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import threading
 from .music_complete_catalog import CompleteSongCatalog
 from .music_complete_match import CompleteSongMatcher
 from .music_entity_catalog import MusicEntityCatalog
+from .webui_music_entity_batch import MusicEntityBatchExports
 
 _FIELDS={
     'local_query':{'snapshot_id','query','singer','album','date_from','date_to','sort','direction','page_size','cursor'},
@@ -24,18 +26,23 @@ _FIELDS={
     'entity_query':{'entity_id','query','sort','direction','page_size','cursor'},
     'entity_batch':{'entity_id','ids','all'},
     'entity_batch_page':{'batch_id','offset','page_size'},
+    'entity_export_prepare':{'batch_id','format'},
+    'entity_export_status':{'batch_id'},
+    'entity_export':{'plan_id','batch_id','revision','offset','count','format','confirmed'},
 }
 
 
 class MusicCompleteOwner:
-    def __init__(self, *, catalog=None, matcher=None, entities=None):
+    def __init__(self, *, catalog=None, matcher=None, entities=None, entity_exports=None):
         self.catalog=catalog if catalog is not None else CompleteSongCatalog()
         self.matcher=matcher if matcher is not None else CompleteSongMatcher(self.catalog)
         self.entities=entities if entities is not None else MusicEntityCatalog()
+        self.entity_exports=entity_exports if entity_exports is not None else MusicEntityBatchExports(self.entities)
         self._closed=threading.Event()
 
     def close(self):
         self._closed.set()
+        self.entity_exports.close()
         try:
             self.matcher.close()
         finally:
@@ -121,3 +128,22 @@ class MusicCompleteOwner:
         return {'batch_id':body['batch_id'],'total':len(records),'offset':offset,
             'items':items,'has_more':following<len(records),
             'next_offset':following if following<len(records) else None}
+
+    def entity_export_prepare(self,payload):
+        return self.entity_exports.prepare(self.payload('entity_export_prepare',payload))
+
+    def entity_export_status(self,payload):
+        return self.entity_exports.status(self.payload('entity_export_status',payload))
+
+    def claim_entity_export(self,payload):
+        return self.entity_exports.claim(self.payload('entity_export',payload))
+
+    def entity_export_submission_failed(self,plan_id):
+        self.entity_exports.submission_failed(plan_id)
+
+    def bind_entity_export_job(self,plan_id,status):
+        self.entity_exports.bind_job(plan_id,status)
+
+    def run_entity_export(self,plan_id,output_dir,**kwargs):
+        self._check()
+        return self.entity_exports.run(plan_id,output_dir,**kwargs)

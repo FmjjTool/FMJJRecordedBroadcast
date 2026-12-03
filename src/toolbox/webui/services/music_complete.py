@@ -62,3 +62,36 @@ class MusicCompleteService:
 
     def entity_batch_page(self, payload):
         return self.owner.entity_batch_page(payload)
+
+    def entity_export_prepare(self,payload):
+        return self.owner.entity_export_prepare(payload)
+
+    def entity_export_status(self,payload):
+        return self.owner.entity_export_status(payload)
+
+    def start_entity_export(self,payload):
+        if self.jobs is None: raise ValueError('任务服务不可用')
+        plan_id=self.owner.claim_entity_export(payload)
+        def run(job):
+            try:
+                # Audited L3 sink bounds: 64 MiB source files + 65 MiB ZIP,
+                # <=310 outputs plus directories and one publication temporary.
+                with job.native_output_scope(max_bytes=129*1024*1024,max_entries=512):
+                    return self.owner.run_entity_export(plan_id,job.workspace,
+                        checkpoint=job.checkpoint,
+                        on_progress=lambda message,value:job.update(message,value),
+                        publish_file=job.add_native_file,is_cancelled=lambda:bool(job.cancel_requested))
+            except InterruptedError:
+                job.files=[]
+                raise JobCancelled() from None
+            except BaseException:
+                job.files=[]
+                job.checkpoint()
+                raise
+        try:
+            task=self.jobs.submit('music_entity_basic_export',run)
+            self.owner.bind_entity_export_job(plan_id,lambda:None if task.active else task.status)
+            return {'job':task.id}
+        except BaseException:
+            self.owner.entity_export_submission_failed(plan_id)
+            raise

@@ -81,6 +81,10 @@ class _Batch:
     source_complete: bool
     scope: str
     size: int
+    platform: str
+    kind: str
+    name: str
+    snapshot_kind: str
 
 
 def _norm(value): return unicodedata.normalize('NFC',value).casefold()
@@ -327,7 +331,8 @@ class MusicEntityCatalog:
                 raise EntityCatalogError('limited','实体选择缓存已满')
             batch=_Batch('v_'+secrets.token_urlsafe(24),entity.id,entity.created,
                 tuple(entity.rows[i] for i in indexes),tuple(self._row_id(entity,i,entity.rows[i]) for i in indexes),
-                entity.revision,entity.complete,scope,size)
+                entity.revision,entity.complete,scope,size,entity.target.platform,
+                entity.target.kind,entity.name,entity.snapshot_kind)
             self._batches[batch.id]=batch
             return {'batch_id':batch.id,'entity_id':entity.id,'revision':batch.revision,'scope':scope,
                 'source_complete':batch.source_complete,'total':len(batch.rows),'preview_truncated':len(batch.rows)>20,
@@ -342,3 +347,15 @@ class MusicEntityCatalog:
             batch=self._batches.get(batch_id)
             if batch is None: raise EntityCatalogError('expired','实体选择已过期，请重新选择')
             return batch.rows
+
+    def batch_descriptor(self,batch_id):
+        """Return the frozen selection contract without exposing private storage."""
+        with self._lock:
+            self.batch_records(batch_id)
+            batch=self._batches[batch_id]
+            return {'batch_id':batch.id,'entity_id':batch.entity_id,
+                'revision':batch.revision,'scope':batch.scope,
+                'source_complete':batch.source_complete,'total':len(batch.rows),
+                'platform':batch.platform,'kind':batch.kind,'name':batch.name,
+                'snapshot_kind':batch.snapshot_kind,
+                'expires_in':max(0,int(TTL_SECONDS-(self.clock()-batch.created)))}

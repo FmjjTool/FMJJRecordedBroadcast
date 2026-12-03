@@ -9,7 +9,8 @@
     order: { order: '', asc: true }, cursors: [''], pageIndex: 0,
     page: null, needsPage: false, loading: false, batchLoading: false, batchSubmitting: false,
     batch: null, batchPage: null, batchOffset: 0, batchUncertain: false,
-    notice: '', batchNotice: '', pendingAction: ''
+    notice: '', batchNotice: '', pendingAction: '',
+    exportState: null, exportRead: 0, exportLoading: false, exportNotice: ''
   };
   var names = { qq: 'QQ 音乐', netease: '网易云音乐', kugou: '酷狗音乐', kuwo: '酷我音乐', '5sing': '5sing 音乐' };
   var kinds = { playlist: '歌单', album: '专辑', artist: '歌手' };
@@ -39,14 +40,16 @@
       if (locked() || !entityId()) return;
       saved.query = query.value.trim(); resetPage(); readPage('', 0);
     });
-    var jobs;
+    var jobs, exportJobs;
+    var exportHost = h('div', { class: 'mc-entity-export', 'aria-label': '批次基础信息导出' });
     var widths = [0.5, 0.6, 5, 1.1], batchWidths = [0.6, 5, 1.1];
 
     function current() {
       return saved.mount === mount && host.isConnected && !host.hidden && (!ctx.isCurrent || ctx.isCurrent());
     }
     function jobBusy() { return !!jobs && (jobs.busy() || jobs.unknown()); }
-    function locked() { return jobBusy() || saved.loading || saved.batchLoading || !!(ctx.isBusy && ctx.isBusy()); }
+    function exportBusy() { return !!exportJobs && (exportJobs.busy() || exportJobs.unknown()); }
+    function locked() { return jobBusy() || exportBusy() || saved.loading || saved.batchLoading || saved.exportLoading || !!(ctx.isBusy && ctx.isBusy()); }
     function entityId() { return saved.entity && saved.entity.entity_id || ''; }
     function pickedCount() { return Object.keys(saved.selected).length; }
     function text(value) { return value == null || value === '' ? '—' : String(value); }
@@ -101,6 +104,10 @@
       });
       batchHost.querySelectorAll('button').forEach(function (node) {
         node.disabled = block || node.getAttribute('data-mc-disabled') === 'true';
+      });
+      exportHost.querySelectorAll('button').forEach(function (node) {
+        var read = node.getAttribute('data-export-status') === 'true';
+        node.disabled = (read ? saved.exportLoading : block) || node.getAttribute('data-mc-disabled') === 'true';
       });
     }
     function conditionalButton(label, action, disabled, title) {
@@ -215,7 +222,99 @@
         (p.items || []).map(function (row) { return { row_no: row.row_no, details: [row.title, row.singer, row.album].map(text).join(' ') }; }), batchWidths, { menuHost: wrap });
       sync();
     }
-    function redraw() { drawStatus(); drawRows(); drawBatch(); sync(); }
+    function exportValid(result, id) {
+      if (!result || result.batch_id !== id || !saved.batch || result.revision !== saved.batch.revision
+          || result.total !== saved.batch.total || !Number.isSafeInteger(result.total) || result.total < 1 || result.total > 10000
+          || !Number.isSafeInteger(result.completed_count) || !Number.isSafeInteger(result.remaining_count)
+          || result.completed_count < 0 || result.remaining_count < 0
+          || result.completed_count + result.remaining_count !== result.total || !Array.isArray(result.completed_ranges)
+          || result.completed_ranges.length > 34 || result.round_limit !== 300 || result.format !== 'basic_all'
+          || result.basic_fields_only !== true) return false;
+      var end = 0;
+      if (!result.completed_ranges.every(function (range) {
+        if (!range || range.start !== end + 1 || !Number.isSafeInteger(range.end)
+            || range.end < range.start || range.end - range.start >= 300) return false;
+        end = range.end; return true;
+      }) || end !== result.completed_count) return false;
+      if (result.remaining_count ? (!result.remaining_range || result.remaining_range.start !== end + 1
+          || result.remaining_range.end !== result.total) : result.remaining_range !== null) return false;
+      var p = result.plan;
+      if (!p) return result.status === 'ready' && end === 0;
+      if (!/^p_[A-Za-z0-9_-]{32}$/.test(p.plan_id) || p.batch_id !== id || p.revision !== result.revision
+          || p.format !== 'basic_all' || p.status !== result.status
+          || ['prepared','queued','running','awaiting_job','completed','failed','cancelled','closed'].indexOf(p.status) < 0
+          || !Number.isSafeInteger(p.offset) || p.offset < 0 || !Number.isSafeInteger(p.count)
+          || p.count < 1 || p.count > 300 || p.offset + p.count > result.total
+          || !p.range || p.range.start !== p.offset + 1 || p.range.end !== p.offset + p.count) return false;
+      return p.status === 'completed' ? p.offset + p.count === end : p.offset === end;
+    }
+    function drawExport() {
+      if (!current()) return;
+      var nodes = [], b = saved.batch, e = saved.exportState;
+      if (!b) { exportHost.replaceChildren(); return; }
+      if (saved.exportNotice) nodes.push(h('div', { class: 'mc-notice', role: 'alert' }, saved.exportNotice));
+      nodes.push(h('div', { class: 'small mc-wrap' }, '基础信息导出 · JSON、Excel、Markdown · 每轮最多 300 首；不补充歌词、封面或音频。'));
+      if (e) {
+        nodes.push(h('div', { class: 'mc-summary', role: 'status' }, '共 ' + count(e.total) + ' 首 · 已导出 ' + count(e.completed_count)
+          + ' 首 · 剩余 ' + count(e.remaining_count) + ' 首' + (e.remaining_range ? '（第 ' + count(e.remaining_range.start) + '–' + count(e.remaining_range.end) + ' 首）' : '')));
+        if (e.completed_ranges.length) nodes.push(h('div', { class: 'small mc-wrap' }, '已完成范围：' + e.completed_ranges.map(function (r) { return r.start + '–' + r.end; }).join('、')));
+        var p = e.plan;
+        if (p && p.status === 'prepared') nodes.push(h('div', { class: 'mc-summary' }, '本轮待确认：第 ' + p.range.start + '–' + p.range.end + ' 首，共 ' + p.count + ' 首。'));
+        if (e.status === 'cancelled' || e.status === 'failed') nodes.push(h('div', { class: 'small mc-wrap' }, '本轮未计入已完成范围；可重新准备本轮并确认。'));
+      }
+      var actions = h('div', { class: 'toolbar mc-actions' });
+      var read = button('重读导出状态', readExportStatus); read.setAttribute('data-export-status', 'true'); actions.appendChild(read);
+      var done = e && e.remaining_count === 0;
+      actions.appendChild(conditionalButton(e && e.completed_count ? '准备下一轮导出' : '准备基础信息导出', prepareExport, !!done || exportBusy()));
+      if (e && e.plan && e.plan.status === 'prepared') actions.appendChild(conditionalButton('确认导出第 ' + e.plan.range.start + '–' + e.plan.range.end + ' 首', confirmExport, false));
+      nodes.push(actions); exportHost.replaceChildren.apply(exportHost, nodes);
+    }
+    function readExportStatus() {
+      if (!saved.batch || saved.exportLoading) return;
+      var request = ++saved.exportRead, id = saved.batch.batch_id;
+      saved.exportLoading = true; saved.exportNotice = ''; drawExport(); sync();
+      ctx.post('/api/music-complete/entity/export/status', { batch_id: id }).then(function (result) {
+        if (request !== saved.exportRead || !saved.batch || saved.batch.batch_id !== id) return;
+        if (!exportValid(result, id)) throw new Error('导出状态未匹配');
+        saved.exportState = result;
+        if (exportJobs.settleExportStatus(result)) saved.exportNotice = '已核定本轮未计入完成范围；可重新准备并再次确认。';
+      }).catch(function () {
+        if (request === saved.exportRead && saved.batch && saved.batch.batch_id === id) saved.exportNotice = '读取导出状态失败，原批次已保留。请重读状态后继续。';
+      }).finally(function () {
+        if (request === saved.exportRead) { saved.exportLoading = false; if (saved.paint) saved.paint(); }
+      });
+    }
+    function prepareExport() {
+      if (locked() || !saved.batch || !current()) return;
+      var request = ++saved.exportRead, id = saved.batch.batch_id;
+      saved.exportLoading = true; saved.exportNotice = ''; drawExport(); sync();
+      ctx.post('/api/music-complete/entity/export/prepare', { batch_id: id, format: 'basic_all' }).then(function (result) {
+        if (request !== saved.exportRead || !saved.batch || saved.batch.batch_id !== id) return;
+        if (!exportValid(result, id) || !result.plan || result.plan.status !== 'prepared'
+            || result.plan.batch_id !== id || result.plan.revision !== result.revision
+            || result.plan.offset !== result.completed_count || !Number.isSafeInteger(result.plan.count)
+            || result.plan.count < 1 || result.plan.count > 300 || result.plan.offset + result.plan.count > result.total
+            || !result.plan.range || result.plan.range.start !== result.plan.offset + 1
+            || result.plan.range.end !== result.plan.offset + result.plan.count) throw new Error('导出范围未匹配');
+        saved.exportState = result;
+      }).catch(function () {
+        if (request === saved.exportRead && saved.batch && saved.batch.batch_id === id) saved.exportNotice = '准备导出未确认。请点「重读导出状态」核对，尚未执行导出。';
+      }).finally(function () {
+        if (request === saved.exportRead) { saved.exportLoading = false; if (saved.paint) saved.paint(); }
+      });
+    }
+    function confirmExport() {
+      if (locked() || !saved.batch || !saved.exportState || !current()) return;
+      var e = saved.exportState, p = e.plan;
+      if (!p || p.status !== 'prepared' || p.batch_id !== saved.batch.batch_id) return;
+      if (!window.confirm('导出第 ' + p.range.start + '–' + p.range.end + ' 首基础信息（本轮 ' + p.count + ' 首）？\n\n'
+          + '批次共 ' + e.total + ' 首，已完成 ' + e.completed_count + ' 首。本轮后剩余 ' + (e.remaining_count - p.count)
+          + ' 首，下一轮需要再次确认。只导出已读取的基础字段。')) return;
+      saved.exportNotice = '';
+      exportJobs.start('/api/music-complete/entity/export/start', { plan_id: p.plan_id, batch_id: p.batch_id,
+        revision: p.revision, offset: p.offset, count: p.count, format: p.format, confirmed: true }); sync();
+    }
+    function redraw() { drawStatus(); drawRows(); drawBatch(); drawExport(); sync(); }
     function readPage(cursor, index) {
       if (locked() || !entityId()) return;
       var request = ++saved.read, epoch = saved.epoch, id = entityId();
@@ -261,6 +360,7 @@
         if (!result || typeof result.batch_id !== 'string' || !result.batch_id || !Number.isSafeInteger(result.total) || result.total < 1) throw new Error('invalid batch receipt');
         saved.batchLoading = false; saved.batchSubmitting = false;
         saved.batch = result; saved.batchPage = null; saved.batchOffset = 0;
+        saved.exportState = null; saved.exportNotice = ''; saved.exportRead += 1; saved.exportLoading = false;
         if (saved.paint) saved.paint();
       }).catch(function () {
         if (request !== saved.batchSubmit || epoch !== saved.epoch) return;
@@ -329,7 +429,13 @@
       redraw();
       if (current() && saved.needsPage && !locked() && entityId()) readPage('', 0);
     });
+    exportJobs = ctx.jobPanel('music-entity-export', function (result) {
+      if (saved.batch && exportValid(result, saved.batch.batch_id)) { saved.exportState = result; saved.exportNotice = ''; }
+      if (saved.paint) saved.paint();
+      if (saved.batch && result && result.batch_id === saved.batch.batch_id) readExportStatus();
+    }, function () { redraw(); });
     host.appendChild(controls); host.appendChild(jobs.node); host.appendChild(statusHost); host.appendChild(rowsHost); host.appendChild(batchHost);
+    host.appendChild(exportHost); host.appendChild(exportJobs.node);
     platform.value = saved.draft.platform; kind.value = saved.draft.kind; target.value = saved.draft.target; query.value = saved.query;
     saved.paint = function () {
       if (!current()) return;

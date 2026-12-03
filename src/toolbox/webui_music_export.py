@@ -27,6 +27,7 @@ import zipfile
 
 from music.models import SearchResult, SongInfo
 from toolbox import webui_music
+from toolbox.native_export_file import NativeExportFile as _NativeExportFile
 
 MAX_RESULTS = 3
 MAX_ROWS = 300
@@ -519,3 +520,160 @@ class MusicSearchExports:
             raise _ExportError("音乐信息导出失败，请减少勾选歌曲并重试") from None
         finally:
             self._export_lock.release()
+
+
+class _NativeExportOutputs(_ExportOutputs):
+    """Existing byte/seek budgets with native held directory/file boundaries."""
+    def __init__(self,root,checkpoint,is_cancelled):
+        self.published={}
+        self.receipts={}
+        self._directories={Path(root)}
+        self._last_scan=0.0
+        self._deadline=time.monotonic()+180.0
+        super().__init__(root,lambda path:_NativeExportFile(self,path),checkpoint,is_cancelled)
+
+    def checkpoint(self):
+        # Native writes retain per-write growth budgets. A Job checkpoint scans
+        # all retained workspaces, so admit that expensive scan at most four
+        # times per second while checking cancellation/deadline on every call.
+        _check_cancel(self._is_cancelled)
+        now=time.monotonic()
+        if self.failed or now>=self._deadline: self.reject()
+        if now-self._last_scan>=0.25:
+            self._checkpoint();self._last_scan=time.monotonic()
+        _check_cancel(self._is_cancelled)
+
+    def _path(self,value):
+        from toolbox.media_file_guard import valid_name
+        self.checkpoint()
+        path=Path(value)
+        try:
+            relative=path.relative_to(self.root)
+            if not relative.parts or any(not valid_name(part) for part in relative.parts): self.reject()
+        except (ValueError,TypeError): self.reject()
+        return path
+
+    def mkdir(self,value):
+        from toolbox.native_media_directory import locked_directory
+        path=self._path(value)
+        relative=path.relative_to(self.root); current=self.root
+        directories=set(self._directories)
+        for part in relative.parts:
+            current/=part; directories.add(current)
+        if len(directories)>32: self.reject()
+        with locked_directory(path,create=True): self.checkpoint()
+        self._directories=directories
+
+
+class BasicRecordExports:
+    """Public bounded export capability; never search, resolve or fetch metadata."""
+    def export_records(self,records,source,plan,output_dir,*,checkpoint,
+                       on_progress=lambda message,value:None,is_cancelled=lambda:False):
+        from contextlib import ExitStack
+        from music.complete_metadata import MetadataSong,_id
+        from toolbox.native_media_directory import locked_directory
+        from toolbox.media_file_guard import Directory
+        if not callable(checkpoint) or not callable(is_cancelled):
+            raise _ExportError('基础信息导出缺少受控任务边界')
+        if (type(records) is not tuple or not 1<=len(records)<=MAX_ROWS
+                or type(source) is not dict or type(plan) is not dict
+                or set(source)!={'batch_id','entity_id','revision','scope','source_complete','total','platform','kind','name','snapshot_kind','expires_in'}
+                or set(plan)!={'batch_id','revision','offset','count','format'}
+                or type(source['batch_id']) is not str or not re.fullmatch(r'v_[A-Za-z0-9_-]{32}',source['batch_id'])
+                or type(source['entity_id']) is not str or not re.fullmatch(r'e_[A-Za-z0-9_-]{32}',source['entity_id'])
+                or type(source['revision']) is not str or not re.fullmatch(r'[a-f0-9]{64}',source['revision'])
+                or source['scope'] not in {'entity','selection'} or type(source['source_complete']) is not bool
+                or source['scope']=='entity' and not source['source_complete']
+                or type(source['total']) is not int or not 1<=source['total']<=10000
+                or type(source['expires_in']) is not int or not 0<=source['expires_in']<=900
+                or source['platform'] not in {'qq','netease','5sing'}
+                or source['kind'] not in {'playlist','album','artist'}
+                or source['snapshot_kind'] not in {'single_response','fixed_membership','page_totals_only'}
+                or type(source['name']) is not str or len(source['name'])>1000
+                or any(ord(c)<32 or ord(c)==127 or 0xD800<=ord(c)<=0xDFFF for c in source['name'])
+                or type(plan.get('offset')) is not int or plan['offset']<0
+                or type(plan.get('count')) is not int or plan['count']!=len(records)
+                or type(source.get('total')) is not int or plan['offset']+len(records)>source['total']
+                or plan.get('batch_id')!=source.get('batch_id')
+                or plan.get('revision')!=source.get('revision')
+                or plan.get('format')!='basic_all'):
+            raise _ExportError('基础信息导出范围与冻结批次不一致')
+        cleaner=_Cleaner(); songs=[]; basic=[]
+        names={'qq':'QQ音乐','netease':'网易云音乐','5sing':'5sing音乐'}
+        for row in records:
+            checkpoint(); _check_cancel(is_cancelled)
+            if type(row) is not MetadataSong or row.platform not in names or row.platform!=source.get('platform'):
+                raise _ExportError('基础信息导出曲目来源无效')
+            _id(row.id,row.platform)
+            if (type(row.duration) is not int or not 0<=row.duration<=86400
+                    or any(type(value) is not str or len(value)>2048
+                        or any(ord(c)<32 or ord(c)==127 or 0xD800<=ord(c)<=0xDFFF for c in value)
+                        for value in (row.title,row.singer,row.album,row.url,row.mode))
+                    or not row.title
+                    or (row.platform=='5sing' and row.mode!={'yc':'原唱','fc':'翻唱','bz':'伴奏'}[row.id.split('/')[0]])):
+                raise _ExportError('基础信息导出曲目字段无效')
+            record=cleaner.walk(row.public()); basic.append(record)
+            songs.append(SongInfo(song_id=record['id'],song_name=record['title'],title=record['title'],
+                singer=record['singer'],album_name=record['album'],duration=record['duration'],
+                url=record['url'],mode=record['mode'],platform=row.platform,platform_name=names[row.platform]))
+        result=SearchResult(keyword='基础信息',songs=songs,total_songs=len(songs),
+            platforms_available=list(dict.fromkeys(song.platform_name for song in songs)))
+        try:
+            with ExitStack() as stack:
+                workspace=stack.enter_context(locked_directory(Path(output_dir)))
+                name='music-basic-'+secrets.token_hex(16)
+                handle,_,_=stack.enter_context(workspace.native.opened(name,workspace.handle,directory=True,temp=True))
+                staging=Directory(workspace.native,workspace.path/name,handle)
+                output=_NativeExportOutputs(staging.path,checkpoint,is_cancelled)
+                on_progress('生成本轮基础信息文件',0.1)
+                from music.exporter import export_all_formats
+                paths=export_all_formats(result,str(staging.path),literal_strings=True,output=output)
+                output.finish()
+                required=('原始JSON','汇总JSON','完整JSON','Excel','Markdown')
+                if type(paths) is not dict or any(Path(paths.get(key,'')) not in output.published for key in required):
+                    raise _ExportError('基础信息文件未完整生成，请重试本轮')
+                manifest={'schema_version':1,'basic_fields_only':True,
+                    'available_fields':['platform','id','title','singer','album','duration','url','mode'],
+                    'unavailable_fields':['lyrics','cover','audio_qualities','full_platform_metadata'],
+                    'source':cleaner.walk({key:source[key] for key in ('platform','kind','name','scope','source_complete','snapshot_kind','total','revision')}),
+                    'range':{'start':plan['offset']+1,'end':plan['offset']+len(records),'count':len(records)},
+                    'sanitized':bool(cleaner.redactions),
+                    'created_at':datetime.now(timezone(timedelta(hours=8))).isoformat(timespec='seconds')}
+                for filename,data in (('manifest.json',manifest),('basic_records.json',basic)):
+                    with output.open(staging.path/filename) as stream:
+                        stream.write(json.dumps(data,ensure_ascii=False,allow_nan=False,indent=2).encode('utf-8'))
+                files=tuple(output.published.items())
+                archive=staging.path/'基础信息导出.zip'
+                with output.open(archive,archive=True) as stream, zipfile.ZipFile(stream,'w',compression=zipfile.ZIP_STORED) as package:
+                    for index,(path,size) in enumerate(files,1):
+                        output.checkpoint()
+                        with locked_directory(path.parent) as parent, parent.file(path.name) as original:
+                            import hashlib,msvcrt
+                            from toolbox.recording_cover_storage import _WindowsApi
+                            receipt=output.receipts.get(path)
+                            if receipt is None or os.fstat(original.fileno()).st_size!=size or _WindowsApi().identity(msvcrt.get_osfhandle(original.fileno()))!=receipt.identity:
+                                output.reject()
+                            digest=hashlib.sha256()
+                            info=zipfile.ZipInfo(path.relative_to(staging.path).as_posix())
+                            with package.open(info,'w') as entry:
+                                received=0
+                                while True:
+                                    output.checkpoint(); chunk=original.read(65536)
+                                    if not chunk: break
+                                    received+=len(chunk);digest.update(chunk)
+                                    if received>size: output.reject()
+                                    if entry.write(chunk)!=len(chunk): output.reject()
+                                if received!=size or digest.digest()!=receipt.sha256: output.reject()
+                        on_progress(f'已打包 {index}/{len(files)} 个文件',0.5+0.45*index/len(files))
+                output.finish()
+                if archive not in output.published or archive not in output.receipts: output.reject()
+                checkpoint();_check_cancel(is_cancelled)
+                on_progress('本轮基础信息导出包已生成',1.0)
+                return {'count':len(records),'range':manifest['range'],'basic_fields_only':True,
+                    'file_count':len(files),'formats':['JSON','Excel','Markdown'],
+                    'sanitized':manifest['sanitized'],'summary':f'已导出第 {plan["offset"]+1}–{plan["offset"]+len(records)} 首基础信息'},archive,output.receipts[archive]
+        except InterruptedError: raise
+        except _ExportError: raise
+        except Exception:
+            checkpoint(); _check_cancel(is_cancelled)
+            raise _ExportError('基础信息导出失败：受控文件未完整生成，请重试本轮') from None

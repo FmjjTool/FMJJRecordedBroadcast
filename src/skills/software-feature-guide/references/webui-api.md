@@ -66,7 +66,7 @@
 下表由当前 app.py 的路由注册静态整理，并补充了服务端直接处理的认证路由和循环注册的动态路由。app.py 后续增删接口时，应在同一提交中更新本节。
 
 <!-- ROUTE_INDEX_START -->
-当前索引包含 338 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。
+当前索引包含 352 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。
 
 ### 账号配置（account-config）
 
@@ -257,6 +257,33 @@ analytics 是独立严格只读查询，只接受可选单个非空 scope=human/
 | --- | --- |
 | GET | /api/music-download |
 | GET | /api/music-download/qualities |
+
+### 完整歌曲与实体批次（music-complete）
+
+| 方法 | 路径 |
+| --- | --- |
+| POST | /api/music-complete/local/query/start |
+| POST | /api/music-complete/local/query |
+| POST | /api/music-complete/local/batch |
+| POST | /api/music-complete/local/batch/page |
+| POST | /api/music-complete/match/start |
+| POST | /api/music-complete/match/result |
+| POST | /api/music-complete/entity/start |
+| POST | /api/music-complete/entity/continue |
+| POST | /api/music-complete/entity/query |
+| POST | /api/music-complete/entity/batch |
+| POST | /api/music-complete/entity/batch/page |
+| POST | /api/music-complete/entity/export/prepare |
+| POST | /api/music-complete/entity/export/status |
+| POST | /api/music-complete/entity/export/start |
+
+本节补记既有 11 条完整歌曲/实体路由及新增 3 条基础信息导出路由。local/query/start、match/start、entity/start 与 entity/continue 返回 job；其余查询/批次接口沿用服务端快照与不透明标识，不接受浏览器任意文件路径或曲目对象。
+
+entity/export/prepare 严格接收 {batch_id,format}，format 固定 basic_all；status 严格接收 {batch_id}；start 严格接收 {plan_id,batch_id,revision,offset,count,format,confirmed}，confirmed 必须为 true、布尔值不能冒充整数。服务端冻结 owner、批次、版本与连续范围，每轮 1–300 首、整批最多 10000 首，plan 只能 claim 一次。来源不完整只能导出显式选中子集，不能冒充整份。最多 8 个批次状态，继承来源 15 分钟期限；活跃/未知任务不会因过期被当作可重放。
+
+start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅可信 done 终态累计已完成范围，error/cancelled/最终额度失败不计完成。响应丢失不自动重发：先 status 核对，手填任务编号还须核定已完成 result 的批次、revision、plan、offset/count/format/range 与 awaiting_job 回执。这里只导出已有基础字段，不追加平台请求、媒体下载或腾讯文档写回。
+
+原生 seekable 导出 writer 以 no-follow 持柄与不覆盖发布，每个文件由原 writer 封存 identity/size/SHA-256；打包同一读句柄核对成员回执，最终 ZIP 经专用 Job.add_native_file 登记及 DownloadTicket/ControlledDownloadResponse 流式核验，record_repair 不开放外来回执。底层源文件累计 64 MiB、单文件 32 MiB、ZIP 65 MiB、最多 310 个输出及 32 个目录；整轮 native_output_scope 预准入 129 MiB/512 entries 并持合作磁盘锁。busy submit/download 立即拒绝，不阻塞 get/cancel；180 秒和资源上限是合作检查，不能描述为 OS 硬配额或原生 I/O 硬抢占。
 
 ### 歌单（music-playlist）
 

@@ -13598,7 +13598,7 @@
       if (event.key === 'Enter') searchBtn.click();
     });
     var completeContext = {
-      h: h, post: post, api: api, cycleSort: cycleSort, columnTools: columnTools,
+      h: h, post: post, api: api, withToken: withToken, cycleSort: cycleSort, columnTools: columnTools,
       onSelectSong: selectSong,
       isBusy: function () { return busy; },
       isCurrent: function () { return !!searchCard && searchCard.isConnected && state.route === 'music_download'; }

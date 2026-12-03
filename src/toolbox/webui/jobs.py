@@ -506,6 +506,7 @@ class Job:
     _recording_artifacts: list = field(default_factory=list, init=False, repr=False)
     _download_leases: set = field(default_factory=set, init=False, repr=False)
     _recording_download_required: bool = field(default=False, init=False, repr=False)
+    _native_export_receipts_allowed: bool = field(default=False, init=False, repr=False)
     _publication_guard: object = field(default=None, init=False, repr=False)
     _publication_effect_factory: object = field(default=None, init=False, repr=False)
     _publication_bound: bool = field(default=False, init=False, repr=False)
@@ -513,7 +514,8 @@ class Job:
 
     def __post_init__(self):
         # Mutable public DTO fields must not downgrade a native output receipt.
-        self._recording_download_required = self.kind == "record_repair"
+        self._native_export_receipts_allowed = self.kind == "music_entity_basic_export"
+        self._recording_download_required = self.kind == "record_repair" or self._native_export_receipts_allowed
 
     @property
     def active(self):
@@ -596,6 +598,36 @@ class Job:
 
     def open_output(self, path):
         return _QuotaFile(self, path)
+
+    @contextmanager
+    def native_output_scope(self, *, max_bytes, max_entries):
+        """Lease quota-scan exclusion to one bounded trusted native producer.
+
+        Admission reserves its entire worst-case growth before yielding. The
+        caller must enforce those fixed byte/entry bounds before every native
+        side effect. Cooperating quota writers share this lock; this is not an
+        OS disk quota and cannot constrain uncooperative external writers.
+        Native cancellation/deadline checks remain the producer's obligation.
+        """
+        if (type(max_bytes) is not int or not 0 < max_bytes <= _MAX_JOB_DISK_BYTES
+                or type(max_entries) is not int or not 0 < max_entries <= _MAX_WORKSPACE_ENTRIES):
+            raise ValueError("原生产物预算无效")
+        self._checkpoint_state()
+        with self._disk_lock:
+            self._checkpoint_state()
+            try:
+                _disk_usage(self.workspace, _MAX_JOB_DISK_BYTES - max_bytes,
+                            _MAX_WORKSPACE_ENTRIES - max_entries)
+                self._checkpoint_state()
+                _disk_usage(self._storage_root or self.workspace,
+                            _MAX_RETAINED_DISK_BYTES - max_bytes,
+                            _MAX_STORAGE_ENTRIES - max_entries)
+                self._checkpoint_state()
+            except JobLimitError:
+                self._limit("disk")
+                raise JobLimitError(self.error) from None
+            yield
+            self.checkpoint()
 
     def open_recording_output(self, path):
         """Native FILE_CREATE output with the same write-before Job quotas."""
@@ -725,6 +757,22 @@ class Job:
                 self._recording_artifacts.append(_RecordingArtifact(target, receipt))
             self.files.append(target)
 
+    def add_native_file(self, path: str | Path, receipt: RecordingReceipt) -> None:
+        """Register the original native writer's sealed artifact capability."""
+        with self._disk_lock:
+            self.checkpoint()
+            try:
+                if not self._native_export_receipts_allowed or type(receipt) is not RecordingReceipt:
+                    raise ValueError
+                target = _artifact_path(path, self.workspace)
+                if target in self._recording_receipts:
+                    raise ValueError
+            except (OSError, ValueError, TypeError):
+                self._limit("artifact")
+                raise ValueError("任务原生产物回执无效") from None
+            self._recording_receipts[target] = receipt
+            self.add_file(target)
+
     def public(self) -> dict:
         with self._state_lock:
             return self._public_locked()
@@ -847,9 +895,26 @@ class JobManager:
         self._disk_lock = threading.RLock()
         self._download_leases: set[_DownloadLease] = set()
 
+    @contextmanager
+    def _disk_admission(self):
+        """Never wait for a native producer while holding the manager lock.
+
+        Only submission and recording-download admission use this gate. Their
+        existing scans remain reentrant; all other disk waits retain their
+        existing behavior. Refusal precedes any job, directory or lease change.
+        """
+        if self._closed:
+            raise ApiError("任务服务已关闭", status=503)
+        if not self._disk_lock.acquire(blocking=False):
+            raise ApiError("任务存储正忙，请稍后重试", status=429)
+        try:
+            yield
+        finally:
+            self._disk_lock.release()
+
     def submit(self, kind: str, fn) -> Job:
         now = time.time()
-        with self._lock:
+        with self._lock, self._disk_admission():
             if self._closed:
                 raise ApiError("任务服务已关闭", status=503)
             self._prune_locked(now)
@@ -1089,7 +1154,7 @@ class JobManager:
         deadline = time.monotonic() + _MAX_DOWNLOAD_SECONDS
         lease = None
         try:
-            with self._lock:
+            with self._lock, self._disk_admission():
                 job, artifact = ticket._job, ticket._artifact
                 if (self._closed or self._jobs.get(job.id) is not job
                         or not job._recording_download_required

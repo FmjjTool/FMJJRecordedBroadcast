@@ -809,6 +809,9 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.post("/api/music-complete/entity/query", lambda req: music_complete.entity_query(req.json))
     server.post("/api/music-complete/entity/batch", lambda req: music_complete.entity_batch(req.json))
     server.post("/api/music-complete/entity/batch/page", lambda req: music_complete.entity_batch_page(req.json))
+    server.post("/api/music-complete/entity/export/prepare", lambda req: music_complete.entity_export_prepare(req.json))
+    server.post("/api/music-complete/entity/export/status", lambda req: music_complete.entity_export_status(req.json))
+    server.post("/api/music-complete/entity/export/start", lambda req: music_complete.start_entity_export(req.json))
 
     def start_music_search(req):
         return music_download.start_search(dict(req.json or {}))
@@ -1304,6 +1307,7 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
         if isinstance(path, DownloadTicket):
             mime = ("video/mp2t" if path.filename.lower().endswith(".ts")
                     else "video/x-flv" if path.filename.lower().endswith(".flv")
+                    else "application/zip" if path.filename.lower().endswith(".zip")
                     else "application/octet-stream")
             return ControlledDownloadResponse(path, mime)
         job = jobs.get(job_id)
