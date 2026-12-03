@@ -38,7 +38,7 @@
     Content-Type: application/json
     Origin: http://127.0.0.1:8765
 
-    {"token":"<token>"}
+    {"token":"<主令牌>"}
 
 成功响应形态为 {"ticket":"<短期票据>","expires_in":43200}；票据只保存在内存中，不写入配置文件。
 
