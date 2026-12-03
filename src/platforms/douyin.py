@@ -596,143 +596,130 @@ class DouyinParser(PlatformBase):
     def _fetch_user_posts_http(self, sec_uid: str, count: int, cookie_str: str = "",
                                pause_every: int = 0, pause_secs: float = 0.0,
                                stop_check=None, on_items=None) -> list:
-        """HTTP 直调 aweme/post（a_bogus 签名），max_cursor 链式翻页到 count 条。
+        """固定目标的有界 HTTP 获取；登录态首尾确认后才交付整阶段结果。
 
-        空响应或签名失败时返回空，让上层继续尝试；已回调作品由上层留作最终兜底。
-        风控拦截（403 Argus / 验证页 HTML / 空响应）会标记冷却，后续账号跳过直调。
+        失败返回空，交给上层以同一身份回退；主动取消只保留已确认的部分，
+        不额外请求 self。count=0 或既有大数哨兵表示无上限，仍受资源护栏限制。
         """
+        import math
+
+        if (type(sec_uid) is not str or not re.fullmatch(r"[A-Za-z0-9._-]{1,256}", sec_uid)
+                or type(count) is not int or not 0 <= count <= 10**14
+                or type(pause_every) is not int or not 0 <= pause_every <= 10**6
+                or type(pause_secs) not in (int, float) or not math.isfinite(pause_secs)
+                or not 0 <= pause_secs <= 3600
+                or (stop_check is not None and not callable(stop_check))
+                or (on_items is not None and not callable(on_items))):
+            print("[抖音] HTTP 获取参数无效")
+            return []
         if stop_check is not None and stop_check():
             return []
         if _post_http_blocked_for() > 0:
             return []
-        import requests
         from multi_downloader import UA_PC, _douyin_abogus
+        from platforms.douyin_posts_http import PostsSession, PostsHTTPError, PostsCancelled
 
+        managed = bool(cookie_str)
+        unlimited = count == 0 or count >= 10**12
         results = []
-        failed = False
-        cursor = 0
         seen = set()
-        label = "抖音-登录态" if cookie_str else "抖音"
-        # 有限目标 50 页护栏；0=无上限（count≥10^12）翻到底（has_more=False 自然停）
-        max_pages = 2500 if count >= 10**12 else 50
-        with requests.Session() as s:
-            s.headers.update({"User-Agent": UA_PC, "Referer": "https://www.douyin.com/"})
-            if cookie_str:
-                s.headers["Cookie"] = cookie_str
-            else:
+        cursors = {0}
+        cursor = 0
+        max_pages = 2500 if unlimited else 50
+
+        def _emit(items):
+            if items and on_items is not None:
                 try:
-                    s.get("https://www.douyin.com/", timeout=15)
+                    on_items(items)
                 except Exception:
                     pass
-            for _page in range(max_pages):
-                if stop_check is not None and stop_check():
-                    if results:
-                        print(f"[{label}] 收到停止信号，保留已获取 {len(results)} 条")
-                    break
-                params = {
-                    "device_platform": "webapp", "aid": "6383", "sec_user_id": sec_uid,
-                    "max_cursor": str(cursor), "locate_query": "false",
-                    "show_live_replay_strategy": "1", "need_time_list": "1",
-                    "time_list_query": "0", "whale_cut_token": "", "cut_version": "1",
-                    "count": "20",
-                }
-                query = "&".join(f"{k}={v}" for k, v in params.items())
-                d = None
-                # 截断/风控偶发：同参数最多两试（第二试换新签名），两败则停止本层
-                for _attempt in range(2):
-                    if stop_check is not None and stop_check():
+
+        try:
+            with PostsSession(cookie_str, user_agent=UA_PC, cancelled=stop_check,
+                              signer=_douyin_abogus) as session:
+                initial_identity = session.self_identity() if managed else None
+                for page_index in range(max_pages):
+                    d = session.posts(sec_uid, cursor)
+                    if (type(d) is not dict or type(d.get("status_code")) is not int
+                            or d["status_code"] != 0):
+                        raise PostsHTTPError("Douyin post status not confirmed")
+                    entries = d.get("aweme_list")
+                    has_more = d.get("has_more")
+                    if (type(entries) is not list or len(entries) > 200
+                            or not (type(has_more) is bool
+                                    or (type(has_more) is int and has_more in (0, 1)))):
+                        raise PostsHTTPError("Invalid Douyin post page")
+                    next_cursor = d.get("max_cursor")
+                    if has_more or "max_cursor" in d:
+                        if type(next_cursor) is str and re.fullmatch(r"[0-9]{1,30}", next_cursor):
+                            next_cursor = int(next_cursor)
+                        if type(next_cursor) is not int or not 0 <= next_cursor < 10**30:
+                            raise PostsHTTPError("Invalid Douyin post cursor")
+                    # Validate the entire page, even beyond the user's count.
+                    page_infos = []
+                    page_keys = set()
+                    for item in entries:
+                        if type(item) is not dict:
+                            raise PostsHTTPError("Invalid Douyin post item")
+                        vid = item.get("aweme_id")
+                        if type(vid) is int:
+                            vid = str(vid)
+                        if type(vid) is not str or not re.fullmatch(r"[1-9][0-9]{0,29}", vid):
+                            raise PostsHTTPError("Invalid Douyin post identity")
+                        if "author" in item:
+                            author = item["author"]
+                            if (type(author) is not dict
+                                    or ("sec_uid" in author
+                                        and (type(author["sec_uid"]) is not str
+                                             or author["sec_uid"] != sec_uid))):
+                                raise PostsHTTPError("Douyin post author mismatch")
+                        info = self._build_from_aweme(item, vid)
+                        info.raw_url = self._aweme_url(item)
+                        if vid not in seen and vid not in page_keys:
+                            page_keys.add(vid)
+                            page_infos.append(info)
+                    complete = (not has_more
+                                or (not unlimited and len(results) + len(page_infos) >= count))
+                    if not complete and (not page_infos or next_cursor == 0
+                                         or next_cursor in cursors
+                                         or page_index + 1 == max_pages):
+                        raise PostsHTTPError("Douyin pagination did not complete safely")
+                    if not unlimited:
+                        page_infos = page_infos[:max(0, count - len(results))]
+                    results.extend(page_infos)
+                    seen.update(page_keys)
+                    if not managed:
+                        _emit(page_infos)
+                    if complete:
                         break
-                    a_bogus = _douyin_abogus(query, UA_PC)
-                    if not a_bogus:
-                        print("[抖音] a_bogus 签名失败，放弃 HTTP 直调")
-                        failed = True
-                        break
-                    if stop_check is not None and stop_check():
-                        break
-                    try:
-                        r = s.get(f"{self.POST_API}?{query}&a_bogus={a_bogus}", timeout=20)
-                    except Exception as e:
-                        print(f"[抖音] HTTP 直调第 {_attempt + 1} 次失败（{type(e).__name__}）")
-                        if stop_check is None or not stop_check():
-                            time.sleep(1.0)
-                        continue
-                    kind = _classify_post_response(r.status_code, r.text)
-                    if kind == "transient":
-                        print(f"[抖音] 接口暂时不可用（HTTP {r.status_code}），稍后重试")
-                        if stop_check is None or not stop_check():
-                            time.sleep(1.0)
-                        continue
-                    if kind == "blocked":
-                        _mark_post_http_blocked()
-                        print(f"[抖音] 接口被平台拦截（HTTP {r.status_code}），"
-                              "本次跳过直调并改用浏览器")
-                        failed = True
-                        break
-                    if kind == "non_json":
-                        _mark_post_http_blocked()
-                        print(f"[抖音] 接口返回非 JSON（HTTP {r.status_code}），改用浏览器兜底")
-                        failed = True
-                        break
-                    try:
-                        d = r.json()
-                    except ValueError:
-                        print(f"[抖音] 接口响应解析失败（HTTP {r.status_code}），改用浏览器兜底")
-                        failed = True
-                        break
-                    break
-                if d is None:
-                    if stop_check is None or not stop_check():
-                        failed = True
-                    break
-                if d.get("status_code") != 0:
-                    print(f"[抖音] aweme/post status_code={d.get('status_code')}")
-                    failed = True
-                    break
-                page_infos = []
-                for a in d.get("aweme_list") or []:
-                    try:
-                        vid = str(a.get("aweme_id") or "")
-                        if not vid or vid in seen:
-                            continue
-                        info = self._build_from_aweme(a, vid)
-                        info.raw_url = self._aweme_url(a)
-                    except Exception as exc:
-                        print(f"[{label}] 跳过无法解析的作品: {exc}")
-                        continue
-                    seen.add(vid)
-                    results.append(info)
-                    page_infos.append(info)
-                # 有上限时只回调本次目标数量，避免一页 20 条超出用户填的 10 条
-                if page_infos and on_items is not None:
-                    callback_items = page_infos
-                    if count > 0:
-                        remain = count - (len(results) - len(page_infos))
-                        callback_items = page_infos[:max(0, remain)]
-                    if callback_items:
-                        try:
-                            on_items(callback_items)
-                        except Exception:
-                            pass
-                if len(results) >= count or not d.get("has_more"):
-                    break
-                if stop_check is not None and stop_check():
-                    break
-                cursor = int(d.get("max_cursor") or 0)
-                if (_page + 1) % 5 == 0:
-                    target = "无上限" if count >= 10**12 else f"目标 {count}"
-                    print(f"[{label}] 已翻 {_page + 1} 页 · 累计 {len(results)} 条（{target}），继续...")
-                # 翻页间隔：限流开启时按「每 pause_every 条停 pause_secs 秒」折算
-                # （一页约 20 条 = 2×10 条 → 停 2×10s）；未开启仅保留基础间隔
-                page_new = len(d.get("aweme_list") or [])
-                if pause_every > 0 and pause_secs > 0 and page_new:
-                    time.sleep(pause_secs * page_new / pause_every)
-                else:
-                    time.sleep(0.6)
-        if failed:
-            print("[抖音] HTTP 直调未取得数据，转浏览器兜底")
+                    cursor = next_cursor
+                    cursors.add(cursor)
+                    if (page_index + 1) % 5 == 0:
+                        target = "无上限" if unlimited else f"目标 {count}"
+                        print(f"[抖音] 已翻 {page_index + 1} 页 · 累计 {len(results)} 条（{target}），继续...")
+                    delay = (pause_secs * len(entries) / pause_every
+                             if pause_every > 0 and pause_secs > 0 and entries else .6)
+                    session.pause(delay)
+                if managed and session.self_identity() != initial_identity:
+                    raise PostsHTTPError("Douyin login identity changed")
+                # Also observes cancellation/identity revocation after parsing.
+                session.pause(0)
+        except PostsCancelled:
+            if managed:
+                _emit(results)
+            return results
+        except PostsHTTPError as exc:
+            if exc.blocked:
+                _mark_post_http_blocked()
+            print("[抖音] HTTP 响应或登录状态未确认，转浏览器兜底")
             return []
+        except Exception as exc:
+            print(f"[抖音] HTTP 获取失败（{type(exc).__name__}），转浏览器兜底")
+            return []
+        if managed:
+            _emit(results)
         print(f"[抖音] HTTP 直调获取到 {len(results)} 条")
-        return results[:count] if count > 0 else results
+        return results
 
     def _fetch_pw_once(self, sec_uid: str, count: int, cookie_str: str = "",
                        pause_every: int = 0, pause_secs: float = 0.0,
