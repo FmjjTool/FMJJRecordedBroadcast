@@ -29,7 +29,7 @@
       scope: byModule('all'), adding: byModule(false),
       additions: byModule(emptyAddition), drafts: {}, lookupSeq: 0, listSeq: 0, receipts: [],
       groupDraft: { gid: '', name: '', originalGid: '', originalName: '' },
-      refs: {}, confirm: null
+      refs: {}, confirm: null, roomSeq: 0, roomPending: null, roomUpdate: null
     };
     var dialog = h('dialog', { class: 'ac-dialog', 'aria-labelledby': 'ac-title', tabindex: '-1' });
     var title = h('h2', { id: 'ac-title', class: 'ac-title', text: '账号配置' });
@@ -82,7 +82,15 @@
       options = options || {};
       return h('input', { id: id, type: options.type || 'text', value: value, maxlength: options.maxlength || 120,
         autocomplete: 'off', disabled: locked() || options.disabled, placeholder: options.placeholder || '',
-        oninput: function (event) { state.lookupSeq += 1; onInput(event.target.value); markDirty(); } });
+        oninput: function (event) { cancelRoomParse(); state.lookupSeq += 1; onInput(event.target.value); markDirty(); } });
+    }
+    function cancelRoomParse() {
+      state.roomSeq += 1;
+      if (state.roomPending) {
+        state.roomPending.draft.roomMessage = '输入或页面已变化，提取结果未应用；可重新提取或手工填写。';
+        state.roomPending = null;
+      }
+      if (state.roomUpdate) state.roomUpdate();
     }
     function safeReason(error) {
       var message = error && error.message ? String(error.message) : '';
@@ -166,6 +174,7 @@
       refresh();
     }
     function dispose() {
+      cancelRoomParse();
       state.readSeq += 1; state.lookupSeq += 1; state.listSeq += 1;
       if (state.confirm) state.confirm.cancel();
       dialog.remove();
@@ -249,6 +258,18 @@
             ['unsupported', 'busy', 'unavailable', 'parse_changed', 'response_limited'].indexOf(value.reason) >= 0) return value;
       throw new Error('新增账号名称计划与输入不一致');
     }
+    function plannedLive(preview, payload, operation) {
+      if (operation !== 'live') return null;
+      var value = preview.live_resolution;
+      if (!value || typeof value !== 'object' || Array.isArray(value) ||
+          !same(Object.keys(value).sort(), ['enabled', 'id', 'room']) ||
+          value.id !== payload.id || typeof value.enabled !== 'boolean' || value.enabled !== payload.enabled ||
+          typeof value.room !== 'string' || value.room.length > 128 ||
+          value.room !== (payload.enabled ? payload.room : '')) {
+        throw new Error('直播绑定计划与当前房间号或启用状态不一致');
+      }
+      return value;
+    }
     function namingNotice(value) {
       if (!value || value.status === 'manual') return '';
       if (value.status === 'resolved') return '；默认名称「' + value.name + '」';
@@ -258,6 +279,7 @@
     }
     async function mutate(endpoint, payload, options) {
       if (locked() || !alive()) return;
+      cancelRoomParse();
       if (state.needsRead || !state.data) { state.error = '上次结果尚未核对，请先刷新，再决定下一步操作。'; render(); return; }
       options = options || {};
       var before = state.data.accounts.map(function (account) { return account.id; });
@@ -272,6 +294,7 @@
           throw new Error(preview && preview.message || '保存计划无法核实');
         }
         var naming = plannedName(preview, payload, operation);
+        var live = plannedLive(preview, payload, operation);
         if (options.confirm && !await ask(options.confirm.title, options.confirm.body + String.fromCharCode(10) + safeReason({ message: preview.summary }) + String.fromCharCode(10) + safeReason({ message: preview.warning }), options.confirm.action, true)) return;
         state.notice = '保存中…'; render();
         result = await deps.post(base + 'apply', { plan: preview.plan });
@@ -286,6 +309,12 @@
         overview = await readOverview();
         if (!alive() || !overview) throw new Error('保存后列表未能核实');
         var verification = options.verify ? options.verify(overview) : '';
+        if (!verification && live) {
+          var bound = overview.accounts.filter(function (account) { return account.id === live.id; });
+          if (bound.length !== 1 || bound[0].live_room !== live.room || (bound[0].modules.indexOf('live') >= 0) !== live.enabled) {
+            verification = '直播绑定回读与保存目标不一致，输入已保留。请刷新核对后再决定下一步。';
+          }
+        }
         if (!verification && naming) {
           var added = overview.accounts.filter(function (account) { return before.indexOf(account.id) < 0; });
           if (added.length !== 1 || added[0].name !== naming.name) verification = '新增账号名称回读不一致，输入已保留。请刷新核对后再决定下一步。';
@@ -310,6 +339,7 @@
       }
     }
     function render() {
+      cancelRoomParse(); state.roomUpdate = null;
       refreshButton.disabled = locked();
       closeButton.disabled = state.busy;
       closeButton.title = state.busy ? '保存进行中，完成后可关闭' : '';
@@ -555,22 +585,106 @@
       h('div', { class: 'ac-actions ac-actions-end' }, button('撤销类型输入', function () { draft.kind = draft.originalKind; render(); }, '', locked()),
         h('button', { class: 'btn primary', type: 'submit', text: '保存采集类型', disabled: locked() }))));
     }
+    function roomResult(value, payload) {
+      var reasons = { complete: ['room_id', 'room_link', 'account_link'],
+        unrecognized: ['not_room_link'], unsupported: ['network_required', 'no_offline_mapping', 'platform_unsupported'],
+        invalid: ['invalid_input', 'platform_mismatch', 'unknown_host'] };
+      var source = payload.text.trim() ? 'input' : 'account';
+      if (!value || typeof value !== 'object' || Array.isArray(value) ||
+          !same(Object.keys(value).sort(), ['id', 'ok', 'reason', 'revision', 'room', 'source', 'status', 'version']) ||
+          value.version !== 1 || typeof value.ok !== 'boolean' || value.id !== payload.id ||
+          value.revision !== payload.revision || value.source !== source || typeof value.status !== 'string' ||
+          !Object.prototype.hasOwnProperty.call(reasons, value.status) ||
+          reasons[value.status].indexOf(value.reason) < 0 || value.ok !== (value.status === 'complete') ||
+          typeof value.room !== 'string' || value.room.length > 128 ||
+          /[\s\x00-\x1f\x7f|\u0085\u2028\u2029]/.test(value.room) ||
+          (value.ok ? !value.room || value.room.indexOf('://') >= 0 ||
+            (source === 'account' ? value.reason !== 'account_link' : value.reason === 'account_link') : value.room !== '')) {
+        throw new Error('提取结果无法核实');
+      }
+      return value;
+    }
+    function roomFeedback(value) {
+      var messages = { invalid_input: '房间内容格式无效，请填写纯房间号或一条完整直播间链接。',
+        platform_mismatch: '直播间链接与所选账号平台不一致，请核对后重新提取。',
+        unknown_host: '此链接地址无法核实，请填写对应平台的完整直播间链接。',
+        not_room_link: '未从此链接识别到房间号，请填写直播间链接或手工房间号。',
+        network_required: '此链接需要联网转换，当前不自动转换；请填写完整直播间链接或房间号。',
+        no_offline_mapping: '此账号主页无法直接提取房间号，请填写直播间链接或手工房间号。',
+        platform_unsupported: '此账号平台不支持直播绑定。' };
+      return value.ok ? '已提取房间号「' + value.room + '」，仅填入草稿；请核对启用状态并保存。' : messages[value.reason];
+    }
     function renderLive(host, account, draft) {
-      var enabled = h('input', { id: 'ac-live-enabled', type: 'checkbox', checked: draft.liveEnabled, disabled: locked(), onchange: function (event) { draft.liveEnabled = event.target.checked; markDirty(); } });
-      var room = textInput('ac-live-room', draft.liveRoom, function (value) { draft.liveRoom = value; }, { maxlength: 64 });
-      host.appendChild(h('form', { class: 'card ac-form', onsubmit: function (event) {
+      var form, extract, save, status;
+      var enabled = h('input', { id: 'ac-live-enabled', type: 'checkbox', checked: draft.liveEnabled, disabled: locked(), onchange: function (event) {
+        cancelRoomParse(); draft.liveEnabled = event.target.checked; markDirty();
+      } });
+      var room = textInput('ac-live-room', draft.liveRoom, function (value) {
+        draft.liveRoom = value; draft.roomMessage = ''; update();
+      }, { maxlength: 2048, placeholder: '房间号或一条完整直播间链接' });
+      function update() {
+        if (extract) extract.disabled = locked() || !!state.roomPending || state.needsRead || state.data.capabilities.live_room_parse !== true;
+        if (save) save.disabled = locked() || !!state.roomPending;
+        if (status) status.textContent = draft.roomMessage || '粘贴完整直播间链接后可提取；留空提取会使用已保存的账号主页。提取不会保存或开启绑定。';
+      }
+      async function extractRoom() {
+        if (locked() || state.roomPending || !alive()) return null;
+        if (state.needsRead || state.data.capabilities.live_room_parse !== true) {
+          draft.roomMessage = '当前账号配置尚不能核验提取，请刷新后重试；也可手工填写房间号。'; update(); return null;
+        }
+        var originalRoom = draft.liveRoom, originalEnabled = draft.liveEnabled;
+        var payload = { id: account.id, revision: state.data.revision, text: originalRoom.trim() };
+        var ticket = { sequence: ++state.roomSeq, draft: draft };
+        state.roomPending = ticket;
+        draft.roomMessage = payload.text ? '提取房间号中…' : '从已保存账号主页提取中…'; update();
+        function current() { return alive() && !locked() && form.isConnected && state.tab === 'live' &&
+          state.selected.live === account.id && state.roomPending === ticket && state.roomSeq === ticket.sequence &&
+          state.data.revision === payload.revision && draft.liveRoom === originalRoom && draft.liveEnabled === originalEnabled; }
+        try {
+          var value = await deps.post(base + 'parse-room', payload);
+          if (!current()) return null;
+          value = roomResult(value, payload);
+          draft.roomMessage = roomFeedback(value);
+          if (!value.ok) return null;
+          draft.liveRoom = value.room; room.value = value.room; markDirty();
+          return value;
+        } catch (error) {
+          if (current()) draft.roomMessage = '提取房间号未能核实，原输入已保留；请刷新后重新提取或手工填写房间号。';
+          return null;
+        } finally {
+          if (state.roomPending === ticket) { state.roomPending = null; update(); }
+        }
+      }
+      form = h('form', { class: 'card ac-form', onsubmit: async function (event) {
         event.preventDefault();
-        mutate('live', { id: account.id, room: draft.liveRoom.trim(), enabled: draft.liveEnabled }, { label: '保存直播绑定',
+        if (locked() || state.roomPending) return;
+        if (state.needsRead) { state.error = '上次结果尚未核对，请先刷新，再决定下一步操作。'; render(); return; }
+        var originalEnabled = draft.liveEnabled, revision = state.data.revision;
+        if (draft.liveEnabled && draft.liveRoom.trim()) {
+          var value = await extractRoom();
+          if (!value || !alive() || !form.isConnected || state.tab !== 'live' || state.selected.live !== account.id ||
+              state.data.revision !== revision || draft.liveEnabled !== originalEnabled || draft.liveRoom !== value.room) return;
+        }
+        mutate('live', { id: account.id, room: draft.liveEnabled ? draft.liveRoom.trim() : '', enabled: draft.liveEnabled }, { label: '保存直播绑定',
           confirm: !draft.liveEnabled && draft.originalLiveEnabled ? { title: '解除直播绑定', body: '解除「' + (account.name || account.platform_name) + '」的账号绑定；录制文件保留。', action: '解除绑定' } : null,
           after: function () { var updated = getAccount(account.id); if (updated) {
             draft.liveRoom = draft.originalLiveRoom = updated.live_room;
             draft.liveEnabled = draft.originalLiveEnabled = updated.modules.indexOf('live') >= 0;
+            draft.roomMessage = '';
           } }
         });
       } }, h('h3', { class: 'card-title', text: '直播绑定' }), h('label', { class: 'ac-check', for: enabled.id }, enabled, h('span', { text: '启用账号直播绑定' })),
-        field('房间号', room), paragraph('可解析的平台允许先留空，保存为待解析绑定。新绑定不会开启监控或录制；正在监控或录制的绑定会拒绝修改。'),
-        h('div', { class: 'ac-actions ac-actions-end' }, button('撤销绑定输入', function () { draft.liveRoom = draft.originalLiveRoom; draft.liveEnabled = draft.originalLiveEnabled; render(); }, '', locked()),
-          h('button', { class: 'btn primary', type: 'submit', text: '保存直播绑定', disabled: locked() }))));
+        field('房间号或直播间链接', room));
+      extract = button('提取房间号', extractRoom, '', locked());
+      status = paragraph(''); status.id = 'ac-live-room-status'; status.setAttribute('aria-live', 'polite');
+      room.setAttribute('aria-describedby', status.id);
+      save = h('button', { class: 'btn primary', type: 'submit', text: '保存直播绑定', disabled: locked() });
+      form.append(h('div', { class: 'ac-actions' }, extract), status,
+        paragraph('支持直接提取完整直播间长链接和快手主页；其它主页及短链接需手工填写。可解析的平台允许先留空，保存为待解析绑定。新绑定不会开启监控或录制；正在监控或录制的绑定会拒绝修改。'),
+        h('div', { class: 'ac-actions ac-actions-end' }, button('撤销绑定输入', function () {
+          cancelRoomParse(); draft.liveRoom = draft.originalLiveRoom; draft.liveEnabled = draft.originalLiveEnabled; draft.roomMessage = ''; render();
+        }, '', locked()), save));
+      state.roomUpdate = update; update(); host.appendChild(form);
     }
     function renderLookup(host, draft, urlInput) {
       var caps = state.data.capabilities;

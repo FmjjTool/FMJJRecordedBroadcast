@@ -14,7 +14,7 @@ import re
 import secrets
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from toolbox import account_registry as registry
 from toolbox.account_config_store import MAX_RECOVERIES, _tree, text
@@ -38,6 +38,121 @@ _NAME_ERRORS = {
 
 def _name_failure(status):
     return {'ok': False, 'status': status, 'name': '', 'message': _NAME_ERRORS[status]}
+
+
+_ROOM_HOSTS = {
+    'live.bilibili.com': 'bilibili', 'space.bilibili.com': 'bilibili',
+    'live.douyin.com': 'douyin', 'www.douyin.com': 'douyin', 'douyin.com': 'douyin',
+    'live.kuaishou.com': 'kuaishou', 'www.kuaishou.com': 'kuaishou', 'kuaishou.com': 'kuaishou',
+    'live.weibo.com': 'weibo', 'www.weibo.com': 'weibo', 'weibo.com': 'weibo',
+    'www.xiaohongshu.com': 'xiaohongshu', 'xiaohongshu.com': 'xiaohongshu',
+    'look.163.com': 'netease', 'music.163.com': 'netease',
+}
+_ROOM_SHORT_HOSTS = {'v.douyin.com': 'douyin', 'b23.tv': 'bilibili', 'bili2233.cn': 'bilibili'}
+_ROOM_MESSAGES = {
+    'invalid_input': '房间内容格式无效，请填写纯房间号或一条完整直播间链接',
+    'platform_mismatch': '直播间链接与所选账号平台不一致，请核对后重试',
+    'unknown_host': '此链接地址无法核实，请填写对应平台的完整直播间链接',
+    'not_room_link': '未从此链接识别到房间号，请填写直播间链接或手工房间号',
+    'network_required': '此链接需要联网转换，当前不自动转换；请填写完整直播间链接或房间号',
+    'no_offline_mapping': '此账号主页无法直接提取房间号，请填写直播间链接或手工房间号',
+    'platform_unsupported': '此账号平台不支持直播绑定',
+}
+
+
+def _room_id(platform, value):
+    pattern = r'[1-9][0-9]{0,19}' if platform == 'bilibili' else (
+        r'[A-Za-z0-9:_-]{1,128}' if platform == 'weibo' else r'[A-Za-z0-9_-]{1,128}')
+    return type(value) is str and re.fullmatch(pattern, value) is not None
+
+
+def _offline_room(platform, raw, *, source='input'):
+    # This boundary intentionally never expands links, resolves a profile on
+    # the network, imports login state, or reads/writes the legacy room cache.
+    if platform not in registry.LIVE_PLATFORMS:
+        return 'unsupported', '', 'platform_unsupported'
+    try:
+        value = _clean(raw, 2048)
+    except ValueError:
+        return 'invalid', '', 'invalid_input'
+    if source == 'input' and _room_id(platform, value):
+        return 'complete', value, 'room_id'
+    try:
+        if ('\\' in value or any(c.isspace() for c in value)
+                or re.search(r'%(?![0-9a-fA-F]{2})', value)):
+            raise ValueError
+        parts = urlsplit(value)
+        host = (parts.hostname or '').lower()
+        if (parts.scheme not in ('http', 'https') or not host
+                or parts.username or parts.password or parts.port is not None
+                or parts.netloc.lower() != host):
+            raise ValueError
+        pairs = parse_qsl(parts.query, keep_blank_values=True,
+                          max_num_fields=32, errors='strict')
+        if len({key for key, _ in pairs}) != len(pairs):
+            raise ValueError
+        for key, item in pairs:
+            text(key, 256, empty=False)
+            text(item, 2048)
+            if '://' in key or '://' in item:
+                raise ValueError
+    except (ValueError, UnicodeError):
+        return 'invalid', '', 'invalid_input'
+    target = _ROOM_HOSTS.get(host) or _ROOM_SHORT_HOSTS.get(host)
+    if not target:
+        return 'invalid', '', 'unknown_host'
+    if target != platform:
+        return 'invalid', '', 'platform_mismatch'
+    if host in _ROOM_SHORT_HOSTS:
+        return 'unsupported', '', 'network_required'
+    path, query = parts.path.rstrip('/'), dict(pairs)
+    if parts.fragment and not (source == 'account' and platform == 'netease'
+            and host == 'music.163.com' and path in ('', '/')
+            and re.fullmatch(r'/(?:artist|user/home|djradio)\?id=[1-9][0-9]{0,19}', parts.fragment)):
+        return 'invalid', '', 'invalid_input'
+    if source == 'account':
+        if platform == 'bilibili' and host == 'space.bilibili.com':
+            return 'unsupported', '', 'network_required'
+        if platform == 'douyin' and host in ('www.douyin.com', 'douyin.com'):
+            return 'unsupported', '', 'network_required'
+        if platform in ('weibo', 'xiaohongshu', 'netease') and not (
+                '/livestream/' in path or '/wblive/' in path or host == 'live.weibo.com' or path == '/live'):
+            return 'unsupported', '', 'no_offline_mapping'
+    valid = False
+    normalized = parts.scheme + '://' + host + path
+    if platform == 'bilibili' and host == 'live.bilibili.com':
+        valid = re.fullmatch(r'/[1-9][0-9]{0,19}', path) is not None
+    elif platform == 'douyin' and host == 'live.douyin.com':
+        valid = re.fullmatch(r'/[0-9]{1,128}', path) is not None
+    elif platform == 'kuaishou':
+        prefix = r'/u/' if host == 'live.kuaishou.com' else r'/(?:profile|u)/'
+        valid = re.fullmatch(prefix + r'[A-Za-z0-9_-]{1,128}', path) is not None
+    elif platform == 'weibo':
+        if host == 'live.weibo.com' and path in ('/show', '/room'):
+            valid = _room_id(platform, query.get('id'))
+            if valid:
+                normalized += '?id=' + query['id']
+        elif host in ('weibo.com', 'www.weibo.com'):
+            valid = re.fullmatch(r'/l/wblive/p/show/[A-Za-z0-9:_-]{1,128}', path) is not None
+    elif platform == 'xiaohongshu':
+        valid = re.fullmatch(r'/livestream/[A-Za-z0-9_-]{1,128}', path) is not None
+    elif platform == 'netease' and path == '/live':
+        valid = _room_id(platform, query.get('id'))
+        if valid:
+            normalized += '?id=' + query['id']
+    if not valid:
+        return 'unrecognized', '', 'not_room_link'
+    # Reuse only existing deterministic parsers after exact URL validation.
+    # Never call parse_room_input: its short-link branch performs network I/O.
+    from toolbox.live_room_resolver import parse_account_url, kuaishou_principal
+    parsed_platform, room, _, _ = parse_account_url(normalized)
+    parsed_platform = 'bilibili' if parsed_platform == 'bili' else parsed_platform
+    if platform == 'kuaishou':
+        room = kuaishou_principal(normalized)
+        parsed_platform = platform if room else ''
+    if parsed_platform != platform or not _room_id(platform, room):
+        return 'unrecognized', '', 'not_room_link'
+    return 'complete', room, 'account_link' if source == 'account' else 'room_link'
 
 _SCHEMAS = {
     'add': (('name', 'url', 'modules', 'group_ids', 'kind'), ('name', 'url', 'modules', 'group_ids')),
@@ -297,8 +412,30 @@ class AccountConfigOperations:
         return {'modules': list(registry.MODULES), 'operations': sorted(_OPS),
                 'plan_ttl_seconds': _PLAN_SECONDS, 'single_use': True,
                 'search': bool(self._adapter), 'auto_name': bool(self._adapter),
+                'live_room_parse': True,
                 'search_platforms': ['netease', 'qq'] if self._adapter else [],
                 'auto_name_platforms': ['bilibili', 'netease'] if self._adapter else []}
+
+    def parse_live_room(self, payload):
+        data = deepcopy(_payload(payload, ('id', 'revision', 'text'), ('id', 'revision', 'text')))
+        aid = _id(data['id'])
+        revision = data['revision']
+        if type(revision) is not str or re.fullmatch(r'[0-9a-f]{64}', revision) is None:
+            raise ValueError('请先刷新账号配置，取得完整快照')
+        with self._lock:
+            documents, bindings, _ = self._read()
+            if len(documents) != len(_STORES):
+                raise ValueError('无法完整核验全部账号存储，解析已拒绝')
+            if _digest(bindings) != revision:
+                raise ValueError('账号配置已变化，请刷新后重新解析')
+            account = next((row for row in _records(documents) if row['id'] == aid), None)
+            if account is None or account['ambiguous']:
+                raise ValueError('账号不存在或身份有歧义，请先刷新并核对')
+            source = 'account' if type(data['text']) is str and not data['text'].strip() else 'input'
+            raw = account['url'] if source == 'account' else data['text']
+            status, room, reason = _offline_room(account['platform'], raw, source=source)
+            return {'version': 1, 'ok': status == 'complete', 'status': status,
+                    'id': aid, 'revision': revision, 'room': room, 'source': source, 'reason': reason}
 
     def plan(self, payload):
         allowed = ('operation', 'revision', 'id', 'name', 'url', 'modules', 'group_ids',
@@ -330,6 +467,13 @@ class AccountConfigOperations:
                 # this guest-only lookup. apply only publishes this snapshot.
                 name_resolution = self._plan_add_name(data, after)
                 summary = '添加账号「' + name_resolution['name'] + '」到所选用途'
+            live_resolution = None
+            if operation == 'live':
+                rows = [row for _, row in _live_rows(after['live']) if row['account_id'] == data['id']]
+                live_resolution = {'id': data['id'], 'room': rows[0]['room'] if rows else '', 'enabled': bool(rows)}
+                summary = ('保存直播房间「' + live_resolution['room'] + '」绑定'
+                           if live_resolution['enabled'] and live_resolution['room'] else
+                           '保存待解析直播绑定' if live_resolution['enabled'] else '解除直播绑定')
             changes = [store for store in _STORES if not _same_document(after[store], documents[store])]
             planned = {store: after[store] for store in changes}
             size = len(json.dumps(planned, ensure_ascii=False).encode('utf-8'))
@@ -340,12 +484,15 @@ class AccountConfigOperations:
             self._plans[token] = {'expires': now + _PLAN_SECONDS, 'bindings': bindings,
                                   'after': planned, 'bytes': size,
                                   'operation': operation, 'summary': summary,
-                                  'name_resolution': deepcopy(name_resolution)}
+                                  'name_resolution': deepcopy(name_resolution),
+                                  'live_resolution': deepcopy(live_resolution)}
             result = {'ok': True, 'plan': token, 'operation': operation, 'summary': summary,
                       'stores': changes, 'expires_in': _PLAN_SECONDS, 'single_use': True,
                       'warning': '各存储依次保存；部分失败或结果未知时请刷新核对，不会自动重试'}
             if name_resolution is not None:
                 result['name_resolution'] = name_resolution
+            if live_resolution is not None:
+                result['live_resolution'] = live_resolution
             return result
 
     def _plan_add_name(self, data, documents):
@@ -553,13 +700,15 @@ class AccountConfigOperations:
                 documents[module] = remaining[:target] + selected + remaining[target:]
             return '调整账号在现有用途中的顺序'
         if operation == 'live':
-            room = _clean(data.get('room', ''), 128, empty=True)
+            room = _clean(data.get('room', ''), 2048, empty=True)
+            if room:
+                status, room, reason = _offline_room(account['platform'], room)
+                if status != 'complete':
+                    raise ValueError(_ROOM_MESSAGES[reason])
             enabled = data.get('enabled', bool(room))
             if type(enabled) is not bool:
                 raise ValueError('直播绑定开关无效')
-            pattern = r'[1-9][0-9]{0,19}' if account['platform'] == 'bilibili' else (
-                r'[A-Za-z0-9:_-]{1,128}' if account['platform'] == 'weibo' else r'[A-Za-z0-9_-]{1,128}')
-            if room and re.fullmatch(pattern, room) is None:
+            if room and not _room_id(account['platform'], room):
                 raise ValueError('直播房间号格式无效')
             if 'live' not in account['allowed_modules']:
                 raise ValueError('该平台不支持直播录制')

@@ -66,7 +66,7 @@
 下表由当前 app.py 的路由注册静态整理，并补充了服务端直接处理的认证路由和循环注册的动态路由。app.py 后续增删接口时，应在同一提交中更新本节。
 
 <!-- ROUTE_INDEX_START -->
-当前索引包含 322 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。
+当前索引包含 327 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。
 
 ### 账号配置（account-config）
 
@@ -74,13 +74,20 @@
 | --- | --- |
 | POST | /api/account-config/account-groups |
 | POST | /api/account-config/add |
+| POST | /api/account-config/apply |
+| POST | /api/account-config/auto-name |
 | POST | /api/account-config/group-delete |
 | POST | /api/account-config/group-move |
 | POST | /api/account-config/group-save |
 | POST | /api/account-config/module |
 | POST | /api/account-config/move |
 | GET | /api/account-config/overview |
+| POST | /api/account-config/parse-room |
+| POST | /api/account-config/plan |
+| POST | /api/account-config/search |
 | POST | /api/account-config/update |
+
+`parse-room` 是只读草稿提取：请求严格为 `{id,revision,text}`，revision 必须匹配完整账号存储快照；空 text 只使用当前账号已保存的主页。响应严格为 `{version:1,ok,status,id,revision,room,source,reason}`，仅成功时 room 非空；不回显原链接，不联网、不保存、不启用绑定。明确直播间长链接和快手主页复用既有纯解析器；短链接及需要联网转换的主页返回明确不支持。随后 `plan(operation=live)` 绑定规范化 `{id,room,enabled}`，`apply` 不重新解析，客户端须读回核对；部分或未知结果不得自动重放。认证、完整归属、现有监控及房间冲突保护继续生效。本次也补录该组原已注册的 plan/apply/search/auto-name 四条目录项，目录记录数不等同于全应用验收数。
 
 ### 资产库（assets）
 

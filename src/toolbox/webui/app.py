@@ -141,6 +141,7 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.post("/api/account-config/apply", lambda req: account_config.apply(req.json))
     server.post("/api/account-config/search", lambda req: account_config.search(req.json))
     server.post("/api/account-config/auto-name", lambda req: account_config.auto_name(req.json))
+    server.post("/api/account-config/parse-room", lambda req: account_config.parse_live_room(req.json))
     server.post("/api/account-config/add", lambda req: account_config.add(req.json))
     server.post("/api/account-config/update", lambda req: account_config.update(req.json))
     server.post("/api/account-config/module", lambda req: account_config.module(req.json))

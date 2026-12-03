@@ -32,6 +32,9 @@ class AccountConfigService:
     def search(self, payload):
         return self._call(lambda: self._operations.search(payload))
 
+    def parse_live_room(self, payload):
+        return self._call(lambda: self._operations.parse_live_room(payload))
+
     def auto_name(self, payload):
         return self._call(lambda: self._operations.auto_name(payload))
 
