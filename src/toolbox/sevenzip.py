@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 import ctypes
 import hashlib
@@ -89,6 +90,61 @@ _RETAINED_PROGRAMS = []
 _RETAINED_EXECUTIONS = []
 _EXTRACTION_BLOCKED = threading.Event()
 _RETAINED_EXTRACTIONS = []
+
+
+def _retain_archive_resources(*owners):
+    with _EXECUTION_GATE:
+        _EXTRACTION_BLOCKED.set()
+        for owner in owners:
+            if owner is not None and not any(item is owner for item in _RETAINED_EXTRACTIONS):
+                _RETAINED_EXTRACTIONS.append(owner)
+
+
+def _archive_return_gate(check):
+    with _EXECUTION_GATE:
+        check()
+        if _EXECUTION_BLOCKED.is_set() or _EXTRACTION_BLOCKED.is_set():
+            raise SevenZipError('归档资源收尾不明，已阻止后续操作')
+
+
+def _close_archive_resources(output, work, guards=()):
+    owners = (output, work, *reversed(guards))
+    if _EXECUTION_BLOCKED.is_set():
+        _retain_archive_resources(*owners)
+        return False
+    for owner in owners:
+        if owner is None:
+            continue
+        try:
+            closed = owner.close() is True
+        except BaseException:
+            closed = False
+        if not closed:
+            _retain_archive_resources(*owners)
+            return False
+    return True
+
+
+@contextmanager
+def _execution_archive_input(path, limit):
+    from archive_safety import archive_input
+
+    manager = archive_input(path, limit)
+    stream = manager.__enter__()
+    context = {'input_manager': manager, 'stream': stream}
+    try:
+        yield stream
+    finally:
+        if _EXECUTION_BLOCKED.is_set():
+            # The generator owns the native file and all ancestor pins. Keep
+            # the manager itself alive: retaining only its stream is unsafe.
+            _retain_archive_resources(context)
+            raise SevenZipError('归档执行收尾不明，已保留输入保护')
+        try:
+            manager.__exit__(*sys.exc_info())
+        except BaseException:
+            _retain_archive_resources(context)
+            raise SevenZipError('归档输入收尾不明，已保留输入保护') from None
 
 
 def bin_dir() -> Path:
@@ -396,14 +452,19 @@ def _execute(args, *, password=None, timeout=120, stop_event=None,
                     cleanup_ok = False
             except BaseException:
                 cleanup_ok = False
+        readers_quiescent = True
         for thread in threads:
             try:
                 thread.join(max(0.0, cleanup_deadline - time.monotonic()))
                 if thread.is_alive():
                     cleanup_ok = False
+                    readers_quiescent = False
             except BaseException:
                 cleanup_ok = False
-        if proc is not None:
+                readers_quiescent = False
+        # Never close a pipe still used by an unconfirmed reader. Its owner,
+        # sink and all dependent inputs stay retained with the execution.
+        if proc is not None and readers_quiescent:
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 if stream is not None and not close_stream(stream):
                     cleanup_ok = False
@@ -441,6 +502,7 @@ def _execute(args, *, password=None, timeout=120, stop_event=None,
                                'spawn_started': spawn_started,
                                'spawn_returned': spawn_returned,
                                'threads': threads,
+                               'readers_quiescent': readers_quiescent,
                                'stream_closures': stream_closures, 'faults': faults}
                     _RETAINED_EXECUTIONS.append(context)
                     if program is not None and not any(p is program for p in _RETAINED_PROGRAMS):
@@ -585,13 +647,14 @@ def list_archive_limited(archive, *, max_entries=MAX_ENTRIES,
             or not 0 < timeout <= OPERATION_TIMEOUT):
         raise SevenZipError('压缩包目录限制无效')
     total_limit = MAX_TOTAL_BYTES if max_total_size is None else max_total_size
+    deadline = time.monotonic() + min(timeout, 120)
     try:
-        from archive_safety import archive_input
+        _archive_return_gate(lambda: _remaining(deadline, stop_event))
         path = _safe_path(archive)
-        with archive_input(path, MAX_ARCHIVE_BYTES) as stream:
+        with _execution_archive_input(path, MAX_ARCHIVE_BYTES) as stream:
             archive_size = os.fstat(stream.fileno()).st_size
             raw, _ = _execute(['l', '-slt', '--', str(path)], password=password,
-                               timeout=min(timeout, 120), stop_event=stop_event,
+                               timeout=_remaining(deadline, stop_event), stop_event=stop_event,
                                max_stdout=max_output_bytes, cwd=str(path.parent))
             entries = _parse_listing(raw, max_entries=max_entries, max_line_bytes=max_line_bytes,
                                      max_total_size=total_limit)
@@ -599,6 +662,7 @@ def list_archive_limited(archive, *, max_entries=MAX_ENTRIES,
             packed = sum(e.packed for e in entries if not e.is_dir)
             if unpacked > min(archive_size, packed or archive_size) * MAX_RATIO:
                 raise SevenZipError('压缩包压缩比超过安全上限')
+        _archive_return_gate(lambda: _remaining(deadline, stop_event))
         return entries
     except SevenZipError:
         raise
@@ -627,6 +691,8 @@ class _ExtractionFile:
     def __init__(self, owner, parts, limit):
         self.owner, self.parts, self.limit = owner, parts, limit
         self.writer = self.reader = self.disposal = None
+        self._seal_close_pending = False
+        self._close_started = self._close_ok = False
         self.stamp = None
         self.position, self.deleted = 0, False
         self.digest = hashlib.sha256()
@@ -670,12 +736,14 @@ class _ExtractionFile:
         self.check()
         self.owner.api.flush(self.writer)
         self.check()
+        self._seal_close_pending = True
         try:
             self.owner.api.close(self.writer)
+            self.writer = None
+            self._seal_close_pending = False
         except BaseException:
             self.owner.cleanup_ok = False
             raise
-        self.writer = None
         self.reader = self.owner.api.relative(self.parent, self.parts[-1])
         if (self.owner.api.file_info(self.reader) != self.stamp or
                 _handle_digest(self.owner.api, self.reader, self.stamp, self.owner.check)
@@ -697,14 +765,20 @@ class _ExtractionFile:
             raise SevenZipError('解压输出读取发生变化')
 
     def close(self, keep):
+        if self._close_started:
+            return self._close_ok
+        self._close_started = True
         api = self.owner.api
         try:
+            if self._seal_close_pending or not self.owner.cleanup_ok:
+                return False
             if self.reader is not None:
                 api.close(self.reader)
                 self.reader = None
             if keep:
                 if self.writer is not None or self.disposal is not None:
                     raise SevenZipError('解压输出尚未封存')
+                self._close_ok = True
                 return True
             if self.writer is not None:
                 if not self.deleted:
@@ -722,10 +796,13 @@ class _ExtractionFile:
             if self.disposal is not None:
                 api.close(self.disposal)
                 self.disposal = None
-            return self.deleted
+            self._close_ok = self.deleted is True
+            return self._close_ok
         except BaseException:
-            self.owner.cleanup_ok = False
             return False
+        finally:
+            if not self._close_ok:
+                self.owner.cleanup_ok = False
 
 
 class _ExtractionTree:
@@ -740,6 +817,7 @@ class _ExtractionTree:
         self.api = _ArchiveApi()
         self.directories, self.files = {}, {}
         self.written, self.keep, self.cleanup_ok = 0, False, True
+        self._close_started = self._close_ok = False
 
     def open(self):
         if self.parent.open() is not True:
@@ -807,20 +885,26 @@ class _ExtractionTree:
                 raise SevenZipError('解压目录成员发生变化')
 
     def close(self):
-        for parts, member in list(self.files.items()):
-            if member.close(self.keep) is True:
+        if self._close_started:
+            return self._close_ok
+        self._close_started = True
+        try:
+            if not self.cleanup_ok:
+                return False
+            for parts, member in list(self.files.items()):
+                if member.close(self.keep) is not True:
+                    return False
                 del self.files[parts]
-        if not self.files:
-            child_counts = {parts: 0 for parts in self.directories}
-            for parts in self.directories:
-                if parts and parts[:-1] in child_counts:
-                    child_counts[parts[:-1]] += 1
-            for parts in sorted(list(self.directories), key=len, reverse=True):
-                entry = self.directories[parts]
-                # Retain ancestors of any child whose close/delete failed.
-                if child_counts[parts]:
-                    continue
-                try:
+            if not self.files:
+                child_counts = {parts: 0 for parts in self.directories}
+                for parts in self.directories:
+                    if parts and parts[:-1] in child_counts:
+                        child_counts[parts[:-1]] += 1
+                for parts in sorted(list(self.directories), key=len, reverse=True):
+                    entry = self.directories[parts]
+                    # Retain ancestors of any child whose close/delete failed.
+                    if child_counts[parts]:
+                        continue
                     if entry['handle'] is not None:
                         self.api.close(entry['handle'])
                         entry['handle'] = None
@@ -838,21 +922,18 @@ class _ExtractionTree:
                     del self.directories[parts]
                     if parts and parts[:-1] in child_counts:
                         child_counts[parts[:-1]] -= 1
-                except BaseException:
-                    self.cleanup_ok = False
-        if not self.files and not self.directories:
-            try:
-                parent_closed = self.parent.close() is True
-            except BaseException:
-                parent_closed = False
-            if not parent_closed:
+            if not self.files and not self.directories:
+                if self.parent.close() is not True:
+                    return False
+            self._close_ok = (self.cleanup_ok and not self.files and not self.directories
+                              and not self.parent._handles)
+            return self._close_ok
+        except BaseException:
+            return False
+        finally:
+            if not self._close_ok:
                 self.cleanup_ok = False
-        ok = self.cleanup_ok and not self.files and not self.directories and not self.parent._handles
-        if not ok:
-            _EXTRACTION_BLOCKED.set()
-            if not any(owner is self for owner in _RETAINED_EXTRACTIONS):
-                _RETAINED_EXTRACTIONS.append(self)
-        return ok
+                _retain_archive_resources(self)
 
 
 def extract(archive, out_dir, password=None, on_progress=None,
@@ -864,7 +945,6 @@ def extract(archive, out_dir, password=None, on_progress=None,
     identities and empty directories; foreign content or uncertain cleanup
     stays retained and blocks further extraction. No recursive cleanup.
     """
-    from archive_safety import archive_input
     if _EXTRACTION_BLOCKED.is_set():
         raise SevenZipError('上次解压文件收尾不明，已阻止后续解压')
     deadline = time.monotonic() + OPERATION_TIMEOUT
@@ -872,13 +952,13 @@ def extract(archive, out_dir, password=None, on_progress=None,
     def check():
         _remaining(deadline, stop_event)
     try:
-        check()
+        _archive_return_gate(check)
         source = _safe_path(archive)
         out = Path(out_dir).absolute()
         _relative(out.name)
         if os.path.lexists(out):
             raise SevenZipError('解压目标已存在，请选择新的空闲目录')
-        with archive_input(source, MAX_ARCHIVE_BYTES) as incoming:
+        with _execution_archive_input(source, MAX_ARCHIVE_BYTES) as incoming:
             import uuid
             work = _ExtractionTree(out.parent, '.fmjj-extract-' + uuid.uuid4().hex,
                                    MAX_ARCHIVE_BYTES + MAX_TOTAL_BYTES, check)
@@ -941,23 +1021,23 @@ def extract(archive, out_dir, password=None, on_progress=None,
     except Exception:
         raise SevenZipError('安全解压失败，未覆盖已有文件') from None
     finally:
-        clean = True
-        for owner in (output, work):
-            if owner is not None and owner.close() is not True:
-                clean = False
-        if not clean:
+        if not _close_archive_resources(output, work):
             raise SevenZipError('解压文件收尾不明，已保留现场并阻止后续解压')
+    _archive_return_gate(check)
     _progress(on_progress, 100, '完成')
+    _archive_return_gate(check)
 
 
 def test_archive(archive, password=None):
+    deadline = time.monotonic() + OPERATION_TIMEOUT
     try:
-        from archive_safety import archive_input
+        _archive_return_gate(lambda: _remaining(deadline))
         path = _safe_path(archive)
-        with archive_input(path, MAX_ARCHIVE_BYTES):
-            list_archive_limited(path, password=password)
+        with _execution_archive_input(path, MAX_ARCHIVE_BYTES):
+            list_archive_limited(path, password=password, timeout=min(120, _remaining(deadline)))
             _execute(['t', '-bso0', '-bse0', '--', str(path)],
-                     password=password, timeout=OPERATION_TIMEOUT)
+                     password=password, timeout=_remaining(deadline))
+        _archive_return_gate(lambda: _remaining(deadline))
         return True, '完整'
     except Exception:
         return False, '压缩包校验失败，请检查完整性与口令'
@@ -1355,7 +1435,7 @@ def compress(paths, out_file, fmt='7z', level=5, password=None, on_progress=None
     def check():
         _remaining(deadline, stop_event)
     try:
-        check()
+        _archive_return_gate(check)
         if _EXTRACTION_BLOCKED.is_set():
             raise SevenZipError('上次归档文件收尾不明，已阻止后续压缩')
         _password_input(password)
@@ -1443,23 +1523,11 @@ def compress(paths, out_file, fmt='7z', level=5, password=None, on_progress=None
     except Exception:
         raise SevenZipError('压缩失败，未覆盖已有文件') from None
     finally:
-        clean = True
-        for owner in (output, work):
-            if owner is not None and owner.close() is not True:
-                clean = False
-        for guard in reversed(guards):
-            try:
-                guard_closed = guard.close() is True
-            except BaseException:
-                guard_closed = False
-            if not guard_closed:
-                clean = False
-                if not any(owner is guard for owner in _RETAINED_EXTRACTIONS):
-                    _RETAINED_EXTRACTIONS.append(guard)
-        if not clean:
-            _EXTRACTION_BLOCKED.set()
+        if not _close_archive_resources(output, work, guards):
             raise SevenZipError('压缩文件收尾不明，已保留现场并阻止后续归档')
+    _archive_return_gate(check)
     _progress(on_progress, 100, '完成')
+    _archive_return_gate(check)
 
 
 def default_extract_dir(archive) -> Path:

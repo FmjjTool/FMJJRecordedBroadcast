@@ -575,3 +575,16 @@ I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为�
 - 根_smoking/sec13_download_root_20261202/final_acceptance_manifest.json，SHA-256 4a4adcba2a915e4a3a16a5aef5466f19914a2ff4d6accc45a76e7835aed9168d：31源AST/内存compile/副本SHA与23证据冻结，无漂移/非本批WIP依赖。原生总回执6b985edb…、兼容4ab5280c…及全部中间失败详见专项；旧证据保留。
 - deadline非OS硬抢占，HTTP末尾失败不能撤回已发字节。7z输出/分卷/独立可信成员/DLL/发布者、硬额度/硬抢占及已列真实平台/CDN/长录制与完整GUI/Web/CLI/计划/frozen/其它OS仍open，SEC-13保持[ ]。无真实Cookie/配置/媒体/用户实例操作，全部证据长期留_smoking。
 - 初版5源/2guide已被其它聊天1bdc6930纳入，不重提；本批仅jobs cleanup及三报告共4路径。本聊天远端未验证，沿用户本地最新继续本地提交，保留他人WIP/暂存，无push/构建/改版/tag/Release。
+
+## SEC-13 现行补齐：7-Zip 固定成员与资源生命周期（2026-12-03）
+
+本节取代旧“内置7z独立可信清单缺失”的现行状态；历史证据不改标，SEC-13整组仍[ ]。详见[本批专项](SEC-13_2026-12-01.md#2026-12-03-现行补齐7-zip-固定成员认证与完整资源生命周期)。
+
+- 独立官方26.06 x64 MSI固定API digest/size/URL、全包持柄SHA、只读MSI SQL/System32 CAB内存解码；不执行安装器。固定7z.exe/dll同句柄PE/长度/全SHA/EOF，坏内置不fallback，拒额外DLL/插件/sidecar；PATH/ProgramFiles仍是本地软件信任，非发布者签名/完整DLL闭包。材料27core/4worker按预期收尾。
+- 暂停Popen→Job绑定/内存→复验/严格Resume；实际树归零、reader/管道/Job/Popen/Program全收尾才成功。目录仅豁免合法可变metadata，卷/FileId/attrs/type/reparse/path不放宽，文件完整身份保持。首次未知强retain/block，未知Popen创建不伪称已回收。
+- 本次新增caller：reader未停不关管道；源manager/stream、sink树及guards整组保留，首错即停。File seal pending与File/Tree单次关闭阻止未知句柄重试。list/test/extract/compress入口早拒两block，原期限覆盖pin/执行/解析/收尾；成功及100回调前后复判，已通知进度无法撤回。
+- 最终owner30/30、入口8/8、lifecycle31/31、Resume31/31、identity15/15、advanced31/31与真实pair/cwd通过，层次边界详专项。原兼容Assert AST不变，目录43/44、解压29/32、压缩26/27、AES67/68、写数5/5，passed=False保留；6条只涉及首次未知后的目标不存在/全retained返回False旧合同，独立同触发原生后继6/6，补未封存partial/强归属/未尝试owner不释放/重复零native动作，不冒称原矩阵全绿。
+- caller4c4639e3…、runtimefc8b22c0…；总回执66f7bb06…、根_smoking/sec13_7z_material_20261202/final_acceptance_manifest.json SHA-256 7a9989031969863816d2f0b37e5298e58fdfd395ea128d7f110886a93683170c。11源AST/无导入compile/精确副本与60证据冻结，source_drift=[]、非caller依赖与HEAD一致；非全应用验收，套件重叠不累加。
+- 两次旧fc8b mixed_empty/zip64原生root清理首错仍未定位，各16次诊断未复现及后续旧绿不构成已修证明；所有旧失败/trace保留。证据留存例外：自建material.pyc删除被自动审批拒绝未执行不重试；先前selfcheck.py误删无精确备份，未伪造恢复，报告/旧runtime备份仍在。
+- 初版4路径已被并行c71a1b01纳入，本次仅新增caller/guide与三报告5路径本地提交，不重复收初版。前置12-02 22:03:01直连fetch成功，本地5/远端0；保留并行main/WIP/index，无本聊天push/安装/构建/改版/tag/Release，无真实凭据/配置/媒体/用户实例操作。
+- 7z输出/分卷、发布者/完整DLL、原生硬抢占/全局OS额度及既有真实目标/平台/CDN/长录制、完整GUI/Web/手机/公网/CLI/系统计划/frozen/其它OS仍open。非原子/partial、无整个清理硬限6秒及未知创建边界保留。
