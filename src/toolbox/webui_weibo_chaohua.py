@@ -41,8 +41,8 @@ def _page_url(value):
 def overview() -> dict:
     stored = chs.load_topics_readonly()
     if not stored["total"]:
-        return {"topics": [], "total": 0,
-                "note": "本地暂无超话数据库。桌面端完成一次采集后入库，刷新本页即可查看。"}
+        return _output_success({"topics": [], "total": 0,
+                "note": "本地暂无超话数据库。桌面端完成一次采集后入库，刷新本页即可查看。"})
     topics = [{
         "topic_id": row["topic_id"],
         "nick": row["nick"] or row["topic_id"],
@@ -360,6 +360,46 @@ def result_post(payload):
     raise ValueError("本次结果中不存在该帖子明细")
 
 
+def _output_text(value):
+    try:
+        cleaned = clean_text(value)
+        if type(cleaned) is not str or json.loads(json_bytes(cleaned)) != cleaned:
+            raise ValueError
+        return cleaned
+    except Exception:
+        raise ValueError() from None
+
+
+def _output_success(value, controls=()):
+    try:
+        cleaned = _response(value)
+        if type(cleaned) is not dict or json.loads(json_bytes(cleaned)) != cleaned:
+            raise ValueError
+        for key in controls:
+            if (type(value[key]) is not bool or type(cleaned.get(key)) is not bool
+                    or cleaned[key] is not value[key]):
+                raise ValueError
+        return cleaned
+    except Exception:
+        raise ValueError() from None
+
+
+def _output_log(consumer):
+    def log(message):
+        try:
+            cleaned = _output_text(message)
+            if len(cleaned.encode("utf-8")) > 16 * 1024:
+                return
+            output = _output_success({"message": cleaned})
+            text = output["message"]
+            if type(text) is not str or text != cleaned:
+                return
+        except Exception:
+            return
+        consumer(text)
+    return log
+
+
 def _wch():
     from platforms import weibo_chaohua as wch
     return wch
@@ -368,7 +408,7 @@ def _wch():
 def parse(payload: dict, on_log=None, is_cancelled=None) -> dict:
     """解析超话链接 / ID，返回概览与频道列表。"""
     wch = _wch()
-    log = on_log or (lambda _msg: None)
+    log = _output_log(on_log or (lambda _msg: None))
     raw = str(payload.get("text") or "").strip()
     if not raw:
         raise ValueError("请输入超话链接或 ID")
@@ -385,10 +425,10 @@ def parse(payload: dict, on_log=None, is_cancelled=None) -> dict:
         "max_pages": int(channel.get("max_pages") or 10),
     } for channel in info.get("channels") or []]
     _CACHE[topic_id] = {"info": info, "data": None}
-    return {
+    return _output_success({
         "topic_id": topic_id,
         "nick": info.get("nick") or topic_id,
-        "desc": str(info.get("desc") or "")[:300],
+        "desc": _output_text(str(info.get("desc") or ""))[:300],
         "labels": info.get("labels") or [],
         "post_count": info.get("post_count_str") or "-",
         "fans": (f'{info.get("fans_label") or ""}{info.get("fans_str") or ""}'
@@ -396,7 +436,7 @@ def parse(payload: dict, on_log=None, is_cancelled=None) -> dict:
         "channels": channels,
         "summary": f'已解析「{info.get("nick") or topic_id}」'
                    f'，{len(channels)} 个频道',
-    }
+    })
 
 
 def collect(payload: dict, on_log=None, is_cancelled=None) -> dict:
@@ -404,7 +444,7 @@ def collect(payload: dict, on_log=None, is_cancelled=None) -> dict:
     import time
 
     wch = _wch()
-    log = on_log or (lambda _msg: None)
+    log = _output_log(on_log or (lambda _msg: None))
     topic_id = str(payload.get("topic_id") or "").strip()
     if not topic_id:
         raise ValueError("请先解析超话")
@@ -456,7 +496,7 @@ def collect(payload: dict, on_log=None, is_cancelled=None) -> dict:
         result_error = "本次结果未能生成安全的只读快照；历史数据不作为本次结果展示"
     summary = (f"采集完成：{len(merged)} 条（{len(selected)} 个频道）"
                if not stopped else f"已停止：{len(merged)} 条")
-    return {
+    return _output_success({
         "topic_id": topic_id,
         "nick": info.get("nick") or topic_id,
         "total": len(merged),
@@ -468,7 +508,7 @@ def collect(payload: dict, on_log=None, is_cancelled=None) -> dict:
         "result_error": result_error,
         "stopped": stopped,
         "summary": summary,
-    }
+    }, controls=("saved", "stopped"))
 
 
 def export(payload: dict) -> dict:

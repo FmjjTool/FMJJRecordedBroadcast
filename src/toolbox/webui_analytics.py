@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from datetime import date, timedelta
+import json
 import threading
 import time
 
+from toolbox.output_privacy import json_bytes, public_payload
 from toolbox.webwiki import analytics, analytics_store
 
 _RUN_LOCK = threading.Lock()
@@ -36,6 +38,13 @@ def request(payload):
     return {'scope':scope, 'mode':mode, 'days':days}
 
 
+def _public_output(value):
+    try:
+        return json.loads(json_bytes(public_payload(value)))
+    except Exception:
+        raise ValueError() from None
+
+
 def overview(query):
     if type(query) is not dict or set(query)-{'scope'}:
         raise ValueError('统计查询格式无效')
@@ -44,7 +53,7 @@ def overview(query):
         try: analytics.validate_scope(scope)
         except analytics.AnalyticsError:
             raise ValueError('统计口径无效，请重新选择') from None
-    return analytics.overview_ro(scope)
+    return _public_output(analytics.overview_ro(scope))
 
 
 class Reservation:
