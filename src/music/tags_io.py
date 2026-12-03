@@ -49,6 +49,8 @@ TEXT_FIELDS = FIELDS
 
 DEFAULT_CONNECTOR = "/"
 DEFAULT_ID3_VERSION = 3
+MAX_DESKTOP_PICTURES = 64
+MAX_DESKTOP_PICTURE_BYTES = 64 * 1024 * 1024
 
 # TagLib.PictureType 名称（索引 = ID3 APIC type code；0 视为非图片附件）
 PICTURE_TYPE_NAMES = [
@@ -798,6 +800,48 @@ class Pic:
         return f"Pic({len(self.data)}B, {self.mime}, type={self.type})"
 
 
+class PictureBudgetError(ValueError):
+    """Raised when a bounded desktop picture read exceeds its budget."""
+
+
+class _PictureBudget:
+    __slots__ = ("count", "total", "max_count", "max_bytes")
+
+    def __init__(self, max_count: int, max_bytes: int):
+        if (type(max_count) is not int or not 0 < max_count <= MAX_DESKTOP_PICTURES
+                or type(max_bytes) is not int
+                or not 0 < max_bytes <= MAX_DESKTOP_PICTURE_BYTES):
+            raise PictureBudgetError("内嵌图片读取上限无效")
+        self.count = 0
+        self.total = 0
+        self.max_count = max_count
+        self.max_bytes = max_bytes
+
+    def check_encoded(self, encoded_length: int):
+        if type(encoded_length) is not int or encoded_length < 0:
+            raise PictureBudgetError("内嵌图片内容无效")
+        if self.total + ((encoded_length * 3) // 4 + 3) > self.max_bytes:
+            raise PictureBudgetError("内嵌图片累计大小超过桌面读取上限")
+
+    def accept(self, data: bytes):
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise PictureBudgetError("内嵌图片内容无效")
+        size = len(data)
+        if size <= 0:
+            raise PictureBudgetError("内嵌图片内容无效")
+        if self.count >= self.max_count:
+            raise PictureBudgetError("内嵌图片数量超过桌面读取上限")
+        if self.total + size > self.max_bytes:
+            raise PictureBudgetError("内嵌图片累计大小超过桌面读取上限")
+        self.count += 1
+        self.total += size
+
+
+def _budget_accept(budget: _PictureBudget | None, data: bytes):
+    if budget is not None:
+        budget.accept(data)
+
+
 def _sniff_mime(data: bytes) -> str:
     if data.startswith(b"\x89PNG"):
         return "image/png"
@@ -812,26 +856,28 @@ def _sniff_mime(data: bytes) -> str:
     return "image/jpeg"
 
 
-def _read_pictures_id3(tags: ID3) -> list[Pic]:
+def _read_pictures_id3(tags: ID3, budget: _PictureBudget | None = None) -> list[Pic]:
     out = []
     for apic in tags.getall("APIC"):
         if int(getattr(apic, "type", 0) or 0) == 0:
             continue
         if not apic.data:
             continue
+        _budget_accept(budget, apic.data)
         out.append(Pic(apic.data, apic.mime or "", int(apic.type or 0), apic.desc or ""))
     return out
 
 
-def _read_pictures_flac(audio) -> list[Pic]:
+def _read_pictures_flac(audio, budget: _PictureBudget | None = None) -> list[Pic]:
     out = []
     for p in getattr(audio, "pictures", []) or []:
         if p.data:
+            _budget_accept(budget, p.data)
             out.append(Pic(p.data, p.mime or "", int(p.type or 0), p.desc or ""))
     return out
 
 
-def _read_pictures_ogg(audio) -> list[Pic]:
+def _read_pictures_ogg(audio, budget: _PictureBudget | None = None) -> list[Pic]:
     out = []
     try:
         blocks = audio.get("metadata_block_picture") or []
@@ -839,28 +885,34 @@ def _read_pictures_ogg(audio) -> list[Pic]:
         blocks = []
     for block in blocks:
         try:
-            out.append(_pic_from_flac_block(base64.b64decode(block)))
+            if budget is not None:
+                budget.check_encoded(len(block))
+            out.append(_pic_from_flac_block(base64.b64decode(block), budget))
+        except PictureBudgetError:
+            raise
         except Exception:
             continue
     return out
 
 
-def _pic_from_flac_block(data: bytes) -> Pic:
+def _pic_from_flac_block(data: bytes, budget: _PictureBudget | None = None) -> Pic:
     p = Picture(data)
+    _budget_accept(budget, p.data)
     return Pic(p.data, p.mime or "", int(p.type or 0), p.desc or "")
 
 
-def _read_pictures_mp4(audio: MP4) -> list[Pic]:
+def _read_pictures_mp4(audio: MP4, budget: _PictureBudget | None = None) -> list[Pic]:
     out = []
     covr = (audio.tags or {}).get("covr") or []
     for c in covr:
         data = bytes(c)
+        _budget_accept(budget, data)
         mime = "image/png" if getattr(c, "imageformat", None) == MP4Cover.FORMAT_PNG else "image/jpeg"
         out.append(Pic(data, mime, 3, ""))
     return out
 
 
-def _read_pictures_asf(audio) -> list[Pic]:
+def _read_pictures_asf(audio, budget: _PictureBudget | None = None) -> list[Pic]:
     out = []
     try:
         attr = audio.get("WM/Picture")
@@ -872,11 +924,12 @@ def _read_pictures_asf(audio) -> list[Pic]:
             if isinstance(raw, bytes):
                 pic = _parse_asf_picture(raw)
                 if pic and pic.data:
+                    _budget_accept(budget, pic.data)
                     out.append(pic)
     return out
 
 
-def _read_pictures_ape(path: str) -> list[Pic]:
+def _read_pictures_ape(path: str, budget: _PictureBudget | None = None) -> list[Pic]:
     out = []
     t = _ape_read_tag(path)
     if t is None:
@@ -891,41 +944,59 @@ def _read_pictures_ape(path: str) -> list[Pic]:
                 name, data = raw.split(b"\x00", 1)
             else:
                 name, data = b"", raw
+            _budget_accept(budget, data)
             out.append(Pic(data, _sniff_mime(data), ptype, name.decode("utf-8", "replace")))
     return out
 
 
-def load_pictures(path: str) -> list[Pic]:
-    """读全部内嵌图片（过滤 type=0 的非图片附件）。"""
+def load_pictures(path: str, *, max_count: int | None = None,
+                  max_bytes: int | None = None) -> list[Pic]:
+    """读全部内嵌图片（过滤 type=0 的非图片附件）。
+
+    ``max_count``/``max_bytes`` are opt-in so legacy WebUI callers retain
+    their existing contract; desktop callers use the bounded variant below.
+    """
+    if (max_count is None) != (max_bytes is None):
+        raise PictureBudgetError("内嵌图片读取上限无效")
+    budget = (_PictureBudget(max_count, max_bytes)
+              if max_count is not None and max_bytes is not None else None)
     ext = os.path.splitext(path)[1].lower()
     try:
         if ext in (".ape", ".mpc"):
-            return _read_pictures_ape(path)
+            return _read_pictures_ape(path, budget)
         if ext == ".wv":
-            pics = _read_pictures_ape(path)
+            pics = _read_pictures_ape(path, budget)
             if pics:
                 return pics
             audio = mutagen.File(path)
             if audio is not None and isinstance(getattr(audio, "tags", None), ID3):
-                return _read_pictures_id3(audio.tags)
+                return _read_pictures_id3(audio.tags, budget)
             return []
         audio = mutagen.File(path)
         if audio is None:
             return []
         tags = getattr(audio, "tags", None)
         if isinstance(tags, ID3):
-            return _read_pictures_id3(tags)
+            return _read_pictures_id3(tags, budget)
         if isinstance(audio, MP4):
-            return _read_pictures_mp4(audio)
+            return _read_pictures_mp4(audio, budget)
         if audio.__class__.__module__.startswith("mutagen.asf"):
-            return _read_pictures_asf(audio)
+            return _read_pictures_asf(audio, budget)
         if audio.__class__.__name__ == "FLAC":
-            return _read_pictures_flac(audio)
+            return _read_pictures_flac(audio, budget)
         if audio.__class__.__name__ in ("OggVorbis", "OggOpus", "Opus", "OggFLAC"):
-            return _read_pictures_ogg(audio)
+            return _read_pictures_ogg(audio, budget)
+    except PictureBudgetError:
+        raise
     except Exception:
         pass
     return []
+
+
+def load_pictures_bounded(path: str) -> list[Pic]:
+    """Desktop music-tag read with count and encoded-byte budgets."""
+    return load_pictures(path, max_count=MAX_DESKTOP_PICTURES,
+                         max_bytes=MAX_DESKTOP_PICTURE_BYTES)
 
 
 def load_cover(path: str) -> tuple[bytes, str] | None:

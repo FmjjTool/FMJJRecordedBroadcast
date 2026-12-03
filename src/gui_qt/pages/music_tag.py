@@ -919,7 +919,7 @@ class MusicTagPage(BasePage):
                 tags = tags_io.load_tags(p, connector)
                 out.append({
                     "path": p, "info": info, "tags": tags,
-                    "pictures": tags_io.load_pictures(p),
+                    "pictures": tags_io.load_pictures_bounded(p),
                     "pictures_dirty": False, "dirty": False,
                     "history_snapshot": tag_history.snapshot(tags),
                 })
@@ -1186,7 +1186,7 @@ class MusicTagPage(BasePage):
             for i in rows:
                 p = self._rows[i]["path"]
                 tags = tags_io.load_tags(p, connector)
-                out.append((i, tags_io.probe(p), tags, tags_io.load_pictures(p), tags))
+                out.append((i, tags_io.probe(p), tags, tags_io.load_pictures_bounded(p), tags))
             return out
 
         def done(result, err):
