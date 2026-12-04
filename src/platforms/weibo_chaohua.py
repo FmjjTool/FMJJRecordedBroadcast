@@ -18,15 +18,21 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import re
+import ssl
 import statistics
 import threading
 import time
 from collections import Counter, defaultdict
 from datetime import datetime
+from email.utils import parsedate_to_datetime
+from http.cookies import SimpleCookie
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
+from toolbox.quark import download_http as wire
 
 API_PAGE = "https://weibo.com/ajax_proxy/chaohua/page"
 PAGE_URL = "https://weibo.com/p/%s"
@@ -34,6 +40,15 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36")
 DATE_FMT = "%a %b %d %H:%M:%S %z %Y"  # Sun Nov 15 19:35:04 +0800 2026
 PAGE_INTERVAL = 1.0  # 每页间隔秒数，太快会触发 303403
+
+# Application safety budgets; these are not remote protocol maxima.
+_MAX_BODY = 8 * 1024 * 1024
+_MAX_TOTAL = 128 * 1024 * 1024
+_MAX_CHANNELS = 16
+_MAX_PAGES = 500
+_MAX_REQUESTS = _MAX_CHANNELS * _MAX_PAGES + 4
+_MAX_SECONDS = 3600
+_MAX_ITEMS = 1000
 
 _TOPIC_ID_RE = re.compile(r"(10080[0-9a-fA-F]{10,})")
 # header.channelInfo 缺失时的兜底频道（flowId 后缀按 2026-11 实测）
@@ -63,10 +78,55 @@ class ChaohuaStopped(ChaohuaError):
     """用户停止采集。"""
 
 
+def _invalid_response():
+    return ChaohuaError("超话接口响应格式无效或超出安全范围")
+
+
+def _json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise _invalid_response()
+        result[key] = value
+    return result
+
+
+def _json_constant(_value):
+    raise _invalid_response()
+
+
+def _strict_json(raw):
+    try:
+        value = json.loads(raw, object_pairs_hook=_json_object, parse_constant=_json_constant)
+        pending, count = [(value, 0)], 0
+        while pending:
+            node, depth = pending.pop()
+            count += 1
+            if count > 100000 or depth > 32:
+                raise _invalid_response()
+            if isinstance(node, dict):
+                if any(len(key) > 4096 for key in node):
+                    raise _invalid_response()
+                pending.extend((item, depth + 1) for item in node.values())
+            elif isinstance(node, list):
+                pending.extend((item, depth + 1) for item in node)
+            elif isinstance(node, str) and len(node) > 1024 * 1024:
+                raise _invalid_response()
+            elif isinstance(node, float) and not math.isfinite(node):
+                raise _invalid_response()
+            elif isinstance(node, int) and node.bit_length() > 256:
+                raise _invalid_response()
+        return value
+    except Exception:
+        raise _invalid_response() from None
+
+
 # ==================== 基础工具 ====================
 
 def extract_topic_id(raw: str) -> str:
     """从超话链接或纯 ID 中提取 10080... 超话 ID。"""
+    if type(raw) is not str or len(raw) > 16384:
+        raise ValueError("超话目标格式无效")
     m = _TOPIC_ID_RE.search(raw or "")
     if not m:
         raise ValueError("未识别到超话 ID（应形如 10080857b3593b49a1cef3b2585f65295e0419）")
@@ -99,7 +159,32 @@ def _clean_text(value: str | None) -> str:
 
 def normalize_post(raw: dict) -> dict:
     """把微博 status 对象压平成分析用字段（不存在阅读量字段）。"""
+    if type(raw) is not dict or type(raw.get("user", {})) is not dict:
+        raise _invalid_response()
     user = raw.get("user") or {}
+    for obj, fields in ((raw, ("mblogid", "created_at", "text", "source", "region_name")),
+                        (user, ("screen_name",))):
+        if any(obj.get(key) is not None and type(obj[key]) is not str for key in fields):
+            raise _invalid_response()
+    for obj, fields in ((raw, ("idstr", "id")), (user, ("idstr", "id"))):
+        if any(obj.get(key) is not None and (type(obj[key]) not in (str, int)
+                or not re.fullmatch(r"[0-9]{1,32}", str(obj[key]))) for key in fields):
+            raise _invalid_response()
+    if not (raw.get("idstr") or raw.get("id")):
+        raise _invalid_response()
+    for obj, fields in ((raw, ("pic_num", "reposts_count", "comments_count", "attitudes_count")),
+                        (user, ("followers_count",))):
+        for key in fields:
+            value = obj.get(key)
+            if value is not None and (type(value) not in (str, int)
+                    or not re.fullmatch(r"[0-9]{1,16}", str(value)) or int(value) > (1 << 53) - 1):
+                raise _invalid_response()
+    for obj, key in ((raw, "isLongText"), (user, "verified")):
+        if obj.get(key) is not None and (type(obj[key]) not in (bool, int) or obj[key] not in (False, True)):
+            raise _invalid_response()
+    if (raw.get("mblogid") and not re.fullmatch(r"[A-Za-z0-9]{1,128}", raw["mblogid"])
+            or "pic_ids" in raw and (type(raw["pic_ids"]) is not list or len(raw["pic_ids"]) > 1000)):
+        raise _invalid_response()
     dt = parse_dt(raw.get("created_at"))
     uid = str(user.get("idstr") or user.get("id") or "")
     mblogid = str(raw.get("mblogid") or "")
@@ -160,11 +245,16 @@ class ChaohuaClient:
     """访客态超话采集器。progress(msg) 用于回传进度，stop_event 用于停止。"""
 
     def __init__(self, topic_id: str, progress=None, stop_event: threading.Event | None = None):
-        self.topic_id = extract_topic_id(topic_id)
+        self.topic_id = extract_topic_id(topic_id).lower()
+        if len(self.topic_id) > 85:
+            raise ChaohuaError("超话目标格式无效")
         self.progress = progress
         self.stop_event = stop_event or threading.Event()
         self.session: requests.Session | None = None
         self._xsrf = ""
+        self._failed = False
+        self._deadline = time.monotonic() + _MAX_SECONDS
+        self._received = self._requests = 0
 
     # ---------- 会话 ----------
     def _say(self, message: str):
@@ -176,108 +266,343 @@ class ChaohuaClient:
 
     def build_session(self) -> requests.Session:
         """两步换取访客 cookie：genvisitor 拿 tid → incarnate 换 SUB/SUBP。"""
+        self._check()
+        if self.session is not None:
+            return self.session
         session = requests.Session()
+        session.trust_env = False
         session.headers.update({"User-Agent": UA, "Accept-Language": "zh-CN,zh;q=0.9"})
+        self.session = session
         fingerprint = {
             "os": "1", "browser": "Chrome142", "fonts": "undefined",
             "screenInfo": "1920*1080*24", "plugins": "",
         }
         try:
-            resp = session.post(
+            text = self._exchange("POST",
                 "https://passport.weibo.com/visitor/genvisitor",
                 data={"cb": "gen_callback", "fp": json.dumps(fingerprint)},
-                timeout=20,
+                media_types={"application/json", "text/javascript", "application/javascript", "text/plain"},
             )
-            match = re.search(r'"tid":"(.*?)"', resp.text)
-            if not match:
+            start, end = text.find("("), text.rfind(")")
+            if start < 0 or text[:start].strip() != "gen_callback" or text[end + 1:].strip() not in ("", ";"):
+                raise _invalid_response()
+            value = _strict_json(text[start + 1:end])
+            payload = value.get("data", value) if type(value) is dict else None
+            if (type(payload) is not dict or type(value.get("retcode", 20000000)) is not int
+                    or value.get("retcode", 20000000) != 20000000
+                    or "data" in value and "tid" in value):
+                raise _invalid_response()
+            tid = payload.get("tid")
+            # An opaque visitor ticket is URL-encoded by requests; punctuation
+            # (including base64 padding) is not a reason to reject a valid ticket.
+            if type(tid) is not str or not 1 <= len(tid) <= 4096 or any(ord(ch) <= 32 or ord(ch) > 126 for ch in tid):
                 raise ChaohuaError("访客身份获取失败（未返回 tid）")
-            session.get(
+            visitor_reply = self._exchange("GET",
                 "https://passport.weibo.com/visitor/visitor",
                 params={
-                    "a": "incarnate", "t": match.group(1), "w": "2", "c": "095",
+                    "a": "incarnate", "t": tid, "w": "2", "c": "095",
                     "gc": "", "cb": "cross_domain", "from": "weibo",
                     "_rand": str(int(time.time() * 1000)),
                 },
-                timeout=20,
+                media_types={"application/json", "text/javascript", "application/javascript", "text/plain"},
             )
+            visitor_text = visitor_reply.strip()
+            if visitor_text.startswith("cross_domain("):
+                end = visitor_text.rfind(")")
+                if visitor_text[end + 1:].strip() not in ("", ";"):
+                    raise _invalid_response()
+                visitor_text = visitor_text[len("cross_domain("):end]
+            reply = _strict_json(visitor_text)
+            if (type(reply) is not dict or type(reply.get("retcode")) is not int
+                    or reply["retcode"] != 20000000
+                    or "data" in reply and type(reply["data"]) is not dict):
+                raise ChaohuaError("访客身份未能安全建立")
             # 访问目标页：服务端下发 XSRF-TOKEN，并把超话上下文写入 cookie
-            session.get(page_url(self.topic_id), timeout=20)
-        except requests.RequestException as exc:
-            raise ChaohuaError(f"访客身份获取失败：{exc}") from exc
-        self.session = session
-        self._xsrf = session.cookies.get("XSRF-TOKEN", "")
+            self._exchange("GET", page_url(self.topic_id),
+                           media_types={"text/html", "application/xhtml+xml", "application/json"})
+        except Exception:
+            self._reject()
+            raise
         return session
 
+    def _check(self):
+        if self.stop_event.is_set():
+            raise ChaohuaStopped("已停止")
+        if self._failed or time.monotonic() >= self._deadline:
+            raise ChaohuaError("超话采集已停止或超过总时间预算")
+
+    def _reject(self):
+        self._failed = True
+        self._xsrf = ""
+        if self.session is not None:
+            session = self.session
+            self.session = None
+            try:
+                session.close()
+            except Exception:
+                pass
+
+    def close(self):
+        """Release this operation's ephemeral identity; never rebuild it implicitly."""
+        self._reject()
+
+    def _flow(self, value, *, overview=False):
+        if (not isinstance(value, str) or not value.startswith(self.topic_id)
+                or len(value) > len(self.topic_id) + 128
+                or not re.fullmatch("[A-Za-z0-9_-]+", value)
+                or value == self.topic_id and not overview
+                or value != self.topic_id and not value[len(self.topic_id):].startswith("_")):
+            raise ChaohuaError("超话频道超出选中目标范围")
+        return value
+
+    def _exchange(self, method, url, *, params=None, data=None, headers=None, media_types):
+        """Exact official routes, pinned public TLS, no proxy or redirects."""
+        connection = raw = None
+        try:
+            self._check()
+            request = requests.Request(method, url, params=params, data=data, headers=headers)
+            prepared = self.session.prepare_request(request)
+            host = urlsplit(prepared.url).hostname or ""
+            host, path = wire._target(prepared.url, wire._Policy(host, frozenset(), ""))
+            route = (method, host, urlsplit(prepared.url).path)
+            allowed = {
+                ("POST", "passport.weibo.com", "/visitor/genvisitor"),
+                ("GET", "passport.weibo.com", "/visitor/visitor"),
+                ("GET", "weibo.com", "/p/" + self.topic_id),
+                ("GET", "weibo.com", "/ajax_proxy/chaohua/page"),
+            }
+            if route not in allowed or len(prepared.url) > 16384:
+                raise ChaohuaError("超话请求目标不在受控范围")
+            clean = dict(prepared.headers)
+            clean.pop("Cookie", None)
+            cookie_header = self._cookie_header(prepared.url)
+            if cookie_header:
+                clean["Cookie"] = cookie_header
+            clean.update({"Accept-Encoding": "identity", "Connection": "close"})
+            if host != "weibo.com" or route[2] != "/ajax_proxy/chaohua/page":
+                clean.pop("X-XSRF-TOKEN", None)
+            if (len(clean) > 32 or sum(len(k) + len(v) for k, v in clean.items()) > 32768
+                    or any(ord(ch) < 32 or ord(ch) == 127 for k, v in clean.items() for ch in k + v)):
+                raise ChaohuaError("超话请求头格式无效")
+            body = prepared.body or b""
+            body = body.encode("utf-8") if isinstance(body, str) else body
+            if not isinstance(body, bytes) or len(body) > 65536:
+                raise ChaohuaError("超话请求体超过安全范围")
+            self._requests += 1
+            if self._requests > _MAX_REQUESTS:
+                raise ChaohuaError("超话请求超过累计预算")
+            deadline = min(self._deadline, time.monotonic() + 30)
+            def stopped():
+                return self.stop_event.is_set() or self._failed or time.monotonic() >= deadline
+            addresses = wire._addresses(host, stopped, deadline)
+            context = ssl.create_default_context()
+            context.keylog_filename = None
+            connection = wire._PinnedHTTPSConnection(host, addresses, 10, context, stopped, deadline)
+            connection.connect()
+            connection._download_socket = connection.sock
+            wire._watch_transfer(connection, stopped, deadline)
+            connection.putrequest(method, path, skip_accept_encoding=True)
+            for key, value in clean.items():
+                self._check()
+                connection.putheader(key, value)
+            self._check()
+            connection.endheaders(body)
+            raw = connection.getresponse()
+            response = wire.DownloadResponse(connection, raw, stopped, deadline)
+            if response.status_code != 200:
+                raise ChaohuaError("超话平台未接受请求，已停止")
+            types = [v for k, v in raw.getheaders() if k.lower() == "content-type"]
+            if len(types) != 1 or types[0].partition(";")[0].strip().lower() not in media_types:
+                raise _invalid_response()
+            if response.content_length is not None and response.content_length > _MAX_BODY:
+                raise ChaohuaError("超话响应超过大小预算")
+            content = bytearray()
+            for chunk in response.iter_content(65536):
+                self._check()
+                self._received += len(chunk)
+                if len(content) + len(chunk) > _MAX_BODY or self._received > _MAX_TOTAL:
+                    raise ChaohuaError("超话响应超过大小预算")
+                content.extend(chunk)
+            self._check()
+            # Guest response tickets remain in this one in-memory session.
+            for key, value in raw.getheaders():
+                if key.lower() != "set-cookie":
+                    continue
+                cookies = SimpleCookie()
+                cookies.load(value)
+                if not cookies:
+                    raise _invalid_response()
+                for name, item in cookies.items():
+                    domain = (item["domain"] or host).lstrip(".").lower()
+                    request_path = route[2]
+                    default_path = request_path.rsplit("/", 1)[0] or "/"
+                    cookie_path = item["path"] if item["path"].startswith("/") else default_path
+                    if (domain not in (host, "weibo.com") or len(item.value) > 16384
+                            or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,256}", name)
+                            or not cookie_path.startswith("/") or len(cookie_path) > 4096):
+                        raise _invalid_response()
+                    # Keep the server path: a page-only ticket must not gain API scope.
+                    expires = None
+                    if item["max-age"]:
+                        if not re.fullmatch(r"-?[0-9]{1,10}", item["max-age"]):
+                            raise _invalid_response()
+                        expires = int(time.time()) + int(item["max-age"])
+                    elif item["expires"]:
+                        try:
+                            expires = int(parsedate_to_datetime(item["expires"]).timestamp())
+                        except Exception:
+                            raise _invalid_response() from None
+                    if expires is not None and expires <= time.time():
+                        if any(c.domain == domain and c.path == cookie_path and c.name == name for c in self.session.cookies):
+                            self.session.cookies.clear(domain, cookie_path, name)
+                    else:
+                        ticket = requests.cookies.create_cookie(name, item.value, domain=domain,
+                            path=cookie_path, secure=True, expires=expires)
+                        ticket.domain_specified = bool(item["domain"])
+                        self.session.cookies.set_cookie(ticket)
+            if len(self.session.cookies) > 64:
+                raise _invalid_response()
+            return bytes(content).decode("utf-8-sig", errors="strict")
+        except ChaohuaStopped:
+            self._reject()
+            raise
+        except Exception:
+            self._reject()
+            if self.stop_event.is_set():
+                raise ChaohuaStopped("已停止") from None
+            raise ChaohuaError("超话连接或响应未能安全完成") from None
+        finally:
+            wire._close_transport(connection, raw)
+
+    def _cookie_header(self, url):
+        host, path = urlsplit(url).hostname, urlsplit(url).path or "/"
+        selected = []
+        for ticket in self.session.cookies if self.session else ():
+            domain = ticket.domain.lstrip(".").lower()
+            domain_ok = host == domain or ticket.domain_specified and host.endswith("." + domain)
+            scope = ticket.path or "/"
+            path_ok = path == scope or path.startswith(scope) and (scope.endswith("/") or path[len(scope):].startswith("/"))
+            if domain_ok and path_ok and (ticket.expires is None or ticket.expires > time.time()):
+                selected.append(ticket)
+        selected.sort(key=lambda ticket: -len(ticket.path or "/"))
+        return "; ".join(ticket.name + "=" + ticket.value for ticket in selected)
+
     def _headers(self) -> dict:
+        # Derive the CSRF header only from cookies applicable to this API URL.
+        # A page-only ticket must not gain API scope through an unqualified get().
+        cookie_header = self._cookie_header(API_PAGE)
+        tokens = [part.strip().partition("=")[2] for part in (cookie_header or "").split(";")
+                  if part.strip().partition("=")[0] == "XSRF-TOKEN"]
+        if len(tokens) > 1:
+            raise _invalid_response()
         return {
             "Referer": page_url(self.topic_id),
             "X-Requested-With": "XMLHttpRequest",
-            "X-XSRF-TOKEN": self._xsrf or (self.session.cookies.get("XSRF-TOKEN", "") if self.session else ""),
+            "X-XSRF-TOKEN": tokens[0] if tokens else "",
             "Accept": "application/json, text/plain, */*",
         }
 
     def _sleep(self, seconds: float):
-        end = time.time() + seconds
-        while time.time() < end:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
             if self.stop_event.is_set():
                 return
-            time.sleep(min(0.1, max(0.0, end - time.time())))
+            self._check()
+            time.sleep(min(0.1, max(0.0, end - time.monotonic())))
 
-    def _request(self, params: dict, retries: int = 2) -> dict:
-        """请求 page 接口；遇到风控 / 会话过期时重建访客会话重试。"""
-        last_error: Exception | None = None
-        for attempt in range(retries + 1):
-            if self.stop_event.is_set():
-                raise ChaohuaStopped("已停止")
-            try:
-                if self.session is None:
-                    self._say("换取访客 Cookie ...")
-                    self.build_session()
-                resp = self.session.get(API_PAGE, params=params,
-                                        headers=self._headers(), timeout=25)
-                if resp.status_code != 200:
-                    raise ChaohuaError(f"HTTP {resp.status_code}")
-                try:
-                    data = resp.json()
-                except ValueError as exc:
-                    raise ChaohuaError(f"接口返回非 JSON（HTTP {resp.status_code}）") from exc
-                if not isinstance(data, dict):
-                    raise ChaohuaError("接口返回结构异常")
-                if "items" in data:
-                    return data
-                code = data.get("code")
-                message = data.get("msg") or data.get("message") or str(data)[:120]
-                raise ChaohuaError(f"接口返回异常 code={code} {message}")
-            except ChaohuaStopped:
-                raise
-            except Exception as exc:  # noqa: BLE001 - 统一转成会话重建后重试
-                last_error = exc
-                self.session = None
-                if self.stop_event.is_set():
-                    raise ChaohuaStopped("已停止") from exc
-                if attempt < retries:
-                    self._say(f"{exc}，重建访客会话后重试（{attempt + 1}/{retries}）")
-                    self._sleep(2.0)
-        raise ChaohuaError(f"请求失败：{last_error}") from last_error
+    def _request(self, params: dict) -> dict:
+        """Use the bounded transport once; refusal is terminal for this client."""
+        try:
+            self._check()
+            if type(params) is not dict or not params or set(params) - {"flowId", "since_id"}:
+                raise _invalid_response()
+            self._flow(params.get("flowId"), overview=True)
+            if "since_id" in params:
+                cursor = params["since_id"]
+                if type(cursor) is not str or not 1 <= len(cursor) <= 4096 or any(ord(ch) < 32 or ord(ch) == 127 for ch in cursor):
+                    raise _invalid_response()
+            if self.session is None:
+                self._say("正在换取访客身份 ...")
+                self.build_session()
+            data = _strict_json(self._exchange("GET", API_PAGE, params=params,
+                headers=self._headers(), media_types={"application/json"}))
+            if type(data) is dict:
+                success = {"ok": ((int, 1),), "code": ((int, 100000), (str, "100000")),
+                           "retcode": ((int, 20000000),)}
+                for key, values in success.items():
+                    if key in data and not any(type(data[key]) is kind and data[key] == value for kind, value in values):
+                        raise ChaohuaError("超话平台未接受请求，已停止")
+            if (type(data) is not dict or type(data.get("items")) is not list
+                    or len(data["items"]) > _MAX_ITEMS
+                    or any(type(item) is not dict for item in data["items"])):
+                raise _invalid_response()
+            return data
+        except Exception:
+            self._reject()
+            raise
 
     # ---------- 头部 / 频道 ----------
     def fetch_overview(self) -> dict:
+        try:
+            return self._fetch_overview()
+        except Exception:
+            self.close()
+            raise
+
+    def _fetch_overview(self) -> dict:
         """返回超话基础信息 + 频道列表（flowId 从接口动态读取）。"""
         data = self._request({"flowId": self.topic_id})
-        header = (data.get("header") or {}).get("data") or {}
-        desc_more = header.get("desc_more") or []
+        wrapper = data.get("header")
+        if type(wrapper) is not dict or type(wrapper.get("data")) is not dict:
+            self._reject()
+            raise _invalid_response()
+        header = wrapper["data"]
+        if header.get("oid") not in (None, "", self.topic_id, "1022:" + self.topic_id):
+            self._reject()
+            raise _invalid_response()
+        for key in ("nick", "page_title", "desc", "oid", "portrait_hd"):
+            if header.get(key) is not None and type(header[key]) is not str:
+                self._reject()
+                raise _invalid_response()
+        desc_more = header.get("desc_more", [])
+        labels_raw = header.get("label_list", [])
+        if (type(desc_more) is not list or len(desc_more) > 128
+                or type(labels_raw) is not list or len(labels_raw) > 128
+                or any(type(item) is not dict for item in desc_more + labels_raw)):
+            self._reject()
+            raise _invalid_response()
         stats: dict[str, str] = {}
         for item in desc_more:
+            if any(item.get(key) is not None and type(item[key]) is not str for key in ("desc", "desc_num")):
+                self._reject()
+                raise _invalid_response()
             key = (item.get("desc") or "").strip()
             if key:
                 stats[key] = item.get("desc_num") or ""
-        labels = [x.get("text") for x in (header.get("label_list") or []) if x.get("text")]
+        if any(x.get("text") is not None and type(x["text"]) is not str for x in labels_raw):
+            self._reject()
+            raise _invalid_response()
+        labels = [x["text"] for x in labels_raw if x.get("text")]
+        shared = header.get("share_content", {})
+        channel_info = data.get("channelInfo", {})
+        if (type(shared) is not dict or type(channel_info) is not dict
+                or shared.get("description") is not None and type(shared["description"]) is not str):
+            self._reject()
+            raise _invalid_response()
+        channel_rows = channel_info.get("channels", [])
+        if type(channel_rows) is not list or len(channel_rows) > _MAX_CHANNELS:
+            self._reject()
+            raise _invalid_response()
 
         channels = []
-        for channel in ((data.get("channelInfo") or {}).get("channels") or []):
-            flow_id = (channel.get("flowId") or "").strip()
-            if not flow_id:
-                continue
+        for channel in channel_rows:
+            if type(channel) is not dict:
+                self._reject()
+                raise _invalid_response()
+            flow_id = self._flow(channel.get("flowId"))
+            if any(channel.get(key) is not None and type(channel[key]) is not str for key in ("title", "name")):
+                self._reject()
+                raise _invalid_response()
             name = (channel.get("title") or channel.get("name") or "").strip()
             if not name:
                 name = flow_id.rsplit("_-_", 1)[-1] or "频道"
@@ -306,8 +631,8 @@ class ChaohuaClient:
             "post_count_str": stats.get("帖子", ""),
             "fans_label": fans_label,
             "fans_str": fans_str,
-            "share_desc": (header.get("share_content") or {}).get("description") or "",
-            "topic_id": header.get("oid") or f"1022:{self.topic_id}",
+            "share_desc": shared.get("description") or "",
+            "topic_id": self.topic_id,
             "portrait": header.get("portrait_hd") or "",
             "channels": channels,
             "url": page_url(self.topic_id),
@@ -315,32 +640,79 @@ class ChaohuaClient:
 
     # ---------- 频道翻页 ----------
     def crawl_channel(self, name: str, flow_id: str, max_pages: int) -> tuple[list[dict], int]:
+        try:
+            return self._crawl_channel(name, flow_id, max_pages)
+        except Exception:
+            self.close()
+            raise
+
+    def _crawl_channel(self, name: str, flow_id: str, max_pages: int) -> tuple[list[dict], int]:
         """游标翻页：since_id 原样回传；每页保留 flowId；到底或达到页数上限停止。"""
+        self._flow(flow_id)
+        if (type(name) is not str or not 1 <= len(name) <= 256
+                or type(max_pages) is not int or not 1 <= max_pages <= _MAX_PAGES):
+            self._reject()
+            raise ChaohuaError("超话频道或页数超出安全范围")
         params = {"flowId": flow_id}
         posts: list[dict] = []
+        seen_cursors = set()
         pages = 0
         while pages < max_pages and not self.stop_event.is_set():
             try:
                 data = self._request(params)
             except ChaohuaStopped:
                 break
-            feeds = [item.get("data") for item in data.get("items") or []
-                     if item.get("category") == "feed" and item.get("data")]
+            feeds = [item.get("data") for item in data["items"] if item.get("category") == "feed"]
+            if any(type(item) is not dict for item in feeds):
+                self._reject()
+                raise _invalid_response()
             if not feeds:
                 break
             posts.extend(normalize_post(item) for item in feeds)
             pages += 1
             self._say(f"「{name}」第 {pages} 页 +{len(feeds)} 条，累计 {len(posts)} 条")
 
-            next_params = ((data.get("moreInfo") or {}).get("params")) or {}
-            if not next_params.get("since_id"):
+            more = data.get("moreInfo", {})
+            if type(more) is not dict:
+                self._reject()
+                raise _invalid_response()
+            next_params = more.get("params", {})
+            if (type(next_params) is not dict or set(next_params) - {"since_id", "flowId"}
+                    or "flowId" in next_params and next_params["flowId"] != flow_id):
+                self._reject()
+                raise _invalid_response()
+            if "since_id" not in next_params or next_params["since_id"] == "":
                 break
-            params = {"flowId": flow_id, **next_params}
+            cursor = next_params["since_id"]
+            if (type(cursor) is not str or not 1 <= len(cursor) <= 4096
+                    or any(ord(ch) < 32 or ord(ch) == 127 for ch in cursor) or cursor in seen_cursors):
+                self._reject()
+                raise _invalid_response()
+            seen_cursors.add(cursor)
+            params = {"flowId": flow_id, "since_id": cursor}
             self._sleep(PAGE_INTERVAL)
         return posts, pages
 
     def crawl(self, channels: list[dict]) -> dict[str, list[dict]]:
         """依次采集选中频道，返回 {频道名: 去重后帖子列表}。"""
+        try:
+            return self._crawl(channels)
+        finally:
+            self.close()
+
+    def _crawl(self, channels: list[dict]) -> dict[str, list[dict]]:
+        if type(channels) is not list or not 1 <= len(channels) <= _MAX_CHANNELS:
+            raise ChaohuaError("超话频道数量超出安全范围")
+        names, flows = set(), set()
+        for channel in channels:
+            if type(channel) is not dict or set(channel) != {"name", "flow_id", "max_pages"}:
+                raise _invalid_response()
+            name, flow = channel["name"], self._flow(channel["flow_id"])
+            if (type(name) is not str or not 1 <= len(name) <= 256 or name in names or flow in flows
+                    or type(channel["max_pages"]) is not int or not 1 <= channel["max_pages"] <= _MAX_PAGES):
+                raise _invalid_response()
+            names.add(name)
+            flows.add(flow)
         result: dict[str, list[dict]] = {}
         total = len(channels)
         for index, channel in enumerate(channels, 1):
@@ -349,7 +721,7 @@ class ChaohuaClient:
                 break
             name = channel.get("name") or "频道"
             flow_id = channel.get("flow_id") or ""
-            max_pages = max(1, _safe_int(channel.get("max_pages")) or 10)
+            max_pages = channel["max_pages"]
             self._say(f"[{index}/{total}] 开始采集「{name}」（最多 {max_pages} 页）")
             posts, pages = self.crawl_channel(name, flow_id, max_pages)
             unique = dedupe_posts(posts)
@@ -360,7 +732,11 @@ class ChaohuaClient:
 
 def fetch_overview(topic_id: str, progress=None, stop_event=None) -> dict:
     """便捷入口：建立访客会话并返回超话头部信息。"""
-    return ChaohuaClient(topic_id, progress=progress, stop_event=stop_event).fetch_overview()
+    client = ChaohuaClient(topic_id, progress=progress, stop_event=stop_event)
+    try:
+        return client.fetch_overview()
+    finally:
+        client.close()
 
 
 # ==================== 统计 ====================
@@ -424,7 +800,97 @@ def build_summary(data: dict[str, list[dict]]) -> dict:
 
 # ==================== Excel 导出 ====================
 
-def export_xlsx(info: dict, data: dict[str, list[dict]], path: str | Path | None = None) -> Path:
+class _ChaohuaNativeWorkbook:
+    """Bounded seekable original writer with a sealed native download receipt."""
+    def __init__(self, path, checkpoint):
+        from toolbox.native_export_file import NativeExportFile
+        self._checkpoint = checkpoint
+        self.failed = self.closed = False
+        self.published, self.receipts = {}, {}
+        self.size = 0
+        self._native = NativeExportFile(self, path)
+
+    def reject(self):
+        self.failed = True
+        raise ValueError("超话导出文件写入或资源校验失败") from None
+
+    def checkpoint(self):
+        if self.failed:
+            self.reject()
+        try:
+            self._checkpoint()
+        except BaseException:
+            self.failed = True
+            raise
+
+    def _ready(self):
+        self.checkpoint()
+        if self.closed:
+            self.reject()
+
+    def tell(self):
+        self._ready()
+        value = self._native.tell()
+        if type(value) is not int or not 0 <= value <= self.size:
+            self.reject()
+        return value
+
+    def seek(self, offset, whence=0):
+        self._ready()
+        if type(offset) is not int or type(whence) is not int or whence not in (0, 1, 2):
+            self.reject()
+        position = offset + (self.tell() if whence == 1 else self.size if whence == 2 else 0)
+        if not 0 <= position <= self.size:
+            self.reject()
+        result = self._native.seek(offset, whence)
+        if type(result) is not int or result != position:
+            self.reject()
+        return result
+
+    def write(self, data):
+        self._ready()
+        if type(data) not in (bytes, bytearray, memoryview):
+            self.reject()
+        view = memoryview(data).cast("B")
+        end = self.tell() + view.nbytes
+        if end > 32 * 1024 * 1024:
+            self.reject()
+        try:
+            written = 0
+            while written < view.nbytes:
+                self.checkpoint()
+                chunk = view[written:written + 65536]
+                count = self._native.write(chunk)
+                if type(count) is not int or not 0 < count <= chunk.nbytes:
+                    self.reject()
+                written += count
+            self.size = max(self.size, end)
+            self.checkpoint()
+            return written
+        except BaseException:
+            self.failed = True
+            raise
+
+    def flush(self):
+        self._ready()
+        self._native.flush()
+        self.checkpoint()
+
+    def close(self):
+        if self.closed:
+            if self.failed:
+                self.reject()
+            return
+        self.closed = True
+        try:
+            self._native.close()
+        except BaseException:
+            self.failed = True
+            raise
+
+
+def export_xlsx(info: dict, data: dict[str, list[dict]], path: str | Path | None = None,
+                *, with_receipt=False):
     import secrets
 
     from openpyxl import Workbook
@@ -434,6 +900,8 @@ def export_xlsx(info: dict, data: dict[str, list[dict]], path: str | Path | None
     from toolbox.export_output import ExportOutputs, save_workbook
 
     failure = "超话导出内容格式或资源限制校验失败，请减少数量后重试"
+    if type(with_receipt) is not bool:
+        raise ValueError(failure)
     deadline, input_bytes = time.monotonic() + 30, 0
     publishing = False
 
@@ -691,6 +1159,37 @@ def export_xlsx(info: dict, data: dict[str, list[dict]], path: str | Path | None
          for rank, post in enumerate(top_posts, 1)],
         [6, 10, 12, 20, 8, 8, 8, 8, 14, 24, 70, 44],
     )
+
+    if with_receipt:
+        from toolbox.recording_download import RecordingReceipt
+        stream = None
+        try:
+            for sheet in wb.worksheets:
+                for row in sheet.iter_rows():
+                    checkpoint()
+                    for cell in row:
+                        if type(cell.value) is str:
+                            cell.value = text(cell.value)
+                            cell.data_type = "s"
+                            cell.hyperlink = None
+            stream = _ChaohuaNativeWorkbook(path, checkpoint)
+            save_workbook(wb, stream, checkpoint)
+            checkpoint()
+            stream.close()
+            receipt = stream.receipts.get(path)
+            if type(receipt) is not RecordingReceipt or receipt.size != stream.size:
+                raise ValueError(failure)
+            return path, receipt
+        except Exception:
+            raise ValueError(failure) from None
+        finally:
+            wb.close()
+            if stream is not None and not stream.closed:
+                stream.failed = True
+                try:
+                    stream.close()
+                except Exception:
+                    pass
 
     temporary = path.with_name("." + secrets.token_hex(12) + ".xlsx")
     try:

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import copy
 import json
 import re
 import secrets
@@ -119,7 +120,9 @@ def analysis(topic_id: str) -> dict:
     })
 
 
-_CACHE: dict[str, dict] = {}
+_CACHE = OrderedDict()
+_CACHE_LOCK = threading.RLock()
+_EXPORT_LOCK = threading.Lock()
 _RESULT_LOCK = threading.RLock()
 _RESULTS = OrderedDict()
 _RESULT_SECONDS = 3600
@@ -405,27 +408,171 @@ def _wch():
     return wch
 
 
+def _request(payload, allowed):
+    if type(payload) is not dict or set(payload) - allowed:
+        raise ValueError("超话请求含未知参数或格式无效")
+    return dict(payload)
+
+
+def _parse_request(payload):
+    payload = _request(payload, {"text"})
+    raw = payload.get("text")
+    if (type(raw) is not str or not 1 <= len(raw) <= 4096
+            or any(ord(char) < 32 and char not in "\r\n\t" for char in raw)):
+        raise ValueError("请输入有效的超话链接或 ID")
+    raw = raw.strip()
+    _wch().extract_topic_id(raw)
+    return {"text": raw}
+
+
+def _collect_request(payload):
+    payload = _request(payload, {"topic_id", "channels"})
+    topic_id = _topic_id(payload.get("topic_id")).lower()
+    channels = payload.get("channels")
+    if type(channels) is not list or not 1 <= len(channels) <= 16:
+        raise ValueError("请选择 1 至 16 个超话频道")
+    selected, names, flows = [], set(), set()
+    for channel in channels:
+        if type(channel) is not dict or set(channel) != {"name", "flow_id", "max_pages"}:
+            raise ValueError("超话频道参数无效")
+        name, flow, pages = channel["name"], channel["flow_id"], channel["max_pages"]
+        if (type(name) is not str or not 1 <= len(name) <= 200
+                or any(ord(char) < 32 or ord(char) == 127 for char in name)
+                or name in names or type(flow) is not str
+                or not flow.startswith(topic_id + "_") or len(flow) > len(topic_id) + 128
+                or re.fullmatch(r"[A-Za-z0-9_-]+", flow) is None or flow in flows
+                or type(pages) is not int or not 1 <= pages <= 500):
+            raise ValueError("超话频道、目标或页数无效")
+        names.add(name)
+        flows.add(flow)
+        selected.append({"name": name, "flow_id": flow, "max_pages": pages})
+    return {"topic_id": topic_id, "channels": selected}
+
+
+def _export_request(payload):
+    payload = _request(payload, {"topic_id"})
+    return {"topic_id": _topic_id(payload.get("topic_id")).lower()}
+
+
+class _StopFlag:
+    def __init__(self, callback):
+        self.callback = callback
+
+    def is_set(self):
+        return bool(self.callback and self.callback())
+
+    def check(self):
+        if self.is_set():
+            raise ChaohuaCancelled("已停止")
+
+
+class ChaohuaCancelled(ValueError):
+    """A cancelled Web use case; the thin job adapter maps its lifecycle."""
+
+
+def _fetch_info(topic_id, log, flag):
+    flag.check()
+    try:
+        info = _wch().fetch_overview(topic_id, progress=log, stop_event=flag)
+    except _wch().ChaohuaStopped:
+        raise ChaohuaCancelled("已停止") from None
+    flag.check()
+    return info
+
+
+def _cache_value(info, data):
+    """Admit the complete export input before persistence or cache publication."""
+    size, nodes = 0, 0
+    deadline = time.monotonic() + 5
+
+    def visit(value, depth=0):
+        nonlocal size, nodes
+        nodes += 1
+        if depth > 16 or nodes > 100000 or time.monotonic() >= deadline:
+            raise ValueError("超话缓存结构超过安全预算")
+        if type(value) is str:
+            if len(value) > 32767:
+                raise ValueError("超话缓存文本超过安全预算")
+            size += len(value.encode("utf-8")) + 32
+        elif type(value) is dict:
+            if len(value) > 64 or any(type(key) is not str for key in value):
+                raise ValueError("超话缓存结构无效")
+            size += 64
+            for key, item in value.items():
+                visit(key, depth + 1)
+                visit(item, depth + 1)
+        elif type(value) is list:
+            if len(value) > 5000:
+                raise ValueError("超话缓存记录超过安全预算")
+            size += 64
+            for item in value:
+                visit(item, depth + 1)
+        elif value is None or type(value) in (bool, datetime):
+            size += 64
+        elif type(value) is int and -(2**53 - 1) <= value <= 2**53 - 1:
+            size += 32
+        else:
+            raise ValueError("超话缓存字段类型无效")
+        if size > 8 * 1024 * 1024:
+            raise ValueError("超话缓存超过 8 MiB 预算")
+
+    if (type(info) is not dict or data is not None and
+            (type(data) is not dict or len(data) > 16
+             or any(type(posts) is not list for posts in data.values())
+             or sum(len(posts) for posts in data.values()) > 5000)):
+        raise ValueError("超话缓存记录无效或超过 5000 条")
+    visit(info)
+    visit(data)
+    return {"info": copy.deepcopy(info), "data": copy.deepcopy(data),
+            "size": size, "deadline": time.monotonic() + 3600}
+
+
+def _prune_cache(now):
+    for key in tuple(_CACHE):
+        if _CACHE[key]["deadline"] <= now:
+            del _CACHE[key]
+
+
+def _cache_get(topic_id):
+    with _CACHE_LOCK:
+        _prune_cache(time.monotonic())
+        value = _CACHE.get(topic_id)
+        return copy.deepcopy(value) if value is not None else {}
+
+
+def _cache_put(topic_id, value, flag):
+    with _CACHE_LOCK:
+        flag.check()
+        _prune_cache(time.monotonic())
+        _CACHE.pop(topic_id, None)
+        while _CACHE and (len(_CACHE) >= 8 or
+                sum(item["size"] for item in _CACHE.values()) + value["size"] > 16 * 1024 * 1024):
+            _CACHE.popitem(last=False)
+        flag.check()
+        _CACHE[topic_id] = value
+
+
 def parse(payload: dict, on_log=None, is_cancelled=None) -> dict:
     """解析超话链接 / ID，返回概览与频道列表。"""
     wch = _wch()
     log = _output_log(on_log or (lambda _msg: None))
-    raw = str(payload.get("text") or "").strip()
-    if not raw:
-        raise ValueError("请输入超话链接或 ID")
+    raw = _parse_request(payload)["text"]
+    flag = _StopFlag(is_cancelled)
+    flag.check()
     try:
-        topic_id = wch.extract_topic_id(raw)
+        topic_id = wch.extract_topic_id(raw).lower()
     except ValueError as exc:
         raise ValueError(str(exc)) from exc
     log(f"解析超话 {topic_id} …")
-    info = wch.fetch_overview(topic_id)
+    info = _fetch_info(topic_id, log, flag)
     info.setdefault("topic_id", topic_id)
     channels = [{
         "name": channel.get("name") or "频道",
         "flow_id": channel.get("flow_id") or "",
         "max_pages": int(channel.get("max_pages") or 10),
     } for channel in info.get("channels") or []]
-    _CACHE[topic_id] = {"info": info, "data": None}
-    return _output_success({
+    cached = _cache_value(info, None)
+    result = _output_success({
         "topic_id": topic_id,
         "nick": info.get("nick") or topic_id,
         "desc": _output_text(str(info.get("desc") or ""))[:300],
@@ -437,6 +584,8 @@ def parse(payload: dict, on_log=None, is_cancelled=None) -> dict:
         "summary": f'已解析「{info.get("nick") or topic_id}」'
                    f'，{len(channels)} 个频道',
     })
+    _cache_put(topic_id, cached, flag)
+    return result
 
 
 def collect(payload: dict, on_log=None, is_cancelled=None) -> dict:
@@ -445,36 +594,27 @@ def collect(payload: dict, on_log=None, is_cancelled=None) -> dict:
 
     wch = _wch()
     log = _output_log(on_log or (lambda _msg: None))
-    topic_id = str(payload.get("topic_id") or "").strip()
-    if not topic_id:
-        raise ValueError("请先解析超话")
-    channels = payload.get("channels") or []
-    selected = [{
-        "name": str(item.get("name") or "频道"),
-        "flow_id": str(item.get("flow_id") or ""),
-        "max_pages": max(1, min(500, int(item.get("max_pages") or 10))),
-    } for item in channels if isinstance(item, dict) and item.get("flow_id")]
-    if not selected:
-        raise ValueError("请至少勾选一个频道")
+    request = _collect_request(payload)
+    topic_id, selected = request["topic_id"], request["channels"]
+    flag = _StopFlag(is_cancelled)
+    flag.check()
 
-    cached = _CACHE.get(topic_id) or {}
+    cached = _cache_get(topic_id)
     info = cached.get("info")
     if not info:
         log("重新解析超话概览…")
-        info = wch.fetch_overview(topic_id)
+        info = _fetch_info(topic_id, log, flag)
         info.setdefault("topic_id", topic_id)
-        _CACHE[topic_id] = {"info": info, "data": None}
-
-    class _Flag:
-        def is_set(self):
-            return bool(is_cancelled and is_cancelled())
 
     started = time.time()
     log(f"开始采集 {len(selected)} 个频道…")
     client = wch.ChaohuaClient(topic_id, progress=lambda msg: log(str(msg)),
-                               stop_event=_Flag())
+                               stop_event=flag)
     data = client.crawl(selected)
     stopped = bool(is_cancelled and is_cancelled())
+    cached = _cache_value(info, data)
+    if not stopped:
+        flag.check()
     db_result = {"error": ""}
     try:
         db_result = chs.save_crawl(info, data, started, time.time(),
@@ -483,7 +623,6 @@ def collect(payload: dict, on_log=None, is_cancelled=None) -> dict:
         db_result = {"error": "本次采集入库失败；本次内存结果仍可查看"}
         log(db_result["error"])
 
-    _CACHE[topic_id] = {"info": info, "data": data}
     merged = wch.merge_posts(data)
     channel_counts = [{"name": name, "count": len(posts)}
                       for name, posts in (data or {}).items()]
@@ -496,7 +635,7 @@ def collect(payload: dict, on_log=None, is_cancelled=None) -> dict:
         result_error = "本次结果未能生成安全的只读快照；历史数据不作为本次结果展示"
     summary = (f"采集完成：{len(merged)} 条（{len(selected)} 个频道）"
                if not stopped else f"已停止：{len(merged)} 条")
-    return _output_success({
+    result = _output_success({
         "topic_id": topic_id,
         "nick": info.get("nick") or topic_id,
         "total": len(merged),
@@ -509,24 +648,46 @@ def collect(payload: dict, on_log=None, is_cancelled=None) -> dict:
         "stopped": stopped,
         "summary": summary,
     }, controls=("saved", "stopped"))
+    if not stopped:
+        _cache_put(topic_id, cached, flag)
+    return result
 
 
 def export(payload: dict) -> dict:
     """把最近一次采集结果导出为 Excel（返回字节）。"""
     wch = _wch()
-    topic_id = str(payload.get("topic_id") or "").strip()
-    cached = _CACHE.get(topic_id) or {}
+    topic_id = _export_request(payload)["topic_id"]
+    cached = _cache_get(topic_id)
     if not cached.get("data"):
         raise ValueError("请先采集一次再导出")
     info, data = cached["info"], cached["data"]
+    if not _EXPORT_LOCK.acquire(blocking=False):
+        raise ValueError("超话导出正在进行，请稍后重试")
+    download = None
     try:
-        path = wch.export_xlsx(info, data)
-    except Exception as exc:  # noqa: BLE001
-        raise ValueError(f"导出失败：{exc}") from exc
-    target = Path(str(path))
-    try:
-        payload_bytes = target.read_bytes()
-    except OSError as exc:
-        raise ValueError(f"读取导出文件失败：{exc}") from exc
-    return {"data": payload_bytes, "filename": target.name,
-            "summary": f"已导出 {target.name}"}
+        from toolbox.recording_download import RecordingDownload, RecordingReceipt
+        target, receipt = wch.export_xlsx(info, data, with_receipt=True)
+        if (type(target) is not type(Path()) or type(receipt) is not RecordingReceipt
+                or not 0 < receipt.size <= 32 * 1024 * 1024):
+            raise ValueError
+        download = RecordingDownload(target, receipt, deadline=time.monotonic() + 30)
+        download.open()
+        parts, remaining = [], receipt.size
+        while remaining:
+            chunk = download.read(min(65536, remaining))
+            if type(chunk) is not bytes or not chunk or len(chunk) > remaining:
+                raise ValueError
+            parts.append(chunk)
+            remaining -= len(chunk)
+        download.verify_end()
+        if download.close() is not True:
+            raise ValueError
+        payload_bytes = b"".join(parts)
+        return {"data": payload_bytes, "filename": target.name,
+                "summary": f"已导出 {target.name}"}
+    except Exception:
+        raise ValueError("超话导出、下载身份或收尾校验失败，请重新采集后重试") from None
+    finally:
+        if download is not None:
+            download.close()
+        _EXPORT_LOCK.release()
