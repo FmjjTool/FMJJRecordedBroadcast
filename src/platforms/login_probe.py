@@ -22,6 +22,7 @@ _ROUTES = {
     'acfun': ('www.acfun.cn', '/rest/pc-direct/user/personalInfo', 'https://www.acfun.cn/'),
     'weibo': ('m.weibo.cn', '/api/config', 'https://m.weibo.cn/'),
     '5sing': ('5sservice.kugou.com', '/user/checkstatus', 'https://5sing.kugou.com/'),
+    'qqgroup': ('qun.qq.com', '/cgi-bin/qun_mgr/get_group_list', 'https://qun.qq.com/member.html'),
 }
 
 
@@ -119,6 +120,10 @@ def _json(content, budget):
 
 def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
     host, path, referer = _ROUTES[provider]
+    form = None
+    if provider == 'qqgroup':
+        bkn, _name = _qqgroup_cookie(cookie)
+        form = ('bkn=' + bkn + '&gc=&st=0&end=20&sort=0').encode('ascii')
     if weibo_uid is not None:
         if provider != 'weibo':
             raise _ProbeError('Invalid login profile route')
@@ -142,14 +147,23 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
         connection._download_socket = connection.sock
         connection._download_socket.settimeout(min(5.0, max(.01, budget.deadline - time.monotonic())))
         wire._watch_transfer(connection, budget.stopped, budget.deadline)
-        connection.putrequest('GET', path, skip_accept_encoding=True)
-        for key, value in {'User-Agent': user_agent, 'Accept': 'application/json',
-                           'Referer': referer, 'Cookie': cookie,
-                           'Accept-Encoding': 'identity', 'Connection': 'close'}.items():
+        connection.putrequest('POST' if provider == 'qqgroup' else 'GET', path,
+                              skip_accept_encoding=True)
+        headers = {'User-Agent': user_agent, 'Accept': 'application/json',
+                   'Referer': referer, 'Cookie': cookie,
+                   'Accept-Encoding': 'identity', 'Connection': 'close'}
+        if provider == 'qqgroup':
+            headers.update({'Origin': 'https://qun.qq.com',
+                            'Content-Type': 'application/x-www-form-urlencoded',
+                            'Content-Length': str(len(form))})
+        for key, value in headers.items():
             budget.check()
             connection.putheader(key, value)
         budget.check()
-        connection.endheaders()
+        if provider == 'qqgroup':
+            connection.endheaders(form)
+        else:
+            connection.endheaders()
         raw = connection.getresponse()
         budget.check()
         pairs = raw.getheaders()
@@ -158,8 +172,8 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
                        ('content-type', 'content-encoding', 'content-length', 'transfer-encoding'))):
             raise _ProbeError('Invalid login response headers')
         response = wire.DownloadResponse(connection, raw, budget.stopped, budget.deadline)
-        if provider == '5sing' and (type(response.status_code) is not int
-                                    or 'content-range' in response.headers):
+        if provider in ('5sing', 'qqgroup') and (type(response.status_code) is not int
+                                                or 'content-range' in response.headers):
             raise _ProbeError('Invalid login response status')
         if response.status_code == 401:
             raise _AuthRequired('Login required')
@@ -180,7 +194,7 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
         budget.check()
         return _json(bytes(content), budget)
     finally:
-        if provider == '5sing':
+        if provider in ('5sing', 'qqgroup'):
             failed = False
             try:
                 stopped = getattr(connection, '_download_watch_stop', None)
@@ -293,6 +307,44 @@ def _fivesing_profile(payload):
     return {'ok': True, 'username': next((name for name in names if name), '')}
 
 
+def _qqgroup_cookie(cookie):
+    fields = {}
+    for part in cookie.split(';'):
+        key, separator, value = part.strip().partition('=')
+        if key.strip() not in ('skey', 'p_skey', 'uin'):
+            continue
+        if not separator or key != key.strip() or key in fields:
+            raise _ProbeError('Invalid QQ login fields')
+        fields[key] = value
+    skey = fields.get('skey') or fields.get('p_skey')
+    if not skey:
+        raise _ProbeError('QQ login verification unavailable')
+    name = ''
+    if 'uin' in fields:
+        uin = fields['uin']
+        if uin.startswith(('o', 'O')):
+            uin = uin[1:]
+        if (not 0 < len(uin) <= 20 or any(ch < '0' or ch > '9' for ch in uin)
+                or not uin.lstrip('0')):
+            raise _ProbeError('Invalid QQ login label')
+        name = 'QQ ' + uin.lstrip('0')
+    bkn = 5381
+    for char in skey:
+        bkn = (bkn * 33 + ord(char)) & 0x7fffffff
+    return str(bkn), name
+
+
+def _qqgroup_profile(payload, name):
+    ec = payload.get('ec')
+    if type(ec) is not int:
+        raise _ProbeError('Invalid QQ login response code')
+    if ec == 4:
+        return {'ok': False, 'username': ''}
+    if ec != 0:
+        raise _ProbeError('Unrecognized QQ login response code')
+    return {'ok': True, 'username': name}
+
+
 def _profile(provider, payload):
     field = 'code' if provider == 'bilibili' else 'result'
     code = payload.get(field)
@@ -322,7 +374,7 @@ def _profile(provider, payload):
 
 
 def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
-                 cancelled=None) -> dict:
+                 cancelled=None, timeout=None) -> dict:
     """Verify an unsaved candidate; ambiguity stays unknown, without side effects."""
     unknown = {'ok': None, 'username': ''}
     if (type(provider) is not str or provider not in _ROUTES
@@ -332,24 +384,37 @@ def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
             or any(ord(ch) < 32 or ord(ch) >= 127 for ch in user_agent)
             or (cancelled is not None and not callable(cancelled))):
         return unknown
-    if provider == '5sing':
+    if provider in ('5sing', 'qqgroup'):
         if ((cookie and not cookie.strip()) or any(ord(ch) > 126 for ch in cookie)):
             return unknown
     else:
         cookie = cookie.strip()
+    if provider == 'qqgroup':
+        if timeout is not None and (type(timeout) not in (int, float)
+                                    or not 0 < timeout <= 30 or not math.isfinite(timeout)):
+            return unknown
     if not cookie:
         return {'ok': False, 'username': ''}
     try:
         cookie.encode('latin-1')
     except UnicodeError:
         return unknown
+    if provider == 'qqgroup':
+        try:
+            _bkn, qq_name = _qqgroup_cookie(cookie)
+        except Exception:
+            return unknown
     if not _SLOTS.acquire(blocking=False):
         return unknown
     try:
         budget = _Budget(cancelled)
+        if provider == 'qqgroup' and timeout is not None:
+            budget.deadline = min(budget.deadline, time.monotonic() + timeout)
         payload = _exchange(provider, cookie, user_agent, budget)
         if provider == '5sing':
             result = _fivesing_profile(payload)
+        elif provider == 'qqgroup':
+            result = _qqgroup_profile(payload, qq_name)
         else:
             result = (_weibo_profile(payload, cookie, user_agent, budget)
                       if provider == 'weibo' else _profile(provider, payload))

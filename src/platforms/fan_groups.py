@@ -483,51 +483,19 @@ def _fetch_qqgroup_search(group_no: str, timeout: float = 20.0) -> "FanGroup":
 
 
 def qq_login_probe(cookie: str, timeout: float = 15.0) -> dict:
-    """QQ 群登录态自检：get_group_list 回 ec=0 即票有效。
+    """只读验证内存中的候选会话；不读取、保存或刷新账户。"""
+    unknown = {"ok": None, "username": "", "detail": "暂时无法验证 QQ 群登录状态"}
+    try:
+        from platforms.login_probe import verify_login
 
-    返回 {"ok": True/False/None, "username": "QQ 123456", "detail": "..."}。
-    ok=None 表示接口不可达/结构不认识（界面显示「无法验证」而不是误判失效）。
-    """
-    cookie = (cookie or "").strip()
-    if not cookie:
-        return {"ok": False, "username": "", "detail": "还没有登录 QQ 群"}
-    uin = _cookie_value(cookie, "uin").lstrip("o")
-    name = f"QQ {uin}" if uin else ""
-    try:
-        bkn = _qq_bkn(cookie)
-    except ValueError as exc:
-        return {"ok": False, "username": "", "detail": str(exc)}
-    try:
-        response = requests.post(
-            "https://qun.qq.com/cgi-bin/qun_mgr/get_group_list",
-            data={"bkn": bkn, "gc": "", "st": "0", "end": "20", "sort": "0"},
-            headers={"User-Agent": UA_PC, "Cookie": cookie,
-                     "Referer": "https://qun.qq.com/member.html",
-                     "Origin": "https://qun.qq.com"},
-            timeout=timeout,
-        )
-    except requests.RequestException as exc:
-        return {"ok": None, "username": name,
-                "detail": f"QQ 群接口不可达：{type(exc).__name__}"}
-    if response.status_code != 200:
-        return {"ok": None, "username": name,
-                "detail": f"QQ 群接口 HTTP {response.status_code}"}
-    try:
-        payload = response.json()
-    except (ValueError, TypeError):
-        return {"ok": None, "username": name, "detail": "QQ 群接口返回的不是 JSON"}
-    ec = payload.get("ec") if isinstance(payload, dict) else None
-    try:
-        ec_int = int(ec) if ec is not None else 0
-    except (TypeError, ValueError):
-        ec_int = -1
-    if ec_int == 0:
-        return {"ok": True, "username": name, "detail": ""}
-    if ec_int == 4:
-        return {"ok": False, "username": "", "detail": "QQ 群登录态已失效，请重新登录"}
-    em = str(payload.get("em") or "").strip() if isinstance(payload, dict) else ""
-    return {"ok": None, "username": name,
-            "detail": f"QQ 群接口返回 ec={ec_int}" + (f"：{em}" if em else "")}
+        result = verify_login('qqgroup', cookie, user_agent=UA_PC, timeout=timeout)
+        if result['ok'] is True and type(result['username']) is str:
+            return {"ok": True, "username": result['username'], "detail": ""}
+        if result['ok'] is False:
+            return {"ok": False, "username": "", "detail": "QQ 群尚未登录或登录状态已失效"}
+    except Exception:
+        pass
+    return unknown
 
 
 def fetch_qqgroup_by_cookie(group_no: str, timeout: float = 20.0) -> "FanGroup":

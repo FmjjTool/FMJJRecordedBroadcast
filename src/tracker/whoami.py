@@ -40,7 +40,7 @@ def probe(platform: str) -> dict:
 
     # whoami 仅服务于 Cookie 管理弹窗的"状态展示/验证"——读已存储 Cookie，
     # 不受总开关限制（总开关只控制采集功能是否用 Cookie）
-    if platform in ("douyin", "5sing"):
+    if platform in ("douyin", "5sing", "qqgroup"):
         try:
             stored = auth.load_cookies()
             if type(stored) is not dict:
@@ -62,6 +62,11 @@ def verify(platform: str, cookie: str) -> dict:
         return _douyin(cookie)
     if platform == "5sing":
         return _fivesing(cookie)
+    if platform == "qqgroup":
+        try:
+            return _qqgroup(cookie)
+        except Exception:
+            return {"ok": None, "username": ""}
     cookie = (cookie or "").strip()
     if not cookie:
         return {"ok": False, "username": ""}
@@ -971,17 +976,13 @@ def _acfun(cookie: str) -> dict:
 
 
 def _qqgroup(cookie: str) -> dict:
-    """QQ群：get_group_list 回 ec=0 即登录态有效（同一接口也是人数订阅的取数通道）。
-
-    昵称取 Cookie 里的 uin（QQ 号，形如 o0123456789）；接口不可达时给 None，
-    界面显示「无法验证」而不是误判成未登录。
-    """
+    """QQ群会话自检；uin 仅作本地显示标签，不作为服务端主体证明。"""
     try:
         from platforms.fan_groups import qq_login_probe
+        info = qq_login_probe(cookie) or {}
+        return {"ok": info.get("ok"), "username": str(info.get("username") or "")}
     except Exception:
         return {"ok": None, "username": ""}
-    info = qq_login_probe(cookie) or {}
-    return {"ok": info.get("ok"), "username": str(info.get("username") or "")}
 
 
 _VERIFIERS = {
