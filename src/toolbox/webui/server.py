@@ -43,6 +43,10 @@ _MAX_SESSIONS = 64
 
 _MAX_BODY = 2 * 1024 * 1024
 _REQUEST_TIMEOUT = 15.0
+# Certificate evidence permits 64 MiB of plaintext plus encrypted ZIP overhead.
+# Keep in-memory attachments bounded without truncating that existing export.
+_MAX_ATTACHMENT_BYTES = 128 * 1024 * 1024
+_ATTACHMENT_SEND_SECONDS = 180.0
 _MAX_CONNECTIONS = 32
 _MAX_QUERY_FIELDS = 256
 _MAX_JSON_DEPTH = 64
@@ -725,18 +729,116 @@ def _make_handler(app: WebUIServer):
                     remaining -= len(chunk)
 
         def _send_attachment(self, response: AttachmentResponse) -> None:
-            content_type = _public_content_type(response.content_type)
-            filename = _public_filename(response.filename)
-            data = self._public_document(response.data or b"", content_type)
+            try:
+                content_type = _public_content_type(response.content_type)
+                filename = _public_filename(response.filename)
+                if type(response.data) is not bytes or len(response.data) > _MAX_ATTACHMENT_BYTES:
+                    raise PrivacyError("输出内容格式或资源限制校验失败")
+                data = self._public_document(response.data, content_type)
+                if type(data) is not bytes or len(data) > _MAX_ATTACHMENT_BYTES:
+                    raise PrivacyError("输出内容格式或资源限制校验失败")
+            except PrivacyError:
+                # The outer dispatcher may issue its fixed, private error before
+                # any attachment headers, then must close this connection.
+                self.close_connection = True
+                raise
             ascii_name = re.sub(r"[^A-Za-z0-9._-]+", "_",
                                 filename) or "download"
             utf8_name = quote(filename, safe="")
-            self._headers(
-                200, content_type, len(data),
-                {"Content-Disposition":
-                 f'attachment; filename="{ascii_name}"; '
-                 f"filename*=UTF-8''{utf8_name}"})
-            self.wfile.write(data)
+            connection, writer = self.connection, self.wfile
+            send_lock = threading.Lock()
+            active = expired = False
+            timer = None
+            timer_started = have_timeout = False
+            original_timeout = deadline = None
+
+            def expire_send():
+                nonlocal expired
+                # A cancelled callback must never close a subsequent request.
+                with send_lock:
+                    if active:
+                        expired = True
+                        try:
+                            connection.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+
+            def budget():
+                remaining = deadline - time.monotonic()
+                with send_lock:
+                    is_expired = expired
+                if is_expired or remaining <= 0:
+                    raise OSError("attachment transfer deadline")
+                connection.settimeout(min(_REQUEST_TIMEOUT, remaining))
+
+            class Sender:
+                def write(_sender, value):
+                    view, offset = memoryview(value), 0
+                    while offset < len(view):
+                        budget()
+                        chunk = view[offset:offset + 64 * 1024]
+                        count = writer.write(chunk)
+                        if type(count) is not int or not 0 < count <= len(chunk):
+                            raise OSError("attachment transfer write")
+                        offset += count
+                        budget()
+                    return len(view)
+
+                def flush(_sender):
+                    budget()
+                    writer.flush()
+                    budget()
+
+            try:
+                original_timeout = connection.gettimeout()
+                have_timeout = True
+                deadline = time.monotonic() + _ATTACHMENT_SEND_SECONDS
+                timer = threading.Timer(_ATTACHMENT_SEND_SECONDS, expire_send)
+                timer.daemon = True
+                with send_lock:
+                    active = True
+                timer.start()
+                timer_started = True
+                budget()
+                # _headers uses the same complete writer as the body. It may
+                # partially send headers before failing, so never retry a reply.
+                self.wfile = Sender()
+                self._headers(
+                    200, content_type, len(data),
+                    {"Content-Disposition":
+                     f'attachment; filename="{ascii_name}"; '
+                     f"filename*=UTF-8''{utf8_name}"})
+                budget()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+                self.wfile.flush()
+            except BaseException as exc:
+                self.close_connection = True
+                _log.error("WebUI attachment transfer failed; error_type=%s",
+                           type(exc).__name__)
+            finally:
+                self.wfile = writer
+                with send_lock:
+                    active = False
+                    if expired:
+                        self.close_connection = True
+                if timer is not None:
+                    try:
+                        timer.cancel()
+                        if timer_started:
+                            timer.join(timeout=1)
+                            if timer.is_alive():
+                                self.close_connection = True
+                    except BaseException:
+                        self.close_connection = True
+                        _log.error("WebUI attachment timer failed; error_type=AttachmentTimerError")
+                if deadline is not None and time.monotonic() >= deadline:
+                    self.close_connection = True
+                if have_timeout:
+                    try:
+                        connection.settimeout(original_timeout)
+                    except OSError:
+                        self.close_connection = True
 
         def _public_document(self, data, content_type):
             content_type = _public_content_type(content_type)
