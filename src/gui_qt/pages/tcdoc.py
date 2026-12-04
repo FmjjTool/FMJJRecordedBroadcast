@@ -854,6 +854,11 @@ class TcDocPage(BasePage):
         self._metric_task_request = None
         self._reload_pending = False
         self._reload_doc_key = ""
+        self._display_view = None
+        self._display_state = "unloaded"
+        self._display_request = None
+        self._display_running = None
+        self._sync_tabs_request = None
         self.mapping_panel = None
         self.proofread_panel = None
         self.proofread_window = None
@@ -1019,6 +1024,12 @@ class TcDocPage(BasePage):
         hint.setProperty("role", "caption")
         hint.setWordWrap(True)
         layout.addWidget(hint)
+
+        self._display_progress = QProgressBar()
+        self._display_progress.setRange(0, 0)
+        self._display_progress.setTextVisible(False)
+        self._display_progress.setVisible(False)
+        layout.addWidget(self._display_progress)
 
         self.status_label = QLabel("")
         self.status_label.setProperty("role", "caption")
@@ -1730,7 +1741,8 @@ class TcDocPage(BasePage):
     def preload_is_pending(self):
         bridge = getattr(self, "bridge_panel", None)
         return bool(self._preload_indexes or self._ready_loading or self._local_running
-                    or self._reload_pending or (bridge is not None and
+                    or self._reload_pending or self._display_running is not None
+                    or self._display_request is not None or (bridge is not None and
                     (bridge._busy or bridge._targets_loading))
                     or (self.mapping_panel is not None and self.mapping_panel._busy)
                     or (self.proofread_panel is not None and self.proofread_panel._busy))
@@ -1744,10 +1756,11 @@ class TcDocPage(BasePage):
     def _preload_next_panel(self):
         if self._closed or not self._preload_indexes:
             return
-        if self._ready_loading or self._busy or self._reload_pending:
+        if (self._ready_loading or self._busy or self._reload_pending
+                or self._display_running is not None or self._display_request is not None):
             self._preload_timer.start(100)
             return
-        if not self._ready_done:  # 初始化失败留给显式进入/刷新重试。
+        if not self._ready_done or self._display_state != "ready":
             self._preload_indexes.clear()
             return
         index = self._preload_indexes.pop(0)
@@ -1776,7 +1789,7 @@ class TcDocPage(BasePage):
     def on_show(self):
         self._page_visible = True
         if self._ready_done:
-            if time.monotonic() - self._last_reload_at > 30:
+            if self._display_state != "ready" or time.monotonic() - self._last_reload_at > 30:
                 self.reload()
             else:
                 self._refresh_active_tab()
@@ -1785,9 +1798,14 @@ class TcDocPage(BasePage):
 
     def on_hide(self):
         self._page_visible = False
+        self._preload_requested = False
+        self._preload_indexes.clear()
+        self._preload_timer.stop()
+        self._cancel_display_load()
 
     def shutdown(self):
         self._closed = True
+        self._cancel_display_load()
         self._preload_timer.stop()
         self._page_visible = False
         if self.bridge_tab_index in self._panels:
@@ -1812,7 +1830,7 @@ class TcDocPage(BasePage):
             return tc_engine.job.ensure_ready()
 
         def done(note, err):
-            if self._closed:
+            if self._closed or self._disposed:
                 return
             self._ready_loading = False
             self._ready_done = not bool(err)
@@ -1849,27 +1867,17 @@ class TcDocPage(BasePage):
 
     def _reload_now(self):
         self._reload_pending = False
-        if self._closed:
+        if self._closed or self._disposed:
             return
         if self._has_business_handoff():
-            # 已排队的刷新也不能重建目标清单，撤销刚冻结的校对批次。
             self._show_panel(self.tabs.currentIndex())
             return
         self._data_revision += 1
-        self._last_reload_at = time.monotonic()
         self._loaded_tabs.clear()
-        try:
-            self._reload_docs(self._reload_doc_key)
-            self._reload_doc_key = ""
-            self._refresh_summary()
-            self._refresh_content_tab()
-            if self.mapping_panel is not None:
-                self.mapping_panel.set_doc(self.current_doc())
-            self._refresh_active_tab()
-        except Exception:  # noqa: BLE001 - 定时回调不能遗留无出口的刷新占位
-            logging.getLogger(__name__).exception("腾讯文档页面刷新失败")
-            self._show_refresh_error(
-                self.tabs.currentIndex(), "读取页面信息失败，请重试；详细原因见运行日志。")
+        prefer = self._reload_doc_key
+        self._reload_doc_key = ""
+        self._reload_docs(prefer, then=self._continue_reload)
+
 
     def _bridge_loaded(self) -> bool:
         return getattr(self, "bridge_panel", None) is not None
@@ -1878,31 +1886,180 @@ class TcDocPage(BasePage):
         panel = getattr(self, "bridge_panel", None)
         return panel is not None and panel._proofread_upload is not None
 
-    def _reload_docs(self, prefer_doc_key=""):
-        current = self.current_doc()
-        self.docs = tc_cfg.load_docs()
-        self.doc_combo.blockSignals(True)
-        self.doc_combo.clear()
-        for doc in self.docs:
-            self.doc_combo.addItem(doc["name"], doc["key"])
-        if prefer_doc_key:
-            idx = next((i for i, d in enumerate(self.docs) if d["key"] == prefer_doc_key), 0)
-        elif current:
-            idx = next((i for i, d in enumerate(self.docs) if d["key"] == current["key"]), 0)
-        else:
-            idx = 0
-        if self.docs:
-            self.doc_combo.setCurrentIndex(idx)
-        self.doc_combo.blockSignals(False)
-        self._refresh_auto_state()
+    def _reload_docs(self, prefer_doc_key="", *, then=None):
+        self._request_display_config(prefer_doc_key, then=then, update_docs=True)
+
 
     # ==================== 自动维护开关 / 子表范围 ====================
 
+    def _continue_reload(self):
+        self._last_reload_at = time.monotonic()
+        self._refresh_summary()
+        self._refresh_content_tab()
+        if self.mapping_panel is not None:
+            self.mapping_panel.set_doc(self.current_doc())
+        self._refresh_active_tab()
+
+
+    def _request_display_config(self, prefer_doc_key="", *, then=None, update_docs=False):
+        if self._closed or self._disposed:
+            return
+        previous = self._display_request
+        if previous is not None:
+            previous["cancel"].set()
+        request = {"cancel": Event(), "revision": self._data_revision,
+                   "prefer": prefer_doc_key,
+                   "selected": (self.current_doc() or {}).get("key", ""),
+                   "then": then, "update_docs": update_docs}
+        self._display_request = request
+        self._display_view = None
+        self._display_state = "loading"
+        self._refresh_auto_state()
+        self.doc_combo.setEnabled(False)
+        self._display_progress.setVisible(True)
+        self.status_label.setText("正在读取页面设置…")
+        if self._display_running is None:
+            self._start_display_load(request)
+
+
+    def _start_display_load(self, request):
+        self._display_running = request
+        cancel_error = RuntimeError("页面设置读取已取消")
+        thread = [None]
+        settled = [False]
+        poll_lease = [False]
+
+        def check():
+            if request["cancel"].is_set():
+                raise cancel_error
+
+        def work():
+            return display_config.read_display_config(check=check)
+
+        def done(view, err):
+            # run_bg can queue its callback immediately before its thread exits.
+            # Keep this page's lease and slot until that owned thread is gone.
+            if settled[0]:
+                return
+            if thread[0] is not None and thread[0].is_alive():
+                if not poll_lease[0]:
+                    TASKS.acquire((self,))
+                    poll_lease[0] = True
+                QTimer.singleShot(10, lambda: done(view, err))
+                return
+            settled[0] = True
+            try:
+                self._display_running = None
+                latest = self._display_request
+                if latest is not request:
+                    if latest is not None and not self._closed and not self._disposed:
+                        self._start_display_load(latest)
+                    return
+                self._display_request = None
+                if self._closed or self._disposed:
+                    self._display_view = None
+                    self._display_state = "unloaded"
+                    return
+                if (request["cancel"].is_set()
+                        or request["revision"] != self._data_revision
+                        or not (self._page_visible or self._preload_requested)
+                        or self._has_business_handoff()):
+                    self._display_view = None
+                    self._display_state = "unloaded"
+                    self._display_progress.setVisible(False)
+                    self._refresh_auto_state()
+                    if self.status_label.text() == "正在读取页面设置…":
+                        self.status_label.clear()
+                    return
+                self._display_progress.setVisible(False)
+                if err:
+                    self._display_view = None
+                    self._display_state = "error"
+                    self._refresh_auto_state()
+                    if self.status_label.text() == "正在读取页面设置…":
+                        self.status_label.clear()
+                    logging.getLogger(__name__).warning("腾讯文档页面显示设置读取失败")
+                    self._show_refresh_error(
+                        self.tabs.currentIndex(), "读取页面设置失败，请重试。")
+                    return
+                try:
+                    self._display_view = view
+                    self._display_state = "ready"
+                    if request["update_docs"]:
+                        self._publish_display_docs(view, request)
+                    self._refresh_auto_state()
+                    self.doc_combo.setEnabled(True)
+                    if self.status_label.text() == "正在读取页面设置…":
+                        self.status_label.clear()
+                    if request["then"] is not None:
+                        request["then"]()
+                except Exception:
+                    logging.getLogger(__name__).exception("腾讯文档页面设置显示失败")
+                    self._display_view = None
+                    self._display_state = "error"
+                    self.doc_combo.setEnabled(False)
+                    self._refresh_auto_state()
+                    self._show_refresh_error(
+                        self.tabs.currentIndex(), "显示页面设置失败，请重试。")
+            finally:
+                if poll_lease[0]:
+                    TASKS.release((self,))
+
+        try:
+            thread[0] = run_bg(work, done, owner=self)
+            if thread[0] is None:
+                done(None, "页面已关闭")
+        except Exception:
+            done(None, "无法开始读取页面设置")
+
+
+    def _cancel_display_load(self):
+        request = self._display_request
+        if request is not None:
+            request["cancel"].set()
+        running = self._display_running
+        if running is not None:
+            running["cancel"].set()
+        self._display_request = None
+        self._display_view = None
+        self._display_state = "unloaded"
+        self._sync_tabs_request = None
+        if not self._disposed:
+            self._display_progress.setVisible(False)
+            self._refresh_auto_state()
+            if self.status_label.text() == "正在读取页面设置…":
+                self.status_label.clear()
+
+
+    def _publish_display_docs(self, view, request):
+        self.docs = [dict(doc) for doc in view["docs"]]
+        selected = request["prefer"] or request["selected"]
+        blocked = self.doc_combo.blockSignals(True)
+        try:
+            self.doc_combo.clear()
+            for doc in self.docs:
+                self.doc_combo.addItem(doc["name"], doc["key"])
+            index = next((i for i, doc in enumerate(self.docs) if doc["key"] == selected), 0)
+            if self.docs:
+                self.doc_combo.setCurrentIndex(index)
+        finally:
+            self.doc_combo.blockSignals(blocked)
+
+
     def _refresh_auto_state(self):
-        """回显总开关与当前文档的子表范围（只读配置，不触发同步）。"""
-        self.auto_cb.blockSignals(True)
-        self.auto_cb.setChecked(tc_cfg.auto_sync_enabled())
-        self.auto_cb.blockSignals(False)
+        """Only render a published display snapshot; unknown values cannot save."""
+        view = self._display_view if self._display_state == "ready" else None
+        ready = view is not None and not self._closed and not self._disposed
+        blocked = self.auto_cb.blockSignals(True)
+        try:
+            self.auto_cb.setTristate(not ready)
+            if ready:
+                self.auto_cb.setChecked(view["auto"])
+            else:
+                self.auto_cb.setCheckState(Qt.PartiallyChecked)
+        finally:
+            self.auto_cb.blockSignals(blocked)
+        self.auto_cb.setEnabled(ready)
         doc = self.current_doc() or {}
         key = str(doc.get("key") or "")
         is_table_doc = bool(doc) and (doc.get("kind") or "").lower() in tables.SYNC_KINDS
@@ -1910,52 +2067,85 @@ class TcDocPage(BasePage):
         self.images_btn.setVisible(is_table_doc)
         self.sync_btn.setEnabled(is_table_doc and not self._busy)
         self.images_btn.setEnabled(is_table_doc and not self._busy)
-        self.sync_tabs_btn.setEnabled(bool(key))
+        has_range = ready and key in view["selected_tabs"]
+        self.sync_tabs_btn.setEnabled(has_range and self._sync_tabs_request is None)
+        if not ready:
+            self.sync_tabs_label.setText(
+                "子表范围：读取中…" if self._display_state == "loading"
+                else "子表范围：设置未就绪，请刷新重试")
+            return
         if not key:
             self.sync_tabs_label.setText("子表范围：—")
             return
-        names = tc_cfg.selected_tabs(key)
+        if not has_range:
+            self.sync_tabs_label.setText("子表范围：文档清单已变化，请刷新重试")
+            return
+        names = view["selected_tabs"][key]
         if names is None:
             self.sync_tabs_label.setText("子表范围：全部子表（未限定）")
         else:
             preview = "、".join(names[:4]) + ("…" if len(names) > 4 else "")
             self.sync_tabs_label.setText(f"子表范围：{len(names)} 张（{preview}）")
 
+
     def _on_auto_toggled(self, checked):
-        tc_cfg.set_auto_sync_enabled(checked)
+        if (self._display_state != "ready" or self._display_view is None
+                or self._closed or self._disposed or not self._page_visible):
+            self._refresh_auto_state()
+            return
+        try:
+            tc_cfg.set_auto_sync_enabled(checked)
+        except Exception:
+            self._refresh_auto_state()
+            self.app.toast("保存自动维护设置失败，请检查设置后重试", "error")
+            return
+        self._request_display_config()
         if checked:
             self.app.toast("自动维护已开启：定时任务只同步勾选的子表", "success")
         else:
             self.app.toast("自动维护已关闭：定时任务不再同步（计划任务保留）", "info")
 
+
     def _choose_sync_tabs(self):
-        """勾选本子文档参与自动同步的子表；取消全部勾选 = 恢复「全部子表」。"""
+        """Read names in the background; display selection comes from cache."""
         doc = self.current_doc() or {}
         key = str(doc.get("key") or "")
-        if not key:
+        view = self._display_view
+        if (not key or self._closed or self._disposed or not self._page_visible
+                or self._display_state != "ready" or view is None
+                or key not in view["selected_tabs"] or self._sync_tabs_request is not None):
             return
         revision = self._data_revision
         request = self._sync_tabs_request = object()
         self.sync_tabs_btn.setEnabled(False)
 
-        def done(view, err):
+        def done(result, err):
             if (self._closed or self._disposed
                     or self._sync_tabs_request is not request):
                 return
-            self.sync_tabs_btn.setEnabled(bool((self.current_doc() or {}).get("key")))
-            if (revision != self._data_revision
+            self._sync_tabs_request = None
+            self._refresh_auto_state()
+            if (not self._page_visible or revision != self._data_revision
+                    or self._display_view is not view or self._display_state != "ready"
                     or (self.current_doc() or {}).get("key") != key):
                 return
             if err:
                 self.app.toast(f"读取子表失败：{err}"[:160], "error")
                 return
-            names = [s["tab_name"] for s in view["sheets"] if not s["skipped"]]
+            names = [s["tab_name"] for s in result["sheets"] if not s["skipped"]]
             self._show_sync_tabs(key, names, revision)
 
-        run_bg(lambda: table_cache.read_overview(key), done, owner=self)
+        try:
+            run_bg(lambda: table_cache.read_overview(key), done, owner=self)
+        except Exception:
+            done(None, "无法开始读取，请重试")
+
 
     def _show_sync_tabs(self, key, names, revision):
-        if (self._closed or self._disposed or revision != self._data_revision
+        view = self._display_view
+        if (self._closed or self._disposed or not self._page_visible
+                or revision != self._data_revision or self._display_state != "ready"
+                or view is None or key not in view["selected_tabs"]
                 or (self.current_doc() or {}).get("key") != key):
             return
         if not names:
@@ -1963,7 +2153,7 @@ class TcDocPage(BasePage):
                 self, "还没有子表数据",
                 "本地还没有这本文档的子表快照，请先在「表格同步」里同步一次，再来选择范围。")
             return
-        current = tc_cfg.selected_tabs(key)
+        current = view["selected_tabs"][key]
         checked = set(names if current is None else current)
 
         dlg = QDialog(self)
@@ -2000,13 +2190,19 @@ class TcDocPage(BasePage):
         v.addLayout(row)
         if dlg.exec() != QDialog.Accepted:
             return
-        if (self._closed or self._disposed or revision != self._data_revision
+        if (self._closed or self._disposed or not self._page_visible
+                or revision != self._data_revision or self._display_view is not view
+                or self._display_state != "ready"
                 or (self.current_doc() or {}).get("key") != key):
             return
         chosen = [name for name, cb in boxes.items() if cb.isChecked()]
         # 全选 = 不限定（None），这样以后新增的子表也会自动同步
-        tc_cfg.set_selected_tabs(key, chosen if len(chosen) < len(names) else None)
-        self._refresh_auto_state()
+        try:
+            tc_cfg.set_selected_tabs(key, chosen if len(chosen) < len(names) else None)
+        except Exception:
+            self.app.toast("保存子表范围失败，请检查设置后重试", "error")
+            return
+        self._request_display_config()
         self._loaded_tabs.discard(self.bridge_tab_index)
         bridge_panel = getattr(self, "bridge_panel", None)
         if bridge_panel is not None:
