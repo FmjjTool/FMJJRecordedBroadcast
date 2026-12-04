@@ -546,7 +546,7 @@ class BrowserChatFetcher:
             self._status("error", "弹幕多次重连失败，已停止采集（不影响视频录制）")
 
     def _run_session(self):
-        from playwright.sync_api import sync_playwright
+        from toolbox.browser_process import sync_playwright
 
         from toolbox import live_stream
         from toolbox.browser import launch as pw_launch

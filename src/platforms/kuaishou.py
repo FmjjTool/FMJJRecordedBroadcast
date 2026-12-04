@@ -251,7 +251,7 @@ class KuaishouParser(PlatformBase):
         # 嵌入式主机、非登记路径均保守拒绝，不让浏览器自行跟随跳转。
         _validate_page_target("kuaishou", url)
         try:
-            from playwright.sync_api import sync_playwright
+            from toolbox.browser_process import sync_playwright
         except ImportError:
             raise RuntimeError("快手主页获取需要 Playwright，请重装应用修复运行环境")
         from toolbox.browser import launch as pw_launch

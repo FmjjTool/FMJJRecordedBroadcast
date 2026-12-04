@@ -1160,7 +1160,7 @@ def _damai_browser_search(keyword: str, log=None) -> tuple:
     而非登录风控），必须真实浏览器。直达搜索页，页面加载即自动触发搜索；
     拦截 data 含 keyword 的 search.search 响应 → projectInfo / baccountInfo。
     """
-    from playwright.sync_api import sync_playwright
+    from toolbox.browser_process import sync_playwright
     from urllib.parse import urlparse, parse_qs, quote
 
     keyword = (keyword or "").strip()
@@ -1337,7 +1337,7 @@ def _showstart_api_search(keyword: str, pages: int = 1, log=None) -> tuple:
     做法：Playwright 打开一次列表页拿到 Nuxt 运行时，再复用
     `window.$nuxt.$axios` 发请求——拦截器自动补签名，等价于站内搜索框。
     """
-    from playwright.sync_api import sync_playwright
+    from toolbox.browser_process import sync_playwright
 
     keyword = (keyword or "").strip()
     if not keyword:
@@ -1444,7 +1444,7 @@ def _showstart_search_artist(keyword: str, log=None) -> tuple:
     艺人列表页同样是客户端渲染，真实接口为 POST /web/performer/list，
     需前端签名头；复用页面 $nuxt.$axios 调一次（返回 id/name/activityNum）。
     """
-    from playwright.sync_api import sync_playwright
+    from toolbox.browser_process import sync_playwright
 
     keyword = (keyword or "").strip()
     if not keyword:

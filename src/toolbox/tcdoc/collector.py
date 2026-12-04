@@ -76,7 +76,7 @@ class LoginRequired(RuntimeError):
 @browser_step
 def _sync_api():
     try:
-        from playwright.sync_api import sync_playwright
+        from toolbox.browser_process import sync_playwright
     except ImportError as exc:  # noqa: BLE001 - 缺依赖时给可操作提示
         raise RuntimeError(
             "未安装 playwright，无法采集腾讯文档。\n"

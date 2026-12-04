@@ -29,8 +29,10 @@ from pathlib import Path
 
 from toolbox.config_manager import (get_app_root, get_config_dir,
                                     load_convert_config, save_convert_config)
-from toolbox.process_tree import assign_job, create_kill_job, terminate_job
+from toolbox.process_tree import (assign_job, close_job, create_kill_job,
+                                  terminate_job_preserving_handle)
 from toolbox.subprocess_guard import _resume_windows
+from toolbox.windows_application_environment import application_process_environment
 
 _DEFAULT_PORT = 8765
 _START_TIMEOUT = 12.0
@@ -40,25 +42,74 @@ _WINDOWS = os.name == "nt"
 _MAX_CHILD_LOG_BYTES = 16 * 1024 * 1024
 _MAX_CHILD_LINE_CHARS = 64 * 1024
 _MAX_CHILD_OUTPUT_BYTES = 32 * 1024 * 1024
-_CHILD_ENV_KEYS = frozenset({
-    "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LOCALAPPDATA", "APPDATA",
-    "USERPROFILE", "PROGRAMDATA", "COMSPEC", "HOMEDRIVE", "HOMEPATH", "HOME",
-})
+_CHILD_CLEANUP_TIMEOUT = 2.0
+_WEBUI_BLOCKED = threading.Event()
+_WEBUI_RETAINED = []
 
 
 class _OwnedWebUIProcess:
-    """Own one WebUI process tree and drain only a bounded, filtered log."""
+    """Keep all startup resources until their individual cleanup is confirmed.
 
-    def __init__(self, proc, job, log_sink, token):
-        self._proc = proc
-        self._job = job
+    Job termination/close receipts are not a native all-descendants-signaled
+    barrier. The leader and our pipe reader are waited separately. An uncertain
+    cleanup keeps this owner and its remaining input pins and blocks reentry.
+    """
+
+    def __init__(self, proc, job, log_sink, token, pins=(), *, start=True):
+        self._proc, self._job = proc, job
+        self._job_bound = job is not None and proc is not None
         self._log_sink = log_sink
+        self._log_raw = getattr(log_sink, "_raw", log_sink)
         self._token = token
+        self._pins = list(pins)
         self._cleanup_ok = True
-        self._tree_closed = False
-        self._lock = threading.RLock()
+        self._tree_closed = self._resources_closed = False
+        self._rejected = False
+        self._job_terminate_attempted = self._job_terminated = False
+        self._job_close_attempted = self._job_closed = False
+        self._pipe_close_attempted = self._pipe_closed = False
+        self._log_close_attempted = self._log_closed = False
+        self._process_close_attempted = self._process_closed = False
+        self._pins_close_attempted = False
+        self._reader = self._watcher = None
+        self._reader_started = self._watcher_started = False
+        self._leader_wait_done = threading.Event()
+        self._lock, self._finish_lock = threading.RLock(), threading.RLock()
+        if start:
+            try:
+                self._start_threads()
+            except Exception:
+                self._abort_start()
+                raise RuntimeError("WebUI 日志监护无法启动") from None
+
+    def _retain(self):
+        with self._lock:
+            self._cleanup_ok = False
+            _WEBUI_BLOCKED.set()
+            if not any(owner is self for owner in _WEBUI_RETAINED):
+                _WEBUI_RETAINED.append(self)
+
+    def _start_threads(self):
         self._reader = threading.Thread(target=self._drain, name="webui-log-drain", daemon=True)
-        self._reader.start()
+        try:
+            self._reader.start()
+        finally:
+            self._reader_started = self._reader.ident is not None
+        self._watcher = threading.Thread(target=self._watch, name="webui-process-watch", daemon=True)
+        try:
+            self._watcher.start()
+        finally:
+            self._watcher_started = self._watcher.ident is not None
+
+    def _watch(self):
+        try:
+            self._proc.wait()
+        except Exception:
+            self._retain()
+        finally:
+            self._leader_wait_done.set()
+        # A leader exit must close its Job before waiting for an inherited pipe.
+        self._finish()
 
     @property
     def pid(self):
@@ -73,10 +124,23 @@ class _OwnedWebUIProcess:
             if self._tree_closed:
                 return self._cleanup_ok
             if self._job is not None:
-                job, self._job = self._job, None
-                if not terminate_job(job):
-                    self._cleanup_ok = False
-            elif not _WINDOWS:
+                if not self._job_terminate_attempted:
+                    self._job_terminate_attempted = True
+                    try:
+                        self._job_terminated = bool(terminate_job_preserving_handle(self._job))
+                    except Exception:
+                        self._job_terminated = False
+                if self._job_terminated and not self._job_close_attempted:
+                    self._job_close_attempted = True
+                    try:
+                        self._job_closed = bool(close_job(self._job))
+                    except Exception:
+                        self._job_closed = False
+                    if self._job_closed:
+                        self._job = None
+                if not self._job_terminated or not self._job_closed:
+                    self._retain()
+            elif not _WINDOWS and self._proc is not None:
                 # start_new_session gives this process an exclusive group. Kill
                 # descendants even when the original WebUI parent already exited.
                 for signum in (signal.SIGTERM, signal.SIGKILL):
@@ -85,64 +149,150 @@ class _OwnedWebUIProcess:
                     except ProcessLookupError:
                         break
                     except OSError:
-                        self._cleanup_ok = False
+                        self._retain()
                         break
                     if signum == signal.SIGTERM:
                         time.sleep(0.05)
-            self._tree_closed = True
+            # Before assignment, the suspended leader is not covered by the Job.
+            if self._proc is not None and (not self._job_bound or not self._cleanup_ok):
+                try:
+                    if self._proc.poll() is None:
+                        self._proc.kill()
+                except Exception:
+                    self._retain()
+            self._tree_closed = (self._cleanup_ok and
+                                 (self._job is None or self._job_closed))
             return self._cleanup_ok
+
+    def _reject_output(self):
+        self._rejected = True
+        self._close_tree()
+
+    def _write_log(self, text):
+        if getattr(self._log_sink, "_saturated", False):
+            raise RuntimeError("WebUI 日志超过安全上限")
+        self._log_sink.write(text)
+        if getattr(self._log_sink, "_saturated", False):
+            raise RuntimeError("WebUI 日志超过安全上限")
 
     def _drain(self):
         total = 0
         pending = ""
-        dropping = False
         decoder = codecs.getincrementaldecoder("utf-8")("replace")
         try:
             pipe = self._proc.stdout
+            read = getattr(pipe, "read1", pipe.read)
             while True:
-                chunk = pipe.read(65536)
+                chunk = read(65536)
                 if not chunk:
                     break
                 total += len(chunk)
                 if total > _MAX_CHILD_OUTPUT_BYTES:
-                    continue
+                    raise RuntimeError("WebUI 输出超过安全上限")
                 pending += decoder.decode(chunk)
                 while "\n" in pending:
                     line, pending = pending.split("\n", 1)
-                    if dropping:
-                        self._log_sink.write("[WebUI 输出行超过安全上限，已省略]\n")
-                        dropping = False
-                    else:
-                        if len(line) <= _MAX_CHILD_LINE_CHARS:
-                            safe = line.replace(self._token, "[已隐藏]") if self._token else line
-                            self._log_sink.write(safe + "\n")
-                        else:
-                            self._log_sink.write("[WebUI 输出行超过安全上限，已省略]\n")
+                    if len(line) > _MAX_CHILD_LINE_CHARS:
+                        raise RuntimeError("WebUI 输出行超过安全上限")
+                    safe = line.replace(self._token, "[已隐藏]") if self._token else line
+                    self._write_log(safe + "\n")
                 if len(pending) > _MAX_CHILD_LINE_CHARS:
-                    pending = ""
-                    dropping = True
+                    raise RuntimeError("WebUI 输出行超过安全上限")
             pending += decoder.decode(b"", final=True)
-            if pending and not dropping and total <= _MAX_CHILD_OUTPUT_BYTES:
+            if len(pending) > _MAX_CHILD_LINE_CHARS:
+                raise RuntimeError("WebUI 输出行超过安全上限")
+            if pending:
                 safe = pending.replace(self._token, "[已隐藏]") if self._token else pending
-                self._log_sink.write(safe + "\n")
+                self._write_log(safe + "\n")
         except Exception:
             # Never leave a child blocked on a pipe after a local log failure.
-            self._cleanup_ok = False
-        finally:
+            self._reject_output()
+
+    def _close_stream(self, name, stream):
+        attempted, closed = "_" + name + "_close_attempted", "_" + name + "_closed"
+        if getattr(self, attempted):
+            return getattr(self, closed)
+        setattr(self, attempted, True)
+        try:
+            if stream is not None:
+                stream.close()
+                raw = self._log_raw if name == "log" else stream
+                if getattr(raw, "closed", True) is not True:
+                    raise RuntimeError("resource close unconfirmed")
+            setattr(self, closed, True)
+        except Exception:
+            self._retain()
+        return getattr(self, closed)
+
+    def _finish(self):
+        try:
+            return self._finish_resources()
+        except Exception:
+            self._retain()
+            return False
+
+    def _finish_resources(self):
+        with self._finish_lock:
+            if self._resources_closed:
+                return self._cleanup_ok
+            self._close_tree()
             try:
-                self._log_sink.close()
+                if self._proc is not None:
+                    self._proc.wait(timeout=_CHILD_CLEANUP_TIMEOUT)
             except Exception:
-                self._cleanup_ok = False
+                self._retain()
+            if self._reader_started and self._reader is not threading.current_thread():
+                self._reader.join(timeout=_CHILD_CLEANUP_TIMEOUT)
+                if self._reader.is_alive():
+                    # Closing a BufferedReader concurrently can itself block.
+                    self._retain()
+                    return False
+            self._close_stream("pipe", getattr(self._proc, "stdout", None))
+            self._close_stream("log", self._log_sink)
+            if not self._process_close_attempted:
+                self._process_close_attempted = True
+                try:
+                    if (self._watcher_started and not self._leader_wait_done.wait(
+                            timeout=_CHILD_CLEANUP_TIMEOUT)):
+                        raise RuntimeError("process waiter exit unconfirmed")
+                    if self._proc is not None and self._proc.poll() is None:
+                        raise RuntimeError("leader exit unconfirmed")
+                    handle = getattr(self._proc, "_handle", None)
+                    if _WINDOWS and handle is not None:
+                        handle.Close()
+                        if getattr(handle, "closed", True) is not True:
+                            raise RuntimeError("process handle close unconfirmed")
+                    self._process_closed = True
+                except Exception:
+                    self._retain()
+            if not (self._cleanup_ok and self._tree_closed and self._pipe_closed
+                    and self._log_closed and self._process_closed):
+                return False
+            if not self._pins_close_attempted:
+                self._pins_close_attempted = True
+                for pin in reversed(self._pins):
+                    try:
+                        closed = pin.close()
+                    except Exception:
+                        closed = False
+                    if not closed:
+                        self._retain()
+                        return False
+                self._pins.clear()
+            self._resources_closed = self._cleanup_ok
+            return self._resources_closed
+
+    def _abort_start(self):
+        self._close_tree()
+        self._finish()
 
     def poll(self):
         code = self._proc.poll()
         if code is not None:
-            if not self._close_tree():
-                raise RuntimeError("WebUI 子进程树收尾失败")
-            self._reader.join(timeout=2)
-            if self._reader.is_alive():
-                self._cleanup_ok = False
-                raise RuntimeError("WebUI 日志管道收尾失败")
+            if not self._finish() or self._rejected:
+                raise RuntimeError("WebUI 子进程收尾或输出校验失败")
+        elif self._rejected or not self._cleanup_ok:
+            raise RuntimeError("WebUI 子进程状态无法安全确认")
         return code
 
     def terminate(self):
@@ -155,16 +305,13 @@ class _OwnedWebUIProcess:
             if self._proc.poll() is None:
                 self._proc.kill()
         except Exception:
-            self._cleanup_ok = False
+            self._retain()
         if not tree_ok:
-            self._cleanup_ok = False
+            self._retain()
 
     def wait(self, timeout=None):
         code = self._proc.wait(timeout=timeout)
-        if not self._close_tree():
-            raise RuntimeError("WebUI 子进程树收尾失败")
-        self._reader.join(timeout=2)
-        if self._reader.is_alive() or not self._cleanup_ok:
+        if not self._finish() or self._rejected:
             raise RuntimeError("WebUI 子进程收尾失败")
         return code
 
@@ -385,6 +532,11 @@ class WebUILauncher:
                     proc.kill()
                     proc.wait(timeout=2)
         except Exception:
+            if (getattr(proc, "_resources_closed", False)
+                    and getattr(proc, "_cleanup_ok", False)):
+                if self._proc is proc:
+                    self._clear_process()
+                return True
             # Keep the owned process for another stop attempt unless exit is proven.
             try:
                 exited = proc.poll() is not None
@@ -442,6 +594,8 @@ class WebUILauncher:
 
     def _spawn(self, port: int, token: str, host: str, *,
                tls_cert: str = "", tls_key: str = "") -> subprocess.Popen:
+        if _WEBUI_BLOCKED.is_set():
+            raise RuntimeError("WebUI 上次子进程收尾未确认，已停止再次启动")
         if (type(port) is not int or not 1024 <= port <= 65535
                 or host not in ("127.0.0.1", "0.0.0.0")
                 or type(token) is not str or not 16 <= len(token) <= 512
@@ -473,36 +627,33 @@ class WebUILauncher:
                     f"--webui-host={host}"]
         if tls_cert or tls_key:
             command += ["--webui-tls-cert", tls_cert, "--webui-tls-key", tls_key]
-        log_dir = root / "logs"
-        log_dir.mkdir(parents=True, exist_ok=True)
-        log_path = log_dir / "webui.log"
-        from app_logger import _BoundedLogSink, MAX_LOG_BYTES
-        handle = open(log_path, "ab", buffering=0)
+        owner = _OwnedWebUIProcess(None, None, None, token, start=False)
         try:
+            # These pins fix the selected interpreter and entry identity, not
+            # every Python module, extension or DLL loaded by the application.
+            from toolbox.windows_executable import WindowsExecutablePin
+            from toolbox.windows_input_pin import WindowsInputPin
+            executable_pin = WindowsExecutablePin(str(python))
+            owner._pins.append(executable_pin)
+            command[0] = executable_pin.executable
+            if not getattr(sys, "frozen", False):
+                entry_pin = WindowsInputPin(str(entry))
+                owner._pins.append(entry_pin)
+                command[1] = entry_pin.path
+            child_env = application_process_environment()
+            child_env.update({"PYTHONIOENCODING": "utf-8",
+                              "FMJJ_WEBUI_TOKEN": token})
+            log_dir = root / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            from app_logger import _BoundedLogSink, MAX_LOG_BYTES
+            handle = open(log_dir / "webui.log", "ab", buffering=0)
+            owner._log_sink = owner._log_raw = handle
             handle.seek(0, os.SEEK_END)
             log_sink = _BoundedLogSink(handle, min(_MAX_CHILD_LOG_BYTES, MAX_LOG_BYTES))
+            owner._log_sink = log_sink
             log_sink._size = handle.tell()
             if log_sink._size >= log_sink._maximum:
-                log_sink._saturated = True
-        except Exception:
-            handle.close()
-            raise RuntimeError("WebUI 日志未通过安全初始化") from None
-        child_env = {}
-        for key in _CHILD_ENV_KEYS:
-            value = os.environ.get(key)
-            if (type(value) is str and len(value) <= 32767
-                    and all(ord(char) >= 32 and ord(char) != 127 for char in value)):
-                child_env[key] = value
-        system_root = child_env.get("SYSTEMROOT") or child_env.get("WINDIR", "")
-        search_path = [str(python.parent)]
-        if system_root:
-            search_path.append(str(Path(system_root) / "System32"))
-        child_env.update({"PATH": os.pathsep.join(search_path),
-                          "PATHEXT": ".COM;.EXE",
-                          "PYTHONIOENCODING": "utf-8",
-                          "FMJJ_WEBUI_TOKEN": token})
-        job = proc = None
-        try:
+                raise RuntimeError("WebUI 日志已达到安全上限")
             # 临时阅读会话仍由桌面内存唯一持有；子进程只得到只读本机能力。
             try:
                 from wechat_session import webui_environment
@@ -518,37 +669,37 @@ class WebUILauncher:
                 # 微信阅读为可选能力，本机临时通道异常不阻断既有 WebUI。
                 _log.warning("临时阅读共享通道不可用，WebUI 将以无阅读会话模式启动")
             if _WINDOWS:
-                job = create_kill_job()
-                if job is None:
+                owner._job = create_kill_job()
+                if owner._job is None:
                     raise RuntimeError("无法建立 WebUI 子进程树保护")
                 flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | 0x00000004
-                proc = subprocess.Popen(
+                owner._proc = subprocess.Popen(
                     command, cwd=str(root), stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     creationflags=flags, close_fds=True, env=child_env, shell=False)
-                if not assign_job(job, proc):
+                if not assign_job(owner._job, owner._proc):
                     raise RuntimeError("无法绑定 WebUI 子进程树保护")
-                _resume_windows(proc)
+                owner._job_bound = True
+                _resume_windows(owner._proc)
             else:
-                proc = subprocess.Popen(
+                owner._proc = subprocess.Popen(
                     command, cwd=str(root), stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     close_fds=True, env=child_env, shell=False, start_new_session=True)
-            return _OwnedWebUIProcess(proc, job, log_sink, token)
-        except Exception:
-            if job is not None:
-                terminate_job(job)
-            if proc is not None:
-                try:
-                    if proc.poll() is None:
-                        proc.kill()
-                    proc.wait(timeout=2)
-                except Exception:
-                    pass
+            owner._start_threads()
+            return owner
+        except BaseException as error:
+            if getattr(error, "reason", None) == "cleanup":
+                # A pin/native resume helper may retain an uncertain resource.
+                owner._retain()
             try:
-                log_sink.close()
-            except Exception:
-                pass
+                owner._abort_start()
+            except BaseException:
+                owner._retain()
+            if not owner._cleanup_ok or not owner._resources_closed:
+                raise RuntimeError("WebUI 子进程收尾未确认，已停止再次启动") from None
+            if not isinstance(error, Exception):
+                raise
             raise RuntimeError("WebUI 进程无法安全启动，请检查运行环境后重试") from None
 
 

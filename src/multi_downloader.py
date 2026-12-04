@@ -12,11 +12,15 @@ import os
 import re
 import random
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 
 import httpx
+
+from toolbox.component_trust import _checked_path
+from toolbox.subprocess_guard import run as _bounded_process_run
 
 # 域名 → 平台名
 DOMAIN_TO_NAME = {
@@ -37,53 +41,42 @@ UA_M = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1
 
 
 def _find_node() -> str:
-    """查找 node 可执行文件路径。
+    """Select local Node through the shared validated selection policy."""
+    from toolbox.node_selection import select_node_executable
+    return select_node_executable()
 
-    优先级：PATH → Playwright 自带 node（Windows 分发，项目已依赖，
-    桌面环境 PATH 无 node 时的关键兜底）→ 常规安装位 → TRAE 内置。
-    """
-    node = shutil.which("node")
-    if node:
-        return node
-    cands = []
-    # Playwright driver 自带 node.exe（playwright 已是项目依赖）
-    try:
-        import playwright as _pw
-        cands.append(str(Path(_pw.__file__).parent / "driver" / "node.exe"))
-    except Exception:
-        pass
-    local = os.environ.get("LOCALAPPDATA", "")
-    appdata = os.environ.get("APPDATA", "")
-    for extra in (
-        r"C:\Program Files\nodejs\node.exe",
-        rf"{local}\Programs\nodejs\node.exe",
-        rf"{appdata}\TRAE SOLO CN\ModularData\ai-agent\vm\tools\node\node.exe",
-        rf"{appdata}\TRAE\ModularData\ai-agent\vm\tools\node\node.exe",
-        r"C:\Users\Administrator\.workbuddy\binaries\node\versions\22.22.2\node.exe",
-    ):
-        cands.append(extra)
-    for cand in cands:
-        if cand and Path(cand).exists():
-            return cand
-    raise RuntimeError("未找到 node 环境（抖音 a_bogus 签名需要）")
+
+_ABOGUS_NODE_WRAPPER = (
+    "const cli=process.env.FMJJ_ABOGUS_CLI;"
+    "if(!cli) process.exit(2);"
+    "process.argv[2]=process.env.FMJJ_ABOGUS_QUERY||'';"
+    "process.argv[3]=process.env.FMJJ_ABOGUS_UA||'';"
+    "require(cli);"
+)
+
+
+def _abogus_child_env(node: str, query: str, user_agent: str) -> dict[str, str]:
+    """Pass only OS runtime variables and per-call inputs to the signer."""
+    allowed = ({"systemroot", "windir", "systemdrive", "temp", "tmp", "userprofile",
+                "localappdata", "appdata", "processor_architecture", "number_of_processors"}
+               if os.name == "nt" else {"home", "tmpdir"})
+    child = {key: value for key, value in os.environ.items()
+             if key.casefold() in allowed and "\0" not in value and len(value) <= 32760}
+    child.update({
+        "PATH": str(Path(node).parent),
+        "FMJJ_ABOGUS_CLI": str((Path(__file__).parent / "toolbox" / "abogus_cli.js").resolve(strict=True)),
+        "FMJJ_ABOGUS_QUERY": query,
+        "FMJJ_ABOGUS_UA": user_agent,
+    })
+    return child
 
 
 def _douyin_abogus(query: str, user_agent: str = UA_PC) -> str:
-    """调用 node 执行 a_bogus.js 生成 a_bogus 签名。
-
-    node 缺失/调用失败一律返回空串（调用方自行降级），不抛异常——
-    否则会击穿抖音采集的三级回退链（游客 HTTP → Playwright → Cookie）。
-    """
-    cli = Path(__file__).parent / "toolbox" / "abogus_cli.js"
+    """Run the held bundled signer with bounded, private stdin input."""
     try:
-        node = _find_node()
-        out = subprocess.run(
-            [node, str(cli), query, user_agent],
-            capture_output=True, timeout=15, encoding="utf-8", errors="replace",
-        )
-        return out.stdout.strip()
-    except Exception as e:
-        print(f"[抖音] a_bogus 签名失败: {e}")
+        from toolbox.node_signer_process import sign_douyin_query
+        return sign_douyin_query(_find_node(), query, user_agent)
+    except Exception:
         return ""
 
 
@@ -109,7 +102,7 @@ def _douyin_detail_by_browser(aweme_id: str, timeout_ms: int = 30000) -> dict:
     失败返回空 dict，不抛异常（调用方按"解析失败"处理）。
     """
     try:
-        from playwright.sync_api import sync_playwright
+        from toolbox.browser_process import sync_playwright
         from toolbox.browser import launch as pw_launch
     except Exception as e:  # noqa: BLE001 - 未安装/打包缺失都按不可用处理
         print(f"[抖音] Playwright 不可用，跳过浏览器兜底: {e}")

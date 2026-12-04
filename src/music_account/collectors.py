@@ -389,7 +389,7 @@ def _netease_http(pid, kind, cookie=None, *, is_cancelled=None):
 def _netease_playwright(pid, kind):
     """游客 Playwright 兜底：渲染用户/歌手主页提取文本指标。"""
     try:
-        from playwright.sync_api import sync_playwright
+        from toolbox.browser_process import sync_playwright
     except ImportError:
         return {"platform": "netease", "error": "未安装 Playwright 组件"}
 
@@ -665,7 +665,7 @@ def _kugou_http(sid, cookie=""):
 def _kugou_playwright(sid):
     """游客 Playwright 兜底：渲染 m.kugou.com 歌手页提取粉丝/月听众。"""
     try:
-        from playwright.sync_api import sync_playwright
+        from toolbox.browser_process import sync_playwright
     except ImportError:
         return {"platform": "kugou", "error": "未安装 Playwright 组件"}
 
@@ -886,7 +886,7 @@ def _kuwo_http(rid, cookie=""):
 
 def _kuwo_playwright(rid):
     try:
-        from playwright.sync_api import sync_playwright
+        from toolbox.browser_process import sync_playwright
     except ImportError:
         return {"platform": "kuwo", "error": "未安装 Playwright 组件"}
 
@@ -1013,7 +1013,7 @@ def _fivesing_works(c, uid):
 
 def _fivesing_playwright(uid):
     try:
-        from playwright.sync_api import sync_playwright
+        from toolbox.browser_process import sync_playwright
     except ImportError:
         return {"platform": "fivesing", "error": "未安装 Playwright 组件"}
 

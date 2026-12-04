@@ -29,7 +29,7 @@ import httpx
 from toolbox.browser import launch as pw_launch
 
 try:
-    from playwright.sync_api import sync_playwright
+    from toolbox.browser_process import sync_playwright
     HAS_PLAYWRIGHT = True
 except ImportError:
     HAS_PLAYWRIGHT = False

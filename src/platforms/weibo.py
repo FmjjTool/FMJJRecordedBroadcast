@@ -659,7 +659,7 @@ class WeiboParser(PlatformBase):
 
     def _fetch_pw(self, uid: str, count: int = 10) -> list:
         try:
-            from playwright.sync_api import sync_playwright
+            from toolbox.browser_process import sync_playwright
         except ImportError:
             print("[微博-Playwright] 未安装 playwright")
             return []

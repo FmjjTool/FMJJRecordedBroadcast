@@ -116,7 +116,7 @@ class _DouyinPwPool:
 
     def _run(self) -> None:
         try:
-            from playwright.sync_api import sync_playwright
+            from toolbox.browser_process import sync_playwright
             with sync_playwright() as p:
                 browser = pw_launch(p, headless=True, args=list(_PW_ARGS))
                 contexts = {}
@@ -574,7 +574,7 @@ class DouyinParser(PlatformBase):
         if _stopped():
             return _partial_result()
         try:
-            from playwright.sync_api import sync_playwright
+            from toolbox.browser_process import sync_playwright
         except Exception as exc:
             print(f"[抖音] Playwright 不可用（{type(exc).__name__}）")
             _check_identity()

@@ -827,7 +827,7 @@ def get_danmaku_auth(room_id: str) -> dict:
 
 def _danmaku_token_playwright(room_id: str) -> dict:
     """游客 Playwright：打开直播间页，拦截页面发出的 getDanmuInfo 响应。"""
-    from playwright.sync_api import sync_playwright
+    from toolbox.browser_process import sync_playwright
     out = {"token": "", "host": ""}
     with sync_playwright() as p:
         browser = pw_launch(p, headless=True)

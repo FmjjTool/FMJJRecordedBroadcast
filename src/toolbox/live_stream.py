@@ -456,7 +456,7 @@ def _fetch_weibo_http(room: str, quality: str):
 def _fetch_with_browser(platform: str, room: str, quality: str) -> dict:
     url = live_url(platform, room)
     try:
-        from playwright.sync_api import sync_playwright
+        from toolbox.browser_process import sync_playwright
         from toolbox.browser import launch as pw_launch
     except Exception as exc:  # noqa: BLE001
         return _info(status=None, error="浏览器组件不可用：%s" % _brief(exc))

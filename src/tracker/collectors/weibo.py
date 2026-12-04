@@ -381,7 +381,7 @@ def _http_collect(uid=None, cookie: str = "") -> dict:
 def _playwright_collect(uid=None) -> dict:
     """游客态兜底：本机有 Playwright 时用无头浏览器；没有则提示登录。"""
     try:
-        from playwright.sync_api import sync_playwright
+        from toolbox.browser_process import sync_playwright
     except ImportError:
         return {"platform": "weibo", "error": "未登录微博：请在「Cookie 管理」中登录后再采集"}
 

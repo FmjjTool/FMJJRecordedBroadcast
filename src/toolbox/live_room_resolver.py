@@ -225,7 +225,7 @@ def resolve_douyin_many(sec_uids, timeout_ms=30000):
     if not secs:
         return result
     try:
-        from playwright.sync_api import sync_playwright
+        from toolbox.browser_process import sync_playwright
         from toolbox.browser import launch as pw_launch
     except Exception:
         return result

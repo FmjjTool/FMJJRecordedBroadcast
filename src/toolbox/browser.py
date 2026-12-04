@@ -5,9 +5,8 @@
   Playwright headless shell 226MB 改为按需下载）。
 - 当前启动优先级：系统 Edge → 系统 Chrome。
 - 本地 headless shell 尚缺独立发布者完整性清单，暂停下载和未验证缓存执行。
-- 打包态下 playwright/_impl/_transport.py 会强制 PLAYWRIGHT_BROWSERS_PATH=0
-  （只查 exe 旁 driver/package/.local-browsers，见项目记忆 4a48a57），
-  本模块在 launch 前统一改为用户目录，headless shell 下载后即可被第 3 级命中。
+- 所有调用经 browser_process 的受控驱动上下文；驱动使用独立环境，
+  系统浏览器使用明确的程序路径，不改共享进程环境。
 """
 
 import os
@@ -46,13 +45,23 @@ def browsers_dir() -> Path:
 
 
 def ensure_env() -> None:
-    """frozen 态把 playwright 浏览器查找目录指向用户目录（幂等）。
+    """Compatibility no-op: the owned context builds each driver's environment.
 
-    必须在 sync_playwright() 启动前调用；transport 的 env 是启动 driver 进程时
-    快照的，事后设置不生效。
+    Never mutate the shared parent environment while another browser operation
+    may be starting. Unverified downloaded browser caches remain disabled.
     """
-    if getattr(sys, "frozen", False):
-        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = str(browsers_dir())
+
+
+def _selected_system_executable(owner, channel):
+    relative = {'msedge': ('Microsoft', 'Edge', 'Application', 'msedge.exe'),
+                'chrome': ('Google', 'Chrome', 'Application', 'chrome.exe')}[channel]
+    for key in ('LOCALAPPDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)'):
+        base = owner.environment.get(key)
+        if base:
+            candidate = Path(base).joinpath(*relative)
+            if candidate.is_file():
+                return owner.pin_browser(candidate)
+    return None
 
 
 def launch(p, headless: bool = True, **kwargs):
@@ -76,14 +85,23 @@ def launch(p, headless: bool = True, **kwargs):
     timeout = kwargs.get("timeout", _LAUNCH_TIMEOUT_MS)
     if type(timeout) not in (int, float) or not 0 < timeout <= _LAUNCH_TIMEOUT_MS:
         raise ComponentTrustError("浏览器启动超时不在已审查范围内，已停止操作") from None
-    try:
-        ensure_env()
-    except Exception:
-        raise ComponentTrustError("浏览器启动准备失败，已停止操作") from None
+    from .browser_process import _DriverOwner
+    transport = getattr(p, '_fmjj_driver_transport', None)
+    owner = getattr(transport, 'owner', None)
+    if (not isinstance(owner, _DriverOwner) or owner.done.is_set()
+            or owner.stop_requested.is_set() or owner.reason is not None):
+        raise ComponentTrustError("浏览器驱动未建立受控生命周期，已停止操作") from None
     for ch in _CHANNELS:
         try:
+            executable = _selected_system_executable(owner, ch)
+        except Exception:
+            raise ComponentTrustError("系统浏览器程序无法安全固定，已停止操作") from None
+        if executable is None:
+            continue
+        try:
             return p.chromium.launch(
-                headless=headless, channel=ch, chromium_sandbox=True,
+                headless=headless, channel=ch, executable_path=executable,
+                chromium_sandbox=True,
                 args=list(args), timeout=timeout,
             )
         except Exception:  # noqa: BLE001 - 仅在系统渠道间降级，不暴露底层参数

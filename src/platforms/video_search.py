@@ -211,7 +211,7 @@ def _douyin_search_pw(keyword: str, count: int, cookie: str) -> list:
     2026-09 实测搜索接口风控等级高于用户时间线：无头/有头/游客均可能
     跳「验证码中间页」——那是环境级风控，只能等待解除或换网络。
     """
-    from playwright.sync_api import sync_playwright
+    from toolbox.browser_process import sync_playwright
     from toolbox.browser import launch as pw_launch
     from .douyin import DouyinParser
 
@@ -297,7 +297,7 @@ def _douyin_search_manual(keyword: str, count: int, cookie: str, notify) -> list
     用户中途关窗/超时则返回已收集的部分（可能为空）。
     """
     import time
-    from playwright.sync_api import sync_playwright
+    from toolbox.browser_process import sync_playwright
     from toolbox.browser import launch as pw_launch
     from .douyin import DouyinParser
     from urllib.parse import quote

@@ -2072,7 +2072,7 @@ class DouyinLiveFetcher:
             md5hex = stub_md5(info["roomId"], info["uniqueId"])
             self._emit(self.on_status, "connecting", "正在建立弹幕通道（过风控，确认收流后释放 Cookie）...")
 
-            from playwright.sync_api import sync_playwright
+            from toolbox.browser_process import sync_playwright
             with sync_playwright() as p:
                 # 登录态：若已保存，加载它以绕过风控
                 ls = _login_state_path()

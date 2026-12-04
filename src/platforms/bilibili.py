@@ -624,7 +624,7 @@ class BilibiliParser(PlatformBase):
 
     def _fetch_user_posts_playwright(self, mid: str, count: int = 10) -> list:
         try:
-            from playwright.sync_api import sync_playwright
+            from toolbox.browser_process import sync_playwright
         except ImportError:
             print("[B站] Playwright 未安装")
             return []
@@ -698,7 +698,7 @@ class BilibiliParser(PlatformBase):
     def _fetch_dynamics_playwright(self, mid: str, count: int = 10) -> list:
         """游客 Playwright 兜底：打开空间动态页，捕获 feed/space 接口响应。"""
         try:
-            from playwright.sync_api import sync_playwright
+            from toolbox.browser_process import sync_playwright
         except ImportError:
             print("[B站] Playwright 未安装")
             return []

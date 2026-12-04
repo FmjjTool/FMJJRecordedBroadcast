@@ -932,7 +932,7 @@ def collect_in_context(context, docs: list[dict], on_status=None,
 def collect_docs(docs: list[dict], headless: bool = True, on_status=None,
                  state=None) -> list[dict]:
     """全新任务身份抓表格；state 只兼容签名，不读取旧浏览器状态。"""
-    from playwright.sync_api import sync_playwright
+    from toolbox.browser_process import sync_playwright
     from toolbox.browser import launch as pw_launch
     from .browser_identity import BrowserIdentityGuard, current_scope, validate_document
     from .http_api import SessionStopped

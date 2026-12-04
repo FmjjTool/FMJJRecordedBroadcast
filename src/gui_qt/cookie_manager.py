@@ -769,7 +769,7 @@ class CookieManagerDialog(QDialog):
         顶层贴合对话框页签区（视觉内嵌、键盘原生可用），轮询 context.cookies()
         捕获全量 Cookie（含 HttpOnly）。"""
         try:
-            from playwright.sync_api import sync_playwright
+            from toolbox.browser_process import sync_playwright
             from toolbox.browser import launch as pw_launch
         except ImportError:
             QMessageBox.warning(self, "不可用", "浏览器组件（Playwright）未安装，请改用「输入」手动粘贴 Cookie")

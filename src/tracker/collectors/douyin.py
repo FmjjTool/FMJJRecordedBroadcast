@@ -500,7 +500,7 @@ def _playwright_collect(sec_uid=None, cookie: str = "") -> dict:
             or any(ord(ch) < 32 or ord(ch) > 126 for ch in cookie)):
         return {"platform": "douyin", "error": "抖音登录状态无效"}
     try:
-        from playwright.sync_api import sync_playwright
+        from toolbox.browser_process import sync_playwright
     except ImportError:
         return {"platform": "douyin", "error": "抖音采集浏览器不可用"}
     try:

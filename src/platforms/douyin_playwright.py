@@ -21,7 +21,7 @@ class DouyinPlaywrightParser(PlatformBase):
 
     def parse(self, url: str, client=None) -> Optional[VideoInfo]:
         try:
-            from playwright.sync_api import sync_playwright
+            from toolbox.browser_process import sync_playwright
         except ImportError:
             print("[抖音-Playwright] 需要: pip install playwright && playwright install chromium")
             return None

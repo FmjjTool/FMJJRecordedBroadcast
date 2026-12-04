@@ -312,7 +312,8 @@ def _browser_payload(url, api, parser, cookie, cancel, *, search_page_number=1):
     first_search_request = []
     first_search_ids = set()
     try:
-        from playwright.sync_api import TimeoutError as BrowserTimeoutError, sync_playwright
+        from playwright.sync_api import TimeoutError as BrowserTimeoutError
+        from toolbox.browser_process import sync_playwright
         from toolbox.browser import launch
         with sync_playwright() as playwright:
             # 与统一登录浏览器使用同一国内站直连策略，不复用其持久化状态。
