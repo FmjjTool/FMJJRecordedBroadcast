@@ -272,6 +272,106 @@
     function preview(item, shortcut) {
       if (locked() || dialog || shortcut && !shortcutUnchanged(shortcut)) return;
       var livePhoto = /\.livp$/i.test(item.name);
+      function previewImage(item) {
+        var stopped = false, sequence = 0, image = null, ready = false, drag = null;
+        var scale = 1, panX = 0, panY = 0, mode = 'fit', scanAtOpen = s.scan;
+        var listeners = [], observer = null, resize = null;
+        var status = h('p', { class: 'small', role: 'status', 'aria-live': 'polite', 'data-is': 'image-preview-status' }, '正在读取预览…');
+        var viewport = h('div', { class: 'is-image-viewport', tabindex: '0', role: 'group', 'aria-label': '图片预览，滚轮或加减号缩放，方向键平移，F 适应画面，1 预览百分之百', 'data-is': 'image-preview-viewport' });
+        var zoomLabel = h('span', { class: 'small', 'data-is': 'image-preview-scale' });
+        var fitButton = button('适应画面', function () { fit(); }, '', 'image-preview-fit');
+        var actualButton = button('预览 100%', function () { zoom(1); }, '', 'image-preview-actual');
+        var outButton = button('缩小', function () { zoom(scale / 1.25); }, '', 'image-preview-out');
+        var inButton = button('放大', function () { zoom(scale * 1.25); }, '', 'image-preview-in');
+        var retry = button('重试读取', load, '', 'image-preview-retry'); retry.hidden = true;
+        var content = h('div', { class: 'is-image-view' }, h('p', {}, item.name),
+          h('div', { class: 'toolbar is-image-controls' }, fitButton, actualButton, outButton, inButton, zoomLabel),
+          viewport, status, retry, h('p', { class: 'small' }, '滚轮或按钮缩放，拖动或触摸平移；聚焦图片后可用加减号和方向键。100% 按预览图像素显示，非原图像素。'));
+        var modal = dialogBox('图片预览', content, null, null, false, function () { dispose(); if (playerShortcut && playerShortcut.modal === modal) playerShortcut = null; if (playbackHost.parentNode !== page) page.insertBefore(playbackHost, body); playback.stop(); });
+        function alive() { return !stopped && current() && modal && modal.isConnected && dialog === modal && s.scan === scanAtOpen; }
+        function controls() { [fitButton, actualButton, outButton, inButton].forEach(function (el) { el.disabled = !ready; }); }
+        function listen(el, type, fn, options) { el.addEventListener(type, fn, options); listeners.push(function () { el.removeEventListener(type, fn, options); }); }
+        function endDrag(event) {
+          if (drag && event && event.pointerId !== drag.id) return;
+          var previous = drag; drag = null; viewport.classList.remove('is-dragging');
+          if (previous) { try { if (viewport.hasPointerCapture(previous.id)) viewport.releasePointerCapture(previous.id); } catch (_error) {} }
+        }
+        function paint() {
+          if (!alive() || !ready || !image) return;
+          var w = viewport.clientWidth, height = viewport.clientHeight;
+          var maxX = Math.max(0, (image.naturalWidth * scale - w) / 2), maxY = Math.max(0, (image.naturalHeight * scale - height) / 2);
+          panX = Math.max(-maxX, Math.min(maxX, panX)); panY = Math.max(-maxY, Math.min(maxY, panY));
+          image.style.transform = 'translate(' + (w / 2 - image.naturalWidth * scale / 2 + panX) + 'px,' + (height / 2 - image.naturalHeight * scale / 2 + panY) + 'px) scale(' + scale + ')';
+          zoomLabel.textContent = Math.round(scale * 1000) / 10 + '% · ' + image.naturalWidth + ' × ' + image.naturalHeight;
+        }
+        function fit() {
+          if (!alive() || !ready || !image) return;
+          mode = 'fit'; panX = panY = 0;
+          scale = Math.min(1, Math.max(1, viewport.clientWidth - 16) / image.naturalWidth, Math.max(1, viewport.clientHeight - 16) / image.naturalHeight); paint();
+        }
+        function zoom(value, x, y) {
+          if (!alive() || !ready || !Number.isFinite(value)) return;
+          var next = Math.max(0.05, Math.min(8, value)), ratio = next / scale;
+          panX = (x || 0) - ((x || 0) - panX) * ratio; panY = (y || 0) - ((y || 0) - panY) * ratio;
+          scale = next; mode = 'manual'; paint();
+        }
+        function releaseImage() {
+          ready = false; endDrag();
+          if (image) { image.onload = image.onerror = null; image.removeAttribute('src'); image.remove(); image = null; }
+          controls(); zoomLabel.textContent = '';
+        }
+        function load() {
+          if (!alive()) return;
+          releaseImage(); var generation = ++sequence; retry.hidden = true; status.textContent = '正在读取预览…';
+          var next = h('img', { alt: item.name + '的预览', draggable: false, class: 'is-image-pixels' }); image = next; next.hidden = true;
+          next.onload = function () {
+            if (!alive() || generation !== sequence || image !== next) return;
+            if (!next.naturalWidth || !next.naturalHeight) return next.onerror();
+            ready = true; next.hidden = false; controls(); fit(); status.textContent = '预览已就绪；缩放和平移仅影响本窗口。';
+          };
+          next.onerror = function () {
+            if (!alive() || generation !== sequence || image !== next) return;
+            releaseImage(); status.textContent = '预览读取失败，请重试读取；仍失败时请关闭后核对媒体格式与依赖。'; retry.hidden = false;
+          };
+          viewport.appendChild(next); next.src = ctx.withToken('/api/image-sorter/preview?ref=' + encodeURIComponent(item.ref));
+        }
+        function dispose() {
+          if (stopped) return; stopped = true; sequence++; releaseImage();
+          listeners.forEach(function (remove) { remove(); }); listeners = [];
+          if (observer) observer.disconnect(); if (resize) resize.disconnect();
+        }
+        if (!modal) { dispose(); return; }
+        listen(viewport, 'wheel', function (event) {
+          if (!alive() || !ready || !Number.isFinite(event.deltaY)) return; event.preventDefault();
+          var rect = viewport.getBoundingClientRect(), unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? viewport.clientHeight : 1;
+          zoom(scale * Math.exp(-Math.max(-600, Math.min(600, event.deltaY * unit)) * 0.002), event.clientX - rect.left - viewport.clientWidth / 2, event.clientY - rect.top - viewport.clientHeight / 2);
+        }, { passive: false });
+        listen(viewport, 'pointerdown', function (event) {
+          if (!alive() || !ready || drag || event.isPrimary === false || event.button !== 0) return;
+          event.preventDefault(); viewport.focus({ preventScroll: true }); drag = { id: event.pointerId, x: event.clientX, y: event.clientY, panX: panX, panY: panY };
+          try { viewport.setPointerCapture(event.pointerId); } catch (_error) {} viewport.classList.add('is-dragging');
+        });
+        listen(viewport, 'pointermove', function (event) {
+          if (!alive() || !ready || !drag || event.pointerId !== drag.id) return;
+          panX = drag.panX + event.clientX - drag.x; panY = drag.panY + event.clientY - drag.y; mode = 'manual'; paint();
+        });
+        ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(function (type) { listen(viewport, type, endDrag); });
+        listen(viewport, 'keydown', function (event) {
+          if (!alive() || !ready || event.isComposing || event.altKey || event.ctrlKey || event.metaKey) return;
+          if (event.key === '+' || event.key === '=') zoom(scale * 1.25);
+          else if (event.key === '-' || event.key === '_') zoom(scale / 1.25);
+          else if (event.key === 'f' || event.key === 'F' || event.key === '0') fit();
+          else if (event.key === '1') zoom(1);
+          else if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].indexOf(event.key) >= 0) { panX += event.key === 'ArrowLeft' ? 40 : event.key === 'ArrowRight' ? -40 : 0; panY += event.key === 'ArrowUp' ? 40 : event.key === 'ArrowDown' ? -40 : 0; mode = 'manual'; paint(); }
+          else return;
+          event.preventDefault(); event.stopPropagation();
+        });
+        function resized() { if (!alive()) return; if (mode === 'fit') fit(); else paint(); }
+        if (typeof ResizeObserver === 'function') { resize = new ResizeObserver(resized); resize.observe(viewport); } else listen(window, 'resize', resized);
+        observer = new MutationObserver(function () { if (!current() || !modal.isConnected || s.scan !== scanAtOpen) dispose(); }); observer.observe(root, { childList: true, subtree: true });
+        controls(); load(); return modal;
+      }
+      if (item.is_image && !livePhoto) return previewImage(item);
       var content = h('div', {}, h('p', {}, item.name), h('p', { class: 'small' }, livePhoto ? '可查看首帧或播放实况视频；是否能够播放取决于浏览器支持的格式。' : item.is_image ? '图片 / GIF 显示安全首帧预览。' : '可查看首帧或打开视频播放器；是否能够播放取决于浏览器支持的格式。'));
       var img = h('img', { alt: item.name + '的首帧预览', src: ctx.withToken('/api/image-sorter/preview?ref=' + encodeURIComponent(item.ref)) }); img.onerror = function () { img.replaceWith(h('p', {}, '预览读取失败；请关闭后重试，或核对格式与依赖。')); }; content.appendChild(img);
       var modal = dialogBox('媒体预览', content, null, null, false, function () { img.onerror = null; img.removeAttribute('src'); if (playerShortcut && playerShortcut.modal === modal) playerShortcut = null; if (playbackHost.parentNode !== page) page.insertBefore(playbackHost, body); playback.stop(); });
@@ -355,9 +455,77 @@
     }
 
     function metadata(item) {
-      var content = h('div', {}, h('p', {}, item.name), h('div', { class: 'small', role: 'status' }, '正在读取媒体信息…'));
-      var el = dialogBox('媒体信息', content);
-      api('/api/image-sorter/metadata?ref=' + encodeURIComponent(item.ref)).then(function (data) { if (!el || !el.isConnected) return; var dl = h('dl', { class: 'is-metadata' }); Object.keys(data.info || {}).forEach(function (key) { dl.append(h('dt', {}, key), h('dd', {}, String(data.info[key] || '—'))); }); content.replaceChildren(h('p', {}, item.name), dl); }).catch(function (error) { if (el && el.isConnected) content.replaceChildren(h('p', {}, plainError('媒体信息读取失败', error)), button('重试读取', function () { el.close(); el.remove(); dialog = null; metadata(item); })); });
+      if (!current() || locked() || dialog) return;
+      var stopped = false, sequence = 0, copyPending = false, snapshot = null, scanAtOpen = s.scan, observer = null;
+      var urls = new Map(), infoHost = h('div'), controlsHost = h('div', { class: 'toolbar is-metadata-controls' });
+      var status = h('p', { class: 'small', role: 'status', 'aria-live': 'polite', 'data-is': 'metadata-status' }, '正在读取媒体信息…');
+      var fallback = h('textarea', { class: 'input is-metadata-copy', readonly: true, hidden: true, 'aria-label': '媒体信息复制文本', 'data-is': 'metadata-copy-text' });
+      var copyButton = button('复制全部', copyAll, '', 'metadata-copy');
+      var txtButton = button('导出 TXT', function () { exportInfo('txt'); }, '', 'metadata-txt');
+      var jsonButton = button('导出 JSON', function () { exportInfo('json'); }, '', 'metadata-json');
+      var retry = button('重试读取', load, '', 'metadata-retry'); retry.hidden = true;
+      controlsHost.append(copyButton, txtButton, jsonButton);
+      var content = h('div', { class: 'is-metadata-view' }, h('p', {}, item.name), infoHost, status, controlsHost, fallback, retry);
+      var el = dialogBox('媒体信息', content, null, null, false, dispose);
+      function alive() { return !stopped && current() && el && el.isConnected && dialog === el && s.scan === scanAtOpen; }
+      function controls() { copyButton.disabled = !snapshot || copyPending; txtButton.disabled = jsonButton.disabled = !snapshot; }
+      function revoke(url) { if (!urls.has(url)) return; clearTimeout(urls.get(url)); urls.delete(url); try { URL.revokeObjectURL(url); } catch (_error) {} }
+      function dispose() {
+        if (stopped) return; stopped = true; sequence++; snapshot = null; copyPending = false; fallback.value = '';
+        Array.from(urls.keys()).forEach(revoke); if (observer) observer.disconnect(); controls();
+      }
+      function publicInfo(data) {
+        var value = data && data.info, allowed = ['格式','分辨率','文件大小','创建时间','修改时间','拍摄时间','编码','帧率','时长','码率','制造商','相机型号','镜头型号','ISO','光圈','曝光时间','焦距'];
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('媒体信息格式无法核对');
+        var result = Object.create(null);
+        Object.keys(value).forEach(function (key) {
+          var part = value[key];
+          if (allowed.indexOf(key) < 0 || part !== null && typeof part !== 'string' && typeof part !== 'boolean' && (typeof part !== 'number' || !Number.isFinite(part))) throw new Error('媒体信息格式无法核对');
+          if (typeof part === 'string' && (part.length > 4096 || /[A-Za-z]:[\\/]|\\\\|^\s*\//.test(part) || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(part))) throw new Error('媒体信息包含不能公开的内容');
+          result[key] = part;
+        });
+        return Object.freeze(result);
+      }
+      function valueText(value) { return value === null ? '—' : typeof value === 'string' ? (value === '' ? '""' : value) : JSON.stringify(value); }
+      function textInfo() { return Object.keys(snapshot).map(function (key) { return key + '：' + valueText(snapshot[key]); }).join('\n') + '\n'; }
+      function copyFallback() { if (!alive() || !snapshot) return; fallback.value = textInfo(); fallback.hidden = false; fallback.focus(); fallback.select(); status.textContent = '复制未成功：浏览器未允许访问剪贴板。可在文本框中全选复制，或导出文件。'; }
+      function copyAll() {
+        if (!alive() || !snapshot || copyPending) return;
+        if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') return copyFallback();
+        var generation = sequence, copied = snapshot;
+        function sameCopy() { return alive() && sequence === generation && snapshot === copied; }
+        copyPending = true; controls();
+        try { Promise.resolve(navigator.clipboard.writeText(textInfo())).then(function () { if (sameCopy()) { fallback.hidden = true; fallback.value = ''; status.textContent = '媒体信息已复制。'; } }).catch(function () { if (sameCopy()) copyFallback(); }).finally(function () { if (sameCopy()) { copyPending = false; controls(); } }); }
+        catch (_error) { if (sameCopy()) { copyPending = false; controls(); copyFallback(); } }
+      }
+      function exportName(extension) {
+        var leaf = String(item.name || '媒体').split(/[\\/]/).pop().replace(/[<>:"/\\|?*\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, '_').replace(/[. ]+$/g, '');
+        return '媒体信息_' + (Array.from(leaf).slice(0, 80).join('') || '媒体') + '.' + extension;
+      }
+      function exportInfo(format) {
+        if (!alive() || !snapshot) return;
+        var url = null, link = null;
+        try {
+          var body = format === 'json' ? JSON.stringify(snapshot, null, 2) + '\n' : textInfo();
+          url = URL.createObjectURL(new Blob([body], { type: format === 'json' ? 'application/json;charset=utf-8' : 'text/plain;charset=utf-8' }));
+          urls.set(url, setTimeout(function () { revoke(url); }, 1000));
+          link = h('a', { href: url, download: exportName(format), hidden: true }); content.appendChild(link); link.click();
+          status.textContent = '已请求浏览器导出 ' + format.toUpperCase() + '；请在浏览器中核对文件。';
+        } catch (_error) { if (url) revoke(url); if (alive()) status.textContent = '导出未成功：浏览器未能创建文件。可复制全部信息或稍后重试。'; }
+        finally { if (link) link.remove(); }
+      }
+      function load() {
+        if (!alive()) return; var generation = ++sequence; snapshot = null; copyPending = false; controls(); fallback.hidden = true; fallback.value = ''; retry.hidden = true; infoHost.replaceChildren(); status.textContent = '正在读取媒体信息…';
+        api('/api/image-sorter/metadata?ref=' + encodeURIComponent(item.ref)).then(function (data) {
+          if (!alive() || sequence !== generation) return; snapshot = publicInfo(data); var keys = Object.keys(snapshot);
+          if (!keys.length) { snapshot = null; status.textContent = '当前媒体没有可显示的信息，可重试读取。'; retry.hidden = false; controls(); return; }
+          var dl = h('dl', { class: 'is-metadata' }); keys.forEach(function (key) { var value = snapshot[key]; dl.append(h('dt', {}, key), h('dd', {}, value === null ? '—' : value === '' ? '（空文本）' : String(value))); });
+          infoHost.replaceChildren(dl); status.textContent = '可复制或导出本窗口显示的媒体信息。'; controls();
+        }).catch(function () { if (!alive() || sequence !== generation) return; snapshot = null; controls(); status.textContent = '媒体信息读取失败：返回内容暂不可用，请重试读取；仍失败时请关闭后重新扫描。'; retry.hidden = false; });
+      }
+      if (!el) { dispose(); return; }
+      observer = new MutationObserver(function () { if (!current() || !el.isConnected || s.scan !== scanAtOpen) dispose(); }); observer.observe(root, { childList: true, subtree: true });
+      controls(); load();
     }
     function drawReceipt() {
       receiptHost.replaceChildren(); var r = s.receipt; if (!r) return;
