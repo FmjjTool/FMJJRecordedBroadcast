@@ -17,6 +17,7 @@ _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _SUSPENDED_LAUNCH_BLOCKED = False
 _FAILED_SUSPENDED_CREATIONS = []
+_PENDING_NATIVE_OWNERS = []
 
 
 def _retain_suspended_creation(owner):
@@ -31,13 +32,17 @@ def _release_suspended_pin(proc):
     context = getattr(proc, "_executable_pin", None)
     if context is None:
         return not getattr(proc, "_executable_pin_failed", False)
-    proc._executable_pin = None
+    if getattr(proc, "_executable_pin_release_attempted", False):
+        return False
+    proc._executable_pin_release_attempted = True
+    proc._executable_pin_failed = True
     try:
         context.__exit__(None, None, None)
+        proc._executable_pin = None
+        proc._executable_pin_failed = False
         return True
-    except Exception:
-        # The public context retains the pin on a failed native close.
-        proc._executable_pin_failed = True
+    except BaseException:
+        # Keep the context reachable, but never repeat an uncertain exit.
         _retain_suspended_creation(proc)
         return False
 
@@ -66,13 +71,13 @@ def _suspended_environment_block():
     return ctypes.create_string_buffer(encoded, len(encoded))
 
 
-def _discard_suspended_creation(info):
+def _discard_suspended_creation(info, kernel32=None):
     """Reap only our not-yet-transferred suspended child; retain failed handles."""
     try:
         handle = int(info.hProcess)
         if not _valid_handle(handle):
             return False
-        kernel32 = _kernel32()
+        kernel32 = kernel32 if kernel32 is not None else _kernel32()
         state = int(kernel32.WaitForSingleObject(handle, 0))
         if state == 0x102:
             kernel32.TerminateProcess(handle, 1)
@@ -80,15 +85,25 @@ def _discard_suspended_creation(info):
         if state != 0:
             return False
         closed = True
+        attempted = getattr(info, "_close_attempted", None)
+        if attempted is None:
+            attempted = info._close_attempted = set()
         for name in ("hThread", "hProcess"):
             value = getattr(info, name)
             if value:
-                if _valid_handle(int(value)) and kernel32.CloseHandle(value):
-                    setattr(info, name, None)
-                else:
+                if name in attempted or not _valid_handle(int(value)):
+                    closed = False
+                    continue
+                attempted.add(name)
+                try:
+                    if kernel32.CloseHandle(value):
+                        setattr(info, name, None)
+                    else:
+                        closed = False
+                except BaseException:
                     closed = False
         return closed
-    except Exception:
+    except BaseException:
         return False
 
 
@@ -136,7 +151,7 @@ def is_fully_qualified_windows_path(path):
 
 def create_kill_job():
     """创建「句柄关闭即杀全树」的 Job Object，失败返回 None。"""
-    if sys.platform != "win32":
+    if _SUSPENDED_LAUNCH_BLOCKED or sys.platform != "win32":
         return None
 
     class _Basic(ctypes.Structure):
@@ -165,9 +180,14 @@ def create_kill_job():
 
     job = None
     kernel32 = None
+    owner = None
     try:
         kernel32 = _kernel32()
+        owner = {"kernel": kernel32, "job": None, "returned": False}
+        _PENDING_NATIVE_OWNERS.append(owner)
         job = kernel32.CreateJobObjectW(None, None)
+        owner["job"] = job
+        owner["returned"] = True
         if not _valid_handle(job):
             job = None
             return None
@@ -179,14 +199,25 @@ def create_kill_job():
             return None
         result, job = job, None
         return result
-    except Exception:
+    except BaseException as error:
+        if owner is not None and not owner["returned"]:
+            # No confirmed return: retain the pending owner without guessing
+            # at a numeric HANDLE that native code has not transferred.
+            _retain_suspended_creation(owner)
+        if not isinstance(error, Exception):
+            raise
         return None
     finally:
         if job is not None and kernel32 is not None:
             try:
-                kernel32.CloseHandle(job)
-            except Exception:
-                pass
+                closed = bool(kernel32.CloseHandle(job))
+            except BaseException:
+                closed = False
+            if not closed:
+                owner["job"] = job
+                _retain_suspended_creation(owner)
+        if owner is not None:
+            _PENDING_NATIVE_OWNERS[:] = [item for item in _PENDING_NATIVE_OWNERS if item is not owner]
 
 
 def assign_job(job, proc):
@@ -362,6 +393,7 @@ def create_suspended_process(executable):
     startup.cb = ctypes.sizeof(startup)
     pin = None
     created = False
+    owner = None
     try:
         # Lazy imports avoid the ProcessError/process-tree module cycle.
         from .windows_executable import pinned_executable
@@ -370,26 +402,44 @@ def create_suspended_process(executable):
         pinned = context.__enter__()
         pin = context
         command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline([pinned]))
-        created = _kernel32().CreateProcessW(
+        kernel32 = _kernel32()
+        owner = {"info": info, "pin": pin, "kernel": kernel32,
+                 "returned": False}
+        _PENDING_NATIVE_OWNERS.append(owner)
+        created = kernel32.CreateProcessW(
             pinned, command_line, None, None, False, 0x00000004 | 0x00000400,
             environment, ntpath.dirname(pinned), ctypes.byref(startup), ctypes.byref(info))
+        owner["returned"] = True
         if not created:
+            if info.hProcess or info.hThread:
+                _retain_suspended_creation(owner)
+                pin = None
             return None
         proc = _SuspendedProcess(info)
         proc._executable_pin = pin
         pin = None
         return proc
-    except Exception:
-        if (created or info.hProcess or info.hThread) and not _discard_suspended_creation(info):
-            _retain_suspended_creation((info, pin))
+    except BaseException as error:
+        if owner is not None and not owner["returned"]:
+            # The output buffer stays with the pending owner; an exceptional
+            # native return is not permission to close unconfirmed handles.
+            _retain_suspended_creation(owner)
             pin = None
+        elif (created or info.hProcess or info.hThread) and not _discard_suspended_creation(
+                info, owner["kernel"] if owner is not None else None):
+            _retain_suspended_creation(owner if owner is not None else (info, pin))
+            pin = None
+        if not isinstance(error, Exception):
+            raise
         return None
     finally:
         if pin is not None:
             try:
                 pin.__exit__(None, None, None)
-            except Exception:
+            except BaseException:
                 _retain_suspended_creation((info, pin))
+        if owner is not None:
+            _PENDING_NATIVE_OWNERS[:] = [item for item in _PENDING_NATIVE_OWNERS if item is not owner]
 
 
 def close_job(job):

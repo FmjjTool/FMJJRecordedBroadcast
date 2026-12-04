@@ -48,6 +48,8 @@ CARD_LINK_QSS = (
 
 # 图标浮动缩放区间：下限保证小窗口也清晰可见，上限防止大窗口溢出卡片
 ICON_MIN, ICON_MAX = 88, 168
+_LINKED_BLOCKED = threading.Event()
+_RETAINED_LINKED = []
 
 
 @dataclass
@@ -56,6 +58,20 @@ class _LinkedProcess:
     proc: object
     assigned: bool
     terminated: bool = False
+    job_close_attempted: bool = False
+    job_close_ok: bool = False
+    cleanup_failed: bool = False
+    job_pending: bool = False
+    creation_pending: bool = False
+    assignment_pending: bool = False
+
+
+def _retain_linked_cleanup(record):
+    """Keep uncertain native ownership reachable without retrying its number."""
+    record.cleanup_failed = True
+    _LINKED_BLOCKED.set()
+    if not any(item is record for item in _RETAINED_LINKED):
+        _RETAINED_LINKED.append(record)
 
 
 class _CardButton(QToolButton):
@@ -96,7 +112,7 @@ class LauncherPage(BasePage):
     def __init__(self, app):
         super().__init__(app)
         self.items = load_convert_config().get("launcher_items", [])
-        # Job handle 与 leader 的所有权记录；失败收尾项会继续保留供重试。
+        # Job handle 与 leader 的所有权记录；不确定收尾项保持可达。
         self._linked = []
         self._page = 0  # 当前面板页码（0 起）
         self._icon_events = {}
@@ -305,46 +321,56 @@ class LauncherPage(BasePage):
             self.app.toast("所选程序文件不存在", "error")
             return
 
-        job = create_kill_job()
-        if not job:
-            self.app.toast("无法建立进程树保护，已拒绝启动", "error")
+        if _LINKED_BLOCKED.is_set():
+            self.app.toast("进程树收尾尚未确认，已拒绝继续启动", "error")
             return
 
-        proc = None
-        try:
-            proc = create_suspended_process(path)
-            if proc is None:
-                raise OSError("suspended process creation was refused")
-        except Exception:
-            if not close_job(job):
-                self._linked.append(_LinkedProcess(job, None, False))
-                self._refresh_linked_lbl()
-            self.app.toast("启动失败，系统未能创建所选程序", "error")
-            return
-
-        record = _LinkedProcess(job, proc, False)
-        if not assign_job(job, proc):
-            self._finish_linked_record(record)
-            if record.job is not None or record.proc is not None:
-                self._linked.append(record)
-                self._refresh_linked_lbl()
-                self.app.toast("进程树绑定失败，启动已拒绝；清理仍待重试", "error")
-            else:
-                self.app.toast("进程树绑定失败，启动已拒绝", "error")
-            return
-        record.assigned = True
-
-        if not resume_suspended_process(proc):
-            self._finish_linked_record(record)
-            if record.job is not None or record.proc is not None:
-                self._linked.append(record)
-                self._refresh_linked_lbl()
-                self.app.toast("无法安全恢复所选程序；进程树清理仍待重试", "error")
-            else:
-                self.app.toast("无法安全恢复所选程序，已拒绝启动", "error")
-            return
-
+        record = _LinkedProcess(None, None, False)
         self._linked.append(record)
+        stage = "tree"
+        try:
+            record.job_pending = True
+            record.job = create_kill_job()
+            record.job_pending = False
+            if not record.job:
+                raise OSError("job creation was refused")
+            stage = "start"
+            record.creation_pending = True
+            record.proc = create_suspended_process(path)
+            record.creation_pending = False
+            if record.proc is None:
+                raise OSError("suspended process creation was refused")
+            stage = "assign"
+            record.assignment_pending = True
+            assigned = assign_job(record.job, record.proc)
+            record.assignment_pending = False
+            if not assigned:
+                raise OSError("job assignment was refused")
+            record.assigned = True
+            stage = "resume"
+            if not resume_suspended_process(record.proc):
+                raise OSError("process resume was refused")
+        except BaseException as error:
+            if record.job_pending or record.creation_pending or record.assignment_pending:
+                _retain_linked_cleanup(record)
+            cleaned = self._finish_linked_record(record)
+            if cleaned:
+                self._linked = [item for item in self._linked if item is not record]
+            self._refresh_linked_lbl()
+            if stage == "tree":
+                message = "无法建立进程树保护，已拒绝启动"
+            elif stage == "start":
+                message = "启动失败，系统未能创建所选程序"
+            elif stage == "assign":
+                message = ("进程树绑定失败，启动已拒绝；收尾未确认，所有权已保留"
+                           if not cleaned else "进程树绑定失败，启动已拒绝")
+            else:
+                message = ("无法安全恢复所选程序；收尾未确认，所有权已保留"
+                           if not cleaned else "无法安全恢复所选程序，已拒绝启动")
+            self.app.toast(message, "error")
+            if not isinstance(error, Exception):
+                raise
+            return
         self.app.toast(f"已启动（跟随进程树）: {os.path.basename(path)}", "success")
         self._refresh_linked_lbl()
 
@@ -352,7 +378,7 @@ class LauncherPage(BasePage):
     def _proc_exited(proc):
         try:
             return proc.poll() is not None
-        except Exception:
+        except BaseException:
             return False
 
     @staticmethod
@@ -363,7 +389,7 @@ class LauncherPage(BasePage):
             return True
         try:
             return bool(release())
-        except Exception:
+        except BaseException:
             return False
 
     @staticmethod
@@ -373,7 +399,7 @@ class LauncherPage(BasePage):
             return False
         try:
             return bool(has_open_handles())
-        except Exception:
+        except BaseException:
             return True
 
     @staticmethod
@@ -384,53 +410,66 @@ class LauncherPage(BasePage):
                 proc.terminate()
             proc.wait(timeout=10)
             return proc.poll() is not None
-        except Exception:
+        except BaseException:
             return False
+
+    @staticmethod
+    def _close_linked_job(record):
+        if record.job is None:
+            return True
+        if record.job_close_attempted:
+            return record.job_close_ok
+        record.job_close_attempted = True
+        try:
+            record.job_close_ok = bool(close_job(record.job))
+        except BaseException:
+            record.job_close_ok = False
+        if record.job_close_ok:
+            record.job = None
+            return True
+        _retain_linked_cleanup(record)
+        return False
 
     def _finish_linked_record(self, record):
         """Release ownership only after tree termination and leader exit confirm."""
-        if record.assigned and record.job is not None:
-            if (not record.terminated
-                    and not terminate_job_preserving_handle(record.job)):
-                return False
-            record.terminated = True
-            if not close_job(record.job):
-                return False
-            record.job = None
-            record.assigned = False
-        elif not record.assigned and record.proc is not None:
-            if (not self._proc_exited(record.proc)
-                    and not self._stop_unassigned_process(record.proc)):
-                # The child remained suspended and unassigned; safely close the
-                # empty Job, but retain the process handle for another cleanup.
-                if record.job is not None and close_job(record.job):
-                    record.job = None
-                return False
-            if not self._release_exited_proc_handles(record.proc):
-                return False
-            record.proc = None
-            if record.job is not None:
-                if not close_job(record.job):
-                    return False
-                record.job = None
-            return True
-        elif record.job is not None:
-            if not close_job(record.job):
-                return False
-            record.job = None
-
-        if record.proc is None:
-            return record.job is None
-        if not self._proc_exited(record.proc):
-            # Assigned trees were already terminated by the Job. An unassigned
-            # child is known to have been created suspended, so this only retries
-            # termination of that one process.
-            if not self._stop_unassigned_process(record.proc):
-                return False
-        if not self._release_exited_proc_handles(record.proc):
+        try:
+            ok = True
+            if (record.assigned or record.assignment_pending) and record.job is not None:
+                if not record.job_close_attempted:
+                    if not record.terminated:
+                        try:
+                            record.terminated = bool(terminate_job_preserving_handle(record.job))
+                        except BaseException:
+                            record.terminated = False
+                        if not record.terminated:
+                            _retain_linked_cleanup(record)
+                            ok = False
+                    if not self._close_linked_job(record):
+                        ok = False
+                elif not record.job_close_ok:
+                    ok = False
+                if record.job is None:
+                    record.assigned = False
+                    record.assignment_pending = False
+            if record.proc is not None:
+                if (not self._proc_exited(record.proc)
+                        and not self._stop_unassigned_process(record.proc)):
+                    ok = False
+                elif self._release_exited_proc_handles(record.proc):
+                    record.proc = None
+                else:
+                    ok = False
+            if record.job is not None and not (record.assigned or record.assignment_pending):
+                if not self._close_linked_job(record):
+                    ok = False
+            if not ok:
+                _retain_linked_cleanup(record)
+            return (ok and not record.cleanup_failed and not record.job_pending
+                    and not record.creation_pending and not record.assignment_pending
+                    and record.job is None and record.proc is None)
+        except BaseException:
+            _retain_linked_cleanup(record)
             return False
-        record.proc = None
-        return record.job is None
 
     def _refresh_linked_lbl(self):
         # Keep every Job handle: the leader may exit while descendants remain.
@@ -449,7 +488,7 @@ class LauncherPage(BasePage):
         self._stop_all_linked_silent()
         self._refresh_linked_lbl()
         if self._linked:
-            self.app.toast(f"仍有 {len(self._linked)} 项未确认清理；可再次重试", "error")
+            self.app.toast(f"仍有 {len(self._linked)} 项未确认清理；所有权已保留", "error")
         else:
             self.app.toast("已确认停止全部已链接进程树", "success")
 

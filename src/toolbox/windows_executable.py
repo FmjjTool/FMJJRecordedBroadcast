@@ -40,6 +40,7 @@ class WindowsExecutablePin:
         self.executable = parsed[0]
         self.directory = WindowsDirectoryGuard(str(Path(self.executable).parent))
         self.handle = None
+        self._pending_handle = None
         self._close_attempted = False
         self._close_ok = False
         try:
@@ -58,12 +59,15 @@ class WindowsExecutablePin:
             status_block, handle = _IoStatusBlock(), ctypes.c_void_p()
             api = self.directory._api
             # FILE_OPEN, read-only sharing: no write, delete or reparse traversal.
+            # Keep native out-parameter storage reachable before calling.
+            self._pending_handle = handle
             status = api._nt_create(ctypes.byref(handle), 0x80000000 | 0x100080,
                 ctypes.byref(attributes), ctypes.byref(status_block), None, 0x80,
                 1, 1, 0x40 | 0x20 | 0x200000, None, 0)
             if status < 0 or not handle.value:
                 raise ProcessError('start')
             self.handle = handle.value
+            self._pending_handle = None
             if api.attributes(self.handle) & (0x400 | 0x10):
                 raise ProcessError('start')
             info = os.lstat(self.executable)
@@ -71,6 +75,13 @@ class WindowsExecutablePin:
                     or getattr(info, 'st_file_attributes', 0) & 0x400):
                 raise ProcessError('start')
         except BaseException as failure:
+            pending = self._pending_handle
+            if self.handle is None and pending is not None and pending.value:
+                # No successful native return: do not guess whether this
+                # value is eligible for close or release its ancestors.
+                self._close_attempted = True
+                self._retain()
+                raise ProcessError('cleanup') from None
             if isinstance(failure, ProcessError) and failure.reason == 'cleanup':
                 self._close_attempted = True
                 self._retain()
@@ -82,6 +93,8 @@ class WindowsExecutablePin:
             if not closed:
                 self._retain()
                 raise ProcessError('cleanup') from None
+            if not isinstance(failure, Exception):
+                raise
             raise ProcessError('start') from None
 
     def _retain(self):

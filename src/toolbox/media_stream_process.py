@@ -109,6 +109,8 @@ class OwnedMediaProcess:
         self._drainer = self._watcher = None
         self._failure = ''
         self._cleanup_ok = True
+        self._spawn_attempted = False
+        self._spawn_returned = False
         self._stderr_limit = max_stderr_bytes
         self.stderr_bytes = 0
         self.stderr = None  # Never expose native diagnostics to presentation.
@@ -121,10 +123,12 @@ class OwnedMediaProcess:
             self._job = create_kill_job()
             if not self._job:
                 raise ProcessError('tree')
+            self._spawn_attempted = True
             self._proc = subprocess.Popen(args, stdin=stdin, stdout=stdout,
                 stderr=subprocess.PIPE, bufsize=0, close_fds=True,
                 cwd=str(Path(args[0]).parent), env=environment,
                 creationflags=0x08000000 | 0x4)
+            self._spawn_returned = True
             if not assign_job(self._job, self._proc):
                 raise ProcessError('tree')
             _resume_windows(self._proc)
@@ -135,6 +139,12 @@ class OwnedMediaProcess:
             self._drainer.start()
             self._watcher.start()
         except BaseException as error:
+            if ((self._spawn_attempted and not self._spawn_returned)
+                    or isinstance(error, ProcessError) and error.reason == 'cleanup'):
+                self._cleanup_ok = False
+                _BLOCKED.set()
+                if self not in _RETAINED:
+                    _RETAINED.append(self)
             self.terminate()
             if not self.close():
                 raise ProcessError('cleanup') from None
@@ -208,7 +218,7 @@ class OwnedMediaProcess:
                     self._failure = 'output'
                     self._terminate_tree()
                     return
-        except Exception:
+        except BaseException:
             self._failure = 'pipe'
             self._terminate_tree()
 
@@ -222,8 +232,9 @@ class OwnedMediaProcess:
                     break
                 self._finished.wait(min(0.05, remaining))
             self._terminate_tree()  # Descendants must not outlive a normal exit.
-        except Exception:
+        except BaseException:
             self._cleanup_ok = False
+            self._terminate_tree()
         finally:
             self._finished.set()
 

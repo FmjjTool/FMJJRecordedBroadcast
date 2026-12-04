@@ -43,7 +43,7 @@ def _registry_directory(hive, path, name):
         if key is not None:
             try:
                 key.Close()
-            except Exception:
+            except BaseException:
                 # Never retry an uncertain native resource close.
                 _RETAINED.append(key)
                 _BLOCKED.set()
@@ -119,7 +119,7 @@ def application_process_environment() -> dict[str, str]:
         if token.value:
             try:
                 closed = kernel.CloseHandle(token)
-            except Exception:
+            except BaseException:
                 closed = False
             if not closed:
                 _RETAINED.append(token)

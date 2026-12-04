@@ -78,8 +78,15 @@ class _OwnedWebUIProcess:
         if start:
             try:
                 self._start_threads()
-            except Exception:
-                self._abort_start()
+            except BaseException as error:
+                try:
+                    self._abort_start()
+                except BaseException:
+                    self._retain()
+                if not self._cleanup_ok or not self._resources_closed:
+                    raise RuntimeError("WebUI 子进程收尾未确认，已停止再次启动") from None
+                if not isinstance(error, Exception):
+                    raise
                 raise RuntimeError("WebUI 日志监护无法启动") from None
 
     def _retain(self):
@@ -104,7 +111,7 @@ class _OwnedWebUIProcess:
     def _watch(self):
         try:
             self._proc.wait()
-        except Exception:
+        except BaseException:
             self._retain()
         finally:
             self._leader_wait_done.set()
@@ -128,13 +135,13 @@ class _OwnedWebUIProcess:
                     self._job_terminate_attempted = True
                     try:
                         self._job_terminated = bool(terminate_job_preserving_handle(self._job))
-                    except Exception:
+                    except BaseException:
                         self._job_terminated = False
                 if self._job_terminated and not self._job_close_attempted:
                     self._job_close_attempted = True
                     try:
                         self._job_closed = bool(close_job(self._job))
-                    except Exception:
+                    except BaseException:
                         self._job_closed = False
                     if self._job_closed:
                         self._job = None
@@ -158,7 +165,7 @@ class _OwnedWebUIProcess:
                 try:
                     if self._proc.poll() is None:
                         self._proc.kill()
-                except Exception:
+                except BaseException:
                     self._retain()
             self._tree_closed = (self._cleanup_ok and
                                  (self._job is None or self._job_closed))
@@ -204,7 +211,7 @@ class _OwnedWebUIProcess:
             if pending:
                 safe = pending.replace(self._token, "[已隐藏]") if self._token else pending
                 self._write_log(safe + "\n")
-        except Exception:
+        except BaseException:
             # Never leave a child blocked on a pipe after a local log failure.
             self._reject_output()
 
@@ -220,14 +227,14 @@ class _OwnedWebUIProcess:
                 if getattr(raw, "closed", True) is not True:
                     raise RuntimeError("resource close unconfirmed")
             setattr(self, closed, True)
-        except Exception:
+        except BaseException:
             self._retain()
         return getattr(self, closed)
 
     def _finish(self):
         try:
             return self._finish_resources()
-        except Exception:
+        except BaseException:
             self._retain()
             return False
 
@@ -239,7 +246,7 @@ class _OwnedWebUIProcess:
             try:
                 if self._proc is not None:
                     self._proc.wait(timeout=_CHILD_CLEANUP_TIMEOUT)
-            except Exception:
+            except BaseException:
                 self._retain()
             if self._reader_started and self._reader is not threading.current_thread():
                 self._reader.join(timeout=_CHILD_CLEANUP_TIMEOUT)
@@ -263,7 +270,7 @@ class _OwnedWebUIProcess:
                         if getattr(handle, "closed", True) is not True:
                             raise RuntimeError("process handle close unconfirmed")
                     self._process_closed = True
-                except Exception:
+                except BaseException:
                     self._retain()
             if not (self._cleanup_ok and self._tree_closed and self._pipe_closed
                     and self._log_closed and self._process_closed):
@@ -273,7 +280,7 @@ class _OwnedWebUIProcess:
                 for pin in reversed(self._pins):
                     try:
                         closed = pin.close()
-                    except Exception:
+                    except BaseException:
                         closed = False
                     if not closed:
                         self._retain()
@@ -304,7 +311,7 @@ class _OwnedWebUIProcess:
         try:
             if self._proc.poll() is None:
                 self._proc.kill()
-        except Exception:
+        except BaseException:
             self._retain()
         if not tree_ok:
             self._retain()

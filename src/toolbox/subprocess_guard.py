@@ -25,6 +25,7 @@ from .process_tree import (assign_job, close_job, create_kill_job,
 
 _BLOCKED = threading.Event()
 _RETAINED = []
+_PENDING = []
 
 
 class ProcessError(RuntimeError):
@@ -189,6 +190,7 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, stdin_file=None, captur
     total = 0
     tree_stopped = False
     cleanup_ok = True
+    spawn_owner = None
 
     def stop_owned_tree():
         nonlocal tree_stopped
@@ -224,7 +226,7 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, stdin_file=None, captur
                         break
                     except queue.Full:
                         continue
-        except Exception:
+        except BaseException:
             if not stopped.is_set():
                 failures.append("pipe")
 
@@ -232,7 +234,7 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, stdin_file=None, captur
         try:
             proc.stdin.write(payload)
             proc.stdin.close()
-        except Exception:
+        except BaseException:
             if not stopped.is_set():
                 failures.append("pipe")
 
@@ -261,8 +263,13 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, stdin_file=None, captur
             kwargs["creationflags"] = creationflags | 0x08000000 | 4
         else:
             kwargs["start_new_session"] = True
+        spawn_owner = {"job": job, "proc": None, "threads": threads,
+                       "returned": False}
+        _PENDING.append(spawn_owner)
         try:
             proc = subprocess.Popen(args, **kwargs)
+            spawn_owner["proc"] = proc
+            spawn_owner["returned"] = True
         except OSError:
             raise ProcessError("start") from None
         if os.name == "nt":
@@ -277,12 +284,12 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, stdin_file=None, captur
             pipe = getattr(proc, name)
             if pipe is not None:
                 thread = threading.Thread(target=read_pipe, args=(pipe, name), daemon=True)
-                thread.start()
                 threads.append(thread)
+                thread.start()
         if payload is not None:
             thread = threading.Thread(target=write_input, daemon=True)
-            thread.start()
             threads.append(thread)
+            thread.start()
         while True:
             if cancel is not None and cancel():
                 raise ProcessError("cancelled")
@@ -315,8 +322,10 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, stdin_file=None, captur
             raise ProcessError("exit")
     finally:
         stopped.set()
+        if spawn_owner is not None and not spawn_owner["returned"]:
+            cleanup_ok = False
         try:
-            cleanup_ok = stop_owned_tree()
+            cleanup_ok = stop_owned_tree() and cleanup_ok
         except BaseException:
             cleanup_ok = False
         if proc is not None:
@@ -358,8 +367,13 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, stdin_file=None, captur
             except BaseException:
                 cleanup_ok = False
         if not cleanup_ok:
-            _RETAINED.append((job, proc, tuple(threads)))
+            owner = spawn_owner if spawn_owner is not None else {}
+            owner.update(job=job, proc=proc, threads=tuple(threads))
+            _RETAINED.append(owner)
             _BLOCKED.set()
+        if spawn_owner is not None:
+            _PENDING[:] = [item for item in _PENDING if item is not spawn_owner]
+        if not cleanup_ok:
             raise ProcessError("cleanup") from None
     output = {name: (bytes(data).decode(encoding, errors) if text else bytes(data))
               for name, data in buffers.items()}

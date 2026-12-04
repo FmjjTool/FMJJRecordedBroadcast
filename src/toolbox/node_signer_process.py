@@ -109,7 +109,7 @@ def _signing_pins(node):
             for pin in reversed(pins):
                 try:
                     closed = pin.close()
-                except Exception:
+                except BaseException:
                     closed = False
                 if not closed:
                     _retain(pins)
