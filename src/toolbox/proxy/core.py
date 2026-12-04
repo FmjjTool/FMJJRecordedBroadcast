@@ -410,14 +410,12 @@ class MihomoCore:
             runtime, group = self._build_runtime(cfg)
             self._runtime = runtime
             try:
-                child_env = {key: value for key, value in os.environ.items()
-                             if key.upper() in process.CHILD_ENV_KEYS}
                 # Preparation can take time. The process boundary additionally
                 # pins the image/ancestors and rehashes under native locks.
                 core = self._require_core(core)
                 proc, job = process.start(
                     [str(core), "-d", str(settings.proxy_dir()), "-f", str(runtime)],
-                    env=child_env, cwd=str(settings.proxy_dir()),
+                    cwd=str(settings.proxy_dir()),
                 )
             except BaseException as exc:
                 self._close_log()

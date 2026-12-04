@@ -13,10 +13,7 @@ import subprocess
 import sys
 
 from toolbox import process_tree
-from . import install, launch_guard, settings, snapshot
-
-CHILD_ENV_KEYS = frozenset({"SYSTEMROOT", "WINDIR", "TEMP", "TMP", "LOCALAPPDATA",
-                            "APPDATA", "USERPROFILE", "PROGRAMDATA", "COMSPEC", "PATHEXT"})
+from . import install, launch_environment, launch_guard, settings, snapshot
 
 
 class ProcessError(RuntimeError):
@@ -109,13 +106,14 @@ def _spawn_owned(argv, *, cwd, env):
 
 
 def _launch_inputs(argv, cwd, env):
-    if (type(argv) is not list or len(argv) != 5 or type(env) is not dict
-            or len(env) > len(CHILD_ENV_KEYS)
+    if (type(argv) is not list or len(argv) != 5
+            or not (env is None or type(env) is dict and not env)
             or any(type(arg) is not str or not arg or "\x00" in arg for arg in argv)):
         raise ProcessError("代理启动参数未通过安全校验，已停止操作")
     # Take owned snapshots before validation; caller mutation cannot change the
-    # executable, flags or environment between this check and CreateProcess.
-    argv, env = list(argv), dict(env)
+    # executable or flags between this check and CreateProcess. Environment
+    # values are derived independently below; legacy empty env is accepted.
+    argv = list(argv)
     target = launch_guard.local_path(argv[0])
     directory = launch_guard.local_path(os.fspath(cwd))
     data_dir = launch_guard.local_path(argv[2])
@@ -128,19 +126,11 @@ def _launch_inputs(argv, cwd, env):
         snapshot.require(runtime)
     except snapshot.SnapshotError:
         raise ProcessError("代理运行快照未通过保护校验，已停止操作") from None
-    normalized = {}
-    for key, value in env.items():
-        if (type(key) is not str or key.upper() not in CHILD_ENV_KEYS
-                or key.upper() in normalized or type(value) is not str
-                or len(value) > 32767 or any(ord(char) < 32 or ord(char) == 127 for char in value)):
-            raise ProcessError("代理子任务环境未通过安全校验，已停止操作")
-        normalized[key.upper()] = value
-    if sum(len(key) + len(value) + 2 for key, value in normalized.items()) > 32766:
-        raise ProcessError("代理子任务环境超过上限，已停止操作")
-    return [str(target), "-d", str(directory), "-f", str(runtime)], str(directory), normalized
+    environment = launch_environment.child_environment()
+    return [str(target), "-d", str(directory), "-f", str(runtime)], str(directory), environment
 
 
-def start(argv, *, cwd, env):
+def start(argv, *, cwd, env=None):
     """The only production launch boundary: pin, verify, create, bind, resume."""
     proc = job = None
     try:
