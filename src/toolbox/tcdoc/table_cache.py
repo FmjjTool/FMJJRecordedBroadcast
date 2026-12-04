@@ -190,7 +190,7 @@ def validate_view(operation, selector, options, value):
     return value
 
 
-def _files(path):
+def _files(path, *, allow_wal=False):
     result = []
     for suffix in ('', '-wal', '-shm', '-journal'):
         _local().active_operation().step()
@@ -200,11 +200,19 @@ def _files(path):
         except FileNotFoundError:
             result.append(None)
             continue
-        if suffix and info.st_size:
+        if suffix and info.st_size and (not allow_wal or suffix == '-journal'):
             _reject('busy')
         result.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
     return tuple(result)
 
+
+def _same_database(before, after):
+    # SQLite owns the read transaction, including committed WAL pages.
+    # Retain file identity checks without rejecting a concurrent WAL commit.
+    old, new = before[0], after[0]
+    if old is None or not old[2]:
+        return before == after
+    return new is not None and old[:2] == new[:2]
 
 def _schema(conn):
     from . import tables, storage_guard as guard
@@ -393,12 +401,12 @@ def local_view(operation, selector, options):
     if local.current_document()['key'] != doc_key:
         _reject('input')
     path = local.current_root() / 'tables.db'
-    before = _files(path)
+    before = _files(path, allow_wal=True)
     try:
         empty_digest = hashlib.sha256(json.dumps(['selected',doc_key],ensure_ascii=True,separators=(',',':')).encode('ascii') + b'\n').hexdigest()
         snapshot = dict(cache_stamp=empty_digest,sheets=[],by_tab={},changes=[],images={})
         if before[0] is not None and before[0][2]:
-            with closing(sqlite3.connect(path.as_uri()+'?mode=ro&immutable=1',uri=True,timeout=.1)) as conn:
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=.1)) as conn:
                 conn.set_progress_handler(lambda: (op.check(),0)[1],1000)
                 if hasattr(conn,'setlimit'):
                     conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH,MAX_JSON_BYTES+65536)
@@ -410,7 +418,7 @@ def local_view(operation, selector, options):
                 if populated:
                     snapshot = _snapshot(conn,doc_key,images,capture)
                 op.check()
-        if before != _files(path):
+        if not _same_database(before, _files(path, allow_wal=True)):
             _reject('changed')
         stamp = snapshot['cache_stamp']
         if options.get('expected_stamp') and options['expected_stamp'] != stamp:

@@ -205,10 +205,10 @@ def local_view(options, *, settings):
     try:
         docs,selected,maps,prefs = _configuration(settings,operation)
         path = access.current_root()/'tables.db'
-        before = table_cache._files(path)
+        before = table_cache._files(path, allow_wal=True)
         sheets = {}
         if before[0] is not None and before[0][2]:
-            with closing(sqlite3.connect(path.as_uri()+'?mode=ro&immutable=1',uri=True,timeout=.1)) as conn:
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True,timeout=.1)) as conn:
                 conn.set_progress_handler(lambda:(operation.check(),0)[1],1000)
                 if hasattr(conn,'setlimit'):
                     conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH,MAX_JSON_BYTES+65536)
@@ -220,7 +220,7 @@ def local_view(options, *, settings):
                 if populated:
                     sheets = _sheets(conn,dict.fromkeys(doc['key'] for doc in docs),operation)
                 operation.check()
-        if before != table_cache._files(path):
+        if not table_cache._same_database(before, table_cache._files(path, allow_wal=True)):
             _reject('changed')
         targets = []
         for doc in docs:

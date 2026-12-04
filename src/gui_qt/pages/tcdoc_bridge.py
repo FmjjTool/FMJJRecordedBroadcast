@@ -841,7 +841,7 @@ class TcDocBridgePanel(QWidget):
         self.field_map_action = QAction("用当前候选打开通用校对…", self)
         self.field_map_action.setToolTip(
             "只带当前候选字段进入通用校对，结果交到「表格校对结果」；"
-            "业务记录及图片上传请用「选择记录并校对…」。")
+            "业务记录及图片上传请用「选择记录并上传…」。")
         self.field_map_action.triggered.connect(lambda _checked=False: self._open_field_map())
 
         # 低频配置与维护入口统一收在「更多操作」，不改变各自行为。
@@ -883,11 +883,11 @@ class TcDocBridgePanel(QWidget):
         self.more_menu.addAction(self.api_write_action)
         self.more_btn.setMenu(self.more_menu)
 
-        self.upload_btn = QPushButton("选择记录并校对…")
+        self.upload_btn = QPushButton("选择记录并上传…")
         self.upload_btn.setProperty("variant", "primary")
         self.upload_btn.setToolTip(
-            "将勾选的官方动态或直播记录送入独立校对窗口；"
-            "核对最终值并实时比对后确认写入。其它目标仅供本地预览与复制。")
+            "选择官方动态或直播记录，准备本次附件并确认上传；"
+            "其它目标仅供本地预览与复制。")
         self.upload_btn.setEnabled(False)
         self.upload_btn.clicked.connect(self._open_upload)
         row2.addStretch(1)
@@ -1007,7 +1007,7 @@ class TcDocBridgePanel(QWidget):
 
         bottom = QHBoxLayout()
         bottom.setSpacing(8)
-        self.status = _StatusLabel("选中行可复制；候选经独立校对后，返回中间层确认写入。")
+        self.status = _StatusLabel("选中行可复制；点击「选择记录并上传…」选择记录并确认上传。")
         self.status.setStyleSheet("color: #888;")
         bottom.addWidget(self.status, 1)
         self.copy_images_btn = QPushButton("复制全部图片")
@@ -1692,7 +1692,7 @@ class TcDocBridgePanel(QWidget):
                 return
             if result.get("ok"):
                 self.status.setText(
-                    f"上传校验已刷新（{result.get('ts')}），可继续校对并确认写入")
+                    f"上传校验已刷新（{result.get('ts')}），可选择记录并确认上传")
                 self._maybe_run_pending_compare()
                 return
             detail = "\n".join(

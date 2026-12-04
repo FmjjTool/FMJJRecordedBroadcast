@@ -745,20 +745,27 @@ def _resolve(doc_key, operation):
     operation.check()
     try:
         before = path.stat()
+    except FileNotFoundError:
+        data = {}
+    else:
         if before.st_size > MAX_SETTINGS_BYTES:
             _reject("resources")
-        with path.open("rb") as stream:
-            raw = stream.read(MAX_SETTINGS_BYTES + 1)
+        try:
+            with path.open("rb") as stream:
+                raw = stream.read(MAX_SETTINGS_BYTES + 1)
+        except FileNotFoundError:
+            _reject("changed")
         operation.check()
         if len(raw) > MAX_SETTINGS_BYTES:
             _reject("resources")
-        after = path.stat()
+        try:
+            after = path.stat()
+        except FileNotFoundError:
+            _reject("changed")
         if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
                 after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
             _reject("changed")
         data = config_json(raw)
-    except FileNotFoundError:
-        data = {}
     if type(data) is not dict:
         _reject("input")
     selected = []
