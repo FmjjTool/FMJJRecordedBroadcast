@@ -1558,7 +1558,7 @@ def new_choice_options(records: list[dict], fields: list[dict],
                 continue
             if any(o.get("text") == value and o.get("id") for o in field_options(field)):
                 continue
-            bucket = out.setdefault(name, [])
+            bucket = out.setdefault(target, [])
             if value not in bucket:
                 bucket.append(value)
     return out
@@ -1803,13 +1803,13 @@ def append_candidates(records: list[dict], live: dict, doc_key="",
 @_serialized_write
 def run(client, records, *, apply=False, available_only=False, verify_each=True,
         emit=lambda event: None, profile="posts", allow_new_options=False,
-        source="上传"):
+        source="上传", approved_options=None):
     """预览并导入记录。
 
     verify_each=True（命令行默认）逐条新增后立刻读回，异常即停；
     界面批量上传传 False：整批新增完只读回一次，避免每条都翻完整张表。
     profile="songs" 仅用于完整歌曲：按歌曲名去重，只新增。
-    allow_new_options=True 时，下拉列里没有的名字按「快速添加」新建选项（需用户当次确认）。
+    新增下拉选项须通过 approved_options 精确批准；旧布尔参数本身不授予新增权限。
     source 只用于推送历史（批量上传 / 单行上传等）。
     """
     if available_only and (client.doc_key, client.tab_id) != TEST_TARGET:
@@ -1823,7 +1823,7 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
         plans = [(record, *make_candidate_plan(record, fields, profile, doc_key, tab_id))
                  for record in records]
     else:
-        plans = [(record, *make_plan(record, fields, available_only, allow_new_options,
+        plans = [(record, *make_plan(record, fields, available_only, bool(apply) or allow_new_options,
                                      doc_key, tab_id))
                  for record in records]
     comment_field = None
@@ -1870,6 +1870,16 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
 
     writing = [(record, values, kinds) for record, values, kinds, _ in plans
                if operation(record) != "skip"]
+    if profile == "posts":
+        needed = new_choice_options([record for record, _, _ in writing], fields, doc_key, tab_id)
+        approved = approved_options if approved_options is not None else {}
+        if (type(approved) is not dict
+                or any(type(title) is not str or type(names) is not list
+                       or any(type(name) is not str for name in names)
+                       or len(names) != len(set(names)) for title, names in approved.items())
+                or {title: sorted(names) for title, names in approved.items()}
+                   != {title: sorted(names) for title, names in needed.items()}):
+            raise ImportErrorDetail("本批新增下拉选项与已确认内容不一致，请重新确认后上传")
     if writing:
         data_protection.validate_batch_count(len(writing))
         for record, values, kinds in writing:

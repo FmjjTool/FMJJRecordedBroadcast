@@ -6,6 +6,19 @@ import os
 import re
 import time
 
+class DownloadCancelled(Exception):
+    """下载过程中收到取消请求。"""
+
+
+def _cancel_requested(cancel_event) -> bool:
+    if cancel_event is None:
+        return False
+    try:
+        return bool(cancel_event.is_set())
+    except Exception:
+        # A broken cancellation predicate must fail closed.
+        return True
+
 
 def download_item_images(item: dict, *, pics: list, lives: list, cover: str,
                          base_dir: str, threads: int = 4,
@@ -82,18 +95,24 @@ def download_item_media(item: dict, resolved: dict, *, base_dir: str,
     cover = (info.cover_url or "").strip()
     if (cover and (result.get("videos") or result.get("skipped"))
             and not result.get("cancelled")):
-        cpath = save_video_cover(info, base_dir)
+        try:
+            cpath = save_video_cover(info, base_dir, cancel_event=cancel_event)
+        except DownloadCancelled:
+            result["cancelled"] = True
+            return result
         if cpath:
             result["covers"] = result.get("covers", 0) + 1
             result.setdefault("paths", []).append((cpath, "封面"))
     return result
 
 
-def save_video_cover(info, base_dir: str):
+def save_video_cover(info, base_dir: str, *, cancel_event=None):
     """按 download_media 同名规则保存封面，返回封面路径；失败/无封面返回 None。"""
     cover = (getattr(info, "cover_url", "") or "").strip()
     if not cover:
         return None
+    if _cancel_requested(cancel_event):
+        raise DownloadCancelled("下载任务已取消")
     try:
         from media_downloader import (
             _sanitize_filename, _PLATFORM_CN, MEDIA_DIR_SUFFIX, _url_path,
@@ -131,7 +150,15 @@ def save_video_cover(info, base_dir: str):
             if domain in cover:
                 headers["Referer"] = referer
                 break
-        cpath, ok = _download_one(cover, cpath, headers)
+        cpath, ok = _download_one(
+            cover, cpath, headers,
+            cancel_check=(cancel_event.is_set if cancel_event is not None else None))
+        if _cancel_requested(cancel_event):
+            raise DownloadCancelled("下载任务已取消")
         return cpath if ok and os.path.exists(cpath) else None
+    except DownloadCancelled:
+        raise
     except Exception:
+        if _cancel_requested(cancel_event):
+            raise DownloadCancelled("下载任务已取消") from None
         return None

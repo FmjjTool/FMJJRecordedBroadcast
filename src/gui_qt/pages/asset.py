@@ -3457,8 +3457,14 @@ class AssetPage(BasePage):
             dl_btn.setEnabled(False)
             dl_btn.setToolTip("已标记不可下载（纯文本无媒体），右键行可解除限制")
         actions.addWidget(dl_btn)
-        actions.addWidget(_asset_action("删除", lambda _=False, e=it: self._delete_item(e),
-                                        danger=True, tip="选择要删除的关联文件"))
+        secondary_actions = QHBoxLayout()
+        secondary_actions.setSpacing(12)
+        secondary_actions.addWidget(_asset_action(
+            "上传腾讯文档", lambda _=False, e=it: self._upload_item_to_tcdoc(e),
+            tip="将该条目上传到官方动态并读回校验"))
+        secondary_actions.addWidget(_asset_action("删除", lambda _=False, e=it: self._delete_item(e),
+                                                  danger=True, tip="选择要删除的关联文件"))
+        actions.addLayout(secondary_actions)
         h.addLayout(actions)
         return row
 
@@ -3540,58 +3546,76 @@ class AssetPage(BasePage):
         menu.exec(global_pos)
 
     def _upload_item_to_tcdoc(self, it):
-        """准备单条候选并打开校对；本入口不执行云端写入。"""
+        """单条直传官方动态；仅新下拉选项需要本次明确确认。"""
+        from toolbox import sync_refresh
         from toolbox.tcdoc import single_upload
-
         if getattr(self, "_tcdoc_preparing", False):
-            self.app.toast("正在准备校对，请等待读取完成", "info")
+            self.app.toast("正在上传，请等待本次任务结束", "info")
             return
         self._tcdoc_preparing = True
-        cancelled = threading.Event()
         entry = dict(it or {})
-        target = {"doc_key": single_upload.OFFICIAL_DOC,
-                  "doc_name": "封茗囧菌数据汇总库",
-                  "tab_id": single_upload.OFFICIAL_POSTS_TAB, "tab_name": "官方动态"}
-        dialog = QProgressDialog("正在准备单条校对…", "取消", 0, 0, self)
-        dialog.setWindowTitle("准备校对")
-        dialog.setWindowModality(Qt.NonModal)
+        bypass = sync_refresh.bypass_enabled()
+        dialog = QProgressDialog("正在准备上传…" if bypass else "正在刷新并准备上传…", "", 0, 0, self)
+        dialog.setWindowTitle("上传到腾讯文档")
+        dialog.setCancelButton(None)
+        dialog.setWindowModality(Qt.WindowModal)
         dialog.setMinimumDuration(0)
-        dialog.canceled.connect(cancelled.set)
         dialog.show()
 
         def emit(event):
             phase = event.get("phase")
-            text = {"fields": "正在只读核对云端字段…",
-                    "comment_prepare": "正在准备本地评论区图片…"}.get(phase)
-            if text and not cancelled.is_set():
-                common.post_to_main(dialog.setLabelText, text)
+            if phase == "refresh_status":
+                common.post_to_main(dialog.setLabelText, str(event.get("text") or ""))
+            elif phase == "image_uploaded":
+                common.post_to_main(dialog.setLabelText, "正在上传图片…")
+            elif phase == "record_created":
+                common.post_to_main(dialog.setLabelText, "已写入，正在读回校验…")
 
-        def work():
-            return single_upload.prepare_request(
-                entry, target, cancel=cancelled.is_set, emit=emit)
+        def prepare():
+            return single_upload.prepare_direct(entry, doc_key=single_upload.OFFICIAL_DOC,
+                tab_id=single_upload.OFFICIAL_POSTS_TAB, refresh=not bypass, emit=emit)
 
-        def done(request, err):
+        def done(receipt, err):
             self._tcdoc_preparing = False
-            was_cancelled = cancelled.is_set()
             dialog.close()
-            if was_cancelled:
-                self.app.toast("已取消校对准备", "info")
-                return
             if err:
-                QMessageBox.warning(self, "校对准备失败", f"读取未完成：{err}\n请检查来源后重试。")
+                QMessageBox.warning(self, "上传未完成", str(err))
                 return
-            ensure_page = getattr(self.app, "_ensure_page", None)
-            page = ensure_page("tcdoc") if callable(ensure_page) else None
-            opener = getattr(page, "open_business_proofread", None)
-            if not callable(opener):
-                QMessageBox.warning(self, "无法打开校对", "腾讯文档校对入口不可用，请刷新页面后重试。")
+            added = (receipt or {}).get("added") or []
+            failed = [item for item in added if not item.get("verified")]
+            if failed:
+                QMessageBox.warning(self, "读回未通过", "本次已提交，但读回校验未通过，请核对云端记录。")
                 return
-            opener(request)
+            if added:
+                self.app.toast("单条上传完成，读回校验通过", "success")
+            elif (receipt or {}).get("skipped"):
+                self.app.toast("该作品已存在，已跳过", "info")
+            else:
+                self.app.toast("本次没有新增记录", "info")
 
-        thread = run_bg(work, done, owner=self)
-        if thread is None:
-            self._tcdoc_preparing = False
-            dialog.close()
+        def prepared(result, err):
+            if err:
+                done(None, err)
+                return
+            approved = result.get("new_options") or {}
+            if approved:
+                details = "\n".join(f"{title}：{'、'.join(names)}" for title, names in approved.items())
+                if QMessageBox.question(self, "确认新增下拉选项",
+                        f"仅为本条记录新增以下选项：\n{details}\n\n是否同意并上传？",
+                        QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
+                    self._tcdoc_preparing = False
+                    dialog.close()
+                    return
+            dialog.setLabelText("正在上传并读回校验…")
+            def work():
+                return single_upload.upload_entry(entry, doc_key=single_upload.OFFICIAL_DOC,
+                    tab_id=single_upload.OFFICIAL_POSTS_TAB, refresh=False, emit=emit,
+                    approved_options=approved)
+            if run_bg(work, done, owner=self) is None:
+                done(None, "上传任务未启动，请重试")
+
+        if run_bg(prepare, prepared, owner=self) is None:
+            done(None, "上传准备任务未启动，请重试")
 
     def _set_no_dl_manual(self, key):
         """用户手动标记某条目不可下载（持久化 + 行级刷新）。"""

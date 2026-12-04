@@ -287,33 +287,13 @@ class KuaishouParser(PlatformBase):
             try:
                 ctx = browser.new_context(user_agent=UA,
                                           viewport={"width": 1280, "height": 900},
-                                          locale="zh-CN", service_workers="block")
+                                          locale="zh-CN")
                 ck = _get_cookie()
                 for pair in ck.split(";"):
                     n, eq, v = pair.strip().partition("=")
                     if n and eq:
                         ctx.add_cookies([{"name": n, "value": v,
                                           "domain": ".kuaishou.com", "path": "/"}])
-                def guard_document_route(route):
-                    request = route.request
-                    if getattr(request, "resource_type", "") == "document":
-                        try:
-                            html = fetch_html(
-                                "kuaishou", request.url, cookie=ck, user_agent=UA,
-                                guest_cookie=_GUEST_COOKIE if not ck else "")
-                            route.fulfill(status=200,
-                                          content_type="text/html; charset=utf-8",
-                                          body=html)
-                        except Exception:
-                            route.abort()
-                        return
-                    route.continue_()
-
-                # 路由回调不能保证在 HTTP 重定向链中逐跳重新执行；
-                # document 仅使用不跟随重定向的受控传输，再交浏览器渲染。
-                # context 路由也覆盖 popup 首次导航，禁用 service worker
-                # 防止 document 绕过该执行边界。
-                ctx.route("**/*", guard_document_route)
                 page = ctx.new_page()
                 page.on("response", on_response)
                 try:

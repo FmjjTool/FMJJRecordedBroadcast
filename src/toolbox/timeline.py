@@ -15,12 +15,9 @@ from __future__ import annotations
 
 import json
 import os
-import ntpath
-import threading
 import time
 from datetime import datetime
 from typing import Optional
-from .recording_sidecar_output import SidecarFile, SidecarOutputError
 
 SUFFIX = "_时间轴.json"
 VERSION = 1
@@ -47,22 +44,20 @@ def load(video_path) -> Optional[dict]:
     return data
 
 
-class TimelineRecorder:
-    """One held-owner derived JSON, schema 1; old files are never overwritten.
+def _atomic_json(path, data):
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
 
-    Updates flush the same owned handle. A crash/IO failure can leave partial
-    JSON, which readers already ignore; this is not an atomic durability claim.
-    """
+
+class TimelineRecorder:
+    """一场录制的锚点写入器；每次 add_anchor 立即落盘（崩溃也不丢）。"""
 
     def __init__(self, video_path, *, platform="", room="", base=""):
         self.video_path = os.path.abspath(str(video_path))
         self.json_path = path_for(self.video_path)
-        self.error = ""
-        self.cleanup_ok = True
-        self._sink = None
-        self._closed = self._failed = False
-        self._lock = threading.RLock()
-        self._anchor_count = 0
         self.data = {
             "version": VERSION,
             "platform": platform,
@@ -78,57 +73,21 @@ class TimelineRecorder:
         for item in self.data["files"]:
             if os.path.normcase(item["file"]) == os.path.normcase(path):
                 return item
-        if len(self.data["files"]) >= 4096:
-            raise SidecarOutputError()
         item = {"file": path, "anchors": []}
         self.data["files"].append(item)
         return item
 
     def add_anchor(self, file_path, wall_ms, pts_ms=0):
-        with self._lock:
-            try:
-                if (self._closed or self._failed or self._anchor_count >= 100000
-                        or type(wall_ms) is not int or not 0 <= wall_ms < 2 ** 63
-                        or type(pts_ms) is not int or not 0 <= pts_ms < 2 ** 53
-                        or ntpath.normcase(ntpath.dirname(os.path.abspath(str(file_path))))
-                        != ntpath.normcase(ntpath.dirname(self.video_path))):
-                    raise SidecarOutputError()
-                entry = self._entry(file_path)
-                entry["anchors"].append({"pts_ms": pts_ms, "wall_ms": wall_ms})
-                entry["anchors"].sort(key=lambda a: a["pts_ms"])
-                self._anchor_count += 1
-                return self.save()
-            except Exception:
-                return self._fail()
-
-    def _fail(self):
-        self.error = "录制时间轴保存失败（不影响视频录制）"
-        self._failed = True
-        if self._sink is not None:
-            self.cleanup_ok = self._sink.close() and self.cleanup_ok
-        return False
+        entry = self._entry(file_path)
+        entry["anchors"].append({"pts_ms": int(pts_ms), "wall_ms": int(wall_ms)})
+        entry["anchors"].sort(key=lambda a: a["pts_ms"])
+        self.save()
 
     def save(self):
-        with self._lock:
-            try:
-                if self._closed or self._failed:
-                    raise SidecarOutputError()
-                data = json.dumps(self.data, ensure_ascii=False, indent=1, allow_nan=False).encode("utf-8")
-                if len(data) > 16 * 1024 ** 2:
-                    raise SidecarOutputError()
-                if self._sink is None:
-                    self._sink = SidecarFile(self.json_path, max_file_bytes=16 * 1024 ** 2).open()
-                self._sink.replace(data)
-                return True
-            except Exception:
-                return self._fail()
-
-    def close(self):
-        with self._lock:
-            self._closed = True
-            if self._sink is not None:
-                self.cleanup_ok = self._sink.close() and self.cleanup_ok
-            return self.cleanup_ok
+        try:
+            _atomic_json(self.json_path, self.data)
+        except OSError:
+            pass       # 时间轴写失败绝不影响录制
 
 
 # ---------- 换算 ----------

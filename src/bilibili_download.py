@@ -288,11 +288,11 @@ def download_bilibili_video(
             # 输出暂存在同一目录；合并/收尾失败不能截断此前已完成的结果。
             fd, merged_tmp = tempfile.mkstemp(prefix=".bili-merge-", suffix=".mp4", dir=user_dir)
             os.close(fd)
-            # DASH 输入限定为 MP4 分片，不把伪装的播放列表交给自动探测器。
+            # 恢复原下载链的 FFmpeg 输入自动识别；保留取消与临时输出收尾。
             cmd = [find_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-                   "-f", "mov", "-i", video_tmp]
+                   "-i", video_tmp]
             if audio and os.path.exists(audio_tmp):
-                cmd.extend(["-f", "mov", "-i", audio_tmp])
+                cmd.extend(["-i", audio_tmp])
             cmd.extend(["-c", "copy", merged_tmp])
             run_media(cmd, timeout=1800, max_output_bytes=1024 * 1024,
                       check=True, cancel=cancel_check)

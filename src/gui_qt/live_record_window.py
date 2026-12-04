@@ -1012,18 +1012,11 @@ class PlatformPane(QWidget):
         if not items:
             self.win.toast("请先选择主播", "warning")
             return
-        manager = self.manager
-        intents = []
-        for a in items:
-            intent = manager.prepare_manual_start(a)
-            if intent is not None:
-                intents.append((a, *intent))
-        if not intents:
-            return
 
         def work():
-            for a, epoch, serial in intents:
-                manager.start_record(a, _intent_epoch=epoch, _intent_serial=serial)
+            for a in items:
+                a._want_record = True
+                self.manager.start_record(a)
 
         self._run_bg(work)
 

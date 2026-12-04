@@ -1,10 +1,11 @@
-"""资产页单条作品的校对准备；实际写入只由校对交接后的中间层执行。"""
+"""资产页单条作品直传与独立校对兼容入口。"""
 
 from __future__ import annotations
 
 import re
 from pathlib import Path
 
+from toolbox import sync_refresh
 from toolbox.tcdoc import bridge
 from toolbox.tcdoc import import_pending as pending
 from toolbox.tcdoc.import_local import (
@@ -157,7 +158,37 @@ def prepare_request(entry: dict, target: dict, *, cancel=None,
                                    source="资产页单条上传", fields=fields, cancel=cancel)
 
 
+def prepare_direct(entry: dict, *, doc_key: str, tab_id: str, refresh: bool = True,
+                   emit=lambda _event: None) -> dict:
+    """只读准备直传记录；需要新增的选项由调用界面逐项确认。"""
+    validate_target(doc_key, tab_id)
+    if refresh:
+        emit({"phase": "refresh"})
+        state = sync_refresh.run(on_status=lambda text: emit({"phase": "refresh_status", "text": text}))
+        if not state.get("ok"):
+            raise ImportErrorDetail("同步前刷新未完成，本次未上传；请检查刷新结果后重试")
+    records = prepare_entry(entry, doc_key, tab_id)
+    client = LocalImportClient(ManagedAuth(_read_cookie), doc_key, tab_id)
+    client.connect()
+    fields = client.get_fields()
+    for record in records:
+        pending.make_plan(record, fields, allow_new_options=True, doc_key=doc_key, tab_id=tab_id)
+        pending.prepare_comment_images(record)
+    return {"records": records,
+            "new_options": pending.new_choice_options(records, fields, doc_key, tab_id)}
+
+
 def upload_entry(entry: dict, *, doc_key: str, tab_id: str, refresh: bool = True,
-                 emit=lambda _event: None, allow_new_options: bool = False) -> dict:
-    """保留旧调用签名；禁止跳过校对直接写入。"""
-    raise ImportErrorDetail("请先在校对窗口生成并确认结果，再由中间层写入")
+                 emit=lambda _event: None, allow_new_options: bool = False,
+                 approved_options=None) -> dict:
+    """单条直传；精确校验新增选项，写入后必须读回。"""
+    prepared = prepare_direct(entry, doc_key=doc_key, tab_id=tab_id, refresh=refresh, emit=emit)
+    client = LocalImportClient(ManagedAuth(_read_cookie), doc_key, tab_id)
+    client.connect()
+    receipt = pending.run(client, prepared["records"], apply=True, available_only=False,
+                          verify_each=True, emit=emit, profile="posts",
+                          allow_new_options=allow_new_options,
+                          approved_options=approved_options, source="资产页单条上传")
+    if receipt.get("added"):
+        sync_refresh.invalidate("单条上传完成")
+    return receipt

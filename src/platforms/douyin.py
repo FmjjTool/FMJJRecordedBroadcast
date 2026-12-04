@@ -574,7 +574,7 @@ class DouyinParser(PlatformBase):
         if _stopped():
             return _partial_result()
         try:
-            from playwright.sync_api import sync_playwright  # noqa: F401
+            from playwright.sync_api import sync_playwright
         except Exception as exc:
             print(f"[抖音] Playwright 不可用（{type(exc).__name__}）")
             _check_identity()
@@ -789,7 +789,16 @@ class DouyinParser(PlatformBase):
         revealed = 0
         first_timeline = threading.Event()
         login_state = "unknown"
+        login_identity = None
+        login_problem = "登录状态尚未确认"
         timeline_failed = False
+        timeline_problem = "作品响应尚未确认"
+        failure_reason = ""
+        self_probed = False
+        self_probe_inflight = False
+        phase = 0
+        request_phases = {}
+        request_tracking = False
         seen_ids = set()
 
         def _reveal(raw_items):
@@ -816,8 +825,132 @@ class DouyinParser(PlatformBase):
             except Exception:
                 pass
 
+        def _consume_response(is_self, status, data):
+            nonlocal login_state, login_identity, login_problem
+            nonlocal timeline_failed, timeline_problem, failure_reason
+            if failure_reason:
+                return
+            if type(status) is not int or status != 200:
+                if status in (401, 403, 429):
+                    failure_reason = ("登录状态已失效" if status == 401
+                                      else "平台暂时限制了请求")
+                    return
+                if type(status) is not int or not (status == 408 or 500 <= status <= 599):
+                    failure_reason = "平台响应状态不兼容"
+                    return
+                if is_self:
+                    login_state = "unknown"
+                    login_problem = "登录校验响应暂未完成"
+                else:
+                    timeline_failed = True
+                    timeline_problem = "作品响应暂未完成"
+                return
+            valid = (type(data) is dict and type(data.get("status_code")) is int)
+            if valid and data["status_code"] != 0:
+                failure_reason = ("登录状态未获平台确认" if is_self
+                                  else "平台未接受作品请求")
+                return
+            if is_self:
+                user = data.get("user") if valid else None
+                identity = []
+                if type(user) is dict:
+                    uid = None
+                    for name in ("uid", "uid_str"):
+                        if name not in user:
+                            continue
+                        value = user[name]
+                        if type(value) is int:
+                            value = str(value)
+                        if (type(value) is not str or not re.fullmatch(r"[0-9]{1,30}", value)
+                                or int(value) == 0 or (uid is not None and uid != str(int(value)))):
+                            failure_reason = "登录身份字段不兼容"
+                            return
+                        uid = str(int(value))
+                    if uid is not None:
+                        identity.append(("uid", uid))
+                    if "sec_uid" in user:
+                        value = user["sec_uid"]
+                        if type(value) is not str or not re.fullmatch(r"[A-Za-z0-9._-]{1,256}", value):
+                            failure_reason = "登录身份字段不兼容"
+                            return
+                        identity.append(("sec_uid", value))
+                if not identity:
+                    login_state = "unknown"
+                    login_problem = "登录校验响应暂不完整"
+                    return
+                identity = tuple(identity)
+                if login_identity is not None and identity != login_identity:
+                    failure_reason = "登录身份发生变化"
+                    return
+                login_identity = identity
+                login_state = "ok"
+                login_problem = ""
+                return
+            if not valid or type(data.get("aweme_list")) is not list:
+                if cookie_str:
+                    timeline_failed = True
+                    timeline_problem = "作品响应暂不完整"
+                return
+            aweme_list = data["aweme_list"]
+            if len(aweme_list) > 200:
+                failure_reason = "作品响应超出范围"
+                return
+            new_raw = []
+            for a in aweme_list:
+                if type(a) is not dict:
+                    failure_reason = "作品字段不兼容"
+                    return
+                vid = a.get("aweme_id")
+                if type(vid) not in (str, int) or not re.fullmatch(r"[0-9]{1,30}", str(vid)):
+                    failure_reason = "作品标识不兼容"
+                    return
+                author = a.get("author")
+                if (type(author) is dict and author.get("sec_uid") not in (None, "")
+                        and author["sec_uid"] != sec_uid):
+                    failure_reason = "作品作者与目标不一致"
+                    return
+                new_raw.append(a)
+            # 失败响应的旧页面不能混入恢复后的作品证据。
+            if timeline_failed:
+                collected.clear()
+                seen_ids.clear()
+                first_timeline.clear()
+            timeline_failed = False
+            timeline_problem = ""
+            fresh_raw = []
+            for a in new_raw:
+                vid = str(a["aweme_id"])
+                if vid not in seen_ids:
+                    seen_ids.add(vid)
+                    collected.append(a)
+                    fresh_raw.append(a)
+            if fresh_raw:
+                first_timeline.set()
+                _reveal(fresh_raw)
+
+        def _track_request(request):
+            nonlocal request_tracking, failure_reason
+            try:
+                url = urlsplit(request.url)
+                if (url.scheme != "https" or url.hostname != "www.douyin.com"
+                        or url.port not in (None, 443) or url.username is not None
+                        or url.password is not None or url.fragment
+                        or url.path not in ("/aweme/v1/web/user/profile/self/",
+                                            "/aweme/v1/web/user/profile/self",
+                                            "/aweme/v1/web/aweme/post/",
+                                            "/aweme/v1/web/aweme/post",
+                                            "/aweme/post/", "/aweme/post")):
+                    return
+                request_tracking = True
+                if len(request_phases) >= 256:
+                    failure_reason = "页面请求数量超出范围"
+                    return
+                request_phases[id(request)] = (request, phase)
+            except Exception:
+                return
+
         def on_response(response):
-            nonlocal login_state, timeline_failed
+            nonlocal login_state, login_problem, timeline_failed, timeline_problem
             is_self = False
             is_timeline = False
             try:
@@ -841,61 +974,99 @@ class DouyinParser(PlatformBase):
                         url.query, keep_blank_values=True, max_num_fields=128
                 ).get("sec_user_id") != [sec_uid]:
                     return
-                if type(response.status) is not int or response.status != 200:
-                    if is_self:
-                        login_state = "unavailable"
-                    elif cookie_str:
-                        timeline_failed = True
+                request = getattr(response, "request", None)
+                if request_tracking and request is not None:
+                    owner = request_phases.pop(id(request), None)
+                    if owner is None or owner[0] is not request or owner[1] != phase:
+                        return
+                # 主动补验由有界流读取器处理，避免响应事件先无界调用 json()。
+                if is_self and self_probe_inflight:
+                    if response.status in (401, 403, 429):
+                        _consume_response(True, response.status, None)
                     return
-                data = response.json()
-                valid = (type(data) is dict and type(data.get("status_code")) is int
-                         and data["status_code"] == 0)
-                if is_self:
-                    if not valid or type(data.get("user")) is not dict:
-                        login_state = "unavailable"
-                    elif login_state != "unavailable":
-                        login_state = "ok"
-                    return
-                if not valid or type(data.get("aweme_list")) is not list:
-                    if cookie_str:
-                        timeline_failed = True
-                    return
-                aweme_list = data["aweme_list"]
-                if len(aweme_list) > 200:
-                    if cookie_str:
-                        timeline_failed = True
-                    return
-                new_raw = []
-                for a in aweme_list:
-                    if type(a) is not dict:
-                        if cookie_str:
-                            timeline_failed = True
-                        continue
-                    vid = a.get("aweme_id")
-                    if type(vid) not in (str, int) or not re.fullmatch(r"[0-9]{1,30}", str(vid)):
-                        if cookie_str:
-                            timeline_failed = True
-                        continue
-                    author = a.get("author")
-                    if (type(author) is dict and "sec_uid" in author
-                            and author["sec_uid"] != sec_uid):
-                        if cookie_str:
-                            timeline_failed = True
-                        continue
-                    if str(vid) not in seen_ids:
-                        seen_ids.add(str(vid))
-                        collected.append(a)
-                        new_raw.append(a)
-                if new_raw:
-                    first_timeline.set()
-                    _reveal(new_raw)
+                status = response.status
+                _consume_response(is_self, status, response.json() if status == 200 else None)
             except Exception:
                 if is_self:
-                    login_state = "unavailable"
+                    login_state = "unknown"
+                    login_problem = "登录校验响应暂未完成"
                 elif cookie_str and is_timeline:
                     timeline_failed = True
+                    timeline_problem = "作品响应暂未完成"
 
+        page.on("request", _track_request)
         page.on("response", on_response)
+
+        def _probe_self_once():
+            nonlocal self_probed, self_probe_inflight, login_problem
+            if (not cookie_str or self_probed or login_state != "unknown"
+                    or not collected or timeline_failed or failure_reason):
+                return
+            if stop_check is not None and stop_check():
+                return
+            self_probed = True
+            self_probe_inflight = True
+            # 复用当前页面的会话与平台脚本；不读取、刷新或保存管理器票据。
+            try:
+                evidence = page.evaluate("""async () => {
+                    if (location.origin !== 'https://www.douyin.com') return {error: 'origin'};
+                    const control = new AbortController();
+                    const timer = setTimeout(() => control.abort(), 10000);
+                    try {
+                        const response = await fetch('https://www.douyin.com/aweme/v1/web/user/profile/self/?device_platform=webapp&aid=6383&version_code=170808', {
+                            method: 'GET', credentials: 'same-origin', redirect: 'error',
+                            cache: 'no-store', signal: control.signal
+                        });
+                        if (response.status !== 200) {
+                            if (response.body) await response.body.cancel();
+                            return {status: response.status};
+                        }
+                        if (!response.body) return {error: 'response'};
+                        const reader = response.body.getReader();
+                        const decoder = new TextDecoder('utf-8', {fatal: true});
+                        let size = 0, text = '';
+                        try {
+                            while (true) {
+                                const part = await reader.read();
+                                if (part.done) break;
+                                size += part.value.byteLength;
+                                if (size > 262144) { await reader.cancel(); return {error: 'response'}; }
+                                text += decoder.decode(part.value, {stream: true});
+                            }
+                            text += decoder.decode();
+                        } finally { reader.releaseLock(); }
+                        const data = JSON.parse(text);
+                        if (!data || typeof data !== 'object' || Array.isArray(data)) return {error: 'response'};
+                        const user = data.user;
+                        const safe = {status_code: data.status_code};
+                        if (user && typeof user === 'object' && !Array.isArray(user)) {
+                            safe.user = {};
+                            for (const key of ['uid', 'uid_str', 'sec_uid']) {
+                                if (Object.prototype.hasOwnProperty.call(user, key)) safe.user[key] = user[key];
+                            }
+                        }
+                        return {status: response.status, data: safe};
+                    } catch (error) {
+                        return {error: error && error.name === 'AbortError' ? 'timeout' : 'network'};
+                    } finally { clearTimeout(timer); }
+                }""")
+                if stop_check is not None and stop_check():
+                    return
+                if type(evidence) is not dict or "error" in evidence:
+                    login_problem = ("登录校验超时" if type(evidence) is dict
+                                     and evidence.get("error") == "timeout"
+                                     else "登录校验响应暂未完成")
+                    return
+                _consume_response(True, evidence.get("status"), evidence.get("data"))
+            except Exception:
+                login_problem = "登录校验响应暂未完成"
+            finally:
+                self_probe_inflight = False
+
+        def _report_unconfirmed():
+            reason = (failure_reason or (login_problem if login_state != "ok" else "")
+                      or timeline_problem or "作品响应尚未确认")
+            _log(f"[抖音] {reason}，本次作品结果未发布")
 
         try:
             user_url = f"https://www.douyin.com/user/{sec_uid}"
@@ -921,38 +1092,48 @@ class DouyinParser(PlatformBase):
                 # 首个作品列表响应可能晚于 DOM 就绪，最多等 12s，
                 # 避免慢响应被后面的停滞检测误判成空结果
                 for _ in range(24):
-                    if cookie_str and (login_state == "unavailable" or timeline_failed):
+                    if cookie_str and failure_reason:
                         return
                     if ((collected or first_timeline.is_set())
-                            and (not cookie_str or login_state == "ok")):
+                            and (not cookie_str or (login_state == "ok" and not timeline_failed))):
                         return
                     if stop_check is not None and stop_check():
                         return
                     page.wait_for_timeout(500)
 
             _wait_first_timeline()
-            if cookie_str and (login_state == "unavailable" or timeline_failed):
-                _log("[抖音] 登录状态或作品响应无法确认，本次结果未发布")
+            _probe_self_once()
+            if cookie_str and failure_reason:
+                _report_unconfirmed()
                 return []
             if not collected:
                 # 只有 API 没数据时才解析页面 HTML（page.content 在大页面上开销明显）
                 _merge_html_items()
-            if collected:
+            ready = collected and (not cookie_str or (login_state == "ok" and not timeline_failed))
+            if ready:
                 _log(f"[抖音-Playwright] 首屏获取到 {len(collected)} 条")
-            elif not first_timeline.is_set() and (stop_check is None or not stop_check()):
-                # 首屏可能遇到验证页/空白页：重载一次再等首个列表响应
-                _log("[抖音-Playwright] 首屏未获取到作品，重载一次...")
+            elif stop_check is None or not stop_check():
+                # 被动响应不足或暂时失败时完整重载一次；旧阶段资料不能补足新阶段。
+                _log("[抖音-Playwright] 首屏响应暂未确认，重载一次...")
+                collected.clear()
+                seen_ids.clear()
                 first_timeline.clear()
+                phase += 1
+                login_state = "unknown"
+                login_problem = "登录状态尚未确认"
+                timeline_failed = False
+                timeline_problem = "作品响应尚未确认"
                 try:
                     page.reload(wait_until="domcontentloaded", timeout=60000)
                     _wait_first_timeline()
+                    _probe_self_once()
                     if not collected:
                         _merge_html_items()
                 except Exception as e:
                     _log(f"[抖音-Playwright] 重载失败（{type(e).__name__}）")
 
-            if cookie_str and (login_state == "unavailable" or timeline_failed):
-                _log("[抖音] 登录状态或作品响应无法确认，本次结果未发布")
+            if cookie_str and (failure_reason or login_state != "ok" or timeline_failed):
+                _report_unconfirmed()
                 return []
 
             # 滚动触发 API 翻页加载，凑够 count 条即停；0=无上限（count≥10^12）
@@ -984,8 +1165,8 @@ class DouyinParser(PlatformBase):
                 page.wait_for_timeout(5000)
                 _merge_html_items()
 
-            if cookie_str and (login_state != "ok" or timeline_failed):
-                _log("[抖音] 未确认有效登录状态，本次作品结果未发布")
+            if cookie_str and (failure_reason or login_state != "ok" or timeline_failed):
+                _report_unconfirmed()
                 return []
 
             for item in collected[:count]:
