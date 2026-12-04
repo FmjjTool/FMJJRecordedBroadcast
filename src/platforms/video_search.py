@@ -434,23 +434,21 @@ def search_douyin(keyword: str, count: int = 20, notify=None) -> list:
 def search_weibo(keyword: str, count: int = 20) -> list:
     """微博视频搜索（m.weibo.cn 容器 type=60，每页 10 条，翻页到 count）。"""
     from .weibo import WeiboParser
+    from .weibo_search_http import SearchClient, SearchHTTPError, search_input
 
+    keyword = search_input(keyword, count)
     wp = WeiboParser()
     # Cookie 优先级：用户配置 > 访客通行证（搜索接口游客直连常被拦）
-    cookie = _cookie("weibo") or wp._get_visitor_cookie() or ""
-    headers = {
-        "User-Agent": ("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) "
-                       "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 "
-                       "Mobile/15E148 Safari/604.1"),
-        "Referer": "https://m.weibo.cn/",
-    }
-    if cookie:
-        headers["Cookie"] = cookie
-
-    client = httpx.Client(headers=headers, timeout=15,
-                          follow_redirects=False, trust_env=False)
+    try:
+        from auth import cookie_identity_snapshot, cookie_identity_lease
+        identity = cookie_identity_snapshot("weibo")
+        client = SearchClient(identity, cookie_identity_lease)
+    except Exception:
+        raise RuntimeError("微博搜索登录身份不可安全读取") from None
     results = []
     try:
+        if not identity.value:
+            client.visitor_cookie()
         page = 1
         while len(results) < count and page <= 5:
             try:
@@ -458,13 +456,10 @@ def search_weibo(keyword: str, count: int = 20) -> list:
                     "containerid": f"100103type=60&q={keyword}",
                     "page_type": "searchall", "page": page,
                 })
-            except Exception:
+            except SearchHTTPError as exc:
+                client.check()
                 if page == 1:
-                    raise RuntimeError("微博搜索请求失败") from None
-                break
-            if 300 <= r.status_code < 400:
-                if page == 1:
-                    raise RuntimeError("微博搜索请求失败：已拒绝重定向响应") from None
+                    raise RuntimeError(str(exc)) from None
                 break
             try:
                 data = r.json()
@@ -493,8 +488,14 @@ def search_weibo(keyword: str, count: int = 20) -> list:
                     wid = mb.get("bid") or str(mb.get("id") or "")
                     if not wid:
                         continue
-                    info = wp._build_info(
-                        mb, wid, f"https://s.weibo.com/weibo?q={keyword}", client)
+                    try:
+                        info = wp._build_info(
+                            mb, wid, f"https://s.weibo.com/weibo?q={keyword}", client)
+                    finally:
+                        # The shared long-text parser catches ordinary errors.
+                        # A revoked identity or exhausted budget must still stop
+                        # this search before another result or request is used.
+                        client.check()
                     if info:
                         results.append(info)
                         taken += 1
@@ -505,6 +506,12 @@ def search_weibo(keyword: str, count: int = 20) -> list:
             if taken == 0:
                 break
             page += 1
+    except SearchHTTPError as exc:
+        client.check()
+        if not results:
+            raise RuntimeError(str(exc)) from None
+    else:
+        client.check()
     finally:
         client.close()
     if not results:
