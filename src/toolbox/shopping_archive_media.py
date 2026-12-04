@@ -139,8 +139,12 @@ def _fetch_image_bytes(url, *, allowed_domains, user_agent, referer, budget):
                 budget.check()
                 current = _url(current, domains)
                 client.cookies.clear()
-                timeout = httpx.Timeout(budget.remaining(),
-                    connect=min(10.0, budget.remaining()))
+                remaining = budget.remaining()
+                # HTTPX's read timeout limits one blocking read, not the whole
+                # response. Keep each wait short so the next budget check can
+                # enforce the shared fetch/decode/publish deadline.
+                timeout = httpx.Timeout(timeout=min(2.0, remaining),
+                    connect=min(10.0, remaining))
                 with client.stream("GET", current, headers=headers, timeout=timeout) as response:
                     status = response.status_code
                     if status in _REDIRECTS:
