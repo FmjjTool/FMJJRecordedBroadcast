@@ -189,7 +189,7 @@ def _netease_encrypt(payload: dict) -> tuple[str, str]:
 def encode_netease_comment(text: str) -> str:
     """写 163 key 注释（musictag 的 CommentTagWrite163Key 行为）。"""
     if AES is None:
-        return text
+        raise RuntimeError("缺少 pycryptodome，无法调用网易云加密接口")
     pad = 16 - len(text.encode("utf-8")) % 16
     data = text.encode("utf-8") + bytes([pad]) * pad
     cipher = AES.new(_NE_COMMENT_KEY, AES.MODE_ECB).encrypt(data)
