@@ -490,8 +490,8 @@
       return node;
     }
 
-    function overviewCard(label, value, note, metricState) {
-      if (metricState === 'error') { value = null; note = '暂时无法读取，稍后刷新重试'; }
+    function overviewCard(label, value, note, metricState, preserveNote) {
+      if (metricState === 'error') { value = null; if (!preserveNote) note = '暂时无法读取，稍后刷新重试'; }
       return h('div', { class: 'stat home-stat' + (metricState === 'error' ? ' has-error' : '') },
         h('div', { class: 'label' }, label),
         h('div', { class: 'value' }, amount(value)),
@@ -591,15 +591,24 @@
       var metricStates = data.stat_states || {};
       var siteReady = !!stats.site_collected;
       var siteNote = siteReady ? [stats.site_scope, stats.site_date].filter(Boolean).join(' · ') : '尚未采集访问统计';
-      var docNote = '已采集 ' + amount(stats.doc_count) + ' 份文档';
+      var docMetrics = data.doc_metrics || {};
+      function docMetricNote(name) {
+        var note = docMetrics.note || '本地未绑定账户历史暂不可读取';
+        var known = (docMetrics.coverage || {})[name];
+        if (stats.doc_count != null && known != null) {
+          note += ' · 已记录此项 ' + amount(known) + ' / ' + amount(stats.doc_count) + ' 份文档';
+          if (stats['doc_' + name] == null) note += '；部分文档尚未记录此项，合计暂不可用';
+        }
+        return note;
+      }
       var cards = h('div', { class: 'home-overview' },
         overviewCard('平台内容', stats.platform_items, data.platform_note || '各平台已入库内容', metricStates.platform_items),
         overviewCard('微博超话帖子', stats.chaohua_posts, '去重后的本地帖子', metricStates.chaohua_posts),
         overviewCard('腾讯文档行', stats.tcdoc_rows, '已同步的本地表格记录', metricStates.tcdoc_rows),
         overviewCard('资源归档', stats.asset_files, '资产索引已登记条目', metricStates.asset_files),
-        overviewCard('文档浏览量', stats.doc_views, docNote, metricStates.doc_views),
-        overviewCard('文档成员数', stats.doc_members, docNote, metricStates.doc_members),
-        overviewCard('已查看人数', stats.doc_readers, docNote, metricStates.doc_readers),
+        overviewCard('文档浏览量', stats.doc_views, docMetricNote('views'), metricStates.doc_views, true),
+        overviewCard('文档成员数', stats.doc_members, docMetricNote('members'), metricStates.doc_members, true),
+        overviewCard('已查看人数', stats.doc_readers, docMetricNote('readers'), metricStates.doc_readers, true),
         overviewCard('追踪账号', stats.tracked_accounts, '共配置 ' + amount(stats.tracked_total) + ' 个追踪账号', metricStates.tracked_accounts),
         overviewCard('站点访客', siteReady ? stats.site_visitors : null, siteNote, metricStates.site_visitors),
         overviewCard('站点会话', siteReady ? stats.site_sessions : null, siteNote, metricStates.site_sessions),

@@ -721,3 +721,7 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 GET /api/tcdoc/overview 的 tables 包含 stats、sheets 和 cache_stamp。GET /api/tcdoc/table-rows 继续接受文档、工作表、分页与排序参数，并新增可选 expected_stamp；浏览器传回概览中的64位小写十六进制标识。返回新增同次快照的 sheet 与 cache_stamp，原 rows／total／page／pages／page_size 字段保留。首次独立API请求可不带标识；提供标识时，非法或陈旧标识会拒绝。客户端应使用响应的sheet渲染列，不能混用旧概览表头。
 
 GET /api/tcdoc/recent-changes 保留原响应，最多60条。三类表格读取和概览中的推送历史走固定、无凭据的 legacy-unbound 只读任务；不接受本地路径或账户证明，不初始化库或迁移数据。未知结构、非空数据库附属文件、坏数据、超限或内容变化均报错。推送历史的选中尾部最多20个物理行，坏行不再静默跳过。该约定不代表账户身份契约、父端配置读取或整项安全验收完成。
+
+### 工作台文档历史统计（2026-12-04）
+
+GET /api/dashboard/overview 保留原 stats 与 stat_states，新增 doc_metrics，包含 source=legacy-unbound、source_label、source_state、coverage（views／members／readers已记录的文档数）、last_ts 和 note。doc_views／doc_members／doc_readers 在覆盖不足时为 null，状态为 unknown；文档数 doc_count 仍为已知数。确实缺库或空库为0／empty，损坏、忙碌、超限或读取失败为null／error，不能把unknown或error转换为0。该接口明确选用本地未绑定账户历史汇总，不是账户读取失败后的自动回退，也不表示记录已经绑定当前账户。
