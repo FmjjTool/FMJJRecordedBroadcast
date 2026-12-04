@@ -138,6 +138,10 @@ PAGE_INDEX = {
         "歌单制作", "音乐工具",
         module="gui_qt.pages.music_playlist", cls="MusicPlaylistPage",
         aliases="歌曲合集 创建歌单 合集 playlist", card_note="跨平台创建歌曲合集"),
+    "music_ranking": PageMeta(
+        "歌曲榜单", "音乐工具",
+        module="gui_qt.pages.music_ranking", cls="MusicRankingPage",
+        aliases="榜单成就 音乐榜单 上榜 排名", card_note="查询歌曲跨平台榜单成就"),
     "music_file_tools": PageMeta(
         "音乐标签", "音乐工具", module="gui_qt.pages.music_tag", cls="MusicTagPage",
         aliases="标签 音乐标签"),
@@ -210,7 +214,7 @@ NAV_LAYOUT = [
         "music_tracker", "tracker", "douyin_index", "weibo_chaohua", "fan_groups",
     ]),
     ("票务购物", ["tickets", "shopping"]),
-    ("音乐工具", ["music_search_download", "music_playlist", "music_file_tools"]),
+    ("音乐工具", ["music_search_download", "music_ranking", "music_playlist", "music_file_tools"]),
     ("直播录制", ["live_record"]),
     ("本地工具", [
         "localwiki", "livestream_summary", "image_crop", "cover_maker",

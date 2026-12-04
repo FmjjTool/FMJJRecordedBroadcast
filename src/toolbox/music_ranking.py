@@ -1,0 +1,274 @@
+"""Read-only song ranking use cases shared by desktop and thin WebUI callers.
+
+No accounts, configuration, files, database or media operations are used. Native
+Kugou responses become bounded display DTOs here; the adapter owns the HTTPS
+protocol. Search identities are MixSongID/album_audio_id, never audio file IDs.
+"""
+from __future__ import annotations
+
+import html
+import re
+import time
+
+SEARCH_PAGE_SIZE = 20
+DETAIL_PAGE_SIZE = 30
+MAX_DETAIL_PAGES = 10
+MAX_SECONDS = 60
+MAX_PLATFORMS = 100
+_MESSAGES = {
+    "invalid_input": "请输入有效的歌曲关键词或酷狗歌曲 ID",
+    "auth_required": "需要登录",
+    "rate_limited": "请求过于频繁，请稍后再试",
+    "parse_changed": "榜单接口返回格式无法核实，请稍后重试",
+    "network_error": "榜单查询网络异常，请稍后重试",
+    "blocked": "平台暂时拒绝访问，请稍后重试",
+    "cancelled": "榜单查询已取消",
+    "resource_limit": "榜单查询超过本次时间或响应预算，请稍后重试",
+}
+
+
+class MusicRankingError(ValueError):
+    """A stable code and fixed user message, without remote response content."""
+
+    def __init__(self, code="invalid_input"):
+        self.code = code if code in _MESSAGES else "network_error"
+        super().__init__(_MESSAGES[self.code])
+
+
+def _id(value, *, response=False):
+    if type(value) is int:
+        value = str(value)
+    if (type(value) is not str or not re.fullmatch(r"[1-9][0-9]{0,19}", value)):
+        raise MusicRankingError("parse_changed" if response else "invalid_input")
+    return value
+
+
+def _text(value, limit=500, *, required=False):
+    if value is None:
+        value = ""
+    if (type(value) is not str or len(value) > limit
+            or any(ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in value)):
+        raise MusicRankingError("parse_changed")
+    value = value.strip()
+    if required and not value:
+        raise MusicRankingError("parse_changed")
+    return value
+
+
+def _number(value, *, maximum=10**9, optional=False):
+    if value is None and optional:
+        return 0
+    if type(value) is str and re.fullmatch(r"[0-9]{1,20}", value):
+        value = int(value)
+    if type(value) is not int or not 0 <= value <= maximum:
+        raise MusicRankingError("parse_changed")
+    return value
+
+
+def _first(record, *keys):
+    for key in keys:
+        if record.get(key) not in (None, ""):
+            return record[key]
+    return None
+
+
+def _record(value, maximum=100):
+    if type(value) is not dict or len(value) > maximum:
+        raise MusicRankingError("parse_changed")
+    return value
+
+
+def _response(value):
+    raw = _record(value)
+    status = raw.get("status")
+    if type(status) not in (int, str) or (type(status) is str and status != "1"):
+        raise MusicRankingError("parse_changed")
+    if status not in (1, "1"):
+        code = raw.get("error_code", raw.get("errcode"))
+        raise MusicRankingError("auth_required" if code in (152, 20017) else "blocked")
+    return _record(raw.get("data"))
+
+
+def _list(value, maximum):
+    if type(value) is not list or len(value) > maximum:
+        raise MusicRankingError("parse_changed")
+    return value
+
+
+class _Budget:
+    def __init__(self, cancel):
+        self.cancel = cancel
+        self.deadline = time.monotonic() + MAX_SECONDS
+
+    def check(self):
+        if time.monotonic() >= self.deadline:
+            raise MusicRankingError("resource_limit")
+        try:
+            stopped = (self.cancel() if callable(self.cancel) else self.cancel.is_set()) if self.cancel is not None else False
+        except Exception:
+            stopped = True
+        if stopped:
+            raise MusicRankingError("cancelled")
+
+    def stopped(self):
+        try:
+            self.check()
+            return False
+        except MusicRankingError:
+            return True
+
+
+def _adapter(value):
+    if value is not None:
+        return value
+    from music.ranking_adapter import RankingAdapter
+    return RankingAdapter()
+
+
+def _call(budget, function, *args, **kwargs):
+    budget.check()
+    try:
+        value = function(*args, **kwargs, cancel=budget.stopped)
+    except Exception as error:
+        budget.check()
+        raise MusicRankingError(getattr(error, "code", "network_error")) from None
+    budget.check()
+    return _response(value)
+
+
+def search_songs(keyword, page=1, *, cancel=None, adapter=None):
+    """Search one bounded page of songs carrying a verified ranking identity."""
+    if (type(keyword) is not str or not keyword.strip() or len(keyword) > 120
+            or any(ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in keyword)
+            or type(page) is not int or not 1 <= page <= 100):
+        raise MusicRankingError()
+    budget = _Budget(cancel)
+    provider = _adapter(adapter)
+    data = _call(budget, provider.search, keyword.strip(), page=page, page_size=SEARCH_PAGE_SIZE)
+    rows = _list(data.get("lists", data.get("list")), SEARCH_PAGE_SIZE)
+    total = _number(data.get("total"))
+    result, seen = [], set()
+    for value in rows:
+        budget.check()
+        # Native v2 search carries more than 100 bounded audio-quality fields.
+        row = _record(value, 256)
+        identity = _id(_first(row, "MixSongID", "mixsongid", "album_audio_id", "AlbumAudioID"), response=True)
+        name = _text(_first(row, "SongName", "FileName", "songname"), required=True)
+        name = _text(html.unescape(re.sub(r"</?em>", "", name, flags=re.IGNORECASE)), required=True)
+        artist = _text(_first(row, "SingerName", "singername"))
+        if not artist and row.get("Singers") is not None:
+            singers = _list(row["Singers"], 30)
+            artist = " / ".join(_text(_first(_record(s), "name", "Name"), 120, required=True) for s in singers)
+            if len(artist) > 1000:
+                raise MusicRankingError("parse_changed")
+        song = {"album_audio_id": identity, "name": name, "artist": artist,
+                "album": _text(_first(row, "AlbumName", "album_name")),
+                # Native v2 Duration is seconds (173 means 02:53), matching
+                # EchoMusic's mapper and the public desktop/Web DTO.
+                "duration": _number(_first(row, "Duration", "duration"), maximum=7*86400, optional=True)}
+        if identity not in seen:
+            seen.add(identity)
+            result.append(song)
+    budget.check()
+    if ((rows and total < (page - 1) * SEARCH_PAGE_SIZE + len(rows))
+            or (not rows and total > (page - 1) * SEARCH_PAGE_SIZE)):
+        raise MusicRankingError("parse_changed")
+    return {"songs": result, "total": total, "page": page, "page_size": SEARCH_PAGE_SIZE,
+            "has_more": page < 100 and page * SEARCH_PAGE_SIZE < total}
+
+
+def _platform(row):
+    value = _first(row, "platform", "platform_id", "platformId")
+    identity = "" if value is None or value in (0, "0") else _id(value, response=True)
+    name = _text(_first(row, "platform_name", "platformName"), 120)
+    if not identity and not name:
+        raise MusicRankingError("parse_changed")
+    return identity, name
+
+
+def query_rankings(album_audio_id, *, cancel=None, adapter=None):
+    """Read summaries and at most 300 unique chart records in one 60s budget.
+
+    Platform identities take precedence over names. No single-platform fallback
+    attaches unrelated details, and ranking_num is never interpreted as a rank.
+    """
+    identity = _id(album_audio_id)
+    budget = _Budget(cancel)
+    provider = _adapter(adapter)
+    info = _call(budget, provider.ranking_info, identity)
+    summary = _text(info.get("title2"), 2000)
+    groups = []
+
+    def group(platform, name):
+        budget.check()
+        if platform:
+            matched = [g for g in groups if g["platform"] == platform]
+            if not matched and name:
+                matched = [g for g in groups if not g["platform"] and g["name"] == name]
+                if len(matched) == 1:
+                    matched[0]["platform"] = platform
+        else:
+            matched = [g for g in groups if g["name"] == name]
+        if len(matched) == 1:
+            return matched[0]
+        if len(groups) >= MAX_PLATFORMS:
+            raise MusicRankingError("resource_limit")
+        result = {"platform": platform, "name": name or f"平台 {platform}",
+                  "times": 0, "last_date": "", "charts": []}
+        groups.append(result)
+        return result
+
+    for value in _list(info.get("info"), MAX_PLATFORMS):
+        row = _record(value)
+        item = group(*_platform(row))
+        item["times"] = max(item["times"], _number(row.get("ranking_times"), optional=True))
+        date = _text(row.get("last_time"), 80)
+        if date > item["last_date"]:
+            item["last_date"] = date
+
+    seen, count, received, truncated = set(), 0, 0, False
+    expected_total = None
+    for page in range(1, MAX_DETAIL_PAGES + 1):
+        data = _call(budget, provider.ranking_filter, identity, page=page, page_size=DETAIL_PAGE_SIZE)
+        rows = _list(data.get("list"), DETAIL_PAGE_SIZE)
+        if "total" in data:
+            total = _number(data["total"])
+            if expected_total is not None and expected_total != total:
+                raise MusicRankingError("parse_changed")
+            expected_total = total
+        new = 0
+        for value in rows:
+            budget.check()
+            row = _record(value)
+            platform, name = _platform(row)
+            chart = {"name": _text(row.get("name"), 300, required=True),
+                     "count": _number(row.get("count"), optional=True),
+                     "best_rank": _number(_first(row, "top_ranking", "topRanking"), optional=True),
+                     "area": _number(row.get("area"), maximum=10**6, optional=True)}
+            target = group(platform, name)
+            # A chart's identity excludes cumulative metrics, which can change
+            # while paging. Repeated pages must not create duplicate records.
+            key = (id(target), chart["name"], chart["area"])
+            if key in seen:
+                previous = next(c for c in target["charts"] if c["name"] == chart["name"] and c["area"] == chart["area"])
+                previous["count"] = max(previous["count"], chart["count"])
+                ranks = [r for r in (previous["best_rank"], chart["best_rank"]) if r > 0]
+                previous["best_rank"] = min(ranks) if ranks else 0
+                continue
+            seen.add(key)
+            target["charts"].append(chart)
+            new += 1
+            count += 1
+        received += len(rows)
+        if expected_total is not None and received >= expected_total:
+            truncated = count < expected_total
+            break
+        if not rows or len(rows) < DETAIL_PAGE_SIZE:
+            truncated = expected_total is not None and received < expected_total
+            break
+        if not new or page == MAX_DETAIL_PAGES:
+            truncated = True
+            break
+    budget.check()
+    return {"album_audio_id": identity, "summary": summary, "platforms": groups,
+            "truncated": truncated, "detail_count": count}

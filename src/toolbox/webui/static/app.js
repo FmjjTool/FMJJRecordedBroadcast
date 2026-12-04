@@ -79,6 +79,7 @@
     shopping: { title: '购物解析', load: renderShoppingHub },
     music_playlist: { title: '歌单制作', load: renderMusicPlaylist },
     music_download: { title: '歌曲下载', load: renderMusicDownload },
+    music_ranking: { title: '歌曲榜单', load: renderMusicRanking },
     music_tag: { title: '音乐标签', load: renderMusicTag },
     performance: { title: '性能诊断', load: renderPerformance },
     image_crop: { title: '图片裁切', load: function (host) {
@@ -231,6 +232,24 @@
 
   function withToken(path) {
     return path + (path.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(token);
+  }
+
+  function readMusicPlaybackBlob(playbackId, signal) {
+    if (!/^mp_[A-Za-z0-9_-]{32}$/.test(playbackId)) return Promise.reject(new Error('播放参数无效'));
+    var headers = token ? { 'X-WebUI-Token': token } : {};
+    return fetch('/api/music-playback/content?playback_id=' + encodeURIComponent(playbackId),
+      { headers: headers, cache: 'no-store', signal: signal }).then(function (response) {
+        if (response.status === 403) clearStaleSession();
+        var size = Number(response.headers.get('Content-Length') || 0);
+        var mime = response.headers.get('Content-Type') || '';
+        if (!response.ok || !new RegExp('^audio/[a-z0-9.+-]+$', 'i').test(mime) || size > 64 * 1024 * 1024) {
+          throw new Error('音频载入失败');
+        }
+        return response.blob();
+      }).then(function (blob) {
+        if (!blob.size || blob.size > 64 * 1024 * 1024) throw new Error('音频载入失败');
+        return blob;
+      });
   }
 
   function downloadPost(path, body, fallbackName) {
@@ -13231,6 +13250,13 @@
     var jobHost = h('div');
     var resultHost = h('div');
     var completeControl = null, entityControl = null, searchCard = null;
+    var playbackHost = h('div');
+    var playbackLoading = false;
+    var playbackControl = window.createMusicPlaybackControl(playbackHost, {
+      h: h, post: post, watchJob: watchJob, readBlob: readMusicPlaybackBlob,
+      isBusy: function () { return busy; },
+      onBusy: function (value) { playbackLoading = value; syncSelection(); }
+    });
     var rows = [];
     var detailResult = null;
     var modeDrafts = { search: '', single: '', playlist: '', album: '', artist: '' };
@@ -13240,7 +13266,7 @@
     var searchOrder = { order: '', asc: true };
     var exportControl = window.createMusicExportControl({
       h: h, post: post, watchJob: watchJob, jobHost: jobHost,
-      isBusy: function () { return busy; },
+      isBusy: function () { return busy || playbackLoading; },
       setBusy: function (value) { busy = value; syncSelection(); },
       getSelectedIds: function () {
         return rows.filter(function (item) { return item.checked; })
@@ -13280,7 +13306,7 @@
       searchBtn.click();
     }
     function selectSong(row) {
-      if (busy || !row || !row.song_id) return;
+      if (busy || playbackLoading || !row || !row.song_id) return;
       var platform = String(row.platform || '');
       if (!Array.prototype.some.call(platformSel.options, function (option) {
         return option.value === platform && option.value !== 'all';
@@ -13325,13 +13351,14 @@
     });
 
     function syncSelection() {
+      var locked = busy || playbackLoading;
       var count = rows.filter(function (row) { return row.checked; }).length;
       downloadBtn.textContent = isSingle() ? '下载歌曲' : '下载选中（' + count + '）';
-      downloadBtn.disabled = busy || !count;
+      downloadBtn.disabled = locked || !count;
       [searchBtn, modeSel, platformSel, keyword, limitSel, qualitySel, fallbackBox, coverBox].forEach(function (control) {
-        control.disabled = busy;
+        control.disabled = locked;
       });
-      resultHost.querySelectorAll('input,button').forEach(function (control) { control.disabled = busy; });
+      resultHost.querySelectorAll('input,button').forEach(function (control) { control.disabled = locked; });
       exportControl.sync();
       if (completeControl) completeControl.refreshContext();
       if (entityControl) entityControl.refreshContext();
@@ -13350,7 +13377,9 @@
       }
       if (isSingle()) {
         resultHost.replaceChildren(window.renderMusicSongDetail(h, detailResult),
-          h('div', { class: 'toolbar music-search-actions' }, exportControl.button, downloadBtn),
+          h('div', { class: 'toolbar music-search-actions' },
+            h('button', { class: 'btn primary', type: 'button', onclick: function () { playbackControl.play(rows[0].row); } }, '播放歌曲'),
+            exportControl.button, downloadBtn),
           exportControl.notice);
         syncSelection();
         return;
@@ -13376,7 +13405,9 @@
           h('td', { class: 'ellipsis', title: item.row.name }, item.row.name),
           h('td', { class: 'ellipsis', title: item.row.singer || '' }, item.row.singer || '-'),
           h('td', { class: 'ellipsis', title: item.row.album || '' }, item.row.album || '-'),
-          h('td', { class: 'num' }, item.row.duration_text || '-'));
+          h('td', { class: 'num' }, item.row.duration_text || '-'),
+          h('td', null, h('button', { class: 'btn mini', type: 'button',
+            'aria-label': '播放 ' + item.row.name, onclick: function () { playbackControl.play(item.row); } }, '播放')));
         songRow.addEventListener('dblclick', function (event) {
           if (event.button !== 0 || (event.target && event.target.closest &&
               event.target.closest('input,button,a,select,textarea,label,[role="button"]'))) return;
@@ -13406,6 +13437,7 @@
         });
         headers.appendChild(header);
       });
+      headers.appendChild(h('th', { scope: 'col' }, '播放'));
       var table = h('table', { class: 'db-table music-search-table' }, h('thead', null, headers), body);
       var footer = h('div', { class: 'toolbar music-search-actions' });
       window.installMusicSearchColumns(table, footer, h);
@@ -13422,7 +13454,7 @@
     }
 
     searchBtn.addEventListener('click', function () {
-      if (busy) return;
+      if (busy || playbackLoading) return;
       if (isEntityMode() && entityControl) {
         updateCompletePanels();
         entityControl.startFromContext();
@@ -13483,7 +13515,7 @@
     });
 
     downloadBtn.addEventListener('click', function () {
-      if (busy) return;
+      if (busy || playbackLoading) return;
       var picked = rows.filter(function (row) { return row.checked; })
         .map(function (row) { return row.row; });
       if (!picked.length) {
@@ -13553,7 +13585,8 @@
     var completeContext = {
       h: h, post: post, api: api, withToken: withToken, cycleSort: cycleSort, columnTools: columnTools,
       onSelectSong: selectSong,
-      isBusy: function () { return busy; },
+      onPlaySong: function (row) { playbackControl.play(row); },
+      isBusy: function () { return busy || playbackLoading; },
       isCurrent: function () { return !!searchCard && searchCard.isConnected && state.route === 'music_download'; }
     };
     completeContext.jobPanel = function (namespace, onSummary, onChanged) {
@@ -13574,10 +13607,15 @@
       h('div', { class: 'row-title' }, '搜索并下载'),
       h('div', { class: 'toolbar music-search-inputs', style: 'margin-top:8px' },
         modeSel, platformSel, keyword, limitSel, completeControl.button, searchBtn),
-      downloadSettings, completeControl.host, entityControl.host,
+      playbackHost, downloadSettings, completeControl.host, entityControl.host,
       resultHost, jobHost);
     updateCompletePanels();
     return searchCard;
+  }
+
+  function renderMusicRanking(root) {
+    window.MusicRanking.mount(root, { h: h, post: post, watchJob: watchJob,
+      current: function () { return state.route === 'music_ranking'; } });
   }
 
   function renderMusicDownload(root) {
@@ -17346,6 +17384,7 @@ function renderMusicTag(root) {
             return !sheet.skipped;
           });
           var docKey = data.selected;
+          var cacheStamp = (data.tables || {}).cache_stamp || '';
           var rowsRequest = 0;
           var changesOverlay = null;
           var widths = [];
@@ -17521,13 +17560,15 @@ function renderMusicTag(root) {
               + '&page=' + state.tcdoc.rowsPage + '&page_size=200'
               + '&newest=' + (state.tcdoc.rowsNewest ? '1' : '0')
               + '&sort_column=' + encodeURIComponent(order.order)
-              + '&direction=' + (order.order ? (order.asc ? 'asc' : 'desc') : ''))
+              + '&direction=' + (order.order ? (order.asc ? 'asc' : 'desc') : '')
+              + '&expected_stamp=' + encodeURIComponent(cacheStamp))
               .then(function (rows) {
                 if (!rowsHost.isConnected || request !== rowsRequest || state.tcdoc.docKey !== docKey) return;
+                if (rows.cache_stamp !== cacheStamp || !rows.sheet || rows.sheet.tab_id !== tabId) {
+                  throw new Error('本地表格内容已变化，请刷新页面后重试');
+                }
                 state.tcdoc.rowsPage = rows.page;
-                var sheet = sheets.filter(function (item) {
-                  return item.tab_id === tabId;
-                })[0] || {};
+                var sheet = rows.sheet;
                 var columns = (sheet.columns || []).map(function (column) {
                   return typeof column === 'string' ? column
                     : (column && column.name) || '';

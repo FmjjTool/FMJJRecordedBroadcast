@@ -351,7 +351,7 @@ class _SongResultRow(QFrame):
     def bind_child_double_clicks(self):
         """让封面/文字等子控件上的双击也进入歌曲详情。"""
         for child in self.findChildren(QWidget):
-            if isinstance(child, QCheckBox):
+            if isinstance(child, (QCheckBox, QPushButton)):
                 continue
             child.installEventFilter(self)
 
@@ -615,6 +615,10 @@ class NeteasePage(BasePage):
         self.detail_stack.addWidget(self.merged_page)
         v.addWidget(self.detail_stack, 1)
 
+        from gui_qt.music_player import MusicPlayerBar
+        self.music_player = MusicPlayerBar(self)
+        v.addWidget(self.music_player)
+
         # 底部：操作栏
         bottom = QHBoxLayout()
         bottom.setSpacing(8)
@@ -693,10 +697,28 @@ class NeteasePage(BasePage):
         return w
 
     def on_theme_changed(self):
+        self.music_player._sync()
         for action in self.selection_action_buttons:
             name = action.property("neteaseSelectionIcon")
             if name:
                 action.setIcon(line_icon(name, theme.color("text"), 16))
+
+    def has_active_tasks(self):
+        return self.music_player.has_active_tasks()
+
+    def shutdown(self):
+        self.music_player.shutdown()
+        super().shutdown()
+
+    def _play_song(self, row):
+        from gui_qt.music_player import playback_song
+        self.music_player.play_song(playback_song(row, self.platform))
+
+    def _play_button(self, row):
+        button = QPushButton("播放")
+        button.setToolTip("在程序内播放这首歌曲")
+        button.clicked.connect(lambda _checked=False, song=row: self._play_song(song))
+        return button
 
     # ===================== 自动换源勾选持久化 =====================
     @staticmethod
@@ -1422,6 +1444,7 @@ class NeteasePage(BasePage):
             dur = QLabel(_fmt_duration(s.get("duration", 0)))
             dur.setObjectName("rowDur")
             h.addWidget(dur)
+            h.addWidget(self._play_button(s))
             make_row_clickable(row, cb)
             row.bind_child_double_clicks()
             self.detail_layout.addWidget(row)
@@ -1466,6 +1489,7 @@ class NeteasePage(BasePage):
             txt.setTextFormat(Qt.TextFormat.PlainText)
             txt.setWordWrap(True)
             h.addWidget(txt, 1)
+            h.addWidget(self._play_button(_song_to_row(song)))
             selected = QCheckBox(info_card)
             self._set_single_download_selection(_song_to_row(song), selected)
             self.detail_layout.addWidget(info_card)
@@ -1528,6 +1552,7 @@ class NeteasePage(BasePage):
         txt.setTextFormat(Qt.TextFormat.PlainText)
         txt.setWordWrap(True)
         h.addWidget(txt, 1)
+        h.addWidget(self._play_button(dict(song, _platform="netease")))
         selected = QCheckBox(info_card)
         self._set_single_download_selection(song, selected)
         self.detail_layout.addWidget(info_card)
