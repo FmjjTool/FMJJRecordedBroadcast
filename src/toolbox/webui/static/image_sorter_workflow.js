@@ -158,8 +158,103 @@
       var input = h('input', { class: 'input', value: value || '', 'aria-label': label });
       dialogBox(title, field(label, input), '预览计划', function () { if (input.value.trim()) onConfirm(input.value.trim()); else tell('名称不能为空，请重新输入。'); });
     }
+    function clearRelative(value) {
+      return typeof value === 'string' && value.length > 0 && value.length <= 32768 && value.split('/').every(function (part) { return part && part !== '.' && part !== '..' && !/[\\:\x00-\x1f\x7f]/.test(part); });
+    }
+    function validClearPlan(p) {
+      if (!p || p.action !== 'folder_clear' || typeof p.plan_id !== 'string' || !/^[a-f0-9]{32}$/.test(p.plan_id) || p.irreversible !== true ||
+          !clearRelative(p.name) || p.confirmation !== 'permanent_clear_contents' || p.non_media_policy !== 'included_explicitly' ||
+          p.md5_policy !== 'commit_all_supported_media_before_delete' || !Number.isInteger(p.count) || p.count < 0 || p.count > 1000 ||
+          !Array.isArray(p.items) || p.items.length !== p.count || !p.counts || p.truncated === true) return false;
+      var counts = { files: 0, media_files: 0, other_files: 0, directories: 0, bytes: 0 }, ids = new Set(), names = new Set();
+      for (var i = 0; i < p.items.length; i++) {
+        var row = p.items[i];
+        if (!row || typeof row.entry_id !== 'string' || !/^[a-f0-9]{24}$/.test(row.entry_id) || ids.has(row.entry_id) ||
+            !clearRelative(row.rel) || names.has(row.rel) || ['media','other_file','directory'].indexOf(row.kind) < 0 ||
+            !Number.isSafeInteger(row.size) || row.size < 0 || row.ledger_required !== (row.kind === 'media')) return false;
+        ids.add(row.entry_id); names.add(row.rel);
+        if (row.kind === 'directory') { if (row.size !== 0) return false; counts.directories++; }
+        else { counts.files++; counts.bytes += row.size; if (!Number.isSafeInteger(counts.bytes)) return false; counts[row.kind === 'media' ? 'media_files' : 'other_files']++; }
+      }
+      return Object.keys(counts).every(function (key) { return Number.isSafeInteger(p.counts[key]) && p.counts[key] === counts[key]; });
+    }
+    function requestFolderClear() {
+      if (!current() || locked() || dialog || !view || !s.data || !s.data.can_write) return;
+      var target = selectedTarget(); if (!target || !target.exists || !clearRelative(target.target)) return tell('请先选择已存在的分类目录。');
+      var snapshot = { data: s.data, view: view, name: target.target, folder: s.folder, targets: s.targets, sequence: targetSequence };
+      function proceed() {
+        var now = selectedTarget();
+        if (!current() || locked() || dialog || !view || s.data !== snapshot.data || view !== snapshot.view || s.folder !== snapshot.folder ||
+            s.targets !== snapshot.targets || targetSequence !== snapshot.sequence || !now || !now.exists || now.target !== snapshot.name) return tell('分类目录已变化，清空预览未开始；请重新选择。');
+        requestPlan({ action: 'folder_clear', name: snapshot.name });
+      }
+      if (playback.hasWork()) withPlaybackStopped(proceed); else proceed();
+    }
+    function showClearPlan(p) {
+      if (!validClearPlan(p)) return tell('永久清空范围未完整核实，不能执行；请读取原任务并核对分类目录。');
+      var count = p.counts, content = h('div', {}, h('p', {}, '永久删除「' + p.name + '」内的全部已列内容，保留该分类目录本身。'),
+        h('p', {}, '此操作不可恢复，不移入删除或归档目录，没有文件撤销。隐藏文件、非媒体文件和子目录均在范围内。'),
+        h('p', {}, '完整清单共 ' + p.count + ' 项：' + count.files + ' 个文件（' + count.media_files + ' 个支持媒体、' + count.other_files + ' 个其它文件），' + count.directories + ' 个子目录，共 ' + count.bytes + ' 字节。'),
+        h('p', {}, '先保存并核对全部支持媒体的 MD5 分类记录，再开始删除。之后取消或删除失败，已写记录仍保留；其它文件和子目录不记媒体 MD5。'));
+      var list = h('ul', { class: 'is-plan-items', 'data-is': 'clear-manifest' });
+      p.items.forEach(function (row) { list.appendChild(h('li', { 'data-clear-entry': row.entry_id }, row.rel + ' · ' + ({media:'支持媒体',other_file:'其它文件',directory:'子目录'})[row.kind] + ' · ' + row.size + ' 字节' + (row.ledger_required ? ' · 删除前记录 MD5' : ' · 不记录媒体 MD5'))); });
+      if (!p.count) list.appendChild(h('li', {}, '目录内没有待删除成员；仍须由服务端核对目录。'));
+      var understand = h('input', { type: 'checkbox', 'aria-label': '我理解此操作不可恢复，完整清单包含非媒体和隐藏内容' });
+      content.append(list, h('label', {}, understand, ' 我理解此操作不可恢复，完整清单包含非媒体和隐藏内容'));
+      var modal = dialogBox('永久清空确认', content, '永久删除全部内容', function () {
+        if (!understand.checked || s.plan !== p || locked() || !validClearPlan(p)) return;
+        s.plan = null;
+        submit('execute', '/api/image-sorter/execute', { plan_id: p.plan_id, confirmed: true, irreversible_confirmation: 'permanent_clear_contents' }, { planId: p.plan_id, action: p.action, clearPlan: p, noAuto: true });
+      }, true);
+      if (!modal) return;
+      var execute = modal.querySelector('[data-is=dialog-confirm]'); execute.disabled = true;
+      understand.onchange = function () { execute.disabled = !understand.checked; };
+    }
+    function validClearReceipt(r, p) {
+      if (!validClearPlan(p) || !r || r.action !== 'folder_clear' || r.irreversible !== true || r.can_retry !== false ||
+          r.plan_id !== p.plan_id || r.name !== p.name || [true,false,null].indexOf(r.root_retained) < 0 || r.undo ||
+          !Number.isSafeInteger(r.ok) || !Number.isSafeInteger(r.failed) || r.ok < 0 || r.failed < 0 || r.ok + r.failed !== p.count ||
+          !Array.isArray(r.items) || r.items.length !== p.count || !r.ledger || !r.counts ||
+          !Object.keys(p.counts).every(function (key) { return r.counts[key] === p.counts[key]; }) ||
+          ['not_applicable','not_started','recorded','uncertain'].indexOf(r.ledger.state) < 0 ||
+          r.ledger.media_files !== p.counts.media_files || !Number.isSafeInteger(r.ledger.unique_hashes) || r.ledger.unique_hashes < 0 || r.ledger.unique_hashes > r.ledger.media_files ||
+          !Number.isSafeInteger(r.ledger.verified_hashes) || r.ledger.verified_hashes < 0 || r.ledger.verified_hashes > r.ledger.unique_hashes) return false;
+      var media = p.counts.media_files, ledger = r.ledger;
+      if ((!media && (ledger.state !== 'not_applicable' || ledger.unique_hashes !== 0 || ledger.verified_hashes !== 0)) ||
+          (media && ledger.state === 'not_applicable') ||
+          (ledger.state === 'recorded' && (ledger.unique_hashes < 1 || ledger.verified_hashes !== ledger.unique_hashes)) ||
+          (ledger.state === 'not_started' && ledger.verified_hashes !== 0) ||
+          (ledger.state === 'uncertain' && ledger.verified_hashes !== 0)) return false;
+      var seen = new Set(), complete = 0;
+      for (var i = 0; i < r.items.length; i++) {
+        var row = r.items[i], original = p.items[i];
+        if (!row || !original || row.entry_id !== original.entry_id || seen.has(row.entry_id) || row.rel !== original.rel || row.kind !== original.kind ||
+            ['completed','failed','not_attempted','uncertain'].indexOf(row.status) < 0 || typeof row.deletion_verified !== 'boolean' ||
+            (row.status === 'completed') !== (row.deletion_verified === true) ||
+            (row.kind === 'media' ? [true,false,null].indexOf(row.classified_recorded) < 0 ||
+              ledger.state === 'recorded' && row.classified_recorded !== true ||
+              ledger.state === 'not_started' && row.classified_recorded !== false ||
+              ledger.state === 'uncertain' && row.classified_recorded !== null : row.classified_recorded !== null)) return false;
+        seen.add(row.entry_id); if (row.status === 'completed') complete++;
+      }
+      return complete === r.ok && (!complete || ledger.state === (media ? 'recorded' : 'not_applicable')) &&
+        (r.status !== 'completed' || r.ok === p.count && r.root_retained === true && ledger.state === (media ? 'recorded' : 'not_applicable'));
+    }
+    function drawClearReceipt(r) {
+      var states = { completed:'已完成',partial:'部分完成',cancelled:'已取消',rejected:'已拒绝',uncertain:'结果未核实',failed:'失败',not_attempted:'未执行' };
+      var ledger = { not_applicable:'没有支持媒体，无需记录媒体 MD5',not_started:'MD5 记录未开始',recorded:'全部支持媒体 MD5 记录已保存并核实',uncertain:'MD5 记录结果未核实，不能断言未写入' };
+      var card = h('section', { class: 'card is-receipt', 'data-is': 'receipt', 'data-plan-id': r.plan_id }, h('div', { class: 'row-title' }, '永久清空回执'),
+        h('p', {}, (states[r.status] || '结果未核实') + ' · 删除已核实 ' + r.ok + ' 项，未核实完成 ' + r.failed + ' 项'),
+        h('p', {}, '分类目录本身：' + (r.root_retained === true ? '已核实保留' : r.root_retained === false ? '未能保留，请人工核对' : '保留结果未核实，请人工核对')),
+        h('p', { 'data-is': 'clear-ledger' }, ledger[r.ledger.state] + '；支持媒体 ' + r.ledger.media_files + ' 个，独立内容 ' + r.ledger.unique_hashes + ' 个，记录已核实 ' + r.ledger.verified_hashes + ' 个。'),
+        h('p', {}, '此操作没有撤销，不会重试或自动继续清空。已记录的 MD5 保留；请先核对目录和本回执，再自行决定是否重新预览剩余内容。'), r.reason ? h('p', {}, r.reason) : null);
+      r.items.forEach(function (row) { card.appendChild(h('p', { class:'small', 'data-clear-entry':row.entry_id }, row.rel + '：' + states[row.status] + '，删除' + (row.deletion_verified === true ? '已核实' : row.deletion_verified === false ? '未核实完成' : '结果未核实') + (row.kind === 'media' ? '；MD5 分类记录' + (row.classified_recorded === true ? '已核实' : row.classified_recorded === false ? '未写入' : '结果未核实') : '；不记录媒体 MD5'))); });
+      receiptHost.appendChild(card);
+    }
+
     function showPlan() {
       var p = s.plan; if (!p || locked()) return;
+      if (p.action === 'folder_clear') return showClearPlan(p);
       var content = h('div', {}, h('p', {}, p.summary || '请核对以下媒体操作范围。'), h('p', {}, '共 ' + p.count + ' 项；计划约五分钟内有效。执行后以逐项回执为准；同名文件不会覆盖。'));
       var list = h('ul', { class: 'is-plan-items' });
       (p.items || []).forEach(function (r) { list.appendChild(h('li', {}, (r.name || '分类目录') + ' → ' + (r.target ? r.target + '/' : '') + (r.target_name || r.name || ''))); }); content.appendChild(list);
@@ -178,7 +273,7 @@
         s.message = '原操作已结束，但续扫描结果未核实；请手动重新扫描，不会重复执行。'; return;
       }
       if (a.kind === 'scan') { s.items = result.items || []; s.scan = result; s.selected.clear(); s.page = 1; s.dateKey = ''; s.analysis = null; }
-      else if (a.kind === 'plan') s.plan = result;
+      else if (a.kind === 'plan') { if (typeof a.clearName === 'string' && (!validClearPlan(result) || result.name !== a.clearName)) { s.plan = null; s.message = '永久清空范围未完整核实，不能执行；请核对原任务与所选分类目录。'; return; } s.plan = result; }
       else if (a.kind === 'md5') { var scope = new Set(a.refs), kept = new Set(result.refs || []); s.items = s.items.filter(function (r) { return !scope.has(r.ref) || kept.has(r.ref); }); s.analysis = { summary: result.summary || '已排除已分类媒体' }; }
       else if (a.kind === 'duplicates') s.analysis = result;
       s.lastJob = job;
@@ -233,9 +328,11 @@
       a = a || s.activity; if (!a || !a.planId || a.reading) return; a.reading = true;
       api('/api/image-sorter/receipt?plan_id=' + encodeURIComponent(a.planId)).then(function (data) {
         if (s.activity !== a) return; if (!data || data.plan_id !== a.planId || ['completed','partial','cancelled','rejected','uncertain'].indexOf(data.status) < 0) throw new Error('回执格式未核实');
+        if (a.action === 'folder_clear' && !validClearReceipt(data, a.clearPlan)) throw new Error('清空回执格式未核实');
         var advance = canAdvance(a, data), oldScanId = s.scan && s.scan.scan_id;
         s.receipt = data; s.selected.clear(); s.scan = null; s.items = []; s.analysis = null; s.plan = null; s.activeRef = ''; s.focusFreshRef = ''; s.message = '执行已结束，请核对逐项回执；继续操作前重新扫描。';
         if (data.action === 'undo') s.message = data.can_repreview === true ? '文件撤销未产生变化；核对回执后可重新预览，原执行计划不会重复提交。' : '文件撤销已结束，请核对逐项回执与恢复目录；MD5 分类记录保留，不能再次撤销。';
+        if (data.action === 'folder_clear') s.message = '永久清空操作已结束；请核对逐项删除结果与 MD5 记录。部分完成或结果未核实时不会自动继续删除。';
         // Revoke the old rendered refs while the execute lock still holds;
         // settings reread failure must neither hide its receipt nor retain them.
         if (current() && view && s.data) { drawItems(); drawAnalysis(); }
@@ -255,7 +352,7 @@
           if (!next) for (var j = anchor - 1; j >= 0; j--) if (!removed.has(ordered[j].ref)) { next = ordered[j]; break; }
           payload = Object.assign({}, payload, { next_ref: next ? next.ref : '' });
         }
-        submit('plan', '/api/image-sorter/plan', payload);
+        submit('plan', '/api/image-sorter/plan', payload, payload.action === 'folder_clear' ? { clearName: payload.name } : null);
       }
     }
     function scan() {
@@ -529,6 +626,7 @@
     }
     function drawReceipt() {
       receiptHost.replaceChildren(); var r = s.receipt; if (!r) return;
+      if (r.action === 'folder_clear') return drawClearReceipt(r);
       var labels = { completed: '已完成', partial: '部分完成', cancelled: '已取消', rejected: '已拒绝', uncertain: '结果未核实', failed: '失败', not_attempted: '未执行' };
       var card = h('section', { class: 'card is-receipt', 'data-is': 'receipt', 'data-plan-id': r.plan_id }, h('div', { class: 'row-title' }, '实际执行回执'), h('p', {}, labels[r.status] + ' · 已核实完成 ' + r.ok + ' 项，未完成 ' + r.failed + ' 项'), r.reason ? h('p', {}, r.reason) : null);
       (r.items || []).forEach(function (row) { card.appendChild(h('p', { class: 'small' }, (row.name || '分类目录') + (row.target_name ? ' → ' + row.target_name : '') + '：' + (labels[row.status] || '待核对') + (row.verified ? '，写后已核实' : '，写后未核实') + (r.action !== 'undo' && row.classified_recorded === false ? '，分类记录未写入' : ''))); });
@@ -592,6 +690,7 @@
       view.compare.disabled = lock || comparison().length !== 2;
       view.open.disabled = lock || !target || !target.exists;
       view.folderRename.disabled = view.folderArchive.disabled = lock || !target || target.builtin || !target.exists;
+      view.folderClear.disabled = lock || !s.data.can_write || !target || !target.exists || !clearRelative(target.target);
       view.create.disabled = lock || !s.data.can_write; view.up.disabled = lock || !s.folder; view.home.disabled = lock || !s.folder;
       view.save.disabled = lock; view.reread.disabled = !!(s.activity || s.saving);
       if (view.customKeys) {
@@ -1058,6 +1157,7 @@
       var create=button('新建分类',function(){inputDialog('新建分类','分类名称','',function(name){requestPlan({action:'folder_create',name:(s.folder?s.folder+'/':'')+name});});});
       var folderRename=button('重命名分类',function(){var t=selectedTarget();if(t&&!t.builtin)inputDialog('重命名分类','新分类名称',t.name,function(name){requestPlan({action:'folder_rename',name:t.target,new_name:name});});});
       var folderArchive=button('归档分类',function(){var t=selectedTarget();if(t&&!t.builtin)requestPlan({action:'folder_archive',name:t.target});},'danger');
+      var folderClear=button('永久清空内容',requestFolderClear,'danger','folder-clear');
       var md5=button('排除已分类',function(){analysis('md5');}),duplicates=button('检测重复',function(){analysis('duplicates');}),keep=choices([['latest','优先最新'],['manual','手动核对']],'本次重复保留',settings.duplicate_keep||'latest');
       var compare=button('比较图片',function(){var pair=comparison();if(pair.length!==2)return;window.MediaCompare.open({items:s.items,reference:pair[0],candidate:pair[1],trigger:compare,previewUrl:function(row){return ctx.withToken('/api/image-sorter/preview?ref='+encodeURIComponent(row.ref));}});});
       var save=button('保存媒体设置',saveSettings,'primary','settings-save'),reread=button('重新读取设置',function(){load(true);},'','settings-reread'),confirmPlan=button('查看待确认计划',showPlan,'','plan-open'),selected=h('span',{class:'small'}),stats=h('div',{class:'small'}),list=h('div'),analysisHost=h('div'),activity=h('div',{class:'toolbar is-activity'});
@@ -1082,12 +1182,12 @@
       inputs.push(browse,grouping,fixedKeys);
       inputs.push(kind,search,sort,sample,review,target,outputKind,format,quality,width,height,crf,keep);
       var activityCard=h('section',{class:'card is-activity-card'},activity);
-      view={inputs:inputs,form:form,kind:kind,search:search,sort:sort,sample:sample,review:review,target:target,folderNote:folderNote,dropTargets:dropTargets,current:currentHost,copy:copy,move:move,remove:remove,rename:rename,output:output,md5:md5,duplicates:duplicates,keep:keep,compare:compare,open:open,up:up,home:home,create:create,folderRename:folderRename,folderArchive:folderArchive,save:save,reread:reread,confirmPlan:confirmPlan,selected:selected,stats:stats,list:list,grouping:grouping,dateTree:dateTree,browseLayout:browseLayout,analysis:analysisHost,activity:activity,activityCard:activityCard,drawStamp:0,customKeys:customKeys,shortcutValid:shortcutValid,shortcutsSave:shortcutsSave,shortcutsReset:shortcutsReset,librarySave:library.save,libraryControls:library.controls,libraryResets:library.resets,libraryEditable:library.editable,libraryAvailable:library.available};
+      view={inputs:inputs,form:form,kind:kind,search:search,sort:sort,sample:sample,review:review,target:target,folderNote:folderNote,dropTargets:dropTargets,current:currentHost,copy:copy,move:move,remove:remove,rename:rename,output:output,md5:md5,duplicates:duplicates,keep:keep,compare:compare,open:open,up:up,home:home,create:create,folderRename:folderRename,folderArchive:folderArchive,folderClear:folderClear,save:save,reread:reread,confirmPlan:confirmPlan,selected:selected,stats:stats,list:list,grouping:grouping,dateTree:dateTree,browseLayout:browseLayout,analysis:analysisHost,activity:activity,activityCard:activityCard,drawStamp:0,customKeys:customKeys,shortcutValid:shortcutValid,shortcutsSave:shortcutsSave,shortcutsReset:shortcutsReset,librarySave:library.save,libraryControls:library.controls,libraryResets:library.resets,libraryEditable:library.editable,libraryAvailable:library.available};
       var scanBtn=button('扫描媒体',scan,'primary','scan');inputs.push(scanBtn);
       body.replaceChildren(
         h('section',{class:'card'},h('div',{class:'row-title'},'媒体目录'),h('div',{class:'is-fields'},field('源目录（每行一个）',form.sources),field('分类工作目录',form.work),field('已分类目录（每行一个）',form.classified)),h('p',{class:'small'},'目录须已存在；只保存媒体设置，不导入或导出配置。'),h('div',{class:'is-fields'},field('默认分类方式',form.mode),field('自动命名',form.auto),field('命名模板',form.pattern),field('默认扫描排序',form.sort),field('桌面视图',form.viewMode),field('默认抽样数量',form.sample),field('默认重复保留',form.keep),field('排除已筛选标记',form.filtered)),h('div',{class:'toolbar'},reread,save)),
         h('section',{class:'card'},h('div',{class:'is-fields'},field('媒体类型',kind),field('搜索文件名',search),field('本次扫描排序',sort),field('本次抽样数量',sample),field('复检当前分类目录',review)),h('div',{class:'toolbar'},stats,scanBtn)),
-        h('section',{class:'card'},h('div',{class:'row-title'},'分类目录'),folderNote,h('div',{class:'toolbar'},target,home,up,open),h('div',{class:'toolbar'},create,folderRename,folderArchive),dropTargets),
+        h('section',{class:'card'},h('div',{class:'row-title'},'分类目录'),folderNote,h('div',{class:'toolbar'},target,home,up,open),h('div',{class:'toolbar'},create,folderRename,folderArchive,folderClear),dropTargets),
         h('section',{class:'card'},h('div',{class:'toolbar'},selected,copy,move,rename,remove),h('div',{class:'toolbar'},md5,keep,duplicates,compare),h('div',{class:'toolbar'},field('浏览方式',browse),field('媒体分组',grouping),field('固定快捷键',fixedKeys),field('自定义快捷键',customKeys)),shortcutModeNote,shortcutEditor,library.element,currentHost,browseLayout,analysisHost),
         h('section',{class:'card'},h('div',{class:'row-title'},'另存媒体'),h('div',{class:'is-fields'},field('媒体类型',outputKind),field('格式',format),field('图片质量',quality),field('最大宽度',width),field('最大高度',height),field('视频质量 CRF',crf)),h('p',{class:'small'},'宽高为 0 时保持原尺寸；图片质量 1–100，视频 CRF 18–35。视频输出 MP4；LIVP 和多帧 GIF 仅预览。'),h('div',{class:'toolbar'},confirmPlan,output)),
         activityCard);

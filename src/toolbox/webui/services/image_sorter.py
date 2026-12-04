@@ -221,7 +221,7 @@ class ImageSorterService:
             api.plan(raw,is_cancelled=cancel,on_progress=progress))
 
     def execute(self, raw):
-        api.validate_payload(raw,{'plan_id','confirmed'},{'plan_id','confirmed'})
+        api.validate_payload(raw,{'plan_id','confirmed','irreversible_confirmation'},{'plan_id','confirmed'})
         raw=copy.deepcopy(raw)
         return self._job('image_sorter_execute',lambda cancel,progress:
             api.execute(raw,is_cancelled=cancel,on_progress=progress))

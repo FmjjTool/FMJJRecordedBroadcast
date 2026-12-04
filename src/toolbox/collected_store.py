@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -35,6 +36,29 @@ _CREATE_TABLE = (
     " data      TEXT NOT NULL)")
 
 COLLECTED_PLATFORM_KEYS = ("douyin", "bilibili", "weibo", "other")
+
+
+def _strict_schema(conn):
+    normalize = lambda value: re.sub(r'[\s"`\[\]]+', '', value or '').lower().replace('ifnotexists', '')
+    schema = conn.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+    if (len(schema) != 2 or schema[0][:2] != ('index', 'sqlite_autoindex_videos_1')
+            or schema[0][2] is not None or schema[1][:2] != ('table', 'videos')
+            or normalize(schema[1][2]) != normalize(_CREATE_TABLE)
+            or conn.execute('PRAGMA user_version').fetchone() != (0,)
+            or conn.execute('PRAGMA quick_check(1)').fetchone() != ('ok',)
+            or conn.execute('SELECT COUNT(*) FROM videos').fetchone()[0] > 100_000):
+        raise ValueError('采集主数据结构未知或超过预算，原库保留')
+
+
+def _strict_insert(rows, path):
+    from toolbox.collected_sqlite_store import database
+    with database(path, initialize=lambda db: db.execute(_CREATE_TABLE),
+                  validate=_strict_schema) as conn:
+        before = conn.total_changes
+        conn.execute('BEGIN IMMEDIATE')
+        conn.executemany("INSERT OR IGNORE INTO videos (dedup_key,platform,created_at,data) VALUES (?,?,?,?)", rows)
+        added = conn.total_changes - before
+    return added
 
 
 def db_path() -> Path:
@@ -64,21 +88,46 @@ def _row_of(info, now):
             json.dumps(asdict(info), ensure_ascii=False))
 
 
-def insert_items(items, db_path=None) -> int:
+def insert_items(items, db_path=None, *, strict: bool = False) -> int:
     """增量写入 collected.db，只插新行（主键冲突忽略），返回新增行数。"""
+    if type(strict) is not bool:
+        raise ValueError("采集存储校验模式无效")
+    if strict:
+        from toolbox.collected_sqlite_store import BatchBudget
+        budget = BatchBudget(items)
     rows = []
     now = time.time()
     for item in items or []:
         if item is None:
+            if strict:
+                raise ValueError("采集批次含空条目，未写入主数据")
             continue
         try:
-            rows.append(_row_of(item, now))
+            if strict:
+                from platforms.base import VideoInfo
+                if (type(item) is not VideoInfo or type(item.platform) is not str
+                        or item.platform not in {"bilibili", "acfun", "douyin", "weibo",
+                                                "kuaishou", "xiaohongshu"}
+                        or type(item.video_id) is not str or not 0 < len(item.video_id) <= 2048):
+                    raise ValueError
+                data = json.dumps(asdict(item), ensure_ascii=False, allow_nan=False)
+                if len(data.encode('utf-8')) > 1024**2:
+                    raise ValueError
+                row = (collect_key(item), item.platform, now, data)
+                budget.add(row)
+                rows.append(row)
+            else:
+                rows.append(_row_of(item, now))
         except Exception:
+            if strict:
+                raise ValueError("采集条目无法完整序列化，未写入主数据") from None
             continue
     if not rows:
         return 0
     try:
         with _lock:
+            if strict:
+                return _strict_insert(rows, _resolve_db_path(db_path))
             conn = _connect(db_path)
             try:
                 before = conn.total_changes
@@ -90,7 +139,12 @@ def insert_items(items, db_path=None) -> int:
                 return conn.total_changes - before
             finally:
                 conn.close()
-    except Exception:
+    except Exception as exc:
+        if strict:
+            from toolbox.recording_file_store import RecordingPartialError
+            if isinstance(exc, RecordingPartialError):
+                raise
+            raise RuntimeError("采集主数据写入失败，原有记录保留") from None
         return 0
 
 
@@ -386,20 +440,66 @@ def clear_items(db_path=None):
             conn.close()
 
 
-def ingest_items(items, *, incremental: bool = False, db_path=None, projector=None) -> dict:
+class CollectedIngestError(RuntimeError):
+    """A typed receipt for the existing primary -> derived write sequence."""
+    def __init__(self, store: str, *, primary_saved: bool | None, uncertain: bool = False):
+        self.store, self.primary_saved = store, primary_saved
+        self.uncertain = uncertain
+        message = ("采集主数据已保存，增量归档失败；完整主数据保留" if primary_saved
+                   else "采集主数据写入失败，未开始增量归档；原有记录保留")
+        if uncertain:
+            message = ("采集主数据已保存，增量归档结果待核对；恢复备份保留" if primary_saved
+                       else "采集主数据保存结果待核对，未开始增量归档；恢复备份保留")
+        super().__init__(message)
+
+
+def ingest_items(items, *, incremental: bool = False, db_path=None, projector=None,
+                 strict: bool = False) -> dict:
     """运行期唯一入库入口：先写 collected 主数据，增量模式再投影 increment。
 
     返回 `{平台: 新增条数}`；非增量模式返回空字典。projector 仅供隔离测试注入。
+    strict 仅用于新计划任务路径；主库成功而派生失败时抛出明确部分完成回执。
     """
+    if type(strict) is not bool:
+        raise ValueError("采集存储校验模式无效")
+    if strict and (type(items) is not list or len(items) > 100_000
+                   or type(incremental) is not bool):
+        raise ValueError("采集入库批次格式或数量无效")
     items = list(items or [])
     if not items:
         return {}
-    insert_items(items, db_path=db_path)
+    try:
+        insert_items(items, db_path=db_path, strict=strict)
+    except Exception as exc:
+        if strict:
+            from toolbox.recording_file_store import RecordingPartialError
+            uncertain = isinstance(exc, RecordingPartialError)
+            raise CollectedIngestError("primary", primary_saved=None if uncertain else False,
+                                       uncertain=uncertain) from None
+        raise
     if not incremental:
         return {}
     if projector is None:
-        from toolbox.collected_projection import project_items as projector
-    return projector(items)
+        from toolbox.collected_projection import project_items
+        projector = lambda batch: project_items(batch, strict=strict)
+    try:
+        receipt = projector(items)
+        if strict:
+            expected = {}
+            for item in items:
+                platform = item.platform
+                expected[platform] = expected.get(platform, 0) + 1
+            if (type(receipt) is not dict or set(receipt) != set(expected)
+                    or any(type(count) is not int or not 0 <= count <= expected[platform]
+                           for platform, count in receipt.items())):
+                raise ValueError
+        return receipt
+    except Exception as exc:
+        if strict:
+            from toolbox.recording_file_store import RecordingPartialError
+            raise CollectedIngestError("derived", primary_saved=True,
+                                       uncertain=isinstance(exc, RecordingPartialError)) from None
+        raise
 
 
 def patch_existing_metrics(patches, *, db_path=None) -> dict:

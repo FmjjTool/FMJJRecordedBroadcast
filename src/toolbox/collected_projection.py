@@ -8,10 +8,13 @@ collected.db 是「已获取」主数据；本模块是 increment.db 的唯一�
 from __future__ import annotations
 
 
-def project_items(items) -> dict:
+def project_items(items, *, strict: bool = False) -> dict:
     """把已获取条目投影到分平台增量库，返回 {平台: 新增条数}。"""
     from toolbox import increment_db
-    return increment_db.save_incremental(items)
+    if type(strict) is not bool:
+        raise ValueError("增量投影校验模式无效")
+    return (increment_db.save_incremental(items, strict=True) if strict
+            else increment_db.save_incremental(items))
 
 
 def increment_path():

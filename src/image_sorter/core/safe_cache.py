@@ -183,14 +183,30 @@ class Cache:
         self.connection.execute('BEGIN IMMEDIATE')
 
 
+class _VerifiedCloseKernel:
+    """Local facade: fail closed on unknown release; never retry a handle."""
+    def __init__(self, kernel):
+        self._kernel = kernel
+
+    def __getattr__(self, name):
+        return getattr(self._kernel, name)
+
+    def CloseHandle(self, handle):
+        if not self._kernel.CloseHandle(handle):
+            raise ValueError('媒体缓存句柄关闭未核实，已停止后续处理')
+        return True
+
+
 @contextmanager
-def session(cache_root, *, check=lambda: None):
+def session(cache_root, *, check=lambda: None, verified_close=False):
     """Open only the owner-selected canonical cache, after native pinning.
 
     No user-supplied SQL, attachment, extension or schema migration is accepted.
     The existing three desktop tables are created only on explicit analysis or
     confirmed classification, never on overview/scan/metadata/preview.
     """
+    if type(verified_close) is not bool:
+        raise ValueError('媒体缓存关闭校验选项不正确')
     from toolbox.native_media_directory import locked_directory
     from toolbox.recording_file_store import _lifetime_lock
     connection = None
@@ -198,6 +214,11 @@ def session(cache_root, *, check=lambda: None):
     settlement_error = '媒体记录整理未完成，已停止后续处理；请核对实际回执'
     with ExitStack() as stack:
         directory = stack.enter_context(locked_directory(cache_root, create=True))
+        if verified_close:
+            # The directory and every registered ancestor finalizer retain this
+            # same native instance. This affects only this session, including
+            # sidecar and lifetime-lock release, never shared DLL functions.
+            directory.native.k = _VerifiedCloseKernel(directory.native.k)
         info, _ = directory.native.info(directory.handle)
         stack.enter_context(_lifetime_lock(directory.native, directory.handle,
                                            (info.volume, info.index_high, info.index_low)))

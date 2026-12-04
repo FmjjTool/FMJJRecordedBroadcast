@@ -91,7 +91,7 @@ class Budget:
             if self.reason is None:
                 self.reason = (code, message)
             reason = self.reason
-        raise MediaDownloadError(*reason)
+        raise MediaDownloadError(*reason) from None
 
     def stopped(self):
         if self.reason is not None or time.monotonic() >= self.deadline:
@@ -118,7 +118,11 @@ class Budget:
             try:
                 self.checkpoint()
             except Exception:
-                if self.cancelled and self.cancelled():
+                try:
+                    cancelled = bool(self.cancelled and self.cancelled())
+                except Exception:
+                    self.stop('checkpoint', '下载状态校验失败，已停止')
+                if cancelled:
                     self.stop('cancelled', '下载已取消，已完成文件保留')
                 self.stop('checkpoint', '下载资源检查失败，已停止')
         if time.monotonic() >= self.deadline:
@@ -155,7 +159,10 @@ def target(url, platform, *, api=False, page=False):
     try:
         if type(url) is not str or platform not in _CDNS:
             raise ValueError
-        host = urlsplit(url).hostname or ''
+        parts = urlsplit(url)
+        host = parts.hostname or ''
+        if parts.netloc not in (host, host + ':443'):
+            raise ValueError
         host, path = wire._target(url, wire._Policy(host, frozenset(), ''))
         if page:
             parts = urlsplit(url)
@@ -191,7 +198,7 @@ def _headers(platform, cookie, *, api):
     return headers
 
 
-def _connect(host, path, headers, budget):
+def _connect(host, path, headers, budget, *, method='GET'):
     connection = raw = None
     try:
         with _slot(_DNS, budget):
@@ -207,7 +214,7 @@ def _connect(host, path, headers, budget):
         connection._download_socket.settimeout(min(20., max(.01, budget.deadline-time.monotonic())))
         wire._watch_transfer(connection, budget.stopped, budget.deadline)
         budget.check(effect=True)
-        connection.request('GET', path, headers=headers)
+        connection.request(method, path, headers=headers)
         raw = connection.getresponse()
         budget.check()
         return connection, raw
@@ -218,13 +225,35 @@ def _connect(host, path, headers, budget):
 
 
 class Response:
-    def __init__(self, response, budget):
+    def __init__(self, response, budget, *, method='GET', byte_range=None):
         self.raw, self.budget = response, budget
         self.status = response.status_code
         self.headers = response.headers
         self.length = response.content_length
+        self.total = self.length
+        self.method, self.expected = method, self.length
+        content_range = self.headers.get('content-range')
+        if byte_range is not None and self.status == 206:
+            match = re.fullmatch(r'bytes ([0-9]{1,10})-([0-9]{1,10})/([0-9]{1,10})',
+                                 content_range or '')
+            if match is None:
+                raise MediaDownloadError('range', '下载分段响应范围无效')
+            first, last, total = map(int, match.groups())
+            expected = last - first + 1
+            if ((first, last) != byte_range or not 0 <= first <= last < total <= MAX_FILE_BYTES
+                    or self.length is not None and self.length != expected):
+                raise MediaDownloadError('range', '下载分段响应与请求不一致')
+            self.total, self.expected = total, expected
+        elif content_range is not None or self.status == 206:
+            raise MediaDownloadError('range', '下载响应出现未请求的分段范围')
+        elif byte_range is not None and byte_range != (0, 0):
+            raise MediaDownloadError('range', '平台未按请求返回完整分段')
+        if self.length is not None and not 0 < self.length <= MAX_FILE_BYTES:
+            raise MediaDownloadError('size', '下载响应大小无效或超过单文件上限')
 
     def chunks(self, *, maximum=MAX_FILE_BYTES):
+        if self.method == 'HEAD':
+            raise MediaDownloadError('input', '下载大小探测不接受响应正文')
         if type(maximum) is not int or not 0 < maximum <= MAX_FILE_BYTES:
             raise MediaDownloadError('input', '下载单文件预算无效')
         if self.length is not None and not 0 < self.length <= maximum:
@@ -234,12 +263,14 @@ class Response:
             for chunk in self.raw.iter_content(64*1024):
                 self.budget.consume(len(chunk))
                 used += len(chunk)
-                if used > maximum:
+                if used > maximum or self.expected is not None and used > self.expected:
                     raise MediaDownloadError('size', '下载响应超过单文件上限')
                 yield chunk
             self.budget.check()
             if used == 0:
                 raise MediaDownloadError('empty', '下载响应为空')
+            if self.expected is not None and used != self.expected:
+                raise MediaDownloadError('size', '下载响应未完整接收')
         except MediaDownloadError:
             raise
         except Exception:
@@ -248,10 +279,18 @@ class Response:
 
 
 @contextmanager
-def open_response(url, platform, budget, *, api=False, cookie='', page=False):
-    """GET only; API redirects reject, CDN redirects are revalidated each hop."""
+def open_response(url, platform, budget, *, api=False, cookie='', page=False,
+                  method='GET', byte_range=None):
+    """Controlled GET/HEAD; finite media ranges and every CDN hop are checked."""
     if type(budget) is not Budget:
         raise MediaDownloadError('input', '缺少受控下载预算')
+    if (method not in ('GET', 'HEAD')
+            or method == 'HEAD' and (api or page or byte_range is not None)
+            or byte_range is not None and (api or page or cookie
+                or type(byte_range) is not tuple or len(byte_range) != 2
+                or any(type(value) is not int for value in byte_range)
+                or not 0 <= byte_range[0] <= byte_range[1] < MAX_FILE_BYTES)):
+        raise MediaDownloadError('input', '下载方法或分段参数无效')
     host, path = target(url, platform, api=api, page=page)
     if cookie and platform == 'douyin' and (host, urlsplit(url).path) not in _EMOJI_AUTH_ROUTES:
         raise MediaDownloadError('identity', '该表情端点不接受身份信息')
@@ -259,13 +298,18 @@ def open_response(url, platform, budget, *, api=False, cookie='', page=False):
             and (host, urlsplit(url).path) != _BILI_ROOM_AUTH_ROUTE):
         raise MediaDownloadError('identity', '该B站端点不接受身份信息')
     headers = _headers(platform, cookie, api=api)
+    if byte_range is not None:
+        headers['Range'] = f'bytes={byte_range[0]}-{byte_range[1]}'
     with _slot(_TRANSFERS, budget):
         for hop in range(MAX_REDIRECTS+1):
             budget.check(effect=True)
             budget.consume(request=True)
             connection = raw = None
             try:
-                connection, raw = _connect(host, path, headers, budget)
+                if method == 'GET':
+                    connection, raw = _connect(host, path, headers, budget)
+                else:
+                    connection, raw = _connect(host, path, headers, budget, method=method)
                 try:
                     response = wire.DownloadResponse(connection, raw, budget.stopped, budget.deadline)
                 except Exception:
@@ -284,11 +328,13 @@ def open_response(url, platform, budget, *, api=False, cookie='', page=False):
                     host, path = target(following, platform)
                     url = following
                     continue
-                if response.status_code != 200:
+                if response.status_code != 200 and not (byte_range is not None and response.status_code == 206):
+                    if method == 'HEAD' and response.status_code in (405, 501):
+                        raise MediaDownloadError('unsupported', '平台不支持媒体大小探测')
                     code = 'expired' if response.status_code in {401,403,410} else 'http'
                     raise MediaDownloadError(code, '下载地址已失效或平台拒绝，请重新采集后重试'
                                              if code == 'expired' else '平台未返回可下载内容')
-                yield Response(response, budget)
+                yield Response(response, budget, method=method, byte_range=byte_range)
                 return
             except MediaDownloadError:
                 raise

@@ -178,7 +178,7 @@ def _row_of(info, now_str: str) -> tuple:
     return _norm_platform(platform), row
 
 
-def _ensure_migrated(conn):
+def _ensure_migrated(conn, *, commit=True):
     """历史表结构迁移：补 content_key 列并回填，不删除任何行。幂等。
 
     dedup_v1 是历史迁移标记，名称保留；旧版本曾在该标记下执行跨表删重，
@@ -208,23 +208,85 @@ def _ensure_migrated(conn):
                 ' AND ("content_key" IS NULL OR "content_key"="")', updates)
     conn.execute("INSERT OR REPLACE INTO _meta (key, value) VALUES ('dedup_v1', ?)",
                  (str(int(time.time())),))
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
-def save_incremental(posts) -> dict:
+def _strict_schema(conn):
+    allowed = {"bilibili", "acfun", "douyin", "weibo", "kuaishou", "xiaohongshu"}
+    normalize = lambda value: re.sub(r'[\s"`\[\]]+', '', value or '').lower().replace('ifnotexists', '')
+    schema = conn.execute('SELECT type,name,tbl_name,sql FROM sqlite_master').fetchall()
+    for kind, name, table, sql in schema:
+        if kind == 'table':
+            if name == '_meta':
+                fields = [(r[1], r[2], r[5]) for r in conn.execute('PRAGMA table_info(_meta)')]
+                if (fields != [('key', 'TEXT', 1), ('value', 'TEXT', 0)]
+                        or normalize(sql) != normalize('CREATE TABLE _meta (key TEXT PRIMARY KEY, value TEXT)')):
+                    raise ValueError('增量归档元数据结构未知')
+            elif name in allowed:
+                fields = [(r[1], r[2], r[5]) for r in conn.execute(f'PRAGMA table_info("{name}")')]
+                expected = [(key, typ.replace(' PRIMARY KEY',''), int(index == 0))
+                            for index,(key,typ) in enumerate(COLUMNS)]
+                schemas = [f'CREATE TABLE "{name}" (' + ', '.join(f'"{key}" {typ}'
+                           for key,typ in columns) + ')' for columns in (COLUMNS, COLUMNS[:-1])]
+                if fields not in (expected, expected[:-1]) or normalize(sql) not in {normalize(s) for s in schemas}:
+                    raise ValueError('增量归档字段结构未知')
+                if conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0] > 100_000:
+                    raise ValueError('增量归档超过行数预算')
+            else:
+                raise ValueError('增量归档含未知表结构')
+        elif not (kind == 'index' and table in allowed | {'_meta'}
+                  and name == 'sqlite_autoindex_' + table + '_1' and sql is None):
+            raise ValueError('增量归档含未知索引或执行结构')
+    if (conn.execute('PRAGMA user_version').fetchone() != (0,)
+            or conn.execute('PRAGMA quick_check(1)').fetchone() != ('ok',)):
+        raise ValueError('增量归档未通过完整性校验')
+
+
+def _strict_save(rows_by_platform):
+    from toolbox.collected_sqlite_store import database
+    with database(db_path(), initialize=lambda conn: _ensure_migrated(conn, commit=False),
+                  validate=_strict_schema) as conn:
+        conn.execute('BEGIN IMMEDIATE')
+        _ensure_migrated(conn, commit=False)
+        added = {}
+        for platform, rows in rows_by_platform.items():
+            _ensure_table(conn, platform)
+            cursor = conn.executemany(
+                f'INSERT OR IGNORE INTO "{platform}" ({", ".join(_COL_NAMES)}) '
+                f'VALUES ({", ".join("?" * len(_COL_NAMES))})', rows)
+            added[platform] = cursor.rowcount
+    return added
+
+
+def save_incremental(posts, *, strict: bool = False) -> dict:
     """批量入库（分平台分表，表内按 dedup_key 去重，跨平台不去重）。
 
     posts: VideoInfo 或 to_dict() 字典列表。返回 {平台: 新增条数}。
     """
     from datetime import datetime
+    if type(strict) is not bool:
+        raise ValueError("增量归档校验模式无效")
+    if strict:
+        from toolbox.collected_sqlite_store import BatchBudget
+        budget = BatchBudget(posts)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     rows_by_platform: dict[str, list] = {}
     for p in posts or []:
         if p is None:
+            if strict:
+                raise ValueError("增量归档批次含空条目，未写入本批次")
             continue
         try:
             platform, row = _row_of(p, now_str)
+            if strict and (not row[0] or platform not in {"bilibili", "acfun", "douyin",
+                           "weibo", "kuaishou", "xiaohongshu"}):
+                raise ValueError
+            if strict:
+                budget.add(row)
         except Exception:
+            if strict:
+                raise ValueError("增量归档含无效条目，未写入本批次") from None
             continue
         rows_by_platform.setdefault(platform, []).append(row)
     if not rows_by_platform:
@@ -232,6 +294,8 @@ def save_incremental(posts) -> dict:
     added = {}
     try:
         with _lock:
+            if strict:
+                return _strict_save(rows_by_platform)
             conn = _connect()
             try:
                 _ensure_migrated(conn)
@@ -244,7 +308,12 @@ def save_incremental(posts) -> dict:
                 conn.commit()
             finally:
                 conn.close()
-    except Exception:
+    except Exception as exc:
+        if strict:
+            from toolbox.recording_file_store import RecordingPartialError
+            if isinstance(exc, RecordingPartialError):
+                raise
+            raise RuntimeError("增量归档写入失败，原有完整记录保留") from None
         pass
     return added
 

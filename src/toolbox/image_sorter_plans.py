@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
 import copy
+import json
 from datetime import datetime
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ from image_sorter.core.shortcut_spec import browser_spec
 from image_sorter.core import rename_library_spec as library
 from . import image_sorter_guard as guard
 from . import image_sorter_media as media
+from . import media_tree_delete as tree_delete
 from .image_sorter_guard import recording_directory
 from .recording_file_store import RecordingPartialError
 
@@ -32,6 +34,8 @@ _TTL, _RECEIPT_TTL, _CAP = 300, 86400, 32
 _TOKEN = re.compile(r'^[a-f0-9]{32}$')
 _MAX_BATCH = 200
 _NO_CONTINUATION = object()
+_CLEAR_CONFIRMATION = 'permanent_clear_contents'
+_MAX_CLEAR_DTO = 512 * 1024
 
 
 def payload(raw, allowed, required=()):
@@ -669,14 +673,179 @@ def _target_state(settings, name, *, allow_builtin=False,allow_missing=False):
             'exists':True,'root_identity':root_id,'parent':root_state,'directory':state}
 
 
+def _clear_public(value):
+    """Full manifest must survive the final output policy without rewriting."""
+    from .output_privacy import json_bytes
+    encoded = json_bytes(value)
+    if type(encoded) is not bytes or len(encoded) > _MAX_CLEAR_DTO:
+        raise ValueError('清空名单超过完整确认预算，请缩小目录范围')
+    decoded = json.loads(encoded)
+    nodes = 0
+    def same(left,right):
+        nonlocal nodes
+        nodes += 1
+        if nodes > 18000 or type(left) is not type(right):
+            return False
+        if type(left) is dict:
+            nodes += len(left)
+            return set(left)==set(right) and all(same(v,right[k]) for k,v in left.items())
+        if type(left) is list:
+            return len(left)==len(right) and all(same(a,b) for a,b in zip(left,right))
+        return type(left) in (str,int,bool,type(None)) and left==right
+    if not same(value,decoded):
+        raise ValueError('清空名单无法完整准确展示，已拒绝操作')
+    return value
+
+
+def _clear_counts(items):
+    return {'files':sum(v['kind']!='directory' for v in items),
+        'media_files':sum(v['kind']=='media' for v in items),
+        'other_files':sum(v['kind']=='other_file' for v in items),
+        'directories':sum(v['kind']=='directory' for v in items),
+        'bytes':sum(v['size'] for v in items if v['kind']!='directory')}
+
+
+def _clear_forbidden(ctx):
+    # Native deletion owner pins these configured directories without reading
+    # their contents. Alias/ancestor comparisons use native identities.
+    return list(dict.fromkeys([*ctx['settings']['source_folders'],
+        str(Path(ctx['cache_root']).parent)]))
+
+
+def _clear_receipt_base(token,stored):
+    rows=stored['clear_items'];hashes=stored['clear_snapshot']['media_md5']
+    count=stored['clear_counts']['media_files']
+    return {'plan_id':token,'action':'folder_clear','name':stored['name'],
+        'status':'rejected','irreversible':True,'root_retained':None,
+        'can_retry':False,'count':len(rows),'counts':copy.deepcopy(stored['clear_counts']),
+        'ok':0,'failed':len(rows),
+        'ledger':{'state':'not_started' if count else 'not_applicable',
+            'media_files':count,'unique_hashes':len(hashes),'verified_hashes':0},
+        'items':[{'entry_id':row['entry_id'],'rel':row['rel'],'kind':row['kind'],
+            'status':'not_attempted','deletion_verified':False,
+            'classified_recorded':False if row['ledger_required'] else None} for row in rows],
+        'summary':'清空尚未开始；不会自动重试或继续删除。'}
+
+
+def _plan_folder_clear(raw,budget,cancel,progress):
+    payload(raw,{'action','name'},{'action','name'})
+    name=guard.relative(raw['name'])
+    with context() as ctx:
+        if not ctx['settings']['work_dir']:
+            raise ValueError('请先设置分类工作目录')
+        base=guard.root(ctx['settings']['work_dir'])
+        def notify(value):
+            budget.report(value['entries'],tree_delete.MAX_ENTRIES,'校验完整清空名单')
+        snapshot=tree_delete.observe(base,name,formats=SUPPORTED_FORMATS,
+            forbidden_roots=_clear_forbidden(ctx),cancel=cancel,progress=notify)
+        budget.check()
+        items=[]
+        for row in snapshot['entries']:
+            directory=row['kind']=='directory'
+            required=not directory and bool(row['md5'])
+            items.append({'entry_id':row['entry_id'],'rel':row['path'],
+                'kind':'directory' if directory else 'media' if required else 'other_file',
+                'size':0 if directory else row['size'],'ledger_required':required})
+        if sum(len(v['rel'].encode('utf-8')) for v in items)>65536:
+            raise ValueError('清空名单名称超过完整确认预算，请缩小范围')
+        stored={'revision':ctx['revision'],'action':'folder_clear','name':name,'rows':[],
+            'clear_base':base,'clear_snapshot':snapshot,'clear_items':items,
+            'clear_counts':_clear_counts(items),'cache_root':ctx['cache_root']}
+        result={'plan_id':'0'*32,'expires_in':_TTL,'action':'folder_clear','name':name,
+            'count':len(items),'items':copy.deepcopy(items),'counts':copy.deepcopy(stored['clear_counts']),
+            'irreversible':True,'confirmation':_CLEAR_CONFIRMATION,
+            'non_media_policy':'included_explicitly',
+            'md5_policy':'commit_all_supported_media_before_delete',
+            'summary':'永久删除此目录的全部内容，保留目录本身；非媒体文件也包含在内，不支持撤销。'}
+        _clear_public(result)
+        # Prove even the largest terminal receipt is displayable before minting
+        # deletion authority. No partial/truncated list may become executable.
+        _clear_public(_clear_receipt_base('0'*32,stored))
+        result['plan_id']=_put(_PLANS,stored)
+        return _clear_public(result)
+
+
+def _execute_folder_clear(token,stored,budget,cancel,progress):
+    result=_clear_receipt_base(token,stored)
+    owner=None;native_result=None;ledger_attempted=False
+    try:
+        _clear_public(result)
+        with context() as ctx:
+            if (ctx['revision']!=stored['revision'] or ctx['cache_root']!=stored['cache_root']
+                    or guard.root(ctx['settings']['work_dir'])!=stored['clear_base']):
+                raise ValueError('清空设置已变化')
+            def notify(value):
+                budget.report(value['entries'],tree_delete.MAX_ENTRIES,'核验永久清空实际结果')
+            with ExitStack() as stack:
+                owner=stack.enter_context(tree_delete.pinned_tree(stored['clear_base'],stored['name'],
+                    stored['clear_snapshot'],formats=SUPPORTED_FORMATS,
+                    forbidden_roots=_clear_forbidden(ctx),cancel=cancel,progress=notify))
+                budget.check()
+                hashes=stored['clear_snapshot']['media_md5']
+                if hashes:
+                    ledger_attempted=True
+                    result['ledger']['state']='uncertain'
+                    with safe_cache.session(ctx['cache_root'],check=budget.check,verified_close=True) as cache:
+                        cache.mark(hashes)
+                    result['ledger'].update(state='recorded',verified_hashes=len(hashes))
+                    for item in result['items']:
+                        if item['kind']=='media':
+                            item['classified_recorded']=True
+                native_result=owner.delete_all(before_delete=lambda:
+                    result['ledger']['state'] in {'recorded','not_applicable'})
+            # Tree finalizers update the same receipt only after every owned
+            # close is verified. Never publish a pre-close successful result.
+            if owner.close_status!='verified':
+                raise ValueError('清空会话关闭未核实')
+        if native_result is None or owner.close_status!='verified':
+            raise ValueError('清空回执未核实')
+        result['status']=native_result['status']
+    except (guard.Cancelled,media.MediaCancelled,tree_delete.TreeCancelled):
+        result['status']='partial' if result['ledger']['state']=='recorded' else 'uncertain' if ledger_attempted else 'cancelled'
+    except Exception as exc:
+        uncertain=(ledger_attempted and result['ledger']['state']!='recorded'
+            or getattr(exc,'close_status','')=='uncertain'
+            or owner is not None and owner.close_status!='verified')
+        result['status']='uncertain' if uncertain else 'partial' if result['ledger']['state']=='recorded' else 'rejected'
+    finally:
+        if native_result is not None:
+            by_id={v['entry_id']:v for v in native_result['entries']}
+            for item in result['items']:
+                actual=by_id[item['entry_id']]
+                item['deletion_verified']=actual['deletion_verified'] is True
+                item['status']='completed' if item['deletion_verified'] else actual['status']
+            if native_result['status']=='uncertain' or native_result['close_status']=='uncertain':
+                result['status']='uncertain'
+            elif (result['status'] in {'cancelled','rejected'}
+                    and (result['ledger']['state']=='recorded'
+                         or any(v['deletion_verified'] for v in result['items']))):
+                result['status']='partial'
+            if native_result['target_verified'] and native_result['close_status']=='verified':
+                result['root_retained']=True
+        if result['ledger']['state']=='uncertain':
+            for item in result['items']:
+                if item['kind']=='media':
+                    item['classified_recorded']=None
+        result['ok']=sum(v['deletion_verified'] for v in result['items'])
+        result['failed']=len(result['items'])-result['ok']
+        result['summary']=(f'永久清空实际删除并核实 {result["ok"]} 项，未完成 {result["failed"]} 项；'
+            f'MD5 状态 {result["ledger"]["state"]}，清空状态 {result["status"]}。不会自动重试，不支持撤销。')
+        with _LOCK:
+            stored['running']=False
+            stored['receipt']=copy.deepcopy(result)
+    return _public_receipt(token,stored)
+
+
 def plan(raw, *, is_cancelled=None, on_progress=None):
     payload(raw, {'action','refs','target','name','new_name','options','original_plan_id','next_ref','template_name','tags'}, {'action'})
     action=raw['action']
-    if type(action) is not str or action not in {'copy','move','delete','rename','output','folder_create','folder_rename','folder_archive','undo'}:
+    if type(action) is not str or action not in {'copy','move','delete','rename','output','folder_create','folder_rename','folder_archive','folder_clear','undo'}:
         raise ValueError('媒体操作不正确')
     budget=guard.Budget(is_cancelled,on_progress)
     if action=='undo':
         return _plan_undo(raw,budget)
+    if action=='folder_clear':
+        return _plan_folder_clear(raw,budget,is_cancelled,on_progress)
     with context() as ctx:
         settings=ctx['settings']
         folder=action.startswith('folder_')
@@ -944,6 +1113,8 @@ def _undo_info(stored):
 
 def _public_receipt(token,stored):
     result=copy.deepcopy(stored['receipt'])
+    if stored['action']=='folder_clear':
+        return _clear_public(result)
     undo=_undo_info(stored)
     if undo is not None:
         result['undo']=undo
@@ -1120,7 +1291,7 @@ def _folder_effect(stored,budget):
 
 
 def execute(raw, *, is_cancelled=None, on_progress=None):
-    payload(raw,{'plan_id','confirmed'},{'plan_id','confirmed'})
+    payload(raw,{'plan_id','confirmed','irreversible_confirmation'},{'plan_id','confirmed'})
     token=raw['plan_id']
     if raw['confirmed'] is not True or type(token) is not str or _TOKEN.fullmatch(token) is None:
         raise ValueError('请确认有效的媒体预览计划')
@@ -1131,6 +1302,12 @@ def execute(raw, *, is_cancelled=None, on_progress=None):
             raise ValueError('计划已过期，请核对目录后重新预览')
         if stored.get('running') or stored.get('receipt'):
             raise ValueError('此计划已提交；请查看原计划回执，不要重复执行')
+        if stored['action']=='folder_clear':
+            if (type(raw.get('irreversible_confirmation')) is not str
+                    or raw['irreversible_confirmation']!=_CLEAR_CONFIRMATION):
+                raise ValueError('请明确确认永久清空目录内容，操作不可撤销')
+        elif 'irreversible_confirmation' in raw:
+            raise ValueError('此媒体操作不接受永久清空确认字段')
         if stored['action']=='undo':
             original=_PLANS.get(stored['original_plan_id'])
             if (original is None or original.get('undo_claim')!=stored['claim']
@@ -1141,6 +1318,8 @@ def execute(raw, *, is_cancelled=None, on_progress=None):
     budget=guard.Budget(is_cancelled,on_progress)
     if stored['action']=='undo':
         return _execute_undo(token,stored,budget)
+    if stored['action']=='folder_clear':
+        return _execute_folder_clear(token,stored,budget,is_cancelled,on_progress)
     rows=stored['rows']
     result={'plan_id':token,'status':'rejected','ok':0,'failed':0,'items':[]}
     effect=False
