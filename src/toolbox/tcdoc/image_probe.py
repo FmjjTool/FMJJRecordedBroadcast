@@ -535,7 +535,12 @@ def worker_main() -> int:
         decoder.join(1.0)
         if decoder.is_alive() or decoder.exitcode != 0:
             raise ImageProbeError("decode")
-        destination.write(result)
+        pending = memoryview(result)
+        while pending:
+            written = destination.write(pending)
+            if type(written) is not int or not 0 < written <= len(pending):
+                raise ImageProbeError("protocol")
+            pending = pending[written:]
         destination.flush()
         return 0
     except BaseException:

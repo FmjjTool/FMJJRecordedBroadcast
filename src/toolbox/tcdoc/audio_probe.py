@@ -328,7 +328,12 @@ def worker_main() -> int:
     except BaseException:
         encoded = b'{"ok":false,"reason":"decode"}'
     try:
-        sys.stdout.buffer.write(encoded)
+        pending = memoryview(encoded)
+        while pending:
+            written = sys.stdout.buffer.write(pending)
+            if type(written) is not int or not 0 < written <= len(pending):
+                raise AudioProbeError("protocol")
+            pending = pending[written:]
         sys.stdout.buffer.flush()
         return 0
     except BaseException:

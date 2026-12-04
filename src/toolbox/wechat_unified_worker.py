@@ -8,7 +8,7 @@ import time
 
 from toolbox.wechat_capture_worker import (
     _Candidate, _Commands, _DIAGNOSTIC_FIELDS, _MAX_COMMAND, _MAX_TIMEOUT,
-    _ParentWatch, _ProtocolError, _SAFE_CODES, _private_stdio,
+    _ParentWatch, _ProtocolError, _SAFE_CODES, _private_stdio, _command_json,
 )
 from toolbox.wechat_capture_windows import CaptureNativeError
 from toolbox.wechat_video_protocol import DIAGNOSTIC_STAGES
@@ -35,7 +35,7 @@ class _Modes(_Commands):
                     return
                 if len(line) > _MAX_COMMAND or not line.endswith(b'\n'):
                     raise _ProtocolError()
-                value = json.loads(line)
+                value = _command_json(line)
                 if not isinstance(value, dict):
                     raise _ProtocolError()
                 if not first and value == {'command': 'stop'}:
@@ -118,7 +118,7 @@ def run_worker(reader, writer, *, certificate_factory=None, lease_factory=None,
             pending = memoryview(line)
             while pending:
                 count = writer.write(pending)
-                if type(count) is not int or count <= 0:
+                if type(count) is not int or not 0 < count <= len(pending):
                     raise OSError
                 pending = pending[count:]
             writer.flush()
@@ -278,7 +278,7 @@ def run_worker(reader, writer, *, certificate_factory=None, lease_factory=None,
                 records.get_nowait()
             except queue.Empty:
                 break
-    return int(state == 'error')
+    return int(state == 'error' or output_failed)
 
 
 def main():

@@ -38,6 +38,22 @@ class _ProtocolError(RuntimeError):
     pass
 
 
+def _command_json(line):
+    """Reject ambiguous keys and non-JSON constants on every command pipe."""
+    def pairs(items):
+        value = {}
+        for key, item in items:
+            if key in value:
+                raise _ProtocolError()
+            value[key] = item
+        return value
+
+    def constant(_value):
+        raise _ProtocolError()
+
+    return json.loads(line, object_pairs_hook=pairs, parse_constant=constant)
+
+
 class _PollingPipeReader:
     """Read only available pipe bytes so closing an idle input cannot hang."""
 
@@ -200,7 +216,7 @@ class _Commands:
                     return
                 if len(line) > _MAX_COMMAND or not line.endswith(b"\n"):
                     raise _ProtocolError()
-                value = json.loads(line)
+                value = _command_json(line)
                 if not isinstance(value, dict):
                     raise _ProtocolError()
                 if first:
@@ -253,7 +269,7 @@ class _Output:
             pending = memoryview(line)
             while pending:
                 written = self.stream.write(pending)
-                if not isinstance(written, int) or written <= 0:
+                if type(written) is not int or not 0 < written <= len(pending):
                     raise _ProtocolError()
                 pending = pending[written:]
             self.stream.flush()
@@ -465,7 +481,7 @@ def run_worker(reader, writer, *, certificate_factory=None, lease_factory=None,
                     diagnostics=diagnostic_snapshot())
         value = None
         candidate.clear()
-    return 1 if state == "error" else 0
+    return 1 if state == "error" or output.failed else 0
 
 
 def main() -> int:

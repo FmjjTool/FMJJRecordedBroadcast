@@ -133,7 +133,7 @@ def main():
         offset = 0
         while offset < len(data):
             written = protocol.write(data[offset:])
-            if not written:
+            if type(written) is not int or not 0 < written <= len(data) - offset:
                 return 2
             offset += written
         return 0

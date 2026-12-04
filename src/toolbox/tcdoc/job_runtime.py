@@ -1368,7 +1368,12 @@ def worker_main() -> int:
         with lock:
             if sent + len(encoded) > MAX_IPC_BYTES:
                 raise JobRuntimeError("protocol")
-            destination.write(encoded)
+            pending = memoryview(encoded)
+            while pending:
+                written = destination.write(pending)
+                if type(written) is not int or not 0 < written <= len(pending):
+                    raise JobRuntimeError("protocol")
+                pending = pending[written:]
             destination.flush()
             sent += len(encoded)
     status_count = 0
