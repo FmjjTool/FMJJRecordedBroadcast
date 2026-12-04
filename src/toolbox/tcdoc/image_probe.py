@@ -59,7 +59,7 @@ class ImageProbeError(ValueError):
         super().__init__("图片校验未通过")
 
 
-def _policy(value):
+def _policy(value, *, max_side_limit=32768):
     names = {"length", "max_bytes", "max_pixels", "max_side", "max_frames", "max_total_pixels"}
     if type(value) is not dict or set(value) != names:
         raise ImageProbeError("input")
@@ -67,7 +67,7 @@ def _policy(value):
         raise ImageProbeError("input")
     if not (0 < value["length"] <= value["max_bytes"] <= _MAX_BYTES
             and 0 < value["max_pixels"] <= 80_000_000
-            and 0 < value["max_side"] <= 32768
+            and 0 < value["max_side"] <= max_side_limit
             and 0 < value["max_frames"] <= 256
             and 0 < value["max_total_pixels"] <= 256_000_000):
         raise ImageProbeError("input")
@@ -101,8 +101,18 @@ def _request_policy(value):
     if type(value) is not dict or "operation" not in value:
         return _policy(value)
     if value.get("operation") == "validate":
-        source = _policy({key: val for key, val in value.items() if key != "operation"})
-        return {**source, "operation": "validate"}
+        first_frame_only = value.get("first_frame_only", False)
+        if type(first_frame_only) is not bool:
+            raise ImageProbeError("input")
+        extra = {"operation"} | ({"first_frame_only"} if first_frame_only else set())
+        source = _policy({key: val for key, val in value.items() if key not in extra},
+                         max_side_limit=16_777_216 if first_frame_only else 32768)
+        if set(value) != set(source) | extra:
+            raise ImageProbeError("input")
+        result = {**source, "operation": "validate"}
+        if first_frame_only:
+            result["first_frame_only"] = True
+        return result
     if value.get("operation") == "metadata":
         extra = {"operation", "require_heif"}
         if "include_exif_ifd" in value:
@@ -136,16 +146,21 @@ def _request_policy(value):
             raise ImageProbeError("input")
         return dict(value)
     extra = {"operation", "raster_side", "raster_pixels", "raster_bytes"}
-    for flag in ("extended_formats", "auto_orient"):
+    for flag in ("extended_formats", "auto_orient", "first_frame_only"):
         if flag in value:
             extra.add(flag)
             if type(value[flag]) is not bool:
                 raise ImageProbeError("input")
     extended = value.get("extended_formats", False)
-    source = _policy({key: val for key, val in value.items() if key not in extra})
+    first_frame_only = value.get("first_frame_only", False)
+    side_limit = (16_777_216 if first_frame_only else
+                  MAX_GENERAL_RASTER_SIDE if extended else MAX_RASTER_SIDE)
+    source = _policy({key: val for key, val in value.items() if key not in extra},
+                     max_side_limit=side_limit)
     if (set(value) != set(source) | extra or value["operation"] != "raster"
-            or any(type(value[key]) is not int for key in extra - {"operation", "extended_formats", "auto_orient"})
-            or not 0 < value["raster_side"] <= (MAX_GENERAL_RASTER_SIDE if extended else MAX_RASTER_SIDE)
+            or any(type(value[key]) is not int for key in extra - {
+                "operation", "extended_formats", "auto_orient", "first_frame_only"})
+            or not 0 < value["raster_side"] <= side_limit
             or not 0 < value["raster_pixels"] <= (MAX_GENERAL_RASTER_PIXELS if extended else MAX_RASTER_PIXELS)
             or not 4 <= value["raster_bytes"] <= (MAX_GENERAL_RASTER_BYTES if extended else MAX_RASTER_BYTES)):
         raise ImageProbeError("input")
@@ -176,35 +191,77 @@ def _decode_raster(data, policy):
         _register_heif(data)
         formats = _GENERAL_FORMATS
     formats = _allowed_formats(policy, formats)
-    source = _decode_bytes(data, policy, formats)
-    with Image.open(io.BytesIO(data), formats=tuple(formats)) as source_image:
-        source_image.seek(0)
-        # EXIF auto-orientation is opt-in to preserve each existing caller's behavior.
-        oriented = (ImageOps.exif_transpose(source_image)
-                    if policy.get("auto_orient", False) else source_image)
+    if policy.get("first_frame_only", False):
         try:
-            if oriented is not source_image:
-                source = {**source, "width": oriented.width, "height": oriented.height}
-            # The allocation from compressed input remains inside the owned Job.
-            image = oriented.convert("RGBA")
-        finally:
-            if oriented is not source_image:
-                oriented.close()
-        side = policy["raster_side"]
-        pixels = min(policy["raster_pixels"], policy["raster_bytes"] // 4)
-        width, height = image.size
-        scale = min(1.0, side / width, side / height, math.sqrt(pixels / (width * height)))
-        shown = (max(1, int(width * scale)), max(1, int(height * scale)))
-        shown = (min(shown[0], pixels), min(shown[1], pixels))
-        if shown[0] * shown[1] > pixels:
-            shown = ((max(1, pixels // shown[1]), shown[1]) if shown[0] >= shown[1]
-                     else (shown[0], max(1, pixels // shown[0])))
-        if shown != image.size:
-            image = image.resize(shown, Image.Resampling.LANCZOS)
-        width, height = image.size
-        raw = image.tobytes("raw", "RGBA")
-    raster = {"width": width, "height": height, "stride": width * 4,
-              "length": len(raw), "mode": "RGBA"}
+            Image.MAX_IMAGE_PIXELS = policy["max_pixels"]
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+                with Image.open(io.BytesIO(data), formats=tuple(formats)) as source_image:
+                    kind = str(source_image.format or "").upper()
+                    if kind not in formats:
+                        raise ImageProbeError("format")
+                    source_width, source_height = source_image.size
+                    if (min(source_width, source_height) <= 0
+                            or source_width * source_height > policy["max_pixels"]):
+                        raise ImageProbeError("dimensions")
+                    source_image.seek(0)
+                    # This caller historically rendered only Pillow's first frame.
+                    oriented = (ImageOps.exif_transpose(source_image)
+                                if policy.get("auto_orient", False) else source_image)
+                    try:
+                        converted = oriented.convert("RGB")
+                    finally:
+                        if oriented is not source_image:
+                            oriented.close()
+                    try:
+                        width, height = converted.size
+                        raw = converted.tobytes("raw", "RGB")
+                    finally:
+                        converted.close()
+            if (width * height > policy["raster_pixels"]
+                    or len(raw) > policy["raster_bytes"]):
+                raise ImageProbeError("dimensions")
+        except ImageProbeError:
+            raise
+        except (Image.DecompressionBombWarning, Image.DecompressionBombError):
+            raise ImageProbeError("dimensions") from None
+        except Exception:
+            raise ImageProbeError("decode") from None
+        source = {"format": kind, "extension": formats[kind][0],
+                  "mime": formats[kind][1], "width": width,
+                  "height": height, "frames": 1, "pixels": width * height}
+        mode, channels = "RGB", 3
+    else:
+        source = _decode_bytes(data, policy, formats)
+        with Image.open(io.BytesIO(data), formats=tuple(formats)) as source_image:
+            source_image.seek(0)
+            # EXIF auto-orientation is opt-in to preserve each existing caller's behavior.
+            oriented = (ImageOps.exif_transpose(source_image)
+                        if policy.get("auto_orient", False) else source_image)
+            try:
+                if oriented is not source_image:
+                    source = {**source, "width": oriented.width, "height": oriented.height}
+                # The allocation from compressed input remains inside the owned Job.
+                image = oriented.convert("RGBA")
+            finally:
+                if oriented is not source_image:
+                    oriented.close()
+            side = policy["raster_side"]
+            pixels = min(policy["raster_pixels"], policy["raster_bytes"] // 4)
+            width, height = image.size
+            scale = min(1.0, side / width, side / height, math.sqrt(pixels / (width * height)))
+            shown = (max(1, int(width * scale)), max(1, int(height * scale)))
+            shown = (min(shown[0], pixels), min(shown[1], pixels))
+            if shown[0] * shown[1] > pixels:
+                shown = ((max(1, pixels // shown[1]), shown[1]) if shown[0] >= shown[1]
+                         else (shown[0], max(1, pixels // shown[0])))
+            if shown != image.size:
+                image = image.resize(shown, Image.Resampling.LANCZOS)
+            width, height = image.size
+            raw = image.tobytes("raw", "RGBA")
+        mode, channels = "RGBA", 4
+    raster = {"width": width, "height": height, "stride": width * channels,
+              "length": len(raw), "mode": mode}
     header = json.dumps({"ok": True, "image": source, "raster": raster},
                         separators=(",", ":")).encode("ascii")
     if len(header) > _MAX_OUTPUT or len(raw) > policy["raster_bytes"]:
@@ -263,6 +320,36 @@ def _decode_info(data, policy, formats):
                     raise ImageProbeError("decode")
         return {"format": kind, "width": width, "height": height,
                 "frames": frames, "pixels": pixels}
+    except ImageProbeError:
+        raise
+    except (Image.DecompressionBombWarning, Image.DecompressionBombError):
+        raise ImageProbeError("dimensions") from None
+    except Exception:
+        raise ImageProbeError("decode") from None
+
+
+def _decode_first_frame(data, policy, formats):
+    """Validate only the same first frame that legacy Pillow callers loaded."""
+    from PIL import Image, ImageFile
+    ImageFile.LOAD_TRUNCATED_IMAGES = False
+    Image.MAX_IMAGE_PIXELS = policy["max_pixels"]
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(data), formats=tuple(formats)) as image:
+                kind = str(image.format or "").upper()
+                if kind not in formats:
+                    raise ImageProbeError("format")
+                width, height = image.size
+                if (min(width, height) <= 0
+                        or width * height > policy["max_pixels"]):
+                    raise ImageProbeError("dimensions")
+                image.seek(0)
+                image.load()
+        extension, mime = formats[kind]
+        return {"format": kind, "extension": extension, "mime": mime,
+                "width": width, "height": height, "frames": 1,
+                "pixels": width * height}
     except ImageProbeError:
         raise
     except (Image.DecompressionBombWarning, Image.DecompressionBombError):
@@ -492,9 +579,13 @@ def _decode_worker(channel, data, policy):
         if policy.get("operation") == "validate":
             _register_heif(data)
             formats = _allowed_formats(policy, _GENERAL_FORMATS)
+            image = (_decode_first_frame(data, policy, formats)
+                     if policy.get("first_frame_only", False)
+                     else _decode_bytes(data, policy, formats))
         else:
             formats = _FORMATS
-        result = {"ok": True, "image": _decode_bytes(data, policy, formats)}
+            image = _decode_bytes(data, policy, formats)
+        result = {"ok": True, "image": image}
     except ImageProbeError as exc:
         result = {"ok": False, "reason": exc.reason}
     except BaseException:
@@ -704,13 +795,20 @@ def _raster_result(data, policy):
             or set(raster) != {"width", "height", "stride", "length", "mode"}
             or any(type(raster[key]) is not int for key in ("width", "height", "stride", "length"))):
         raise ImageProbeError("protocol")
-    if (raster["mode"] != "RGBA"
+    expected_mode = "RGB" if policy.get("first_frame_only", False) else "RGBA"
+    channels = 3 if expected_mode == "RGB" else 4
+    if (raster["mode"] != expected_mode
             or not 0 < raster["width"] <= min(source["width"], policy["raster_side"])
             or not 0 < raster["height"] <= min(source["height"], policy["raster_side"])
             or raster["width"] * raster["height"] > policy["raster_pixels"]
             or raster["length"] > policy["raster_bytes"]
+            or raster["stride"] != raster["width"] * channels
+            or raster["length"] != raster["stride"] * raster["height"]
             or raster["length"] != len(data) - 4 - length):
         raise ImageProbeError("protocol")
+    if expected_mode == "RGB":
+        return {"width": raster["width"], "height": raster["height"],
+                "stride": raster["stride"], "data": data[4 + length:]}
     return validate_raster({"width": raster["width"], "height": raster["height"],
                             "stride": raster["stride"], "data": data[4 + length:]},
                            extended=policy.get("extended_formats", False))
@@ -948,13 +1046,18 @@ def probe_image(data: bytes, *, max_bytes=32 * 1024 * 1024, max_pixels=50_000_00
 
 def validate_image(data: bytes, *, max_bytes=20 * 1024 * 1024, max_pixels=40_000_000,
                    max_side=8192, max_frames=128, max_total_pixels=80_000_000,
-                   allowed_formats=None, timeout=10.0, check=None) -> dict:
+                   allowed_formats=None, timeout=10.0, check=None,
+                   first_frame_only=False) -> dict:
     """Check all source frames without imposing metadata collection limits."""
     if type(data) is not bytes or not data:
         raise ImageProbeError("size")
     request = {"length": len(data), "max_bytes": max_bytes,
         "max_pixels": max_pixels, "max_side": max_side, "max_frames": max_frames,
         "max_total_pixels": max_total_pixels, "operation": "validate"}
+    if type(first_frame_only) is not bool:
+        raise ImageProbeError("input")
+    if first_frame_only:
+        request["first_frame_only"] = True
     if allowed_formats is not None:
         request["allowed_formats"] = list(allowed_formats) if type(allowed_formats) in (list, tuple) else allowed_formats
     policy = _request_policy(request)
@@ -965,9 +1068,9 @@ def raster_image(data: bytes, *, max_bytes=32 * 1024 * 1024, max_pixels=50_000_0
                  max_side=32768, max_frames=256, max_total_pixels=200_000_000,
                  raster_side=MAX_RASTER_SIDE, raster_pixels=MAX_RASTER_PIXELS,
                  raster_bytes=MAX_RASTER_BYTES, extended_formats=False, allowed_formats=None,
-                 auto_orient=False,
+                 auto_orient=False, first_frame_only=False,
                  timeout=10.0, check=None) -> dict:
-    """Return bounded fixed-layout RGBA, never a compressed image for Qt."""
+    """Return bounded fixed-layout RGB/RGBA pixels, never compressed input."""
     if type(data) is not bytes or not data:
         raise ImageProbeError("size")
     request = {"length": len(data), "max_bytes": max_bytes,
@@ -978,10 +1081,14 @@ def raster_image(data: bytes, *, max_bytes=32 * 1024 * 1024, max_pixels=50_000_0
         raise ImageProbeError("input")
     if type(auto_orient) is not bool:
         raise ImageProbeError("input")
+    if type(first_frame_only) is not bool:
+        raise ImageProbeError("input")
     if extended_formats:
         request["extended_formats"] = True
     if auto_orient:
         request["auto_orient"] = True
+    if first_frame_only:
+        request["first_frame_only"] = True
     if allowed_formats is not None:
         request["allowed_formats"] = list(allowed_formats) if type(allowed_formats) in (list, tuple) else allowed_formats
     policy = _request_policy(request)

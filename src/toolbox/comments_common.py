@@ -429,8 +429,9 @@ def _safe_image_url(url: str) -> bool:
 
 
 def _read_comment_image(url: str, *, platform: str, output=None,
-                        budget: _ImageBudget | None = None) -> bytes | None:
-    if not _safe_image_url(url):
+                        budget: _ImageBudget | None = None,
+                        raster: bool = False) -> bytes | tuple[bytes, dict] | None:
+    if type(raster) is not bool or not _safe_image_url(url):
         return None
     reservation = budget.reserve() if budget is not None else None
     try:
@@ -443,25 +444,47 @@ def _read_comment_image(url: str, *, platform: str, output=None,
             if budget is not None:
                 budget.release(reservation)
             return None
-        from PIL import Image
-        with Image.open(io.BytesIO(payload)) as image:
-            if str(getattr(image, "format", "") or "").lower() not in _COMMENT_IMAGE_FORMATS:
+        from toolbox.tcdoc.image_probe import raster_image, validate_image
+        check = output.checkpoint if output is not None else None
+        if raster:
+            decoded = raster_image(
+                payload, max_bytes=_MAX_COMMENT_IMAGE_BYTES,
+                max_pixels=_MAX_COMMENT_IMAGE_PIXELS,
+                max_side=_MAX_COMMENT_IMAGE_PIXELS, max_frames=1,
+                max_total_pixels=_MAX_COMMENT_IMAGE_PIXELS,
+                raster_side=_MAX_COMMENT_IMAGE_PIXELS,
+                raster_pixels=_MAX_COMMENT_IMAGE_PIXELS,
+                raster_bytes=_MAX_COMMENT_IMAGE_PIXELS * 3,
+                extended_formats=True,
+                allowed_formats=("JPEG", "PNG", "WEBP"),
+                auto_orient=True, timeout=10.0, check=check,
+                first_frame_only=True)
+            width, height = decoded["width"], decoded["height"]
+        else:
+            decoded = validate_image(
+                payload, max_bytes=_MAX_COMMENT_IMAGE_BYTES,
+                max_pixels=_MAX_COMMENT_IMAGE_PIXELS,
+                max_side=_MAX_COMMENT_IMAGE_PIXELS, max_frames=1,
+                max_total_pixels=_MAX_COMMENT_IMAGE_PIXELS,
+                allowed_formats=("JPEG", "PNG", "WEBP"),
+                timeout=10.0, check=check, first_frame_only=True)
+            if decoded["format"].lower() not in _COMMENT_IMAGE_FORMATS:
                 if budget is not None:
                     budget.release(reservation)
                 return None
-            if image.width <= 0 or image.height <= 0 \
-                    or image.width * image.height > _MAX_COMMENT_IMAGE_PIXELS:
-                if budget is not None:
-                    budget.release(reservation)
-                return None
+            width, height = decoded["width"], decoded["height"]
+        if width <= 0 or height <= 0 \
+                or width * height > _MAX_COMMENT_IMAGE_PIXELS:
             if budget is not None:
-                budget.settle(reservation, len(payload))
-                # This reservation has been converted to retained bytes. An
-                # ensuing decode failure must not release another worker's.
-                reservation = None
-                budget.add_pixels(image.width * image.height)
-            image.load()
-        return payload
+                budget.release(reservation)
+            return None
+        if budget is not None:
+            budget.settle(reservation, len(payload))
+            # This reservation has been converted to retained bytes. An
+            # ensuing decode failure must not release another worker's.
+            reservation = None
+            budget.add_pixels(width * height)
+        return (payload, decoded) if raster else payload
     except Exception:
         if budget is not None and budget.failed:
             raise
@@ -475,14 +498,16 @@ def _read_comment_image(url: str, *, platform: str, output=None,
 def _http_img(be, url: str, output=None, budget: _ImageBudget | None = None):
     """下载并打开图片；失败返回 None。"""
     try:
-        payload = _read_comment_image(
-            url, platform=_platform(be), output=output, budget=budget)
-        if payload is None:
+        result = _read_comment_image(
+            url, platform=_platform(be), output=output, budget=budget,
+            raster=True)
+        if result is None:
             return None
-        from PIL import Image, ImageOps
-        with Image.open(io.BytesIO(payload)) as source:
-            with ImageOps.exif_transpose(source) as oriented:
-                return oriented.convert("RGB")
+        _, raster = result
+        from PIL import Image
+        return Image.frombytes(
+            "RGB", (raster["width"], raster["height"]), raster["data"],
+            "raw", "RGB", raster["stride"], 1)
     except Exception:
         if ((output is not None and getattr(output, "failed", False))
                 or (budget is not None and budget.failed)):
