@@ -91,63 +91,14 @@ class GuestWire:
             # Public request rechecks its allowlist and charges exactly once.
             return transport.Client().request('GET', 'https://www.kuwo.cn' + _KUWO_SEARCH,
                                               params=params, budget=budget)
+        if host == 'api.bilibili.com':
+            from .bili_account_http import fetch_card
+            return fetch_card(params['mid'], budget)
         budget.charge(request=True)
         # Known metadata hosts use the original, unmodified audited exchange.
         if host in ('music.163.com', 'c.y.qq.com'):
             return transport.Client()._exchange('GET', host, path, b'', 'json', budget)
-        wire, connection, raw = transport.wire, None, None
-        deadline = min(budget.deadline, time.monotonic() + 15)
-        def stopped():
-            try:
-                budget.check()
-                return time.monotonic() >= deadline
-            except Exception:
-                return True
-        try:
-            addresses = wire._addresses(host, stopped, deadline)
-            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-            context.load_default_certs()
-            context.minimum_version = ssl.TLSVersion.TLSv1_2
-            connection = wire._PinnedHTTPSConnection(host, addresses,
-                min(10, max(.01, deadline-time.monotonic())), context, stopped, deadline)
-            connection.connect()
-            connection._download_socket = connection.sock
-            wire._watch_transfer(connection, stopped, deadline)
-            connection.putrequest('GET', path, skip_accept_encoding=True)
-            for key, value in {'User-Agent': 'Mozilla/5.0', 'Accept': 'application/json',
-                    'Referer': _REFERERS[host], 'Accept-Encoding': 'identity', 'Connection': 'close'}.items():
-                connection.putheader(key, value)
-            connection.endheaders(b'')
-            raw = connection.getresponse()
-            budget.check()
-            pairs = raw.getheaders()
-            if (len(pairs) > 64 or sum(len(k)+len(v)+4 for k, v in pairs) > 16384
-                    or any(sum(k.lower() == name for k, _ in pairs) > 1
-                           for name in ('content-type', 'content-encoding', 'content-length'))):
-                raise ValueError
-            response = wire.DownloadResponse(connection, raw, stopped, deadline)
-            if response.status_code != 200:
-                raise transport.MetadataHTTPError('unavailable', '平台拒绝查询，未继续请求')
-            if response.headers.get('content-type', '').split(';', 1)[0].strip().lower() not in {
-                    'application/json', 'text/json', 'text/javascript', 'application/javascript', 'text/plain'}:
-                raise ValueError
-            if response.content_length is not None and response.content_length > transport.MAX_BODY_BYTES:
-                raise transport.MetadataHTTPError('response_limited', '账号响应超过大小预算')
-            result = bytearray()
-            for chunk in response.iter_content(16384):
-                budget.charge(received=len(chunk))
-                if len(result) + len(chunk) > transport.MAX_BODY_BYTES:
-                    raise transport.MetadataHTTPError('response_limited', '账号响应超过大小预算')
-                result.extend(chunk)
-            budget.check()
-            return bytes(result)
-        except transport.MetadataHTTPError:
-            raise
-        except Exception:
-            budget.check()
-            raise transport.MetadataHTTPError('unavailable', '账号查询未能安全完成') from None
-        finally:
-            wire._close_transport(connection, raw)
+
 
 
 class AccountIdentityAdapter:
@@ -239,12 +190,16 @@ class AccountIdentityAdapter:
 
     def name(self, platform, url):
         try:
+            if platform == 'bilibili' and (type(url) is not str or re.fullmatch(
+                    r'(?i:https://space\.bilibili\.com)/[1-9][0-9]{0,19}(?:/(?:video|dynamic))?/?',
+                    url, re.ASCII) is None):
+                raise ValueError
             parts = urlsplit(url)
             if (parts.scheme != 'https' or parts.username or parts.password or parts.port is not None
                     or len(url) > 2048 or any(ord(c) < 32 for c in url)):
                 raise ValueError
             params = {}
-            if platform == 'bilibili' and parts.hostname == 'space.bilibili.com':
+            if platform == 'bilibili' and parts.netloc.lower() == 'space.bilibili.com':
                 match = re.fullmatch(r'/([1-9][0-9]{0,19})(?:/(?:video|dynamic))?/?', parts.path)
                 if not match or parts.query or parts.fragment:
                     raise ValueError
@@ -264,10 +219,14 @@ class AccountIdentityAdapter:
                 return {'ok': False, 'status': 'busy', 'name': '', 'message': '账号查询繁忙，请稍后重试'}
             try:
                 value = self._json(host, path, params, Budget())
+                if platform == 'bilibili' and type(value.get('code')) is not int:
+                    raise ValueError
                 if value.get('code') != (0 if platform == 'bilibili' else 200):
                     raise ValueError
                 for key in field:
                     value = value[key]
+                if platform == 'bilibili':
+                    _text(value).encode('utf-8')
                 return {'ok': True, 'status': 'complete', 'name': _text(value), 'message': '已取得公开账号名称'}
             finally:
                 _SLOTS.release()

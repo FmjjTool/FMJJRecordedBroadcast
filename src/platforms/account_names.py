@@ -35,22 +35,27 @@ def _cookie(platform: str) -> str:
 # ==================== B站 ====================
 
 def _bili_name(url: str) -> tuple[str, str]:
-    m = re.search(r"space\.bilibili\.com/(\d+)", url)
-    if not m:
+    if type(url) is not str or len(url) > 2048:
         return "", "不是B站主页链接"
-    r = httpx.get("https://api.bilibili.com/x/web-interface/card",
-                  params={"mid": m.group(1)},
-                  headers={"User-Agent": UA_PC, "Referer": "https://www.bilibili.com/"},
-                  timeout=15)
-    d = r.json()
-    if d.get("code") == 0:
-        name = ((d.get("data") or {}).get("card") or {}).get("name") or ""
-        if name:
-            return name, ""
-        return "", "接口未返回昵称"
-    if d.get("code") == -404:
-        return "", "用户不存在（可能已注销或被封）"
-    return "", f"接口错误 code={d.get('code')}"
+    match = re.fullmatch(
+        r'((?i:https://space\.bilibili\.com)/[1-9][0-9]{0,19}(?:/(?:video|dynamic))?/?)'
+        r'(?:\?[^#\x00-\x20\x7f]*)?(?:#[^\x00-\x20\x7f]*)?', url, re.ASCII)
+    if match is None:
+        return "", "不是B站主页链接"
+    try:
+        from platforms.account_identity import AccountIdentityAdapter
+        result = AccountIdentityAdapter().name('bilibili', match[1])
+        name = result.get('name') if type(result) is dict else None
+        if (type(result) is dict and result.get('ok') is True
+                and result.get('status') == 'complete' and type(name) is str
+                and name.strip() and len(name) <= 120
+                and not any(ord(c) < 32 or ord(c) == 127
+                            or c in '|\u0085\u2028\u2029' for c in name)):
+            name.encode('utf-8')
+            return name.strip(), ""
+    except Exception:
+        pass
+    return "", "未能取得B站公开昵称，请稍后重试"
 
 
 # ==================== 抖音 ====================
