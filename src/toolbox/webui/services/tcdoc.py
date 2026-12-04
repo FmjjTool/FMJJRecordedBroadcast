@@ -9,7 +9,7 @@ from __future__ import annotations
 import threading
 
 from toolbox.tcdoc import config, members as members_mod
-from toolbox.tcdoc import metrics_reader, push_history, revision, table_cache
+from toolbox.tcdoc import display_config, metrics_reader, push_history, revision, table_cache
 from toolbox.tcdoc import job as tcdoc_job
 from toolbox.webui.errors import Conflict
 from toolbox.webui.jobs import JobCancelled
@@ -36,7 +36,8 @@ class TCDocService:
             payload.get("rules"), expected_revision=payload.get("expected_revision"))
 
     def overview(self, doc_key: str = "") -> dict:
-        docs = config.load_docs()
+        display = display_config.read_display_config()
+        docs = display["docs"]
         if doc_key not in {doc.get("key") for doc in docs}:
             doc_key = (docs[0].get("key") if docs else "")
         receipt = metrics_reader.read_overview(docs, selected_key=doc_key, daily_limit=30)
@@ -61,7 +62,7 @@ class TCDocService:
         return {
             "docs": doc_rows,
             "selected": doc_key,
-            "auto": config.auto_sync_enabled(),
+            "auto": display["auto"],
             "latest": latest,
             "daily": daily,
             "doc_stats": {"records": doc_stats[0], "last": doc_stats[1]},

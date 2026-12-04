@@ -44,7 +44,7 @@ from gui_qt.pages.tcdoc_bridge import TcDocBridgePanel
 from gui_qt.skeleton import LoadingSkeleton
 from toolbox import tcdoc as tc_engine
 from toolbox.tcdoc import config as tc_cfg, metrics_reader, tables
-from toolbox.tcdoc import preview_content, table_cache, table_preview
+from toolbox.tcdoc import display_config, preview_content, table_cache, table_preview
 from toolbox.tcdoc.preview_images import PreviewBatch, PreviewStopped, cached_body_resources
 from gui_qt.tcdoc_image_resources import RasterTextBrowser
 
@@ -2289,7 +2289,6 @@ class TcDocPage(BasePage):
         doc = dict(self.current_doc() or {}) or None
         same_doc = self._sheet_doc_key == (doc or {}).get("key", "")
         keep = self._current_tab_id() if same_doc else ""
-        page_size = max(20, min(200, int(tc_cfg.load_cfg().get("tcdoc_table_page") or 200)))
         newest = self._newest_first()
         column = self._data_sorter.col
         sort_column = (self._sheet_columns[column]
@@ -2297,6 +2296,7 @@ class TcDocPage(BasePage):
         descending = not self._data_sorter.ascending
 
         def work():
+            page_size = display_config.read_display_config()["page_size"]
             overview = table_cache.read_overview(doc["key"]) if doc else None
             sheets = overview["sheets"] if overview else []
             available = [sheet for sheet in sheets if not sheet["skipped"]]
@@ -2308,13 +2308,14 @@ class TcDocPage(BasePage):
             data = self._read_sheet_page(
                 doc, sheet, 0, page_size, newest, selected_sort, descending,
                 expected_stamp=overview["cache_stamp"] if overview else "")
-            return sheets, data, selected_sort
+            return sheets, data, selected_sort, page_size
 
         def apply(result, done, valid):
             if not valid():
                 done()
                 return
-            sheets, data, selected_sort = result
+            sheets, data, selected_sort, page_size = result
+            self._sheet_page_size = page_size
             self._sheets = sheets
             self._sheet_doc_key = (doc or {}).get("key", "")
             self._apply_sheet_tabs(doc, sheets, keep)
@@ -2324,7 +2325,7 @@ class TcDocPage(BasePage):
             self._apply_sheet_page(data, page_size, done, valid)
             self._data_sorter._update_indicator()
 
-        self._begin_sheet_page(page_size, reset=True)
+        self._begin_sheet_page(self._sheet_page_size, reset=True)
         self._load_local(self.content_tab_index, work, apply)
 
     def _apply_sheet_tabs(self, doc, sheets, keep):
@@ -2413,22 +2414,31 @@ class TcDocPage(BasePage):
             return
         doc = dict(self.current_doc() or {}) or None
         sheet = dict(self._current_sheet() or {})
-        page_size = max(20, min(200, int(tc_cfg.load_cfg().get("tcdoc_table_page") or 200)))
-        offset = 0 if reset else self._sheet_offset
-        offset = max(0, offset + delta * page_size)
+        old_offset = self._sheet_offset
         newest = self._newest_first()
         column = self._data_sorter.col
         sort_column = self._sheet_columns[column] if 0 <= column < len(self._sheet_columns) else ""
         descending = not self._data_sorter.ascending
         expected_stamp = (getattr(self, "_sheet_cache_stamp", "")
                           if self._sheet_doc_key == (doc or {}).get("key") else "")
-        self._begin_sheet_page(page_size, reset=reset)
-        self._load_local(self.content_tab_index,
-                         lambda: self._read_sheet_page(
-                             doc, sheet, offset, page_size, newest, sort_column, descending,
-                             expected_stamp=expected_stamp),
-                         lambda data, done, valid: self._apply_sheet_page(
-                             data, page_size, done, valid))
+        def work():
+            page_size = display_config.read_display_config()["page_size"]
+            offset = max(0, (0 if reset else old_offset) + delta * page_size)
+            data = self._read_sheet_page(
+                doc, sheet, offset, page_size, newest, sort_column, descending,
+                expected_stamp=expected_stamp)
+            return data, page_size
+
+        def apply(result, done, valid):
+            if not valid():
+                done()
+                return
+            data, page_size = result
+            self._sheet_page_size = page_size
+            self._apply_sheet_page(data, page_size, done, valid)
+
+        self._begin_sheet_page(self._sheet_page_size, reset=reset)
+        self._load_local(self.content_tab_index, work, apply)
 
     @classmethod
     def _read_sheet_page(cls, doc, sheet, offset, page_size, newest=True,
