@@ -14,6 +14,7 @@ import threading
 import time
 import hashlib
 import math
+import json
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -153,6 +154,311 @@ def _task_name(task_id: str) -> str:
     if task_id not in TASK_NAMES:
         raise ValueError("未知的定时任务")
     return TASK_NAMES[task_id]
+
+
+def _split_windows_command_line(command_line: str) -> tuple[str, ...]:
+    """Parse the quoting rules used by Windows command-line arguments.
+
+    Task Scheduler stores an executable and its argument string separately in
+    task XML.  Comparing the parsed argv avoids accepting a different runner
+    merely because its raw quoting differs.
+    """
+    if (type(command_line) is not str or len(command_line) > 32767
+            or any(ord(char) < 32 for char in command_line)):
+        raise ValueError("invalid task command line")
+    result = []
+    length = len(command_line)
+    index = 0
+    while index < length:
+        while index < length and command_line[index] in " \t":
+            index += 1
+        if index >= length:
+            break
+        chars = []
+        quoted = False
+        started = False
+        while index < length:
+            if command_line[index] in " \t" and not quoted:
+                break
+            slashes = 0
+            while index < length and command_line[index] == "\\":
+                slashes += 1
+                index += 1
+            if index < length and command_line[index] == '"':
+                chars.extend("\\" for _ in range(slashes // 2))
+                if slashes % 2:
+                    chars.append('"')
+                    index += 1
+                else:
+                    index += 1
+                    if quoted and index < length and command_line[index] == '"':
+                        chars.append('"')
+                        index += 1
+                    else:
+                        quoted = not quoted
+                started = True
+                continue
+            chars.extend("\\" for _ in range(slashes))
+            if index >= length or (command_line[index] in " \t" and not quoted):
+                break
+            chars.append(command_line[index])
+            index += 1
+            started = True
+        if quoted:
+            raise ValueError("unbalanced task command quoting")
+        if started:
+            result.append("".join(chars))
+        while index < length and command_line[index] in " \t":
+            index += 1
+    return tuple(result)
+
+
+def _argv_fingerprint(argv) -> str:
+    """Hash a bounded argv tuple without exposing it in failure receipts."""
+    if (type(argv) not in (tuple, list) or not argv or len(argv) > 16
+            or any(type(value) is not str or not value or len(value) > 32767
+                   or any(ord(char) < 32 for char in value) for value in argv)):
+        raise ValueError("invalid task executable definition")
+    payload = json.dumps(list(argv), ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _task_exec_fingerprint(root) -> str:
+    """Extract and fingerprint the sole, explicitly allowed Exec action.
+
+    Task Scheduler XML can contain several action types.  This application only
+    creates a direct ``Exec`` action, so accepting any additional action would
+    make a post-write query appear valid while allowing an unowned side effect.
+    The same fail-closed shape check is used for every native snapshot.
+    """
+    namespace = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
+    actions_nodes = root.findall(namespace + "Actions")
+    if len(actions_nodes) != 1:
+        raise ValueError("task executable definition is ambiguous")
+    actions = actions_nodes[0]
+    _xml_container(actions, ("Exec",), attributes=("Context",))
+    action_nodes = list(actions)
+    if len(action_nodes) != 1 or action_nodes[0].tag != namespace + "Exec":
+        raise ValueError("task action definition is not owned")
+    exec_node = action_nodes[0]
+    _xml_container(exec_node, ("Command", "Arguments", "WorkingDirectory"))
+    if _xml_text(exec_node, "WorkingDirectory", default=""):
+        raise ValueError("task working directory is not owned")
+    command = _xml_text(exec_node, "Command")
+    arguments = _xml_text(exec_node, "Arguments", default="")
+    argument_argv = _split_windows_command_line(arguments)
+    return _argv_fingerprint((command, *argument_argv))
+
+
+def _current_user_sid() -> str:
+    """Read the process identity without environment/PATH lookup."""
+    if os.name != "nt":
+        raise ValueError("task identity is unavailable")
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel.GetCurrentProcess.argtypes = []
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+    security.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD,
+                                         ctypes.POINTER(wintypes.HANDLE)]
+    security.OpenProcessToken.restype = wintypes.BOOL
+    security.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                            wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    security.GetTokenInformation.restype = wintypes.BOOL
+    security.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    security.ConvertSidToStringSidW.restype = wintypes.BOOL
+    token = wintypes.HANDLE()
+    sid_text = wintypes.LPWSTR()
+    try:
+        if not security.OpenProcessToken(kernel.GetCurrentProcess(), 0x0008, ctypes.byref(token)):
+            raise ValueError("task identity is unavailable")
+        size = wintypes.DWORD()
+        security.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))  # TokenUser
+        if not 0 < size.value <= 65536:
+            raise ValueError("task identity is unavailable")
+        data = ctypes.create_string_buffer(size.value)
+        if not security.GetTokenInformation(token, 1, data, len(data), ctypes.byref(size)):
+            raise ValueError("task identity is unavailable")
+        sid = ctypes.cast(data, ctypes.POINTER(ctypes.c_void_p))[0]
+        if not security.ConvertSidToStringSidW(sid, ctypes.byref(sid_text)):
+            raise ValueError("task identity is unavailable")
+        value = sid_text.value
+        if type(value) is not str or not re.fullmatch(r"S-1-[0-9]+(?:-[0-9]+){1,15}", value):
+            raise ValueError("task identity is unavailable")
+        return value
+    finally:
+        cleanup_ok = True
+        if sid_text and kernel.LocalFree(ctypes.cast(sid_text, ctypes.c_void_p)):
+            cleanup_ok = False
+        if token and not kernel.CloseHandle(token):
+            cleanup_ok = False
+        if not cleanup_ok:
+            raise ValueError("task identity cleanup failed")
+
+
+def _xml_container(parent, names, *, attributes=()):
+    """Reject extensions, duplicate fields and non-formatting mixed text."""
+    namespace = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
+    allowed = {namespace + name for name in names}
+    if (set(parent.attrib) - set(attributes)
+            or any(char not in " \t\r\n" for char in (parent.text or ""))):
+        raise ValueError("task definition container is invalid")
+    seen = set()
+    for child in parent:
+        if (child.tag not in allowed or child.tag in seen
+                or any(char not in " \t\r\n" for char in (child.tail or ""))):
+            raise ValueError("task definition contains unowned or duplicate fields")
+        seen.add(child.tag)
+
+
+def _xml_single(parent, name, *, optional=False):
+    namespace = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
+    children = parent.findall(namespace + name)
+    if len(children) != 1:
+        if optional and not children:
+            return None
+        raise ValueError("task definition field is ambiguous")
+    return children[0]
+
+
+def _xml_text(parent, name, *, default=None):
+    child = _xml_single(parent, name, optional=default is not None)
+    if child is None:
+        return default
+    value = child.text or ""
+    if child.attrib or list(child) or len(value) > 32767 or any(ord(c) < 32 for c in value):
+        raise ValueError("task definition field is invalid")
+    return value
+
+
+def _installation_fingerprint(executable, mode, start_date, start_time, interval, sid):
+    payload = [executable, mode, start_date, start_time, interval, sid,
+               "InteractiveToken", "LeastPrivilege"]
+    return hashlib.sha256(json.dumps(payload, ensure_ascii=True,
+                                     separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def _task_settings_profile(root):
+    """Validate the supported fixed default settings profile.
+
+    The ordinary values and IdleSettings are also emitted by an unregistered
+    Windows NewTask definition. Optional newer fields are accepted only at their
+    documented schema defaults. Restart, network, maintenance and expiration
+    policies are not created here and are deliberately unsupported.
+    """
+    defaults = {
+        "MultipleInstancesPolicy": "IgnoreNew",
+        "DisallowStartIfOnBatteries": "true", "StopIfGoingOnBatteries": "true",
+        "AllowHardTerminate": "true", "StartWhenAvailable": "false",
+        "RunOnlyIfNetworkAvailable": "false", "AllowStartOnDemand": "true",
+        "Enabled": "true", "Hidden": "false", "RunOnlyIfIdle": "false",
+        "WakeToRun": "false", "ExecutionTimeLimit": "PT72H", "Priority": "7",
+        "UseUnifiedSchedulingEngine": "false",
+        "DisallowStartOnRemoteAppSession": "false",
+    }
+    settings = _xml_single(root, "Settings", optional=True)
+    if settings is None:
+        return
+    _xml_container(settings, (*defaults, "IdleSettings"))
+    for name, expected in defaults.items():
+        if _xml_text(settings, name, default=expected) != expected:
+            raise ValueError("task settings profile is not owned")
+    idle = _xml_single(settings, "IdleSettings", optional=True)
+    if idle is not None:
+        idle_defaults = {"Duration": "PT10M", "WaitTimeout": "PT1H",
+                         "StopOnIdleEnd": "true", "RestartOnIdle": "false"}
+        _xml_container(idle, idle_defaults)
+        for name, expected in idle_defaults.items():
+            if _xml_text(idle, name, default=expected) != expected:
+                raise ValueError("task idle settings profile is not owned")
+
+
+def _task_installation_fingerprint(root) -> str:
+    """Bind supported Exec/trigger/principal fields and fixed settings profile."""
+    namespace = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
+    _xml_container(root, ("RegistrationInfo", "Triggers", "Principals",
+                          "Settings", "Actions"), attributes=("version",))
+    if root.attrib.get("version", "1.3") not in ("1.2", "1.3"):
+        raise ValueError("task schema version is unsupported")
+    registration = _xml_single(root, "RegistrationInfo", optional=True)
+    if registration is not None:
+        metadata = ("URI", "Author", "Source", "Date", "Description",
+                    "Version", "Documentation")
+        _xml_container(registration, metadata)
+        for child in registration:
+            _xml_text(registration, child.tag.removeprefix(namespace))
+    executable = _task_exec_fingerprint(root)
+    principals = _xml_single(root, "Principals")
+    _xml_container(principals, ("Principal",))
+    if (len(principals) != 1
+            or principals[0].tag != namespace + "Principal"):
+        raise ValueError("task principal is ambiguous")
+    principal = principals[0]
+    _xml_container(principal, ("UserId", "LogonType", "RunLevel"), attributes=("id",))
+    principal_id = principal.attrib.get("id")
+    if ((principal_id is not None
+         and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,127}", principal_id))
+            or {child.tag for child in principal} !=
+               {namespace + key for key in ("UserId", "LogonType", "RunLevel")}):
+        raise ValueError("task principal definition is not owned")
+    sid = _xml_text(principal, "UserId")
+    if (not re.fullmatch(r"S-1-[0-9]+(?:-[0-9]+){1,15}", sid)
+            or _xml_text(principal, "LogonType") != "InteractiveToken"
+            or _xml_text(principal, "RunLevel") != "LeastPrivilege"):
+        raise ValueError("task principal definition is not owned")
+    actions = _xml_single(root, "Actions")
+    # The native NewTask serializer omits both optional attributes for a sole
+    # principal. Accept that exact shape or a matching explicit binding.
+    expected_context = {} if principal_id is None else {"Context": principal_id}
+    if actions.attrib != expected_context:
+        raise ValueError("task action principal is not bound")
+    triggers = _xml_single(root, "Triggers")
+    _xml_container(triggers, ("CalendarTrigger", "TimeTrigger"))
+    if len(triggers) != 1 or triggers[0].tag not in (namespace + "CalendarTrigger",
+                                                    namespace + "TimeTrigger"):
+        raise ValueError("task trigger definition is not owned")
+    trigger = triggers[0]
+    trigger_fields = (("StartBoundary", "Enabled", "ScheduleByDay")
+                      if trigger.tag == namespace + "CalendarTrigger"
+                      else ("StartBoundary", "Enabled", "Repetition"))
+    _xml_container(trigger, trigger_fields)
+    if _xml_text(trigger, "Enabled", default="true") != "true":
+        raise ValueError("task trigger definition is not owned")
+    try:
+        start = datetime.fromisoformat(_xml_text(trigger, "StartBoundary"))
+    except (ValueError, TypeError):
+        raise ValueError("task start boundary is invalid") from None
+    if start.tzinfo is not None or start.second or start.microsecond:
+        raise ValueError("task start boundary is invalid")
+    interval = None
+    if trigger.tag == namespace + "CalendarTrigger":
+        mode = "DAILY"
+        daily = _xml_single(trigger, "ScheduleByDay")
+        _xml_container(daily, ("DaysInterval",))
+        if (len(daily) != 1 or daily[0].tag != namespace + "DaysInterval"
+                or _xml_text(daily, "DaysInterval") != "1"):
+            raise ValueError("task daily trigger is not owned")
+    else:
+        mode = "MINUTE"
+        repetition = _xml_single(trigger, "Repetition")
+        _xml_container(repetition, ("Interval", "StopAtDurationEnd"))
+        if _xml_text(repetition, "StopAtDurationEnd", default="false") != "false":
+            raise ValueError("task repetition is not owned")
+        duration = _xml_text(repetition, "Interval")
+        match = re.fullmatch(r"PT(?:(0|[1-9][0-9]*)H)?(?:(0|[1-9][0-9]*)M)?(?:(0)S)?", duration)
+        if match is None or not any(value is not None for value in match.groups()):
+            raise ValueError("task repetition interval is invalid")
+        interval = int(match[1] or 0) * 60 + int(match[2] or 0)
+        if not 1 <= interval <= 1439 or start.hour or start.minute:
+            raise ValueError("task repetition interval is invalid")
+    _task_settings_profile(root)
+    return _installation_fingerprint(executable, mode, start.date().isoformat(),
+                                     start.strftime("%H:%M"), interval, sid)
 
 
 def _schtasks_exe() -> str:
@@ -303,7 +609,11 @@ def _capture_owned_tasks(names, *, deadline=None):
                     or value.get("state") not in ("present", "absent")
                     or value.get("state") == "present"
                     and (type(value.get("definition")) is not str
-                         or not re.fullmatch(r"[0-9a-f]{64}", value["definition"]))):
+                         or not re.fullmatch(r"[0-9a-f]{64}", value["definition"])
+                         or type(value.get("executable")) is not str
+                         or not re.fullmatch(r"[0-9a-f]{64}", value["executable"])
+                         or type(value.get("installation")) is not str
+                         or not re.fullmatch(r"[0-9a-f]{64}", value["installation"]))):
                 raise ValueError
             captured[name] = value
         except Exception:
@@ -313,8 +623,33 @@ def _capture_owned_tasks(names, *, deadline=None):
 
 def _same_snapshot(first, second) -> bool:
     return (first is not None and second is not None
-            and (first.get("name"), first.get("state"), first.get("definition"))
-            == (second.get("name"), second.get("state"), second.get("definition")))
+            and (first.get("name"), first.get("state"), first.get("definition"),
+                 first.get("executable"), first.get("installation"))
+            == (second.get("name"), second.get("state"), second.get("definition"),
+                second.get("executable"), second.get("installation")))
+
+
+def _expected_executable(args):
+    if type(args) is not list or len(args) < 6 or args[0:2] != ["schtasks", "/Create"]:
+        raise ValueError("invalid task creation command")
+    return _argv_fingerprint(_split_windows_command_line(args[5]))
+
+
+def _expected_installation(args, sid, start_date):
+    executable = _expected_executable(args)
+    if type(sid) is not str or not re.fullmatch(r"S-1-[0-9]+(?:-[0-9]+){1,15}", sid):
+        raise ValueError("invalid task principal")
+    if len(args) == 11 and args[6:9] == ["/SC", "DAILY", "/ST"]:
+        mode, start_time, interval = "DAILY", args[9], None
+    elif (len(args) == 13 and args[6:9] == ["/SC", "MINUTE", "/MO"]
+            and args[10:] == ["/ST", "00:00", "/F"]
+            and re.fullmatch(r"[0-9]{1,4}", args[9]) and 1 <= int(args[9]) <= 1439):
+        mode, start_time, interval = "MINUTE", "00:00", int(args[9])
+    else:
+        raise ValueError("invalid task trigger")
+    if not _TIME.fullmatch(start_time):
+        raise ValueError("invalid task trigger")
+    return _installation_fingerprint(executable, mode, start_date, start_time, interval, sid)
 
 
 def _task_receipt(names, before, after) -> tuple[str, bool, bool]:
@@ -339,7 +674,7 @@ def _task_receipt(names, before, after) -> tuple[str, bool, bool]:
     return "原生状态收据[" + "; ".join(values) + "]", changed, unknown
 
 
-def _apply_owned_schedule(create_specs, delete_names=()) -> tuple[bool, str]:
+def _apply_owned_schedule(create_specs, delete_names=(), *, require_existing=False) -> tuple[bool, str]:
     """Apply a bounded task plan and return post-checked evidence on failure.
 
     Windows task definitions and the app config cannot share an atomic
@@ -354,8 +689,16 @@ def _apply_owned_schedule(create_specs, delete_names=()) -> tuple[bool, str]:
     before = {name: None for name in names}
     after = {name: None for name in names}
     operation_failed = False
+    postcheck_definitions = {}
+    expected_installations = {}
     expected_present = {name for name, _ in create_specs}
     expected_absent = set(delete_names)
+    try:
+        expected_executables = {name: _expected_executable(args)
+                                for name, args in create_specs}
+        sid = _current_user_sid() if create_specs else None
+    except Exception:
+        return False, "计划任务命令定义无法核实，未执行修改。"
 
     try:
         with operation_scope(deadline=deadline):
@@ -363,6 +706,8 @@ def _apply_owned_schedule(create_specs, delete_names=()) -> tuple[bool, str]:
             if any(value is None for value in before.values()):
                 receipt, _, _ = _task_receipt(names, before, before)
                 return False, "系统计划任务状态无法核实，未执行修改。" + receipt
+            if require_existing and not any(value["state"] == "present" for value in before.values()):
+                return False, "定时任务未安装"
 
             # Stop at the first failed or unverifiable write.  Later tasks are
             # left alone; successful earlier writes are reported, never blindly
@@ -374,11 +719,24 @@ def _apply_owned_schedule(create_specs, delete_names=()) -> tuple[bool, str]:
                     break
                 mutation_attempted = True
                 try:
+                    # schtasks supplies today's date when /SD is omitted.  A
+                    # command crossing local midnight may use either bounded
+                    # day; no arbitrary past/future start boundary is accepted.
+                    start_date = datetime.now().date().isoformat()
                     result = _run(args, deadline=deadline)
                     check = _capture_owned_tasks((name,), deadline=deadline)[name]
-                    if result.returncode != 0 or check is None or check["state"] != "present":
+                    end_date = datetime.now().date().isoformat()
+                    installations = {_expected_installation(args, sid, day)
+                                     for day in (start_date, end_date)}
+                    if (result.returncode != 0 or check is None
+                            or check["state"] != "present"
+                            or type(check.get("executable")) is not str
+                            or check.get("executable") != expected_executables[name]
+                            or check.get("installation") not in installations):
                         operation_failed = True
                         break
+                    postcheck_definitions[name] = check.get("definition")
+                    expected_installations[name] = check.get("installation")
                 except Exception:
                     operation_failed = True
                     break
@@ -389,6 +747,8 @@ def _apply_owned_schedule(create_specs, delete_names=()) -> tuple[bool, str]:
                     if not _same_snapshot(before.get(name), current):
                         operation_failed = True
                         break
+                    if current["state"] == "absent":
+                        continue
                     mutation_attempted = True
                     try:
                         result = _run(["schtasks", "/Delete", "/TN", name, "/F"],
@@ -413,6 +773,12 @@ def _apply_owned_schedule(create_specs, delete_names=()) -> tuple[bool, str]:
     receipt, changed, unknown = _task_receipt(names, before, after)
     desired = all(after.get(name) is not None and after[name]["state"] == "present"
                   for name in expected_present)
+    desired = desired and all(
+        after.get(name) is not None
+        and after[name].get("definition") == postcheck_definitions.get(name)
+        and after[name].get("executable") == expected_executables.get(name)
+        and after[name].get("installation") == expected_installations.get(name)
+        for name in expected_present)
     desired = desired and all(after.get(name) is not None and after[name]["state"] == "absent"
                               for name in expected_absent)
     if not operation_failed and not unknown and desired:
@@ -474,13 +840,12 @@ def _install_interval(task_id: str, minutes: int) -> tuple[bool, str]:
 
 
 def _uninstall_task(task_id: str) -> tuple[bool, str]:
-    name = _task_name(task_id)
-    names = WEBWIKI_TASK_NAMES if task_id == "webwiki" else (name,)
-    results = [_run(["schtasks", "/Delete", "/TN", value, "/F"]) for value in names]
-    if any(result.returncode not in (0, _TASK_MISSING) for result in results):
-        return False, _COMMAND_ERROR
-    if all(result.returncode == _TASK_MISSING for result in results):
-        return False, "定时任务未安装"
+    # Legacy adapters remain callable directly.  Keep them on the same bounded
+    # batch owner as installation instead of trusting schtasks' exit code.
+    names = native_targets(task_id)
+    ok, error = _apply_owned_schedule((), names, require_existing=True)
+    if not ok:
+        return False, error
     if task_id in ("chaohua", "douyin_index"):
         return True, "定时任务已删除，订阅和采集历史保留"
     return True, "定时任务已删除"
@@ -542,8 +907,10 @@ def native_snapshot(name: str, *, deadline=None, is_cancelled=None) -> dict:
     if not data:
         raise ValueError("计划任务状态已变化，请重新查询")
     next_run = str(data.get("Next Run Time") or data.get("下次运行时间") or "-")[:128]
-    return {"name": name, "state": "present", "definition": hashlib.sha256(text.encode("utf-8")).hexdigest(),
-            "next_run": next_run}
+    return {"name": name, "state": "present",
+            "definition": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "executable": _task_exec_fingerprint(root),
+            "installation": _task_installation_fingerprint(root), "next_run": next_run}
 
 
 def delete_native(name: str, *, deadline=None, is_cancelled=None) -> bool:
