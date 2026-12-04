@@ -827,3 +827,15 @@ HomePage两阶段run_bg(owner=self)，每阶段Event+seq，done核mode/key/doc-k
 隔离Windows截图light→dark→light及offscreen布局检查通过，1100宽body=viewport1088、横滚0；Root人工查看浅深两图后仅复制最终两张到Progress/ui/2026-12-04/sec17-dashboard-history-{light,dark}.png。测试卡片主值为fixture占位，截图只证详情来源／三摘要／五行布局。未实测系统跟随、定时主题、重启恢复或所有应用外壳路径，不宣称完整视觉门禁。SEC-17仍OPEN、12大包不减；下一D3本地显示配置尾链仍独立待处理。
 
 本批同步桌面功能说明，并将上一批误写成“桌面最近变化”的一句纠正为实际WebUI最近变化。正常hooks按自有源码／截图与报告section本地提交，保留peer WIP/index，不push。沿用本轮北京时间2026-12-03 10:36:46直连fetch成功事实（当时HEAD838bdaf9、origin/main及基线733dc293、本地3／远端0），不是新fetch。无真实Cookie、配置、业务库、媒体、平台API或用户实例操作，无安装／构建／改版／tag／Release，三个历史受拒专项未重试，证据按既有长期留存范围保留。
+
+## SEC-17：文档卡片与详情的实际忙碌态（2026-12-04）
+
+接续506b41b5的稳定详情读取，HomePage仅新增四个文档卡片摘要和详情的无百分比进度条及集中状态更新（35行新增／4行删除）。清单转历史保持连续忙碌；空清单、失败、调度失败、关闭、隐藏和回收均结束显示。原seq／取消／doc-key门禁先于回调更新，旧任务不能隐藏新任务的进度；只展示当前卡片的进度，不改变reader、native或账户合同。
+
+固定详情harness为0/20→20/20；保留20项后扩展15项实际可见断言，扩展RED20/35→offscreen35/35、Windows35/35，harness原字节不变。使用完整复制HomePage、真实Qt控件与虚构owner／受控调度；isVisible和visibleRegion均核实，四卡摘要在详情关闭时实际可见，详情展开有真实进度，docs→history无HideToParent闪烁。测试自建页面已回收，两个GREEN进程均退出0。
+
+本批Home冻结ba2be36c；证据_smoking/sec17_home_busy_20261204/HANDOFF.md、FINAL_VERIFICATION.json（bd0f65ab）及80项MANIFEST.json（3db226b8）经Root与独审实际回算无漂移。此前505763的native7/7与16worker回收证据仍只绑定原冻结源，本批没有重跑或冒称绑定新Home。Root已人工查看Windows深色摘要与浅色详情图，最终两张另存Progress/ui/2026-12-04/sec17-document-busy-{preview-dark,detail-light}.png，未覆盖旧图。
+
+截图只证明进度局部可读；独立fake窗口未带宿主shell，底部数据明细有旧布局重叠，不宣称完整应用视觉门禁。light→dark→light为内存palette切换，系统跟随、定时主题与重启恢复未验。桌面专属卡片详情保留，WebUI沿用既有请求状态；同步功能说明。SEC-17整体仍OPEN，12大包不因本局部改为完成。
+
+本批仅自有源码、两最终图和精确说明／报告section本地提交，正常hooks、保留peer WIP/index，不push。沿用本轮北京时间2026-12-03 10:36:46直连fetch成功事实（当时HEAD838bdaf9、origin/main及共同基线733dc293、本地3／远端0），不是重新fetch。没有真实Cookie／配置／业务库／媒体／平台API／用户实例操作，无安装、构建、改版、tag或Release，三个历史受拒专项均未重试。

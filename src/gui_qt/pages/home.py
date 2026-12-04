@@ -17,7 +17,8 @@ from PySide6.QtGui import (QColor, QDesktopServices, QFont, QLinearGradient,
                            QPainter, QPalette, QPen)
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDateEdit, QDialog, QFrame, QGridLayout, QHBoxLayout,
-    QHeaderView, QLabel, QLayout, QLineEdit, QPushButton, QScrollArea, QSizePolicy,
+    QHeaderView, QLabel, QLayout, QLineEdit, QProgressBar, QPushButton, QScrollArea,
+    QSizePolicy,
     QStackedWidget, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -346,6 +347,7 @@ class HomePage(BasePage):
         super().__init__(app)
         self._stat_values = {}
         self._stat_previews = {}
+        self._tcdoc_preview_progress = {}
         self._refreshing = False
         self._detail_cards = []
         self._last_layout = None
@@ -469,6 +471,15 @@ class HomePage(BasePage):
                     line.setMinimumWidth(0)
                     line.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
                     preview_box.addWidget(line)
+                if key in TCDOC_DRAWER_KEYS:
+                    progress = QProgressBar()
+                    progress.setRange(0, 0)
+                    progress.setTextVisible(False)
+                    progress.setFixedSize(72, 8)
+                    progress.setAccessibleName("腾讯文档历史读取进度")
+                    progress.hide()
+                    preview_box.addWidget(progress)
+                    self._tcdoc_preview_progress[key] = progress
                 details_btn = QPushButton("完整详情")
                 details_btn.setToolTip("打开完整历史、筛选与操作")
                 details_btn.clicked.connect(self._show_drawer)
@@ -574,6 +585,13 @@ class HomePage(BasePage):
         self.tcdoc_status.setObjectName("workbenchHomeMuted")
         self.tcdoc_status.setTextFormat(Qt.PlainText)
         bar.addWidget(self.tcdoc_status)
+        self.tcdoc_progress = QProgressBar()
+        self.tcdoc_progress.setRange(0, 0)
+        self.tcdoc_progress.setTextVisible(False)
+        self.tcdoc_progress.setFixedSize(72, 8)
+        self.tcdoc_progress.setAccessibleName("腾讯文档历史读取进度")
+        self.tcdoc_progress.hide()
+        bar.addWidget(self.tcdoc_progress)
         self.tcdoc_retry_btn = QPushButton("重试")
         self.tcdoc_retry_btn.clicked.connect(self._refreshtcdoc_docs)
         self.tcdoc_retry_btn.hide()
@@ -1205,7 +1223,13 @@ class HomePage(BasePage):
                 and not self._tcdoc_hidden and self._drawer_mode == "tcdoc"
                 and self._drawer_key in TCDOC_DRAWER_KEYS)
 
-    def _cancel_tcdoc_reads(self):
+    def _set_tcdoc_read_busy(self, busy):
+        self.tcdoc_progress.setVisible(busy)
+        for key, progress in self._tcdoc_preview_progress.items():
+            progress.setVisible(
+                busy and self._drawer_mode == "tcdoc" and key == self._drawer_key)
+
+    def _cancel_tcdoc_reads(self, *, hide_progress=True):
         self._tcdoc_docs_seq += 1
         if self._tcdoc_docs_cancel is not None:
             self._tcdoc_docs_cancel.set()
@@ -1214,8 +1238,11 @@ class HomePage(BasePage):
         if self._tcdoc_history_cancel is not None:
             self._tcdoc_history_cancel.set()
             self._tcdoc_history_cancel = None
+        if hide_progress:
+            self._set_tcdoc_read_busy(False)
 
     def _tcdoc_read_failed(self):
+        self._set_tcdoc_read_busy(False)
         self.tcdoc_table.setRowCount(0)
         self.tcdoc_doc_combo.setEnabled(True)
         self.tcdoc_status.setText(
@@ -1227,7 +1254,8 @@ class HomePage(BasePage):
         if not self._tcdoc_read_active():
             return
         current = self.tcdoc_doc_combo.currentData() or self._tcdoc_selected_key
-        self._cancel_tcdoc_reads()
+        self._cancel_tcdoc_reads(hide_progress=False)
+        self._set_tcdoc_read_busy(True)
         seq = self._tcdoc_docs_seq
         cancel = self._tcdoc_docs_cancel = Event()
         self.tcdoc_doc_combo.setEnabled(False)
@@ -1282,19 +1310,21 @@ class HomePage(BasePage):
     def _refresh_tcdoc_history(self):
         if not self._tcdoc_read_active():
             return
-        self._cancel_tcdoc_reads()
+        self._cancel_tcdoc_reads(hide_progress=False)
         doc_key = self.tcdoc_doc_combo.currentData()
         if doc_key:
             self._tcdoc_selected_key = doc_key
         self.tcdoc_table.setRowCount(0)
         self.tcdoc_retry_btn.hide()
         if not doc_key:
+            self._set_tcdoc_read_busy(False)
             self.tcdoc_status.setText(
                 "本地未绑定账户历史 · 尚无文档记录，请先到「腾讯文档」采集")
             self._fit_drawer_height()
             return
         seq = self._tcdoc_history_seq
         cancel = self._tcdoc_history_cancel = Event()
+        self._set_tcdoc_read_busy(True)
         self.tcdoc_status.setText("本地未绑定账户历史 · 读取历史中…")
         self._fit_drawer_height()
 
@@ -1353,6 +1383,7 @@ class HomePage(BasePage):
             else:
                 self.tcdoc_status.setText(
                     "本地未绑定账户历史 · 暂无历史记录，请先到「腾讯文档」采集")
+            self._set_tcdoc_read_busy(False)
             self._fit_drawer_height()
 
         try:
