@@ -41,6 +41,10 @@ _QUALITY_LABELS = ("最高画质", "8K", "杜比视界", "HDR", "4K",
                    "1080P60", "1080P", "720P", "480P")
 _IMG_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 _NO_DL_FILE = "no_download_keys.json"
+_NO_DL_MAX_MARKERS = 16384
+_NO_DL_MAX_MARKER_BYTES = 128 * 1024
+_NO_DL_MAX_BYTES = 2 * 1024 * 1024
+_NO_DL_MAX_SECONDS = 120.0
 
 
 def _output_snapshot(value):
@@ -411,12 +415,76 @@ def _load_no_dl() -> dict:
     return {"auto": set(), "manual": set(), "allow": set()}
 
 
+def _no_dl_payload(store, budget) -> dict:
+    """Bound one raw marker snapshot before locating the configuration path."""
+    budget.checkpoint()
+    if type(store) is not dict or len(store) != 3:
+        budget.reject()
+    buckets = []
+    count = 0
+    for key, values in store.items():
+        budget.checkpoint()
+        if (type(key) is not str or key not in ("auto", "manual", "allow")
+                or type(values) not in (set, frozenset)):
+            budget.reject()
+        count += len(values)
+        if count > _NO_DL_MAX_MARKERS:
+            budget.reject()
+        buckets.append((key, values))
+
+    copied = {}
+    total_text = 0
+    for key, values in buckets:
+        markers = []
+        for marker in values:
+            budget.checkpoint()
+            if type(marker) is not str or len(marker) > _NO_DL_MAX_MARKER_BYTES:
+                budget.reject()
+            size = len(marker.encode("utf-8"))
+            budget.checkpoint()
+            total_text += size
+            if size > _NO_DL_MAX_MARKER_BYTES or total_text > _NO_DL_MAX_BYTES:
+                budget.reject()
+            markers.append(marker)
+        copied[key] = markers
+
+    payload = {}
+    for key, markers in copied.items():
+        budget.checkpoint()
+        payload[key] = sorted(markers)
+        budget.checkpoint()
+    size = 0
+    newline = os.linesep.encode("ascii")
+    encoder = json.JSONEncoder(ensure_ascii=False, allow_nan=False, indent=1)
+    for chunk in encoder.iterencode(payload):
+        budget.checkpoint()
+        raw = chunk.encode("utf-8")
+        if newline != b"\n":
+            raw = raw.replace(b"\n", newline)
+        size += len(raw)
+        if size > budget.max_file_bytes:
+            budget.reject()
+    budget.checkpoint()
+    return payload
+
+
 def _save_no_dl(store) -> None:
-    path = _no_dl_store_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(
-        {key: sorted(values) for key, values in store.items()},
-        ensure_ascii=False, indent=1), encoding="utf-8")
+    from toolbox.playlist_report_output import ReportBudget, write_report_json
+
+    budget = ReportBudget(
+        max_file_bytes=_NO_DL_MAX_BYTES, max_total_bytes=_NO_DL_MAX_BYTES,
+        max_entries=4, max_seconds=_NO_DL_MAX_SECONDS,
+        max_text_bytes=_NO_DL_MAX_MARKER_BYTES, clock=time.monotonic)
+    try:
+        payload = _no_dl_payload(store, budget)
+        budget.checkpoint()
+        path = _no_dl_store_path()
+        budget.checkpoint()
+        write_report_json(path, payload, indent=1, budget=budget)
+    except OSError:
+        raise
+    except Exception:
+        budget.reject()
 
 
 def _flagged_no_dl() -> set[str]:
