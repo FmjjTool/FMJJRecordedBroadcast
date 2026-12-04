@@ -447,7 +447,8 @@ def search_weibo(keyword: str, count: int = 20) -> list:
     if cookie:
         headers["Cookie"] = cookie
 
-    client = httpx.Client(headers=headers, timeout=15, follow_redirects=True)
+    client = httpx.Client(headers=headers, timeout=15,
+                          follow_redirects=False, trust_env=False)
     results = []
     try:
         page = 1
@@ -457,10 +458,19 @@ def search_weibo(keyword: str, count: int = 20) -> list:
                     "containerid": f"100103type=60&q={keyword}",
                     "page_type": "searchall", "page": page,
                 })
-                data = r.json()
-            except Exception as e:
+            except Exception:
                 if page == 1:
-                    raise RuntimeError(f"微博搜索请求失败：{e}")
+                    raise RuntimeError("微博搜索请求失败") from None
+                break
+            if 300 <= r.status_code < 400:
+                if page == 1:
+                    raise RuntimeError("微博搜索请求失败：已拒绝重定向响应") from None
+                break
+            try:
+                data = r.json()
+            except Exception:
+                if page == 1:
+                    raise RuntimeError("微博搜索请求失败") from None
                 break
             if data.get("ok") != 1:
                 if page == 1:
