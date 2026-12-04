@@ -121,11 +121,16 @@ def _request_policy(value):
         return dict(value)
     if value.get("operation") == "jpeg":
         extra = {"operation", "jpeg_width", "jpeg_height", "jpeg_quality", "jpeg_bytes"}
+        if "jpeg_preserve_size" in value:
+            extra.add("jpeg_preserve_size")
+            if type(value["jpeg_preserve_size"]) is not bool:
+                raise ImageProbeError("input")
         source = _policy({key: val for key, val in value.items() if key not in extra})
+        output_side = 32768 if value.get("jpeg_preserve_size", False) else MAX_GENERAL_RASTER_SIDE
         if (set(value) != set(source) | extra
-                or any(type(value[key]) is not int for key in extra - {"operation"})
-                or not 0 < value["jpeg_width"] <= MAX_GENERAL_RASTER_SIDE
-                or not 0 < value["jpeg_height"] <= MAX_GENERAL_RASTER_SIDE
+                or any(type(value[key]) is not int for key in extra - {"operation", "jpeg_preserve_size"})
+                or not 0 < value["jpeg_width"] <= output_side
+                or not 0 < value["jpeg_height"] <= output_side
                 or not 1 <= value["jpeg_quality"] <= 100
                 or not 0 < value["jpeg_bytes"] <= MAX_JPEG_BYTES):
             raise ImageProbeError("input")
@@ -297,7 +302,7 @@ def _decode_jpeg(data, policy):
     from PIL import Image
     _register_heif(data)
     formats = _allowed_formats(policy, _GENERAL_FORMATS)
-    _decode_info(data, policy, formats)
+    source = _decode_info(data, policy, formats)
     class BoundedOutput(io.BytesIO):
         def write(self, block):
             if len(block) > policy["jpeg_bytes"] - self.tell():
@@ -306,14 +311,22 @@ def _decode_jpeg(data, policy):
     with Image.open(io.BytesIO(data), formats=tuple(formats)) as image:
         image.seek(0)
         converted = image.convert("RGB")
-        converted.thumbnail((policy["jpeg_width"], policy["jpeg_height"]), Image.Resampling.LANCZOS)
+        preserve_size = policy.get("jpeg_preserve_size", False)
+        source_width, source_height = converted.size
+        if preserve_size:
+            if source_width > policy["jpeg_width"] or source_height > policy["jpeg_height"]:
+                raise ImageProbeError("dimensions")
+        else:
+            converted.thumbnail((policy["jpeg_width"], policy["jpeg_height"]), Image.Resampling.LANCZOS)
         converted.info.clear()
         output = BoundedOutput()
         converted.save(output, "JPEG", quality=policy["jpeg_quality"])
         encoded = output.getvalue()
         width, height = converted.size
-    header = json.dumps({"ok": True, "jpeg": {"width": width, "height": height,
-                        "length": len(encoded)}}, separators=(",", ":")).encode("ascii")
+    row = {"width": width, "height": height, "length": len(encoded)}
+    if policy.get("jpeg_preserve_size", False):
+        row.update(source_width=source["width"], source_height=source["height"])
+    header = json.dumps({"ok": True, "jpeg": row}, separators=(",", ":")).encode("ascii")
     return struct.pack(">I", len(header)) + header + encoded
 
 
@@ -775,12 +788,20 @@ def _jpeg_result(data, policy, check=None):
             raise ImageProbeError("protocol")
         return _result(data[4:], policy)
     row = header.get("jpeg")
+    preserve_size = policy.get("jpeg_preserve_size", False)
+    expected = ({"width", "height", "length", "source_width", "source_height"}
+                if preserve_size else {"width", "height", "length"})
     if (set(header) != {"ok", "jpeg"} or type(row) is not dict
-            or set(row) != {"width", "height", "length"}
+            or set(row) != expected
             or any(type(value) is not int for value in row.values())
             or not 0 < row["width"] <= min(policy["jpeg_width"], policy["max_side"])
             or not 0 < row["height"] <= min(policy["jpeg_height"], policy["max_side"])
             or row["width"] * row["height"] > policy["max_pixels"]
+            or (preserve_size and (row["width"] != row["source_width"]
+                or row["height"] != row["source_height"]
+                or row["source_width"] > policy["max_side"]
+                or row["source_height"] > policy["max_side"]
+                or row["source_width"] * row["source_height"] > policy["max_pixels"]))
             or not 0 < row["length"] <= policy["jpeg_bytes"]
             or row["length"] != len(data) - 4 - length):
         raise ImageProbeError("protocol")
@@ -889,7 +910,7 @@ def png_image(data: bytes, *, max_bytes=20 * 1024 * 1024, max_pixels=50_000_000,
 def jpeg_image(data: bytes, *, max_bytes=20 * 1024 * 1024, max_pixels=40_000_000,
                max_side=8192, max_frames=128, max_total_pixels=80_000_000,
                width=1920, height=1080, quality=90, jpeg_bytes=2 * 1024 * 1024,
-               allowed_formats=None, timeout=10.0, check=None) -> bytes:
+               allowed_formats=None, timeout=10.0, check=None, preserve_size=False) -> bytes:
     """Decode/check every frame and generate one bounded metadata-free JPEG."""
     if type(data) is not bytes or not data:
         raise ImageProbeError("size")
@@ -898,6 +919,10 @@ def jpeg_image(data: bytes, *, max_bytes=20 * 1024 * 1024, max_pixels=40_000_000
         "max_total_pixels": max_total_pixels, "operation": "jpeg",
         "jpeg_width": width, "jpeg_height": height, "jpeg_quality": quality,
         "jpeg_bytes": jpeg_bytes}
+    if type(preserve_size) is not bool:
+        raise ImageProbeError("input")
+    if preserve_size:
+        request["jpeg_preserve_size"] = True
     if allowed_formats is not None:
         request["allowed_formats"] = list(allowed_formats) if type(allowed_formats) in (list, tuple) else allowed_formats
     policy = _request_policy(request)
