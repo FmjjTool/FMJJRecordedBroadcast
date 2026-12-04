@@ -85,3 +85,11 @@
   .is-dialog .is-image-controls .btn, .is-dialog .is-metadata-controls .btn { flex:1 1 auto; }
   .is-dialog .is-metadata { grid-template-columns:minmax(64px,auto) minmax(0,1fr); gap:8px; }
 }
+
+.image-sorter-workflow .is-token-browser { min-width:0; margin:12px 0; }
+.image-sorter-workflow .is-token-list { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr)); gap:8px; margin:8px 0; }
+.image-sorter-workflow .is-token-item { display:flex; flex-wrap:wrap; align-items:center; gap:4px 8px; min-width:0; }
+.image-sorter-workflow .is-token-item .btn { max-width:100%; overflow-wrap:anywhere; white-space:normal; }
+.image-sorter-workflow .is-token-item .small { overflow-wrap:anywhere; }
+.image-sorter-workflow .is-token-manual { max-width:100%; margin-top:8px; }
+.image-sorter-workflow .is-token-browser [hidden] { display:none; }

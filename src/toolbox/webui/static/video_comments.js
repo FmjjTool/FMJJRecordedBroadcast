@@ -205,9 +205,14 @@
           h('th', null, '评论'), h('th', { style: 'width:62px' }, '点赞'), h('th', { style: 'width:48px' }, '图片'))), body));
     var selectPage = h('button', { class: 'btn mini', type: 'button' }, '选择本页');
     var clear = h('button', { class: 'btn mini', type: 'button' }, '清空选择');
+    var first = h('button', { class: 'btn mini', type: 'button' }, '首页');
     var prev = h('button', { class: 'btn mini', type: 'button' }, '上一页');
     var next = h('button', { class: 'btn mini', type: 'button' }, '下一页');
-    var pageText = h('span', { class: 'small' });
+    var last = h('button', { class: 'btn mini', type: 'button' }, '末页');
+    var pageText = h('span', { class: 'small', style: 'white-space:nowrap' });
+    var jumpInput = h('input', { class: 'input', type: 'number', min: '1', max: '1', step: '1',
+      value: '1', inputmode: 'numeric', 'aria-label': '已保存评论页码', style: 'width:72px;min-width:0' });
+    var jump = h('button', { class: 'btn mini', type: 'button' }, '跳转');
     var json = h('input', { type: 'checkbox', checked: true, 'aria-label': '导出原始字段 JSON' });
     var txt = h('input', { type: 'checkbox', checked: true, 'aria-label': '导出纯文本 TXT' });
     var png = h('input', { type: 'checkbox', checked: false, 'aria-label': '导出评论长图 PNG' });
@@ -232,7 +237,10 @@
         '仅复用此文件已经保存的评论，无法恢复首次保存时过滤掉的评论。单文件上限 2 MiB / 2000 条，有效期 10 分钟。'
         + '选中项跨页保留，按源文件顺序生成新 JSON/TXT/PNG。JSON 过滤敏感信息，TXT 不下载图片；PNG 仅呈现已保存子集，最多 1000 条 / 16 页，头像和配图经受控下载，失效图片使用占位。'),
       form, status, table,
-      h('div', { class: 'toolbar', style: 'margin:10px 0' }, selectPage, clear, selectedText, prev, pageText, next),
+      h('div', { class: 'toolbar', style: 'margin:10px 0' }, selectPage, clear, selectedText),
+      h('div', { class: 'toolbar', role: 'navigation', 'aria-label': '已保存评论分页', style: 'margin:10px 0;gap:6px' },
+        first, prev, pageText, next, last,
+        h('label', { class: 'small', style: 'display:flex;align-items:center;gap:6px' }, '页码', jumpInput), jump),
       h('div', { class: 'toolbar' }, h('label', { class: 'small' }, json, ' 原始字段 JSON'),
         h('label', { class: 'small' }, txt, ' 纯文本 TXT'),
         h('label', { class: 'small' }, png, ' 评论长图 PNG'), prepare),
@@ -246,8 +254,10 @@
       selectedText.textContent = '已选 ' + count() + ' 条（含其它页及当前筛选外的选中项）';
       if (png.checked && count() > 1000) selectedText.textContent += '；长图最多 1000 条，请减少选择或取消长图。';
       pageText.textContent = '第 ' + page + ' / ' + pages + ' 页';
-      prev.disabled = blocked || page <= 1;
-      next.disabled = blocked || page >= pages;
+      first.disabled = prev.disabled = blocked || page <= 1;
+      last.disabled = next.disabled = blocked || page >= pages;
+      jumpInput.disabled = jump.disabled = blocked;
+      jumpInput.max = String(pages);
       selectPage.disabled = blocked || !rows.length;
       clear.disabled = submitting || !count();
       apply.disabled = !dataset || submitting;
@@ -264,6 +274,8 @@
     }
     function changeSelection() { preparing = false; resetIntent(); sync(); }
     function render() {
+      jumpInput.value = String(page);
+      jumpInput.removeAttribute('aria-invalid');
       body.replaceChildren();
       rows.forEach(function (row) {
         var input = h('input', { type: 'checkbox', checked: !!selected[row.row_id],
@@ -309,8 +321,28 @@
       });
     }
     form.addEventListener('submit', function (event) { event.preventDefault(); load(1); });
+    first.addEventListener('click', function () { if (!first.disabled) load(1); });
     prev.addEventListener('click', function () { if (!prev.disabled) load(page - 1); });
     next.addEventListener('click', function () { if (!next.disabled) load(page + 1); });
+    last.addEventListener('click', function () { if (!last.disabled) load(pages); });
+    function jumpToPage() {
+      if (jump.disabled) return;
+      var value = jumpInput.value, target = Number(value);
+      if (!/^[0-9]+$/.test(value) || !Number.isSafeInteger(target) || target < 1 || target > pages) {
+        jumpInput.setAttribute('aria-invalid', 'true');
+        status.textContent = '页码需为 1–' + pages + ' 的整数。';
+        jumpInput.focus();
+        return;
+      }
+      jumpInput.removeAttribute('aria-invalid');
+      load(target);
+    }
+    jump.addEventListener('click', jumpToPage);
+    jumpInput.addEventListener('keydown', function (event) {
+      if (event.key !== 'Enter') return;
+      event.preventDefault(); event.stopPropagation(); jumpToPage();
+    });
+    jumpInput.addEventListener('wheel', function () { jumpInput.blur(); }, { passive: true });
     selectPage.addEventListener('click', function () {
       if (selectPage.disabled) return;
       var all = rows.every(function (row) { return selected[row.row_id]; });

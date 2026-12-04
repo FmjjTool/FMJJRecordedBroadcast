@@ -1112,6 +1112,49 @@
       var controls=[],resets=[],editor=h('details',{'data-is':'rename-library-editor'});
       editor.open=!!s.libraryEditorOpen;editor.ontoggle=function(){s.libraryEditorOpen=editor.open;};
       if(!s.libraryDraft) { s.libraryDraft={templates:Object.entries(valid?data.settings.rename_templates||{}:{}).map(function(row){return {name:row[0],pattern:row[1]};}),tags:(valid?data.settings.rename_tags||[]:[]).slice()}; s.libraryDraftBase=JSON.parse(JSON.stringify(s.libraryDraft)); }
+
+      function placeholderBrowser() {
+        // Labels are UI translations; the server list alone defines the tokens and their order.
+        var labels = {"source_name":"源文件名（不含扩展名）","format":"文件格式，如 JPG/MP4","resolution":"分辨率，如 1920x1080","file_size":"文件大小，如 2.3MB","created_time":"文件创建时间","modified_time":"文件修改时间","captured_time":"拍摄时间（有 Exif 时）","codec":"编码格式（视频常见）","fps":"帧率（视频）","duration":"时长（视频）","bitrate":"码率（视频）","maker":"设备制造商","camera_model":"相机型号","lens_model":"镜头型号","iso":"ISO 感光度","aperture":"光圈值","exposure_time":"曝光时间","focal_length":"焦距","date":"当前日期（YYYYMMDD）","time":"当前时间（HHMMSS）","datetime":"当前日期时间（YYYYMMDD_HHMMSS）"};
+        var panel=h('section',{class:'is-token-browser','data-is':'rename-placeholders','aria-label':'重命名占位符'});
+        var search=h('input',{class:'input',type:'search',maxlength:'160','aria-label':'搜索占位符',placeholder:'time / source / 分辨率'});
+        search.value=typeof s.renameTokenQuery==='string'?s.renameTokenQuery:'';
+        var count=h('div',{class:'small',role:'status','data-is':'token-count'}),list=h('div',{class:'is-token-list','data-is':'token-list'});
+        var status=h('div',{class:'small',role:'status','data-is':'token-copy-status'});
+        var manual=h('input',{class:'input is-token-manual',type:'text',readonly:true,hidden:true,'aria-label':'手动复制占位符'});
+        var pending=false,rows=[];
+        function active(){return current()&&panel.isConnected;}
+        function copied(text){if(!active())return;manual.hidden=true;status.textContent='已复制占位符 '+text;}
+        function fallback(text){if(!active())return;manual.value=text;manual.hidden=false;manual.focus();manual.select();status.textContent='未能自动复制，请手动复制下方已选中的占位符。';}
+        function copy(text){
+          if(!active()||pending)return;
+          pending=true;manual.hidden=true;status.textContent='正在复制占位符…';
+          rows.forEach(function(row){row.button.disabled=true;});
+          function finish(){if(!active())return;pending=false;rows.forEach(function(row){row.button.disabled=false;});}
+          try {
+            if(!navigator.clipboard||typeof navigator.clipboard.writeText!=='function'){fallback(text);finish();return;}
+            Promise.resolve(navigator.clipboard.writeText(text)).then(function(){copied(text);},function(){fallback(text);}).finally(finish);
+          } catch(_error){fallback(text);finish();}
+        }
+        spec.tokens.forEach(function(token){
+          var label=Object.prototype.hasOwnProperty.call(labels,token)?labels[token]:'',text='{'+token+'}';
+          var item=button(text,function(){copy(text);},'','placeholder-copy');
+          item.setAttribute('aria-label','复制占位符 '+text);item.title=label?label+' · 点击复制':'点击复制';
+          var row=h('div',{class:'is-token-item','data-token':token},item,label?h('span',{class:'small'},label):null);
+          list.appendChild(row);rows.push({token:token,label:label,element:row,button:item});
+        });
+        var clear=button('清除搜索',function(){search.value='';s.renameTokenQuery='';filter();search.focus();},'','token-search-clear');
+        function filter(){
+          var query=search.value.trim().toLowerCase(),matched=0;
+          rows.forEach(function(row){var visible=!query||('{'+row.token+'}').toLowerCase().indexOf(query)>=0||row.label.toLowerCase().indexOf(query)>=0;row.element.hidden=!visible;if(visible)matched++;});
+          list.hidden=matched===0;clear.disabled=!search.value;
+          count.textContent=matched?'显示 '+matched+' / '+rows.length+' 个占位符':'没有匹配的占位符，请更换关键词或清除搜索。';
+        }
+        search.oninput=function(){s.renameTokenQuery=search.value;filter();};
+        panel.addEventListener('keydown',function(event){event.stopPropagation();});
+        panel.append(h('div',{class:'row-title'},'可用占位符 · 点击复制'),h('div',{class:'toolbar'},field('搜索占位符',search),clear),count,list,status,manual);
+        filter();return panel;
+      }
       var draft=s.libraryDraft,templateHost=h('div'),tagHost=h('div');
       draft.templates.forEach(function(row,index){
         var name=h('input',{class:'input',type:'text','aria-label':'模板名称 '+(index+1),maxlength:String(spec.limits.name)}),pattern=h('input',{class:'input',type:'text','aria-label':'模板内容 '+(index+1),maxlength:String(spec.limits.pattern)});name.value=row.name;pattern.value=row.pattern;
@@ -1128,7 +1171,7 @@
       var empty=button('重置为空库',function(){s.libraryDraft={templates:[],tags:[]};s.libraryRepair=true;refresh();tell('空库已填入草稿；确认保存后才会替换已保存词库。');},'','library-empty');
       var defaults=button('恢复桌面默认模板',function(){s.libraryDraft={templates:Object.entries(spec.defaults).map(function(row){return {name:row[0],pattern:row[1]};}),tags:valid||s.libraryRepair?draft.tags.slice():[]};s.libraryRepair=true;refresh();tell('桌面默认模板已填入草稿；确认保存后生效。');},'','library-defaults');resets.push(empty,defaults);
       var save=button('保存重命名词库',saveLibrary,'primary','library-save');
-      editor.append(h('summary',{},'编辑重命名模板与分类词'),h('p',{class:'small',role:'status'},valid?'与桌面共享已保存词库；增删改先保留为草稿，保存不会改变媒体文件。':available?spec.reason||'现有词库无法核实，请明确重置后保存；其它媒体操作仍可使用。':'词库设置尚未核实，请重新读取。'),h('p',{class:'small'},available?'可用占位符：'+spec.tokens.map(function(token){return '{'+token+'}';}).join('、'):''),h('div',{class:'toolbar'},empty,defaults),h('div',{class:'row-title'},'重命名模板'),templateHost,h('div',{class:'toolbar'},addTemplate),h('div',{class:'row-title'},'分类词'),tagHost,h('div',{class:'toolbar'},addTag,save));
+      editor.append(h('summary',{},'编辑重命名模板与分类词'),h('p',{class:'small',role:'status'},valid?'与桌面共享已保存词库；增删改先保留为草稿，保存不会改变媒体文件。':available?spec.reason||'现有词库无法核实，请明确重置后保存；其它媒体操作仍可使用。':'词库设置尚未核实，请重新读取。'),available?placeholderBrowser():null,h('div',{class:'toolbar'},empty,defaults),h('div',{class:'row-title'},'重命名模板'),templateHost,h('div',{class:'toolbar'},addTemplate),h('div',{class:'row-title'},'分类词'),tagHost,h('div',{class:'toolbar'},addTag,save));
       controls.forEach(function(el){el.disabled=!editable;});resets.forEach(function(el){el.disabled=!available;});
       return {element:editor,controls:controls,resets:resets,save:save,editable:editable,available:available};
     }
