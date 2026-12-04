@@ -271,10 +271,11 @@
     function analysis(kind) { var refs = s.selected.size ? Array.from(s.selected) : s.items.map(function (r) { return r.ref; }); if (!refs.length) return tell('请先扫描媒体。'); var payload = { refs: refs }; if (kind === 'duplicates') payload.keep_rule = view.keep.value; submit(kind, '/api/image-sorter/' + (kind === 'md5' ? 'md5-filter' : 'duplicates'), payload, { refs: refs }); }
     function preview(item) {
       if (locked() || dialog) return;
-      var content = h('div', {}, h('p', {}, item.name), h('p', { class: 'small' }, item.is_image ? 'LIVP / GIF 显示安全首帧预览。' : '可查看首帧或打开视频播放器；是否能够播放取决于浏览器支持的格式。'));
+      var livePhoto = /\.livp$/i.test(item.name);
+      var content = h('div', {}, h('p', {}, item.name), h('p', { class: 'small' }, livePhoto ? '可查看首帧或播放实况视频；是否能够播放取决于浏览器支持的格式。' : item.is_image ? '图片 / GIF 显示安全首帧预览。' : '可查看首帧或打开视频播放器；是否能够播放取决于浏览器支持的格式。'));
       var img = h('img', { alt: item.name + '的首帧预览', src: ctx.withToken('/api/image-sorter/preview?ref=' + encodeURIComponent(item.ref)) }); img.onerror = function () { img.replaceWith(h('p', {}, '预览读取失败；请关闭后重试，或核对格式与依赖。')); }; content.appendChild(img);
       var modal = dialogBox('媒体预览', content, null, null, false, function () { img.onerror = null; img.removeAttribute('src'); if (playbackHost.parentNode !== page) page.insertBefore(playbackHost, body); playback.stop(); });
-      if (!modal || item.is_image) return;
+      if (!modal || item.is_image && !livePhoto) return;
       var open = button('打开视频播放器', function () {
         if (locked() || playback.hasWork() || !current() || dialog !== modal) return;
         open.disabled = true;

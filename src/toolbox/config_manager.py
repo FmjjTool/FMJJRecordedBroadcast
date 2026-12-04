@@ -1096,3 +1096,58 @@ def save_music_tag_settings(patch, expected_revision, *, columns=False):
     """Scoped owner for known public tag keys; preserves all unrelated data."""
     from .convert_cache_store import save_music_tag_settings as save
     return save(*_recording_config_locations(), patch, expected_revision, columns=columns)
+
+
+# Process-local capability: paths/proofs remain private to the config owner.
+import weakref as _playback_weakref
+_PLAYBACK_SELECTION_KEY = object()
+_PLAYBACK_SELECTION_LOCK = threading.Lock()
+_PLAYBACK_SELECTIONS = _playback_weakref.WeakKeyDictionary()
+
+
+class _ImageSorterPlaybackSelection:
+    __slots__ = ('__weakref__',)
+
+    def __new__(cls, key):
+        if cls is not _ImageSorterPlaybackSelection or key is not _PLAYBACK_SELECTION_KEY:
+            raise ValueError('invalid_image_sorter_playback_selection')
+        return super().__new__(cls)
+
+    def __reduce__(self):
+        raise TypeError('image_sorter_playback_selection_is_process_local')
+
+    def __reduce_ex__(self, protocol):
+        return self.__reduce__()
+
+
+@contextmanager
+def image_sorter_playback_context_readonly_session(selection=None):
+    """Pin one owner-selected location; resume never probes writes or falls back."""
+    from .convert_cache_store import _image_sorter_playback_probe
+    if selection is None:
+        @contextmanager
+        def select(directory_path, *, require_writable):
+            with _image_sorter_playback_probe(directory_path,
+                    require_writable=require_writable) as snapshot:
+                if snapshot is None:
+                    yield None
+                else:
+                    context, proof = snapshot
+                    token = _ImageSorterPlaybackSelection(_PLAYBACK_SELECTION_KEY)
+                    with _PLAYBACK_SELECTION_LOCK:
+                        _PLAYBACK_SELECTIONS[token] = proof
+                    yield context, token
+        with open_config_readonly_snapshot(select) as selected:
+            yield selected
+        return
+    if type(selection) is not _ImageSorterPlaybackSelection:
+        raise ValueError('invalid_image_sorter_playback_selection')
+    with _PLAYBACK_SELECTION_LOCK:
+        proof = _PLAYBACK_SELECTIONS.get(selection)
+    if proof is None:
+        raise ValueError('invalid_image_sorter_playback_selection')
+    with _image_sorter_playback_probe(proof[0], require_writable=False, expected=proof) as snapshot:
+        if snapshot is None:
+            raise ValueError('image_sorter_playback_selection_unavailable')
+        context, _ = snapshot
+        yield context, selection

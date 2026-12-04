@@ -384,6 +384,40 @@ class ArchivePublishedFile:
                 raise ArchiveSafetyError()
             directory._check_reader(self._reader_entry, self._stamp, lambda: None, lease=self)
 
+    @property
+    def size(self):
+        with self.directory._archive_lock:
+            self.check()
+            value = self._stamp[1]
+            if type(value) is not int or value <= 0:
+                raise ArchiveSafetyError()
+            return value
+
+    def _read_check(self, check):
+        if self._closed or not callable(check) or check() is not None:
+            raise ArchiveSafetyError()
+        # Trusted lifecycle callbacks may revoke the owner reentrantly.
+        # Check the acquisition identity and the lease again after callback.
+        if self._closed:
+            raise ArchiveSafetyError()
+        self.directory._check_reader(self._reader_entry, self._stamp,
+                                     lambda: None, lease=self)
+
+    def read_at(self, offset, count, check):
+        """Read one bounded range from the same sealed consumer reader."""
+        directory = self.directory
+        with directory._archive_lock:
+            if (type(offset) is not int or offset < 0 or type(count) is not int
+                    or not 0 < count <= 65536 or offset + count > self._stamp[1]):
+                raise ArchiveSafetyError()
+            self._read_check(check)
+            handle = directory._check_reader_capability(self._reader_entry)
+            block = directory._api.read(handle, offset, count)
+            self._read_check(check)
+            if type(block) is not bytes or len(block) != count:
+                raise ArchiveSafetyError()
+            return block
+
     def close(self):
         with self.directory._archive_lock:
             if self._close_started:

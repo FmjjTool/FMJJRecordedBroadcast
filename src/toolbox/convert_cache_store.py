@@ -1578,3 +1578,128 @@ def _commit_music_tag_settings(primary, fallback, patch, expected_revision):
         if observed != desired:
             raise ConvertCacheError()
         return observed
+
+
+_PLAYBACK_READONLY_BLOCKED = threading.Event()
+_PLAYBACK_READONLY_RETAINED = []
+_PLAYBACK_READONLY_LOCK = threading.RLock()
+
+
+class _PlaybackWindowsApi:
+    """Track every playback-owned native handle, including internal cleanup."""
+    def __init__(self, api):
+        self._api = api
+        self._live = []
+        self._ambiguous = []
+        self._close_attempts = set()
+        self.uncertain = False
+
+    def __getattr__(self, name):
+        return getattr(self._api, name)
+
+    def open(self, *args, **kwargs):
+        with _PLAYBACK_READONLY_LOCK:
+            if _PLAYBACK_READONLY_BLOCKED.is_set():
+                raise ConvertCacheError()
+            handle = self._api.open(*args, **kwargs)
+            self._live.append(handle)
+            self._close_attempts.discard(handle)
+            return handle
+
+    def _block(self, handle=None):
+        if handle is not None:
+            self._ambiguous.append(handle)
+        if not self.uncertain:
+            self.uncertain = True
+            _PLAYBACK_READONLY_RETAINED.append(self)
+        _PLAYBACK_READONLY_BLOCKED.set()
+
+    def close(self, handle):
+        with _PLAYBACK_READONLY_LOCK:
+            if self.uncertain or _PLAYBACK_READONLY_BLOCKED.is_set():
+                self._block()
+                raise ConvertCacheError()
+            if handle in self._close_attempts:
+                self._block(handle)
+                raise ConvertCacheError()
+            self._close_attempts.add(handle)
+            try:
+                self._api.close(handle)
+            except BaseException:
+                self._block(handle)
+                raise
+            if handle in self._live:
+                self._live.remove(handle)
+
+
+@contextmanager
+def _image_sorter_playback_probe(directory_path, *, require_writable, expected=None):
+    """Owner-only selected-location probe; never changes legacy selection."""
+    if type(require_writable) is not bool or _PLAYBACK_READONLY_BLOCKED.is_set():
+        raise ConvertCacheError()
+    api = directory = handle = check = None
+    denied = False
+    cleanup_failed = directory_close_started = False
+    try:
+        try:
+            api = _PlaybackWindowsApi(_WindowsApi())
+            directory = _PinnedDirectory(api, directory_path)
+            try:
+                directory.open(create=False, writable=require_writable)
+            except _DirectoryAccessDenied:
+                if not require_writable or expected is not None:
+                    raise ConvertCacheError() from None
+                directory_close_started = True
+                try:
+                    directory.close()
+                except BaseException:
+                    cleanup_failed = True
+                    raise
+                directory = None
+                denied = True
+            if not denied:
+                identities = tuple(api.identity(directory._check(value, index))
+                                   for index, value in enumerate(directory.handles))
+                handle = directory.file('config.json', share=1)
+                identity = api.identity(api.info(handle, directory=False))
+                proof = (directory.path, directory.native, identities, identity)
+                if expected is not None and proof != expected:
+                    raise ConvertCacheError()
+                document = _decode(api.read(handle), cache=False)
+                check = directory.file('config.json', access=_ATTRIBUTES | _SYNC, share=7)
+                try:
+                    if api.identity(api.info(check, directory=False)) != identity:
+                        raise ConvertCacheError()
+                finally:
+                    try:
+                        api.close(check)
+                    except BaseException:
+                        cleanup_failed = True
+                        raise
+                    else:
+                        check = None
+                context = _image_sorter_context(document, directory.path)
+        except ConvertCacheError:
+            raise
+        except Exception:
+            raise ConvertCacheError() from None
+        if _PLAYBACK_READONLY_BLOCKED.is_set():
+            raise ConvertCacheError()
+        yield None if denied else (context, proof)
+    finally:
+        failed = (cleanup_failed or _PLAYBACK_READONLY_BLOCKED.is_set()
+                  or (api is not None and api.uncertain))
+        if handle is not None and not failed:
+            try:
+                api.close(handle)
+            except BaseException:
+                failed = True
+        if directory is not None and not failed and not directory_close_started:
+            try:
+                directory.close()
+            except BaseException:
+                failed = True
+        if failed:
+            _PLAYBACK_READONLY_BLOCKED.set()
+            _PLAYBACK_READONLY_RETAINED.append((api, directory, handle, check))
+            raise ConvertCacheError()

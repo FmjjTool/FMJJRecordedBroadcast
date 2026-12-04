@@ -444,9 +444,196 @@ class _PlaybackSource:
         return self._close_ok
 
 
+class _LivePlaybackSource(_PlaybackSource):
+    """One LIVP source and its canonical, permanently published video.
+
+    The existing extractor owns publication; this source only owns the two
+    consumer leases. An unconfirmed derived close keeps the original pinned.
+    """
+    def __init__(self, ref):
+        super().__init__(ref)
+        self._derived = None
+        self._extraction_uncertain = False
+        self._config_selection = None
+
+    def open(self, check, charge):
+        from .media_playback_input import MediaPlaybackInput, PlaybackReceipt
+        from .config_manager import image_sorter_playback_context_readonly_session
+        from image_sorter.core.media_info_extractor import (
+            MediaInfoExtractor, LivePhotoVideoError, live_photo_cache_path,
+            MAX_LIVP_ARCHIVE_BYTES, MAX_LIVP_VIDEO_BYTES)
+        from .archive_output import ArchivePublishedFile
+        if self._used or self._close_attempted:
+            raise ValueError('媒体播放源已使用')
+        self._used = True
+        self._check(check)
+        if not callable(charge):
+            raise ValueError('媒体读取预算不可用')
+        budget = guard.Budget(lambda: self._check(check))
+        with image_sorter_playback_context_readonly_session() as (ctx, selection):
+            self._config_selection = selection
+            row = _selected([self._ref], ctx['revision'])[0]
+            if row['kind'] != 'image' or Path(row['name']).suffix.lower() != '.livp':
+                raise ValueError('此媒体不支持实况视频播放')
+            with _opened(row) as (owner, name, snapshot):
+                if type(snapshot['size']) is not int or not 0 < snapshot['size'] <= MAX_LIVP_ARCHIVE_BYTES:
+                    raise ValueError('实况图片超过读取预算')
+                # The original digest and independent input verification are
+                # reserved before either pass, just as for ordinary videos.
+                if charge(2 * snapshot['size']) is not None:
+                    raise ValueError('媒体读取预算不可用')
+                self._check(check)
+                value = dict(guard.meta(snapshot), sha256=guard.digest(owner, name, snapshot, budget))
+                self._row, self._revision, self._snapshot = copy.deepcopy(row), ctx['revision'], value
+                receipt = PlaybackReceipt(tuple(value['identity']), value['size'],
+                                          value['mtime_ns'], value['sha256'])
+                original = owner.path / name
+                self._reader = MediaPlaybackInput(original, receipt)
+                self._reader.open(check)
+
+                def prepare_check():
+                    self._check(check)
+                    self._reader.check(check)
+
+                prepare_check()
+                output = live_photo_cache_path(original, ctx['cache_root'])
+                # An exception outside the strict cleanup contract is unknown.
+                # Only a positively classified rejection releases this pin.
+                self._extraction_uncertain = True
+                try:
+                    self._derived = MediaInfoExtractor.extract_live_photo_video(
+                        original, output, keep_pinned=True, check=prepare_check,
+                        charge=charge, strict=True)
+                except LivePhotoVideoError as error:
+                    self._extraction_uncertain = error.cleanup_ok is not True
+                    raise
+                if type(self._derived) is not ArchivePublishedFile:
+                    raise ValueError('实况视频发布结果未核实')
+                self._extraction_uncertain = False
+                prepare_check()
+                self._derived.check()
+                size = self._derived.size
+                mime = _PLAYBACK_MIMES.get(self._derived.path.suffix.lower())
+                if type(size) is not int or not 0 < size <= MAX_LIVP_VIDEO_BYTES or mime is None:
+                    raise ValueError('实况视频发布结果未核实')
+                self.size, self.content_type = size, mime
+                prepare_check()
+                self._derived.check()
+        self._ready = True
+        return self
+
+    @contextmanager
+    def _validated(self, check):
+        from .config_manager import image_sorter_playback_context_readonly_session
+        if not self._ready or self._close_attempted or self._config_selection is None:
+            raise ValueError('媒体播放源已停止')
+        self._check(check)
+        with image_sorter_playback_context_readonly_session(self._config_selection) as (ctx, selection):
+            if selection is not self._config_selection or ctx['revision'] != self._revision:
+                raise ValueError('媒体设置已变化，请重新扫描')
+            row = _selected([self._ref], ctx['revision'])[0]
+            if row != self._row:
+                raise ValueError('媒体扫描内容已变化，请重新扫描')
+            with _opened(row) as (_, _, snapshot):
+                if guard.meta(snapshot) != guard.meta(self._snapshot):
+                    raise ValueError('媒体内容已变化，请重新扫描')
+                self._check(check)
+                yield
+                self._check(check)
+
+    def check(self, check):
+        with self._validated(check):
+            self._reader.check(check)
+            self._derived.check()
+            self._reader.check(check)
+
+    def read_at(self, offset, count, check):
+        with self._validated(check):
+            self._reader.check(check)
+            block = self._derived.read_at(offset, count, lambda: self._reader.check(check))
+            self._reader.check(check)
+            return block
+
+    def close(self):
+        if self._close_attempted:
+            return self._close_ok
+        self._close_attempted, self._ready = True, False
+        self._close_ok = False
+        if self._extraction_uncertain:
+            return False
+        try:
+            # Derived close is single-shot. Never release the original source
+            # or its manager slot while the derived cleanup remains unknown.
+            if self._derived is not None and self._derived.close() is not True:
+                return False
+            self._close_ok = self._reader is None or self._reader.close() is True
+        except BaseException:
+            self._close_ok = False
+        return self._close_ok
+
+
+class _SelectingPlaybackSource:
+    """Defer all location/scan reads until the admitted preparation."""
+    def __init__(self, ref):
+        # Reuse the ordinary source's no-IO reference validation.
+        self._ordinary = _PlaybackSource(ref)
+        self._ref, self._source = ref, None
+        self._used = self._close_attempted = False
+        self._close_ok = True
+        self.size, self.content_type = 0, ''
+
+    def _check(self, check):
+        if self._close_attempted:
+            raise ValueError('媒体播放源已停止')
+        _PlaybackSource._check(check)
+        if self._close_attempted:
+            raise ValueError('媒体播放源已停止')
+
+    def open(self, check, charge):
+        if self._used or self._close_attempted:
+            raise ValueError('媒体播放源已使用')
+        self._used = True
+        self._check(check)
+        if not callable(charge):
+            raise ValueError('媒体读取预算不可用')
+        with context() as ctx:
+            self._check(check)
+            row = _selected([self._ref], ctx['revision'])[0]
+            live = row['kind'] == 'image' and Path(row['name']).suffix.lower() == '.livp'
+            self._check(check)
+        self._check(check)
+        self._source = _LivePlaybackSource(self._ref) if live else self._ordinary
+        self._source.open(lambda: self._check(check), charge)
+        self._check(check)
+        self.size, self.content_type = self._source.size, self._source.content_type
+        return self
+
+    def check(self, check):
+        self._check(check)
+        if self._source is None:
+            raise ValueError('媒体播放源未准备')
+        self._source.check(lambda: self._check(check))
+
+    def read_at(self, offset, count, check):
+        self._check(check)
+        if self._source is None:
+            raise ValueError('媒体播放源未准备')
+        return self._source.read_at(offset, count, lambda: self._check(check))
+
+    def close(self):
+        if self._close_attempted:
+            return self._close_ok
+        self._close_attempted = True
+        try:
+            self._close_ok = self._source is None or self._source.close() is True
+        except BaseException:
+            self._close_ok = False
+        return self._close_ok
+
+
 def playback_source(ref):
     """Internal L3 factory; the instance manager owns open/close admission."""
-    return _PlaybackSource(ref)
+    return _SelectingPlaybackSource(ref)
 
 
 

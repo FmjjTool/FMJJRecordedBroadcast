@@ -50,11 +50,68 @@ MAX_LIVP_RATIO = 300
 MAX_LIVP_PIXELS = 32 * 1024**2
 
 
-def _live_archive(path):
-    return BoundedZip(path, max_archive=MAX_LIVP_ARCHIVE_BYTES,
-                      max_entries=MAX_LIVP_ENTRIES,
-                      max_member=max(MAX_LIVP_IMAGE_BYTES, MAX_LIVP_VIDEO_BYTES),
-                      max_total=MAX_LIVP_TOTAL_BYTES, max_ratio=MAX_LIVP_RATIO, seconds=60)
+_LIVE_PHOTO_UNCERTAIN = []
+
+
+class LivePhotoVideoError(ValueError):
+    """Strict callers can distinguish rejection from unknown resource close."""
+    def __init__(self, cleanup_ok):
+        super().__init__('LIVP 视频格式、预算、校验或收尾未通过')
+        self._cleanup_ok = cleanup_ok is True
+
+    @property
+    def cleanup_ok(self):
+        return self._cleanup_ok
+
+
+def live_photo_cache_path(file_path, cache_root):
+    """The desktop's existing permanent live-cache naming, without IO."""
+    safe = ''.join(c if c.isalnum() else '_' for c in str(file_path))
+    if len(safe) > 120:
+        safe = safe[-120:]
+    return Path(cache_root) / 'live' / (safe + '.mp4')
+
+
+class _CheckedLiveArchive(BoundedZip):
+    """Add cooperative use-case checks to the one existing ZIP reader."""
+    def __init__(self, *args, check, charge, **kwargs):
+        if (check is not None and not callable(check)
+                or charge is not None and not callable(charge)):
+            raise ArchiveSafetyError()
+        self._prepare_check, self._prepare_charge = check, charge
+        self._archive_charged = False
+        super().__init__(*args, **kwargs)
+
+    def _external_check(self):
+        if self._prepare_check is not None and self._prepare_check() is not None:
+            raise ArchiveSafetyError()
+
+    def check(self):
+        self._external_check()
+        super().check()
+        if not self._archive_charged:
+            self._archive_charged = True
+            if self._prepare_charge is not None:
+                # The exact input has been pinned, but no directory bytes
+                # have been read yet. This reservation covers tail/central
+                # directory rescans and the selected compressed member.
+                size = self.stamp[2]
+                if type(size) is not int or not 0 < size <= self.max_archive:
+                    raise ArchiveSafetyError()
+                if self._prepare_charge(4 * size + 262144) is not None:
+                    raise ArchiveSafetyError()
+                self._external_check()
+                super().check()
+
+
+def _live_archive(path, *, check=None, charge=None):
+    options = dict(max_archive=MAX_LIVP_ARCHIVE_BYTES,
+                   max_entries=MAX_LIVP_ENTRIES,
+                   max_member=max(MAX_LIVP_IMAGE_BYTES, MAX_LIVP_VIDEO_BYTES),
+                   max_total=MAX_LIVP_TOTAL_BYTES, max_ratio=MAX_LIVP_RATIO, seconds=60)
+    if check is None and charge is None:
+        return BoundedZip(path, **options)
+    return _CheckedLiveArchive(path, check=check, charge=charge, **options)
 
 
 class _ProbeUnavailable(Exception):
@@ -432,23 +489,54 @@ class MediaInfoExtractor:
         return None
 
     @staticmethod
-    def extract_live_photo_video(file_path: Path, output_path: Path, *, keep_pinned=False):
-        """有界发布；播放消费者可接管持续只读持柄，必须在停用源后 close。"""
-        outputs = None
-        try:
-            if type(keep_pinned) is not bool or file_path.suffix.lower() != ".livp":
-                return None
+    def extract_live_photo_video(file_path: Path, output_path: Path, *,
+                                 keep_pinned=False, check=None, charge=None, strict=False):
+        """One bounded publication implementation; strict consumers own cleanup."""
+        outputs = archive = published = None
+        output_close_attempted = output_close_ok = False
 
-            with _live_archive(file_path) as archive:
+        def close_outputs():
+            nonlocal output_close_attempted, output_close_ok
+            if not output_close_attempted:
+                output_close_attempted = True
+                try:
+                    output_close_ok = outputs.close() is True
+                except BaseException:
+                    output_close_ok = False
+            return output_close_ok
+
+        try:
+            if (type(keep_pinned) is not bool or type(strict) is not bool
+                    or check is not None and not callable(check)
+                    or charge is not None and not callable(charge)
+                    or file_path.suffix.lower() != '.livp'):
+                raise ArchiveSafetyError()
+            if check is not None and check() is not None:
+                raise ArchiveSafetyError()
+            archive = (_live_archive(file_path) if check is None and charge is None
+                       else _live_archive(file_path, check=check, charge=charge))
+            # Retain the archive object even if __enter__ fails, so its first
+            # cleanup result remains visible to the strict caller.
+            with archive:
                 entries = [name for name, item in archive.infos.items() if not item.is_dir()]
                 video_entry = MediaInfoExtractor._find_archive_entry(entries, LIVE_PHOTO_VIDEO_SUFFIXES)
                 if not video_entry:
-                    return None
-
-                video_suffix = (Path(video_entry).suffix or output_path.suffix or ".mp4").lower()
+                    raise ArchiveSafetyError()
+                video_size = archive.infos[video_entry].file_size
+                if type(video_size) is not int or not 0 < video_size <= MAX_LIVP_VIDEO_BYTES:
+                    raise ArchiveSafetyError()
+                archive.check()
+                if charge is not None:
+                    # Reserve before decompression, stage writes and the
+                    # final seal/cache digest. Legacy unpinned cache reuse
+                    # compares both the staged and existing output digests.
+                    copies = 3 if keep_pinned else 4
+                    if charge(copies * (video_size + 1)) is not None:
+                        raise ArchiveSafetyError()
+                    archive.check()
+                video_suffix = (Path(video_entry).suffix or output_path.suffix or '.mp4').lower()
                 if output_path.suffix.lower() != video_suffix:
                     output_path = output_path.with_suffix(video_suffix)
-
                 output_path = Path(output_path)
                 safe_component(output_path.name, max_length=240)
                 from toolbox.archive_output import ArchiveOutputDirectory
@@ -457,25 +545,40 @@ class MediaInfoExtractor:
                 if not outputs.open():
                     raise ArchiveSafetyError()
                 with outputs.stage(MAX_LIVP_VIDEO_BYTES, check=archive.check) as staged:
-                    archive.copy(video_entry, staged, limit=MAX_LIVP_VIDEO_BYTES)
+                    archive.copy(video_entry, staged, limit=video_size)
                     staged.flush()
                     archive.check()
                     publish = staged.publish_pinned if keep_pinned else staged.publish
                     published = publish(output_path.name, reuse=True)
-            # Archive and stage cleanup must succeed before transfer. The
-            # consumer then owns the same reader used to seal the publication.
+            if check is not None and check() is not None:
+                raise ArchiveSafetyError()
             if keep_pinned:
                 published.check()
-            elif not outputs.close():
+            elif close_outputs() is not True:
                 raise ArchiveSafetyError()
+            if check is not None and check() is not None:
+                raise ArchiveSafetyError()
+            if keep_pinned:
+                published.check()
             outputs = None
             return published
-        except Exception:
+        except BaseException as error:
+            cleanup_ok = archive is None or archive.cleanup_ok is True
             if outputs is not None:
-                outputs.close()
-            logger.error("LIVP 视频格式或资源限制不安全")
-
-        return None
+                try:
+                    cleanup_ok = (outputs.cleanup_ok is True and
+                                  close_outputs() is True) and cleanup_ok
+                except BaseException:
+                    cleanup_ok = False
+            if not cleanup_ok:
+                # Never retry an unknown close or release its caller's slot.
+                _LIVE_PHOTO_UNCERTAIN.append((archive, outputs, published))
+            if strict is True:
+                raise LivePhotoVideoError(cleanup_ok) from None
+            logger.error('LIVP 视频格式或资源限制不安全')
+            if not isinstance(error, Exception):
+                raise
+            return None
 
     @staticmethod
     def _find_archive_entry(entries: list, allowed_suffixes: set) -> Optional[str]:

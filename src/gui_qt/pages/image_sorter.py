@@ -1371,11 +1371,8 @@ class ImageSorterPage(LazyLoadMixin, BasePage):
             live_cache_dir = self.cache_manager.base_dir / "live"
             live_cache_dir.mkdir(parents=True, exist_ok=True)
 
-            key_raw = str(file_path)
-            safe = "".join([c if c.isalnum() else "_" for c in key_raw])
-            if len(safe) > 120:
-                safe = safe[-120:]
-            out_path = live_cache_dir / f"{safe}.mp4"
+            from image_sorter.core.media_info_extractor import live_photo_cache_path
+            out_path = live_photo_cache_path(file_path, self.cache_manager.base_dir)
 
             extracted = MediaInfoExtractor.extract_live_photo_video(
                 file_path, out_path, keep_pinned=True
