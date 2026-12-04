@@ -232,18 +232,20 @@ def _doc_names(context):
 
 def _database_records(context,source):
     if source=="tcdoc":
-        from .tcdoc import metrics_reader
-        receipt=metrics_reader.read_catalog(mode="recent",limit=WINDOW+1)
-        data=metrics_reader.snapshot(receipt)
-        names={item["doc_key"]:item["name"] for item in data["documents"]}
+        from .tcdoc import legacy_recent
+        data=legacy_recent.read_recent(WINDOW+1)
+        names=_doc_names(context)
         result=[]
-        for item in data["rows"]:
-            row=item["row"]
-            identity=[data["catalog_stamp"],item["doc_key"],item["generation"],row["id"]]
-            result.append(_record(context,source,identity,row["ts"],names[item["doc_key"]],
-                "浏览量 "+str(row["views"])+" · 成员 "+str(row["members"]),
-                {key:row[key] for key in ("date","views","members","readers","views_delta","members_delta")}))
-        metrics_reader.check_result(receipt)
+        for row in data["rows"]:
+            name=names.get(row["doc_key"],row["doc_key"])
+            identity=["legacy-unbound",data["cache_stamp"],row["doc_key"],row["id"]]
+            number=lambda value:"—" if value is None else str(value)
+            detail={key:row[key] for key in ("date","views","members","readers","views_delta","members_delta")}
+            detail.update(document=name,storage_mode="legacy-unbound",source_note="本地未绑定账户历史")
+            record=_record(context,source,identity,row["ts"],"文档指标 · 本地未绑定账户历史",
+                name+" · 浏览量 "+number(row["views"])+" · 成员 "+number(row["members"]),detail)
+            record["source_label"]="文档指标 · 本地未绑定账户历史"
+            result.append(record)
         return result
     from .dashboard_catalog import query_with_binding
     base=context["export"]/config_manager.EXPORT_CATEGORIES["tcdoc"]
