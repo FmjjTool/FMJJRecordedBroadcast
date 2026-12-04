@@ -21,7 +21,9 @@ import json
 import hashlib
 import hmac
 import math
+import os
 import re
+import tempfile
 import threading
 import time
 import weakref
@@ -614,15 +616,63 @@ def index_dir() -> Path:
 
 def save_snapshot(data: dict) -> Path:
     """全量快照落盘：download/抖音指数/<达人名>/抖音指数_时间戳.json（+ latest.json 副本）。"""
-    name = _safe_name((data.get("author") or {}).get("user_name"))
-    d = index_dir() / name
-    d.mkdir(parents=True, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    path = d / f"抖音指数_{ts}.json"
-    text = json.dumps(data, ensure_ascii=False, indent=2)
-    path.write_text(text, encoding="utf-8")
-    (d / "latest.json").write_text(text, encoding="utf-8")
-    return path
+    from toolbox.durable_io import atomic_write_json
+
+    if not isinstance(data, dict):
+        raise ValueError("抖音指数快照格式无效")
+    author = data.get("author")
+    if author is not None and not isinstance(author, dict):
+        raise ValueError("抖音指数快照格式无效")
+    raw_name = (author or {}).get("user_name")
+    if raw_name is not None and not isinstance(raw_name, str):
+        raise ValueError("抖音指数达人名称无效")
+    name = _safe_name(raw_name)
+    if (Path(name).name != name or name in (".", "..")
+            or any(ord(char) < 32 or ord(char) == 127 for char in name)):
+        raise ValueError("抖音指数达人名称无效")
+    # 在落盘前完成序列化，并让历史文件与 latest 使用同一份独立快照。
+    text = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
+    snapshot = json.loads(text)
+    root = Path(index_dir()).absolute()
+    directory = root / name
+    latest = directory / "latest.json"
+
+    def check_directory():
+        for candidate in (directory, *directory.parents, latest):
+            if (candidate.is_symlink()
+                    or getattr(os.path, "isjunction", lambda _p: False)(candidate)):
+                raise OSError("抖音指数保存路径不安全")
+        if latest.exists() and not latest.is_file():
+            raise OSError("抖音指数快照目标不可写")
+
+    check_directory()
+    directory.mkdir(parents=True, exist_ok=True)
+    check_directory()
+    fd, temporary = tempfile.mkstemp(prefix=".douyin-index-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        check_directory()
+        # 完整临时文件排他发布：同秒/并发抓取不覆盖已有历史快照。
+        for sequence in range(1000):
+            suffix = f"_{sequence + 1}" if sequence else ""
+            path = directory / f"抖音指数_{ts}{suffix}.json"
+            try:
+                os.link(temporary, path)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise FileExistsError("抖音指数快照名称已占用，请稍后重试")
+        check_directory()
+        # 更新失败时保留已有 latest 及全部完整历史，不截断原文件。
+        atomic_write_json(latest, snapshot)
+        return path
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 # ==================== 展示格式化 ====================
