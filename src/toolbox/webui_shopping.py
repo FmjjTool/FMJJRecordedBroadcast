@@ -15,9 +15,116 @@ from toolbox.shopping_parse import (
 )
 
 
+def _public_result(value):
+    """Filter a public copy without rewriting business identities or counts."""
+    def display(path):
+        return (
+            len(path) == 1 and path[0] in {
+                "summary", "note", "selection_note", "export_message"}
+            or len(path) == 2 and path[0] == "shop" and path[1] in {"name", "url"}
+            or len(path) == 3 and path[0] == "platform_options"
+            and type(path[1]) is int and path[2] == "label"
+            or len(path) == 3 and path[0] == "items" and type(path[1]) is int
+            and path[2] in {"title", "price", "sales", "seller", "location",
+                            "url", "status", "description"}
+            or len(path) == 4 and path[0] == "items" and type(path[1]) is int
+            and path[2] == "images" and type(path[3]) is int
+            or len(path) == 3 and path[0] == "failures" and type(path[1]) is int
+            and path[2] in {"text", "error"}
+        )
+
+    def same(raw, output, path=()):
+        kind = type(raw)
+        if kind is not type(output):
+            raise ValueError()
+        if kind is dict:
+            if tuple(raw) != tuple(output):
+                raise ValueError()
+            for key in raw:
+                same(raw[key], output[key], (*path, key))
+        elif kind is list:
+            if len(raw) != len(output):
+                raise ValueError()
+            for index, (left, right) in enumerate(zip(raw, output)):
+                same(left, right, (*path, index))
+        elif kind is str:
+            if raw != output and not display(path):
+                raise ValueError()
+        elif kind is float:
+            if raw.hex() != output.hex():
+                raise ValueError()
+        elif raw != output:
+            raise ValueError()
+
+    try:
+        import json
+        from toolbox.output_privacy import json_bytes, public_payload
+
+        if type(value) is not dict:
+            raise ValueError()
+        # The shared policy always omits this credential-status key. Keep the
+        # original private result intact and compare all other public keys.
+        cleaned = public_payload(value)
+        projected = {key: child for key, child in value.items() if key != "has_cookie"}
+        output = json.loads(json_bytes(cleaned))
+        same(projected, output)
+        return output
+    except Exception:
+        raise ValueError() from None
+
+
+def _output_text(value):
+    """Inspect exact JSON scalars before any display string conversion."""
+    import json
+    from toolbox.output_privacy import json_bytes, public_payload
+
+    if type(value) not in (str, int, float, bool, type(None)):
+        raise ValueError()
+    output = str(public_payload(value))
+    if json.loads(json_bytes(output)) != output:
+        raise ValueError()
+    return output
+
+
+def _display_text(value, limit):
+    """A failed display fragment must not change platform/save processing."""
+    try:
+        return _output_text(value)[:limit]
+    except Exception:
+        return ""
+
+
+def _log_callback(callback):
+    """Release one bounded final text; consumer exceptions remain external."""
+    def emit(message):
+        if callback:
+            try:
+                import json
+                from toolbox.output_privacy import json_bytes
+                text = _output_text(message)
+                text = "".join(("\\u%04x" % ord(char))
+                               if ord(char) < 32 or ord(char) == 127 else char
+                               for char in text)
+                text = text.encode("utf-8")[:16 * 1024].decode("utf-8", errors="ignore")
+                if json.loads(json_bytes(text)) != text:
+                    return
+            except Exception:
+                return
+            callback(text)
+    return emit if callback is not None else None
+
+
+def _log_failure(say, prefix, error):
+    try:
+        text = prefix + _output_text(error)
+    except Exception:
+        return
+    say(text)
+
+
 def options() -> dict:
-    return {"platform_options": [{"key": key, "label": label}
-                                 for key, label in SHOPPING_PLATFORM_OPTIONS]}
+    return _public_result({"platform_options": [{"key": key, "label": label}
+                                 for key, label in SHOPPING_PLATFORM_OPTIONS]})
 
 
 def prepare_payload(payload: dict) -> dict:
@@ -40,6 +147,14 @@ def _cookie(platform: str) -> str:
 
 def parse(payload: dict, on_log=None, is_cancelled=None, on_models=None,
           on_taobao_models=None, *, on_progress=None) -> dict:
+    """Publish the completed parse result after private model callbacks."""
+    return _public_result(_parse_raw(
+        payload, on_log=on_log, is_cancelled=is_cancelled, on_models=on_models,
+        on_taobao_models=on_taobao_models, on_progress=on_progress))
+
+
+def _parse_raw(payload: dict, on_log=None, is_cancelled=None, on_models=None,
+               on_taobao_models=None, *, on_progress=None) -> dict:
     """解析购物链接 / 分享文案，返回商品行并写入桌面同款产物目录。"""
     payload = prepare_payload(payload)
     plan = plan_shopping_parse(payload["text"], payload["platforms"])
@@ -47,9 +162,7 @@ def parse(payload: dict, on_log=None, is_cancelled=None, on_models=None,
     if is_cancelled and is_cancelled():
         raise ValueError("任务已取消")
 
-    def say(message) -> None:
-        if on_log:
-            on_log(str(message))
+    say = _log_callback(on_log) or (lambda message: None)
 
     if platform == "taobao":
         result = _parse_taobao(text, say, is_cancelled, on_models=on_taobao_models)
@@ -92,8 +205,8 @@ def prepare_xianyu_search(payload: dict) -> dict:
 def search_xianyu(payload: dict, on_log=None, is_cancelled=None) -> dict:
     from toolbox import xianyu_shopping
     prepared = prepare_xianyu_search(payload)
-    return xianyu_shopping.search(**prepared, on_log=on_log,
-                                  is_cancelled=is_cancelled)
+    return _public_result(xianyu_shopping.search(
+        **prepared, on_log=_log_callback(on_log), is_cancelled=is_cancelled))
 
 
 def prepare_xianyu_save(payload: dict) -> dict:
@@ -107,8 +220,9 @@ def prepare_xianyu_save(payload: dict) -> dict:
 def save_xianyu(payload: dict, on_log=None, is_cancelled=None, *, on_progress=None) -> dict:
     from toolbox import xianyu_shopping
     prepared = prepare_xianyu_save(payload)
-    return xianyu_shopping.save_items(prepared["items"], on_log=on_log,
-                                      is_cancelled=is_cancelled, on_progress=on_progress)
+    return _public_result(xianyu_shopping.save_items(
+        prepared["items"], on_log=_log_callback(on_log),
+        is_cancelled=is_cancelled, on_progress=on_progress))
 
 
 def preview_xianyu(item_id: str, image_url: str) -> bytes:
@@ -178,7 +292,7 @@ def _parse_taobao(text: str, say, is_cancelled, on_models=None) -> dict:
             "total": 1,
             "images": images,
             "has_cookie": bool(cookie),
-            "summary": (f"商品已解析：{getattr(detail, 'title', '')[:40]}"
+            "summary": (f"商品已解析：{_display_text(getattr(detail, 'title', ''), 40)}"
                         f"（主图 {images['main']} / 规格 {images['sku']} / "
                         f"详情 {images['desc']}，"
                         + ("Excel 已导出）" if exported else "Excel 未导出）")),
@@ -251,7 +365,7 @@ def _parse_douyin(text: str, say, is_cancelled, on_models=None) -> dict:
         except InterruptedError:
             raise ValueError("任务已取消，已保存的商品保留") from None
         except Exception as exc:  # noqa: BLE001 - 单条失败不影响其它
-            errors = list(errors or []) + [(product.title, str(exc)[:120])]
+            errors = list(errors or []) + [(product.title, _display_text(exc, 120))]
     rows = [{
         "item_id": product.product_id,
         "title": product.title,
@@ -272,7 +386,7 @@ def _parse_douyin(text: str, say, is_cancelled, on_models=None) -> dict:
         "items": rows,
         "total": len(rows),
         "saved": saved,
-        "failures": [{"text": str(item[0])[:60], "error": str(item[1])[:120]}
+        "failures": [{"text": _display_text(item[0], 60), "error": _display_text(item[1], 120)}
                      for item in (errors or [])][:20],
         "summary": f"抖音商品：解析 {len(rows)} 件，保存 {saved} 件"
                    + (f"，失败 {len(errors)} 条" if errors else ""),
@@ -293,7 +407,7 @@ def _parse_bili(text: str, say, is_cancelled, on_models=None) -> dict:
     try:
         bs.save_shop_json(shop)
     except Exception as exc:  # noqa: BLE001
-        say(f"保存小店信息失败：{exc}")
+        _log_failure(say, "保存小店信息失败：", exc)
     try:
         archived = bs.save_shop_items(shop, progress=say, is_cancelled=is_cancelled)
     except InterruptedError:

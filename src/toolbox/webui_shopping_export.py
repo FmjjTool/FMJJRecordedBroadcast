@@ -242,23 +242,23 @@ class ShoppingExports:
                     raise
                 message = "本次商品信息暂不能导出，请重新解析后重试"
 
-        result = webui_shopping.parse(payload, on_log=on_log, is_cancelled=is_cancelled,
+        result = webui_shopping._parse_raw(payload, on_log=on_log, is_cancelled=is_cancelled,
                                       on_models=capture, on_taobao_models=on_taobao_models,
                                       on_progress=on_progress)
         if result.get("platform") == "xianyu" and (result.get("cancelled")
                 or is_cancelled and is_cancelled()):
             # Let the service publish completed files/counts before it marks
             # cancellation, including a request arriving just as parse returns.
-            return dict(result, cancelled=True)
+            return webui_shopping._public_result(dict(result, cancelled=True))
         _cancel(is_cancelled)
         result.update(export_available=False, export_result_id="",
                       export_message=message, expires_in=TTL_SECONDS)
         if len(captured) != 1:
-            return result
+            return webui_shopping._public_result(result)
         snapshot = captured[0]
         if snapshot.platform != result.get("platform") or snapshot.count != result.get("total"):
             result["export_message"] = "本次商品信息不完整，请重新解析后导出"
-            return result
+            return webui_shopping._public_result(result)
         key = secrets.token_urlsafe(24)
         with self._lock:
             self._expire()
@@ -267,7 +267,7 @@ class ShoppingExports:
                 self._results.popitem(last=False)
             self._results[key] = snapshot
         result.update(export_available=True, export_result_id=key, export_message="")
-        return result
+        return webui_shopping._public_result(result)
 
     def export(self, payload, output_dir, *, is_cancelled=None, on_progress=None,
                open_output=None, checkpoint=None):
