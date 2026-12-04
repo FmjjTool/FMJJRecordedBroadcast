@@ -195,12 +195,44 @@ def _public_history(rows):
     return items
 
 
-def history():
+def _history_result(value, rows_key):
+    try:
+        from .output_privacy import public_payload, json_bytes
+        output = json.loads(json_bytes(public_payload(value)))
+
+        def same(before, after, path=()):
+            if type(before) is not type(after):return False
+            kind = type(before)
+            if kind is dict:
+                return (list(before) == list(after)
+                        and all(same(child, after[key], path + (key,))
+                                for key, child in before.items()))
+            if kind is list:
+                return (len(before) == len(after)
+                        and all(same(left, right, path + (index,))
+                                for index, (left, right) in enumerate(zip(before, after))))
+            if kind is str and (len(path) == 3 and path[0] == rows_key
+                                and type(path[1]) is int and path[2] in ('title', 'account')):
+                return True
+            if kind is float:return before.hex() == after.hex()
+            return before == after
+
+        if not same(value, output):raise ValueError
+        return output
+    except Exception:
+        raise ValueError() from None
+
+
+def _raw_history():
     try:items = _public_history(_bu().UploadHistory().recent())
     except Exception:
         raise ValueError('无法安全读取投稿历史，已保留原库，请在全局设置中核对') from None
     return {'items':items, 'total':len(items),
             'note':'已投稿、提交中或结果不明的任务禁止重试；仅已明确失败或仅上传的任务可重试。'}
+
+
+def history():
+    return _history_result(_raw_history(), 'items')
 
 
 def allow_retry(payload):
@@ -220,7 +252,7 @@ def allow_retry(payload):
 
 
 def overview():
-    recent = history()['items'][:20]
+    recent = _raw_history()['items'][:20]
     logged_in, account, uploader = False, {}, None
     try:
         uploader = _bu().BiliUploader();account = uploader.check_account();logged_in = True
@@ -228,10 +260,10 @@ def overview():
     finally:
         if uploader is not None:uploader.close()
     bu = _bu()
-    return {'settings':{key:copy.deepcopy(bu.DEFAULTS[key]) for key in _SETTING_KEYS},
+    return _history_result({'settings':{key:copy.deepcopy(bu.DEFAULTS[key]) for key in _SETTING_KEYS},
             'statements':[{'value':key, 'label':label} for key, label, *_ in bu.CREATION_STATEMENTS],
             'threads_max':bu.MAX_UPLOAD_THREADS, 'logged_in':logged_in, 'account':account,
-            'recent':recent, 'note':'预检只读。确认计划后才会真实上传；结果不明时禁止自动重试。'}
+            'recent':recent, 'note':'预检只读。确认计划后才会真实上传；结果不明时禁止自动重试。'}, 'recent')
 
 
 def _flatten_categories(data):
