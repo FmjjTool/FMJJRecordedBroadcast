@@ -13,7 +13,7 @@
 
 状态（界面绿/黄/红/灰）：
     ok      已登录（站内接口确认票有效）
-    warn    已保存 · 无法验证（平台没有校验通道 / 接口不可达）
+    warn    无法验证（附固定的本地检测原因，不代表登录失效）
     bad     未登录 / 登录态已失效
     unknown 还没检测过
 """
@@ -47,9 +47,49 @@ STATE_UNKNOWN = "unknown"
 STATE_TEXT = {STATE_OK: "已登录", STATE_WARN: "无法验证", STATE_BAD: "未登录",
               STATE_UNKNOWN: "未检测"}
 
+# Only fixed local text crosses the probe -> cache -> UI boundary.  Never use
+# remote messages, exception strings or unknown reason values as display text.
+_WARNING_MESSAGES = {
+    "invalid_input": ("信息格式不兼容", "登录信息格式不兼容，暂时无法确认账号"),
+    "missing_fields": ("缺少校验信息", "缺少校验所需信息，暂时无法确认账号"),
+    "busy": ("检测繁忙", "检测繁忙，请稍后点击「验证」重试"),
+    "cancelled": ("检测已停止", "检测已停止，可点击「验证」重试"),
+    "timeout": ("检测超时", "检测超时，请稍后点击「验证」重试"),
+    "network": ("网络连接未完成", "网络或安全连接未完成，请检查网络后重试"),
+    "platform_restricted": ("平台限制检测", "平台暂时限制检测，请稍后重试"),
+    "response_incompatible": ("平台响应不兼容", "平台返回内容暂不兼容，当前无法确认登录状态"),
+    "identity_mismatch": ("账号身份未确认", "平台返回的账号身份未能确认，当前无法确认登录状态"),
+    "cleanup_failed": ("检测未完整结束", "检测未完整结束，请稍后重试"),
+    "unsupported": ("暂不支持检测", "该平台暂不支持登录检测"),
+    "unknown": ("原因待确认", "本次未能确认登录状态，可点击「验证」重试"),
+}
+_WARNING_SUMMARIES = {detail: short for short, detail in _WARNING_MESSAGES.values()}
+# These are existing local messages from the Xianyu adapter.  Older generic
+# cache text is deliberately not treated as evidence of a missing endpoint.
+_WARNING_SUMMARIES.update({
+    "闲鱼尚未返回已登录账号": "账号身份未确认",
+    "闲鱼临时验证尚未完成，请稍后重试": "检测未完整结束",
+    "闲鱼验证网络不可用，请稍后重试": "网络连接未完成",
+})
+
+
+def warning_detail(detail) -> str:
+    """Accept only known local warning text, including old v2 cache entries."""
+    if type(detail) is str and detail in _WARNING_SUMMARIES:
+        return detail
+    return _WARNING_MESSAGES["unknown"][1]
+
+
+def warning_summary(detail) -> str:
+    """Short, fixed warning for the login row; never echoes caller text."""
+    return _WARNING_SUMMARIES[warning_detail(detail)]
+
 _LOCK = threading.RLock()
 _FORGOTTEN_PLATFORMS: set[str] = set()
 _CACHE_INVALID = False
+# On a failed atomic write, retain only the latest validated derived snapshot
+# for this cache target. Immutable JSON bytes keep it bounded and copy-safe.
+_PENDING_CACHE: tuple[str, bytes] | None = None
 # Only the latest in-flight check may publish a platform's derived status.
 # Tickets contain no credentials and exist only while a check is running.
 _PROBE_TICKETS: dict[str, object] = {}
@@ -98,10 +138,15 @@ def _valid_cache_data(data) -> bool:
 
 def _read() -> dict:
     with _LOCK:
-        if _CACHE_INVALID:
-            return _empty()
         try:
-            with _cache_path().open("rb") as cache_file:
+            path = _cache_path()
+            if _PENDING_CACHE is not None and _PENDING_CACHE[0] == os.fspath(path):
+                # This snapshot already includes forgotten entries being removed.
+                # Disk tombstones must not hide a subsequent valid recheck.
+                return json.loads(_PENDING_CACHE[1])
+            if _CACHE_INVALID:
+                return _empty()
+            with path.open("rb") as cache_file:
                 raw = cache_file.read(MAX_CACHE_BYTES + 1)
             if len(raw) > MAX_CACHE_BYTES:
                 return _empty()
@@ -118,38 +163,48 @@ def _read() -> dict:
 
 
 def _write(data: dict) -> bool:
-    global _CACHE_INVALID
-    temporary_path = None
-    try:
-        if not isinstance(data, dict):
-            return False
-        payload_data = dict(data)
-        payload_data["v"] = CACHE_VERSION
-        if not _valid_cache_data(payload_data):
-            return False
-        payload = json.dumps(payload_data, ensure_ascii=False, indent=2).encode("utf-8")
-        if len(payload) > MAX_CACHE_BYTES:
-            return False
-        path = _cache_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-                mode="wb", prefix=f".{path.name}.", suffix=".tmp",
-                dir=path.parent, delete=False) as cache_file:
-            temporary_path = cache_file.name
-            cache_file.write(payload)
-        os.replace(temporary_path, path)
+    """Return disk persistence success; a valid failed write stays session-local."""
+    global _CACHE_INVALID, _PENDING_CACHE
+    with _LOCK:
         temporary_path = None
-        _FORGOTTEN_PLATFORMS.clear()
-        _CACHE_INVALID = False
-        return True
-    except Exception:
-        if temporary_path is not None:
-            try:
-                os.unlink(temporary_path)
-            except Exception:
-                pass
-        pass  # 缓存写不进去不影响本次检测结果的使用
-    return False
+        path = None
+        payload = None
+        try:
+            if not isinstance(data, dict):
+                return False
+            payload_data = dict(data)
+            payload_data["v"] = CACHE_VERSION
+            if not _valid_cache_data(payload_data):
+                return False
+            encoded = json.dumps(payload_data, ensure_ascii=False, indent=2).encode("utf-8")
+            if len(encoded) > MAX_CACHE_BYTES:
+                return False
+            # Validate the exact immutable snapshot used by both disk and memory.
+            if not _valid_cache_data(json.loads(encoded)):
+                return False
+            payload = encoded
+            path = _cache_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                    mode="wb", prefix=f".{path.name}.", suffix=".tmp",
+                    dir=path.parent, delete=False) as cache_file:
+                temporary_path = cache_file.name
+                cache_file.write(payload)
+            os.replace(temporary_path, path)
+            temporary_path = None
+            _PENDING_CACHE = None
+            _FORGOTTEN_PLATFORMS.clear()
+            _CACHE_INVALID = False
+            return True
+        except Exception:
+            if path is not None and payload is not None:
+                _PENDING_CACHE = (os.fspath(path), payload)
+            if temporary_path is not None:
+                try:
+                    os.unlink(temporary_path)
+                except Exception:
+                    pass
+        return False
 
 
 def records() -> dict:
@@ -220,10 +275,13 @@ def _status_of_entry(entry: dict | None, platform: str = "") -> dict:
     if state not in STATE_TEXT:
         state = STATE_UNKNOWN
     checked_at = float(entry.get("checked_at") or 0)
+    detail = str(entry.get("detail") or "")
+    if state == STATE_WARN:
+        detail = warning_detail(detail)
     return {
         "state": state,
         "text": STATE_TEXT[state],
-        "detail": str(entry.get("detail") or "") or "登录态正常",
+        "detail": detail or "登录态正常",
         "checked_at": checked_at,
         "ok_at": float(entry.get("ok_at") or 0),
         "username": str(entry.get("username") or ""),
@@ -290,21 +348,30 @@ def probe_platform(platform: str) -> tuple[str, str, str]:
     """跑一次平台登录态校验，返回 (state, username, detail)。不写缓存、不碰界面。"""
     try:
         from tracker import whoami
-        info = whoami.probe(platform) or {}
+        info = whoami.probe_details(platform)
     except Exception:  # noqa: BLE001 - 单个平台异常不影响整批
-        return STATE_WARN, "", "检测失败，暂时无法验证"
+        return STATE_WARN, "", _WARNING_MESSAGES["unknown"][1]
+    if type(info) is not dict:
+        return STATE_WARN, "", _WARNING_MESSAGES["unknown"][1]
     ok = info.get("ok")
-    username = str(info.get("username") or "")
+    username = info.get("username")
+    if type(username) is not str:
+        username = ""
     if ok is True:
         return STATE_OK, username, ""
     if ok is False:
         detail = ("还没有登录这个平台" if not _has_stored(platform)
                   else "登录态已失效，请重新登录")
         return STATE_BAD, "", detail
-    # ok=None：平台没有校验通道 / 接口不可达 / 只有缓存昵称 → 无法确认
+    # Unknown is a diagnosis, never proof that the stored login has expired.
     if platform == "xianyu" and info.get("detail"):
-        return STATE_WARN, username, str(info["detail"])
-    return STATE_WARN, username, "平台没有可用校验接口或接口不可达"
+        return STATE_WARN, username, warning_detail(info["detail"])
+    reason = info.get("reason")
+    if type(reason) is not str or reason not in _WARNING_MESSAGES:
+        reason = "unknown"
+    if platform in ("qq", "kuwo", "5sing"):
+        username = ""
+    return STATE_WARN, username, _WARNING_MESSAGES[reason][1]
 
 
 def _store_platform(platform: str, state: str, username: str, detail: str) -> None:

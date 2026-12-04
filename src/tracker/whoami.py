@@ -9,6 +9,9 @@ probe(platform) 返回：
 
 verify(platform, cookie) 是同一套判定，但用传入的 Cookie 串（Cookie 管理弹窗
 捕获过程中即时校验用，不落盘）。
+
+probe_details / verify_details 为管理状态补充固定失败原因；QQ 音乐、酷我、
+5sing 在无法确认时细分原因，其它平台沿用旧验证结果并附固定回退原因。
 """
 
 from __future__ import annotations
@@ -81,6 +84,53 @@ def verify(platform: str, cookie: str) -> dict:
         return fn(cookie)
     except Exception:
         return {"ok": None, "username": ""}
+
+
+def probe_details(platform: str) -> dict:
+    """Manager diagnostics; probe() keeps its legacy result contract."""
+    if type(platform) is not str:
+        return {"ok": None, "username": "", "reason": "invalid_input"}
+    if platform in ("5sing", "kuwo", "qq"):
+        try:
+            import auth
+
+            stored = auth.load_cookies()
+            if type(stored) is not dict:
+                raise ValueError("Invalid account storage")
+            cookie = stored.get(platform, "")
+        except Exception:
+            return {"ok": None, "username": "", "reason": "unknown"}
+        return verify_details(platform, cookie)
+    try:
+        result = probe(platform)
+        if type(result) is dict and result.get("ok") is None:
+            return {**result, "reason": "unsupported" if platform not in _VERIFIERS
+                    and platform not in ("douyin", "qqgroup") else "unknown"}
+        return result
+    except Exception:
+        return {"ok": None, "username": "", "reason": "unknown"}
+
+
+def verify_details(platform: str, cookie: str) -> dict:
+    """Opt-in fixed reasons; never return remote errors or persist candidates."""
+    if type(platform) is not str:
+        return {"ok": None, "username": "", "reason": "invalid_input"}
+    if platform in ("5sing", "kuwo", "qq"):
+        try:
+            from multi_downloader import UA_PC
+            from platforms.login_probe import verify_login
+
+            return verify_login(platform, cookie, user_agent=UA_PC, with_reason=True)
+        except Exception:
+            return {"ok": None, "username": "", "reason": "unknown"}
+    try:
+        result = verify(platform, cookie)
+        if type(result) is dict and result.get("ok") is None:
+            return {**result, "reason": "unsupported" if platform not in _VERIFIERS
+                    and platform not in ("douyin", "qqgroup") else "unknown"}
+        return result
+    except Exception:
+        return {"ok": None, "username": "", "reason": "unknown"}
 
 
 def _tb_nick(cookie: str) -> str:
@@ -643,18 +693,23 @@ def fivesing_identity(raw: str, *, transport=None, deadline: float | None = None
                     return result(reason="rate_limited")
                 if response.status_code != 200:
                     return result(reason="network_error")
+                if any(len(response.headers.get_list(name)) > 1 for name in
+                       ("content-type", "content-encoding", "content-length")):
+                    return result()
                 media = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
                 if media != "application/json" and not (
                         media.startswith("application/") and media.endswith("+json")):
                     return result()
-                if response.headers.get("content-encoding", "").strip().lower() not in ("", "identity"):
+                # This fixed HTTPS service mislabels uncompressed JSON as
+                # text/plain. Read raw bytes only; all other encodings fail.
+                if response.headers.get("content-encoding", "").lower() not in ("", "identity", "text/plain"):
                     return result()
                 length = response.headers.get("content-length")
                 if length is not None and (not re.fullmatch(r"[0-9]{1,10}", length)
                                           or int(length) > 1024 * 1024):
                     return result()
                 body = bytearray()
-                for chunk in response.iter_bytes():
+                for chunk in response.iter_raw():
                     if time.monotonic() >= deadline:
                         return result(reason="network_error")
                     if len(body) + len(chunk) > 1024 * 1024:

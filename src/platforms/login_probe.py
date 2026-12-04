@@ -18,6 +18,11 @@ from toolbox.quark import download_http as wire
 MAX_BODY_BYTES = 256 * 1024
 MAX_SECONDS = 10.0
 _SLOTS = threading.BoundedSemaphore(4)
+_REASONS = frozenset({
+    'invalid_input', 'missing_fields', 'busy', 'cancelled', 'timeout',
+    'network', 'platform_restricted', 'response_incompatible',
+    'identity_mismatch', 'cleanup_failed', 'unsupported', 'unknown',
+})
 _ROUTES = {
     'bilibili': ('api.bilibili.com', '/x/web-interface/nav', 'https://www.bilibili.com/'),
     'acfun': ('www.acfun.cn', '/rest/pc-direct/user/personalInfo', 'https://www.acfun.cn/'),
@@ -32,6 +37,10 @@ _ROUTES = {
 class _ProbeError(ValueError):
     """Fixed, local failure; no remote text, URL or credential is exposed."""
 
+    def __init__(self, message, *, reason='response_incompatible'):
+        super().__init__(message)
+        self.reason = reason if type(reason) is str and reason in _REASONS else 'unknown'
+
 
 class _AuthRequired(_ProbeError):
     pass
@@ -42,19 +51,26 @@ class _Budget:
         self.deadline = time.monotonic() + MAX_SECONDS
         self.cancelled = cancelled
         self.revoked = False
+        self.reason = None
         self.lock = threading.RLock()
         self.body_bytes = 0
 
     def check(self):
         with self.lock:
-            if not self.revoked and self.cancelled is not None:
+            if self.reason is None and not self.revoked and self.cancelled is not None:
                 try:
                     self.revoked = bool(self.cancelled())
                 except Exception:
                     self.revoked = True
-            if self.revoked or time.monotonic() >= self.deadline:
+                if self.revoked:
+                    self.reason = 'cancelled'
+            if self.reason is None and self.revoked:
+                self.reason = 'cancelled'
+            if self.reason is None and time.monotonic() >= self.deadline:
+                self.reason = 'timeout'
+            if self.reason is not None:
                 self.revoked = True
-                raise _ProbeError('Login probe stopped')
+                raise _ProbeError('Login probe stopped', reason=self.reason)
 
     def stopped(self):
         try:
@@ -121,6 +137,32 @@ def _json(content, budget):
     return value
 
 
+class _FivesingPlainResponse:
+    """Adapt this fixed service's observed plain-JSON encoding typo only."""
+
+    def __init__(self, raw, pairs):
+        self._raw = raw
+        self.status = raw.status
+        self._pairs = [(key, 'identity' if key.lower() == 'content-encoding'
+                        else value) for key, value in pairs]
+
+    def getheaders(self):
+        return self._pairs
+
+    def isclosed(self):
+        return self._raw.isclosed()
+
+    def read1(self, size):
+        return self._raw.read1(size)
+
+
+def _qq_hash(key):
+    value = 5381
+    for char in key:
+        value = (value * 33 + ord(char)) & 0x7fffffff
+    return value
+
+
 def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
     host, path, referer = _ROUTES[provider]
     form = None
@@ -128,20 +170,19 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
         bkn, _name = _qqgroup_cookie(cookie)
         form = ('bkn=' + bkn + '&gc=&st=0&end=20&sort=0').encode('ascii')
     if provider == 'qq':
-        uid, key = _qq_credentials(cookie)
-        g_tk = 5381
-        for char in key:
-            g_tk = (g_tk * 33 + ord(char)) & 0x7fffffff
+        uid, old_key, new_key = _qq_session(cookie)
         # userid=0 asks for this session's profile, never a public target.
         path += '?' + urlencode({
             'format': 'json', 'cid': '205360838', 'userid': '0', 'uin': uid,
             'reqfrom': '1', 'reqtype': '0', 'ct': '20', 'cv': '2276',
-            'platform': 'yqq.json', 'g_tk': g_tk, 'g_tk_new_20200303': g_tk})
+            'platform': 'yqq.json', 'g_tk': _qq_hash(old_key),
+            'g_tk_new_20200303': _qq_hash(new_key)})
     if weibo_uid is not None:
         if provider != 'weibo':
             raise _ProbeError('Invalid login profile route')
         path = '/api/users/show?uid=' + _weibo_uid(weibo_uid)
     connection = raw = None
+    phase = 'network'
     try:
         budget.check()
         addresses = wire._addresses(host, budget.stopped, budget.deadline)
@@ -182,16 +223,34 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
         raw = connection.getresponse()
         budget.check()
         pairs = raw.getheaders()
+        phase = 'response'
         if (len(pairs) > 64 or sum(len(k) + len(v) + 4 for k, v in pairs) > 16384
                 or any(sum(k.lower() == name for k, _ in pairs) > 1 for name in
                        ('content-type', 'content-encoding', 'content-length', 'transfer-encoding'))):
             raise _ProbeError('Invalid login response headers')
-        response = wire.DownloadResponse(connection, raw, budget.stopped, budget.deadline)
+        response_raw = raw
+        if (provider == '5sing' and host == '5sservice.kugou.com'
+                and path == '/user/checkstatus'
+                and type(raw.status) is int and raw.status == 200
+                and any(key.lower() == 'content-encoding' and value.lower() == 'text/plain'
+                        for key, value in pairs)
+                and any(key.lower() == 'content-type'
+                        and value.split(';', 1)[0].strip().lower() == 'application/json'
+                        for key, value in pairs)):
+            # The official checkstatus service labels uncompressed JSON as
+            # Content-Encoding:text/plain. Do not change the shared transport,
+            # decode anything, or accept this label for any other provider.
+            response_raw = _FivesingPlainResponse(raw, pairs)
+        response = wire.DownloadResponse(connection, response_raw, budget.stopped, budget.deadline)
         if provider in ('5sing', 'qqgroup', 'kuwo', 'qq') and (type(response.status_code) is not int
                                                 or 'content-range' in response.headers):
             raise _ProbeError('Invalid login response status')
         if response.status_code == 401:
             raise _AuthRequired('Login required')
+        if response.status_code in (403, 429):
+            raise _ProbeError('Login response restricted', reason='platform_restricted')
+        if type(response.status_code) is int and 500 <= response.status_code <= 599:
+            raise _ProbeError('Login service unavailable', reason='network')
         if response.status_code != 200:
             raise _ProbeError('Login response unavailable')
         if response.headers.get('content-type', '').split(';', 1)[0].strip().lower() != 'application/json':
@@ -200,6 +259,7 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
                 and response.content_length > MAX_BODY_BYTES - budget.body_bytes):
             raise _ProbeError('Login response exceeded budget')
         content = bytearray()
+        phase = 'body'
         for chunk in response.iter_content(8192):
             budget.check()
             if len(chunk) > MAX_BODY_BYTES - budget.body_bytes:
@@ -207,7 +267,21 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
             budget.body_bytes += len(chunk)
             content.extend(chunk)
         budget.check()
+        phase = 'response'
         return _json(bytes(content), budget)
+    except _ProbeError:
+        raise
+    except wire.DownloadHTTPError as error:
+        budget.check()
+        reason = ('network' if phase == 'network' or
+                  (phase == 'body' and error.retryable is True)
+                  else 'response_incompatible')
+        raise _ProbeError('Login exchange unavailable', reason=reason) from None
+    except Exception:
+        budget.check()
+        raise _ProbeError('Login exchange unavailable',
+                          reason='network' if phase == 'network' else
+                          'response_incompatible') from None
     finally:
         if provider in ('5sing', 'qqgroup', 'kuwo', 'qq'):
             failed = False
@@ -225,7 +299,8 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
                         failed = True
             if failed:
                 budget.revoked = True
-                raise _ProbeError('Login probe cleanup failed') from None
+                budget.reason = 'cleanup_failed'
+                raise _ProbeError('Login probe cleanup failed', reason='cleanup_failed') from None
         else:
             wire._close_transport(connection, raw)
 
@@ -367,11 +442,13 @@ def _kuwo_token(cookie):
         if key.strip() != 'kw_token':
             continue
         if not separator or key != key.strip() or token is not None:
-            raise _ProbeError('Invalid login verification field')
+            raise _ProbeError('Invalid login verification field', reason='invalid_input')
         token = value
-    if (token is None or not 0 < len(token) <= 4096
+    if token is None:
+        raise _ProbeError('Login verification unavailable', reason='missing_fields')
+    if (not 0 < len(token) <= 4096
             or any(ord(ch) < 33 or ord(ch) > 126 for ch in token)):
-        raise _ProbeError('Login verification unavailable')
+        raise _ProbeError('Login verification unavailable', reason='invalid_input')
     return token
 
 
@@ -402,43 +479,65 @@ def _kuwo_profile(payload):
 
 
 def _qq_uid(value, *, local=False):
+    reason = 'invalid_input' if local else 'response_incompatible'
     if type(value) is int:
         value = str(value)
     if type(value) is not str:
-        raise _ProbeError('Invalid login profile identity')
+        raise _ProbeError('Invalid login profile identity', reason=reason)
     if local and value.startswith(('o', 'O')):
         value = value[1:]
     if (not 0 < len(value) <= 20 or any(ch < '0' or ch > '9' for ch in value)
             or (not local and value[0] == '0')):
-        raise _ProbeError('Invalid login profile identity')
+        raise _ProbeError('Invalid login profile identity', reason=reason)
     value = value.lstrip('0')
     if not value:
-        raise _ProbeError('Invalid login profile identity')
+        raise _ProbeError('Invalid login profile identity', reason=reason)
     return value
 
 
-def _qq_credentials(cookie):
+def _qq_session(cookie):
     if (type(cookie) is not str or not 0 < len(cookie) <= 16384
             or any(ord(ch) < 32 or ord(ch) > 126 for ch in cookie)):
-        raise _ProbeError('Invalid login verification fields')
-    ids = ('uin', 'qqmusic_uin', 'wxuin')
-    keys = ('qm_keyst', 'qqmusic_key', 'music_key', 'musickey')
+        raise _ProbeError('Invalid login verification fields', reason='invalid_input')
+    ids = ('uin', 'qqmusic_uin', 'wxuin', 'p_uin')
+    keys = ('qqmusic_key', 'p_skey', 'skey', 'p_lskey', 'lskey',
+            'qm_keyst', 'music_key', 'musickey')
     fields = {}
     for part in cookie.split(';'):
         key, separator, value = part.lstrip(' ').partition('=')
-        if key.strip() not in (*ids, *keys):
+        if key.strip() not in (*ids, *keys, 'wxopenid'):
             continue
         if not separator or key != key.strip() or key in fields:
-            raise _ProbeError('Invalid login verification fields')
+            raise _ProbeError('Invalid login verification fields', reason='invalid_input')
         fields[key] = value
-    identities = [_qq_uid(fields[key], local=True) for key in ids if key in fields]
-    tokens = [fields[key] for key in keys if key in fields]
-    if (not identities or any(value != identities[0] for value in identities)
-            or not tokens or any(not 0 < len(value) <= 4096
-                or any(ord(ch) < 33 or ord(ch) > 126 for ch in value)
-                or value != tokens[0] for value in tokens)):
-        raise _ProbeError('Login verification unavailable')
-    return identities[0], tokens[0]
+    if any(len(value) > 4096 or any(ord(ch) < 33 or ord(ch) > 126 for ch in value)
+           for key, value in fields.items() if key in (*keys, 'wxopenid') and value):
+        raise _ProbeError('Login verification unavailable', reason='invalid_input')
+    # The official webpage selects the active identity; distinct cookie names
+    # can belong to different QQ/WeChat sessions and need not have equal values.
+    if fields.get('wxopenid'):
+        uid = fields.get('wxuin') or fields.get('p_uin')
+    else:
+        uid = (fields.get('uin') or fields.get('p_uin')
+               or fields.get('qqmusic_uin') or fields.get('wxuin'))
+    # Official old/new g_tk use different priorities. The final three names
+    # retain this application's pre-existing candidate-format compatibility.
+    legacy_key = next((fields[name] for name in ('qm_keyst', 'music_key', 'musickey')
+                       if fields.get(name)), '')
+    old_key = fields.get('skey') or fields.get('qqmusic_key') or ''
+    new_key = next((fields[name] for name in
+                    ('qqmusic_key', 'p_skey', 'skey', 'p_lskey', 'lskey')
+                    if fields.get(name)), '')
+    if not new_key:
+        old_key = new_key = legacy_key
+    if not uid or not (old_key or new_key):
+        raise _ProbeError('Login verification unavailable', reason='missing_fields')
+    return _qq_uid(uid, local=True), old_key, new_key
+
+
+def _qq_credentials(cookie):
+    uid, _old_key, new_key = _qq_session(cookie)
+    return uid, new_key
 
 
 def _qq_profile(payload, uid):
@@ -456,7 +555,7 @@ def _qq_profile(payload, uid):
         raise _ProbeError('Invalid login profile structure')
     creator = data['creator']
     if _qq_uid(creator.get('uin')) != uid:
-        raise _ProbeError('Inconsistent login profile identity')
+        raise _ProbeError('Inconsistent login profile identity', reason='identity_mismatch')
     name = creator.get('nick', '')
     if (type(name) is not str or len(name) > 256
             or any(ord(ch) < 32 or 127 <= ord(ch) <= 159
@@ -495,52 +594,80 @@ def _profile(provider, payload):
 
 
 def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
-                 cancelled=None, timeout=None) -> dict:
+                 cancelled=None, timeout=None, with_reason=False) -> dict:
     """Verify an unsaved candidate; ambiguity stays unknown, without side effects."""
-    unknown = {'ok': None, 'username': ''}
+    def unknown(reason):
+        result = {'ok': None, 'username': ''}
+        if with_reason is True:
+            result['reason'] = reason if reason in _REASONS else 'unknown'
+        return result
+
+    if type(with_reason) is not bool:
+        return unknown('invalid_input')
     if (type(provider) is not str or provider not in _ROUTES
             or type(cookie) is not str or len(cookie) > 16384
             or any(ord(ch) < 32 or ord(ch) == 127 for ch in cookie)
             or type(user_agent) is not str or not 0 < len(user_agent) <= 1024
             or any(ord(ch) < 32 or ord(ch) >= 127 for ch in user_agent)
             or (cancelled is not None and not callable(cancelled))):
-        return unknown
+        return unknown('invalid_input' if type(provider) is not str or provider in _ROUTES
+                       else 'unsupported')
     if provider in ('5sing', 'qqgroup', 'kuwo', 'qq'):
         if ((cookie and not cookie.strip()) or any(ord(ch) > 126 for ch in cookie)):
-            return unknown
+            return unknown('invalid_input')
     else:
         cookie = cookie.strip()
-    if provider in ('qqgroup', 'qq'):
+    if with_reason or provider in ('qqgroup', 'qq'):
         if timeout is not None and (type(timeout) not in (int, float)
                                     or not 0 < timeout <= 30 or not math.isfinite(timeout)):
-            return unknown
+            return unknown('invalid_input')
     if not cookie:
         return {'ok': False, 'username': ''}
     try:
         cookie.encode('latin-1')
     except UnicodeError:
-        return unknown
+        return unknown('invalid_input')
     if provider == 'qqgroup':
         try:
             _bkn, qq_name = _qqgroup_cookie(cookie)
         except Exception:
-            return unknown
+            return unknown('invalid_input')
     if provider == 'kuwo':
         try:
             _kuwo_token(cookie)
+        except _ProbeError as error:
+            return unknown(error.reason)
         except Exception:
-            return unknown
+            return unknown('unknown')
     if provider == 'qq':
         try:
             qq_uid, _key = _qq_credentials(cookie)
+        except _ProbeError as error:
+            return unknown(error.reason)
         except Exception:
-            return unknown
-    if not _SLOTS.acquire(blocking=False):
-        return unknown
+            return unknown('unknown')
+    budget = _Budget(cancelled)
+    if (with_reason or provider in ('qqgroup', 'qq')) and timeout is not None:
+        budget.deadline = min(budget.deadline, time.monotonic() + timeout)
+    if with_reason:
+        wait_until = min(budget.deadline, time.monotonic() + 1.0)
+        try:
+            while True:
+                budget.check()
+                if _SLOTS.acquire(blocking=False):
+                    break
+                remaining = wait_until - time.monotonic()
+                if remaining <= 0:
+                    budget.check()
+                    return unknown('busy')
+                if _SLOTS.acquire(timeout=min(.05, remaining)):
+                    break
+        except _ProbeError as error:
+            return unknown(error.reason)
+    elif not _SLOTS.acquire(blocking=False):
+        return unknown('busy')
     try:
-        budget = _Budget(cancelled)
-        if provider in ('qqgroup', 'qq') and timeout is not None:
-            budget.deadline = min(budget.deadline, time.monotonic() + timeout)
+        budget.check()
         payload = _exchange(provider, cookie, user_agent, budget)
         if provider == '5sing':
             result = _fivesing_profile(payload)
@@ -558,10 +685,22 @@ def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
     except _AuthRequired:
         try:
             budget.check()
-        except _ProbeError:
-            return unknown
+        except _ProbeError as error:
+            return unknown(error.reason)
         return {'ok': False, 'username': ''}
+    except _ProbeError as error:
+        if error.reason == 'cleanup_failed':
+            return unknown('cleanup_failed')
+        try:
+            budget.check()
+        except _ProbeError as stopped:
+            return unknown(stopped.reason)
+        return unknown(error.reason)
     except Exception:
-        return unknown
+        try:
+            budget.check()
+        except _ProbeError as error:
+            return unknown(error.reason)
+        return unknown('unknown')
     finally:
         _SLOTS.release()

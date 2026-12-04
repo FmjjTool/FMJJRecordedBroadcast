@@ -487,6 +487,7 @@ class CookieManagerDialog(QDialog):
             row.setSpacing(6)
             row.addWidget(QLabel(name, styleSheet="font-weight: bold;"))
             sl = QLabel(self._status_text(plat, has, age, lite_name))
+            sl.setTextFormat(Qt.PlainText)
             sl.setStyleSheet(self._status_color(plat, has))
             # 状态文字（含长昵称）允许被压缩，否则整行最小宽度会把弹窗撑得过宽
             sl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -560,7 +561,8 @@ class CookieManagerDialog(QDialog):
             when = account_health.human_age(info.get("ok_at")) or age
             return base + (f" · {when}" if when else "")
         if state == "warn":
-            base = "无法验证" + (f" · {shown}" if shown else "")
+            base = "无法验证 · " + account_health.warning_summary(info.get("detail"))
+            base += f" · {shown}" if shown else ""
             return base + (f" · 上次正常 {ok_at}" if ok_at else "")
         if state == "bad":
             base = "登录态已失效" if has else "未登录"
@@ -601,7 +603,9 @@ class CookieManagerDialog(QDialog):
         lines = [account_health.STATE_TEXT.get(info["state"], info["state"])]
         if info.get("username") or name:
             lines.append(f"登录账号：{info.get('username') or name}")
-        if info.get("detail"):
+        if info["state"] == "warn":
+            lines.append(account_health.warning_detail(info.get("detail")))
+        elif info.get("detail"):
             lines.append(info["detail"])
         if info.get("checked_at"):
             lines.append(f"本次检测：{account_health.stamp(info['checked_at'])}"
