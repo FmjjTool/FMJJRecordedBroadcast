@@ -30,6 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
 
+from toolbox.webui.media_stream import ControlledMediaResponse, send_controlled_media
 from toolbox.webui.errors import ApiError
 from toolbox.webui.jobs import DownloadTicket, JobResultError
 from toolbox.webui.privacy import (MAX_RESPONSE_BYTES, PrivacyError, json_bytes,
@@ -230,6 +231,9 @@ class WebUIServer:
 
     def get(self, path: str, fn) -> None:
         self._routes[("GET", path)] = fn
+
+    def head(self, path: str, fn) -> None:
+        self._routes[("HEAD", path)] = fn
 
     def post(self, path: str, fn, *, max_body: int | None = None) -> None:
         if max_body is not None:
@@ -629,6 +633,9 @@ def _make_handler(app: WebUIServer):
             self.end_headers()
 
         def _send(self, result) -> None:
+            if type(result) is ControlledMediaResponse:
+                send_controlled_media(self, result)
+                return
             if isinstance(result, ControlledDownloadResponse):
                 self._send_controlled_download(result)
                 return
@@ -663,7 +670,8 @@ def _make_handler(app: WebUIServer):
             else:
                 body = _json_bytes(payload)
             self._headers(status, "application/json; charset=utf-8", len(body))
-            self.wfile.write(body)
+            if self.command != "HEAD":
+                self.wfile.write(body)
 
         def _send_range(self, response: RangeResponse) -> None:
             content_type = _public_content_type(response.content_type)
@@ -1128,6 +1136,15 @@ def _make_handler(app: WebUIServer):
                 return
             self._handle("GET", parsed)
 
+        def do_HEAD(self):
+            try:
+                parsed = urlsplit(self.path)
+            except ValueError:
+                self.close_connection = True
+                self._headers(400, "text/plain; charset=utf-8", 0)
+                return
+            self._handle("HEAD", parsed)
+
         def do_POST(self):
             try:
                 parsed = urlsplit(self.path)
@@ -1149,7 +1166,8 @@ def _make_handler(app: WebUIServer):
                     parsed.query, max_num_fields=_MAX_QUERY_FIELDS,
                     # This endpoint rejects duplicate and unknown fields, including empty ones.
                     keep_blank_values=(parsed.path in {"/api/localwiki/analytics", "/api/info-accounts/collect/state",
-                        "/api/trackers/music/history", "/api/trackers/media/history"}))
+                        "/api/trackers/music/history", "/api/trackers/media/history",
+                        "/api/image-sorter/playback/file"}))
             except ValueError:
                 self.close_connection = True
                 self._send(_error(400, "too many query fields"))

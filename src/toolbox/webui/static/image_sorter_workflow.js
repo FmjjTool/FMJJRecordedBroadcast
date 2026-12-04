@@ -1,5 +1,113 @@
 (function () {
   'use strict';
+  // Keep the single prepare/release lifecycle through page redraws and navigation.
+  // This observes existing jobs; it does not replay a job whose POST is uncertain.
+  function createMediaPlayback(ctx) {
+    var status = { phase: 'idle', job: '', playbackId: '', ref: '', message: '', wanted: false, polls: 0 };
+    var listener = null, owner = null, ready = null, stopMedia = null, reading = false, releasePromise = null, waiters = [];
+    var mimeTypes = ['video/mp4', 'video/webm', 'video/quicktime', 'video/x-matroska', 'video/x-msvideo', 'video/x-flv', 'video/mp2t'];
+    function keys(value, expected) { return value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).sort().join(',') === expected.slice().sort().join(','); }
+    function notify() { if (listener) listener(); }
+    function finish(ok) { var pending = waiters; waiters = []; pending.forEach(function (resolve) { resolve(ok); }); }
+    function uncertain(message) { status.phase = 'unknown'; status.message = message; finish(false); notify(); }
+    function detach() {
+      if (!stopMedia) return true;
+      try { if (stopMedia() !== true) throw new Error('停止状态未核实'); stopMedia = null; return true; }
+      catch (_error) { uncertain('视频停止状态未核实；请重试停止，文件操作保持锁定。'); return false; }
+    }
+    function clear() {
+      status.phase = 'idle'; status.job = ''; status.playbackId = ''; status.ref = ''; status.wanted = false; status.polls = 0;
+      ready = null; status.message = '视频已停止并释放。'; finish(true); notify();
+    }
+    function release() {
+      if (!detach()) return Promise.resolve(false);
+      if (releasePromise) return releasePromise;
+      if (!status.playbackId) return Promise.resolve(false);
+      var id = status.playbackId;
+      status.phase = 'releasing'; status.message = '正在停止视频并核对文件释放…'; notify();
+      releasePromise = ctx.post('/api/image-sorter/playback/release', { playback_id: id }).then(function (data) {
+        if (status.playbackId !== id) return false;
+        if (!keys(data, ['released', 'state']) || typeof data.released !== 'boolean' ||
+            (data.released ? data.state !== 'released' : data.state !== 'closing')) throw new Error('释放结果未核实');
+        if (!data.released) { uncertain('视频仍在结束读取；请重试核对释放，文件操作未开始。'); return false; }
+        clear(); return true;
+      }).catch(function () {
+        if (status.playbackId === id) uncertain('视频释放结果未核实；请重试核对释放，文件操作未开始。');
+        return false;
+      }).finally(function () { releasePromise = null; });
+      return releasePromise;
+    }
+    function metadata(data) {
+      return keys(data, ['playback_id', 'size', 'content_type']) && typeof data.playback_id === 'string' && /^[a-f0-9]{64}$/.test(data.playback_id) &&
+        Number.isSafeInteger(data.size) && data.size > 0 && data.size <= 8589934592 && mimeTypes.indexOf(data.content_type) >= 0;
+    }
+    function poll() {
+      if (reading || !status.job || status.playbackId) return;
+      if (status.polls >= 180) return uncertain('播放准备仍未核实；请重试读取原任务，文件操作保持锁定。');
+      var jobId = status.job; reading = true; status.polls++;
+      ctx.api('/api/jobs/' + jobId).then(function (job) {
+        if (status.job !== jobId || status.playbackId) return;
+        if (!job || job.id !== jobId || job.kind !== 'image_sorter_playback_prepare' || ['queued', 'running', 'stopping', 'done', 'error', 'cancelled'].indexOf(job.status) < 0) throw new Error('原任务未核实');
+        if (job.status === 'stopping') { status.wanted = false; ready = null; }
+        if (job.status === 'done' || ((job.status === 'error' || job.status === 'cancelled') && metadata(job.result))) {
+          if (!metadata(job.result)) throw new Error('播放结果未核实');
+          if (job.status !== 'done') { status.wanted = false; ready = null; }
+          status.playbackId = job.result.playback_id; status.phase = 'ready';
+          if (status.wanted && ready) {
+            try { if (ready(job.result) !== true) throw new Error('播放器已关闭'); status.message = '播放器已就绪；请使用视频控件播放。'; notify(); }
+            catch (_error) { status.wanted = false; ready = null; release(); }
+          } else release();
+          return;
+        }
+        if (job.status === 'error' || job.status === 'cancelled') {
+          uncertain('播放准备已结束，但文件释放状态无法核实；请在任务页核对原任务，文件操作保持锁定。'); return;
+        }
+        status.phase = 'preparing'; status.message = job.status === 'stopping' ? '播放准备正在停止，正在核对文件释放。' : status.wanted ? '正在准备视频播放；关闭后会核对原任务并释放。' : '播放器已关闭，正在等待原准备任务结束并释放文件。'; notify();
+        setTimeout(poll, 700);
+      }).catch(function () {
+        if (status.job === jobId && !status.playbackId) uncertain('播放任务状态读取失败；请重试读取原任务，文件操作保持锁定。');
+      }).finally(function () { reading = false; });
+    }
+    function stop(binding) {
+      if (binding && owner !== binding) return Promise.resolve(false);
+      status.wanted = false; ready = null;
+      if (!detach()) return Promise.resolve(false);
+      if (status.phase === 'idle') return Promise.resolve(true);
+      if (status.playbackId) return release();
+      if (status.phase === 'unknown') return Promise.resolve(false);
+      status.message = '播放器已关闭，正在等待原准备任务结束并释放文件。'; notify();
+      return new Promise(function (resolve) { waiters.push(resolve); });
+    }
+    return {
+      status: status,
+      bind: function (change) { listener = change; owner = {}; return owner; },
+      busy: function () { return status.phase !== 'idle' && status.phase !== 'ready'; },
+      hasWork: function () { return status.phase !== 'idle' || !!stopMedia; },
+      start: function (ref, onReady) {
+        if (status.phase !== 'idle' || typeof ref !== 'string' || !/^[a-f0-9]{32}:[0-9]{1,5}$/.test(ref) || typeof onReady !== 'function') return false;
+        status.ref = ref; status.wanted = true; status.phase = 'submitting'; status.message = '正在提交视频准备任务…'; ready = onReady; notify();
+        ctx.post('/api/image-sorter/playback/prepare', { ref: ref }).then(function (data) {
+          if (!keys(data, ['job']) || typeof data.job !== 'string' || !/^[a-f0-9]{12}$/.test(data.job)) throw new Error('任务编号未核实');
+          status.job = data.job; status.phase = 'preparing'; poll();
+        }).catch(function () { uncertain('视频准备提交结果未核实；请重接原任务，页面不会重复提交。'); });
+        return true;
+      },
+      attachMedia: function (stop) { if (status.phase !== 'ready' || !status.wanted || stopMedia || typeof stop !== 'function') return false; stopMedia = stop; return true; },
+      stop: stop, leave: stop,
+      retry: function () {
+        status.wanted = false; ready = null;
+        if (!detach()) return Promise.resolve(false);
+        if (status.playbackId) return release();
+        if (status.job) { status.polls = 0; status.phase = 'preparing'; poll(); notify(); }
+        return Promise.resolve(false);
+      },
+      reconnect: function (jobId) {
+        if (status.phase !== 'unknown' || status.playbackId || status.job || typeof jobId !== 'string' || !/^[a-f0-9]{12}$/.test(jobId)) return false;
+        status.job = jobId; status.wanted = false; ready = null; status.polls = 0; status.phase = 'preparing'; poll(); notify(); return true;
+      }
+    };
+  }
+
   window.renderImageSorterWorkflow = function (root, ctx) {
     var h = ctx.h, api = ctx.api, post = ctx.post, s = ctx.state;
     if (!s.selected) s.selected = new Set();
@@ -10,27 +118,32 @@
     if (!s.outputOptions) s.outputOptions = { kind: s.outputKind || 'image', format: s.outputFormat || 'jpg', quality: '90', max_width: '0', max_height: '0', video_crf: '23' };
     var page = h('div', { class: 'image-sorter-workflow' });
     var notice = h('div', { class: 'is-notice small', role: 'status', 'aria-live': 'polite' });
-    var body = h('div'), jobHost = h('div'), receiptHost = h('div');
-    page.append(notice, body, jobHost, receiptHost); root.replaceChildren(page);
+    var body = h('div'), jobHost = h('div'), receiptHost = h('div'), playbackHost = h('div', { class: 'is-playback-status small', hidden: true });
+    if (s.playbackController) s.playbackController.leave();
+    var playback = s.playbackController || (s.playbackController = createMediaPlayback(ctx));
+    page.append(notice, playbackHost, body, jobHost, receiptHost); root.replaceChildren(page);
     var view, mountedJob = '', targetSequence = 0, dialog = null, readSequence = 0, dragSession = null, thumbnailSession = null;
     var dragType = 'application/x-fmjj-image-sorter-refs';
+    var playbackBinding = playback.bind(playbackChanged);
     function current() { return page.isConnected && ctx.isCurrent(); }
     function button(label, fn, cls, data) { return h('button', { type: 'button', class: 'btn ' + (cls || ''), onclick: fn, 'data-is': data || '' }, label); }
     function field(label, control) { return h('label', { class: 'is-field' }, h('span', {}, label), control); }
     function tell(message) { s.message = message; if (current()) notice.textContent = message; }
     function refresh() { if (typeof s.refresh === 'function') s.refresh(); }
-    function locked() { return !!(s.activity || s.saving || s.saveUnknown); }
+    function locked() { return !!(s.activity || s.saving || s.saveUnknown || playback.busy()); }
     function guardWheel(el) { el.addEventListener('wheel', function () { el.blur(); }); return el; }
     function choices(values, label, value) { var el = h('select', { class: 'select', 'aria-label': label }); values.forEach(function (r) { el.appendChild(h('option', { value: r[0] }, r[1])); }); el.value = value; return guardWheel(el); }
     function number(value, label, max, min) { return guardWheel(h('input', { type: 'number', class: 'input', value: String(value), min: String(min || 0), max: String(max), step: '1', 'aria-label': label })); }
     function integer(el, label, low, high, zero) { if (!/^(0|[1-9][0-9]*)$/.test(el.value) || (Number(el.value) < low && !(zero && el.value === '0')) || Number(el.value) > high) { el.focus(); throw new Error(label + '超出允许范围'); } return Number(el.value); }
     function names(ref) { var row = s.items.find(function (r) { return r.ref === ref; }); return row ? row.name : '已失效的媒体'; }
     function plainError(prefix, error) { return prefix + '：' + (error && error.message ? error.message : '服务端未返回可核对结果') + '。请核对后重试读取。'; }
-    function dialogBox(title, content, confirmLabel, confirm, danger) {
+    function dialogBox(title, content, confirmLabel, confirm, danger, onClose) {
       if (!current() || dialog) return;
       var trigger = document.activeElement;
       var el = h('dialog', { class: 'is-dialog', 'aria-label': title }); dialog = el;
-      var close = function () { if (el.open) el.close(); el.remove(); if (dialog === el) dialog = null; if (trigger && trigger.isConnected) trigger.focus(); };
+      var closed = false;
+      var close = function () { if (closed) return; closed = true; if (onClose) onClose(); if (el.open) el.close(); el.remove(); if (dialog === el) dialog = null; if (trigger && trigger.isConnected) trigger.focus(); };
+      el.addEventListener('close', close);
       var cancel = button(confirm ? '取消' : '关闭', close, '', 'dialog-cancel');
       var yes = confirm ? button(confirmLabel, function () { close(); confirm(); }, danger ? 'danger' : 'primary', 'dialog-confirm') : null;
       el.append(h('div', { class: 'row-title' }, title), content, h('div', { class: 'is-dialog-actions' }, cancel, yes));
@@ -94,8 +207,9 @@
       var cancel = jobHost.querySelector('.job-head button');
       if (cancel) cancel.addEventListener('click', function () { a.noAuto = true; }, true);
     }
-    function submit(kind, path, payload, extra) {
+    function submit(kind, path, payload, extra, playbackStopped) {
       if (locked()) return;
+      if (!playbackStopped && playback.hasWork()) return withPlaybackStopped(function () { submit(kind, path, payload, extra, true); });
       var a = Object.assign({ kind: kind, submitted: true }, extra || {}); s.activity = a; s.plan = null; refresh();
       post(path, payload).then(function (data) {
         if (s.activity !== a) return; if (!data || typeof data.job !== 'string' || !data.job) throw new Error('任务编号未核实');
@@ -156,9 +270,60 @@
     }
     function analysis(kind) { var refs = s.selected.size ? Array.from(s.selected) : s.items.map(function (r) { return r.ref; }); if (!refs.length) return tell('请先扫描媒体。'); var payload = { refs: refs }; if (kind === 'duplicates') payload.keep_rule = view.keep.value; submit(kind, '/api/image-sorter/' + (kind === 'md5' ? 'md5-filter' : 'duplicates'), payload, { refs: refs }); }
     function preview(item) {
-      var content = h('div', {}, h('p', {}, item.name), h('p', { class: 'small' }, item.is_image ? 'LIVP / GIF 显示安全首帧预览。' : '视频显示首帧预览，不在浏览器播放源文件。'));
-      var img = h('img', { alt: item.name + '的首帧预览', src: ctx.withToken('/api/image-sorter/preview?ref=' + encodeURIComponent(item.ref)) }); img.onerror = function () { img.replaceWith(h('p', {}, '预览读取失败；请关闭后重试，或核对格式与依赖。')); }; content.appendChild(img); dialogBox('媒体预览', content);
+      if (locked() || dialog) return;
+      var content = h('div', {}, h('p', {}, item.name), h('p', { class: 'small' }, item.is_image ? 'LIVP / GIF 显示安全首帧预览。' : '可查看首帧或打开视频播放器；是否能够播放取决于浏览器支持的格式。'));
+      var img = h('img', { alt: item.name + '的首帧预览', src: ctx.withToken('/api/image-sorter/preview?ref=' + encodeURIComponent(item.ref)) }); img.onerror = function () { img.replaceWith(h('p', {}, '预览读取失败；请关闭后重试，或核对格式与依赖。')); }; content.appendChild(img);
+      var modal = dialogBox('媒体预览', content, null, null, false, function () { img.onerror = null; img.removeAttribute('src'); if (playbackHost.parentNode !== page) page.insertBefore(playbackHost, body); playback.stop(); });
+      if (!modal || item.is_image) return;
+      var open = button('打开视频播放器', function () {
+        if (locked() || playback.hasWork() || !current() || dialog !== modal) return;
+        open.disabled = true;
+        if (!playback.start(item.ref, function (result) { return mountVideo(item, content, modal, result); })) open.disabled = false;
+      }, '', 'playback-open');
+      content.appendChild(h('div', { class: 'toolbar' }, open));
+      content.appendChild(playbackHost);
     }
+    function playbackChanged() {
+      if (!current()) return;
+      var state = playback.status; playbackHost.replaceChildren();
+      if (state.message) playbackHost.appendChild(h('span', { role: 'status', 'aria-live': 'polite' }, state.message));
+      if (state.phase === 'submitting' || state.phase === 'preparing' || state.phase === 'releasing') playbackHost.appendChild(h('div', { class: 'progress is-indeterminate', 'aria-label': '视频准备与释放状态' }, h('i', { style: 'width:35%' })));
+      if (state.phase === 'unknown') {
+        if (state.playbackId || state.job) playbackHost.appendChild(button(state.playbackId ? '重试核对视频释放' : '重试读取原播放任务', function () { playback.retry(); }, '', 'playback-retry'));
+        else {
+          var input = h('input', { class: 'input', 'aria-label': '原播放准备任务编号', maxlength: '12', placeholder: '原播放准备任务编号' });
+          playbackHost.append(input, button('重接原播放任务', function () { if (!playback.reconnect(input.value.trim())) tell('请填写有效的本次原播放准备任务编号。'); }, '', 'playback-reconnect'));
+        }
+      }
+      playbackHost.hidden = !playbackHost.childNodes.length;
+      if (dialog) { var open = dialog.querySelector('[data-is=playback-open]'); if (open) open.disabled = state.phase !== 'idle'; }
+      sync();
+    }
+    function withPlaybackStopped(action) {
+      if (!playback.hasWork()) return action();
+      var scan = s.scan, data = s.data;
+      playback.stop().then(function (ok) {
+        if (!current()) return;
+        if (!ok) return tell('视频释放尚未核实，操作未开始；请在播放状态中重试核对。');
+        if (s.scan !== scan || s.data !== data || locked()) return tell('媒体状态已变化，请核对后重新选择操作。');
+        action();
+      });
+    }
+    function mountVideo(item, content, modal, result) {
+      if (!current() || !modal.isConnected || dialog !== modal || playback.status.ref !== item.ref || !playback.status.wanted) return false;
+      var video = h('video', { class: 'is-playback-video', controls: true, playsinline: true, preload: 'metadata', 'aria-label': item.name + '的视频播放器' });
+      var state = h('p', { class: 'small', role: 'status', 'aria-live': 'polite' }, '点击视频控件播放；浏览器不能解码时仍可查看首帧。关闭播放器后才会释放文件。');
+      var host = h('div', { class: 'is-playback-view' }, video, state);
+      function failed() { if (!current() || !modal.isConnected || !playback.status.wanted) return; tell('视频播放失败：格式无法解码或读取已停止，请关闭播放器后重新扫描。'); playback.stop(); }
+      video.addEventListener('error', failed);
+      if (!playback.attachMedia(function () {
+        video.removeEventListener('error', failed); video.pause(); video.removeAttribute('src'); video.load(); host.remove(); return true;
+      })) { video.removeEventListener('error', failed); return false; }
+      content.appendChild(host);
+      video.src = ctx.withToken('/api/image-sorter/playback/file?playback_id=' + encodeURIComponent(result.playback_id));
+      video.load(); return true;
+    }
+
     function metadata(item) {
       var content = h('div', {}, h('p', {}, item.name), h('div', { class: 'small', role: 'status' }, '正在读取媒体信息…'));
       var el = dialogBox('媒体信息', content);
@@ -522,6 +687,7 @@
       return JSON.stringify(a) === JSON.stringify(b) && a.every(function (key) { return settingEqual(left[key],right[key]); });
     }
     function confirmSettings(patch, title, description) {
+      if (playback.hasWork()) return withPlaybackStopped(function () { confirmSettings(patch, title, description); });
       var revision=s.data.revision;dialogBox(title,h('div',{},h('p',{},description),h('p',{},'新设置会使旧扫描和计划失效；保存后重新读取核对。')),'保存',function(){
         if(locked())return;s.saving=true;s.pendingSettings=patch;sync();
         post('/api/image-sorter/settings',{revision:revision,patch:patch,confirmed:true}).then(function(data){if(!data||!data.revision)throw new Error('保存结果未核实');s.saveUnknown=true;s.message='设置已提交，正在重新读取核对…';return api('/api/image-sorter');}).then(function(data){if(!data.settings||Object.keys(patch).some(function(key){return !settingEqual(data.settings[key],patch[key]);}))throw new Error('设置回读不一致');s.data=data;clearSavedDraft(patch);s.saveUnknown=false;s.pendingSettings=null;s.items=[];s.scan=null;s.plan=null;s.selected.clear();s.folder='';s.targets=data.targets||[];s.message='媒体设置已保存并重新读取；请重新扫描。';}).catch(function(){s.saveUnknown=true;s.message='设置保存结果未核实，请重新读取后核对；不会自动重放保存。';}).finally(function(){s.saving=false;refresh();});
@@ -682,12 +848,14 @@
       drawTargets();drawItems();drawAnalysis();drawReceipt();notice.textContent=s.message||'';sync();attachJob();
     }
     function load(reread) {
+      if (reread && playback.hasWork()) return withPlaybackStopped(function () { load(reread); });
       var sequence=++readSequence;tell('正在读取媒体设置…');
       api('/api/image-sorter').then(function(data){if(!current()||sequence!==readSequence)return;if(reread){var pending=s.pendingSettings,matched=pending&&data.settings&&Object.keys(pending).every(function(key){return settingEqual(data.settings[key],pending[key]);});refreshPristineDrafts();if(matched)clearSavedDraft(pending);s.saveUnknown=false;s.pendingSettings=null;s.plan=null;s.scan=null;s.items=[];s.selected.clear();s.folder='';s.targets=data.targets||[];s.message=pending?(matched?'已只读核对保存内容；其它未保存草稿保留，请重新扫描。':'已重新读取，保存内容未完全匹配；草稿保留，请核对后再手动决定是否保存。'):'已重新读取已保存设置；未保存草稿保留，请核对后重新扫描。';}render(data);notice.textContent=s.message==='正在读取媒体设置…'?'':s.message;}).catch(function(error){if(!current()||sequence!==readSequence)return;notice.replaceChildren(h('span',{},plainError('媒体设置读取失败',error)),button('重试读取',function(){load(reread);}));});
     }
     s.refresh=function(){if(!current())return;if(s.data)render(s.data);else load();};
     page.addEventListener('keydown',mediaKey);
-    var lifetime=new MutationObserver(function(){if(!page.isConnected){if(s.activity&&s.activity.kind==='execute')s.activity.noAuto=true;clearDrag();releaseThumbnails();lifetime.disconnect();}});lifetime.observe(root,{childList:true});
+    var lifetime=new MutationObserver(function(){if(!page.isConnected){if(s.activity&&s.activity.kind==='execute')s.activity.noAuto=true;clearDrag();releaseThumbnails();playback.leave(playbackBinding);lifetime.disconnect();}});lifetime.observe(root,{childList:true});
     if(s.data)render(s.data);else load();
+    playbackChanged();
   };
 }());

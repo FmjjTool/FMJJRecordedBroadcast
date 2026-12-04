@@ -1,6 +1,6 @@
 # WebUI API 接口参考（现状基线）
 
-> 更新时间：2026-12-03（北京时间）
+> 更新时间：2026-12-04（北京时间）
 > 适用代码：src/toolbox/webui/
 > 文档性质：现有 WebUI HTTP 接口的统一目录与调用约定；尚未承诺为对外稳定 API，也不代表所有接口都适合直接开放到公网。
 
@@ -66,7 +66,7 @@
 下表由当前 app.py 的路由注册静态整理，并补充了服务端直接处理的认证路由和循环注册的动态路由。app.py 后续增删接口时，应在同一提交中更新本节。
 
 <!-- ROUTE_INDEX_START -->
-当前索引包含 367 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。
+当前索引包含 372 条路由记录/路由族；其中动态路由族已合并展示，实际接口数量随 app.py 的注册变化而变化。
 
 ### 账号配置（account-config）
 
@@ -199,6 +199,14 @@ GET /api/image-sorter 另返回 version=1 的 shortcut_spec（28动作、有效�
 
 copy/move/delete计划可额外接受next_ref（空串表示本轮无指定下一项），必须属于同一原扫描已显示且不在本批处理范围内的成员。POST /api/image-sorter/scan可单独接受{after_plan_id}，不能混入任何查询覆盖；只对同一进程完整逐项verified/classified_recorded成功、未撤销且设置/源根/工作根未变的回执开放一次只读续扫。先消费资格并撤销旧scan，再完整观察，只返回原显示剩余成员的新refs、after_plan_id与fresh next_ref；未知/取消/部分/重放/过期均拒绝。页面取消意图、离页/重挂载或状态/回执故障不自动续扫，原回执保留，新写操作仍须新计划确认。
 
+普通视频播放使用三个受控接口。`POST /api/image-sorter/playback/prepare` 的请求严格为 `{ref}`，返回 `{job}`；通过原任务查询 `kind=image_sorter_playback_prepare`，成功结果严格为 `{playback_id,size,content_type}`，不包含源路径或 URL。`playback_id` 为 64 位小写十六进制随机句柄，仅在本次服务持有的会话内有效。准备结果未知时只核对原任务，不重复 prepare；取消或错误终态也不能自行当作文件已经释放。
+
+`GET /api/image-sorter/playback/file?playback_id=…` 继续使用现行 WebUI 鉴权与会话票据，只接受唯一、非空的 playback_id 及可选现行 token；未知或重复查询字段拒绝。无 Range 返回 200；单一合法 `bytes` Range 返回 206，范围无效、重复 Range 或多范围返回 416，仍先核验会话及当前源。`HEAD` 使用同一 URL、鉴权与源校验，按 HTTP 语义忽略 Range，返回完整 Content-Length，无正文。文件字节不经过 JSON DTO；失效或源校验失败时拒绝，不回退为路径读取。
+
+`POST /api/image-sorter/playback/release` 的请求严格为 `{playback_id}`；只返回 `{released:true,state:"released"}` 或 `{released:false,state:"closing"}`。仅前者确认文件保护已经收尾，后者仍在收尾；请求失败或结果未知时只重新核对原会话，不重放文件操作。前端先暂停、清除媒体源并重新加载空源，再发 release。服务关闭会停止新会话并撤销本服务持有的会话，不能把关闭请求或超时等同于已经确认释放。
+
+播放持续受扫描约五分钟有效期约束，每次后续校验或读取都会核对；过期不会即时撤回浏览器已缓冲字节。会话在没有活动读取约 30 秒后失效，计时不等同于 HTML 暂停事件；恢复失败须重新准备，原扫描失效时先重新扫描。LIVP 仍为首帧预览，本接口不转码，也不承诺所有 MIME 对应的媒体均可被浏览器解码。
+
 | 方法 | 路径 |
 | --- | --- |
 | GET | /api/image-sorter |
@@ -206,6 +214,10 @@ copy/move/delete计划可额外接受next_ref（空串表示本轮无指定下�
 | POST | /api/image-sorter/duplicates |
 | POST | /api/image-sorter/md5-filter |
 | GET | /api/image-sorter/preview |
+| POST | /api/image-sorter/playback/prepare |
+| GET | /api/image-sorter/playback/file |
+| HEAD | /api/image-sorter/playback/file |
+| POST | /api/image-sorter/playback/release |
 | POST | /api/image-sorter/rename |
 | GET | /api/image-sorter/scan |
 | POST | /api/image-sorter/transfer |

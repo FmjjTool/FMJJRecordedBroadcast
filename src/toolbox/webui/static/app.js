@@ -331,6 +331,9 @@
 
   function navigate(route) {
     if (!routes[route]) route = 'home';
+    if (state.route === 'image_sorter' && state.image_sorter && state.image_sorter.playbackController) {
+      state.image_sorter.playbackController.leave();
+    }
     if (state.route === 'livestream_summary' && route !== 'livestream_summary') {
       state.summaryHandoff = null;
     }
@@ -18480,6 +18483,12 @@ function renderMusicTag(root) {
   });
   gateToken.addEventListener('keydown', function (event) {
     if (event.key === 'Enter') document.getElementById('gateSubmit').click();
+  });
+
+  window.addEventListener('pagehide', function () {
+    if (state.image_sorter && state.image_sorter.playbackController) {
+      state.image_sorter.playbackController.leave();
+    }
   });
 
   function clearStaleSession() {

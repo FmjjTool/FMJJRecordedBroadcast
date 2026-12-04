@@ -93,7 +93,10 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
                 try:
                     artifacts.close()
                 finally:
-                    music_tag.close()
+                    try:
+                        music_tag.close()
+                    finally:
+                        image_sorter.close()
             finally:
                 music_complete.close()
         finally:
@@ -759,6 +762,18 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.get("/api/image-sorter/receipt", lambda req: image_sorter.receipt(
         image_sorter_query(req, {"plan_id"}).get("plan_id", "")))
     server.post("/api/image-sorter/settings", lambda req: image_sorter.settings(req.json))
+
+    server.post("/api/image-sorter/playback/prepare",
+                lambda req: image_sorter.prepare_playback(req.json))
+    server.post("/api/image-sorter/playback/release",
+                lambda req: image_sorter.release_playback(req.json))
+
+    def image_sorter_playback_file(req):
+        return image_sorter.playback_file(
+            image_sorter_query(req, {"playback_id"}).get("playback_id", ""))
+
+    server.get("/api/image-sorter/playback/file", image_sorter_playback_file)
+    server.head("/api/image-sorter/playback/file", image_sorter_playback_file)
 
     def image_sorter_preview(req):
         result = image_sorter.preview(image_sorter_query(req, {"ref"}).get("ref", ""))
