@@ -9,12 +9,79 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from toolbox.task_file_log import append_line, clean_message
 
 LOG_MAX_BYTES = 2 * 1024 * 1024
 PARALLEL_WORKERS = 4   # 与 GUI 批量采集同款并发波次
+
+_ACCOUNT_HOSTS = {
+    "bilibili": {"bilibili.com", "www.bilibili.com", "space.bilibili.com"},
+    "weibo": {"weibo.com", "www.weibo.com", "weibo.cn", "m.weibo.cn"},
+    "douyin": {"douyin.com", "www.douyin.com"},
+    "kuaishou": {"kuaishou.com", "www.kuaishou.com", "m.kuaishou.com"},
+    "xiaohongshu": {"xiaohongshu.com", "www.xiaohongshu.com"},
+    "netease": {"music.163.com"},
+    "qq": {"y.qq.com"},
+    "kugou": {"kugou.com", "www.kugou.com", "m.kugou.com"},
+    "kuwo": {"kuwo.cn", "www.kuwo.cn"},
+    "fivesing": {"5sing.kugou.com"},
+}
+
+
+def _checked_account(account, kind):
+    """Bind the stored platform/ID to its official homepage before any work."""
+    from toolbox.account_config_store import JsonCodec, text
+    JsonCodec().validate([account])
+    from tracker.accounts import parse_url as media_url
+    from music_account.accounts import parse_url as music_url
+    url = account["url"]
+    try:
+        target = urlsplit(url)
+        if (target.scheme not in ("http", "https") or target.username is not None
+                or target.password is not None or target.hostname not in {
+                    host for hosts in _ACCOUNT_HOSTS.values() for host in hosts}
+                or target.port not in (None, 443 if target.scheme == "https" else 80)):
+            raise ValueError
+        if kind == "tracker":
+            platform, pid = media_url(url)
+            parsed_kind = ""
+        elif kind == "music":
+            platform, pid, parsed_kind = music_url(url)
+        else:
+            raise ValueError
+        if not platform or not pid or target.hostname not in _ACCOUNT_HOSTS.get(platform, ()):
+            raise ValueError
+        stored_platform = account.get("platform", "")
+        stored_pid = account.get("platform_id", "")
+        stored_kind = account.get("kind", "")
+        text(stored_pid, 256)
+        text(stored_kind, 40)
+        if ((stored_platform and stored_platform != platform)
+                or (stored_pid and stored_pid != pid)
+                or (kind == "music" and stored_kind and stored_kind != parsed_kind)):
+            raise ValueError
+    except (ValueError, TypeError):
+        raise ValueError("账号平台、链接或标识不一致，请先在账号页核对") from None
+    return dict(account, platform=platform, platform_id=pid,
+                **({"kind": parsed_kind} if kind == "music" else {}))
+
+
+@contextmanager
+def _account_session(kind):
+    """Use persisted truth, retaining its native read handle through collection."""
+    if kind == "tracker":
+        from tracker.accounts import open_registry_session
+    elif kind == "music":
+        from music_account.accounts import open_registry_session
+    else:
+        raise ValueError("未知账号追踪任务类型")
+    with open_registry_session() as session:
+        # Validate the complete list before submitting even the first account.
+        yield [_checked_account(account, kind) for account in session.items]
 
 
 # ==================== 日志 ====================
@@ -37,8 +104,10 @@ def log(message: str) -> None:
 def _collect_tracker_one(acc: dict) -> tuple[bool, str]:
     from tracker.accounts import collect_account, save_history, parse_url
     from tracker.douyin_live import collect_and_save
-    name = acc.get("name", "未命名")
+    name = "未命名"
     try:
+        acc = _checked_account(acc, "tracker")
+        name = acc.get("name", "未命名")
         record = collect_account(acc)
         if record.get("error"):
             return False, f"[{name}] 采集失败：{record['error']}"
@@ -61,8 +130,10 @@ def _collect_tracker_one(acc: dict) -> tuple[bool, str]:
 
 def _collect_music_one(acc: dict) -> tuple[bool, str]:
     from music_account.accounts import collect_account, save_history
-    name = acc.get("name", "未命名")
+    name = "未命名"
     try:
+        acc = _checked_account(acc, "music")
+        name = acc.get("name", "未命名")
         record = collect_account(acc)
         if record.get("error"):
             return False, f"[{name}] 采集失败：{record['error']}"
@@ -79,14 +150,16 @@ def collect_tracker_all(on_message=None) -> tuple[int, int]:
 
     GUI「同步前刷新」与定时任务共用同一条采集链路，避免两套实现漂移。
     """
-    from tracker.accounts import load_accounts
+    with _account_session("tracker") as accounts:
+        return _collect_all(accounts, _collect_tracker_one, on_message)
 
-    accounts = load_accounts()
+
+def _collect_all(accounts, worker, on_message=None):
     if not accounts:
         return 0, 0
     ok = 0
     with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS) as pool:
-        futures = [pool.submit(_collect_tracker_one, acc) for acc in accounts]
+        futures = [pool.submit(worker, acc) for acc in accounts]
         for fut in as_completed(futures):
             try:
                 good, msg = fut.result()
@@ -104,6 +177,9 @@ def collect_tracker_all(on_message=None) -> tuple[int, int]:
 
 
 def run(kind: str) -> int:
+    if type(kind) is not str or kind not in ("tracker", "music"):
+        log("未知账号追踪任务类型")
+        return 1
     kind_name = "网媒账号追踪" if kind == "tracker" else "音乐账号追踪"
     log(f"===== {kind_name}定时任务开始 =====")
     try:
@@ -115,22 +191,11 @@ def run(kind: str) -> int:
                 log(f"[{kind_name}] 尚未配置任何账号，跳过")
                 return 1
         else:
-            from music_account.accounts import load_accounts
-            accounts = load_accounts()
-            if not accounts:
+            with _account_session("music") as accounts:
+                ok, total = _collect_all(accounts, _collect_music_one)
+            if total == 0:
                 log(f"[{kind_name}] 尚未配置任何账号，跳过")
                 return 1
-            ok = 0
-            with ThreadPoolExecutor(max_workers=PARALLEL_WORKERS) as pool:
-                futures = [pool.submit(_collect_music_one, acc) for acc in accounts]
-                for fut in as_completed(futures):
-                    try:
-                        good, msg = fut.result()
-                    except Exception as exc:  # noqa: BLE001 - 正常已在 worker 内捕获
-                        good, msg = False, f"采集异常：{exc}"
-                    ok += 1 if good else 0
-                    log(msg)
-            total = len(accounts)
         log(f"===== {kind_name}定时任务结束：成功 {ok}/{total} =====")
         return 0 if ok == total else 1
     except Exception as exc:  # noqa: BLE001

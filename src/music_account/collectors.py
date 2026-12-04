@@ -1,4 +1,6 @@
-"""五个音乐平台账号/歌手数据采集器：游客HTTP → 游客Playwright → Cookie 三级回退。
+"""五个音乐平台账号/歌手数据采集器。
+
+网易云使用固定账号快照和受控 HTTPS，拒绝后停止；其余平台保留原回退流程。
 
 平台与目标：
 - 网易云 netease：用户(user) / 歌手(artist)
@@ -11,13 +13,14 @@
 albums, mvs, works, sign, region, birthday, extra, avatar, url, error。
 
 Cookie 是账号凭据，能不用就不用（降低风控/封号风险）；
-只有游客方式实在连不上才接入，Cookie 固定放第三级。
+其余平台仅在游客方式不可用时按原流程接入登录态。
 """
 
 import hashlib
 import json
 import random
 import re
+import ssl
 import time
 
 import httpx
@@ -93,15 +96,211 @@ def _ne_region(province, city=""):
 
 # ==================== 网易云 ====================
 
+_NE_BODY_BYTES = 1024 * 1024
+_NE_TOTAL_SECONDS = 30
+
+
+class _NetEaseRejected(ValueError):
+    """Terminal refusal; never authorizes browser or credential fallback."""
+
+
+def _netease_id(value):
+    if type(value) not in (str, int):
+        raise _NetEaseRejected("网易云账号标识无效")
+    result = str(value)
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", result):
+        raise _NetEaseRejected("网易云账号标识无效")
+    return result
+
+
+def _netease_cookie():
+    try:
+        from auth import get_cookie
+        value = get_cookie("netease")
+        if (type(value) is not str or len(value) > 16384
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)):
+            raise ValueError
+        value.encode("latin-1")
+        return value
+    except Exception:
+        raise _NetEaseRejected("网易云账号状态无法安全确认") from None
+
+
+def _netease_json(data):
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError
+            result[key] = value
+        return result
+    def integer(value):
+        if len(value) > 20:
+            raise ValueError
+        return int(value)
+    def invalid(_value):
+        raise ValueError
+    def tree(value, depth=0):
+        budget[0] += 1
+        if depth > 12 or budget[0] > 12000:
+            raise ValueError
+        if type(value) is dict:
+            for key, child in value.items():
+                if type(key) is not str or len(key) > 128:
+                    raise ValueError
+                tree(child, depth + 1)
+        elif type(value) is list:
+            if len(value) > 2000:
+                raise ValueError
+            for child in value:
+                tree(child, depth + 1)
+        elif type(value) is str and len(value) > 4096:
+            raise ValueError
+    try:
+        budget = [0]
+        result = json.loads(data.decode("utf-8-sig"), object_pairs_hook=pairs,
+                            parse_int=integer, parse_float=invalid, parse_constant=invalid)
+        tree(result)
+        if type(result) is not dict or type(result.get("code")) is not int:
+            raise ValueError
+        if result["code"] != 200:
+            raise _NetEaseRejected("网易云暂时拒绝访问")
+        return result
+    except _NetEaseRejected:
+        raise
+    except Exception:
+        raise _NetEaseRejected("网易云接口响应结构无效") from None
+
+
+def _netease_profile(data, pid, kind):
+    key = "artist" if kind == "artist" else "profile"
+    value = data.get(key)
+    identity = "id" if kind == "artist" else "userId"
+    if type(value) is not dict or _netease_id(value.get(identity)) != pid:
+        raise _NetEaseRejected("网易云返回的账号身份不一致")
+    numbers = ("musicSize", "albumSize", "mvSize", "accountId") if kind == "artist" else (
+        "followeds", "follows", "playlistCount", "province", "city", "eventCount")
+    for field in numbers:
+        item = value.get(field)
+        if item is not None and (type(item) is not int or not 0 <= item <= 10**15):
+            raise _NetEaseRejected("网易云接口字段类型无效")
+    for field in ("name", "nickname", "signature", "briefDesc", "artistName", "avatarUrl", "picUrl", "img1v1Url"):
+        item = value.get(field)
+        if item is not None and (type(item) is not str or len(item) > 4096
+                or any(ord(ch) < 32 and ch not in "\r\n\t" for ch in item)):
+            raise _NetEaseRejected("网易云接口字段类型无效")
+    for field in ("level", "listenSongs"):
+        item = data.get(field)
+        if item is not None and (type(item) is not int or not 0 <= item <= 10**15):
+            raise _NetEaseRejected("网易云接口字段类型无效")
+    birthday = value.get("birthday")
+    if birthday is not None and (type(birthday) is not int or not -3*10**12 <= birthday <= 253402214399000):
+        raise _NetEaseRejected("网易云接口字段类型无效")
+    alias = value.get("alias", [])
+    if type(alias) is not list or len(alias) > 100 or any(type(item) is not str or len(item) > 500 for item in alias):
+        raise _NetEaseRejected("网易云接口字段类型无效")
+    return value
+
+
+class _NetEaseScope:
+    def __init__(self, cookie=None, is_cancelled=None):
+        if is_cancelled is not None and not callable(is_cancelled):
+            raise _NetEaseRejected("网易云取消参数无效")
+        self.cancelled = is_cancelled
+        self.deadline = time.monotonic() + _NE_TOTAL_SECONDS
+        self.requests = 0
+        current = _netease_cookie()
+        if cookie is not None and (type(cookie) is not str or cookie != current):
+            raise _NetEaseRejected("网易云账号状态已变化，请重新采集")
+        self.cookie = current
+        self.check()
+
+    def check(self):
+        if self.cancelled is not None:
+            try:
+                cancelled = self.cancelled()
+            except Exception:
+                raise _NetEaseRejected("网易云取消状态无法安全确认") from None
+            if type(cancelled) is not bool:
+                raise _NetEaseRejected("网易云取消状态无法安全确认")
+            if cancelled:
+                raise _NetEaseRejected("网易云采集已取消")
+        if time.monotonic() >= self.deadline:
+            raise _NetEaseRejected("网易云采集超过总时间预算")
+        if _netease_cookie() != self.cookie:
+            raise _NetEaseRejected("网易云账号状态已变化，请重新采集")
+
+    def get(self, pid, kind):
+        from toolbox.quark import download_http as wire
+        self.check()
+        pid = _netease_id(pid)
+        if type(kind) is not str or kind not in ("user", "artist") or self.requests >= 2:
+            raise _NetEaseRejected("网易云采集目标或请求预算无效")
+        self.requests += 1
+        path = f"/api/v1/artist/{pid}" if kind == "artist" else f"/api/v1/user/detail/{pid}"
+        connection = raw = None
+        def stopped():
+            try:
+                self.check()
+                return False
+            except Exception:
+                return True
+        try:
+            addresses = wire._addresses("music.163.com", stopped, self.deadline)
+            self.check()
+            context = ssl.create_default_context()
+            context.keylog_filename = None
+            connection = wire._PinnedHTTPSConnection("music.163.com", addresses,
+                min(10, max(.01, self.deadline-time.monotonic())), context, stopped, self.deadline)
+            connection.connect()
+            connection._download_socket = connection.sock
+            wire._watch_transfer(connection, stopped, self.deadline)
+            self.check()
+            connection.putrequest("GET", path, skip_accept_encoding=True)
+            headers = {"User-Agent":UA, "Referer":"https://music.163.com/",
+                       "Accept":"application/json", "Accept-Encoding":"identity", "Connection":"close"}
+            if self.cookie:
+                headers["Cookie"] = self.cookie
+            for key, value in headers.items():
+                connection.putheader(key, value)
+            connection.endheaders()
+            raw = connection.getresponse()
+            pairs = raw.getheaders()
+            if (len(pairs) > 100 or sum(len(key)+len(value) for key,value in pairs) > 32768
+                    or len([key for key,_ in pairs if key.lower() == "content-type"]) != 1):
+                raise _NetEaseRejected("网易云响应头无效")
+            response = wire.DownloadResponse(connection, raw, stopped, self.deadline)
+            if response.status_code != 200:
+                raise _NetEaseRejected("网易云暂时拒绝访问" if response.status_code in (401,403,429)
+                                       else "网易云响应状态无效")
+            if response.headers.get("content-type", "").split(";",1)[0].strip().lower() not in {
+                    "application/json", "text/json"}:
+                raise _NetEaseRejected("网易云响应类型无效")
+            if response.content_length is not None and response.content_length > _NE_BODY_BYTES:
+                raise _NetEaseRejected("网易云响应超过大小预算")
+            data = bytearray()
+            for chunk in response.iter_content(65536):
+                self.check()
+                if len(data) + len(chunk) > _NE_BODY_BYTES:
+                    raise _NetEaseRejected("网易云响应超过大小预算")
+                data.extend(chunk)
+            self.check()
+            result = _netease_json(bytes(data))
+            _netease_profile(result, pid, kind)
+            self.check()
+            return result
+        except _NetEaseRejected:
+            raise
+        except Exception:
+            self.check()
+            raise _NetEaseRejected("网易云连接或响应未能安全完成") from None
+        finally:
+            wire._close_transport(connection, raw)
+
+
 def _netease_user_fields(c, acc_id, rec, extras):
     """歌手关联的用户账号 → 粉丝/关注/生日/地区（artist 也走这里补字段）。"""
-    try:
-        r = c.get(f"https://music.163.com/api/v1/user/detail/{acc_id}")
-        prof = (r.json() or {}).get("profile") or {}
-    except Exception:
-        return
-    if not prof:
-        return
+    prof = c.get(_netease_id(acc_id), "user")["profile"]
     if prof.get("followeds") is not None:
         rec["fans"] = _int(prof.get("followeds"))
     if prof.get("follows") is not None:
@@ -118,17 +317,15 @@ def _netease_user_fields(c, acc_id, rec, extras):
         extras.append(f"音乐人：{prof['artistName']}")
 
 
-def _netease_http(pid, kind, cookie=""):
-    with _client("https://music.163.com/", cookie) as c:
+def _netease_http(pid, kind, cookie=None, *, is_cancelled=None):
+    pid = _netease_id(pid)
+    if type(kind) is not str or kind not in ("", "user", "artist"):
+        raise _NetEaseRejected("网易云账号类型无效")
+    c = _NetEaseScope(cookie, is_cancelled)
+    try:
         if kind == "artist":
-            r = c.get(f"https://music.163.com/api/v1/artist/{pid}")
-            try:
-                d = r.json()
-            except ValueError:
-                return {"platform": "netease", "error": "接口返回异常（非 JSON）"}
-            artist = d.get("artist") or {}
-            if not artist:
-                return {"platform": "netease", "error": f"接口无歌手数据（code={d.get('code')}）"}
+            d = c.get(pid, "artist")
+            artist = d["artist"]
             rec = {
                 "platform": "netease", "kind": "artist", "pid": pid,
                 "name": artist.get("name") or "",
@@ -154,16 +351,11 @@ def _netease_http(pid, kind, cookie=""):
                 _netease_user_fields(c, acc_id, rec, extras)
             if extras:
                 rec["extra"] = "；".join(extras)
+            c.check()
             return rec
 
-        r = c.get(f"https://music.163.com/api/v1/user/detail/{pid}")
-        try:
-            d = r.json()
-        except ValueError:
-            return {"platform": "netease", "error": "接口返回异常（非 JSON）"}
-        prof = d.get("profile") or {}
-        if not prof:
-            return {"platform": "netease", "error": f"接口无用户数据（code={d.get('code')}）"}
+        d = c.get(pid, "user")
+        prof = d["profile"]
         rec = {
             "platform": "netease", "kind": "user", "pid": pid,
             "name": prof.get("nickname") or "",
@@ -188,7 +380,10 @@ def _netease_http(pid, kind, cookie=""):
             extras.append(f"动态 {prof['eventCount']}")
         if extras:
             rec["extra"] = "；".join(extras)
+        c.check()
         return rec
+    finally:
+        c.cookie = ""
 
 
 def _netease_playwright(pid, kind):
@@ -247,25 +442,8 @@ def _netease_playwright(pid, kind):
             browser.close()
 
 
-def _collect_netease(pid, kind):
-    cookie = ""
-    try:
-        from auth import get_cookie
-        cookie = get_cookie("netease")
-    except Exception:
-        pass
-
-    r = _netease_http(pid, kind)
-    if not r.get("error"):
-        return r
-    r = _netease_playwright(pid, kind)
-    if not r.get("error"):
-        return r
-    if cookie:
-        r = _netease_http(pid, kind, cookie=cookie)
-        if not r.get("error"):
-            return r
-    return {"platform": "netease", "error": "游客与 Cookie 方式均失败，请稍后重试"}
+def _collect_netease(pid, kind, *, is_cancelled=None):
+    return _netease_http(pid, kind, is_cancelled=is_cancelled)
 
 
 # ==================== QQ音乐 ====================
@@ -902,15 +1080,21 @@ _COLLECTORS = {
 }
 
 
-def collect(platform, pid, kind=""):
+def collect(platform, pid, kind="", *, is_cancelled=None):
     """采集一个音乐平台账号/歌手。platform ∈ 五平台，pid 为平台内 ID，
     kind ∈ {"user", "artist", "singer", ""}（空=平台只有一种目标）。"""
     fn = _COLLECTORS.get(platform)
     if not fn:
         return {"platform": platform or "unknown", "error": f"未知平台 {platform}"}
     try:
+        if platform == "netease":
+            return fn(pid, kind, is_cancelled=is_cancelled)
         return fn(str(pid).strip(), (kind or "").strip())
+    except _NetEaseRejected as exc:
+        return {"platform": "netease", "error": str(exc)}
     except Exception as e:
+        if platform == "netease":
+            return {"platform": "netease", "error": "网易云采集未能安全完成"}
         return {"platform": platform, "error": f"采集异常：{e}"}
 
 
