@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import time
@@ -65,7 +66,9 @@ def default_playlist_name(value: str) -> str:
 
 def validate_playlist_name(value: str) -> str:
     """校验最终歌单名，保留用户对默认前缀的删除与修改。"""
-    name = str(value or "").strip()
+    if type(value) is not str or any(ord(char) < 32 or 127 <= ord(char) <= 159 for char in value):
+        raise ValueError("歌单名称必须是无控制字符的文本")
+    name = value.strip()
     if not name:
         raise ValueError("请填写歌单名称")
     if len(name) > MAX_PLAYLIST_NAME_LENGTH:
@@ -571,20 +574,12 @@ def find_existing_playlist(platform: str, playlist_name: str) -> str:
 
 
 def read_source_file(path: str | Path) -> list[SourceSong]:
-    file_path = Path(path)
-    if not file_path.is_file():
-        raise ValueError(f"歌曲清单不存在：{file_path}")
-    suffix = file_path.suffix.lower()
-    if suffix == ".json":
-        return _sources_from_json(file_path)
-    if suffix in (".xlsx", ".xlsm"):
-        rows = _rows_from_xlsx(file_path)
-    elif suffix == ".csv":
-        with file_path.open("r", encoding="utf-8-sig", newline="") as stream:
-            rows = [row for row in csv.reader(stream)]
-    else:
-        rows = _rows_from_text(file_path)
-    return _rows_to_sources(rows)
+    from .playlist_source_input import read_source_input
+
+    source = read_source_input(path)
+    if source.kind == "json":
+        return _sources_from_json(source.items)
+    return _rows_to_sources(source.rows)
 
 
 def build_plan(platform: str, songs: list[SourceSong], playlist_name: str, *,
@@ -592,6 +587,25 @@ def build_plan(platform: str, songs: list[SourceSong], playlist_name: str, *,
                search_limit: int = 5, search_interval: float = 0.35,
                progress: Optional[Callable[[int, int, SourceSong, MatchItem], None]] = None,
                cancel=None) -> PlatformPlan:
+    if type(platform) is not str or platform not in SOURCE_SCRAPERS:
+        raise ValueError("目标平台无效")
+    playlist_name = validate_playlist_name(playlist_name)
+    if (type(songs) is not list or len(songs) > 10000
+            or any(not isinstance(source, SourceSong) for source in songs)):
+        raise ValueError("来源歌曲数量或类型无效")
+    for source in songs:
+        if (any(type(value) is not str or len(value) > 4096 for value in (
+                source.title, source.artist, source.album, source.song_id, source.platform))
+                or not source.title.strip()):
+            raise ValueError("来源歌曲字段无效")
+    if any(type(value) not in (int, float) or not math.isfinite(value)
+           or not 0 <= value <= 1 for value in (min_score, uncertain_score)):
+        raise ValueError("匹配分数必须为 0 到 1 之间的有限数值")
+    if type(search_limit) is not int or not 1 <= search_limit <= 20:
+        raise ValueError("搜索候选数量必须为 1 到 20 之间的整数")
+    if (type(search_interval) not in (int, float) or not math.isfinite(search_interval)
+            or not 0 <= search_interval <= 10):
+        raise ValueError("搜索间隔必须为 0 到 10 之间的有限数值")
     writer = get_writer(platform)
     if not writer.supports_create:
         raise UnsupportedPlatformError(
@@ -645,7 +659,11 @@ def build_plan(platform: str, songs: list[SourceSong], playlist_name: str, *,
         if progress:
             progress(index, total, source, item)
         if search_interval and index < total:
-            time.sleep(search_interval)
+            end = time.monotonic() + search_interval
+            while time.monotonic() < end:
+                if cancel is not None and cancel.is_set():
+                    break
+                time.sleep(min(0.1, max(0.0, end - time.monotonic())))
     return PlatformPlan(
         platform=platform,
         playlist_name=playlist_name,
@@ -663,7 +681,38 @@ def apply_plan(plan: PlatformPlan, cookie: dict[str, str], *,
                journal_metadata: dict | None = None,
                resume: dict | None = None,
                cancel=None) -> ApplyResult:
+    if (not isinstance(plan, PlatformPlan) or type(plan.platform) is not str
+            or plan.platform not in SOURCE_SCRAPERS
+            or not isinstance(plan.writer, BasePlaylistWriter)
+            or plan.writer.platform != plan.platform
+            or type(plan.items) is not list or len(plan.items) > 10000
+            or type(include_uncertain) is not bool
+            or any(not isinstance(item, MatchItem)
+                   or item.selected is not None and type(item.selected) is not bool
+                   for item in plan.items)):
+        raise ValueError("歌单计划、平台绑定或选择参数无效")
+    # A local journal is an untrusted historical hint, not proof that the
+    # current account owns its target. Verified recovery has a separate use
+    # case which binds the account, original selection and live playlist.
+    if resume is not None:
+        raise PlaylistWriteError(
+            "旧式断点记录缺少账号、原计划与远端归属核验，已拒绝；请使用已验证的日志恢复",
+            platform=plan.platform, phase="resume")
+    plan.playlist_name = validate_playlist_name(plan.playlist_name)
+    if (type(interval) not in (int, float) or not math.isfinite(interval)
+            or not 0 <= interval <= 30):
+        raise ValueError("加歌间隔必须为 0 到 30 之间的有限数值")
     selected = plan.selected(include_uncertain)
+    result = ApplyResult(platform=plan.platform, playlist_name=plan.playlist_name)
+
+    def stop_if_cancelled() -> bool:
+        if cancel is None or not cancel.is_set():
+            return False
+        result.stopped = "已手动停止"
+        return True
+
+    if stop_if_cancelled():
+        return result
     if plan.platform == "5sing":
         # Deterministic normalization only. Legacy or hand-built unresolved
         # plans fail before creating a playlist or making any remote write.
@@ -692,53 +741,36 @@ def apply_plan(plan: PlatformPlan, cookie: dict[str, str], *,
                        {"song_id": item.target.song_id,
                         "title": item.target.song_name or item.target.title}
                        for item in selected if item.target])}
-    result = ApplyResult(platform=plan.platform, playlist_name=plan.playlist_name)
     if not selected:
         return result
 
-    already_added = set((resume or {}).get("added") or [])
-    playlist_id = str((resume or {}).get("playlist_id") or "")
-    remaining = [
-        item for item in selected
-        if not (item.target and item.target.song_id in already_added)
-    ]
-    skipped = [
-        {"song": item.target.song_name if item.target else item.source.title,
-         "reason": "断点记录中已添加"}
-        for item in selected
-        if item.target and item.target.song_id in already_added
-    ]
-    result.skipped.extend(skipped)
-    result.added.extend(item.target.song_id for item in selected
-                        if item.target and item.target.song_id in already_added)
-
-    if not playlist_id:
-        # 同名歌单已经存在时直接复用，避免每跑一次就在账号里多一个重复歌单
-        reusable = find_existing_playlist(plan.platform, plan.playlist_name)
-        if reusable:
-            try:
-                still_there = plan.writer.playlist_exists(
-                    reusable, cookie, name=plan.playlist_name, transport=transport)
-            except Exception:  # noqa: BLE001 - 核对失败按存在处理
-                still_there = True
-            if still_there:
-                playlist_id = reusable
-                result.reused = True
-        if not playlist_id:
-            playlist_id = plan.writer.create_playlist(
-                plan.playlist_name, cookie, transport=transport)
+    remaining = list(selected)
+    # Never let a local report select a remote write target. An adapter may
+    # return an authenticated same-name target from create_playlist itself.
+    if stop_if_cancelled():
+        return result
+    playlist_id = plan.writer.create_playlist(
+        plan.playlist_name, cookie, transport=transport)
     result.playlist_id = playlist_id
     if binding:
         # Persist target and original binding before the first remote add. Even
         # a timeout in that first batch can then be reconciled from live state.
         _write_journal(journal_path, result, metadata=binding)
+    if stop_if_cancelled():
+        _write_journal(journal_path, result, metadata=binding)
+        return result
 
     # 复用的歌单里可能已经有这些歌：已存在的不再重复添加，否则数量会翻倍
     try:
-        present = set(plan.writer.playlist_song_ids(
-            playlist_id, cookie, transport=transport) or ())
-    except Exception:  # noqa: BLE001 - 读不到就按没有重复处理
-        present = set()
+        present = plan.writer.playlist_song_ids(playlist_id, cookie, transport=transport)
+        if (type(present) not in (set, list, tuple) or len(present) > 100000
+                or any(type(ident) is not str or not ident or len(ident) > 256 for ident in present)):
+            raise ValueError
+        present = set(present)
+    except Exception:
+        result.stopped = "无法核对远端歌单内容，已停止添加；请核对歌单与执行报告"
+        _write_journal(journal_path, result, metadata=binding)
+        return result
     if present:
         kept = []
         normalized = {str(x).upper() for x in present if x}
@@ -794,13 +826,20 @@ def apply_plan(plan: PlatformPlan, cookie: dict[str, str], *,
             on_progress(done, total, f"已添加 {len(result.added)} 首")
         _write_journal(journal_path, result, metadata=binding)
         if interval and done < total:
-            time.sleep(interval)
+            end = time.monotonic() + interval
+            while time.monotonic() < end:
+                if stop_if_cancelled():
+                    break
+                time.sleep(min(0.1, max(0.0, end - time.monotonic())))
 
     added_set = set(result.added)
     result.added = [
         item.target.song_id for item in selected
         if item.target and item.target.song_id in added_set
     ]
+    if stop_if_cancelled():
+        _write_journal(journal_path, result, metadata=binding)
+        return result
     if not result.stopped and plan.writer.supports_sort and selected:
         ordered_ids = [item.target.song_id for item in selected if item.target]
         try:
@@ -809,6 +848,9 @@ def apply_plan(plan: PlatformPlan, cookie: dict[str, str], *,
         except PlaylistWriteError as exc:
             result.sort_error = str(exc)
     # 歌单公开链接：QQ 需要把 dirId 换成 tid，酷狗只有已分配 specialid 才有网页页
+    if stop_if_cancelled():
+        _write_journal(journal_path, result, metadata=binding)
+        return result
     try:
         result.playlist_url = str(plan.writer.playlist_url(
             playlist_id, cookie, name=plan.playlist_name,
@@ -994,13 +1036,7 @@ def _version_tokens(text: str) -> set[str]:
     return tokens
 
 
-def _sources_from_json(path: Path) -> list[SourceSong]:
-    with path.open("r", encoding="utf-8-sig") as stream:
-        data = json.load(stream)
-    if isinstance(data, dict):
-        data = data.get("songs") or data.get("items") or data.get("list") or []
-    if not isinstance(data, list):
-        raise ValueError("JSON 歌曲清单应为数组，或包含 songs/items 数组")
+def _sources_from_json(data: list) -> list[SourceSong]:
     sources: list[SourceSong] = []
     seen: dict[tuple[str, str], SourceSong] = {}
     for item in data:

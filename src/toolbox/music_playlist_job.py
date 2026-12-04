@@ -75,7 +75,7 @@ def main(argv: list[str] | None = None) -> int:
             plan = service.build_plan(
                 platform, sources, args.name,
                 min_score=args.min_score,
-                uncertain_score=args.min_score - 0.15,
+                uncertain_score=max(0.0, args.min_score - 0.15),
                 search_limit=args.search_limit,
                 search_interval=args.search_interval,
                 progress=_print_match_progress,
@@ -121,19 +121,12 @@ def main(argv: list[str] | None = None) -> int:
             results.append({"platform": plan.platform, "playlist_id": "", "stopped": str(exc)})
             continue
         journal_path = report_dir / f"journal_{plan.platform}.json"
-        resume = None
-        if args.resume:
-            journal = service.load_journal(journal_path)
-            if journal.get("playlist_name") == plan.playlist_name and journal.get("playlist_id"):
-                resume = journal
-                print(f"  使用断点记录：已添加 {len(resume.get('added') or [])} 首")
         try:
             result = service.apply_plan(
                 plan, cookie,
                 include_uncertain=args.include_uncertain,
                 interval=args.add_interval,
                 journal_path=journal_path,
-                resume=resume,
                 on_progress=_print_add_progress,
             )
         except PlaylistWriteError as exc:
@@ -181,7 +174,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--include-uncertain", action="store_true", help="相似度不足的也加入")
     parser.add_argument("--show", type=int, default=20, help="每平台最多展示多少条明细")
     parser.add_argument("--report-dir", help="预览/执行报告目录")
-    parser.add_argument("--resume", action="store_true", help="使用上次 journal 断点继续")
+    parser.add_argument("--resume", action="store_true",
+                        help="旧式断点恢复已停用；请使用 WebUI 的已验证日志恢复")
     parser.add_argument("--apply", action="store_true", help="确认执行写入")
     parser.add_argument("--yes", action="store_true", help="跳过交互确认")
     parser.add_argument("--capabilities", action="store_true", help="显示各平台能力")
@@ -241,6 +235,8 @@ def _validate_args(args) -> None:
         raise ValueError("--show 必须为 0 到 200 之间的整数")
     if args.resume and not args.apply:
         raise ValueError("--resume 只能与 --apply 一起使用")
+    if args.resume:
+        raise ValueError("CLI 旧式断点记录缺少账号与原计划核验，已停用；请使用 WebUI 的已验证日志恢复")
 
 
 def _print_match_progress(index: int, total: int, source, item) -> None:
