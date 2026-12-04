@@ -5,7 +5,8 @@ import os
 from pathlib import Path
 
 from .subprocess_guard import ProcessError, run
-from .media_runtime import media_process_environment, verify_media_executable
+from .media_runtime import media_process_environment
+from .media_stream_process import pinned_media_executable
 
 
 def _local_path(value, *, exists):
@@ -63,8 +64,10 @@ def media_command(cmd, *, probe=False, stdin=False):
 
 def run_media(cmd, *, probe=False, timeout=3600, **kwargs):
     command = media_command(cmd, probe=probe, stdin=kwargs.get('input') is not None)
-    command[0] = verify_media_executable(command[0], probe=probe)
     if not probe and '-nostdin' not in command:
         command.insert(1, '-nostdin')
     kwargs['env'] = media_process_environment()
-    return run(command, timeout=timeout, **kwargs)
+    # Pin before revalidation and retain ownership through process/tree cleanup.
+    with pinned_media_executable(command[0], probe=probe) as executable:
+        command[0] = executable
+        return run(command, timeout=timeout, **kwargs)

@@ -252,26 +252,12 @@ def verify_media_preview_executable(value) -> str:
 
 
 def media_process_environment() -> dict[str, str]:
-    """Limit inherited execution inputs; local DLLs remain the user's trust boundary."""
+    """Use OS-derived directories; local DLLs remain the user's trust boundary."""
     try:
         if os.name != 'nt':
             raise ValueError
-        allowed = {'systemroot', 'windir', 'systemdrive', 'temp', 'tmp', 'userprofile',
-                   'localappdata', 'appdata', 'programdata', 'processor_architecture',
-                   'number_of_processors'}
-        result = {key: value for key, value in os.environ.items()
-                  if key.casefold() in allowed and '\0' not in value and len(value) <= 32760}
-        directories = []
-        for directory in _path_directories():
-            try:
-                _checked_path(directory / '.fmjj-media-boundary-check')
-                if not stat.S_ISDIR(directory.lstat().st_mode):
-                    continue
-            except (ComponentTrustError, OSError):
-                continue
-            directories.append(str(directory))
-        result['PATH'] = ';'.join(directories)
-        return result
+        from .windows_process_environment import system_process_environment
+        return system_process_environment()
     except ComponentTrustError:
         raise
     except Exception:

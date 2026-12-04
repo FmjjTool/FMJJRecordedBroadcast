@@ -2163,18 +2163,8 @@ class GlobalSettingsPage(BasePage):
 
     def _check_git_detail(self):
         """可选依赖：本地资料站拉代码用 Git（要求已在 PATH）。"""
-        import shutil
-        import subprocess
-        exe = shutil.which("git")
-        if not exe:
-            return False, ""
-        try:
-            r = subprocess.run([exe, "--version"], capture_output=True,
-                               timeout=3, text=True)
-            ver = (r.stdout or "").strip().replace("git version ", "") or "?"
-        except Exception:
-            ver = "?"
-        return True, f"git {ver}"
+        from toolbox.dependency_probe import probe_git
+        return probe_git()
 
     def _check_cloudflared_detail(self):
         from toolbox.webui_tunnel import get_tunnel
@@ -2209,20 +2199,8 @@ class GlobalSettingsPage(BasePage):
         打包自带的 Playwright 驱动里只有 node.exe、没有 npm，所以不能用
         `multi_downloader._find_node()` 的兜底结果来判断这一项。
         """
-        import shutil
-        import subprocess
-        node = shutil.which("node")
-        npm = shutil.which("npm.cmd") or shutil.which("npm")
-        if not node:
-            return False, ""
-        if not npm:
-            return False, "缺 npm"
-        try:
-            r = subprocess.run([node, "-v"], capture_output=True, timeout=3, text=True)
-            ver = (r.stdout or "").strip() or "?"
-        except Exception:
-            ver = "?"
-        return True, f"node {ver} / npm 就绪"
+        from toolbox.dependency_probe import probe_node
+        return probe_node()
 
     def _check_douyin_sign_detail(self):
         """抖音签名环境：node 可用 + a_bogus 能生成签名。

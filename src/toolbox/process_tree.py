@@ -15,6 +15,81 @@ import sys
 
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x2000
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_SUSPENDED_LAUNCH_BLOCKED = False
+_FAILED_SUSPENDED_CREATIONS = []
+
+
+def _retain_suspended_creation(owner):
+    """Do not lose native ownership when a failed startup cannot be reaped."""
+    global _SUSPENDED_LAUNCH_BLOCKED
+    _SUSPENDED_LAUNCH_BLOCKED = True
+    if not any(item is owner for item in _FAILED_SUSPENDED_CREATIONS):
+        _FAILED_SUSPENDED_CREATIONS.append(owner)
+
+
+def _release_suspended_pin(proc):
+    context = getattr(proc, "_executable_pin", None)
+    if context is None:
+        return not getattr(proc, "_executable_pin_failed", False)
+    proc._executable_pin = None
+    try:
+        context.__exit__(None, None, None)
+        return True
+    except Exception:
+        # The public context retains the pin on a failed native close.
+        proc._executable_pin_failed = True
+        _retain_suspended_creation(proc)
+        return False
+
+
+def _suspended_environment_block():
+    from .windows_process_environment import system_process_environment
+
+    environment = system_process_environment()
+    if type(environment) is not dict or not environment:
+        raise ValueError("invalid child environment")
+    names = set()
+    entries = []
+    for name, value in environment.items():
+        if (type(name) is not str or not name or "=" in name or "\x00" in name
+                or type(value) is not str or "\x00" in value
+                or name.casefold() in names):
+            raise ValueError("invalid child environment")
+        names.add(name.casefold())
+        entries.append((name, value))
+    encoded = ("\x00".join(name + "=" + value for name, value in
+                           sorted(entries, key=lambda item: item[0].casefold()))
+               + "\x00\x00").encode("utf-16-le")
+    if len(encoded) // 2 > 32767:
+        raise ValueError("child environment exceeds native limit")
+    # An exact byte buffer preserves UTF-16 surrogate pairs and two NUL units.
+    return ctypes.create_string_buffer(encoded, len(encoded))
+
+
+def _discard_suspended_creation(info):
+    """Reap only our not-yet-transferred suspended child; retain failed handles."""
+    try:
+        handle = int(info.hProcess)
+        if not _valid_handle(handle):
+            return False
+        kernel32 = _kernel32()
+        state = int(kernel32.WaitForSingleObject(handle, 0))
+        if state == 0x102:
+            kernel32.TerminateProcess(handle, 1)
+            state = int(kernel32.WaitForSingleObject(handle, 5000))
+        if state != 0:
+            return False
+        closed = True
+        for name in ("hThread", "hProcess"):
+            value = getattr(info, name)
+            if value:
+                if _valid_handle(int(value)) and kernel32.CloseHandle(value):
+                    setattr(info, name, None)
+                else:
+                    closed = False
+        return closed
+    except Exception:
+        return False
 
 
 def _kernel32():
@@ -167,9 +242,14 @@ class _SuspendedProcess:
     _INFINITE = 0xFFFFFFFF
 
     def __init__(self, info):
-        self._handle = int(info.hProcess)
-        self._thread_handle = int(info.hThread)
-        self.pid = int(info.dwProcessId)
+        process_handle = int(info.hProcess)
+        thread_handle = int(info.hThread)
+        pid = int(info.dwProcessId)
+        if not (_valid_handle(process_handle) and _valid_handle(thread_handle) and pid > 0):
+            raise OSError("invalid created process ownership")
+        self._handle = process_handle
+        self._thread_handle = thread_handle
+        self.pid = pid
         self.returncode = None
 
     def _close_handle(self, attr):
@@ -187,11 +267,14 @@ class _SuspendedProcess:
     def _close_exited_handles(self):
         thread_closed = self._close_handle("_thread_handle")
         process_closed = self._close_handle("_handle")
-        return thread_closed and process_closed
+        pin_closed = _release_suspended_pin(self)
+        return thread_closed and process_closed and pin_closed
 
     def has_open_handles(self):
         return (_valid_handle(getattr(self, "_thread_handle", None))
-                or _valid_handle(getattr(self, "_handle", None)))
+                or _valid_handle(getattr(self, "_handle", None))
+                or getattr(self, "_executable_pin", None) is not None
+                or getattr(self, "_executable_pin_failed", False))
 
     def release_exited_handles(self):
         """Retry releasing native handles after the process has exited."""
@@ -248,6 +331,10 @@ class _SuspendedProcess:
 
     def __del__(self):
         try:
+            if getattr(self, "_executable_pin", None) is not None:
+                # Losing a caller before resume must not release an unbound pin.
+                _retain_suspended_creation(self)
+                return
             self._close_handle("_thread_handle")
             self._close_handle("_handle")
         except Exception:
@@ -256,7 +343,7 @@ class _SuspendedProcess:
 
 def create_suspended_process(executable):
     """Create one exact-path executable suspended for pre-resume Job binding."""
-    if (sys.platform != "win32"
+    if (_SUSPENDED_LAUNCH_BLOCKED or sys.platform != "win32"
             or not is_fully_qualified_windows_path(executable)
             or os.path.splitext(executable)[1].lower() not in (".exe", ".com")
             or not os.path.isfile(executable)):
@@ -264,23 +351,36 @@ def create_suspended_process(executable):
     info = _ProcessInformation()
     startup = _StartupInfo()
     startup.cb = ctypes.sizeof(startup)
-    command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline([executable]))
+    pin = None
+    created = False
     try:
+        # Lazy imports avoid the ProcessError/process-tree module cycle.
+        from .windows_executable import pinned_executable
+        environment = _suspended_environment_block()
+        context = pinned_executable(executable, allow_com=True)
+        pinned = context.__enter__()
+        pin = context
+        command_line = ctypes.create_unicode_buffer(subprocess.list2cmdline([pinned]))
         created = _kernel32().CreateProcessW(
-            executable, command_line, None, None, False, 0x00000004,
-            None, None, ctypes.byref(startup), ctypes.byref(info))
+            pinned, command_line, None, None, False, 0x00000004 | 0x00000400,
+            environment, ntpath.dirname(pinned), ctypes.byref(startup), ctypes.byref(info))
         if not created:
             return None
-        try:
-            return _SuspendedProcess(info)
-        except Exception:
-            kernel32 = _kernel32()
-            kernel32.TerminateProcess(info.hProcess, 1)
-            kernel32.CloseHandle(info.hThread)
-            kernel32.CloseHandle(info.hProcess)
-            return None
+        proc = _SuspendedProcess(info)
+        proc._executable_pin = pin
+        pin = None
+        return proc
     except Exception:
+        if (created or info.hProcess or info.hThread) and not _discard_suspended_creation(info):
+            _retain_suspended_creation((info, pin))
+            pin = None
         return None
+    finally:
+        if pin is not None:
+            try:
+                pin.__exit__(None, None, None)
+            except Exception:
+                _retain_suspended_creation((info, pin))
 
 
 def close_job(job):
@@ -308,7 +408,9 @@ def resume_suspended_process(proc):
         previous_count = int(_kernel32().ResumeThread(thread_handle))
         if previous_count != 1:
             return False
-        return proc._close_handle("_thread_handle")
+        if not proc._close_handle("_thread_handle"):
+            return False
+        return _release_suspended_pin(proc)
     except Exception:
         return False
 

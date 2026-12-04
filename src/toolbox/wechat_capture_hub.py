@@ -248,13 +248,15 @@ class WechatCaptureHub:
                             stream.close()
                         except Exception:
                             pass
+                    stopped = False
                     try:
-                        self._process.wait(timeout=3)
+                        stopped = type(self._process.wait(timeout=3)) is int
                     except Exception:
                         pass
                     self._reject(client, blocked=True)
                     self._clients.clear()
-                    self._process = None
+                    if stopped:
+                        self._process = None
                     self._reading = self._video = self._stopping = self._finishing = False
                     return
             try:
@@ -362,42 +364,54 @@ class WechatCaptureHub:
                 except (ValueError, UnicodeError, RecursionError, KeyError, TypeError):
                     malformed = True
                     self.stop()
+            clean = bool(terminal and not malformed)
             with self._lock:
-                clean = bool(terminal and not malformed)
+                # Do not join another subscriber while final process exit is
+                # being checked. stop() may still revoke candidate publication.
+                self._state = 'restoring'
+        except Exception:
+            clean = False
+            with self._lock:
+                self._blocked = True
+        finally:
+            # Close our pipe only. Never kill a child which may still own a lease.
+            stopped, pipes_closed, exit_code = False, True, None
+            for stream in (process.stdin, process.stdout):
+                try:
+                    stream.close()
+                except Exception:
+                    pipes_closed = False
+            try:
+                exit_code = process.wait(timeout=3)
+                stopped = type(exit_code) is int
+            except Exception:
+                pass
+            with self._lock:
+                clean = (clean and stopped and pipes_closed
+                         and exit_code == int(terminal['state'] == 'error'))
+                self._blocked = not clean
                 if clean:
                     if (terminal['state'] == 'succeeded'
                             and self._stopping and not self._finishing):
-                        # A hard stop can arrive after the final record but
-                        # before EOF. Restoration is still attested; session
-                        # publication is no longer authorized by this round.
+                        # Restoration is attested, but a hard stop still
+                        # revokes publication until final exit is confirmed.
                         terminal.pop('url', None)
                         terminal['state'] = 'cancelled'
                     self._diagnostics = dict(terminal['diagnostics'])
                     self._reading_diagnostics = dict(terminal['reading_diagnostics'])
                     for client in tuple(self._clients):
                         self._deliver(client, terminal)
-                self._blocked = not clean
-        except Exception:
-            with self._lock:
-                self._blocked = True
-        finally:
-            # Close our pipe only. Never kill a child which may still own a lease.
-            for stream in (process.stdin, process.stdout):
-                try:
-                    stream.close()
-                except Exception:
-                    pass
-            try:
-                process.wait(timeout=3)
-            except (subprocess.TimeoutExpired, OSError):
-                pass
-            with self._lock:
+                else:
+                    for client in tuple(self._clients):
+                        self._deliver(client, {'state': 'restoring', 'cleanup_failed': True})
                 for client in self._clients:
                     client.finish(clean)
                 self._clients.clear()
-                self._process = None
+                # An unconfirmed process remains owned by this blocked hub.
+                # A later round must never replace the only retained handle.
+                self._process = None if stopped and pipes_closed else process
                 self._reading = self._video = self._stopping = self._finishing = False
-                self._state = 'starting'
+                self._state = 'starting' if clean else 'restoring'
                 if terminal is not None:
                     terminal.clear()
 

@@ -558,9 +558,20 @@ def compress_videos(rel_paths, preset: str = "normal", resolution: str = "keep",
 def _run_compress_ffmpeg(ffmpeg_bin: str, src: Path, out: Path, quality: int,
                          ratio: int, resolution: str, clear_metadata: bool,
                          on_percent, is_cancelled) -> None:
-    from toolbox.concat_engine import media_duration
+    import math
 
-    duration = media_duration(src)
+    from toolbox.concat_engine import media_duration
+    from toolbox.media_process import run_media
+    from toolbox.subprocess_guard import ProcessError
+
+    try:
+        if is_cancelled and is_cancelled():
+            raise ToolCancelled("任务已取消")
+        duration = media_duration(src)
+    except ToolCancelled:
+        raise
+    except Exception:
+        raise RuntimeError("ffmpeg 压缩失败，请检查文件或转换组件") from None
     crf = max(16, min(35 - int(quality * 0.2) + int(ratio * 0.15), 42))
     webm = out.suffix.lower() == ".webm"
     cmd = [ffmpeg_bin, "-y", "-progress", "pipe:1", "-nostats",
@@ -582,48 +593,37 @@ def _run_compress_ffmpeg(ffmpeg_bin: str, src: Path, out: Path, quality: int,
         cmd += ["-movflags", "+faststart"]
     cmd.append(str(out))
 
-    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        encoding="utf-8", errors="ignore", creationflags=creationflags)
-    stderr_lines: list[str] = []
-
-    def drain() -> None:
-        try:
-            for line in proc.stderr:
-                stderr_lines.append(line)
-        except Exception:
-            pass
-
-    drain_thread = threading.Thread(target=drain, daemon=True)
-    drain_thread.start()
-    out_time_us = 0
     last_bucket = -1
+
+    def on_line(raw_line):
+        nonlocal last_bucket
+        key, _, value = raw_line.strip().partition("=")
+        if (key != "out_time_us" or not 0 < len(value) <= 20
+                or not value.isascii() or not value.isdecimal()):
+            return
+        if duration > 0 and math.isfinite(duration) and on_percent:
+            pct = min(int(value) / 1_000_000.0 / duration, 0.999)
+            bucket = int(pct * 100)
+            if bucket != last_bucket:
+                last_bucket = bucket
+                on_percent(pct)
+
     try:
-        for raw_line in proc.stdout:
-            line = raw_line.strip()
-            if line.startswith("out_time_us="):
-                try:
-                    out_time_us = int(line.split("=", 1)[1])
-                except ValueError:
-                    continue
-                if duration > 0 and on_percent:
-                    pct = min(out_time_us / 1_000_000.0 / duration, 0.999)
-                    bucket = int(pct * 100)
-                    if bucket != last_bucket:
-                        last_bucket = bucket
-                        on_percent(pct)
-            elif line.startswith("progress="):
-                if is_cancelled and is_cancelled():
-                    proc.kill()
-                    proc.wait(timeout=5)
-                    raise ToolCancelled("任务已取消")
-        code = proc.wait()
-    finally:
-        drain_thread.join(timeout=2)
-    if code != 0 or not out.is_file() or out.stat().st_size == 0:
-        detail = "".join(stderr_lines).strip()[-300:]
-        raise RuntimeError(detail or "ffmpeg 压缩失败")
+        # The shared boundary pins the selected tool, restricts input protocols
+        # and owns the suspended child's Job, quiet cancellation and cleanup.
+        run_media(cmd, timeout=86400, text=True, encoding="utf-8",
+                  errors="replace", check=True, cancel=is_cancelled,
+                  on_stdout=on_line, max_output_bytes=8 * 1024 * 1024)
+        if not out.is_file() or out.stat().st_size == 0:
+            raise RuntimeError("ffmpeg 压缩失败，请检查文件或转换组件")
+    except ToolCancelled:
+        raise
+    except ProcessError as exc:
+        if exc.reason == "cancelled":
+            raise ToolCancelled("任务已取消") from None
+        raise RuntimeError("ffmpeg 压缩失败，请检查文件或转换组件") from None
+    except Exception:
+        raise RuntimeError("ffmpeg 压缩失败，请检查文件或转换组件") from None
 
 
 def _compressed_output(src: Path) -> Path:

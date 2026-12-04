@@ -19,7 +19,12 @@ import subprocess
 import threading
 import time
 
-from .process_tree import assign_job, create_kill_job, terminate_job
+from .process_tree import (assign_job, close_job, create_kill_job,
+                           terminate_job_preserving_handle)
+
+
+_BLOCKED = threading.Event()
+_RETAINED = []
 
 
 class ProcessError(RuntimeError):
@@ -117,6 +122,8 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, stdin_file=None, captur
     seeking or closing the caller's stream. The caller owns native access rights
     and file identity protection; a Python read-only wrapper does not prove them.
     """
+    if _BLOCKED.is_set():
+        raise ProcessError("cleanup")
     if (not isinstance(cmd, (list, tuple)) or not cmd or len(cmd) > 512
             or isinstance(timeout, bool) or not isinstance(timeout, (int, float))
             or not math.isfinite(timeout) or not 0 < timeout <= 86400
@@ -165,8 +172,27 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, stdin_file=None, captur
     pending = {"stdout": "", "stderr": ""}
     decoders = {key: codecs.getincrementaldecoder(encoding)(errors=errors) for key in buffers}
     total = 0
-    succeeded = False
+    tree_stopped = False
     cleanup_ok = True
+
+    def stop_owned_tree():
+        nonlocal tree_stopped
+        if tree_stopped:
+            return True
+        try:
+            if job is not None:
+                tree_stopped = bool(terminate_job_preserving_handle(job))
+            elif proc is not None and os.name != "nt":
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                tree_stopped = True
+            else:
+                tree_stopped = True
+        except Exception:
+            return False
+        return tree_stopped
 
     def read_pipe(pipe, name):
         try:
@@ -249,6 +275,10 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, stdin_file=None, captur
                 raise ProcessError("timeout")
             if failures:
                 raise ProcessError(failures[0])
+            # A grandchild may retain inherited stdout/stderr after the direct
+            # child has exited. End our tree now, before waiting for pipe EOF.
+            if proc.poll() is not None and not stop_owned_tree():
+                raise ProcessError("cleanup")
             try:
                 name, block = chunks.get(timeout=min(0.05, max(0.001, deadline - time.monotonic())))
             except queue.Empty:
@@ -268,18 +298,9 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, stdin_file=None, captur
             raise ProcessError("timeout") from None
         if check and returncode:
             raise ProcessError("exit")
-        succeeded = True
     finally:
         stopped.set()
-        if job is not None:
-            cleanup_ok = terminate_job(job)
-        elif proc is not None and os.name != "nt":
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                cleanup_ok = False
+        cleanup_ok = stop_owned_tree()
         if proc is not None:
             try:
                 if proc.poll() is None:
@@ -299,8 +320,20 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, stdin_file=None, captur
                         pipe.close()
                     except Exception:
                         cleanup_ok = False
-        if succeeded and not cleanup_ok:
-            raise ProcessError("cleanup")
+        # Close also attempts KILL_ON_JOB_CLOSE when explicit termination failed.
+        # Only a confirmed close releases ownership; otherwise retain the handle.
+        if job is not None:
+            try:
+                if close_job(job):
+                    job = None
+                else:
+                    cleanup_ok = False
+            except Exception:
+                cleanup_ok = False
+        if not cleanup_ok:
+            _RETAINED.append((job, proc, tuple(threads)))
+            _BLOCKED.set()
+            raise ProcessError("cleanup") from None
     output = {name: (bytes(data).decode(encoding, errors) if text else bytes(data))
               for name, data in buffers.items()}
     return subprocess.CompletedProcess([], returncode, output["stdout"], output["stderr"])

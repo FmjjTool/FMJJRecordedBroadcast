@@ -8,7 +8,6 @@ remain part of the user's existing local-software trust decision.
 """
 from __future__ import annotations
 
-import ctypes
 import math
 import os
 from pathlib import Path
@@ -19,53 +18,13 @@ from contextlib import contextmanager
 
 from .media_runtime import (media_process_environment, verify_media_executable,
                             verify_media_preview_executable)
-from .process_tree import assign_job, create_kill_job, terminate_job
-from .recording_cover_storage import (WindowsDirectoryGuard, _UnicodeString,
-    _ObjectAttributes, _IoStatusBlock)
+from .process_tree import (assign_job, close_job, create_kill_job,
+                           terminate_job_preserving_handle)
 from .subprocess_guard import ProcessError, _resume_windows
+from .windows_executable import WindowsExecutablePin as _ExecutablePin
 
 _BLOCKED = threading.Event()
 _RETAINED = []
-
-
-class _ExecutablePin:
-    def __init__(self, executable):
-        self.directory = WindowsDirectoryGuard(str(Path(executable).parent))
-        self.handle = None
-        if not self.directory.open():
-            raise ProcessError('start')
-        try:
-            name = Path(executable).name
-            encoded = name.encode('utf-16-le')
-            buffer = ctypes.create_unicode_buffer(name)
-            string = _UnicodeString(len(encoded), len(encoded) + 2,
-                                    ctypes.cast(buffer, ctypes.c_void_p))
-            attributes = _ObjectAttributes(ctypes.sizeof(_ObjectAttributes),
-                self.directory._handles[-1], ctypes.pointer(string), 0x40, None, None)
-            status_block, handle = _IoStatusBlock(), ctypes.c_void_p()
-            api = self.directory._api
-            # FILE_OPEN, read-only sharing: no write, delete or reparse traversal.
-            status = api._nt_create(ctypes.byref(handle), 0x80000000 | 0x100080,
-                ctypes.byref(attributes), ctypes.byref(status_block), None, 0x80,
-                1, 1, 0x40 | 0x20 | 0x200000, None, 0)
-            if status < 0 or not handle.value:
-                raise ProcessError('start')
-            self.handle = handle.value
-            if api.attributes(self.handle) & (0x400 | 0x10):
-                raise ProcessError('start')
-        except Exception:
-            self.close()
-            raise ProcessError('start') from None
-
-    def close(self):
-        ok = True
-        if self.handle is not None:
-            try:
-                self.directory._api.close(self.handle)
-                self.handle = None
-            except Exception:
-                ok = False
-        return self.directory.close() and ok
 
 
 @contextmanager
@@ -84,23 +43,33 @@ def pinned_media_executable(executable, *, probe=False):
         if not isinstance(raw, str) or not Path(raw).is_absolute():
             raise ValueError
         pin = _ExecutablePin(raw)
+    except ProcessError:
+        raise
     except Exception:
         raise ProcessError('start') from None
+    retain = False
     try:
         try:
             verified = verify_media_executable(raw, probe=probe)
         except Exception:
             raise ProcessError('start') from None
         yield verified
-    finally:
-        try:
-            closed = pin.close()
-        except Exception:
-            closed = False
-        if not closed:
+    except ProcessError as error:
+        if error.reason == 'cleanup':
+            retain = True
             _BLOCKED.set()
             _RETAINED.append(pin)
-            raise ProcessError('cleanup') from None
+        raise
+    finally:
+        if not retain:
+            try:
+                closed = pin.close()
+            except Exception:
+                closed = False
+            if not closed:
+                _BLOCKED.set()
+                _RETAINED.append(pin)
+                raise ProcessError('cleanup') from None
 
 
 class OwnedMediaProcess:
@@ -136,6 +105,7 @@ class OwnedMediaProcess:
         self._close_lock = threading.RLock()
         self._finished = threading.Event()
         self._proc = self._job = self._pin = None
+        self._job_cleanup_attempted = False
         self._drainer = self._watcher = None
         self._failure = ''
         self._cleanup_ok = True
@@ -166,7 +136,8 @@ class OwnedMediaProcess:
             self._watcher.start()
         except Exception as error:
             self.terminate()
-            self.close()
+            if not self.close():
+                raise ProcessError('cleanup') from None
             if isinstance(error, ProcessError):
                 raise
             raise ProcessError('start') from None
@@ -192,9 +163,25 @@ class OwnedMediaProcess:
 
     def _terminate_tree(self):
         with self._lock:
-            job, self._job = self._job, None
-            if job is not None and not terminate_job(job):
-                self._cleanup_ok = False
+            if self._job is not None and not self._job_cleanup_attempted:
+                # Consume native cleanup once. A failed close retains the
+                # handle value without retrying a potentially stale number.
+                self._job_cleanup_attempted = True
+                try:
+                    terminated = terminate_job_preserving_handle(self._job)
+                except Exception:
+                    terminated = False
+                try:
+                    closed = close_job(self._job)
+                except Exception:
+                    closed = False
+                if closed:
+                    self._job = None
+                if not terminated or not closed:
+                    self._cleanup_ok = False
+                    _BLOCKED.set()
+                    if self not in _RETAINED:
+                        _RETAINED.append(self)
             # A failed assignment still leaves our own suspended child to reap.
             if self._proc is not None and self._proc.poll() is None:
                 try:
@@ -248,10 +235,10 @@ class OwnedMediaProcess:
             self._drainer.join(3)
             if self._drainer.is_alive():
                 self._cleanup_ok = False
-        if self._failure:
-            raise ProcessError(self._failure)
         if not self._cleanup_ok:
             raise ProcessError('cleanup')
+        if self._failure:
+            raise ProcessError(self._failure)
         return code
 
     def close(self):

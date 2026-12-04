@@ -404,18 +404,16 @@ class WechatVideoController:
                     elif sent_command is None:
                         self._set(state)
             with self._lock:
-                self._busy = False
                 if not terminal:
                     self._cleanup_failed = self._recovery_required = True
                     self._set('error', '捕获进程意外结束，无法确认还原；请检查系统代理与临时视频证书'
                               if self._proxy_enabled else '捕获进程意外结束，无法确认缓存监听已停止')
                 else:
-                    self._cleanup_ok, self._cleanup_failed = True, False
-                    self._set('error' if malformed else terminal['state'],
-                              _ERRORS.get(terminal.get('code')) if not malformed else None)
+                    # The final record is only a candidate until process exit
+                    # and our pipes have also been confirmed below.
+                    self._set('restoring')
         except Exception:
             with self._lock:
-                self._busy = False
                 if process is not None:
                     self._cleanup_ok = False
                     self._cleanup_failed = self._recovery_required = True
@@ -423,15 +421,43 @@ class WechatVideoController:
                                    else '捕获中断，无法确认缓存监听已停止')
                           if process else '无法启动视频捕获进程')
         finally:
+            stopped, pipes_closed, exit_code = process is None, True, None
             if process is not None:
                 try:
                     process.stdin.close()  # EOF asks the independent child to restore.
-                    process.wait(timeout=3)
-                    process.stdout.close()
+                except Exception:
+                    pipes_closed = False
+                try:
+                    exit_code = process.wait(timeout=3)
+                    stopped = type(exit_code) is int
                 except Exception:
                     pass  # Never terminate a worker which may still own a lease.
+                try:
+                    process.stdout.close()
+                except Exception:
+                    pipes_closed = False
             with self._lock:
-                self._process = None
+                self._busy = False
+                if stopped and pipes_closed:
+                    self._process = None
+                    if process is not None:
+                        clean = (terminal is not None and not malformed
+                                 and exit_code == int(terminal['state'] == 'error'))
+                        self._cleanup_ok = clean
+                        self._cleanup_failed = self._recovery_required = not clean
+                        if clean:
+                            self._set(terminal['state'], _ERRORS.get(terminal.get('code')))
+                        else:
+                            self._set('error', '捕获终态未通过校验，请检查系统网络设置' if self._proxy_enabled
+                                      else '捕获终态未通过校验，无法开始新一轮缓存监听')
+                else:
+                    # Keep ownership and reject another capture round until
+                    # process exit is known; the worker may own a proxy lease.
+                    self._process = process
+                    self._cleanup_ok = False
+                    self._cleanup_failed = self._recovery_required = True
+                    self._set('error', '捕获进程停止未确认，请检查系统网络设置' if self._proxy_enabled
+                              else '捕获进程停止未确认，无法开始新一轮缓存监听')
 
     @staticmethod
     def output_dir():
