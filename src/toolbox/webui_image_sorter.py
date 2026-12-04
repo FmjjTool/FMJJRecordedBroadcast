@@ -35,6 +35,13 @@ def metadata(ref, *, is_cancelled=None):
     return workflow.read_media(ref, details=True, is_cancelled=is_cancelled)
 
 
+def create_playback_manager():
+    """Create one server-owned playback lifecycle; no module-global pool."""
+    from .image_sorter_playback import PlaybackManager
+    return PlaybackManager()
+
+
+
 def plan(payload, **kwargs):
     return workflow.plan(payload, **kwargs)
 
