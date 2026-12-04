@@ -11,7 +11,7 @@ verify(platform, cookie) 是同一套判定，但用传入的 Cookie 串（Cooki
 捕获过程中即时校验用，不落盘）。
 
 probe_details / verify_details 为管理状态补充固定失败原因；QQ 音乐、酷我、
-5sing 在无法确认时细分原因，其它平台沿用旧验证结果并附固定回退原因。
+5sing、网易云两槽在无法确认时细分原因，其它平台沿用旧验证结果并附固定回退原因。
 """
 
 from __future__ import annotations
@@ -43,7 +43,8 @@ def probe(platform: str) -> dict:
 
     # whoami 仅服务于 Cookie 管理弹窗的"状态展示/验证"——读已存储 Cookie，
     # 不受总开关限制（总开关只控制采集功能是否用 Cookie）
-    if platform in ("douyin", "5sing", "qqgroup", "kuwo", "qq"):
+    if platform in ("douyin", "5sing", "qqgroup", "kuwo", "qq",
+                    "netease", "netease_playlist"):
         try:
             stored = auth.load_cookies()
             if type(stored) is not dict:
@@ -52,10 +53,7 @@ def probe(platform: str) -> dict:
         except Exception:
             return {"ok": None, "username": ""}
         return verify(platform, cookie)
-    if platform == "netease":
-        cookie = (auth.get_netease_cookie_stored() or "").strip()
-    else:
-        cookie = (auth.load_cookies().get(platform, "") or "").strip()
+    cookie = (auth.load_cookies().get(platform, "") or "").strip()
     return verify(platform, cookie)
 
 
@@ -74,6 +72,11 @@ def verify(platform: str, cookie: str) -> dict:
         return _kuwo(cookie)
     if platform == "qq":
         return _qq(cookie)
+    if platform in ("netease", "netease_playlist"):
+        try:
+            return _netease(cookie)
+        except Exception:
+            return {"ok": None, "username": ""}
     cookie = (cookie or "").strip()
     if not cookie:
         return {"ok": False, "username": ""}
@@ -90,7 +93,7 @@ def probe_details(platform: str) -> dict:
     """Manager diagnostics; probe() keeps its legacy result contract."""
     if type(platform) is not str:
         return {"ok": None, "username": "", "reason": "invalid_input"}
-    if platform in ("5sing", "kuwo", "qq"):
+    if platform in ("5sing", "kuwo", "qq", "netease", "netease_playlist"):
         try:
             import auth
 
@@ -115,12 +118,13 @@ def verify_details(platform: str, cookie: str) -> dict:
     """Opt-in fixed reasons; never return remote errors or persist candidates."""
     if type(platform) is not str:
         return {"ok": None, "username": "", "reason": "invalid_input"}
-    if platform in ("5sing", "kuwo", "qq"):
+    if platform in ("5sing", "kuwo", "qq", "netease", "netease_playlist"):
         try:
             from multi_downloader import UA_PC
             from platforms.login_probe import verify_login
 
-            return verify_login(platform, cookie, user_agent=UA_PC, with_reason=True)
+            provider = "netease" if platform == "netease_playlist" else platform
+            return verify_login(provider, cookie, user_agent=UA_PC, with_reason=True)
         except Exception:
             return {"ok": None, "username": "", "reason": "unknown"}
     try:
@@ -268,7 +272,9 @@ def _weibo(cookie: str) -> dict:
 
 
 def _netease(cookie: str) -> dict:
-    return netease_identity(cookie)
+    from platforms.login_probe import verify_login
+
+    return verify_login('netease', cookie, user_agent=_headers(cookie)['User-Agent'])
 
 
 def netease_identity(cookie: str, *, transport=None) -> dict:

@@ -11,7 +11,7 @@ from typing import Optional
 from urllib.parse import urlparse, parse_qs
 
 from .base import PlatformBase, VideoInfo, now_str
-from .page_http import fetch_html
+from .page_http import PageHTTPError, fetch_html
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
@@ -285,8 +285,14 @@ class XiaohongshuParser(PlatformBase):
                 ))
             return result
 
-        # 一级：游客
-        result = _extract(_fetch(url))
+        # 一级：游客。游客请求本身也可能被拒绝或暂时失败；这不应
+        # 跳过既有的统一管理态回退（与单笔记 parse 的顺序一致）。
+        last_error = None
+        try:
+            result = _extract(_fetch(url))
+        except Exception as exc:
+            last_error = exc
+            result = []
         if result:
             return result
         # 二级：Cookie（游客态 notes 为空壳）
@@ -296,6 +302,9 @@ class XiaohongshuParser(PlatformBase):
                 result = _extract(_fetch(url, cookie=ck))
                 if result:
                     return result
-            except Exception:
-                pass
-        raise RuntimeError("小红书主页作品需要登录：请在「Cookie 管理」中登录小红书后重试")
+            except Exception as exc:
+                last_error = exc
+        if isinstance(last_error, PageHTTPError):
+            # 仅透传受控传输的固定本地原因，不展示任意远端异常。
+            raise last_error from None
+        raise RuntimeError("小红书主页未返回可确认的作品数据，请稍后重试")

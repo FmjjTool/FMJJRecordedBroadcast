@@ -31,6 +31,7 @@ _ROUTES = {
     'qqgroup': ('qun.qq.com', '/cgi-bin/qun_mgr/get_group_list', 'https://qun.qq.com/member.html'),
     'kuwo': ('www.kuwo.cn', '/api/www/user/account/info?httpsStatus=1', 'https://www.kuwo.cn/'),
     'qq': ('c.y.qq.com', '/rsc/fcgi-bin/fcg_get_profile_homepage.fcg', 'https://y.qq.com/'),
+    'netease': ('music.163.com', '/api/nuser/account/get', 'https://music.163.com/'),
 }
 
 
@@ -166,6 +167,10 @@ def _qq_hash(key):
 def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
     host, path, referer = _ROUTES[provider]
     form = None
+    if provider == 'netease':
+        # Retain the existing legacy self request; this is not the website's
+        # newer encrypted weapi protocol or a caller-supplied profile lookup.
+        form = b''
     if provider == 'qqgroup':
         bkn, _name = _qqgroup_cookie(cookie)
         form = ('bkn=' + bkn + '&gc=&st=0&end=20&sort=0').encode('ascii')
@@ -201,13 +206,13 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
         connection._download_socket = connection.sock
         connection._download_socket.settimeout(min(5.0, max(.01, budget.deadline - time.monotonic())))
         wire._watch_transfer(connection, budget.stopped, budget.deadline)
-        connection.putrequest('POST' if provider == 'qqgroup' else 'GET', path,
+        connection.putrequest('POST' if form is not None else 'GET', path,
                               skip_accept_encoding=True)
         headers = {'User-Agent': user_agent, 'Accept': 'application/json',
                    'Referer': referer, 'Cookie': cookie,
                    'Accept-Encoding': 'identity', 'Connection': 'close'}
-        if provider == 'qqgroup':
-            headers.update({'Origin': 'https://qun.qq.com',
+        if form is not None:
+            headers.update({'Origin': 'https://' + host,
                             'Content-Type': 'application/x-www-form-urlencoded',
                             'Content-Length': str(len(form))})
         if provider == 'kuwo':
@@ -216,12 +221,14 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
             budget.check()
             connection.putheader(key, value)
         budget.check()
-        if provider == 'qqgroup':
+        if form is not None:
             connection.endheaders(form)
         else:
             connection.endheaders()
         raw = connection.getresponse()
         budget.check()
+        if provider == 'netease':
+            phase = 'response'
         pairs = raw.getheaders()
         phase = 'response'
         if (len(pairs) > 64 or sum(len(k) + len(v) + 4 for k, v in pairs) > 16384
@@ -242,7 +249,7 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
             # decode anything, or accept this label for any other provider.
             response_raw = _FivesingPlainResponse(raw, pairs)
         response = wire.DownloadResponse(connection, response_raw, budget.stopped, budget.deadline)
-        if provider in ('5sing', 'qqgroup', 'kuwo', 'qq') and (type(response.status_code) is not int
+        if provider in ('5sing', 'qqgroup', 'kuwo', 'qq', 'netease') and (type(response.status_code) is not int
                                                 or 'content-range' in response.headers):
             raise _ProbeError('Invalid login response status')
         if response.status_code == 401:
@@ -283,7 +290,7 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
                           reason='network' if phase == 'network' else
                           'response_incompatible') from None
     finally:
-        if provider in ('5sing', 'qqgroup', 'kuwo', 'qq'):
+        if provider in ('5sing', 'qqgroup', 'kuwo', 'qq', 'netease'):
             failed = False
             try:
                 stopped = getattr(connection, '_download_watch_stop', None)
@@ -565,6 +572,36 @@ def _qq_profile(payload, uid):
     return {'ok': True, 'username': name.strip()}
 
 
+def _netease_profile(payload):
+    # Preserve legacy successful profile shapes within stricter wire bounds.
+    # Business identity and the website's encrypted self flow remain separate.
+    code = payload.get('code')
+    if type(code) is not int:
+        raise _ProbeError('Invalid login response code')
+    if code in (301, 302, 401):
+        return {'ok': False, 'username': ''}
+    if code == 429:
+        raise _ProbeError('Login response restricted', reason='platform_restricted')
+    profile = payload.get('profile')
+    if code != 200 or type(profile) is not dict:
+        raise _ProbeError('Invalid login profile structure')
+    uid = _qq_uid(profile.get('userId'))
+    account = payload.get('account')
+    if account is not None:
+        if type(account) is not dict:
+            raise _ProbeError('Invalid login profile structure')
+        if _qq_uid(account.get('id')) != uid:
+            raise _ProbeError('Inconsistent login profile identity', reason='identity_mismatch')
+    name = profile.get('nickname', '')
+    if type(name) is not str or len(name) > 160:
+        name = ''
+    name = ''.join(ch for ch in name if ord(ch) >= 32)
+    if any(127 <= ord(ch) <= 159 or 0xD800 <= ord(ch) <= 0xDFFF
+           or ch in '\u2028\u2029' for ch in name):
+        name = ''
+    return {'ok': True, 'username': name}
+
+
 def _profile(provider, payload):
     field = 'code' if provider == 'bilibili' else 'result'
     code = payload.get(field)
@@ -612,12 +649,12 @@ def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
             or (cancelled is not None and not callable(cancelled))):
         return unknown('invalid_input' if type(provider) is not str or provider in _ROUTES
                        else 'unsupported')
-    if provider in ('5sing', 'qqgroup', 'kuwo', 'qq'):
+    if provider in ('5sing', 'qqgroup', 'kuwo', 'qq', 'netease'):
         if ((cookie and not cookie.strip()) or any(ord(ch) > 126 for ch in cookie)):
             return unknown('invalid_input')
     else:
         cookie = cookie.strip()
-    if with_reason or provider in ('qqgroup', 'qq'):
+    if with_reason or provider in ('qqgroup', 'qq', 'netease'):
         if timeout is not None and (type(timeout) not in (int, float)
                                     or not 0 < timeout <= 30 or not math.isfinite(timeout)):
             return unknown('invalid_input')
@@ -647,7 +684,7 @@ def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
         except Exception:
             return unknown('unknown')
     budget = _Budget(cancelled)
-    if (with_reason or provider in ('qqgroup', 'qq')) and timeout is not None:
+    if (with_reason or provider in ('qqgroup', 'qq', 'netease')) and timeout is not None:
         budget.deadline = min(budget.deadline, time.monotonic() + timeout)
     if with_reason:
         wait_until = min(budget.deadline, time.monotonic() + 1.0)
@@ -677,6 +714,8 @@ def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
             result = _kuwo_profile(payload)
         elif provider == 'qq':
             result = _qq_profile(payload, qq_uid)
+        elif provider == 'netease':
+            result = _netease_profile(payload)
         else:
             result = (_weibo_profile(payload, cookie, user_agent, budget)
                       if provider == 'weibo' else _profile(provider, payload))
