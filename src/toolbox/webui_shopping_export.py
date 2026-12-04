@@ -9,7 +9,6 @@ created below the job workspace, then published atomically as one attachment.
 
 from __future__ import annotations
 
-import io
 import json
 import math
 import os
@@ -18,7 +17,6 @@ import secrets
 import stat
 import threading
 import time
-import warnings
 from collections import OrderedDict
 from dataclasses import dataclass, fields
 from pathlib import Path
@@ -45,7 +43,7 @@ class _Snapshot:
     platform: str
     count: int
     models: bytes
-    images: tuple[tuple[int, bytes, str], ...]
+    images: tuple[tuple[int, bytes], ...]
     size: int
 
 
@@ -69,59 +67,25 @@ def _plain_chain(path: Path):
         _regular(part)
 
 
-def _local_image(model, root: Path | None, remaining: int):
-    """Freeze a validated local picture now, never reopen user paths at export."""
-    if root is None or not model.local_dir or not model.image_file:
+def _local_image(model, root: Path | None, remaining: int, *, pictures=None,
+                 is_cancelled=None):
+    """Freeze a pinned local picture as worker-generated PNG, entirely in memory."""
+    from platforms.shopping_workbook_images import (ShoppingWorkbookImages,
+        ShoppingWorkbookError, local_image_path)
+
+    if root is None:
         return None
-    root = Path(root)
-    directory, name = Path(model.local_dir), str(model.image_file)
-    if (not name or Path(name).name != name or "/" in name or "\\" in name
-            or any(char in name for char in '<>:"|?*')
-            or any(ord(char) < 32 for char in name)
-            or ".." in directory.parts):
+    path = local_image_path(model, root)
+    if path is None:
         return None
-    path = directory / name
+    if pictures is None:
+        pictures = ShoppingWorkbookImages(lambda: _cancel(is_cancelled))
     try:
-        path.relative_to(root)
-        _plain_chain(root)
-        _plain_chain(path)
-        before = _regular(path)
-        if not stat.S_ISREG(before.st_mode) or before.st_size <= 0:
-            return None
-        if before.st_size > remaining:
-            raise ShoppingExportError("本次商品信息及主图超过 16 MB，无法导出，请减少本次解析数量")
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        with os.fdopen(os.open(path, flags), "rb") as stream:
-            opened = os.fstat(stream.fileno())
-            if (not stat.S_ISREG(opened.st_mode)
-                    or (opened.st_dev, opened.st_ino, opened.st_size)
-                    != (before.st_dev, before.st_ino, before.st_size)):
-                return None
-            raw = stream.read(remaining + 1)
-            after = os.fstat(stream.fileno())
-        _plain_chain(path)
-        if len(raw) > remaining:
-            raise ShoppingExportError("本次商品信息及主图超过 16 MB，无法导出，请减少本次解析数量")
-        if ((after.st_size, after.st_mtime_ns) != (opened.st_size, opened.st_mtime_ns)
-                or len(raw) != before.st_size):
-            return None
-        from PIL import Image
-        with warnings.catch_warnings():
-            warnings.simplefilter("error", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(raw)) as picture:
-                if (picture.width <= 0 or picture.height <= 0
-                        or picture.width * picture.height > MAX_IMAGE_PIXELS):
-                    return None
-                suffix = {"JPEG": ".jpg", "PNG": ".png", "GIF": ".gif"}.get(picture.format)
-                if suffix is None:
-                    return None
-                picture.verify()
-        return raw, suffix
-    except ShoppingExportError:
-        raise
-    except Exception:
-        # Missing, changing, unsupported or untrusted pictures are optional.
-        return None
+        return pictures.snapshot(path, remaining=remaining)
+    except ShoppingWorkbookError:
+        if pictures.callback_failed:
+            raise
+        raise ShoppingExportError("本次商品图片资源或安全校验失败，无法导出，请减少数量后重试") from None
 
 
 def _flat_model(model, expected, budget, is_cancelled, *, numbers=(), integers=(),
@@ -192,47 +156,34 @@ def _snapshot(platform, models, root, created, is_cancelled):
     size = len(raw)
     if size > MAX_MEMORY:
         raise ShoppingExportError("本次商品信息超过 16 MB，无法导出，请减少本次解析数量")
+    from platforms.shopping_workbook_images import ShoppingWorkbookImages
+    image_budget = ShoppingWorkbookImages(lambda: _cancel(is_cancelled))
     pictures = []
     image_models = models if platform == "douyin" else models.items
     for index, model in enumerate(image_models):
         _cancel(is_cancelled)
-        picture = _local_image(model, root, MAX_MEMORY - size)
+        picture = _local_image(model, root, MAX_MEMORY - size, pictures=image_budget)
         if picture is not None:
-            data, suffix = picture
-            size += len(data)
-            pictures.append((index, data, suffix))
+            size += len(picture)
+            pictures.append((index, picture))
     return _Snapshot(created, platform, count, raw, tuple(pictures), size)
 
 
-def _finish_workbook(path: Path, snapshot: _Snapshot, output):
-    """Keep desktop columns/styles/images and force every string to literal text."""
-    from openpyxl import load_workbook
-
-    workbook = load_workbook(path, data_only=False, keep_links=False)
-    try:
-        for sheet in workbook.worksheets:
+def _finish_workbook(workbook, snapshot: _Snapshot, output):
+    """Prepare the same in-memory workbook before its sole bounded save."""
+    for sheet in workbook.worksheets:
+        output.checkpoint()
+        for row in sheet.iter_rows():
             output.checkpoint()
-            for row in sheet.iter_rows():
-                output.checkpoint()
-                for cell in row:
-                    if isinstance(cell.value, str):
-                        cell.data_type = "s"
-                        cell.hyperlink = None
-        metadata = workbook.create_sheet("_export_meta")
-        metadata.append(["schema_version", 1])
-        metadata.append(["platform", snapshot.platform])
-        metadata.append(["count", snapshot.count])
-        metadata.sheet_state = "hidden"
-        from toolbox.export_output import save_workbook
-        temporary = path.with_name("." + secrets.token_hex(12) + ".xlsx")
-        try:
-            with output.open(temporary, max_bytes=MAX_OUTPUT_BYTES) as stream:
-                save_workbook(workbook, stream, output.checkpoint)
-            output.replace(temporary, path)
-        finally:
-            output.remove_owned(temporary)
-    finally:
-        workbook.close()
+            for cell in row:
+                if isinstance(cell.value, str):
+                    cell.data_type = "s"
+                    cell.hyperlink = None
+    metadata = workbook.create_sheet("_export_meta")
+    metadata.append(["schema_version", 1])
+    metadata.append(["platform", snapshot.platform])
+    metadata.append(["count", snapshot.count])
+    metadata.sheet_state = "hidden"
 
 
 class ShoppingExports:
@@ -262,6 +213,16 @@ class ShoppingExports:
               on_progress=None):
         from toolbox import webui_shopping
 
+        callback_failed = False
+        original_cancel = is_cancelled
+        if original_cancel is not None:
+            def is_cancelled():
+                nonlocal callback_failed
+                try:
+                    return original_cancel()
+                except BaseException:
+                    callback_failed = True
+                    raise
         _cancel(is_cancelled)
         captured = []
         message = "该平台暂不支持本次结果导出"
@@ -273,8 +234,12 @@ class ShoppingExports:
             except InterruptedError:
                 raise
             except ShoppingExportError as error:
+                if callback_failed:
+                    raise
                 message = str(error)
             except Exception:
+                if callback_failed:
+                    raise
                 message = "本次商品信息暂不能导出，请重新解析后重试"
 
         result = webui_shopping.parse(payload, on_log=on_log, is_cancelled=is_cancelled,
@@ -308,6 +273,24 @@ class ShoppingExports:
                open_output=None, checkpoint=None):
         from toolbox.export_output import ExportOutputs
 
+        callback_failed = False
+        original_cancel, original_check = is_cancelled, checkpoint
+        if original_cancel is not None:
+            def is_cancelled():
+                nonlocal callback_failed
+                try:
+                    return original_cancel()
+                except BaseException:
+                    callback_failed = True
+                    raise
+        if original_check is not None:
+            def checkpoint():
+                nonlocal callback_failed
+                try:
+                    return original_check()
+                except BaseException:
+                    callback_failed = True
+                    raise
         _cancel(is_cancelled)
         workspace = Path(output_dir).absolute()
         output = ExportOutputs([workspace], workspace=workspace, open_output=open_output,
@@ -332,48 +315,32 @@ class ShoppingExports:
             if on_progress:
                 on_progress("正在生成完整商品 Excel", 0.1)
             values = json.loads(snapshot.models)
-            image_dir = staging / "images"
-            if snapshot.images:
-                output.mkdir(image_dir)
+            images = dict(snapshot.images)
+            prepare = lambda workbook: _finish_workbook(workbook, snapshot, output)
             if snapshot.platform == "douyin":
                 from platforms import douyin_shop as ds
                 models = [ds.DouyinProduct(**value) for value in values]
-                for index, raw, suffix in snapshot.images:
-                    _cancel(is_cancelled)
-                    image = image_dir / f"{index}{suffix}"
-                    with output.open(image, max_bytes=MAX_MEMORY) as stream:
-                        stream.write(raw)
-                    models[index].local_dir = str(image_dir)
-                    models[index].image_file = image.name
-                _cancel(is_cancelled)
-                generated = ds.export_products_xlsx(models, target, output=output)
+                generated = ds.export_products_xlsx(models, target, output=output,
+                    images=images, prepare_workbook=prepare)
             else:
                 from platforms import bili_shop as bs
                 items = [bs.BiliShopItem(**item) for item in values.pop("items")]
                 model = bs.BiliShop(**values, items=items)
-                for index, raw, suffix in snapshot.images:
-                    _cancel(is_cancelled)
-                    image = image_dir / f"{index}{suffix}"
-                    with output.open(image, max_bytes=MAX_MEMORY) as stream:
-                        stream.write(raw)
-                    items[index].local_dir = str(image_dir)
-                    items[index].image_file = image.name
-                _cancel(is_cancelled)
-                generated = bs.export_items_xlsx(model, target, image_root=image_dir, output=output)
+                generated = bs.export_items_xlsx(model, target, output=output,
+                    images=images, prepare_workbook=prepare)
             _cancel(is_cancelled)
             if (Path(generated) != target or not stat.S_ISREG(_regular(target).st_mode)
                     or not 0 < target.stat().st_size <= MAX_OUTPUT_BYTES):
                 raise ShoppingExportError("商品 Excel 未完整生成，请重新导出")
             if on_progress:
                 on_progress("正在核对 Excel 文本与完整性", 0.75)
-            _finish_workbook(target, snapshot, output)
             _cancel(is_cancelled)
             if not 0 < _regular(target).st_size <= MAX_OUTPUT_BYTES:
                 raise ShoppingExportError("商品 Excel 内容过大，请减少本次解析数量")
             destination = workspace / f"购物解析_{_PLATFORMS[snapshot.platform]}.xlsx"
             if destination.exists() or destination.is_symlink():
                 raise ShoppingExportError("任务目录已有导出文件，请重新创建导出任务")
-            output.replace(target, destination)
+            output.replace(target, destination, overwrite=False)
             published = destination
             _cancel(is_cancelled)
             outcome = {"schema_version": 1, "count": snapshot.count,
@@ -390,6 +357,8 @@ class ShoppingExports:
                     output.remove_owned(published)
                 except OSError:
                     pass
+            if callback_failed:
+                raise
             _cancel(is_cancelled)
             if isinstance(error, (InterruptedError, ShoppingExportError)):
                 raise

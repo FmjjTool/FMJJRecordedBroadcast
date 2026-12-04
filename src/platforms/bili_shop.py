@@ -406,67 +406,82 @@ def preview_image(url: str) -> bytes:
 
 
 def export_items_xlsx(shop: BiliShop, path: Path | None = None, *,
-                      image_root: Path | None = None, output=None) -> Path:
+                      image_root: Path | None = None, output=None, images=None,
+                      prepare_workbook=None) -> Path:
     """导出商品列表 Excel（B站小店）。"""
     from openpyxl import Workbook
-    from openpyxl.drawing.image import Image as XLImage
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
+    from .shopping_workbook_images import (ShoppingWorkbookImages, local_image_path,
+                                          save)
+
+    pictures = ShoppingWorkbookImages(output.checkpoint if output is not None else None)
+    if type(shop) is not BiliShop or type(shop.items) is not list:
+        pictures.reject()
+    supplied = pictures.supplied(images, len(shop.items))
+    if (any(type(item) is not BiliShopItem for item in shop.items)
+            or (prepare_workbook is not None and not callable(prepare_workbook))):
+        pictures.reject()
 
     if path is None:
         if output is not None:
             output.reject()
         ts = datetime.now(_BEIJING).strftime("%Y%m%d_%H%M%S")
         path = shop_subdir(shop) / f"商品列表_{ts}.xlsx"
-    if output is None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    else:
-        output.mkdir(path.parent)
-
     wb = Workbook()
-    ws = wb.active
-    ws.title = "商品列表"
-    headers = ["序号", "商品标题", "价格", "商品ID", "来源", "封面链接",
-               "商品链接", "小店名", "店铺UID", "粉丝数", "采集时间", "本地封面"]
-    ws.append(headers)
-    head_font = Font(bold=True, color="FFFFFF")
-    head_fill = PatternFill("solid", fgColor="FB7299")
-    for c in range(1, len(headers) + 1):
-        cell = ws.cell(row=1, column=c)
-        cell.font = head_font
-        cell.fill = head_fill
-        cell.alignment = Alignment(horizontal="center", vertical="center")
+    try:
+        default_root, root_checked = None, False
+        ws = wb.active
+        ws.title = "商品列表"
+        headers = ["序号", "商品标题", "价格", "商品ID", "来源", "封面链接",
+                   "商品链接", "小店名", "店铺UID", "粉丝数", "采集时间", "本地封面"]
+        ws.append(headers)
+        head_font = Font(bold=True, color="FFFFFF")
+        head_fill = PatternFill("solid", fgColor="FB7299")
+        for c in range(1, len(headers) + 1):
+            cell = ws.cell(row=1, column=c)
+            cell.font = head_font
+            cell.fill = head_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center")
 
-    widths = [6, 46, 10, 16, 14, 50, 50, 24, 14, 12, 18, 20]
-    for i, w in enumerate(widths, 1):
-        ws.column_dimensions[get_column_letter(i)].width = w
+        widths = [6, 46, 10, 16, 14, 50, 50, 24, 14, 12, 18, 20]
+        for i, w in enumerate(widths, 1):
+            ws.column_dimensions[get_column_letter(i)].width = w
 
-    for idx, it in enumerate(shop.items, 1):
-        if output is not None:
-            output.checkpoint()
-        ws.append([idx, it.title, it.price_text, it.item_id, it.source,
-                   it.cover, it.card_url, shop.name, shop.mid, shop.fans,
-                   shop.parsed_at])
-        if it.local_dir and it.image_file and Path(it.image_file).name == it.image_file:
-            try:
-                from toolbox.shopping_archive import inside
-                image_path = inside(Path(it.local_dir) / it.image_file,
-                                    image_root if image_root is not None else shop_dir())
-                if image_path.is_file():
-                    image = XLImage(str(image_path))
-                    ratio = 120.0 / (image.height or 120)
+        for idx, it in enumerate(shop.items, 1):
+            pictures.checkpoint()
+            pictures.append(ws, [idx, it.title, it.price_text, it.item_id, it.source,
+                       it.cover, it.card_url, shop.name, shop.mid, shop.fans,
+                       shop.parsed_at])
+            if supplied is not None:
+                source = supplied.get(idx - 1)
+            else:
+                source = local_image_path(it)
+                if source is not None:
+                    if image_root is not None:
+                        source = local_image_path(it, image_root)
+                    else:
+                        if not root_checked:
+                            # Reading an optional cover must not create/probe-write
+                            # the configured archive root, or repeat config I/O.
+                            from toolbox.config_manager import get_export_subdir_path
+                            try:
+                                default_root = get_export_subdir_path("bili_shop")
+                            except (OSError, ValueError):
+                                default_root = None
+                            root_checked = True
+                        source = local_image_path(it, default_root) if default_root is not None else None
+            if source is not None:
+                image = pictures.image(source)
+                if image is not None:
+                    ratio = 120.0 / image.height
                     image.height = int(image.height * ratio)
                     image.width = int(image.width * ratio)
                     ws.row_dimensions[idx + 1].height = image.height
                     ws.add_image(image, f"L{idx + 1}")
-            except (OSError, ValueError):
-                pass
-    if any(item.image_file for item in shop.items):
-        ws.column_dimensions["L"].width = 20
-    if output is None:
-        wb.save(str(path))
-    else:
-        from toolbox.export_output import save_workbook
-        with output.open(path) as stream:
-            save_workbook(wb, stream, output.checkpoint)
+        if supplied or any(item.image_file for item in shop.items):
+            ws.column_dimensions["L"].width = 20
+        save(wb, path, pictures, output=output, prepare_workbook=prepare_workbook)
+    finally:
+        wb.close()
     return path

@@ -353,66 +353,66 @@ def save_products_json(products: list[DouyinProduct], path: Path | None = None) 
 
 
 def export_products_xlsx(products: list[DouyinProduct], path: Path | None = None, *,
-                         output=None) -> Path:
+                         output=None, images=None, prepare_workbook=None) -> Path:
     """导出商品列表 Excel（商品信息 sheet；本地已有主图的插入图片列）。"""
     from openpyxl import Workbook
-    from openpyxl.drawing.image import Image as XLImage
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
+    from .shopping_workbook_images import (ShoppingWorkbookImages, local_image_path,
+                                          save)
+
+    pictures = ShoppingWorkbookImages(output.checkpoint if output is not None else None)
+    if type(products) is not list:
+        pictures.reject()
+    supplied = pictures.supplied(images, len(products))
+    if (any(type(p) is not DouyinProduct for p in products)
+            or (prepare_workbook is not None and not callable(prepare_workbook))):
+        pictures.reject()
 
     if path is None:
         if output is not None:
             output.reject()
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         path = batch_dir(ts) / f"抖音商品列表_{ts}.xlsx"
-    if output is None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-    else:
-        output.mkdir(path.parent)
-
     wb = Workbook()
-    ws = wb.active
-    ws.title = "商品信息"
-    headers = ["序号", "商品标题", "价格区间", "销量", "商品ID", "店铺ID",
-               "带货达人ID", "分享来源", "商品页链接", "主图链接", "采集时间"]
-    ws.append(headers)
-    head_font = Font(bold=True, color="FFFFFF")
-    head_fill = PatternFill("solid", fgColor="C2185B")
-    for c in range(1, len(headers) + 1):
-        cell = ws.cell(row=1, column=c)
-        cell.font = head_font
-        cell.fill = head_fill
-        cell.alignment = Alignment(horizontal="center", vertical="center")
+    try:
+        ws = wb.active
+        ws.title = "商品信息"
+        headers = ["序号", "商品标题", "价格区间", "销量", "商品ID", "店铺ID",
+                   "带货达人ID", "分享来源", "商品页链接", "主图链接", "采集时间"]
+        ws.append(headers)
+        head_font = Font(bold=True, color="FFFFFF")
+        head_fill = PatternFill("solid", fgColor="C2185B")
+        for c in range(1, len(headers) + 1):
+            cell = ws.cell(row=1, column=c)
+            cell.font = head_font
+            cell.fill = head_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center")
 
-    widths = [6, 46, 18, 8, 22, 14, 16, 12, 46, 46, 18]
-    for i, w in enumerate(widths, 1):
-        ws.column_dimensions[get_column_letter(i)].width = w
+        widths = [6, 46, 18, 8, 22, 14, 16, 12, 46, 46, 18]
+        for i, w in enumerate(widths, 1):
+            ws.column_dimensions[get_column_letter(i)].width = w
 
-    for idx, p in enumerate(products, 1):
-        if output is not None:
-            output.checkpoint()
-        ws.append([idx, p.title, p.price_text, p.sales, p.product_id, p.shop_id,
-                   p.kol_id, p.enter_from, p.detail_url, p.main_image, p.parsed_at])
-        # 本地已有主图 → 插入到该行（缩放到 ~120px 高）
-        if p.local_dir and p.image_file:
-            img_path = Path(p.local_dir) / p.image_file
-            if img_path.exists():
-                try:
-                    img = XLImage(str(img_path))
-                    ratio = 120.0 / (img.height or 120)
-                    img.height = int(img.height * ratio)
-                    img.width = int(img.width * ratio)
-                    ws.row_dimensions[idx + 1].height = img.height
-                    ws.add_image(img, f"L{idx + 1}")
-                except Exception:
-                    pass
-    if products and any(p.image_file for p in products):
-        ws.column_dimensions["L"].width = 20
+        for idx, p in enumerate(products, 1):
+            pictures.checkpoint()
+            pictures.append(ws, [idx, p.title, p.price_text, p.sales, p.product_id, p.shop_id,
+                       p.kol_id, p.enter_from, p.detail_url, p.main_image, p.parsed_at])
+            if supplied is not None:
+                source = supplied.get(idx - 1)
+            else:
+                source = local_image_path(p)
+            if source is not None:
+                image = pictures.image(source)
+                if image is not None:
+                    ratio = 120.0 / image.height
+                    image.height = int(image.height * ratio)
+                    image.width = int(image.width * ratio)
+                    ws.row_dimensions[idx + 1].height = image.height
+                    ws.add_image(image, f"L{idx + 1}")
+        if supplied or any(p.image_file for p in products):
+            ws.column_dimensions["L"].width = 20
 
-    if output is None:
-        wb.save(str(path))
-    else:
-        from toolbox.export_output import save_workbook
-        with output.open(path) as stream:
-            save_workbook(wb, stream, output.checkpoint)
+        save(wb, path, pictures, output=output, prepare_workbook=prepare_workbook)
+    finally:
+        wb.close()
     return path
