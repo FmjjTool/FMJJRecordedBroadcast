@@ -129,9 +129,46 @@ def _dto(items, revision):
                     "保存不启动程序或打开链接；跟随进程树仅用于桌面端。"}
 
 
+def _public_result(value):
+    try:
+        from .output_privacy import json_bytes, public_payload
+
+        def exact(before, after, path=(), allow_display=False):
+            kind = type(before)
+            if type(after) is not kind:
+                raise ValueError
+            if kind is dict:
+                if list(before) != list(after):
+                    raise ValueError
+                for key in before:
+                    exact(before[key], after[key], path + (key,), allow_display)
+            elif kind is list:
+                if len(before) != len(after):
+                    raise ValueError
+                for index, child in enumerate(before):
+                    exact(child, after[index], path + (index,), allow_display)
+            elif (allow_display and kind is str and len(path) == 3
+                  and path[0] == "items" and type(path[1]) is int
+                  and path[2] in ("target_label", "icon_label")):
+                return
+            elif kind is float:
+                if before.hex() != after.hex():
+                    raise ValueError
+            elif kind not in (str, int, bool, type(None)) or before != after:
+                raise ValueError
+
+        clean = public_payload(value)
+        exact(value, clean, allow_display=True)
+        final = json.loads(json_bytes(clean))
+        exact(clean, final)
+        return final
+    except Exception:
+        raise ValueError() from None
+
+
 def settings():
     items, revision = _snapshot(load_launcher_items_readonly())
-    return _dto(items, revision)
+    return _public_result(_dto(items, revision))
 
 
 def _check(deadline):
@@ -222,4 +259,4 @@ def save_settings(payload):
             raise ValueError("快捷项保存结果未能核对，请刷新后检查")
     result = _dto(saved, actual)
     result.update(ok=True, message="快捷项已保存，请刷新启动列表后重新确认。")
-    return result
+    return _public_result(result)
