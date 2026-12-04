@@ -544,11 +544,30 @@ class MihomoCore:
         self._job = None  # A job handle is consumed at most once, including failures.
         try:
             process.stop(proc, job)
-        except process.ProcessError as exc:
+            if self._uncertain:
+                # An exact process owner may still be reaped, but an unknown
+                # snapshot cleanup must not be replayed or reported complete.
+                raise ProxyError("代理清理状态仍未确认，已保留本次归属并停止快照清理")
+            for path in list(reversed(self._runtimes)):
+                self._release_runtime(path)
+        except BaseException as exc:
             self._uncertain = True
-            raise ProxyError(str(exc)) from None
-        for path in list(reversed(self._runtimes)):
-            self._release_runtime(path)
+            self._applied_revision = None
+            self._apply_receipt.update(applied_revision=None, apply_state="unknown",
+                                       cleanup_state="blocked_unknown")
+            self._apply_receipt.pop("acceptance", None)
+            route_failure = None
+            try:
+                environ.disable()
+            except BaseException as failure:
+                route_failure = failure
+            if not isinstance(exc, Exception):
+                raise
+            if route_failure is not None and not isinstance(route_failure, Exception):
+                raise route_failure
+            if isinstance(exc, (process.ProcessError, ProxyError)):
+                raise ProxyError(str(exc)) from None
+            raise ProxyError("代理清理状态未确认，已停止后续操作") from None
         self._proc = None
         self._job = None
         self._version = ""
