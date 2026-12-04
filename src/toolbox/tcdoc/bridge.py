@@ -1514,62 +1514,15 @@ def _is_song_sheet(sheet: dict, doc_key: str = SONG_DOC_KEY,
     return bool(required) and all(name in names for name in required)
 
 
-def list_targets() -> list[dict]:
-    """当前勾选范围内的本地比对目标；不删除范围外的已存快照。"""
-    targets = []
-    for doc in tc_cfg.load_docs():
-        key = str(doc.get("key") or tables.doc_key_of(doc.get("url")) or "")
-        if not key:
-            continue
-        try:
-            sheets = tables.sheets_of(key)
-        except Exception:  # noqa: BLE001 - 单个文档异常不影响其它文档
-            continue
-        selected = tc_cfg.selected_tabs(key)
-        allowed_names = set(selected) if selected is not None else None
-        for sheet in sheets:
-            if sheet.get("skipped"):
-                continue
-            if allowed_names is not None and sheet.get("tab_name") not in allowed_names:
-                continue
-            names = {str(col.get("name") or "") for col in sheet.get("columns") or []}
-            tab_id = str(sheet.get("tab_id") or "")
-            if key == SONG_DOC_KEY and tab_id == FRAGMENT_TAB_ID:
-                profile = "fragments"
-            elif key == SONG_DOC_KEY and tab_id == EVENT_TAB_ID:
-                if not all(name in names for name in
-                           _resolved_required(key, tab_id, EVENT_REQUIRED_COLUMNS)):
-                    continue
-                profile = "events"
-            elif key == SONG_DOC_KEY and tab_id == MERCH_TAB_ID:
-                if not all(name in names for name in
-                           _resolved_required(key, tab_id, MERCH_REQUIRED_COLUMNS)):
-                    continue
-                profile = "merch"
-            elif key == SONG_DOC_KEY and tab_id == LIVE_TAB_ID:
-                if not all(name in names for name in
-                           _resolved_required(key, tab_id, LIVE_REQUIRED_COLUMNS)):
-                    continue
-                profile = "lives"
-            elif key == SONG_DOC_KEY and tab_id == SONG_TAB_ID:
-                if not _is_song_sheet(sheet, key, tab_id):
-                    continue
-                profile = "songs"
-            elif _is_sync_sheet(sheet, key, tab_id):
-                profile = "posts"
-            else:
-                continue
-            targets.append({
-                "doc_key": key,
-                "doc_name": doc.get("name") or key,
-                "doc_url": doc.get("url") or "",
-                "tab_id": sheet["tab_id"],
-                "tab_name": sheet["tab_name"],
-                "n_rows": sheet.get("n_rows") or 0,
-                "columns": sheet.get("columns") or [],
-                "profile": profile,
-            })
-    return targets
+def read_target_snapshot(*, check=None, timeout=60.0) -> dict:
+    """Read target metadata and display preferences in one supervised snapshot."""
+    from . import bridge_targets
+    return bridge_targets.read_targets(check=check, timeout=timeout)
+
+
+def list_targets(*, check=None, timeout=60.0) -> list[dict]:
+    """当前勾选范围的本地比对目标；安全失败不伪装空清单。"""
+    return read_target_snapshot(check=check, timeout=timeout)['targets']
 
 
 def build_fragment_snapshot(doc_key: str, tab_id: str, columns) -> dict:

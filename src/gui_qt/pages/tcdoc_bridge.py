@@ -13,6 +13,7 @@ import copy
 import logging
 import re
 import time
+import threading
 
 from PySide6.QtCore import Qt, QTimer, QAbstractTableModel
 from PySide6.QtGui import QAction, QKeySequence, QShortcut
@@ -699,7 +700,9 @@ class TcDocBridgePanel(QWidget):
         self._image_batch = None
         self._closed = False
         self._targets_loading = False
-        self._targets_pending = None
+        self._targets_request = None
+        self._targets_running = None
+        self._targets_preferences = {}
         self._targets_req = 0
         self._compare_req = 0
         self._compare_owner = 0
@@ -724,6 +727,7 @@ class TcDocBridgePanel(QWidget):
         self._targets_watchdog = QTimer(self)
         self._targets_watchdog.setSingleShot(True)
         self._targets_watchdog.timeout.connect(self._on_targets_watchdog)
+        self.destroyed.connect(lambda: self._cancel_targets_load())
 
         self._build_ui()
         self._model.layoutChanged.connect(self._sync_snapshot_rows)
@@ -1102,64 +1106,116 @@ class TcDocBridgePanel(QWidget):
         data = self.target_combo.currentData()
         if data:
             return str(data.get("doc_key") or "")
-        try:
-            return str(load_convert_config().get("tcdoc_bridge_doc_key") or "")
-        except Exception:  # noqa: BLE001 - 配置读取失败时退回自动选择
-            return ""
+        return str(self._targets_preferences.get("tcdoc_bridge_doc_key") or "")
 
     def _load_targets(self, prefer_doc_key: str = "") -> None:
         if self._closed:
             return
+        for previous in (self._targets_request, self._targets_running):
+            if previous is not None:
+                previous["cancel"].set()
         self._targets_req += 1
         self._compare_req += 1
         self._compare_pending = False
+        request = {"cancel": threading.Event(), "prefer": prefer_doc_key}
+        self._targets_request = request
+        self._targets_loading = True
         self._set_loading("正在读取目标表格…")
         self.target_combo.setEnabled(False)
-        if self._targets_loading:
-            self._targets_pending = prefer_doc_key
-            return
-        self._start_targets(prefer_doc_key)
+        if self._targets_running is None:
+            self._start_targets(request)
 
-    def _start_targets(self, prefer_doc_key):
-        self._targets_loading = True
-        req = self._targets_req
+    def _start_targets(self, request):
+        self._targets_running = request
+        thread, settled, poll_lease = [None], [False], [False]
+        owners = common._callback_pages(self._task_owner)
+        timeout = min(60.0, self.TARGETS_TIMEOUT_MS / 1000)
+
+        def check():
+            if request["cancel"].is_set():
+                raise RuntimeError("表格清单读取已取消")
 
         def work():
-            return bridge.list_targets(), load_convert_config()
+            return bridge.read_target_snapshot(check=check, timeout=timeout)
 
         def done(result, err):
-            if self._closed:
+            from shiboken6 import isValid
+            if settled[0]:
                 return
-            self._targets_loading = False
-            self._targets_watchdog.stop()
-            if req != self._targets_req:
-                preferred = self._targets_pending
-                self._targets_pending = None
-                self._start_targets(preferred or "")
+            # The queued callback can run before the Python thread has exited.
+            if thread[0] is not None and thread[0].is_alive():
+                if not poll_lease[0]:
+                    common.TASKS.acquire(owners)
+                    poll_lease[0] = True
+                QTimer.singleShot(10, lambda: done(result, err))
                 return
-            self.target_combo.setEnabled(True)
-            if err:
-                self._targets = []
-                self.target_combo.blockSignals(True)
-                self.target_combo.clear()
-                self.target_combo.blockSignals(False)
-                self._clear_result()
-                self._set_empty("表格清单读取失败",
-                                "点「重新扫描待处理项」重试；若反复失败请查看 logs/app_*.log。")
-                self._set_summary(f"表格清单读取失败：{err}；可重新扫描待处理项重试")
-                self._show_table()
-                return
-            self._targets, cfg = result
-            self._saved_accounts = list(cfg.get("tcdoc_bridge_accounts") or [])
-            self._apply_targets(cfg, prefer_doc_key)
+            settled[0] = True
+            try:
+                if self._targets_running is request:
+                    self._targets_running = None
+                if not isValid(self) or self._closed or not common._callbacks_alive(owners):
+                    return
+                latest = self._targets_request
+                if latest is not request:
+                    if latest is not None:
+                        self._start_targets(latest)
+                    return
+                self._targets_request = None
+                self._targets_loading = False
+                self._targets_watchdog.stop()
+                self.target_combo.setEnabled(True)
+                if request["cancel"].is_set():
+                    return
+                if err:
+                    self._targets = []
+                    self._targets_preferences = {}
+                    self.target_combo.blockSignals(True)
+                    self.target_combo.clear()
+                    self.target_combo.blockSignals(False)
+                    self._clear_result()
+                    self._set_empty("表格清单读取失败", "点「重新扫描待处理项」重试")
+                    self._set_summary(f"表格清单读取失败：{err}；可重新扫描待处理项重试")
+                    self._show_table()
+                    return
+                self._targets = result["targets"]
+                self._targets_preferences = result["preferences"]
+                prefs = self._targets_preferences
+                self._saved_accounts = list(prefs["tcdoc_bridge_accounts"])
+                self._apply_targets(prefs, request["prefer"])
+            finally:
+                if poll_lease[0]:
+                    common.TASKS.release(owners)
+                    poll_lease[0] = False
 
-        thread = run_bg(work, done, owner=self._task_owner)
-        if thread is None:
-            self._targets_loading = False
-            self._set_summary("表格清单读取任务未启动，请重试")
-            self._show_table()
+        try:
+            thread[0] = run_bg(work, done, owner=self._task_owner)
+            if thread[0] is None:
+                done(None, "页面已关闭")
+                return
+        except Exception:
+            done(None, "无法开始读取表格清单")
             return
         self._targets_watchdog.start(self.TARGETS_TIMEOUT_MS)
+
+    def _cancel_targets_load(self):
+        from shiboken6 import isValid
+        for request in (self._targets_request, self._targets_running):
+            if request is not None:
+                request["cancel"].set()
+        was_loading = self._targets_loading
+        self._targets_request = None
+        self._targets_loading = False
+        if not isValid(self):
+            return
+        self._targets_watchdog.stop()
+        if was_loading and not self._closed:
+            self.target_combo.setEnabled(True)
+            self._show_table()
+            self._set_summary("表格清单读取已取消；可重新扫描待处理项重试")
+
+    def hideEvent(self, event):
+        self._cancel_targets_load()
+        super().hideEvent(event)
 
     def _apply_targets(self, cfg, prefer_doc_key):
         self.target_combo.blockSignals(True)
@@ -2817,19 +2873,16 @@ class TcDocBridgePanel(QWidget):
     def _on_targets_watchdog(self) -> None:
         if self._closed or not self._targets_loading:
             return
-        self._targets_loading = False
-        self._targets_req += 1
-        self.target_combo.setEnabled(True)
-        logger.warning("读取腾讯表格清单超过 %s 秒未完成，已解除等待",
+        self._cancel_targets_load()
+        logger.warning("读取腾讯表格清单超过 %s 秒，已取消读取",
                        self.TARGETS_TIMEOUT_MS / 1000)
-        self._show_table()
         if self._rows:
             self._set_summary("读取表格清单超时，已保留上次结果；请稍后重试")
         else:
             self._clear_result()
-            self._set_empty("读取表格清单超时", "点「重新扫描待处理项」重试；若反复超时请查看 logs/app_*.log。")
+            self._set_empty("读取表格清单超时", "点「重新扫描待处理项」重试")
             self._set_summary("读取表格清单超时；请稍后重新扫描待处理项")
-        self.status.setText("可点「重新扫描待处理项」重试；若反复超时请查看 logs/app_*.log")
+        self.status.setText("可点「重新扫描待处理项」重试")
 
     def _on_compare_watchdog(self) -> None:
         if self._closed or not self._busy:
@@ -2939,6 +2992,7 @@ class TcDocBridgePanel(QWidget):
     def shutdown(self):
         self.invalidate_proofread_upload()
         self._closed = True
+        self._cancel_targets_load()
         if self._image_batch is not None:
             self._image_batch.cancel()
         self._acc_timer.stop()

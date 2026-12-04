@@ -168,7 +168,10 @@ def overview() -> dict:
 
 def preview(payload: dict, on_progress=None, is_cancelled=None) -> dict:
     """按表 / 时间范围 / 账号比对，返回待同步行与 TSV（不写入任何数据）。"""
-    target = _find_target(payload.get("doc_key"), payload.get("tab_id"))
+    _check_cancelled(is_cancelled)
+    target = _find_target(payload.get("doc_key"), payload.get("tab_id"),
+                          check=lambda: _check_cancelled(is_cancelled))
+    _check_cancelled(is_cancelled)
     days = _days(payload.get("days"))
     profile = target["profile"]
     accounts = _accounts(payload.get("accounts"))
@@ -578,12 +581,12 @@ def _stats(raw: dict) -> dict:
     }
 
 
-def _find_target(doc_key, tab_id) -> dict:
+def _find_target(doc_key, tab_id, *, check=None) -> dict:
     doc_key = str(doc_key or "").strip()
     tab_id = str(tab_id or "").strip()
     if not doc_key or not tab_id:
         raise ValueError("请先选择要同步的表格")
-    for item in bridge.list_targets():
+    for item in bridge.list_targets(check=check):
         if item["doc_key"] == doc_key and item["tab_id"] == tab_id:
             return item
     raise ValueError("该表未在当前同步范围内或尚无本地快照，请刷新表格清单后重试")
