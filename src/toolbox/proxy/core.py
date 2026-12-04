@@ -414,63 +414,108 @@ class MihomoCore:
                     f"端口被占用：混合端口 {cfg['mixed_port']}、控制端口 {cfg['api_port']}，"
                     "请在页面里换一组端口后重试")
             runtime, group = self._build_runtime(cfg)
-            self._runtime = runtime
+            proc = job = None
+            failed_launch = None
+            receipt = {"committed_revision": cfg["_revision"], "applied_revision": None,
+                       "apply_state": "failed_before_send", "cleanup_state": "known_complete"}
+            self._apply_receipt = receipt
             try:
-                # Preparation can take time. The process boundary additionally
-                # pins the image/ancestors and rehashes under native locks.
-                core = self._require_core(core)
-                proc, job = process.start(
-                    [str(core), "-d", str(settings.proxy_dir()), "-f", str(runtime)],
-                    cwd=str(settings.proxy_dir()),
-                )
+                # Preparation is detached. Recheck its exact revision before
+                # creating a child, then exclude cooperating configuration
+                # writers through readiness and the success receipt.
+                with settings.hold_revision(expected_revision=cfg["_revision"]):
+                    core = self._require_core(core)
+                    try:
+                        proc, job = process.start(
+                            [str(core), "-d", str(settings.proxy_dir()), "-f", str(runtime)],
+                            cwd=str(settings.proxy_dir()),
+                        )
+                    except BaseException as failure:
+                        # The configuration gate may replace an unknown-cleanup
+                        # exception. Keep the exact launch owner before exit.
+                        failed_launch = failure
+                        self._uncertain = self._uncertain or bool(
+                            getattr(failure, "cleanup_incomplete", False))
+                        raise
+                    self._proc, self._job = proc, job
+                    self._runtime, self._group, self._cfg = runtime, group, dict(cfg)
+                    deadline = time.monotonic() + 15
+                    while time.monotonic() < deadline:
+                        if not self.is_running():
+                            raise ProxyError("代理内核提前退出，请检查提供商配置后重试")
+                        try:
+                            self.version(timeout=min(2.0, max(.001, deadline-time.monotonic())))
+                        except ProxyError:
+                            if self._uncertain:
+                                raise
+                            time.sleep(0.3)
+                            continue
+                        try:
+                            threading.Thread(target=self._watch, args=(proc,), name="proxy-owned", daemon=True).start()
+                        except Exception:
+                            raise ProxyError("代理监护任务未能启动，已停止本次内核") from None
+                        self._applied_revision = cfg["_revision"]
+                        receipt.update(applied_revision=self._applied_revision, apply_state="applied",
+                                       acceptance="owned_launch_ready")
+                        result = self.status()
+                        if (self._proc is not proc or self._uncertain or self._reload_pending
+                                or not result["running"] or result["pid"] != proc.pid):
+                            raise ProxyError("代理内核就绪状态未确认，已停止本次启动")
+                        break
+                    else:
+                        raise ProxyError("代理内核启动超时，请检查端口与提供商配置")
+                # Gate release is part of success, not an exception after it.
+                return result
             except BaseException as exc:
                 self._close_log()
-                self._uncertain = bool(getattr(exc, "cleanup_incomplete", False))
-                if self._uncertain:
-                    # Retain only the failed launch's explicitly owned process;
-                    # its Job handle was already consumed by launch cleanup.
-                    self._proc = getattr(exc, "proc", None)
+                self._uncertain = self._uncertain or bool(getattr(exc, "cleanup_incomplete", False))
+                cleanup_error = None
+                if proc is not None:
+                    # Consume only this launch's Job once; an old retained
+                    # snapshot is not owned by this failed start operation.
+                    self._job = None
+                    try:
+                        process.stop(proc, job)
+                    except BaseException as failure:
+                        self._uncertain = True
+                        cleanup_error = failure
+                    else:
+                        self._proc = None
+                        self._cfg = None
+                        self._group = ""
+                        self._version = ""
+                elif getattr(failed_launch, "cleanup_incomplete", False):
+                    # The process boundary already consumed its Job and may
+                    # have retained an exact owner. Never retry that cleanup.
+                    self._proc = getattr(failed_launch, "proc", None)
+                    self._runtime = runtime
                 if not self._uncertain:
-                    self._release_runtime(runtime)
-                    self._runtime = None
-                if isinstance(exc, ProxyError) or not isinstance(exc, Exception):
+                    try:
+                        self._release_runtime(runtime)
+                    except BaseException as failure:
+                        self._uncertain = True
+                        cleanup_error = failure
+                    else:
+                        if self._runtime == runtime:
+                            self._runtime = None
+                self._applied_revision = None
+                receipt.update(applied_revision=None,
+                               apply_state="unknown" if self._uncertain else "failed_before_send",
+                               cleanup_state="blocked_unknown" if self._uncertain else "known_complete")
+                receipt.pop("acceptance", None)
+                if failed_launch is not None and not isinstance(failed_launch, Exception):
+                    raise failed_launch
+                if not isinstance(exc, Exception):
                     raise
-                if isinstance(exc, process.ProcessError):
+                if cleanup_error is not None and not isinstance(cleanup_error, Exception):
+                    raise cleanup_error
+                if self._uncertain:
+                    raise ProxyError("代理启动或配置保护收尾状态未确认，已停止后续操作") from None
+                if getattr(exc, "commit_state", None) == "conflict":
+                    raise ProxyError("代理配置已由另一操作更新，请重新读取后重试") from None
+                if isinstance(exc, (ProxyError, process.ProcessError)):
                     raise ProxyError(str(exc)) from None
                 raise ProxyError("代理启动保护失败，已停止操作") from None
-            self._proc = proc
-            self._group = group
-            self._job, self._cfg = job, dict(cfg)
-            deadline = time.monotonic() + 15
-            while time.monotonic() < deadline:
-                try:
-                    running = self.is_running()
-                except BaseException:
-                    self._cleanup_process()
-                    raise
-                if not running:
-                    self._cleanup_process()
-                    raise ProxyError("代理内核提前退出，请检查提供商配置后重试")
-                try:
-                    self.version(timeout=min(2.0, max(.001, deadline-time.monotonic())))
-                except ProxyError:
-                    if self._uncertain:
-                        self._cleanup_process()
-                        raise
-                    time.sleep(0.3)
-                    continue
-                try:
-                    threading.Thread(target=self._watch, args=(proc,), name="proxy-owned", daemon=True).start()
-                    self._applied_revision = cfg["_revision"]
-                    self._apply_receipt = {"committed_revision": cfg["_revision"],
-                        "applied_revision": self._applied_revision, "apply_state": "applied",
-                        "cleanup_state": "known_complete", "acceptance": "owned_launch_ready"}
-                    return self.status()
-                except Exception:
-                    self._cleanup_process()
-                    raise ProxyError("代理监护任务未能启动，已停止本次内核") from None
-            self._cleanup_process()
-            raise ProxyError("代理内核启动超时，请检查端口与提供商配置")
 
     def _watch(self, proc):
         wait_failed = False
