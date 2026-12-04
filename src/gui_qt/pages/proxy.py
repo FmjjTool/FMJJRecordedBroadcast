@@ -31,6 +31,8 @@ class ProxyPage(BasePage):
         super().__init__(app)
         self._busy = False
         self._settings_error = ""
+        self._configuration_blocked = ""
+        self._apply_pending = ""
         self._loading_nodes = False
         self._icons: list[tuple[object, str, str]] = []
         self._build_ui()
@@ -285,11 +287,11 @@ class ProxyPage(BasePage):
         label.setForegroundRole(role)
 
     def _refresh_all(self):
-        self._settings_error = ""
+        self._settings_error = self._configuration_blocked or self._apply_pending
         try:
             cfg = settings.load()
-        except settings.storage.StorageError as exc:
-            self._settings_error = str(exc)
+        except settings.storage.StorageError:
+            self._settings_error = "代理设置无法读取，已暂停后续操作，请核对配置后刷新"
             cfg = settings.defaults()  # Display only; never persist over an unreadable store.
         self.mixed_spin.setValue(int(cfg["mixed_port"]))
         self.api_spin.setValue(int(cfg["api_port"]))
@@ -327,7 +329,8 @@ class ProxyPage(BasePage):
         self.core_path.setText(status["core_path"] or "未找到内核文件")
         self.start_btn.setEnabled(not running and not cleanup_incomplete and not self._busy
                                   and not self._settings_error)
-        self.stop_btn.setEnabled(running and not self._busy)
+        self.stop_btn.setEnabled((running or cleanup_incomplete or bool(self._apply_pending))
+                                 and not self._busy)
         self.port_save_btn.setEnabled(not running and not self._busy and not self._settings_error)
         if environ.is_enabled() and not running:
             self._hint(self.proxy_state, "代理开关已打开，但内核没有运行，请重新启动内核",
@@ -349,8 +352,8 @@ class ProxyPage(BasePage):
 
     def _refresh_ports_enabled(self):
         running = proxy_core.is_running()
-        self.mixed_spin.setEnabled(not running and not self._busy)
-        self.api_spin.setEnabled(not running and not self._busy)
+        self.mixed_spin.setEnabled(not running and not self._busy and not self._settings_error)
+        self.api_spin.setEnabled(not running and not self._busy and not self._settings_error)
 
     def _refresh_provider(self):
         info = provider.summary()
@@ -409,7 +412,7 @@ class ProxyPage(BasePage):
         self._refresh_status()
 
     def _start_core(self, then=None):
-        if self._busy:
+        if self._busy or self._settings_error:
             return
         self._set_busy(True)
         self._hint(self.core_state, "正在启动内核…", "muted")
@@ -443,8 +446,17 @@ class ProxyPage(BasePage):
         def done(_result, err):
             self._set_busy(False)
             if err:
-                self.app.toast(f"停止内核失败：{err}", "error")
+                self.app.toast("停止内核失败：进程回收状态尚未确认，请先核对代理状态", "error")
             else:
+                # A confirmed stop resolves an uncertain controller response,
+                # but cannot resolve an uncertain disk commit or cleanup.
+                try:
+                    status = proxy_core.status()
+                    if (status.get("running") is False
+                            and status.get("cleanup_incomplete") is False):
+                        self._apply_pending = ""
+                except Exception:
+                    pass
                 self.app.toast("代理内核已停止", "info")
             self._refresh_all()
 
@@ -545,15 +557,23 @@ class ProxyPage(BasePage):
             return f"{subject}未保存，内容校验或保存未完成，请检查后重试", "error"
         return f"{subject}保存结果待核对，已暂停后续操作，请勿重复提交", "warning"
 
-    def _provider_change_done(self, result, err, *, subject):
+    def _finish_configuration_change(self, result, err, *, subject):
         if err:
             result = self._configuration_failure(err)
         message, tone = self._configuration_feedback(result, subject)
-        confirmed = type(result) is dict and result.get("commit_state") == "committed"
         if (type(result) is not dict or result.get("commit_state") == "unknown"
                 or result.get("cleanup_state") != "known_complete"):
+            self._configuration_blocked = message
+            self._settings_error = message
+        elif result.get("apply_state") == "unknown":
+            self._apply_pending = message
             self._settings_error = message
         self._set_busy(False)
+        return result, message, tone
+
+    def _provider_change_done(self, result, err, *, subject):
+        result, message, tone = self._finish_configuration_change(result, err, subject=subject)
+        confirmed = type(result) is dict and result.get("commit_state") == "committed"
         if confirmed and not self._settings_error:
             self._refresh_provider()
             if result.get("apply_state") in {"not_requested", "applied", "partial"}:
@@ -563,6 +583,8 @@ class ProxyPage(BasePage):
             QTimer.singleShot(1200, self._load_nodes)
 
     def _save_ports(self):
+        if self._busy or self._settings_error:
+            return
         mixed = int(self.mixed_spin.value())
         api = int(self.api_spin.value())
         if mixed == api:
@@ -574,18 +596,14 @@ class ProxyPage(BasePage):
         try:
             settings.update(mixed_port=mixed, api_port=api)
         except Exception as exc:
-            result = self._configuration_failure(exc)
-            message, tone = self._configuration_feedback(result, "端口")
-            if result.get("commit_state") == "unknown" or result.get("cleanup_state") != "known_complete":
-                self._settings_error = message
-                self._refresh_status()
+            _result, message, tone = self._finish_configuration_change(None, exc, subject="端口")
             self.app.toast(message, tone)
             return
         self._refresh_all()
         self.app.toast("端口已保存，下次启动内核时生效", "success")
 
     def _import_yaml(self):
-        if self._busy:
+        if self._busy or self._settings_error:
             return
         path, _filter = QFileDialog.getOpenFileName(
             self, "选择提供商配置", "", "配置文件 (*.yaml *.yml *.txt)")
@@ -604,7 +622,7 @@ class ProxyPage(BasePage):
         run_bg(work, done)
 
     def _apply_subscription(self):
-        if self._busy:
+        if self._busy or self._settings_error:
             return
         url = self.sub_entry.text().strip()
         if not url:
@@ -623,7 +641,7 @@ class ProxyPage(BasePage):
         run_bg(work, done)
 
     def _select_node(self, index: int):
-        if self._loading_nodes or index < 0 or self._busy:
+        if self._loading_nodes or index < 0 or self._busy or self._settings_error:
             return
         name = self.node_combo.itemText(index)
         if not name:
@@ -642,7 +660,7 @@ class ProxyPage(BasePage):
         run_bg(work, done)
 
     def _test_delay(self):
-        if self._busy or not proxy_core.is_running():
+        if self._busy or self._settings_error or not proxy_core.is_running():
             return
         self._set_busy(True)
         self._hint(self.node_state, "正在测速…", "muted")
@@ -670,7 +688,7 @@ class ProxyPage(BasePage):
         run_bg(work, done)
 
     def _auto_fastest(self):
-        if self._busy or not proxy_core.is_running():
+        if self._busy or self._settings_error or not proxy_core.is_running():
             return
         self._set_busy(True)
         self._hint(self.node_state, "正在测速并切换…", "muted")
@@ -696,28 +714,29 @@ class ProxyPage(BasePage):
 
     def _change_mode(self, _index: int):
         mode = self.mode_combo.currentData()
-        if not mode or self._busy:
+        if not mode or self._busy or self._settings_error:
             return
-        try:
-            settings.update(mode=mode)
-        except settings.storage.StorageError as exc:
-            self.app.toast(str(exc), "error")
-            return
-        if not proxy_core.is_running():
-            return
+        self._set_busy(True)
+
+        def apply(_revision):
+            # The mode-only API exposes its receipt through status. Validate
+            # that receipt against the saved revision; never replay a PATCH.
+            proxy_core.set_mode(mode)
+            return proxy_core.status().get("configuration_apply")
 
         def work():
-            proxy_core.set_mode(mode)
-            return mode
+            return self._change_configuration(
+                lambda: commit_receipt(settings.update(mode=mode)), apply)
 
-        def done(_result, err):
-            if err:
-                self.app.toast(f"切换代理模式失败：{err}", "error")
+        def done(result, err):
+            _result, message, tone = self._finish_configuration_change(
+                result, err, subject="代理模式")
+            self._hint(self.node_state, message, "danger" if tone == "error" else tone)
 
         run_bg(work, done)
 
     def _toggle_proxy(self):
-        if self._busy:
+        if self._busy or self._settings_error:
             return
         wanted = self.proxy_switch.isChecked()
         self._set_busy(True)

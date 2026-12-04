@@ -27,6 +27,10 @@ class LedgerError(RuntimeError):
     pass
 
 
+class AdmissionError(LedgerError):
+    """Validated capacity is exhausted; no reservation was published."""
+
+
 def _hex(value, size):
     return type(value) is str and re.fullmatch("[0-9a-f]{%d}" % size, value) is not None
 
@@ -394,7 +398,7 @@ class Store:
                 self.n.close(lease)
                 raise
             return index, state, lease
-        raise LedgerError()
+        raise AdmissionError()
 
     def current(self, index, generation, identity):
         if type(index) is not int or not 0 <= index < 4:

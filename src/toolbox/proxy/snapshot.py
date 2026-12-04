@@ -405,10 +405,10 @@ def create(data: bytes) -> Path:
     global _blocked
     with _lock:
         if _blocked:
-            raise SnapshotError(_CLEANUP, cleanup_incomplete=True)
+            raise SnapshotError(_CLEANUP, cleanup_incomplete=True) from None
         if (sys.platform != "win32" or type(data) is not bytes
                 or not 0 < len(data) <= _LIMIT or len(_owned) >= 4):
-            raise SnapshotError()
+            raise SnapshotError() from None
         item, lease = None, None
         try:
             root = storage.checked(settings.proxy_dir(), directory=True)
@@ -445,6 +445,10 @@ def create(data: bytes) -> Path:
             if getattr(exc, "cleanup_incomplete", False):
                 _blocked = True
                 raise SnapshotError(_CLEANUP, cleanup_incomplete=True) from None
+            if isinstance(exc, snapshot_ledger.AdmissionError):
+                # Full slots/journals are a verified refusal before claim;
+                # existing owners must still be able to verify and release.
+                raise SnapshotError() from None
             if isinstance(exc, (snapshot_ledger.LedgerError, snapshot_native.ReceiptError)):
                 _blocked = True
                 raise SnapshotError(_CLEANUP, cleanup_incomplete=True) from None

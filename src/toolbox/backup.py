@@ -2,7 +2,7 @@
 """配置与资产备份：导出 / 导入。
 
 配置备份（zip 单文件）：
-  仅经安全策略支持的 JSON 设置、公开追踪账号列表与分组；不含登录数据和服务密钥。
+  仅经安全策略支持的 JSON 设置、公开追踪账号列表与分组；不含登录数据、服务密钥和代理配置。
   + dev 模式散落在模块旁的账号数据（music_account / tracker，打包后本就在 config/ 内）。
   排除资产库（collected.db / increment.db 归资产备份）、日志、缓存图片、SQLite 临时文件。
 
@@ -196,7 +196,7 @@ def _secret_path(parts) -> bool:
 
 _CONFIG_EXPORT_PATHS = {
     ("config.json",), ("music_accounts.json",), ("music_groups.json",),
-    ("accounts.json",), ("groups.json",), ("proxy", "settings.json"),
+    ("accounts.json",), ("groups.json",),
 }
 
 
@@ -230,9 +230,7 @@ def _collect_config_entries(excluded=None) -> list:
         directory, relative = pending.pop()
         for p in sorted(directory.iterdir()):
             rel = relative + (p.name,)
-            if rel == ("proxy",) and not _is_reparse(p) and p.is_dir():
-                pending.append((p, rel))
-            elif rel in _CONFIG_EXPORT_PATHS and not _export_secret_path(rel):
+            if rel in _CONFIG_EXPORT_PATHS and not _export_secret_path(rel):
                 entries.append((_safe_target(cfg, rel), ("config",) + rel))
             else:
                 # Pruned directories count as one excluded item: no traversal
@@ -362,15 +360,6 @@ def encode_supported_config_payload(value, rel, redacted):
     elif name in {"groups.json", "music_groups.json"}:
         if not isinstance(value, dict) or any(not isinstance(v, str) for v in value.values()):
             raise BackupError("追踪分组结构不受支持，未导出")
-    elif rel == ("config", "proxy", "settings.json"):
-        allowed = {"version", "enabled", "core_path", "core_mirror", "mixed_port",
-                   "api_port", "mode", "provider_kind", "group", "updated_at"}
-        if not isinstance(value, dict) or set(value) - allowed:
-            raise BackupError("代理设置结构不受支持，未导出")
-        for key, item in value.items():
-            expected = bool if key == "enabled" else int if key in {"version", "mixed_port", "api_port"} else str
-            if type(item) is not expected:
-                raise BackupError("代理设置字段类型不受支持，未导出")
     else:
         raise BackupError("此配置文件尚未支持安全导出")
     return json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
@@ -558,9 +547,13 @@ def _config_target(name, cfg):
     if _secret_path(parts):
         raise BackupError("此备份包含受保护的登录数据，不能通过配置导入恢复")
     if parts[0] == "config" and len(parts) >= 2:
+        if parts[1].casefold() == "proxy":
+            raise BackupError("代理配置由独立管理器维护，配置备份不支持恢复代理设置")
         target = _safe_target(cfg, parts[1:])
         # Windows may resolve an existing file alias to a different long name.
         rel = target.resolve(strict=False).relative_to(cfg.resolve()).parts
+        if rel[0].casefold() == "proxy":
+            raise BackupError("代理配置由独立管理器维护，配置备份不支持恢复代理设置")
         if _secret_path(rel):
             raise BackupError("此备份包含受保护的登录数据，不能通过配置导入恢复")
         if (rel[0].casefold() in _CONFIG_EXCLUDE_DIRS
