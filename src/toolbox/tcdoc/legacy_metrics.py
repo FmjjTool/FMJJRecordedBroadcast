@@ -87,7 +87,7 @@ def _files(path):
         except FileNotFoundError:
             result.append(None)
             continue
-        if suffix and info.st_size:
+        if suffix in ("-wal", "-journal") and info.st_size:
             _reject("busy")
         result.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns))
     return tuple(result)
