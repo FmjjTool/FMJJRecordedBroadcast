@@ -735,3 +735,11 @@ I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为�
 最终源5c9a3641…248行，15源/441证据AST/无导入compile/副本封存54c5589948371a8a452c753279fc4bc318341857c30ffc56027524e16b8b111d；旧P0/P1/P2矩阵未重跑。构造M+2、每read4+3K，requested整次预扣不退，receipt仅历史、借用close不碰来源。实施前generator重入冲突经v3私有iterator解决，属设计非产品RED。
 
 本轮初直连超时/代理端口不可达/SSH publickey失败保留，22:41:27直连重试成功main36e228f3、origin/main/基线733dc293、本地111/远端0。仅4路径自有内容正常hooks本地提交，保留并行main/index/WIP和日报他人段，task仍[ ]。不push/构建/发布/真实数据/用户实例操作，全部_smoking留证不清理。可信worker/双向session/SDK ABI/完整验证发布、输入空目录类型与owner快照接线、DLL/发布者/硬抢占/OS额度及既列真实环境仍open；7z/volume/split继续拒绝，旧failed/idle/ZIP partial/native首错不改标。
+
+## SEC-13 现行补齐：真实双 broker 有界会话（2026-12-04）
+
+详见[本批专项](SEC-13_2026-12-01.md#2026-12-04-现行补齐真实双-broker-的有界编码会话组合)。仅新增L5 archive_encoder_runtime.py，实际组合registry/真实输入broker/同步虚构worker/真实P0输出broker；exact session/driver、双magic独立seq、原绝对deadline、requested四预算、nonblocking冲突撤销、FINISH后唯一EOF、owned清理后末clock纯门禁及仅run_id候选已验。borrowed生命周期不代理；TX可能ownerIO后余额失败留下partial。quarantine/dict分配异常/内部坏reply仅静态，15依赖不改，7z/分卷入口仍拒绝，SEC-13仍[ ]。
+
+独立167/167、2274断言，零harness/drift/意外audit，线程全join；165健康案fake handles全清，两合成gate案仅内存保留。原probe懒导入audit/full01两op参数工具错误保留，只修工具不放宽断言，不计重复。v2仅同锁分配异常静态加固，源80f359d0…366行；writer同材料v2复验5/130与root77均绿，重叠不合计。静态d1b8b60b…无本批阻断，16源/574证据封存f8574f7873b3a997979e63c7a8931917641f4e89f28f4fa3d39b05d908c22f8d，旧native/P0/P1/P2不虚称重跑。
+
+12-03 23:34:24直连fetch成功，本地3/远端0；前置随后b74368f1本地4/远端0，12-04完成，仅4路径自有内容正常hooks本地提交，保留并行main/index/WIP，task仍[ ]。无真实凭据/数据/用户实例/业务网络/native业务，_smoking保留不清理，不push/构建/发布。可信helper/真实运输owner、SDK/loader、输入快照/空目录、全量verifier/发布及既列真实环境仍open。
