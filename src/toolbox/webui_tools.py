@@ -15,6 +15,7 @@ from __future__ import annotations
 from contextlib import contextmanager, ExitStack, nullcontext
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -191,10 +192,100 @@ def _recording_source_snapshot(config, extensions):
     return Path(root), scan(root, extensions, max_files=_MAX_FILES)
 
 
+_SUBTITLE_MAX_CALL_BYTES = 512 * 1024 * 1024
+_SUBTITLE_MAX_CALL_ENTRIES = 4096
+_SUBTITLE_MAX_CALL_SECONDS = 120.0
+
+
+class _SubtitleBudgetRefused(ValueError):
+    """A whole-call resource refusal must not become a per-file failure."""
+
+
+class _SubtitleCallBudget:
+    def __init__(self, is_cancelled, checkpoint):
+        self._failure = None
+        self._is_cancelled = is_cancelled
+        self._checkpoint = checkpoint
+        self._clock = time.monotonic
+        self._bytes = self._entries = 0
+        self._max_bytes = _SUBTITLE_MAX_CALL_BYTES
+        self._max_entries = _SUBTITLE_MAX_CALL_ENTRIES
+        self._seconds = _SUBTITLE_MAX_CALL_SECONDS
+        try:
+            if (type(self._max_bytes) is not int or self._max_bytes <= 0
+                    or type(self._max_entries) is not int or self._max_entries <= 0
+                    or not self._finite_number(self._seconds) or self._seconds <= 0):
+                raise _SubtitleBudgetRefused("字幕转换整批预算无效")
+            self._started = self._last = self._read_clock()
+        except BaseException as exc:
+            self._failure = exc
+            raise
+
+    @staticmethod
+    def _finite_number(value):
+        try:
+            return type(value) in (int, float) and math.isfinite(value)
+        except (OverflowError, ValueError):
+            return False
+
+    def _read_clock(self):
+        try:
+            now = self._clock()
+        except Exception:
+            raise _SubtitleBudgetRefused("字幕转换预算时钟不可用") from None
+        if not self._finite_number(now):
+            raise _SubtitleBudgetRefused("字幕转换预算时钟无效")
+        return now
+
+    def _check_time(self):
+        now = self._read_clock()
+        if now < self._last or now - self._started >= self._seconds:
+            raise _SubtitleBudgetRefused("字幕转换已达到整批时间预算")
+        self._last = now
+
+    def raise_if_failed(self):
+        if self._failure is not None:
+            raise self._failure
+
+    def check(self):
+        self.raise_if_failed()
+        try:
+            self._check_time()
+            if self._is_cancelled and self._is_cancelled():
+                raise ToolCancelled("任务已取消")
+            if self._checkpoint is not None:
+                self._checkpoint()
+            self._check_time()
+            if self._is_cancelled and self._is_cancelled():
+                raise ToolCancelled("任务已取消")
+        except BaseException as exc:
+            self._failure = exc
+            raise
+
+    def reserve(self, *, byte_count=0, entries=0):
+        self.check()
+        try:
+            if (type(byte_count) is not int or byte_count < 0
+                    or type(entries) is not int or entries < 0
+                    or byte_count > self._max_bytes - self._bytes
+                    or entries > self._max_entries - self._entries):
+                raise _SubtitleBudgetRefused("字幕转换已达到整批输出预算")
+            # Reserve attempts before native calls; skips/failures do not refund.
+            self._bytes += byte_count
+            self._entries += entries
+        except BaseException as exc:
+            self._failure = exc
+            raise
+
+
 def convert_subtitles(rel_paths, formats, on_progress=None,
-                      is_cancelled=None) -> dict:
+                      is_cancelled=None, *, checkpoint=None) -> dict:
+    budget = _SubtitleCallBudget(is_cancelled, checkpoint)
+    budget.check()
     cfg = load_convert_config_readonly()
+    budget.check()
     root = _work_root(cfg)
+    budget.check()
     if root is None:
         raise ValueError("尚未设置工作目录，请先在桌面端全局设置中配置")
     if (type(formats) is not list or not 0 < len(formats) <= 5
@@ -211,34 +302,47 @@ def convert_subtitles(rel_paths, formats, on_progress=None,
     if type(same_dir) is not bool or type(dated) is not bool:
         raise ValueError("字幕输出设置无效")
     converter = SubtitleConverter()
+    budget.check()
     results = []
     ok = 0
     with ExitStack() as stack:
+        budget.check()
         stack.enter_context(locked_directory(root))
+        budget.check()
         parents, streams = {}, []
         for path in paths:
+            budget.check()
             key = os.path.normcase(str(path.parent))
             if key not in parents:
                 parents[key] = stack.enter_context(locked_directory(path.parent))
+                budget.check()
             stream = stack.enter_context(parents[key].file(path.name))
+            budget.check()
             if os.fstat(stream.fileno()).st_size > 16 * 1024 * 1024:
                 raise ValueError("单个字幕文件不能超过 16 MiB")
             streams.append(stream)
+            budget.check()
         output = None
         if not same_dir:
+            budget.check()
             directory = get_export_subdir_path("subtitle")
+            budget.check()
             if dated:
                 directory = directory / today_str()
+            # The pinned owner may create every non-volume path component.
+            budget.reserve(entries=len(directory.parts) - 1)
             output = stack.enter_context(locked_directory(directory, create=True))
+            budget.check()
         for index, (path, stream) in enumerate(zip(paths, streams), 1):
-            if is_cancelled and is_cancelled():
-                raise ToolCancelled("任务已取消")
+            budget.check()
             rel, outputs, skipped = _rel(root, path), [], []
             try:
                 content = stream.read(16 * 1024 * 1024 + 1)
+                budget.check()
                 if len(content) > 16 * 1024 * 1024:
                     raise ValueError("字幕超过大小限制")
                 result = converter.convert_file(path.name, content, chosen)
+                budget.check()
                 if not result.get("success"):
                     raise ValueError("字幕内容无法转换")
                 files = result.get("output_files")
@@ -247,6 +351,7 @@ def convert_subtitles(rel_paths, formats, on_progress=None,
                 prepared = []
                 total = 0
                 for item in files:
+                    budget.check()
                     name, data = item.get("filename"), item.get("content")
                     if not valid_name(name):
                         raise ValueError("字幕输出文件名无效")
@@ -258,24 +363,30 @@ def convert_subtitles(rel_paths, formats, on_progress=None,
                     if total > 32 * 1024 * 1024:
                         raise ValueError("字幕输出超过大小限制")
                     prepared.append((name, data))
+                budget.check()
                 destination = parents[os.path.normcase(str(path.parent))] if same_dir else output
                 for name, data in prepared:
-                    if is_cancelled and is_cancelled():
-                        raise ToolCancelled("任务已取消")
+                    # Native publication creates a temporary and a final hard link.
+                    budget.reserve(byte_count=len(data), entries=2)
                     try:
                         destination.publish_bytes(name, data, 32 * 1024 * 1024)
                         outputs.append(name)
                     except FileExistsError:
                         skipped.append(name)
+                    budget.check()
                 results.append({"file": rel, "ok": True, "outputs": outputs, "skipped": skipped})
                 ok += 1
             except ToolCancelled:
                 raise
             except Exception:
+                budget.raise_if_failed()
+                budget.check()
                 results.append({"file": rel, "ok": False, "outputs": outputs,
                                 "error": "字幕转换或输出失败；已生成的文件保留，请刷新核对"})
             if on_progress:
                 on_progress(index, len(paths), rel)
+            budget.check()
+    budget.check()
     return {"summary": f"完成 {ok}/{len(paths)} 个文件",
             "results": results, "ok": ok, "failed": len(paths) - ok}
 

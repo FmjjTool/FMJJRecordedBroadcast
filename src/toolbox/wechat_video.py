@@ -425,16 +425,16 @@ class WechatVideoController:
             if process is not None:
                 try:
                     process.stdin.close()  # EOF asks the independent child to restore.
-                except Exception:
+                except BaseException:
                     pipes_closed = False
                 try:
                     exit_code = process.wait(timeout=3)
                     stopped = type(exit_code) is int
-                except Exception:
+                except BaseException:
                     pass  # Never terminate a worker which may still own a lease.
                 try:
                     process.stdout.close()
-                except Exception:
+                except BaseException:
                     pipes_closed = False
             with self._lock:
                 self._busy = False

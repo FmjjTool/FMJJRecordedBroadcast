@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import re
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -126,6 +128,64 @@ def load_mappings() -> list[Mapping]:
         if isinstance(item, dict):
             out.append(Mapping.from_dict(item))
     return out
+
+
+def _scheduled_mapping(data: dict) -> Mapping:
+    """Validate every stored row before a scheduled batch can contact a provider."""
+    from toolbox.netdisk_http import validate_remote_dir
+
+    if type(data) is not dict or set(data) - set(Mapping.__dataclass_fields__):
+        raise ValueError("invalid_backup_mapping")
+    for key in ("enabled", "replace_changed", "share", "share_passcode"):
+        if key in data and type(data[key]) is not bool:
+            raise ValueError("invalid_backup_mapping")
+    if ("max_file_mb" in data and
+            (type(data["max_file_mb"]) is not int or data["max_file_mb"] < 0)):
+        raise ValueError("invalid_backup_mapping")
+    for key, maximum in (("provider", 32), ("local_dir", 4096),
+                         ("remote_dir", 4096), ("exclude", 65536),
+                         ("share_expire", 32), ("last_run", 4096),
+                         ("last_result", 4096), ("last_share_url", 8192)):
+        if key not in data:
+            continue
+        value = data[key]
+        if type(value) is not str or len(value) > maximum:
+            raise ValueError("invalid_backup_mapping")
+        allowed = "\r\n\t" if key == "exclude" else ""
+        if any((ord(char) < 32 and char not in allowed) or ord(char) == 127
+               for char in value):
+            raise ValueError("invalid_backup_mapping")
+    identity = data.get("id")
+    if type(identity) is not str or re.fullmatch(r"[A-Za-z0-9_-]{1,128}", identity) is None:
+        raise ValueError("invalid_backup_mapping")
+    provider = data.get("provider", "quark").strip()
+    if provider not in PROVIDERS:
+        raise ValueError("invalid_backup_mapping")
+    if "share_expire" in data and data["share_expire"] not in SHARE_EXPIRES:
+        raise ValueError("invalid_backup_mapping")
+    mapping = Mapping.from_dict(data)
+    validate_remote_dir(mapping.remote_dir)
+    return mapping
+
+
+@contextmanager
+def scheduled_mappings_readonly_session():
+    """Pin one native config snapshot and preflight the complete scheduled list.
+
+    The caller must leave this read session before running the engine, whose
+    existing completion paths may update public configuration. The detached
+    Mapping objects then remain the sole batch selection for that invocation.
+    """
+    from toolbox.config_manager import convert_config_readonly_session
+
+    with convert_config_readonly_session() as config:
+        raw = config.get(CFG_MAPPINGS, [])
+        if type(raw) is not list:
+            raise ValueError("invalid_backup_mapping")
+        mappings = [_scheduled_mapping(item) for item in raw]
+        if len({item.id for item in mappings}) != len(mappings):
+            raise ValueError("invalid_backup_mapping")
+        yield mappings
 
 
 def save_mappings(items: list[Mapping]) -> None:

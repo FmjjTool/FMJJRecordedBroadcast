@@ -379,12 +379,12 @@ class WechatCaptureHub:
             for stream in (process.stdin, process.stdout):
                 try:
                     stream.close()
-                except Exception:
+                except BaseException:
                     pipes_closed = False
             try:
                 exit_code = process.wait(timeout=3)
                 stopped = type(exit_code) is int
-            except Exception:
+            except BaseException:
                 pass
             with self._lock:
                 clean = (clean and stopped and pipes_closed

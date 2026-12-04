@@ -164,7 +164,7 @@ class ToolService:
         try:
             return webui_tools.convert_subtitles(
                 paths, formats, on_progress=progress,
-                is_cancelled=cancelled)
+                is_cancelled=cancelled, checkpoint=job.checkpoint)
         except webui_tools.ToolCancelled as exc:
             raise JobCancelled(str(exc)) from exc
 

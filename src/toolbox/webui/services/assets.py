@@ -77,6 +77,8 @@ class AssetService:
     def start_download(self, payload: dict) -> dict:
         if self._jobs is None:
             raise ValueError("任务服务不可用")
+        if not isinstance(payload, dict):
+            raise ValueError("下载请求格式不正确")
         paths = payload.get("paths") or []
         if not isinstance(paths, list) or not paths:
             raise ValueError("请选择要下载的条目")

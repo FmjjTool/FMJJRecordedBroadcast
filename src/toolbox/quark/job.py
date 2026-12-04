@@ -35,7 +35,12 @@ def main() -> int:
     from toolbox.quark import backup, config as qcfg
     from toolbox.quark.backup import QuarkAuthError
 
-    mappings = [m for m in qcfg.load_mappings() if m.enabled and m.local_dir]
+    try:
+        with qcfg.scheduled_mappings_readonly_session() as stored:
+            mappings = [m for m in stored if m.enabled and m.local_dir]
+    except Exception:  # noqa: BLE001 - malformed or unavailable settings never enable a batch
+        log("备份配置不可安全读取或映射格式异常，已停止")
+        return 1
     if not mappings:
         log("没有启用的备份目录，跳过本次")
         return 0

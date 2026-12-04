@@ -86,6 +86,9 @@ _MAX_ZIP_TOTAL = 2 * 1024 ** 3
 _MAX_ZIP_FILE = 512 * 1024 ** 2
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _CREATE_SUSPENDED = 0x00000004
+_INFERENCE_CLEANUP_BLOCKED = threading.Event()
+_RETAINED_SESSIONS = []
+_CLEANUP_MESSAGE = "本地推理进程收尾未确认，已保留组件占用并阻止再次启动"
 
 
 class RuntimeErrorBase(RuntimeError):
@@ -369,14 +372,27 @@ def _url_allowed(url):
 
 
 def _proxy_candidates():
+    from toolbox.subprocess_guard import ProcessError, run
     values = [os.environ.get("HTTPS_PROXY"), os.environ.get("ALL_PROXY")]
     values += [f"http://127.0.0.1:{port}" for port in (7890, 10809, 12450)]
     try:
-        result = subprocess.run(["git", "-C", str(_app_root()), "config", "--get", "http.proxy"],
-                                capture_output=True, text=True, timeout=2, creationflags=_NO_WINDOW)
-        if result.returncode == 0:
-            values.append(result.stdout.strip())
-    except (OSError, subprocess.SubprocessError):
+        from toolbox.dependency_probe import _selected_executable
+        from toolbox.windows_executable import pinned_executable
+        from toolbox.windows_process_environment import system_process_environment
+        selected = _selected_executable("git")
+        if selected is not None:
+            with pinned_executable(selected) as executable:
+                result = run([executable, "-C", str(_app_root()), "config", "--get", "http.proxy"],
+                             cwd=str(selected.parent), env=system_process_environment(),
+                             capture_output=True, text=True, encoding="utf-8", errors="strict",
+                             timeout=2, max_output_bytes=16 * 1024, check=False)
+                if (result.returncode == 0 and isinstance(result.stdout, str)
+                        and len(result.stdout) <= 2048 and len(result.stdout.splitlines()) <= 1):
+                    values.append(result.stdout.strip())
+    except ProcessError as exc:
+        if exc.reason == "cleanup":
+            raise RuntimeErrorBase("代理检测进程收尾未确认，已停止下载") from None
+    except (OSError, UnicodeError, subprocess.SubprocessError):
         pass
     seen = set()
     for value in values:
@@ -836,17 +852,22 @@ class _LocalClient(ChatClient):
         self.http.trust_env = False
 
     def _check_request_cancel(self, flag):
+        if self.owner._cleanup_failed:
+            raise RuntimeErrorBase(_CLEANUP_MESSAGE)
         try:
             _check_cancel(flag)
         except CancelledError:
             # 在向调用者报告取消前，确保本任务的 native 子进程已实际结束。
-            self.owner._stop_child()
+            if not self.owner._stop_child():
+                raise RuntimeErrorBase(_CLEANUP_MESSAGE) from None
             raise
+        if self.owner._closed or self.owner._stopped:
+            raise ChatError("本地推理会话已结束")
 
     def chat(self, system, user, *, temperature=0.3, max_tokens=8192, cancel=None, on_wait=None):
         flag = cancel or self.owner.cancel
         self._check_request_cancel(flag)
-        if self.owner._closed:
+        if self.owner._closed or self.owner._stopped:
             raise ChatError("本地推理会话已结束")
         options = self.owner.options
         body = {"model": self.model,
@@ -885,7 +906,7 @@ class _LocalClient(ChatClient):
 
 
 class LocalSession:
-    """每个任务独立的 native 子进程；with 结束必释放，不连接已有用户服务。"""
+    """每任务独立 native 子进程；退出未知时保留占用，不连接已有用户服务。"""
 
     def __init__(self, options, cancel=None, progress=None, *, root=None):
         self.options = _options(options)
@@ -899,10 +920,44 @@ class LocalSession:
         self._closed = True
         self._used = False
         self._process_lock = threading.Lock()
+        self._close_lock = threading.Lock()
         self._stop_monitor = threading.Event()
         self._job = None
+        self._job_cleanup_attempted = False
+        self._cleanup_failed = False
+        self._stopped = False
+        self._input_pins = []
+        self._monitor_thread = None
+
+    def _retain_cleanup(self):
+        self._cleanup_failed = True
+        _INFERENCE_CLEANUP_BLOCKED.set()
+        if not any(item is self for item in _RETAINED_SESSIONS):
+            _RETAINED_SESSIONS.append(self)
+
+    def _pin_entry(self, kind, identifier, progress):
+        # Read the manifest only after holding it; hash every listed input only
+        # after all file identities are fixed. Keep those pins until tree exit.
+        from toolbox.subprocess_guard import ProcessError
+        from toolbox.windows_input_pin import WindowsInputPin
+        folder = _within(self.root, "runtimes" if kind == "runtime" else "models", identifier)
+        try:
+            self._input_pins.append(WindowsInputPin(folder / "manifest.json"))
+            manifest = _read_manifest(folder, kind, identifier)
+            if not manifest:
+                return None
+            for item in manifest["files"]:
+                self._input_pins.append(WindowsInputPin(_within(folder, item["filename"])))
+            return _entry_ready(self.root, kind, identifier, verify=True, cancel=self.cancel, progress=progress)
+        except ProcessError as exc:
+            if exc.reason == "cleanup":
+                self._retain_cleanup()
+                raise RuntimeErrorBase(_CLEANUP_MESSAGE) from None
+            raise RuntimeErrorBase("本地推理输入无法安全固定，已拒绝启动") from None
 
     def __enter__(self):
+        if _INFERENCE_CLEANUP_BLOCKED.is_set():
+            raise RuntimeErrorBase(_CLEANUP_MESSAGE)
         if self._used:
             raise RuntimeErrorBase("本地推理会话不能重复进入，请为新任务创建新会话")
         self._used = True
@@ -916,10 +971,10 @@ class LocalSession:
         try:
             opts = self.options
             _report(self.progress, 0, "正在校验本地推理组件…")
-            runtime = _entry_ready(self.root, "runtime", opts["backend"], verify=True, cancel=self.cancel,
-                                   progress=lambda p, m: _report(self.progress, p * 2 // 100, m))
-            model = _entry_ready(self.root, "model", opts["model"], verify=True, cancel=self.cancel,
-                                 progress=lambda p, m: _report(self.progress, 2 + p * 3 // 100, m))
+            runtime = self._pin_entry("runtime", opts["backend"],
+                                      lambda p, m: _report(self.progress, p * 2 // 100, m))
+            model = self._pin_entry("model", opts["model"],
+                                    lambda p, m: _report(self.progress, 2 + p * 3 // 100, m))
             if not runtime:
                 raise RuntimeErrorBase("所选运行模块未安装或校验失败，请在全局设置中安装")
             if not model:
@@ -937,7 +992,8 @@ class LocalSession:
                        str(opts["gpu_layers"] if opts["backend"] == "vulkan" else 0)]
             if opts["threads"]:
                 command += ["--threads", str(opts["threads"])]
-            env = {k: v for k, v in os.environ.items() if not k.startswith("LLAMA_")}
+            from toolbox.windows_process_environment import system_process_environment
+            env = system_process_environment()
             env["LLAMA_API_KEY"] = token  # 临时会话令牌不放入命令行、配置或日志。
             from toolbox.process_tree import create_kill_job, assign_job
             self._job = create_kill_job()
@@ -954,9 +1010,18 @@ class LocalSession:
             try:
                 from toolbox.subprocess_guard import _resume_windows
                 _resume_windows(self.process)
-            except Exception:
+            except Exception as exc:
+                if getattr(exc, "reason", None) == "cleanup":
+                    # Stop the child we know before the sticky cleanup failure
+                    # prevents further attempts; keep pins and the store lease.
+                    try:
+                        self._stop_child()
+                    finally:
+                        self._retain_cleanup()
+                    raise RuntimeErrorBase(_CLEANUP_MESSAGE) from None
                 raise RuntimeErrorBase("本地推理进程无法安全恢复，已拒绝启动") from None
-            threading.Thread(target=self._monitor_cancel, daemon=True).start()
+            self._monitor_thread = threading.Thread(target=self._monitor_cancel, daemon=True)
+            self._monitor_thread.start()
             self.client = _LocalClient(self, f"http://127.0.0.1:{port}/v1", token)
             _report(self.progress, 5, "正在加载本地模型，首次加载可能需要一些时间…")
             deadline = time.monotonic() + 300
@@ -992,36 +1057,74 @@ class LocalSession:
 
     def _stop_child(self):
         with self._process_lock:
-            if self.process is not None and self.process.poll() is None:
-                with contextlib.suppress(OSError):
-                    self.process.terminate()
+            if self._cleanup_failed:
+                return False
+            self._stopped = True
+            ok = True
+            if self._job is not None and not self._job_cleanup_attempted:
+                from toolbox.process_tree import terminate_job_preserving_handle, close_job
+                self._job_cleanup_attempted = True
                 try:
-                    self.process.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    with contextlib.suppress(OSError):
-                        self.process.kill()
-                    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
+                    terminated = bool(terminate_job_preserving_handle(self._job))
+                except Exception:
+                    terminated = False
+                try:
+                    closed = bool(close_job(self._job))
+                except Exception:
+                    closed = False
+                if closed:
+                    self._job = None
+                ok = terminated and closed
+            if self.process is not None:
+                try:
+                    if self.process.poll() is None:
+                        # Also covers a child created suspended but never assigned
+                        # to the Job. Only this session's exact Popen is touched.
+                        with contextlib.suppress(OSError):
+                            self.process.terminate()
+                        try:
+                            self.process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            with contextlib.suppress(OSError):
+                                self.process.kill()
+                            self.process.wait(timeout=2)
+                    else:
                         self.process.wait(timeout=2)
-                except OSError:
-                    pass
-            if self._job:
-                from toolbox.process_tree import terminate_job
-                terminate_job(self._job)
-                self._job = None
+                except Exception:
+                    ok = False
+            if not ok:
+                self._retain_cleanup()
+                return False
+            self.process = None
+            return True
 
     def close(self):
-        if self._closed:
-            return
-        self._closed = True
-        self._stop_monitor.set()
-        try:
-            self._stop_child()
-            if self.client:
-                self.client.close()
-        finally:
-            if self.guard:
-                self.guard.__exit__(None, None, None)
-                self.guard = None
+        with self._close_lock:
+            if self._closed:
+                return
+            self._stop_monitor.set()
+            if not self._stop_child():
+                raise RuntimeErrorBase(_CLEANUP_MESSAGE)
+            try:
+                monitor = self._monitor_thread
+                if (monitor is not None and monitor is not threading.current_thread()
+                        and monitor.ident is not None):
+                    monitor.join(timeout=2)
+                    if monitor.is_alive():
+                        raise RuntimeErrorBase(_CLEANUP_MESSAGE)
+                if self.client:
+                    self.client.close()
+                while self._input_pins:
+                    if not self._input_pins[-1].close():
+                        raise RuntimeErrorBase(_CLEANUP_MESSAGE)
+                    self._input_pins.pop()
+                if self.guard:
+                    self.guard.__exit__(None, None, None)
+                    self.guard = None
+            except Exception:
+                self._retain_cleanup()
+                raise RuntimeErrorBase(_CLEANUP_MESSAGE) from None
+            self._closed = True
 
     def __exit__(self, *_):
         self.close()

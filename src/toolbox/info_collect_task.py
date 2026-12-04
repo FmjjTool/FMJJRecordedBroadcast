@@ -21,6 +21,8 @@ TASK_NAME = _scheduler.TASK_NAMES["info"]
 FLAG = _scheduler.CLI_FLAGS["info"]
 COUNT_PER_ACCOUNT = 20
 LOG_MAX_BYTES = 1024 * 1024
+MAX_TASK_ITEMS = 100_000
+MAX_TASK_SECONDS = 3600
 
 
 def _config_dir() -> Path:
@@ -42,13 +44,23 @@ def log(message: str) -> None:
 
 def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None) -> tuple[int, int]:
     """抓取全部信息获取账号的最新作品，返回 (账号数, 入库条数)。"""
-    from accounts_manager import load_accounts
-    from toolbox.account_collection import collect_accounts
+    from accounts_manager import Account, open_registry_session
+    from toolbox.account_collection import collect_accounts, validate_collection_limits
     from toolbox.collected_store import ingest_items
+    from platforms import URLRecognizer
+    from urllib.parse import urlsplit
 
-    accounts = [a for a in load_accounts() if getattr(a, "url", "")]
-    if not accounts:
-        return 0, 0
+    validate_collection_limits(count)
+    hosts = {
+        "bilibili": {"space.bilibili.com"},
+        "acfun": {"acfun.cn", "www.acfun.cn"},
+        "douyin": {"douyin.com", "www.douyin.com"},
+        "weibo": {"weibo.com", "www.weibo.com", "weibo.cn", "m.weibo.cn"},
+        "kuaishou": {"kuaishou.com", "www.kuaishou.com"},
+        "xiaohongshu": {"xiaohongshu.com", "www.xiaohongshu.com"},
+    }
+    added = 0
+    failed = False
 
     def emit(line: str) -> None:
         line = clean_message(line)
@@ -57,10 +69,16 @@ def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None) -> tuple[int, int
             progress(line)
 
     def persist(posts, incremental):
-        ingest_items(posts, incremental=True)
-        return "", {}
+        nonlocal added
+        receipt = ingest_items(posts, incremental=True, strict=True)
+        added += sum(receipt.values())
+        return "", receipt
 
     def on_event(event):
+        nonlocal failed
+        if (event.get("type") == "limited" or
+                (event.get("type") == "account" and event.get("status") != "done")):
+            failed = True
         if event.get("type") == "progress":
             parts = []
             for value in (event.get("done", 0), event.get("total", 0),
@@ -74,10 +92,32 @@ def collect_all(count: int = COUNT_PER_ACCOUNT, progress=None) -> tuple[int, int
             if text:
                 emit(text)
 
-    total, _logs, _posts = collect_accounts(
-        accounts, int(count or COUNT_PER_ACCOUNT), incremental=True,
-        on_event=on_event, persist_batch=persist)
-    return len(accounts), int(total or 0)
+    # Keep the native registry read handle until every worker and persistence
+    # callback has finished; validate the complete batch before any submission.
+    with open_registry_session() as session:
+        accounts = []
+        for row in session.items:
+            account = Account(**{key: value for key, value in row.items() if key != "_line"})
+            try:
+                target = urlsplit(account.url)
+                platform = URLRecognizer.recognize(account.url)
+                if (target.scheme not in ("https", "http") or
+                        target.hostname not in hosts.get(platform, ()) or
+                        target.username is not None or target.password is not None or
+                        target.fragment or "\\" in account.url or
+                        target.port not in (None, 443 if target.scheme == "https" else 80)):
+                    raise ValueError
+            except (TypeError, ValueError):
+                raise ValueError("信息获取账号链接无效，请先在账号页核对") from None
+            accounts.append(account)
+        if not accounts:
+            return 0, 0
+        collect_accounts(
+            accounts, count, incremental=True, on_event=on_event, persist_batch=persist,
+            max_items=MAX_TASK_ITEMS, max_seconds=MAX_TASK_SECONDS)
+        if failed:
+            raise RuntimeError("信息获取未全部完成，已入库的完整记录保留")
+        return len(accounts), added
 
 
 def main() -> int:

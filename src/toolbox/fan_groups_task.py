@@ -237,8 +237,42 @@ def snapshot_all(progress=None) -> tuple[int, int]:
     """逐个订阅账号重新查询并写快照，返回 (成功, 总数)。"""
     from platforms import fan_groups as fg
     from toolbox import qq_groups_store as store
+    from toolbox.fan_groups_http import scope
+    from urllib.parse import urlsplit
+    import re
 
-    targets = load_targets()
+    hosts = {
+        "bilibili": {"space.bilibili.com"},
+        "weibo": {"weibo.com", "www.weibo.com", "weibo.cn", "m.weibo.cn"},
+        "douyin": {"douyin.com", "www.douyin.com"},
+        "qqgroup": {"qun.qq.com", "www.qun.qq.com", "jq.qq.com"},
+    }
+    # One native list/configuration lifetime and one aggregate network/output
+    # budget cover every target, including earlier successful snapshots.
+    with safe_target_session() as session, scope():
+        targets = session.items
+        for target in targets:
+            platform, value = target["platform"], target["input"]
+            fg.extract_owner_id(platform, value)
+            if "://" in value:
+                try:
+                    parsed = urlsplit(value)
+                    if (parsed.scheme not in ("https", "http") or
+                            parsed.hostname not in hosts[platform] or
+                            parsed.username is not None or parsed.password is not None or
+                            parsed.fragment or "\\" in value or
+                            parsed.port not in (None, 443 if parsed.scheme == "https" else 80)):
+                        raise ValueError
+                except (TypeError, ValueError):
+                    raise ValueError("粉丝群订阅链接无效，请先在账号页核对") from None
+            elif re.fullmatch(r'[A-Za-z0-9_-]{20,256}' if platform == "douyin"
+                              else r'[0-9]{1,20}', value) is None:
+                raise ValueError("粉丝群订阅须为完整官方链接或有效账号标识")
+        return _snapshot_targets(targets, fg, store, progress)
+
+
+def _snapshot_targets(targets, fg, store, progress):
+    """Run only the prevalidated, natively pinned scheduled target list."""
     ok = 0
     for index, target in enumerate(targets, 1):
         platform, value = target["platform"], target["input"]
@@ -249,16 +283,19 @@ def snapshot_all(progress=None) -> tuple[int, int]:
         try:
             owner_id, groups = fg.fetch_groups(platform, value)
             if platform == "qqgroup":
+                from toolbox.fan_groups_http import check, reserve_output
                 # QQ群：头像进各自群目录，人数历史进 SQLite（不写 JSON 快照）
                 for group in groups:
                     fg.download_group_avatar(group)
-                previous = store.latest_snapshot(owner_id)
-                changes = fg.diff_members(groups, previous)
-                for group in groups:
-                    store.record(group, source="task")
+                with store.safe_history_session(write=True, check=check,
+                                                reserve=reserve_output) as (history, _binding):
+                    previous = history.latest(owner_id)
+                    changes = fg.diff_members(groups, {"groups": [previous]} if previous else None)
+                    for group in groups:
+                        history.record(group, source="task")
                 moved = sum(1 for v in changes.values() if v)
                 log(f"{label} {owner_id}：{len(groups)} 个群，人数变化 {moved} 个，"
-                    f"已写入数据库（累计 {store.count(owner_id)} 条）")
+                    "已写入数据库")
                 ok += 1
                 continue
             previous = fg.load_latest(platform, owner_id)
@@ -278,10 +315,10 @@ def main() -> int:
     try:
         from toolbox.config_manager import init_all_configs
         init_all_configs()
-        if not load_targets():
+        ok, total = snapshot_all(progress=log)
+        if total == 0:
             log("尚未订阅任何粉丝群账号或 QQ 群，跳过")
             return 1
-        ok, total = snapshot_all(progress=log)
         log(f"===== 粉丝群快照定时任务结束：成功 {ok}/{total} =====")
         return 0 if ok == total else 1
     except Exception as exc:  # noqa: BLE001
