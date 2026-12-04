@@ -1,7 +1,8 @@
 """腾讯文档完整物理数据根的协作磁盘预留。
 
-总额包含全部代际、stage、数据库/WAL、日志、报表、图片及遗留 part/tmp。
-预留是新增峰值而非净增长，故并发写入时保守计费；不自动删除历史资源。
+核算包含全部代际、stage、数据库/WAL、日志、报表、图片及遗留 part/tmp。
+历史总量仅用于诊断，不作为新增操作的容量门槛；不自动删除历史资源。
+预留记录单次操作的新增峰值而非净增长，各操作仍须遵守自身输入上限。
 锁只协调遵守本协议的 writer，不提供恶意目录替换或操作系统磁盘配额。
 """
 from __future__ import annotations
@@ -17,6 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+# 单次操作的声明上限，不是物理数据根的历史总量上限。
 MAX_RESOURCE_BYTES = 4 * 1024 * 1024 * 1024
 MAX_RESOURCE_FILES = 200_000
 SCAN_SECONDS = 10.0
@@ -173,8 +175,9 @@ def _root(root):
 
 
 def check_capacity(root=None, *, additional=0, check=None) -> int:
-    """核对全根实际文件、活跃预留与新增峰值；返回当前实际字节数。
+    """诊断全根实际文件并校验活跃预留；返回当前实际字节数。
 
+    additional 仍受单操作上限约束；历史总量不阻止新的有界操作。
     此接口协调本应用 writer，不宣称阻止外部进程绕过协议直接写盘。
     """
     if type(additional) is not int or not 0 <= additional <= MAX_RESOURCE_BYTES:
@@ -184,8 +187,7 @@ def check_capacity(root=None, *, additional=0, check=None) -> int:
     root = _root(root)
     with _gate(root, check):
         used = _used(root, check)
-        if used + _reserved(root, check) + additional > MAX_RESOURCE_BYTES:
-            raise ResourceLimitError("腾讯文档数据总额已达到 4GiB，请手动管理历史资源")
+        _reserved(root, check)
     check()
     return used
 
@@ -237,8 +239,8 @@ def reserve(peak_bytes: int, *, root=None, check=None):
     lease_path = root / (_PREFIX + uuid.uuid4().hex + ".lease")
     try:
         with _gate(root, check):
-            if _used(root, check) + _reserved(root, check) + peak_bytes > MAX_RESOURCE_BYTES:
-                raise ResourceLimitError("腾讯文档数据总额已达到 4GiB，请手动管理历史资源")
+            # 校验活跃租约，但不以全库历史扫描或累计字节数作为准入条件。
+            _reserved(root, check)
             lease = _open(lease_path, exclusive=True)
             if not _try_lock(lease):
                 raise ResourceLimitError("采集资源预留失败")
@@ -271,7 +273,7 @@ def reserve_output(target, peak_bytes: int, *, check=None):
     """Reserve an output's added payload peak only inside the physical root.
 
     None is for a caller whose default output is inside that root. Explicit
-    external exports keep their own sink limits and do not consume this quota.
+    external exports keep their own sink limits and need no root reservation.
     Resolving the configured root here never creates it; reserve creates its
     control files only after the output has been classified. This cooperative
     payload reservation does not account for future directory/lease entries or
@@ -386,7 +388,8 @@ class ResourceUsage:
     root_exists: bool
 
     def __post_init__(self):
-        _v2_amount(self.file_bytes, MAX_RESOURCE_BYTES)
+        if type(self.file_bytes) is not int or self.file_bytes < 0:
+            raise ResourceLimitError("采集资源核账无效")
         for amount in (self.files, self.dirs, self.entries):
             _v2_amount(amount, MAX_RESOURCE_FILES)
         if (type(self.root_exists) is not bool or self.entries != self.files + self.dirs or
@@ -545,7 +548,7 @@ def measure_usage(root=None, *, check=None) -> ResourceUsage:
                         used += info.st_size
                     else:
                         raise ResourceLimitError("采集资源文件无效")
-                    if used > MAX_RESOURCE_BYTES or files + dirs > MAX_RESOURCE_FILES:
+                    if files + dirs > MAX_RESOURCE_FILES:
                         raise ResourceLimitError("采集资源核账超出限制")
             if _v2_stamp(folder.lstat()) != _v2_stamp(before):
                 raise ResourceLimitError("采集资源核账期间发生变化")
