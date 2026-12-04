@@ -1,13 +1,14 @@
 """文件时间规则（Qt-free）：解析时间文本、按文件名提取时间、写入文件时间。
 
 桌面「批量改名 → 时间修改」页与 WebUI 共用这一份实现：只改文件的修改 /
-创建 / 访问时间，不改文件名与内容。Windows 下创建时间走 win32file，
-缺 pywin32 时回落 ctypes。
+创建 / 访问时间，不改文件名与内容。写入仅支持本地 NTFS，
+通过原生无链接句柄一次设置并读回核查，不安全时拒绝。
 """
 
 from __future__ import annotations
 
 import os
+import math
 import re
 from datetime import datetime
 
@@ -45,7 +46,10 @@ def parse_offset(text: str) -> float | str:
     if not match:
         return "偏移格式错误（示例：-210m、+2h、-30s、+1d）"
     sign = 1 if match.group(1) == "+" else -1
-    return sign * float(match.group(2)) * _OFFSET_UNITS[match.group(3)]
+    value = sign * float(match.group(2)) * _OFFSET_UNITS[match.group(3)]
+    if not math.isfinite(value) or abs(value) > 253402300799:
+        return "偏移量超出有效范围"
+    return value
 
 
 def parse_time_from_name(name: str) -> tuple[float, float, float] | None:
@@ -101,42 +105,36 @@ def compute_times(path: str, mode: str, value: str = "",
 
 def set_file_times(path: str, atime: float, mtime: float,
                    ctime: float | None) -> None:
-    """写入文件时间。ctime 仅 Windows 生效（pywin32 优先，无则 ctypes）。"""
-    os.utime(path, (atime, mtime))
-    if ctime is None or os.name != "nt":
-        return
-    try:
-        import pywintypes
-        import win32file
-        handle = win32file.CreateFileW(path, win32file.GENERIC_WRITE, 0, None,
-                                       win32file.OPEN_EXISTING, 0, None)
-        try:
-            win32file.SetFileTime(handle, pywintypes.Time(ctime),
-                                  pywintypes.Time(atime),
-                                  pywintypes.Time(mtime))
-        finally:
-            win32file.CloseHandle(handle)
-    except ImportError:
-        import ctypes
-        from ctypes import wintypes
+    """通过持有的无链接 NTFS 句柄一次写入并核查三个时间。"""
+    from toolbox.file_time_store import timestamp_target
 
-        def _ft(ts: float) -> wintypes.FILETIME:
-            value = int(ts * 10_000_000) + 116444736000000000
-            ft = wintypes.FILETIME()
-            ft.dwLowDateTime = value & 0xFFFFFFFF
-            ft.dwHighDateTime = value >> 32
-            return ft
+    with timestamp_target(path) as target:
+        target.set(atime, mtime, ctime)
 
-        kernel32 = ctypes.windll.kernel32
-        create_time = _ft(ctime)
-        access_time = _ft(atime)
-        write_time = _ft(mtime)
-        handle = kernel32.CreateFileW(str(path), 0x40000000, 0, None, 3, 0x80,
-                                      None)
-        if handle != -1:
-            try:
-                kernel32.SetFileTime(handle, ctypes.byref(create_time),
-                                     ctypes.byref(access_time),
-                                     ctypes.byref(write_time))
-            finally:
-                kernel32.CloseHandle(handle)
+
+def apply_time_rule(path: str, mode: str, value: str = "", offset: str = "",
+                    *, expected=None, expected_parent=None) -> str | None:
+    """执行时从同一文件句柄计算偏移，避免路径重开或混用快照。"""
+    from toolbox.file_time_store import timestamp_target
+
+    with timestamp_target(path, expected=expected, expected_parent=expected_parent) as target:
+        times = compute_pinned_times(path, target.times, mode, value, offset)
+        if isinstance(times, str):
+            return times
+        target.set(*times)
+    return None
+
+
+def compute_pinned_times(path, current, mode, value="", offset=""):
+    """Apply the shared rule to timestamps read through the pinned owner."""
+    if mode == "set":
+        stamp = parse_time_text(value)
+        if stamp is None:
+            return "时间格式错误"
+        return (stamp, stamp, stamp)
+    if mode == "offset":
+        delta = parse_offset(offset)
+        return delta if isinstance(delta, str) else tuple(item + delta for item in current)
+    if mode == "name":
+        return parse_time_from_name(os.path.basename(path)) or "文件名无时间"
+    return "未知的时间修改方式"

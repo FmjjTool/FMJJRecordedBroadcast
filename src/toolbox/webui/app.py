@@ -78,7 +78,7 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     local_llm = LocalLLMService(jobs)
     image_sorter = ImageSorterService(jobs)
     rename_batch = RenameBatchService(isolated=isolated)
-    file_time = FileTimeService(isolated=isolated)
+    file_time = FileTimeService(jobs, isolated=isolated)
     tickets = TicketsService(jobs)
     music_playlist = MusicPlaylistService(jobs)
     music_download = MusicDownloadService(jobs)
@@ -816,12 +816,13 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     server.get("/api/file-time", lambda req: file_time.overview())
 
     def file_time_preview(req):
-        return file_time.preview(dict(req.json or {}))
+        return file_time.preview(req.json)
     server.post("/api/file-time/preview", file_time_preview)
 
     def file_time_apply(req):
-        return file_time.apply(dict(req.json or {}))
+        return file_time.start_apply(req.json)
     server.post("/api/file-time/apply", file_time_apply)
+    server.post("/api/file-time/status", lambda req: file_time.request_status(req.json))
 
     server.get("/api/tickets", lambda req: tickets.overview())
 

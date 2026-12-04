@@ -2769,6 +2769,26 @@
       cleanupObserver.observe(document.body, { childList: true, subtree: true });
 
       function buildFileTimeCard(host) {
+        var timeState = batchState.file_time || (batchState.file_time = {});
+        if (!timeState.restored) {
+          timeState.restored = true;
+          try {
+            var saved = JSON.parse(sessionStorage.getItem('file-time-pending') || 'null');
+            if (saved && /^[0-9a-f]{32}$/.test(saved.service_id)
+                && /^[0-9a-f]{32}$/.test(saved.request_id)) {
+              timeState.serviceId = saved.service_id; timeState.requestId = saved.request_id;
+              timeState.jobId = saved.job_id || ''; timeState.pending = true;
+            }
+          } catch (_) {}
+        }
+        var previewSerial = 0;
+        var previewKey = '';
+        var readyCount = 0;
+        var watching = '';
+        var watchSerial = 0;
+        var epochSerial = 0;
+        var recoveryServiceId = '';
+        var recoveryBusy = false;
         var modeSel = h('select', { class: 'select' },
           h('option', { value: 'set' }, '指定时间'),
           h('option', { value: 'offset' }, '偏移量'),
@@ -2790,6 +2810,139 @@
         }, '只改文件的修改 / 创建 / 访问时间，不改文件名与内容；'
           + '范围沿用上方「文件夹 / 子文件夹 / 类型」。');
         var tableHost = h('div');
+        var jobHost = h('div');
+        var checkBtn = h('button', { class: 'btn', type: 'button', disabled: !timeState.pending }, '查询本次结果');
+        var recoverBtn = h('button', { class: 'btn', type: 'button', hidden: true, disabled: true }, '核对后重新预览');
+        var scopeLine = h('div', { class: 'muted small', style: 'margin:8px 0' });
+        var scopeBtn = h('button', { class: 'btn', type: 'button' }, '选择文件范围');
+        scopeBtn.addEventListener('click', function () { showTab('rename'); });
+
+        function savePending() {
+          try {
+            if (timeState.pending) sessionStorage.setItem('file-time-pending', JSON.stringify({
+              service_id: timeState.serviceId, request_id: timeState.requestId, job_id: timeState.jobId || ''
+            }));
+            else sessionStorage.removeItem('file-time-pending');
+            return true;
+          } catch (_) { return false; }
+        }
+
+        function active() { return current() && host.isConnected; }
+
+        function invalidate() {
+          previewSerial += 1; previewKey = ''; readyCount = 0; applyBtn.disabled = true;
+          scopeLine.textContent = '文件范围：' + (pathInput.value.trim() || '尚未选择文件夹')
+            + (recursiveCb.checked ? '（含子文件夹）' : '（仅本层）');
+        }
+
+        function lockControls() {
+          prevBtn.disabled = !!timeState.pending || recoveryBusy;
+          applyBtn.disabled = true;
+          modeSel.disabled = !!timeState.pending || recoveryBusy;
+          valueInput.disabled = !!timeState.pending || recoveryBusy || modeSel.value !== 'set';
+          offsetInput.disabled = !!timeState.pending || recoveryBusy || modeSel.value !== 'offset';
+          checkBtn.disabled = !timeState.pending || recoveryBusy;
+          recoverBtn.hidden = !timeState.pending || !recoveryServiceId;
+          recoverBtn.disabled = !timeState.pending || !recoveryServiceId || recoveryBusy;
+        }
+
+        function serviceId(result) {
+          return result && typeof result.service_id === 'string' && result.service_id.length === 32 && /^[0-9a-f]{32}$/.test(result.service_id)
+            ? result.service_id : '';
+        }
+
+        function refreshRecovery() {
+          if (!active() || !timeState.pending || recoveryBusy) return;
+          var serial = ++epochSerial, prior = timeState.serviceId, request = timeState.requestId;
+          api('/api/file-time').then(function (result) {
+            if (!active() || !timeState.pending || recoveryBusy || serial !== epochSerial
+                || timeState.serviceId !== prior || timeState.requestId !== request) return;
+            var latest = serviceId(result);
+            recoveryServiceId = latest && latest !== prior ? latest : '';
+            lockControls();
+          }).catch(function () {
+            if (active() && serial === epochSerial && !recoveryBusy) {
+              recoveryServiceId = ''; lockControls();
+            }
+          });
+        }
+
+        function confirmRecovery() {
+          return new Promise(function (resolve) {
+            var previous = document.activeElement, finished = false;
+            var dialog = h('dialog', { class: 'preview-overlay', 'aria-label': '核对后重新预览', 'aria-modal': 'true',
+              style: 'width:100%;height:100%;max-width:none;max-height:none;margin:0;border:0;box-sizing:border-box;color:var(--text)' });
+            var cancel = h('button', { class: 'btn', type: 'button' }, '取消');
+            var accept = h('button', { class: 'btn primary', type: 'button' }, '已核对，重新预览');
+            var box = h('div', { class: 'preview-box', style: 'width:720px;max-width:100%;min-width:0' },
+              h('div', { class: 'preview-caption' }, '核对后重新预览'),
+              h('div', { style: 'padding:12px;overflow:auto;overflow-wrap:anywhere' },
+                h('div', null, '上次时间修改的执行结果无法在当前服务中核查，可能已经部分完成。'),
+                h('div', { style: 'margin-top:8px' }, '请确认旧任务已经停止，并已逐项核对所选文件的当前时间。'),
+                h('div', { style: 'margin-top:8px' }, '确认后仅允许重新预览，不会重发旧任务或自动应用偏移；实际文件及已有结果均保留。默认取消。')),
+              h('div', { class: 'toolbar', style: 'padding:12px;justify-content:flex-end;margin:0;flex-wrap:wrap' }, cancel, accept));
+            function close(value) {
+              if (finished) return; finished = true; clearTimeout(timeout); observer.disconnect();
+              if (dialog.open) dialog.close(); dialog.remove();
+              if (previous && previous.isConnected) previous.focus();
+              resolve(value === true && active());
+            }
+            var observer = new MutationObserver(function () { if (!active()) close(false); });
+            var timeout = setTimeout(function () { close(false); }, 60000);
+            cancel.addEventListener('click', function () { close(false); });
+            accept.addEventListener('click', function () { close(true); });
+            dialog.addEventListener('cancel', function (event) { event.preventDefault(); close(false); });
+            dialog.addEventListener('click', function (event) { if (event.target === dialog) close(false); });
+            dialog.addEventListener('keydown', function (event) {
+              if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); }
+              if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(false); }
+            });
+            dialog.appendChild(box); host.appendChild(dialog);
+            observer.observe(document.body, { childList: true, subtree: true });
+            if (typeof dialog.showModal !== 'function') { close(false); return; }
+            try { dialog.showModal(); cancel.focus(); } catch (_) { close(false); }
+          });
+        }
+
+        function recoverPreview() {
+          if (!active() || !timeState.pending || recoveryBusy || !recoveryServiceId) return;
+          var prior = timeState.serviceId, request = timeState.requestId, reviewed = recoveryServiceId;
+          recoveryBusy = true; epochSerial += 1; lockControls();
+          confirmRecovery().then(function (accepted) {
+            if (!accepted || !active() || !timeState.pending
+                || timeState.serviceId !== prior || timeState.requestId !== request) return;
+            return api('/api/file-time').then(function (result) {
+              if (!active() || !timeState.pending || timeState.serviceId !== prior || timeState.requestId !== request) return;
+              var latest = serviceId(result);
+              if (!latest || latest === prior || latest !== reviewed) {
+                recoveryServiceId = latest && latest !== prior ? latest : '';
+                statLine.textContent = '服务状态已变化或无法核查；再次应用保持暂停，请重新查询并核对。';
+                return;
+              }
+              try {
+                sessionStorage.removeItem('file-time-pending');
+                if (sessionStorage.getItem('file-time-pending') !== null) throw new Error('pending retained');
+              } catch (_) {
+                savePending();
+                statLine.textContent = '待核查编号未能清除；再次应用保持暂停，请保留本页并重试核对。';
+                return;
+              }
+              timeState.pending = false; timeState.serviceId = latest;
+              timeState.requestId = ''; timeState.jobId = '';
+              recoveryServiceId = ''; watching = ''; watchSerial += 1;
+              jobHost.replaceChildren(); tableHost.replaceChildren(); invalidate();
+              statLine.textContent = '已确认旧任务停止并完成人工核对；请按当前文件时间重新预览，应用仍需再次确认。';
+            }).catch(function () {
+              if (active()) {
+                recoveryServiceId = '';
+                statLine.textContent = '当前服务状态读取失败；再次应用保持暂停，请重新查询并核对。';
+              }
+            });
+          }).finally(function () {
+            recoveryBusy = false;
+            if (active()) lockControls();
+          });
+        }
 
         function payload() {
           return {
@@ -2804,20 +2957,17 @@
 
         function syncMode() {
           var mode = modeSel.value;
-          valueInput.disabled = mode !== 'set';
-          offsetInput.disabled = mode !== 'offset';
           modeHint.textContent = mode === 'set'
             ? '按指定时间写入修改 / 创建 / 访问时间'
             : (mode === 'offset' ? '在当前时间上整体加减'
               : '从文件名里的日期推断，识别不到会跳过');
-          applyBtn.disabled = true;
+          invalidate(); lockControls();
         }
 
         function renderRows(data) {
           var ready = data.ready || 0;
           statLine.textContent = '共 ' + fmtNumber(data.total) + ' 个文件 · 可应用 '
             + fmtNumber(ready)
-            + (data.truncated ? '（超过 2000 个，已截断）' : '')
             + ' · 应用前会再次计算并二次确认';
           var rows = data.rows || [];
           if (!rows.length) {
@@ -2848,51 +2998,138 @@
           tableHost.replaceChildren(h('div', { class: 'table-wrap' },
             h('table', { class: 'db-table' },
               h('thead', null, head), body)));
-          applyBtn.disabled = !ready;
+          readyCount = ready;
+          applyBtn.disabled = !!timeState.pending || !ready;
         }
 
         function preview() {
+          if (timeState.pending) return;
           var data = payload();
           if (!data.path) {
             toast('请先在上方填写文件夹', 'warning');
             return;
           }
           setLoading(tableHost, '正在计算新时间…');
+          var serial = ++previewSerial;
+          var key = JSON.stringify(data);
+          previewKey = ''; readyCount = 0; prevBtn.disabled = true;
           applyBtn.disabled = true;
-          post('/api/file-time/preview', data).then(renderRows)
+          post('/api/file-time/preview', data).then(function (result) {
+            if (!active() || timeState.pending || serial !== previewSerial || key !== JSON.stringify(payload())) return;
+            previewKey = key;
+            renderRows(result);
+          })
             .catch(function (error) {
-              setError(tableHost, error, preview);
+              if (active() && serial === previewSerial) setError(tableHost, error, preview);
+            }).finally(function () { if (active() && !timeState.pending) prevBtn.disabled = false; });
+        }
+
+        function showReceipt(job) {
+          if (!active()) return;
+          var result = job.result;
+          if (!result || !Array.isArray(result.rows) || result.uncertain) {
+            statLine.textContent = '执行结果未能完整核查，请先核对文件时间；本页暂停再次应用。可继续查询本次结果。';
+            timeState.pending = true; savePending(); lockControls();
+            return;
+          }
+          var body = h('tbody');
+          result.rows.forEach(function (row) {
+            body.appendChild(h('tr', null, h('td', { class: 'num' }, row.index + 1),
+              h('td', null, row.name || '文件 ' + (row.index + 1)), h('td', null, row.status)));
+          });
+          tableHost.replaceChildren(h('div', { class: 'table-wrap' }, h('table', { class: 'db-table' },
+            h('thead', null, h('tr', null, h('th', null, '序号'), h('th', null, '文件'), h('th', null, '执行结果'))), body)));
+          statLine.textContent = result.summary || ('已修改 ' + result.applied + ' 个文件');
+          if (result.stopped) statLine.textContent += '；已停止后续文件，已完成部分保留。';
+          statLine.textContent += ' 再次操作前请重新预览。';
+          timeState.pending = false; timeState.jobId = ''; timeState.requestId = '';
+          savePending(); invalidate(); lockControls();
+        }
+
+        function watch(jobId) {
+          if (!active() || watching === jobId) return;
+          var serial = ++watchSerial;
+          watching = jobId; timeState.jobId = jobId; savePending();
+          watchJob(jobHost, jobId, null, { cancelable: true, indeterminate: true,
+            preserveCancelledProgress: true, preserveErrorProgress: true, clearPollErrorOnSuccess: true,
+            onSettled: function (job) { if (serial !== watchSerial) return; watching = ''; showReceipt(job); },
+            onPollError: function () {
+              if (serial !== watchSerial) return;
+              watching = '';
+              if (active()) statLine.textContent = '任务状态读取失败；再次应用已暂停，请查询本次结果。';
+            }
+          });
+        }
+
+        function acceptStatus(result) {
+          if (!active()) return;
+          if (result.found && result.job) {
+            var job = result.snapshot;
+            if (job && ['done', 'error', 'cancelled'].indexOf(job.status) >= 0) {
+              watching = ''; jobHost.replaceChildren(); showReceipt(job);
+            } else watch(result.job);
+          } else if (result.found && result.state === 'rejected') {
+            timeState.pending = false; timeState.requestId = ''; savePending();
+            invalidate(); lockControls();
+            statLine.textContent = '本次任务未启动，没有修改文件时间；请重新预览后再操作。';
+          } else {
+            statLine.textContent = '尚未找到可核查的本次回执；再次应用已暂停。请继续查询并核对文件时间。';
+          }
+        }
+
+        function queryStatus() {
+          if (!timeState.pending || checkBtn.disabled) return;
+          var prior = timeState.serviceId, request = timeState.requestId;
+          checkBtn.disabled = true;
+          post('/api/file-time/status', { service_id: prior, request_id: request })
+            .then(function (result) {
+              if (timeState.pending && timeState.serviceId === prior && timeState.requestId === request) acceptStatus(result);
+            }).catch(function () {
+              if (active() && timeState.pending && timeState.serviceId === prior && timeState.requestId === request)
+                statLine.textContent = '无法查询本次执行结果，请核对文件时间；再次应用保持暂停。';
+            }).finally(function () {
+              if (active() && timeState.serviceId === prior && timeState.requestId === request) { lockControls(); refreshRecovery(); }
             });
         }
 
         applyBtn.addEventListener('click', function () {
+          if (timeState.pending || !readyCount || previewKey !== JSON.stringify(payload())) return;
           var data = payload();
           if (!window.confirm('将修改「' + data.path + '」下文件的时间。\n\n'
             + '只改时间元数据，不改文件名与内容；无法计算的文件会跳过。\n\n'
             + '确定继续？')) {
             return;
           }
-          applyBtn.disabled = true;
-          post('/api/file-time/apply', Object.assign(data, { confirmed: true }))
+          if (!window.crypto || !window.crypto.getRandomValues || !timeState.serviceId) {
+            toast('任务保护不可用，请刷新页面后再试', 'error'); return;
+          }
+          var bytes = new Uint8Array(16); window.crypto.getRandomValues(bytes);
+          timeState.requestId = Array.prototype.map.call(bytes, function (n) { return n.toString(16).padStart(2, '0'); }).join('');
+          timeState.pending = true; timeState.jobId = '';
+          if (!savePending()) {
+            timeState.pending = false; timeState.requestId = '';
+            toast('无法保存本次任务编号，已停止提交', 'error'); return;
+          }
+          invalidate(); lockControls();
+          statLine.textContent = '正在提交时间修改任务；请等待执行回执。';
+          var submittedService = timeState.serviceId, submittedRequest = timeState.requestId;
+          post('/api/file-time/apply', Object.assign(data, { confirmed: true,
+            service_id: submittedService, request_id: submittedRequest }))
             .then(function (result) {
-              var failed = result.failed || [];
-              toast('时间修改完成：成功 ' + result.applied
-                + (failed.length ? '，跳过 ' + failed.length : ''),
-                failed.length ? 'warning' : 'success');
-              preview();
-            }).catch(function (error) {
-              applyBtn.disabled = false;
-              toast('时间修改失败：' + error.message, 'error');
+              if (timeState.pending && timeState.serviceId === submittedService && timeState.requestId === submittedRequest) acceptStatus(result);
+            }).catch(function () {
+              if (active() && timeState.pending && timeState.serviceId === submittedService && timeState.requestId === submittedRequest) {
+                statLine.textContent = '提交响应丢失或任务未获确认；再次应用已暂停，请查询本次结果。';
+                refreshRecovery();
+              }
             });
         });
+        checkBtn.addEventListener('click', queryStatus);
+        recoverBtn.addEventListener('click', recoverPreview);
         prevBtn.addEventListener('click', preview);
         modeSel.addEventListener('change', syncMode);
-        valueInput.addEventListener('input', function () {
-          applyBtn.disabled = true;
-        });
-        offsetInput.addEventListener('input', function () {
-          applyBtn.disabled = true;
-        });
+        [valueInput, offsetInput, pathInput].forEach(function (input) { input.addEventListener('input', invalidate); });
+        [recursiveCb, filterSel].forEach(function (input) { input.addEventListener('change', invalidate); });
         syncMode();
 
         host.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
@@ -2901,9 +3138,20 @@
           h('div', { class: 'toolbar' },
             h('span', { class: 'muted small' }, '方式'), modeSel,
             valueInput, offsetInput, modeHint,
-            h('span', { style: 'flex:1' }), prevBtn, applyBtn),
+            h('span', { style: 'flex:1' }), prevBtn, applyBtn, checkBtn),
+          h('div', { class: 'toolbar' }, scopeLine, scopeBtn, recoverBtn),
           statLine,
-          tableHost));
+          jobHost, tableHost));
+        if (timeState.pending) {
+          statLine.textContent = '保留了上次待核查任务；请查询本次结果，确认完成前暂停再次应用。';
+          queryStatus();
+        } else {
+          api('/api/file-time').then(function (result) {
+            if (active() && !timeState.pending) timeState.serviceId = result.service_id;
+          }).catch(function () {
+            if (active()) statLine.textContent = '任务服务读取失败，请刷新页面后再试。';
+          });
+        }
       }
 
       var renameHost = h('div', { style: 'min-width:0' });
