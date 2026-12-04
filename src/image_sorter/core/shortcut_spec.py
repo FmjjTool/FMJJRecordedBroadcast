@@ -57,9 +57,18 @@ def normalize_shortcut(value):
                      if mod in modifiers] + [key])
 
 
-def browser_compatible(value):
+def browser_key(value, *, action=None):
+    """Map the playback action's keypad Enter without rewriting stored data."""
+    normalized = normalize_shortcut(value)
+    return 'Num+Enter' if action == 'play_or_keep' and normalized == 'Enter' else normalized
+
+
+def browser_compatible(value, *, action=None):
     """Avoid browser/OS focus, navigation and window command combinations."""
-    parts = normalize_shortcut(value).split('+')
+    normalized = normalize_shortcut(value)
+    if action == 'play_or_keep' and normalized in ('Enter', 'Num+Enter'):
+        return True
+    parts = normalized.split('+')
     modifiers, key = parts[:-1], parts[-1]
     if modifiers == ['Ctrl']:
         return key == 'Z'
@@ -79,24 +88,29 @@ def validate_shortcuts(mapping, *, for_browser=False):
 
     Unknown existing shapes fail closed on read, without rewriting storage.
     Browser saves additionally reject unusable bindings of executable actions.
-    play_or_keep is data-only here and must be preserved by the config owner.
+    Runtime aliases must be unambiguous without changing stored spelling.
     """
     if type(mapping) is not dict or set(mapping) - DEFAULT_SHORTCUTS.keys():
         raise ValueError('invalid_image_sorter_shortcuts')
-    seen = {}
+    seen, runtime_seen = {}, {}
     for action, defaults in DEFAULT_SHORTCUTS.items():
         bindings = mapping.get(action, defaults)
         if type(bindings) is not list or not 1 <= len(bindings) <= MAX_BINDINGS:
             raise ValueError('invalid_image_sorter_shortcuts')
-        own = set()
+        own, runtime_own = set(), set()
         for binding in bindings:
             normalized = normalize_shortcut(binding)
-            if normalized in own or (normalized in seen and seen[normalized] != action):
+            runtime = browser_key(binding, action=action)
+            if (normalized in own or (normalized in seen and seen[normalized] != action)
+                    or runtime in runtime_own
+                    or (runtime in runtime_seen and runtime_seen[runtime] != action)):
                 raise ValueError('conflicting_image_sorter_shortcuts')
-            if for_browser and action != 'play_or_keep' and not browser_compatible(binding):
+            if for_browser and not browser_compatible(binding, action=action):
                 raise ValueError('unsupported_browser_shortcut')
             own.add(normalized)
+            runtime_own.add(runtime)
             seen[normalized] = action
+            runtime_seen[runtime] = action
     return copy.deepcopy(mapping)
 
 
@@ -111,14 +125,13 @@ def browser_spec(mapping, *, valid=True):
     actions = []
     for action, defaults in DEFAULT_SHORTCUTS.items():
         bindings = list(mapping.get(action, defaults))
-        available = valid and action != 'play_or_keep' and all(browser_compatible(key) for key in bindings)
+        available = valid and all(browser_compatible(key, action=action) for key in bindings)
         reason = ('现有快捷键配置无法核实；自定义模式已停用，请在桌面核对。' if not valid else
-                  '网页暂不支持播放；保留原映射，不参与按键操作。' if action == 'play_or_keep' else
                   '' if available else '包含浏览器或系统保留组合；请改为支持的按键后保存。')
         actions.append({'id': action, 'label': ACTION_LABELS[action],
                         'defaults': list(defaults), 'bindings': bindings,
-                        'keys': [normalize_shortcut(key) for key in bindings] if available else [],
-                        'available': available, 'editable': valid and action != 'play_or_keep',
+                        'keys': [browser_key(key, action=action) for key in bindings] if available else [],
+                        'available': available, 'editable': valid,
                         'reason': reason})
     return {'version': 1, 'valid': valid, 'max_bindings': MAX_BINDINGS,
             'actions': actions,

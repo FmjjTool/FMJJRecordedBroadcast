@@ -1380,13 +1380,6 @@ def save_image_sorter_settings(primary, fallback, patch, expected_revision):
         if "shortcuts" in patch:
             if not before["shortcuts_valid"]:
                 raise ValueError("invalid_image_sorter_shortcuts")
-            old = document.get("image_sorter", {}).get("shortcuts", {})
-            new = patch["shortcuts"]
-            # Web cannot execute this action, so it must not edit/remove its
-            # desktop mapping, including the distinction between absent/set.
-            if (("play_or_keep" in old) != ("play_or_keep" in new)
-                    or old.get("play_or_keep") != new.get("play_or_keep")):
-                raise ValueError("unsupported_image_sorter_shortcut_change")
         section = dict(document.get("image_sorter", {}), **patch)
         document["image_sorter"] = section
         _image_sorter_context(document, primary)

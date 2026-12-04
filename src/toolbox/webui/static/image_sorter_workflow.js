@@ -122,7 +122,7 @@
     if (s.playbackController) s.playbackController.leave();
     var playback = s.playbackController || (s.playbackController = createMediaPlayback(ctx));
     page.append(notice, playbackHost, body, jobHost, receiptHost); root.replaceChildren(page);
-    var view, mountedJob = '', targetSequence = 0, dialog = null, readSequence = 0, dragSession = null, thumbnailSession = null;
+    var view, mountedJob = '', targetSequence = 0, dialog = null, readSequence = 0, dragSession = null, thumbnailSession = null, playerShortcut = null;
     var dragType = 'application/x-fmjj-image-sorter-refs';
     var playbackBinding = playback.bind(playbackChanged);
     function current() { return page.isConnected && ctx.isCurrent(); }
@@ -150,7 +150,7 @@
       el.addEventListener('cancel', function (event) { event.preventDefault(); close(); });
       el.addEventListener('keydown', function (event) {
         if (event.key === 'Escape' || (confirm && event.key === 'Enter')) { event.preventDefault(); event.stopPropagation(); close(); return; }
-        if (event.key === 'Tab') { var focusable = Array.from(el.querySelectorAll('button,input,select,textarea,a[href]')).filter(function (r) { return !r.disabled; }); if (!focusable.length) return; var first = focusable[0], last = focusable[focusable.length - 1]; if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); } else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); } }
+        if (event.key === 'Tab') { var focusable = Array.from(el.querySelectorAll('button,input,select,textarea,a[href],video[controls],[tabindex]')).filter(function (r) { return !r.disabled && r.tabIndex >= 0 && r.getClientRects().length > 0 && !r.closest('[hidden],[inert]') && getComputedStyle(r).visibility !== 'hidden'; }); if (!focusable.length) return; var first = focusable[0], last = focusable[focusable.length - 1]; if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); } else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); } }
       });
       page.appendChild(el); el.showModal(); cancel.focus(); return el;
     }
@@ -269,21 +269,28 @@
       } catch (error) { tell(error.message); }
     }
     function analysis(kind) { var refs = s.selected.size ? Array.from(s.selected) : s.items.map(function (r) { return r.ref; }); if (!refs.length) return tell('请先扫描媒体。'); var payload = { refs: refs }; if (kind === 'duplicates') payload.keep_rule = view.keep.value; submit(kind, '/api/image-sorter/' + (kind === 'md5' ? 'md5-filter' : 'duplicates'), payload, { refs: refs }); }
-    function preview(item) {
-      if (locked() || dialog) return;
+    function preview(item, shortcut) {
+      if (locked() || dialog || shortcut && !shortcutUnchanged(shortcut)) return;
       var livePhoto = /\.livp$/i.test(item.name);
       var content = h('div', {}, h('p', {}, item.name), h('p', { class: 'small' }, livePhoto ? '可查看首帧或播放实况视频；是否能够播放取决于浏览器支持的格式。' : item.is_image ? '图片 / GIF 显示安全首帧预览。' : '可查看首帧或打开视频播放器；是否能够播放取决于浏览器支持的格式。'));
       var img = h('img', { alt: item.name + '的首帧预览', src: ctx.withToken('/api/image-sorter/preview?ref=' + encodeURIComponent(item.ref)) }); img.onerror = function () { img.replaceWith(h('p', {}, '预览读取失败；请关闭后重试，或核对格式与依赖。')); }; content.appendChild(img);
-      var modal = dialogBox('媒体预览', content, null, null, false, function () { img.onerror = null; img.removeAttribute('src'); if (playbackHost.parentNode !== page) page.insertBefore(playbackHost, body); playback.stop(); });
-      if (!modal || item.is_image && !livePhoto) return;
-      var open = button('打开视频播放器', function () {
-        if (locked() || playback.hasWork() || !current() || dialog !== modal) return;
+      var modal = dialogBox('媒体预览', content, null, null, false, function () { img.onerror = null; img.removeAttribute('src'); if (playerShortcut && playerShortcut.modal === modal) playerShortcut = null; if (playbackHost.parentNode !== page) page.insertBefore(playbackHost, body); playback.stop(); });
+      if (!modal || item.is_image && !livePhoto) return modal;
+      function startPlayback(autoPlay) {
+        if (locked() || playback.hasWork() || !current() || dialog !== modal || shortcut && !shortcutUnchanged(shortcut)) return;
         open.disabled = true;
-        if (!playback.start(item.ref, function (result) { return mountVideo(item, content, modal, result); })) open.disabled = false;
-      }, '', 'playback-open');
+        if (!playback.start(item.ref, function (result) {
+          if (shortcut && !shortcutUnchanged(shortcut)) return false;
+          return mountVideo(item, content, modal, result, shortcut, autoPlay);
+        })) open.disabled = false;
+      }
+      var open = button('打开视频播放器', function () { startPlayback(false); }, '', 'playback-open');
       content.appendChild(h('div', { class: 'toolbar' }, open));
       content.appendChild(playbackHost);
+      if (shortcut) startPlayback(true);
+      return modal;
     }
+
     function playbackChanged() {
       if (!current()) return;
       var state = playback.status; playbackHost.replaceChildren();
@@ -310,19 +317,41 @@
         action();
       });
     }
-    function mountVideo(item, content, modal, result) {
-      if (!current() || !modal.isConnected || dialog !== modal || playback.status.ref !== item.ref || !playback.status.wanted) return false;
+    function mountVideo(item, content, modal, result, shortcut, autoPlay) {
+      if (!current() || !modal.isConnected || dialog !== modal || playback.status.ref !== item.ref || !playback.status.wanted || shortcut && !shortcutUnchanged(shortcut)) return false;
       var video = h('video', { class: 'is-playback-video', controls: true, playsinline: true, preload: 'metadata', 'aria-label': item.name + '的视频播放器' });
       var state = h('p', { class: 'small', role: 'status', 'aria-live': 'polite' }, '点击视频控件播放；浏览器不能解码时仍可查看首帧。关闭播放器后才会释放文件。');
-      var host = h('div', { class: 'is-playback-view' }, video, state);
+      var host = h('div', { class: 'is-playback-view' }, video, state), session = null, pendingPlay = false;
+      var scope = shortcut || shortcutContext(item);
+      function allowed() { return !!(session && playerShortcut === session && current() && !locked() && modal.isConnected && dialog === modal && host.isConnected && playback.status.phase === 'ready' && playback.status.ref === item.ref && playback.status.playbackId === result.playback_id && playback.status.wanted && shortcutUnchanged(scope)); }
+      function toggle() {
+        if (!allowed() || pendingPlay) return false;
+        try {
+          if (video.paused || video.ended) {
+            pendingPlay = true;
+            Promise.resolve(video.play()).then(function () { if (allowed()) state.textContent = '视频播放中；可使用视频控件或播放快捷键暂停。'; }).catch(function () {
+              if (allowed()) { state.textContent = '浏览器未能开始播放，请使用视频控件重试或关闭播放器。'; tell(state.textContent); }
+            }).finally(function () { pendingPlay = false; });
+          } else { video.pause(); state.textContent = '视频已暂停；文件仍由播放器占用，关闭后核对释放。'; }
+        } catch (_error) { if (allowed()) { tell('视频播放控制失败，请关闭播放器后重新准备。'); playback.stop(); } return false; }
+        return true;
+      }
       function failed() { if (!current() || !modal.isConnected || !playback.status.wanted) return; tell('视频播放失败：格式无法解码或读取已停止，请关闭播放器后重新扫描。'); playback.stop(); }
       video.addEventListener('error', failed);
       if (!playback.attachMedia(function () {
-        video.removeEventListener('error', failed); video.pause(); video.removeAttribute('src'); video.load(); host.remove(); return true;
+        if (playerShortcut === session) playerShortcut = null;
+        host.removeEventListener('keydown', playbackKey); video.removeEventListener('error', failed); video.pause(); video.removeAttribute('src'); video.load(); host.remove(); return true;
       })) { video.removeEventListener('error', failed); return false; }
       content.appendChild(host);
       video.src = ctx.withToken('/api/image-sorter/playback/file?playback_id=' + encodeURIComponent(result.playback_id));
-      video.load(); return true;
+      video.load();
+      if (item.kind === 'video' && item.is_image === false && scope && shortcutUnchanged(scope)) {
+        session = { modal: modal, host: host, scope: scope, toggle: toggle };
+        playerShortcut = session; host.setAttribute('data-is', 'playback-shortcut-target'); host.setAttribute('role', 'group'); host.setAttribute('aria-label', item.name + '的播放快捷键区域'); host.tabIndex = 0;
+        host.addEventListener('keydown', playbackKey);
+        if (autoPlay) requestAnimationFrame(function () { if (allowed()) { host.focus(); toggle(); } });
+      }
+      return true;
     }
 
     function metadata(item) {
@@ -512,8 +541,14 @@
       if (!key || found.some(function (mod) { return !mod; }) || new Set(found).size !== found.length) throw new Error('按键格式不正确');
       return ['Ctrl','Alt','Shift','Meta','Num'].filter(function (mod) { return found.indexOf(mod) >= 0; }).concat(key).join('+');
     }
-    function browserShortcut(value) {
-      var parts = normalizeShortcut(value).split('+'), key = parts.pop(), mods = parts.join('+');
+    function browserKey(value, action) {
+      var key = normalizeShortcut(value);
+      return action === 'play_or_keep' && key === 'Enter' ? 'Num+Enter' : key;
+    }
+    function browserShortcut(value, action) {
+      var normalized = normalizeShortcut(value);
+      if (action === 'play_or_keep' && (normalized === 'Enter' || normalized === 'Num+Enter')) return true;
+      var parts = normalized.split('+'), key = parts.pop(), mods = parts.join('+');
       if (mods === 'Ctrl') return key === 'Z';
       if (mods === 'Num') return /^[0-9]$/.test(key);
       return (mods === '' || mods === 'Shift') && ['Tab','Escape','Enter'].indexOf(key) < 0 && !/^F[0-9]+$/.test(key) && !(mods === 'Shift' && /^[0-9]$/.test(key));
@@ -527,12 +562,53 @@
       if (!key) return '';
       return [event.ctrlKey?'Ctrl':'',event.altKey?'Alt':'',event.shiftKey?'Shift':'',event.metaKey?'Meta':'',keypad?'Num':'',key].filter(Boolean).join('+');
     }
-    function customKey(event) {
+    function shortcutContext(item) {
+      if (!current() || !view || !s.scan || !/^[a-f0-9]{32}$/.test(s.scan.scan_id) || !item || item.ref !== s.activeRef ||
+          typeof item.ref !== 'string' || item.ref.indexOf(s.scan.scan_id + ':') !== 0 || !/^[a-f0-9]{32}:[0-9]{1,5}$/.test(item.ref) ||
+          s.items.filter(function (row) { return row.ref === item.ref; }).length !== 1 ||
+          !((item.kind === 'video' && item.is_image === false) || (item.kind === 'image' && item.is_image === true))) return null;
+      var target = selectedTarget() || semanticTarget('default');
+      var targetRow = target && (s.targets || []).concat(s.data.targets || []).indexOf(target) >= 0 ? target : null;
+      return { item: item, ref: item.ref, kind: item.kind, image: item.is_image, scan: s.scan, data: s.data, view: view, page: s.page,
+        selected: Array.from(s.selected).join('\0'), target: targetRow, targetName: target && target.target, targetValue: view.target.value,
+        folder: s.folder, targets: s.targets, sequence: targetSequence, ordered: view.ordered,
+        revision: s.data && s.data.revision, mode: s.data && s.data.settings && s.data.settings.file_operation_mode };
+    }
+    function shortcutUnchanged(scope) {
+      var item = scope && s.items.find(function (row) { return row.ref === scope.ref; }), now = item && shortcutContext(item);
+      return !!(scope && now && item === scope.item && now.kind === scope.kind && now.image === scope.image && now.scan === scope.scan && now.data === scope.data &&
+        now.view === scope.view && now.page === scope.page && now.selected === scope.selected && now.target === scope.target && now.targetName === scope.targetName &&
+        now.targetValue === scope.targetValue && now.folder === scope.folder && now.targets === scope.targets && now.sequence === scope.sequence &&
+        now.ordered === scope.ordered && now.revision === scope.revision && now.mode === scope.mode);
+    }
+    function playOrKeep() {
+      var item = s.items.find(function (row) { return row.ref === s.activeRef; }), scope = shortcutContext(item);
+      if (!scope) { tell('当前媒体或扫描未核实，请重新选择媒体或重新扫描。'); return true; }
+      function proceed() {
+        if (!shortcutUnchanged(scope) || locked() || dialog) { tell('媒体状态已变化，请核对后重新选择操作。'); return; }
+        if (scope.kind === 'video') preview(item, scope);
+        else { var target = selectedTarget() || semanticTarget('default'); if (target) classify(target, operationRefs()); else tell('保留目录尚未核实，请选择分类目录或重新读取媒体设置。'); }
+      }
+      if (playback.hasWork()) withPlaybackStopped(proceed); else proceed();
+      return true;
+    }
+    function playbackKey(event) {
+      var session = playerShortcut, origin = event.target;
+      if (!session || event.defaultPrevented || event.isComposing || event.repeat || !current() || locked() || !s.customKeys || dialog !== session.modal ||
+          !origin || !origin.closest || origin.closest('[data-is=playback-shortcut-target]') !== session.host ||
+          origin.closest('input,textarea,select,button,a,summary,video,[role=textbox],[contenteditable]:not([contenteditable=false])') ||
+          !shortcutUnchanged(session.scope) || shortcutAction(event) !== 'play_or_keep') return;
+      if (session.toggle()) { event.preventDefault(); event.stopPropagation(); }
+    }
+    function shortcutAction(event) {
       var spec = s.data && s.data.shortcut_spec;
       if (!spec || spec.version !== 1 || spec.valid !== true || !Array.isArray(spec.actions)) return false;
       var key = eventShortcut(event), matches = spec.actions.filter(function (row) { return row.available === true && Array.isArray(row.keys) && row.keys.indexOf(key) >= 0; });
-      if (!key || matches.length !== 1) return false;
-      var action = matches[0].id, target, refs;
+      return !key || matches.length !== 1 ? '' : matches[0].id;
+    }
+    function customKey(event) {
+      var action = shortcutAction(event), target, refs;
+      if (!action) return false;
       if (action === 'undo') {
         var receipt = s.receipt, original = receipt && (receipt.action === 'undo' ? receipt.can_repreview === true && receipt.original_plan_id : receipt.undo && receipt.undo.available === true && receipt.plan_id);
         if (original && !s.plan) requestPlan({action:'undo',original_plan_id:original});
@@ -540,6 +616,7 @@
         return true;
       }
       if (!s.scan) return false;
+      if (action === 'play_or_keep') return playOrKeep();
       if (action === 'prev_file' || action === 'next_file') { navigateMedia(action === 'prev_file' ? -1 : 1); return true; }
       if (action === 'go_parent_folder' || action === 'enter_parent_folder_keypad') { if (s.folder) refreshTargets(s.folder.split('/').slice(0,-1).join('/')); return true; }
       if (/^enter_subfolder_[1-9]$/.test(action)) { target = (s.targets || [])[Number(action.slice(-1))-1]; if (target && target.exists) refreshTargets(target.target); return true; }
@@ -553,7 +630,7 @@
     function mediaKey(event) {
       if (event.defaultPrevented || event.isComposing || event.repeat || !current() || locked() || dialog || !view || (!s.fixedKeys && !s.customKeys)) return;
       var origin = event.target;
-      if (!origin.closest('[data-is=media-browser]') || origin.closest('input,textarea,select,button,a,summary,[role=textbox],[contenteditable]:not([contenteditable=false])') || document.querySelector('dialog[open],[aria-modal=true],.media-compare')) return;
+      if (!origin.closest('[data-is=media-browser]') || origin.closest('input,textarea,select,button,a,summary,video,[role=textbox],[contenteditable]:not([contenteditable=false])') || document.querySelector('dialog[open],[aria-modal=true],.media-compare')) return;
       if (s.customKeys) { if (customKey(event)) { event.preventDefault(); event.stopPropagation(); } return; }
       if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey || !s.scan) return;
       var key = event.key.toLowerCase(), keypad = event.code.indexOf('Numpad') === 0, digit = keypad && /^Numpad[0-9]$/.test(event.code) ? event.code.slice(-1) : key, target, handled = false;
@@ -708,14 +785,14 @@
         });
         spec.actions.forEach(function(row){
           (mapping[row.id]||row.defaults).forEach(function(key){
-            var normalized=normalizeShortcut(key);
+            var normalized=browserKey(key,row.id);
             if(seen[normalized])throw new Error(row.label+'与「'+seen[normalized]+'」按键冲突');
-            if(row.editable&&!browserShortcut(key))throw new Error(row.label+'包含浏览器或系统保留组合');
+            if(row.editable&&!browserShortcut(key,row.id))throw new Error(row.label+'包含浏览器或系统保留组合');
             seen[normalized]=row.label;
           });
         });
       }catch(error){return tell(error.message);}
-      confirmSettings({shortcuts:mapping},'保存自定义快捷键','将保存与桌面共享的快捷键映射。网页固定模式保持现有按键；播放/保留映射保持原状。');
+      confirmSettings({shortcuts:mapping},'保存自定义快捷键','将保存与桌面共享的快捷键映射。网页固定模式保持现有按键；播放/保留按当前媒体发起播放或保留计划。');
     }
     function clearSavedDraft(patch) {
       if (Object.prototype.hasOwnProperty.call(patch,'shortcuts')) { s.shortcutDraft = null; s.shortcutDraftBase = null; }
@@ -819,19 +896,19 @@
       var browse=choices([['list','列表'],['thumbnails','缩略浏览']],'媒体浏览方式',s.browseMode||'list'),grouping=choices([['flat','全部媒体'],['date','按日期分组']],'媒体分组方式',s.groupMode||'flat'),dateTree=h('nav',{class:'is-date-tree','aria-label':'媒体日期分组'}),browseLayout=h('div',{class:'is-media-layout'},dateTree,list),fixedKeys=h('input',{type:'checkbox',checked:!!s.fixedKeys,'aria-label':'启用固定快捷键',title:'仅媒体浏览区聚焦时：D/S/→/↓ 保留到所选目录，无所选时使用默认目录；F 到工作目录收藏；1–9 分类；0/W/↑/Delete 移入删除；A/← 上一项；小键盘 1–9 进入目录、0 或 Backspace 返回。分类均先确认。'}),currentHost=h('div',{class:'toolbar is-current-media'});
       var shortcutSpec=data.shortcut_spec,shortcutValid=!!(shortcutSpec&&shortcutSpec.version===1&&shortcutSpec.valid===true&&Array.isArray(shortcutSpec.actions)),customKeys=h('input',{type:'checkbox',checked:shortcutValid&&!!s.customKeys,'aria-label':'启用自定义快捷键'}),shortcutModeNote=h('p',{class:'small',role:'status','data-is':'shortcut-mode'});
       if(!shortcutValid)s.customKeys=false;
-      function modeNote(){shortcutModeNote.textContent=s.customKeys?'自定义模式：使用已保存映射；默认 D/→ 下一项，S/↓ 保留到所选目录（无所选时使用默认目录），F 收藏。分类与撤销均先预览确认。':s.fixedKeys?'固定模式：D/S/→/↓ 保留到所选目录，无所选时使用默认目录；F 收藏；1–9 分类；0/W/↑/Delete 移入删除；A/← 上一项。':'快捷键未启用；可选择固定模式或自定义模式，仅媒体浏览区聚焦时生效。';}
+      function modeNote(){shortcutModeNote.textContent=s.customKeys?'自定义模式：使用已保存映射；默认 D/→ 下一项，S/↓ 保留到所选目录（无所选时使用默认目录），F 收藏；回车/空格对普通视频播放或暂停，对图片发起保留计划。分类与撤销均先预览确认。':s.fixedKeys?'固定模式：D/S/→/↓ 保留到所选目录，无所选时使用默认目录；F 收藏；1–9 分类；0/W/↑/Delete 移入删除；A/← 上一项。':'快捷键未启用；可选择固定模式或自定义模式，仅媒体浏览区聚焦时生效。';}
       browse.onchange=function(){s.browseMode=browse.value;drawItems();};fixedKeys.onchange=function(){s.fixedKeys=fixedKeys.checked;if(s.fixedKeys){s.customKeys=false;customKeys.checked=false;}modeNote();};customKeys.onchange=function(){s.customKeys=shortcutValid&&customKeys.checked;if(s.customKeys){s.fixedKeys=false;fixedKeys.checked=false;}modeNote();};modeNote();list.setAttribute('data-is','media-browser');list.setAttribute('aria-label','媒体浏览区');list.tabIndex=0;
-      var shortcutsSave=button('保存自定义快捷键',saveShortcuts,'primary','shortcuts-save'),shortcutsReset=button('恢复默认草稿',function(){if(locked()||!shortcutValid)return;shortcutSpec.actions.forEach(function(row){if(row.editable)s.shortcutDraft[row.id]=row.defaults.join(', ');});refresh();tell('默认映射已填入草稿；保存并重新读取后生效，播放映射保持原状。');},'','shortcuts-reset'),shortcutFields=h('div',{class:'is-fields'}),shortcutEditor=h('details',{'data-is':'shortcut-editor'});
+      var shortcutsSave=button('保存自定义快捷键',saveShortcuts,'primary','shortcuts-save'),shortcutsReset=button('恢复默认草稿',function(){if(locked()||!shortcutValid)return;shortcutSpec.actions.forEach(function(row){if(row.editable)s.shortcutDraft[row.id]=row.defaults.join(', ');});refresh();tell('默认映射已填入草稿；保存并重新读取后生效。');},'','shortcuts-reset'),shortcutFields=h('div',{class:'is-fields'}),shortcutEditor=h('details',{'data-is':'shortcut-editor'});
       shortcutEditor.open=!!s.shortcutEditorOpen;shortcutEditor.ontoggle=function(){s.shortcutEditorOpen=shortcutEditor.open;};
       if(!s.shortcutDraft)s.shortcutDraft={};
       if(shortcutValid)shortcutSpec.actions.forEach(function(row){
         if(typeof s.shortcutDraft[row.id]!=='string')s.shortcutDraft[row.id]=row.bindings.join(', ');
         var el=h('input',{class:'input',type:'text',maxlength:'170','aria-label':'快捷键：'+row.label,'data-shortcut-action':row.id});el.value=s.shortcutDraft[row.id];
         if(row.editable){inputs.push(el);el.oninput=function(){s.shortcutDraft[row.id]=el.value;};}else{el.disabled=true;el.readOnly=true;}
-        shortcutFields.appendChild(h('div',{},field(row.label+(row.id==='play_or_keep'?'（网页暂不可用）':''),el),row.reason?h('p',{class:'small'},row.reason):null));
+        shortcutFields.appendChild(h('div',{},field(row.label,el),row.reason?h('p',{class:'small'},row.reason):null));
       });
       if(!s.shortcutDraftBase)s.shortcutDraftBase=JSON.parse(JSON.stringify(s.shortcutDraft));
-      shortcutEditor.append(h('summary',{},'编辑自定义快捷键'),h('p',{class:'small'},shortcutValid?'与桌面共享映射；每项最多 4 个按键，用英文逗号分隔，留空恢复该动作默认值。支持字母、数字、方向与导航键、Shift 组合、Ctrl+Z 和 Num+0–9。浏览器及系统保留组合不可用。未保存的草稿不会改变操作。':'现有快捷键配置无法核实，自定义模式已停用；固定模式仍可使用，请在桌面核对映射。'),shortcutFields,h('div',{class:'toolbar'},shortcutsReset,shortcutsSave));
+      shortcutEditor.append(h('summary',{},'编辑自定义快捷键'),h('p',{class:'small'},shortcutValid?'与桌面共享映射；每项最多 4 个按键，用英文逗号分隔，留空恢复该动作默认值。支持字母、数字、方向与导航键、Shift 组合、Ctrl+Z 和 Num+0–9；播放/保留还支持主回车与小键盘回车。浏览器及系统保留组合不可用。未保存的草稿不会改变操作。':'现有快捷键配置无法核实，自定义模式已停用；固定模式仍可使用，请在桌面核对映射。'),shortcutFields,h('div',{class:'toolbar'},shortcutsReset,shortcutsSave));
       var library=libraryEditor(data);
       grouping.onchange=function(){s.groupMode=grouping.value;s.page=1;drawItems();};
       inputs.push(browse,grouping,fixedKeys);
