@@ -300,17 +300,29 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, stdin_file=None, captur
             raise ProcessError("exit")
     finally:
         stopped.set()
-        cleanup_ok = stop_owned_tree()
+        try:
+            cleanup_ok = stop_owned_tree()
+        except BaseException:
+            cleanup_ok = False
         if proc is not None:
             try:
                 if proc.poll() is None:
                     proc.kill()
                 proc.wait(timeout=2)
-            except Exception:
+            except BaseException:
                 cleanup_ok = False
+        threads_stopped = True
         for thread in threads:
-            thread.join(timeout=2)
-        if any(thread.is_alive() for thread in threads):
+            try:
+                thread.join(timeout=2)
+            except BaseException:
+                threads_stopped = False
+        try:
+            if any(thread.is_alive() for thread in threads):
+                threads_stopped = False
+        except BaseException:
+            threads_stopped = False
+        if not threads_stopped:
             cleanup_ok = False
         elif proc is not None:
             for name in ("stdin", "stdout", "stderr"):
@@ -318,7 +330,7 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, stdin_file=None, captur
                 if pipe is not None:
                     try:
                         pipe.close()
-                    except Exception:
+                    except BaseException:
                         cleanup_ok = False
         # Close also attempts KILL_ON_JOB_CLOSE when explicit termination failed.
         # Only a confirmed close releases ownership; otherwise retain the handle.
@@ -328,7 +340,7 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, stdin_file=None, captur
                     job = None
                 else:
                     cleanup_ok = False
-            except Exception:
+            except BaseException:
                 cleanup_ok = False
         if not cleanup_ok:
             _RETAINED.append((job, proc, tuple(threads)))
