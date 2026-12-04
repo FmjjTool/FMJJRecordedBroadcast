@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import os
+import re
 import secrets
 import socket
 import subprocess
@@ -232,25 +233,47 @@ class MihomoCore:
             raise ProxyError("代理测速响应格式不合法，已停止操作")
         return data
 
-    def set_mode(self, mode: str) -> None:
-        if mode not in settings.MODES:
+    def set_mode(self, mode: str, *, expected_revision=None) -> dict:
+        if type(mode) is not str or mode not in settings.MODES:
             raise ProxyError("未知的代理模式")
+        if expected_revision is not None and (type(expected_revision) is not str
+                or not re.fullmatch(r"[a-f0-9]{32}", expected_revision)):
+            raise ProxyError("代理配置版本不合法，已停止模式切换")
         with self._lock:
-            cfg = settings.load()
-            if cfg["mode"] != mode:
-                raise ProxyError("代理模式已由另一操作更新，请重新读取后重试")
+            if self._uncertain or self._reload_pending or not self.is_running() or self._cfg is None:
+                raise ProxyError("本程序没有正在运行的受控代理，请先启动内核")
+            receipt = {"committed_revision": expected_revision, "applied_revision": self._applied_revision,
+                       "apply_state": "failed_before_send", "cleanup_state": "known_complete"}
+            self._apply_receipt = receipt
+            request_started = False
             try:
-                self._api("PATCH", "/configs", body={"mode": mode})
-            except BaseException:
-                self._reload_pending = True
-                self._apply_receipt = {"committed_revision": cfg["_revision"], "applied_revision": None,
-                                       "apply_state": "unknown", "cleanup_state": "known_complete"}
-                raise
-            # A mode-only PATCH does not prove this revision's provider or ports.
-            self._applied_revision = None
-            self._apply_receipt = {"committed_revision": cfg["_revision"], "applied_revision": None,
-                                   "apply_state": "partial", "cleanup_state": "known_complete",
-                                   "acceptance": "controller_mode_patch"}
+                with settings.hold_revision(expected_revision=expected_revision) as cfg:
+                    receipt["committed_revision"] = cfg["_revision"]
+                    if cfg["mode"] != mode:
+                        raise ProxyError("代理模式已由另一操作更新，请重新读取后重试")
+                    lease = self._proc
+                    # _api can still refuse before network I/O. Once entered,
+                    # failures are conservatively unknown and never retried.
+                    request_started = True
+                    self._api("PATCH", "/configs", body={"mode": mode})
+                    if self._proc is not lease or not self.is_running():
+                        raise ProxyError("代理模式回执与当前进程状态不一致，请先停止本程序代理")
+                    # A mode-only PATCH proves neither provider nor port apply.
+                    self._applied_revision = None
+                    receipt.update(applied_revision=None, apply_state="partial",
+                                   acceptance="controller_mode_patch")
+            except BaseException as exc:
+                self._uncertain = self._uncertain or bool(getattr(exc, "cleanup_incomplete", False))
+                receipt["cleanup_state"] = "blocked_unknown" if self._uncertain else "known_complete"
+                if request_started and receipt["apply_state"] != "partial":
+                    self._reload_pending = True
+                    self._applied_revision = None
+                    receipt.update(apply_state="unknown", applied_revision=None)
+                if not isinstance(exc, Exception):
+                    raise
+                raise ProxyError("代理模式切换未能安全确认，请重新读取操作状态；状态未确认时请先停止本程序代理") from None
+            # A release failure must be recorded before any success is returned.
+            return dict(receipt)
 
     def reload(self, *, expected_revision=None) -> dict:
         with self._lock:

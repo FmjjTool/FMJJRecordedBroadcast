@@ -718,11 +718,10 @@ class ProxyPage(BasePage):
             return
         self._set_busy(True)
 
-        def apply(_revision):
-            # The mode-only API exposes its receipt through status. Validate
-            # that receipt against the saved revision; never replay a PATCH.
-            proxy_core.set_mode(mode)
-            return proxy_core.status().get("configuration_apply")
+        def apply(revision):
+            # Bind the single PATCH to the saved revision and consume its own
+            # receipt; a later status may already describe another operation.
+            return proxy_core.set_mode(mode, expected_revision=revision)
 
         def work():
             return self._change_configuration(

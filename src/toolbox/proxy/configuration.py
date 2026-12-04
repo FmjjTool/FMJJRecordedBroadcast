@@ -263,6 +263,15 @@ def load() -> dict:
         return _current()[0]
 
 
+@contextmanager
+def hold_revision(*, expected_revision=None):
+    """Keep cooperating owner writers out through the caller's control send."""
+    with _gate():
+        cfg = _current()[0]
+        _cas(cfg, expected_revision)
+        yield dict(cfg)
+
+
 def read_bundle(*, expected_revision=None) -> Bundle:
     with _gate():
         cfg, reference, _ = _current()
