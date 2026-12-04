@@ -9,7 +9,7 @@ from __future__ import annotations
 import threading
 
 from toolbox.tcdoc import config, members as members_mod
-from toolbox.tcdoc import metrics_reader, push_history, revision, tables
+from toolbox.tcdoc import metrics_reader, push_history, revision, table_cache
 from toolbox.tcdoc import job as tcdoc_job
 from toolbox.webui.errors import Conflict
 from toolbox.webui.jobs import JobCancelled
@@ -46,18 +46,9 @@ class TCDocService:
         daily = list(reversed(view["daily"]))
         doc_stats = [view["counts"]["daily"], view["counts"]["daily_last"]]
         browser_stats = [view["browser_stats"]["total"], view["browser_stats"]["last"]]
-        table_stats, sheets = {}, []
-        tables_db = config.tables_db_path()
-        if doc_key and tables_db.exists():
-            try:
-                table_stats = tables.stats(doc_key)
-                sheets = tables.sheets_of(doc_key)
-            except Exception:
-                table_stats, sheets = {}, []
-        try:
-            pushes = push_history.load(20)
-        except Exception:
-            pushes = []
+        table_view = (table_cache.read_overview(doc_key) if doc_key else
+                      {"stats": {}, "sheets": [], "cache_stamp": ""})
+        pushes = push_history.load(20)
         doc_rows = []
         for doc in metrics["documents"]:
             entry = {"key": doc.get("key"), "name": doc.get("name"),
@@ -75,16 +66,18 @@ class TCDocService:
             "daily": daily,
             "doc_stats": {"records": doc_stats[0], "last": doc_stats[1]},
             "browser_stats": {"records": browser_stats[0], "last": browser_stats[1]},
-            "tables": {"stats": table_stats, "sheets": sheets},
+            "tables": table_view,
             "push_history": pushes,
         }
 
     def table_rows(self, doc_key: str, tab_id: str, page: int,
                    page_size: int, newest_first: bool = True,
-                   sort_column: str = "", direction: str = "") -> dict:
+                   sort_column: str = "", direction: str = "",
+                   expected_stamp: str = "") -> dict:
         from toolbox import webui_tcdoc_tables
         return webui_tcdoc_tables.table_rows(
-            doc_key, tab_id, page, page_size, newest_first, sort_column, direction)
+            doc_key, tab_id, page, page_size, newest_first, sort_column, direction,
+            expected_stamp)
 
     def recent_changes(self, doc_key: str, limit: int = 60) -> dict:
         from toolbox import webui_tcdoc_tables

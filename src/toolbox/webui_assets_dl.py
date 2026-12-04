@@ -45,6 +45,10 @@ _NO_DL_MAX_MARKERS = 16384
 _NO_DL_MAX_MARKER_BYTES = 128 * 1024
 _NO_DL_MAX_BYTES = 2 * 1024 * 1024
 _NO_DL_MAX_SECONDS = 120.0
+_NO_DL_READ_CHUNK = 64 * 1024
+_NO_DL_READ_MAX_NODES = 100000
+_NO_DL_READ_MAX_DEPTH = 32
+_NO_DL_READ_FAILURE = "不可下载标记读取失败，请检查标记文件后重试"
 
 
 def _output_snapshot(value):
@@ -401,18 +405,167 @@ def _no_dl_store_path() -> Path:
     return get_config_dir() / _NO_DL_FILE
 
 
+class _NoDlReadBudget:
+    """Cooperative checks for one raw marker read, including its locator."""
+
+    def __init__(self):
+        self.started = self.last = self._now()
+
+    def _now(self):
+        value = time.monotonic()
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise ValueError()
+        return value
+
+    def check(self):
+        now = self._now()
+        if now < self.last or now - self.started >= _NO_DL_MAX_SECONDS:
+            raise ValueError()
+        self.last = now
+
+
+def _no_dl_json_preflight(text, budget):
+    """Bound every lexical node before parsing, including overwritten keys."""
+    stack = []
+    quoted = escaped = scalar = False
+    nodes = 0
+    for index, char in enumerate(text):
+        if index % 4096 == 0:
+            budget.check()
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+            continue
+        if char in " \t\r\n,:":
+            scalar = False
+            continue
+        if char in "}]":
+            if not stack or stack.pop() != ("{" if char == "}" else "["):
+                raise ValueError()
+            scalar = False
+            continue
+        if char in '{["' or not scalar:
+            nodes += 1
+            if nodes > _NO_DL_READ_MAX_NODES or len(stack) > _NO_DL_READ_MAX_DEPTH:
+                raise ValueError()
+        if char in "{[":
+            stack.append(char)
+            scalar = False
+        elif char == '"':
+            quoted = True
+            scalar = False
+        else:
+            scalar = True
+    budget.check()
+    if quoted or stack:
+        raise ValueError()
+
+
+def _no_dl_read_model(value, budget):
+    """Validate ignored fields as well; do not turn raw identifiers public."""
+    nodes = 0
+
+    def visit(item, depth=0):
+        nonlocal nodes
+        budget.check()
+        nodes += 1
+        if nodes > _NO_DL_READ_MAX_NODES or depth > _NO_DL_READ_MAX_DEPTH:
+            raise ValueError()
+        kind = type(item)
+        if kind is str:
+            if len(item) > _NO_DL_MAX_BYTES or len(item.encode("utf-8")) > _NO_DL_MAX_BYTES:
+                raise ValueError()
+        elif item is None or kind is bool:
+            return
+        elif kind is int:
+            if item.bit_length() > 4096:
+                raise ValueError()
+        elif kind is float:
+            if not math.isfinite(item):
+                raise ValueError()
+        elif kind is list:
+            for child in item:
+                visit(child, depth + 1)
+        elif kind is dict:
+            for key, child in item.items():
+                if type(key) is not str:
+                    raise ValueError()
+                visit(key, depth + 1)
+                visit(child, depth + 1)
+        else:
+            raise ValueError()
+
+    visit(value)
+
+
+def _no_dl_nonfinite(value):
+    raise ValueError()
+
+
 def _load_no_dl() -> dict:
+    """Only a missing target is empty; all other failures stop its callers."""
     try:
-        data = json.loads((get_config_dir_readonly() / _NO_DL_FILE).read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            return {
-                "auto": set(data.get("auto") or []),
-                "manual": set(data.get("manual") or []),
-                "allow": set(data.get("allow") or []),
-            }
+        budget = _NoDlReadBudget()
+        path = get_config_dir_readonly() / _NO_DL_FILE
+        budget.check()
+        try:
+            stream = path.open("rb")
+        except FileNotFoundError:
+            budget.check()
+            return {"auto": set(), "manual": set(), "allow": set()}
+        try:
+            budget.check()
+            raw = bytearray()
+            while True:
+                budget.check()
+                size = min(_NO_DL_READ_CHUNK, _NO_DL_MAX_BYTES + 1 - len(raw))
+                block = stream.read(size)
+                budget.check()
+                if type(block) is not bytes or len(block) > size:
+                    raise ValueError()
+                if not block:
+                    break
+                raw.extend(block)
+                if len(raw) > _NO_DL_MAX_BYTES:
+                    raise ValueError()
+        finally:
+            stream.close()
+        budget.check()
+        text = raw.decode("utf-8", errors="strict")
+        budget.check()
+        _no_dl_json_preflight(text, budget)
+        data = json.loads(text, parse_constant=_no_dl_nonfinite)
+        budget.check()
+        _no_dl_read_model(data, budget)
+        if type(data) is not dict:
+            raise ValueError()
+        buckets = {}
+        count = 0
+        for key in ("auto", "manual", "allow"):
+            values = data.get(key)
+            if values is None:
+                values = []
+            if type(values) is not list:
+                raise ValueError()
+            count += len(values)
+            if count > _NO_DL_MAX_MARKERS:
+                raise ValueError()
+            for marker in values:
+                budget.check()
+                if (type(marker) is not str or len(marker) > _NO_DL_MAX_MARKER_BYTES
+                        or len(marker.encode("utf-8")) > _NO_DL_MAX_MARKER_BYTES):
+                    raise ValueError()
+            buckets[key] = values
+        budget.check()
+        result = {key: set(values) for key, values in buckets.items()}
+        budget.check()
+        return result
     except Exception:
-        pass
-    return {"auto": set(), "manual": set(), "allow": set()}
+        raise ValueError(_NO_DL_READ_FAILURE) from None
 
 
 def _no_dl_payload(store, budget) -> dict:

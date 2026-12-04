@@ -69,6 +69,8 @@ _STATIC = {
     "/music_rename.js": ("music_rename.js", "text/javascript; charset=utf-8"),
     "/music_export.js": ("music_export.js", "text/javascript; charset=utf-8"),
     "/music_resolve.js": ("music_resolve.js", "text/javascript; charset=utf-8"),
+    "/music_ranking.js": ("music_ranking.js", "text/javascript; charset=utf-8"),
+    "/music_playback.js": ("music_playback.js", "text/javascript; charset=utf-8"),
     "/music_complete.js": ("music_complete.js", "text/javascript; charset=utf-8"),
     "/music_entity.js": ("music_entity.js", "text/javascript; charset=utf-8"),
     "/music_complete.css": ("music_complete.css", "text/css; charset=utf-8"),
@@ -87,7 +89,7 @@ _STATIC = {
     "/image_sorter_workflow.css": ("image_sorter_workflow.css", "text/css; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
-_CSP = ("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+_CSP = ("default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; "
         "script-src 'self'; connect-src 'self'; frame-ancestors 'none'; "
         "base-uri 'none'; form-action 'none'")
 _RANGE_RE = re.compile(r"bytes=(\d*)-(\d*)")

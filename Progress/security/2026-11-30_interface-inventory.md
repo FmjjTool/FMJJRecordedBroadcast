@@ -465,7 +465,7 @@ RED中两真实GUI入口在虚构1024额度/已有900B时仍写至2451B与4002B�
 | I-21 FFprobe | 4MiB stdout、丢弃stderr、30秒绝对预算、终止等待与Windows Job；线程启动失败和NaN/Inf拒绝；原10、真实自有辅助进程12通过 | 辅助进程缩短预算验证；无真实媒体/系统FFprobe，其它子进程未全验 |
 | I-06 录制控制桥server/direct/client | server/direct入站256KiB、出站2MiB、8连接/4调用、头体同一10秒截止；客户端补齐描述文件/JSON预算、固定本机目标、传输总截止/有界响应与固定失败；主37通过/1权限跳过、补充13、硬链接1、整链含既有42项共54通过，详见上方现行节 | Qt迟到执行、历史令牌生命周期与固定成功回执已由后续桥接子批限定验收；封面及本轮媒体/归档执行边界见 [SEC-13续批](SEC-13_2026-12-01.md)。不接真实录制，不外推全平台兼容 |
 | I-20 四网盘普通下载/本地落盘 | HTTPS/DNS/IP/TLS/逐跳凭据、代理拒绝、响应/重试/总量/时限；网络129、本地链接/元数据/替换保旧9通过 | 未知CDN、HTTP、代理、需CDN账户Cookie的115路径拒绝；无真实平台兼容，其它列表/账户/上传API未覆盖 |
-| SEC-15 打包隐私扫描 | 原名称/链接/预算/单层ZIP及去NUL流尾、8192前缀拒绝/短read头保留，既有251/1507/656分组、原75(73通过/2skip)/24/3/公开31已验。原冻结受限MainWindow、45注册静态与合成裁切证据保留；桌面源码同73断言旧31失败→全绿、确认取消57/57、服务80通过/2权限skip。本轮1106源码候选完整STANDARD构建0，836app/840解包载荷闭包一致，包内原73/73及57/57、12模块指纹通过，见[12-04冻结候选补验](SEC-15_2026-12-03.md) | 仅既定扫描、具体冻结产物及受限改名工作流。旧包三失败、首轮附加诊断import gate误拒及旧校验失败均留证；新候选不是main全量包。目录本身改名拒绝；symlink夹具1314未调用服务，120秒合作预算未耗尽；Web本轮未验，不称跨端等价。常规main/全页/八核心/真实安装升级卸载/账户平台媒体/字体/完整SEC-15及发布仍未验，FULL拒绝。不识别任意秘密或PE/PYZ/模型内层，native真实执行、Python audit非OS沙箱。本轮直连超时/代理不可达/SSH443缺公钥，远端未验证；依本地最新授权仅本地提交，未推送 |
+| SEC-15 打包隐私扫描 | 原名称/链接/预算/单层ZIP及去NUL流尾、8192前缀拒绝/短read头保留，既有251/1507/656分组、原75(73通过/2skip)/24/3/公开31已验。原冻结受限MainWindow、45注册静态与合成裁切证据保留；桌面源码同73断言旧31失败→全绿、确认取消57/57、服务80通过/2权限skip。前轮1106源码候选完整STANDARD构建0，836app/840解包载荷闭包一致，包内原73/73及57/57、12模块指纹通过；本轮同候选新副本MusicTag空页/生命周期与真实AES双KAT、tag_search内存契约56/56，48模块指纹、四Crypto库来源/23native事件及2预期拒绝核验通过，见[12-04现行补验](SEC-15_2026-12-03.md) | 仅既定扫描、具体冻结产物及受限工作流。旧包三失败/旧校验失败及新增首轮probe包装误判完整保留，新候选非main全量包。MusicTag不含媒体/搜索/保存/历史，AES缺失仍原样返回文本，依赖失败拒绝未验修；Certificate/LivestreamSummary后置。目录本身改名拒绝；symlink夹具1314未调用服务，120秒合作预算未耗尽；Web未重验。常规main/全页/八核心/真实安装升级卸载/账户平台媒体/字体/FULL/完整SEC-15及发布仍未验，FULL拒绝保持。扫描不识别任意秘密或PE/PYZ/模型内层；真实native执行、Python audit非OS沙箱，有瞬时写入不能称零副作用。本轮12-04 10:36:16直连fetch成功、本地9/远端0；仅本地提交，未推送 |
 | SEC-14/16 依赖及组件消费者 | 既有trust38、组件消费者29、代理安装器70通过/3权限跳过、离线pip/构建17、依赖进程9、代理执行链28及设置离屏5状态；第五批新增57个固定wheel完整复验与真实隔离离线安装、pip check、30模块导入和7项最小功能通过；26直接依赖/53有效依赖边核对及9705个安装文件内容比对通过，详见供应链审计现行节 | 全应用及其它平台/原生推理/工具链/许可未完成；冷缓存网络预取超时，不能声称自动全量下载时限通过；安装内容核对不覆盖66条排除记录、pip生成/额外文件或宿主；CLIP/browser自动下载与FULL拒绝；proxy API/网络/进程整体仍非本次闭环范围 |
 | I-10 腾讯文档快照、job/HTTP、图片及浏览器身份 | 旧快照授权/预载/补登记/业务回写已切断；HTTP主74/独立69、job主23/独立29、图片主当前/旧API各45/独立46/47/终审8；本批browser/preview/probe及body_images/archive接入，主75、传输49、诊断2、正文图33、组合6、归档12/10/7分别通过，详见顶部现行节，各组不相加 | SEC-17仍未完成：独立GUI/Web collect→save及Web最终回执、init/versions内部窗口，ABA/TOCTOU/原子提交/跨进程/账号分区/DB单writer与job总预算、真实兼容/恶意图片/全GUI/构建；上批Windows同目标并发replace偶发拒绝保留。真实Cookie/快照/旧副本禁止修改/删除/迁移/复制测试 |
 
@@ -743,3 +743,29 @@ I-17 SQL、I-18公开网络、I-19音乐网络不因其它领域通过而成为�
 独立167/167、2274断言，零harness/drift/意外audit，线程全join；165健康案fake handles全清，两合成gate案仅内存保留。原probe懒导入audit/full01两op参数工具错误保留，只修工具不放宽断言，不计重复。v2仅同锁分配异常静态加固，源80f359d0…366行；writer同材料v2复验5/130与root77均绿，重叠不合计。静态d1b8b60b…无本批阻断，16源/574证据封存f8574f7873b3a997979e63c7a8931917641f4e89f28f4fa3d39b05d908c22f8d，旧native/P0/P1/P2不虚称重跑。
 
 12-03 23:34:24直连fetch成功，本地3/远端0；前置随后b74368f1本地4/远端0，12-04完成，仅4路径自有内容正常hooks本地提交，保留并行main/index/WIP，task仍[ ]。无真实凭据/数据/用户实例/业务网络/native业务，_smoking保留不清理，不push/构建/发布。可信helper/真实运输owner、SDK/loader、输入快照/空目录、全量verifier/发布及既列真实环境仍open。
+
+## SEC-17：本地表格与推送历史的受管读取（2026-12-04）
+
+本批完成D3的两个生产读取子项，SEC-17仍OPEN、现有12大包不减。完成日期按北京时间12月4日，证据目录保留创建时的20261203名称。生产principal适配器仍空，reserve_plan仍拒绝；本批不以候选或重复执行次数充当整链完成率。
+
+表格预览、子表清单与Web表格读取接入schema2固定local_table_overview／page／changes。固定tables.db按已知闭合schema只读，不init／mkdir／migrate；SQL存储类型、数量与文本字节在materialize前先验，JSON解码前检查深度、节点与重复键。整表排序继续复用原三个纯函数，同次快照返回sheet／rows／total／image_stats，stamp绑定所选文档的sheets、rows、changes、images及元信息；续页和排序复验原stamp。缺库为空，未知结构、非空sidecar、坏数据、变化、预算和期限失败明确拒绝。上限为所选文档2000表、100000行、20000变更、200000图片登记，另有文本／节点／16MiB编码帧限制。静态文件观察不等于受拒SQLite HANDLE TOCTOU保证。
+
+推送历史新增固定local_push_history：只读全局根内固定JSONL尾部，最多300个物理行、4MiB扫描与64KiB单行，桌面200／Web20。选中窗口内坏UTF8、JSON、重复键、NaN或结构错误拒绝，不再静默跳行。record／history_path／summary原函数字节与GUI类外源码保持；Qt对话框后台读取，路径显示不调用创建型history_path，错误与空历史分开，并拒绝关闭后的迟到回调。
+
+新增四操作的execute在解析配置前要求原native local-worker模式，两个reader也复核；这是拒绝意外父端直接执行的内部门禁，不是Python／OS沙箱。公开facade沿用真实Windows受管任务及60秒单次上限，不回退父端IO。原body／version操作执行门禁没有借此重构。
+
+独立caller测试实际发现排队后可变doc字典污染请求；修为独立doc／sheet快照，过期apply先拒绝。原29项基线5/29→正逆各29/29，独立快照3项1/3→正逆各3/3；Web精确route／service／adapter与JS17项9/17→正逆各17/17。三组是49个不同case，使用真实Qt控件与fake后台、fake DOM及fake cache，没有完整应用／浏览器／HTTP。Root另以实际WebUIServer、专有回环端口和相同精确route/service/adapter验证7项，原3/7→当前7/7，后端数据与配置仍为fake；自有server线程已退出。HTTP首版误把现行403写作401，保留首版失败，V2仅纠正此fixture后用同字节重跑RED／GREEN，没有改生产状态码。
+
+Root独审另发现合法多行changes.summary被过严文本检查拒绝，会阻断整份表格读取。专用摘要检查保留原4096字符与SQL16384byte上限，允许CR／LF／TAB，仍拒其它控制和surrogate；以原tables.row_summary的golden及虚构SQL先复现RED，再验证修复。原writer不变。
+
+表格最终冻结源的原35项harness字节不变，最终正序／逆序各35/35；多行摘要同组先5/9，再正序／逆序各9/9。实际Windows schema2 native最终7/7，覆盖概览、同快照页、多行变更与原库不变、陈旧标识、静态非空journal、原生期限及worker已创建后的取消，7个worker均退出，quarantine为0。首次最终最小副本漏带push_history_reader，保留34/35夹具失败现场；仅在新目录补入该依赖后，以原字节harness验证正逆35/35，没有改断言、旧报告或生产以迁就夹具。该组不是SQLite句柄竞态或完整D3验收。证据为`_smoking/sec17_local_tables_20261203/HANDOFF.md`及`FINAL_VERIFICATION.json`。
+
+推送历史最终unit v2同字节3/36→36/36；只在fake transport补显式local-worker上下文，原36项断言AST保持。parent gate v2同字节4/9→9/9，resolver／file spy实际文件动作0，最终boundary attempts为0。原native harness字节不变，最终实际Windows native16/16，14个worker均退出、自有运行进程0。GUI最终源未变化，沿用原offscreen 7/7与Windows plugin 7/7，不冒称重新运行或完整应用／视觉验收。证据为`_smoking/sec17_push_history_read_20261203/HANDOFF.md`及`FINAL_VERIFICATION.json`；不同执行顺序、旧新版重复结果不相加为新增覆盖。
+
+提交准备时已逐文件回读表格124项与推送335项证据清单，大小与SHA-256均一致，最终生产源配对无漂移；17项规则同样无漂移，未重跑已冻结成功native。表格MANIFEST SHA-256为`a702fd8997ee80891fdeea0c74f4e11ef90a6ab931b241218ae70b8d575f01be`、FINAL_VERIFICATION为`cfa893cc7a379ec2ee6618141fbdee881028f74b533c3cd75beec13e7224cdf5`；推送对应为`9a1d14458d60afc519bebd4a82489fe529ec8e12a744ef3fb97e788c2f746443`及`5c94fd2aa95118ec19c8ed65418ad61518606248132b2ec094da8914eb1cf2c7`。独立回读记录为`_smoking/sec17_prepare_projection_fix_20261204/EVIDENCE_READBACK.json`。
+
+配置读取与其它本地入口仍有独立缺口：父端load_docs／load_cfg的创建型定位、bridge与offline_events的旧读链尚未由本批闭合。用户引用的“工作台部分数据无法显示”已read_thread并核当前源码：838bdaf9将工作台三项指标接到metrics_reader.read_catalog，而生产principal合同为空，正常登录也被拒读，刷新无法恢复。该回归列入后续实际验收，当前表格批不宣称已修复；拟用明确标注来源的旧历史受管只读汇总恢复，保留账户reader的身份校验，不从其异常自动fallback或伪造proof。
+
+沿用本轮2026-12-03 10:36:46北京时间直连fetch成功事实（当时HEAD838bdaf9、origin/main／共同基线733dc293、本地3／远端0），不是新fetch，也不改报远端未验证。按自有路径和共享文件精确增量本地提交，保留其他聊天WIP／index，不push。无真实Cookie、配置、业务库、媒体、腾讯API或用户实例操作，无安装／构建／改版／tag／Release。受拒SQLite句柄专项、历史清理与D4描述符专项不重试、不换工具或委派绕行；本批证据按既有长期保留范围保存。
+
+提交准备期间，并行音乐WIP备份2a84b1dfa8cae50ac9a87727d188d1eec02e587c已包含本任务腾讯浏览器的三处stamp增量；只读核验与冻结hunk相同后留用，不回滚或重复提交。故本次规则17路径、实际变化16路径，主树其余音乐与备份内容保持。

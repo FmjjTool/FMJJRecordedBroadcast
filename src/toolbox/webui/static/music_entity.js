@@ -121,6 +121,16 @@
       if (locked() || !current() || !row || !row.song_id || !names[row.platform]) return;
       ctx.onSelectSong({ platform: String(row.platform), song_id: String(row.song_id) });
     }
+    function playSong(row) {
+      if (locked() || !current() || !ctx.onPlaySong || !row || !row.song_id || !names[row.platform]) return;
+      ctx.onPlaySong(row);
+    }
+    function songActions(row) {
+      var unavailable = !row.song_id || !names[row.platform];
+      return h('div', { class: 'toolbar' },
+        conditionalButton('播放', function () { playSong(row); }, unavailable || !ctx.onPlaySong),
+        conditionalButton('查看单曲', function () { viewSong(row); }, unavailable));
+    }
     function details(row) {
       var values = [ ['歌名', row.title], ['歌手', row.singer], ['专辑', row.album],
         ['时长', duration(row.duration)], ['平台', names[row.platform] || row.platform], ['歌曲 ID', row.song_id],
@@ -170,7 +180,7 @@
           if (box.checked) saved.selected[row.id] = true; else delete saved.selected[row.id]; drawRows();
         });
         var tr = h('tr', null, h('td', null, box), h('td', { class: 'num' }, text(row.row_no)), h('td', null, details(row)),
-          h('td', null, conditionalButton('查看单曲', function () { viewSong(row); }, !row.song_id || !names[row.platform])));
+          h('td', null, songActions(row)));
         body.appendChild(tr);
       });
       var table = h('table', { class: 'db-table mc-table mc-selectable mc-entity-table' },
@@ -206,7 +216,7 @@
       var body = h('tbody');
       (p.items || []).forEach(function (row) {
         body.appendChild(h('tr', null, h('td', { class: 'num' }, text(row.row_no)), h('td', null, details(row)),
-          h('td', null, conditionalButton('查看单曲', function () { viewSong(row); }, !row.song_id || !names[row.platform]))));
+          h('td', null, songActions(row))));
       });
       var table = h('table', { class: 'db-table mc-table' }, h('thead', null,
         h('tr', null, h('th', { scope: 'col' }, '序号'), h('th', { scope: 'col' }, '歌曲信息'), h('th', { scope: 'col' }, '操作'))), body);

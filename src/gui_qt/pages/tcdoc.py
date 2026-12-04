@@ -44,7 +44,7 @@ from gui_qt.pages.tcdoc_bridge import TcDocBridgePanel
 from gui_qt.skeleton import LoadingSkeleton
 from toolbox import tcdoc as tc_engine
 from toolbox.tcdoc import config as tc_cfg, metrics_reader, tables
-from toolbox.tcdoc import preview_content, table_preview
+from toolbox.tcdoc import preview_content, table_cache, table_preview
 from toolbox.tcdoc.preview_images import PreviewBatch, PreviewStopped, cached_body_resources
 from gui_qt.tcdoc_image_resources import RasterTextBrowser
 
@@ -1934,8 +1934,30 @@ class TcDocPage(BasePage):
         key = str(doc.get("key") or "")
         if not key:
             return
-        sheets = [s for s in tables.sheets_of(key) if not s.get("skipped")]
-        names = [s["tab_name"] for s in sheets]
+        revision = self._data_revision
+        request = self._sync_tabs_request = object()
+        self.sync_tabs_btn.setEnabled(False)
+
+        def done(view, err):
+            if (self._closed or self._disposed
+                    or self._sync_tabs_request is not request):
+                return
+            self.sync_tabs_btn.setEnabled(bool((self.current_doc() or {}).get("key")))
+            if (revision != self._data_revision
+                    or (self.current_doc() or {}).get("key") != key):
+                return
+            if err:
+                self.app.toast(f"读取子表失败：{err}"[:160], "error")
+                return
+            names = [s["tab_name"] for s in view["sheets"] if not s["skipped"]]
+            self._show_sync_tabs(key, names, revision)
+
+        run_bg(lambda: table_cache.read_overview(key), done, owner=self)
+
+    def _show_sync_tabs(self, key, names, revision):
+        if (self._closed or self._disposed or revision != self._data_revision
+                or (self.current_doc() or {}).get("key") != key):
+            return
         if not names:
             QMessageBox.information(
                 self, "还没有子表数据",
@@ -1977,6 +1999,9 @@ class TcDocPage(BasePage):
         row.addWidget(ok)
         v.addLayout(row)
         if dlg.exec() != QDialog.Accepted:
+            return
+        if (self._closed or self._disposed or revision != self._data_revision
+                or (self.current_doc() or {}).get("key") != key):
             return
         chosen = [name for name, cb in boxes.items() if cb.isChecked()]
         # 全选 = 不限定（None），这样以后新增的子表也会自动同步
@@ -2261,10 +2286,10 @@ class TcDocPage(BasePage):
 
     def _refresh_sheet_tabs(self):
         """按当前文档刷新工作表下拉（含被跳过的非表格页提示）。"""
-        doc = self.current_doc()
+        doc = dict(self.current_doc() or {}) or None
         same_doc = self._sheet_doc_key == (doc or {}).get("key", "")
         keep = self._current_tab_id() if same_doc else ""
-        page_size = max(20, int(tc_cfg.load_cfg().get("tcdoc_table_page") or 200))
+        page_size = max(20, min(200, int(tc_cfg.load_cfg().get("tcdoc_table_page") or 200)))
         newest = self._newest_first()
         column = self._data_sorter.col
         sort_column = (self._sheet_columns[column]
@@ -2272,7 +2297,8 @@ class TcDocPage(BasePage):
         descending = not self._data_sorter.ascending
 
         def work():
-            sheets = tables.sheets_of(doc["key"]) if doc else []
+            overview = table_cache.read_overview(doc["key"]) if doc else None
+            sheets = overview["sheets"] if overview else []
             available = [sheet for sheet in sheets if not sheet["skipped"]]
             sheet = next((s for s in available if s["tab_id"] == keep),
                          available[0] if available else {})
@@ -2280,15 +2306,19 @@ class TcDocPage(BasePage):
             selected_sort = (sort_column if sheet.get("tab_id") == keep
                              and sort_column in names else "")
             data = self._read_sheet_page(
-                doc, sheet, 0, page_size, newest, selected_sort, descending)
+                doc, sheet, 0, page_size, newest, selected_sort, descending,
+                expected_stamp=overview["cache_stamp"] if overview else "")
             return sheets, data, selected_sort
 
         def apply(result, done, valid):
+            if not valid():
+                done()
+                return
             sheets, data, selected_sort = result
             self._sheets = sheets
             self._sheet_doc_key = (doc or {}).get("key", "")
             self._apply_sheet_tabs(doc, sheets, keep)
-            names = [item["name"] for item in data[0].get("columns", [])]
+            names = [item["name"] for item in data["sheet"].get("columns", [])]
             self._data_sorter.col = names.index(selected_sort) if selected_sort else -1
             self._data_sorter.ascending = not descending if selected_sort else True
             self._apply_sheet_page(data, page_size, done, valid)
@@ -2381,41 +2411,43 @@ class TcDocPage(BasePage):
     def _load_sheet_page(self, reset: bool = False, delta: int = 0):
         if delta and (self._sheet_page_loading or self._busy):
             return
-        doc = self.current_doc()
-        sheet = self._current_sheet() or {}
-        page_size = max(20, int(tc_cfg.load_cfg().get("tcdoc_table_page") or 200))
+        doc = dict(self.current_doc() or {}) or None
+        sheet = dict(self._current_sheet() or {})
+        page_size = max(20, min(200, int(tc_cfg.load_cfg().get("tcdoc_table_page") or 200)))
         offset = 0 if reset else self._sheet_offset
         offset = max(0, offset + delta * page_size)
         newest = self._newest_first()
         column = self._data_sorter.col
         sort_column = self._sheet_columns[column] if 0 <= column < len(self._sheet_columns) else ""
         descending = not self._data_sorter.ascending
+        expected_stamp = (getattr(self, "_sheet_cache_stamp", "")
+                          if self._sheet_doc_key == (doc or {}).get("key") else "")
         self._begin_sheet_page(page_size, reset=reset)
         self._load_local(self.content_tab_index,
                          lambda: self._read_sheet_page(
-                             doc, sheet, offset, page_size, newest, sort_column, descending),
+                             doc, sheet, offset, page_size, newest, sort_column, descending,
+                             expected_stamp=expected_stamp),
                          lambda data, done, valid: self._apply_sheet_page(
                              data, page_size, done, valid))
 
     @classmethod
     def _read_sheet_page(cls, doc, sheet, offset, page_size, newest=True,
-                         sort_column="", descending=False):
+                         sort_column="", descending=False, expected_stamp=""):
         tab_id = sheet.get("tab_id")
         if not doc or not tab_id:
-            return sheet, [], 0, 0, {}
-        rows, total, offset = table_preview.read_page(
-            doc["key"], sheet, offset, page_size, newest, sort_column, descending)
-        try:
-            image_stats = tc_engine.images.stats(doc["key"], tab_id)
-        except Exception:  # noqa: BLE001 - 图片统计异常不影响表格预览
-            image_stats = {}
-        return sheet, rows, total, offset, image_stats
+            return {"sheet": {}, "rows": [], "total": 0, "offset": 0,
+                    "image_stats": {}, "cache_stamp": ""}
+        return table_cache.read_page(doc["key"], tab_id, offset, page_size,
+            newest, sort_column, descending, expected_stamp=expected_stamp)
 
     def _apply_sheet_page(self, data, page_size, done, valid):
         if not valid():
             done()
             return
-        sheet, rows, total, self._sheet_offset, image_stats = data
+        sheet, rows, total = data["sheet"], data["rows"], data["total"]
+        self._sheet_offset = data["offset"]
+        image_stats = data["image_stats"]
+        self._sheet_cache_stamp = data["cache_stamp"]
         self._sheet_total = total
         if not sheet:
             self._sheet_columns = []

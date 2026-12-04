@@ -63,25 +63,11 @@ def record(*, tab_name: str = "", tab_id: str = "", doc_key: str = "",
 
 
 def load(limit: int = 300) -> list[dict]:
-    """读取历史（新的在前）；坏行跳过，不抛异常。"""
-    try:
-        path = history_path()
-        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    except Exception:  # noqa: BLE001 - 没有历史/文件被占用 → 空列表
-        return []
-    entries = []
-    for line in lines[-max(1, int(limit or 300)):]:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            item = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(item, dict) and item.get("time"):
-            entries.append(item)
-    entries.reverse()
-    return entries
+    """受管读取最近物理行（新的在前）；窗口内损坏明确报错。"""
+    from . import local_access, push_history_reader
+    options = {"limit": limit}
+    push_history_reader.validate_options(options)
+    return local_access.call("local_push_history", {}, options)["result"]["entries"]
 
 
 def summary(entries: list[dict] | None = None) -> list[dict]:

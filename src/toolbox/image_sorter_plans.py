@@ -350,6 +350,106 @@ def read_media(ref, *, details=False, is_cancelled=None):
             return {'info': media.metadata(owner,name,snapshot,cancel=is_cancelled)} if details else media.preview(owner,name,snapshot,cancel=is_cancelled)
 
 
+_PLAYBACK_MIMES = {'.mp4': 'video/mp4', '.m4v': 'video/mp4',
+    '.mov': 'video/quicktime', '.mkv': 'video/x-matroska', '.webm': 'video/webm',
+    '.avi': 'video/x-msvideo', '.flv': 'video/x-flv', '.ts': 'video/mp2t',
+    '.mts': 'video/mp2t', '.m2ts': 'video/mp2t'}
+
+
+class _PlaybackSource:
+    """Trusted source factory; configuration/validation pins do not span idle.
+
+    The dedicated input retains its file/ancestor pins. Every range read
+    rechecks the scan, revision and namespace while configuration is pinned
+    only for that short operation, never for the browser's idle lifetime.
+    """
+    def __init__(self, ref):
+        if type(ref) is not str or re.fullmatch('[a-f0-9]{32}:[0-9]{1,5}', ref) is None:
+            raise ValueError('媒体标识无效，请重新扫描')
+        self._ref, self._reader = ref, None
+        self._used = self._ready = self._close_attempted = False
+        self._close_ok = True
+        self.size, self.content_type = 0, ''
+
+    @staticmethod
+    def _check(check):
+        if not callable(check) or check() is not None:
+            raise ValueError('媒体播放已停止')
+
+    def open(self, check, charge):
+        from .media_playback_input import MediaPlaybackInput, PlaybackReceipt
+        if self._used or self._close_attempted:
+            raise ValueError('媒体播放源已使用')
+        self._used = True
+        self._check(check)
+        if not callable(charge):
+            raise ValueError('媒体读取预算不可用')
+        budget = guard.Budget(lambda: self._check(check))
+        with context() as ctx:
+            row = _selected([self._ref], ctx['revision'])[0]
+            mime = _PLAYBACK_MIMES.get(Path(row['name']).suffix.lower())
+            if row['kind'] != 'video' or mime is None:
+                raise ValueError('此媒体不支持普通视频播放')
+            with _opened(row) as (owner, name, snapshot):
+                # Both the existing W18 digest and the independent input's
+                # verification are charged before consuming any source bytes.
+                charge(2 * snapshot['size'])
+                value = dict(guard.meta(snapshot), sha256=guard.digest(owner, name, snapshot, budget))
+                self._row, self._revision, self._snapshot = copy.deepcopy(row), ctx['revision'], value
+                self.size, self.content_type = value['size'], mime
+                receipt = PlaybackReceipt(tuple(value['identity']), value['size'],
+                                          value['mtime_ns'], value['sha256'])
+                # The original W18 owner still pins the exact name/namespace
+                # while the new read-only owner opens and verifies its stream.
+                self._reader = MediaPlaybackInput(owner.path / name, receipt)
+                self._reader.open(check)
+                self._check(check)
+        self._ready = True
+        return self
+
+    @contextmanager
+    def _validated(self, check):
+        if not self._ready or self._close_attempted:
+            raise ValueError('媒体播放源已停止')
+        self._check(check)
+        with context() as ctx:
+            if ctx['revision'] != self._revision:
+                raise ValueError('媒体设置已变化，请重新扫描')
+            row = _selected([self._ref], ctx['revision'])[0]
+            if row != self._row:
+                raise ValueError('媒体扫描内容已变化，请重新扫描')
+            with _opened(row) as (_, _, snapshot):
+                if guard.meta(snapshot) != guard.meta(self._snapshot):
+                    raise ValueError('媒体内容已变化，请重新扫描')
+                self._check(check)
+                yield
+                self._check(check)
+
+    def check(self, check):
+        with self._validated(check):
+            self._reader.check(check)
+
+    def read_at(self, offset, count, check):
+        with self._validated(check):
+            return self._reader.read_at(offset, count, check)
+
+    def close(self):
+        if self._close_attempted:
+            return self._close_ok
+        self._close_attempted, self._ready = True, False
+        try:
+            self._close_ok = self._reader is None or self._reader.close() is True
+        except BaseException:
+            self._close_ok = False
+        return self._close_ok
+
+
+def playback_source(ref):
+    """Internal L3 factory; the instance manager owns open/close admission."""
+    return _PlaybackSource(ref)
+
+
+
 def _unique(name, occupied):
     guard.leaf(name)
     candidate = name

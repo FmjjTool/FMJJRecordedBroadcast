@@ -36,7 +36,8 @@ _ASSET_MIMES = frozenset(("image/png", "image/jpeg", "image/gif",
 OPERATIONS = frozenset((
     "local_version_index", "local_version_open",
     "local_version_table_page", "local_version_body_chunk",
-    "local_version_asset_chunk", "local_body_cache", "local_body_asset_chunk"))
+    "local_version_asset_chunk", "local_body_cache", "local_body_asset_chunk",
+    "local_table_overview", "local_table_page", "local_table_changes", "local_push_history"))
 _SEAL = object()
 _ACTIVE = ContextVar("tcdoc_local_read_operation", default=None)
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -267,6 +268,16 @@ def validate_request(value):
             or type(value["selector"]) is not dict or type(value["options"]) is not dict):
         _reject("input")
     op, selector, options = value["operation"], value["selector"], value["options"]
+    if op == "local_push_history":
+        from . import push_history_reader
+        if selector:
+            _reject("input")
+        push_history_reader.validate_options(options)
+        return _snapshot(value)
+    if op in ("local_table_overview", "local_table_page", "local_table_changes"):
+        from . import table_cache
+        table_cache.validate_options(op, selector, options)
+        return _snapshot(value)
     if op in ("local_body_cache", "local_body_asset_chunk"):
         from . import body_cache
         keys = {"doc_key"} if op == "local_body_cache" else {"doc_key", "page_id", "image_key"}
@@ -407,9 +418,19 @@ def validate_result(request, value):
     if (type(value["schema"]) is not int or value["schema"] != 2
             or any(value[name] != request[name] for name in ("permission", "operation", "request_id"))
             or value["storage_mode"] != "legacy-unbound"
-            or value["doc_key"] != request["selector"]["doc_key"]):
+            or value["doc_key"] != request["selector"].get("doc_key", "")):
         _reject()
     op, options, data = request["operation"], request["options"], value["result"]
+    if op == "local_push_history":
+        from . import push_history_reader
+        push_history_reader.validate_view(options, data)
+        _encoded_limit(value, push_history_reader.MAX_RESULT_BYTES)
+        return _snapshot(value)
+    if op in ("local_table_overview", "local_table_page", "local_table_changes"):
+        from . import table_cache
+        table_cache.validate_view(op, request["selector"], options, data)
+        _encoded_limit(value, table_cache.MAX_RESULT_BYTES)
+        return _snapshot(value)
     if op in ("local_body_cache", "local_body_asset_chunk"):
         from . import body_cache
         if op == "local_body_cache":
@@ -594,6 +615,13 @@ def current_document():
     return dict(zip(("key", "name", "url", "kind"), operation._doc))
 
 
+def require_local_worker():
+    """Reject accidental parent execution; this is not a Python sandbox."""
+    from . import job_runtime
+    if job_runtime._IS_WORKER is not True or job_runtime._WORKER_MODE != "local":
+        _reject("input")
+
+
 def _local_path(path, *, file=False):
     path = Path(path)
     if not path.is_absolute() or ".." in path.parts or str(path).startswith(("\\", "//")):
@@ -633,25 +661,26 @@ def _resolve(doc_key, operation):
         data = {}
     if type(data) is not dict:
         _reject("input")
-    convert = data.get("convert", {})
-    if type(convert) is not dict:
-        _reject("input")
-    docs = convert.get("tcdocs")
-    if docs is None:
-        docs = config.DEFAULT_DOCS
-    if type(docs) is not list or len(docs) > MAX_INDEX_ENTRIES:
-        _reject("resources")
     selected = []
-    for item in docs:
-        operation.step()
-        if type(item) is not dict:
+    if doc_key is not None:
+        convert = data.get("convert", {})
+        if type(convert) is not dict:
             _reject("input")
-        bounded_tree(item, max_nodes=2000, max_string=4096)
-        doc = config.normalize_doc(item)
-        if doc is not None and doc.get("key") == doc_key:
-            selected.append(doc)
-    if len(selected) != 1:
-        _reject("input")
+        docs = convert.get("tcdocs")
+        if docs is None:
+            docs = config.DEFAULT_DOCS
+        if type(docs) is not list or len(docs) > MAX_INDEX_ENTRIES:
+            _reject("resources")
+        for item in docs:
+            operation.step()
+            if type(item) is not dict:
+                _reject("input")
+            bounded_tree(item, max_nodes=2000, max_string=4096)
+            doc = config.normalize_doc(item)
+            if doc is not None and doc.get("key") == doc_key:
+                selected.append(doc)
+        if len(selected) != 1:
+            _reject("input")
     export = data.get("export_dir")
     if export is not None and not _text(export, 32760):
         _reject("input")
@@ -662,7 +691,8 @@ def _resolve(doc_key, operation):
     root = _local_path(base / category)
     operation.check()
     object.__setattr__(operation, "_root", root)
-    object.__setattr__(operation, "_doc", tuple(selected[0][name] for name in ("key", "name", "url", "kind")))
+    if selected:
+        object.__setattr__(operation, "_doc", tuple(selected[0][name] for name in ("key", "name", "url", "kind")))
 
 
 def config_json(raw):
@@ -687,13 +717,21 @@ def config_json(raw):
 def execute(request):
     """Worker-only fixed local owner dispatch, with no online identity lookup."""
     request = validate_request(request)
+    if request["operation"] in ("local_push_history", "local_table_overview", "local_table_page", "local_table_changes"):
+        require_local_worker()
     if _ACTIVE.get() is not None:
         _reject("input")
     operation = _LocalOperation(_SEAL, request["timeout"])
     token = _ACTIVE.set(operation)
     try:
-        _resolve(request["selector"]["doc_key"], operation)
-        if request["operation"] in ("local_body_cache", "local_body_asset_chunk"):
+        _resolve(request["selector"].get("doc_key"), operation)
+        if request["operation"] == "local_push_history":
+            from . import push_history_reader
+            data = push_history_reader.local_view(request["options"])
+        elif request["operation"] in ("local_table_overview", "local_table_page", "local_table_changes"):
+            from . import table_cache
+            data = table_cache.local_view(request["operation"], request["selector"], request["options"])
+        elif request["operation"] in ("local_body_cache", "local_body_asset_chunk"):
             from . import archive
             function = {"local_body_cache": archive._local_body_cache,
                         "local_body_asset_chunk": archive._local_body_asset_chunk}[request["operation"]]
@@ -704,11 +742,12 @@ def execute(request):
                         "local_version_table_page": versions._local_version_table_page,
                         "local_version_body_chunk": versions._local_version_body_chunk,
                         "local_version_asset_chunk": versions._local_version_asset_chunk}[request["operation"]]
-        data = function(**request["selector"], **request["options"])
+        if request["operation"] not in ("local_push_history", "local_table_overview", "local_table_page", "local_table_changes"):
+            data = function(**request["selector"], **request["options"])
         operation.check()
         result = validate_result(request, {"schema": 2, "permission": "local-read-v1",
             "operation": request["operation"], "request_id": request["request_id"],
-            "storage_mode": "legacy-unbound", "doc_key": request["selector"]["doc_key"],
+            "storage_mode": "legacy-unbound", "doc_key": request["selector"].get("doc_key", ""),
             "result": data})
         operation.check()
         return result

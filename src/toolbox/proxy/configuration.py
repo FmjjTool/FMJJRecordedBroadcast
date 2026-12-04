@@ -12,7 +12,7 @@ Lock order: core RLock -> this owner's RLock/native gate -> runtime snapshots.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -295,7 +295,7 @@ def _payload(cfg, reference, revision):
 
 def _commit(changes, *, expected_revision=None, provider=_UNCHANGED, replace=False):
     _validate(changes)
-    with _gate(create=True) as lease:
+    with _gate(create=True) as lease, ExitStack() as members:
         cfg, reference, before = _current()
         if replace and expected_revision is None and cfg["_revision"] != _EMPTY:
             raise ConfigurationError("完整保存必须携带读取时的配置版本，已停止覆盖", commit_state="conflict")
@@ -321,7 +321,8 @@ def _commit(changes, *, expected_revision=None, provider=_UNCHANGED, replace=Fal
         try:
             if provider is not _UNCHANGED:
                 storage.member_budget(providers_dir(), len(provider))
-                member = storage.create_member(providers_dir() / reference["name"], provider, vault.sealed_limit("provider"))
+                member = members.enter_context(storage.lease_member(
+                    providers_dir() / reference["name"], provider, vault.sealed_limit("provider")))
             # This is the sole publication point. No two-file rollback exists.
             storage.write(settings_path(), payload, _LIMIT)
             if storage.read(settings_path(), _LIMIT) != payload:
@@ -391,5 +392,3 @@ def commit_provider(changes, *, sealed=None, expected_revision=None) -> dict:
 def commit_receipt(cfg):
     return {"committed_revision": cfg["_revision"], "commit_state": "committed",
             "applied_revision": None, "apply_state": "not_requested", "cleanup_state": "known_complete"}
-
-

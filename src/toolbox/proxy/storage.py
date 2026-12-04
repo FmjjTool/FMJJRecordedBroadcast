@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from contextlib import contextmanager
 import hashlib
 from pathlib import Path
 import secrets
@@ -129,6 +130,8 @@ def create_member(path, data: bytes, limit: int) -> Member:
 
 
 def verify_member(member: Member, limit: int) -> bytes:
+    if isinstance(member, _MemberLease):
+        return member.verify(limit)
     data = read(member.path, limit)
     info = checked(member.path).lstat()
     if ((info.st_dev, info.st_ino) != member.identity or len(data) != member.size
@@ -139,6 +142,8 @@ def verify_member(member: Member, limit: int) -> bytes:
 
 def discard_member(member: Member):
     """Delete only this failed operation's file ID through the exclusive handle."""
+    if isinstance(member, _MemberLease):
+        return member.discard()
     import ctypes
     from ctypes import wintypes as w
     import msvcrt
@@ -288,3 +293,155 @@ def write(path, data: bytes, limit: int) -> Path:
             error = StorageError("代理配置临时文件或句柄清理状态未确认，已停止后续写入")
             error.cleanup_incomplete = True
             raise error from None
+
+
+class _MemberLease:
+    """One CREATE_NEW object, held fixed until its config commit exits."""
+    def __init__(self, receipt, native, fd):
+        self.receipt = receipt
+        self.native = native
+        self.fd = fd
+        self.discarded = False
+
+    @property
+    def path(self):
+        return self.receipt.path
+
+    @property
+    def identity(self):
+        return self.receipt.identity
+
+    @property
+    def size(self):
+        return self.receipt.size
+
+    @property
+    def digest(self):
+        return self.receipt.digest
+
+    def _identity(self):
+        if self.fd is None or self.discarded:
+            raise StorageError("代理配置成员租约已结束，已停止操作")
+        info = os.fstat(self.fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or (info.st_dev, info.st_ino) != self.identity):
+            raise StorageError("代理配置成员身份校验失败，已停止操作")
+        return info
+
+    def verify(self, limit):
+        import msvcrt
+        before = self._identity()
+        self.native.verify_acl(msvcrt.get_osfhandle(self.fd), object_type=1)
+        if before.st_size != self.size or not 0 < self.size <= limit:
+            raise StorageError("代理配置成员大小校验失败，已停止操作")
+        os.lseek(self.fd, 0, os.SEEK_SET)
+        chunks, total = [], 0
+        while total <= limit:
+            chunk = os.read(self.fd, min(262144, limit + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        data = b"".join(chunks)
+        after = self._identity()
+        named = checked(self.path).lstat()
+        if (_identity(before) != _identity(after) or _identity(after) != _identity(named)
+                or len(data) != self.size or hashlib.sha256(data).hexdigest() != self.digest):
+            raise StorageError("代理配置成员完整性校验失败，已停止操作")
+        return data
+
+    def discard(self):
+        import ctypes
+        from ctypes import wintypes as w
+        import msvcrt
+        self._identity()
+        delete = self.native.k.SetFileInformationByHandle
+        delete.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
+        delete.restype = w.BOOL
+        value = w.BOOL(True)
+        self.native.require(delete(msvcrt.get_osfhandle(self.fd), 4, ctypes.byref(value), ctypes.sizeof(value)))
+        self.discarded = True
+
+    def close(self):
+        fd, self.fd = self.fd, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except BaseException:
+                error = StorageError("代理配置成员句柄释放状态未确认，已停止后续操作")
+                error.cleanup_incomplete = True
+                raise error from None
+
+
+@contextmanager
+def lease_member(path, data: bytes, limit: int):
+    """Private member create/verify, without releasing its write/delete exclusion.
+
+    The configuration owner holds its directory gate around this context. The
+    original Member receipt/create_member API stays available for closed files.
+    """
+    import ctypes
+    from .configuration_gate import _Native, _Security
+    import msvcrt
+    if type(data) is not bytes or not 0 < len(data) <= limit:
+        raise StorageError("代理配置超过大小上限，已停止保存")
+    path = checked(path)
+    checked(path.parent, directory=True).mkdir(parents=True, exist_ok=True)
+    native = handle = fd = held = None
+    created = False
+    try:
+        native = _Native()
+        descriptor = ctypes.c_void_p()
+        try:
+            native.require(native.a.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                f"O:{native.sid}D:P(A;;FA;;;{native.sid})(A;;FA;;;SY)", 1, ctypes.byref(descriptor), None))
+            security = _Security(ctypes.sizeof(_Security), descriptor.value, False)
+            handle = native.k.CreateFileW(str(path), 0xc0030000, 1, ctypes.byref(security), 1, 0x02200000, None)
+            if handle in (None, ctypes.c_void_p(-1).value):
+                handle = None
+                native.require(False)
+            created = True
+        finally:
+            native.free(descriptor)
+        fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+        handle = None
+        info = os.fstat(fd)
+        receipt = Member(path, (info.st_dev, info.st_ino), len(data), hashlib.sha256(data).hexdigest())
+        held = _MemberLease(receipt, native, fd)
+        held._identity()
+        native.verify_acl(msvcrt.get_osfhandle(fd), object_type=1)
+        with os.fdopen(fd, "w+b", closefd=False) as stream:
+            if stream.write(data) != len(data):
+                raise StorageError("代理配置成员未完整保存，已停止提交")
+            stream.flush()
+            os.fsync(fd)
+        verify_member(held, limit)
+    except BaseException as exc:
+        failed = False
+        if held is not None:
+            try:
+                held.discard()
+            except BaseException:
+                failed = True
+        elif created:
+            failed = True  # No trusted identity: never delete the name.
+        try:
+            if held is not None:
+                held.close()
+            elif fd is not None:
+                os.close(fd)
+            elif handle is not None and native is not None:
+                native.close(handle)
+        except BaseException:
+            failed = True
+        if failed:
+            error = StorageError("代理配置成员清理状态未确认，已停止后续写入")
+            error.cleanup_incomplete = True
+            raise error from None
+        if not isinstance(exc, Exception):
+            raise
+        raise StorageError("代理配置成员无法安全保存，提交记录未发布") from None
+    try:
+        yield held
+    finally:
+        held.close()

@@ -40,7 +40,7 @@ def probe(platform: str) -> dict:
 
     # whoami 仅服务于 Cookie 管理弹窗的"状态展示/验证"——读已存储 Cookie，
     # 不受总开关限制（总开关只控制采集功能是否用 Cookie）
-    if platform in ("douyin", "5sing", "qqgroup"):
+    if platform in ("douyin", "5sing", "qqgroup", "kuwo"):
         try:
             stored = auth.load_cookies()
             if type(stored) is not dict:
@@ -67,6 +67,8 @@ def verify(platform: str, cookie: str) -> dict:
             return _qqgroup(cookie)
         except Exception:
             return {"ok": None, "username": ""}
+    if platform == "kuwo":
+        return _kuwo(cookie)
     cookie = (cookie or "").strip()
     if not cookie:
         return {"ok": False, "username": ""}
@@ -576,36 +578,13 @@ def _kuaishou(cookie: str) -> dict:
 
 
 def _kuwo(cookie: str) -> dict:
-    import requests
+    """Only a bounded official response can confirm the candidate session."""
+    try:
+        from platforms.login_probe import verify_login
 
-    # 远程接口需 Cookie 内的 kw_token 作 csrf——登录 Cookie 不一定带（浏览器
-    # 捕获时可能未存），此时接口恒回 "The request is illegal"，不能当未登录
-    token = _cookie_field(cookie, "kw_token")
-    if token:
-        h = _headers(cookie)
-        h["csrf"] = token
-        h["Referer"] = "https://www.kuwo.cn/"
-        try:
-            d = requests.get("https://www.kuwo.cn/api/www/user/account/info?httpsStatus=1",
-                             headers=h, timeout=10).json()
-            data = d.get("data") or {}
-            name = data.get("username") or data.get("name") or data.get("nickName")
-            if d.get("success") and name:
-                return {"ok": True, "username": str(name)}
-        except Exception:
-            pass
-    # Cookie 内登录凭据直接判定：uname3 为 JS escape 编码的昵称（可能再被
-    # URL 编码一层，如 %25u6B46%25u6155 → %u6B46%u6155 → 汉字）
-    uid = _cookie_field(cookie, "userid")
-    nick = _kw_uname3(cookie)
-    if uid and nick:
-        return {"ok": True, "username": nick}
-    account = _cookie_field(cookie, "username")
-    if uid and account:
-        return {"ok": True, "username": account}
-    if uid:
-        return {"ok": None, "username": f"用户ID {uid}"}
-    return {"ok": None, "username": ""}
+        return verify_login('kuwo', cookie, user_agent=_headers(cookie)['User-Agent'])
+    except Exception:
+        return {"ok": None, "username": ""}
 
 
 def _kw_uname3(cookie: str) -> str:

@@ -34,6 +34,7 @@
 - [购物解析](webui/shopping.md)
 - [歌单制作](webui/music-playlist.md)
 - [歌曲下载](webui/music-download.md)
+- [歌曲榜单](music-ranking.md)
 - [音乐标签](webui/music-tags.md)
 - [性能诊断](webui/performance.md)
 - [封面制作](webui/cover-maker.md)

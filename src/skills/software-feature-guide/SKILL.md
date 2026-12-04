@@ -47,6 +47,7 @@ description: "软件页面功能与使用说明。用于功能介绍、页面说
 | [直播总结](references/livestream-summary.md) | `src/gui_qt/pages/livestream_summary.py` | 转录总结、模型接口 / 本地 CPU·GPU / 规则模式与模型参数 |
 | [抖音表情](references/douyin-emoji.md) | `src/gui_qt/pages/douyin_emoji_page.py` | 会员表情栏、直播收集与弹幕包补收（采集工具第 4 个页签） |
 | [歌曲下载](references/music-download.md) | `src/gui_qt/pages/netease.py` | 单页：五平台对比 / 单平台解析 / 下载 / 导出（原「音乐信息获取」已并入） |
+| [歌曲榜单](references/music-ranking.md) | `src/gui_qt/pages/music_ranking.py` | 独立搜索歌曲版本，查询跨平台累计上榜与具体榜单最高名次 |
 | [音乐标签](references/music-tags.md) | `src/gui_qt/pages/music_tag.py` | 音频标签/封面/歌词编辑，四平台网络匹配 |
 | [歌单制作](references/music-playlist.md) | `src/gui_qt/pages/music_playlist.py` | 桌面 / WebUI 仅从线下活动曲目编排跨平台歌单，默认最新活动，完整歌单名可编辑，预览后写入并回填活动歌单链接 |
 | [歌词转换](references/lyrics-conversion.md) | `src/gui_qt/pages/lyrics_tool.py` | 歌词格式转换、KRC 加解密 |

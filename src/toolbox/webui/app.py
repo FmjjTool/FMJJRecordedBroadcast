@@ -25,6 +25,8 @@ from toolbox.webui.services.local_llm import LocalLLMService
 from toolbox.webui.services.localwiki import LocalWikiService
 from toolbox.webui.services.music_playlist import MusicPlaylistService
 from toolbox.webui.services.music_download import MusicDownloadService
+from toolbox.webui.services.music_ranking import MusicRankingService
+from toolbox.webui.services.music_playback import MusicPlaybackService
 from toolbox.webui.services.music_complete import MusicCompleteService
 from toolbox.webui.services.music_tag import MusicTagService
 from toolbox.webui.services.performance import PerformanceService
@@ -80,6 +82,8 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     tickets = TicketsService(jobs)
     music_playlist = MusicPlaylistService(jobs)
     music_download = MusicDownloadService(jobs)
+    music_ranking = MusicRankingService(jobs)
+    music_playback = MusicPlaybackService(jobs)
     music_complete = MusicCompleteService(jobs)
     music_tag = MusicTagService(jobs, isolated=isolated)
     performance = PerformanceService()
@@ -864,6 +868,16 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
 
     server.get("/api/music-download", lambda req: music_download.overview())
     server.get("/api/music-download/qualities", lambda req: music_download.qualities())
+    server.post("/api/music-ranking/search", lambda req: music_ranking.start_search(req.json))
+    server.post("/api/music-ranking/query", lambda req: music_ranking.start_query(req.json))
+    server.post("/api/music-playback/prepare", lambda req: music_playback.start_prepare(req.json))
+    server.post("/api/music-playback/release", lambda req: music_playback.release(req.json))
+
+    def music_playback_content(req):
+        data, mime = music_playback.content(req.q("playback_id"))
+        return BytesResponse(data, mime)
+
+    server.get("/api/music-playback/content", music_playback_content)
     server.post("/api/music-complete/local/query/start", lambda req: music_complete.start_local_query(req.json))
     server.post("/api/music-complete/local/query", lambda req: music_complete.local_query(req.json))
     server.post("/api/music-complete/local/batch", lambda req: music_complete.local_batch(req.json))
@@ -1227,7 +1241,7 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
         return tcdoc.table_rows(
             req.q("doc_key"), req.q("tab_id"), req.q_int("page", 1, 1),
             req.q_int("page_size", 200, 1, 200), newest in ("1", "true"),
-            req.q("sort_column"), req.q("direction"))
+            req.q("sort_column"), req.q("direction"), req.q("expected_stamp"))
 
     server.get("/api/tcdoc/table-rows", tcdoc_table_rows)
     server.get("/api/tcdoc/recent-changes", lambda req: tcdoc.recent_changes(

@@ -23,6 +23,7 @@ _ROUTES = {
     'weibo': ('m.weibo.cn', '/api/config', 'https://m.weibo.cn/'),
     '5sing': ('5sservice.kugou.com', '/user/checkstatus', 'https://5sing.kugou.com/'),
     'qqgroup': ('qun.qq.com', '/cgi-bin/qun_mgr/get_group_list', 'https://qun.qq.com/member.html'),
+    'kuwo': ('www.kuwo.cn', '/api/www/user/account/info?httpsStatus=1', 'https://www.kuwo.cn/'),
 }
 
 
@@ -156,6 +157,8 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
             headers.update({'Origin': 'https://qun.qq.com',
                             'Content-Type': 'application/x-www-form-urlencoded',
                             'Content-Length': str(len(form))})
+        if provider == 'kuwo':
+            headers['csrf'] = _kuwo_token(cookie)
         for key, value in headers.items():
             budget.check()
             connection.putheader(key, value)
@@ -172,7 +175,7 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
                        ('content-type', 'content-encoding', 'content-length', 'transfer-encoding'))):
             raise _ProbeError('Invalid login response headers')
         response = wire.DownloadResponse(connection, raw, budget.stopped, budget.deadline)
-        if provider in ('5sing', 'qqgroup') and (type(response.status_code) is not int
+        if provider in ('5sing', 'qqgroup', 'kuwo') and (type(response.status_code) is not int
                                                 or 'content-range' in response.headers):
             raise _ProbeError('Invalid login response status')
         if response.status_code == 401:
@@ -194,7 +197,7 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
         budget.check()
         return _json(bytes(content), budget)
     finally:
-        if provider in ('5sing', 'qqgroup'):
+        if provider in ('5sing', 'qqgroup', 'kuwo'):
             failed = False
             try:
                 stopped = getattr(connection, '_download_watch_stop', None)
@@ -345,6 +348,47 @@ def _qqgroup_profile(payload, name):
     return {'ok': True, 'username': name}
 
 
+def _kuwo_token(cookie):
+    token = None
+    for part in cookie.split(';'):
+        key, separator, value = part.lstrip(' ').partition('=')
+        if key.strip() != 'kw_token':
+            continue
+        if not separator or key != key.strip() or token is not None:
+            raise _ProbeError('Invalid login verification field')
+        token = value
+    if (token is None or not 0 < len(token) <= 4096
+            or any(ord(ch) < 33 or ord(ch) > 126 for ch in token)):
+        raise _ProbeError('Login verification unavailable')
+    return token
+
+
+def _kuwo_profile(payload):
+    # This is a display probe, not a stable principal for business writes.
+    if payload.get('success') is not True:
+        raise _ProbeError('Login response unavailable')
+    if 'code' in payload and (type(payload['code']) is not int or payload['code'] != 200):
+        raise _ProbeError('Unrecognized login response code')
+    data = payload.get('data')
+    if type(data) is not dict:
+        raise _ProbeError('Invalid login profile structure')
+    names = []
+    for key in ('username', 'name', 'nickName'):
+        if key not in data:
+            continue
+        value = data[key]
+        if (type(value) is not str or len(value) > 256
+                or any(ord(ch) < 32 or 127 <= ord(ch) <= 159
+                       or 0xD800 <= ord(ch) <= 0xDFFF or ch in '\u2028\u2029'
+                       for ch in value)):
+            raise _ProbeError('Invalid login profile name')
+        names.append(value.strip())
+    name = next((value for value in names if value), '')
+    if not name:
+        raise _ProbeError('Login profile unavailable')
+    return {'ok': True, 'username': name}
+
+
 def _profile(provider, payload):
     field = 'code' if provider == 'bilibili' else 'result'
     code = payload.get(field)
@@ -384,7 +428,7 @@ def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
             or any(ord(ch) < 32 or ord(ch) >= 127 for ch in user_agent)
             or (cancelled is not None and not callable(cancelled))):
         return unknown
-    if provider in ('5sing', 'qqgroup'):
+    if provider in ('5sing', 'qqgroup', 'kuwo'):
         if ((cookie and not cookie.strip()) or any(ord(ch) > 126 for ch in cookie)):
             return unknown
     else:
@@ -404,6 +448,11 @@ def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
             _bkn, qq_name = _qqgroup_cookie(cookie)
         except Exception:
             return unknown
+    if provider == 'kuwo':
+        try:
+            _kuwo_token(cookie)
+        except Exception:
+            return unknown
     if not _SLOTS.acquire(blocking=False):
         return unknown
     try:
@@ -415,6 +464,8 @@ def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
             result = _fivesing_profile(payload)
         elif provider == 'qqgroup':
             result = _qqgroup_profile(payload, qq_name)
+        elif provider == 'kuwo':
+            result = _kuwo_profile(payload)
         else:
             result = (_weibo_profile(payload, cookie, user_agent, budget)
                       if provider == 'weibo' else _profile(provider, payload))

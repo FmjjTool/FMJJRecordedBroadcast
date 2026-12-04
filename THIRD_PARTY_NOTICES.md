@@ -130,6 +130,7 @@ SOFTWARE.
 | **dycast**（<https://github.com/skmcj/dycast>） | 抖音直播弹幕 | 仅参考其记录的 protobuf **字段号**（通信协议的事实性信息），解析逻辑为独立实现，未复制其源代码。原仓库未声明许可证，本项目与其无代码层面的派生关系。 |
 | **BililiveRecorder**（<https://github.com/Bililive/BililiveRecorder>，GPL-3.0） | 录播录制 | 参考其 FLV 流式转存与弹幕 XML 格式的设计思路，未复制其 C# 源代码。 |
 | **video-parser** | 多平台视频解析 | 参考多平台解析的整体思路，具体实现为本项目独立编写。 |
+| **EchoMusic**（用户提供的 `EchoMusic-main_2.zip`，package 声明 GPL-3.0-only）与 **KuGouMusicApi**（<https://github.com/MakcRe/KuGouMusicApi>，MIT） | 歌曲榜单查询 | 参考歌曲榜单交互及原生接口路径、参数、签名协议和字段含义；Qt / WebUI、响应归一化与受控传输为独立实现，不复制 Vue / Electron 组件、图标、图片或运行依赖。 |
 
 如后续引入其他开源实现，须在此登记来源、许可证与引用范围。
 
@@ -165,4 +166,4 @@ SOFTWARE.
 
 ---
 
-最后更新：2026-11-30
+最后更新：2026-12-04
