@@ -1,6 +1,6 @@
 """Bounded in-memory single-song playback shared by desktop and thin WebUI.
 
-No media URL, account, filesystem or downloader escapes this service. A maximum
+No media URL, credential, filesystem or downloader escapes this service. A maximum
 of two cached/preparing songs share the process; opaque handles expire in 15 min.
 """
 from __future__ import annotations
@@ -206,9 +206,27 @@ def _handle(value):
     return value
 
 
-def _adapter():
+def _adapter(platform):
     from music.playback_adapter import PlaybackAdapter
-    return PlaybackAdapter()
+    if platform != 'netease':
+        return PlaybackAdapter()
+    # The same enabled main-account identity used by song downloads. Never
+    # read legacy files, use the playlist account, or persist response tickets.
+    try:
+        from auth import cookie_identity_snapshot
+        snapshot = cookie_identity_snapshot('netease')
+    except Exception:
+        raise MusicPlaybackError('auth_required') from None
+
+    def check_identity():
+        try:
+            current = cookie_identity_snapshot('netease')
+            if current.token != snapshot.token or current.value != snapshot.value:
+                raise ValueError
+        except Exception:
+            raise MusicPlaybackError('auth_required') from None
+
+    return PlaybackAdapter(netease_cookie=snapshot.value, identity_check=check_identity)
 
 
 def _inspect(content):
@@ -254,7 +272,7 @@ def prepare_playback(song, *, cancel=None, progress=None):
             if progress is not None:
                 progress(done, total or 0)
         report(0, 0)
-        provider = _adapter()
+        provider = _adapter(value['platform'])
         resolved = provider.resolve(value, cancel=budget.stopped)
         budget.check()
         if type(resolved) is not dict or type(resolved.get('url')) is not str or type(resolved.get('is_preview', False)) is not bool:
@@ -272,6 +290,10 @@ def prepare_playback(song, *, cancel=None, progress=None):
                'mime': mime, 'is_preview': bool(preview), 'duration': duration}
         budget.check()
         with _lock:
+            check_identity = getattr(provider, 'check_identity', None)
+            if check_identity is not None:
+                check_identity()
+            budget.check()
             _preparing -= 1
             reserved = False
             _cache[identity] = {'created': time.monotonic(), 'content': content, 'mime': mime}

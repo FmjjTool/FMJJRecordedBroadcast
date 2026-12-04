@@ -31,6 +31,7 @@
 
   function applyResult(task, result) {
     if (!result || typeof result !== 'object') throw new Error('查询结果无法读取，请重试。');
+    state.warning = false;
     if (task.kind === 'search') {
       if (!Array.isArray(result.songs) || !Number.isInteger(result.page)
           || !Number.isInteger(result.total) || result.songs.length > 20) {
@@ -42,14 +43,21 @@
       state.message = result.songs.length ? '请选择歌曲的具体版本查看榜单。' : '没有找到匹配的歌曲，请换个关键词。';
     } else {
       if (!Array.isArray(result.platforms) || result.platforms.length > 100
-          || result.album_audio_id !== task.payload.album_audio_id) {
+          || result.album_audio_id !== task.payload.album_audio_id
+          || ['complete', 'partial', 'unavailable'].indexOf(result.details_status) < 0
+          || (result.details_status !== 'complete' && (!result.details_error
+            || typeof result.details_error.message !== 'string' || result.details_error.message.length > 500))) {
         throw new Error('榜单结果无法读取，请重试。');
       }
       state.outcome = result;
       state.expanded = result.platforms.length ? 0 : -1;
-      state.message = result.platforms.length ? '榜单查询已完成。' : '平台暂未返回这首歌的榜单记录。';
+      task.incomplete = result.details_status !== 'complete';
+      state.warning = task.incomplete;
+      state.message = task.incomplete ? (result.details_status === 'partial'
+        ? '已读取上榜概览及部分明细，可重新查询未完成的明细。'
+        : '已读取上榜概览；榜单明细暂不可用，可重新查询。')
+        : (result.platforms.length ? '榜单查询已完成。' : '平台暂未返回这首歌的榜单记录。');
     }
-    state.warning = false;
     task.succeeded = true;
   }
 
@@ -72,7 +80,7 @@
           state.warning = job.status !== 'cancelled';
           state.message = task.resultError || (job.status === 'cancelled'
             ? '查询已取消，可重新查询。' : '查询失败，请检查网络后重试。');
-        } else state.retry = null;
+        } else state.retry = task.incomplete ? task : null;
         render();
       },
       onPollError: function () {
@@ -93,7 +101,10 @@
     state.retry = null;
     state.message = kind === 'search' ? '正在搜索歌曲…' : '正在读取榜单成就…';
     state.warning = false;
-    if (kind === 'query') { state.selected = song; state.outcome = null; }
+    if (kind === 'query') {
+      if (!state.selected || state.selected.album_audio_id !== payload.album_audio_id) state.outcome = null;
+      state.selected = song;
+    }
     render();
     ctx.post('/api/music-ranking/' + kind, payload).then(function (data) {
       if (state.task !== task) return;
@@ -195,9 +206,15 @@
         h('div', { class: 'row-meta', style: 'overflow-wrap:anywhere;margin-bottom:12px' }, songMeta(state.selected)));
       if (state.outcome) {
         var outcome = state.outcome;
+        var incomplete = outcome.details_status !== 'complete';
         if (outcome.summary) details.appendChild(h('div', { style: 'overflow-wrap:anywhere;margin-bottom:12px' }, outcome.summary));
+        if (incomplete) details.appendChild(h('div', { class: 'error', role: 'status',
+          style: 'overflow-wrap:anywhere;margin-bottom:12px' },
+          '榜单明细' + (outcome.details_status === 'partial' ? '未完整读取：' : '读取失败：')
+            + outcome.details_error.message));
         if (!outcome.platforms.length) {
-          details.appendChild(h('div', { class: 'muted small' }, '平台暂未返回这首歌的榜单记录。'));
+          details.appendChild(h('div', { class: 'muted small' }, incomplete
+            ? '概览未提供上榜平台；明细读取未完成，可重新查询。' : '平台暂未返回这首歌的榜单记录。'));
         }
         outcome.platforms.forEach(function (platform, index) {
           var open = state.expanded === index;
@@ -213,7 +230,8 @@
               h('span', { style: 'min-width:0;overflow-wrap:anywhere' }, chart.name),
               h('span', { class: 'small muted', style: 'text-align:right' }, numbers || '成绩未提供')));
           });
-          if (!charts.length) chartList.appendChild(h('div', { class: 'muted small' }, '暂无榜单明细。'));
+          if (!charts.length) chartList.appendChild(h('div', { class: 'muted small' }, incomplete
+            ? '未读取到该平台的榜单明细，可重新查询。' : '该平台未返回榜单明细。'));
           details.appendChild(h('div', { style: 'border-top:1px solid var(--border);padding:12px 0' },
             h('div', { class: 'row-card' },
               h('div', { class: 'row-main', style: 'overflow-wrap:anywhere' },
@@ -224,7 +242,7 @@
                 onclick: function () { state.expanded = open ? -1 : index; render(); } },
               (open ? '收起明细' : '展开明细') + '（' + charts.length + '）')), chartList));
         });
-        if (outcome.truncated) details.appendChild(h('div', { class: 'badge warn', role: 'status' }, '榜单记录较多，本次仅展示已读取的明细。'));
+        if (outcome.truncated && !incomplete) details.appendChild(h('div', { class: 'badge warn', role: 'status' }, '榜单记录较多，本次仅展示已读取的明细。'));
       } else {
         details.appendChild(h('div', { class: 'muted small' }, state.task && state.task.kind === 'query'
           ? '正在读取该版本的榜单成就…' : '尚未获得榜单结果，可重新查询。'));

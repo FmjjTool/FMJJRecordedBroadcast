@@ -1,6 +1,6 @@
-"""Guest-only NetEase native playback resolver using a fixed safe requester.
+"""NetEase native playback resolver using a fixed safe requester.
 
-No account, login, cookie store, media download or fallback is accessed. The
+No login, cookie store, media download or fallback is accessed here. The
 public EAPI encryption helper is reused; its legacy HTTP client is never called.
 """
 from __future__ import annotations
@@ -13,7 +13,7 @@ from urllib.parse import urlsplit, urlunsplit
 _URL = 'https://interface3.music.163.com/eapi/song/enhance/player/url/v1'
 
 
-def resolve_netease(song, *, cancel=None, adapter=None):
+def resolve_netease(song, *, cancel=None, adapter=None, cookie=''):
     from .playback_adapter import PlaybackAdapter, PlaybackError
     if type(song) is not dict or song.get('platform') != 'netease':
         raise PlaybackError('invalid_input')
@@ -31,7 +31,10 @@ def resolve_netease(song, *, cancel=None, adapter=None):
     except Exception:
         raise PlaybackError('unsupported') from None
     provider = adapter if adapter is not None else PlaybackAdapter()
-    result = provider.request_json('POST', _URL, body={'params': encrypted}, cancel=cancel)
+    request = {'body': {'params': encrypted}, 'cancel': cancel}
+    if cookie:
+        request['netease_cookie'] = cookie
+    result = provider.request_json('POST', _URL, **request)
     if type(result) is not dict or type(result.get('code')) is not int:
         raise PlaybackError('parse_changed')
     if result['code'] in (301, 302, 401, 403):
@@ -47,9 +50,23 @@ def resolve_netease(song, *, cancel=None, adapter=None):
     returned = row.get('id')
     if type(returned) not in (str, int) or str(returned) != identity:
         raise PlaybackError('parse_changed')
+    code = row.get('code', 200)
+    if type(code) is not int:
+        raise PlaybackError('parse_changed')
+    if code in (301, 302, 401, 403):
+        raise PlaybackError('auth_required')
+    if code in (404, 410):
+        raise PlaybackError('not_found')
+    if code == 429:
+        raise PlaybackError('rate_limited')
     url = row.get('url')
     if url is None or url == '':
-        raise PlaybackError('auth_required' if row.get('fee') else 'not_found')
+        fee = row.get('fee', 0)
+        if type(fee) is not int or fee not in (0, 1, 4, 8):
+            raise PlaybackError('parse_changed')
+        raise PlaybackError('auth_required' if fee else 'not_found')
+    if code != 200:
+        raise PlaybackError('blocked')
     try:
         if (type(url) is not str or len(url) > 8192 or chr(92) in url
                 or any(ord(c) <= 32 or ord(c) == 127 for c in url)):

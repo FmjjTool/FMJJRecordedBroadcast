@@ -19,7 +19,10 @@
       notice.textContent = value;
     }
     function release(id) {
-      if (id) ctx.post('/api/music-playback/release', { playback_id: id }).catch(function () {});
+      if (/^mp_[A-Za-z0-9_-]{32}$/.test(id || '')) {
+        return ctx.post('/api/music-playback/release', { playback_id: id }).catch(function () {});
+      }
+      return Promise.resolve();
     }
     function clearAudio() {
       audio.pause(); audio.removeAttribute('src'); audio.load(); audio.hidden = true;
@@ -28,17 +31,52 @@
       if (playbackId) release(playbackId);
       playbackId = '';
     }
-    function cancelTask() {
-      if (task && task.id) return ctx.post('/api/jobs/' + task.id + '/cancel', {});
+    function cancelTask(current) {
+      current = current || task;
+      if (current && current.id) {
+        if (!current.cancelPromise) current.cancelPromise = ctx.post('/api/jobs/' + current.id + '/cancel', {});
+        return current.cancelPromise;
+      }
       return Promise.resolve();
+    }
+    function abandonTask(current) {
+      if (!current || !current.id || current.cleanupStarted) return;
+      current.cleanupStarted = true;
+      current.watcher = (current.watcher || 0) + 1;
+      // A completed job cannot be cancelled. Read its late result so a route
+      // change cannot strand an otherwise unused in-memory audio handle.
+      var controller = new AbortController(), deadline = Date.now() + 10000;
+      var timer = setTimeout(function () { controller.abort(); }, 10000);
+      function read() {
+        if (!ctx.api || controller.signal.aborted || Date.now() >= deadline) return Promise.resolve();
+        return ctx.api('/api/jobs/' + current.id, { signal: controller.signal }).then(function (job) {
+          if (!job || job.id !== current.id || job.kind !== 'music_playback_prepare') return;
+          if (['done', 'error', 'cancelled'].indexOf(job.status) >= 0) {
+            return release(job.result && job.result.playback_id);
+          }
+          if (controller.signal.aborted || Date.now() >= deadline) return;
+          return new Promise(function (resolve) { setTimeout(resolve, 500); }).then(read);
+        }).catch(function () {});
+      }
+      Promise.race([cancelTask(current).catch(function () {}),
+        new Promise(function (resolve) { setTimeout(resolve, 500); })])
+        .then(read).finally(function () { clearTimeout(timer); });
     }
     function stopPlayback() {
       cancelled = true;
       if (fetchController) fetchController.abort();
       clearAudio();
       if (task) {
+        var current = task;
+        if (task.unknown) {
+          message('播放请求未确认，为避免重复加载，当前页面已停止提交；请核对任务后刷新页面。', true);
+          stop.hidden = true; return;
+        }
         message('正在取消音频加载…');
-        cancelTask().catch(function () { message('取消请求未确认，请重读播放任务。', true); reread.hidden = false; });
+        cancelTask(current).catch(function () {
+          if (task !== current || disposed) return;
+          message('取消请求未确认，请重读播放任务。', true); reread.hidden = false;
+        });
       } else { busy(false); stop.hidden = true; message('播放已停止。'); }
     }
     function finish() { task = null; busy(false); reread.hidden = true; }
@@ -77,6 +115,7 @@
       }, { cancelable: true, indeterminate: true, clearPollErrorOnSuccess: true,
         onSettled: function (job) {
           if (task !== current || current.watcher !== watcher || job.status === 'done') return;
+          release(job.result && job.result.playback_id);
           message(job.status === 'cancelled' ? '音频加载已取消。' : '音频加载失败，请重新播放。', job.status !== 'cancelled');
           finish(); stop.hidden = true;
         },
@@ -100,11 +139,16 @@
       ctx.post('/api/music-playback/prepare', { song: songPayload(row) }).then(function (result) {
         if (!result || !/^[0-9a-f]{12}$/.test(result.job || '')) throw new Error('invalid job');
         current.id = result.job;
-        if (disposed || cancelled) cancelTask().catch(function () {});
-        if (!disposed) watch();
+        if (disposed) abandonTask(current);
+        else {
+          if (cancelled) cancelTask(current).catch(function () {});
+          watch();
+        }
       }).catch(function () {
         if (task !== current) return;
-        message('播放请求未确认，请稍后重新播放。', true); finish(); stop.hidden = true;
+        current.unknown = true;
+        message('播放请求未确认，为避免重复加载，当前页面已停止提交；请核对任务后刷新页面。', true);
+        stop.hidden = true; reread.hidden = true;
       });
     }
     audio.addEventListener('error', function () {
@@ -114,7 +158,7 @@
       if (!host.isConnected && !disposed) {
         disposed = true; cancelled = true;
         if (fetchController) fetchController.abort();
-        cancelTask().catch(function () {}); clearAudio(); observer.disconnect();
+        abandonTask(task); clearAudio(); observer.disconnect();
       }
     });
     observer.observe(document.documentElement, { childList: true, subtree: true });

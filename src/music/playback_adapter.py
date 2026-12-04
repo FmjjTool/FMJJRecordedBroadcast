@@ -1,9 +1,9 @@
-"""Guest playback URLs and bounded in-memory audio, independent of old clients.
+"""Native playback URLs and bounded in-memory audio, independent of old clients.
 
 Capability matrix (single song only; no search/history/account persistence):
 QQ / Kugou / 5sing: fixed native HTTPS URL APIs, guest rights only.
 Kuwo: only explicit audio URLs in native detail metadata.
-Netease: delegated native guest resolver; no account fallback.
+Netease: native resolver using the L3-provided enabled main-account snapshot.
 Kugou Lite / Novelfm: existing HTTPS media metadata only; unavailable metadata
 fails explicitly. No automatic VIP claims, account changes, HTTP or browser fallback.
 
@@ -57,6 +57,31 @@ class PlaybackError(Exception):
     def __init__(self, code="network_error"):
         self.code = code if code in _MESSAGES else "network_error"
         super().__init__(_MESSAGES[self.code])
+
+
+def _netease_cookie(value):
+    """Keep only native authorization fields, never caller header syntax."""
+    if (type(value) is not str or len(value) > 16384
+            or any(ord(char) < 32 or ord(char) > 126 for char in value)):
+        raise PlaybackError('invalid_input')
+    fields = value.split(';')
+    if len(fields) > 65:
+        raise PlaybackError('invalid_input')
+    allowed = {'MUSIC_U', 'MUSIC_A', '__csrf', 'NMTID'}
+    selected = {}
+    for field in fields:
+        if not field.strip():
+            continue
+        name, sep, item = field.strip().partition('=')
+        if (not sep or not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]{1,128}", name)
+                or len(item) > 8192
+                or any(not (0x21 <= ord(c) <= 0x7e) or ord(c) in (34, 44, 59, 92) for c in item)):
+            raise PlaybackError('invalid_input')
+        if name in allowed:
+            if name in selected:
+                raise PlaybackError('invalid_input')
+            selected[name] = item
+    return '; '.join(f'{name}={item}' for name, item in selected.items())
 
 
 class _Budget:
@@ -225,17 +250,36 @@ def _descriptor(url, platform, *, preview=False, duration=0):
 
 
 class PlaybackAdapter:
-    """No session, credentials, disk cache, redirection or retry side effects."""
+    """Read-only injected identity; no storage, redirect or retry side effects."""
 
-    def request_json(self, method, url, *, params=None, body=None, cancel=None):
+    def __init__(self, *, netease_cookie='', identity_check=None):
+        self._netease_cookie = _netease_cookie(netease_cookie)
+        if identity_check is not None and not callable(identity_check):
+            raise PlaybackError('invalid_input')
+        self._identity_check = identity_check
+
+    def _check_identity(self):
+        if self._identity_check is not None:
+            try:
+                self._identity_check()
+            except Exception:
+                raise PlaybackError('auth_required') from None
+
+    def check_identity(self):
+        self._check_identity()
+
+    def request_json(self, method, url, *, params=None, body=None, cancel=None, netease_cookie=''):
         budget = _Budget(cancel, _API_SECONDS)
-        data = self._request_json(method, url, params, body, budget)
+        data = self._request_json(method, url, params, body, budget, netease_cookie=netease_cookie)
         budget.check()
         return data
 
-    def _request_json(self, method, url, params, body, budget):
+    def _request_json(self, method, url, params, body, budget, *, netease_cookie=''):
         _api_target(method, url, params, body)
-        data = self._exchange(method, url, params=params, body=body, budget=budget)
+        data = self._exchange(method, url, params=params, body=body, budget=budget,
+                              netease_cookie=netease_cookie,
+                              identity_check=self._check_identity if url ==
+                              'https://interface3.music.163.com/eapi/song/enhance/player/url/v1' else None)
         try:
             payload = decode_json(data, budget.check)
         except MetadataHTTPError:
@@ -257,7 +301,10 @@ class PlaybackAdapter:
             raise PlaybackError("invalid_input")
         if platform == "netease":
             from .netease_playback_adapter import resolve_netease
-            return resolve_netease(song, cancel=cancel, adapter=self)
+            self._check_identity()
+            result = resolve_netease(song, cancel=cancel, adapter=self, cookie=self._netease_cookie)
+            self._check_identity()
+            return result
         # An existing platform-provided media URL remains subject to the same
         # strict CDN validation as newly resolved URLs and download execution.
         direct = [song.get("play_url")]
@@ -396,10 +443,17 @@ class PlaybackAdapter:
         if progress is not None and not callable(progress):
             raise PlaybackError("invalid_input")
         _media_target(url, platform)
-        return self._exchange("GET", url, platform=platform, budget=budget, progress=progress)
+        if platform == 'netease':
+            self._check_identity()
+        result = self._exchange("GET", url, platform=platform, budget=budget, progress=progress,
+                                identity_check=self._check_identity if platform == 'netease' else None)
+        if platform == 'netease':
+            self._check_identity()
+        return result
 
     @staticmethod
-    def _exchange(method, url, *, params=None, body=None, platform=None, budget, progress=None):
+    def _exchange(method, url, *, params=None, body=None, platform=None, budget, progress=None,
+                  netease_cookie='', identity_check=None):
         connection = raw = None
         try:
             budget.check()
@@ -411,6 +465,10 @@ class PlaybackAdapter:
                 encoded, content_type = b"", ""
             else:
                 host, path, encoded, content_type, platform = _api_target(method, url, params, body)
+            if netease_cookie and (media or method != 'POST' or url !=
+                    'https://interface3.music.163.com/eapi/song/enhance/player/url/v1'):
+                raise PlaybackError('invalid_input')
+            native_cookie = _netease_cookie(netease_cookie)
             addresses = wire._addresses(host, budget.stopped, budget.deadline)
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             context.load_default_certs()
@@ -421,17 +479,25 @@ class PlaybackAdapter:
             connection.connect()
             connection._download_socket = connection.sock
             wire._watch_transfer(connection, budget.stopped, budget.deadline)
+            if identity_check is not None:
+                identity_check()
+            budget.check()
             connection.putrequest(method, path, skip_accept_encoding=True)
             headers = {"User-Agent": _UA, "Accept": "*/*" if media else "application/json",
                        "Accept-Encoding": "identity", "Connection": "close",
                        "Referer": _REFERERS[platform]}
             if content_type:
                 headers.update({"Content-Type": content_type, "Content-Length": str(len(encoded))})
+            if not media and platform == 'netease':
+                headers['Cookie'] = 'os=pc; appver=; osver=; deviceId=pyncm!' + (
+                    '; ' + native_cookie if native_cookie else '')
             for key, value in headers.items():
                 connection.putheader(key, value)
             connection.endheaders(encoded if encoded else None)
             raw = connection.getresponse()
             budget.check()
+            if identity_check is not None:
+                identity_check()
             pairs = raw.getheaders()
             if (len(pairs) > 64 or sum(len(k) + len(v) + 4 for k, v in pairs) > 16384
                     or any(sum(k.lower() == field for k, _ in pairs) > 1

@@ -13253,7 +13253,7 @@
     var playbackHost = h('div');
     var playbackLoading = false;
     var playbackControl = window.createMusicPlaybackControl(playbackHost, {
-      h: h, post: post, watchJob: watchJob, readBlob: readMusicPlaybackBlob,
+      h: h, post: post, api: api, watchJob: watchJob, readBlob: readMusicPlaybackBlob,
       isBusy: function () { return busy; },
       onBusy: function (value) { playbackLoading = value; syncSelection(); }
     });

@@ -1,12 +1,14 @@
 """Read-only song ranking use cases shared by desktop and thin WebUI callers.
 
-No accounts, configuration, files, database or media operations are used. Native
-Kugou responses become bounded display DTOs here; the adapter owns the HTTPS
-protocol. Search identities are MixSongID/album_audio_id, never audio file IDs.
+Only the enabled main-account snapshot is read for native chart details; no
+account changes, database or media operations are used. Kugou responses become
+bounded display DTOs here; the adapter owns the HTTPS protocol. Search identities
+are MixSongID/album_audio_id, never audio file IDs.
 """
 from __future__ import annotations
 
 import html
+import copy
 import re
 import time
 
@@ -101,14 +103,14 @@ class _Budget:
         self.deadline = time.monotonic() + MAX_SECONDS
 
     def check(self):
-        if time.monotonic() >= self.deadline:
-            raise MusicRankingError("resource_limit")
         try:
             stopped = (self.cancel() if callable(self.cancel) else self.cancel.is_set()) if self.cancel is not None else False
         except Exception:
             stopped = True
         if stopped:
             raise MusicRankingError("cancelled")
+        if time.monotonic() >= self.deadline:
+            raise MusicRankingError("resource_limit")
 
     def stopped(self):
         try:
@@ -123,6 +125,50 @@ def _adapter(value):
         return value
     from music.ranking_adapter import RankingAdapter
     return RankingAdapter()
+
+
+def _detail_adapter():
+    """Use the enabled Kugou identity without login/refresh/cache side effects."""
+    from music.ranking_adapter import RankingAdapter
+    try:
+        from auth import cookie_identity_snapshot
+        snapshot = cookie_identity_snapshot('kugou')
+        value = snapshot.value
+        if (type(value) is not str or len(value) > 16384
+                or any(ord(char) < 32 or ord(char) > 126 for char in value)):
+            raise ValueError
+        parts = value.split(';')
+        if len(parts) > 65:
+            raise ValueError
+        fields = {}
+        for part in parts:
+            if not part.strip():
+                continue
+            name, sep, item = part.strip().partition('=')
+            if (not sep or not re.fullmatch(r"[!#$%&'*+.^_|~0-9A-Za-z-]{1,128}", name)
+                    or name in fields or len(item) > 8192):
+                raise ValueError
+            fields[name] = item
+        token = fields.get('token') or fields.get('t') or ''
+        userid = fields.get('userid') or fields.get('KugooID') or ''
+        credentials = None
+        if token or userid:
+            if not token or not userid:
+                raise ValueError
+            credentials = {'token': token, 'userid': userid}
+            for key, aliases in (('mid', ('KUGOU_API_MID', 'mid')),
+                                 ('dfid', ('dfid', 'kg_dfid'))):
+                item = next((fields[name] for name in aliases if fields.get(name)), '')
+                if item:
+                    credentials[key] = item
+
+        def check_identity():
+            current = cookie_identity_snapshot('kugou')
+            return current.token == snapshot.token and current.value == snapshot.value
+
+        return RankingAdapter(auth=credentials, identity_check=check_identity)
+    except Exception:
+        raise MusicRankingError('auth_required') from None
 
 
 def _call(budget, function, *args, **kwargs):
@@ -227,38 +273,53 @@ def query_rankings(album_audio_id, *, cancel=None, adapter=None):
             item["last_date"] = date
 
     seen, count, received, truncated = set(), 0, 0, False
+    details_error = None
     expected_total = None
     for page in range(1, MAX_DETAIL_PAGES + 1):
-        data = _call(budget, provider.ranking_filter, identity, page=page, page_size=DETAIL_PAGE_SIZE)
-        rows = _list(data.get("list"), DETAIL_PAGE_SIZE)
-        if "total" in data:
-            total = _number(data["total"])
-            if expected_total is not None and expected_total != total:
-                raise MusicRankingError("parse_changed")
-            expected_total = total
-        new = 0
-        for value in rows:
+        # Commit one fully validated page at a time. A malformed later row
+        # must not publish a half-validated page or overwrite earlier metrics.
+        previous_groups, previous_count = copy.deepcopy(groups), count
+        try:
+            if page == 1 and adapter is None:
+                provider = _detail_adapter()
+            data = _call(budget, provider.ranking_filter, identity, page=page, page_size=DETAIL_PAGE_SIZE)
+            rows = _list(data.get("list"), DETAIL_PAGE_SIZE)
+            if "total" in data:
+                total = _number(data["total"])
+                if expected_total is not None and expected_total != total:
+                    raise MusicRankingError("parse_changed")
+                expected_total = total
+            new = 0
+            for value in rows:
+                budget.check()
+                row = _record(value)
+                platform, name = _platform(row)
+                chart = {"name": _text(row.get("name"), 300, required=True),
+                         "count": _number(row.get("count"), optional=True),
+                         "best_rank": _number(_first(row, "top_ranking", "topRanking"), optional=True),
+                         "area": _number(row.get("area"), maximum=10**6, optional=True)}
+                target = group(platform, name)
+                # A chart's identity excludes cumulative metrics, which can
+                # change while paging. Repeated pages remain deduplicated.
+                key = (id(target), chart["name"], chart["area"])
+                if key in seen:
+                    previous = next(c for c in target["charts"] if c["name"] == chart["name"] and c["area"] == chart["area"])
+                    previous["count"] = max(previous["count"], chart["count"])
+                    ranks = [r for r in (previous["best_rank"], chart["best_rank"]) if r > 0]
+                    previous["best_rank"] = min(ranks) if ranks else 0
+                    continue
+                seen.add(key)
+                target["charts"].append(chart)
+                new += 1
+                count += 1
             budget.check()
-            row = _record(value)
-            platform, name = _platform(row)
-            chart = {"name": _text(row.get("name"), 300, required=True),
-                     "count": _number(row.get("count"), optional=True),
-                     "best_rank": _number(_first(row, "top_ranking", "topRanking"), optional=True),
-                     "area": _number(row.get("area"), maximum=10**6, optional=True)}
-            target = group(platform, name)
-            # A chart's identity excludes cumulative metrics, which can change
-            # while paging. Repeated pages must not create duplicate records.
-            key = (id(target), chart["name"], chart["area"])
-            if key in seen:
-                previous = next(c for c in target["charts"] if c["name"] == chart["name"] and c["area"] == chart["area"])
-                previous["count"] = max(previous["count"], chart["count"])
-                ranks = [r for r in (previous["best_rank"], chart["best_rank"]) if r > 0]
-                previous["best_rank"] = min(ranks) if ranks else 0
-                continue
-            seen.add(key)
-            target["charts"].append(chart)
-            new += 1
-            count += 1
+        except MusicRankingError as error:
+            if error.code == "cancelled":
+                raise
+            groups, count = previous_groups, previous_count
+            details_error = {"code": error.code, "message": str(error)}
+            truncated = True
+            break
         received += len(rows)
         if expected_total is not None and received >= expected_total:
             truncated = count < expected_total
@@ -269,6 +330,16 @@ def query_rankings(album_audio_id, *, cancel=None, adapter=None):
         if not new or page == MAX_DETAIL_PAGES:
             truncated = True
             break
-    budget.check()
+    # Cancellation still cancels the operation; an exhausted detail budget
+    # instead returns the already validated overview with an explicit warning.
+    try:
+        budget.check()
+    except MusicRankingError as error:
+        if error.code == "cancelled":
+            raise
+        details_error = details_error or {"code": error.code, "message": str(error)}
+        truncated = True
     return {"album_audio_id": identity, "summary": summary, "platforms": groups,
-            "truncated": truncated, "detail_count": count}
+            "truncated": truncated, "detail_count": count,
+            "details_status": "complete" if details_error is None else ("partial" if count else "unavailable"),
+            "details_error": details_error}

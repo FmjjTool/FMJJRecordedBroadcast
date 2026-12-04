@@ -1,10 +1,10 @@
-"""Guest-only Kugou song chart metadata (L4), with no account or persistence.
+"""Kugou song chart metadata (L4), with no account access or persistence.
 
 Capability: signed HTTPS song search and chart summaries/details; no playback,
 downloads, account fallback or chart-history reconstruction. Pages are bounded.
 
 | Platform | Single song | Search | Timeline/tracking | Identity | Fallback |
-| Kugou | chart metadata by album_audio_id | song candidates | unsupported | guest only | none |
+| Kugou | chart metadata by album_audio_id | song candidates | unsupported | guest / injected enabled identity | none |
 
 Search pages contain at most 50 candidates; chart pages at most 100 entries,
 both stop at page 100. The native detail endpoint currently returns error 20010
@@ -63,12 +63,13 @@ class RankingError(Exception):
 
 
 class _Budget:
-    def __init__(self, cancel):
+    def __init__(self, cancel, identity_check=None):
         if cancel is not None and not callable(cancel) and not isinstance(cancel, threading.Event):
             raise RankingError("invalid_input")
         self.cancel = cancel
         self.deadline = time.monotonic() + MAX_SECONDS
         self.cancelled = False
+        self.identity_check = identity_check
 
     def check(self):
         if self.cancel is not None and not self.cancelled:
@@ -78,6 +79,12 @@ class _Budget:
                 self.cancelled = True
         if self.cancelled:
             raise RankingError("cancelled")
+        if self.identity_check is not None:
+            try:
+                if self.identity_check() is False:
+                    raise ValueError
+            except Exception:
+                raise RankingError("auth_required") from None
         if time.monotonic() >= self.deadline:
             raise RankingError("resource_limit")
 
@@ -106,6 +113,30 @@ def _keyword(value):
             or any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in value)):
         raise RankingError("invalid_input")
     return value.strip()
+
+
+def _auth_fields(value):
+    """Only a caller-owned enabled identity may supply native query fields."""
+    if value is None:
+        return None
+    if (type(value) is not dict or set(value) - {"token", "userid", "mid", "dfid"}
+            or not {"token", "userid"}.issubset(value)):
+        raise RankingError("invalid_input")
+    token = value["token"]
+    userid = value["userid"]
+    if type(userid) is int:
+        userid = str(userid)
+    if (type(token) is not str or not re.fullmatch(r"[!-~]{1,4096}", token)
+            or type(userid) is not str or not re.fullmatch(r"[1-9][0-9]{0,19}", userid)):
+        raise RankingError("invalid_input")
+    result = {"token": token, "userid": userid}
+    for key in ("mid", "dfid"):
+        item = value.get(key)
+        if item is not None:
+            if type(item) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", item):
+                raise RankingError("invalid_input")
+            result[key] = item
+    return result
 
 
 def _route_params(route, params):
@@ -183,10 +214,16 @@ def _wire_request(path, headers):
         params = dict(pairs)
         if len(params) != len(pairs):
             raise ValueError
-        common = {"dfid", "mid", "uuid", "appid", "clientver", "clienttime", "signature"}
-        if (params.get("dfid") != "-" or params.get("uuid") != "-"
+        common = {"dfid", "mid", "uuid", "appid", "clientver", "clienttime", "signature", "token", "userid"}
+        authenticated = "token" in params or "userid" in params
+        if authenticated:
+            if parts.path != _FILTER:
+                raise ValueError
+            _auth_fields({key: params.get(key) for key in ("token", "userid", "mid", "dfid")})
+        if (not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", params.get("dfid", ""))
+                or params.get("uuid") != "-"
                 or params.get("appid") != str(_APPID) or params.get("clientver") != str(_CLIENTVER)
-                or not re.fullmatch(r"[a-f0-9]{32}", params.get("mid", ""))
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", params.get("mid", ""))
                 or not re.fullmatch(r"[1-9][0-9]{8,10}", params.get("clienttime", ""))):
             raise ValueError
         business = {k: v for k, v in params.items() if k not in common}
@@ -208,7 +245,7 @@ def _wire_request(path, headers):
             raise ValueError
         allowed = {"User-Agent": _UA, "Accept": "application/json",
                    "Accept-Encoding": "identity", "Connection": "close",
-                   "dfid": "-", "mid": params["mid"], "clienttime": params["clienttime"]}
+                   "dfid": params["dfid"], "mid": params["mid"], "clienttime": params["clienttime"]}
         if parts.path == _SEARCH:
             allowed["x-router"] = "complexsearch.kugou.com"
         if headers != allowed:
@@ -219,6 +256,12 @@ def _wire_request(path, headers):
 
 class RankingAdapter:
     """One-page native responses; each call has its own cancellable deadline."""
+
+    def __init__(self, *, auth=None, identity_check=None):
+        if identity_check is not None and not callable(identity_check):
+            raise RankingError("invalid_input")
+        self._auth = _auth_fields(auth)
+        self._identity_check = identity_check
 
     def search(self, keyword: str, page: int = 1, page_size: int = 20, *, cancel=None) -> dict:
         return self._request(_SEARCH, {"keyword": keyword, "page": page, "pagesize": page_size}, cancel)
@@ -231,15 +274,21 @@ class RankingAdapter:
                                       "pagesize": page_size}, cancel)
 
     def _request(self, route, params, cancel=None):
-        budget = _Budget(cancel)
+        budget = _Budget(cancel, self._identity_check)
         budget.check()
         business = _route_params(route, params)
         # Guest identity is generated in memory for this call, unrelated to any
         # real browser/device/account and never saved or sent to other hosts.
         mid = uuid.uuid4().hex
+        dfid = "-"
+        if self._auth is not None and route == _FILTER:
+            mid = self._auth.get("mid", mid)
+            dfid = self._auth.get("dfid", dfid)
         now = int(time.time())
-        signed = {"dfid": "-", "mid": mid, "uuid": "-", "appid": _APPID,
+        signed = {"dfid": dfid, "mid": mid, "uuid": "-", "appid": _APPID,
                   "clientver": _CLIENTVER, "clienttime": now, **business}
+        if self._auth is not None and route == _FILTER:
+            signed.update({key: self._auth[key] for key in ("token", "userid")})
         parameter_string = "".join(f"{key}={value}" for key, value in sorted(signed.items()))
         signed["signature"] = hashlib.md5(
             f"{_SIGN_SALT}{parameter_string}{_SIGN_SALT}".encode("utf-8")).hexdigest()
@@ -247,7 +296,7 @@ class RankingAdapter:
         if len(path) > 8192:
             raise RankingError("resource_limit")
         headers = {"User-Agent": _UA, "Accept": "application/json", "Accept-Encoding": "identity",
-                   "Connection": "close", "dfid": "-", "mid": mid, "clienttime": str(now)}
+                   "Connection": "close", "dfid": dfid, "mid": mid, "clienttime": str(now)}
         if route == _SEARCH:
             headers["x-router"] = "complexsearch.kugou.com"
         body = self._exchange(path, headers, budget)
@@ -275,6 +324,7 @@ class RankingAdapter:
             connection.connect()
             connection._download_socket = connection.sock
             wire._watch_transfer(connection, budget.stopped, budget.deadline)
+            budget.check()
             connection.putrequest("GET", path, skip_accept_encoding=True)
             for name, value in headers.items():
                 connection.putheader(name, value)
