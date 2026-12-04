@@ -769,3 +769,19 @@ Root独审另发现合法多行changes.summary被过严文本检查拒绝，会�
 沿用本轮2026-12-03 10:36:46北京时间直连fetch成功事实（当时HEAD838bdaf9、origin/main／共同基线733dc293、本地3／远端0），不是新fetch，也不改报远端未验证。按自有路径和共享文件精确增量本地提交，保留其他聊天WIP／index，不push。无真实Cookie、配置、业务库、媒体、腾讯API或用户实例操作，无安装／构建／改版／tag／Release。受拒SQLite句柄专项、历史清理与D4描述符专项不重试、不换工具或委派绕行；本批证据按既有长期保留范围保存。
 
 提交准备期间，并行音乐WIP备份2a84b1dfa8cae50ac9a87727d188d1eec02e587c已包含本任务腾讯浏览器的三处stamp增量；只读核验与冻结hunk相同后留用，不回滚或重复提交。故本次规则17路径、实际变化16路径，主树其余音乐与备份内容保持。
+
+## SEC-17：工作台文档三项主指标回归修复（2026-12-04）
+
+用户截图中的文档浏览量、文档成员数与已查看人数同时为「—」，已确认是838bdaf9于北京时间2026-12-03 10:36:32把工作台接入账户metrics_reader后引入。生产principal可信适配表为空，使正常登录也无法通过身份门禁；当时带虚构身份或读取结果的测试没有覆盖这个实际可用性条件。本批修复本地历史汇总的可用性，不填入虚构proof、不放开账户reader，也不改登录数据。
+
+新增固定local_metrics_summary：selector／options均只接受{}，无路径、账户或SQL输入；沿用schema2真实Windows受管任务，解析配置前复核local worker门禁，无transport不回退父端执行。仅固定全局tcdoc.db按11种已知owner schema读取daily，不读取browsers／snapshots的身份业务行、不init／mkdir／migrate。SQL类型／数量／长度先验、全轮检查与64MiB累计文本、1000000历史行／20000文档／16MiB结果限制均拒绝超额；未知schema、非空sidecar、坏类型或变化明确失败。静态文件前后观察不等于已受拒HANDLE TOCTOU保证。
+
+各文档按ts DESC、id DESC取最新一行，再分别汇总三个指标。NULL代表尚未记录，不补0；只有该指标覆盖全部已知文档时返回合计，否则为None并返回每项已知文档数。缺库／空库是明确0，不初始化来源。dashboard_catalog明确选本地未绑定账户历史，不先调用账户读取再catch回退；doc_count保持已知数，其余统计不被单项拒绝清空。DTO新增doc_metrics来源、覆盖数、最新时间与说明，Qt三卡在成功、未知、失败时均显示对应来源，覆盖不足显示「—」与原因。Web renderHome的同等文案已通过候选验证，主树共享文件正在交窗，本提交先交付桌面与共用后端，不冒称Web接线已落地。
+
+原固定unit27项harness不改，缺reader基线0/27，最终正逆各27/27。原样native15项接线前2/15、实际0worker，接线后15/15，实际21个Windows worker全部退出、running0／quarantine0；包含11种owner模板、缺库零创建、NULL、坏schema／类型、静态journal忙碌、输入注入父端拒绝、父端execute先于配置拒绝、缺transport、整轮deadline及创建worker后的取消。证据_smoking/sec17_legacy_metrics_20261204/HANDOFF.md、MANIFEST.json与FINAL_VERIFICATION.json。
+
+固定caller10项同字节0/10→10/10；Web精确renderHome的Node／fake DOM6项1/6→6/6。真实facade与生产空principal4/4，完整HomePage离屏构造5/5，这两组的执行读取仍为spy，不能据此冒充native整链。另新增实际组合3/3：完整当前catalog._load_snapshot原doc分支→actual legacy facade→actual local_access→Windows native Job→actual SQL→DTO→完整实际HomePage._on_data及三卡；完整库显示15／26／37，NULL库已查看人数为「—」且覆盖1／2，坏schema由native拒绝后四统计None／error、其它指标保留。3个真实worker全部退出，quarantine0，actual principal空与账户／网络trap均保持，16份复制源及虚构配置SHA不变。无关统计和owner配置为fixture，不是完整应用、真实用户库或人工窗口验收。组合报告_smoking/sec17_dashboard_callers_20261204/composed-native-1796356431128981500-fe4c41e0/REPORT.json，SHA-256 be0af9b9d8a7479dbd0085ed4745329a943bb974c1139d87761184c8c07efd73。
+
+工作台卡片点击摘要／完整详情、腾讯文档最近变化与其它D3入口仍分别核对，本批主指标不代表整页或SEC-17已全部完成，现有12大包不减。桌面功能说明同步；Web候选说明与DTO约定随共享接线继续提交。用户运行中的实例未关闭、结束、重启或热替换；源码修复尚不能证明现有窗口已加载新代码。未读取真实配置／业务库／媒体、凭据或平台API。
+
+本轮继续沿用2026-12-03 10:36:46直连fetch成功事实（当时HEAD838bdaf9，origin/main及基线733dc293，本地3／远端0），不是新fetch。表格与推送批已正常本地提交b51d4383b7b6ce559ef6977c125c2b58aa875687；本批按明确路径和共享文件精确hunk本地提交，保留并行日报／index／WIP，不push、安装、构建、改版本、tag或Release。三个受拒专项未重试，_smoking按既有长期留证范围保留。

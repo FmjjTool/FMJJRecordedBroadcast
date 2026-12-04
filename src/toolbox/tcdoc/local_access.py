@@ -37,7 +37,8 @@ OPERATIONS = frozenset((
     "local_version_index", "local_version_open",
     "local_version_table_page", "local_version_body_chunk",
     "local_version_asset_chunk", "local_body_cache", "local_body_asset_chunk",
-    "local_table_overview", "local_table_page", "local_table_changes", "local_push_history"))
+    "local_table_overview", "local_table_page", "local_table_changes", "local_push_history",
+    "local_metrics_summary"))
 _SEAL = object()
 _ACTIVE = ContextVar("tcdoc_local_read_operation", default=None)
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -268,6 +269,12 @@ def validate_request(value):
             or type(value["selector"]) is not dict or type(value["options"]) is not dict):
         _reject("input")
     op, selector, options = value["operation"], value["selector"], value["options"]
+    if op == "local_metrics_summary":
+        from . import legacy_metrics
+        if selector:
+            _reject("input")
+        legacy_metrics.validate_options(options)
+        return _snapshot(value)
     if op == "local_push_history":
         from . import push_history_reader
         if selector:
@@ -421,6 +428,11 @@ def validate_result(request, value):
             or value["doc_key"] != request["selector"].get("doc_key", "")):
         _reject()
     op, options, data = request["operation"], request["options"], value["result"]
+    if op == "local_metrics_summary":
+        from . import legacy_metrics
+        legacy_metrics.validate_view(options, data)
+        _encoded_limit(value, legacy_metrics.MAX_RESULT_BYTES)
+        return _snapshot(value)
     if op == "local_push_history":
         from . import push_history_reader
         push_history_reader.validate_view(options, data)
@@ -717,7 +729,7 @@ def config_json(raw):
 def execute(request):
     """Worker-only fixed local owner dispatch, with no online identity lookup."""
     request = validate_request(request)
-    if request["operation"] in ("local_push_history", "local_table_overview", "local_table_page", "local_table_changes"):
+    if request["operation"] in ("local_push_history", "local_table_overview", "local_table_page", "local_table_changes", "local_metrics_summary"):
         require_local_worker()
     if _ACTIVE.get() is not None:
         _reject("input")
@@ -725,7 +737,10 @@ def execute(request):
     token = _ACTIVE.set(operation)
     try:
         _resolve(request["selector"].get("doc_key"), operation)
-        if request["operation"] == "local_push_history":
+        if request["operation"] == "local_metrics_summary":
+            from . import legacy_metrics
+            data = legacy_metrics.local_view(request["options"])
+        elif request["operation"] == "local_push_history":
             from . import push_history_reader
             data = push_history_reader.local_view(request["options"])
         elif request["operation"] in ("local_table_overview", "local_table_page", "local_table_changes"):
@@ -742,7 +757,7 @@ def execute(request):
                         "local_version_table_page": versions._local_version_table_page,
                         "local_version_body_chunk": versions._local_version_body_chunk,
                         "local_version_asset_chunk": versions._local_version_asset_chunk}[request["operation"]]
-        if request["operation"] not in ("local_push_history", "local_table_overview", "local_table_page", "local_table_changes"):
+        if request["operation"] not in ("local_push_history", "local_table_overview", "local_table_page", "local_table_changes", "local_metrics_summary"):
             data = function(**request["selector"], **request["options"])
         operation.check()
         result = validate_result(request, {"schema": 2, "permission": "local-read-v1",

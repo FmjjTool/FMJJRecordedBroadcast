@@ -1,7 +1,8 @@
 """工作台本地数据目录（L3，只读 DTO）。
 
 本模块不保留数据副本、不迁移 schema、不初始化 owner、不触发录制。
-账户文档指标经受控 reader 复验当前身份；其它本地统计不触发网络。
+文档主指标明确读取未绑定账户的本地历史；账户文档读取仍独立核实身份。
+其它本地统计不触发网络。
 collected_store 是平台主库 owner，increment_db 是派生归档；二者分别展示，
 不相加。其余库仍由各业务模块独占写入。目录统计只遍历已知业务目录的
 固定层级，拒绝链接目录，并限制条目数；出错/超过上限返回未知而非部分值。
@@ -449,18 +450,33 @@ def _load_snapshot():
         "SELECT date(ts), COUNT(*) FROM changes WHERE kind='新增' AND ts >= ? GROUP BY date(ts)",
         (start.strftime("%Y-%m-%d 00:00:00"),)))
 
-    def doc_totals():
-        from .tcdoc import metrics_reader
-        try:
-            receipt = metrics_reader.read_catalog(mode="summary")
-            data = metrics_reader.snapshot(receipt)
-            rows = [item["latest"] for item in data["documents"] if item["latest"] is not None]
-            totals = [sum(row[column] or 0 for row in rows) for column in ("views", "members", "readers")]
-            metrics_reader.check_result(receipt)
-            return totals + [len(rows)]
-        except Exception:
-            raise CatalogError("文档指标暂时无法核实，请刷新后重试") from None
-    assign(["doc_views", "doc_members", "doc_readers", "doc_count"], doc_totals)
+    # This is an explicit local historical source, not a fallback after an
+    # account-principal failure. The account-bound reader keeps its own gate.
+    doc_keys = ("doc_views", "doc_members", "doc_readers", "doc_count")
+    doc_metrics = {
+        "source": "legacy-unbound", "source_label": "本地未绑定账户历史",
+        "source_state": "error", "coverage": {}, "last_ts": "",
+        "note": "本地未绑定账户历史读取失败，请刷新重试；其他数据仍可查看",
+    }
+    try:
+        from .tcdoc import legacy_metrics
+        document_summary = legacy_metrics.read_summary()
+        doc_metrics.update(
+            source_state=document_summary["source_state"],
+            coverage=dict(document_summary["coverage"]),
+            last_ts=document_summary["last_ts"],
+            note="本地未绑定账户历史；各文档最新一次记录，未与当前账户关联",
+        )
+        for key, name in zip(doc_keys, ("views", "members", "readers", "doc_count")):
+            value = document_summary[name]
+            # A historical NULL means unrecorded. It is neither zero nor a
+            # read failure; coverage tells the UI why a total is unavailable.
+            stats[key] = value
+            states[key] = "unknown" if value is None else "ready" if value else "empty"
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, OverflowError):
+        for key in doc_keys:
+            stats[key] = None
+            states[key] = "error"
 
     def account_totals():
         keys = set()
@@ -511,5 +527,5 @@ def _load_snapshot():
         "trend_state": "error" if trend_errors else "ready" if sum(counts) else "empty",
         "trend_note": "仅含平台内容入库、超话首次入库和表格新增；不含文件修改时间"
                       + ("；部分来源暂不可读取" if trend_errors else ""),
-        "platform_note": platform_note, "sections": sections,
+        "platform_note": platform_note, "doc_metrics": doc_metrics, "sections": sections,
     }

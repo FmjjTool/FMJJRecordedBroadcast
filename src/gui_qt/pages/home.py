@@ -417,9 +417,9 @@ class HomePage(BasePage):
             ("chaohua_posts", "微博超话帖子", "本地已保存的累计去重帖子"),
             ("tcdoc_rows", "腾讯文档行", "腾讯文档智能表格已同步的数据行"),
             ("asset_files", "资源归档", "本地资源索引中登记的归档条目"),
-            ("doc_views", "文档浏览量", "腾讯文档各文档最新浏览量合计"),
-            ("doc_members", "文档成员数", "腾讯文档各文档最新成员数合计"),
-            ("doc_readers", "已查看人数", "腾讯文档各文档最新已查看人数合计"),
+            ("doc_views", "文档浏览量", "本地未绑定账户历史：各文档最新浏览量合计"),
+            ("doc_members", "文档成员数", "本地未绑定账户历史：各文档最新成员数合计"),
+            ("doc_readers", "已查看人数", "本地未绑定账户历史：各文档最新已查看人数合计"),
             ("tracked_accounts", "追踪账号", "网媒账号 + 音乐账号追踪的账号数量"),
             ("site_visitors", "站点访客", "mandisa.wiki 最近一次采集的访客"),
             ("site_sessions", "站点会话", "mandisa.wiki 最近一次采集的会话"),
@@ -1410,12 +1410,20 @@ class HomePage(BasePage):
         platform_note = str(data.get("platform_note") or "各平台已保存的本地内容")
         self._stat_values["platform_items"].setToolTip(platform_note)
         self._stat_cards[0].setToolTip(platform_note)
-        self._stat_values["doc_views"].setToolTip(
-            f"腾讯文档 {int(stats.get('doc_count') or 0)} 个文档的最新浏览量合计")
-        self._stat_values["doc_members"].setToolTip(
-            f"腾讯文档 {int(stats.get('doc_count') or 0)} 个文档的最新成员数合计")
-        self._stat_values["doc_readers"].setToolTip(
-            f"腾讯文档 {int(stats.get('doc_count') or 0)} 个文档的最新已查看人数合计")
+        doc_metrics = data.get("doc_metrics") or {}
+        doc_note = str(doc_metrics.get("note") or "本地未绑定账户历史暂不可读取")
+        coverage = doc_metrics.get("coverage") or {}
+        for index, (key, name) in enumerate((("doc_views", "views"),
+                                              ("doc_members", "members"),
+                                              ("doc_readers", "readers")), start=4):
+            note = doc_note
+            count, known = stats.get("doc_count"), coverage.get(name)
+            if count is not None and known is not None:
+                note += f"\n已记录此项：{int(known):,} / {int(count):,} 份文档"
+                if stats.get(key) is None:
+                    note += "；部分文档尚未记录此项，合计暂不可用"
+            self._stat_values[key].setToolTip(note)
+            self._stat_cards[index].setToolTip(note)
         self._stat_values["tracked_accounts"].setToolTip(
             f"已观察 {int(stats.get('tracked_accounts') or 0)} / "
             f"共 {int(stats.get('tracked_total') or 0)} 个账号\n点击配置观察账号")
@@ -1456,7 +1464,7 @@ class HomePage(BasePage):
         for key, state in (data.get("stat_states") or {}).items():
             if state == "error":
                 incomplete = True
-                if key in self._stat_values:
+                if key in self._stat_values and key not in {"doc_views", "doc_members", "doc_readers"}:
                     self._stat_values[key].setToolTip("读取数据失败，请刷新重试；其他数据仍可查看")
         if any(metric.get("state") == "error"
                for section in data.get("sections") or []
