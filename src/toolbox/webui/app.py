@@ -9,6 +9,7 @@ from toolbox.webui.server import (AttachmentResponse, BytesResponse, ControlledD
                                   FileHandleResponse, FileResponse, RangeResponse, WebUIServer)
 from toolbox.webui.services.account_config import AccountConfigService
 from toolbox.webui.services.assets import AssetService
+from toolbox.webui.services.backup import BackupService
 from toolbox.webui.services.artifacts import ArtifactService
 from toolbox.webui.services.collected import CollectedService
 from toolbox.webui.services.cover import CoverService
@@ -53,6 +54,7 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
     cover = CoverService(jobs)
     certificates = CertificateService()
     assets = AssetService(jobs)
+    backup = BackupService(jobs)
     record = RecordService(jobs, isolated=isolated)
     modules = ModuleService(jobs)
     dependencies = DependencyService(jobs)
@@ -305,6 +307,8 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
 
     server.get("/api/system", lambda req: modules.system())
     server.get("/api/system/settings", lambda req: modules.system_settings())
+    server.post("/api/system/backup/config/export",
+                lambda req: backup.start_configuration_export(req.json))
 
     def save_system_dirs(req):
         return modules.save_system_dirs(dict(req.json or {}))

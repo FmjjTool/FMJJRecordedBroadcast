@@ -50,6 +50,7 @@ _STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/system_backup.js": ("system_backup.js", "text/javascript; charset=utf-8"),
     "/analytics_workflow.js": ("analytics_workflow.js", "text/javascript; charset=utf-8"),
     "/tracker_live.js": ("tracker_live.js", "text/javascript; charset=utf-8"),
     "/tracker_history.js": ("tracker_history.js", "text/javascript; charset=utf-8"),

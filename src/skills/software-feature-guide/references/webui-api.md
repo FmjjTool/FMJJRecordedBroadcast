@@ -386,6 +386,7 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 | 方法 | 路径 |
 | --- | --- |
 | GET | /api/system |
+| POST | /api/system/backup/config/export |
 | GET | /api/system/deps |
 | POST | /api/system/deps/install |
 | POST | /api/system/dirs |
@@ -394,6 +395,8 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 | POST | /api/system/llm/{action} (install-runtime, download-model, import-model, remove-runtime, remove-model) |
 | GET | /api/system/settings |
 | POST | /api/system/theme |
+
+公共设置导出只接受精确空对象 `{}`，返回 `{"job":"12位小写十六进制ID"}`，任务类型为 `configuration_public_export`。L2 薄服务调用 L3 共享用例，由配置 owner 持柄只读固定来源；状态、取消及下载复用既有任务接口，下载沿用原生回执的身份与摘要复核。范围仅 `config_json_public_subset`，不读取账户存储、不写源配置；未知字段 / 类型、非空目录 / 程序 / 模型路径或安全门禁失败会拒绝整次导出。未接入恢复、其它配置文件或资产导出导入，完整限制见 [系统说明](webui/system.md#公共设置备份)。
 
 ### 定时任务（tasks）
 

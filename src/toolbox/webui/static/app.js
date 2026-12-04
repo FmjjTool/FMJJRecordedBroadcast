@@ -10244,12 +10244,17 @@
   }
 
   function renderSystem(host) {
-    host.replaceChildren();
+    var parent = host;
+    var page = h('div');
+    host.replaceChildren(page);
+    host = page;
+    function current() { return page.isConnected && state.route === 'system'; }
     setLoading(host, '正在读取系统信息…');
     Promise.all([
       api('/api/system'),
       api('/api/system/settings')
     ]).then(function (results) {
+      if (!current()) return;
       var data = results[0];
       var settings = results[1];
       host.replaceChildren();
@@ -10300,6 +10305,10 @@
         '隧道由桌面端「WebUI 公网访问」启动 / 停止，本页只读展示。'));
       host.appendChild(webui);
 
+      var backupHost = h('div');
+      host.appendChild(backupHost);
+      window.SystemBackup.mount(backupHost, { h: h, post: post, watchJob: watchJob });
+
       var dirs = h('div', { class: 'card', style: 'margin-bottom:12px' });
       dirs.appendChild(h('div', { class: 'row-title', style: 'margin-bottom:8px' }, '目录设置'));
       var workInput = h('input', {
@@ -10347,7 +10356,7 @@
         }).then(function (result) {
           saveDirs.disabled = false;
           toast('目录设置已保存', 'success');
-          renderSystem(host);
+          if (current()) renderSystem(parent);
         }).catch(function (error) {
           saveDirs.disabled = false;
           toast('保存失败：' + error.message, 'error');
@@ -10515,7 +10524,8 @@
 
       host.appendChild(h('div', { class: 'muted small' }, settings.note || ''));
     }).catch(function (error) {
-      setError(host, error, function () { renderSystem(host); });
+      if (!current()) return;
+      setError(host, error, function () { renderSystem(parent); });
     });
   }
 

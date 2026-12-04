@@ -315,28 +315,15 @@ def _export_sanitize(value, redacted, budget, depth=0):
     return value
 
 
-def _export_payload(path, rel, redacted):
-    """Parse supported stores only; never emit unreviewed raw bytes."""
+def encode_supported_config_payload(value, rel, redacted):
+    """Encode a supported decoded document without performing I/O.
+
+    Desktop and workflows share the same schema and filtering policy.
+    redacted is the caller-owned one-item legacy exclusion count.
+    """
     from .config_manager import DEFAULT_CONVERT_CONFIG_DICT, DEFAULT_RENAME_CONFIG_DICT
 
-    before = path.stat()
-    if (not stat.S_ISREG(before.st_mode) or before.st_nlink > 1
-            or before.st_size > _CONFIG_IMPORT_MAX_FILE):
-        raise BackupError("配置源不是普通单链接文件或超过安全限额")
-    with path.open("rb") as source:
-        opened = os.fstat(source.fileno())
-        if (_is_reparse(path) or opened.st_nlink > 1
-                or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)):
-            raise BackupError("配置源在读取前发生变化，未导出")
-        raw = source.read(_CONFIG_IMPORT_MAX_FILE + 1)
-    after = path.stat()
-    if (len(raw) > _CONFIG_IMPORT_MAX_FILE
-            or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
-            != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)):
-        raise BackupError("配置源在读取时发生变化或超过安全限额")
     try:
-        value = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_export_json_pairs,
-                           parse_constant=_export_bad_number)
         value = _export_sanitize(value, redacted, [0])
     except (ValueError, UnicodeError, RecursionError):
         raise BackupError("配置 JSON 损坏或结构不受支持，未导出") from None
@@ -387,6 +374,31 @@ def _export_payload(path, rel, redacted):
     else:
         raise BackupError("此配置文件尚未支持安全导出")
     return json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+
+
+def _export_payload(path, rel, redacted):
+    """Parse supported stores only; never emit unreviewed raw bytes."""
+    before = path.stat()
+    if (not stat.S_ISREG(before.st_mode) or before.st_nlink > 1
+            or before.st_size > _CONFIG_IMPORT_MAX_FILE):
+        raise BackupError("配置源不是普通单链接文件或超过安全限额")
+    with path.open("rb") as source:
+        opened = os.fstat(source.fileno())
+        if (_is_reparse(path) or opened.st_nlink > 1
+                or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)):
+            raise BackupError("配置源在读取前发生变化，未导出")
+        raw = source.read(_CONFIG_IMPORT_MAX_FILE + 1)
+    after = path.stat()
+    if (len(raw) > _CONFIG_IMPORT_MAX_FILE
+            or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns)
+            != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns)):
+        raise BackupError("配置源在读取时发生变化或超过安全限额")
+    try:
+        value = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_export_json_pairs,
+                           parse_constant=_export_bad_number)
+    except (ValueError, UnicodeError, RecursionError):
+        raise BackupError("配置 JSON 损坏或结构不受支持，未导出") from None
+    return encode_supported_config_payload(value, rel, redacted)
 
 
 def _export_destination(zip_path):
