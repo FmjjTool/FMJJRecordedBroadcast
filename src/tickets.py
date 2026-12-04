@@ -1171,7 +1171,7 @@ def _damai_browser_search(keyword: str, log=None) -> tuple:
         """单次浏览器搜索 → (hits, artists, blocked)。"""
         hits: list = []
         artists: list = []
-        state = {"blocked": False}
+        state = {"blocked": False, "confirmed": False}
 
         def _events_from(data: dict) -> list:
             evts = []
@@ -1212,7 +1212,7 @@ def _damai_browser_search(keyword: str, log=None) -> tuple:
                                 "performance": a.get("performanceCount") or 0})
             return out
 
-        with sync_playwright() as p:
+        with sync_playwright(timeout=httpx.browser_timeout()) as p:
             browser = pw_launch(p, headless=True, args=[
                 "--disable-blink-features=AutomationControlled", "--no-sandbox"])
             try:
@@ -1242,6 +1242,7 @@ def _damai_browser_search(keyword: str, log=None) -> tuple:
                             data = body.get("data") or {}
                             hits.extend(_events_from(data))
                             artists.extend(_artists_from(data))
+                            state["confirmed"] = True
                     except Exception:
                         pass
 
@@ -1260,6 +1261,8 @@ def _damai_browser_search(keyword: str, log=None) -> tuple:
                 page.wait_for_timeout(2000)
             finally:
                 browser.close()
+        if not state["confirmed"] and not state["blocked"]:
+            raise RuntimeError("大麦搜索响应未确认，请稍后重试")
         return hits, artists, state["blocked"]
 
     # RGV587 滑块风控有波动性（连续高频请求会触发），被拦时隔几秒重试一次
@@ -1277,7 +1280,7 @@ def _damai_browser_search(keyword: str, log=None) -> tuple:
             return hits, artists
         if attempt == 0:
             time.sleep(5)
-    return hits, artists
+    raise RuntimeError("大麦搜索暂时受限，请稍后重试")
 
 
 def _damai_search_keyword(keyword: str, log=None) -> list:
@@ -1345,7 +1348,7 @@ def _showstart_api_search(keyword: str, pages: int = 1, log=None) -> tuple:
 
     events: list = []
     total = 0
-    with sync_playwright() as p:
+    with sync_playwright(timeout=httpx.browser_timeout()) as p:
         browser = pw_launch(p, headless=True, args=[
             "--disable-blink-features=AutomationControlled", "--no-sandbox"])
         try:
@@ -1369,9 +1372,7 @@ def _showstart_api_search(keyword: str, pages: int = 1, log=None) -> tuple:
                         return r.data || {};
                     }""", body)
                 if not isinstance(data, dict) or str(data.get("state")) != "1":
-                    if log:
-                        log(f"  秀动接口异常: {str(data)[:120]}")
-                    break
+                    raise RuntimeError("秀动搜索响应未确认，请稍后重试")
                 res = data.get("result") or {}
                 total = int(res.get("totalCount") or 0)
                 pg_events = _showstart_events_from_api(res.get("result") or [])
@@ -1449,7 +1450,7 @@ def _showstart_search_artist(keyword: str, log=None) -> tuple:
     keyword = (keyword or "").strip()
     if not keyword:
         return "", ""
-    with sync_playwright() as p:
+    with sync_playwright(timeout=httpx.browser_timeout()) as p:
         browser = pw_launch(p, headless=True, args=[
             "--disable-blink-features=AutomationControlled", "--no-sandbox"])
         try:
@@ -1471,6 +1472,8 @@ def _showstart_search_artist(keyword: str, log=None) -> tuple:
                     });
                     return r.data || {};
                 }""", keyword)
+            if not isinstance(data, dict) or str(data.get("state")) != "1":
+                raise RuntimeError("秀动艺人搜索响应未确认，请稍后重试")
         finally:
             browser.close()
     return _showstart_artist_from_response(data, keyword, log=log)

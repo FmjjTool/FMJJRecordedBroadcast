@@ -232,7 +232,7 @@ class TicketsPage(BasePage):
         self._set_busy(True)
         self.status_label.setText("解析中...")
 
-        def work():
+        def resolve():
             # URL 优先；识别不出但像纯关键词 → 三平台关键词搜索
             # （B站 API + 大麦 Playwright 游客搜索 + 秀动 Web 客户端接口）
             kind, _ = tickets_mod.detect_ticket_platform(url)
@@ -247,12 +247,25 @@ class TicketsPage(BasePage):
                 url, scope=scope, platforms=platforms)
             return events, diag
 
-        def done(result, err):
+        def work():
+            result = resolve()
+            if getattr(self, "_disposed", False):
+                return result, None
+            events = result[0] if isinstance(result, tuple) else result
+            cache_error = None
+            try:
+                tickets_mod.save_latest_events(events)
+            except Exception as exc:  # 缓存失败不影响页面展示
+                cache_error = str(exc)[:60]
+            return result, cache_error
+
+        def done(payload, err):
             self._set_busy(False)
             if err:
                 self.status_label.setText("")
                 self.app.toast(f"解析失败: {str(err)[:80]}", "error")
                 return
+            result, cache_error = payload
             # 兼容两种返回：list 或 (list, diag)
             if isinstance(result, tuple):
                 self._events, diag = result
@@ -263,10 +276,8 @@ class TicketsPage(BasePage):
             self._sorter.ascending = True
             self.table.horizontalHeader().setSortIndicatorShown(False)
             self._detail_cache.clear()
-            try:
-                tickets_mod.save_latest_events(self._events)
-            except Exception as exc:  # noqa: BLE001 - 缓存失败不影响页面展示
-                self._log(f"中间层缓存保存失败：{str(exc)[:60]}")
+            if cache_error is not None:
+                self._log(f"中间层缓存保存失败：{cache_error}")
             self._fill_table()
             tip = ""
             if diag:

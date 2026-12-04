@@ -60,6 +60,11 @@ class Budget:
             raise TicketCancelled('票务任务已停止')
         if time.monotonic() >= self.deadline:
             raise TicketHTTPError('票务任务超过总时长预算', kind='Blocked')
+        with self.lock:
+            if self.requests > MAX_REQUESTS or self.received > MAX_TOTAL or self.sent > 4 * 1024**2:
+                raise TicketHTTPError('票务请求超过总资源预算', kind='Blocked')
+            if self.written > MAX_TOTAL:
+                raise TicketHTTPError('票务输出超过总资源预算', kind='Blocked')
 
     def charge(self, *, sent=0, received=0, request=False):
         self.check()
@@ -326,6 +331,15 @@ def get(url, *, params=None, headers=None, timeout=25, follow_redirects=False, i
         return client.get(url, params=params)
 
 
+def browser_timeout():
+    """Bound the existing driver owner by the current ticket operation budget."""
+    budget = _CURRENT.get()
+    if budget is None:
+        return float(MAX_SECONDS)
+    budget.check()
+    return max(.001, budget.deadline - time.monotonic())
+
+
 def browser_launch(playwright, **kwargs):
     """Wrap the existing browser owner; all page traffic uses our HTTP owner."""
     from .browser import launch
@@ -333,7 +347,7 @@ def browser_launch(playwright, **kwargs):
     budget.check()
     kwargs['timeout'] = min(30000, max(1, int((budget.deadline - time.monotonic()) * 1000)))
     browser = launch(playwright, **kwargs)
-    failures = []
+    clients = []
 
     class Browser:
         def new_context(self, **options):
@@ -342,7 +356,9 @@ def browser_launch(playwright, **kwargs):
             context = browser.new_context(**options, ignore_https_errors=False,
                                           service_workers='block', accept_downloads=False)
             client = Client(budget=budget, browser=True)
+            clients.append(client)
             if not hasattr(context, 'route_web_socket'):
+                client.close()
                 context.close()
                 raise TicketHTTPError('票务浏览器缺少受控网络能力', kind='Unsupported')
             context.route_web_socket('**/*', lambda route: route.close())
@@ -358,16 +374,19 @@ def browser_launch(playwright, **kwargs):
                                               body=request.post_data_buffer or b'')
                     route.fulfill(status=200, headers=response.headers, body=response.content)
                 except Exception:
-                    failures.append(True)
+                    # The consumer must confirm its document/API response.
+                    # A blocked optional request is not evidence about that data.
                     route.abort()
             context.route('**/*', route_request)
             context.set_default_timeout(min(30000, max(1, int((budget.deadline - time.monotonic()) * 1000))))
             return context
 
         def close(self):
-            browser.close()
+            try:
+                browser.close()
+            finally:
+                for client in clients:
+                    client.close()
             budget.check()
-            if failures:
-                raise TicketHTTPError('票务浏览器依赖请求未通过受控网络校验', kind='Blocked')
 
     return Browser()
