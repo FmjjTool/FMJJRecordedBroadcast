@@ -190,41 +190,28 @@ def _detail(value, item_id, *, checkpoint=None):
     return value
 
 
-def _finish_workbook(path, detail, downloaded, output):
-    from openpyxl import load_workbook
-
-    workbook = load_workbook(path, data_only=False, keep_links=False)
-    try:
-        if tuple(workbook.sheetnames) != _SHEETS:
-            raise TaobaoExportError("商品 Excel 结构校验失败，本项已停止")
-        for name, urls in (("主图", detail.main_images), ("图文详情", detail.desc_images)):
-            sheet = workbook[name]
-            # The desktop exporter lists URLs only when every image failed.
-            # Keep partial failures visible as well, without changing its columns.
-            if any(url in downloaded for url in urls):
-                for url in urls:
-                    if url not in downloaded:
-                        sheet.append(["图片未下载", url])
-        for sheet in workbook.worksheets:
-            output.checkpoint()
-            if sheet.sheet_state != "visible":
-                raise TaobaoExportError("商品 Excel 结构校验失败，本项已停止")
-            for row in sheet.iter_rows():
+def _finish_workbook(workbook, detail, downloaded, output):
+    """Apply Web text/missing-image rules before the shared exporter's save."""
+    if tuple(workbook.sheetnames) != _SHEETS:
+        raise TaobaoExportError("商品 Excel 结构校验失败，本项已停止")
+    for name, urls in (("主图", detail.main_images), ("图文详情", detail.desc_images)):
+        sheet = workbook[name]
+        # Keep partial failures visible without changing the desktop columns.
+        if any(url in downloaded for url in urls):
+            for url in urls:
                 output.checkpoint()
-                for cell in row:
-                    if isinstance(cell.value, str):
-                        cell.data_type = "s"
-                        cell.hyperlink = None
-        from toolbox.export_output import save_workbook
-        temporary = path.with_name("." + secrets.token_hex(12) + ".xlsx")
-        try:
-            with output.open(temporary, max_bytes=MAX_OUTPUT_BYTES) as stream:
-                save_workbook(workbook, stream, output.checkpoint)
-            output.replace(temporary, path)
-        finally:
-            output.remove_owned(temporary)
-    finally:
-        workbook.close()
+                if url not in downloaded:
+                    sheet.append(["图片未下载", url])
+    for sheet in workbook.worksheets:
+        output.checkpoint()
+        if sheet.sheet_state != "visible":
+            raise TaobaoExportError("商品 Excel 结构校验失败，本项已停止")
+        for row in sheet.iter_rows():
+            output.checkpoint()
+            for cell in row:
+                if isinstance(cell.value, str):
+                    cell.data_type = "s"
+                    cell.hyperlink = None
 
 
 def _credential():
@@ -479,9 +466,10 @@ class TaobaoExports:
                         raise TaobaoExportError("商品 Excel 已存在，本项未覆盖")
                     temporary = target.with_name("." + secrets.token_hex(8) + ".xlsx")
                     try:
-                        shopping.export_item_xlsx(detail, str(temporary), output=outputs)
-                        identity()
-                        _finish_workbook(temporary, detail, download.downloaded, outputs)
+                        shopping.export_item_xlsx(detail, str(temporary), output=outputs,
+                            max_image_pixels=MAX_IMAGE_PIXELS,
+                            prepare_workbook=lambda workbook: _finish_workbook(
+                                workbook, detail, download.downloaded, outputs))
                         identity()
                         state = _regular(temporary)
                         if not stat.S_ISREG(state.st_mode) or not 0 < state.st_size <= MAX_OUTPUT_BYTES:

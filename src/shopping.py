@@ -1476,20 +1476,28 @@ def default_item_xlsx_path(detail: TaobaoItemDetail, base_dir, *, output=None) -
     return target
 
 
-def export_item_xlsx(detail: TaobaoItemDetail, path: str, *, output=None) -> str:
+def export_item_xlsx(detail: TaobaoItemDetail, path: str, *, output=None,
+                     prepare_workbook=None, max_image_pixels=40_000_000) -> str:
     """单商品导出 xlsx：商品信息 / 参数信息 / 选购参数 / 主图 / 图文详情 五个 sheet。
 
-    本地已下载的图片直接插入表格（openpyxl + Pillow）。
+    图片经独立 worker 生成 PNG 快照；保存时不再打开原图片。
+    prepare_workbook 是受信调用方的保存前整理回调，不重读落盘工作簿。
     """
     from openpyxl import Workbook
-    from openpyxl.drawing.image import Image as XLImage
     from openpyxl.styles import Font, PatternFill
     from openpyxl.utils import get_column_letter
+    from toolbox.taobao_workbook_images import (TaobaoWorkbookImages,
+        MAX_IMAGES, MAX_WORKBOOK_BYTES, publish_workbook)
 
-    if output is None:
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-    else:
-        output.mkdir(Path(path).parent)
+    images = TaobaoWorkbookImages(output.checkpoint if output is not None else None,
+                                  max_pixels=max_image_pixels)
+    local_groups = (detail.local_main, detail.local_desc)
+    if (any(type(paths) is not list for paths in local_groups)
+            or sum(len(paths) for paths in local_groups) > MAX_IMAGES
+            or (prepare_workbook is not None and not callable(prepare_workbook))):
+        images.reject()
+    local_main, local_desc = (tuple(paths) for paths in local_groups)
+    images.checkpoint()
     wb = Workbook()
     head_fill = PatternFill("solid", fgColor="FFF1E6")
     head_font = Font(bold=True)
@@ -1573,34 +1581,40 @@ def export_item_xlsx(detail: TaobaoItemDetail, path: str, *, output=None) -> str
         for i, p in enumerate(local_paths, 1):
             if output is not None:
                 output.checkpoint()
-            try:
-                from PIL import Image as PILImage
-                with PILImage.open(p) as im:
-                    w0, h0 = im.size
-                img = XLImage(p)
+            img = images.image(p)
+            if img is not None:
+                w0, h0 = img.width, img.height
                 img.width = 380
                 img.height = int(h0 * 380 / max(w0, 1))
                 ws.add_image(img, f"A{row}")
                 ws.cell(row, 2, f"{i}/{len(local_paths)}")
                 # 行高（磅）= 像素高 × 0.75，多留 8 磅边距
                 ws.row_dimensions[row].height = img.height * 0.75 + 8
-            except Exception:
-                ws.cell(row, 2, f"图片插入失败：{Path(p).name}")
+            else:
+                ws.cell(row, 2, "图片插入失败，请检查图片后重试")
             row += 1
         if not local_paths:
             for i, u in enumerate(urls, 1):
                 ws.cell(i + 1, 2, u)
             ws.cell(1, 2, "（图片未下载，仅列 URL）")
 
-    _img_sheet("主图", detail.local_main, detail.main_images)
-    _img_sheet("图文详情", detail.local_desc, detail.desc_images)
+    _img_sheet("主图", local_main, detail.main_images)
+    _img_sheet("图文详情", local_desc, detail.desc_images)
 
-    if output is None:
-        wb.save(path)
-    else:
-        from toolbox.export_output import save_workbook
-        with output.open(Path(path)) as stream:
-            save_workbook(wb, stream, output.checkpoint)
+    try:
+        images.checkpoint()
+        if prepare_workbook is not None:
+            prepare_workbook(wb)
+        images.checkpoint()
+        if output is None:
+            publish_workbook(wb, path, images.checkpoint)
+        else:
+            from toolbox.export_output import save_workbook
+            output.mkdir(Path(path).parent)
+            with output.open(Path(path), max_bytes=MAX_WORKBOOK_BYTES) as stream:
+                save_workbook(wb, stream, images.checkpoint)
+    finally:
+        wb.close()
     return path
 
 
