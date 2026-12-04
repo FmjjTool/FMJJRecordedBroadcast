@@ -276,48 +276,104 @@ class MihomoCore:
             return dict(receipt)
 
     def reload(self, *, expected_revision=None) -> dict:
+        if expected_revision is not None and (type(expected_revision) is not str
+                or not re.fullmatch(r"[a-f0-9]{32}", expected_revision)):
+            raise ProxyError("代理配置版本不合法，已停止重载")
         with self._lock:
             if self._uncertain or self._reload_pending or not self.is_running() or self._cfg is None:
                 raise ProxyError("本程序没有正在运行的受控代理，请先启动内核")
-            cfg = settings.load()
-            if expected_revision is not None and cfg["_revision"] != expected_revision:
-                raise ProxyError("代理配置已由另一操作更新，请重新读取后重试")
-            receipt = {"committed_revision": cfg["_revision"], "applied_revision": self._applied_revision,
+            receipt = {"committed_revision": expected_revision, "applied_revision": self._applied_revision,
                        "apply_state": "failed_before_send", "cleanup_state": "known_complete"}
             self._apply_receipt = receipt
+            try:
+                cfg = settings.load()
+            except BaseException as exc:
+                self._uncertain = self._uncertain or bool(getattr(exc, "cleanup_incomplete", False))
+                receipt["cleanup_state"] = "blocked_unknown" if self._uncertain else "known_complete"
+                if not isinstance(exc, Exception):
+                    raise
+                raise ProxyError("代理配置读取或保护失败，已停止重载") from None
+            if expected_revision is not None and cfg["_revision"] != expected_revision:
+                raise ProxyError("代理配置已由另一操作更新，请重新读取后重试")
+            revision = cfg["_revision"]
+            receipt["committed_revision"] = revision
             session_differs = any(cfg[key] != self._cfg[key] for key in ("api_port", "mixed_port"))
             for key in ("api_port", "mixed_port", "secret"):
                 cfg[key] = self._cfg[key]
             try:
                 path, group = self._build_runtime(cfg)
-            except BaseException:
+            except BaseException as exc:
+                self._uncertain = self._uncertain or bool(getattr(exc, "cleanup_incomplete", False))
                 receipt["cleanup_state"] = "blocked_unknown" if self._uncertain else "known_complete"
                 raise
             lease = self._proc
+            request_started = False
+            accepted = False
             try:
-                self._api("PUT", "/configs", body={"force": True, "path": str(path)},
-                          params={"force": "true"})
-                if self._proc is not lease or not self.is_running():
-                    raise ProxyError("代理重载回执与当前进程状态不一致，请先停止本程序代理")
-            except BaseException:
-                # The controller may have applied a request whose response was
-                # lost. Retain both private snapshots until this tree stops.
-                self._reload_pending = True
-                receipt.update(apply_state="unknown", applied_revision=None)
-                raise
-            previous, self._runtime = self._runtime, path
-            self._group = group
-            self._applied_revision = None if session_differs else cfg["_revision"]
-            receipt.update(apply_state="partial" if session_differs else "applied",
-                           applied_revision=self._applied_revision, accepted_revision=cfg["_revision"],
-                           acceptance="controller_config_put",
-                           session_ports={key: cfg[key] for key in ("api_port", "mixed_port")})
-            if previous is not None:
-                try:
-                    self._release_runtime(previous)
-                except BaseException:
+                # Runtime construction is revision-pinned but intentionally
+                # happens outside the owner gate. Reacquire the gate for CAS,
+                # one controller send and all acceptance/retirement updates.
+                with settings.hold_revision(expected_revision=revision) as current:
+                    receipt["committed_revision"] = current["_revision"]
+                    request_started = True
+                    self._api("PUT", "/configs", body={"force": True, "path": str(path)},
+                              params={"force": "true"})
+                    if self._proc is not lease or not self.is_running():
+                        raise ProxyError("代理重载回执与当前进程状态不一致，请先停止本程序代理")
+                    previous, self._runtime = self._runtime, path
+                    self._group = group
+                    self._applied_revision = None if session_differs else revision
+                    receipt.update(apply_state="partial" if session_differs else "applied",
+                                   applied_revision=self._applied_revision, accepted_revision=revision,
+                                   acceptance="controller_config_put",
+                                   session_ports={key: cfg[key] for key in ("api_port", "mixed_port")})
+                    accepted = True
+                    if previous is not None:
+                        self._release_runtime(previous)
+            except BaseException as exc:
+                if accepted:
+                    # Keep the accepted runtime and receipt; cleanup or gate
+                    # release uncertainty blocks further control operations.
+                    self._uncertain = True
                     receipt["cleanup_state"] = "blocked_unknown"
+                elif request_started:
+                    # The controller may have applied a request whose response
+                    # was lost. Retain both snapshots and never retry.
+                    self._reload_pending = True
+                    self._applied_revision = None
+                    receipt.update(apply_state="unknown", applied_revision=None)
+                    self._uncertain = self._uncertain or bool(getattr(exc, "cleanup_incomplete", False))
+                    receipt["cleanup_state"] = "blocked_unknown" if self._uncertain else "known_complete"
+                else:
+                    # A stale revision or gate-entry failure is pre-send.
+                    # Release only this candidate, retaining it if uncertain.
+                    try:
+                        self._release_runtime(path)
+                    except BaseException:
+                        self._uncertain = True
+                        receipt["cleanup_state"] = "blocked_unknown"
+                        if isinstance(exc, Exception):
+                            raise ProxyError("代理候选快照清理状态无法确认，请先停止本程序代理") from None
+                        raise
+                    self._uncertain = self._uncertain or bool(getattr(exc, "cleanup_incomplete", False))
+                    receipt["cleanup_state"] = "blocked_unknown" if self._uncertain else "known_complete"
+                if not isinstance(exc, Exception):
                     raise
+                if accepted:
+                    if isinstance(exc, ProxyError):
+                        raise
+                    raise ProxyError("代理重载已接受，但快照或配置保护清理状态未确认，请先停止本程序代理") from None
+                if request_started:
+                    if isinstance(exc, ProxyError):
+                        raise
+                    raise ProxyError("代理重载状态未能安全确认，请先停止本程序代理") from None
+                if self._uncertain:
+                    raise ProxyError("代理配置或候选快照保护状态未确认，请先停止本程序代理") from None
+                if getattr(exc, "commit_state", None) == "conflict":
+                    raise ProxyError("代理配置已由另一操作更新，请重新读取后重试") from None
+                if isinstance(exc, ProxyError):
+                    raise
+                raise ProxyError("代理重载未能在发送前安全确认，已停止操作") from None
             return dict(receipt)
 
     def check_exit(self, timeout: float = 10.0) -> str:

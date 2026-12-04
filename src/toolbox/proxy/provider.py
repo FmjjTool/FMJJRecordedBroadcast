@@ -259,7 +259,9 @@ def build_runtime(cfg: dict | None = None) -> tuple[Path, str]:
             raise ProviderError("运行配置必须携带读取时的版本，请重新读取后重试")
         bundle = configuration.read_bundle(expected_revision=None if supplied is None else supplied["_revision"])
     except storage.StorageError as exc:
-        raise ProviderError(str(exc)) from None
+        error = ProviderError(str(exc))
+        error.cleanup_incomplete = bool(getattr(exc, "cleanup_incomplete", False))
+        raise error from None
     cfg = dict(bundle.settings)
     if supplied is not None:
         # Only the owned process's session identity/listeners may override this
