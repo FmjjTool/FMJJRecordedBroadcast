@@ -32,9 +32,7 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urljoin, urlsplit
 
-import requests
-
-from .client import CancelledError, ChatClient, ChatError, _content
+from .client import CancelledError, ChatClient, ChatError, _content, _load_requests
 from .local_options import normalize_options
 
 _OWNER = "fmjj.optional-local-llm"
@@ -431,6 +429,8 @@ def _interrupt_response(response):
 def _download(url, target, size, expected_sha, *, progress=None, cancel=None):
     if not _url_allowed(url) or not _HASH.fullmatch(str(expected_sha)) or not 0 < int(size) <= _MAX_MODEL:
         raise RuntimeErrorBase("官方资产缺少可信大小或 SHA-256，已拒绝下载")
+    _check_cancel(cancel)
+    requests = _load_requests()
     proxies = iter(_proxy_candidates())
     proxy = None
     errors = []
@@ -829,6 +829,7 @@ class _LocalClient(ChatClient):
     """复用现有客户端接口/响应解析；回环请求明确不走代理，取消关闭自有进程。"""
 
     def __init__(self, owner, base_url, token):
+        requests = _load_requests()
         super().__init__(base_url, token, "fmjj-local", allow_empty_key=True)
         self.owner = owner
         self.http = requests.Session()
@@ -852,6 +853,7 @@ class _LocalClient(ChatClient):
                 "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
                 "temperature": options["temperature"],
                 "max_tokens": min(max(1, int(max_tokens)), options["max_tokens"]), "stream": False}
+        requests = _load_requests()
         self.requests_made += 1
         finished = threading.Event()
 
@@ -907,6 +909,7 @@ class LocalSession:
         if not _supported():
             raise RuntimeErrorBase("可选推理模块目前仅支持 Windows x64")
         _check_cancel(self.cancel)
+        requests = _load_requests()
         self.guard = _Guard(self.root)
         self.guard.__enter__()
         self._closed = False

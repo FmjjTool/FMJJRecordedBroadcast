@@ -12,8 +12,6 @@ import time
 from typing import Callable
 from urllib.parse import urlparse
 
-import requests
-
 from .config import (
     API_FORMAT_ANTHROPIC_MESSAGES, API_FORMAT_CHAT_COMPLETIONS,
     API_FORMAT_RESPONSES, API_FORMATS,
@@ -46,6 +44,15 @@ class ChatError(RuntimeError):
 
 class CancelledError(RuntimeError):
     """用户主动停止。"""
+
+
+def _load_requests():
+    """仅在实际网络操作时加载依赖，页面导入不触发网络能力探测。"""
+    try:
+        import requests
+    except ImportError:
+        raise ChatError("缺少网络请求组件，请在全局设置中检查依赖") from None
+    return requests
 
 
 def _endpoint(base_url: str, api_format: str | None = None) -> tuple[str, str]:
@@ -168,6 +175,7 @@ def list_models(base_url: str, api_key: str,
     truncated = False
     for page_number in range(MAX_MODEL_PAGES):
         _check_cancel(cancel)
+        requests = _load_requests()
         page_params = dict(params)
         if cursor:
             page_params["after_id" if api_mode == API_FORMAT_ANTHROPIC_MESSAGES
@@ -351,6 +359,7 @@ class ChatClient:
         last_error = ""
         for attempt in range(3):
             _check_cancel(cancel)
+            requests = _load_requests()
             try:
                 self.requests_made += 1
                 response = requests.post(url, json=body, headers=headers,
@@ -399,7 +408,7 @@ class ChatClient:
         raise ChatError(last_error or "模型请求失败")
 
     @staticmethod
-    def _retry_after(response: requests.Response) -> float:
+    def _retry_after(response) -> float:
         try:
             return min(10.0, max(1.0, float(response.headers.get("Retry-After", "3"))))
         except (TypeError, ValueError):
