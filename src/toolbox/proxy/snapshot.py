@@ -5,7 +5,8 @@ Only current-process registered snapshots are readable for launch/control.
 Recovery deletes only future-owned, identity-proven objects with no live owner
 or reader. Historical root runtimes remain untouched and block new admission.
 Incomplete bootstrap/identity records fail closed. No same-user isolation or
-power-loss durability claim; no implicit journal compaction.
+power-loss durability claim. Free, exclusively leased slots can reuse a bounded
+inactive metadata bank; unknown/torn banks never fall back to an older state.
 """
 from __future__ import annotations
 

@@ -200,3 +200,27 @@ def write(native, handle, data, *, append=False):
             raise ReceiptError()
     finally:
         ctypes.memset(buffer, 0, len(buffer))
+
+
+def write_at(native, handle, offset, data):
+    """Write one bounded journal region without truncating or reopening it."""
+    if (type(offset) is not int or offset < 0 or type(data) is not bytes
+            or not data or offset + len(data) > 4096 + 2 * 65536):
+        raise ReceiptError()
+    if not native.k.SetFilePointerEx(handle, offset, None, 0):
+        raise ReceiptError()
+    buffer = ctypes.create_string_buffer(data, len(data))
+    try:
+        written = 0
+        while written < len(data):
+            done = w.DWORD()
+            count = min(4096, len(data) - written)
+            if (not native.k.WriteFile(handle, ctypes.byref(buffer, written), count,
+                                       ctypes.byref(done), None)
+                    or not 0 < done.value <= count):
+                raise ReceiptError()
+            written += done.value
+        if not native.k.FlushFileBuffers(handle):
+            raise ReceiptError()
+    finally:
+        ctypes.memset(buffer, 0, len(buffer))

@@ -4,8 +4,9 @@ Unique owner: snapshot.py via this helper. Location: owned-runtime-v1 beneath
 the checked proxy root, excluded from backup. Four fixed private leases and
 append-only journals account for every outstanding reservation across crashes.
 No historical runtime/configuration is opened, migrated, adopted or deleted.
-Torn records, incomplete bootstrap and unrecorded identities fail closed. The
-bounded journals deliberately stop admission when full; no implicit compaction.
+Torn records, incomplete bootstrap and unrecorded identities fail closed. A
+verified free slot may upgrade its same ledger file to two bounded banks; only
+the inactive bank is reused, with no truncation, rename or old-state fallback.
 """
 from __future__ import annotations
 
@@ -20,6 +21,9 @@ from . import snapshot_native as io
 NAME = "owned-runtime-v1"
 LIMIT = 8 * 1024 * 1024
 JOURNAL_LIMIT = 64 * 1024
+HEADER_LIMIT = 4096
+JOURNAL_FILE_LIMIT = HEADER_LIMIT + 2 * JOURNAL_LIMIT
+MAX_EPOCH = (1 << 63) - 1
 ZERO = "0" * 64
 
 
@@ -39,6 +43,31 @@ def _identity(value):
     return (type(value) is list and len(value) == 3
             and all(type(item) is int and 0 <= item <= 0xffffffff for item in value)
             and (value[1] or value[2]))
+
+
+def _parent(value):
+    if (type(value) is not dict or set(value) != {"epoch", "bank", "sequence", "hash"}
+            or type(value["epoch"]) is not int or not -1 <= value["epoch"] <= MAX_EPOCH
+            or type(value["bank"]) is not int
+            or value["bank"] not in ((-1,) if value["epoch"] == -1 else (0, 1))
+            or type(value["sequence"]) is not int or not 0 <= value["sequence"] <= MAX_EPOCH
+            or not _hex(value["hash"], 64)):
+        raise LedgerError()
+    return value
+
+
+def _padded(value, limit):
+    raw = io.encode(value) + b"\n"
+    if len(raw) >= limit:
+        raise LedgerError()
+    return raw.ljust(limit, b"\0")
+
+
+def _unpadded(data):
+    end = data.find(b"\0")
+    if end < 0 or any(data[end:]) or not data[:end].endswith(b"\n"):
+        raise LedgerError()
+    return data[:end]
 
 
 def _state(value):
@@ -164,7 +193,7 @@ class Store:
             self.n.close(handle)
 
     def _control(self, path, tag, identity=None, *, write=False):
-        handle = self.n.open(path, 0xc0020000 if write else 0x80020000, 1)
+        handle = self.n.open(path, 0xc0020000 if write else 0x80020000, 0 if write else 1)
         try:
             actual, size = self.n.info(handle, path)
             self.n.security(handle)
@@ -210,14 +239,8 @@ class Store:
                  "previous": previous, "state": _state(state)}
         return {**value, "hash": hashlib.sha256(io.encode(value)).hexdigest()}
 
-    def _journal(self, index):
-        path = self.path / f"slot-{index}.ledger"
-        handle, _, size = self._control(path, self.tag("ledger", index), self.certificate["slots"][index]["ledger"])
-        try:
-            data = io.read(self.n, handle, JOURNAL_LIMIT)
-        finally:
-            self.n.close(handle)
-        if not data.endswith(b"\n") or size != len(data):
+    def _legacy_journal(self, index, data):
+        if not 0 < len(data) <= JOURNAL_LIMIT or not data.endswith(b"\n"):
             raise LedgerError()
         previous, state, record = ZERO, None, None
         for sequence, raw in enumerate(data[:-1].split(b"\n")):
@@ -241,26 +264,208 @@ class Store:
             previous, state = record["hash"], next_state
         if record is None:
             raise LedgerError()
-        return {"record": record, "bytes": len(data)}
+        return {"format": 1, "record": record, "bytes": len(data)}
+
+    def _bank_record(self, index, bank, epoch, sequence, previous, state, *, parent=None):
+        value = {"v": 2, "namespace": self.namespace, "slot": index, "bank": bank,
+                 "epoch": epoch, "sequence": sequence, "previous": previous,
+                 "state": _state(state)}
+        if sequence == 0:
+            value["parent"] = _parent(parent)
+        return {**value, "hash": hashlib.sha256(io.encode(value)).hexdigest()}
+
+    def _header(self, index, identity, origin):
+        value = {"v": 2, "namespace": self.namespace, "slot": index,
+                 "ledger": identity, "origin": _parent(origin)}
+        return {**value, "hash": hashlib.sha256(io.encode(value)).hexdigest()}
+
+    def _spare(self, index, bank):
+        return {"v": 2, "namespace": self.namespace, "slot": index,
+                "bank": bank, "spare": True}
+
+    @staticmethod
+    def _anchor(slot):
+        return {"epoch": slot.get("epoch", -1), "bank": slot.get("bank", -1),
+                "sequence": slot["record"]["sequence"], "hash": slot["record"]["hash"]}
+
+    def _bank(self, index, bank, data):
+        raw = _unpadded(data)
+        if raw == io.encode(self._spare(index, bank)) + b"\n":
+            return None
+        previous, state, record, parent, epoch = ZERO, None, None, None, None
+        for sequence, line in enumerate(raw[:-1].split(b"\n")):
+            record = io.decode(line, 2048)
+            keys = {"v", "namespace", "slot", "bank", "epoch", "sequence",
+                    "previous", "state", "hash"} | ({"parent"} if sequence == 0 else set())
+            if (set(record) != keys or type(record["v"]) is not int or record["v"] != 2
+                    or type(record["slot"]) is not int or record["slot"] != index
+                    or type(record["bank"]) is not int or record["bank"] != bank
+                    or type(record["epoch"]) is not int or not 0 <= record["epoch"] <= MAX_EPOCH
+                    or type(record["sequence"]) is not int or record["sequence"] != sequence
+                    or record["namespace"] != self.namespace or record["previous"] != previous
+                    or not _hex(record["hash"], 64)):
+                raise LedgerError()
+            next_state = _state(record["state"])
+            if sequence == 0:
+                epoch, parent = record["epoch"], _parent(record["parent"])
+                if (next_state != {"phase": "free"} or parent["epoch"] != epoch - 1
+                        or parent["bank"] != (-1 if epoch == 0 else 1 - bank)):
+                    raise LedgerError()
+            elif record["epoch"] != epoch:
+                raise LedgerError()
+            else:
+                _transition(state, next_state)
+            if record != self._bank_record(index, bank, epoch, sequence, previous,
+                                           next_state, parent=parent if sequence == 0 else None):
+                raise LedgerError()
+            previous, state = record["hash"], next_state
+        if record is None:
+            raise LedgerError()
+        return {"format": 2, "record": record, "bytes": len(raw),
+                "bank": bank, "epoch": epoch, "parent": parent}
+
+    def _container(self, index, identity, data):
+        header_raw = _unpadded(data[:HEADER_LIMIT])
+        header = io.decode(header_raw[:-1], HEADER_LIMIT)
+        if (set(header) != {"v", "namespace", "slot", "ledger", "origin", "hash"}
+                or type(header["v"]) is not int or header["v"] != 2
+                or type(header["slot"]) is not int or header["slot"] != index
+                or header["namespace"] != self.namespace or not _identity(header["ledger"])
+                or header["ledger"] != identity
+                or _parent(header["origin"])["epoch"] != -1
+                or header != self._header(index, identity, header["origin"])):
+            raise LedgerError()
+        banks = [self._bank(index, bank, data[HEADER_LIMIT + bank * JOURNAL_LIMIT:
+                                            HEADER_LIMIT + (bank + 1) * JOURNAL_LIMIT])
+                 for bank in range(2)]
+        if banks.count(None) == 1:
+            active = next(bank for bank in banks if bank is not None)
+            if (active["epoch"] != 0 or active["bank"] != 1
+                    or active["parent"] != header["origin"]):
+                raise LedgerError()
+            other = None
+        elif None in banks:
+            raise LedgerError()
+        else:
+            other, active = sorted(banks, key=lambda bank: bank["epoch"])
+            if (active["epoch"] != other["epoch"] + 1
+                    or other["record"]["state"] != {"phase": "free"}
+                    or active["parent"] != self._anchor(other)
+                    or other["epoch"] == 0 and (other["bank"] != 1
+                                                       or other["parent"] != header["origin"])):
+                raise LedgerError()
+        return {**active, "header": header, "other": other}
+
+    def _read_journal(self, index, handle, identity, size):
+        if not (0 < size <= JOURNAL_LIMIT or size == JOURNAL_FILE_LIMIT):
+            raise LedgerError()
+        data = io.read(self.n, handle, JOURNAL_FILE_LIMIT)
+        path = self.path / f"slot-{index}.ledger"
+        if (size != len(data) or self.n.info(handle, path) != (tuple(identity), size)
+                or io.receipt(self.n, handle) != self.tag("ledger", index)):
+            raise LedgerError()
+        self.n.security(handle)
+        return (self._legacy_journal(index, data) if size <= JOURNAL_LIMIT
+                else self._container(index, identity, data))
+
+    def _journal(self, index):
+        path = self.path / f"slot-{index}.ledger"
+        handle, identity, size = self._control(path, self.tag("ledger", index),
+                                             self.certificate["slots"][index]["ledger"])
+        try:
+            return self._read_journal(index, handle, identity, size)
+        finally:
+            self.n.close(handle)
+
+    def _write_region(self, index, handle, identity, offset, data):
+        io.write_at(self.n, handle, offset, data)
+        path = self.path / f"slot-{index}.ledger"
+        actual, size = self.n.info(handle, path)
+        self.n.security(handle)
+        if (list(actual) != identity or size != JOURNAL_FILE_LIMIT
+                or io.receipt(self.n, handle) != self.tag("ledger", index)):
+            raise LedgerError()
+        observed = io.read(self.n, handle, JOURNAL_FILE_LIMIT)
+        if len(observed) != JOURNAL_FILE_LIMIT or observed[offset:offset + len(data)] != data:
+            raise LedgerError()
+        return observed
+
+    def _rotate(self, index, lease):
+        slot = self.slots[index]
+        if slot["record"]["state"] != {"phase": "free"}:
+            raise LedgerError()
+        self.inventory()
+        lease_path = self.path / f"slot-{index}.lease"
+        if (list(self.n.info(lease, lease_path)[0]) != self.certificate["slots"][index]["lease"]
+                or io.receipt(self.n, lease) != self.tag("lease", index)):
+            raise LedgerError()
+        self.n.security(lease)
+        path = self.path / f"slot-{index}.ledger"
+        handle, identity, size = self._control(path, self.tag("ledger", index),
+                                             self.certificate["slots"][index]["ledger"], write=True)
+        try:
+            if self._read_journal(index, handle, identity, size) != slot:
+                raise LedgerError()
+            if slot["format"] == 1:
+                origin = self._anchor(slot)
+                header = self._header(index, identity, origin)
+                record = self._bank_record(index, 1, 0, 0, ZERO, {"phase": "free"}, parent=origin)
+                # The first complete checkpoint is beyond every legacy byte.
+                # A partial upgrade is deliberately not reinterpreted as v1.
+                self._write_region(index, handle, identity, HEADER_LIMIT + JOURNAL_LIMIT,
+                                   _padded(record, JOURNAL_LIMIT))
+                self._write_region(index, handle, identity, HEADER_LIMIT,
+                                   _padded(self._spare(index, 0), JOURNAL_LIMIT))
+                self._write_region(index, handle, identity, 0, _padded(header, HEADER_LIMIT))
+            else:
+                if slot["epoch"] >= MAX_EPOCH:
+                    raise AdmissionError()
+                before = io.read(self.n, handle, JOURNAL_FILE_LIMIT)
+                bank = 1 - slot["bank"]
+                record = self._bank_record(index, bank, slot["epoch"] + 1, 0, ZERO,
+                                           {"phase": "free"}, parent=self._anchor(slot))
+                after = self._write_region(index, handle, identity, HEADER_LIMIT + bank * JOURNAL_LIMIT,
+                                           _padded(record, JOURNAL_LIMIT))
+                start = HEADER_LIMIT + slot["bank"] * JOURNAL_LIMIT
+                if before[:HEADER_LIMIT] != after[:HEADER_LIMIT] or before[start:start + JOURNAL_LIMIT] != after[start:start + JOURNAL_LIMIT]:
+                    raise LedgerError()
+            current = self._read_journal(index, handle, identity, JOURNAL_FILE_LIMIT)
+            if current["record"] != record or current["bytes"] + 5 * 2048 > JOURNAL_LIMIT:
+                raise LedgerError()
+            self.slots[index] = current
+        finally:
+            self.n.close(handle)
 
     def append(self, index, state):
         slot = self.slots[index]
         previous = slot["record"]
         _state(state)
         _transition(previous["state"], state)
-        record = self._record(index, previous["sequence"] + 1, previous["hash"], state)
+        record = (self._record(index, previous["sequence"] + 1, previous["hash"], state)
+                  if slot["format"] == 1 else
+                  self._bank_record(index, slot["bank"], slot["epoch"],
+                                    previous["sequence"] + 1, previous["hash"], state))
         raw = io.encode(record) + b"\n"
-        if len(raw) > 2048 or slot["bytes"] + len(raw) > JOURNAL_LIMIT:
+        if (len(raw) > 2048 or slot["bytes"] + len(raw) > JOURNAL_LIMIT
+                or slot["format"] == 2 and slot["bytes"] + len(raw) == JOURNAL_LIMIT):
             raise LedgerError()
         path = self.path / f"slot-{index}.ledger"
-        handle, _, size = self._control(path, self.tag("ledger", index), self.certificate["slots"][index]["ledger"], write=True)
+        handle, identity, size = self._control(path, self.tag("ledger", index), self.certificate["slots"][index]["ledger"], write=True)
         try:
-            if size != slot["bytes"]:
+            if self._read_journal(index, handle, identity, size) != slot:
                 raise LedgerError()
-            io.write(self.n, handle, raw, append=True)
+            if slot["format"] == 1:
+                io.write(self.n, handle, raw, append=True)
+                size += len(raw)
+            else:
+                self._write_region(index, handle, identity,
+                                   HEADER_LIMIT + slot["bank"] * JOURNAL_LIMIT + slot["bytes"], raw)
+            current = self._read_journal(index, handle, identity, size)
+            if current["record"] != record or current["bytes"] != slot["bytes"] + len(raw):
+                raise LedgerError()
+            self.slots[index] = current
         finally:
             self.n.close(handle)
-        self.slots[index] = {"record": record, "bytes": size + len(raw)}
 
     def inventory(self):
         expected = {"certificate", *(f"slot-{i}.{kind}" for i in range(4) for kind in ("lease", "ledger"))}
@@ -386,13 +591,16 @@ class Store:
                 continue
             # Reserve enough journal space for every later lifecycle record
             # before creating a payload, including uncertain retirement.
-            if slot["bytes"] + 5 * 2048 > JOURNAL_LIMIT:
+            rotate = slot["bytes"] + 5 * 2048 > JOURNAL_LIMIT
+            if rotate and slot.get("epoch", -1) >= MAX_EPOCH:
                 continue
             lease = self.lease(index)
             if lease is None:
                 raise LedgerError()
             state = {"phase": "reserved", "generation": secrets.token_hex(16), "size": size, "digest": digest}
             try:
+                if rotate:
+                    self._rotate(index, lease)
                 self.append(index, state)
             except BaseException:
                 self.n.close(lease)
