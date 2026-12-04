@@ -479,13 +479,17 @@ class _PushHistoryDialog(QDialog):
         from toolbox.tcdoc import push_history
 
         self._history = push_history
+        self._history_request = 0
+        self._history_closed = False
+        self._history_busy = False
+        self.finished.connect(self._stop_history)
         self.setWindowTitle("推送历史")
         self.resize(880, 580)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 10)
         layout.setSpacing(8)
 
-        path = QLabel(f"记录文件：{push_history.history_path()}")
+        path = QLabel("记录文件：全局导出目录中的「腾讯文档数据 / 推送历史.jsonl」")
         path.setProperty("role", "caption")
         path.setWordWrap(True)
         path.setTextInteractionFlags(Qt.TextSelectableByMouse)
@@ -493,6 +497,7 @@ class _PushHistoryDialog(QDialog):
 
         self.empty = QLabel("还没有推送记录：完成一次校对并确认写入后，"
                             "这里会按表记下时间、新增/跳过/图片数量。")
+        self._history_empty_text = self.empty.text()
         self.empty.setWordWrap(True)
         self.empty.setProperty("role", "caption")
         layout.addWidget(self.empty)
@@ -523,8 +528,15 @@ class _PushHistoryDialog(QDialog):
         layout.addWidget(self.table, 1)
 
         row = QHBoxLayout()
+        self._history_progress = QProgressBar()
+        self._history_progress.setRange(0, 0)
+        self._history_progress.setTextVisible(False)
+        self._history_progress.setMaximumWidth(120)
+        self._history_progress.hide()
+        row.addWidget(self._history_progress)
         row.addStretch(1)
         refresh = QPushButton("刷新")
+        self._history_refresh = refresh
         refresh.clicked.connect(self.refresh)
         close = QPushButton("关闭")
         close.clicked.connect(self.close)
@@ -534,8 +546,53 @@ class _PushHistoryDialog(QDialog):
         self.refresh()
 
     def refresh(self) -> None:
-        entries = self._history.load(limit=200)
-        groups = self._history.summary(entries)
+        if self._history_closed or self._history_busy:
+            return
+        self._history_request += 1
+        request = self._history_request
+        self._history_busy = True
+        self._history_refresh.setEnabled(False)
+        self._history_progress.show()
+        history = self._history
+
+        def work():
+            entries = history.load(limit=200)
+            return entries, history.summary(entries)
+
+        def done(result, err):
+            from shiboken6 import isValid
+            if (not isValid(self) or self._history_closed
+                    or request != self._history_request):
+                return
+            self._history_busy = False
+            self._history_refresh.setEnabled(True)
+            self._history_progress.hide()
+            if err is not None:
+                self.summary.setRowCount(0)
+                self.table.setRowCount(0)
+                self.empty.setText("读取推送历史失败：本地记录或读取条件不可用，"
+                                   "请检查后点击刷新重试。")
+                self.empty.show()
+                return
+            self._apply_history(*result)
+
+        try:
+            thread = run_bg(work, done, owner=self)
+        except Exception:  # noqa: BLE001 - 启动失败恢复重试入口，不显示内部详情
+            thread = None
+        if thread is None:
+            self._history_busy = False
+            self._history_refresh.setEnabled(True)
+            self._history_progress.hide()
+            self.empty.setText("推送历史读取任务未启动，请点击刷新重试。")
+            self.empty.show()
+
+    def _stop_history(self, *_args) -> None:
+        self._history_closed = True
+        self._history_request += 1
+
+    def _apply_history(self, entries, groups) -> None:
+        self.empty.setText(self._history_empty_text)
         self.empty.setVisible(not entries)
         self.summary.setRowCount(len(groups))
         for row, item in enumerate(groups):

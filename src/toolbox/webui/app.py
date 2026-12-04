@@ -1241,7 +1241,7 @@ def build_app(token: str, host: str = "127.0.0.1", port: int = 0, *, ssl_context
         return tcdoc.table_rows(
             req.q("doc_key"), req.q("tab_id"), req.q_int("page", 1, 1),
             req.q_int("page_size", 200, 1, 200), newest in ("1", "true"),
-            req.q("sort_column"), req.q("direction"))
+            req.q("sort_column"), req.q("direction"), req.q("expected_stamp"))
 
     server.get("/api/tcdoc/table-rows", tcdoc_table_rows)
     server.get("/api/tcdoc/recent-changes", lambda req: tcdoc.recent_changes(

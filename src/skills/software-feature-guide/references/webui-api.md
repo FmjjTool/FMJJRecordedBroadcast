@@ -703,3 +703,9 @@ start 返回 music_entity_basic_export 任务；沿用 jobs 查询/取消。仅�
 - 六条 room 路由分别接 fetch / query / select / clear / download / request-state。fetch 只接受数字房间或精确 HTTPS 链接；query、request-state 拒绝重复和未知参数，分页与 revision 只接受严格十进制。全部资源地址、身份与冻结选择由 owner 持有。
 - download 只接受 collection_id、revision、request_id，登记后提交 bili_room_download；同绑定请求返回原回执，未知请求不自动重放。query / select / clear 绑定服务端结果，替换与清空须核对原下载真正终态。公共资源匿名、表情独立使用统一账户，分段失败不冒作全成功。
 - 最多 8 组 / 2005 项 / 8 MiB / 15 分钟；下载最多 300 项、原图 64 MiB、ZIP 65 MiB。复用受控 HTTPS、图片 worker、原生写入回执与持柄任务下载。公开 DTO 在字段与最终序列化两门保持身份和值一致，变化即拒绝；这些限制不是 OS 硬配额或原生 I/O 硬抢占，未代表真实平台或完整应用验收。
+
+### 腾讯本地表格读取约定（2026-12-04）
+
+GET /api/tcdoc/overview 的 tables 包含 stats、sheets 和 cache_stamp。GET /api/tcdoc/table-rows 继续接受文档、工作表、分页与排序参数，并新增可选 expected_stamp；浏览器传回概览中的64位小写十六进制标识。返回新增同次快照的 sheet 与 cache_stamp，原 rows／total／page／pages／page_size 字段保留。首次独立API请求可不带标识；提供标识时，非法或陈旧标识会拒绝。客户端应使用响应的sheet渲染列，不能混用旧概览表头。
+
+GET /api/tcdoc/recent-changes 保留原响应，最多60条。三类表格读取和概览中的推送历史走固定、无凭据的 legacy-unbound 只读任务；不接受本地路径或账户证明，不初始化库或迁移数据。未知结构、非空数据库附属文件、坏数据、超限或内容变化均报错。推送历史的选中尾部最多20个物理行，坏行不再静默跳过。该约定不代表账户身份契约、父端配置读取或整项安全验收完成。
