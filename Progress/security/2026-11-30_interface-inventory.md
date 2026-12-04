@@ -809,3 +809,21 @@ W18完成提交38a639ab并明确交还共享writer后，从最新app.js按已冻
 同次HTTP实际JSON再交精确renderHome，固定Node／假DOM四项旧源码0/4、接入源码4/4，harness字节一致。原report的native_workers字段因共享Popen观察器还包含随后2个Node进程；原报告不改，PROCESS_KIND_READBACK.json按先5个HTTP用例共4个worker、后两次Node的执行顺序明确分类，6进程全退出，未重跑已绿native。此组补足HTTP到显示的组合证据；无关统计与配置owner为fixture，非完整build_app、真实用户库、人工浏览器视觉或用户现有窗口验收。证据_smoking/sec17_dashboard_root_20261204/web-native-1796363712629613800-4ab2d78a/REPORT.json，报告SHA为a878fc41109e74714323358c1f3e108feea1660ca8521b79d5249d2c0e376c6f。桌面详情抽屉另行实现；SEC-17仍OPEN、12大包不减。
 
 同步Web工作台及API字段说明。源文件与报告只按自有增量本地提交，保留并行WIP/index，不push。沿用本轮北京时间2026-12-03 10:36:46直连fetch成功事实（当时HEAD838bdaf9、origin/main及基线733dc293、本地3／远端0），不是新fetch。无真实配置／业务库／Cookie／媒体／平台API／用户实例操作，无安装、构建、改版、tag或Release，三个历史受拒专项未重试。
+
+## SEC-17：桌面文档卡片摘要与完整历史受管读取（2026-12-04）
+
+继主指标e4ab5931、最近变化19d7265e与Web显示b0427543之后，原桌面卡片摘要／完整详情由同步父端SQL改为明确legacy-unbound的两个固定本地操作：local_metrics_docs空selector/options，local_metrics_history空selector且options只含严格doc_key。请求／结果、worker上下文先于配置门禁、dispatch与后续function排除均显式接入。_resolve返回的严格有界settings仅留worker内，只有清单／历史的精确DTO跨IPC；无父端直接fallback、账户证明或生产principal改动。
+
+有效配置清单优先，缺配置用原默认清单，显式空配置或规范化后为空才列daily keys；配置优先不打开坏daily。docs_source=config的present只表示选择清单有效，不宣称有历史指标。daily复用11种闭合schema，revisions支持owner原新旧主键及有无capture共4模板，不导入在线revision owner、不读作者业务值。所选文档总数与ts DESC／id DESC最近五条、NULL及有符号delta保留，修订按既有SQLite localtime每日计数。两库前后普通metadata配对不是跨库事务或受拒HANDLE保证。
+
+配置最多20000文档、daily／revision各100万行、修订20000天，共享整轮60秒、64MiB文本／步骤与16MiB结果限制，不承诺同时达到各理论上限。固定路径immutable ro；缺库／空库明确状态、零创建，坏schema／类型／日期、非空sidecar、超限、来源变化与取消失败拒绝。dashboard_stats仅两个wrapper改调固定facade并透传check，原账户及其余统计读取不变。
+
+HomePage两阶段run_bg(owner=self)，每阶段Event+seq，done核mode/key/doc-key/hidden/unloaded/disposed；切doc立即清表和摘要，关抽屉／离页／回收取消并拒迟到，重试和回页保存最后选中key。保留七列、近5、总数、每日修订、三条摘要及完整详情，来源与固定安全错误可见。独审发现现行交互规范要求的忙碌进度条尚未加入，已排为紧接的局部修正，本提交仅保存已验稳定功能，不把此界面遗漏或完整视觉门禁写成完成。
+
+固定reader unit同字节0/32→最终正逆32/32，补充9/9（实际20000文档通过／20001拒绝，其它超额用小cap验证边界）；原native接线前3/16、0worker，候选16/16，18 Windows worker全部退出、running0／quarantine0。候选唯一local_access复制源随后精确CAS落主树，三源与通过测试的副本逐字相同，未重复native。证据_smoking/sec17_dashboard_drawer_20261204/HANDOFF.md、EVIDENCE_MANIFEST.json与PRODUCTION_SAME_BYTES_RECEIPT.json。
+
+页面固定同字节1/27→27/27，选择保持边缘1/3→3/3，offscreen／Windows Qt各验证。实际完整HomePage＋common.run_bg＋完整dashboard_stats＋native Job＋SQLite→表格／三摘要／详情组合同字节2/7（0worker）→7/7，16worker全退出、0quarantine、页面任务租约全释；native启动在后台、表格更新在GUI，首次组合heartbeat85。生产19份源与组合候选逐字一致，保留原candidate=true报告与等价receipt，不冒称新跑生产整应用。无关catalog／theme配置、站点等owner为fixture。Home257项、reader20项证据Root实际回读无漂移；不是真实用户库／账户／完整应用验收。
+
+隔离Windows截图light→dark→light及offscreen布局检查通过，1100宽body=viewport1088、横滚0；Root人工查看浅深两图后仅复制最终两张到Progress/ui/2026-12-04/sec17-dashboard-history-{light,dark}.png。测试卡片主值为fixture占位，截图只证详情来源／三摘要／五行布局。未实测系统跟随、定时主题、重启恢复或所有应用外壳路径，不宣称完整视觉门禁。SEC-17仍OPEN、12大包不减；下一D3本地显示配置尾链仍独立待处理。
+
+本批同步桌面功能说明，并将上一批误写成“桌面最近变化”的一句纠正为实际WebUI最近变化。正常hooks按自有源码／截图与报告section本地提交，保留peer WIP/index，不push。沿用本轮北京时间2026-12-03 10:36:46直连fetch成功事实（当时HEAD838bdaf9、origin/main及基线733dc293、本地3／远端0），不是新fetch。无真实Cookie、配置、业务库、媒体、平台API或用户实例操作，无安装／构建／改版／tag／Release，三个历史受拒专项未重试，证据按既有长期留存范围保留。

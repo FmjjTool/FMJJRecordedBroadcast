@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import time
+from threading import Event
 from datetime import datetime, timedelta
 
 from PySide6.QtCore import QDate, QRectF, QSize, Qt, QUrl, Signal
@@ -351,6 +352,13 @@ class HomePage(BasePage):
         self._drawer_mode = ""
         self._drawer_key = ""
         self._account_seq = 0
+        self._tcdoc_selected_key = None
+        self._tcdoc_docs_seq = 0
+        self._tcdoc_history_seq = 0
+        self._tcdoc_docs_cancel = None
+        self._tcdoc_history_cancel = None
+        self._tcdoc_hidden = False
+        self._tcdoc_unloaded = False
         self._site_busy = False
 
         root = QVBoxLayout(self)
@@ -564,7 +572,12 @@ class HomePage(BasePage):
         bar.addWidget(self.tcdoc_doc_combo, 1)
         self.tcdoc_status = QLabel("")
         self.tcdoc_status.setObjectName("workbenchHomeMuted")
+        self.tcdoc_status.setTextFormat(Qt.PlainText)
         bar.addWidget(self.tcdoc_status)
+        self.tcdoc_retry_btn = QPushButton("重试")
+        self.tcdoc_retry_btn.clicked.connect(self._refreshtcdoc_docs)
+        self.tcdoc_retry_btn.hide()
+        bar.addWidget(self.tcdoc_retry_btn)
         v.addLayout(bar)
 
         self.tcdoc_table = QTableWidget(0, 7)
@@ -934,7 +947,7 @@ class HomePage(BasePage):
             self.drawer_stack.setCurrentWidget(self.account_drawer_page)
             self._refresh_account_drawer()
         elif mode == "tcdoc":
-            self.drawer_title.setText("腾讯文档 · 成员名单历史")
+            self.drawer_title.setText("腾讯文档 · 本地未绑定账户历史")
             self.drawer_sub.setText(
                 "浏览量 / 增量 / 成员数 / 增量 / 已查看人数 / 修订记录次数"
                 "（再次点卡片收起）")
@@ -958,6 +971,7 @@ class HomePage(BasePage):
         self.scroll.ensureWidgetVisible(self.drawer, 0, 16)
 
     def _close_drawer(self):
+        self._cancel_tcdoc_reads()
         self.drawer.hide()
         for preview in self._stat_previews.values():
             preview.hide()
@@ -1005,6 +1019,9 @@ class HomePage(BasePage):
                 lines = [empty]
         for index, label in enumerate(preview.findChildren(QLabel)):
             text = lines[index] if index < len(lines) else (empty if index == 0 else "")
+            if (key in TCDOC_DRAWER_KEYS and index == 0 and text
+                    and not text.startswith("本地未绑定账户历史")):
+                text = "本地未绑定账户历史 · " + text
             label.setText(text)
             label.setToolTip(text)
             label.setVisible(bool(text))
@@ -1183,68 +1200,165 @@ class HomePage(BasePage):
             f"观察账号已保存：{len(keys)}/{len(accounts)}", "success")
         self._refresh_account_drawer()
 
+    def _tcdoc_read_active(self):
+        return (not self._disposed and not self._tcdoc_unloaded
+                and not self._tcdoc_hidden and self._drawer_mode == "tcdoc"
+                and self._drawer_key in TCDOC_DRAWER_KEYS)
+
+    def _cancel_tcdoc_reads(self):
+        self._tcdoc_docs_seq += 1
+        if self._tcdoc_docs_cancel is not None:
+            self._tcdoc_docs_cancel.set()
+            self._tcdoc_docs_cancel = None
+        self._tcdoc_history_seq += 1
+        if self._tcdoc_history_cancel is not None:
+            self._tcdoc_history_cancel.set()
+            self._tcdoc_history_cancel = None
+
+    def _tcdoc_read_failed(self):
+        self.tcdoc_table.setRowCount(0)
+        self.tcdoc_doc_combo.setEnabled(True)
+        self.tcdoc_status.setText(
+            "本地未绑定账户历史读取失败：本地记录暂不可读取，请重试")
+        self.tcdoc_retry_btn.show()
+        self._fit_drawer_height()
+
     def _refreshtcdoc_docs(self):
-        current = self.tcdoc_doc_combo.currentData()
-        docs = tcdoc_docs()
-        self.tcdoc_doc_combo.blockSignals(True)
-        self.tcdoc_doc_combo.clear()
-        for doc in docs:
-            self.tcdoc_doc_combo.addItem(doc.get("name") or doc.get("key") or "文档",
-                                         doc.get("key") or "")
-        if docs:
-            index = self.tcdoc_doc_combo.findData(current) if current else 0
-            self.tcdoc_doc_combo.setCurrentIndex(max(0, index))
-        self.tcdoc_doc_combo.blockSignals(False)
-        self._refresh_tcdoc_history()
+        if not self._tcdoc_read_active():
+            return
+        current = self.tcdoc_doc_combo.currentData() or self._tcdoc_selected_key
+        self._cancel_tcdoc_reads()
+        seq = self._tcdoc_docs_seq
+        cancel = self._tcdoc_docs_cancel = Event()
+        self.tcdoc_doc_combo.setEnabled(False)
+        blocked = self.tcdoc_doc_combo.blockSignals(True)
+        try:
+            self.tcdoc_doc_combo.clear()
+        finally:
+            self.tcdoc_doc_combo.blockSignals(blocked)
+        self.tcdoc_table.setRowCount(0)
+        self.tcdoc_status.setText("本地未绑定账户历史 · 读取文档中…")
+        self.tcdoc_retry_btn.hide()
+        self._fit_drawer_height()
+
+        def check():
+            if cancel.is_set():
+                raise RuntimeError("读取已取消")
+
+        def work():
+            check()
+            docs = tcdoc_docs(check=check)
+            check()
+            return docs
+
+        def done(docs, err):
+            if (not self._tcdoc_read_active() or cancel.is_set()
+                    or seq != self._tcdoc_docs_seq):
+                return
+            self._tcdoc_docs_cancel = None
+            self.tcdoc_doc_combo.setEnabled(True)
+            if err:
+                self._tcdoc_read_failed()
+                return
+            blocked = self.tcdoc_doc_combo.blockSignals(True)
+            try:
+                self.tcdoc_doc_combo.clear()
+                for doc in docs or []:
+                    self.tcdoc_doc_combo.addItem(
+                        doc.get("name") or doc.get("key") or "文档",
+                        doc.get("key") or "")
+                if self.tcdoc_doc_combo.count():
+                    index = self.tcdoc_doc_combo.findData(current) if current else 0
+                    self.tcdoc_doc_combo.setCurrentIndex(max(0, index))
+            finally:
+                self.tcdoc_doc_combo.blockSignals(blocked)
+            self._refresh_tcdoc_history()
+
+        try:
+            run_bg(work, done, owner=self)
+        except Exception:
+            done(None, True)
 
     def _refresh_tcdoc_history(self):
+        if not self._tcdoc_read_active():
+            return
+        self._cancel_tcdoc_reads()
         doc_key = self.tcdoc_doc_combo.currentData()
+        if doc_key:
+            self._tcdoc_selected_key = doc_key
+        self.tcdoc_table.setRowCount(0)
+        self.tcdoc_retry_btn.hide()
         if not doc_key:
-            self.tcdoc_table.setRowCount(0)
-            self.tcdoc_status.setText("暂无腾讯文档")
-            self._fit_drawer_height()
-            return
-        try:
-            result = load_tcdoc_history(doc_key)
-        except Exception as exc:
-            self.tcdoc_table.setRowCount(0)
-            self.tcdoc_status.setText(f"读取失败：{exc}")
-            self._fit_drawer_height()
-            return
-        rows = result.get("rows") or []
-        revisions = result.get("revisions") or {}
-        table = self.tcdoc_table
-        table.setUpdatesEnabled(False)
-        table.setRowCount(len(rows))
-        for row_index, row in enumerate(rows):
-            day = str(row.get("date") or str(row.get("ts") or "")[:10])
-            values = [
-                row.get("ts") or "",
-                self._num_text(row.get("views")),
-                self._delta_text(row.get("views_delta")),
-                self._num_text(row.get("members")),
-                self._delta_text(row.get("members_delta")),
-                self._num_text(row.get("readers")),
-                str(revisions.get(day, 0)),
-            ]
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(str(value))
-                if column > 0:
-                    item.setTextAlignment(Qt.AlignCenter)
-                table.setItem(row_index, column, item)
-        table.setUpdatesEnabled(True)
-        self._tcdoc_sorter.apply()
-        if rows:
-            latest = rows[0]
-            total = int(result.get("total") or len(rows))
             self.tcdoc_status.setText(
-                f"展示最近 {len(rows)} 条 / 共 {total} 条 ｜ "
-                f"最新 浏览量 {self._num_text(latest.get('views'))}"
-                f" / 成员 {self._num_text(latest.get('members'))}"
-                f" / 已查看 {self._num_text(latest.get('readers'))}")
-        else:
-            self.tcdoc_status.setText("暂无历史记录，请先到「腾讯文档」采集")
+                "本地未绑定账户历史 · 尚无文档记录，请先到「腾讯文档」采集")
+            self._fit_drawer_height()
+            return
+        seq = self._tcdoc_history_seq
+        cancel = self._tcdoc_history_cancel = Event()
+        self.tcdoc_status.setText("本地未绑定账户历史 · 读取历史中…")
         self._fit_drawer_height()
+
+        def check():
+            if cancel.is_set():
+                raise RuntimeError("读取已取消")
+
+        def work():
+            check()
+            result = load_tcdoc_history(doc_key, check=check)
+            check()
+            return result
+
+        def done(result, err):
+            if (not self._tcdoc_read_active() or cancel.is_set()
+                    or seq != self._tcdoc_history_seq
+                    or doc_key != self.tcdoc_doc_combo.currentData()):
+                return
+            self._tcdoc_history_cancel = None
+            if err:
+                self._tcdoc_read_failed()
+                return
+            rows = result.get("rows") or []
+            revisions = result.get("revisions") or {}
+            table = self.tcdoc_table
+            table.setUpdatesEnabled(False)
+            try:
+                table.setRowCount(len(rows))
+                for row_index, row in enumerate(rows):
+                    day = str(row.get("date") or str(row.get("ts") or "")[:10])
+                    values = [
+                        row.get("ts") or "",
+                        self._num_text(row.get("views")),
+                        self._delta_text(row.get("views_delta")),
+                        self._num_text(row.get("members")),
+                        self._delta_text(row.get("members_delta")),
+                        self._num_text(row.get("readers")),
+                        str(revisions.get(day, 0)),
+                    ]
+                    for column, value in enumerate(values):
+                        item = QTableWidgetItem(str(value))
+                        if column > 0:
+                            item.setTextAlignment(Qt.AlignCenter)
+                        table.setItem(row_index, column, item)
+            finally:
+                table.setUpdatesEnabled(True)
+            self._tcdoc_sorter.apply()
+            if rows:
+                latest = rows[0]
+                total = int(result.get("total") or len(rows))
+                self.tcdoc_status.setText(
+                    f"本地未绑定账户历史 ｜ 展示最近 {len(rows)} 条 / 共 {total} 条 ｜ "
+                    f"最新 浏览量 {self._num_text(latest.get('views'))}"
+                    f" / 成员 {self._num_text(latest.get('members'))}"
+                    f" / 已查看 {self._num_text(latest.get('readers'))}")
+            else:
+                self.tcdoc_status.setText(
+                    "本地未绑定账户历史 · 暂无历史记录，请先到「腾讯文档」采集")
+            self._fit_drawer_height()
+
+        try:
+            run_bg(work, done, owner=self)
+        except Exception:
+            done(None, True)
 
     @staticmethod
     def _num_text(value):
@@ -1382,7 +1496,22 @@ class HomePage(BasePage):
     # ==================== 数据刷新 ====================
 
     def on_show(self):
+        if self._disposed or self._tcdoc_unloaded:
+            return
+        self._tcdoc_hidden = False
         self._refresh()
+        if self._drawer_mode == "tcdoc":
+            self._refreshtcdoc_docs()
+
+    def on_hide(self):
+        self._tcdoc_hidden = True
+        self._cancel_tcdoc_reads()
+        super().on_hide()
+
+    def on_unload(self):
+        self._tcdoc_unloaded = True
+        self._cancel_tcdoc_reads()
+        super().on_unload()
 
     def _refresh(self):
         if self._refreshing:

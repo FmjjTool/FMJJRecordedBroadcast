@@ -38,7 +38,7 @@ OPERATIONS = frozenset((
     "local_version_table_page", "local_version_body_chunk",
     "local_version_asset_chunk", "local_body_cache", "local_body_asset_chunk",
     "local_table_overview", "local_table_page", "local_table_changes", "local_push_history",
-    "local_metrics_summary", "local_metrics_recent"))
+    "local_metrics_summary", "local_metrics_recent", "local_metrics_docs", "local_metrics_history"))
 _SEAL = object()
 _ACTIVE = ContextVar("tcdoc_local_read_operation", default=None)
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -269,6 +269,12 @@ def validate_request(value):
             or type(value["selector"]) is not dict or type(value["options"]) is not dict):
         _reject("input")
     op, selector, options = value["operation"], value["selector"], value["options"]
+    if op in ("local_metrics_docs", "local_metrics_history"):
+        from . import legacy_history
+        if selector:
+            _reject("input")
+        legacy_history.validate_options(op, options)
+        return _snapshot(value)
     if op == "local_metrics_recent":
         from . import legacy_recent
         if selector:
@@ -434,6 +440,11 @@ def validate_result(request, value):
             or value["doc_key"] != request["selector"].get("doc_key", "")):
         _reject()
     op, options, data = request["operation"], request["options"], value["result"]
+    if op in ("local_metrics_docs", "local_metrics_history"):
+        from . import legacy_history
+        legacy_history.validate_view(op, options, data)
+        _encoded_limit(value, legacy_history.MAX_RESULT_BYTES)
+        return _snapshot(value)
     if op == "local_metrics_recent":
         from . import legacy_recent
         legacy_recent.validate_view(options, data)
@@ -716,6 +727,7 @@ def _resolve(doc_key, operation):
     object.__setattr__(operation, "_root", root)
     if selected:
         object.__setattr__(operation, "_doc", tuple(selected[0][name] for name in ("key", "name", "url", "kind")))
+    return data
 
 
 def config_json(raw):
@@ -740,15 +752,18 @@ def config_json(raw):
 def execute(request):
     """Worker-only fixed local owner dispatch, with no online identity lookup."""
     request = validate_request(request)
-    if request["operation"] in ("local_push_history", "local_table_overview", "local_table_page", "local_table_changes", "local_metrics_summary", "local_metrics_recent"):
+    if request["operation"] in ("local_push_history", "local_table_overview", "local_table_page", "local_table_changes", "local_metrics_summary", "local_metrics_recent", "local_metrics_docs", "local_metrics_history"):
         require_local_worker()
     if _ACTIVE.get() is not None:
         _reject("input")
     operation = _LocalOperation(_SEAL, request["timeout"])
     token = _ACTIVE.set(operation)
     try:
-        _resolve(request["selector"].get("doc_key"), operation)
-        if request["operation"] == "local_metrics_recent":
+        settings = _resolve(request["selector"].get("doc_key"), operation)
+        if request["operation"] in ("local_metrics_docs", "local_metrics_history"):
+            from . import legacy_history
+            data = legacy_history.local_view(request["operation"], request["options"], settings=settings)
+        elif request["operation"] == "local_metrics_recent":
             from . import legacy_recent
             data = legacy_recent.local_view(request["options"])
         elif request["operation"] == "local_metrics_summary":
@@ -771,7 +786,7 @@ def execute(request):
                         "local_version_table_page": versions._local_version_table_page,
                         "local_version_body_chunk": versions._local_version_body_chunk,
                         "local_version_asset_chunk": versions._local_version_asset_chunk}[request["operation"]]
-        if request["operation"] not in ("local_push_history", "local_table_overview", "local_table_page", "local_table_changes", "local_metrics_summary", "local_metrics_recent"):
+        if request["operation"] not in ("local_push_history", "local_table_overview", "local_table_page", "local_table_changes", "local_metrics_summary", "local_metrics_recent", "local_metrics_docs", "local_metrics_history"):
             data = function(**request["selector"], **request["options"])
         operation.check()
         result = validate_result(request, {"schema": 2, "permission": "local-read-v1",

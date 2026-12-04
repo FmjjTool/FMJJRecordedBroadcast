@@ -71,65 +71,16 @@ def load_account_history(account):
     return (load_history(account["name"]) or [])[:2]
 
 
-def tcdoc_docs():
-    """腾讯文档清单；配置缺失时回退到 tcdoc.db 中已采集过的 doc_key。"""
-    try:
-        from toolbox.tcdoc.config import load_docs
-        docs = load_docs()
-        if docs:
-            return docs
-    except Exception:
-        pass
-    docs = []
-    try:
-        path = get_export_subdir("tcdoc") / "tcdoc.db"
-        if path.exists():
-            conn = sqlite3.connect(
-                f"file:{str(path).replace(chr(92), '/')}?mode=ro", uri=True, timeout=5)
-            try:
-                docs = [{"key": row[0], "name": row[0]}
-                        for row in conn.execute(
-                            "SELECT DISTINCT doc_key FROM daily ORDER BY doc_key")]
-            finally:
-                conn.close()
-    except Exception:
-        pass
-    return docs
+def tcdoc_docs(*, check=None):
+    """受管读取文档选择；配置名称优先，历史来源不绑定当前账户。"""
+    from toolbox.tcdoc import legacy_history
+    return legacy_history.read_docs(check=check)["documents"]
 
 
-def load_tcdoc_history(doc_key):
-    """读取单文档的历史记录，并统计每天修订记录次数。"""
-    base = get_export_subdir("tcdoc")
-    rows = []
-    revisions = {}
-    total = 0
-    path = base / "tcdoc.db"
-    if path.exists():
-        conn = sqlite3.connect(
-            f"file:{str(path).replace(chr(92), '/')}?mode=ro", uri=True, timeout=5)
-        try:
-            total = int(conn.execute(
-                "SELECT COUNT(*) FROM daily WHERE doc_key = ?", (doc_key,)).fetchone()[0])
-            rows = [dict(zip(
-                ("ts", "date", "views", "views_delta", "members",
-                 "members_delta", "readers"), row))
-                for row in conn.execute(
-                    "SELECT ts, date, views, views_delta, members, members_delta,"
-                    " readers FROM daily WHERE doc_key = ?"
-                    " ORDER BY ts DESC, id DESC LIMIT 5", (doc_key,))]
-        finally:
-            conn.close()
-    rev_path = base / "revisions.db"
-    if rev_path.exists():
-        conn = sqlite3.connect(
-            f"file:{str(rev_path).replace(chr(92), '/')}?mode=ro", uri=True, timeout=5)
-        try:
-            revisions = {str(day): int(count) for day, count in conn.execute(
-                "SELECT date(ts_ms / 1000, 'unixepoch', 'localtime') AS d, COUNT(*)"
-                " FROM revision_rows WHERE doc_key = ? GROUP BY d", (doc_key,))}
-        finally:
-            conn.close()
-    return {"rows": rows, "revisions": revisions, "total": total}
+def load_tcdoc_history(doc_key, *, check=None):
+    """受管读取未绑定账户的近五条指标及每日修订次数。"""
+    from toolbox.tcdoc import legacy_history
+    return legacy_history.read_history(doc_key, check=check)
 
 
 def load_dashboard_data():
