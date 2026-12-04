@@ -371,8 +371,17 @@ class TasksPage(BasePage):
             self.table.setItem(i, 0, name_item)
             self.table.setItem(i, 1, QTableWidgetItem(t["usage"]))
             self.table.setItem(i, 2, QTableWidgetItem(t["schedule"]))
-            status = QTableWidgetItem("● 已安装" if t["installed"] else "○ 未安装")
-            status.setForeground(QColor(theme.color("success" if t["installed"] else "muted")))
+            installed = t.get("installed")
+            if installed is True:
+                status_text, status_color = "● 已安装", "success"
+            elif installed is False:
+                status_text, status_color = "○ 未安装", "muted"
+            else:
+                status_text, status_color = "状态无法核实", "warning"
+            status = QTableWidgetItem(status_text)
+            status.setForeground(QColor(theme.color(status_color)))
+            if installed is not True and installed is not False:
+                status.setToolTip("系统计划任务状态无法核实，请刷新后重试；本次查询未更改任务。")
             self.table.setItem(i, 3, status)
             self.table.setItem(i, 4, QTableWidgetItem(t["next_run"]))
             self.table.setCellWidget(i, 5, self._ops_widget(t))
@@ -391,8 +400,14 @@ class TasksPage(BasePage):
         del_btn = QPushButton("删除")
         del_btn.setFixedHeight(24)
         del_btn.setProperty("variant", "danger")
-        del_btn.setEnabled(t["installed"])
-        del_btn.setToolTip("删除该 Windows 计划任务（删除后关闭软件不会自动采集）")
+        installed = t.get("installed")
+        del_btn.setEnabled(installed is True)
+        if installed is True:
+            del_btn.setToolTip("删除该 Windows 计划任务（删除后关闭软件不会自动采集）")
+        elif installed is False:
+            del_btn.setToolTip("该任务未安装")
+        else:
+            del_btn.setToolTip("系统计划任务状态无法核实，请刷新后重试")
         del_btn.clicked.connect(lambda _=False, task=t: self._uninstall_one(task))
         h.addWidget(del_btn)
         h.addStretch(1)
@@ -464,6 +479,12 @@ class TasksPage(BasePage):
 
     # ---------- 删除 ----------
     def _uninstall_one(self, task):
+        installed = task.get("installed")
+        if installed is not True:
+            message = ("该任务未安装" if installed is False else
+                       "系统计划任务状态无法核实，未执行删除，请刷新后重试")
+            self.app.toast(message, "info" if installed is False else "warning")
+            return
         if QMessageBox.question(
                 self, "删除定时任务",
                 f"删除「{task['label']}」的 Windows 计划任务？\n\n"
@@ -473,7 +494,11 @@ class TasksPage(BasePage):
         self._uninstall_many([task])
 
     def _uninstall_all(self):
-        targets = [t for t in self._tasks if t["installed"]]
+        if any(t.get("installed") is not True and t.get("installed") is not False
+               for t in self._tasks):
+            self.app.toast("部分系统计划任务状态无法核实，未执行删除，请刷新后重试", "warning")
+            return
+        targets = [t for t in self._tasks if t.get("installed") is True]
         if not targets:
             self.app.toast("当前没有已安装的定时任务", "info")
             return

@@ -403,13 +403,15 @@ def _task_installation_fingerprint(root) -> str:
     principal_id = principal.attrib.get("id")
     if ((principal_id is not None
          and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,127}", principal_id))
-            or {child.tag for child in principal} !=
-               {namespace + key for key in ("UserId", "LogonType", "RunLevel")}):
+            or not {namespace + "UserId", namespace + "LogonType"}.issubset(
+                {child.tag for child in principal})):
         raise ValueError("task principal definition is not owned")
     sid = _xml_text(principal, "UserId")
     if (not re.fullmatch(r"S-1-[0-9]+(?:-[0-9]+){1,15}", sid)
             or _xml_text(principal, "LogonType") != "InteractiveToken"
-            or _xml_text(principal, "RunLevel") != "LeastPrivilege"):
+            # schtasks omits the schema's default LeastPrivilege value. An
+            # explicit empty/unknown/elevated value must still fail closed.
+            or _xml_text(principal, "RunLevel", default="LeastPrivilege") != "LeastPrivilege"):
         raise ValueError("task principal definition is not owned")
     actions = _xml_single(root, "Actions")
     # The native NewTask serializer omits both optional attributes for a sole
