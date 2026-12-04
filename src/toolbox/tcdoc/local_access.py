@@ -39,7 +39,7 @@ OPERATIONS = frozenset((
     "local_version_asset_chunk", "local_body_cache", "local_body_asset_chunk",
     "local_table_overview", "local_table_page", "local_table_changes", "local_push_history",
     "local_metrics_summary", "local_metrics_recent", "local_metrics_docs", "local_metrics_history",
-    "local_display_config"))
+    "local_display_config", "local_offline_events"))
 _SEAL = object()
 _ACTIVE = ContextVar("tcdoc_local_read_operation", default=None)
 _HEX = re.compile(r"[0-9a-f]{64}\Z")
@@ -270,6 +270,12 @@ def validate_request(value):
             or type(value["selector"]) is not dict or type(value["options"]) is not dict):
         _reject("input")
     op, selector, options = value["operation"], value["selector"], value["options"]
+    if op == "local_offline_events":
+        from . import offline_events_reader
+        if selector:
+            _reject("input")
+        offline_events_reader.validate_options(options)
+        return _snapshot(value)
     if op == "local_display_config":
         from . import display_config
         if selector:
@@ -447,6 +453,11 @@ def validate_result(request, value):
             or value["doc_key"] != request["selector"].get("doc_key", "")):
         _reject()
     op, options, data = request["operation"], request["options"], value["result"]
+    if op == "local_offline_events":
+        from . import offline_events_reader
+        offline_events_reader.validate_view(options, data)
+        _encoded_limit(value, offline_events_reader.MAX_RESULT_BYTES)
+        return _snapshot(value)
     if op == "local_display_config":
         from . import display_config
         display_config.validate_view(data)
@@ -796,7 +807,7 @@ def config_json(raw):
 def execute(request):
     """Worker-only fixed local owner dispatch, with no online identity lookup."""
     request = validate_request(request)
-    if request["operation"] in ("local_push_history", "local_table_overview", "local_table_page", "local_table_changes", "local_metrics_summary", "local_metrics_recent", "local_metrics_docs", "local_metrics_history", "local_display_config"):
+    if request["operation"] in ("local_push_history", "local_table_overview", "local_table_page", "local_table_changes", "local_metrics_summary", "local_metrics_recent", "local_metrics_docs", "local_metrics_history", "local_display_config", "local_offline_events"):
         require_local_worker()
     if _ACTIVE.get() is not None:
         _reject("input")
@@ -810,6 +821,9 @@ def execute(request):
         if request["operation"] == "local_display_config":
             from . import display_config
             data = display_config.local_view(request["options"], settings=settings, source_state=source_state)
+        elif request["operation"] == "local_offline_events":
+            from . import offline_events_reader
+            data = offline_events_reader.local_view(request["options"])
         elif request["operation"] in ("local_metrics_docs", "local_metrics_history"):
             from . import legacy_history
             data = legacy_history.local_view(request["operation"], request["options"], settings=settings)
@@ -836,7 +850,7 @@ def execute(request):
                         "local_version_table_page": versions._local_version_table_page,
                         "local_version_body_chunk": versions._local_version_body_chunk,
                         "local_version_asset_chunk": versions._local_version_asset_chunk}[request["operation"]]
-        if request["operation"] not in ("local_push_history", "local_table_overview", "local_table_page", "local_table_changes", "local_metrics_summary", "local_metrics_recent", "local_metrics_docs", "local_metrics_history", "local_display_config"):
+        if request["operation"] not in ("local_push_history", "local_table_overview", "local_table_page", "local_table_changes", "local_metrics_summary", "local_metrics_recent", "local_metrics_docs", "local_metrics_history", "local_display_config", "local_offline_events"):
             data = function(**request["selector"], **request["options"])
         operation.check()
         result = validate_result(request, {"schema": 2, "permission": "local-read-v1",

@@ -62,8 +62,26 @@ def search(event_date: str, event_name: str, platforms,
     name = str(event_name or "").strip()
     if not date or not name:
         raise ValueError("请选择线下活动")
+    class _LoadingCancelled(Exception):
+        pass
+
+    def check_loading():
+        if is_cancelled and is_cancelled():
+            raise _LoadingCancelled()
+
+    def cancelled_result():
+        value = _public_output({"summary": "搜索已取消", "results": [],
+                                "errors": [], "cancelled": True, "platforms": chosen})
+        if value.get("cancelled") is not True:
+            raise ValueError() from None
+        return value
+
     try:
-        events = offline_events.load_events()
+        check_loading()
+        events = offline_events.load_events(check=check_loading)
+        check_loading()
+    except _LoadingCancelled:
+        return cancelled_result()
     except offline_events.OfflineEventsUnavailable as exc:
         raise ValueError(str(exc)) from exc
     event = next((item for item in events
@@ -95,6 +113,10 @@ def search(event_date: str, event_name: str, platforms,
             return
         on_progress(*args)
 
+    try:
+        check_loading()
+    except _LoadingCancelled:
+        return cancelled_result()
     outcome = offline_events.search_event_videos(
         event, platforms=chosen, progress=progress, cancel=_Cancel())
     results = [_result_payload(item)

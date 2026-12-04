@@ -621,6 +621,9 @@ class AssetPage(BasePage):
         self._ov_event_map = {}         # key -> OfflineEvent
         self._ov_events_loaded = False
         self._ov_events_loading = False
+        self._ov_events_request = None
+        self._ov_events_running = None
+        self._ov_page_visible = False
         self._ov_populating = False
         self._ov_rows = []              # 当前活动搜索结果
         self._ov_searching = False
@@ -660,6 +663,8 @@ class AssetPage(BasePage):
 
     def _on_tab_changed(self, idx: int):
         name = self.tabs.tabText(idx) if 0 <= idx < self.tabs.count() else ""
+        if name != "活动视频":
+            self._ov_cancel_event_load()
         if name == "采集记录":
             self._db_reload_tables()
         elif name == "本地文件":
@@ -1384,35 +1389,124 @@ class AssetPage(BasePage):
         self._ov_ensure_events()
 
     def _ov_ensure_events(self):
-        if self._ov_events_loaded or self._ov_events_loading:
+        if (self._ov_events_loaded or self._ov_events_loading
+                or not self._ov_event_view_active()):
             return
+        request = {"cancel": threading.Event()}
+        self._ov_events_request = request
         self._ov_events_loading = True
         self._ov_set_hint("正在读取线下活动清单…")
         self.ov_status_lbl.setText("读取活动清单…")
+        self.ov_progress.setRange(0, 0)
+        self.ov_progress.setVisible(True)
+        self.ov_stop_btn.setEnabled(True)
+        self.ov_refresh_btn.setEnabled(False)
+        for widget in (self.ov_year_sel, self.ov_event_sel,
+                       self.ov_platform_sel, self.ov_search_btn):
+            widget.setEnabled(False)
+        if self._ov_events_running is None:
+            self._ov_start_event_load(request)
+
+    def _ov_event_view_active(self):
+        return (not self._disposed and self._ov_page_visible
+                and 0 <= self.tabs.currentIndex() < self.tabs.count()
+                and self.tabs.tabText(self.tabs.currentIndex()) == "活动视频")
+
+    def _ov_start_event_load(self, request):
+        self._ov_events_running = request
+        thread, settled, poll_lease = [None], [False], [False]
+
+        def check():
+            if request["cancel"].is_set():
+                raise RuntimeError("活动清单读取已取消")
 
         def work():
-            return offline_events.load_events()
+            return offline_events.load_events(check=check)
 
         def done(events, err):
-            self._ov_events_loading = False
-            if err:
-                msg = self._ov_clean_text(err)
-                self._ov_set_hint(f"读取线下活动失败：{msg}；请先在「腾讯文档」页同步表格后重试")
-                self.ov_status_lbl.setText(f"失败：{msg}")
-                self.app.toast(f"读取线下活动失败：{msg}", "error")
+            if settled[0]:
                 return
-            self._ov_events = list(events or [])
-            self._ov_events_loaded = True
-            if not self._ov_events:
-                self._ov_set_hint("线下活动表为空；请先在「腾讯文档」页同步表格后重试")
+            # Queued completion may arrive before the owning thread exits.
+            if thread[0] is not None and thread[0].is_alive():
+                if not poll_lease[0]:
+                    common.TASKS.acquire((self,))
+                    poll_lease[0] = True
+                QTimer.singleShot(10, lambda: done(events, err))
+                return
+            settled[0] = True
+            try:
+                self._ov_events_running = None
+                latest = self._ov_events_request
+                if latest is not request:
+                    if latest is not None and self._ov_event_view_active():
+                        self._ov_start_event_load(latest)
+                    return
+                self._ov_events_request = None
+                self._ov_events_loading = False
+                if request["cancel"].is_set() or not self._ov_event_view_active():
+                    return
+                self.ov_progress.setVisible(False)
+                self.ov_progress.setRange(0, 100)
+                self.ov_stop_btn.setEnabled(False)
+                self.ov_refresh_btn.setEnabled(True)
+                if err:
+                    msg = self._ov_clean_text(err)
+                    self._ov_set_hint(f"读取活动清单失败：{msg}；可点刷新重试")
+                    self.ov_status_lbl.setText("失败")
+                    return
+                self._ov_events = list(events or [])
+                self._ov_events_loaded = True
+                if not self._ov_events:
+                    self._ov_set_hint("线下活动表为空；请先在「腾讯文档」页同步表格后重试")
+                    self.ov_status_lbl.setText("未开始")
+                    return
+                self._ov_build_year_options()
+                for widget in (self.ov_year_sel, self.ov_event_sel,
+                               self.ov_platform_sel, self.ov_search_btn):
+                    widget.setEnabled(True)
                 self.ov_status_lbl.setText("未开始")
-                return
-            self._ov_build_year_options()
-            for w in (self.ov_year_sel, self.ov_event_sel, self.ov_platform_sel, self.ov_search_btn):
-                w.setEnabled(True)
-            self.ov_status_lbl.setText("未开始")
+            finally:
+                if poll_lease[0]:
+                    common.TASKS.release((self,))
 
-        run_bg(work, done)
+        try:
+            thread[0] = run_bg(work, done, owner=self)
+            if thread[0] is None:
+                done(None, "页面已关闭")
+        except Exception:
+            done(None, "无法开始读取活动清单")
+
+    def _ov_cancel_event_load(self):
+        for request in (self._ov_events_request, self._ov_events_running):
+            if request is not None:
+                request["cancel"].set()
+        self._ov_events_request = None
+        self._ov_events_loading = False
+        if not self._disposed and hasattr(self, "ov_progress") and not self._ov_searching:
+            self.ov_progress.setVisible(False)
+            self.ov_progress.setRange(0, 100)
+            self.ov_stop_btn.setEnabled(False)
+            self.ov_refresh_btn.setEnabled(True)
+
+    def on_hide(self):
+        self._ov_page_visible = False
+        self._ov_cancel_event_load()
+        super().on_hide()
+
+    def hideEvent(self, event):
+        self._ov_page_visible = False
+        self._ov_cancel_event_load()
+        super().hideEvent(event)
+
+    def closeEvent(self, event):
+        self._ov_page_visible = False
+        self._ov_cancel_event_load()
+        super().closeEvent(event)
+
+    def on_unload(self):
+        self._ov_page_visible = False
+        self._ov_cancel_event_load()
+        super().on_unload()
 
     def _ov_build_year_options(self):
         years = sorted({e.year for e in self._ov_events if e.year}, reverse=True)
@@ -1609,6 +1703,11 @@ class AssetPage(BasePage):
         self.ov_status_lbl.setText(self._ov_clean_text(f"进行中：{text}（{done}/{total}）"))
 
     def _ov_stop_search(self):
+        if self._ov_events_loading:
+            self._ov_cancel_event_load()
+            self._ov_set_hint("活动清单读取已取消，可点刷新重试")
+            self.ov_status_lbl.setText("已取消")
+            return
         if self._ov_searching and self._ov_cancel is not None:
             self._ov_cancel.set()
             self.ov_stop_btn.setEnabled(False)
@@ -4476,6 +4575,9 @@ class AssetPage(BasePage):
         run_bg(load, done)
 
     def on_show(self):
+        self._ov_page_visible = True
+        if self._ov_event_view_active():
+            self._ov_ensure_events()
         if not getattr(self, "_collected_loading", False):
             if time.monotonic() - getattr(self, "_collected_refreshed_at", 0) > 30:
                 self._refresh_collected(keep_page=True,

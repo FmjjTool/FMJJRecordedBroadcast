@@ -199,32 +199,46 @@ def _parse_event(values: dict) -> OfflineEvent | None:
     )
 
 
-def load_events(years: Iterable[str] | None = None) -> list[OfflineEvent]:
-    """从腾讯文档本地快照读取线下活动；按日期倒序。"""
+def load_events(years: Iterable[str] | None = None, *, check=None, timeout=60.0) -> list[OfflineEvent]:
+    """Read one bounded local snapshot; finite builtin year containers only."""
+    import math
+    from toolbox.tcdoc import local_access, offline_events_reader as reader
+    if (type(timeout) not in (int, float) or not math.isfinite(timeout)
+            or not 0 < timeout <= 60 or check is not None and not callable(check)):
+        local_access._reject('input')
+    deadline = time.monotonic() + timeout
+    check_error = [None]
+    def checkpoint():
+        if check is not None:
+            try:
+                check()
+            except BaseException as error:
+                check_error[0] = error
+                raise
+        if time.monotonic() >= deadline:
+            local_access._reject('timeout')
+    checkpoint()
+    frozen = reader.freeze_years(years)
+    checkpoint()
     try:
-        sheets = tcdoc_tables.sheets_of(TCDOC_DOC_KEY)
-    except Exception as e:  # noqa: BLE001 - 统一转化为可读错误
-        raise OfflineEventsUnavailable(f"读取线下活动本地快照失败：{e}") from e
-    sheet = next((s for s in sheets if s.get("tab_name") == TCDOC_TAB_NAME), None)
-    if sheet is None:
-        sheet = next((s for s in sheets if s.get("tab_id") == TCDOC_TAB_ID_FALLBACK), None)
-    if sheet is None:
-        raise OfflineEventsUnavailable("本地快照里没有「线下活动」表，请先在腾讯文档页同步表格")
-    tab_id = sheet.get("tab_id") or TCDOC_TAB_ID_FALLBACK
-    rows: list[dict] = []
-    offset = 0
-    while True:
-        page, total = tcdoc_tables.rows_page(TCDOC_DOC_KEY, tab_id, offset, 500)
-        rows.extend(page)
-        offset += len(page)
-        if not page or offset >= total:
-            break
-    events = [ev for ev in (_parse_event(r.get("values") or {}) for r in rows) if ev]
-    if years:
-        keep = {str(y) for y in years}
-        events = [ev for ev in events if ev.year in keep]
-    events.sort(key=lambda e: (e.date, e.name), reverse=True)
-    return events
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            local_access._reject('timeout')
+        value = reader.read_events(frozen, check=checkpoint, timeout=remaining)
+        checkpoint()
+        if not value['sheet_found']:
+            raise OfflineEventsUnavailable('本地快照里没有「线下活动」表，请先在腾讯文档页同步表格')
+        result = []
+        for row in value['events']:
+            checkpoint()
+            result.append(OfflineEvent(**{name: row[name] for name in reader._FIELDS},
+                songs=tuple(row['songs']), existing_links=tuple(tuple(link) for link in row['existing_links'])))
+        checkpoint()
+        return result
+    except local_access.LocalAccessError as error:
+        if check_error[0] is error:
+            raise
+        raise OfflineEventsUnavailable('读取线下活动本地快照失败：' + str(error)) from None
 
 
 def _aliases(event: OfflineEvent) -> list[str]:
