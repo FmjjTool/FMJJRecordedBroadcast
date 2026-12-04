@@ -21,6 +21,7 @@ MAX_PLATFORMS = 100
 _MESSAGES = {
     "invalid_input": "请输入有效的歌曲关键词或酷狗歌曲 ID",
     "auth_required": "需要登录",
+    "auth_expired": "酷狗登录状态已失效，榜单明细暂不可用",
     "rate_limited": "请求过于频繁，请稍后再试",
     "parse_changed": "榜单接口返回格式无法核实，请稍后重试",
     "network_error": "榜单查询网络异常，请稍后重试",
@@ -84,11 +85,13 @@ def _record(value, maximum=100):
 def _response(value):
     raw = _record(value)
     status = raw.get("status")
-    if type(status) not in (int, str) or (type(status) is str and status != "1"):
+    if type(status) not in (int, str) or (type(status) is str and status not in ("0", "1")):
         raise MusicRankingError("parse_changed")
     if status not in (1, "1"):
-        code = raw.get("error_code", raw.get("errcode"))
-        raise MusicRankingError("auth_required" if code in (152, 20017) else "blocked")
+        code = raw.get("error_code", raw.get("err_code", raw.get("errcode")))
+        if code in (20017, 20018, "20017", "20018"):
+            raise MusicRankingError("auth_expired")
+        raise MusicRankingError("auth_required" if code in (152, 20006) else "blocked")
     return _record(raw.get("data"))
 
 

@@ -53,9 +53,8 @@
       state.expanded = result.platforms.length ? 0 : -1;
       task.incomplete = result.details_status !== 'complete';
       state.warning = task.incomplete;
-      state.message = task.incomplete ? (result.details_status === 'partial'
-        ? '已读取上榜概览及部分明细，可重新查询未完成的明细。'
-        : '已读取上榜概览；榜单明细暂不可用，可重新查询。')
+      state.message = task.incomplete
+        ? result.details_error.message + '。已保留上榜概览和已读明细。'
         : (result.platforms.length ? '榜单查询已完成。' : '平台暂未返回这首歌的榜单记录。');
     }
     task.succeeded = true;
@@ -231,7 +230,7 @@
               h('span', { class: 'small muted', style: 'text-align:right' }, numbers || '成绩未提供')));
           });
           if (!charts.length) chartList.appendChild(h('div', { class: 'muted small' }, incomplete
-            ? '未读取到该平台的榜单明细，可重新查询。' : '该平台未返回榜单明细。'));
+            ? outcome.details_error.message + '。上榜概览已保留。' : '该平台未返回榜单明细。'));
           details.appendChild(h('div', { style: 'border-top:1px solid var(--border);padding:12px 0' },
             h('div', { class: 'row-card' },
               h('div', { class: 'row-main', style: 'overflow-wrap:anywhere' },

@@ -287,17 +287,19 @@ class MusicRankingPage(BasePage):
         if not data["platforms"] and details_status == "complete":
             self.details_layout.addWidget(_label("该歌曲暂无榜单成就记录，可以选择其他版本查看。", role="muted"))
         for platform in data["platforms"]:
-            self._add_platform(platform, details_status=details_status)
+            self._add_platform(platform, details_status=details_status,
+                               details_error=details_error)
         if data.get("truncated") and not details_error:
             self.details_layout.addWidget(_label("榜单记录较多，本次仅显示已返回的部分记录。", role="muted"))
         self.details_layout.addStretch(1)
         if details_error:
-            self.status_label.setText("已读取上榜概览，明细暂未完整读取，可点击「重试」。")
+            self.status_label.setText(
+                f"{details_error['message']}。已保留上榜概览和已读明细。")
         else:
             self.status_label.setText(f"已完成，当前歌曲的 {len(data['platforms'])} 个平台成就显示在下方。")
         self.on_theme_changed()
 
-    def _add_platform(self, platform, *, details_status="complete"):
+    def _add_platform(self, platform, *, details_status="complete", details_error=None):
         card = ToolSectionCard("平台榜单", icon="chart")
         card.title_label.setTextFormat(Qt.PlainText)
         card.title_label.setText(platform["name"])
@@ -337,9 +339,11 @@ class MusicRankingPage(BasePage):
                 inner.addWidget(_label(" · ".join(meta), role="muted"))
             rows.addWidget(block)
         if not platform["charts"]:
-            rows.addWidget(_label(
-                "明细读取失败，上榜概览已保留，可重新查询。" if details_status != "complete"
-                else "平台已记录上榜，暂未提供具体榜单明细。", role="muted"))
+            message = "平台已记录上榜，暂未提供具体榜单明细。"
+            if details_status != "complete":
+                message = (f"{details_error['message']}。上榜概览已保留。" if details_error
+                           else "明细读取失败，上榜概览已保留，可重新查询。")
+            rows.addWidget(_label(message, role="muted"))
         body.hide()
         card.content_layout.addWidget(body)
         toggle.toggled.connect(lambda checked: self._toggle_platform(card, checked))

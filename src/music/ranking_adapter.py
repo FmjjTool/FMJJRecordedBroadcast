@@ -51,6 +51,7 @@ MAX_PAGE = 100
 _MESSAGES = {
     "invalid_input": "歌曲榜单查询参数无效",
     "auth_required": "平台要求登录，当前查询仅使用公开数据",
+    "auth_expired": "酷狗登录状态已失效，榜单明细暂不可用",
     "rate_limited": "请求过于频繁，请稍后再试",
     "parse_changed": "平台榜单接口结构可能已变化",
     "network_error": "榜单查询网络异常，请稍后重试",
@@ -175,7 +176,9 @@ def _business_response(payload, route, page_size):
         error = int(error)
     except ValueError:
         raise RankingError("parse_changed") from None
-    if error in (20006, 20017, 20018):
+    if error in (20017, 20018):
+        raise RankingError("auth_expired")
+    if error == 20006:
         raise RankingError("auth_required")
     if error == 429:
         raise RankingError("rate_limited")
