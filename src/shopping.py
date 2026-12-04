@@ -1308,59 +1308,15 @@ def _image_filename(prefix: str, number: int, url: str) -> str:
 
 def _download_images(urls: list, folder: Path, prefix: str, log=None,
                      threads: int = 6, *, existing=None) -> list:
-    """下载图片到目录（失败跳过不致命），返回本地路径列表（保持原顺序）。
+    """受控顺序下载并保持原顺序；threads 参数保留给旧调用方。"""
+    from platforms.taobao_media import (MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS,
+        MAX_PRODUCT_BYTES, TaobaoImageDownloader)
 
-    threads>1 时并发下载（httpx.get 每次调用独立连接，线程安全）。
-    """
-    if not urls:
-        return []
-    folder.mkdir(parents=True, exist_ok=True)
-    jobs = []
-    for i, u in enumerate(urls, 1):
-        if not u:
-            continue
-        if u.startswith("//"):
-            u = "https:" + u
-        path = folder / _image_filename(prefix, i, u)
-        cached = (existing or {}).get(u)
-        jobs.append((u, path, Path(cached) if cached else None))
-
-    def _fetch(job):
-        import os
-        from platforms.taobao_media import validate_picture
-        u, path, cached = job
-        candidate = cached if cached is not None else path
-        created = False
-        try:
-            if candidate.exists():
-                validate_picture(candidate, max_bytes=20 * 1024 * 1024, max_pixels=40_000_000)
-                return str(candidate)
-            r = httpx.get(u, timeout=30,
-                          headers={"User-Agent": UA_PC,
-                                   "Referer": "https://item.taobao.com/"})
-            r.raise_for_status()
-            if len(r.content) > 20 * 1024 * 1024:
-                raise ValueError("商品图片超过 20 MB，已停止保存")
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0))
-            created = True
-            with os.fdopen(descriptor, "wb") as stream:
-                stream.write(r.content)
-            validate_picture(path, max_bytes=20 * 1024 * 1024, max_pixels=40_000_000)
-            return str(path)
-        except Exception as e:
-            if created:
-                path.unlink(missing_ok=True)
-            if log:
-                log(f"图片下载失败 {u[-40:]}: {str(e)[:40]}")
-            return None
-
-    if threads > 1 and len(jobs) > 1:
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=threads) as ex:
-            results = list(ex.map(_fetch, jobs))
-    else:
-        results = [_fetch(j) for j in jobs]
-    return [path for path in results if path]
+    folder = Path(folder).absolute()
+    download = TaobaoImageDownloader(folder, checkpoint=lambda: None,
+        max_file_bytes=MAX_IMAGE_BYTES, max_total_bytes=MAX_PRODUCT_BYTES,
+        max_pixels=MAX_IMAGE_PIXELS)
+    return download(urls, folder, prefix, log=log, threads=threads, existing=existing)
 
 
 def _safe_folder_name(s: str, maxlen: int = 40) -> str:
@@ -1392,22 +1348,54 @@ def save_latest_products(products, shop_name: str = "", base_dir=None) -> str:
 
 def download_item_images(detail: TaobaoItemDetail, base_dir, log=None,
                          threads: int = 6, *, downloader=None, output=None) -> TaobaoItemDetail:
-    """下载主图 / SKU 图 / 图文详情长图（图内并发下载）。
+    """下载主图 / SKU 图 / 图文详情长图，共用一件商品的安全预算。
 
     按稳定 ID 复用归档；新目录为首次下载时间_商品标题_ID，图片按类型分层。
-    downloader 可注入同签名的受限下载器；默认沿用桌面下载行为。
+    downloader 可注入同签名的受限下载器；默认顺序下载，threads 保持兼容。
     """
     from toolbox.shopping_archive import inside, item_archive, layout, metadata_path
+    from platforms.taobao_media import (MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS,
+        MAX_PRODUCT_BYTES, MAX_PRODUCT_IMAGES, TaobaoImageDownloader,
+        TaobaoMediaError, cdn_url, picture_urls)
+
+    # Freeze all three categories before the archive or HTTP is opened. A
+    # caller injecting a downloader still cannot bypass the per-item cap.
+    main_urls = picture_urls(detail.main_images)
+    desc_urls = picture_urls(detail.desc_images)
+    sku_urls = []
+    if type(detail.sku_props) not in (list, tuple) or len(detail.sku_props) > MAX_PRODUCT_IMAGES:
+        raise TaobaoMediaError("商品规格图片格式或数量无效，本项已停止")
+    for group in tuple(detail.sku_props):
+        if type(group) is not dict:
+            raise TaobaoMediaError("商品规格图片格式无效，本项已停止")
+        values = group.get("values")
+        if values is None:
+            values = []
+        if type(values) not in (list, tuple) or len(values) > MAX_PRODUCT_IMAGES:
+            raise TaobaoMediaError("商品规格图片格式或数量无效，本项已停止")
+        for value in tuple(values):
+            if type(value) is not dict:
+                raise TaobaoMediaError("商品规格图片格式无效，本项已停止")
+            if value.get("image"):
+                sku_urls.append(cdn_url(value["image"]))
+                if len(main_urls) + len(desc_urls) + len(sku_urls) > MAX_PRODUCT_IMAGES:
+                    raise TaobaoMediaError("每件商品最多处理 120 张图片，本项已停止")
+    if len(main_urls) + len(desc_urls) + len(sku_urls) > MAX_PRODUCT_IMAGES:
+        raise TaobaoMediaError("每件商品最多处理 120 张图片，本项已停止")
 
     if output is not None:
         output.checkpoint()
         if downloader is None:
             output.reject()
+    if downloader is None:
+        downloader = TaobaoImageDownloader(Path(base_dir).absolute(), checkpoint=lambda: None,
+            max_file_bytes=MAX_IMAGE_BYTES, max_total_bytes=MAX_PRODUCT_BYTES,
+            max_pixels=MAX_IMAGE_PIXELS)
     with item_archive(base_dir, detail.item_id, detail.title, preferred=detail.image_dir or None,
                       output=output) as base:
         paths = layout(base)
         if log:
-            log(f"下载图片到 {base} ...")
+            log("正在下载商品图片 ...")
         # Only legacy URLs explicitly paired with an ordinal filename are
         # eligible for reuse; an unrelated old image must never stand in for a
         # new URL. The injected downloader validates all returned local files.
@@ -1415,20 +1403,23 @@ def download_item_images(detail: TaobaoItemDetail, base_dir, log=None,
         try:
             previous = metadata_path(base, "item.json")
             if previous.is_file() and previous.stat().st_size <= 2 * 1024 * 1024:
-                payload = json.loads(previous.read_text(encoding="utf-8"))
+                from toolbox.image_safety import read_image_bytes
+                payload = json.loads(read_image_bytes(previous, 2 * 1024 * 1024).decode("utf-8"))
                 stored = payload.get("data") if payload.get("kind") == "shop_item" else None
                 if isinstance(stored, dict) and str(stored.get("商品ID") or "") == detail.item_id:
                     local = stored.get("本地图片") or {}
                     for key, prefix in (("主图", "主图"), ("图文详情", "详情")):
                         urls, candidates = stored.get(key) or [], local.get(key) or []
-                        if not isinstance(urls, list) or not isinstance(candidates, list):
+                        if (not isinstance(urls, list) or not isinstance(candidates, list)
+                                or len(urls) > MAX_PRODUCT_IMAGES or len(candidates) > MAX_PRODUCT_IMAGES):
                             continue
                         for number, url in enumerate(urls, 1):
                             if not isinstance(url, str):
                                 continue
-                            normalized = "https:" + url if url.startswith("//") else url
+                            normalized = cdn_url(url)
                             names = {f"{prefix}{number:02d}{_img_ext(url)}",
-                                     _image_filename(prefix, number, normalized)}
+                                     _image_filename(prefix, number, normalized),
+                                     _image_filename(prefix, number, url)}
                             for raw in candidates:
                                 if isinstance(raw, str) and Path(raw).name in names:
                                     candidate = inside(Path(raw), base)
@@ -1437,7 +1428,7 @@ def download_item_images(detail: TaobaoItemDetail, base_dir, log=None,
                                         break
         except (OSError, ValueError, TypeError, AttributeError):
             legacy = {}
-        download = _download_images if downloader is None else downloader
+        download = downloader
 
         def images(urls, folder, prefix):
             options = {"log": log, "threads": threads}
@@ -1445,11 +1436,9 @@ def download_item_images(detail: TaobaoItemDetail, base_dir, log=None,
                 options["existing"] = legacy
             return download(urls, folder, prefix, **options)
 
-        detail.local_main = images(detail.main_images, paths["main"], "主图")
-        sku_urls = [v["image"] for grp in detail.sku_props
-                    for v in grp.get("values") or [] if v.get("image")]
+        detail.local_main = images(main_urls, paths["main"], "主图")
         detail.local_sku = images(sku_urls, paths["sku"], "规格")
-        detail.local_desc = images(detail.desc_images, paths["desc"], "详情")
+        detail.local_desc = images(desc_urls, paths["desc"], "详情")
         detail.image_dir = str(base)
         # The engine remains the sole owner of this schema-1 primary sidecar.
         try:
@@ -1459,11 +1448,11 @@ def download_item_images(detail: TaobaoItemDetail, base_dir, log=None,
                 atomic_write_json(paths["info"] / "item.json", data)
             else:
                 output.atomic_json(paths["info"] / "item.json", data)
-        except Exception as e:
+        except Exception:
             if output is not None:
                 output.reject()
             if log:
-                log(f"商品数据保存失败: {str(e)[:60]}")
+                log("商品数据保存失败，请检查导出目录后重试")
     if log:
         log(f"图片下载完成：主图 {len(detail.local_main)} / 规格 "
             f"{len(detail.local_sku)} / 详情 {len(detail.local_desc)}")
