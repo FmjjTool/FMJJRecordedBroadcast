@@ -558,17 +558,8 @@ class PlatformPane(QWidget):
         self.win.schedule_save()
 
     def _on_record_state(self, anchor, active):
-        if (active and self.manager.settings.get("render_danmaku")
-                and LR.supports_danmaku(anchor.platform)):
-            from gui_qt.danmaku_overlay import DanmakuOverlay
-            overlay = self.overlays.get(anchor.key)
-            if overlay is None:
-                overlay = DanmakuOverlay(anchor.name or anchor.room, self.win, platform=anchor.platform)
-                self.overlays[anchor.key] = overlay
-            overlay.reset_session(anchor.platform)
-            overlay.set_active(True)
-            overlay.show()
-        elif anchor.key in self.overlays:
+        # 渲染窗口由弹幕姬中的手动入口打开，录制状态只负责收尾。
+        if not active and anchor.key in self.overlays:
             self.overlays[anchor.key].set_active(False)
             self.overlays[anchor.key].hide()
 
@@ -1470,9 +1461,6 @@ class RecordSettingsDialog(QDialog):
         self.ck_danmaku = QCheckBox("同时录制弹幕（B站 XML / 抖音 JSONL，与视频同名）")
         self.ck_danmaku.setChecked(bool(s.get("save_danmaku")))
         gl.addWidget(self.ck_danmaku)
-        self.ck_render = QCheckBox("开始录制时自动启动弹幕渲染（透明窗口，复用同一弹幕连接）")
-        self.ck_render.setChecked(bool(s.get("render_danmaku", True)))
-        gl.addWidget(self.ck_render)
         self.ck_cover = QCheckBox("保存直播封面（录制开始时存到该主播目录）")
         self.ck_cover.setChecked(bool(s.get("save_cover", True)))
         gl.addWidget(self.ck_cover)
@@ -1521,7 +1509,6 @@ class RecordSettingsDialog(QDialog):
             "max_retry": self.sp_max_retry.value(),
             "title_filter": self.ed_title_filter.text().strip(),
             "save_danmaku": self.ck_danmaku.isChecked(),
-            "render_danmaku": self.ck_render.isChecked(),
             "save_cover": self.ck_cover.isChecked(),
             "online_threshold": self.sp_online.value(),
         })
