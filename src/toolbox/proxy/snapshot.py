@@ -1,10 +1,11 @@
-"""Windows-owned immutable runtime snapshots; never opens historical stores.
+"""Windows-owned immutable snapshots and bounded future-owned crash recovery.
 
-Owner/schema: this module, runtime-<random>.yaml, schema is provider's validated
-runtime subset. Derived, excluded from backup. Only current-process registered
-snapshots are readable for launch/control and eligible for identity-bound cleanup.
-Normal stop/failure cleanup is explicit; abrupt owner termination can leave a
-private file. This is not crash erasure or isolation from the same Windows user.
+Owner: this module; schema-1 derived namespace/receipts via snapshot_ledger.
+Only current-process registered snapshots are readable for launch/control.
+Recovery deletes only future-owned, identity-proven objects with no live owner
+or reader. Historical root runtimes remain untouched and block new admission.
+Incomplete bootstrap/identity records fail closed. No same-user isolation or
+power-loss durability claim; no implicit journal compaction.
 """
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ import secrets
 import sys
 import threading
 
-from . import launch_guard, settings, storage
+from . import launch_guard, settings, snapshot_ledger, snapshot_native, storage
 
 _LIMIT = 8 * 1024 * 1024
 _MAX_DIRECTORY_ENTRIES = 4096
@@ -27,6 +28,7 @@ _CLEANUP = "代理运行快照清理状态未确认，已阻止新的启动，�
 _owned = {}
 _lock = threading.RLock()
 _blocked = False
+_uncertain_leases = []
 
 
 class SnapshotError(RuntimeError):
@@ -210,7 +212,7 @@ class _Native:
 
 
 class _Snapshot:
-    def __init__(self, path, data):
+    def __init__(self, path, data, *, receipt=None, slot=None, lease=None):
         self.native = _Native()
         self.path, self.size = path, len(data)
         self.digest = hashlib.sha256(data).digest()
@@ -219,8 +221,9 @@ class _Snapshot:
         self.writer = False
         self.created = False
         self.failed = False
+        self.receipt, self.slot, self.lease = receipt, slot, lease
 
-    def write(self, data):
+    def write(self, data, identify=None):
         n = self.native
         if n.k.GetDriveTypeW(self.path.anchor) != 3:
             raise SnapshotError()
@@ -237,13 +240,18 @@ class _Snapshot:
             # Retain this same handle from CREATE_NEW through the full session.
             # No close/reopen gap in which a writable mapping could be planted.
             # Go's normal reader shares READ|WRITE; DELETE access is not held.
-            self.handle = n.open(self.path, 0xc0020000, 1, new=True, attributes=ctypes.byref(attributes))
+            if self.receipt is None:
+                raise SnapshotError()
+            self.handle = snapshot_native.create(n, self.path, self.receipt)
             self.created = True
             self.writer = True
         finally:
             n.free(descriptor)
         self.identity, _ = n.info(self.handle, self.path)
         n.security(self.handle)  # No plaintext until the actual file ACL is verified.
+        if identify is None:
+            raise SnapshotError()
+        identify(self.identity)  # Durable identity precedes the first payload byte.
         buffer = ctypes.create_string_buffer(data, len(data))
         try:
             offset = 0
@@ -261,22 +269,25 @@ class _Snapshot:
         self.writer = False
         self.verify()
 
-    def verify(self):
-        if self.failed or self.writer or self.handle is None:
+    def verify(self, *, handle=None):
+        handle = self.handle if handle is None else handle
+        if self.failed or self.writer or handle is None:
             raise SnapshotError()
         n = self.native
-        identity, size = n.info(self.handle, self.path)
+        identity, size = n.info(handle, self.path)
         if identity != self.identity or size != self.size:
             raise SnapshotError()
-        n.security(self.handle)
-        if not n.k.SetFilePointerEx(self.handle, 0, None, 0):
+        n.security(handle)
+        if snapshot_native.encode(snapshot_native.receipt(n, handle)) != snapshot_native.encode(self.receipt):
+            raise SnapshotError()
+        if not n.k.SetFilePointerEx(handle, 0, None, 0):
             raise SnapshotError()
         buffer = ctypes.create_string_buffer(262144)
         digest, total = hashlib.sha256(), 0
         try:
             while True:
                 done = w.DWORD()
-                if not n.k.ReadFile(self.handle, buffer, len(buffer), ctypes.byref(done), None):
+                if not n.k.ReadFile(handle, buffer, len(buffer), ctypes.byref(done), None):
                     raise SnapshotError()
                 if done.value > len(buffer) or total + done.value > self.size:
                     raise SnapshotError()
@@ -303,12 +314,13 @@ class _Snapshot:
                     # Never unlink a name after unlocking it. Reopen without
                     # following reparse points, check the original file ID and
                     # exact private ACL, then mark that handle for deletion.
-                    deletion = n.open(self.path, 0x30080, 0)
+                    deletion = n.open(self.path, 0x80030000, 0)
                     try:
                         identity, _ = n.info(deletion, self.path)
                         if identity != self.identity:
                             raise SnapshotError()
                         n.security(deletion)
+                        self.verify(handle=deletion)
                         n.delete(deletion)
                     finally:
                         n.close(deletion)
@@ -397,29 +409,43 @@ def create(data: bytes) -> Path:
         if (sys.platform != "win32" or type(data) is not bytes
                 or not 0 < len(data) <= _LIMIT or len(_owned) >= 4):
             raise SnapshotError()
-        item = None
+        item, lease = None, None
         try:
             root = storage.checked(settings.proxy_dir(), directory=True)
             root.mkdir(parents=True, exist_ok=True)
             with _directory_gate(root):
                 _check_runtime_inventory(root)
-                path = launch_guard.local_path(str(root / f"runtime-{secrets.token_hex(16)}.yaml"))
-                item = _Snapshot(path, data)
-                item.write(data)
-                _owned[str(path)] = item
-                return path
+                with snapshot_ledger.Store(root, _Native(), create=True) as ledger:
+                    ledger.recover()
+                    slot, state, lease = ledger.claim(len(data), hashlib.sha256(data).hexdigest())
+                    path = launch_guard.local_path(str(ledger.path / (state["generation"] + ".yaml")))
+                    item = _Snapshot(path, data, receipt=ledger.tag("payload", slot, state["generation"]), slot=slot, lease=lease)
+                    lease = None
+
+                    def identify(identity):
+                        ledger.append(slot, {**state, "phase": "identified", "identity": list(identity)})
+
+                    item.write(data, identify)
+                    identified = ledger.current(slot, state["generation"], item.identity)
+                    ledger.append(slot, {**identified, "phase": "ready"})
+                    _owned[str(path)] = item
+                    return path
         except BaseException as exc:
-            if item is not None:
-                try:
-                    item.close()
-                    _owned.pop(str(item.path), None)
-                except Exception:
-                    _blocked = True
+            if item is not None or lease is not None:
+                # Preserve every uncertain reservation and native ownership
+                # handle. A fresh process may reconcile only proven new IDs.
+                _blocked = True
+                if item is not None:
                     _owned[str(item.path)] = item
-                    raise SnapshotError(_CLEANUP, cleanup_incomplete=True) from None
+                if lease is not None:
+                    _uncertain_leases.append(lease)
+                raise SnapshotError(_CLEANUP, cleanup_incomplete=True) from None
             if not isinstance(exc, Exception):
                 raise
             if getattr(exc, "cleanup_incomplete", False):
+                _blocked = True
+                raise SnapshotError(_CLEANUP, cleanup_incomplete=True) from None
+            if isinstance(exc, (snapshot_ledger.LedgerError, snapshot_native.ReceiptError)):
                 _blocked = True
                 raise SnapshotError(_CLEANUP, cleanup_incomplete=True) from None
             raise SnapshotError() from None
@@ -448,8 +474,51 @@ def release(path) -> None:
             item = _owned.get(str(path))
             if item is None:
                 raise SnapshotError()
-            item.close()
-            del _owned[str(path)]
+            if _blocked:
+                raise SnapshotError()
+            root = storage.checked(settings.proxy_dir(), directory=True)
+            with _directory_gate(root):
+                _check_runtime_inventory(root)
+                with snapshot_ledger.Store(root, _Native()) as ledger:
+                    if not ledger.present or item.lease is None:
+                        raise SnapshotError()
+                    state = ledger.current(item.slot, item.receipt["generation"], item.identity)
+                    if state["phase"] != "ready":
+                        raise SnapshotError()
+                    item.verify()
+                    ledger.append(item.slot, {**state, "phase": "retiring", "complete": True})
+                    item.close()
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise SnapshotError()
+                    ledger.append(item.slot, {"phase": "free"})
+                    item.native.close(item.lease)
+                    item.lease = None
+                    del _owned[str(path)]
+        except Exception:
+            _blocked = True
+            raise SnapshotError(_CLEANUP, cleanup_incomplete=True) from None
+
+
+def recover_owned() -> int:
+    """Reconcile only complete, identity-proven future-owned generations."""
+    global _blocked
+    with _lock:
+        try:
+            if _blocked:
+                raise SnapshotError()
+            root = storage.checked(settings.proxy_dir(), directory=True)
+            try:
+                root.lstat()
+            except FileNotFoundError:
+                return 0
+            with _directory_gate(root):
+                _check_runtime_inventory(root)
+                with snapshot_ledger.Store(root, _Native()) as ledger:
+                    return ledger.recover() if ledger.present else 0
         except Exception:
             _blocked = True
             raise SnapshotError(_CLEANUP, cleanup_incomplete=True) from None

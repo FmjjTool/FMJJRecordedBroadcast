@@ -25,6 +25,10 @@ from . import environ, install, network, process, provider, settings, snapshot
 class ProxyError(RuntimeError):
     """代理相关失败：message 可直接显示给用户。"""
 
+    def __init__(self, message):
+        super().__init__(message)
+        self.__suppress_context__ = True
+
 
 def port_free(port: int, host: str = "127.0.0.1") -> bool:
     if type(port) is not int or not 1024 <= port <= 65535 or host != "127.0.0.1":
@@ -50,6 +54,9 @@ class MihomoCore:
         self._reload_pending = False
         self._runtime: Path | None = None
         self._runtimes: list[Path] = []
+        self._applied_revision: str | None = None
+        self._apply_receipt = {"committed_revision": None, "applied_revision": None,
+                               "apply_state": "not_running", "cleanup_state": "known_complete"}
 
     # ---------- 内核文件 ----------
 
@@ -109,6 +116,7 @@ class MihomoCore:
             "group": self._group,
             "proxy_url": environ.url(),
             "cleanup_incomplete": self._uncertain or self._reload_pending,
+            "configuration_apply": dict(self._apply_receipt),
         }
 
     # ---------- 本地控制接口 ----------
@@ -227,28 +235,67 @@ class MihomoCore:
     def set_mode(self, mode: str) -> None:
         if mode not in settings.MODES:
             raise ProxyError("未知的代理模式")
-        self._api("PATCH", "/configs", body={"mode": mode})
+        with self._lock:
+            cfg = settings.load()
+            if cfg["mode"] != mode:
+                raise ProxyError("代理模式已由另一操作更新，请重新读取后重试")
+            try:
+                self._api("PATCH", "/configs", body={"mode": mode})
+            except BaseException:
+                self._reload_pending = True
+                self._apply_receipt = {"committed_revision": cfg["_revision"], "applied_revision": None,
+                                       "apply_state": "unknown", "cleanup_state": "known_complete"}
+                raise
+            # A mode-only PATCH does not prove this revision's provider or ports.
+            self._applied_revision = None
+            self._apply_receipt = {"committed_revision": cfg["_revision"], "applied_revision": None,
+                                   "apply_state": "partial", "cleanup_state": "known_complete",
+                                   "acceptance": "controller_mode_patch"}
 
-    def reload(self) -> None:
+    def reload(self, *, expected_revision=None) -> dict:
         with self._lock:
             if self._uncertain or self._reload_pending or not self.is_running() or self._cfg is None:
                 raise ProxyError("本程序没有正在运行的受控代理，请先启动内核")
             cfg = settings.load()
+            if expected_revision is not None and cfg["_revision"] != expected_revision:
+                raise ProxyError("代理配置已由另一操作更新，请重新读取后重试")
+            receipt = {"committed_revision": cfg["_revision"], "applied_revision": self._applied_revision,
+                       "apply_state": "failed_before_send", "cleanup_state": "known_complete"}
+            self._apply_receipt = receipt
+            session_differs = any(cfg[key] != self._cfg[key] for key in ("api_port", "mixed_port"))
             for key in ("api_port", "mixed_port", "secret"):
                 cfg[key] = self._cfg[key]
-            path, group = self._build_runtime(cfg)
+            try:
+                path, group = self._build_runtime(cfg)
+            except BaseException:
+                receipt["cleanup_state"] = "blocked_unknown" if self._uncertain else "known_complete"
+                raise
+            lease = self._proc
             try:
                 self._api("PUT", "/configs", body={"force": True, "path": str(path)},
                           params={"force": "true"})
+                if self._proc is not lease or not self.is_running():
+                    raise ProxyError("代理重载回执与当前进程状态不一致，请先停止本程序代理")
             except BaseException:
                 # The controller may have applied a request whose response was
                 # lost. Retain both private snapshots until this tree stops.
                 self._reload_pending = True
+                receipt.update(apply_state="unknown", applied_revision=None)
                 raise
             previous, self._runtime = self._runtime, path
             self._group = group
+            self._applied_revision = None if session_differs else cfg["_revision"]
+            receipt.update(apply_state="partial" if session_differs else "applied",
+                           applied_revision=self._applied_revision, accepted_revision=cfg["_revision"],
+                           acceptance="controller_config_put",
+                           session_ports={key: cfg[key] for key in ("api_port", "mixed_port")})
             if previous is not None:
-                self._release_runtime(previous)
+                try:
+                    self._release_runtime(previous)
+                except BaseException:
+                    receipt["cleanup_state"] = "blocked_unknown"
+                    raise
+            return dict(receipt)
 
     def check_exit(self, timeout: float = 10.0) -> str:
         """通过本程序代理访问出口 IP，验证链路真的通了。"""
@@ -319,6 +366,10 @@ class MihomoCore:
                     continue
                 try:
                     threading.Thread(target=self._watch, args=(proc,), name="proxy-owned", daemon=True).start()
+                    self._applied_revision = cfg["_revision"]
+                    self._apply_receipt = {"committed_revision": cfg["_revision"],
+                        "applied_revision": self._applied_revision, "apply_state": "applied",
+                        "cleanup_state": "known_complete", "acceptance": "owned_launch_ready"}
                     return self.status()
                 except Exception:
                     self._cleanup_process()
@@ -365,6 +416,9 @@ class MihomoCore:
         self._group = ""
         self._runtime = None
         self._reload_pending = False
+        self._applied_revision = None
+        self._apply_receipt = {"committed_revision": None, "applied_revision": None,
+                               "apply_state": "not_running", "cleanup_state": "known_complete"}
         self._close_log()
 
     def _build_runtime(self, cfg):

@@ -22,6 +22,7 @@ from gui_qt.row_widgets import ToggleSwitch
 from gui_qt.toolbox_common import ElidedLabel, ToolSectionCard
 from toolbox.proxy import core as proxy_core
 from toolbox.proxy import environ, provider, settings
+from toolbox.proxy.configuration import ConfigurationError, commit_receipt
 from toolbox.proxy.core import ProxyError, port_free
 
 
@@ -137,9 +138,9 @@ class ProxyPage(BasePage):
         file_row.setSpacing(8)
         self.provider_path = ElidedLabel("未导入本地配置", role="caption")
         file_row.addWidget(self.provider_path, 1)
-        import_btn = QPushButton("导入 YAML")
-        import_btn.clicked.connect(self._import_yaml)
-        file_row.addWidget(import_btn)
+        self.import_btn = QPushButton("导入 YAML")
+        self.import_btn.clicked.connect(self._import_yaml)
+        file_row.addWidget(self.import_btn)
         layout.addLayout(file_row)
 
         url_row = QHBoxLayout()
@@ -148,9 +149,9 @@ class ProxyPage(BasePage):
         self.sub_entry.setEchoMode(QLineEdit.Password)
         self.sub_entry.setPlaceholderText("订阅链接（https://…），留空表示使用本地配置")
         url_row.addWidget(self.sub_entry, 1)
-        sub_btn = QPushButton("导入订阅")
-        sub_btn.clicked.connect(self._apply_subscription)
-        url_row.addWidget(sub_btn)
+        self.sub_btn = QPushButton("导入订阅")
+        self.sub_btn.clicked.connect(self._apply_subscription)
+        url_row.addWidget(self.sub_btn)
         layout.addLayout(url_row)
 
         self.provider_state = QLabel("")
@@ -336,10 +337,14 @@ class ProxyPage(BasePage):
                        "success" if environ.is_enabled() else "muted")
         self.proxy_switch.set_state(environ.is_enabled())
         self.proxy_switch.setEnabled(not cleanup_incomplete and not self._busy and not self._settings_error)
-        self.delay_btn.setEnabled(running and not self._busy)
-        self.fast_btn.setEnabled(running and not self._busy)
-        self.node_combo.setEnabled(running and not self._busy)
-        self.mode_combo.setEnabled(running and not self._busy and not self._settings_error)
+        can_change = not cleanup_incomplete and not self._busy and not self._settings_error
+        self.import_btn.setEnabled(can_change)
+        self.sub_btn.setEnabled(can_change)
+        self.sub_entry.setEnabled(can_change)
+        self.delay_btn.setEnabled(running and can_change)
+        self.fast_btn.setEnabled(running and can_change)
+        self.node_combo.setEnabled(running and can_change)
+        self.mode_combo.setEnabled(running and can_change)
         self._refresh_ports_enabled()
 
     def _refresh_ports_enabled(self):
@@ -355,9 +360,6 @@ class ProxyPage(BasePage):
             self.provider_path.setText("当前使用订阅链接")
         else:
             self.provider_path.setText(info.get("path") or "未导入本地配置")
-            # A successful local summary already identifies the active kind.
-            if info["ready"]:
-                self.sub_entry.clear()
         self._hint(self.provider_state, info["text"],
                    "success" if info["ready"] else
                    "danger" if self._settings_error or info.get("path") else "muted")
@@ -461,6 +463,105 @@ class ProxyPage(BasePage):
         self._refresh_all()
         self.app.toast("已校验受控目录内的固定版本内核", "success")
 
+    @staticmethod
+    def _configuration_failure(exc):
+        # Interpret the owner's receipt; never render an underlying exception,
+        # source path, subscription URL or settings dictionary.
+        if isinstance(exc, ConfigurationError):
+            return {"commit_state": exc.commit_state,
+                    "committed_revision": exc.committed_revision,
+                    "apply_state": "not_requested",
+                    "cleanup_state": "blocked_unknown" if exc.cleanup_incomplete else "known_complete"}
+        if isinstance(exc, provider.ProviderError):
+            return {"commit_state": "not_committed", "apply_state": "not_requested",
+                    "cleanup_state": "known_complete"}
+        return {"commit_state": "unknown", "apply_state": "unknown",
+                "cleanup_state": "blocked_unknown"}
+
+    @staticmethod
+    def _change_configuration(save, apply):
+        """One save, then one request bound to its returned revision."""
+        try:
+            result = save()
+        except Exception as exc:
+            return ProxyPage._configuration_failure(exc)
+        if (type(result) is not dict or result.get("commit_state") != "committed"
+                or type(result.get("committed_revision")) is not str
+                or len(result["committed_revision"]) != 32
+                or any(c not in "0123456789abcdef" for c in result["committed_revision"])
+                or result.get("cleanup_state") != "known_complete"):
+            return ProxyPage._configuration_failure(None)
+        result = dict(result)
+        revision = result["committed_revision"]
+        try:
+            if not proxy_core.is_running():
+                return result
+            applied = apply(revision)
+        except Exception:
+            # A lost controller response is not a failed disk save. Do not
+            # replay either operation. Only consume a status for this revision.
+            applied = None
+            try:
+                status = proxy_core.status().get("configuration_apply")
+                if type(status) is dict and status.get("committed_revision") == revision:
+                    applied = status
+            except Exception:
+                pass
+        if (type(applied) is not dict or applied.get("committed_revision") != revision
+                or applied.get("apply_state") not in {"applied", "partial", "failed_before_send", "unknown"}
+                or applied.get("cleanup_state") not in {"known_complete", "blocked_unknown"}
+                or applied.get("apply_state") == "applied" and applied.get("applied_revision") != revision):
+            result.update(apply_state="unknown", applied_revision=None)
+            return result
+        for key in ("apply_state", "applied_revision", "cleanup_state", "acceptance"):
+            if key in applied:
+                result[key] = applied[key]
+        return result
+
+    @staticmethod
+    def _configuration_feedback(result, subject):
+        if type(result) is not dict:
+            result = {}
+        state = result.get("commit_state")
+        cleanup = result.get("cleanup_state")
+        if state == "committed":
+            if cleanup != "known_complete":
+                return f"{subject}已保存，收尾状态待核对，已暂停后续操作", "warning"
+            applied = result.get("apply_state")
+            if applied == "applied":
+                return f"{subject}已保存，当前内核已接收配置", "success"
+            if applied == "partial":
+                if result.get("acceptance") == "controller_mode_patch":
+                    return f"{subject}已保存，当前内核已接收模式变更", "success"
+                return f"{subject}已保存，当前内核已接收配置；端口将在下次启动时生效", "warning"
+            if applied == "not_requested":
+                return f"{subject}已保存，下次启动内核时验证并加载", "success"
+            if applied == "failed_before_send":
+                return f"{subject}已保存，本次尚未发送到内核，请先核对代理状态", "warning"
+            return f"{subject}已保存，当前内核是否接收待核对，请勿重复提交", "warning"
+        if state == "conflict" and cleanup == "known_complete":
+            return f"{subject}未保存，配置已由另一操作更新，请刷新后重试", "warning"
+        if state == "not_committed" and cleanup == "known_complete":
+            return f"{subject}未保存，内容校验或保存未完成，请检查后重试", "error"
+        return f"{subject}保存结果待核对，已暂停后续操作，请勿重复提交", "warning"
+
+    def _provider_change_done(self, result, err, *, subject):
+        if err:
+            result = self._configuration_failure(err)
+        message, tone = self._configuration_feedback(result, subject)
+        confirmed = type(result) is dict and result.get("commit_state") == "committed"
+        if (type(result) is not dict or result.get("commit_state") == "unknown"
+                or result.get("cleanup_state") != "known_complete"):
+            self._settings_error = message
+        self._set_busy(False)
+        if confirmed and not self._settings_error:
+            self._refresh_provider()
+            if result.get("apply_state") in {"not_requested", "applied", "partial"}:
+                self.sub_entry.clear()
+        self._hint(self.provider_state, message, "danger" if tone == "error" else tone)
+        if confirmed and result.get("apply_state") in {"applied", "partial"} and not self._settings_error:
+            QTimer.singleShot(1200, self._load_nodes)
+
     def _save_ports(self):
         mixed = int(self.mixed_spin.value())
         api = int(self.api_spin.value())
@@ -472,11 +573,16 @@ class ProxyPage(BasePage):
             return
         try:
             settings.update(mixed_port=mixed, api_port=api)
-        except settings.storage.StorageError as exc:
-            self.app.toast(str(exc), "error")
+        except Exception as exc:
+            result = self._configuration_failure(exc)
+            message, tone = self._configuration_feedback(result, "端口")
+            if result.get("commit_state") == "unknown" or result.get("cleanup_state") != "known_complete":
+                self._settings_error = message
+                self._refresh_status()
+            self.app.toast(message, tone)
             return
         self._refresh_all()
-        self.app.toast("端口已保存", "success")
+        self.app.toast("端口已保存，下次启动内核时生效", "success")
 
     def _import_yaml(self):
         if self._busy:
@@ -488,24 +594,12 @@ class ProxyPage(BasePage):
         self._set_busy(True)
 
         def work():
-            cfg = settings.load()
-            info = provider.import_local(path, cfg)
-            if proxy_core.is_running():
-                proxy_core.reload()
-            return info
+            return self._change_configuration(
+                lambda: provider.import_local(path),
+                lambda revision: proxy_core.reload(expected_revision=revision))
 
         def done(result, err):
-            self._set_busy(False)
-            if err:
-                self._hint(self.provider_state, f"导入失败：{err}", "danger")
-                self.app.toast(f"导入提供商失败：{err}", "error")
-                return
-            self.sub_entry.clear()
-            self._refresh_provider()
-            self.app.toast(
-                f"提供商已导入：{result.get('nodes', 0)} 个节点", "success")
-            if proxy_core.is_running():
-                QTimer.singleShot(1200, self._load_nodes)
+            self._provider_change_done(result, err, subject="提供商")
 
         run_bg(work, done)
 
@@ -519,23 +613,12 @@ class ProxyPage(BasePage):
         self._set_busy(True)
 
         def work():
-            cfg = settings.load()
-            provider.set_subscription(url, cfg)
-            if proxy_core.is_running():
-                proxy_core.reload()
-            return True
+            return self._change_configuration(
+                lambda: provider.set_subscription(url),
+                lambda revision: proxy_core.reload(expected_revision=revision))
 
-        def done(_result, err):
-            self._set_busy(False)
-            if err:
-                self._hint(self.provider_state, f"订阅导入失败：{err}", "danger")
-                self.app.toast(f"订阅导入失败：{err}", "error")
-                return
-            self._refresh_provider()
-            self.sub_entry.clear()
-            self.app.toast("订阅已保存，启动或重新加载时验证内容", "success")
-            if proxy_core.is_running():
-                QTimer.singleShot(1800, self._load_nodes)
+        def done(result, err):
+            self._provider_change_done(result, err, subject="订阅")
 
         run_bg(work, done)
 

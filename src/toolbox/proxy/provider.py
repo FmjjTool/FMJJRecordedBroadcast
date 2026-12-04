@@ -15,7 +15,7 @@ from pathlib import Path
 
 import yaml
 
-from . import network, settings, snapshot, storage, vault
+from . import configuration, network, settings, snapshot, storage, vault
 
 _MAX_BYTES = 8 * 1024 * 1024
 _MAX_NODES = 256
@@ -37,6 +37,10 @@ _OPTIONS = {"ws-opts": {"path", "headers", "max-early-data", "early-data-header-
 
 class ProviderError(RuntimeError):
     """提供商不可用：文案直接面向用户，不含凭据与内部路径。"""
+
+    def __init__(self, message):
+        super().__init__(message)
+        self.__suppress_context__ = True
 
 
 def _name(value):
@@ -174,11 +178,13 @@ def _load_yaml(path: Path) -> dict:
         raise ProviderError("配置文件无法安全读取，请重新选择文件") from None
 
 
-def _load_provider() -> dict:
-    """Read the existing primary store only as a current-user DPAPI envelope."""
+def _load_provider(bundle=None) -> dict:
+    """Decode the member already captured with its committed settings revision."""
     try:
-        raw = storage.read(settings.provider_path(), vault.sealed_limit("provider"))
-        return _parse(vault.unseal(raw, "provider"))
+        bundle = configuration.read_bundle() if bundle is None else bundle
+        if bundle.provider is None:
+            raise ProviderError("还没有导入本地配置，请重新选择 YAML 文件")
+        return _parse(vault.unseal(bundle.provider, "provider"))
     except (storage.StorageError, vault.VaultError) as exc:
         raise ProviderError(str(exc)) from None
     except FileNotFoundError:
@@ -237,11 +243,8 @@ def _subscription_config(cfg: dict) -> tuple[dict, str]:
     return data, _selector_group(data)
 
 
-def _local_config(cfg: dict) -> tuple[dict, str]:
-    path = settings.provider_path()
-    if not path.is_file():
-        raise ProviderError("还没有导入提供商配置：请选择本地 YAML 或填写订阅链接")
-    data = _load_provider()
+def _local_config(cfg: dict, bundle) -> tuple[dict, str]:
+    data = _load_provider(bundle)
     info = analyze(data)
     if not info["has_nodes"]:
         raise ProviderError("配置里没有可用节点（proxies / proxy-providers 都为空）")
@@ -250,7 +253,19 @@ def _local_config(cfg: dict) -> tuple[dict, str]:
 
 def build_runtime(cfg: dict | None = None) -> tuple[Path, str]:
     """Create a private immutable snapshot; owner must snapshot.release(path)."""
-    cfg = dict(settings.load() if cfg is None else cfg)
+    supplied = cfg
+    try:
+        if supplied is not None and (type(supplied) is not dict or not supplied.get("_revision")):
+            raise ProviderError("运行配置必须携带读取时的版本，请重新读取后重试")
+        bundle = configuration.read_bundle(expected_revision=None if supplied is None else supplied["_revision"])
+    except storage.StorageError as exc:
+        raise ProviderError(str(exc)) from None
+    cfg = dict(bundle.settings)
+    if supplied is not None:
+        # Only the owned process's session identity/listeners may override this
+        # captured bundle. Provider/mode always come from the committed record.
+        for key in ("api_port", "mixed_port", "secret"):
+            cfg[key] = supplied[key]
     if (cfg.get("mode") not in settings.MODES or type(cfg.get("mixed_port")) is not int
             or type(cfg.get("api_port")) is not int
             or not 1024 <= cfg["mixed_port"] <= 65535 or not 1024 <= cfg["api_port"] <= 65535
@@ -260,7 +275,7 @@ def build_runtime(cfg: dict | None = None) -> tuple[Path, str]:
     if str(cfg.get("provider_kind")) == "url":
         data, group = _subscription_config(cfg)
     else:
-        data, group = _local_config(cfg)
+        data, group = _local_config(cfg, bundle)
     if not data["rules"]:
         data["rules"] = [f"MATCH,{group}"]
 
@@ -305,11 +320,11 @@ def build_runtime(cfg: dict | None = None) -> tuple[Path, str]:
     return path, group
 
 
-def import_local(source: str | Path, cfg: dict | None = None) -> dict:
-    """Validate selected YAML, then encrypt the existing provider primary store.
+def import_local(source: str | Path, cfg: dict | None = None, *, expected_revision=None) -> dict:
+    """Validate/seal before atomically publishing one immutable member reference.
 
-    Owner: this module; envelope v1, no secondary node store or automatic legacy
-    migration. The selected source stays untouched; runtime is derived plaintext.
+    cfg is a legacy caller hint, never a whole-object write. Explicit CAS uses
+    expected_revision. The selected source and the legacy provider stay untouched.
     """
     src = Path(source)
     if src.suffix.lower() not in (".yaml", ".yml", ".txt"):
@@ -324,33 +339,33 @@ def import_local(source: str | Path, cfg: dict | None = None) -> dict:
     info = analyze(data)
     if not info["has_nodes"]:
         raise ProviderError("配置里没有可用节点（proxies / proxy-providers 都为空）")
-    cfg = dict(settings.load() if cfg is None else cfg)
-    target = settings.provider_path()
     try:
         sealed = vault.seal(yaml.safe_dump(data, allow_unicode=True, sort_keys=False).encode("utf-8"), "provider")
-        storage.write(target, sealed, vault.sealed_limit("provider"))
-    except (storage.StorageError, vault.VaultError):
-        raise ProviderError("提供商配置无法安全保存，原文件保持不变") from None
-    cfg.update({"provider_kind": "file", "provider_url": ""})
-    settings.save(cfg)
+    except vault.VaultError:
+        raise ProviderError("提供商配置无法安全加密，未提交配置") from None
+    committed = configuration.commit_provider({"provider_kind": "file", "provider_url": ""},
+                                               sealed=sealed, expected_revision=expected_revision)
+    info.update(configuration.commit_receipt(committed))
     return info
 
 
-def set_subscription(url: str, cfg: dict | None = None) -> dict:
+def set_subscription(url: str, cfg: dict | None = None, *, expected_revision=None) -> dict:
     try:
         url = network.https_url(url)
     except network.NetworkError as exc:
         raise ProviderError(str(exc)) from None
-    cfg = dict(settings.load() if cfg is None else cfg)
-    cfg.update({"provider_kind": "url", "provider_url": url})
-    settings.save(cfg)
-    return {"kind": "url", "ready": True}
+    committed = configuration.commit_provider({"provider_kind": "url", "provider_url": url},
+                                               expected_revision=expected_revision)
+    return {"kind": "url", "ready": True, **configuration.commit_receipt(committed)}
 
 
 def summary(cfg: dict | None = None) -> dict:
     """页面顶部的提供商概要；失败只返回可读状态，不抛给 UI。"""
     try:
-        cfg = cfg or settings.load()
+        if cfg is not None and not cfg.get("_revision"):
+            raise storage.StorageError("配置版本缺失，请重新读取")
+        bundle = configuration.read_bundle(expected_revision=None if cfg is None else cfg["_revision"])
+        cfg = bundle.settings
     except storage.StorageError as exc:
         return {"kind": "file", "ready": False, "path": "", "text": str(exc)}
     kind = str(cfg.get("provider_kind") or "file")
@@ -360,12 +375,9 @@ def summary(cfg: dict | None = None) -> dict:
         except network.NetworkError:
             return {"kind": "url", "ready": False, "text": "订阅链接未通过安全校验，请重新填写"}
         return {"kind": "url", "ready": True, "text": "已配置 HTTPS 订阅；启动或重新加载时验证内容"}
-    path = settings.provider_path()
-    if not path.is_file():
-        return {"kind": "file", "ready": False, "path": "",
-                "text": "未导入本地配置"}
+    path = settings.settings_path()
     try:
-        info = analyze(_load_provider())
+        info = analyze(_load_provider(bundle))
     except ProviderError as exc:
         return {"kind": "file", "ready": False, "path": str(path), "text": str(exc)}
     parts = []
