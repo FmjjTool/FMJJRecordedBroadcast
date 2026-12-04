@@ -6,14 +6,15 @@
 
 from __future__ import annotations
 
-from toolbox.tcdoc import config, table_cache, table_preview
+from toolbox.tcdoc import display_config, table_cache, table_preview
 
 
 def _document(doc_key: str) -> dict:
     key = str(doc_key or "").strip()
     if not key:
         raise ValueError("请选择文档")
-    doc = next((item for item in config.load_docs() if item.get("key") == key), None)
+    display = display_config.read_display_config()
+    doc = next((item for item in display["docs"] if item.get("key") == key), None)
     if doc is None:
         raise ValueError("文档不存在，请重新选择")
     return doc

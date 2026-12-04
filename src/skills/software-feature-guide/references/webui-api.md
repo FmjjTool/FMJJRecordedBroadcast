@@ -725,3 +725,7 @@ GET /api/tcdoc/recent-changes 保留原响应，最多60条。三类表格读取
 ### 工作台文档历史统计（2026-12-04）
 
 GET /api/dashboard/overview 保留原 stats 与 stat_states，新增 doc_metrics，包含 source=legacy-unbound、source_label、source_state、coverage（views／members／readers已记录的文档数）、last_ts 和 note。doc_views／doc_members／doc_readers 在覆盖不足时为 null，状态为 unknown；文档数 doc_count 仍为已知数。确实缺库或空库为0／empty，损坏、忙碌、超限或读取失败为null／error，不能把unknown或error转换为0。该接口明确选用本地未绑定账户历史汇总，不是账户读取失败后的自动回退，也不表示记录已经绑定当前账户。
+
+### 腾讯文档概览的显示配置（2026-12-04）
+
+GET /api/tcdoc/overview 的文档清单和auto字段来自同一次有界显示配置快照，表格读请求也在原adapter确认文档。响应原结构不变，内部config_stamp不作为HTTP账户证明或table expected_stamp。显式空清单保留空，配置损坏、权限或读取失败保持错误，HTTP仍使用现有通用错误响应，不返回本地路径。此设置读取单次最多60秒、固定配置只读且不创建目录；账户指标的可信主体合同及跨多个请求的整轮期限仍为独立边界。
