@@ -7,6 +7,7 @@ WebUI 与桌面页面只调用本模块，不直接访问 asset_index / incremen
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -51,6 +52,184 @@ _THUMB_CACHE_MAX_BYTES = 8 * 1024 * 1024
 _THUMB_CACHE_TTL = 300
 _THUMB_MAX_OUTPUT_BYTES = 256 * 1024
 _PREVIEW_SLOTS = threading.BoundedSemaphore(2)
+
+
+_ENTRY_READ_MAX_BYTES = 8 * 1024 * 1024
+_ENTRY_READ_CHUNK = 64 * 1024
+_ENTRY_READ_MAX_NODES = 100000
+_ENTRY_READ_MAX_DEPTH = 32
+_ENTRY_READ_MAX_TEXT_BYTES = 2 * 1024 * 1024
+_ENTRY_READ_MAX_SECONDS = 120.0
+
+
+class _EntryReadLimit(ValueError):
+    pass
+
+
+class _EntryReadBudget:
+    """Cooperative per-document limits; not an OS memory or hard time quota."""
+
+    def __init__(self):
+        self.started = self.last = self._now()
+
+    def _now(self):
+        value = time.monotonic()
+        if type(value) not in (int, float) or not math.isfinite(value):
+            raise _EntryReadLimit()
+        return value
+
+    def check(self):
+        now = self._now()
+        if now < self.last or now - self.started >= _ENTRY_READ_MAX_SECONDS:
+            raise _EntryReadLimit()
+        self.last = now
+
+
+def _entry_json_preflight(text, budget):
+    """Bound lexical structure before parsing, including overwritten keys."""
+    stack = []
+    quoted = escaped = scalar = False
+    nodes = 0
+    for index, char in enumerate(text):
+        if index % 4096 == 0:
+            budget.check()
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '"':
+                quoted = False
+            continue
+        if char in ' \t\r\n,:':
+            scalar = False
+            continue
+        if char in '}]':
+            if not stack or stack.pop() != ('{' if char == '}' else '['):
+                raise ValueError()
+            scalar = False
+            continue
+        if char in '{["' or not scalar:
+            nodes += 1
+            if nodes > _ENTRY_READ_MAX_NODES or len(stack) > _ENTRY_READ_MAX_DEPTH:
+                raise _EntryReadLimit()
+        if char in '{[':
+            stack.append(char)
+            scalar = False
+        elif char == '"':
+            quoted = True
+            scalar = False
+        else:
+            scalar = True
+    budget.check()
+    if quoted or stack:
+        raise ValueError()
+
+
+def _entry_read_model(value, budget):
+    nodes = 0
+
+    def visit(item, depth=0):
+        nonlocal nodes
+        budget.check()
+        nodes += 1
+        if nodes > _ENTRY_READ_MAX_NODES or depth > _ENTRY_READ_MAX_DEPTH:
+            raise _EntryReadLimit()
+        kind = type(item)
+        if kind is str:
+            if len(item) > _ENTRY_READ_MAX_TEXT_BYTES or len(item.encode('utf-8')) > _ENTRY_READ_MAX_TEXT_BYTES:
+                raise _EntryReadLimit()
+        elif item is None or kind is bool:
+            return
+        elif kind is int:
+            if item.bit_length() > 4096:
+                raise _EntryReadLimit()
+        elif kind is float:
+            if not math.isfinite(item):
+                raise _EntryReadLimit()
+        elif kind is list:
+            for child in item:
+                visit(child, depth + 1)
+        elif kind is dict:
+            for key, child in item.items():
+                if type(key) is not str:
+                    raise _EntryReadLimit()
+                visit(key, depth + 1)
+                visit(child, depth + 1)
+        else:
+            raise _EntryReadLimit()
+
+    visit(value)
+
+
+def _entry_nonfinite(value):
+    raise _EntryReadLimit()
+
+
+def _parse_entry_text(text, budget):
+    _entry_json_preflight(text, budget)
+
+    def object_pairs(pairs):
+        result = {}
+        for key, value in pairs:
+            _entry_read_model(key, budget)
+            _entry_read_model(value, budget)
+            result[key] = value
+        return result
+
+    payload = json.loads(text, parse_constant=_entry_nonfinite,
+                         object_pairs_hook=object_pairs)
+    budget.check()
+    _entry_read_model(payload, budget)
+    budget.check()
+    return payload
+
+
+def _read_entry_text(path, *, errors='strict'):
+    budget = _EntryReadBudget()
+    stream = open(path, 'rb')
+    try:
+        budget.check()
+        raw = bytearray()
+        while True:
+            budget.check()
+            size = min(_ENTRY_READ_CHUNK, _ENTRY_READ_MAX_BYTES + 1 - len(raw))
+            block = stream.read(size)
+            budget.check()
+            if type(block) is not bytes or len(block) > size:
+                raise _EntryReadLimit()
+            if not block:
+                break
+            raw.extend(block)
+            if len(raw) > _ENTRY_READ_MAX_BYTES:
+                raise _EntryReadLimit()
+    finally:
+        stream.close()
+    budget.check()
+    text = raw.decode('utf-8', errors=errors)
+    text = text.replace('\r\n', '\n').replace('\r', '\n')
+    budget.check()
+    return text, budget
+
+
+def _read_entry_payload(path):
+    return _parse_entry_text(*_read_entry_text(path))
+
+
+def _cached_entry_payload(raw):
+    budget = _EntryReadBudget()
+    if type(raw) is str:
+        if len(raw) > _ENTRY_READ_MAX_BYTES or len(raw.encode('utf-8')) > _ENTRY_READ_MAX_BYTES:
+            raise _EntryReadLimit()
+        text = raw
+    elif type(raw) in (bytes, bytearray):
+        if len(raw) > _ENTRY_READ_MAX_BYTES:
+            raise _EntryReadLimit()
+        text = raw.decode(json.detect_encoding(raw), 'surrogatepass')
+    else:
+        raise ValueError()
+    budget.check()
+    return _parse_entry_text(text, budget)
 
 
 class AssetQueryService:
@@ -166,7 +345,7 @@ class AssetQueryService:
                 removed.append(rel)
                 continue
             try:
-                payload = json.loads(target.read_text(encoding="utf-8"))
+                payload = _read_entry_payload(target)
             except (OSError, ValueError) as exc:
                 raise ValueError("条目文件读取失败，请检查文件后重试") from exc
             if isinstance(payload, list):
@@ -235,11 +414,16 @@ class AssetQueryService:
             stat = target.stat()
         except OSError as exc:
             raise ValueError("导出文件读取失败") from exc
-        raw = target.read_text(encoding="utf-8", errors="replace")
+        try:
+            raw, budget = _read_entry_text(target, errors="replace")
+        except _EntryReadLimit:
+            raise ValueError("条目文件超过安全读取上限") from None
         truncated = len(raw) > _DETAIL_MAX_CHARS
         text = raw[:_DETAIL_MAX_CHARS]
         try:
-            data = json.loads(raw)
+            data = _parse_entry_text(raw, budget)
+        except _EntryReadLimit:
+            raise ValueError("条目文件超过安全读取上限") from None
         except ValueError:
             data = {}
         fields = []
@@ -536,13 +720,12 @@ class AssetQueryService:
                 hit = cached.get(os.path.normcase(os.path.abspath(path)))
                 if hit and hit[4]:
                     try:
-                        payload = json.loads(hit[4])
+                        payload = _cached_entry_payload(hit[4])
                     except (ValueError, TypeError):
                         payload = None
                 if not isinstance(payload, dict):
                     try:
-                        with open(path, "r", encoding="utf-8") as handle:
-                            payload = json.load(handle)
+                        payload = _read_entry_payload(path)
                     except (OSError, ValueError):
                         continue
                 if isinstance(payload, list):

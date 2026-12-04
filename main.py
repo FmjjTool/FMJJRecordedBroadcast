@@ -299,18 +299,38 @@ def _install_qt_noise_filter():
     from PySide6.QtCore import QtMsgType, qInstallMessageHandler
 
     def _handler(msg_type, context, message):
-        if msg_type in (QtMsgType.QtDebugMsg, QtMsgType.QtInfoMsg,
-                        QtMsgType.QtWarningMsg) and any(
-                n in message for n in _QT_NOISE):
-            return
-        stream = sys.stderr or sys.__stderr__
-        if stream:
-            cat = getattr(context, "category", "") or ""
-            line = f"{cat}: {message}" if cat and cat != "default" else message
-            try:
-                stream.write(line + "\n")
-            except Exception:
-                pass
+        try:
+            from toolbox.output_privacy import clean_text, final_log_text, MAX_TEXT_BYTES
+            if type(message) is not str or len(message) > MAX_TEXT_BYTES:
+                return
+            if msg_type in (QtMsgType.QtDebugMsg, QtMsgType.QtInfoMsg,
+                            QtMsgType.QtWarningMsg) and any(
+                    n in message for n in _QT_NOISE):
+                return
+            cat = getattr(context, "category", "")
+            if cat is None:
+                cat = ""
+            if type(cat) is not str or len(cat) > MAX_TEXT_BYTES:
+                return
+            has_category = bool(cat) and cat != "default"
+            prefix_size = len(cat) + 2 if has_category else 0
+            if len(message) > MAX_TEXT_BYTES - prefix_size:
+                return
+            line = f"{cat}: {message}" if has_category else message
+            cleaned = clean_text(line)
+            if type(cleaned) is not str:
+                return
+            final_line = cleaned + "\n"
+            if len(final_line.encode("utf-8", errors="strict")) > 16 * 1024:
+                return
+            released = final_log_text(final_line)
+            if type(released) is not str or released != final_line:
+                return
+            stream = sys.stderr or sys.__stderr__
+            if stream is not None:
+                stream.write(released)
+        except Exception:
+            pass
 
     qInstallMessageHandler(_handler)
 
