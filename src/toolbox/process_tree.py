@@ -256,13 +256,22 @@ class _SuspendedProcess:
         handle = getattr(self, attr)
         if not _valid_handle(handle):
             return True
-        try:
-            if not _kernel32().CloseHandle(handle):
-                return False
-            setattr(self, attr, None)
-            return True
-        except Exception:
+        attempted = getattr(self, "_native_close_attempted", None)
+        if attempted is None:
+            attempted = self._native_close_attempted = set()
+        if attr in attempted:
             return False
+        # An interrupted close may already have released this numeric HANDLE.
+        # Retain uncertain ownership rather than closing a reused value later.
+        attempted.add(attr)
+        try:
+            if _kernel32().CloseHandle(handle):
+                setattr(self, attr, None)
+                return True
+        except BaseException:
+            pass
+        _retain_suspended_creation(self)
+        return False
 
     def _close_exited_handles(self):
         thread_closed = self._close_handle("_thread_handle")
@@ -400,6 +409,8 @@ def close_job(job):
 def resume_suspended_process(proc):
     """Resume the retained primary thread after it has joined its Job."""
     if sys.platform != "win32":
+        return False
+    if "_thread_handle" in getattr(proc, "_native_close_attempted", ()):
         return False
     try:
         thread_handle = int(proc._thread_handle)

@@ -64,7 +64,7 @@ def pinned_media_executable(executable, *, probe=False):
         if not retain:
             try:
                 closed = pin.close()
-            except Exception:
+            except BaseException:
                 closed = False
             if not closed:
                 _BLOCKED.set()
@@ -134,11 +134,11 @@ class OwnedMediaProcess:
                                              name='media-process-deadline')
             self._drainer.start()
             self._watcher.start()
-        except Exception as error:
+        except BaseException as error:
             self.terminate()
             if not self.close():
                 raise ProcessError('cleanup') from None
-            if isinstance(error, ProcessError):
+            if isinstance(error, ProcessError) or not isinstance(error, Exception):
                 raise
             raise ProcessError('start') from None
 
@@ -169,25 +169,27 @@ class OwnedMediaProcess:
                 self._job_cleanup_attempted = True
                 try:
                     terminated = terminate_job_preserving_handle(self._job)
-                except Exception:
+                except BaseException:
                     terminated = False
                 try:
                     closed = close_job(self._job)
-                except Exception:
+                except BaseException:
                     closed = False
                 if closed:
                     self._job = None
                 if not terminated or not closed:
                     self._cleanup_ok = False
-                    _BLOCKED.set()
-                    if self not in _RETAINED:
-                        _RETAINED.append(self)
             # A failed assignment still leaves our own suspended child to reap.
-            if self._proc is not None and self._proc.poll() is None:
+            if self._proc is not None:
                 try:
-                    self._proc.kill()
-                except Exception:
+                    if self._proc.poll() is None:
+                        self._proc.kill()
+                except BaseException:
                     self._cleanup_ok = False
+            if not self._cleanup_ok:
+                _BLOCKED.set()
+                if self not in _RETAINED:
+                    _RETAINED.append(self)
 
     def terminate(self):
         self._terminate_tree()
@@ -243,33 +245,53 @@ class OwnedMediaProcess:
 
     def close(self):
         with self._close_lock:
-            return self._close_owned()
+            try:
+                return self._close_owned()
+            except BaseException:
+                self._cleanup_ok = False
+                _BLOCKED.set()
+                if self not in _RETAINED:
+                    _RETAINED.append(self)
+                return False
 
     def _close_owned(self):
+        if getattr(self, '_owned_close_attempted', False):
+            return self._cleanup_ok
+        self._owned_close_attempted = True
         self._terminate_tree()
         if self._proc is not None:
             try:
                 self._proc.wait(timeout=3)
-            except Exception:
+            except BaseException:
                 self._cleanup_ok = False
         self._finished.set()
+        threads_stopped = True
         for thread in (self._drainer, self._watcher):
             if thread is not None and thread.ident is not None and thread is not threading.current_thread():
-                thread.join(3)
-                if thread.is_alive():
-                    self._cleanup_ok = False
-        if self._proc is not None:
+                try:
+                    thread.join(3)
+                    if thread.is_alive():
+                        threads_stopped = False
+                except BaseException:
+                    threads_stopped = False
+        if not threads_stopped:
+            self._cleanup_ok = False
+        elif self._proc is not None:
             for pipe in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
                 if pipe is not None:
                     try:
                         pipe.close()
-                    except Exception:
+                    except BaseException:
                         self._cleanup_ok = False
         if self._pin is not None and self._cleanup_ok:
-            if not self._pin.close():
-                self._cleanup_ok = False
-            else:
+            try:
+                closed = self._pin.close()
+            except BaseException:
+                closed = False
+            if closed:
                 self._pin = None
+            else:
+                self._cleanup_ok = False
         if not self._cleanup_ok:
             _BLOCKED.set()
             if self not in _RETAINED:

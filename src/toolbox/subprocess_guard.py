@@ -61,6 +61,8 @@ def system_executable(relative: str) -> Path:
 
 def _resume_windows(proc):
     """Resume only the primary thread of our newly suspended child."""
+    if _BLOCKED.is_set():
+        raise ProcessError("cleanup")
     class Entry(ctypes.Structure):
         _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD),
                     ("th32ThreadID", wintypes.DWORD),
@@ -82,6 +84,7 @@ def _resume_windows(proc):
     snapshot = kernel.CreateToolhelp32Snapshot(4, 0)  # TH32CS_SNAPTHREAD
     if not snapshot or snapshot == ctypes.c_void_p(-1).value:
         raise ProcessError("tree")
+    owner = {"kernel": kernel, "snapshot": snapshot, "thread": None}
     try:
         entry = Entry()
         entry.dwSize = ctypes.sizeof(entry)
@@ -97,14 +100,26 @@ def _resume_windows(proc):
         thread = kernel.OpenThread(2, False, found[0])  # THREAD_SUSPEND_RESUME
         if not thread:
             raise ProcessError("tree")
-        try:
-            if kernel.ResumeThread(thread) != 1:
-                raise ProcessError("tree")
-        finally:
-            if not kernel.CloseHandle(thread):
-                raise ProcessError("cleanup")
+        owner["thread"] = thread
+        if kernel.ResumeThread(thread) != 1:
+            raise ProcessError("tree")
     finally:
-        if not kernel.CloseHandle(snapshot):
+        cleanup_ok = True
+        for name in ("thread", "snapshot"):
+            handle = owner[name]
+            if handle is not None:
+                try:
+                    if kernel.CloseHandle(handle):
+                        owner[name] = None
+                    else:
+                        cleanup_ok = False
+                except BaseException:
+                    cleanup_ok = False
+        if not cleanup_ok:
+            # Each numeric HANDLE was attempted once. Do not retry an
+            # interrupted close after the value could have been reused.
+            _RETAINED.append(owner)
+            _BLOCKED.set()
             raise ProcessError("cleanup")
 
 
