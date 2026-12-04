@@ -193,6 +193,38 @@ def uninstall_task(task_id: str, confirmed: bool = False) -> dict:
     return {"ok": True, "message": str(message or "已删除")}
 
 
+def _system_public_output(value):
+    try:
+        import json
+        from toolbox.output_privacy import json_bytes
+
+        def exact(before, after):
+            kind = type(before)
+            if type(after) is not kind:
+                raise ValueError
+            if kind is dict:
+                if list(before) != list(after):
+                    raise ValueError
+                for key in before:
+                    exact(before[key], after[key])
+            elif kind is list:
+                if len(before) != len(after):
+                    raise ValueError
+                for index, child in enumerate(before):
+                    exact(child, after[index])
+            elif kind is float:
+                if before.hex() != after.hex():
+                    raise ValueError
+            elif kind not in (str, int, bool, type(None)) or before != after:
+                raise ValueError
+
+        final = json.loads(json_bytes(value))
+        exact(value, final)
+        return final
+    except Exception:
+        raise ValueError() from None
+
+
 def system_info() -> dict:
     from toolbox import webui_tunnel
 
@@ -204,7 +236,7 @@ def system_info() -> dict:
         meta = webui_tunnel.TUNNELS.get(key, {})
         clients.append({"key": key, "name": meta.get("name") or key,
                         "ready": bool(path)})
-    return {
+    return _system_public_output({
         "version": APP_VERSION,
         "app_root": get_app_root().name,
         "config_dir": get_config_dir().name,
@@ -223,7 +255,7 @@ def system_info() -> dict:
         "note": "目录与主题可在本页修改，与桌面端共用配置；"
                 "依赖组件由桌面端管理，Web 端不提供安装或卸载。"
                 "公网隧道由桌面端启动 / 停止，本轮只读展示。",
-    }
+    })
 
 
 def _set_text(value) -> str:
