@@ -13,6 +13,7 @@ import json
 import random
 import re
 import time
+import zlib
 from typing import Optional
 
 import httpx
@@ -81,7 +82,7 @@ class QQPlaylistWriter(BasePlaylistWriter):
     def _checked_json(self, client: httpx.Client, method: str, url: str, *,
                       phase: str, **kwargs) -> dict:
         try:
-            if url not in (MUSICU_URL, SONG_DETAIL_URL):
+            if (method, url) not in (("POST", MUSICU_URL), ("GET", SONG_DETAIL_URL)):
                 raise ValueError("unexpected target")
             deadline = time.monotonic() + 30.0
             with client.stream(method, url, follow_redirects=False, **kwargs) as resp:
@@ -97,28 +98,46 @@ class QQPlaylistWriter(BasePlaylistWriter):
                 if resp.status_code != 200:
                     raise ValueError("unexpected status")
                 media_type = resp.headers.get("content-type", "").split(";")[0].strip().lower()
-                if media_type not in ("application/json", "text/json"):
+                # Preserve legacy plain-text JSON and gzip parsing on these fixed routes.
+                # Keep both wire and decoded bodies bounded; never resend a write.
+                if (len(resp.headers.get_list("content-type")) != 1
+                        or media_type not in ("application/json", "text/json", "text/plain")):
                     raise ValueError("unexpected content type")
-                if resp.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                encoding = resp.headers.get("content-encoding", "identity").strip().lower()
+                if encoding not in ("identity", "gzip"):
                     raise ValueError("unexpected compression")
+                decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
                 length = resp.headers.get("content-length")
                 if length is not None and (not length.isascii() or not length.isdecimal()
-                                           or int(length) > _MAX_RESPONSE_BYTES):
+                                           or len(length) > 10 or int(length) > _MAX_RESPONSE_BYTES):
                     raise ValueError("invalid response length")
-                raw = bytearray()
+                raw, received = bytearray(), 0
                 for chunk in resp.iter_raw():
+                    received += len(chunk)
+                    if time.monotonic() > deadline or received > _MAX_RESPONSE_BYTES:
+                        raise ValueError("response limit")
+                    if decoder is not None:
+                        chunk = decoder.decompress(chunk, _MAX_RESPONSE_BYTES - len(raw) + 1)
+                        if decoder.unused_data or decoder.unconsumed_tail:
+                            raise ValueError("unexpected gzip data")
                     if (time.monotonic() > deadline
                             or len(raw) + len(chunk) > _MAX_RESPONSE_BYTES):
                         raise ValueError("response limit")
                     raw.extend(chunk)
+                if length is not None and received != int(length):
+                    raise ValueError("incomplete response")
+                if decoder is not None and not decoder.eof:
+                    raise ValueError("incomplete gzip response")
             if time.monotonic() > deadline:
                 raise ValueError("response deadline")
             body = json.loads(raw, object_pairs_hook=_unique_object,
                               parse_constant=_invalid_constant)
             if not isinstance(body, dict):
                 raise ValueError("invalid response object")
+            if time.monotonic() > deadline:
+                raise ValueError("response deadline")
             return body
-        except (httpx.HTTPError, httpx.StreamError, ValueError, TypeError, RecursionError):
+        except (httpx.HTTPError, httpx.StreamError, ValueError, TypeError, RecursionError, zlib.error):
             raise ParseChangedError(
                 "QQ音乐响应或网络状态无法确认，已停止；请先核对歌单，不会自动重试",
                 platform=self.platform, phase=phase,
