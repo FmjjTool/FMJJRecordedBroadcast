@@ -11,6 +11,7 @@ import math
 import ssl
 import threading
 import time
+from urllib.parse import urlencode
 
 from toolbox.quark import download_http as wire
 
@@ -24,6 +25,7 @@ _ROUTES = {
     '5sing': ('5sservice.kugou.com', '/user/checkstatus', 'https://5sing.kugou.com/'),
     'qqgroup': ('qun.qq.com', '/cgi-bin/qun_mgr/get_group_list', 'https://qun.qq.com/member.html'),
     'kuwo': ('www.kuwo.cn', '/api/www/user/account/info?httpsStatus=1', 'https://www.kuwo.cn/'),
+    'qq': ('c.y.qq.com', '/rsc/fcgi-bin/fcg_get_profile_homepage.fcg', 'https://y.qq.com/'),
 }
 
 
@@ -125,6 +127,16 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
     if provider == 'qqgroup':
         bkn, _name = _qqgroup_cookie(cookie)
         form = ('bkn=' + bkn + '&gc=&st=0&end=20&sort=0').encode('ascii')
+    if provider == 'qq':
+        uid, key = _qq_credentials(cookie)
+        g_tk = 5381
+        for char in key:
+            g_tk = (g_tk * 33 + ord(char)) & 0x7fffffff
+        # userid=0 asks for this session's profile, never a public target.
+        path += '?' + urlencode({
+            'format': 'json', 'cid': '205360838', 'userid': '0', 'uin': uid,
+            'reqfrom': '1', 'reqtype': '0', 'ct': '20', 'cv': '2276',
+            'platform': 'yqq.json', 'g_tk': g_tk, 'g_tk_new_20200303': g_tk})
     if weibo_uid is not None:
         if provider != 'weibo':
             raise _ProbeError('Invalid login profile route')
@@ -175,7 +187,7 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
                        ('content-type', 'content-encoding', 'content-length', 'transfer-encoding'))):
             raise _ProbeError('Invalid login response headers')
         response = wire.DownloadResponse(connection, raw, budget.stopped, budget.deadline)
-        if provider in ('5sing', 'qqgroup', 'kuwo') and (type(response.status_code) is not int
+        if provider in ('5sing', 'qqgroup', 'kuwo', 'qq') and (type(response.status_code) is not int
                                                 or 'content-range' in response.headers):
             raise _ProbeError('Invalid login response status')
         if response.status_code == 401:
@@ -197,7 +209,7 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
         budget.check()
         return _json(bytes(content), budget)
     finally:
-        if provider in ('5sing', 'qqgroup', 'kuwo'):
+        if provider in ('5sing', 'qqgroup', 'kuwo', 'qq'):
             failed = False
             try:
                 stopped = getattr(connection, '_download_watch_stop', None)
@@ -389,6 +401,71 @@ def _kuwo_profile(payload):
     return {'ok': True, 'username': name}
 
 
+def _qq_uid(value, *, local=False):
+    if type(value) is int:
+        value = str(value)
+    if type(value) is not str:
+        raise _ProbeError('Invalid login profile identity')
+    if local and value.startswith(('o', 'O')):
+        value = value[1:]
+    if (not 0 < len(value) <= 20 or any(ch < '0' or ch > '9' for ch in value)
+            or (not local and value[0] == '0')):
+        raise _ProbeError('Invalid login profile identity')
+    value = value.lstrip('0')
+    if not value:
+        raise _ProbeError('Invalid login profile identity')
+    return value
+
+
+def _qq_credentials(cookie):
+    if (type(cookie) is not str or not 0 < len(cookie) <= 16384
+            or any(ord(ch) < 32 or ord(ch) > 126 for ch in cookie)):
+        raise _ProbeError('Invalid login verification fields')
+    ids = ('uin', 'qqmusic_uin', 'wxuin')
+    keys = ('qm_keyst', 'qqmusic_key', 'music_key', 'musickey')
+    fields = {}
+    for part in cookie.split(';'):
+        key, separator, value = part.lstrip(' ').partition('=')
+        if key.strip() not in (*ids, *keys):
+            continue
+        if not separator or key != key.strip() or key in fields:
+            raise _ProbeError('Invalid login verification fields')
+        fields[key] = value
+    identities = [_qq_uid(fields[key], local=True) for key in ids if key in fields]
+    tokens = [fields[key] for key in keys if key in fields]
+    if (not identities or any(value != identities[0] for value in identities)
+            or not tokens or any(not 0 < len(value) <= 4096
+                or any(ord(ch) < 33 or ord(ch) > 126 for ch in value)
+                or value != tokens[0] for value in tokens)):
+        raise _ProbeError('Login verification unavailable')
+    return identities[0], tokens[0]
+
+
+def _qq_profile(payload, uid):
+    # Management display only; business identity verification is independent.
+    code = payload.get('code')
+    if type(code) is not int:
+        raise _ProbeError('Invalid login response code')
+    if code in (1000, -1000):
+        return {'ok': False, 'username': ''}
+    if code != 0 or ('subcode' in payload
+                    and (type(payload['subcode']) is not int or payload['subcode'] != 0)):
+        raise _ProbeError('Unrecognized login response code')
+    data = payload.get('data')
+    if type(data) is not dict or type(data.get('creator')) is not dict:
+        raise _ProbeError('Invalid login profile structure')
+    creator = data['creator']
+    if _qq_uid(creator.get('uin')) != uid:
+        raise _ProbeError('Inconsistent login profile identity')
+    name = creator.get('nick', '')
+    if (type(name) is not str or len(name) > 256
+            or any(ord(ch) < 32 or 127 <= ord(ch) <= 159
+                   or 0xD800 <= ord(ch) <= 0xDFFF or ch in '\u2028\u2029'
+                   for ch in name)):
+        raise _ProbeError('Invalid login profile name')
+    return {'ok': True, 'username': name.strip()}
+
+
 def _profile(provider, payload):
     field = 'code' if provider == 'bilibili' else 'result'
     code = payload.get(field)
@@ -428,12 +505,12 @@ def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
             or any(ord(ch) < 32 or ord(ch) >= 127 for ch in user_agent)
             or (cancelled is not None and not callable(cancelled))):
         return unknown
-    if provider in ('5sing', 'qqgroup', 'kuwo'):
+    if provider in ('5sing', 'qqgroup', 'kuwo', 'qq'):
         if ((cookie and not cookie.strip()) or any(ord(ch) > 126 for ch in cookie)):
             return unknown
     else:
         cookie = cookie.strip()
-    if provider == 'qqgroup':
+    if provider in ('qqgroup', 'qq'):
         if timeout is not None and (type(timeout) not in (int, float)
                                     or not 0 < timeout <= 30 or not math.isfinite(timeout)):
             return unknown
@@ -453,11 +530,16 @@ def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
             _kuwo_token(cookie)
         except Exception:
             return unknown
+    if provider == 'qq':
+        try:
+            qq_uid, _key = _qq_credentials(cookie)
+        except Exception:
+            return unknown
     if not _SLOTS.acquire(blocking=False):
         return unknown
     try:
         budget = _Budget(cancelled)
-        if provider == 'qqgroup' and timeout is not None:
+        if provider in ('qqgroup', 'qq') and timeout is not None:
             budget.deadline = min(budget.deadline, time.monotonic() + timeout)
         payload = _exchange(provider, cookie, user_agent, budget)
         if provider == '5sing':
@@ -466,6 +548,8 @@ def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
             result = _qqgroup_profile(payload, qq_name)
         elif provider == 'kuwo':
             result = _kuwo_profile(payload)
+        elif provider == 'qq':
+            result = _qq_profile(payload, qq_uid)
         else:
             result = (_weibo_profile(payload, cookie, user_agent, budget)
                       if provider == 'weibo' else _profile(provider, payload))

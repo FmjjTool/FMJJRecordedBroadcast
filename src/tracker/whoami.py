@@ -40,7 +40,7 @@ def probe(platform: str) -> dict:
 
     # whoami 仅服务于 Cookie 管理弹窗的"状态展示/验证"——读已存储 Cookie，
     # 不受总开关限制（总开关只控制采集功能是否用 Cookie）
-    if platform in ("douyin", "5sing", "qqgroup", "kuwo"):
+    if platform in ("douyin", "5sing", "qqgroup", "kuwo", "qq"):
         try:
             stored = auth.load_cookies()
             if type(stored) is not dict:
@@ -69,6 +69,8 @@ def verify(platform: str, cookie: str) -> dict:
             return {"ok": None, "username": ""}
     if platform == "kuwo":
         return _kuwo(cookie)
+    if platform == "qq":
+        return _qq(cookie)
     cookie = (cookie or "").strip()
     if not cookie:
         return {"ok": False, "username": ""}
@@ -293,27 +295,6 @@ def netease_identity(cookie: str, *, transport=None) -> dict:
         return result()
 
 
-def _find_nick(obj, depth=0):
-    """QQ 音乐用户接口字段名不定，浅层深度搜索昵称。"""
-    if depth > 3:
-        return ""
-    if isinstance(obj, dict):
-        for k in ("nick", "nickname", "name", "uname"):
-            v = obj.get(k)
-            if isinstance(v, str) and v.strip():
-                return v.strip()
-        for v in obj.values():
-            r = _find_nick(v, depth + 1)
-            if r:
-                return r
-    elif isinstance(obj, list):
-        for v in obj:
-            r = _find_nick(v, depth + 1)
-            if r:
-                return r
-    return ""
-
-
 def _qq_hash33(skey: str) -> int:
     """QQ 音乐的 g_tk（网页内嵌页公参）：h = h*33 + ord(ch)，初值 5381。"""
     h = 5381
@@ -451,85 +432,14 @@ def qq_identity(cookie: str, *, transport=None) -> dict:
         return result()
 
 
-def _qq_profile(cookie: str, uid: str, key: str) -> dict | None:
-    """主页资料 CGI：未登录恒回 code=1000，带登录态返回 creator（含昵称）→ 可判登录。
-
-    比 musicu 用户接口轻，且微信/QQ 两种登录都认（musicu 对微信票常回 500003）。
-    """
-    import requests
-
-    g_tk = _qq_hash33(key)
-    params = {"format": "json", "cid": "205360838", "userid": uid, "uin": uid,
-              "reqfrom": "1", "reqtype": "0", "ct": "20", "cv": "2276",
-              "platform": "yqq.json",
-              "g_tk": g_tk, "g_tk_new_20200303": g_tk}
-    h = _headers(cookie)
-    h["Referer"] = f"https://y.qq.com/n/ryqq/profile?uin={uid}"
-    d = requests.get("https://c.y.qq.com/rsc/fcgi-bin/fcg_get_profile_homepage.fcg",
-                     params=params, headers=h, timeout=10).json()
-    if not isinstance(d, dict):
-        return None
-    if d.get("code") == 0:
-        creator = (d.get("data") or {}).get("creator") or {}
-        return {"ok": True, "username": str(creator.get("nick") or "").strip()}
-    if d.get("code") in (1000, -1000) or str(d.get("subcode")) in ("1000", "-1000"):
-        return {"ok": False, "username": ""}
-    return None
-
-
-def _qq_musicu(cookie: str, uid: str, key: str, login_type: int) -> dict | None:
-    """musicu 用户信息接口：comm 必须带 uin/authst/tmeLoginType，否则恒 500003。"""
-    import requests
-
-    comm = {"ct": 24, "cv": 0, "format": "json", "tmeAppID": "qqmusic",
-            "tmeLoginType": login_type, "uin": uid, "qq": uid, "authst": key}
-    payload = {"comm": comm,
-               "req_0": {"module": "music.UserInfoCgiSvr",
-                         "method": "GetUserInfo", "param": {}}}
-    h = _headers(cookie)
-    h["Referer"] = "https://y.qq.com/"
-    d = requests.post("https://u.y.qq.com/cgi-bin/musicu.fcg", json=payload,
-                      headers=h, timeout=10).json()
-    req = d.get("req_0") or {}
-    if req.get("code") == 0:
-        return {"ok": True, "username": _find_nick(req.get("data") or {})}
-    if req.get("code") in (500003, 1000, -1000) or d.get("code") in (1000, -1000):
-        return {"ok": False, "username": ""}
-    return None
-
-
 def _qq(cookie: str) -> dict:
-    uid, key, login_type = _qq_account(cookie)
-    # 扫码登录时换票接口给的昵称（微信票问不到用户信息，只有这一份）
-    cached = nick_cache.get("qq", uid) if uid else ""
-    if not uid or not key:
-        # 只有 uin、没有通行令牌：凭证不完整，远程一定问不出登录态
-        shown = cached or (f"QQ {uid}" if uid else "")
-        return {"ok": None, "username": shown}
+    """管理状态只确认当前会话；业务稳定主体检查保持独立。"""
+    try:
+        from platforms.login_probe import verify_login
 
-    def _run(probe):
-        try:
-            return probe()
-        except Exception:
-            return None
-
-    def _fill(info):
-        if not info.get("username"):
-            info["username"] = cached
-        return info
-
-    profile = _run(lambda: _qq_profile(cookie, uid, key))
-    if profile is not None and profile.get("ok") is True:
-        return _fill(profile)
-    musicu = _run(lambda: _qq_musicu(cookie, uid, key, login_type))
-    if musicu is not None and musicu.get("ok") is True:
-        return _fill(musicu)
-    # 主页资料接口是真正的登录门禁（未登录恒回 1000），它的否定结论可信；
-    # musicu 用户接口对新版/微信登录的票常回 500003，单独否定时只报「无法验证」，
-    # 免得把好好的绿标误判成红标。
-    if profile is not None:
-        return profile
-    return {"ok": None, "username": cached or f"QQ {uid}"}
+        return verify_login('qq', cookie, user_agent=_headers(cookie)['User-Agent'])
+    except Exception:
+        return {"ok": None, "username": ""}
 
 
 def _kuaishou(cookie: str) -> dict:
