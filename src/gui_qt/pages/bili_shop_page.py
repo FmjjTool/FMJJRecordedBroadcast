@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 
 from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QGuiApplication, QPixmap
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QImage, QPixmap
 from PySide6.QtWidgets import (
     QComboBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTextEdit,
@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 from gui_qt import table_sort
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.pages.base import BasePage
-from gui_qt.safe_image import ImageSafetyError, image_qpixmap
+from gui_qt.safe_image import ImageSafetyError, image_qimage, image_qpixmap
 from gui_qt.toolbox_common import ToolSectionCard
 from platforms import bili_shop as bs
 
@@ -323,19 +323,25 @@ class BiliShopPage(BasePage):
             label.setPixmap(QPixmap())
 
         def work():
-            return bs.preview_image(url)
+            data = bs.preview_image(url)
+            if not data:
+                return None
+            try:
+                return image_qimage(data, max_side=32768)
+            except ImageSafetyError:
+                return QImage()
 
         def done(data, err):
             if scaled:
                 cur = self._selected()
                 if cur is None or f"_item:{cur.item_id}" != want:
                     return
-            if err or not data:
+            if err or data is None:
                 if scaled:
                     label.setText("（封面加载失败）")
                 return
-            pm = QPixmap()
-            if not pm.loadFromData(data):
+            pm = QPixmap.fromImage(data)
+            if pm.isNull():
                 if scaled:
                     label.setText("（封面格式不支持）")
                 return

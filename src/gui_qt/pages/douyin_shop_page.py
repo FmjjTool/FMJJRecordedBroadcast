@@ -16,7 +16,7 @@ from __future__ import annotations
 import os
 
 from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QGuiApplication, QPixmap
+from PySide6.QtGui import QDesktopServices, QGuiApplication, QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QPlainTextEdit,
     QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTextEdit,
@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 from gui_qt import table_sort
 from gui_qt.common import post_to_main, run_bg
 from gui_qt.pages.base import BasePage
-from gui_qt.safe_image import ImageSafetyError, image_qpixmap
+from gui_qt.safe_image import ImageSafetyError, image_qimage, image_qpixmap
 from gui_qt.toolbox_common import ToolSectionCard
 from platforms import douyin_shop as ds
 
@@ -310,18 +310,24 @@ class DouyinShopPage(BasePage):
         want = p.product_id or p.main_image
 
         def work():
-            return ds.preview_image(p.main_image)
+            data = ds.preview_image(p.main_image)
+            if not data:
+                return None
+            try:
+                return image_qimage(data, max_side=32768)
+            except ImageSafetyError:
+                return QImage()
 
         def done(data, err):
             # 用户可能已经切到别的商品了：只认当前选中的那条
             cur = self._selected()
             if cur is None or (cur.product_id or cur.main_image) != want:
                 return
-            if err or not data:
+            if err or data is None:
                 self.preview.setText("（主图加载失败）")
                 return
-            pm = QPixmap()
-            if pm.loadFromData(data):
+            pm = QPixmap.fromImage(data)
+            if not pm.isNull():
                 self._apply_pixmap(pm)
             else:
                 self.preview.setText("（主图格式不支持）")

@@ -5,7 +5,9 @@ import math
 import threading
 
 from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QPixmap
+from PySide6.QtGui import QDesktopServices, QImage, QPixmap
+
+from gui_qt.safe_image import ImageSafetyError, image_qimage
 from PySide6.QtWidgets import (
     QFrame, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar,
     QPushButton, QSizePolicy, QSplitter, QStackedWidget, QTableWidget,
@@ -395,20 +397,29 @@ class XianyuShopPage(BasePage):
             return
         self.pic_label.setText("正在加载主图")
 
+        def work():
+            data = xianyu_shopping.preview_image(
+                row["item_id"], image,
+                is_cancelled=lambda: self._disposed or seq != self._preview_seq)
+            if not data:
+                return None
+            try:
+                return image_qimage(data, max_side=32768)
+            except ImageSafetyError:
+                return QImage()
+
         def done(data, error):
             if seq != self._preview_seq or self._disposed:
                 return
-            pixmap = QPixmap()
-            if error or not data or not pixmap.loadFromData(data):
+            pixmap = QPixmap.fromImage(data) if not error and data is not None else QPixmap()
+            if pixmap.isNull():
                 self.pic_label.setText("主图预览失败，可重新选择商品重试")
                 self._preview_key = None
                 return
             self._preview_pixmap = pixmap
             self._fit_preview()
 
-        run_bg(lambda: xianyu_shopping.preview_image(
-            row["item_id"], image,
-            is_cancelled=lambda: self._disposed or seq != self._preview_seq), done, owner=self)
+        run_bg(work, done, owner=self)
 
     def _fit_preview(self):
         if not self._preview_pixmap.isNull():

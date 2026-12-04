@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QPixmap
+from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMessageBox,
     QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTextEdit,
@@ -25,7 +25,7 @@ from gui_qt import theme
 from gui_qt.common import first_number, post_to_main, run_bg, sales_number, stable_sort
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
-from gui_qt.safe_image import ImageSafetyError, image_qpixmap
+from gui_qt.safe_image import ImageSafetyError, image_qimage, image_qpixmap
 from gui_qt.toolbox_common import ToolSectionCard
 
 import shopping as shopping_mod
@@ -742,16 +742,22 @@ class ShoppingPage(BasePage):
             return
 
         def work():
-            return fetch_image(url, referer="https://www.taobao.com/", timeout=15)
+            data = fetch_image(url, referer="https://www.taobao.com/", timeout=15)
+            if not data:
+                return None
+            try:
+                return image_qimage(data, max_side=32768)
+            except ImageSafetyError:
+                return QImage()
 
         def done(data, err):
             if seq != self._preview_seq:
                 return  # 已切到别的行，丢弃旧图
-            if err or not data:
+            if err or data is None:
                 self.pic_label.setText("图片加载失败")
                 return
-            pm = QPixmap()
-            if not pm.loadFromData(data):
+            pm = QPixmap.fromImage(data)
+            if pm.isNull():
                 self.pic_label.setText("图片解析失败")
                 return
             self.pic_label.setText("")
