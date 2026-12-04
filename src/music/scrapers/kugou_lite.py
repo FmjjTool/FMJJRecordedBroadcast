@@ -103,6 +103,208 @@ def session_logged_in() -> bool:
     return bool(load_session().get("token"))
 
 
+class SessionIdentityError(RuntimeError):
+    """The enabled concept-account identity cannot be read safely."""
+
+
+def _session_file_stamp(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _session_path_state(path):
+    """Reject links in every component and retain directory identities."""
+    import stat
+    ancestry = []
+    file_info = None
+    missing = False
+    for candidate in (path, *path.parents):
+        try:
+            info = candidate.lstat()
+        except FileNotFoundError:
+            missing = True
+            continue
+        if (stat.S_ISLNK(info.st_mode)
+                or getattr(info, 'st_file_attributes', 0) & 0x400):
+            raise ValueError
+        if candidate == path:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError
+            file_info = info
+        else:
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError
+            ancestry.append((str(candidate), info.st_dev, info.st_ino))
+    if missing and file_info is not None:
+        raise ValueError
+    return None if missing else (tuple(ancestry), file_info)
+
+
+def _open_session_readonly(path):
+    """Open the final component without following a Windows reparse point."""
+    import os
+    if os.name != 'nt':
+        return os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes, close.restype = [wintypes.HANDLE], wintypes.BOOL
+    handle = create(str(path), 0x80000000, 7, None, 3, 0x00200000, None)
+    if handle in (None, ctypes.c_void_p(-1).value):
+        raise OSError(ctypes.get_last_error(), 'session read failed')
+    try:
+        class AttributeTag(ctypes.Structure):
+            _fields_ = [('attributes', wintypes.DWORD), ('tag', wintypes.DWORD)]
+        attribute = AttributeTag()
+        query = kernel.GetFileInformationByHandleEx
+        query.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        query.restype = wintypes.BOOL
+        if (not query(handle, 9, ctypes.byref(attribute), ctypes.sizeof(attribute))
+                or attribute.attributes & (0x400 | 0x10)):
+            raise ValueError
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+        handle = None  # The descriptor owns the read-only handle now.
+        return descriptor
+    finally:
+        if handle is not None:
+            close(handle)
+
+
+def _session_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError
+        result[key] = value
+    return result
+
+
+def _session_json_integer(value):
+    if len(value) > 40:
+        raise ValueError
+    return int(value)
+
+
+def _session_json_noninteger(_value):
+    raise ValueError
+
+
+def _read_session_identity_file():
+    import os
+    import re
+    import stat
+    from toolbox.config_manager import get_config_dir_readonly
+    path = (Path(get_config_dir_readonly()) / 'kugou_lite_session.json').absolute()
+    initial = _session_path_state(path)
+    if initial is None:
+        return None
+    if initial[1].st_size > 32768:
+        raise ValueError
+    descriptor = _open_session_readonly(path)
+    with os.fdopen(descriptor, 'rb') as source:
+        before = os.fstat(source.fileno())
+        if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                or getattr(before, 'st_file_attributes', 0) & 0x400
+                or _session_file_stamp(before) != _session_file_stamp(initial[1])):
+            raise ValueError
+        content = source.read(32769)
+        after = os.fstat(source.fileno())
+    final = _session_path_state(path)
+    if (len(content) > 32768 or final is None or initial[0] != final[0]
+            or _session_file_stamp(before) != _session_file_stamp(after)
+            or _session_file_stamp(after) != _session_file_stamp(final[1])):
+        raise ValueError
+    raw = json.loads(content.decode('utf-8-sig'), object_pairs_hook=_session_json_object,
+                     parse_int=_session_json_integer, parse_float=_session_json_noninteger,
+                     parse_constant=_session_json_noninteger)
+    if (type(raw) is not dict or len(raw) > 16
+            or any(type(key) is not str or len(key) > 128
+                   or any(ord(char) < 32 or ord(char) == 127 for char in key)
+                   or type(value) not in (str, int, type(None))
+                   or (type(value) is str and len(value) > 8192)
+                   for key, value in raw.items())):
+        raise ValueError
+    token, userid, mid = raw.get('token'), raw.get('userid'), raw.get('mid')
+    if type(userid) is int:
+        userid = str(userid)
+    if (type(token) is not str or not re.fullmatch(r'[!-~]{1,4096}', token)
+            or type(userid) is not str or not re.fullmatch(r'[1-9][0-9]{0,19}', userid)
+            or type(mid) is not str or not re.fullmatch(r'[1-9][0-9]{0,39}', mid)):
+        raise ValueError
+    credentials = {'token': token, 'userid': userid, 'mid': mid}
+    if 'dfid' in raw:
+        dfid = raw['dfid']
+        if type(dfid) is not str or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', dfid):
+            raise ValueError
+        credentials['dfid'] = dfid
+    version = (str(path), final[0], _session_file_stamp(final[1]),
+               final[1].st_ctime_ns, hashlib.sha256(content).digest())
+    return version, tuple(sorted(credentials.items()))
+
+
+def _read_session_identity():
+    from auth import cookie_identity_snapshot
+    owner = cookie_identity_snapshot('kugou_lite')
+    if owner.enabled is not True:
+        return None
+    session = _read_session_identity_file()
+    current = cookie_identity_snapshot('kugou_lite')
+    if (current.enabled is not True or current.token != owner.token
+            or current.value != owner.value):
+        raise ValueError
+    if session is None:
+        return None
+    return owner.token, owner.value, session[0], session[1]
+
+
+class _SessionIdentitySnapshot:
+    """Read-only lease observation; credentials never appear in repr.
+
+    Manager generations and file identity/content changes invalidate it. This
+    cannot detect a non-cooperating writer restoring all original metadata and
+    bytes between observations, and does not retract an in-flight request.
+    """
+
+    __slots__ = ('_state',)
+
+    def __init__(self, state):
+        object.__setattr__(self, '_state', state)
+
+    def __setattr__(self, _name, _value):
+        raise AttributeError('身份快照不可修改')
+
+    def __repr__(self):
+        return 'SessionIdentitySnapshot(<protected>)'
+
+    @property
+    def credentials(self):
+        return dict(self._state[3])
+
+    def is_current(self):
+        try:
+            return _read_session_identity() == self._state
+        except Exception:
+            return False
+
+
+def session_identity_snapshot():
+    """Read the enabled managed session without login, refresh or persistence.
+
+    A disabled manager or absent session returns None. Unsafe, changing or
+    malformed data raises one fixed error; it never becomes a guest fallback.
+    """
+    try:
+        state = _read_session_identity()
+        return None if state is None else _SessionIdentitySnapshot(state)
+    except Exception:
+        raise SessionIdentityError('概念版登录身份不可安全读取') from None
+
+
 class KuGouLiteClient:
     """酷狗概念版 API 客户端（扫码登录 / 领VIP / 搜索 / 取播放链接）。"""
 

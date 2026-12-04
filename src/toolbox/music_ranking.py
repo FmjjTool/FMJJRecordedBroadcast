@@ -1,7 +1,8 @@
 """Read-only song ranking use cases shared by desktop and thin WebUI callers.
 
-Only the enabled main-account snapshot is read for native chart details; no
-account changes, database or media operations are used. Kugou responses become
+Native chart details prefer the enabled concept-account snapshot, with the
+main-account snapshot used only when no concept session exists. No account
+changes, database or media operations are used. Kugou responses become
 bounded display DTOs here; the adapter owns the HTTPS protocol. Search identities
 are MixSongID/album_audio_id, never audio file IDs.
 """
@@ -131,6 +132,11 @@ def _detail_adapter():
     """Use the enabled Kugou identity without login/refresh/cache side effects."""
     from music.ranking_adapter import RankingAdapter
     try:
+        from music.scrapers.kugou_lite import session_identity_snapshot
+        lite = session_identity_snapshot()
+        if lite is not None:
+            return RankingAdapter(auth=lite.credentials, identity_check=lite.is_current,
+                                  profile="lite")
         from auth import cookie_identity_snapshot
         snapshot = cookie_identity_snapshot('kugou')
         value = snapshot.value

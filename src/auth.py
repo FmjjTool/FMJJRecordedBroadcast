@@ -73,12 +73,13 @@ class CookieIdentityError(CookieStorageError):
 class CookieIdentitySnapshot:
     """单次严格读取的有效身份；值和版本仅留在内存，不参与 repr。"""
 
-    __slots__ = ("_platform", "_value", "_token")
+    __slots__ = ("_platform", "_value", "_token", "_enabled")
 
-    def __init__(self, platform, value, token):
+    def __init__(self, platform, value, token, *, enabled=True):
         object.__setattr__(self, "_platform", platform)
         object.__setattr__(self, "_value", value)
         object.__setattr__(self, "_token", token)
+        object.__setattr__(self, "_enabled", enabled is True)
 
     def __setattr__(self, name, value):
         raise AttributeError("身份快照不可修改")
@@ -93,6 +94,11 @@ class CookieIdentitySnapshot:
     @property
     def token(self):
         return self._token
+
+    @property
+    def enabled(self):
+        """同一次严格读取的总开关，供独立平台会话的只读门禁使用。"""
+        return self._enabled
 
 
 def _encrypt_cookie(s: str) -> str:
@@ -426,7 +432,8 @@ def _identity_snapshot_locked(platform: str) -> CookieIdentitySnapshot:
         # timestamp tick. Legacy reads do not migrate; observed file versions
         # also fail closed. Non-cooperative replacement is not an atomic lease.
         token = (raw.get("cookie_identity_epoch"), version)
-        return CookieIdentitySnapshot(platform, value, token)
+        return CookieIdentitySnapshot(platform, value, token,
+                                      enabled=raw.get("cookie_enabled", True) is True)
     except Exception:
         raise CookieIdentityError("登录身份不可安全读取") from None
 

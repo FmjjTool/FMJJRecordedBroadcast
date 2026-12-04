@@ -4,12 +4,12 @@ Capability: signed HTTPS song search and chart summaries/details; no playback,
 downloads, account fallback or chart-history reconstruction. Pages are bounded.
 
 | Platform | Single song | Search | Timeline/tracking | Identity | Fallback |
-| Kugou | chart metadata by album_audio_id | song candidates | unsupported | guest / injected enabled identity | none |
+| Kugou | chart metadata by album_audio_id | song candidates | unsupported | guest / injected enabled standard or lite identity | none |
 
 Search pages contain at most 50 candidates; chart pages at most 100 entries,
-both stop at page 100. The native detail endpoint currently returns error 20010
-(parameter error) for the documented guest request; this is reported explicitly
-as ParseChanged, never as an empty result or an authentication requirement.
+both stop at page 100. The documented guest detail request was rejected with
+code 20010; this is reported as ParseChanged, never as an empty result or proof
+that authentication is required. A successful live detail response is unverified.
 Protocol: MakcRe/KuGouMusicApi (MIT), module/search.js, song_ranking.js,
 song_ranking_filter.js and util/helper.js. The EchoMusic UI is not copied.
 
@@ -37,6 +37,12 @@ _FILTER = "/grow/v1/song_ranking/unlock/v2/ranking_filter"
 _APPID = 1005
 _CLIENTVER = 20489
 _SIGN_SALT = "OIlwieks28dk2k092lksi2UIkp"  # Public Android protocol constant.
+_PROFILES = {
+    "standard": (_APPID, _CLIENTVER, _SIGN_SALT),
+    "lite": (3116, 11440, "LnT6xpN3khm36zse0QzvmgTZ3waWdRSA"),
+}
+_DETAIL_HEADERS = {"kg-rc": "1", "kg-thash": "5d816a0", "kg-rec": "1",
+                   "kg-rf": "B9EDA08A64250DEFFBCADDEE00F8F25F"}
 _UA = "Android15-1070-11083-46-0-DiscoveryDRADProtocol-wifi"
 MAX_BODY_BYTES = 2 * 1024**2
 MAX_SECONDS = 20
@@ -174,9 +180,9 @@ def _business_response(payload, route, page_size):
     if error == 429:
         raise RankingError("rate_limited")
     if error == 20010:
-        # Native endpoint identifies this as a parameter error. Documented
-        # parameters and public protocol headers were verified independently;
-        # do not disguise a changed API contract as no charts or missing login.
+        # The observed rejection code alone does not identify the root cause.
+        # Do not disguise an unaccepted API contract as no charts or proof
+        # that the caller needs to log in.
         raise RankingError("parse_changed")
     if error != 0:
         raise RankingError("blocked")
@@ -214,6 +220,13 @@ def _wire_request(path, headers):
         params = dict(pairs)
         if len(params) != len(pairs):
             raise ValueError
+        profiles = (_PROFILES.values() if parts.path == _FILTER
+                    else (_PROFILES["standard"],))
+        profile = next((item for item in profiles
+                        if params.get("appid") == str(item[0])
+                        and params.get("clientver") == str(item[1])), None)
+        if profile is None:
+            raise ValueError
         common = {"dfid", "mid", "uuid", "appid", "clientver", "clienttime", "signature", "token", "userid"}
         authenticated = "token" in params or "userid" in params
         if authenticated:
@@ -222,7 +235,6 @@ def _wire_request(path, headers):
             _auth_fields({key: params.get(key) for key in ("token", "userid", "mid", "dfid")})
         if (not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", params.get("dfid", ""))
                 or params.get("uuid") != "-"
-                or params.get("appid") != str(_APPID) or params.get("clientver") != str(_CLIENTVER)
                 or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", params.get("mid", ""))
                 or not re.fullmatch(r"[1-9][0-9]{8,10}", params.get("clienttime", ""))):
             raise ValueError
@@ -240,7 +252,8 @@ def _wire_request(path, headers):
         _route_params(parts.path, business)
         signature = params.pop("signature")
         plain = "".join(f"{k}={v}" for k, v in sorted(params.items()))
-        expected = hashlib.md5(f"{_SIGN_SALT}{plain}{_SIGN_SALT}".encode("utf-8")).hexdigest()
+        salt = profile[2]
+        expected = hashlib.md5(f"{salt}{plain}{salt}".encode("utf-8")).hexdigest()
         if signature != expected:
             raise ValueError
         allowed = {"User-Agent": _UA, "Accept": "application/json",
@@ -248,6 +261,8 @@ def _wire_request(path, headers):
                    "dfid": params["dfid"], "mid": params["mid"], "clienttime": params["clienttime"]}
         if parts.path == _SEARCH:
             allowed["x-router"] = "complexsearch.kugou.com"
+        elif parts.path == _FILTER:
+            allowed.update(_DETAIL_HEADERS)
         if headers != allowed:
             raise ValueError
     except (ValueError, TypeError, KeyError, RankingError):
@@ -257,11 +272,14 @@ def _wire_request(path, headers):
 class RankingAdapter:
     """One-page native responses; each call has its own cancellable deadline."""
 
-    def __init__(self, *, auth=None, identity_check=None):
+    def __init__(self, *, auth=None, identity_check=None, profile="standard"):
+        if type(profile) is not str or profile not in _PROFILES:
+            raise RankingError("invalid_input")
         if identity_check is not None and not callable(identity_check):
             raise RankingError("invalid_input")
         self._auth = _auth_fields(auth)
         self._identity_check = identity_check
+        self._profile = profile
 
     def search(self, keyword: str, page: int = 1, page_size: int = 20, *, cancel=None) -> dict:
         return self._request(_SEARCH, {"keyword": keyword, "page": page, "pagesize": page_size}, cancel)
@@ -285,13 +303,14 @@ class RankingAdapter:
             mid = self._auth.get("mid", mid)
             dfid = self._auth.get("dfid", dfid)
         now = int(time.time())
-        signed = {"dfid": dfid, "mid": mid, "uuid": "-", "appid": _APPID,
-                  "clientver": _CLIENTVER, "clienttime": now, **business}
+        appid, version, salt = _PROFILES[self._profile if route == _FILTER else "standard"]
+        signed = {"dfid": dfid, "mid": mid, "uuid": "-", "appid": appid,
+                  "clientver": version, "clienttime": now, **business}
         if self._auth is not None and route == _FILTER:
             signed.update({key: self._auth[key] for key in ("token", "userid")})
         parameter_string = "".join(f"{key}={value}" for key, value in sorted(signed.items()))
         signed["signature"] = hashlib.md5(
-            f"{_SIGN_SALT}{parameter_string}{_SIGN_SALT}".encode("utf-8")).hexdigest()
+            f"{salt}{parameter_string}{salt}".encode("utf-8")).hexdigest()
         path = route + "?" + urlencode(signed)
         if len(path) > 8192:
             raise RankingError("resource_limit")
@@ -299,6 +318,8 @@ class RankingAdapter:
                    "Connection": "close", "dfid": dfid, "mid": mid, "clienttime": str(now)}
         if route == _SEARCH:
             headers["x-router"] = "complexsearch.kugou.com"
+        elif route == _FILTER:
+            headers.update(_DETAIL_HEADERS)
         body = self._exchange(path, headers, budget)
         budget.check()
         try:
