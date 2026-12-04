@@ -14,7 +14,6 @@ import os
 import re
 import secrets
 import socket
-import subprocess
 import threading
 import time
 import urllib.parse
@@ -45,7 +44,7 @@ def port_free(port: int, host: str = "127.0.0.1") -> bool:
 class MihomoCore:
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._proc: subprocess.Popen | None = None
+        self._proc = None
         self._job = None
         self._log = None
         self._version = ""
@@ -104,8 +103,15 @@ class MihomoCore:
     # ---------- 进程状态 ----------
 
     def is_running(self) -> bool:
-        proc = self._proc
-        return bool(proc is not None and proc.poll() is None)
+        with self._lock:
+            proc = self._proc
+            try:
+                return bool(proc is not None and proc.poll() is None)
+            except Exception:
+                self._uncertain = True
+                self._apply_receipt["cleanup_state"] = "blocked_unknown"
+                environ.disable()
+                raise ProxyError("代理进程状态无法确认，请先停止本程序代理") from None
 
     def status(self) -> dict:
         core = self.resolve_core()
@@ -420,6 +426,10 @@ class MihomoCore:
             except BaseException as exc:
                 self._close_log()
                 self._uncertain = bool(getattr(exc, "cleanup_incomplete", False))
+                if self._uncertain:
+                    # Retain only the failed launch's explicitly owned process;
+                    # its Job handle was already consumed by launch cleanup.
+                    self._proc = getattr(exc, "proc", None)
                 if not self._uncertain:
                     self._release_runtime(runtime)
                     self._runtime = None
@@ -433,12 +443,20 @@ class MihomoCore:
             self._job, self._cfg = job, dict(cfg)
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
-                if proc.poll() is not None:
+                try:
+                    running = self.is_running()
+                except BaseException:
+                    self._cleanup_process()
+                    raise
+                if not running:
                     self._cleanup_process()
                     raise ProxyError("代理内核提前退出，请检查提供商配置后重试")
                 try:
                     self.version(timeout=min(2.0, max(.001, deadline-time.monotonic())))
                 except ProxyError:
+                    if self._uncertain:
+                        self._cleanup_process()
+                        raise
                     time.sleep(0.3)
                     continue
                 try:
@@ -495,7 +513,8 @@ class MihomoCore:
         self._reload_pending = False
         self._applied_revision = None
         self._apply_receipt = {"committed_revision": None, "applied_revision": None,
-                               "apply_state": "not_running", "cleanup_state": "known_complete"}
+                               "apply_state": "not_running",
+                               "cleanup_state": "blocked_unknown" if self._uncertain else "known_complete"}
         self._close_log()
 
     def _build_runtime(self, cfg):

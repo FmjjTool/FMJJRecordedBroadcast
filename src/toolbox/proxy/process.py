@@ -1,82 +1,56 @@
 """Owned proxy child: suspended creation, Job assignment, then primary resume.
 
 Uses the shared Job API without changing existing launchers or their lifetime.
-Only the Popen returned by this module is eligible for its failure cleanup.
+Only the native owner returned for this launch is eligible for failure cleanup.
 """
 from __future__ import annotations
 
-import ctypes
-from ctypes import wintypes
 import os
 from pathlib import Path
-import subprocess
 import sys
 
 from toolbox import process_tree
-from . import install, launch_environment, launch_guard, settings, snapshot
+from . import install, launch_environment, launch_guard, native_spawn, settings, snapshot
 
 
 class ProcessError(RuntimeError):
-    def __init__(self, message, *, cleanup_incomplete=False):
+    def __init__(self, message, *, cleanup_incomplete=False, proc=None):
         super().__init__(message)
         self.cleanup_incomplete = cleanup_incomplete
+        self.proc = proc
 
 
 def _resume(proc):
-    class Entry(ctypes.Structure):
-        _fields_ = [("size", wintypes.DWORD), ("usage", wintypes.DWORD),
-                    ("thread", wintypes.DWORD), ("owner", wintypes.DWORD),
-                    ("base", wintypes.LONG), ("delta", wintypes.LONG), ("flags", wintypes.DWORD)]
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    for name in ("Thread32First", "Thread32Next"):
-        function = getattr(kernel, name)
-        function.argtypes, function.restype = [wintypes.HANDLE, ctypes.POINTER(Entry)], wintypes.BOOL
-    kernel.OpenThread.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    kernel.OpenThread.restype = wintypes.HANDLE
-    kernel.ResumeThread.argtypes, kernel.ResumeThread.restype = [wintypes.HANDLE], wintypes.DWORD
-    kernel.CloseHandle.argtypes, kernel.CloseHandle.restype = [wintypes.HANDLE], wintypes.BOOL
-    snapshot = kernel.CreateToolhelp32Snapshot(4, 0)
-    if snapshot in (None, ctypes.c_void_p(-1).value):
-        return False
-    ids = []
-    try:
-        entry = Entry()
-        entry.size = ctypes.sizeof(entry)
-        present = kernel.Thread32First(snapshot, ctypes.byref(entry))
-        while present:
-            if entry.owner == proc.pid:
-                ids.append(entry.thread)
-            present = kernel.Thread32Next(snapshot, ctypes.byref(entry))
-        if len(ids) != 1 or proc.poll() is not None:
-            return False
-        thread = kernel.OpenThread(2, False, ids[0])
-        if not thread:
-            return False
-        try:
-            return kernel.ResumeThread(thread) == 1
-        finally:
-            kernel.CloseHandle(thread)
-    finally:
-        kernel.CloseHandle(snapshot)
+    native_spawn.resume(proc)
+    return True
 
 
 def stop(proc, job):
     protected = True
     if job is not None:
-        protected = process_tree.terminate_job(job)
+        try:
+            protected = process_tree.terminate_job(job)
+        except BaseException:
+            # The Job value was consumed by this attempt even if its receipt
+            # was lost. Still reap the exact root owner; never reuse the Job.
+            protected = False
     if proc is not None:
         try:
             if proc.poll() is None:
                 proc.kill()
             proc.wait(timeout=3)
-        except (OSError, subprocess.SubprocessError):
+            if isinstance(proc, native_spawn.NativeProcess):
+                native_spawn.close_exited(proc)
+        except BaseException as exc:
+            if not isinstance(exc, Exception):
+                exc.cleanup_incomplete = True
+                exc.proc = proc
+                raise
             raise ProcessError("代理子任务未能停止，请检查本次操作状态",
-                               cleanup_incomplete=True) from None
+                               cleanup_incomplete=True, proc=proc) from None
     if not protected:
         raise ProcessError("无法确认代理进程树已全部回收，请检查本次操作状态",
-                           cleanup_incomplete=True)
+                           cleanup_incomplete=True, proc=proc)
 
 
 def _spawn_owned(argv, *, cwd, env):
@@ -91,15 +65,24 @@ def _spawn_owned(argv, *, cwd, env):
         raise ProcessError("无法建立代理子任务保护，已停止操作")
     proc = None
     try:
-        proc = subprocess.Popen(argv, executable=argv[0], cwd=cwd, env=env, shell=False,
-                                creationflags=0x4 | subprocess.CREATE_NO_WINDOW,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                stdin=subprocess.DEVNULL, close_fds=True)
+        proc = native_spawn.create_suspended(argv, cwd=cwd, env=env)
+        native_spawn.require_mitigations(proc)
         if not process_tree.assign_job(job, proc) or not _resume(proc):
             raise ProcessError("无法绑定代理子任务保护，已停止操作")
         return proc, job
     except BaseException as exc:
-        stop(proc, job)
+        if proc is None:
+            proc = getattr(exc, "proc", None)
+        try:
+            stop(proc, job)
+        except ProcessError:
+            raise ProcessError("代理子任务启动收尾状态无法确认，已停止操作",
+                               cleanup_incomplete=True, proc=proc) from None
+        if proc is None and getattr(exc, "cleanup_incomplete", False):
+            # A previous unknown owner is retained by the native boundary;
+            # closing this attempt's empty Job cannot resolve that state.
+            raise ProcessError("代理原生资源状态未确认，已停止新的启动",
+                               cleanup_incomplete=True) from None
         if not isinstance(exc, Exception):
             raise
         raise ProcessError("代理子任务未能安全启动，已停止操作") from None
@@ -148,4 +131,6 @@ def start(argv, *, cwd, env=None):
             stop(proc, job)
         if isinstance(exc, ProcessError) or not isinstance(exc, Exception):
             raise
-        raise ProcessError("代理启动文件或保护未通过校验，已停止操作") from None
+        raise ProcessError("代理启动文件或保护未通过校验，已停止操作",
+                           cleanup_incomplete=bool(getattr(exc, "cleanup_incomplete", False)),
+                           proc=getattr(exc, "proc", None)) from None
