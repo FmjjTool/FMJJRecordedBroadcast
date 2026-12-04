@@ -186,11 +186,13 @@ def image_png(source, *, max_bytes=_DEFAULT_BYTES, max_pixels=40_000_000,
 def image_jpeg(source, *, width=1920, height=1080, quality=90, jpeg_bytes=2 * 1024 * 1024,
                max_bytes=_DEFAULT_BYTES, max_pixels=40_000_000, max_side=8192,
                max_frames=128, max_total_pixels=80_000_000, allowed_formats=None,
-               timeout=10.0, check=None) -> bytes:
-    """Generate an RGB JPEG thumbnail in the worker, bounded before IPC."""
+               timeout=10.0, check=None, preserve_size=False) -> bytes:
+    """Generate a bounded RGB JPEG; original dimensions are explicit opt-in."""
+    if type(preserve_size) is not bool:
+        raise ImageSafetyError("input")
     formats = _formats(allowed_formats)
     data, remaining, checkpoint = _source(source, max_bytes, timeout, check)
     return jpeg_image(data, max_bytes=max_bytes, max_pixels=max_pixels, max_side=max_side,
         max_frames=max_frames, max_total_pixels=max_total_pixels, width=width, height=height,
-        quality=quality, jpeg_bytes=jpeg_bytes, allowed_formats=formats,
+        quality=quality, jpeg_bytes=jpeg_bytes, allowed_formats=formats, preserve_size=preserve_size,
         timeout=remaining, check=checkpoint)
