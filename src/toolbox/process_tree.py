@@ -422,7 +422,7 @@ def create_suspended_process(executable):
         pin = None
         return proc
     except BaseException as error:
-        if owner is not None and not owner["returned"]:
+        if owner is not None and not owner["returned"] and not created:
             # The output buffer stays with the pending owner; an exceptional
             # native return is not permission to close unconfirmed handles.
             _retain_suspended_creation(owner)

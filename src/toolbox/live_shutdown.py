@@ -20,6 +20,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from .output_privacy import final_log_text
+
 # 音轨录制产物不转 mp4
 _AUDIO_EXTS = {".m4a", ".aac", ".mp3", ".wav"}
 _SEGMENT_RE = re.compile(r"^(?P<base>.+)_(?P<index>\d{3})$")
@@ -130,7 +132,7 @@ def package_file(path, progress=None) -> dict:
 
     if proc.returncode != 0 or not out.exists() or _size(out) <= 0:
         detail = (proc.stderr or b"").decode("utf-8", "ignore").strip().splitlines()
-        result["message"] = "打包失败：" + (detail[-1][:120] if detail else "ffmpeg 返回错误")
+        result["message"] = "打包失败：" + (final_log_text(detail[-1], "ffmpeg 返回错误")[:120] if detail else "ffmpeg 返回错误")
         return result
 
     result.update({"ok": True, "output": str(out),

@@ -252,6 +252,7 @@ class _DriverOwner:
         if _BLOCKED.is_set():
             raise _error('cleanup')
         self.files = self.process = self.job = None
+        self._spawn_pending = False
         self.browser_pins = []
         self.incoming = queue.Queue(maxsize=4)
         self.outgoing = queue.Queue(maxsize=4)
@@ -278,12 +279,14 @@ class _DriverOwner:
             self.job = create_kill_job()
             if self.job is None:
                 raise _error('driver')
+            self._spawn_pending = True
             self.process = subprocess.Popen(
                 [str(self.files.executable), '--no-addons', '--no-global-search-paths',
                  str(self.files.entrypoint), 'run-driver'],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 cwd=self.files.executable.parent, env=environment, bufsize=0,
                 close_fds=True, creationflags=0x08000000 | 0x00000004)
+            self._spawn_pending = False
             if not assign_job(self.job, self.process):
                 raise _error('driver')
             _resume_windows(self.process)
@@ -339,7 +342,7 @@ class _DriverOwner:
         except EOFError:
             if not self.stop_requested.is_set():
                 self.fail('driver')
-        except Exception:
+        except BaseException:
             self.fail('driver')
 
     def _write(self):
@@ -359,7 +362,7 @@ class _DriverOwner:
                         raise OSError
                     view = view[count:]
             self.process.stdin.close()
-        except Exception:
+        except BaseException:
             if not self.stop_requested.is_set():
                 self.fail('driver')
 
@@ -371,7 +374,7 @@ class _DriverOwner:
                 if total > _MAX_STDERR:
                     self.fail('output')
                     return
-        except Exception:
+        except BaseException:
             self.fail('driver')
 
     def send(self, data):
@@ -414,7 +417,7 @@ class _DriverOwner:
                 if self.reason is not None or exited or (stopping is not None and now - stopping > _STOP_SECONDS):
                     break
                 self.done.wait(.02)
-        except Exception:
+        except BaseException:
             self.fail('driver')
         finally:
             self._finish()
@@ -436,7 +439,9 @@ class _DriverOwner:
         if self.done.is_set():
             return
         self.stop_requested.set()
-        preserve_inputs = self.reason == 'cleanup'
+        preserve_inputs = (self.reason == 'cleanup'
+                           or (getattr(self, '_spawn_pending', False)
+                               and self.process is None))
         ok = True
         if self.job is not None:
             try:
