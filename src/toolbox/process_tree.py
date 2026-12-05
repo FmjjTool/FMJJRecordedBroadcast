@@ -74,6 +74,9 @@ def _suspended_environment_block():
 def _discard_suspended_creation(info, kernel32=None):
     """Reap only our not-yet-transferred suspended child; retain failed handles."""
     try:
+        attempted = getattr(info, "_close_attempted", None)
+        if attempted is not None and "hProcess" in attempted:
+            return False
         handle = int(info.hProcess)
         if not _valid_handle(handle):
             return False
@@ -85,7 +88,6 @@ def _discard_suspended_creation(info, kernel32=None):
         if state != 0:
             return False
         closed = True
-        attempted = getattr(info, "_close_attempted", None)
         if attempted is None:
             attempted = info._close_attempted = set()
         for name in ("hThread", "hProcess"):

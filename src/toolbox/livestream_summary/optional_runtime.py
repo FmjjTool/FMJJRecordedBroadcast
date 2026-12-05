@@ -88,6 +88,7 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _CREATE_SUSPENDED = 0x00000004
 _INFERENCE_CLEANUP_BLOCKED = threading.Event()
 _RETAINED_SESSIONS = []
+_RETAINED_GUARDS = []
 _CLEANUP_MESSAGE = "本地推理进程收尾未确认，已保留组件占用并阻止再次启动"
 
 
@@ -192,11 +193,41 @@ class _Guard:
     def __init__(self, root):
         self.root = root
         self.handle = None
+        self._cleanup_failed = False
+        self._open_attempted = False
+        self._unlock_attempted = False
+        self._unlock_ok = False
+        self._close_attempted = False
+        self._close_ok = False
+
+    def _retain_cleanup(self):
+        self._cleanup_failed = True
+        _INFERENCE_CLEANUP_BLOCKED.set()
+        if not any(item is self for item in _RETAINED_GUARDS):
+            _RETAINED_GUARDS.append(self)
+
+    def _close_handle(self):
+        if not self._close_attempted:
+            self._close_attempted = True
+            try:
+                self.handle.close()
+                self._close_ok = True
+            except BaseException:
+                self._close_ok = False
+        return self._close_ok
 
     def __enter__(self):
+        if _INFERENCE_CLEANUP_BLOCKED.is_set() or self._cleanup_failed:
+            raise RuntimeErrorBase(_CLEANUP_MESSAGE)
+        if self.handle is not None:
+            raise RuntimeErrorBase("本地推理组件正在使用或目录不可写，请稍后重试")
+        self._open_attempted = self._unlock_attempted = self._close_attempted = False
+        self._unlock_ok = False
+        self._close_ok = False
         try:
             self.root.mkdir(parents=True, exist_ok=True)
             path = _within(self.root, ".store.lock")
+            self._open_attempted = True
             self.handle = path.open("a+b")
             if path.stat().st_size == 0:
                 self.handle.write(b"0")
@@ -208,26 +239,47 @@ class _Guard:
             else:
                 import fcntl
                 fcntl.flock(self.handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            if self.handle:
-                self.handle.close()
-                self.handle = None
-            raise RuntimeErrorBase("本地推理组件正在使用或目录不可写，请稍后重试") from exc
+        except BaseException as exc:
+            if self.handle is not None:
+                if self._close_handle():
+                    self.handle = None
+                else:
+                    self._retain_cleanup()
+            elif self._open_attempted and not isinstance(exc, OSError):
+                # An interrupted open has not transferred a closable owner.
+                self._retain_cleanup()
+            if self._cleanup_failed:
+                raise RuntimeErrorBase(_CLEANUP_MESSAGE) from None
+            if isinstance(exc, OSError):
+                raise RuntimeErrorBase("本地推理组件正在使用或目录不可写，请稍后重试") from exc
+            raise
         return self
 
     def __exit__(self, *_):
-        if self.handle:
-            handle, self.handle = self.handle, None
-            try:
-                handle.seek(0)
-                if os.name == "nt":
-                    import msvcrt
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            finally:
-                handle.close()
+        if self._cleanup_failed:
+            raise RuntimeErrorBase(_CLEANUP_MESSAGE)
+        if self.handle is not None:
+            handle = self.handle
+            if not self._unlock_attempted:
+                self._unlock_attempted = True
+                try:
+                    handle.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                    self._unlock_ok = True
+                except BaseException:
+                    self._unlock_ok = False
+            ok = self._unlock_ok
+            if not self._close_handle():
+                ok = False
+            if not ok:
+                self._retain_cleanup()
+                raise RuntimeErrorBase(_CLEANUP_MESSAGE) from None
+            self.handle = None
 
 
 def catalog():
@@ -877,29 +929,55 @@ class _LocalClient(ChatClient):
         requests = _load_requests()
         self.requests_made += 1
         finished = threading.Event()
+        monitor = None
 
         def watch():
-            while not finished.wait(0.1):
-                try:
-                    _check_cancel(flag)
-                except CancelledError:
+            try:
+                while not finished.wait(0.1):
+                    try:
+                        _check_cancel(flag)
+                    except CancelledError:
+                        self.owner._stop_child()
+                        return
+            except BaseException:
+                monitor["failed"] = True
+                with contextlib.suppress(BaseException):
                     self.owner._stop_child()
-                    return
+                self.owner._retain_cleanup()
 
-        threading.Thread(target=watch, daemon=True).start()
         try:
-            response = self.http.post(self.base_url + "/chat/completions", json=body,
-                                      headers={"Authorization": "Bearer " + self.api_key}, timeout=(3, 600))
-            with response:
+            with self.owner._close_lock:
+                if self.owner._cleanup_failed:
+                    raise RuntimeErrorBase(_CLEANUP_MESSAGE)
+                if self.owner._closed or self.owner._stopped:
+                    raise ChatError("本地推理会话已结束")
+                monitor = {"thread": threading.Thread(target=watch, daemon=True),
+                           "finished": finished, "start_attempted": False, "failed": False}
+                self.owner._request_monitors.append(monitor)
+                monitor["start_attempted"] = True
+                monitor["thread"].start()
+            try:
+                response = self.http.post(self.base_url + "/chat/completions", json=body,
+                                          headers={"Authorization": "Bearer " + self.api_key}, timeout=(3, 600))
+                with response:
+                    self._check_request_cancel(flag)
+                    if response.status_code >= 400:
+                        raise ChatError(f"本地模型请求失败（HTTP {response.status_code}），请检查上下文、模型与内存设置")
+                    return _content(response.json())
+            except (requests.RequestException, ValueError) as exc:
                 self._check_request_cancel(flag)
-                if response.status_code >= 400:
-                    raise ChatError(f"本地模型请求失败（HTTP {response.status_code}），请检查上下文、模型与内存设置")
-                return _content(response.json())
-        except (requests.RequestException, ValueError) as exc:
-            self._check_request_cancel(flag)
-            raise ChatError("本地推理连接中断，请检查模型、显卡驱动与可用内存") from exc
+                raise ChatError("本地推理连接中断，请检查模型、显卡驱动与可用内存") from exc
         finally:
-            finished.set()
+            try:
+                finished.set()
+                if monitor is not None:
+                    with self.owner._close_lock:
+                        self.owner._finish_request_monitor(monitor)
+            except BaseException:
+                with contextlib.suppress(BaseException):
+                    self.owner._stop_child()
+                self.owner._retain_cleanup()
+                raise RuntimeErrorBase(_CLEANUP_MESSAGE) from None
 
     def close(self):
         self.http.close()
@@ -928,6 +1006,9 @@ class LocalSession:
         self._stopped = False
         self._input_pins = []
         self._monitor_thread = None
+        self._monitor_start_attempted = False
+        self._spawn_pending = False
+        self._request_monitors = []
 
     def _retain_cleanup(self):
         self._cleanup_failed = True
@@ -966,9 +1047,9 @@ class LocalSession:
         _check_cancel(self.cancel)
         requests = _load_requests()
         self.guard = _Guard(self.root)
-        self.guard.__enter__()
         self._closed = False
         try:
+            self.guard.__enter__()
             opts = self.options
             _report(self.progress, 0, "正在校验本地推理组件…")
             runtime = self._pin_entry("runtime", opts["backend"],
@@ -1000,9 +1081,11 @@ class LocalSession:
             if self._job is None:
                 raise RuntimeErrorBase("无法建立本地推理进程树保护，已拒绝启动")
             try:
+                self._spawn_pending = True
                 self.process = subprocess.Popen(command, cwd=executable.parent, env=env, stdin=subprocess.DEVNULL,
                                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                                 creationflags=_NO_WINDOW | _CREATE_SUSPENDED)
+                self._spawn_pending = False
             except OSError as exc:
                 raise RuntimeErrorBase("本地推理模块无法启动，请检查文件、系统依赖与显卡驱动") from exc
             if not assign_job(self._job, self.process):
@@ -1014,13 +1097,13 @@ class LocalSession:
                 if getattr(exc, "reason", None) == "cleanup":
                     # Stop the child we know before the sticky cleanup failure
                     # prevents further attempts; keep pins and the store lease.
-                    try:
+                    with contextlib.suppress(BaseException):
                         self._stop_child()
-                    finally:
-                        self._retain_cleanup()
+                    self._retain_cleanup()
                     raise RuntimeErrorBase(_CLEANUP_MESSAGE) from None
                 raise RuntimeErrorBase("本地推理进程无法安全恢复，已拒绝启动") from None
             self._monitor_thread = threading.Thread(target=self._monitor_cancel, daemon=True)
+            self._monitor_start_attempted = True
             self._monitor_thread.start()
             self.client = _LocalClient(self, f"http://127.0.0.1:{port}/v1", token)
             _report(self.progress, 5, "正在加载本地模型，首次加载可能需要一些时间…")
@@ -1048,16 +1131,54 @@ class LocalSession:
             raise
 
     def _monitor_cancel(self):
-        while not self._stop_monitor.wait(0.1):
-            try:
-                _check_cancel(self.cancel)
-            except CancelledError:
+        try:
+            while not self._stop_monitor.wait(0.1):
+                try:
+                    _check_cancel(self.cancel)
+                except CancelledError:
+                    self._stop_child()
+                    return
+        except BaseException:
+            with contextlib.suppress(BaseException):
                 self._stop_child()
-                return
+            self._retain_cleanup()
+
+    def _finish_request_monitor(self, monitor):
+        # Caller holds _close_lock, including the normal request-finally path.
+        if not any(item is monitor for item in self._request_monitors):
+            if self._cleanup_failed:
+                raise RuntimeErrorBase(_CLEANUP_MESSAGE)
+            return
+        try:
+            if self._cleanup_failed or monitor["failed"]:
+                raise RuntimeErrorBase(_CLEANUP_MESSAGE)
+            monitor["finished"].set()
+            worker = monitor["thread"]
+            if worker is threading.current_thread():
+                raise RuntimeErrorBase(_CLEANUP_MESSAGE)
+            if worker.ident is None:
+                if monitor["start_attempted"]:
+                    raise RuntimeErrorBase(_CLEANUP_MESSAGE)
+            else:
+                worker.join(timeout=2)
+                if worker.is_alive():
+                    raise RuntimeErrorBase(_CLEANUP_MESSAGE)
+            if self._cleanup_failed or monitor["failed"]:
+                raise RuntimeErrorBase(_CLEANUP_MESSAGE)
+            self._request_monitors[:] = [item for item in self._request_monitors if item is not monitor]
+        except BaseException:
+            with contextlib.suppress(BaseException):
+                self._stop_child()
+            self._retain_cleanup()
+            raise RuntimeErrorBase(_CLEANUP_MESSAGE) from None
 
     def _stop_child(self):
         with self._process_lock:
             if self._cleanup_failed:
+                return False
+            if ((self._spawn_pending and self.process is None)
+                    or (self._job is not None and self._job_cleanup_attempted)):
+                self._retain_cleanup()
                 return False
             self._stopped = True
             ok = True
@@ -1066,11 +1187,11 @@ class LocalSession:
                 self._job_cleanup_attempted = True
                 try:
                     terminated = bool(terminate_job_preserving_handle(self._job))
-                except Exception:
+                except BaseException:
                     terminated = False
                 try:
                     closed = bool(close_job(self._job))
-                except Exception:
+                except BaseException:
                     closed = False
                 if closed:
                     self._job = None
@@ -1090,28 +1211,38 @@ class LocalSession:
                             self.process.wait(timeout=2)
                     else:
                         self.process.wait(timeout=2)
-                except Exception:
+                except BaseException:
                     ok = False
             if not ok:
                 self._retain_cleanup()
                 return False
             self.process = None
+            self._spawn_pending = False
             return True
 
     def close(self):
         with self._close_lock:
+            if self._cleanup_failed:
+                raise RuntimeErrorBase(_CLEANUP_MESSAGE)
             if self._closed:
                 return
-            self._stop_monitor.set()
-            if not self._stop_child():
-                raise RuntimeErrorBase(_CLEANUP_MESSAGE)
             try:
+                self._stop_monitor.set()
+                if not self._stop_child():
+                    raise RuntimeErrorBase(_CLEANUP_MESSAGE)
                 monitor = self._monitor_thread
-                if (monitor is not None and monitor is not threading.current_thread()
-                        and monitor.ident is not None):
+                if monitor is threading.current_thread() and monitor is not None:
+                    raise RuntimeErrorBase(_CLEANUP_MESSAGE)
+                if monitor is not None:
+                    if monitor.ident is None and self._monitor_start_attempted:
+                        raise RuntimeErrorBase(_CLEANUP_MESSAGE)
                     monitor.join(timeout=2)
                     if monitor.is_alive():
                         raise RuntimeErrorBase(_CLEANUP_MESSAGE)
+                for request_monitor in list(self._request_monitors):
+                    self._finish_request_monitor(request_monitor)
+                if self._cleanup_failed:
+                    raise RuntimeErrorBase(_CLEANUP_MESSAGE)
                 if self.client:
                     self.client.close()
                 while self._input_pins:
@@ -1121,7 +1252,7 @@ class LocalSession:
                 if self.guard:
                     self.guard.__exit__(None, None, None)
                     self.guard = None
-            except Exception:
+            except BaseException:
                 self._retain_cleanup()
                 raise RuntimeErrorBase(_CLEANUP_MESSAGE) from None
             self._closed = True

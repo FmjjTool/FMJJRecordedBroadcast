@@ -312,6 +312,8 @@ def run(cmd, *, timeout, cwd=None, env=None, input=None, stdin_file=None, captur
                 raise ProcessError("output")
             buffers[name].extend(block)
             deliver(name, block)
+        if failures:
+            raise ProcessError(failures[0])
         for name in buffers:
             deliver(name, b"", final=True)
         try:

@@ -423,7 +423,13 @@ class _DriverOwner:
         # Constructor interruption and monitor exit may arrive together.
         # Serialize them before any native handle can be consumed.
         with self._finish_lock:
-            self._finish_once()
+            try:
+                self._finish_once()
+            except BaseException:
+                self.cleanup_ok = False
+                self.reason = 'cleanup'
+                _retain(self)
+                self.done.set()
 
     def _finish_once(self):
         """Consume native cleanup once; unknown ownership is retained and blocks."""
@@ -452,13 +458,13 @@ class _DriverOwner:
             except BaseException:
                 ok = False
             for thread in self.threads:
-                if thread.ident is not None and thread is not threading.current_thread():
-                    try:
+                try:
+                    if thread.ident is not None and thread is not threading.current_thread():
                         thread.join(timeout=1)
                         if thread.is_alive():
                             ok = False
-                    except BaseException:
-                        ok = False
+                except BaseException:
+                    ok = False
             if ok:
                 for pipe in (self.process.stdin, self.process.stdout, self.process.stderr):
                     try:
@@ -558,8 +564,11 @@ class _Context:
         self.loop = self.connection = self.transport = None
         self.own_loop = False
         self.exited = False
+        self._loop_cleanup_failed = False
 
     def __enter__(self):
+        if self._loop_cleanup_failed:
+            raise _error('cleanup')
         from greenlet import greenlet
         from playwright._impl._connection import Connection
         from playwright._impl._greenlets import MainGreenlet
@@ -572,7 +581,12 @@ class _Context:
             self.own_loop = True
         if self.loop.is_running():
             raise _error('driver')
-        if importlib.metadata.version('playwright') != _VERSION:
+        try:
+            version = importlib.metadata.version('playwright')
+        except BaseException:
+            self._close_loop()
+            raise
+        if version != _VERSION:
             self._close_loop()
             raise _error('version')
         current = greenlet.getcurrent()
@@ -608,6 +622,16 @@ class _Context:
         return self.__enter__()
 
     def _close_loop(self):
+        if self._loop_cleanup_failed:
+            raise _error('cleanup')
+        try:
+            self._close_loop_once()
+        except BaseException:
+            self._loop_cleanup_failed = True
+            _retain(self)
+            raise _error('cleanup') from None
+
+    def _close_loop_once(self):
         if self.own_loop and self.loop is not None and not self.loop.is_closed():
             pending = [task for task in asyncio.all_tasks(self.loop) if not task.done()]
             for task in pending:
@@ -622,7 +646,9 @@ class _Context:
 
     def __exit__(self, *args):
         if self.exited:
-            if self.transport is not None and self.transport.owner is not None and not self.transport.owner.cleanup_ok:
+            if (self._loop_cleanup_failed or
+                    (self.transport is not None and self.transport.owner is not None
+                     and not self.transport.owner.cleanup_ok)):
                 raise _error('cleanup')
             return
         self.exited = True
