@@ -432,7 +432,8 @@ class NetdiskSession(requests.Session):
         connection = raw = None
         try:
             addresses = wire._addresses(host, self._stopped, deadline)
-            context = ssl.create_default_context()
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.load_default_certs(ssl.Purpose.SERVER_AUTH)
             connection = wire._PinnedHTTPSConnection(host, addresses,
                 min(30, max(.01, deadline - time.monotonic())), context, self._stopped, deadline)
             connection.connect()

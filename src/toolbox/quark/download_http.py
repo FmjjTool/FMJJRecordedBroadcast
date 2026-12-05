@@ -250,7 +250,8 @@ def _close_transport(connection, response=None):
 
 def _open(host, path, headers, provider, cancelled, deadline):
     addresses = _addresses(host, cancelled, deadline)
-    context = ssl.create_default_context()
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_default_certs(ssl.Purpose.SERVER_AUTH)
     if provider == "quark":
         # 与现有夸克适配一致，仍强制 CA 与原始主机名校验。
         context.set_ciphers("DEFAULT@SECLEVEL=1")
