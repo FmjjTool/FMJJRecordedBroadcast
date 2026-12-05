@@ -442,21 +442,27 @@ class PlatformPane(QWidget):
                    "修复 FLV 标签与时间戳，或重封装 TS 跳过损坏数据包；保留原文件")
         self._tbtn(bar2, "写时间码", self.on_timecode,
                    "录制完成后给文件写容器时间码（ts/flv → mp4 + tmcd 轨，画质不变）")
-        self._tbtn(bar2, "打开录制目录", lambda: _open_dir(self.manager.out_dir()))
-        self._tbtn(bar2, "清除状态", self.on_clear_states,
+        self._tbtn(bar2, "视频弹幕渲染", self.win._open_video_danmaku_render,
+                   "选择视频和弹幕文件，合成带弹幕的 MP4 片段", icon="video")
+        bar2.addStretch(1)
+        lay.addLayout(bar2)
+        bar3 = QHBoxLayout()
+        bar3.setSpacing(6)
+        self._tbtn(bar3, "打开录制目录", lambda: _open_dir(self.manager.out_dir()))
+        self._tbtn(bar3, "清除状态", self.on_clear_states,
                    "清空本页运行状态与日志（直播/录制/监控/已录时间/在线人数），"
                    "主播列表、备注和录制设置保留；正在录制会先停止并打包")
-        bar2.addStretch(1)
-        bt_dm = self._tbtn(bar2, "弹幕姬", self.win._open_danmaku_window,
+        bar3.addStretch(1)
+        bt_dm = self._tbtn(bar3, "弹幕姬", self.win._open_danmaku_window,
                            "打开弹幕姬窗口：实时弹幕、回放包、转弹幕机 TXT")
         bt_dm.setProperty("variant", "primary")
-        lay.addLayout(bar2)
+        lay.addLayout(bar3)
 
     def _build_embedded_toolbars(self, lay):
         self._build_direct_toolbars(lay, spacing=8)
 
     def _build_direct_toolbars(self, lay, spacing):
-        # 直接展示常用操作；分三行排布，避免横向溢出并保留完整按钮文字。
+        # 直接展示常用操作；后处理与目录操作分行，保留完整按钮文字。
         bar = QHBoxLayout()
         bar.setSpacing(spacing)
         self._tbtn(bar, "添加主播", self.on_add, "添加一个直播间（房间号 / 直播间链接）", icon="plus")
@@ -484,15 +490,21 @@ class PlatformPane(QWidget):
                    "修复 FLV 标签与时间戳，或重封装 TS 跳过损坏数据包；保留原文件")
         self._tbtn(bar3, "写时间码", self.on_timecode,
                    "录制完成后给文件写容器时间码（ts/flv → mp4 + tmcd 轨，画质不变）")
-        self._tbtn(bar3, "打开录制目录", lambda: _open_dir(self.manager.out_dir()))
-        self._tbtn(bar3, "清除状态", self.on_clear_states,
+        self._tbtn(bar3, "视频弹幕渲染", self.win._open_video_danmaku_render,
+                   "选择视频和弹幕文件，合成带弹幕的 MP4 片段", icon="video")
+        bar3.addStretch(1)
+        lay.addLayout(bar3)
+        bar4 = QHBoxLayout()
+        bar4.setSpacing(spacing)
+        self._tbtn(bar4, "打开录制目录", lambda: _open_dir(self.manager.out_dir()))
+        self._tbtn(bar4, "清除状态", self.on_clear_states,
                    "清空本页运行状态与日志（直播/录制/监控/已录时间/在线人数），"
                    "主播列表、备注和录制设置保留；正在录制会先停止并打包")
-        bar3.addStretch(1)
-        bt_dm = self._tbtn(bar3, "弹幕姬", self.win._open_danmaku_window,
+        bar4.addStretch(1)
+        bt_dm = self._tbtn(bar4, "弹幕姬", self.win._open_danmaku_window,
                            "打开弹幕姬窗口：实时弹幕、回放包、转弹幕机 TXT")
         bt_dm.setProperty("variant", "primary")
-        lay.addLayout(bar3)
+        lay.addLayout(bar4)
 
     # ---------- 小工具 ----------
     def _tbtn(self, layout, text, slot, tip="", *, icon=""):
@@ -2245,6 +2257,34 @@ class LiveRecordWindow(QMainWindow):
         except Exception as e:  # 弹幕窗口加载失败不应连带录制页崩掉
             QMessageBox.warning(self, "弹幕姬", f"打开失败：{e}")
 
+    def _open_video_danmaku_render(self):
+        dialog = getattr(self, "_video_danmaku_dialog", None)
+        if dialog is None:
+            try:
+                from gui_qt.danmaku_render_dialog import DanmakuRenderDialog
+                dialog = DanmakuRenderDialog(self)
+            except Exception:
+                self.toast("无法打开视频弹幕渲染，请稍后重试", "warning")
+                return
+            dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+            dialog.destroyed.connect(lambda: setattr(self, "_video_danmaku_dialog", None))
+            self._video_danmaku_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _prepare_video_danmaku_shutdown(self):
+        dialog = getattr(self, "_video_danmaku_dialog", None)
+        if dialog is None:
+            return True
+        try:
+            ready = dialog.prepare_shutdown() is True
+        except Exception:
+            ready = False
+        if not ready:
+            self.toast("视频弹幕渲染正在收尾，请稍后重试关闭", "warning")
+        return ready
+
     # ---------- 平台切换 ----------
     def switch_platform(self, key):
         if key not in self.panes:
@@ -2364,6 +2404,9 @@ class LiveRecordWindow(QMainWindow):
         self.statusBar().showMessage(msg, 4000)
 
     def closeEvent(self, event):
+        if not self._prepare_video_danmaku_shutdown():
+            event.ignore()
+            return
         if not self.confirm_shutdown(self):
             event.ignore()
             return
@@ -2390,6 +2433,8 @@ class LiveRecordWindow(QMainWindow):
         super().closeEvent(event)
 
     def shutdown(self):
+        if not self._prepare_video_danmaku_shutdown():
+            return False
         previews_closed = [p.preview.close() for p in self.panes.values()]
         if not all(previews_closed):
             self.toast("直播预览尚未完成收尾，请稍后重试关闭", "warning")
@@ -2519,6 +2564,8 @@ class LiveRecordWindow(QMainWindow):
 
     def stop_and_package(self, parent=None) -> bool:
         """逐个停止录制 → 等文件写完 → 合并分段并封装 mp4（显示进度）。"""
+        if not self._prepare_video_danmaku_shutdown():
+            return False
         act = self.activity()
         outputs = [item["output"] for item in act["recording"] if item["output"]]
         total = max(1, len(outputs))
