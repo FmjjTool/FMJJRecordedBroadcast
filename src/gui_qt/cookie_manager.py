@@ -886,18 +886,52 @@ class CookieManagerDialog(QDialog):
         # 同名不同域 Cookie（如 5sing 的会话 Cookie 可能同时挂在 5sing.kugou.com
         # 与 .kugou.com 上）：主值验证不过时逐个换着试
         jar_alt: dict[str, list[str]] = {}
+        capture_lock = threading.RLock()
         probe = {"ok": None, "name": "", "running": False, "last": 0.0,
                  "sig": -1, "best": ""}
 
         def _jar_str(d: dict) -> str:
             return "; ".join(f"{k}={v}" for k, v in d.items())
 
-        def _capture_signature():
+        def _capture_snapshot():
+            with capture_lock:
+                return dict(jar), {name: list(values)
+                                   for name, values in jar_alt.items()}
+
+        def _replace_capture(cookies):
+            # A successful cookies() call is a complete current snapshot.
+            # Build first: a failed read/parse must keep the last good snapshot.
+            current, alternatives = {}, {}
+            if plat == "douyin":
+                from toolbox.douyin_cookie_capture import replace_douyin_capture_jar
+                cookies = replace_douyin_capture_jar(current, cookies)
+            for cookie in cookies:
+                name, value = cookie.get("name"), cookie.get("value")
+                if name and value:
+                    previous = current.get(name)
+                    if previous is not None and previous != value:
+                        values = alternatives.setdefault(name, [])
+                        if previous not in values:
+                            values.append(previous)
+                    current[name] = value
+            with capture_lock:
+                jar.clear()
+                jar.update(current)
+                jar_alt.clear()
+                jar_alt.update(alternatives)
+
+        def _capture_signature(cookie_jar=None, cookie_alts=None):
+            if cookie_jar is None or cookie_alts is None:
+                cookie_jar, cookie_alts = _capture_snapshot()
             if plat == "douyin":
                 from toolbox.douyin_cookie_capture import cookie_capture_signature
-                return cookie_capture_signature(jar)
+                return cookie_capture_signature(cookie_jar)
             import hashlib
-            payload = repr(sorted((str(k), str(val)) for k, val in jar.items()))
+            # A verified alternate is valid only while it is still present.
+            payload = repr((
+                sorted((str(k), str(val)) for k, val in cookie_jar.items()),
+                sorted((str(k), tuple(str(value) for value in values[:2]))
+                       for k, values in cookie_alts.items())))
             return hashlib.sha256(payload.encode("utf-8", errors="replace")).digest()
 
         def _capture_signature_for_seed():
@@ -909,19 +943,24 @@ class CookieManagerDialog(QDialog):
                                   for k, val in seeded_cookie_jar.items()))
             return hashlib.sha256(payload.encode("utf-8", errors="replace")).digest()
 
-        def _variants():
+        def _variants(cookie_jar=None, cookie_alts=None):
             """捕获到的 Cookie 串候选：主值 + 同名备选（一次只换一个名）。"""
-            yield _jar_str(jar)
-            for name, alts in jar_alt.items():
+            if cookie_jar is None or cookie_alts is None:
+                cookie_jar, cookie_alts = _capture_snapshot()
+            yield _jar_str(cookie_jar)
+            for name, alts in cookie_alts.items():
                 for v in alts[:2]:
-                    d = dict(jar)
+                    d = dict(cookie_jar)
                     d[name] = v
                     yield _jar_str(d)
 
         def _paint_cap():
-            n = len(jar)
-            cap_lbl.setToolTip("、".join(sorted(jar)))
-            hit = any(k in jar for k in auth_keys)
+            if state["stop"].is_set():
+                return
+            capture_jar, capture_alts = _capture_snapshot()
+            n = len(capture_jar)
+            cap_lbl.setToolTip("、".join(sorted(capture_jar)))
+            hit = any(k in capture_jar for k in auth_keys)
             if not need_remote:
                 cap_lbl.setText(f"  已捕获 {n} 个 Cookie" + (
                     f"（检测到登录特征 {self_keys}）" if hit
@@ -930,7 +969,10 @@ class CookieManagerDialog(QDialog):
                     "color: #2e7d32; padding: 4px;" if hit else "color: #888; padding: 4px;")
                 return
             # 需要站内接口确认：接口结论优先，接口没结论时才用 Cookie 名兜底
-            ok, name = probe["ok"], probe["name"]
+            current_probe = (probe["sig"] ==
+                             _capture_signature(capture_jar, capture_alts))
+            ok, name = ((probe["ok"], probe["name"])
+                        if current_probe else (None, ""))
             if ok is True:
                 txt, color = (f"  已捕获 {n} 个 Cookie（已登录"
                               + (f"：{name}" if name else "") + "）"), "#2e7d32"
@@ -961,16 +1003,18 @@ class CookieManagerDialog(QDialog):
             在页面里跑 JSONP 会受页面协议/CORS 限制，这里在后台线程请求接口；
             主值不通过时把同名不同域的备选值也试一遍。
             """
-            if not need_remote or not jar or probe["running"]:
+            capture_jar, capture_alts = _capture_snapshot()
+            if (state["stop"].is_set() or not need_remote
+                    or not capture_jar or probe["running"]):
                 return
             now = time.time()
-            sig = _capture_signature()
+            sig = _capture_signature(capture_jar, capture_alts)
             if not force and sig == probe["sig"]:
                 if probe["ok"] is not None or now - probe["last"] < 5:
                     return
             probe["sig"], probe["last"], probe["running"] = sig, now, True
             probe["ok"], probe["name"], probe["best"] = None, "", ""
-            candidates = list(_variants())[:4]
+            candidates = list(_variants(capture_jar, capture_alts))[:4]
             _paint_cap()
 
             def run():
@@ -986,6 +1030,8 @@ class CookieManagerDialog(QDialog):
 
                 def done():
                     probe["running"] = False
+                    if state["stop"].is_set():
+                        return
                     if _capture_signature() != sig:
                         probe["ok"], probe["name"], probe["best"] = None, "", ""
                         _remote_check(force=True)
@@ -1000,13 +1046,16 @@ class CookieManagerDialog(QDialog):
 
         def _captured_login() -> bool:
             """本次捕获是否已经拿到登录态（供「已获取」判断要不要确认覆盖）。"""
+            capture_jar, capture_alts = _capture_snapshot()
             if plat == "douyin":
                 from toolbox.douyin_cookie_capture import is_verified_douyin_capture
                 return is_verified_douyin_capture(
-                    jar, probe["ok"], probe["sig"])
-            if any(k in jar for k in auth_keys):
+                    capture_jar, probe["ok"], probe["sig"])
+            if any(k in capture_jar for k in auth_keys):
                 return True
-            return need_remote and probe["ok"] is True
+            return (need_remote and probe["ok"] is True
+                    and probe["sig"] ==
+                    _capture_signature(capture_jar, capture_alts))
 
         def _refresh_cap():
             _paint_cap()
@@ -1413,19 +1462,7 @@ class CookieManagerDialog(QDialog):
                             continue
                         try:
                             captured_cookies = ctx.cookies()
-                            if plat == "douyin":
-                                from toolbox.douyin_cookie_capture import replace_douyin_capture_jar
-                                captured_cookies = replace_douyin_capture_jar(
-                                    jar, captured_cookies)
-                            for c in captured_cookies:
-                                n, val = c.get("name"), c.get("value")
-                                if n and val:
-                                    prev = jar.get(n)
-                                    if prev is not None and prev != val:
-                                        alts = jar_alt.setdefault(n, [])
-                                        if prev not in alts:
-                                            alts.append(prev)
-                                    jar[n] = val
+                            _replace_capture(captured_cookies)
                             # 只读取当前页面/框架：完整 storage_state 会临时开页，
                             # 扫码跨域期间不应每 6 秒触发这类辅助页面导航。
                             if plat == "tcdoc" and poll_i % 4 == 0:
@@ -1567,14 +1604,24 @@ class CookieManagerDialog(QDialog):
             b.show()
 
         def _do_save():
-            # 站内接口验证通过的那一组候选优先（同名不同域时才是对的会话 Cookie）
-            cookie_str = probe["best"] or _jar_str(jar)
+            if state["stop"].is_set():
+                return
+            capture_jar, capture_alts = _capture_snapshot()
+            if not capture_jar:
+                _info_box(QMessageBox.Warning, "无 Cookie",
+                          "尚未捕获到任何 Cookie，请先在页面完成登录")
+                return
+            # Reuse a verified alternate only for the exact current snapshot.
+            cookie_str = (probe["best"]
+                          if probe["sig"] ==
+                          _capture_signature(capture_jar, capture_alts)
+                          else "") or _jar_str(capture_jar)
             if plat == "douyin":
                 from toolbox.douyin_cookie_capture import save_cookie_capture
             try:
                 if plat == "douyin":
                     save_cookie_capture(
-                        jar, auth.set_cookie,
+                        capture_jar, auth.set_cookie,
                         verification_ok=probe["ok"],
                         verification_signature=probe["sig"],
                         initial_cookie_jar=seeded_cookie_jar)
@@ -1596,7 +1643,8 @@ class CookieManagerDialog(QDialog):
             dlg.close()
 
         def save_now():
-            if not jar:
+            capture_jar, _ = _capture_snapshot()
+            if not capture_jar:
                 _info_box(QMessageBox.Warning, "无 Cookie",
                           "尚未捕获到任何 Cookie，请先在页面完成登录")
                 return
@@ -1623,7 +1671,7 @@ class CookieManagerDialog(QDialog):
                         why += "／站内接口"
                     _confirm_box(
                         "覆盖确认",
-                        f"当前捕获 {len(jar)} 个 Cookie，但未检测到登录态（{why}）。\n"
+                        f"当前捕获 {len(capture_jar)} 个 Cookie，但未检测到登录态（{why}）。\n"
                         "保存会覆盖已存的有效登录，确定吗？",
                         _do_save)
                     return
