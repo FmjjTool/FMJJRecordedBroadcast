@@ -33,7 +33,10 @@ _IO_FAILURE = "报告写入失败，请检查导出目录后重试"
 
 
 class ReportOutputError(OSError):
-    """Resource/shape/path refusal; callers must not silently ignore it."""
+    """Resource/shape/path refusal; it must not be reported as a saved output.
+
+    Ordinary journals are best-effort; required reports and bound journals stop.
+    """
 
 
 class ReportBudget:

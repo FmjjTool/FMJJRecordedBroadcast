@@ -768,9 +768,13 @@ def apply_plan(plan: PlatformPlan, cookie: dict[str, str], *,
             raise ValueError
         present = set(present)
     except Exception:
-        result.stopped = "无法核对远端歌单内容，已停止添加；请核对歌单与执行报告"
-        _write_journal(journal_path, result, metadata=binding)
-        return result
+        if binding:
+            result.stopped = "无法核对远端歌单内容，已停止添加；请核对歌单与执行报告"
+            _write_journal(journal_path, result, metadata=binding)
+            return result
+        # Ordinary creation retains its established best-effort deduplication.
+        # Failure of this optional read must not prevent adding the selection.
+        present = set()
     if present:
         kept = []
         normalized = {str(x).upper() for x in present if x}
@@ -985,17 +989,13 @@ def _write_journal(path, result: ApplyResult, *, metadata: dict | None = None) -
     """
     if not path:
         return
-    from toolbox.playlist_report_output import ReportOutputError, write_report_json
+    from toolbox.playlist_report_output import write_report_json
     try:
         write_report_json(path, {
             **result.to_dict(),
             **(metadata or {}),
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         }, indent=1)
-    except ReportOutputError:
-        if metadata:
-            raise OSError("执行日志保存失败，已停止后续添加；请核对歌单与执行报告") from None
-        raise
     except Exception:
         if metadata:
             raise OSError("执行日志保存失败，已停止后续添加；请核对歌单与执行报告") from None
