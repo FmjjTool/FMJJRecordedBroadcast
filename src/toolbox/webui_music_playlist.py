@@ -474,51 +474,6 @@ def apply(payload: dict, on_log=None, is_cancelled=None) -> dict:
         if slot_note:
             log(f"{plan.platform_name} 建单账号：{slot_note}")
         journal = report_dir / f"journal_{plan.platform}.json"
-        binding = None
-        execution = {}
-        if plan.platform in ("netease", "qq", "kugou", "kuwo", "5sing"):
-            if plan.platform == "5sing":
-                try:
-                    normalized = [(item, plan.writer.normalize_native_song(item.target))
-                                  for item in plan.selected(include_uncertain)]
-                    for item, song in normalized:
-                        item.target = song
-                except Exception:
-                    results.append({"platform": plan.platform, "platform_name": plan.platform_name,
-                                    "playlist_name": plan.playlist_name,
-                                    "stopped": "5sing 曲目标识无法核对，未开始创建或添加；请重新预览"})
-                    continue
-            # Capture the effective selection after manual checkboxes and the
-            # include-uncertain option, preserving the earlier matching preview.
-            effective = plan.to_dict()
-            for row, item in zip(effective["items"], plan.items):
-                row["selected"] = item.is_selected(include_uncertain)
-            execution_report = _write_report({
-                "mode": "preview", "resume_schema": 1,
-                "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "source": cached.get("source") or "", "plans": [effective],
-            }, unique=True)
-            if not execution_report:
-                results.append({"platform": plan.platform, "platform_name": plan.platform_name,
-                                "playlist_name": plan.playlist_name,
-                                "stopped": "实际执行计划报告保存失败，未开始创建或添加；请检查导出目录后重试"})
-                log(f"{plan.platform_name}实际执行计划报告保存失败，已跳过本平台")
-                continue
-            execution["execution_preview_report"] = Path(execution_report).name
-            identity = _journal_identity(plan.platform, cookie)
-            encrypted_id = identity.get("encrypted_account_id")
-            qq_verified = (plan.platform != "qq" or
-                           (isinstance(encrypted_id, str) and 0 < len(encrypted_id) <= 256
-                            and all(33 <= ord(char) <= 126 for char in encrypted_id)))
-            if identity.get("ok") is True and identity.get("account_id") and qq_verified:
-                binding = {"account_id": identity["account_id"],
-                           "preview_report": execution["execution_preview_report"]}
-            else:
-                log(f"{plan.platform_name}原账号标识未能验证，本次执行日志将无法自动恢复")
-            execution["resume_bound"] = binding is not None
-            if plan.platform not in ("netease", "qq"):
-                execution["resume_block_reason"] = plan.writer.recovery_block_reason
-                log(f"{plan.platform_name}日志恢复执行受阻：{plan.writer.recovery_block_reason}")
         try:
             result = service.apply_plan(
                 plan, cookie,
@@ -526,21 +481,18 @@ def apply(payload: dict, on_log=None, is_cancelled=None) -> dict:
                 journal_path=journal,
                 on_progress=lambda done, total, message, p=plan.platform_name:
                     log(f"{p} {done}/{total}：{message}"),
-                cancel=_CancelFlag(cancel),
-                **({"journal_metadata": binding} if binding is not None else {}))
+                cancel=_CancelFlag(cancel))
         except Exception as exc:  # noqa: BLE001
             results.append({
                 "platform": plan.platform,
                 "platform_name": plan.platform_name,
                 "playlist_name": plan.playlist_name,
                 "stopped": str(exc),
-                **execution,
             })
             log(f"{plan.platform_name} 失败：{exc}")
             continue
         data = result.to_dict()
         data["platform_name"] = plan.platform_name
-        data.update(execution)
         results.append(data)
         log(f"{plan.platform_name}：已添加 {len(data.get('added') or [])} 首，"
             f"失败 {len(data.get('failed') or [])} 首，"

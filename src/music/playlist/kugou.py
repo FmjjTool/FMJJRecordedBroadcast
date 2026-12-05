@@ -266,6 +266,123 @@ class KugouPlaylistWriter(BasePlaylistWriter):
         got_name = str(info.get("name") or "").strip()
         return not (name and got_name and got_name != str(name).strip())
 
+    def playlist_exists_ordinary(self, playlist_id: str, cookie: dict[str, str], *,
+                                 name: str = "",
+                                 transport: Optional[httpx.BaseTransport] = None) -> bool:
+        """只读核对当前账号的历史歌单；不换票或更新 App 会话缓存。"""
+        if (type(playlist_id) is not str or not playlist_id.isascii()
+                or not playlist_id.isdecimal() or not 0 < len(playlist_id) <= 20
+                or playlist_id.startswith("0") or type(name) is not str
+                or not name.strip() or type(cookie) is not dict):
+            return False
+        try:
+            from ..kugou_app_auth import cached_token
+            import zlib
+
+            userid = _kugoo_userid(cookie)
+            if (not userid.isascii() or not userid.isdecimal()
+                    or not 0 < len(userid) <= 20 or userid.startswith("0")):
+                return False
+            token = cached_token(userid)
+            if type(token) is not str or not token:
+                return False
+            global_id = f"collection_3_{userid}_{playlist_id}_0"
+            mid = _cookie_value(cookie, "kg_mid", "mid", "KUGOU_API_MID") or "-"
+            dfid = _cookie_value(cookie, "kg_dfid", "dfid") or "-"
+            clienttime = int(time.time())
+            payload = json.dumps(
+                {"data": [{"global_collection_id": global_id, "userid": 0,
+                           "specialid": 0}], "userid": 0, "token": ""},
+                ensure_ascii=False, separators=(",", ":"),
+            )
+            params = {
+                "dfid": dfid, "mid": mid, "uuid": "-", "appid": APPID,
+                "clientver": CLIENTVER, "clienttime": clienttime,
+                "token": token, "userid": userid,
+            }
+            params["signature"] = sign_params(params, payload)
+            headers = {
+                "User-Agent": ANDROID_UA, "dfid": dfid, "mid": mid,
+                "clienttime": str(clienttime), "kg-rc": "1",
+                "kg-thash": "5d816a0", "kg-rec": "1",
+                "kg-rf": "B9EDA08A64250DEFFBCADDEE00F8F25F",
+                "Content-Type": "application/json", "Accept-Encoding": "gzip, identity",
+            }
+            maximum = 1024 * 1024
+            deadline = time.monotonic() + 30.0
+            with httpx.Client(
+                timeout=20.0, follow_redirects=False, verify=True,
+                cookies=cookie, transport=transport,
+            ) as client:
+                with client.stream(
+                    "POST", "https://gateway.kugou.com/pubsongs/v3/get_list_info",
+                    params=params, content=payload, headers=headers,
+                ) as response:
+                    if not 200 <= response.status_code < 300:
+                        return False
+                    media_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
+                    if (len(response.headers.get_list("content-type")) != 1
+                            or media_type not in ("application/json", "text/json", "text/plain")):
+                        return False
+                    encoding = response.headers.get("content-encoding", "identity").strip().lower()
+                    if encoding not in ("identity", "gzip"):
+                        return False
+                    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
+                    length = response.headers.get("content-length")
+                    if length is not None and (not length.isascii() or not length.isdecimal()
+                                               or len(length) > 10 or int(length) > maximum):
+                        return False
+                    raw, received = bytearray(), 0
+                    for chunk in response.iter_raw():
+                        received += len(chunk)
+                        if time.monotonic() > deadline or received > maximum:
+                            return False
+                        if decoder is not None:
+                            chunk = decoder.decompress(chunk, maximum - len(raw) + 1)
+                            if decoder.unused_data or decoder.unconsumed_tail:
+                                return False
+                        if time.monotonic() > deadline or len(raw) + len(chunk) > maximum:
+                            return False
+                        raw.extend(chunk)
+                    if length is not None and received != int(length):
+                        return False
+                    if decoder is not None and not decoder.eof:
+                        return False
+            if time.monotonic() > deadline:
+                return False
+
+            def unique_object(pairs):
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("duplicate response key")
+                    result[key] = value
+                return result
+
+            def invalid_constant(value):
+                raise ValueError("invalid response constant")
+
+            body = json.loads(raw, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+            if not isinstance(body, dict):
+                return False
+            if "status" in body and (type(body["status"]) is not int or body["status"] != 1):
+                return False
+            codes = [body[key] for key in ("error_code", "errcode", "code") if key in body]
+            if any(type(code) not in (int, str) or str(code) != "0" for code in codes):
+                return False
+            if body.get("status") != 1 and not codes:
+                return False
+            items = body.get("data")
+            if not isinstance(items, list) or len(items) != 1 or not isinstance(items[0], dict):
+                return False
+            info = items[0]
+            return bool(not info.get("deleted") and not info.get("is_drop")
+                        and type(info.get("name")) is str and info["name"] == name
+                        and ("global_collection_id" not in info
+                             or info["global_collection_id"] == global_id))
+        except Exception:  # noqa: BLE001 - 只读检查失败时不复用，也不刷新凭据
+            return False
+
     def playlist_url(self, playlist_id: str, cookie: dict[str, str], *,
                      name: str = "",
                      transport: Optional[httpx.BaseTransport] = None) -> str:

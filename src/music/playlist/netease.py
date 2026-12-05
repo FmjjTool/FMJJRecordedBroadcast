@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import json
+import time
+import zlib
 from typing import Optional
 
 import httpx
@@ -146,6 +148,133 @@ class NeteasePlaylistWriter(BasePlaylistWriter):
             _error_message(body, "添加歌曲失败"),
             platform=self.platform, phase="add",
         )
+
+    def add_songs_ordinary(self, playlist_id: str, songs: list[SongInfo],
+                           cookie: dict[str, str], *,
+                           transport: Optional[httpx.BaseTransport] = None,
+                           progress=None) -> AddSongsResult:
+        """Use the ordinary body receipt without imposing recovery's HTTP 200 gate.
+
+        Only a successful HTTP response and explicit platform success can pass.
+        Response bounds, fixed HTTPS target and no write replay still apply.
+        """
+        result = AddSongsResult()
+        if not songs:
+            return result
+        try:
+            playlist_id = _snapshot_id(playlist_id)
+        except ValueError:
+            raise ParseChangedError("网易云歌单 ID 无效", platform=self.platform, phase="add") from None
+        track_ids = []
+        for song in songs:
+            if not song.song_id:
+                result.failed.append((song.song_name or song.song_id, "缺少网易云歌曲 ID"))
+                continue
+            try:
+                _snapshot_id(song.song_id)
+            except ValueError:
+                result.failed.append((song.song_name or song.song_id, "网易云歌曲 ID 无效"))
+                continue
+            track_ids.append(song.song_id)
+        if not track_ids:
+            return result
+        data = {
+            "op": "add", "pid": playlist_id,
+            "trackIds": json.dumps([int(track_id) for track_id in track_ids], separators=(",", ":")),
+            "imme": "true",
+        }
+        csrf = self._csrf(cookie)
+        if csrf:
+            data["csrf_token"] = csrf
+        headers = {
+            "Referer": f"{BASE}/", "X-Requested-With": "XMLHttpRequest",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept-Encoding": "identity",
+        }
+        body = self._ordinary_add_response(cookie, data, headers, transport)
+        code = _code(body)
+        if code == 200:
+            result.added.extend(track_ids)
+            if progress:
+                progress(len(track_ids), len(track_ids))
+            return result
+        if code in (301, 302, 401):
+            raise AuthRequiredError(
+                "登录状态不可用，请先在账号管理中重新登录",
+                platform=self.platform, phase="add",
+            )
+        if code == 429:
+            raise RateLimitedError(
+                "网易云请求过于频繁，请稍后再试",
+                platform=self.platform, phase="add", retryable=True,
+            )
+        raise PlatformRejectedError(
+            _error_message(body, "添加歌曲失败"), platform=self.platform, phase="add",
+        )
+
+    def _ordinary_add_response(self, cookie: dict[str, str], data: dict, headers: dict, transport) -> dict:
+        maximum = 1024 * 1024
+        deadline = time.monotonic() + 30.0
+        try:
+            with self._client(cookie, transport) as client:
+                with client.stream(
+                    "POST", f"{BASE}/api/playlist/manipulate/tracks",
+                    data=data, headers=headers, follow_redirects=False,
+                ) as response:
+                    if response.status_code in (401, 403):
+                        raise AuthRequiredError("登录已失效", platform=self.platform, phase="add")
+                    if response.status_code == 429:
+                        raise RateLimitedError(
+                            "网易云请求过于频繁，请稍后再试", platform=self.platform,
+                            phase="add", retryable=True,
+                        )
+                    if not 200 <= response.status_code < 300:
+                        raise ValueError("unexpected HTTP status")
+                    media_type = response.headers.get("content-type", "").split(";")[0].strip().lower()
+                    if (len(response.headers.get_list("content-type")) != 1
+                            or media_type not in ("application/json", "text/json", "text/plain")):
+                        raise ValueError("unexpected content type")
+                    encoding = response.headers.get("content-encoding", "identity").strip().lower()
+                    if encoding not in ("identity", "gzip"):
+                        raise ValueError("unexpected compression")
+                    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
+                    length = response.headers.get("content-length")
+                    if length is not None and (not length.isascii() or not length.isdecimal()
+                                               or len(length) > 10 or int(length) > maximum):
+                        raise ValueError("invalid response length")
+                    raw, received = bytearray(), 0
+                    for chunk in response.iter_raw():
+                        received += len(chunk)
+                        if time.monotonic() > deadline or received > maximum:
+                            raise ValueError("response limit")
+                        if decoder is not None:
+                            chunk = decoder.decompress(chunk, maximum - len(raw) + 1)
+                            if decoder.unused_data or decoder.unconsumed_tail:
+                                raise ValueError("unexpected gzip data")
+                        if time.monotonic() > deadline or len(raw) + len(chunk) > maximum:
+                            raise ValueError("response limit")
+                        raw.extend(chunk)
+                    if length is not None and received != int(length):
+                        raise ValueError("incomplete response")
+                    if decoder is not None and not decoder.eof:
+                        raise ValueError("incomplete gzip response")
+            if time.monotonic() > deadline:
+                raise ValueError("response deadline")
+            body = json.loads(raw, object_pairs_hook=_snapshot_object,
+                              parse_constant=_snapshot_invalid_constant)
+            if not isinstance(body, dict):
+                raise ValueError("invalid response object")
+            code = body.get("code")
+            digits = code[1:] if type(code) is str and code.startswith("-") else code
+            if (type(code) is not int and not (type(digits) is str and digits.isascii()
+                    and digits.isdecimal() and 0 < len(digits) <= 10)):
+                raise ValueError("invalid platform code")
+            return body
+        except (httpx.HTTPError, httpx.StreamError, ValueError, TypeError, RecursionError, zlib.error):
+            raise ParseChangedError(
+                "网易云添加回执无法核对，已停止；请先核对歌单，不会自动重试",
+                platform=self.platform, phase="add",
+            ) from None
 
     def playlist_url(self, playlist_id: str, cookie: dict[str, str], *,
                      name: str = "",
@@ -289,6 +418,28 @@ class NeteasePlaylistWriter(BasePlaylistWriter):
             return False
         got_name = str(playlist.get("name") or "").strip()
         return not (name and got_name and got_name != str(name).strip())
+
+    def playlist_exists_ordinary(self, playlist_id: str, cookie: dict[str, str], *,
+                                 name: str = "",
+                                 transport: Optional[httpx.BaseTransport] = None) -> bool:
+        """Treat history as a hint until this session proves ownership and title."""
+        try:
+            ident = _snapshot_id(playlist_id)
+            if not cookie or not isinstance(name, str) or not name.strip():
+                return False
+            from tracker.whoami import netease_identity
+
+            raw = "; ".join(f"{key}={value}" for key, value in cookie.items())
+            identity = netease_identity(raw, transport=transport)
+            if identity.get("ok") is not True:
+                return False
+            account_id = _snapshot_id(identity.get("account_id"))
+            snapshot = self.playlist_snapshot(ident, cookie, transport=transport)
+            return (snapshot.get("complete") is True and snapshot.get("playlist_id") == ident
+                    and snapshot.get("owner_account_id") == account_id
+                    and snapshot.get("name") == name)
+        except Exception:
+            return False
 
     def sort_songs(self, playlist_id: str, ordered_song_ids: list[str],
                    cookie: dict[str, str], *,

@@ -560,15 +560,20 @@ def find_existing_playlist(platform: str, playlist_name: str) -> str:
         return ""
     for path in paths:
         data = load_journal(path)
-        for item in data.get("results") or []:
+        results = data.get("results")
+        if type(results) is not list or len(results) > 100:
+            continue
+        for item in results:
             if not isinstance(item, dict):
                 continue
             if str(item.get("platform") or "") != platform:
                 continue
             if str(item.get("playlist_name") or "").strip() != name:
                 continue
-            ident = str(item.get("playlist_id") or "").strip()
-            if ident:
+            raw_id = item.get("playlist_id")
+            ident = str(raw_id).strip() if type(raw_id) in (str, int) else ""
+            if (re.fullmatch(r"[1-9][0-9]{0,19}", ident)
+                    and not (platform == "qq" and ident == "201")):
                 return ident
     return ""
 
@@ -624,30 +629,6 @@ def build_plan(platform: str, songs: list[SourceSong], playlist_name: str, *,
             min_score=min_score, uncertain_score=uncertain_score,
             search_limit=search_limit,
         )
-        if platform == "5sing" and item.target and item.status in ("matched", "uncertain"):
-            # Resolve the native key while the user can still review the plan.
-            # Execution and journal fingerprints must never re-match a shared hash.
-            try:
-                candidates = writer.preview_native_candidates([item.target])
-                if len(candidates) != 1:
-                    raise ParseChangedError("5sing 曲目标识无法核对", platform=platform, phase="plan")
-                item.target = writer.normalize_native_song(candidates[0])
-                if (item.target.extra or {}).get("fivesing_preview_resolved") is True:
-                    # A native search can pick a different recording/version.
-                    # Score the actual candidate shown for confirmation.
-                    item.score = match_score(source, item.target)
-                    item.candidates = [(item.target, item.score)]
-                    if item.score >= min_score:
-                        item.status, item.note = "matched", "已核对 5sing 原生歌曲"
-                    elif item.score >= uncertain_score:
-                        item.status, item.note = "uncertain", "原生歌曲相似度不足，需人工确认"
-                    else:
-                        item.target, item.status = None, "missing"
-                        item.note = "未找到足够相似的 5sing 原生歌曲"
-            except PlaylistWriteError:
-                item.target = None
-                item.status = "missing"
-                item.note = "无法核对 5sing 原生曲目标识，请重新预览"
         if item.target and item.status in ("matched", "uncertain"):
             previous = used_ids.get(item.target.song_id)
             if previous:
@@ -713,7 +694,7 @@ def apply_plan(plan: PlatformPlan, cookie: dict[str, str], *,
 
     if stop_if_cancelled():
         return result
-    if plan.platform == "5sing":
+    if plan.platform == "5sing" and journal_metadata is not None:
         # Deterministic normalization only. Legacy or hand-built unresolved
         # plans fail before creating a playlist or making any remote write.
         normalized = [plan.writer.normalize_native_song(item.target) for item in selected]
@@ -745,12 +726,28 @@ def apply_plan(plan: PlatformPlan, cookie: dict[str, str], *,
         return result
 
     remaining = list(selected)
-    # Never let a local report select a remote write target. An adapter may
-    # return an authenticated same-name target from create_playlist itself.
+    # Ordinary creation can reuse a prior same-name target after the platform
+    # confirms it still exists for this request. A failed or unsupported check
+    # is never treated as proof. Bound recovery keeps its separate target rules.
     if stop_if_cancelled():
         return result
-    playlist_id = plan.writer.create_playlist(
-        plan.playlist_name, cookie, transport=transport)
+    playlist_id = ""
+    checker = getattr(plan.writer, "playlist_exists_ordinary", plan.writer.playlist_exists)
+    if (not binding and getattr(checker, "__func__", None) is not BasePlaylistWriter.playlist_exists):
+        reusable = find_existing_playlist(plan.platform, plan.playlist_name)
+        if reusable:
+            try:
+                still_there = checker(reusable, cookie, name=plan.playlist_name, transport=transport)
+            except Exception:
+                still_there = False
+            if still_there is True:
+                playlist_id = reusable
+                result.reused = True
+    if stop_if_cancelled():
+        return result
+    if not playlist_id:
+        playlist_id = plan.writer.create_playlist(
+            plan.playlist_name, cookie, transport=transport)
     result.playlist_id = playlist_id
     if binding:
         # Persist target and original binding before the first remote add. Even
@@ -807,7 +804,9 @@ def apply_plan(plan: PlatformPlan, cookie: dict[str, str], *,
         batch = add_sequence[start:start + batch_size]
         batch_songs = [item.target for item in batch if item.target]
         try:
-            added = plan.writer.add_songs(
+            add_songs = (plan.writer.add_songs if binding else
+                         getattr(plan.writer, "add_songs_ordinary", plan.writer.add_songs))
+            added = add_songs(
                 playlist_id, batch_songs, cookie, transport=transport,
             )
             result.added.extend(added.added)
@@ -837,10 +836,15 @@ def apply_plan(plan: PlatformPlan, cookie: dict[str, str], *,
                 time.sleep(min(0.1, max(0.0, end - time.monotonic())))
 
     added_set = set(result.added)
-    result.added = [
-        item.target.song_id for item in selected
-        if item.target and item.target.song_id in added_set
-    ]
+    if plan.platform == "5sing" and not binding:
+        # Ordinary 5sing resolves shared hashes at write time. Its confirmed
+        # native IDs differ from the preview IDs and must not disappear here.
+        result.added = list(dict.fromkeys(result.added))
+    else:
+        result.added = [
+            item.target.song_id for item in selected
+            if item.target and item.target.song_id in added_set
+        ]
     if stop_if_cancelled():
         _write_journal(journal_path, result, metadata=binding)
         return result
@@ -866,10 +870,16 @@ def apply_plan(plan: PlatformPlan, cookie: dict[str, str], *,
 
 def load_journal(path: str | Path) -> dict:
     try:
-        with Path(path).open("r", encoding="utf-8") as stream:
-            data = json.load(stream)
+        target = Path(path)
+        if target.is_symlink() or getattr(target, "is_junction", lambda: False)():
+            return {}
+        with target.open("rb") as stream:
+            raw = stream.read(32 * 1024 * 1024 + 1)
+        if len(raw) > 32 * 1024 * 1024:
+            return {}
+        data = json.loads(raw)
         return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError, RecursionError):
         return {}
 
 

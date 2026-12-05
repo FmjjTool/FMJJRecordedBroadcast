@@ -321,6 +321,135 @@ class QQPlaylistWriter(BasePlaylistWriter):
             progress(len(resolved), len(songs))
         return result
 
+    def add_songs_ordinary(self, playlist_id: str, songs: list[SongInfo],
+                           cookie: dict[str, str], *,
+                           transport: Optional[httpx.BaseTransport] = None,
+                           progress=None) -> AddSongsResult:
+        """Ordinary creation keeps legacy references and receipt variants.
+
+        Verified recovery continues to use add_songs. A lost or malformed write
+        receipt is never replayed, even though the former ordinary path did so.
+        """
+        result = AddSongsResult()
+        if not songs:
+            return result
+        uin = _qq_uin(cookie)
+        if not uin:
+            raise AuthRequiredError(
+                "登录状态缺少账号信息，请先在账号管理中重新登录",
+                platform=self.platform, phase="add",
+            )
+        try:
+            playlist_id = _positive_id(playlist_id)
+        except ValueError:
+            raise ParseChangedError("QQ音乐歌单 ID 无效", platform=self.platform, phase="add") from None
+        resolved: list[SongInfo] = []
+        references = []
+        with self._client(cookie, transport) as client:
+            for song in songs:
+                try:
+                    numeric_id, song_type = self._resolve_song_ref_ordinary(client, song)
+                except (AuthRequiredError, RateLimitedError):
+                    raise
+                except Exception:
+                    numeric_id, song_type = 0, 0
+                if not numeric_id:
+                    result.failed.append((song.song_name or song.song_id, "缺少QQ音乐数字歌曲 ID"))
+                    continue
+                references.append({"songType": song_type, "songId": numeric_id})
+                resolved.append(song)
+            if not references:
+                return result
+            payload = {
+                "comm": {
+                    "g_tk": _g_tk(cookie), "uin": uin, "format": "json",
+                    "inCharset": "utf-8", "outCharset": "utf-8", "notice": 0,
+                    "platform": "h5", "needNewCode": 1,
+                },
+                "req_0": {
+                    "module": "music.musicasset.PlaylistDetailWrite",
+                    "method": "AddSonglist",
+                    "param": {"dirId": int(playlist_id), "v_songInfo": references},
+                },
+            }
+            text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+            sign = ("zza" + "".join(random.choice("0123456789abcdef") for _ in range(10))
+                    + hashlib.md5((SIGN_SALT + text).encode()).hexdigest())
+            body = self._checked_json(
+                client, "POST", MUSICU_URL, phase="add", params={"sign": sign},
+                content=text.encode("utf-8"), headers={
+                    "User-Agent": QQ_UA, "Content-Type": "application/json",
+                    "Origin": "https://i.y.qq.com", "Referer": "https://y.qq.com/",
+                },
+            )
+        try:
+            if "code" in body and _strict_code(body["code"]) != 0:
+                self._reject_code(_strict_code(body["code"]), phase="add")
+            if "req_0" in body:
+                receipt = body["req_0"]
+            elif "req_1" in body:
+                receipt = body["req_1"]
+            else:
+                raise ValueError("missing operation receipt")
+            if not isinstance(receipt, dict):
+                raise ValueError("invalid receipt")
+            code = _strict_code(receipt.get("code"))
+            detail = receipt.get("data")
+            if code == 0 and isinstance(detail, dict) and "code" in detail:
+                code = _strict_code(detail["code"])
+                if code != 0:
+                    self._reject_code(code, phase="add")
+        except (ValueError, TypeError):
+            raise ParseChangedError(
+                "QQ音乐添加回执无法核对，已停止；请先核对歌单",
+                platform=self.platform, phase="add",
+            ) from None
+        if code == 0:
+            result.added.extend(song.song_id for song in resolved)
+            if progress:
+                progress(len(resolved), len(songs))
+            return result
+        if code in (1000, 1001, 429):
+            self._reject_code(code, phase="add")
+        message = _error_message(receipt, "添加歌曲失败")
+        result.failed.extend((song.song_name or song.song_id, message) for song in resolved)
+        return result
+
+    def _resolve_song_ref_ordinary(self, client: httpx.Client, song: SongInfo) -> tuple[int, int]:
+        numeric_id = self._extra_int(song, "id", "songid", "songId")
+        try:
+            song_type = _strict_code((song.extra or {}).get("type") or 0)
+            if song_type < 0:
+                raise ValueError("invalid song type")
+        except (ValueError, TypeError):
+            song_type = 0
+        if numeric_id:
+            return int(_positive_id(numeric_id)), song_type
+        mid = str(song.song_id or "")
+        if not mid:
+            return 0, song_type
+        if mid.isascii() and mid.isdigit() and len(mid) <= 20:
+            return int(_positive_id(int(mid))), song_type
+        if not re.fullmatch(r"[A-Za-z0-9]{1,64}", mid):
+            return 0, song_type
+        data = self._checked_json(
+            client, "GET", SONG_DETAIL_URL, phase="resolve",
+            params={"songmid": mid, "format": "json"},
+            headers={"Referer": "https://y.qq.com/"},
+        )
+        if "code" in data and _strict_code(data["code"]) != 0:
+            self._reject_code(_strict_code(data["code"]), phase="resolve")
+        info = data.get("data") or []
+        if isinstance(info, list):
+            info = info[0] if info else {}
+        if not isinstance(info, dict):
+            return 0, song_type
+        numeric_id = info.get("id") or info.get("songid") or 0
+        song_type = _strict_code(info.get("type") or 0)
+        if song_type < 0:
+            raise ValueError("invalid song type")
+        return (int(_positive_id(numeric_id)) if numeric_id else 0), song_type
+
     def playlist_snapshot(self, playlist_id: str, cookie: dict[str, str], *,
                           transport: Optional[httpx.BaseTransport] = None) -> dict:
         """Read a complete, stable, owned playlist; never treat read failures as empty.
@@ -509,6 +638,18 @@ class QQPlaylistWriter(BasePlaylistWriter):
         if not title:
             return False
         return not (name and title.strip() != str(name).strip())
+
+    def playlist_exists_ordinary(self, playlist_id: str, cookie: dict[str, str], *,
+                                 name: str = "",
+                                 transport: Optional[httpx.BaseTransport] = None) -> bool:
+        """Reuse only an internal ID resolved through the current account's list."""
+        try:
+            ident = _positive_id(playlist_id)
+            if ident == "201" or not isinstance(name, str) or not name.strip():
+                return False
+            return self.playlist_exists(ident, cookie, name=name, transport=transport) is True
+        except Exception:
+            return False
 
     def playlist_url(self, playlist_id: str, cookie: dict[str, str], *,
                      name: str = "",

@@ -7,7 +7,8 @@
 - 封面：`POST {service}/upload/pic?type=album` 表单上传，返回 `data.file`
 
 平台约束：歌单必须有封面、至少一个标签；歌曲标识是「类型$歌曲ID」
-（类型取 yc/fc/bz）。新计划在预览阶段固定原生 ID；执行和恢复不重新模糊选择。
+（类型取 yc/fc/bz）。普通建单在写入阶段按歌名和歌手解析共享曲目的原生 ID；
+验证恢复只接受已固定的原生 ID，不重新模糊选择。
 只读恢复核对支持官方 HTTPS 身份与完整歌单 HTML；旧 HTTP 写协议仍只保留
 既有兼容路径，未核实 HTTPS 写契约前 recovery_supported=False。
 所有请求都只读 `auth` 提供的当前登录态，不回写凭据。
