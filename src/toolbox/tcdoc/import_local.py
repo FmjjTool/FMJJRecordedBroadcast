@@ -44,7 +44,7 @@ CANDIDATE_TABS = frozenset({"ss_e1kkm2", "ss_ekd4cz"})
 IMAGE_APPEND_TABS = frozenset({"ss_e1kkm2"})
 # 2026-11-28 用户授权：批量补封面仅向官方动态既有行追加「封面图」。
 OFFICIAL_COVER_APPEND_TAB = "ss_h2uh2s"
-# 历史活动歌单字段标识，不构成现行写入许可。
+# 专用活动歌单例外；不加入通用增删改的两表白名单。
 PLAYLIST_LINK_TAB = "ss_e1kkm2"
 PLAYLIST_LINK_COLUMNS = frozenset({"活动歌单_网易云", "活动歌单_酷狗", "活动歌单_QQ"})
 TEST_TARGET = ("DRmFHc1dLcnBvbmtB", "ss_q4fwq4")
@@ -174,7 +174,8 @@ class NoRedirects(HTTPRedirectHandler):
 
 
 class LocalImportClient:
-    def __init__(self, auth: ManagedAuth, doc_key: str, tab_id: str, allow_test=False):
+    def __init__(self, auth: ManagedAuth, doc_key: str, tab_id: str, allow_test=False,
+                 *, playlist_event: dict | None = None):
         validate_read_target(doc_key, tab_id, allow_test)
         self.auth, self.doc_key, self.tab_id = auth, doc_key, tab_id
         self.allow_test = allow_test
@@ -182,14 +183,35 @@ class LocalImportClient:
         self.file_id = ""
         self.sheet_title = ""
         self._field_cache: list[dict] | None = None
+        self._verified_target: tuple[str, str, str] | None = None
+        self._playlist_blocked = False
+        self._playlist_event = None
+        if playlist_event is not None:
+            if (doc_key != OFFICIAL_DOC or tab_id != PLAYLIST_LINK_TAB
+                    or not isinstance(playlist_event, dict)
+                    or not {"record_id", "name", "date"} <= set(playlist_event)
+                    or not all(isinstance(playlist_event[key], str)
+                               for key in ("record_id", "name", "date"))
+                    or not playlist_event["record_id"].strip() or not playlist_event["name"].strip()):
+                raise ImportErrorDetail("歌单回填必须绑定所选活动的记录、名称与日期")
+            self._playlist_event = {key: playlist_event[key]
+                                    for key in ("record_id", "name", "date")}
 
     def _request(self, method: str, path: str, payload=None, *, image=None,
                  record_write=False) -> dict:
         from toolbox.tcdoc import protection_rules, protection_store
         operations = set(payload) if isinstance(payload, dict) else set()
         row_write = bool(operations & protection_rules.WRITE_OPERATIONS)
+        playlist_write = self._playlist_event is not None and (record_write or row_write or image is not None)
         if record_write or row_write or image is not None:
-            validate_target(self.doc_key, self.tab_id, self.allow_test)
+            if playlist_write:
+                if self._playlist_blocked:
+                    raise UnknownWriteResult("上次歌单回填尚未确认，已停止后续写入，请人工核对")
+                if (image is not None or self.doc_key != OFFICIAL_DOC or self.tab_id != PLAYLIST_LINK_TAB
+                        or self._verified_target != (self.doc_key, self.tab_id, self.file_id)):
+                    raise ImportErrorDetail("歌单回填目标身份未核对或不支持该操作")
+            else:
+                validate_target(self.doc_key, self.tab_id, self.allow_test)
             if image is None:
                 expected_path = (f"/smartbook/v2/files/{quote(self.file_id, safe='')}"
                                  f"/sheets/{quote(self.tab_id, safe='')}")
@@ -197,8 +219,9 @@ class LocalImportClient:
                     raise ImportErrorDetail("数据防护已阻止写入：尚未核对官方目标身份")
                 try:
                     rules = protection_store.read()[0]
-                    protection_rules.validate_payload(self.doc_key, self.tab_id, payload, rules=rules)
-                    if operations != {"deleteRecords"}:
+                    if not playlist_write:
+                        protection_rules.validate_payload(self.doc_key, self.tab_id, payload, rules=rules)
+                    if not playlist_write and operations != {"deleteRecords"}:
                         fields = self._field_cache
                         if fields is None:
                             fields = self.get_fields()
@@ -220,45 +243,105 @@ class LocalImportClient:
             raise ImportErrorDetail("数据防护已阻止请求：不支持的官方操作")
         if not path.startswith("/") or path.startswith("//"):
             raise ImportErrorDetail("无效的官方 API 路径")
-        headers, data = self.auth.headers(), None
-        if payload is not None:
-            headers["Content-Type"] = "application/json"
-            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        if image is not None:
-            name, mime, content = image
-            if any(c in name for c in '\r\n"'):
-                raise ImportErrorDetail("图片文件名无法安全放入 multipart")
-            boundary = "----FmjjLocalImage" + secrets.token_hex(16)
-            data = (f'--{boundary}\r\nContent-Disposition: form-data; name="image"; '
-                    f'filename="{name}"\r\nContent-Type: {mime}\r\n\r\n').encode("utf-8")
-            data += content + f"\r\n--{boundary}--\r\n".encode("ascii")
-            headers["Content-Type"] = "multipart/form-data; boundary=" + boundary
-        request = Request(API_ROOT + path, data=data, headers=headers, method=method)
-        error_type = UnknownWriteResult if record_write else ImportErrorDetail
-        try:
-            with self.opener.open(request, timeout=45) as response:
-                body = json.load(response)
-        except HTTPError as exc:
-            error_type = UnknownWriteResult if record_write and exc.code >= 500 else ImportErrorDetail
-            raise error_type(f"官方接口 HTTP {exc.code}；未自动重试") from None
-        except (URLError, TimeoutError, OSError) as exc:
-            reason = exc.reason if isinstance(exc, URLError) else exc
-            code = getattr(reason, "winerror", None) or getattr(reason, "errno", None)
-            detail = f"（系统码 {code}）" if isinstance(code, int) else ""
-            raise error_type(f"官方接口连接失败{detail}；未自动重试") from None
-        except ValueError:
-            raise error_type("官方接口响应无法解析；未自动重试") from None
-        if not isinstance(body, dict) or "ret" not in body:
-            raise error_type("官方接口响应格式异常；未自动重试")
-        if body["ret"] != 0:
-            # 原始 msg 可能回显票据，只报告数值错误码。
-            code = body["ret"] if isinstance(body["ret"], int) else "未知"
-            raise ImportErrorDetail(f"官方接口 ret={code}；未自动重试")
-        if not isinstance(body.get("data"), dict):
-            raise error_type("官方接口缺少 data；未自动重试")
-        return body["data"]
+
+        def send():
+            def unique_object(pairs):
+                value = {}
+                for key, item in pairs:
+                    if key in value:
+                        raise ValueError("重复 JSON 字段")
+                    value[key] = item
+                return value
+
+            def invalid_constant(_value):
+                raise ValueError("非有限 JSON 数值")
+
+            headers, data = self.auth.headers(), None
+            if payload is not None:
+                headers["Content-Type"] = "application/json"
+                data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            if image is not None:
+                name, mime, content = image
+                if any(c in name for c in '\r\n"'):
+                    raise ImportErrorDetail("图片文件名无法安全放入 multipart")
+                boundary = "----FmjjLocalImage" + secrets.token_hex(16)
+                data = (f'--{boundary}\r\nContent-Disposition: form-data; name="image"; '
+                        f'filename="{name}"\r\nContent-Type: {mime}\r\n\r\n').encode("utf-8")
+                data += content + f"\r\n--{boundary}--\r\n".encode("ascii")
+                headers["Content-Type"] = "multipart/form-data; boundary=" + boundary
+            request = Request(API_ROOT + path, data=data, headers=headers, method=method)
+            error_type = UnknownWriteResult if record_write else ImportErrorDetail
+            try:
+                with self.opener.open(request, timeout=45) as response:
+                    if self._playlist_event is None:
+                        body = json.load(response)
+                    else:
+                        content_type = response.headers.get_content_type()
+                        if (not 200 <= response.status < 300
+                                or not (content_type == "application/json"
+                                        or content_type.endswith("+json"))):
+                            raise error_type("歌单回填接口响应状态或类型异常；未自动重试")
+                        raw = response.read(16 * 1024 * 1024 + 1)
+                        if len(raw) > 16 * 1024 * 1024:
+                            raise error_type("歌单回填接口响应超过限制；未自动重试")
+                        body = json.loads(raw, object_pairs_hook=unique_object,
+                                          parse_constant=invalid_constant)
+            except HTTPError as exc:
+                error_type = UnknownWriteResult if record_write and exc.code >= 500 else ImportErrorDetail
+                raise error_type(f"官方接口 HTTP {exc.code}；未自动重试") from None
+            except (URLError, TimeoutError, OSError) as exc:
+                reason = exc.reason if isinstance(exc, URLError) else exc
+                code = getattr(reason, "winerror", None) or getattr(reason, "errno", None)
+                detail = f"（系统码 {code}）" if isinstance(code, int) else ""
+                raise error_type(f"官方接口连接失败{detail}；未自动重试") from None
+            except (ValueError, RecursionError):
+                raise error_type("官方接口响应无法解析；未自动重试") from None
+            if not isinstance(body, dict) or "ret" not in body:
+                raise error_type("官方接口响应格式异常；未自动重试")
+            if self._playlist_event is not None and type(body["ret"]) is not int:
+                raise error_type("歌单回填接口结果类型异常；未自动重试")
+            if body["ret"] != 0:
+                # 原始 msg 可能回显票据，只报告数值错误码。
+                code = body["ret"] if isinstance(body["ret"], int) else "未知"
+                raise ImportErrorDetail(f"官方接口 ret={code}；未自动重试")
+            if not isinstance(body.get("data"), dict):
+                raise error_type("官方接口缺少 data；未自动重试")
+            return body["data"]
+
+        if playlist_write:
+            # 共用桌面/Web 上传互斥；校验使用锁内实时字段和完整记录，不能信页面缓存。
+            from toolbox.tcdoc.import_pending import _write_lock
+            with _write_lock():
+                fields, records = self.get_fields(), self.get_records()
+                protection_rules.validate_playlist_payload(
+                    self.doc_key, self.tab_id, payload, fields=fields, records=records,
+                    event=self._playlist_event, rules=rules)
+                update = payload["updateRecords"]["records"][0]
+                self._playlist_blocked = True
+                data = send()
+                result = data.get("updateRecords")
+                rows = result.get("records") if isinstance(result, dict) else None
+                if (not isinstance(rows, list) or len(rows) != 1
+                        or not isinstance(rows[0], dict)
+                        or rows[0].get("recordID") != update["recordID"]):
+                    raise UnknownWriteResult("歌单回填缺少匹配记录回执；请人工核对，未自动重试")
+                try:
+                    fresh = self.get_records()
+                    hits = [row for row in fresh if row.get("recordID") == update["recordID"]]
+                    column, value = next(iter(update["values"].items()))
+                    expected = value[0].get("link", value[0]["text"])
+                    if (len(hits) != 1
+                            or not protection_rules.playlist_event_matches(hits[0], self._playlist_event)
+                            or protection_rules._playlist_current(hits[0]["values"].get(column)) != expected):
+                        raise ImportErrorDetail("读回不一致")
+                except (ImportErrorDetail, ValueError, TypeError, KeyError):
+                    raise UnknownWriteResult("歌单回填后读回未确认；请人工核对，未自动重试") from None
+                self._playlist_blocked = False
+                return data
+        return send()
 
     def connect(self) -> None:
+        self._verified_target = None
         converted = self._request("GET", "/drive/v2/util/converter?" +
                                   urlencode({"type": 2, "value": self.doc_key}))
         file_id = converted.get("fileID")
@@ -271,6 +354,7 @@ class LocalImportClient:
             raise ImportErrorDetail("官方子表清单未返回唯一指定 tab_id")
         self.file_id = file_id
         self.sheet_title = str(matches[0].get("title") or matches[0].get("name") or "")
+        self._verified_target = (self.doc_key, self.tab_id, self.file_id)
 
     def _action(self, operation: str, block: dict) -> dict:
         if not self.file_id:
@@ -404,8 +488,9 @@ class LocalImportClient:
 
     def update_playlist_link(self, record_id: str, field_title: str, url: str,
                              *, field_type: int = 8, text: str = "") -> None:
-        """保留历史调用签名；现行目标门禁不再放行活动歌单写入。"""
-        validate_target(self.doc_key, self.tab_id, self.allow_test)
+        """所选已有活动的三列专用回填；执行层实时校验、互斥并逐次读回。"""
+        if self._playlist_event is None:
+            raise ImportErrorDetail("歌单回填必须经制作流程绑定所选活动")
         if self.doc_key != OFFICIAL_DOC or self.tab_id != PLAYLIST_LINK_TAB:
             raise ImportErrorDetail("歌单链接仅授权线下活动表")
         if field_title not in PLAYLIST_LINK_COLUMNS:
@@ -413,8 +498,8 @@ class LocalImportClient:
         if not str(record_id or "").strip():
             raise ImportErrorDetail("歌单回写缺少目标行 recordID")
         target = str(url or "").strip()
-        if not re.match(r"^https?://", target):
-            raise ImportErrorDetail("歌单链接必须是 http(s) 地址")
+        from toolbox.tcdoc.protection_rules import validate_playlist_url
+        validate_playlist_url(field_title, target)
         if not self.file_id:
             raise ImportErrorDetail("尚未核对文档身份")
         if int(field_type) == 8:

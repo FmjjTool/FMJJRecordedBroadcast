@@ -69,12 +69,17 @@ def build_links(results) -> list[dict]:
         platform = str(item.get("platform") or "").strip().lower()
         column = column_of(platform)
         playlist_id = str(item.get("playlist_id") or "").strip()
-        if not column or not playlist_id:
+        added, skipped = item.get("added"), item.get("skipped")
+        if (not column or not playlist_id or item.get("stopped")
+                or not isinstance(item.get("failed"), list) or item["failed"]
+                or not isinstance(added, list) or not isinstance(skipped, list)
+                or not (added or any(isinstance(row, dict)
+                        and row.get("reason") == "歌单里已有这首歌" for row in skipped))):
             continue
         url = str(item.get("playlist_url") or "").strip()
         if not url:
-            if platform == "kugou":
-                # 解析不出 global_collection_id（歌单被删/身份异常）时不拿 listid 硬拼
+            if platform in {"kugou", "qq"}:
+                # QQ 内部 dirId 与公开 tid 不同；酷狗 listid 也不是公开页 ID。
                 url = ""
             else:
                 url = url_of(platform, playlist_id)

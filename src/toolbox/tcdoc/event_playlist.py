@@ -8,7 +8,7 @@
 约定：
 - 列由用户在腾讯文档侧维护，程序只写不建列；表里没有该列就跳过并报原因；
 - 只改目标行这三个列，其它字段一律不动；
-- 单元格已有别的链接时不覆盖（除非显式 overwrite），避免冲掉人工登记；
+- 单元格已有其它内容时保留，不提供覆盖或手工补链；
 - 写完立即读回校验，回执里区分 已写入 / 已是该链接 / 已有其它链接 / 未通过校验；
 - 酷狗链接先做只读网页探测（`playlist_link.VERIFY_BEFORE_WRITE`），
   探测不通过就不写，避免把打不开的地址写进真实表格。
@@ -20,12 +20,13 @@ import re
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener
 
 from music import playlist_link
 
 from . import field_maps
-from .import_local import ImportErrorDetail, LocalImportClient, ManagedAuth
+from .import_local import ImportErrorDetail, LocalImportClient, ManagedAuth, NoRedirects, UnknownWriteResult
+from . import protection_rules
 
 EVENT_DOC = "DRnd3bkhkQUR1aEJr"
 EVENT_TAB = "ss_e1kkm2"
@@ -42,6 +43,7 @@ STATUS_LABELS = {
     "no_public_url": "平台无网页链接",
     "unverified": "链接校验未通过",
     "failed": "写入失败",
+    "unknown": "写入结果待核对",
 }
 
 _NOT_FOUND_MARKERS = ("notfound", "没有找到相关", "您输入的网址可能不正确",
@@ -117,25 +119,12 @@ def _field_type(fields, title: str) -> int:
 
 
 def find_event_record(records, event) -> dict | None:
-    """在远端记录里定位这场活动：先 recordID，再「活动名称 + 活动日期」。"""
-    record_id = str((event or {}).get("record_id") or "").strip()
-    if record_id:
-        for row in records:
-            if str(row.get("recordID") or "") == record_id:
-                return row
-    name = _text((event or {}).get("name"))
-    day = _norm_date((event or {}).get("date"))
-    if not name:
+    """只定位所选 recordID，并核对活动名称与日期；不按同名猜测。"""
+    if not isinstance(records, list) or not isinstance(event, dict):
         return None
-    same_name = []
-    for row in records:
-        values = row.get("values") or {}
-        if _text(values.get(NAME_COLUMN)) != name:
-            continue
-        if day and _norm_date(values.get(DATE_COLUMN)) == day:
-            return row
-        same_name.append(row)
-    return same_name[0] if len(same_name) == 1 else None
+    hits = [row for row in records if isinstance(row, dict)
+            and row.get("recordID") == event.get("record_id")]
+    return hits[0] if len(hits) == 1 and protection_rules.playlist_event_matches(hits[0], event) else None
 
 
 def probe_page(url: str, name: str = "", timeout: float = 8.0) -> tuple[bool, str]:
@@ -144,18 +133,29 @@ def probe_page(url: str, name: str = "", timeout: float = 8.0) -> tuple[bool, st
     音乐平台是前端渲染，正文里不一定有歌单名：这里以「状态码 + 路径 + 无错误页文案」
     判断，歌单名命中只作为加分项，不作为必要条件。
     """
+    try:
+        protection_rules.validate_playlist_url("活动歌单_酷狗", url)
+    except ValueError:
+        return False, "不是对应平台的公开歌单地址"
+    if type(timeout) not in {int, float} or not 0 < timeout <= 15:
+        return False, "链接探测超时参数无效"
     request = Request(url, headers={"User-Agent": _PROBE_UA,
                                     "Accept": "text/html,application/xhtml+xml"})
     try:
-        with urlopen(request, timeout=timeout) as response:
+        with build_opener(NoRedirects()).open(request, timeout=timeout) as response:
             status = int(getattr(response, "status", 200) or 200)
             final = str(response.geturl() or url)
-            body = response.read(400_000).decode("utf-8", "replace")
+            protection_rules.validate_playlist_url("活动歌单_酷狗", final)
+            raw = response.read(400_001)
+            if len(raw) > 400_000:
+                return False, "网页内容超过探测限制"
+            if response.headers.get_content_type() not in {"text/html", "application/xhtml+xml"}:
+                return False, "网页响应类型异常"
+            body = raw.decode("utf-8", "replace")
     except HTTPError as exc:
         return False, f"网页返回 HTTP {exc.code}（链接已失效）"
-    except (URLError, TimeoutError, OSError) as exc:
-        reason = getattr(exc, "reason", exc)
-        return False, f"网页无法访问（{reason}）"
+    except (URLError, TimeoutError, OSError, ValueError):
+        return False, "网页无法安全访问或发生跳转，未写入"
     if status != 200:
         return False, f"网页返回 HTTP {status}（链接已失效）"
     path = urlsplit(final).path
@@ -196,26 +196,8 @@ def parse_input(platform: str, text: str) -> str:
 
 def write_manual(event, entries, *, reader=None, client_factory=None,
                  overwrite: bool = False, probe=None) -> dict:
-    """手工录入歌单链接：entries = {平台: 链接或 ID}，只写填写了的平台。"""
-    links = []
-    for platform in ("netease", "kugou", "qq"):
-        text = str((entries or {}).get(platform) or "").strip()
-        if not text:
-            continue
-        links.append({
-            "platform": platform,
-            "column": playlist_link.column_of(platform),
-            "playlist_id": "" if re.match(r"^https?://", text, re.I) else text,
-            "url": parse_input(platform, text),
-            "playlist_name": "",
-            "verify": False,   # 用户自己贴的链接视为可信，不再探测
-        })
-    if not links:
-        return {"ok": False, "event": _text((event or {}).get("name")),
-                "record_id": "", "items": [],
-                "message": "没有填写任何平台的歌单链接"}
-    return _write_links(event, links, reader=reader, client_factory=client_factory,
-                        overwrite=overwrite, probe=probe, verify=True)
+    """手工录入不属于歌单制作的三列专用例外。"""
+    raise ImportErrorDetail("手工歌单录入未开放；仅支持制作成功后的所选活动三列回填")
 
 
 def write_results(event, results, *, reader=None, client_factory=None,
@@ -234,97 +216,79 @@ def _write_links(event, links, *, reader=None, client_factory=None,
                  overwrite: bool = False, probe=None, verify: bool = True) -> dict:
     receipt = {"ok": False, "event": _text((event or {}).get("name")),
                "record_id": "", "items": [], "message": ""}
-    if not str((event or {}).get("name") or "").strip():
-        receipt["message"] = "缺少活动名称，无法定位表格行"
+    if overwrite:
+        receipt["message"] = "活动歌单仅允许填空，不支持覆盖已有内容"
+        return receipt
+    if (not isinstance(event, dict) or not event.get("record_id")
+            or not event.get("name") or "date" not in event):
+        receipt["message"] = "所选活动缺少记录身份，请刷新快照并重新选择"
         return receipt
 
     factory = client_factory or LocalImportClient
-    client = factory(ManagedAuth(reader or _default_reader), EVENT_DOC, EVENT_TAB)
+    client = factory(ManagedAuth(reader or _default_reader), EVENT_DOC, EVENT_TAB,
+                     playlist_event=event)
     client.connect()
     fields = client.get_fields()
-    records = client.get_records()
-    record = find_event_record(records, event)
+    record = find_event_record(client.get_records(), event)
     if record is None:
-        receipt["message"] = "腾讯表里找不到这场活动，请先同步表格快照后再试"
+        receipt["message"] = "所选活动的记录、名称或日期已变化，请刷新快照并重新选择"
         return receipt
-    record_id = str(record.get("recordID") or "")
+    record_id = str(record["recordID"])
     receipt["record_id"] = record_id
-    values = record.get("values") or {}
+    values = record["values"]
 
-    written = []
     for link in links:
-        # 字段映射可以把这个本地字段改写到别的列，或设为「不写」
         column = field_maps.target(EVENT_DOC, EVENT_TAB, link["column"])
         item = {"platform": link["platform"], "column": column or link["column"],
                 "url": link["url"], "status": "", "message": ""}
         receipt["items"].append(item)
         if not link["url"]:
-            item["status"] = "no_public_url"
-            item["message"] = ("平台没有可公开访问的歌单网页；"
-                               "请在客户端复制分享链接后用「歌单录入」登记")
+            item.update(status="no_public_url", message="平台未返回明确公开歌单链接，未回填")
             continue
         if not column:
-            item["status"] = "mapped_off"
-            item["message"] = "字段映射已把该列设为不写"
+            item.update(status="mapped_off", message="字段映射已把该列设为不写")
+            continue
+        if column != link["column"] or column not in protection_rules.PLAYLIST_COLUMNS:
+            item.update(status="failed", message="歌单回填仅允许对应平台的原生列，已停止")
+            break
+        try:
+            protection_rules.validate_playlist_url(column, link["url"])
+        except ValueError:
+            item.update(status="unverified", message="不是对应平台的明确公开歌单链接")
             continue
         kind = _field_type(fields, column)
-        if not kind:
-            item["status"] = "missing_column"
-            item["message"] = f"表里没有「{column}」列"
-            continue
         if kind not in (1, 8):
-            item["status"] = "missing_column"
-            item["message"] = f"「{column}」不是链接/文本列"
+            item.update(status="missing_column", message="目标列缺失、不唯一或不是链接/文本列")
             continue
-        current = _cell_url(values.get(column))
+        current = protection_rules._playlist_current(values.get(column))
         if current == link["url"]:
-            item["status"] = "unchanged"
-            item["message"] = "已是该歌单链接"
+            item.update(status="unchanged", message="已是该歌单链接")
             continue
-        if current and not overwrite:
-            # 程序生成的旧链接如果已经打不开（如 QQ 旧版把 dirId 当链接），
-            # 允许自动替换；打不开只认「明确失效」，网络异常不覆盖。
-            replaced = False
-            if verify:
-                alive, why = (probe or probe_page)(current, "")
-                if not alive and "失效" in why:
-                    replaced = True
-                    item["message"] = "原链接已失效，替换为新的歌单链接"
-            if not replaced:
-                item["status"] = "conflict"
-                item["message"] = f"已有其它链接（{current}），未覆盖"
-                continue
+        if current is None or current:
+            item.update(status="conflict", message="已有其它内容，已保留")
+            continue
         if verify and link.get("verify"):
             check = (probe or probe_page)(link["url"], link.get("playlist_name") or "")
             if not check[0]:
-                item["status"] = "unverified"
-                item["message"] = f"链接校验未通过：{check[1]}；歌单 ID {link['playlist_id']}"
+                item.update(status="unverified", message="公开歌单网页校验未通过，未回填")
                 continue
         try:
-            client.update_playlist_link(record_id, column, link["url"],
-                                        field_type=kind,
+            client.update_playlist_link(record_id, column, link["url"], field_type=kind,
                                         text=link.get("playlist_name") or "")
-        except ImportErrorDetail as exc:
-            item["status"] = "failed"
-            item["message"] = str(exc)
-            continue
-        item["status"] = "written"
-        written.append(item)
-
-    if written:
-        fresh = {str(row.get("recordID") or ""): row
-                 for row in client.get_records()}
-        fresh_values = (fresh.get(record_id) or {}).get("values") or {}
-        for item in written:
-            actual = _cell_url(fresh_values.get(item["column"]))
-            if actual != item["url"]:
-                item["status"] = "failed"
-                item["message"] = "写入后读回不一致，请到表格核对"
+        except UnknownWriteResult as exc:
+            item.update(status="unknown", message=str(exc))
+            break
+        except (ImportErrorDetail, ValueError) as exc:
+            item.update(status="failed", message=str(exc))
+            break
+        # 执行边界已逐次读回；不重试，也不在后续平台写完才核对。
+        item.update(status="written", message="写入并读回一致")
 
     counts = {}
     for item in receipt["items"]:
         counts[item["status"]] = counts.get(item["status"], 0) + 1
-    receipt["ok"] = bool(counts.get("written")) and not counts.get("failed")
+    receipt["ok"] = bool(counts.get("written") or counts.get("unchanged")) and not any(
+        counts.get(key) for key in ("failed", "unknown", "unverified"))
     receipt["message"] = "；".join(
         f"{name} {count}" for name, count in counts.items()) or "没有可回写的项"
     return receipt

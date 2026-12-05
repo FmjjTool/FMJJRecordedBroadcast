@@ -1,6 +1,6 @@
 # 腾讯文档历史实现背景（非操作规则）
 
-本页只用于理解旧实现；当前操作以 [tcdoc-sync-scope](../SKILL.md) 唯一两表白名单为准。以下功能不提供当前写入授权，不得因历史同意、已有按钮、字段正确或只追加而执行。
+本页只用于理解旧实现；当前操作以 [tcdoc-sync-scope](../SKILL.md) 的通用两表白名单及歌单制作专用三列例外为准。以下旧能力本身不提供当前写入授权，不得因历史同意、已有按钮、字段正确或只追加而执行。
 
 | 历史目标 | tab_id | 旧能力 |
 | --- | --- | --- |
@@ -22,10 +22,10 @@
 
 ## 歌单回写背景
 
-历史列为 活动歌单_网易云 / 活动歌单_酷狗 / 活动歌单_QQ，均 type 8，旧单列“活动歌单”不写。相关链路在 src/toolbox/tcdoc/event_playlist.py、import_local.py::update_playlist_link、src/music/playlist_link.py、桌面 / WebUI 歌单页；历史手工补链复用中间层“手动录入”。
+历史列为 活动歌单_网易云 / 活动歌单_酷狗 / 活动歌单_QQ，均 type 8，旧单列“活动歌单”不写。相关链路在 src/toolbox/tcdoc/event_playlist.py、import_local.py::update_playlist_link、src/music/playlist_link.py、桌面 / WebUI 歌单页；历史手工补链曾复用中间层“手动录入”，当前不恢复该入口。
 
-旧流程只改指定记录的平台单列，不新增 / 删行，不覆盖已有其它链接；曾另有当次手工覆盖、确认失效链接后替换等例外。它们全部不构成当前 Agent 操作许可。未知写入结果不得重试。
+2026-12-05 明确恢复的软件专用例外仅到 `DRnd3bkhkQUR1aEJr` / `ss_e1kkm2` 所选已有行的上述三列，由 `LocalImportClient.update_playlist_link` 专用校验成功平台公开 URL、当前行及空值保护，写后读回；已有不同链接保留，失败 / 未知停止且不自动重试。细则只以主入口现行正文为准，活动表不加入通用 CRUD 白名单；本次软件修复不代在线补写。旧手工覆盖、确认失效链接后替换、其它行 / 列 / 表操作均未恢复，也不构成 Agent 操作许可。
 
-QQ dirId 需换成 GetPlaylistByUin 的 tid 才能生成公开链接；酷狗曾由 specialid 过渡为 global_collection_id 的 yy/special/single/collection_3_<uid>_<listid>_0.html 链接，需校验页面与歌单名。网络错误不等于链接失效。旧回执包括已写入、已是该链接、已有其它链接、缺列、校验失败、无网页链接与写入失败；这些状态仅帮助识别旧代码。
+QQ dirId 需换成 GetPlaylistByUin 的 tid 才能生成公开链接；酷狗曾由 specialid 过渡为 global_collection_id 的 yy/special/single/collection_3_<uid>_<listid>_0.html 链接，需校验页面与歌单名。网络错误不等于链接失效；现行专用例外即使确认旧链接失效也不自动替换。旧回执包括已写入、已是该链接、已有其它链接、缺列、校验失败、无网页链接与写入失败。
 
-本次技能整并没有测试线上能力、改变已有实现或恢复历史许可；未来涉及这些链路时，须先核对当前用户范围、主规则及源码。
+历史技能整并没有恢复旧许可；2026-12-05 只按主入口明确的三列专用范围修复软件并做隔离验证，没有测试或补写真实线上数据。未来涉及这些链路时，仍须先核对当前用户范围、主规则及源码。

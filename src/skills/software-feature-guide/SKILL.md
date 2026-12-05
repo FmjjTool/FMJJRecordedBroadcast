@@ -20,7 +20,7 @@ description: "软件页面功能与使用说明。用于功能介绍、页面说
 2. 涉及页签命名、表格通用操作时读取 [通用页面说明](references/common.md)。
 3. 询问 WebUI 能力先读 [WebUI 服务与页面索引](references/webui.md)，再读其列出的对应 Web 页面，不默认展开全部 Web 功能。
 4. 询问 HTTP API、鉴权、任务下载或后续 API 层设计先读 [WebUI API 接口参考](references/webui-api.md)，它记录现有路由基线和未版本化边界。
-5. 腾讯文档写入先完整读 [范围约束](../tcdoc-sync-scope/SKILL.md)。页面内历史实现说明不能扩张当前两表白名单。
+5. 腾讯文档写入先完整读 [范围约束](../tcdoc-sync-scope/SKILL.md)。通用 CRUD 仍限官方动态 / 直播记录两表；歌单制作只按其专用例外回填所选已有活动行的三个平台歌单列，不扩张通用白名单，也不授予 Agent 在线补写许可。
 6. 本 skill 目录整体导出即可携带全部页面说明；本 skill 的名称、入口路径与 ID 保持不变。
 
 ## 页面索引
@@ -49,7 +49,7 @@ description: "软件页面功能与使用说明。用于功能介绍、页面说
 | [歌曲下载](references/music-download.md) | `src/gui_qt/pages/netease.py` | 单页：五平台对比 / 单平台解析 / 下载 / 导出（原「音乐信息获取」已并入） |
 | [歌曲榜单](references/music-ranking.md) | `src/gui_qt/pages/music_ranking.py` | 独立搜索歌曲版本，查询跨平台累计上榜与具体榜单最高名次 |
 | [音乐标签](references/music-tags.md) | `src/gui_qt/pages/music_tag.py` | 音频标签/封面/歌词编辑，四平台网络匹配 |
-| [歌单制作](references/music-playlist.md) | `src/gui_qt/pages/music_playlist.py` | 桌面 / WebUI 仅从线下活动曲目编排跨平台歌单，默认最新活动，完整歌单名可编辑，预览后写入并回填活动歌单链接 |
+| [歌单制作](references/music-playlist.md) | `src/gui_qt/pages/music_playlist.py` | 桌面 / WebUI 仅从线下活动曲目编排跨平台歌单，默认最新活动，完整歌单名可编辑，确认后制作并向所选已有活动行的网易云 / 酷狗 / QQ 三列回填成功公开链接，保留不同旧链接 |
 | [歌词转换](references/lyrics-conversion.md) | `src/gui_qt/pages/lyrics_tool.py` | 歌词格式转换、KRC 加解密 |
 | [字幕转换](references/subtitle-conversion.md) | `src/gui_qt/pages/subtitle.py` | 字幕格式批量转换与运行日志 |
 | [图片裁切](references/image-crop.md) | `src/gui_qt/pages/image_crop.py` | 四边参考线裁图与批量导出 |
