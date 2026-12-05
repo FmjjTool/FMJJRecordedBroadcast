@@ -30,6 +30,7 @@ _owned = {}
 _lock = threading.RLock()
 _blocked = False
 _uncertain_leases = []
+_uncertain_native = []
 
 
 class SnapshotError(RuntimeError):
@@ -51,6 +52,9 @@ class _Security(ctypes.Structure):
 
 class _Native:
     def __init__(self):
+        self._close_receipts = {}
+        self._free_receipts = {}
+        self._live_handles = set()
         if sys.platform != "win32":
             raise SnapshotError()
         self.k = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -89,12 +93,55 @@ class _Native:
         function.argtypes, function.restype = args, result
 
     def free(self, pointer):
-        if pointer and self.k.LocalFree(pointer) is not None:
+        if not pointer:
+            return
+        value = ctypes.cast(pointer, ctypes.c_void_p).value
+        receipts = self.__dict__.setdefault("_free_receipts", {})
+        if value in receipts:
             raise SnapshotError(_CLEANUP, cleanup_incomplete=True)
+        receipts[value] = "unknown"
+        try:
+            if self.k.LocalFree(pointer) is not None:
+                raise SnapshotError(_CLEANUP, cleanup_incomplete=True)
+            receipts.pop(value, None)
+        except BaseException as exc:
+            self._quarantine(exc)
+            raise
 
     def close(self, handle):
-        if handle is not None and not self.k.CloseHandle(handle):
+        if handle is None:
+            return
+        value = handle.value if hasattr(handle, "value") else handle
+        receipts = self.__dict__.setdefault("_close_receipts", {})
+        if receipts.get(value) == "closed":
+            return
+        if value in receipts:
             raise SnapshotError(_CLEANUP, cleanup_incomplete=True)
+        receipts[value] = "unknown"
+        self.__dict__.setdefault("_live_handles", set()).discard(value)
+        try:
+            if not self.k.CloseHandle(handle):
+                raise SnapshotError(_CLEANUP, cleanup_incomplete=True)
+            receipts[value] = "closed"
+        except BaseException as exc:
+            self._quarantine(exc)
+            raise
+
+    def _quarantine(self, exc):
+        global _blocked
+        _blocked = True
+        if self not in _uncertain_native:
+            _uncertain_native.append(self)
+        exc.cleanup_incomplete = True
+
+    def adopt(self, handle):
+        value = handle.value if hasattr(handle, "value") else handle
+        receipts = self.__dict__.setdefault("_close_receipts", {})
+        if receipts.get(value) == "unknown":
+            raise SnapshotError(_CLEANUP, cleanup_incomplete=True)
+        receipts.pop(value, None)
+        self.__dict__.setdefault("_live_handles", set()).add(value)
+        return handle
 
     def _sid(self, pointer):
         value = ctypes.c_void_p()
@@ -162,13 +209,23 @@ class _Native:
                 os.path.normcase(str(root)).encode("utf-8")).hexdigest()
             attributes = _Security(ctypes.sizeof(_Security), descriptor.value, False)
             handle = self.k.CreateMutexW(ctypes.byref(attributes), False, name)
+            if handle is not None:
+                self.adopt(handle)
         finally:
+            pending = sys.exception()
             try:
                 self.free(descriptor)
-            except Exception:
+            except BaseException as failure:
+                failures = [failure]
                 if handle is not None:
-                    self.close(handle)
-                raise
+                    try:
+                        self.close(handle)
+                    except BaseException as cleanup:
+                        failures.append(cleanup)
+                selected = next((error for error in (pending, *failures)
+                                 if error is not None and not isinstance(error, Exception)), failure)
+                self._quarantine(selected)
+                raise selected from None
         if handle is None:
             raise SnapshotError()
         try:
@@ -177,8 +234,13 @@ class _Native:
             if self.k.WaitForSingleObject(handle, 0) not in (0, 0x80):
                 raise SnapshotError()
             return handle
-        except Exception:
-            self.close(handle)
+        except BaseException as primary:
+            try:
+                self.close(handle)
+            except BaseException as cleanup:
+                selected = primary if not isinstance(primary, Exception) else cleanup
+                self._quarantine(selected)
+                raise selected from None
             raise
 
     def open(self, path, access, share, *, new=False, attributes=None):
@@ -186,7 +248,7 @@ class _Native:
                                     1 if new else 3, 0x02200000, None)
         if handle in (None, ctypes.c_void_p(-1).value):
             raise SnapshotError()
-        return handle
+        return self.adopt(handle)
 
     def info(self, handle, path, *, directory=False):
         info = _Info()
@@ -325,19 +387,32 @@ class _Snapshot:
                         n.delete(deletion)
                     finally:
                         n.close(deletion)
-        except Exception:
+        except BaseException as exc:
             self.failed = True
+            if not isinstance(exc, Exception):
+                exc.cleanup_incomplete = True
+                raise
             raise SnapshotError(_CLEANUP, cleanup_incomplete=True) from None
         finally:
+            pending = sys.exception()
             release_failed = False
-            for handle in reversed(self.directories):
+            failure = None
+            while self.directories:
+                handle = self.directories.pop()
                 try:
                     n.close(handle)
-                except Exception:
+                except BaseException as exc:
                     release_failed = True
-            self.directories.clear()
+                    if failure is None or not isinstance(exc, Exception):
+                        failure = exc
             if release_failed:
                 self.failed = True
+                if pending is not None and not isinstance(pending, Exception):
+                    pending.cleanup_incomplete = True
+                    raise pending
+                if failure is not None and not isinstance(failure, Exception):
+                    failure.cleanup_incomplete = True
+                    raise failure
                 raise SnapshotError(_CLEANUP, cleanup_incomplete=True) from None
 
 
@@ -500,11 +575,14 @@ def release(path) -> None:
                     else:
                         raise SnapshotError()
                     ledger.append(item.slot, {"phase": "free"})
-                    item.native.close(item.lease)
-                    item.lease = None
+                    lease, item.lease = item.lease, None
+                    item.native.close(lease)
                     del _owned[str(path)]
-        except Exception:
+        except BaseException as exc:
             _blocked = True
+            if not isinstance(exc, Exception):
+                exc.cleanup_incomplete = True
+                raise
             raise SnapshotError(_CLEANUP, cleanup_incomplete=True) from None
 
 
@@ -524,6 +602,9 @@ def recover_owned() -> int:
                 _check_runtime_inventory(root)
                 with snapshot_ledger.Store(root, _Native()) as ledger:
                     return ledger.recover() if ledger.present else 0
-        except Exception:
+        except BaseException as exc:
             _blocked = True
+            if not isinstance(exc, Exception):
+                exc.cleanup_incomplete = True
+                raise
             raise SnapshotError(_CLEANUP, cleanup_incomplete=True) from None

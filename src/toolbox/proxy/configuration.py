@@ -167,12 +167,30 @@ def _gate(*, create=False):
         if key in _blocked:
             raise ConfigurationError("代理配置提交或清理状态未确认，已停止后续操作",
                                      commit_state="unknown", cleanup_incomplete=True)
+        primary = None
         try:
             with acquire(root, create=create):
-                yield lease
+                try:
+                    yield lease
+                except BaseException as exc:
+                    primary = exc
+                    raise
         except BaseException as exc:
-            if getattr(exc, "cleanup_incomplete", False):
+            unknown = (getattr(exc, "cleanup_incomplete", False)
+                       or getattr(primary, "cleanup_incomplete", False)
+                       or primary is not None and exc is not primary)
+            if unknown:
                 _blocked.add(key)
+            fatal = next((error for error in (primary, exc)
+                          if error is not None and not isinstance(error, Exception)), None)
+            if fatal is not None:
+                if unknown:
+                    fatal.cleanup_incomplete = True
+                fatal.commit_state = ("committed" if lease["committed_revision"]
+                                      else getattr(fatal, "commit_state", "unknown" if unknown else "not_committed"))
+                fatal.committed_revision = lease["committed_revision"] or getattr(fatal, "committed_revision", None)
+                raise fatal from None
+            if unknown:
                 raise ConfigurationError("代理配置保护释放状态未确认，已停止后续操作",
                     commit_state="committed" if lease["committed_revision"] else getattr(exc, "commit_state", "unknown"),
                     committed_revision=lease["committed_revision"] or getattr(exc, "committed_revision", None),
@@ -217,7 +235,7 @@ def _current():
     except ConfigurationError:
         raise
     except (vault.VaultError, network.NetworkError) as exc:
-        raise ConfigurationError(str(exc)) from None
+        raise ConfigurationError(str(exc), cleanup_incomplete=getattr(exc, "cleanup_incomplete", False)) from None
     except Exception:
         raise ConfigurationError("代理设置版本或保护格式无法安全读取，请保留原文件并检查后重试") from None
 
@@ -339,35 +357,52 @@ def _commit(changes, *, expected_revision=None, provider=_UNCHANGED, replace=Fal
             if member is not None:
                 storage.verify_member(member, vault.sealed_limit("provider"))
         except BaseException as exc:
+            failures = [exc]
             try:
                 observed = storage.read(settings_path(), _LIMIT)
             except FileNotFoundError:
                 observed = None
-            except BaseException:
+            except BaseException as cleanup:
+                failures.append(cleanup)
                 observed = _UNCHANGED
             if observed == payload and not getattr(exc, "cleanup_incomplete", False):
                 try:
                     if member is not None:
                         storage.verify_member(member, vault.sealed_limit("provider"))
-                except BaseException:
+                except BaseException as cleanup:
+                    failures.append(cleanup)
                     observed = _UNCHANGED
                 else:
                     # A replace can succeed even when its caller loses the receipt.
                     cfg["_revision"] = revision
                     lease["committed_revision"] = revision
                     if not isinstance(exc, Exception):
+                        exc.commit_state = "committed"
+                        exc.committed_revision = revision
                         raise
                     return dict(cfg)
             if observed != before or getattr(exc, "cleanup_incomplete", False):
                 _blocked.add(str(proxy_dir()).casefold())
+                fatal = next((error for error in failures if not isinstance(error, Exception)), None)
+                if fatal is not None:
+                    fatal.cleanup_incomplete = True
+                    fatal.commit_state = "unknown"
+                    fatal.committed_revision = revision if observed == payload else None
+                    raise fatal from None
                 raise ConfigurationError("代理配置提交状态未确认，已保留本次成员并阻止后续写入",
                     commit_state="unknown", committed_revision=revision if observed == payload else None,
                     cleanup_incomplete=True) from None
             if member is not None:
                 try:
                     storage.discard_member(member)
-                except BaseException:
+                except BaseException as cleanup:
                     _blocked.add(str(proxy_dir()).casefold())
+                    fatal = next((error for error in (*failures, cleanup) if not isinstance(error, Exception)), None)
+                    if fatal is not None:
+                        fatal.cleanup_incomplete = True
+                        fatal.commit_state = "not_committed"
+                        fatal.committed_revision = None
+                        raise fatal from None
                     raise ConfigurationError("代理配置未提交，但本次成员清理状态未确认",
                                              cleanup_incomplete=True) from None
             if not isinstance(exc, Exception):

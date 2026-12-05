@@ -48,6 +48,121 @@ _EXE_NAMES = {"mihomo.exe", "mihomo-windows-amd64-compatible.exe"}
 _RESERVED = {"con", "prn", "aux", "nul", "clock$",
              *(f"com{i}" for i in range(1, 10)), *(f"lpt{i}" for i in range(1, 10))}
 _INSTALL_LOCK = threading.RLock()
+_resource_lock = threading.RLock()
+_UNKNOWN_RESOURCES = []
+_INSTALL_BLOCKED = False
+
+
+def _unknown_resource(owner, exc=None):
+    global _INSTALL_BLOCKED
+    with _resource_lock:
+        _INSTALL_BLOCKED = True
+        if len(_UNKNOWN_RESOURCES) < 4:
+            _UNKNOWN_RESOURCES.append(owner)
+    error = InstallError("代理内核文件资源状态未确认，已停止后续操作")
+    error.cleanup_incomplete = True
+    if exc is not None and not isinstance(exc, Exception):
+        exc.cleanup_incomplete = True
+        return exc
+    return error
+
+
+def _admit_resources():
+    if _INSTALL_BLOCKED:
+        error = InstallError("代理内核文件资源状态未确认，已停止后续操作")
+        error.cleanup_incomplete = True
+        raise error
+
+
+def _close_descriptor(descriptor):
+    if descriptor is not None:
+        try:
+            os.close(descriptor)
+        except BaseException as exc:
+            raise _unknown_resource(("descriptor", descriptor), exc) from None
+
+
+def _stage_budget(root):
+    count = total = 0
+    with os.scandir(root) as entries:
+        for index, entry in enumerate(entries, 1):
+            if index > 4096:
+                raise InstallError("代理内核目录条目超过上限，已停止安装")
+            if not entry.name.startswith(".fmjj-mihomo-") or not entry.name.endswith(".stage"):
+                continue
+            info = _safe_path(Path(root) / entry.name).lstat()
+            count += 1
+            total += info.st_size
+            if count >= 32 or total + _EXE_MAX_BYTES > 4 * _EXE_MAX_BYTES:
+                raise InstallError("代理内核暂存文件保留量已达上限，已停止安装")
+
+
+def _delete_identity(path, identity, *, verify=None):
+    """Pin ancestors and delete only the retained exact file generation."""
+    with _resource_lock:
+        _admit_resources()
+        import ctypes
+        from ctypes import wintypes as w
+        import msvcrt
+        from .configuration_gate import _Native
+        from .launch_guard import local_path
+        path = local_path(str(_safe_path(path)))
+        native = _Native()
+        pins, handle, descriptor = [], None, None
+        try:
+            drive = native.k.GetDriveTypeW
+            drive.argtypes, drive.restype = [w.LPCWSTR], w.UINT
+            native.require(drive(path.anchor) == 3)
+            for parent in reversed(path.parents):
+                pins.append(native.pin(parent))
+            handle = native.k.CreateFileW(str(path), 0x10081, 1, None, 3, 0x02200000, None)
+            native.require(handle not in (None, ctypes.c_void_p(-1).value))
+            descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+            handle = None
+            opened = os.fstat(descriptor)
+            named = _safe_path(path).lstat()
+            native.require(not _is_link(opened) and stat.S_ISREG(opened.st_mode)
+                           and opened.st_nlink == 1
+                           and (opened.st_dev, opened.st_ino) == identity
+                           and _identity(opened) == _identity(named))
+            if verify is not None:
+                verify(descriptor)  # Hash this retained file, with no name reopen.
+                native.require(_identity(os.fstat(descriptor)) == _identity(opened))
+            delete = native.k.SetFileInformationByHandle
+            delete.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
+            delete.restype = w.BOOL
+            value = w.BOOL(True)
+            native.require(delete(msvcrt.get_osfhandle(descriptor), 4, ctypes.byref(value), ctypes.sizeof(value)))
+            return opened.st_size
+        finally:
+            pending = __import__("sys").exception()
+            failures, unknown = [], []
+            if descriptor is not None:
+                closing, descriptor = descriptor, None
+                try:
+                    _close_descriptor(closing)
+                except BaseException as exc:
+                    failures.append(exc)
+                    unknown.append(("fd", closing))
+            elif handle is not None:
+                closing, handle = handle, None
+                try:
+                    native.close(closing)
+                except BaseException as exc:
+                    failures.append(exc)
+                    unknown.append(("handle", closing, native))
+            while pins:
+                closing = pins.pop()
+                try:
+                    native.close(closing)
+                except BaseException as exc:
+                    failures.append(exc)
+                    unknown.append(("handle", closing, native))
+            if failures:
+                selected = next((error for error in (pending, *failures)
+                                 if error is not None and not isinstance(error, Exception)), failures[0])
+                raise _unknown_resource({"operation": "delete", "path": path,
+                                         "identity": identity, "unknown": unknown}, selected) from None
 
 
 class InstallError(RuntimeError):
@@ -153,11 +268,15 @@ def _ensure_idle(proxy_core=None):
 def _operation_guard(cancel=None):
     acquired, started = False, time.monotonic()
     try:
+        with _resource_lock:
+            _admit_resources()
         while not acquired:
             _cancelled(cancel)
             if time.monotonic() - started > 5:
                 raise InstallError("另一项内核安装操作正在进行，已停止操作")
             acquired = _INSTALL_LOCK.acquire(timeout=0.1)
+        with _resource_lock:
+            _admit_resources()
         yield
     finally:
         if acquired:
@@ -189,33 +308,47 @@ def _commit_guard(cancel=None):
 
 def _snapshot(zip_path, cancel=None):
     """Read bounded immutable bytes and rehash after the public verifier."""
-    source = _safe_path(verify_asset(zip_path, _CORE_SPEC, cancel=cancel))
-    before = source.lstat()
-    started = time.monotonic()
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    with os.fdopen(os.open(source, flags), "rb") as handle:
-        opened = os.fstat(handle.fileno())
-        if (_identity(opened) != _identity(before) or _is_link(opened)
-                or not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1):
-            raise InstallError("内核包在读取期间发生变化，已停止操作")
-        output = bytearray()
-        digest = hashlib.sha256()
-        while True:
-            _cancelled(cancel, started)
-            chunk = handle.read(min(_CHUNK_BYTES, _CORE_SPEC.size - len(output) + 1))
-            if not chunk:
-                break
-            output.extend(chunk)
-            if len(output) > _CORE_SPEC.size:
-                raise InstallError("内核包大小异常，已停止操作")
-            digest.update(chunk)
-        after = os.fstat(handle.fileno())
-    _safe_path(source)
-    if (_identity(before) != _identity(after) or _identity(before) != _identity(source.lstat())
-            or len(output) != _CORE_SPEC.size
-            or not hmac.compare_digest(digest.hexdigest(), _CORE_SPEC.sha256)):
-        raise InstallError("内核包完整性校验失败，原有内核保持不变")
-    return bytes(output)
+    with _resource_lock:
+        _admit_resources()
+        source = _safe_path(verify_asset(zip_path, _CORE_SPEC, cancel=cancel))
+        before = source.lstat()
+        started = time.monotonic()
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(source, flags)
+        try:
+            with os.fdopen(descriptor, "rb", closefd=False) as handle:
+                opened = os.fstat(handle.fileno())
+                if (_identity(opened) != _identity(before) or _is_link(opened)
+                        or not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1):
+                    raise InstallError("内核包在读取期间发生变化，已停止操作")
+                output = bytearray()
+                digest = hashlib.sha256()
+                while True:
+                    _cancelled(cancel, started)
+                    chunk = handle.read(min(_CHUNK_BYTES, _CORE_SPEC.size - len(output) + 1))
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                    if len(output) > _CORE_SPEC.size:
+                        raise InstallError("内核包大小异常，已停止操作")
+                    digest.update(chunk)
+                after = os.fstat(handle.fileno())
+        finally:
+            pending = __import__("sys").exception()
+            closing, descriptor = descriptor, None
+            try:
+                _close_descriptor(closing)
+            except BaseException:
+                if pending is not None and not isinstance(pending, Exception):
+                    pending.cleanup_incomplete = True
+                    raise pending from None
+                raise
+        _safe_path(source)
+        if (_identity(before) != _identity(after) or _identity(before) != _identity(source.lstat())
+                or len(output) != _CORE_SPEC.size
+                or not hmac.compare_digest(digest.hexdigest(), _CORE_SPEC.sha256)):
+            raise InstallError("内核包完整性校验失败，原有内核保持不变")
+        return bytes(output)
 
 
 def _pick_member(archive: zipfile.ZipFile) -> zipfile.ZipInfo:
@@ -297,6 +430,23 @@ def require_verified_core(path: Path | None = None) -> Path:
         raise InstallError("代理内核未通过完整性校验，请在全局设置重新安装固定版本") from None
 
 
+def _verify_delete_core(descriptor):
+    """Recheck the pinned deletion target against the same trusted ZIP."""
+    with zipfile.ZipFile(io.BytesIO(_snapshot(part_path()))) as archive:
+        spec = _read_exe(archive, _pick_member(archive))
+    digest, size, started = hashlib.sha256(), 0, time.monotonic()
+    os.lseek(descriptor, 0, os.SEEK_SET)
+    while size <= spec.size:
+        _cancelled(None, started)
+        chunk = os.read(descriptor, min(_CHUNK_BYTES, spec.size + 1 - size))
+        if not chunk:
+            break
+        digest.update(chunk)
+        size += len(chunk)
+    if size != spec.size or not hmac.compare_digest(digest.hexdigest(), spec.sha256):
+        raise InstallError("代理内核未通过完整性校验，已停止卸载")
+
+
 def installed() -> Path | None:
     """缺少可信 ZIP、exe 被改动、链接或校验失败均不能判定已安装。"""
     try:
@@ -315,6 +465,7 @@ def cache_ready() -> bool:
 
 def _extract(zip_path: Path, target: Path, *, cancel=None) -> None:
     temporary = None
+    temporary_identity = None
     try:
         _cancelled(cancel)
         _ensure_idle()
@@ -325,13 +476,18 @@ def _extract(zip_path: Path, target: Path, *, cancel=None) -> None:
         with zipfile.ZipFile(io.BytesIO(snapshot)) as archive:
             member = _pick_member(archive)
             _bin_dir(create=True)
-            _safe_path(target)
-            with tempfile.NamedTemporaryFile(prefix=".fmjj-mihomo-", suffix=".stage",
-                                             dir=target.parent, delete=False) as outgoing:
-                temporary = Path(outgoing.name)
-                executable = _read_exe(archive, member, outgoing=outgoing, cancel=cancel)
-                outgoing.flush()
-                os.fsync(outgoing.fileno())
+            with _resource_lock:
+                _admit_resources()
+                _stage_budget(target.parent)
+                _safe_path(target)
+                with tempfile.NamedTemporaryFile(prefix=".fmjj-mihomo-", suffix=".stage",
+                                                 dir=target.parent, delete=False) as outgoing:
+                    temporary = Path(outgoing.name)
+                    info = os.fstat(outgoing.fileno())
+                    temporary_identity = (info.st_dev, info.st_ino)
+                    executable = _read_exe(archive, member, outgoing=outgoing, cancel=cancel)
+                    outgoing.flush()
+                    os.fsync(outgoing.fileno())
         verify_asset(temporary, executable, cancel=cancel)
         # Retain the independent pinned package, not a self-reported receipt.
         # Cache copy failures and cancellation still precede the exe commit.
@@ -342,9 +498,11 @@ def _extract(zip_path: Path, target: Path, *, cancel=None) -> None:
     finally:
         if temporary is not None:
             try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass  # Only this call's random, owned staging file.
+                if temporary_identity is None:
+                    raise _unknown_resource(("unidentified-stage", temporary))
+                _delete_identity(temporary, temporary_identity)
+            except FileNotFoundError:
+                pass
 
 
 def _zip_ready(zip_path: Path) -> bool:
@@ -409,8 +567,8 @@ def uninstall_core() -> tuple[bool, int, str]:
             if target is None:
                 return False, 0, "未找到通过安全校验的内置代理内核"
             target = _safe_path(target)
-            size = target.stat().st_size
-            target.unlink()
+            info = target.stat()
+            size = _delete_identity(target, (info.st_dev, info.st_ino), verify=_verify_delete_core)
             return True, size, "已卸载代理内核，可信 ZIP 缓存已保留"
     except InstallError as exc:
         return False, 0, str(exc)

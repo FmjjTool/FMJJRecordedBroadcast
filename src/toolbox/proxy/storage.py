@@ -8,8 +8,55 @@ import hashlib
 from pathlib import Path
 import secrets
 import stat
+import sys
+import threading
 
 from toolbox.component_trust import _checked_path, _identity
+
+_unknown_lock = threading.RLock()
+_unknown = []
+_write_blocked = False
+
+
+def _admit(*, write=False):
+    with _unknown_lock:
+        if len(_unknown) >= 4 or write and _write_blocked:
+            error = StorageError("代理文件资源状态未确认，已停止后续操作")
+            error.cleanup_incomplete = True
+            raise error
+
+
+def _unknown_resource(owner, *errors):
+    global _write_blocked
+    with _unknown_lock:
+        _write_blocked = True
+        if len(_unknown) < 4:
+            _unknown.append(owner)
+    error = StorageError("代理文件资源清理状态未确认，已停止后续操作")
+    error.cleanup_incomplete = True
+    for exc in errors:
+        if exc is not None and not isinstance(exc, Exception):
+            exc.cleanup_incomplete = True
+            return exc
+    return error
+
+
+def _close_fd(fd):
+    if fd is not None:
+        try:
+            os.close(fd)
+        except BaseException as exc:
+            raise _unknown_resource(("fd", fd), exc) from None
+
+
+def _close_pending(fd, pending):
+    try:
+        _close_fd(fd)
+    except BaseException as exc:
+        if pending is not None and not isinstance(pending, Exception):
+            pending.cleanup_incomplete = True
+            raise pending from None
+        raise
 
 
 class StorageError(RuntimeError):
@@ -75,58 +122,61 @@ def _temporary_budget(root, addition):
 
 def create_member(path, data: bytes, limit: int) -> Member:
     """Exclusive encrypted-member create; never replaces an existing member."""
-    if type(data) is not bytes or not 0 < len(data) <= limit:
-        raise StorageError("代理配置超过大小上限，已停止保存")
-    path = checked(path)
-    checked(path.parent, directory=True).mkdir(parents=True, exist_ok=True)
-    owned = None
-    raw_fd = None
-    created = False
-    try:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        raw_fd = os.open(path, flags, 0o600)
-        created = True
-        # Capture the file identity before handing the descriptor to a buffered
-        # wrapper.  If fstat itself fails, the path cannot be safely deleted by
-        # name, so the caller must fail closed with cleanup state unknown.
-        info = os.fstat(raw_fd)
-        owned = Member(path, (info.st_dev, info.st_ino), len(data), hashlib.sha256(data).hexdigest())
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise StorageError("代理配置成员身份不合法，已停止保存")
-        # Keep ownership of the raw descriptor explicit.  A fdopen failure
-        # therefore cannot leak the O_EXCL-created file descriptor.
-        with os.fdopen(raw_fd, "wb", closefd=False) as stream:
-            if stream.write(data) != len(data):
-                raise StorageError("代理配置成员未完整保存，已停止提交")
-            stream.flush()
-            os.fsync(raw_fd)
-        os.close(raw_fd)
+    with _unknown_lock:
+        _admit(write=True)
+        if type(data) is not bytes or not 0 < len(data) <= limit:
+            raise StorageError("代理配置超过大小上限，已停止保存")
+        path = checked(path)
+        checked(path.parent, directory=True).mkdir(parents=True, exist_ok=True)
+        owned = None
         raw_fd = None
-        verify_member(owned, limit)
-        return owned
-    except BaseException as exc:
-        close_failed = False
-        if raw_fd is not None:
-            try:
-                os.close(raw_fd)
-            except BaseException:
-                close_failed = True
-        if owned is not None:
-            try:
-                discard_member(owned)
-            except BaseException:
-                close_failed = True
-        elif created:
-            # The file exists but no trusted identity was captured.  Never
-            # unlink by pathname; preserve the orphan and block future writes.
-            close_failed = True
-        if close_failed:
-            error = StorageError("代理配置成员清理状态未确认，已停止后续写入")
-            error.cleanup_incomplete = True
-            raise error from None
-        if not isinstance(exc, Exception):
-            raise
-        raise StorageError("代理配置成员无法安全保存，提交记录未发布") from None
+        created = False
+        try:
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            raw_fd = os.open(path, flags, 0o600)
+            created = True
+            # Capture the file identity before handing the descriptor to a buffered
+            # wrapper.  If fstat itself fails, the path cannot be safely deleted by
+            # name, so the caller must fail closed with cleanup state unknown.
+            info = os.fstat(raw_fd)
+            owned = Member(path, (info.st_dev, info.st_ino), len(data), hashlib.sha256(data).hexdigest())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise StorageError("代理配置成员身份不合法，已停止保存")
+            # Keep ownership of the raw descriptor explicit.  A fdopen failure
+            # therefore cannot leak the O_EXCL-created file descriptor.
+            with os.fdopen(raw_fd, "wb", closefd=False) as stream:
+                if stream.write(data) != len(data):
+                    raise StorageError("代理配置成员未完整保存，已停止提交")
+                stream.flush()
+                os.fsync(raw_fd)
+            closing, raw_fd = raw_fd, None
+            _close_fd(closing)
+            verify_member(owned, limit)
+            return owned
+        except BaseException as exc:
+            failures, unknown = [], []
+            if raw_fd is not None:
+                try:
+                    closing, raw_fd = raw_fd, None
+                    _close_fd(closing)
+                except BaseException as cleanup:
+                    failures.append(cleanup)
+                    unknown.append(("fd", closing))
+            if owned is not None:
+                try:
+                    discard_member(owned)
+                except BaseException as cleanup:
+                    failures.append(cleanup)
+                    unknown.append(("member", owned))
+            elif created:
+                # The file exists but no trusted identity was captured.  Never
+                # unlink by pathname; preserve the orphan and block future writes.
+                unknown.append(("unidentified", path))
+            if unknown:
+                raise _unknown_resource({"operation": "create", "unknown": unknown}, exc, *failures) from None
+            if not isinstance(exc, Exception):
+                raise
+            raise StorageError("代理配置成员无法安全保存，提交记录未发布") from None
 
 
 def verify_member(member: Member, limit: int) -> bytes:
@@ -142,32 +192,40 @@ def verify_member(member: Member, limit: int) -> bytes:
 
 def discard_member(member: Member):
     """Delete only this failed operation's file ID through the exclusive handle."""
-    if isinstance(member, _MemberLease):
-        return member.discard()
-    import ctypes
-    from ctypes import wintypes as w
-    import msvcrt
-    from .configuration_gate import _Native
-    path = checked(member.path)
-    native = _Native()
-    handle = native.k.CreateFileW(str(path), 0x10080, 0, None, 3, 0x02200000, None)
-    native.require(handle not in (None, ctypes.c_void_p(-1).value))
-    fd = None
-    try:
-        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
-        handle = None  # Ownership passed to the CRT descriptor.
-        info = os.fstat(fd)
-        native.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
-                       and (info.st_dev, info.st_ino) == member.identity)
-        delete = native.k.SetFileInformationByHandle
-        delete.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
-        delete.restype = w.BOOL
-        value = w.BOOL(True)
-        native.require(delete(msvcrt.get_osfhandle(fd), 4, ctypes.byref(value), ctypes.sizeof(value)))
-    finally:
-        if fd is not None:
-            os.close(fd)
-        native.close(handle)
+    with _unknown_lock:
+        if isinstance(member, _MemberLease):
+            return member.discard()
+        _admit(write=True)
+        import ctypes
+        from ctypes import wintypes as w
+        import msvcrt
+        from .configuration_gate import _Native
+        path = checked(member.path)
+        native = _Native()
+        handle = native.k.CreateFileW(str(path), 0x10080, 0, None, 3, 0x02200000, None)
+        native.require(handle not in (None, ctypes.c_void_p(-1).value))
+        fd = None
+        try:
+            fd = msvcrt.open_osfhandle(handle, os.O_RDONLY)
+            handle = None  # Ownership passed to the CRT descriptor.
+            info = os.fstat(fd)
+            native.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                           and (info.st_dev, info.st_ino) == member.identity)
+            delete = native.k.SetFileInformationByHandle
+            delete.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
+            delete.restype = w.BOOL
+            value = w.BOOL(True)
+            native.require(delete(msvcrt.get_osfhandle(fd), 4, ctypes.byref(value), ctypes.sizeof(value)))
+        finally:
+            if fd is not None:
+                closing, fd = fd, None
+                _close_fd(closing)
+            elif handle is not None:
+                closing, handle = handle, None
+                try:
+                    native.close(closing)
+                except BaseException as exc:
+                    raise _unknown_resource(("native", closing, native), exc) from None
 
 
 def checked(path, *, directory=False) -> Path:
@@ -183,116 +241,135 @@ def checked(path, *, directory=False) -> Path:
 
 
 def read(path, limit: int) -> bytes:
-    try:
-        path = checked(path)
-        before = path.lstat()
-        if before.st_size > limit:
-            raise StorageError("代理配置超过大小上限，已停止操作")
-        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        with os.fdopen(os.open(path, flags), "rb") as stream:
-            opened = os.fstat(stream.fileno())
-            if (_identity(opened) != _identity(before) or not stat.S_ISREG(opened.st_mode)
-                    or opened.st_nlink != 1):
+    with _unknown_lock:
+        _admit()
+        descriptor = None
+        try:
+            path = checked(path)
+            before = path.lstat()
+            if before.st_size > limit:
+                raise StorageError("代理配置超过大小上限，已停止操作")
+            flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+            descriptor = os.open(path, flags)
+            with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                opened = os.fstat(stream.fileno())
+                if (_identity(opened) != _identity(before) or not stat.S_ISREG(opened.st_mode)
+                        or opened.st_nlink != 1):
+                    raise StorageError("代理文件读取期间发生变化，已停止操作")
+                data = stream.read(limit + 1)
+                after = os.fstat(stream.fileno())
+            closing, descriptor = descriptor, None
+            _close_fd(closing)
+            checked(path)
+            if (len(data) > limit or _identity(before) != _identity(after)
+                    or _identity(before) != _identity(path.lstat())):
                 raise StorageError("代理文件读取期间发生变化，已停止操作")
-            data = stream.read(limit + 1)
-            after = os.fstat(stream.fileno())
-        checked(path)
-        if (len(data) > limit or _identity(before) != _identity(after)
-                or _identity(before) != _identity(path.lstat())):
-            raise StorageError("代理文件读取期间发生变化，已停止操作")
-        return data
-    except FileNotFoundError:
-        raise
-    except StorageError:
-        raise
-    except Exception:
-        raise StorageError("代理文件无法安全读取，已停止操作") from None
+            return data
+        except FileNotFoundError:
+            raise
+        except StorageError:
+            raise
+        except Exception:
+            raise StorageError("代理文件无法安全读取，已停止操作") from None
+        finally:
+            pending = sys.exception()
+            if descriptor is not None:
+                closing, descriptor = descriptor, None
+                _close_pending(closing, pending)
 
 
 def write(path, data: bytes, limit: int) -> Path:
     """Publish the verified stage through its retained handle, without a reopen gap."""
-    import ctypes
-    from ctypes import wintypes as w
-    import msvcrt
-    from .configuration_gate import _Native, _Security
-    temporary = owned = native = handle = fd = None
-    published = False
-    try:
-        if not isinstance(data, bytes) or len(data) > limit:
-            raise StorageError("代理配置超过大小上限，已停止操作")
-        path = checked(path)
-        checked(path.parent, directory=True).mkdir(parents=True, exist_ok=True)
-        checked(path)
-        _temporary_budget(path.parent, len(data))
-        native = _Native()
-        descriptor = ctypes.c_void_p()
+    with _unknown_lock:
+        import ctypes
+        from ctypes import wintypes as w
+        import msvcrt
+        from .configuration_gate import _Native, _Security
+        temporary = owned = native = handle = fd = None
+        published = False
+        publish_attempted = False
         try:
-            native.require(native.a.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                f"O:{native.sid}D:P(A;;FA;;;{native.sid})(A;;FA;;;SY)", 1, ctypes.byref(descriptor), None))
-            security = _Security(ctypes.sizeof(_Security), descriptor.value, False)
-            temporary = path.parent / (".proxy-" + secrets.token_hex(16) + ".tmp")
-            handle = native.k.CreateFileW(str(temporary), 0xc0030000, 1, ctypes.byref(security), 1, 0x02200000, None)
-            native.require(handle not in (None, ctypes.c_void_p(-1).value))
+            _admit(write=True)
+            if not isinstance(data, bytes) or len(data) > limit:
+                raise StorageError("代理配置超过大小上限，已停止操作")
+            path = checked(path)
+            checked(path.parent, directory=True).mkdir(parents=True, exist_ok=True)
+            checked(path)
+            _temporary_budget(path.parent, len(data))
+            native = _Native()
+            descriptor = ctypes.c_void_p()
+            try:
+                native.require(native.a.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    f"O:{native.sid}D:P(A;;FA;;;{native.sid})(A;;FA;;;SY)", 1, ctypes.byref(descriptor), None))
+                security = _Security(ctypes.sizeof(_Security), descriptor.value, False)
+                temporary = path.parent / (".proxy-" + secrets.token_hex(16) + ".tmp")
+                handle = native.k.CreateFileW(str(temporary), 0xc0030000, 1, ctypes.byref(security), 1, 0x02200000, None)
+                native.require(handle not in (None, ctypes.c_void_p(-1).value))
+            finally:
+                native.free(descriptor)
+            fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+            handle = None
+            info = os.fstat(fd)
+            owned = Member(temporary, (info.st_dev, info.st_ino), len(data), hashlib.sha256(data).hexdigest())
+            native.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+            native.verify_acl(msvcrt.get_osfhandle(fd), object_type=1)
+            offset = 0
+            while offset < len(data):
+                done = os.write(fd, data[offset:offset + 262144])
+                native.require(0 < done <= min(262144, len(data) - offset))
+                offset += done
+            os.fsync(fd)
+            os.lseek(fd, 0, os.SEEK_SET)
+            native.require(os.read(fd, limit + 1) == data)
+            checked(path)
+            class Rename(ctypes.Structure):
+                _fields_ = [("replace", w.BOOL), ("root", w.HANDLE), ("length", w.DWORD),
+                            ("name", w.WCHAR * (len(str(path)) + 1))]
+            rename = Rename(True, None, len(str(path).encode("utf-16-le")), str(path))
+            publish = native.k.SetFileInformationByHandle
+            publish.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
+            publish.restype = w.BOOL
+            publish_attempted = True
+            native.require(publish(msvcrt.get_osfhandle(fd), 3, ctypes.byref(rename), ctypes.sizeof(rename)))
+            published = True
+            # Close failure after this point means published-but-unknown; the caller
+            # verifies the one commit record and must never discard the new member.
+            return path
+        except StorageError:
+            raise
+        except Exception:
+            raise StorageError("代理文件保存状态未确认，请检查后重试") from None
         finally:
-            native.free(descriptor)
-        fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
-        handle = None
-        info = os.fstat(fd)
-        owned = Member(temporary, (info.st_dev, info.st_ino), len(data), hashlib.sha256(data).hexdigest())
-        native.require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
-        native.verify_acl(msvcrt.get_osfhandle(fd), object_type=1)
-        offset = 0
-        while offset < len(data):
-            done = os.write(fd, data[offset:offset + 262144])
-            native.require(0 < done <= min(262144, len(data) - offset))
-            offset += done
-        os.fsync(fd)
-        os.lseek(fd, 0, os.SEEK_SET)
-        native.require(os.read(fd, limit + 1) == data)
-        checked(path)
-        class Rename(ctypes.Structure):
-            _fields_ = [("replace", w.BOOL), ("root", w.HANDLE), ("length", w.DWORD),
-                        ("name", w.WCHAR * (len(str(path)) + 1))]
-        rename = Rename(True, None, len(str(path).encode("utf-16-le")), str(path))
-        publish = native.k.SetFileInformationByHandle
-        publish.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
-        publish.restype = w.BOOL
-        native.require(publish(msvcrt.get_osfhandle(fd), 3, ctypes.byref(rename), ctypes.sizeof(rename)))
-        published = True
-        # Close failure after this point means published-but-unknown; the caller
-        # verifies the one commit record and must never discard the new member.
-        return path
-    except StorageError:
-        raise
-    except Exception:
-        raise StorageError("代理文件保存状态未确认，请检查后重试") from None
-    finally:
-        failed = False
-        if fd is not None:
-            try:
-                if not published:
-                    delete = native.k.SetFileInformationByHandle
-                    delete.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
-                    delete.restype = w.BOOL
-                    value = w.BOOL(True)
-                    native.require(delete(msvcrt.get_osfhandle(fd), 4, ctypes.byref(value), ctypes.sizeof(value)))
-            except BaseException:
-                failed = True
-            try:
-                os.close(fd)
-            except BaseException:
-                failed = True
-        if handle is not None and native is not None:
-            try:
-                native.close(handle)
-                if temporary is not None:
-                    failed = True  # Never claim cleanup without a captured file ID.
-            except BaseException:
-                failed = True
-        if failed:
-            error = StorageError("代理配置临时文件或句柄清理状态未确认，已停止后续写入")
-            error.cleanup_incomplete = True
-            raise error from None
+            pending = sys.exception()
+            failures, unknown = [], []
+            if fd is not None:
+                try:
+                    if not published and not publish_attempted:
+                        delete = native.k.SetFileInformationByHandle
+                        delete.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
+                        delete.restype = w.BOOL
+                        value = w.BOOL(True)
+                        native.require(delete(msvcrt.get_osfhandle(fd), 4, ctypes.byref(value), ctypes.sizeof(value)))
+                except BaseException as cleanup:
+                    failures.append(cleanup)
+                    unknown.append(("stage-delete", temporary, fd, native))
+                try:
+                    closing, fd = fd, None
+                    _close_fd(closing)
+                except BaseException as cleanup:
+                    failures.append(cleanup)
+                    unknown.append(("fd", closing))
+            elif handle is not None and native is not None:
+                try:
+                    closing, handle = handle, None
+                    native.close(closing)
+                    if temporary is not None:
+                        unknown.append(("unidentified-stage", temporary))
+                except BaseException as cleanup:
+                    failures.append(cleanup)
+                    unknown.append(("handle", closing, native))
+            if unknown:
+                raise _unknown_resource({"operation": "write", "unknown": unknown}, pending, *failures) from None
 
 
 class _MemberLease:
@@ -359,17 +436,19 @@ class _MemberLease:
         delete.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p, w.DWORD]
         delete.restype = w.BOOL
         value = w.BOOL(True)
-        self.native.require(delete(msvcrt.get_osfhandle(self.fd), 4, ctypes.byref(value), ctypes.sizeof(value)))
+        try:
+            self.native.require(delete(msvcrt.get_osfhandle(self.fd), 4, ctypes.byref(value), ctypes.sizeof(value)))
+        except BaseException as exc:
+            raise _unknown_resource(("member-delete", self, self.fd), exc) from None
         self.discarded = True
 
     def close(self):
         fd, self.fd = self.fd, None
         if fd is not None:
             try:
-                os.close(fd)
-            except BaseException:
-                error = StorageError("代理配置成员句柄释放状态未确认，已停止后续操作")
-                error.cleanup_incomplete = True
+                _close_fd(fd)
+            except BaseException as exc:
+                error = _unknown_resource(("member", self, fd), exc)
                 raise error from None
 
 
@@ -380,68 +459,83 @@ def lease_member(path, data: bytes, limit: int):
     The configuration owner holds its directory gate around this context. The
     original Member receipt/create_member API stays available for closed files.
     """
-    import ctypes
-    from .configuration_gate import _Native, _Security
-    import msvcrt
-    if type(data) is not bytes or not 0 < len(data) <= limit:
-        raise StorageError("代理配置超过大小上限，已停止保存")
-    path = checked(path)
-    checked(path.parent, directory=True).mkdir(parents=True, exist_ok=True)
-    native = handle = fd = held = None
-    created = False
-    try:
-        native = _Native()
-        descriptor = ctypes.c_void_p()
+    with _unknown_lock:
+        import ctypes
+        from .configuration_gate import _Native, _Security
+        import msvcrt
+        _admit(write=True)
+        if type(data) is not bytes or not 0 < len(data) <= limit:
+            raise StorageError("代理配置超过大小上限，已停止保存")
+        path = checked(path)
+        checked(path.parent, directory=True).mkdir(parents=True, exist_ok=True)
+        native = handle = fd = held = None
+        created = False
         try:
-            native.require(native.a.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                f"O:{native.sid}D:P(A;;FA;;;{native.sid})(A;;FA;;;SY)", 1, ctypes.byref(descriptor), None))
-            security = _Security(ctypes.sizeof(_Security), descriptor.value, False)
-            handle = native.k.CreateFileW(str(path), 0xc0030000, 1, ctypes.byref(security), 1, 0x02200000, None)
-            if handle in (None, ctypes.c_void_p(-1).value):
-                handle = None
-                native.require(False)
-            created = True
-        finally:
-            native.free(descriptor)
-        fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
-        handle = None
-        info = os.fstat(fd)
-        receipt = Member(path, (info.st_dev, info.st_ino), len(data), hashlib.sha256(data).hexdigest())
-        held = _MemberLease(receipt, native, fd)
-        held._identity()
-        native.verify_acl(msvcrt.get_osfhandle(fd), object_type=1)
-        with os.fdopen(fd, "w+b", closefd=False) as stream:
-            if stream.write(data) != len(data):
-                raise StorageError("代理配置成员未完整保存，已停止提交")
-            stream.flush()
-            os.fsync(fd)
-        verify_member(held, limit)
-    except BaseException as exc:
-        failed = False
-        if held is not None:
+            native = _Native()
+            descriptor = ctypes.c_void_p()
             try:
-                held.discard()
-            except BaseException:
-                failed = True
-        elif created:
-            failed = True  # No trusted identity: never delete the name.
-        try:
+                native.require(native.a.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    f"O:{native.sid}D:P(A;;FA;;;{native.sid})(A;;FA;;;SY)", 1, ctypes.byref(descriptor), None))
+                security = _Security(ctypes.sizeof(_Security), descriptor.value, False)
+                handle = native.k.CreateFileW(str(path), 0xc0030000, 1, ctypes.byref(security), 1, 0x02200000, None)
+                if handle in (None, ctypes.c_void_p(-1).value):
+                    handle = None
+                    native.require(False)
+                created = True
+            finally:
+                native.free(descriptor)
+            fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+            handle = None
+            info = os.fstat(fd)
+            receipt = Member(path, (info.st_dev, info.st_ino), len(data), hashlib.sha256(data).hexdigest())
+            held = _MemberLease(receipt, native, fd)
+            held._identity()
+            native.verify_acl(msvcrt.get_osfhandle(fd), object_type=1)
+            with os.fdopen(fd, "w+b", closefd=False) as stream:
+                if stream.write(data) != len(data):
+                    raise StorageError("代理配置成员未完整保存，已停止提交")
+                stream.flush()
+                os.fsync(fd)
+            verify_member(held, limit)
+        except BaseException as exc:
+            failures, unknown = [], []
             if held is not None:
+                try:
+                    held.discard()
+                except BaseException as cleanup:
+                    failures.append(cleanup)
+                    unknown.append(("member", held, held.fd))
+            elif created:
+                unknown.append(("unidentified", path))
+            closing = None
+            closing_kind = "fd"
+            try:
+                if held is not None:
+                    closing = held.fd
+                    held.close()
+                elif fd is not None:
+                    closing, fd = fd, None
+                    _close_fd(closing)
+                elif handle is not None and native is not None:
+                    closing_kind = "handle"
+                    closing, handle = handle, None
+                    native.close(closing)
+            except BaseException as cleanup:
+                failures.append(cleanup)
+                unknown.append((closing_kind, closing, native))
+            if unknown:
+                raise _unknown_resource({"operation": "lease", "unknown": unknown}, exc, *failures) from None
+            if not isinstance(exc, Exception):
+                raise
+            raise StorageError("代理配置成员无法安全保存，提交记录未发布") from None
+        try:
+            yield held
+        finally:
+            pending = sys.exception()
+            try:
                 held.close()
-            elif fd is not None:
-                os.close(fd)
-            elif handle is not None and native is not None:
-                native.close(handle)
-        except BaseException:
-            failed = True
-        if failed:
-            error = StorageError("代理配置成员清理状态未确认，已停止后续写入")
-            error.cleanup_incomplete = True
-            raise error from None
-        if not isinstance(exc, Exception):
-            raise
-        raise StorageError("代理配置成员无法安全保存，提交记录未发布") from None
-    try:
-        yield held
-    finally:
-        held.close()
+            except BaseException:
+                if pending is not None and not isinstance(pending, Exception):
+                    pending.cleanup_incomplete = True
+                    raise pending from None
+                raise

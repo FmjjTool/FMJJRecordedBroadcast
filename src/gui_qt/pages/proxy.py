@@ -304,10 +304,10 @@ class ProxyPage(BasePage):
             "订阅链接（https://…），留空表示使用本地配置"
             if cfg.get("provider_kind") != "url"
             else "当前使用订阅链接；清空并导入 YAML 可切回本地配置")
-        self._refresh_status()
+        status = self._refresh_status()
         self._refresh_provider()
         self._refresh_log()
-        if proxy_core.is_running():
+        if status["running"] and not status.get("cleanup_incomplete"):
             self._load_nodes()
         else:
             self._loading_nodes = True
@@ -316,7 +316,20 @@ class ProxyPage(BasePage):
             self._hint(self.node_state, "内核未启动，暂无节点")
 
     def _refresh_status(self):
-        status = proxy_core.status()
+        try:
+            status = proxy_core.status()
+        except Exception:
+            self._apply_pending = "代理运行状态未确认，已暂停后续操作，请先停止本程序代理"
+            self._settings_error = self._configuration_blocked or self._apply_pending
+            status = {"running": False, "pid": 0, "version": "", "core_path": "",
+                      "cleanup_incomplete": True}
+        try:
+            route_enabled = environ.is_enabled()
+        except Exception:
+            route_enabled = None
+            self._apply_pending = "程序代理环境状态未确认，已暂停后续操作，请先停止本程序代理"
+            self._settings_error = self._configuration_blocked or self._apply_pending
+            status = {**status, "cleanup_incomplete": True}
         running = bool(status["running"])
         cleanup_incomplete = bool(status.get("cleanup_incomplete"))
         self.core_state.setText(
@@ -332,13 +345,16 @@ class ProxyPage(BasePage):
         self.stop_btn.setEnabled((running or cleanup_incomplete or bool(self._apply_pending))
                                  and not self._busy)
         self.port_save_btn.setEnabled(not running and not self._busy and not self._settings_error)
-        if environ.is_enabled() and not running:
+        if route_enabled is None:
+            self._hint(self.proxy_state, self._apply_pending, "danger")
+        elif route_enabled and not running:
             self._hint(self.proxy_state, "代理开关已打开，但内核没有运行，请重新启动内核",
                        "danger")
         else:
             self._hint(self.proxy_state, environ.describe(),
-                       "success" if environ.is_enabled() else "muted")
-        self.proxy_switch.set_state(environ.is_enabled())
+                       "success" if route_enabled else "muted")
+        if route_enabled is not None:
+            self.proxy_switch.set_state(route_enabled)
         self.proxy_switch.setEnabled(not cleanup_incomplete and not self._busy and not self._settings_error)
         can_change = not cleanup_incomplete and not self._busy and not self._settings_error
         self.import_btn.setEnabled(can_change)
@@ -348,10 +364,18 @@ class ProxyPage(BasePage):
         self.fast_btn.setEnabled(running and can_change)
         self.node_combo.setEnabled(running and can_change)
         self.mode_combo.setEnabled(running and can_change)
-        self._refresh_ports_enabled()
+        self._refresh_ports_enabled(running=running or cleanup_incomplete)
+        return {**status, "route_state": "unknown" if route_enabled is None else
+                "enabled" if route_enabled else "disabled"}
 
-    def _refresh_ports_enabled(self):
-        running = proxy_core.is_running()
+    def _refresh_ports_enabled(self, running=None):
+        if running is None:
+            try:
+                running = proxy_core.is_running()
+            except Exception:
+                running = True
+                self._apply_pending = "代理运行状态未确认，请先停止本程序代理"
+                self._settings_error = self._configuration_blocked or self._apply_pending
         self.mixed_spin.setEnabled(not running and not self._busy and not self._settings_error)
         self.api_spin.setEnabled(not running and not self._busy and not self._settings_error)
 
@@ -376,7 +400,11 @@ class ProxyPage(BasePage):
 
     def _tick(self):
         """定时只做本地状态核对，不轮询内核接口。"""
-        running = proxy_core.is_running()
+        try:
+            running = proxy_core.is_running()
+        except Exception:
+            self._refresh_status()
+            return
         if self.start_btn.isEnabled() == running:
             self._refresh_status()
 
@@ -427,8 +455,11 @@ class ProxyPage(BasePage):
                 self.app.toast(f"代理内核启动失败：{err}", "error")
                 self._refresh_log()
                 return
-            self._refresh_status()
+            status = self._refresh_status()
             self._refresh_log()
+            if not status["running"] or status.get("cleanup_incomplete"):
+                self.app.toast("代理内核启动状态待核对，请先停止本程序代理", "warning")
+                return
             self.app.toast("代理内核已启动", "success")
             if then:
                 then()
@@ -450,14 +481,19 @@ class ProxyPage(BasePage):
             else:
                 # A confirmed stop resolves an uncertain controller response,
                 # but cannot resolve an uncertain disk commit or cleanup.
+                confirmed = False
                 try:
                     status = proxy_core.status()
                     if (status.get("running") is False
                             and status.get("cleanup_incomplete") is False):
                         self._apply_pending = ""
+                        confirmed = True
                 except Exception:
                     pass
-                self.app.toast("代理内核已停止", "info")
+                if confirmed:
+                    self.app.toast("代理内核已停止", "info")
+                else:
+                    self.app.toast("代理内核停止状态待核对，请勿重复启动", "warning")
             self._refresh_all()
 
         run_bg(work, done)
@@ -486,7 +522,7 @@ class ProxyPage(BasePage):
                     "cleanup_state": "blocked_unknown" if exc.cleanup_incomplete else "known_complete"}
         if isinstance(exc, provider.ProviderError):
             return {"commit_state": "not_committed", "apply_state": "not_requested",
-                    "cleanup_state": "known_complete"}
+                    "cleanup_state": "blocked_unknown" if getattr(exc, "cleanup_incomplete", False) else "known_complete"}
         return {"commit_state": "unknown", "apply_state": "unknown",
                 "cleanup_state": "blocked_unknown"}
 
@@ -734,26 +770,62 @@ class ProxyPage(BasePage):
 
         run_bg(work, done)
 
+    @staticmethod
+    def _service_change(wanted):
+        from toolbox import proxy as proxy_service
+        try:
+            result = proxy_service.enable() if wanted else proxy_service.disable()
+        except Exception as exc:
+            receipt = getattr(exc, "service_receipt", None)
+            if type(receipt) is not dict:
+                receipt = ProxyPage._configuration_failure(exc)
+            return {"operation_state": "failed", "service_receipt": dict(receipt)}
+        if type(result) is not dict or type(result.get("service_receipt")) is not dict:
+            return {"operation_state": "unknown",
+                    "service_receipt": ProxyPage._configuration_failure(None)}
+        return {"operation_state": "completed", "service_receipt": dict(result["service_receipt"])}
+
     def _toggle_proxy(self):
         if self._busy or self._settings_error:
             return
         wanted = self.proxy_switch.isChecked()
         self._set_busy(True)
 
-        from toolbox import proxy as proxy_service
-
         def work():
-            return proxy_service.enable() if wanted else proxy_service.disable()
+            return self._service_change(wanted)
 
         def done(result, err):
-            self._set_busy(False)
-            if err:
-                self.proxy_switch.set_state(not wanted)
-                self._hint(self.proxy_state, f"启用代理失败：{err}", "danger")
-                self.app.toast(f"启用代理失败：{err}", "error")
-                return
-            self._refresh_status()
+            self._busy = False
+            if err or type(result) is not dict:
+                result = {"operation_state": "unknown",
+                          "service_receipt": self._configuration_failure(None)}
+            receipt = result.get("service_receipt")
+            if type(receipt) is not dict:
+                receipt = self._configuration_failure(None)
+            if (receipt.get("commit_state") == "unknown"
+                    or receipt.get("cleanup_state") != "known_complete"):
+                self._configuration_blocked = "程序代理保存或收尾状态待核对，已暂停后续操作，请勿重复提交"
+                self._settings_error = self._configuration_blocked
+            elif receipt.get("apply_state") == "unknown":
+                self._apply_pending = "程序代理运行状态待核对，请先停止本程序代理"
+                self._settings_error = self._apply_pending
+            status = self._refresh_status()
             self._refresh_log()
+            expected_route = "enabled" if wanted else "disabled"
+            if (result.get("operation_state") == "completed"
+                    and (status.get("route_state") != expected_route
+                         or bool(status.get("running")) != wanted)):
+                self._apply_pending = "程序代理完成回执与当前状态不一致，请先停止本程序代理"
+                self._settings_error = self._configuration_blocked or self._apply_pending
+                self._refresh_status()
+            if (result.get("operation_state") != "completed" or self._settings_error
+                    or bool(status.get("cleanup_incomplete"))):
+                message = self._configuration_blocked or self._apply_pending
+                if not message:
+                    message = "程序代理操作未完成；当前开关按实际环境显示，保存状态请核对后重试"
+                self._hint(self.proxy_state, message, "danger")
+                self.app.toast(message, "warning")
+                return
             if wanted:
                 self.app.toast(f"本程序已走代理：{environ.url()}", "success")
                 self._load_nodes()

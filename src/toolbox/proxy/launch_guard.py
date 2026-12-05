@@ -12,6 +12,11 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 import sys
+import threading
+
+_owners_lock = threading.RLock()
+_owners = []
+_blocked = False
 
 
 class LaunchGuardError(RuntimeError):
@@ -35,8 +40,17 @@ def local_path(value: str) -> Path:
 @contextmanager
 def locked_executable(value: str):
     """Deny file writes/replacement and ancestor renames until launch completes."""
+    global _blocked
     target = local_path(value)
     handles, close, completed = [], None, False
+    handle = None
+    owner = {"handles": handles, "unknown": []}
+    with _owners_lock:
+        if _blocked or len(_owners) >= 4:
+            error = LaunchGuardError("代理启动文件资源状态未确认，已停止操作")
+            error.cleanup_incomplete = bool(_blocked)
+            raise error
+        _owners.append(owner)
     try:
         class FileInfo(ctypes.Structure):
             _fields_ = [("attributes", wintypes.DWORD), ("created", wintypes.FILETIME),
@@ -87,6 +101,7 @@ def locked_executable(value: str):
             if (not 0 < length < len(buffer)
                     or os.path.normcase(os.path.normpath(actual)) != os.path.normcase(str(part))):
                 raise LaunchGuardError("代理启动路径发生变化或包含别名，已停止操作")
+            handle = None
         yield target
         completed = True
     except (OSError, AttributeError, ImportError):
@@ -96,11 +111,30 @@ def locked_executable(value: str):
         # state. On an otherwise successful launch, a release failure makes
         # the caller reap its newly created child instead of reporting success.
         release_failed = False
+        pending = sys.exception()
+        fatal = None
+        if handle not in (None, ctypes.c_void_p(-1).value) and handle not in handles:
+            handles.extend((handle,))
         if close is not None:
-            for handle in reversed(handles):
+            while handles:
+                handle = handles.pop()
                 try:
-                    release_failed = not close(handle) or release_failed
-                except Exception:
+                    if not close(handle):
+                        owner["unknown"].append(handle)
+                        release_failed = True
+                except BaseException as exc:
+                    owner["unknown"].append(handle)
                     release_failed = True
-        if release_failed and completed:
-            raise LaunchGuardError("代理启动文件句柄未能释放，已停止本次操作")
+                    if not isinstance(exc, Exception) and fatal is None:
+                        fatal = exc
+        with _owners_lock:
+            if release_failed:
+                _blocked = True
+            else:
+                _owners.remove(owner)
+        if release_failed:
+            error = (pending if pending is not None and not isinstance(pending, Exception) else
+                     fatal if fatal is not None else pending if pending is not None else
+                     LaunchGuardError("代理启动文件句柄未能释放，已停止本次操作"))
+            error.cleanup_incomplete = True
+            raise error from None

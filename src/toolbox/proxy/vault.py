@@ -11,11 +11,15 @@ from ctypes import wintypes
 import hashlib
 import hmac
 import sys
+import threading
 
 _LIMITS = {"subscription": 4096, "provider": 8 * 1024 * 1024}
 _OVERHEAD = 4096
 _ERROR = "代理信息加密保护不可用或校验失败，请使用原 Windows 用户检查后重试"
 LEGACY_MESSAGE = "代理配置未加密或格式不受支持；请自行保留并移出旧文件后重新配置，程序不会自动迁移"
+_native_lock = threading.RLock()
+_unknown_outputs = []
+_native_blocked = False
 
 
 class VaultError(RuntimeError):
@@ -39,6 +43,15 @@ def sealed_limit(purpose):
 
 
 def _dpapi(data, purpose, *, decrypt):
+    with _native_lock:
+        if _native_blocked:
+            error = VaultError(_ERROR)
+            error.cleanup_incomplete = True
+            raise error
+        return _dpapi_owned(data, purpose, decrypt=decrypt)
+
+
+def _dpapi_owned(data, purpose, *, decrypt):
     """Native buffers are bounded, explicitly typed, cleared and LocalFree'd."""
     context = _context(purpose)
     if (sys.platform != "win32" or type(data) is not bytes or not data
@@ -74,13 +87,37 @@ def _dpapi(data, purpose, *, decrypt):
     except Exception:
         raise VaultError(_ERROR) from None
     finally:
-        ctypes.memset(source_buffer, 0, len(source_buffer))
+        global _native_blocked
+        pending = sys.exception()
+        failures = []
+        try:
+            ctypes.memset(source_buffer, 0, len(source_buffer))
+        except BaseException as exc:
+            failures.append(exc)
         if output.data and kernel is not None:
-            if 0 < output.size <= _LIMITS[purpose] + _OVERHEAD:
-                ctypes.memset(output.data, 0, output.size)
-            released = kernel.LocalFree(output.data) is None
-            if completed and not released:
-                raise VaultError(_ERROR) from None
+            pointer = ctypes.cast(ctypes.cast(output.data, ctypes.c_void_p).value,
+                                  ctypes.POINTER(ctypes.c_ubyte))
+            output.data = None
+            try:
+                if 0 < output.size <= _LIMITS[purpose] + _OVERHEAD:
+                    ctypes.memset(pointer, 0, output.size)
+            except BaseException as exc:
+                failures.append(exc)
+            try:
+                if kernel.LocalFree(pointer) is not None:
+                    raise VaultError(_ERROR)
+            except BaseException as exc:
+                _native_blocked = True
+                # One operation is serialized; no future native allocation is
+                # admitted and this unknown pointer is never freed again.
+                _unknown_outputs.append((pointer, int(output.size)))
+                failures.append(exc)
+        if failures:
+            _native_blocked = True
+            error = next((failure for failure in (pending, *failures)
+                          if failure is not None and not isinstance(failure, Exception)), VaultError(_ERROR))
+            error.cleanup_incomplete = True
+            raise error from None
 
 
 def seal(data: bytes, purpose: str) -> bytes:
@@ -95,6 +132,8 @@ def seal(data: bytes, purpose: str) -> bytes:
         if len(result) > sealed_limit(purpose):
             raise VaultError(_ERROR)
         return result
+    except VaultError:
+        raise
     except Exception:
         raise VaultError(_ERROR) from None
 

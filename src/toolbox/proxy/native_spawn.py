@@ -162,6 +162,8 @@ class NativeProcess:
         self._failed_wait_handles = set()
         self._launch_handles = set()
         self._uncertain_handles = set()
+        self._close_receipts = {}
+        self._launch_result = None
         self._attributes = None
         self._attributes_ready = False
         self._attributes_unknown = False
@@ -186,8 +188,15 @@ class NativeProcess:
     def _close(self, handle):
         if handle in self._uncertain_handles:
             return False
+        if self._close_receipts.get(handle) == "closed":
+            return True
+        # Consume this generation's close authority before the native call.
+        # A caller interrupted before removing its stale field may acknowledge
+        # the receipt, but cannot operate on the recycled numeric value.
+        self._close_receipts[handle] = "unknown"
         try:
             if self._kernel.CloseHandle(handle):
+                self._close_receipts[handle] = "closed"
                 return True
         except BaseException:
             pass
@@ -198,12 +207,17 @@ class NativeProcess:
 
     def _cleanup_launch(self):
         complete = not self._attributes_unknown
+        if _valid_handle(self._launch_result):
+            self._launch_handles.add(self._launch_result)
+            self._launch_result = None
         if self._attributes_ready and not self._attributes_unknown:
             try:
+                self._attributes_unknown = True
                 self._kernel.DeleteProcThreadAttributeList(self._attributes)
                 self._attributes_ready = False
                 self._attributes = None
                 self._attribute_values.clear()
+                self._attributes_unknown = False
             except BaseException:
                 # Delete has no result value. An exception may follow actual
                 # deletion, so keep the backing values and never delete twice.
@@ -212,6 +226,7 @@ class NativeProcess:
         for handle in tuple(self._launch_handles):
             if self._close(handle):
                 self._launch_handles.remove(handle)
+                self._close_receipts.pop(handle, None)
             else:
                 complete = False
         return complete
@@ -253,6 +268,8 @@ class NativeProcess:
                     raise NativeSpawnError(proc=self)
                 milliseconds = min(0xFFFFFFFE, math.ceil(seconds * 1000))
             with self._condition:
+                if self._failed_wait_handles or self._uncertain_handles:
+                    raise NativeSpawnError(cleanup_incomplete=True, proc=self)
                 code = self.poll()
                 if code is not None:
                     return code
@@ -261,6 +278,9 @@ class NativeProcess:
                         ctypes.byref(duplicate), 0, False, 2)
                         or not _valid_handle(duplicate.value)):
                     raise NativeSpawnError(proc=self)
+                # DuplicateHandle proves a new owned generation, even if a
+                # previous successful close used the same number.
+                self._close_receipts.pop(duplicate.value, None)
                 self._waiters.add(duplicate.value)
             result = int(self._kernel.WaitForSingleObject(duplicate.value, milliseconds))
             if result == 0x102:
@@ -285,6 +305,7 @@ class NativeProcess:
                     closed = self._close(duplicate.value)
                     if closed:
                         self._failed_wait_handles.remove(duplicate.value)
+                        self._close_receipts.pop(duplicate.value, None)
                     self._condition.notify_all()
                 if not closed:
                     raise NativeSpawnError(cleanup_incomplete=True, proc=self) from None
@@ -308,6 +329,7 @@ class NativeProcess:
             return bool(_valid_handle(self._handle) or _valid_handle(self._thread_handle)
                         or self._waiters or self._failed_wait_handles
                         or self._launch_handles or self._uncertain_handles
+                        or _valid_handle(self._launch_result)
                         or self._attributes_ready or self._attributes_unknown)
 
     def release_exited_handles(self, timeout=3):
@@ -325,6 +347,7 @@ class NativeProcess:
                 for handle in tuple(self._failed_wait_handles):
                     if self._close(handle):
                         self._failed_wait_handles.remove(handle)
+                        self._close_receipts.pop(handle, None)
                     else:
                         complete = False
                 for field in ("hThread", "hProcess"):
@@ -332,6 +355,7 @@ class NativeProcess:
                     if _valid_handle(handle):
                         if self._close(handle):
                             setattr(self._info, field, None)
+                            self._close_receipts.pop(handle, None)
                         else:
                             complete = False
                 if complete and not self.has_open_handles():
@@ -378,20 +402,24 @@ def create_suspended(argv, *, cwd, env):
                 or ctypes.get_last_error() != 122 or not 0 < attributes_size.value <= 65536):
             raise NativeSpawnError(proc=proc)
         proc._attributes = ctypes.create_string_buffer(attributes_size.value)
+        proc._attributes_unknown = True
         if not kernel.InitializeProcThreadAttributeList(
                 proc._attributes, 2, 0, ctypes.byref(attributes_size)):
             raise NativeSpawnError(proc=proc)
         proc._attributes_ready = True
+        proc._attributes_unknown = False
         mitigation = ctypes.c_uint64(REQUIRED_MITIGATIONS)
         proc._attribute_values.append(mitigation)
         if not kernel.UpdateProcThreadAttribute(proc._attributes, 0, _MITIGATION_ATTRIBUTE,
                 ctypes.byref(mitigation), ctypes.sizeof(mitigation), None, None):
             raise NativeSpawnError(proc=proc)
         security = _SecurityAttributes(ctypes.sizeof(_SecurityAttributes), None, True)
-        null = kernel.CreateFileW("NUL", 0xC0000000, 3, ctypes.byref(security), 3, 0x80, None)
+        proc._launch_result = kernel.CreateFileW("NUL", 0xC0000000, 3, ctypes.byref(security), 3, 0x80, None)
+        null = proc._launch_result
         if not _valid_handle(null):
             raise NativeSpawnError(proc=proc)
         proc._launch_handles.add(null)
+        proc._launch_result = None
         handle_list = (wintypes.HANDLE * 1)(null)
         proc._attribute_values.append(handle_list)
         if not kernel.UpdateProcThreadAttribute(proc._attributes, 0, _HANDLE_ATTRIBUTE,
@@ -467,9 +495,11 @@ def resume(proc):
             if int(proc._kernel.ResumeThread(proc._thread_handle)) != 1:
                 raise NativeSpawnError(proc=proc)
             proc._resumed = True
-            if not proc._close(proc._thread_handle):
+            handle = proc._thread_handle
+            if not proc._close(handle):
                 raise NativeSpawnError(cleanup_incomplete=True, proc=proc)
             proc._info.hThread = None
+            proc._close_receipts.pop(handle, None)
     except NativeSpawnError:
         raise
     except Exception:

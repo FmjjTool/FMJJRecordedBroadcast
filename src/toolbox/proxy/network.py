@@ -19,10 +19,17 @@ import time
 from urllib.parse import urlsplit, urlunsplit
 
 _DNS_SLOTS = threading.BoundedSemaphore(4)
+_REQUEST_SLOTS = threading.BoundedSemaphore(4)
+_OWNER_LOCK = threading.Lock()
+_UNCERTAIN = []
+_DNS_OWNERS = {}
 
 
 class NetworkError(RuntimeError):
-    pass
+    def __init__(self, message, *, cleanup_incomplete=False):
+        super().__init__(message)
+        self.cleanup_incomplete = cleanup_incomplete
+        self.__suppress_context__ = True
 
 
 def seconds(value, maximum=30.0):
@@ -78,8 +85,27 @@ class _Budget:
         self.stopped = threading.Event()
         self.lock = threading.Lock()
         self.failed = False
+        self.resources = []
+        self.consumed = []
+        self.identities = set()
+        self.close_attempted = False
+        self.cleanup_complete = False
+        self.start_attempted = False
+        self.started = False
+        self.watch_cleanup_failed = False
         self.thread = threading.Thread(target=self._watch, name="proxy-budget", daemon=True)
+
+    def start(self):
+        # The caller already owns this budget before a thread can be created.
+        self.start_attempted = True
         self.thread.start()
+        self.started = True
+
+    def own(self, resource):
+        if id(resource) not in self.identities:
+            self.identities.add(id(resource))
+            self.resources.append(resource)
+        return resource
 
     def _expired(self):
         try:
@@ -89,62 +115,117 @@ class _Budget:
             return True
 
     def _watch(self):
-        while not self.stopped.wait(.05):
-            if self._expired():
-                self.failed = True
+        try:
+            while not self.stopped.wait(.05):
+                if self._expired():
+                    self.failed = True
+                    break
+        except BaseException:
+            # A dead monitor is never evidence that the request is healthy.
+            self.failed = True
+        if self.failed:
+            try:
                 with self.lock:
                     if self.socket is not None:
-                        try:
-                            self.socket.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
-                return
+                        self.socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            except BaseException:
+                self.watch_cleanup_failed = True
 
     def check(self):
         if self.failed or self._expired():
             raise NetworkError("代理请求已取消或超过总时限，已停止操作")
 
     def attach(self, raw):
+        self.own(raw)
         self.check()
-        duplicate = raw.dup()
+        duplicate = self.own(raw.dup())
         with self.lock:
-            old, self.socket = self.socket, duplicate
-            if old is not None:
-                old.close()
+            self.socket = duplicate
         self.check()
 
     def close(self):
-        self.stopped.set()
-        self.thread.join(.2)
+        if self.close_attempted:
+            if not self.cleanup_complete:
+                raise NetworkError("代理请求收尾无法确认，已停止操作", cleanup_incomplete=True)
+            return
+        # Consume close authority before native calls. Unknown owners are kept
+        # by _budget; a later request never retries their numeric resources.
+        self.close_attempted = True
+        failures = []
+        try:
+            self.stopped.set()
+            if self.start_attempted:
+                if self.started or self.thread.ident is not None:
+                    self.thread.join(.2)
+                    if self.thread.is_alive():
+                        raise NetworkError("代理请求收尾无法确认，已停止操作", cleanup_incomplete=True)
+                else:
+                    raise NetworkError("代理请求收尾无法确认，已停止操作", cleanup_incomplete=True)
+        except BaseException as exc:
+            failures.append(exc)
         with self.lock:
-            if self.socket is not None:
-                self.socket.close()
-                self.socket = None
+            self.socket = None
+        while self.resources:
+            resource = self.resources.pop()
+            self.consumed.append(resource)
+            try:
+                resource.close()
+            except BaseException as exc:
+                failures.append(exc)
+        if failures:
+            for exc in failures:
+                if not isinstance(exc, Exception):
+                    raise exc
+            raise NetworkError("代理请求收尾无法确认，已停止操作", cleanup_incomplete=True) from None
+        if self.watch_cleanup_failed:
+            raise NetworkError("代理请求收尾无法确认，已停止操作", cleanup_incomplete=True)
+        self.cleanup_complete = True
 
 
 def _resolve(host, budget):
     if not _DNS_SLOTS.acquire(blocking=False):
         raise NetworkError("代理地址解析繁忙，请稍后重试")
     result = queue.Queue(maxsize=1)
+    owner = {"thread": None, "released": False}
+    with _OWNER_LOCK:
+        _DNS_OWNERS[id(owner)] = owner
     def worker():
         try:
             result.put(socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM))
-        except Exception:
+        except BaseException:
             result.put(None)
         finally:
+            # Only the worker can release its slot, even if start() raised
+            # after the OS had already created the thread. No caller replay.
             _DNS_SLOTS.release()
+            owner["released"] = True
+            with _OWNER_LOCK:
+                _DNS_OWNERS.pop(id(owner), None)
     try:
-        threading.Thread(target=worker, name="proxy-dns", daemon=True).start()
-    except Exception:
-        _DNS_SLOTS.release()
-        raise NetworkError("代理地址无法解析，已停止操作") from None
-    while True:
-        budget.check()
-        try:
-            entries = result.get(timeout=.05)
-            break
-        except queue.Empty:
-            pass
+        owner["thread"] = threading.Thread(target=worker, name="proxy-dns", daemon=True)
+        owner["thread"].start()
+    except BaseException as failure:
+        # Constructor/start failure has an unknown native outcome. If no
+        # worker ever runs the bounded owner stays blocked for this session.
+        if not isinstance(failure, Exception):
+            failure.cleanup_incomplete = not owner["released"]
+            raise
+        raise NetworkError("代理地址解析启动未确认，已停止操作",
+                           cleanup_incomplete=not owner["released"]) from None
+    try:
+        while True:
+            budget.check()
+            try:
+                entries = result.get(timeout=.05)
+                break
+            except queue.Empty:
+                pass
+    except BaseException as failure:
+        if not owner["released"]:
+            failure.cleanup_incomplete = True
+        raise
     if not entries or len(entries) > 32:
         raise NetworkError("代理地址无法解析，已停止操作")
     for family, _kind, _proto, _canon, address in entries:
@@ -156,6 +237,7 @@ def _resolve(host, budget):
 
 
 def public_ip(host, *, timeout=5.0):
+    timeout = seconds(timeout)
     host = host_name(host)
     try:
         return str(ipaddress.ip_address(host))
@@ -166,18 +248,43 @@ def public_ip(host, *, timeout=5.0):
 
 @contextmanager
 def _budget(timeout, cancel=None):
+    seconds(timeout)
+    if not _REQUEST_SLOTS.acquire(blocking=False):
+        raise NetworkError("代理请求繁忙或收尾未确认，请稍后重试")
     budget = None
+    primary = cleanup = None
     try:
         budget = _Budget(timeout, cancel)
+        budget.start()
         budget.check()
         yield budget
-    except NetworkError:
-        raise
-    except Exception:
-        raise NetworkError("代理请求保护未能安全完成，已停止操作") from None
-    finally:
+        budget.check()
+    except BaseException as exc:
+        primary = exc
+    try:
         if budget is not None:
             budget.close()
+    except BaseException as exc:
+        cleanup = exc
+    finally:
+        if budget is not None and not budget.cleanup_complete:
+            with _OWNER_LOCK:
+                _UNCERTAIN.append(budget)
+        else:
+            _REQUEST_SLOTS.release()
+    if primary is not None and not isinstance(primary, Exception):
+        if budget is not None and not budget.cleanup_complete:
+            primary.cleanup_incomplete = True
+        raise primary
+    if cleanup is not None and not isinstance(cleanup, Exception):
+        cleanup.cleanup_incomplete = True
+        raise cleanup
+    if cleanup is not None:
+        raise NetworkError("代理请求收尾无法确认，已停止操作", cleanup_incomplete=True) from None
+    if isinstance(primary, NetworkError):
+        raise primary
+    if primary is not None:
+        raise NetworkError("代理请求保护未能安全完成，已停止操作") from None
 
 
 class _Connection(http.client.HTTPConnection):
@@ -189,7 +296,7 @@ class _Connection(http.client.HTTPConnection):
         entries = (_resolve(self.host, self.budget) if self.tls and self.proxy_port is None else
                    [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", self.proxy_port or self.port))])
         for family, kind, proto, _canon, address in entries:
-            raw = socket.socket(family, kind, proto)
+            raw = self.budget.own(socket.socket(family, kind, proto))
             try:
                 self.budget.attach(raw)
                 raw.settimeout(min(5.0, max(.05, self.budget.end-time.monotonic())))
@@ -199,24 +306,53 @@ class _Connection(http.client.HTTPConnection):
                     self.set_tunnel(self.host, 443)
                     self._tunnel()
                 if self.tls:
-                    wrapped = ssl.create_default_context().wrap_socket(raw, server_hostname=self.host)
+                    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    context.load_default_certs()
+                    context.minimum_version = ssl.TLSVersion.TLSv1_2
+                    if (not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED
+                            or context.minimum_version < ssl.TLSVersion.TLSv1_2
+                            or getattr(context, "keylog_filename", None)):
+                        raise NetworkError("代理 TLS 保护无法确认，已停止操作")
+                    self.budget.check()
+                    wrapped = self.budget.own(context.wrap_socket(raw, server_hostname=self.host))
                     self.sock = wrapped
                 else:
                     self.sock = raw
                 self.budget.check()
                 return
+            except NetworkError:
+                raise
             except Exception:
-                raw.close()
                 self.budget.check()
         raise NetworkError("无法安全连接代理服务，请检查网络后重试")
 
 
-def _read(response, budget, limit):
-    encoding = response.getheader("Content-Encoding", "identity").lower()
-    length = response.getheader("Content-Length")
-    if (encoding not in ("", "identity") or length is not None and
-            (not re.fullmatch(r"[0-9]{1,10}", length) or int(length) > limit)):
+def _response_headers(response, limit):
+    pairs = response.getheaders()
+    if len(pairs) > 64 or sum(len(name) + len(value) + 4 for name, value in pairs) > 16384:
+        raise NetworkError("代理响应头超过安全上限，已停止操作")
+    seen = set()
+    headers = {}
+    for name, value in pairs:
+        key = name.lower()
+        if (not re.fullmatch(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+", name)
+                or any(ord(c) < 32 or ord(c) > 126 for c in value)
+                or key in seen and key in {"content-type", "content-encoding", "content-length", "transfer-encoding"}):
+            raise NetworkError("代理响应头不合法，已停止操作")
+        seen.add(key)
+        headers[key] = value
+    length, transfer = headers.get("content-length"), headers.get("transfer-encoding")
+    if (headers.get("content-encoding", "identity").lower() not in ("", "identity")
+            or "content-range" in headers
+            or transfer is not None and (transfer.lower() != "chunked" or length is not None)
+            or length is not None and (not re.fullmatch(r"[0-9]{1,10}", length) or int(length) > limit)):
         raise NetworkError("代理响应大小或编码不受支持，已停止操作")
+    return headers
+
+
+def _read(response, budget, limit):
+    headers = _response_headers(response, limit)
+    length = headers.get("content-length")
     output = bytearray()
     while True:
         budget.check()
@@ -236,19 +372,20 @@ def _request(host, port, method, path, *, tls, payload=None, headers=None,
              timeout=10.0, limit=1048576, cancel=None, proxy_port=None,
              media_types=("application/json",)):
     with _budget(timeout, cancel) as budget:
-        connection = _Connection(host, port, budget, tls=tls, proxy_port=proxy_port)
-        response = None
+        connection = budget.own(_Connection(host, port, budget, tls=tls, proxy_port=proxy_port))
         try:
             connection.request(method, path, body=payload, headers={
                 "Accept-Encoding": "identity", "User-Agent": "FengMingToolbox/proxy", **(headers or {})})
-            response = connection.getresponse()
+            response = budget.own(connection.getresponse())
             budget.check()
+            response_headers = _response_headers(response, limit)
             if response.status not in (200, 204):
-                # In particular, never follow a controller or subscription redirect.
                 raise NetworkError("代理服务拒绝请求或返回重定向，已停止操作")
             if response.status == 204:
+                if response_headers.get("content-length", "0") != "0" or "transfer-encoding" in response_headers:
+                    raise NetworkError("代理响应不完整，已停止操作")
                 return b""
-            media = (response.getheader("Content-Type") or "").split(";", 1)[0].strip().lower()
+            media = response_headers.get("content-type", "").split(";", 1)[0].strip().lower()
             if media not in media_types:
                 raise NetworkError("代理响应类型不受支持，已停止操作")
             return _read(response, budget, limit)
@@ -256,11 +393,6 @@ def _request(host, port, method, path, *, tls, payload=None, headers=None,
             raise
         except Exception:
             raise NetworkError("代理请求未能安全完成，请检查网络或配置后重试") from None
-        finally:
-            budget.close()
-            if response is not None:
-                response.close()
-            connection.close()
 
 
 def fetch_subscription(url, *, cancel=None, timeout=30.0):

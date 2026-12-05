@@ -102,29 +102,46 @@ class MihomoCore:
 
     # ---------- 进程状态 ----------
 
+    def _mark_unknown(self) -> None:
+        self._uncertain = True
+        self._applied_revision = None
+        self._apply_receipt.update(applied_revision=None, apply_state="unknown",
+                                   cleanup_state="blocked_unknown")
+        self._apply_receipt.pop("acceptance", None)
+
     def is_running(self) -> bool:
         with self._lock:
             proc = self._proc
             try:
                 return bool(proc is not None and proc.poll() is None)
-            except Exception:
-                self._uncertain = True
-                self._apply_receipt["cleanup_state"] = "blocked_unknown"
-                environ.disable()
+            except BaseException as primary:
+                self._mark_unknown()
+                route_failure = None
+                try:
+                    environ.disable()
+                except BaseException as failure:
+                    route_failure = failure
+                if not isinstance(primary, Exception):
+                    raise
+                if route_failure is not None and not isinstance(route_failure, Exception):
+                    raise route_failure
                 raise ProxyError("代理进程状态无法确认，请先停止本程序代理") from None
 
     def status(self) -> dict:
-        core = self.resolve_core()
-        return {
-            "running": self.is_running(),
-            "pid": self._proc.pid if self.is_running() else 0,
-            "version": self._version,
-            "core_path": str(core) if core else "",
-            "group": self._group,
-            "proxy_url": environ.url(),
-            "cleanup_incomplete": self._uncertain or self._reload_pending,
-            "configuration_apply": dict(self._apply_receipt),
-        }
+        with self._lock:
+            core = self.resolve_core()
+            running = self.is_running()
+            proc = self._proc
+            return {
+                "running": running,
+                "pid": proc.pid if running and proc is not None else 0,
+                "version": self._version,
+                "core_path": str(core) if core else "",
+                "group": self._group,
+                "proxy_url": environ.url(),
+                "cleanup_incomplete": self._uncertain or self._reload_pending,
+                "configuration_apply": dict(self._apply_receipt),
+            }
 
     # ---------- 本地控制接口 ----------
 
@@ -152,16 +169,38 @@ class MihomoCore:
                 raise ProxyError("代理控制操作或参数未通过安全校验，已停止操作")
             try:
                 snapshot.require(self._runtimes[-1] if method == "PUT" and path == "/configs" else self._runtime)
-            except snapshot.SnapshotError:
-                self._uncertain = True
+            except BaseException as primary:
+                self._mark_unknown()
+                route_failure = None
+                try:
+                    environ.disable()
+                except BaseException as failure:
+                    route_failure = failure
+                if not isinstance(primary, Exception):
+                    raise
+                if route_failure is not None and not isinstance(route_failure, Exception):
+                    raise route_failure
                 raise ProxyError("代理运行快照保护状态无法确认，请先停止本程序代理") from None
             if params:
                 path += "?" + urllib.parse.urlencode(params)
             try:
                 return network.controller(self._cfg["api_port"], self._cfg["secret"], method,
                                           path, body=body, timeout=timeout)
-            except network.NetworkError as exc:
-                raise ProxyError(str(exc)) from None
+            except BaseException as exc:
+                route_failure = None
+                if getattr(exc, "cleanup_incomplete", False):
+                    self._mark_unknown()
+                    try:
+                        environ.disable()
+                    except BaseException as failure:
+                        route_failure = failure
+                if not isinstance(exc, Exception):
+                    raise
+                if route_failure is not None and not isinstance(route_failure, Exception):
+                    raise route_failure
+                if isinstance(exc, network.NetworkError):
+                    raise ProxyError(str(exc)) from None
+                raise
 
     def version(self, *, timeout: float = 2.0) -> str:
         info = self._api("GET", "/version", timeout=timeout)
@@ -355,12 +394,13 @@ class MihomoCore:
                     # Release only this candidate, retaining it if uncertain.
                     try:
                         self._release_runtime(path)
-                    except BaseException:
-                        self._uncertain = True
-                        receipt["cleanup_state"] = "blocked_unknown"
-                        if isinstance(exc, Exception):
-                            raise ProxyError("代理候选快照清理状态无法确认，请先停止本程序代理") from None
-                        raise
+                    except BaseException as cleanup_failure:
+                        self._mark_unknown()
+                        if not isinstance(exc, Exception):
+                            raise exc
+                        if not isinstance(cleanup_failure, Exception):
+                            raise cleanup_failure
+                        raise ProxyError("代理候选快照清理状态无法确认，请先停止本程序代理") from None
                     self._uncertain = self._uncertain or bool(getattr(exc, "cleanup_incomplete", False))
                     receipt["cleanup_state"] = "blocked_unknown" if self._uncertain else "known_complete"
                 if not isinstance(exc, Exception):
@@ -390,8 +430,21 @@ class MihomoCore:
                 raise ProxyError("受控程序代理未启用，请先打开开关")
             try:
                 return network.exit_ip(self._cfg["mixed_port"], timeout=timeout)
-            except network.NetworkError as exc:
-                raise ProxyError(str(exc)) from None
+            except BaseException as exc:
+                route_failure = None
+                if getattr(exc, "cleanup_incomplete", False):
+                    self._mark_unknown()
+                    try:
+                        environ.disable()
+                    except BaseException as failure:
+                        route_failure = failure
+                if not isinstance(exc, Exception):
+                    raise
+                if route_failure is not None and not isinstance(route_failure, Exception):
+                    raise route_failure
+                if isinstance(exc, network.NetworkError):
+                    raise ProxyError(str(exc)) from None
+                raise
 
     # ---------- 启停 ----------
 
@@ -518,24 +571,49 @@ class MihomoCore:
                 raise ProxyError("代理启动保护失败，已停止操作") from None
 
     def _watch(self, proc):
-        wait_failed = False
+        wait_failure = None
         try:
             proc.wait()
-        except Exception:
-            wait_failed = True
+        except BaseException as failure:
+            wait_failure = failure
         with self._lock:
             if self._proc is proc:
-                environ.disable()
-                self._uncertain = self._uncertain or wait_failed
+                if wait_failure is not None:
+                    self._mark_unknown()
+                cleanup_failure = None
                 try:
-                    self._cleanup_process()
-                except ProxyError:
-                    pass  # State remains explicitly blocked; never emit raw child output.
+                    self.stop()
+                except BaseException as failure:
+                    cleanup_failure = failure
+                if wait_failure is not None and not isinstance(wait_failure, Exception):
+                    raise wait_failure
+                if cleanup_failure is not None and not isinstance(cleanup_failure, Exception):
+                    raise cleanup_failure
+                # Ordinary monitor cleanup errors remain blocked and contain no child output.
+            elif wait_failure is not None and not isinstance(wait_failure, Exception):
+                raise wait_failure
 
     def stop(self) -> None:
         with self._lock:
-            environ.disable()
-            self._cleanup_process()
+            route_failure = cleanup_failure = None
+            try:
+                environ.disable()
+            except BaseException as failure:
+                route_failure = failure
+                self._mark_unknown()
+            try:
+                self._cleanup_process()
+            except BaseException as failure:
+                cleanup_failure = failure
+            if route_failure is not None:
+                self._mark_unknown()
+                if not isinstance(route_failure, Exception):
+                    raise route_failure
+                if cleanup_failure is not None and not isinstance(cleanup_failure, Exception):
+                    raise cleanup_failure
+                raise ProxyError("程序代理环境恢复未确认，已尝试回收受控进程并暂停后续操作") from None
+            if cleanup_failure is not None:
+                raise cleanup_failure
             if self._uncertain:
                 raise ProxyError("代理进程树回收状态未确认，请检查本次操作状态")
 
@@ -584,8 +662,18 @@ class MihomoCore:
     def _build_runtime(self, cfg):
         try:
             path, group = provider.build_runtime(cfg)
-        except provider.ProviderError as exc:
-            self._uncertain = self._uncertain or bool(getattr(exc, "cleanup_incomplete", False))
+        except BaseException as exc:
+            route_failure = None
+            if getattr(exc, "cleanup_incomplete", False):
+                self._mark_unknown()
+                try:
+                    environ.disable()
+                except BaseException as failure:
+                    route_failure = failure
+            if not isinstance(exc, Exception):
+                raise
+            if route_failure is not None and not isinstance(route_failure, Exception):
+                raise route_failure
             raise
         self._runtimes.append(path)
         return path, group

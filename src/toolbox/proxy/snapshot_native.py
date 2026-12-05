@@ -10,6 +10,7 @@ import ctypes
 from ctypes import wintypes as w
 import json
 import struct
+import sys
 
 
 class ReceiptError(RuntimeError):
@@ -148,20 +149,37 @@ def create(native, path, tag, *, directory=False, share=1):
                           None, 0x80, share, 2, 0x200020 | (1 if directory else 0x40), ea, len(raw))
         if status or io.information != 2 or not handle.value:
             raise ReceiptError()
+        if hasattr(native, "adopt"):
+            native.adopt(handle.value)
         native.info(handle, path, directory=directory)
         native.security(handle)
         if receipt(native, handle) != tag:
             raise ReceiptError()
         if not directory and not native.k.FlushFileBuffers(handle):
             raise ReceiptError()
+        # Fallible descriptor release precedes transfer of the created object.
+        # If it fails, finally still owns and closes the output handle.
+        allocation, descriptor = descriptor, ctypes.c_void_p()
+        native.free(allocation)
         result, handle = handle.value, w.HANDLE()
         return result
     finally:
+        pending = sys.exception()
+        failures = []
         try:
             if handle.value:
                 native.close(handle)
-        finally:
+        except BaseException as failure:
+            failures.append(failure)
+        try:
             native.free(descriptor)
+        except BaseException as failure:
+            failures.append(failure)
+        if failures:
+            error = next((failure for failure in (pending, *failures)
+                          if failure is not None and not isinstance(failure, Exception)), failures[0])
+            error.cleanup_incomplete = True
+            raise error from None
 
 
 def read(native, handle, limit):

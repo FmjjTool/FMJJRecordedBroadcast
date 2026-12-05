@@ -38,8 +38,9 @@ _OPTIONS = {"ws-opts": {"path", "headers", "max-early-data", "early-data-header-
 class ProviderError(RuntimeError):
     """提供商不可用：文案直接面向用户，不含凭据与内部路径。"""
 
-    def __init__(self, message):
+    def __init__(self, message, *, cleanup_incomplete=False):
         super().__init__(message)
+        self.cleanup_incomplete = cleanup_incomplete
         self.__suppress_context__ = True
 
 
@@ -174,8 +175,9 @@ def _parse(raw):
 def _load_yaml(path: Path) -> dict:
     try:
         return _parse(storage.read(path, _MAX_BYTES))
-    except (storage.StorageError, FileNotFoundError):
-        raise ProviderError("配置文件无法安全读取，请重新选择文件") from None
+    except (storage.StorageError, FileNotFoundError) as exc:
+        raise ProviderError("配置文件无法安全读取，请重新选择文件",
+                            cleanup_incomplete=bool(getattr(exc, "cleanup_incomplete", False))) from None
 
 
 def _load_provider(bundle=None) -> dict:
@@ -186,7 +188,7 @@ def _load_provider(bundle=None) -> dict:
             raise ProviderError("还没有导入本地配置，请重新选择 YAML 文件")
         return _parse(vault.unseal(bundle.provider, "provider"))
     except (storage.StorageError, vault.VaultError) as exc:
-        raise ProviderError(str(exc)) from None
+        raise ProviderError(str(exc), cleanup_incomplete=bool(getattr(exc, "cleanup_incomplete", False))) from None
     except FileNotFoundError:
         raise ProviderError("还没有导入本地配置，请重新选择 YAML 文件") from None
 
@@ -239,7 +241,8 @@ def _subscription_config(cfg: dict) -> tuple[dict, str]:
     try:
         data = _parse(network.fetch_subscription(cfg.get("provider_url")))
     except network.NetworkError as exc:
-        raise ProviderError(str(exc)) from None
+        raise ProviderError("提供商网络请求未能安全完成，请检查网络或配置后重试",
+                            cleanup_incomplete=bool(getattr(exc, "cleanup_incomplete", False))) from None
     return data, _selector_group(data)
 
 
@@ -285,10 +288,16 @@ def build_runtime(cfg: dict | None = None) -> tuple[Path, str]:
     deadline = time.monotonic() + 15
     for node in data["proxies"]:
         original = node["server"]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ProviderError("节点地址校验超过总时限，已停止操作")
         try:
-            node["server"] = network.public_ip(original, timeout=min(5.0, max(.001, deadline-time.monotonic())))
+            node["server"] = network.public_ip(original, timeout=min(5.0, remaining))
         except network.NetworkError as exc:
-            raise ProviderError(str(exc)) from None
+            raise ProviderError("节点地址无法安全校验，已停止操作",
+                                cleanup_incomplete=bool(getattr(exc, "cleanup_incomplete", False))) from None
+        if time.monotonic() >= deadline:
+            raise ProviderError("节点地址校验超过总时限，已停止操作")
         if node["server"] != original:
             if node["type"] == "trojan":
                 node.setdefault("sni", original)
@@ -313,8 +322,11 @@ def build_runtime(cfg: dict | None = None) -> tuple[Path, str]:
     data["secret"] = str(cfg["secret"])
     data.setdefault("ipv6", False)
 
+    raw = yaml.safe_dump(data, allow_unicode=True, sort_keys=False).encode("utf-8")
+    if time.monotonic() >= deadline:
+        raise ProviderError("节点地址校验超过总时限，已停止操作")
     try:
-        path = snapshot.create(yaml.safe_dump(data, allow_unicode=True, sort_keys=False).encode("utf-8"))
+        path = snapshot.create(raw)
     except snapshot.SnapshotError as exc:
         error = ProviderError(str(exc))
         error.cleanup_incomplete = exc.cleanup_incomplete
@@ -335,16 +347,18 @@ def import_local(source: str | Path, cfg: dict | None = None, *, expected_revisi
         src = storage.checked(src)
         if src.is_relative_to(settings.proxy_dir()):
             raise ProviderError("请选择代理目录之外的原始 YAML 文件；不会覆盖所选源文件")
-    except storage.StorageError:
-        raise ProviderError("配置文件路径无法安全读取，请重新选择原始 YAML 文件") from None
+    except storage.StorageError as exc:
+        raise ProviderError("配置文件路径无法安全读取，请重新选择原始 YAML 文件",
+                            cleanup_incomplete=bool(getattr(exc, "cleanup_incomplete", False))) from None
     data = _load_yaml(src)
     info = analyze(data)
     if not info["has_nodes"]:
         raise ProviderError("配置里没有可用节点（proxies / proxy-providers 都为空）")
     try:
         sealed = vault.seal(yaml.safe_dump(data, allow_unicode=True, sort_keys=False).encode("utf-8"), "provider")
-    except vault.VaultError:
-        raise ProviderError("提供商配置无法安全加密，未提交配置") from None
+    except vault.VaultError as exc:
+        raise ProviderError("提供商配置无法安全加密，未提交配置",
+                            cleanup_incomplete=bool(getattr(exc, "cleanup_incomplete", False))) from None
     committed = configuration.commit_provider({"provider_kind": "file", "provider_url": ""},
                                                sealed=sealed, expected_revision=expected_revision)
     info.update(configuration.commit_receipt(committed))

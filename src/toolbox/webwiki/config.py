@@ -280,7 +280,7 @@ def git_config_proxy() -> str:
     try:
         git = Path(find_git()).resolve(strict=True)
         proc = run_guarded([str(git), "config", "--global", "--get", "http.proxy"],
-                           cwd=git.parent, capture_output=True, text=True, timeout=5,
+                           cwd=git.parent, env=child_env(), capture_output=True, text=True, timeout=5,
                            max_output_bytes=65536)
     except (OSError, RuntimeError, ProcessError):
         return ""
