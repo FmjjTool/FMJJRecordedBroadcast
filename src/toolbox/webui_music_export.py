@@ -29,6 +29,8 @@ from music.models import SearchResult, SongInfo
 from toolbox import webui_music
 from toolbox.native_export_file import NativeExportFile as _NativeExportFile
 
+from toolbox.public_json import checked_public
+
 MAX_RESULTS = 3
 MAX_ROWS = 300
 MAX_MEMORY = 24 * 1024 * 1024
@@ -335,12 +337,14 @@ class MusicSearchExports:
             if now - self._results[key]["created"] >= TTL_SECONDS:
                 del self._results[key]
 
+    @checked_public
     def search(self, payload, on_log=None, is_cancelled=None):
         captured = []
         outcome = webui_music.search(payload, on_log=on_log, is_cancelled=is_cancelled,
                                      on_songs=captured.extend)
         return self._remember(outcome, captured)
 
+    @checked_public
     def resolve(self, payload, on_log=None, is_cancelled=None):
         from toolbox import webui_music_resolve
 

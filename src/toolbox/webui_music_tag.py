@@ -15,6 +15,7 @@ from pathlib import Path
 
 from toolbox.config_manager import (get_config_dir_readonly, get_music_download_dir,
                                     load_convert_config)
+from toolbox.public_json import checked_public, public_json
 
 _AUDIO_EXTS = {".mp3", ".flac", ".m4a", ".wav", ".ogg", ".ape", ".wv",
                ".aac", ".opus", ".wma"}
@@ -117,6 +118,7 @@ def _file_row(path: Path, root: Path) -> dict:
             "size": int(stat.st_size), "mtime": _ts(stat.st_mtime)}
 
 
+@checked_public
 def overview(limit: int = 120) -> dict:
     limit = max(1, min(_MAX_FILES, int(limit)))
     root = _root()
@@ -165,6 +167,7 @@ def overview(limit: int = 120) -> dict:
     }
 
 
+@checked_public
 def scan(payload: dict) -> dict:
     """「添加文件 / 添加文件夹」：按相对路径扫描音乐目录，返回可加入列表的音频。"""
     value = str(payload.get("path") or "").strip().replace("\\", "/")
@@ -202,6 +205,7 @@ def scan(payload: dict) -> dict:
     return {"files": rows, "total": len(rows), "root": str(root)}
 
 
+@checked_public
 def detail(payload: dict) -> dict:
     from music.tags_io import load_tags
 
@@ -216,6 +220,7 @@ def detail(payload: dict) -> dict:
     }
 
 
+@checked_public
 def history(payload: dict, limit: int = 5) -> dict:
     """读取单个音乐文件的完整标签历史快照，只读、不初始化或改写历史库。"""
     from music import tag_history
@@ -238,6 +243,7 @@ def history(payload: dict, limit: int = 5) -> dict:
             "field_schema": _field_schema()}
 
 
+@checked_public
 def encoding_preview(payload: dict) -> dict:
     """Preview a shared encoding repair without writing the audio file."""
     from music import tags_io
@@ -273,6 +279,7 @@ def encoding_profiles() -> dict:
                        for key in ENCODING_FIELDS]}
 
 
+@checked_public
 def pictures(payload: dict) -> dict:
     from toolbox.webui_music_pictures import snapshot
 
@@ -292,6 +299,7 @@ def picture(payload: dict, *, thumbnail: bool = False) -> dict:
             "filename": path.stem + "_" + str(payload.get("index")) + extensions.get(mime, ".png")}
 
 
+@checked_public
 def extract_cover(payload: dict, *, is_cancelled=lambda: False,
                   on_progress=lambda message, progress: None) -> dict:
     """Export the stored front cover next to one audio file, without changing tags."""
@@ -348,6 +356,7 @@ def extract_cover(payload: dict, *, is_cancelled=lambda: False,
             "summary": "已提取封面：" + target.name}
 
 
+@checked_public
 def write(payload: dict) -> dict:
     """写入标签：只处理提交的字段（空串表示清除该字段）。"""
     with _WRITE_LOCK:
@@ -390,6 +399,23 @@ def _write_locked(payload: dict) -> dict:
     return result
 
 
+def _lyric_error_output(errors) -> dict:
+    full_texts = []
+
+    def project(value):
+        text = str(value)
+        full_texts.append(text)
+        return text[:120]
+
+    result = {key: project(value) for key, value in (errors or {}).items()}
+    # Complete every original conversion, slice and insertion before refusing
+    # the public projection; later provider exceptions keep their priority.
+    for text in full_texts:
+        public_json(str.__str__(text))
+    return result
+
+
+@checked_public
 def lyric_candidates(payload: dict) -> dict:
     from music import tag_search
 
@@ -415,11 +441,12 @@ def lyric_candidates(payload: dict) -> dict:
         "rel": path.relative_to(_root()).as_posix(),
         "query": {"title": title, "artist": artist},
         "candidates": rows,
-        "errors": {k: str(v)[:120] for k, v in (errors or {}).items()},
+        "errors": _lyric_error_output(errors),
         "summary": f"{title} · {len(rows)} 个候选",
     }
 
 
+@checked_public
 def lyric_apply(payload: dict) -> dict:
     """按候选的来源与 ID 重新搜索并写入歌词（含翻译时合并到同一歌词块）。"""
     with _WRITE_LOCK:

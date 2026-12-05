@@ -16,6 +16,8 @@ from urllib.parse import unquote, urlsplit, urlunsplit
 from music.models import AlbumInfo, PlaylistInfo, SongInfo
 from toolbox import webui_music
 
+from toolbox.public_json import checked_public
+
 MAX_REFERENCE = 2048
 MAX_LYRIC_LINES = 100
 MAX_LYRIC_CHARS = 12_000
@@ -313,6 +315,7 @@ def _cover_preview(platform, value, is_cancelled):
         return ""
 
 
+@checked_public
 def resolve(payload, on_log=None, is_cancelled=None, on_songs=None):
     """Resolve one official song identity and expose bounded display details."""
     _cancel(is_cancelled)
@@ -485,6 +488,7 @@ def _resolve_netease(entity, value, keyword, on_log, is_cancelled, on_songs):
             "detail": detail, "keyword": detail.get("name") or str(value)}
 
 
+@checked_public
 def resolve_entity(payload, on_log=None, is_cancelled=None, on_songs=None):
     body = validate_payload(payload)
     entity = body["entity"]

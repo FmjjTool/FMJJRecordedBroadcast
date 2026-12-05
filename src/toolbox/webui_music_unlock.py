@@ -7,6 +7,8 @@ Only a verified output is then published without replacing a user file.
 
 from __future__ import annotations
 
+from toolbox.public_json import checked_public
+
 from contextlib import contextmanager
 import hashlib
 import os
@@ -165,6 +167,7 @@ def _prune() -> None:
             del _HANDLES[handle]
 
 
+@checked_public
 def candidates(payload: dict | None = None, on_log=None, is_cancelled=None) -> dict:
     """Scan the selected download-relative path without touching audio or credentials."""
     payload = {} if payload is None else payload
@@ -266,6 +269,7 @@ def candidates(payload: dict | None = None, on_log=None, is_cancelled=None) -> d
             "note": "取消在当前文件引擎返回后生效；输出同名时跳过，源文件保持不变。"}
 
 
+@checked_public
 def decrypt(payload: dict, on_log=None, is_cancelled=None) -> dict:
     """Consume selected handles once, stage input, and publish without overwriting."""
     if not isinstance(payload, dict) or set(payload) - {"handles", "confirmed"}:

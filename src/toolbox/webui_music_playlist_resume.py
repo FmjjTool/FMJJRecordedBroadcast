@@ -8,6 +8,8 @@ and Tencent Docs writeback are deliberately outside this use case.
 
 from __future__ import annotations
 
+from toolbox.public_json import checked_public
+
 import hashlib
 import hmac
 import json
@@ -53,6 +55,7 @@ def capabilities() -> list[dict]:
             for platform in _BLOCKERS for reason in [_platform_block_reason(platform)]]
 
 
+@checked_public
 def options() -> dict:
     """List bounded report basenames without reading report bodies or creating folders."""
     result = {"preview_reports": [], "journal_reports": [],
@@ -387,6 +390,7 @@ def _prune() -> None:
             del _PREVIEWS[key]
 
 
+@checked_public
 def preview_resume(payload: dict, on_log=None, is_cancelled=None) -> dict:
     """Bind reports and, only for a provable plan, inspect live account/ownership."""
     if not isinstance(payload, dict) or set(payload) != {"preview_report", "journal_report"}:
@@ -450,6 +454,7 @@ def preview_resume(payload: dict, on_log=None, is_cancelled=None) -> dict:
                         + ("实时核对已通过" if details["can_apply"] else "恢复执行受阻"))}
 
 
+@checked_public
 def apply_resume(payload: dict, on_log=None, is_cancelled=None) -> dict:
     """Consume a preview, append missing tracks once, and verify each batch."""
     if not isinstance(payload, dict) or set(payload) != {"resume_id", "confirmed"}:

@@ -11,6 +11,8 @@ import re
 from pathlib import Path
 from typing import Callable
 
+from toolbox.public_json import public_json
+
 from toolbox import sync_refresh
 from toolbox.tcdoc import bridge, data_protection
 from toolbox.tcdoc import field_maps
@@ -283,6 +285,7 @@ def apply(root: Path, rows: list[dict], *, doc_key: str = DOC_KEY,
     field_title = str(field.get("fieldTitle"))
     if int(field.get("fieldType") or 0) != 5:
         raise ValueError(f"腾讯文档「{field.get('fieldTitle') or spec['field']}」字段不是图片类型，已停止回填")
+    full_reasons = []
     with pending._write_lock():
         cloud = client.get_records()
         items = _match(local, cloud, field_title,
@@ -322,10 +325,14 @@ def apply(root: Path, rows: list[dict], *, doc_key: str = DOC_KEY,
             except (UnknownWriteResult, data_protection.ProtectionError):
                 raise
             except Exception as exc:  # noqa: BLE001 - 单条失败保留已完成结果并汇总
-                item.update(status="failed", reason=str(exc)[:180])
+                full_reason = str(exc)
+                item.update(status="failed", reason=full_reason[:180])
+                full_reasons.append(full_reason)
                 errors.append(item)
         if updated:
             sync_refresh.invalidate("批量补封面回填完成，需重新刷新后再写")
+    for full_reason in full_reasons:
+        public_json(str.__str__(full_reason))
     return {"doc_name": DOC_NAME, "tab_name": spec["tab_name"], "doc_key": spec["doc_key"],
             "tab_id": spec["tab_id"], "field": field_title, "updated": len(updated),
             "skipped": len(skipped), "failed": len(errors),

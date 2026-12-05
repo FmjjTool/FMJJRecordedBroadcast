@@ -113,6 +113,87 @@ if "--webui" in sys.argv:
 
     sys.exit(_run_webui())
 
+# CLI-only output safety; workers, WebUI and the desktop keep their existing paths.
+if any(flag in sys.argv for flag in (
+        "--tcdoc-collect", "--tracker-collect", "--music-collect",
+        "--quark-backup", "--webwiki-analytics", "--fan-groups-snapshot",
+        "--info-collect", "--chaohua-collect", "--douyin-index-collect",
+        "--music-playlist")):
+    from toolbox.output_privacy import (
+        PrivacyStream as _CliPrivacyStream, clean_text as _cli_clean_text,
+        final_log_text as _cli_final_log_text,
+        install_logging_filter as _install_cli_logging_filter,
+    )
+
+    _install_cli_logging_filter()
+    for _cli_stream_name in ("stdout", "stderr"):
+        _cli_stream = getattr(sys, _cli_stream_name)
+        if _cli_stream is not None and not isinstance(_cli_stream, _CliPrivacyStream):
+            setattr(sys, _cli_stream_name, _CliPrivacyStream(_cli_stream))
+
+    if "--music-playlist" in sys.argv and sys.stdout is not None:
+        class _CliPromptSink:
+            def __init__(self, stream):
+                self._stream = stream
+                self._visible_prompt = ""
+
+            def write(self, value):
+                if type(value) is not str:
+                    return 0
+                prefix = self._visible_prompt
+                suffix = value[len(prefix):] if prefix and value.startswith(prefix) else value
+                # A replacement marker can also collide with the already shown
+                # prompt. Validate the actual concatenation before releasing it.
+                combined = prefix + suffix
+                try:
+                    accepted = (_cli_final_log_text(combined) == combined and
+                                _cli_final_log_text(suffix) == suffix)
+                except Exception:
+                    accepted = False
+                if accepted and suffix:
+                    self._stream.write(suffix)
+                    if "\n" in suffix or "\r" in suffix:
+                        self._visible_prompt = ""
+                return len(value)
+
+            def flush(self):
+                self._stream.flush()
+
+            @property
+            def encoding(self):
+                return getattr(self._stream, "encoding", "utf-8")
+
+        class _CliPromptPrivacyStream(_CliPrivacyStream):
+            _prompt = "确认创建并写入以上歌单？输入 y 继续："
+
+            def __init__(self, stream):
+                super().__init__(_CliPromptSink(stream._stream))
+                self._pending = stream._pending
+                self._discard = stream._discard
+                self._lock = stream._lock
+
+            def write(self, data):
+                with self._lock:
+                    if (type(data) is str and data == self._prompt and
+                            not self._pending and not self._discard and
+                            not self._stream._visible_prompt):
+                        try:
+                            accepted = (len(data.encode("utf-8")) <= 16 * 1024 and
+                                        _cli_clean_text(data) == data and
+                                        _cli_final_log_text(data) == data)
+                        except Exception:
+                            accepted = False
+                        if accepted:
+                            self._stream._stream.write(data)
+                            # Keep the context until a complete line is filtered;
+                            # flush must never release an arbitrary partial line.
+                            self._pending = data
+                            self._stream._visible_prompt = data
+                            return len(data)
+                    return super().write(data)
+
+        sys.stdout = _CliPromptPrivacyStream(sys.stdout)
+
 # 任务分流前启用静默子进程；普通桌面 / WebUI / worker 参数不启用此策略。
 from toolbox.task_scheduler import prepare_headless as _prepare_scheduled
 

@@ -12,6 +12,7 @@ from pathlib import Path
 from toolbox import cover_automation
 from toolbox.config_manager import get_config_dir, load_convert_config
 from toolbox.tcdoc import cover_backfill
+from toolbox.public_json import checked_public
 
 MAX_ROWS = 2000
 FIELDS = {
@@ -80,6 +81,7 @@ def _read_template(name: str) -> dict:
     return data
 
 
+@checked_public
 def overview() -> dict:
     try:
         root = _work_root()
@@ -99,6 +101,7 @@ def overview() -> dict:
             "note": "模板排版在桌面端编辑并保存；这里可识别本地视频标题和日期，批量补齐同名封面。"}
 
 
+@checked_public
 def preview(payload: dict | None = None) -> dict:
     options = normalize(payload)
     root = _scan_root(options["path"])
@@ -144,6 +147,7 @@ def prepare(payload: dict) -> tuple[Path, list[dict], dict]:
     return root, plan, _read_template(options["template"])
 
 
+@checked_public
 def generate(plan: tuple[Path, list[dict], dict], *, on_progress, is_cancelled) -> dict:
     root, rows, template = plan
     result = cover_automation.generate_missing(
@@ -154,6 +158,7 @@ def generate(plan: tuple[Path, list[dict], dict], *, on_progress, is_cancelled) 
     return result
 
 
+@checked_public
 def backfill_status() -> dict:
     """返回腾讯文档图片回填门禁与可选目标表。"""
     return cover_backfill.status()
@@ -189,12 +194,14 @@ def _backfill_target(payload: dict | None) -> tuple[str, str]:
     return str(doc_key), str(tab_id)
 
 
+@checked_public
 def preview_backfill(payload: dict | None = None) -> dict:
     root, rows = _backfill_rows(payload)
     doc_key, tab_id = _backfill_target(payload)
     return cover_backfill.preview(root, rows, doc_key=doc_key, tab_id=tab_id)
 
 
+@checked_public
 def apply_backfill(payload: dict | None = None) -> dict:
     if not isinstance(payload, dict) or payload.get("confirmed") is not True:
         raise ValueError("请先确认要回填的腾讯文档记录")

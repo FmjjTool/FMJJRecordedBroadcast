@@ -18,6 +18,8 @@ from datetime import datetime
 from toolbox.webwiki import projects as wiki_projects
 from toolbox.output_privacy import clean_text, json_bytes, public_payload
 
+from toolbox.public_json import checked_public
+
 _SERVICE = None
 _LOCK = threading.Lock()
 _ACTION_LOCK = threading.Lock()
@@ -85,6 +87,7 @@ def _settings_dto(context, *, busy=None):
                 project_start=project_start_capabilities())
 
 
+@checked_public
 def settings() -> dict:
     """Read saved/effective settings without service creation or health probes."""
     from toolbox.webwiki import config as wiki_cfg
@@ -110,6 +113,7 @@ def _settings_payload(payload, *, values=False):
     return payload
 
 
+@checked_public
 @_site_operation
 def save_settings(payload: dict) -> dict:
     global _SERVICE
@@ -374,6 +378,7 @@ def deploy(payload: dict, on_log=None, is_cancelled=None) -> dict:
             "summary": "部署完成，站点已启动：" + url}
 
 
+@checked_public
 @_site_operation
 def pull_repositories(payload: dict, on_log=None, is_cancelled=None) -> dict:
     """更新单个或全部仓库，只同步代码，不构建或启动服务。"""
@@ -441,6 +446,7 @@ def start_projects(payload: dict, on_log=None, is_cancelled=None) -> dict:
     return {"summary": summary}
 
 
+@checked_public
 @_site_operation
 def stop_service() -> dict:
     # Stop our captured instance even if its saved settings became unreadable.
