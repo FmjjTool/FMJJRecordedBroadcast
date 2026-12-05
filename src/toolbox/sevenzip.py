@@ -709,6 +709,7 @@ class _ExtractionFile:
         self.owner, self.parts, self.limit = owner, parts, limit
         self.writer = self.reader = self.disposal = None
         self._seal_close_pending = False
+        self._publishable = self._publish_pending = self._published = False
         self._close_started = self._close_ok = False
         self.stamp = None
         self.position, self.deleted = 0, False
@@ -748,7 +749,7 @@ class _ExtractionFile:
             view = view[size:]
         return count
 
-    def seal(self):
+    def seal(self, *, for_publication=False):
         from .archive_output import _handle_digest
         self.check()
         self.owner.api.flush(self.writer)
@@ -761,11 +762,43 @@ class _ExtractionFile:
         except BaseException:
             self.owner.cleanup_ok = False
             raise
-        self.reader = self.owner.api.relative(self.parent, self.parts[-1])
+        self.reader = self.owner.api.relative(
+            self.parent, self.parts[-1], delete=for_publication)
         if (self.owner.api.file_info(self.reader) != self.stamp or
                 _handle_digest(self.owner.api, self.reader, self.stamp, self.owner.check)
                 != self.digest.digest()):
             raise SevenZipError('解压输出封存校验失败')
+        self._publishable = for_publication is True
+
+    def publish(self, name):
+        # The sealed READ+DELETE handle pins the verified bytes throughout the
+        # no-clobber rename. No writer/reader close-and-reopen gap is needed.
+        self.owner.check()
+        from .recording_cover_storage import _valid_component
+
+        parts = _relative(name).parts
+        if (not _valid_component(name) or len(parts) != 1 or parts[0].casefold() == self.parts[-1].casefold()
+                or not self._publishable or self.reader is None
+                or self._published or self._publish_pending or self._close_started
+                or self.owner.api.file_info(self.reader) != self.stamp):
+            raise SevenZipError('压缩输出发布状态无效')
+        self.owner.check()
+        self._publish_pending = True
+        try:
+            self.owner.api.rename(self.reader, self.parent, parts[0])
+            self._published = True
+            self._publish_pending = False
+        except OSError as error:
+            # These exact native negative results confirm a no-clobber refusal.
+            # Every other result is uncertain and forbids cleanup by pathname.
+            if getattr(error, 'winerror', None) in (80, 183):
+                self._publish_pending = False
+            else:
+                self.owner.cleanup_ok = False
+            raise
+        except BaseException:
+            self.owner.cleanup_ok = False
+            raise
 
     def blocks(self):
         offset = 0
@@ -787,12 +820,13 @@ class _ExtractionFile:
         self._close_started = True
         api = self.owner.api
         try:
-            if self._seal_close_pending or not self.owner.cleanup_ok:
+            if (self._seal_close_pending or self._publish_pending
+                    or not self.owner.cleanup_ok):
                 return False
             if self.reader is not None:
                 api.close(self.reader)
                 self.reader = None
-            if keep:
+            if keep or self._published:
                 if self.writer is not None or self.disposal is not None:
                     raise SevenZipError('解压输出尚未封存')
                 self._close_ok = True
@@ -822,14 +856,41 @@ class _ExtractionFile:
                 self.owner.cleanup_ok = False
 
 
+def _publication_directory(api, parent, leaf):
+    # Rename may open the destination directory for ADD_FILE internally.
+    # This read/traverse-only pin shares WRITE but never DELETE, so its
+    # identity stays pinned while allowing the native no-clobber rename.
+    import ctypes
+    from .recording_cover_storage import (_UnicodeString, _ObjectAttributes,
+        _IoStatusBlock, _INVALID_HANDLE, _valid_component)
+
+    if not _valid_component(leaf):
+        raise SevenZipError('压缩发布目录无效')
+    encoded = leaf.encode('utf-16-le')
+    buffer = ctypes.create_unicode_buffer(leaf)
+    name = _UnicodeString(len(encoded), len(encoded) + 2,
+                          ctypes.cast(buffer, ctypes.c_void_p))
+    attrs = _ObjectAttributes(ctypes.sizeof(_ObjectAttributes), parent,
+                              ctypes.pointer(name), 0x1040, None, None)
+    status_block, handle = _IoStatusBlock(), ctypes.c_void_p()
+    status = api._nt_create(ctypes.byref(handle), 0x1000a0, ctypes.byref(attrs),
+        ctypes.byref(status_block), None, 0x10, 3, 1, 0x200021, None, 0)
+    if status < 0:
+        raise ctypes.WinError(api._dos_error(status))
+    if handle.value in (None, _INVALID_HANDLE):
+        raise SevenZipError('压缩发布目录句柄无效')
+    return handle.value
+
+
 class _ExtractionTree:
     """Relative FILE_CREATE tree; cleanup never enumerates or recursively deletes."""
-    def __init__(self, parent, leaf, limit, check, *, existing=False):
+    def __init__(self, parent, leaf, limit, check, *, existing=False, publication=False):
         from .archive_output import _ArchiveApi, _ArchiveReadOnlyDirectory
         self.parent = _ArchiveReadOnlyDirectory(os.fspath(parent))
         self.path, self.leaf = Path(parent) / leaf, leaf
         self.limit, self.checkpoint = limit, check
         self.existing = existing
+        self._publication = publication is True and existing is True
         self.api = _ArchiveApi()
         self.directories, self.files = {}, {}
         self.written, self.keep, self.cleanup_ok = 0, False, True
@@ -845,7 +906,9 @@ class _ExtractionTree:
         self.checkpoint()
         if len(self.directories) + len(self.files) >= MAX_ENTRIES + 3:
             raise SevenZipError('解压目录数量超过安全上限')
-        handle = self.api.relative(parent, leaf, create=create, directory=True)
+        handle = (_publication_directory(self.api, parent, leaf)
+                  if self._publication and not parts
+                  else self.api.relative(parent, leaf, create=create, directory=True))
         entry = {'handle': handle, 'parent': parent, 'leaf': leaf,
                  'identity': None, 'disposal': None, 'deleted': False, 'owned': create}
         self.directories[parts] = entry
@@ -1465,8 +1528,9 @@ def compress(paths, out_file, fmt='7z', level=5, password=None, on_progress=None
     member, including directories, uses AES-256 AE-2 and is authenticated.
     ZIP output is at most 16 GiB.
     No pathname output or recursive
-    cleanup fallback exists. Publication is a bounded no-clobber copy and may
-    be visible partially; a sealed publication survives later close failure.
+    cleanup fallback exists. A same-directory stage is fully sealed before
+    a handle-bound no-clobber rename exposes the final name. A publication
+    survives later close failure or cancellation.
     """
     work = output = None
     guards = []
@@ -1526,15 +1590,23 @@ def compress(paths, out_file, fmt='7z', level=5, password=None, on_progress=None
             _validate_directory_zip(product, manifest, check, _remaining(deadline, stop_event))
         work.verify_inventory()
         output = _ExtractionTree(out.parent.parent, out.parent.name, MAX_FILE_BYTES, check,
-                                 existing=True)
+                                 existing=True, publication=True)
         output.open()
-        published = output.file((out.name,), product.position)
+        published = output.file(('.fmjj-publish-' + uuid.uuid4().hex,), product.position)
         for block in product.blocks():
             published.write(block)
-        published.seal()
+        published.seal(for_publication=True)
         if published.digest.digest() != product.digest.digest() or published.position != product.position:
             raise SevenZipError('压缩输出发布完整性校验失败')
+        # The final stage is independently sealed. No source snapshot is
+        # read again; release its read-only directory pins before rename.
+        # A first cleanup failure must prevent publication and success.
+        if not _close_archive_resources(None, work, guards):
+            output.cleanup_ok = False
+            _retain_archive_resources(output, work, *guards)
+            raise SevenZipError('压缩输入收尾不明，未发布最终文件')
         check()
+        published.publish(out.name)
         output.keep = True
     except SevenZipError:
         raise

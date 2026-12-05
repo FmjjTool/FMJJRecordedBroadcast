@@ -1151,6 +1151,10 @@ class RecordManager:
         # 状态代次：清除状态后 +1，正在跑的检测结果按旧代次直接丢弃，
         # 避免清完几秒后被迟到的「取流失败」重新写回表格。
         self._epoch = 0
+        self._closed = False
+        self._monitor_generation = 0
+        self._monitor_threads = []
+        self._stop_failures = {}  # key -> complete retained owner; never retried
 
     # ---------- 事件 / 推送 / 记录 ----------
     def emit(self, text, level="info"):
@@ -1208,51 +1212,165 @@ class RecordManager:
         os.makedirs(d, exist_ok=True)
         return d
 
+
+    def record_intent(self, a):
+        with self._lock:
+            if self._closed or not any(item is a for item in self.anchors):
+                return None
+            return (self._epoch, id(a), a.key, getattr(a, '_record_serial', 0))
+
+    def request_start(self, a):
+        with self._lock:
+            if (self._closed or a.key in self._stop_failures
+                    or not any(item is a for item in self.anchors)):
+                return None
+            a._record_serial = getattr(a, '_record_serial', 0) + 1
+            a._record_suppressed = False
+            a._want_record = True
+            return self.record_intent(a)
+
+    def cancel_record_intent(self, a, *, suppress=True):
+        with self._lock:
+            a._record_serial = getattr(a, '_record_serial', 0) + 1
+            if suppress:
+                a._record_suppressed = True
+
+    def set_monitoring(self, a, enabled):
+        with self._lock:
+            if type(enabled) is not bool or not any(item is a for item in self.anchors):
+                return False
+            if enabled:
+                if self._closed or a.key in self._stop_failures:
+                    return False
+                if not a.monitoring:
+                    self.cancel_record_intent(a, suppress=False)
+                    a._record_suppressed = False
+                a.monitoring = True
+            else:
+                self.cancel_record_intent(a)
+                a.monitoring = False
+            return True
+
+    def _intent_current(self, a, intent, auto=False):
+        if intent is None or intent != self.record_intent(a):
+            return False
+        if a.key in self._stop_failures:
+            return False
+        return not auto or (a.monitoring and self._auto_record(a))
+
+    def _monitor_current(self, monitor):
+        return (monitor is None or (monitor[0] == self._monitor_generation
+                and monitor[1] is self._stop and self.running
+                and not monitor[1].is_set() and not self._closed))
+
+    def has_stop_failures(self):
+        with self._lock:
+            return bool(self._stop_failures)
+
+    def has_record_owner(self, a):
+        with self._lock:
+            return (a.key in self._tasks or a.key in self._danmaku
+                    or a.key in self._stop_failures)
+
+    def _stop_owned(self, a, task):
+        # Keep pre-stop references: legacy stop() may clear native fields.
+        if a.key in self._stop_failures:
+            return False
+        info = self._task_info.get(a.key)
+        rec = self._danmaku.get(a.key)
+        retained = [task, info, self._timelines.get(a.key), rec]
+        if task is not None:
+            retained.extend(getattr(task, name, None) for name in
+                            ('_proc', '_out', '_errf', '_thread', '_pump_t', '_w'))
+        self._stop_failures[a.key] = {
+            'anchor': a, 'task': task, 'info': info, 'retained': retained,
+            'result': 'unknown'}
+        try:
+            result = True if task is None else task.stop()
+            self._stop_failures[a.key]['stop_result'] = result
+            stopped = result is True
+        except Exception as exc:
+            self._stop_failures[a.key]['stop_error_type'] = type(exc).__name__
+            stopped = False
+        if stopped:
+            stopped = self._stop_danmaku(a.key) is True
+        if not stopped:
+            a.recording = True
+            a.rec_state = '收尾未确认'
+            self.changed()
+            return False
+        self._stop_failures.pop(a.key, None)
+        return True
+
+    def remove_anchor(self, a):
+        with self._lock:
+            if not any(item is a for item in self.anchors):
+                return False
+            had_owner = a.key in self._tasks or a.key in self._danmaku
+            stopped = self.stop_record(a, reason='删除')
+            if (had_owner and stopped is not True) or a.key in self._stop_failures:
+                return False
+            self.anchors.remove(a)
+            return True
+
     # ---------- 监控 ----------
     def start_monitor(self):
-        if self.running:
-            return False
-        if not any(a.monitoring for a in self.anchors):
-            self.emit("没有主播加入监控：请先在「监控状态」列打开", "warn")
-            return False
-        self._stop.clear()
-        self._thread = threading.Thread(target=self._loop, daemon=True,
-                                        name="rec-monitor-%s" % self.platform)
-        self.running = True
-        self._thread.start()
-        self.emit("监控已启动（每 %d 秒检测一次开播）" % int(self.settings["interval"]), "ok")
+        with self._lock:
+            if self._closed or self.running:
+                return False
+            if not any(a.monitoring for a in self.anchors):
+                self.emit('没有主播加入监控：请先在「监控状态」列打开', 'warn')
+                return False
+            self._monitor_generation += 1
+            generation = self._monitor_generation
+            self._stop = threading.Event()
+            stop = self._stop
+            self._monitor_threads = [thread for thread in self._monitor_threads if thread.is_alive()]
+            self._thread = threading.Thread(target=self._loop, args=(generation, stop),
+                                            daemon=True, name='rec-monitor-%s' % self.platform)
+            self._monitor_threads.append(self._thread)
+            self.running = True
+            for a in self.anchors:
+                a._record_suppressed = False
+            self._thread.start()
+        self.emit('监控已启动（每 %d 秒检测一次开播）' % int(self.settings['interval']), 'ok')
         self.changed()
         return True
 
     def stop_monitor(self):
-        if not self.running:
-            return False
-        self._stop.set()
-        self.running = False
-        self.emit("监控已停止", "warn")
-        self.changed()
-        return True
+        with self._lock:
+            was_running = self.running
+            self._epoch += 1
+            self._monitor_generation += 1
+            self._stop.set()
+            self.running = False
+        if was_running:
+            self.emit('监控已停止', 'warn')
+            self.changed()
+        return was_running
 
-    def _loop(self):
-        while not self._stop.is_set():
+    def _loop(self, generation, stop):
+        while self._monitor_current((generation, stop)):
             t0 = time.time()
             try:
-                self._cycle()
+                self._cycle(monitor=(generation, stop))
             except Exception as e:  # noqa: BLE001
                 self.emit("监控循环异常：%s" % e, "error")
+            if not self._monitor_current((generation, stop)):
+                return
             self.cycles += 1
             self.last_run = time.strftime("%Y-%m-%d %H:%M:%S")
             self.changed()
             interval = max(5, int(self.settings.get("interval") or 30))
-            self._stop.wait(max(1.0, interval - (time.time() - t0)))
+            stop.wait(max(1.0, interval - (time.time() - t0)))
 
-    def _cycle(self):
+    def _cycle(self, monitor=None):
         pending = [a for a in list(self.anchors)
                    if a.monitoring and self._needs_resolve(a)]
         if pending:
-            self._resolve_pending(pending)
+            self._resolve_pending(pending, intents=[self.record_intent(a) for a in pending], monitor=monitor)
         for a in list(self.anchors):
-            if self._stop.is_set():
+            if self._stop.is_set() or not self._monitor_current(monitor):
                 return
             if not a.monitoring:
                 continue
@@ -1260,8 +1378,9 @@ class RecordManager:
                 # 待开播主播本轮还没解析出房间号：等下一轮，别拿空号去请求
                 continue
             # 抖音周期检测保持匿名；开播后 start_record 再单次登录优先取流。
-            self.check_one(a, status_only=a.platform == "douyin" or (a.live and a.recording))
-        self.poll_finished()
+            self.check_one(a, status_only=a.platform == "douyin" or (a.live and a.recording), monitor=monitor)
+        if self._monitor_current(monitor):
+            self.poll_finished()
 
     # ---------- 待开播主播：账号主页 → 房间号 ----------
     def _pending_interval(self):
@@ -1276,7 +1395,7 @@ class RecordManager:
             return False
         return time.time() >= float(a._resolve_at or 0)
 
-    def _resolve_pending(self, anchors):
+    def _resolve_pending(self, anchors, *, intents, monitor=None):
         """批量解析待开播主播的房间号；抖音账号共用一次浏览器会话。"""
         from toolbox import live_room_resolver
         items = [(a.platform, a.url) for a in anchors]
@@ -1285,90 +1404,104 @@ class RecordManager:
         except Exception as e:  # noqa: BLE001
             self.emit("待开播主播解析失败：%s" % e, "warn")
             return
+        resolved = {}
         now = time.time()
-        for a, (room, note) in zip(anchors, results):
-            a.last_check = time.strftime("%Y-%m-%d %H:%M:%S")
-            if room:
-                a.room = room
-                a._resolve_at = 0
-                a.error = ""
-                self.emit("「%s」已取到直播间号 %s" % (a.name or a.url[:20], room), "ok")
-                live_room_resolver.remember(
-                    a.account_id, a.platform, a.url, room, note or "账号主页解析")
-            else:
-                a._resolve_at = now + self._pending_interval()
-                if note and note != getattr(a, "_note", ""):
-                    a._note = note
-                    self.emit("「%s」%s" % (a.name or a.url[:20], note), "info")
+        with self._lock:
+            for a, intent, (room, note) in zip(anchors, intents, results):
+                if not self._intent_current(a, intent) or not self._monitor_current(monitor):
+                    continue
+                a.last_check = time.strftime("%Y-%m-%d %H:%M:%S")
+                if room:
+                    a.room = room
+                    a._resolve_at = 0
+                    a.error = ""
+                    self.emit("「%s」已取到直播间号 %s" % (a.name or a.url[:20], room), "ok")
+                    live_room_resolver.remember(
+                        a.account_id, a.platform, a.url, room, note or "账号主页解析")
+                else:
+                    a._resolve_at = now + self._pending_interval()
+                    if note and note != getattr(a, "_note", ""):
+                        a._note = note
+                        self.emit("「%s」%s" % (a.name or a.url[:20], note), "info")
+                resolved[id(a)] = self.record_intent(a)
         self.changed()
+        return resolved
 
     # ---------- 单个主播检测 ----------
-    def check_one(self, a, status_only=False):
-        epoch = self._epoch
+    def check_one(self, a, status_only=False, *, intent=None, monitor=None):
+        intent = intent if intent is not None else self.record_intent(a)
+        if not self._intent_current(a, intent) or not self._monitor_current(monitor):
+            return
         if not a.room:
             # 手动「立即检测」或刚加进来的待开播主播：先解析房间号
-            self._resolve_pending([a])
+            resolved = self._resolve_pending([a], intents=[intent], monitor=monitor)
+            intent = (resolved or {}).get(id(a))
+            if not self._intent_current(a, intent) or not self._monitor_current(monitor):
+                return
             if not a.room:
                 self.changed()
                 return
         info = fetch_status(a.platform, a.room) if status_only else fetch_info(a.platform, a.room, a.quality)
-        if epoch != self._epoch:
-            # 检测期间用户清除了状态：这批结果已经过期，不能再写回
-            return
-        a.last_check = time.strftime("%Y-%m-%d %H:%M:%S")
-        prev_error = a.error or ""
-        a.error = info.get("error") or ""
-        if a.error and info.get("status") is None:
-            # 查询失败不是关播；保留上一状态，正常收流的任务继续运行。
-            if a.error != prev_error:
-                # 表格只显示「取流失败」，真实原因进运行日志，便于排查
-                self.emit("「%s」取流失败：%s" % (a.name or a.room, a.error), "warn")
+        with self._lock:
+            if not self._intent_current(a, intent) or not self._monitor_current(monitor):
+                # 检测期间用户清除了状态：这批结果已经过期，不能再写回
+                return
+            a.last_check = time.strftime("%Y-%m-%d %H:%M:%S")
+            prev_error = a.error or ""
+            a.error = info.get("error") or ""
+            if a.error and info.get("status") is None:
+                # 查询失败不是关播；保留上一状态，正常收流的任务继续运行。
+                if a.error != prev_error:
+                    # 表格只显示「取流失败」，真实原因进运行日志，便于排查
+                    self.emit("「%s」取流失败：%s" % (a.name or a.room, a.error), "warn")
+                self.changed()
+                return
+            if info.get("note") and info["note"] != getattr(a, "_note", ""):
+                a._note = info["note"]
+                self.emit("「%s」%s" % (a.name or a.room, info["note"]), "warn")
+            was_live = a.live
+            a.live = bool(info.get("live"))
+            if info.get("title"):
+                a.title = info["title"]
+            if info.get("name") and not a.name:
+                a.name = info["name"]
+            if info.get("online") not in (None, ""):
+                a.online = info["online"]
+            if info.get("cover"):
+                a.cover = info["cover"]
+            if a.live and not was_live:
+                text = "「%s」开播了（在线 %s）%s" % (
+                    a.name or a.room, a.online or "-",
+                    ("｜" + a.title) if a.title else "")
+                self.emit(text, "ok")
+                self.record_event(a, "开播", a.title or "")
+                self.push(a, "开播", text, "notify_live")
+            elif was_live and not a.live:
+                self.emit("「%s」已关播" % (a.name or a.room), "warn")
+                a._force_flv = False      # 新一场直播重新按默认格式来
+                self.record_event(a, "关播", "")
+                self.push(a, "关播", "「%s」已关播" % (a.name or a.room), "notify_offline")
+                if a.recording:
+                    self.stop_record(a, reason="关播", keep_intent=True)
+            # 在线人数提醒（阈值全局，逐主播开关）
+            if a.live and a.notify_online:
+                try:
+                    th = int(self.settings.get("online_threshold") or 0)
+                    if th and int(str(a.online).replace(",", "") or 0) >= th:
+                        self.push(a, "在线人数", "「%s」在线人数达到 %s"
+                                  % (a.name or a.room, a.online), "")
+                except (TypeError, ValueError):
+                    pass
+            # 自动开录
+            should_start = a.live and a.monitoring and self._auto_record(a) and not a.recording
+            start_info = info if "stream" in info else None
             self.changed()
-            return
-        if info.get("note") and info["note"] != getattr(a, "_note", ""):
-            a._note = info["note"]
-            self.emit("「%s」%s" % (a.name or a.room, info["note"]), "warn")
-        was_live = a.live
-        a.live = bool(info.get("live"))
-        if info.get("title"):
-            a.title = info["title"]
-        if info.get("name") and not a.name:
-            a.name = info["name"]
-        if info.get("online") not in (None, ""):
-            a.online = info["online"]
-        if info.get("cover"):
-            a.cover = info["cover"]
-        if a.live and not was_live:
-            text = "「%s」开播了（在线 %s）%s" % (
-                a.name or a.room, a.online or "-",
-                ("｜" + a.title) if a.title else "")
-            self.emit(text, "ok")
-            self.record_event(a, "开播", a.title or "")
-            self.push(a, "开播", text, "notify_live")
-        elif was_live and not a.live:
-            self.emit("「%s」已关播" % (a.name or a.room), "warn")
-            a._force_flv = False      # 新一场直播重新按默认格式来
-            self.record_event(a, "关播", "")
-            self.push(a, "关播", "「%s」已关播" % (a.name or a.room), "notify_offline")
-            if a.recording:
-                self.stop_record(a, reason="关播")
-        # 在线人数提醒（阈值全局，逐主播开关）
-        if a.live and a.notify_online:
-            try:
-                th = int(self.settings.get("online_threshold") or 0)
-                if th and int(str(a.online).replace(",", "") or 0) >= th:
-                    self.push(a, "在线人数", "「%s」在线人数达到 %s"
-                              % (a.name or a.room, a.online), "")
-            except (TypeError, ValueError):
-                pass
-        # 自动开录
-        if a.live and a.monitoring and self._auto_record(a) and not a.recording:
-            self.start_record(a, info if "stream" in info else None)
-        self.changed()
+        if should_start:
+            self.start_record(a, start_info, intent=intent, auto=True)
 
     def _auto_record(self, a):
         """是否要录：主播开了「是否录制」，或本平台设置了「监控到就录」。"""
-        return bool(a.recording or getattr(a, "_want_record", False)
+        return not getattr(a, "_record_suppressed", False) and bool(a.recording or getattr(a, "_want_record", False)
                     or self.settings.get("record_all"))
 
     # ---------- 录制 ----------
@@ -1382,11 +1515,23 @@ class RecordManager:
         stop_min = a.stop_minutes or int(self.settings.get("stop_minutes") or 0)
         return seg_min, seg_mb, stop_min
 
-    def start_record(self, a, info=None):
+    def start_record(self, a, info=None, *, intent=None, check=None, auto=False):
         with self._lock:
+            intent = intent if intent is not None else self.record_intent(a)
+            if not self._intent_current(a, intent, auto=auto):
+                return False, '录制请求已取消或上次收尾未确认'
             if a.recording:
                 return False, "已在录制中"
-            info = info or fetch_info(a.platform, a.room, a.quality)
+        if check is not None:
+            check()
+        info = info or fetch_info(a.platform, a.room, a.quality)
+        if check is not None:
+            check()
+        with self._lock:
+            if check is not None:
+                check()
+            if not self._intent_current(a, intent, auto=auto) or a.recording:
+                return False, '录制请求已取消或上次收尾未确认'
             url = info.get("stream") or ""
             # 标题过滤（录播姬 TitleFilterPatterns）：命中则不录，避免录到广告/回放
             tf = str(self.settings.get("title_filter") or "").strip()
@@ -1515,12 +1660,17 @@ class RecordManager:
             self.emit("弹幕录制启动失败（不影响视频）：%s" % e, "warn")
 
     def _stop_danmaku(self, key):
-        rec = self._danmaku.pop(key, None)
-        if rec is not None:
-            try:
-                rec.stop()
-            except Exception:
-                pass
+        rec = self._danmaku.get(key)
+        if rec is None:
+            return True
+        try:
+            rec.stop()
+            stopped = getattr(rec, 'cleanup_ok', None) is True
+        except Exception:
+            stopped = False
+        if stopped:
+            self._danmaku.pop(key, None)
+        return stopped
 
     @staticmethod
     def _save_cover(url, outdir, base):
@@ -1537,33 +1687,52 @@ class RecordManager:
 
         threading.Thread(target=work, daemon=True).start()
 
-    def stop_record(self, a, reason=""):
+    def stop_record(self, a, reason='', *, keep_intent=False):
         with self._lock:
-            task = self._tasks.pop(a.key, None)
-            info = self._task_info.pop(a.key, {})
+            self.cancel_record_intent(a, suppress=not keep_intent)
+            if a.key in self._stop_failures:
+                return False
+            task = self._tasks.get(a.key)
             if task is not None:
-                a.elapsed = task.elapsed()
-                task.stop()
+                try:
+                    a.elapsed = task.elapsed()
+                except Exception:
+                    pass
+            if not self._stop_owned(a, task):
+                return False
+            self._tasks.pop(a.key, None)
+            self._task_info.pop(a.key, None)
+            self._timelines.pop(a.key, None)
             a.recording = False
-            a.rec_state = "已停止"
+            a.rec_state = '已停止'
             self._retry.pop(a.key, None)
             self._resume.pop(a.key, None)
-        self._stop_danmaku(a.key)
         self._notify_record_state(a, False)
         if task is not None:
-            text = "「%s」停止录制%s（已录 %s）" % (
-                a.name or a.room, ("·" + reason) if reason else "",
+            text = '「%s」停止录制%s（已录 %s）' % (
+                a.name or a.room, ('·' + reason) if reason else '',
                 fmt_duration(a.elapsed))
-            self.emit(text, "warn")
-            self.record_event(a, "停止录制", reason or "")
-            self.push(a, "停止录制", text, "notify_rec_stop")
+            self.emit(text, 'warn')
+            self.record_event(a, '停止录制', reason or '')
+            self.push(a, '停止录制', text, 'notify_rec_stop')
         self.changed()
-        return bool(task)
+        return task is not None
 
     def stop_all(self):
-        for a in list(self.anchors):
-            if a.recording:
-                self.stop_record(a, reason="一键停止")
+        with self._lock:
+            self._epoch += 1
+            anchors = list(self.anchors)
+            for failure in self._stop_failures.values():
+                a = failure['anchor']
+                if not any(item is a for item in anchors):
+                    anchors.append(a)
+            stopped = True
+            for a in anchors:
+                had_owner = a.key in self._tasks or a.key in self._danmaku
+                result = self.stop_record(a, reason='一键停止')
+                if had_owner and result is not True:
+                    stopped = False
+            return stopped and not self._stop_failures and not self._tasks and not self._danmaku
 
     def reset_states(self, notify=True, keep_intent=False):
         """清空运行状态（主播列表、备注与录制设置保留）。
@@ -1573,10 +1742,12 @@ class RecordManager:
         keep_intent=True 用于启动恢复：保留「是否录制」与「监控状态」两个
         用户意图标记，避免重启后把所有主播的录制/监控设置清成默认。
         """
+        intents = [(a, a.monitoring, a._want_record) for a in self.anchors]
         self._epoch += 1
         self.stop_monitor()
         self.running = False
-        self.stop_all()
+        if self.stop_all() is not True:
+            return False
         with self._lock:
             self._tasks.clear()
             self._task_info.clear()
@@ -1600,10 +1771,17 @@ class RecordManager:
             a.cover = ""
             a._note = ""
             a._force_flv = False
+        if keep_intent:
+            for a, monitoring, want in intents:
+                a.monitoring, a._want_record = monitoring, want
+                a._record_suppressed = False
         if notify:
             self.changed()
+        return True
 
     def is_recording(self, a):
+        if a.key in self._stop_failures:
+            return True
         t = self._tasks.get(a.key)
         return bool(t and t.is_active())
 
@@ -1631,59 +1809,65 @@ class RecordManager:
         因此被静默吞掉，表现为一场直播被打成好几个碎文件。合并到一处后
         无论谁先发现，续录都只调度一次。
         """
-        if getattr(task, "_reaped", False):
-            return
-        task._reaped = True
-        err = getattr(task, "error", "") or ""
-        a.elapsed = task.elapsed()
         with self._lock:
-            if self._tasks.get(a.key) is task:
-                self._tasks.pop(a.key, None)
-        self._stop_danmaku(a.key)
-        self._notify_record_state(a, False)
-        a.recording = False
-        a.rec_state = "已停止"
-        # TS 直录一个字节都没产出（个别房间推 HEVC / 增强型 FLV，ffmpeg 转封装
-        # 失败）→ 本场自动降级成 FLV 原样下载，保证不空手
-        try:
-            out = task.output_of()
-            if (getattr(task, "fmt", "") == "ts" and supports_flv_download(a.platform)
-                    and out and os.path.exists(out) and os.path.getsize(out) == 0):
-                a._force_flv = True
-                self.emit("「%s」TS 直录没有产出，本场改用 FLV 原样下载"
-                          % (a.name or a.room), "warn")
-        except Exception:
-            pass
-        if err:
-            self.emit("「%s」录制中断：%s" % (a.name or a.room, err), "warn")
-        else:
-            self.emit("「%s」录制结束（已录 %s）" % (
-                a.name or a.room, fmt_duration(a.elapsed)), "info")
-        if not (a.live and a.monitoring and getattr(a, "_want_record", False)):
-            return
-        # 直播还在 + 还开着录制 → 按间隔重试（录播姬 TimingStreamRetry 同款）
-        r = self._retry.setdefault(a.key, {"count": 0, "next": 0})
-        if r["count"] >= int(self.settings.get("max_retry") or 30):
-            return
-        r["count"] += 1
-        r["next"] = time.time() + int(self.settings.get("retry_delay") or 6)
-        # TS 续录：回到同一个文件、时间戳接着上次（避免碎文件 / 跳变花屏）
-        try:
-            self._resume[a.key] = {
-                "path": task.output_of() or "",
-                "offset_ms": (int(getattr(task, "ts_offset_ms", 0) or 0)
-                              + a.elapsed * 1000 + 300),
-            }
-        except Exception:
-            pass
-        self.emit("「%s」将在 %d 秒后自动重连续录（第 %d 次）" % (
-            a.name or a.room, int(self.settings.get("retry_delay") or 6),
-            r["count"]), "info")
+            if self._tasks.get(a.key) is not task or a.key in self._stop_failures:
+                return
+            if getattr(task, "_reaped", False):
+                return
+            if not self._stop_owned(a, task):
+                return
+            task._reaped = True
+            err = getattr(task, "error", "") or ""
+            a.elapsed = task.elapsed()
+            with self._lock:
+                if self._tasks.get(a.key) is task:
+                    self._tasks.pop(a.key, None)
+            self._notify_record_state(a, False)
+            a.recording = False
+            a.rec_state = "已停止"
+            # TS 直录一个字节都没产出（个别房间推 HEVC / 增强型 FLV，ffmpeg 转封装
+            # 失败）→ 本场自动降级成 FLV 原样下载，保证不空手
+            try:
+                out = task.output_of()
+                if (getattr(task, "fmt", "") == "ts" and supports_flv_download(a.platform)
+                        and out and os.path.exists(out) and os.path.getsize(out) == 0):
+                    a._force_flv = True
+                    self.emit("「%s」TS 直录没有产出，本场改用 FLV 原样下载"
+                              % (a.name or a.room), "warn")
+            except Exception:
+                pass
+            if err:
+                self.emit("「%s」录制中断：%s" % (a.name or a.room, err), "warn")
+            else:
+                self.emit("「%s」录制结束（已录 %s）" % (
+                    a.name or a.room, fmt_duration(a.elapsed)), "info")
+            if not (not self._closed
+                    and a.live and a.monitoring and getattr(a, "_want_record", False)
+                    and not getattr(a, "_record_suppressed", False)):
+                return
+            # 直播还在 + 还开着录制 → 按间隔重试（录播姬 TimingStreamRetry 同款）
+            r = self._retry.setdefault(a.key, {"count": 0, "next": 0})
+            if r["count"] >= int(self.settings.get("max_retry") or 30):
+                return
+            r["count"] += 1
+            r["next"] = time.time() + int(self.settings.get("retry_delay") or 6)
+            # TS 续录：回到同一个文件、时间戳接着上次（避免碎文件 / 跳变花屏）
+            try:
+                self._resume[a.key] = {
+                    "path": task.output_of() or "",
+                    "offset_ms": (int(getattr(task, "ts_offset_ms", 0) or 0)
+                                  + a.elapsed * 1000 + 300),
+                }
+            except Exception:
+                pass
+            self.emit("「%s」将在 %d 秒后自动重连续录（第 %d 次）" % (
+                a.name or a.room, int(self.settings.get("retry_delay") or 6),
+                r["count"]), "info")
 
     def poll_finished(self):
         now = time.time()
         for a in list(self.anchors):
-            if not a.recording:
+            if a.key in self._stop_failures or not a.recording:
                 continue
             task = self._tasks.get(a.key)
             if task is None or task.is_active():
@@ -1697,13 +1881,16 @@ class RecordManager:
             if a is None or not a.live or not getattr(a, "_want_record", False):
                 self._retry.pop(key, None)
                 continue
+            if key in self._stop_failures:
+                continue
+            intent = self.record_intent(a)
             self._retry.pop(key, None)
-            self.start_record(a)
+            self.start_record(a, intent=intent, auto=True)
 
     def sync_tasks(self):
         """轻量同步（界面每秒调用）：任务结束时按同一套规则收尾并续录。"""
         for a in list(self.anchors):
-            if not a.recording:
+            if a.key in self._stop_failures or not a.recording:
                 continue
             task = self._tasks.get(a.key)
             if task is None:
@@ -1720,6 +1907,8 @@ class RecordManager:
                             for a in self.anchors]}
 
     def load_dict(self, d):
+        if self._tasks or self._danmaku or self._stop_failures or self._closed:
+            return False
         d = d or {}
         self.settings = {**DEFAULT_SETTINGS, **(d.get("settings") or {})}
         self.anchors = []
@@ -1731,23 +1920,20 @@ class RecordManager:
             a.live = False
             a._want_record = bool(item.get("recording") or item.get("want_record"))
             self.anchors.append(a)
+        return True
 
     def shutdown(self):
-        tasks = list(self._tasks.values())
-        danmaku = list(self._danmaku.values())
+        with self._lock:
+            self._closed = True
+            self._epoch += 1
         self.stop_monitor()
-        self.stop_all()
-        for key in list(self._danmaku.keys()):
-            self._stop_danmaku(key)
-        thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=1.0)
-        return (not (thread and thread.is_alive())
-                and all(getattr(task, "_last_stop_ok", True)
-                        and not (getattr(task, "_thread", None)
-                                 and task._thread.is_alive())
-                        for task in tasks)
-                and all(getattr(rec, "cleanup_ok", True) is True for rec in danmaku))
+        stopped = self.stop_all() is True
+        threads = list(self._monitor_threads)
+        for thread in threads:
+            if thread is not threading.current_thread():
+                thread.join(timeout=1.0)
+        return (stopped and not self._stop_failures and not self._tasks
+                and not self._danmaku and not any(thread.is_alive() for thread in threads))
 
 
 # ==================== 配置读写 ====================

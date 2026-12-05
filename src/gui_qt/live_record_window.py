@@ -606,7 +606,14 @@ class PlatformPane(QWidget):
             return
         new = not all(bool(getattr(a, field, False)) for a in items)
         for a in items:
-            setattr(a, field, new)
+            if field == "monitoring":
+                if self.manager.set_monitoring(a, new) is not True:
+                    self.win.toast("录制状态尚未确认，监控设置未更改", "warning")
+                    continue
+            else:
+                setattr(a, field, new)
+            if field == "_want_record" and new:
+                self.manager.request_start(a)
             if field == "_want_record" and not new:
                 self.manager.stop_record(a, reason="退出录制")
         self.model.refresh_volatile()
@@ -691,7 +698,14 @@ class PlatformPane(QWidget):
         if not items:
             return
         for a in items:
-            setattr(a, field, value)
+            if field == "monitoring":
+                if self.manager.set_monitoring(a, value) is not True:
+                    self.win.toast("录制状态尚未确认，监控设置未更改", "warning")
+                    continue
+            else:
+                setattr(a, field, value)
+            if field == "_want_record" and value:
+                self.manager.request_start(a)
             if field == "_want_record" and not value:
                 self.manager.stop_record(a, reason="退出录制")
         self.model.refresh_volatile()
@@ -911,15 +925,22 @@ class PlatformPane(QWidget):
             outputs = [m.output_of(a) for a in recording]
             outputs = [p for p in outputs if p]
             m.stop_monitor()
+            stopped = True
             for anchor in recording:
                 try:
-                    m.stop_record(anchor, reason="清除状态")
-                except Exception:  # noqa: BLE001 - 单个停止失败不阻止清零
-                    pass
+                    if m.stop_record(anchor, reason="清除状态") is not True:
+                        stopped = False
+                except Exception:
+                    stopped = False
             self.model.refresh_all()
+            if not stopped or m.has_stop_failures():
+                self.win.toast("录制收尾未确认，未清除状态或打包", "warning")
+                return
             if outputs:
                 self._package_after_clear(outputs)
-        m.reset_states()
+        if m.reset_states() is not True:
+            self.win.toast("录制收尾未确认，未清除状态", "warning")
+            return
         self.log.clear()
         self._log("状态已清除：%d 个主播与全部设置保留，监控/录制均未启动"
                   % len(m.anchors), "ok")
@@ -974,10 +995,14 @@ class PlatformPane(QWidget):
             return
         self._log("开始检测 %d 个主播…" % len(items), "info")
 
+        requests = [(a, self.manager.record_intent(a)) for a in items]
+
         def work():
-            for a in items:
+            for a, intent in requests:
+                if intent is None:
+                    continue
                 try:
-                    self.manager.check_one(a)
+                    self.manager.check_one(a, intent=intent)
                 except Exception as e:  # noqa: BLE001
                     self.bridge.logged.emit("error", "「%s」检测异常：%s"
                                             % (a.name or a.room, e))
@@ -1004,10 +1029,12 @@ class PlatformPane(QWidget):
             self.win.toast("请先选择主播", "warning")
             return
 
+        requests = [(a, self.manager.request_start(a)) for a in items]
+
         def work():
-            for a in items:
-                a._want_record = True
-                self.manager.start_record(a)
+            for a, intent in requests:
+                if intent is not None:
+                    self.manager.start_record(a, intent=intent)
 
         self._run_bg(work)
 
@@ -1023,8 +1050,10 @@ class PlatformPane(QWidget):
             return
         for a in items:
             was = a.recording
-            if was:
-                self.manager.stop_record(a, reason="已录时间归零")
+            stopped = self.manager.stop_record(a, reason="已录时间归零", keep_intent=True)
+            if was and stopped is not True:
+                self.win.toast("录制收尾未确认，未归零或重启", "warning")
+                continue
             a.elapsed = 0
             if was and restart and a.live:
                 self.manager.start_record(a)
@@ -1110,10 +1139,12 @@ class PlatformPane(QWidget):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
         ) != QMessageBox.StandardButton.Yes:
             return
+        removed = 0
         for a in items:
-            self.manager.stop_record(a, reason="删除")
-            if a in self.manager.anchors:
-                self.manager.anchors.remove(a)
+            if self.manager.remove_anchor(a) is not True:
+                self.win.toast("录制收尾未确认，主播已保留", "warning")
+                continue
+            removed += 1
             overlay = self.overlays.pop(a.key, None)
             if overlay is not None:
                 overlay.set_active(False)
@@ -1121,7 +1152,7 @@ class PlatformPane(QWidget):
                 overlay.deleteLater()
         self.model.refresh_all()
         self.save()
-        self._log("已删除 %d 个主播" % len(items), "warn")
+        self._log("已删除 %d 个主播" % removed, "warn")
 
     def on_open_record_dir(self):
         _open_dir(os.path.join(os.path.abspath(self.manager.out_dir()), "..", "记录数据"))
@@ -2232,13 +2263,19 @@ class LiveRecordWindow(QMainWindow):
 
     def reset_all_states(self, initial=False):
         """把所有平台的运行状态归零；initial=True 时用于启动初始化（不写盘）。"""
+        stopped = True
         for pane in self.panes.values():
-            pane.manager.reset_states(notify=not initial, keep_intent=initial)
+            if pane.manager.reset_states(notify=not initial, keep_intent=initial) is not True:
+                stopped = False
             pane.model.refresh_all()
+        if not stopped:
+            self.toast("录制收尾未确认，部分状态已保留", "warning")
+            return False
         if not initial:
             self.schedule_save()
         self.refresh_status()
         self._update_info()
+        return True
 
     def refresh_status(self):
         panes = getattr(self, "panes", {})
@@ -2393,6 +2430,15 @@ class LiveRecordWindow(QMainWindow):
         if target is None:
             target = next((a for a in anchors if a.account_id == account_id), None)
         if target is not None:
+            if room and room != target.room:
+                had_owner = pane.manager.has_record_owner(target)
+                stopped = pane.manager.stop_record(target, reason='更换房间')
+                if (had_owner and stopped is not True) or pane.manager.has_stop_failures():
+                    return False, '录制收尾未确认，绑定未更改'
+            duplicates = [a for a in anchors if a is not target and a.account_id == account_id]
+            for duplicate in duplicates:
+                if pane.manager.remove_anchor(duplicate) is not True:
+                    return False, '录制收尾未确认，主播已保留'
             target.account_id = account_id
             if room:
                 target.room = room
@@ -2401,8 +2447,6 @@ class LiveRecordWindow(QMainWindow):
             if url:
                 target.url = url
             # 一个账号只对应一个主播：房间号换了就把旧的占位主播清掉
-            pane.manager.anchors[:] = [
-                a for a in anchors if a is target or a.account_id != account_id]
             pane.model.refresh_all()
             # 账号配置勾选后会立刻重读配置，这里必须同步落盘，
             # 否则复选框会先弹回未勾选，要再点一次才生效
@@ -2421,16 +2465,20 @@ class LiveRecordWindow(QMainWindow):
     def remove_account_anchor(self, account_id):
         """取消「用于直播录制」：只移除该账号绑定的主播，不删录制文件。"""
         changed = False
+        complete = True
         for pane in self.panes.values():
-            keep = [a for a in pane.manager.anchors if a.account_id != account_id]
-            if len(keep) != len(pane.manager.anchors):
-                pane.manager.anchors[:] = keep
-                pane.model.refresh_all()
-                changed = True
+            for a in list(pane.manager.anchors):
+                if a.account_id == account_id:
+                    if pane.manager.remove_anchor(a) is not True:
+                        complete = False
+                        continue
+                    changed = True
+            pane.model.refresh_all()
         if changed:
             # 与新增一致：账号配置取消勾选后立刻重读配置，不能等延迟保存
-            self.save_state()
-        return changed
+            if self.save_state() is not True:
+                complete = False
+        return changed and complete
 
     def activity(self) -> dict:
         """当前录制 / 监控状态，供关闭窗口与退出软件时判断。"""
@@ -2467,8 +2515,7 @@ class LiveRecordWindow(QMainWindow):
         # 按钮包装对象不保证同一个实例，按角色判断「确认 / 取消」。
         if clicked is None or box.buttonRole(clicked) != QMessageBox.ButtonRole.AcceptRole:
             return False
-        self.stop_and_package(parent)
-        return True
+        return self.stop_and_package(parent) is True
 
     def stop_and_package(self, parent=None) -> bool:
         """逐个停止录制 → 等文件写完 → 合并分段并封装 mp4（显示进度）。"""
@@ -2487,25 +2534,19 @@ class LiveRecordWindow(QMainWindow):
         dlg.show()
         QApplication.processEvents()
 
+        stopped = True
         for pane in self.panes.values():
             try:
                 pane.manager.stop_monitor()
+                if pane.manager.stop_all() is not True:
+                    stopped = False
             except Exception:
-                pass
-        for pane in self.panes.values():
-            for anchor in list(pane.manager.anchors):
-                if not anchor.recording:
-                    continue
-                try:
-                    dlg.setLabelText(f"正在停止「{anchor.name or anchor.room}」并写完文件…")
-                    QApplication.processEvents()
-                    pane.manager.stop_record(anchor, reason="关闭前收尾")
-                except Exception:
-                    pass
-            try:
-                pane.model.refresh_all()
-            except Exception:
-                pass
+                stopped = False
+            pane.model.refresh_all()
+        if not stopped:
+            dlg.close()
+            self.toast('录制收尾未确认，未打包或关闭', 'warning')
+            return False
 
         results = []
         if outputs:
@@ -2530,7 +2571,7 @@ class LiveRecordWindow(QMainWindow):
                                 f"以下文件没打包成功，原始录制文件已保留：\n{detail}")
         elif results:
             self.toast(f"已停止录制并打包 {len(results)} 个文件", "info")
-        return True
+        return not failed
 
 
 def open_live_record_window(app, platform="douyin", room=""):

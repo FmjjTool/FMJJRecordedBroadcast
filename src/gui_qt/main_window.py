@@ -422,7 +422,12 @@ class MainWindow(QMainWindow):
             except Exception:
                 act = None
             if act and (act["recording"] or act["monitoring"]):
-                if not lrw.stop_and_package(self):
+                try:
+                    packaged = lrw.stop_and_package(self) is True
+                except Exception:
+                    packaged = False
+                    self.toast("直播录制收尾未确认，已取消退出，请先核对录制状态", "warning")
+                if not packaged:
                     return
         self._quitting = True
         self.close()
@@ -1141,9 +1146,15 @@ class MainWindow(QMainWindow):
                     event.ignore()
                     return
                 if choice == "quit":
-                    if lrw is not None and not lrw.stop_and_package(self):
-                        event.ignore()
-                        return
+                    if lrw is not None:
+                        try:
+                            packaged = lrw.stop_and_package(self) is True
+                        except Exception:
+                            packaged = False
+                            self.toast("直播录制收尾未确认，已取消退出，请先核对录制状态", "warning")
+                        if not packaged:
+                            event.ignore()
+                            return
                     self._quitting = True
                 else:
                     event.ignore()
@@ -1180,7 +1191,14 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             if lrw is not None:
-                lrw.stop_and_package(self)
+                try:
+                    packaged = lrw.stop_and_package(self) is True
+                except Exception:
+                    packaged = False
+                    self.toast("直播录制收尾未确认，已取消退出，请先核对录制状态", "warning")
+                if not packaged:
+                    event.ignore()
+                    return
         # Finish live owners before closing pages or marking the shell closed.
         if lrw is not None:
             try:

@@ -196,17 +196,21 @@ class DesktopRecordController:
             return {"ok": False, "message": "主播不存在"}
         self._checkpoint()
         if action == "start_monitor":
-            anchor.monitoring = True
+            if manager.set_monitoring(anchor, True) is not True:
+                return {"ok": False, "execution": "unknown"}
             _start_monitor(manager, self._checkpoint)
             message = "已开启监控"
         elif action == "stop_monitor":
-            anchor.monitoring = False
+            if manager.set_monitoring(anchor, False) is not True:
+                return {"ok": False, "execution": "unknown"}
             if not any(item.monitoring for item in manager.anchors):
                 manager.stop_monitor()
             message = "已关闭监控"
         elif action == "start_record":
-            anchor._want_record = True
-            ok, text = manager.start_record(anchor)
+            intent = manager.request_start(anchor)
+            if intent is None:
+                return {"ok": False, "execution": "unknown"}
+            ok, text = manager.start_record(anchor, intent=intent, check=self._checkpoint)
             if ok is not True:
                 return {"ok": False, "execution": "unknown"}
             message = "已开始录制"
@@ -261,7 +265,10 @@ def _add_anchor(pane, manager, platform: str, room: str,
         _start_monitor(manager, checkpoint)
     if anchor._want_record:
         checkpoint()
-        ok, _text = manager.start_record(anchor)
+        intent = manager.request_start(anchor)
+        if intent is None:
+            return {"ok": False, "execution": "unknown"}
+        ok, _text = manager.start_record(anchor, intent=intent, check=checkpoint)
         if ok is not True:
             return {"ok": False, "execution": "unknown"}
     _save_pane(pane, checkpoint)

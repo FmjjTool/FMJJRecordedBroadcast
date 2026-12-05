@@ -711,7 +711,14 @@ class AccountCenterWidget(QWidget):
         if not checked:
             win = getattr(self.app, "live_record_win", None)
             if win is not None:
-                win.remove_account_anchor(account_id)
+                try:
+                    removed = win.remove_account_anchor(account_id) is True
+                except Exception:
+                    removed = False
+                if not removed:
+                    self._toast("直播录制移除未确认，请检查录制状态与配置保存结果", "warning")
+                    self.reload()
+                    return
             else:
                 registry.clear_live_room(account_id)
             self._toast("已从直播录制移除（录制文件保留）", "info")
