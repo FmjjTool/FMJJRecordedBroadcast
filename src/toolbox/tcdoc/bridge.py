@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import html
 import json
+import math
 import re
 import sqlite3
 import time
 from collections import Counter, defaultdict
+from copy import deepcopy
 from dataclasses import asdict, is_dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -287,6 +289,10 @@ def _increment_items_ro(since: str) -> list[dict] | None:
 
 class SourceBusyError(RuntimeError):
     """本地存档暂时读不到（多因其它任务正在写入），提示用户稍后重试。"""
+
+
+class SourceSnapshotError(SourceBusyError):
+    """本地存档未通过安全的格式或资源边界校验。"""
 
 
 def _increment_items(since: str) -> list[dict]:
@@ -1538,7 +1544,16 @@ def build_fragment_snapshot(doc_key: str, tab_id: str, columns) -> dict:
             "note": "歌曲片段仅展示本地已同步快照；不生成待上传记录、不写入腾讯文档。"}
 
 
-_REMOTE_CACHE: dict[tuple, tuple[tuple, list[dict], dict]] = {}
+_REMOTE_CACHE: dict[tuple[Path, str, str], tuple[tuple, list[dict]]] = {}
+
+# 沿用本地表格读取器的行数和 JSON 边界。这里的期限只覆盖整表快照。
+_REMOTE_MAX_ROWS = 100_000
+_REMOTE_MAX_JSON_BYTES = 2 * 1024 * 1024
+_REMOTE_MAX_TEXT_BYTES = 48 * 1024 * 1024
+_REMOTE_MAX_NODES = 400_000
+_REMOTE_MAX_DEPTH = 24
+_REMOTE_READ_SECONDS = 15.0
+_REMOTE_BUSY_SECONDS = 1.5
 
 
 def _file_stamp(path: Path) -> tuple:
@@ -1549,82 +1564,249 @@ def _file_stamp(path: Path) -> tuple:
         return (0, 0)
 
 
-def _read_remote_ro(doc_key: str, tab_id: str) -> list[dict] | None:
-    """只读快照读取表格存档；None 表示需要回退到旧的分页实现。
+def _remote_reject() -> None:
+    raise SourceSnapshotError("腾讯表格本地快照无法通过安全校验，请重新同步后重试") from None
 
-    同步任务会持续写 tables.db，旧的 rows_page() 每次调用都跑一遍建表脚本，
-    等于每页都要抢一次写锁；这里改成一次性只读连接，不执行任何 DDL。
+
+def _remote_check_deadline(deadline: float) -> None:
+    if time.monotonic() >= deadline:
+        raise SourceBusyError("腾讯表格本地快照读取超时，请稍后重试")
+
+
+def _remote_file_stamp(path: Path) -> tuple:
+    """缓存按主库与 SQLite sidecar 的数据新鲜度失效。
+
+    WAL/journal 的时间戳与大小参与数据新鲜度；SHM 只参与存在性和大小，
+    因为 SQLite 读锁可更新其共享索引而不改变数据库内容。此戳不提供
+    SQLite 主库/sidecar 的 HANDLE 或 TOCTOU 保证。
     """
+    stamps = []
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            info = path.with_name(path.name + suffix).stat()
+        except FileNotFoundError:
+            stamps.append(None)
+            continue
+        except OSError:
+            raise SourceBusyError("腾讯表格本地存档状态暂时无法确认，请稍后重试") from None
+        if suffix == "-shm":
+            stamps.append((info.st_size,))
+        else:
+            stamps.append((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size))
+    return tuple(stamps)
+
+
+def _remote_json_object(encoded: str, nodes: list[int], deadline: float) -> tuple[dict, int]:
+    """Bound and validate one stored row before it can affect de-duplication."""
+    if type(encoded) is not str:
+        _remote_reject()
     try:
-        path = Path(tables.db_path())
-    except Exception:  # noqa: BLE001 - 路径不可用就回退
-        return None
-    if not path.is_file():
-        return None
+        byte_size = len(encoded.encode("utf-8", errors="strict"))
+    except UnicodeError:
+        _remote_reject()
+    if byte_size > _REMOTE_MAX_JSON_BYTES:
+        _remote_reject()
+
+    depth = 0
+    quoted = escaped = scalar = False
+    for index, char in enumerate(encoded):
+        if index % 4096 == 0:
+            _remote_check_deadline(deadline)
+        if quoted:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+            continue
+        if char == '"':
+            quoted, scalar = True, False
+            nodes[0] += 1
+        elif char in "[{":
+            depth += 1
+            scalar = False
+            nodes[0] += 1
+            if depth > _REMOTE_MAX_DEPTH:
+                _remote_reject()
+        elif char in "]}":
+            depth -= 1
+            scalar = False
+            if depth < 0:
+                _remote_reject()
+        elif char in ",: \t\r\n":
+            scalar = False
+        elif not scalar:
+            scalar = True
+            nodes[0] += 1
+        if nodes[0] > _REMOTE_MAX_NODES:
+            _remote_reject()
+    if quoted or depth:
+        _remote_reject()
+
+    def unique_pairs(parts):
+        result = {}
+        for key, value in parts:
+            if key in result:
+                raise ValueError("duplicate key")
+            result[key] = value
+        return result
+
+    def reject_constant(_value):
+        raise ValueError("non-standard JSON constant")
+
     try:
-        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1.5)
+        value = json.loads(encoded, object_pairs_hook=unique_pairs,
+                           parse_constant=reject_constant)
+    except (ValueError, TypeError, UnicodeError, RecursionError, OverflowError):
+        _remote_reject()
+    if type(value) is not dict:
+        _remote_reject()
+
+    # json.loads accepts escaped lone surrogates; reject them before downstream
+    # matching/rendering can fail or emit non-UTF-8 text. Keep valid values as-is.
+    pending = [value]
+    visited = 0
+    while pending:
+        part = pending.pop()
+        visited += 1
+        if visited % 4096 == 0:
+            _remote_check_deadline(deadline)
+        if type(part) is str:
+            try:
+                part.encode("utf-8", errors="strict")
+            except UnicodeError:
+                _remote_reject()
+        elif type(part) is float and not math.isfinite(part):
+            _remote_reject()
+        elif type(part) is dict:
+            pending.extend(part.keys())
+            pending.extend(part.values())
+        elif type(part) is list:
+            pending.extend(part)
+    return value, byte_size
+
+
+def _read_remote_ro(doc_key: str, tab_id: str, *, path: Path, deadline: float) -> list[dict] | None:
+    """在同一只读事务中校验和读取本地表格，不调用初始化路径。"""
+    _remote_check_deadline(deadline)
+    try:
+        remaining = max(0.001, deadline - time.monotonic())
+        conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True,
+                               timeout=min(_REMOTE_BUSY_SECONDS, remaining))
     except sqlite3.Error:
         return None
+    require_clean_close = False
     try:
-        conn.execute("PRAGMA busy_timeout=1500")
+        busy_ms = max(1, min(int(_REMOTE_BUSY_SECONDS * 1000),
+                             int(max(0.001, deadline - time.monotonic()) * 1000)))
+        conn.execute(f"PRAGMA busy_timeout={busy_ms}")
+        conn.execute("PRAGMA query_only=ON")
+        conn.execute("PRAGMA trusted_schema=OFF")
+        if hasattr(conn, "setlimit") and hasattr(sqlite3, "SQLITE_LIMIT_LENGTH"):
+            conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, _REMOTE_MAX_JSON_BYTES + 65536)
+        conn.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
+        conn.execute("BEGIN")
+        _remote_check_deadline(deadline)
+        table = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='rows' COLLATE NOCASE "
+            "AND type='table' AND sql LIKE 'CREATE TABLE %'").fetchone()
+        if table is None:
+            _remote_reject()
+        measured = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(length(CAST(data_json AS BLOB))),0), "
+            "COALESCE(SUM(length(CAST(data_json AS BLOB))),0), "
+            "COALESCE(SUM(CASE WHEN typeof(data_json)!='text' THEN 1 ELSE 0 END),0) "
+            "FROM (SELECT data_json FROM rows WHERE doc_key=? AND tab_id=? LIMIT ?)",
+            (doc_key, tab_id, _REMOTE_MAX_ROWS + 1)).fetchone()
+        if (not measured or any(type(item) is not int or item < 0 for item in measured)
+                or measured[0] > _REMOTE_MAX_ROWS
+                or measured[1] > _REMOTE_MAX_JSON_BYTES
+                or measured[2] > _REMOTE_MAX_TEXT_BYTES or measured[3]):
+            _remote_reject()
+        expected_count = measured[0]
         rows = []
-        for (payload,) in conn.execute(
+        nodes = [0]
+        actual_bytes = 0
+        cursor = conn.execute(
                 "SELECT data_json FROM rows WHERE doc_key=? AND tab_id=? ORDER BY row_no",
-                (doc_key, tab_id)):
-            try:
-                values = json.loads(payload)
-            except (TypeError, ValueError):
-                values = {}
+                (doc_key, tab_id))
+        for (payload,) in cursor:
+            _remote_check_deadline(deadline)
+            values, row_bytes = _remote_json_object(payload, nodes, deadline)
+            actual_bytes += row_bytes
+            if actual_bytes > _REMOTE_MAX_TEXT_BYTES:
+                _remote_reject()
             rows.append({"values": values})
+        if len(rows) != expected_count:
+            _remote_reject()
+        _remote_check_deadline(deadline)
+        conn.execute("COMMIT")
+        require_clean_close = True
         return rows
     except sqlite3.Error:
+        _remote_check_deadline(deadline)
+        require_clean_close = True
         return None
     finally:
-        conn.close()
-
-
-def _remote_snapshot(doc_key: str, tab_id: str) -> tuple[list[dict], dict]:
-    """同一份存档只解析一次；表格库被同步写入后按文件戳自动失效。"""
-    try:
-        db_file = Path(tables.db_path())
-        stamp = _file_stamp(db_file)
-    except Exception:  # noqa: BLE001
-        db_file, stamp = None, (0, 0)
-    key = (doc_key, tab_id)
-    cached = _REMOTE_CACHE.get(key)
-    if cached and cached[0] == stamp:
-        return cached[1], cached[2]
-    if db_file is None or not db_file.is_file():
-        return [], _remote_index([], doc_key, tab_id)
-    # 只读快照失败时短暂重试；不再回退到 rows_page()，那条路径每次都跑
-    # 建表脚本、需要写锁，表格同步期间会把比对无限拖住。
-    rows = None
-    for attempt in range(3):
-        rows = _read_remote_ro(doc_key, tab_id)
-        if rows is not None:
-            break
-        time.sleep(0.2 * (attempt + 1))
-    if rows is None:
-        raise SourceBusyError("腾讯表格本地存档暂时无法读取（可能正在同步），请稍后重试")
-    index = _remote_index(rows, doc_key, tab_id)
-    if len(_REMOTE_CACHE) > 8:
-        _REMOTE_CACHE.clear()
-    _REMOTE_CACHE[key] = (stamp, rows, index)
-    return rows, index
-
-
-def _index_of(rows: list[dict], doc_key: str = "", tab_id: str = "") -> dict:
-    """缓存命中时直接复用索引；被替换过的行（测试注入）或映射变化时重新计算。"""
-    want = field_maps.signature(doc_key, tab_id)
-    for cached_rows, cached_index in ((v[1], v[2]) for v in _REMOTE_CACHE.values()):
-        if cached_rows is rows and cached_index.get("_map_sig", ()) == want:
-            return cached_index
-    return _remote_index(rows, doc_key, tab_id)
+        try:
+            conn.close()
+        except sqlite3.Error:
+            if require_clean_close:
+                raise SourceBusyError("腾讯表格本地快照读取未能安全结束，请稍后重试") from None
 
 
 def load_remote(doc_key: str, tab_id: str) -> list[dict]:
-    """读取本地存档的整张腾讯工作表（只读快照 + 内存缓存）。"""
-    return _remote_snapshot(doc_key, tab_id)[0]
+    """读取本地整表快照，只缓存没有活动日志的一份独立副本。"""
+    from toolbox.config_manager import get_export_subdir_path
+
+    global _REMOTE_CACHE
+    deadline = time.monotonic() + _REMOTE_READ_SECONDS
+    try:
+        db_file = (get_export_subdir_path("tcdoc") / "tables.db").resolve()
+        stamp = _remote_file_stamp(db_file)
+    except SourceBusyError:
+        raise
+    except Exception:  # noqa: BLE001 - missing/invalid path cannot mean an empty table
+        raise SourceBusyError("腾讯表格本地存档位置暂时无法确认，请稍后重试") from None
+    if stamp[0] is None:
+        raise SourceBusyError("腾讯表格本地存档尚不可用，请先同步后重试")
+    key = (db_file, doc_key, tab_id)
+    cached = _REMOTE_CACHE.get(key)
+    if cached and cached[0] == stamp:
+        _remote_check_deadline(deadline)
+        rows = deepcopy(cached[1])
+        if _remote_file_stamp(db_file) == stamp:
+            _remote_check_deadline(deadline)
+            return rows
+    # Retry transient failures or an observed change of main database identity.
+    # A concurrent commit to the same WAL does not invalidate a read transaction.
+    for attempt in range(3):
+        _remote_check_deadline(deadline)
+        before = _remote_file_stamp(db_file)
+        if before[0] is not None:
+            rows = _read_remote_ro(doc_key, tab_id, path=db_file, deadline=deadline)
+            if rows is not None:
+                # A WAL can be reused at the same size. Read it through SQLite
+                # each time instead of treating file metadata as a revision.
+                cacheable = before[1] is None and before[3] is None
+                saved_rows = deepcopy(rows) if cacheable else None
+                after = _remote_file_stamp(db_file)
+                _remote_check_deadline(deadline)
+                if after[0] is not None and before[0][:2] == after[0][:2]:
+                    if saved_rows is not None and before == after:
+                        _REMOTE_CACHE = {key: (after, saved_rows)}
+                    return rows
+        remaining = deadline - time.monotonic()
+        if attempt < 2 and remaining > 0:
+            time.sleep(min(0.2 * (attempt + 1), remaining))
+    _remote_check_deadline(deadline)
+    raise SourceBusyError("腾讯表格本地存档暂时无法安全读取（可能正在同步），请稍后重试")
+
+
+def _index_of(rows: list[dict], doc_key: str = "", tab_id: str = "") -> dict:
+    """按调用方收到的快照与当前字段映射构造索引。"""
+    return _remote_index(rows, doc_key, tab_id)
 
 
 def _remote_index(rows: list[dict], doc_key: str = "", tab_id: str = "",
