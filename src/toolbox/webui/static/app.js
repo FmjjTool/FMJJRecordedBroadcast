@@ -13483,8 +13483,9 @@
     var qualitySel = h('select', { class: 'select', 'aria-label': '下载音质' },
       h('option', { value: 'highest' }, '最高可用'));
     var qualityCatalog = {};
+    var entityDownloadPlatform = '';
     function refreshQualities() {
-      var choices = qualityCatalog[platformSel.value];
+      var choices = qualityCatalog[isEntityMode() && entityDownloadPlatform || platformSel.value];
       if (!choices || !choices.length) return;
       var previous = qualitySel.value;
       qualitySel.replaceChildren();
@@ -13625,7 +13626,7 @@
     }
 
     function renderRows() {
-      downloadBtn.hidden = isSingle() && !rows.length;
+      downloadBtn.hidden = isEntityMode() || isSingle() && !rows.length;
       if (!isSingle()) downloadSettings.appendChild(downloadBtn);
       if (!rows.length && !(isEntityMode() && detailResult)) {
         resultHost.replaceChildren(empty(isSingle()
@@ -13774,14 +13775,8 @@
       });
     });
 
-    downloadBtn.addEventListener('click', function () {
+    function downloadSongs(picked) {
       if (busy || playbackLoading) return;
-      var picked = rows.filter(function (row) { return row.checked; })
-        .map(function (row) { return row.row; });
-      if (!picked.length) {
-        toast('请先勾选歌曲', 'warning');
-        return;
-      }
       busy = true;
       syncSelection();
       downloadBtn.disabled = true;
@@ -13837,6 +13832,16 @@
         syncSelection();
         toast('下载失败：' + error.message, 'error');
       });
+    }
+    downloadBtn.addEventListener('click', function () {
+      if (busy || playbackLoading) return;
+      var picked = rows.filter(function (row) { return row.checked; })
+        .map(function (row) { return row.row; });
+      if (!picked.length) {
+        toast('请先勾选歌曲', 'warning');
+        return;
+      }
+      downloadSongs(picked);
     });
 
     keyword.addEventListener('keydown', function (event) {
@@ -13845,6 +13850,12 @@
     var completeContext = {
       h: h, post: post, api: api, withToken: withToken, cycleSort: cycleSort, columnTools: columnTools,
       onSelectSong: selectSong,
+      onDownloadPage: downloadSongs,
+      onDownloadPlatform: function (platform) {
+        if (entityDownloadPlatform === platform) return;
+        entityDownloadPlatform = platform;
+        refreshQualities();
+      },
       onPlaySong: function (row) { playbackControl.play(row); },
       isBusy: function () { return busy || playbackLoading; },
       isCurrent: function () { return !!searchCard && searchCard.isConnected && state.route === 'music_download'; }
@@ -13860,7 +13871,7 @@
       entityControl.setContext({ platform: platformSel.value, kind: modeSel.value,
         target: keyword.value, visible: isEntityMode() });
       resultHost.hidden = isEntityMode();
-      downloadSettings.hidden = isEntityMode();
+      downloadSettings.hidden = false;
     }
     renderRows();
     searchCard = h('div', { class: 'card music-search-card', style: 'margin-bottom:12px' },

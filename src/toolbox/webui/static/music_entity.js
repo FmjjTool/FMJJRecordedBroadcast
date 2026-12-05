@@ -41,6 +41,7 @@
       saved.query = query.value.trim(); resetPage(); readPage('', 0);
     });
     var jobs, exportJobs;
+    var downloadReview = null;
     var exportHost = h('div', { class: 'mc-entity-export', 'aria-label': '批次基础信息导出' });
     var widths = [0.5, 0.6, 5, 1.1], batchWidths = [0.6, 5, 1.1];
 
@@ -199,11 +200,41 @@
       page.items.map(function (row) { return { row_no: row.row_no, details: [row.title, row.singer, row.album].map(text).join(' ') }; }), widths, { menuHost: wrap });
       sync();
     }
+    function downloadPageItems(page) {
+      if (!page || !Array.isArray(page.items) || !page.items.length || page.items.length > 100) return [];
+      if (!page.items.every(function (row) {
+        return row && (row.platform === 'qq' || row.platform === 'netease')
+          && typeof row.song_id === 'string' && row.song_id
+          && row.platform === page.items[0].platform;
+      })) return [];
+      return page.items.map(function (row) {
+        return { platform: row.platform, song_id: row.song_id, name: row.title,
+          singer: row.singer, album: row.album, duration: row.duration };
+      });
+    }
+    function reviewDownloadPage() {
+      if (locked() || !current() || !ctx.onDownloadPage) return;
+      var items = downloadPageItems(saved.batchPage);
+      if (!items.length) return;
+      downloadReview = { page: saved.batchPage, items: items };
+      drawBatch();
+    }
+    function confirmDownloadPage() {
+      if (locked() || !current() || !ctx.onDownloadPage || !downloadReview
+          || downloadReview.page !== saved.batchPage) return;
+      var items = downloadReview.items;
+      downloadReview = null;
+      ctx.onDownloadPage(items);
+      drawBatch();
+    }
     function drawBatch() {
       if (!current()) return;
       var nodes = [];
       if (saved.batchNotice) nodes.push(h('div', { class: 'mc-notice', role: 'alert' }, saved.batchNotice));
       var b = saved.batch;
+      var downloadItems = downloadPageItems(saved.batchPage);
+      if (ctx.onDownloadPlatform) ctx.onDownloadPlatform(downloadItems.length ? downloadItems[0].platform : '');
+      if (downloadReview && downloadReview.page !== saved.batchPage) downloadReview = null;
       if (!b) { batchHost.replaceChildren.apply(batchHost, nodes); return; }
       nodes.push(h('div', { class: 'mc-summary' }, '只读批次 · 共 ' + count(b.total) + ' 首 · ' +
         (b.scope === 'entity' ? '整份来源' : '人工选择') + ' · 创建时来源' + (b.source_complete ? '已完整' : '未完整')));
@@ -227,7 +258,24 @@
       footer.appendChild(conditionalButton('批次下一页', function () { readBatch(p.next_offset); }, !p.has_more || typeof p.next_offset !== 'number'));
       footer.appendChild(conditionalButton('批次末页', function () { readBatch(Math.max(0, Math.floor((b.total - 1) / pageSize) * pageSize)); }, !p.has_more));
       var wrap = h('div', { class: 'table-wrap mc-table-wrap' }, table);
-      nodes.push(wrap, footer); batchHost.replaceChildren.apply(batchHost, nodes);
+      nodes.push(wrap, footer);
+      nodes.push(h('div', { class: 'toolbar mc-actions' }, conditionalButton('下载本页歌曲'
+        + (downloadItems.length ? '（' + downloadItems.length + '）' : ''), reviewDownloadPage,
+        !downloadItems.length || !ctx.onDownloadPage, '仅下载当前批次页的 QQ / 网易云歌曲')));
+      if (downloadReview) {
+        var songList = h('ol', { class: 'small mc-wrap' });
+        downloadReview.items.forEach(function (row) {
+          songList.appendChild(h('li', null, text(row.name) + ' · ' + text(row.singer)));
+        });
+        nodes.push(h('section', { 'aria-label': '本页下载确认' },
+          h('div', { class: 'mc-summary' }, '下载第 ' + (Math.floor(saved.batchOffset / pageSize) + 1)
+            + ' 页这 ' + downloadReview.items.length + ' 首歌曲？使用上方音质、换源及封面选项。'),
+          songList, h('div', { class: 'small mc-wrap' }, '只执行本页，不自动翻页。基础列表可能不含封面或完整歌词信息。'),
+          h('div', { class: 'toolbar mc-actions' },
+            conditionalButton('返回批次', function () { downloadReview = null; drawBatch(); }, false),
+            conditionalButton('确认下载本页', confirmDownloadPage, false))));
+      }
+      batchHost.replaceChildren.apply(batchHost, nodes);
       ctx.columnTools(table, footer, [{ key: 'row_no', label: '序号' }, { key: 'details', label: '歌曲信息' }, { key: 'action', label: '操作' }],
         (p.items || []).map(function (row) { return { row_no: row.row_no, details: [row.title, row.singer, row.album].map(text).join(' ') }; }), batchWidths, { menuHost: wrap });
       sync();
