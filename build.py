@@ -498,26 +498,6 @@ def prune(name: str):
         print("  无可清理项")
 
 
-def optional_llm_bundle_hits(root: Path) -> list[str]:
-    """只读检查误混入产物/供应商目录的选装本地总结组件，不删除或改写文件。"""
-    hits = []
-    for path in root.rglob("*"):
-        rel = path.relative_to(root)
-        parts = tuple(part.casefold() for part in rel.parts)
-        if path.is_dir():
-            if (parts[-2:] == ("optional_components", "local_llm")
-                    or path.name.casefold() == "llama_cpp"):
-                hits.append(f"[可选推理目录] {rel}")
-            continue
-        if ".gguf" in (suffix.casefold() for suffix in path.suffixes):
-            hits.append(f"[可选语言模型] {rel}")
-        elif OPTIONAL_LLM_BINARY.fullmatch(path.name):
-            hits.append(f"[可选推理程序] {rel}")
-        elif path.name.casefold().startswith("llama_cpp_python-"):
-            hits.append(f"[可选推理安装包] {rel}")
-    return hits
-
-
 class _PrivacyScanError(Exception):
     """Contains only a fixed rule label, never a filename, value or exception text."""
 
@@ -884,24 +864,7 @@ def installer_path(name: str, version: str, edition: str = "standard") -> Path:
 
 
 # ---- FULL 内置版：组件准备与装配 ----
-# 供应商目录放在 build/ 之外，避免 run_pyinstaller 清理 build/ 时被删。
-FULL_VENDOR = ROOT / "build_full_vendor"
 WHISPER_MODELS = ("base",)
-
-
-def _download_file(url: str, dest: Path, label: str):
-    """Compatibility helper; only reviewed fixed assets are downloadable."""
-    if str(ROOT / "src") not in sys.path:
-        sys.path.insert(0, str(ROOT / "src"))
-    from toolbox.component_assets import ASR_PROGRAM, FFMPEG_ARCHIVE, ASR_MODEL_FILES
-    from toolbox.component_trust import download_asset, ComponentTrustError
-    assets = [ASR_PROGRAM, FFMPEG_ARCHIVE]
-    for group in ASR_MODEL_FILES.values():
-        assets.extend(group.values())
-    spec = next((asset for asset in assets if asset.url == url), None)
-    if spec is None:
-        raise ComponentTrustError("FULL 组件来源不在固定可信清单中，已停止")
-    return download_asset(spec, dest)
 
 
 def prepare_full_vendor():
