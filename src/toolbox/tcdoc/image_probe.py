@@ -153,14 +153,15 @@ def _request_policy(value):
                 raise ImageProbeError("input")
     extended = value.get("extended_formats", False)
     first_frame_only = value.get("first_frame_only", False)
-    side_limit = (16_777_216 if first_frame_only else
-                  MAX_GENERAL_RASTER_SIDE if extended else MAX_RASTER_SIDE)
+    source_side_limit = 16_777_216 if first_frame_only else 32768
+    raster_side_limit = (16_777_216 if first_frame_only else
+                         MAX_GENERAL_RASTER_SIDE if extended else MAX_RASTER_SIDE)
     source = _policy({key: val for key, val in value.items() if key not in extra},
-                     max_side_limit=side_limit)
+                     max_side_limit=source_side_limit)
     if (set(value) != set(source) | extra or value["operation"] != "raster"
             or any(type(value[key]) is not int for key in extra - {
                 "operation", "extended_formats", "auto_orient", "first_frame_only"})
-            or not 0 < value["raster_side"] <= side_limit
+            or not 0 < value["raster_side"] <= raster_side_limit
             or not 0 < value["raster_pixels"] <= (MAX_GENERAL_RASTER_PIXELS if extended else MAX_RASTER_PIXELS)
             or not 4 <= value["raster_bytes"] <= (MAX_GENERAL_RASTER_BYTES if extended else MAX_RASTER_BYTES)):
         raise ImageProbeError("input")
