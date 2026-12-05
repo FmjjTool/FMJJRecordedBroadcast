@@ -26,6 +26,7 @@ from .base import (
     PlatformRejectedError,
     RateLimitedError,
     response_json,
+    safe_error_code,
 )
 
 BASE = "https://gateway.kugou.com"
@@ -427,7 +428,4 @@ def _error_message(body: dict, fallback: str) -> str:
     if str(code) in ("20017", "20006", "20001"):
         return (f"{fallback}：酷狗云歌单只认 App 登录令牌（错误码 {code}）；"
                 "网页登录态无法写入，需在酷狗 App 扫码换取令牌")
-    message = body.get("error") or body.get("message") or body.get("msg")
-    if message:
-        return f"{fallback}：{message}"
-    return f"{fallback}（错误码 {code or '未知'}）"
+    return f"{fallback}（错误码 {safe_error_code(code)}）"

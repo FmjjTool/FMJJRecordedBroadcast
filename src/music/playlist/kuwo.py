@@ -26,6 +26,7 @@ from .base import (
     ParseChangedError,
     PlatformRejectedError,
     response_json,
+    safe_error_code,
 )
 
 BASE = "https://www.kuwo.cn"
@@ -231,8 +232,10 @@ class KuwoPlaylistWriter(BasePlaylistWriter):
 
 
 def _brief(data: dict) -> str:
-    text = json.dumps(data, ensure_ascii=False) if isinstance(data, dict) else str(data)
-    return text[:160]
+    if not isinstance(data, dict):
+        return "平台返回内容无法确认"
+    code = data.get("code") or data.get("ret") or data.get("error_code")
+    return f"平台未确认本次操作（错误码 {safe_error_code(code)}）"
 
 
 def _check_status(resp, platform: str, phase: str) -> None:
@@ -294,5 +297,5 @@ def _map_error(body: dict, platform: str, phase: str, fallback: str):
             "酷我网页建单接口已下线（返回 illegal / 504），只能在酷我 App 内建单",
             platform=platform, phase=phase,
         )
-    detail = f"{fallback}：{message}" if message else fallback
+    detail = f"{fallback}（错误码 {safe_error_code(body.get('code'))}）"
     return PlatformRejectedError(detail, platform=platform, phase=phase)

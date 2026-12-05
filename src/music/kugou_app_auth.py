@@ -21,7 +21,7 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
 
-from .playlist.base import AuthRequiredError, ParseChangedError
+from .playlist.base import AuthRequiredError, ParseChangedError, safe_error_code
 from .playlist.kugou import RECOVERY_BLOCK_REASON
 
 SALT = "OIlwieks28dk2k092lksi2UIkp"
@@ -157,7 +157,7 @@ def qr_create() -> tuple[str, bytes]:
     key = str(payload.get("qrcode") or payload.get("key") or "")
     if not key:
         raise AuthRequiredError(
-            f"酷狗扫码初始化失败（错误码 {data.get('error_code') or '未知'}）",
+            f"酷狗扫码初始化失败（错误码 {safe_error_code(data.get('error_code'))}）",
             platform="kugou", phase="qr",
         )
     image = str(payload.get("qrcode_img") or "")
@@ -272,7 +272,7 @@ def _exchange(userid: str, web_token: str, cookie: dict[str, str]) -> str:
         code = data.get("error_code") or data.get("err_code")
         raise AuthRequiredError(
             f"酷狗云歌单需要登录酷狗 App。{APP_LOGIN_HINT}"
-            + (f"（换取失败码 {code}）" if code else ""),
+            + (f"（换取失败码 {safe_error_code(code)}）" if code else ""),
             platform="kugou", phase="auth",
         )
     payload = data.get("data") or {}

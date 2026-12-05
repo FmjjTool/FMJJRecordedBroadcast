@@ -23,6 +23,7 @@ from .base import (
     PlaylistWriteError,
     RateLimitedError,
     response_json,
+    safe_error_code,
 )
 
 BASE = "https://music.163.com"
@@ -361,7 +362,5 @@ def _snapshot_invalid_constant(_value):
 
 
 def _error_message(body: dict, fallback: str) -> str:
-    message = body.get("message") or body.get("msg") or body.get("error")
-    if message:
-        return f"{fallback}：{message}"
-    return f"{fallback}（错误码 {body.get('code', '未知')}）"
+    code = safe_error_code(body.get("code"))
+    return f"{fallback}（错误码 {code}）"

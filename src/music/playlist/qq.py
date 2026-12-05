@@ -27,6 +27,7 @@ from .base import (
     PlatformRejectedError,
     RateLimitedError,
     response_json,
+    safe_error_code,
 )
 
 BASE = "https://c.y.qq.com"
@@ -673,7 +674,5 @@ def _code(body: dict) -> int:
 
 
 def _error_message(body: dict, fallback: str) -> str:
-    message = body.get("msg") or body.get("message") or body.get("subcode")
-    if message:
-        return f"{fallback}：{message}"
-    return f"{fallback}（错误码 {body.get('code', '未知')}）"
+    code = safe_error_code(body.get("subcode") or body.get("code"))
+    return f"{fallback}（错误码 {code}）"

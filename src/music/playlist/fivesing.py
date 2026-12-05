@@ -33,6 +33,7 @@ from .base import (
     AuthRequiredError,
     BasePlaylistWriter,
     ParseChangedError,
+    safe_error_code,
     PlatformRejectedError,
     RateLimitedError,
     UnsupportedPlatformError,
@@ -585,12 +586,11 @@ class FiveSingPlaylistWriter(BasePlaylistWriter):
         text = (resp.text or "").strip()
         try:
             return _json_object(text)
-        except Exception as exc:  # noqa: BLE001 - 统一转类型化错误
-            snippet = " ".join(text.split())[:120] or "空响应"
+        except Exception:  # noqa: BLE001 - 上游正文和解码器细节不得进入提示
             raise ParseChangedError(
-                f"平台返回内容无法解析（HTTP {resp.status_code}）：{snippet}",
+                f"平台返回内容无法解析（HTTP {resp.status_code}）",
                 platform=self.platform, phase=phase,
-            ) from exc
+            ) from None
 
     def _ensure_login(self, client: httpx.Client, phase: str) -> None:
         """歌单管理页只有登录后才带 currentUserId；否则是跳转占位页。"""
@@ -635,17 +635,17 @@ class FiveSingPlaylistWriter(BasePlaylistWriter):
         text = (resp.text or "").strip()
         try:
             body = _json_object(text)
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - remote body and decoder details are private
             raise ParseChangedError(
-                f"封面上传返回无法解析：{' '.join(text.split())[:120] or '空响应'}",
+                "封面上传返回内容无法解析",
                 platform=self.platform, phase="create",
-            ) from exc
+            ) from None
         data = body.get("data")
         path = (data or {}).get("file") if isinstance(data, dict) else ""
         if not path or body.get("isSuccess") is False:
-            message = body.get("message") or "封面上传失败"
+            code = safe_error_code(body.get("code") or body.get("error_code"))
             raise PlatformRejectedError(
-                f"上传歌单封面失败：{message}",
+                f"上传歌单封面失败（错误码 {code}）",
                 platform=self.platform, phase="create",
             )
         return str(path)
@@ -781,7 +781,7 @@ class FiveSingPlaylistWriter(BasePlaylistWriter):
                         "5sing 登录状态不可用，请先在账号管理里重新登录",
                         platform=self.platform, phase="create")
                 raise PlatformRejectedError(
-                    f"创建歌单失败（错误码 {code}）{'：' + str(message) if message else ''}",
+                    f"创建歌单失败（错误码 {safe_error_code(code)}）",
                     platform=self.platform, phase="create")
             playlist_id = self._find_playlist_id(client, playlist_title)
             if not playlist_id:
@@ -833,7 +833,7 @@ class FiveSingPlaylistWriter(BasePlaylistWriter):
                         "5sing 登录状态不可用，请先在账号管理里重新登录",
                         platform=self.platform, phase="add")
                 else:
-                    detail = f"：{message}" if message else f"（错误码 {code}）"
+                    detail = f"（错误码 {safe_error_code(code)}）"
                     for _, label in batch:
                         result.failed.append((label, f"添加失败{detail}"))
                 done += len(batch)

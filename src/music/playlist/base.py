@@ -93,22 +93,32 @@ def _body_snippet(text: str, limit: int = 120) -> str:
 
 
 def response_json(resp: httpx.Response, *, platform: str, phase: str) -> dict:
-    """解析 JSON，失败归为 ParseChanged，并把状态码与正文摘要带进提示。"""
-    content_type = (resp.headers.get("content-type") or "").split(";")[0].strip()
-    detail = f"HTTP {resp.status_code}" + (f" {content_type}" if content_type else "")
+    """解析 JSON；无法解析时仅给固定说明和状态码，不公开上游正文。"""
+    detail = f"HTTP {resp.status_code}"
     try:
         data = resp.json()
     except Exception as exc:  # noqa: BLE001 - 统一转类型化错误
         raise ParseChangedError(
-            f"平台返回内容无法解析（{detail}）：{_body_snippet(resp.text)}",
+            f"平台返回内容无法解析（{detail}）",
             platform=platform, phase=phase,
-        ) from exc
+        ) from None
     if not isinstance(data, dict):
         raise ParseChangedError(
-            f"平台返回结构异常（{detail}）：{_body_snippet(resp.text)}",
+            f"平台返回结构异常（{detail}）",
             platform=platform, phase=phase,
         )
     return data
+
+
+def safe_error_code(value) -> str:
+    """Return a bounded numeric diagnostic code, never remote text."""
+    if type(value) is int:
+        return str(value) if -10 ** 10 < value < 10 ** 10 else "未知"
+    if type(value) is str:
+        digits = value[1:] if value.startswith("-") else value
+        if 1 <= len(digits) <= 10 and value.isascii() and digits.isdecimal():
+            return value
+    return "未知"
 
 
 @dataclass
