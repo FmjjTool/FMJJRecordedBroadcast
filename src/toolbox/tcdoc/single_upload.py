@@ -55,21 +55,71 @@ def _trailing_number(path: Path) -> int:
     return int(match.group(1)) if match else 0
 
 
+def _local_media_path(value) -> Path:
+    if not isinstance(value, (str, Path)) or not str(value).strip():
+        raise ImportErrorDetail("本地媒体路径无效")
+    path, root = Path(value), MEDIA_ROOT
+    if ".." in path.parts or ".." in root.parts:
+        raise ImportErrorDetail("本地媒体路径无效")
+    path, root = path.absolute(), root.absolute()
+    try:
+        relative = path.relative_to(root)
+    except ValueError:
+        raise ImportErrorDetail("本地图片缺失或越出媒体目录") from None
+    if not relative.parts:
+        raise ImportErrorDetail("本地媒体路径无效")
+    return path
+
+
+def _selected_images(paths) -> list[Path]:
+    picked, seen = [], set()
+    for value in paths:
+        path = _local_media_path(value)
+        if path.suffix.lower() not in IMAGE_SUFFIXES or not path.is_file():
+            raise ImportErrorDetail("本地图片缺失或格式无效，请重新获取资源后重试")
+        if path not in seen:
+            seen.add(path)
+            picked.append(path)
+            if len(picked) > MAX_IMAGES:
+                raise ImportErrorDetail(f"单条作品最多上传 {MAX_IMAGES} 张图片，请先减少图片数量")
+    return picked
+
+
 def pick_local_images(entry: dict) -> list[Path]:
-    """取这条作品的本地图片：优先多图 `_1/_2…`，没有则用视频封面 `_封面`。"""
-    json_path = Path(str(entry.get("file_path") or ""))
-    folder = json_path.parent
-    if not json_path.name or not folder.is_dir():
+    """沿用详情中的媒体清单；旧条目才按同名图片、序号或封面回退。"""
+    media_files = entry.get("media_files")
+    if media_files is not None:
+        if not isinstance(media_files, list):
+            raise ImportErrorDetail("作品媒体清单无效，请刷新资产列表后重试")
+        paths = []
+        for media in media_files:
+            if not isinstance(media, dict) or not isinstance(media.get("type"), str):
+                raise ImportErrorDetail("作品媒体清单无效，请刷新资产列表后重试")
+            if media["type"] == "image":
+                paths.append(media.get("path"))
+        return _selected_images(paths)
+
+    source = entry.get("file_path")
+    if not source:
         return []
-    files = [p for p in folder.iterdir()
-             if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES
-             and p.name.startswith(json_path.stem)]
-    numbers = sorted((p for p in files if _trailing_number(p)), key=_trailing_number)
-    covers = sorted(p for p in files if "_封面" in p.name)
-    picked = numbers or covers
-    if not picked:
-        picked = sorted(p for p in files if p not in covers)
-    return picked[:MAX_IMAGES]
+    json_path = _local_media_path(source)
+    folder = json_path.parent
+    if not folder.is_dir():
+        return []
+    from toolbox.media_file_guard import locked_directory
+    try:
+        with locked_directory(MEDIA_ROOT), locked_directory(folder):
+            files = [p for p in folder.iterdir()
+                     if p.is_file() and p.suffix.lower() in IMAGE_SUFFIXES]
+    except (OSError, ValueError):
+        raise ImportErrorDetail("本地媒体目录不可读或路径不安全") from None
+    stem = json_path.stem.lower()
+    number_pattern = re.compile(re.escape(stem) + r"_\d+")
+    numbers = sorted((p for p in files if number_pattern.fullmatch(p.stem.lower())),
+                     key=lambda p: (_trailing_number(p), p.name.lower()))
+    covers = sorted(p for p in files if p.stem.lower() == stem + "_封面")
+    plain = sorted(p for p in files if p.stem.lower() == stem)
+    return _selected_images(numbers or covers or plain)
 
 
 def _fill_type_defaults(row: dict, item: dict, has_images: bool) -> None:
@@ -116,7 +166,7 @@ def prepare_entry(entry: dict, doc_key: str, tab_id: str) -> list[dict]:
     record = {
         "key": key,
         "columns": {name: str(row.get(name) or "") for name in bridge.COLUMNS},
-        "images": [],
+        "images": [path.relative_to(pending.ROOT).as_posix() for path in paths],
         "expected_images": len(paths),
         "missing_slots": [],
         "_raw": dict(row.get("_raw") or {}),

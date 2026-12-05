@@ -172,9 +172,7 @@ def _source_paths(project: Path, item: dict) -> dict[str, list[Path]]:
     day = re.sub(r"[^0-9]", "", str(item.get("publish_time") or "")[:10])
     directory = project / "download/已获取数据" / (PLATFORM_CN[platform] + "_媒体") / author
     stem = f"{day}_{author}_{title}"
-    owners = _stem_owners(directory)
-    owned = [s for s, owner in owners.items() if owner == str(item.get("video_id") or "")]
-    stems = list(dict.fromkeys([stem] + owned))
+    stems = _owned_stems(directory, stem, [str(item.get("video_id") or "")])
     raw = json.loads(item.get("raw_json") or "{}")
     album = item.get("images") or raw.get("images") or raw.get("image_urls") or []
     if not isinstance(album, list):
@@ -273,6 +271,35 @@ def _stem_files(directory: Path, stem: str) -> list[Path]:
     return [path for path in covers + plain if path is not None]
 
 
+def _owned_stems(directory: Path, stem: str, owner_ids) -> list[str]:
+    """优先使用作品已登记的文件名，不借用同标题其它作品的文件。"""
+    owners = _stem_owners(directory)
+    identities = {str(value) for value in owner_ids if value}
+
+    def safe(value):
+        # 归属登记只提供文件主名，不能把目录、驱动器或控制字符带入候选。
+        return (isinstance(value, str) and value not in {"", ".", ".."}
+                and not any(ord(char) < 32 or char in '<>:"/\\|?*' for char in value)
+                and not value.endswith((".", " ")))
+
+    registered = {}
+    for name, owner in owners.items():
+        if safe(name):
+            registered.setdefault(name.lower(), []).append((name, owner))
+    owned = [name for name, owner in owners.items()
+             if isinstance(owner, str) and owner in identities]
+    if owned:
+        # 有明确登记时仅使用其文件；不能因本作品缺图再借用未登记的同名旧图。
+        # 文件查表不区分大小写，归属比较须一致；大小写别名归属冲突时拒绝。
+        selected = {}
+        for name in owned:
+            if safe(name) and all(isinstance(owner, str) and owner in identities
+                                  for _, owner in registered[name.lower()]):
+                selected.setdefault(name.lower(), name)
+        return sorted(selected.values(), key=lambda name: name.lower() != stem.lower())
+    return [stem] if safe(stem) and stem.lower() not in registered else []
+
+
 def _existing_files(paths) -> list[Path]:
     """候选路径中真实存在的文件（按目录扫描缓存判断，不逐条 stat）。
 
@@ -308,7 +335,19 @@ def stem_images(project: Path, columns: dict) -> list[Path]:
     directory = project / "download/已获取数据" / (PLATFORM_CN[platform] + "_媒体") / author
     if not directory.is_dir():
         return []
-    return _stem_files(directory, f"{day}_{author}_{title}")
+    identities = []
+    for name in ("作品链接", "动态链接(b站)"):
+        try:
+            key = link_key(columns.get(name) or "")
+        except ValueError:
+            key = None
+        if key and key.split(":", 1)[0] == platform:
+            identity = key.rsplit(":", 1)[-1]
+            identities.append(identity)
+            if key.startswith("bilibili:dynamic:"):
+                identities.append("dyn_" + identity)
+    stems = _owned_stems(directory, f"{day}_{author}_{title}", identities)
+    return [path for stem in stems for path in _stem_files(directory, stem)]
 
 
 def build_catalogue(project: Path, sources: list[dict]) -> dict:
