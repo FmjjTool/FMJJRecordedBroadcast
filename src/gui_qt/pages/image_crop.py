@@ -17,7 +17,7 @@ import threading
 from dataclasses import dataclass, field, replace
 from typing import Optional
 
-from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QPointF, QPoint, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QByteArray, QBuffer, QFile, QFileDevice, QIODevice, QPointF, QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor, QFont, QIcon, QImage, QImageReader, QKeySequence, QPainter, QPalette, QPen, QPixmap,
     QShortcut,
@@ -34,6 +34,7 @@ from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
 from gui_qt.theme import current_palette
 from toolbox.memory_cache import ByteLRU
+from toolbox.image_crop_output import CropDestination, CropExportCancelled, CropOutputError
 
 try:
     import numpy as _np
@@ -437,10 +438,12 @@ def find_content_bounds(img: QImage) -> Optional[CropRect]:
     return clamp_crop(CropRect(top, bottom, left, right), w, h)
 
 
-def save_cropped(image: QImage, crop: CropRect, out_path: str) -> Optional[str]:
+def save_cropped(image: QImage, crop: CropRect, out_path: str, *,
+                 cancel=None, destination=None) -> Optional[str]:
     """按裁切区域保存图片，保持格式（PNG 无损 / JPEG、WebP 质量 92）。
 
-    返回实际保存路径；WebP 写入器不可用时降级存 .png 并返回新路径；失败返回 None。
+    编码到受控临时文件后发布；未明确确认覆盖时另取新名。
+    非 PNG 编码失败时可改存新名 PNG；发布失败不转换格式。
     """
     w, h = max(0, crop.width), max(0, crop.height)
     if w <= 0 or h <= 0:
@@ -451,13 +454,22 @@ def save_cropped(image: QImage, crop: CropRect, out_path: str) -> Optional[str]:
     if fmt == "JPEG" and img.hasAlphaChannel():
         img = img.convertToFormat(QImage.Format_RGB888)
     quality = -1 if fmt == "PNG" else EXPORT_QUALITY
-    if img.save(out_path, fmt, quality):
-        return out_path
-    if fmt != "PNG":
-        alt = os.path.splitext(out_path)[0] + ".png"
-        if img.save(alt, "PNG"):
-            return alt
-    return None
+    def encode(descriptor, output_format, output_quality):
+        output = QFile()
+        if not output.open(descriptor, QIODevice.WriteOnly, QFileDevice.DontCloseHandle):
+            raise CropOutputError("图片导出失败：无法打开临时编码文件，请重试")
+        try:
+            result = img.save(output, output_format, output_quality)
+            if not output.flush():
+                raise CropOutputError("图片导出失败：临时图片写入不完整，请检查可用空间")
+            return result
+        finally:
+            output.close()
+
+    if destination is not None:
+        return destination.save(encode, fmt, quality)
+    with CropDestination(out_path, cancel=cancel) as output:
+        return output.save(encode, fmt, quality)
 
 
 # ==================== 放大镜 ====================
@@ -1574,13 +1586,32 @@ class ImageCropPage(BasePage):
         default = os.path.join(os.path.dirname(slot.path), f"{base}_cropped{slot.ext}")
         path, _ = QFileDialog.getSaveFileName(
             self, "导出裁切图片", default,
-            "PNG (*.png);;JPEG (*.jpg);;WebP (*.webp)")
+            "PNG (*.png);;JPEG (*.jpg);;WebP (*.webp)",
+            options=QFileDialog.DontConfirmOverwrite)
         if not path:
             return
         image = self._active_original
         if image is None:
             return
-        saved = save_cropped(image, crop, path)
+        try:
+            with CropDestination(path, unique=False) as output:
+                if output.has_existing_target:
+                    confirm = QMessageBox(self)
+                    confirm.setWindowTitle("覆盖图片")
+                    confirm.setText(f"覆盖「{os.path.basename(path)}」？")
+                    confirm.setInformativeText("将替换此文件的现有内容。导出失败时保留原内容，必要时以恢复副本留在目标目录。")
+                    cancel_button = confirm.addButton("取消", QMessageBox.RejectRole)
+                    replace_button = confirm.addButton("覆盖导出", QMessageBox.DestructiveRole)
+                    confirm.setDefaultButton(cancel_button)
+                    confirm.setEscapeButton(cancel_button)
+                    confirm.exec()
+                    if confirm.clickedButton() is not replace_button:
+                        return
+                    output.confirm_replace()
+                saved = save_cropped(image, crop, path, destination=output)
+        except CropOutputError as exc:
+            self.app.toast(str(exc), "error")
+            return
         if saved:
             self.app.toast(f"导出成功：{saved}", "success")
         else:
@@ -1640,18 +1671,19 @@ class ImageCropPage(BasePage):
                     continue
                 base = os.path.splitext(slot.name)[0] or f"image_{i + 1}"
                 out = os.path.join(out_dir, f"{base}_cropped{slot.ext}")
-                n = 2
-                while os.path.exists(out):
-                    out = os.path.join(out_dir, f"{base}_cropped_{n}{slot.ext}")
-                    n += 1
                 try:
                     image = read_original(slot)
-                    saved = save_cropped(image, crop, out)
+                    if cancel.is_set():
+                        del image
+                        break
+                    saved = save_cropped(image, crop, out, cancel=cancel)
                     del image
                     if saved:
                         ok += 1
                     else:
                         fails.append(slot.name)
+                except CropExportCancelled:
+                    break
                 except Exception:  # noqa: BLE001
                     fails.append(slot.name)
             return ok, fails, cancel.is_set()

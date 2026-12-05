@@ -32,7 +32,8 @@ import zipfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import urljoin, urlsplit
 
-from .client import CancelledError, ChatClient, ChatError, _content, _load_requests
+from .client import (CancelledError, ChatClient, ChatError, _closing_chat_response,
+                     _content, _load_requests, _read_chat_payload)
 from .local_options import normalize_options
 
 _OWNER = "fmjj.optional-local-llm"
@@ -958,15 +959,18 @@ class _LocalClient(ChatClient):
                 monitor["thread"].start()
             try:
                 response = self.http.post(self.base_url + "/chat/completions", json=body,
-                                          headers={"Authorization": "Bearer " + self.api_key}, timeout=(3, 600))
-                with response:
+                                          headers={"Authorization": "Bearer " + self.api_key},
+                                          timeout=(3, 600), stream=True)
+                with _closing_chat_response(response):
                     self._check_request_cancel(flag)
                     if response.status_code >= 400:
                         raise ChatError(f"本地模型请求失败（HTTP {response.status_code}），请检查上下文、模型与内存设置")
-                    return _content(response.json())
-            except (requests.RequestException, ValueError) as exc:
+                    payload = _read_chat_payload(
+                        response, check_cancel=lambda: self._check_request_cancel(flag))
+                    return _content(payload)
+            except (requests.RequestException, ValueError):
                 self._check_request_cancel(flag)
-                raise ChatError("本地推理连接中断，请检查模型、显卡驱动与可用内存") from exc
+                raise ChatError("本地推理连接中断，请检查模型、显卡驱动与可用内存") from None
         finally:
             try:
                 finished.set()

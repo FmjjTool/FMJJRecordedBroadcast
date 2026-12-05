@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from contextlib import contextmanager
 from typing import Callable
 from urllib.parse import urlparse
 
@@ -19,6 +20,7 @@ from .config import (
 
 CHAT_TIMEOUT = 600
 CONNECT_TIMEOUT = 15
+MAX_CHAT_RESPONSE_BYTES = 8 * 1024 * 1024
 MODEL_CONNECT_TIMEOUT = 5
 MODEL_READ_TIMEOUT = 10
 MAX_MODEL_RESPONSE_BYTES = 1024 * 1024
@@ -225,6 +227,46 @@ def _check_cancel(cancel: threading.Event | None) -> None:
         raise CancelledError("已停止")
 
 
+@contextmanager
+def _closing_chat_response(response):
+    """Close every chat response before success, rejection or another attempt."""
+    try:
+        yield response
+    finally:
+        try:
+            response.close()
+        except Exception:
+            raise ChatError("模型响应关闭失败，请检查连接后重试") from None
+
+
+def _read_chat_payload(response, cancel=None, *, check_cancel=None):
+    """Parse only complete JSON within the decoded response byte budget."""
+    check = check_cancel or (lambda: _check_cancel(cancel))
+    check()
+    encoding = str(response.headers.get("Content-Encoding") or "").strip().lower()
+    try:
+        declared_size = int(response.headers.get("Content-Length") or 0)
+    except (TypeError, ValueError):
+        declared_size = 0
+    # Compressed Content-Length counts encoded bytes, not the decoded budget.
+    if encoding in ("", "identity") and declared_size > MAX_CHAT_RESPONSE_BYTES:
+        raise ChatError("模型响应超过 8 MiB 限制，请减小模型输出长度后重试")
+    data = bytearray()
+    for chunk in response.iter_content(chunk_size=64 * 1024):
+        check()
+        if not chunk:
+            continue
+        if len(data) + len(chunk) > MAX_CHAT_RESPONSE_BYTES:
+            raise ChatError("模型响应超过 8 MiB 限制，请减小模型输出长度后重试")
+        data.extend(chunk)
+    check()
+    try:
+        charset = getattr(response, "encoding", None)
+        return json.loads(data.decode(charset) if charset else data)
+    except (UnicodeError, ValueError, LookupError, RecursionError):
+        raise ChatError("模型接口返回的不是 JSON") from None
+
+
 def _clean_text(content) -> str:
     text = str(content or "").strip()
     if not text:
@@ -360,51 +402,45 @@ class ChatClient:
         for attempt in range(3):
             _check_cancel(cancel)
             requests = _load_requests()
+            wait = None
             try:
                 self.requests_made += 1
                 response = requests.post(url, json=body, headers=headers,
                                          timeout=(CONNECT_TIMEOUT, self.timeout),
-                                         allow_redirects=False)
-            except requests.RequestException as exc:
-                last_error = f"网络请求失败：{exc}"
-                if attempt < 2:
-                    self._wait(2.0 * (attempt + 1), cancel, on_wait)
-                    continue
-                raise ChatError(last_error) from exc
-
-            if response.status_code in (401, 403):
-                raise ChatError(
-                    f"API Key 无效或无权限（HTTP {response.status_code}），"
-                    "请检查接口地址、Key 与模型名是否匹配")
-            if response.status_code == 429:
-                wait = self._retry_after(response)
-                last_error = "请求被限流（HTTP 429）"
-                if attempt < 2:
-                    self._wait(wait, cancel, on_wait)
-                    continue
-                raise ChatError(last_error + "，请稍后再试")
-            if response.status_code >= 500:
-                last_error = f"模型服务暂时不可用（HTTP {response.status_code}）"
-                if attempt < 2:
-                    self._wait(2.0 * (attempt + 1), cancel, on_wait)
-                    continue
-                raise ChatError(last_error)
-            if 300 <= response.status_code < 400:
-                raise ChatError("模型接口发生重定向，请检查接口地址后重试")
-            if response.status_code >= 400:
-                detail = (response.text or "").strip()[:300]
-                if self.api_key:
-                    detail = detail.replace(self.api_key, "[已隐藏]")
-                raise ChatError(f"模型接口返回 HTTP {response.status_code}：{detail}")
-            try:
-                payload = response.json()
-            except ValueError as exc:
-                raise ChatError("模型接口返回的不是 JSON") from exc
-            if api_mode == API_FORMAT_RESPONSES:
-                return _responses_content(payload)
-            if api_mode == API_FORMAT_ANTHROPIC_MESSAGES:
-                return _anthropic_content(payload)
-            return _content(payload)
+                                         allow_redirects=False, stream=True)
+                with _closing_chat_response(response):
+                    if response.status_code in (401, 403):
+                        raise ChatError(
+                            f"API Key 无效或无权限（HTTP {response.status_code}），"
+                            "请检查接口地址、Key 与模型名是否匹配")
+                    if response.status_code == 429:
+                        wait = self._retry_after(response)
+                        last_error = "请求被限流（HTTP 429）"
+                        if attempt == 2:
+                            raise ChatError(last_error + "，请稍后再试")
+                    elif response.status_code >= 500:
+                        wait = 2.0 * (attempt + 1)
+                        last_error = f"模型服务暂时不可用（HTTP {response.status_code}）"
+                        if attempt == 2:
+                            raise ChatError(last_error)
+                    elif 300 <= response.status_code < 400:
+                        raise ChatError("模型接口发生重定向，请检查接口地址后重试")
+                    elif response.status_code >= 400:
+                        raise ChatError(f"模型接口返回 HTTP {response.status_code}，请检查请求设置后重试")
+                    else:
+                        payload = _read_chat_payload(response, cancel=cancel)
+                        if api_mode == API_FORMAT_RESPONSES:
+                            return _responses_content(payload)
+                        if api_mode == API_FORMAT_ANTHROPIC_MESSAGES:
+                            return _anthropic_content(payload)
+                        return _content(payload)
+            except requests.RequestException:
+                last_error = "网络请求失败，请检查连接后重试"
+                if attempt == 2:
+                    raise ChatError(last_error) from None
+                wait = 2.0 * (attempt + 1)
+            if wait is not None:
+                self._wait(wait, cancel, on_wait)
         raise ChatError(last_error or "模型请求失败")
 
     @staticmethod
