@@ -356,6 +356,64 @@ def _metrics_result(request, result):
         raise JobRuntimeError("protocol") from None
 
 
+_SYNC_RESULT_FIELDS = frozenset({
+    "doc_key", "name", "ok", "rev", "unchanged", "error",
+    "skipped", "tables_error", "tables_unchanged", "tables_delta",
+    "tables_partial", "tables_rows", "tables_excel",
+    "tables_excel_error", "version", "version_error", "tabs_skipped",
+    "images", "images_error",
+})
+
+
+def _sync_tables_summary(result):
+    """Keep committed table rows inside the worker; return only sync metadata."""
+    if type(result) is not list or len(result) > 1000:
+        raise JobRuntimeError("protocol")
+    summaries = []
+    for item in result:
+        if type(item) is not dict:
+            raise JobRuntimeError("protocol")
+        summary = dict(item)
+        # The worker has already persisted these rows. The parent refreshes
+        # its view from that local store and never needs a second row payload.
+        summary.pop("sheets", None)
+        summaries.append(summary)
+    return _validate_sync_tables_result(summaries)
+
+
+def _validate_sync_tables_result(result):
+    """Validate the bounded, row-free sync response on both sides of IPC."""
+    if type(result) is not list or len(result) > 1000:
+        raise JobRuntimeError("protocol")
+    _validate(result)
+    for item in result:
+        if (type(item) is not dict or not {"doc_key", "name", "ok"}.issubset(item)
+                or not set(item).issubset(_SYNC_RESULT_FIELDS)
+                or any(type(item[name]) is not str or len(item[name]) > limit
+                       for name, limit in (("doc_key", 256), ("name", 512)))
+                or type(item["ok"]) is not bool
+                or "sheets" in item):
+            raise JobRuntimeError("protocol")
+        for name in ("rev", "error", "tables_error", "tables_partial",
+                     "tables_excel", "tables_excel_error", "version_error",
+                     "images_error"):
+            if name in item and (type(item[name]) is not str or len(item[name]) > 32760):
+                raise JobRuntimeError("protocol")
+        for name in ("unchanged", "tables_unchanged"):
+            if name in item and type(item[name]) is not bool:
+                raise JobRuntimeError("protocol")
+        for name in ("tables_rows", "tabs_skipped"):
+            if name in item and not _counter(item[name]):
+                raise JobRuntimeError("protocol")
+        for name in ("skipped", "tables_delta"):
+            if name in item and type(item[name]) is not list:
+                raise JobRuntimeError("protocol")
+        for name in ("version", "images"):
+            if name in item and type(item[name]) is not dict:
+                raise JobRuntimeError("protocol")
+    return result
+
+
 def _archive_result(request, result):
     """Validate the fixed owner DTOs on both sides of IPC.
 
@@ -363,6 +421,8 @@ def _archive_result(request, result):
     Web artifacts remain relative. No scope, ticket or callable crosses IPC.
     """
     operation = request["operation"]
+    if operation == "sync_tables":
+        return _validate_sync_tables_result(result)
     if operation in _BODY_OPERATIONS:
         from toolbox.tcdoc import body_preview
         return body_preview.validate_result(request["kwargs"]["doc"], result)
@@ -1306,6 +1366,8 @@ def _dispatch(request, on_status):
                                            for item in result):
             raise JobRuntimeError("protocol")
         result = [dict(item) for item in result]
+        if operation == "sync_tables":
+            result = _sync_tables_summary(result)
     elif operation in _HISTORY_OPERATIONS:
         if type(result) is not history._Receipt:
             raise JobRuntimeError("protocol")
