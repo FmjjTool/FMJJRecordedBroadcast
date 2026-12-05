@@ -174,13 +174,14 @@ def image_metadata(source, *, max_bytes=_DEFAULT_BYTES, max_pixels=40_000_000,
 
 def image_png(source, *, max_bytes=_DEFAULT_BYTES, max_pixels=40_000_000,
               max_side=8192, max_frames=128, max_total_pixels=80_000_000,
-              png_bytes=_DEFAULT_BYTES, allowed_formats=None, timeout=10.0, check=None) -> bytes:
-    """Generate a full-resolution first-frame PNG after checking every frame."""
+              png_bytes=_DEFAULT_BYTES, png_width=None, allowed_formats=None,
+              timeout=10.0, check=None) -> bytes:
+    """Generate a first-frame PNG after checking every source frame."""
     formats = _formats(allowed_formats)
     data, remaining, checkpoint = _source(source, max_bytes, timeout, check)
     return png_image(data, max_bytes=max_bytes, max_pixels=max_pixels, max_side=max_side,
         max_frames=max_frames, max_total_pixels=max_total_pixels, png_bytes=png_bytes,
-        allowed_formats=formats, timeout=remaining, check=checkpoint)
+        png_width=png_width, allowed_formats=formats, timeout=remaining, check=checkpoint)
 
 
 def image_jpeg(source, *, width=1920, height=1080, quality=90, jpeg_bytes=2 * 1024 * 1024,

@@ -15,6 +15,7 @@ from openpyxl.drawing.image import Image
 from .image_safety import ImageSafetyError, image_png, read_image_bytes
 
 MAX_IMAGES = 120
+MAX_DISPLAY_WIDTH = 380
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 MAX_SOURCE_BYTES = 64 * 1024 * 1024
 MAX_PNG_BYTES = 64 * 1024 * 1024
@@ -93,7 +94,8 @@ class TaobaoWorkbookImages:
         try:
             png = image_png(data, max_bytes=MAX_IMAGE_BYTES, max_pixels=self.max_pixels,
                 max_side=32768, max_frames=128, max_total_pixels=80_000_000,
-                png_bytes=png_limit, allowed_formats=_FORMATS, check=self.checkpoint)
+                png_bytes=png_limit, png_width=MAX_DISPLAY_WIDTH,
+                allowed_formats=_FORMATS, check=self.checkpoint)
         except ImageSafetyError as error:
             if self._check_failed:
                 raise

@@ -1487,7 +1487,7 @@ def export_item_xlsx(detail: TaobaoItemDetail, path: str, *, output=None,
     from openpyxl.styles import Font, PatternFill
     from openpyxl.utils import get_column_letter
     from toolbox.taobao_workbook_images import (TaobaoWorkbookImages,
-        MAX_IMAGES, MAX_WORKBOOK_BYTES, publish_workbook)
+        MAX_DISPLAY_WIDTH, MAX_IMAGES, MAX_WORKBOOK_BYTES, publish_workbook)
 
     images = TaobaoWorkbookImages(output.checkpoint if output is not None else None,
                                   max_pixels=max_image_pixels)
@@ -1584,8 +1584,8 @@ def export_item_xlsx(detail: TaobaoItemDetail, path: str, *, output=None,
             img = images.image(p)
             if img is not None:
                 w0, h0 = img.width, img.height
-                img.width = 380
-                img.height = int(h0 * 380 / max(w0, 1))
+                img.width = min(MAX_DISPLAY_WIDTH, w0)
+                img.height = max(1, int(h0 * img.width / max(w0, 1)))
                 ws.add_image(img, f"A{row}")
                 ws.cell(row, 2, f"{i}/{len(local_paths)}")
                 # 行高（磅）= 像素高 × 0.75，多留 8 磅边距

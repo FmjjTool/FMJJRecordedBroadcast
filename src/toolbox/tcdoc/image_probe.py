@@ -36,6 +36,7 @@ MAX_GENERAL_RASTER_SIDE = 8192
 MAX_GENERAL_RASTER_PIXELS = 40_000_000
 MAX_GENERAL_RASTER_BYTES = MAX_GENERAL_RASTER_PIXELS * 4
 MAX_UPLOAD_PNG_BYTES = 20 * 1024 * 1024
+MAX_PNG_WIDTH = 4096
 MAX_JPEG_BYTES = 20 * 1024 * 1024
 MAX_METADATA_BYTES = 64 * 1024
 _METADATA_FORMATS = frozenset({"JPEG", "PNG", "GIF", "WEBP", "BMP", "TIFF", "HEIF", "AVIF", "ICO"})
@@ -124,9 +125,14 @@ def _request_policy(value):
         return dict(value)
     if value.get("operation") == "png":
         extra = {"operation", "png_bytes"}
+        if "png_width" in value:
+            extra.add("png_width")
         source = _policy({key: val for key, val in value.items() if key not in extra})
         if (set(value) != set(source) | extra or type(value["png_bytes"]) is not int
-                or not 0 < value["png_bytes"] <= MAX_UPLOAD_PNG_BYTES):
+                or not 0 < value["png_bytes"] <= MAX_UPLOAD_PNG_BYTES
+                or ("png_width" in value and
+                    (type(value["png_width"]) is not int
+                     or not 0 < value["png_width"] <= MAX_PNG_WIDTH))):
             raise ImageProbeError("input")
         return dict(value)
     if value.get("operation") == "jpeg":
@@ -419,7 +425,7 @@ def _decode_jpeg(data, policy):
 
 
 def _decode_png(data, policy):
-    """Upload conversion only: full size, first frame, all source frames checked."""
+    """Bounded first-frame PNG output after all source frames are checked."""
     from PIL import Image
     try:
         from pillow_heif import register_heif_opener
@@ -440,10 +446,23 @@ def _decode_png(data, policy):
             image.mode == "P" and "transparency" in image.info)
         converted = image.convert("RGBA" if alpha else "RGB")
         converted.info.clear()
+        source_width, source_height = converted.size
+        target_width = min(source_width, policy.get("png_width", source_width))
+        target_height = max(1, (source_height * target_width + source_width // 2) // source_width)
+        if (target_width, target_height) != converted.size:
+            resized = converted.resize((target_width, target_height), Image.Resampling.LANCZOS)
+            converted.close()
+            converted = resized
         output = BoundedOutput()
-        converted.save(output, "PNG", optimize=True)
-        encoded = output.getvalue()
-    metadata = {key: source[key] for key in ("width", "height", "frames", "pixels")}
+        try:
+            converted.save(output, "PNG", optimize=True)
+            encoded = output.getvalue()
+        finally:
+            converted.close()
+    metadata = {"width": target_width, "height": target_height,
+                "frames": source["frames"], "pixels": source["pixels"]}
+    if "png_width" in policy:
+        metadata.update(source_width=source["width"], source_height=source["height"])
     metadata["length"] = len(encoded)
     header = json.dumps({"ok": True, "png": metadata}, separators=(",", ":")).encode("ascii")
     return struct.pack(">I", len(header)) + header + encoded
@@ -829,8 +848,12 @@ def _png_result(data, policy, check=None):
             raise ImageProbeError("protocol")
         return _result(data[4:], policy)
     info = header.get("png")
+    resized = "png_width" in policy
+    expected_fields = {"width", "height", "frames", "pixels", "length"}
+    if resized:
+        expected_fields |= {"source_width", "source_height"}
     if (set(header) != {"ok", "png"} or type(info) is not dict
-            or set(info) != {"width", "height", "frames", "pixels", "length"}
+            or set(info) != expected_fields
             or any(type(v) is not int for v in info.values())
             or not 0 < min(info["width"], info["height"]) <= max(info["width"], info["height"]) <= policy["max_side"]
             or info["width"] * info["height"] > policy["max_pixels"]
@@ -839,6 +862,16 @@ def _png_result(data, policy, check=None):
             or not 0 < info["length"] <= policy["png_bytes"]
             or info["length"] != len(data) - 4 - length):
         raise ImageProbeError("protocol")
+    if resized:
+        source_width, source_height = info["source_width"], info["source_height"]
+        output_width = min(source_width, policy["png_width"])
+        output_height = max(1, (source_height * output_width + source_width // 2) // source_width)
+        if (not 0 < min(source_width, source_height)
+                <= max(source_width, source_height) <= policy["max_side"]
+                or source_width * source_height > policy["max_pixels"]
+                or info["width"] != output_width or info["height"] != output_height
+                or max(source_width * source_height, info["frames"]) > info["pixels"]):
+            raise ImageProbeError("protocol")
     png = data[4 + length:]
     if not png.startswith(b"\x89PNG\r\n\x1a\n"):
         raise ImageProbeError("protocol")
@@ -998,13 +1031,16 @@ def metadata_image(data: bytes, *, max_bytes=32 * 1024 * 1024, max_pixels=50_000
 
 def png_image(data: bytes, *, max_bytes=20 * 1024 * 1024, max_pixels=50_000_000,
               max_side=32768, max_frames=256, max_total_pixels=200_000_000,
-              png_bytes=MAX_UPLOAD_PNG_BYTES, allowed_formats=None, timeout=10.0, check=None) -> bytes:
-    """Convert upload-only formats inside the owned Job without resizing."""
+              png_bytes=MAX_UPLOAD_PNG_BYTES, png_width=None, allowed_formats=None,
+              timeout=10.0, check=None) -> bytes:
+    """Convert to metadata-free PNG, optionally bounding output width in the worker."""
     if type(data) is not bytes or not data:
         raise ImageProbeError("size")
     request = {"length": len(data), "max_bytes": max_bytes,
         "max_pixels": max_pixels, "max_side": max_side, "max_frames": max_frames,
         "max_total_pixels": max_total_pixels, "operation": "png", "png_bytes": png_bytes}
+    if png_width is not None:
+        request["png_width"] = png_width
     if allowed_formats is not None:
         request["allowed_formats"] = list(allowed_formats) if type(allowed_formats) in (list, tuple) else allowed_formats
     policy = _request_policy(request)
