@@ -280,9 +280,14 @@ class ShoppingPage(BasePage):
             detail = shopping_mod.parse_taobao_item_url(url, cookie, log=self._log)
             base = get_export_dir() / "淘宝商品"
             shopping_mod.download_item_images(detail, base, log=self._log)
-            shopping_mod.export_item_xlsx(
-                detail, shopping_mod.default_item_xlsx_path(detail, base))
-            return detail
+            try:
+                shopping_mod.export_item_xlsx(
+                    detail, shopping_mod.default_item_xlsx_path(detail, base))
+            except Exception:
+                # Excel is an optional side effect; keep a successfully parsed
+                # detail available even when image snapshot validation rejects export.
+                return detail, False
+            return detail, True
 
         def done(detail, err):
             self.parse_btn.setEnabled(True)
@@ -290,17 +295,23 @@ class ShoppingPage(BasePage):
             if err:
                 self._show_parse_error(err)
                 return
+            detail, excel_exported = detail
             self._detail = detail
             self._products = []
             self._shop = None
             self._detail_cache[detail.item_id] = detail
             self._fill_table_item(detail)
             self._show_detail(detail)
-            imgs = (f"主图 {len(detail.local_main) or len(detail.main_images)}"
-                    f" / 规格 {len(detail.local_sku)}"
-                    f" / 详情 {len(detail.local_desc) or len(detail.desc_images)}")
-            self.status_label.setText(
-                f"{detail.title[:40]}｜图片已下载（{imgs}），Excel 已连带导出到商品目录")
+            if excel_exported:
+                imgs = (f"主图 {len(detail.local_main) or len(detail.main_images)}"
+                        f" / 规格 {len(detail.local_sku)}"
+                        f" / 详情 {len(detail.local_desc) or len(detail.desc_images)}")
+                self.status_label.setText(
+                    f"{detail.title[:40]}｜图片已下载（{imgs}），Excel 已连带导出到商品目录")
+            else:
+                self.status_label.setText(
+                    f"{detail.title[:40]}｜商品详情已解析；Excel 导出失败，"
+                    "可用右侧“导出单商品 Excel”重试")
             self.export_btn.setEnabled(False)
 
         run_bg(work, done)
