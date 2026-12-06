@@ -196,7 +196,15 @@ def validate_payload(doc_key: str, tab_id: str, payload: dict, *,
                     if name in field_map and field_map[name] is not field:
                         raise ProtectionError("数据防护已阻止写入：字段标识重复，请重新刷新")
                     field_map[name] = field
-    required = rules["required_official" if tab_id == "ss_h2uh2s" else "required_live"]
+    # 必填规则只对各自的表生效；按界面选中的其它表写入时不再套用这两张表的
+    # 必填列（否则会因「必填字段不存在」被误拦）。字段合法性仍由各自的
+    # make_song_plan / make_candidate_plan 与下方字段、类型校验保证。
+    if tab_id == "ss_h2uh2s":
+        required = rules["required_official"]
+    elif tab_id == "ss_1xgstm":
+        required = rules["required_live"]
+    else:
+        required = ()
     for operation, block in payload.items():
         if not isinstance(block, dict):
             raise ProtectionError("数据防护已阻止写入：行数据格式无效")

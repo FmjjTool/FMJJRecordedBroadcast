@@ -886,8 +886,7 @@ class TcDocBridgePanel(QWidget):
         self.upload_btn = QPushButton("选择记录并上传…")
         self.upload_btn.setProperty("variant", "primary")
         self.upload_btn.setToolTip(
-            "选择官方动态或直播记录，准备本次附件并确认上传；"
-            "其它目标仅供本地预览与复制。")
+            "按上方选中的表准备本次附件并确认上传；上传前会走同步前刷新/校对。")
         self.upload_btn.setEnabled(False)
         self.upload_btn.clicked.connect(self._open_upload)
         row2.addStretch(1)
@@ -947,7 +946,7 @@ class TcDocBridgePanel(QWidget):
         # 「场馆地址」是 type 22 地理位置字段，OpenAPI 实测写不进去（含真实腾讯地图
         # POI 也 ret=22037），地址只写文本列「场馆地址（文本）」。这里给一句固定说明。
         self.address_hint = QLabel(
-            "此表仅供本地预览与复制；场馆地址使用「场馆地址（文本）」列。")
+            "候选行请人工核对后再上传；场馆地址使用「场馆地址（文本）」列。")
         self.address_hint.setProperty("role", "caption")
         self.address_hint.setStyleSheet("color: #888;")
         self.address_hint.setWordWrap(True)
@@ -1416,12 +1415,12 @@ class TcDocBridgePanel(QWidget):
         self.copy_images_btn.setEnabled(False)
         self.copy_row_btn.setEnabled(False)
         self.account_btn.setText("全部")
-        self._set_summary("完整歌曲：输入歌名，五平台 + B站检索后生成按表头对齐的录入行（不读写腾讯表格）")
+        self._set_summary("完整歌曲：输入歌名，五平台 + B站检索后生成按表头对齐的录入行；可复制或上传")
         self.status.setText(
             "输入歌曲名后点「多平台检索」：生成一行与完整歌曲表头完全一致的数据，"
             "QQ音乐 / 网易云音乐 / 酷狗音乐 / 酷我音乐 / 5sing 链接分别填入对应列；"
             "B站没有歌曲实体，按「歌名 + 时长 + 演唱者」搜索匹配，三项都对上才自动填 "
-            "B站链接，其余候选在右侧下拉里就地选。复制后从表格第一列粘贴。")
+            "B站链接，其余候选在右侧下拉里就地选；生成行可复制或上传。")
 
     def _search_song(self, *_args) -> None:
         if self._closed or not self._songs_mode or not self.song_search_btn.isEnabled():
@@ -1527,7 +1526,9 @@ class TcDocBridgePanel(QWidget):
         self._show_table()
         self._fill_bili_combo(bili or {}, row)
         self.compare_btn.setEnabled(False)
-        self.upload_btn.setEnabled(False)
+        # 检索行与批量/单行上传共用同一条写回链路；此前被强制禁用，
+        # 只能复制粘贴，等于完整歌曲的录入入口丢失。
+        self.upload_btn.setEnabled(self._upload_target_ok())
         self.copy_action.setEnabled(True)
         self.copy_row_btn.setEnabled(True)
         self.copy_images_btn.setEnabled(bool(row.get("_images")))
@@ -1557,7 +1558,7 @@ class TcDocBridgePanel(QWidget):
             f"链接 {links}/5 已填入对应列，"
             f"{bili_note}；平台匹配 {len(present)}/5，{duration_note}，{date_note}"
             + (f"；缺 {'、'.join(missing)}" if missing else "；五平台链接齐全")
-            + "。复制后从表格第一列粘贴。")
+            + "。可整行复制，也可用「选择记录并上传…」或右键单行上传。")
 
         lines = []
         for key, label in bridge.SONG_PLATFORM_ORDER:
@@ -1726,7 +1727,7 @@ class TcDocBridgePanel(QWidget):
             self.status.setText("免校对模式保存失败，请重试")
 
     def _upload_target_ok(self) -> bool:
-        """仅官方动态与直播记录可写，历史表保留只读。"""
+        """写入范围按界面当前选中的表判定（文档限定封茗囧菌数据汇总库）。"""
         target = self.target_combo.currentData()
         if not target:
             return False
@@ -1830,7 +1831,8 @@ class TcDocBridgePanel(QWidget):
         if not self._upload_target_ok():
             QMessageBox.warning(
                 self, "范围限制",
-                "只允许上传到《封茗囧菌数据汇总库》的「官方动态」「直播记录」「周边图鉴」。")
+                "只允许上传到《封茗囧菌数据汇总库》中当前选中的表；"
+                "请先在上方表格下拉里选好目标表。")
             return
         rows = list((self._result or {}).get("rows") or []) + list(
             (self._result or {}).get("existing") or [])
@@ -3191,14 +3193,14 @@ class TcDocBridgePanel(QWidget):
         if result["rows"]:
             if profile == "songs":
                 self.status.setText(
-                    f"共 {len(result['rows'])} 首待同步歌曲（按歌曲名称比对；列顺序与完整歌曲表头一致，"
-                    "整行复制后从表格第一列粘贴）；此目标仅供本地预览与复制。")
+                    f"共 {len(result['rows'])} 首待同步歌曲（按歌曲名称比对；列顺序与完整歌曲表头一致）；"
+                    "可整行复制，也可用「选择记录并上传…」或右键单行上传。")
             elif profile in ("events", "merch"):
                 source_label = {"ticket": "票务解析", "shop": "购物解析"}.get(
                     stats.get("source"), "本地动态")
                 self.status.setText(
-                    f"共 {len(result['rows'])} 行候选：由{source_label}自动识别，"
-                    "请人工核对；此目标仅供本地预览与复制。")
+                    f"共 {len(result['rows'])} 行候选：由{source_label}自动识别，请人工核对；"
+                    "可复制，也可用「选择记录并上传…」或右键单行上传。")
             else:
                 self.status.setText(
                     f"共 {len(result['rows'])} 行待同步（不含表头；"
@@ -3207,7 +3209,7 @@ class TcDocBridgePanel(QWidget):
                     "缺图会在上传时尝试在线补图，补不到则留空。")
         else:
             if profile in ("events", "merch"):
-                hint = "本地没有新的候选；此目标仅供预览与复制。"
+                hint = "本地没有新的候选；如需录入可用「手动录入」加入待复制行。"
             else:
                 hint = ("当前本地快照中已有 {synced} 首歌曲。"
                         if profile == "songs" else
@@ -3586,7 +3588,9 @@ class TcDocBridgePanel(QWidget):
         act_upload = None
         # 直播记录走独立的 payload 预演链路（列结构与官方动态不同），这里开放
         # 官方动态、完整歌曲与两张候选表（线下活动 / 周边图鉴）的单行上传。
-        if profile in ("posts", "lives", "merch") and self._upload_target_ok():
+        # songs_row 是歌曲检索生成的单行结果，与 songs 一并放行。
+        if (profile in ("posts", "lives", "songs", "songs_row", "events", "merch")
+                and self._upload_target_ok()):
             menu.addSeparator()
             act_upload = menu.addAction("上传这一行…")
             act_upload.setEnabled(not self._busy and not self._uploading)
@@ -3614,7 +3618,8 @@ class TcDocBridgePanel(QWidget):
         if self._closed or self._busy or self._uploading:
             return
         target = self.target_combo.currentData()
-        if not target or str(target.get("profile") or "") not in ("posts", "lives", "merch"):
+        if not target or str(target.get("profile") or "") not in (
+                "posts", "lives", "songs", "events", "merch"):
             return
         if isinstance(row_index, dict):
             row = copy.deepcopy(row_index)
@@ -3629,7 +3634,8 @@ class TcDocBridgePanel(QWidget):
         if not self._upload_target_ok():
             QMessageBox.warning(
                 self, "范围限制",
-                "只允许上传到《封茗囧菌数据汇总库》的「官方动态」「直播记录」两表。")
+                "只允许上传到《封茗囧菌数据汇总库》中当前选中的表；"
+                "请先在上方表格下拉里选好目标表。")
             return
         from toolbox import sync_refresh
         allowed, why = sync_refresh.upload_allowed()

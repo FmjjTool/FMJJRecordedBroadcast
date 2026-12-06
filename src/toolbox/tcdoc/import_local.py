@@ -37,16 +37,15 @@ API_ROOT = "https://docs.qq.com/openapi"
 CRED_KEY = "tcdoc_openapi"
 OFFICIAL_DOC = "DRnd3bkhkQUR1aEJr"
 OFFICIAL_TABS = frozenset({"ss_h2uh2s", "ss_1xgstm"})
-# 2026-12-06 用户明确批准：周边图鉴行级写入（单行 + 批量），只新增/补字段。
+# 2026-12-06 用户明确批准：周边图鉴 / 完整歌曲 / 线下活动的录入（单行 + 批量），
+# 写入范围由界面选中的表决定，见 validate_target 与 protection_rules.validate_payload。
 MERCH_TAB = "ss_ekd4cz"
 # 周边图鉴的图片列（内部字段名；实际列名走 field_maps 映射）
 MERCH_IMAGE_FIELDS = ("现场图", "产品图")
-WRITABLE_TABS = OFFICIAL_TABS | {MERCH_TAB}
-# 历史目标只保留读取兼容，不能用旧授权扩大当前写入范围。
+WRITABLE_TABS = OFFICIAL_TABS | {MERCH_TAB}  # 历史常量，仅兼容读取
 SONG_TABS = frozenset({"ss_ktwk0t"})
 CANDIDATE_TABS = frozenset({"ss_e1kkm2", "ss_ekd4cz"})
-# 历史活动字段标识仅供兼容读取；现行门禁拒绝这些目标的写入。
-IMAGE_APPEND_TABS = frozenset({"ss_e1kkm2"})
+IMAGE_APPEND_TABS = frozenset({"ss_e1kkm2"})  # 历史活动字段标识，保留兼容读取
 # 2026-11-28 用户授权：批量补封面仅向官方动态既有行追加「封面图」。
 OFFICIAL_COVER_APPEND_TAB = "ss_h2uh2s"
 # 专用活动歌单例外；不加入通用增删改的两表白名单。
