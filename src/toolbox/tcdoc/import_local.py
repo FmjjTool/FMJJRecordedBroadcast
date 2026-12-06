@@ -37,6 +37,9 @@ API_ROOT = "https://docs.qq.com/openapi"
 CRED_KEY = "tcdoc_openapi"
 OFFICIAL_DOC = "DRnd3bkhkQUR1aEJr"
 OFFICIAL_TABS = frozenset({"ss_h2uh2s", "ss_1xgstm"})
+# 2026-12-06 用户明确批准：周边图鉴行级写入（单行 + 批量），只新增/补字段。
+MERCH_TAB = "ss_ekd4cz"
+WRITABLE_TABS = OFFICIAL_TABS | {MERCH_TAB}
 # 历史目标只保留读取兼容，不能用旧授权扩大当前写入范围。
 SONG_TABS = frozenset({"ss_ktwk0t"})
 CANDIDATE_TABS = frozenset({"ss_e1kkm2", "ss_ekd4cz"})
@@ -72,10 +75,11 @@ class UnknownWriteResult(ImportErrorDetail):
 
 
 def validate_target(doc_key: str, tab_id: str, allow_test: bool = False) -> None:
-    """所有写入只允许现行两表；allow_test 仅保留旧调用签名。"""
-    if doc_key == OFFICIAL_DOC and tab_id in OFFICIAL_TABS:
+    """所有写入只允许获批的表；allow_test 仅保留旧调用签名。"""
+    if doc_key == OFFICIAL_DOC and tab_id in WRITABLE_TABS:
         return
-    raise ImportErrorDetail("禁止写入此目标；仅允许封茗囧菌数据汇总库的官方动态与直播记录")
+    raise ImportErrorDetail(
+        "禁止写入此目标；仅允许封茗囧菌数据汇总库的官方动态、直播记录与周边图鉴")
 
 
 def validate_read_target(doc_key: str, tab_id: str, allow_test: bool = False) -> None:

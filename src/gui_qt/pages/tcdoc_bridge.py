@@ -1284,7 +1284,7 @@ class TcDocBridgePanel(QWidget):
         songs = profile == "songs"
         lives = profile == "lives"
         fragments = profile == "fragments"
-        readonly = profile in ("events", "merch", "lives", "fragments")
+        readonly = profile in ("events", "lives", "fragments")
         self.manual_action.setVisible(bool(target) and not fragments)
         self.field_map_action.setVisible(bool(target) and not fragments)
         writable = self._upload_target_ok()
@@ -1830,7 +1830,7 @@ class TcDocBridgePanel(QWidget):
         if not self._upload_target_ok():
             QMessageBox.warning(
                 self, "范围限制",
-                "只允许上传到《封茗囧菌数据汇总库》的「官方动态」「直播记录」两表。")
+                "只允许上传到《封茗囧菌数据汇总库》的「官方动态」「直播记录」「周边图鉴」。")
             return
         rows = list((self._result or {}).get("rows") or []) + list(
             (self._result or {}).get("existing") or [])
@@ -3586,7 +3586,7 @@ class TcDocBridgePanel(QWidget):
         act_upload = None
         # 直播记录走独立的 payload 预演链路（列结构与官方动态不同），这里开放
         # 官方动态、完整歌曲与两张候选表（线下活动 / 周边图鉴）的单行上传。
-        if profile in ("posts", "lives") and self._upload_target_ok():
+        if profile in ("posts", "lives", "merch") and self._upload_target_ok():
             menu.addSeparator()
             act_upload = menu.addAction("上传这一行…")
             act_upload.setEnabled(not self._busy and not self._uploading)
@@ -3614,7 +3614,7 @@ class TcDocBridgePanel(QWidget):
         if self._closed or self._busy or self._uploading:
             return
         target = self.target_combo.currentData()
-        if not target or str(target.get("profile") or "") not in ("posts", "lives"):
+        if not target or str(target.get("profile") or "") not in ("posts", "lives", "merch"):
             return
         if isinstance(row_index, dict):
             row = copy.deepcopy(row_index)
