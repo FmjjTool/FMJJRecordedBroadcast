@@ -1134,9 +1134,11 @@ def _shopping_candidates(days) -> list:
         local = data.get("本地图片")
         folder = local if isinstance(local, dict) else {}
         # 详情图同样是该商品的有效图片（购物条目常见只有详情图），一并纳入。
-        images = _local_images(folder, ("主图", "规格图", "详情图"), limit=10)
+        # 实测旁车键名：主图 / 规格图 / 图文详情（不是「详情图」）。
+        images = _local_images(folder, ("主图", "规格图", "图文详情", "详情图"), limit=10)
         if not images:
-            images = _local_images(data, ("本地主图", "本地规格图", "本地详情图"), limit=10)
+            images = _local_images(
+                data, ("本地主图", "本地规格图", "本地图文详情", "本地详情图"), limit=10)
         site_images = _local_images(folder, ("现场图",), limit=10)
         rows.append({
             "name": name,

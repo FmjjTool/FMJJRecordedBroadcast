@@ -1176,9 +1176,11 @@ def merch_records_from_rows(rows: list[dict]) -> list[dict]:
         if not paths:
             raw = row.get("_raw") if isinstance(row.get("_raw"), dict) else {}
             folder = raw.get("本地图片") if isinstance(raw.get("本地图片"), dict) else {}
-            paths = (bridge._local_images(folder, ("主图", "规格图", "详情图"), limit=10)
+            paths = (bridge._local_images(
+                         folder, ("主图", "规格图", "图文详情", "详情图"), limit=10)
                      or bridge._local_images(
-                         raw, ("本地主图", "本地规格图", "本地详情图"), limit=10))
+                         raw, ("本地主图", "本地规格图", "本地图文详情", "本地详情图"),
+                         limit=10))
             if not site:
                 site = bridge._local_images(folder, ("现场图",), limit=10)
         record["_image_paths"] = paths
