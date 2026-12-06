@@ -217,14 +217,14 @@ def reader(source, doc_key, *, view=None, path=None, legacy_unbound=False):
     elif legacy_unbound:
         target = owner._output_path(path if path is not None else owner.db_path())
         target = storage_guard.checked_sqlite_path(target)
-        for suffix in ("-wal", "-journal"):
-            side = target.with_name(target.name + suffix)
-            if side.exists() and side.stat().st_size:
-                raise _error()
+        # 采集写入期间 WAL 会有内容；本机只读必须能读到写入中的一致快照，
+        # 因此不再因非空 -wal/-journal 直接拒绝，改用普通只读连接（能读 WAL）。
+        if target.with_name(target.name + "-journal").exists():
+            raise _error()
         if not target.exists():
             yield None
             return
-        uri = target.as_uri() + "?mode=ro&immutable=1"
+        uri = target.as_uri() + "?mode=ro"
         check = storage_guard.check_active
     else:
         raise _error()
