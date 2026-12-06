@@ -35,7 +35,7 @@ description: "项目 /短语与 skill 要点查询。只按现行原文生成简
 | `/出图` | [ui-visual-spec/references/generated-images.md](../ui-visual-spec/references/generated-images.md) | 程序输出图，非 AI 图像生成 |
 | `/视觉` | [ui-visual-spec/references/screen-visual.md](../ui-visual-spec/references/screen-visual.md) | 主题 / 排版 / 布局 / 组件 |
 | `/交互` | [ui-visual-spec/references/interaction.md](../ui-visual-spec/references/interaction.md) | 弹窗 / 表格 / 四态 / 表单 / 文案 |
-| `/腾讯文档` | [tcdoc-sync-scope/SKILL.md](../tcdoc-sync-scope/SKILL.md) | 现行两表白名单与写入门禁 |
+| `/腾讯文档` | [tcdoc-sync-scope/SKILL.md](../tcdoc-sync-scope/SKILL.md) | 现行「选中表」录入范围与写入门禁 |
 | `/总结文章` | [fengming-livestream-summary/SKILL.md](../fengming-livestream-summary/SKILL.md) | 文件门槛、全文纠错与固定模板 |
 | `/直播总结` | [fengming-livestream-summary/SKILL.md](../fengming-livestream-summary/SKILL.md) | 直播输入与领域规范 |
 | `/更新发布` | [summarize-update/SKILL.md](../summarize-update/SKILL.md) | 总结 / 推送 / 完整发布动作区分 |
