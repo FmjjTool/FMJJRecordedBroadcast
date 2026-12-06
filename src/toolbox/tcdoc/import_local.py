@@ -39,6 +39,8 @@ OFFICIAL_DOC = "DRnd3bkhkQUR1aEJr"
 OFFICIAL_TABS = frozenset({"ss_h2uh2s", "ss_1xgstm"})
 # 2026-12-06 用户明确批准：周边图鉴行级写入（单行 + 批量），只新增/补字段。
 MERCH_TAB = "ss_ekd4cz"
+# 周边图鉴的图片列（内部字段名；实际列名走 field_maps 映射）
+MERCH_IMAGE_FIELDS = ("现场图", "产品图")
 WRITABLE_TABS = OFFICIAL_TABS | {MERCH_TAB}
 # 历史目标只保留读取兼容，不能用旧授权扩大当前写入范围。
 SONG_TABS = frozenset({"ss_ktwk0t"})
@@ -470,8 +472,16 @@ class LocalImportClient:
         official_cover = (self.doc_key == OFFICIAL_DOC
                           and self.tab_id == OFFICIAL_COVER_APPEND_TAB
                           and field_title == official_cover_title)
-        if not official_cover:
-            raise ImportErrorDetail("图片追加仅允许官方动态的「封面图」字段")
+        # 2026-12-06 用户批准：周边图鉴按列追加「现场图」「产品图」，只追加不覆盖。
+        merch_columns = tuple(
+            field_maps.target(self.doc_key, self.tab_id, name)
+            for name in MERCH_IMAGE_FIELDS)
+        merch_image = (self.doc_key == OFFICIAL_DOC
+                       and self.tab_id == MERCH_TAB
+                       and field_title in {name for name in merch_columns if name})
+        if not (official_cover or merch_image):
+            raise ImportErrorDetail(
+                "图片追加仅允许官方动态的「封面图」或周边图鉴的「现场图 / 产品图」")
         if not str(record_id or "").strip():
             raise ImportErrorDetail("追加图片缺少目标行 recordID")
         if not entries or not all(

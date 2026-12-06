@@ -1162,10 +1162,13 @@ def merch_records_from_rows(rows: list[dict]) -> list[dict]:
         name = str(columns.get("周边名称") or "").strip()
         if not name:
             continue
-        records.append(_candidate_record(
+        record = _candidate_record(
             columns, merch_key(columns), name,
             str(columns.get("来源渠道") or ""), "周边图鉴",
-            str(columns.get("首发日期") or ""), raw=row.get("_raw")))
+            str(columns.get("首发日期") or ""), raw=row.get("_raw"))
+        # 图片按本地标记原样携带（现场图/产品图各自一组），由上传编排按列追加。
+        record["_images"] = list(row.get("_images") or [])
+        records.append(record)
     return records
 
 
