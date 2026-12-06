@@ -421,6 +421,27 @@ def _run_scheduled() -> int:
                    if (d.get("kind") or "").lower() in tables.SYNC_KINDS]
                   if "tables" in actions else [])
     failed = False
+    # 本机库模式（桌面默认）：指标 / 修订 / 成员直接写本机旧库，不走账户
+    # 采样与代次发布；否则生产主体契约为空会让每次定时任务固定失败。
+    try:
+        from . import metrics_reader
+        local_history = bool(history_docs) and metrics_reader.local_metrics_enabled()
+    except Exception:  # noqa: BLE001 - 导入/配置异常按账户路径处理
+        local_history = False
+    if local_history:
+        try:
+            from . import metrics_reader
+            with http_api.job_identity_scope():
+                results, notes = metrics_reader._capture_local(
+                    [dict(doc) for doc in history_docs], None, None, include_history=True)
+            ok_count = sum(1 for item in results if item.get("ok"))
+            log(f"定时采集（本机库）：历史 {len(history_docs)} 篇，成功 {ok_count} 篇")
+            for note in notes[:4]:
+                log(f"定时采集备注：{note}")
+        except Exception as exc:  # noqa: BLE001 - 失败如实记录，不阻塞表格任务
+            log(f"定时采集失败：{str(exc)[:80]}")
+            failed = True
+        history_docs = []
     known = _identity_call(_known_revs, table_docs) if table_docs else {}
 
     tasks: list[tuple[str, dict]] = []
@@ -430,8 +451,9 @@ def _run_scheduled() -> int:
         if i < len(table_docs):
             tasks.append(("table", table_docs[i]))
 
-    log(f"定时任务开始：历史 {len(history_docs)} 篇，表格 {len(table_docs)} 篇，"
-        f"并发 {PARALLEL_WORKERS}（纯 HTTP）")
+    log(f"定时任务开始：表格 {len(table_docs)} 篇，"
+        f"并发 {PARALLEL_WORKERS}（纯 HTTP）"
+        + ("；历史已在上面按本机库完成" if not history_docs and local_history else ""))
     history_results: list[dict] = []
     table_results: list[dict] = []
     with http_api.job_identity_scope() as scope, ThreadPoolExecutor(
