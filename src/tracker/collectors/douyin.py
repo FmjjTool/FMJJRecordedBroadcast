@@ -479,14 +479,19 @@ def _http_collect(sec_uid=None, cookie: str = "") -> dict:
         from platforms.douyin_posts_http import PostsSession
 
         with PostsSession(cookie, user_agent=UA_PC, signer=_douyin_abogus) as session:
-            initial_identity = session.self_identity() if cookie else None
+            # 登录态只在采集前做一次服务端确认。原实现是
+            # self_identity -> profile -> self_identity，每次请求都要单独跑一遍
+            # Node a_bogus 签名 + TLS 握手 + 响应解析，是 HTTP 路径最重的固定开销。
+            # 采集后那次全量身份复核改由 _sync_collect._attempt() 返回后的
+            # _identity_matches() 比对 cookie 继续拦截（零网络请求）；profile
+            # 响应本身仍由 _record_from_user 校验 sec_uid 与目标账号一致。
+            # 浏览器兜底链路不变：此处任何异常依旧会退到 _playwright_collect。
+            if cookie:
+                session.self_identity()
             data = session.profile(sec_uid)
             if type(data.get("status_code")) is not int or data["status_code"] != 0:
                 raise ResponseValidationError("profile API status is invalid")
-            record = _record_from_user(data.get("user"), sec_uid)
-            if cookie and session.self_identity() != initial_identity:
-                raise ResponseValidationError("profile login identity changed")
-            return record
+            return _record_from_user(data.get("user"), sec_uid)
     except ResponseValidationError:
         return {"platform": "douyin", "error": "抖音资料接口响应无效，请稍后重试"}
     except Exception:
