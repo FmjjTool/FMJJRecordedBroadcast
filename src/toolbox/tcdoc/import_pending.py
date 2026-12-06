@@ -1830,6 +1830,20 @@ def _event_live_index(rows: list[dict], doc_key="", tab_id="") -> dict:
 
 
 
+
+def _merch_image_log(text: str) -> None:
+    """周边图片写入的固定诊断行（只记列名/类型/计数，不记路径与内容）。"""
+    try:
+        base = ROOT / "download" / "腾讯文档数据" / "调试"
+        base.mkdir(parents=True, exist_ok=True)
+        target = base / "周边图片.log"
+        if target.exists() and target.stat().st_size > 256 * 1024:
+            target.write_text("", encoding="utf-8")
+        with open(target, "a", encoding="utf-8") as sink:
+            sink.write("%s %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), text))
+    except Exception:  # noqa: BLE001 - 诊断不得影响上传
+        pass
+
 def _merch_image_groups(record: dict) -> dict:
     """周边本地图片 → 按列标记分组（内部列名，写入前再映射到实际列）。
 
@@ -2067,9 +2081,15 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
                 # 周边图鉴：新增行时把本地图片按列一起写入（只在该列为空时整列写）。
                 merch_tickets = {}
                 if profile == "merch" and not record.get("_existing"):
-                    for internal, group in _merch_image_groups(record).items():
+                    groups = _merch_image_groups(record)
+                    _merch_image_log("行=%s 本地分组=%s" % (
+                        record.get("key"), {k: len(v) for k, v in groups.items()}))
+                    for internal, group in groups.items():
                         column = field_maps.target(doc_key, tab_id, internal)
+                        _merch_image_log("列映射 %s -> %r 类型=%r" % (
+                            internal, column, kinds.get(column) if column else None))
                         if not column or kinds.get(column) != 5:
+                            _merch_image_log("跳过 %s：无映射或不是图片列" % internal)
                             continue
                         uploaded, failed = [], 0
                         for order, image in enumerate(group):
@@ -2089,6 +2109,7 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
                                       "name": image.path.name, "kind": "merch"})
                             except ImportErrorDetail:
                                 failed += 1
+                        _merch_image_log("上传 %s：成功 %d 失败 %d" % (column, len(uploaded), failed))
                         if failed:
                             receipt["comment_image_failures"] += failed
                 # 配置成「不写图片列」时不传图，免得白传一轮
