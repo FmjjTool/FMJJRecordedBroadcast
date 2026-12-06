@@ -26,6 +26,7 @@ MAX_DEPTH = 48
 MAX_TEXT_BYTES = 64 * 1024 * 1024
 MAX_CELL_BYTES = 256 * 1024
 MAX_OPERATIONS = 2_000_000
+STEP_CHECK_INTERVAL = 256
 MAX_SETTINGS_BYTES = 32 * 1024 * 1024
 MAX_INDEX_ENTRIES = 20_000
 MAX_DESCRIPTORS = 2000
@@ -641,12 +642,22 @@ class _LocalOperation:
                 raise
 
     def step(self):
+        # 逐行计步不做完整身份核对：33k 行的表格快照会把它放大成数秒。
+        # 计数/封条/时限每次仍检查，身份核对改为每 STEP_CHECK_INTERVAL 步一次，
+        # 另外所有显式 check()（操作边界、批次、结果校验）仍是完整核对。
         with self._lock:
-            self.check()
-            object.__setattr__(self, "_steps", self._steps + 1)
-            if self._steps > MAX_OPERATIONS:
+            if self._seal is not _SEAL or self._failed:
+                _reject("resources")
+            if time.monotonic() >= self._deadline:
+                self.fail()
+                _reject("timeout")
+            steps = self._steps + 1
+            object.__setattr__(self, "_steps", steps)
+            if steps > MAX_OPERATIONS:
                 self.fail()
                 _reject("resources")
+        if not steps % STEP_CHECK_INTERVAL and self._check is not None:
+            self.check()
 
     def charge(self, size):
         with self._lock:

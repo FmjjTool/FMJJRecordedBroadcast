@@ -345,8 +345,9 @@ def _snapshot(conn, doc_key, has_images, has_capture):
     sheets, by_tab, changes, image_counts, nodes = [], {}, [], {}, [0]
     digest = hashlib.sha256()
     def feed(table, row):
+        # 逐块身份核对会把 33k 行放大成数秒；_records 的逐行 step 已按
+        # STEP_CHECK_INTERVAL 批次核对，操作边界与结果校验仍是完整核对。
         for chunk in json.JSONEncoder(ensure_ascii=True, allow_nan=False, separators=(',', ':')).iterencode([table, *row]):
-            _local().active_operation().check()
             digest.update(chunk.encode('ascii'))
         digest.update(b'\n')
     feed('selected', (doc_key,))
