@@ -22,6 +22,10 @@ MEMBER_LIMIT = 5000
 MAX_TEXT = 64 * 1024
 _GENERATION = re.compile(r"[0-9a-f]{32}\Z")
 _SOURCES = frozenset(("revisions", "members"))
+_MODES = frozenset(("account-generation", "legacy-unbound"))
+_META_FIELDS = frozenset((
+    "title", "login_user", "complete", "fetched_at", "pages", "versions", "total",
+    "authors", "last_ts_ms", "last_ts", "records", "unique", "roles"))
 
 
 class HistoryReadError(ValueError):
@@ -59,13 +63,16 @@ def validate_result(source, doc_key, limit, offset, expected_generation, result)
             "sequence", "storage_mode"}
     if (type(result) is not dict or set(result) != keys
             or result["doc_key"] != doc_key or result["source"] != source
-            or result["storage_mode"] != "account-generation"
+            or result["storage_mode"] not in _MODES
             or type(result["rows"]) is not list or not _counter(result["total"])
             or type(result["meta"]) is not dict or not _counter(result["sequence"])
             or len(result["rows"]) != min(limit, max(0, result["total"] - offset))):
         raise _invalid()
+    mode = result["storage_mode"]
     generation = result["generation"]
     if generation == "":
+        if mode != "account-generation":
+            raise _invalid()
         if (result["sequence"] != 0 or result["total"] or result["rows"]
                 or result["meta"] or expected_generation):
             raise _invalid()
@@ -80,7 +87,7 @@ def validate_result(source, doc_key, limit, offset, expected_generation, result)
              if source == "revisions" else {"records", "unique", "roles"})
     if (not set(meta).issubset(common | extra)
             or meta.get("generation") != generation
-            or meta.get("storage_mode") != "account-generation"):
+            or meta.get("storage_mode") != mode):
         raise _invalid()
     for name, value in meta.items():
         if name in {"pages", "versions", "total", "last_ts_ms", "records", "unique"}:
@@ -109,11 +116,77 @@ def validate_result(source, doc_key, limit, offset, expected_generation, result)
     return result
 
 
+def local_history_enabled() -> bool:
+    """桌面端默认读本机旧库：生产主体契约为空时，账户代次必须 fail closed。
+
+    这是显式数据源选择（默认开启），不是从身份异常自动回退：关闭该键后
+    仍只走账户代次，且缺少可信主体时照旧拒绝。
+    """
+    from . import config
+    try:
+        value = config.load_cfg().get("tcdoc_local_history", True)
+    except Exception:  # noqa: BLE001 - 配置不可读时按本机库处理
+        return True
+    return value is not False
+
+
+def _file_stamp(path) -> str:
+    try:
+        info = path.stat()
+    except OSError:
+        return "missing"
+    return "%d/%d/%d/%d" % (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _local_generation(path, doc_key, source) -> str:
+    """本机库读取代次：由文件戳派生 32 位十六进制，仅用于同一次会话续页。"""
+    raw = "tcdoc-legacy\0%s\0%s\0%s" % (source, doc_key, _file_stamp(path))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _local_meta(meta, generation) -> dict:
+    out = {}
+    for name, value in (meta or {}).items():
+        if name not in _META_FIELDS or value is None:
+            continue
+        if (type(value) in (str, bool) or type(value) is int and 0 <= value <= 2**63 - 1
+                or name == "authors" and type(value) is list
+                and all(type(item) is str for item in value)
+                or name == "roles" and type(value) is dict
+                and all(type(key) is str and _counter(item) for key, item in value.items())):
+            out[name] = value
+    out["generation"] = generation
+    out["storage_mode"] = "legacy-unbound"
+    return out
+
+
+def _local_read(source, doc_key, limit, offset, expected_generation):
+    from . import members, revision
+    if source == "revisions":
+        rows, total, meta = history.load_revisions(
+            doc_key, limit=limit, offset=offset, legacy_unbound=True)
+        path = revision.db_path()
+    else:
+        rows, total, meta = history.load_members(doc_key, limit=limit, legacy_unbound=True)
+        path = members.db_path()
+    generation = _local_generation(path, doc_key, source)
+    if expected_generation and generation != expected_generation:
+        raise HistoryReadError("历史存档已变化，请刷新列表后重试")
+    return {"doc_key": doc_key, "source": source, "rows": list(rows), "total": total,
+            "meta": _local_meta(meta, generation), "generation": generation,
+            "sequence": 1, "storage_mode": "legacy-unbound"}
+
+
 def _read_owned(source, doc, limit, offset=0, expected_generation="", on_status=None):
     """Only the fixed worker dispatcher calls this plain-DTO implementation."""
     _options(source, limit, offset, expected_generation)
     scope = current_scope()
     doc = history._document(doc)
+    if local_history_enabled():
+        result = _local_read(source, doc["key"], limit, offset, expected_generation)
+        scope.check()
+        return browser_step(validate_result)(source, doc["key"], limit, offset,
+                                             expected_generation, result)
     # preflight may establish a principal only through the verified production
     # contract. A fixture, IPC field or local Cookie identifier is not a proof.
     client = http_api._client()
