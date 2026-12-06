@@ -207,6 +207,12 @@ def init_db(path=None) -> Path:
     work = history_store.writer_connection(path)
     if work.initialized:
         return path
+    if history_store.local_target() is not None and Path(path).is_file():
+        # 本机旧库已存在：只读校验布局，不迁移、不重建、不改版本。
+        with _connection(path) as conn:
+            _validate_read_schema(conn, None, canonical=False)
+        work.initialized = True
+        return path
     with _connection(path) as conn:
         with guard.effect():
             guard.initialize(conn, path, _SCHEMA + guard.CAPTURE_SCHEMA, version=2,
@@ -315,6 +321,9 @@ def save(result: dict, path=None, *, expected_generation: int | None = None) -> 
            "unique": unique,
            "roles": roles, "json": None, "excel": None,
            "excel_error": ""}
+    if history_store.local_target() is not None:
+        # 本机旧库只保留 SQLite 数据；账户代次的 JSON/Excel 产物不生成。
+        return out
     target = history_store.artifact_path("members", "snapshot.json")
     _write_json_snapshot(doc_key, path, target)
     out["json"] = target

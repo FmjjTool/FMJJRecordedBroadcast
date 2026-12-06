@@ -533,6 +533,23 @@ def _cut_index(items: list[dict], known: dict[tuple[int, str], int],
 
 
 @_storage_step
+def _load_known_local(doc_key: str) -> tuple[dict[tuple[int, str], int], int]:
+    """本机旧库的增量位点：只读同一 revisions.db，不要求账户视图。"""
+    path = db_path()
+    if not Path(path).is_file():
+        return {}, 0
+    with guard.connect(path) as conn:
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"revision_rows", "revision_meta"} <= names:
+            return {}, 0
+        rows = conn.execute("SELECT rev, author_uid, ts_ms FROM revision_rows WHERE doc_key=?",
+                            (str(doc_key),)).fetchall()
+        meta = conn.execute("SELECT last_ts_ms FROM revision_meta WHERE doc_key=?",
+                            (str(doc_key),)).fetchone()
+    known = {(int(row[0]), str(row[1] or "")): int(row[2] or 0) for row in rows}
+    return known, int(meta[0] or 0) if meta else 0
+
+
 def _load_known(doc_key: str, *, view) -> tuple[dict[tuple[int, str], int], int]:
     """本地已拉取的 (修订号, 编辑人) → 时间，以及上次最近修订时间。"""
     if view is None:
@@ -568,7 +585,10 @@ def collect(doc: dict, on_status=None, max_pages: int | None = None,
     key = str(doc.get("key") or t.doc_key_of(doc.get("url")) or "")
     if type(incremental) is not bool:
         raise RevisionError("修订拉取模式无效")
-    known, last_ts = _load_known(key, view=base_view) if incremental else ({}, 0)
+    if incremental and base_view is None and history_store.local_target() is not None:
+        known, last_ts = _load_known_local(key)
+    else:
+        known, last_ts = _load_known(key, view=base_view) if incremental else ({}, 0)
     if incremental:
         _emit(on_status, f"增量拉取「{name}」：本地已有 {len(known)} 条，"
                          f"翻到上次拉取位置即停")
@@ -700,6 +720,12 @@ def init_db(path=None) -> Path:
     path = history_store.writer_path("revisions", supplied=path)
     work = history_store.writer_connection(path)
     if work.initialized:
+        return path
+    if history_store.local_target() is not None and Path(path).is_file():
+        # 本机旧库已存在：只读校验布局，不迁移、不重建、不改版本。
+        with _connection(path) as conn:
+            _validate_read_schema(conn, None, canonical=False)
+        work.initialized = True
         return path
     with _connection(path) as conn:
         with guard.effect():
@@ -875,6 +901,9 @@ def save(result: dict, path=None, *, expected_generation: int | None = None) -> 
            "versions": versions_total, "total": total, "json": None, "excel": None,
            "excel_error": "", "incremental": bool(result.get("incremental")),
            "stopped_at_page": result.get("stopped_at_page") or 0}
+    if history_store.local_target() is not None:
+        # 本机旧库只保留 SQLite 数据；账户代次的 JSON/Excel 产物不生成。
+        return out
     # Every published generation carries a matching complete DB/JSON/Excel set,
     # including an incremental network fetch that found no new rows.
     target = history_store.artifact_path("revisions", "snapshot.json")

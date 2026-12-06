@@ -32,7 +32,43 @@ PAYLOAD_BYTES = DB_BYTES + EXPORT_BYTES * 2
 # and their complete atomic-write temporaries. Publication reserves separately.
 PREPARATION_BYTES = DB_BYTES * 4 + EXPORT_BYTES * 4 + g.CONTROL_BYTES
 _ACTIVE = ContextVar("tcdoc_history_preparation", default=None)
+_LOCAL = ContextVar("tcdoc_history_local_write", default=None)
 _SEAL = object()
+
+
+def local_target():
+    """当前是否处于本机旧库写入上下文；返回 (source, doc_key, root) 或 None。"""
+    value = _LOCAL.get()
+    return value if type(value) is tuple and len(value) == 3 else None
+
+
+class _LocalWork:
+    """本机旧库写入句柄：没有账户代次，只做身份存活检查。"""
+
+    __slots__ = ("path", "initialized", "source", "doc_key")
+
+    def __init__(self, source, doc_key, path):
+        self.source, self.doc_key, self.path = source, doc_key, Path(path)
+        self.initialized = False
+
+    def check(self):
+        from . import http_api
+        scope = http_api._JOB_IDENTITY.get()
+        if scope is not None:
+            scope.check()
+
+
+@contextmanager
+def local_write(source, doc_key):
+    """显式本机写入上下文（桌面端旧布局）；不伪造主体，不写账户分区。"""
+    from . import members, revision
+    doc_key = storage_guard.validate_capture_key(doc_key)
+    root = revision.db_path() if source == "revisions" else members.db_path()
+    token = _LOCAL.set((source, doc_key, root))
+    try:
+        yield root
+    finally:
+        _LOCAL.reset(token)
 
 
 def _error():
@@ -83,11 +119,21 @@ def writer_path(source, doc_key=None, *, supplied=None):
     """Owner-only capability check; arbitrary old path arguments are refused."""
     if supplied is not None:
         raise _error()
+    local = local_target()
+    if local is not None:
+        if local[0] != source or doc_key is not None and doc_key != local[1]:
+            raise _error()
+        return local[2]
     return _workspace(source, doc_key).path / FILES[0]
 
 
 def writer_connection(path):
     """Verify an owner's internal SQLite path before opening it for writing."""
+    local = local_target()
+    if local is not None:
+        if Path(path).absolute() != Path(local[2]).absolute():
+            raise _error()
+        return _LocalWork(local[0], local[1], local[2])
     work = _workspace()
     expected = work.path / FILES[0]
     if Path(path).absolute() != expected:
@@ -97,6 +143,9 @@ def writer_connection(path):
 
 
 def configure_connection(conn):
+    if local_target() is not None:
+        conn.execute("PRAGMA busy_timeout=10000")
+        return
     work = _workspace()
     conn.set_progress_handler(lambda: _progress(work), 1000)
     conn.execute("PRAGMA page_size=4096")

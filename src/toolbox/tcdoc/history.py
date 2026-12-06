@@ -207,6 +207,37 @@ def _fetch(owner, doc, on_status, **options):
     return capture_current(source, doc, on_status=on_status, **options)
 
 
+def local_history_write_enabled() -> bool:
+    """桌面端默认把修订/成员抓到本机旧库（显式数据源选择）。"""
+    from . import config
+    try:
+        value = config.load_cfg().get("tcdoc_local_history", True)
+    except Exception:  # noqa: BLE001 - 配置不可读时按本机库处理
+        return True
+    return value is not False
+
+
+def _capture_local_owner(source, doc, on_status, incremental, before_save, validate_result):
+    """本机旧库抓取：网络采集 → 写 revisions.db / members.db，不要求账户主体。"""
+    owner = revision if source == "revisions" else members
+    scope = current_scope()
+    with history_store.local_write(source, doc["key"]):
+        owner.init_db()
+        options = {"incremental": incremental} if source == "revisions" else {}
+        result = owner.collect(dict(doc), on_status=on_status, **options)
+        if type(result) is not dict or result.get("doc_key") != doc["key"]:
+            scope.stop()
+        if validate_result is not None:
+            validate_result(result)
+        if before_save is not None:
+            before_save()
+        saved = owner.save(result)
+    if type(saved) is not dict:
+        scope.stop()
+    saved["storage_mode"] = "legacy-unbound"
+    return saved
+
+
 @browser_step
 def capture_current(source, doc, *, on_status=None, incremental=True,
                     before_save=None, validate_result=None):
@@ -214,6 +245,13 @@ def capture_current(source, doc, *, on_status=None, incremental=True,
     scope = current_scope()
     snapshot = _document(doc)
     status = browser_step(on_status) if on_status is not None else None
+    if local_history_write_enabled():
+        saved = _capture_local_owner(source, snapshot, status, incremental,
+                                     browser_step(before_save) if before_save is not None else None,
+                                     browser_step(validate_result) if validate_result is not None else None)
+        receipt = _Receipt(saved, scope)
+        check_result(receipt)
+        return receipt
     saved = history_store.capture(source, snapshot, on_status=status,
         incremental=incremental,
         before_save=browser_step(before_save) if before_save is not None else None,
