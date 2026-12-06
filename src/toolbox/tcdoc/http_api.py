@@ -138,8 +138,15 @@ class JobIdentityScope:
         raise failure(message) from None
 
     def check(self) -> None:
-        # 不在scope锁内等待管理器锁，避免与副作用租约形成反向锁序。
+        # 高频协作检查点：先做一次文件戳比对（不读内容、不解密）。凭据文件
+        # 一旦有任何写入，文件戳必然变化，此时退回下面的全量核对；真正写盘
+        # 或取账号主体的效果边界（effect/require_principal/verify_token）仍
+        # 走 identity_lease 全量复核，不依赖这个快路径。
         self._check_local()
+        if session.identity_stamp_unchanged(self._snapshot):
+            self._check_local()
+            return
+        # 不在scope锁内等待管理器锁，避免与副作用租约形成反向锁序。
         try:
             current = session.identity_snapshot()
         except session.IdentityUnavailable:
@@ -405,11 +412,12 @@ def _load_json(text: str, check=None):
     # 先以常量空间扫描，避免先创建海量对象后才发现节点/深度超限。
     depth = nodes = i = 0
     size = len(text)
-    next_check = 0
+    next_check = 0  # 每 64 KiB 一次协作检查点：单次解析开销可控，
+                    # 又不因逐段核查把身份比对放大成主要耗时。
     while i < size:
         if check is not None and i >= next_check:
             check()
-            next_check = i + 4096
+            next_check = i + 65536
         char = text[i]
         if char.isspace() or char in ":,":
             i += 1
@@ -426,7 +434,7 @@ def _load_json(text: str, check=None):
             while i < size:
                 if check is not None and i >= next_check:
                     check()
-                    next_check = i + 4096
+                    next_check = i + 65536
                 if text[i] == "\\":
                     i += 2
                 elif text[i] == '"':
@@ -446,7 +454,7 @@ def _load_json(text: str, check=None):
             while i < size and not text[i].isspace() and text[i] not in ",]}:":
                 if check is not None and i >= next_check:
                     check()
-                    next_check = i + 4096
+                    next_check = i + 65536
                 i += 1
         nodes += 1
         if nodes > MAX_JSON_NODES or level > MAX_JSON_DEPTH:

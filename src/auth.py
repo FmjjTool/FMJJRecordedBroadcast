@@ -189,6 +189,19 @@ def _file_stamp(info) -> tuple:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
 
 
+def cookie_file_stamp() -> tuple | None:
+    """轻量探针：只取凭据文件的文件戳，不读内容、不解密、不加锁。
+
+    供高频「身份是否变化」比对使用。任何变化（含删除、替换、改写）都会让
+    调用方退回全量严格核对，因此这里只做一次 lstat，不沿祖先目录做路径检查，
+    也不返回任何凭据内容。
+    """
+    try:
+        return _file_stamp(os.lstat(COOKIE_FILE))
+    except (OSError, ValueError):
+        return None
+
+
 def _check_storage_path(path: Path, missing: bool = False):
     for candidate in (path, *path.parents):
         try:

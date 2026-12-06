@@ -126,6 +126,38 @@ def export_identity_token(snapshot: IdentitySnapshot) -> dict:
     return _identity_token_wire(snapshot.token)
 
 
+def identity_stamp_unchanged(snapshot: IdentitySnapshot) -> bool:
+    """高频协作检查点的轻量比对：仅看凭据文件戳是否与快照完全一致。
+
+    只做一次 lstat，不读内容、不解密、不加锁、不解析票据。文件戳（含
+    内容 SHA-256 覆盖的 size/mtime 与文件身份）一致即视为期间没有写入；
+    任一不一致、文件消失或探针不可用时返回 False，调用方必须退回全量
+    严格核对。真正产生副作用的边界仍走 identity_lease 全量复核。
+    """
+    if type(snapshot) is not IdentitySnapshot:
+        return False
+    token = snapshot.token
+    if type(token) is not tuple or len(token) != 2:
+        return False
+    version = token[1]
+    if type(version) is not tuple or len(version) != 2:
+        return False
+    stamp = version[0]
+    if type(stamp) is not tuple or len(stamp) != 4:
+        return False
+    mod = _auth()
+    if mod is None:
+        return False
+    probe = getattr(mod, "cookie_file_stamp", None)
+    if probe is None:
+        return False
+    try:
+        current = probe()
+    except Exception:  # noqa: BLE001 - 探针失败一律退回全量
+        return False
+    return current is not None and current == stamp
+
+
 def verify_identity_token(snapshot: IdentitySnapshot, value) -> None:
     if type(snapshot) is not IdentitySnapshot:
         raise IdentityUnavailable(_LOGIN_UNAVAILABLE)
