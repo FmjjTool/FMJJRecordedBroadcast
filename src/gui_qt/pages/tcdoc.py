@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from pathlib import Path
 from threading import Event
@@ -837,6 +838,7 @@ class TcDocPage(BasePage):
         self.docs: list[dict] = []
         self._doc_rows: list[dict] = []   # 文档表格当前显示顺序（排序后与 docs 不同）
         self._busy = False
+        self._cancel_event = None
         self._ready_done = False
         self._ready_loading = False
         self._page_visible = False
@@ -1034,6 +1036,11 @@ class TcDocPage(BasePage):
         self.status_label = QLabel("")
         self.status_label.setProperty("role", "caption")
         layout.addWidget(self.status_label)
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.setToolTip("取消正在进行的采集 / 拉取（已完成的部分会保留）")
+        self.cancel_btn.setVisible(False)
+        self.cancel_btn.clicked.connect(self._cancel_current)
+        layout.addWidget(self.cancel_btn)
 
     # ==================== 界面拼装辅助 ====================
 
@@ -2736,15 +2743,23 @@ class TcDocPage(BasePage):
             self.app.toast("只有「表格 / 智能表格」类型能同步数据；文档类型请看「正文预览」",
                            "warning")
             return
+        cancel = threading.Event()
+        self._cancel_event = cancel
         self._set_busy(True, "正在更新本地表格快照……")
 
         def work():
             return tc_engine.job.sync_tables(
-                [doc], on_status=lambda s: post_to_main(self.status_label.setText, f"{s}"))
+                [doc], on_status=lambda s: post_to_main(self.status_label.setText, f"{s}"),
+                cancel=cancel.is_set)
 
         def done(results, err):
+            self._cancel_event = None
             self._set_busy(False)
             if err:
+                if cancel.is_set():
+                    self.status_label.setText("已取消同步（已完成的部分保留）")
+                    self.app.toast("已取消同步", "info")
+                    return
                 self.app.toast(f"同步失败：{err}"[:120], "error")
                 return
             self._refresh_sheet_tabs()
@@ -3146,6 +3161,15 @@ class TcDocPage(BasePage):
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
             self.app.toast(f"打开失败：{path}", "warning")
 
+    def _cancel_current(self):
+        """请求取消当前采集/拉取：已完成的部分保留，不做回滚。"""
+        event = self._cancel_event
+        if event is None or event.is_set():
+            return
+        event.set()
+        self.cancel_btn.setEnabled(False)
+        self.status_label.setText("正在取消……（已完成的部分会保留）")
+
     def _set_busy(self, busy: bool, text: str = "", refresh: bool = True):
         self._busy = busy
         for name in ("collect_btn",
@@ -3163,6 +3187,10 @@ class TcDocPage(BasePage):
         if refresh and not busy and self._page_visible:
             self._refresh_active_tab()
         self.status_label.setText(text)
+        if hasattr(self, "cancel_btn"):
+            self.cancel_btn.setVisible(bool(busy) and self._cancel_event is not None)
+            self.cancel_btn.setEnabled(self._cancel_event is not None
+                                       and not self._cancel_event.is_set())
 
     # ==================== 采集 ====================
 
@@ -3172,6 +3200,8 @@ class TcDocPage(BasePage):
         if not self.docs:
             self.app.toast("请先添加至少一个腾讯文档", "warning")
             return
+        cancel = threading.Event()
+        self._cancel_event = cancel
         self._set_busy(True, "正在采集历史记录……")
         docs = [dict(doc) for doc in self.docs]
         request = self._metric_task_request = object()
@@ -3183,7 +3213,8 @@ class TcDocPage(BasePage):
             post_to_main(apply)
 
         def work():
-            return metrics_reader.capture_all(docs=docs, on_status=status)
+            return metrics_reader.capture_all(docs=docs, on_status=status,
+                                             cancel=cancel.is_set)
 
         def done(receipt, err):
             if self._closed or self._metric_task_request is not request:
@@ -3196,8 +3227,13 @@ class TcDocPage(BasePage):
                 except Exception as exc:
                     err = exc
             self._metric_task_request = None
+            self._cancel_event = None
             self._set_busy(False, refresh=False)
             if err:
+                if cancel.is_set():
+                    self.status_label.setText("已取消采集（已完成的文档保留）")
+                    self.app.toast("已取消采集", "info")
+                    return
                 self.app.toast(f"采集未确认完成：{err}；已发布的本地结果保留，请先检查"[:200], "error")
                 return
             ok = [r for r in results if r.get("ok")]
