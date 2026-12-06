@@ -1166,8 +1166,10 @@ def merch_records_from_rows(rows: list[dict]) -> list[dict]:
             columns, merch_key(columns), name,
             str(columns.get("来源渠道") or ""), "周边图鉴",
             str(columns.get("首发日期") or ""), raw=row.get("_raw"))
-        # 图片按本地标记原样携带（现场图/产品图各自一组），由上传编排按列追加。
-        record["_images"] = list(row.get("_images") or [])
+        # 本地图片是路径字符串，而上传编排消费的是已校验的 LocalImage；
+        # 转换在写回阶段按列完成（见 import_pending 的周边图片分支），
+        # 这里不直接塞原值，避免字符串进入 _images 的既有消费点。
+        record["_image_paths"] = list(row.get("_images") or [])
         records.append(record)
     return records
 
