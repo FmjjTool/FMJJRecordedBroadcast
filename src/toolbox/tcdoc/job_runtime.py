@@ -86,6 +86,10 @@ class _BodyCancelDeadline(Exception):
     """Private supervisor control flow, never a worker protocol reason."""
 
 
+class JobCancelled(RuntimeError):
+    """调用方主动取消：不是失败，不锁存任务范围、不写失败回执。"""
+
+
 class JobRuntimeError(RuntimeError):
     """Fixed safe error; child exception text is never forwarded."""
 
@@ -704,6 +708,10 @@ def supervised(operation):
             bound = signature.bind(*args, **kwargs)
             values = dict(bound.arguments)
             on_status = values.pop("on_status", None)
+            # 取消回调只在父端使用，不进 IPC，也不参与请求校验。
+            cancel = values.pop("cancel", None)
+            if cancel is not None and not callable(cancel):
+                raise JobRuntimeError("input")
             from . import config, http_api
             if operation == "collect_all":
                 from toolbox.tcdoc import metrics_reader
@@ -742,7 +750,8 @@ def supervised(operation):
                     result = run(operation, kwargs=values, data_root=root,
                         expected_token=scope.export_token(), check=checkpoint,
                         timeout=min(MAX_SECONDS, scope.remaining()),
-                        on_status=on_status, before_resume=claim_worker)
+                        on_status=on_status, before_resume=claim_worker,
+                        is_cancelled=cancel)
                     if operation in _PROBE_OPERATIONS:
                         from .collector import _probe_receipt
                         return _probe_receipt(result, scope, root)
@@ -750,6 +759,8 @@ def supervised(operation):
                         from .images import _download_receipt
                         return _download_receipt(result, scope, values["limit"])
                     return result
+                except JobCancelled:
+                    raise
                 except JobRuntimeError as exc:
                     # A child-only identity or budget failure must also poison
                     # an enclosing parent scope. Preserving the fixed runtime
@@ -971,7 +982,9 @@ def run(operation, args=(), kwargs=None, *, data_root, expected_token,
     """
     if (not callable(check) or (on_status is not None and not callable(on_status))
             or (before_resume is not None and not callable(before_resume))
-            or (is_cancelled is not None and (operation not in _BODY_OPERATIONS or not callable(is_cancelled)))):
+            or (is_cancelled is not None and (
+                operation not in (_BODY_OPERATIONS | _JOB_OPERATIONS | _HISTORY_OPERATIONS)
+                or not callable(is_cancelled)))):
         raise JobRuntimeError("input")
     if type(args) not in (list, tuple):
         raise JobRuntimeError("input")
@@ -1049,7 +1062,9 @@ def _run_request(request, *, check, on_status=None, before_resume=None, is_cance
             raise JobRuntimeError("timeout")
         if cancel_timed_out.is_set() or (cancel_deadline[0] is not None
                 and time.monotonic() >= cancel_deadline[0]):
-            raise _BodyCancelDeadline()
+            if request["operation"] in _BODY_OPERATIONS:
+                raise _BodyCancelDeadline()
+            raise JobCancelled() from None
     checkpoint()
     if cancel_requested.is_set():
         from toolbox.tcdoc.body_preview import cancelled_result

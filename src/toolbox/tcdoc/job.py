@@ -251,7 +251,7 @@ def _known_revs(docs: list[dict]) -> dict[str, str]:
 
 @http_api.job_identity
 @job_runtime.supervised("sync_tables")
-def sync_tables(docs: list[dict] | None = None, on_status=None) -> list[dict]:
+def sync_tables(docs: list[dict] | None = None, on_status=None, cancel=None) -> list[dict]:
     """只同步表格数据（不动浏览量）。公开文档不需要登录态也能读。"""
     docs = docs or [d for d in _identity_call(cfg_mod.load_docs)
                     if (d.get("kind") or "").lower() in tables.SYNC_KINDS]

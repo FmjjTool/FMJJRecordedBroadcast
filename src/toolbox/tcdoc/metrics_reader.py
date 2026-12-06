@@ -840,7 +840,8 @@ def read_catalog(*, mode="summary", limit=1001, offset=0, previous=None):
     return _finish("read_metrics_catalog", options, result)
 
 
-def _capture_local(docs, on_status=None):
+def _capture_local(docs, on_status=None, cancel=None):
+    """本机库采集：抓取指标后直接写旧布局库，不要求账号主体。可逐篇取消。"""
     """本机库采集：抓取指标后直接写旧布局库，不要求账号主体。"""
     from . import config, http_api as api, storage, storage_guard
     ts, day = storage.now_str(), storage.today_str()
@@ -850,6 +851,8 @@ def _capture_local(docs, on_status=None):
         raise _invalid()
     results = []
     for doc, item in zip(docs, items):
+        if cancel is not None and cancel():
+            break
         if type(item) is not dict or item.get("doc_key") != doc["key"] or type(item.get("ok")) is not bool:
             raise _invalid()
         sample = {"ok": item["ok"], "error": item.get("error") or "",
@@ -872,12 +875,13 @@ def _capture_local(docs, on_status=None):
     return results
 
 
-@browser_task(safe_errors=(job_runtime.JobRuntimeError, MetricsReadError))
-def capture_all(*, docs=None, on_status=None):
+@browser_task(safe_errors=(job_runtime.JobRuntimeError, job_runtime.JobCancelled,
+                           MetricsReadError))
+def capture_all(*, docs=None, on_status=None, cancel=None):
     from . import config, job
     docs = _documents(config.load_docs() if docs is None else docs)
     if local_metrics_enabled():
-        result = _capture_local(docs, on_status)
+        result = _capture_local(docs, on_status, cancel)
         receipt = _Receipt({"query": "capture", "results": result}, current_scope(),
                            "collect_all", {"docs": docs})
         check_result(receipt)
