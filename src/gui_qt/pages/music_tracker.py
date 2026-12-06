@@ -167,7 +167,20 @@ class MusicTrackerPage(BasePage):
                 histories = None
             for i, acc in enumerate(accounts):
                 history = histories[i] if histories else []
-                self.cards.append(self._make_card(acc, history=history))
+                # 单个账号的缓存/字段异常不能吞掉后面的账号：逐个容错，
+                # 失败的那个用空历史兜底，其余照常建卡。
+                try:
+                    card = self._make_card(acc, history=history)
+                except Exception as exc:  # noqa: BLE001 - 单卡失败不拖累整页
+                    try:
+                        self._log(f"账号卡片构建失败：{acc.get('name')}: {exc}")
+                    except Exception:
+                        pass
+                    try:
+                        card = self._make_card(acc, history=[])
+                    except Exception:
+                        continue
+                self.cards.append(card)
 
         run_bg(work, done)
 
