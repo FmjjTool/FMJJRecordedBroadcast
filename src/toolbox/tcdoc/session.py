@@ -90,7 +90,11 @@ def _identity_token_wire(token) -> dict:
                 or any(type(item) is not int or not 0 <= item < 2 ** 128 for item in stamp)
                 or type(digest) is not bytes or len(digest) != 32):
             raise IdentityUnavailable(_LOGIN_UNAVAILABLE)
-        file = {"stamp": list(stamp), "digest": digest.hex()}
+        # 文件戳的 st_dev 等是无符号 64 位（Windows 上常大于 2^63-1），
+        # 直接作为整数会超出受控 IPC 的 ±(2^63-1) 装载范围，导致每个受监督
+        # 任务在编码请求时就按 protocol 拒绝。这里固定用十进制字符串传输，
+        # 不改变比较精度，也不放宽通用整数边界。
+        file = {"stamp": [str(item) for item in stamp], "digest": digest.hex()}
     return {"schema": 1, "epoch": epoch, "file": file}
 
 
@@ -104,7 +108,9 @@ def _validate_identity_token_wire(value) -> dict:
     if file is not None:
         if (type(file) is not dict or set(file) != {"stamp", "digest"}
                 or type(file["stamp"]) is not list or len(file["stamp"]) != 4
-                or any(type(item) is not int or not 0 <= item < 2 ** 128 for item in file["stamp"])
+                or any(type(item) is not str
+                       or re.fullmatch(r"0|[1-9][0-9]{0,38}", item) is None
+                       or not int(item) < 2 ** 128 for item in file["stamp"])
                 or type(file["digest"]) is not str
                 or re.fullmatch(r"[0-9a-f]{64}", file["digest"]) is None):
             raise IdentityUnavailable(_LOGIN_UNAVAILABLE)
