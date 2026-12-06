@@ -255,8 +255,8 @@ class _UploadDialog(QDialog):
                     "文本列（原地址列是地理位置字段，OpenAPI 写不进去）。备注信息会追加"
                     "「自动推送程序上传+当前时间」。")
         elif profile == "merch":
-            note = ("默认全选；取消勾选可跳过某些行。上传只新增候选记录（不改不删），"
-                    "图片列不随程序上传，可先用「复制全部图片」补；"
+            note = ("默认全选；取消勾选可跳过某些行。上传只新增候选记录（不改不删）；"
+                    "本地图片按标记写入「产品图」/「现场图」列，已有图片不覆盖；"
                     "备注信息会追加「自动推送程序上传+当前时间」。")
         else:
             note = ("默认全选；取消勾选可跳过某些行。上传会新增记录并把本地图片一起传到腾讯文档；"
@@ -3680,7 +3680,8 @@ class TcDocBridgePanel(QWidget):
                 if record.get("_existing"):
                     image_note += "（该活动已存在，只追加这一列图片）"
             elif profile == "merch":
-                image_note = "图片：不随程序上传，可先用「复制全部图片」到表格里补"
+                image_note = (f"图片：本地 {local} 张将写入「产品图」列（若记录带现场图则写入「现场图」）"
+                              if local else "图片：本地没有可写入的图片")
             else:
                 image_note = (f"图片：本地 {local} 张，缺 {gaps} 张"
                               + ("（会先尝试在线补下，补不到留空）" if gaps else ""))

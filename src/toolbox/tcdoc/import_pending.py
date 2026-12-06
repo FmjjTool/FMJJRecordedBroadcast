@@ -1813,6 +1813,23 @@ def _event_live_index(rows: list[dict], doc_key="", tab_id="") -> dict:
     return index
 
 
+
+def _merch_image_groups(record: dict) -> dict:
+    """周边本地图片 → 按列标记分组（内部列名，写入前再映射到实际列）。
+
+    现有本地采集只产出产品类图（购物主图/规格图），因此默认归入「产品图」；
+    若记录带 `_image_paths_site`，则归入「现场图」。文件缺失或校验失败按条跳过。
+    """
+    groups = {"产品图": [], "现场图": []}
+    for internal, key in (("产品图", "_image_paths"), ("现场图", "_image_paths_site")):
+        for raw in record.get(key) or []:
+            try:
+                image = LocalImage.inspect(Path(str(raw)), ROOT)
+            except Exception:  # noqa: BLE001 - 单张不可用不影响本行其它图片
+                continue
+            groups[internal].append(image)
+    return {name: images for name, images in groups.items() if images}
+
 def append_candidates(records: list[dict], live: dict, doc_key="",
                       tab_id="") -> list[dict]:
     """已存在活动只保留还有本地图片可追加的行；已补齐的丢弃。
@@ -2031,6 +2048,27 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
                         else "封面图" if profile in ("posts", "songs") else "")
                 cover_title = (field_maps.target(doc_key, tab_id, cover_source)
                                if cover_source else "")
+                # 周边图鉴：新增行时把本地图片按列一起写入（只在该列为空时整列写）。
+                merch_tickets = {}
+                if profile == "merch" and not record.get("_existing"):
+                    for internal, group in _merch_image_groups(record).items():
+                        column = field_maps.target(doc_key, tab_id, internal)
+                        if not column or kinds.get(column) != 5:
+                            continue
+                        uploaded, failed = [], 0
+                        for image in group:
+                            try:
+                                image.read_verified()
+                                merch_tickets.setdefault(column, []).append(
+                                    client.upload_image(image))
+                                uploaded.append(image)
+                                receipt["uploaded_images"] += 1
+                                emit({"phase": "image_uploaded", "key": record["key"],
+                                      "name": image.path.name, "kind": "merch"})
+                            except ImportErrorDetail:
+                                failed += 1
+                        if failed:
+                            receipt["comment_image_failures"] += failed
                 # 配置成「不写图片列」时不传图，免得白传一轮
                 images = record["_images"] if cover_title else []
                 for image in images:
@@ -2081,6 +2119,9 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
                 comment_failed = len(comment_selected) - len(comment_uploaded)
 
                 values = copy.deepcopy(values)
+                if merch_tickets:
+                    for column, entries in merch_tickets.items():
+                        values[column] = [{"imageID": ticket} for ticket in entries]
                 if tickets and image_title:
                     values[image_title] = [{"imageID": ticket} for ticket in tickets]
                 if comment_tickets and comment_field is not None:
