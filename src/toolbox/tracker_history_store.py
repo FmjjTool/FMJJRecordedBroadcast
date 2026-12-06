@@ -196,8 +196,13 @@ class Session:
                 item.data_type = 's'  # provider text never becomes an Excel formula
 
     def append(self, record):
-        if type(record) is not dict or record.get('error'):
+        if type(record) is not dict:
             raise HistoryError('采集失败，未写入指标历史')
+        if record.get('error'):
+            # 把采集器给出的固定失败文案带出来（不含凭据或响应原文），
+            # 否则界面只剩一句通用提示，无法判断是登录态还是接口变化。
+            detail = str(record.get('error') or '')[:80]
+            raise HistoryError('采集失败，未写入指标历史' + (f'：{detail}' if detail else ''))
         book = self._ensure_book()
         sheet = book.active
         if sheet.title == '直播历史':
