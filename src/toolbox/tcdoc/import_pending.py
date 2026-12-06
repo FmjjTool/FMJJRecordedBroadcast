@@ -1831,6 +1831,19 @@ def _event_live_index(rows: list[dict], doc_key="", tab_id="") -> dict:
 
 
 
+
+def _field_type(fields, title) -> int | None:
+    """按列名回查表结构里的 fieldType（kinds 只含本行写入的字段）。"""
+    if not title:
+        return None
+    for field in fields or []:
+        if isinstance(field, dict) and str(field.get("fieldTitle") or "") == title:
+            try:
+                return int(field.get("fieldType"))
+            except (TypeError, ValueError):
+                return None
+    return None
+
 def _merch_image_log(text: str) -> None:
     """周边图片写入的固定诊断行（只记列名/类型/计数，不记路径与内容）。"""
     try:
@@ -2086,9 +2099,12 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
                         record.get("key"), {k: len(v) for k, v in groups.items()}))
                     for internal, group in groups.items():
                         column = field_maps.target(doc_key, tab_id, internal)
+                        # kinds 只记录本行实际写入的字段，图片列多为空值，
+                        # 因此类型必须回查表结构（fields），5=图片、6=附件。
+                        field_type = _field_type(fields, column)
                         _merch_image_log("列映射 %s -> %r 类型=%r" % (
-                            internal, column, kinds.get(column) if column else None))
-                        if not column or kinds.get(column) != 5:
+                            internal, column, field_type))
+                        if not column or field_type not in (5, 6):
                             _merch_image_log("跳过 %s：无映射或不是图片列" % internal)
                             continue
                         uploaded, failed = [], 0
@@ -2099,8 +2115,8 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
                                 merch_tickets.setdefault(column, []).append(ticket)
                                 if internal == "产品图" and order == 0:
                                     cover_column = field_maps.target(doc_key, tab_id, "封面图")
-                                    if (cover_column and kinds.get(cover_column) == 5
-                                            and cover_column not in merch_tickets):
+                                    if (cover_column and cover_column not in merch_tickets
+                                            and _field_type(fields, cover_column) in (5, 6)):
                                         # 取第一张产品图兼作封面（同一 imageID 引用，不重复上传）
                                         merch_tickets[cover_column] = [ticket]
                                 uploaded.append(image)
@@ -2165,6 +2181,8 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
                 if merch_tickets:
                     for column, entries in merch_tickets.items():
                         values[column] = [{"imageID": ticket} for ticket in entries]
+                        # 让读回校验按图片列处理（5=图片）
+                        kinds[column] = 5
                 if tickets and image_title:
                     values[image_title] = [{"imageID": ticket} for ticket in tickets]
                 if comment_tickets and comment_field is not None:
