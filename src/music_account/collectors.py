@@ -140,6 +140,15 @@ def _netease_json(data):
         return int(value)
     def invalid(_value):
         raise ValueError
+    def decimal(value):
+        # 网易云的 user/detail 里会出现浮点数；只要有限值就接受，
+        # 非有限值（NaN/Inf）仍然拒绝（JSON 里不该出现）。
+        if len(value) > 40:
+            raise ValueError
+        number = float(value)
+        if number != number or number in (float("inf"), float("-inf")):
+            raise ValueError
+        return number
     def tree(value, depth=0):
         budget[0] += 1
         if depth > 12 or budget[0] > 12000:
@@ -159,13 +168,16 @@ def _netease_json(data):
     budget = [0]
     try:
         result = json.loads(data.decode("utf-8-sig"), object_pairs_hook=pairs,
-                            parse_int=integer, parse_float=invalid, parse_constant=invalid)
-    except Exception:
-        # 只报字节数与首字节类别，不输出响应内容。
+                            parse_int=integer, parse_float=decimal, parse_constant=invalid)
+    except Exception as exc:
+        # 只报异常类别、偏移、字节数与首字节，不输出响应内容。
         head = data[:1]
+        pos = getattr(exc, "pos", "")
+        where = ("@%s" % pos) if isinstance(pos, int) else ""
         raise _NetEaseRejected(
-            "网易云接口响应结构无效（非 JSON：%d 字节，首字节=%s）"
-            % (len(data or b""), head.hex() if head else "空")) from None
+            "网易云接口响应结构无效（解析失败：%s%s；%d 字节，首字节=%s）"
+            % (type(exc).__name__, where, len(data or b""),
+               head.hex() if head else "空")) from None
     try:
         tree(result)
     except Exception:
