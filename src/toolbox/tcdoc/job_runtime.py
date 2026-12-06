@@ -94,6 +94,43 @@ class JobRuntimeError(RuntimeError):
         super().__init__(_MESSAGES[self.reason])
 
 
+DIAG_MAX_BYTES = 256 * 1024
+DIAG_NAME = "采集任务诊断.log"
+
+
+def _diagnose(request, detail):
+    """Record only fixed codes and counters for a supervisor-side failure.
+
+    The UI and the collect log only carry one fixed sentence per reason, so a
+    protocol failure is otherwise indistinguishable between a worker that died
+    before its result frame and one whose frame was rejected. This sink keeps
+    that layer explicit without serializing business text, paths or credentials.
+    """
+    try:
+        operation = request.get("operation") if type(request) is dict else None
+        if type(operation) is not str:
+            operation = "unknown"
+        root = Path(request["data_root"]) / "调试"
+        root.mkdir(parents=True, exist_ok=True)
+        target = root / DIAG_NAME
+        try:
+            if target.stat().st_size >= DIAG_MAX_BYTES:
+                open(target, "w").close()
+        except OSError:
+            pass
+        line = "%s %s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), operation, detail)
+        with open(target, "a", encoding="utf-8") as sink:
+            sink.write(line)
+    except Exception:  # noqa: BLE001 - diagnostics must never change the outcome
+        pass
+
+
+def _fail(request, reason, detail):
+    """Latch a diagnostic line, then return the fixed reason error to raise."""
+    _diagnose(request, detail)
+    return JobRuntimeError(reason)
+
+
 def is_worker() -> bool:
     return _IS_WORKER and _WORKER_MODE != "local"
 
@@ -1103,13 +1140,15 @@ def _run_request(request, *, check, on_status=None, before_resume=None, is_cance
             if timed_out.is_set():
                 raise JobRuntimeError("timeout")
             if fault.is_set() or overflow.is_set():
-                raise JobRuntimeError("protocol")
+                raise _fail(request, "protocol",
+                            "transport fault=%d overflow=%d bytes=%d"
+                            % (fault.is_set(), overflow.is_set(), len(output)))
             if delivery.failed.is_set():
                 raise JobRuntimeError("operation")
             while len(output) - consumed >= 4:
                 length = struct.unpack(">I", output[consumed:consumed + 4])[0]
                 if not 0 < length <= MAX_IPC_BYTES - 4:
-                    raise JobRuntimeError("protocol")
+                    raise _fail(request, "protocol", "frame length=%d" % length)
                 if len(output) - consumed - 4 < length:
                     break
                 raw_frame = bytes(output[consumed + 4:consumed + 4 + length])
@@ -1125,13 +1164,15 @@ def _run_request(request, *, check, on_status=None, before_resume=None, is_cance
                 frame = _decode(raw_frame)
                 consumed += length + 4
                 if type(frame) is not dict or seen_result:
-                    raise JobRuntimeError("protocol")
+                    raise _fail(request, "protocol",
+                                "frame shape duplicate=%d" % seen_result)
                 if frame.get("type") == "status":
                     statuses += 1
                     if (set(frame) != {"type", "text"} or type(frame["text"]) is not str
                             or len(frame["text"].encode("utf-8")) > MAX_STATUS_BYTES
                             or statuses > MAX_STATUS_COUNT):
-                        raise JobRuntimeError("protocol")
+                        raise _fail(request, "protocol",
+                                    "status frame count=%d" % statuses)
                     if body:
                         status_bytes += length + 4
                         from toolbox.tcdoc import body_preview
@@ -1143,11 +1184,15 @@ def _run_request(request, *, check, on_status=None, before_resume=None, is_cance
                 elif frame.get("type") == "result":
                     seen_result = True
                     if type(frame.get("ok")) is not bool:
-                        raise JobRuntimeError("protocol")
+                        raise _fail(request, "protocol", "result ok flag")
                     if frame["ok"]:
                         if set(frame) != {"type", "ok", "result"}:
-                            raise JobRuntimeError("protocol")
-                        result = _native_result(request, frame["result"])
+                            raise _fail(request, "protocol", "result payload shape")
+                        try:
+                            result = _native_result(request, frame["result"])
+                        except JobRuntimeError as exc:
+                            _diagnose(request, "result rejected reason=%s" % exc.reason)
+                            raise
                         if body:
                             finish_input.set()
                     else:
@@ -1164,11 +1209,13 @@ def _run_request(request, *, check, on_status=None, before_resume=None, is_cance
                             raise JobRuntimeError("protocol")
                         raise JobRuntimeError(frame["reason"])
                 else:
-                    raise JobRuntimeError("protocol")
+                    raise _fail(request, "protocol", "unknown frame type")
             checkpoint()
             if process.poll() is not None and done.is_set():
                 if not seen_result or consumed != len(output) or process.returncode != 0:
-                    raise JobRuntimeError("protocol")
+                    raise _fail(request, "protocol",
+                                "worker ended result=%d consumed=%d output=%d code=%s"
+                                % (seen_result, consumed, len(output), process.returncode))
                 checkpoint()
                 break
             time.sleep(.01)

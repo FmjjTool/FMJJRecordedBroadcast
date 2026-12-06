@@ -80,9 +80,12 @@ def browser_task(func=None, *, safe_errors=()):
                 except SessionStopped:
                     raise
                 except Exception as exc:
-                    check_active()
+                    # 已声明安全的失败必须先原样抛出：任务范围内的协议/预算
+                    # 拒绝已令 scope 失效，先做 check_active 会把真实原因改成
+                    # 通用的「安全校验失败」，界面与日志都无法定位。
                     if isinstance(exc, safe_errors):
                         raise
+                    check_active()
                     raise RuntimeError("文档读取失败，请稍后重试") from None
         return guarded
     return decorate(func) if func is not None else decorate
