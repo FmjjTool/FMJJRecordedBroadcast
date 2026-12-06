@@ -2451,7 +2451,9 @@ class TcDocPage(BasePage):
                 index, "页面组件加载失败，请重试；详细原因见运行日志。")
 
     def _refresh_tab_now(self, index):
-        if not self._ready_done or self._busy:
+        # 采集/拉取期间也要能切页查看：忙碌只限制写入类按钮，不阻止只读浏览。
+        # 读取侧已能读 WAL 中的一致快照（见本机只读的 mode=ro 修复）。
+        if not self._ready_done:
             return
         if index < 0:
             return
