@@ -398,6 +398,11 @@ def _sync_collect(sec_uid=None) -> dict:
         if (not cookie_result.get("error")
                 and not cookie_result.get("fans_approximate")):
             return cookie_result
+        # HTTP 通道被拒时会退到浏览器（很慢）；把被拒原因打出来，
+        # 否则只看到"采集很久"，不知道是接口失败还是粉丝数被降级。
+        print("[抖音采集] HTTP 结果未采用（error=%r，粉丝为近似值=%r），"
+              "改走浏览器兜底" % (cookie_result.get("error"),
+                                  cookie_result.get("fans_approximate")))
         # HTTP 直调被风控或签名链变化时，用同一 Cookie 打开临时浏览器上下文。
         # 不能改用游客统计，否则可能把旧的公开值写成当前账号数据。
         browser_result = _attempt(_playwright_collect, cookie=cookie)
