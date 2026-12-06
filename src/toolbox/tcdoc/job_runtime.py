@@ -545,6 +545,22 @@ def _archive_result(request, result):
                        for role, count in roles.items())):
             raise JobRuntimeError("protocol")
     source = "revisions" if revisions else "members"
+    if desktop and result.get("storage_mode") == "legacy-unbound":
+        # 本机旧库回执：写的是数据根目录的 revisions.db / members.db，
+        # 没有账户代次目录，也不生成代次导出物；仍校验完整性、类型与路径。
+        name = "revisions.db" if revisions else "members.db"
+        root = Path(request["data_root"])
+        db = result.get("db")
+        if (result.get("excel_error") != ""
+                or type(result.get("complete")) is not bool
+                or not _counter(result.get("sequence")) or result["sequence"] < 1
+                or type(result.get("generation")) is not str
+                or re.fullmatch(r"[0-9a-f]{32}", result["generation"]) is None
+                or type(db) is not str or Path(db) != root / name
+                or result.get("json") is not None or result.get("excel") is not None
+                or (revisions and type(result.get("incremental")) is not bool)):
+            raise JobRuntimeError("protocol")
+        return result
     if desktop:
         for name in ("excel_error", "json_error"):
             if name in result and result[name] != "":

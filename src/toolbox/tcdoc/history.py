@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import hashlib
+
 from . import history_generations as history_store, http_api, job_runtime, members, revision
 from .browser_identity import browser_step, browser_task, current_scope
 
@@ -234,7 +236,22 @@ def _capture_local_owner(source, doc, on_status, incremental, before_save, valid
         saved = owner.save(result)
     if type(saved) is not dict:
         scope.stop()
+    # 本机旧库回执补齐与账户路径同名的固定字段：读取代次由库文件戳派生，
+    # 仅用于本次回执校验与续页标识，不是账号代次。
+    db_path = Path(saved.get("db") or "")
+    try:
+        info = db_path.stat()
+        stamp = "%d/%d/%d/%d" % (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    except OSError:
+        stamp = "missing"
     saved["storage_mode"] = "legacy-unbound"
+    saved["generation"] = hashlib.sha256(
+        ("tcdoc-legacy\0%s\0%s\0%s" % (source, doc["key"], stamp)).encode("utf-8")
+    ).hexdigest()[:32]
+    saved["sequence"] = 1
+    saved["complete"] = bool(result.get("complete"))
+    saved["pages"] = int(result.get("pages") or 0)
+    saved["excel_error"] = ""
     return saved
 
 
