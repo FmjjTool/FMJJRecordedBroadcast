@@ -77,11 +77,15 @@ class UnknownWriteResult(ImportErrorDetail):
 
 
 def validate_target(doc_key: str, tab_id: str, allow_test: bool = False) -> None:
-    """所有写入只允许获批的表；allow_test 仅保留旧调用签名。"""
-    if doc_key == OFFICIAL_DOC and tab_id in WRITABLE_TABS:
+    """写入范围由界面选中的表决定：文档限定为汇总库，表级不再写死。
+
+    allow_test 仅保留旧调用签名；仍不允许测试文档直接写入。
+    """
+    if (doc_key == OFFICIAL_DOC and type(tab_id) is str
+            and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", tab_id) is not None):
         return
     raise ImportErrorDetail(
-        "禁止写入此目标；仅允许封茗囧菌数据汇总库的官方动态、直播记录与周边图鉴")
+        "禁止写入此目标；只允许写入《封茗囧菌数据汇总库》中选中且已核对身份的表")
 
 
 def validate_read_target(doc_key: str, tab_id: str, allow_test: bool = False) -> None:

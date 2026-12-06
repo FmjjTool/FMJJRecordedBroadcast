@@ -9,7 +9,11 @@ from urllib.parse import urlsplit
 from toolbox.tcdoc.protection_store import ProtectionError, read
 
 DOC_KEY = "DRnd3bkhkQUR1aEJr"
-TAB_IDS = frozenset({"ss_h2uh2s", "ss_1xgstm"})
+# 2026-12-06 用户明确要求：写入范围由「界面里选中的表」决定，不再写死两张表。
+# 文档仍限定为封茗囧菌数据汇总库；表级白名单改为该文档下的任意合法 tab_id，
+# 由界面选择 + 逐次读回校验兜底，不再维护固定表集合。
+TAB_IDS = frozenset({"ss_h2uh2s", "ss_1xgstm"})  # 保留给历史调用只读兼容
+TAB_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 PLAYLIST_TAB = "ss_e1kkm2"
 PLAYLIST_COLUMNS = frozenset({"活动歌单_网易云", "活动歌单_酷狗", "活动歌单_QQ"})
 _PLAYLIST_ID = r"[1-9][0-9]{0,19}"
@@ -174,8 +178,11 @@ def _typed(value, field: dict, rules: dict) -> None:
 def validate_payload(doc_key: str, tab_id: str, payload: dict, *,
                      fields: list[dict] | None = None, rules: dict | None = None) -> None:
     rules = rules if rules is not None else read()[0]
-    if doc_key != DOC_KEY or tab_id not in TAB_IDS:
-        raise ProtectionError("数据防护已阻止写入：目标不在允许的两张表内")
+    if (doc_key != DOC_KEY or type(tab_id) is not str
+            or TAB_PATTERN.fullmatch(tab_id) is None):
+        raise ProtectionError(
+            "数据防护已阻止写入：只允许写入当前选中的腾讯文档表"
+            "（文档必须是封茗囧菌数据汇总库）")
     if not isinstance(payload, dict) or not payload or not set(payload) <= WRITE_OPERATIONS:
         raise ProtectionError("数据防护已阻止写入：仅允许明确记录的行级操作")
     count = 0
