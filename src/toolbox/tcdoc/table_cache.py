@@ -14,7 +14,8 @@ import sqlite3
 
 MAX_SHEETS = 2000
 MAX_ROWS = 100_000
-MAX_CHANGES = 20_000
+MAX_CHANGES = 60_000  # 变更日志按天累积；20k 时整页概览会被判 resources 拒绝，
+                      # 表格页因此空白（2026-12-06 实测该文档已 22316 条）。
 MAX_IMAGES = 200_000
 MAX_JSON_BYTES = 2 * 1024 * 1024
 MAX_TEXT_BYTES = 48 * 1024 * 1024
@@ -331,6 +332,15 @@ def _records(conn, table, columns, doc_key, maximum, limits, integer=(), nullabl
             yield row
 
 
+def _clean_summary(value):
+    """变更摘要会带回格式控制符以外的个别控制字符；DTO 不接受控制字符，
+    这里按位替换为空格，既保留长度与可读性，也不把控制字符送到界面。"""
+    if type(value) is not str:
+        return value
+    return "".join(" " if ((ord(ch) < 32 and ch not in "\n\r\t") or ord(ch) == 127) else ch
+                   for ch in value)
+
+
 def _snapshot(conn, doc_key, has_images, has_capture):
     sheets, by_tab, changes, image_counts, nodes = [], {}, [], {}, [0]
     digest = hashlib.sha256()
@@ -361,15 +371,14 @@ def _snapshot(conn, doc_key, has_images, has_capture):
         values = _preflight(encoded,nodes)
         _values(values)
         by_tab[tab].append(dict(record_id=record,row_no=number,values=values,updated_ts=updated))
-    for row in _records(conn,'changes',('id','ts','tab_id','tab_name','kind','record_id','summary','before_json','after_json'), doc_key, MAX_CHANGES,
-            {'ts':256,'tab_id':256,'tab_name':2048,'kind':64,'record_id':512,'summary':16384,'before_json':MAX_JSON_BYTES,'after_json':MAX_JSON_BYTES},
-            integer=('id',), nullable=('before_json','after_json'), order='id DESC'):
+    # 变更视图只用到 ts/tab_name/kind/record_id/summary；before/after JSON 从不
+    # 返回界面，却占该文档 40 MB 文本预算，会把整页概览顶到 resources 拒绝。
+    for row in _records(conn,'changes',('id','ts','tab_id','tab_name','kind','record_id','summary'), doc_key, MAX_CHANGES,
+            {'ts':256,'tab_id':256,'tab_name':2048,'kind':64,'record_id':512,'summary':16384},
+            integer=('id',), order='id DESC'):
         feed('changes',row)
-        _, ts, _, name, kind, record, summary, before, after = row
-        for encoded in (before,after):
-            if encoded:
-                _values(_preflight(encoded,nodes))
-        change = dict(ts=ts,tab_name=name,kind=kind,record_id=record,summary=summary)
+        _, ts, _, name, kind, record, summary = row
+        change = dict(ts=ts,tab_name=name,kind=kind,record_id=record,summary=_clean_summary(summary))
         if kind not in ('新增','修改','删除') or any(not _change_text(k,change[k]) for k in _CHANGE):
             _reject()
         changes.append(change)
