@@ -1632,6 +1632,8 @@ class TcDocPage(BasePage):
         bar = QHBoxLayout()
         bar.setSpacing(6)
         self.rev_fetch_btn = QPushButton("拉取修订记录（增量）")
+        # 已并入「采集指标」：保留控件与处理函数，仅隐藏，方便回退。
+        self.rev_fetch_btn.setVisible(False)
         self.rev_fetch_btn.setStyleSheet("background: #2e7d32; color: white;")
         self.rev_fetch_btn.setToolTip(
             "从第 1 页开始增量拉取：遇到上次已拉取且内容一致（修订号 + 编辑人 + 时间）"
@@ -1702,6 +1704,8 @@ class TcDocPage(BasePage):
         bar = QHBoxLayout()
         bar.setSpacing(6)
         self.mem_fetch_btn = QPushButton("拉取全部成员")
+        # 已并入「采集指标」：保留控件与处理函数，仅隐藏，方便回退。
+        self.mem_fetch_btn.setVisible(False)
         self.mem_fetch_btn.setStyleSheet("background: #2e7d32; color: white;")
         self.mem_fetch_btn.setToolTip(
             "纯 HTTP 游标翻页拉取该文档的全部成员（每页 100 条，自动翻完）；"

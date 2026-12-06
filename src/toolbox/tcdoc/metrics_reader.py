@@ -840,7 +840,7 @@ def read_catalog(*, mode="summary", limit=1001, offset=0, previous=None):
     return _finish("read_metrics_catalog", options, result)
 
 
-def _capture_local(docs, on_status=None, cancel=None):
+def _capture_local(docs, on_status=None, cancel=None, include_history=False):
     """本机库采集：抓取指标后直接写旧布局库，不要求账号主体。可逐篇取消。"""
     """本机库采集：抓取指标后直接写旧布局库，不要求账号主体。"""
     from . import config, http_api as api, storage, storage_guard
@@ -850,6 +850,7 @@ def _capture_local(docs, on_status=None, cancel=None):
     if type(items) is not list or len(items) != len(docs):
         raise _invalid()
     results = []
+    history_notes = []
     for doc, item in zip(docs, items):
         if cancel is not None and cancel():
             break
@@ -872,7 +873,25 @@ def _capture_local(docs, on_status=None, cancel=None):
             "storage_mode": "legacy-unbound", "generation": "", "sequence": 0,
             "db": str(db_path), "json": "", "report": "", "report_error": "",
         })
-    return results
+        if include_history and cancel is not None and cancel():
+            break
+        if include_history and sample["ok"]:
+            from . import history
+            for source, label in (("revisions", "修订记录"), ("members", "成员名单")):
+                if cancel is not None and cancel():
+                    break
+                try:
+                    history.capture_current(source, dict(doc), incremental=True)
+                except Exception as exc:  # noqa: BLE001 - 单项失败不影响指标结果
+                    history_notes.append("%s/%s：%s" % (doc["name"], label, str(exc)[:60]))
+                else:
+                    history_notes.append("%s/%s：已更新" % (doc["name"], label))
+        if include_history and on_status is not None:
+            try:
+                on_status("已采集指标 %d/%d" % (len(results), len(docs)))
+            except Exception:  # noqa: BLE001 - 状态回调失败不影响采集
+                pass
+    return results, history_notes
 
 
 @browser_task(safe_errors=(job_runtime.JobRuntimeError, job_runtime.JobCancelled,
@@ -881,7 +900,8 @@ def capture_all(*, docs=None, on_status=None, cancel=None):
     from . import config, job
     docs = _documents(config.load_docs() if docs is None else docs)
     if local_metrics_enabled():
-        result = _capture_local(docs, on_status, cancel)
+        # 采集指标同时更新修订与成员（用户确认合并）；单项失败不影响指标结果。
+        result, _notes = _capture_local(docs, on_status, cancel, include_history=True)
         receipt = _Receipt({"query": "capture", "results": result}, current_scope(),
                            "collect_all", {"docs": docs})
         check_result(receipt)
