@@ -262,8 +262,10 @@ def sync_tables(docs: list[dict] | None = None, on_status=None) -> list[dict]:
     for doc in docs:
         key = str(doc.get("key") or tables.doc_key_of(doc.get("url")) or "")
         generations[key] = _identity_call(tables.capture_ticket, key)
+    # 手动「更新本地表格快照」一律真拉取：不按 rev 跳过（rev 相同也重读一遍），
+    # 只用于人工兜底；定时任务仍按 rev 跳过未变化文档。
     results = _identity_call(http_api.collect_tables, docs, on_status=on_status,
-                            known_revs=_identity_call(_known_revs, docs))
+                            known_revs={})
     captured = []
     for result in results:
         key = str(result.get("doc_key") or "")
