@@ -1132,16 +1132,19 @@ def _shopping_candidates(days) -> list:
         if data.get("销量"):
             bits.append(f"销量：{data['销量']}")
         local = data.get("本地图片")
-        images = _local_images(local if isinstance(local, dict) else {},
-                               ("主图", "规格图"), limit=10)
+        folder = local if isinstance(local, dict) else {}
+        # 详情图同样是该商品的有效图片（购物条目常见只有详情图），一并纳入。
+        images = _local_images(folder, ("主图", "规格图", "详情图"), limit=10)
         if not images:
-            images = _local_images(data, ("本地主图", "本地规格图"), limit=10)
+            images = _local_images(data, ("本地主图", "本地规格图", "本地详情图"), limit=10)
+        site_images = _local_images(folder, ("现场图",), limit=10)
         rows.append({
             "name": name,
             "date": "",
             "acquire": "整套购买、单独购买",
             "text": "｜".join(bits)[:300],
             "images": images,
+            "site_images": site_images,
             "source": str(data.get("链接") or ""),
             "author": str(data.get("店铺") or shop_name or ""),
             "_raw": dict(data),
@@ -1255,6 +1258,8 @@ reverse=True)
                 "备注信息": item.get("text") or "",
             })
         row["_images"] = list(item.get("images") or [])
+        if item.get("site_images"):
+            row["_image_paths_site"] = list(item.get("site_images") or [])
         row["_promo_images"] = list(item.get("promo_images") or [])
         row["_raw"] = dict(item.get("_raw") or {})
         row["_source"] = item.get("source") or ""

@@ -3680,8 +3680,10 @@ class TcDocBridgePanel(QWidget):
                 if record.get("_existing"):
                     image_note += "（该活动已存在，只追加这一列图片）"
             elif profile == "merch":
-                image_note = (f"图片：本地 {local} 张将写入「产品图」列（若记录带现场图则写入「现场图」）"
-                              if local else "图片：本地没有可写入的图片")
+                local_merch = len(record.get("_image_paths") or []) or local
+                image_note = ((f"图片：本地 {local_merch} 张将写入「产品图」列，"
+                               f"第一张同时作为「封面图」")
+                              if local_merch else "图片：本地没有可写入的图片")
             else:
                 image_note = (f"图片：本地 {local} 张，缺 {gaps} 张"
                               + ("（会先尝试在线补下，补不到留空）" if gaps else ""))

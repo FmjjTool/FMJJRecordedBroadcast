@@ -1170,6 +1170,8 @@ def merch_records_from_rows(rows: list[dict]) -> list[dict]:
         # 转换在写回阶段按列完成（见 import_pending 的周边图片分支），
         # 这里不直接塞原值，避免字符串进入 _images 的既有消费点。
         record["_image_paths"] = list(row.get("_images") or [])
+        if row.get("_image_paths_site"):
+            record["_image_paths_site"] = list(row.get("_image_paths_site") or [])
         records.append(record)
     return records
 
@@ -2056,11 +2058,17 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
                         if not column or kinds.get(column) != 5:
                             continue
                         uploaded, failed = [], 0
-                        for image in group:
+                        for order, image in enumerate(group):
                             try:
                                 image.read_verified()
-                                merch_tickets.setdefault(column, []).append(
-                                    client.upload_image(image))
+                                ticket = client.upload_image(image)
+                                merch_tickets.setdefault(column, []).append(ticket)
+                                if internal == "产品图" and order == 0:
+                                    cover_column = field_maps.target(doc_key, tab_id, "封面图")
+                                    if (cover_column and kinds.get(cover_column) == 5
+                                            and cover_column not in merch_tickets):
+                                        # 取第一张产品图兼作封面（同一 imageID 引用，不重复上传）
+                                        merch_tickets[cover_column] = [ticket]
                                 uploaded.append(image)
                                 receipt["uploaded_images"] += 1
                                 emit({"phase": "image_uploaded", "key": record["key"],
