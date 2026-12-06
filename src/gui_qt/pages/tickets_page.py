@@ -7,6 +7,7 @@
 """
 
 import json
+import re
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -24,6 +25,18 @@ from gui_qt.table_sort import install as install_table_sort
 from gui_qt.toolbox_common import ToolSectionCard
 
 import tickets as tickets_mod
+
+
+_TIME_PREFIX = re.compile(r"(\d{4})[./-](\d{1,2})[./-](\d{1,2})")
+
+
+def _event_time_key(event):
+    """演出时间排序键：取日期前缀，兼容 2026/09/25、2026.10.31、2026-08-02。"""
+    text = (getattr(event, "show_time", "") or "").strip()
+    match = _TIME_PREFIX.match(text)
+    if match is None:
+        return (0, 0, 0, 0)
+    return (1, int(match.group(1)), int(match.group(2)), int(match.group(3)))
 
 COLS = ["选", "标题", "平台", "城市", "时间", "票价", "状态"]
 
@@ -271,6 +284,8 @@ class TicketsPage(BasePage):
                 self._events, diag = result
             else:
                 self._events, diag = result, {}
+            # 默认按演出时间从新到旧；表头仍可手动改序，「取消排序」回到这个顺序。
+            self._events = sorted(self._events, key=_event_time_key, reverse=True)
             self._events_original = list(self._events)
             self._sorter.col = -1
             self._sorter.ascending = True
