@@ -1169,9 +1169,21 @@ def merch_records_from_rows(rows: list[dict]) -> list[dict]:
         # 本地图片是路径字符串，而上传编排消费的是已校验的 LocalImage；
         # 转换在写回阶段按列完成（见 import_pending 的周边图片分支），
         # 这里不直接塞原值，避免字符串进入 _images 的既有消费点。
-        record["_image_paths"] = list(row.get("_images") or [])
-        if row.get("_image_paths_site"):
-            record["_image_paths_site"] = list(row.get("_image_paths_site") or [])
+        # 单行上传的 row 可能只有展示列（_images 已被剥离），此时按原始
+        # 中间层数据里的「本地图片」重新取一遍，避免明明有图却判成 0 张。
+        paths = list(row.get("_images") or [])
+        site = list(row.get("_image_paths_site") or [])
+        if not paths:
+            raw = row.get("_raw") if isinstance(row.get("_raw"), dict) else {}
+            folder = raw.get("本地图片") if isinstance(raw.get("本地图片"), dict) else {}
+            paths = (bridge._local_images(folder, ("主图", "规格图", "详情图"), limit=10)
+                     or bridge._local_images(
+                         raw, ("本地主图", "本地规格图", "本地详情图"), limit=10))
+            if not site:
+                site = bridge._local_images(folder, ("现场图",), limit=10)
+        record["_image_paths"] = paths
+        if site:
+            record["_image_paths_site"] = site
         records.append(record)
     return records
 
