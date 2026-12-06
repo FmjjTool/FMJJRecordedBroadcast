@@ -1426,7 +1426,8 @@ def _dispatch(request, on_status):
     result = _archive_result(request, result)
     # 本机库读取（legacy-unbound）不绑定账号：结果自带本机读取代次，既没有
     # 账户分区路径，也不需要可信主体证明。账户代次结果仍逐项要求 principal。
-    local_unbound = (operation in _READ_OPERATIONS and type(result) is dict
+    local_unbound = (operation in (_READ_OPERATIONS | _METRICS_READ_OPERATIONS)
+                     and type(result) is dict
                      and result.get("storage_mode") == "legacy-unbound")
     if operation in principal_operations and not local_unbound:
         if http_api._JOB_IDENTITY.get() is not original_scope:

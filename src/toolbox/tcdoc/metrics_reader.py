@@ -27,6 +27,7 @@ _STAMP = re.compile(r"[0-9a-f]{64}\Z")
 _KEY = re.compile(r"[A-Za-z0-9_-]{1,256}\Z")
 _KINDS = frozenset(("daily", "snapshots", "browsers"))
 _MODES = frozenset(("summary", "recent", "datasets"))
+_STORAGE_MODES = frozenset(("account-generation", "legacy-unbound"))
 _DAILY = frozenset(("id", "doc_key", "ts", "date", "views", "members",
                     "readers", "views_delta", "members_delta"))
 _SNAPSHOT = frozenset(("id", "doc_key", "ts", "views", "members", "readers",
@@ -199,8 +200,9 @@ def validate_result(operation, options, result):
     """Pure exact DTO validation, called on both sides of native IPC."""
     validate_options(operation, options)
     _snapshot_bytes(result)
-    if type(result) is not dict or result.get("storage_mode") != "account-generation":
+    if type(result) is not dict or result.get("storage_mode") not in _STORAGE_MODES:
         raise _invalid()
+    mode = result["storage_mode"]
     if operation == "read_metrics_rows":
         _options(options["table"], options["limit"], options["offset"], options["expected_generation"])
         key = options["doc"]["key"]
@@ -407,6 +409,75 @@ def validate_rebuild(docs, result, root):
     return result
 
 
+def local_metrics_enabled() -> bool:
+    """桌面端默认读本机旧库（显式数据源选择，不是异常回退）。"""
+    from . import config
+    try:
+        value = config.load_cfg().get("tcdoc_local_history", True)
+    except Exception:  # noqa: BLE001 - 配置不可读时按本机库处理
+        return True
+    return value is not False
+
+
+def _local_stamp(path) -> str:
+    try:
+        info = path.stat()
+    except OSError:
+        return "missing"
+    return "%d/%d/%d/%d" % (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _local_generation(path, key) -> str:
+    raw = "tcdoc-legacy\0metrics\0%s\0%s" % (key, _local_stamp(path))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+
+def _local_catalog_stamp(path) -> str:
+    raw = "tcdoc-legacy\0catalog\0" + _local_stamp(path)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _local_rows(doc, table, limit, offset):
+    from . import config, storage
+    path = config.db_path()
+    generation = _local_generation(path, doc["key"])
+    page = storage.read_page(doc["key"], table, view=None, legacy_unbound=True,
+                             limit=limit, offset=offset, path=path)
+    total = page["total"]
+    empty = not total and not page["rows"]
+    return {"query": "rows", "doc_key": doc["key"], "table": table,
+            "generation": "" if empty else generation,
+            "sequence": 0 if empty else 1,
+            "rows": page["rows"], "total": total, "limit": limit, "offset": offset,
+            "storage_mode": "legacy-unbound"}
+
+
+def _local_overview(docs, selected_key, daily_limit):
+    from . import config, storage
+    path = config.db_path()
+    stamp = _local_catalog_stamp(path)
+    documents, selected = [], _empty(selected_key)
+    for doc in docs:
+        key = doc["key"]
+        snap = storage.read_snapshot(key, view=None, legacy_unbound=True, path=path,
+                                     daily_limit=(daily_limit if key == selected_key else 0))
+        counts = snap["counts"]
+        populated = bool(counts["daily"] or counts["snapshots"] or snap["browser_stats"]["total"])
+        generation = _local_generation(path, key) if populated else ""
+        documents.append({**doc, "generation": generation,
+                          "sequence": 1 if populated else 0,
+                          "records": counts["daily"] if populated else 0,
+                          "last": counts["daily_last"] if populated else ""})
+        if key == selected_key:
+            selected = {"doc_key": key, "generation": generation,
+                        "sequence": 1 if populated else 0, "latest": snap["latest"],
+                        "daily": snap["daily"], "counts": counts,
+                        "browser_stats": snap["browser_stats"]}
+    return {"query": "overview", "catalog_stamp": stamp, "documents": documents,
+            "selected": selected_key, "view": selected,
+            "storage_mode": "legacy-unbound"}
+
+
 def _preflight(doc):
     scope = current_scope()
     client = http_api._client()
@@ -434,6 +505,15 @@ def _owned(operation, options, on_status=None):
     """Fixed dispatcher implementation; no context/view/proof leaves the child."""
     validate_options(operation, options)
     from . import metrics_generations as owner, storage
+    if local_metrics_enabled() and operation == "read_metrics_rows":
+        doc = _document(options["doc"])
+        _options(options["table"], options["limit"], options["offset"], options["expected_generation"])
+        result = _local_rows(doc, options["table"], options["limit"], options["offset"])
+        if options["expected_generation"] and result["generation"] != options["expected_generation"]:
+            raise MetricsReadError("指标存档已变化，请刷新列表后重试")
+        return result
+    if local_metrics_enabled() and operation == "read_metrics_overview":
+        return _local_overview(options["docs"], options["selected_key"], options["daily_limit"])
     scope = _preflight(options.get("doc") or {"url": "https://docs.qq.com/"})
     if operation == "read_metrics_rows":
         doc = _document(options["doc"])
@@ -760,10 +840,48 @@ def read_catalog(*, mode="summary", limit=1001, offset=0, previous=None):
     return _finish("read_metrics_catalog", options, result)
 
 
+def _capture_local(docs, on_status=None):
+    """本机库采集：抓取指标后直接写旧布局库，不要求账号主体。"""
+    from . import config, http_api as api, storage, storage_guard
+    ts, day = storage.now_str(), storage.today_str()
+    db_path = config.db_path()
+    items = api.collect_metrics([dict(doc) for doc in docs], on_status=on_status)
+    if type(items) is not list or len(items) != len(docs):
+        raise _invalid()
+    results = []
+    for doc, item in zip(docs, items):
+        if type(item) is not dict or item.get("doc_key") != doc["key"] or type(item.get("ok")) is not bool:
+            raise _invalid()
+        sample = {"ok": item["ok"], "error": item.get("error") or "",
+                  "source": item.get("source") or "",
+                  "views": item.get("views"), "members": item.get("members"),
+                  "readers": item.get("readers"),
+                  "browse_state": "not-requested", "rows": []}
+        with storage_guard.workflow_gate(db_path):
+            storage.save_sample_local(db_path, doc["key"], sample, ts, day)
+        results.append({
+            "doc_key": doc["key"], "name": doc["name"], "url": doc["url"], "kind": doc["kind"],
+            "ok": sample["ok"], "error": sample["error"], "views": sample["views"],
+            "members": sample["members"], "readers": sample["readers"],
+            "source": sample["source"], "date": day, "stored": True,
+            "status": "success" if sample["ok"] else "failure-recorded",
+            "browse_state": "not-requested", "browse": {"added": 0, "updated": 0, "total": 0},
+            "storage_mode": "legacy-unbound", "generation": "", "sequence": 0,
+            "db": str(db_path), "json": "", "report": "", "report_error": "",
+        })
+    return results
+
+
 @browser_task(safe_errors=(job_runtime.JobRuntimeError, MetricsReadError))
 def capture_all(*, docs=None, on_status=None):
     from . import config, job
     docs = _documents(config.load_docs() if docs is None else docs)
+    if local_metrics_enabled():
+        result = _capture_local(docs, on_status)
+        receipt = _Receipt({"query": "capture", "results": result}, current_scope(),
+                           "collect_all", {"docs": docs})
+        check_result(receipt)
+        return receipt
     result = job.collect_all(docs=docs, on_status=on_status)
     # The worker and runtime have already verified paths against the child's
     # configured root. The parent binds only a deep DTO to its original scope.

@@ -224,6 +224,76 @@ def _browsers(conn, doc_key, rows, ts):
                          (row["nick"],row["avatar"],row["uid_source"],last_ts,ts,doc_key,uid))
     return {"added":added,"updated":updated,"total":len(rows)}
 
+def _signed(value):
+    if value is not None and (type(value) is not int or not -(2**63) <= value < 2**63):
+        raise guard.StorageSchemaError("指标记录数值无效")
+
+
+def save_sample_local(db_path, doc_key, sample, ts, day):
+    """本机库（schema 2 旧布局）单事务写入：无账户分区、无主体证明要求。
+
+    与 save_sample 使用同一 SQL 与同一增量规则，但不经过账户 workspace；
+    任何 SQL/schema/额度错误整体回滚，不发布半条记录。
+    """
+    conn = None
+    stats = {"added": 0, "updated": 0, "total": 0}
+    try:
+        conn = guard.connect(db_path, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        guard.configure(conn)
+        _validate_read_schema(conn, doc_key, canonical=False)
+        conn.execute("BEGIN IMMEDIATE")
+        if sample["ok"] and sample["browse_state"] in ("success", "partial"):
+            added = updated = 0
+            for row in sample["rows"]:
+                uid, last_ts = row["uid"], row["last_ts"]
+                prev = conn.execute("SELECT last_ts FROM browsers WHERE doc_key=? AND uid=?",
+                                    (doc_key, uid)).fetchone()
+                if prev is None:
+                    conn.execute("INSERT INTO browsers (doc_key,uid,nick,avatar,uid_source,last_ts,"
+                                 "first_seen,last_seen) VALUES (?,?,?,?,?,?,?,?)",
+                                 (doc_key, uid, row["nick"], row["avatar"], row["uid_source"],
+                                  last_ts, ts, ts))
+                    added += 1
+                else:
+                    if last_ts is not None and (prev["last_ts"] is None or last_ts > prev["last_ts"]):
+                        updated += 1
+                    conn.execute("UPDATE browsers SET nick=?,avatar=?,uid_source=?,"
+                                 "last_ts=MAX(COALESCE(last_ts,0),COALESCE(?,0)),last_seen=? "
+                                 "WHERE doc_key=? AND uid=?",
+                                 (row["nick"], row["avatar"], row["uid_source"], last_ts, ts, doc_key, uid))
+            stats = {"added": added, "updated": updated, "total": len(sample["rows"])}
+        note = (sample["source"] if sample["ok"] and sample["views"] is None
+                and "未读取到浏览量" in sample["source"] else "")
+        conn.execute("INSERT INTO snapshots (doc_key,ts,views,members,readers,ok,message) "
+                     "VALUES (?,?,?,?,?,?,?)",
+                     (doc_key, ts, sample["views"], sample["members"], sample["readers"],
+                      int(sample["ok"]), note if sample["ok"] else sample["error"]))
+        if sample["ok"]:
+            prev = conn.execute("SELECT * FROM daily WHERE doc_key=? ORDER BY ts DESC,id DESC LIMIT 1",
+                                (doc_key,)).fetchone()
+            views, members = sample["views"], sample["members"]
+            vd = views - prev["views"] if prev and views is not None and prev["views"] is not None else None
+            md = members - prev["members"] if prev and members is not None and prev["members"] is not None else None
+            _signed(vd)
+            _signed(md)
+            conn.execute("INSERT INTO daily (doc_key,ts,date,views,members,readers,"
+                         "views_delta,members_delta) VALUES (?,?,?,?,?,?,?,?)",
+                         (doc_key, ts, day, views, members, sample["readers"], vd, md))
+        guard.commit(conn)
+        checkpoint = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if checkpoint and checkpoint[0]:
+            raise guard.StorageSchemaError("指标数据库检查点未完成")
+    except BaseException:
+        if conn is not None:
+            conn.rollback()
+        raise
+    finally:
+        if conn is not None:
+            conn.close()
+    return stats
+
+
 
 def save_sample(db_path, doc_key, sample, ts, day):
     """One IMMEDIATE transaction: browsers, snapshot and successful daily row."""
@@ -358,17 +428,21 @@ def _page(conn,doc_key,kind,limit,offset):
     return {"rows":rows,"total":int(total),"limit":limit,"offset":offset}
 
 
-def read_page(doc_key,kind,*,view,limit=2000,offset=0):
+def read_page(doc_key,kind,*,view,limit=2000,offset=0,legacy_unbound=False,path=None):
     _limit(limit,5000 if kind=="snapshots" else 2000)
-    with _owner().reader(doc_key,view=view) as conn:
+    if type(legacy_unbound) is not bool:
+        raise guard.StorageSchemaError("指标读取模式无效")
+    with _owner().reader(doc_key,view=view,legacy_unbound=legacy_unbound,path=path) as conn:
         return _page(conn,doc_key,kind,limit,offset)
 
 
-def read_snapshot(doc_key,*,view,daily_limit=30,snapshot_limit=0,offset=0):
+def read_snapshot(doc_key,*,view,daily_limit=30,snapshot_limit=0,offset=0,legacy_unbound=False,path=None):
+    if type(legacy_unbound) is not bool:
+        raise guard.StorageSchemaError("指标读取模式无效")
     _limit(daily_limit,2000,zero=True)
     _limit(snapshot_limit,5000,zero=True)
     _limit(offset,1000000,zero=True)
-    with _owner().reader(doc_key,view=view) as conn:
+    with _owner().reader(doc_key,view=view,legacy_unbound=legacy_unbound,path=path) as conn:
         daily=_page(conn,doc_key,"daily",daily_limit,offset)
         snapshots=_page(conn,doc_key,"snapshots",snapshot_limit,offset)
         latest_rows=_rows(conn.execute("SELECT * FROM daily WHERE doc_key=? ORDER BY ts DESC,id DESC LIMIT 1",(doc_key,)),1,10)
