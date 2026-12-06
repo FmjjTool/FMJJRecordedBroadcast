@@ -568,11 +568,13 @@ class TrackerPage(BasePage):
             from tracker.douyin_live import collect_and_save
             record = collect_account(acc)
             save_history(acc.get("name", "未命名"), record)
-            # 抖音账号顺带抓直播历史（独立链路，失败不影响指标采集结果）
+            # 抖音账号顺带抓直播历史（独立链路，失败不影响指标采集结果）。
+            # 走增量翻页：已缓存 87 场时原来要串行翻 18 页（每页 0.3s 等待 + RTT），
+            # 现在整页命中缓存即停，通常 1 页收工；手动「获取直播历史」仍全量核对。
             platform = (acc.get("platform") or "").strip() or parse_url(acc.get("url", ""))[0]
             live = None
             if platform == "douyin":
-                live = collect_and_save(acc, record.get("uid"))
+                live = collect_and_save(acc, record.get("uid"), incremental=True)
             return record, live
 
         def done(result, err):
@@ -596,9 +598,12 @@ class TrackerPage(BasePage):
                         card["status"].setText("完成（直播历史失败）")
                         card["status"].setToolTip(f"直播历史采集失败：{live['error']}")
                     else:
-                        card["status"].setText(f"完成 · {live['total']}场")
+                        # 增量后 total 是「本次接口条数」，展示仍用合并后的缓存总数，
+                        # 避免用户看到「完成 · 5场」误以为历史被清掉。
+                        cached = live.get("cached") or live.get("total") or 0
+                        card["status"].setText(f"完成 · {cached}场")
                         card["status"].setToolTip(
-                            f"直播历史已缓存 {live['total']} 场（本次新增 {live['new']} 场，按房间号去重）")
+                            f"直播历史已缓存 {cached} 场（本次新增 {live['new']} 场，按房间号去重）")
                     card["status"].setStyleSheet(_status_style("success"))
             if on_done:
                 on_done()

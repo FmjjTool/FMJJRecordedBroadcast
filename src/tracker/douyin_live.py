@@ -365,11 +365,19 @@ def resolve_uid_from_url(url: str) -> str:
     _invalid("链接无法解析出抖音用户标识")
 
 
-def fetch_live_history(uid: str, max_pages: int = 20) -> list:
-    """audience_show 链式翻页（每页 5 条，最多 100 场）。返回 [{start,end,dur,title,room_id,hide}]，最新在前。"""
+def fetch_live_history(uid: str, max_pages: int = 20, *, stop_keys=None) -> list:
+    """audience_show 链式翻页（每页 5 条，最多 100 场）。返回 [{start,end,dur,title,room_id,hide}]，最新在前。
+
+    stop_keys 是已缓存场次的去重键集合（room_id；无 room_id 时为 start|title），
+    与 merge_live 的 existing 完全同构。接口按 max_time 游标严格倒序，若**整页**
+    记录都命中缓存，后续只会更旧，可提前结束翻页；只要本页含一条新场次就继续翻，
+    不会漏采。传 None / 空集合时保持原全量翻页行为。
+    """
     uid = _identifier(uid, _ID_RE, "抖音用户标识无效")
     if type(max_pages) is not int or not 1 <= max_pages <= _MAX_PAGES:
         _invalid("直播历史页数需为 1–20 的整数")
+    if stop_keys is not None and not isinstance(stop_keys, (set, frozenset)):
+        _invalid("直播历史增量参数无效")
     deadline = time.monotonic() + _HISTORY_SECONDS
     rows, cursor, seen, page_keys = [], 0, set(), set()
     with closing(_session()) as session:
@@ -398,6 +406,11 @@ def fetch_live_history(uid: str, max_pages: int = 20) -> list:
                 _invalid("抖音直播历史分页未推进，请稍后重试")
             page_keys.add(key)
             rows.extend(parsed)
+            if stop_keys and parsed and all(
+                    (r["room_id"] or "%s|%s" % (r["start"], r["title"])) in stop_keys
+                    for r in parsed):
+                # 整页均为已缓存场次：游标只会继续往更旧走，提前收工。
+                break
             if not more:
                 break
             next_cursor = _number(data.get("max_time"), maximum=9223372036854775807)
@@ -461,18 +474,38 @@ def load_live_history(name: str) -> list:
 
 
 
-def collect_and_save(acc: dict, uid: str = None) -> dict:
-    """采集直播历史并合并进账号缓存（追踪页采集入口）。返回 {total, new, uid, error}。
+def _cached_keys(name: str) -> set:
+    """构造与 merge_live 完全同构的已缓存去重键；缓存不可读时退化为全量翻页。"""
+    try:
+        rows = load_live_history(name)
+    except Exception:
+        return set()
+    keys = set()
+    for row in rows:
+        room = row.get("room_id") or ""
+        fallback = "%s|%s" % (row.get("start", ""), row.get("title", ""))
+        keys.add(room or fallback)
+        if room:
+            keys.add(fallback)
+    return keys
+
+
+def collect_and_save(acc: dict, uid: str = None, *, incremental: bool = False) -> dict:
+    """采集直播历史并合并进账号缓存（追踪页采集入口）。返回 {total, new, cached, uid, error}。
 
     uid 优先级：profile 采集返回的 record.uid → 账号配置缓存的 douyin_uid → 链接解析。
+    incremental=True 时按已缓存场次增量翻页（整页命中缓存即停），用于「采集」顺带
+    抓直播历史的快路径；默认 False 保持全量翻页，供手动「获取直播历史」核对用。
     """
     try:
+        name = acc.get("name", "未命名")
         uid = (uid or "").strip() or (acc.get("douyin_uid") or "").strip()
         if not uid:
             uid = resolve_uid_from_url(acc.get("url", ""))
-        rows = fetch_live_history(uid)
-        new = save_live_history(acc.get("name", "未命名"), rows)
-        cached = len(load_live_history(acc.get("name", "未命名")))
+        stop_keys = _cached_keys(name) if incremental else None
+        rows = fetch_live_history(uid, stop_keys=stop_keys)
+        new = save_live_history(name, rows)
+        cached = len(load_live_history(name))
         _persist_uid(acc, uid)
         return {"total": len(rows), "new": new, "cached": cached, "uid": uid, "error": ""}
     except _LiveBoundaryError as exc:
