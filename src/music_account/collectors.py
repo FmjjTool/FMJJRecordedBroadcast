@@ -156,20 +156,29 @@ def _netease_json(data):
                 tree(child, depth + 1)
         elif type(value) is str and len(value) > 4096:
             raise ValueError
+    budget = [0]
     try:
-        budget = [0]
         result = json.loads(data.decode("utf-8-sig"), object_pairs_hook=pairs,
                             parse_int=integer, parse_float=invalid, parse_constant=invalid)
-        tree(result)
-        if type(result) is not dict or type(result.get("code")) is not int:
-            raise ValueError
-        if result["code"] != 200:
-            raise _NetEaseRejected("网易云暂时拒绝访问")
-        return result
-    except _NetEaseRejected:
-        raise
     except Exception:
-        raise _NetEaseRejected("网易云接口响应结构无效") from None
+        # 只报字节数与首字节类别，不输出响应内容。
+        head = data[:1]
+        raise _NetEaseRejected(
+            "网易云接口响应结构无效（非 JSON：%d 字节，首字节=%s）"
+            % (len(data or b""), head.hex() if head else "空")) from None
+    try:
+        tree(result)
+    except Exception:
+        raise _NetEaseRejected("网易云接口响应结构无效（规模超出校验上限）") from None
+    if type(result) is not dict:
+        raise _NetEaseRejected("网易云接口响应结构无效（顶层不是对象）")
+    if type(result.get("code")) is not int:
+        raise _NetEaseRejected(
+            "网易云接口响应结构无效（code 类型=%s，顶层键=%d）"
+            % (type(result.get("code")).__name__, len(result)))
+    if result["code"] != 200:
+        raise _NetEaseRejected("网易云暂时拒绝访问（code=%d）" % result["code"])
+    return result
 
 
 def _netease_profile(data, pid, kind):
