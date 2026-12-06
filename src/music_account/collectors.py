@@ -128,26 +128,26 @@ def _netease_cookie():
 
 def _netease_json(data):
     def pairs(items):
+        # 重复键按 JSON 常规语义「后者覆盖」，不再整包拒绝：
+        # 网易云响应里出现重复键时，整页指标会因此被判"结构无效"。
         result = {}
         for key, value in items:
-            if key in result:
-                raise ValueError
             result[key] = value
         return result
     def integer(value):
         if len(value) > 20:
-            raise ValueError
+            raise ValueError("int-too-long")
         return int(value)
     def invalid(_value):
-        raise ValueError
+        raise ValueError("json-constant")
     def decimal(value):
         # 网易云的 user/detail 里会出现浮点数；只要有限值就接受，
         # 非有限值（NaN/Inf）仍然拒绝（JSON 里不该出现）。
         if len(value) > 40:
-            raise ValueError
+            raise ValueError("float-too-long")
         number = float(value)
         if number != number or number in (float("inf"), float("-inf")):
-            raise ValueError
+            raise ValueError("float-nonfinite")
         return number
     def tree(value, depth=0):
         budget[0] += 1
@@ -175,8 +175,9 @@ def _netease_json(data):
         pos = getattr(exc, "pos", "")
         where = ("@%s" % pos) if isinstance(pos, int) else ""
         raise _NetEaseRejected(
-            "网易云接口响应结构无效（解析失败：%s%s；%d 字节，首字节=%s）"
-            % (type(exc).__name__, where, len(data or b""),
+            "网易云接口响应结构无效（解析失败：%s%s%s；%d 字节，首字节=%s）"
+            % (type(exc).__name__, (":" + str(exc)[:40]) if str(exc) else "",
+               where, len(data or b""),
                head.hex() if head else "空")) from None
     try:
         tree(result)
