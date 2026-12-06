@@ -1036,11 +1036,8 @@ class TcDocPage(BasePage):
         self.status_label = QLabel("")
         self.status_label.setProperty("role", "caption")
         layout.addWidget(self.status_label)
-        self.cancel_btn = QPushButton("取消")
-        self.cancel_btn.setToolTip("取消正在进行的采集 / 拉取（已完成的部分会保留）")
-        self.cancel_btn.setVisible(False)
-        self.cancel_btn.clicked.connect(self._cancel_current)
-        layout.addWidget(self.cancel_btn)
+        # 「取消」不再单独占一行：运行期间原来的按钮直接变成「取消」，
+        # 再点一次即请求取消（见 _collect / _sync_tables / _cancel_current）。
 
     # ==================== 界面拼装辅助 ====================
 
@@ -2738,6 +2735,7 @@ class TcDocPage(BasePage):
 
     def _sync_tables(self):
         if self._busy:
+            self._cancel_current()
             return
         doc = self.current_doc()
         if not doc:
@@ -2750,6 +2748,8 @@ class TcDocPage(BasePage):
         cancel = threading.Event()
         self._cancel_event = cancel
         self._set_busy(True, "正在更新本地表格快照……")
+        self.sync_btn.setText("取消")
+        self.sync_btn.setEnabled(True)
 
         def work():
             return tc_engine.job.sync_tables(
@@ -3171,7 +3171,8 @@ class TcDocPage(BasePage):
         if event is None or event.is_set():
             return
         event.set()
-        self.cancel_btn.setEnabled(False)
+        for btn in (self.collect_btn, self.sync_btn):
+            btn.setEnabled(False)
         self.status_label.setText("正在取消……（已完成的部分会保留）")
 
     def _set_busy(self, busy: bool, text: str = "", refresh: bool = True):
@@ -3191,15 +3192,16 @@ class TcDocPage(BasePage):
         if refresh and not busy and self._page_visible:
             self._refresh_active_tab()
         self.status_label.setText(text)
-        if hasattr(self, "cancel_btn"):
-            self.cancel_btn.setVisible(bool(busy) and self._cancel_event is not None)
-            self.cancel_btn.setEnabled(self._cancel_event is not None
-                                       and not self._cancel_event.is_set())
+        if not busy:
+            self.collect_btn.setText("采集指标")
+            self.sync_btn.setText("更新本地表格快照")
 
     # ==================== 采集 ====================
 
     def _collect(self):
         if self._busy:
+            # 运行中再点同一个按钮 = 取消（已完成的部分保留）。
+            self._cancel_current()
             return
         if not self.docs:
             self.app.toast("请先添加至少一个腾讯文档", "warning")
@@ -3207,6 +3209,8 @@ class TcDocPage(BasePage):
         cancel = threading.Event()
         self._cancel_event = cancel
         self._set_busy(True, "正在采集历史记录……")
+        self.collect_btn.setText("取消")
+        self.collect_btn.setEnabled(True)
         docs = [dict(doc) for doc in self.docs]
         request = self._metric_task_request = object()
 
