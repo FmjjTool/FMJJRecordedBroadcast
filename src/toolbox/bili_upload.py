@@ -776,24 +776,32 @@ class BiliUploader:
         return parts
 
     def _put_chunk(self, url, headers, chunk, upload_id, number, chunks, start, size):
-        """One bounded PUT; an unknown write outcome is never replayed."""
-        self._check_cancel()
-        response = None
-        try:
-            response = self.upos.put(url, data=chunk, headers=headers, timeout=(15, 120),
-                allow_redirects=False, params={"partNumber": number + 1, "uploadId": upload_id,
-                    "chunk": number, "chunks": chunks, "size": len(chunk), "start": start,
-                    "end": start + len(chunk), "total": size})
-            text = response.text.strip()
-        except UploadHTTPError as error:
-            if error.uncertain or response is not None:
-                raise UploadUncertainError('分片上传结果不明，已停止自动重发') from None
-            raise UploadError('分片连接未完整完成，已停止本次任务') from None
-        if 200 <= response.status_code < 300 and text in ('', 'MULTIPART_PUT_SUCCESS'):
-            return response, ''
-        if response.status_code >= 500 or 200 <= response.status_code < 400:
-            raise UploadUncertainError('分片响应未能确认写入结果，已停止自动重发')
-        return response, f'HTTP {response.status_code}'
+        """One bounded PUT; 连接阶段失败（请求未发出）可安全重试，结果不明绝不重发。"""
+        for attempt in range(4):
+            self._check_cancel()
+            response = None
+            try:
+                response = self.upos.put(url, data=chunk, headers=headers, timeout=(15, 120),
+                    allow_redirects=False, params={"partNumber": number + 1, "uploadId": upload_id,
+                        "chunk": number, "chunks": chunks, "size": len(chunk), "start": start,
+                        "end": start + len(chunk), "total": size})
+                text = response.text.strip()
+            except UploadHTTPError as error:
+                if error.uncertain or response is not None:
+                    raise UploadUncertainError('分片上传结果不明，已停止自动重发') from None
+                # 连接都没建立起来，服务端必然没收到：退避后只重传这一个分片，
+                # 不要因为一次抖动把已经传了几分钟的前面分片全部作废。
+                if attempt < 3:
+                    if self.cancel.wait(attempt + 1):
+                        raise UploadCancelled('已取消；本地视频保留') from None
+                    continue
+                raise UploadError(f"第 {number + 1}/{chunks} 个分片连接失败（网络中断或超时，"
+                                  "重试 3 次仍未恢复）；已停止本次任务") from None
+            if 200 <= response.status_code < 300 and text in ('', 'MULTIPART_PUT_SUCCESS'):
+                return response, ''
+            if response.status_code >= 500 or 200 <= response.status_code < 400:
+                raise UploadUncertainError('分片响应未能确认写入结果，已停止自动重发')
+            return response, f'HTTP {response.status_code}'
 
     def _upload_cover(self, video, cover):
         from .image_safety import image_jpeg
