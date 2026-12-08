@@ -476,7 +476,7 @@ def ingest_items(items, *, incremental: bool = False, db_path=None, projector=No
     """运行期唯一入库入口：先写 collected 主数据，增量模式再投影 increment。
 
     返回 `{平台: 新增条数}`；非增量模式返回空字典。projector 仅供隔离测试注入。
-    strict 仅用于新计划任务路径；主库成功而派生失败时抛出明确部分完成回执。
+    strict 仅用于新计划任务路径的增强存储校验；所有路径均返回明确部分失败回执。
     """
     if type(strict) is not bool:
         raise ValueError("采集存储校验模式无效")
@@ -489,12 +489,10 @@ def ingest_items(items, *, incremental: bool = False, db_path=None, projector=No
     try:
         insert_items(items, db_path=db_path, strict=strict)
     except Exception as exc:
-        if strict:
-            from toolbox.recording_file_store import RecordingPartialError
-            uncertain = isinstance(exc, RecordingPartialError)
-            raise CollectedIngestError("primary", primary_saved=None if uncertain else False,
-                                       uncertain=uncertain) from None
-        raise
+        from toolbox.recording_file_store import RecordingPartialError
+        uncertain = isinstance(exc, RecordingPartialError)
+        raise CollectedIngestError("primary", primary_saved=None if uncertain else False,
+                                   uncertain=uncertain) from None
     if not incremental:
         return {}
     if projector is None:
@@ -513,11 +511,9 @@ def ingest_items(items, *, incremental: bool = False, db_path=None, projector=No
                 raise ValueError
         return receipt
     except Exception as exc:
-        if strict:
-            from toolbox.recording_file_store import RecordingPartialError
-            raise CollectedIngestError("derived", primary_saved=True,
-                                       uncertain=isinstance(exc, RecordingPartialError)) from None
-        raise
+        from toolbox.recording_file_store import RecordingPartialError
+        raise CollectedIngestError("derived", primary_saved=True,
+                                   uncertain=isinstance(exc, RecordingPartialError)) from None
 
 
 def patch_existing_metrics(patches, *, db_path=None) -> dict:

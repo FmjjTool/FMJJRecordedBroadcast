@@ -714,7 +714,14 @@ class DouyinParser(PlatformBase):
                         if not _post_author_matches(item, sec_uid, target_uid):
                             if not profile_checked:
                                 profile_checked = True
-                                target_uid = _target_profile_uid(session.profile(sec_uid))
+                                try:
+                                    target_uid = _target_profile_uid(session.profile(sec_uid))
+                                except PostsCancelled:
+                                    raise
+                                except PostsHTTPError:
+                                    # 公开主页资料只是辅助证据，不是正常 sec_uid 的额外门槛。
+                                    # 未证明的条目仍排除；登录身份仍须通过末尾 self 校验。
+                                    target_uid = None
                             if not _post_author_matches(item, sec_uid, target_uid):
                                 rejected += 1
                                 continue

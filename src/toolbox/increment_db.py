@@ -70,8 +70,12 @@ def _connect():
     import os
     os.makedirs(p.parent, exist_ok=True)
     conn = sqlite3.connect(p, timeout=10)
-    conn.execute("PRAGMA journal_mode=WAL")
-    return conn
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+        return conn
+    except BaseException:
+        conn.close()
+        raise
 
 
 def _platform_tables(conn) -> list:
