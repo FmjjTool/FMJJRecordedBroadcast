@@ -6,7 +6,7 @@
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace, is_dataclass
+from dataclasses import asdict, dataclass, replace, is_dataclass
 from datetime import datetime
 
 from toolbox import collected_store as store
@@ -99,15 +99,12 @@ class CollectedLibrary(Sequence):
             record = _Record(storage_key, key, platform, parse_publish(published)[0])
             records.append(record)
             by_key[key] = record
-        for key, info in list(self._pending.items()):
-            if key in by_key:
-                self._pending.pop(key)
-                continue
-            record = self._record(info, key)
-            records.append(record)
-            by_key[key] = record
         self._records, self._by_key, self._aliases = records, by_key, aliases
-        self.revision += 1
+        if self._pending:
+            # 旧键存在不代表本次新快照已经保存；按内容合并、核实后再清 pending。
+            self.reveal(list(self._pending.values()), persist=False)
+        else:
+            self.revision += 1
 
     @staticmethod
     def _record(info, key):
@@ -143,28 +140,53 @@ class CollectedLibrary(Sequence):
         records.sort(key=lambda record: record.published, reverse=True)
         return CollectedView(self, records)
 
+    @staticmethod
+    def _merge(previous, current):
+        if previous is None:
+            return current
+        from toolbox.dedup import merge_collected_snapshot
+        merged = merge_collected_snapshot(asdict(previous), asdict(current))
+        return replace(current, **merged)
+
+    def _stored(self, keys):
+        try:
+            return store.read_by_keys((key for key in keys if not key.startswith("\0")),
+                                      db_path=self.db_path)
+        except Exception:
+            # 无法回读不能当作保存成功；本次快照留在会话中。
+            return {}
+
     def reveal(self, infos, *, persist=True):
-        new, seen = [], set()
+        incoming = {}
         for info in infos:
             if info is None:
                 continue
             key = collect_key(info) or f"\0pending:{id(info)}"
-            if key in seen:
-                continue
-            seen.add(key)
-            new.append((key, info))
-        if not new:
+            incoming[key] = self._merge(incoming.get(key), info)
+        if not incoming:
             return 0
+        stored = self._stored(incoming)
+        snapshots = {}
+        for key, info in incoming.items():
+            previous = self._merge(stored.get(key), self._pending[key]) if key in self._pending else stored.get(key)
+            snapshots[key] = self._merge(previous, info)
         if persist:
-            store.insert_items([info for _key, info in new], db_path=self.db_path)
-        try:
-            saved = store.existing_keys((collect_key(info) for _key, info in new), self.db_path)
-        except Exception:
-            saved = set()
-        for key, info in new:
-            # 同键是一次有效重采集：刷新目录元数据与 revision，不复制展示行。
-            if key in self._pending and collect_key(info) in saved:
+            try:
+                store.insert_items(list(snapshots.values()), db_path=self.db_path)
+            except Exception:
+                # 原库事务失败不应丢失本次已解析的结果；不自动重试写入。
+                pass
+            stored = self._stored(snapshots)
+        for key, info in snapshots.items():
+            saved = stored.get(key)
+            merged = self._merge(saved, info)
+            # 必须核实当前内容已被覆盖，不能仅凭同键旧行就清除 pending。
+            if saved is not None and merged == saved:
                 self._pending.pop(key, None)
+                info = saved
+            else:
+                self._pending[key] = merged
+                info = merged
             record = self._record(info, key)
             previous = self._by_key.get(key)
             if previous is None:
@@ -174,10 +196,9 @@ class CollectedLibrary(Sequence):
             self._by_key[key] = record
             if record.storage_key and record.storage_key != key:
                 self._aliases.setdefault(key, []).append(record.storage_key)
-            if record.storage_key not in saved or not collect_key(info):
-                self._pending[key] = info
         self.revision += 1
-        return len(new)
+        # 是本批有效结果键数，而非新增数据库行数；重复作品同样刷新会话。
+        return len(snapshots)
 
     def append(self, info):
         self.reveal([info])
@@ -186,15 +207,8 @@ class CollectedLibrary(Sequence):
         self.reveal(infos)
 
     def flush(self):
-        if not self._pending:
-            return
-        store.insert_items(self._pending.values(), db_path=self.db_path)
-        try:
-            saved = store.existing_keys((collect_key(i) for i in self._pending.values()), self.db_path)
-        except Exception:
-            return
-        self._pending = {key: info for key, info in self._pending.items()
-                         if not collect_key(info) or collect_key(info) not in saved}
+        if self._pending:
+            self.reveal(list(self._pending.values()))
 
     def remove_keys(self, keys):
         keys = set(keys)

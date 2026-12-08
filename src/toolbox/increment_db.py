@@ -158,8 +158,14 @@ def _row_of(info, now_str: str) -> tuple:
         key = collect_key(info)
         platform = getattr(info, "platform", "") or ""
         data = asdict(info) if is_dataclass(info) else {}
-    if not key:
-        key = f"nokey_{time.time_ns()}"
+    if not key or len(key) > 2048:
+        raise ValueError("增量条目缺少稳定标识或超过存储预算")
+    platform = _norm_platform(platform)
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", platform) or platform.startswith("sqlite_"):
+        raise ValueError("增量条目的平台标识无效")
+    payload = json.dumps(data, ensure_ascii=False, allow_nan=False)
+    if len(payload.encode("utf-8")) > 1024**2:
+        raise ValueError("增量条目超过存储预算")
 
     def d(k):
         v = data.get(k)
@@ -176,10 +182,10 @@ def _row_of(info, now_str: str) -> tuple:
         int(_to_int(d("coin_count"))), int(_to_int(d("duration"))),
         d("description"), d("cover_url"), d("video_url"),
         tags or "", d("category"), d("music"),
-        json.dumps(data, ensure_ascii=False) if data else "{}",
+        payload,
         _content_key(d("title"), d("author")),
     )
-    return _norm_platform(platform), row
+    return platform, row
 
 
 def _ensure_migrated(conn, *, commit=True):
@@ -250,12 +256,15 @@ def _strict_schema(conn):
 def _write_platform_rows(conn, platform, rows):
     """同键刷新归档列与完整原文；保留 rowid，回执只计真正新行。"""
     from toolbox.dedup import merge_collected_snapshot
+    from toolbox.collected_sqlite_store import BatchBudget
+    budget = BatchBudget([])
     added = 0
     columns = ", ".join(f'"{name}"' for name in _COL_NAMES)
     for row in rows:
         old = conn.execute(f'SELECT {columns} FROM "{platform}" WHERE dedup_key=?',
                            (row[0],)).fetchone()
         if old is None:
+            budget.add(row)
             conn.execute(f'INSERT INTO "{platform}" ({columns}) '
                          f'VALUES ({", ".join("?" * len(_COL_NAMES))})', row)
             added += 1
@@ -274,6 +283,7 @@ def _write_platform_rows(conn, platform, rows):
         target, updated = _row_of(merged, row[1])
         if target != platform or updated[0] != row[0]:
             raise ValueError("增量归档作品身份不一致，原记录保留")
+        budget.add(updated)
         conn.execute(f'UPDATE "{platform}" SET '
                      + ", ".join(f'"{name}"=?' for name in _COL_NAMES[1:])
                      + ' WHERE dedup_key=?', updated[1:] + (row[0],))
@@ -301,27 +311,24 @@ def save_incremental(posts, *, strict: bool = False) -> dict:
     from datetime import datetime
     if type(strict) is not bool:
         raise ValueError("增量归档校验模式无效")
+    from toolbox.collected_sqlite_store import BatchBudget
     if strict:
-        from toolbox.collected_sqlite_store import BatchBudget
         budget = BatchBudget(posts)
+    else:
+        budget = BatchBudget([])
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     rows_by_platform: dict[str, list] = {}
     for p in posts or []:
         if p is None:
-            if strict:
-                raise ValueError("增量归档批次含空条目，未写入本批次")
-            continue
+            raise ValueError("增量归档批次含空条目，未写入本批次")
         try:
             platform, row = _row_of(p, now_str)
-            if strict and (not row[0] or platform not in {"bilibili", "acfun", "douyin",
-                           "weibo", "kuaishou", "xiaohongshu"}):
+            if strict and platform not in {"bilibili", "acfun", "douyin",
+                                          "weibo", "kuaishou", "xiaohongshu"}:
                 raise ValueError
-            if strict:
-                budget.add(row)
+            budget.add(row)
         except Exception:
-            if strict:
-                raise ValueError("增量归档含无效条目，未写入本批次") from None
-            continue
+            raise ValueError("增量归档含无效条目，未写入本批次") from None
         rows_by_platform.setdefault(platform, []).append(row)
     if not rows_by_platform:
         return {}
@@ -332,20 +339,22 @@ def save_incremental(posts, *, strict: bool = False) -> dict:
                 return _strict_save(rows_by_platform)
             conn = _connect()
             try:
-                _ensure_migrated(conn)
+                conn.execute("BEGIN IMMEDIATE")
+                _ensure_migrated(conn, commit=False)
                 for platform, rows in rows_by_platform.items():
                     _ensure_table(conn, platform)
                     added[platform] = _write_platform_rows(conn, platform, rows)
                 conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
             finally:
                 conn.close()
     except Exception as exc:
-        if strict:
-            from toolbox.recording_file_store import RecordingPartialError
-            if isinstance(exc, RecordingPartialError):
-                raise
-            raise RuntimeError("增量归档写入失败，原有完整记录保留") from None
-        pass
+        from toolbox.recording_file_store import RecordingPartialError
+        if isinstance(exc, RecordingPartialError):
+            raise
+        raise RuntimeError("增量归档写入失败，原有完整记录保留") from None
     return added
 
 

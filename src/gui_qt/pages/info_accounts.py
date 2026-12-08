@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 
 from toolbox import download_ops
 from gui_qt import theme
-from gui_qt.common import FlowLayout, _collect, _db_insert, icon_button, post_to_main, refresh_results_count, run_bg
+from gui_qt.common import FlowLayout, _collect, icon_button, post_to_main, refresh_results_count, run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
 from gui_qt.row_widgets import ElidedLabel, RowCheckList
@@ -661,7 +661,10 @@ class InfoAccountsPage(BasePage):
         if not lines:
             self.app.toast("请输入账号主页或作品链接（一行一个）", "warning")
             return
+        self._flush_reveal_queue()
         self._batch_running = True
+        self._batch_revealed = 0
+        self._batch_reveal_failed = 0
         incremental = self.inc_check.isChecked()
         # 取消后仍在后台收尾的旧采集轮次立即判为过期，避免其日志混进批量处理。
         # 单链接解析也沿用这一轮次，把已落库作品交给主线程揭示到结果池。
@@ -680,7 +683,8 @@ class InfoAccountsPage(BasePage):
         def work():
             from accounts_manager import add_account, load_accounts
             from platforms.account_names import fetch_display_name
-            ok_acc = dup_acc = ok_post = new_posts = fail = 0
+            from toolbox.account_collection import persist_collection_batch, collection_save_error
+            ok_acc = dup_acc = ok_post = parse_fail = save_fail = 0
             cancelled = False
             existing = {a.url for a in load_accounts()}
             for idx, raw in enumerate(lines, 1):
@@ -712,30 +716,23 @@ class InfoAccountsPage(BasePage):
                     continue
                 try:
                     info = download_ops.parse_url_info(raw)
-                except Exception as e:  # noqa: BLE001
-                    fail += 1
-                    self._log(f"{prefix} {url[:70]}（{e}）")
+                except Exception:  # noqa: BLE001 - 不回显解析器的底层异常
+                    parse_fail += 1
+                    self._log(f"{prefix} 作品解析失败：未取得有效作品，请检查链接或平台状态后重试")
                     continue
                 if self._batch_cancel_evt.is_set():
                     cancelled = True
                     break
-                # 持久化在后台批处理线程完成；结果目录只由主线程揭示，
-                # 与账号采集保持同一条「入库 → 会话池」链路。
-                save_error = None
+                # 后台经 L3 保存；主线程实际接收快照后才记录入池成功。
                 try:
-                    from toolbox.collected_store import ingest_items
-                    ingest_items([info], incremental=incremental)
-                except Exception as e:  # noqa: BLE001
-                    save_error = e
-                post_to_main(self._enqueue_reveal, [info], batch_round_id)
+                    save_message, _receipt = persist_collection_batch([info], incremental)
+                except Exception as exc:  # noqa: BLE001
+                    save_fail += 1
+                    save_message = collection_save_error(exc)
                 ok_post += 1
-                new_posts += 1
-                if save_error is None:
-                    self._log(f"已加入「已获取」并完成保存：{info.summary()}")
-                else:
-                    fail += 1
-                    self._log(f"{prefix} 已加入「已获取」，保存失败（待重试）：{str(save_error)[:80]}")
-            return ok_acc, dup_acc, ok_post, new_posts, fail, cancelled
+                post_to_main(self._reveal_parsed_result, info, batch_round_id,
+                             prefix, save_message)
+            return ok_acc, dup_acc, ok_post, parse_fail, save_fail, cancelled
 
         def done(result, err):
             self._batch_running = False
@@ -750,12 +747,14 @@ class InfoAccountsPage(BasePage):
                 self._log(f"批量处理失败: {err}")
                 self.prog_label.setText("批量处理失败")
                 return
-            ok_acc, dup_acc, ok_post, new_posts, fail, cancelled = result
+            ok_acc, dup_acc, ok_post, parse_fail, save_fail, cancelled = result
             self._set_batch_progress(len(lines), len(lines),
                                      "已取消" if cancelled else "批量处理完成")
             head = "已取消" if cancelled else "批量处理完成"
             self._log(f"{head}：账号新增 {ok_acc}（重复 {dup_acc}） / "
-                      f"作品解析成功 {ok_post}（进入结果池 {new_posts}，失败 {fail}）")
+                      f"作品解析成功 {ok_post}（进入结果池 {self._batch_revealed}，"
+                      f"解析失败 {parse_fail}，保存失败 {save_fail}，"
+                      f"入池失败 {self._batch_reveal_failed}）")
             refresh_results_count(self.app)
             if ok_acc:
                 # 账号有变化才重建列表/分组下拉（避免无谓重绘）
@@ -763,6 +762,22 @@ class InfoAccountsPage(BasePage):
                 self._refresh_gid_menus()
 
         run_bg(work, done)
+
+    def _reveal_parsed_result(self, info, round_id, prefix, save_message):
+        """只在主线程接收本次快照；保存失败仍可进入待保存的会话结果。"""
+        try:
+            accepted = _collect([info], persist=False)
+        except Exception:
+            accepted = 0
+        if round_id != self._fetch_round:
+            return  # 过期结果仍保留，但不污染新一轮日志和统计。
+        if not accepted:
+            self._batch_reveal_failed += 1
+            self.log_text.append(f"{prefix} 结果入池失败：作品身份或结果目录未确认；请核对后重试。{save_message}")
+            return
+        self._batch_revealed += 1
+        self.log_text.append(f"{prefix} 作品已进入「采集结果」；{save_message}")
+        refresh_results_count(self.app)
 
     def _set_batch_progress(self, done, total, label):
         """批量处理进度（主线程调用；与账号采集共用进度条）。"""
@@ -891,11 +906,12 @@ class InfoAccountsPage(BasePage):
                 self.prog_label.setText("获取失败")
                 return
             total, _log, new_posts = result
+            self._flush_reveal_queue()
             if cancel_evt.is_set():
-                self.log_text.append(f"\n已取消（本次已获取 {total} 条，已存入「已获取」）")
+                self.log_text.append(f"\n已取消（本次已获取 {total} 条；保存状态见逐账号日志）")
                 self.prog_label.setText("已取消")
             else:
-                self.log_text.append(f"\n共获取 {total} 条（已存入「已获取」）")
+                self.log_text.append(f"\n共获取 {total} 条（结果池已刷新；保存状态见逐账号日志）")
                 if not self.auto_dl_check.isChecked():
                     self.prog_label.setText("获取完成")
             if not self._reveal_queue:
@@ -954,12 +970,16 @@ class InfoAccountsPage(BasePage):
         if not self._reveal_queue:
             return
         item = self._reveal_queue.popleft()
-        added = _collect([item], persist=False)
-        if added:
+        try:
+            accepted = _collect([item], persist=False)
+        except Exception:
+            accepted = 0
+            self.log_text.append("结果入池失败：作品身份或结果目录未确认，请核对后重试")
+        if accepted:
             refresh_results_count(self.app)
         if self._reveal_queue:
-            # 重复条目（抖音 on_items 已提前抛过）不占 150ms 节奏
-            self._reveal_timer.start(150 if added else 0)
+            # 同键重采集也会刷新快照，不再以新增行数决定是否揭示。
+            self._reveal_timer.start(150 if accepted else 0)
 
     def _flush_reveal_queue(self):
         """新一轮开始前清空旧队列：全部并入内存，避免旧结果卡在队列里。"""
@@ -968,7 +988,11 @@ class InfoAccountsPage(BasePage):
         self._reveal_queue = deque()
         if not pending:
             return
-        _collect(pending, persist=False)
+        for info in pending:
+            try:
+                _collect([info], persist=False)
+            except Exception:
+                self.log_text.append("结果入池失败：作品身份或结果目录未确认，请核对后重试")
         refresh_results_count(self.app)
 
     def _resolve_target_accounts(self):
@@ -1009,39 +1033,15 @@ class InfoAccountsPage(BasePage):
             incremental=incremental, on_event=on_event,
             pause_event=pause_event, cancel_event=cancel_event,
             date_start=date_start, date_end=date_end, round_id=round_id,
-            insert_items=_db_insert,
             reveal_items=lambda items, rid: post_to_main(
                 self._enqueue_reveal, items, rid),
             persist_batch=self._persist_batch,
         )
 
     def _persist_batch(self, posts, incremental):
-        """单账号最终入库/导出：一次写入 collected 主数据，增量模式再投影 increment。
-
-        流式解析的早期预览仍走 insert_items；这里只在账号完成时落最终结果。
-        返回 (短消息, 增量模式=平台->新增数 dict / 导出模式=写出文件数 int)。
-        """
-        try:
-            from toolbox.collected_store import ingest_items
-            added = ingest_items(posts, incremental=incremental)
-            if incremental:
-                parts = "、".join(f"{p} +{n}" for p, n in added.items() if n)
-                suffix = f"新建归档行 {parts}" if parts else "作品已合并到已有归档"
-                msg = f"本次 {len(posts)} 条已写入增量归档（{suffix}）"
-                return msg, added
-            from toolbox.config_manager import get_export_subdir
-            out_dir = str(get_export_subdir("video_data"))
-            from exporters import export_per_video_flat
-            paths, skipped = export_per_video_flat(posts, output_dir=out_dir,
-                                                   formats=["json", "md"], skip_existing=True)
-            if skipped and not paths:
-                return f"文件已存在，跳过（{len(skipped)} 个）", len(paths)
-            msg = f"已导出 {len(paths)} 个文件"
-            if skipped:
-                msg += f"（跳过 {len(skipped)} 个已存在）"
-            return msg, len(paths)
-        except Exception as e:
-            return f"保存失败: {e}", {}
+        """L2 只接入 Qt-free 保存用例，不吞掉部分完成回执。"""
+        from toolbox.account_collection import persist_collection_batch
+        return persist_collection_batch(posts, incremental, export_files=True)
 
     # ---------- 增量模式勾选持久化 ----------
     @staticmethod
@@ -1362,11 +1362,12 @@ class InfoAccountsPage(BasePage):
                 self.prog_label.setText("会话定时失败")
                 return
             total, _log, new_posts = result
+            self._flush_reveal_queue()
             if cancel_evt.is_set():
-                self.log_text.append(f"[{ts}] 会话定时已取消（已获取 {total} 条）")
+                self.log_text.append(f"[{ts}] 会话定时已取消（已获取 {total} 条；保存状态见逐账号日志）")
                 self.prog_label.setText("已取消")
             else:
-                self.log_text.append(f"[{ts}] 会话定时[{mode}]完成：共 {total} 条（已存入「已获取」）")
+                self.log_text.append(f"[{ts}] 会话定时[{mode}]完成：共 {total} 条（结果池已刷新；保存状态见逐账号日志）")
             if not self._reveal_queue:
                 refresh_results_count(self.app)
             # 获取后自动下载（勾选后会话定时也生效：保存+下载一次性）

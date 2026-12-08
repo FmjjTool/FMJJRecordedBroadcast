@@ -189,6 +189,44 @@ def _freshness_warning(platform, parser, account, posts):
             "可能未取到最新（游客态或登录失效时常见）")
 
 
+def persist_collection_batch(posts, incremental, *, export_files=False):
+    """Qt-free 保存用例；页面不直接调用主库或派生归档设施。
+
+    同键仍更新快照；返回的新增归档行数不作为本次结果是否入池的条件。
+    主库/归档失败沿用存储 owner 的类型化回执，不吞错或自动重试。
+    """
+    if type(incremental) is not bool or type(export_files) is not bool:
+        raise ValueError("采集保存模式无效")
+    from toolbox.collected_store import ingest_items
+    added = ingest_items(posts, incremental=incremental)
+    if incremental:
+        parts = "、".join(f"{platform} +{n}" for platform, n in added.items() if n)
+        suffix = f"新建归档行 {parts}" if parts else "作品快照已合并更新"
+        return f"本次 {len(posts)} 条已保存到主库及增量归档（{suffix}）", added
+    if not export_files or not posts:
+        return f"本次 {len(posts)} 条主数据已保存", {}
+    from toolbox.config_manager import get_export_subdir
+    from exporters import export_per_video_flat
+    try:
+        paths, skipped = export_per_video_flat(
+            posts, output_dir=str(get_export_subdir("video_data")),
+            formats=["json", "md"], skip_existing=True)
+    except Exception:
+        return "主数据已保存；文件导出失败，请检查导出目录后重试", 0
+    msg = f"主数据已保存，已导出 {len(paths)} 个文件"
+    if skipped:
+        msg += f"（保留 {len(skipped)} 个已有文件）"
+    return msg, len(paths)
+
+
+def collection_save_error(error):
+    """仅类型化回执可显示细节；不回显底层异常中的路径或凭据。"""
+    from toolbox.collected_store import CollectedIngestError
+    if isinstance(error, CollectedIngestError):
+        return f"保存失败：{error}"
+    return "保存失败：本次保存未确认，请核对采集结果后重试"
+
+
 def collect_accounts(
     accounts, count, *,
     rate_count=0, rate_interval=0, incremental=False,
@@ -422,6 +460,7 @@ def collect_accounts(
     per_platform = {}
     done_order = []
     results = {}
+    accepted_posts = {}
     total_added = {}
     total_files = 0
     try:
@@ -474,20 +513,31 @@ def collect_accounts(
                 save_msg = ""
                 # A pause blocks new persistence. Cancellation retains already fetched
                 # partial results, matching the desktop's existing cancellation contract.
-                with _scope():
-                    if not _cancelled():
-                        _ready()
-                    if persist_batch is not None:
-                        save_msg, saved = persist_batch(posts, incremental)
-                    else:
-                        if insert_items is not None:
-                            insert_items(posts)
-                        if export_batch is not None:
-                            save_msg, saved = export_batch(posts, incremental)
-                if reveal_items is not None:
-                    reveal_items(posts, round_id)
+                save_failed = False
+                try:
+                    with _scope():
+                        if not _cancelled():
+                            _ready()
+                        if persist_batch is not None:
+                            save_msg, saved = persist_batch(posts, incremental)
+                        else:
+                            if insert_items is not None:
+                                insert_items(posts)
+                            if export_batch is not None:
+                                save_msg, saved = export_batch(posts, incremental)
+                except Exception as exc:
+                    save_failed = True
+                    save_msg = collection_save_error(exc)
                 if save_msg:
                     emit(f"[{i}/{n}] {save_msg}")
+                if save_failed and reveal_items is None:
+                    # 无会话消费者时，不把未确认持久化的结果冒充已入库；其它账号继续。
+                    if on_event is not None:
+                        on_event({"type": "account", "status": "error"})
+                    continue
+                if reveal_items is not None:
+                    reveal_items(posts, round_id)
+                accepted_posts[i] = posts
                 if incremental and isinstance(saved, dict):
                     for p, cnt in saved.items():
                         total_added[p] = total_added.get(p, 0) + cnt
@@ -496,7 +546,7 @@ def collect_accounts(
                 all_posts.extend(posts)
                 total += len(posts)
                 if on_event is not None:
-                    on_event({"type": "account", "status": "done"})
+                    on_event({"type": "account", "status": "error" if save_failed else "done"})
                 per_platform[platform] = per_platform.get(platform, 0) + len(posts)
                 dyns = sum(1 for p in posts if getattr(p, "kind", "") == "dynamic")
                 videos = len(posts) - dyns
@@ -517,7 +567,7 @@ def collect_accounts(
                     emit(f"      …等共 {len(posts)} 条")
     finally:
         _release_stdout(proxy)
-    all_posts = [p for i in sorted(results) for p in results[i][2]]
+    all_posts = [p for i in sorted(accepted_posts) for p in accepted_posts[i]]
     if all_posts:
         if incremental and persist_batch is None:
             from toolbox import increment_db
@@ -525,7 +575,7 @@ def collect_accounts(
                 parts = "、".join(f"{p} +{v}" for p, v in total_added.items() if v)
                 emit(f"已增量写入数据库: {increment_db.db_path()}（{parts}）")
             else:
-                emit(f"无新增（已全部在库中）: {increment_db.db_path()}")
+                emit("本次结果已保留；同键作品合并更新，未新建归档行")
         elif persist_batch is None:
             from toolbox.config_manager import get_export_subdir
             emit(f"已单独导出 {total_files} 个文件到 {get_export_subdir('video_data')}")
