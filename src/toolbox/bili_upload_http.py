@@ -85,11 +85,6 @@ class Response:
         self.headers = requests.structures.CaseInsensitiveDict(headers)
         self.content = body
 
-
-def response_headers(pairs):
-    """只保留需要的响应头。HTTP 头大小写不统一，必须按小写比较，
-    否则 B站返回的 `ETag` 会被当成无关头丢掉，分片校验随之失败。"""
-    return {key: value for key, value in pairs if key.lower() in {'content-type', 'etag'}}
     @property
     def text(self):
         try:
@@ -111,6 +106,12 @@ def response_headers(pairs):
 
     def close(self):
         pass
+
+
+def response_headers(pairs):
+    """只保留需要的响应头。HTTP 头大小写不统一，必须按小写比较，
+    否则 B站返回的 `ETag` 会被当成无关头丢掉，分片校验随之失败。"""
+    return {key: value for key, value in pairs if key.lower() in {'content-type', 'etag'}}
 
 
 class Session:
