@@ -215,8 +215,9 @@ def _display_text(value, limit):
 
 def _repo_rows(gitops, wiki_cfg) -> list[dict]:
     rows = []
-    for name in ("mandisa-miniprogram", "webwiki-api", "webwiki"):
-        label = wiki_cfg.REPO_LABELS.get(name, name)
+    for option in wiki_cfg.REPO_OPTIONS:
+        name = option["name"]
+        label = option["label"]
         try:
             state = gitops.repo_state(name)
         except Exception as exc:
@@ -346,7 +347,7 @@ def overview() -> dict:
 
 @_site_operation
 def deploy(payload: dict, on_log=None, is_cancelled=None) -> dict:
-    """一键部署 Wiki：更新三仓库 → 装依赖 → 重建 / 构建 → 启动网页 + API。"""
+    """一键部署 Wiki：更新全部仓库 → 装依赖 → 重建 / 构建 → 启动网页 + API。"""
     from toolbox.webwiki import deploy as build_owner
     capability = build_owner.frontend_build_capability()
     if capability.get("available") is not True:

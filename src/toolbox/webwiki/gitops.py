@@ -62,6 +62,8 @@ def _git(log, args, cwd, token: str = "", check: bool = True, title: str = ""):
 def repo_target(name: str, root: Path | None = None) -> Path:
     if name == "mandisa-miniprogram":
         return config.miniapp_dir(root)
+    if name == "mandisa-miniprogram-api":
+        return config.miniapp_api_dir(root)
     if name == "webwiki":
         return config.web_dir(root)
     if name == "webwiki-api":
@@ -225,5 +227,5 @@ def pull_repositories(repositories, token: str, log, root: Path | None = None,
 
 
 def pull_all(token: str, log, root: Path | None = None) -> str:
-    """兼容入口：更新三个仓库，不构建 / 启动服务。"""
+    """兼容入口：更新全部仓库，不构建 / 启动服务。"""
     return pull_repositories("all", token, log, root)

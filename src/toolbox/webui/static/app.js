@@ -4269,7 +4269,8 @@
         class: 'select',
         title: '单独更新只同步代码，不构建或启动服务'
       });
-      repoSelect.appendChild(h('option', { value: 'all' }, '全部仓库（3）'));
+      repoSelect.appendChild(h('option', { value: 'all' },
+        '全部仓库（' + ((data.repo_options || []).length) + '）'));
       (data.repo_options || []).forEach(function (repo) {
         repoSelect.appendChild(h('option', {
           value: repo.name,
@@ -4493,10 +4494,14 @@
         [repoSelect]);
       });
       deployBtn.addEventListener('click', function () {
+        var repoLabels = (data.repo_options || []).map(function (repo) {
+          return repo.label;
+        });
         wikiAction(deployBtn, '/api/tools/localwiki/deploy', { confirmed: true },
-          '一键部署会：更新微信小程序主程序、Wiki API、Wiki 网站前端 3 个仓库 → '
+          '一键部署会：更新' + (repoLabels.length ? repoLabels.join('、') + ' '
+            + repoLabels.length + ' 个仓库' : '全部仓库') + ' → '
           + '安装 Python 与 Node 依赖 → 重建站点数据 → 构建前端 → '
-          + '启动 Wiki 网站（网页 + API）。不会打开微信开发者工具或发布小程序。'
+          + '启动 Wiki 网站（网页 + API）。不会打开微信开发者工具、启动小程序后端或发布小程序。'
           + '需要桌面端已登录 GitHub。确认继续？');
       });
       startProjectBtn.addEventListener('click', function () {

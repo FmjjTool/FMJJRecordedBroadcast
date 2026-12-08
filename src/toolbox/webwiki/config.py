@@ -27,6 +27,8 @@ from toolbox.config_manager import (
 
 REPO_URLS = {
     "mandisa-miniprogram": "https://github.com/FmjjTool/mandisa-miniprogram.git",
+    "mandisa-miniprogram-api":
+        "https://github.com/FmjjTool/mandisa-miniprogram-api.git",
     "webwiki": "https://github.com/FmjjTool/webwiki.git",
     "webwiki-api": "https://github.com/FmjjTool/webwiki-api.git",
 }
@@ -34,14 +36,18 @@ REPO_URLS = {
 # 微信小程序与 Wiki 网站是独立项目；各自仓库按固定分支更新。
 REPO_BRANCHES = {
     "mandisa-miniprogram": "master",
+    "mandisa-miniprogram-api": "main",
     "webwiki": "main",
     "webwiki-api": "main",
 }
 
-# 仓库同步和可运行的网站服务是两个不同范围；此映射供桌面与 WebUI 共用。
+# 仓库同步和可运行的网站服务是两个不同范围；此映射供桌面与 WebUI 共用，
+# 页面上的数量、状态与更新范围都从这里派生，不在界面里写死个数。
 REPO_OPTIONS = (
     {"name": "mandisa-miniprogram", "label": "微信小程序主程序",
      "description": "独立的小程序项目，可在微信开发者工具中打开"},
+    {"name": "mandisa-miniprogram-api", "label": "微信小程序后端",
+     "description": "小程序的登录与用户接口服务，只同步代码，不在本页启动"},
     {"name": "webwiki-api", "label": "Wiki API",
      "description": "本地 Wiki 网站的数据接口"},
     {"name": "webwiki", "label": "Wiki 网站前端",
@@ -88,6 +94,11 @@ def api_dir(root: Path | None = None) -> Path:
 def miniapp_dir(root: Path | None = None) -> Path:
     """微信小程序主程序仓库目录；由微信开发者工具打开，不参与 Wiki 构建。"""
     return Path(root or root_dir()) / "mandisa-miniprogram"
+
+
+def miniapp_api_dir(root: Path | None = None) -> Path:
+    """微信小程序后端仓库目录；只做代码同步，本页不安装或启动该服务。"""
+    return Path(root or root_dir()) / "mandisa-miniprogram-api"
 
 
 def venv_dir(root: Path | None = None) -> Path:

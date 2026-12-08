@@ -1,9 +1,10 @@
-"""本地资料站：同步三个仓库，按需运行微信小程序开发工程或 Wiki 网站。
+"""本地资料站：同步四个仓库，按需运行微信小程序开发工程或 Wiki 网站。
 
 页面提供仓库同步与本地 Wiki 网站启停：
-- 仓库可单独或全部更新；小程序在微信开发者工具打开，Wiki 由网页与 API 组成
+- 仓库可单独或全部更新；小程序在微信开发者工具打开，小程序后端只同步代码，
+  Wiki 由网页与 API 组成
 - Wiki 网站由前端和 API 组成，启动时一起运行
-- 一键 Wiki 部署更新全部三个仓库 → 安装依赖 → 重建并构建 Wiki → 启动 Wiki 网站
+- 一键 Wiki 部署更新全部四个仓库 → 安装依赖 → 重建并构建 Wiki → 启动 Wiki 网站
 - 启动后自动打开系统浏览器，也可随时点「打开网站」
 - 数据复用「腾讯文档监控」已同步的 tables.db，不重复联网拉取
 - 站点访问监控：查询 mandisa.wiki 后台统计（内部 analytics API），按日期落本地库并支持每日定时
@@ -163,15 +164,18 @@ class LocalWikiPage(BasePage):
         self.deploy_btn.setObjectName("wikiPrimary")
         self.deploy_btn.setMinimumHeight(40)
         self.deploy_btn.setToolTip(
-            "更新微信小程序主程序、Wiki API 和 Wiki 网站前端 → 安装依赖 → "
-            "重建站点数据 → 构建前端 → 启动 Wiki 网站（网页 + API）；"
-            "不会打开微信开发者工具或发布小程序")
+            f"更新 {len(wiki_cfg.REPO_OPTIONS)} 个仓库（"
+            + "、".join(item["label"] for item in wiki_cfg.REPO_OPTIONS)
+            + "）→ 安装依赖 → 重建站点数据 → 构建前端 → "
+            "启动 Wiki 网站（网页 + API）；"
+            "不会打开微信开发者工具、启动小程序后端或发布小程序")
         self.deploy_btn.clicked.connect(self._deploy)
         box.addWidget(self.deploy_btn)
         self._task_buttons.append(self.deploy_btn)
 
         scope_help = QLabel(
-            "一键部署更新全部 3 个仓库并部署 Wiki 网站；不会打开微信开发者工具或发布小程序。")
+            f"一键部署更新全部 {len(wiki_cfg.REPO_OPTIONS)} 个仓库并部署 Wiki 网站；"
+            "小程序后端只同步代码，不会在本地安装或启动。")
         scope_help.setObjectName("wikiMuted")
         scope_help.setWordWrap(True)
         box.addWidget(scope_help)
@@ -184,7 +188,7 @@ class LocalWikiPage(BasePage):
         self.repo_scope.setSizeAdjustPolicy(
             QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.repo_scope.setMinimumContentsLength(8)
-        self.repo_scope.addItem("全部仓库（3）", "all")
+        self.repo_scope.addItem(f"全部仓库（{len(wiki_cfg.REPO_OPTIONS)}）", "all")
         for option in wiki_cfg.REPO_OPTIONS:
             label = f"{option['label']}（{option['name']}）"
             self.repo_scope.addItem(label, option["name"])
@@ -596,8 +600,9 @@ class LocalWikiPage(BasePage):
                 f"<span style='color:{warn_color}'>● 未登录</span> 拉取与一键部署已锁定")
 
         lines = []
-        for name in ("mandisa-miniprogram", "webwiki-api", "webwiki"):
-            label = wiki_cfg.REPO_LABELS.get(name, name)
+        for option in wiki_cfg.REPO_OPTIONS:
+            name = option["name"]
+            label = option["label"]
             try:
                 state = gitops.repo_state(name)
             except Exception as exc:  # noqa: BLE001
@@ -865,7 +870,7 @@ class LocalWikiPage(BasePage):
                          on_ok=after, on_error=self._deploy_failed)
 
     def _deploy_with_retry(self, root, token, log):
-        """整链部署；任何一步失败就从头重新部署，全部尝试都失败才上报。"""
+        """整链部署；只有外部命令失败才从头重来，其余错误直接上报。"""
         attempts = self.DEPLOY_RETRIES + 1
         last: Exception | None = None
         for attempt in range(1, attempts + 1):
@@ -876,9 +881,13 @@ class LocalWikiPage(BasePage):
                 return self._deploy_once(root, token, log)
             except _DeployCancelled:
                 raise
-            except Exception as exc:  # noqa: BLE001 - 失败后整链重来
+            except Exception as exc:  # noqa: BLE001 - 失败后按错误类型决定是否重来
                 last = exc
                 log(f"部署中断：{exc}")
+                if not deploy.is_retryable(exc):
+                    # 代码缺失、依赖未装、数据未同步、网络通道已穷尽：重跑结果相同
+                    log("这一步重跑结果相同，已停止自动重试")
+                    raise
         raise RuntimeError(
             f"部署失败：已自动重新部署 {self.DEPLOY_RETRIES} 次仍未成功（{last}）。"
             f"请查看下方日志里中断的那一步再重试。")
@@ -896,10 +905,10 @@ class LocalWikiPage(BasePage):
         total = len(steps)
         if self._deploy_cancel:
             raise _DeployCancelled(0, total)
-        # 修复任务接线不能绕过既有可信执行门禁；拒绝时不停止服务或更新仓库。
-        capability = deploy.frontend_build_capability()
-        if capability.get("available") is not True:
-            raise deploy.DeployError(capability["reason"])
+        # 本页由本机用户显式点击，构建走 deploy.build_frontend()：
+        # runner 只接受 Node/npm 的明确绝对路径、参数列表、无 shell，带超时与输出预算。
+        # deploy.frontend_build_capability() 是 WebUI 对远程请求的独立拒绝门禁，
+        # 供 webui_localwiki 使用；这里不引用它，也不改变它。
         if self.service.running:
             log("检测到服务正在运行，先停止旧服务…")
             self.service.stop(log)

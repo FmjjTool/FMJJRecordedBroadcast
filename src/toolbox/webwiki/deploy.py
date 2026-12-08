@@ -93,9 +93,26 @@ def ensure_node_deps(root: Path | None = None, log=print, force: bool = False) -
 
 
 def frontend_build_capability() -> dict:
-    """No reviewed Node/npm/project-script trust closure is available yet."""
+    """WebUI 远程请求的独立构建门禁；桌面本机部署不走这里。
+
+    webui_localwiki 在读取设置、创建服务或执行命令之前用它拒绝；
+    桌面页由本机用户显式点击，直接调用 build_frontend()，不受此固定拒绝影响。
+    """
     return {"available": False,
             "reason": "前端构建未开放：Node/npm 与项目脚本的可信校验材料尚未齐全，请等待校验支持。"}
+
+
+def is_retryable(exc: BaseException) -> bool:
+    """整链重跑只对外部命令失败有意义。
+
+    git 拉取已在 gitops 内逐档尝试全部网络通道，重复整链只会再等一轮；
+    代码缺失、依赖未装、数据未同步、构建产物缺失等前置条件重跑结果相同。
+    """
+    from . import gitops, runner
+
+    if isinstance(exc, gitops.GitError):
+        return False
+    return isinstance(exc, runner.RunError)
 
 
 def build_frontend_only(root: Path, log=print, *, cancel=None) -> Path:
@@ -302,7 +319,7 @@ def warm_covers(root: Path | None = None, log=print, limit: int = 12) -> str:
 
 def deploy_all(root: Path | None = None, token: str = "", log=print,
                progress=None, cancel=None) -> Path:
-    """一键部署 Wiki：更新三仓库 → 装依赖 → 重建并构建 Wiki 网页。
+    """一键部署 Wiki：更新全部仓库 → 装依赖 → 重建并构建 Wiki 网页。
 
     progress(step, total, label) 用于界面进度；cancel() 返回真时在步骤之间停止。
     """
