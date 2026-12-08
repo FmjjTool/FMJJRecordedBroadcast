@@ -841,7 +841,8 @@ def export_comments_png(be, comments: list, meta: dict, out_path: Path,
 
         cap.mkdir(Path(out_path).absolute().parent)
         path = image_render.render_comment_feed(
-            title, subtitle, items, out_path, source=source, output=cap)
+            title, subtitle, items, out_path, source=source, output=cap,
+            share_codes=True)
         if progress:
             progress("导出完成", 1, 1)
         return Path(path)

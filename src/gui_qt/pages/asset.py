@@ -162,7 +162,7 @@ def _asset_styles() -> str:
     QWidget#assetRow QLabel, QWidget#assetRow QCheckBox { background: transparent; border: none; }
     QLabel#assetRowTitle { color: palette(window-text); font-size: 14px; font-weight: bold; }
     QLabel#assetBadge, QWidget#assetRow QLabel#assetBadge { color: palette(link); background: palette(alternate-base); border: none; border-radius: 5px; padding: 3px 7px; font-size: 11px; }
-    QLabel#assetThumbnail, QWidget#assetRow QLabel#assetThumbnail { background: palette(alternate-base); border: none; border-radius: 8px; font-size: 27px; }
+    QLabel#assetThumbnail, QWidget#assetRow QLabel#assetThumbnail { background: palette(alternate-base); color: palette(placeholder-text); border: none; border-radius: 8px; font-size: 12px; }
     QPushButton#assetPrimary { background: palette(highlight); color: palette(highlighted-text); border: 1px solid palette(highlight); padding: 6px 12px; border-radius: 7px; }
     QPushButton#assetPrimary:hover { background: palette(link); }
     QPushButton#assetPrimary:disabled { background: palette(alternate-base); color: palette(placeholder-text); border-color: palette(shadow); }
@@ -2945,7 +2945,7 @@ class AssetPage(BasePage):
         if g.get("cover"):
             self._fill_local_thumb(thumb, g["cover"], 96, 64)
         else:
-            thumb.setText("")
+            thumb.setText("无封面")
         h.addWidget(thumb)
         info = QVBoxLayout()
         info.setSpacing(5)
@@ -3407,7 +3407,7 @@ class AssetPage(BasePage):
         elif it["cover_url"]:
             self._fill_net_thumb(thumb, it["cover_url"], 96, 64)
         else:
-            thumb.setText("")
+            thumb.setText("无封面")
         h.addWidget(thumb)
 
         info = QVBoxLayout()
@@ -4539,6 +4539,7 @@ class AssetPage(BasePage):
 
     def _fill_local_thumb(self, lbl, path, w, h):
         """后台加载本地图片到已有缩略图 label。"""
+        lbl.setText("加载中…")
         lbl.setToolTip(path)
 
         def load():
@@ -4549,6 +4550,7 @@ class AssetPage(BasePage):
 
         def done(data, err):
             try:
+                lbl.setText("无封面")
                 if data:
                     qimg = QImage.fromData(data)
                     if not qimg.isNull():
@@ -4566,6 +4568,7 @@ class AssetPage(BasePage):
         大封面（几 MB 原图）若在主线程 QImage 解码，整页 20 行齐刷
         刷新时主线程连解码数秒 → 窗口「未响应」。
         """
+        lbl.setText("加载中…")
 
         def load():
             try:
@@ -4588,6 +4591,7 @@ class AssetPage(BasePage):
 
         def done(data, err):
             try:
+                lbl.setText("无封面")
                 if data:
                     qimg = QImage.fromData(data)
                     if not qimg.isNull():

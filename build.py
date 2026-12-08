@@ -45,6 +45,7 @@ ADD_DATA = [
     ("icon.ico", "."),  # Qt 窗口与任务栏共用，不只嵌入 exe
     ("src/toolbox/a_bogus.js", "toolbox"),
     ("src/toolbox/abogus_cli.js", "toolbox"),
+    ("src/toolbox/share_codes", "toolbox/share_codes"),  # 资料分享图固定双二维码
     ("src/toolbox/_unlock_keys.json", "toolbox"),
     ("src/toolbox/bin", "toolbox/bin"),  # 内置 7-Zip（rar/7z/zip 解压与压缩）
     ("src/skills", "skills"),  # 内置 AI Skill（设置页「下载 Skill」导出用）

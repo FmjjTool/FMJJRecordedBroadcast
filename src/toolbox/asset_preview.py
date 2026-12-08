@@ -448,6 +448,15 @@ def _draw_desc_card(draw: ImageDraw.ImageDraw, description: str, top: int,
 
 def render_asset_preview(item: dict, out_path=None, theme: str = "light") -> str:
     """渲染单条资产预览图；out_path 为空时写入 download/导出的图片。"""
+    from toolbox.output_privacy import clean_text
+
+    codes = render.load_share_codes()
+    item = dict(item)
+    for key in ("title", "author", "description", "publish_time", "fetched_at"):
+        value = item.get(key) or ""
+        if type(value) is not str or len(value) > 16384:
+            raise ValueError("资产分享图字段超过安全限制")
+        item[key] = clean_text(value)
     palette = render.tokens(theme)
     title = re.sub(r"[\r\n]+", " ", item.get("title") or "(无标题)")[:60]
     author = item.get("author") or "-"
@@ -464,13 +473,16 @@ def render_asset_preview(item: dict, out_path=None, theme: str = "light") -> str
         desc_lines = render.wrap_rich_text(
             desc, body_font, body_emoji,
             render.WIDTH - 2 * render.MARGIN - 2 * render.CARD_PADDING)
-    height = render.HEADER_H + stats_h + render.FOOTER_H + render.BOTTOM_GAP
+    height = (render.HEADER_H + stats_h + render.FOOTER_H
+              + render.BOTTOM_GAP + render.SHARE_CODES_H)
     if media_image is not None:
         height += render.SECTION_GAP + media_image.height
     if desc_lines:
         height += render.SECTION_GAP + (
             render.CARD_PADDING * 2 + 34 + len(desc_lines) * int(16 * 1.5))
     if height > _MAX_PREVIEW_HEIGHT:
+        if media_image is not None:
+            media_image.close()
         raise ValueError("预览图超过安全高度限制，未生成图片")
     image = Image.new("RGB", (render.WIDTH, height), palette["bg"])
     draw = ImageDraw.Draw(image)
@@ -482,11 +494,18 @@ def render_asset_preview(item: dict, out_path=None, theme: str = "light") -> str
         y += media_image.height + render.SECTION_GAP
     if desc_lines:
         y = _draw_desc_card(draw, desc, y, palette, theme)
-    render.draw_footer(draw, height - render.FOOTER_H - render.BOTTOM_GAP,
-                       "资产数据 · 本地媒体", theme)
-    if out_path is None:
-        from toolbox.config_manager import get_export_dir
-        out_dir = get_export_dir() / "导出的图片"
-        object_name = f"{item.get('date_part', '')}_{author}_{title}"
-        out_path = render.build_output_path(out_dir, "asset", object_name)
-    return render.save_png(image, out_path)
+    try:
+        render.draw_footer(
+            draw, height - render.FOOTER_H - render.BOTTOM_GAP - render.SHARE_CODES_H,
+            "资产数据 · 本地媒体", theme)
+        render.draw_share_codes(image, height - render.SHARE_CODES_H, theme, codes=codes)
+        if out_path is None:
+            from toolbox.config_manager import get_export_dir
+            out_dir = get_export_dir() / "导出的图片"
+            object_name = f"{item.get('date_part', '')}_{author}_{title}"
+            out_path = render.build_output_path(out_dir, "asset", object_name)
+        return render.save_share_png(image, out_path)
+    finally:
+        image.close()
+        if media_image is not None:
+            media_image.close()

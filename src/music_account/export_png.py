@@ -152,7 +152,7 @@ def export_diff_png(account, history, output_dir=None, theme="dark"):
                 f"　较上次（{(prev.get('_time') or '—')[:16]}）")
     return render.render_account_dashboard(
         f"{name} · 音乐数据", subtitle, [card], out_path,
-        theme=theme, source="音乐账号追踪 · 本地采集记录")
+        theme=theme, source="音乐账号追踪 · 本地采集记录", share_codes=True)
 
 
 def export_group_png(group_id, group_name, output_dir=None, theme="dark"):
@@ -177,4 +177,4 @@ def export_group_png(group_id, group_name, output_dir=None, theme="dark"):
     subtitle = f"{len(entries)} 个账号 · 最新采集：{latest[:16] or '—'}"
     return render.render_account_dashboard(
         f"{group_label} · 音乐平台数据", subtitle, cards, out_path,
-        theme=theme, total=_total(entries), source="音乐账号追踪 · 本地采集记录")
+        theme=theme, total=_total(entries), source="音乐账号追踪 · 本地采集记录", share_codes=True)

@@ -8,9 +8,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import sys
 import tempfile
+from io import BytesIO
 from datetime import datetime
 from pathlib import Path
 from time import monotonic
@@ -31,6 +34,16 @@ BOTTOM_GAP = 16
 MAX_HEIGHT = 20000
 DPI = 144
 APP_NAME = "封茗囧菌数据汇总库"
+
+# Opt-in only: never attach these to raw media, crops, covers or certificates.
+SHARE_CODES_H = 416
+SHARE_CODE_SIDE = 320
+SHARE_CODE_QUIET = 24
+SHARE_CODE_LABELS = ("乳酸菌伴侣小程序", "官方二维码")
+_SHARE_CODE_ASSETS = (
+    ("miniapp.jpg", "2873a99fdd41a3ba50bc05a40511a183ec1eefc8f7b30a3a509d011af7f866af", (1280, 1280)),
+    ("official.png", "b7bd0951fab9cf3ef01c1094a48e1498d66e34826df967398d2572efdfbd775a", (1520, 1520)),
+)
 
 THEMES: dict[str, dict[str, str]] = {
     "light": {
@@ -337,6 +350,146 @@ def save_png(image: Image.Image, path, *, write_budget=None, output=None) -> str
             except OSError:
                 pass
     return str(path)
+
+
+class ShareRenderError(ValueError):
+    """Public-safe image export error; never include source data or paths."""
+
+
+class SharePngBudget:
+    """Sticky per-page and batch byte/time limits; cancellation is cooperative."""
+    def __init__(self, check=None, seconds=120):
+        self.deadline = monotonic() + seconds
+        self.checkpoint = check
+        self.bytes = 0
+        self.failed = False
+
+    def check(self):
+        if self.checkpoint is not None:
+            self.checkpoint()
+        if self.failed or monotonic() >= self.deadline:
+            raise ShareRenderError("分享图超过时间或输出限制，请减少导出数量")
+
+    def stream(self, raw):
+        budget = self
+
+        class Stream:
+            # No fileno: the encoder cannot bypass byte accounting.
+            def __init__(self):
+                self.bytes = 0
+
+            def write(self, data):
+                budget.check()
+                if (len(data) > 32 * 1024 * 1024 - self.bytes
+                        or len(data) > 128 * 1024 * 1024 - budget.bytes):
+                    budget.failed = True
+                    budget.check()
+                self.bytes += len(data)
+                budget.bytes += len(data)
+                written = raw.write(data)
+                if written != len(data):
+                    budget.failed = True
+                    budget.check()
+                budget.check()
+                return written
+
+            def flush(self):
+                budget.check()
+                raw.flush()
+
+        self.check()
+        return Stream()
+
+
+def save_share_png(image, path, *, write_budget=None, output=None):
+    """Bounded PNG encoding + pinned NTFS no-clobber publication.
+
+    Existing controlled comment outputs retain their owner and byte budget.
+    This opt-in writer never changes the generic save_png/cover behavior.
+    """
+    budget = write_budget if write_budget is not None else SharePngBudget()
+    budget.check()
+    if image.width != WIDTH or not 0 < image.height <= MAX_HEIGHT:
+        raise ShareRenderError("分享图超过安全画布限制")
+    if output is not None:
+        return save_png(image, path, write_budget=budget, output=output)
+    from toolbox.media_file_guard import locked_directory, valid_name
+
+    target = Path(os.path.abspath(os.fspath(path)))
+    if not valid_name(target.name) or target.suffix.lower() != ".png":
+        raise ShareRenderError("分享图输出文件名无效，请重新选择目录")
+    try:
+        with BytesIO() as encoded:
+            with image.convert("RGB") as converted:
+                converted.save(budget.stream(encoded), "PNG", dpi=(DPI, DPI), optimize=True)
+            budget.check()
+            data = encoded.getvalue()
+        with locked_directory(target.parent, create=True) as directory:
+            budget.check()
+            directory.publish_bytes(target.name, data, 32 * 1024 * 1024)
+        return str(target)
+    except FileExistsError:
+        raise ShareRenderError("同名分享图已存在，未覆盖，请重新导出") from None
+    except (ShareRenderError, CommentRenderError):
+        raise
+    except Exception:
+        # Cancellation/deadline checks must retain their original category.
+        budget.check()
+        raise ShareRenderError("分享图无法安全写入，请选择可写的本地 NTFS 目录") from None
+
+
+def load_share_codes():
+    """Load only the two integrity-pinned bundled originals; no network/config.
+
+    Hash checking precedes decoding. Alpha is composited onto white and the
+    complete code is resized without cropping; a separate white quiet zone is
+    retained in both themes. Return immutable RGB pixels, not shared PIL state.
+    """
+    root = (Path(sys._MEIPASS) / "toolbox" if getattr(sys, "frozen", False)
+            else Path(__file__).parent)
+    prepared = []
+    try:
+        for name, digest, dimensions in _SHARE_CODE_ASSETS:
+            with (root / "share_codes" / name).open("rb") as stream:
+                data = stream.read(1024 * 1024 + 1)
+            if len(data) > 1024 * 1024 or hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError
+            with Image.open(BytesIO(data), formats=("PNG", "JPEG")) as original:
+                if original.size != dimensions or getattr(original, "n_frames", 1) != 1:
+                    raise ValueError
+                with original.convert("RGBA") as rgba:
+                    with Image.new("RGBA", dimensions, "white") as white:
+                        white.alpha_composite(rgba)
+                        side = SHARE_CODE_SIDE - 2 * SHARE_CODE_QUIET
+                        with white.convert("RGB") as rgb:
+                            with rgb.resize((side, side), Image.Resampling.NEAREST) as code:
+                                with Image.new("RGB", (SHARE_CODE_SIDE, SHARE_CODE_SIDE), "white") as tile:
+                                    tile.paste(code, (SHARE_CODE_QUIET, SHARE_CODE_QUIET))
+                                    prepared.append(tile.tobytes())
+        return tuple(prepared)
+    except Exception:
+        raise ShareRenderError("分享二维码资源缺失或校验失败，请修复安装后重试") from None
+
+
+def draw_share_codes(image, y, theme="light", *, codes=None):
+    """A separately measured bottom block, below generation metadata."""
+    if codes is None:
+        codes = load_share_codes()
+    if (len(codes) != 2 or y < 0 or y + SHARE_CODES_H > image.height
+            or any(type(raw) is not bytes or len(raw) != SHARE_CODE_SIDE ** 2 * 3 for raw in codes)):
+        raise ShareRenderError("分享二维码区域尺寸无效")
+    draw = ImageDraw.Draw(image)
+    draw_card(draw, (MARGIN, y + 8, WIDTH - MARGIN, y + SHARE_CODES_H - 16), theme)
+    palette = tokens(theme)
+    for index, (raw, label) in enumerate(zip(codes, SHARE_CODE_LABELS)):
+        center = WIDTH // 4 + index * WIDTH // 2
+        with Image.frombytes("RGB", (SHARE_CODE_SIDE, SHARE_CODE_SIDE), raw) as tile:
+            image.paste(tile, (center - SHARE_CODE_SIDE // 2, y + 28))
+        face = font(18, bold=True)
+        text_w = rich_text_width(label, face)
+        draw_rich_text(draw, center - text_w / 2, y + 366 + _ascent(face),
+                       label, face, palette["text"])
+    return y + SHARE_CODES_H
 
 
 def footer_text(source: str, page: int | None = None,
@@ -667,11 +820,13 @@ class _CommentPngStream:
         self.budget.check()
 
 
-def _comment_input(title, subtitle, comments, source, deadline):
+def _comment_input(title, subtitle, comments, source, deadline, *, share_codes=False):
     """Bound data before layout/conversion; keep caller-owned images unchanged."""
     from toolbox.output_privacy import clean_text
 
-    text_bytes = image_count = input_pixels = 0
+    text_bytes = 0
+    image_count = 2 if share_codes else 0
+    input_pixels = 2 * SHARE_CODE_SIDE ** 2 if share_codes else 0
 
     def text(value, limit):
         nonlocal text_bytes
@@ -896,10 +1051,11 @@ def _draw_comment_row(draw: ImageDraw.ImageDraw, image: Image.Image,
                 image_y += im.size[1] + COMMENT_IMAGE_GAP
 
 
-def _comment_pages(layouts: Sequence[Mapping]) -> list[list[Mapping]]:
+def _comment_pages(layouts: Sequence[Mapping], *, share_codes=False) -> list[list[Mapping]]:
     if type(layouts) not in (list, tuple) or len(layouts) > COMMENT_MAX_ITEMS:
         _comment_reject()
-    available = MAX_HEIGHT - HEADER_H - FOOTER_H - BOTTOM_GAP
+    bottom_h = SHARE_CODES_H if share_codes else 0
+    available = MAX_HEIGHT - HEADER_H - FOOTER_H - BOTTOM_GAP - bottom_h
     pages: list[list[Mapping]] = []
     current: list[Mapping] = []
     current_h = 16
@@ -918,7 +1074,7 @@ def _comment_pages(layouts: Sequence[Mapping]) -> list[list[Mapping]]:
     pages = pages or [[]]
     if len(pages) > COMMENT_MAX_PAGES:
         _comment_reject()
-    total_pixels = sum(WIDTH * (HEADER_H + FOOTER_H + BOTTOM_GAP +
+    total_pixels = sum(WIDTH * (HEADER_H + FOOTER_H + BOTTOM_GAP + bottom_h +
                                (32 + sum(row["row_h"] for row in page) if page else 120))
                        for page in pages)
     if total_pixels > COMMENT_MAX_CANVAS_PIXELS:
@@ -926,7 +1082,8 @@ def _comment_pages(layouts: Sequence[Mapping]) -> list[list[Mapping]]:
     return pages
 
 
-def _comment_text_preflight(title, subtitle, layouts, source, total, stamp, text_w):
+def _comment_text_preflight(title, subtitle, layouts, source, total, stamp, text_w,
+                            *, share_codes=False):
     """Charge final layout text, including generated labels and repeated headers."""
     from toolbox.output_privacy import clean_text
 
@@ -959,6 +1116,9 @@ def _comment_text_preflight(title, subtitle, layouts, source, total, stamp, text
         if clean_text(footer) != footer:
             _comment_reject()
         charge(footer)
+        if share_codes:
+            for label in SHARE_CODE_LABELS:
+                charge(label)
     if not layouts:
         charge("暂无评论")
     for layout in layouts:
@@ -977,7 +1137,7 @@ def _comment_text_preflight(title, subtitle, layouts, source, total, stamp, text
 
 def render_comment_feed(title: str, subtitle: str, comments: Sequence[Mapping],
                         output_path, theme: str = "light",
-                        source: str = "评论区采集", output=None) -> str:
+                        source: str = "评论区采集", output=None, *, share_codes=False) -> str:
     """评论区长图：页头 → 评论卡片（头像/昵称/点赞/正文/图片）→ 页脚。
 
     comments 只传数据：avatar / user / likes / text / extra / images；
@@ -986,10 +1146,12 @@ def render_comment_feed(title: str, subtitle: str, comments: Sequence[Mapping],
     layouts = []
     try:
         deadline = monotonic() + COMMENT_RENDER_SECONDS
-        if type(theme) is not str:
+        if type(theme) is not str or type(share_codes) is not bool:
             _comment_reject()
+        codes = load_share_codes() if share_codes else None
+        bottom_h = SHARE_CODES_H if share_codes else 0
         title, subtitle, source_items, source_text = _comment_input(
-            title, subtitle, comments, source, deadline)
+            title, subtitle, comments, source, deadline, share_codes=share_codes)
         source_text = source_text or "评论区采集"
         card_w = WIDTH - 2 * MARGIN
         content_w = card_w - 2 * COMMENT_PAD
@@ -998,12 +1160,13 @@ def render_comment_feed(title: str, subtitle: str, comments: Sequence[Mapping],
             _comment_checkpoint(deadline)
             layouts.append(_comment_layout(item, text_w))
         _comment_checkpoint(deadline)
-        pages = _comment_pages(layouts)
+        pages = _comment_pages(layouts, share_codes=share_codes)
         total = len(pages)
         first_path = Path(output_path)
         stamp = datetime.now()
         item_cursor = 0
-        _comment_text_preflight(title, subtitle, layouts, source_text, total, stamp, text_w)
+        _comment_text_preflight(title, subtitle, layouts, source_text, total, stamp,
+                                text_w, share_codes=share_codes)
         write_budget = _CommentPngBudget(deadline)
 
         for page_index, page_layouts in enumerate(pages, 1):
@@ -1013,7 +1176,7 @@ def render_comment_feed(title: str, subtitle: str, comments: Sequence[Mapping],
             content_h = 32 + sum(layout["row_h"] for layout in page_layouts)
             if not page_layouts:
                 content_h = 120
-            height = HEADER_H + content_h + FOOTER_H + BOTTOM_GAP
+            height = HEADER_H + content_h + FOOTER_H + BOTTOM_GAP + bottom_h
             with Image.new("RGB", (WIDTH, height), tokens(theme)["bg"]) as image:
                 draw = ImageDraw.Draw(image)
                 draw_header(draw, title, subtitle, theme)
@@ -1035,17 +1198,22 @@ def render_comment_feed(title: str, subtitle: str, comments: Sequence[Mapping],
                             draw.line([(MARGIN + COMMENT_PAD, y),
                                        (WIDTH - MARGIN - COMMENT_PAD, y)],
                                       fill=tokens(theme)["border"], width=1)
-                draw_footer(draw, height - FOOTER_H - BOTTOM_GAP, source_text, theme,
+                draw_footer(draw, height - FOOTER_H - BOTTOM_GAP - bottom_h, source_text, theme,
                             page=page_index if total > 1 else None,
                             total=total if total > 1 else None, when=stamp)
+                if share_codes:
+                    draw_share_codes(image, height - bottom_h, theme, codes=codes)
                 path = first_path
                 if page_index > 1:
                     path = first_path.with_name(
                         f"{first_path.stem}_{page_index}{first_path.suffix}")
                 _comment_checkpoint(deadline)
-                save_png(image, path, write_budget=write_budget, output=output)
+                writer = save_share_png if share_codes else save_png
+                writer(image, path, write_budget=write_budget, output=output)
                 _comment_checkpoint(deadline)
         return str(first_path)
+    except ShareRenderError:
+        raise
     except Exception:
         _comment_reject()
     finally:
@@ -1158,10 +1326,12 @@ def _draw_dash_card(draw: ImageDraw.ImageDraw, box: Sequence[float],
                        note, note_font, palette["muted"])
 
 
-def render_account_dashboard(title: str, subtitle: str, cards: Sequence[Mapping],
-                             output_path, theme: str = "dark",
-                             total: Mapping | None = None,
-                             source: str = "本地采集记录") -> str:
+def _render_account_dashboard_page(title: str, subtitle: str, cards: Sequence[Mapping],
+                                   output_path, theme: str = "dark",
+                                   total: Mapping | None = None,
+                                   source: str = "本地采集记录", *, share_codes=False,
+                                   codes=None, page=None, pages=None, wide=None,
+                                   write_budget=None) -> str:
     """账号追踪仪表盘：深色双列平台卡片 + 合计卡 + 固定页脚。
 
     cards: [{
@@ -1176,7 +1346,7 @@ def render_account_dashboard(title: str, subtitle: str, cards: Sequence[Mapping]
     cards = list(cards or [])
     if not cards:
         raise ValueError("没有可导出的账号数据")
-    single = len(cards) == 1
+    single = len(cards) == 1 if wide is None else wide
     card_w = WIDTH - 2 * MARGIN if single else \
         (WIDTH - 2 * MARGIN - DASH_CARD_GAP) // 2
     card_h = DASH_WIDE_H if single else DASH_CARD_H
@@ -1185,7 +1355,8 @@ def render_account_dashboard(title: str, subtitle: str, cards: Sequence[Mapping]
     content_h = rows * card_h + max(0, rows - 1) * DASH_CARD_GAP
     if total:
         content_h += DASH_CARD_GAP + DASH_TOTAL_H
-    height = DASH_HEADER_H + content_h + FOOTER_H + BOTTOM_GAP
+    bottom_h = SHARE_CODES_H if share_codes else 0
+    height = DASH_HEADER_H + content_h + FOOTER_H + BOTTOM_GAP + bottom_h
     image = Image.new("RGB", (WIDTH, height), palette["bg"])
     draw = ImageDraw.Draw(image)
 
@@ -1237,9 +1408,97 @@ def render_account_dashboard(title: str, subtitle: str, cards: Sequence[Mapping]
                            palette.get(str(total.get("direction") or "flat"),
                                        palette["flat"]))
 
-    draw_footer(draw, height - FOOTER_H - BOTTOM_GAP, source, theme)
-    save_png(image, output_path)
-    return str(output_path)
+    try:
+        draw_footer(draw, height - FOOTER_H - BOTTOM_GAP - bottom_h, source, theme,
+                    page=page, total=pages)
+        if share_codes:
+            draw_share_codes(image, height - bottom_h, theme, codes=codes)
+        writer = save_share_png if share_codes else save_png
+        writer(image, output_path, write_budget=write_budget)
+        return str(output_path)
+    finally:
+        image.close()
+
+
+def render_account_dashboard(title: str, subtitle: str, cards: Sequence[Mapping],
+                             output_path, theme: str = "dark",
+                             total: Mapping | None = None,
+                             source: str = "本地采集记录", *, share_codes=False) -> str:
+    """Bounded dashboard pagination; the aggregate is preserved on the last page."""
+    from toolbox.output_privacy import clean_text
+
+    if type(cards) not in (list, tuple) or not 0 < len(cards) <= 1000:
+        raise ShareRenderError("请选择 1–1000 个有数据的账号")
+    if type(share_codes) is not bool or theme not in THEMES:
+        raise ShareRenderError("分享图主题或选项无效")
+    charged = 0
+
+    def text(value, limit=4096):
+        nonlocal charged
+        if type(value) is not str or len(value) > limit:
+            raise ShareRenderError("账号分享图字段超过安全限制")
+        value = clean_text(value.replace("\r", ""))
+        charged += len(value.encode("utf-8"))
+        if charged > 2 * 1024 * 1024:
+            raise ShareRenderError("账号分享图文字超过安全限制")
+        return value
+
+    title, subtitle, source = text(title), text(subtitle), text(source)
+    safe_cards = []
+    for card in cards:
+        if type(card) is not dict or type(card.get("metrics")) not in (list, tuple):
+            raise ShareRenderError("账号分享图字段无效")
+        metrics = card["metrics"]
+        if not 1 <= len(metrics) <= 3:
+            raise ShareRenderError("账号分享图指标无效")
+        safe_metrics = []
+        for metric in metrics:
+            if type(metric) not in (list, tuple) or len(metric) != 4:
+                raise ShareRenderError("账号分享图指标无效")
+            safe_metrics.append(tuple(text(v, 256) for v in metric))
+        accent = card.get("accent") or ACCENT_FALLBACK
+        if type(accent) is not str or not re.fullmatch(r"#[0-9a-fA-F]{6}", accent):
+            raise ShareRenderError("账号分享图配色无效")
+        safe_cards.append({"platform": text(card.get("platform") or "未知", 256),
+                           "account": text(card.get("account") or "账号", 1024),
+                           "note": text(card.get("note") or ""),
+                           "accent": accent, "metrics": safe_metrics})
+    if total is not None:
+        if type(total) is not dict:
+            raise ShareRenderError("账号分享图合计字段无效")
+        total = {key: text(total.get(key) or "", 512)
+                 for key in ("label", "value", "delta", "direction")}
+    codes = load_share_codes() if share_codes else None
+    bottom_h = SHARE_CODES_H if share_codes else 0
+    single = len(safe_cards) == 1
+    columns = 1 if single else 2
+    card_h = DASH_WIDE_H if single else DASH_CARD_H
+    reserve = DASH_TOTAL_H + DASH_CARD_GAP if total else 0
+    available = MAX_HEIGHT - DASH_HEADER_H - FOOTER_H - BOTTOM_GAP - bottom_h - reserve
+    capacity = max(1, (available + DASH_CARD_GAP) // (card_h + DASH_CARD_GAP)) * columns
+    chunks = [safe_cards[i:i + capacity] for i in range(0, len(safe_cards), capacity)]
+    pixels = 0
+    for index, chunk in enumerate(chunks):
+        rows = (len(chunk) + columns - 1) // columns
+        height = (DASH_HEADER_H + rows * card_h + max(0, rows - 1) * DASH_CARD_GAP
+                  + FOOTER_H + BOTTOM_GAP + bottom_h
+                  + (reserve if index == len(chunks) - 1 else 0))
+        pixels += WIDTH * height
+        if height > MAX_HEIGHT or pixels > 128_000_000 or len(chunks) > 16:
+            raise ShareRenderError("账号分享图超过画布或页数限制，请减少账号数量")
+    first_path = Path(output_path)
+    budget = SharePngBudget(seconds=30)
+    for index, chunk in enumerate(chunks, 1):
+        budget.check()
+        path = first_path if index == 1 else first_path.with_name(
+            f"{first_path.stem}_{index}{first_path.suffix}")
+        _render_account_dashboard_page(
+            title, subtitle, chunk, path, theme,
+            total=total if index == len(chunks) else None, source=source,
+            share_codes=share_codes, codes=codes, wide=single,
+            page=index if len(chunks) > 1 else None,
+            pages=len(chunks) if len(chunks) > 1 else None, write_budget=budget)
+    return str(first_path)
 
 
 def shift_color(delta: int, theme: str = "light") -> str:
