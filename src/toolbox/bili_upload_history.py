@@ -209,6 +209,28 @@ class UploadHistory:
                 raise HistoryError('此任务已投稿或结果不明，禁止自动清除防重状态')
             db.execute('UPDATE jobs SET state=?,data=? WHERE id=?', (state, encoded, key))
 
+    def release(self, key):
+        """人工在官方投稿管理核对没有相同稿件后，解除防重以便重试。
+
+        只有用户显式确认才走这里；自动流程一律不能清除防重状态。
+        """
+        key = _key(key)
+        with self.connect() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT state,data FROM jobs WHERE id=?', (key,)).fetchone()
+            if row is None or row[0] not in STATES:
+                raise HistoryError('投稿任务不存在或状态未知')
+            state = row[0]
+            if state == 'published':
+                raise HistoryError('该任务已成功投稿，不能解除防重')
+            if state == 'failed':
+                return state
+            data = _decode(row[1])
+            data['released_at'] = int(time.time())
+            db.execute('UPDATE jobs SET state=?,data=? WHERE id=?',
+                       ('failed', _data(data), key))
+            return 'failed'
+
     def recent(self):
         with self.connect(write=False) as db:
             if db is None:

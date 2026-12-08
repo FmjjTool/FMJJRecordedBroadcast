@@ -600,20 +600,36 @@ class BiliUploadDialog(QDialog):
         layout.addWidget(link)
         retry = QPushButton("已核对没有稿件，允许所选任务重试")
         layout.addWidget(retry)
-        def allow_retry():
-            selected = listing.currentItem()
-            if not selected:
-                return
-            key, state, data = selected.data(Qt.ItemDataRole.UserRole)
-            if state == "published":
-                QMessageBox.information(dialog, "已投稿", "已成功投稿的任务不能从这里重复发布")
-                return
-            if QMessageBox.question(dialog, "核对后重试", "请先确认没有正在上传的任务，且官方投稿管理没有相同稿件。确认允许重试？",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
-                BU.UploadHistory().save(key, "failed", data)
-                selected.setText("已允许重试 | " + data.get("title", ""))
-        retry.clicked.connect(allow_retry)
+        retry.clicked.connect(lambda *_: self._allow_retry(dialog, listing))
         dialog.exec()
+
+    def _allow_retry(self, dialog, listing):
+        """人工核对官方投稿管理后解除防重；失败原因必须让用户看到。"""
+        selected = listing.currentItem()
+        if not selected:
+            QMessageBox.information(dialog, "未选择任务", "请先在列表中选择要允许重试的投稿任务")
+            return
+        key, state, data = selected.data(Qt.ItemDataRole.UserRole)
+        if state == "published":
+            QMessageBox.information(dialog, "已投稿", "已成功投稿的任务不能从这里重复发布")
+            return
+        confirm = QMessageBox(dialog)
+        confirm.setWindowTitle("核对后重试")
+        confirm.setIcon(QMessageBox.Icon.Question)
+        confirm.setText("请先确认没有正在上传的任务，且官方投稿管理没有相同稿件。确认允许重试？")
+        allow = confirm.addButton("已核对，允许重试", QMessageBox.ButtonRole.AcceptRole)
+        confirm.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        confirm.exec()
+        if confirm.clickedButton() is not allow:
+            return
+        try:
+            new_state = BU.UploadHistory().release(key)
+        except BU.UploadError as error:
+            QMessageBox.warning(dialog, "无法允许重试", str(error))
+            return
+        selected.setData(Qt.ItemDataRole.UserRole, (key, new_state, data))
+        selected.setText("已允许重试 | " + data.get("title", ""))
+        self.status.setText(f"已允许重试：{data.get('title', '')}；关闭此窗口后点“开始上传”即可重新投稿")
 
     def start_upload(self):
         if self.busy:

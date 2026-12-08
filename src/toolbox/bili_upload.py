@@ -334,6 +334,15 @@ def _failure_reason(error):
     return type(error).__name__
 
 
+def _remote_hint(value, limit=60):
+    """远端提示只保留可读字符并截断，不回显原始响应正文。"""
+    if type(value) is not str:
+        return ""
+    text = "".join(char for char in value
+                   if char.isprintable() and char not in '<>&"\'\\`').strip()
+    return text[:limit]
+
+
 class UploadHistory(_UploadHistory):
     """Compatibility owner; validation errors retain the upload error contract."""
     @contextmanager
@@ -352,6 +361,10 @@ class UploadHistory(_UploadHistory):
 
     def save(self, key, state, data):
         try:return super().save(key, state, data)
+        except HistoryError as exc:raise UploadError(str(exc)) from None
+
+    def release(self, key):
+        try:return super().release(key)
         except HistoryError as exc:raise UploadError(str(exc)) from None
 
 
@@ -446,8 +459,13 @@ class BiliUploader:
 
     @staticmethod
     def _require_ok(data):
-        if type(data.get("code")) is not int or data['code'] != 0:
-            raise UploadError('B站接口拒绝请求或响应状态无效')
+        code = data.get("code")
+        if type(code) is not int or code != 0:
+            detail = _remote_hint(data.get("message"))
+            suffix = ""
+            if type(code) is int:
+                suffix = f"（code={code}" + (f"，{detail}" if detail else "") + "）"
+            raise UploadError('B站接口拒绝请求或响应状态无效' + suffix)
         result = data.get('data')
         if type(result) is not dict:
             raise UploadError('B站接口数据结构无效')
@@ -820,10 +838,12 @@ class BiliUploader:
             data={'cover':data_uri, 'csrf':self.csrf}))
         url = data.get('url')
         if type(url) is not str or len(url) > 4096:
-            raise UploadUncertainError('封面响应缺少有效地址，结果不明')
+            raise UploadError('封面响应缺少有效地址（B站接口可能已变更）；此时还没有创建稿件，可直接重试')
+        # B站常返回 http:// 或 // 开头的封面地址，统一升级到受控 HTTPS 再核对。
         url = 'https:' + url if url.startswith('//') else url
+        url = 'https://' + url[7:] if url.startswith('http://') else url
         try:_http_target(url, 'cover', 'GET')
-        except UploadHTTPError:raise UploadUncertainError('封面响应地址不在受控范围，结果不明') from None
+        except UploadHTTPError:raise UploadError('封面响应地址不在B站受控域名内；此时还没有创建稿件，可直接重试') from None
         return url
 
     def run(self, paths, settings, *, expected=None):
@@ -909,7 +929,12 @@ class BiliUploader:
                         or video['title'] != paths[index].stem[:80] or video['desc'] != ''
                         or type(video['cid']) is not int or not 0 < video['cid'] < 2**63):
                     raise UploadError('投稿历史的已上传内容无法安全核实，已停止复用')
-            metadata["cover"] = self._upload_cover(paths[0], settings.get("cover") or "")
+            # 封面接口只上传图片资源、不会创建稿件，失败重试不会产生重复投稿；
+            # 这里不升级成“结果不明”的防重状态，避免一次封面超时把整场投稿锁死。
+            try:
+                metadata["cover"] = self._upload_cover(paths[0], settings.get("cover") or "")
+            except UploadUncertainError as error:
+                raise UploadError(f"封面未能确认上传成功（{error}）；此时还没有创建稿件，可直接重试") from None
             total = sum(item[1] for item in snapshots)
             completed = 0
             for index, path in enumerate(paths):
