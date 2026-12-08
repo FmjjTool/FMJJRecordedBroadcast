@@ -777,7 +777,7 @@ class BiliUploader:
 
     def _put_chunk(self, url, headers, chunk, upload_id, number, chunks, start, size):
         """One bounded PUT; 连接阶段失败（请求未发出）可安全重试，结果不明绝不重发。"""
-        for attempt in range(4):
+        for attempt in range(6):
             self._check_cancel()
             response = None
             try:
@@ -791,12 +791,12 @@ class BiliUploader:
                     raise UploadUncertainError('分片上传结果不明，已停止自动重发') from None
                 # 连接都没建立起来，服务端必然没收到：退避后只重传这一个分片，
                 # 不要因为一次抖动把已经传了几分钟的前面分片全部作废。
-                if attempt < 3:
-                    if self.cancel.wait(attempt + 1):
+                if attempt < 5:
+                    if self.cancel.wait(2 ** attempt):
                         raise UploadCancelled('已取消；本地视频保留') from None
                     continue
                 raise UploadError(f"第 {number + 1}/{chunks} 个分片连接失败（网络中断或超时，"
-                                  "重试 3 次仍未恢复）；已停止本次任务") from None
+                                  "重试 5 次仍未恢复）；已停止本次任务") from None
             if 200 <= response.status_code < 300 and text in ('', 'MULTIPART_PUT_SUCCESS'):
                 return response, ''
             if response.status_code >= 500 or 200 <= response.status_code < 400:

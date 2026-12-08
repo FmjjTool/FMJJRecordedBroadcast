@@ -120,9 +120,17 @@ class Session:
         self.headers = dict(headers or {})
         self.trust_env = False
         self.closed = False
+        # 每个线程复用自己的 TLS 连接：分片越多，握手次数越该保持恒定。
+        self._pool = {}
+        self._pool_lock = threading.Lock()
 
     def close(self):
         self.headers.clear()
+        with self._pool_lock:
+            connections = list(self._pool.values())
+            self._pool.clear()
+        for connection in connections:
+            self._drop(connection)
         self.closed = True
 
     def get(self, url, **kwargs):return self.request('GET', url, **kwargs)
@@ -170,6 +178,63 @@ class Session:
             raise UploadHTTPError('投稿请求参数、目标或凭据范围无效') from None
         return self._exchange(method, host, path, dict(prepared.headers), body, seconds)
 
+    def _drop(self, connection, response=None):
+        if connection is None:
+            return
+        try:
+            wire._close_transport(connection, response)
+        except Exception:
+            pass
+
+    def _take(self, host, deadline):
+        """优先复用同一线程已建立的连接；没有可用连接时才新建并 pin 住 IP。"""
+        key = threading.get_ident()
+        with self._pool_lock:
+            connection = self._pool.pop(key, None)
+        if connection is not None:
+            stop = getattr(connection, '_download_watch_stop', None)
+            if stop is not None:
+                stop.set()
+            sock = connection.sock
+            if sock is not None and sock.fileno() >= 0:
+                return connection
+            self._drop(connection)
+
+        def stopped():
+            try:self.budget.check();return time.monotonic() >= deadline
+            except Exception:return True
+        addresses = wire._addresses(host, stopped, deadline)
+        context = ssl.create_default_context();context.keylog_filename = None
+        connection = wire._PinnedHTTPSConnection(host, addresses,
+            min(15, max(.01, deadline-time.monotonic())), context, stopped, deadline)
+        connection.connect();connection._download_socket = connection.sock
+        return connection
+
+    def _release(self, connection, response):
+        """响应完整读完且服务端不要求关闭时，把连接留给同一线程的下一次请求。"""
+        stop = getattr(connection, '_download_watch_stop', None)
+        if stop is not None:
+            stop.set()
+        if response is not None:
+            try:
+                # Content-Length 读满后最后一次 read1(0) 不会关闭响应对象，
+                # 不显式关掉的话连接状态停在 Request-sent，下次复用必报 ResponseNotReady。
+                if not response.isclosed():
+                    response.close()
+            except Exception:
+                self._drop(connection)
+                return
+        if (response is None or getattr(response, 'will_close', True)
+                or connection.sock is None or connection.sock.fileno() < 0):
+            self._drop(connection)
+            return
+        with self._pool_lock:
+            key = threading.get_ident()
+            previous = self._pool.get(key)
+            self._pool[key] = connection
+        if previous is not None and previous is not connection:
+            self._drop(previous)
+
     def _exchange(self, method, host, path, headers, body, seconds):
         connection = raw = None
         started = False
@@ -179,17 +244,15 @@ class Session:
             except Exception:return True
         try:
             self.budget.check()
-            addresses = wire._addresses(host, stopped, deadline)
-            context = ssl.create_default_context();context.keylog_filename = None
-            connection = wire._PinnedHTTPSConnection(host, addresses,
-                min(15, max(.01, deadline-time.monotonic())), context, stopped, deadline)
-            connection.connect();connection._download_socket = connection.sock
+            connection = self._take(host, deadline)
             wire._watch_transfer(connection, stopped, deadline)
             connection.putrequest(method, path, skip_accept_encoding=True)
-            for key, value in {**headers, 'Accept-Encoding':'identity', 'Connection':'close'}.items():
+            for key, value in {**headers, 'Accept-Encoding':'identity'}.items():
                 connection.putheader(key, value)
-            started = True
             connection.endheaders()
+            # 请求头完整发出后才算“外部写入已开始”。此前失败一个字节都没到服务端，
+            # 复用连接被对端关闭也落在这里，可以安全重建后重试。
+            started = True
             for offset in range(0, len(body), 65536):
                 self.budget.check();connection.send(body[offset:offset+65536])
             raw = connection.getresponse()
@@ -208,13 +271,14 @@ class Session:
                 if len(data) > maximum:
                     raise UploadHTTPError('投稿响应超过大小预算')
             self.budget.check()
-            return Response(response.status_code, response_headers(response.headers.items()), bytes(data))
+            result = Response(response.status_code, response_headers(pairs), bytes(data))
+            self._release(connection, raw)
+            return result
         except Exception:
             # Cancellation/account changes still win, but writes retain their
             # uncertain marker once any request bytes may have been sent.
             if not started or method == 'GET':
                 self.budget.check()
+            self._drop(connection, raw)
             raise UploadHTTPError('投稿连接或响应未完整完成；未自动重发',
                                   uncertain=started and method != 'GET') from None
-        finally:
-            wire._close_transport(connection, raw)
