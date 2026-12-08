@@ -837,14 +837,16 @@ class BiliUploader:
         data = self._require_ok(self._json(self.member, 'POST', 'https://member.bilibili.com/x/vu/web/cover/up',
             data={'cover':data_uri, 'csrf':self.csrf}))
         url = data.get('url')
-        if type(url) is not str or len(url) > 4096:
-            raise UploadError('封面响应缺少有效地址（B站接口可能已变更）；此时还没有创建稿件，可直接重试')
+        if type(url) is not str or not 0 < len(url) <= 4096:
+            return "", "B站封面接口没有返回有效地址，本次改为不带封面投稿"
         # B站常返回 http:// 或 // 开头的封面地址，统一升级到受控 HTTPS 再核对。
         url = 'https:' + url if url.startswith('//') else url
         url = 'https://' + url[7:] if url.startswith('http://') else url
         try:_http_target(url, 'cover', 'GET')
-        except UploadHTTPError:raise UploadError('封面响应地址不在B站受控域名内；此时还没有创建稿件，可直接重试') from None
-        return url
+        except UploadHTTPError:
+            # 封面只是装饰，域名没收录不该拦住整场投稿：丢弃封面继续，B站会自动截帧。
+            return "", "B站返回的封面地址不在受控域名内，本次改为不带封面投稿"
+        return url, ""
 
     def run(self, paths, settings, *, expected=None):
         from .recording_file_store import recording_directory
@@ -932,7 +934,7 @@ class BiliUploader:
             # 封面接口只上传图片资源、不会创建稿件，失败重试不会产生重复投稿；
             # 这里不升级成“结果不明”的防重状态，避免一次封面超时把整场投稿锁死。
             try:
-                metadata["cover"] = self._upload_cover(paths[0], settings.get("cover") or "")
+                metadata["cover"], cover_note = self._upload_cover(paths[0], settings.get("cover") or "")
             except UploadUncertainError as error:
                 raise UploadError(f"封面未能确认上传成功（{error}）；此时还没有创建稿件，可直接重试") from None
             total = sum(item[1] for item in snapshots)
@@ -950,7 +952,7 @@ class BiliUploader:
             if not settings.get("auto_publish", True):
                 status = "uploaded"
                 return {"state": status, "task": key, "title": metadata["title"],
-                        "season_note": season_note}
+                        "season_note": season_note, "cover_note": cover_note}
             self._check_cancel()
             metadata["csrf"] = self.csrf
             # 从此处开始，超时/取消均不能证明服务器未收稿，禁止自动重发。
@@ -979,7 +981,8 @@ class BiliUploader:
             task["result"] = result
             status = "published"
             return {"state": status, **result, "task": key, "title": metadata["title"],
-                    "season": (season or {}).get("title", ""), "season_note": season_note}
+                    "season": (season or {}).get("title", ""), "season_note": season_note,
+                    "cover_note": cover_note}
         except UploadUncertainError:
             status = 'uncertain'
             task['uncertain_stage'] = 'external_write'

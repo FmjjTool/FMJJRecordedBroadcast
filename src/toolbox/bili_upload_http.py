@@ -30,6 +30,8 @@ _MEMBER_ROUTES = {
     ('POST', 'member.bilibili.com', '/x/vu/web/cover/up'),
     ('POST', 'member.bilibili.com', '/x/vu/web/add/v3'),
 }
+# 稿件封面由 B站图片 CDN 承载：老域 hdslb.com、新域 biliimg.com。
+_COVER_HOSTS = ('hdslb.com', 'biliimg.com')
 _HEADERS = {'cookie', 'user-agent', 'referer', 'origin', 'content-type', 'x-upos-auth', 'connection'}
 
 
@@ -40,14 +42,16 @@ class UploadHTTPError(ValueError):
 
 
 def target(url, kind, method):
+    def covered(host, suffixes):
+        return any(host == suffix or host.endswith('.' + suffix) for suffix in suffixes)
     try:
         host = urlsplit(url).hostname or ''
         host, path = wire._target(url, wire._Policy(host, frozenset(), ''))
         route = urlsplit(url).path or '/'
         valid = ((method, host, route) in _MEMBER_ROUTES if kind == 'member' else
                  host.endswith('.bilivideo.com') if kind == 'upos' else
-                 host.endswith('.hdslb.com') if kind == 'cover' else
-                 any(host == suffix or host.endswith('.' + suffix) for suffix in ('bilibili.com', 'bilivideo.com')))
+                 covered(host, _COVER_HOSTS) if kind == 'cover' else
+                 covered(host, ('bilibili.com', 'bilivideo.com')))
         if kind not in {'member', 'upos', 'probe', 'cover'} or not valid or method not in {'GET', 'POST', 'PUT'} or kind in {'probe', 'cover'} and method != 'GET':
             raise ValueError
         return host, path

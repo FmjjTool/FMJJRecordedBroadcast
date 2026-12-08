@@ -721,6 +721,8 @@ class BiliUploadDialog(QDialog):
                     text = "已上传；可用同一批视频再次进入投稿流程"
                 if result.get("season_note"):
                     text += "；" + result["season_note"]
+                if result.get("cover_note"):
+                    text += "；" + result["cover_note"]
                 self.status.setText(text)
         run_bg(work, done, owner=self.parentWidget())
 
