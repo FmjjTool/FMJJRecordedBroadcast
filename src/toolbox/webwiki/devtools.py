@@ -92,11 +92,10 @@ def _accepted(body: str) -> bool:
     return True
 
 
-def _request_open(project: Path, port: int, transport) -> str:
+def _request(project: Path, port: int, transport, endpoints, *, action: str) -> str:
     base = f"http://127.0.0.1:{int(port)}"
     encoded = quote(str(project), safe="")
-    # v2 为现行接口，旧版工具只有 /open?projectpath=
-    for path, field in (("/v2/open", "project"), ("/open", "projectpath")):
+    for path, field in endpoints:
         url = f"{base}{path}?{field}={encoded}"
         try:
             status, body = transport(url)
@@ -107,12 +106,16 @@ def _request_open(project: Path, port: int, transport) -> str:
         if status == 200:
             if not _accepted(body):
                 raise DevToolsError(
-                    "开发者工具未能打开工程，请检查服务端口与工程路径后重试。")
-            return "已请求微信开发者工具打开小程序工程（未上传或发布）"
+                    f"开发者工具未能{action}，请检查服务端口与工程路径后重试。")
+            return url
         if status != 404:
             break
     raise DevToolsError(
-        "开发者工具未能打开工程（本地服务拒绝请求），请手动打开工程。")
+        f"开发者工具未能{action}（本地服务拒绝请求），请手动处理。")
+
+
+_OPEN_ENDPOINTS = (("/v2/open", "project"), ("/open", "projectpath"))
+_CLOSE_ENDPOINTS = (("/v2/close", "project"), ("/close", "projectpath"))
 
 
 def _checked_project(project_dir) -> Path:
@@ -152,4 +155,20 @@ def open_project(project_dir: str | Path, *, port: int | None = None,
     chosen = _service_port() if port is None else int(port)
     if chosen is None:
         raise DevToolsError(_NOT_RUNNING)
-    return _request_open(project, chosen, transport or _http_get)
+    _request(project, chosen, transport or _http_get, _OPEN_ENDPOINTS, action="打开工程")
+    return "已请求微信开发者工具打开小程序工程（未上传或发布）"
+
+
+def close_project(project_dir: str | Path, *, port: int | None = None,
+                  transport=None) -> str:
+    """请开发者工具关闭该工程窗口。
+
+    只关闭项目窗口，不退出工具进程、不改工程文件；工具已关闭时由调用方按
+    「不是失败」处理。
+    """
+    project = _checked_project(project_dir)
+    chosen = _service_port() if port is None else int(port)
+    if chosen is None:
+        raise DevToolsError(_NOT_RUNNING)
+    _request(project, chosen, transport or _http_get, _CLOSE_ENDPOINTS, action="关闭工程窗口")
+    return "已请求微信开发者工具关闭该小程序工程窗口（工具本身未退出）"

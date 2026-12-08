@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
@@ -29,7 +30,7 @@ from gui_qt.pages.base import BasePage
 from toolbox.tcdoc import config as tcdoc_cfg
 from toolbox.webwiki import (
     analytics, config as wiki_cfg, credentials as wiki_creds, deploy, gitops,
-    localimages, projects, server,
+    localimages, miniappapi, projects, server,
 )
 
 
@@ -54,6 +55,7 @@ class LocalWikiPage(BasePage):
     def __init__(self, app):
         super().__init__(app)
         self.service = server.SiteService()
+        self.miniapp_api = miniappapi.MiniappApiService()
         self._busy = False
         self._deploy_cancel = False
         self._task_buttons: list[QPushButton] = []
@@ -134,14 +136,16 @@ class LocalWikiPage(BasePage):
         self.repo_status = QLabel("—")
         self.data_status = QLabel("—")
         self.service_status = QLabel("—")
+        self.miniapp_status = QLabel("—")
         for row, (caption, widget) in enumerate((
                 ("GitHub", self.github_status),
                 ("代码", self.repo_status),
                 ("腾讯文档", self.data_status),
-                ("本地服务", self.service_status))):
+                ("本地服务", self.service_status),
+                ("小程序后端", self.miniapp_status))):
             cap = QLabel(caption)
             cap.setObjectName("wikiMuted")
-            cap.setFixedWidth(64)
+            cap.setFixedWidth(76)
             grid.addWidget(cap, row, 0, Qt.AlignTop)
             widget.setWordWrap(True)
             grid.addWidget(widget, row, 1)
@@ -168,14 +172,14 @@ class LocalWikiPage(BasePage):
             + "、".join(item["label"] for item in wiki_cfg.REPO_OPTIONS)
             + "）→ 安装依赖 → 重建站点数据 → 构建前端 → "
             "启动 Wiki 网站（网页 + API）；"
-            "不会打开微信开发者工具、启动小程序后端或发布小程序")
+            "不会打开微信开发者工具，也不发布小程序")
         self.deploy_btn.clicked.connect(self._deploy)
         box.addWidget(self.deploy_btn)
         self._task_buttons.append(self.deploy_btn)
 
         scope_help = QLabel(
             f"一键部署更新全部 {len(wiki_cfg.REPO_OPTIONS)} 个仓库并部署 Wiki 网站；"
-            "小程序后端只同步代码，不会在本地安装或启动。")
+            "小程序后端不在这条流程里启动，由「启动所选项目」负责。")
         scope_help.setObjectName("wikiMuted")
         scope_help.setWordWrap(True)
         box.addWidget(scope_help)
@@ -227,8 +231,8 @@ class LocalWikiPage(BasePage):
         start_row.addStretch(1)
         box.addLayout(start_row)
         start_note = QLabel(
-            "仅小程序：在本机开发者工具打开；仅 Wiki：启动网页和 API；"
-            "全部：执行以上两项。这里不会更新仓库，也不会上传或发布小程序。")
+            "仅小程序：先启动本地后端（127.0.0.1:8010）再打开工程，避免前端静默改用线上接口；"
+            "仅 Wiki：启动网页和 API；全部：依次执行两项。这里不会更新仓库，也不会上传或发布小程序。")
         start_note.setObjectName("wikiMuted")
         start_note.setWordWrap(True)
         box.addWidget(start_note)
@@ -261,7 +265,7 @@ class LocalWikiPage(BasePage):
             ("重建站点数据", self._sync_docs),
             ("构建 Wiki 前端", self._build_frontend),
             ("打开 Wiki 网站", self._open_site),
-            ("停止 Wiki 网站 + API", self._stop_service),
+            ("停止本地项目", self._stop_service),
             ("打开目录", self._open_dir),
         ]
         self.deps_btn = None
@@ -280,6 +284,9 @@ class LocalWikiPage(BasePage):
             key = ("deps", "sync", "build", "open",
                    "stop", "dir")[index]
             setattr(self, f"{key}_btn", btn)
+        self.stop_btn.setToolTip(
+            "先请开发者工具关闭该小程序工程窗口（不结束工具进程），"
+            "再结束本页拉起的后端进程树；Wiki 网站一并停止")
         for column in range(3):
             grid.setColumnStretch(column, 1)
         box.addLayout(grid)
@@ -645,25 +652,45 @@ class LocalWikiPage(BasePage):
         else:
             self.service_status.setText("● 未启动")
             self.url_label.setText("")
+        self._update_miniapp_label()
+
+    def _update_miniapp_label(self):
+        """小程序后端单独一行：它决定原生预览读的是本地数据还是线上数据。"""
+        state = self.miniapp_api.status()
+        if not state.get("repo_ready"):
+            self.miniapp_status.setText("● 代码未拉取")
+            return
+        if not state.get("python_ready"):
+            self.miniapp_status.setText("● 依赖未安装（点「安装依赖」）")
+            return
+        if state.get("running"):
+            color = theme.color("success")
+            self.miniapp_status.setText(
+                f"<span style='color:{color}'>● 运行中</span> "
+                f"127.0.0.1:{state.get('port')}（原生预览读取这里）")
+            return
+        self.miniapp_status.setText("● 未启动")
 
     def _refresh_actions(self):
         auth_ok = bool(wiki_creds.token())
         api_ok = (wiki_cfg.api_dir() / ".git").is_dir()
         web_ok = (wiki_cfg.web_dir() / ".git").is_dir()
+        mini_ok = (wiki_cfg.miniapp_api_dir() / "requirements.txt").is_file()
         venv_ok = wiki_cfg.venv_python().is_file()
         dist_ok = (wiki_cfg.dist_dir() / "index.html").is_file()
         node_ok = (wiki_cfg.web_dir() / "node_modules").is_dir()
         running = self.service.running
+        mini_running = self.miniapp_api.running
         idle = not self._busy
 
         self.pull_btn.setEnabled(idle and auth_ok)
         self.repo_scope.setEnabled(idle and auth_ok)
-        self.deps_btn.setEnabled(idle and api_ok and web_ok)
+        self.deps_btn.setEnabled(idle and (api_ok or mini_ok))
         self.sync_btn.setEnabled(idle and api_ok and venv_ok)
         self.build_btn.setEnabled(idle and web_ok and node_ok)
         self.start_selected_btn.setEnabled(idle)
         self.open_btn.setEnabled(idle and running)
-        self.stop_btn.setEnabled(idle and running)
+        self.stop_btn.setEnabled(idle and (running or mini_running))
         self.dir_btn.setEnabled(idle)
         self.deploy_btn.setEnabled(idle and auth_ok)
         # 站点统计控件独立于部署状态：只要有密码就能手动采集
@@ -768,11 +795,22 @@ class LocalWikiPage(BasePage):
         root = wiki_cfg.root_dir()
 
         def work(log):
-            if not (wiki_cfg.api_dir(root) / ".git").is_dir():
+            api_ok = (wiki_cfg.api_dir(root) / "requirements.txt").is_file()
+            mini_ok = (wiki_cfg.miniapp_api_dir(root) / "requirements.txt").is_file()
+            web_ok = (wiki_cfg.web_dir(root) / "package.json").is_file()
+            if not (api_ok or mini_ok):
                 raise RuntimeError("请先拉取代码")
-            deploy.ensure_python_env(root, log)
-            deploy.ensure_node_deps(root, log, force=True)
-            return "Python / Node 依赖已就绪"
+            done = []
+            if api_ok:
+                deploy.ensure_python_env(root, log)
+                done.append("Wiki API")
+            if mini_ok:
+                deploy.ensure_miniapp_api_env(root, log)
+                done.append("小程序后端")
+            if web_ok:
+                deploy.ensure_node_deps(root, log, force=True)
+                done.append("Wiki 前端")
+            return "依赖已就绪：" + " / ".join(done)
 
         self._start_task("安装依赖", work)
 
@@ -812,9 +850,13 @@ class LocalWikiPage(BasePage):
         root = wiki_cfg.root_dir()
         if start_wiki and self.service.root != root:
             self.service = server.SiteService(root)
+        if (start_miniapp and not self.miniapp_api.running
+                and Path(self.miniapp_api.root) != Path(root)):
+            self.miniapp_api = miniappapi.MiniappApiService(root)
 
         def work(log):
-            return projects.start_selected(scope, root, log, service=self.service)
+            return projects.start_selected(scope, root, log, service=self.service,
+                                           api_service=self.miniapp_api)
 
         def after(_result):
             if start_wiki and self.auto_open.isChecked():
@@ -843,10 +885,13 @@ class LocalWikiPage(BasePage):
 
     def _stop_service(self):
         def work(log):
-            self.service.stop(log)
-            return "服务已停止"
+            # 与启动成对收尾：先请开发者工具关掉工程窗口（不结束它的进程），
+            # 再结束本页自己拉起的后端进程树与 Wiki 服务。
+            return projects.stop_selected(
+                projects.ALL, wiki_cfg.root_dir(), log,
+                service=self.service, api_service=self.miniapp_api)
 
-        self._start_task("停止 Wiki 网站 + API", work)
+        self._start_task("停止本地项目", work)
 
     DEPLOY_RETRIES = 1  # 首次失败后自动重新部署的次数
 

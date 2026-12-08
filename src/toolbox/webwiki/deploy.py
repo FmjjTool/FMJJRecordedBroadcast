@@ -10,7 +10,7 @@ from urllib.parse import urlparse, urlunsplit
 
 import httpx
 
-from . import config, imgcache, localimages, runner
+from . import config, imgcache, localimages, miniappapi, runner
 
 
 class DeployError(RuntimeError):
@@ -66,6 +66,39 @@ def ensure_python_env(root: Path | None = None, log=print) -> Path:
         [str(python), "-m", "pip", "install", "--disable-pip-version-check",
          "-r", str(api / "requirements.txt")],
         api, log, title="安装 Python 依赖")
+    return python
+
+
+def ensure_miniapp_api_env(root: Path | None = None, log=print) -> Path:
+    """创建小程序后端独立虚拟环境并安装依赖，返回该环境的 python。
+
+    与 Wiki API 分环境：小程序后端额外依赖 PyJWT / Pillow，两边版本互不影响。
+    仓库的 requirements.txt 漏了 python-multipart，而 routers/upload.py 的
+    表单上传在导入期就会要它（缺了直接 RuntimeError），这里一并补装。
+    """
+    root = Path(root or config.root_dir())
+    api = config.miniapp_api_dir(root)
+    python = config.miniapp_api_python(root)
+    if not (api / "requirements.txt").is_file():
+        raise DeployError("小程序后端代码不存在，请先拉取「微信小程序后端」仓库")
+    if not python.is_file():
+        base = config.find_python()
+        log(f"创建小程序后端虚拟环境：{config.miniapp_api_venv_dir(root)}")
+        runner.run_stream([base, "-m", "venv", str(config.miniapp_api_venv_dir(root))],
+                          root, log, title="创建小程序后端虚拟环境")
+        python = config.miniapp_api_python(root)
+        if not python.is_file():
+            raise DeployError("小程序后端虚拟环境创建失败（未找到 Scripts/python.exe）")
+    log("安装 / 校验小程序后端依赖（fastapi / uvicorn / sqlalchemy / pyjwt）")
+    runner.run_stream(
+        [str(python), "-m", "pip", "install", "--disable-pip-version-check",
+         "-r", str(api / "requirements.txt"), "python-multipart>=0.0.9"],
+        api, log, title="安装小程序后端依赖")
+    # 空库首次启动时业务表还不存在（建表逻辑只在仓库自带的迁移脚本里），
+    # 不跑这一步列表接口会直接 500。脚本幂等，重复执行只补缺失的表和列。
+    log("初始化小程序后端数据表（按仓库 schema 建缺失表，不改已有数据）")
+    runner.run_stream([str(python), "migrate_media.py"], api, log,
+                      env=miniappapi.runtime_env(root), title="初始化小程序后端数据表")
     return python
 
 

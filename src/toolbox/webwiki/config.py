@@ -97,8 +97,34 @@ def miniapp_dir(root: Path | None = None) -> Path:
 
 
 def miniapp_api_dir(root: Path | None = None) -> Path:
-    """微信小程序后端仓库目录；只做代码同步，本页不安装或启动该服务。"""
+    """微信小程序后端仓库目录；由本页安装依赖并作为独立本地服务启停。"""
     return Path(root or root_dir()) / "mandisa-miniprogram-api"
+
+
+# 小程序前端把本地接口写死为 127.0.0.1:8010（utils/request.js 的 LOCAL_URL），
+# 端口必须与之一致，所以这里不做成可编辑端口：改端口等于让前端连不上本地。
+MINIAPP_API_PORT = 8010
+
+
+def miniapp_api_url() -> str:
+    return f"http://127.0.0.1:{MINIAPP_API_PORT}/"
+
+
+def miniapp_api_venv_dir(root: Path | None = None) -> Path:
+    """小程序后端专用虚拟环境，与 Wiki API 的 .venv 分开，依赖互不影响。"""
+    return Path(root or root_dir()) / ".venv-miniapp-api"
+
+
+def miniapp_api_python(root: Path | None = None) -> Path:
+    base = miniapp_api_venv_dir(root)
+    if os.name == "nt":
+        return base / "Scripts" / "python.exe"
+    return base / "bin" / "python"
+
+
+def miniapp_api_data_dir(root: Path | None = None) -> Path:
+    """小程序后端自己的数据目录（SQLite / 上传 / 快照），与 Wiki 的 data 分开。"""
+    return miniapp_api_dir(root) / "data"
 
 
 def venv_dir(root: Path | None = None) -> Path:
