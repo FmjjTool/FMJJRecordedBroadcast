@@ -511,7 +511,10 @@ def plan_share_card(title, sections, *, check=None):
         raise ShareRenderError("分享资料区块过多或格式无效")
     normalized = [("完整标题", (title or "未命名",))]
     size = len(title.encode("utf-8"))
+    row_count = 1
     for section in sections:
+        if check is not None:
+            check()
         if (type(section) not in (tuple, list) or len(section) != 2
                 or type(section[1]) not in (tuple, list) or len(section[1]) > 1000):
             raise ShareRenderError("分享资料区块格式无效")
