@@ -972,6 +972,7 @@ class BiliUploader:
                                        "videos": []}, legacy_key=legacy_key)
         self.task_key, self.task_state = key, 'uploading'
         status = "failed"
+        joined = ""
         try:
             videos = task.get('videos')
             if type(videos) is not list or len(videos) > len(paths):
@@ -1030,12 +1031,14 @@ class BiliUploader:
             if season and result.get("aid"):
                 try:
                     self.attach_season(result["aid"], season, metadata["title"])
+                    joined = season.get("title", "")
                 except (UploadError, KeyError, TypeError, ValueError) as error:
-                    season_note = f"已投稿，但未能加入合集“{season['title']}”：{error}"
+                    season_note = (f"已投稿成功，但合集“{season['title']}”未能加入：{error}；"
+                                   "可稍后在 B站投稿管理里手动加入该合集")
             task["result"] = result
             status = "published"
             return {"state": status, **result, "task": key, "title": metadata["title"],
-                    "season": (season or {}).get("title", ""), "season_note": season_note,
+                    "season": joined, "season_note": season_note,
                     "cover_note": cover_note}
         except UploadUncertainError as error:
             if status == 'uncertain':
