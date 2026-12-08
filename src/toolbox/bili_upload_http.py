@@ -188,7 +188,8 @@ class Session:
 
     def _take(self, host, deadline):
         """优先复用同一线程已建立的连接；没有可用连接时才新建并 pin 住 IP。"""
-        key = threading.get_ident()
+        # 池键必须带 host：换 CDN 线路后不能复用另一台节点的连接。
+        key = (threading.get_ident(), host)
         with self._pool_lock:
             connection = self._pool.pop(key, None)
         if connection is not None:
@@ -229,7 +230,7 @@ class Session:
             self._drop(connection)
             return
         with self._pool_lock:
-            key = threading.get_ident()
+            key = (threading.get_ident(), connection.host)
             previous = self._pool.get(key)
             self._pool[key] = connection
         if previous is not None and previous is not connection:

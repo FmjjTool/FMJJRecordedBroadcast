@@ -310,6 +310,10 @@ class UploadNodeError(UploadError):
     """单个 CDN 节点不可用（域名不通、连不上、初始化被拒）；还没传任何分片，可换节点重试。"""
 
 
+class UploadLinkError(UploadNodeError):
+    """分片阶段线路中断：已传部分会作废，换线路等于整段重传，须限量使用。"""
+
+
 class UploadUncertainError(UploadError):
     """An external write may have completed; automatic replay is forbidden."""
     state = 'uncertain'
@@ -569,10 +573,21 @@ class BiliUploader:
         before = (size, path.stat().st_mtime_ns)
         lines = self._upload_lines()
         failures = []
+        switched = 0
         for position, line in enumerate(lines):
             name = str(line.get("upcdn") or "upos")
             try:
                 return self._upload_via_line(path, size, before, line, complete_before, total_size)
+            except UploadLinkError as error:
+                # 已经传了一部分才断线：换线路意味着整段重传，只允许有限次数。
+                switched += 1
+                failures.append(f"{name}：{error}")
+                if switched >= 2 or position + 1 >= len(lines):
+                    raise UploadError("上传线路都没能完成（" + "；".join(failures) +
+                                      "）；分片阶段已换过 " + str(switched) + " 条线路，本地视频保留") from None
+                following = str(lines[position + 1].get("upcdn") or "下一条")
+                self.progress(complete_before, total_size,
+                              f"{name} 分片连接中断（{error}），改用 {following} 线路从头重传 {path.name}")
             except UploadNodeError as error:
                 failures.append(f"{name}：{error}")
                 if position + 1 < len(lines):
@@ -795,8 +810,8 @@ class BiliUploader:
                     if self.cancel.wait(2 ** attempt):
                         raise UploadCancelled('已取消；本地视频保留') from None
                     continue
-                raise UploadError(f"第 {number + 1}/{chunks} 个分片连接失败（网络中断或超时，"
-                                  "重试 5 次仍未恢复）；已停止本次任务") from None
+                raise UploadLinkError(f"第 {number + 1}/{chunks} 个分片连接失败（网络中断或超时，"
+                                      "重试 5 次仍未恢复）") from None
             if 200 <= response.status_code < 300 and text in ('', 'MULTIPART_PUT_SUCCESS'):
                 return response, ''
             if response.status_code >= 500 or 200 <= response.status_code < 400:
