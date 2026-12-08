@@ -710,75 +710,102 @@ class BiliUploader:
 
     def _upload_chunks(self, url, headers, path, chunk_size, chunks, size, upload_id,
                        complete_before, total_size):
-        """多线程并行传分片：单连接被限速、网关空闲超时时更快，也不容易整段卡住。"""
+        """多线程并行传分片：单连接被限速、网关空闲超时时更快，也不容易整段卡住。
+
+        连接失败只把该分片放回待补传队列，其余分片继续；同一 upload_id 内最多补传
+        两轮。只有结果不明才立即停止——那才可能已经被服务端接收。
+        """
         if type(chunks) is not int or not 1 <= chunks <= 32768:
             raise UploadError('上传分片数量超过预算')
         parts = [None] * chunks
         errors, lock = [], threading.Lock()
         fatal, stopped = [], threading.Event()
-        cursor, finished = [0], [0]
+        finished = [0]
 
-        def worker():
-            while not self.cancel.is_set() and not stopped.is_set():
-                with lock:
-                    number = cursor[0]
-                    if number >= chunks:
+        def run(numbers):
+            """并发上传给定分片号，返回连接失败、值得再补一轮的分片号。"""
+            queue = list(numbers)
+            cursor = [0]
+            retry = []
+
+            def worker():
+                while not self.cancel.is_set() and not stopped.is_set():
+                    with lock:
+                        if cursor[0] >= len(queue):
+                            return
+                        number = queue[cursor[0]]
+                        cursor[0] += 1
+                    start = number * chunk_size
+                    try:
+                        with open(path, "rb") as stream:
+                            stream.seek(start)
+                            chunk = stream.read(chunk_size)
+                    except OSError as error:
+                        with lock:
+                            errors.append((number, f"读取文件失败（{error}）", 0))
                         return
-                    cursor[0] = number + 1
-                start = number * chunk_size
-                try:
-                    with open(path, "rb") as stream:
-                        stream.seek(start)
-                        chunk = stream.read(chunk_size)
-                except OSError as error:
-                    with lock:
-                        errors.append((number, f"读取文件失败（{error}）", 0))
-                    return
-                if not chunk:
-                    with lock:
-                        errors.append((number, "上传期间文件被截断", 0))
-                    return
-                try:
-                    response, reason = self._put_chunk(url, headers, chunk, upload_id,
-                                                       number, chunks, start, size)
-                except Exception as error:
-                    with lock:fatal.append(error)
-                    stopped.set()
-                    return
-                if reason:
-                    with lock:
-                        if not errors:
+                    if not chunk:
+                        with lock:
+                            errors.append((number, "上传期间文件被截断", 0))
+                        return
+                    try:
+                        response, reason = self._put_chunk(url, headers, chunk, upload_id,
+                                                           number, chunks, start, size)
+                    except UploadUncertainError as error:
+                        with lock:fatal.append(error)
+                        stopped.set()
+                        return
+                    except UploadLinkError:
+                        # 连接始终没建立，服务端没收到：留到下一轮只补这一片。
+                        with lock:retry.append(number)
+                        continue
+                    except Exception as error:
+                        with lock:fatal.append(error)
+                        stopped.set()
+                        return
+                    if reason:
+                        with lock:
                             errors.append((number, reason,
                                            response.status_code if response is not None else 0))
-                    return
-                etag = response.headers.get('ETag', '').strip('"')
-                # ETag 只是合并时的辅助标识：个别线路不返回或返回异常值时
-                # 保留空值继续合并，避免一个可选响应头把整场投稿判成“结果不明”。
-                if len(etag) > 1024 or any(ord(char) < 32 for char in etag):
-                    etag = ''
-                parts[number] = {"partNumber": number + 1, "eTag": etag}
-                with lock:
-                    finished[0] += 1
-                    done = finished[0]
-                try:
-                    self.progress(min(total_size, complete_before + done * chunk_size), total_size,
-                                  f"上传 {path.name} · {done}/{chunks}")
-                except Exception:
-                    with lock:fatal.append(UploadError('上传进度回调未完整完成，已停止本次任务'))
-                    stopped.set();return
+                        return
+                    etag = response.headers.get('ETag', '').strip('"')
+                    # ETag 只是合并时的辅助标识：个别线路不返回或返回异常值时
+                    # 保留空值继续合并，避免一个可选响应头把整场投稿判成“结果不明”。
+                    if len(etag) > 1024 or any(ord(char) < 32 for char in etag):
+                        etag = ''
+                    parts[number] = {"partNumber": number + 1, "eTag": etag}
+                    with lock:
+                        finished[0] += 1
+                        done = finished[0]
+                    try:
+                        self.progress(min(total_size, complete_before + done * chunk_size),
+                                      total_size, f"上传 {path.name} · {done}/{chunks}")
+                    except Exception:
+                        with lock:fatal.append(UploadError('上传进度回调未完整完成，已停止本次任务'))
+                        stopped.set();return
 
-        threads = [threading.Thread(target=worker, daemon=True)
-                   for _ in range(max(1, min(self.threads, chunks)))]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+            threads = [threading.Thread(target=worker, daemon=True)
+                       for _ in range(max(1, min(self.threads, len(queue))))]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+            return retry
+
+        pending = run(range(chunks))
+        self._check_cancel()
+        rounds = 0
+        while pending and not fatal and not errors and rounds < 2:
+            rounds += 1
+            self.progress(min(total_size, complete_before + finished[0] * chunk_size), total_size,
+                          f"上传 {path.name} · 补传 {len(pending)} 个失败分片（第 {rounds}/2 轮）")
+            pending = run(pending)
+            self._check_cancel()
         if fatal:
             unknown = next((error for error in fatal if isinstance(error, UploadUncertainError)), None)
             if unknown is not None:raise unknown
             if isinstance(fatal[0], UploadError):raise fatal[0]
             raise UploadError('上传工作线程未完整完成，已停止本次任务')
-        self._check_cancel()
         if errors:
             number, reason, status = sorted(errors)[0]
             detail = f"第 {number + 1}/{chunks} 个分片上传失败（{reason}）"
@@ -786,6 +813,9 @@ class BiliUploader:
             if 400 <= status < 500 and status not in (408, 429):
                 raise UploadError(detail + "；本地视频保留")
             raise UploadError(detail + '；已停止本次任务')
+        if pending:
+            raise UploadLinkError(f"{len(pending)} 个分片连接失败（单分片重试 5 次、"
+                                  f"补传 {rounds} 轮仍未恢复）")
         if any(part is None for part in parts):
             raise UploadError('上传缺少完整分片，已拒绝合并')
         return parts
