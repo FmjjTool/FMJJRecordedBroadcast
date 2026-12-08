@@ -2,6 +2,8 @@ __pycache__/
 *.pyc
 config/
 download/
+# 本机部署的四个独立站点仓库、依赖与运行数据不进入工具箱仓库
+/servers/
 logs/
 dist/
 build/
