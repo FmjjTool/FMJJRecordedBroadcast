@@ -1,9 +1,11 @@
 """可预览文案、选择分P与封面、查看失败记录的 B站投稿入口。"""
+import logging
 import threading
 import time
 from pathlib import Path
 
-from PySide6.QtCore import Signal, Qt, QTimer
+from PySide6.QtCore import Signal, Qt, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QMessageBox, QPlainTextEdit, QInputDialog,
     QProgressBar, QPushButton, QSpinBox, QVBoxLayout, QScrollArea, QWidget)
@@ -12,6 +14,13 @@ from gui_qt.common import run_bg
 from toolbox import bili_upload as BU
 from toolbox.utils import extract_date_from_filename
 from gui_qt.video_selection_dialog import VideoSelectionDialog, video_item, checked_paths
+
+log = logging.getLogger(__name__)
+
+
+def _short_title(data):
+    """日志里只用截断标题，不写视频路径或账号凭据。"""
+    return str(data.get("title") or "")[:40]
 
 
 def _fmt_size(num):
@@ -619,19 +628,29 @@ class BiliUploadDialog(QDialog):
         confirm.setText("请先确认没有正在上传的任务，且官方投稿管理没有相同稿件。确认允许重试？")
         allow = confirm.addButton("已核对，允许重试", QMessageBox.ButtonRole.AcceptRole)
         confirm.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        # 用按钮信号判断，不依赖 clickedButton()：嵌套模态下取不到按钮时会静默跳过。
+        confirmed = []
+        allow.clicked.connect(lambda *_: confirmed.append(True))
         confirm.exec()
-        if confirm.clickedButton() is not allow:
+        if not confirmed:
+            log.info("允许重试已取消：%s", _short_title(data))
             return
         try:
             new_state = BU.UploadHistory().release(key)
         except BU.UploadError as error:
+            log.warning("允许重试失败：%s %s", key[:12], error)
             QMessageBox.warning(dialog, "无法允许重试", str(error))
             return
-        selected.setData(Qt.ItemDataRole.UserRole, (key, new_state, data))
-        selected.setText("已允许重试 | " + data.get("title", ""))
+        log.info("已允许重试：%s 状态 %s -> %s", key[:12], state, new_state)
+        self._mark_released(selected, key, new_state, data)
+
+    def _mark_released(self, item, key, state, data):
+        """把放行结果同步回列表项与主窗口提示。"""
+        item.setData(Qt.ItemDataRole.UserRole, (key, state, data))
+        item.setText("已允许重试 | " + str(data.get("title") or ""))
         self.status.setText(f"已允许重试：{data.get('title', '')}；关闭此窗口后点“开始上传”即可重新投稿")
 
-    def start_upload(self):
+    def start_upload(self, _confirmed=False):
         if self.busy:
             return
         paths, config = self.selected_paths(), self.current_config()
@@ -650,7 +669,8 @@ class BiliUploadDialog(QDialog):
             return
         action = "上传并自动投稿" if config["auto_publish"] else "仅上传，不投稿"
         count_text = f"{len(paths)} P" if len(paths) > 1 else "1 个视频"
-        if QMessageBox.question(self, "投稿预览", f"{action}\n\n{metadata['title']}\n{count_text} · 分区 {metadata['tid']}\n"
+        if not _confirmed and QMessageBox.question(self, "投稿预览",
+                f"{action}\n\n{metadata['title']}\n{count_text} · 分区 {metadata['tid']}\n"
                 f"创作声明：{self.statement_label()}\n合集：{config['season'] or '不加入合集'}\n"
                 f"简介：{metadata['desc']}\n标签：{metadata['tag']}\n\n使用当前 B站账号，确认开始？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
@@ -687,7 +707,10 @@ class BiliUploadDialog(QDialog):
             self.files.setEnabled(True)
             self.cancel_btn.setText("关闭")
             if error:
-                self.status.setText(str(error) + "；可到上传历史核对任务状态")
+                text = str(error)
+                self.status.setText(text + "；可到上传历史核对任务状态")
+                if "已拦截重复投稿" in text or "旧版任务已上传" in text:
+                    self._offer_release(paths)
             else:
                 self.bar.setValue(100)
                 if result["state"] == "published":
@@ -700,6 +723,51 @@ class BiliUploadDialog(QDialog):
                     text += "；" + result["season_note"]
                 self.status.setText(text)
         run_bg(work, done, owner=self.parentWidget())
+
+    def _offer_release(self, paths):
+        """被防重拦截时就地提供人工放行：先在官方投稿管理核对，再解除标记重投。"""
+        keys = {BU.video_path_key(path) for path in paths}
+        target = None
+        try:
+            for key, state, data in BU.UploadHistory().recent():
+                if state not in {"uncertain", "submitting", "uploading"}:
+                    continue
+                recorded = {BU.video_path_key(item) for item in data.get("paths") or []}
+                if recorded & keys:
+                    target = (key, state, data)
+                    break
+        except BU.UploadError as error:
+            self.status.setText(str(error))
+            return
+        if target is None:
+            return
+        key, state, data = target
+        box = QMessageBox(self)
+        box.setWindowTitle("投稿被防重拦截")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText(f"「{_short_title(data)}」被标记为上传中或投稿结果不明，已拦截重复投稿。")
+        box.setInformativeText("请先确认没有正在上传的任务，且官方投稿管理没有相同稿件，再允许重试。")
+        open_page = box.addButton("打开官方投稿管理", QMessageBox.ButtonRole.ActionRole)
+        allow = box.addButton("已核对，允许重试", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        opened, retry = [], []
+        open_page.clicked.connect(lambda *_: opened.append(True))
+        allow.clicked.connect(lambda *_: retry.append(True))
+        box.exec()
+        if opened:
+            QDesktopServices.openUrl(QUrl("https://member.bilibili.com/platform/upload-manager/article"))
+            return
+        if not retry:
+            return
+        try:
+            BU.UploadHistory().release(key)
+        except BU.UploadError as error:
+            log.warning("主窗口放行失败：%s %s", key[:12], error)
+            QMessageBox.warning(self, "无法允许重试", str(error))
+            return
+        log.info("主窗口放行：%s 状态 %s", key[:12], state)
+        self.status.setText("已解除防重标记，正在重新开始上传…")
+        self.start_upload(True)
 
     def on_progress(self, done, total, text):
         done, total = max(0, int(done or 0)), int(total or 0)
