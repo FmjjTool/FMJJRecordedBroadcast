@@ -128,12 +128,16 @@ def weibo_cover_url(data, *, images=(), fallback="", author_face=""):
         return ""
 
     page = _mapping(data.get("page_info"))
+    media = _mapping(page.get("media_info"))
+    page_covers = (media.get("poster"), media.get("cover_image"),
+                   media.get("cover_url"), media.get("pic_url"), page.get("page_pic"))
+    card_covers = []
     if _video_container(page):
-        media = _mapping(page.get("media_info"))
-        cover = first((media.get("poster"), media.get("cover_image"),
-                       media.get("cover_url"), media.get("pic_url"), page.get("page_pic")))
+        cover = first(page_covers)
         if cover:
             return cover
+    else:
+        card_covers.extend(page_covers)
     # h5 Component_Play_Playinfo has its poster at the top level.
     if data.get("media_id") or data.get("cover_image"):
         cover = first((data.get("cover_image"),))
@@ -144,19 +148,23 @@ def weibo_cover_url(data, *, images=(), fallback="", author_face=""):
         for entry in objects[:200]:
             outer = _mapping(_mapping(entry).get("object"))
             inner = _mapping(outer.get("object")) or outer
+            object_covers = (inner.get("image"), inner.get("cover_image"),
+                             inner.get("cover_url"))
             if _video_container(inner):
-                cover = first((inner.get("image"), inner.get("cover_image"),
-                               inner.get("cover_url")))
+                cover = first(object_covers)
                 if cover:
                     return cover
+            else:
+                card_covers.extend(object_covers)
     cover = first(images[:200]) or first(_weibo_body_images(data))
     if cover:
         return cover
-    # A stored card cover must not undo the poster-only decision above.
-    if page and not _video_container(page):
-        card = media_image_key(page.get("page_pic"), "weibo")
-        if card is not None and media_image_key(fallback, "weibo") == card:
-            return ""
+    # Old parsers also stored media_info.pic_url and arbitrary link images.
+    # None of those known non-video card images may re-enter via fallback.
+    fallback_key = media_image_key(fallback, "weibo")
+    if fallback_key is not None and any(
+            media_image_key(card, "weibo") == fallback_key for card in card_covers):
+        return ""
     return first((fallback,))
 
 

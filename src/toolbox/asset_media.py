@@ -33,6 +33,8 @@ def download_item_images(item: dict, *, pics: list, lives: list, cover: str,
         platform=item.get("platform", ""),
         title=item.get("title") or item.get("date_part") or "未知",
         author=item.get("author", ""),
+        author_face=item.get("author_face", ""),
+        raw_data=item.get("raw_data") if isinstance(item.get("raw_data"), dict) else {},
         cover_url=cover,
         publish_time=item.get("publish_time", ""),
         raw_url="", fetched_at=now_str(),
@@ -93,8 +95,8 @@ def download_item_media(item: dict, resolved: dict, *, base_dir: str,
         byte_progress_callback=byte_progress_callback,
         wait_range=(0.5, 1.5), cancel_event=cancel_event,
         on_task_event=on_task_event, quiet=True)
-    cover = (info.cover_url or "").strip()
-    if (cover and (result.get("videos") or result.get("skipped"))
+    # A refreshed raw response may provide a poster even if old cover_url was empty.
+    if ((result.get("videos") or result.get("skipped"))
             and not result.get("cancelled")):
         try:
             cpath = save_video_cover(info, base_dir, cancel_event=cancel_event)
