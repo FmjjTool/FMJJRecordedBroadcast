@@ -492,6 +492,146 @@ def draw_share_codes(image, y, theme="light", *, codes=None):
     return y + SHARE_CODES_H
 
 
+def plan_share_card(title, sections, *, check=None):
+    """Bounded text-only layout, shared by ticket and shopping exports.
+
+    Return complete, measured card fragments; ordinary rows never split across
+    pages. A single long paragraph is explicitly continued, not silently cut.
+    No files or compressed images are opened here.
+    """
+    from toolbox.output_privacy import clean_text
+
+    def text(value):
+        if type(value) is not str or len(value) > 32768:
+            raise ShareRenderError("分享资料字段过长或格式无效，请减少内容")
+        return clean_text(value)
+
+    title = text(title)
+    if type(sections) not in (tuple, list) or len(sections) > 1000:
+        raise ShareRenderError("分享资料区块过多或格式无效")
+    normalized = [("完整标题", (title or "未命名",))]
+    size = len(title.encode("utf-8"))
+    for section in sections:
+        if (type(section) not in (tuple, list) or len(section) != 2
+                or type(section[1]) not in (tuple, list) or len(section[1]) > 1000):
+            raise ShareRenderError("分享资料区块格式无效")
+        heading = text(section[0])
+        rows = tuple(text(row) for row in section[1])
+        size += len(heading.encode("utf-8")) + sum(len(row.encode("utf-8")) for row in rows)
+        if size > 512 * 1024:
+            raise ShareRenderError("分享资料超过文字限制，请减少内容")
+        normalized.append((heading, rows))
+    face, emoji = font(22), font(22, emoji=True)
+    width = WIDTH - 2 * MARGIN - 48
+    pages, page, used = [], [], 0
+    # Keep individual mobile-share pages manageable, well below MAX_HEIGHT.
+    available = 6000 - HEADER_H - FOOTER_H - SHARE_CODES_H - 2 * MARGIN
+    for heading, rows in normalized:
+        for row in rows:
+            if check is not None:
+                check()
+            lines = wrap_rich_text(row or "—", face, emoji, width)
+            for start in range(0, len(lines), 100):
+                fragment = tuple(lines[start:start + 100])
+                height = 78 + len(fragment) * 34
+                if page and used + height + 16 > available:
+                    pages.append(page)
+                    page, used = [], 0
+                if len(pages) >= 16:
+                    raise ShareRenderError("分享图超过 16 页，请减少内容")
+                label = heading + ("（续）" if start else "")
+                page.append((label, fragment, height))
+                used += height + 16
+    if page:
+        pages.append(page)
+    return pages
+
+
+def render_share_card(title, subtitle, sections, output_paths, *, source,
+                      theme="light", cover=None, write_budget=None, on_page=None):
+    """Render a public DTO with the shared header/cards/footer/fixed codes.
+
+    ``cover`` is worker-produced, bounded raw RGBA, never compressed input.
+    Publication always uses save_share_png; no alternate writer or fallback.
+    Successful pages are reported immediately so later failures retain receipts.
+    """
+    from toolbox.output_privacy import clean_text
+
+    budget = write_budget if write_budget is not None else SharePngBudget()
+    if theme not in ("light", "dark"):
+        raise ShareRenderError("分享图主题无效")
+    if any(type(value) is not str or len(value) > 32768 for value in (title, subtitle, source)):
+        raise ShareRenderError("分享资料格式无效")
+    title, subtitle, source = (clean_text(value) for value in (title, subtitle, source))
+    pages = plan_share_card(title, sections, check=budget.check)
+    if type(output_paths) not in (tuple, list) or len(output_paths) != len(pages):
+        raise ShareRenderError("分享图页数与输出目标不一致")
+    budget.check()
+    codes = load_share_codes()
+    palette = tokens(theme)
+    face, emoji = font(22), font(22, emoji=True)
+    label_face = font(22, bold=True)
+    raster = None
+    try:
+        if cover is not None:
+            if type(cover) is not dict:
+                raise ShareRenderError("分享主图像素格式无效")
+            w, h = cover.get("width"), cover.get("height")
+            data = cover.get("data")
+            if (type(w) is not int or type(h) is not int or not 0 < w <= 2048
+                    or not 0 < h <= 2048 or cover.get("stride") != w * 4
+                    or type(data) is not bytes or len(data) != w * h * 4):
+                raise ShareRenderError("分享主图超过安全像素限制")
+            raster = Image.frombytes("RGBA", (w, h), data)
+        paths = []
+        total_pixels = 0
+        for index, blocks in enumerate(pages):
+            budget.check()
+            media_h = 480 if index == 0 else 0
+            content_h = sum(block[2] + 16 for block in blocks)
+            height = HEADER_H + media_h + content_h + FOOTER_H + SHARE_CODES_H + 2 * MARGIN
+            total_pixels += WIDTH * height
+            if height > MAX_HEIGHT or total_pixels > 128_000_000:
+                raise ShareRenderError("分享图超过画布总量限制")
+            with Image.new("RGB", (WIDTH, height), palette["bg"]) as image:
+                draw = ImageDraw.Draw(image)
+                draw_header(draw, title, subtitle, theme)
+                y = HEADER_H
+                if media_h:
+                    draw_card(draw, (MARGIN, y, WIDTH - MARGIN, y + media_h - 16), theme)
+                    if raster is not None:
+                        scale = min((WIDTH - 2 * MARGIN - 48) / raster.width,
+                                    (media_h - 48) / raster.height)
+                        size = (max(1, int(raster.width * scale)), max(1, int(raster.height * scale)))
+                        with raster.resize(size, Image.Resampling.LANCZOS) as fitted:
+                            image.paste(fitted, ((WIDTH - size[0]) // 2, y + 16), fitted)
+                    else:
+                        draw.text((MARGIN + 24, y + 200), "暂无可用本地主图", font=face,
+                                  fill=palette["muted"])
+                    y += media_h
+                for heading, lines, block_h in blocks:
+                    budget.check()
+                    draw_card(draw, (MARGIN, y, WIDTH - MARGIN, y + block_h), theme)
+                    label = ellipsize_rich(heading, label_face, emoji, WIDTH - 2 * MARGIN - 48)
+                    draw_rich_text(draw, MARGIN + 24, y + 18 + _ascent(label_face),
+                                   label, label_face, palette["text"], emoji)
+                    for row, line in enumerate(lines):
+                        draw_rich_text(draw, MARGIN + 24, y + 56 + row * 34 + _ascent(face),
+                                       line, face, palette["text"], emoji)
+                    y += block_h + 16
+                draw_footer(draw, height - SHARE_CODES_H - FOOTER_H, source, theme,
+                            page=index + 1, total=len(pages))
+                draw_share_codes(image, height - SHARE_CODES_H, theme, codes=codes)
+                path = save_share_png(image, output_paths[index], write_budget=budget)
+                paths.append(path)
+                if on_page is not None:
+                    on_page(path)
+        return paths
+    finally:
+        if raster is not None:
+            raster.close()
+
+
 def footer_text(source: str, page: int | None = None,
                 total: int | None = None, when: datetime | None = None) -> str:
     stamp = (when or datetime.now()).strftime("%Y-%m-%d %H:%M")
