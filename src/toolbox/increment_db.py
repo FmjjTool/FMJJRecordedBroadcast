@@ -243,6 +243,39 @@ def _strict_schema(conn):
         raise ValueError('增量归档未通过完整性校验')
 
 
+def _write_platform_rows(conn, platform, rows):
+    """同键刷新归档列与完整原文；保留 rowid，回执只计真正新行。"""
+    from toolbox.dedup import merge_collected_snapshot
+    added = 0
+    columns = ", ".join(f'"{name}"' for name in _COL_NAMES)
+    for row in rows:
+        old = conn.execute(f'SELECT {columns} FROM "{platform}" WHERE dedup_key=?',
+                           (row[0],)).fetchone()
+        if old is None:
+            conn.execute(f'INSERT INTO "{platform}" ({columns}) '
+                         f'VALUES ({", ".join("?" * len(_COL_NAMES))})', row)
+            added += 1
+            continue
+        previous = json.loads(old[_COL_NAMES.index("raw_json")] or "{}")
+        current = json.loads(row[_COL_NAMES.index("raw_json")])
+        if type(previous) is not dict or type(current) is not dict:
+            raise ValueError("增量归档原文格式无效，原记录保留")
+        # 兼容旧归档缺少 raw_json 字段的情况，不用本次空字段抹掉旧列。
+        for name, value in zip(_COL_NAMES, old):
+            if name not in ("dedup_key", "raw_json", "content_key"):
+                previous.setdefault(name, value)
+        previous.setdefault("platform", platform)
+        current.setdefault("platform", platform)
+        merged = merge_collected_snapshot(previous, current)
+        target, updated = _row_of(merged, row[1])
+        if target != platform or updated[0] != row[0]:
+            raise ValueError("增量归档作品身份不一致，原记录保留")
+        conn.execute(f'UPDATE "{platform}" SET '
+                     + ", ".join(f'"{name}"=?' for name in _COL_NAMES[1:])
+                     + ' WHERE dedup_key=?', updated[1:] + (row[0],))
+    return added
+
+
 def _strict_save(rows_by_platform):
     from toolbox.collected_sqlite_store import database
     with database(db_path(), initialize=lambda conn: _ensure_migrated(conn, commit=False),
@@ -252,10 +285,7 @@ def _strict_save(rows_by_platform):
         added = {}
         for platform, rows in rows_by_platform.items():
             _ensure_table(conn, platform)
-            cursor = conn.executemany(
-                f'INSERT OR IGNORE INTO "{platform}" ({", ".join(_COL_NAMES)}) '
-                f'VALUES ({", ".join("?" * len(_COL_NAMES))})', rows)
-            added[platform] = cursor.rowcount
+            added[platform] = _write_platform_rows(conn, platform, rows)
     return added
 
 
@@ -301,10 +331,7 @@ def save_incremental(posts, *, strict: bool = False) -> dict:
                 _ensure_migrated(conn)
                 for platform, rows in rows_by_platform.items():
                     _ensure_table(conn, platform)
-                    cur = conn.executemany(
-                        f'INSERT OR IGNORE INTO "{platform}" ({", ".join(_COL_NAMES)}) '
-                        f'VALUES ({", ".join("?" * len(_COL_NAMES))})', rows)
-                    added[platform] = cur.rowcount
+                    added[platform] = _write_platform_rows(conn, platform, rows)
                 conn.commit()
             finally:
                 conn.close()

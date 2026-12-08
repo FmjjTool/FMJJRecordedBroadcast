@@ -446,7 +446,7 @@ class InfoAccountsPage(BasePage):
         self.date_btn.clicked.connect(self._show_date_range_dialog)
         add_group(self.date_btn)
         self.inc_check = QCheckBox("增量模式（写入数据库）")
-        self.inc_check.setToolTip("只写入未入库的新内容，重复内容自动跳过")
+        self.inc_check.setToolTip("本次作品都会进入结果池；重复作品合并更新已有记录，不复制数据库行")
         self.inc_check.setChecked(self._load_inc_checked())
         self.inc_check.toggled.connect(self._save_inc_checked)
         add_group(self.inc_check)
@@ -662,8 +662,11 @@ class InfoAccountsPage(BasePage):
             self.app.toast("请输入账号主页或作品链接（一行一个）", "warning")
             return
         self._batch_running = True
-        # 取消后仍在后台收尾的旧采集轮次立即判为过期，避免其日志混进批量处理
+        incremental = self.inc_check.isChecked()
+        # 取消后仍在后台收尾的旧采集轮次立即判为过期，避免其日志混进批量处理。
+        # 单链接解析也沿用这一轮次，把已落库作品交给主线程揭示到结果池。
         self._fetch_round += 1
+        batch_round_id = self._fetch_round
         self._batch_cancel_evt.clear()
         self._batch_pause_evt.set()
         self.process_btn.setEnabled(False)
@@ -713,11 +716,25 @@ class InfoAccountsPage(BasePage):
                     fail += 1
                     self._log(f"{prefix} {url[:70]}（{e}）")
                     continue
-                added = _collect([info])
+                if self._batch_cancel_evt.is_set():
+                    cancelled = True
+                    break
+                # 持久化在后台批处理线程完成；结果目录只由主线程揭示，
+                # 与账号采集保持同一条「入库 → 会话池」链路。
+                save_error = None
+                try:
+                    from toolbox.collected_store import ingest_items
+                    ingest_items([info], incremental=incremental)
+                except Exception as e:  # noqa: BLE001
+                    save_error = e
+                post_to_main(self._enqueue_reveal, [info], batch_round_id)
                 ok_post += 1
-                new_posts += added
-                tag = "已存入「已获取」" if added else "已存在，未重复入库"
-                self._log(f"{prefix} {tag}：{info.summary()}")
+                new_posts += 1
+                if save_error is None:
+                    self._log(f"已加入「已获取」并完成保存：{info.summary()}")
+                else:
+                    fail += 1
+                    self._log(f"{prefix} 已加入「已获取」，保存失败（待重试）：{str(save_error)[:80]}")
             return ok_acc, dup_acc, ok_post, new_posts, fail, cancelled
 
         def done(result, err):
@@ -738,7 +755,7 @@ class InfoAccountsPage(BasePage):
                                      "已取消" if cancelled else "批量处理完成")
             head = "已取消" if cancelled else "批量处理完成"
             self._log(f"{head}：账号新增 {ok_acc}（重复 {dup_acc}） / "
-                      f"作品解析成功 {ok_post}（新增入库 {new_posts}，失败 {fail}）")
+                      f"作品解析成功 {ok_post}（进入结果池 {new_posts}，失败 {fail}）")
             refresh_results_count(self.app)
             if ok_acc:
                 # 账号有变化才重建列表/分组下拉（避免无谓重绘）
@@ -1009,7 +1026,8 @@ class InfoAccountsPage(BasePage):
             added = ingest_items(posts, incremental=incremental)
             if incremental:
                 parts = "、".join(f"{p} +{n}" for p, n in added.items() if n)
-                msg = f"已入库 {parts}" if parts else "无新增（已全部在库中）"
+                suffix = f"新建归档行 {parts}" if parts else "作品已合并到已有归档"
+                msg = f"本次 {len(posts)} 条已写入增量归档（{suffix}）"
                 return msg, added
             from toolbox.config_manager import get_export_subdir
             out_dir = str(get_export_subdir("video_data"))
