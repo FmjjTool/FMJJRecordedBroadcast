@@ -94,10 +94,11 @@ class _Fields:
             value = str(value)
         if type(value) is not str or len(value) > 32768:
             raise ShareError("分享资料字段过长或格式无效，请减少内容")
+        cleaned = clean_share_text(value)
         self.bytes += len(value.encode("utf-8"))
         if self.bytes > 512 * 1024:
             raise ShareError("单品分享文字超过限制，请减少内容")
-        return clean_share_text(value)
+        return cleaned
 
     def sequence(self, value, limit=300):
         self.check()
@@ -148,31 +149,38 @@ def make_document(request, *, check=None):
     if type(key) is not str or not _ID.fullmatch(key):
         raise ShareError("商品或演出标识无效，请重新解析")
     if p in _TICKETS:
-        if _get(item, "platform") != p or (detail is not None and type(detail) is not dict):
+        from tickets import ShowEvent
+        if (type(item) is not ShowEvent or item.platform != p
+                or detail is not None and (type(detail) is not ShowEvent
+                    or detail.platform != p or detail.event_id != key)):
             raise ShareError("演出资料与来源不匹配，请重新解析")
-        def value(attr, label):
-            return detail.get(label) or _get(item, attr) if detail else _get(item, attr)
-        title = f.text(value("title", "标题")) or "未命名演出"
-        f.add("演出信息", (f"{label}：{f.text(value(attr, label))}" for attr, label in (
+
+        def value(attr):
+            # Domain fields only: to_dict() merges arbitrary platform extras.
+            val = getattr(detail, attr) if detail is not None else None
+            return val if val not in (None, "", [], ()) else getattr(item, attr)
+
+        title = f.text(value("title")) or "未命名演出"
+        f.add("演出信息", (f"{label}：{f.text(value(attr))}" for attr, label in (
             ("subtitle", "副标题"), ("artists", "艺人"), ("city", "城市"),
             ("venue", "场馆"), ("address", "地址"), ("show_time", "时间"),
             ("show_duration", "演出时长"), ("sale_start", "开售时间"),
             ("price_range", "票价"), ("status", "状态"), ("merchant", "主办方"),
-            ("category", "分类")) if value(attr, label) not in (None, "")))
-        f.add("演出介绍", (value("description_text", "演出介绍"),))
-        f.add("退票政策", (value("refund_policy", "退票政策"),))
-        for notice in f.sequence(value("notice_items", "购票须知")):
+            ("category", "分类")) if value(attr) not in (None, "")))
+        f.add("演出介绍", (value("description_text"),))
+        f.add("退票政策", (value("refund_policy"),))
+        for notice in f.sequence(value("notice_items")):
             if type(notice) is dict:
                 f.add("购票须知", (f.text(notice.get("标题", "")) + "\n" + f.text(notice.get("内容", "")),))
             else:
                 f.add("购票须知", (notice,))
-        f.add("常见问题", f.sequence(value("faqs", "常见问题")))
-        f.add("标签", f.sequence(value("tags", "标签")))
-        for guest in f.sequence(value("guests_detail", "嘉宾明细")):
+        f.add("常见问题", f.sequence(value("faqs")))
+        f.add("标签", f.sequence(value("tags")))
+        for guest in f.sequence(value("guests_detail")):
             if type(guest) is not dict:
                 raise ShareError("嘉宾资料格式无效")
             f.add("嘉宾", ("\n".join(f.text(guest.get(k, "")) for k in ("名字", "标签", "简介")),))
-        sessions = f.sequence(value("sessions", "场次明细"))
+        sessions = f.sequence(value("sessions"))
         for s in sessions:
             name, start = _get(s, "name", _get(s, "场次")), _get(s, "start_time", _get(s, "开始时间"))
             rows = [f.text(name) + " " + f.text(start)]
@@ -181,10 +189,9 @@ def make_document(request, *, check=None):
                                        for attr, label in (("name", "名称"), ("price", "价格"),
                                                            ("status", "状态"), ("desc", "说明"))))
             f.add("场次与票档", rows)
-        hints = detail if detail and detail.get("本地图片目录") else item
-        directory, files = _local_hints(hints, "本地图片目录" if hints is detail else "image_dir",
-                                      ("本地封面", "本地海报") if hints is detail else ("local_cover", "local_poster"))
-        link = public_link(value("url", "链接"))
+        hints = detail if detail is not None and detail.image_dir else item
+        directory, files = _local_hints(hints, "image_dir", ("local_cover", "local_poster"))
+        link = _first_public_link(detail.url if detail is not None else "", item.url)
     else:
         if detail is not None:
             if _get(detail, "item_id") != key:
@@ -212,7 +219,7 @@ def make_document(request, *, check=None):
             desc = _get(data, "desc_text", ())
             f.add("商品描述", (desc,) if type(desc) is str else f.sequence(desc))
             directory, files = _local_hints(data, "image_dir", ("local_main",))
-            link = public_link(_get(data, "url") or _get(item, "url"))
+            link = _first_public_link(_get(data, "url"), _get(item, "url"))
         elif p in ("douyin", "bili"):
             f.add("价格", (_get(data, "price_text"),))
             if p == "douyin":
@@ -222,7 +229,8 @@ def make_document(request, *, check=None):
                 f.add("状态", ("已售罄" if _get(data, "sell_out", False) else "以商品页面为准",))
                 f.add("来源", (_get(data, "source"),))
             directory, files = _local_hints(data, "local_dir", ("image_file",))
-            link = public_link(_get(data, "share_url") or _get(data, "card_url") or _get(data, "detail_url"))
+            link = _first_public_link(_get(data, "share_url"), _get(data, "card_url"),
+                                      _get(data, "detail_url"))
         else:
             for attr, label in (("price", "价格"), ("sales", "销量"), ("seller", "卖家"),
                                 ("location", "地区"), ("status", "状态"), ("description", "商品描述")):

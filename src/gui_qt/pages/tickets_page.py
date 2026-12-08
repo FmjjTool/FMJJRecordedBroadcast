@@ -49,7 +49,7 @@ class TicketsPage(BasePage):
         super().__init__(app)
         self._events = []          # 当前演出列表（ShowEvent）
         self._events_original = [] # 解析时的原始顺序（排序三态回退用）
-        self._detail_cache = {}    # event key → detail dict（获取过详情的）
+        self._detail_cache = {}    # event key → ShowEvent（保留正式领域字段）
         self._filling = False      # 表格填充中（抑制勾选计数刷新）
         self._busy = False
         self.platform_checks = {}
@@ -480,7 +480,9 @@ class TicketsPage(BasePage):
         if not rows or not 0 <= rows[0].row() < len(self._events):
             return
         ev = self._events[rows[0].row()]
-        self.detail_text.setPlainText(self._format_detail(ev, None))
+        cached = self._detail_cache.get(f"{ev.platform}:{ev.event_id}")
+        self.detail_text.setPlainText(self._format_detail(
+            ev, cached.to_dict() if cached is not None else None))
 
     @staticmethod
     def _parse_one(ev, platforms=None):
@@ -554,7 +556,7 @@ class TicketsPage(BasePage):
                 return
             done_items, failed = result
             for obj in done_items:
-                self._detail_cache[f"{obj.platform}:{obj.event_id}"] = obj.to_dict()
+                self._detail_cache[f"{obj.platform}:{obj.event_id}"] = obj
             self._show_cached_or([r for r in rows])
             tip = f"，{len(failed)} 场失败" if failed else ""
             self.status_label.setText(
@@ -575,7 +577,7 @@ class TicketsPage(BasePage):
         if ev:
             show = self._detail_cache.get(f"{ev.platform}:{ev.event_id}")
         if show is not None:
-            self.detail_text.setPlainText(self._format_detail(ev, show))
+            self.detail_text.setPlainText(self._format_detail(ev, show.to_dict()))
 
     def _format_detail(self, ev, detail: dict) -> str:
         """演出 → 可读文本（detail 为获取详情后的完整 dict）。"""
@@ -705,7 +707,8 @@ class TicketsPage(BasePage):
         if not allowed:
             return
         ev = self._events[allowed[0]]
-        detail = self._detail_cache.get(f"{ev.platform}:{ev.event_id}") or {}
+        cached = self._detail_cache.get(f"{ev.platform}:{ev.event_id}")
+        detail = cached.to_dict() if cached is not None else {}
         url = detail.get("链接") or ev.url
         if not url:
             return
@@ -745,7 +748,8 @@ class TicketsPage(BasePage):
                     time.sleep(1.5)   # 件间隔，降低风控概率
                 d = ev.to_dict()
                 key = f"{ev.platform}:{ev.event_id}"
-                detail = self._detail_cache.get(key)
+                cached = self._detail_cache.get(key)
+                detail = cached.to_dict() if cached is not None else None
                 if detail is None:
                     for attempt in (1, 2):
                         try:
@@ -753,7 +757,7 @@ class TicketsPage(BasePage):
                             tickets_mod.download_event_images(
                                 obj, base, log=self._log)
                             detail = obj.to_dict()
-                            self._detail_cache[key] = detail
+                            self._detail_cache[key] = obj
                             break
                         except Exception as e:
                             detail = None
