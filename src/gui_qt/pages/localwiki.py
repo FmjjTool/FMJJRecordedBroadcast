@@ -242,7 +242,8 @@ class LocalWikiPage(BasePage):
         progress_row.addWidget(self.deploy_progress, 1)
         self.deploy_cancel_btn = QPushButton("取消")
         self.deploy_cancel_btn.setObjectName("wikiButton")
-        self.deploy_cancel_btn.setFixedWidth(64)
+        self.deploy_cancel_btn.setFixedWidth(88)
+        self.deploy_cancel_btn.setToolTip("当前步骤结束后停止部署，已完成部分保留")
         self.deploy_cancel_btn.setVisible(False)
         self.deploy_cancel_btn.clicked.connect(self._cancel_deploy)
         progress_row.addWidget(self.deploy_cancel_btn)
@@ -693,9 +694,16 @@ class LocalWikiPage(BasePage):
         self._log(f"===== {title} =====")
 
         def work():
-            return fn(lambda msg: post_to_main(self._log, msg))
+            # 线程桥会将抛出的异常转成字符串；页面用结果封装保留取消等异常类型。
+            try:
+                return fn(lambda msg: post_to_main(self._log, msg)), None
+            except Exception as exc:  # noqa: BLE001 - 交由主线程统一处理
+                return None, exc
 
-        def done(result, err):
+        def done(outcome, err):
+            result = None
+            if not err:
+                result, err = outcome
             self._set_busy(False)
             if err:
                 self._log(f"{title}：{err}")
@@ -852,7 +860,7 @@ class LocalWikiPage(BasePage):
             self._update_service_label()
             self._refresh_actions()
 
-            self._start_task("一键更新全部并部署 Wiki 网站",
+        self._start_task("一键更新全部并部署 Wiki 网站",
                          lambda log: self._deploy_with_retry(root, token, log),
                          on_ok=after, on_error=self._deploy_failed)
 
@@ -877,30 +885,38 @@ class LocalWikiPage(BasePage):
 
     def _deploy_once(self, root, token, log):
         """更新全部仓库 → 安装依赖 → 重建数据 → 构建 Wiki → 启动网页 + API。"""
-        if self.service.running:
-            log("检测到服务正在运行，先停止旧服务…")
-            self.service.stop(log)
-        self.service = server.SiteService(root)
         steps = (
             ("更新全部仓库", lambda: self._deploy_pull(root, token, log)),
             ("安装依赖", lambda: (deploy.ensure_python_env(root, log),
                                  deploy.ensure_node_deps(root, log))),
             ("重建站点数据", lambda: deploy.sync_docs(root, log)),
             ("构建前端", lambda: deploy.build_frontend(root, log)),
+            ("启动 Wiki 网站 + API", lambda: self._deploy_start(root, log)),
         )
-        total = len(steps) + 1
+        total = len(steps)
+        if self._deploy_cancel:
+            raise _DeployCancelled(0, total)
+        # 修复任务接线不能绕过既有可信执行门禁；拒绝时不停止服务或更新仓库。
+        capability = deploy.frontend_build_capability()
+        if capability.get("available") is not True:
+            raise deploy.DeployError(capability["reason"])
+        if self.service.running:
+            log("检测到服务正在运行，先停止旧服务…")
+            self.service.stop(log)
+        self.service = server.SiteService(root)
+        result = None
         for index, (label, run) in enumerate(steps, start=1):
             if self._deploy_cancel:
                 raise _DeployCancelled(index - 1, total)
             post_to_main(self._deploy_progress_step, index, total, label)
             log(f"[{index}/{total}] {label}")
-            run()
-        if self._deploy_cancel:
-            raise _DeployCancelled(total - 1, total)
-        post_to_main(self._deploy_progress_step, total, total,
-                     "启动 Wiki 网站 + API")
-        log(f"[{total}/{total}] 启动 Wiki 网站 + API")
-        return self._deploy_start(root, log)
+            try:
+                result = run()
+            except Exception:  # noqa: BLE001 - 取消优先，不能因此重新部署
+                if self._deploy_cancel:
+                    raise _DeployCancelled(index - 1, total) from None
+                raise
+        return result
 
     def _deploy_pull(self, root, token, log):
         gitops.pull_repositories("all", token, log, root)
@@ -919,14 +935,19 @@ class LocalWikiPage(BasePage):
         self.deploy_progress.setValue(0)
         self.deploy_progress.setFormat("准备中…")
         self.deploy_progress.setVisible(True)
+        self.deploy_cancel_btn.setText("取消")
         self.deploy_cancel_btn.setEnabled(True)
         self.deploy_cancel_btn.setVisible(True)
 
     def _deploy_progress_step(self, index: int, total: int, label: str):
+        if self._deploy_cancel or not self._busy:
+            return
         self.deploy_progress.setValue(int((index - 1) * 100 / total))
         self.deploy_progress.setFormat(f"{index}/{total} {label}")
 
     def _deploy_progress_restart(self, attempt: int):
+        if self._deploy_cancel or not self._busy:
+            return
         self.deploy_progress.setValue(0)
         self.deploy_progress.setFormat(f"重新部署 {attempt - 1}/{self.DEPLOY_RETRIES}…")
 
@@ -944,11 +965,13 @@ class LocalWikiPage(BasePage):
         self.deploy_cancel_btn.setVisible(False)
 
     def _cancel_deploy(self):
-        if not self._busy:
+        if not self._busy or self._deploy_cancel:
             return
         self._deploy_cancel = True
+        self.deploy_cancel_btn.setText("取消中…")
         self.deploy_cancel_btn.setEnabled(False)
-        self.status_label.setText("已请求取消，当前步骤结束后停止…")
+        self.deploy_progress.setFormat("取消中… 当前步骤结束后停止")
+        self.status_label.setText("取消中… 当前步骤结束后停止，已完成部分保留")
         self._log("已请求取消部署：当前步骤结束后停止，已完成的部分保留。")
 
     def _deploy_failed(self, err) -> bool:
