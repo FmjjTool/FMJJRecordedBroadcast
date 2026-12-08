@@ -18,9 +18,10 @@ from pathlib import Path
 from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QPalette
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QInputDialog, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QTabWidget, QVBoxLayout, QWidget,
+    QApplication, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+    QLabel, QLayout, QLineEdit, QInputDialog, QMessageBox, QPlainTextEdit,
+    QProgressBar, QPushButton, QScrollArea, QSizePolicy, QTabWidget,
+    QVBoxLayout, QWidget,
 )
 
 from gui_qt import theme
@@ -35,6 +36,48 @@ from toolbox.livestream_summary import config as ls_config
 from toolbox.livestream_summary import conversations, pipeline, sources as transcript_sources
 from toolbox.livestream_summary.client import CancelledError, is_local_base_url
 from toolbox.livestream_summary.session import client_session, fetch_models
+
+
+class _ModelSettingsForm(QWidget):
+    """Keep endpoint/model fields readable without rebuilding their editors."""
+
+    def __init__(self, fields, parent=None):
+        super().__init__(parent)
+        self._fields = [(QLabel(label), editor) for label, editor in fields]
+        self._wide = None
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setHorizontalSpacing(8)
+        self._grid.setVerticalSpacing(8)
+        self._grid.setSizeConstraint(QLayout.SetMinimumSize)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        for label, editor in self._fields:
+            label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            label.setBuddy(editor.focusProxy() or editor)
+        self._reflow(0)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._reflow(event.size().width())
+
+    def _reflow(self, width):
+        wide = width >= 760
+        if wide == self._wide:
+            return
+        self._wide = wide
+        for label, editor in self._fields:
+            self._grid.removeWidget(label)
+            self._grid.removeWidget(editor)
+        for column in range(4):
+            self._grid.setColumnStretch(column, 0)
+        for index, (label, editor) in enumerate(self._fields):
+            row, column = (index // 2, (index % 2) * 2) if wide else (index, 0)
+            self._grid.addWidget(label, row, column)
+            self._grid.addWidget(editor, row, column + 1)
+        self._grid.setColumnStretch(1, 1)
+        if wide:
+            self._grid.setColumnStretch(3, 2)
+        self.updateGeometry()
 
 
 class LivestreamSummaryPage(BasePage):
@@ -84,9 +127,16 @@ class LivestreamSummaryPage(BasePage):
         generation_layout = QVBoxLayout(generation)
         generation_layout.setContentsMargins(0, 12, 0, 0)
         generation_layout.setSpacing(12)
+        # Scroll a short window instead of squeezing the form below its text height.
+        generation_layout.setSizeConstraint(QLayout.SetMinimumSize)
         generation_layout.addWidget(self._build_toolbar())
         generation_layout.addLayout(self._build_body(), 1)
-        self.tabs.addTab(generation, "生成总结")
+        self.generation_scroll = QScrollArea()
+        self.generation_scroll.setWidgetResizable(True)
+        self.generation_scroll.setFrameShape(QFrame.NoFrame)
+        self.generation_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.generation_scroll.setWidget(generation)
+        self.tabs.addTab(self.generation_scroll, "生成总结")
         self.history_panel = SummaryConversationPanel(self, self._history_settings)
         self.history_panel.busyChanged.connect(self._history_busy_changed)
         self.tabs.addTab(self.history_panel, "历史会话")
@@ -174,7 +224,7 @@ class LivestreamSummaryPage(BasePage):
         file_row = QHBoxLayout()
         file_row.setSpacing(6)
         self.file_combo = QComboBox()
-        self.file_combo.setMinimumContentsLength(24)
+        self.file_combo.setMinimumContentsLength(12)
         self.file_combo.setSizeAdjustPolicy(
             QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.file_combo.currentIndexChanged.connect(self._on_file_selected)
@@ -192,8 +242,7 @@ class LivestreamSummaryPage(BasePage):
         layout.addLayout(file_row)
         self.sources_view = QPlainTextEdit()
         self.sources_view.setReadOnly(True)
-        self.sources_view.setMinimumHeight(72)
-        self.sources_view.setMaximumHeight(108)
+        self.sources_view.setFixedHeight(80)
         self.sources_view.setPlaceholderText("选择日期后显示按顺序参与总结的转录来源")
         self.sources_view.setVisible(False)
         layout.addWidget(self.sources_view)
@@ -234,11 +283,11 @@ class LivestreamSummaryPage(BasePage):
         body.setSpacing(12)
         body.setContentsMargins(0, 0, 0, 0)
 
-        settings_row = QHBoxLayout()
+        settings_row = QVBoxLayout()
         settings_row.setSpacing(12)
-        settings_row.addWidget(self._build_model_card(), 3)
+        settings_row.addWidget(self._build_model_card())
         self.local_card = self._build_local_card()
-        settings_row.addWidget(self.local_card, 2)
+        settings_row.addWidget(self.local_card)
         body.addLayout(settings_row)
 
         workspace = QHBoxLayout()
@@ -282,29 +331,21 @@ class LivestreamSummaryPage(BasePage):
         self.mode_combo.addItem("本地模型（CPU / GPU）", "local")
         self.mode_combo.setMinimumContentsLength(8)
         self.mode_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.mode_combo.setFixedWidth(340)
+        self.mode_combo.setMinimumWidth(280)
+        self.mode_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.mode_combo.setFocusPolicy(Qt.StrongFocus)
         self.mode_combo.currentIndexChanged.connect(self._sync_mode)
         self._refresh_mode_icons()
         self.model_box = QWidget()
         box = QVBoxLayout(self.model_box)
         box.setContentsMargins(0, 0, 0, 0)
-        box.setSpacing(6)
+        box.setSpacing(8)
+        self.model_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
 
-        fields = QHBoxLayout()
-        fields.setSpacing(12)
-        base_url_field = QVBoxLayout()
-        base_url_field.setSpacing(4)
-        base_url_field.addWidget(QLabel("接口地址"))
         self.base_url_edit = QLineEdit()
         self.base_url_edit.setPlaceholderText(ls_config.DEFAULT_BASE_URL)
         self.base_url_edit.textEdited.connect(self._clear_model_choices)
-        base_url_field.addWidget(self.base_url_edit)
-        fields.addLayout(base_url_field, 2)
 
-        format_field = QVBoxLayout()
-        format_field.setSpacing(4)
-        format_field.addWidget(QLabel("接口格式"))
         self.api_format_combo = QComboBox()
         for value, label in ls_config.API_FORMATS.items():
             self.api_format_combo.addItem(label, value)
@@ -314,13 +355,10 @@ class LivestreamSummaryPage(BasePage):
         self.api_format_combo.setMinimumWidth(160)
         self.api_format_combo.setFocusPolicy(Qt.StrongFocus)
         self.api_format_combo.currentIndexChanged.connect(self._sync_api_format)
-        format_field.addWidget(self.api_format_combo)
-        box.addLayout(format_field)
 
-        key_field = QVBoxLayout()
-        key_field.setSpacing(4)
-        key_field.addWidget(QLabel("API Key"))
-        key_row = QHBoxLayout()
+        key_field = QWidget()
+        key_row = QHBoxLayout(key_field)
+        key_row.setContentsMargins(0, 0, 0, 0)
         key_row.setSpacing(8)
         self.api_key_edit = QLineEdit()
         self.api_key_edit.setEchoMode(QLineEdit.Password)
@@ -330,14 +368,17 @@ class LivestreamSummaryPage(BasePage):
         self.clear_key_btn.setToolTip("删除本机保存的 API Key")
         self.clear_key_btn.clicked.connect(self._clear_api_key)
         key_row.addWidget(self.clear_key_btn)
-        key_field.addLayout(key_row)
-        fields.addLayout(key_field, 1)
+        key_field.setFocusProxy(self.api_key_edit)
 
-        model_field = QVBoxLayout()
-        model_field.setSpacing(4)
-        model_field.addWidget(QLabel("模型名称"))
         self.model_combo = QComboBox()
+        self.model_combo.setObjectName("summaryModelCombo")
         self.model_combo.setEditable(True)
+        self.model_combo.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.model_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.model_combo.setStyleSheet(
+            "QComboBox#summaryModelCombo QLineEdit {"
+            " border: 0; padding: 0; background: transparent; }")
         self.model_combo.setInsertPolicy(QComboBox.NoInsert)
         self.model_combo.setMaxVisibleItems(15)
         self.model_combo.setMinimumContentsLength(12)
@@ -346,21 +387,28 @@ class LivestreamSummaryPage(BasePage):
         completer.setFilterMode(Qt.MatchContains)
         completer.setCaseSensitivity(Qt.CaseInsensitive)
         self.model_edit.setPlaceholderText("服务商或已运行的本地服务提供的模型名称")
-        model_row = QHBoxLayout()
-        model_row.setSpacing(6)
+        model_field = QWidget()
+        model_row = QHBoxLayout(model_field)
+        model_row.setContentsMargins(0, 0, 0, 0)
+        model_row.setSpacing(8)
         model_row.addWidget(self.model_combo, 1)
         self.fetch_models_btn = QPushButton("获取模型")
         self.fetch_models_btn.setProperty("variant", "secondary")
         self.fetch_models_btn.setToolTip("读取当前接口提供的模型列表")
         self.fetch_models_btn.clicked.connect(self._fetch_model_list)
         model_row.addWidget(self.fetch_models_btn)
-        model_field.addLayout(model_row)
+        model_field.setFocusProxy(self.model_combo)
+        self.model_form = _ModelSettingsForm([
+            ("接口格式", self.api_format_combo),
+            ("接口地址", self.base_url_edit),
+            ("API Key", key_field),
+            ("模型名称", model_field),
+        ])
+        box.addWidget(self.model_form)
         self.model_list_status = QLabel("点击“获取模型”查看可用模型，也可手动输入。")
         self.model_list_status.setProperty("role", "caption")
         self.model_list_status.setWordWrap(True)
-        model_field.addWidget(self.model_list_status)
-        fields.addLayout(model_field, 1)
-        box.addLayout(fields)
+        box.addWidget(self.model_list_status)
 
         local_hint = QLabel("也可连接 OpenAI 兼容接口或本地 Ollama / LM Studio；本机地址可以不填 Key。")
         local_hint.setProperty("role", "caption")
@@ -377,8 +425,7 @@ class LivestreamSummaryPage(BasePage):
 
         options_row = QHBoxLayout()
         options_row.setSpacing(8)
-        options_row.addWidget(self.mode_combo, alignment=Qt.AlignLeft)
-        options_row.addStretch(1)
+        options_row.addWidget(self.mode_combo, 1)
         self.test_btn = QPushButton("测试连接")
         self.test_btn.setProperty("variant", "secondary")
         self.test_btn.setToolTip("本地模式将加载所选模型并执行一次短测试")
@@ -398,6 +445,8 @@ class LivestreamSummaryPage(BasePage):
             "总结结果", "纯文本；校验未通过时会在日志里列出具体问题。", icon="edit")
         self._register_icon(card, "edit", "title")
         self.result_view = QPlainTextEdit()
+        self.result_view.setMinimumHeight(108)
+        self.result_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         self.result_view.setReadOnly(True)
         self.result_view.setPlaceholderText("生成的总结会显示在这里")
         card.content_layout.addWidget(self.result_view, 1)
@@ -436,6 +485,8 @@ class LivestreamSummaryPage(BasePage):
             "运行日志", "记录全文提取、资料核对、校验与保存结果。", icon="clipboard")
         self._register_icon(card, "clipboard", "title")
         self.log_view = QPlainTextEdit()
+        self.log_view.setMinimumHeight(108)
+        self.log_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(2000)
         self.log_view.setPlaceholderText("开始总结后，这里会显示全文提取与校验过程")
