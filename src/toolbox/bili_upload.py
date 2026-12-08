@@ -552,19 +552,49 @@ class BiliUploader:
         except (UploadError, KeyError, TypeError, ValueError, AttributeError) as error:
             return None, f"未能加入合集“{name}”：{error}"
 
-    def attach_season(self, aid, season, title):
-        """投稿成功后把稿件放进合集；已经在合集里就不再提交一次。"""
-        aid = int(aid)
+    def _season_joined(self, aid, season_id):
+        """读回稿件所属合集；查询失败按“未加入”处理，不影响已完成的投稿。"""
         try:
             data = self._json(self.member, "GET", SEASON_AID_API, params={"id": aid}).get("data")
-            data = data.get("season") if isinstance(data, dict) else None
-            if isinstance(data, dict) and int(data.get("id") or 0) == season["id"]:
-                return
+            current = data.get("season") if isinstance(data, dict) else None
+            return isinstance(current, dict) and int(current.get("id") or 0) == season_id
         except (UploadError, KeyError, TypeError, ValueError):
-            pass
-        self._require_ok(self._json(self.member, "POST", SEASON_SWITCH_API, data={
-            "aid": aid, "season_id": season["id"], "section_id": season["section_id"],
-            "title": title, "csrf": self.csrf}))
+            return False
+
+    def _switch_season(self, aid, season, title):
+        """切换合集：写接口返回体不是 JSON（常为空），只能按状态码判定，不解析 body。"""
+        try:
+            response = self.member.request('POST', SEASON_SWITCH_API, timeout=(15, 120),
+                allow_redirects=False, data={"aid": aid, "season_id": season["id"],
+                    "section_id": season["section_id"], "title": title, "csrf": self.csrf})
+        except UploadHTTPError as error:
+            if error.uncertain:
+                return      # 结果不明交给读回核对，不在这里断言失败
+            raise UploadError('合集切换请求未完成（网络中断）') from None
+        if response.status_code == 412:
+            raise UploadError('合集切换触发 B站 412 风控，请稍后在投稿管理里手动加入')
+        if not 200 <= response.status_code < 300:
+            raise UploadError(f'合集切换返回 HTTP {response.status_code}')
+
+    def attach_season(self, aid, season, title):
+        """投稿成功后把稿件放进合集；是否成功以读回结果为准。"""
+        aid, season_id = int(aid), int(season["id"])
+        if self._season_joined(aid, season_id):
+            return
+        failure = None
+        for _attempt in range(2):
+            try:
+                self._switch_season(aid, season, title)
+            except UploadError as error:
+                failure = error
+                break
+            for _wait in range(3):
+                if self._season_joined(aid, season_id):
+                    return
+                if self.cancel.wait(1):
+                    raise UploadCancelled('已取消；本地视频保留') from None
+        raise UploadError(str(failure) if failure else
+                          '合集切换后未能读回确认，请稍后在投稿管理里手动加入')
 
     def _upload_video(self, path, complete_before, total_size):
         """按线路依次尝试（参考 biliup）：一条线路整段失败才换下一条，避免重复上传。"""
