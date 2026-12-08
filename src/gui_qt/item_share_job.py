@@ -62,8 +62,11 @@ class ItemShareJob(QObject):
     def start(self, requests):
         if self.running or self._choosing or not requests or not self._alive():
             return
-        if len(requests) > 30:
-            self.owner.app.toast("每次最多分享 30 件，请减少勾选数量", "warning")
+        from toolbox.item_share import ShareError, prepare_share_requests
+        try:
+            requests = prepare_share_requests(requests)
+        except ShareError as exc:
+            self.owner.app.toast(str(exc), "warning")
             return
         # The directory picker is the only modal step; rendering runs in the
         # normal background lease and never opens a blocking progress dialog.

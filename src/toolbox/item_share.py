@@ -139,12 +139,11 @@ def _local_hints(value, directory, files):
     return raw, tuple(found[:3])
 
 
-def make_document(request, *, check=None):
-    """Explicit whitelist mapping; never calls to_dict(), extra or network."""
-    if type(request) is not ShareRequest or request.platform not in _LABELS:
+def _request_identity(request):
+    if (type(request) is not ShareRequest or type(request.platform) is not str
+            or request.platform not in _LABELS):
         raise ShareError("分享来源无效，请重新选择商品或演出")
     p, item, detail = request.platform, request.item, request.detail
-    f = _Fields(check)
     key = _get(item, "event_id" if p in _TICKETS else "product_id" if p == "douyin" else "item_id")
     if type(key) is not str or not _ID.fullmatch(key):
         raise ShareError("商品或演出标识无效，请重新解析")
@@ -154,7 +153,46 @@ def make_document(request, *, check=None):
                 or detail is not None and (type(detail) is not ShowEvent
                     or detail.platform != p or detail.event_id != key)):
             raise ShareError("演出资料与来源不匹配，请重新解析")
+    elif detail is not None and _get(detail, "item_id") != key:
+        raise ShareError("商品详情与当前商品不匹配，请重新解析")
+    return p, key
 
+
+def prepare_share_requests(requests, *, check=None):
+    """Selection dedup, not storage dedup: stable first order, richer snapshots.
+
+    Up to 50 visited search pages of 30 rows may repeat the same item. Bound
+    raw rows independently, then apply the 30-item limit to unique identities.
+    Never merge fields from different snapshots or mutate source/page records.
+    """
+    if type(requests) not in (tuple, list) or not 0 < len(requests) <= 1500:
+        raise ShareError("所选分享资料数量无效或超过限制，请减少数量")
+    selected, quality = {}, {}
+    for request in requests:
+        if check is not None:
+            check()
+        identity = _request_identity(request)
+        rank = (request.detail is not None,)
+        if request.platform == "xianyu":
+            row = request.detail if request.detail is not None else request.item
+            description = _get(row, "description")
+            rank += (_get(row, "image_scope") == "detail",
+                     type(description) is str and bool(description),
+                     _get(row, "saved") is True)
+        if identity not in selected or rank > quality[identity]:
+            selected[identity] = request
+            quality[identity] = rank
+        if len(selected) > MAX_ITEMS:
+            raise ShareError("每次最多分享 30 件，请减少勾选数量")
+    return tuple(selected.values())
+
+
+def make_document(request, *, check=None):
+    """Explicit whitelist mapping; never calls to_dict(), extra or network."""
+    p, key = _request_identity(request)
+    item, detail = request.item, request.detail
+    f = _Fields(check)
+    if p in _TICKETS:
         def value(attr):
             # Domain fields only: to_dict() merges arbitrary platform extras.
             val = getattr(detail, attr) if detail is not None else None
@@ -193,12 +231,7 @@ def make_document(request, *, check=None):
         directory, files = _local_hints(hints, "image_dir", ("local_cover", "local_poster"))
         link = _first_public_link(detail.url if detail is not None else "", item.url)
     else:
-        if detail is not None:
-            if _get(detail, "item_id") != key:
-                raise ShareError("商品详情与当前商品不匹配，请重新解析")
-            data = detail
-        else:
-            data = item
+        data = detail if detail is not None else item
         title = f.text(_get(data, "title") or _get(item, "title")) or "未命名商品"
         if p == "taobao":
             for attr, label in (("price", "价格"), ("sales", "销量"), ("reserve_price", "原价"),
@@ -477,8 +510,7 @@ def export_share_cards(requests, output_dir, *, export_root=None, theme="light",
     ``export_root`` is the configured archive root (injectable for isolation),
     never a credential or arbitrary per-item path supplied by an input record.
     """
-    if type(requests) not in (tuple, list) or not 0 < len(requests) <= MAX_ITEMS:
-        raise ShareError("每次请选择 1–30 件商品或演出分享")
+    requests = prepare_share_requests(requests)
     if theme not in ("light", "dark"):
         raise ShareError("分享图主题无效")
     from toolbox import image_render as render
@@ -489,14 +521,10 @@ def export_share_cards(requests, output_dir, *, export_root=None, theme="light",
     batch = _Batch(checkpoint)
     receipt = ShareReceipt(len(requests))
     try:
-        documents, seen = [], set()
+        documents = []
         for request in requests:
             batch.check()
             doc = make_document(request, check=batch.check)
-            identity = (doc.platform, doc.item_id)
-            if identity in seen:
-                continue
-            seen.add(identity)
             batch.text_bytes += len(doc.title.encode("utf-8")) + sum(
                 len(h.encode("utf-8")) + sum(len(r.encode("utf-8")) for r in rows) for h, rows in doc.sections)
             if batch.text_bytes > 1024 * 1024:
