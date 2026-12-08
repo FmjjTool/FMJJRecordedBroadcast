@@ -215,13 +215,15 @@ def _ascent(font_obj: ImageFont.ImageFont) -> int:
 
 
 def wrap_rich_text(text: str, main: ImageFont.ImageFont,
-                   emoji_font: ImageFont.ImageFont | None, max_width: float) -> list[str]:
+                   emoji_font: ImageFont.ImageFont | None, max_width: float, *, check=None) -> list[str]:
     """按排版宽度换行，保留显式 \\n；每行不裁半个字。"""
     if not text:
         return []
     lines: list[str] = []
     current, current_w = "", 0.0
-    for ch in str(text).replace("\r", ""):
+    for index, ch in enumerate(str(text).replace("\r", "")):
+        if check is not None and index % 128 == 0:
+            check()
         if ch == "\n":
             lines.append(current)
             current, current_w = "", 0.0
@@ -499,12 +501,14 @@ def plan_share_card(title, sections, *, check=None):
     pages. A single long paragraph is explicitly continued, not silently cut.
     No files or compressed images are opened here.
     """
-    from toolbox.output_privacy import clean_text
+    from toolbox.item_share import clean_share_text
 
     def text(value):
+        if check is not None:
+            check()
         if type(value) is not str or len(value) > 32768:
             raise ShareRenderError("分享资料字段过长或格式无效，请减少内容")
-        return clean_text(value)
+        return clean_share_text(value)
 
     title = text(title)
     if type(sections) not in (tuple, list) or len(sections) > 1000:
@@ -519,6 +523,9 @@ def plan_share_card(title, sections, *, check=None):
                 or type(section[1]) not in (tuple, list) or len(section[1]) > 1000):
             raise ShareRenderError("分享资料区块格式无效")
         heading = text(section[0])
+        row_count += len(section[1])
+        if row_count > 1000:
+            raise ShareRenderError("分享资料超过 1000 行，请减少内容")
         rows = tuple(text(row) for row in section[1])
         size += len(heading.encode("utf-8")) + sum(len(row.encode("utf-8")) for row in rows)
         if size > 512 * 1024:
@@ -528,18 +535,21 @@ def plan_share_card(title, sections, *, check=None):
     width = WIDTH - 2 * MARGIN - 48
     pages, page, used = [], [], 0
     # Keep individual mobile-share pages manageable, well below MAX_HEIGHT.
-    available = 6000 - HEADER_H - FOOTER_H - SHARE_CODES_H - 2 * MARGIN
+    available = 6000 - HEADER_H - FOOTER_H - SHARE_CODES_H - 2 * MARGIN - 480
     for heading, rows in normalized:
         for row in rows:
             if check is not None:
                 check()
-            lines = wrap_rich_text(row or "—", face, emoji, width)
+            lines = wrap_rich_text(row or "—", face, emoji, width, check=check)
             for start in range(0, len(lines), 100):
+                if check is not None:
+                    check()
                 fragment = tuple(lines[start:start + 100])
                 height = 78 + len(fragment) * 34
                 if page and used + height + 16 > available:
                     pages.append(page)
                     page, used = [], 0
+                    available = 6000 - HEADER_H - FOOTER_H - SHARE_CODES_H - 2 * MARGIN
                 if len(pages) >= 16:
                     raise ShareRenderError("分享图超过 16 页，请减少内容")
                 label = heading + ("（续）" if start else "")
@@ -558,14 +568,14 @@ def render_share_card(title, subtitle, sections, output_paths, *, source,
     Publication always uses save_share_png; no alternate writer or fallback.
     Successful pages are reported immediately so later failures retain receipts.
     """
-    from toolbox.output_privacy import clean_text
+    from toolbox.item_share import clean_share_text
 
     budget = write_budget if write_budget is not None else SharePngBudget()
     if theme not in ("light", "dark"):
         raise ShareRenderError("分享图主题无效")
     if any(type(value) is not str or len(value) > 32768 for value in (title, subtitle, source)):
         raise ShareRenderError("分享资料格式无效")
-    title, subtitle, source = (clean_text(value) for value in (title, subtitle, source))
+    title, subtitle, source = (clean_share_text(value) for value in (title, subtitle, source))
     pages = plan_share_card(title, sections, check=budget.check)
     if type(output_paths) not in (tuple, list) or len(output_paths) != len(pages):
         raise ShareRenderError("分享图页数与输出目标不一致")
@@ -594,7 +604,7 @@ def render_share_card(title, subtitle, sections, output_paths, *, source,
             content_h = sum(block[2] + 16 for block in blocks)
             height = HEADER_H + media_h + content_h + FOOTER_H + SHARE_CODES_H + 2 * MARGIN
             total_pixels += WIDTH * height
-            if height > MAX_HEIGHT or total_pixels > 128_000_000:
+            if height > 6000 or total_pixels > 128_000_000:
                 raise ShareRenderError("分享图超过画布总量限制")
             with Image.new("RGB", (WIDTH, height), palette["bg"]) as image:
                 draw = ImageDraw.Draw(image)
@@ -619,6 +629,7 @@ def render_share_card(title, subtitle, sections, output_paths, *, source,
                     draw_rich_text(draw, MARGIN + 24, y + 18 + _ascent(label_face),
                                    label, label_face, palette["text"], emoji)
                     for row, line in enumerate(lines):
+                        budget.check()
                         draw_rich_text(draw, MARGIN + 24, y + 56 + row * 34 + _ascent(face),
                                        line, face, palette["text"], emoji)
                     y += block_h + 16
@@ -628,7 +639,10 @@ def render_share_card(title, subtitle, sections, output_paths, *, source,
                 path = save_share_png(image, output_paths[index], write_budget=budget)
                 paths.append(path)
                 if on_page is not None:
-                    on_page(path)
+                    try:
+                        on_page(path)
+                    except Exception:
+                        pass  # A progress observer cannot invalidate publication.
         return paths
     finally:
         if raster is not None:

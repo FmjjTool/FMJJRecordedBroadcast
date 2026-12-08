@@ -12,7 +12,7 @@ import re
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
+    QMenu, QMessageBox, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
     QTextEdit, QVBoxLayout,
 )
 
@@ -84,12 +84,16 @@ class TicketsPage(BasePage):
             "场馆图，存 download/票务演出/）；未勾选→仅当前选中行")
         self.detail_btn.clicked.connect(self._fetch_detail)
         row.addWidget(self.detail_btn)
-        self.export_btn = QPushButton("导出列表")
+        self.export_btn = QPushButton("导出")
         self.export_btn.setEnabled(False)
-        self.export_btn.setToolTip(
-            "导出勾选的演出为全量 JSON（场次/票档/须知/嘉宾明细/图片本地路径）；"
-            "未拉详情的自动逐场拉取并下载图片")
-        self.export_btn.clicked.connect(self._export)
+        self.export_btn.setProperty("menuButton", True)
+        export_menu = QMenu(self.export_btn)
+        self.json_action = export_menu.addAction("导出演出 JSON…", self._export)
+        self.json_action.setToolTip("原全量 JSON 导出，按既有流程补取详情与图片")
+        self.share_checked_action = export_menu.addAction(
+            "分享勾选演出…", lambda: self._share_events(checked=True))
+        self.share_checked_action.setToolTip("仅分享已取得的资料，不联网补取；每次最多 30 场")
+        self.export_btn.setMenu(export_menu)
         row.addWidget(self.export_btn)
 
         platform_row = QHBoxLayout()
@@ -171,7 +175,16 @@ class TicketsPage(BasePage):
         self.link_btn = QPushButton("打开演出页面")
         self.link_btn.setEnabled(False)
         self.link_btn.clicked.connect(self._open_link)
-        rv.addWidget(self.link_btn)
+        self.share_btn = QPushButton("分享当前演出")
+        self.share_btn.setEnabled(False)
+        self.share_btn.setToolTip("选中演出即可分享，无需勾选；仅使用已取得的资料与本地图")
+        self.share_btn.clicked.connect(lambda: self._share_events())
+        links = QHBoxLayout()
+        links.addWidget(self.link_btn)
+        links.addWidget(self.share_btn)
+        rv.addLayout(links)
+        from gui_qt.item_share_job import ItemShareJob
+        self._share_job = ItemShareJob(self, rv, self._set_busy)
         splitter.addWidget(right_card)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
@@ -220,12 +233,38 @@ class TicketsPage(BasePage):
             not self._busy and bool(self._allowed_rows(range(len(self._events)), selected)))
         self.link_btn.setEnabled(
             not self._busy and bool(allowed) and bool(self._events[allowed[0]].url))
+        self.share_btn.setEnabled(not self._busy and bool(allowed))
+        self.json_action.setEnabled(self.export_btn.isEnabled())
+        self.share_checked_action.setEnabled(not self._busy and bool(checked))
+
+    def _share_events(self, *, checked=False):
+        if self._busy:
+            return
+        from toolbox.item_share import ShareRequest
+        rows = self._checked_rows() if checked else [
+            row.row() for row in self.table.selectionModel().selectedRows()]
+        rows = self._allowed_rows(rows, self._selected_platforms())
+        requests = [ShareRequest(ev.platform, ev,
+                    self._detail_cache.get(f"{ev.platform}:{ev.event_id}"))
+                    for ev in (self._events[row] for row in rows)]
+        if requests:
+            self._share_job.start(requests)
+
+    def has_active_tasks(self):
+        return self._busy or self._share_job.running
+
+    def shutdown(self):
+        self._share_job.cancel()
+        super().shutdown()
 
     def _set_busy(self, busy):
         self._busy = busy
         self.parse_btn.setEnabled(not busy)
         self.scope_sel.setEnabled(not busy)
         self.table.horizontalHeader().setEnabled(not busy)
+        self.table.setEnabled(not busy)
+        for button in (self.sel_all_btn, self.sel_invert_btn, self.sel_clear_btn):
+            button.setEnabled(not busy)
         for check in self.platform_checks.values():
             check.setEnabled(not busy)
         self._update_action_buttons()

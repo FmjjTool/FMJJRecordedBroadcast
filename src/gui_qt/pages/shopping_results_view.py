@@ -116,6 +116,8 @@ class _ProductModel(QAbstractProxyModel):
 
 class ShoppingResultsView(QWidget):
     """固定控件和布局，平台只提供来源模型、内容与已有操作能力。"""
+    share_requested = Signal(bool)
+
     def __init__(self, pages, labels, parent=None):
         super().__init__(parent)
         self.pages = pages
@@ -129,6 +131,7 @@ class ShoppingResultsView(QWidget):
         self._refresh_timer.timeout.connect(self._refresh)
         self._watched = []
         self._pixmap = QPixmap()
+        self._share_busy = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -209,6 +212,10 @@ class ShoppingResultsView(QWidget):
         export_menu = QMenu(self.export_btn)
         self.excel_action = export_menu.addAction("导出 Excel", lambda: self._invoke("excel"))
         self.json_action = export_menu.addAction("导出 JSON", lambda: self._invoke("json"))
+        export_menu.addSeparator()
+        self.share_checked_action = export_menu.addAction(
+            "分享勾选商品…", lambda: self.share_requested.emit(True))
+        self.share_checked_action.setToolTip("淘宝列表与闲鱼已访问页支持勾选；每次最多 30 件")
         self.export_btn.setMenu(export_menu)
         self.save_btn = self._button("入库并下载", "save")
         self.save_btn.setProperty("variant", "primary")
@@ -253,6 +260,11 @@ class ShoppingResultsView(QWidget):
         for button in (self.copy_btn, self.folder_btn, self.open_btn):
             links.addWidget(button)
         detail.addLayout(links)
+        self.share_btn = QPushButton("分享当前商品")
+        self.share_btn.setToolTip("选中商品即可分享，无需勾选；淘宝单品包含全部已取得规格")
+        self.share_btn.clicked.connect(lambda: self.share_requested.emit(False))
+        detail.addWidget(self.share_btn)
+        self.share_layout = detail
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
@@ -373,8 +385,25 @@ class ShoppingResultsView(QWidget):
             "cancel": self._source("cancel_btn"),
         }
 
+    def set_share_busy(self, busy):
+        self._share_busy = busy
+        self._queue(self.key)
+
+    def _share_available(self, checked=False):
+        page = self.pages[self.key]
+        if (self._share_busy or self.key not in self._enabled_platforms
+                or any(p.parse_btn.testAttribute(Qt.WA_ForceDisabled) for p in self.pages.values())):
+            return False
+        if self.key == "taobao":
+            if page._detail is not None:
+                return not checked
+            return bool(page._checked_rows()) if checked else bool(page.table.selectionModel().selectedRows())
+        if self.key == "xianyu":
+            return bool(page._checks) if checked else page._current() is not None
+        return not checked and page._selected() is not None
+
     def _allowed(self, action, target):
-        if self.key not in self._enabled_platforms or target is None:
+        if self._share_busy or self.key not in self._enabled_platforms or target is None:
             return False
         if action == "retry" and target.isHidden():
             return False
@@ -492,7 +521,10 @@ class ShoppingResultsView(QWidget):
                                    (self.local_action, "local"), (self.directory_action, "directory"),
                                    (self.clear_action, "clear")):
                 action.setEnabled(self._allowed(target, actions.get(target)))
-            self.export_btn.setEnabled(self.excel_action.isEnabled() or self.json_action.isEnabled())
+            self.share_btn.setEnabled(self._share_available())
+            self.share_checked_action.setEnabled(self._share_available(checked=True))
+            self.export_btn.setEnabled(self.excel_action.isEnabled() or self.json_action.isEnabled()
+                                       or self.share_checked_action.isEnabled())
             self.more_btn.setEnabled(any(action.isEnabled() for action in
                                          (self.local_action, self.directory_action, self.clear_action)))
             self._sync_indicator(source)
@@ -508,7 +540,7 @@ class ShoppingResultsView(QWidget):
             elif busy:
                 self.progress.setRange(0, 0)
                 self.progress.setTextVisible(False)
-            self.table.setEnabled(self.key in self._enabled_platforms and not busy)
+            self.table.setEnabled(self.key in self._enabled_platforms and not busy and not self._share_busy)
         finally:
             self._syncing = False
 

@@ -127,6 +127,9 @@ class ShoppingHubPage(BasePage):
         self.results = ShoppingResultsView(self._panels, PLATFORM_LABELS, self)
         self.table = self.results.table
         layout.addWidget(self.results, 1)
+        from gui_qt.item_share_job import ItemShareJob
+        self._share_job = ItemShareJob(self, self.results.share_layout, self._set_share_busy)
+        self.results.share_requested.connect(self._share_products)
         self._sync_platform_controls()
         self._update_hint()
 
@@ -196,9 +199,39 @@ class ShoppingHubPage(BasePage):
         self._active_key = key
         self.results.bind(key)
 
-    @staticmethod
-    def _panel_busy(page):
-        return page.parse_btn.testAttribute(Qt.WA_ForceDisabled)
+    def _panel_busy(self, page):
+        job = getattr(self, "_share_job", None)
+        return bool(job and job.running) or page.parse_btn.testAttribute(Qt.WA_ForceDisabled)
+
+    def _set_share_busy(self, busy):
+        self.results.set_share_busy(busy)
+        self._sync_platform_controls()
+
+    def _share_products(self, checked=False):
+        if not self.results._share_available(checked=checked):
+            return
+        from toolbox.item_share import ShareRequest
+        page = self._panels[self._active_key]
+        key = self._active_key
+        if key == "taobao":
+            shop = page._shop.shop_name if page._shop else ""
+            if page._detail is not None:
+                requests = [ShareRequest(key, page._detail)]
+            else:
+                rows = page._checked_rows() if checked else [
+                    row.row() for row in page.table.selectionModel().selectedRows()]
+                requests = [ShareRequest(key, product, page._detail_cache.get(product.item_id), shop)
+                            for product in (page._products[row] for row in rows
+                                            if 0 <= row < len(page._products))]
+        elif key == "xianyu":
+            records = [row for row in page._known_rows() if row.get("item_id") in page._checks
+                       ] if checked else [page._current()]
+            requests = [ShareRequest(key, record) for record in records if record]
+        else:
+            product = page._selected()
+            shop = page._shop.name if key == "bili" and page._shop else ""
+            requests = [ShareRequest(key, product, shop_name=shop)] if product else []
+        self._share_job.start(requests)
 
     def _platforms_changed(self):
         self._sync_platform_controls()
@@ -251,9 +284,10 @@ class ShoppingHubPage(BasePage):
             page.release_view_resources()
 
     def has_active_tasks(self):
-        return any(page.has_active_tasks() for page in self._panels.values())
+        return self._share_job.running or any(page.has_active_tasks() for page in self._panels.values())
 
     def shutdown(self):
+        self._share_job.cancel()
         for page in self._panels.values():
             page.shutdown()
 
