@@ -64,6 +64,7 @@ def download_item_media(item: dict, resolved: dict, *, base_dir: str,
         platform=platform, video_id=item.get("video_id", ""),
         title=item.get("title") or item.get("date_part") or "未知",
         author=item.get("author", ""),
+        author_face=item.get("author_face", ""),
         video_url=video_url, cover_url=item.get("cover_url", ""),
         publish_time=item.get("publish_time", ""),
         raw_data=raw_data, raw_url="", fetched_at=now_str(),
@@ -108,7 +109,9 @@ def download_item_media(item: dict, resolved: dict, *, base_dir: str,
 
 def save_video_cover(info, base_dir: str, *, cancel_event=None):
     """按 download_media 同名规则保存封面，返回封面路径；失败/无封面返回 None。"""
-    cover = (getattr(info, "cover_url", "") or "").strip()
+    from platforms.media_cover import select_media_cover
+
+    cover = select_media_cover(info)
     if not cover:
         return None
     if _cancel_requested(cancel_event):

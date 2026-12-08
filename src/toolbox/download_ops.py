@@ -219,6 +219,9 @@ def refresh_weibo_urls(items):
                 new = parser.parse(u)
                 if new and new.video_url:
                     info.video_url = new.video_url
+                    # 刷新直链时同步纠正旧卡片封面；空值同样有效，不沿用头像。
+                    info.cover_url = new.cover_url
+                    info.author_face = new.author_face
                     if new.raw_data:
                         info.raw_data = new.raw_data
                     break

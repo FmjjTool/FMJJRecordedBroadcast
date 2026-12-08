@@ -9,6 +9,7 @@ import json
 import time
 import httpx
 from .base import PlatformBase, VideoInfo, now_str, normalize_datetime
+from .media_cover import weibo_cover_url
 from toolbox.browser import launch as pw_launch
 
 
@@ -169,7 +170,7 @@ class WeiboParser(PlatformBase):
             comment_count=int(play.get("comments_count") or 0),
             share_count=int(play.get("reposts_count") or 0),
             duration=duration,
-            cover_url=self._ensure_scheme(play.get("cover_image") or ""),
+            cover_url=weibo_cover_url(play),
             video_url=self._pick_playinfo_video_url(play)
                      or f"https://h5.video.weibo.com/show/{fid}",
             publish_time=normalize_datetime(play.get("real_date")),
@@ -291,7 +292,7 @@ class WeiboParser(PlatformBase):
                              or mi.get("mp4_sd_mp4", "")
                              or mi.get("mp4_url", "")
                              or mi.get("h5_url", ""))
-                cover_url = mi.get("pic_url", "") or page_info.get("page_pic", {}).get("url", "")
+            # 通用卡片 pic_url/page_pic 不一定属于视频；封面在媒体取完后统一选择。
             # 兜底：page_info.urls（dict: 清晰度 -> mp4 直链）
             if not video_url:
                 urls = page_info.get("urls", {})
@@ -305,7 +306,12 @@ class WeiboParser(PlatformBase):
         # url_objects[0].object.object（stream/urls 里是 mp4 直链）
         if not video_url:
             for uo in status.get("url_objects") or []:
-                inner = ((uo.get("object") or {}).get("object") or {})
+                if not isinstance(uo, dict):
+                    continue
+                outer = uo.get("object")
+                if not isinstance(outer, dict):
+                    continue
+                inner = outer.get("object") or outer
                 if not isinstance(inner, dict):
                     continue
                 ou = inner.get("urls") or {}
@@ -317,11 +323,8 @@ class WeiboParser(PlatformBase):
                     st = inner.get("stream") or {}
                     if isinstance(st, dict):
                         video_url = st.get("hd_url") or st.get("url") or ""
-                if not cover_url:
-                    img = inner.get("image") or {}
-                    if isinstance(img, dict):
-                        cover_url = img.get("url", "")
-                if video_url or cover_url:
+                # 非视频链接上的 image 不能提前结束查找、挡住后面的真实视频。
+                if video_url:
                     break
 
         # 提取所有图片 URL（优先 original 原图 → large → middle → url）
@@ -368,9 +371,7 @@ class WeiboParser(PlatformBase):
                            or pdata.get("middle", {}).get("url", ""))
                 if img_url: images.append(img_url)
 
-        if not cover_url and images:
-            cover_url = images[0]
-        if not cover_url: cover_url = status.get("original_pic", "")
+        cover_url = weibo_cover_url(status, images=images, author_face=author_face)
         tags = list(set(re.findall(r'#([^#]+)#', text)))
         # play_count 可能是 "5万次播放" 这类字符串（视频帖），duration 可能是
         # "124.528" / 124.528 —— 统一容错解析

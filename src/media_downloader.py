@@ -15,6 +15,7 @@ import time
 from urllib.parse import urlparse
 
 import httpx
+from platforms.media_cover import cover_in_images, select_media_cover
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn
 
@@ -489,13 +490,14 @@ def download_media(
         user_dir = os.path.join(base_dir, plat_cn + MEDIA_DIR_SUFFIX, author)
         stem = f"{date_str}_{author}_{title}" if title else f"{date_str}_{author}_{info.video_id[:8]}"
 
-        # 封面（视频帖独有：抖音/B站等封面不在 images 里；图文帖封面=首图自动去重）
-        if download_images and info.cover_url and info.cover_url not in info.images:
+        # 存量记录也重新判定封面：头像/非视频卡片不下载，首图不同缩略档不重复。
+        cover = select_media_cover(info) if download_images else ""
+        if cover and not cover_in_images(cover, info.images, info.platform):
             stem = claim_output_stem(user_dir, stem, str(info.video_id or ""))
-            cov_ext = os.path.splitext(_url_path(info.cover_url))[1].lower()
+            cov_ext = os.path.splitext(_url_path(cover))[1].lower()
             if cov_ext not in (".jpg", ".jpeg", ".png", ".webp", ".gif"):
                 cov_ext = ".jpg"
-            tasks.append((info.cover_url,
+            tasks.append((cover,
                           os.path.join(user_dir, f"{stem}_封面{cov_ext}"), "封面"))
 
         # 图片

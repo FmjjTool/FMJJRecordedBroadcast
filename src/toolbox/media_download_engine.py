@@ -16,6 +16,7 @@ import re
 import threading
 from urllib.parse import urlencode, urlsplit
 
+from platforms.media_cover import cover_in_images, select_media_cover
 from .media_download_http import Budget, MediaDownloadError, get_json, open_response, target
 from .media_file_guard import valid_name
 from .native_media_directory import locked_directory
@@ -240,7 +241,8 @@ def plan(info, record, quality, budget, identities=None):
     cover = getattr(info,'cover_url','')
     if type(cover) is not str or len(cover)>16384:
         raise MediaDownloadError('record', '封面地址格式无效')
-    if cover and cover not in images:
+    cover = select_media_cover(info)
+    if cover and not cover_in_images(cover, images, platform):
         add(cover,'cover','_封面')
     for index,url in enumerate(images,1):
         add(url,'image',f'_图{index:03d}')
