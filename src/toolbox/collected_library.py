@@ -149,7 +149,7 @@ class CollectedLibrary(Sequence):
             if info is None:
                 continue
             key = collect_key(info) or f"\0pending:{id(info)}"
-            if key in self._by_key or key in seen:
+            if key in seen:
                 continue
             seen.add(key)
             new.append((key, info))
@@ -162,8 +162,15 @@ class CollectedLibrary(Sequence):
         except Exception:
             saved = set()
         for key, info in new:
+            # 同键是一次有效重采集：刷新目录元数据与 revision，不复制展示行。
+            if key in self._pending and collect_key(info) in saved:
+                self._pending.pop(key, None)
             record = self._record(info, key)
-            self._records.append(record)
+            previous = self._by_key.get(key)
+            if previous is None:
+                self._records.append(record)
+            else:
+                self._records[self._records.index(previous)] = record
             self._by_key[key] = record
             if record.storage_key and record.storage_key != key:
                 self._aliases.setdefault(key, []).append(record.storage_key)

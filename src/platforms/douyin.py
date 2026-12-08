@@ -55,6 +55,48 @@ def _classify_post_response(status_code: int, text: str) -> str:
     return "ok"
 
 
+def _numeric_user_id(user):
+    """平台数字身份；双字段必须一致，不能凭昵称或作品 ID 猜账号。"""
+    if type(user) is not dict:
+        return None
+    uid = None
+    for name in ("uid", "uid_str"):
+        if name not in user:
+            continue
+        value = user[name]
+        if type(value) is int:
+            value = str(value)
+        if type(value) is not str or not re.fullmatch(r"[1-9][0-9]{0,29}", value):
+            return None
+        if uid is not None and uid != value:
+            return None
+        uid = value
+    return uid
+
+
+def _target_profile_uid(data):
+    """仅用于请求目标已绑定的 profile/other 响应，不使用 self 身份。"""
+    if (type(data) is not dict or type(data.get("status_code")) is not int
+            or data["status_code"] != 0):
+        return None
+    return _numeric_user_id(data.get("user"))
+
+
+def _post_author_matches(item, sec_uid, target_uid=None):
+    author = item.get("author")
+    if type(author) is not dict:
+        return False
+    uid = _numeric_user_id(author)
+    # 正常 sec_uid 匹配不要求额外的数字身份字段；数字身份仅交叉核验。
+    # 已取得目标主页的数字身份时，矛盾的 uid 不能被相同 sec_uid 掩盖。
+    if target_uid is not None and uid is not None and uid != target_uid:
+        return False
+    if author.get("sec_uid") == sec_uid:
+        return True
+    # sec_uid 表示不同，只能由同次目标主页响应中的数字 uid 交叉证明。
+    return target_uid is not None and uid == target_uid
+
+
 # ---------- Playwright 浏览器会话池 ----------
 # 复用浏览器与登录/游客上下文，避免每个账号重复启动；sync API 不允许跨线程，
 # 因此每个池线程独占一个 Playwright 实例，调用线程只等待 Future。
@@ -625,6 +667,9 @@ class DouyinParser(PlatformBase):
         seen = set()
         cursors = {0}
         cursor = 0
+        target_uid = None
+        profile_checked = False
+        rejected = 0
         max_pages = 2500 if unlimited else 50
 
         def _emit(items):
@@ -666,13 +711,13 @@ class DouyinParser(PlatformBase):
                             vid = str(vid)
                         if type(vid) is not str or not re.fullmatch(r"[1-9][0-9]{0,29}", vid):
                             raise PostsHTTPError("Invalid Douyin post identity")
-                        if "author" in item:
-                            author = item["author"]
-                            if (type(author) is not dict
-                                    or ("sec_uid" in author
-                                        and (type(author["sec_uid"]) is not str
-                                             or author["sec_uid"] != sec_uid))):
-                                raise PostsHTTPError("Douyin post author mismatch")
+                        if not _post_author_matches(item, sec_uid, target_uid):
+                            if not profile_checked:
+                                profile_checked = True
+                                target_uid = _target_profile_uid(session.profile(sec_uid))
+                            if not _post_author_matches(item, sec_uid, target_uid):
+                                rejected += 1
+                                continue
                         info = self._build_from_aweme(item, vid)
                         info.raw_url = self._aweme_url(item)
                         if vid not in seen and vid not in page_keys:
@@ -680,7 +725,7 @@ class DouyinParser(PlatformBase):
                             page_infos.append(info)
                     complete = (not has_more
                                 or (not unlimited and len(results) + len(page_infos) >= count))
-                    if not complete and (not page_infos or next_cursor == 0
+                    if not complete and (not entries or next_cursor == 0
                                          or next_cursor in cursors
                                          or page_index + 1 == max_pages):
                         raise PostsHTTPError("Douyin pagination did not complete safely")
@@ -718,6 +763,8 @@ class DouyinParser(PlatformBase):
             return []
         if managed:
             _emit(results)
+        if rejected:
+            print(f"[抖音] 已排除 {rejected} 条无法确认归属的作品，保留目标作品")
         print(f"[抖音] HTTP 直调获取到 {len(results)} 条")
         return results
 
@@ -800,6 +847,9 @@ class DouyinParser(PlatformBase):
         request_phases = {}
         request_tracking = False
         seen_ids = set()
+        target_uid = None
+        pending_authors = []
+        rejected_authors = 0
 
         def _reveal(raw_items):
             """把新解析到的作品立即回调给采集层（主线程按账号节奏揭示）。"""
@@ -827,13 +877,21 @@ class DouyinParser(PlatformBase):
 
         def _consume_response(is_self, status, data):
             nonlocal login_state, login_identity, login_problem
-            nonlocal timeline_failed, timeline_problem, failure_reason
+            nonlocal timeline_failed, timeline_problem, failure_reason, rejected_authors
             if failure_reason:
                 return
             if type(status) is not int or status != 200:
-                if status in (401, 403, 429):
-                    failure_reason = ("登录状态已失效" if status == 401
-                                      else "平台暂时限制了请求")
+                if status == 401:
+                    failure_reason = "登录状态已失效"
+                    return
+                if status in (403, 429):
+                    # 暂时限制不是身份失效；当前阶段停止发布，最多重载一次。
+                    if is_self:
+                        login_state = "unknown"
+                        login_problem = "平台暂时限制了登录校验请求"
+                    else:
+                        timeline_failed = True
+                        timeline_problem = "平台暂时限制了作品请求"
                     return
                 if type(status) is not int or not (status == 408 or 500 <= status <= 599):
                     failure_reason = "平台响应状态不兼容"
@@ -904,11 +962,12 @@ class DouyinParser(PlatformBase):
                 if type(vid) not in (str, int) or not re.fullmatch(r"[0-9]{1,30}", str(vid)):
                     failure_reason = "作品标识不兼容"
                     return
-                author = a.get("author")
-                if (type(author) is dict and author.get("sec_uid") not in (None, "")
-                        and author["sec_uid"] != sec_uid):
-                    failure_reason = "作品作者与目标不一致"
-                    return
+                if not _post_author_matches(a, sec_uid, target_uid):
+                    rejected_authors += 1
+                    # 主页身份响应可能晚于作品响应。仅暂存有界条目，不提前发布。
+                    if target_uid is None and len(pending_authors) < 200:
+                        pending_authors.append(a)
+                    continue
                 new_raw.append(a)
             # 失败响应的旧页面不能混入恢复后的作品证据。
             if timeline_failed:
@@ -937,6 +996,8 @@ class DouyinParser(PlatformBase):
                         or url.password is not None or url.fragment
                         or url.path not in ("/aweme/v1/web/user/profile/self/",
                                             "/aweme/v1/web/user/profile/self",
+                                            "/aweme/v1/web/user/profile/other/",
+                                            "/aweme/v1/web/user/profile/other",
                                             "/aweme/v1/web/aweme/post/",
                                             "/aweme/v1/web/aweme/post",
                                             "/aweme/post/", "/aweme/post")):
@@ -951,6 +1012,7 @@ class DouyinParser(PlatformBase):
 
         def on_response(response):
             nonlocal login_state, login_problem, timeline_failed, timeline_problem
+            nonlocal target_uid, failure_reason
             is_self = False
             is_timeline = False
             try:
@@ -968,9 +1030,11 @@ class DouyinParser(PlatformBase):
                 is_timeline = url.path in ("/aweme/v1/web/aweme/post/",
                                            "/aweme/v1/web/aweme/post",
                                            "/aweme/post/", "/aweme/post")
-                if not is_self and not is_timeline:
+                is_profile = url.path in ("/aweme/v1/web/user/profile/other/",
+                                          "/aweme/v1/web/user/profile/other")
+                if not is_self and not is_timeline and not is_profile:
                     return
-                if is_timeline and parse_qs(
+                if (is_timeline or is_profile) and parse_qs(
                         url.query, keep_blank_values=True, max_num_fields=128
                 ).get("sec_user_id") != [sec_uid]:
                     return
@@ -979,6 +1043,28 @@ class DouyinParser(PlatformBase):
                     owner = request_phases.pop(id(request), None)
                     if owner is None or owner[0] is not request or owner[1] != phase:
                         return
+                if is_profile:
+                    # 仅接受同阶段、请求 sec_user_id 精确绑定目标的公开主页身份。
+                    if response.status != 200:
+                        return
+                    verified_uid = _target_profile_uid(response.json())
+                    if verified_uid is None:
+                        return
+                    if target_uid is not None and target_uid != verified_uid:
+                        failure_reason = "目标账号身份发生变化"
+                        return
+                    target_uid = verified_uid
+                    collected[:] = [item for item in collected
+                                    if _post_author_matches(item, sec_uid, target_uid)]
+                    seen_ids.intersection_update(str(item["aweme_id"]) for item in collected)
+                    if not collected:
+                        first_timeline.clear()
+                    pending = list(pending_authors)
+                    pending_authors.clear()
+                    # 旧失败阶段的候选不能用主页响应洗成成功作品响应。
+                    if pending and not timeline_failed:
+                        _consume_response(False, 200, {"status_code": 0, "aweme_list": pending})
+                    return
                 # 主动补验由有界流读取器处理，避免响应事件先无界调用 json()。
                 if is_self and self_probe_inflight:
                     if response.status in (401, 403, 429):
@@ -1119,6 +1205,9 @@ class DouyinParser(PlatformBase):
                 seen_ids.clear()
                 first_timeline.clear()
                 phase += 1
+                pending_authors.clear()
+                target_uid = None
+                self_probed = False
                 login_state = "unknown"
                 login_problem = "登录状态尚未确认"
                 timeline_failed = False
@@ -1138,10 +1227,10 @@ class DouyinParser(PlatformBase):
 
             # 滚动触发 API 翻页加载，凑够 count 条即停；0=无上限（count≥10^12）
             # 放开轮数护栏，靠停滞检测收尾（连续 3 轮无新数据 = 已到底）
-            rounds = 400 if count >= 10**12 else 5
+            rounds = 400 if count == 0 or count >= 10**12 else 5
             prev, stalls = -1, 0
             for i in range(rounds):
-                if len(collected) >= count:
+                if count > 0 and len(collected) >= count:
                     break
                 if stop_check is not None and stop_check():
                     _log(f"[抖音-Playwright] 收到停止信号，保留已获取 {len(collected)} 条")
@@ -1169,7 +1258,9 @@ class DouyinParser(PlatformBase):
                 _report_unconfirmed()
                 return []
 
-            for item in collected[:count]:
+            if rejected_authors:
+                _log("[抖音] 已排除归属未确认的条目，目标作品仍正常保留")
+            for item in (collected[:count] if count > 0 else collected):
                 info = self._build_from_aweme(item, str(item.get("aweme_id", "")))
                 info.raw_url = self._aweme_url(item)
                 results.append(info)

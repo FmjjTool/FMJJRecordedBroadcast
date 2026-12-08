@@ -311,7 +311,11 @@ class LocalImportClient:
                 raise error_type("歌单回填接口结果类型异常；未自动重试")
             if body["ret"] != 0:
                 # 原始 msg 可能回显票据，只报告数值错误码。
-                code = body["ret"] if isinstance(body["ret"], int) else "未知"
+                code = body["ret"] if type(body["ret"]) is int else "未知"
+                if code == 37019:
+                    raise ImportErrorDetail(
+                        "腾讯文档官方授权校验失败（ret=37019）：Access-Token 错误或已过期；"
+                        "网页登录正常不代表官方接口授权有效。本次操作已停止，未自动重试、未更改已存授权")
                 raise ImportErrorDetail(f"官方接口 ret={code}；未自动重试")
             if not isinstance(body.get("data"), dict):
                 raise error_type("官方接口缺少 data；未自动重试")

@@ -50,14 +50,32 @@ def _strict_schema(conn):
         raise ValueError('采集主数据结构未知或超过预算，原库保留')
 
 
+def _write_rows(conn, rows):
+    from toolbox.dedup import merge_collected_snapshot
+    added = 0
+    for key, platform, created_at, payload in rows:
+        old = conn.execute("SELECT data FROM videos WHERE dedup_key=?", (key,)).fetchone()
+        if old is None:
+            conn.execute("INSERT INTO videos (dedup_key,platform,created_at,data) VALUES (?,?,?,?)",
+                         (key, platform, created_at, payload))
+            added += 1
+            continue
+        previous, current = json.loads(old[0]), json.loads(payload)
+        merged = merge_collected_snapshot(previous, current)
+        if merged != previous:
+            data = json.dumps(merged, ensure_ascii=False, allow_nan=False)
+            if len(data.encode("utf-8")) > 1024**2:
+                raise ValueError("合并后的采集快照超过预算")
+            conn.execute("UPDATE videos SET data=? WHERE dedup_key=?", (data, key))
+    return added
+
+
 def _strict_insert(rows, path):
     from toolbox.collected_sqlite_store import database
     with database(path, initialize=lambda db: db.execute(_CREATE_TABLE),
                   validate=_strict_schema) as conn:
-        before = conn.total_changes
         conn.execute('BEGIN IMMEDIATE')
-        conn.executemany("INSERT OR IGNORE INTO videos (dedup_key,platform,created_at,data) VALUES (?,?,?,?)", rows)
-        added = conn.total_changes - before
+        added = _write_rows(conn, rows)
     return added
 
 
@@ -84,12 +102,15 @@ def _connect(path=None):
 
 
 def _row_of(info, now):
-    return (collect_key(info), (info.platform or ""), now,
-            json.dumps(asdict(info), ensure_ascii=False))
+    key = collect_key(info)
+    data = json.dumps(asdict(info), ensure_ascii=False, allow_nan=False)
+    if not key or len(key) > 2048 or len(data.encode("utf-8")) > 1024**2:
+        raise ValueError("采集条目缺少稳定标识或超过存储预算")
+    return key, (info.platform or ""), now, data
 
 
 def insert_items(items, db_path=None, *, strict: bool = False) -> int:
-    """增量写入 collected.db，只插新行（主键冲突忽略），返回新增行数。"""
+    """写入 collected.db；同键合并刷新，返回真正新增行数（更新不增加行数）。"""
     if type(strict) is not bool:
         raise ValueError("采集存储校验模式无效")
     if strict:
@@ -119,9 +140,7 @@ def insert_items(items, db_path=None, *, strict: bool = False) -> int:
             else:
                 rows.append(_row_of(item, now))
         except Exception:
-            if strict:
-                raise ValueError("采集条目无法完整序列化，未写入主数据") from None
-            continue
+            raise ValueError("采集条目无法完整序列化，未写入主数据") from None
     if not rows:
         return 0
     try:
@@ -130,13 +149,13 @@ def insert_items(items, db_path=None, *, strict: bool = False) -> int:
                 return _strict_insert(rows, _resolve_db_path(db_path))
             conn = _connect(db_path)
             try:
-                before = conn.total_changes
-                conn.executemany(
-                    "INSERT OR IGNORE INTO videos"
-                    " (dedup_key, platform, created_at, data) VALUES (?, ?, ?, ?)",
-                    rows)
+                conn.execute("BEGIN IMMEDIATE")
+                added = _write_rows(conn, rows)
                 conn.commit()
-                return conn.total_changes - before
+                return added
+            except BaseException:
+                conn.rollback()
+                raise
             finally:
                 conn.close()
     except Exception as exc:
@@ -144,8 +163,7 @@ def insert_items(items, db_path=None, *, strict: bool = False) -> int:
             from toolbox.recording_file_store import RecordingPartialError
             if isinstance(exc, RecordingPartialError):
                 raise
-            raise RuntimeError("采集主数据写入失败，原有记录保留") from None
-        return 0
+        raise RuntimeError("采集主数据写入失败，原有记录保留") from None
 
 
 def save_all(items, db_path=None) -> bool:

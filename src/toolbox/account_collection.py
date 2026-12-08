@@ -409,8 +409,7 @@ def collect_accounts(
                 emit("达到单次条目安全预算；结果可能不完整，未宣称平台已耗尽")
             warn = _freshness_warning(platform, parser, a, posts)
             if warn:
-                print(warn)
-                return i, a, platform, [], f"抖音作品未更新：{warn}"
+                print(f"[提示] {warn}；保留本次已确认的作品，不因库内已有较新作品而丢弃")
         except Exception:  # noqa: BLE001 - provider errors may contain credentials
             return i, a, platform, [], "平台采集失败，请检查平台状态或稍后重试"
         finally:
