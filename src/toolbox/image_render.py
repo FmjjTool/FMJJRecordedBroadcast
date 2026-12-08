@@ -501,7 +501,7 @@ def plan_share_card(title, sections, *, check=None):
     pages. A single long paragraph is explicitly continued, not silently cut.
     No files or compressed images are opened here.
     """
-    from toolbox.item_share import clean_share_text
+    from toolbox.share_text import clean_share_text
 
     def text(value):
         if check is not None:
@@ -568,7 +568,7 @@ def render_share_card(title, subtitle, sections, output_paths, *, source,
     Publication always uses save_share_png; no alternate writer or fallback.
     Successful pages are reported immediately so later failures retain receipts.
     """
-    from toolbox.item_share import clean_share_text
+    from toolbox.share_text import clean_share_text
 
     budget = write_budget if write_budget is not None else SharePngBudget()
     if theme not in ("light", "dark"):

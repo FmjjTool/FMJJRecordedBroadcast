@@ -6,7 +6,6 @@ from its protected no-clobber writer. Receipts survive cancellation and errors.
 """
 from __future__ import annotations
 
-from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
@@ -14,9 +13,7 @@ import math
 import os
 from pathlib import Path
 import re
-from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
-
-from toolbox.output_privacy import clean_text
+from toolbox.share_text import ShareError, clean_share_text, public_link
 
 MAX_ITEMS = 30
 _LABELS = {"damai": "大麦", "showstart": "秀动", "bilibili_show": "B站会员购",
@@ -24,15 +21,8 @@ _LABELS = {"damai": "大麦", "showstart": "秀动", "bilibili_show": "B站会�
 _ROOTS = {"damai": "票务演出", "showstart": "票务演出", "bilibili_show": "票务演出",
           "taobao": "淘宝商品", "douyin": "抖音商品", "bili": "B站小店", "xianyu": "闲鱼商品"}
 _TICKETS = frozenset(("damai", "showstart", "bilibili_show"))
-_URL = re.compile(r"https?://[^\s<>\"'\[\]()]+", re.I)
-_LOCAL = re.compile(r"(?:[A-Za-z]:[\\/][^\s]*|\\\\[^\s]+|file:[^\s]+)", re.I)
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\Z")
-_NUMERIC = re.compile(r"[0-9]{1,32}\Z")
 _BEIJING = timezone(timedelta(hours=8))
-
-
-class ShareError(ValueError):
-    """Fixed, public-safe service failure."""
 
 
 class ShareCancelled(ShareError):
@@ -79,73 +69,12 @@ def _get(value, key, default=""):
     return value.get(key, default) if type(value) is dict else getattr(value, key, default)
 
 
-def public_link(value):
-    """Retain only known public product/event routes and necessary identity.
-
-    In particular Damai itemId is not lost to the generic Web response filter.
-    Arbitrary paths, userinfo, ports, signatures and tracking are never copied.
-    This routine performs no requests or short-link expansion.
-    """
-    if type(value) is not str or len(value) > 4096:
-        return ""
-    try:
-        u = urlsplit(value)
-        if (u.scheme not in ("http", "https") or u.username or u.password
-                or u.port is not None or not u.hostname):
-            return ""
-        host = u.hostname.lower()
-        query = parse_qs(u.query, max_num_fields=64)
-        routes = {
-            ("m.damai.cn", "/damai/detail/item.html"): ("itemId",),
-            ("detail.damai.cn", "/item.htm"): ("id",),
-            ("show.bilibili.com", "/platform/detail.html"): ("id",),
-            ("item.taobao.com", "/item.htm"): ("id",),
-            ("detail.tmall.com", "/item.htm"): ("id",),
-            ("www.goofish.com", "/item"): ("id",),
-            ("goofish.com", "/item"): ("id",),
-            ("haohuo.jinritemai.com", "/views/product/item2"): ("id",),
-            ("haohuo.jinritemai.com", "/views/product/detail"): ("id",),
-            ("mall.bilibili.com", "/detail.html"): ("itemsId",),
-        }
-        keys = routes.get((host, u.path))
-        if keys:
-            kept = []
-            for key in keys:
-                values = query.get(key, [])
-                if len(values) != 1 or not _NUMERIC.fullmatch(values[0]):
-                    return ""
-                kept.append((key, values[0]))
-            return urlunsplit(("https", host, u.path, urlencode(kept), ""))
-        if host in ("www.showstart.com", "m.showstart.com") and re.fullmatch(r"/event/[0-9]{1,32}/?", u.path):
-            return urlunsplit(("https", host, u.path, "", ""))
-        if host in ("b23.tv", "v.douyin.com") and re.fullmatch(r"/[A-Za-z0-9_-]{1,64}/?", u.path):
-            return urlunsplit(("https", host, u.path, "", ""))
-    except (ValueError, UnicodeError):
-        pass
+def _first_public_link(*values):
+    for value in values:
+        link = public_link(value)
+        if link:
+            return link
     return ""
-
-
-def clean_share_text(value):
-    """Public field text; preserve only producer-specific public URLs.
-
-    Generic filtering still inspects the whole field for disguised secrets.
-    Machine paths and unrecognized URLs are never displayed in share cards.
-    """
-    if type(value) is not str or len(value) > 32768:
-        raise ShareError("分享资料字段过长或格式无效，请减少内容")
-    inspected = clean_text(value)
-    if inspected == "[已隐藏敏感信息]":
-        return inspected
-    parts, previous = [], 0
-    for match in _URL.finditer(value):
-        parts.append(clean_text(value[previous:match.start()]))
-        parts.append(public_link(match.group()) or "[链接已省略]")
-        previous = match.end()
-    parts.append(clean_text(value[previous:]))
-    # Do not reconstruct disguised schemes/authorities stripped by clean_text.
-    if any(ord(char) < 32 and char not in "\n\r\t" for char in value):
-        return inspected
-    return _LOCAL.sub("[本地路径已隐藏]", "".join(parts))
 
 
 class _Fields:
