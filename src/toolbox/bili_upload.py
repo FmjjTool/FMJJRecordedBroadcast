@@ -737,9 +737,10 @@ class BiliUploader:
                                            response.status_code if response is not None else 0))
                     return
                 etag = response.headers.get('ETag', '').strip('"')
-                if not etag or len(etag) > 1024 or any(ord(char) < 32 for char in etag):
-                    with lock:fatal.append(UploadUncertainError('分片未返回有效校验标识，结果不明'))
-                    stopped.set();return
+                # ETag 只是合并时的辅助标识：个别线路不返回或返回异常值时
+                # 保留空值继续合并，避免一个可选响应头把整场投稿判成“结果不明”。
+                if len(etag) > 1024 or any(ord(char) < 32 for char in etag):
+                    etag = ''
                 parts[number] = {"partNumber": number + 1, "eTag": etag}
                 with lock:
                     finished[0] += 1
@@ -983,10 +984,13 @@ class BiliUploader:
             return {"state": status, **result, "task": key, "title": metadata["title"],
                     "season": (season or {}).get("title", ""), "season_note": season_note,
                     "cover_note": cover_note}
-        except UploadUncertainError:
-            status = 'uncertain'
-            task['uncertain_stage'] = 'external_write'
-            raise
+        except UploadUncertainError as error:
+            if status == 'uncertain':
+                # 只有 add/v3 已经发出时才可能产生稿件，必须保留防重状态。
+                task['uncertain_stage'] = 'external_write'
+                raise
+            # 分片、合并、封面阶段都不会创建稿件：保持可重试，不要求人工核对。
+            raise UploadError(f"{error}；此时还没有创建稿件，可直接重试") from None
         finally:
             self.task_state = status
             try:
