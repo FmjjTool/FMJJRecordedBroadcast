@@ -75,6 +75,46 @@ def _is_account_url(url: str) -> bool:
 
 
 
+class _AccountCheckList(RowCheckList):
+    """复用整行勾选交互，按视口宽度排成最多三列，模型顺序保持不变。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setFlow(QListView.LeftToRight)
+        self.setWrapping(True)
+        self.setMovement(QListView.Static)
+        self.setResizeMode(QListView.Adjust)
+        self.setWordWrap(False)
+        self.setTextElideMode(Qt.ElideRight)
+        self.setUniformItemSizes(True)
+        self._update_grid()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_grid()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange):
+            self._update_grid()
+
+    def _update_grid(self):
+        # 始终预留滚动条与样式框内边距，避免滚动条出现/消失时反复换列。
+        width = max(1, self.maximumViewportSize().width()
+                    - self.verticalScrollBar().sizeHint().width() - 2 * self.frameWidth())
+        columns = min(3, max(1, width // 300))
+        row_height = max(28, self.fontMetrics().height() + 8)
+        size = QSize(max(1, width // columns), row_height)
+        if self.gridSize() != size:
+            self.setGridSize(size)
+        for row in range(self.count()):
+            item = self.item(row)
+            if item.sizeHint() != size:
+                item.setSizeHint(size)
+        rows = min(6, max(1, (self.count() + columns - 1) // columns))
+        self.setMaximumHeight(rows * row_height + 12)
+
+
 class _AccountsContent(QWidget):
     """占满页面可用空间，并在宽度变化时重排采集参数。"""
 
@@ -348,13 +388,10 @@ class InfoAccountsPage(BasePage):
             head.addWidget(b)
 
         # 账号列表在窗口较矮时收缩，长列表始终只在列表内部滚动。
-        self.acc_list = RowCheckList()
+        self.acc_list = _AccountCheckList()
         self.acc_list.setMinimumHeight(32)
-        self.acc_list.setMaximumHeight(170)
         self.acc_list.setMinimumWidth(0)
         self.acc_list.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.acc_list.setWordWrap(True)
-        self.acc_list.setResizeMode(QListView.Adjust)
         self.acc_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.acc_list.setContextMenuPolicy(Qt.CustomContextMenu)
         self.acc_list.customContextMenuRequested.connect(self._acc_list_context_menu)
@@ -523,8 +560,9 @@ class InfoAccountsPage(BasePage):
             item = QListWidgetItem("（暂无账号，请在上方添加）")
             item.setFlags(Qt.NoItemFlags)
             self.acc_list.addItem(item)
-            self._fit_account_list_height(0)
+            self.acc_list._update_grid()
             return
+        groups = self._groups()
         for i, a in enumerate(accounts, 1):
             plat = URLRecognizer.recognize(a.url) or "?"
             if plat == "bilibili":
@@ -532,26 +570,22 @@ class InfoAccountsPage(BasePage):
                 kind = getattr(a, "kind", "") or infer_kind_from_url(a.url)
                 # 自动（无 /video /dynamic 后缀的主页链接）实际按「作品+动态」混合采集
                 plat = f"B站·{self._KIND_TAG.get(kind, '作品+动态')}"
-            gids = ",".join(a.group_ids) if a.group_ids else ""
-            name = a.name or ""
-            prefix = f"{name} " if name else ""
-            text = f"[{i}] {prefix}[{plat}] {a.url[:40]}" + (f" [组{gids}]" if gids else "")
-            item = QListWidgetItem(text)
+            name = (a.name or a.note or "").strip() or "未命名账号"
+            group_names = []
+            for index, gid in enumerate(a.group_ids):
+                group_name = str(groups.get(gid) or "").strip()
+                if not group_name and index == 0:
+                    group_name = (a.group_name or "").strip()
+                group_names.append(group_name or "未命名分组")
+            group_text = "、".join(group_names) or "无分组"
+            item = QListWidgetItem(f"{name}[{group_text}]")
+            item.setToolTip(
+                f"账号 {i}：{name}\n平台：{plat}\n链接：{a.url}\n"
+                f"分组：{group_text}" + (f"（{','.join(a.group_ids)}）" if a.group_ids else ""))
             item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
             item.setCheckState(Qt.Unchecked)
             self.acc_list.addItem(item)
-        self._fit_account_list_height(len(accounts))
-
-    def _fit_account_list_height(self, count: int):
-        """账号少时列表跟着收缩，避免卡片里空出一大片。"""
-        if count <= 0:
-            self.acc_list.setMaximumHeight(96)
-            return
-        row_h = self.acc_list.sizeHintForRow(0)
-        if row_h <= 0:
-            row_h = 28
-        visible = min(count, 6)
-        self.acc_list.setMaximumHeight(max(96, visible * row_h + 12))
+        self.acc_list._update_grid()
 
     def _acc_select(self, mode):
         for row in range(self.acc_list.count()):
