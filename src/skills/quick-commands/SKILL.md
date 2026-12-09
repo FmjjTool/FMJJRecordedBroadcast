@@ -36,8 +36,8 @@ description: "项目 /短语与 skill 要点查询。只按现行原文生成简
 | `/视觉` | [ui-visual-spec/references/screen-visual.md](../ui-visual-spec/references/screen-visual.md) | 主题 / 排版 / 布局 / 组件；下拉复选等同时读 [原生控件](../ui-visual-spec/references/native-controls.md) |
 | `/交互` | [ui-visual-spec/references/interaction.md](../ui-visual-spec/references/interaction.md) | 弹窗 / 表格 / 四态 / 表单 / 文案；标准选择控件同时读 [原生控件](../ui-visual-spec/references/native-controls.md) |
 | `/腾讯文档` | [tcdoc-sync-scope/SKILL.md](../tcdoc-sync-scope/SKILL.md) | 现行「选中表」录入范围与写入门禁 |
-| `/总结文章` | [fengming-livestream-summary/SKILL.md](../fengming-livestream-summary/SKILL.md) | 文件门槛、全文纠错与固定模板 |
-| `/直播总结` | [fengming-livestream-summary/SKILL.md](../fengming-livestream-summary/SKILL.md) | 直播输入与领域规范 |
+| `/总结文章` | [fengming-livestream-summary/SKILL.md](../fengming-livestream-summary/SKILL.md) | 文件门槛、全文纠错、重点筛选与固定模板 |
+| `/直播总结` | [fengming-livestream-summary/SKILL.md](../fengming-livestream-summary/SKILL.md) | 直播输入、重点提取与纯文本规范 |
 | `/更新发布` | [summarize-update/SKILL.md](../summarize-update/SKILL.md) | 总结 / 推送 / 完整发布动作区分 |
 | `/双版本` | [summarize-update/references/release-editions.md](../summarize-update/references/release-editions.md) | 标准 / FULL 产物与验收 |
 | `/并行` | [convention-skill/references/coordination.md](../convention-skill/references/coordination.md) | 文件所有权 / WIP / 合回 |

@@ -15,7 +15,7 @@
 | [layering-contract](src/skills/layering-contract/SKILL.md) | 新增 / 重构 / 跨层；数据、平台、桌面→WebUI 同步按分支阅读 |
 | [security-baseline](src/skills/security-baseline/SKILL.md) | 安全相关接口逐个落实底层防护与验收；密钥、日志、文件、ZIP、subprocess、网络、依赖、打包 |
 | [ui-visual-spec](src/skills/ui-visual-spec/SKILL.md) | UI 视觉、交互 / 文案、程序导出图按分支阅读；下拉 / 复选等须原生内置，不叠透明层或外嵌仿制组件，详见原生控件分支 |
-| [fengming-livestream-summary](src/skills/fengming-livestream-summary/SKILL.md) | 封茗囧菌转录 / 文件总结；纠错、分类、数据库与纯文本模板 |
+| [fengming-livestream-summary](src/skills/fengming-livestream-summary/SKILL.md) | 封茗囧菌转录 / 文件总结；全文纠错、只提重点、同主题合并，严格纯文本模板且无附加内容 |
 | [summarize-update](src/skills/summarize-update/SKILL.md) | 明确推送 / 发布，或构建、内置清单、依赖解析与缺依赖排查；双版本按分支阅读 |
 | [software-feature-guide](src/skills/software-feature-guide/SKILL.md) | 页面功能、入口、路径与限制，按页面读 references |
 | [tcdoc-sync-scope](src/skills/tcdoc-sync-scope/SKILL.md) | 腾讯文档同步 / 写回 / 表格修改 / 导出覆盖前必读 |
