@@ -4,15 +4,16 @@ from __future__ import annotations
 import threading
 
 from PySide6.QtCore import Qt, QTimer, Signal, QEvent, QSize
-from PySide6.QtGui import QImage, QPixmap, QDesktopServices
+from PySide6.QtGui import QPixmap, QDesktopServices
+from shiboken6 import isValid
 from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTableWidget,
+    QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget)
 
-from gui_qt import theme
+from gui_qt import safe_image
 from gui_qt.common import icon_button, run_bg
 from gui_qt.navigation import line_icon
 from gui_qt.table_columns import configure_table_columns
@@ -30,12 +31,11 @@ def _plain_label(value=""):
 def _preview(label, image):
     """Qt only receives bounded, already-decoded RGBA pixels from the worker."""
     label.clear()
+    label.setToolTip("")
     if image is None:
         label.setText("未选择图片 · 本次仅发送文字")
         return
-    raster = image.preview
-    pixels = QImage(raster["data"], raster["width"], raster["height"],
-                    raster["stride"], QImage.Format.Format_RGBA8888).copy()
+    pixels = safe_image.qimage_from_raster(image.preview)
     label.setPixmap(QPixmap.fromImage(pixels).scaled(
         200, 160, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
     label.setToolTip(f"评论图片 {image.width} × {image.height} · 已移除元数据")
@@ -100,6 +100,15 @@ class BiliCommentDialog(QDialog):
         self.setMinimumSize(420, 300)
         self.service = BC.CommentService()
         self.cancel = threading.Event()
+        self._life = {"disposed": False, "cancel": self.cancel}
+        life = self._life
+        def destroyed(*_):
+            life["disposed"] = True
+            life["cancel"].set()
+        self.destroyed.connect(destroyed)
+        self._operation = 0
+        self._fetch_state = "initial"
+        self._fetch_error = ""
         self.busy = False
         self._loading = False
         self._loaded = False
@@ -114,6 +123,7 @@ class BiliCommentDialog(QDialog):
         self._render_generation = 0
         self._icons = []
         self._editable = []
+        self._template_controls = []
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
@@ -136,13 +146,14 @@ class BiliCommentDialog(QDialog):
         self.retry_btn.clicked.connect(lambda: self.prepare_send(pin_only=True))
         self.send_btn = buttons.addButton("开始发送并置顶", QDialogButtonBox.ButtonRole.ActionRole)
         self.send_btn.clicked.connect(lambda: self.prepare_send())
+        self.send_btn.setProperty("variant", "primary")
         self.close_btn = buttons.addButton("关闭", QDialogButtonBox.ButtonRole.RejectRole)
         self.close_btn.clicked.connect(self.reject)
         for button in (self.send_btn, self.retry_btn, self.close_btn):
             button.setAutoDefault(False)
         layout.addWidget(buttons)
         self.progress.connect(self._progress, Qt.ConnectionType.QueuedConnection)
-        self._sync_actions()
+        self._render()
         self.on_theme_changed()
 
     def _icon(self, name, tip, callback):
@@ -167,6 +178,7 @@ class BiliCommentDialog(QDialog):
         self.query.setPlaceholderText("搜索标题或 BV 号")
         self.query.setMinimumWidth(40)
         self.query.textChanged.connect(self._filter)
+        self._editable.append(self.query)
         row.addWidget(self.query, 1)
         self.fetch_btn = self._icon("download", "抓取当前账号投稿", self.fetch)
         row.addWidget(self.fetch_btn)
@@ -187,7 +199,13 @@ class BiliCommentDialog(QDialog):
         self.sorter = install_callback(self.table, self._sort, tri_state=True)
         configure_table_columns(self.table, fixed={0: 36}, minimums={1: 100, 2: 90, 3: 100},
                                 stretch=[1, 3], auto_fit=True)
-        box.addWidget(self.table, 1)
+        self.catalog_view = QStackedWidget()
+        self.catalog_view.addWidget(self.table)
+        self.empty = _plain_label()
+        self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.empty.setProperty("role", "caption")
+        self.catalog_view.addWidget(self.empty)
+        box.addWidget(self.catalog_view, 1)
         # The shared table_columns controller attaches its controls to this row.
         selection = QHBoxLayout()
         self.selected = QLabel("已勾选 0 / 50")
@@ -237,8 +255,14 @@ class BiliCommentDialog(QDialog):
         self.preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.preview.setMinimumHeight(80)
         self.preview.setMaximumHeight(180)
-        _preview(self.preview, None)
+        self.preview.setText("评论模板尚未读取，不能发送。")
         form_box.addWidget(self.preview)
+        self.template_status = _plain_label("读取模板后才可编辑图文。")
+        self.template_status.setProperty("role", "caption")
+        form_box.addWidget(self.template_status)
+        self.load_btn = self._icon("refresh", "重试读取评论模板", self._load_template)
+        self.load_btn.hide()
+        form_box.addWidget(self.load_btn, 0, Qt.AlignmentFlag.AlignRight)
         image_row = QHBoxLayout()
         image_row.addWidget(QLabel("评论图片"))
         image_row.addStretch()
@@ -259,7 +283,7 @@ class BiliCommentDialog(QDialog):
         box.addStretch()
         scroll.setWidget(editor)
         self.splitter.addWidget(scroll)
-        self._editable.extend([self.message, self.image_btn, self.remove_btn, self.save_btn, self.interval])
+        self._template_controls = [self.message, self.image_btn, self.remove_btn, self.save_btn, self.interval]
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -267,42 +291,90 @@ class BiliCommentDialog(QDialog):
         if screen is not None:
             available = screen.availableGeometry()
             self.resize(min(self.width(), available.width()), min(self.height(), available.height()))
-        if not self._loaded and not self._loading:
-            self._loading = True
-            QTimer.singleShot(0, self._load_template)
+        if not self._loaded and not self._loading and not self.busy:
+            QTimer.singleShot(0, self, self._load_template)
 
     def _error(self, error):
-        return str(error) if isinstance(error, (BC.CommentError, BC.CommentStoreError)) else "评论操作失败：本地服务不可用，请保留记录后重试"
+        if isinstance(error, BC.CommentStoreError):
+            return str(error)
+        if isinstance(error, BC.CommentError):
+            # Only allow a bounded domain message, never arbitrary worker text.
+            value = str(error)
+            if (0 < len(value) <= 500 and not any(c in value for c in ("\\", "://", "SESSDATA", "bili_jct", "Cookie", "cookie"))
+                    and not any(ord(c) < 32 and c not in "\n\t" for c in value)):
+                return value
+        return "评论操作失败：本地服务不可用，请保留记录后重试"
 
-    def _start(self, work, done, message):
-        if self.busy:
-            return
+    def _alive(self):
+        return not self._life["disposed"] and isValid(self)
+
+    def _start(self, work, done, message, *, abandoned=None):
+        if not self._alive() or self.busy:
+            return False
         self.busy = True
         self.cancel = threading.Event()
+        self._life["cancel"] = self.cancel
+        self._operation += 1
+        operation = self._operation
+        cancellation = self.cancel
         self.bar.setRange(0, 0)
         self.status.setText(message)
         self._sync_actions()
-        def complete(result, error):
+        def guarded():
+            # The shared bridge serializes exceptions as str. Return typed safe
+            # domain failures inside a result envelope instead of changing it.
+            try:
+                return work(), None
+            except (BC.CommentError, BC.CommentStoreError) as error:
+                return None, error
+            except Exception:
+                return None, "worker-failed"
+        def complete(value, bridge_error):
+            result, error = (None, "worker-failed") if bridge_error else value
+            if not self._alive() or operation != self._operation:
+                if abandoned is not None:
+                    abandoned(result)
+                return
             self.busy = False
             self.bar.setRange(0, 100)
-            self._sync_actions()
+            self.bar.setValue(0)
             if error:
                 self.status.setText(self._error(error))
-            done(result, error)
-        run_bg(work, complete, owner=self)
+            elif cancellation.is_set():
+                self.status.setText("已取消；已完成内容和操作记录保留。")
+            try:
+                done(result, error)
+            except Exception:
+                self.status.setText("评论结果展示失败；请保留记录并核对，不能直接重发。")
+            finally:
+                if self._alive():
+                    self._sync_actions()
+        try:
+            run_bg(guarded, complete, owner=self)
+        except Exception:
+            complete((None, "worker-failed"), None)
+        return True
 
     def _load_template(self):
+        if not self._alive() or self.busy or self._loaded:
+            return
+        self._loading = True
+        self.template_status.setText("读取评论模板中；完成前不能发送。")
         def done(result, error):
             self._loading = False
-            self._loaded = not error
-            if error:
+            if error or self.cancel.is_set():
+                self.template_status.setText(self._error(error) if error else "模板读取已取消；点重试重新读取。")
+                self.load_btn.show()
                 return
+            # Validate the preview before replacing the draft or marking it ready.
+            _preview(self.preview, result.image)
             self.message.setPlainText(result.message)
             self._image = result.image
-            _preview(self.preview, self._image)
+            self._loaded = True
+            self.load_btn.hide()
+            self.template_status.setText("当前图文用于确认预览；保存模板不会发送。")
             self._dirty = False
             self.status.setText("模板已读取；选择投稿并确认后才会发送。")
-            self._sync_actions()
         self._start(BC.template_load, done, "读取评论模板中")
 
     def fetch(self):
@@ -310,13 +382,18 @@ class BiliCommentDialog(QDialog):
             return
         limit = self.limit.value()
         self._catalog, self._rows = None, []
+        self._fetch_state, self._fetch_error = "loading", ""
         self._checks.clear()
         self._statuses.clear()
         self._render()
         def done(result, error):
-            if error:
-                self.account.setText("投稿抓取失败；修正原因后点抓取重试")
+            if error or self.cancel.is_set():
+                self._fetch_state = "error" if error else "cancelled"
+                self._fetch_error = self._error(error) if error else "抓取已取消；点抓取投稿重试。"
+                self.account.setText("投稿尚未读取成功")
+                self._render()
                 return
+            self._fetch_state = "loaded"
             self._catalog, self._rows = result["id"], result["rows"]
             account = result["account"]
             self.account.setText(f"{account['name']} · UID {account['mid']} · 读取 {len(self._rows)} / {result['total']} 条")
@@ -328,28 +405,28 @@ class BiliCommentDialog(QDialog):
             progress=lambda a, b, value: self.progress.emit(a, b, value)), done, "抓取投稿中")
 
     def choose_image(self):
-        if self.busy:
+        if self.busy or not self._loaded:
             return
         path, _ = QFileDialog.getOpenFileName(self, "选择评论图片", "", "图片 (*.png *.jpg *.jpeg *.webp)")
         if not path:
             return
         def done(result, error):
-            if not error:
-                self._image = result
+            if not error and not self.cancel.is_set():
                 _preview(self.preview, result)
+                self._image = result
                 self._modified()
                 self.status.setText("图片已替换；尚未保存，确认框将展示当前图片。")
         self._start(lambda: BC.prepare_image(path, check=lambda: BC.CommentService._cancel_check(self.cancel)),
                     done, "检查评论图片中")
 
     def remove_image(self):
-        if not self.busy:
+        if not self.busy and self._loaded:
             self._image = None
             _preview(self.preview, None)
             self._modified()
 
     def save_template(self):
-        if self.busy:
+        if self.busy or not self._loaded:
             return
         message, image = self.message.toPlainText(), self._image
         def done(result, error):
@@ -366,33 +443,50 @@ class BiliCommentDialog(QDialog):
         return CommentConfirmation(self, plan, self._image).exec() == QDialog.DialogCode.Accepted
 
     def prepare_send(self, *, pin_only=False):
-        if self.busy:
+        if self.busy or not self._loaded:
             return
         aids = [row["aid"] for row in self._rows if row["aid"] in self._checks]
         message, image, interval = self.message.toPlainText(), self._image, self.interval.value()
-        catalog = self._catalog
+        catalog, service = self._catalog, self.service
+        was_visible = self.isVisible()
+        def abandon(plan):
+            if type(plan) is dict:
+                service.discard(plan.get("token"))
         def done(plan, error):
             if error:
                 return
-            # Freeze edits while the decision is open; no confirmation bypass flag.
+            # Cancellation or titlebar-hide while prepare was in flight must not
+            # produce a late modal confirmation or create a follow-up task.
+            if self.cancel.is_set() or was_visible and not self.isVisible():
+                abandon(plan)
+                self.status.setText("已取消确认；没有发送或置顶。")
+                return
             self.busy = True
             self._sync_actions()
             accepted = False
             try:
                 accepted = self._confirm(plan)
+                accepted = accepted and self._alive() and not self.cancel.is_set()
+                accepted = accepted and (not was_visible or self.isVisible())
             finally:
                 self.busy = False
-                self._sync_actions()
+                if self._alive():
+                    self._sync_actions()
                 if not accepted:
-                    self.service.discard(plan["token"])
+                    abandon(plan)
             if not accepted:
-                self.status.setText("已取消确认；没有发送或置顶。")
+                if self._alive():
+                    self.status.setText("已取消确认；没有发送或置顶。")
                 return
             def finished(result, error):
                 if error:
                     return
+                completed = {row["aid"] for row in result["results"]}
                 for row in result["results"]:
                     self._statuses[row["aid"]] = row["message"]
+                for aid in aids:
+                    if aid not in completed:
+                        self._statuses[aid] = "未执行：任务已取消" if result["cancelled"] else "未执行：此前步骤已停止"
                 self._render()
                 count = len(result["results"])
                 good = sum(row["state"] == "pinned" for row in result["results"])
@@ -401,8 +495,8 @@ class BiliCommentDialog(QDialog):
                                     "逐条结果见列表，未自动重发。")
             self._start(lambda: self.service.run(plan["token"], cancel=self.cancel,
                 progress=lambda a, b, row: self.progress.emit(a, b, row)), finished, "核对并执行评论置顶中")
-        self._start(lambda: self.service.prepare(catalog, aids, message, image, interval,
-            pin_only=pin_only), done, "准备确认预览中")
+        self._start(lambda: service.prepare(catalog, aids, message, image, interval,
+            pin_only=pin_only), done, "准备确认预览中", abandoned=abandon)
 
     def _progress(self, done, total, value):
         if not self.busy:
@@ -423,14 +517,17 @@ class BiliCommentDialog(QDialog):
     def _sync_actions(self):
         for widget in self._editable:
             widget.setEnabled(not self.busy)
-        ready = bool(self._checks) and self._catalog is not None and not self.busy
+        ready = bool(self._checks) and self._catalog is not None and self._loaded and not self.busy
         self.send_btn.setEnabled(ready)
         self.retry_btn.setEnabled(ready)
+        for widget in self._template_controls:
+            widget.setEnabled(self._loaded and not self.busy)
+        self.load_btn.setEnabled(not self.busy)
         self.selected.setText(f"已勾选 {len(self._checks)} / 50")
         self.close_btn.setText("取消任务" if self.busy else "关闭")
         self.close_btn.setEnabled(not self.busy or not self.cancel.is_set())
         for index, button in enumerate(self.pagers):
-            button.setEnabled(self._page > 1 if index < 2 else self._page < self._pages)
+            button.setEnabled(not self.busy and (self._page > 1 if index < 2 else self._page < self._pages))
 
     def _checked(self, item):
         if item.column() != 0:
@@ -478,6 +575,21 @@ class BiliCommentDialog(QDialog):
                                self.sorter.col, self.sorter.ascending, self._page)
         self._page, self._pages = data["page"], data["pages"]
         self.page_label.setText(f"第 {self._page} / {self._pages} 页 · 共 {data['count']} 条")
+        if data["rows"]:
+            self.catalog_view.setCurrentWidget(self.table)
+        else:
+            if self._fetch_state == "loading":
+                note = "抓取投稿中；可取消，未勾选和确认不会发送。"
+            elif self._fetch_state in {"error", "cancelled"}:
+                note = self._fetch_error + "\n点右上角抓取按钮重试。"
+            elif self._rows:
+                note = f"当前筛选无结果（已读取 {len(self._rows)} 条），清空搜索可恢复列表。"
+            elif self._catalog is not None:
+                note = "当前账号未返回投稿；确认作品已投稿后，点抓取按钮重试。"
+            else:
+                note = "尚未读取投稿，点右上角“抓取投稿”开始。"
+            self.empty.setText(note)
+            self.catalog_view.setCurrentWidget(self.empty)
         self.table.blockSignals(True)
         self.table.setRowCount(0)
         self.table.setRowCount(len(data["rows"]))
@@ -485,7 +597,7 @@ class BiliCommentDialog(QDialog):
         self._render_generation += 1
         generation = self._render_generation
         def chunk(start=0):
-            if generation != self._render_generation:
+            if not self._alive() or generation != self._render_generation:
                 return
             self.table.blockSignals(True)
             for index in range(start, min(start + 20, len(data["rows"]))):
@@ -501,7 +613,7 @@ class BiliCommentDialog(QDialog):
                     self.table.setItem(index, column, item)
             self.table.blockSignals(False)
             if start + 20 < len(data["rows"]):
-                QTimer.singleShot(0, lambda: chunk(start + 20))
+                QTimer.singleShot(0, self, lambda: chunk(start + 20))
         chunk()
         self._sync_actions()
 
@@ -548,12 +660,20 @@ class BiliCommentDialog(QDialog):
 
     def closeEvent(self, event):
         if self.busy:
-            # Native titlebar close only hides rendering; explicit Cancel is separate.
+            # Closing only hides this independent window; the task remains owned
+            # by the dialog and can be cancelled explicitly via the bottom button.
             self.hide()
             event.ignore()
             return
         self.reject()
         event.ignore()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self.busy:
+            self.cancel.set()
+            self._operation += 1
+            self.status.setText("已取消确认；没有发送或置顶。")
 
 
 def open_comment_window(parent):

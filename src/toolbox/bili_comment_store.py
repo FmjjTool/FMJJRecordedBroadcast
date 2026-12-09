@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import base64
+import copy
 import hashlib
 import json
 import re
@@ -24,6 +26,16 @@ from .sidecar_merge import _decode_bounded
 
 MAX_BYTES = 5 * 1024**2
 STATES = {"sending", "uncertain", "failed", "sent", "pinning", "pin_uncertain", "pin_failed", "pinned"}
+_NEXT = {
+    "sending": {"uncertain", "failed", "sent"},
+    "uncertain": {"uncertain"},
+    "failed": {"sending"},
+    "sent": {"pinning", "pinned"},
+    "pinning": {"pinning", "pin_uncertain", "pin_failed", "pinned"},
+    "pin_uncertain": {"pinning", "pinned"},
+    "pin_failed": {"pinning", "pinned"},
+    "pinned": {"pinning", "pinned"},
+}
 
 
 class CommentStoreError(ValueError):
@@ -47,6 +59,30 @@ def _encode(value):
         raise CommentStoreError() from None
 
 
+def _valid_text(value, maximum):
+    return (type(value) is str and 0 < len(value) <= maximum and bool(value.strip())
+            and not any((ord(c) < 32 and c not in "\n\t") or 127 <= ord(c) <= 159
+                        or 0xD800 <= ord(c) <= 0xDFFF for c in value))
+
+
+def _validate_template(document):
+    if (type(document) is not dict or set(document) != {"schema", "message", "image"}
+            or type(document["schema"]) is not int or document["schema"] != 1
+            or not _valid_text(document["message"], 1000)):
+        raise CommentStoreError()
+    encoded = document["image"]
+    if encoded is not None:
+        try:
+            if type(encoded) is not str or not 0 < len(encoded) <= 3 * 1024**2:
+                raise ValueError
+            png = base64.b64decode(encoded, validate=True)
+            if not 0 < len(png) <= 2 * 1024**2 or not png.startswith(b"\x89PNG\r\n\x1a\n"):
+                raise ValueError
+        except Exception:
+            raise CommentStoreError() from None
+    return document
+
+
 def _validate_journal(document):
     if (type(document) is not dict or set(document) != {"schema", "records"}
             or type(document["schema"]) is not int or document["schema"] != 1
@@ -56,12 +92,27 @@ def _validate_journal(document):
         if (type(row) is not dict or set(row) != {"mid", "aid", "digest", "state", "rpid", "picture", "updated"}
                 or key != dedup_key(row["mid"], row["aid"])
                 or type(row["digest"]) is not str or not re.fullmatch(r"[0-9a-f]{64}", row["digest"])
-                or row["state"] not in STATES or type(row["rpid"]) is not int or not 0 <= row["rpid"] < 2**63
-                or type(row["updated"]) is not str or len(row["updated"]) > 64
+                or type(row["state"]) is not str or row["state"] not in STATES
+                or type(row["rpid"]) is not int or not 0 <= row["rpid"] < 2**63
+                or not _valid_text(row["updated"], 64)
                 or row["picture"] is not None and type(row["picture"]) is not dict
-                or row["state"] in {"sent", "pinning", "pin_uncertain", "pin_failed", "pinned"} and not row["rpid"]):
+                or bool(row["rpid"]) != (row["state"] in {"sent", "pinning", "pin_uncertain", "pin_failed", "pinned"})):
             raise CommentStoreError()
     return document
+
+
+def _validate_transition(previous, current):
+    if previous is None:
+        if current["state"] != "sending":
+            raise CommentStoreError()
+        return
+    if previous == current:
+        return
+    if (current["state"] not in _NEXT[previous["state"]]
+            or previous["rpid"] and previous["rpid"] != current["rpid"]
+            or previous["state"] != "failed" and any(
+                previous[key] != current[key] for key in ("digest", "picture"))):
+        raise CommentStoreError()
 
 
 class CommentStore:
@@ -113,32 +164,38 @@ class StoreSession:
             return None
         try:
             result = _decode_bounded(self.owner.read(name, MAX_BYTES))
-            if type(result) is not dict or type(result.get("schema")) is not int or result["schema"] != 1:
-                raise ValueError
-            return result
+            return _validate_journal(result) if name == "journal.json" else _validate_template(result)
         except Exception:
             raise CommentStoreError() from None
 
     def write(self, name, value):
         if not self.writable or name not in {"template.json", "journal.json"}:
             raise CommentStoreError()
+        value = copy.deepcopy(value)
+        (_validate_journal if name == "journal.json" else _validate_template)(value)
         before = self.owner.snapshot(name, missing_ok=True)
-        # Validate any existing document BEFORE moving it to a recovery name.
-        if before is not None:
-            old = self.read(name)
-            if name == "journal.json":
-                _validate_journal(old)
-        elif any(item.startswith(name + ".fmjj-recovery-") for item in self.names):
+        # Validate old AND new data before publishing; direct owner API calls must
+        # not reset a durable fence or bypass the record() state machine.
+        old = self.read(name) if before is not None else None
+        if before is None and any(item.startswith(name + ".fmjj-recovery-") for item in self.names):
             raise CommentStoreError()
+        if name == "journal.json":
+            previous = old["records"] if old is not None else {}
+            if not previous.keys() <= value["records"].keys():
+                raise CommentStoreError()
+            for key, row in value["records"].items():
+                _validate_transition(previous.get(key), row)
         self.owner.backup_replace(name, _encode(value), before)
         if name not in self.names:
             self.names.append(name)
+        if name == "journal.json":
+            self._journal = value
 
     def journal(self):
         if self._journal is None:
             document = self.read("journal.json")
             self._journal = _validate_journal(document if document is not None else {"schema": 1, "records": {}})
-        return self._journal
+        return copy.deepcopy(self._journal)
 
     def get(self, mid, aid):
         return self.journal()["records"].get(dedup_key(mid, aid))
@@ -146,16 +203,10 @@ class StoreSession:
     def record(self, mid, aid, digest, state, *, rpid=0, picture=None):
         document = self.journal()
         key = dedup_key(mid, aid)
-        previous = document["records"].get(key)
-        if (state not in STATES or previous is not None
-                and (previous["state"] not in {"failed"} and state == "sending"
-                     or previous["rpid"] and previous["rpid"] != rpid
-                     or previous["state"] != "failed" and previous["digest"] != digest)):
-            raise CommentStoreError()
         row = {"mid": mid, "aid": aid, "digest": digest, "state": state, "rpid": rpid,
-               "picture": picture, "updated": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+               "picture": copy.deepcopy(picture), "updated": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         updated = {"schema": 1, "records": {**document["records"], key: row}}
         _validate_journal(updated)
+        _validate_transition(document["records"].get(key), row)
         self.write("journal.json", updated)
-        self._journal = updated
-        return row
+        return copy.deepcopy(row)

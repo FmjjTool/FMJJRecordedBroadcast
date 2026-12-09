@@ -224,7 +224,7 @@ class CommentService:
             raise CommentError("已有评论任务在运行", kind="Busy")
         client = None
         cancel = cancel if cancel is not None else threading.Event()
-        results = []
+        results, stopped = [], False
         try:
             plan = self._plans.pop(token, None)
             if plan is None or time.monotonic() >= plan["expires"]:
@@ -251,19 +251,21 @@ class CommentService:
                         if progress:
                             progress(len(results), len(plan["aids"]), result)
                         if error.uncertain or error.kind not in {"NotOwned", "NotFound", "ExistingPin", "Duplicate", "Unverified", "Rejected"}:
+                            stopped = True
                             break
                         continue
                     except Exception:
                         results.append({"aid": aid, "state": "failed", "message": str(CommentStoreError()), "kind": "Storage"})
                         if progress:
                             progress(len(results), len(plan["aids"]), results[-1])
+                        stopped = True
                         break
                     results.append(result)
                     if progress:
                         progress(len(results), len(plan["aids"]), result)
             log.info("B站投稿评论任务：选择 %d，已核对 %d，取消 %s", len(plan["aids"]), len(results), cancel.is_set())
             return {"results": results, "total": len(plan["aids"]), "cancelled": cancel.is_set(),
-                    "stopped": len(results) < len(plan["aids"])}
+                    "stopped": stopped or len(results) < len(plan["aids"])}
         finally:
             if client is not None:
                 client.close()

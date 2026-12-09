@@ -166,6 +166,8 @@ class CommentAdapter:
                 or number(paging.get("pn")) != page or number(paging.get("ps")) != 100):
             raise CommentError("投稿列表或分页结构已变化")
         total, result, seen = number(paging.get("count"), zero=True), [], set()
+        if len(rows) != min(100, max(0, total - (page - 1) * 100)):
+            raise CommentError("投稿数量与分页内容不一致，请重新抓取")
         for row in rows:
             archive = row.get("Archive") if type(row) is dict else None
             if type(archive) is not dict:
@@ -265,7 +267,9 @@ class CommentAdapter:
                 or type(member) is not dict or number(member.get("mid")) != mid
                 or type(content) is not dict or content.get("message") != message):
             raise CommentError("评论回读内容或归属不一致；禁止补发", kind="Unverified")
-        images = content.get("pictures") or []
+        # An absent field is compatible with old text-only replies, but a wrong
+        # falsey type (e.g. {} or "") is not evidence that the comment has no image.
+        images = content.get("pictures", [])
         if type(images) is not list or len(images) != int(uploaded is not None):
             raise CommentError("评论回读图片未核实；禁止补发", kind="Unverified")
         if uploaded is not None:
