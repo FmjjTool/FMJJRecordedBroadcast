@@ -253,11 +253,13 @@ def _strict_schema(conn):
         raise ValueError('增量归档未通过完整性校验')
 
 
-def _write_platform_rows(conn, platform, rows):
-    """同键刷新归档列与完整原文；保留 rowid，回执只计真正新行。"""
+def _write_platform_rows(conn, platform, rows, budget):
+    """同键刷新归档列与完整原文；保留 rowid，回执只计真正新行。
+
+    ``budget`` 属于整个归档事务，而不是单个平台；这样合并后的快照
+    也会和同批其它平台共同受 MAX_BATCH_BYTES 限制。
+    """
     from toolbox.dedup import merge_collected_snapshot
-    from toolbox.collected_sqlite_store import BatchBudget
-    budget = BatchBudget([])
     added = 0
     columns = ", ".join(f'"{name}"' for name in _COL_NAMES)
     for row in rows:
@@ -291,7 +293,8 @@ def _write_platform_rows(conn, platform, rows):
 
 
 def _strict_save(rows_by_platform):
-    from toolbox.collected_sqlite_store import database
+    from toolbox.collected_sqlite_store import BatchBudget, database
+    write_budget = BatchBudget([])
     with database(db_path(), initialize=lambda conn: _ensure_migrated(conn, commit=False),
                   validate=_strict_schema) as conn:
         conn.execute('BEGIN IMMEDIATE')
@@ -299,7 +302,7 @@ def _strict_save(rows_by_platform):
         added = {}
         for platform, rows in rows_by_platform.items():
             _ensure_table(conn, platform)
-            added[platform] = _write_platform_rows(conn, platform, rows)
+            added[platform] = _write_platform_rows(conn, platform, rows, write_budget)
     return added
 
 
@@ -337,13 +340,14 @@ def save_incremental(posts, *, strict: bool = False) -> dict:
         with _lock:
             if strict:
                 return _strict_save(rows_by_platform)
+            write_budget = BatchBudget([])
             conn = _connect()
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 _ensure_migrated(conn, commit=False)
                 for platform, rows in rows_by_platform.items():
                     _ensure_table(conn, platform)
-                    added[platform] = _write_platform_rows(conn, platform, rows)
+                    added[platform] = _write_platform_rows(conn, platform, rows, write_budget)
                 conn.commit()
             except BaseException:
                 conn.rollback()

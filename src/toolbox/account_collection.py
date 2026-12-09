@@ -240,7 +240,8 @@ def collect_accounts(
     on_event(dict)：实时事件回调，{"type": "log", ...} 或
     {"type": "progress", "done": x, "total": y, "label": ...}。
     insert_items(items)：采集线程早期落库回调（可选，流式解析的逐条预览用）。
-    reveal_items(items, round_id)：主线程逐条揭示回调（可选）。
+    reveal_items(items, round_id)：主线程逐条揭示回调（可选）；接收异常只标记
+    当前账号失败，已保存结果仍返回；保存与接收均失败的批次不计入有效结果。
     export_batch(posts, incremental)：单账号即时导出回调，返回 (msg, saved)（可选）。
     persist_batch(posts, incremental)：单账号最终入库回调，返回 (msg, saved)；
     提供时优先于 insert_items / export_batch，主数据与派生投影由它一次完成。
@@ -271,6 +272,7 @@ def collect_accounts(
     from toolbox.task_file_log import clean_message
 
     total = 0
+    attempted_items = 0
     log = deque(maxlen=300)
     event_lock = threading.RLock()
     deadline = time.monotonic() + max_seconds if max_seconds is not None else None
@@ -503,11 +505,14 @@ def collect_accounts(
                     if len(posts) != before_n:
                         emit(f"[{i}/{n}] 日期段过滤: {before_n} → {len(posts)} 条（范围外 {before_n - len(posts)} 条）")
                     results[i] = (a, platform, posts, error)
-                if max_items is not None and len(posts) > max_items - total:
-                    posts = posts[:max(0, max_items - total)]
+                if max_items is not None and len(posts) > max_items - attempted_items:
+                    posts = posts[:max(0, max_items - attempted_items)]
                     results[i] = (a, platform, posts, error)
                     limited.set()
                     emit("达到本次条目安全预算；剩余内容未保存，未宣称平台已耗尽")
+                # Execution budget is consumed before delivery. A failed save or
+                # consumer must not reset the allowance for following accounts.
+                attempted_items += len(posts)
                 emit(f"[{i}/{n}] {platform} · {name} → 获取到 {len(posts)} 条")
                 saved = {}
                 save_msg = ""
@@ -535,8 +540,21 @@ def collect_accounts(
                     if on_event is not None:
                         on_event({"type": "account", "status": "error"})
                     continue
+                reveal_failed = False
                 if reveal_items is not None:
-                    reveal_items(posts, round_id)
+                    try:
+                        reveal_items(posts, round_id)
+                    except Exception:  # noqa: BLE001 - consumer errors may contain secrets
+                        reveal_failed = True
+                        emit(f"[{i}/{n}] 结果接收失败：本次作品未确认进入结果池；"
+                             "已保存的数据保留，其它账号继续")
+                if reveal_failed and (save_failed or not any(
+                        callback is not None for callback in
+                        (persist_batch, insert_items, export_batch))):
+                    # Neither persistence nor delivery confirmed this batch.
+                    if on_event is not None:
+                        on_event({"type": "account", "status": "error"})
+                    continue
                 accepted_posts[i] = posts
                 if incremental and isinstance(saved, dict):
                     for p, cnt in saved.items():
@@ -546,7 +564,8 @@ def collect_accounts(
                 all_posts.extend(posts)
                 total += len(posts)
                 if on_event is not None:
-                    on_event({"type": "account", "status": "error" if save_failed else "done"})
+                    on_event({"type": "account", "status": "error"
+                              if save_failed or reveal_failed else "done"})
                 per_platform[platform] = per_platform.get(platform, 0) + len(posts)
                 dyns = sum(1 for p in posts if getattr(p, "kind", "") == "dynamic")
                 videos = len(posts) - dyns
