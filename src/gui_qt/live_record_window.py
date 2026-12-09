@@ -385,7 +385,7 @@ class PlatformPane(QWidget):
         self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._on_menu)
         self.table.doubleClicked.connect(self._on_double)
-        self.table.clicked.connect(self._on_click)
+        # 勾选由原生 delegate 经 CheckStateRole 处理，clicked 中再次反转会抵消点击。
 
         logbox = QWidget()
         lv = QVBoxLayout(logbox)
@@ -594,12 +594,6 @@ class PlatformPane(QWidget):
         self.model.refresh_all()
 
     # ---------- 表格交互 ----------
-    def _on_click(self, index):
-        if COLUMNS[index.column()][0] == "selected":
-            a = self.model.anchors[index.row()]
-            a.selected = not a.selected
-            self.model.dataChanged.emit(index, index, [Qt.ItemDataRole.CheckStateRole])
-
     def _on_double(self, index):
         key = COLUMNS[index.column()][0]
         if key == "monitoring":

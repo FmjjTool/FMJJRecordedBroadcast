@@ -33,8 +33,8 @@ description: "项目 /短语与 skill 要点查询。只按现行原文生成简
 | `/运行中` | [testing-quality-gates/references/running-instance-guard.md](../testing-quality-gates/references/running-instance-guard.md) | 用户实例保护与隔离进程收尾 |
 | `/数据` | [layering-contract/references/data-lifecycle.md](../layering-contract/references/data-lifecycle.md) | 数据 owner / primary / derived / 迁移 |
 | `/出图` | [ui-visual-spec/references/generated-images.md](../ui-visual-spec/references/generated-images.md) | 程序输出图，非 AI 图像生成 |
-| `/视觉` | [ui-visual-spec/references/screen-visual.md](../ui-visual-spec/references/screen-visual.md) | 主题 / 排版 / 布局 / 组件 |
-| `/交互` | [ui-visual-spec/references/interaction.md](../ui-visual-spec/references/interaction.md) | 弹窗 / 表格 / 四态 / 表单 / 文案 |
+| `/视觉` | [ui-visual-spec/references/screen-visual.md](../ui-visual-spec/references/screen-visual.md) | 主题 / 排版 / 布局 / 组件；下拉复选等同时读 [原生控件](../ui-visual-spec/references/native-controls.md) |
+| `/交互` | [ui-visual-spec/references/interaction.md](../ui-visual-spec/references/interaction.md) | 弹窗 / 表格 / 四态 / 表单 / 文案；标准选择控件同时读 [原生控件](../ui-visual-spec/references/native-controls.md) |
 | `/腾讯文档` | [tcdoc-sync-scope/SKILL.md](../tcdoc-sync-scope/SKILL.md) | 现行「选中表」录入范围与写入门禁 |
 | `/总结文章` | [fengming-livestream-summary/SKILL.md](../fengming-livestream-summary/SKILL.md) | 文件门槛、全文纠错与固定模板 |
 | `/直播总结` | [fengming-livestream-summary/SKILL.md](../fengming-livestream-summary/SKILL.md) | 直播输入与领域规范 |
