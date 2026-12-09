@@ -17,6 +17,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor, QTextFormat
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel, QListWidgetItem,
     QProgressBar, QPushButton, QSizePolicy, QTextEdit, QVBoxLayout, QWidget,
@@ -34,8 +35,10 @@ from toolbox.audio_engine import (
 from toolbox.config_manager import load_convert_config, save_convert_config
 from toolbox.utils import format_size, is_audio_file, is_media_file
 
+from gui_qt import theme
 from gui_qt.asr_settings_dialog import AsrSettingsDialog
 from gui_qt.common import FlowLayout, post_to_main, run_bg, start_page_thread
+from gui_qt.gui_text import strip_emoji
 from gui_qt.pages.base import BasePage
 from gui_qt.row_widgets import RowCheckList
 from gui_qt.toolbox_common import ToolSectionCard
@@ -43,6 +46,7 @@ from gui_qt.toolbox_common import ToolSectionCard
 
 class AudioPage(BasePage):
     SESSION_FIELDS = ("videos", "external_paths")
+    _LOG_ROLE = QTextFormat.UserProperty + 101
 
     def restore_session_data(self):
         self._render_file_checks(self.videos)
@@ -247,7 +251,7 @@ class AudioPage(BasePage):
 
     def _scan(self):
         if not self.app.work_dir or not os.path.isdir(self.app.work_dir):
-            self._log("工作目录不存在，请先在全局设置指定")
+            self._log("工作目录不存在，请先在全局设置指定", "warning")
             return
         root = Path(self.app.work_dir)
         self.videos = find_audio_videos(root)
@@ -257,7 +261,7 @@ class AudioPage(BasePage):
         if not self.videos:
             self._log("未找到视频或音频文件")
         else:
-            self._log(f"扫描完成，共找到 {len(self.videos)} 个视频/音频文件:")
+            self._log(f"扫描完成，共找到 {len(self.videos)} 个视频/音频文件:", "success")
             for i, v in enumerate(self.videos, 1):
                 size = format_size(v.stat().st_size) if v.exists() else "?"
                 self._log(f"  [{i}] {self._rel(v)}  ({size})")
@@ -327,7 +331,7 @@ class AudioPage(BasePage):
             for f in added:
                 self._append_external_item(f, Qt.Checked)
             self.file_list.blockSignals(False)
-            self._log(f"拖放添加 {len(added)} 个外部文件:")
+            self._log(f"拖放添加 {len(added)} 个外部文件:", "success")
             for f in added:
                 self._log(f"  + {os.path.basename(f)}")
         else:
@@ -437,17 +441,18 @@ class AudioPage(BasePage):
         self.progress.setValue(max(0, min(100, overall)))
 
     def _transcribe_one(self, audio, idx, total, opts):
-        """单个音频转字幕；失败只记日志，不中断整批。"""
+        """单个音频转字幕；成功/失败/取消分别返回 True/False/None。"""
         audio = Path(audio)
         with_txt = self.output_txt_check.isChecked()
         self._log_progress = -100
-        post_to_main(self._log, f"  转字幕（{ENGINE_LABELS.get(opts['engine'], opts['engine'])}）...")
+        post_to_main(self._log, f"  转字幕（{ENGINE_LABELS.get(opts['engine'], opts['engine'])}）...", "link")
 
         def on_progress(percent, message):
             post_to_main(self._set_file_progress, idx, total, 35 + int(percent * 0.65))
             if percent - self._log_progress >= 15:
                 self._log_progress = percent
-                post_to_main(self._log, f"     {message}")
+                post_to_main(self._log, f"     {message}",
+                             "success" if percent >= 100 else "link")
 
         try:
             segments = transcribe_audio(
@@ -461,13 +466,14 @@ class AudioPage(BasePage):
                 cancel=lambda: not self.running,
             )
             files = write_subtitles(segments, audio, with_txt=with_txt)
-            post_to_main(self._log, "  字幕: " + ", ".join(f.name for f in files))
+            post_to_main(self._log, "  字幕: " + ", ".join(f.name for f in files), "success")
             self._remember_summary_transcript(files)
             return True
         except AsrCancelled:
-            post_to_main(self._log, "  字幕识别已停止")
+            post_to_main(self._log, "  字幕识别已停止", "warning")
+            return None
         except Exception as exc:  # noqa: BLE001
-            post_to_main(self._log, f"  字幕失败: {str(exc)[:160]}")
+            post_to_main(self._log, f"  字幕失败: {str(exc)[:160]}", "danger")
         return False
 
     def _remember_summary_transcript(self, files):
@@ -516,7 +522,7 @@ class AudioPage(BasePage):
             problem = validate_engine(opts["engine"], opts["local_model"],
                                       opts["whisper_api"])
             if problem:
-                self._log(f"{problem}")
+                self._log(f"{problem}", "warning")
                 self.app.toast(problem, "warning")
                 return
         self._batch_active = True
@@ -533,7 +539,7 @@ class AudioPage(BasePage):
         self.progress.setValue(0)
         self.log_text.clear()
         suffix = "（含字幕）" if asr_enabled else ""
-        self._log(f"开始提取音频{suffix}（{len(to_process)} 个文件）...")
+        self._log(f"开始提取音频{suffix}（{len(to_process)} 个文件）...", "link")
         start_page_thread(self, self._extract_thread)
 
     def _stop(self):
@@ -583,7 +589,7 @@ class AudioPage(BasePage):
         total = len(to_process)
         stats = {"success": 0, "failed": 0, "skipped": 0, "missing": 0,
                  "subtitle": 0, "subtitle_failed": 0, "subtitle_skipped": 0,
-                 "source_audio": 0, "audio_deleted": 0}
+                 "source_audio": 0, "audio_deleted": 0, "audio_delete_failed": 0}
         opts = getattr(self, "_asr_opts", None)
         self._relocate_index = None
         for i, src in enumerate(to_process):
@@ -594,12 +600,12 @@ class AudioPage(BasePage):
             if resolved is None:
                 stats["missing"] += 1
                 post_to_main(self._log,
-                             f"源视频不存在（可能已被移动或改名）: {self._rel(src)}")
-                post_to_main(self._log, "   请重新点「扫描视频」后再开始")
+                             f"源视频不存在（可能已被移动或改名）: {self._rel(src)}", "danger")
+                post_to_main(self._log, "   请重新点「扫描视频」后再开始", "warning")
                 post_to_main(self._set_file_progress, i, total, 100)
                 continue
             if resolved != src:
-                post_to_main(self._log, f"已按文件名找回: {self._rel(resolved)}")
+                post_to_main(self._log, f"已按文件名找回: {self._rel(resolved)}", "success")
                 post_to_main(self._update_item_path, str(src), str(resolved))
                 src = resolved
             audio = src.with_suffix(".m4a")
@@ -611,14 +617,14 @@ class AudioPage(BasePage):
                     # audio_outputs 保持为空，避免「转录后删除音频」删掉用户的原文件。
                     audio = src
                     stats["source_audio"] += 1
-                    post_to_main(self._log, f"{self._rel(src)} -> 已是音频，跳过提取")
+                    post_to_main(self._log, f"{self._rel(src)} -> 已是音频，跳过提取", "success")
                     post_to_main(self._set_file_progress, i, total, 35)
                 else:
                     planned = plan_audio_outputs(src, all_tracks)
                     if planned and all(p.exists() and p.stat().st_size > 0 for p in planned):
                         audio = planned[0]
                         audio_outputs = planned
-                        post_to_main(self._log, f"{self._rel(src)} -> 已存在，跳过提取")
+                        post_to_main(self._log, f"{self._rel(src)} -> 已存在，跳过提取", "success")
                         stats["skipped"] += 1
                     else:
                         post_to_main(self._log, f"{self._rel(src)}")
@@ -627,34 +633,39 @@ class AudioPage(BasePage):
                         audio = audio_outputs[0]
                         stats["success"] += 1
                         for produced in audio_outputs:
-                            post_to_main(self._log, f"  完成 -> {produced.name}")
+                            post_to_main(self._log, f"  完成 -> {produced.name}", "success")
             except Exception as e:
                 stats["failed"] += 1
-                post_to_main(self._log, f"  失败: {e}")
+                post_to_main(self._log, f"  失败: {e}", "danger")
 
             if opts and self.running and audio.exists():
                 srt = audio.with_suffix(".srt")
                 if (self.skip_sub_check.isChecked() and srt.exists()
                         and srt.stat().st_size > 0):
                     stats["subtitle_skipped"] += 1
-                    post_to_main(self._log, f"  已有字幕，跳过（{srt.name}）")
+                    post_to_main(self._log, f"  已有字幕，跳过（{srt.name}）", "success")
                     self._remember_summary_transcript([srt])
-                elif self._transcribe_one(audio, i, total, opts):
-                    stats["subtitle"] += 1
-                    if self.delete_audio_check.isChecked() and audio_outputs:
-                        deleted, failed = delete_files_safe(audio_outputs)
-                        if deleted:
-                            stats["audio_deleted"] += deleted
-                            post_to_main(self._log,
-                                         f"  已移入回收站 {deleted} 个音频")
-                        else:
-                            post_to_main(self._log,
-                                         f"  音频删除失败: {'; '.join(failed[:1])}")
                 else:
-                    stats["subtitle_failed"] += 1
+                    transcribed = self._transcribe_one(audio, i, total, opts)
+                    if transcribed:
+                        stats["subtitle"] += 1
+                        if self.delete_audio_check.isChecked() and audio_outputs:
+                            deleted, failed = delete_files_safe(audio_outputs)
+                            if deleted:
+                                stats["audio_deleted"] += deleted
+                                post_to_main(self._log,
+                                             f"  已移入回收站 {deleted} 个音频", "success")
+                            if failed:
+                                stats["audio_delete_failed"] += len(failed)
+                                post_to_main(self._log,
+                                             f"  音频删除失败: {'; '.join(failed[:1])}", "danger")
+                    elif transcribed is False:
+                        # 用户主动停止不计为识别失败，只影响最终日志状态。
+                        stats["subtitle_failed"] += 1
             post_to_main(self._set_file_progress, i, total, 100)
 
-        summary = (f"\n完成: 音频成功{stats['success']}, 失败{stats['failed']}, "
+        state = "已完成" if self.running else "已停止"
+        summary = (f"\n{state}: 音频成功{stats['success']}, 失败{stats['failed']}, "
                    f"跳过{stats['skipped']}")
         if stats["source_audio"]:
             summary += f"，音频输入{stats['source_audio']}"
@@ -666,7 +677,13 @@ class AudioPage(BasePage):
                         f"已有跳过{stats['subtitle_skipped']}")
             if stats["audio_deleted"]:
                 summary += f"，已删音频{stats['audio_deleted']}"
-        post_to_main(self._log, summary)
+            if stats["audio_delete_failed"]:
+                summary += f"，音频删除失败{stats['audio_delete_failed']}"
+        has_failures = any(stats[key] for key in (
+            "failed", "subtitle_failed", "missing", "audio_delete_failed"))
+        summary_role = ("danger" if has_failures else
+                        "success" if self.running else "warning")
+        post_to_main(self._log, summary, summary_role)
         post_to_main(self._finish)
 
     def _finish(self):
@@ -688,23 +705,70 @@ class AudioPage(BasePage):
             page = self.app.pages["livestream_summary"]
             accepted = page.open_transcripts(transcripts, auto_start=True)
         except Exception:  # noqa: BLE001
-            self._log("交给直播总结失败，请在直播总结页选择本次字幕后重试")
+            self._log("交给直播总结失败，请在直播总结页选择本次字幕后重试", "danger")
             self.app.toast("交给直播总结失败，请在直播总结页重试", "error")
             return
         if accepted is False:
-            self._log("本次字幕尚未交给直播总结，请查看直播总结页的提示")
+            self._log("本次字幕尚未交给直播总结，请查看直播总结页的提示", "warning")
         else:
-            self._log(f"已将 {len(transcripts)} 个转录文件交给直播总结")
+            self._log(f"已将 {len(transcripts)} 个转录文件交给直播总结", "success")
 
-    def _log(self, msg):
-        self.log_text.append(str(msg))
+    def _log(self, msg, role="text"):
+        """按调用方的实际结果着色，不从“失败0”或文件名猜测状态。"""
+        scroll = self.log_text.verticalScrollBar()
+        follow_tail = scroll.value() >= scroll.maximum()
+        document = self.log_text.document()
+        cursor = QTextCursor(document)
+        cursor.movePosition(QTextCursor.End)
+        fmt = QTextCharFormat()
+        fmt.setProperty(self._LOG_ROLE, role)
+        fmt.setForeground(QColor(theme.color(role)))
+        cursor.beginEditBlock()
+        if not document.isEmpty():
+            cursor.insertBlock()
+        # 直接插入纯文本，避免 append 的全局关键词着色和 HTML 自动识别。
+        cursor.insertText(strip_emoji(str(msg)), fmt)
+        cursor.endEditBlock()
+        if follow_tail:
+            scroll.setValue(scroll.maximum())
+
+    def on_theme_changed(self):
+        """原地刷新日志语义色，保留正文、选择和滚动位置。"""
+        document = self.log_text.document()
+        edits = []
+        block = document.firstBlock()
+        while block.isValid():
+            iterator = block.begin()
+            while not iterator.atEnd():
+                fragment = iterator.fragment()
+                if fragment.isValid():
+                    role = fragment.charFormat().property(self._LOG_ROLE)
+                    if role:
+                        edits.append((fragment.position(), fragment.length(), role))
+                iterator += 1
+            block = block.next()
+        selection = self.log_text.textCursor()
+        scroll_x = self.log_text.horizontalScrollBar().value()
+        scroll_y = self.log_text.verticalScrollBar().value()
+        cursor = QTextCursor(document)
+        cursor.beginEditBlock()
+        for start, length, role in edits:
+            cursor.setPosition(start)
+            cursor.setPosition(start + length, QTextCursor.KeepAnchor)
+            fmt = QTextCharFormat()
+            fmt.setForeground(QColor(theme.color(role)))
+            cursor.mergeCharFormat(fmt)
+        cursor.endEditBlock()
+        self.log_text.setTextCursor(selection)
+        self.log_text.horizontalScrollBar().setValue(scroll_x)
+        self.log_text.verticalScrollBar().setValue(scroll_y)
 
     # ==================== 删除日期内音频（结果写入日志） ====================
 
     def _delete_date_audio(self):
         """弹复选框对话框，让用户确认要删除的音频（默认全选）。"""
         if not os.path.isdir(self.app.work_dir):
-            self._log("工作目录不存在，无法删除")
+            self._log("工作目录不存在，无法删除", "danger")
             return
         groups = scan_audio_by_date(Path(self.app.work_dir))
         all_files = [p for paths in groups.values() for p in paths]
@@ -764,20 +828,21 @@ class AudioPage(BasePage):
         if not to_delete:
             self._log("未勾选任何文件，未删除")
             return
-        self._log(f"开始删除 {len(to_delete)} 个音频（移入回收站）...")
+        self._log(f"开始删除 {len(to_delete)} 个音频（移入回收站）...", "link")
 
         def work():
             return delete_files_safe(to_delete)
 
         def done(result, err):
             if err:
-                self._log(f"删除失败: {err}")
+                self._log(f"删除失败: {err}", "danger")
                 return
             ok, failed = result
-            self._log(f"已删除 {ok} 个音频（移入回收站）")
+            self._log(f"已删除 {ok} 个音频（移入回收站）",
+                      "success" if ok else "warning")
             for f in failed[:20]:
-                self._log(f"  {f}")
+                self._log(f"  {f}", "danger")
             if failed:
-                self._log(f"  （共有 {len(failed)} 个失败）")
+                self._log(f"  （共有 {len(failed)} 个失败）", "danger")
 
         run_bg(work, done)
