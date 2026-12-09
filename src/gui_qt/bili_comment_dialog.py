@@ -30,11 +30,12 @@ def _plain_label(value=""):
 
 def _preview(label, image):
     """Qt only receives bounded, already-decoded RGBA pixels from the worker."""
-    label.clear()
-    label.setToolTip("")
     if image is None:
+        label.clear()
+        label.setToolTip("")
         label.setText("未选择图片 · 本次仅发送文字")
         return
+    # Keep the previous draft preview if validation of a replacement fails.
     pixels = safe_image.qimage_from_raster(image.preview)
     label.setPixmap(QPixmap.fromImage(pixels).scaled(
         200, 160, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
@@ -107,6 +108,8 @@ class BiliCommentDialog(QDialog):
             life["cancel"].set()
         self.destroyed.connect(destroyed)
         self._operation = 0
+        self._phase = ""
+        self._confirmation = None
         self._fetch_state = "initial"
         self._fetch_error = ""
         self.busy = False
@@ -308,10 +311,23 @@ class BiliCommentDialog(QDialog):
     def _alive(self):
         return not self._life["disposed"] and isValid(self)
 
-    def _start(self, work, done, message, *, abandoned=None):
+    def _progress_callback(self):
+        # Workers must not fail because a window was destroyed while a request
+        # was completing. No QWidget access occurs in this callback.
+        life, signal = self._life, self.progress
+        def report(done, total, value):
+            if not life["disposed"]:
+                try:
+                    signal.emit(done, total, value)
+                except RuntimeError:
+                    pass
+        return report
+
+    def _start(self, work, done, message, *, abandoned=None, phase="read"):
         if not self._alive() or self.busy:
             return False
         self.busy = True
+        self._phase = phase
         self.cancel = threading.Event()
         self._life["cancel"] = self.cancel
         self._operation += 1
@@ -336,6 +352,7 @@ class BiliCommentDialog(QDialog):
                     abandoned(result)
                 return
             self.busy = False
+            self._phase = ""
             self.bar.setRange(0, 100)
             self.bar.setValue(0)
             if error:
@@ -367,7 +384,14 @@ class BiliCommentDialog(QDialog):
                 self.load_btn.show()
                 return
             # Validate the preview before replacing the draft or marking it ready.
-            _preview(self.preview, result.image)
+            try:
+                _preview(self.preview, result.image)
+            except (ValueError, RuntimeError, TypeError, AttributeError):
+                self.preview.setText("评论模板图片读取失败；未启用发送。")
+                self.template_status.setText("模板读取失败：图片预览未通过检查，请重试读取。")
+                self.load_btn.show()
+                self.status.setText("模板读取失败；请重试，当前不会发送。")
+                return
             self.message.setPlainText(result.message)
             self._image = result.image
             self._loaded = True
@@ -401,8 +425,8 @@ class BiliCommentDialog(QDialog):
             self._page = 1
             self._render()
             self.status.setText("投稿已读取；请勾选需要评论的作品，最多 50 个。")
-        self._start(lambda: self.service.fetch(limit, cancel=self.cancel,
-            progress=lambda a, b, value: self.progress.emit(a, b, value)), done, "抓取投稿中")
+        progress, service = self._progress_callback(), self.service
+        self._start(lambda: service.fetch(limit, cancel=self.cancel, progress=progress), done, "抓取投稿中")
 
     def choose_image(self):
         if self.busy or not self._loaded:
@@ -440,7 +464,14 @@ class BiliCommentDialog(QDialog):
         self._dirty = True
 
     def _confirm(self, plan):
-        return CommentConfirmation(self, plan, self._image).exec() == QDialog.DialogCode.Accepted
+        dialog = CommentConfirmation(self, plan, self._image)
+        self._confirmation = dialog
+        try:
+            return dialog.exec() == QDialog.DialogCode.Accepted
+        finally:
+            self._confirmation = None
+            if isValid(dialog):
+                dialog.deleteLater()
 
     def prepare_send(self, *, pin_only=False):
         if self.busy or not self._loaded:
@@ -462,6 +493,7 @@ class BiliCommentDialog(QDialog):
                 self.status.setText("已取消确认；没有发送或置顶。")
                 return
             self.busy = True
+            self._phase = "confirm"
             self._sync_actions()
             accepted = False
             try:
@@ -470,6 +502,7 @@ class BiliCommentDialog(QDialog):
                 accepted = accepted and (not was_visible or self.isVisible())
             finally:
                 self.busy = False
+                self._phase = ""
                 if self._alive():
                     self._sync_actions()
                 if not accepted:
@@ -493,10 +526,11 @@ class BiliCommentDialog(QDialog):
                 state = "已取消" if result["cancelled"] else "已停止" if result["stopped"] else "已完成"
                 self.status.setText(f"{state}：核对 {count}/{result['total']}，回读置顶 {good} 条；"
                                     "逐条结果见列表，未自动重发。")
-            self._start(lambda: self.service.run(plan["token"], cancel=self.cancel,
-                progress=lambda a, b, row: self.progress.emit(a, b, row)), finished, "核对并执行评论置顶中")
+            progress = self._progress_callback()
+            self._start(lambda: service.run(plan["token"], cancel=self.cancel, progress=progress),
+                        finished, "核对并执行评论置顶中", phase="execute")
         self._start(lambda: service.prepare(catalog, aids, message, image, interval,
-            pin_only=pin_only), done, "准备确认预览中", abandoned=abandon)
+            pin_only=pin_only), done, "准备确认预览中", abandoned=abandon, phase="prepare")
 
     def _progress(self, done, total, value):
         if not self.busy:
@@ -670,10 +704,16 @@ class BiliCommentDialog(QDialog):
 
     def hideEvent(self, event):
         super().hideEvent(event)
-        if self.busy:
+        if self.busy and self._phase in {"prepare", "confirm"}:
+            # Only an unconfirmed operation is cancelled by hiding. Keep its
+            # operation ID so the completion callback can release busy/loading.
             self.cancel.set()
-            self._operation += 1
+            if self._confirmation is not None and isValid(self._confirmation):
+                self._confirmation.reject()
             self.status.setText("已取消确认；没有发送或置顶。")
+            self._sync_actions()
+        elif self.busy and not self.cancel.is_set():
+            self.status.setText("窗口已隐藏，任务仍在运行；重新打开可查看进度或取消。")
 
 
 def open_comment_window(parent):
