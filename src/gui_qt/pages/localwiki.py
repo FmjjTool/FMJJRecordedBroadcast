@@ -164,22 +164,22 @@ class LocalWikiPage(BasePage):
         card, box = self._card(
             "项目同步与网站启动",
             "仓库更新与项目启动分开；启动可选仅小程序、仅 Wiki 或两者")
-        self.deploy_btn = QPushButton("一键更新全部并部署 Wiki 网站")
+        self.deploy_btn = QPushButton("一键更新全部并部署本地资料站")
         self.deploy_btn.setObjectName("wikiPrimary")
         self.deploy_btn.setMinimumHeight(40)
         self.deploy_btn.setToolTip(
             f"更新 {len(wiki_cfg.REPO_OPTIONS)} 个仓库（"
             + "、".join(item["label"] for item in wiki_cfg.REPO_OPTIONS)
-            + "）→ 安装依赖 → 重建站点数据 → 构建前端 → "
-            "启动 Wiki 网站（网页 + API）；"
+            + "）→ 安装依赖（两套后端 + 前端）→ 重建站点数据 → 构建前端 → "
+            "启动 Wiki 网站（网页 + API）→ 启动小程序后端（127.0.0.1:8010）；"
             "不会打开微信开发者工具，也不发布小程序")
         self.deploy_btn.clicked.connect(self._deploy)
         box.addWidget(self.deploy_btn)
         self._task_buttons.append(self.deploy_btn)
 
         scope_help = QLabel(
-            f"一键部署更新全部 {len(wiki_cfg.REPO_OPTIONS)} 个仓库并部署 Wiki 网站；"
-            "小程序后端不在这条流程里启动，由「启动所选项目」负责。")
+            f"一键部署更新全部 {len(wiki_cfg.REPO_OPTIONS)} 个仓库，装好两套后端环境，"
+            "重建数据、构建前端后启动 Wiki 与小程序后端；不打开开发者工具。")
         scope_help.setObjectName("wikiMuted")
         scope_help.setWordWrap(True)
         box.addWidget(scope_help)
@@ -910,7 +910,7 @@ class LocalWikiPage(BasePage):
             self._update_service_label()
             self._refresh_actions()
 
-        self._start_task("一键更新全部并部署 Wiki 网站",
+        self._start_task("一键更新全部并部署本地资料站",
                          lambda log: self._deploy_with_retry(root, token, log),
                          on_ok=after, on_error=self._deploy_failed)
 
@@ -938,14 +938,16 @@ class LocalWikiPage(BasePage):
             f"请查看下方日志里中断的那一步再重试。")
 
     def _deploy_once(self, root, token, log):
-        """更新全部仓库 → 安装依赖 → 重建数据 → 构建 Wiki → 启动网页 + API。"""
+        """更新全部仓库 → 安装依赖 → 重建数据 → 构建 Wiki → 启动四项服务。"""
         steps = (
             ("更新全部仓库", lambda: self._deploy_pull(root, token, log)),
             ("安装依赖", lambda: (deploy.ensure_python_env(root, log),
+                                 deploy.ensure_miniapp_api_env(root, log),
                                  deploy.ensure_node_deps(root, log))),
             ("重建站点数据", lambda: deploy.sync_docs(root, log)),
             ("构建前端", lambda: deploy.build_frontend(root, log)),
             ("启动 Wiki 网站 + API", lambda: self._deploy_start(root, log)),
+            ("启动小程序后端", lambda: self._deploy_start_miniapp(root, log)),
         )
         total = len(steps)
         if self._deploy_cancel:
@@ -957,7 +959,11 @@ class LocalWikiPage(BasePage):
         if self.service.running:
             log("检测到服务正在运行，先停止旧服务…")
             self.service.stop(log)
+        if self.miniapp_api.running:
+            log("检测到小程序后端正在运行，先停止旧服务…")
+            self.miniapp_api.stop(log)
         self.service = server.SiteService(root)
+        self.miniapp_api = miniappapi.MiniappApiService(root)
         result = None
         for index, (label, run) in enumerate(steps, start=1):
             if self._deploy_cancel:
@@ -981,6 +987,13 @@ class LocalWikiPage(BasePage):
         except Exception as exc:  # noqa: BLE001 - 预热失败不影响部署
             log(f"封面预热跳过：{exc}")
         return self.service.start(log)
+
+    def _deploy_start_miniapp(self, root, log):
+        """小程序后端是部署的第四项：不起它，原生预览会静默改连线上接口。"""
+        if (not self.miniapp_api.running
+                and Path(self.miniapp_api.root) != Path(root)):
+            self.miniapp_api = miniappapi.MiniappApiService(root)
+        return self.miniapp_api.start(log)
 
     # ==================== 部署进度 ====================
 
