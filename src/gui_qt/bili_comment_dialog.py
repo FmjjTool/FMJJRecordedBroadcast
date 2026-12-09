@@ -257,6 +257,7 @@ class BiliCommentDialog(QDialog):
         form_box.addLayout(form)
         box.addWidget(card)
         box.addStretch()
+        scroll.setWidget(editor)
         self.splitter.addWidget(scroll)
         self._editable.extend([self.message, self.image_btn, self.remove_btn, self.save_btn, self.interval])
 
