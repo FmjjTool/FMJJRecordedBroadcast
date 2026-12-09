@@ -17,7 +17,9 @@ import base64
 import copy
 import hashlib
 import json
+import math
 import re
+from urllib.parse import urlsplit
 
 from . import config_manager
 from .media_file_guard import locked_directory
@@ -65,6 +67,27 @@ def _valid_text(value, maximum):
                         or 0xD800 <= ord(c) <= 0xDFFF for c in value))
 
 
+def validate_picture_metadata(value):
+    """Pure allowlist shared by journal validation and the HTTP form boundary."""
+    if type(value) is not dict or set(value) != {"img_src", "img_width", "img_height", "img_size"}:
+        raise ValueError
+    source = value["img_src"]
+    if type(source) is not str or len(source) > 2048 or any(ord(c) <= 32 for c in source):
+        raise ValueError
+    parsed = urlsplit(source)
+    host = parsed.hostname or ""
+    if (parsed.scheme != "https" or parsed.username or parsed.password or parsed.port is not None
+            or parsed.query or parsed.fragment or "\\" in source
+            or not re.fullmatch(r"[a-z0-9.-]+\.(?:hdslb|biliimg)\.com", host)
+            or not parsed.path.startswith("/bfs/") or ".." in parsed.path.split("/")):
+        raise ValueError
+    width, height, size = (value[key] for key in ("img_width", "img_height", "img_size"))
+    if (type(width) is not int or type(height) is not int or not 0 < width <= 8192
+            or not 0 < height <= 8192 or width * height > 16_000_000
+            or type(size) not in (int, float) or not 0 < size <= 4096 or not math.isfinite(size)):
+        raise ValueError
+
+
 def _validate_template(document):
     if (type(document) is not dict or set(document) != {"schema", "message", "image"}
             or type(document["schema"]) is not int or document["schema"] != 1
@@ -95,9 +118,13 @@ def _validate_journal(document):
                 or type(row["state"]) is not str or row["state"] not in STATES
                 or type(row["rpid"]) is not int or not 0 <= row["rpid"] < 2**63
                 or not _valid_text(row["updated"], 64)
-                or row["picture"] is not None and type(row["picture"]) is not dict
                 or bool(row["rpid"]) != (row["state"] in {"sent", "pinning", "pin_uncertain", "pin_failed", "pinned"})):
             raise CommentStoreError()
+        if row["picture"] is not None:
+            try:
+                validate_picture_metadata(row["picture"])
+            except (ValueError, TypeError, OverflowError):
+                raise CommentStoreError() from None
     return document
 
 

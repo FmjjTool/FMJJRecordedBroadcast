@@ -6,11 +6,11 @@ proxy environment, cookie jar, response-cookie persistence or implicit retries.
 from __future__ import annotations
 
 from urllib.parse import urlsplit
-import math
 import re
 import requests
 
 from .bili_upload_http import Budget, Session, UploadHTTPError
+from .bili_comment_store import validate_picture_metadata as _picture_fields
 from .sidecar_merge import _decode_bounded
 from .quark import download_http as wire
 
@@ -95,27 +95,6 @@ def _fields(operation, credential, fields):
             if type(pictures) is not list or len(pictures) != 1:
                 raise ValueError
             _picture_fields(pictures[0])
-
-
-def _picture_fields(value):
-    """Bound the public image metadata at the wire/storage boundary, not in Qt."""
-    if type(value) is not dict or set(value) != {"img_src", "img_width", "img_height", "img_size"}:
-        raise ValueError
-    source = value["img_src"]
-    if type(source) is not str or len(source) > 2048 or any(ord(c) <= 32 for c in source):
-        raise ValueError
-    parsed = urlsplit(source)
-    host = parsed.hostname or ""
-    if (parsed.scheme != "https" or parsed.username or parsed.password or parsed.port is not None
-            or parsed.query or parsed.fragment or "\\" in source
-            or not re.fullmatch(r"[a-z0-9.-]+\.(?:hdslb|biliimg)\.com", host)
-            or not parsed.path.startswith("/bfs/") or ".." in parsed.path.split("/")):
-        raise ValueError
-    width, height, size = (value[key] for key in ("img_width", "img_height", "img_size"))
-    if (type(width) is not int or type(height) is not int or not 0 < width <= 8192
-            or not 0 < height <= 8192 or width * height > 16_000_000
-            or type(size) not in (int, float) or not math.isfinite(size) or not 0 < size <= 4096):
-        raise ValueError
 
 
 class CommentBudget(Budget):

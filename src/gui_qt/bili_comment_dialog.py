@@ -10,7 +10,7 @@ from PySide6.QtCore import QUrl
 from PySide6.QtWidgets import (QAbstractItemView, QDialog, QDialogButtonBox,
     QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton,
-    QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QTableWidget,
+    QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget)
 
 from gui_qt import safe_image
@@ -202,12 +202,16 @@ class BiliCommentDialog(QDialog):
         self.sorter = install_callback(self.table, self._sort, tri_state=True)
         configure_table_columns(self.table, fixed={0: 36}, minimums={1: 100, 2: 90, 3: 100},
                                 stretch=[1, 3], auto_fit=True)
-        self.catalog_view = QStackedWidget()
-        self.catalog_view.addWidget(self.table)
+        self.catalog_view = QWidget()
+        catalog_box = QVBoxLayout(self.catalog_view)
+        catalog_box.setContentsMargins(0, 0, 0, 0)
+        catalog_box.setSpacing(8)
         self.empty = _plain_label()
         self.empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.empty.setProperty("role", "caption")
-        self.catalog_view.addWidget(self.empty)
+        self.empty.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        catalog_box.addWidget(self.empty, 1)
+        catalog_box.addWidget(self.table, 1)
         box.addWidget(self.catalog_view, 1)
         # The shared table_columns controller attaches its controls to this row.
         selection = QHBoxLayout()
@@ -218,7 +222,7 @@ class BiliCommentDialog(QDialog):
         self.clear_btn = self._icon("broom", "清除全部勾选", self._clear_checks)
         selection.addWidget(self.select_btn)
         selection.addWidget(self.clear_btn)
-        box.addLayout(selection)
+        catalog_box.addLayout(selection)
         pager = QHBoxLayout()
         pager.addStretch()
         self.pagers = []
@@ -234,7 +238,7 @@ class BiliCommentDialog(QDialog):
             button = self._icon(name, tip, fn)
             self.pagers.append(button)
             pager.addWidget(button)
-        box.addLayout(pager)
+        catalog_box.addLayout(pager)
         self.splitter.addWidget(card)
         self._editable.extend([self.limit, self.fetch_btn, self.table, self.select_btn, self.clear_btn])
 
@@ -609,9 +613,9 @@ class BiliCommentDialog(QDialog):
                                self.sorter.col, self.sorter.ascending, self._page)
         self._page, self._pages = data["page"], data["pages"]
         self.page_label.setText(f"第 {self._page} / {self._pages} 页 · 共 {data['count']} 条")
-        if data["rows"]:
-            self.catalog_view.setCurrentWidget(self.table)
-        else:
+        self.table.setVisible(bool(data["rows"]))
+        self.empty.setVisible(not data["rows"])
+        if not data["rows"]:
             if self._fetch_state == "loading":
                 note = "抓取投稿中；可取消，未勾选和确认不会发送。"
             elif self._fetch_state in {"error", "cancelled"}:
@@ -623,7 +627,6 @@ class BiliCommentDialog(QDialog):
             else:
                 note = "尚未读取投稿，点右上角“抓取投稿”开始。"
             self.empty.setText(note)
-            self.catalog_view.setCurrentWidget(self.empty)
         self.table.blockSignals(True)
         self.table.setRowCount(0)
         self.table.setRowCount(len(data["rows"]))
