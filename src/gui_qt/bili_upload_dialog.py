@@ -244,6 +244,11 @@ class BiliUploadDialog(QDialog):
             QTimer.singleShot(0, self.check_account)
             QTimer.singleShot(0, self.load_workspace)
 
+    def open_comments(self):
+        """评论独立于视频选择与上传，不触发投稿或切换账号。"""
+        from gui_qt.bili_comment_dialog import open_comment_window
+        return open_comment_window(self)
+
     def is_closed(self):
         return self._closed
 
