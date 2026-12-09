@@ -94,9 +94,9 @@ def credentials(snapshot):
 
 class CommentAdapter:
     def __init__(self, snapshot, check, *, transport=None):
+        credentials(snapshot)
         self._snapshot, self._check = snapshot, check
         self._transport = transport or CommentTransport(check)
-        credentials(snapshot)
 
     def close(self):
         self._transport.close()

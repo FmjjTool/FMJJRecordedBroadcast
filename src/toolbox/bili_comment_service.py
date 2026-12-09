@@ -68,8 +68,9 @@ def prepare_image(source, *, check=None):
 def template_load():
     document = CommentStore().template()
     if document is None:
-        from .bili_comment_default import PNG
-        return CommentTemplate(DEFAULT_MESSAGE, prepare_image(PNG))
+        # No fabricated QR art: a new installation starts without an image.
+        # The confirmation view explicitly shows text-only until one is chosen.
+        return CommentTemplate(DEFAULT_MESSAGE)
     if set(document) != {"schema", "message", "image"}:
         raise CommentStoreError()
     message = _message(document["message"])
@@ -184,7 +185,8 @@ class CommentService:
             if catalog is None or catalog_id != catalog["id"]:
                 raise CommentError("投稿列表已失效，请重新抓取", kind="Input")
             if (type(aids) not in (tuple, list) or not 1 <= len(aids) <= MAX_BATCH
-                    or len(set(aids)) != len(aids) or any(type(aid) is not int or aid not in catalog["rows"] for aid in aids)):
+                    or any(type(aid) is not int or aid not in catalog["rows"] for aid in aids)
+                    or len(set(aids)) != len(aids)):
                 raise CommentError("每批请勾选 1～50 个已抓取作品", kind="Input")
             if type(interval) is not int or not 5 <= interval <= 120 or type(pin_only) is not bool:
                 raise CommentError("发送间隔须为 5～120 秒", kind="Input")
@@ -208,9 +210,13 @@ class CommentService:
             self._lock.release()
 
     def discard(self, token):
-        self._plans.pop(token, None)
+        if type(token) is str:
+            with self._lock:
+                self._plans.pop(token, None)
 
     def run(self, token, *, cancel=None, progress=None):
+        if type(token) is not str or not 1 <= len(token) <= 128:
+            raise CommentError("确认已失效，请重新勾选并确认", kind="Input")
         if not self._lock.acquire(blocking=False):
             raise CommentError("已有评论任务在运行", kind="Busy")
         client = None
