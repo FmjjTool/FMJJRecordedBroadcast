@@ -230,11 +230,20 @@ class CommentAdapter:
             raise CommentError("平台返回的图片尺寸不一致，已停止发送")
         return result
 
+    def _owned(self, aid):
+        """Direct adapter calls also verify the actual account, not a caller MID."""
+        mid = self.account()["mid"]
+        self.video(aid, mid)
+        return mid, self.pinned(aid, mid)
+
     def send(self, aid, message, uploaded):
         aid, message = number(aid), text(message, 1000)
         if not message.strip():
             raise CommentError("评论文案不能为空", kind="Input")
         uploaded = picture(uploaded) if uploaded is not None else None
+        _, pinned = self._owned(aid)
+        if pinned:
+            raise CommentError("已跳过：已有置顶评论，未发送或替换", kind="ExistingPin")
         data = {"type": 1, "oid": aid, "message": message, "plat": 1, "root": 0, "parent": 0}
         if uploaded is not None:
             data["pictures"] = json.dumps([uploaded], ensure_ascii=False, separators=(",", ":"))
@@ -266,4 +275,18 @@ class CommentAdapter:
         return True
 
     def pin(self, aid, rpid):
-        self._request("pin", data={"type": 1, "oid": number(aid), "rpid": number(rpid), "action": 1}, empty=True)
+        aid, rpid = number(aid), number(rpid)
+        mid, pinned = self._owned(aid)
+        if pinned not in (0, rpid):
+            raise CommentError("已有不同置顶评论，未替换", kind="ExistingPin")
+        data = self._request("reply", params={"type": 1, "oid": aid, "root": rpid, "pn": 1, "ps": 1})
+        row = data.get("root")
+        if (type(row) is not dict or number(row.get("rpid_str") or row.get("rpid")) != rpid
+                or number(row.get("oid")) != aid or number(row.get("root"), zero=True) != 0
+                or number(row.get("parent"), zero=True) != 0 or type(row.get("member")) is not dict
+                or number(row["member"].get("mid")) != mid):
+            raise CommentError("无法确认该评论属于当前账号和作品，未置顶", kind="Unverified")
+        if pinned != rpid:
+            # The API has no compare-and-set primitive. A concurrent platform
+            # change after the last read cannot be prevented client-side.
+            self._request("pin", data={"type": 1, "oid": aid, "rpid": rpid, "action": 1}, empty=True)

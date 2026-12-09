@@ -73,7 +73,7 @@ class CommentStore:
         try:
             with locked_directory(str(self.root), create=write) as guard:
                 with recording_directory(guard.path, write=write) as owner:
-                    names = owner.names(24000)
+                    names = owner.names(10000)
                     if any(name.startswith(".fmjj-recording-stage-") for name in names):
                         raise CommentStoreError()
                     yield StoreSession(owner, names, write)

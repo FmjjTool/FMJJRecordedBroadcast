@@ -10,6 +10,7 @@ import base64
 from dataclasses import dataclass, field
 import hashlib
 import logging
+from pathlib import Path
 import secrets
 import threading
 import time
@@ -68,9 +69,11 @@ def prepare_image(source, *, check=None):
 def template_load():
     document = CommentStore().template()
     if document is None:
-        # No fabricated QR art: a new installation starts without an image.
-        # The confirmation view explicitly shows text-only until one is chosen.
-        return CommentTemplate(DEFAULT_MESSAGE)
+        # Existing bundle data mapping includes gui_qt/assets in both editions.
+        # This is a static resource path, not a Qt/UI dependency. Never write a
+        # default into the user's template merely by opening this window.
+        source = Path(__file__).resolve().parents[1] / "gui_qt" / "assets" / "bili_comment_qrcode.png"
+        return CommentTemplate(DEFAULT_MESSAGE, prepare_image(source))
     if set(document) != {"schema", "message", "image"}:
         raise CommentStoreError()
     message = _message(document["message"])
