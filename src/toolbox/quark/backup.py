@@ -16,10 +16,14 @@ from __future__ import annotations
 import fnmatch
 import os
 import secrets
+import stat as stat_types
 import time
+from collections import Counter
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
+from toolbox.asset_groups import extract_date
+from toolbox.date_folders import date_folder_range, split_date_range, today_str
 from toolbox.netdisk_progress import TransferSpeed
 
 from . import state
@@ -39,6 +43,8 @@ class BackupResult:
     uploaded: int = 0
     skipped: int = 0
     failed: int = 0
+    # 会话失效或用户停止后尚未执行的文件，不混入上传失败数。
+    not_run: int = 0
     bytes: int = 0
     started_at: str = ""
     finished_at: str = ""
@@ -55,6 +61,8 @@ class BackupResult:
                  f"跳过 {self.skipped}"]
         if self.failed:
             parts.append(f"失败 {self.failed}")
+        if self.not_run:
+            parts.append(f"未执行 {self.not_run}")
         if self.bytes:
             parts.append(human_size(self.bytes))
         return " · ".join(parts)
@@ -129,26 +137,144 @@ def _excluded(rel_path: str, patterns: list[str]) -> bool:
     return False
 
 
-def iter_files(mapping: Mapping):
-    """遍历映射的本地目录，产出 (绝对路径, 相对路径)。目录级排除会整体跳过。"""
+def _plain_directory(path: Path) -> bool:
+    info = path.lstat()
+    return (stat_types.S_ISDIR(info.st_mode) and not path.is_symlink()
+            and not getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def iter_files(mapping: Mapping, stop_event=None):
+    """只读遍历映射；跳过链接目录，支持取消，扫描失败不冒充空清单。"""
     root = Path(mapping.local_dir)
     if not root.is_dir():
         return
+    try:
+        if not all(_plain_directory(part) for part in (root.absolute(), *root.absolute().parents)):
+            raise ValueError("备份目录包含不支持的链接")
+    except OSError:
+        raise ValueError("备份目录不可读取，请检查目录权限") from None
     patterns = mapping.exclude_patterns()
-    for dirpath, dirnames, filenames in os.walk(root):
+
+    def scan_error(_error):
+        raise ValueError("备份目录扫描失败，请检查目录权限后刷新")
+
+    for dirpath, dirnames, filenames in os.walk(root, onerror=scan_error):
+        if stop_event is not None and stop_event.is_set():
+            return
         rel_dir = Path(dirpath).relative_to(root).as_posix()
         rel_dir = "" if rel_dir == "." else rel_dir
         keep = []
         for name in dirnames:
             rel = f"{rel_dir}/{name}" if rel_dir else name
-            if not _excluded(rel, patterns):
+            if not _excluded(rel, patterns) and _plain_directory(Path(dirpath) / name):
                 keep.append(name)
         dirnames[:] = sorted(keep)
         for name in sorted(filenames):
+            if stop_event is not None and stop_event.is_set():
+                return
             rel = f"{rel_dir}/{name}" if rel_dir else name
             if _excluded(rel, patterns):
                 continue
             yield Path(dirpath) / name, rel
+
+
+def normalize_selected_dates(selected_dates=None, *, all_dates: bool = False):
+    """None 默认当天；空选/非法日期拒绝，只有显式 all_dates=True 才全量。"""
+    if type(all_dates) is not bool:
+        raise ValueError("日期筛选开关格式不正确")
+    if all_dates:
+        if selected_dates is not None:
+            raise ValueError("全量备份不能同时指定日期")
+        return None
+    values = [today_str()] if selected_dates is None else selected_dates
+    if (type(values) not in (list, tuple, set, frozenset)
+            or not values or len(values) > 10000):
+        raise ValueError("请至少勾选一个上传日期（最多 10000 天）")
+    days = set()
+    for value in values:
+        if type(value) is not str or len(value) not in (8, 10):
+            raise ValueError("上传日期格式不正确")
+        start, end = split_date_range(value)
+        if not start or start != end:
+            raise ValueError("上传日期无效，请重新勾选")
+        days.add(start)
+    return frozenset(days)
+
+
+def file_date_range(mapping: Mapping, rel_path: str) -> tuple[str, str]:
+    """最近的日期目录优先（含映射根目录），否则识别文件名；不回退 mtime。"""
+    parts = str(rel_path).replace("\\", "/").split("/")
+    folders = [Path(mapping.local_dir).name, *parts[:-1]]
+    for name in reversed(folders):
+        start, end = date_folder_range(name)
+        if start and not (len(name) > 8 and name[8].isdigit()):
+            first, _ = split_date_range(start)
+            last, _ = split_date_range(end)
+            return (first, last) if first and last and first <= last else ("", "")
+        value = extract_date(name)
+        if value:
+            return split_date_range(value)
+    return split_date_range(extract_date(parts[-1]))
+
+
+def _selected_files(mapping, days, *, files=None, stop_event=None):
+    source = iter_files(mapping, stop_event) if files is None else files
+    for path, rel in source:
+        if stop_event is not None and stop_event.is_set():
+            return
+        if days is None:
+            yield path, rel
+            continue
+        start, end = file_date_range(mapping, rel)
+        if start and any(start <= day <= end for day in days):
+            yield path, rel
+
+
+def available_dates(mappings: list[Mapping], stop_event=None) -> list[dict]:
+    """复用备份扫描口径生成可勾选日期及文件数；无网络/凭据/写入副作用。"""
+    spans = Counter()
+    for mapping in mappings:
+        if not mapping.enabled or not mapping.local_dir:
+            continue
+        for _path, rel in iter_files(mapping, stop_event):
+            start, end = file_date_range(mapping, rel)
+            if start:
+                spans[start, end] += 1
+    counts = Counter()
+    for (start, end), count in spans.items():
+        day = datetime.strptime(start, "%Y%m%d")
+        last = datetime.strptime(end, "%Y%m%d")
+        while day <= last:
+            if stop_event is not None and stop_event.is_set():
+                return []
+            counts[day.strftime("%Y%m%d")] += count
+            day += timedelta(days=1)
+    counts.setdefault(today_str(), 0)
+    return [{"date": day, "files": counts[day]} for day in sorted(counts, reverse=True)]
+
+
+def append_run_log(message: str) -> str:
+    """桌面复用既有有界日志设施；返回同一份脱敏文本供界面显示。"""
+    from toolbox.config_manager import get_config_dir
+    from toolbox.task_file_log import append_line, clean_message
+    safe = clean_message(message)
+    try:
+        append_line(Path(get_config_dir()) / "quark_backup_task.log", safe)
+    except Exception:  # noqa: BLE001 - 日志不可用不影响传输结果
+        pass
+    return safe
+
+
+def _client_stop_reason(client) -> str:
+    """仅检查既有任务是否可继续；不刷新、重建身份或重放请求。"""
+    from toolbox.netdisk_http import NetdiskSession
+    session = getattr(client, "session", None)
+    if isinstance(session, NetdiskSession):
+        try:
+            session.check_active()
+        except Exception:
+            return "网盘连接或任务身份已失效，已停止该网盘的剩余队列"
+    return ""
 
 
 def _remote_path(mapping: Mapping, rel_path: str) -> str:
@@ -231,12 +357,14 @@ def _upload_with_retry(client, path, remote_dir: str, *, hashes, resume,
 # ==================== 单条映射 ====================
 
 def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
-                stop_event=None, force: bool = False, *, _planned_files=None) -> BackupResult:
-    """执行一条映射的备份，返回结果（不抛业务异常，鉴权失败写入 errors）。"""
+                stop_event=None, force: bool = False, *, selected_dates=None,
+                all_dates: bool = False, _planned_files=None) -> BackupResult:
+    """执行一条映射；默认仅当天，显式空选在任何云端操作前拒绝。"""
+    days = normalize_selected_dates(selected_dates, all_dates=all_dates)
     result = BackupResult(mapping_id=mapping.id, local_dir=mapping.local_dir,
                           remote_dir=mapping.remote_dir, started_at=_now())
-    files = (_planned_files if _planned_files is not None else
-             list(iter_files(mapping)) if mapping.local_dir else [])
+    files = (list(_selected_files(mapping, days, files=_planned_files))
+             if mapping.local_dir else [])
     result.scanned = len(files)
     original_progress = progress
 
@@ -249,12 +377,13 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
 
     def setup_failed(message, detail=None):
         result.ok = False
-        result.failed = len(files)
+        result.not_run = len(files)
         result.message = message
         result.errors.append(detail or message)
         result.finished_at = _now()
+        _say(log, message)
         progress({"phase": "mapping_failed", "name": mapping.title(),
-                  "message": message, "percent": 100})
+                  "message": message, "not_run": result.not_run, "percent": 0})
         return result
 
     if not mapping.local_dir or not Path(mapping.local_dir).is_dir():
@@ -262,9 +391,12 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
                             f"本地目录不存在：{mapping.local_dir or '(空)'}")
     if not mapping.remote_dir:
         return setup_failed("未设置云端目录", "未设置云端目标文件夹")
+    if stop_event is not None and stop_event.is_set():
+        return setup_failed("已手动停止，未执行的文件保留待下次备份")
     if not files:
         result.finished_at = _now()
-        result.message = "本地目录没有可备份的文件"
+        result.message = "所选日期没有可备份的文件" if days is not None else "本地目录没有可备份的文件"
+        _say(log, f"[{mapping.remote_dir}] {result.message}")
         progress({"phase": "done", "current": 0, "total": 0, "percent": 100})
         return result
 
@@ -317,10 +449,20 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
             index_cache[remote_dir] = client.list_index(remote_dir)
         return index_cache[remote_dir]
 
-    for index, (path, rel) in enumerate(files, start=1):
-        active_sent = 0
+    def queue_stopped() -> bool:
         if stop_event is not None and stop_event.is_set():
             result.message = "已手动停止"
+            return True
+        reason = _client_stop_reason(client)
+        if reason:
+            result.ok = False
+            result.message = reason
+            return True
+        return False
+
+    for index, (path, rel) in enumerate(files, start=1):
+        active_sent = 0
+        if queue_stopped():
             break
         _emit(progress, phase="run", current=index - 1, total=total,
               percent=_percent(), name=rel)
@@ -336,8 +478,12 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
             validated_resume = bool(has_resume and callable(preflight)
                                     and preflight(path, remote_dir, resume=resume))
         except Exception:  # noqa: BLE001 - 本地源和断点必须先于云端副作用验证
+            if queue_stopped():
+                break
             result.failed += 1
-            result.errors.append(f"{rel}：本地文件或上传断点校验失败，未访问云端")
+            message = f"{rel}：本地文件或上传断点校验失败，未访问云端"
+            result.errors.append(message)
+            _say(log, message)
             file_done(rel, 0, "failed")
             continue
 
@@ -351,12 +497,17 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
         try:
             # 已核验的原任务必须先续传/确认，不能被同名大小去重或建目录替代。
             cloud_index = {} if validated_resume else _cloud_index(remote_dir)
-        except Exception as exc:  # noqa: BLE001 - 未知目录状态不得当作空目录上传
+        except Exception:  # noqa: BLE001 - 未知目录状态不得当作空目录上传
+            if stop_event is not None and stop_event.is_set():
+                result.message = "已手动停止"
+                break
             result.failed += 1
             done_bytes += stat.st_size
-            result.errors.append(f'{rel}：云端目录读取失败，未上传')
-            _say(log, f'读取云端目录失败，已停止该文件：{remote_dir or "/"}')
-            file_done(rel, stat.st_size, 'failed')
+            result.errors.append(f"{rel}：云端目录读取失败，未上传")
+            _say(log, f"读取云端目录失败，未上传：{rel}")
+            file_done(rel, stat.st_size, "failed")
+            if queue_stopped():
+                break
             continue
 
         cloud = cloud_index.get(path.name) or {}
@@ -378,6 +529,8 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
         try:
             md5, sha1 = client.digest(path)
         except Exception:  # noqa: BLE001 - 取消、身份变化或校验失败均不得继续上传
+            if queue_stopped():
+                break
             result.failed += 1
             done_bytes += stat.st_size
             result.errors.append(f"{rel}：文件校验失败，未上传")
@@ -453,18 +606,29 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
             _say(log, f"上传失败：{message}")
             index_cache.pop(remote_dir, None)
             file_done(rel, stat.st_size, "failed")
+            if queue_stopped():
+                break
 
     result.finished_at = _now()
-    _share_uploaded_folder(client, mapping, result, touched_dirs, log)
-    if result.failed:
+    processed = result.uploaded + result.skipped + result.failed
+    result.not_run = max(0, total - processed)
+    cancelled = stop_event is not None and stop_event.is_set()
+    if result.not_run:
+        _say(log, f"[{mapping.remote_dir}] {result.message or '任务已停止'}；"
+                  f"剩余 {result.not_run} 个文件未执行，未自动重发，断点保留")
+    # 队列停止后不再创建分享等新的云端写入。
+    if not cancelled and not _client_stop_reason(client):
+        _share_uploaded_folder(client, mapping, result, touched_dirs, log)
+    if result.failed or result.not_run or cancelled:
         result.ok = False
         result.message = result.message or f"{result.failed} 个文件失败"
     elif not result.message:
         result.message = "完成"
-    cancelled = stop_event is not None and stop_event.is_set()
-    processed = result.uploaded + result.skipped + result.failed
+    if result.not_run:
+        result.message += f"；未执行 {result.not_run} 个文件"
     _emit(progress, phase="done", current=processed, total=total,
-          percent=_percent(active_sent) if cancelled else 100, name="", cancelled=cancelled)
+          not_run=result.not_run, percent=_percent(active_sent) if cancelled or result.not_run else 100,
+          name="", cancelled=cancelled)
     try:
         state.add_run(result)
     except Exception:  # noqa: BLE001 - 记录失败不影响备份结果
@@ -527,55 +691,59 @@ def _share_uploaded_folder(client, mapping: Mapping, result: BackupResult,
 # ==================== 全部映射 ====================
 
 def run_all(mappings: list[Mapping] | None = None, progress=None, log=None,
-            stop_event=None, force: bool = False) -> list[BackupResult]:
-    """按顺序跑全部启用的映射；鉴权失败时只报一次错，不重复请求。"""
-    # 未决断点可能对应已产生云端副作用的任务，不能仅按年龄静默删除后重建。
+            stop_event=None, force: bool = False, *, selected_dates=None,
+            all_dates: bool = False) -> list[BackupResult]:
+    """默认仅备份当天；日期校验与扫描先于客户端，失效后不重建同盘任务。"""
+    days = normalize_selected_dates(selected_dates, all_dates=all_dates)
     items = [m for m in (mappings if mappings is not None else load_mappings())
              if m.enabled and m.local_dir]
     results: list[BackupResult] = []
-    if not items:
-        _emit(progress, phase="done", processed_files=0, total_files=0,
-              percent=100, speed=0.0)
-        return results
-
-    clients: dict = {}
-    auth_error: str = ""
-    total = len(items)
-    # 一次扫描得到全批文件数，各映射复用相同清单，避免上传中总数跳动。
-    planned = [list(iter_files(mapping)) for mapping in items]
+    # 未决断点不按年龄删除。先冻结完整清单，扫描失败时不访问任何网盘。
+    planned = [list(_selected_files(mapping, days, stop_event=stop_event)) for mapping in items]
     total_files = sum(len(files) for files in planned)
     processed_files = 0
+    clients: dict = {}
+    blocked: dict[str, str] = {}
+    scope = "全部日期（含无日期文件）" if days is None else "、".join(sorted(days))
+    _say(log, f"上传范围：{scope}；匹配 {total_files} 个文件")
 
     def fail_mapping(mapping, count, message):
-        nonlocal processed_files
         failed = BackupResult(mapping_id=mapping.id, local_dir=mapping.local_dir,
-                              remote_dir=mapping.remote_dir, scanned=count, failed=count,
+                              remote_dir=mapping.remote_dir, scanned=count, not_run=count,
                               started_at=_now(), finished_at=_now(), ok=False,
-                              message=message, errors=[message])
+                              message=f"{message}；未执行 {count} 个文件", errors=[message])
         results.append(failed)
-        processed_files += count
+        _say(log, f"[{mapping.remote_dir}] {failed.message}")
         _emit(progress, phase="mapping_failed", name=mapping.title(), message=message,
               processed_files=processed_files, total_files=total_files, speed=0.0)
 
     for index, mapping in enumerate(items):
+        count = len(planned[index])
         if stop_event is not None and stop_event.is_set():
-            break
-        _emit(progress, phase="mapping", index=index, total=total,
+            fail_mapping(mapping, count, "已手动停止")
+            continue
+        _emit(progress, phase="mapping", index=index, total=len(items),
               name=mapping.title(), processed_files=processed_files,
               total_files=total_files, speed=0.0)
-        if auth_error:
-            fail_mapping(mapping, len(planned[index]), auth_error)
-            continue
-        try:
-            provider = mapping.provider or "quark"
-            if provider not in clients:
-                clients[provider] = build_client(provider)
-            client = clients[provider]
-        except QuarkAuthError as exc:
-            auth_error = str(exc)
-            fail_mapping(mapping, len(planned[index]), auth_error)
-            _say(log, auth_error)
-            continue
+        provider = mapping.provider or "quark"
+        client = None
+        if count:
+            if provider in blocked:
+                fail_mapping(mapping, count, blocked[provider])
+                continue
+            try:
+                if provider not in clients:
+                    clients[provider] = build_client(provider)
+                client = clients[provider]
+                reason = _client_stop_reason(client)
+                if reason:
+                    blocked[provider] = reason
+                    fail_mapping(mapping, count, reason)
+                    continue
+            except Exception:  # noqa: BLE001 - 不输出认证对象，也不逐映射重复连接
+                blocked[provider] = f"{mapping.provider_label()}连接失败或需要登录，请检查后重试"
+                fail_mapping(mapping, count, blocked[provider])
+                continue
         offset = processed_files
 
         def mapping_progress(payload):
@@ -587,10 +755,15 @@ def run_all(mappings: list[Mapping] | None = None, progress=None, log=None,
 
         result = run_mapping(mapping, client=client, progress=mapping_progress, log=log,
                              stop_event=stop_event, force=force,
+                             selected_dates=days, all_dates=days is None,
                              _planned_files=planned[index])
         results.append(result)
+        if client is not None:
+            reason = _client_stop_reason(client)
+            if reason:
+                blocked[provider] = reason
         _say(log, f"[{mapping.remote_dir}] {result.summary()}")
     _emit(progress, phase="done", processed_files=processed_files,
-          total_files=total_files, speed=0.0,
+          total_files=total_files, not_run=sum(r.not_run for r in results), speed=0.0,
           cancelled=stop_event is not None and stop_event.is_set())
     return results

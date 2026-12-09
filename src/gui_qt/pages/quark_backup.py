@@ -15,14 +15,16 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime
 
-from PySide6.QtCore import QSize, Qt
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QGuiApplication, QPalette
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFrame,
-    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPlainTextEdit,
-    QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+    QAbstractItemView, QHBoxLayout, QLabel, QLineEdit, QListView, QListWidget,
+    QListWidgetItem, QMessageBox, QPlainTextEdit, QPushButton, QScrollArea,
+    QSpinBox, QVBoxLayout, QWidget,
 )
 
 from gui_qt import theme
@@ -193,6 +195,11 @@ class QuarkBackupPage(BasePage):
         self._stop_event: threading.Event | None = None
         self._task_info: dict = {}
         self._icons: list[tuple[QWidget, str, str]] = []
+        self._today = qbackup.today_str()
+        self._selected_dates = {self._today}
+        self._date_rows: list[dict] = []
+        self._date_scan = 0
+        self._date_scan_stop: threading.Event | None = None
 
         root = QVBoxLayout(self)
         # 页签容器不叠加留白，内容页统一提供四边 16。
@@ -203,6 +210,10 @@ class QuarkBackupPage(BasePage):
         root.addLayout(self._build_body(), 1)
 
         self.reload()
+        self._date_timer = QTimer(self)
+        self._date_timer.setInterval(60000)
+        self._date_timer.timeout.connect(self._roll_today)
+        self._date_timer.start()
 
     # ==================== 图标（主题切换后重生成） ====================
 
@@ -238,9 +249,23 @@ class QuarkBackupPage(BasePage):
         outer.setContentsMargins(12, 10, 12, 10)
         outer.setSpacing(8)
 
-        # 第一行：操作按钮靠左，上传并发靠右
         top = QHBoxLayout()
         top.setSpacing(8)
+        lanes_label = QLabel("上传并发")
+        lanes_label.setProperty("role", "caption")
+        top.addWidget(lanes_label, 0, Qt.AlignVCenter)
+        self.lanes_combo = QComboBox()
+        for lanes in qconfig.UPLOAD_LANES:
+            self.lanes_combo.addItem(f"{lanes} 路", lanes)
+        index = self.lanes_combo.findData(qconfig.load_upload_lanes())
+        self.lanes_combo.setCurrentIndex(max(0, index))
+        self.lanes_combo.setFixedWidth(90)
+        self.lanes_combo.setToolTip(
+            "夸克 / 百度的分片上传路数，2-4 路；移动云盘顺序上传，115 单次直传。\n"
+            "带宽低时建议选 2 路；修改后在下一次备份生效。")
+        self.lanes_combo.currentIndexChanged.connect(self._save_lanes)
+        top.addWidget(self.lanes_combo, 0, Qt.AlignVCenter)
+        top.addStretch(1)
 
         self.run_btn = QPushButton("立即备份")
         self.run_btn.setProperty("variant", "primary")
@@ -264,31 +289,168 @@ class QuarkBackupPage(BasePage):
         self._register_icon(self.add_btn, "plus")
         top.addWidget(self.add_btn)
 
-        top.addStretch(1)
-        lanes_label = QLabel("上传并发")
-        lanes_label.setProperty("role", "caption")
-        top.addWidget(lanes_label, 0, Qt.AlignVCenter)
-        self.lanes_combo = QComboBox()
-        for lanes in qconfig.UPLOAD_LANES:
-            self.lanes_combo.addItem(f"{lanes} 路", lanes)
-        index = self.lanes_combo.findData(qconfig.load_upload_lanes())
-        self.lanes_combo.setCurrentIndex(max(0, index))
-        self.lanes_combo.setFixedWidth(90)
-        self.lanes_combo.setToolTip(
-            "夸克 / 百度的分片上传路数，2-4 路。\n"
-            "移动云盘不走这里：它的 EOS 要求分片按序号顺序上传，乱序会直接报\n"
-            "InvalidPartOrder，所以固定为顺序上传；115 为单次直传，同样不受影响。\n"
-            "云服务器出网带宽低于 2 Mbps 时建议选 2 路，避免单片超时。\n"
-            "修改后在下一次备份生效，断点续传与百度节点回退保持有效。")
-        self.lanes_combo.currentIndexChanged.connect(self._save_lanes)
-        top.addWidget(self.lanes_combo, 0, Qt.AlignVCenter)
+        # 主操作固定最右，窄窗口下日期筛选独占下一组。
+        top.removeWidget(self.run_btn)
+        top.addWidget(self.run_btn)
         outer.addLayout(top)
+        outer.addWidget(self._build_date_filter())
 
         self.transfer_progress = NetdiskProgress()
         self.progress = self.transfer_progress.total_bar
         self.progress_label = self.transfer_progress.status
         outer.addWidget(self.transfer_progress)
         return bar
+
+    def _build_date_filter(self) -> QWidget:
+        host = QWidget()
+        layout = QVBoxLayout(host)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        row = QHBoxLayout()
+        row.setSpacing(6)
+        self.date_filter_cb = QCheckBox("仅上传勾选日期")
+        self.date_filter_cb.setChecked(True)
+        self.date_filter_cb.setToolTip("默认只选今天；关闭后上传全部日期，包含无日期文件")
+        self.date_filter_cb.toggled.connect(self._sync_date_controls)
+        row.addWidget(self.date_filter_cb)
+        self.date_search = QLineEdit()
+        self.date_search.setPlaceholderText("筛选日期")
+        self.date_search.setMaximumWidth(140)
+        self.date_search.setClearButtonEnabled(True)
+        self.date_search.setToolTip("只过滤显示，不改变勾选的上传日期")
+        self.date_search.textChanged.connect(self._filter_date_rows)
+        row.addWidget(self.date_search)
+        self.date_count = QLabel()
+        self.date_count.setProperty("role", "caption")
+        row.addWidget(self.date_count, 1)
+        self._date_buttons = []
+        for name, tip, callback in (
+                ("calendar", "只勾选今天", self._select_today),
+                ("select_all", "勾选全部已识别日期（不含无日期文件）", self._select_all_dates),
+                ("broom", "清除日期勾选（空选不会上传）", self._clear_dates),
+                ("refresh", "重新扫描已启用备份目录中的日期", self._refresh_dates)):
+            button = icon_button("", tip, on_click=lambda _=False, fn=callback: fn())
+            self._register_icon(button, name)
+            self._date_buttons.append(button)
+            row.addWidget(button)
+        layout.addLayout(row)
+        self.date_list = QListWidget()
+        self.date_list.setFlow(QListView.LeftToRight)
+        self.date_list.setWrapping(True)
+        self.date_list.setResizeMode(QListView.Adjust)
+        self.date_list.setMovement(QListView.Static)
+        self.date_list.setSelectionMode(QAbstractItemView.NoSelection)
+        self.date_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.date_list.setSpacing(4)
+        self.date_list.setFixedHeight(76)
+        self.date_list.setToolTip("最近的日期文件夹优先；无日期文件夹时识别文件名，不使用修改时间")
+        self.date_list.itemChanged.connect(self._date_item_changed)
+        layout.addWidget(self.date_list)
+        self._render_dates()
+        return host
+
+    def _render_dates(self):
+        counts = {r["date"]: r["files"] for r in self._date_rows}
+        for day in self._selected_dates | {self._today}:
+            counts.setdefault(day, 0)
+        self.date_list.blockSignals(True)
+        self.date_list.clear()
+        for day in sorted(counts, reverse=True):
+            label = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+            item = QListWidgetItem(f"{label}{' 今天' if day == self._today else ''} · {counts[day]} 个")
+            item.setData(Qt.UserRole, day)
+            item.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if day in self._selected_dates else Qt.Unchecked)
+            item.setSizeHint(QSize(212, 24))
+            item.setToolTip(f"{label}：{counts[day]} 个候选文件；实际上传仍按增量和大小限制判断")
+            self.date_list.addItem(item)
+        self.date_list.blockSignals(False)
+        self._filter_date_rows()
+        self._sync_date_controls()
+
+    def _date_item_changed(self, item):
+        day = item.data(Qt.UserRole)
+        if item.checkState() == Qt.Checked:
+            self._selected_dates.add(day)
+        else:
+            self._selected_dates.discard(day)
+        self._sync_date_controls()
+
+    def _filter_date_rows(self, _text=""):
+        query = self.date_search.text().strip().replace("-", "")
+        for index in range(self.date_list.count()):
+            item = self.date_list.item(index)
+            item.setHidden(query not in item.data(Qt.UserRole))
+
+    def _sync_date_controls(self, _checked=None):
+        filtering = self.date_filter_cb.isChecked()
+        enabled = filtering and not self._running
+        self.date_filter_cb.setEnabled(not self._running)
+        self.date_search.setEnabled(enabled)
+        self.date_list.setEnabled(enabled)
+        for button in self._date_buttons:
+            button.setEnabled(enabled)
+        self.date_count.setText(f"已选 {len(self._selected_dates)} 天" if filtering else "全部日期 · 含无日期文件")
+
+    def _select_today(self):
+        self._today = qbackup.today_str()
+        self._selected_dates = {self._today}
+        self.date_search.clear()
+        self._render_dates()
+
+    def _select_all_dates(self):
+        self._selected_dates = {self.date_list.item(i).data(Qt.UserRole)
+                                for i in range(self.date_list.count())}
+        self._render_dates()
+
+    def _clear_dates(self):
+        self._selected_dates.clear()
+        self._render_dates()
+
+    def _refresh_dates(self):
+        if self._date_scan_stop is not None:
+            self._date_scan_stop.set()
+        self._date_scan += 1
+        generation = self._date_scan
+        stop = self._date_scan_stop = threading.Event()
+        mappings = [replace(m) for m in self._mappings]
+        self.date_count.setText("正在扫描日期…")
+
+        def done(rows, err):
+            if self._disposed or generation != self._date_scan:
+                return
+            if err:
+                self.date_count.setText("日期扫描失败，请刷新")
+                self.date_count.setToolTip("请检查本地目录和访问权限；不会扩大上传范围")
+                return
+            self._date_rows = rows or []
+            self.date_count.setToolTip("")
+            self._render_dates()
+
+        run_bg(lambda: qbackup.available_dates(mappings, stop_event=stop), done)
+
+    def _roll_today(self):
+        today = qbackup.today_str()
+        if self._running or today == self._today:
+            return
+        if self._selected_dates == {self._today}:
+            self._selected_dates = {today}
+        self._today = today
+        self._render_dates()
+        self._refresh_dates()
+
+    def on_show(self):
+        self._roll_today()
+
+    def has_active_tasks(self):
+        return self._running
+
+    def on_unload(self):
+        self._disposed = True
+        self._date_scan += 1
+        if self._date_scan_stop is not None:
+            self._date_scan_stop.set()
+        super().on_unload()
 
     def _save_lanes(self, _index: int = 0):
         qconfig.save_upload_lanes(self.lanes_combo.currentData())
@@ -319,7 +481,7 @@ class QuarkBackupPage(BasePage):
         return body
 
     def _build_log_card(self) -> ToolSectionCard:
-        card = ToolSectionCard("本次运行日志", "定时任务日志写入 config/quark_backup_task.log")
+        card = ToolSectionCard("本次运行日志", "运行记录同时写入 config/quark_backup_task.log")
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(2000)
@@ -336,6 +498,7 @@ class QuarkBackupPage(BasePage):
     def reload(self):
         self._mappings = qconfig.load_mappings()
         self._render_list()
+        self._refresh_dates()
 
     def _render_list(self):
         while self.list_layout.count():
@@ -515,11 +678,24 @@ class QuarkBackupPage(BasePage):
             self.app.toast("没有启用的备份目录，请先新增或启用一条映射", "info")
             return
 
+        self._roll_today()
+        all_dates = not self.date_filter_cb.isChecked()
+        selected_dates = None if all_dates else sorted(self._selected_dates)
+        try:
+            qbackup.normalize_selected_dates(selected_dates, all_dates=all_dates)
+        except ValueError as exc:
+            self.app.toast(str(exc), "info")
+            return
+        # 冻结本批映射与日期；后台运行期间界面变化不能扩大本次上传范围。
+        items = [replace(m) for m in items]
         self._running = True
         self._stop_event = threading.Event()
         self.run_btn.setEnabled(False)
         self.add_btn.setEnabled(False)
         self.stop_btn.setEnabled(True)
+        self.list_host.setEnabled(False)
+        self.lanes_combo.setEnabled(False)
+        self._sync_date_controls()
         self.transfer_progress.reset()
         self._append_log(f"开始备份：{len(items)} 组映射")
         started = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -529,13 +705,17 @@ class QuarkBackupPage(BasePage):
                 items,
                 progress=lambda payload: post_to_main(self._on_progress, payload),
                 log=lambda message: post_to_main(self._append_log, message),
-                stop_event=self._stop_event)
+                stop_event=self._stop_event, selected_dates=selected_dates,
+                all_dates=all_dates)
 
         def done(results, err):
             self._running = False
             self.run_btn.setEnabled(True)
             self.add_btn.setEnabled(True)
             self.stop_btn.setEnabled(False)
+            self.list_host.setEnabled(True)
+            self.lanes_combo.setEnabled(True)
+            self._sync_date_controls()
             if err:
                 self.transfer_progress.finish("备份失败，请查看本次运行日志后重试")
                 self._append_log(f"备份异常终止：{err}")
@@ -550,7 +730,8 @@ class QuarkBackupPage(BasePage):
             outcome = "已取消" if stopped else "备份失败" if failed else "已完成"
             self.transfer_progress.finish(
                 f"{outcome}：上传 {uploaded} · 跳过 {skipped}"
-                f" · 失败 {sum(r.failed for r in results)} · {qbackup.human_size(total_bytes)}"
+                f" · 失败 {sum(r.failed for r in results)}"
+                f" · 未执行 {sum(r.not_run for r in results)} · {qbackup.human_size(total_bytes)}"
                 + (f" · {len(failed)} 组失败" if failed else ""))
             for result in results:
                 self._remember_result(result, started)
@@ -580,7 +761,10 @@ class QuarkBackupPage(BasePage):
                 continue
             mapping.last_run = started
             mapping.last_result = f"上传 {result.uploaded} · 跳过 {result.skipped}" + (
-                f" · 失败 {result.failed}" if result.failed else "")
+                f" · 失败 {result.failed}" if result.failed else "") + (
+                f" · 未执行 {result.not_run}" if result.not_run else "")
+            if not result.ok and not result.failed:
+                mapping.last_result += f" · {result.message}"
             if result.share_url:
                 mapping.last_share_url = result.share_url
             qconfig.update_mapping(mapping)
@@ -636,5 +820,6 @@ class QuarkBackupPage(BasePage):
     def _append_log(self, message: str):
         if not message:
             return
+        safe = qbackup.append_run_log(message)
         stamp = datetime.now().strftime("%H:%M:%S")
-        self.log_view.appendPlainText(f"{stamp}  {message}")
+        self.log_view.appendPlainText(f"{stamp}  {safe}")
