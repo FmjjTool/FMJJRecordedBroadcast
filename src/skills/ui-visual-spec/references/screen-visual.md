@@ -382,7 +382,7 @@ Qt 内建的文本上下文菜单是英文（`&Copy` / `Select All`）且无图�
 5. 同一页面同类操作只用一种动词：「抓取」就不要在另一处写「获取」。
 6. **带菜单的按钮保持中性外观**：`setMenu()` 的按钮展开/按下不得变成主操作蓝（`palette(highlight)` 底 + 白字），否则用户会误认成主操作。用 `menuButton` 属性单独压成 `midlight` 底 + `link` 字。
 7. **菜单箭头只留一个**：Qt 会为 `setMenu()` 自动画 menu-indicator，不要再给按钮 `setIcon(chevron)`，否则出现双箭头（样张实测）。
-8. **勾选框不要只给未选态上样式**：只写 `QCheckBox::indicator:unchecked` 时，选中态会落回原生绘制，同一列出现「白底灰框」与「原生勾号」两种观感。主程序统一由 `theme._CheckProxyStyle`（`QProxyStyle` 接管 `PE_IndicatorCheckBox` / `PE_IndicatorItemViewItemCheck`）自绘：未选 `base` 底 + 1px `mid` 边框 + 圆角 3，选中 `highlight` 实心 + `highlighted-text` 勾；QSS 只保留 `::indicator` 尺寸（16×16），**不再写 background/border**。若某处改用 delegate 自绘，绘制前必须 `opt.features &= ~QStyleOptionViewItem.HasCheckIndicator`，否则原生勾选标记会和自绘框叠成双层。
+8. **勾选框、下拉等使用原生内置控件**：按 [原生控件强制规则](native-controls.md) 使用 Qt 标准组件和默认交互，表格通过 `CheckStateRole` 与默认 delegate 处理；不在外层叠透明点击块，不在原生切换后手动反转，不新增自绘替身。主题只通过统一 QPalette 与官方 QSS 作用于同一个控件，选中与未选中保持一致，不能只给一种状态覆盖样式。现有 `theme._CheckProxyStyle` 属于历史共享实现，不再要求新代码复制；全局替换仍须独立核对核心模块与当次授权。
 9. **数字框覆盖 subcontrol 必须补箭头图**：一旦写了 `QSpinBox::up-button/down-button`，原生箭头就不再绘制。必须同时给 `::up-arrow` / `::down-arrow` 的 `image`，右侧 `padding` 留 22px，按钮 `width: 20px`、贴右边缘上下各占一半（样张实测：不补 image 时箭头完全消失）。
 
 ### 5.5 超出可视范围时怎么摆

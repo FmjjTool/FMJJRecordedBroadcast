@@ -93,7 +93,7 @@
 1. 同一页同类表格列宽策略一致；不为个别数据临时调宽。
 2. 不允许横向滚动条成为常态：列总宽超出时先砍非关键列或合并展示。
 3. 表头文案 2–6 字，单位写进表头（`点赞数` 而不是 `点赞数量（个）`）。
-4. 勾选列必须统一自绘：主程序用 `theme._CheckProxyStyle`（`QProxyStyle` 接管 `PE_IndicatorCheckBox` / `PE_IndicatorItemViewItemCheck`）——未选 `base` 底 + 1px `mid` 圆角 3，选中 `highlight` 实心 + `highlighted-text` 勾；QSS 只保留 `::indicator` 尺寸。不要只写 `::indicator:unchecked`（选中态会落回原生，一列两种观感）。若改用 delegate 自绘，必须 `opt.features &= ~QStyleOptionViewItem.HasCheckIndicator`，否则原生方框与自绘框叠成双层（样张实测）。
+4. 勾选列按 [原生内置控件](native-controls.md) 使用 Qt 原生 `CheckStateRole` / `ItemIsUserCheckable` 与默认 delegate，绘制和点击判定同源；业务只接收最终状态，不在单元格 `clicked` 后再次反转。禁止外嵌复选框、透明点击层或新增自绘替身；选中与未选中保持同一套主题，不单独覆盖某一态。现有共享代理绘制为历史实现，不因此授权改动全局主题或受保护模块。
 
 ### 2.2 排序与分页
 
@@ -223,7 +223,7 @@
 | 目录 / 文件 | 只读输入框 + 「浏览」按钮；输入框显示末尾路径，tooltip 全文 |
 | 数值 | `QSpinBox` / `QDoubleSpinBox`，带范围与后缀单位；不用 `QLineEdit` 收数字 |
 | 枚举（≤12 项） | 下拉，规则见[屏幕视觉](screen-visual.md)第 5.6 节 |
-| 布尔 | `QCheckBox`；开关型功能勾选后 toast「已开启 XXX」（`common.bind_checkbox_toasts`） |
+| 布尔 | 原生 `QCheckBox`，不新增自绘开关替身；开关型功能勾选后 toast「已开启 XXX」（`common.bind_checkbox_toasts`） |
 | 多行文本 | `QPlainTextEdit`，给最小高度，不自动撑高 |
 | 日期时间 | 统一用现成控件（`calendar.py` / `time_wheel.py`），不自造 |
 
