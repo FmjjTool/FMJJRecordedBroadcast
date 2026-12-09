@@ -700,7 +700,6 @@ class LivestreamSummaryPage(BasePage):
         if self.mode_combo.currentData() != "ai":
             return
         if ls_config.has_api_key():
-            self.api_key_edit.clear()
             self.api_key_edit.setPlaceholderText("已保存；留空表示不修改")
             self.key_status.setText("API Key：已保存（本机加密，与登录态存储隔离）")
         elif is_local_base_url(self.base_url_edit.text()):
@@ -734,17 +733,28 @@ class LivestreamSummaryPage(BasePage):
         except ValueError as error:
             self.app.toast(str(error), "warning")
             return False
-        if settings.mode == "ai":
-            typed_key = self.api_key_edit.text().strip()
+        typed_key = self.api_key_edit.text().strip() if settings.mode == "ai" else ""
+        if typed_key:
+            try:
+                ls_config.save_api_key(typed_key)
+            except (OSError, ls_config.EncryptionError):
+                message = "设置保存失败：加密或写入不可用，请检查后重试"
+                self._append_log(message)
+                self.app.toast(message, "error")
+                return False
+        try:
+            ls_config.save_settings(settings)
+        except Exception:
+            # Key and ordinary settings are separate stores. Do not roll back a
+            # successfully saved key, or discard the user's input on partial failure.
+            message = "设置保存失败：普通设置未确认保存，请检查后重试"
             if typed_key:
-                try:
-                    ls_config.save_api_key(typed_key)
-                except (OSError, ls_config.EncryptionError):
-                    self.app.toast(
-                        "设置保存失败：加密或写入不可用，请检查后重试", "error")
-                    return False
-                self.api_key_edit.clear()
-        ls_config.save_settings(settings)
+                message += "；API Key 已保存，输入仍保留"
+            self._append_log(message)
+            self.app.toast(message, "error")
+            return False
+        if typed_key:
+            self.api_key_edit.clear()
         self._refresh_key_status()
         if not quiet:
             self.app.toast("直播总结设置已保存", "success")

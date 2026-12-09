@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import time
 from contextlib import contextmanager
@@ -58,16 +59,24 @@ def _load_requests():
 
 
 def _endpoint(base_url: str, api_format: str | None = None) -> tuple[str, str]:
-    base = (base_url or "").strip().rstrip("/")
+    raw = str(base_url or "")
+    if any(ord(char) < 32 or ord(char) == 127 for char in raw) or "\\" in raw:
+        raise ChatError("模型接口地址包含无效字符")
+    base = raw.strip().rstrip("/")
     if not base:
         raise ChatError("还没有填写模型接口地址")
     try:
         parsed = urlparse(base)
         hostname = parsed.hostname
-    except ValueError as exc:
-        raise ChatError("模型接口地址必须是有效的 HTTP 或 HTTPS 地址") from exc
-    if parsed.scheme.lower() not in {"http", "https"} or not hostname:
+        port = parsed.port  # Access validates non-numeric and out-of-range ports.
+    except ValueError:
+        raise ChatError("模型接口地址必须是有效的 HTTP 或 HTTPS 地址") from None
+    if (parsed.scheme.lower() not in {"http", "https"} or not hostname
+            or any(char.isspace() for char in base) or port == 0):
         raise ChatError("模型接口地址必须是有效的 HTTP 或 HTTPS 地址")
+    if (parsed.username is not None or parsed.password is not None
+            or parsed.query or parsed.fragment or "?" in base or "#" in base):
+        raise ChatError("接口地址不能包含用户名、密码、查询参数或片段")
     selected = str(api_format or "").strip().lower()
     if not selected:
         # Keep direct ChatClient callers compatible with saved full endpoint URLs.
@@ -91,6 +100,10 @@ def _endpoint(base_url: str, api_format: str | None = None) -> tuple[str, str]:
     if selected == API_FORMAT_ANTHROPIC_MESSAGES:
         suffix = "/messages" if base.lower().endswith("/v1") else "/v1/messages"
         return base + suffix, selected
+    # Only a bare origin gets the conventional /v1 default. Explicit operation
+    # URLs (including unversioned ones) and custom gateway prefixes stay intact.
+    if not parsed.path or parsed.path == "/":
+        base += "/v1"
     suffix = ("/responses" if selected == API_FORMAT_RESPONSES
               else "/chat/completions")
     return base + suffix, selected
@@ -194,7 +207,10 @@ def list_models(base_url: str, api_key: str,
             raise ChatError("获取模型列表时网络请求失败") from exc
         finally:
             if response is not None:
-                response.close()
+                try:
+                    response.close()
+                except Exception:
+                    raise ChatError("模型列表响应关闭失败，请检查连接后重试") from None
         page = payload["data"]
         for item_index, item in enumerate(page):
             if not isinstance(item, dict):
@@ -340,6 +356,12 @@ def _anthropic_content(payload: dict) -> str:
     return _clean_text("".join(text_parts))
 
 
+def _uses_reasoning_parameters(model: str) -> bool:
+    """Recognize known OpenAI reasoning families, not arbitrary provider models."""
+    name = str(model or "").strip().lower().rsplit("/", 1)[-1]
+    return bool(re.match(r"^(?:o[134](?:-|$)|gpt-5(?:[.-]|$))", name))
+
+
 class ChatClient:
     def __init__(self, base_url: str, api_key: str, model: str,
                  timeout: int = CHAT_TIMEOUT, allow_empty_key: bool = False,
@@ -364,14 +386,16 @@ class ChatClient:
              on_wait: Callable[[str], None] | None = None) -> str:
         self._validate()
         url, api_mode = _endpoint(self.base_url, self.api_format)
-        if api_mode == "responses":
+        reasoning = _uses_reasoning_parameters(self.model)
+        if api_mode == API_FORMAT_RESPONSES:
             body = {
                 "model": self.model,
                 "instructions": system,
                 "input": user,
-                "temperature": temperature,
                 "max_output_tokens": max_tokens,
             }
+            if not reasoning:
+                body["temperature"] = temperature
         elif api_mode == API_FORMAT_ANTHROPIC_MESSAGES:
             body = {
                 "model": self.model,
@@ -386,9 +410,12 @@ class ChatClient:
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
                 ],
-                "temperature": temperature,
-                "max_tokens": max_tokens,
             }
+            if reasoning:
+                body["max_completion_tokens"] = max_tokens
+            else:
+                body["temperature"] = temperature
+                body["max_tokens"] = max_tokens
         headers = {"Content-Type": "application/json"}
         if api_mode == API_FORMAT_ANTHROPIC_MESSAGES:
             if self.api_key:
@@ -461,5 +488,8 @@ class ChatClient:
             time.sleep(0.2)
 
     def test_connection(self, cancel: threading.Event | None = None) -> str:
+        # Reasoning tokens share the output budget; eight tokens can be used
+        # up before any visible text, falsely reporting a working API as broken.
+        budget = 4096 if _uses_reasoning_parameters(self.model) else 256
         return self.chat("你是连通性测试助手。", "只回复 OK", temperature=0,
-                         max_tokens=8, cancel=cancel)
+                         max_tokens=budget, cancel=cancel)

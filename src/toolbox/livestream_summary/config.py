@@ -96,7 +96,17 @@ def save_settings(settings: Settings) -> None:
     cfg[CFG_OUTPUT_DIR] = settings.output_dir.strip()
     cfg[CFG_MODE] = settings.mode if settings.mode in MODES else "ai"
     cfg[CFG_LOCAL] = local
-    save_convert_config(cfg)
+    # The shared legacy writer may swallow I/O errors. Confirm only this
+    # feature's keys without changing shared/core configuration behavior.
+    keys = (CFG_BASE_URL, CFG_API_FORMAT, CFG_MODEL, CFG_CHUNK_CHARS,
+            CFG_OUTPUT_DIR, CFG_MODE, CFG_LOCAL)
+    try:
+        save_convert_config(cfg)
+        persisted = load_convert_config()
+        if any(persisted.get(key) != cfg[key] for key in keys):
+            raise ValueError("Settings not persisted")
+    except Exception:
+        raise StorageError("普通设置未确认保存，请检查存储后重试") from None
 
 
 # ==================== API Key（本机加密，独立于 Cookie） ====================
