@@ -327,6 +327,8 @@ def run_preflight(client: ChatClient, *, progress=None, cancel=None,
                 catalog = load_catalog(load_rules().root)
                 if catalog.select(reply):
                     raise PreflightError("参考选片未按虚构材料返回空数组，请检查模型指令遵循能力后重试")
+            if current == "final" and not has_facts(reply):
+                raise PreflightError("终稿未保留三个合成测试事实，请检查模型能力后重试")
             return reply
 
     def pipeline_progress(stage, _percent, _message):

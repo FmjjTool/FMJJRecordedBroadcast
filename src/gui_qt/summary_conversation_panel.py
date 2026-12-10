@@ -188,9 +188,14 @@ class SummaryConversationPanel(QWidget):
         self.next_btn.setEnabled(browsing and self._page < self._pages)
         self.last_btn.setEnabled(browsing and self._page < self._pages)
         self.question_edit.setReadOnly(self._sending)
+        ready = False
+        if self._conversation and not self._sending and not self._external_busy:
+            try:
+                ready = bool(self._ready_provider())
+            except Exception:
+                ready = False
         self.send_btn.setEnabled(bool(
-            self._conversation and self.question_edit.toPlainText().strip()
-            and not self._sending and not self._external_busy
+            ready and self.question_edit.toPlainText().strip()
             and not self._reading and not self._listing))
         self.stop_btn.setEnabled(self._sending and self._cancel is not None and not self._cancel.is_set())
 
@@ -349,7 +354,7 @@ class SummaryConversationPanel(QWidget):
         def work():
             return conversations.continue_conversation(
                 identifier, question, settings, expected_revision=revision,
-                progress=progress, cancel=cancel)
+                progress=progress, cancel=cancel, preflight=self._preflight)
 
         def done(result, error):
             self._sending = False

@@ -1169,29 +1169,23 @@ class LivestreamSummaryPage(BasePage):
             self._append_log(f"本次来源：{rel}")
 
         def work():
+            # Capture before source reading, so a later re-preflight cannot revive
+            # this task after its original grant has been revoked.
+            check = self._preflight.guard(settings) if settings.mode != "rule" else None
             original = transcript_sources.read_group(group, cancel=cancel)
             text = original.text
-            folder = group.date or ""
-            if settings.mode == "rule":
-                result = pipeline.run_rule(text, source.name, folder=folder)
-            else:
-                with client_session(settings, cancel=cancel,
-                                    progress=lambda percent, message: post_to_main(
-                                        self._on_progress, "load", None, message, task_id)) as client:
-                    extra = ({"max_tokens": settings.local["max_tokens"]}
-                             if settings.mode == "local" else {})
-                    result = pipeline.run(
-                        text, source.name, client,
-                        progress=lambda stage, percent, message: post_to_main(
-                            self._on_progress, stage, percent, message, task_id),
-                        cancel=cancel, folder=folder, **extra)
+            result = self._preflight.summarize(
+                text, source.name, settings, cancel=cancel, folder=group.date or "",
+                check_guard=check,
+                progress=lambda stage, percent, message: post_to_main(
+                    self._on_progress, stage, percent, message, task_id))
             result.stats.update(original.stats)
             post_to_main(self._on_progress, "save", None, "保存历史会话与总结", task_id)
             try:
                 saved = conversations.save_summary(
-                    result, source, text, settings, cancel=cancel)
+                    result, source, text, settings, cancel=cancel, check_guard=check)
                 return result, saved, ""
-            except CancelledError:
+            except (CancelledError, pipeline.PreflightError):
                 raise
             except Exception as error:
                 return result, None, str(error)

@@ -1,4 +1,4 @@
-"""One client lifetime per summary/test, shared by desktop and WebUI."""
+"""Client lifetimes and owner-scoped model preflight grants, without Qt state."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import secrets
 import threading
 
 from . import config
-from .client import ChatClient, is_local_base_url, list_models
+from .client import CancelledError, ChatClient, is_local_base_url, list_models
 
 
 @contextmanager
@@ -33,6 +33,83 @@ def client_session(settings: config.Settings, cancel=None, progress=None):
     yield ChatClient(settings.base_url, api_key, settings.model,
                      allow_empty_key=allow_empty,
                      api_format=settings.api_format)
+
+
+class _GuardedCancel:
+    """Use existing retry/stream/native cancellation checks for revocation too.
+
+    is_set returns a boolean rather than raising into a native monitor thread.
+    The calling thread translates revocation back to its precise gate error.
+    """
+
+    def __init__(self, guard, cancel):
+        self._guard = guard
+        self._cancel = cancel
+
+    def check(self):
+        if self._cancel is not None and self._cancel.is_set():
+            raise CancelledError("已停止")
+        self._guard()
+
+    def is_set(self):
+        from .pipeline import PreflightError
+        try:
+            self.check()
+        except (CancelledError, PreflightError):
+            return True
+        return False
+
+
+class _GuardedClient:
+    """Bind each request, internal retry and streamed response to one grant."""
+
+    def __init__(self, client, guard):
+        self._client = client
+        self._guard = guard
+
+    @property
+    def requests_made(self):
+        return self._client.requests_made
+
+    def _call(self, method, *args, **kwargs):
+        cancel = _GuardedCancel(self._guard, kwargs.get("cancel"))
+        cancel.check()
+        kwargs["cancel"] = cancel
+        try:
+            result = method(*args, **kwargs)
+        except CancelledError:
+            cancel.check()
+            raise
+        cancel.check()
+        return result
+
+    def chat(self, *args, **kwargs):
+        return self._call(self._client.chat, *args, **kwargs)
+
+    def test_connection(self, *args, **kwargs):
+        return self._call(self._client.test_connection, *args, **kwargs)
+
+
+@contextmanager
+def _guarded_session(settings, guard, *, cancel=None, progress=None):
+    flag = _GuardedCancel(guard, cancel)
+    flag.check()
+
+    def loading(percent, message):
+        flag.check()
+        if progress:
+            progress(percent, message)
+        flag.check()
+
+    try:
+        with client_session(settings, cancel=flag, progress=loading) as remote:
+            flag.check()
+            yield _GuardedClient(remote, guard)
+        # Do not publish a reply or test success before backend cleanup finishes.
+        flag.check()
+    except CancelledError:
+        flag.check()
+        raise
 
 
 class PreflightGate:
@@ -84,9 +161,47 @@ class PreflightGate:
         if not self.is_ready(settings):
             raise PreflightError("当前模型配置尚未通过逐层预检，请先完成测试消息预检")
 
+    def _snapshot_guard(self, settings, fingerprint, generation):
+        from .pipeline import PreflightError
+
+        def check():
+            with self._lock:
+                if generation != self._generation:
+                    raise PreflightError("预检已失效，请重新完成测试消息预检")
+                try:
+                    current = self._snapshot(settings)
+                except Exception:
+                    current = None
+                if (current is None or fingerprint is None
+                        or not hmac.compare_digest(current, fingerprint)):
+                    self.invalidate()
+                    raise PreflightError("模型配置已变化，请重新完成测试消息预检")
+
+        return check
+
+    def guard(self, settings):
+        """Capture one grant generation; re-preflight cannot revive old work."""
+        with self._lock:
+            self.require(settings)
+            check = self._snapshot_guard(settings, self._fingerprint, self._generation)
+        check()
+        return check
+
+    @contextmanager
+    def model_session(self, settings, *, cancel=None, progress=None, check_guard=None):
+        """Guard model loading, every request and final backend cleanup."""
+        grant_check = self.guard(settings)
+
+        def check():
+            grant_check()
+            if check_guard is not None:
+                check_guard()
+
+        with _guarded_session(settings, check, cancel=cancel, progress=progress) as remote:
+            yield remote
+
     def run(self, settings, *, progress=None, cancel=None):
         from . import pipeline
-        from .client import CancelledError
 
         with self._lock:
             if self._probing:
@@ -99,26 +214,21 @@ class PreflightGate:
             fingerprint = self._snapshot(settings)
             if fingerprint is None:
                 raise pipeline.PreflightError("本地规则模式无需模型预检")
+            check = self._snapshot_guard(settings, fingerprint, generation)
 
             def loading(_percent, _message):
-                pipeline._check_cancel(cancel)
                 if progress:
                     progress(pipeline.PreflightEvent(
                         "connection", "模型连接", "running", "正在准备所选模型连接"))
 
-            with client_session(settings, cancel=cancel, progress=loading) as remote:
-                # Check again after opening a backend, before any model request.
-                if self._snapshot(settings) != fingerprint:
-                    raise pipeline.PreflightError("模型配置在测试期间变化，请重新预检")
+            with _guarded_session(settings, check, cancel=cancel, progress=loading) as remote:
                 extra = ({"max_tokens": settings.local["max_tokens"]}
                          if settings.mode == "local" else {})
                 result = pipeline.run_preflight(remote, progress=progress,
                                                 cancel=cancel, **extra)
-            # Cleanup failures and late cancellation must never publish a grant.
             pipeline._check_cancel(cancel)
             with self._lock:
-                if generation != self._generation or self._snapshot(settings) != fingerprint:
-                    raise pipeline.PreflightError("模型配置在测试期间变化，请重新预检")
+                check()
                 self._fingerprint = fingerprint
             return result
         except (CancelledError, pipeline.PreflightError):
@@ -132,21 +242,24 @@ class PreflightGate:
                 self._probing = False
 
     def summarize(self, text, filename, settings, *, progress=None, cancel=None,
-                  folder=""):
+                  folder="", check_guard=None):
         """Guard the actual model execution, even when called without a page."""
         from . import pipeline
         pipeline._check_cancel(cancel)
         if settings.mode == "rule":
             return pipeline.run_rule(text, filename, folder=folder)
-        self.require(settings)
-        with client_session(settings, cancel=cancel, progress=(
-                lambda percent, message: progress("load", None, message)
-                if progress else None)) as remote:
-            self.require(settings)
+
+        def loading(_percent, message):
+            if progress:
+                progress("load", None, message)
+
+        with self.model_session(settings, cancel=cancel, progress=loading,
+                                check_guard=check_guard) as remote:
             extra = ({"max_tokens": settings.local["max_tokens"]}
                      if settings.mode == "local" else {})
-            return pipeline.run(text, filename, remote, progress=progress,
-                                cancel=cancel, folder=folder, **extra)
+            result = pipeline.run(text, filename, remote, progress=progress,
+                                  cancel=cancel, folder=folder, **extra)
+        return result
 
 
 def fetch_models(base_url: str, api_format: str, api_key: str = "", cancel=None) -> dict:

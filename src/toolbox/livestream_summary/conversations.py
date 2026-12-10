@@ -15,7 +15,6 @@ from pathlib import Path
 
 from .client import CancelledError
 from .conversation_store import ConversationStore, RevisionConflict, StoreError
-from .session import client_session
 from .pipeline import PreflightError
 
 
@@ -113,14 +112,19 @@ def export_text(text, path):
                 pass
 
 
-def save_summary(result, source, text, settings, output_dir="", cancel=None):
+def save_summary(result, source, text, settings, output_dir="", cancel=None, *, check_guard=None):
     """Create a new independent conversation for each successful summary.
 
     source accepts Path or str, text is the original full transcript. A durable
     save precedes the optional TXT export. Returned DTO never includes context,
     credentials, settings, source directories or local output directories.
     """
-    _check_cancel(cancel)
+    def check():
+        _check_cancel(cancel)
+        if check_guard is not None:
+            check_guard()
+
+    check()
     summary, transcript = str(result.text or ""), str(text or "")
     if not summary.strip() or not transcript.strip():
         raise ConversationError("总结或转录内容为空，未创建会话")
@@ -136,10 +140,10 @@ def save_summary(result, source, text, settings, output_dir="", cancel=None):
     context.setdefault("system", "依据本场完整转录和已保存的总结回答问题，不编造未提及的事实。")
     store = _store()
     try:
-        _check_cancel(cancel)
+        check()
         detail = store.create(title=title, source_name=source_name, transcript=transcript,
                               summary=summary, mode=str(getattr(settings, "mode", getattr(result, "mode", "ai"))),
-                              context=context, check_cancel=lambda: _check_cancel(cancel))
+                              context=context, check_cancel=check)
     except (StoreError, OSError, TypeError, ValueError):
         raise ConversationError("历史会话保存失败，请保留当前正文后重试") from None
     # Once committed, do not turn a late cancellation/export error into a failed
@@ -181,13 +185,20 @@ def continue_conversation(conversation_id, question, settings, expected_revision
         raise ConversationError("继续聊天需要模型，请选择模型接口或本地模型")
     if preflight is None:
         raise PreflightError("当前模型配置尚未通过逐层预检，请先完成测试消息预检")
-    preflight.require(settings)
-    _check_cancel(cancel)
+    grant_check = preflight.guard(settings)
+
+    def operation_guard():
+        _check_cancel(cancel)
+        grant_check()
+
+    operation_guard()
     progress = progress or (lambda _stage, _percent, _message: None)
     store = _store()
     try:
         with store.conversation_lock(conversation_id):
+            operation_guard()
             detail = store.get(conversation_id, include_context=True)
+            operation_guard()
             revision = detail["revision"]
             if expected_revision is not None:
                 try:
@@ -217,20 +228,29 @@ def continue_conversation(conversation_id, question, settings, expected_revision
             local = (getattr(settings, "local", {}) or {}) if settings.mode == "local" else {}
             max_tokens = int(local.get("max_tokens", 8192))
             temperature = float(local.get("temperature", 0.3))
-            with client_session(settings, cancel=cancel,
-                                progress=lambda percent, message: progress("model", percent, message)) as client:
-                answer = client.chat(system, user, temperature=temperature, max_tokens=max_tokens,
-                                     cancel=cancel,
-                                     on_wait=lambda message: progress("chat", None, message))
+            operation_guard()
+            with preflight.model_session(
+                    settings, cancel=cancel,
+                    progress=lambda percent, message: progress("model", percent, message),
+                    check_guard=operation_guard) as client:
+                answer = client.chat(
+                    system, user, temperature=temperature, max_tokens=max_tokens,
+                    cancel=cancel,
+                    on_wait=lambda message: progress("chat", None, message))
+            operation_guard()
             _check_cancel(cancel)
             answer = str(answer or "").strip()
             if not answer:
                 raise ConversationError("模型返回了空内容，本轮问题尚未保存，请重试")
             progress("save", None, "保存本轮完整问答")
+            operation_guard()
             _check_cancel(cancel)
-            return store.append_turn(conversation_id, question, answer, revision,
-                                     check_cancel=lambda: _check_cancel(cancel))
+            return store.append_turn(
+                conversation_id, question, answer, revision,
+                check_cancel=operation_guard)
     except CancelledError:
+        raise
+    except PreflightError:
         raise
     except (RevisionConflict, StoreError) as exc:
         raise ConversationError(str(exc)) from None
