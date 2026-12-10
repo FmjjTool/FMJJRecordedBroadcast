@@ -1842,7 +1842,9 @@ class EditorPage(BasePage):
         self.merge_btn.clicked.connect(self._start_merge)
         name_row.addWidget(self.merge_btn)
         v.addLayout(name_row)
-        hint = QLabel(f"勾选 2–{MAX_MERGE_FILES} 个视频后按列表顺序合并；点击文件名仅预览，勾选决定是否参与。参数不一致可改用「兼容转码」。")
+        hint = QLabel(
+            f"勾选 2–{MAX_MERGE_FILES} 个视频后按列表顺序合并；"
+            "点击文件名仅预览，勾选决定是否参与。参数不一致可改用「兼容转码」。")
         hint.setWordWrap(True)
         v.addWidget(hint)
         v.addStretch(1)
@@ -2171,7 +2173,7 @@ class EditorPage(BasePage):
 
         self._run(
             work, lambda r: f"合并完成: {Path(r).name}",
-            partial_error=("合并输出已发布，但收尾未确认；请刷新输出目录核对，不要直接重试"),
+            partial_error="合并输出已发布，但收尾未确认；请刷新输出目录及临时文件核对，不要直接重试",
         )
 
     # ==================== 切割执行 ====================
@@ -2774,11 +2776,13 @@ class EditorPage(BasePage):
             self._refresh_action_buttons()
             if err:
                 error_text = str(err)
-                if "已停止" in error_text:
-                    self._log("已停止")
-                elif partial_error and "输出已发布" in error_text:
+                # The thread bridge sends text, not the original exception.
+                # Match the published-state prefix, not words in a file name.
+                if partial_error and error_text.startswith("合并输出已发布，但收尾未确认；"):
                     self._log(f"部分完成：{error_text[:200]}")
                     self.app.toast(partial_error, "warning")
+                elif "已停止" in error_text:
+                    self._log("已停止")
                 else:
                     self._log(f"失败: {error_text[:200]}")
                     self.app.toast("操作失败，详情见日志", "error")
