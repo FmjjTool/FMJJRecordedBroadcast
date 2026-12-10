@@ -63,9 +63,9 @@ class _GuardedCancel:
 class _GuardedClient:
     """Bind each request, internal retry and streamed response to one grant."""
 
-    def __init__(self, client, guard):
+    def __init__(self, client, guard, cancel):
         self._client = client
-        self._guard = guard
+        self._guard = _GuardedCancel(guard, cancel).check
 
     @property
     def requests_made(self):
@@ -104,7 +104,7 @@ def _guarded_session(settings, guard, *, cancel=None, progress=None):
     try:
         with client_session(settings, cancel=flag, progress=loading) as remote:
             flag.check()
-            yield _GuardedClient(remote, guard)
+            yield _GuardedClient(remote, guard, cancel)
         # Do not publish a reply or test success before backend cleanup finishes.
         flag.check()
     except CancelledError:

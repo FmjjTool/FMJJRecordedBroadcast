@@ -828,6 +828,7 @@ class LivestreamSummaryPage(BasePage):
             self.app.toast(
                 "清除失败：存储不可用或已有数据异常，请检查后重试", "error")
             return
+        self._invalidate_preflight()
         self._refresh_key_status()
         self.app.toast("已清除 API Key", "info")
 
