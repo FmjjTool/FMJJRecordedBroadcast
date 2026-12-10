@@ -325,6 +325,21 @@ def _show_header_menu(view, pos):
     menu.exec(pos)
 
 
+def _queue_for_view(view, delay, callback):
+    """由表格持有单次定时器，销毁即取消；兼容 PySide6 6.5。"""
+    timer = QTimer(view)
+    timer.setSingleShot(True)
+
+    def invoke():
+        try:
+            callback(view)
+        finally:
+            timer.deleteLater()
+
+    timer.timeout.connect(invoke)
+    timer.start(delay)
+
+
 class _TableColumnController(QObject):
     """应用级事件过滤器：表头右键菜单 + 每张表格的操作行按钮。"""
 
@@ -337,10 +352,10 @@ class _TableColumnController(QObject):
     def eventFilter(self, obj, event):
         etype = event.type()
         if etype == QEvent.Show and isinstance(obj, _TABLE_TYPES):
-            QTimer.singleShot(300, lambda v=obj: _capture_defaults(v))
+            _queue_for_view(obj, 300, _capture_defaults)
             # 页面可能先建表格、后建底部操作行，显示后补挂几次（重复调用幂等）
             for delay in (0, 120, 400):
-                QTimer.singleShot(delay, lambda v=obj: _sync_actions(v))
+                _queue_for_view(obj, delay, _sync_actions)
         elif etype == QEvent.Resize:
             if isinstance(obj, _TABLE_TYPES):
                 _sync_actions(obj)
