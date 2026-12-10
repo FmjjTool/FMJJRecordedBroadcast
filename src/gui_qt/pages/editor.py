@@ -1842,7 +1842,7 @@ class EditorPage(BasePage):
         self.merge_btn.clicked.connect(self._start_merge)
         name_row.addWidget(self.merge_btn)
         v.addLayout(name_row)
-        hint = QLabel("在左侧勾选至少 2 个视频，按列表顺序合并；点击文件名仅预览。参数不一致可改用「兼容转码」。")
+        hint = QLabel(f"勾选 2–{MAX_MERGE_FILES} 个视频后按列表顺序合并；点击文件名仅预览，勾选决定是否参与。参数不一致可改用「兼容转码」。")
         hint.setWordWrap(True)
         v.addWidget(hint)
         v.addStretch(1)
@@ -2169,7 +2169,10 @@ class EditorPage(BasePage):
                                 progress=lambda p, m: post_to_main(self._on_progress, p, m),
                                 cancel=self._cancel.is_set)
 
-        self._run(work, lambda r: f"合并完成: {Path(r).name}")
+        self._run(
+            work, lambda r: f"合并完成: {Path(r).name}",
+            partial_error=("合并输出已发布，但收尾未确认；请刷新输出目录核对，不要直接重试"),
+        )
 
     # ==================== 切割执行 ====================
 
@@ -2761,7 +2764,7 @@ class EditorPage(BasePage):
             self._last_log_pct = percent
             self._log(message)
 
-    def _run(self, work, success_text):
+    def _run(self, work, success_text, *, partial_error=None):
         self._last_log_pct = -100
 
         def done(result, err):
@@ -2770,10 +2773,14 @@ class EditorPage(BasePage):
             self.stop_btn.setEnabled(False)
             self._refresh_action_buttons()
             if err:
-                if "已停止" in str(err):
+                error_text = str(err)
+                if "已停止" in error_text:
                     self._log("已停止")
+                elif partial_error and "输出已发布" in error_text:
+                    self._log(f"部分完成：{error_text[:200]}")
+                    self.app.toast(partial_error, "warning")
                 else:
-                    self._log(f"失败: {str(err)[:200]}")
+                    self._log(f"失败: {error_text[:200]}")
                     self.app.toast("操作失败，详情见日志", "error")
                 return
             self.progress.setValue(100)
