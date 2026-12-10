@@ -533,7 +533,7 @@ class OrganizePage(BasePage):
             attached = sum(len(item.get("companions") or []) for item in results if item.get("ok"))
             skipped_companions = [reason for item in results
                                   for reason in (item.get("companion_skipped") or [])]
-            extra = f"，带出弹幕/封面等 {attached} 个附属文件" if attached else ""
+            extra = f"，带出时间轴/弹幕/封面等 {attached} 个附属文件" if attached else ""
             self._log(f"整理完成：成功 {success}，失败 {len(results) - success}{extra}。"
                       "下一步请前往命名投稿页；此处不会上传投稿。")
             if skipped_companions:
@@ -678,8 +678,16 @@ class OrganizePage(BasePage):
                     self._log(f"迁移中断：{err}，已迁移的视频保留在目标目录")
                     return
                 ok = sum(1 for item in results if item["ok"])
-                self._log(f"来源迁移完成：成功 {ok}，失败 {len(results) - ok}。"
+                attached = sum(len(item.get("companions") or [])
+                               for item in results if item.get("ok"))
+                companion_skipped = [reason for item in results
+                                     for reason in (item.get("companion_skipped") or [])]
+                self._log(f"来源迁移完成：视频成功 {ok}，失败 {len(results) - ok}，"
+                          f"带出时间轴/弹幕/封面等 {attached} 个附属文件。"
                           "下一步请前往命名投稿页处理，再投稿。")
+                if companion_skipped:
+                    self._log(f"附属文件跳过 {len(companion_skipped)} 个（请核对来源与目标，不自动重试）："
+                              + "；".join(companion_skipped[:5]))
                 if skipped:
                     self._log(f"另有 {len(skipped)} 个未迁移（仍留在来源）："
                               + "；".join(skipped[:5]))

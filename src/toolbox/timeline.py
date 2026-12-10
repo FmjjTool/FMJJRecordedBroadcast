@@ -106,8 +106,33 @@ def decode_recovery(data: bytes, base: str) -> dict:
     return value
 
 
+def relocated_payload(data: bytes, source_video, target_video) -> bytes:
+    """Rebind only one exact video record; callers retain the original bytes.
+
+    This v1-owner transform does not follow any JSON path. Other segment records
+    keep their own identities; an ambiguous or stale association is not guessed.
+    """
+    source = os.path.normcase(os.path.abspath(os.fspath(source_video)))
+    target = os.path.abspath(os.fspath(target_video))
+    value = decode_recovery(data, Path(source_video).stem)
+    matches = [entry for entry in value["files"]
+               if os.path.normcase(entry["file"]) == source]
+    if len(matches) != 1:
+        raise ValueError("时间轴未唯一匹配来源视频，已保留来源，请核对视频记录")
+    if source == os.path.normcase(target):
+        return data
+    matches[0]["file"] = target
+    if (type(value.get("base")) is str
+            and os.path.normcase(value["base"]) == os.path.normcase(Path(source_video).stem)):
+        value["base"] = Path(target_video).stem
+    payload = json.dumps(value, ensure_ascii=False, indent=1).encode("utf-8")
+    if len(payload) > 16 * 1024 * 1024:
+        raise ValueError("迁移后的时间轴超过大小限制，已保留来源")
+    return payload
+
+
 class TimelineRecorder:
-    """一场录制的锚点写入器；每次 add_anchor 立即落盘（崩溃也不丢）。"""
+    """一场录制的锚点写入器；每次 add_anchor 尝试保存，失败有日志回执。"""
 
     def __init__(self, video_path, *, platform="", room="", base=""):
         self.video_path = os.path.abspath(str(video_path))

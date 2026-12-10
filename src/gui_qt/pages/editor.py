@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 
 from image_sorter.core.media_compress_thread import MediaCompressThread
 from toolbox.concat_engine import (
-    MODE_COPY, MODE_ENCODE, check_compatibility, find_videos_in,
+    MODE_COPY, MODE_ENCODE, MAX_MERGE_FILES, check_compatibility, find_videos_in,
     concat_selected_media as concat_media, probe_media, unique_output_path,
 )
 from toolbox.config_manager import (
@@ -1296,10 +1296,12 @@ class EditorPage(BasePage):
         self.left_wrap.setEnabled(idle)
         self.tabs.setEnabled(idle)
         merge_count = len(self._merge_paths())
-        self.merge_btn.setEnabled(merge_count >= 2 and idle)
-        self.merge_selection_label.setText(f"已勾选 {merge_count} / {len(self.files)} 个视频")
-        self.merge_btn.setToolTip("按左侧顺序合并已勾选视频" if merge_count >= 2
-                                  else "请在左侧勾选至少 2 个视频")
+        merge_valid = 2 <= merge_count <= MAX_MERGE_FILES
+        self.merge_btn.setEnabled(merge_valid and idle)
+        self.merge_selection_label.setText(
+            f"已勾选 {merge_count} / {len(self.files)} 个视频（每次 2–{MAX_MERGE_FILES} 个）")
+        self.merge_btn.setToolTip("按左侧顺序合并已勾选视频" if merge_valid
+                                  else f"请在左侧勾选 2–{MAX_MERGE_FILES} 个视频")
         self.cut_btn.setEnabled(has_file and bool(self.segments) and idle)
         self.cmp_btn.setEnabled(bool(self.files) and idle)
         self.convert_btn.setEnabled(bool(self.files) and idle)
@@ -2149,8 +2151,8 @@ class EditorPage(BasePage):
         if self.running:
             return
         selected = self._merge_paths()
-        if len(selected) < 2:
-            self.app.toast("至少勾选 2 个视频才能合并", "warning")
+        if not 2 <= len(selected) <= MAX_MERGE_FILES:
+            self.app.toast(f"请勾选 2–{MAX_MERGE_FILES} 个视频后再合并", "warning")
             return
         missing = [f for f in selected if not Path(f).is_file()]
         if missing:

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -21,6 +22,7 @@ from .media_process import run_media
 from .subprocess_guard import ProcessError
 import tempfile
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -30,6 +32,12 @@ from .utils import find_ffmpeg_exe, find_ffprobe_exe
 
 MODE_COPY = "copy"          # 无损拼接（仅重新封装，不转码）
 MODE_ENCODE = "encode"      # 兼容转码（参数不一致时使用）
+
+# Desktop-selection use case only; legacy cut/Web contracts are unchanged.
+MAX_MERGE_FILES = 200
+_MERGE_FILE_BYTES = 64 * 1024**3
+_MERGE_TOTAL_BYTES = 128 * 1024**3
+_MERGE_SECONDS = 86400
 
 ProgressCb = Optional[Callable[[int, str], None]]
 CancelCb = Optional[Callable[[], bool]]
@@ -47,6 +55,15 @@ class ConcatError(RuntimeError):
 
 class ConcatCancelled(RuntimeError):
     """用户中止。"""
+
+
+class ConcatPartialError(ConcatError):
+    """An output was published, but the operation did not finish cleanly."""
+
+    def __init__(self, output):
+        self.output = Path(output)
+        self.published = True
+        super().__init__("合并输出已发布，但收尾未确认；请刷新核对输出和临时文件，不要直接重试")
 
 
 @dataclass
@@ -310,10 +327,13 @@ def concat_selected_media(paths: List[Path], out_path: Path, mode: str = MODE_CO
     and Web use cases) keeps its existing contract. No configuration is accessed.
     """
     from contextlib import ExitStack
-    from .media_file_guard import locked_directory, valid_name
+    from .media_file_guard import valid_name
+    from .native_media_directory import locked_directory
+    from .recording_file_store import recording_directory
+    from .recording_stream_output import ensure_recording_directory
 
-    if type(paths) not in (list, tuple) or not 2 <= len(paths) <= 200:
-        raise ConcatError("请选择 2–200 个视频")
+    if type(paths) not in (list, tuple) or not 2 <= len(paths) <= MAX_MERGE_FILES:
+        raise ConcatError(f"请选择 2–{MAX_MERGE_FILES} 个视频")
     if mode not in (MODE_COPY, MODE_ENCODE):
         raise ConcatError("合并方式无效")
     paths = [Path(p).absolute() for p in paths]
@@ -325,49 +345,124 @@ def concat_selected_media(paths: List[Path], out_path: Path, mode: str = MODE_CO
     if os.path.normcase(str(out_path)) in {os.path.normcase(str(p)) for p in paths}:
         raise ConcatError("合并输出不能覆盖输入视频")
 
+    deadline = time.monotonic() + _MERGE_SECONDS
+    stages, temporary = [], None
+
     def check():
         if cancel and cancel():
             raise ConcatCancelled("已停止合并")
+        if time.monotonic() >= deadline:
+            raise ConcatError("合并超过 24 小时执行预算，未发布输出")
+        return False
+
+    def poll():
+        # Called by the process guard even when FFmpeg emits no progress lines.
+        # This is cooperative monitoring, not a hard filesystem allocation quota.
+        check()
+        total = 0
+        for stage in stages:
+            info, _ = stage.guard.native.info(stage.handle)
+            identity = (info.volume, info.index_high, info.index_low)
+            size = (int(info.size_high) << 32) | int(info.size_low)
+            if identity != stage.identity or size > _MERGE_FILE_BYTES:
+                raise ConcatError("合并临时文件身份变化或超过单文件 64 GiB 预算，未发布输出")
+            total += size
+        if total > _MERGE_TOTAL_BYTES:
+            raise ConcatError("合并临时输出合计超过 128 GiB 预算，未发布输出")
+        return False
+
+    def report(percent, message):
+        check()
+        if progress and percent < 100:
+            progress(percent, message)
 
     check()
-    with ExitStack() as stack:
-        parents = {}
-        for path in paths:
-            check()
-            key = os.path.normcase(str(path.parent))
-            if key not in parents:
-                parents[key] = stack.enter_context(locked_directory(path.parent))
-            reader = stack.enter_context(parents[key].file(path.name))
-            if not os.fstat(reader.fileno()).st_size:
-                raise ConcatError("输入视频为空")
-        output = stack.enter_context(locked_directory(out_path.parent, create=True))
-        if output.check(out_path.name, missing_ok=True):
-            raise ConcatError("输出文件已存在，请更换名称后重试")
-        check()
-        infos = []
-        for path in paths:
-            check()
-            infos.append(probe_media(path))
-        problems = check_compatibility(infos)
-        if progress:
-            for problem in problems[:10]:
-                progress(1, problem)
-            if problems and mode == MODE_COPY:
-                progress(1, "参数不一致，无损拼接可能失败或花屏，可改用兼容转码")
-        with output.temporary(out_path.suffix.lower()) as temporary:
-            def report(percent, message):
+    try:
+        with ExitStack() as stack:
+            parents, input_bytes = {}, 0
+            for path in paths:
                 check()
-                if progress and percent < 100:
-                    progress(percent, message)
-            concat_media(paths, temporary.path, mode, progress=report, cancel=cancel)
-            check()
-            with output.file(temporary.name) as reader:
-                if not os.fstat(reader.fileno()).st_size:
-                    raise ConcatError("合并输出为空，未发布")
-            result = temporary.publish(out_path.name)
+                key = os.path.normcase(str(path.parent))
+                if key not in parents:
+                    parents[key] = stack.enter_context(locked_directory(path.parent))
+                reader = stack.enter_context(parents[key].file(path.name))
+                size = os.fstat(reader.fileno()).st_size
+                input_bytes += size
+                if not 0 < size <= _MERGE_FILE_BYTES or input_bytes > _MERGE_TOTAL_BYTES:
+                    raise ConcatError("输入视频为空或超过大小预算（单文件 64 GiB，合计 128 GiB）")
+            ensure_recording_directory(out_path.parent)
+            stack.enter_context(locked_directory(out_path.parent))
+            output = stack.enter_context(recording_directory(out_path.parent, write=True))
+            if output.snapshot(out_path.name, missing_ok=True) is not None:
+                raise ConcatError("输出文件已存在，请更换名称后重试")
+            infos = []
+            report(1, "读取文件信息")
+            for path in paths:
+                check()
+                info = probe_media(path)
+                if (not math.isfinite(info.duration) or not 0 < info.duration <= _MERGE_SECONDS
+                        or not info.has_video):
+                    raise ConcatError("输入视频缺少有效视频轨或时长，未开始合并")
+                infos.append(info)
+            total_sec = sum(info.duration for info in infos)
+            if not 0 < total_sec <= _MERGE_SECONDS:
+                raise ConcatError("视频总时长超过 24 小时处理预算")
+            problems = check_compatibility(infos)
+            for problem in problems[:10]:
+                report(1, problem)
+            if problems and mode == MODE_COPY:
+                report(1, "参数不一致，无损拼接可能失败或花屏，可改用兼容转码")
+            if mode == MODE_ENCODE:
+                reference = infos[0].video_stream
+                try:
+                    target_w = int(reference.get("width") or 0)
+                    target_h = int(reference.get("height") or 0)
+                    fps = str(reference.get("r_frame_rate") or "")
+                    fps_value = _parse_fps(fps)
+                except (TypeError, ValueError, OverflowError):
+                    raise ConcatError("转码基准的画面参数无效") from None
+                if (not 0 < target_w <= 8192 or not 0 < target_h <= 8192
+                        or target_w * target_h > 40000000
+                        or len(fps) > 32 or not re.fullmatch(r"[0-9]+(?:/[0-9]+)?", fps)
+                        or fps_value is None or not math.isfinite(fps_value)
+                        or not 0 < fps_value <= 240):
+                    raise ConcatError("转码基准超过画面预算（边长 8192、4000 万像素、240 帧/秒）")
+            with output.external_output(out_path.suffix.lower()) as temporary:
+                stages.append(temporary)
+                if mode == MODE_ENCODE:
+                    with ExitStack() as parts_stack:
+                        parts = []
+                        for index, info in enumerate(infos):
+                            poll()
+                            part = parts_stack.enter_context(output.external_output(".mp4"))
+                            stages.append(part)
+                            base = 2 + int(82 * index / len(infos))
+                            span = max(1, int(82 / len(infos)))
+                            _normalize_one(info.path, part.path, target_w, target_h, fps,
+                                           report, poll, info, base, span)
+                            poll()
+                            parts_stack.enter_context(output.seal_external(part, _MERGE_FILE_BYTES))
+                            parts.append(part.path)
+                        _concat_copy(parts, temporary.path, total_sec, report, poll,
+                                     base=85, span=14)
+                        poll()
+                    # Parts are removed before final publication, by their own
+                    # verified identities; unknown files are never walked/deleted.
+                    stages[:] = [temporary]
+                else:
+                    _concat_copy(paths, temporary.path, total_sec, report, poll,
+                                 base=2, span=97)
+                poll()
+                with output.seal_external(temporary, _MERGE_FILE_BYTES):
+                    check()
+                    output.publish_external(temporary, out_path.name, expected=None)
         if progress:
             progress(100, f"合并完成：{out_path.name}")
-        return result
+        return out_path
+    except Exception as error:
+        if temporary is not None and temporary.published:
+            raise ConcatPartialError(out_path) from error
+        raise
 
 
 def media_duration(path: Path) -> float:

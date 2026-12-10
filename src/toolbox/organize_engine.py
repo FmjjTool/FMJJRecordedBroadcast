@@ -42,7 +42,7 @@ def companion_candidates(video_path, *, include_timeline_temps=False):
     不会被当成附属文件。
     """
     video_path = Path(video_path)
-    stem = video_path.stem
+    stem = os.path.normcase(video_path.stem)
     try:
         entries = list(video_path.parent.iterdir())
     except OSError:
@@ -59,8 +59,9 @@ def companion_candidates(video_path, *, include_timeline_temps=False):
                            and item.name.endswith("_时间轴.json.tmp"))
         if suffix in VIDEO_EXTS or (suffix not in COMPANION_EXTS and not legacy_timeline):
             continue
-        if (item.name.startswith(stem + "_") or item.stem == stem
-                or (suffix == ".log" and item.name.startswith(stem + "."))):
+        candidate = os.path.normcase(item.name)
+        if (candidate.startswith(stem + "_") or os.path.normcase(item.stem) == stem
+                or (suffix == ".log" and candidate.startswith(stem + "."))):
             found.append(item)
     return sorted(found)
 
@@ -250,46 +251,59 @@ def _move_companion(source: Path, target_dir: Path) -> Path:
             temporary.unlink()
 
 
-def _move_timeline(source: Path, target_dir: Path, name: str) -> Path:
+def _move_timeline(source: Path, target_dir: Path, name: str, *,
+                   source_video=None, target_video=None) -> Path:
     """Publish a stable timeline without clobbering; retain source recovery bytes.
 
     Only the old *exact* fixed .json.tmp is recoverable. Random application or
     third-party temporary files are never selected. JSON paths are never followed.
+    The timeline owner rebinds an explicitly matched video, never orphan metadata.
     """
-    from .media_file_guard import locked_directory
-    from .recording_file_store import recording_directory
-    from .timeline import decode_recovery
+    from .native_media_directory import locked_directory
+    from .recording_file_store import recording_directory, RecordingPartialError
+    from .recording_stream_output import ensure_recording_directory
+    from .timeline import decode_recovery, relocated_payload
 
+    source, target_dir = source.absolute(), target_dir.absolute()
     legacy = source.name.endswith("_时间轴.json.tmp")
-    if source.parent.absolute() == target_dir.absolute():
+    if os.path.normcase(str(source.parent)) == os.path.normcase(str(target_dir)):
         raise ValueError("时间轴来源和目标相同，已保留来源")
-    with recording_directory(source.parent.absolute(), write=True) as origin:
-        before = origin.snapshot(source.name)
-        if time.time_ns() - before["mtime_ns"] < 30 * 10**9:
-            raise ValueError("时间轴近期仍在写入，稍后再试")
-        data = origin.read(source.name, max_bytes=16 * 1024 * 1024, expected=before)
-        before = origin.snapshot(source.name)
-        if legacy:
-            base = source.name[:-len("_时间轴.json.tmp")]
-            decode_recovery(data, base)
-            # A matching live media writer must also prevent recovery, even if
-            # its first-anchor .tmp has not changed recently.
-            for candidate in origin.names():
-                if Path(candidate).stem == base and Path(candidate).suffix.lower() in VIDEO_EXTS:
-                    origin.snapshot(candidate, for_external=True)
-            if origin.snapshot(source.name[:-4], missing_ok=True) is not None:
-                raise ValueError("正式时间轴仍在来源目录，临时文件已保留")
-        with locked_directory(target_dir.absolute(), create=True):
-            with recording_directory(target_dir.absolute(), write=True) as target:
+    published = False
+    try:
+        with locked_directory(source.parent), recording_directory(source.parent, write=True) as origin:
+            before = origin.snapshot(source.name)
+            if time.time_ns() - before["mtime_ns"] < 30 * 10**9:
+                raise ValueError("时间轴近期仍在写入，稍后再试")
+            data = origin.read(source.name, max_bytes=16 * 1024 * 1024, expected=before)
+            before = origin.snapshot(source.name)
+            if legacy:
+                base = source.name[:-len("_时间轴.json.tmp")]
+                decode_recovery(data, base)
+                # Keep a matching active writer from being treated as abandoned.
+                for candidate in origin.names():
+                    if (os.path.normcase(Path(candidate).stem) == os.path.normcase(base)
+                            and Path(candidate).suffix.lower() in VIDEO_EXTS):
+                        origin.snapshot(candidate, for_external=True)
+                if origin.snapshot(source.name[:-4], missing_ok=True) is not None:
+                    raise ValueError("正式时间轴仍在来源目录，临时文件已保留")
+            if source_video is not None and target_video is not None:
+                data = relocated_payload(data, source_video, target_video)
+            ensure_recording_directory(target_dir)
+            with locked_directory(target_dir), recording_directory(target_dir, write=True) as target:
                 if target.snapshot(name, missing_ok=True) is not None:
                     raise ValueError("目标时间轴已存在，未覆盖，来源已保留")
-                target.backup_replace(name, data, expected=None)
+                try:
+                    target.backup_replace(name, data, expected=None)
+                except RecordingPartialError:
+                    raise OSError("目标时间轴发布状态未确认，来源已保留；请核对，不自动重试") from None
+                published = True
                 if target.read(name, max_bytes=16 * 1024 * 1024) != data:
                     raise OSError("目标时间轴写后校验失败，来源已保留")
-                try:
-                    origin.backup_remove(source.name, expected=before)
-                except (OSError, ValueError):
-                    raise OSError("目标时间轴已发布，但来源收尾失败；请核对，不自动重试") from None
+                origin.backup_remove(source.name, expected=before)
+    except (OSError, ValueError) as error:
+        if published:
+            raise OSError("目标时间轴已发布，但校验或收尾未确认；请核对目标及来源恢复备份，不自动重试") from error
+        raise
     return target_dir / name
 
 
@@ -297,8 +311,10 @@ def _move_recording_companion(companion, source_video, video_target):
     name = companion.name
     if name.endswith(("_时间轴.json", "_时间轴.json.tmp")):
         formal = name[:-4] if name.endswith(".tmp") else name
-        if formal == source_video.stem + "_时间轴.json":
+        if os.path.normcase(formal) == os.path.normcase(source_video.stem + "_时间轴.json"):
             formal = Path(video_target).stem + "_时间轴.json"
+            return _move_timeline(companion, Path(video_target).parent, formal,
+                                  source_video=source_video, target_video=video_target)
         return _move_timeline(companion, Path(video_target).parent, formal)
     return _move_companion(companion, Path(video_target).parent)
 
@@ -330,7 +346,7 @@ def move_companions(video_item, video_target) -> Tuple[List[str], List[str]]:
     except OSError:
         return moved, skipped
     video_bases = {
-        item.stem for item in entries
+        os.path.normcase(item.stem) for item in entries
         if item.is_file() and item.suffix.lower() in VIDEO_EXTS
     }
     for item in entries:
@@ -347,7 +363,8 @@ def move_companions(video_item, video_target) -> Tuple[List[str], List[str]]:
         if key in handled:
             continue
         base = sidecar_base(item.name[:-4] if legacy_timeline else item.name)
-        if base in video_bases and base != source_video.stem:
+        if (os.path.normcase(base) in video_bases
+                and os.path.normcase(base) != os.path.normcase(source_video.stem)):
             continue
         try:
             moved.append(str(_move_recording_companion(item, source_video, video_target)))
