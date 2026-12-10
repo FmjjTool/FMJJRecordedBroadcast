@@ -35,7 +35,7 @@ def _snapshot(path):
             "inode": stat.st_ino, "device": stat.st_dev}
 
 
-def companion_candidates(video_path):
+def companion_candidates(video_path, *, include_timeline_temps=False):
     """同场附属文件：`<视频主干>_弹幕.jsonl` / `_封面.jpg` / `_时间轴.json` 等。
 
     只认同一目录、同一主干前缀、且不是视频的文件；分段 `_001.ts` 仍是视频，
@@ -55,7 +55,9 @@ def companion_candidates(video_path):
         except OSError:
             continue
         suffix = item.suffix.lower()
-        if suffix in VIDEO_EXTS or suffix not in COMPANION_EXTS:
+        legacy_timeline = (include_timeline_temps
+                           and item.name.endswith("_时间轴.json.tmp"))
+        if suffix in VIDEO_EXTS or (suffix not in COMPANION_EXTS and not legacy_timeline):
             continue
         if (item.name.startswith(stem + "_") or item.stem == stem
                 or (suffix == ".log" and item.name.startswith(stem + "."))):
@@ -112,7 +114,8 @@ def scan_sources(sources, work_dir, recursive=False, stable_seconds=30):
                         skipped.append(f"暂缓（空文件或最近仍有写入）：{path}")
                         continue
                     date = extract_date_from_filename(name) or ""
-                    companions = [item.name for item in companion_candidates(resolved)]
+                    companions = [item.name for item in companion_candidates(
+                        resolved, include_timeline_temps=True)]
                     plan.append({"name": name, "path": str(resolved), "source_root": str(source),
                                  "date": date, "ext": path.suffix.lower(),
                                  "companions": companions, **snapshot})
@@ -247,6 +250,59 @@ def _move_companion(source: Path, target_dir: Path) -> Path:
             temporary.unlink()
 
 
+def _move_timeline(source: Path, target_dir: Path, name: str) -> Path:
+    """Publish a stable timeline without clobbering; retain source recovery bytes.
+
+    Only the old *exact* fixed .json.tmp is recoverable. Random application or
+    third-party temporary files are never selected. JSON paths are never followed.
+    """
+    from .media_file_guard import locked_directory
+    from .recording_file_store import recording_directory
+    from .timeline import decode_recovery
+
+    legacy = source.name.endswith("_时间轴.json.tmp")
+    if source.parent.absolute() == target_dir.absolute():
+        raise ValueError("时间轴来源和目标相同，已保留来源")
+    with recording_directory(source.parent.absolute(), write=True) as origin:
+        before = origin.snapshot(source.name)
+        if time.time_ns() - before["mtime_ns"] < 30 * 10**9:
+            raise ValueError("时间轴近期仍在写入，稍后再试")
+        data = origin.read(source.name, max_bytes=16 * 1024 * 1024, expected=before)
+        before = origin.snapshot(source.name)
+        if legacy:
+            base = source.name[:-len("_时间轴.json.tmp")]
+            decode_recovery(data, base)
+            # A matching live media writer must also prevent recovery, even if
+            # its first-anchor .tmp has not changed recently.
+            for candidate in origin.names():
+                if Path(candidate).stem == base and Path(candidate).suffix.lower() in VIDEO_EXTS:
+                    origin.snapshot(candidate, for_external=True)
+            if origin.snapshot(source.name[:-4], missing_ok=True) is not None:
+                raise ValueError("正式时间轴仍在来源目录，临时文件已保留")
+        with locked_directory(target_dir.absolute(), create=True):
+            with recording_directory(target_dir.absolute(), write=True) as target:
+                if target.snapshot(name, missing_ok=True) is not None:
+                    raise ValueError("目标时间轴已存在，未覆盖，来源已保留")
+                target.backup_replace(name, data, expected=None)
+                if target.read(name, max_bytes=16 * 1024 * 1024) != data:
+                    raise OSError("目标时间轴写后校验失败，来源已保留")
+                try:
+                    origin.backup_remove(source.name, expected=before)
+                except (OSError, ValueError):
+                    raise OSError("目标时间轴已发布，但来源收尾失败；请核对，不自动重试") from None
+    return target_dir / name
+
+
+def _move_recording_companion(companion, source_video, video_target):
+    name = companion.name
+    if name.endswith(("_时间轴.json", "_时间轴.json.tmp")):
+        formal = name[:-4] if name.endswith(".tmp") else name
+        if formal == source_video.stem + "_时间轴.json":
+            formal = Path(video_target).stem + "_时间轴.json"
+        return _move_timeline(companion, Path(video_target).parent, formal)
+    return _move_companion(companion, Path(video_target).parent)
+
+
 def move_companions(video_item, video_target) -> Tuple[List[str], List[str]]:
     """视频迁移成功后，把同场弹幕 / 封面 / 时间轴搬到同一目标日期文件夹。
 
@@ -259,9 +315,9 @@ def move_companions(video_item, video_target) -> Tuple[List[str], List[str]]:
     target_dir = Path(video_target).parent
     moved, skipped = [], []
     handled = set()
-    for companion in companion_candidates(source_video):
+    for companion in companion_candidates(source_video, include_timeline_temps=True):
         try:
-            moved.append(str(_move_companion(companion, target_dir)))
+            moved.append(str(_move_recording_companion(companion, source_video, video_target)))
         except (OSError, ValueError) as error:
             skipped.append(f"{companion.name}：{error}")
         handled.add(os.path.normcase(companion.name))
@@ -283,16 +339,18 @@ def move_companions(video_item, video_target) -> Tuple[List[str], List[str]]:
                 continue
         except OSError:
             continue
-        if item.suffix.lower() in VIDEO_EXTS or not is_session_sidecar(item.name):
+        legacy_timeline = item.name.endswith("_时间轴.json.tmp")
+        if (item.suffix.lower() in VIDEO_EXTS
+                or not (is_session_sidecar(item.name) or legacy_timeline)):
             continue
         key = os.path.normcase(item.name)
         if key in handled:
             continue
-        base = sidecar_base(item.name)
+        base = sidecar_base(item.name[:-4] if legacy_timeline else item.name)
         if base in video_bases and base != source_video.stem:
             continue
         try:
-            moved.append(str(_move_companion(item, target_dir)))
+            moved.append(str(_move_recording_companion(item, source_video, video_target)))
         except (OSError, ValueError) as error:
             skipped.append(f"{item.name}：{error}")
         handled.add(key)

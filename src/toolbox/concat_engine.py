@@ -301,6 +301,75 @@ def concat_media(paths: List[Path], out_path: Path, mode: str = MODE_COPY,
     return out_path
 
 
+def concat_selected_media(paths: List[Path], out_path: Path, mode: str = MODE_COPY,
+                          progress: ProgressCb = None, cancel: CancelCb = None) -> Path:
+    """Desktop selection entry: pin inputs, stage output, publish without replacement.
+
+    Explicitly selected local input parents are the read roots; the chosen output
+    parent is the only write root. The legacy concat_media API (also used by cut
+    and Web use cases) keeps its existing contract. No configuration is accessed.
+    """
+    from contextlib import ExitStack
+    from .media_file_guard import locked_directory, valid_name
+
+    if type(paths) not in (list, tuple) or not 2 <= len(paths) <= 200:
+        raise ConcatError("请选择 2–200 个视频")
+    if mode not in (MODE_COPY, MODE_ENCODE):
+        raise ConcatError("合并方式无效")
+    paths = [Path(p).absolute() for p in paths]
+    if len({os.path.normcase(str(p)) for p in paths}) != len(paths):
+        raise ConcatError("合并列表包含重复文件")
+    out_path = Path(out_path).absolute()
+    if not valid_name(out_path.name) or out_path.suffix.lower() not in {".mp4", ".mkv", ".mov"}:
+        raise ConcatError("合并输出文件名或格式无效")
+    if os.path.normcase(str(out_path)) in {os.path.normcase(str(p)) for p in paths}:
+        raise ConcatError("合并输出不能覆盖输入视频")
+
+    def check():
+        if cancel and cancel():
+            raise ConcatCancelled("已停止合并")
+
+    check()
+    with ExitStack() as stack:
+        parents = {}
+        for path in paths:
+            check()
+            key = os.path.normcase(str(path.parent))
+            if key not in parents:
+                parents[key] = stack.enter_context(locked_directory(path.parent))
+            reader = stack.enter_context(parents[key].file(path.name))
+            if not os.fstat(reader.fileno()).st_size:
+                raise ConcatError("输入视频为空")
+        output = stack.enter_context(locked_directory(out_path.parent, create=True))
+        if output.check(out_path.name, missing_ok=True):
+            raise ConcatError("输出文件已存在，请更换名称后重试")
+        check()
+        infos = []
+        for path in paths:
+            check()
+            infos.append(probe_media(path))
+        problems = check_compatibility(infos)
+        if progress:
+            for problem in problems[:10]:
+                progress(1, problem)
+            if problems and mode == MODE_COPY:
+                progress(1, "参数不一致，无损拼接可能失败或花屏，可改用兼容转码")
+        with output.temporary(out_path.suffix.lower()) as temporary:
+            def report(percent, message):
+                check()
+                if progress and percent < 100:
+                    progress(percent, message)
+            concat_media(paths, temporary.path, mode, progress=report, cancel=cancel)
+            check()
+            with output.file(temporary.name) as reader:
+                if not os.fstat(reader.fileno()).st_size:
+                    raise ConcatError("合并输出为空，未发布")
+            result = temporary.publish(out_path.name)
+        if progress:
+            progress(100, f"合并完成：{out_path.name}")
+        return result
+
+
 def media_duration(path: Path) -> float:
     try:
         return probe_media(path).duration

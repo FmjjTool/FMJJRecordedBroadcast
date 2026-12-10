@@ -33,8 +33,8 @@ from PySide6.QtWidgets import (
 
 from image_sorter.core.media_compress_thread import MediaCompressThread
 from toolbox.concat_engine import (
-    MODE_COPY, MODE_ENCODE, check_compatibility, concat_media, find_videos_in,
-    probe_media, unique_output_path,
+    MODE_COPY, MODE_ENCODE, check_compatibility, find_videos_in,
+    concat_selected_media as concat_media, probe_media, unique_output_path,
 )
 from toolbox.config_manager import (
     load_convert_cache, load_convert_config, save_convert_cache, save_convert_config,
@@ -303,7 +303,20 @@ class _SeekSlider(QSlider):
 
 class EditorPage(BasePage):
     SESSION_FIELDS = ("files", "current_path", "segments", "partial_segments",
-                     "_pending_start", "detect_points")
+                     "_pending_start", "detect_points", "_merge_checked")
+
+    def session_restored(self):
+        # The generic lifecycle restores list rows by display text. File identity
+        # is authoritative here, including when file sizes/text changed meanwhile.
+        blocked = self.file_list.blockSignals(True)
+        try:
+            for i in range(self.file_list.count()):
+                item = self.file_list.item(i)
+                item.setCheckState(Qt.Checked if self._merge_key(item.data(Qt.UserRole))
+                                   in self._merge_checked else Qt.Unchecked)
+        finally:
+            self.file_list.blockSignals(blocked)
+        self._refresh_action_buttons()
 
     def restore_session_data(self):
         segments = self.segments
@@ -385,6 +398,7 @@ class EditorPage(BasePage):
     def __init__(self, app):
         super().__init__(app)
         self.files: List[str] = []
+        self._merge_checked: set[str] = set()
         self.current_path: Optional[str] = None
         self.segments: List[Tuple[int, int]] = []
         self.partial_segments: List[dict] = []
@@ -469,6 +483,9 @@ class EditorPage(BasePage):
         self.file_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.file_list.model().rowsMoved.connect(lambda *_a: self._sync_order_from_view())
         self.file_list.currentRowChanged.connect(self._on_current_changed)
+        self.file_list.itemChanged.connect(self._on_merge_item_changed)
+        self.file_list.setAccessibleName("视频队列；复选框选择待合并视频")
+        self.file_list.setToolTip("勾选框只用于合并；点击文件名预览，拖动或上移 / 下移调整顺序")
         left.addWidget(self.file_list, 4)
         self.file_label = ElidedLabel("未选择文件")
         self.file_label.setStyleSheet(
@@ -959,6 +976,7 @@ class EditorPage(BasePage):
                 self.files.append(f)
                 added.append(f)
         if added:
+            self._folder_request_serial += 1  # Ignore earlier automatic folder results.
             self._auto_folder = None   # 手动加入后队列归手动，自动识别不再覆盖
             self._log(f"添加 {len(added)} 个视频")
             self._refresh_files(select=self.files.index(added[0]))
@@ -1044,7 +1062,36 @@ class EditorPage(BasePage):
             self.files = ordered
         self._refresh_files(select=self.file_list.currentRow())
 
+    @staticmethod
+    def _merge_key(path):
+        return os.path.normcase(os.path.abspath(str(path)))
+
+    def _merge_paths(self):
+        """Checked files in visible queue order, independent of preview/row selection."""
+        seen, paths = set(), []
+        for path in self.files:
+            key = self._merge_key(path)
+            if key in self._merge_checked and key not in seen:
+                seen.add(key)
+                paths.append(path)
+        return paths
+
+    def _on_merge_item_changed(self, item):
+        key = self._merge_key(item.data(Qt.UserRole))
+        if item.checkState() == Qt.Checked:
+            self._merge_checked.add(key)
+        else:
+            self._merge_checked.discard(key)
+        self._refresh_action_buttons()
+
+    def _set_merge_checked(self, checked):
+        if self.running:
+            return
+        self._merge_checked = {self._merge_key(p) for p in self.files} if checked else set()
+        self.session_restored()
+
     def _refresh_files(self, select: int = 0):
+        self._merge_checked.intersection_update(self._merge_key(p) for p in self.files)
         self.file_list.blockSignals(True)
         self.file_list.clear()
         for idx, fp in enumerate(self.files, 1):
@@ -1054,7 +1101,10 @@ class EditorPage(BasePage):
                 size = "?"
             item = QListWidgetItem(f"{idx}. {Path(fp).name}  ({size})")
             item.setData(Qt.UserRole, fp)
-            item.setToolTip(fp)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked if self._merge_key(fp) in self._merge_checked
+                               else Qt.Unchecked)
+            item.setToolTip(fp + "\n勾选：参与合并；文件名：预览")
             self.file_list.addItem(item)
         if self.files:
             row = max(0, min(select, len(self.files) - 1))
@@ -1063,6 +1113,7 @@ class EditorPage(BasePage):
             row = -1
         self.file_list.blockSignals(False)
         self._on_current_changed(row)
+        self._refresh_action_buttons()
 
     def _on_current_changed(self, row: int):
         self._pending_start = None
@@ -1244,7 +1295,11 @@ class EditorPage(BasePage):
         idle = not self.running
         self.left_wrap.setEnabled(idle)
         self.tabs.setEnabled(idle)
-        self.merge_btn.setEnabled(len(self.files) >= 2 and idle)
+        merge_count = len(self._merge_paths())
+        self.merge_btn.setEnabled(merge_count >= 2 and idle)
+        self.merge_selection_label.setText(f"已勾选 {merge_count} / {len(self.files)} 个视频")
+        self.merge_btn.setToolTip("按左侧顺序合并已勾选视频" if merge_count >= 2
+                                  else "请在左侧勾选至少 2 个视频")
         self.cut_btn.setEnabled(has_file and bool(self.segments) and idle)
         self.cmp_btn.setEnabled(bool(self.files) and idle)
         self.convert_btn.setEnabled(bool(self.files) and idle)
@@ -1420,6 +1475,10 @@ class EditorPage(BasePage):
             stats, outputs = result
             selected = outputs.get(str(Path(self.current_path).resolve()), self.current_path) if self.current_path else None
             remaining = [outputs.get(str(Path(path).resolve()), path) for path in self.files]
+            self._merge_checked = {
+                self._merge_key(new) for old, new in zip(self.files, remaining)
+                if self._merge_key(old) in self._merge_checked
+            }
             self.files = list(dict.fromkeys(path for path in remaining if Path(path).exists()))
             self._refresh_files(select=self.files.index(selected) if selected in self.files else 0)
             self._log(f"{'已停止' if stopped else '转换完成'}: 成功 {stats['success']} / "
@@ -1748,6 +1807,14 @@ class EditorPage(BasePage):
         tab = QWidget()
         v = QVBoxLayout(tab)
         v.setContentsMargins(8, 8, 8, 8)
+        v.addWidget(_OptionGrid([
+            self._btn("添加视频", self._add_files, small=True),
+            self._btn("全选", lambda: self._set_merge_checked(True), small=True),
+            self._btn("取消全选", lambda: self._set_merge_checked(False), small=True),
+        ], columns=3, cell_width=80))
+        self.merge_selection_label = QLabel("已勾选 0 / 0 个视频")
+        self.merge_selection_label.setProperty("role", "caption")
+        v.addWidget(self.merge_selection_label)
         self.merge_mode = QComboBox()
         self.merge_mode.addItem("无损拼接（推荐）", MODE_COPY)
         self.merge_mode.addItem("兼容转码（参数不一致时）", MODE_ENCODE)
@@ -1773,7 +1840,7 @@ class EditorPage(BasePage):
         self.merge_btn.clicked.connect(self._start_merge)
         name_row.addWidget(self.merge_btn)
         v.addLayout(name_row)
-        hint = QLabel("合并按左侧列表顺序执行；参数不一致会提示，可改用「兼容转码」。")
+        hint = QLabel("在左侧勾选至少 2 个视频，按列表顺序合并；点击文件名仅预览。参数不一致可改用「兼容转码」。")
         hint.setWordWrap(True)
         v.addWidget(hint)
         v.addStretch(1)
@@ -2081,30 +2148,21 @@ class EditorPage(BasePage):
     def _start_merge(self):
         if self.running:
             return
-        if len(self.files) < 2:
-            self.app.toast("至少添加 2 个视频才能合并", "warning")
+        selected = self._merge_paths()
+        if len(selected) < 2:
+            self.app.toast("至少勾选 2 个视频才能合并", "warning")
             return
-        missing = [f for f in self.files if not Path(f).exists()]
+        missing = [f for f in selected if not Path(f).is_file()]
         if missing:
             self.app.toast(f"有 {len(missing)} 个文件不存在", "warning")
             return
-        paths = [Path(f) for f in self.files]
+        paths = [Path(f) for f in selected]
         mode = self.merge_mode.currentData() or MODE_COPY
         out_path = self._merge_output()
         self._begin(f"开始合并 {len(paths)} 个文件（{'无损' if mode == MODE_COPY else '转码'}）",
                     f"输出: {out_path}")
 
         def work():
-            infos = [probe_media(p) for p in paths]
-            problems = check_compatibility(infos)
-            if problems:
-                post_to_main(self._log, f"检测到 {len(problems)} 项参数差异：")
-                for p in problems[:10]:
-                    post_to_main(self._log, f"   · {p}")
-                if mode == MODE_COPY:
-                    post_to_main(self._log, "无损拼接可能失败/花屏，建议改用「兼容转码」")
-            else:
-                post_to_main(self._log, "编码参数一致")
             return concat_media(paths, out_path, mode,
                                 progress=lambda p, m: post_to_main(self._on_progress, p, m),
                                 cancel=self._cancel.is_set)
