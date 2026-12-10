@@ -52,14 +52,18 @@ def _atomic_json(path, data):
     Use the existing pinned store, not a shared fixed .tmp name. Unsupported
     directories and unsafe/occupied files fail closed; recording itself continues.
     """
-    from .media_file_guard import locked_directory
+    from .native_media_directory import locked_directory
     from .recording_file_store import recording_directory
+    from .recording_stream_output import ensure_recording_directory
 
     path = Path(os.path.abspath(path))
     payload = json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
     if len(payload) > 16 * 1024 * 1024:
         raise ValueError("时间轴超过大小限制")
-    with locked_directory(path.parent, create=True):
+    # Existing ancestors must be opened, not repeatedly passed to OPEN_IF.
+    # Creation and the subsequent lifetime pin both reject reparse points.
+    ensure_recording_directory(path.parent)
+    with locked_directory(path.parent):
         with recording_directory(path.parent, write=True) as store:
             before = store.snapshot(path.name, missing_ok=True)
             store.backup_replace(path.name, payload, expected=before)
@@ -140,7 +144,8 @@ class TimelineRecorder:
             # Never interrupt media capture, but do not silently claim persistence.
             if not getattr(self, "_save_failed", False):
                 logging.getLogger(__name__).warning(
-                    "时间轴保存失败（%s），已有文件保留，录制继续", type(error).__name__)
+                    "时间轴保存未确认（%s），请核对正式文件和同目录恢复备份，录制继续",
+                    type(error).__name__, exc_info=True)
             self._save_failed = True
             return False
         self._save_failed = False
