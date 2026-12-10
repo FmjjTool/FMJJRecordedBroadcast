@@ -514,7 +514,8 @@ class LivestreamSummaryPage(BasePage):
         self.preflight_view.setObjectName("summaryPreflightMessages")
         self.preflight_view.setReadOnly(True)
         self.preflight_view.setMinimumHeight(144)
-        self.preflight_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        # Keep native size hints so wrapped status labels cannot underallocate the card.
+        self.preflight_view.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.preflight_view.setPlaceholderText("点击“逐层预检”后显示各阶段测试消息；无需选择转录。")
         self.preflight_view.setMaximumBlockCount(80)
         card.content_layout.addWidget(self.preflight_view, 1)
@@ -524,7 +525,7 @@ class LivestreamSummaryPage(BasePage):
         self.preflight_sample = QPlainTextEdit()
         self.preflight_sample.setReadOnly(True)
         self.preflight_sample.setMinimumHeight(108)
-        self.preflight_sample.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self.preflight_sample.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.preflight_sample.setPlaceholderText("全部测试通过后，仅在这里显示一个样例，不混入正式总结。")
         card.content_layout.addWidget(self.preflight_sample, 1)
         return card
