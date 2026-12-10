@@ -163,19 +163,25 @@ def save_summary(result, source, text, settings, output_dir="", cancel=None):
 
 
 def continue_conversation(conversation_id, question, settings, expected_revision=None,
-                          cancel=None, progress=None):
+                          cancel=None, progress=None, *, preflight=None):
     """Append a complete user/assistant turn atomically after a successful reply.
 
     The per-conversation OS lock spans the model call and save, survives process
     crashes by automatic OS release, and rejects a second in-flight request.
     An optimistic revision check protects clients with a stale displayed history.
     All stored context and all turns are supplied without silent truncation.
+    The model path requires the caller's in-memory preflight gate before the
+    conversation store is opened; the gate is checked again immediately before
+    the model session is created.
     """
     question = str(question or "").strip()
     if not question:
         raise ConversationError("请先输入要继续询问的内容")
     if str(getattr(settings, "mode", "ai")) == "rule":
         raise ConversationError("继续聊天需要模型，请选择模型接口或本地模型")
+    if preflight is None:
+        raise PreflightError("当前模型配置尚未通过逐层预检，请先完成测试消息预检")
+    preflight.require(settings)
     _check_cancel(cancel)
     progress = progress or (lambda _stage, _percent, _message: None)
     store = _store()
