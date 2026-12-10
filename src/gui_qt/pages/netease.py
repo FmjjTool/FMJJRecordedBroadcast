@@ -673,10 +673,10 @@ class NeteasePage(BasePage):
         self.download_btn = QPushButton("下载选中")
         self.download_btn.setProperty("variant", "primary")
         self.download_btn.clicked.connect(self._download_selected)
-        more_menu.addSeparator()
-        self.export_btn = more_menu.addAction("导出选中")
+        # 导出歌曲信息数据：恢复为主界面直接可见的独立按钮（原「音乐信息获取」能力）
+        self.export_btn = QPushButton("导出选中")
         self.export_btn.setToolTip("把勾选结果导出为 Excel/JSON/Markdown（原「音乐信息获取」能力）")
-        self.export_btn.triggered.connect(self._export_selected)
+        self.export_btn.clicked.connect(self._export_selected)
         v.addLayout(bottom)
         self.status_label = QLabel("")
         self.status_label.setStyleSheet("color: palette(placeholder-text);")
@@ -686,6 +686,7 @@ class NeteasePage(BasePage):
         action_row.setSpacing(8)
         action_row.addWidget(self.status_label, 1)
         action_row.addWidget(self.more_btn)
+        action_row.addWidget(self.export_btn)
         action_row.addWidget(self.download_btn)
         v.addLayout(action_row)
 
