@@ -132,6 +132,7 @@ class BiliCommentDialog(QDialog):
         self._icons = []
         self._editable = []
         self._template_controls = []
+        self._splitter_orientation = Qt.Orientation.Horizontal
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
@@ -678,8 +679,17 @@ class BiliCommentDialog(QDialog):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if hasattr(self, "splitter"):
-            self.splitter.setOrientation(Qt.Orientation.Vertical if self.width() < 760 else Qt.Orientation.Horizontal)
+        if not hasattr(self, "splitter"):
+            return
+        orientation = Qt.Orientation.Vertical if self.width() < 760 else Qt.Orientation.Horizontal
+        if orientation == self._splitter_orientation:
+            return
+        self._splitter_orientation = orientation
+        self.splitter.setOrientation(orientation)
+        if orientation == Qt.Orientation.Vertical:
+            self.splitter.setSizes([self.splitter.height() // 2, self.splitter.height() // 2])
+        else:
+            self.splitter.setSizes([self.splitter.width() * 2 // 3, self.splitter.width() // 3])
 
     def reject(self):
         if self.busy:
