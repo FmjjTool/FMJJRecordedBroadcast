@@ -16,6 +16,7 @@ from pathlib import Path
 from .client import CancelledError
 from .conversation_store import ConversationStore, RevisionConflict, StoreError
 from .session import client_session
+from .pipeline import PreflightError
 
 
 class ConversationError(RuntimeError):

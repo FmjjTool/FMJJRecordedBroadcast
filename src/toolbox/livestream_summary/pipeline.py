@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Callable
 
 from toolbox import livestream_summary_rule as rule
-from toolbox.livestream_summary.client import CancelledError, ChatClient
+from toolbox.livestream_summary.client import CancelledError, ChatClient, ChatError
 from toolbox.livestream_summary.knowledge import load_catalog
 from toolbox.livestream_summary.rules import RULE_DIR, load_rules
 
@@ -238,6 +238,162 @@ def run(text: str, filename: str, client: ChatClient, *,
                               "rule_revision": rules.revision,
                               "reference_sources": list(references.sources),
                           })
+
+
+PREFLIGHT_STAGES = (
+    ("connection", "模型连接"), ("rules", "规则与输入"),
+    ("extract", "信息点提取"), ("references", "参考选片"),
+    ("final", "终稿生成"), ("validate", "格式校验"),
+    ("repair", "格式修复"), ("sample", "测试样例"),
+)
+_PREFLIGHT_FACTS = ("测试曲目甲", "第九版", "周五")
+_PREFLIGHT_TEXT = (
+    "以下全部为虚构的接口测试材料，不是真实直播，也不对应资料库中的作品。\n"
+    "今天只测试一件事：虚构歌曲《测试曲目甲》的编曲已经完成第九版，"
+    "计划周五复核。请保留歌曲名、版本和复核时间这三个事实。"
+    "没有提到其他作品、演出、真实人物或历史事件。"
+)
+_PREFLIGHT_FILENAME = "2026-01-02_合成测试.txt"
+
+
+@dataclass(frozen=True)
+class PreflightEvent:
+    stage: str
+    title: str
+    status: str
+    message: str
+
+
+@dataclass(frozen=True)
+class PreflightResult:
+    sample: str
+    requests: int
+    events: tuple[PreflightEvent, ...]
+
+
+class PreflightError(RuntimeError):
+    """A fixed, path- and credential-free preflight rejection."""
+
+
+def preflight_error(error: Exception) -> str:
+    """Never expose provider bodies, model replies, paths or unknown exceptions."""
+    if isinstance(error, ChatError):
+        status = re.search(r"HTTP ([1-5][0-9]{2})\b", str(error))
+        if status:
+            code = status.group(1)
+            return f"模型请求未通过（HTTP {code}），请检查接口权限、模型和服务状态后重试"
+        return "模型请求或响应未通过，请检查连接、接口格式和输出长度后重试"
+    return "预检未完成，请检查模型、规则及运行环境后重试"
+
+
+def run_preflight(client: ChatClient, *, progress=None, cancel=None,
+                  max_tokens: int = 8192) -> PreflightResult:
+    """Exercise the actual full-text pipeline using synthetic facts only.
+
+    No source files, history stores or exports are opened. The reference selector
+    must choose [] for these fictional facts, so no real record is read. A final
+    deliberate title corruption always exercises the real repair prompt as well.
+    Only fixed diagnostics and one validated sample leave this use case.
+    """
+    events = []
+    titles = dict(PREFLIGHT_STAGES)
+    current = "connection"
+    initial_requests = client.requests_made
+
+    def emit(stage, status, message):
+        nonlocal current
+        current = stage
+        event = PreflightEvent(stage, titles[stage], status, message)
+        events.append(event)
+        if progress:
+            progress(event)
+        _check_cancel(cancel)
+
+    def has_facts(text):
+        return all(fact in text for fact in _PREFLIGHT_FACTS)
+
+    class ProbeClient:
+        @property
+        def requests_made(self):
+            return client.requests_made
+
+        def chat(self, system, user, **kwargs):
+            reply = client.chat(system, user, **kwargs)
+            _check_cancel(cancel)
+            if current == "extract" and not has_facts(reply):
+                raise PreflightError("信息点提取未保留三个合成测试事实，请检查模型能力后重试")
+            if current == "references":
+                # Parse with the same bounded, allow-listed selector as production.
+                catalog = load_catalog(load_rules().root)
+                if catalog.select(reply):
+                    raise PreflightError("参考选片未按虚构材料返回空数组，请检查模型指令遵循能力后重试")
+            return reply
+
+    def pipeline_progress(stage, _percent, _message):
+        # Never relay model replies, filenames, rules paths or arbitrary messages.
+        if stage == "read":
+            emit("rules", "running", "读取内置规则与固定合成材料，不读取用户转录")
+        elif stage == "extract":
+            emit("rules", "passed", "规则、纠错、分类、模板及索引已读取")
+            emit("extract", "running", "使用正式全文提示提取三个合成测试事实")
+        elif stage == "references":
+            if current == "references":
+                return  # A retry does not complete its own stage.
+            emit("extract", "passed", "歌曲名、版本和复核时间均已保留")
+            emit("references", "running", "验证选片数组；虚构材料不应关联真实记录")
+        elif stage == "final":
+            if current == "final":
+                return
+            emit("references", "passed", "选片数组已验证，未读取真实参考记录")
+            emit("final", "running", "使用正式模板与完整合成材料生成终稿")
+        elif stage == "validate":
+            emit("final", "passed", "已收到终稿，继续检查结构与测试事实")
+            emit("validate", "running", "核对标题、首尾标注、七级顺序及条目格式")
+        elif stage == "repair":
+            emit("repair", "running", "终稿格式需要修复，继续使用正式修复提示")
+
+    try:
+        _check_cancel(cancel)
+        emit("connection", "running", "发送固定短消息验证模型连接")
+        acknowledgement = client.test_connection(cancel=cancel)
+        _check_cancel(cancel)
+        if str(acknowledgement).strip().upper() != "OK":
+            raise PreflightError("模型连接未返回指定测试确认，请检查接口和模型后重试")
+        emit("connection", "passed", "模型连接正常，已返回指定测试确认")
+        result = run(_PREFLIGHT_TEXT, _PREFLIGHT_FILENAME, ProbeClient(),
+                     progress=pipeline_progress, cancel=cancel, max_tokens=max_tokens)
+        if result.problems or not has_facts(result.text):
+            raise PreflightError("终稿未通过格式或合成事实检查，请检查模型能力与输出长度后重试")
+        emit("validate", "passed", "七级纯文本格式与三个合成测试事实均已通过")
+
+        emit("repair", "running", "故意破坏测试标题，验证格式识别与修复能力")
+        damaged = "错误的合成测试标题\n" + result.text.partition("\n")[2]
+        problems = validate_output(damaged, "20260102")
+        if not problems:
+            raise PreflightError("格式校验未识别故意破坏的标题，预检拒绝放行")
+        context = result.conversation_context
+        repaired = client.chat(
+            context["system"], _repair_user(damaged, problems, "20260102",
+                context["notes"], _PREFLIGHT_FILENAME, context["transcript_corrected"]),
+            temperature=0.2, max_tokens=max_tokens, cancel=cancel)
+        _check_cancel(cancel)
+        if (validate_output(repaired, "20260102") or not has_facts(repaired)
+                or len(repaired) > 32768):
+            raise PreflightError("格式修复未通过或丢失测试事实，请检查模型能力后重试")
+        emit("repair", "passed", "故意破坏的格式已识别并修复，测试事实保持完整")
+        emit("sample", "passed", "全部阶段已完成；测试样例只在此展示，不保存会话或导出")
+        return PreflightResult(repaired, client.requests_made - initial_requests, tuple(events))
+    except CancelledError:
+        event = PreflightEvent(current, titles[current], "cancelled", "已取消，尚未放行正式使用")
+        if progress:
+            progress(event)
+        raise
+    except Exception as error:
+        message = str(error) if isinstance(error, PreflightError) else preflight_error(error)
+        event = PreflightEvent(current, titles[current], "failed", message)
+        if progress:
+            progress(event)
+        raise PreflightError(message) from None
 
 
 def run_rule(text: str, filename: str, max_per_dim: int = 30,
