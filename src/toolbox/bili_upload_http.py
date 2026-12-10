@@ -126,12 +126,21 @@ class Session:
 
     def close(self):
         self.headers.clear()
+        self.discard_connections()
+        self.closed = True
+
+    def discard_connections(self):
+        """丢弃所有已完成请求的连接，保留会话配置供后续新请求使用。
+
+        长时间上传后，服务端可能已回收一条本地仍显示打开的空闲连接。
+        调用方在请求阶段切换前使用此方法，可以让下一次请求重新建连，
+        而不会重发任何已经开始的外部写入。
+        """
         with self._pool_lock:
             connections = list(self._pool.values())
             self._pool.clear()
         for connection in connections:
             self._drop(connection)
-        self.closed = True
 
     def get(self, url, **kwargs):return self.request('GET', url, **kwargs)
     def put(self, url, **kwargs):return self.request('PUT', url, **kwargs)

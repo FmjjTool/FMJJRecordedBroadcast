@@ -726,6 +726,10 @@ class BiliUploader:
                                     init["upload_id"], complete_before, total_size)
         if (path.stat().st_size, path.stat().st_mtime_ns) != before:
             raise UploadError("上传期间视频变化，本次不投稿")
+        # 初始化与分片传输之间可能相隔很久；服务端会回收空闲连接，
+        # 但本地 socket 仍可能看起来可用。合并请求必须重新建连，
+        # 只丢弃已完成请求的连接，不重发任何已开始的外部写入。
+        self.upos.discard_connections()
         result = self._json(self.upos, 'POST', url, headers=headers, json={'parts':parts}, params={
             'output':'json', 'name':path.name, 'profile':'ugcfx/bup',
             'uploadId':init['upload_id'], 'biz_id':biz_id})
