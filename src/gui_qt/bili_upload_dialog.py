@@ -48,11 +48,13 @@ class BiliUploadDialog(QDialog):
     progress = Signal(object, object, str)
 
     def __init__(self, parent=None, paths=None, *, work_dir=None, blocked_paths=()):
-        super().__init__(parent)
+        # Qt parent 会建立原生 owner，非模态也始终压在主窗口上；逻辑宿主单独保留。
+        super().__init__(None, Qt.WindowType.Window)
+        self._owner = parent
+        if parent is not None:
+            parent.destroyed.connect(self.deleteLater)
         self.setWindowTitle("B站视频上传 · 文案与分P预览")
         self.resize(820, 890)
-        # 独立窗口（和直播录制二级界面一样），开着也能继续操作主界面
-        self.setWindowFlag(Qt.WindowType.Window, True)
         self.setModal(False)
         self.paths = BU.unique_video_paths(paths or [])
         self.work_dir = str(work_dir or getattr(getattr(parent, "app", None), "work_dir", ""))
@@ -318,7 +320,7 @@ class BiliUploadDialog(QDialog):
     def load_workspace(self):
         if self._closed or self.busy:
             return
-        root = str(getattr(getattr(self.parentWidget(), "app", None), "work_dir", self.work_dir))
+        root = str(getattr(getattr(self._owner, "app", None), "work_dir", self.work_dir))
         if root != self.work_dir:
             self.paths = []
             self._records = []
@@ -330,7 +332,7 @@ class BiliUploadDialog(QDialog):
         def done(records, error):
             if self._closed or generation != self._scan_generation:
                 return
-            current = str(getattr(getattr(self.parentWidget(), "app", None), "work_dir", self.work_dir))
+            current = str(getattr(getattr(self._owner, "app", None), "work_dir", self.work_dir))
             if current != root:
                 self._selection_modified = False
                 self.load_workspace()
@@ -351,7 +353,7 @@ class BiliUploadDialog(QDialog):
                        {record["path"] for record in visible if record["renamed"]})
             self.set_video_list(visible, checked)
             self.status.setText(f"已读取工作目录：{self._selected_day} 共 {len(visible)} 个视频，勾选 {len(self.selected_paths())} 个")
-        run_bg(lambda: BU.scan_workspace_videos(root), done, owner=self.parentWidget())
+        run_bg(lambda: BU.scan_workspace_videos(root), done, owner=self._owner)
 
     def selected_paths(self):
         return checked_paths(self.files)
@@ -595,7 +597,7 @@ class BiliUploadDialog(QDialog):
             visit(data.get("typelist") or data.get("type_list") or [])
             self.categories.setCurrentIndex(max(0, self.categories.findData(current)))
             self.categories.blockSignals(False)
-        run_bg(work, done, owner=self.parentWidget())
+        run_bg(work, done, owner=self._owner)
 
     def show_history(self):
         if self.busy:
@@ -733,7 +735,7 @@ class BiliUploadDialog(QDialog):
                 if result.get("cover_note"):
                     text += "；" + result["cover_note"]
                 self.status.setText(text)
-        run_bg(work, done, owner=self.parentWidget())
+        run_bg(work, done, owner=self._owner)
 
     def _offer_release(self, paths):
         """被防重拦截时就地提供人工放行：先在官方投稿管理核对，再解除标记重投。"""
@@ -826,11 +828,13 @@ def open_upload_window(parent, paths=None, *, work_dir=None, blocked_paths=()):
             window.reopen(paths or (), blocked_paths)
         else:
             window.merge_paths(paths or (), blocked_paths)
+        window.setModal(False)
+        window.setWindowModality(Qt.WindowModality.NonModal)
     except RuntimeError:      # 旧窗口的 Qt 对象已被回收，重建一个
         window = BiliUploadDialog(parent, paths, work_dir=work_dir, blocked_paths=blocked_paths)
         parent._bili_upload_window = window
-    window.setModal(False)
-    window.setWindowModality(Qt.WindowModality.NonModal)
+        window.setModal(False)
+        window.setWindowModality(Qt.WindowModality.NonModal)
     window.show()
     window.raise_()
     window.activateWindow()
