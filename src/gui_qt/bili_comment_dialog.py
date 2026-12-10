@@ -32,13 +32,18 @@ def _preview(label, image):
     """Qt only receives bounded, already-decoded RGBA pixels from the worker."""
     if image is None:
         label.clear()
+        label.setMinimumHeight(80)
         label.setToolTip("")
         label.setText("未选择图片 · 本次仅发送文字")
         return
     # Keep the previous draft preview if validation of a replacement fails.
     pixels = safe_image.qimage_from_raster(image.preview)
-    label.setPixmap(QPixmap.fromImage(pixels).scaled(
-        200, 160, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+    pixmap = QPixmap.fromImage(pixels).scaled(
+        200, 160, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    # The scroll area may compress QLabel below its pixmap size hint. Reserve
+    # the complete logical image height; small windows scroll the form instead.
+    label.setMinimumHeight(max(80, pixmap.deviceIndependentSize().toSize().height()))
+    label.setPixmap(pixmap)
     label.setToolTip(f"评论图片 {image.width} × {image.height} · 已移除元数据")
 
 
