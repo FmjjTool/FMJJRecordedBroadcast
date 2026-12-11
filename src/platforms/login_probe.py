@@ -22,7 +22,7 @@ _REASONS = frozenset({
     'invalid_input', 'missing_fields', 'busy', 'cancelled', 'timeout',
     'network', 'platform_restricted', 'response_incompatible',
     'identity_mismatch', 'cleanup_failed', 'unsupported', 'unknown',
-    'web_verification_unsupported',
+    'web_verification_unsupported', 'profile_unconfirmed',
 })
 _ROUTES = {
     'bilibili': ('api.bilibili.com', '/x/web-interface/nav', 'https://www.bilibili.com/'),
@@ -34,6 +34,10 @@ _ROUTES = {
     'qq': ('c.y.qq.com', '/rsc/fcgi-bin/fcg_get_profile_homepage.fcg', 'https://y.qq.com/'),
     'netease': ('music.163.com', '/api/nuser/account/get', 'https://music.163.com/'),
 }
+_KUWO_BROWSER_ROUTE = (
+    'vip1.kuwo.cn', '/vip/v2/sysinfo',
+    'https://vip1.kuwo.cn/vip/added/vip_2016/index.jsp?from=1',
+)
 
 
 class _ProbeError(ValueError):
@@ -168,6 +172,13 @@ def _qq_hash(key):
 def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
     host, path, referer = _ROUTES[provider]
     form = None
+    kuwo_browser = False
+    if provider == 'kuwo':
+        uid, session, token = _kuwo_credentials(cookie)
+        kuwo_browser = bool(uid and session)
+        if kuwo_browser:
+            host, path, referer = _KUWO_BROWSER_ROUTE
+            path += '?' + urlencode({'op': 'gui', 'uid': uid, 'sid': session})
     if provider == 'netease':
         # Retain the existing legacy self request; this is not the website's
         # newer encrypted weapi protocol or a caller-supplied profile lookup.
@@ -210,14 +221,18 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
         connection.putrequest('POST' if form is not None else 'GET', path,
                               skip_accept_encoding=True)
         headers = {'User-Agent': user_agent, 'Accept': 'application/json',
-                   'Referer': referer, 'Cookie': cookie,
+                   'Referer': referer,
                    'Accept-Encoding': 'identity', 'Connection': 'close'}
+        if not kuwo_browser:
+            headers['Cookie'] = cookie
+        # The fixed Kuwo browser servlet consumes only uid/sid query fields.
+        # Do not forward unrelated website cookies to the membership host.
         if form is not None:
             headers.update({'Origin': 'https://' + host,
                             'Content-Type': 'application/x-www-form-urlencoded',
                             'Content-Length': str(len(form))})
-        if provider == 'kuwo':
-            headers['csrf'] = _kuwo_token(cookie)
+        if provider == 'kuwo' and not kuwo_browser:
+            headers['csrf'] = token
         for key, value in headers.items():
             budget.check()
             connection.putheader(key, value)
@@ -261,7 +276,10 @@ def _exchange(provider, cookie, user_agent, budget, *, weibo_uid=None):
             raise _ProbeError('Login service unavailable', reason='network')
         if response.status_code != 200:
             raise _ProbeError('Login response unavailable')
-        if response.headers.get('content-type', '').split(';', 1)[0].strip().lower() != 'application/json':
+        media = response.headers.get('content-type', '').split(';', 1)[0].strip().lower()
+        # This exact legacy servlet labels its JSON text/html. Still require
+        # strict bounded JSON below; never execute HTML, JSONP or script text.
+        if media != 'application/json' and not (kuwo_browser and media == 'text/html'):
             raise _ProbeError('Invalid login response type')
         if (response.content_length is not None
                 and response.content_length > MAX_BODY_BYTES - budget.body_bytes):
@@ -443,42 +461,77 @@ def _qqgroup_profile(payload, name):
     return {'ok': True, 'username': name}
 
 
-def _kuwo_token(cookie):
-    token = None
+def _kuwo_credentials(cookie):
+    """Validate all relevant fields before selecting one fixed route, no fallback."""
+    if (type(cookie) is not str or not 0 < len(cookie) <= 16384
+            or any(ord(ch) < 32 or ord(ch) > 126 for ch in cookie)):
+        raise _ProbeError('Invalid login verification field', reason='invalid_input')
+    fields = {}
     for part in cookie.split(';'):
         key, separator, value = part.lstrip(' ').partition('=')
-        if key.strip() != 'kw_token':
+        if key.strip() not in ('userid', 'websid', 'kw_token'):
             continue
-        if not separator or key != key.strip() or token is not None:
+        if not separator or key != key.strip() or key in fields:
             raise _ProbeError('Invalid login verification field', reason='invalid_input')
-        token = value
-    if token is None:
-        # New browser sessions use userid/websid, not this legacy csrf field.
-        # Recognize that format only to explain the detection gap. Neither
-        # local field proves that the service still accepts the session.
-        fields = {}
-        for part in cookie.split(';'):
-            key, separator, value = part.lstrip(' ').partition('=')
-            if key.strip() not in ('userid', 'websid'):
-                continue
-            if not separator or key != key.strip() or key in fields:
-                raise _ProbeError('Invalid login verification field', reason='invalid_input')
-            fields[key] = value
-        uid, session = fields.get('userid', ''), fields.get('websid', '')
-        if ((uid and (not 0 < len(uid) <= 20
-                      or any(ch < '0' or ch > '9' for ch in uid)
-                      or not uid.lstrip('0')))
-                or (session and (len(session) > 4096
-                                 or any(ord(ch) < 33 or ord(ch) > 126 for ch in session)))):
+        fields[key] = value
+    uid, session, token = (fields.get(key, '') for key in ('userid', 'websid', 'kw_token'))
+    if (uid and (not 0 < len(uid) <= 20
+                 or any(ch < '0' or ch > '9' for ch in uid) or not uid.lstrip('0'))):
+        raise _ProbeError('Invalid login verification field', reason='invalid_input')
+    for key in ('websid', 'kw_token'):
+        value = fields.get(key, '')
+        if ((value or key == 'kw_token' and key in fields)
+                and (not 0 < len(value) <= 4096
+                     or any(ord(ch) < 33 or ord(ch) > 126 for ch in value))):
             raise _ProbeError('Invalid login verification field', reason='invalid_input')
-        if uid and session:
-            raise _ProbeError('Browser login verification unavailable',
-                              reason='web_verification_unsupported')
+    if not (uid and session) and not token:
         raise _ProbeError('Login verification unavailable', reason='missing_fields')
-    if (not 0 < len(token) <= 4096
-            or any(ord(ch) < 33 or ord(ch) > 126 for ch in token)):
-        raise _ProbeError('Login verification unavailable', reason='invalid_input')
-    return token
+    # Prefer the complete browser pair, even if the legacy csrf field coexists.
+    # Their presence chooses a protocol; only the server can confirm validity.
+    return uid.lstrip('0'), session, token
+
+
+def _kuwo_browser_profile(payload, uid):
+    """Management display only: accept a session-dependent, bound profile."""
+    meta = payload.get('meta')
+    if (type(meta) is not dict or type(meta.get('code')) is not int
+            or meta['code'] != 200 or 'data' not in payload):
+        raise _ProbeError('Unrecognized login response code')
+    data = payload['data']
+    if data is None:
+        # The invalid/absent-session controls also return code=200, data=null.
+        # This is not enough to establish an expiry contract for every account.
+        raise _ProbeError('Login profile unconfirmed', reason='profile_unconfirmed')
+    if type(data) is not dict:
+        raise _ProbeError('Invalid login profile structure')
+    identities = []
+    for key in ('UID', 'uid', 'ID', 'id', 'USERID', 'userId', 'userid'):
+        if key not in data:
+            continue
+        value = data[key]
+        if type(value) is int:
+            value = str(value)
+        if (type(value) is not str or not 0 < len(value) <= 20
+                or any(ch < '0' or ch > '9' for ch in value) or not value.lstrip('0')):
+            raise _ProbeError('Invalid login profile identity')
+        identities.append(value.lstrip('0'))
+    if any(value != uid for value in identities):
+        raise _ProbeError('Inconsistent login profile identity', reason='identity_mismatch')
+    names = []
+    for key in ('NICKNAME', 'NAME'):
+        if key not in data:
+            continue
+        value = data[key]
+        if (type(value) is not str or len(value) > 256
+                or any(ord(ch) < 32 or 127 <= ord(ch) <= 159
+                       or 0xD800 <= ord(ch) <= 0xDFFF or ch in '\u2028\u2029'
+                       for ch in value)):
+            raise _ProbeError('Invalid login profile name')
+        names.append(value.strip())
+    name = next((value for value in names if value), '')
+    if not identities or not name:
+        raise _ProbeError('Login profile unconfirmed', reason='profile_unconfirmed')
+    return {'ok': True, 'username': name}
 
 
 def _kuwo_profile(payload):
@@ -688,7 +741,7 @@ def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
             return unknown('invalid_input')
     else:
         cookie = cookie.strip()
-    if with_reason or provider in ('qqgroup', 'qq', 'netease'):
+    if with_reason or provider in ('qqgroup', 'kuwo', 'qq', 'netease'):
         if timeout is not None and (type(timeout) not in (int, float)
                                     or not 0 < timeout <= 30 or not math.isfinite(timeout)):
             return unknown('invalid_input')
@@ -705,7 +758,7 @@ def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
             return unknown('invalid_input')
     if provider == 'kuwo':
         try:
-            _kuwo_token(cookie)
+            kuwo_uid, kuwo_session, _token = _kuwo_credentials(cookie)
         except _ProbeError as error:
             return unknown(error.reason)
         except Exception:
@@ -718,7 +771,7 @@ def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
         except Exception:
             return unknown('unknown')
     budget = _Budget(cancelled)
-    if (with_reason or provider in ('qqgroup', 'qq', 'netease')) and timeout is not None:
+    if (with_reason or provider in ('qqgroup', 'kuwo', 'qq', 'netease')) and timeout is not None:
         budget.deadline = min(budget.deadline, time.monotonic() + timeout)
     if with_reason:
         wait_until = min(budget.deadline, time.monotonic() + 1.0)
@@ -745,7 +798,8 @@ def verify_login(provider: str, cookie: str, *, user_agent: str = 'Mozilla/5.0',
         elif provider == 'qqgroup':
             result = _qqgroup_profile(payload, qq_name)
         elif provider == 'kuwo':
-            result = _kuwo_profile(payload)
+            result = (_kuwo_browser_profile(payload, kuwo_uid) if kuwo_uid and kuwo_session
+                      else _kuwo_profile(payload))
         elif provider == 'qq':
             result = _qq_profile(payload, qq_uid)
         elif provider == 'netease':
