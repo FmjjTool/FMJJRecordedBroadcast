@@ -494,50 +494,69 @@ def main():
     with _startup_phase("显示主窗口"):
         win.show()
 
-    # 延后启动检查，并在后台探测 ffmpeg：仅用 singleShot 延后仍会在
-    # 主线程等待子进程（最坏 5s），期间窗口无法响应。
+    # 延后并在后台探测 FFmpeg；短暂超时只复检一次，不阻塞首屏或要求确认。
     def _post_startup_checks():
+        import logging
+        import threading
         from gui_qt.common import run_bg
+
+        stopping = threading.Event()
+        app.aboutToQuit.connect(stopping.set)
+        logger = logging.getLogger("startup")
 
         def _probe_ffmpeg():
             with _startup_phase("检查媒体运行环境"):
-                # 与依赖检测、媒体执行共用来源校验和受控执行，禁止空路径启动。
                 from toolbox.utils import find_ffmpeg_exe
                 from toolbox.media_runtime import media_process_environment
                 from toolbox.component_trust import ComponentTrustError
                 from toolbox.subprocess_guard import ProcessError, run
-                try:
-                    executable = find_ffmpeg_exe(strict=True)
-                    run([executable, "-version"], capture_output=True, timeout=5,
-                        max_output_bytes=64 * 1024, check=True,
-                        env=media_process_environment())
-                except FileNotFoundError:
-                    return "missing", ""
-                except ComponentTrustError as exc:
-                    return "trust", str(exc)
-                except ProcessError as exc:
-                    return exc.reason, ""
-                except Exception:
-                    return "failed", ""
-                return "ok", ""
+                for attempt, timeout in enumerate((5, 15), 1):
+                    if stopping.is_set():
+                        return "cancelled", ""
+                    started = _startup_clock.perf_counter()
+                    try:
+                        # 每次都重新校验当前来源，不绕过校验或切换其它程序。
+                        executable = find_ffmpeg_exe(strict=True)
+                        run([executable, "-version"], capture_output=True, timeout=timeout,
+                            max_output_bytes=64 * 1024, check=True,
+                            env=media_process_environment(), cancel=stopping.is_set)
+                        kind = "ok"
+                    except FileNotFoundError:
+                        kind = "missing"
+                    except ComponentTrustError:
+                        kind = "trust"
+                    except ProcessError as exc:
+                        kind = exc.reason if exc.reason in {
+                            "input", "start", "timeout", "cancelled", "output", "pipe",
+                            "tree", "cleanup", "exit"} else "failed"
+                    except Exception:
+                        kind = "failed"
+                    # 只记录固定分类及耗时，不输出路径、子进程正文或异常详情。
+                    log = logger.info if kind in {"ok", "cancelled"} else logger.warning
+                    log("FFmpeg 启动检查：attempt=%d result=%s elapsed_ms=%.0f",
+                        attempt, kind, (_startup_clock.perf_counter() - started) * 1000)
+                    if kind == "timeout" and attempt == 1 and not stopping.is_set():
+                        continue
+                    return kind, ""
 
         def _on_ffmpeg_checked(_result, err):
-            # run_bg 的完成回调回到主线程，提示框及浏览器检查保持原顺序。
-            # run_bg 将未捕获异常转成字符串；分类由 worker 返回，不能依赖 err 类型。
-            kind, detail = _result if _result is not None else ("failed", "")
-            if err is not None or kind != "ok":
+            # 完成回调回到主线程。超时不等于缺失，不缓存成功或修改媒体功能状态。
+            kind, _detail = _result if _result is not None else ("failed", "")
+            if err is not None:
+                kind = "failed"
+                logger.warning("FFmpeg 启动检查：result=worker_failed")
+            if stopping.is_set() or kind == "cancelled":
+                return
+            if kind != "ok":
                 if kind == "missing":
-                    reason = "未找到可用的 FFmpeg，请检查本地安装与路径设置。"
+                    reason = "未找到可用的 FFmpeg"
                 elif kind == "trust":
-                    reason = f"FFmpeg 路径或组件校验未通过：{detail}"
+                    reason = "FFmpeg 路径或组件校验未通过"
                 elif kind == "timeout":
-                    reason = "FFmpeg 运行检查超时。"
+                    reason = "FFmpeg 启动检查及复检均超时，尚未确认可用"
                 else:
-                    reason = "FFmpeg 运行检查失败，请检查本地程序是否可运行。"
-                QMessageBox.warning(
-                    win, "媒体环境检查",
-                    reason + "\n\n请到「全局设置 → 运行环境与组件」检查依赖及 FFmpeg 位置。"
-                )
+                    reason = "FFmpeg 启动检查失败，尚未确认可用"
+                win.toast(reason + "；请在全局设置 → 运行环境与组件中检查。", "warning")
 
             # 浏览器环境只读注册表等本地信息，耗时很短。
             try:
