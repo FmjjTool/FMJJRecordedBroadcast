@@ -22,6 +22,7 @@ _REASONS = frozenset({
     'invalid_input', 'missing_fields', 'busy', 'cancelled', 'timeout',
     'network', 'platform_restricted', 'response_incompatible',
     'identity_mismatch', 'cleanup_failed', 'unsupported', 'unknown',
+    'web_verification_unsupported',
 })
 _ROUTES = {
     'bilibili': ('api.bilibili.com', '/x/web-interface/nav', 'https://www.bilibili.com/'),
@@ -452,6 +453,27 @@ def _kuwo_token(cookie):
             raise _ProbeError('Invalid login verification field', reason='invalid_input')
         token = value
     if token is None:
+        # New browser sessions use userid/websid, not this legacy csrf field.
+        # Recognize that format only to explain the detection gap. Neither
+        # local field proves that the service still accepts the session.
+        fields = {}
+        for part in cookie.split(';'):
+            key, separator, value = part.lstrip(' ').partition('=')
+            if key.strip() not in ('userid', 'websid'):
+                continue
+            if not separator or key != key.strip() or key in fields:
+                raise _ProbeError('Invalid login verification field', reason='invalid_input')
+            fields[key] = value
+        uid, session = fields.get('userid', ''), fields.get('websid', '')
+        if ((uid and (not 0 < len(uid) <= 20
+                      or any(ch < '0' or ch > '9' for ch in uid)
+                      or not uid.lstrip('0')))
+                or (session and (len(session) > 4096
+                                 or any(ord(ch) < 33 or ord(ch) > 126 for ch in session)))):
+            raise _ProbeError('Invalid login verification field', reason='invalid_input')
+        if uid and session:
+            raise _ProbeError('Browser login verification unavailable',
+                              reason='web_verification_unsupported')
         raise _ProbeError('Login verification unavailable', reason='missing_fields')
     if (not 0 < len(token) <= 4096
             or any(ord(ch) < 33 or ord(ch) > 126 for ch in token)):
@@ -561,7 +583,19 @@ def _qq_profile(payload, uid):
     if type(data) is not dict or type(data.get('creator')) is not dict:
         raise _ProbeError('Invalid login profile structure')
     creator = data['creator']
-    if _qq_uid(creator.get('uin')) != uid:
+    returned_uid = creator.get('uin')
+    if type(returned_uid) is int and returned_uid == 0:
+        # The fixed userid=0 self route can redact the numeric identity while
+        # returning its encrypted identity. Accept only the observed successful
+        # shape, never string/bool zero or a local nickname/credential fallback.
+        # This confirms the current session for management display only; the
+        # independent business identity contract still requires a stable ID.
+        encrypted_uid = creator.get('encrypt_uin')
+        if (type(payload.get('subcode')) is not int or payload['subcode'] != 0
+                or type(encrypted_uid) is not str or not 0 < len(encrypted_uid) <= 256
+                or any(ord(ch) < 33 or ord(ch) > 126 for ch in encrypted_uid)):
+            raise _ProbeError('Invalid login profile identity')
+    elif _qq_uid(returned_uid) != uid:
         raise _ProbeError('Inconsistent login profile identity', reason='identity_mismatch')
     name = creator.get('nick', '')
     if (type(name) is not str or len(name) > 256

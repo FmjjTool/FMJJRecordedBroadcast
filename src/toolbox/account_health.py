@@ -52,6 +52,9 @@ STATE_TEXT = {STATE_OK: "已登录", STATE_WARN: "无法验证", STATE_BAD: "未
 _WARNING_MESSAGES = {
     "invalid_input": ("信息格式不兼容", "登录信息格式不兼容，暂时无法确认账号"),
     "missing_fields": ("缺少校验信息", "缺少校验所需信息，暂时无法确认账号"),
+    "web_verification_unsupported": (
+        "网页登录暂不支持校验",
+        "当前网页登录暂不支持校验，无法确认登录状态；不代表已失效，无需因此反复登录"),
     "busy": ("检测繁忙", "检测繁忙，请稍后点击「验证」重试"),
     "cancelled": ("检测已停止", "检测已停止，可点击「验证」重试"),
     "timeout": ("检测超时", "检测超时，请稍后点击「验证」重试"),
