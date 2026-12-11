@@ -13,9 +13,9 @@ import re
 import tempfile
 from pathlib import Path
 
-from .client import CancelledError
+from .client import CancelledError, ChatError
 from .conversation_store import ConversationStore, RevisionConflict, StoreError
-from .pipeline import PreflightError
+from .session import model_session
 
 
 class ConversationError(RuntimeError):
@@ -174,22 +174,16 @@ def continue_conversation(conversation_id, question, settings, expected_revision
     crashes by automatic OS release, and rejects a second in-flight request.
     An optimistic revision check protects clients with a stale displayed history.
     All stored context and all turns are supplied without silent truncation.
-    The model path requires the caller's in-memory preflight gate before the
-    conversation store is opened; the gate is checked again immediately before
-    the model session is created.
+    Optional diagnostic results never control model use. The legacy preflight
+    argument is accepted for caller compatibility only and is not consulted.
     """
     question = str(question or "").strip()
     if not question:
         raise ConversationError("请先输入要继续询问的内容")
     if str(getattr(settings, "mode", "ai")) == "rule":
         raise ConversationError("继续聊天需要模型，请选择模型接口或本地模型")
-    if preflight is None:
-        raise PreflightError("当前模型配置尚未通过逐层预检，请先完成测试消息预检")
-    grant_check = preflight.guard(settings)
-
     def operation_guard():
         _check_cancel(cancel)
-        grant_check()
 
     operation_guard()
     progress = progress or (lambda _stage, _percent, _message: None)
@@ -229,7 +223,7 @@ def continue_conversation(conversation_id, question, settings, expected_revision
             max_tokens = int(local.get("max_tokens", 8192))
             temperature = float(local.get("temperature", 0.3))
             operation_guard()
-            with preflight.model_session(
+            with model_session(
                     settings, cancel=cancel,
                     progress=lambda percent, message: progress("model", percent, message),
                     check_guard=operation_guard) as client:
@@ -250,8 +244,8 @@ def continue_conversation(conversation_id, question, settings, expected_revision
                 check_cancel=operation_guard)
     except CancelledError:
         raise
-    except PreflightError:
-        raise
+    except ChatError as error:
+        raise ConversationError(f"模型回复失败：{error}；本轮未保存") from None
     except (RevisionConflict, StoreError) as exc:
         raise ConversationError(str(exc)) from None
     except ConversationError:

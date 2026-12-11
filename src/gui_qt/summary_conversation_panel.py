@@ -25,11 +25,10 @@ class SummaryConversationPanel(QWidget):
     busyChanged = Signal(bool)
     PAGE_SIZE = 200
 
-    def __init__(self, owner, settings_provider: Callable, *, preflight, ready_provider: Callable):
+    def __init__(self, owner, settings_provider: Callable, *, ready_provider: Callable):
         super().__init__(owner)
         self.owner = owner
         self._settings_provider = settings_provider
-        self._preflight = preflight
         self._ready_provider = ready_provider
         self._page = 1
         self._pages = 1
@@ -354,7 +353,7 @@ class SummaryConversationPanel(QWidget):
         def work():
             return conversations.continue_conversation(
                 identifier, question, settings, expected_revision=revision,
-                progress=progress, cancel=cancel, preflight=self._preflight)
+                progress=progress, cancel=cancel)
 
         def done(result, error):
             self._sending = False

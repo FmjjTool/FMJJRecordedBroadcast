@@ -45,6 +45,24 @@ class ChatError(RuntimeError):
     """模型接口错误（可直接显示给用户）。"""
 
 
+class ModelReplyError(ChatError):
+    """A fixed diagnostic selected from an allow-list, never provider text."""
+
+    def __init__(self, code):
+        self.code = code if code in _REPLY_ERRORS else "empty"
+        super().__init__(_REPLY_ERRORS[self.code])
+
+
+_REPLY_ERRORS = {
+    "budget": "模型输出长度已达上限，回复未完整生成；请增大最大输出长度或选择合适的模型后重试",
+    "reasoning_only": "模型仅返回推理信息，没有可见回复正文；请检查输出长度、模型和接口格式后重试",
+    "incomplete": "模型回复尚未完成，未采用部分内容；请检查服务状态后重试",
+    "refused": "模型未提供可用正文，服务返回拒绝或过滤状态；请核对输入与服务限制",
+    "tool_call": "模型返回了工具调用而不是回复正文；请使用支持直接文本回复的模型",
+    "empty": "模型返回了空内容（没有可见回复正文）；请检查模型、接口格式和输出长度后重试",
+}
+
+
 class CancelledError(RuntimeError):
     """用户主动停止。"""
 
@@ -283,10 +301,16 @@ def _read_chat_payload(response, cancel=None, *, check_cancel=None):
         raise ChatError("模型接口返回的不是 JSON") from None
 
 
-def _clean_text(content) -> str:
-    text = str(content or "").strip()
-    if not text:
-        raise ChatError("模型返回了空内容")
+def _text_field(value) -> str:
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ChatError("模型返回格式无法解析（正文必须是文本）")
+    return value
+
+
+def _clean_text(content, *, reasoning=False) -> str:
+    text = _text_field(content).strip()
     if text.startswith("```"):
         lines = text.splitlines()
         if lines and lines[0].startswith("```"):
@@ -295,65 +319,122 @@ def _clean_text(content) -> str:
             lines = lines[:-1]
         text = "\n".join(lines).strip()
     if not text:
-        raise ChatError("模型返回了空内容")
+        raise ModelReplyError("reasoning_only" if reasoning else "empty")
     return text
 
 
 def _content(payload: dict) -> str:
     try:
-        message = payload["choices"][0]["message"]
-    except (KeyError, IndexError, TypeError) as exc:
-        raise ChatError("模型返回格式无法解析（缺少 choices[0].message）") from exc
-    content = message.get("content") if isinstance(message, dict) else message
+        choice = payload["choices"][0]
+        message = choice["message"]
+    except (KeyError, IndexError, TypeError):
+        raise ChatError("模型返回格式无法解析（缺少 choices[0].message）") from None
+    if not isinstance(choice, dict) or not isinstance(message, dict):
+        raise ChatError("模型返回格式无法解析（message 必须是对象）")
+    reason = choice.get("finish_reason")
+    if reason == "length":
+        raise ModelReplyError("budget")
+    if reason == "content_filter" or message.get("refusal"):
+        raise ModelReplyError("refused")
+    if reason in ("tool_calls", "function_call") or message.get("tool_calls") or message.get("function_call"):
+        raise ModelReplyError("tool_call")
+    if reason not in (None, "stop"):
+        raise ModelReplyError("incomplete")
+    content = message.get("content")
+    reasoning = bool(message.get("reasoning_content") or message.get("reasoning"))
     if isinstance(content, list):
-        content = "".join(
-            str(part.get("text") or "") if isinstance(part, dict) else str(part)
-            for part in content)
-    return _clean_text(content)
+        parts = []
+        for part in content:
+            if not isinstance(part, dict):
+                raise ChatError("模型返回格式无法解析（正文分块必须是对象）")
+            kind = part.get("type")
+            if kind in (None, "text", "output_text"):
+                parts.append(_text_field(part.get("text")))
+            elif kind in ("thinking", "reasoning"):
+                reasoning = True
+            elif kind == "refusal":
+                raise ModelReplyError("refused")
+        content = "".join(parts)
+    return _clean_text(content, reasoning=reasoning)
 
 
 def _responses_content(payload: dict) -> str:
-    """Extract assistant text from the raw Responses REST representation."""
+    """Accept completed visible text, never reasoning or partial responses."""
     if not isinstance(payload, dict):
         raise ChatError("模型返回格式无法解析（缺少 output）")
+    status = payload.get("status")
+    if status == "incomplete":
+        details = payload.get("incomplete_details")
+        reason = details.get("reason") if isinstance(details, dict) else None
+        code = ("budget" if reason == "max_output_tokens" else
+                "refused" if reason == "content_filter" else "incomplete")
+        raise ModelReplyError(code)
+    if status not in (None, "completed") or payload.get("error"):
+        raise ModelReplyError("incomplete")
     convenience_text = payload.get("output_text")
-    if isinstance(convenience_text, str) and convenience_text.strip():
-        return _clean_text(convenience_text)
-
+    if convenience_text is not None and not isinstance(convenience_text, str):
+        raise ChatError("模型返回格式无法解析（output_text 必须是文本）")
     output = payload.get("output")
+    if output is None and convenience_text is not None:
+        return _clean_text(convenience_text)
     if not isinstance(output, list):
         raise ChatError("模型返回格式无法解析（缺少 output 列表）")
     text_parts: list[str] = []
+    reasoning = False
     for item in output:
-        if not isinstance(item, dict) or item.get("type") != "message":
+        if not isinstance(item, dict):
+            raise ChatError("模型返回格式无法解析（output 分块必须是对象）")
+        if item.get("type") == "reasoning":
+            reasoning = True
             continue
-        if item.get("role") not in (None, "assistant"):
+        if item.get("type") == "function_call":
+            raise ModelReplyError("tool_call")
+        if item.get("type") != "message" or item.get("role") not in (None, "assistant"):
             continue
+        if item.get("status") not in (None, "completed"):
+            raise ModelReplyError("incomplete")
         content = item.get("content")
         if isinstance(content, str):
             text_parts.append(content)
         elif isinstance(content, list):
             for part in content:
                 if not isinstance(part, dict):
-                    continue
-                part_type = part.get("type")
-                if part_type == "output_text":
-                    text_parts.append(str(part.get("text") or ""))
-                elif part_type == "refusal":
-                    text_parts.append(str(part.get("refusal") or ""))
-    return _clean_text("".join(text_parts))
+                    raise ChatError("模型返回格式无法解析（正文分块必须是对象）")
+                if part.get("type") == "output_text":
+                    text_parts.append(_text_field(part.get("text")))
+                elif part.get("type") == "refusal":
+                    raise ModelReplyError("refused")
+        else:
+            raise ChatError("模型返回格式无法解析（message 缺少正文分块）")
+    return _clean_text("".join(text_parts) or convenience_text, reasoning=reasoning)
 
 
 def _anthropic_content(payload: dict) -> str:
     if not isinstance(payload, dict):
         raise ChatError("模型返回格式无法解析（缺少 content）")
+    reason = payload.get("stop_reason")
+    if reason in ("max_tokens", "model_context_window_exceeded"):
+        raise ModelReplyError("budget")
+    if reason == "refusal":
+        raise ModelReplyError("refused")
+    if reason == "tool_use":
+        raise ModelReplyError("tool_call")
+    if reason not in (None, "end_turn", "stop_sequence"):
+        raise ModelReplyError("incomplete")
     content = payload.get("content")
     if not isinstance(content, list):
         raise ChatError("模型返回格式无法解析（缺少 content 列表）")
-    text_parts = [str(block.get("text") or "")
-                  for block in content
-                  if isinstance(block, dict) and block.get("type") == "text"]
-    return _clean_text("".join(text_parts))
+    text_parts, reasoning = [], False
+    for block in content:
+        if not isinstance(block, dict):
+            raise ChatError("模型返回格式无法解析（正文分块必须是对象）")
+        if block.get("type") == "text":
+            text_parts.append(_text_field(block.get("text")))
+        elif block.get("type") in ("thinking", "redacted_thinking"):
+            reasoning = True
+        elif block.get("type") == "tool_use":
+            raise ModelReplyError("tool_call")
+    return _clean_text("".join(text_parts), reasoning=reasoning)
 
 
 def _uses_reasoning_parameters(model: str) -> bool:

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Callable
 
 from toolbox import livestream_summary_rule as rule
-from toolbox.livestream_summary.client import CancelledError, ChatClient, ChatError
+from toolbox.livestream_summary.client import CancelledError, ChatClient, ChatError, ModelReplyError
 from toolbox.livestream_summary.knowledge import load_catalog
 from toolbox.livestream_summary.rules import RULE_DIR, load_rules
 
@@ -141,6 +141,17 @@ def validate_output(output: str, date_text: str | None) -> list[str]:
     return problems
 
 
+def _stage_chat(client, title, system, user, **kwargs):
+    """Attach the failed stage without exposing input or provider payloads."""
+    try:
+        output = client.chat(system, user, **kwargs)
+        if not isinstance(output, str) or not output.strip():
+            raise ModelReplyError("empty")
+        return output
+    except ChatError as error:
+        raise ChatError(f"{title}失败：{error}") from None
+
+
 def run(text: str, filename: str, client: ChatClient, *,
         progress: ProgressCb | None = None,
         cancel: CancelCb | None = None,
@@ -170,17 +181,17 @@ def run(text: str, filename: str, client: ChatClient, *,
 
     _check_cancel(cancel)
     progress("extract", None, f"通读完整转录并提取信息（共 {len(corrected)} 字）")
-    notes = client.chat(
-        rules.extract, _extract_user(corrected, date_text),
+    notes = _stage_chat(
+        client, "信息点提取", rules.extract, _extract_user(corrected, date_text),
         temperature=0.2, max_tokens=max_tokens, cancel=cancel,
         on_wait=lambda message: progress("extract", None, message))
 
     _check_cancel(cancel)
     progress("references", None, "按 Skill 索引核对相关数据库资料")
     if catalog.paths:
-        selection = client.chat(
-            catalog.prompt, _reference_user(notes, date_text, filename),
-            temperature=0, max_tokens=min(max_tokens, 1024), cancel=cancel,
+        selection = _stage_chat(
+            client, "参考资料选片", catalog.prompt, _reference_user(notes, date_text, filename),
+            temperature=0, max_tokens=max_tokens, cancel=cancel,
             on_wait=lambda message: progress("references", None, message))
         _check_cancel(cancel)
         paths = catalog.select(selection)
@@ -194,7 +205,7 @@ def run(text: str, filename: str, client: ChatClient, *,
 
     _check_cancel(cancel)
     progress("final", None, "依据完整转录生成终稿")
-    output = client.chat(final_rules, _final_user(notes, date_text, filename, corrected),
+    output = _stage_chat(client, "终稿生成", final_rules, _final_user(notes, date_text, filename, corrected),
                          temperature=0.3, max_tokens=max_tokens, cancel=cancel,
                          on_wait=lambda message: progress("final", None, message))
     _check_cancel(cancel)
@@ -204,7 +215,7 @@ def run(text: str, filename: str, client: ChatClient, *,
     if problems:
         _check_cancel(cancel)
         progress("repair", None, f"修正 {len(problems)} 处格式问题")
-        output = client.chat(final_rules, _repair_user(output, problems, date_text,
+        output = _stage_chat(client, "格式修复", final_rules, _repair_user(output, problems, date_text,
                                                        notes, filename, corrected),
                              temperature=0.2, max_tokens=max_tokens, cancel=cancel,
                              on_wait=lambda message: progress("repair", None, message))
@@ -372,7 +383,7 @@ def run_preflight(client: ChatClient, *, progress=None, cancel=None,
         damaged = "错误的合成测试标题\n" + result.text.partition("\n")[2]
         problems = validate_output(damaged, "20260102")
         if not problems:
-            raise PreflightError("格式校验未识别故意破坏的标题，预检拒绝放行")
+            raise PreflightError("格式校验未识别故意破坏的标题，本次测试未通过")
         context = result.conversation_context
         repaired = client.chat(
             context["system"], _repair_user(damaged, problems, "20260102",
@@ -386,7 +397,7 @@ def run_preflight(client: ChatClient, *, progress=None, cancel=None,
         emit("sample", "passed", "全部阶段已完成；测试样例只在此展示，不保存会话或导出")
         return PreflightResult(repaired, client.requests_made - initial_requests, tuple(events))
     except CancelledError:
-        event = PreflightEvent(current, titles[current], "cancelled", "已取消，尚未放行正式使用")
+        event = PreflightEvent(current, titles[current], "cancelled", "测试已取消，不影响正式总结或追问")
         if progress:
             progress(event)
         raise

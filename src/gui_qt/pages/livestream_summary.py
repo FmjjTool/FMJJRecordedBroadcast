@@ -35,7 +35,7 @@ from toolbox.config_manager import get_export_subdir
 from toolbox.livestream_summary import config as ls_config
 from toolbox.livestream_summary import conversations, pipeline, sources as transcript_sources
 from toolbox.livestream_summary.client import CancelledError, is_local_base_url
-from toolbox.livestream_summary.session import PreflightGate, client_session, fetch_models
+from toolbox.livestream_summary.session import PreflightGate, client_session, fetch_models, summarize
 
 
 class _ModelSettingsForm(QWidget):
@@ -141,8 +141,8 @@ class LivestreamSummaryPage(BasePage):
         self.generation_scroll.setWidget(generation)
         self.tabs.addTab(self.generation_scroll, "生成总结")
         self.history_panel = SummaryConversationPanel(
-            self, self._history_settings, preflight=self._preflight,
-            ready_provider=self._preflight_ready)
+            self, self._history_settings,
+            ready_provider=lambda: self.mode_combo.currentData() != "rule")
         self.history_panel.busyChanged.connect(self._history_busy_changed)
         self.tabs.addTab(self.history_panel, "历史会话")
         self.tabs.currentChanged.connect(self._tab_changed)
@@ -216,7 +216,7 @@ class LivestreamSummaryPage(BasePage):
             self.app.toast(
                 "本地规则模式不能追问，请在“生成总结”中选择模型接口或本地模型", "info")
             return None
-        if not self._model_settings_ready(settings) or not self._require_preflight(settings):
+        if not self._model_settings_ready(settings):
             return None
         return settings
 
@@ -452,7 +452,7 @@ class LivestreamSummaryPage(BasePage):
         options_row.addWidget(self.test_btn)
         self.preflight_btn = QPushButton("逐层预检")
         self.preflight_btn.setProperty("variant", "secondary")
-        self.preflight_btn.setToolTip("使用合成消息逐层验证；全部通过后才能总结或追问，会产生模型请求")
+        self.preflight_btn.setToolTip("可选：使用合成消息逐层测试，不影响正式总结或追问；会产生模型请求")
         self.preflight_btn.clicked.connect(self._run_preflight)
         self._register_icon(self.preflight_btn, "check")
         options_row.addWidget(self.preflight_btn)
@@ -507,7 +507,7 @@ class LivestreamSummaryPage(BasePage):
     def _build_preflight_card(self) -> ToolSectionCard:
         card = ToolSectionCard("测试消息", "", icon="pulse")
         self._register_icon(card, "pulse", "title")
-        self.preflight_status = QLabel("未开始：请先完成逐层预检，再使用模型总结或追问。")
+        self.preflight_status = QLabel("未开始（可选测试）：不影响正式总结或追问。")
         self.preflight_status.setWordWrap(True)
         card.content_layout.addWidget(self.preflight_status)
         self.preflight_view = QPlainTextEdit()
@@ -734,13 +734,10 @@ class LivestreamSummaryPage(BasePage):
             mode != "rule" and not busy and not self._fetching_models)
         self.preflight_btn.setEnabled(
             mode != "rule" and not busy and not self._fetching_models)
-        ready = mode == "rule" or self._preflight_ready()
         self.start_btn.setEnabled(
             self._source_group is not None and not self._sources_loading
-            and not busy and not self._fetching_models and ready)
-        self.start_btn.setToolTip(
-            "按当前模型设置读取完整转录，提取信息并生成终稿" if ready else
-            "当前模型配置尚未通过逐层预检，请先点击“逐层预检”")
+            and not busy and not self._fetching_models)
+        self.start_btn.setToolTip("按当前设置读取完整转录并生成总结；无需先运行测试")
         if self._sources_loading:
             self.stop_btn.setEnabled(
                 self._sources_cancel is not None and not self._sources_cancel.is_set())
@@ -833,7 +830,7 @@ class LivestreamSummaryPage(BasePage):
         self._refresh_key_status()
         self.app.toast("已清除 API Key", "info")
 
-    # ==================== 测试消息与使用门禁 ====================
+    # ==================== 可选测试消息 ====================
 
     def _invalidate_preflight(self, *_args):
         self._preflight.invalidate()
@@ -842,11 +839,11 @@ class LivestreamSummaryPage(BasePage):
             self._cancel.set()
             self.preflight_status.setText("模型配置已变化，正在停止预检；请按新配置重新测试。")
         else:
-            self.preflight_status.setText("模型配置已变化：请重新完成逐层预检后使用。")
+            self.preflight_status.setText("模型配置已变化，旧测试样例已清空；可直接总结或追问。")
         self._sync_mode(refresh_key=False)
 
     def _preflight_ready(self) -> bool:
-        # Never grant for an unsaved replacement key, even if the old key passed.
+        # A new unsaved key makes the displayed diagnostic result stale only.
         if self.mode_combo.currentData() == "ai" and self.api_key_edit.text().strip():
             return False
         try:
@@ -855,19 +852,6 @@ class LivestreamSummaryPage(BasePage):
         except Exception:
             self._preflight.invalidate()
             return False
-
-    def _require_preflight(self, settings) -> bool:
-        if settings.mode == "rule":
-            return True
-        try:
-            self._preflight.require(settings)
-        except pipeline.PreflightError as error:
-            self.preflight_sample.clear()
-            self.preflight_status.setText(str(error))
-            self.app.toast(str(error), "warning")
-            self._sync_mode(refresh_key=False)
-            return False
-        return True
 
     def _render_preflight_events(self):
         states = {"running": "进行中", "passed": "已完成",
@@ -931,13 +915,13 @@ class LivestreamSummaryPage(BasePage):
                 self.preflight_sample.setPlainText(result.sample)
                 self._last_percent = 100
                 message = (f"已完成：全部 {len(pipeline.PREFLIGHT_STAGES)} 个阶段通过"
-                           f" · {result.requests} 次请求 · 已解锁当前模型配置")
+                           f" · {result.requests} 次请求 · 仅作测试参考")
             else:
                 self._preflight.invalidate()
                 self.preflight_sample.clear()
-                message = ("已取消，尚未放行正式使用" if cancelled else
+                message = ("测试已取消，不影响正式总结或追问" if cancelled else
                            str(error) if isinstance(error, pipeline.PreflightError) else
-                           "预检未完成，请检查模型配置后重新预检")
+                           "测试未完成，请检查模型配置后重试；不影响正式总结或追问")
                 active = next((stage for stage, _title in reversed(pipeline.PREFLIGHT_STAGES)
                                if stage in self._preflight_events), "connection")
                 self._preflight_events[active] = pipeline.PreflightEvent(
@@ -952,7 +936,7 @@ class LivestreamSummaryPage(BasePage):
             self._set_task_status("逐层预检已完成" if ready else "逐层预检已取消" if cancelled else "逐层预检失败")
             self._append_log(message)
             self.app.toast(
-                "逐层预检已完成，可以开始总结或追问" if ready else message,
+                "逐层测试已完成，合成样例仅供参考" if ready else message,
                 "success" if ready else "info" if cancelled else "error")
 
         run_bg(work, done, owner=self)
@@ -1149,7 +1133,7 @@ class LivestreamSummaryPage(BasePage):
         if not self._save_settings(quiet=True):
             return
         settings = self._collect_settings()
-        if not self._model_settings_ready(settings) or not self._require_preflight(settings):
+        if not self._model_settings_ready(settings):
             return
 
         group = self._source_group
@@ -1171,21 +1155,17 @@ class LivestreamSummaryPage(BasePage):
             self._append_log(f"本次来源：{rel}")
 
         def work():
-            # Capture before source reading, so a later re-preflight cannot revive
-            # this task after its original grant has been revoked.
-            check = self._preflight.guard(settings) if settings.mode != "rule" else None
             original = transcript_sources.read_group(group, cancel=cancel)
             text = original.text
-            result = self._preflight.summarize(
+            result = summarize(
                 text, source.name, settings, cancel=cancel, folder=group.date or "",
-                check_guard=check,
                 progress=lambda stage, percent, message: post_to_main(
                     self._on_progress, stage, percent, message, task_id))
             result.stats.update(original.stats)
             post_to_main(self._on_progress, "save", None, "保存历史会话与总结", task_id)
             try:
                 saved = conversations.save_summary(
-                    result, source, text, settings, cancel=cancel, check_guard=check)
+                    result, source, text, settings, cancel=cancel)
                 return result, saved, ""
             except (CancelledError, pipeline.PreflightError):
                 raise

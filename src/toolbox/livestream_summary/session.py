@@ -1,4 +1,7 @@
-"""Client lifetimes and owner-scoped model preflight grants, without Qt state."""
+"""Model lifetimes and optional synthetic diagnostics, without Qt state.
+
+Diagnostic success is display-only; normal model calls never depend on it.
+"""
 
 from __future__ import annotations
 
@@ -112,12 +115,44 @@ def _guarded_session(settings, guard, *, cancel=None, progress=None):
         raise
 
 
-class PreflightGate:
-    """One owner-scoped, in-memory grant; never persist keys or test success.
+@contextmanager
+def model_session(settings, *, cancel=None, progress=None, check_guard=None):
+    """Open a normal model task with cancellation, not a diagnostic grant."""
+    with _guarded_session(settings, check_guard or (lambda: None),
+                          cancel=cancel, progress=progress) as remote:
+        yield remote
 
-    Changes revoke rather than cache grants for old settings. The keyed digest
-    includes the current secret without retaining it, and is never displayed.
-    The lock protects invalidation and completion races, not network calls.
+
+def summarize(text, filename, settings, *, progress=None, cancel=None,
+              folder="", check_guard=None):
+    """Run the selected summary backend; optional testing is never required."""
+    from . import pipeline
+    pipeline._check_cancel(cancel)
+    if check_guard is not None:
+        check_guard()
+    if settings.mode == "rule":
+        result = pipeline.run_rule(text, filename, folder=folder)
+        pipeline._check_cancel(cancel)
+        return result
+
+    def loading(_percent, message):
+        if progress:
+            progress("load", None, message)
+
+    with model_session(settings, cancel=cancel, progress=loading,
+                       check_guard=check_guard) as remote:
+        extra = ({"max_tokens": settings.local["max_tokens"]}
+                 if settings.mode == "local" else {})
+        result = pipeline.run(text, filename, remote, progress=progress,
+                              cancel=cancel, folder=folder, **extra)
+    return result
+
+
+class PreflightGate:
+    """Owner-scoped diagnostic state; never a permission to use the model.
+
+    The private fingerprint only rejects stale test results. It never controls
+    normal summaries or follow-ups and is not persisted or displayed.
     """
 
     def __init__(self):
@@ -159,7 +194,7 @@ class PreflightGate:
     def require(self, settings):
         from .pipeline import PreflightError
         if not self.is_ready(settings):
-            raise PreflightError("当前模型配置尚未通过逐层预检，请先完成测试消息预检")
+            raise PreflightError("当前配置没有有效测试结果；如需诊断可重新测试，不影响正式使用")
 
     def _snapshot_guard(self, settings, fingerprint, generation):
         from .pipeline import PreflightError
@@ -189,15 +224,9 @@ class PreflightGate:
 
     @contextmanager
     def model_session(self, settings, *, cancel=None, progress=None, check_guard=None):
-        """Guard model loading, every request and final backend cleanup."""
-        grant_check = self.guard(settings)
-
-        def check():
-            grant_check()
-            if check_guard is not None:
-                check_guard()
-
-        with _guarded_session(settings, check, cancel=cancel, progress=progress) as remote:
+        """Compatibility entry for normal use, independent of test results."""
+        with model_session(settings, cancel=cancel, progress=progress,
+                           check_guard=check_guard) as remote:
             yield remote
 
     def run(self, settings, *, progress=None, cancel=None):
@@ -243,23 +272,9 @@ class PreflightGate:
 
     def summarize(self, text, filename, settings, *, progress=None, cancel=None,
                   folder="", check_guard=None):
-        """Guard the actual model execution, even when called without a page."""
-        from . import pipeline
-        pipeline._check_cancel(cancel)
-        if settings.mode == "rule":
-            return pipeline.run_rule(text, filename, folder=folder)
-
-        def loading(_percent, message):
-            if progress:
-                progress("load", None, message)
-
-        with self.model_session(settings, cancel=cancel, progress=loading,
-                                check_guard=check_guard) as remote:
-            extra = ({"max_tokens": settings.local["max_tokens"]}
-                     if settings.mode == "local" else {})
-            result = pipeline.run(text, filename, remote, progress=progress,
-                                  cancel=cancel, folder=folder, **extra)
-        return result
+        """Compatibility entry; diagnostic status never controls execution."""
+        return summarize(text, filename, settings, progress=progress, cancel=cancel,
+                         folder=folder, check_guard=check_guard)
 
 
 def fetch_models(base_url: str, api_format: str, api_key: str = "", cancel=None) -> dict:
