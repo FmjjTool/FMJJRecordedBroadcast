@@ -196,13 +196,17 @@ class BackgroundTasks:
 
     def __init__(self):
         self._owners = Counter()
+        self._unowned = object()
         self._lock = threading.RLock()
 
     def acquire(self, owners):
+        # 未识别到页面也保留全局租约，直到业务与排队回调都已完成。
+        owners = tuple(owners) or (self._unowned,)
         with self._lock:
             self._owners.update(owners)
 
     def release(self, owners):
+        owners = tuple(owners) or (self._unowned,)
         with self._lock:
             for owner in owners:
                 self._owners[owner] -= 1
@@ -306,8 +310,20 @@ def run_bg(fn, on_done, *, owner=None):
             result = fn()
         except Exception as e:  # noqa: BLE001
             import logging
-            logging.getLogger(__name__).exception("后台任务执行失败")
-            err = str(e)  # 保持页面已有错误参数契约，完整诊断单独进入脱敏日志。
+            try:
+                logging.getLogger(__name__).exception("后台任务执行失败")
+            except Exception:
+                pass  # 日志设施故障不能跳过完成回调或泄漏任务租约。
+            err = "后台任务执行失败，请查看运行日志后重试。"
+            try:
+                from toolbox.output_privacy import clean_text
+                args = BaseException.args.__get__(e)
+                # 保留常见文本错误的字符串契约；不运行自定义 __str__/repr，
+                # 完整参数、堆栈与异常链仅进入独立的脱敏诊断。
+                if len(args) == 1 and type(args[0]) is str:
+                    err = clean_text(args[0]) or err
+            except Exception:
+                pass
         if token is not None:
             _performance_call(recorder, "task_finished", token, "worker", (time.perf_counter() - started) * 1000, bool(err))
         try:

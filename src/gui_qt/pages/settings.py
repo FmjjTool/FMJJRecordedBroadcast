@@ -652,17 +652,28 @@ class GlobalSettingsPage(BasePage):
         from toolbox.config_manager import save_memory_limit_settings
         self.memory_save_btn.setEnabled(False)
         try:
-            value = save_memory_limit_settings(self.memory_limit.value())
+            try:
+                value = save_memory_limit_settings(self.memory_limit.value())
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception("保存内存设置失败")
+                self._set_status(self.memory_status, "保存内存设置失败：配置不可写或已变化，请检查后重试。", "warn")
+                return
             lifecycle = getattr(self.app, "page_lifecycle", None)
-            if lifecycle is not None:
+            if lifecycle is None:
+                self._set_status(self.memory_status,
+                    "已保存：当前桌面回收器不可用，本会话未生效；下次启动时读取此设置。", "warn")
+                return
+            try:
                 lifecycle.set_memory_limit(value)
-        except Exception:
-            import logging
-            logging.getLogger(__name__).exception("保存内存设置失败")
-            self._set_status(self.memory_status, "保存内存设置失败：配置不可写或已变化，请检查后重试。", "warn")
-        else:
+            except Exception:
+                import logging
+                logging.getLogger(__name__).exception("内存设置已保存，但应用到桌面会话失败")
+                self._set_status(self.memory_status,
+                    "已保存，但当前桌面会话未生效；请稍后重新保存，或在任务结束后自行重启软件。", "warn")
+                return
             self._set_status(self.memory_status,
-                "已关闭自动回收" if value == 0 else f"已保存：{value} MiB 软回收线，当前桌面会话已生效。", "ok")
+                "已保存并关闭自动回收" if value == 0 else f"已保存：{value} MiB 软回收线，当前桌面会话已生效。", "ok")
         finally:
             self.memory_save_btn.setEnabled(True)
 
