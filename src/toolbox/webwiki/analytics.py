@@ -332,7 +332,8 @@ def db_path() -> Path:
 
 
 def log_path() -> Path:
-    return data_dir() / "采集日志.log"
+    from toolbox.config_manager import get_log_path
+    return get_log_path("采集日志.log", "webwiki")
 
 
 def _connect():
@@ -562,9 +563,8 @@ def append_job_log(text: str) -> None:
     """先脱敏再追加；单行16KiB、文件2MiB，满/忙/不可用拒绝新增。"""
     try:
         message = json.loads(json_bytes(clean_message(text)))
-        # A missing directory refuses the record; logging does not create or
-        # migrate an export directory before the shared sink checks its path.
-        append_line(_db_path_ro().with_name("采集日志.log"), message)
+        # Only the log owner may create logs/; business/export roots stay untouched.
+        append_line(log_path(), message)
     except Exception:  # noqa: BLE001 - no raw diagnostic fallback
         pass
 

@@ -34,7 +34,8 @@ def _config_dir() -> Path:
 
 def log(message: str) -> None:
     try:
-        append_line(_config_dir() / "info_collect_task.log", message,
+        from toolbox.config_manager import get_log_path
+        append_line(get_log_path("info_collect_task.log", "tasks"), message,
                     max_bytes=LOG_MAX_BYTES)
     except Exception:  # 日志保护失败不改变采集结果。
         pass

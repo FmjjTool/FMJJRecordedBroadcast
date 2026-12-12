@@ -225,7 +225,8 @@ def remove_target(platform: str, owner_input: str) -> bool:
 
 def log(message: str) -> None:
     try:
-        append_line(_config_dir() / "fan_groups_task.log", message,
+        from toolbox.config_manager import get_log_path
+        append_line(get_log_path("fan_groups_task.log", "tasks"), message,
                     max_bytes=LOG_MAX_BYTES)
     except Exception:  # 日志保护失败不改变采集结果。
         pass

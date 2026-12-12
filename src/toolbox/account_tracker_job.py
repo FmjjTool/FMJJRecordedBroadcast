@@ -87,8 +87,8 @@ def _account_session(kind):
 # ==================== 日志 ====================
 
 def _log_path() -> Path:
-    from toolbox.config_manager import get_config_dir
-    return get_config_dir() / "account_tracker_task.log"
+    from toolbox.config_manager import get_log_path
+    return get_log_path("account_tracker_task.log", "tasks")
 
 
 def log(message: str) -> None:

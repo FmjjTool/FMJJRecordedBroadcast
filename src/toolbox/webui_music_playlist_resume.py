@@ -92,12 +92,14 @@ def options() -> dict:
 
 
 def _report_root() -> Path:
-    from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
+    from toolbox.config_manager import export_category_path, get_export_dir_readonly
 
     try:
-        export = Path(get_export_dir_readonly()).resolve(strict=True)
+        raw_export = Path(get_export_dir_readonly())
+        category = export_category_path("music_info", raw_export)
+        export = raw_export.resolve(strict=True)
         target = export
-        for part in (EXPORT_CATEGORIES["music_info"], "歌曲合集"):
+        for part in (*category.relative_to(raw_export.absolute()).parts, "歌曲合集"):
             target = target / part
             info = target.lstat()
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:

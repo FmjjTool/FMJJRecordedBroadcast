@@ -348,9 +348,9 @@ def export_rows(rows: list[QQGroupRow], *, path: Path | None = None) -> Path:
             changes[row.no] = None
         elif row.change is not None:
             changes[row.no] = row.change
-    from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
+    from toolbox.config_manager import export_category_path, get_export_dir_readonly
     if path is None:
-        path = (Path(get_export_dir_readonly()) / EXPORT_CATEGORIES["fan_groups"] /
+        path = (export_category_path("fan_groups", get_export_dir_readonly()) /
                 fg.PLATFORM_LABELS["qqgroup"] / "all" /
                 f"QQ群人数_{datetime.now():%Y%m%d_%H%M%S}.xlsx")
     return fg.export_xlsx("qqgroup", "all", groups, changes, path=path, overwrite=False)

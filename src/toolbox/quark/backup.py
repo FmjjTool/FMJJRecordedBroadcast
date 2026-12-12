@@ -255,11 +255,11 @@ def available_dates(mappings: list[Mapping], stop_event=None) -> list[dict]:
 
 def append_run_log(message: str) -> str:
     """桌面复用既有有界日志设施；返回同一份脱敏文本供界面显示。"""
-    from toolbox.config_manager import get_config_dir
+    from toolbox.config_manager import get_log_path
     from toolbox.task_file_log import append_line, clean_message
     safe = clean_message(message)
     try:
-        append_line(Path(get_config_dir()) / "quark_backup_task.log", safe)
+        append_line(get_log_path("quark_backup_task.log", "tasks"), safe)
     except Exception:  # noqa: BLE001 - 日志不可用不影响传输结果
         pass
     return safe

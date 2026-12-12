@@ -274,7 +274,8 @@ def reports_dir() -> Path:
 
 
 def logs_dir() -> Path:
-    return _ensure(data_dir() / "日志")
+    from toolbox.config_manager import get_log_dir
+    return get_log_dir("tcdoc")
 
 
 def debug_dir() -> Path:

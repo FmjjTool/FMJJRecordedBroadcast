@@ -72,7 +72,7 @@ def location(category):
         if type(raw) is not str:
             raise HistoryError('历史导出位置配置无效')
         root = Path(raw) if raw else config_manager.get_app_root() / 'download'
-        yield root / config_manager.EXPORT_CATEGORIES[category]
+        yield config_manager.export_category_path(category, root)
 
 
 def workbook(data, *, editable=False):

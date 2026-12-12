@@ -1056,9 +1056,9 @@ def export_xlsx(platform: str, owner_id: str, groups: list[FanGroup],
     default_path = path is None
     allow_overwrite = overwrite and not default_path
     if path is None:
-        from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
+        from toolbox.config_manager import export_category_path, get_export_dir_readonly
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        path = (Path(get_export_dir_readonly()) / EXPORT_CATEGORIES["fan_groups"]
+        path = (export_category_path("fan_groups", get_export_dir_readonly())
                 / PLATFORM_LABELS[platform] / _safe_name(owner_id) / f"粉丝群_{ts}.xlsx")
     if type(path) not in (str, type(Path())):
         raise ValueError(failure)

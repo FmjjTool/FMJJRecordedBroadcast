@@ -186,7 +186,7 @@ def _account_records(context, files, source):
         paths.add(filename.casefold())
     for account in accounts:
         filename=sanitize_filename(account["name"],120,"账号",collapse_ws=False)+".xlsx"
-        folder=context["export"]/config_manager.EXPORT_CATEGORIES["tracker" if source=="tracker" else "music_tracker"]
+        folder=config_manager.export_category_path("tracker" if source=="tracker" else "music_tracker", context["export"])
         path=folder/filename
         # Historical owner keys by sanitized name; collisions cannot establish ownership.
         handle=files.open(path)

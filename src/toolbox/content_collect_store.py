@@ -148,9 +148,9 @@ def log(kind: str, message: str) -> None:
         return
     try:
         message = clean_log_message(message)
-        from toolbox.config_manager import get_config_dir_readonly
+        from toolbox.config_manager import get_log_path
 
-        path = Path(get_config_dir_readonly()) / ("content_collect_" + kind + ".log")
+        path = get_log_path("content_collect_" + kind + ".log", "tasks")
         append_line(path, message, max_bytes=1024 * 1024)
     except Exception:  # noqa: BLE001 - no unsafe diagnostic fallback
         pass
@@ -176,8 +176,8 @@ def topic_choices() -> list[dict]:
 
 def index_choices() -> list[dict]:
     """只读已有 latest.json 的 UID/昵称，不创建指数输出目录。"""
-    from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir
-    root = Path(get_export_dir()) / EXPORT_CATEGORIES["douyin_index"]
+    from toolbox.config_manager import export_category_path, get_export_dir_readonly
+    root = export_category_path("douyin_index", get_export_dir_readonly())
     if not root.is_dir():
         return []
     rows = []

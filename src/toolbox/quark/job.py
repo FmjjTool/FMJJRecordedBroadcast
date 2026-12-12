@@ -19,8 +19,8 @@ LOG_MAX_BYTES = 2 * 1024 * 1024
 
 
 def _log_path() -> Path:
-    from toolbox.config_manager import get_config_dir
-    return Path(get_config_dir()) / "quark_backup_task.log"
+    from toolbox.config_manager import get_log_path
+    return get_log_path("quark_backup_task.log", "tasks")
 
 
 def log(message: str) -> None:

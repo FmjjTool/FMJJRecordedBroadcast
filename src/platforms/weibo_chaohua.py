@@ -994,8 +994,8 @@ def export_xlsx(info: dict, data: dict[str, list[dict]], path: str | Path | None
 
     default_path = path is None
     if path is None:
-        from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
-        base = Path(get_export_dir_readonly()) / EXPORT_CATEGORIES["weibo_chaohua"]
+        from toolbox.config_manager import export_category_path, get_export_dir_readonly
+        base = export_category_path("weibo_chaohua", get_export_dir_readonly())
         nick = re.sub(r'[\\/:*?"<>|]', "_", info.get("nick") or info.get("topic_id") or "微博超话")[:80]
         if not nick.endswith("超话"):
             nick += "超话"

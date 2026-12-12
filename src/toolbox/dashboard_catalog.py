@@ -20,7 +20,7 @@ from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from toolbox.config_manager import EXPORT_CATEGORIES
+from toolbox.config_manager import EXPORT_CATEGORIES, export_category_path
 from toolbox import dashboard_store as store
 
 CST = timezone(timedelta(hours=8))
@@ -47,7 +47,7 @@ def readonly_roots():
 
 
 def export_subdir(category):
-    return readonly_roots()[2] / EXPORT_CATEGORIES.get(category, "")
+    return export_category_path(category, readonly_roots()[2])
 
 
 class _ReadSession:
@@ -191,7 +191,7 @@ def account_entries(root, config, source):
 
 def load_catalog(root, config, export, convert):
     """读取各数据 owner 的已存清单与库，不新增落盘数据。"""
-    sub = lambda category: export / EXPORT_CATEGORIES[category]
+    sub = lambda category: export_category_path(category, export)
     cache = {}
 
     def files(category, depth=2):

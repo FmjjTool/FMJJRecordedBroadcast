@@ -1,4 +1,4 @@
-"""配置管理器 — 合并为 config.json + cache.json + rename_log.log 三个文件"""
+"""配置与运行路径 owner：config.json / cache.json；诊断日志独立在 logs/。"""
 import json
 import os
 import re

@@ -114,17 +114,13 @@ def _diagnose(request, detail):
         operation = request.get("operation") if type(request) is dict else None
         if type(operation) is not str:
             operation = "unknown"
-        root = Path(request["data_root"]) / "调试"
-        root.mkdir(parents=True, exist_ok=True)
-        target = root / DIAG_NAME
-        try:
-            if target.stat().st_size >= DIAG_MAX_BYTES:
-                open(target, "w").close()
-        except OSError:
-            pass
-        line = "%s %s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), operation, detail)
-        with open(target, "a", encoding="utf-8") as sink:
-            sink.write(line)
+        from toolbox.config_manager import get_log_path
+        from toolbox.task_file_log import append_line
+        # Fixed supervisor codes stay separate from worker business/protocol output.
+        if type(detail) is not str:
+            return
+        append_line(get_log_path(DIAG_NAME, "tcdoc"),
+                    operation + " " + detail, max_bytes=DIAG_MAX_BYTES)
     except Exception:  # noqa: BLE001 - diagnostics must never change the outcome
         pass
 

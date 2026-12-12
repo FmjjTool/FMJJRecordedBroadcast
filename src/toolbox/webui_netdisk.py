@@ -232,8 +232,8 @@ def overview() -> dict:
 
 
 def _default_save_dir() -> Path:
-    from toolbox.config_manager import get_export_dir
-    return get_export_dir() / "网盘下载"
+    from toolbox.config_manager import export_category_path, get_export_dir_readonly
+    return export_category_path("netdisk", get_export_dir_readonly())
 
 
 def _providers() -> dict:
