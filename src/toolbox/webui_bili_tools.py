@@ -29,13 +29,8 @@ def _api():
 
 
 def _export_sub(kind: str) -> Path:
-    from toolbox.config_manager import (
-        _check_directory_chain, export_category_path, get_export_dir_readonly,
-    )
-    if type(kind) is not str or kind not in {"表情包", "装扮", "收藏集", "空间资源"}:
-        raise ValueError("B站资源子目录不合法")
-    root = export_category_path("bili_resource", get_export_dir_readonly())
-    return _check_directory_chain(root / kind)
+    from toolbox.bili_assets import resource_directory
+    return resource_directory(kind)
 
 
 def _ts(value) -> str:
@@ -99,7 +94,7 @@ def emote_search(payload: dict) -> dict:
     total = len(rows)
     return _public_output({"items": rows[:limit], "total": total,
             "truncated": total > limit, "panel_total": len(panel or []),
-            "note": "只读搜索；勾选后下载到「B站资源/表情包」。"
+            "note": "只读搜索；勾选后下载到「图片/B站资源/表情包」（已有旧目录时沿用）。"
                     "长 ID（>8 位）按装扮表情包处理。"})
 
 
@@ -142,7 +137,7 @@ def emote_download(payload: dict, on_progress=None, on_log=None,
             "hints": hints[:20],
             "summary": f"表情包下载完成：成功 {saved} 个文件"
                        + (f"，失败 {failed} 个" if failed else ""),
-            "note": "输出目录：B站资源/表情包；可在下方产物列表查看。"})
+            "note": "输出目录：图片/B站资源/表情包（已有旧目录时沿用）；可在下方产物列表查看。"})
 
 
 def _emote_files(api, idx: str, hints: list) -> tuple[list, str]:
@@ -237,7 +232,7 @@ def garb_download(payload: dict, on_progress=None, on_log=None,
     return _public_output({"saved": saved, "failed": failed, "title": title,
             "summary": f"装扮下载完成：{title}，成功 {saved} 个文件"
                        + (f"，失败 {failed} 个" if failed else ""),
-            "note": "输出目录：B站资源/装扮/<装扮名>；下载需要 B站 登录。"})
+            "note": "输出目录：图片/B站资源/装扮/<装扮名>（已有旧目录时沿用）；下载需要 B站 登录。"})
 
 
 def up_download(payload: dict, on_progress=None, on_log=None,
@@ -275,7 +270,7 @@ def up_download(payload: dict, on_progress=None, on_log=None,
     return _public_output({"saved": saved, "failed": failed, "title": title,
             "summary": f"空间资源下载完成：{title}，成功 {saved} 个文件"
                        + (f"，失败 {failed} 个" if failed else ""),
-            "note": "输出目录：B站资源/空间资源/<昵称> 空间。"})
+            "note": "输出目录：图片/B站资源/空间资源/<昵称> 空间（已有旧目录时沿用）。"})
 
 
 def _check_cancelled(is_cancelled) -> None:

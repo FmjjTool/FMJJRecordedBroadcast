@@ -384,33 +384,45 @@ class AssetQueryService:
         Type containers are not products. Keep custom top-level directories visible
         without turning arbitrary text into a directory access capability.
         """
+        from toolbox.asset_scan import (
+            _MAX_DIRECTORY_ENTRIES, _scan_component, _scan_directory,
+        )
         root = _check_directory_chain(
             get_export_dir_readonly() if export_root is None else export_root)
-        names = set(export_category_names(root))
         containers = {name.split("/", 1)[0] for name in EXPORT_CATEGORIES.values()
                       if "/" in name}
         registered = {*LEGACY_EXPORT_CATEGORIES.values(), *EXPORT_CATEGORIES.values()}
+        names = set()
         try:
-            with os.scandir(root) as entries:
-                for entry in entries:
-                    if entry.name in containers or entry.name in registered:
-                        continue
-                    try:
-                        path = _check_directory_chain(root / entry.name)
-                        if path.is_dir():
-                            names.add(entry.name)
-                    except (OSError, ValueError):
-                        continue
+            with _scan_directory(root):
+                names.update(export_category_names(root))
+                with os.scandir(root) as entries:
+                    for count, entry in enumerate(entries, 1):
+                        if count > _MAX_DIRECTORY_ENTRIES:
+                            raise ValueError("asset_folder_scan_limit")
+                        name = _scan_component(entry.name)
+                        if name in containers or name in registered:
+                            continue
+                        try:
+                            path = _check_directory_chain(root / name)
+                            if path.is_dir():
+                                names.add(name)
+                        except (OSError, ValueError):
+                            continue
         except FileNotFoundError:
-            pass
+            return []
+        except OSError:
+            raise ValueError("asset_folder_scan_unavailable") from None
         return sorted(names, key=str.lower)
 
     def folder_root(self, name: str, export_root=None) -> Path:
         """Resolve one listed folder; no creation, fallback or path traversal."""
-        if type(name) is not str or name not in self.folder_names(export_root):
+        if type(name) is not str:
             raise ValueError("分类目录不存在或无法安全读取")
         root = _check_directory_chain(
             get_export_dir_readonly() if export_root is None else export_root)
+        if name not in self.folder_names(root):
+            raise ValueError("分类目录不存在或无法安全读取")
         return _check_directory_chain(root / name)
 
     def media_roots(self, export_root=None) -> list[Path]:

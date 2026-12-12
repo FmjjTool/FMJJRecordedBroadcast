@@ -8,7 +8,6 @@ import stat
 from collections import deque
 from contextlib import contextmanager
 from datetime import datetime
-from pathlib import Path
 
 from toolbox.config_manager import _check_directory_chain, get_export_subdir
 from toolbox.media_file_guard import valid_name
@@ -184,9 +183,9 @@ def iter_media_paths(root, extensions):
 
     while queue:
         directory, depth, expected = queue.popleft()
-        visited.add(directory)
         try:
             with _scan_directory(directory, expected) as before:
+                visited.add(directory)
                 hit = cache.get(os.path.normcase(directory))
                 names, subs = [], []
                 if hit is not None:
@@ -255,8 +254,9 @@ def iter_media_paths(root, extensions):
         except OSError:
             raise ValueError("asset_media_scan_unavailable") from None
 
-    asset_index.upsert_media_dirs(fresh)
-    asset_index.prune_media_dirs(visited, root=root)
+    if visited:
+        asset_index.upsert_media_dirs(fresh)
+        asset_index.prune_media_dirs(visited, root=root)
     return out
 
 

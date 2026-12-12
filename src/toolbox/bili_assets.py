@@ -30,6 +30,23 @@ SKIN_PROPS = [
 ]
 
 
+_RESOURCE_SUBDIRS = frozenset({"表情包", "装扮", "收藏集", "空间资源"})
+
+
+def resource_directory(kind: str):
+    """Resolve one shared download category, without creation or migration.
+
+    This selects the base only; DownloadTask owns actual network/file execution.
+    """
+    from toolbox.config_manager import (
+        _check_directory_chain, export_category_path, get_export_dir_readonly,
+    )
+    if type(kind) is not str or kind not in _RESOURCE_SUBDIRS:
+        raise ValueError("B站资源子目录不合法")
+    root = export_category_path("bili_resource", get_export_dir_readonly())
+    return _check_directory_chain(root / kind)
+
+
 def sanitize(name) -> str:
     return api.sanitize(name)
 

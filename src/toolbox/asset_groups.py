@@ -17,7 +17,10 @@ from toolbox.config_manager import _check_directory_chain
 _MAX_SCAN_ENTRIES = 100000
 _MAX_SCAN_DEPTH = 64
 
-from toolbox.asset_scan import AUDIO_EXTS, IMAGE_EXTS, SCAN_SKIP_DIRS, VIDEO_EXTS
+from toolbox.asset_scan import (
+    AUDIO_EXTS, IMAGE_EXTS, SCAN_SKIP_DIRS, VIDEO_EXTS,
+    _directory_identity, _scan_component, _scan_directory, _scan_file_info,
+)
 
 # 分类目录 → (聚合方式, 深度)
 #   dir       按相对路径前 N 段目录聚合成一条（账号/文章、平台/视频）
@@ -93,7 +96,8 @@ def load_dir_groups(root, limit_files: int = 20000, cat: str = "",
     on_progress(count) 每扫描若干文件回调一次，回调抛异常即中止扫描
     （供后台任务展示进度与响应取消）。
     """
-    root = os.path.abspath(os.fspath(root))
+    # Validate the spelling before normalization can hide parent components.
+    root = str(_check_directory_chain(root))
     cat = cat or os.path.basename(root.rstrip("\\/"))
     files_scan, top_dirs = [], {}
     total = entries_seen = 0
@@ -101,93 +105,71 @@ def load_dir_groups(root, limit_files: int = 20000, cat: str = "",
     if on_progress is not None:
         on_progress(0)
 
-    try:
-        root = str(_check_directory_chain(root))
-        root_info = os.lstat(root)
-    except FileNotFoundError:
-        return [], False
-    if (not stat.S_ISDIR(root_info.st_mode)
-            or getattr(root_info, "st_file_attributes", 0) & 0x400):
-        raise ValueError("unsafe_asset_scan_root")
-
-    # Explicit no-follow traversal: os.walk can follow junction-like entries on
-    # Windows when later consumers resolve returned file paths.
-    pending = [(root, 0)]
+    # Pin each directory and ancestry during enumeration and lstat. Returned
+    # paths are metadata only; readers must protect their actual file opens.
+    pending = [(root, 0, None)]
     while pending:
-        dirpath, depth = pending.pop()
+        dirpath, depth, expected = pending.pop()
+        child_dirs = []
         try:
-            _check_directory_chain(dirpath)
-            before = os.lstat(dirpath)
-            if (not stat.S_ISDIR(before.st_mode)
-                    or getattr(before, "st_file_attributes", 0) & 0x400):
-                raise ValueError("unsafe_asset_scan_directory")
-            with os.scandir(dirpath) as iterator:
+            with _scan_directory(dirpath, expected):
                 entries = []
-                for entry in iterator:
-                    entries_seen += 1
-                    if entries_seen > _MAX_SCAN_ENTRIES:
+                with os.scandir(dirpath) as iterator:
+                    for entry in iterator:
+                        entries_seen += 1
+                        if entries_seen > _MAX_SCAN_ENTRIES:
+                            truncated = True
+                            break
+                        entries.append(entry)
+
+                rel = os.path.relpath(dirpath, root)
+                rel = "" if rel in (".", "") else rel.replace(os.sep, "/")
+                if rel:
+                    head = rel.split("/")[0]
+                    top_dirs.setdefault(head.lower(), head)
+                for entry in sorted(entries, key=lambda item: item.name):
+                    name = _scan_component(entry.name)
+                    full = os.path.join(dirpath, name)
+                    try:
+                        info = os.lstat(full)
+                        if (stat.S_ISLNK(info.st_mode)
+                                or getattr(info, "st_file_attributes", 0) & 0x400):
+                            continue
+                        if stat.S_ISDIR(info.st_mode):
+                            if name.lower() in SCAN_SKIP_DIRS:
+                                continue
+                            if depth >= _MAX_SCAN_DEPTH:
+                                truncated = True
+                                continue
+                            child_dirs.append((full, _directory_identity(info)))
+                            continue
+                        # Hidden files are internal, but hidden directories were
+                        # always scanned; skip-directory names don't filter files.
+                        if name.startswith("."):
+                            continue
+                        info = _scan_file_info(full)
+                        if info is None:
+                            continue
+                    except FileNotFoundError:
+                        continue
+
+                    ext = os.path.splitext(name)[1].lower()
+                    kind = ("image" if ext in IMAGE_EXTS else
+                            "video" if ext in VIDEO_EXTS else
+                            "audio" if ext in AUDIO_EXTS else "other")
+                    files_scan.append((rel, name, full, info, kind))
+                    total += 1
+                    if on_progress is not None and total % 200 == 0:
+                        on_progress(total)
+                    if limit_files and total >= limit_files:
                         truncated = True
                         break
-                    entries.append(entry)
-            _check_directory_chain(dirpath)
-            after = os.lstat(dirpath)
-            if ((before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
-                    or getattr(after, "st_file_attributes", 0) & 0x400):
-                raise ValueError("asset_scan_directory_changed")
         except FileNotFoundError:
             continue
-
-        rel = os.path.relpath(dirpath, root)
-        rel = "" if rel in (".", "") else rel.replace(os.sep, "/")
-        if rel:
-            head = rel.split("/")[0]
-            top_dirs.setdefault(head.lower(), head)
-        child_dirs = []
-        for entry in sorted(entries, key=lambda item: item.name):
-            if entry.name.startswith(".") or entry.name.lower() in SCAN_SKIP_DIRS:
-                continue
-            try:
-                info = entry.stat(follow_symlinks=False)
-                if (stat.S_ISLNK(info.st_mode)
-                        or getattr(info, "st_file_attributes", 0) & 0x400):
-                    continue
-                full = os.path.join(dirpath, entry.name)
-                if stat.S_ISDIR(info.st_mode):
-                    if depth >= _MAX_SCAN_DEPTH:
-                        truncated = True
-                        continue
-                    current = os.lstat(full)
-                    if ((current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)
-                            or not stat.S_ISDIR(current.st_mode)
-                            or getattr(current, "st_file_attributes", 0) & 0x400):
-                        continue
-                    child_dirs.append(full)
-                    continue
-                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
-                    continue
-                current = os.lstat(full)
-                if ((current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns)
-                        != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-                        or not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
-                        or getattr(current, "st_file_attributes", 0) & 0x400):
-                    continue
-            except FileNotFoundError:
-                continue
-            except OSError:
-                raise ValueError("asset_scan_entry_unavailable") from None
-
-            ext = os.path.splitext(entry.name)[1].lower()
-            kind = ("image" if ext in IMAGE_EXTS else
-                    "video" if ext in VIDEO_EXTS else
-                    "audio" if ext in AUDIO_EXTS else "other")
-            files_scan.append((rel, entry.name, full, info, kind))
-            total += 1
-            if on_progress is not None and total % 200 == 0:
-                on_progress(total)
-            if limit_files and total >= limit_files:
-                truncated = True
-                break
-        pending.extend((path, depth + 1) for path in reversed(child_dirs))
+        except OSError:
+            raise ValueError("asset_scan_entry_unavailable") from None
+        pending.extend((path, depth + 1, identity)
+                       for path, identity in reversed(child_dirs))
         if truncated and (entries_seen > _MAX_SCAN_ENTRIES
                           or (limit_files and total >= limit_files)):
             break
