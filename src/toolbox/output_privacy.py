@@ -15,6 +15,8 @@ import re
 import threading
 import sys
 import unicodedata
+import types
+from pathlib import Path, PosixPath, WindowsPath, PurePosixPath, PureWindowsPath
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -301,6 +303,13 @@ class PrivacyStream:
                 consume(len(data), False)
         return len(data)
 
+    def finish(self):
+        """At stream shutdown only, validate the final unterminated line."""
+        with self._lock:
+            if self._pending or self._discard:
+                self.write("\n")
+            self._stream.flush()
+
     def flush(self):
         # Never release a partial line: its later suffix may contain the secret.
         self._stream.flush()
@@ -313,8 +322,84 @@ class PrivacyStream:
         return getattr(self._stream, "encoding", "utf-8")
 
 
-def install_logging_filter():
-    """Install before business imports in an explicitly configured app process."""
+def safe_exception_text(error, tb=None):
+    """All diagnostic frames and causes, without __str__, source or local variables.
+
+    The bounded traversal is a safety ceiling, not the old 32-frame display cap.
+    Only primitive exception args are rendered; arbitrary objects remain opaque.
+    Each field is filtered separately so one sensitive argument does not erase
+    the remaining useful traceback. Never open an application credential store.
+    """
+    lines, seen = [], set()
+    pending = [(error, tb, "")]
+    budget = 0
+    try:
+        while pending:
+            exc, trace, relation = pending.pop()
+            if not isinstance(exc, BaseException):
+                continue
+            if id(exc) in seen:
+                lines.append("[重复异常引用]")
+                continue
+            seen.add(id(exc))
+            if len(seen) > 1024:
+                lines.append("[异常链超过安全资源上限]")
+                break
+            if relation:
+                lines.append(relation)
+            name = type.__dict__["__name__"].__get__(type(exc), type)
+            args = BaseException.args.__get__(exc)
+            fields = []
+            for value in args[:64]:
+                if type(value) in (str, bool, int, float, type(None)):
+                    if type(value) is int and value.bit_length() > 4096:
+                        text = "[参数超过安全资源上限]"
+                    else:
+                        text = str(value)
+                    fields.append(clean_text(text) if len(text) <= 65536 else
+                                  "[参数超过安全资源上限]")
+                else:
+                    fields.append("[非文本异常参数]")
+            lines.append(clean_text(name) + (": " + "; ".join(fields) if fields else ""))
+            trace = trace if trace is not None else BaseException.__traceback__.__get__(exc)
+            while trace is not None:
+                if type(trace) is not types.TracebackType:
+                    raise TypeError("invalid_traceback")
+                budget += 1
+                if budget > 10000:
+                    lines.append("[堆栈超过安全资源上限]")
+                    break
+                code = trace.tb_frame.f_code
+                filename = code.co_filename if len(code.co_filename) <= 4096 else "[路径已省略]"
+                function = code.co_name if len(code.co_name) <= 1024 else "[函数名已省略]"
+                lines.append(clean_text(f"  {filename}:{trace.tb_lineno} in {function}"))
+                trace = trace.tb_next
+            if isinstance(exc, BaseExceptionGroup):
+                children = BaseExceptionGroup.exceptions.__get__(exc)
+                for child in reversed(children[:1024]):
+                    pending.append((child, None, "异常组成员:"))
+            cause = BaseException.__cause__.__get__(exc)
+            context = BaseException.__context__.__get__(exc)
+            if cause is not None:
+                pending.append((cause, None, "直接原因:"))
+            elif context is not None and not BaseException.__suppress_context__.__get__(exc):
+                pending.append((context, None, "先前异常:"))
+            if sum(len(line) for line in lines) > MAX_TEXT_BYTES // 2:
+                lines.append("[异常诊断超过安全资源上限]")
+                break
+        return final_log_text("\n".join(lines), "[异常诊断已拒绝]")
+    except BaseException:
+        return "[异常诊断已拒绝]"
+
+
+_FULL_ERRORS = False
+
+
+def install_logging_filter(*, full_errors=False):
+    """App logs may opt into full safe errors; Web output keeps its old boundary."""
+    global _FULL_ERRORS
+    if full_errors:
+        _FULL_ERRORS = True
     previous = logging.getLogRecordFactory()
     if getattr(previous, "_fmjj_webui_private", False):
         return
@@ -323,6 +408,13 @@ def install_logging_filter():
         record = previous(*args, **kwargs)
         message = "[日志内容已拒绝]"
         values = record.args
+        # Pathlib's concrete standard classes are safe; never invoke a caller's
+        # arbitrary __str__/__fspath__ merely to write a log message.
+        path_types = (Path, PosixPath, WindowsPath, PurePosixPath, PureWindowsPath)
+        if type(values) is tuple and len(values) <= 64:
+            values = tuple(str(v) if type(v) in path_types else v for v in values)
+        elif type(values) is dict and len(values) <= 64:
+            values = {k: str(v) if type(v) in path_types else v for k, v in values.items()}
         candidates = (list(values.values()) if type(values) is dict and len(values) <= 64 else
                       list(values) if type(values) is tuple and len(values) <= 64 else [object()])
         safe_types = (str, bool, int, float, type(None))
@@ -338,7 +430,10 @@ def install_logging_filter():
             except (PrivacyError, ValueError, TypeError, OverflowError):
                 pass
         record.msg, record.args = final_log_text(message, "[日志内容已拒绝]"), ()
-        record.exc_info = record.exc_text = record.stack_info = None
+        diagnostic = None
+        if _FULL_ERRORS and type(record.exc_info) is tuple and len(record.exc_info) == 3:
+            diagnostic = safe_exception_text(record.exc_info[1], record.exc_info[2])
+        record.exc_info, record.exc_text, record.stack_info = None, diagnostic, None
         # Standard metadata is formatter input too. It can contain dynamic
         # logger/thread names or caller-supplied paths and function names.
         for key in _LOG_TEXT_FIELDS:

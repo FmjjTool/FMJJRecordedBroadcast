@@ -1,6 +1,8 @@
 """配置管理器 — 合并为 config.json + cache.json + rename_log.log 三个文件"""
 import json
 import os
+import re
+import stat
 import sys
 import tempfile
 import threading
@@ -853,8 +855,46 @@ def set_ffmpeg_path(path: str):
     _write_json(_cfg_path(), data)
 
 
-# 导出分类子文件夹名（按文件类型路由）
-EXPORT_CATEGORIES = {
+def _check_directory_chain(path):
+    """Reject links/junctions and non-directories before any runtime mkdir/IO."""
+    path = Path(path).absolute()
+    if ".." in path.parts:
+        raise ValueError("unsafe_runtime_directory")
+    for item in reversed((path, *path.parents)):
+        try:
+            info = item.lstat()
+        except FileNotFoundError:
+            continue
+        if (not stat.S_ISDIR(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & 0x400):
+            raise ValueError("unsafe_runtime_directory")
+    return path
+
+
+def get_log_dir(category=None):
+    """Single log root, never config/download or a credential-store fallback."""
+    if category not in (None, "tasks", "tcdoc", "webwiki", "recording", "webui"):
+        raise ValueError("unknown_log_category")
+    path = get_app_root() / "logs"
+    if category:
+        path /= category
+    path = _check_directory_chain(path)
+    path.mkdir(parents=True, exist_ok=True)
+    return _check_directory_chain(path)
+
+
+def get_log_path(name, category=None):
+    if (type(name) is not str or not re.fullmatch(r"[\w.\-]{1,180}\.log", name)
+            or name.startswith(".") or ":" in name):
+        raise ValueError("invalid_log_filename")
+    from pathlib import PureWindowsPath
+    if PureWindowsPath(name).is_reserved():
+        raise ValueError("invalid_log_filename")
+    return get_log_dir(category) / name
+
+
+# Old roots remain readable in place. No automatic move, merge or deletion.
+LEGACY_EXPORT_CATEGORIES = {
     "subtitle": "字幕文件",
     "video_merge": "视频合并",
     "music": "歌曲文件",
@@ -876,7 +916,52 @@ EXPORT_CATEGORIES = {
     "webwiki_monitor": "站点监控数据",
     "weibo_chaohua": "微博超话",
     "livestream_summary": "直播总结",
+    "images": "导出的图片", "image_crop": "图片裁切",
+    "cover_source": "封面底图", "cover_output": "套版封面",
+    "certificate": "证书", "bili_resource": "B站资源",
+    "taobao_shop": "淘宝商品", "xianyu_shop": "闲鱼商品",
+    "tickets": "票务演出", "offline_events": "线下现场视频",
+    "live_record": "直播录制", "videos": "导出的视频",
+    "netdisk": "网盘下载", "webwiki": "本地资料站",
 }
+
+# Persistent primary stores retain their established root and security contract.
+# All remaining outputs share a small number of type roots, created on demand.
+EXPORT_CATEGORIES = {
+    **LEGACY_EXPORT_CATEGORIES,
+    "subtitle": "媒体/字幕文件", "video_merge": "媒体/视频合并",
+    "videos": "媒体/导出的视频", "offline_events": "媒体/线下现场视频",
+    "music": "音乐/歌曲文件", "music_info": "音乐/音乐信息",
+    "tracker": "账号追踪/网媒账号", "music_tracker": "账号追踪/音乐账号",
+    "douyin_index": "账号追踪/抖音指数", "fan_groups": "账号追踪/粉丝群",
+    "weibo_chaohua": "账号追踪/微博超话",
+    "danmaku": "直播/弹幕/抖音", "danmaku_bili": "直播/弹幕/B站",
+    "live_record": "直播/录制", "livestream_summary": "直播/总结",
+    "douyin_emoji": "图片/表情包/抖音", "bili_resource": "图片/B站资源",
+    "images": "图片/导出的图片", "image_crop": "图片/裁切",
+    "cover_source": "图片/封面底图", "cover_output": "图片/套版封面",
+    "certificate": "图片/证书",
+    "douyin_comments": "采集资料/评论区", "video_comments": "采集资料/评论区",
+    "wechat": "采集资料/公众号文章",
+    "douyin_shop": "购物/抖音商品", "bili_shop": "购物/B站小店",
+    "taobao_shop": "购物/淘宝商品", "xianyu_shop": "购物/闲鱼商品",
+    "tickets": "购物/票务演出", "netdisk": "网盘/下载",
+}
+
+
+def export_category_path(category, export_root):
+    """Pure path selection, legacy-first, no mkdir/probe writes/migration.
+
+    An existing legacy directory remains authoritative until the user explicitly
+    relocates it; empty old roots are not removed behind the user's back either.
+    Both reads and writes must use this owner rather than join the display map.
+    """
+    if type(category) is not str or category not in EXPORT_CATEGORIES:
+        raise ValueError("unknown_export_category")
+    root = _check_directory_chain(export_root)
+    legacy = _check_directory_chain(root / LEGACY_EXPORT_CATEGORIES[category])
+    path = legacy if legacy.is_dir() else root / EXPORT_CATEGORIES[category]
+    return _check_directory_chain(path)
 
 
 def get_export_subdir_path(category: str) -> Path:
@@ -894,18 +979,14 @@ def get_export_subdir_path(category: str) -> Path:
     root = (Path(sys.executable).parent if getattr(sys, "frozen", False)
             else Path(__file__).parent.parent.parent)
     export = Path(directory) if directory else root / "download"
-    return export / EXPORT_CATEGORIES[category]
+    return export_category_path(category, export)
 
 
 def get_export_subdir(category: str) -> Path:
-    """返回指定分类的导出子文件夹（自动创建）。category 见 EXPORT_CATEGORIES。"""
-    root = get_export_dir()
-    sub = EXPORT_CATEGORIES.get(category, "")
-    path = root / sub if sub else root
+    """Create only the requested, validated category; never migrate user files."""
+    path = export_category_path(category, get_export_dir())
     path.mkdir(parents=True, exist_ok=True)
-    if category == "video_data":
-        _migrate_video_data_layout(path)
-    return path
+    return _check_directory_chain(path)
 
 
 def get_music_download_dir_readonly() -> Path:
@@ -919,7 +1000,7 @@ def get_music_download_dir_readonly() -> Path:
         return Path(custom)
     export = data.get("export_dir", "")
     root = Path(export) if export else get_app_root() / "download"
-    return root / EXPORT_CATEGORIES["music"]
+    return export_category_path("music", root)
 
 
 def get_music_download_dir() -> Path:
@@ -980,9 +1061,8 @@ def _migrate_video_data_layout(video_dir: Path):
 
 
 def ensure_export_structure():
-    """确保导出根目录下所有分类子文件夹存在。"""
-    for sub in EXPORT_CATEGORIES.values():
-        (get_export_dir() / sub).mkdir(parents=True, exist_ok=True)
+    """Compatibility startup hook: create the root only, not unused categories."""
+    _check_directory_chain(get_export_dir()).mkdir(parents=True, exist_ok=True)
 
 
 # ==================== 工作目录 ====================
@@ -1060,6 +1140,23 @@ def save_image_sorter_settings(patch, expected_revision):
     save(*_recording_config_locations(), patch, expected_revision)
     with image_sorter_context_readonly_session() as context:
         return context
+
+
+def get_memory_limit_mb():
+    """Private config owner's read-only value; invalid config never authorizes GC."""
+    document = _config_document_readonly()
+    convert = document.get("convert", {})
+    if type(convert) is not dict:
+        raise ValueError("invalid_memory_limit")
+    value = convert.get("memory_limit_mb", 2048)
+    if type(value) is not int or not 0 <= value <= 131072:
+        raise ValueError("invalid_memory_limit")
+    return value
+
+
+def save_memory_limit_settings(limit_mb):
+    from .convert_cache_store import save_memory_limit_settings as save
+    return save(*_recording_config_locations(), limit_mb)
 
 
 def save_collection_config_settings(patch):

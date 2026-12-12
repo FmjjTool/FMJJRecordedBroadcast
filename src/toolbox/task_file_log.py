@@ -1,7 +1,7 @@
 """Small Windows task-log sink: filter first, then exclusively append within a cap.
 
-Existing logs are never read, truncated, rotated or deleted. A full, busy or
-unsafe log refuses the new record; this is not a historical-directory quota.
+Existing logs are never read, truncated, renamed or deleted. A full file
+continues in a new process-specific part; busy/unsafe paths still fail closed.
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import stat
 import threading
+import time
 from datetime import datetime
 from pathlib import Path, PureWindowsPath
 
@@ -18,6 +19,8 @@ MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_LINE_BYTES = 16 * 1024
 _REJECTED = "[日志内容已拒绝]"
 _LOCK = threading.Lock()
+_PARTS = {}
+_SESSION = f"{os.getpid()}_{time.time_ns()}"
 
 
 def _clean_message(message):
@@ -53,8 +56,8 @@ def _checked_path(path):
     return path
 
 
-def _open_exclusive(path):
-    """An unshared, no-follow final Windows handle; no lock file or rotation."""
+def _open_exclusive(path, *, create_new=False):
+    """An unshared, no-follow Windows handle; optionally refuse any existing file."""
     import ctypes
     from ctypes import wintypes
     import msvcrt
@@ -70,7 +73,8 @@ def _open_exclusive(path):
     close.argtypes = [wintypes.HANDLE]
     close.restype = wintypes.BOOL
     # OPEN_ALWAYS, no sharing, OPEN_REPARSE_POINT: never follow the final link.
-    handle = create(str(path), 0xC0000000, 0, None, 4, 0x00200080, None)
+    handle = create(str(path), 0xC0000000, 0, None,
+                    1 if create_new else 4, 0x00200080, None)
     if handle == ctypes.c_void_p(-1).value:
         raise OSError("日志文件不可用")
     fd = None
@@ -95,7 +99,7 @@ def _open_exclusive(path):
 
 
 def append_line(path, message, *, max_bytes=MAX_FILE_BYTES):
-    """Return false on any unavailable protection or I/O failure; never grow full logs."""
+    """Append or continue in a new bounded part. Unsafe paths and IO fail closed."""
     fd = None
     locked = False
     try:
@@ -111,10 +115,19 @@ def append_line(path, message, *, max_bytes=MAX_FILE_BYTES):
         locked = _LOCK.acquire(timeout=0.25)
         if not locked:
             return False
-        fd = _open_exclusive(path)
+        base = _checked_path(path)
+        current, part = _PARTS.get(base, (base, 0))
+        fd = _open_exclusive(current)
         size = os.fstat(fd).st_size
         if size > max_bytes - len(data):
-            return False
+            os.close(fd)
+            fd = None
+            if base not in _PARTS and len(_PARTS) >= 256:
+                return False
+            part += 1
+            current = base.with_name(f"{base.stem}_{_SESSION}_part{part:05d}.log")
+            fd = _open_exclusive(current, create_new=True)
+            _PARTS[base] = current, part
         os.lseek(fd, 0, os.SEEK_END)
         offset = 0
         while offset < len(data):

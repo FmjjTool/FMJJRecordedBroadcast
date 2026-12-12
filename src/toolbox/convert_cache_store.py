@@ -931,6 +931,26 @@ def save_audio_settings(primary, fallback, patch):
             raise ConvertCacheError() from None
 
 
+def save_memory_limit_settings(primary, fallback, limit_mb):
+    """Patch one public runtime key under the existing native transaction owner."""
+    if type(limit_mb) is not int or not 0 <= limit_mb <= 131072:
+        raise ValueError("invalid_memory_limit")
+    with _open_document_transaction(primary, fallback, filename="config.json",
+                                     lock_name=".subtitle-settings.lock") as session:
+        document = copy.deepcopy(session._document)
+        convert = document.get("convert", {})
+        if type(convert) is not dict:
+            raise ConvertCacheError()
+        document["convert"] = dict(convert, memory_limit_mb=limit_mb)
+        try:
+            session._save_document(document)
+        except ConvertCacheError:
+            raise
+        except Exception:
+            raise ConvertCacheError() from None
+        return limit_mb
+
+
 def save_organize_auto_upload(primary, fallback, enabled):
     """Change the fixed organize.json switch; never rewrite credential stores."""
     if type(enabled) is not bool:
