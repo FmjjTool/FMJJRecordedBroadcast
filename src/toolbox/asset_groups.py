@@ -9,7 +9,13 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 from datetime import datetime
+
+from toolbox.config_manager import _check_directory_chain
+
+_MAX_SCAN_ENTRIES = 100000
+_MAX_SCAN_DEPTH = 64
 
 from toolbox.asset_scan import AUDIO_EXTS, IMAGE_EXTS, SCAN_SKIP_DIRS, VIDEO_EXTS
 

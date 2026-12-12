@@ -1922,22 +1922,16 @@ class AssetPage(BasePage):
         （toolbox.asset_index），未改动直接命中缓存、只有新增/改动才重新解析；
         「预期图片数」等派生字段随缓存一起走，不再二次读 *_raw.json。
         """
-        from toolbox.config_manager import EXPORT_CATEGORIES, get_export_subdir, get_export_dir
-        if download_root is None:
-            video_dir = get_export_subdir("video_data")
-            download_root = get_export_dir()
-        else:
-            download_root = Path(download_root)
-            video_dir = download_root / EXPORT_CATEGORIES["video_data"]
+        from toolbox.asset_query import AssetQueryService
+        from toolbox.config_manager import export_category_path, get_export_dir_readonly
+        download_root = Path(get_export_dir_readonly() if download_root is None else download_root)
+        video_dir = export_category_path("video_data", download_root)
 
-        # 1. 扫媒体文件，按 (date, title_key, subdir) 分组
-        # 只扫「已获取数据/」（{平台}_文件/_媒体 所在根）+「B站资源/」（资源包整体条目）。
-        # 不能全 download/ 递归：淘宝商品/票务演出/音乐账号数据等无关图片会被
-        # 当成媒体生成一堆无平台「(媒体)」垃圾条目混进列表。
+        # 只扫已获取数据和 B站资源的实际旧 / 新叶分类，不扫整个品类父目录。
+        # 购物、票务等无关媒体仍不进入采集条目；读取不创建缺失分类。
         media_map = {}
-        for scan_root in (video_dir, download_root / "B站资源"):
-            if scan_root.is_dir():
-                self._scan_media_files(scan_root, media_map)
+        for scan_root in AssetQueryService().media_roots(download_root):
+            self._scan_media_files(scan_root, media_map)
 
         # 2. 扫 json（根目录旧平铺 + 所有平台一级子目录，新旧目录名均兼容）
         # 用 scandir 一次枚举连 mtime/size 一起拿（Windows 上 DirEntry 复用目录
@@ -2052,7 +2046,8 @@ class AssetPage(BasePage):
         「已获取数据」不再展开子级——平台/作者维度已有独立的「平台」下拉，
         重复列出只会让菜单变成几百项；选它与「全部文件夹」等价（都是条目列表）。
         """
-        from toolbox.config_manager import get_export_dir, load_convert_config
+        from toolbox.asset_query import AssetQueryService
+        from toolbox.config_manager import load_convert_config
         sel = self.folder_sel
         if cur is None:
             cur = sel.currentData() or ""
@@ -2060,13 +2055,10 @@ class AssetPage(BasePage):
         sel.clear()
         sel.addItem("全部文件夹", "")
         try:
-            download_root = get_export_dir()
-            tops = sorted((d for d in os.listdir(download_root)
-                           if os.path.isdir(os.path.join(download_root, d))),
-                          key=lambda s: s.lower())
+            folders = AssetQueryService().folder_names()
         except Exception:
-            tops = []
-        for name in tops:
+            folders = []
+        for name in folders:
             sel.addItem(f"{name}", f"dir:{name}")
             sel.setItemData(sel.count() - 1, f"download/{name}", Qt.ToolTipRole)
         # 页面里选了「固定位置」的导出目录也列出来（否则资产页完全看不到）
@@ -2538,12 +2530,19 @@ class AssetPage(BasePage):
 
     def _collected_scope(self):
         """在 GUI 线程固定本次来源，防后台读取时切换工作目录或筛选。"""
-        from toolbox.config_manager import get_export_dir
+        from toolbox.asset_query import AssetQueryService
+        from toolbox.config_manager import get_export_dir_readonly
         dir_name, _sub, custom_root, cat = self._split_folder_value(
             self.folder_sel.currentData() or "")
         if dir_name == "已获取数据":
             dir_name = ""
-        root = Path(custom_root) if custom_root else get_export_dir() / dir_name
+        if custom_root:
+            root = Path(custom_root)
+        elif dir_name:
+            root = AssetQueryService().folder_root(dir_name)
+            cat = dir_name
+        else:
+            root = get_export_dir_readonly()
         is_files = bool(dir_name or custom_root)
         kind = f"files:{cat or root.name}:20000" if is_files else f"entries:{asset_index.VER}"
         return os.path.normcase(os.path.abspath(root)), kind

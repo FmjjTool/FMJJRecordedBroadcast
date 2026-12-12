@@ -17,8 +17,8 @@ from pathlib import Path
 
 from toolbox import asset_groups, asset_index, increment_db
 from toolbox.config_manager import (
-    EXPORT_CATEGORIES, export_category_names, export_named_category_path,
-    get_export_dir_readonly,
+    EXPORT_CATEGORIES, LEGACY_EXPORT_CATEGORIES, _check_directory_chain,
+    export_category_names, export_named_category_path, get_export_dir_readonly,
 )
 
 _KNOWN_PLATFORMS = ("douyin", "bilibili", "weibo", "kuaishou",
@@ -367,6 +367,50 @@ class AssetQueryService:
                 self._entry_media.pop(rel, None)
             self._entries_revision += 1
         return {"items": items, "removed": removed}
+
+    def folder_names(self, export_root=None) -> list[str]:
+        """Desktop folder choices: registered leaves plus safe unregistered roots.
+
+        Type containers are not products. Keep custom top-level directories visible
+        without turning arbitrary text into a directory access capability.
+        """
+        root = _check_directory_chain(
+            get_export_dir_readonly() if export_root is None else export_root)
+        names = set(export_category_names(root))
+        containers = {name.split("/", 1)[0] for name in EXPORT_CATEGORIES.values()
+                      if "/" in name}
+        registered = {*LEGACY_EXPORT_CATEGORIES.values(), *EXPORT_CATEGORIES.values()}
+        try:
+            with os.scandir(root) as entries:
+                for entry in entries:
+                    if entry.name in containers or entry.name in registered:
+                        continue
+                    try:
+                        path = _check_directory_chain(root / entry.name)
+                        if path.is_dir():
+                            names.add(entry.name)
+                    except (OSError, ValueError):
+                        continue
+        except FileNotFoundError:
+            pass
+        return sorted(names, key=str.lower)
+
+    def folder_root(self, name: str, export_root=None) -> Path:
+        """Resolve one listed folder; no creation, fallback or path traversal."""
+        if type(name) is not str or name not in self.folder_names(export_root):
+            raise ValueError("分类目录不存在或无法安全读取")
+        root = _check_directory_chain(
+            get_export_dir_readonly() if export_root is None else export_root)
+        return _check_directory_chain(root / name)
+
+    def media_roots(self, export_root=None) -> list[Path]:
+        """Only archived entries and Bili resources, in both existing layouts."""
+        root = _check_directory_chain(
+            get_export_dir_readonly() if export_root is None else export_root)
+        wanted = {mapping[key] for mapping in (LEGACY_EXPORT_CATEGORIES, EXPORT_CATEGORIES)
+                  for key in ("video_data", "bili_resource")}
+        return [export_named_category_path(name, root)
+                for name in export_category_names(root) if name in wanted]
 
     def category_root(self, category: str) -> Path:
         root = export_named_category_path(category, get_export_dir_readonly())
