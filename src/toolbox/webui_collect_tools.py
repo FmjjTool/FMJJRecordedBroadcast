@@ -247,7 +247,7 @@ def comments_run(payload: dict, on_progress=None, on_log=None,
     if output is None or not callable(getattr(output, "checkpoint", None)):
         raise ValueError("导出资源保护不可用，请从任务服务启动") from None
     output.checkpoint()
-    from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
+    from toolbox.config_manager import export_category_path, get_export_dir_readonly
 
     platform = str(payload.get("platform") or "douyin").strip()
     if platform not in _COMMENT_BACKENDS:
@@ -322,7 +322,7 @@ def comments_run(payload: dict, on_progress=None, on_log=None,
     total = len(plan)
     output.checkpoint()
     export_root = Path(get_export_dir_readonly()).absolute()
-    root = export_root / EXPORT_CATEGORIES["video_comments"]
+    root = export_category_path("video_comments", export_root)
     videos = []
     files = []
     for index, (fetch_id, desc, ctype) in enumerate(plan, 1):

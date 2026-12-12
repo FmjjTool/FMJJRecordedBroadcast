@@ -591,7 +591,7 @@ def _save_dir(text: str, create: bool = True) -> Path:
 
     raw = str(text or "").strip()
     if not raw:
-        raw = str(get_export_dir() / "网盘下载")
+        raw = str(_default_save_dir())
     path = Path(raw)
     if not path.is_absolute():
         raise ValueError("保存目录请填写完整路径")

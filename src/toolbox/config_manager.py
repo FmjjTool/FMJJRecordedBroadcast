@@ -949,6 +949,30 @@ def export_category_path(category, export_root):
     return _check_directory_chain(path)
 
 
+def export_category_names(export_root):
+    """List existing registered leaves in both layouts, without mkdir or migration."""
+    root = _check_directory_chain(export_root)
+    names = dict.fromkeys((*LEGACY_EXPORT_CATEGORIES.values(), *EXPORT_CATEGORIES.values()))
+    result = []
+    for name in names:
+        try:
+            path = _check_directory_chain(root / name)
+            if path.is_dir():
+                result.append(name)
+        except (OSError, ValueError):
+            # An unsafe category must not hide other independent safe categories.
+            continue
+    return result
+
+
+def export_named_category_path(name, export_root):
+    """Resolve an exact registered display path; never treat user text as a key/path."""
+    if (type(name) is not str or name not in
+            {*LEGACY_EXPORT_CATEGORIES.values(), *EXPORT_CATEGORIES.values()}):
+        raise ValueError("unknown_export_category")
+    return _check_directory_chain(_check_directory_chain(export_root) / name)
+
+
 def get_export_subdir_path(category: str) -> Path:
     """只返回已有分类路径；不建目录、探写或触发旧布局迁移。
 

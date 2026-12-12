@@ -131,6 +131,12 @@ def load_dir_groups(root, limit_files: int = 20000, cat: str = "",
 
     truncated = bool(limit_files and total >= limit_files)
 
+    from toolbox.config_manager import EXPORT_CATEGORIES, LEGACY_EXPORT_CATEGORIES
+    # Directory depth changed, but product grouping is still category-relative.
+    for key, name in EXPORT_CATEGORIES.items():
+        if cat == name:
+            cat = LEGACY_EXPORT_CATEGORIES[key]
+            break
     rule_kind, rule_depth = GROUP_RULES.get(cat, ("dir", 1))
     buckets, order = {}, []
     for rel, fn, full, st, kind in files_scan:

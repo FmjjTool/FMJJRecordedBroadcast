@@ -16,7 +16,10 @@ from io import BytesIO
 from pathlib import Path
 
 from toolbox import asset_groups, asset_index, increment_db
-from toolbox.config_manager import EXPORT_CATEGORIES, get_export_dir_readonly
+from toolbox.config_manager import (
+    EXPORT_CATEGORIES, export_category_names, export_named_category_path,
+    get_export_dir_readonly,
+)
 
 _KNOWN_PLATFORMS = ("douyin", "bilibili", "weibo", "kuaishou",
                     "xiaohongshu", "tieba", "zhihu")
@@ -252,10 +255,7 @@ class AssetQueryService:
         except Exception:
             json_rows, media_rows, db_bytes = 0, 0, 0
         root = get_export_dir_readonly()
-        categories = []
-        for name in dict.fromkeys(EXPORT_CATEGORIES.values()):
-            if (root / name).is_dir():
-                categories.append(name)
+        categories = export_category_names(root)
         return {
             "index": {"json_rows": int(json_rows), "media_rows": int(media_rows),
                       "db_bytes": int(db_bytes)},
@@ -369,8 +369,8 @@ class AssetQueryService:
         return {"items": items, "removed": removed}
 
     def category_root(self, category: str) -> Path:
-        root = get_export_dir_readonly() / category
-        if category not in set(EXPORT_CATEGORIES.values()) or not root.is_dir():
+        root = export_named_category_path(category, get_export_dir_readonly())
+        if not root.is_dir():
             raise ValueError("分类目录不存在")
         return root
 
