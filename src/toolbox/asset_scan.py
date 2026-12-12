@@ -4,9 +4,18 @@ from __future__ import annotations
 
 import json
 import os
+import stat
+from collections import deque
+from contextlib import contextmanager
 from datetime import datetime
+from pathlib import Path
 
-from toolbox.config_manager import get_export_subdir
+from toolbox.config_manager import _check_directory_chain, get_export_subdir
+from toolbox.media_file_guard import valid_name
+
+_MAX_DIRECTORY_ENTRIES = 100000
+_MAX_DIRECTORY_DEPTH = 64
+_REPARSE_POINT = 0x400
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".flv", ".avi", ".ts", ".m4v", ".wmv"}
@@ -101,3 +110,203 @@ def scan_assets(folder: str, limit: int = 0, depth: int = 0) -> list:
     except Exception:
         pass
     return results
+
+
+def _directory_identity(info):
+    return info.st_dev, info.st_ino
+
+
+def _file_identity(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+@contextmanager
+def _scan_directory(path, expected=None):
+    """Pin local NTFS ancestry during enumeration; never create or follow links."""
+    from toolbox.native_media_directory import locked_directory
+    path = _check_directory_chain(path)
+    with locked_directory(path):
+        before = os.lstat(path)
+        if (not stat.S_ISDIR(before.st_mode)
+                or getattr(before, "st_file_attributes", 0) & _REPARSE_POINT
+                or (expected is not None and _directory_identity(before) != expected)):
+            raise ValueError("asset_scan_directory_changed")
+        yield before
+        after = os.lstat(path)
+        if (not stat.S_ISDIR(after.st_mode)
+                or getattr(after, "st_file_attributes", 0) & _REPARSE_POINT
+                or _directory_identity(before) != _directory_identity(after)
+                or before.st_mtime_ns != after.st_mtime_ns):
+            raise ValueError("asset_scan_directory_changed")
+
+
+def _scan_file_info(path):
+    """Use lstat, not Windows DirEntry's zero inode/link-count placeholders."""
+    info = os.lstat(path)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & _REPARSE_POINT):
+        return None
+    current = os.lstat(path)
+    if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
+            or getattr(current, "st_file_attributes", 0) & _REPARSE_POINT
+            or _file_identity(info) != _file_identity(current)):
+        return None
+    return info
+
+
+def _scan_component(name):
+    if not valid_name(name):
+        raise ValueError("asset_scan_name_invalid")
+    return name
+
+
+def iter_media_paths(root, extensions):
+    """Cached breadth-first media inventory with bounded, revalidated cache names.
+
+    Metadata only: downstream readers must still pin/revalidate files when opened.
+    Cache writes happen only after a complete scan. Directory pins fail closed on
+    unsupported filesystems rather than falling back to an unprotected walk.
+    """
+    from toolbox import asset_index
+    root = str(_check_directory_chain(root))
+    cache = asset_index.fetch_media_dirs()
+    if type(cache) is not dict:
+        raise ValueError("asset_media_cache_invalid")
+    fresh, visited, out = [], set(), []
+    queue = deque([(root, 0, None)])
+    entries_seen = 0
+
+    def count_entry():
+        nonlocal entries_seen
+        entries_seen += 1
+        if entries_seen > _MAX_DIRECTORY_ENTRIES:
+            raise ValueError("asset_media_scan_limit")
+
+    while queue:
+        directory, depth, expected = queue.popleft()
+        visited.add(directory)
+        try:
+            with _scan_directory(directory, expected) as before:
+                hit = cache.get(os.path.normcase(directory))
+                names, subs = [], []
+                if hit is not None:
+                    if (type(hit) not in (tuple, list) or len(hit) != 3
+                            or type(hit[1]) is not list or type(hit[2]) is not list):
+                        raise ValueError("asset_media_cache_invalid")
+                if hit is not None and hit[0] == before.st_mtime:
+                    seen = set()
+                    for name in hit[1]:
+                        count_entry()
+                        _scan_component(name)
+                        if name in seen:
+                            raise ValueError("asset_media_cache_invalid")
+                        seen.add(name)
+                        if os.path.splitext(name)[1].lower() not in extensions:
+                            continue
+                        try:
+                            if _scan_file_info(os.path.join(directory, name)) is not None:
+                                names.append(name)
+                        except FileNotFoundError:
+                            continue
+                    for item in hit[2]:
+                        count_entry()
+                        if type(item) not in (tuple, list) or len(item) != 2:
+                            raise ValueError("asset_media_cache_invalid")
+                        name = _scan_component(item[0])
+                        if name in seen:
+                            raise ValueError("asset_media_cache_invalid")
+                        seen.add(name)
+                        try:
+                            info = os.lstat(os.path.join(directory, name))
+                        except FileNotFoundError:
+                            continue
+                        if (stat.S_ISDIR(info.st_mode)
+                                and not getattr(info, "st_file_attributes", 0) & _REPARSE_POINT):
+                            subs.append((name, info))
+                else:
+                    entries = []
+                    with os.scandir(directory) as iterator:
+                        for entry in iterator:
+                            count_entry()
+                            entries.append(entry)
+                    for entry in sorted(entries, key=lambda item: item.name):
+                        name = _scan_component(entry.name)
+                        path = os.path.join(directory, name)
+                        try:
+                            info = os.lstat(path)
+                            if getattr(info, "st_file_attributes", 0) & _REPARSE_POINT:
+                                continue
+                            if stat.S_ISDIR(info.st_mode):
+                                subs.append((name, info))
+                            elif os.path.splitext(name)[1].lower() in extensions:
+                                if _scan_file_info(path) is not None:
+                                    names.append(name)
+                        except FileNotFoundError:
+                            continue
+                    fresh.append((directory, before.st_mtime, names,
+                                  [(name, info.st_mtime) for name, info in subs]))
+                if depth >= _MAX_DIRECTORY_DEPTH and subs:
+                    raise ValueError("asset_media_scan_depth")
+            out.extend(os.path.join(directory, name) for name in names)
+            queue.extend((os.path.join(directory, name), depth + 1,
+                          _directory_identity(info)) for name, info in subs)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            raise ValueError("asset_media_scan_unavailable") from None
+
+    asset_index.upsert_media_dirs(fresh)
+    asset_index.prune_media_dirs(visited, root=root)
+    return out
+
+
+def list_collected_json_files(root):
+    """Root + one platform level, including raw JSON; no creation or link reads."""
+    from toolbox.utils import norm_platform_dir
+    root = str(_check_directory_chain(root))
+    out, entries_seen = {}, 0
+
+    def read_entries(directory):
+        nonlocal entries_seen
+        entries = []
+        with os.scandir(directory) as iterator:
+            for entry in iterator:
+                entries_seen += 1
+                if entries_seen > _MAX_DIRECTORY_ENTRIES:
+                    raise ValueError("asset_json_scan_limit")
+                entries.append(entry)
+        return entries
+
+    def add_json(directory, entry):
+        name = _scan_component(entry.name)
+        if name.lower().endswith(".json"):
+            path = os.path.join(directory, name)
+            info = _scan_file_info(path)
+            if info is not None:
+                out[path] = (info.st_mtime, info.st_size)
+
+    try:
+        with _scan_directory(root):
+            for entry in read_entries(root):
+                name = _scan_component(entry.name)
+                path = os.path.join(root, name)
+                try:
+                    info = os.lstat(path)
+                    if getattr(info, "st_file_attributes", 0) & _REPARSE_POINT:
+                        continue
+                    if stat.S_ISREG(info.st_mode):
+                        add_json(root, entry)
+                    elif stat.S_ISDIR(info.st_mode) and norm_platform_dir(name):
+                        with _scan_directory(path, _directory_identity(info)):
+                            for child in read_entries(path):
+                                try:
+                                    add_json(path, child)
+                                except FileNotFoundError:
+                                    continue
+                except FileNotFoundError:
+                    continue
+    except FileNotFoundError:
+        return {}
+    except OSError:
+        raise ValueError("asset_json_scan_unavailable") from None
+    return out

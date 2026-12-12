@@ -368,6 +368,16 @@ class AssetQueryService:
             self._entries_revision += 1
         return {"items": items, "removed": removed}
 
+    @staticmethod
+    def media_paths(root, extensions) -> list[str]:
+        from toolbox.asset_scan import iter_media_paths
+        return iter_media_paths(root, extensions)
+
+    @staticmethod
+    def collected_json_files(root) -> dict:
+        from toolbox.asset_scan import list_collected_json_files
+        return list_collected_json_files(root)
+
     def folder_names(self, export_root=None) -> list[str]:
         """Desktop folder choices: registered leaves plus safe unregistered roots.
 
