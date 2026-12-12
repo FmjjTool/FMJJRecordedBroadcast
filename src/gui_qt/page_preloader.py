@@ -31,6 +31,11 @@ class PagePreloader(QObject):
     def step(self):
         if self.closed:
             return
+        lifecycle = getattr(self.app, "page_lifecycle", None)
+        if lifecycle is not None and lifecycle.memory_pressure:
+            self.app.preload_status.setText("内存达到回收线 · 暂停预载，页面仍可按需打开")
+            self.timer.start(5000)
+            return
         if not self.queue:
             self._update_status()
             return

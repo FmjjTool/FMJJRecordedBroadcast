@@ -99,6 +99,16 @@ if "--wechat-reading-detect-worker" in sys.argv:
 
     sys.exit(_wechat_detect_main())
 
+# 普通入口统一记录；私有管道 worker 已提前分流，不改变其协议输出。
+try:
+    from app_logger import setup_logging
+    setup_logging(console=any(flag in sys.argv for flag in _EARLY_ENTRY_SELECTORS))
+except Exception:
+    from toolbox.output_privacy import install_logging_filter
+    install_logging_filter(full_errors=True)
+    if sys.stderr is not None:
+        sys.stderr.write("应用日志初始化失败：请检查日志目录权限与磁盘空间。\n")
+
 # WebUI 独立服务入口：--webui 时只加载 Qt-free 服务端，不创建桌面窗口。
 if "--webui" in sys.argv:
     if sys.stdout is None:
@@ -125,7 +135,7 @@ if any(flag in sys.argv for flag in (
         install_logging_filter as _install_cli_logging_filter,
     )
 
-    _install_cli_logging_filter()
+    _install_cli_logging_filter(full_errors=True)
     for _cli_stream_name in ("stdout", "stderr"):
         _cli_stream = getattr(sys, _cli_stream_name)
         if _cli_stream is not None and not isinstance(_cli_stream, _CliPrivacyStream):

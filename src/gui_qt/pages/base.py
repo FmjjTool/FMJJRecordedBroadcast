@@ -32,6 +32,10 @@ class BasePage(QWidget):
         """切走释放预览等资源，不取消后台业务。"""
         pass
 
+    def release_idle_memory(self):
+        """仅显式审核的页面可释放可重建缓存；默认跳过，不销毁页面/输入。"""
+        return False
+
     def restore_session_data(self):
         """显式业务数据恢复后重建列表。"""
         pass

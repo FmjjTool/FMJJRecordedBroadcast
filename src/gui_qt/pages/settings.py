@@ -17,7 +17,7 @@ from PySide6.QtCore import Qt, QTime, QTimer
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QProgressBar, QPushButton, QScrollArea, QTimeEdit, QToolButton, QVBoxLayout,
-    QWidget, QFrame,
+    QWidget, QFrame, QSpinBox,
 )
 from PySide6.QtGui import QPixmap
 

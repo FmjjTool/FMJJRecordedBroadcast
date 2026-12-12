@@ -338,7 +338,8 @@ DEFAULT_CONVERT_CONFIG_DICT = {
     "weibo_comment_pages": 2,
     "launcher_items": [],
     "migrate_target_dir": "",
-    "max_log_files": 50,
+    "max_log_files": 0,  # 保留旧键兼容；正常入口不再按文件数删除日志
+    "memory_limit_mb": 2048,  # 桌面工作集软回收线；0 关闭自动回收
     "theme": "light",
     # 全软件桌面页面使用的可选图片背景（只保存用户图片路径，不复制图片）
     "background_image_path": "",
@@ -1104,16 +1105,9 @@ def init_all_configs():
             "rename_history": [],
         })
 
-    # 确保日志文件存在
-    log_path = get_config_dir() / "rename_log.log"
-    if not log_path.exists():
-        try:
-            with open(log_path, "w", encoding="utf-8") as f:
-                f.write("")
-        except Exception:
-            pass
+    # 日志由统一日志 owner 按需创建；不在 config 预建日志。
 
-    # 确保导出目录 + 分类子文件夹存在
+    # 只确保导出根存在，分类按实际使用创建
     ensure_export_structure()
 
     # 加载配置

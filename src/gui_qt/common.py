@@ -154,7 +154,8 @@ def _on_main_call(fn):
     try:
         fn()
     except Exception:
-        pass
+        import logging
+        logging.getLogger(__name__).exception("主线程回调失败")
 
 
 @Slot(object, object, object)
@@ -162,7 +163,8 @@ def _on_bg_done(cb, result, err):
     try:
         cb(result, err)
     except Exception:
-        pass
+        import logging
+        logging.getLogger(__name__).exception("后台任务完成回调失败")
 
 
 # 只连接一次、永不断开：避免逐次 connect/disconnect 产生的
