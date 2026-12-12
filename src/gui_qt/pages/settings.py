@@ -259,6 +259,42 @@ class GlobalSettingsPage(BasePage):
         card.content_layout.addWidget(animation_note)
         v.addWidget(card)
 
+        # ---- 内存软回收线（桌面进程内能力） ----
+        card = self._section_card("内存与日志", "chip")
+        memory_row = QHBoxLayout()
+        memory_row.setSpacing(8)
+        memory_label = QLabel("内存软上限:")
+        self.memory_limit = QSpinBox()
+        self.memory_limit.setRange(0, 131072)
+        self.memory_limit.setSuffix(" MiB")
+        self.memory_limit.setSpecialValueText("关闭自动回收")
+        self.memory_limit.setMinimumWidth(180)
+        self.memory_limit.setAccessibleName("桌面内存软上限")
+        memory_label.setBuddy(self.memory_limit)
+        memory_row.addWidget(memory_label)
+        memory_row.addWidget(self.memory_limit)
+        memory_row.addStretch(1)
+        self.memory_save_btn = self._btn("保存", self._save_memory_limit)
+        self.memory_save_btn.setProperty("variant", "primary")
+        memory_row.addWidget(self.memory_save_btn)
+        card.content_layout.addLayout(memory_row)
+        memory_note = QLabel(
+            "达到软上限时仅释放隐藏页可重建的空闲缓存，并暂停预载。"
+            "当前页、运行任务、常驻服务和未保存输入不清理，不强制压低内存。"
+            "0 为关闭；仅统计桌面进程工作集，不含子进程。")
+        memory_note.setWordWrap(True)
+        memory_note.setProperty("role", "muted")
+        card.content_layout.addWidget(memory_note)
+        self.memory_status = QLabel("")
+        self.memory_status.setWordWrap(True)
+        card.content_layout.addWidget(self.memory_status)
+        log_note = QLabel("运行日志统一保存在软件根目录 logs；满卷自动续写，默认保留历史，报错详情脱敏后记录。")
+        log_note.setWordWrap(True)
+        log_note.setProperty("role", "muted")
+        card.content_layout.addWidget(log_note)
+        v.addWidget(card)
+        self._load_memory_limit()
+
         # ---- 后台模式 ----
         card = self._section_card("后台模式", "pulse")
         self.close_to_tray_cb = QCheckBox("启用后台模式（关闭主窗口时隐藏到系统托盘）")
@@ -603,6 +639,32 @@ class GlobalSettingsPage(BasePage):
         label.setText(text)
         color = self._STATUS_TONES.get(tone, "placeholder-text")
         label.setStyleSheet(f"color: palette({color}); font-size: 11px;")
+
+    def _load_memory_limit(self):
+        from toolbox.config_manager import get_memory_limit_mb
+        try:
+            self.memory_limit.setValue(get_memory_limit_mb())
+            self._set_status(self.memory_status, "保存后立即生效；不能安全释放的页面会跳过。")
+        except Exception:
+            self._set_status(self.memory_status, "读取内存设置失败：配置不可用，请检查后重试。", "warn")
+
+    def _save_memory_limit(self):
+        from toolbox.config_manager import save_memory_limit_settings
+        self.memory_save_btn.setEnabled(False)
+        try:
+            value = save_memory_limit_settings(self.memory_limit.value())
+            lifecycle = getattr(self.app, "page_lifecycle", None)
+            if lifecycle is not None:
+                lifecycle.set_memory_limit(value)
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception("保存内存设置失败")
+            self._set_status(self.memory_status, "保存内存设置失败：配置不可写或已变化，请检查后重试。", "warn")
+        else:
+            self._set_status(self.memory_status,
+                "已关闭自动回收" if value == 0 else f"已保存：{value} MiB 软回收线，当前桌面会话已生效。", "ok")
+        finally:
+            self.memory_save_btn.setEnabled(True)
 
     # ---- 逻辑 ----
     def on_show(self):

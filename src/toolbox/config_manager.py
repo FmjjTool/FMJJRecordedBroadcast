@@ -207,16 +207,7 @@ def _migrate_if_needed():
             except Exception:
                 pass
 
-    # rename_log
-    old_log = ""
-    for p in [root / "rename_log.log", cfg_dir / "rename_log.log"]:
-        if p.exists():
-            try:
-                with open(p, "r", encoding="utf-8") as f:
-                    old_log = f.read()
-                break
-            except Exception:
-                pass
+    # 旧日志留在原处，不在配置迁移中读取、复制或截断；新日志统一写 logs/。
 
     # app_settings
     old_app = {}
@@ -245,14 +236,7 @@ def _migrate_if_needed():
     }
     _write_json(_cache_path(), cache_data)
 
-    # 保留日志
-    log_path = get_config_dir() / "rename_log.log"
-    if old_log and not log_path.exists():
-        try:
-            with open(log_path, "w", encoding="utf-8") as f:
-                f.write(old_log)
-        except Exception:
-            pass
+    # 历史日志不迁移；配置目录不再生成诊断日志。
 
 
 def _merge_config(default: dict, user: dict) -> dict:

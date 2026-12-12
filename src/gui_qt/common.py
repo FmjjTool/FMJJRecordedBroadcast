@@ -213,6 +213,11 @@ class BackgroundTasks:
         with self._lock:
             return self._owners.get(owner, 0) > 0
 
+    def active(self):
+        """包含尚未执行完成的主线程回调租约；回收器不改变这些租约。"""
+        with self._lock:
+            return bool(self._owners)
+
 
 TASKS = BackgroundTasks()
 from toolbox.startup_diagnostics import current_recorder as _startup_recorder
@@ -300,7 +305,9 @@ def run_bg(fn, on_done, *, owner=None):
         try:
             result = fn()
         except Exception as e:  # noqa: BLE001
-            err = str(e)
+            import logging
+            logging.getLogger(__name__).exception("后台任务执行失败")
+            err = str(e)  # 保持页面已有错误参数契约，完整诊断单独进入脱敏日志。
         if token is not None:
             _performance_call(recorder, "task_finished", token, "worker", (time.perf_counter() - started) * 1000, bool(err))
         try:

@@ -1445,6 +1445,21 @@ class ImageCropPage(BasePage):
 
         run_bg(job, done)
 
+    def has_active_tasks(self):
+        return self._batch_running or self._auto_running or self._source_loading
+
+    def release_idle_memory(self):
+        # 原图、预览和吸附 profiles 均可从 slot.path 重建；裁切/撤销历史不动。
+        if self._view_visible or self.has_active_tasks():
+            return False
+        changed = bool(self._originals) or self._active_original is not None or self._active_preview is not None
+        changed = changed or any(slot.profiles is not None for slot in self._slots)
+        self._active_original = self._active_preview = None
+        self._originals.clear()
+        for slot in self._slots:
+            slot.profiles = None
+        return changed
+
     def on_hide(self):
         self._view_visible = False
         self.canvas.reset_interaction()

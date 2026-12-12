@@ -514,6 +514,14 @@ class ImageSorterPage(LazyLoadMixin, BasePage):
         finally:
             self._shortcut_mapping_dialog_open = False
 
+    def release_idle_memory(self):
+        # 仅释放可重读的媒体信息/封面缓存；列表、选择、撤销和播放器保持原样。
+        if self.isVisible():
+            return False
+        changed = bool(self._video_cover_cache) or bool(self._video_info_cache)
+        self.clear_memory_caches()
+        return changed
+
     def clear_memory_caches(self):
         """清空当前会话的内存预览缓存（全局设置「清理媒体筛选缓存」调用）。"""
         self._video_cover_cache.clear()
