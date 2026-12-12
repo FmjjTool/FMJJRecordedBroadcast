@@ -1,7 +1,7 @@
 """WebUI B站资源：表情包搜索 / 下载、装扮下载、UP 主空间资源下载。
 
 复用 `bili.api` 与 `bili.download.DownloadTask`，清单映射与桌面端共用
-`toolbox.bili_assets`；输出到 `<导出目录>/B站资源/<表情包|装扮|空间资源>/`。
+`toolbox.bili_assets`；输出到分类路径 owner 选择的「B站资源」根及受限子目录。
 本模块 Qt-free；真实请求需要 B站 登录 Cookie。
 """
 
@@ -29,8 +29,13 @@ def _api():
 
 
 def _export_sub(kind: str) -> Path:
-    from toolbox.config_manager import get_export_dir
-    return get_export_dir() / "B站资源" / kind
+    from toolbox.config_manager import (
+        _check_directory_chain, export_category_path, get_export_dir_readonly,
+    )
+    if type(kind) is not str or kind not in {"表情包", "装扮", "收藏集", "空间资源"}:
+        raise ValueError("B站资源子目录不合法")
+    root = export_category_path("bili_resource", get_export_dir_readonly())
+    return _check_directory_chain(root / kind)
 
 
 def _ts(value) -> str:

@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
 from bili import api
 from bili.links import parse_link
 from bili.download import DownloadTask
-from toolbox.config_manager import get_export_dir
 from toolbox.bili_assets import room_files
 from toolbox.image_fetch import fetch_thumbnail
 from toolbox.memory_cache import ByteLRU
@@ -36,6 +35,17 @@ LIST_STEP = 30
 THUMB_SIZE = 44
 THUMB_LIMIT = 200
 _THUMB_HEADERS = {"User-Agent": "Mozilla/5.0", "Referer": "https://www.bilibili.com/"}
+_BILI_RESOURCE_SUBDIRS = {"表情包", "装扮", "收藏集", "空间资源"}
+
+
+def _bili_resource_dir(sub_dir):
+    from toolbox.config_manager import (
+        _check_directory_chain, export_category_path, get_export_dir_readonly,
+    )
+    if type(sub_dir) is not str or sub_dir not in _BILI_RESOURCE_SUBDIRS:
+        raise ValueError("B站资源子目录不合法")
+    root = export_category_path("bili_resource", get_export_dir_readonly())
+    return _check_directory_chain(root / sub_dir)
 
 
 def fmt_urls(fmt: str, emote: dict) -> list[str]:
@@ -105,7 +115,11 @@ class _DlBar(QWidget):
         if not current or not current["files"]:
             self._page.app.toast("请先加载表情包", "warning")
             return
-        base = os.path.join(str(get_export_dir()), "B站资源", self._sub_dir)
+        try:
+            base = str(_bili_resource_dir(self._sub_dir))
+        except (OSError, ValueError):
+            self._page.app.toast("下载目录不可安全访问", "warning")
+            return
         # 进度走全局下载浮窗（原页面不再逐文件刷新标签）
         from gui_qt.download_float import get_float
         n_files = len(current["files"])

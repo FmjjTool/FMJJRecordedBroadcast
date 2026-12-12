@@ -10,7 +10,9 @@ import os
 import stat
 from pathlib import Path
 
-from toolbox.config_manager import (get_export_dir_readonly, get_export_subdir_path)
+from toolbox.config_manager import (
+    export_category_path, get_export_dir_readonly, get_export_subdir_path,
+)
 from toolbox.output_privacy import json_bytes, public_payload
 
 _KINDS = {
@@ -30,6 +32,13 @@ MAX_SCAN_ENTRIES = 20000
 MAX_SCAN_DEPTH = 32
 _REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _SHOPPING = {"taobao", "douyin_shop", "bili_shop", "xianyu"}
+_CATEGORY_BY_KIND = {
+    "bili": "bili_resource",
+    "taobao": "taobao_shop",
+    "douyin_shop": "douyin_shop",
+    "bili_shop": "bili_shop",
+    "xianyu": "xianyu_shop",
+}
 
 
 def _public_output(value):
@@ -45,18 +54,19 @@ def kind_names() -> list[dict]:
 
 
 def _root(kind: str) -> Path:
-    if kind in _SHOPPING:
-        from toolbox.shopping_archive import inside
+    if kind in _CATEGORY_BY_KIND:
         export = Path(get_export_dir_readonly())
-        return inside(export / _KINDS[kind][1], export)
+        path = export_category_path(_CATEGORY_BY_KIND[kind], export)
+        if kind in _SHOPPING:
+            from toolbox.shopping_archive import inside
+            return inside(path, export)
+        return path
     if kind == "comments":
         return Path(get_export_subdir_path("video_comments"))
     if kind == "wechat":
         return Path(get_export_subdir_path("wechat"))
     if kind == "emoji":
         return Path(get_export_subdir_path("douyin_emoji"))
-    if kind == "bili":
-        return Path(get_export_dir_readonly()) / "B站资源"
     raise ValueError("未知产物类型")
 
 
