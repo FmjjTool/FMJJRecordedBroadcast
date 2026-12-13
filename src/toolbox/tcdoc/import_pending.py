@@ -1,7 +1,7 @@
 """中间层业务上传与旧 CLI 兼容逻辑。
 
-桌面上传消费校对后的冻结计划，只新增到官方动态或直播记录；旧 CLI
-保持独立预览/执行签名，不能扩大现行两表写入范围。
+桌面上传按选中表和业务类型校验，周边图鉴仅新增已确认的商品归档。
+旧 CLI 保持独立预览/执行签名。
 """
 
 from __future__ import annotations
@@ -846,7 +846,7 @@ def make_song_plan(record: dict, fields: list[dict], doc_key="", tab_id=""):
 
 # ==================== 线下活动 / 周边图鉴：仅新增写回 ====================
 # 两张表按用户 2026-11-21 的授权只开放「新增」，不修改、不删除已有行；
-# 图片列仍走「复制全部图片」手工补，程序只写文本/日期/链接/下拉与备注。
+# 文本、日期、链接与下拉由字段计划处理；周边商品图片由独立的安全图片流程写入。
 
 CANDIDATE_FIELDS = {
     "events": {
@@ -862,7 +862,7 @@ CANDIDATE_FIELDS = {
     },
     "merch": {
         "title": "周边名称",
-        "text": ("周边名称", "来源渠道"),
+        "text": ("周边名称", "周边价格", "来源渠道"),
         "date": ("首发日期",),
         "choice": ("获取方式",),
         "link": (),
@@ -942,8 +942,9 @@ def make_candidate_plan(record: dict, fields: list[dict], profile: str = "events
     """线下活动 / 周边图鉴字段计划：只写明确支持的列，不新建下拉选项。
 
     线下活动可写「宣传图」图片列（本地封面/宣传图）；已存在行只追加该图片列。
-    周边图鉴仍不碰图片列。字段映射（config tcdoc_field_maps）把这些内部列
-    改写到目标表别的列；映射成空串的字段不写。
+    周边图鉴图片由独立的商品图片流程处理；来源提供的价格和发布日期必须映射到
+    唯一且类型兼容的表字段，否则预检阻止该候选。字段映射（config tcdoc_field_maps）
+    把这些内部列改写到目标表别的列；映射成空串的字段不写。
     """
     spec = CANDIDATE_FIELDS.get(profile) or CANDIDATE_FIELDS["events"]
     columns = record.get("columns") or {}
@@ -961,6 +962,11 @@ def make_candidate_plan(record: dict, fields: list[dict], profile: str = "events
             return None
         hits = by_title.get(target) or []
         return hits[0] if len(hits) == 1 else None
+
+    if profile == "merch":
+        if record.get("_existing"):
+            raise ImportErrorDetail("周边图鉴只允许新增候选行")
+        _validate_merch_fields(record, fields, doc_key, tab_id)
 
     values, kinds, skipped = {}, {}, {}
     is_existing = bool(record.get("_existing"))
@@ -1026,6 +1032,10 @@ def make_candidate_plan(record: dict, fields: list[dict], profile: str = "events
             continue
         title = str(field.get("fieldTitle"))
         kind = int(field.get("fieldType") or 1)
+        if profile == "merch" and name == "获取方式" and kind == 1:
+            values[title] = [{"type": "text", "text": value}]
+            kinds[title] = kind
+            continue
         if kind not in {9, 17}:
             skipped[name] = "字段不是单选类型"
             continue
@@ -1076,15 +1086,20 @@ def make_candidate_plan(record: dict, fields: list[dict], profile: str = "events
         else:
             skipped[name] = "字段不是图片类型"
 
-    remark, remark_kind, remark_title = _remark_plan(columns, fields, skipped,
-                                                     doc_key, tab_id)
+    # 商品备注只记录本次推送时间，不继承旧版价格/销量摘要。
+    remark, remark_kind, remark_title = _remark_plan(
+        {} if profile == "merch" else columns, fields, skipped, doc_key, tab_id)
     if remark is not None:
         values[remark_title] = remark
         kinds[remark_title] = remark_kind
 
     _apply_raw_sources(record, fields, values, kinds, skipped, doc_key, tab_id)
 
-    for required in spec["required"]:
+    required_fields = list(spec["required"])
+    if profile == "merch":
+        required_fields.extend(name for name in ("周边价格", "首发日期")
+                               if str(columns.get(name) or "").strip())
+    for required in dict.fromkeys(required_fields):
         title = target_of(required)
         if not title or title not in values:
             raise ImportErrorDetail(f"必需字段无法写入：{required}")
@@ -1155,7 +1170,7 @@ def event_records_from_rows(rows: list[dict]) -> list[dict]:
 
 
 def merch_records_from_rows(rows: list[dict]) -> list[dict]:
-    """周边图鉴候选行 → 可上传记录（图片不随程序上传）。"""
+    """周边图鉴候选行 → 可上传记录，并保留本地商品图/现场图路径。"""
     records = []
     for row in rows:
         columns = _candidate_columns(row)
@@ -1166,26 +1181,21 @@ def merch_records_from_rows(rows: list[dict]) -> list[dict]:
             columns, merch_key(columns), name,
             str(columns.get("来源渠道") or ""), "周边图鉴",
             str(columns.get("首发日期") or ""), raw=row.get("_raw"))
-        # 本地图片是路径字符串，而上传编排消费的是已校验的 LocalImage；
-        # 转换在写回阶段按列完成（见 import_pending 的周边图片分支），
-        # 这里不直接塞原值，避免字符串进入 _images 的既有消费点。
-        # 单行上传的 row 可能只有展示列（_images 已被剥离），此时按原始
-        # 中间层数据里的「本地图片」重新取一遍，避免明明有图却判成 0 张。
-        paths = list(row.get("_images") or [])
-        site = list(row.get("_image_paths_site") or [])
-        if not paths:
-            raw = row.get("_raw") if isinstance(row.get("_raw"), dict) else {}
-            folder = raw.get("本地图片") if isinstance(raw.get("本地图片"), dict) else {}
-            paths = (bridge._local_images(
-                         folder, ("主图", "规格图", "图文详情", "详情图"), limit=10)
-                     or bridge._local_images(
-                         raw, ("本地主图", "本地规格图", "本地图文详情", "本地详情图"),
-                         limit=10))
-            if not site:
-                site = bridge._local_images(folder, ("现场图",), limit=10)
-        record["_image_paths"] = paths
-        if site:
-            record["_image_paths_site"] = site
+        raw = record["_raw"]
+        paths, site = bridge.shopping_image_paths(raw)
+        record["_image_paths"] = list(row.get("_images") or paths)
+        record["_image_paths_site"] = list(row.get("_image_paths_site") or site)
+        record["_shop_sidecar"] = row.get("_shop_sidecar") or ""
+        if row.get("_existing"):
+            record["blocked"] = "周边图鉴只允许新增候选行"
+        else:
+            try:
+                groups = _merch_image_groups(record)
+                record["_merch_digests"] = _merch_digests(groups)
+                record["expected_images"] = len({img.path for group in groups.values() for img in group})
+                record["_merch_mapping"] = field_maps.signature(bridge.SONG_DOC_KEY, bridge.MERCH_TAB_ID)
+            except ImportErrorDetail as exc:
+                record["blocked"] = str(exc)
         records.append(record)
     return records
 
@@ -1660,7 +1670,8 @@ def _plain_text(value) -> str:
 
 
 def verify(row: dict, values: dict, kinds: dict, images: list[LocalImage],
-           image_groups: dict[str, list[LocalImage]] | None = None):
+           image_groups: dict[str, list[LocalImage]] | None = None, *,
+           match_image_ids: bool = False):
     saved, checks = row.get("values") or {}, {}
     for title, kind in kinds.items():
         actual, expected = saved.get(title), values.get(title)
@@ -1669,8 +1680,14 @@ def verify(row: dict, values: dict, kinds: dict, images: list[LocalImage],
             entries = actual or []
             checks[title] = isinstance(entries, list) and len(entries) == len(group) and all(isinstance(i, dict) for i in entries)
             if checks[title] and group:
-                checks[title] = ([i.get("title") for i in entries] == [i.upload_name for i in group] and
-                                 len({i.get("id") for i in entries if i.get("id")}) == len(group))
+                checks[title] = [i.get("title") for i in entries] == [i.upload_name for i in group]
+                if match_image_ids:
+                    ids = [i.get("id") or i.get("imageID") for i in entries]
+                    checks[title] = (checks[title] and ids == [i["imageID"] for i in expected]
+                                     and len(set(ids)) == len(group))
+                else:
+                    checks[title] = (checks[title] and
+                                     len({i.get("id") for i in entries if i.get("id")}) == len(group))
         elif kind == 1:
             actual_text = "".join(str(i.get("text") or "") for i in actual or [] if isinstance(i, dict))
             target = ((expected or [{}])[0].get("text")
@@ -1829,49 +1846,123 @@ def _event_live_index(rows: list[dict], doc_key="", tab_id="") -> dict:
     return index
 
 
+def _validate_merch_fields(record, fields, doc_key, tab_id):
+    """商品只写入选定的周边图鉴，关键列不允许用其它来源静默替换。"""
+    validate_target(doc_key, tab_id)
+    if tab_id != bridge.MERCH_TAB_ID:
+        raise ImportErrorDetail("当前目标不是周边图鉴，请重新选择并比对")
+    pairs = field_maps.mapping(doc_key, tab_id)
+    if "_merch_mapping" in record and record["_merch_mapping"] != tuple(sorted(pairs.items())):
+        raise ImportErrorDetail("周边字段映射已更改，请重新比对并确认")
+    expected = {"周边名称": (1,), "周边价格": (1,), "产品图": (5, 6), "封面图": (5, 6)}
+    if record.get("_image_paths_site"):
+        expected["现场图"] = (5, 6)
+    if record["columns"].get("首发日期"):
+        expected["首发日期"] = (1, 4)
+    # 类型异常不得退回文本写入。保留用户的自定义列名与显式不写的可选列。
+    names = {field.get("fieldTitle") for field in fields}
+    for column, source in pairs.items():
+        if column not in names or not source:
+            continue
+        if column in bridge.REMARK_ALIASES:
+            if source not in bridge.REMARK_ALIASES:
+                raise ImportErrorDetail("周边备注只能使用程序上传备注，请检查字段映射")
+        elif column in field_maps.INTERNAL_FIELDS["merch"] and source != column:
+            raise ImportErrorDetail(f"周边字段来源冲突：{column}，请检查字段映射")
+    for internal in field_maps.INTERNAL_FIELDS["merch"]:
+        title = field_maps.target(doc_key, tab_id, internal)
+        hits = [f for f in fields if title and f.get("fieldTitle") == title]
+        if not hits and internal not in expected:
+            continue
+        if (len(hits) != 1 or sum(source == internal for source in pairs.values()) > 1):
+            raise ImportErrorDetail(f"请检查「{internal}」列是否存在、唯一且已启用写入")
+        kind = hits[0].get("fieldType")
+        if (type(kind) not in (str, int) or not str(kind).isdecimal()
+                or len(str(kind)) > 2 or int(kind) == 0):
+            raise ImportErrorDetail(f"「{internal}」字段类型无效，请刷新表格")
+        if internal in bridge.REMARK_ALIASES and int(kind) != 1:
+            raise ImportErrorDetail("周边备注需要文本列，请检查表格列类型")
+        if internal in expected and int(kind) not in expected[internal]:
+            raise ImportErrorDetail(f"「{internal}」字段类型不符，请检查表格列类型")
 
-
-
-def _field_type(fields, title) -> int | None:
-    """按列名回查表结构里的 fieldType（kinds 只含本行写入的字段）。"""
-    if not title:
-        return None
-    for field in fields or []:
-        if isinstance(field, dict) and str(field.get("fieldTitle") or "") == title:
-            try:
-                return int(field.get("fieldType"))
-            except (TypeError, ValueError):
-                return None
-    return None
-
-def _merch_image_log(text: str) -> None:
-    """周边图片写入的固定诊断行（只记列名/类型/计数，不记路径与内容）。"""
-    try:
-        base = ROOT / "download" / "腾讯文档数据" / "调试"
-        base.mkdir(parents=True, exist_ok=True)
-        target = base / "周边图片.log"
-        if target.exists() and target.stat().st_size > 256 * 1024:
-            target.write_text("", encoding="utf-8")
-        with open(target, "a", encoding="utf-8") as sink:
-            sink.write("%s %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), text))
-    except Exception:  # noqa: BLE001 - 诊断不得影响上传
-        pass
 
 def _merch_image_groups(record: dict) -> dict:
-    """周边本地图片 → 按列标记分组（内部列名，写入前再映射到实际列）。
+    """只接受本商品旁车列出的本地文件，确认前和持锁提交前均核对。"""
+    from toolbox.config_manager import get_export_dir_readonly
+    from toolbox.image_safety import read_image_bytes
+    from toolbox.shopping_archive import inside, item_key, metadata_path
 
-    现有本地采集只产出产品类图（购物主图/规格图），因此默认归入「产品图」；
-    若记录带 `_image_paths_site`，则归入「现场图」。文件缺失或校验失败按条跳过。
-    """
-    groups = {"产品图": [], "现场图": []}
-    for internal, key in (("产品图", "_image_paths"), ("现场图", "_image_paths_site")):
-        for raw in record.get(key) or []:
-            try:
-                image = LocalImage.inspect(Path(str(raw)), ROOT)
-            except Exception:  # noqa: BLE001 - 单张不可用不影响本行其它图片
+    raw = record.get("_raw") or {}
+    root = Path(get_export_dir_readonly()) / "淘宝商品"
+    if not record.get("_image_paths"):
+        raise ImportErrorDetail("缺少本地商品图，请先在购物解析下载该商品的图片")
+    try:
+        if record.get("_shop_sidecar"):
+            sidecar = inside(record["_shop_sidecar"], root)
+        elif raw.get("本地图片目录"):
+            # 旧展示行可能只保留原始资料。目录只是定位提示，仍须重读旁车。
+            sidecar = metadata_path(inside(raw["本地图片目录"], root), "item.json")
+        else:
+            raise ImportErrorDetail("请先在购物解析归档商品详情和图片，再重新比对")
+        data = bridge.read_shop_item(sidecar, root)
+        folder = sidecar.parent.parent if sidecar.parent.name == "资料" else sidecar.parent
+        key = item_key(data.get("商品ID"))
+        # 老目录没有归档信息。存在时必须与商品资料属于同一件商品。
+        manifest_path = inside(folder / "资料" / "归档信息.json", folder)
+        if manifest_path.exists():
+            manifest = json.loads(read_image_bytes(manifest_path, 65536).decode("utf-8-sig"))
+            if (not isinstance(manifest, dict) or manifest.get("schema_version") != 1
+                    or manifest.get("kind") != "shopping_archive"
+                    or str(manifest.get("item_id") or "") != key):
+                raise ImportErrorDetail("归档信息与商品资料不一致，请重新归档后比对")
+        if data.get("本地图片目录") and inside(data["本地图片目录"], root) != folder:
+            raise ImportErrorDetail("商品图片目录与归档不一致，请重新比对")
+        candidate = bridge.shopping_candidate(data)
+        columns = record["columns"]
+        if (data != raw or record.get("key") != merch_key(columns)
+                or any(columns.get(name, "") != candidate[key] for name, key in (
+                    ("周边名称", "name"), ("周边价格", "price"), ("首发日期", "date"),
+                    ("来源渠道", "author"), ("获取方式", "acquire")))
+                or record.get("_image_paths") != candidate["images"]
+                or record.get("_image_paths_site", []) != candidate["site_images"]):
+            raise ImportErrorDetail("商品资料或图片清单已变更，请重新比对并确认")
+        groups = {}
+        for title, paths in (("产品图", candidate["images"]), ("现场图", candidate["site_images"])):
+            if not paths:
                 continue
-            groups[internal].append(image)
-    return {name: images for name, images in groups.items() if images}
+            groups[title] = [LocalImage.inspect(Path(path), folder) for path in paths]
+        groups["封面图"] = groups["产品图"][:1]
+        return groups
+    except (OSError, ValueError, TypeError, RecursionError):
+        raise ImportErrorDetail("商品归档不可用或图片路径不安全，请重新归档后比对") from None
+
+
+def _merch_digests(groups):
+    return {name: tuple((image.path, image.digest) for image in images)
+            for name, images in groups.items()}
+
+
+def _merch_upload(client, groups, receipt, emit, key):
+    """按已预检的目标列上传，同一文件（含首图封面）只提交一次。"""
+    tickets, entries = {}, {}
+    for title, images in groups.items():
+        entries[title] = []
+        for image in images:
+            if image.path not in tickets:
+                image.read_verified()
+                ticket = client.upload_image(image)
+                if not isinstance(ticket, str) or not ticket.strip():
+                    raise ImportErrorDetail("商品图片上传未返回有效 ID，未新增该行")
+                tickets[image.path] = ticket
+                receipt["uploaded_images"] += 1
+                emit({"phase": "image_uploaded", "key": key,
+                      "name": image.upload_name, "kind": "merch"})
+            entry = {"imageID": tickets[image.path]}
+            if entry in entries[title]:
+                raise ImportErrorDetail("同一商品图片列返回重复 ID，未新增该行")
+            entries[title].append(entry)
+    return entries, len(tickets)
+
 
 def append_candidates(records: list[dict], live: dict, doc_key="",
                       tab_id="") -> list[dict]:
@@ -1911,11 +2002,16 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
     """预览并导入记录。
 
     verify_each=True（命令行默认）逐条新增后立刻读回，异常即停；
-    界面批量上传传 False：整批新增完只读回一次，避免每条都翻完整张表。
+    周边图鉴始终逐条读回。其它界面批量上传传 False 时整批新增完只读回一次。
     profile="songs" 仅用于完整歌曲：按歌曲名去重，只新增。
     新增下拉选项须通过 approved_options 精确批准；旧布尔参数本身不授予新增权限。
     source 只用于推送历史（批量上传 / 单行上传等）。
     """
+    if profile == "merch":
+        verify_each = True
+        validate_target(client.doc_key, client.tab_id)
+        if client.tab_id != bridge.MERCH_TAB_ID:
+            raise ImportErrorDetail("商品与上传目标不一致，请重新选择周边图鉴")
     if available_only and (client.doc_key, client.tab_id) != TEST_TARGET:
         raise ImportErrorDetail("只写可用字段的例外仅允许本次授权测试目标")
     fields = client.get_fields()
@@ -1956,7 +2052,8 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
         return "skip" if record["key"] in known else "add"
 
     emit({"phase": "preview", "apply": apply, "doc_key": client.doc_key, "tab_id": client.tab_id,
-          "records": [{"key": r["key"], "title": _record_title(r), "images": len(r["_images"]),
+          "records": [{"key": r["key"], "title": _record_title(r),
+                       "images": r["expected_images"] if profile == "merch" else len(r["_images"]),
                        "comment_images": len(r.get("_comment_images") or []),
                        "comment_note": r.get("comment_note") or "",
                        "missing_images": len(r["missing_slots"]), "skipped_fields": skipped,
@@ -1984,6 +2081,7 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
                 or {title: sorted(names) for title, names in approved.items()}
                    != {title: sorted(names) for title, names in needed.items()}):
             raise ImportErrorDetail("本批新增下拉选项与已确认内容不一致，请重新确认后上传")
+    merch_groups = {}
     if writing:
         data_protection.validate_batch_count(len(writing))
         for record, values, kinds in writing:
@@ -1995,6 +2093,19 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
                       "count": len(record.get("_comment_images") or []),
                       "note": record.get("comment_note") or ""})
             proposed = copy.deepcopy(values)
+            if profile == "merch":
+                if record.get("blocked"):
+                    raise ImportErrorDetail(str(record["blocked"]))
+                groups = _merch_image_groups(record)
+                if _merch_digests(groups) != record.get("_merch_digests"):
+                    raise ImportErrorDetail("预览后商品图片发生变化，请重新比对并确认")
+                mapped = {field_maps.target(doc_key, tab_id, title): group
+                          for title, group in groups.items()}
+                if not all(mapped) or len(mapped) != len(groups) or mapped.keys() & values.keys():
+                    raise ImportErrorDetail("商品图片列映射无效，请重新核对")
+                merch_groups.setdefault(record["key"], mapped)
+                for title, group in mapped.items():
+                    proposed[title] = [{"imageID": "pending-local-validation"} for _ in group]
             cover_source = ("宣传图" if profile == "events"
                             else "封面图" if profile in ("posts", "songs") else "")
             cover_title = (field_maps.target(doc_key, tab_id, cover_source)
@@ -2091,43 +2202,19 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
                         else "封面图" if profile in ("posts", "songs") else "")
                 cover_title = (field_maps.target(doc_key, tab_id, cover_source)
                                if cover_source else "")
-                # 周边图鉴：新增行时把本地图片按列一起写入（只在该列为空时整列写）。
-                merch_tickets = {}
-                if profile == "merch" and not record.get("_existing"):
-                    groups = _merch_image_groups(record)
-                    _merch_image_log("行=%s 本地分组=%s" % (
-                        record.get("key"), {k: len(v) for k, v in groups.items()}))
-                    for internal, group in groups.items():
-                        column = field_maps.target(doc_key, tab_id, internal)
-                        # kinds 只记录本行实际写入的字段，图片列多为空值，
-                        # 因此类型必须回查表结构（fields），5=图片、6=附件。
-                        field_type = _field_type(fields, column)
-                        _merch_image_log("列映射 %s -> %r 类型=%r" % (
-                            internal, column, field_type))
-                        if not column or field_type not in (5, 6):
-                            _merch_image_log("跳过 %s：无映射或不是图片列" % internal)
-                            continue
-                        uploaded, failed = [], 0
-                        for order, image in enumerate(group):
-                            try:
-                                image.read_verified()
-                                ticket = client.upload_image(image)
-                                merch_tickets.setdefault(column, []).append(ticket)
-                                if internal == "产品图" and order == 0:
-                                    cover_column = field_maps.target(doc_key, tab_id, "封面图")
-                                    if (cover_column and cover_column not in merch_tickets
-                                            and _field_type(fields, cover_column) in (5, 6)):
-                                        # 取第一张产品图兼作封面（同一 imageID 引用，不重复上传）
-                                        merch_tickets[cover_column] = [ticket]
-                                uploaded.append(image)
-                                receipt["uploaded_images"] += 1
-                                emit({"phase": "image_uploaded", "key": record["key"],
-                                      "name": image.path.name, "kind": "merch"})
-                            except ImportErrorDetail:
-                                failed += 1
-                        _merch_image_log("上传 %s：成功 %d 失败 %d" % (column, len(uploaded), failed))
-                        if failed:
-                            receipt["comment_image_failures"] += failed
+                image_groups = merch_groups.get(record["key"], {})
+                merch_entries, merch_count = {}, 0
+                if profile == "merch":
+                    if not receipt["added"]:
+                        from toolbox import sync_refresh
+                        allowed, why = sync_refresh.upload_allowed()
+                        if not allowed:
+                            raise ImportErrorDetail(str(why))
+                        sync_refresh.invalidate("周边图鉴即将提交")
+                        if sync_refresh.is_fresh()[0]:
+                            raise ImportErrorDetail("刷新凭证无法作废，未提交商品图片或记录")
+                    merch_entries, merch_count = _merch_upload(
+                        client, image_groups, receipt, emit, record["key"])
                 # 配置成「不写图片列」时不传图，免得白传一轮
                 images = record["_images"] if cover_title else []
                 for image in images:
@@ -2178,18 +2265,14 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
                 comment_failed = len(comment_selected) - len(comment_uploaded)
 
                 values = copy.deepcopy(values)
-                if merch_tickets:
-                    for column, entries in merch_tickets.items():
-                        values[column] = [{"imageID": ticket} for ticket in entries]
-                        # 让读回校验按图片列处理（5=图片）
-                        kinds[column] = 5
+                values.update(merch_entries)
+                kinds.update(dict.fromkeys(merch_entries, 5))
                 if tickets and image_title:
                     values[image_title] = [{"imageID": ticket} for ticket in tickets]
                 if comment_tickets and comment_field is not None:
                     values[comment_title] = [
                         {"imageID": ticket} for ticket in comment_tickets]
                     kinds[comment_title] = 5
-                image_groups = {}
                 if image_title:
                     image_groups[image_title] = images
                 if comment_tickets:
@@ -2198,8 +2281,8 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
                 rid = client.add_record(values)
                 known.add(record["key"])
                 added = {"key": record["key"], "title": _record_title(record), "record_id": rid,
-                         "image_count": len(images) + len(comment_uploaded),
-                         "cover_image_count": len(images),
+                         "image_count": len(images) + len(comment_uploaded) + merch_count,
+                         "cover_image_count": 1 if merch_entries else len(images),
                          "comment_image_count": len(comment_uploaded),
                          "comment_failed_count": comment_failed,
                          "comment_note": comment_note,
@@ -2214,7 +2297,8 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
                     saved = [row for row in fresh if row.get("recordID") == rid]
                     if len(saved) != 1:
                         raise ImportErrorDetail("新增记录未查回，请按 record_id 核对")
-                    checks = verify(saved[0], values, kinds, images, image_groups)
+                    checks = verify(saved[0], values, kinds, images, image_groups,
+                                    match_image_ids=profile == "merch")
                     added.update({"verified": all(checks.values()), "checks": checks})
                     receipt["rows_after"] = len(fresh)
                     emit({"phase": "readback", **added})

@@ -90,6 +90,29 @@ class ItemSku:
     quantity: str = ""     # 库存数量文本
 
 
+def taobao_release_date(data: dict) -> str:
+    """新旧商品资料只认明确的商品发布日期，冲突值不作推断。"""
+    values = [data.get("商品发布日期")]
+    params = data.get("参数信息")
+    if isinstance(params, list):
+        values.extend(item.get("值") for item in params
+                      if isinstance(item, dict) and item.get("名称") == "商品发布日期")
+    days = set()
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        text = value.strip()
+        if re.fullmatch(r"[0-9]{4}年[0-9]{1,2}月[0-9]{1,2}日?", text):
+            text = text.replace("年", "-").replace("月", "-").rstrip("日")
+        if not re.fullmatch(r"[0-9]{4}([./-])[0-9]{1,2}\1[0-9]{1,2}", text):
+            continue
+        try:
+            days.add(datetime(*map(int, re.split(r"[./-]", text))).date().isoformat())
+        except ValueError:
+            continue
+    return days.pop() if len(days) == 1 else ""
+
+
 @dataclass
 class TaobaoItemDetail:
     """淘宝商品详情：主图 / 选购参数(SKU) / 参数信息 / 图文详情。"""
@@ -130,6 +153,9 @@ class TaobaoItemDetail:
             "图文详情": self.desc_images,
             "链接": self.url, "获取时间": self.fetched_at,
         }
+        release_date = taobao_release_date(d)
+        if release_date:
+            d["商品发布日期"] = release_date
         if self.delivery:
             d["物流"] = self.delivery
         if self.shop_scores:
@@ -1278,12 +1304,18 @@ def fetch_taobao_item_detail(item_id: str, cookie: str, log=None) -> TaobaoItemD
         log("请求图文详情（getdesc）...")
     gd = _try_getdesc(item_id, cookie, log=log)
     if gd:
-        # 参数合并去重（getdesc 优先）
+        # 普通参数以 getdesc 为准。发布日期保留两个来源的不同值，归档时再判定是否唯一。
         merged = list(gd.get("params") or [])
         seen = {n for n, _ in merged}
+        release_values = {v for n, v in merged if n == "商品发布日期"}
         for n, v in detail.params:
-            if n not in seen:
-                merged.append((n, v))
+            if n == "商品发布日期":
+                if v in release_values:
+                    continue
+                release_values.add(v)
+            elif n in seen:
+                continue
+            merged.append((n, v))
         detail.params = merged
         detail.desc_images = gd.get("desc_images") or []
         detail.desc_text = gd.get("desc_text") or []

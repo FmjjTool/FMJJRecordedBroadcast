@@ -676,8 +676,8 @@ LIVE_FALLBACK_COLUMNS = (
 )
 EVENT_FALLBACK_COLUMNS = ("活动名称", "活动日期", "年份", "城市", "活动类型",
                           "宣传图", "备注信息")
-MERCH_FALLBACK_COLUMNS = ("周边名称", "首发日期", "产品图", "封面图", "获取方式",
-                          "来源渠道", "备注信息")
+MERCH_FALLBACK_COLUMNS = ("周边名称", "周边价格", "首发日期", "产品图", "封面图",
+                          "获取方式", "来源渠道", "备注信息")
 
 # 直播记录：自动字段只写这 6 列；直播时长/直播距今是公式列，任何情况都不写；
 # 标签、AI 摘要、链接 2/3、截图、初编/终编、备注信息都属人工列，覆盖模式也不碰。
@@ -838,7 +838,7 @@ def _merch_candidate(item: dict):
         acquire = ""
     return {
         "name": name,
-        "date": _date_key(item.get("publish_time")),
+        "date": "",
         "acquire": acquire,
         "text": text[:300],
         "images": _item_images(item),
@@ -901,6 +901,28 @@ def _merch_synced(candidate: dict, remote_rows: list[dict],
     return False
 
 
+def read_shop_item(path: Path, root: Path) -> dict:
+    """只读商品归档的首选旁车。上传前在写入锁内再次按同一规则读取。"""
+    from toolbox.image_safety import read_image_bytes
+    from toolbox.shopping_archive import inside, metadata_path
+
+    path = inside(path, root)
+    folder = path.parent.parent if path.parent.name == "资料" else path.parent
+    parts = folder.relative_to(root.absolute()).parts
+    if not (len(parts) == 1 or len(parts) == 2 and parts[0].startswith("网页批次_")):
+        raise ValueError("商品归档层级不正确")
+    if path != metadata_path(folder, "item.json"):
+        raise ValueError("非当前商品资料")
+    raw = json.loads(read_image_bytes(path, 2 * 1024 * 1024).decode("utf-8-sig"))
+    if (not isinstance(raw, dict) or raw.get("kind", "shop_item") != "shop_item"
+            or raw.get("schema", 1) != 1):
+        raise ValueError("商品资料类型错误")
+    data = raw.get("data", raw)
+    if not isinstance(data, dict) or not data:
+        raise ValueError("商品资料为空")
+    return data
+
+
 def _load_sidecars(subdir: str, filename: str, kind: str, days) -> list:
     """读取票务/购物目录下的结构化旁车 JSON，按获取时间窗口筛选。"""
     from toolbox.config_manager import get_export_dir, get_export_dir_readonly
@@ -919,19 +941,17 @@ def _load_sidecars(subdir: str, filename: str, kind: str, days) -> list:
     for path in sorted(set(paths)):
         try:
             if subdir == "淘宝商品":
-                from toolbox.shopping_archive import inside
-                inside(path, root)
-                if path.parent.name != "资料" and (path.parent / "资料" / filename).is_file():
+                data = read_shop_item(path, root)
+            else:
+                raw = json.loads(path.read_text(encoding="utf-8-sig"))
+                if not isinstance(raw, dict) or not raw:
                     continue
-            raw = json.loads(path.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(raw, dict):
-            continue
-        if raw.get("kind") and str(raw.get("kind")) != kind:
-            continue
-        data = raw.get("data") if isinstance(raw.get("data"), dict) else raw
-        if not isinstance(data, dict) or not data:
+                if raw.get("kind") and str(raw["kind"]) != kind:
+                    continue
+                data = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+                if not data:
+                    continue
+        except (OSError, ValueError, RecursionError):
             continue
         stamp = _date_key(data.get("获取时间")) or _date_key(data.get("发布时间"))
         if not stamp:
@@ -982,11 +1002,16 @@ def _local_images(data: dict, keys: tuple, limit: int = 12) -> list:
     """旁车里的本地图片路径（字符串），去重保序。"""
     images = []
     for key in keys:
-        for path in data.get(key) or []:
+        paths = data.get(key)
+        if not isinstance(paths, (tuple, list)):
+            continue
+        for path in paths:
             text = str(path or "").strip()
             if text and text not in images:
                 images.append(text)
-    return images[:limit]
+                if len(images) >= limit:
+                    return images
+    return images
 
 
 def _city_text(city) -> str:
@@ -1110,6 +1135,37 @@ def _ticket_candidates(days) -> list:
     return rows
 
 
+def shopping_image_paths(data: dict) -> tuple[list, list]:
+    """按保存顺序选取每列前十张，兼容旧的扁平键名。"""
+    local = data.get("本地图片")
+    folder = local if isinstance(local, dict) else {}
+    products = _local_images(folder, ("主图", "规格图", "图文详情", "详情图"), limit=10)
+    if not products:
+        products = _local_images(
+            data, ("本地主图", "本地规格图", "本地图文详情", "本地详情图"), limit=10)
+    return products, _local_images(folder, ("现场图",), limit=10)
+
+
+def shopping_candidate(data: dict, shop_name="") -> dict:
+    """扫描预览和写前核对共用同一商品的字段与图片来源。"""
+    from shopping import taobao_release_date
+
+    images, site = shopping_image_paths(data)
+    price = data.get("价格")
+    return {
+        "name": _clean_shop_title(str(data.get("标题") or "").strip()),
+        "date": taobao_release_date(data),
+        "price": str(price).strip() if price is not None else "",
+        "acquire": "整套购买、单独购买",
+        "text": "",
+        "images": images,
+        "site_images": site,
+        "source": str(data.get("链接") or ""),
+        "author": str(data.get("店铺") or shop_name or ""),
+        "_raw": dict(data),
+    }
+
+
 def _shopping_candidates(days) -> list:
     """购物解析 → 周边图鉴候选（详情旁车优先，其次最近一次店铺列表快照）。"""
     records = {}
@@ -1117,41 +1173,12 @@ def _shopping_candidates(days) -> list:
     shop_name = str(latest.get("shop_name") or "")
     for data in latest.get("products") or []:
         if isinstance(data, dict) and data.get("标题"):
-            records[_product_record_key(data)] = data
+            records[_product_record_key(data)] = shopping_candidate(data, shop_name)
     for path, data in _load_sidecars("淘宝商品", "item.json", "shop_item", days):
-        records[_product_record_key(data)] = data   # 详情旁车覆盖列表快照
-    rows = []
-    for data in records.values():
-        title = str(data.get("标题") or "").strip()
-        if not title:
-            continue
-        name = _clean_shop_title(title)
-        bits = []
-        if data.get("价格"):
-            bits.append(f"价格：{data['价格']}")
-        if data.get("销量"):
-            bits.append(f"销量：{data['销量']}")
-        local = data.get("本地图片")
-        folder = local if isinstance(local, dict) else {}
-        # 详情图同样是该商品的有效图片（购物条目常见只有详情图），一并纳入。
-        # 实测旁车键名：主图 / 规格图 / 图文详情（不是「详情图」）。
-        images = _local_images(folder, ("主图", "规格图", "图文详情", "详情图"), limit=10)
-        if not images:
-            images = _local_images(
-                data, ("本地主图", "本地规格图", "本地图文详情", "本地详情图"), limit=10)
-        site_images = _local_images(folder, ("现场图",), limit=10)
-        rows.append({
-            "name": name,
-            "date": "",
-            "acquire": "整套购买、单独购买",
-            "text": "｜".join(bits)[:300],
-            "images": images,
-            "site_images": site_images,
-            "source": str(data.get("链接") or ""),
-            "author": str(data.get("店铺") or shop_name or ""),
-            "_raw": dict(data),
-        })
-    return rows
+        if str(data.get("标题") or "").strip():
+            # 最近一次店铺快照未必属于这件商品，不能用于补充其店铺名。
+            records[_product_record_key(data)] = dict(shopping_candidate(data), _shop_sidecar=str(path))
+    return list(records.values())
 
 
 def _build_candidate_result(profile: str, days, collected=None) -> dict:
@@ -1188,6 +1215,11 @@ def _build_candidate_result(profile: str, days, collected=None) -> dict:
         if not key:
             continue
         group = groups.get(key)
+        if source_kind == "shop":
+            # 同名不同商品只保留一个完整来源，不将甲的参数与乙的图片合并。
+            if group is None or (not group.get("images") and candidate.get("images")):
+                groups[key] = candidate
+            continue
         if group is None:
             groups[key] = {**candidate, "images": [], "promo_images": []}
             group = groups[key]
@@ -1231,6 +1263,9 @@ reverse=True)
         # POI 也返回 ret=22037（2026-11-24 实测），所以只写文本列「场馆地址（文本）」。
         columns = tuple(list(columns) + [name for name in ("场馆地址（文本）",)
                                          if name not in columns])
+    else:
+        # 新字段即使目标表尚未建列，也保留候选值供预览；预检会在写入前拒绝缺列。
+        columns = tuple(dict.fromkeys((*columns, "周边价格", "首发日期")))
 
     def build_row(item, is_existing=False):
         row = {name: "" for name in columns}
@@ -1254,6 +1289,7 @@ reverse=True)
         else:
             row.update({
                 "周边名称": item.get("name") or "",
+                "周边价格": item.get("price") or "",
                 "首发日期": item.get("date") or "",
                 "获取方式": item.get("acquire") or "",
                 "来源渠道": item.get("author") or "",
@@ -1263,6 +1299,8 @@ reverse=True)
         if item.get("site_images"):
             row["_image_paths_site"] = list(item.get("site_images") or [])
         row["_promo_images"] = list(item.get("promo_images") or [])
+        if item.get("_shop_sidecar"):
+            row["_shop_sidecar"] = item["_shop_sidecar"]
         row["_raw"] = dict(item.get("_raw") or {})
         row["_source"] = item.get("source") or ""
         row["_needs_review"] = True
@@ -1272,8 +1310,9 @@ reverse=True)
 
     rows = [build_row(item) for item in pending]
     existing_rows = [build_row(item, is_existing=True) for item in existing]
-    image_count = sum(len(row.get("_images") or []) for row in rows)
-    with_images = sum(1 for row in rows if row.get("_images"))
+    image_count = sum(len(row.get("_images") or []) + len(row.get("_image_paths_site") or [])
+                      for row in rows)
+    with_images = sum(1 for row in rows if row.get("_images") or row.get("_image_paths_site"))
     return {
         "profile": profile,
         "rows": rows,
