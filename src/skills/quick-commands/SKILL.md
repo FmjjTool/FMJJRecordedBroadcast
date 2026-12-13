@@ -1,5 +1,6 @@
 ---
 name: quick-commands
+agent_created: true
 description: "项目 /短语与 skill 要点查询。只按现行原文生成简短摘要或输出路由表，不执行外部操作；实际总结任务仍按主入口文件与授权要求处理。"
 ---
 
@@ -21,7 +22,7 @@ description: "项目 /短语与 skill 要点查询。只按现行原文生成简
 
 | 快捷短语 | 当前维护位置（src/skills/ 下） | 定位 |
 | --- | --- | --- |
-| `/约定` | [convention-skill/SKILL.md](../convention-skill/SKILL.md) | 现行 19 条约定与任务路由，含本地云端一键检查入口 |
+| `/约定` | [convention-skill/SKILL.md](../convention-skill/SKILL.md) | 现行 19 条约定与任务路由，含完整收尾后集中提交及本地云端检查入口 |
 | `/网络` | [convention-skill/references/git-workflow.md](../convention-skill/references/git-workflow.md) | 约定 1 的一键检查器用法与约定 15 的逐档网络、远端保护 |
 | `/管理入口` | [convention-skill/references/product-boundaries.md](../convention-skill/references/product-boundaries.md) | 约定 9—12、17；账户 / 任务 / 安装 / 备份入口 |
 | `/Cookie保护` | [cookie-data-protection/SKILL.md](../cookie-data-protection/SKILL.md) | 真实 Cookie 绝对保护 |

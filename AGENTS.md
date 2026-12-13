@@ -26,9 +26,9 @@
 
 ## 开工与收尾
 
-仓库更新前完整读 [Git / Markdown / 日报细则](src/skills/convention-skill/references/git-workflow.md)：status、备份本任务稳定 WIP、核对 origin、按直连→代理→其它逐档成功 fetch、祖先关系及左右独有提交比较。完成前置状态、备份与分支映射核对后，优先用根目录 check_git_sync.py 一次获取检查事实；用法与失败回退集中在该细则。远端领先只快进，本地领先保留，分叉展示差异后询问，不强推。非 main / worktree 先确认基线与目标映射。
+仓库更新前完整读 [Git / Markdown / 日报细则](src/skills/convention-skill/references/git-workflow.md)：status、核对基线与必要非提交恢复点、核对 origin、按直连→代理→其它逐档成功 fetch、祖先关系及左右独有提交比较。完成前置状态、恢复点与分支映射核对后，优先用根目录 check_git_sync.py 一次获取检查事实；用法与失败回退集中在该细则。远端领先只快进，本地领先保留，分叉展示差异后询问，不强推。非 main / worktree 先确认基线与目标映射。
 
-并行工作读 [协作细则](src/skills/convention-skill/references/coordination.md)：默认直接在当前 main 修改，不因多聊天创建支线；一个文件一个 writer，共享文件串行更新。目标文件与其他改动完全无关时，按路径直接改并提交自己的文件，无需询问，保留他人 WIP；同文件或无法安全保留时才用独立 worktree。完成后先合并北京时间唯一日报 Progress/YYYY-MM-DD_当日总结.md，再按明确路径本地提交并报告哈希；GitHub 多档不可达且用户明确本地最新时，记录远端未验证后继续本地提交，不自动推送。
+并行工作读 [协作细则](src/skills/convention-skill/references/coordination.md)：默认直接在当前 main 修改，不因多聊天创建支线；一个文件一个 writer，共享文件串行更新。目标文件与其他改动完全无关时，按路径修改自己的文件并保留他人 WIP；同文件或无法安全保留时才用独立 worktree。**2026-12-13 起默认整项项目任务完整收尾后集中 commit 一次，尽量减少每日次数**：先完成约定改动、适用验证、必要说明和北京时间唯一日报，再按明确路径提交并报告哈希。不为改前备份、阶段检查点、每轮编辑、跨日或单独日报频繁提交；只有用户当次明确“先提交 / 保存当前版本”等要求才可例外，且标注未完成项。保留旧历史，不自动 squash / amend / reset，不自定每日硬上限。GitHub 多档不可达且用户明确本地最新时，记录远端未验证；不自动推送。
 
 项目技能只允许 Markdown（SKILL.md + 可选 .md 子文档）；用户对当次脚本 / 结构化配置的明确要求才构成例外，不沉淀为默认。普通文档校验不启动应用，不清理其它代码任务的测试或缓存。
 
