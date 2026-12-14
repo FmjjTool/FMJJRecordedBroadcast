@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -15,6 +16,7 @@ from gui_qt.common import run_bg
 from toolbox.livestream_summary import tcdoc
 
 log = logging.getLogger(__name__)
+_DATE_RE = re.compile(r"(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})")
 
 
 class SummaryTcdocDialog(QDialog):
@@ -61,10 +63,12 @@ class SummaryTcdocDialog(QDialog):
         self.record_combo.setSizeAdjustPolicy(
             QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.record_combo.setFocusPolicy(Qt.StrongFocus)
-        self.record_combo.setPlaceholderText("选择要写入的直播记录")
+        self.record_combo.setPlaceholderText("选择要写入的直播记录，或输入日期后回车匹配")
+        self.record_combo.setToolTip("从下拉选择一场；也可输入日期或完整标题后按回车匹配")
         self.record_combo.completer().setFilterMode(Qt.MatchContains)
         self.record_combo.currentIndexChanged.connect(self._selection_changed)
         self.record_combo.editTextChanged.connect(self._selection_changed)
+        self.record_combo.lineEdit().returnPressed.connect(self._match_typed)
         selection.addWidget(self.record_combo, 1)
         layout.addLayout(selection)
         columns = QHBoxLayout()
@@ -104,11 +108,48 @@ class SummaryTcdocDialog(QDialog):
 
     def _selected(self):
         row = self.record_combo.currentData()
-        if not isinstance(row, dict):
-            return None
-        if self.record_combo.currentText() != row.get("label", ""):
-            return None
-        return row
+        text = self.record_combo.currentText()
+        if isinstance(row, dict) and text == row.get("label", ""):
+            return row
+        # 输入或补全后 currentIndex 可能仍是 -1：按完整标签文本精确回查。
+        rows = (self._preview or {}).get("rows") or []
+        return next((item for item in rows
+                     if isinstance(item, dict) and item.get("label") == text), None)
+
+    def _match_typed(self):
+        """回车匹配：完整标签直接选中；日期唯一时选中，多场仍需从下拉挑。"""
+        if self._busy or not self._preview:
+            return
+        text = self.record_combo.currentText().strip()
+        if not text:
+            return
+        rows = self._preview.get("rows") or []
+        index = self.record_combo.findText(text)
+        if index >= 0:
+            self.record_combo.setCurrentIndex(index)
+            self.status_label.setText("已选中该场；核对原摘要与本次总结后确认写入")
+            return
+        match = _DATE_RE.search(text)
+        if match is None:
+            self.status_label.setText(
+                "没有与该文字完全一致的场次；请从「直播记录」下拉中选择一场")
+            log.info("摘要转发：回车文字未匹配任何标签")
+            return
+        day = (f"{int(match.group(1)):04d}-{int(match.group(2)):02d}-"
+               f"{int(match.group(3)):02d}")
+        hits = [i for i, item in enumerate(rows)
+                if str((item or {}).get("date") or "")[:10] == day]
+        if len(hits) == 1:
+            self.record_combo.setCurrentIndex(hits[0])
+            self.status_label.setText(f"已匹配 {day} 这一场；核对原摘要后确认写入")
+            log.info("摘要转发：按日期 %s 匹配到 1 场并选中", day)
+        elif hits:
+            self.status_label.setText(
+                f"{day} 有 {len(hits)} 场，请从「直播记录」下拉中选择具体一场")
+            log.info("摘要转发：按日期 %s 匹配到 %d 场，等待选择", day, len(hits))
+        else:
+            self.status_label.setText(f"没有 {day} 的直播记录，请调整查找条件后重新读取")
+            log.info("摘要转发：按日期 %s 未匹配到记录", day)
 
     def _selection_changed(self, *_args):
         row = self._selected()
