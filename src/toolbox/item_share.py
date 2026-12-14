@@ -541,15 +541,27 @@ def _notify(callback, value):
             pass  # observers cannot turn a published page into a failed save
 
 
-_FIT_DROP = ("常见问题", "标签", "嘉宾", "演出介绍", "购票须知", "退票政策")
+_FIT_DROP = {
+    # 演出：保留演出信息、场次与票档、公开链接
+    "damai": ("常见问题", "标签", "嘉宾", "演出介绍", "购票须知", "退票政策"),
+    "showstart": ("常见问题", "标签", "嘉宾", "演出介绍", "购票须知", "退票政策"),
+    "bilibili_show": ("常见问题", "标签", "嘉宾", "演出介绍", "购票须知", "退票政策"),
+    # 商品：保留价格与公开链接
+    "taobao": ("店铺评分", "物流", "商品描述", "商品参数", "规格参数", "选购规格",
+               "原价", "销量", "店铺", "优惠券"),
+    "douyin": ("销量",),
+    "bili": ("来源", "状态", "副标题"),
+    "xianyu": ("地区", "卖家", "销量", "状态", "商品描述"),
+}
+_FIT_CORE = ("演出信息", "场次与票档", "价格", "公开链接")
 _FIT_LEVELS = ((70, 6), (50, 4), (40, 3), (32, 2), (24, 1))
 
 
 def _fit_single_page(doc, render, check):
-    """票务分享硬性单页：每场只出一张，先丢次要区块，再压行，绝不追加页。
+    """分享图硬性单页：一件商品 / 一场演出只出一张，先丢次要区块再压行。
 
-    重点排序：演出信息 / 场次与票档 / 公开链接 保留；常见问题、标签、嘉宾、
-    演出介绍、购票须知、退票政策 依次省略。任何输入都只返回单页文档。
+    票务保留演出信息、场次与票档、公开链接，商品保留价格与公开链接；
+    其余按 `_FIT_DROP` 顺序省略。任何输入都只返回单页文档，绝不分页。
     """
     sections = list(doc.sections)
 
@@ -562,7 +574,7 @@ def _fit_single_page(doc, render, check):
 
     if page_count(sections) <= 1:
         return doc
-    for name in _FIT_DROP:
+    for name in _FIT_DROP.get(doc.platform, ()):
         trimmed = [(h, rows) for h, rows in sections if h != name]
         if len(trimmed) == len(sections) or not trimmed:
             continue
@@ -577,7 +589,8 @@ def _fit_single_page(doc, render, check):
         sections = compact
     # 正常标题下走不到这里；保留最小可读内容，仍只输出一张。
     title = doc.title if len(doc.title) <= 60 else doc.title[:60] + "…"
-    tiny = [(h, tuple(r[:20] for r in rows[:1])) for h, rows in sections[:4]]
+    core = [(h, rows) for h, rows in sections if h in _FIT_CORE] or sections[:1]
+    tiny = [(h, tuple(r[:20] for r in rows[:1])) for h, rows in core[:4]]
     return replace(doc, title=title, sections=tuple(tiny))
 
 
@@ -621,8 +634,8 @@ def export_share_cards(requests, output_dir, *, export_root=None, theme="light",
                 batch.check()
                 _notify(on_progress, {"completed": index, "total": len(documents),
                     "message": f"生成分享图 {index + 1}/{len(documents)}", "pages": len(receipt.paths)})
-                if doc.platform in _TICKETS:
-                    doc = _fit_single_page(doc, render, batch.check)
+                # 分享图一件一张是硬约束：演出与商品都先压成单页再出图。
+                doc = _fit_single_page(doc, render, batch.check)
                 pages = render.plan_share_card(doc.title, doc.sections, check=batch.check)
                 pixels = sum(render.WIDTH * (render.HEADER_H + render.FOOTER_H + render.SHARE_CODES_H
                     + 2 * render.MARGIN + (480 if i == 0 else 0) + sum(b[2] + 16 for b in blocks))
