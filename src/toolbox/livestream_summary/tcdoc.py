@@ -1,6 +1,6 @@
 """直播总结 → 腾讯文档直播记录 AI 摘要（Qt-free 共享用例）。
 
-只修改固定文档、固定子表中用户明确选择的既有行及单个文本列。
+只修改固定文档、固定子表中预览时确认的既有行及单个文本列。
 预览在进程内短期保存旧值、字段与账号身份的摘要，不新增业务存储；
 云端唯一写入方仍为 LocalImportClient，写入互斥沿用既有 owner。
 桌面及 WebUI 各自进程持有预览，不共享页面状态或保存认证信息。
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import secrets
 import threading
 import time
@@ -24,6 +25,8 @@ from toolbox.tcdoc.import_local import (
     ImportErrorDetail, LocalImportClient, ManagedAuth, UnknownWriteResult,
 )
 from toolbox.tcdoc.openapi import display_value, encode_value, normalize_fields
+
+log = logging.getLogger(__name__)
 
 DOC_NAME = "封茗囧菌数据汇总库"
 DOC_KEY = "DRnd3bkhkQUR1aEJr"
@@ -121,6 +124,17 @@ def _fingerprint(fields: list[dict], record: dict) -> str:
     })
 
 
+def _same_text(left, right) -> bool:
+    """比对写入内容与云端读回文本，忽略空白差异。
+
+    文本列读回时平台可能按段落分段返回，换行 / 行尾空格会丢失；只按空白
+    差异判定"未写入"会误报未知结果，因此比对前去掉全部空白字符。
+    """
+    def norm(value) -> str:
+        return "".join(str(value or "").split())
+    return norm(left) == norm(right)
+
+
 def _write_check() -> dict:
     """本入口的写入条件：不再依赖「同步前刷新」。
 
@@ -138,7 +152,7 @@ def _prune(now: float) -> None:
 
 
 def prepare(text: str, source_name: str = "", query: str = "") -> dict:
-    """实时读取候选和旧摘要；日期仅影响排序，必须由用户明确选行。"""
+    """实时读取候选和旧摘要；日期决定排序并把最匹配的候选交给界面自动选中。"""
     if not isinstance(text, str) or not text.strip():
         raise ValueError("还没有可转发的总结，请先生成并核对结果")
     if len(text) > MAX_TEXT_CHARS:
@@ -185,7 +199,8 @@ def prepare(text: str, source_name: str = "", query: str = "") -> dict:
                                  "identity": identity, "rows": fingerprints}
     return {"preview_id": preview_id, "doc_name": DOC_NAME, "doc_key": DOC_KEY,
             "tab_name": TAB_NAME, "tab_id": TAB_ID, "field": FIELD_NAME,
-            "new_value": text, "rows": rows, "write_check": _write_check()}
+            "new_value": text, "rows": rows, "preferred_date": preferred,
+            "write_check": _write_check()}
 
 
 def apply(preview_id: str, record_id: str, confirmed: bool = False) -> dict:
@@ -214,7 +229,9 @@ def apply(preview_id: str, record_id: str, confirmed: bool = False) -> dict:
         if selected is None or _fingerprint(fields, selected) != preview["rows"][rid]:
             raise ValueError("该直播记录或字段在预览后已变化，未写入；请重新预览并核对")
         target = _field(fields, FIELD_NAME, required=True)
-        if display_value(target, _value(selected, target)).strip() == preview["text"]:
+        current = display_value(target, _value(selected, target))
+        if _same_text(current, preview["text"]):
+            log.info("摘要转发：云端已与总结一致，跳过写入 record_id=%s", rid)
             return {**base, "verified": True, "updated": 0, "skipped": 1,
                     "summary": "云端 AI 摘要已与总结一致，已跳过重复转发"}
         ok, encoded = encode_value(target, preview["text"])
@@ -227,21 +244,29 @@ def apply(preview_id: str, record_id: str, confirmed: bool = False) -> dict:
                 after_fields, after_records = _read(client)
                 after_target = _field(after_fields, FIELD_NAME, required=True)
                 after = next((row for row in after_records if str(row["recordID"]) == rid), None)
+                after_text = display_value(
+                    after_target, _value(after, after_target)) if after is not None else ""
                 if (after is None or after_target != target
-                        or display_value(after_target, _value(after, after_target)).strip()
-                        != preview["text"]):
+                        or not _same_text(after_text, preview["text"])):
+                    log.warning(
+                        "摘要转发：读回与写入不一致 record_id=%s 期望 %d 字 / 读回 %d 字",
+                        rid, len(str(preview["text"])), len(str(after_text)))
                     raise UnknownWriteResult("AI 摘要读回内容不一致")
             except Exception:
                 raise UnknownWriteResult("AI 摘要写入后无法确认读回结果") from None
         except UnknownWriteResult:
+            log.warning("摘要转发：结果未确认 record_id=%s，不自动重试", rid)
             return {**base, "verified": False, "updated": 0,
                     "unknown_record_outcome": True,
                     "summary": "转发结果未能确认，已停止且不会自动重试；请到腾讯文档核对该直播记录"}
         except ImportErrorDetail as exc:
+            log.warning("摘要转发：写入被拒绝 record_id=%s error=%s", rid, exc)
             raise ValueError(f"转发 AI 摘要失败：{exc}；请重新预览后再操作") from None
-        except Exception:
+        except Exception as exc:  # noqa: BLE001 - 结果未知一律停止，不重试
+            log.warning("摘要转发：写入异常 record_id=%s error=%s", rid, type(exc).__name__)
             return {**base, "verified": False, "updated": 0,
                     "unknown_record_outcome": True,
                     "summary": "转发结果未能确认，已停止且不会自动重试；请到腾讯文档核对该直播记录"}
+    log.info("摘要转发：写入并读回一致 record_id=%s", rid)
     return {**base, "verified": True, "updated": 1,
             "summary": "已转发至直播记录的 AI 摘要，并读回核对一致"}

@@ -116,8 +116,19 @@ class SummaryTcdocDialog(QDialog):
         return next((item for item in rows
                      if isinstance(item, dict) and item.get("label") == text), None)
 
+    @staticmethod
+    def _auto_pick(result) -> int:
+        """默认选中项：来源日期当天最新一场；没有当天匹配时取最近一场。"""
+        rows = result.get("rows") or []
+        preferred = str(result.get("preferred_date") or "")
+        if preferred:
+            for index, row in enumerate(rows):
+                if str((row or {}).get("date") or "")[:10] == preferred:
+                    return index
+        return 0
+
     def _match_typed(self):
-        """回车匹配：完整标签直接选中；日期唯一时选中，多场仍需从下拉挑。"""
+        """回车匹配：完整标签直接选中；日期唯一或同日多场时选中最新一场，可改选。"""
         if self._busy or not self._preview:
             return
         text = self.record_combo.currentText().strip()
@@ -131,6 +142,7 @@ class SummaryTcdocDialog(QDialog):
             return
         match = _DATE_RE.search(text)
         if match is None:
+            self._restore_selection_text()
             self.status_label.setText(
                 "没有与该文字完全一致的场次；请从「直播记录」下拉中选择一场")
             log.info("摘要转发：回车文字未匹配任何标签")
@@ -144,12 +156,20 @@ class SummaryTcdocDialog(QDialog):
             self.status_label.setText(f"已匹配 {day} 这一场；核对原摘要后确认写入")
             log.info("摘要转发：按日期 %s 匹配到 1 场并选中", day)
         elif hits:
+            self.record_combo.setCurrentIndex(hits[0])
             self.status_label.setText(
-                f"{day} 有 {len(hits)} 场，请从「直播记录」下拉中选择具体一场")
-            log.info("摘要转发：按日期 %s 匹配到 %d 场，等待选择", day, len(hits))
+                f"{day} 有 {len(hits)} 场，已选中最新一场；可从下拉改选")
+            log.info("摘要转发：按日期 %s 匹配到 %d 场，已选中最新一场", day, len(hits))
         else:
+            self._restore_selection_text()
             self.status_label.setText(f"没有 {day} 的直播记录，请调整查找条件后重新读取")
             log.info("摘要转发：按日期 %s 未匹配到记录", day)
+
+    def _restore_selection_text(self):
+        """输入未匹配时把下拉文本恢复成已选中场次，避免看起来像丢了选择。"""
+        row = self.record_combo.currentData()
+        if isinstance(row, dict) and row.get("label"):
+            self.record_combo.setEditText(str(row["label"]))
 
     def _selection_changed(self, *_args):
         row = self._selected()
@@ -202,8 +222,16 @@ class SummaryTcdocDialog(QDialog):
             if not count:
                 message = "没有匹配的直播记录，请调整查找条件后重新读取"
             else:
-                message = (f"已读取 {count} 场；选择一场，"
-                           "核对原摘要与本次总结后确认写入")
+                index = self._auto_pick(result)
+                self.record_combo.setCurrentIndex(index)
+                row = (result.get("rows") or [])[index]
+                preferred = str(result.get("preferred_date") or "")
+                same_day = bool(preferred) and str(row.get("date") or "")[:10] == preferred
+                message = (
+                    f"已读取 {count} 场，自动选中{'当天' if same_day else '最近'}这一场；"
+                    "核对原摘要后可改选，再点「确认写入…」")
+                log.info("摘要转发：自动选中 record_id=%s 同日匹配=%s",
+                         row.get("record_id"), same_day)
             self.status_label.setText(message)
             self._selection_changed()
 
@@ -251,6 +279,7 @@ class SummaryTcdocDialog(QDialog):
             if error:
                 log.warning("摘要转发：写入失败 record_id=%s error=%s", record_id, error)
                 self.status_label.setText(f"写入直播摘要未完成：{error}")
+                self.app.toast(f"写入直播摘要未完成：{error}", "error")
                 return
             verified = bool(result.get("verified"))
             log.info("摘要转发：写入结果 record_id=%s verified=%s updated=%s",
@@ -259,6 +288,8 @@ class SummaryTcdocDialog(QDialog):
             if verified:
                 self.old_view.setPlainText(self._text)
                 self.app.toast("直播记录 AI 摘要已写入并读回一致", "success")
+            elif result.get("unknown_record_outcome"):
+                self.app.toast("写入结果未确认，请到腾讯文档核对该行", "warning")
 
         run_bg(lambda: tcdoc.apply(preview_id, record_id, confirmed=True), done, owner=self.parent())
 
