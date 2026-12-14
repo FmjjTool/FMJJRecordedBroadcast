@@ -621,7 +621,57 @@ class BiliUploadDialog(QDialog):
         retry = QPushButton("已核对没有稿件，允许所选任务重试")
         layout.addWidget(retry)
         retry.clicked.connect(lambda *_: self._allow_retry(dialog, listing))
+        restore = QPushButton("补加所选已投稿任务到合集")
+        restore.setToolTip("使用当前“加入合集”选择，把已投稿稿件追加进合集小节并读回确认")
+        layout.addWidget(restore)
+        restore.clicked.connect(lambda *_: self._restore_season(dialog, listing, restore))
         dialog.exec()
+
+    def _restore_season(self, dialog, listing, button):
+        """已投稿稿件补加合集：账号、任务与合集名都在执行前重新核对。"""
+        selected = listing.currentItem()
+        if not selected:
+            QMessageBox.information(dialog, "未选择任务", "请先在列表中选择已投稿的任务")
+            return
+        key, state, data = selected.data(Qt.ItemDataRole.UserRole)
+        if state != "published":
+            QMessageBox.information(dialog, "需要已投稿任务", "只有已投稿的任务可以补加合集")
+            return
+        season = self.season.currentText().strip()
+        if not season:
+            QMessageBox.information(dialog, "未选择合集", "请先在投稿窗口的“加入合集”里选择目标合集")
+            return
+        confirm = QMessageBox(dialog)
+        confirm.setWindowTitle("补加合集")
+        confirm.setIcon(QMessageBox.Icon.Question)
+        confirm.setText(f"把稿件「{_short_title(data)}」加入合集「{season}」？"
+                        "只追加到合集小节，不会重新投稿。")
+        accept = confirm.addButton("确认补加", QMessageBox.ButtonRole.AcceptRole)
+        confirm.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        confirmed = []
+        accept.clicked.connect(lambda *_: confirmed.append(True))
+        confirm.exec()
+        if not confirmed:
+            return
+        button.setEnabled(False)
+        self.status.setText("正在补加合集…")
+
+        def work():
+            uploader = BU.BiliUploader(cancel=self.cancel, history=BU.UploadHistory())
+            try:
+                return uploader.restore_season(key, season)
+            finally:
+                uploader.close()
+
+        def done(result, error):
+            button.setEnabled(True)
+            if error:
+                self.status.setText(str(error))
+                QMessageBox.warning(dialog, "补加合集失败", str(error))
+                return
+            self.status.setText(f"已加入合集“{result['season']}”：{data.get('title', '')}")
+            QMessageBox.information(dialog, "补加合集完成", f"已加入合集“{result['season']}”")
+        run_bg(work, done, owner=self._owner)
 
     def _allow_retry(self, dialog, listing):
         """人工核对官方投稿管理后解除防重；失败原因必须让用户看到。"""

@@ -606,6 +606,41 @@ class BiliUploader:
                 raise UploadCancelled('已取消；本地视频保留') from None
         raise UploadError('合集加入后未能读回确认')
 
+    def restore_season(self, key, season_name):
+        """已投稿任务补加合集：核对账号与任务后追加小节并读回确认，不改动已发布内容。"""
+        if type(key) is not str or re.fullmatch('[a-f0-9]{64}', key) is None:
+            raise UploadError('投稿任务标识无效')
+        name = str(season_name or '').strip()
+        if not name:
+            raise UploadError('请先在“加入合集”里选择要补加的合集')
+        try:
+            records = self.history.recent()
+        except UploadError:
+            raise UploadError('无法读取投稿历史，已停止补加合集') from None
+        row = next((item for item in records if item[0] == key), None)
+        if row is None:
+            raise UploadError('投稿任务不在最近记录里，无法补加合集')
+        state, data = row[1], row[2]
+        if state != 'published':
+            raise UploadError('只有已投稿的任务可以补加合集')
+        result = data.get('result') if type(data) is dict else None
+        aid = result.get('aid') if type(result) is dict else None
+        if type(aid) is not int or not 0 < aid < 2**63:
+            raise UploadError('该任务缺少稿件编号，无法补加合集')
+        recorded = data.get('account') if type(data.get('account')) is dict else {}
+        if self.check_account()['mid'] != recorded.get('mid'):
+            raise UploadError('当前账号与投稿时的账号不一致，已停止补加合集')
+        videos = data.get('videos')
+        cid = (videos[0].get('cid') if type(videos) is list and videos
+               and type(videos[0]) is dict else None)
+        if type(cid) is not int or not 0 < cid < 2**63:
+            raise UploadError('该任务缺少分P标识，无法补加合集')
+        season, note = self.season_target({'season': name})
+        if season is None:
+            raise UploadError(note or f'未能匹配合集“{name}”')
+        self.attach_season(aid, season, str(data.get('title') or ''), cid=cid)
+        return {'aid': aid, 'season': str(season.get('title') or name)}
+
     def _upload_video(self, path, complete_before, total_size):
         """按线路依次尝试（参考 biliup）：一条线路整段失败才换下一条，避免重复上传。"""
         path = Path(path)
