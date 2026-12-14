@@ -2,7 +2,14 @@
 
 There is no application authentication access, environment proxy, persistent
 cookie jar, redirect or retry. Visitor tickets are short lived and host scoped.
-Browser requests are fulfilled through the same transport, never continued.
+
+Browser page documents, scripts and non-API resources are fulfilled through the
+same transport. First-party xhr/fetch are handed back to the browser's native
+network (2026-12-14, user-authorized): damai/showstart request signatures and
+risk checks bind to the browser's own TLS/HTTP fingerprint, so a forwarded
+request is rejected as «参数不全 / RGV587». Those requests stay anonymous (no
+application credentials), first-party scoped and counted against the same
+per-session request budget; nothing is continued outside the ticket domains.
 """
 from __future__ import annotations
 
@@ -34,6 +41,10 @@ _HEADERS = frozenset({'user-agent', 'accept', 'accept-language', 'referer', 'ori
 # 浏览器路由只转发决定页面逻辑与接口触发的资源，其它一律在本机拒绝：路由是
 # 同步转发，请求越多驱动通信越容易积压，样式/字体/图片/埋点不值得占用预算。
 _BROWSER_RESOURCES = frozenset({'document', 'script', 'xhr', 'fetch', 'other'})
+# 第一方站点的接口请求交回浏览器原生网络：大麦/秀动的前端签名与风控校验
+# 绑定浏览器自身的 TLS/HTTP 指纹，经受控转发会被判为「参数不全 / RGV587」。
+# 页面文档与脚本仍经受控传输，保证实际执行的代码来自受控通道。
+_DIRECT_TYPES = frozenset({'xhr', 'fetch'})
 _ROUTE_SECONDS = 8
 _ROUTE_REQUESTS = 240
 _ROUTE_BODY = 5 * 1024**2
@@ -387,6 +398,19 @@ def browser_launch(playwright, **kwargs):
                 try:
                     budget.check()
                     request = route.request
+                    host = urlsplit(request.url).hostname or ''
+                    if (request.resource_type in _DIRECT_TYPES
+                            and any(host == suffix or host.endswith('.' + suffix)
+                                    for suffix in _FIRST_PARTY)):
+                        if route_state[0] >= _ROUTE_REQUESTS:
+                            abort()
+                            return
+                        route_state[0] += 1
+                        try:
+                            route.continue_()
+                        except Exception:
+                            abort()
+                        return
                     if request.resource_type not in _BROWSER_RESOURCES:
                         abort()
                         return
