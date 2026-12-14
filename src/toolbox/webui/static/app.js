@@ -3269,7 +3269,7 @@
       var row = selectedRow();
       oldValue.textContent = row ? (row.old_value || '（空）')
         : submittedOldValue !== null ? submittedOldValue : '请先选择一条直播记录';
-      apply.disabled = busy || !row || !preview.refresh || !preview.refresh.allowed;
+      apply.disabled = busy || !row || !preview;
     }
     function prepare() {
       if (busy) return;
@@ -3277,7 +3277,7 @@
       preview = null;
       submittedOldValue = null;
       rows.replaceChildren(h('option', { value: '' }, '正在读取直播记录…'));
-      message.textContent = '正在核对刷新门禁并读取候选记录…';
+      message.textContent = '正在读取云端候选记录…';
       sync();
       post('/api/tools/livestream-summary/tcdoc/preview', {
         text: text, source_name: sourceName || '', query: query.value.trim()
@@ -3290,12 +3290,10 @@
               recordLabel(row)));
           });
           newValue.textContent = preview.new_value || text;
-          var refresh = preview.refresh || {};
-          message.textContent = !refresh.allowed
-            ? (refresh.message || '请先在腾讯文档页完成同步前刷新，再重新匹配。')
-            : ((preview.rows || []).length
-              ? '核对记录及旧值后，确认替换 AI 摘要。'
-              : '没有匹配记录，请更换查询条件后重新匹配。');
+          var rowsLoaded = (preview.rows || []).length;
+          message.textContent = rowsLoaded
+            ? ('已读取 ' + rowsLoaded + ' 场；选择一场，核对原摘要后确认写入。')
+            : '没有匹配记录，请更换查询条件后重新匹配。';
         }, { cancelable: true, indeterminate: true,
           onSettled: function (job) {
             setBusy(false);

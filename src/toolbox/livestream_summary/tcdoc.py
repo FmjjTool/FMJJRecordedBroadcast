@@ -2,8 +2,13 @@
 
 只修改固定文档、固定子表中用户明确选择的既有行及单个文本列。
 预览在进程内短期保存旧值、字段与账号身份的摘要，不新增业务存储；
-云端唯一写入方仍为 LocalImportClient，刷新及写入互斥沿用既有 owner。
+云端唯一写入方仍为 LocalImportClient，写入互斥沿用既有 owner。
 桌面及 WebUI 各自进程持有预览，不共享页面状态或保存认证信息。
+
+本入口不接入「同步前刷新」（2026-12-14 用户明确）：预览即实时读取云端
+字段与记录，旧摘要取自同一次读取；写入前在同一写入锁内重读所选行并按
+指纹比对，写后读回核对。因此不再要求中间层三步刷新凭证，也不受其
+作废影响；其它上传 / 行级修改入口的刷新门禁不变。
 """
 
 from __future__ import annotations
@@ -15,7 +20,6 @@ import threading
 import time
 
 from toolbox import livestream_summary_rule as rule
-from toolbox import sync_refresh
 from toolbox.tcdoc.import_local import (
     ImportErrorDetail, LocalImportClient, ManagedAuth, UnknownWriteResult,
 )
@@ -117,13 +121,14 @@ def _fingerprint(fields: list[dict], record: dict) -> str:
     })
 
 
-def _refresh() -> dict:
-    # 新的摘要转发入口始终要求真实刷新，不扩用中间层的免校对开关。
-    try:
-        allowed, message = sync_refresh.is_fresh()
-    except Exception:
-        return {"allowed": False, "message": "同步前刷新状态无法读取，请重新刷新"}
-    return {"allowed": bool(allowed), "message": str(message)}
+def _write_check() -> dict:
+    """本入口的写入条件：不再依赖「同步前刷新」。
+
+    预览已实时读取云端，写入前在锁内重读并按指纹比对，写后逐次读回；
+    中间层刷新凭证的作废 / 过期与本入口无关，避免「先上传再转发」被锁。
+    """
+    return {"allowed": True,
+            "message": "本次预览已实时读取云端；写入只改所选行的 AI 摘要"}
 
 
 def _prune(now: float) -> None:
@@ -180,7 +185,7 @@ def prepare(text: str, source_name: str = "", query: str = "") -> dict:
                                  "identity": identity, "rows": fingerprints}
     return {"preview_id": preview_id, "doc_name": DOC_NAME, "doc_key": DOC_KEY,
             "tab_name": TAB_NAME, "tab_id": TAB_ID, "field": FIELD_NAME,
-            "new_value": text, "rows": rows, "refresh": _refresh()}
+            "new_value": text, "rows": rows, "write_check": _write_check()}
 
 
 def apply(preview_id: str, record_id: str, confirmed: bool = False) -> dict:
@@ -199,13 +204,9 @@ def apply(preview_id: str, record_id: str, confirmed: bool = False) -> dict:
     if _identity(client) != preview["identity"]:
         raise ValueError("登录状态已变化，请重新预览后重试")
     from toolbox.tcdoc import import_pending
-    attempted = False
     base = {"doc_name": DOC_NAME, "doc_key": DOC_KEY, "tab_name": TAB_NAME,
             "tab_id": TAB_ID, "field": FIELD_NAME, "record_id": rid}
     with import_pending._write_lock():
-        refresh = _refresh()
-        if not refresh["allowed"]:
-            raise ValueError(f"暂不允许转发：{refresh['message']}。请先完成「同步前刷新」")
         fields, records = _read(client)
         if _identity(client) != preview["identity"]:
             raise ValueError("登录状态已变化，请重新预览后重试")
@@ -219,11 +220,7 @@ def apply(preview_id: str, record_id: str, confirmed: bool = False) -> dict:
         ok, encoded = encode_value(target, preview["text"])
         if not ok or encoded is None:
             raise ValueError("AI 摘要内容无法写入，请重新生成并核对总结")
-        refresh = _refresh()
-        if not refresh["allowed"]:
-            raise ValueError(f"暂不允许转发：{refresh['message']}。请先完成「同步前刷新」")
         try:
-            attempted = True
             client.update_record(rid, {FIELD_NAME: encoded})
             # 提交后任何读取失败或不一致都属于未知结果，不能再次尝试写入。
             try:
@@ -246,8 +243,5 @@ def apply(preview_id: str, record_id: str, confirmed: bool = False) -> dict:
             return {**base, "verified": False, "updated": 0,
                     "unknown_record_outcome": True,
                     "summary": "转发结果未能确认，已停止且不会自动重试；请到腾讯文档核对该直播记录"}
-        finally:
-            if attempted:
-                sync_refresh.invalidate("直播总结 AI 摘要转发已提交，需重新刷新后再写")
     return {**base, "verified": True, "updated": 1,
             "summary": "已转发至直播记录的 AI 摘要，并读回核对一致"}

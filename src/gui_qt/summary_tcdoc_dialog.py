@@ -109,8 +109,7 @@ class SummaryTcdocDialog(QDialog):
         row = self._selected()
         self.old_view.setPlainText(str(row.get("old_value") or "") if row else "")
         self.record_combo.setToolTip(str(row.get("label") or "") if row else "")
-        allowed = bool((self._preview or {}).get("refresh", {}).get("allowed"))
-        self.apply_btn.setEnabled(bool(row and self._preview and allowed and not self._busy))
+        self.apply_btn.setEnabled(bool(row and self._preview and not self._busy))
 
     def _set_busy(self, value: bool):
         self._busy = value
@@ -150,14 +149,12 @@ class SummaryTcdocDialog(QDialog):
             self.record_combo.setCurrentIndex(-1)
             self.record_combo.setEditText("")
             self.record_combo.blockSignals(False)
-            refresh = result.get("refresh") or {}
             count = len(result.get("rows") or [])
             if not count:
                 message = "没有匹配的直播记录，请调整查找条件后重新读取"
-            elif not refresh.get("allowed"):
-                message = "已读取场次；暂不能写入：" + str(refresh.get("message") or "请先完成同步前刷新")
             else:
-                message = f"已读取 {count} 场；选择一场，核对原摘要与本次总结后确认写入"
+                message = (f"已读取 {count} 场；选择一场，"
+                           "核对原摘要与本次总结后确认写入")
             self.status_label.setText(message)
             self._selection_changed()
 
@@ -165,8 +162,7 @@ class SummaryTcdocDialog(QDialog):
 
     def _apply(self):
         row = self._selected()
-        if (self._busy or not row or not self._preview
-                or not self._preview.get("refresh", {}).get("allowed")):
+        if self._busy or not row or not self._preview:
             return
         question = QMessageBox(self)
         question.setWindowTitle("写入直播摘要")
