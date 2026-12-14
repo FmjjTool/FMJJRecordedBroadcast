@@ -14,6 +14,7 @@ ffmpeg（优先 NVENC，回退 x264），不落中间帧文件。
 from __future__ import annotations
 
 import bisect
+import hashlib
 import io
 import json
 import math
@@ -24,6 +25,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -58,6 +60,14 @@ _MAX_TIMELINE_ANCHORS = 4096
 _MAX_CHAT_BLOCK_PIXELS = 1024 * 1024
 _MAX_CHAT_CACHE_BYTES = 16 * 1024 * 1024
 _PIPE_BUFFER_BYTES = 1024 * 1024
+# 全片渲染：按固定分片时长烧录到日期缓存目录，中断后可续载，最后合并
+_FULL_SEGMENT_SECONDS = 180
+_MIN_FULL_SEGMENT_SECONDS = 10
+_MAX_FULL_SEGMENT_SECONDS = 1800
+_MAX_FULL_SEGMENTS = 1024
+_MAX_FULL_FRAMES = 1296000          # 约 12 小时 @30fps
+_MAX_MANIFEST_BYTES = 1024 * 1024
+_MAX_MERGE_SECONDS = 3600
 _MAX_AVATAR_BYTES = 512 * 1024
 _MAX_AVATAR_PIXELS = 4 * 1024 * 1024
 
@@ -958,22 +968,26 @@ def _render(video, danmaku, out, *, start_ms: Optional[int] = None,
             "timeline": bool(mapping["timeline"])}
 
 
+def _validate_options(opt: RenderOptions):
+    if (type(opt.width) is not int or type(opt.height) is not int
+            or not 640 <= opt.width <= 3840 or not 360 <= opt.height <= 2160
+            or opt.width % 2 or opt.height % 2
+            or type(opt.fps) is not int or not 1 <= opt.fps <= 60
+            or type(opt.rows) is not int or not 1 <= opt.rows <= 30
+            or not math.isfinite(opt.font_size) or not 8 <= opt.font_size <= 72
+            or not math.isfinite(opt.sidebar_ratio) or not 0.1 <= opt.sidebar_ratio <= 0.5
+            or type(opt.footer) is not str or len(opt.footer) > 600
+            or opt.encoder not in {"auto", "nvenc", "x264"}):
+        raise DanmakuRenderError("弹幕渲染参数超过安全范围")
+
+
 def render(video, danmaku, out, *, start_ms: Optional[int] = None,
            duration_ms: Optional[int] = None, options: Optional[RenderOptions] = None,
            on_progress: Optional[Callable[[int, int], None]] = None, cancel=None) -> dict:
     """有界本地渲染；只发布完整新成片，不覆盖输入或已有输出。"""
     try:
         opt = options or RenderOptions()
-        if (type(opt.width) is not int or type(opt.height) is not int
-                or not 640 <= opt.width <= 3840 or not 360 <= opt.height <= 2160
-                or opt.width % 2 or opt.height % 2
-                or type(opt.fps) is not int or not 1 <= opt.fps <= 60
-                or type(opt.rows) is not int or not 1 <= opt.rows <= 30
-                or not math.isfinite(opt.font_size) or not 8 <= opt.font_size <= 72
-                or not math.isfinite(opt.sidebar_ratio) or not 0.1 <= opt.sidebar_ratio <= 0.5
-                or type(opt.footer) is not str or len(opt.footer) > 600
-                or opt.encoder not in {"auto", "nvenc", "x264"}):
-            raise DanmakuRenderError("弹幕渲染参数超过安全范围")
+        _validate_options(opt)
         if _is_cancelled(cancel):
             raise DanmakuRenderError("弹幕渲染已取消")
         video, danmaku, out = map(_local_file, (video, danmaku, out))
@@ -1005,6 +1019,575 @@ def render(video, danmaku, out, *, start_ms: Optional[int] = None,
         raise
     except Exception:
         raise DanmakuRenderError("弹幕渲染失败，请检查文件与工具后重试") from None
+
+
+# ==================== 全片渲染（分片缓存 + 续载 + 合并） ====================
+
+_SAFE_JOB_NAME_RE = re.compile(r"[^0-9A-Za-z\u4e00-\u9fff_-]+")
+_CACHE_SEG_RE = re.compile(r"^seg_\d{4}\.mp4$")
+_CACHE_TEMP_RE = re.compile(
+    r"^(?:\.recording-package-[0-9a-f]{32}\.(?:mp4|txt)|\.seg_\d{4}_[0-9a-f]{12}\.part\.mp4)$")
+
+
+def _segment_plan(total_ms: int, segment_ms: int) -> list[tuple[int, int]]:
+    """整片按固定时长切分；末尾不足 1 秒的尾巴并入上一片，避免出现过短分片。"""
+    starts = list(range(0, max(1, total_ms), segment_ms))
+    while len(starts) > 1 and total_ms - starts[-1] < 1000:
+        starts.pop()
+    return [(start, (starts[i + 1] if i + 1 < len(starts) else total_ms) - start)
+            for i, start in enumerate(starts)]
+
+
+def _recording_day(video: Path) -> str:
+    """日期缓存文件夹名：优先取录制文件名里的日期，否则取视频文件修改日期（北京时间）。"""
+    day = _name_day(video)
+    if day is not None:
+        return day.strftime("%Y-%m-%d")
+    try:
+        return datetime.fromtimestamp(video.stat().st_mtime, BEIJING).strftime("%Y-%m-%d")
+    except OSError:
+        return datetime.now(BEIJING).strftime("%Y-%m-%d")
+
+
+def _is_link_dir(path: Path) -> bool:
+    junction = getattr(path, "is_junction", None)
+    return path.is_symlink() or bool(junction is not None and junction())
+
+
+def _job_folder_name(video: Path, digest: str) -> str:
+    stem = _SAFE_JOB_NAME_RE.sub("_", Path(video).stem).strip("_ ")[:48] or "video"
+    return "%s_%s" % (stem, digest[:10])
+
+
+def _file_stamp(path: Path) -> dict:
+    stat = path.stat()
+    return {"path": str(path), "size": int(stat.st_size), "mtime_ns": int(stat.st_mtime_ns)}
+
+
+def _job_digest(video: Path, danmaku: Path, opt: RenderOptions, total_ms: int,
+                segment_ms: int) -> str:
+    """任务签名：视频、弹幕、渲染参数或分片方案任一变化都会换新缓存目录，不混用旧分片。"""
+    signature = {
+        "version": 1, "video": _file_stamp(video), "danmaku": _file_stamp(danmaku),
+        "width": opt.width, "height": opt.height, "fps": opt.fps,
+        "font_size": float(opt.font_size), "rows": opt.rows,
+        "sidebar_ratio": float(opt.sidebar_ratio),
+        "background_alpha": opt.background_alpha, "footer": opt.footer,
+        "encoder": opt.encoder, "audio": bool(opt.audio),
+        "total_ms": total_ms, "segment_seconds": segment_ms,
+    }
+    raw = json.dumps(signature, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _ensure_cache_dir(path: Path, label: str):
+    try:
+        if os.path.lexists(path):
+            if _is_link_dir(path) or not path.is_dir():
+                raise DanmakuRenderError("%s不可用，请选择其他文件夹" % label)
+        else:
+            path.mkdir()
+    except DanmakuRenderError:
+        raise
+    except OSError:
+        raise DanmakuRenderError("%s无法创建，请检查写入权限或换一个位置" % label) from None
+
+
+def _read_manifest(job_dir: Path) -> dict:
+    """只读取同目录普通单链接文件里的清单；缺失、损坏或越界一律视为没有缓存。"""
+    path = job_dir / "manifest.json"
+    try:
+        with locked_directory(job_dir) as directory, directory.file(path.name) as pinned:
+            if not 0 < pinned.size <= _MAX_MANIFEST_BYTES:
+                return {}
+            with path.open("rb") as handle:
+                raw = handle.read(pinned.size + 1)
+        if len(raw) != pinned.size:
+            return {}
+        data = json.loads(raw.decode("utf-8"))
+        if (not isinstance(data, dict) or data.get("version") != 1
+                or not isinstance(data.get("digest"), str)
+                or type(data.get("total_ms")) is not int
+                or type(data.get("segment_seconds")) is not int
+                or not isinstance(data.get("done"), list)
+                or len(data["done"]) > _MAX_FULL_SEGMENTS
+                or any(type(i) is not int or not 0 <= i < _MAX_FULL_SEGMENTS
+                       for i in data["done"])):
+            return {}
+        return data
+    except Exception:
+        return {}
+
+
+def _write_manifest(job_dir: Path, payload: dict):
+    target = job_dir / "manifest.json"
+    temp = job_dir / ("manifest.json.%s.part" % uuid.uuid4().hex)
+    try:
+        with open(temp, "x", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        os.replace(temp, target)
+    except OSError:
+        raise DanmakuRenderError(
+            "分片缓存清单写入失败，请检查缓存目录的写入权限或换一个位置") from None
+    finally:
+        try:
+            if os.path.lexists(temp):
+                os.remove(temp)
+        except OSError:
+            pass
+
+
+def _clean_stale_cache_temps(job_dir: Path):
+    """清掉上次被强行中断留下的临时文件（只限本工具的临时命名）。"""
+    try:
+        with os.scandir(job_dir) as listing:
+            for item in listing:
+                if (_CACHE_TEMP_RE.match(item.name)
+                        and not item.is_symlink() and item.is_file()):
+                    try:
+                        os.remove(item.path)
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
+def _cached_segment_ok(job_dir: Path, name: str, expected_ms: int, limit: int, check) -> bool:
+    """续载前逐片校验：普通单链接文件、大小合理、可探测且时长与计划一致。"""
+    try:
+        with locked_directory(job_dir) as jobdir, jobdir.file(name) as pinned:
+            if not 1024 < pinned.size <= limit:
+                return False
+            check()
+            info = _probe_video(str(job_dir / name), cancel=lambda: (check() or False))
+            check()
+    except DanmakuRenderError:
+        check()                     # 取消会让 check 再次抛出；否则只是探测失败
+        return False
+    except Exception:
+        return False
+    return abs(info["duration"] * 1000 - expected_ms) <= max(1500.0, expected_ms * 0.02)
+
+
+def _remove_cached_segment(job_dir: Path, name: str):
+    """重渲染前清掉同名旧分片（发布是不覆盖改名，旧文件占名会失败）。"""
+    if not _CACHE_SEG_RE.match(name):
+        return
+    path = job_dir / name
+    try:
+        if os.path.lexists(path):
+            if _is_link_dir(path) or not path.is_file():
+                raise DanmakuRenderError("缓存目录中的分片不是普通文件，请更换缓存位置")
+            os.remove(path)
+    except DanmakuRenderError:
+        raise
+    except OSError:
+        raise DanmakuRenderError(
+            "缓存目录中的旧分片无法替换，请关闭占用该文件的程序或更换缓存位置") from None
+
+
+def _cleanup_job_cache(job_dir: Path, names: list[str]) -> bool:
+    """合并成功后清理本任务的分片缓存；目录里还有别的东西就原样保留。"""
+    try:
+        for name in names + ["manifest.json"]:
+            path = job_dir / name
+            if os.path.lexists(path):
+                if _is_link_dir(path) or not path.is_file():
+                    return False
+                os.remove(path)
+        with os.scandir(job_dir) as listing:
+            for item in listing:
+                if (_CACHE_TEMP_RE.match(item.name) and not item.is_symlink()
+                        and item.is_file()):
+                    try:
+                        os.remove(item.path)
+                    except OSError:
+                        return False
+        if any(True for _ in job_dir.iterdir()):
+            return False
+        job_dir.rmdir()
+        try:
+            job_dir.parent.rmdir()          # 日期目录里没有其他任务时才移除
+        except OSError:
+            pass
+        return True
+    except OSError:
+        return False
+
+
+def _merge_segments(list_path: str, target: str, has_audio: bool, check):
+    """把全部分片按清单顺序无损拼接（ffmpeg concat 流复制，不重新编码音视频）。"""
+    args = [_ffmpeg(), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-max_alloc", "67108864",
+            "-protocol_whitelist", "file,pipe,fd",
+            "-format_whitelist", "concat,mpegts,flv,mov",
+            "-f", "concat", "-safe", "0", "-i", list_path,
+            "-map", "0:v:0"]
+    if has_audio:
+        args += ["-map", "0:a?"]
+    args += ["-c", "copy", "-movflags", "+faststart", target]
+    try:
+        with pinned_media_executable(args[0]) as executable:
+            result = run_process([executable, *args[1:]], capture_output=True,
+                                 timeout=_MAX_MERGE_SECONDS, max_output_bytes=1024 * 1024,
+                                 env=media_process_environment(),
+                                 cancel=lambda: (check() or False))
+    except ProcessError:
+        check()
+        raise DanmakuRenderError("成片合成失败，分片缓存已保留，可再次开始续载重试") from None
+    if result.returncode != 0:
+        check()
+        raise DanmakuRenderError("成片合成失败，分片缓存已保留，可再次开始续载重试")
+
+
+def _resume_state_path() -> Path:
+    from .config_manager import get_config_dir
+    return get_config_dir() / "danmaku_render_state.json"
+
+
+def _options_dict(opt: RenderOptions) -> dict:
+    return {"width": opt.width, "height": opt.height, "fps": opt.fps,
+            "font_size": float(opt.font_size), "rows": opt.rows,
+            "sidebar_ratio": float(opt.sidebar_ratio),
+            "background_alpha": opt.background_alpha, "footer": opt.footer,
+            "encoder": opt.encoder, "audio": bool(opt.audio)}
+
+
+def _options_from_dict(value) -> Optional[RenderOptions]:
+    if value is None:
+        return RenderOptions()
+    if not isinstance(value, dict):
+        return None
+    try:
+        opt = RenderOptions(
+            width=value["width"], height=value["height"], fps=value["fps"],
+            font_size=float(value["font_size"]), rows=value["rows"],
+            sidebar_ratio=float(value["sidebar_ratio"]),
+            background_alpha=value["background_alpha"], footer=value["footer"],
+            encoder=value["encoder"], audio=bool(value["audio"]))
+        if type(opt.background_alpha) is not int or not 0 <= opt.background_alpha <= 255:
+            return None
+        _validate_options(opt)
+        return opt
+    except Exception:
+        return None
+
+
+def load_resume_state() -> dict:
+    """读取上次全片渲染的现场（视频/弹幕/输出/缓存位置/参数）；缺失或无效返回 {}。"""
+    path = _resume_state_path()
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 16 * 1024:
+            return {}
+        with open(path, "rb") as handle:
+            raw = handle.read(16 * 1024 + 1)
+        if len(raw) > 16 * 1024:
+            return {}
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict) or data.get("version") != 1:
+            return {}
+        fields = {}
+        for key in ("video", "danmaku", "out", "cache_root"):
+            value = data.get(key)
+            parsed = _checked_local_path(value) if isinstance(value, str) else None
+            if parsed is None:
+                return {}
+            fields[key] = parsed[0]
+        seconds = data.get("segment_seconds")
+        fields["segment_seconds"] = (seconds if type(seconds) is int
+                                     and _MIN_FULL_SEGMENT_SECONDS <= seconds <= _MAX_FULL_SEGMENT_SECONDS
+                                     else _FULL_SEGMENT_SECONDS)
+        options = _options_from_dict(data.get("options"))
+        fields["options"] = options if options is not None else RenderOptions()
+        return fields
+    except Exception:
+        return {}
+
+
+def save_resume_state(video, danmaku, out, cache_root,
+                      segment_seconds: int = _FULL_SEGMENT_SECONDS,
+                      options: Optional[RenderOptions] = None) -> bool:
+    """记录当前全片渲染现场，软件意外退出或重启后可据此找回并续载。"""
+    try:
+        from .durable_io import atomic_write_json
+        opt = options or RenderOptions()
+        atomic_write_json(_resume_state_path(), {
+            "version": 1, "video": os.fspath(video), "danmaku": os.fspath(danmaku),
+            "out": os.fspath(out), "cache_root": os.fspath(cache_root),
+            "segment_seconds": int(segment_seconds), "options": _options_dict(opt)})
+        return True
+    except Exception:
+        return False
+
+
+def clear_resume_state():
+    try:
+        path = _resume_state_path()
+        if path.is_file() and not path.is_symlink():
+            path.unlink()
+    except OSError:
+        pass
+
+
+def inspect_full_job(video, danmaku, *, cache_root,
+                     segment_seconds: int = _FULL_SEGMENT_SECONDS,
+                     options: Optional[RenderOptions] = None) -> dict:
+    """只读查看全片渲染缓存现状（不创建目录、不渲染）：共有几片、已完成几片。"""
+    try:
+        opt = options or RenderOptions()
+        _validate_options(opt)
+        if (type(segment_seconds) is not int
+                or not _MIN_FULL_SEGMENT_SECONDS <= segment_seconds <= _MAX_FULL_SEGMENT_SECONDS):
+            return {}
+        video, danmaku = _local_file(video), _local_file(danmaku)
+        parsed = (_checked_local_path(os.fspath(cache_root))
+                  if isinstance(cache_root, (str, os.PathLike)) else None)
+        if parsed is None:
+            return {}
+        cache_root = Path(parsed[0])
+        if (not video.is_file() or _is_link_dir(cache_root) or not cache_root.is_dir()):
+            return {}
+        info = _probe_video(str(video))
+        total_ms = int(round(info["duration"] * 1000))
+        if total_ms < 1000:
+            return {}
+        segments = _segment_plan(total_ms, segment_seconds * 1000)
+        if len(segments) > _MAX_FULL_SEGMENTS:
+            return {}
+        digest = _job_digest(video, danmaku, opt, total_ms, segment_seconds * 1000)
+        job_dir = cache_root / _recording_day(video) / _job_folder_name(video, digest)
+        if _is_link_dir(job_dir) or not job_dir.is_dir():
+            return {}
+        manifest = _read_manifest(job_dir)
+        if (manifest.get("digest") != digest or manifest.get("total_ms") != total_ms
+                or manifest.get("segment_seconds") != segment_seconds * 1000):
+            return {}
+        done = 0
+        with locked_directory(job_dir) as jobdir:
+            for index, name in enumerate("seg_%04d.mp4" % i for i in range(len(segments))):
+                if index not in manifest["done"]:
+                    continue
+                try:
+                    with jobdir.file(name) as pinned:
+                        if 1024 < pinned.size <= 64 * 1024 ** 3:
+                            done += 1
+                except Exception:
+                    continue
+        return {"segments": len(segments), "done": done, "complete": done == len(segments),
+                "cache_dir": str(job_dir), "total_ms": total_ms}
+    except Exception:
+        return {}
+
+
+def render_full(video, danmaku, out, *, cache_root,
+                segment_seconds: int = _FULL_SEGMENT_SECONDS,
+                options: Optional[RenderOptions] = None,
+                on_progress: Optional[Callable[[int, int], None]] = None,
+                on_status: Optional[Callable[[str], None]] = None,
+                cancel=None) -> dict:
+    """渲染全片：整片按分片烧录到「缓存位置/录制日期/任务」目录，可续载，最后合并成片。
+
+    - 每片完成后立即落盘并记入 manifest.json；取消、失败或程序退出后再次开始，
+      逐片校验并跳过已完成的分片（从分片续载），只补渲染缺失或损坏的分片；
+    - 任务目录由「视频 + 弹幕 + 渲染参数 + 分片方案」的签名决定，改了任一输入会
+      自动换新目录，不会混用旧分片；
+    - 全部分片完成后用 ffmpeg concat 流复制合并，校验时长后原子发布到 out；
+      成功后清理本任务缓存，任何失败都保留缓存供续载。
+    """
+    try:
+        opt = options or RenderOptions()
+        _validate_options(opt)
+        if (type(segment_seconds) is not int
+                or not _MIN_FULL_SEGMENT_SECONDS <= segment_seconds <= _MAX_FULL_SEGMENT_SECONDS):
+            raise DanmakuRenderError("分片时长超过安全范围")
+
+        def check():
+            if _is_cancelled(cancel):
+                raise DanmakuRenderError("弹幕渲染已取消")
+
+        check()
+        video, danmaku, out = map(_local_file, (video, danmaku, out))
+        parsed_cache = (_checked_local_path(os.fspath(cache_root))
+                        if isinstance(cache_root, (str, os.PathLike)) else None)
+        if parsed_cache is None:
+            raise DanmakuRenderError("缓存位置无效，请选择本地文件夹")
+        cache_root = Path(parsed_cache[0])
+        if video.suffix.lower() not in {".ts", ".flv", ".mp4"} or out.suffix.lower() != ".mp4":
+            raise DanmakuRenderError("请选择 TS、FLV 或 MP4 视频，并输出为 MP4")
+        if not video.is_file():
+            raise DanmakuRenderError("视频不存在，请重新选择视频")
+        if os.path.lexists(out):
+            raise DanmakuRenderError("输出文件已存在，请选择新文件名")
+        if _is_link_dir(cache_root) or not cache_root.is_dir():
+            raise DanmakuRenderError("缓存位置不存在，请选择一个文件夹")
+
+        # 输入按段由 _render 逐次加锁校验；这里不长期持有源文件锁，
+        # 否则会让其子目录（缓存目录可能在其下）无法再打开写入。
+        video_size = video.stat().st_size
+        if not 0 < video_size <= 1024 ** 4:
+            raise DanmakuRenderError("输入视频超过安全大小限制")
+        if not 0 < danmaku.stat().st_size <= _MAX_EVENT_BYTES:
+            raise DanmakuRenderError("弹幕文件超过安全大小限制")
+        info = _probe_video(str(video), cancel=lambda: (check() or False))
+        total_ms = int(round(info["duration"] * 1000))
+        if total_ms < 1000:
+            raise DanmakuRenderError("视频太短，无法渲染全片")
+        has_audio = bool(info.get("has_audio"))
+        events = load_events(danmaku, checkpoint=check)
+        if not any(e["kind"] in ("chat", "gift") for e in events):
+            raise DanmakuRenderError("弹幕包里没有可渲染的弹幕/礼物")
+        del events
+        segments = _segment_plan(total_ms, segment_seconds * 1000)
+        if len(segments) > _MAX_FULL_SEGMENTS:
+            raise DanmakuRenderError("分片数量超过安全上限，请调大分片时长")
+        fps = max(1, int(opt.fps))
+        seg_frames = [max(1, int(round(dur / 1000 * fps))) for _start, dur in segments]
+        total_frames = sum(seg_frames)
+        if total_frames > _MAX_FULL_FRAMES:
+            raise DanmakuRenderError("视频过长，超过全片渲染的安全上限")
+        max_output = min(64 * 1024 ** 3, max(16 * 1024 ** 2, video_size * 2))
+
+        segment_ms = segment_seconds * 1000
+        digest = _job_digest(video, danmaku, opt, total_ms, segment_ms)
+        date_dir = cache_root / _recording_day(video)
+        job_dir = date_dir / _job_folder_name(video, digest)
+        _ensure_cache_dir(date_dir, "日期缓存文件夹")
+        _ensure_cache_dir(job_dir, "分片缓存目录")
+        names = ["seg_%04d.mp4" % i for i in range(len(segments))]
+        manifest = _read_manifest(job_dir)
+        matching = (manifest.get("digest") == digest
+                    and manifest.get("total_ms") == total_ms
+                    and manifest.get("segment_seconds") == segment_ms)
+        done = set()
+        # 注意：这里不长期持有缓存目录锁——_render 每片都会锁视频/弹幕目录，
+        # 缓存位置又常在视频目录或其上级/下级，两层目录锁嵌套会互相拒绝。
+        # 分片先写同目录的随机临时名，校验通过后再不覆盖改名（失败保留已存分片）。
+        _clean_stale_cache_temps(job_dir)
+        save_resume_state(video, danmaku, out, cache_root, segment_seconds, opt)
+        if matching:
+            for index, name in enumerate(names):
+                check()
+                if (index in manifest["done"]
+                        and _cached_segment_ok(job_dir, name, segments[index][1],
+                                               max_output, check)):
+                    done.add(index)
+        reused = len(done)
+
+        def manifest_payload():
+            return {"version": 1, "digest": digest, "total_ms": total_ms,
+                    "segment_seconds": segment_ms, "segments": len(segments),
+                    "done": sorted(done)}
+
+        _write_manifest(job_dir, manifest_payload())
+        finished = sum(seg_frames[i] for i in done)
+        if on_progress and finished:
+            on_progress(finished, total_frames)
+
+        for index, (seg_start, seg_dur) in enumerate(segments):
+            check()
+            if index in done:
+                continue
+            if _is_link_dir(job_dir) or not job_dir.is_dir():
+                raise DanmakuRenderError("分片缓存目录不可用，请更换缓存位置后重试")
+            name = names[index]
+            _remove_cached_segment(job_dir, name)
+            if on_status:
+                on_status("正在渲染全片：第 %d/%d 片%s" % (
+                    index + 1, len(segments),
+                    "（已从缓存续载 %d 片）" % reused if reused else ""))
+            frames = seg_frames[index]
+            base = sum(seg_frames[i] for i in done)
+            temp_path = job_dir / (".seg_%04d_%s.part.mp4" % (index, uuid.uuid4().hex[:12]))
+            try:
+                with open(temp_path, "xb"):
+                    pass            # 先占住随机临时名，后续由 ffmpeg 写入
+
+                def checkpoint():
+                    try:
+                        if temp_path.stat().st_size > max_output:
+                            raise DanmakuRenderError("渲染输出超过安全大小限制")
+                    except OSError:
+                        pass
+
+                def report(current, _total, base=base, frames=frames):
+                    if on_progress:
+                        on_progress(base + min(int(current), frames), total_frames)
+
+                _render(str(video), str(danmaku), str(temp_path),
+                        start_ms=seg_start, duration_ms=seg_dur, options=opt,
+                        on_progress=report, cancel=cancel, checkpoint=checkpoint)
+                check()
+                made = _probe_video(str(temp_path), cancel=lambda: (check() or False))
+                expected_seg = seg_dur / 1000.0
+                if abs(made["duration"] - expected_seg) > max(1.5, expected_seg * 0.02):
+                    raise DanmakuRenderError(
+                        "第 %d/%d 片渲染校验未通过，已完成的分片保留在缓存目录，可再次开始续载重试"
+                        % (index + 1, len(segments)))
+                if os.path.lexists(job_dir / name):
+                    raise DanmakuRenderError(
+                        "缓存目录中的分片无法替换，请关闭占用该文件的程序或更换缓存位置")
+                os.replace(temp_path, job_dir / name)
+            except OSError:
+                raise DanmakuRenderError(
+                    "分片缓存写入失败，请检查缓存位置的写入权限或换一个位置") from None
+            finally:
+                try:
+                    if os.path.lexists(temp_path):
+                        os.remove(temp_path)
+                except OSError:
+                    pass
+            done.add(index)
+            _write_manifest(job_dir, manifest_payload())
+
+        # 合并成片（输出目录可能与缓存目录互为上下级，此时已无缓存目录锁）
+        check()
+        if on_status:
+            on_status("分片已全部完成，正在合成成片（共 %d 片）…" % len(segments))
+        list_path = job_dir / ("concat.%s.txt" % uuid.uuid4().hex)
+        try:
+            with open(list_path, "x", encoding="utf-8", newline="\n") as handle:
+                for name in names:
+                    line = (job_dir / name).as_posix().replace("'", "'\\''")
+                    handle.write("file '%s'\n" % line)
+        except OSError:
+            raise DanmakuRenderError("成片合成准备失败，分片缓存已保留，可再次开始续载重试") from None
+        try:
+            with ExitStack() as stack:
+                try:
+                    output_dir = stack.enter_context(locked_directory(out.parent))
+                except OSError:
+                    raise DanmakuRenderError(
+                        "输出位置不可用，请检查输出文件夹后重试") from None
+                temporary = stack.enter_context(output_dir.temporary(".mp4"))
+                _merge_segments(str(list_path), str(temporary.path), has_audio, check)
+                check()
+                if not 1024 < temporary.size <= max_output:
+                    raise DanmakuRenderError(
+                        "成片合成结果无效，分片缓存已保留，可再次开始续载重试")
+                merged = _probe_video(str(temporary.path), cancel=lambda: (check() or False))
+                expected = total_ms / 1000.0
+                if abs(merged["duration"] - expected) > max(2.0, expected * 0.01):
+                    raise DanmakuRenderError(
+                        "成片合成时长校验未通过，分片缓存已保留，可再次开始续载重试")
+                check()
+                published = temporary.publish(out.name)
+        finally:
+            try:
+                if os.path.lexists(list_path):
+                    os.remove(list_path)
+            except OSError:
+                pass
+
+        cleaned = _cleanup_job_cache(job_dir, names)
+        clear_resume_state()
+        return {"ok": True, "out": str(published), "start_ms": 0, "end_ms": total_ms,
+                "frames": total_frames, "segments": len(segments),
+                "reused_segments": reused, "cache_dir": str(job_dir),
+                "cache_cleaned": cleaned}
+    except DanmakuRenderError:
+        raise
+    except Exception:
+        raise DanmakuRenderError("全片渲染失败，请检查文件与工具后重试") from None
 
 
 # ==================== 榜单头像预取（渲染前，只写本地缓存） ====================
