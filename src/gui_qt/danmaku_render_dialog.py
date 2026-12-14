@@ -9,7 +9,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+    QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QHBoxLayout, QLabel, QLineEdit, QProgressBar, QPushButton, QSpinBox,
     QVBoxLayout, QWidget,
 )
@@ -23,13 +23,16 @@ class DanmakuRenderDialog(QDialog):
         self.setWindowTitle("视频弹幕渲染")
         self.setProperty("windowSurface", True)
         self.setModal(False)
-        self.resize(720, 520)
+        self.resize(720, 560)
         self.setMinimumSize(420, 300)
         self._thread = None
         self._cancel = threading.Event()
         self._result = None
         self._serial = 0
         self._close_when_done = False
+        self._pairs = []
+        self._auto_output = ""
+        self._scanning = False
         self.progress_changed.connect(self._on_progress, Qt.ConnectionType.QueuedConnection)
         self._poll = QTimer(self)
         self._poll.setInterval(100)
@@ -42,8 +45,18 @@ class DanmakuRenderDialog(QDialog):
         form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
         form.setSpacing(8)
         self._inputs = []
+        self.folder = self._folder_row(form, "来源文件夹", "选文件夹即可自动匹配视频与弹幕")
         self.video = self._file_row(form, "视频文件 *", "选择 TS、FLV 或 MP4 视频", self._pick_video)
         self.danmaku = self._file_row(form, "弹幕文件 *", "选择 JSONL、JSON 或回放 ZIP", self._pick_danmaku)
+        self.pair = QComboBox()
+        self.pair.setToolTip("从文件夹里找到的视频（← 后面是自动匹配到的弹幕文件）")
+        self.pair.currentIndexChanged.connect(self._on_pair_changed)
+        self.pair_row = QWidget()
+        pair_layout = QHBoxLayout(self.pair_row)
+        pair_layout.setContentsMargins(0, 0, 0, 0)
+        pair_layout.addWidget(self.pair, 1)
+        form.addRow("匹配结果", self.pair_row)
+        self.pair_row.setVisible(False)
         self.output = self._file_row(form, "输出文件 *", "选择新 MP4 文件，不覆盖已有文件", self._pick_output)
         self.mode = QComboBox()
         self.mode.addItems(["自动选择弹幕密集片段", "从指定时间开始"])
@@ -65,7 +78,7 @@ class DanmakuRenderDialog(QDialog):
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
         layout.addWidget(self.progress)
-        self.status = QLabel("选择视频、弹幕和输出位置后开始；默认自动选择 60 秒片段。")
+        self.status = QLabel("选一个文件夹即可自动匹配视频与弹幕；默认自动选择 60 秒片段。")
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         self.status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -88,7 +101,7 @@ class DanmakuRenderDialog(QDialog):
         screen = self.screen()
         if screen is not None:
             area = screen.availableGeometry()
-            self.resize(min(720, area.width()), min(520, area.height()))
+            self.resize(min(760, area.width()), min(560, area.height()))
 
     def _file_row(self, form, label, placeholder, slot):
         row = QWidget()
@@ -106,27 +119,132 @@ class DanmakuRenderDialog(QDialog):
         self._inputs.append(button)
         return edit
 
+    def _folder_row(self, form, label, placeholder):
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        edit = QLineEdit()
+        edit.setReadOnly(True)
+        edit.setPlaceholderText(placeholder)
+        button = QPushButton("选择文件夹")
+        button.setToolTip("选定录制所在文件夹后自动匹配视频与弹幕文件")
+        button.clicked.connect(self._pick_folder)
+        layout.addWidget(edit, 1)
+        layout.addWidget(button)
+        form.addRow(label, row)
+        self._inputs.append(button)
+        return edit
+
     @staticmethod
     def _set_path(edit, value):
         if value:
             edit.setText(value)
             edit.setToolTip(value)
 
+    @staticmethod
+    def _danmaku_dirs():
+        """本软件自己的弹幕导出目录（回放包 / 实时记录），用于跨目录匹配。"""
+        from toolbox.config_manager import get_export_subdir_path
+        try:
+            base = get_export_subdir_path("danmaku")
+        except Exception:
+            return []
+        return [base, base / "实时记录"]
+
+    def _pick_folder(self):
+        if self._scanning:
+            return
+        folder = QFileDialog.getExistingDirectory(self, "选择录制文件夹", "")
+        if not folder:
+            return
+        self._set_path(self.folder, folder)
+        self._scanning = True
+        self.status.setText("正在扫描文件夹并匹配弹幕…")
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            from toolbox.danmaku_render import match_folder
+            pairs = match_folder(folder, extra_dirs=self._danmaku_dirs())
+        except Exception:
+            pairs = []
+        finally:
+            QApplication.restoreOverrideCursor()
+            self._scanning = False
+        if not pairs:
+            self.pair_row.setVisible(False)
+            self._pairs = []
+            self.status.setText(
+                "这个文件夹里没有找到录制视频（.ts / .flv / .mp4），请换一个文件夹或手动选择文件。")
+            return
+        self._apply_pairs(pairs, folder)
+
+    def _apply_pairs(self, pairs, folder):
+        self._pairs = [p for p in pairs if isinstance(p, dict) and p.get("video")]
+        if not self._pairs:
+            self.pair_row.setVisible(False)
+            return
+        self.pair.blockSignals(True)
+        self.pair.clear()
+        for item in self._pairs:
+            self.pair.addItem(item.get("label") or os.path.basename(item["video"]))
+        self.pair.setCurrentIndex(0)
+        self.pair.blockSignals(False)
+        self.pair_row.setVisible(len(self._pairs) > 1)
+        self._apply_pair(self._pairs[0])
+        missing = sum(1 for p in self._pairs if not p.get("danmaku"))
+        text = f"已从文件夹匹配 {len(self._pairs)} 个视频"
+        if missing == len(self._pairs):
+            text += "，但没有找到对应的弹幕文件，请手动选择弹幕。"
+        elif missing:
+            text += f"，其中 {missing} 个没匹配到弹幕，可在上方「匹配结果」里切换或手动选择。"
+        else:
+            text += "，已自动填好弹幕文件。"
+        self.status.setText(text)
+
+    def _on_pair_changed(self, index):
+        if 0 <= index < len(self._pairs):
+            self._apply_pair(self._pairs[index])
+
+    def _apply_pair(self, item):
+        self._set_path(self.video, item.get("video") or "")
+        self._set_path(self.danmaku, item.get("danmaku") or "")
+        if not item.get("danmaku"):
+            self.danmaku.clear()
+            self.danmaku.setToolTip("")
+        self._fill_output(self.video.text())
+
+    def _fill_output(self, video):
+        """视频变化时给出默认输出名；用户自己改过的输出名不覆盖。"""
+        current = self.output.text().strip()
+        if current and os.path.normcase(current) != os.path.normcase(self._auto_output):
+            return
+        if not video:
+            return
+        auto = str(Path(video).with_name(Path(video).stem + "_弹幕.mp4"))
+        self._auto_output = auto
+        self._set_path(self.output, auto)
+
     def _pick_video(self):
         value, _ = QFileDialog.getOpenFileName(self, "选择视频", "", "视频 (*.ts *.flv *.mp4)")
+        if not value:
+            return
         self._set_path(self.video, value)
-        if value and not self.output.text():
-            self._set_path(self.output, str(Path(value).with_name(Path(value).stem + "_弹幕.mp4")))
+        self.pair_row.setVisible(False)
+        self._fill_output(value)
 
     def _pick_danmaku(self):
-        value, _ = QFileDialog.getOpenFileName(self, "选择弹幕", "", "弹幕 (*.jsonl *.json *.zip *.txt)")
+        start_dir = os.path.dirname(self.video.text().strip()) or ""
+        value, _ = QFileDialog.getOpenFileName(
+            self, "选择弹幕", start_dir, "弹幕 (*.jsonl *.json *.zip *.txt)")
         self._set_path(self.danmaku, value)
 
     def _pick_output(self):
         value, _ = QFileDialog.getSaveFileName(
             self, "选择新输出文件", self.output.text(), "MP4 视频 (*.mp4)",
             options=QFileDialog.Option.DontConfirmOverwrite)
-        self._set_path(self.output, value)
+        if value:
+            self._auto_output = ""
+            self._set_path(self.output, value)
 
     def _sync_mode(self):
         self.start.setEnabled(self._thread is None and self.mode.currentIndex() == 1)
@@ -134,6 +252,7 @@ class DanmakuRenderDialog(QDialog):
     def _set_busy(self, busy):
         for button in self._inputs:
             button.setEnabled(not busy)
+        self.pair.setEnabled(not busy)
         self.mode.setEnabled(not busy)
         self.duration.setEnabled(not busy)
         self.start.setEnabled(not busy and self.mode.currentIndex() == 1)
@@ -155,11 +274,13 @@ class DanmakuRenderDialog(QDialog):
         self._result = None
         self._close_when_done = False
         self.progress.setRange(0, 0)
-        self.status.setText("正在读取视频和弹幕，准备渲染。")
+        self.status.setText("正在准备头像与弹幕数据，随后开始渲染。")
 
         def work():
             try:
-                from toolbox.danmaku_render import render
+                from toolbox.danmaku_render import prefetch_avatars, render
+                # 榜单头像在渲染前预取到本地缓存；渲染阶段只读本地文件
+                prefetch_avatars(danmaku, cancel=self._cancel)
                 result = render(video, danmaku, output, start_ms=start, duration_ms=duration,
                                 on_progress=lambda current, total: self.progress_changed.emit(serial, current, total),
                                 cancel=self._cancel)

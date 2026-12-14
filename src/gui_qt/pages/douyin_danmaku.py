@@ -1079,6 +1079,12 @@ class DouyinDanmakuPage(BasePage):
             "content": c.get("content") or "",
             "rtf": c.get("rtfContent") or [],
         }
+        if user.get("avatar"):
+            m["avatar"] = user["avatar"]
+        for key in ("roomTotal", "memberCount"):
+            if type(c.get(key)) is int:
+                m[key] = c[key]
+                break
         if gift:
             m["giftName"] = gift.get("name")
             m["giftCount"] = gift.get("count") or 1
@@ -2055,6 +2061,14 @@ class DouyinDanmakuPage(BasePage):
         }
         if m.get("nickname"):
             c["user"] = {"name": m["nickname"]}
+            if m.get("avatar"):
+                c["user"]["avatar"] = m["avatar"]
+        # 在线观众：房间人数消息带真实人数，随包保存，成片顶部才能显示人数
+        for key in ("roomTotal", "memberCount"):
+            value = m.get(key)
+            if type(value) is int and 0 <= value <= 1000000000:
+                c[key] = value
+                break
         if m.get("giftName"):
             g = {"name": m.get("giftName"), "count": m.get("giftCount") or 1,
                  "price": m.get("giftPrice") or 0, "icon": m.get("giftIcon") or ""}

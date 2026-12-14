@@ -1106,17 +1106,27 @@ def decode_response(b):
     return {"needAck": need_ack, "cursor": cursor, "internalExt": internal_ext, "messages": messages}
 
 
-def _parse_user(b):
-    """User → nickname（field 3）。"""
+def _parse_user(b, *, with_avatar=False):
+    """User → nickname（field 3）；with_avatar 时同时取头像缩略图（field 9）。"""
     r = _Reader(b)
+    nickname, avatar = "", ""
     while r.pos < len(b):
         tag = r.varint()
         f, w = tag >> 3, tag & 7
         if w == 2:
             l = r.varint()
-            if f == 3:
-                return r.str_(l)
-            r.skip(l)
+            if f == 3 and not nickname:
+                nickname = r.str_(l)
+                if not with_avatar:
+                    return nickname
+            elif f == 9 and with_avatar and not avatar:
+                url = _parse_image_url(r.take(min(l, 8192))) or ""
+                if l > 8192:
+                    r.skip(l - 8192)
+                if url.startswith("https://") and len(url) <= 512:
+                    avatar = url
+            else:
+                r.skip(l)
         elif w == 0:
             r.varint()
         elif w == 1:
@@ -1125,7 +1135,9 @@ def _parse_user(b):
             r.skip(4)
         else:
             break
-    return None
+    if with_avatar:
+        return nickname or None, avatar
+    return nickname or None
 
 
 def _parse_gift(b):
@@ -1599,6 +1611,7 @@ def extract_msg(m):
     user_field = _USER_FIELD_MAP.get(mtype)
     r = _Reader(payload)
     nickname = content = gift_name = gift_price = gift_icon = None
+    avatar = ""
     combo_count = repeat_count = action = tray_text = None
     repeat_end = gift_count = like_total = like_count = follow_count = None
     room_total = room_total_user = room_total_user_str = member_count = rtf = None
@@ -1640,7 +1653,7 @@ def extract_msg(m):
             l = r.varint()
             d = r.take(l)
             if f == user_field:
-                nickname = _parse_user(d)
+                nickname, avatar = _parse_user(d, with_avatar=True)
             elif f == 3 and mtype not in ("WebcastLikeMessage", "WebcastRoomUserSeqMessage"):
                 content = d.decode("utf-8", errors="replace")
             elif f == 8 and mtype == "WebcastRoomUserSeqMessage":
@@ -1742,6 +1755,7 @@ def extract_msg(m):
 
     return {
         "type": mtype, "nickname": nickname, "content": out_content,
+        "avatar": avatar,
         "giftName": gift_name, "giftPrice": gift_price, "giftIcon": gift_icon,
         "repeatEnd": repeat_end,
         "giftCount": repeat_count if repeat_count is not None else (combo_count if combo_count is not None else 1),

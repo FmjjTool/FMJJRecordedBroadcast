@@ -18,6 +18,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -44,6 +45,9 @@ BEIJING = timezone(timedelta(hours=8))
 CHAT_COLORS = ("#7dd3fc", "#c4b5fd", "#f9a8d4", "#86efac", "#fde68a")
 CHAT_TYPES = {"WebcastChatMessage": "chat", "WebcastGiftMessage": "gift",
               "DANMU_MSG": "chat", "SEND_GIFT": "gift"}
+# 在线观众：房间人数序列 / 房间统计消息带真实人数，只用于顶部「在线观众」
+STAT_TYPES = {"WebcastRoomUserSeqMessage", "WebcastRoomStatsMessage",
+              "ONLINE_RANK_COUNT"}
 _MAX_EVENT_BYTES = 16 * 1024 * 1024
 _MAX_EVENTS = 50000
 _MAX_RENDER_SECONDS = 1800
@@ -53,6 +57,9 @@ _MAX_TIMELINE_FILES = 1024
 _MAX_TIMELINE_ANCHORS = 4096
 _MAX_CHAT_BLOCK_PIXELS = 1024 * 1024
 _MAX_CHAT_CACHE_BYTES = 16 * 1024 * 1024
+_PIPE_BUFFER_BYTES = 1024 * 1024
+_MAX_AVATAR_BYTES = 512 * 1024
+_MAX_AVATAR_PIXELS = 4 * 1024 * 1024
 
 
 class DanmakuRenderError(RuntimeError):
@@ -137,6 +144,23 @@ def _gift_number(value, default, minimum):
         value = int(value)
     if type(value) is not int or not minimum <= value <= 1000000000:
         raise DanmakuRenderError("弹幕礼物数值无效或超过安全范围")
+    return value
+
+
+def _online_number(m: dict) -> Optional[int]:
+    """房间消息里的真实在线人数（roomTotal 优先，memberCount 兜底）。"""
+    for key in ("roomTotal", "memberCount"):
+        value = m.get(key)
+        if type(value) is int and 0 <= value <= 1000000000:
+            return value
+    return None
+
+
+def _avatar_url(user) -> str:
+    """用户头像地址（只接受 https 短链接，下载前还会核对主机白名单）。"""
+    value = user.get("avatar") if isinstance(user, dict) else None
+    if type(value) is not str or len(value) > 512 or not value.startswith("https://"):
+        return ""
     return value
 
 
@@ -236,11 +260,16 @@ def load_events(path, *, checkpoint=None) -> list[dict]:
         if not isinstance(m, dict):
             continue
         method = str(m.get("method") or "")
-        kind = CHAT_TYPES.get(method)
-        if not kind:
-            continue
         ts = _ts_ms(m)
         if not ts:
+            continue
+        if method in STAT_TYPES:
+            online = _online_number(m)
+            if online is not None:
+                events.append({"ts": ts, "kind": "stats", "online": online})
+            continue
+        kind = CHAT_TYPES.get(method)
+        if not kind:
             continue
         user = m.get("user") if isinstance(m.get("user"), dict) else {}
         nick = str(user.get("name") or m.get("nickname") or "观众")[:80]
@@ -258,7 +287,8 @@ def load_events(path, *, checkpoint=None) -> list[dict]:
                 continue
         events.append({"ts": ts, "kind": kind, "nick": nick, "body": body,
                        "gift_name": str(gift.get("name") or "")[:80],
-                       "gift_count": count, "gift_price": price})
+                       "gift_count": count, "gift_price": price,
+                       "avatar": _avatar_url(user)})
     events.sort(key=lambda e: e["ts"])
     return events
 
@@ -340,9 +370,10 @@ def _video_to_wall_ms(mapping, video_ms, video) -> int:
 
 def pick_window(events, mapping, video, seconds: float) -> tuple[int, int]:
     """没有指定起点时，挑弹幕最密集的一段（chat 权重 2、礼物 1）。"""
-    times = [_wall_to_video_ms(mapping, e["ts"], video) for e in events]
+    shown = [e for e in events if e["kind"] in ("chat", "gift")]
+    times = [_wall_to_video_ms(mapping, e["ts"], video) for e in shown]
     weights = [0]
-    for event in events:
+    for event in shown:
         weights.append(weights[-1] + (2 if event["kind"] == "chat" else 1))
     best, best_score = 0, -1
     for i, t in enumerate(times):
@@ -367,7 +398,12 @@ class _Layout:
         self.footer_h = int(85 * self.scale)
         self.chat_h = self.h - self.top - self.footer_h
         self.font = opt.font_size * self.scale
-        self.rows = opt.rows
+        self.line_h = max(1, int(self.font * 1.34))
+        # 弹幕区按画布高度铺满（抖音官方同款：底部对齐、能放多少放多少），
+        # opt.rows 只作为下限；顶部留一行空隙，不贴住榜单区。
+        fit_rows = max(1, int((self.chat_h - self.line_h) // (self.line_h + 14 * self.scale)))
+        self.rows = max(1, min(30, max(int(opt.rows), fit_rows)))
+        self.avatar = max(8, int(30 * self.scale))
 
 
 def _font(size: float, bold=False):
@@ -375,17 +411,18 @@ def _font(size: float, bold=False):
 
 
 def _wrap(draw, text, fnt, first_w, rest_w, max_lines=None):
+    """逐字换行；返回 (行列表, 是否被截断)。"""
     lines, cur, width = [], "", first_w
     for ch in text:
         if draw.textlength(cur + ch, font=fnt) > width and cur:
             lines.append(cur)
             if max_lines is not None and len(lines) >= max_lines:
-                return lines
+                return lines, True
             cur, width = ch, rest_w
         else:
             cur += ch
     lines.append(cur)
-    return lines
+    return lines, False
 
 
 class _ChatBlock:
@@ -406,12 +443,18 @@ class _ChatBlock:
         if height_limit <= 0:
             raise DanmakuRenderError("弹幕位图超过安全大小限制")
         max_lines = max(1, (height_limit - 2) // self.line_h)
-        # 先用临时画布量宽度，再定小图尺寸
+        # 先用临时画布量宽度，再定小图尺寸；首行要算上昵称宽度，
+        # 否则小图比文字窄，右侧会把半个字裁掉（历史 bug）。
         with Image.new("RGB", (8, 8)) as probe_image:
             probe = ImageDraw.Draw(probe_image)
             head_w = probe.textlength(self.head, font=head_font)
-            lines = _wrap(probe, body, body_font, max(40, inner - head_w), inner, max_lines)
-            width = max([head_w] + [probe.textlength(t, font=body_font) for t in lines])
+            lines, truncated = _wrap(probe, body, body_font,
+                                     max(40, inner - head_w), inner, max_lines)
+            if truncated:
+                lines[-1] = lines[-1] + "…"
+            widths = [probe.textlength(t, font=body_font) for t in lines]
+            widths[0] += head_w
+            width = max(widths)
         width = max(1, min(max_width, int(min(inner, max(width, 10))) + 2))
         height = max(1, min(height_limit, self.line_h * len(lines) + 2))
         if width * height > _MAX_CHAT_BLOCK_PIXELS:
@@ -479,63 +522,191 @@ def _gift_ledger_add(sessions, rank, e, wall_s):
         row = rank.setdefault(e["nick"], {"giftCount": 0, "totalValue": 0})
         row["giftCount"] += delta
         row["totalValue"] += e["gift_price"] * delta
+    if e.get("avatar"):
+        rank.setdefault(e["nick"], {"giftCount": 0, "totalValue": 0})["avatar"] = e["avatar"]
 
 
 def _clock_text(wall_ms) -> str:
     return datetime.fromtimestamp(wall_ms / 1000, BEIJING).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _frame_with_overlay(base_rgb: Image.Image, lay: _Layout, opt: RenderOptions,
-                        static: Image.Image, wall_ms, blocks, rank, online="—"):
-    img = base_rgb
-    img.paste(static, (lay.sidebar_x, 0), static)
-    draw = ImageDraw.Draw(img, "RGBA")
-    inset = int(40 * lay.scale)
-    draw.rectangle((inset, inset, lay.w - lay.sidebar_w - inset, lay.h - inset),
-                   outline=(255, 255, 255, 40), width=2)
+def _online_at(stat_ts, stat_val, wall_ms) -> Optional[int]:
+    """取 wall_ms 时刻最近一次上报的在线人数。"""
+    if not stat_ts:
+        return None
+    index = bisect.bisect_right(stat_ts, wall_ms) - 1
+    return stat_val[index] if index >= 0 else None
 
-    def shadow(xy, text, size):
-        draw.text((xy[0] + 2, xy[1] + 2), text, font=_font(size * lay.scale),
-                  fill=(0, 0, 0, 190))
-        draw.text(xy, text, font=_font(size * lay.scale), fill="#ffffff")
 
-    # 时钟/来源：压在主画面左上（与弹幕画布一致）
-    shadow((20 * lay.scale, 12 * lay.scale), "北京时间（UTC+8）", 24)
-    shadow((20 * lay.scale, 45 * lay.scale), _clock_text(wall_ms), 24)
+def _avatar_thumb(path, size: int):
+    """本地头像 → 圆形贴图；解码失败返回 None（调用方回退首字圆形）。"""
+    if not path:
+        return None
+    try:
+        raw = Path(path).read_bytes()
+        from archive_safety import decode_image
+        with decode_image(raw, max_bytes=_MAX_AVATAR_BYTES,
+                          max_pixels=_MAX_AVATAR_PIXELS) as opened:
+            source = opened.convert("RGBA")
+    except Exception:
+        return None
+    try:
+        side = min(source.size)
+        left = (source.width - side) // 2
+        top = (source.height - side) // 2
+        thumb = source.crop((left, top, left + side, top + side)).resize(
+            (size, size), Image.LANCZOS)
+        source.close()
+        mask = Image.new("L", (size, size), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, size - 1, size - 1), fill=255)
+        thumb.putalpha(mask)
+        mask.close()
+        return thumb
+    except Exception:
+        return None
 
-    draw.text((lay.sidebar_x + 12 * lay.scale, 6 * lay.scale),
-              "在线观众：" + online, font=_font(14 * lay.scale), fill="#e5e7eb")
-    draw.text((lay.sidebar_x + 12 * lay.scale, 34 * lay.scale),
-              "礼物贡献榜", font=_font(18 * lay.scale), fill="#ffffff")
 
-    if not rank:
-        draw.text((lay.sidebar_x + 12 * lay.scale, 95 * lay.scale), "等待礼物",
-                  font=_font(14 * lay.scale), fill="#a1a1aa")
-    for i, (user, data) in enumerate(rank[:3]):
-        y = (65 + i * 43) * lay.scale
-        draw.text((lay.sidebar_x + 12 * lay.scale, y), str(i + 1),
-                  font=_font(18 * lay.scale), fill=("#fb7185", "#fb923c", "#facc15")[i])
-        draw.ellipse((lay.sidebar_x + 34 * lay.scale, y + 3 * lay.scale,
-                      lay.sidebar_x + 64 * lay.scale, y + 33 * lay.scale),
-                     fill=CHAT_COLORS[sum(map(ord, user)) % len(CHAT_COLORS)])
-        draw.text((lay.sidebar_x + 49 * lay.scale, y + 18 * lay.scale), user[:1],
-                  font=_font(15 * lay.scale), fill="#22232c", anchor="mm")
-        draw.text((lay.sidebar_x + 74 * lay.scale, y), user,
-                  font=_font(15 * lay.scale), fill="#ffffff")
-        draw.text((lay.sidebar_x + 74 * lay.scale, y + 20 * lay.scale),
-                  "%s 件 · %s 抖币" % (format(data["giftCount"], ","),
-                                     format(data["totalValue"], ",")),
-                  font=_font(11 * lay.scale), fill="#d4d4d8")
+def _rank_avatars(events, lay: _Layout, check) -> dict:
+    """榜单前几名的圆形头像（只读本地缓存；渲染阶段不发网络请求）。"""
+    totals, urls = {}, {}
+    for e in events:
+        if e["kind"] != "gift":
+            continue
+        totals[e["nick"]] = totals.get(e["nick"], 0) + e["gift_price"] * e["gift_count"]
+        if e.get("avatar"):
+            urls[e["nick"]] = e["avatar"]
+    if not urls:
+        return {}
+    from . import avatar_cache
+    rows = sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+    thumbs = {}
+    for nick, _value in rows:
+        check()
+        url = urls.get(nick)
+        path = avatar_cache.lookup(url) if url else None
+        thumb = _avatar_thumb(path, lay.avatar) if path else None
+        if thumb is not None:
+            thumbs[nick] = thumb
+    return thumbs
 
-    bottom = lay.top + lay.chat_h - 8 * lay.scale
-    for block in reversed(blocks[-lay.rows:]):
-        bottom -= block.height
-        if bottom < lay.top:
-            break
-        img.paste(block.image, (int(lay.sidebar_x + 12 * lay.scale), int(bottom)),
-                  block.image)
-        bottom -= 14 * lay.scale
-    return img
+
+class _Overlay:
+    """侧栏分层缓存：静态底 / 榜单头 / 弹幕区 / 时钟，只在内容变化时重绘。
+
+    旧实现每帧把时钟、在线人数、榜单、全部弹幕重新绘一遍（人眼看不到差别，
+    但 1080p 30fps 下每帧要跑十几次 FreeType）。现在每帧只做 3～4 次 paste，
+    时钟按秒、榜单按内容、弹幕区按「显示中的弹幕块」变化，合成快一个量级。
+    """
+
+    def __init__(self, lay: _Layout, opt: RenderOptions):
+        self.lay, self.opt = lay, opt
+        self.static = _sidebar_overlay(lay, opt)
+        self._top_key = self._top = None
+        self._chat_key = self._chat = None
+        self._clock_key = self._clock = None
+
+    # ---- 静态底：右侧底色 + 顶部条 + 右下角来源 ----
+
+    def _clock_layer(self, wall_ms):
+        lay = self.lay
+        text = _clock_text(wall_ms)
+        if text == self._clock_key:
+            return self._clock
+        height = max(1, int(90 * lay.scale))
+        layer = Image.new("RGBA", (max(1, lay.sidebar_x), height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(layer)
+        for xy, value in (((20 * lay.scale, 12 * lay.scale), "北京时间（UTC+8）"),
+                          ((20 * lay.scale, 45 * lay.scale), text)):
+            draw.text((xy[0] + 2, xy[1] + 2), value,
+                      font=_font(24 * lay.scale), fill=(0, 0, 0, 190))
+            draw.text(xy, value, font=_font(24 * lay.scale), fill="#ffffff")
+        if self._clock is not None:
+            self._clock.close()
+        self._clock, self._clock_key = layer, text
+        return layer
+
+    def _top_layer(self, online, rank, avatars):
+        lay = self.lay
+        rows = tuple((user, data["giftCount"], data["totalValue"])
+                     for user, data in rank[:3])
+        key = (online, rows)
+        if key == self._top_key:
+            return self._top
+        layer = Image.new("RGBA", (lay.sidebar_w, max(1, lay.top)), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(layer)
+        shown = format(online, ",") if isinstance(online, int) else "—"
+        draw.text((12 * lay.scale, 6 * lay.scale), "在线观众：" + shown,
+                  font=_font(14 * lay.scale), fill="#e5e7eb")
+        draw.text((12 * lay.scale, 34 * lay.scale), "礼物贡献榜",
+                  font=_font(18 * lay.scale), fill="#ffffff")
+        if not rows:
+            draw.text((12 * lay.scale, 95 * lay.scale), "等待礼物",
+                      font=_font(14 * lay.scale), fill="#a1a1aa")
+        for i, (user, data) in enumerate(rank[:3]):
+            y = (65 + i * 43) * lay.scale
+            draw.text((12 * lay.scale, y), str(i + 1),
+                      font=_font(18 * lay.scale),
+                      fill=("#fb7185", "#fb923c", "#facc15")[i])
+            box = (int(34 * lay.scale), int(y + 3 * lay.scale))
+            avatar = (avatars or {}).get(user)
+            if avatar is not None:
+                layer.paste(avatar, box, avatar)     # 圆形头像（已带透明遮罩）
+            else:
+                draw.ellipse((box[0], box[1], box[0] + lay.avatar - 1,
+                              box[1] + lay.avatar - 1),
+                             fill=CHAT_COLORS[sum(map(ord, user)) % len(CHAT_COLORS)])
+                draw.text((box[0] + lay.avatar / 2, box[1] + lay.avatar / 2), user[:1],
+                          font=_font(15 * lay.scale), fill="#22232c", anchor="mm")
+            draw.text((74 * lay.scale, y), user, font=_font(15 * lay.scale), fill="#ffffff")
+            draw.text((74 * lay.scale, y + 20 * lay.scale),
+                      "%s 件 · %s 抖币" % (format(data["giftCount"], ","),
+                                         format(data["totalValue"], ",")),
+                      font=_font(11 * lay.scale), fill="#d4d4d8")
+        if self._top is not None:
+            self._top.close()
+        self._top, self._top_key = layer, key
+        return layer
+
+    def _chat_layer(self, blocks):
+        lay = self.lay
+        key = tuple(id(block) for block in blocks[-lay.rows:])
+        if key == self._chat_key:
+            return self._chat
+        layer = Image.new("RGBA", (lay.sidebar_w, max(1, lay.chat_h)), (0, 0, 0, 0))
+        bottom = lay.chat_h - 8 * lay.scale
+        for block in reversed(blocks[-lay.rows:]):
+            bottom -= block.height
+            if bottom < 0:
+                break
+            layer.paste(block.image, (int(12 * lay.scale), int(bottom)), block.image)
+            bottom -= 14 * lay.scale
+        if self._chat is not None:
+            self._chat.close()
+        self._chat, self._chat_key = layer, key
+        return layer
+
+    def draw(self, base_rgb, wall_ms, blocks, rank, online=None, avatars=None):
+        lay = self.lay
+        img = base_rgb
+        img.paste(self.static, (lay.sidebar_x, 0), self.static)
+        top = self._top_layer(online, rank, avatars)
+        img.paste(top, (lay.sidebar_x, 0), top)
+        chat = self._chat_layer(blocks)
+        if chat is not None:
+            img.paste(chat, (lay.sidebar_x, lay.top), chat)
+        clock = self._clock_layer(wall_ms)
+        if clock is not None:
+            img.paste(clock, (0, 0), clock)
+        return img
+
+    def close(self):
+        for layer in (self.static, self._top, self._chat, self._clock):
+            if layer is not None:
+                try:
+                    layer.close()
+                except Exception:
+                    pass
+        self._top = self._chat = self._clock = None
 
 
 def _pick_encoder(opt: RenderOptions) -> list[str]:
@@ -570,7 +741,7 @@ def _render(video, danmaku, out, *, start_ms: Optional[int] = None,
     if not os.path.isfile(video):
         raise DanmakuRenderError("视频不存在：%s" % video)
     events = load_events(danmaku, checkpoint=check)
-    if not events:
+    if not any(e["kind"] in ("chat", "gift") for e in events):
         raise DanmakuRenderError("弹幕包里没有可渲染的弹幕/礼物")
     info = _probe_video(video, cancel=lambda: (check() or False))
     total_ms = int(info["duration"] * 1000)
@@ -588,11 +759,16 @@ def _render(video, danmaku, out, *, start_ms: Optional[int] = None,
     if end_ms - start_ms < 1000:
         raise DanmakuRenderError("片段太短（%d ms），至少 1 秒" % (end_ms - start_ms))
 
-    # 预计算每条弹幕在视频里的出现时间
+    # 预计算每条弹幕在视频里的出现时间；房间人数消息单独整理成时间线
     prepared = []
+    stat_ts, stat_val = [], []
     for index, e in enumerate(events):
         if index % 256 == 0:
             check()
+        if e["kind"] == "stats":
+            stat_ts.append(e["ts"])
+            stat_val.append(e["online"])
+            continue
         at = _wall_to_video_ms(mapping, e["ts"], video)
         if at < start_ms - 2000:
             # 起点之前的礼物仍要进榜
@@ -606,13 +782,14 @@ def _render(video, danmaku, out, *, start_ms: Optional[int] = None,
     before = [p for p in prepared if p["before"]]
 
     lay = _Layout(opt)
-    static = _sidebar_overlay(lay, opt)
+    overlay = _Overlay(lay, opt)
     block_cache: dict[int, _ChatBlock] = {}
     sessions, rank = {}, {}
     for p in before:
         e = p["event"]
         if e["kind"] == "gift":
             _gift_ledger_add(sessions, rank, e, e["ts"] / 1000)
+    avatars = _rank_avatars(events, lay, check)
 
     fps = max(1, int(opt.fps))
     frames = max(1, int(round((end_ms - start_ms) / 1000 * fps)))
@@ -643,7 +820,7 @@ def _render(video, danmaku, out, *, start_ms: Optional[int] = None,
         encode += ["-c:a", "copy", "-shortest"]
     encode += ["-movflags", "+faststart", out]
 
-    dec = encp = None
+    dec = encp = decoder = None
     stopped = threading.Event()
     failure = []
     cleanup_ok = True
@@ -670,13 +847,18 @@ def _render(video, danmaku, out, *, start_ms: Optional[int] = None,
         watcher.start()
         dec = spawn_media_stream(decode, timeout=_MAX_RENDER_SECONDS)
         check()
+        # 解码 stdout 是未缓冲管道（bufsize=0）：直接 read(6MB) 每次只拿回 32KB，
+        # 1080p 一帧要 190 次唤醒（实测 9 帧/秒）。套一层 1MB 缓冲后读满一帧
+        # 只需一次调用，整条管线从 9 帧/秒提到 150+ 帧/秒。
+        decoder = io.BufferedReader(dec.stdout, buffer_size=_PIPE_BUFFER_BYTES)
+        check()
         encp = spawn_media_stream(encode, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                   timeout=_MAX_RENDER_SECONDS)
         for idx in range(frames):
             check()
             chunks, received = [], 0
             while received < frame_size:
-                part = dec.stdout.read(frame_size - received)
+                part = decoder.read(frame_size - received)
                 if not part:
                     break
                 chunks.append(part)
@@ -698,10 +880,12 @@ def _render(video, danmaku, out, *, start_ms: Optional[int] = None,
                 _cache_block(block_cache, key, e["nick"], e["body"], e["kind"] == "gift", lay)
             blocks = [block_cache[k] for k in sorted(block_cache)[-lay.rows * 3:]]
             wall_ms = _video_to_wall_ms(mapping, now_ms, video)
-            frame = _frame_with_overlay(
-                base, lay, opt, static, wall_ms, blocks,
+            frame = overlay.draw(
+                base, wall_ms, blocks,
                 sorted(rank.items(), key=lambda kv: (-kv[1]["totalValue"],
-                                                     -kv[1]["giftCount"], kv[0])))
+                                                     -kv[1]["giftCount"], kv[0])),
+                online=_online_at(stat_ts, stat_val, wall_ms),
+                avatars=avatars)
             try:
                 data = memoryview(frame.tobytes())
                 while data:
@@ -748,9 +932,16 @@ def _render(video, danmaku, out, *, start_ms: Optional[int] = None,
         if watcher.ident is not None:
             watcher.join(2)
             cleanup_ok = cleanup_ok and not watcher.is_alive()
-        static.close()
+        if decoder is not None:
+            try:
+                decoder.close()
+            except Exception:
+                cleanup_ok = False
+        overlay.close()
         for block in block_cache.values():
             block.image.close()
+        for thumb in avatars.values():
+            thumb.close()
     if failure:
         error = failure[0]
         if isinstance(error, DanmakuRenderError):
@@ -814,3 +1005,156 @@ def render(video, danmaku, out, *, start_ms: Optional[int] = None,
         raise
     except Exception:
         raise DanmakuRenderError("弹幕渲染失败，请检查文件与工具后重试") from None
+
+
+# ==================== 榜单头像预取（渲染前，只写本地缓存） ====================
+
+def prefetch_avatars(danmaku, *, cancel=None, limit=8, budget_seconds=20.0) -> dict:
+    """渲染前把榜单前几名头像抓到本地缓存；渲染阶段只读缓存、不联网。
+
+    失败、越界或超预算都只是少一张头像（回退首字圆形），不阻断渲染。
+    """
+    try:
+        events = load_events(danmaku, checkpoint=lambda: _is_cancelled(cancel))
+    except DanmakuRenderError:
+        return {}
+    totals, urls = {}, {}
+    for e in events:
+        if e["kind"] != "gift" or not e.get("avatar"):
+            continue
+        totals[e["nick"]] = totals.get(e["nick"], 0) + e["gift_price"] * e["gift_count"]
+        urls[e["nick"]] = e["avatar"]
+    if not urls:
+        return {}
+    ordered = []
+    for nick, _value in sorted(totals.items(), key=lambda kv: (-kv[1], kv[0])):
+        url = urls.get(nick)
+        if url and url not in ordered:
+            ordered.append(url)
+    from . import avatar_cache
+    try:
+        return avatar_cache.prepare(ordered, cancel=cancel, limit=max(0, int(limit)),
+                                    deadline=time.monotonic() + max(0.0, budget_seconds))
+    except Exception:
+        return {}
+
+
+# ==================== 文件夹自动匹配（选文件夹 → 视频 + 弹幕） ====================
+
+_VIDEO_EXTS = {".ts", ".flv", ".mp4"}
+_DANMAKU_EXTS = {".jsonl", ".json", ".zip"}
+_MAX_SCAN_ENTRIES = 4096
+_MAX_SCAN_DIRS = 256
+_DAY_RE = re.compile(r"(?<!\d)(?P<y>\d{4})-?(?P<mo>\d{2})-?(?P<d>\d{2})(?!\d)")
+_SEGMENT_SUFFIX_RE = re.compile(r"[_-]\d{3}$")
+_RENDER_SUFFIX_RE = re.compile(r"[_-](弹幕|弹幕版|render|danmaku)$")
+
+
+def _scan_files(root, depth=1):
+    """有界枚举目录（不跟随符号链接，最多 depth 层子目录）。"""
+    found, queue, entries = [], [(Path(root), 0)], 0
+    while queue and entries < _MAX_SCAN_ENTRIES:
+        current, level = queue.pop(0)
+        try:
+            with os.scandir(current) as listing:
+                for item in listing:
+                    entries += 1
+                    if entries > _MAX_SCAN_ENTRIES:
+                        break
+                    try:
+                        if item.is_symlink():
+                            continue
+                        if item.is_dir():
+                            if level < depth and len(queue) < _MAX_SCAN_DIRS:
+                                queue.append((Path(item.path), level + 1))
+                            continue
+                        if item.is_file():
+                            found.append(Path(item.path))
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return found
+
+
+def _clean_stem(name) -> str:
+    stem = Path(name).stem.lower()
+    stem = _RENDER_SUFFIX_RE.sub("", stem)
+    return _SEGMENT_SUFFIX_RE.sub("", stem)
+
+
+def _name_day(path) -> Optional[datetime]:
+    match = _DAY_RE.search(Path(path).stem)
+    if not match:
+        return None
+    try:
+        return datetime(int(match["y"]), int(match["mo"]), int(match["d"]))
+    except ValueError:
+        return None
+
+
+def _pair_rank(video: Path, danmaku: Path, video_start: Optional[datetime]):
+    """(等级, 偏差秒, 改动时间偏差, 名字)，越小越优先：
+    0 同名 → 1 同日实时记录（room_YYYYMMDD.jsonl）→ 2 带时刻的回放包 → 3 同日文件。
+    """
+    d_stem = _clean_stem(danmaku.name)
+    if _clean_stem(video.name) == d_stem:
+        return (0, 0.0, 0.0, d_stem)
+    if video_start is None:
+        return None
+    day = _name_day(danmaku)
+    stamp = TC.parse_start_time(danmaku)
+    try:
+        mtime = datetime.fromtimestamp(danmaku.stat().st_mtime)
+        mtime_delta = abs((mtime - video_start).total_seconds())
+    except OSError:
+        mtime, mtime_delta = None, float("inf")
+    if day is not None and stamp is None and day.date() == video_start.date():
+        return (1, abs((video_start - day).total_seconds()), mtime_delta, d_stem)
+    if stamp is not None and stamp.date() == video_start.date():
+        return (2, abs((video_start - stamp).total_seconds()), mtime_delta, d_stem)
+    if mtime is not None and mtime.date() == video_start.date():
+        return (3, abs((video_start - mtime).total_seconds()), mtime_delta, d_stem)
+    return None
+
+
+def match_folder(folder, *, extra_dirs=()) -> list[dict]:
+    """选一个文件夹 → 自动配对「录制视频 + 弹幕文件」（选文件夹即可用）。
+
+    候选目录 = 所选文件夹（含一层子目录）+ 额外的导出目录（默认调用方传入
+    「弹幕/实时记录」目录）。配不上弹幕的视频也返回，弹幕留空由用户手选。
+    """
+    root = _local_file(folder)
+    if not root.is_dir():
+        raise DanmakuRenderError("请选择一个文件夹")
+    files = _scan_files(root)
+    for extra in extra_dirs:
+        try:
+            files.extend(_scan_files(_local_file(extra)))
+        except (OSError, DanmakuRenderError):
+            continue
+    videos, danmaku = [], []
+    for path in files:
+        suffix = path.suffix.lower()
+        if suffix in _VIDEO_EXTS and not _RENDER_SUFFIX_RE.search(path.stem):
+            videos.append(path)
+        elif suffix in _DANMAKU_EXTS and path.name.lower() != "data.json":
+            danmaku.append(path)
+    videos = sorted(set(videos), key=lambda p: p.name.lower())
+    danmaku = sorted(set(danmaku), key=lambda p: p.name.lower())
+    pairs = []
+    for video in videos:
+        start = TC.parse_start_time(video)
+        best = None
+        for candidate in danmaku:
+            try:
+                key = _pair_rank(video, candidate, start)
+            except OSError:
+                key = None
+            if key is not None and (best is None or key < best[0]):
+                best = (key, candidate)
+        pairs.append({"video": str(video),
+                      "danmaku": str(best[1]) if best else "",
+                      "start_ms": int(start.timestamp() * 1000) if start else None,
+                      "label": video.name + ("  ←  " + best[1].name if best else "  ←  未匹配弹幕")})
+    return pairs
