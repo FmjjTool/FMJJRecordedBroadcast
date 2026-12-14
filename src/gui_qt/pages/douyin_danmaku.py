@@ -378,23 +378,28 @@ class DouyinDanmakuPage(BasePage):
 
     def _load_settings(self):
         try:
-            return self._backend().load_settings()
-        except Exception:
+            backend = self._backend()
+        except ImportError:
+            self.app.toast("弹幕组件加载失败，暂时无法读取设置", "error")
             return {}
-
-    def _save_settings(self):
         try:
-            self._backend().save_settings(self.settings)
-        except Exception:
-            pass
+            return backend.load_settings()
+        except (OSError, ValueError):
+            self.app.toast("弹幕配置无法读取，暂用默认设置，请检查文件是否重复或损坏", "error")
+            return dict(backend.DEFAULT_SETTINGS)
+
+    def _save_settings(self, settings=None):
+        try:
+            self._backend().save_settings(self.settings if settings is None else settings)
+        except (ImportError, OSError, ValueError):
+            self.app.toast("弹幕设置未保存，请检查配置是否重复、损坏或不可写", "error")
+            return False
+        return True
 
     def _save_filter(self, key, cb):
         """弹幕/事件过滤器勾选状态持久化（下次启动保持）。"""
         self.settings[key] = bool(cb.isChecked())
-        try:
-            self._backend().save_settings(self.settings)
-        except Exception:
-            pass
+        self._save_settings()
 
     def _default_room(self):
         """未填房间号时的默认房号（上次使用的，无效回退内置默认）。"""
@@ -1572,14 +1577,21 @@ class DouyinDanmakuPage(BasePage):
         v.addLayout(remark_row)
 
         def save():
-            self.settings["stats_interval"] = int(e_stats.text() or 1)
-            self.settings["poll_interval"] = max(15, int(e_poll.text() or 60))
-            self.settings.pop("monitor_interval", None)  # 开播监控已下线，清掉遗留键
-            self.settings.pop("room_list", None)  # 旧版遗留键，无消费者，保存时清掉
-            self.settings["keep_scroll"] = bool(sw_keep.isChecked())
-            self.settings["dark_mode"] = bool(sw_dark.isChecked())
-            self.settings["auto_save_danmaku"] = bool(sw_autosave.isChecked())
-            self._save_settings()
+            updated = dict(self.settings)
+            try:
+                updated["stats_interval"] = int(e_stats.text() or 1)
+                updated["poll_interval"] = max(15, int(e_poll.text() or 60))
+            except ValueError:
+                self.app.toast("采集间隔和轮询间隔请填写整数秒", "error")
+                return
+            updated.pop("monitor_interval", None)
+            updated.pop("room_list", None)
+            updated["keep_scroll"] = bool(sw_keep.isChecked())
+            updated["dark_mode"] = bool(sw_dark.isChecked())
+            updated["auto_save_danmaku"] = bool(sw_autosave.isChecked())
+            if not self._save_settings(updated):
+                return
+            self.settings = updated
             # 备注信息存全局 config（独立于弹幕姬设置），保存后立即刷新主播信息卡
             remark = remark_edit.toPlainText().strip()
             if remark:

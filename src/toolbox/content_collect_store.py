@@ -1,32 +1,31 @@
 """定时内容采集的唯一配置写入方与本地目录读取设施（L5）。
 
-primary: config/content_collect.json，schema_version=1，只存显式订阅 ID 和参数；
+primary: config/tasks/content_collect.json，schema_version=1，只存显式订阅 ID 和参数；
+旧版 config/content_collect.json 若仍存在则继续原位读写；新旧同组文件并存时拒绝选择。
 readers: content_collect / task_center。按 kind + 规范 ID 去重，不迁移旧配置，
 不读取或写入任何登录存储；删除计划不会删除订阅或采集历史。
-本模块原子更新配置，进程/线程锁保护更新与每类任务防重入。
-config/content_collect_*.log 为派生运行日志，每文件最多 1 MiB，满后拒绝新增；
-既有日志及旧轮转副本保留，不为日志创建目录或改写历史。
+本模块原子更新配置，同目录进程/线程锁保护更新与每类任务防重入。
+logs/tasks/content_collect_*.log 为派生运行日志，每卷最多 1 MiB，满后写入新卷。
+既有日志及旧轮转副本保留，不改写历史。
 超话库与指数快照仅读元数据，历史仍由各自原有存储负责。
 """
 
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
-import threading
-import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
-from toolbox.durable_io import atomic_write_json
+from toolbox.config_layout import (ConfigLayoutConflict, check_json_size, config_group_dir,
+                                   file_version, read_config_object)
+from toolbox.durable_io import atomic_write_json, exclusive_file_lock
 from toolbox.output_privacy import json_bytes
 from toolbox.task_file_log import append_line, clean_message
 
 KINDS = ("chaohua", "douyin_index")
 SCHEMA_VERSION = 1
-_LOCKS_GUARD = threading.Lock()
-_LOCKS: dict[str, threading.Lock] = {}
+MAX_FILE_BYTES = 1024 * 1024
 
 
 class SettingsError(ValueError):
@@ -38,23 +37,24 @@ class LockBusy(SettingsError):
 
 
 def _config_dir() -> Path:
-    from toolbox.config_manager import get_config_dir
-    return get_config_dir()
+    from toolbox.config_manager import get_config_dir_readonly
+    return get_config_dir_readonly()
 
 
 def settings_path() -> Path:
-    return _config_dir() / "content_collect.json"
+    return config_group_dir(_config_dir(), "tasks") / "content_collect.json"
 
 
 def load() -> dict:
     """缺文件返回空配置；损坏/未知版本明确报错，绝不自动覆盖。"""
-    path = settings_path()
-    if not path.exists():
-        return {"schema_version": SCHEMA_VERSION, "collectors": {}}
+    return _load(settings_path())
+
+
+def _load(path: Path) -> dict:
     try:
-        if path.stat().st_size > 1024 * 1024:
-            raise SettingsError("采集订阅设置过大，未作修改")
-        data = json.loads(path.read_text(encoding="utf-8-sig"))
+        data = read_config_object(path, MAX_FILE_BYTES)
+        if data is None:
+            return {"schema_version": SCHEMA_VERSION, "collectors": {}}
         if (not isinstance(data, dict)
                 or type(data.get("schema_version")) is not int
                 or data["schema_version"] != SCHEMA_VERSION
@@ -75,66 +75,43 @@ def exclusive_lock(name: str, *, wait: float = 0):
     if name not in ("settings", "log-chaohua", "log-douyin_index",
                     "run-chaohua", "run-douyin_index"):
         raise ValueError("未知的采集操作")
-    with _LOCKS_GUARD:
-        thread_lock = _LOCKS.setdefault(name, threading.Lock())
-    if not thread_lock.acquire(timeout=max(0, wait)):
-        raise LockBusy("另一项采集操作正在进行，请稍后再试")
-    handle = None
-    locked = False
-    try:
+    with ExitStack() as stack:
         try:
-            handle = open(_config_dir() / ("content_collect_" + name + ".lock"), "a+b")
-            if os.fstat(handle.fileno()).st_size == 0:
-                handle.write(b"0")
-                handle.flush()
-            deadline = time.monotonic() + max(0, wait)
-            while True:
-                try:
-                    handle.seek(0)
-                    if os.name == "nt":
-                        import msvcrt
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    locked = True
-                    break
-                except OSError as exc:
-                    if time.monotonic() >= deadline:
-                        raise LockBusy("另一项采集操作正在进行，请稍后再试") from exc
-                    time.sleep(min(0.05, max(0, deadline - time.monotonic())))
-        except LockBusy:
-            raise
+            root = _config_dir()
+            folder = config_group_dir(root, "tasks")
+            folder.mkdir(parents=True, exist_ok=True)
+            if config_group_dir(root, "tasks") != folder:
+                raise SettingsError("采集配置位置发生变化，已停止写入")
+            lock = folder / ("content_collect_" + name + ".lock")
+            stack.enter_context(exclusive_file_lock(lock, timeout=wait))
+            if config_group_dir(root, "tasks") != folder:
+                raise SettingsError("采集配置位置发生变化，已停止写入")
+        except ConfigLayoutConflict as exc:
+            raise SettingsError("新旧目录均有采集配置，请先核对内容") from exc
+        except TimeoutError as exc:
+            raise LockBusy("另一项采集操作正在进行，请稍后再试") from exc
         except OSError as exc:
             raise SettingsError("采集操作锁无法建立，请检查写入权限") from exc
-        yield
-    finally:
-        if handle is not None:
-            if locked:
-                try:
-                    handle.seek(0)
-                    if os.name == "nt":
-                        import msvcrt
-                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-                except OSError:
-                    pass
-            handle.close()
-        thread_lock.release()
+        yield root, folder
 
 
 def save(kind: str, values: dict) -> None:
-    if kind not in KINDS:
-        raise ValueError("未知的内容采集任务")
-    with exclusive_lock("settings", wait=5):
-        data = load()
-        data["collectors"][kind] = values
+    if kind not in KINDS or not isinstance(values, dict):
+        raise ValueError("未知的内容采集任务或参数格式错误")
+    with exclusive_lock("settings", wait=5) as (root, folder):
+        path = folder / "content_collect.json"
         try:
-            atomic_write_json(settings_path(), data)
-        except OSError as exc:
-            raise SettingsError("采集订阅设置无法保存，请检查写入权限") from exc
+            version = file_version(path)
+            data = _load(path)
+            data["collectors"][kind] = values
+            check_json_size(data, MAX_FILE_BYTES)
+            if config_group_dir(root, "tasks") != folder or file_version(path) != version:
+                raise SettingsError("采集配置在保存期间发生变化，已停止写入")
+            atomic_write_json(path, data)
+        except SettingsError:
+            raise
+        except (OSError, ValueError) as exc:
+            raise SettingsError("采集订阅设置无法保存，原文件已保留") from exc
 
 
 def clean_log_message(message) -> str:
@@ -143,7 +120,7 @@ def clean_log_message(message) -> str:
 
 
 def log(kind: str, message: str) -> None:
-    """过滤后有界追加；满、忙或保护不可用时保留旧日志与采集结果。"""
+    """过滤后有界追加。日志忙或保护不可用时保留旧日志与采集结果。"""
     if type(kind) is not str or kind not in KINDS:
         return
     try:

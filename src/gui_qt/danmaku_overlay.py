@@ -1,6 +1,5 @@
 """透明录屏画布：直播时钟、礼物榜、弹幕和可编辑备注。"""
 import html
-import json
 import math
 import time
 from collections import deque
@@ -9,8 +8,7 @@ from PySide6.QtCore import Qt, QTimer, QRectF
 from PySide6.QtGui import QColor, QFont, QPainter, QTextDocument, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QWidget, QDialog, QFormLayout, QSpinBox, QSlider,
     QPlainTextEdit, QDialogButtonBox, QLabel, QMenu, QMessageBox)
-from toolbox.config_manager import get_config_dir
-from toolbox.durable_io import atomic_write_json
+from toolbox import danmaku_settings
 from gui_qt.gui_text import strip_inline_emoji
 
 BEIJING = timezone(timedelta(hours=8))
@@ -121,7 +119,7 @@ class DanmakuOverlay(QWidget):
         self.resize(1280, 720)
         self.options = dict(OPTIONS)
         try:
-            saved = json.loads((get_config_dir() / "danmaku_overlay.json").read_text(encoding="utf-8"))
+            saved = danmaku_settings.load_overlay()
             if isinstance(saved, dict):
                 self.options.update({k: saved[k] for k in OPTIONS if k in saved})
         except (OSError, ValueError):
@@ -297,9 +295,9 @@ class DanmakuOverlay(QWidget):
         if dialog.exec() == QDialog.Accepted:
             options = dict(font_size=size.value(), rows=rows.value(), background_alpha=alpha.value(), footer=footer.toPlainText()[:600])
             try:
-                atomic_write_json(get_config_dir() / "danmaku_overlay.json", options)
-            except OSError:
-                QMessageBox.warning(self, "未保存", "画布设置保存失败，请检查目录权限")
+                danmaku_settings.save_overlay(options)
+            except (OSError, ValueError):
+                QMessageBox.warning(self, "未保存", "画布设置未保存，请检查配置是否重复、损坏或不可写")
                 return
             self.options = options
             self._configure_canvas()

@@ -24,6 +24,7 @@ import hashlib
 
 import httpx
 
+from toolbox import live_config_store
 from toolbox.browser import launch as pw_launch
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
@@ -134,7 +135,7 @@ def _query_enter(info, c, web_rid, cookie_str, cache, cache_key, *,
                 "anchor": info.get("anchor", ""),
                 "title": info.get("title", ""),
             }
-            _save_room_cache(cache)
+            _save_room_cache({cache_key: cache[cache_key]})
         info.pop("error", None)
         return True
     # enter 业务失败（HTTP 200 但无房间数据）：房间不存在 / 内容不可查看（下播清除、
@@ -478,7 +479,7 @@ def _recording_room_info(room_num, login_cookie, cache):
     if info.get("roomId") and not info.get("_biz_error"):
         cache[room_num] = {"roomId": info["roomId"], "anchor": info.get("anchor", ""),
                            "title": info.get("title", "")}
-        _save_room_cache(cache)
+        _save_room_cache({room_num: cache[room_num]})
     elif not info.get("error"):
         info["error"] = "未获取到抖音房间信息，请稍后重试"
     info.pop("_empty_body", None)
@@ -510,7 +511,7 @@ def fetch_room_info(room_num, login=True, *, best_quality=False):
             cache[room_num] = {"roomId": by_id["roomId"],
                                "anchor": by_id.get("anchor", ""),
                                "title": by_id.get("title", "")}
-            _save_room_cache(cache)
+            _save_room_cache({room_num: cache[room_num]})
             return info
         info["error"] = "房间不存在或已结束（19 位房间 ID 读取失败）"
         return info
@@ -568,7 +569,7 @@ def fetch_room_info(room_num, login=True, *, best_quality=False):
                         cache[room_num] = {"roomId": page["roomId"],
                                            "anchor": page.get("anchor", ""),
                                            "title": page.get("title", "")}
-                        _save_room_cache(cache)
+                        _save_room_cache({room_num: cache[room_num]})
                         info.pop("error", None)
     except Exception as e:
         info["error"] = str(e)
@@ -590,34 +591,12 @@ def fetch_room_info(room_num, login=True, *, best_quality=False):
     return info
 
 
-def _room_cache_path():
-    try:
-        from toolbox.config_manager import get_config_dir
-        return get_config_dir() / "douyin_live_rooms.json"
-    except Exception:
-        from pathlib import Path
-        return Path(__file__).resolve().parent.parent.parent / "config" / "douyin_live_rooms.json"
-
-
 def _load_room_cache():
-    try:
-        import json
-        p = _room_cache_path()
-        if p.exists():
-            return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
-        pass
-    return {}
+    return live_config_store.load_rooms("douyin")
 
 
-def _save_room_cache(cache):
-    try:
-        import json
-        p = _room_cache_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(cache, indent=2, ensure_ascii=False), encoding="utf-8")
-    except Exception:
-        pass
+def _save_room_cache(entries):
+    return live_config_store.update_rooms("douyin", entries)
 
 
 def _pick(d, *keys):
@@ -649,34 +628,13 @@ DEFAULT_SETTINGS = {
 }
 
 
-def _settings_path():
-    try:
-        from toolbox.config_manager import get_config_dir
-        return get_config_dir() / "douyin_live.json"
-    except Exception:
-        from pathlib import Path
-        return Path(__file__).resolve().parent.parent.parent / "config" / "douyin_live.json"
-
-
 def load_settings():
-    p = _settings_path()
-    if p.exists():
-        try:
-            import json
-            data = json.loads(p.read_text(encoding="utf-8"))
-            # 一次性迁移：旧版本默认值变更（保存统计 False→True）。
-            # 老文件里的 save_stats=False 是旧默认值而非用户选择，丢弃让新默认生效；
-            # 迁移后写入 _cfg_v1 标记，用户之后的手动开关正常持久化。
-            if not data.get("_cfg_v1"):
-                data.pop("save_stats", None)
-                data["_cfg_v1"] = True
-            data.pop("room_list", None)  # 旧版遗留键（无消费者），加载时清掉
-            return {**DEFAULT_SETTINGS, **data}
-        except Exception:
-            pass
-    d = dict(DEFAULT_SETTINGS)
-    d["_cfg_v1"] = True
-    return d
+    data = live_config_store.load_settings("douyin")
+    # 保留旧版默认值变更规则。标记写入后尊重用户手动设置的保存统计开关。
+    if not data.get("_cfg_v1"):
+        data.pop("save_stats", None)
+        data["_cfg_v1"] = True
+    return {**DEFAULT_SETTINGS, **data}
 
 
 def _login_state_path():
@@ -833,13 +791,7 @@ def _parse_cookie_str(cookie_str, domain):
 
 
 def save_settings(s):
-    try:
-        import json
-        p = _settings_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(s, indent=2, ensure_ascii=False), encoding="utf-8")
-    except Exception:
-        pass
+    live_config_store.save_settings("douyin", s)
 
 
 def check_live_status(room_num):

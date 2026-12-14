@@ -10,7 +10,7 @@
               抖音号同样能被 room/enter 认，录制不受影响
   · 微博 / 小红书 / 网易云  主页链接没有固定房间号，只有链接本身就是直播链接时才能解析
 
-结果缓存到 config/live_rooms.json：{account_id: {platform, url, room, note, ts}}。
+账号解析结果按账号 ID 缓存到 config/cache/live_rooms.json 的 accounts 分区。
 空结果也写缓存，默认 6 小时内不重复开浏览器（抖音未开播时不会反复重试）；
 点「刷新」会强制重试。
 
@@ -22,24 +22,22 @@ from __future__ import annotations
 
 import json
 import re
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
+from toolbox import live_config_store
+
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
 
-CACHE_NAME = "live_rooms.json"
 # 没解析出房间号的结果多久后允许再试（抖音未开播时拿不到，开播后要能补上）
 EMPTY_TTL = 6 * 3600
 # 抖音改走离线解析（两个 httpx 请求），失败不必压 6 小时，10 分钟后即可重试
 DOUYIN_EMPTY_TTL = 10 * 60
 # 解析算法版本：升级后旧缓存（可能是抖音号/空结果）会自动重解析一次
 CACHE_VERSION = 2
-
-_LOCK = threading.Lock()
 
 
 def _platform(value: str) -> str:
@@ -457,17 +455,8 @@ def resolve_many(items, allow_browser=True):
 
 # ==================== 缓存 ====================
 
-def _cache_path():
-    from toolbox.config_manager import get_config_dir
-    return get_config_dir() / CACHE_NAME
-
-
 def load_cache() -> dict:
-    try:
-        data = json.loads(_cache_path().read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    return live_config_store.load_rooms("accounts")
 
 
 def cached_room(account_id, url="") -> str:
@@ -517,20 +506,11 @@ def remember(account_id, platform, url, room, note=""):
     """记录解析结果（空结果也记录，用于重试节流）。"""
     if not account_id:
         return
-    with _LOCK:
-        data = load_cache()
-        data[account_id] = {
-            "platform": _platform(platform),
-            "url": url or "",
-            "room": str(room or ""),
-            "note": note or "",
-            "ts": time.time(),
-            "v": CACHE_VERSION,
-        }
-        try:
-            path = _cache_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
-                            encoding="utf-8")
-        except Exception:
-            pass
+    return live_config_store.update_rooms("accounts", {str(account_id): {
+        "platform": _platform(platform),
+        "url": url or "",
+        "room": str(room or ""),
+        "note": note or "",
+        "ts": time.time(),
+        "v": CACHE_VERSION,
+    }})

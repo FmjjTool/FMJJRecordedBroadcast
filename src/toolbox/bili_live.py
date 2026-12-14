@@ -21,6 +21,7 @@ from datetime import datetime
 
 import httpx
 
+from toolbox import live_config_store
 from toolbox.browser import launch as pw_launch
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -189,33 +190,12 @@ DEFAULT_SETTINGS = {
 }
 
 
-def _settings_path():
-    try:
-        from toolbox.config_manager import get_config_dir
-        return get_config_dir() / "bili_live.json"
-    except Exception:
-        from pathlib import Path
-        return Path(__file__).resolve().parent.parent.parent / "config" / "bili_live.json"
-
-
 def load_settings():
-    p = _settings_path()
-    if p.exists():
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-            return {**DEFAULT_SETTINGS, **data}
-        except Exception:
-            pass
-    return dict(DEFAULT_SETTINGS)
+    return {**DEFAULT_SETTINGS, **live_config_store.load_settings("bili")}
 
 
 def save_settings(s):
-    try:
-        p = _settings_path()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(s, indent=2, ensure_ascii=False), encoding="utf-8")
-    except Exception:
-        pass
+    live_config_store.save_settings("bili", s)
 
 
 def _danmaku_dir():

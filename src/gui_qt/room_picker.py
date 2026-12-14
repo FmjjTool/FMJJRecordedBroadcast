@@ -5,9 +5,9 @@
 
 读取来源（都是本机已有数据，不联网也能列出来）：
   1. 直播录制列表 —— config/live_record.json 里两个平台的 anchors（房间号 + 名称）
-  2. 抖音房间缓存 —— config/douyin_live_rooms.json（连过的房间 + 主播/标题）
+  2. 抖音房间缓存 —— config/cache/live_rooms.json 的 douyin 分区（连过的房间 + 主播/标题）
   3. 账号获取 —— config/accounts.txt（支持直播间链接、B站空间、抖音主页）
-  4. 最近连接 —— config/douyin_live.json / bili_live.json 的 last_room
+  4. 最近连接 —— config/live/danmaku.json 中各平台的 last_room
 
 需要联网的两种解析：
   · B站空间链接（space.bilibili.com/UID）→ 直播间号：游客接口 getRoomInfoOld
@@ -17,7 +17,6 @@
 
 from __future__ import annotations
 
-import json
 import threading
 
 from PySide6.QtCore import QObject, Qt, Signal
@@ -28,6 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from gui_qt import table_sort
+from toolbox import danmaku_settings
 
 # 解析逻辑放在 toolbox/live_room_resolver（账号配置页也要用），这里沿用旧名字
 from toolbox.live_room_resolver import (  # noqa: F401
@@ -57,23 +57,14 @@ class RoomEntry:
         return bool(self.room)
 
 
-def _config_dir():
-    from pathlib import Path
-    try:
-        from toolbox.config_manager import get_config_dir
-        return get_config_dir()
-    except Exception:
-        return Path(__file__).resolve().parent.parent.parent / "config"
-
-
 def load_local_entries():
     """汇总本机所有可用的直播间来源（去重，直播录制列表优先）。"""
     out = []
-    cfg = _config_dir()
 
     # 1) 直播录制列表
     try:
-        st = json.loads((cfg / "live_record.json").read_text(encoding="utf-8"))
+        from toolbox.live_record import load_state
+        st = load_state()
         for plat, d in (st.get("platforms") or {}).items():
             for a in (d.get("anchors") or []):
                 room = str(a.get("room") or "")
@@ -84,14 +75,9 @@ def load_local_entries():
         pass
 
     # 2) 抖音房间缓存（连过的房间）
-    try:
-        cache = json.loads((cfg / "douyin_live_rooms.json").read_text(encoding="utf-8"))
-        for rid, d in (cache or {}).items():
-            d = d or {}
-            out.append(RoomEntry("抖音缓存", "douyin", d.get("anchor") or "",
-                                 str(rid), d.get("title") or ""))
-    except Exception:
-        pass
+    for rid, d in danmaku_settings.douyin_rooms().items():
+        out.append(RoomEntry("抖音缓存", "douyin", d.get("anchor") or "",
+                             str(rid), d.get("title") or ""))
 
     # 3) 账号获取（accounts.txt）
     try:
@@ -107,14 +93,13 @@ def load_local_entries():
         pass
 
     # 4) 最近连接
-    for fname, plat in (("douyin_live.json", "douyin"), ("bili_live.json", "bili")):
+    for plat in ("douyin", "bili"):
         try:
-            s = json.loads((cfg / fname).read_text(encoding="utf-8"))
-            room = str(s.get("last_room") or "")
-            if room:
-                out.append(RoomEntry("最近连接", plat, "", room, ""))
-        except Exception:
-            pass
+            room = danmaku_settings.recent_room(plat)
+        except (OSError, ValueError):
+            continue
+        if room:
+            out.append(RoomEntry("最近连接", plat, "", room, ""))
 
     # 去重：同平台同房间只留第一条（来源顺序即优先级）
     seen = set()
