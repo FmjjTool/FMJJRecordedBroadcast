@@ -64,24 +64,18 @@ class AudioPage(BasePage):
         layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(12)
 
-        # 控制栏
-        ctrl_row = QHBoxLayout()
-        self.scan_btn = QPushButton("扫描视频/音频")
-        self.scan_btn.clicked.connect(self._scan)
-        ctrl_row.addWidget(self.scan_btn)
-
-        # 进度条与扫描入口并排，减少顶部控制区占用的垂直空间。
+        # 进度条单独占满顶部整行，减少顶部控制区占用的垂直空间。
+        progress_row = QHBoxLayout()
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(0)
-        ctrl_row.addWidget(self.progress, 1)
+        progress_row.addWidget(self.progress, 1)
 
-        self.count_label = QLabel("")
-        ctrl_row.addWidget(self.count_label)
-        ctrl_row.addStretch(1)
-
-        # 操作按钮
+        # 操作按钮：扫描入口放在最前，其次开始提取 / 停止，删除与计数靠右
         btn_row = QHBoxLayout()
+        self.scan_btn = QPushButton("扫描视频/音频")
+        self.scan_btn.clicked.connect(self._scan)
+        btn_row.addWidget(self.scan_btn)
         self.start_btn = QPushButton("开始提取")
         self.start_btn.setProperty("variant", "primary")
         self.start_btn.clicked.connect(self._start)
@@ -93,6 +87,8 @@ class AudioPage(BasePage):
         self.stop_btn.setEnabled(False)
         btn_row.addWidget(self.stop_btn)
         btn_row.addStretch(1)
+        self.count_label = QLabel("")
+        btn_row.addWidget(self.count_label)
         del_btn = QPushButton("删除日期内音频")
         del_btn.setProperty("variant", "danger")
         del_btn.clicked.connect(self._delete_date_audio)
@@ -170,7 +166,7 @@ class AudioPage(BasePage):
         asr_options.addWidget(self.delete_audio_check)
 
         run_card = self._section("提取与字幕", "music")
-        run_card.content_layout.addLayout(ctrl_row)
+        run_card.content_layout.addLayout(progress_row)
         run_card.content_layout.addLayout(btn_row)
         run_card.content_layout.addLayout(asr_options)
         layout.addWidget(run_card)
