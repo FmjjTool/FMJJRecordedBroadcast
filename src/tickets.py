@@ -1004,10 +1004,12 @@ def detect_ticket_platform(url: str) -> tuple:
                 return ''
             return values[0]
         host = part.hostname
-        if host in {'damai.cn', 'm.damai.cn', 'www.damai.cn'}:
+        if host in {'damai.cn', 'm.damai.cn', 'www.damai.cn', 'detail.damai.cn'}:
             if part.path == '/shows/artist.html' and one('artistId'):
                 return 'damai_artist', one('artistId')
-            if part.path == '/damai/detail/item.html':
+            # 演出详情页路径迭代过：/damai/detail/item.html、/shows/item.html
+            # 以及分享短链都落在同一个 itemId/projectId 上。
+            if part.path.endswith('/item.html'):
                 value = one('itemId') or one('projectId')
                 if value: return 'damai_item', value
         if host in {'showstart.com', 'www.showstart.com'}:
@@ -1276,7 +1278,7 @@ def _damai_browser_search(keyword: str, log=None) -> tuple:
             raise RuntimeError("大麦连接失败（可能触发风控限流，请稍后再试）")
         raise
     if blocked and not hits and not artists:
-        raise RuntimeError("大麦搜索暂时受限（风控），本次已跳过")
+        raise RuntimeError("大麦搜索被平台限流，请在浏览器搜索后粘贴演出链接（或稍后重试）")
     return hits, artists
 
 
@@ -1374,7 +1376,7 @@ def _showstart_api_search(keyword: str, pages: int = 1, log=None) -> tuple:
                         return r.data || {};
                     }""", {"body": body, "ms": 8000})
                 if not isinstance(data, dict) or str(data.get("state")) != "1":
-                    raise RuntimeError("秀动搜索响应未确认，请稍后重试")
+                    raise RuntimeError("秀动搜索需浏览器验证，请稍后重试或粘贴演出链接")
                 res = data.get("result") or {}
                 total = int(res.get("totalCount") or 0)
                 pg_events = _showstart_events_from_api(res.get("result") or [])
@@ -1478,7 +1480,7 @@ def _showstart_search_artist(keyword: str, log=None) -> tuple:
                     return r.data || {};
                 }""", {"kw": keyword, "ms": 8000})
             if not isinstance(data, dict) or str(data.get("state")) != "1":
-                raise RuntimeError("秀动艺人搜索响应未确认，请稍后重试")
+                raise RuntimeError("秀动搜索需浏览器验证，请稍后重试或粘贴演出链接")
         finally:
             browser.close()
     return _showstart_artist_from_response(data, keyword, log=log)

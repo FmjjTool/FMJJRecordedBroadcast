@@ -302,6 +302,8 @@ class TicketsPage(BasePage):
             # 留空直接回车 → 默认关键词
             self.url_entry.setText(self.DEFAULT_KEYWORD)
             url = self.DEFAULT_KEYWORD
+        # 长链接在单行框里只显示尾部，悬停可确认完整内容（避免误以为被截断）。
+        self.url_entry.setToolTip(url)
         scope = self.scope_sel.currentData() or "all"
         self._cancel_event.clear()
         self._set_busy(True)
