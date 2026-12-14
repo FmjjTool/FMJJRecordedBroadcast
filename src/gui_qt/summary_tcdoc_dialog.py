@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QHBoxLayout, QLabel, QLineEdit,
@@ -11,6 +13,8 @@ from shiboken6 import isValid
 
 from gui_qt.common import run_bg
 from toolbox.livestream_summary import tcdoc
+
+log = logging.getLogger(__name__)
 
 
 class SummaryTcdocDialog(QDialog):
@@ -92,6 +96,7 @@ class SummaryTcdocDialog(QDialog):
         self.apply_btn = buttons.addButton("确认写入…", QDialogButtonBox.ApplyRole)
         self.apply_btn.setProperty("variant", "primary")
         self.apply_btn.setAutoDefault(False)
+        self.apply_btn.setToolTip("先在「直播记录」下拉中选择一场，再确认写入")
         self.apply_btn.setEnabled(False)
         self.apply_btn.clicked.connect(self._apply)
         layout.addWidget(buttons)
@@ -109,7 +114,8 @@ class SummaryTcdocDialog(QDialog):
         row = self._selected()
         self.old_view.setPlainText(str(row.get("old_value") or "") if row else "")
         self.record_combo.setToolTip(str(row.get("label") or "") if row else "")
-        self.apply_btn.setEnabled(bool(row and self._preview and not self._busy))
+        # 有预览即可点：未选行时由 _apply 明确提示，避免点灰按钮毫无反馈。
+        self.apply_btn.setEnabled(bool(self._preview and not self._busy))
 
     def _set_busy(self, value: bool):
         self._busy = value
@@ -140,6 +146,7 @@ class SummaryTcdocDialog(QDialog):
             self._set_busy(False)
             self._show_receipt()
             if error:
+                log.warning("摘要转发：读取直播记录失败 error=%s", error)
                 self.status_label.setText(f"读取直播记录失败：{error}。可重新读取场次")
                 return
             self._preview = result
@@ -150,6 +157,7 @@ class SummaryTcdocDialog(QDialog):
             self.record_combo.setEditText("")
             self.record_combo.blockSignals(False)
             count = len(result.get("rows") or [])
+            log.info("摘要转发：读取 %d 场候选", count)
             if not count:
                 message = "没有匹配的直播记录，请调整查找条件后重新读取"
             else:
@@ -161,8 +169,17 @@ class SummaryTcdocDialog(QDialog):
         run_bg(lambda: tcdoc.prepare(self._text, self._source_name, query), done, owner=self.parent())
 
     def _apply(self):
+        if self._busy:
+            return
         row = self._selected()
-        if self._busy or not row or not self._preview:
+        if not self._preview:
+            self.status_label.setText("请先点「读取场次」读取云端记录，再选择一场写入")
+            log.info("摘要转发：没有可用预览，已提示重新读取")
+            return
+        if not row:
+            self.status_label.setText("请先在「直播记录」下拉中选择一场，再点「确认写入…」")
+            self.record_combo.setFocus()
+            log.info("摘要转发：未选择直播记录，已提示选行")
             return
         question = QMessageBox(self)
         question.setWindowTitle("写入直播摘要")
@@ -183,6 +200,7 @@ class SummaryTcdocDialog(QDialog):
         self._writing = True
         self._set_busy(True)
         self.status_label.setText("正在写入 AI 摘要并读回核对…")
+        log.info("摘要转发：已确认写入 record_id=%s", record_id)
 
         def done(result, error):
             if not isValid(self):
@@ -190,10 +208,14 @@ class SummaryTcdocDialog(QDialog):
             self._set_busy(False)
             self._show_receipt()
             if error:
+                log.warning("摘要转发：写入失败 record_id=%s error=%s", record_id, error)
                 self.status_label.setText(f"写入直播摘要未完成：{error}")
                 return
+            verified = bool(result.get("verified"))
+            log.info("摘要转发：写入结果 record_id=%s verified=%s updated=%s",
+                     record_id, verified, result.get("updated"))
             self.status_label.setText(str(result.get("summary") or "已完成读回核对"))
-            if result.get("verified"):
+            if verified:
                 self.old_view.setPlainText(self._text)
                 self.app.toast("直播记录 AI 摘要已写入并读回一致", "success")
 

@@ -1,6 +1,7 @@
 """直播总结历史与续聊的桌面表现层；业务访问统一交给 L3。"""
 from __future__ import annotations
 
+import logging
 import math
 import threading
 from collections.abc import Callable
@@ -19,6 +20,8 @@ from gui_qt.common import post_to_main, run_bg
 from gui_qt.navigation import line_icon
 from toolbox.livestream_summary import conversations
 from toolbox.livestream_summary.client import CancelledError
+
+log = logging.getLogger(__name__)
 
 
 class SummaryConversationPanel(QWidget):
@@ -338,7 +341,11 @@ class SummaryConversationPanel(QWidget):
         text = str(data.get("summary") or "")
         if (not text.strip() or self._sending or self._reading
                 or self._listing or self._external_busy):
+            log.info("历史会话转发：条件不满足，未发起（总结=%s 发送=%s 读取=%s 列表=%s 外部忙=%s）",
+                     bool(text.strip()), self._sending, self._reading,
+                     self._listing, self._external_busy)
             return
+        log.info("历史会话转发：请求转发会话 %s", self._selected_id)
         self.transferRequested.emit(
             text, str(data.get("source_name") or data.get("title") or ""))
 
