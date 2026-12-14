@@ -298,28 +298,25 @@ def load_catalog(root, config, export, convert):
         ]),
     ]
 
-    def listing_count(folder, key):
-        payload = read_json(export / folder / "_latest.json", dict, {})
+    def listing_count(category, key):
+        payload = read_json(sub(category) / "_latest.json", dict, {})
         values = payload.get(key, [])
         if not isinstance(values, list):
             raise CatalogError("清单格式不支持")
         return len(values)
 
-    def fixed_manifest_count(folder, predicate):
-        return sum(1 for p in _files(export / folder, depth=1) if predicate(p))
-
-    def shopping_manifest_count(folder, predicate, depth=2):
+    def shopping_manifest_count(category, predicate, depth=2):
         # New 资料 sidecars and legacy root sidecars belong to the same item.
         return len({p.parent.parent if p.parent.name == "资料" else p.parent
-                    for p in _files(export / folder, depth=depth) if predicate(p)})
+                    for p in files(category, depth) if predicate(p)})
 
     sections.append(_section("commerce", "商品与演出", "最近解析清单与单项归档分别统计，不合并为总量", [
-        _metric("taobao_products", "最近淘宝商品", lambda: listing_count("淘宝商品", "products"), "件"),
-        _metric("douyin_products", "抖音商品归档", lambda: shopping_manifest_count("抖音商品", lambda p: p.name.startswith("商品信息_") and p.suffix == ".json"), "件"),
-        _metric("bili_shops", "B站小店归档", lambda: shopping_manifest_count("B站小店", lambda p: p.name == "小店信息.json", 3), "家"),
-        _metric("xianyu_products", "闲鱼商品归档", lambda: shopping_manifest_count("闲鱼商品", lambda p: p.name == "item.json"), "件"),
-        _metric("ticket_events", "最近演出清单", lambda: listing_count("票务演出", "events"), "场"),
-        _metric("ticket_archives", "演出资料归档", lambda: fixed_manifest_count("票务演出", lambda p: p.name == "event.json"), "场"),
+        _metric("taobao_products", "最近淘宝商品", lambda: listing_count("taobao_shop", "products"), "件"),
+        _metric("douyin_products", "抖音商品归档", lambda: shopping_manifest_count("douyin_shop", lambda p: p.name.startswith("商品信息_") and p.suffix == ".json"), "件"),
+        _metric("bili_shops", "B站小店归档", lambda: shopping_manifest_count("bili_shop", lambda p: p.name == "小店信息.json", 3), "家"),
+        _metric("xianyu_products", "闲鱼商品归档", lambda: shopping_manifest_count("xianyu_shop", lambda p: p.name == "item.json"), "件"),
+        _metric("ticket_events", "最近演出清单", lambda: listing_count("tickets", "events"), "场"),
+        _metric("ticket_archives", "演出资料归档", lambda: manifest_count("tickets", lambda p: p.name == "event.json", 1), "场"),
     ]))
     sections.append(_section("archive", "历史与任务成果", "主库和派生归档独立展示；此处不发起任何任务", [
         db_metric("collected_rows", "采集主库", config / "collected.db", "SELECT COUNT(*) FROM videos"),

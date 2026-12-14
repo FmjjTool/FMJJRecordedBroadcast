@@ -314,7 +314,7 @@ class DouyinDanmakuPage(BasePage):
         danmaku_txt_btn.setToolTip(
             "选择 .jsonl（抖音/录播姬）或 .xml（B站）弹幕文件，可多选，\n"
             "批量转成弹幕机可读的 TXT：每行 HH:mm:ss.SSS|[昵称]：内容，\n"
-            "最早一条对齐 00:00:00.000；输出到导出目录「弹幕文件」目录")
+            "最早一条对齐 00:00:00.000；输出到导出目录当前平台的弹幕目录")
         danmaku_txt_btn.triggered.connect(self._convert_danmaku_txt)
         tb.addWidget(more_btn)
         self.save_stats_var = QCheckBox("保存统计")
@@ -580,11 +580,6 @@ class DouyinDanmakuPage(BasePage):
             on_room_info=self._on_room_info,
             on_status=self._on_status,
         )
-
-    def _rec_dir(self):
-        """录播文件目录（本页已不录视频，保留给「打开录制目录」类入口用）。"""
-        return self._backend()._danmaku_dir().parent / "直播录制"
-
 
     # ======================== 左：主播信息 ========================
     def _build_anchor_panel(self, parent):
@@ -884,8 +879,12 @@ class DouyinDanmakuPage(BasePage):
             if not quiet:
                 self.app.toast("当前没有弹幕数据可打包", "warning")
             return None
-        d = self._backend()._danmaku_dir()
-        d.mkdir(parents=True, exist_ok=True)
+        try:
+            d = self._backend()._danmaku_dir()
+        except OSError as exc:
+            if not quiet:
+                self.app.toast(str(exc), "error")
+            return None
         room = self.room_entry.text().strip() or "room"
         anchor = (self.anchor_fields["anchor_name"].text() or "").strip() or "未知主播"
         title = self.anchor_fields["live_title"].text().strip()
@@ -930,11 +929,10 @@ class DouyinDanmakuPage(BasePage):
             "弹幕文件 (*.jsonl *.xml);;所有文件 (*)")
         if not paths:
             return
-        out_dir = self._backend()._danmaku_dir()
 
         def work():
             from toolbox.danmaku_convert import convert_many
-            return convert_many(paths, out_dir)
+            return convert_many(paths, self._backend()._danmaku_dir())
 
         def done(result, err=None):
             if err or not isinstance(result, dict):
@@ -947,7 +945,7 @@ class DouyinDanmakuPage(BasePage):
                            f"{os.path.basename(files[0]['out'])}")
                 else:
                     total = sum(f["count"] for f in files)
-                    msg = f"已转换 {len(files)} 个文件、{total} 条弹幕 → 弹幕文件目录"
+                    msg = f"已转换 {len(files)} 个文件、{total} 条弹幕到当前平台的弹幕目录"
                 self.app.toast(msg, "success")
             if failed:
                 text = (failed[0]["error"] if len(failed) == 1
@@ -971,7 +969,7 @@ class DouyinDanmakuPage(BasePage):
 
     def _merge_replay_zips(self, paths):
         """读取多个回放包 → casts 按毫秒时间戳排序、断线重叠去重 → 重建
-        data.json/全量弹幕.json/分类 TXT/封面 → 打包新 zip 到「弹幕文件」目录。"""
+        data.json/全量弹幕.json/分类 TXT/封面 → 打包新 zip 到当前平台的弹幕目录。"""
         def work():
             out_dir = self._backend()._danmaku_dir()
             return merge_replay_zips(paths, out_dir)
@@ -1536,14 +1534,16 @@ class DouyinDanmakuPage(BasePage):
 
         e_stats = row("统计数据采集间隔(秒):", s.get("stats_interval", 1))
         e_poll = row("轮询间隔(秒):", s.get("poll_interval", 60))
-        # 弹幕自动导出说明（默认导出回放包 zip，保存位置为 导出目录/弹幕文件/）
+        try:
+            destination = self._backend()._danmaku_dir(create=False)
+            realtime = self._backend()._danmaku_dir(create=False, realtime=True)
+        except OSError as exc:
+            destination = realtime = str(exc)
         v.addWidget(QLabel(
-            f"自动导出回放包到：{self._backend()._danmaku_dir()}"
-            "（断开连接 / 退出软件时自动打包 zip，含全量弹幕与分类 TXT）",
+            f"自动导出回放包到：{destination}（断开连接 / 退出软件时自动打包 zip，含全量弹幕与分类 TXT）",
             styleSheet="color: palette(placeholder-text); font-size: 11px;"))
         v.addWidget(QLabel(
-            "实时记录（每条即写，切页/崩溃不丢）："
-            f"{self._backend()._danmaku_dir() / '实时记录'}",
+            f"实时记录（每条即写）：{realtime}",
             styleSheet="color: palette(placeholder-text); font-size: 11px;"))
 
         # 开关类
@@ -1553,7 +1553,7 @@ class DouyinDanmakuPage(BasePage):
         sw_dark = QCheckBox("深色模式")
         sw_dark.setChecked(bool(s.get("dark_mode", False)))
         v.addWidget(sw_dark)
-        sw_autosave = QCheckBox("自动导出回放包（断开连接 / 退出软件时打包 zip 到「弹幕文件」目录）")
+        sw_autosave = QCheckBox("自动导出回放包（断开连接 / 退出软件时打包 zip 到当前平台的弹幕目录）")
         sw_autosave.setChecked(bool(s.get("auto_save_danmaku", True)))
         v.addWidget(sw_autosave)
 
@@ -2081,17 +2081,10 @@ class DouyinDanmakuPage(BasePage):
     # ---- 实时落盘（JSONL，一条一行，收到即 flush）----
 
     def _rt_file_path(self, room):
-        """实时记录文件：导出目录/弹幕文件/实时记录/<房间号>_<日期>.jsonl。
-
-        和「断开/退出才打包 zip」互补：进程被强杀、切页、误关窗口都不会丢弹幕。
-        """
-        try:
-            base = self._backend()._danmaku_dir() / "实时记录"
-        except Exception:
-            from pathlib import Path
-            base = Path(__file__).resolve().parent.parent.parent / "download" / "弹幕文件" / "实时记录"
-        base.mkdir(parents=True, exist_ok=True)
-        return base / f"{room or 'room'}_{datetime.now().strftime('%Y%m%d')}.jsonl"
+        from toolbox.danmaku_output import room_number
+        number = room_number(room)
+        base = self._backend()._danmaku_dir(realtime=True)
+        return base / f"{number}_{datetime.now():%Y%m%d}.jsonl"
 
     def _rt_open(self, room):
         """连接时打开（追加模式）；同房间同日复用同一文件。"""
@@ -2106,6 +2099,7 @@ class DouyinDanmakuPage(BasePage):
             self._rt_room = room
         except Exception:
             self._rt_fp = None
+            self._log_event("实时记录不可用，请检查导出目录和文件占用情况")
 
     def _rt_write(self, cast):
         """一条消息写一行 JSONL 并 flush（缓冲=1 已是行缓冲，这里再显式 flush）。"""
@@ -2122,6 +2116,7 @@ class DouyinDanmakuPage(BasePage):
                 fp.write(cast)
         except Exception:
             self._rt_close()
+            self._log_event("实时记录写入中断，请检查导出目录和可用空间")
 
     def _rt_close(self):
         fp, self._rt_fp = self._rt_fp, None
@@ -2146,11 +2141,9 @@ class DouyinDanmakuPage(BasePage):
         if self._chat_log:
             return 0
         try:
-            p = self._rt_file_path(room)
-            if not p.exists() or p.stat().st_size <= 0:
+            if self._rt_fp is None or self._rt_room != room:
                 return 0
-            from toolbox.durable_io import read_jsonl_tail
-            records = read_jsonl_tail(p, limit * 2)
+            records = self._rt_fp.read_tail(limit * 2)
         except Exception:
             return 0
         casts, chat = [], []
@@ -2192,7 +2185,7 @@ class DouyinDanmakuPage(BasePage):
                 self._add_gift_rank(dict(e["m"]), t, refresh=False)
         self._refresh_gift_rank()
         self._render_chat_rows(self._visible_chat_entries()[-500:],
-                               f"已从今日实时记录恢复 {len(chat)} 条（{p.name}）")
+                               f"已从今日实时记录恢复 {len(chat)} 条（{os.path.basename(self._rt_path)}）")
         self._update_search_count()
         return len(chat)
 

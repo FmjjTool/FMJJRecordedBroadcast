@@ -170,12 +170,8 @@ def normalize_items(items):
 
 
 def _root(*, readonly=False):
-    from toolbox.config_manager import get_export_dir, get_export_dir_readonly
-    export = Path(get_export_dir_readonly() if readonly else get_export_dir()).resolve()
-    root = export / "闲鱼商品"
-    if root.resolve().parent != export:
-        raise ValueError("闲鱼保存目录指向其他位置，请检查导出目录")
-    return root
+    from toolbox.config_manager import export_output_dir
+    return export_output_dir("xianyu_shop", create=not readonly)
 
 
 def _image_bytes(url, cancel, *, on_bytes=None):

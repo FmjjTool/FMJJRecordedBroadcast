@@ -481,7 +481,7 @@ class QuarkBackupPage(BasePage):
         return body
 
     def _build_log_card(self) -> ToolSectionCard:
-        card = ToolSectionCard("本次运行日志", "运行记录同时写入 config/quark_backup_task.log")
+        card = ToolSectionCard("本次运行日志", "运行记录同时写入 logs/tasks/quark_backup_task.log")
         self.log_view = QPlainTextEdit()
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(2000)

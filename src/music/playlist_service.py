@@ -518,15 +518,10 @@ def _text_value(value) -> str:
     return str(value or "").strip()
 
 
-def report_dir() -> Path:
-    """预览 / 执行报告目录：统一导出目录下的「音乐信息/歌曲合集」。"""
-    try:
-        from toolbox.config_manager import get_export_subdir
-        path = get_export_subdir("music_info") / "歌曲合集"
-    except Exception:
-        path = Path.cwd() / "download" / "音乐信息" / "歌曲合集"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+def report_dir(*, create=True) -> Path:
+    """预览、执行和恢复共用同一报告目录，查询历史时不创建。"""
+    from toolbox.config_manager import export_output_dir
+    return export_output_dir("music_info", "歌曲合集", create=create)
 
 
 def write_report(path: str | Path, data: dict) -> None:
@@ -555,7 +550,7 @@ def find_existing_playlist(platform: str, playlist_name: str) -> str:
     if not name:
         return ""
     try:
-        paths = sorted(report_dir().glob("result_*.json"), reverse=True)
+        paths = sorted(report_dir(create=False).glob("result_*.json"), reverse=True)
     except OSError:
         return ""
     for path in paths:

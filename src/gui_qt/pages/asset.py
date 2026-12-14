@@ -53,6 +53,7 @@ from toolbox.asset_records import (
     export_rows_json, norm_dy_source_link as _norm_dy_source_link,
 )
 from toolbox.asset_video import resolve_video_source
+from toolbox.asset_query import CollectedRecordReader
 from toolbox.asset_scan import append_scan_cache, scan_assets
 from toolbox.config_manager import load_convert_config, save_convert_config
 from toolbox.utils import PLATFORM_CN, platform_cn
@@ -67,15 +68,11 @@ def _load_asset_image(source):
     if isinstance(source, (bytes, bytearray, memoryview)):
         data = bytes(source)
     else:
-        path = Path(source)
+        from toolbox.image_safety import ImageSafetyError, read_image_bytes
         try:
-            stat = path.stat()
-            if not path.is_file() or stat.st_size <= 0 or stat.st_size > _ASSET_IMAGE_MAX_BYTES:
-                raise ValueError("图片文件超过预览限制")
-            with path.open("rb") as stream:
-                data = stream.read(_ASSET_IMAGE_MAX_BYTES + 1)
-        except (OSError, TypeError) as exc:
-            raise ValueError("图片文件不可用") from exc
+            data = read_image_bytes(source, max_bytes=_ASSET_IMAGE_MAX_BYTES)
+        except ImageSafetyError as exc:
+            raise ValueError("图片文件不可用或超过预览限制") from exc
     if not 0 < len(data) <= _ASSET_IMAGE_MAX_BYTES:
         raise ValueError("图片内容超过预览限制")
     from PIL import Image, ImageOps
@@ -2189,17 +2186,19 @@ class AssetPage(BasePage):
 
         if not pending:
             return results, []
+        from functools import partial
+        build_entry = partial(self._build_entry, reader=CollectedRecordReader())
         built = None
         if len(pending) > 24:
             # 首次建索引/新增较多时并行读盘解析（json 解码在 C 层，IO 才是瓶颈）
             try:
                 from concurrent.futures import ThreadPoolExecutor
                 with ThreadPoolExecutor(max_workers=8) as ex:
-                    built = list(ex.map(self._build_entry, [t[0] for t in pending]))
+                    built = list(ex.map(build_entry, [t[0] for t in pending]))
             except Exception:
                 built = None
         if built is None:
-            built = [self._build_entry(t[0]) for t in pending]
+            built = [build_entry(t[0]) for t in pending]
 
         fresh = []
         for entry, (path, mt, sz, rm, rs) in zip(built, pending):
@@ -2258,7 +2257,7 @@ class AssetPage(BasePage):
                 out = [it for i, it in enumerate(out) if i not in drop]
         return out
 
-    def _build_entry(self, path):
+    def _build_entry(self, path, *, reader=None):
         """解析单个 json → 条目（含缓存用派生字段）；解析失败/格式不符返回 None。"""
         name = os.path.basename(path)
         stem = name[:-5] if name.lower().endswith(".json") else os.path.splitext(name)[0]
@@ -2272,12 +2271,7 @@ class AssetPage(BasePage):
             platform = platform or "unknown"
         date_part = stem[:8] if len(stem) >= 8 and stem[:8].isdigit() else ""
         try:
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, list):
-                data = data[0] if data else {}
-            if not isinstance(data, dict):
-                return None
+            data = (reader or CollectedRecordReader()).read(path)
             play = int(data.get("阅览量", 0) or 0) if platform == "weibo" else int(data.get("播放量", 0) or 0)
             title = data.get("标题", "") or ""
             entry = {
@@ -3639,20 +3633,12 @@ class AssetPage(BasePage):
         raw = it.get("raw_data")
         if isinstance(raw, dict) and raw:
             return raw
-        fp = it.get("file_path") or ""
-        raw = {}
-        if fp and os.path.exists(fp):
-            try:
-                with open(fp, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                if isinstance(data, list):
-                    data = data[0] if data else {}
-                if isinstance(data, dict) and isinstance(data.get("原始数据"), dict):
-                    raw = data["原始数据"]
-            except Exception:
-                raw = {}
-        it["raw_data"] = raw
-        return raw
+        # 列表、分页与下载会共享条目对象，不将下载用的整份原始响应写回列表。
+        try:
+            raw = CollectedRecordReader().read(it["file_path"]).get("原始数据")
+        except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+            return {}
+        return raw if isinstance(raw, dict) else {}
 
     def _item_media_complete(self, it) -> bool:
         """本地媒体是否已完整（批量下载跳过判定）。

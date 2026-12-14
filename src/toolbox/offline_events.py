@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable, Iterable
 
-from toolbox.config_manager import get_export_dir, get_export_subdir
+from toolbox.config_manager import get_export_subdir, get_export_subdir_path
 from toolbox.tcdoc import tables as tcdoc_tables
 
 TCDOC_DOC_KEY = "DRnd3bkhkQUR1aEJr"
@@ -838,7 +838,6 @@ def export_results_xlsx(event: OfflineEvent, results: list[VideoResult],
         import secrets
         import unicodedata
 
-        from toolbox.config_manager import get_export_dir_readonly
         from toolbox.export_output import ExportOutputs, save_workbook
         from toolbox.output_privacy import clean_text, json_bytes
 
@@ -970,9 +969,9 @@ def export_results_xlsx(event: OfflineEvent, results: list[VideoResult],
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             filename = f"封茗囧菌_线下现场视频_{date}_{_safe_filename(name)}_{stamp}.xlsx"
             # Changing an assembled name can alter its extension or hierarchy.
-            if terminal(filename) != filename:
+            if terminal(filename) != filename or Path(filename).name != filename:
                 refuse()
-            requested_path = get_export_dir_readonly() / "线下现场视频" / filename
+            requested_path = get_export_subdir_path("offline_events") / filename
         else:
             if type(target) not in (str, type(Path())):
                 refuse()

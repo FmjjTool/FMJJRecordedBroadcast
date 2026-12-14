@@ -198,36 +198,15 @@ def save_settings(s):
     live_config_store.save_settings("bili", s)
 
 
-def _danmaku_dir():
-    """弹幕导出目录：统一导出路径/弹幕文件B站/（与抖音弹幕姬分开存放）。"""
-    try:
-        from toolbox.config_manager import get_export_subdir
-        return get_export_subdir("danmaku_bili")
-    except Exception:
-        from pathlib import Path
-        return Path(__file__).resolve().parent.parent.parent / "download" / "弹幕文件B站"
-
-
-def _stats_dir():
-    """统计数据导出目录：与弹幕同目录。"""
-    return _danmaku_dir()
+def _danmaku_dir(*, create=True, realtime=False):
+    """回放、统计与实时日志按平台归类，路径不可用时拒绝另选位置。"""
+    from toolbox.config_manager import export_output_dir
+    return export_output_dir("danmaku_bili", "实时记录" if realtime else None, create=create)
 
 
 def append_stats_file(room_num, stats_line):
-    """把一条统计数据追加写入文件（弹幕文件B站/房间号_日期.csv）。"""
-    try:
-        d = _stats_dir()
-        d.mkdir(parents=True, exist_ok=True)
-        fname = f"{room_num}_{datetime.now().strftime('%Y%m%d')}.csv"
-        path = d / fname
-        if not path.exists():
-            with open(path, "w", encoding="utf-8-sig") as f:
-                f.write("时间,在线人数,点赞数,粉丝数,累计观看\n")
-        with open(path, "a", encoding="utf-8-sig") as f:
-            f.write(stats_line + "\n")
-        return str(path)
-    except Exception:
-        return ""
+    from toolbox.danmaku_output import append_stats
+    return append_stats(_danmaku_dir, room_num, stats_line)
 
 
 def check_live_status(room_id):

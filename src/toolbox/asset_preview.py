@@ -447,7 +447,7 @@ def _draw_desc_card(draw: ImageDraw.ImageDraw, description: str, top: int,
 
 
 def render_asset_preview(item: dict, out_path=None, theme: str = "light") -> str:
-    """渲染单条资产预览图；out_path 为空时写入 download/导出的图片。"""
+    """渲染单条资产预览图；out_path 为空时写入统一的导出图片分类。"""
     from toolbox.output_privacy import clean_text
 
     codes = render.load_share_codes()
@@ -500,8 +500,8 @@ def render_asset_preview(item: dict, out_path=None, theme: str = "light") -> str
             "资产数据 · 本地媒体", theme)
         render.draw_share_codes(image, height - render.SHARE_CODES_H, theme, codes=codes)
         if out_path is None:
-            from toolbox.config_manager import get_export_dir
-            out_dir = get_export_dir() / "导出的图片"
+            from toolbox.config_manager import get_export_subdir_path
+            out_dir = get_export_subdir_path("images")
             object_name = f"{item.get('date_part', '')}_{author}_{title}"
             out_path = render.build_output_path(out_dir, "asset", object_name)
         return render.save_share_png(image, out_path)

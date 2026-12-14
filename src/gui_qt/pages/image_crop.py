@@ -3,7 +3,7 @@
 与 imgcut Web/桌面版功能对等：四条参考线拖动、精细模式（鼠标 20px → 参考线 1px）、
 Shift 加速、边界吸附（预计算行/列边缘画像，后台线程分析）、自动识别内容边界、
 像素放大镜（跟随拖动中的参考线）、撤销/重做（每张图独立历史）、精确像素输入、
-多图槽位列表、单张与批量导出（保持原格式，PNG 无损，批量存 download/图片裁切/）。
+多图槽位列表、单张与批量导出（保持原格式，PNG 无损，批量存统一的图片裁切目录）。
 
 坐标一律存原始图片像素空间（display_crop 拖动中为浮点，释放时取整提交）；
 渲染与命中检测用 scale+offset 换算，scale 不设 1.0 上限（图片撑满画布，
@@ -17,7 +17,7 @@ import threading
 from dataclasses import dataclass, field, replace
 from typing import Optional
 
-from PySide6.QtCore import QByteArray, QBuffer, QFile, QFileDevice, QIODevice, QPointF, QPoint, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QByteArray, QBuffer, QIODevice, QPointF, QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor, QFont, QIcon, QImage, QImageReader, QKeySequence, QPainter, QPalette, QPen, QPixmap,
     QShortcut,
@@ -34,6 +34,7 @@ from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
 from gui_qt.theme import current_palette
 from toolbox.memory_cache import ByteLRU
+from gui_qt.image_export import save_qimage
 from toolbox.image_crop_output import CropDestination, CropExportCancelled, CropOutputError
 
 try:
@@ -454,22 +455,10 @@ def save_cropped(image: QImage, crop: CropRect, out_path: str, *,
     if fmt == "JPEG" and img.hasAlphaChannel():
         img = img.convertToFormat(QImage.Format_RGB888)
     quality = -1 if fmt == "PNG" else EXPORT_QUALITY
-    def encode(descriptor, output_format, output_quality):
-        output = QFile()
-        if not output.open(descriptor, QIODevice.WriteOnly, QFileDevice.DontCloseHandle):
-            raise CropOutputError("图片导出失败：无法打开临时编码文件，请重试")
-        try:
-            result = img.save(output, output_format, output_quality)
-            if not output.flush():
-                raise CropOutputError("图片导出失败：临时图片写入不完整，请检查可用空间")
-            return result
-        finally:
-            output.close()
-
     if destination is not None:
-        return destination.save(encode, fmt, quality)
+        return save_qimage(img, destination, fmt, quality)
     with CropDestination(out_path, cancel=cancel) as output:
-        return output.save(encode, fmt, quality)
+        return save_qimage(img, output, fmt, quality)
 
 
 # ==================== 放大镜 ====================
@@ -1207,7 +1196,7 @@ class ImageCropPage(BasePage):
         h.addWidget(self.btn_export)
         self.btn_batch = QPushButton("批量导出", bar)
         self.btn_batch.setProperty("variant", "primary")
-        self.btn_batch.setToolTip("全部图片按各自裁切区域导出到 download/图片裁切/")
+        self.btn_batch.setToolTip("全部图片按各自裁切区域导出到统一的图片裁切目录")
         self.btn_batch.clicked.connect(self._batch_export)
         self._register_icon(self.btn_batch, "download", "primary")
         h.addWidget(self.btn_batch)
@@ -1657,9 +1646,12 @@ class ImageCropPage(BasePage):
         if not self._slots:
             self.app.toast("请先导入图片", "warning")
             return
-        from toolbox.config_manager import get_export_dir
-        out_dir = get_export_dir() / "图片裁切"
-        os.makedirs(out_dir, exist_ok=True)
+        from toolbox.config_manager import export_output_dir
+        try:
+            out_dir = export_output_dir("image_crop")
+        except OSError as exc:
+            self.app.toast(str(exc), "error")
+            return
         slots = tuple(replace(s, crop=s.crop.copy(), history=[], profiles=None) for s in self._slots)
         total = len(slots)
         cancel = threading.Event()

@@ -36,7 +36,7 @@ from gui_qt.common import post_to_main, run_bg
 from gui_qt.pages.base import BasePage
 from toolbox import certificate_engine as engine
 from toolbox import certificate_evidence, certificate_history, certificate_prefixes
-from toolbox.config_manager import get_config_dir, get_export_dir
+from toolbox.config_manager import export_output_dir, get_config_dir
 
 _CONFIG_SECTION = "certificate_maker"
 _PREVIEW_MAX_WIDTH = 3600     # 上限，避免超宽屏拉得过大
@@ -348,8 +348,9 @@ class CertificateMakerPage(BasePage):
             Path(item) for item in self._section.get("images") or []
             if Path(str(item)).is_file()
         ]
-        self._out_dir = Path(str(self._section.get("out_dir") or "")) \
-            if self._section.get("out_dir") else Path(get_export_dir()) / "证书"
+        self._custom_out_dir = bool(self._section.get("out_dir"))
+        self._out_dir = (Path(self._section["out_dir"]) if self._custom_out_dir
+                         else export_output_dir("certificate", create=False))
         self._notes: list[str] = []
         self._usage_auto = True
         self._checkbox_widgets: dict[str, dict[str, QCheckBox | QRadioButton]] = {}
@@ -427,7 +428,7 @@ class CertificateMakerPage(BasePage):
         data[_CONFIG_SECTION] = {
             "data": self._collect_data().to_dict(),
             "images": [str(path) for path in self._images],
-            "out_dir": str(self._out_dir),
+            "out_dir": str(self._out_dir) if self._custom_out_dir else "",
             "auto_watermark": self.auto_watermark_check.isChecked(),
             "number_year": self._selected_year() or 0,
         }
@@ -452,6 +453,12 @@ class CertificateMakerPage(BasePage):
         return True
 
     def on_show(self):
+        if not self._custom_out_dir:
+            try:
+                self._out_dir = export_output_dir("certificate", create=False)
+                self.dir_btn.setToolTip(str(self._out_dir))
+            except OSError as exc:
+                self.app.toast(str(exc), "error")
         self._reload_prefix_catalog()
         self._refresh_history()
         if hasattr(self, "_preview_timer"):
@@ -2241,6 +2248,7 @@ class CertificateMakerPage(BasePage):
         if not path:
             return
         self._out_dir = Path(path)
+        self._custom_out_dir = True
         self.dir_btn.setToolTip(str(self._out_dir))
         self._refresh_auto_serial()
         self._rebuild_serial_choices()
@@ -2249,6 +2257,13 @@ class CertificateMakerPage(BasePage):
         self._refresh_preview()
 
     # ==================== 导出 ====================
+
+    def _prepare_output(self) -> Path:
+        if not self._custom_out_dir:
+            self._out_dir = export_output_dir("certificate")
+        else:
+            self._out_dir.mkdir(parents=True, exist_ok=True)
+        return self._out_dir
 
     def _on_export(self) -> None:
         data = self._collect_data()
@@ -2259,12 +2274,11 @@ class CertificateMakerPage(BasePage):
         if not self._confirm_required(data):
             return
         try:
-            self._out_dir.mkdir(parents=True, exist_ok=True)
+            out_dir = self._prepare_output()
         except OSError as exc:
             self.app.toast(f"输出目录不可写：{exc}", "error")
             return
         images = list(self._images)
-        out_dir = self._out_dir
         self.export_btn.setEnabled(False)
         self.app.toast("正在生成证书…")
 
@@ -2321,8 +2335,7 @@ class CertificateMakerPage(BasePage):
         if not self._confirm_required(data):
             return
         try:
-            self._out_dir.mkdir(parents=True, exist_ok=True)
-            path = engine.export_docx(data, self._out_dir)
+            path = engine.export_docx(data, self._prepare_output())
             evidence = certificate_evidence.capture_evidence([path])
             certificate_history.save_record(data, evidence=evidence)
         except Exception as exc:  # noqa: BLE001 - 导出失败直接提示
@@ -2334,7 +2347,7 @@ class CertificateMakerPage(BasePage):
     def _on_export_docx_sample(self) -> None:
         """导出授权协议样本 Word：内置示意内容，单独一个 .docx 便于转发。"""
         try:
-            path = engine.export_docx_sample(self._out_dir)
+            path = engine.export_docx_sample(self._prepare_output())
         except Exception as exc:  # noqa: BLE001 - 导出失败直接提示
             self.app.toast(f"导出样本 Word 失败：{exc}", "error")
             return

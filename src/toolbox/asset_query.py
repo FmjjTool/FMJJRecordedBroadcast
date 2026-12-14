@@ -235,6 +235,37 @@ def _cached_entry_payload(raw):
     return _parse_entry_text(text, budget)
 
 
+class CollectedRecordReader:
+    """桌面列表一次解析一批，下载按需重读。解析结果只在调用方任务中保留。"""
+
+    def __init__(self):
+        from toolbox.config_manager import get_export_subdir_path
+        self.root = get_export_subdir_path("video_data")
+
+    def read(self, path) -> dict:
+        from toolbox.native_media_directory import locked_directory
+        from toolbox.utils import norm_platform_dir
+
+        target = Path(path)
+        parts = target.relative_to(self.root).parts
+        if (target.suffix.lower() != ".json" or len(parts) not in (1, 2)
+                or (len(parts) == 2 and not norm_platform_dir(parts[0]))):
+            raise ValueError("不支持的采集记录路径")
+        with locked_directory(target.parent) as directory, directory.file(target.name) as stream:
+            size = os.fstat(stream.fileno()).st_size
+            if not 0 < size <= _ENTRY_READ_MAX_BYTES:
+                raise ValueError("采集记录大小超限")
+            raw = stream.read(size + 1)
+            if len(raw) != size:
+                raise ValueError("采集记录发生变化")
+        data = _cached_entry_payload(raw)
+        if isinstance(data, list):
+            data = data[0] if data else None
+        if not isinstance(data, dict):
+            raise ValueError("采集记录格式不正确")
+        return data
+
+
 class AssetQueryService:
     """资产查询用例。实例持有条目与本地扫描的短时缓存，可跨请求复用。"""
 

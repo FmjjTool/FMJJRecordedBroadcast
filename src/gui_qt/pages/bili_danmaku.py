@@ -49,10 +49,6 @@ class BiliDanmakuPage(DouyinDanmakuPage):
             return room
         return DEFAULT_ROOM
 
-    def _rec_dir(self):
-        from toolbox.config_manager import get_export_dir
-        return get_export_dir() / "直播录制" / "B站弹幕姬"
-
     def _on_room_info(self, info):
         """房间信息：先记下画质档位表，其余交给基类。"""
         if isinstance(info, dict) and info.get("qn_list"):

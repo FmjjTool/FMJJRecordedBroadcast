@@ -40,7 +40,9 @@ from PySide6.QtWidgets import (
 )
 
 from toolbox import image_render
-from toolbox.config_manager import get_config_dir, get_export_dir
+from gui_qt.image_export import save_qimage
+from toolbox.config_manager import export_output_dir, get_config_dir
+from toolbox.image_crop_output import CropDestination, CropOutputError
 
 from gui_qt.common import icon_btn_style, post_to_main, run_bg
 from gui_qt.navigation import line_icon
@@ -419,13 +421,15 @@ class BackgroundProvider:
         self.scan()
 
     def scan(self) -> int:
-        exts = _supported_image_exts()
-        files: List[Path] = []
-        if self.folder and Path(self.folder).is_dir():
-            for root, _dirs, names in os.walk(self.folder):
-                for name in names:
-                    if Path(name).suffix.lstrip(".").lower() in exts:
-                        files.append(Path(root) / name)
+        from toolbox.asset_scan import iter_media_paths
+        exts = {"." + ext for ext in _supported_image_exts()}
+        files = []
+        if self.folder:
+            try:
+                files = [Path(path) for path in iter_media_paths(self.folder, exts, use_index=False)]
+            except (OSError, ValueError):
+                # 拒绝读取不安全或变化中的目录，不能继续展示上一次扫描的内容。
+                files = []
         self.files = files
         self.clear_memory()
         return len(files)
@@ -1494,15 +1498,18 @@ class CoverMakerPage(BasePage):
             "size": bool(sync.get("size", False)),
         }
 
-        # 底图文件夹：显式参数 > 持久化 > 默认 download/封面底图
-        default_folder = Path(get_export_dir()) / "封面底图"
+        # 底图文件夹：显式参数 > 持久化 > 统一底图分类
         stored_folder = str(section.get("bg_folder") or "")
         if bg_folder:
             folder = Path(bg_folder)
         elif stored_folder and Path(stored_folder).is_dir():
             folder = Path(stored_folder)
         else:
-            folder = default_folder
+            try:
+                folder = export_output_dir("cover_source", create=False)
+            except OSError:
+                folder = None  # 路径异常时仍允许从界面选择其它底图文件夹
+        self._custom_bg_folder = bool(bg_folder or (stored_folder and folder == Path(stored_folder)))
         self.provider = BackgroundProvider(folder)
         self._bg_path: Optional[Path] = None
         self.cached_export_image: Optional[QImage] = None
@@ -1835,13 +1842,13 @@ class CoverMakerPage(BasePage):
         h.addWidget(self.copy_btn)
         self.export_png_btn = QPushButton("导出 PNG", bar)
         self.export_png_btn.setProperty("variant", "secondary")
-        self.export_png_btn.setToolTip("按当前分辨率导出无损 PNG 到 download/套版封面/")
+        self.export_png_btn.setToolTip("按当前分辨率导出无损 PNG 到统一的套版封面目录")
         self.export_png_btn.clicked.connect(lambda: self._export_image("PNG"))
         self._register_icon(self.export_png_btn, "download")
         h.addWidget(self.export_png_btn)
         self.export_jpg_btn = QPushButton("导出 JPG", bar)
         self.export_jpg_btn.setProperty("variant", "primary")
-        self.export_jpg_btn.setToolTip("按当前分辨率与 JPG 质量导出到 download/套版封面/")
+        self.export_jpg_btn.setToolTip("按当前分辨率与 JPG 质量导出到统一的套版封面目录")
         self.export_jpg_btn.clicked.connect(lambda: self._export_image("JPEG"))
         self._register_icon(self.export_jpg_btn, "download", "primary")
         h.addWidget(self.export_jpg_btn)
@@ -2012,6 +2019,7 @@ class CoverMakerPage(BasePage):
         if not folder:
             return
         count = self.provider.set_folder(Path(folder))
+        self._custom_bg_folder = True
         self._bg_path = None
         pick = self.provider.random_path()
         if pick is not None:
@@ -2044,16 +2052,20 @@ class CoverMakerPage(BasePage):
     def _export_image(self, fmt: str) -> Optional[Path]:
         image = self._render_export()
         ext = "png" if fmt == "PNG" else "jpg"
-        out_dir = Path(get_export_dir()) / "套版封面"
-        out_dir.mkdir(parents=True, exist_ok=True)
-        path = out_dir / f"封面_{time.strftime('%Y%m%d_%H%M%S')}.{ext}"
         quality = self._jpg_quality if fmt == "JPEG" else -1
-        ok = image.save(str(path), fmt, quality)
-        if not ok:
-            self._toast(f"导出失败：{path}", "error")
+        try:
+            out_dir = export_output_dir("cover_output")
+            requested = out_dir / f"封面_{time.strftime('%Y%m%d_%H%M%S')}.{ext}"
+            with CropDestination(requested) as output:
+                saved = save_qimage(image, output, fmt, quality)
+            if not saved:
+                raise CropOutputError("封面编码失败，请检查图片和格式")
+            path = Path(saved)
+        except (OSError, CropOutputError) as exc:
+            self._toast(str(exc), "error")
             return None
         self._persist_state()
-        self._toast(f"已导出 {fmt}：{path}", "success")
+        self._toast(f"已导出 {path.suffix[1:].upper()}：{path}", "success")
         return path
 
     def _copy_image(self) -> bool:
@@ -2252,7 +2264,7 @@ class CoverMakerPage(BasePage):
 
     def _persist_state(self):
         section = {
-            "bg_folder": str(self.provider.folder) if self.provider.folder else "",
+            "bg_folder": str(self.provider.folder) if self._custom_bg_folder else "",
             "bg_path": str(self._bg_path) if self._bg_path else "",
             "fit_mode": self.fit_mode,
             "export_resolution": self.res_combo.currentText(),

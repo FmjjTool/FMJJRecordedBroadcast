@@ -981,14 +981,38 @@ def get_export_subdir_path(category: str) -> Path:
     """
     if not isinstance(category, str) or category not in EXPORT_CATEGORIES:
         raise ValueError("unknown_export_category")
+    return export_category_path(category, configured_export_root())
+
+
+def configured_export_root() -> Path:
+    """解析原生只读配置，无探写、回落或迁移。"""
     data = _config_document_readonly()
     directory = data.get("export_dir", "")
     if type(directory) is not str:
         raise ValueError("config_invalid")
     root = (Path(sys.executable).parent if getattr(sys, "frozen", False)
             else Path(__file__).parent.parent.parent)
-    export = Path(directory) if directory else root / "download"
-    return export_category_path(category, export)
+    return _check_directory_chain(Path(directory) if directory else root / "download")
+
+
+def export_output_dir(category: str, child: str | None = None, *, create=True) -> Path:
+    """只读时不建目录，写入时逐层创建，失败不切换根目录。"""
+    from toolbox.convert_cache_store import ConvertCacheError
+    from toolbox.media_file_guard import valid_name
+    from toolbox.native_media_directory import locked_directory
+
+    try:
+        path = get_export_subdir_path(category)
+        if child is not None:
+            if not valid_name(child):
+                raise ValueError("invalid_export_child")
+            path = _check_directory_chain(path / child)
+        if create:
+            with locked_directory(path, create=True):
+                pass
+        return path
+    except (OSError, ValueError, ConvertCacheError) as exc:
+        raise OSError("导出目录不可用，请检查全局设置中的路径和目录权限") from exc
 
 
 def get_export_subdir(category: str) -> Path:

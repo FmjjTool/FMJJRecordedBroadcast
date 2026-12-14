@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import time
 import zipfile
 
@@ -200,7 +201,11 @@ def files(root, depth=2, maximum=20000):
                         path = Path(item.path)
                         if item.is_symlink() or item.stat(follow_symlinks=False).st_file_attributes & 0x400: continue
                         if item.is_file(follow_symlinks=False):
-                            if item.stat(follow_symlinks=False).st_nlink == 1: result.append(path)
+                            # Windows DirEntry 不提供可靠的硬链接计数。复查实际文件，仍拒绝链接。
+                            info = path.lstat()
+                            if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                                    and not info.st_file_attributes & 0x400):
+                                result.append(path)
                         elif level < depth and item.is_dir(follow_symlinks=False): pending.append((path, level+1))
         return result
     except DashboardReadError: raise

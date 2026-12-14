@@ -408,7 +408,11 @@ class PlatformPane(QWidget):
         split.setSizes([520, 180])
         lay.addWidget(split, 1)
 
-        self._log(f"{self.pinfo['name']}录制面板就绪（保存目录：{self.manager.out_dir()}）", "info")
+        try:
+            directory = self.manager.out_dir(create=False)
+            self._log(f"{self.pinfo['name']}录制面板就绪（保存目录：{directory}）", "info")
+        except OSError as exc:
+            self._log(str(exc), "warn")
 
     def _build_toolbars(self, lay):
         if getattr(self.win, "embedded", False):
@@ -448,7 +452,7 @@ class PlatformPane(QWidget):
         lay.addLayout(bar2)
         bar3 = QHBoxLayout()
         bar3.setSpacing(6)
-        self._tbtn(bar3, "打开录制目录", lambda: _open_dir(self.manager.out_dir()))
+        self._tbtn(bar3, "打开录制目录", self.on_open_output_dir)
         self._tbtn(bar3, "清除状态", self.on_clear_states,
                    "清空本页运行状态与日志（直播/录制/监控/已录时间/在线人数），"
                    "主播列表、备注和录制设置保留；正在录制会先停止并打包")
@@ -462,7 +466,7 @@ class PlatformPane(QWidget):
         self._build_direct_toolbars(lay, spacing=8)
 
     def _build_direct_toolbars(self, lay, spacing):
-        # 直接展示常用操作；后处理与目录操作分行，保留完整按钮文字。
+        # 直接展示常用操作；后处理与目录操作并作一行，弹幕姬固定在最右。
         bar = QHBoxLayout()
         bar.setSpacing(spacing)
         self._tbtn(bar, "添加主播", self.on_add, "添加一个直播间（房间号 / 直播间链接）", icon="plus")
@@ -492,19 +496,15 @@ class PlatformPane(QWidget):
                    "录制完成后给文件写容器时间码（ts/flv → mp4 + tmcd 轨，画质不变）")
         self._tbtn(bar3, "视频弹幕渲染", self.win._open_video_danmaku_render,
                    "选择视频和弹幕文件，合成带弹幕的 MP4 片段", icon="video")
-        bar3.addStretch(1)
-        lay.addLayout(bar3)
-        bar4 = QHBoxLayout()
-        bar4.setSpacing(spacing)
-        self._tbtn(bar4, "打开录制目录", lambda: _open_dir(self.manager.out_dir()))
-        self._tbtn(bar4, "清除状态", self.on_clear_states,
+        self._tbtn(bar3, "打开录制目录", self.on_open_output_dir)
+        self._tbtn(bar3, "清除状态", self.on_clear_states,
                    "清空本页运行状态与日志（直播/录制/监控/已录时间/在线人数），"
                    "主播列表、备注和录制设置保留；正在录制会先停止并打包")
-        bar4.addStretch(1)
-        bt_dm = self._tbtn(bar4, "弹幕姬", self.win._open_danmaku_window,
+        bar3.addStretch(1)
+        bt_dm = self._tbtn(bar3, "弹幕姬", self.win._open_danmaku_window,
                            "打开弹幕姬窗口：实时弹幕、回放包、转弹幕机 TXT")
         bt_dm.setProperty("variant", "primary")
-        lay.addLayout(bar4)
+        lay.addLayout(bar3)
 
     # ---------- 小工具 ----------
     def _tbtn(self, layout, text, slot, tip="", *, icon=""):
@@ -1160,8 +1160,17 @@ class PlatformPane(QWidget):
         self.save()
         self._log("已删除 %d 个主播" % removed, "warn")
 
+    def on_open_output_dir(self):
+        try:
+            _open_dir(self.manager.out_dir())
+        except OSError as exc:
+            self._log(str(exc), "warn")
+
     def on_open_record_dir(self):
-        _open_dir(os.path.join(os.path.abspath(self.manager.out_dir()), "..", "记录数据"))
+        try:
+            _open_dir(self.manager.event_dir())
+        except (OSError, ValueError):
+            self._log("录制事件目录不可用，请检查保存目录和权限", "warn")
 
     def on_show_log(self):
         dlg = QDialog(self)
@@ -1456,13 +1465,18 @@ class RecordSettingsDialog(QDialog):
         row = QWidget()
         rl = QHBoxLayout(row)
         rl.setContentsMargins(0, 0, 0, 0)
-        self.ed_dir = QLineEdit(s.get("outdir") or manager.out_dir())
+        self.ed_dir = QLineEdit(s.get("outdir") or "")
+        if not self.ed_dir.text():
+            try:
+                self.ed_dir.setPlaceholderText(manager.out_dir(create=False))
+            except OSError as exc:
+                self.ed_dir.setPlaceholderText(str(exc))
         rl.addWidget(self.ed_dir, 1)
         b1 = QPushButton("选择…")
         b1.clicked.connect(self._pick_dir)
         rl.addWidget(b1)
         b2 = QPushButton("打开")
-        b2.clicked.connect(lambda: _open_dir(self.ed_dir.text().strip()))
+        b2.clicked.connect(self._show_output_dir)
         rl.addWidget(b2)
         f2.addRow("保存目录", row)
         hint = QLabel("录制文件：<保存目录>/<主播名>/<YYYYMMDD>/<主播名>_<日期时间>.ts（抖音）/ .flv（B站）\n"
@@ -1524,6 +1538,12 @@ class RecordSettingsDialog(QDialog):
     def _sync_seg(self, mode):
         self.sp_seg_min.setEnabled(mode == "按时间")
         self.sp_seg_mb.setEnabled(mode == "按大小")
+
+    def _show_output_dir(self):
+        try:
+            _open_dir(self.ed_dir.text().strip() or self.manager.out_dir())
+        except OSError:
+            QMessageBox.warning(self, "录制目录", "打开失败，请检查保存目录和权限")
 
     def _pick_dir(self):
         p = QFileDialog.getExistingDirectory(self, "选择录制保存目录",

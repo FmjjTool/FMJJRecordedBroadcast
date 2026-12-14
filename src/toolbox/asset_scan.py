@@ -159,7 +159,7 @@ def _scan_component(name):
     return name
 
 
-def iter_media_paths(root, extensions):
+def iter_media_paths(root, extensions, *, use_index=True):
     """Cached breadth-first media inventory with bounded, revalidated cache names.
 
     Metadata only: downstream readers must still pin/revalidate files when opened.
@@ -168,7 +168,7 @@ def iter_media_paths(root, extensions):
     """
     from toolbox import asset_index
     root = str(_check_directory_chain(root))
-    cache = asset_index.fetch_media_dirs()
+    cache = asset_index.fetch_media_dirs() if use_index else {}
     if type(cache) is not dict:
         raise ValueError("asset_media_cache_invalid")
     fresh, visited, out = [], set(), []
@@ -242,8 +242,9 @@ def iter_media_paths(root, extensions):
                                     names.append(name)
                         except FileNotFoundError:
                             continue
-                    fresh.append((directory, before.st_mtime, names,
-                                  [(name, info.st_mtime) for name, info in subs]))
+                    if use_index:
+                        fresh.append((directory, before.st_mtime, names,
+                                      [(name, info.st_mtime) for name, info in subs]))
                 if depth >= _MAX_DIRECTORY_DEPTH and subs:
                     raise ValueError("asset_media_scan_depth")
             out.extend(os.path.join(directory, name) for name in names)
@@ -254,7 +255,7 @@ def iter_media_paths(root, extensions):
         except OSError:
             raise ValueError("asset_media_scan_unavailable") from None
 
-    if visited:
+    if use_index and visited:
         asset_index.upsert_media_dirs(fresh)
         asset_index.prune_media_dirs(visited, root=root)
     return out

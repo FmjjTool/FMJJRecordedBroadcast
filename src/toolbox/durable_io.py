@@ -93,22 +93,52 @@ def atomic_write_json(path, data):
             os.unlink(temporary)
 
 
+def _open_journal(path):
+    """以父目录句柄相对打开，复用同一文件对象完成修尾、读取和续写。"""
+    import _winapi
+    import msvcrt
+    from toolbox.native_media_directory import locked_directory
+
+    path = Path(path)
+    if path.suffix.lower() != ".jsonl":
+        raise ValueError("实时记录文件类型错误")
+    with locked_directory(path.parent, create=True) as directory:
+        with directory.native.opened(path.name, directory.handle, directory=False,
+                                     create=True, write=True) as (handle, _, _):
+            process = _winapi.GetCurrentProcess()
+            copy = _winapi.DuplicateHandle(process, handle, process, 0, False,
+                                           _winapi.DUPLICATE_SAME_ACCESS)
+            try:
+                fd = msvcrt.open_osfhandle(copy, os.O_RDWR | os.O_BINARY)
+            except BaseException:
+                _winapi.CloseHandle(copy)
+                raise
+            return os.fdopen(fd, "r+b")
+
+
 class JsonlJournal:
     """逐条 flush，最多每秒 fsync，关闭时同步；重开截掉末尾半条记录。"""
     def __init__(self, path):
         self.path = str(path)
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._last_sync = 0
-        self._stream = open(path, "a+b")
+        self._stream = _open_journal(path)
+        try:
+            self._recover_tail()
+        except BaseException:
+            self._stream.close()
+            raise
+
+    def _recover_tail(self):
         self._stream.seek(0, os.SEEK_END)
         end = self._stream.tell()
         if end:
             self._stream.seek(end - 1)
             if self._stream.read(1) != b"\n":
                 position = end
-                while position:
-                    start = max(0, position - 8192)
+                lower = max(0, end - 8 * 1024 * 1024)
+                while position > lower:
+                    start = max(lower, position - 8192)
                     self._stream.seek(start)
                     block = self._stream.read(position - start)
                     split = block.rfind(b"\n")
@@ -117,8 +147,17 @@ class JsonlJournal:
                         break
                     position = start
                 else:
+                    if lower:
+                        raise ValueError("实时记录尾部过长，已保留原文件")
                     self._stream.truncate(0)
         self._stream.seek(0, os.SEEK_END)
+
+    def read_tail(self, limit=4000):
+        with self._lock:
+            try:
+                return _read_tail(self._stream, limit)
+            finally:
+                self._stream.seek(0, os.SEEK_END)
 
     def write(self, record):
         data = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
@@ -132,25 +171,37 @@ class JsonlJournal:
     def close(self):
         with self._lock:
             if not self._stream.closed:
-                self._stream.flush()
-                os.fsync(self._stream.fileno())
-                self._stream.close()
+                try:
+                    self._stream.flush()
+                    os.fsync(self._stream.fileno())
+                finally:
+                    self._stream.close()
 
 
 def read_jsonl_tail(path, limit=4000):
     """只读末尾最多 8 MB，忽略末尾损坏记录，避免大场次恢复占满内存。"""
-    with open(path, "rb") as stream:
-        stream.seek(0, os.SEEK_END)
-        start = max(0, stream.tell() - 8 * 1024 * 1024)
-        stream.seek(start)
-        if start:
-            stream.readline()
-        records = deque(maxlen=limit)
-        for line in stream:
-            try:
-                item = json.loads(line)
-                if isinstance(item, dict):
-                    records.append(item)
-            except (ValueError, UnicodeError):
-                continue
+    from toolbox.native_media_directory import locked_directory
+    path = Path(path)
+    if path.suffix.lower() != ".jsonl":
+        raise ValueError("实时记录文件类型错误")
+    with locked_directory(path.parent) as directory, directory.file(path.name) as stream:
+        return _read_tail(stream, limit)
+
+
+def _read_tail(stream, limit):
+    if type(limit) is not int or not 1 <= limit <= 10000:
+        raise ValueError("实时记录条数超限")
+    stream.seek(0, os.SEEK_END)
+    start = max(0, stream.tell() - 8 * 1024 * 1024)
+    stream.seek(start)
+    if start:
+        stream.readline()
+    records = deque(maxlen=limit)
+    for line in stream:
+        try:
+            item = json.loads(line)
+            if isinstance(item, dict):
+                records.append(item)
+        except (ValueError, UnicodeError):
+            continue
     return list(records)

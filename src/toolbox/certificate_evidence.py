@@ -72,12 +72,12 @@ def configured_output_root() -> Path:
     """Read the existing configuration owner; never change saved preferences."""
     from . import config_manager
 
-    payload = config_manager._read_json(config_manager._cfg_path())
+    payload = config_manager._config_document_readonly()
     section = payload.get("certificate_maker") or {}
     configured = section.get("out_dir") if isinstance(section, dict) else None
     if isinstance(configured, str) and configured.strip():
         return Path(configured).expanduser()
-    return Path(config_manager.get_export_dir()) / "证书"
+    return config_manager.get_export_subdir_path("certificate")
 
 
 def _dependency():

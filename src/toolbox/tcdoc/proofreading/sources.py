@@ -381,6 +381,8 @@ def _scan(root, depth, accept: Callable[[Path, tuple], bool], *, cancel=None, wo
                     rel = path.relative_to(root).parts
                     if item.is_file(follow_symlinks=False):
                         if accept(path, rel):
+                            if path.lstat().st_nlink != 1:
+                                raise SourceError("来源文件包含硬链接，未读取")
                             if first_only and item.stat(follow_symlinks=False).st_size == 0:
                                 continue
                             found.append(path)
@@ -513,8 +515,17 @@ def _db(r, name, tables, group=""):
     return _Input(r["config"] / name, r["config"], group=group, tables=tuple(tables))
 
 
+def _category(export, key):
+    # 注入的导出根与业务端采用相同的旧目录优先规则，校对不初始化目录。
+    from toolbox.config_manager import export_category_path
+    try:
+        return export_category_path(key, export)
+    except (ValueError, OSError):
+        raise SourceError("来源目录不可用或含链接，未读取") from None
+
+
 def _recording_roots(r):
-    result = [(r["export"] / "直播录制", 3)]
+    result = [(_category(r["export"], "live_record"), 3)]
     state = _settings(r["config"] / "live_record.json", r["config"])
     platforms = state.get("platforms", {})
     if not isinstance(platforms, dict):
@@ -534,6 +545,9 @@ def _recording_roots(r):
 def _plan(sid, r, cancel, progress=None, *, probe=None):
     """返回主数据、回退表示；未知目录不作为自动发现来源。"""
     export, config, convert = r["export"], r["config"], r["convert"]
+    def category(key):
+        return _category(export, key)
+
     ext = lambda values: lambda p, parts: p.suffix.lower() in values
 
     def find_files(root, depth, accept, cancel, group="", *, work=False):
@@ -554,22 +568,22 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
         item.allow_missing_tables = True  # 平台表按首次写入动态建立，始终只读取固定白名单。
         return [item], []
     if sid == "video_comments":
-        root = export / "评论区"
+        root = category("video_comments")
         files = find_files(root, 2, lambda p, _: p.name in {"comments.json", "comments.txt"}, cancel)
         return _prefer(files), []
     if sid == "wechat":
-        root = Path(str(convert["wechat_custom_dir"])) if convert.get("wechat_use_custom_dir") and convert.get("wechat_custom_dir") else export / "公众号文章"
+        root = Path(str(convert["wechat_custom_dir"])) if convert.get("wechat_use_custom_dir") and convert.get("wechat_custom_dir") else category("wechat")
         if probe is not None:
             return ([_db(r, "wechat_library.db", ("accounts", "articles"), "文章资料库")],
                     lambda: find_files(root, 2, ext({".html", ".md", ".docx", ".pdf"}), cancel, "文章正文"))
         bodies = find_files(root, 2, ext({".html", ".md", ".docx", ".pdf"}), cancel, "文章正文")
         return [_db(r, "wechat_library.db", ("accounts", "articles"), "文章资料库")] + _prefer(bodies), []
     if sid in {"bili_resources", "douyin_emoji"}:
-        root = export / ("B站资源" if sid == "bili_resources" else "抖音表情包")
+        root = category("bili_resource" if sid == "bili_resources" else "douyin_emoji")
         return find_files(root, 4 if sid == "bili_resources" else 1, ext(_MEDIA | _IMAGES), cancel, "附件属性"), []
     if sid in {"tracker_metrics", "tracker_lives", "music_tracker"}:
         music = sid == "music_tracker"
-        root = export / ("音乐账号数据" if music else "账号追踪数据")
+        root = category("music_tracker" if music else "tracker")
         main = find_files(root, 0, ext({".xlsx"}), cancel)
         legacy_root = r["app"] / "src" / ("music_account" if music else "tracker") / "data"
         if probe is not None:
@@ -580,13 +594,13 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
             item.context = {"账号归档名称": item.path.stem}
         return main + [item for item in fallback if item.path.name.casefold() not in names], []
     if sid == "douyin_index":
-        root = export / "抖音指数"
+        root = category("douyin_index")
         files = find_files(root, 1, lambda p, _: p.name == "latest.json" or
                        (p.name.startswith("抖音指数_") and p.suffix.lower() == ".json"), cancel)
         return _history(files, {"latest.json"}), []
     if sid == "weibo_chaohua":
         main = [_db(r, "weibo_chaohua.db", ("topics", "runs", "posts", "post_metrics", "topic_snapshots"))]
-        return main, lambda: find_files(export / "微博超话", 1, ext({".xlsx"}), cancel)
+        return main, lambda: find_files(category("weibo_chaohua"), 1, ext({".xlsx"}), cancel)
     if sid == "tcdoc_history":
         root = export / "腾讯文档数据"
         specifications = (
@@ -602,7 +616,7 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
         inputs += find_files(root / "采集版本", 1, ext({".tcdoc"}), cancel, "采集版本")
         return inputs, []
     if sid in {"fan_groups", "qq_groups"}:
-        root = export / "粉丝群"
+        root = category("fan_groups")
         if sid == "qq_groups":
             root = root / "QQ群"
             primary = [_Input(root / "qq_groups.db", root, tables=("group_snapshot",))]
@@ -617,9 +631,9 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
             return files, lambda: find_files(root, 2, lambda p, parts: "QQ群" not in parts and p.suffix.lower() == ".xlsx", cancel)
         return _history(files, {"最新.json"}), find_files(root, 2, lambda p, parts: "QQ群" not in parts and p.suffix.lower() == ".xlsx", cancel)
     if sid in _COMMERCE:
-        folder = {"tickets": "票务演出", "shop_taobao": "淘宝商品", "shop_douyin": "抖音商品",
-                  "shop_bili": "B站小店", "shop_xianyu": "闲鱼商品"}[sid]
-        root = export / folder
+        key = {"tickets": "tickets", "shop_taobao": "taobao_shop", "shop_douyin": "douyin_shop",
+               "shop_bili": "bili_shop", "shop_xianyu": "xianyu_shop"}[sid]
+        root = category(key)
         filename = "event.json" if sid == "tickets" else "item.json"
         def detail(p, parts):
             if sid in {"shop_douyin", "shop_bili"}:
@@ -650,7 +664,7 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
         exports = find_files(root, 3, ext({".xlsx"}), cancel, "导出表") if sid in {"shop_taobao", "shop_douyin", "shop_bili"} else []
         return unique + exports, []
     if sid == "music_info":
-        root = export / "音乐信息"
+        root = category("music_info")
         main = find_files(root, 2, lambda p, parts: len(parts) == 3 and parts[1] == "translated"
                       and p.name.endswith("_full.json"), cancel)
         if probe is not None and main:
@@ -669,26 +683,27 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
         return main, []
     if sid == "music_files":
         custom = convert.get("music_download_custom_dir")
-        root = Path(str(custom)) if convert.get("music_download_use_custom") and custom else export / "歌曲文件"
+        root = Path(str(custom)) if convert.get("music_download_use_custom") and custom else category("music")
         return find_files(root, 3, ext(_MEDIA | _IMAGES), cancel, "歌曲附件属性"), []
     if sid == "music_tag_history":
         return [_db(r, "music_tag_history.db", ("tag_history",))], []
     if sid == "music_playlist":
-        return find_files(export / "音乐信息" / "歌曲合集", 0, lambda p, _: p.suffix.lower() == ".json"
+        return find_files(category("music_info") / "歌曲合集", 0, lambda p, _: p.suffix.lower() == ".json"
                       and p.name.startswith(("result_", "preview_", "journal_")), cancel), []
     if sid == "recording_files":
         return find_files(r["work"], 3, ext(_MEDIA | _IMAGES | {".xml"}), cancel, "录播附件属性", work=True), []
     if sid == "live_record":
         files = []
+        default = (category("live_record"), 3)
+
         def recording_roots():
-            default = (export / "直播录制", 3)
             if probe is not None:
                 yield default
             for item in _recording_roots(r):
                 if probe is None or item != default:
                     yield item
         for root, depth in recording_roots():
-            events = root / "记录数据" if root.name == "直播录制" else root.parent / "记录数据"
+            events = root / "记录数据" if (root, depth) == default else root.parent / "记录数据"
             if probe is not None:
                 saved_events = find_files(events, 0, lambda p, _: p.name.endswith("_录制事件.csv"), cancel, "录制事件")
                 if saved_events:
@@ -701,7 +716,7 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
             files += find_files(events, 0, lambda p, _: p.name.endswith("_录制事件.csv"), cancel, "录制事件")
         return files, []
     if sid in {"bili_danmaku", "douyin_danmaku"}:
-        root = export / ("弹幕文件B站" if sid == "bili_danmaku" else "弹幕文件")
+        root = category("danmaku_bili" if sid == "bili_danmaku" else "danmaku")
         return find_files(root, 2, ext({".xml", ".jsonl", ".ass", ".csv", ".txt"}), cancel), []
     if sid in {"subtitles", "lyrics", "video_segments"}:
         def accepted(p, parts):
@@ -723,7 +738,7 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
         return files, []
     if sid == "livestream_summary":
         # 现行桌面常规保存显式使用统一导出目录，不用遗留 output_dir 代替。
-        root = export / "直播总结"
+        root = category("livestream_summary")
         files = find_files(root, 1, ext({".txt", ".md", ".docx"}), cancel)
         if probe is not None and files:
             return files, []
@@ -731,9 +746,9 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
                         and ("总结" in p.stem or "直播内容" in p.stem), cancel, work=True)
         return _prefer(files), []
     if sid == "cover_maker":
-        return find_files(export / "套版封面", 0, ext(_IMAGES), cancel, "导出封面"), []
+        return find_files(category("cover_output"), 0, ext(_IMAGES), cancel, "导出封面"), []
     if sid == "image_crop":
-        files = find_files(export / "图片裁切", 2, ext(_IMAGES), cancel)
+        files = find_files(category("image_crop"), 2, ext(_IMAGES), cancel)
         files += find_files(r["work"], 3, lambda p, _: p.suffix.lower() in _IMAGES
                         and "_cropped" in p.stem, cancel, work=True)
         return files, []
@@ -749,7 +764,7 @@ def _plan(sid, r, cancel, progress=None, *, probe=None):
             if not work:
                 return [], []
             return find_files(Path(str(work)), 2, ext(_MEDIA | _IMAGES), cancel, "已分类媒体属性"), []
-        root = Path(str(settings["out_dir"])) if settings.get("out_dir") else export / "证书"
+        root = Path(str(settings["out_dir"])) if settings.get("out_dir") else category("certificate")
         files = [_Input(config / "certificate_history.json", config, "证书历史")]
         artifacts = find_files(root, 1, ext(_IMAGES | {".pdf", ".zip"}), cancel, "导出证书")
         for item in artifacts:

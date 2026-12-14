@@ -2,7 +2,7 @@
 """夸克网盘备份 · 无界面定时执行（`main.py --quark-backup` 调用）。
 
 与 GUI「立即备份」共用 `backup.run_all`，只是把日志写进
-`config/quark_backup_task.log`：计划任务由 pythonw / 无控制台 exe 调起时
+`logs/tasks/quark_backup_task.log`：计划任务由 pythonw / 无控制台 exe 调起时
 stdout 不存在，只能靠文件留痕。
 
 退出码：0 = 全部成功或无事可做；1 = 存在失败（含未登录）。
@@ -24,7 +24,7 @@ def _log_path() -> Path:
 
 
 def log(message: str) -> None:
-    """过滤后有界追加；满额或不可安全写入时保留现有日志。"""
+    """过滤后有界追加；写满后续卷，无法安全写入时保留现有日志。"""
     try:
         append_line(_log_path(), message, max_bytes=LOG_MAX_BYTES)
     except Exception:  # noqa: BLE001 - 日志失败不能打断备份

@@ -1177,21 +1177,15 @@ class RecordManager:
     def record_event(self, a, action, detail=""):
         """记录数据/YYYY-MM-DD_录制事件.csv（对齐江湖录播的 append_record_event）。"""
         try:
-            d = os.path.join(self.out_dir(), "..", "记录数据")
-            d = os.path.abspath(d)
-            os.makedirs(d, exist_ok=True)
-            path = os.path.join(d, "%s_录制事件.csv" % time.strftime("%Y-%m-%d"))
-            new = not os.path.exists(path)
-            with open(path, "a", encoding="utf-8-sig", newline="") as f:
-                import csv
-                w = csv.writer(f)
-                if new:
-                    w.writerow(["时间", "平台", "主播名称", "房间号", "动作", "详情"])
-                w.writerow([time.strftime("%Y-%m-%d %H:%M:%S"),
-                            PLATFORMS[a.platform]["name"], a.name or a.room,
-                            a.room, action, detail])
-        except Exception:
-            pass
+            from toolbox.recording_sidecar_output import append_recording_csv
+            path = os.path.join(self.event_dir(), time.strftime("%Y-%m-%d_录制事件.csv"))
+            header = ["时间", "平台", "主播名称", "房间号", "动作", "详情"]
+            row = [time.strftime("%Y-%m-%d %H:%M:%S"), PLATFORMS[a.platform]["name"],
+                   str(a.name or a.room), str(a.room), str(action), str(detail)]
+            if not append_recording_csv(path, row, header):
+                self.emit("录制事件未写入，请检查记录文件和可用空间", "warn")
+        except (OSError, ValueError):
+            self.emit("录制事件目录不可用，请检查保存目录", "warn")
 
     def changed(self):
         try:
@@ -1200,18 +1194,33 @@ class RecordManager:
             pass
 
     # ---------- 目录 ----------
-    def out_dir(self):
-        d = self.settings.get("outdir") or ""
-        if not d:
-            try:
-                from toolbox.config_manager import get_export_dir
-                d = str(get_export_dir() / "直播录制" / PLATFORMS[self.platform]["name"])
-            except Exception:
-                d = os.path.join(os.getcwd(), "download", "直播录制",
-                                 PLATFORMS[self.platform]["name"])
-        os.makedirs(d, exist_ok=True)
-        return d
+    def out_dir(self, *, create=True):
+        """仅在打开目录或实际录制时创建。未配置的平台和 Web 修复共用原默认根。"""
+        from pathlib import Path
+        from toolbox import config_manager as config
+        from toolbox.convert_cache_store import ConvertCacheError
+        from toolbox.native_media_directory import locked_directory
 
+        try:
+            custom = self.settings.get("outdir")
+            if custom:
+                path = Path(custom).expanduser().absolute()
+            else:
+                root = config.configured_export_root()
+                path = root / config.LEGACY_EXPORT_CATEGORIES["live_record"] / PLATFORMS[self.platform]["name"]
+            path = config._check_directory_chain(path)
+            if create:
+                with locked_directory(path, create=True):
+                    pass
+            return str(path)
+        except (OSError, TypeError, ValueError, ConvertCacheError) as exc:
+            raise OSError("录制目录不可用，请检查保存目录和权限") from exc
+
+    def event_dir(self):
+        from toolbox.native_media_directory import locked_directory
+        path = os.path.join(os.path.dirname(self.out_dir(create=False)), "记录数据")
+        with locked_directory(path, create=True):
+            return path
 
     def record_intent(self, a):
         with self._lock:

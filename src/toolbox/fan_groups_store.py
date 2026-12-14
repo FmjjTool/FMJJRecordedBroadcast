@@ -53,7 +53,8 @@ def session(platform, owner_id='', *, write=False, expected=None):
             raise ValueError('粉丝群配置已变化，请重新查询')
         create=write and expected is None
         base = stack.enter_context(locked_directory(root, create=create))
-        folder = stack.enter_context(locked_directory(base.path / '粉丝群', create=create))
+        category = config_manager.export_category_path('fan_groups', base.path)
+        folder = stack.enter_context(locked_directory(category, create=create))
         platform_guard = stack.enter_context(locked_directory(folder.path / LABELS[platform], create=create))
         guard = (stack.enter_context(locked_directory(platform_guard.path / owner_id, create=create))
                  if owner_id else platform_guard)

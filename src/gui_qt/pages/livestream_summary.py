@@ -1318,7 +1318,6 @@ class LivestreamSummaryPage(BasePage):
             self.app.toast("当前有任务在运行，完成后再转发", "info")
             return
         self._open_transfer(text, source_name)
-
     def _open_transfer(self, text, source_name=""):
         if not isinstance(text, str) or not text.strip():
             self.app.toast("这次没有可转发的总结，请先生成或选择有总结的会话", "info")

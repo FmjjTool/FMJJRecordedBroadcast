@@ -65,7 +65,6 @@ class MusicPlaylistPage(BasePage):
         self._events: list[dict] = []
         self._events_loaded = False
         self._setting_event_text = False
-        self._report_dir = service.report_dir()
         self._report_paths: list[Path] = []
         self._platform_supported: dict[str, bool] = {}
         # 结果表「写入」列勾选：key -> MatchItem / 复选框单元格（排序会移动单元格，键跟着走）
@@ -609,8 +608,8 @@ class MusicPlaylistPage(BasePage):
 
     def _write_preview_report(self, plans):
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        path = self._report_dir / f"preview_{stamp}.json"
         try:
+            path = service.report_dir() / f"preview_{stamp}.json"
             service.write_report(path, {
                 "mode": "preview",
                 "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -654,6 +653,12 @@ class MusicPlaylistPage(BasePage):
         if answer != QMessageBox.Yes:
             return
 
+        try:
+            report_dir = service.report_dir()
+        except OSError as exc:
+            self._set_status_text(str(exc))
+            self._log(f"报告目录不可用，未开始写入：{exc}")
+            return
         self._cancel.clear()
         self._set_busy(True)
         self.progress.setRange(0, 0)
@@ -684,7 +689,7 @@ class MusicPlaylistPage(BasePage):
                 slot_note = service.login_slot_label(plan.platform)
                 if slot_note:
                     post_to_main(self._log, f"{plan.platform_name} 建单账号：{slot_note}")
-                journal = self._report_dir / f"journal_{plan.platform}.json"
+                journal = report_dir / f"journal_{plan.platform}.json"
                 try:
                     result = service.apply_plan(
                         plan, cookie,
@@ -719,7 +724,7 @@ class MusicPlaylistPage(BasePage):
                     writeback = {"ok": False, "items": [],
                                  "message": f"回写失败：{exc}"}
                     post_to_main(self._log, f"活动歌单回写失败：{exc}")
-            return results, writeback
+            return results, writeback, report_dir
 
         run_bg(work, self._on_apply_done, owner=self)
 
@@ -734,10 +739,10 @@ class MusicPlaylistPage(BasePage):
             self._set_status_text(err)
             self._log(f"写入失败：{err}")
             return
-        results, writeback = result
+        results, writeback, report_dir = result
 
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        path = self._report_dir / f"result_{stamp}.json"
+        path = report_dir / f"result_{stamp}.json"
         try:
             service.write_report(path, {
                 "mode": "apply",
@@ -806,4 +811,9 @@ class MusicPlaylistPage(BasePage):
         self.log_view.appendPlainText(text)
 
     def _open_report_dir(self):
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._report_dir)))
+        try:
+            directory = service.report_dir()
+        except OSError as exc:
+            self._set_status_text(str(exc))
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(directory)))
