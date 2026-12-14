@@ -18,11 +18,34 @@ from toolbox.share_text import ShareError, clean_share_text, public_link
 MAX_ITEMS = 30
 _LABELS = {"damai": "大麦", "showstart": "秀动", "bilibili_show": "B站会员购",
            "taobao": "淘宝", "douyin": "抖音商城", "bili": "B站小店", "xianyu": "闲鱼"}
-_ROOTS = {"damai": "票务演出", "showstart": "票务演出", "bilibili_show": "票务演出",
-          "taobao": "淘宝商品", "douyin": "抖音商品", "bili": "B站小店", "xianyu": "闲鱼商品"}
+_CATEGORIES = {"damai": "tickets", "showstart": "tickets", "bilibili_show": "tickets",
+               "taobao": "taobao_shop", "douyin": "douyin_shop", "bili": "bili_shop", "xianyu": "xianyu_shop"}
 _TICKETS = frozenset(("damai", "showstart", "bilibili_show"))
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}\Z")
 _BEIJING = timezone(timedelta(hours=8))
+
+# 分享图是手机阅读用的「重点卡」，不是详情页抄本：详情页的长文（演出介绍、
+# 退票政策、须知、嘉宾简介）只保留开头或有限条数，避免同一场演出被拆成
+# 多张图。分页机制仍在，只有确实超出单页容量时才继续分页。
+_BRIEF_DESCRIPTION = 180
+_BRIEF_REFUND = 120
+_BRIEF_FIELD = 80
+_BRIEF_NOTICE = 120
+_NOTICE_MAX = 3
+_FAQ_MAX = 2
+_BRIEF_FAQ = 100
+_GUEST_MAX = 10
+_BRIEF_GUEST_TAG = 40
+_SESSION_MAX = 5
+_TIER_MAX = 8
+
+
+def _brief(value, limit):
+    """按字符截断长文本，保留完整短文本；截断处明确标注来源。"""
+    text = (value or "").strip()
+    if len(text) <= limit:
+        return text
+    return text[:limit].rstrip() + "…（详见演出页面）"
 
 
 class ShareCancelled(ShareError):
@@ -199,33 +222,48 @@ def make_document(request, *, check=None):
             return val if val not in (None, "", [], ()) else getattr(item, attr)
 
         title = f.text(value("title")) or "未命名演出"
-        f.add("演出信息", (f"{label}：{f.text(value(attr))}" for attr, label in (
+        f.add("演出信息", (f"{label}：{_brief(f.text(value(attr)), _BRIEF_FIELD)}"
+                           for attr, label in (
             ("subtitle", "副标题"), ("artists", "艺人"), ("city", "城市"),
             ("venue", "场馆"), ("address", "地址"), ("show_time", "时间"),
             ("show_duration", "演出时长"), ("sale_start", "开售时间"),
             ("price_range", "票价"), ("status", "状态"), ("merchant", "主办方"),
             ("category", "分类")) if value(attr) not in (None, "")))
-        f.add("演出介绍", (value("description_text"),))
-        f.add("退票政策", (value("refund_policy"),))
-        for notice in f.sequence(value("notice_items")):
+        f.add("演出介绍", (_brief(f.text(value("description_text")), _BRIEF_DESCRIPTION),))
+        f.add("退票政策", (_brief(f.text(value("refund_policy")), _BRIEF_REFUND),))
+        notices = []
+        for notice in f.sequence(value("notice_items"))[:_NOTICE_MAX]:
             if type(notice) is dict:
-                f.add("购票须知", (f.text(notice.get("标题", "")) + "\n" + f.text(notice.get("内容", "")),))
+                notices.append(_brief(
+                    f.text(notice.get("标题", "")) + "：" + f.text(notice.get("内容", "")),
+                    _BRIEF_NOTICE))
             else:
-                f.add("购票须知", (notice,))
-        f.add("常见问题", f.sequence(value("faqs")))
+                notices.append(_brief(f.text(notice), _BRIEF_NOTICE))
+        f.add("购票须知", notices)
+        f.add("常见问题", tuple(_brief(f.text(row), _BRIEF_FAQ)
+                              for row in f.sequence(value("faqs"))[:_FAQ_MAX]))
         f.add("标签", f.sequence(value("tags")))
-        for guest in f.sequence(value("guests_detail")):
+        guests = []
+        for guest in f.sequence(value("guests_detail"))[:_GUEST_MAX]:
             if type(guest) is not dict:
                 raise ShareError("嘉宾资料格式无效")
-            f.add("嘉宾", ("\n".join(f.text(guest.get(k, "")) for k in ("名字", "标签", "简介")),))
-        sessions = f.sequence(value("sessions"))
+            name = f.text(guest.get("名字", ""))
+            tag = _brief(f.text(guest.get("标签", "")), _BRIEF_GUEST_TAG)
+            guests.append((name + ("｜" + tag if tag else "")) if (name or tag) else "")
+        f.add("嘉宾", guests)
+        price_hint = _brief(f.text(value("price_range")), _BRIEF_FIELD)
+        sessions = f.sequence(value("sessions"))[:_SESSION_MAX]
         for s in sessions:
             name, start = _get(s, "name", _get(s, "场次")), _get(s, "start_time", _get(s, "开始时间"))
             rows = [f.text(name) + " " + f.text(start)]
-            for t in f.sequence(_get(s, "tickets", _get(s, "票档", ()))):
+            tiered = False
+            for t in f.sequence(_get(s, "tickets", _get(s, "票档", ())))[:_TIER_MAX]:
+                tiered = True
                 rows.append(" | ".join(f.text(_get(t, attr, _get(t, label)))
                                        for attr, label in (("name", "名称"), ("price", "价格"),
                                                            ("status", "状态"), ("desc", "说明"))))
+            if not tiered and price_hint:
+                rows.append(f"票价：{price_hint}（未取得分档明细，以购票页为准）")
             f.add("场次与票档", rows)
         hints = detail if detail is not None and detail.image_dir else item
         directory, files = _local_hints(hints, "image_dir", ("local_cover", "local_poster"))
@@ -447,8 +485,9 @@ def _identity_and_files(doc, folder, batch):
 def _cover(doc, export_root, batch):
     from toolbox.image_safety import ImageSafetyError, image_raster, read_image_bytes
     from toolbox.media_file_guard import locked_directory
-    root = export_root / _ROOTS[doc.platform]
+    from toolbox.config_manager import export_category_path
     try:
+        root = export_category_path(_CATEGORIES[doc.platform], export_root)
         with locked_directory(root):
             for folder in _archive_candidates(doc, root, batch):
                 batch.check()

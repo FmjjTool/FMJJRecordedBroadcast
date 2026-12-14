@@ -707,7 +707,11 @@ class TicketsPage(BasePage):
                 lines.append(f"【{name}】{st}")
                 tiers = s.get("票档") or []
                 if not tiers:
-                    lines.append("  （无票档数据）")
+                    hint = str(s.get("票价") or d.get("票价") or "").strip()
+                    if hint:
+                        lines.append(f"  · 票价：{hint}（平台未公开分档明细，以购票页为准）")
+                    else:
+                        lines.append("  （未取得票档数据）")
                 for t in tiers:
                     parts = [t.get("名称") or "", t.get("价格") or ""]
                     if t.get("状态"):
