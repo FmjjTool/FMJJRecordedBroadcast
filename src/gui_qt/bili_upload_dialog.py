@@ -734,6 +734,8 @@ class BiliUploadDialog(QDialog):
                     text += "；" + result["season_note"]
                 if result.get("cover_note"):
                     text += "；" + result["cover_note"]
+                if result.get("recovered_note"):
+                    text += "；" + result["recovered_note"]
                 self.status.setText(text)
         run_bg(work, done, owner=self._owner)
 

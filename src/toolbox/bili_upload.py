@@ -51,6 +51,11 @@ CREATION_STATEMENTS = (
 SEASON_LIST_API = "https://member.bilibili.com/x2/creative/web/seasons"
 SEASON_AID_API = "https://member.bilibili.com/x2/creative/web/season/aid"
 SEASON_SWITCH_API = "https://member.bilibili.com/x2/creative/web/season/switch"
+# 投稿响应丢失后只读核对：稿件管理列表按状态过滤，只读最近几页。
+ARCHIVE_LIST_API = "https://member.bilibili.com/x/web/archives"
+ARCHIVE_STATUS = "is_pubing,pubed,not_pubed"
+ARCHIVE_PAGES = 2       # 核对只看最近两页，不为一次校对翻整本稿件
+ARCHIVE_WINDOW = 900    # 只认投稿尝试前 15 分钟之后创建的稿件，避免认到同日同标题的旧稿
 # 预上传节点按序尝试：某个节点的域名/连接不通时换下一个，避免整场投稿卡在第 1 个分片。
 UPLOAD_CDNS = ("bda2", "alia", "cos")
 UPLOAD_THREADS = 3       # 并行分片线程数默认值（与 biliup 默认一致）
@@ -936,6 +941,62 @@ class BiliUploader:
             return "", "B站返回的封面地址不在受控域名内，本次改为不带封面投稿"
         return url, ""
 
+    def recorded_aids(self):
+        """本机已登记的稿件 aid；读不到历史返回 None，调用方不得据此认领稿件。"""
+        try:
+            records = self.history.recent()
+        except UploadError:
+            return None
+        aids = set()
+        for _key, _state, data in records:
+            result = data.get('result') if type(data) is dict else None
+            if type(result) is dict and type(result.get('aid')) is int:
+                aids.add(result['aid'])
+        return aids
+
+    def confirm_submitted(self, title, not_before):
+        """投稿请求结果不明时，用稿件列表只读核对是否已经收稿。
+
+        返回 (result, checked)：checked 为 True 表示列表结构已核实；
+        result 为 {'aid','bvid'} 才代表确认收稿。网络或结构异常一律
+        (None, False)，让调用方继续保留“结果不明”的防重状态。
+        """
+        wanted = str(title or '').strip()[:80]
+        if not wanted:
+            return None, False
+        for page in range(1, ARCHIVE_PAGES + 1):
+            try:
+                data = self._require_ok(self._json(self.member, "GET", ARCHIVE_LIST_API,
+                                                   params={"status": ARCHIVE_STATUS, "pn": page}))
+            except UploadError:
+                return None, False
+            meta, audits = data.get('page'), data.get('arc_audits')
+            if (type(meta) is not dict or type(meta.get('ps')) is not int or not 0 < meta['ps'] <= 100
+                    or type(meta.get('count')) is not int or meta['count'] < 0):
+                return None, False
+            if audits is None:
+                if meta['count'] == 0:
+                    return None, True
+                return None, False
+            if type(audits) is not list or len(audits) > meta['ps']:
+                return None, False
+            for item in audits:
+                archive = item.get('Archive') if type(item) is dict else None
+                if type(archive) is not dict:
+                    return None, False
+                aid, bvid, name = archive.get('aid'), archive.get('bvid'), archive.get('title')
+                if (type(aid) is not int or not 0 < aid < 2**63 or type(bvid) is not str
+                        or re.fullmatch(r'BV[0-9A-Za-z]{10}', bvid) is None
+                        or type(name) is not str):
+                    return None, False
+                created = archive.get('ptime') if type(archive.get('ptime')) is int else archive.get('ctime')
+                if (type(created) is int and created >= not_before
+                        and name.strip()[:80] == wanted):
+                    return {"aid": aid, "bvid": bvid}, True
+            if len(audits) < meta['ps'] or page * meta['ps'] >= meta['count']:
+                return None, True
+        return None, True
+
     def run(self, paths, settings, *, expected=None):
         from .recording_file_store import recording_directory
         if (type(paths) is not list or not 1 <= len(paths) <= 20 or type(settings) is not dict
@@ -1007,6 +1068,7 @@ class BiliUploader:
         self.task_key, self.task_state = key, 'uploading'
         status = "failed"
         joined = ""
+        attempted_at = 0
         try:
             videos = task.get('videos')
             if type(videos) is not list or len(videos) > len(paths):
@@ -1047,6 +1109,7 @@ class BiliUploader:
             # 从此处开始，超时/取消均不能证明服务器未收稿，禁止自动重发。
             status = "uncertain"
             self.history.save(key, "submitting", task)
+            attempted_at = int(time.time()) - ARCHIVE_WINDOW
             response = self._json(self.member, "POST", "https://member.bilibili.com/x/vu/web/add/v3",
                                    params={"csrf": self.csrf}, json=metadata)
             if type(response.get('code')) is not int:
@@ -1078,6 +1141,21 @@ class BiliUploader:
             if status == 'uncertain':
                 # 只有 add/v3 已经发出时才可能产生稿件，必须保留防重状态。
                 task['uncertain_stage'] = 'external_write'
+                # 投稿响应丢失不等于投稿失败：先只读核对稿件列表，能确认收稿就直接收口。
+                result, checked = (None, False)
+                if attempted_at and not self.cancel.is_set():
+                    result, checked = self.confirm_submitted(metadata["title"], attempted_at)
+                known = self.recorded_aids() if result is not None else None
+                if result is not None and known is not None and result["aid"] not in known:
+                    task['result'] = result
+                    status = 'published'
+                    return {"state": status, **result, "task": key, "title": metadata["title"],
+                            "season": "", "season_note": season_note, "cover_note": cover_note,
+                            "recovered_note": "投稿响应丢失，已按稿件列表核对确认收稿；"
+                                              "合集如需加入请在 B站投稿管理核对"}
+                if checked and result is None:
+                    raise UploadUncertainError(
+                        '投稿响应丢失；已核对稿件列表未见本次稿件，可在上传历史解除防重后重试') from None
                 raise
             # 分片、合并、封面阶段都不会创建稿件：保持可重试，不要求人工核对。
             raise UploadError(f"{error}；此时还没有创建稿件，可直接重试") from None

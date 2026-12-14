@@ -26,6 +26,8 @@ _MEMBER_ROUTES = {
     ('GET', 'member.bilibili.com', '/x2/creative/web/seasons'),
     ('GET', 'member.bilibili.com', '/x2/creative/web/season/aid'),
     ('GET', 'member.bilibili.com', '/preupload'),
+    # 投稿响应丢失后的只读核对：只按状态分页读稿件列表，不写任何内容。
+    ('GET', 'member.bilibili.com', '/x/web/archives'),
     ('POST', 'member.bilibili.com', '/x2/creative/web/season/switch'),
     ('POST', 'member.bilibili.com', '/x/vu/web/cover/up'),
     ('POST', 'member.bilibili.com', '/x/vu/web/add/v3'),
