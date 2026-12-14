@@ -541,30 +541,44 @@ def _notify(callback, value):
             pass  # observers cannot turn a published page into a failed save
 
 
-_FIT_DROP = ("常见问题", "标签", "嘉宾", "演出介绍", "购票须知")
+_FIT_DROP = ("常见问题", "标签", "嘉宾", "演出介绍", "购票须知", "退票政策")
+_FIT_LEVELS = ((70, 6), (50, 4), (40, 3), (32, 2), (24, 1))
 
 
 def _fit_single_page(doc, render, check):
-    """票务分享优先单页：超长时先丢次要区块，仍超长才允许分页。
+    """票务分享硬性单页：每场只出一张，先丢次要区块，再压行，绝不追加页。
 
-    重点排序：演出信息 / 场次与票档 / 退票政策 / 公开链接 保留；常见问题、
-    标签、演出介绍、购票须知、嘉宾 依次省略（重点版已截断，通常不会触发）。
+    重点排序：演出信息 / 场次与票档 / 公开链接 保留；常见问题、标签、嘉宾、
+    演出介绍、购票须知、退票政策 依次省略。任何输入都只返回单页文档。
     """
     sections = list(doc.sections)
-    if len(render.plan_share_card(doc.title, sections, check=check)) <= 1:
+
+    def page_count(rows):
+        try:
+            return len(render.plan_share_card(doc.title, rows, check=check))
+        except render.ShareRenderError:
+            # 超过 16 页等极端输入同样按「放不下」处理，继续压缩而不是报错。
+            return 99
+
+    if page_count(sections) <= 1:
         return doc
     for name in _FIT_DROP:
         trimmed = [(h, rows) for h, rows in sections if h != name]
-        if len(trimmed) == len(sections):
+        if len(trimmed) == len(sections) or not trimmed:
             continue
         sections = trimmed
-        if len(render.plan_share_card(doc.title, sections, check=check)) <= 1:
+        if page_count(sections) <= 1:
             return replace(doc, sections=tuple(sections))
-    compact = [(h, tuple(r[:70] + ("…" if len(r) > 70 else "") for r in rows[:6]))
-               for h, rows in sections]
-    if len(render.plan_share_card(doc.title, compact, check=check)) <= 1:
-        return replace(doc, sections=tuple(compact))
-    return replace(doc, sections=tuple(sections))
+    for limit, cap in _FIT_LEVELS:
+        compact = [(h, tuple(r[:limit] + ("…" if len(r) > limit else "")
+                             for r in rows[:cap])) for h, rows in sections]
+        if page_count(compact) <= 1:
+            return replace(doc, sections=tuple(compact))
+        sections = compact
+    # 正常标题下走不到这里；保留最小可读内容，仍只输出一张。
+    title = doc.title if len(doc.title) <= 60 else doc.title[:60] + "…"
+    tiny = [(h, tuple(r[:20] for r in rows[:1])) for h, rows in sections[:4]]
+    return replace(doc, title=title, sections=tuple(tiny))
 
 
 def export_share_cards(requests, output_dir, *, export_root=None, theme="light",
