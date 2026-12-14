@@ -144,6 +144,7 @@ class LivestreamSummaryPage(BasePage):
             self, self._history_settings,
             ready_provider=lambda: self.mode_combo.currentData() != "rule")
         self.history_panel.busyChanged.connect(self._history_busy_changed)
+        self.history_panel.transferRequested.connect(self._transfer_history)
         self.tabs.addTab(self.history_panel, "历史会话")
         self.tabs.currentChanged.connect(self._tab_changed)
         root.addWidget(self.tabs, 1)
@@ -1308,10 +1309,22 @@ class LivestreamSummaryPage(BasePage):
         if (self._running or self._history_running or not self._result_text
                 or not self.transfer_btn.isEnabled()):
             return
+        self._open_transfer(self._result_text,
+                            self._result_source.name if self._result_source else "")
+
+    def _transfer_history(self, text, source_name=""):
+        """历史会话：用该次保存的初次总结打开同一个转发窗口。"""
+        if self._running or self._history_running:
+            self.app.toast("当前有任务在运行，完成后再转发", "info")
+            return
+        self._open_transfer(text, source_name)
+
+    def _open_transfer(self, text, source_name=""):
+        if not isinstance(text, str) or not text.strip():
+            self.app.toast("这次没有可转发的总结，请先生成或选择有总结的会话", "info")
+            return
         from gui_qt.summary_tcdoc_dialog import SummaryTcdocDialog
-        window = SummaryTcdocDialog(
-            self.app, self._result_text,
-            self._result_source.name if self._result_source else "", self)
+        window = SummaryTcdocDialog(self.app, text, source_name, self)
         self._transfer_windows.append(window)
         window.finished.connect(lambda _result: self._transfer_windows.remove(window)
                                 if window in self._transfer_windows else None)

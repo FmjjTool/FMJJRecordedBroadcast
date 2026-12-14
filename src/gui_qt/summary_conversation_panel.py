@@ -23,6 +23,7 @@ from toolbox.livestream_summary.client import CancelledError
 
 class SummaryConversationPanel(QWidget):
     busyChanged = Signal(bool)
+    transferRequested = Signal(str, str)   # 已保存的初次总结正文、来源名
     PAGE_SIZE = 200
 
     def __init__(self, owner, settings_provider: Callable, *, ready_provider: Callable):
@@ -126,6 +127,9 @@ class SummaryConversationPanel(QWidget):
         self.status_label.setWordWrap(True)
         self.status_label.setProperty("role", "caption")
         actions.addWidget(self.status_label, 1)
+        self.transfer_btn = self._button("转发腾讯文档…", "upload", self._transfer)
+        self.transfer_btn.setToolTip("把该场保存的初次总结写入所选直播记录的 AI 摘要")
+        actions.addWidget(self.transfer_btn)
         self.stop_btn = self._button("停止", "stop", self.stop)
         actions.addWidget(self.stop_btn)
         self.send_btn = self._button("发送追问", "message", self._send, primary=True)
@@ -197,6 +201,10 @@ class SummaryConversationPanel(QWidget):
             ready and self.question_edit.toPlainText().strip()
             and not self._reading and not self._listing))
         self.stop_btn.setEnabled(self._sending and self._cancel is not None and not self._cancel.is_set())
+        summary = str((self._conversation or {}).get("summary") or "").strip()
+        self.transfer_btn.setEnabled(bool(
+            summary and not self._sending and not self._reading
+            and not self._listing and not self._external_busy))
 
     def _search(self):
         if self._sending or self._listing:
@@ -323,6 +331,16 @@ class SummaryConversationPanel(QWidget):
             lines.extend(["", label, message.get("content", "")])
         self.chat_view.setPlainText("\n".join(lines))
         self.status_label.setText("已载入此场直播的完整原文、初次总结和问答。")
+
+    def _transfer(self):
+        """转发该会话保存的初次总结；追问内容不参与写入。"""
+        data = self._conversation or {}
+        text = str(data.get("summary") or "")
+        if (not text.strip() or self._sending or self._reading
+                or self._listing or self._external_busy):
+            return
+        self.transferRequested.emit(
+            text, str(data.get("source_name") or data.get("title") or ""))
 
     def _send(self):
         if (self._sending or self._external_busy or self._reading
