@@ -260,8 +260,14 @@ class SummaryTcdocDialog(QDialog):
         submit = question.addButton("写入摘要", QMessageBox.AcceptRole)
         question.setDefaultButton(cancel)
         question.setEscapeButton(cancel)
+        confirmed = {"ok": False}
+        # 不比较 clickedButton() 的对象身份：真实窗口里按钮包装对象可能不同，
+        # 一旦判不相等就会静默返回，表现正是"点了写入毫无反应"。
+        submit.clicked.connect(lambda: confirmed.__setitem__("ok", True))
         question.exec()
-        if question.clickedButton() != submit:
+        if not confirmed["ok"]:
+            log.info("摘要转发：确认框未确认（取消 / 关闭），放弃本次写入")
+            self.status_label.setText("已取消写入；需要写入时再点「确认写入…」")
             return
         preview_id = self._preview["preview_id"]
         record_id = row["record_id"]
