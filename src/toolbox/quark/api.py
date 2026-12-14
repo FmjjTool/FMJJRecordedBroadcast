@@ -549,9 +549,12 @@ class QuarkClient:
             })
             data = payload.get('data') if isinstance(payload, dict) else None
             if not isinstance(data, dict):
-                raise QuarkError(-1, '列表响应结构已变化')
+                raise QuarkError(-1, '夸克云端目录列表响应结构已变化')
             batch = data.get('list')
-            guard.take(batch)
+            try:
+                guard.take(batch)
+            except NetdiskHTTPError as exc:
+                raise NetdiskHTTPError(f'夸克云端目录{exc}') from None
             # 原始接口也在整页及分页元信息通过后才输出，不能漏出前半页。
             batch = [self._checked_list_item(item, fid) for item in batch]
             total = self._list_metadata(payload, data, page, page_size)
@@ -964,7 +967,7 @@ class QuarkClient:
         etag = resp.headers.get('ETag') or resp.headers.get('Etag')
         return self._pds_etag(etag)
 
-    def _pds_list_parts(self, task_id: str) -> tuple[dict[int, str], int]:
+    def _pds_list_parts(self, task_id: str, *, expected_fid: str) -> tuple[dict[int, str], int]:
         """断点续传：服务端已收到的分片 {part_no: etag} 与完成状态。"""
         done: dict[int, str] = {}
         marker = 0
@@ -978,14 +981,30 @@ class QuarkClient:
             data = payload.get('data')
             if (not isinstance(data, dict) or type(data.get('finish_status')) is not int
                     or data['finish_status'] not in (0, 1, 2)):
-                raise QuarkError(-1, 'PDS 服务端续传状态异常，已停止')
+                raise QuarkError(-1, '夸克上传分片列表状态异常，已停止')
+            if (('task_id' in data and data['task_id'] != task_id)
+                    or ('fid' in data and self._pds_id(data['fid']) != expected_fid)):
+                raise QuarkError(-1, '夸克上传分片列表与原任务不符，已停止')
             if marker and status != data['finish_status']:
-                raise QuarkError(-1, 'PDS 服务端分页状态不一致，已停止')
+                raise QuarkError(-1, '夸克上传分片列表分页状态不一致，已停止')
             status = data['finish_status']
             batch = data.get('uploaded_parts')
+            # 首次查询已完成的任务可能没有分片明细。只允许转入原文件的只读确认，
+            # 不能将未完成任务或第二页的缺失清单解释为“没有已上传分片”。
+            if batch is None:
+                cursor = data.get('next_part_number_marker')
+                at_end = cursor in (None, '', '0') or (type(cursor) is int and cursor == 0)
+                if (status == 2 and not marker and expected_fid and at_end
+                        and data.get('is_truncated', False) is False
+                        and data.get('has_more', False) is False):
+                    return done, status
+                raise NetdiskHTTPError('夸克上传分片列表缺失，无法确认任务进度，已停止')
             if isinstance(batch, dict):
                 batch = [batch]
-            guard.take(batch)
+            try:
+                guard.take(batch)
+            except NetdiskHTTPError as exc:
+                raise NetdiskHTTPError(f'夸克上传分片{exc}') from None
             for item in batch:
                 number = item.get('part_number')
                 if (type(number) is not int or not 1 <= number <= PDS_MAX_PARTS
@@ -1103,7 +1122,7 @@ class QuarkClient:
             return max(0, min(part_size, size - offset))
 
         # 先只读核对原任务。已完成任务不再重发有副作用的秒传探测。
-        server_parts, status = self._pds_list_parts(task_id)
+        server_parts, status = self._pds_list_parts(task_id, expected_fid=pre.get('fid', ''))
         if any(n > total or (n in etags and etags[n] != tag)
                for n, tag in server_parts.items()):
             raise QuarkError(-1, 'PDS 服务端分片与断点不符，已保留并停止')

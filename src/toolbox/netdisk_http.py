@@ -124,6 +124,10 @@ def load_json_object(content):
     return parsed
 
 
+class EmptyUploadSource(NetdiskHTTPError):
+    """通过路径和普通文件校验，但内容为空，禁止直接上传。"""
+
+
 def validate_upload_source(local_path):
     """在任何云端副作用前检查本地源；不改变调用者的状态库路径键。"""
     try:
@@ -133,10 +137,12 @@ def validate_upload_source(local_path):
             if stat.S_ISLNK(info.st_mode) or getattr(info, 'st_file_attributes', 0) & 0x400:
                 raise ValueError('link')
         info = path.stat()
-        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= 1024 ** 4:
+        if not stat.S_ISREG(info.st_mode) or not 0 <= info.st_size <= 1024 ** 4:
             raise ValueError('size')
     except Exception:
         raise NetdiskHTTPError('上传文件不是受控普通文件或大小超限') from None
+    if info.st_size == 0:
+        raise EmptyUploadSource('0 字节文件不能上传')
     return path, info
 
 

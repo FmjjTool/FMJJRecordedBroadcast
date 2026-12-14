@@ -230,6 +230,18 @@ def _selected_files(mapping, days, *, files=None, stop_event=None):
             yield path, rel
 
 
+def _prioritize_danmaku(files: list[tuple[Path, str]]) -> None:
+    """只交换同目录、同场次的封面和弹幕，避免封面异常让弹幕留在未执行队列。"""
+    covers = {}
+    for index, (_, rel) in enumerate(files):
+        if rel.endswith("_封面.jpg"):
+            covers[rel.removesuffix("_封面.jpg")] = index
+        elif rel.endswith("_弹幕.jsonl"):
+            cover = covers.pop(rel.removesuffix("_弹幕.jsonl"), None)
+            if cover is not None:
+                files[cover], files[index] = files[index], files[cover]
+
+
 def available_dates(mappings: list[Mapping], stop_event=None) -> list[dict]:
     """复用备份扫描口径生成可勾选日期及文件数；无网络/凭据/写入副作用。"""
     spans = Counter()
@@ -273,6 +285,8 @@ def _client_stop_reason(client) -> str:
         try:
             session.check_active()
         except Exception:
+            if session.provider == "quark":
+                return "本次夸克备份已停止，请查看本次运行日志"
             return "网盘连接或任务身份已失效，已停止该网盘的剩余队列"
     return ""
 
@@ -365,6 +379,9 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
                           remote_dir=mapping.remote_dir, started_at=_now())
     files = (list(_selected_files(mapping, days, files=_planned_files))
              if mapping.local_dir else [])
+    is_quark = (mapping.provider or "quark") == "quark"
+    if is_quark:
+        _prioritize_danmaku(files)
     result.scanned = len(files)
     original_progress = progress
 
@@ -405,7 +422,7 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
     try:
         if client is None:
             client = build_client(mapping.provider)
-        from toolbox.netdisk_http import (NetdiskSession, bind_resume,
+        from toolbox.netdisk_http import (EmptyUploadSource, NetdiskSession, bind_resume,
                                          validate_remote_dir, validate_upload_source)
         if isinstance(getattr(client, 'session', None), NetdiskSession):
             client.session.cancelled = stop_event.is_set if stop_event is not None else None
@@ -467,7 +484,15 @@ def run_mapping(mapping: Mapping, client=None, progress=None, log=None,
         _emit(progress, phase="run", current=index - 1, total=total,
               percent=_percent(), name=rel)
         try:
-            _checked_path, stat = validate_upload_source(path)
+            try:
+                _checked_path, stat = validate_upload_source(path)
+            except EmptyUploadSource:
+                if not is_quark or not path.name.endswith(("_弹幕.jsonl", ".ffmpeg.log")):
+                    raise
+                result.skipped += 1
+                _say(log, f"跳过 0 字节空文件：{rel}")
+                file_done(rel, 0, "skipped")
+                continue
             remote_dir = validate_remote_dir(_remote_path(mapping, rel))
             resume = state.ResumeHandle(mapping.provider or "quark", str(path),
                                         stat.st_size, stat.st_mtime, remote_dir)
