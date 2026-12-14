@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from toolbox import download_ops
+from toolbox.platform_names import MEDIA_PLATFORM_NAMES
 from gui_qt import theme
 from gui_qt.common import FlowLayout, _collect, icon_button, post_to_main, refresh_results_count, run_bg
 from gui_qt.navigation import line_icon
@@ -564,12 +565,14 @@ class InfoAccountsPage(BasePage):
             return
         groups = self._groups()
         for i, a in enumerate(accounts, 1):
-            plat = URLRecognizer.recognize(a.url) or "?"
-            if plat == "bilibili":
+            plat_key = URLRecognizer.recognize(a.url) or ""
+            if plat_key == "bilibili":
                 from accounts_manager import infer_kind_from_url
                 kind = getattr(a, "kind", "") or infer_kind_from_url(a.url)
                 # 自动（无 /video /dynamic 后缀的主页链接）实际按「作品+动态」混合采集
                 plat = f"B站·{self._KIND_TAG.get(kind, '作品+动态')}"
+            else:
+                plat = MEDIA_PLATFORM_NAMES.get(plat_key, plat_key) or "未知平台"
             name = (a.name or a.note or "").strip() or "未命名账号"
             group_names = []
             for index, gid in enumerate(a.group_ids):
@@ -578,7 +581,7 @@ class InfoAccountsPage(BasePage):
                     group_name = (a.group_name or "").strip()
                 group_names.append(group_name or "未命名分组")
             group_text = "、".join(group_names) or "无分组"
-            item = QListWidgetItem(f"{name}[{group_text}]")
+            item = QListWidgetItem(f"{name}[{plat}][{group_text}]")
             item.setToolTip(
                 f"账号 {i}：{name}\n平台：{plat}\n链接：{a.url}\n"
                 f"分组：{group_text}" + (f"（{','.join(a.group_ids)}）" if a.group_ids else ""))
