@@ -1212,7 +1212,8 @@ def _damai_browser_search(keyword: str, log=None) -> tuple:
                                 "performance": a.get("performanceCount") or 0})
             return out
 
-        with sync_playwright(timeout=httpx.browser_timeout()) as p:
+        with sync_playwright(
+                timeout=httpx.browser_timeout(cap=httpx.BROWSER_CHANNEL_SECONDS)) as p:
             browser = pw_launch(p, headless=True, args=[
                 "--disable-blink-features=AutomationControlled", "--no-sandbox"])
             try:
@@ -1251,36 +1252,32 @@ def _damai_browser_search(keyword: str, log=None) -> tuple:
                 # （fill+回车在 SPA 受控输入框上不触发状态更新，实测无效）
                 page.goto(
                     f"https://m.damai.cn/shows/search.html?keyword={quote(keyword)}",
-                    wait_until="domcontentloaded", timeout=30000)
+                    wait_until="domcontentloaded", timeout=10000)
                 try:
-                    page.wait_for_selector("input", timeout=8000)
+                    page.wait_for_selector("input", timeout=4000)
                 except Exception:
                     pass
-                page.wait_for_timeout(6000)
+                page.wait_for_timeout(3500)
                 page.mouse.wheel(0, 1000)   # 滚一屏触发懒加载
-                page.wait_for_timeout(2000)
+                page.wait_for_timeout(800)
             finally:
                 browser.close()
         if not state["confirmed"] and not state["blocked"]:
             raise RuntimeError("大麦搜索响应未确认，请稍后重试")
         return hits, artists, state["blocked"]
 
-    # RGV587 滑块风控有波动性（连续高频请求会触发），被拦时隔几秒重试一次
-    hits: list = []
-    artists: list = []
-    for attempt in range(2):
-        try:
-            hits, artists, blocked = _run_once()
-        except Exception as e:
-            msg = str(e)
-            if "ERR_CONNECTION" in msg or "ERR_NAME" in msg or "Timeout" in msg:
-                raise RuntimeError("大麦连接失败（可能触发风控限流，请稍后再试）")
-            raise
-        if hits or artists or not blocked:
-            return hits, artists
-        if attempt == 0:
-            time.sleep(5)
-    raise RuntimeError("大麦搜索暂时受限，请稍后重试")
+    # RGV587 滑块风控有波动性，但重试会让单通道耗时翻倍；这里只跑一次，
+    # 受限时直接给出明确提示，由用户决定是否稍后再试。
+    try:
+        hits, artists, blocked = _run_once()
+    except Exception as e:
+        msg = str(e)
+        if "ERR_CONNECTION" in msg or "ERR_NAME" in msg or "Timeout" in msg:
+            raise RuntimeError("大麦连接失败（可能触发风控限流，请稍后再试）")
+        raise
+    if blocked and not hits and not artists:
+        raise RuntimeError("大麦搜索暂时受限（风控），本次已跳过")
+    return hits, artists
 
 
 def _damai_search_keyword(keyword: str, log=None) -> list:
@@ -1348,7 +1345,8 @@ def _showstart_api_search(keyword: str, pages: int = 1, log=None) -> tuple:
 
     events: list = []
     total = 0
-    with sync_playwright(timeout=httpx.browser_timeout()) as p:
+    with sync_playwright(
+            timeout=httpx.browser_timeout(cap=httpx.BROWSER_CHANNEL_SECONDS)) as p:
         browser = pw_launch(p, headless=True, args=[
             "--disable-blink-features=AutomationControlled", "--no-sandbox"])
         try:
@@ -1357,20 +1355,24 @@ def _showstart_api_search(keyword: str, pages: int = 1, log=None) -> tuple:
                 locale="zh-CN", timezone_id="Asia/Shanghai")
             page = ctx.new_page()
             page.goto(_SHOWSTART_LIST_PAGE, wait_until="domcontentloaded",
-                      timeout=45000)
-            page.wait_for_timeout(2500)
+                      timeout=12000)
+            page.wait_for_timeout(1200)
             if not page.evaluate("!!(window.$nuxt && window.$nuxt.$axios)"):
                 raise RuntimeError("秀动页面 axios 未就绪（页面结构可能再变）")
             for pg_no in range(1, max(1, pages) + 1):
                 body = dict(_SHOWSTART_LIST_BODY)
                 body["pageNo"] = pg_no
                 body["keyword"] = keyword
+                # 页面内请求必须有超时：接口不响应时 evaluate 会一直等，
+                # 驱动超时后异常也无法安全回收。
                 data = page.evaluate(
-                    """async (body) => {
-                        const r = await window.$nuxt.$axios.post(
-                            '/web/activity/list', body);
+                    """async (arg) => {
+                        const r = await Promise.race([
+                            window.$nuxt.$axios.post('/web/activity/list', arg.body),
+                            new Promise((_, reject) =>
+                                setTimeout(() => reject(new Error('timeout')), arg.ms))]);
                         return r.data || {};
-                    }""", body)
+                    }""", {"body": body, "ms": 8000})
                 if not isinstance(data, dict) or str(data.get("state")) != "1":
                     raise RuntimeError("秀动搜索响应未确认，请稍后重试")
                 res = data.get("result") or {}
@@ -1450,7 +1452,8 @@ def _showstart_search_artist(keyword: str, log=None) -> tuple:
     keyword = (keyword or "").strip()
     if not keyword:
         return "", ""
-    with sync_playwright(timeout=httpx.browser_timeout()) as p:
+    with sync_playwright(
+            timeout=httpx.browser_timeout(cap=httpx.BROWSER_CHANNEL_SECONDS)) as p:
         browser = pw_launch(p, headless=True, args=[
             "--disable-blink-features=AutomationControlled", "--no-sandbox"])
         try:
@@ -1459,19 +1462,21 @@ def _showstart_search_artist(keyword: str, log=None) -> tuple:
                 locale="zh-CN", timezone_id="Asia/Shanghai")
             page = ctx.new_page()
             page.goto("https://www.showstart.com/artist/list",
-                      wait_until="domcontentloaded", timeout=45000)
-            page.wait_for_timeout(2000)
+                      wait_until="domcontentloaded", timeout=12000)
+            page.wait_for_timeout(1200)
             if not page.evaluate("!!(window.$nuxt && window.$nuxt.$axios)"):
                 raise RuntimeError("秀动艺人页 axios 未就绪（页面结构可能再变）")
             data = page.evaluate(
-                """async (kw) => {
-                    const r = await window.$nuxt.$axios({
-                        url: '/web/performer/list', method: 'post',
-                        params: {searchKeyword: kw, styleId: '',
-                                 pageNo: 1, pageSize: 12}
-                    });
+                """async (arg) => {
+                    const r = await Promise.race([
+                        window.$nuxt.$axios({
+                            url: '/web/performer/list', method: 'post',
+                            params: {searchKeyword: arg.kw, styleId: '',
+                                     pageNo: 1, pageSize: 12}}),
+                        new Promise((_, reject) =>
+                            setTimeout(() => reject(new Error('timeout')), arg.ms))]);
                     return r.data || {};
-                }""", keyword)
+                }""", {"kw": keyword, "ms": 8000})
             if not isinstance(data, dict) or str(data.get("state")) != "1":
                 raise RuntimeError("秀动艺人搜索响应未确认，请稍后重试")
         finally:
@@ -1492,6 +1497,8 @@ def _showstart_search_keyword(keyword: str, log=None) -> list:
     try:
         events, _total = _showstart_api_search(keyword, log=log)
         return events
+    except httpx.TicketCancelled:
+        raise
     except Exception as e:
         if log:
             log(f"  秀动接口通道失败，退回 SSR 解析: {str(e)[:100]}")
@@ -1515,6 +1522,16 @@ def _merge_events(*groups) -> list:
     return out
 
 
+def _channel_failure(exc) -> str:
+    """通道异常 → 界面短提示；驱动/预算超时统一归为「超时已跳过」。"""
+    text = str(exc)
+    lowered = text.lower()
+    for token in ("超过安全上限", "超过总时长", "超过总资源", "timeout", "超时"):
+        if token in text or token in lowered:
+            return "超时已跳过"
+    return f"失败: {text[:80]}"
+
+
 def _damai_scope_events(keyword: str, scope: str, artist_id: str, diag: dict) -> list:
     """按查询范围取大麦演出：recent=关键词在售列表；all=艺人页含历史。"""
     if scope == "recent":
@@ -1525,8 +1542,10 @@ def _damai_scope_events(keyword: str, scope: str, artist_id: str, diag: dict) ->
     if scope == "all" and not did:
         try:
             browser_events, artists = _damai_browser_search(keyword)
+        except httpx.TicketCancelled:
+            raise
         except Exception as e:
-            diag["damai"] = f"失败: {str(e)[:80]}"
+            diag["damai"] = _channel_failure(e)
             return []
         did, _name = _pick_artist(artists, keyword)
     if did:
@@ -1536,16 +1555,20 @@ def _damai_scope_events(keyword: str, scope: str, artist_id: str, diag: dict) ->
                 evts = _merge_events(evts, browser_events)
             diag["damai"] = len(evts)
             return evts
+        except httpx.TicketCancelled:
+            raise
         except Exception as e:
             if browser_events is None:
-                diag["damai"] = f"失败: {str(e)[:80]}"
+                diag["damai"] = _channel_failure(e)
                 return []
             diag["damai"] = f"艺人页失败，已退回关键词: {str(e)[:50]}"
     if browser_events is None:
         try:
             browser_events = _damai_search_keyword(keyword)
+        except httpx.TicketCancelled:
+            raise
         except Exception as e:
-            diag["damai"] = f"失败: {str(e)[:80]}"
+            diag["damai"] = _channel_failure(e)
             return []
     if scope == "recent":
         browser_events = _filter_recent(browser_events)
@@ -1562,19 +1585,25 @@ def _showstart_scope_events(keyword: str, scope: str, artist_id: str,
     if scope == "all" and not sid:
         try:
             sid, _name = _showstart_search_artist(keyword)
+        except httpx.TicketCancelled:
+            raise
         except Exception as e:
-            artist_err = f"艺人搜索失败: {str(e)[:50]}"
+            artist_err = _channel_failure(e)
     if sid:
         try:
             evts = parse_showstart_artist(sid)
             diag["showstart"] = len(evts)
             return evts
+        except httpx.TicketCancelled:
+            raise
         except Exception as e:
             artist_err = f"艺人页失败: {str(e)[:50]}"
     try:
         evts = _showstart_search_keyword(keyword)
+    except httpx.TicketCancelled:
+        raise
     except Exception as e:
-        diag["showstart"] = f"失败: {str(e)[:80]}"
+        diag["showstart"] = _channel_failure(e)
         return []
     if scope == "recent":
         evts = _filter_recent(evts)
@@ -1587,17 +1616,19 @@ def _showstart_scope_events(keyword: str, scope: str, artist_id: str,
     return evts
 
 
-@httpx.bounded
 def search_tickets_by_keyword(keyword: str, *,
                               platform: str = "all",
                               damai_artist_id: str = "",
                               showstart_artist_id: str = "",
-                              scope: str = "all", platforms=None) -> tuple:
+                              scope: str = "all", platforms=None,
+                              cancelled=None, progress=None) -> tuple:
     """跨平台统一关键词搜索 → ([ShowEvent], {platform: error_or_count})。
 
     platform: 'all' | 'bilibili' | 'damai' | 'showstart' —— 多平台时分别走各平台通道
     platforms: 允许请求的平台列表；提供时优先于旧单平台参数，None 兼容旧调用。
     scope: 'all'（含历史）| 'recent'（只在售/即将开演）
+    cancelled: 可选无参回调，返回 True 时尽快中断（界面「停止」用）。
+    progress: 可选单参回调，接收当前通道的简述，用于界面分阶段提示。
 
     平台特性：
     - B站会员购：纯 API 关键词搜索，**无需登录**，覆盖率最高；结果含历史
@@ -1608,8 +1639,22 @@ def search_tickets_by_keyword(keyword: str, *,
             搜艺人（POST /web/performer/list），再走艺人页 SSR（含历史演出），
             显式 showstart_artist_id / 映射表优先
 
-    失败时不抛错，会把错误信息塞到第二项 dict 里，方便 UI 多平台结果汇总展示。
+    失败时不抛错，会把错误信息塞到第二项 dict 里，方便 UI 多平台结果汇总展示；
+    用户主动停止时抛 TicketCancelled，由调用方按「已停止」处理。
     """
+    with httpx.scope(cancelled=cancelled):
+        return _search_tickets_by_keyword(
+            keyword, platform=platform, damai_artist_id=damai_artist_id,
+            showstart_artist_id=showstart_artist_id, scope=scope,
+            platforms=platforms, progress=progress)
+
+
+def _search_tickets_by_keyword(keyword: str, *,
+                               platform: str = "all",
+                               damai_artist_id: str = "",
+                               showstart_artist_id: str = "",
+                               scope: str = "all", platforms=None,
+                               progress=None) -> tuple:
     selected = normalize_ticket_platforms(
         None if platform == "all" else [platform]
     ) if platforms is None else normalize_ticket_platforms(platforms)
@@ -1621,23 +1666,36 @@ def search_tickets_by_keyword(keyword: str, *,
     results: list = []
     diag: dict = {}
 
+    def report(text):
+        if progress is None:
+            return
+        try:
+            progress(text)
+        except Exception:
+            pass
+
     # 1. B 站会员购（主路径，API 关键词搜索）
     if "bilibili" in selected:
+        report("正在查询 B站会员购…")
         try:
             bili = search_bilibili_show(keyword)
             if scope == "recent":
                 bili = _filter_recent(bili)
             results.extend(bili)
             diag["bilibili"] = len(bili)
+        except httpx.TicketCancelled:
+            raise
         except Exception as e:
-            diag["bilibili"] = f"失败: {str(e)[:80]}"
+            diag["bilibili"] = _channel_failure(e)
 
     # 2. 大麦
     if "damai" in selected:
+        report("正在查询大麦…")
         results.extend(_damai_scope_events(keyword, scope, damai_artist_id, diag))
 
     # 3. 秀动
     if "showstart" in selected:
+        report("正在查询秀动…")
         results.extend(_showstart_scope_events(
             keyword, scope, showstart_artist_id, diag))
 

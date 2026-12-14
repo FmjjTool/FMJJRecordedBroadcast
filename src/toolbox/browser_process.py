@@ -254,8 +254,10 @@ class _DriverOwner:
         self.files = self.process = self.job = None
         self._spawn_pending = False
         self.browser_pins = []
-        self.incoming = queue.Queue(maxsize=4)
-        self.outgoing = queue.Queue(maxsize=4)
+        # 队列只做瞬时缓冲：同步路由转发会在一次导航里连续产生十几条命令，
+        # 4 帧会在几秒内被塞满并让整条驱动永久判死，因此按页面规模放宽。
+        self.incoming = queue.Queue(maxsize=64)
+        self.outgoing = queue.Queue(maxsize=64)
         self.stop_requested = threading.Event()
         self.initialized = threading.Event()
         self.done = threading.Event()
@@ -388,11 +390,23 @@ class _DriverOwner:
             if self._out_bytes > _MAX_PROTOCOL:
                 self.reason = 'output'
                 raise _error('output')
+        # 短暂等待写出线程消化积压，而不是一满就永久放弃整条通道；
+        # 等待有界，停止或预算耗尽仍立即失败。
+        frame = len(data).to_bytes(4, 'little') + data
+        deadline = time.monotonic() + 5
+        while True:
+            with self._lock:
+                if self.reason is not None or self.done.is_set():
+                    raise _error(self.reason or 'driver')
             try:
-                self.outgoing.put_nowait(len(data).to_bytes(4, 'little') + data)
+                self.outgoing.put(frame, timeout=.05)
+                return
             except queue.Full:
-                self.reason = 'output'
-                raise _error('output') from None
+                if self.stop_requested.is_set() or time.monotonic() >= deadline:
+                    with self._lock:
+                        if self.reason is None:
+                            self.reason = 'output'
+                    raise _error('output') from None
 
     def pin_browser(self, path):
         with self._lock:

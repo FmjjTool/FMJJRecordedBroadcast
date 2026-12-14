@@ -8,6 +8,7 @@
 
 import json
 import re
+import threading
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -52,6 +53,7 @@ class TicketsPage(BasePage):
         self._detail_cache = {}    # event key → ShowEvent（保留正式领域字段）
         self._filling = False      # 表格填充中（抑制勾选计数刷新）
         self._busy = False
+        self._cancel_event = threading.Event()   # 解析中的「停止」信号
         self.platform_checks = {}
 
         layout = QVBoxLayout(self)
@@ -77,6 +79,11 @@ class TicketsPage(BasePage):
         self.parse_btn.setProperty("variant", "primary")
         self.parse_btn.clicked.connect(self._parse)
         row.addWidget(self.parse_btn)
+        self.cancel_btn = QPushButton("停止")
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.setToolTip("停止本次解析：已完成的通道结果不再用于列表，界面立即恢复可操作")
+        self.cancel_btn.clicked.connect(self._cancel_parse)
+        row.addWidget(self.cancel_btn)
         self.detail_btn = QPushButton("获取选中演出详情")
         self.detail_btn.setEnabled(False)
         self.detail_btn.setToolTip(
@@ -269,6 +276,21 @@ class TicketsPage(BasePage):
             check.setEnabled(not busy)
         self._update_action_buttons()
 
+    def _cancel_parse(self):
+        if not self._busy:
+            return
+        self._cancel_event.set()
+        self.cancel_btn.setEnabled(False)
+        self.status_label.setText("正在停止…")
+
+    def _report_progress(self, text):
+        """后台线程的通道进度 → 主线程状态文本。"""
+        post_to_main(self._apply_progress, text)
+
+    def _apply_progress(self, text):
+        if self._busy and text:
+            self.status_label.setText(text)
+
     def _parse(self):
         if self._busy:
             return
@@ -281,7 +303,9 @@ class TicketsPage(BasePage):
             self.url_entry.setText(self.DEFAULT_KEYWORD)
             url = self.DEFAULT_KEYWORD
         scope = self.scope_sel.currentData() or "all"
+        self._cancel_event.clear()
         self._set_busy(True)
+        self.cancel_btn.setEnabled(True)
         self.status_label.setText("解析中...")
 
         def resolve():
@@ -296,11 +320,16 @@ class TicketsPage(BasePage):
                 # 但 detect 没识别，给个友好提示
                 raise ValueError("无法识别的票务链接（支持大麦艺人/演出、秀动艺人/事件、B站会员购搜索/项目）")
             events, diag = tickets_mod.search_tickets_by_keyword(
-                url, scope=scope, platforms=platforms)
+                url, scope=scope, platforms=platforms,
+                cancelled=self._cancel_event.is_set,
+                progress=self._report_progress)
             return events, diag
 
         def work():
-            result = resolve()
+            try:
+                result = resolve()
+            except tickets_mod.httpx.TicketCancelled:
+                return ([], {"_cancelled": True}), None
             if getattr(self, "_disposed", False):
                 return result, None
             events = result[0] if isinstance(result, tuple) else result
@@ -313,6 +342,7 @@ class TicketsPage(BasePage):
 
         def done(payload, err):
             self._set_busy(False)
+            self.cancel_btn.setEnabled(False)
             if err:
                 self.status_label.setText("")
                 self.app.toast(f"解析失败: {str(err)[:80]}", "error")
@@ -323,6 +353,14 @@ class TicketsPage(BasePage):
                 self._events, diag = result
             else:
                 self._events, diag = result, {}
+            if diag.get("_cancelled"):
+                self._events = []
+                self._events_original = []
+                self._detail_cache.clear()
+                self._fill_table()
+                self._update_action_buttons()
+                self.status_label.setText("已停止解析")
+                return
             # 默认按演出时间从新到旧；表头仍可手动改序，「取消排序」回到这个顺序。
             self._events = sorted(self._events, key=_event_time_key, reverse=True)
             self._events_original = list(self._events)

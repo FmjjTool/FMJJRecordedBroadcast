@@ -31,6 +31,14 @@ _BROWSER = ('damai.cn', 'showstart.com', 'alicdn.com')
 _VISITOR = frozenset({'_m_h5_tk', '_m_h5_tk_enc', 'buvid3', 'buvid4', 'b_nut'})
 _HEADERS = frozenset({'user-agent', 'accept', 'accept-language', 'referer', 'origin',
                       'content-type', 'crpsign', 'cusid', 'cusat', 'crrtraceid'})
+# 浏览器路由只转发决定页面逻辑与接口触发的资源，其它一律在本机拒绝：路由是
+# 同步转发，请求越多驱动通信越容易积压，样式/字体/图片/埋点不值得占用预算。
+_BROWSER_RESOURCES = frozenset({'document', 'script', 'xhr', 'fetch', 'other'})
+_ROUTE_SECONDS = 8
+_ROUTE_REQUESTS = 240
+_ROUTE_BODY = 5 * 1024**2
+# 单个浏览器通道的硬上限：驱动卡住时必须在可感知时间内退出，不能拖住整次解析。
+BROWSER_CHANNEL_SECONDS = 25
 
 
 class TicketHTTPError(ValueError):
@@ -331,13 +339,17 @@ def get(url, *, params=None, headers=None, timeout=25, follow_redirects=False, i
         return client.get(url, params=params)
 
 
-def browser_timeout():
-    """Bound the existing driver owner by the current ticket operation budget."""
+def browser_timeout(cap=None):
+    """Bound the existing driver owner by the current ticket operation budget.
+
+    cap: 单个浏览器通道的额外上限（秒）；驱动卡死时靠它把整次操作拉回。
+    """
     budget = _CURRENT.get()
-    if budget is None:
-        return float(MAX_SECONDS)
-    budget.check()
-    return max(.001, budget.deadline - time.monotonic())
+    limit = (float(MAX_SECONDS) if budget is None
+             else max(.001, budget.deadline - time.monotonic()))
+    if cap is not None:
+        limit = min(limit, max(.001, float(cap)))
+    return limit
 
 
 def browser_launch(playwright, **kwargs):
@@ -355,28 +367,44 @@ def browser_launch(playwright, **kwargs):
                 raise TicketHTTPError('票务浏览器上下文参数无效', kind='Blocked')
             context = browser.new_context(**options, ignore_https_errors=False,
                                           service_workers='block', accept_downloads=False)
-            client = Client(budget=budget, browser=True)
+            client = Client(budget=budget, browser=True, timeout=_ROUTE_SECONDS)
             clients.append(client)
             if not hasattr(context, 'route_web_socket'):
                 client.close()
                 context.close()
                 raise TicketHTTPError('票务浏览器缺少受控网络能力', kind='Unsupported')
             context.route_web_socket('**/*', lambda route: route.close())
+            route_state = [0]
+
             def route_request(route):
+                def abort():
+                    # 路由或驱动本身异常时不能再抛回事件循环：未解决的路由会让
+                    # 页面永久等待，整次解析就卡在这里。
+                    try:
+                        route.abort()
+                    except Exception:
+                        pass
                 try:
                     budget.check()
                     request = route.request
-                    if request.resource_type in {'media', 'font', 'image'}:
-                        route.abort()
+                    if request.resource_type not in _BROWSER_RESOURCES:
+                        abort()
                         return
+                    if route_state[0] >= _ROUTE_REQUESTS:
+                        abort()
+                        return
+                    route_state[0] += 1
                     headers = {key: value for key, value in request.all_headers().items() if key.lower() in _HEADERS}
                     response = client.request(request.method, request.url, headers=headers,
                                               body=request.post_data_buffer or b'')
+                    if len(response.content) > _ROUTE_BODY:
+                        abort()
+                        return
                     route.fulfill(status=200, headers=response.headers, body=response.content)
                 except Exception:
                     # The consumer must confirm its document/API response.
                     # A blocked optional request is not evidence about that data.
-                    route.abort()
+                    abort()
             context.route('**/*', route_request)
             context.set_default_timeout(min(30000, max(1, int((budget.deadline - time.monotonic()) * 1000))))
             return context
