@@ -6,7 +6,7 @@ from its protected no-clobber writer. Receipts survive cancellation and errors.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -541,6 +541,32 @@ def _notify(callback, value):
             pass  # observers cannot turn a published page into a failed save
 
 
+_FIT_DROP = ("常见问题", "标签", "嘉宾", "演出介绍", "购票须知")
+
+
+def _fit_single_page(doc, render, check):
+    """票务分享优先单页：超长时先丢次要区块，仍超长才允许分页。
+
+    重点排序：演出信息 / 场次与票档 / 退票政策 / 公开链接 保留；常见问题、
+    标签、演出介绍、购票须知、嘉宾 依次省略（重点版已截断，通常不会触发）。
+    """
+    sections = list(doc.sections)
+    if len(render.plan_share_card(doc.title, sections, check=check)) <= 1:
+        return doc
+    for name in _FIT_DROP:
+        trimmed = [(h, rows) for h, rows in sections if h != name]
+        if len(trimmed) == len(sections):
+            continue
+        sections = trimmed
+        if len(render.plan_share_card(doc.title, sections, check=check)) <= 1:
+            return replace(doc, sections=tuple(sections))
+    compact = [(h, tuple(r[:70] + ("…" if len(r) > 70 else "") for r in rows[:6]))
+               for h, rows in sections]
+    if len(render.plan_share_card(doc.title, compact, check=check)) <= 1:
+        return replace(doc, sections=tuple(compact))
+    return replace(doc, sections=tuple(sections))
+
+
 def export_share_cards(requests, output_dir, *, export_root=None, theme="light",
                        is_cancelled=None, on_progress=None):
     """Offline bounded batch, stopping on uncertain publication; no auto-retry.
@@ -581,6 +607,8 @@ def export_share_cards(requests, output_dir, *, export_root=None, theme="light",
                 batch.check()
                 _notify(on_progress, {"completed": index, "total": len(documents),
                     "message": f"生成分享图 {index + 1}/{len(documents)}", "pages": len(receipt.paths)})
+                if doc.platform in _TICKETS:
+                    doc = _fit_single_page(doc, render, batch.check)
                 pages = render.plan_share_card(doc.title, doc.sections, check=batch.check)
                 pixels = sum(render.WIDTH * (render.HEADER_H + render.FOOTER_H + render.SHARE_CODES_H
                     + 2 * render.MARGIN + (480 if i == 0 else 0) + sum(b[2] + 16 for b in blocks))
