@@ -369,6 +369,21 @@ def parse_damai_item(item_id: str) -> ShowEvent:
         if pl.get("singleLimitation"):
             extra.setdefault("限购", "")
             extra["限购"] = f"单场限购 {pl['singleLimitation']} 张"
+    # 逐档票档只由 PC itemsku 子页下发；未开售、风控或接口结构变化时保持为空，
+    # 由展示层回退票价区间（绝不补造档位）。
+    try:
+        sku = _damai_sku_tiers(item_id)
+    except Exception:
+        sku = None
+    if sku and sessions:
+        sku_pid, sku_name, sku_tiers = sku
+        for sess in sessions:
+            if sess.name == f"场次 {sku_pid}":
+                sess.name = sku_name or sess.name
+                sess.tickets = sku_tiers
+                break
+    elif len(sessions) == 1 and item.get("showTime"):
+        sessions[0].name = str(item["showTime"])
     # ====== 副标题：常见为 "【城市】xxx" ======
     subtitle = item.get("itemNameDisplay") or ""
     if not subtitle and item.get("subTitle"):
@@ -1133,6 +1148,78 @@ def _filter_recent(events: list) -> list:
         if d is None or d >= today:
             kept.append(ev)
     return kept
+
+
+_DAMAI_SKU_URL = "https://detail.damai.cn/subpage"
+_DAMAI_SKU_SECONDS = 8
+_DAMAI_SKU_MAX = 512 * 1024
+
+
+def _damai_sku_payload(text: str):
+    """大麦 itemsku 子页 → (performId, performName, [TicketTier])；非票档响应返回 None。
+
+    该子页是唯一带逐档票档的通道（mtop getdetail 只给 price.range）：
+    `perform.skuList[]` 的 priceName / price / skuSalable 即票档名、价格与可售状态。
+    风控时会返回滑块页或 `error`，一律视为没有数据，不重试。
+    """
+    if not text or len(text) > _DAMAI_SKU_MAX:
+        return None
+    head = text[:400]
+    if "x5secdata" in head or "punish" in head.lower() or "滑块" in head:
+        return None
+    body = text.strip()
+    if body.startswith("__jp") or "__jp" in body[:24]:
+        start, end = body.find("("), body.rfind(")")
+        if start < 0 or end <= start:
+            return None
+        body = body[start + 1:end]
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return None
+    perform = data.get("perform") if isinstance(data, dict) else None
+    if not isinstance(perform, dict):
+        return None
+    perform_id = str(perform.get("performId") or "").strip()
+    if not perform_id:
+        return None
+    tiers = []
+    for sku in (perform.get("skuList") or [])[:40]:
+        if not isinstance(sku, dict):
+            continue
+        label = str(sku.get("priceName") or "").strip()
+        if not label:
+            continue
+        try:
+            amount = float(str(sku.get("price") or "").strip())
+        except ValueError:
+            continue
+        if not 0 < amount < 1000000:
+            continue
+        salable = str(sku.get("skuSalable") or "").strip().lower() == "true"
+        tiers.append(TicketTier(name=label, price=f"¥{amount:g}",
+                                status="可售" if salable else "已售罄"))
+    if not tiers:
+        return None
+    return perform_id, str(perform.get("performName") or "").strip(), tiers
+
+
+@httpx.bounded
+def _damai_sku_tiers(item_id: str):
+    """取大麦逐档票档；未开售、风控或结构变化 → None（调用方回退票价区间）。"""
+    item_id = _ticket_id(item_id)
+    params = {"itemId": item_id, "apiVersion": "2.0", "dmChannel": "pc@damai_pc",
+              "bizCode": "ali.china.damai", "scenario": "itemsku",
+              "dataType": "", "dataId": "", "privilegeActId": "", "callback": "__jp0"}
+    headers = {"User-Agent": UA,
+               "Referer": f"https://detail.damai.cn/item.htm?id={item_id}"}
+    try:
+        with httpx.Client(headers=headers, timeout=_DAMAI_SKU_SECONDS,
+                          follow_redirects=True) as client:
+            resp = client.get(_DAMAI_SKU_URL, params=params)
+        return _damai_sku_payload(resp.text)
+    except Exception:
+        return None
 
 
 def _pick_artist(items: list, keyword: str) -> tuple:
