@@ -440,6 +440,17 @@ class CertificateMakerPage(BasePage):
     def on_hide(self):
         self._save_config()
 
+    def release_idle_memory(self):
+        # 只释放两页渲染结果和缩放副本。输入、附件、缩放比例和历史记录原样保留。
+        if (self.isVisible() or not self._preview_pages or not self.export_btn.isEnabled()
+                or self._preview_timer.isActive() or self._preview_scale_timer.isActive()):
+            return False
+        for label in self.preview_labels:
+            label.clear()
+        self._preview_pages = []
+        self._preview_scaled_width = None
+        return True
+
     def on_show(self):
         self._reload_prefix_catalog()
         self._refresh_history()

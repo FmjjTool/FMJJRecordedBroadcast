@@ -1556,6 +1556,16 @@ class CoverMakerPage(BasePage):
 
     def on_hide(self):
         self._debounce.stop()
+        self._discard_preview()
+
+    def release_idle_memory(self):
+        # 预载过但尚未展示的页面没有收到 on_hide。
+        if self.isVisible() or self._debounce.isActive() or getattr(self, "_preview_released", False):
+            return False
+        self._discard_preview()
+        return True
+
+    def _discard_preview(self):
         self.provider.clear_memory()
         self.cached_export_image = None
         self.preview.set_canvas(QImage(), {}, {})
@@ -1878,6 +1888,7 @@ class CoverMakerPage(BasePage):
             self._debounce.start()
 
     def _render_preview(self):
+        self._preview_released = False
         bg = self._current_bg(PREVIEW_W, PREVIEW_H)
         image, geoms = render_cover(PREVIEW_W, PREVIEW_H, bg, self.fit_mode,
                                      self.states, self.y_shift)

@@ -241,6 +241,13 @@ class BiliEmojiPage(BasePage):
 
         run_bg(job, done)
 
+    def release_idle_memory(self):
+        # 仅回收可再取的图像字节，表格、已显示的图标和选择不动。
+        if self.isVisible() or not self._thumb_cache:
+            return False
+        self._thumb_cache.clear()
+        return True
+
     def on_hide(self):
         for table in self._thumb_gen:
             self._thumb_gen[table] += 1
