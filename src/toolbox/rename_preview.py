@@ -18,8 +18,9 @@ from .recording_file_store import recording_directory
 from .utils import get_video_info, is_video_file
 
 
-def preview_live_types():
-    return tuple(get_rename_config().live_types)
+def default_choice(choices, name):
+    """旧配置没有默认账户，或默认项已被删除时沿用列表首项。"""
+    return name if name in choices else (choices[0] if choices else "")
 
 
 def preview_defaults():
@@ -30,10 +31,11 @@ def preview_defaults():
         return RenamePreviewDefaults(portrait="", landscape="")
 
 
-def save_rename_parameters(defaults: RenamePreviewDefaults, *, video_suffix, subtitle_match_threshold,
-                           extra_info, append_extra_info):
+def save_rename_parameters(defaults: RenamePreviewDefaults, *, default_account, default_platform,
+                           video_suffix, subtitle_match_threshold, extra_info, append_extra_info):
     """一次校验并保存参数页的全部输入，失败时保留原配置。"""
     save_rename_config_settings({
+        "default_account": default_account, "default_platform": default_platform,
         "preview_defaults": asdict(defaults), "video_suffix": video_suffix,
         "subtitle_match_threshold": subtitle_match_threshold,
         "extra_info": extra_info, "append_extra_info": append_extra_info,

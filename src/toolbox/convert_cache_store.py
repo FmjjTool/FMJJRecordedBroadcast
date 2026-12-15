@@ -819,7 +819,8 @@ class RenamePreviewDefaults:
 
 def _rename_patch(patch):
     allowed = {"account_list", "live_types", "platform_list", "video_suffix", "preview_defaults",
-               "subtitle_match_threshold", "extra_info", "append_extra_info"}
+               "subtitle_match_threshold", "extra_info", "append_extra_info",
+               "default_account", "default_platform"}
     if type(patch) is not dict or not patch or set(patch) - allowed:
         raise ValueError("invalid_rename_settings")
     for key, value in patch.items():
@@ -830,6 +831,9 @@ def _rename_patch(patch):
                            or not _component(item) for item in value)
                     or len({item.casefold() for item in value}) != len(value)):
                 raise ValueError("invalid_rename_settings")
+        elif key in {"default_account", "default_platform"}:
+            if type(value) is not str or len(value) > 120 or (value and not _component(value)):
+                raise ValueError("invalid_rename_defaults")
         elif key == "preview_defaults":
             if type(value) is not dict or value.keys() != RenamePreviewDefaults.__dataclass_fields__.keys():
                 raise ValueError("invalid_rename_defaults")
@@ -854,7 +858,8 @@ def _rename_patch(patch):
     return copy.deepcopy(patch)
 
 
-def save_rename_settings(primary, fallback, patch, *, default_live_types=None):
+def save_rename_settings(primary, fallback, patch, *, default_live_types=None,
+                         default_accounts=None, default_platforms=None):
     """Patch only public naming fields under the shared config-document lock."""
     patch = _rename_patch(patch)
     with _open_document_transaction(primary, fallback, filename="config.json",
@@ -863,6 +868,12 @@ def save_rename_settings(primary, fallback, patch, *, default_live_types=None):
         rename = document.get("rename", {})
         if type(rename) is not dict:
             raise ConvertCacheError()
+        for key, field, fallback_list in (("default_account", "account_list", default_accounts),
+                                          ("default_platform", "platform_list", default_platforms)):
+            if key in patch:
+                choices = patch.get(field, rename.get(field, fallback_list))
+                if type(choices) is not list or patch[key] not in (choices or [""]):
+                    raise ValueError("invalid_rename_defaults")
         if "preview_defaults" in patch:
             types = patch.get("live_types", rename.get("live_types", default_live_types))
             defaults = patch["preview_defaults"]

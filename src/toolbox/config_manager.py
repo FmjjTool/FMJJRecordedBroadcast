@@ -583,6 +583,7 @@ class RenameConfig:
     platform_list: List[str] = field(default_factory=lambda: [
         "抖音", "B站", "微博", "小红书", "快手"
     ])
+    default_account: str = ""  # 未指定时沿用账户列表首项
     default_platform: str = "抖音"
     preview_defaults: Dict[str, Any] = field(default_factory=dict)
 
@@ -603,6 +604,7 @@ DEFAULT_RENAME_CONFIG_DICT = {
     "extra_info": "【腾讯文档】封茗囧菌数据汇总库 https://docs.qq.com/sheet/DRnd3bkhkQUR1aEJr",
     "append_extra_info": True,
     "platform_list": ["抖音", "B站", "微博", "小红书", "快手"],
+    "default_account": "",
     "default_platform": "抖音",
     "preview_defaults": {},
     "launcher_items": [],
@@ -675,9 +677,11 @@ def _recording_config_locations():
 def save_rename_config_settings(patch):
     """Atomically patch naming fields, preserving all unrelated configuration."""
     from .convert_cache_store import save_rename_settings
-    user = save_rename_settings(*_recording_config_locations(), patch,
-                                default_live_types=RenameConfig().live_types)
     config = RenameConfig()
+    user = save_rename_settings(*_recording_config_locations(), patch,
+                                default_live_types=config.live_types,
+                                default_accounts=config.account_list,
+                                default_platforms=config.platform_list)
     for key, value in user.items():
         if key in config.__dataclass_fields__:
             setattr(config, key, value)
@@ -780,11 +784,11 @@ def save_rename_config(config: RenameConfig):
         "extra_info": config.extra_info,
         "append_extra_info": config.append_extra_info,
         "platform_list": config.platform_list,
-        "default_platform": config.default_platform,
     }
-    if isinstance(existing, dict) and "preview_defaults" in existing:
-        config.preview_defaults = existing["preview_defaults"]
-        data["rename"]["preview_defaults"] = config.preview_defaults
+    for key in ("default_account", "default_platform", "preview_defaults"):
+        if isinstance(existing, dict) and key in existing:
+            setattr(config, key, existing[key])
+            data["rename"][key] = existing[key]
     _write_json(_cfg_path(), data)
 
 

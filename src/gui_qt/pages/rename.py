@@ -22,7 +22,7 @@ import time
 from PySide6.QtCore import QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QPainter, QPalette, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QButtonGroup, QCheckBox, QComboBox, QFrame, QHBoxLayout, QInputDialog, QLabel,
+    QButtonGroup, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QInputDialog, QLabel,
     QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton,
     QRadioButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QStyle, QStyleOptionButton,
     QStylePainter, QTabWidget, QTextEdit,
@@ -43,8 +43,8 @@ from toolbox.utils import (
 )
 
 from toolbox.rename_preview import (
-    RenamePreviewDefaults, default_live_type, inspect_rename_video, load_rename_frames,
-    preview_defaults, preview_live_types, save_rename_parameters,
+    RenamePreviewDefaults, default_choice, default_live_type, inspect_rename_video,
+    load_rename_frames, preview_defaults, save_rename_parameters,
 )
 from gui_qt.common import FlowLayout, post_to_main, run_bg
 from gui_qt import theme
@@ -203,6 +203,8 @@ class RenamePage(BasePage):
         self._posted_batches = set()
         self._post_cancel = threading.Event()
         self.card_count_labels = {}
+        self._default_headers = []
+        self._compact_params = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 4, 4, 4)
@@ -464,12 +466,14 @@ class RenamePage(BasePage):
         return lbl
 
     def _rebuild_account_radios(self):
-        self.account_list.clear()
         cfg = get_rename_config()
-        for acc in cfg.account_list:
-            self.account_list.addItem(acc)
-        if cfg.account_list:
-            self.account_list.setCurrentRow(0)
+        current = self._current_account()
+        if current not in cfg.account_list:
+            current = default_choice(cfg.account_list, cfg.default_account)
+        self.account_list.clear()
+        self.account_list.addItems(cfg.account_list)
+        if current:
+            self.account_list.setCurrentRow(cfg.account_list.index(current))
 
     def _rebuild_type_checkboxes(self):
         """直播类型按可用宽度换行，勾选顺序仍决定命名顺序。"""
@@ -493,7 +497,7 @@ class RenamePage(BasePage):
 
     def _rebuild_platform_radios(self):
         cfg = get_rename_config()
-        current = self._current_platform() or cfg.default_platform
+        current = self._current_platform()
         # 清除旧按钮
         while self.platform_layout.count():
             item = self.platform_layout.takeAt(0)
@@ -502,17 +506,17 @@ class RenamePage(BasePage):
                 if isinstance(wgt, QRadioButton):
                     self.platform_group.removeButton(wgt)
                 wgt.deleteLater()
-        if not cfg.platform_list:
-            cfg.platform_list = ["抖音"]
-        if current not in cfg.platform_list:
-            current = cfg.platform_list[0]
-        for p in cfg.platform_list:
+        platforms = cfg.platform_list or ["抖音"]
+        if current not in platforms:
+            current = default_choice(platforms, cfg.default_platform)
+        for p in platforms:
             rb = QRadioButton(p)
             rb.setChecked(p == current)
             rb.clicked.connect(self._update_preview)
             self.platform_group.addButton(rb)
             self.platform_layout.addWidget(rb)
         self.platform_layout.addStretch(1)
+        self._update_preview()
 
     def _refresh_type_labels(self):
         """只更新固定指示区的顺序数字，勾选时不改变类型文字宽度。"""
@@ -1171,9 +1175,13 @@ class RenamePage(BasePage):
         # 上：账户列表 + 直播类型 + 直播平台 三列（均竖向卡片，占满剩余高度）
         cols = QHBoxLayout()
         cols.setSpacing(14)
-        cols.addWidget(self._build_card_column("账户列表", "account"), 1)
-        cols.addWidget(self._build_card_column("直播类型", "type"), 1)
-        cols.addWidget(self._build_card_column("直播平台", "platform"), 1)
+        self.default_account = self._default_combo("默认直播账户", 108)
+        self.default_platform = self._default_combo("默认直播平台", 100)
+        self.portrait_type = self._default_combo("竖屏默认直播类型", 84)
+        self.landscape_type = self._default_combo("横屏默认直播类型", 84)
+        cols.addWidget(self._build_card_column("账户列表", "account", self.default_account), 31)
+        cols.addWidget(self._build_card_column("直播类型", "type", self.portrait_type, self.landscape_type), 38)
+        cols.addWidget(self._build_card_column("直播平台", "platform", self.default_platform), 31)
         outer.addLayout(cols, 1)
 
         # 下：设置收进一张卡片，参数与保存同一视觉块
@@ -1185,40 +1193,41 @@ class RenamePage(BasePage):
         fv = QVBoxLayout(footer)
         fv.setContentsMargins(12, 8, 12, 10)
         fv.setSpacing(8)
-        fv.addWidget(self._build_preview_settings())
-
-        first = QHBoxLayout()
-        first.setSpacing(8)
-        first.addWidget(QLabel("视频后缀"))
-        self.suffix_entry = QLineEdit()
-        self.suffix_entry.setFixedWidth(90)
-        self.suffix_entry.setText(self.rename_config.video_suffix)
-        first.addWidget(self.suffix_entry)
-        first.addSpacing(18)
-        first.addWidget(QLabel("匹配阈值"))
-        self.threshold_entry = QLineEdit()
-        self.threshold_entry.setFixedWidth(70)
-        self.threshold_entry.setText(str(self.rename_config.subtitle_match_threshold))
+        # 后缀、阈值、抽帧与操作按钮共用一行，窄窗口只将抽帧整组换行。
+        first = QWidget()
+        first.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._param_grid = QGridLayout(first)
+        self._param_grid.setContentsMargins(0, 0, 0, 0)
+        self._param_grid.setSpacing(10)
+        self._param_grid.setColumnStretch(1, 1)
+        inputs = QHBoxLayout()
+        inputs.setSpacing(8)
+        inputs.addWidget(QLabel("视频后缀"))
+        self.suffix_entry = QLineEdit(self.rename_config.video_suffix)
+        self.suffix_entry.setFixedWidth(76)
+        inputs.addWidget(self.suffix_entry)
+        inputs.addSpacing(4)
+        inputs.addWidget(QLabel("匹配阈值"))
+        self.threshold_entry = QLineEdit(str(self.rename_config.subtitle_match_threshold))
+        self.threshold_entry.setFixedWidth(58)
         self.threshold_entry.setToolTip("字幕与视频名的相似度阈值（0–1，越大越严格）")
-        first.addWidget(self.threshold_entry)
-        first.addSpacing(18)
-        self.append_extra_check = QCheckBox("写入版权属性")
-        self.append_extra_check.setToolTip(
-            "写入标准版权标签（cprt）；MP4 在资源管理器里不显示「版权」，"
-            "会同时写一份到「备注」，属性 → 详细信息 → 备注 可看到")
-        first.addWidget(self.append_extra_check)
-        first.addStretch(1)
+        inputs.addWidget(self.threshold_entry)
+        self._param_grid.addLayout(inputs, 0, 0)
+        self._offsets = self._build_offsets()
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
         restore_btn = QPushButton("恢复默认")
-        restore_btn.setToolTip("仅恢复横竖屏默认类型和抽帧范围，点击保存设置后生效")
+        restore_btn.setToolTip("恢复默认账户、类型、平台和抽帧范围，点击保存设置后生效")
         restore_btn.setAutoDefault(True)
-        restore_btn.clicked.connect(lambda: self._set_preview_settings(RenamePreviewDefaults()))
-        first.addWidget(restore_btn)
+        restore_btn.clicked.connect(self._restore_defaults)
+        actions.addWidget(restore_btn)
         save_btn = QPushButton("保存设置")
         save_btn.setAutoDefault(True)
         save_btn.setProperty("variant", "primary")
         save_btn.clicked.connect(self._save_params)
-        first.addWidget(save_btn)
-        fv.addLayout(first)
+        actions.addWidget(save_btn)
+        self._param_grid.addLayout(actions, 0, 2)
+        fv.addWidget(first)
 
         second = QHBoxLayout()
         second.setSpacing(8)
@@ -1226,75 +1235,118 @@ class RenamePage(BasePage):
         self.extra_info_entry = QLineEdit()
         self.extra_info_entry.setPlaceholderText("写入版权/备注的附加信息，可留空")
         second.addWidget(self.extra_info_entry, 1)
+        self.append_extra_check = QCheckBox("写入版权属性")
+        self.append_extra_check.setToolTip(
+            "写入标准版权标签（cprt）；MP4 在资源管理器里不显示「版权」，"
+            "会同时写一份到「备注」，属性 → 详细信息 → 备注 可看到")
+        second.addWidget(self.append_extra_check)
         fv.addLayout(second)
-
         outer.addWidget(footer)
+        self._arrange_params(self.width())
         return w
 
-    def _build_preview_settings(self):
-        # 窄窗口按组换行，让首尾范围始终成对显示。
-        panel = QWidget()
-        row = FlowLayout(panel, spacing=16, center_items=True)
-        types = QWidget()
-        choices = QHBoxLayout(types)
-        choices.setContentsMargins(0, 0, 0, 0)
-        choices.setSpacing(8)
-        self.portrait_type, self.landscape_type = QComboBox(), QComboBox()
-        for label, combo in (("竖屏默认", self.portrait_type), ("横屏默认", self.landscape_type)):
-            combo.setAccessibleName(label + "直播类型")
-            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-            combo.setMinimumContentsLength(6)
-            choices.addWidget(QLabel(label))
-            choices.addWidget(combo)
-        row.addWidget(types)
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._arrange_params(event.size().width())
 
+    def _arrange_params(self, width):
+        compact = width < 1000
+        if self._compact_params == compact:
+            return
+        self._compact_params = compact
+        for grid, choices in self._default_headers:
+            grid.removeWidget(choices)
+            if compact:
+                grid.addWidget(choices, 1, 0, 1, 3, Qt.AlignLeft)
+            else:
+                grid.addWidget(choices, 0, 1)
+        self._param_grid.removeWidget(self._offsets)
+        if compact:
+            self._param_grid.addWidget(self._offsets, 1, 0, 1, 3, Qt.AlignLeft)
+        else:
+            self._param_grid.addWidget(self._offsets, 0, 1, Qt.AlignCenter)
+
+    def _build_offsets(self):
         offsets = QWidget()
         bounds = QHBoxLayout(offsets)
         bounds.setContentsMargins(0, 0, 0, 0)
-        bounds.setSpacing(8)
+        bounds.setSpacing(6)
         self.edge_min, self.edge_max, self.center_range = QSpinBox(), QSpinBox(), QSpinBox()
+        self.center_range.setPrefix("± ")
         for name, spin in (("首尾最小偏移", self.edge_min), ("首尾最大偏移", self.edge_max),
                            ("中点前后范围", self.center_range)):
             spin.setAccessibleName(name)
             spin.setRange(0, RenamePreviewDefaults.MAX_SECONDS)
             spin.setSuffix(" 秒")
-        self.center_range.setPrefix("± ")
+            spin.ensurePolished()
+            text_width = spin.fontMetrics().horizontalAdvance(f"{spin.prefix()}{spin.maximum()}{spin.suffix()}")
+            spin.setFixedWidth(max(118 if spin.prefix() else 100, text_width + 38))
         offsets.setToolTip("开头向后、结尾向前分别随机抽帧，中间在中点前后随机抽帧。短视频自动缩小范围。")
         bounds.addWidget(QLabel("首尾偏移"))
         bounds.addWidget(self.edge_min)
         bounds.addWidget(QLabel("至"))
         bounds.addWidget(self.edge_max)
-        bounds.addSpacing(10)
+        bounds.addSpacing(4)
         bounds.addWidget(QLabel("中点偏移"))
         bounds.addWidget(self.center_range)
-        row.addWidget(offsets)
-        return panel
+        return offsets
 
-    def _refresh_preview_types(self):
-        types = preview_live_types()
-        for combo in (self.portrait_type, self.landscape_type):
+    @staticmethod
+    def _default_combo(label, width):
+        combo = QComboBox()
+        combo.setAccessibleName(label)
+        combo.setFixedWidth(width)
+        combo.setStyleSheet("QComboBox { padding: 4px 2px; }")
+        combo.currentTextChanged.connect(lambda text: combo.setToolTip(f"{label} · {text}"))
+        return combo
+
+    def _refresh_default_choices(self, card_type):
+        # 重新排序或增删时按名称保留尚未保存的选择。
+        _, names, _ = self._get_cfg_list(card_type)
+        fields = {
+            "account": ((self.default_account, ""),),
+            "type": ((self.portrait_type, "竖屏 "), (self.landscape_type, "横屏 ")),
+            "platform": ((self.default_platform, ""),),
+        }
+        for combo, prefix in fields[card_type]:
             selected = combo.currentData()
             with QSignalBlocker(combo):
                 combo.clear()
-                combo.addItem("不预选", "")
-                for name in types:
-                    combo.addItem(name, name)
+                if prefix:
+                    combo.addItem(prefix + "不选", "")
+                for name in names:
+                    combo.addItem(prefix + name, name)
+                    combo.setItemData(combo.count() - 1, prefix + name, Qt.ToolTipRole)
+                view = combo.view()
+                view.setMinimumWidth(min(320, view.sizeHintForColumn(0) + 30))
                 combo.setCurrentIndex(max(0, combo.findData(selected)))
+                combo.setEnabled(bool(names))
+            combo.setToolTip(f"{combo.accessibleName()} · {combo.currentText()}")
 
-    def _set_preview_settings(self, defaults):
-        self.portrait_type.setCurrentIndex(max(0, self.portrait_type.findData(defaults.portrait)))
-        self.landscape_type.setCurrentIndex(max(0, self.landscape_type.findData(defaults.landscape)))
+    def _restore_defaults(self):
+        self._set_defaults("", "抖音", RenamePreviewDefaults())
+
+    def _set_defaults(self, account, platform, defaults):
+        for combo, name in ((self.default_account, account), (self.default_platform, platform),
+                            (self.portrait_type, defaults.portrait), (self.landscape_type, defaults.landscape)):
+            combo.setCurrentIndex(max(0, combo.findData(name)))
         self.edge_min.setValue(defaults.edge_min)
         self.edge_max.setValue(defaults.edge_max)
         self.center_range.setValue(defaults.center_range)
 
-    def _build_card_column(self, title, card_type):
+    def _build_card_column(self, title, card_type, *combos):
         w = QWidget()
         v = QVBoxLayout(w)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(6)
+        header = QWidget()
+        header.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        grid = QGridLayout(header)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(4)
+        grid.setColumnStretch(0, 1)
         head = QHBoxLayout()
-        head.setSpacing(6)
+        head.setSpacing(4)
         lbl = QLabel(title)
         lbl.setStyleSheet("font-weight: 600; font-size: 13px;")
         head.addWidget(lbl)
@@ -1302,12 +1354,21 @@ class RenamePage(BasePage):
         count_lbl.setStyleSheet("color: palette(placeholder-text); font-size: 11px;")
         head.addWidget(count_lbl)
         head.addStretch(1)
+        grid.addLayout(head, 0, 0)
+        choices = QWidget()
+        defaults = QHBoxLayout(choices)
+        defaults.setContentsMargins(0, 0, 0, 0)
+        defaults.setSpacing(4)
+        defaults.addWidget(QLabel("默认"))
+        for combo in combos:
+            defaults.addWidget(combo)
+        self._default_headers.append((grid, choices))
         add_btn = QPushButton("添加")
         add_btn.setToolTip(f"新增一个{title[:-2] if title.endswith('列表') else title}")
         add_btn.clicked.connect(
             lambda: self._add_card_item(card_type))
-        head.addWidget(add_btn)
-        v.addLayout(head)
+        grid.addWidget(add_btn, 0, 2)
+        v.addWidget(header)
         self.card_count_labels[card_type] = count_lbl
 
         scroll = QScrollArea()
@@ -1442,10 +1503,10 @@ class RenamePage(BasePage):
                 self._rebuild_rename_radios(card_type)
 
     def _rebuild_rename_radios(self, card_type):
+        self._refresh_default_choices(card_type)
         if card_type == "account":
             self._rebuild_account_radios()
         elif card_type == "type":
-            self._refresh_preview_types()
             self._rebuild_type_checkboxes()
         else:
             self._rebuild_platform_radios()
@@ -1481,8 +1542,10 @@ class RenamePage(BasePage):
         self.threshold_entry.setText(str(self.rename_config.subtitle_match_threshold))
         self.extra_info_entry.setText(self.rename_config.extra_info)
         self.append_extra_check.setChecked(self.rename_config.append_extra_info)
-        self._refresh_preview_types()
-        self._set_preview_settings(preview_defaults())
+        for kind in ("account", "type", "platform"):
+            self._refresh_default_choices(kind)
+        self._set_defaults(self.rename_config.default_account, self.rename_config.default_platform,
+                           preview_defaults())
         self._sync_extra_preview()
 
     def _sync_extra_preview(self):
@@ -1512,6 +1575,8 @@ class RenamePage(BasePage):
             self.threshold_entry.setFocus()
             return
         previous = preview_defaults()
+        previous_account = default_choice(self.rename_config.account_list, self.rename_config.default_account)
+        previous_platform = default_choice(self.rename_config.platform_list, self.rename_config.default_platform)
         try:
             defaults = RenamePreviewDefaults(
                 portrait=self.portrait_type.currentData(), landscape=self.landscape_type.currentData(),
@@ -1519,18 +1584,30 @@ class RenamePage(BasePage):
                 center_range=self.center_range.value(),
             )
             self.rename_config = save_rename_parameters(
-                defaults, video_suffix=suffix, subtitle_match_threshold=threshold,
+                defaults, default_account=self.default_account.currentData() or "",
+                default_platform=self.default_platform.currentData() or "",
+                video_suffix=suffix, subtitle_match_threshold=threshold,
                 extra_info=self.extra_info_entry.text().strip(),
                 append_extra_info=self.append_extra_check.isChecked(),
             )
         except ValueError:
-            self.app.toast("请检查直播类型和附加信息后重试", "warning")
+            self.app.toast("请检查各列默认选项和附加信息后重试", "warning")
             return
         except (OSError, RuntimeError):
             self.app.toast("参数未保存，请检查配置文件是否可写后重试", "error")
             return
         self.suffix_entry.setText(self.rename_config.video_suffix)
         self._sync_extra_preview()
+        if previous_account != self.rename_config.default_account:
+            matches = self.account_list.findItems(self.rename_config.default_account, Qt.MatchExactly)
+            if matches:
+                self.account_list.setCurrentItem(matches[0])
+        if previous_platform != self.rename_config.default_platform:
+            for button in self.platform_group.buttons():
+                if button.text() == self.rename_config.default_platform:
+                    button.setChecked(True)
+                    break
+            self._update_preview()
         if self._inspected and not self._busy:
             self._apply_default_type()
             if (previous.edge_min, previous.edge_max, previous.center_range) != (
