@@ -1379,7 +1379,8 @@ def save_latest_products(products, shop_name: str = "", base_dir=None) -> str:
 
 
 def download_item_images(detail: TaobaoItemDetail, base_dir, log=None,
-                         threads: int = 6, *, downloader=None, output=None) -> TaobaoItemDetail:
+                         threads: int = 6, *, downloader=None, output=None,
+                         strict_metadata: bool = False) -> TaobaoItemDetail:
     """下载主图 / SKU 图 / 图文详情长图，共用一件商品的安全预算。
 
     按稳定 ID 复用归档；新目录为首次下载时间_商品标题_ID，图片按类型分层。
@@ -1485,6 +1486,8 @@ def download_item_images(detail: TaobaoItemDetail, base_dir, log=None,
                 output.reject()
             if log:
                 log("商品数据保存失败，请检查导出目录后重试")
+            if strict_metadata:
+                raise ValueError("商品资料未保存") from None
     if log:
         log(f"图片下载完成：主图 {len(detail.local_main)} / 规格 "
             f"{len(detail.local_sku)} / 详情 {len(detail.local_desc)}")

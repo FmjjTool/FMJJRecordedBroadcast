@@ -38,7 +38,7 @@
     var pagination = h('div', { class: 'toolbar', 'aria-label': '商品分页', style: 'justify-content:flex-end;margin-top:8px;flex-wrap:wrap' });
     var exportBtn = h('button', { class: 'btn', type: 'button', id: 'shopping-export-xlsx' }, '导出 Excel');
     var jsonExportBtn = h('button', { class: 'btn', type: 'button', id: 'shopping-json-export' }, '导出完整 JSON');
-    var saveBtn = h('button', { class: 'btn primary', type: 'button', id: 'shopping-save' }, '入库并下载');
+    var saveBtn = h('button', { class: 'btn primary', type: 'button', id: 'shopping-save' }, '入库');
     var allBtn = h('button', { class: 'btn mini', type: 'button', onclick: function () {
       if (allBtn.disabled) return;
       var visible = visibleRows();
@@ -52,18 +52,25 @@
       if (clearBtn.disabled) return;
       selected.clear(); draw(); sync();
     } }, '清除勾选');
-    var footer = h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap' },
-      allBtn, clearBtn, selectionCount, h('span', { style: 'flex:1' }),
-      h('button', { class: 'btn mini', type: 'button', onclick: fit }, '自适应'),
-      h('button', { class: 'btn mini', type: 'button', onclick: reset }, '重置'));
-    var actions = h('div', { class: 'toolbar', style: 'justify-content:flex-end;margin-top:8px;flex-wrap:wrap' },
-      jsonExportBtn, exportBtn, saveBtn);
+    var openBtn = h('button', { class: 'btn', type: 'button' }, '打开商品');
+    var more = h('details', { style: 'margin-top:8px' },
+      h('summary', { class: 'muted small', style: 'cursor:pointer' }, '列表操作'),
+      h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap' },
+        allBtn, clearBtn, openBtn, jsonExportBtn, exportBtn,
+        h('button', { class: 'btn mini', type: 'button', onclick: fit }, '自适应'),
+        h('button', { class: 'btn mini', type: 'button', onclick: reset }, '重置')));
+    var actions = h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap' },
+      selectionCount, h('span', { style: 'flex:1' }), saveBtn);
     var listHost = h('div', { style: 'flex:3 1 440px;min-width:0' },
-      h('div', { class: 'row-title' }, '商品列表'), tableHost, footer, pagination, actions, notice);
+      h('div', { class: 'row-title' }, '商品列表'), tableHost, pagination, actions, more, notice);
     var element = h('div', { 'aria-label': '购物共用结果区', style: 'display:flex;flex-wrap:wrap;align-items:stretch;gap:12px' }, listHost, detailHost);
 
     function taobao() { return outcome.platform === 'taobao' && outcome.kind === 'shop'; }
     function xianyu() { return outcome.platform === 'xianyu'; }
+    function targetIds() {
+      if (selected.size) return Array.from(selected);
+      return activeId && visibleRows().some(function (row) { return row.item_id === activeId; }) ? [activeId] : [];
+    }
     function allowed() { return !options.isAllowed || options.isAllowed(outcome.platform); }
     function canSelect() { return !!outcome.platform && (taobao() || xianyu()); }
     function selectable() { return canSelect() && allowed() && !invalid && (xianyu() || !!resultId); }
@@ -127,7 +134,7 @@
         '销量：' + (item.sales || '—'), '卖家 / 店铺：' + item._seller,
         '地区：' + (item.location || '—'), '商品 ID：' + item.item_id,
         '商品状态：' + (item.status || '—'), '资料状态：' + item._status
-      ] : ['还没有可显示的商品，请解析后选中左侧商品。'];
+      ] : ['获取后选中商品查看详情。'];
       if (item) {
         if (item._statusNote) lines.push('任务说明：' + item._statusNote);
         var imageLabel = item.image_scope === 'search' ? '搜索封面' : (item.image_scope === 'detail' ? '详情图片' : '当前预览');
@@ -147,14 +154,13 @@
         });
         imageHost.appendChild(picture);
       } else imageHost.appendChild(h('span', { class: 'muted small' },
-        item && item.image ? '图片已归档，可在下方商品目录预览。' : (item ? '当前结果未提供可预览的主图。' : '解析后显示可取得的商品主图。')));
+        item && item.image ? '图片已归档，可在下方商品目录预览。' : (item ? '当前结果未提供可预览的主图。' : '获取后显示商品主图。')));
       var link = item ? safeLink(item.url) : '';
-      var openBtn = h('button', { class: 'btn', type: 'button', disabled: !link, onclick: function () {
-        if (link) window.open(link, '_blank', 'noopener,noreferrer');
-      } }, '打开商品');
+      openBtn.hidden = !link;
+      openBtn.onclick = function () { if (link) window.open(link, '_blank', 'noopener,noreferrer'); };
       detailHost.replaceChildren(h('div', { class: 'row-title' }, '商品详情'),
         h('div', { style: 'white-space:pre-wrap;overflow-wrap:anywhere;margin-top:10px;max-height:340px;overflow:auto' }, lines.join('\n')),
-        imageHost, h('div', { class: 'toolbar', style: 'justify-content:flex-end;margin-top:10px;margin-bottom:0' }, openBtn));
+        imageHost);
     }
     function draw() {
       boxes = []; displayRows = [];
@@ -188,7 +194,7 @@
           tr.appendChild(h('td', { title: index === 4 ? item._statusNote || value || '' : value || '',
             style: 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap' }, value || '—'));
         });
-        function selectItem() { activeId = item.item_id; drawDetail(); }
+        function selectItem() { activeId = item.item_id; drawDetail(); sync(); }
         tr.addEventListener('click', function (event) { if (!event.target.closest('input, a, button')) selectItem(); });
         tr.addEventListener('keydown', function (event) {
           if (event.target === tr && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); selectItem(); }
@@ -197,7 +203,7 @@
       });
       table.replaceChildren(h('thead', null, head), body);
       tableHost.replaceChildren(rows.length ? h('div', { class: 'table-wrap', style: 'max-width:100%;overflow:hidden' }, table)
-        : h('div', { class: 'empty' }, outcome.platform ? '本页没有匹配商品，可返回上一页或重新解析。' : '还没有商品，请输入链接或关键词后点「搜索并解析」。'));
+        : h('div', { class: 'empty' }, outcome.platform ? '本页没有匹配商品，可返回上一页或重新解析。' : '输入链接或关键词后点「获取」'));
       setWidths(); drawPagination(); drawDetail();
     }
     function drawPagination() {
@@ -206,6 +212,7 @@
       var current = external ? external.page : page;
       var pages = external ? external.pages : Math.max(1, Math.ceil(rows.length / pageSize));
       var hasNext = external ? external.has_more : current < pages;
+      pagination.style.display = current > 1 || hasNext ? '' : 'none';
       pagination.replaceChildren(h('span', { class: 'muted small' },
         '第 ' + current + (pages ? ' / ' + pages : '') + ' 页 · ' + (external ? '本页 ' : '共 ') + rows.length + ' 件'));
       [['首页', 1, current > 1], ['上一页', current - 1, current > 1],
@@ -223,20 +230,26 @@
         resultId = ''; notice.textContent = '解析结果已过期，请重新解析后导出。';
       }
       var busy = options.isBusy();
+      var targets = targetIds();
+      more.hidden = !rows.length;
+      allBtn.hidden = clearBtn.hidden = !canSelect();
+      actions.style.display = canSelect() && (rows.length || selected.size) ? '' : 'none';
+      jsonExportBtn.hidden = !taobao();
+      exportBtn.hidden = outcome.platform !== 'douyin' && outcome.platform !== 'bili';
       var exportable = taobao() || outcome.platform === 'douyin' || outcome.platform === 'bili';
-      exportBtn.disabled = busy || !allowed() || invalid || !exportable || !resultId || !rows.length || (taobao() && !selected.size);
+      exportBtn.disabled = busy || !allowed() || invalid || !exportable || !resultId || !rows.length || (taobao() && !targets.length);
       exportBtn.textContent = exporting && exportFormat === 'excel' ? '导出中…' : '导出 Excel';
-      exportBtn.title = taobao() ? '先勾选商品，抓取详情与图片后逐件导出 Excel，最多 30 件。'
+      exportBtn.title = taobao() ? '保存勾选或当前商品的详情、图片和 Excel，最多 30 件。'
         : (exportable ? '导出本次全部商品，不重新请求平台。' : '当前结果未提供 Excel 导出；已归档文件可从下方商品目录下载。');
-      jsonExportBtn.disabled = busy || !allowed() || invalid || !taobao() || !resultId || !selected.size;
+      jsonExportBtn.disabled = busy || !allowed() || invalid || !taobao() || !resultId || !targets.length;
       jsonExportBtn.textContent = exporting && exportFormat === 'json' ? '导出 JSON 中…' : '导出完整 JSON';
-      jsonExportBtn.title = taobao() ? '抓取勾选商品详情并下载 JSON，最多 30 件。' : '当前结果未提供完整 JSON 导出，可浏览下方已归档资料。';
-      saveBtn.disabled = busy || !allowed() || invalid || !xianyu() || !selected.size;
-      saveBtn.title = xianyu() ? '入库并下载跨页勾选的商品，最多 30 件。' : '当前平台在解析或详情抓取时归档，无需单独入库。';
+      jsonExportBtn.title = taobao() ? '下载勾选或当前商品的详情 JSON，最多 30 件。' : '当前结果未提供完整 JSON 导出，可浏览下方已归档资料。';
+      saveBtn.disabled = busy || !selectable() || !targets.length;
+      saveBtn.title = taobao() ? exportBtn.title : '保存勾选或当前商品的资料与图片，最多 30 件。';
       allBtn.disabled = busy || !selectable() || !rows.length || (taobao() && rows.length > selectionLimit);
       allBtn.title = canSelect() ? '每次最多勾选 30 件；其它已访问页的勾选保留。' : '当前平台按本次全部结果导出，无需勾选。';
       clearBtn.disabled = busy || !selected.size;
-      selectionCount.textContent = '已勾选 ' + selected.size + ' / 30 件 · 本页 ' + visibleRows().length + ' 件';
+      selectionCount.textContent = selected.size ? '已勾选 ' + selected.size + ' / 30 件' : '当前商品';
       boxes.forEach(function (entry) { entry.box.checked = selected.has(entry.id); entry.box.disabled = busy || !selectable() || !entry.id; });
       pagerButtons.forEach(function (entry) { entry.button.disabled = busy || !allowed() || invalid || !entry.available; });
     }
@@ -245,7 +258,7 @@
       notice.textContent = message || '输入或平台范围已变化，请重新解析后继续操作。'; sync();
     }
     function setOutcome(value, preserve) {
-      outcome = value || {}; invalid = false; page = 1;
+      outcome = value || {}; invalid = false; page = 1; more.open = false;
       if (!preserve) { selected.clear(); activeId = ''; order = { order: '', asc: true }; }
       rows = (outcome.items || []).map(decorate);
       if (!rows.some(function (item) { return item.item_id === activeId; })) activeId = rows.length ? rows[0].item_id : '';
@@ -266,13 +279,14 @@
     }
     function submitExport(format) {
       sync(); var button = format === 'json' ? jsonExportBtn : exportBtn; if (button.disabled) return;
+      var ids = targetIds();
       var confirmText = taobao()
-        ? '抓取所选 ' + selected.size + ' 件淘宝商品的详情与图片，并逐件导出 Excel？\n\n结果保存到「淘宝商品」目录，浏览器可下载 ZIP。取消将在当前请求结束后停止后续商品，已完成文件保留。'
+        ? '将 ' + ids.length + ' 件淘宝商品的详情、图片和 Excel 入库？\n\n结果保存到「淘宝商品」目录，浏览器可下载 ZIP。取消将在当前请求结束后停止后续商品，已完成文件保留。'
         : '导出本次解析的 ' + rows.length + ' 件商品为 Excel？\n\n使用本次完整解析结果，不重新抓取商品。';
-      if (format === 'json') confirmText = '抓取所选 ' + selected.size + ' 件淘宝商品的完整详情并导出 JSON？\n\n作为浏览器附件下载，保留公开图片链接，不下载图片文件。取消将在当前请求结束后停止后续商品。';
+      if (format === 'json') confirmText = '抓取所选 ' + ids.length + ' 件淘宝商品的完整详情并导出 JSON？\n\n作为浏览器附件下载，保留公开图片链接，不下载图片文件。取消将在当前请求结束后停止后续商品。';
       if (!window.confirm(confirmText)) return;
       exporting = true; exportFormat = format; options.setBusy(true); notice.textContent = '导出任务提交中…'; sync();
-      var payload = { result_id: resultId }; if (taobao()) payload.item_ids = Array.from(selected);
+      var payload = { result_id: resultId }; if (taobao()) payload.item_ids = ids;
       var endpoint = taobao() ? (format === 'json' ? '/api/tools/shopping/taobao/export-json' : '/api/tools/shopping/taobao/export') : '/api/tools/shopping/export';
       options.post(endpoint, payload).then(function (response) {
         options.watchJob(options.jobHost, response.job, function (job) {
@@ -293,10 +307,13 @@
     exportBtn.addEventListener('click', function () { submitExport('excel'); });
     jsonExportBtn.addEventListener('click', function () { submitExport('json'); });
     saveBtn.addEventListener('click', function () {
-      sync(); if (saveBtn.disabled || !options.onSave) return;
+      sync(); if (saveBtn.disabled) return;
+      if (taobao()) { submitExport('excel'); return; }
+      if (!xianyu() || !options.onSave) return;
+      var ids = targetIds();
       var available = options.allRows ? options.allRows() : rows;
-      var items = available.filter(function (item) { return selected.has(String(item.item_id || item.url)); });
-      if (!window.confirm('入库并下载 ' + items.length + ' 件闲鱼商品？\n\n将保存商品资料与图片到「闲鱼商品」目录，相同商品按编号去重。')) return;
+      var items = available.filter(function (item) { return ids.includes(String(item.item_id || item.url)); });
+      if (!items.length || !window.confirm('入库并下载 ' + items.length + ' 件闲鱼商品？\n\n将保存商品资料与图片到「闲鱼商品」目录，相同商品按编号去重。')) return;
       options.onSave(items);
     });
     table.addEventListener('contextmenu', function (event) {

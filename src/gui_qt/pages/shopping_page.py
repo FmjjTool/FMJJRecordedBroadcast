@@ -2,8 +2,8 @@
 
 - 淘宝店铺链接 → 商品列表（店铺信息游客可获取；商品列表需淘宝登录）
 - 左列表选中商品 → 右侧立即显示商品简介（标题/价格/销量/优惠券 + 主图预览）
-- 「获取选中商品详情」→ 主图 / 选购参数(SKU 价) / 参数信息 / 图文详情长图，
-  图片自动下载到 download/淘宝商品/<首次下载时间>_<标题>_<商品ID>/图片/{主图,规格图,详情图}/
+- 「入库」→ 主图 / 选购参数(SKU 价) / 参数信息 / 图文详情长图，
+  图片保存到淘宝商品目录 <首次下载时间>_<标题>_<商品ID>/图片/{主图,规格图,详情图}/
 - 「导出单商品 Excel」→ 单商品 xlsx 五 sheet（商品信息/参数信息/选购参数/
   主图/图文详情），本地图片直接插入表格；资料与表格分别归入「资料」「导出」
 - 「导出商品 JSON」→ 整店商品列表
@@ -11,6 +11,7 @@
 """
 
 import json
+from threading import Event
 from pathlib import Path
 
 from PySide6.QtCore import Qt
@@ -21,8 +22,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from gui_qt import theme
-from gui_qt.common import first_number, post_to_main, run_bg, sales_number, stable_sort
+from gui_qt import table_sort, theme
+from gui_qt.common import first_number, post_to_main, run_bg, sales_number
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
 from gui_qt.safe_image import ImageSafetyError, image_qimage, image_qpixmap
@@ -30,6 +31,7 @@ from gui_qt.toolbox_common import ToolSectionCard
 
 import shopping as shopping_mod
 from toolbox.image_fetch import fetch_image
+from toolbox import shopping_desktop
 
 
 class ShoppingPage(BasePage):
@@ -42,6 +44,7 @@ class ShoppingPage(BasePage):
 
     def __init__(self, app):
         super().__init__(app)
+        self._cancel = Event()
         self._products = []          # 当前商品列表（ShopProduct，店铺模式）
         self._products_original = [] # 解析时的原始顺序（排序三态回退用）
         self._shop = None            # 最近一次店铺信息
@@ -52,8 +55,6 @@ class ShoppingPage(BasePage):
         self._sku_imgs_original = [] # SKU 原始顺序对应的预览图
         self._preview_seq = 0        # 图片预览请求序号（防止旧图覆盖新图）
         self._filling = False        # 表格填充中（抑制勾选计数刷新）
-        self._sort_col = None        # 当前排序列（None=原始顺序）
-        self._sort_state = 0         # 0=原顺序 1=A-Z 2=Z-A
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 16, 16, 16)
@@ -70,13 +71,10 @@ class ShoppingPage(BasePage):
         self.parse_btn.setProperty("variant", "primary")
         self.parse_btn.clicked.connect(self._parse)
         row.addWidget(self.parse_btn)
-        self.detail_btn = QPushButton("获取选中商品详情")
-        self.detail_btn.setEnabled(False)
-        self.detail_btn.setToolTip(
-            "勾选了商品→逐件拉取主图/选购参数/参数信息/图文详情（图片自动下载、"
-            "Excel 连带导出到商品目录）；未勾选→只拉当前选中行")
-        self.detail_btn.clicked.connect(self._fetch_detail)
-        row.addWidget(self.detail_btn)
+        self.cancel_btn = QPushButton("停止")
+        self.cancel_btn.setEnabled(False)
+        self.cancel_btn.clicked.connect(self._stop_save)
+        row.addWidget(self.cancel_btn)
         self.export_btn = QPushButton("导出商品 JSON")
         self.export_btn.setEnabled(False)
         self.export_btn.setToolTip(
@@ -128,7 +126,8 @@ class ShoppingPage(BasePage):
         self.table.itemSelectionChanged.connect(self._on_select)
         self.table.cellDoubleClicked.connect(self._open_item)
         # 点击表头排序：A-Z → Z-A → 原顺序（勾选与选中行保留）
-        self.table.horizontalHeader().sectionClicked.connect(self._on_header_clicked)
+        self._sorter = table_sort.install_callback(
+            self.table, self._sort_changed, skip_columns=(0, 6), tri_state=True)
         left_card = ToolSectionCard("商品列表", "选中一行查看右侧详情")
         left_card.layout().setContentsMargins(12, 12, 12, 12)
         left_card.content_layout.addWidget(self.table)
@@ -145,7 +144,7 @@ class ShoppingPage(BasePage):
         self.detail_text = QTextEdit()
         self.detail_text.setReadOnly(True)
         self.detail_text.setPlaceholderText(
-            "选中左侧商品查看简介；点「获取选中商品详情」拉主图/选购参数/参数信息/图文详情")
+            "选中左侧商品查看简介；点「入库」拉主图/选购参数/参数信息/图文详情")
         rv.addWidget(self.detail_text, 1)
         self.pic_label = QLabel("选中商品后显示主图预览")
         self.pic_label.setAlignment(Qt.AlignCenter)
@@ -212,116 +211,54 @@ class ShoppingPage(BasePage):
 
     def _parse_shop(self, url):
         self.parse_btn.setEnabled(False)
-        self.status_label.setText("解析中...")
-
-        def work():
-            import auth
-            cookie = auth.get_cookie("taobao") or ""
-            shop, products = shopping_mod.parse_shopping_url(
-                url, cookie=cookie, log=self._log)
-            return shop, products, bool(cookie)
+        self.status_label.setText("正在获取淘宝店铺…")
 
         def done(result, err):
             self.parse_btn.setEnabled(True)
-            self.status_label.setText("")
             if err:
-                self._show_parse_error(err)
+                self.status_label.setText("店铺获取失败，请检查链接或稍后重试")
                 return
-            shop, products, has_cookie = result
-            self._shop = shop
-            self._products = products
+            self._shop, self._products = result
             self._detail = None
             self._detail_cache.clear()
-            try:
-                shopping_mod.save_latest_products(products, shop.shop_name)
-            except Exception as exc:  # noqa: BLE001 - 缓存失败不影响页面展示
-                self._log(f"中间层缓存保存失败：{str(exc)[:60]}")
             self.info_caption.setText("商品详情")
-            self._fill_table_shop(products)
+            self._fill_table_shop(self._products)
             self._reset_right_panel()
-            if products:
-                self.status_label.setText(
-                    f"{shop.shop_name or '店铺'}：获取到 {len(products)} 件商品；"
-                    f"勾选后「导出商品 JSON」全量导出，或选中一行拉详情")
-            elif not has_cookie:
-                self.status_label.setText(
-                    "店铺信息获取成功（未登录，商品列表需登录后获取）")
+            if self._products:
+                self.table.selectRow(0)
+                self.status_label.setText(f"已获取 {len(self._products)} 件商品")
             else:
-                self.status_label.setText(
-                    f"{shop.shop_name or '店铺'}：店铺信息已拿到，但未取到商品"
-                    "（店铺暂无在售商品，或淘宝风控拦住了列表，可稍后重试）")
-            self.export_btn.setEnabled(bool(products))
+                self.status_label.setText("已获取店铺信息，暂无商品可显示")
+            self.export_btn.setEnabled(bool(self._products))
 
-        run_bg(work, done)
-
-    def _show_parse_error(self, err):
-        """解析失败 → 状态栏显示完整原因与修复指引（toast 只做短提醒）。"""
-        msg = str(err)
-        safe_msg = msg.replace("Cookie", "登录状态").replace("cookie", "登录状态")
-        self.status_label.setWordWrap(True)
-        if ("SESSION_EXPIRED" in msg or "登录页" in msg or "RGV587" in msg
-                or "风控" in msg or "Cookie" in msg or "cookie" in msg):
-            self.status_label.setText(
-                "" + safe_msg[:300] + "  → 请确认淘宝登录状态，必要时重新登录"
-                "（淘宝会话几天后过期，需定期刷新）")
-        else:
-            self.status_label.setText("" + safe_msg[:300])
-        self.app.toast("解析失败，详见页面底部状态栏", "error")
+        run_bg(lambda: shopping_desktop.fetch_taobao(url, single=False), done, owner=self)
 
     def _parse_item(self, url):
-        """直接解析商品链接 → 列表填 SKU 档位，右侧显示完整详情。"""
         self.parse_btn.setEnabled(False)
-        self.status_label.setText("解析商品详情中...")
-
-        def work():
-            import auth
-            from toolbox.config_manager import get_export_dir
-            cookie = auth.get_cookie("taobao") or ""
-            detail = shopping_mod.parse_taobao_item_url(url, cookie, log=self._log)
-            base = get_export_dir() / "淘宝商品"
-            shopping_mod.download_item_images(detail, base, log=self._log)
-            try:
-                shopping_mod.export_item_xlsx(
-                    detail, shopping_mod.default_item_xlsx_path(detail, base))
-            except Exception:
-                # Excel is an optional side effect; keep a successfully parsed
-                # detail available even when image snapshot validation rejects export.
-                return detail, False
-            return detail, True
+        self.status_label.setText("正在获取淘宝商品…")
 
         def done(detail, err):
             self.parse_btn.setEnabled(True)
-            self.status_label.setText("")
             if err:
-                self._show_parse_error(err)
+                self.status_label.setText("商品获取失败，请检查链接或稍后重试")
                 return
-            detail, excel_exported = detail
             self._detail = detail
             self._products = []
             self._shop = None
-            self._detail_cache[detail.item_id] = detail
+            self._detail_cache.clear()
             self._fill_table_item(detail)
             self._show_detail(detail)
-            if excel_exported:
-                imgs = (f"主图 {len(detail.local_main) or len(detail.main_images)}"
-                        f" / 规格 {len(detail.local_sku)}"
-                        f" / 详情 {len(detail.local_desc) or len(detail.desc_images)}")
-                self.status_label.setText(
-                    f"{detail.title[:40]}｜图片已下载（{imgs}），Excel 已连带导出到商品目录")
-            else:
-                self.status_label.setText(
-                    f"{detail.title[:40]}｜商品详情已解析；Excel 导出失败，"
-                    "可用右侧“导出单商品 Excel”重试")
+            self.status_label.setText("已获取商品详情，入库时保存全部规格和图片")
             self.export_btn.setEnabled(False)
 
-        run_bg(work, done)
+        run_bg(lambda: shopping_desktop.fetch_taobao(url, single=True), done, owner=self)
 
     # ==================== 表格 ====================
 
     def _fill_table_shop(self, products):
         self._products_original = list(products)
-        self._sort_col = None
-        self._sort_state = 0
+        self._sorter.col, self._sorter.ascending = -1, True
+        self._sorter.skip_columns = {0, 6}
         self.table.horizontalHeader().setSortIndicatorShown(False)
         self._fill_shop_rows(products)
         for b in (self.sel_all_btn, self.sel_invert_btn, self.sel_clear_btn):
@@ -357,8 +294,8 @@ class ShoppingPage(BasePage):
 
     def _fill_table_item(self, d):
         self._filling = True
-        self._sort_col = None
-        self._sort_state = 0
+        self._sorter.col, self._sorter.ascending = -1, True
+        self._sorter.skip_columns = set()
         self.table.horizontalHeader().setSortIndicatorShown(False)
         self.table.setColumnCount(len(self.COLS_ITEM))
         self.table.setHorizontalHeaderLabels(self.COLS_ITEM)
@@ -456,52 +393,23 @@ class ShoppingPage(BasePage):
         2: lambda s: first_number(s.quantity),
     }
 
-    def _on_header_clicked(self, col):
-        """点击表头循环切换：A-Z → Z-A → 原顺序；店铺模式保留勾选与选中行。"""
+    def _sort_changed(self, col, ascending):
         if self._is_shop_mode():
-            if col == 0 or col == 6 or not self._products:
-                return
-            keys = self._PRODUCT_KEYS
-            # 先按当前顺序记录勾选/选中的 key（随后 _products 顺序改变，行号会错位）
             checked = {self._products[r].item_id for r in self._checked_rows()}
-            sel_rows = self.table.selectionModel().selectedRows()
-            sel_key = (self._products[sel_rows[0].row()].item_id
-                       if sel_rows and sel_rows[0].row() < len(self._products) else None)
+            current = self.table.currentRow()
+            key = self._products[current].item_id if 0 <= current < len(self._products) else None
+            self._products = list(self._products_original)
+            if col in self._PRODUCT_KEYS:
+                self._products = table_sort.sort_records(
+                    self._products, lambda p: table_sort.sort_key(self._PRODUCT_KEYS[col](p)), ascending)
+            self._refill_products_preserving(checked, key)
         elif self._detail is not None:
-            keys = self._SKU_KEYS
-            if col not in keys:
-                return
-            checked = sel_key = None
-        else:
-            return
-        if self._sort_col != col:
-            self._sort_col, self._sort_state = col, 1
-        else:
-            self._sort_state = (self._sort_state + 1) % 3
-        header = self.table.horizontalHeader()
-        if self._sort_state == 0:
-            if self._is_shop_mode():
-                self._products = list(self._products_original)
-            else:
-                self._detail.skus = list(self._skus_original)
-                self._detail_sku_imgs = list(self._sku_imgs_original)
-            header.setSortIndicatorShown(False)
-        else:
-            if self._is_shop_mode():
-                stable_sort(self._products, keys[col], desc=(self._sort_state == 2))
-            else:
-                # SKU 行与预览图成对移动，保持行号对齐
-                pairs = list(zip(self._detail.skus, self._detail_sku_imgs))
-                stable_sort(pairs, key=lambda p: keys[col](p[0]),
-                            desc=(self._sort_state == 2))
-                self._detail.skus = [s for s, _ in pairs]
-                self._detail_sku_imgs = [img for _, img in pairs]
-            header.setSortIndicatorShown(True)
-            header.setSortIndicator(
-                col, Qt.DescendingOrder if self._sort_state == 2 else Qt.AscendingOrder)
-        if self._is_shop_mode():
-            self._refill_products_preserving(checked, sel_key)
-        else:
+            pairs = list(zip(self._skus_original, self._sku_imgs_original))
+            if col in self._SKU_KEYS:
+                pairs = table_sort.sort_records(
+                    pairs, lambda pair: table_sort.sort_key(self._SKU_KEYS[col](pair[0])), ascending)
+            self._detail.skus = [sku for sku, _ in pairs]
+            self._detail_sku_imgs = [image for _, image in pairs]
             self._refill_sku_rows()
 
     def _refill_products_preserving(self, checked, sel_key):
@@ -522,131 +430,91 @@ class ShoppingPage(BasePage):
 
     def _reset_right_panel(self):
         self.detail_text.setPlaceholderText(
-            "选中左侧商品查看简介；点「获取选中商品详情」拉主图/选购参数/参数信息/图文详情")
+            "选中左侧商品查看简介；点「入库」拉主图/选购参数/参数信息/图文详情")
         self.detail_text.clear()
         self.pic_label.setPixmap(QPixmap())
         self.pic_label.setText("选中商品后显示主图预览")
         self.export_xlsx_btn.setEnabled(False)
         self.link_btn.setEnabled(False)
-        self.detail_btn.setEnabled(False)
 
     # ==================== 选中 → 简介（学票务页） ====================
 
     def _on_select(self):
         rows = self.table.selectionModel().selectedRows()
         if not rows:
-            self.detail_btn.setEnabled(False)
             self.link_btn.setEnabled(False)
             return
         row = rows[0].row()
         if self._detail is not None:
             # 商品链接模式：选中 SKU 行 → 预览该档规格图
-            self.detail_btn.setEnabled(False)
             self.link_btn.setEnabled(bool(self._detail.url))
             self._preview_url(self._detail_sku_imgs[row] if row < len(self._detail_sku_imgs) else "")
             return
         if not (0 <= row < len(self._products)):
             return
         pr = self._products[row]
-        self.detail_btn.setEnabled(True)
         self.link_btn.setEnabled(bool(pr.url))
         # 已拉过详情 → 直接显示完整详情；否则显示列表简介
         cached = self._detail_cache.get(pr.item_id)
         if cached:
             self._show_detail(cached)
         else:
+            self.export_xlsx_btn.setEnabled(False)
             self.detail_text.setPlainText(self._format_summary(pr))
-        self._preview_url(pr.pic)
+            self._preview_url(pr.pic)
 
-    def _fetch_detail(self):
-        """「获取选中商品详情」：勾选了商品→逐件拉详情+下载图片+连带导出 xlsx；
-        未勾选→只拉当前选中行。已拉过的（缓存）自动跳过。"""
-        if self._detail is not None:
+    def selected_products(self):
+        rows = self._checked_rows() or [r.row() for r in self.table.selectionModel().selectedRows()]
+        return [self._products[r] for r in rows if 0 <= r < len(self._products)]
+
+    def _stop_save(self):
+        self._cancel.set()
+        self.cancel_btn.setEnabled(False)
+        self.status_label.setText("正在停止，已保存的商品会保留")
+
+    def shutdown(self):
+        self._cancel.set()
+        super().shutdown()
+
+    def save_selection(self):
+        products = self.selected_products()
+        detail = self._detail
+        if not self.parse_btn.isEnabled() or (not products and detail is None):
             return
-        if not self._is_shop_mode():
-            return
-        checked = self._checked_rows()
-        if checked:
-            rows = sorted(set(checked))
-        else:
-            rows = [r.row() for r in self.table.selectionModel().selectedRows()]
-        rows = [r for r in rows if 0 <= r < len(self._products)]
-        if not rows:
-            return
-        todo = [(r, self._products[r]) for r in rows
-                if self._products[r].item_id not in self._detail_cache]
-        if not todo:
-            self._show_cached_or(rows)
-            return
-        total = len(todo)
-        self.detail_btn.setEnabled(False)
+        self._cancel.clear()
         self.parse_btn.setEnabled(False)
+        self.cancel_btn.setEnabled(True)
         self.export_btn.setEnabled(False)
-        self.status_label.setText(f"获取 {total} 件商品详情（件间隔 3 秒防风控）...")
+        self.status_label.setText("正在入库…")
+        cached = dict(self._detail_cache)
+        latest = (self._products_original, self._shop.shop_name) if self._shop else None
 
         def work():
-            import time
-            import auth
-            from toolbox.config_manager import get_export_dir
-            cookie = auth.get_cookie("taobao") or ""
-            base = get_export_dir() / "淘宝商品"
-            done_items, failed = [], []
-            for n, (r, pr) in enumerate(todo, 1):
-                self._log(f"详情进度 {n}/{total}：{pr.title[:26]}")
-                if n > 1:
-                    time.sleep(3)   # 件间隔：连续请求会触发淘宝风控
-                for attempt in (1, 2):
-                    try:
-                        d = shopping_mod.fetch_taobao_item_detail(
-                            pr.item_id, cookie, log=self._log)
-                        shopping_mod.download_item_images(d, base, log=self._log)
-                        xlsx = shopping_mod.default_item_xlsx_path(d, base)
-                        shopping_mod.export_item_xlsx(d, xlsx)
-                        self._log(f"Excel 已导出：{Path(xlsx).name}")
-                        done_items.append(d)
-                        break
-                    except Exception as e:
-                        if attempt == 1:
-                            self._log(f"{pr.title[:16]} 失败，10 秒后重试...")
-                            time.sleep(10)
-                        else:
-                            failed.append((pr.title, str(e)[:60]))
-            return done_items, failed
+            return shopping_desktop.save_taobao(
+                products, detail=detail, cached=cached, log=self._log, cancelled=self._cancel, latest=latest)
 
         def done(result, err):
+            self.cancel_btn.setEnabled(False)
             self.parse_btn.setEnabled(True)
             self.export_btn.setEnabled(bool(self._products))
-            self.detail_btn.setEnabled(
-                bool(self.table.selectionModel().selectedRows()))
             if err:
-                self.status_label.setText("")
-                self.app.toast(f"详情获取失败: {str(err)[:80]}", "error")
+                self.status_label.setText("入库失败，请检查商品资料和保存目录")
                 return
-            done_items, failed = result
-            for d in done_items:
-                self._detail_cache[d.item_id] = d
-            self._show_cached_or([r for r, _ in todo])
-            tip = f"，{len(failed)} 件失败" if failed else ""
-            self.status_label.setText(
-                f"已获取 {len(done_items)} 件详情并连带导出 Excel{tip}"
-                f"（download/淘宝商品/，每件一个目录）")
+            saved, failed, optional = result
+            self._detail_cache.update((item.item_id, item) for item in saved)
+            if detail is not None and saved:
+                self._detail = saved[0]
+                self._show_detail(self._detail)
+            elif products:
+                self._on_select()
+            message = ("已停止，" if self._cancel.is_set() else "") + f"已入库 {len(saved)} 件"
+            if failed:
+                message += f"，{failed} 件入库失败"
+            if optional:
+                message += f"，{optional} 件 Excel 导出失败"
+            self.status_label.setText(message)
 
-        run_bg(work, done)
-
-    def _show_cached_or(self, rows):
-        """显示当前选中行（无选中则 rows 首行）的已缓存详情。"""
-        show = None
-        sel = self.table.selectionModel().selectedRows()
-        if sel and 0 <= sel[0].row() < len(self._products):
-            show = self._detail_cache.get(self._products[sel[0].row()].item_id)
-        if show is None:
-            for r in rows:
-                if 0 <= r < len(self._products):
-                    show = self._detail_cache.get(self._products[r].item_id)
-                    if show:
-                        break
-        if show is not None:
-            self._show_detail(show)
+        run_bg(work, done, owner=self)
 
     # ==================== 右侧详情渲染 ====================
 
@@ -663,8 +531,7 @@ class ShoppingPage(BasePage):
             lines.append(f"优惠券：减 ¥{pr.coupon}")
         lines.append(f"商品ID：{pr.item_id}")
         lines.append("")
-        lines.append("点「获取选中商品详情」拉取")
-        lines.append("主图 / 选购参数 / 参数信息 / 图文详情（图片自动下载）")
+        lines.append("入库时获取主图、规格、参数和图文详情。")
         return "\n".join(lines)
 
     def _show_detail(self, d):
@@ -675,7 +542,7 @@ class ShoppingPage(BasePage):
         self.link_btn.setEnabled(bool(d.url))
         self._preview_url(d.local_main[0] if d.local_main
                           else (d.main_images[0] if d.main_images else ""),
-                          local=True)
+                          local=bool(d.local_main))
 
     def _format_detail(self, d) -> str:
         lines = [f"标题：{d.title or '-'}"]
@@ -729,11 +596,11 @@ class ShoppingPage(BasePage):
 
     def _preview_url(self, url: str, local: bool = False):
         """右侧预览一张图（后台加载，旧请求作废；local=True 直接读本地文件）。"""
+        self._preview_seq += 1
         if not url:
             self.pic_label.setPixmap(QPixmap())
             self.pic_label.setText("无图片")
             return
-        self._preview_seq += 1
         seq = self._preview_seq
         self.pic_label.setPixmap(QPixmap())
         self.pic_label.setText("图片加载中...")
@@ -825,7 +692,6 @@ class ShoppingPage(BasePage):
             return
         self.export_btn.setEnabled(False)
         self.parse_btn.setEnabled(False)
-        self.detail_btn.setEnabled(False)
         # 下载浮窗（主线程创建；商品详情请求串行限速，图片并发）
         from gui_qt.download_float import get_float
         card = get_float().add_batch("购物解析 · 商品图片", total=total, threads=1)
@@ -833,9 +699,8 @@ class ShoppingPage(BasePage):
         def work():
             import time
             import auth
-            from toolbox.config_manager import get_export_dir
             cookie = auth.get_cookie("taobao") or ""
-            base = get_export_dir() / "淘宝商品"
+            base = shopping_desktop.taobao_directory()
             items, failed = [], []
             for n, r in enumerate(checked, 1):
                 pr = self._products[r]
@@ -872,8 +737,6 @@ class ShoppingPage(BasePage):
         def done(result, err):
             self.export_btn.setEnabled(True)
             self.parse_btn.setEnabled(True)
-            self.detail_btn.setEnabled(
-                bool(self.table.selectionModel().selectedRows()))
             if err:
                 self.status_label.setText("")
                 self.app.toast(f"导出失败: {str(err)[:80]}", "error")
@@ -919,15 +782,14 @@ class ShoppingPage(BasePage):
             if rows and 0 <= rows[0].row() < len(self._products):
                 d = self._detail_cache.get(self._products[rows[0].row()].item_id)
         if not d:
-            self.app.toast("请先点「获取选中商品详情」拉取商品详情，再导出 Excel",
+            self.app.toast("请先入库获取商品详情，再导出 Excel",
                            "warning")
             return
-        from toolbox.config_manager import get_export_dir
-        base = get_export_dir() / "淘宝商品"
-        path = shopping_mod.default_item_xlsx_path(d, base)
         try:
+            base = shopping_desktop.taobao_directory()
+            path = shopping_mod.default_item_xlsx_path(d, base)
             shopping_mod.export_item_xlsx(d, path)
-        except Exception as e:
-            self.app.toast(f"导出失败: {str(e)[:80]}", "error")
+        except Exception:
+            self.app.toast("导出失败，请检查保存目录和商品资料", "error")
             return
         self.status_label.setText(f"已导出单商品 Excel：{path}")

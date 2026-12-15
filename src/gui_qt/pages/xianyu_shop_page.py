@@ -44,7 +44,7 @@ class XianyuShopPage(BasePage):
 
         self.input_edit = QLineEdit()
         self.input_edit.setPlaceholderText("闲鱼关键词或完整商品链接")
-        self.parse_btn = QPushButton("搜索并解析")
+        self.parse_btn = QPushButton("获取")
         self.parse_btn.clicked.connect(lambda: self.submit_auto(self.input_edit.text()))
         layout.addWidget(self.input_edit)
         layout.addWidget(self.parse_btn)
@@ -54,7 +54,7 @@ class XianyuShopPage(BasePage):
         body = QVBoxLayout(card)
         body.setContentsMargins(12, 12, 12, 12)
         body.setSpacing(8)
-        self.empty_label = QLabel("输入周边关键词或粘贴商品链接后点「搜索并解析」")
+        self.empty_label = QLabel("输入周边关键词或粘贴商品链接后点「获取」")
         self.empty_label.setWordWrap(True)
         self.empty_label.setAlignment(Qt.AlignCenter)
         self.empty_label.setProperty("role", "muted")
@@ -87,7 +87,7 @@ class XianyuShopPage(BasePage):
         self.open_btn.clicked.connect(self._open_item)
         self.save_btn = QPushButton("入库并下载")
         self.save_btn.setProperty("variant", "primary")
-        self.save_btn.clicked.connect(self._save)
+        self.save_btn.clicked.connect(self.save_selection)
         for button in (self.all_btn, self.clear_btn):
             actions.addWidget(button)
         self.selection_label = QLabel()
@@ -152,7 +152,7 @@ class XianyuShopPage(BasePage):
         layout.addWidget(splitter, 1)
 
         feedback = QHBoxLayout()
-        self.status_label = QLabel("粘贴单品链接后自动保存商品资料与图片；关键词搜索结果可勾选后批量入库")
+        self.status_label = QLabel("输入闲鱼关键词或商品链接后点「获取」")
         self.status_label.setWordWrap(True)
         feedback.addWidget(self.status_label, 1)
         self.retry_btn = QPushButton("重试")
@@ -173,9 +173,8 @@ class XianyuShopPage(BasePage):
         self.parse_btn.hide()
 
     def submit_text(self, text):
-        self._start(lambda: xianyu_shopping.parse(text, on_log=self._task_log,
-                                                on_progress=self._task_progress,
-                                                is_cancelled=self._cancel.is_set))
+        self._start(lambda: xianyu_shopping.fetch_detail(
+            text, on_log=self._task_log, is_cancelled=self._cancel.is_set))
 
     def submit_auto(self, text):
         """统一入口：商品链接解析，普通文本搜索。"""
@@ -257,14 +256,12 @@ class XianyuShopPage(BasePage):
                 self.progress.hide()
             self._sync_actions()
             if error:
-                self.status_label.setText(error)
+                self.status_label.setText("已停止闲鱼任务" if cancelled else "闲鱼任务未完成，请稍后重试")
                 self._retry_action = lambda: self._start(operation, saving=saving, search=search)
                 self._sync_actions()
                 return
             self.status_label.setText(result.get("summary", "已完成"))
             if saving:
-                completed = {row["item_id"] for row in result.get("items", []) if row.get("saved")}
-                self._checks.difference_update(completed)
                 updates = {row["item_id"]: row for row in result.get("items", [])}
                 for row in self._known_rows():
                     if update := updates.get(row["item_id"]):
@@ -448,7 +445,7 @@ class XianyuShopPage(BasePage):
                         item.setCheckState(Qt.Unchecked)
                     finally:
                         self._drawing = False
-                    self.status_label.setText("每次最多勾选30件，可先入库后继续勾选")
+                    self.status_label.setText("每次最多勾选 30 件，可右键清除勾选后继续")
                 else:
                     self._checks.add(row["item_id"])
             else:
@@ -461,7 +458,7 @@ class XianyuShopPage(BasePage):
             available = max(0, 30 - len(self._checks))
             self._checks.update(ids[:available])
             if len(ids) > available:
-                self.status_label.setText("每次最多勾选30件，可先入库后继续勾选")
+                self.status_label.setText("每次最多勾选 30 件，可右键清除勾选后继续")
         else:
             self._checks.clear()
         self._draw()
@@ -513,7 +510,7 @@ class XianyuShopPage(BasePage):
         self._selection_changed()
 
     def _sync_actions(self):
-        self.save_btn.setEnabled(not self._busy and bool(self._checks))
+        self.save_btn.setEnabled(not self._busy and bool(self._checks or self._current()))
         self.save_btn.setText(f"入库并下载 {len(self._checks)} 件" if self._checks else "入库并下载")
         self.selection_label.setText(f"已勾选 {len(self._checks)} 件" if self._checks else "")
         self.all_btn.setEnabled(not self._busy and bool(self._rows))
@@ -531,9 +528,16 @@ class XianyuShopPage(BasePage):
         self.next_btn.setEnabled(not self._busy and bool(current.get("has_more")))
         self.page_label.setText(f"第 {self._search_page} 页 · 本页 {len(self._rows)} 件")
 
-    def _save(self):
-        items = [{"item_id": item_id} for item_id in dict.fromkeys(
-            row["item_id"] for row in self._known_rows() if row["item_id"] in self._checks)]
+    def selected_products(self):
+        if self._checks:
+            return list({row["item_id"]: row for row in self._known_rows()
+                         if row["item_id"] in self._checks}.values())
+        row = self._current()
+        return [row] if row else []
+
+    def save_selection(self):
+        rows = self.selected_products()
+        items = [{"item_id": row["item_id"]} for row in rows]
         if self._busy or not items:
             return
         confirm = QMessageBox(self)
@@ -541,15 +545,18 @@ class XianyuShopPage(BasePage):
         confirm.setText(f"将 {len(items)} 件闲鱼商品保存到本地资料库？")
         confirm.setInformativeText("将读取商品详情并下载图片到「闲鱼商品」目录；已完整保存的商品会跳过。")
         cancel = confirm.addButton("取消", QMessageBox.RejectRole)
-        confirm.addButton("入库并下载", QMessageBox.AcceptRole)
+        confirm.addButton("入库", QMessageBox.AcceptRole)
         confirm.setDefaultButton(cancel)
         confirm.setEscapeButton(cancel)
         confirm.exec()
         clicked = confirm.clickedButton()
         if clicked is not None and confirm.buttonRole(clicked) == QMessageBox.ButtonRole.AcceptRole:
-            self._start(lambda: xianyu_shopping.save_items(items, on_log=self._task_log,
-                                                          on_progress=self._task_progress,
-                                                          is_cancelled=self._cancel.is_set), saving=True)
+            if not self._search_page and len(rows) == 1 and not rows[0].get("saved"):
+                save, data = xianyu_shopping.save_detail, rows[0]
+            else:
+                save, data = xianyu_shopping.save_items, items
+            self._start(lambda: save(data, on_log=self._task_log, on_progress=self._task_progress,
+                                     is_cancelled=self._cancel.is_set), saving=True)
 
     def has_active_tasks(self):
         return self._busy

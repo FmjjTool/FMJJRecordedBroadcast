@@ -5,7 +5,7 @@
     淘宝      taobao.com / tmall.com / tb.cn / 淘口令
     抖音商城  v.douyin.com / haohuo.jinritemai.com / douyin.com / 【抖音商城】分享文案
     B站小店   b23.tv / mall.bilibili.com / space.bilibili.com / 纯数字 UID
-    闲鱼      goofish.com 商品链接或关键词；由「搜索并解析」自动判断
+    闲鱼      goofish.com 商品链接或关键词；由「获取」自动判断
 - 识别后只切换数据来源，共用同一张结果表、详情、预览和操作组；
   原页面只作为不可见的既有行为桥，落盘目录与导出格式不变：
     download/淘宝商品/ · download/抖音商品/ · download/B站小店/ · download/闲鱼商品/
@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QEvent, Qt
+from PySide6.QtCore import QEvent, QSignalBlocker, Qt
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit, QPushButton,
     QVBoxLayout,
@@ -28,7 +28,7 @@ from gui_qt.pages.shopping_page import ShoppingPage
 from gui_qt.pages.shopping_results_view import ShoppingResultsView
 from gui_qt.pages.xianyu_shop_page import XianyuShopPage
 from toolbox.shopping_parse import (
-    PLATFORM_LABELS, SHOPPING_PLATFORM_OPTIONS, detect_platform,
+    PLATFORM_LABELS, SHOPPING_PLATFORM_OPTIONS, group_shopping_input,
     plan_shopping_parse,
 )
 
@@ -58,6 +58,8 @@ class ShoppingHubPage(BasePage):
             "粘贴店铺 / 商品链接或分享文案，自动识别已勾选平台（抖音一行一条）\n"
             "B站小店支持 UP主 UID；搜索闲鱼可直接输入周边关键词")
         self.input_edit.setFixedHeight(60)
+        self.input_edit.setTabChangesFocus(True)
+        self.input_edit.installEventFilter(self)
         self.input_edit.textChanged.connect(self._update_hint)
         tv.addWidget(self.input_edit)
 
@@ -77,12 +79,19 @@ class ShoppingHubPage(BasePage):
 
         row = QHBoxLayout()
         row.setSpacing(8)
-        self.parse_btn = QPushButton("搜索并解析")
+        self.default_label = QLabel("留空获取")
+        self.default_box = QComboBox()
+        self.default_box.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.default_box.setAccessibleName("留空时获取的内容")
+        self.default_box.currentIndexChanged.connect(self._default_changed)
+        row.addWidget(self.default_label)
+        row.addWidget(self.default_box)
+        self.parse_btn = QPushButton("获取")
         self.parse_btn.setProperty("variant", "primary")
         self.parse_btn.clicked.connect(self._search_or_parse)
 
-        self.hint_label = QLabel("仅在勾选的平台内自动识别链接")
-        self.hint_label.setStyleSheet("color: palette(placeholder-text);")
+        self.hint_label = QLabel()
+        self.hint_label.setTextFormat(Qt.PlainText)
         self.hint_label.setWordWrap(True)
         row.addWidget(self.hint_label, 1)
         row.addWidget(self.parse_btn)
@@ -105,10 +114,14 @@ class ShoppingHubPage(BasePage):
             # 各子页在解析、详情和导出期间均禁用自己的解析按钮。
             # 监听显式禁用状态即可同步外置筛选，不增加第二套任务状态。
             page.parse_btn.installEventFilter(self)
-        # 平台能力参数也固定在共用输入区；不适用时保留控件并禁用。
-        options = QHBoxLayout()
-        options.setSpacing(8)
-        options.addWidget(QLabel("来源排序"))
+        from tracker.config import BILIBILI_MID
+        self._defaults = {
+            "taobao": ("淘宝 · 默认店铺", self.taobao_page.DEFAULT_SHOP_URL),
+            "bili": (f"B站小店 · {BILIBILI_MID}", BILIBILI_MID),
+            "xianyu": ("闲鱼 · 封茗囧菌 周边", "封茗囧菌 周边"),
+        }
+        self.douyin_page.default_links_changed.connect(self._douyin_default)
+        self.sort_label = QLabel("来源排序")
         self.source_sort = QComboBox()
         self.source_sort.setMinimumWidth(100)
         for index in range(self.bili_page.sort_box.count()):
@@ -116,86 +129,75 @@ class ShoppingHubPage(BasePage):
                                      self.bili_page.sort_box.itemData(index))
         self.source_sort.currentIndexChanged.connect(self.bili_page.sort_box.setCurrentIndex)
         self.source_sort.setToolTip("B站小店请求排序；其他平台沿用来源顺序")
-        options.addWidget(self.source_sort)
-        self.autosave_check = QCheckBox("解析后归档")
-        self.autosave_check.setChecked(self.douyin_page.autosave_cb.isChecked())
-        self.autosave_check.setToolTip("控制抖音商城解析后的自动归档；其他平台沿用既有保存规则")
-        self.autosave_check.toggled.connect(self.douyin_page.autosave_cb.setChecked)
-        options.addWidget(self.autosave_check)
-        options.addStretch(1)
-        tv.insertLayout(2, options)
+        platforms_row.addWidget(self.sort_label)
+        platforms_row.addWidget(self.source_sort)
         self.results = ShoppingResultsView(self._panels, PLATFORM_LABELS, self)
+        row.addWidget(self.results.save_btn)
+        row.addWidget(self.results.share_btn)
+        for button in (self.parse_btn, self.results.save_btn, self.results.share_btn):
+            button.setMinimumSize(84, self.parse_btn.sizeHint().height())
         self.table = self.results.table
         layout.addWidget(self.results, 1)
         from gui_qt.item_share_job import ItemShareJob
         self._share_job = ItemShareJob(self, self.results.share_layout, self._set_share_busy)
         self.results.share_requested.connect(self._share_products)
-        self._sync_platform_controls()
-        self._update_hint()
+        self._platforms_changed()
 
-    # ==================== 入口 ====================
+    def _plan(self):
+        """预览和提交共用同一份输入，空白时才使用当前勾选范围内的默认值。"""
+        selected = self._selected_platforms()
+        if not selected:
+            raise ValueError("请至少勾选一个平台")
+        text = self.input_edit.toPlainText().strip()
+        if not text:
+            key = self.default_box.currentData()
+            if key not in selected or key not in self._defaults:
+                raise ValueError("请粘贴抖音商城商品链接或分享文案")
+            text = self._defaults[key][1]
+        if ("xianyu" in selected and "://" not in text
+                and not any(group_shopping_input(text, selected)["groups"].values())):
+            if len(text) > 100 or "\n" in text:
+                raise ValueError("请输入一行不超过 100 字的闲鱼关键词")
+            return {"platform": "xianyu", "text": text, "search": True, "summary": "闲鱼关键词搜索"}
+        return plan_shopping_parse(text, selected)
 
     def _search_or_parse(self):
-        """闲鱼关键词走搜索，官方商品链接走详情解析；其他平台仍按链接解析。"""
         if any(self._panel_busy(page) for page in self._panels.values()):
             return
-        text = self.input_edit.toPlainText().strip()
-        if "xianyu" in self._selected_platforms() and not detect_platform(text):
-            self._search_xianyu(text)
-            return
-        self._parse()
-
-    def _search_xianyu(self, keyword=None):
-        if ("xianyu" not in self._selected_platforms()
-                or any(self._panel_busy(page) for page in self._panels.values())):
-            return
-        keyword = self.input_edit.toPlainText().strip() if keyword is None else keyword.strip()
-        if not keyword or len(keyword) > 100 or "://" in keyword:
-            self._set_hint("请输入 1–100 字的闲鱼关键词，或粘贴完整商品链接", warn=True)
-            return
-        self._activate("xianyu")
-        self._set_hint("搜索闲鱼商品，可翻页浏览并跨页勾选入库下载")
-        self.xianyu_page.submit_search(keyword)
-        self._sync_platform_controls()
-
-    def _parse(self):
-        if any(self._panel_busy(page) for page in self._panels.values()):
-            return
-        text = self.input_edit.toPlainText().strip()
         try:
-            plan = plan_shopping_parse(text, self._selected_platforms())
+            plan = self._plan()
         except ValueError as exc:
             self._set_hint(str(exc), warn=True)
             return
         self._activate(plan["platform"])
-        self._set_hint(plan["summary"])
-        self._panels[plan["platform"]].submit_text(plan["text"])
+        if plan.get("search"):
+            self.xianyu_page.submit_search(plan["text"])
+        else:
+            self._panels[plan["platform"]].submit_text(plan["text"])
         self._sync_platform_controls()
 
     def _update_hint(self):
-        text = self.input_edit.toPlainText().strip()
-        selected = self._selected_platforms()
-        if not selected:
-            self._set_hint("请至少勾选一个平台", warn=True)
-            return
-        if not text:
-            labels = " / ".join(PLATFORM_LABELS[key] for key in selected)
-            self._set_hint(f"仅在勾选的平台内自动识别：{labels}")
-            return
+        blank = not self.input_edit.toPlainText().strip()
+        defaults = blank and self.default_box.count() > 0
+        self.default_label.setVisible(defaults)
+        self.default_box.setVisible(defaults)
         try:
-            plan = plan_shopping_parse(text, selected)
-            self._set_hint(plan["summary"])
+            plan = self._plan()
         except ValueError as exc:
-            if "xianyu" in selected and "://" not in text and len(text) <= 100:
-                self._set_hint("可点「搜索并解析」按关键词查找周边")
-            else:
-                self._set_hint(str(exc), warn=True)
+            self._set_hint(str(exc), warn=True)
+            key = None
+        else:
+            key = plan["platform"]
+            self._set_hint("" if blank else plan["summary"])
+        self.source_sort.setVisible(key == "bili")
+        self.sort_label.setVisible(key == "bili")
 
     def _selected_platforms(self):
         return [key for key, check in self.platform_checks.items() if check.isChecked()]
 
     def _activate(self, key):
         """切换来源数据，结果控件与操作组始终为同一份。"""
+        self._share_job.panel.hide()
         self._active_key = key
         self.results.bind(key)
 
@@ -207,8 +209,8 @@ class ShoppingHubPage(BasePage):
         self.results.set_share_busy(busy)
         self._sync_platform_controls()
 
-    def _share_products(self, checked=False):
-        if not self.results._share_available(checked=checked):
+    def _share_products(self):
+        if not self.results.selection_available():
             return
         from toolbox.item_share import ShareRequest
         page = self._panels[self._active_key]
@@ -218,24 +220,44 @@ class ShoppingHubPage(BasePage):
             if page._detail is not None:
                 requests = [ShareRequest(key, page._detail)]
             else:
-                rows = page._checked_rows() if checked else [
-                    row.row() for row in page.table.selectionModel().selectedRows()]
                 requests = [ShareRequest(key, product, page._detail_cache.get(product.item_id), shop)
-                            for product in (page._products[row] for row in rows
-                                            if 0 <= row < len(page._products))]
+                            for product in page.selected_products()]
         elif key == "xianyu":
-            records = [row for row in page._known_rows() if row.get("item_id") in page._checks
-                       ] if checked else [page._current()]
-            requests = [ShareRequest(key, record) for record in records if record]
+            requests = [ShareRequest(key, record) for record in page.selected_products()]
         else:
-            product = page._selected()
             shop = page._shop.name if key == "bili" and page._shop else ""
-            requests = [ShareRequest(key, product, shop_name=shop)] if product else []
+            requests = [ShareRequest(key, product, shop_name=shop) for product in page.selected_products()]
         self._share_job.start(requests)
 
-    def _platforms_changed(self):
-        self._sync_platform_controls()
+    def _douyin_default(self, links):
+        # 仅复用本页成功的商品分享链接，不持久化原文或展示链接参数。
+        if links:
+            self._defaults["douyin"] = ("抖音商城 · 上次商品", links)
+        else:
+            self._defaults.pop("douyin", None)
+        self._platforms_changed()
+        if links:
+            self.default_box.setCurrentIndex(self.default_box.findData("douyin"))
+
+    def _default_changed(self):
+        key = self.default_box.currentData()
+        if key and not self.input_edit.toPlainText().strip() and key != self._active_key:
+            self._activate(key)
         self._update_hint()
+
+    def _platforms_changed(self):
+        current = self.default_box.currentData()
+        with QSignalBlocker(self.default_box):
+            self.default_box.clear()
+            for key in self._selected_platforms():
+                if key in self._defaults:
+                    label, value = self._defaults[key]
+                    self.default_box.addItem(label, key)
+                    if key == "taobao":
+                        self.default_box.setItemData(self.default_box.count() - 1, value, Qt.ToolTipRole)
+            self.default_box.setCurrentIndex(max(0, self.default_box.findData(current)))
+        self._sync_platform_controls()
+        self._default_changed()
 
     def _sync_platform_controls(self):
         if self._syncing_controls:
@@ -253,11 +275,17 @@ class ShoppingHubPage(BasePage):
             if hasattr(self, "results"):
                 self.results.set_platforms(selected)
                 self.source_sort.setEnabled(not busy and "bili" in selected)
-                self.autosave_check.setEnabled(not busy and "douyin" in selected)
+                self.default_box.setEnabled(not busy)
         finally:
             self._syncing_controls = False
 
     def eventFilter(self, watched, event):
+        if (watched is self.input_edit and event.type() == QEvent.KeyPress
+                and event.key() in (Qt.Key_Return, Qt.Key_Enter)
+                and (event.modifiers() & Qt.ControlModifier or
+                     (not self.input_edit.toPlainText().strip() and not event.modifiers()))):
+            self.parse_btn.click()
+            return True
         if event.type() == QEvent.EnabledChange and any(
                 watched is page.parse_btn for page in self._panels.values()):
             self._sync_platform_controls()
@@ -284,7 +312,7 @@ class ShoppingHubPage(BasePage):
             page.release_view_resources()
 
     def has_active_tasks(self):
-        return self._share_job.running or any(page.has_active_tasks() for page in self._panels.values())
+        return any(self._panel_busy(page) or page.has_active_tasks() for page in self._panels.values())
 
     def shutdown(self):
         self._share_job.cancel()

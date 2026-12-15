@@ -3,7 +3,7 @@
 - 顶部粘贴 b23.tv 短链、mall.bilibili.com 小店链接、space 主页或纯 UID
 - 可选排序：综合 / 销量 / 价格 / 新品
 - 左侧商品列表，选中行 → 右侧封面 + 详情
-- 查询后逐商品归档资料与封面，店铺汇总保存到 _店铺（复用已有旧店铺目录）
+- 点击入库后逐商品归档资料与封面，店铺汇总保存到 _店铺（复用已有旧店铺目录）
 - 「导出 Excel」→ 商品列表 xlsx；「打开保存目录」直达落盘目录
 
 游客即可查询（仅需 B站访客 buvid，不要求登录）。
@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import os
+from html import escape
 
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QImage, QPixmap
@@ -23,7 +24,7 @@ from PySide6.QtWidgets import (
 
 from gui_qt import table_sort
 from gui_qt.common import post_to_main, run_bg
-from gui_qt.pages.base import BasePage
+from gui_qt.pages.shopping_list import ShoppingListPage
 from gui_qt.safe_image import ImageSafetyError, image_qimage, image_qpixmap
 from gui_qt.toolbox_common import ToolSectionCard
 from platforms import bili_shop as bs
@@ -39,7 +40,9 @@ def _center(text):
     return it
 
 
-class BiliShopPage(BasePage):
+class BiliShopPage(ShoppingListPage):
+    id_field = "item_id"
+
     def __init__(self, app):
         super().__init__(app)
         self._shop: bs.BiliShop | None = None
@@ -109,8 +112,8 @@ class BiliShopPage(BasePage):
         left_card = ToolSectionCard("商品列表", "选中一行查看右侧详情")
         left_card.layout().setContentsMargins(12, 12, 12, 12)
         lv = left_card.content_layout
-        self.table = QTableWidget(0, 4)
-        self.table.setHorizontalHeaderLabels(["商品标题", "价格", "商品ID", "来源"])
+        self.table = QTableWidget(0, 5)
+        self.table.setHorizontalHeaderLabels(["商品标题", "价格", "商品ID", "来源", "选"])
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -122,7 +125,7 @@ class BiliShopPage(BasePage):
             self.table.horizontalHeader().setSectionResizeMode(i, QHeaderView.ResizeToContents)
         self.table.itemSelectionChanged.connect(self._on_select)
         # 表头排序：与 self._shop.items 同步重排，currentRow 仍能反查商品
-        self._sorter = table_sort.install(self.table, skip_columns=())
+        self._sorter = table_sort.install(self.table, skip_columns=(4,))
         lv.addWidget(self.table, 1)
         splitter.addWidget(left_card)
 
@@ -158,7 +161,7 @@ class BiliShopPage(BasePage):
         splitter.setStretchFactor(1, 2)
         layout.addWidget(splitter, 1)
 
-        self.status_label = QLabel("粘贴 B站小店链接或 UP主 UID → 解析")
+        self.status_label = QLabel("请粘贴 B站小店链接或输入 UID")
         self.status_label.setStyleSheet("color: palette(placeholder-text);")
         layout.addWidget(self.status_label)
 
@@ -205,54 +208,49 @@ class BiliShopPage(BasePage):
             post_to_main(self.status_label.setText, f"{msg}")
 
         def work():
-            shop = bs.fetch_shop(text, sort=sort, progress=prog)
-            archived = bs.save_shop_items(shop, progress=prog)
-            path = bs.save_shop_json(shop)
-            return shop, path, archived
+            return bs.fetch_shop(text, sort=sort, progress=prog)
 
-        def done(result, err):
+        def done(shop, err):
             self._set_busy(False)
             if err:
-                self.status_label.setText(f"解析失败：{err}")
-                self.app.toast(f"解析失败：{err}"[:100], "warning")
+                self.status_label.setText("获取失败，请检查 B站小店链接或 UID")
                 return
-            shop, path, archived = result
             self._shop = shop
+            self.table.setRowCount(0)
             self._fill_table()
             self._fill_shop_info()
+            self.dir_btn.setEnabled(False)
+            self.export_btn.setEnabled(bool(shop.items))
+            self.avatar_label.clear()
             if shop.items:
                 self.table.selectRow(0)
-            self.export_btn.setEnabled(bool(shop.items))
-            self.dir_btn.setEnabled(True)
-            if shop.items:
-                self.status_label.setText(
-                    f"{shop.name or shop.mid}：{len(shop.items)} 件商品，"
-                    f"资料 {archived['saved']} 件 / 封面 {archived['images']} 张"
-                    + (f"，部分失败 {archived['failed']} 件" if archived["failed"] else ""))
-                self.app.toast(f"解析完成：{len(shop.items)} 件商品",
-                               "warning" if archived["failed"] else "success")
+                self.status_label.setText(f"已获取 {len(shop.items)} 件商品")
             else:
-                self.status_label.setText(
-                    f"{shop.name or shop.mid}：该排序下没有商品，换「综合」或「价格」再试")
-                self.app.toast("该排序下没有商品", "warning")
+                self.detail.clear()
+                self.preview.clear()
+                self.status_label.setText("该排序下没有商品，请更换来源排序")
             if shop.avatar:
                 self._load_image(shop.avatar, self.avatar_label, "_avatar")
 
-        run_bg(work, done)
+        run_bg(work, done, owner=self)
+
+    def _archive(self, products, log, cancelled):
+        from toolbox.shopping_desktop import save_bili
+        return save_bili(products, shop=self._shop, log=log, cancelled=cancelled)
 
     def _fill_shop_info(self):
         s = self._shop
         if not s:
             self.shop_info.setText("尚未解析小店")
             return
-        parts = [f"<b>{s.name or '未命名小店'}</b>"]
+        parts = [f"<b>{escape(s.name or '未命名小店')}</b>"]
         meta = [f"UID {s.mid}"]
         if s.fans:
             meta.append(f"粉丝 {s.fans}")
         if s.item_count_text:
             meta.append(f"商品 {s.item_count_text}")
         meta.append(f"排序 {bs.SORT_LABELS.get(s.sort, s.sort)}")
-        parts.append(" · ".join(meta))
+        parts.append(escape(" · ".join(meta)))
         self.shop_info.setText("<br>".join(parts))
 
     def _fill_table(self):
@@ -263,6 +261,7 @@ class BiliShopPage(BasePage):
             t = QTableWidgetItem(it.title)
             t.setToolTip(it.title)
             self.table.setItem(r, 0, t)
+            self._add_check(r)
             price_item = _center(it.price_text)
             try:  # 「¥19.90」文本解析不出数字 → 用数值排序键
                 price_item.setData(table_sort.SORT_KEY_ROLE,
@@ -382,7 +381,7 @@ class BiliShopPage(BasePage):
         try:
             os.startfile(str(bs.shop_subdir(self._shop)))
         except Exception:
-            self.app.toast("保存目录不存在（先完成一次解析）", "info")
+            self.app.toast("保存目录不存在（请先入库）", "info")
 
     def _open_item(self):
         it = self._selected()
@@ -412,4 +411,4 @@ class BiliShopPage(BasePage):
         self.copy_btn.setEnabled(False)
         self.export_btn.setEnabled(False)
         self.dir_btn.setEnabled(False)
-        self.status_label.setText("粘贴 B站小店链接或 UP主 UID → 解析")
+        self.status_label.setText("请粘贴 B站小店链接或输入 UID")

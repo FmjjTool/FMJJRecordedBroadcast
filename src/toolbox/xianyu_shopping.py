@@ -119,6 +119,14 @@ def search(text, limit=30, on_log=None, is_cancelled=None, *, page=1):
                      "summary": f"闲鱼搜索已完成：第 {page} 页 · {len(items)} 件商品"}
 
 
+def fetch_detail(text, on_log=None, is_cancelled=None):
+    """桌面预览单品，只有后续确认入库才调用 save_detail。"""
+    item = xianyu.fetch_item(text, credential=_TaskCredential(),
+                             on_log=on_log, is_cancelled=is_cancelled)
+    return {"platform": "xianyu", "kind": "item", "items": [_row(item)],
+            "total": 1, "summary": "已获取闲鱼商品详情"}
+
+
 def parse(text, on_log=None, is_cancelled=None, *, on_progress=None):
     """解析单品链接后立即归档详情与图片；关键词搜索仍由单独用例只读处理。"""
     credential = _TaskCredential()

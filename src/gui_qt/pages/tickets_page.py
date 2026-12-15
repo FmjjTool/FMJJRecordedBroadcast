@@ -1,31 +1,23 @@
-"""票务页（PySide6 版）：大麦 / 秀动 / B站会员购 演出解析。
+"""票务页：获取演出，按勾选或当前行入库、分享。"""
 
-- 输入票务链接（艺人页/演出页/搜索页）或关键词 → 演出列表
-- 左列表选中演出 → 右侧详情（含场次、票档、购票须知）
-- 「获取详情」对选中演出拉完整场次票档（大麦详情/秀动事件/B站项目）
-- 勾选演出（全选/反选/清除）后「导出列表」为全量 JSON（未拉详情的自动逐场拉取）
-"""
-
-import json
 import re
 import threading
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-    QMenu, QMessageBox, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
+    QMenu, QPushButton, QSplitter, QTableWidget, QTableWidgetItem,
     QTextEdit, QVBoxLayout,
 )
 
-from gui_qt import theme
 from gui_qt.common import post_to_main, run_bg
-from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
 from gui_qt.table_columns import configure_table_columns
 from gui_qt.table_sort import install as install_table_sort
 from gui_qt.toolbox_common import ToolSectionCard
 
 import tickets as tickets_mod
+from toolbox import ticket_desktop
 
 
 _TIME_PREFIX = re.compile(r"(\d{4})[./-](\d{1,2})[./-](\d{1,2})")
@@ -43,17 +35,17 @@ COLS = ["选", "标题", "平台", "城市", "时间", "票价", "状态"]
 
 
 class TicketsPage(BasePage):
-    # 输入框留空直接回车时默认搜索的关键词
+    # 输入框留空时的默认关键词
     DEFAULT_KEYWORD = "封茗囧菌"
 
     def __init__(self, app):
         super().__init__(app)
         self._events = []          # 当前演出列表（ShowEvent）
-        self._events_original = [] # 解析时的原始顺序（排序三态回退用）
-        self._detail_cache = {}    # event key → ShowEvent（保留正式领域字段）
+        self._events_original = [] # 默认排序（排序三态回退用）
+        self._detail_cache = {}    # (platform, event_id) → 已入库的 ShowEvent
         self._filling = False      # 表格填充中（抑制勾选计数刷新）
         self._busy = False
-        self._cancel_event = threading.Event()   # 解析中的「停止」信号
+        self._cancel_event = threading.Event()
         self.platform_checks = {}
 
         layout = QVBoxLayout(self)
@@ -63,45 +55,21 @@ class TicketsPage(BasePage):
         row = QHBoxLayout()
         self.url_entry = QLineEdit()
         self.url_entry.setPlaceholderText(
-            "留空直接回车 = 搜索「封茗囧菌」· 或输入 damai/showstart/bilibili 链接或任意关键词")
+            f"粘贴票务链接或输入关键词，留空搜索「{self.DEFAULT_KEYWORD}」")
+        self.url_entry.setAccessibleName("票务链接或关键词")
         self.url_entry.returnPressed.connect(self._parse)
+        self.url_entry.textChanged.connect(self.url_entry.setToolTip)
         row.addWidget(self.url_entry, 1)
         self.scope_sel = QComboBox()
         self.scope_sel.addItem("近期（在售）", "recent")
         self.scope_sel.addItem("所有（含历史）", "all")
         self.scope_sel.setCurrentIndex(1)   # 默认含历史，保持原有结果范围
+        self.scope_sel.setAccessibleName("查询范围")
         self.scope_sel.setMinimumWidth(150)
         self.scope_sel.setToolTip(
             "查询范围：近期=今天及以后（B站会过滤已结束项目）；"
             "所有=包含历史演出（关键词查询会额外走大麦/秀动艺人页通道）")
         row.addWidget(self.scope_sel)
-        self.parse_btn = QPushButton("解析")
-        self.parse_btn.setProperty("variant", "primary")
-        self.parse_btn.clicked.connect(self._parse)
-        row.addWidget(self.parse_btn)
-        self.cancel_btn = QPushButton("停止")
-        self.cancel_btn.setEnabled(False)
-        self.cancel_btn.setToolTip("停止本次解析：已完成的通道结果不再用于列表，界面立即恢复可操作")
-        self.cancel_btn.clicked.connect(self._cancel_parse)
-        row.addWidget(self.cancel_btn)
-        self.detail_btn = QPushButton("获取选中演出详情")
-        self.detail_btn.setEnabled(False)
-        self.detail_btn.setToolTip(
-            "勾选了演出→逐场拉取详情+下载图片（封面/海报/宣传图/座位图/嘉宾头像/"
-            "场馆图，存 download/票务演出/）；未勾选→仅当前选中行")
-        self.detail_btn.clicked.connect(self._fetch_detail)
-        row.addWidget(self.detail_btn)
-        self.export_btn = QPushButton("导出")
-        self.export_btn.setEnabled(False)
-        self.export_btn.setProperty("menuButton", True)
-        export_menu = QMenu(self.export_btn)
-        self.json_action = export_menu.addAction("导出演出 JSON…", self._export)
-        self.json_action.setToolTip("原全量 JSON 导出，按既有流程补取详情与图片")
-        self.share_checked_action = export_menu.addAction(
-            "分享勾选演出…", lambda: self._share_events(checked=True))
-        self.share_checked_action.setToolTip("仅分享已取得的资料，不联网补取；每次最多 30 场")
-        self.export_btn.setMenu(export_menu)
-        row.addWidget(self.export_btn)
 
         platform_row = QHBoxLayout()
         platform_row.setSpacing(8)
@@ -109,40 +77,36 @@ class TicketsPage(BasePage):
         for key, label in tickets_mod.TICKET_PLATFORM_OPTIONS:
             check = QCheckBox(label)
             check.setChecked(True)
-            check.setToolTip("仅在勾选的平台内解析、抓取详情与导出")
+            check.setToolTip("只获取、入库或分享已勾选平台的演出")
             check.toggled.connect(self._on_platforms_changed)
             self.platform_checks[key] = check
             platform_row.addWidget(check)
         platform_row.addStretch(1)
 
-        # 勾选工具行：全选 / 反选 / 清除 + 已勾选计数（多选导出用）
-        sel_row = QHBoxLayout()
-        self.sel_all_btn = QPushButton("全选")
-        self.sel_all_btn.setToolTip("勾选全部演出")
-        self.sel_all_btn.clicked.connect(lambda: self._set_all_checks(True))
-        sel_row.addWidget(self.sel_all_btn)
-        self.sel_invert_btn = QPushButton("反选")
-        self.sel_invert_btn.setIcon(line_icon("swap", theme.color("text"), 16))
-        self.sel_invert_btn.setToolTip("反转每行勾选状态")
-        self.sel_invert_btn.clicked.connect(self._invert_checks)
-        sel_row.addWidget(self.sel_invert_btn)
-        self.sel_clear_btn = QPushButton("清除")
-        self.sel_clear_btn.setToolTip("清除全部勾选")
-        self.sel_clear_btn.clicked.connect(lambda: self._set_all_checks(False))
-        sel_row.addWidget(self.sel_clear_btn)
-        self.check_count_label = QLabel("已勾选 0 场")
-        self.check_count_label.setStyleSheet("color: palette(placeholder-text);")
-        sel_row.addWidget(self.check_count_label)
-        sel_row.addStretch(1)
+        self.parse_btn = QPushButton("获取")
+        self.parse_btn.setProperty("variant", "primary")
+        self.parse_btn.clicked.connect(self._parse)
+        self.cancel_btn = QPushButton("停止")
+        self.cancel_btn.setToolTip("停止任务，已开始保存的场次会先完成写入")
+        self.cancel_btn.clicked.connect(self._cancel)
+        self.cancel_btn.hide()
+        self.save_btn = QPushButton("入库")
+        self.save_btn.setToolTip("补齐详情和图片，保存勾选的演出。未勾选时保存当前场次")
+        self.save_btn.clicked.connect(self._archive)
+        self.share_btn = QPushButton("分享")
+        self.share_btn.setToolTip("为勾选的演出生成分享图，未勾选时分享当前场次。每次最多 30 场")
+        self.share_btn.clicked.connect(self._share_events)
+        for button in (self.parse_btn, self.cancel_btn, self.save_btn, self.share_btn):
+            button.setMinimumSize(84, self.parse_btn.sizeHint().height())
+            platform_row.addWidget(button)
 
         top = QFrame()
         top.setProperty("variant", "toolbar")
         tv = QVBoxLayout(top)
-        tv.setContentsMargins(12, 10, 12, 10)
-        tv.setSpacing(6)
+        tv.setContentsMargins(12, 12, 12, 12)
+        tv.setSpacing(8)
         tv.addLayout(row)
         tv.addLayout(platform_row)
-        tv.addLayout(sel_row)
         layout.addWidget(top)
 
         # 左：演出列表 / 右：详情
@@ -157,6 +121,9 @@ class TicketsPage(BasePage):
         self.table.setColumnWidth(0, 36)   # 勾选列
         self.table.itemChanged.connect(self._on_item_changed)
         self.table.itemSelectionChanged.connect(self._on_select)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._show_menu)
+        self.table.setToolTip("右键可批量勾选、打开演出页面或导出 JSON")
         self._sorter = install_table_sort(self.table, rows=self._events)
         configure_table_columns(
             self.table, fixed={0: 36}, minimums={1: 100, 2: 64, 3: 48,
@@ -166,7 +133,10 @@ class TicketsPage(BasePage):
         self.table.horizontalHeader().sectionClicked.disconnect(
             self._sorter._on_header_clicked)
         self.table.horizontalHeader().sectionClicked.connect(self._on_header_clicked)
-        left_card = ToolSectionCard("演出列表", "勾选演出后可批量获取详情与导出")
+        left_card = ToolSectionCard("演出列表")
+        self.check_count_label = QLabel()
+        self.check_count_label.setProperty("role", "muted")
+        left_card.heading_layout.addWidget(self.check_count_label)
         left_card.layout().setContentsMargins(12, 12, 12, 12)
         left_card.content_layout.addWidget(self.table)
         splitter.addWidget(left_card)
@@ -177,19 +147,8 @@ class TicketsPage(BasePage):
         rv.setSpacing(6)
         self.detail_text = QTextEdit()
         self.detail_text.setReadOnly(True)
-        self.detail_text.setPlaceholderText("选中左侧演出查看详情；点「获取选中演出详情」拉场次/票档")
+        self.detail_text.setPlaceholderText("选中演出查看详情，入库时补齐场次和票档")
         rv.addWidget(self.detail_text, 1)
-        self.link_btn = QPushButton("打开演出页面")
-        self.link_btn.setEnabled(False)
-        self.link_btn.clicked.connect(self._open_link)
-        self.share_btn = QPushButton("分享当前演出")
-        self.share_btn.setEnabled(False)
-        self.share_btn.setToolTip("选中演出即可分享，无需勾选；仅使用已取得的资料与本地图")
-        self.share_btn.clicked.connect(lambda: self._share_events())
-        links = QHBoxLayout()
-        links.addWidget(self.link_btn)
-        links.addWidget(self.share_btn)
-        rv.addLayout(links)
         from gui_qt.item_share_job import ItemShareJob
         self._share_job = ItemShareJob(self, rv, self._set_busy)
         splitter.addWidget(right_card)
@@ -198,13 +157,13 @@ class TicketsPage(BasePage):
         layout.addWidget(splitter, 1)
 
         self.status_label = QLabel("")
+        self.status_label.setTextFormat(Qt.PlainText)
+        self.status_label.setWordWrap(True)
         self.status_label.setStyleSheet("color: palette(placeholder-text);")
         layout.addWidget(self.status_label)
+        self._update_check_count()
 
-    # ==================== 解析列表 ====================
-
-    def on_theme_changed(self):
-        self.sel_invert_btn.setIcon(line_icon("swap", theme.color("text"), 16))
+    # ==================== 平台与操作对象 ====================
 
     def _selected_platforms(self):
         return tuple(key for key, check in self.platform_checks.items()
@@ -218,7 +177,8 @@ class TicketsPage(BasePage):
             return None
 
     def _on_platforms_changed(self):
-        self._update_action_buttons()
+        self._update_check_count()
+        self._share_job.panel.hide()
         selected = self._selected_platforms()
         labels = dict(tickets_mod.TICKET_PLATFORM_OPTIONS)
         self.status_label.setText(
@@ -230,65 +190,80 @@ class TicketsPage(BasePage):
                 and tickets_mod.ticket_platform_key(self._events[row].platform)
                 in platforms]
 
-    def _update_action_buttons(self):
-        selected = self._selected_platforms()
-        rows = [item.row() for item in self.table.selectionModel().selectedRows()]
-        allowed = self._allowed_rows(rows, selected)
-        checked = self._allowed_rows(self._checked_rows(), selected)
-        self.detail_btn.setEnabled(not self._busy and bool(checked or allowed))
-        self.export_btn.setEnabled(
-            not self._busy and bool(self._allowed_rows(range(len(self._events)), selected)))
-        self.link_btn.setEnabled(
-            not self._busy and bool(allowed) and bool(self._events[allowed[0]].url))
-        self.share_btn.setEnabled(not self._busy and bool(allowed))
-        self.json_action.setEnabled(self.export_btn.isEnabled())
-        self.share_checked_action.setEnabled(not self._busy and bool(checked))
+    def _target_rows(self):
+        # 先确定用户的选择，再过滤平台。若勾选项全被排除，不能改用另一场。
+        rows = self._checked_rows() or [r.row() for r in self.table.selectionModel().selectedRows()]
+        return self._allowed_rows(rows, self._selected_platforms())
 
-    def _share_events(self, *, checked=False):
+    def _update_action_buttons(self):
+        self.parse_btn.setEnabled(not self._busy and bool(self._selected_platforms()))
+        enabled = not self._busy and bool(self._target_rows())
+        self.save_btn.setEnabled(enabled)
+        self.share_btn.setEnabled(enabled)
+
+    def _share_events(self):
         if self._busy:
             return
         from toolbox.item_share import ShareRequest
-        rows = self._checked_rows() if checked else [
-            row.row() for row in self.table.selectionModel().selectedRows()]
-        rows = self._allowed_rows(rows, self._selected_platforms())
-        requests = [ShareRequest(ev.platform, ev,
-                    self._detail_cache.get(f"{ev.platform}:{ev.event_id}"))
-                    for ev in (self._events[row] for row in rows)]
+        requests = [ShareRequest(ev.platform, ev, self._detail_cache.get(self._event_key(ev)))
+                    for ev in (self._events[row] for row in self._target_rows())]
         if requests:
             self._share_job.start(requests)
+
+    def _show_menu(self, pos):
+        if self._busy or not self._events:
+            return
+        row = self.table.rowAt(pos.y())
+        if row >= 0:
+            self.table.selectRow(row)
+        menu = QMenu(self)
+        menu.addAction("全选", lambda: self._set_all_checks(True))
+        menu.addAction("反选", self._invert_checks)
+        if self._checked_rows():
+            menu.addAction("清除勾选", lambda: self._set_all_checks(False))
+        menu.addSeparator()
+        if self._current_url():
+            menu.addAction("打开演出页面", self._open_link)
+        if self._target_rows():
+            menu.addAction("导出演出 JSON…", self._export)
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+        menu.deleteLater()
 
     def has_active_tasks(self):
         return self._busy or self._share_job.running
 
     def shutdown(self):
+        self._cancel_event.set()
         self._share_job.cancel()
         super().shutdown()
 
-    def _set_busy(self, busy):
+    def _set_busy(self, busy, *, stoppable=False):
         self._busy = busy
-        self.parse_btn.setEnabled(not busy)
+        if stoppable:
+            self._share_job.panel.hide()
+        self.parse_btn.setVisible(not stoppable)
+        self.cancel_btn.setVisible(stoppable)
+        self.cancel_btn.setEnabled(stoppable)
+        self.url_entry.setEnabled(not busy)
         self.scope_sel.setEnabled(not busy)
         self.table.horizontalHeader().setEnabled(not busy)
         self.table.setEnabled(not busy)
-        for button in (self.sel_all_btn, self.sel_invert_btn, self.sel_clear_btn):
-            button.setEnabled(not busy)
         for check in self.platform_checks.values():
             check.setEnabled(not busy)
         self._update_action_buttons()
 
-    def _cancel_parse(self):
-        if not self._busy:
-            return
-        self._cancel_event.set()
-        self.cancel_btn.setEnabled(False)
-        self.status_label.setText("正在停止…")
+    def _cancel(self):
+        if self._busy and self.cancel_btn.isEnabled():
+            self._cancel_event.set()
+            self.cancel_btn.setEnabled(False)
+            self.status_label.setText("正在停止，已保存的文件会保留")
 
     def _report_progress(self, text):
         """后台线程的通道进度 → 主线程状态文本。"""
         post_to_main(self._apply_progress, text)
 
     def _apply_progress(self, text):
-        if self._busy and text:
+        if self._busy and not self._cancel_event.is_set() and text:
             self.status_label.setText(text)
 
     def _parse(self):
@@ -297,72 +272,32 @@ class TicketsPage(BasePage):
         platforms = self._request_platforms()
         if platforms is None:
             return
-        url = self.url_entry.text().strip()
-        if not url:
-            # 留空直接回车 → 默认关键词
-            self.url_entry.setText(self.DEFAULT_KEYWORD)
-            url = self.DEFAULT_KEYWORD
-        # 长链接在单行框里只显示尾部，悬停可确认完整内容（避免误以为被截断）。
-        self.url_entry.setToolTip(url)
+        url = self.url_entry.text().strip() or self.DEFAULT_KEYWORD
+        kind, _ = tickets_mod.detect_ticket_platform(url)
+        platform = tickets_mod.ticket_platform_key((kind or "").split("_", 1)[0])
+        if platform and platform not in platforms:
+            name = dict(tickets_mod.TICKET_PLATFORM_OPTIONS)[platform]
+            self.status_label.setText(f"获取失败，链接所属平台「{name}」未勾选")
+            return
         scope = self.scope_sel.currentData() or "all"
         self._cancel_event.clear()
-        self._set_busy(True)
-        self.cancel_btn.setEnabled(True)
-        self.status_label.setText("解析中...")
-
-        def resolve():
-            # URL 优先；识别不出但像纯关键词 → 三平台关键词搜索
-            # （B站 API + 大麦 Playwright 游客搜索 + 秀动 Web 客户端接口）
-            kind, _ = tickets_mod.detect_ticket_platform(url)
-            if kind:
-                return tickets_mod.parse_ticket_url(url, scope=scope, platforms=platforms)
-            # 纯关键词（不包含协议/path/数字 ID 之类）
-            looks_like_url = ("://" in url or "/" in url or any(c.isdigit() for c in url[:5]))
-            if looks_like_url:
-                # 但 detect 没识别，给个友好提示
-                raise ValueError("无法识别的票务链接（支持大麦艺人/演出、秀动艺人/事件、B站会员购搜索/项目）")
-            events, diag = tickets_mod.search_tickets_by_keyword(
-                url, scope=scope, platforms=platforms,
-                cancelled=self._cancel_event.is_set,
-                progress=self._report_progress)
-            return events, diag
+        self._set_busy(True, stoppable=True)
+        self.status_label.setText(f"正在搜索「{self.DEFAULT_KEYWORD}」…" if url == self.DEFAULT_KEYWORD else "正在获取演出…")
 
         def work():
-            try:
-                result = resolve()
-            except tickets_mod.httpx.TicketCancelled:
-                return ([], {"_cancelled": True}), None
-            if getattr(self, "_disposed", False):
-                return result, None
-            events = result[0] if isinstance(result, tuple) else result
-            cache_error = None
-            try:
-                tickets_mod.save_latest_events(events)
-            except Exception as exc:  # 缓存失败不影响页面展示
-                cache_error = str(exc)[:60]
-            return result, cache_error
+            return ticket_desktop.fetch_events(url, scope=scope, platforms=platforms,
+                                               cancelled=self._cancel_event.is_set,
+                                               progress=self._report_progress)
 
         def done(payload, err):
             self._set_busy(False)
-            self.cancel_btn.setEnabled(False)
+            if self._cancel_event.is_set():
+                self.status_label.setText("已停止获取")
+                return
             if err:
-                self.status_label.setText("")
-                self.app.toast(f"解析失败: {str(err)[:80]}", "error")
+                self.status_label.setText("获取失败，请检查票务链接和所选平台")
                 return
-            result, cache_error = payload
-            # 兼容两种返回：list 或 (list, diag)
-            if isinstance(result, tuple):
-                self._events, diag = result
-            else:
-                self._events, diag = result, {}
-            if diag.get("_cancelled"):
-                self._events = []
-                self._events_original = []
-                self._detail_cache.clear()
-                self._fill_table()
-                self._update_action_buttons()
-                self.status_label.setText("已停止解析")
-                return
+            self._events, diag, cache_error = payload
             # 默认按演出时间从新到旧；表头仍可手动改序，「取消排序」回到这个顺序。
             self._events = sorted(self._events, key=_event_time_key, reverse=True)
             self._events_original = list(self._events)
@@ -370,31 +305,24 @@ class TicketsPage(BasePage):
             self._sorter.ascending = True
             self.table.horizontalHeader().setSortIndicatorShown(False)
             self._detail_cache.clear()
-            if cache_error is not None:
-                self._log(f"中间层缓存保存失败：{cache_error}")
+            self.detail_text.clear()
             self._fill_table()
-            tip = ""
-            if diag:
-                nice = []
-                for p, v in diag.items():
-                    if isinstance(v, int) and v > 0:
-                        nice.append(f"{p}={v}")
-                    elif isinstance(v, str):
-                        nice.append(f"{p}: {v}")
-                if nice:
-                    tip = "｜" + " ".join(nice)
+            if self._events:
+                self.table.selectRow(0)
+            tip = "｜" + "，".join(diag) if diag else ""
             scope_cn = "近期" if scope == "recent" else "所有"
             empty_tip = ""
-            if not self._events:
+            if not self._events and not diag:
                 if scope == "recent":
                     empty_tip = "；近期无在售场次，可切换到「所有（含历史）」"
                 else:
                     empty_tip = "；可切换范围或更换关键词/链接"
             self.status_label.setText(
-                f"解析到 {len(self._events)} 场演出（{scope_cn}）{tip}{empty_tip}")
+                f"已获取 {len(self._events)} 场演出（{scope_cn}）{tip}{empty_tip}"
+                + ("，列表缓存未保存" if cache_error else ""))
             self._update_action_buttons()
 
-        run_bg(work, done)
+        run_bg(work, done, owner=self)
 
     def _fill_table(self):
         self._filling = True
@@ -452,8 +380,15 @@ class TicketsPage(BasePage):
         self._update_check_count()
 
     def _update_check_count(self):
-        n = len(self._checked_rows())
-        self.check_count_label.setText(f"已勾选 {n} 场")
+        checked = self._checked_rows()
+        count = len(self._events)
+        text = f"共 {count} 场"
+        if checked:
+            allowed = len(self._allowed_rows(checked, self._selected_platforms()))
+            text += f" · 已勾选 {len(checked)} 场"
+            if allowed != len(checked):
+                text += f"（范围内 {allowed} 场）"
+        self.check_count_label.setText(text if count else "")
         self._update_action_buttons()
 
     # ==================== 表头排序（A-Z / Z-A / 原顺序） ====================
@@ -518,106 +453,57 @@ class TicketsPage(BasePage):
         rows = self.table.selectionModel().selectedRows()
         self._update_action_buttons()
         if not rows or not 0 <= rows[0].row() < len(self._events):
+            self.detail_text.clear()
             return
         ev = self._events[rows[0].row()]
-        cached = self._detail_cache.get(f"{ev.platform}:{ev.event_id}")
+        cached = self._detail_cache.get(self._event_key(ev))
         self.detail_text.setPlainText(self._format_detail(
             ev, cached.to_dict() if cached is not None else None))
 
-    @staticmethod
-    def _parse_one(ev, platforms=None):
-        """单场演出 → ShowEvent 详情对象（按平台分发）。"""
-        selected = tickets_mod.normalize_ticket_platforms(platforms)
-        if tickets_mod.ticket_platform_key(ev.platform) not in selected:
-            raise ValueError("该演出所属平台未勾选，请勾选后重试")
-        if ev.platform == "damai":
-            return tickets_mod.parse_damai_item(ev.event_id)
-        if ev.platform == "showstart":
-            return tickets_mod.parse_showstart_event(ev.event_id)
-        if ev.platform == "bilibili_show":
-            return tickets_mod.parse_bilibili_project(ev.event_id)
-        raise RuntimeError(f"平台 {ev.platform_cn} 暂不支持详情获取")
-
-    def _fetch_detail(self):
-        """「获取选中演出详情」：勾选了演出→逐场拉详情+下载图片；
-        未勾选→仅当前选中行。已拉过的（缓存）自动跳过。"""
-        if not self._events or self._busy:
+    def _archive(self, *, json_path=None):
+        if self._busy:
             return
-        platforms = self._request_platforms()
-        if platforms is None:
-            return
-        checked = self._checked_rows()
-        if checked:
-            rows = sorted(set(checked))
-        else:
-            rows = [r.row() for r in self.table.selectionModel().selectedRows()]
-        rows = self._allowed_rows(rows, platforms)
+        rows = self._target_rows()
         if not rows:
-            self.status_label.setText("所选演出所属平台未勾选，请调整平台后重试")
             return
-        todo = [self._events[r] for r in rows
-                if f"{self._events[r].platform}:{self._events[r].event_id}"
-                not in self._detail_cache]
-        if not todo:
-            self._show_cached_or(rows)
-            return
-        total = len(todo)
-        self._set_busy(True)
-        self.status_label.setText(f"获取 {total} 场演出详情（含图片下载）...")
+        events = [self._events[row] for row in rows]
+        platforms = self._selected_platforms()
+        cache = self._detail_cache.copy()
+        self._cancel_event.clear()
+        self._set_busy(True, stoppable=True)
+        self.status_label.setText("正在导出…" if json_path else "正在入库…")
 
         def work():
-            import time
-            from toolbox.config_manager import get_export_dir
-            base = get_export_dir() / "票务演出"
-            done_items, failed = [], []
-            for n, ev in enumerate(todo, 1):
-                self._log(f"详情进度 {n}/{total}：{ev.title[:26]}")
-                if n > 1:
-                    time.sleep(1.5)   # 件间隔，降低风控概率
-                for attempt in (1, 2):
-                    try:
-                        obj = self._parse_one(ev, platforms=platforms)
-                        tickets_mod.download_event_images(obj, base, log=self._log)
-                        done_items.append(obj)
-                        break
-                    except Exception as e:
-                        if attempt == 1:
-                            self._log(f"  {ev.title[:16]} 失败，5 秒后重试...")
-                            time.sleep(5)
-                        else:
-                            failed.append((ev.title, str(e)[:60]))
-            return done_items, failed
+            return ticket_desktop.archive_events(events, cache, platforms=platforms,
+                                                  cancelled=self._cancel_event.is_set,
+                                                  progress=self._report_progress, json_path=json_path)
 
         def done(result, err):
             self._set_busy(False)
             if err:
-                self.status_label.setText("")
-                self.app.toast(f"详情获取失败: {str(err)[:80]}", "error")
+                self.status_label.setText("导出未完成，请选择可写目录中的新 JSON 文件" if json_path
+                                          else "入库未完成，请检查所选演出和保存目录")
                 return
-            done_items, failed = result
-            for obj in done_items:
-                self._detail_cache[f"{obj.platform}:{obj.event_id}"] = obj
-            self._show_cached_or([r for r in rows])
-            tip = f"，{len(failed)} 场失败" if failed else ""
-            self.status_label.setText(
-                f"已获取 {len(done_items)} 场详情并下载图片{tip}"
-                f"（download/票务演出/，每场一个目录）")
+            self._detail_cache.update(result.saved)
+            self._on_select()
+            parts = []
+            if result.stopped:
+                parts.append("已停止")
+            if result.saved:
+                parts.append(f"已入库 {len(result.saved)} 场，保存在「票务演出」")
+            if result.cached:
+                parts.append(f"{result.cached} 场已入库，未重复保存")
+            if result.failed:
+                parts.append(f"{result.failed} 场入库失败")
+            if result.missing:
+                parts.append(f"{result.missing} 张图片未保存")
+            if result.requires_check:
+                parts.append("部分文件保存结果未核实，请先检查目录")
+            if result.exported:
+                parts.append(f"已导出 JSON 到 {json_path}")
+            self.status_label.setText("，".join(parts))
 
-        run_bg(work, done)
-
-    def _show_cached_or(self, rows):
-        """显示当前选中行（无选中则 rows 首行）的已缓存详情。"""
-        show = None
-        ev = None
-        sel = self.table.selectionModel().selectedRows()
-        if sel and 0 <= sel[0].row() < len(self._events):
-            ev = self._events[sel[0].row()]
-        if ev is None and rows and 0 <= rows[0] < len(self._events):
-            ev = self._events[rows[0]]
-        if ev:
-            show = self._detail_cache.get(f"{ev.platform}:{ev.event_id}")
-        if show is not None:
-            self.detail_text.setPlainText(self._format_detail(ev, show.to_dict()))
+        run_bg(work, done, owner=self)
 
     def _format_detail(self, ev, detail: dict) -> str:
         """演出 → 可读文本（detail 为获取详情后的完整 dict）。"""
@@ -743,106 +629,27 @@ class TicketsPage(BasePage):
 
     # ==================== 导出 / 打开 ====================
 
-    def _open_link(self):
+    def _current_url(self):
         rows = self.table.selectionModel().selectedRows()
-        if not rows:
-            return
-        allowed = self._allowed_rows([rows[0].row()], self._selected_platforms())
-        if not allowed:
-            return
-        ev = self._events[allowed[0]]
-        cached = self._detail_cache.get(f"{ev.platform}:{ev.event_id}")
-        detail = cached.to_dict() if cached is not None else {}
-        url = detail.get("链接") or ev.url
-        if not url:
-            return
-        from PySide6.QtGui import QDesktopServices
-        from PySide6.QtCore import QUrl as QU
-        QDesktopServices.openUrl(QU(url))
+        if not rows or not self._allowed_rows([rows[0].row()], self._selected_platforms()):
+            return ""
+        ev = self._events[rows[0].row()]
+        detail = self._detail_cache.get(self._event_key(ev))
+        return (detail and ticket_desktop.event_url(detail)) or ticket_desktop.event_url(ev)
+
+    def _open_link(self):
+        url = self._current_url()
+        if url and not self._busy:
+            from PySide6.QtGui import QDesktopServices
+            from PySide6.QtCore import QUrl
+            QDesktopServices.openUrl(QUrl(url))
 
     def _export(self):
-        """多选导出 JSON：勾选的演出逐场拉全量详情，一次导出。"""
-        if not self._events or self._busy:
+        total = len(self._target_rows())
+        if self._busy or not total:
             return
-        platforms = self._request_platforms()
-        if platforms is None:
-            return
-        checked = self._allowed_rows(self._checked_rows(), platforms)
-        if not checked:
-            self.app.toast("请先勾选要导出的演出（表格第一列复选框），或点「全选」",
-                           "warning")
-            return
-        total = len(checked)
         path, _ = QFileDialog.getSaveFileName(
-            self, "导出演出 JSON（全量）",
+            self, "导出演出 JSON（请选择新文件）",
             f"票务演出_已选{total}场.json", "JSON (*.json)")
-        if not path:
-            return
-        events = [self._events[row] for row in checked]
-        self._set_busy(True)
-
-        def work():
-            import time
-            from toolbox.config_manager import get_export_dir
-            base = get_export_dir() / "票务演出"
-            data, failed = [], []
-            for n, ev in enumerate(events, 1):
-                self._log(f"导出进度 {n}/{total}：{ev.title[:26]}")
-                if n > 1:
-                    time.sleep(1.5)   # 件间隔，降低风控概率
-                d = ev.to_dict()
-                key = f"{ev.platform}:{ev.event_id}"
-                cached = self._detail_cache.get(key)
-                detail = cached.to_dict() if cached is not None else None
-                if detail is None:
-                    for attempt in (1, 2):
-                        try:
-                            obj = self._parse_one(ev, platforms=platforms)
-                            tickets_mod.download_event_images(
-                                obj, base, log=self._log)
-                            detail = obj.to_dict()
-                            self._detail_cache[key] = obj
-                            break
-                        except Exception as e:
-                            detail = None
-                            err = str(e)[:60]
-                            if attempt == 1:
-                                self._log(f"  {ev.title[:16]} 失败，5 秒后重试...")
-                                time.sleep(5)
-                            else:
-                                failed.append(f"{ev.title[:20]}：{err}")
-                if detail:
-                    d.update({k: v for k, v in detail.items()
-                              if k not in ("获取时间",) and v})
-                data.append(d)
-            return data, failed
-
-        def done(result, err):
-            self._set_busy(False)
-            if err:
-                self.status_label.setText("")
-                self.app.toast(f"导出失败: {str(err)[:80]}", "error")
-                return
-            data, failed = result
-            n_export = len(data) if isinstance(data, list) else len(data.get("演出", []))
-            if failed:
-                data = {"演出": data, "导出告警": failed}
-            try:
-                with open(path, "w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
-            except Exception as e:
-                self.app.toast(f"导出失败: {str(e)[:80]}", "error")
-                return
-            tip = f"，{len(failed)} 场详情获取失败" if failed else ""
-            self.status_label.setText(
-                f"已导出 {n_export} 场演出全量 JSON{tip}到 {path}")
-
-        run_bg(work, done)
-
-    def _log(self, msg):
-        def apply():
-            self.status_label.setText(f"{msg}")
-        try:
-            post_to_main(apply)
-        except Exception:
-            pass
+        if path:
+            self._archive(json_path=path)

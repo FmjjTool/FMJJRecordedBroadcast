@@ -2,7 +2,7 @@
 
 - 粘贴分享文案（可一次粘多条，每行一条）→ 解析全部
 - 左侧商品列表（标题/价格区间/销量/商品ID/店铺ID），选中行 → 右侧主图 + 详情
-- 默认解析后自动下载商品主图并保存单商品 JSON 到
+- 点击入库后下载商品主图并保存单商品 JSON 到
   download/抖音商品/<北京时间>_<标题>_<商品ID>/（资料 / 图片分类）
 - 「导出 Excel」→ 整批商品列表 xlsx（已下载的主图会插入表格）
 - 「打开商品页」→ 浏览器打开抖音商城商品页
@@ -15,17 +15,17 @@ from __future__ import annotations
 
 import os
 
-from PySide6.QtCore import Qt, QUrl
+from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QGuiApplication, QImage, QPixmap
 from PySide6.QtWidgets import (
-    QCheckBox, QFrame, QHBoxLayout, QHeaderView, QLabel, QPlainTextEdit,
+    QFrame, QHBoxLayout, QHeaderView, QLabel, QPlainTextEdit,
     QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTextEdit,
     QVBoxLayout,
 )
 
 from gui_qt import table_sort
 from gui_qt.common import post_to_main, run_bg
-from gui_qt.pages.base import BasePage
+from gui_qt.pages.shopping_list import ShoppingListPage
 from gui_qt.safe_image import ImageSafetyError, image_qimage, image_qpixmap
 from gui_qt.toolbox_common import ToolSectionCard
 from platforms import douyin_shop as ds
@@ -40,7 +40,10 @@ def _center(text):
     return it
 
 
-class DouyinShopPage(BasePage):
+class DouyinShopPage(ShoppingListPage):
+    id_field = "product_id"
+    default_links_changed = Signal(str)
+
     def __init__(self, app):
         super().__init__(app)
         self._products: list[ds.DouyinProduct] = []
@@ -71,11 +74,6 @@ class DouyinShopPage(BasePage):
         self.parse_btn.clicked.connect(self._do_parse)
         row.addWidget(self.parse_btn)
 
-        self.autosave_cb = QCheckBox("解析后自动下载主图并保存 JSON")
-        self.autosave_cb.setChecked(True)
-        self.autosave_cb.setToolTip("按商品 ID 归档到抖音商品目录，资料与主图分类保存，已有旧目录继续复用")
-        row.addWidget(self.autosave_cb)
-
         row.addStretch(1)
 
         self.export_btn = QPushButton("导出 Excel")
@@ -101,8 +99,8 @@ class DouyinShopPage(BasePage):
         left_card = ToolSectionCard("商品列表", "选中一行查看右侧详情")
         left_card.layout().setContentsMargins(12, 12, 12, 12)
         lv = left_card.content_layout
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["商品标题", "价格区间", "销量", "商品ID", "店铺ID"])
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["商品标题", "价格区间", "销量", "商品ID", "店铺ID", "选"])
         self.table.verticalHeader().setVisible(False)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -111,7 +109,7 @@ class DouyinShopPage(BasePage):
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.table.itemSelectionChanged.connect(self._on_select)
         # 表头排序：与 self._products 同步重排，currentRow 仍能反查商品
-        self._sorter = table_sort.install(self.table, skip_columns=())
+        self._sorter = table_sort.install(self.table, skip_columns=(5,))
         lv.addWidget(self.table, 1)
         splitter.addWidget(left_card)
 
@@ -151,7 +149,7 @@ class DouyinShopPage(BasePage):
         splitter.setStretchFactor(1, 2)
         layout.addWidget(splitter, 1)
 
-        self.status_label = QLabel("粘贴分享文案 → 解析全部")
+        self.status_label = QLabel("请粘贴抖音商品分享文案")
         self.status_label.setStyleSheet("color: palette(placeholder-text);")
         layout.addWidget(self.status_label)
 
@@ -187,57 +185,37 @@ class DouyinShopPage(BasePage):
             return
         if self._busy:
             return
-        autosave = self.autosave_cb.isChecked()
-        self._set_busy(True, "正在解析...")
-
-        def prog(msg):
-            post_to_main(self.status_label.setText, f"{msg}")
+        self._set_busy(True, "正在获取抖音商品…")
 
         def work():
-            products, errs = ds.parse_many(text, progress=prog)
-            save_stats = {"saved": 0, "images": 0, "failed": 0}
-            if autosave:
-                for i, p in enumerate(products, 1):
-                    prog(f"保存第 {i}/{len(products)} 个商品...")
-                    try:
-                        saved = ds.save_product(p)
-                        save_stats["saved"] += int(saved["saved"])
-                        save_stats["images"] += int(saved["image_saved"])
-                        if saved["failures"]:
-                            save_stats["failed"] += 1
-                            errs.extend((p.title[:60], failure["error"])
-                                        for failure in saved["failures"])
-                    except (OSError, ValueError):
-                        save_stats["failed"] += 1
-                        errs.append((p.title[:60], "商品资料保存失败，请检查保存目录后重试"))
-            return products, errs, save_stats
+            return ds.parse_many(text, progress=lambda msg: post_to_main(self.status_label.setText, msg))
 
         def done(result, err):
             self._set_busy(False)
             if err:
-                self.status_label.setText(f"解析失败：{err}")
+                self.status_label.setText("获取失败，请检查抖音商品分享文案")
                 return
-            products, errs, save_stats = result
-            self._products = products
+            self._products, errors = result
+            links = list(dict.fromkeys(item.share_url for item in self._products if item.share_url))
+            if links:
+                self.default_links_changed.emit("\n".join(links))
+            self.table.setRowCount(0)
             self._fill_table()
-            if products:
+            if self._products:
                 self.table.selectRow(0)
-            parts = []
-            if products:
-                parts.append(f"成功 {len(products)} 条")
-            if errs:
-                parts.append(f"失败 {len(errs)} 条：" +
-                             "；".join(f"{src} → {msg}" for src, msg in errs[:3]))
-            self.status_label.setText("".join(parts) or " 没找到抖音链接")
-            if products:
-                saved = (f"，资料 {save_stats['saved']} 件 / 主图 {save_stats['images']} 张"
-                         if autosave else "")
-                self.app.toast(f"解析完成：{len(products)} 个商品{saved}",
-                               "warning" if save_stats["failed"] else "success")
             else:
-                self.app.toast("没有解析出商品，请检查分享文案", "warning")
+                self.detail.clear()
+                self.preview.clear()
+            message = f"已获取 {len(self._products)} 件商品" if self._products else "未获取到抖音商品"
+            if errors:
+                message += f"，{len(errors)} 条失败，请检查商品分享链接"
+            self.status_label.setText(message)
 
-        run_bg(work, done)
+        run_bg(work, done, owner=self)
+
+    def _archive(self, products, log, cancelled):
+        from toolbox.shopping_desktop import save_douyin
+        return save_douyin(products, log=log, cancelled=cancelled)
 
     def _fill_table(self):
         self._sorter.attach(self._products)
@@ -246,6 +224,7 @@ class DouyinShopPage(BasePage):
             it = QTableWidgetItem(p.title)
             it.setToolTip(p.title)
             self.table.setItem(r, 0, it)
+            self._add_check(r)
             price_item = _center(p.price_text)
             if p.min_price > 0 or p.max_price > 0:  # 「¥9.90 ~ ¥19.90」→ 数值排序键
                 price_item.setData(table_sort.SORT_KEY_ROLE,
@@ -403,6 +382,7 @@ class DouyinShopPage(BasePage):
         if self._busy:
             return
         self.input_edit.clear()
+        self.default_links_changed.emit("")
         self._products = []
         self.table.setRowCount(0)
         self.detail.clear()
@@ -412,4 +392,4 @@ class DouyinShopPage(BasePage):
         self.copy_btn.setEnabled(False)
         self.folder_btn.setEnabled(False)
         self.export_btn.setEnabled(False)
-        self.status_label.setText("粘贴分享文案 → 解析全部")
+        self.status_label.setText("请粘贴抖音商品分享文案")

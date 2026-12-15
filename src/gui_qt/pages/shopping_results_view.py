@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from gui_qt.pages.shopping_list import ShoppingListPage
 from gui_qt.table_columns import configure_table_columns
 
 
@@ -116,7 +117,7 @@ class _ProductModel(QAbstractProxyModel):
 
 class ShoppingResultsView(QWidget):
     """固定控件和布局，平台只提供来源模型、内容与已有操作能力。"""
-    share_requested = Signal(bool)
+    share_requested = Signal()
 
     def __init__(self, pages, labels, parent=None):
         super().__init__(parent)
@@ -147,7 +148,7 @@ class ShoppingResultsView(QWidget):
         self.summary = QLabel()
         self.summary.setWordWrap(True)
         body.addWidget(self.summary)
-        self.empty_label = QLabel("粘贴商品链接或输入闲鱼关键词后点“搜索并解析”")
+        self.empty_label = QLabel("点击「获取」查看商品")
         self.empty_label.setWordWrap(True)
         self.empty_label.setAlignment(Qt.AlignCenter)
         self.empty_label.setProperty("role", "muted")
@@ -169,23 +170,17 @@ class ShoppingResultsView(QWidget):
         self.table.horizontalHeader().sectionClicked.connect(self._sort)
         self.table.selectionModel().selectionChanged.connect(self._select)
         self.table.doubleClicked.connect(self._double_click)
+        for widget in (self.table, self.empty_label):
+            widget.setContextMenuPolicy(Qt.CustomContextMenu)
+            widget.customContextMenuRequested.connect(self._show_menu)
+        self.table.setToolTip("右键可查看商品操作、批量选择和导出选项")
         self._columns = configure_table_columns(
             self.table, fixed={0: 36}, minimums={1: 100}, stretch=(1,), auto_fit=True)
         body.addWidget(self.table, 1)
 
-        selection = QHBoxLayout()
-        selection.setSpacing(8)
-        self.all_btn = self._button("全选", "all")
-        self.invert_btn = self._button("反选", "invert")
-        self.clear_checks_btn = self._button("清除勾选", "checks")
-        for button in (self.all_btn, self.invert_btn, self.clear_checks_btn):
-            selection.addWidget(button)
-        self.selection_label = QLabel()
-        self.selection_label.setProperty("role", "muted")
-        selection.addWidget(self.selection_label)
-        selection.addStretch(1)
-        body.addLayout(selection)
-        pagination = QHBoxLayout()
+        self.pagination = QWidget()
+        pagination = QHBoxLayout(self.pagination)
+        pagination.setContentsMargins(0, 0, 0, 0)
         pagination.setSpacing(8)
         pagination.addStretch(1)
         self.first_btn = self._button("首页", "first")
@@ -194,34 +189,7 @@ class ShoppingResultsView(QWidget):
         self.next_btn = self._button("下一页", "next")
         for widget in (self.first_btn, self.previous_btn, self.page_label, self.next_btn):
             pagination.addWidget(widget)
-        body.addLayout(pagination)
-        operations = QHBoxLayout()
-        operations.setSpacing(8)
-        self.more_btn = QPushButton("更多")
-        self.more_btn.setProperty("menuButton", True)
-        menu = QMenu(self.more_btn)
-        self.local_action = menu.addAction("本地资料", lambda: self._invoke("local"))
-        self.directory_action = menu.addAction("打开保存目录", lambda: self._invoke("directory"))
-        self.clear_action = menu.addAction("清空结果", lambda: self._invoke("clear"))
-        self.more_btn.setMenu(menu)
-        operations.addWidget(self.more_btn)
-        operations.addStretch(1)
-        self.detail_btn = self._button("获取详情", "detail")
-        self.export_btn = QPushButton("导出")
-        self.export_btn.setProperty("menuButton", True)
-        export_menu = QMenu(self.export_btn)
-        self.excel_action = export_menu.addAction("导出 Excel", lambda: self._invoke("excel"))
-        self.json_action = export_menu.addAction("导出 JSON", lambda: self._invoke("json"))
-        export_menu.addSeparator()
-        self.share_checked_action = export_menu.addAction(
-            "分享勾选商品…", lambda: self.share_requested.emit(True))
-        self.share_checked_action.setToolTip("淘宝列表与闲鱼已访问页支持勾选；每次最多 30 件")
-        self.export_btn.setMenu(export_menu)
-        self.save_btn = self._button("入库并下载", "save")
-        self.save_btn.setProperty("variant", "primary")
-        for button in (self.detail_btn, self.export_btn, self.save_btn):
-            operations.addWidget(button)
-        body.addLayout(operations)
+        body.addWidget(self.pagination)
         splitter.addWidget(left)
 
         right = QFrame()
@@ -251,19 +219,13 @@ class ShoppingResultsView(QWidget):
         self.preview.setProperty("role", "muted")
         self.preview.installEventFilter(self)
         detail.addWidget(self.preview)
-        links = QHBoxLayout()
-        links.setSpacing(8)
-        links.addStretch(1)
-        self.copy_btn = self._button("复制", "copy")
-        self.folder_btn = self._button("商品目录", "folder")
-        self.open_btn = self._button("打开商品", "open")
-        for button in (self.copy_btn, self.folder_btn, self.open_btn):
-            links.addWidget(button)
-        detail.addLayout(links)
-        self.share_btn = QPushButton("分享当前商品")
-        self.share_btn.setToolTip("选中商品即可分享，无需勾选；淘宝单品包含全部已取得规格")
-        self.share_btn.clicked.connect(lambda: self.share_requested.emit(False))
-        detail.addWidget(self.share_btn)
+        # 三个主操作由合并页按操作顺序排在一起。
+        self.save_btn = QPushButton("入库")
+        self.save_btn.clicked.connect(lambda: self._invoke("save"))
+        self.share_btn = QPushButton("分享")
+        self.share_btn.clicked.connect(self.share_requested.emit)
+        self.save_btn.setToolTip("将勾选的商品保存到本地，未勾选时保存当前商品")
+        self.share_btn.setToolTip("为勾选的商品生成分享图，未勾选时分享当前商品，每次最多 30 件")
         self.share_layout = detail
         splitter.addWidget(right)
         splitter.setStretchFactor(0, 3)
@@ -275,6 +237,7 @@ class ShoppingResultsView(QWidget):
         feedback.setSpacing(8)
         self.status_label = QLabel()
         self.status_label.setWordWrap(True)
+        self.status_label.setTextFormat(Qt.PlainText)
         feedback.addWidget(self.status_label, 1)
         self.retry_btn = self._button("重试", "retry")
         self.cancel_btn = self._button("停止", "cancel")
@@ -369,11 +332,11 @@ class ShoppingResultsView(QWidget):
     def _actions(self):
         page = self.pages[self.key]
         taobao = hasattr(page, "export_xlsx_btn")
-        return {
+        actions = {
             "all": self._source("sel_all_btn", "all_btn"),
             "invert": self._source("sel_invert_btn"),
             "checks": self._source("sel_clear_btn", "clear_btn") if hasattr(page, "_checks") or taobao else None,
-            "detail": self._source("detail_btn"), "save": self._source("save_btn"),
+            "save": page.save_selection,
             "excel": self._source("export_xlsx_btn") if taobao else self._source("export_btn"),
             "json": self._source("export_btn") if taobao else None,
             "open": self._source("link_btn", "open_btn"), "copy": self._source("copy_btn"),
@@ -385,26 +348,50 @@ class ShoppingResultsView(QWidget):
             "cancel": self._source("cancel_btn"),
         }
 
+        if isinstance(page, ShoppingListPage) and page.table.rowCount():
+            actions["all"] = lambda: page.set_checks(True)
+            if page.checked_rows():
+                actions["checks"] = lambda: page.set_checks(False)
+        return actions
+
+    def _show_menu(self, pos):
+        menu = QMenu(self)
+        actions = self._actions()
+        groups = (
+            (("all", "全选"), ("invert", "反选"), ("checks", "清除勾选")),
+            (("copy", "复制"), ("open", "打开商品"), ("folder", "打开商品目录")),
+            (("excel", "导出 Excel"), ("json", "导出 JSON")),
+            (("local", "本地资料"), ("directory", "打开保存目录"), ("clear", "清空结果")),
+        )
+        for group in groups:
+            entries = [(key, text) for key, text in group if self._allowed(key, actions[key])]
+            if entries and not menu.isEmpty():
+                menu.addSeparator()
+            for key, text in entries:
+                menu.addAction(text, lambda _checked=False, key=key: self._invoke(key))
+        if not menu.isEmpty():
+            anchor = self.table.viewport() if self.sender() is self.table else self.empty_label
+            menu.exec(anchor.mapToGlobal(pos))
+        menu.deleteLater()
+
     def set_share_busy(self, busy):
         self._share_busy = busy
         self._queue(self.key)
 
-    def _share_available(self, checked=False):
+    def selection_available(self):
         page = self.pages[self.key]
         if (self._share_busy or self.key not in self._enabled_platforms
                 or any(p.parse_btn.testAttribute(Qt.WA_ForceDisabled) for p in self.pages.values())):
             return False
-        if self.key == "taobao":
-            if page._detail is not None:
-                return not checked
-            return bool(page._checked_rows()) if checked else bool(page.table.selectionModel().selectedRows())
-        if self.key == "xianyu":
-            return bool(page._checks) if checked else page._current() is not None
-        return not checked and page._selected() is not None
+        return (self.key == "taobao" and page._detail is not None) or bool(page.selected_products())
 
     def _allowed(self, action, target):
         if self._share_busy or self.key not in self._enabled_platforms or target is None:
             return False
+        if action == "clear" and not self.pages[self.key].table.rowCount():
+            return False
+        if action == "save":
+            return self.selection_available()
         if action == "retry" and target.isHidden():
             return False
         busy = any(page.parse_btn.testAttribute(Qt.WA_ForceDisabled) for page in self.pages.values())
@@ -474,8 +461,17 @@ class ShoppingResultsView(QWidget):
             self.table.verticalScrollBar().setValue(scroll)
             self.table.setVisible(source.rowCount() > 0)
             self.empty_label.setVisible(source.rowCount() == 0)
-            self.summary.setText(f"{self.labels[self.key]} · {source.rowCount()} 行" +
-                                 (" · 当前为商品规格" if self.model.sku else ""))
+            count = self._source("check_count_label", "selection_label")
+            summary = f"{self.labels[self.key]} · {source.rowCount()} 行" if source.rowCount() else "商品列表"
+            self.empty_label.setText("该商品没有可展示的规格" if self.model.sku else "点击「获取」查看商品")
+            if self.model.sku:
+                summary += " · 商品规格"
+            elif isinstance(page, ShoppingListPage) and (checked := page.checked_rows()):
+                summary += f" · 已勾选 {len(checked)} 件"
+            elif count and (page._checks if self.key == "xianyu" else page._checked_rows()):
+                summary += f" · {count.text()}"
+            self.summary.setText(summary)
+            self.table.setColumnHidden(0, self.model.columns[0] is None)
             detail = self._source("detail_text", "detail")
             text = detail.toPlainText() if detail is not None else ""
             shop = getattr(page, "shop_info", None)
@@ -489,6 +485,7 @@ class ShoppingResultsView(QWidget):
                 self.detail_text.setPlainText(text)
             avatar = self._source("avatar_label")
             avatar_pixmap = avatar.pixmap() if avatar is not None else None
+            self.avatar.setVisible(avatar_pixmap is not None and not avatar_pixmap.isNull())
             self.avatar.setPixmap(avatar_pixmap.scaled(
                 self.avatar.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
                 if avatar_pixmap is not None and not avatar_pixmap.isNull() else QPixmap())
@@ -505,28 +502,20 @@ class ShoppingResultsView(QWidget):
                 self._fit_preview()
             status = self._source("status_label")
             self.status_label.setText(status.text() if status is not None else "")
-            count = self._source("check_count_label", "selection_label")
-            self.selection_label.setText(count.text() if count is not None else "当前结果不支持勾选")
+            self.status_label.setVisible(bool(self.status_label.text()))
             number = self._source("page_label")
-            self.page_label.setText(number.text() if number is not None and getattr(page, "_search_page", 0) else "全部结果")
+            self.page_label.setText(number.text() if number is not None else "")
+            page_index = getattr(page, "_search_page", 0)
+            self.pagination.setVisible(page_index > 1 or bool(
+                page_index and page._search_pages.get(page_index, {}).get("has_more")))
             actions = self._actions()
-            for button in self.findChildren(QPushButton):
+            for button in (self.first_btn, self.previous_btn, self.next_btn, self.retry_btn, self.cancel_btn):
                 action = button.property("shoppingAction")
-                if action:
-                    target = actions.get(action)
-                    button.setEnabled(self._allowed(action, target))
-                    button.setToolTip(target.toolTip() or target.text() if isinstance(target, QPushButton)
-                                      else "当前结果不支持此操作")
-            for action, target in ((self.excel_action, "excel"), (self.json_action, "json"),
-                                   (self.local_action, "local"), (self.directory_action, "directory"),
-                                   (self.clear_action, "clear")):
-                action.setEnabled(self._allowed(target, actions.get(target)))
-            self.share_btn.setEnabled(self._share_available())
-            self.share_checked_action.setEnabled(self._share_available(checked=True))
-            self.export_btn.setEnabled(self.excel_action.isEnabled() or self.json_action.isEnabled()
-                                       or self.share_checked_action.isEnabled())
-            self.more_btn.setEnabled(any(action.isEnabled() for action in
-                                         (self.local_action, self.directory_action, self.clear_action)))
+                button.setEnabled(self._allowed(action, actions[action]))
+            for button in (self.retry_btn, self.cancel_btn):
+                button.setVisible(button.isEnabled())
+            self.save_btn.setEnabled(self._allowed("save", actions["save"]))
+            self.share_btn.setEnabled(self.save_btn.isEnabled())
             self._sync_indicator(source)
             progress = getattr(page, "progress", None)
             busy = page.parse_btn.testAttribute(Qt.WA_ForceDisabled)

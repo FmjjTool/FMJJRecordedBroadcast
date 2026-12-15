@@ -12502,10 +12502,13 @@
     var scope = h('select', { class: 'select', 'aria-label': '票务查询范围' },
       h('option', { value: 'all' }, '所有（含历史）'), h('option', { value: 'recent' }, '近期（在售）'));
     scope.value = model.scope;
-    var parse = h('button', { class: 'btn primary', type: 'button' }, '解析演出');
+    var parse = h('button', { class: 'btn primary', type: 'button' }, '获取');
     var details = h('button', { class: 'btn', type: 'button' }, '获取所选详情');
-    var exportButton = h('button', { class: 'btn', type: 'button' }, '导出所选演出');
+    var exportButton = h('button', { class: 'btn', type: 'button', title: '补齐所选演出的详情，将 JSON 和图片保存到服务端票务演出目录' }, '入库');
     var clear = h('button', { class: 'btn', type: 'button' }, '清除选择');
+    var more = h('details', { class: 'small' },
+      h('summary', { style: 'cursor:pointer' }, '更多操作'),
+      h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap' }, details, clear));
     var count = h('span', { class: 'small', 'aria-live': 'polite' });
     var status = h('div', { class: 'small', role: 'status', style: 'margin-top:8px;overflow-wrap:anywhere' });
     var platforms = h('div'), progress = h('div', { style: 'margin-top:12px' });
@@ -12513,9 +12516,8 @@
     var archives = h('div', { style: 'margin-top:12px' });
     root.replaceChildren(h('div', { class: 'card' },
       h('div', { class: 'toolbar', style: 'flex-wrap:wrap' },
-        h('label', { class: 'small', style: 'flex:1;min-width:180px' }, '链接 / 关键词', input), scope, parse),
+        h('label', { class: 'small', style: 'flex:1;min-width:180px' }, '链接 / 关键词', input), scope, parse, exportButton),
       platforms, status, progress),
-      h('div', { class: 'toolbar', style: 'margin-top:12px;flex-wrap:wrap' }, count, clear, details, exportButton),
       results, outcome, archives);
 
     function platformsMatch() {
@@ -12526,7 +12528,7 @@
     }
     function invalidate(message) {
       if (model.snapshot) model.snapshot.invalidReason = message;
-      model.selected.clear(); model.notice = message; refresh();
+      model.selected.clear(); model.notice = model.snapshot ? message : ''; refresh();
     }
     function sync() {
       if (!current()) return;
@@ -12540,10 +12542,10 @@
       if (!locked) {
         var snapshot = model.snapshot;
         status.textContent = model.notice || (snapshot && snapshot.invalidReason)
-          || (snapshot && Date.now() >= snapshot.expiresAt ? '本次结果已过期，请重新解析后再选择。'
-            : snapshot && !platformsMatch() ? '平台范围已变化，请重新解析。'
-            : snapshot ? '详情与导出仅处理所选演出；不会重新搜索。'
-            : '先解析演出，再勾选 1 至 30 场获取详情或导出。缓存仅供浏览。');
+          || (snapshot && Date.now() >= snapshot.expiresAt ? '本次结果已过期，请重新获取后再选择。'
+            : snapshot && !platformsMatch() ? '平台范围已变化，请重新获取。'
+            : snapshot ? '勾选演出后点「入库」，详情、图片和 JSON 会保存到服务端。'
+            : '');
       }
       if (expiryTimer) clearTimeout(expiryTimer);
       if (model.snapshot && Date.now() < model.snapshot.expiresAt) expiryTimer = setTimeout(function () {
@@ -12566,21 +12568,32 @@
     function drawResults() {
       results.replaceChildren();
       var snapshot = model.snapshot;
-      if (!snapshot) { results.appendChild(empty('尚无可操作的解析结果，请先解析所选平台。')); return; }
+      if (!snapshot) return;
       var columns = [{ key: 'title', label: '演出名称' }, { key: 'time', label: '演出时间' }, { key: 'platform_label', label: '平台' }];
       var toolbar = h('div', { class: 'toolbar', style: 'flex-wrap:wrap;margin-bottom:8px' });
-      toolbar.appendChild(h('span', { class: 'row-title' }, '本次解析 · ' + snapshot.events.length + ' 场'));
-      columns.forEach(function (column) {
-        toolbar.appendChild(h('button', { class: 'btn mini', type: 'button', disabled: busy(),
-          onclick: function () { cycleSort(model, column.key); model.page = 1; drawResults(); } },
-          column.label + (model.order === column.key ? model.asc ? ' ↑' : ' ↓' : '')));
-      });
+      toolbar.appendChild(h('span', { class: 'row-title' }, '演出列表 · ' + snapshot.events.length + ' 场'));
+      if (snapshot.events.length) {
+        var sort = h('select', { class: 'select', 'aria-label': '演出排序', disabled: busy() },
+          h('option', { value: '' }, '默认顺序'));
+        columns.forEach(function (column) {
+          sort.appendChild(h('option', { value: column.key + ':asc' }, column.label + ' ↑'));
+          sort.appendChild(h('option', { value: column.key + ':desc' }, column.label + ' ↓'));
+        });
+        sort.value = model.order ? model.order + (model.asc ? ':asc' : ':desc') : '';
+        sort.addEventListener('change', function () {
+          var parts = sort.value.split(':');
+          model.order = parts[0]; model.asc = parts[1] !== 'desc'; model.page = 1; drawResults();
+        });
+        toolbar.appendChild(sort);
+        toolbar.appendChild(count);
+        toolbar.appendChild(more);
+      }
       results.appendChild(toolbar);
       if (snapshot.complete === false) results.appendChild(h('div', { class: 'small', style: 'margin-bottom:8px' },
         '部分平台结果尚未完整核实；下方仅显示本次已返回的演出。'));
       if (snapshot.cache_error) results.appendChild(h('div', { class: 'small', style: 'margin-bottom:8px' }, snapshot.cache_error));
       if (!snapshot.events.length) { results.appendChild(empty(snapshot.query_state === 'unknown'
-        ? '本次平台响应未能核实，不能判断为没有演出。请稍后重新解析。' : '所选平台未返回匹配演出，可调整关键词后重新解析。')); return; }
+        ? '本次平台响应未能核实，不能判断为没有演出。请稍后重新获取。' : '所选平台未返回匹配演出，可调整关键词后重新获取。')); return; }
       var rows = sortRows(snapshot.events, columns, model), pages = Math.max(1, Math.ceil(rows.length / 20));
       model.page = Math.min(pages, Math.max(1, model.page));
       var visible = rows.slice((model.page - 1) * 20, model.page * 20);
@@ -12611,6 +12624,7 @@
           label('场馆', row.venue), label('演出时间', row.time), label('票价 / 状态', (row.price || '—') + ' / ' + (row.status || '—'))));
       });
       results.appendChild(grid);
+      if (pages <= 1) return;
       var pagesHost = h('div', { class: 'toolbar', style: 'margin-top:8px;flex-wrap:wrap' });
       pager(pagesHost, model.page, pages, rows.length, function (number) { model.page = number; drawResults(); });
       results.appendChild(pagesHost);
@@ -12621,7 +12635,7 @@
       if (!job || job.kind === 'tickets_parse') return;
       var result = job.result || {}, events = result.events || [];
       var box = h('div', { class: 'card', style: 'overflow-wrap:anywhere;min-width:0' },
-        h('div', { class: 'row-title' }, job.kind === 'tickets_export' ? '所选导出回执' : '所选详情回执'),
+        h('div', { class: 'row-title' }, job.kind === 'tickets_export' ? '入库回执' : '所选详情回执'),
         label('任务状态', job.status === 'done' ? '已完成' : job.status === 'cancelled' ? '已取消' : '失败'),
         label('逐项结果', '成功 ' + fmtNumber(result.ok) + ' / ' + fmtNumber(result.total) + ' · 失败 ' + fmtNumber(result.failed) + ' · 未执行 ' + fmtNumber(result.unprocessed)));
       if (result.summary || job.error) box.appendChild(label('说明', result.summary || job.error));
@@ -12710,23 +12724,27 @@
       }).catch(function (error) {
         if (model.activity !== op) return;
         model.activity = null; model.notice = '提交结果未核实：' + error.message + '。请先核对服务端状态，不要直接重发。';
-        if (model.snapshot && kind === 'export') model.snapshot.invalidReason = '导出提交结果未核实，请先核对服务端目录，再重新解析。';
+        if (model.snapshot && kind === 'export') model.snapshot.invalidReason = '入库提交结果未核实，请先核对服务端目录，再重新获取。';
         if (model.view && model.view.refresh) model.view.refresh();
       });
     }
+    input.addEventListener('keydown', function (event) {
+      if (event.key === 'Enter' && !event.isComposing && !event.repeat) { event.preventDefault(); start('parse'); }
+    });
     parse.addEventListener('click', function () { start('parse'); });
     details.addEventListener('click', function () { start('details'); });
     exportButton.addEventListener('click', function () { start('export'); });
     clear.addEventListener('click', function () { if (!busy()) { model.selected.clear(); model.notice = ''; refresh(); } });
-    input.addEventListener('input', function () { model.text = input.value; invalidate('查询内容已变化，请重新解析后再选择。'); });
-    scope.addEventListener('change', function () { model.scope = scope.value; invalidate('查询范围已变化，请重新解析后再选择。'); });
+    input.addEventListener('input', function () { model.text = input.value; invalidate('查询内容已变化，请重新获取后再选择。'); });
+    scope.addEventListener('change', function () { model.scope = scope.value; invalidate('查询范围已变化，请重新获取后再选择。'); });
 
     function loadArchives() {
       setLoading(archives, '正在读取票务缓存与输出目录…');
       api('/api/tickets').then(function (data) {
         if (!current()) return;
         if (!picker) {
-          picker = buildParserPlatformRange('tickets', data.platform_options, function () { invalidate('平台范围已变化，请重新解析后再选择。'); });
+          picker = buildParserPlatformRange('tickets', data.platform_options, function () { invalidate('平台范围已变化，请重新获取后再选择。'); });
+          picker.element.style.flexWrap = 'wrap';
           platforms.replaceChildren(picker.element);
         }
         archives.replaceChildren();
@@ -12739,7 +12757,7 @@
             h('div', { class: 'row-title' }, title(row)), label('平台 / 城市', (row.platform || '—') + ' / ' + (row.city || '—')),
             label('场馆 / 时间', (row.venue || '—') + ' / ' + (row.show_time || '—'))));
         });
-        if (!(data.events || []).length && !data.cache_error) archive.appendChild(empty('尚无解析缓存，可在上方解析演出。'));
+        if (!(data.events || []).length && !data.cache_error) archive.appendChild(empty('尚无缓存，可在上方获取演出。'));
         archives.appendChild(archive);
         var folders = h('details', { class: 'card', style: 'margin-top:12px;min-width:0' },
           h('summary', { class: 'row-title', style: 'cursor:pointer' }, '服务端票务输出 · ' + fmtNumber(data.folder_total) + ' 项'));
@@ -12780,7 +12798,7 @@
         class: 'textarea', rows: '3', id: 'shopping-input',
         placeholder: '店铺 / 商品链接或分享文案；搜索闲鱼时输入关键词，如「封茗囧菌 周边」'
       });
-      var btn = h('button', { class: 'btn primary', type: 'button', id: 'shopping-search-parse' }, '搜索并解析');
+      var btn = h('button', { class: 'btn primary', type: 'button', id: 'shopping-search-parse' }, '获取');
       var jobHost = h('div');
       var running = false;
       var exporting = false;
@@ -12818,13 +12836,13 @@
       function sync() {
         var platforms = platformPicker ? platformPicker.selected() : [];
         btn.disabled = running || !platforms.length;
-        btn.textContent = running && !exporting ? '搜索并解析中…' : '搜索并解析';
+        btn.textContent = running && !exporting ? '获取中…' : '获取';
         input.disabled = running;
         if (resultView) resultView.sync();
         if (platformPicker) {
           platformPicker.setBusy(running);
           platformHint.textContent = platforms.length
-            ? '链接自动识别；所有平台在下方同一列表和详情区显示'
+            ? '粘贴链接或输入闲鱼关键词'
             : '请至少勾选一个平台';
         }
       }
@@ -12901,7 +12919,7 @@
         runShoppingJob('/api/tools/shopping/xianyu/save', {
           platforms: platformPicker.selected(),
           items: items.map(function (item) { return { item_id: item.item_id || '', url: item.url || '' }; })
-        }, '入库下载', function (outcome) {
+        }, '入库', function (outcome) {
           mergeXianyuSaved(outcome);
           resultView.setOutcome(currentOutcome, true);
           var failure = (outcome.failures || [])[0];
@@ -12926,16 +12944,16 @@
       btn.addEventListener('click', function () {
         if (running || !platformPicker || !platformPicker.selected().length) return;
         if (!input.value.trim()) { toast('请粘贴链接或分享文案', 'warning'); return; }
-        resultView.invalidate('正在重新解析，完成后可操作新结果。');
+        resultView.invalidate('正在获取商品…');
         var text = input.value.trim();
         var isXianyuLink = /(?:https?:\/\/)?(?:www\.|h5\.m\.)?goofish\.com(?:[/:?\s]|$)|https?:\/\/2\.taobao\.com\/item|https?:\/\/h5\.m\.taobao\.com\/app\/idleFish-F2e\//i.test(text);
         if (platformPicker.selected().indexOf('xianyu') !== -1 && !isXianyuLink &&
             !/(?:taobao\.com|tmall\.com|tb\.cn|douyin\.com|jinritemai\.com|b23\.tv|bilibili\.com)/i.test(text) && !/^\d{3,}$/.test(text)) {
           runShoppingJob('/api/tools/shopping/xianyu/search', {
             platforms: platformPicker.selected(), text: text, limit: 30, page: 1
-          }, '搜索并解析闲鱼', showResult); return;
+          }, '获取闲鱼', showResult); return;
         }
-        runShoppingJob('/api/tools/shopping/parse', { platforms: platformPicker.selected(), text: text }, '搜索并解析', showResult);
+        runShoppingJob('/api/tools/shopping/parse', { platforms: platformPicker.selected(), text: text }, '获取', showResult);
       });
       input.addEventListener('input', function () { resultView.invalidate(); });
       return h('div', { class: 'card', style: 'margin-bottom:12px' },

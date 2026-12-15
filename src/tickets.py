@@ -1869,7 +1869,7 @@ def save_latest_events(events, base_dir=None) -> str:
 
 
 @httpx.bounded
-def download_event_images(ev: ShowEvent, base_dir, log=None) -> ShowEvent:
+def download_event_images(ev: ShowEvent, base_dir, log=None, *, on_result=None) -> ShowEvent:
     """Download selected-event images through the bounded ticket native owner."""
     from toolbox.ticket_store import download_assets
     groups = {
@@ -1885,6 +1885,8 @@ def download_event_images(ev: ShowEvent, base_dir, log=None) -> ShowEvent:
                          ('local_images', 'images'), ('local_seat', 'seat'),
                          ('local_guests', 'guests'), ('local_venue', 'venue')):
         setattr(ev, field, [str(Path(base_dir) / name) for name in result['groups'][group]])
+    if on_result:
+        on_result(result)
     if log:
         log(f"图片下载完成：{result['saved']} 张，{result['failed']} 张未完成")
     return ev
