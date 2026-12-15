@@ -5540,7 +5540,18 @@
       var scanHost = h('div', { class: 'muted small', style: 'margin-top:6px' });
       var migrateHost = h('div');
       var lastScan = null;
-      var migrating = false;
+      var savedRecursive = recursive.checked;
+
+      function sourceScope(includeChildren) {
+        return '全部 ' + sources.length + ' 个来源 · '
+          + (includeChildren ? '含所有层级子文件夹' : '仅扫描来源根目录');
+      }
+
+      function setSourceBusy(busy) {
+        addBtn.disabled = recursive.disabled = scanBtn.disabled = busy;
+        sourceList.querySelectorAll('button').forEach(function (btn) { btn.disabled = busy; });
+        migrateBtn.disabled = busy || !lastScan || !lastScan.total;
+      }
 
       function drawSources() {
         sourceList.replaceChildren();
@@ -5550,29 +5561,34 @@
           migrateBtn.disabled = true;
           return;
         }
-        sources.forEach(function (path) {
+        sources.forEach(function (path, index) {
           sourceList.appendChild(h('span', {
-            class: 'badge', title: path, style: 'margin:0 6px 6px 0'
-          }, path, h('button', {
+            class: 'badge', title: path,
+            style: 'max-width:100%;white-space:normal;overflow-wrap:anywhere;border-radius:8px'
+          }, (index + 1) + '. ' + path, h('button', {
             class: 'btn mini', type: 'button', style: 'margin-left:6px',
             onclick: function () {
-              sources = sources.filter(function (item) { return item !== path; });
-              saveSources();
+              saveSources(sources.filter(function (item) { return item !== path; }));
             }
           }, '移除')));
         });
       }
 
-      function saveSources() {
+      function saveSources(nextSources) {
+        lastScan = null;
+        scanHost.textContent = '';
+        setSourceBusy(true);
         post('/api/tools/organize/sources', {
-          sources: sources, recursive: recursive.checked
+          sources: nextSources, recursive: recursive.checked
         }).then(function (result) {
-          sources = result.sources || sources;
+          sources = result.sources;
+          savedRecursive = recursive.checked = result.recursive;
           drawSources();
           toast('来源设置已保存', 'success');
         }).catch(function (error) {
+          recursive.checked = savedRecursive;
           toast('来源保存失败：' + error.message, 'error');
-        });
+        }).finally(function () { setSourceBusy(false); });
       }
 
       addBtn.addEventListener('click', function () {
@@ -5585,80 +5601,89 @@
           toast('该来源已存在', 'info');
           return;
         }
-        sources.push(path);
         addInput.value = '';
-        saveSources();
+        saveSources(sources.concat(path));
       });
-      recursive.addEventListener('change', saveSources);
+      recursive.addEventListener('change', function () { saveSources(sources); });
       scanBtn.addEventListener('click', function () {
         if (!sources.length) {
           toast('请先添加 A 端来源文件夹', 'warning');
           return;
         }
-        scanBtn.disabled = true;
-        scanHost.textContent = '正在扫描来源文件夹…';
+        lastScan = null;
+        setSourceBusy(true);
+        scanHost.textContent = '正在扫描' + sourceScope(recursive.checked) + '…';
         api('/api/tools/organize/sources/scan').then(function (result) {
-          scanBtn.disabled = false;
+          if (result.recursive !== recursive.checked) {
+            scanHost.textContent = '来源设置已更改，请刷新页面后重新扫描。';
+            return;
+          }
           lastScan = result;
           var dates = (result.by_date || []).map(function (item) {
             return item.date + '（' + item.count + '）';
           }).slice(0, 8).join('、');
-          scanHost.textContent = '来源可迁移 ' + fmtNumber(result.total)
+          scanHost.textContent = sourceScope(result.recursive) + ' · 可迁移 ' + fmtNumber(result.total)
             + ' 个视频' + (dates ? '：' + dates : '')
             + (result.no_date ? '；无日期 ' + result.no_date + ' 个按修改时间归组' : '')
             + (result.skipped_total
               ? '；跳过 ' + fmtNumber(result.skipped_total) + ' 个（空文件 / 正在写入 / 已在工作目录）'
               : '');
-          migrateBtn.disabled = migrating || !result.total;
         }).catch(function (error) {
-          scanBtn.disabled = false;
-          lastScan = null;
-          migrateBtn.disabled = true;
           scanHost.textContent = '';
           toast('扫描失败：' + error.message, 'error');
-        });
+        }).finally(function () { setSourceBusy(false); });
       });
       migrateBtn.addEventListener('click', function () {
-        if (migrating) return;
+        if (migrateBtn.disabled) return;
         var total = lastScan ? lastScan.total : 0;
         if (!total) {
           toast('请先扫描来源', 'warning');
           return;
         }
-        if (!window.confirm('确认从来源迁移视频\n\n将把 ' + total
-          + ' 个视频移动到工作目录的对应日期文件夹（无日期按修改时间归组）。\n'
-          + '同名自动编号，校验成功后删除来源文件；附属文件一起带出。\n\n确认执行？')) {
+        var names = sources.slice(0, 8).map(function (path, index) {
+          var label = path.split(/[\\/]/).filter(Boolean).slice(-2).join('/');
+          return (index + 1) + '. ' + label;
+        });
+        if (sources.length > names.length) names.push('其余 ' + (sources.length - names.length) + ' 个来源见页面列表');
+        if (!window.confirm('配置范围  ' + sourceScope(lastScan.recursive) + '\n' + names.join('\n')
+          + '\n\n上次扫描可迁移 ' + total + ' 个视频，执行时按最新来源设置重新扫描。\n'
+          + '目标工作目录  ' + overview.work_dir + '（按日期归组，无日期按修改时间）\n'
+          + '附属文件一起迁移。同名视频自动编号，校验成功后删除来源视频。\n\n确认迁移？')) {
           return;
         }
-        migrating = true;
-        migrateBtn.disabled = true;
-        post('/api/tools/organize/sources/migrate', { confirmed: true })
-          .then(function (data) {
-            watchJob(migrateHost, data.job, function (job) {
-              migrating = false;
-              var result = job.result || {};
-              toast(result.summary || '迁移完成', 'success');
-              renderOrganize(host);
-            }, {
-              onSettled: function (job) {
-                migrating = false;
-                if (job.status === 'error') {
-                  migrateBtn.disabled = false;
-                  toast('迁移失败：' + (job.error || '未知错误'), 'error');
-                }
+        lastScan = null;
+        setSourceBusy(true);
+        // 桌面端也能修改来源，确认期间配置若已变化，先让用户刷新核对。
+        api('/api/tools/organize/overview').then(function (current) {
+          if (!current.has_work_dir || current.work_dir !== overview.work_dir
+              || current.recursive !== recursive.checked || current.sources.length !== sources.length
+              || current.sources.some(function (item, index) { return item.path !== sources[index]; })) {
+            throw new Error('工作目录或来源设置已变化，请刷新页面后重新扫描。');
+          }
+          return post('/api/tools/organize/sources/migrate', { confirmed: true });
+        }).then(function (data) {
+          watchJob(migrateHost, data.job, function (job) {
+            var result = job.result || {};
+            toast(result.summary || '迁移完成', 'success');
+            renderOrganize(host);
+          }, {
+            onSettled: function (job) {
+              setSourceBusy(false);
+              if (job.status === 'error') {
+                toast('迁移失败：' + (job.error || '未知错误'), 'error');
               }
-            });
-          }).catch(function (error) {
-            migrating = false;
-            migrateBtn.disabled = false;
-            toast('迁移失败：' + error.message, 'error');
+            }
           });
+        }).catch(function (error) {
+          setSourceBusy(false);
+          toast('迁移失败：' + error.message, 'error');
+        });
       });
       drawSources();
       host.appendChild(h('div', { class: 'card', style: 'margin-bottom:12px' },
         h('div', { class: 'row-title' }, 'A 端来源（可选）'),
         h('div', { class: 'muted small', style: 'margin:4px 0 6px' },
-          '从其它文件夹（如另一台机器 / 采集盘）把视频迁移进工作目录；'
+          '扫描列表中的全部来源，将视频迁移到工作目录。'
           + '与桌面端「自动整理」共用同一份来源设置。'),
         h('div', { class: 'toolbar' },
           addInput, addBtn,

@@ -14,8 +14,8 @@ from pathlib import Path
 
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QGroupBox,
-    QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMessageBox,
-    QPushButton, QTextEdit, QVBoxLayout,
+    QHBoxLayout, QLabel, QListWidget, QListWidgetItem,
+    QPushButton, QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout,
 )
 from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QPalette
@@ -31,7 +31,7 @@ from toolbox import bili_upload as BU
 from toolbox.utils import format_size, is_video_file
 
 from gui_qt.pages.base import BasePage
-from gui_qt.toolbox_common import ToolSectionCard
+from gui_qt.toolbox_common import ElidedLabel, ToolSectionCard
 from gui_qt.common import run_bg
 from gui_qt import theme
 from gui_qt.navigation import line_icon
@@ -268,6 +268,140 @@ class MergeSidecarsDialog(QDialog):
                 "cover": str(cover) if self.cover_check.isChecked() and cover else ""}
 
 
+def _source_groups(plan):
+    """按计划中的真实来源和视频所在目录展示，不重扫磁盘或重排执行计划。"""
+    sources = {}
+    for item in plan:
+        root = item["source_root"]
+        folder = Path(item["path"]).parent.relative_to(root)
+        sources.setdefault(root, {}).setdefault(folder, []).append(item)
+    return sources
+
+
+def _source_label(root, folders):
+    return f"来源 · {sum(map(len, folders.values()))} 个视频    {root}"
+
+
+def _folder_label(folder, items):
+    name = f"子文件夹  {folder}" if folder.parts else "来源根目录"
+    return f"{name}  ·  {len(items)} 个视频"
+
+
+def _scan_scope(recursive):
+    return "含所有层级子文件夹" if recursive else "仅扫描来源根目录"
+
+
+def _source_summary(plan):
+    grouped = _source_groups(plan)
+    lines = [f"可迁移视频来自 {len(grouped)} 个来源，共 {len(plan)} 个视频"]
+    for root, folders in grouped.items():
+        lines.append(_source_label(root, folders))
+        for folder, items in folders.items():
+            lines.append(f"    {_folder_label(folder, items)}")
+    return lines
+
+
+class MigrationDialog(QDialog):
+    """按来源核对本次迁移，工作目录内的整理项单独列出。"""
+
+    def __init__(self, parent, root, sources, skipped, *, recursive, workspace=()):
+        super().__init__(parent)
+        self.setWindowTitle("确认迁移整理" if workspace else "确认来源迁移")
+        self.setMinimumSize(420, 300)
+        self.resize(QSize(900, 640).boundedTo(parent.window().size()).boundedTo(
+            parent.screen().availableGeometry().size()))
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(8)
+
+        grouped = _source_groups(sources)
+        summary = [f"共 {len(sources) + len(workspace)} 个视频"]
+        if sources:
+            summary.append(f"来自 {len(grouped)} 个来源" if not workspace else
+                           f"从 {len(grouped)} 个来源迁移 {len(sources)} 个")
+            summary.append(_scan_scope(recursive))
+        if workspace:
+            summary.append(f"工作目录整理 {len(workspace)} 个")
+        title = QLabel("  ·  ".join(summary))
+        title.setProperty("role", "sectionTitle")
+        title.setWordWrap(True)
+        layout.addWidget(title)
+        layout.addWidget(ElidedLabel(f"目标工作目录  {root}"))
+
+        tree = QTreeWidget()
+        tree.setObjectName("migrationFolders")
+        tree.setStyleSheet("QTreeWidget#migrationFolders::item { padding: 4px 2px; }")
+        tree.setHeaderHidden(True)
+        tree.setUniformRowHeights(True)
+        tree.setTextElideMode(Qt.ElideMiddle)
+        tree.setAccessibleName("本次迁移的来源、文件夹和视频")
+        tree.setSelectionMode(QTreeWidget.NoSelection)
+        layout.addWidget(tree, 1)
+        self._file_groups = []
+        tree.itemExpanded.connect(self._show_files)
+        for path, folders in grouped.items():
+            source = self._row(tree, _source_label(path, folders), heading=True)
+            for folder, items in folders.items():
+                branch = self._row(source, _folder_label(folder, items))
+                self._add_files(branch, items, len(sources) <= 10)
+            source.setExpanded(True)
+        if workspace:
+            local = self._row(tree, f"工作目录整理 · {len(workspace)} 个视频", heading=True)
+            self._add_files(local, workspace, len(workspace) <= 10)
+        if skipped:
+            skip = self._row(tree, f"本次跳过 · {len(skipped)} 项", heading=True)
+            for reason in skipped[:30]:
+                self._row(skip, reason)
+            if len(skipped) > 30:
+                self._row(skip, f"其余 {len(skipped) - 30} 项未列出")
+            skip.setExpanded(True)
+
+        dates = sorted({item["date"] for item in sources if item.get("date")})
+        if dates:
+            dates_label = QLabel(f"来源视频按 {len(dates)} 个日期分组  " + "、".join(dates[:8])
+                                 + ("…" if len(dates) > 8 else ""))
+            dates_label.setWordWrap(True)
+            layout.addWidget(dates_label)
+        note = QLabel("同名视频自动编号，校验成功后删除来源视频。同场附属文件随视频迁移。")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        buttons = QDialogButtonBox()
+        cancel = buttons.addButton("取消", QDialogButtonBox.ActionRole)
+        confirm = buttons.addButton("确认迁移" if sources else "确认整理", QDialogButtonBox.ActionRole)
+        confirm.setProperty("variant", "primary")
+        confirm.setAutoDefault(False)
+        cancel.setDefault(True)
+        cancel.setFocus()
+        cancel.clicked.connect(self.reject)
+        confirm.clicked.connect(self.accept)
+        layout.addWidget(buttons)
+
+    @staticmethod
+    def _row(parent, text, *, heading=False):
+        node = QTreeWidgetItem(parent, [text])
+        node.setToolTip(0, text)
+        if heading:
+            font = node.font(0)
+            font.setBold(True)
+            node.setFont(0, font)
+        return node
+
+    def _add_files(self, node, items, expanded):
+        # 只在首次展开时创建视频行，大批量扫描先展示所有来源和目录。
+        node.setData(0, Qt.UserRole, len(self._file_groups))
+        self._file_groups.append(items)
+        node.setChildIndicatorPolicy(QTreeWidgetItem.ShowIndicator)
+        node.setExpanded(expanded)
+
+    def _show_files(self, node):
+        index = node.data(0, Qt.UserRole)
+        if index is None or node.childCount():
+            return
+        for item in self._file_groups[index]:
+            date = item.get("date") or "工作目录根目录"
+            self._row(node, f"{item['name']}  →  {date}  ({format_size(item['size'])})")
+
+
 class OrganizePage(BasePage):
     progress = Signal(str)
 
@@ -288,12 +422,15 @@ class OrganizePage(BasePage):
         layout.setSpacing(12)
 
         sources_card = self._section(
-            "A端来源文件夹", "folder",
-            "可多个；迁移视频到当前工作目录，日期可识别时放入日期文件夹")
+            "A 端来源文件夹", "folder",
+            "扫描全部来源，按日期迁移到当前工作目录。选中行仅用于移除来源。")
         self.sources = QListWidget()
         self.sources.setMaximumHeight(95)
+        self.sources.setTextElideMode(Qt.ElideMiddle)
+        self.sources.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         settings = BU.load_settings()
-        self.sources.addItems(settings.get("sources", []))
+        for path in settings.get("sources", []):
+            self._append_source(path)
         sources_card.content_layout.addWidget(self.sources)
         source_row = QHBoxLayout()
         add_source = QPushButton("添加来源文件夹")
@@ -302,10 +439,11 @@ class OrganizePage(BasePage):
         self.on_theme_changed()
         add_source.clicked.connect(self._add_source)
         source_row.addWidget(add_source)
-        remove_source = QPushButton("移除所选来源")
-        remove_source.clicked.connect(self._remove_source)
-        source_row.addWidget(remove_source)
+        self.remove_source_btn = QPushButton("移除所选来源")
+        self.remove_source_btn.clicked.connect(self._remove_source)
+        source_row.addWidget(self.remove_source_btn)
         self.recursive = QCheckBox("包含来源子文件夹")
+        self.recursive.setToolTip("勾选后扫描每个来源下所有层级的子文件夹，取消勾选只扫描来源根目录")
         self.recursive.setChecked(bool(settings.get("recursive", False)))
         self.recursive.toggled.connect(self._save_sources)
         source_row.addWidget(self.recursive)
@@ -330,7 +468,7 @@ class OrganizePage(BasePage):
         btn_row.addWidget(self.exec_btn)
         self.source_btn = QPushButton("从来源迁移视频（按日期）")
         self.source_btn.setToolTip(
-            "只迁移 A 端来源里的视频：文件名能识别日期就用文件名，否则按修改时间建日期文件夹；"
+            "扫描全部来源，核对文件夹后再迁移。按文件名日期归组，识别不到时按修改时间归组。"
             "工作目录里的视频不动")
         self.source_btn.clicked.connect(self._migrate_sources)
         btn_row.addWidget(self.source_btn)
@@ -348,6 +486,7 @@ class OrganizePage(BasePage):
         # 预览 + 日志
         self.preview_text = QTextEdit()
         self.preview_text.setReadOnly(True)
+        self.preview_text.setPlaceholderText("点击「扫描并预览」查看来源、子文件夹和工作目录中待整理的视频。")
         preview_card = self._section("迁移预览", "list")
         preview_card.content_layout.addWidget(self.preview_text)
         layout.addWidget(preview_card, 2)
@@ -372,10 +511,12 @@ class OrganizePage(BasePage):
     # ==================== 回车快捷 ====================
 
     def on_return_press(self):
+        if self.busy:
+            return
         if self._enter_stage == 0:
             self._enter_stage = 1
             self._scan()
-            self._log("再次按回车将直接执行整理（或点「执行整理」）")
+            self._log("再次按回车或点「执行迁移 / 整理」可核对本次清单")
         else:
             self._enter_stage = 0
             self._execute()
@@ -392,9 +533,17 @@ class OrganizePage(BasePage):
         self._plan_dir = ""
         self._last_scan_skipped = []
         self._enter_stage = 0
+        self.preview_text.clear()
+
+    def _append_source(self, path):
+        item = QListWidgetItem(path)
+        item.setData(Qt.UserRole, path)
+        item.setToolTip(path)
+        self.sources.addItem(item)
 
     def _source_paths(self):
-        return [self.sources.item(index).text() for index in range(self.sources.count())]
+        items = (self.sources.item(index) for index in range(self.sources.count()))
+        return [item.data(Qt.UserRole) or item.text() for item in items]
 
     def _save_sources(self, *_):
         self._invalidate_plan()
@@ -411,7 +560,7 @@ class OrganizePage(BasePage):
         path = QFileDialog.getExistingDirectory(self, "选择A端视频来源文件夹")
         if path and os.path.normcase(os.path.realpath(path)) not in {
                 os.path.normcase(os.path.realpath(item)) for item in self._source_paths()}:
-            self.sources.addItem(path)
+            self._append_source(path)
             self._save_sources()
 
     def _remove_source(self):
@@ -426,6 +575,9 @@ class OrganizePage(BasePage):
 
     def _set_busy(self, busy):
         self.busy = busy
+        self.add_source_btn.setEnabled(not busy)
+        self.remove_source_btn.setEnabled(not busy)
+        self.recursive.setEnabled(not busy)
         self.scan_btn.setEnabled(not busy)
         self.exec_btn.setEnabled(not busy)
         self.source_btn.setEnabled(not busy)
@@ -455,6 +607,7 @@ class OrganizePage(BasePage):
                 self._log("目录/来源已变化，请重新扫描")
                 return
             if error:
+                self._invalidate_plan()
                 self._log(f"扫描失败：{error}")
                 return
             (self.groups, self.no_date_files), (self.migration_plan, skipped) = result
@@ -465,37 +618,82 @@ class OrganizePage(BasePage):
         run_bg(work, done, owner=self)
 
     def _show_preview(self, skipped):
-        self.preview_text.clear()
-        self.preview_text.append(f"工作目录：{self._plan_dir}\n")
+        lines = [f"工作目录：{self._plan_dir}", ""]
+        if self.sources.count():
+            lines.append(f"扫描全部 {self.sources.count()} 个来源 · {_scan_scope(self.recursive.isChecked())}")
+            if self.migration_plan:
+                lines.extend(_source_summary(self.migration_plan))
+            else:
+                lines.append("没有可迁移的来源视频。" if self.recursive.isChecked() else
+                             "来源根目录没有可迁移的视频，可勾选「包含来源子文件夹」后重新扫描。")
+            lines.append("")
         if self.migration_plan:
-            self.preview_text.append(f"A端迁移：{len(self.migration_plan)} 个视频")
+            lines.append("迁移明细（来源 → 预计目标）")
             for item in self.migration_plan[:100]:
                 target = os.path.join(self._plan_dir, item["date"], item["name"])
                 extra = ""
                 if item.get("companions"):
                     extra = f"  [附带 {len(item['companions'])} 个：{'、'.join(item['companions'][:3])}"
                     extra += "…]" if len(item["companions"]) > 3 else "]"
-                self.preview_text.append(
+                lines.append(
                     f"{item['path']} → {target} ({format_size(item['size'])}){extra}")
             if len(self.migration_plan) > 100:
-                self.preview_text.append(f"…其余 {len(self.migration_plan) - 100} 个视频")
-            self.preview_text.append("")
+                lines.append(f"…其余 {len(self.migration_plan) - 100} 个视频")
+            lines.append("")
         total = 0
         for date_str, files in self.groups.items():
             total += len(files)
-            self.preview_text.append(f"{date_str}/  ({len(files)} 个文件)")
+            lines.append(f"{date_str}/  ({len(files)} 个文件)")
             for f in files[:3]:
-                self.preview_text.append(f"   - {f['name']}  ({format_size(f['size'])})")
+                lines.append(f"   - {f['name']}  ({format_size(f['size'])})")
             if len(files) > 3:
-                self.preview_text.append(f"   ... 还有 {len(files) - 3} 个")
-            self.preview_text.append("")
-        self.preview_text.append(f"工作目录整理：{len(self.groups)} 个日期分组，{total} 个视频")
+                lines.append(f"   ... 还有 {len(files) - 3} 个")
+            lines.append("")
+        lines.append(f"工作目录整理：{len(self.groups)} 个日期分组，{total} 个视频")
         if skipped:
-            self.preview_text.append("\n暂缓/跳过：\n" + "\n".join(skipped[:30]))
+            lines.append("\n暂缓/跳过：\n" + "\n".join(skipped[:30]))
         if self.no_date_files:
-            self.preview_text.append(f"\n无法识别日期: {len(self.no_date_files)} 个")
+            lines.append(f"\n无法识别日期: {len(self.no_date_files)} 个")
             for n in self.no_date_files[:10]:
-                self.preview_text.append(f"   - {n}")
+                lines.append(f"   - {n}")
+        self.preview_text.setPlainText("\n".join(lines))
+
+    def _confirm_migration(self, root, sources, skipped, *, workspace=()):
+        generation = self._generation
+        dialog = MigrationDialog(self, root, sources, skipped,
+                                 recursive=self.recursive.isChecked(), workspace=workspace)
+        try:
+            if dialog.exec() != QDialog.Accepted:
+                self._log("已取消迁移")
+                return False
+            if generation != self._generation or root != self.app.work_dir:
+                self._log("目录或来源已变化，请重新扫描")
+                return False
+            return True
+        finally:
+            dialog.deleteLater()
+
+    def _begin_migration(self, root, sources, workspace=()):
+        self._invalidate_plan()
+        self.log_text.clear()
+        lines = [f"本次迁移清单 · 目标工作目录  {root}"]
+        if sources:
+            lines.extend(_source_summary(sources))
+        if workspace:
+            lines.append(f"工作目录整理 · {len(workspace)} 个视频")
+        self.preview_text.setPlainText("\n".join(lines))
+        first = (sources or workspace)[0]
+        self._log(f"开始迁移 {len(sources) + len(workspace)} 个视频，首个文件：{first['path']}")
+
+    def _run_migration(self, root, plan):
+        def progress(current, total, result):
+            message = (f"已迁移：{result['source']} → {result['target']}" if result["ok"]
+                       else f"失败：{result['source']} · {result['error']}")
+            if current < total:
+                message += f"\n下一项：{plan[current]['path']}"
+            self.progress.emit(f"{current}/{total} {message}")
+
+        return execute_migration(root, plan, on_progress=progress)
 
     def _execute(self):
         if self.busy:
@@ -507,21 +705,20 @@ class OrganizePage(BasePage):
             self._log("没有待迁移或整理的视频，请先扫描")
             return
         root = self._plan_dir
-        plan = list(self.migration_plan) + [dict(item, date=date, source_root=root)
-                for date, items in self.groups.items() for item in items]
-        ret = QMessageBox.question(
-            self, "确认",
-            f"将迁移/整理 {len(plan)} 个视频到：\n{root}\n\n同名自动编号，目标校验成功后删除来源。\n完成后请前往命名投稿页处理，再投稿。\n确认执行？",
-            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-        if ret != QMessageBox.Yes:
-            return
-        self.log_text.clear()
+        workspace = [dict(item, date=date, source_root=root)
+                     for date, items in self.groups.items() for item in items]
+        skipped = self._last_scan_skipped
+        sources = self.migration_plan
         self._set_busy(True)
-        self._invalidate_plan()
+        if not self._confirm_migration(root, sources, skipped, workspace=workspace):
+            self._set_busy(False)
+            return
+        plan = sources + workspace
+        self._begin_migration(root, sources, workspace)
+
         def work():
-            results = execute_migration(root, plan, on_progress=lambda current, total, result:
-                self.progress.emit(f"{current}/{total} " + (f"已迁移：{result['target']}" if result['ok'] else f"失败：{result['source']} · {result['error']}")))
-            return results
+            return self._run_migration(root, plan)
+
         def done(result, error):
             self._set_busy(False)
             if error:
@@ -538,9 +735,8 @@ class OrganizePage(BasePage):
                       "下一步请前往命名投稿页；此处不会上传投稿。")
             if skipped_companions:
                 self._log("附属文件跳过：" + "；".join(skipped_companions[:5]))
-            if self._last_scan_skipped:
-                self._log(f"另有 {len(self._last_scan_skipped)} 个未迁移（仍留在来源）："
-                          + "；".join(self._last_scan_skipped[:5]))
+            if skipped:
+                self._log(f"本次跳过 {len(skipped)} 项：" + "；".join(skipped[:5]))
             self._scan()
         run_bg(work, done, owner=self)
 
@@ -621,15 +817,21 @@ class OrganizePage(BasePage):
         if not sources:
             self._log("请先添加 A 端来源文件夹")
             return
+        generation = self._generation
         self._set_busy(True)
-        self._log("正在扫描来源文件夹…")
+        self._log(f"正在扫描全部 {len(sources)} 个来源 · {_scan_scope(recursive)}…")
 
         def work():
             return scan_sources(sources, root, recursive)
 
         def done(result, error):
+            if generation != self._generation or root != self.app.work_dir:
+                self._set_busy(False)
+                self._log("目录或来源已变化，请重新扫描")
+                return
             if error:
                 self._set_busy(False)
+                self._invalidate_plan()
                 self._log(f"扫描来源失败：{error}")
                 return
             plan, skipped = result
@@ -638,39 +840,21 @@ class OrganizePage(BasePage):
                     item["date"] = self._date_from_mtime(item["path"])
             if not plan:
                 self._set_busy(False)
-                self._log("来源里没有可迁移的视频（空文件 / 最近仍在写入 / 已在工作目录内）")
+                self._invalidate_plan()
+                message = ("已扫描全部来源及子文件夹，没有可迁移的视频。" if recursive else
+                           "来源根目录没有可迁移的视频，可勾选「包含来源子文件夹」后重新扫描。")
+                self.preview_text.setPlainText("\n".join([message, *skipped[:30]]))
+                self._log(message)
                 if skipped:
                     self._log("跳过：" + "；".join(skipped[:5]))
                 return
-            dates = sorted({item["date"] for item in plan if item.get("date")})
-            preview = "\n".join(
-                f"{os.path.basename(item['path'])} → {item['date'] or '（根目录）'}"
-                for item in plan[:10])
-            more = f"\n…其余 {len(plan) - 10} 个视频" if len(plan) > 10 else ""
-            skip_text = ""
-            if skipped:
-                skip_text = (f"\n\n本次不迁移 {len(skipped)} 个：\n"
-                             + "\n".join(skipped[:5]))
-                if len(skipped) > 5:
-                    skip_text += f"\n…其余 {len(skipped) - 5} 个"
-            ret = QMessageBox.question(
-                self, "从来源迁移视频",
-                f"将迁移 {len(plan)} 个视频到：\n{root}\\<日期>\\\n\n"
-                f"{len(dates)} 个日期分组：{', '.join(dates[:8]) or '无'}\n\n"
-                f"{preview}{more}{skip_text}\n\n"
-                "同名自动编号，校验成功后删除来源。确认执行？",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if ret != QMessageBox.Yes:
+            if not self._confirm_migration(root, plan, skipped):
                 self._set_busy(False)
-                self._log("已取消来源迁移")
                 return
-            self.log_text.clear()
+            self._begin_migration(root, plan)
 
             def migrate():
-                return execute_migration(root, plan, on_progress=lambda current, total, res:
-                    self.progress.emit(f"{current}/{total} " + (
-                        f"已迁移：{res['target']}" if res['ok']
-                        else f"失败：{res['source']} · {res['error']}")))
+                return self._run_migration(root, plan)
 
             def migrated(results, err):
                 self._set_busy(False)
