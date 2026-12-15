@@ -1,6 +1,6 @@
 """信息获取页（PySide6 版，原「账号获取」）：批量输入链接（账号/作品自动识别）+ 账号采集。
 
-「单个解析」「批量导入」已合并到本页：顶部批量输入框一行一个，
+顶部批量输入框支持直接粘贴，一行一个，
 账号主页链接 → 添加账号；作品链接/分享文案/纯 BV 号 → 解析并存入「已获取」。
 - 功能页：批量输入行 / 账号勾选列表 / 采集模式（全部/选中/按组）/ 条数 /
   会话定时 / 增量模式 / 搜索限流 / 日志
@@ -18,7 +18,7 @@ from urllib.parse import urlparse
 from PySide6.QtCore import QDate, QEvent, QSize, Qt, QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QBoxLayout, QCalendarWidget, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout,
+    QBoxLayout, QCalendarWidget, QCheckBox, QComboBox, QDialog, QFrame, QHBoxLayout,
     QLabel, QLayout, QLineEdit, QListView, QListWidgetItem, QMessageBox, QPushButton, QProgressBar,
     QSizePolicy, QTextEdit, QVBoxLayout, QWidget,
 )
@@ -30,6 +30,7 @@ from gui_qt.common import FlowLayout, _collect, icon_button, post_to_main, refre
 from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
 from gui_qt.row_widgets import ElidedLabel, RowCheckList
+from gui_qt.table_sort import sort_key
 
 
 def _set_button_variant(button, variant="secondary", compact=False):
@@ -366,10 +367,6 @@ class InfoAccountsPage(BasePage):
         self.batch_cancel_btn.setEnabled(False)
         self.batch_cancel_btn.clicked.connect(self._cancel_batch)
         row.addWidget(self.batch_cancel_btn)
-
-        import_btn = self._icon_action("folder", "从文本文件导入链接列表（每行一个）")
-        import_btn.clicked.connect(self._import_file)
-        row.addWidget(import_btn)
         head.addLayout(row)
         return card
 
@@ -389,6 +386,7 @@ class InfoAccountsPage(BasePage):
             head.addWidget(b)
 
         # 账号列表在窗口较矮时收缩，长列表始终只在列表内部滚动。
+        self.acc_accounts = []
         self.acc_list = _AccountCheckList()
         self.acc_list.setMinimumHeight(32)
         self.acc_list.setMinimumWidth(0)
@@ -548,24 +546,38 @@ class InfoAccountsPage(BasePage):
     # ---------- 账号列表 ----------
     # B站采集类型标签（其他平台无此概念）
     _KIND_TAG = {"video": "作品", "dynamic": "动态", "all": "作品+动态"}
+    _PLATFORM_PRIORITY = {"douyin": 0, "bilibili": 1, "weibo": 2}
+
+    def _checked_account_urls(self):
+        return {account.url for row, account in enumerate(self.acc_accounts)
+                if self.acc_list.item(row).checkState() == Qt.Checked}
 
     def _reload_account_list(self):
         from accounts_manager import load_accounts
         from platforms import URLRecognizer
+
+        def platform_order(row):
+            platform, _ = row
+            if platform in self._PLATFORM_PRIORITY:
+                return 0, self._PLATFORM_PRIORITY[platform]
+            return 1, sort_key(MEDIA_PLATFORM_NAMES.get(platform, platform))
+
+        checked = self._checked_account_urls()
+        # 只排展示行，同平台沿用配置顺序，B站采集类型不参与排序。
+        rows = [(URLRecognizer.recognize(a.url) or "", a) for a in load_accounts() if a.url]
+        rows.sort(key=platform_order)
         self.acc_list.clear()
-        accounts = [a for a in load_accounts() if a.url]  # 过滤分组占位账号（url 为空）
-        self.acc_accounts = accounts
+        self.acc_accounts = [account for _, account in rows]
         if hasattr(self, "acc_count_label"):
-            self.acc_count_label.setText(f"{len(accounts)} 个账号")
-        if not accounts:
+            self.acc_count_label.setText(f"{len(rows)} 个账号")
+        if not rows:
             item = QListWidgetItem("（暂无账号，请在上方添加）")
             item.setFlags(Qt.NoItemFlags)
             self.acc_list.addItem(item)
             self.acc_list._update_grid()
             return
         groups = self._groups()
-        for i, a in enumerate(accounts, 1):
-            plat_key = URLRecognizer.recognize(a.url) or ""
+        for i, (plat_key, a) in enumerate(rows, 1):
             if plat_key == "bilibili":
                 from accounts_manager import infer_kind_from_url
                 kind = getattr(a, "kind", "") or infer_kind_from_url(a.url)
@@ -586,7 +598,7 @@ class InfoAccountsPage(BasePage):
                 f"账号 {i}：{name}\n平台：{plat}\n链接：{a.url}\n"
                 f"分组：{group_text}" + (f"（{','.join(a.group_ids)}）" if a.group_ids else ""))
             item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
-            item.setCheckState(Qt.Unchecked)
+            item.setCheckState(Qt.Checked if a.url in checked else Qt.Unchecked)
             self.acc_list.addItem(item)
         self.acc_list._update_grid()
 
@@ -607,21 +619,6 @@ class InfoAccountsPage(BasePage):
         self.fetch_group.setEnabled(mode == "按组采集")
 
     # ---------- 批量处理（账号添加 / 作品解析） ----------
-
-    def _import_file(self):
-        """从文本文件导入链接列表（每行一个）。"""
-        path, _ = QFileDialog.getOpenFileName(
-            self, "选择链接列表文件", "", "文本文件 (*.txt);;所有文件 (*.*)")
-        if not path:
-            return
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                lines = [ln.strip() for ln in f
-                         if ln.strip() and not ln.strip().startswith("#")]
-        except Exception as e:
-            self.app.toast(f"读取失败: {str(e)[:60]}", "error")
-            return
-        self.batch_text.setPlainText("\n".join(lines))
 
     def open_url(self, url: str):
         """供其他页跳转：填入批量框并立即处理（如 B站综合搜索的视频结果）。"""
@@ -1006,12 +1003,8 @@ class InfoAccountsPage(BasePage):
         if not accounts:
             return [], "暂无账号，请先添加"
         if mode == "选中账号":
-            selected = []
-            for row in range(self.acc_list.count()):
-                item = self.acc_list.item(row)
-                if item.checkState() == Qt.Checked and row < len(self.acc_accounts):
-                    selected.append(self.acc_accounts[row])
-            accounts = selected
+            checked = self._checked_account_urls()
+            accounts = [a for a in accounts if a.url in checked]
         elif mode == "按组采集":
             gv = self.fetch_group.currentText()
             if gv == "无分组":

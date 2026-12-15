@@ -1,5 +1,20 @@
 (function () {
   'use strict';
+  var platformPriority = ['douyin', 'bilibili', 'weibo'];
+  function platformRank(key) {
+    if (!key) return platformPriority.length + 1;
+    var rank = platformPriority.indexOf(key);
+    return rank >= 0 ? rank : platformPriority.length;
+  }
+  function defaultAccountOrder(a, b) {
+    if (a.platform === b.platform) return 0;
+    var rank = platformRank(a.platform) - platformRank(b.platform);
+    if (rank) return rank;
+    var left = (a.platform_name || a.platform).toLowerCase();
+    var right = (b.platform_name || b.platform).toLowerCase();
+    return left < right ? -1 : left > right ? 1 : 0;
+  }
+
   window.renderInfoAccountCollection = function (root, ctx) {
     var h = ctx.h, api = ctx.api, post = ctx.post, s = ctx.state;
     if (!s.selected) s.selected = new Set();
@@ -243,7 +258,9 @@
       function rows() { return accounts.filter(function (r) { return !s.platform || r.platform === s.platform; }); }
       function draw() {
         var columns = [{key:'selected',label:'选择'},{key:'platform_name',label:'平台'},{key:'name',label:'账号'},{key:'url',label:'链接'},{key:'groups',label:'分组'},{key:'note',label:'备注'},{key:'kind',label:'类型'}];
-        var head = h('tr'), tbody = h('tbody'), shown = ctx.sortRows(rows(), columns, s);
+        var head = h('tr'), tbody = h('tbody'), shown = rows();
+        // 表头排序只覆盖默认展示顺序，全选和采集仍使用原始名单。
+        shown = s.order ? ctx.sortRows(shown, columns, s) : shown.sort(defaultAccountOrder);
         columns.forEach(function (c) { var th = h('th', { scope: 'col' });
           if (c.key === 'selected') th.textContent = c.label; else th.appendChild(button(c.label + (s.order === c.key ? (s.asc ? ' ↑' : ' ↓') : ''), function () { ctx.cycleSort(s, c.key); draw(); })); head.appendChild(th); });
         shown.forEach(function (r) { var tr = h('tr'); columns.forEach(function (c) {
