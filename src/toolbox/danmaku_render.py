@@ -812,6 +812,8 @@ def _render(video, danmaku, out, *, start_ms: Optional[int] = None,
               "-protocol_whitelist", "file,pipe,fd",
               "-format_whitelist", "mpegts,flv,mov", "-i", video,
               "-t", "%.3f" % ((end_ms - start_ms) / 1000),
+              # 半帧边界上 -t 可能比 round 多输出一帧，读满计划帧数后管道会阻塞。
+              "-frames:v", str(frames),
               "-vf", "fps=%d,scale=%d:%d:force_original_aspect_ratio=decrease,"
                      "pad=%d:%d:(ow-iw)/2:(oh-ih)/2" % (fps, opt.width, opt.height,
                                                        opt.width, opt.height),
