@@ -286,8 +286,10 @@ class LocalImportClient:
                         body = json.load(response)
                     else:
                         content_type = response.headers.get_content_type()
+                        # 腾讯文档 OpenAPI 官方响应示例为 text/plain（正文仍是 JSON），
+                        # 继续严格校验状态、大小、唯一键与 ret 类型，不放宽正文校验。
                         if (not 200 <= response.status < 300
-                                or not (content_type == "application/json"
+                                or not (content_type in {"application/json", "text/plain", "text/json"}
                                         or content_type.endswith("+json"))):
                             raise error_type("歌单回填接口响应状态或类型异常；未自动重试")
                         raw = response.read(16 * 1024 * 1024 + 1)

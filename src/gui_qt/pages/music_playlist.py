@@ -438,6 +438,11 @@ class MusicPlaylistPage(BasePage):
                     cancel=self._cancel,
                 )
                 plan.source_label = label
+                if plan.playlist_name != name:
+                    post_to_main(
+                        self._log,
+                        f"{plan.platform_name} 歌单名超过平台宽度上限，本次使用："
+                        f"{plan.playlist_name}")
                 plans.append(plan)
             return label, len(sources), plans
 
@@ -645,10 +650,15 @@ class MusicPlaylistPage(BasePage):
             detail += ("\n\n酷狗云歌单需要有效登录状态；"
                        "未登录时该平台会提示登录，不影响其他平台写入。")
         detail += "\n\n写完会把各平台歌单链接回填到腾讯文档「活动歌单_*」三列。"
+        if len({plan.playlist_name for plan in plans}) == 1:
+            name_text = f"歌单名称：{plans[0].playlist_name}"
+        else:
+            name_text = "\n".join(
+                f"歌单名称（{plan.platform_name}）：{plan.playlist_name}" for plan in plans)
         answer = QMessageBox.question(
             self, "确认写入歌单",
-            f"歌单名称：{plans[0].playlist_name}\n\n{detail}\n\n"
-            "写入会在各平台创建同名歌单并逐首添加；确认继续？",
+            f"{name_text}\n\n{detail}\n\n"
+            "写入会在各平台按上述名称创建歌单并逐首添加；确认继续？",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         if answer != QMessageBox.Yes:
             return

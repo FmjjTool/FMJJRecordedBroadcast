@@ -56,6 +56,8 @@ PLATFORM_NAMES = {
 
 PLAYLIST_NAME_PREFIX = "封茗囧菌数据汇总库-"
 MAX_PLAYLIST_NAME_LENGTH = 60
+# 网易云网页接口标题宽度上限：汉字 / 全角符号计 2，ASCII 计 1；超限返回 code 400
+NETEASE_MAX_NAME_WIDTH = 40
 
 
 def default_playlist_name(value: str) -> str:
@@ -74,6 +76,31 @@ def validate_playlist_name(value: str) -> str:
     if len(name) > MAX_PLAYLIST_NAME_LENGTH:
         raise ValueError(f"歌单名称不能超过 {MAX_PLAYLIST_NAME_LENGTH} 个字符")
     return name
+
+
+def playlist_name_width(value: str) -> int:
+    """平台的标题显示宽度：ASCII 计 1，其余（汉字 / 全角符号等）计 2。"""
+    return sum(1 if ord(char) < 128 else 2 for char in str(value or ""))
+
+
+def fit_playlist_name(platform: str, value: str) -> str:
+    """按平台标题上限适配已校验的歌单名；超限仅截短该平台名称并加省略号。"""
+    name = validate_playlist_name(value)
+    if ((platform or "").strip().lower() != "netease"
+            or playlist_name_width(name) <= NETEASE_MAX_NAME_WIDTH):
+        return name
+    suffix = "…"
+    limit = NETEASE_MAX_NAME_WIDTH - playlist_name_width(suffix)
+    chars = []
+    width = 0
+    for char in name:
+        char_width = 1 if ord(char) < 128 else 2
+        if width + char_width > limit:
+            break
+        chars.append(char)
+        width += char_width
+    trimmed = "".join(chars).rstrip()
+    return (trimmed + suffix) if trimmed else name[:1]
 
 
 _LINK_KEYS = {
@@ -589,7 +616,7 @@ def build_plan(platform: str, songs: list[SourceSong], playlist_name: str, *,
                cancel=None) -> PlatformPlan:
     if type(platform) is not str or platform not in SOURCE_SCRAPERS:
         raise ValueError("目标平台无效")
-    playlist_name = validate_playlist_name(playlist_name)
+    playlist_name = fit_playlist_name(platform, playlist_name)
     if (type(songs) is not list or len(songs) > 10000
             or any(not isinstance(source, SourceSong) for source in songs)):
         raise ValueError("来源歌曲数量或类型无效")

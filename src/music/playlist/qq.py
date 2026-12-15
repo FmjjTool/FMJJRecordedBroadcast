@@ -144,6 +144,79 @@ class QQPlaylistWriter(BasePlaylistWriter):
                 platform=self.platform, phase=phase,
             ) from None
 
+    def _ordinary_json(self, client: httpx.Client, method: str, url: str, *,
+                       phase: str, **kwargs) -> dict:
+        """普通制作兼容读取：有界响应与常见压缩（gzip / deflate），失败不重放。
+
+        任何失败都归为 ParseChangedError；写入调用方先只读核对远端歌单，
+        确认未写入后才允许重新发送一次。
+        """
+        try:
+            if (method, url) not in (("POST", MUSICU_URL), ("GET", SONG_DETAIL_URL)):
+                raise ValueError("unexpected target")
+            deadline = time.monotonic() + 30.0
+            with client.stream(method, url, follow_redirects=False, **kwargs) as resp:
+                if resp.status_code in (401, 403):
+                    raise AuthRequiredError("需要登录", platform=self.platform, phase=phase)
+                if resp.status_code == 429:
+                    raise RateLimitedError(
+                        "QQ音乐请求过于频繁，请稍后重新核对",
+                        platform=self.platform, phase=phase,
+                    )
+                if resp.status_code != 200:
+                    raise ValueError("unexpected status")
+                media_type = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+                if media_type not in ("application/json", "text/json", "text/plain"):
+                    raise ValueError("unexpected content type")
+                encoding = (resp.headers.get("content-encoding") or "identity").strip().lower()
+                if encoding not in ("identity", "gzip", "x-gzip", "deflate"):
+                    raise ValueError("unexpected compression")
+                wire = bytearray()
+                for chunk in resp.iter_raw():
+                    if time.monotonic() > deadline or len(wire) + len(chunk) > _MAX_RESPONSE_BYTES:
+                        raise ValueError("response limit")
+                    wire.extend(chunk)
+            if time.monotonic() > deadline:
+                raise ValueError("response deadline")
+            raw = _decode_limited(wire, encoding, _MAX_RESPONSE_BYTES)
+            body = json.loads(raw, parse_constant=_invalid_constant)
+            if not isinstance(body, dict):
+                raise ValueError("invalid response object")
+            return body
+        except (AuthRequiredError, RateLimitedError):
+            raise
+        except (httpx.HTTPError, httpx.StreamError, ValueError, TypeError, RecursionError, zlib.error):
+            raise ParseChangedError(
+                "QQ音乐响应或网络状态无法确认，已停止；请先核对歌单，不会自动重试",
+                platform=self.platform, phase=phase,
+            ) from None
+
+    def _ordinary_receipt(self, body: dict) -> tuple[int, dict, bool]:
+        """解析普通加歌回执，兼容 code / retCode 两种字段。"""
+        if "code" in body:
+            outer = _strict_code(body["code"])
+            if outer != 0:
+                return outer, body, True
+        if "req_0" in body:
+            receipt = body["req_0"]
+        elif "req_1" in body:
+            receipt = body["req_1"]
+        else:
+            raise ValueError("missing operation receipt")
+        if not isinstance(receipt, dict):
+            raise ValueError("invalid receipt")
+        codes = []
+        for container in (receipt, receipt.get("data")):
+            if not isinstance(container, dict):
+                continue
+            for key in ("code", "retCode"):
+                if key in container:
+                    codes.append(_strict_code(container[key]))
+        if not codes:
+            raise ValueError("missing receipt code")
+        code = next((value for value in codes if value != 0), 0)
+        return code, receipt, False
+
     def _operation(self, body: dict, *, phase: str) -> dict:
         try:
             if "code" in body:
@@ -328,7 +401,8 @@ class QQPlaylistWriter(BasePlaylistWriter):
         """Ordinary creation keeps legacy references and receipt variants.
 
         Verified recovery continues to use add_songs. A lost or malformed write
-        receipt is never replayed, even though the former ordinary path did so.
+        receipt is verified against the live playlist before any replay; the
+        former ordinary path replayed blindly, which this path does not do.
         """
         result = AddSongsResult()
         if not songs:
@@ -351,6 +425,10 @@ class QQPlaylistWriter(BasePlaylistWriter):
                     numeric_id, song_type = self._resolve_song_ref_ordinary(client, song)
                 except (AuthRequiredError, RateLimitedError):
                     raise
+                except ParseChangedError:
+                    result.failed.append(
+                        (song.song_name or song.song_id, "QQ音乐歌曲详情暂时无法读取"))
+                    continue
                 except Exception:
                     numeric_id, song_type = 0, 0
                 if not numeric_id:
@@ -360,60 +438,159 @@ class QQPlaylistWriter(BasePlaylistWriter):
                 resolved.append(song)
             if not references:
                 return result
-            payload = {
-                "comm": {
-                    "g_tk": _g_tk(cookie), "uin": uin, "format": "json",
-                    "inCharset": "utf-8", "outCharset": "utf-8", "notice": 0,
-                    "platform": "h5", "needNewCode": 1,
-                },
-                "req_0": {
-                    "module": "music.musicasset.PlaylistDetailWrite",
-                    "method": "AddSonglist",
-                    "param": {"dirId": int(playlist_id), "v_songInfo": references},
-                },
-            }
-            text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-            sign = ("zza" + "".join(random.choice("0123456789abcdef") for _ in range(10))
-                    + hashlib.md5((SIGN_SALT + text).encode()).hexdigest())
-            body = self._checked_json(
-                client, "POST", MUSICU_URL, phase="add", params={"sign": sign},
-                content=text.encode("utf-8"), headers={
-                    "User-Agent": QQ_UA, "Content-Type": "application/json",
-                    "Origin": "https://i.y.qq.com", "Referer": "https://y.qq.com/",
-                },
-            )
-        try:
-            if "code" in body and _strict_code(body["code"]) != 0:
-                self._reject_code(_strict_code(body["code"]), phase="add")
-            if "req_0" in body:
-                receipt = body["req_0"]
-            elif "req_1" in body:
-                receipt = body["req_1"]
-            else:
-                raise ValueError("missing operation receipt")
-            if not isinstance(receipt, dict):
-                raise ValueError("invalid receipt")
-            code = _strict_code(receipt.get("code"))
-            detail = receipt.get("data")
-            if code == 0 and isinstance(detail, dict) and "code" in detail:
-                code = _strict_code(detail["code"])
-                if code != 0:
+
+            pending = list(zip(resolved, references))
+            for attempt in range(2):
+                payload = {
+                    "comm": {
+                        "g_tk": _g_tk(cookie), "uin": uin, "format": "json",
+                        "inCharset": "utf-8", "outCharset": "utf-8", "notice": 0,
+                        "platform": "h5", "needNewCode": 1,
+                    },
+                    "req_0": {
+                        "module": "music.musicasset.PlaylistDetailWrite",
+                        "method": "AddSonglist",
+                        "param": {"dirId": int(playlist_id),
+                                  "v_songInfo": [reference for _, reference in pending]},
+                    },
+                }
+                text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+                sign = ("zza" + "".join(random.choice("0123456789abcdef") for _ in range(10))
+                        + hashlib.md5((SIGN_SALT + text).encode()).hexdigest())
+                body = None
+                try:
+                    body = self._ordinary_json(
+                        client, "POST", MUSICU_URL, phase="add", params={"sign": sign},
+                        content=text.encode("utf-8"), headers={
+                            "User-Agent": QQ_UA, "Content-Type": "application/json",
+                            "Origin": "https://i.y.qq.com", "Referer": "https://y.qq.com/",
+                        },
+                    )
+                except (AuthRequiredError, RateLimitedError):
+                    raise
+                except ParseChangedError:
+                    body = None
+                code = receipt = None
+                outer_reject = False
+                if body is not None:
+                    try:
+                        code, receipt, outer_reject = self._ordinary_receipt(body)
+                    except (ValueError, TypeError):
+                        body = None
+                if body is None:
+                    # 回执不明：先只读核对歌单，已加入按成功计数，绝不能盲目重放
+                    mids = self._ordinary_playlist_mids(
+                        playlist_id, cookie, transport=transport)
+                    if mids is None:
+                        raise ParseChangedError(
+                            "QQ音乐响应异常，且无法核对歌单内容，已停止；请先核对歌单，不会自动重试",
+                            platform=self.platform, phase="add",
+                        )
+                    still_pending = []
+                    for song, reference in pending:
+                        if str(song.song_id or "") in mids:
+                            result.added.append(song.song_id)
+                        else:
+                            still_pending.append((song, reference))
+                    pending = still_pending
+                    if not pending:
+                        break
+                    if attempt == 0:
+                        time.sleep(0.6)
+                        continue
+                    result.failed.extend(
+                        (song.song_name or song.song_id, "QQ音乐暂时异常，歌曲未加入")
+                        for song, _ in pending)
+                    pending = []
+                    break
+                if outer_reject:
                     self._reject_code(code, phase="add")
-        except (ValueError, TypeError):
-            raise ParseChangedError(
-                "QQ音乐添加回执无法核对，已停止；请先核对歌单",
-                platform=self.platform, phase="add",
-            ) from None
-        if code == 0:
-            result.added.extend(song.song_id for song in resolved)
+                if code == 0:
+                    result.added.extend(song.song_id for song, _ in pending)
+                    pending = []
+                    break
+                if code in (1000, 1001, 429):
+                    self._reject_code(code, phase="add")
+                message = _error_message(receipt, "添加歌曲失败")
+                result.failed.extend(
+                    (song.song_name or song.song_id, message)
+                    for song, _ in pending)
+                pending = []
+                break
+        if result.added:
             if progress:
-                progress(len(resolved), len(songs))
+                progress(len(result.added), len(songs))
             return result
-        if code in (1000, 1001, 429):
-            self._reject_code(code, phase="add")
-        message = _error_message(receipt, "添加歌曲失败")
-        result.failed.extend((song.song_name or song.song_id, message) for song in resolved)
         return result
+
+    def _ordinary_playlist_mids(self, playlist_id: str, cookie: dict[str, str], *,
+                                transport: Optional[httpx.BaseTransport] = None) -> set[str] | None:
+        """只读核对歌单当前 MID 集合；读不到完整结果返回 None，不当作空歌单。"""
+        ident = str(playlist_id or "").strip()
+        if not re.fullmatch(r"[1-9][0-9]{0,19}", ident):
+            return None
+        tid = ""
+        for attempt in range(3):
+            try:
+                tid = self._tid_of(ident, cookie, transport=transport)
+            except Exception:
+                tid = ""
+            if tid:
+                break
+            if attempt < 2:
+                time.sleep(0.5)
+        if not tid:
+            return None
+        params = {"type": 1, "json": 1, "utf8": 1, "onlysong": 0,
+                  "disstid": tid, "format": "json", "g_tk": 5381}
+        for attempt in range(3):
+            if attempt:
+                time.sleep(0.5)
+            try:
+                with self._client(cookie, transport) as client:
+                    with client.stream(
+                        "GET", f"{BASE}/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg",
+                        params=params, headers={"Referer": "https://y.qq.com/"},
+                    ) as resp:
+                        if resp.status_code != 200:
+                            continue
+                        media_type = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+                        if media_type not in ("application/json", "text/json", "text/plain"):
+                            continue
+                        encoding = (resp.headers.get("content-encoding") or "identity").strip().lower()
+                        if encoding not in ("identity", "gzip", "x-gzip", "deflate"):
+                            raise ValueError("unexpected compression")
+                        wire = bytearray()
+                        for chunk in resp.iter_raw():
+                            if len(wire) + len(chunk) > _MAX_RESPONSE_BYTES:
+                                raise ValueError("response limit")
+                            wire.extend(chunk)
+                data = json.loads(_decode_limited(wire, encoding, _MAX_RESPONSE_BYTES),
+                                  parse_constant=_invalid_constant)
+                if not isinstance(data, dict):
+                    continue
+                cdlist = data.get("cdlist")
+                if not isinstance(cdlist, list) or not cdlist or not isinstance(cdlist[0], dict):
+                    continue
+                songs = cdlist[0].get("songlist")
+                if not isinstance(songs, list):
+                    continue
+                found = set()
+                for song in songs:
+                    if not isinstance(song, dict):
+                        raise ValueError("invalid song entry")
+                    mid = str(song.get("songmid") or song.get("mid") or "").strip()
+                    if mid:
+                        found.add(mid)
+                    numeric = song.get("songid") or song.get("id")
+                    if type(numeric) is int and numeric > 0:
+                        found.add(str(numeric))
+                    elif isinstance(numeric, str) and numeric.isascii() and numeric.isdigit():
+                        found.add(numeric)
+                return found
+            except (httpx.HTTPError, httpx.StreamError, ValueError, TypeError, RecursionError, zlib.error):
+                continue
+        return None
 
     def _resolve_song_ref_ordinary(self, client: httpx.Client, song: SongInfo) -> tuple[int, int]:
         numeric_id = self._extra_int(song, "id", "songid", "songId")
@@ -432,11 +609,24 @@ class QQPlaylistWriter(BasePlaylistWriter):
             return int(_positive_id(int(mid))), song_type
         if not re.fullmatch(r"[A-Za-z0-9]{1,64}", mid):
             return 0, song_type
-        data = self._checked_json(
-            client, "GET", SONG_DETAIL_URL, phase="resolve",
-            params={"songmid": mid, "format": "json"},
-            headers={"Referer": "https://y.qq.com/"},
-        )
+        data = None
+        for attempt in range(3):
+            try:
+                data = self._ordinary_json(
+                    client, "GET", SONG_DETAIL_URL, phase="resolve",
+                    params={"songmid": mid, "format": "json"},
+                    headers={"Referer": "https://y.qq.com/"},
+                )
+                break
+            except (AuthRequiredError, RateLimitedError):
+                raise
+            except ParseChangedError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.6)
+        if data is None:
+            raise ParseChangedError(
+                "QQ音乐歌曲详情暂时无法读取，已停止本首", platform=self.platform, phase="resolve")
         if "code" in data and _strict_code(data["code"]) != 0:
             self._reject_code(_strict_code(data["code"]), phase="resolve")
         info = data.get("data") or []
@@ -585,48 +775,34 @@ class QQPlaylistWriter(BasePlaylistWriter):
                 "param": {"uin": uin, "sin": 0, "size": 200, "songNumTag": 0},
             },
         }
-        text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-        sign = ("zza" + "".join(random.choice("0123456789abcdef") for _ in range(10))
-                + hashlib.md5((SIGN_SALT + text).encode()).hexdigest())
         headers = {
             "User-Agent": QQ_UA,
             "Content-Type": "application/json",
             "Origin": "https://i.y.qq.com",
             "Referer": "https://y.qq.com/",
         }
-        try:
-            with self._client(cookie, transport) as client:
-                resp = client.post(f"{MUSICU_URL}?sign={sign}",
-                                   content=text.encode("utf-8"), headers=headers)
-            body = response_json(resp, platform=self.platform, phase="url")
-        except (ParseChangedError, RateLimitedError):
-            return ""
+        for attempt in range(3):
+            text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+            sign = ("zza" + "".join(random.choice("0123456789abcdef") for _ in range(10))
+                    + hashlib.md5((SIGN_SALT + text).encode()).hexdigest())
+            try:
+                with self._client(cookie, transport) as client:
+                    resp = client.post(f"{MUSICU_URL}?sign={sign}",
+                                       content=text.encode("utf-8"), headers=headers)
+                body = response_json(resp, platform=self.platform, phase="url")
+                break
+            except (httpx.HTTPError, ParseChangedError, ValueError, TypeError, RecursionError):
+                if attempt == 2:
+                    return ""
+                time.sleep(0.5)
         url = _playlist_url_from_account(_musicu_req(body), ident)
         return url.rsplit("/", 1)[-1] if url else ""
 
     def playlist_song_ids(self, playlist_id: str, cookie: dict[str, str], *,
                           transport: Optional[httpx.BaseTransport] = None) -> set[str]:
         """歌单里已有的歌曲 mid（公开接口，重跑/复用时去重用）。"""
-        tid = self._tid_of(playlist_id, cookie, transport)
-        if not tid:
-            return set()
-        params = {"type": 1, "json": 1, "utf8": 1, "onlysong": 0,
-                  "disstid": tid, "format": "json", "g_tk": 5381}
-        try:
-            with httpx.Client(timeout=12.0, follow_redirects=True,
-                              transport=transport,
-                              headers={"User-Agent": QQ_UA,
-                                       "Referer": "https://y.qq.com/"}) as client:
-                resp = client.get(f"{BASE}/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg",
-                                  params=params)
-            data = resp.json()
-        except Exception:  # noqa: BLE001 - 读不到就当没有重复
-            return set()
-        cdlist = data.get("cdlist") or []
-        first = cdlist[0] if cdlist and isinstance(cdlist[0], dict) else {}
-        return {str(song.get("songmid") or song.get("mid") or "").strip()
-                for song in (first.get("songlist") or [])
-                if song.get("songmid") or song.get("mid")}
+        found = self._ordinary_playlist_mids(playlist_id, cookie, transport=transport)
+        return found if found is not None else set()
 
     def playlist_exists(self, playlist_id: str, cookie: dict[str, str], *,
                         name: str = "",
@@ -759,6 +935,39 @@ def _invalid_constant(_value):
     raise ValueError("invalid JSON constant")
 
 
+def _decode_limited(wire, encoding: str, maximum: int) -> bytes:
+    """有界解压普通回执正文；压缩流与解压结果都不得超过上限。"""
+    raw = bytes(wire)
+    if encoding == "identity":
+        if len(raw) > maximum:
+            raise ValueError("response limit")
+        return raw
+    if encoding in ("gzip", "x-gzip"):
+        wbits = 16 + zlib.MAX_WBITS
+    else:
+        wbits = zlib.MAX_WBITS
+    try:
+        decoded = _inflate_limited(raw, wbits, maximum)
+    except zlib.error:
+        if encoding != "deflate":
+            raise
+        decoded = _inflate_limited(raw, -zlib.MAX_WBITS, maximum)
+    return decoded
+
+
+def _inflate_limited(raw: bytes, wbits: int, maximum: int) -> bytes:
+    decoder = zlib.decompressobj(wbits)
+    out = decoder.decompress(raw, maximum + 1)
+    if len(out) > maximum or decoder.unconsumed_tail:
+        raise ValueError("response limit")
+    tail = decoder.flush(maximum + 1 - len(out))
+    if len(out) + len(tail) > maximum:
+        raise ValueError("response limit")
+    if not decoder.eof or decoder.unused_data:
+        raise ValueError("incomplete compressed response")
+    return out + tail
+
+
 def _playlist_url_from_account(req: dict, dirid: str) -> str:
     """GetPlaylistByUin 回执（已拆到 req_0）→ 歌单页链接（tid 才是网页用的 id）。"""
     try:
@@ -783,19 +992,25 @@ def _playlist_title(tid: str, transport=None) -> str:
         return ""
     params = {"type": 1, "json": 1, "utf8": 1, "onlysong": 0,
               "disstid": tid, "format": "json", "g_tk": 5381}
-    try:
-        with httpx.Client(timeout=10.0, follow_redirects=True,
-                          transport=transport,
-                          headers={"User-Agent": QQ_UA,
-                                   "Referer": "https://y.qq.com/"}) as client:
-            resp = client.get(f"{BASE}/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg",
-                              params=params)
-        data = resp.json()
-        cdlist = data.get("cdlist") or []
-        first = cdlist[0] if cdlist and isinstance(cdlist[0], dict) else {}
-        return str(first.get("dissname") or "").strip()
-    except Exception:  # noqa: BLE001 - 拿不到名字时不影响已解析出的链接
-        return ""
+    for attempt in range(3):
+        try:
+            with httpx.Client(timeout=10.0, follow_redirects=True,
+                              transport=transport,
+                              headers={"User-Agent": QQ_UA,
+                                       "Referer": "https://y.qq.com/"}) as client:
+                resp = client.get(f"{BASE}/qzone/fcg-bin/fcg_ucc_getcdinfo_byids_cp.fcg",
+                                  params=params)
+            data = resp.json()
+            cdlist = data.get("cdlist") or []
+            first = cdlist[0] if cdlist and isinstance(cdlist[0], dict) else {}
+            title = str(first.get("dissname") or "").strip()
+            if title:
+                return title
+        except Exception:  # noqa: BLE001 - 拿不到名字时不影响已解析出的链接
+            pass
+        if attempt < 2:
+            time.sleep(0.5)
+    return ""
 
 
 def _musicu_req(body: dict) -> dict:

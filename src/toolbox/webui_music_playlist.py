@@ -359,6 +359,9 @@ def preview(payload: dict, on_log=None, is_cancelled=None) -> dict:
                     f"（{_STATE_LABELS.get(item.status, item.status)}）"),
             cancel=_CancelFlag(cancel))
         plan.source_label = label
+        if plan.playlist_name != name:
+            log(f"{available[platform]['name']} 歌单名超过平台宽度上限，本次使用："
+                f"{plan.playlist_name}")
         plans.append(plan)
 
     counts = {plan.platform: plan.counts() for plan in plans}
