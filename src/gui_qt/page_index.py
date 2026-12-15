@@ -98,7 +98,8 @@ PAGE_INDEX = {
         "字幕转换", "录播工具箱", module="gui_qt.pages.subtitle", cls="SubtitlePage",
         card_note="字幕与歌词格式转换", preload=True),
     "toolbox_launcher": PageMeta(
-        "继续操作", "录播工具箱", module="gui_qt.pages.launcher", cls="LauncherPage", preload=True),
+        "快捷跳转", "录播工具箱", module="gui_qt.pages.launcher", cls="LauncherPage",
+        aliases="继续操作", preload=True),
     "toolbox_calendar": PageMeta(
         "日历浏览", "录播工具箱", module="gui_qt.pages.calendar", cls="CalendarPage", preload=True),
     "toolbox_migrate": PageMeta(
@@ -208,7 +209,7 @@ NAV_LAYOUT = [
     ("资产管理", ["asset", "netdisk"]),
     ("录播工具箱", [
         "toolbox_organize", "toolbox_editor", "toolbox_rename", "toolbox_audio",
-        "toolbox_subtitle", "toolbox_launcher", "toolbox_calendar", "toolbox_migrate",
+        "toolbox_subtitle", "toolbox_calendar", "toolbox_migrate", "toolbox_launcher",
     ]),
     ("账户追踪", [
         "music_tracker", "tracker", "douyin_index", "weibo_chaohua", "fan_groups",
