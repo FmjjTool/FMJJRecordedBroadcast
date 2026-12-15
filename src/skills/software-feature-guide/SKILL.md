@@ -70,7 +70,7 @@ description: "软件页面功能与使用说明。用于功能介绍、页面说
 | [图片裁切](references/image-crop.md) | `src/gui_qt/pages/image_crop.py` | 四边参考线裁图与批量导出 |
 | [媒体筛选](references/media-sorter.md) | `src/gui_qt/pages/image_sorter.py` | 图片 / 视频分类、重复检测、复检与双图比较 |
 | [批量改名](references/batch-rename.md) | `src/gui_qt/pages/rename_batch.py` | 八类规则批量改名 |
-| [刷题工具](references/quiz.md) | `src/gui_qt/pages/quiz.py` | 本机题库导入、题组、答题与考试、错题复习、历史和成绩导出 |
+| [刷题工具](references/quiz.md) | `src/gui_qt/pages/quiz.py` | 本机题库导入、题目子集、答题与考试、错题复习、历史和成绩导出 |
 | [封面制作](references/cover-maker.md) | `src/gui_qt/pages/cover_maker.py` | 底图 + 三段文字封面、识别本地视频标题日期并批量补封面 |
 | [证书制作](references/certificate-maker.md) | `src/gui_qt/pages/certificate_maker.py` | 协议录入、选项复核、自动水印、历史回填、两页认证证书与记录批量加密导出 |
 | [抖音弹幕姬](references/danmaku.md) / [B站弹幕姬](references/danmaku.md) | `src/gui_qt/pages/douyin_danmaku.py`、`src/gui_qt/pages/bili_danmaku.py` | 从「直播录制」打开独立窗口 `src/gui_qt/danmaku_window.py`，在「抖音弹幕」「B站弹幕」页签采集或回放 |

@@ -124,11 +124,11 @@ def save_edition(bank, previous, data, name=''):
         if not db.execute('UPDATE banks SET edition=? WHERE id=? AND edition IS ? AND archived=0',
                           (edition, bank, previous)).rowcount:
             raise StoreError(_CONFLICT)
-        return bank
+        return bank, edition
 
 
 def change_bank(bank, field, value):
-    if field not in ('name', 'favorite', 'archived', 'category'):
+    if field not in ('name', 'favorite', 'archived', 'category', 'recent'):
         raise StoreError('不支持此项修改')
     with connection(True) as db:
         if not db.execute(f'UPDATE banks SET {field}=? WHERE id=?', (value, bank)).rowcount:
@@ -188,17 +188,31 @@ def read_session(sid):
         return dict(row)
 
 
-def history(bank, start, end, pending, offset, limit):
-    query = (' FROM sessions s JOIN banks b ON s.bank=b.id WHERE b.archived=0 '
-             'AND s.started>=? AND s.started<?')
-    params = [start, end]
-    if bank is not None:
-        query += ' AND s.bank=?'
-        params.append(bank)
-    if pending:
-        query += ' AND s.finished=0'
+def records(bank=None):
+    # 历史列表只读取摘要和定位字段，题目快照在恢复时才读取。
     with connection() as db:
-        total = db.execute('SELECT COUNT(*)' + query, params).fetchone()[0]
-        rows = db.execute('SELECT s.id,b.name,s.started,s.mode,s.finished,s.summary,s.deadline' + query +
-                          ' ORDER BY s.updated DESC,s.id DESC LIMIT ? OFFSET ?', (*params, limit, offset))
-        return [dict(row) for row in rows], total
+        rows = db.execute("""
+            SELECT s.id,b.name,s.bank,s.mode,s.started,s.updated,s.finished,s.summary,s.revision,
+                   json_array_length(s.data,'$.order') AS total,
+                   json_extract(s.data,'$.index') AS position,
+                   json_extract(s.data,'$.status') AS status,
+                   json_extract(s.data,'$.subset_id') AS subset_id,
+                   json_extract(s.data,'$.subset_name') AS subset_name,
+                   CASE WHEN s.summary IS NULL OR s.summary='null' THEN
+                     (SELECT count(*) FROM json_each(s.data,'$.answers')) END AS answered
+            FROM sessions s JOIN banks b ON b.id=s.bank
+            WHERE b.archived=0 AND (? IS NULL OR s.bank=?)
+            ORDER BY s.updated DESC, s.id DESC
+        """, (bank, bank))
+        return [dict(row) for row in rows]
+
+
+def delete_record(sid, revision):
+    with connection(True) as db:
+        if not db.execute('DELETE FROM sessions WHERE id=? AND revision=?', (sid, revision)).rowcount:
+            raise StoreError(_CONFLICT)
+
+
+def regroup(old, new):
+    with connection(True) as db:
+        return db.execute('UPDATE banks SET category=? WHERE category=? AND archived=0', (new, old)).rowcount
