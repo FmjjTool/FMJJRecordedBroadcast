@@ -358,6 +358,7 @@ class PlatformPane(QWidget):
         split = QSplitter(Qt.Orientation.Vertical)
         self.model = AnchorModel(self.manager, self)
         self.table = QTableView()
+        self.table.setObjectName("liveRecordAnchorTable")
         self.table.setModel(self.model)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -386,6 +387,11 @@ class PlatformPane(QWidget):
         self.table.customContextMenuRequested.connect(self._on_menu)
         self.table.doubleClicked.connect(self._on_double)
         # 勾选由原生 delegate 经 CheckStateRole 处理，clicked 中再次反转会抵消点击。
+        # Fusion 把带勾选指示器的焦点单元格框画在文本区，呈现为一块半透明色块；
+        # 按主题规范把焦点态统一成整格 1px 高亮边框，不改勾选绘制与命中。
+        self.table.setStyleSheet(
+            "QTableView#liveRecordAnchorTable::item:focus {"
+            " border: 1px solid palette(highlight); }")
 
         logbox = QWidget()
         lv = QVBoxLayout(logbox)
