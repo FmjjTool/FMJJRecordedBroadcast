@@ -30,6 +30,8 @@ _MAX_NAME_CHARS = 200
 _TIMEOUT = (10, 20)
 _RETRIES = 3
 _ALLOWED_ARTIST_HOSTS = frozenset({"music.163.com", "y.music.163.com"})
+_KNOWN_ARTIST_NAMES = {"封茗囧菌": "12172529"}
+DEFAULT_ARTIST_NAME = "封茗囧菌"
 _SCHEMA_VERSION = 1
 
 
@@ -43,7 +45,7 @@ class FansGroupError(Exception):
 
 
 def _invalid_input() -> FansGroupError:
-    return FansGroupError("invalid_input", "请输入正确的网易云歌手 ID 或歌手主页链接")
+    return FansGroupError("invalid_input", "请输入网易云歌手 ID、歌手主页链接或歌手名「封茗囧菌」")
 
 
 def _parse_artist_digits(value: str) -> str:
@@ -63,6 +65,8 @@ def parse_artist_id(text) -> str:
         raise _invalid_input()
     if _ARTIST_ID.fullmatch(value):
         return _parse_artist_digits(value)
+    if value in _KNOWN_ARTIST_NAMES:
+        return _KNOWN_ARTIST_NAMES[value]
     try:
         parts = urlsplit(value)
         port = parts.port

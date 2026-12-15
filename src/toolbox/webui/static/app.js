@@ -931,7 +931,8 @@
     function fansCard() {
       var card = h('div', { class: 'card', style: 'margin-bottom:12px' });
       var input = h('input', {
-        class: 'input grow', placeholder: '歌手 ID 或主页链接，例如 12172529'
+        class: 'input grow', placeholder: '歌手 ID、歌手名或主页链接，默认封茗囧菌',
+        value: '封茗囧菌'
       });
       var btn = h('button', { class: 'btn primary', type: 'button' }, '抓取统计');
       var jobHost = h('div');
@@ -1010,7 +1011,7 @@
       });
       card.appendChild(h('div', { class: 'toolbar' }, input, btn));
       card.appendChild(h('div', { class: 'muted small', style: 'margin-top:8px' },
-        '输入网易云歌手 ID 或主页链接，读取乐迷团今日听歌人数、今日发布笔记人数与成员统计；'
+        '输入网易云歌手 ID、歌手名或主页链接（默认填入封茗囧菌），读取乐迷团今日听歌人数、今日发布笔记人数与成员统计；'
         + '今日两项需登录网易云，未登录时可能为 0。定时快照在「任务」页设置。'));
       card.appendChild(jobHost);
       card.appendChild(listHost);

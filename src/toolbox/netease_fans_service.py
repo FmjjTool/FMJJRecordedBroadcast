@@ -9,6 +9,7 @@ from __future__ import annotations
 
 LOGIN_HINT = "未登录网易云时，今日听歌人数与今日发布笔记人数可能为 0；请先登录网易云后再抓取。"
 LOGIN_EXPIRED_WARNING = "当前未使用网易云登录，今日听歌人数与今日发布笔记人数可能为 0。"
+DEFAULT_ARTIST = "封茗囧菌"
 
 
 class FansServiceError(ValueError):
