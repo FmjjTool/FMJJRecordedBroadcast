@@ -28,6 +28,8 @@ def tool_icon_name(key):
         return "image"
     if key in ("video_comments", "fan_groups", "weibo_chaohua"):
         return "message"
+    if key == "quiz":
+        return "clipboard"
     if key == "global_settings":
         return "settings"
     if key == "proxy":

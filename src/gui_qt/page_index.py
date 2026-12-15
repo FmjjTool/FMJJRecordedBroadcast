@@ -185,6 +185,10 @@ PAGE_INDEX = {
         "批量改名", "本地工具", module="gui_qt.pages.rename_batch", cls="RenameBatchPage",
         aliases="批量重命名 重命名"),
 
+    "quiz": PageMeta(
+        "刷题工具", "本地工具", module="gui_qt.pages.quiz", cls="QuizPage",
+        aliases="智能刷题 题库 练习 考试 错题本 背题"),
+
     # ---- 全局 ----
     "tasks": PageMeta(
         "定时任务", "全局", module="gui_qt.pages.tasks", cls="TasksPage",
@@ -224,7 +228,7 @@ NAV_LAYOUT = [
     ("直播录制", ["live_record"]),
     ("本地工具", [
         "localwiki", "livestream_summary", "image_crop", "cover_maker",
-        "certificate_maker", "image_sorter", "rename_batch",
+        "certificate_maker", "image_sorter", "rename_batch", "quiz",
     ]),
     ("网络", ["proxy"]),
     ("全局", ["tasks", "global_settings", "performance"]),

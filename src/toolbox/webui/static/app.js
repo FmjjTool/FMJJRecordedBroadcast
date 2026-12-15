@@ -93,6 +93,10 @@
       });
     } },
     certificate_maker: { title: '证书制作', load: renderCertificates },
+    quiz: { title: '刷题工具', load: function (host) {
+      renderDesktopOnly(host, '刷题工具',
+        '请在桌面端的「本地工具 → 刷题工具」导入题库、练习或查看错题。网页版暂不支持读写本机练习记录。');
+    } },
     proxy: { title: '网络代理', load: function (host) {
       renderDesktopOnly(host, '网络代理',
         '网络代理需要在本机启动代理内核进程，Web 端不提供启停，请在桌面端或系统代理中设置。');
