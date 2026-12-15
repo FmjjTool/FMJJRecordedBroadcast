@@ -613,7 +613,7 @@ def current_palette():
 
 _applied_qss = None
 
-from PySide6.QtWidgets import QProxyStyle, QStyle  # noqa: E402  (仅在勾选代理样式需要)
+from PySide6.QtWidgets import QAbstractItemView, QProxyStyle, QStyle  # noqa: E402  (仅在勾选代理样式需要)
 
 
 class _CheckProxyStyle(QProxyStyle):
@@ -628,6 +628,12 @@ class _CheckProxyStyle(QProxyStyle):
         if element in (QStyle.PE_IndicatorCheckBox,
                        QStyle.PE_IndicatorItemViewItemCheck):
             self._draw_check(option, painter)
+            return
+        if element == QStyle.PE_FrameFocusRect and (
+                isinstance(widget, QAbstractItemView)
+                or bool(option.state & QStyle.StateFlag.State_Item)):
+            # 基础样式会在带勾选指示器的焦点单元格右半区（或整格）叠一块
+            # 半透明渐变焦点框；列表/表格/树统一不画，焦点由选中态和主题表达。
             return
         super().drawPrimitive(element, option, painter, widget)
 
