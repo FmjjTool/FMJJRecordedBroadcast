@@ -839,10 +839,20 @@ def _render(video, danmaku, out, *, start_ms: Optional[int] = None,
     overlay = _Overlay(lay, opt)
     block_cache: dict[int, _ChatBlock] = {}
     sessions, rank = {}, {}
-    for p in before:
+    tl = mapping["timeline"] or {}
+    capture_start = tl.get("danmaku_start_ms")
+    opening_cache = (tl.get("platform") == "douyin"
+                     and type(capture_start) is int and capture_start > 0
+                     and capture_start <= mapping["base_wall"])
+    # 仅新同步录制明确标记的预接入消息可填片头。旧包、其他平台和后续分片沿旧行为。
+    for i, p in enumerate(before):
         e = p["event"]
         if e["kind"] == "gift":
             _gift_ledger_add(sessions, rank, e, e["ts"] / 1000)
+        if (opening_cache and start_ms == 0 and capture_start <= e["ts"]
+                and e["ts"] < mapping["base_wall"]):
+            _cache_block(block_cache, i - len(before), e["nick"], e["body"],
+                         e["kind"] == "gift", lay)
     avatars = _rank_avatars(events, lay, check)
 
     fps = max(1, int(opt.fps))
@@ -1116,8 +1126,8 @@ def _job_digest(video: Path, danmaku: Path, opt: RenderOptions, total_ms: int,
                 segment_ms: int) -> str:
     """任务签名：视频、弹幕、渲染参数或分片方案任一变化都会换新缓存目录，不混用旧分片。"""
     signature = {
-        # 旧分片可能缺失在线人数和榜单头像，不能与新渲染混用。
-        "version": 2, "video": _file_stamp(video), "danmaku": _file_stamp(danmaku),
+        # 旧分片可能缺失预接入聊天、在线人数和榜单头像，不能与新渲染混用。
+        "version": 3, "video": _file_stamp(video), "danmaku": _file_stamp(danmaku),
         **_options_dict(opt),
         "total_ms": total_ms, "segment_seconds": segment_ms,
     }

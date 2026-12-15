@@ -156,11 +156,13 @@ class TimelineRecorder:
         self.data["files"].append(item)
         return item
 
-    def add_anchor(self, file_path, wall_ms, pts_ms=0):
+    def add_anchor(self, file_path, wall_ms, pts_ms=0, *, persist=True):
+        """默认立即保存。持有弹幕文件时可暂记分段，释放目录后由录制器调用 save。"""
         entry = self._entry(file_path)
         entry["anchors"].append({"pts_ms": int(pts_ms), "wall_ms": int(wall_ms)})
         entry["anchors"].sort(key=lambda a: a["pts_ms"])
-        self.save()
+        if persist:
+            self.save()
 
     def save(self):
         try:

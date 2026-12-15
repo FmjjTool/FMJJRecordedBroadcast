@@ -2182,6 +2182,10 @@ class DouyinLiveFetcher:
                         self._emit(self.on_status, "error", "验证超时，请稍后重试")
                         browser.close()
                         return
+                    # stop() 也会唤醒验证码等待；取消绝不等于用户完成验证。
+                    if self._stop.is_set():
+                        browser.close()
+                        return
                     # 用户点了继续：保存 cookie 状态（下次免验证），继续连接
                     try:
                         ctx.storage_state(path=str(ls))

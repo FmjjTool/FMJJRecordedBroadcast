@@ -21,10 +21,16 @@ import os
 import re
 import threading
 import time
+from collections import deque
 from xml.sax.saxutils import escape
 from .avatar_cache import recordable_url
 from .recording_sidecar_output import SidecarFile, SidecarJsonl
 from .recording_cover_storage import _valid_component
+
+
+# 每个正在取流的房间独立限额。只暂存已校验的业务消息，不保存原始协议包。
+_MAX_PENDING_MESSAGES = 4096
+_MAX_PENDING_BYTES = 8 * 1024 * 1024
 
 
 def _checked_message(name, text, metadata):
@@ -221,6 +227,9 @@ class DanmakuRecorder:
         self._count = 0
         self._received_push = False
         self._start_ms = int(time.time() * 1000)
+        self._pending = None
+        self._pending_bytes = 0
+        self._overflow_reported = False
 
     # ---------- 生命周期 ----------
     def _log(self, text, level="info"):
@@ -229,25 +238,34 @@ class DanmakuRecorder:
         except Exception:
             pass
 
-    def start(self):
-        with self._lock:
-            if self._started or self._stopped:
-                return False
-            self._started = True
+    @property
+    def start_ms(self):
+        return self._start_ms
+
+    def _open_output(self):
+        if not self.save:
+            return
+        if not isinstance(self.base, str) or not _valid_component(self.base + ".xml"):
+            raise ValueError
+        self.path = os.path.join(self.out_dir, self.base + "_弹幕.jsonl")
+        self._journal = SidecarJsonl(self.path)
+        if self.platform == "bili":
+            self._f = SidecarFile(os.path.join(self.out_dir, self.base + ".xml")).open()
+            prefix = b'<?xml version="1.0" encoding="UTF-8"?><i>'
+            self._f.write(prefix + b"</i>")
+            self._xml_end = len(prefix)
+
+    def start(self, *, buffered=False):
+        """抖音同步录制可先接入，视频启动成功后再绑定文件和转发回调。"""
         try:
             with self._lock:
-                if self._stopped:
+                if self._started or self._stopped or (buffered and self.platform != "douyin"):
                     return False
-                if self.save:
-                    if not isinstance(self.base, str) or not _valid_component(self.base + ".xml"):
-                        raise ValueError
-                    self.path = os.path.join(self.out_dir, self.base + "_弹幕.jsonl")
-                    self._journal = SidecarJsonl(self.path)
-                    if self.platform == "bili":
-                        self._f = SidecarFile(os.path.join(self.out_dir, self.base + ".xml")).open()
-                        prefix = b'<?xml version="1.0" encoding="UTF-8"?><i>'
-                        self._f.write(prefix + b"</i>")
-                        self._xml_end = len(prefix)
+                self._started = True
+                if buffered:
+                    self._pending = deque()
+                else:
+                    self._open_output()
                 self._start_ms = int(time.time() * 1000)
         except Exception:  # noqa: BLE001
             self._write_failed = True
@@ -273,10 +291,38 @@ class DanmakuRecorder:
                     return False
                 self._fetcher = fetcher
                 fetcher.start()
-                self._log("弹幕接入已开启%s" % (("：" + os.path.basename(self.path)) if self.path else "（实时渲染）"), "ok")
+                if not buffered:
+                    self._log_started()
             return True
         except Exception:  # noqa: BLE001
             self._log("弹幕连接失败（不影响视频录制）", "warn")
+            self.stop()
+            return False
+
+    def _log_started(self):
+        target = "：" + os.path.basename(self.path) if self.path else "（实时渲染）"
+        self._log("弹幕接入已开启" + target, "ok")
+
+    def bind_output(self, out_dir, base_name, *, save):
+        """沿用原连接。回放缓存与写入新消息共用一把锁，避免交接时漏写或乱序。"""
+        try:
+            with self._lock:
+                if self._stopped or self._pending is None:
+                    return False
+                self.out_dir, self.base, self.save = out_dir, base_name, save
+                self._open_output()
+                while self._pending:
+                    data = self._pending.popleft()
+                    self._pending_bytes -= len(data)
+                    self._deliver(*json.loads(data))
+                self._pending = None
+                if self._stopped:
+                    return False
+                self._log_started()
+                return True
+        except Exception:
+            self._write_failed = True
+            self._log("弹幕文件创建失败（不影响视频录制）", "warn")
             self.stop()
             return False
 
@@ -285,6 +331,8 @@ class DanmakuRecorder:
             if self._stopped:
                 return self._count
             self._stopped = True
+            self._pending = None
+            self._pending_bytes = 0
             fetcher, self._fetcher = self._fetcher, None
             journal, self._journal = self._journal, None
             xml, self._f = self._f, None
@@ -351,7 +399,6 @@ class DanmakuRecorder:
             return
         try:
             rec, m = make_danmaku_record(name, text, m)
-            ts = rec["timestamp"]
         except Exception:
             with self._lock:
                 if not self._stopped and not self._invalid_reported:
@@ -361,33 +408,51 @@ class DanmakuRecorder:
         with self._lock:
             if self._stopped:
                 return
-            try:
-                line = None
-                if self._f and name in ("弹幕", "表情弹幕"):
-                    rel = max(0.0, (int(ts) - self._start_ms) / 1000.0)
-                    rowid = str(abs(hash((ts, m.get("nickname") or "", m.get("content") or ""))) % 10**12)
-                    body = _xml_text(m.get("content") or text or "")
-                    line = ('<d p="%.3f,1,25,16777215,%d,0,0,%s">%s</d>'
-                            % (rel, int(ts), rowid, body))
-                if self._journal and not self._write_failed:
-                    self._journal.write(rec)
-                if line is not None and not self._write_failed:
-                    encoded = line.encode("utf-8")
-                    self._f.write_tail(self._xml_end, encoded + b"</i>")
-                    self._xml_end += len(encoded)
-                if not self._write_failed:
-                    self._count += 1
-                    if rec["method"] != "RoomSnapshot":
-                        self._received_push = True
-            except Exception:
-                self._write_failed = True
-                journal, self._journal = self._journal, None
-                xml, self._f = self._f, None
-                self._close_files(journal, xml)
-                self._log("弹幕写入失败（不影响视频录制）", "warn")
+            if self._pending is not None:
+                # 按实际编码字节计费，避免深层对象常驻。满时保留最接近视频首帧的消息。
+                data = json.dumps([name, text, m, rec], ensure_ascii=False,
+                                  allow_nan=False, separators=(",", ":")).encode("utf-8")
+                self._pending.append(data)
+                self._pending_bytes += len(data)
+                while (len(self._pending) > _MAX_PENDING_MESSAGES
+                       or self._pending_bytes > _MAX_PENDING_BYTES):
+                    self._pending_bytes -= len(self._pending.popleft())
+                    if not self._overflow_reported:
+                        self._overflow_reported = True
+                        self._log("弹幕启动缓存已满，仅保留最近的消息", "warn")
                 return
-            if self.on_message:
-                try:
-                    self.on_message(name, text, m)
-                except Exception:
-                    pass
+            self._deliver(name, text, m, rec)
+
+    def _deliver(self, name, text, m, rec):
+        """调用方持有写入锁。始终使用接收时的时间，不能用缓存刷出时间。"""
+        ts = rec["timestamp"]
+        try:
+            line = None
+            if self._f and name in ("弹幕", "表情弹幕"):
+                rel = max(0.0, (int(ts) - self._start_ms) / 1000.0)
+                rowid = str(abs(hash((ts, m.get("nickname") or "", m.get("content") or ""))) % 10**12)
+                body = _xml_text(m.get("content") or text or "")
+                line = ('<d p="%.3f,1,25,16777215,%d,0,0,%s">%s</d>'
+                        % (rel, int(ts), rowid, body))
+            if self._journal and not self._write_failed:
+                self._journal.write(rec)
+            if line is not None and not self._write_failed:
+                encoded = line.encode("utf-8")
+                self._f.write_tail(self._xml_end, encoded + b"</i>")
+                self._xml_end += len(encoded)
+            if not self._write_failed:
+                self._count += 1
+                if rec["method"] != "RoomSnapshot":
+                    self._received_push = True
+        except Exception:
+            self._write_failed = True
+            journal, self._journal = self._journal, None
+            xml, self._f = self._f, None
+            self._close_files(journal, xml)
+            self._log("弹幕写入失败（不影响视频录制）", "warn")
+            return
+        if self.on_message:
+            try:
+                self.on_message(name, text, m)
+            except Exception:
+                pass

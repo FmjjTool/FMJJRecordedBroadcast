@@ -1120,6 +1120,51 @@ DEFAULT_SETTINGS = {
 RESOLVE_MIN_INTERVAL = 60
 
 
+class _DouyinMediaStart:
+    """协调视频启动和首帧两个信号。媒体线程不取调度锁，停止时可以安全等待它。"""
+
+    def __init__(self, timeline, recorder, outdir, base, save):
+        self.timeline = timeline
+        self.recorder = recorder
+        self.outdir, self.base, self.save = outdir, base, save
+        self._lock = threading.Lock()
+        self._started = self._anchored = self._closed = self._deferred = False
+
+    def video_started(self):
+        with self._lock:
+            self._started = True
+            ready = self._anchored and not self._closed
+        if ready:
+            return self._bind()
+        return True
+
+    def on_media(self, wall_ms, file_path=None, pts_ms=0):
+        with self._lock:
+            if self._closed:
+                return
+            # 目录被 JSONL 持柄固定时，Windows 无法原子替换时间轴。先发布首帧，
+            # 后续分段仍按实时时钟记锚点，等弹幕文件关闭再统一发布。
+            defer = self._anchored and self.save
+            self.timeline.add_anchor(file_path or self.timeline.video_path, wall_ms,
+                                     pts_ms, persist=not defer)
+            self._deferred |= defer
+            if self._anchored:
+                return
+            self._anchored = True
+            ready = self._started
+        if ready:
+            self._bind()
+
+    def _bind(self):
+        return self.recorder.bind_output(self.outdir, self.base, save=self.save)
+
+    def finish(self):
+        with self._lock:
+            self._closed = True
+            if self._deferred:
+                self.timeline.save()
+
+
 class RecordManager:
     """一个平台的录制调度器：检测开播 → 自动开录 → 断流重连 → 关播停止。
 
@@ -1138,7 +1183,7 @@ class RecordManager:
         self._on_danmaku = on_danmaku or (lambda key, name, text, message: None)
         self._tasks = {}       # key -> StreamDownloader / FfmpegRecorder
         self._task_info = {}   # key -> {"kind": "dl"/"ff", "out": path}
-        self._danmaku = {}     # key -> DanmakuRecorder（录制时同步存弹幕）
+        self._danmaku = {}     # key -> DanmakuRecorder（含抖音取流中的预接入）
         self._retry = {}       # key -> {"count": n, "next": ts}
         self._resume = {}      # key -> {"path": .., "offset_ms": ..}（TS 续录）
         self._timelines = {}   # key -> TimelineRecorder（P1 时间轴锚点）
@@ -1233,7 +1278,8 @@ class RecordManager:
             if (self._closed or a.key in self._stop_failures
                     or not any(item is a for item in self.anchors)):
                 return None
-            a._record_serial = getattr(a, '_record_serial', 0) + 1
+            if not self._preparing_danmaku(a):
+                a._record_serial = getattr(a, '_record_serial', 0) + 1
             a._record_suppressed = False
             a._want_record = True
             return self.record_intent(a)
@@ -1243,6 +1289,12 @@ class RecordManager:
             a._record_serial = getattr(a, '_record_serial', 0) + 1
             if suppress:
                 a._record_suppressed = True
+            if self._preparing_danmaku(a):
+                self._stop_owned(a, None)
+
+    def _preparing_danmaku(self, a):
+        # 只在管理锁内判断。取流前已登记，视频成功后转为同一任务的正式连接。
+        return a.key in self._danmaku and a.key not in self._tasks
 
     def set_monitoring(self, a, enabled):
         with self._lock:
@@ -1281,34 +1333,37 @@ class RecordManager:
             return (a.key in self._tasks or a.key in self._danmaku
                     or a.key in self._stop_failures)
 
-    def _stop_owned(self, a, task):
+    def _stop_owned(self, a, task, *, key=None):
+        key = key or a.key
         # Keep pre-stop references: legacy stop() may clear native fields.
-        if a.key in self._stop_failures:
+        if key in self._stop_failures:
             return False
-        info = self._task_info.get(a.key)
-        rec = self._danmaku.get(a.key)
-        retained = [task, info, self._timelines.get(a.key), rec]
+        info = self._task_info.get(key)
+        rec = self._danmaku.get(key)
+        retained = [task, info, self._timelines.get(key), rec]
         if task is not None:
             retained.extend(getattr(task, name, None) for name in
                             ('_proc', '_out', '_errf', '_thread', '_pump_t', '_w'))
-        self._stop_failures[a.key] = {
+        self._stop_failures[key] = {
             'anchor': a, 'task': task, 'info': info, 'retained': retained,
             'result': 'unknown'}
         try:
             result = True if task is None else task.stop()
-            self._stop_failures[a.key]['stop_result'] = result
+            self._stop_failures[key]['stop_result'] = result
             stopped = result is True
         except Exception as exc:
-            self._stop_failures[a.key]['stop_error_type'] = type(exc).__name__
+            self._stop_failures[key]['stop_error_type'] = type(exc).__name__
             stopped = False
         if stopped:
-            stopped = self._stop_danmaku(a.key) is True
+            stopped = self._stop_danmaku(key) is True
         if not stopped:
             a.recording = True
             a.rec_state = '收尾未确认'
             self.changed()
             return False
-        self._stop_failures.pop(a.key, None)
+        if task is not None and info and info.get("media_start"):
+            info["media_start"].finish()
+        self._stop_failures.pop(key, None)
         return True
 
     def remove_anchor(self, a):
@@ -1353,6 +1408,9 @@ class RecordManager:
             self._monitor_generation += 1
             self._stop.set()
             self.running = False
+            for a in list(self.anchors):
+                if self._preparing_danmaku(a):
+                    self._stop_owned(a, None)
         if was_running:
             self.emit('监控已停止', 'warn')
             self.changed()
@@ -1450,6 +1508,10 @@ class RecordManager:
             if not a.room:
                 self.changed()
                 return
+        # 「立即检测」也可能触发自动开录。先确认开播，不在这里串行等最佳画质取流。
+        if (a.platform == "douyin" and a.monitoring and not a.recording
+                and self._auto_record(a) and self._wants_danmaku()):
+            status_only = True
         info = fetch_status(a.platform, a.room) if status_only else fetch_info(a.platform, a.room, a.quality)
         with self._lock:
             if not self._intent_current(a, intent) or not self._monitor_current(monitor):
@@ -1490,7 +1552,7 @@ class RecordManager:
                 a._force_flv = False      # 新一场直播重新按默认格式来
                 self.record_event(a, "关播", "")
                 self.push(a, "关播", "「%s」已关播" % (a.name or a.room), "notify_offline")
-                if a.recording:
+                if a.recording or self._preparing_danmaku(a):
                     self.stop_record(a, reason="关播", keep_intent=True)
             # 在线人数提醒（阈值全局，逐主播开关）
             if a.live and a.notify_online:
@@ -1531,8 +1593,26 @@ class RecordManager:
                 return False, '录制请求已取消或上次收尾未确认'
             if a.recording:
                 return False, "已在录制中"
-        if check is not None:
-            check()
+            if self._preparing_danmaku(a):
+                return False, "正在启动录制"
+            if check is not None:
+                check()
+            key = a.key
+            early = None
+            if (a.platform == "douyin" and a.room and self._wants_danmaku()
+                    and (not info or info.get("stream"))):
+                early = self._start_danmaku(a, None, None, buffered=True)
+        # 抓取器在自己的线程接收消息。网络取流不持管理锁，停止无需等取流返回。
+        try:
+            return self._start_video(a, info, intent, check, auto, early)
+        finally:
+            with self._lock:
+                # 只回收本次尚未交接的连接，过期请求不得关闭后一次开录。
+                if (early is not None and self._danmaku.get(key) is early
+                        and key not in self._tasks):
+                    self._stop_owned(a, None, key=key)
+
+    def _start_video(self, a, info, intent, check, auto, early):
         info = info or fetch_info(a.platform, a.room, a.quality)
         if check is not None:
             check()
@@ -1580,14 +1660,23 @@ class RecordManager:
                 ts_off = int(rs.get("offset_ms") or 0)
             # P1 时间轴：首帧墙钟 ↔ 视频 PTS 锚点，供弹幕对齐/写时间码使用
             from toolbox import timeline as TL
-            tl = TL.TimelineRecorder(path, platform=a.platform, room=a.room, base=base)
-            self._timelines[a.key] = tl
+            previous = self._timelines.get(a.key) if early is not None and ts_off else None
+            if previous is not None and previous.video_path == os.path.abspath(path):
+                tl = previous  # 同一 TS 续录，沿用首帧及此前的锚点。
+            else:
+                tl = TL.TimelineRecorder(path, platform=a.platform, room=a.room, base=base)
+            sync = None
+            if early is not None and self._wants_danmaku():
+                save = bool(self.settings.get("save_danmaku"))
+                if not ts_off and save:
+                    tl.data["danmaku_start_ms"] = early.start_ms
+                sync = _DouyinMediaStart(tl, early, outdir, base, save)
 
-            def _anchor(wall_ms, file_path=None, pts_ms=0, _tl=tl):
-                try:
-                    _tl.add_anchor(file_path or path, wall_ms, pts_ms)
-                except Exception:
-                    pass
+            def _anchor(wall_ms, file_path=None, pts_ms=0):
+                if sync is not None:
+                    sync.on_media(wall_ms, file_path, pts_ms)
+                else:
+                    tl.add_anchor(file_path or path, wall_ms, pts_ms)
 
             seg_min, seg_mb, stop_min = self._record_params(a)
             headers = {"User-Agent": UA,
@@ -1622,7 +1711,10 @@ class RecordManager:
                 self.emit("「%s」%s" % (a.name or a.room, err), "error")
                 return False, err
             self._tasks[a.key] = task
+            self._timelines[a.key] = tl
             self._task_info[a.key] = {"kind": kind, "out": path}
+            if sync is not None:
+                self._task_info[a.key]["media_start"] = sync
             a.recording = True
             a.rec_state = "录制中"
             a.elapsed = 0
@@ -1634,7 +1726,10 @@ class RecordManager:
                 self._save_cover(info["cover"], outdir, base)
             # 录播姬的「弹幕录制」：和视频同名，B站 XML / 抖音 JSONL
             self._notify_record_state(a, True)
-            if self.settings.get("save_danmaku") or self.settings.get("render_danmaku"):
+            if early is not None:
+                if sync is None or not sync.video_started():
+                    self._stop_danmaku(a.key)
+            elif a.platform != "douyin" and self._wants_danmaku():
                 self._start_danmaku(a, outdir, base)
             text = "「%s」开始录制（%s · %s · %s）" % (
                 a.name or a.room, mode, fmt.upper(),
@@ -1652,21 +1747,27 @@ class RecordManager:
         except Exception:
             pass
 
-    def _start_danmaku(self, a, outdir, base):
+    def _wants_danmaku(self):
+        return self.settings.get("save_danmaku") or self.settings.get("render_danmaku")
+
+    def _start_danmaku(self, a, outdir, base, *, buffered=False):
         if not supports_danmaku(a.platform):
             self.emit("「%s」该平台暂不支持弹幕录制（不影响视频）"
                       % (a.name or a.room), "info")
             return
         try:
             from toolbox.danmaku_recorder import DanmakuRecorder
+            key = a.key
             rec = DanmakuRecorder(a.platform, a.room, outdir, base,
                                   on_log=lambda t, lv="info": self.emit(t, lv),
                                   save=bool(self.settings.get("save_danmaku")),
-                                  on_message=lambda n, t, m: self._on_danmaku(a.key, n, t, m))
-            if rec.start():
-                self._danmaku[a.key] = rec
-        except Exception as e:  # noqa: BLE001
-            self.emit("弹幕录制启动失败（不影响视频）：%s" % e, "warn")
+                                  on_message=lambda n, t, m: self._on_danmaku(key, n, t, m))
+            started = rec.start(buffered=buffered)
+            if started or rec.cleanup_ok is not True:
+                self._danmaku[key] = rec
+                return rec
+        except Exception:  # noqa: BLE001
+            self.emit("弹幕录制启动失败（不影响视频）", "warn")
 
     def _stop_danmaku(self, key):
         rec = self._danmaku.get(key)
@@ -1698,6 +1799,7 @@ class RecordManager:
 
     def stop_record(self, a, reason='', *, keep_intent=False):
         with self._lock:
+            preparing = self._preparing_danmaku(a)
             self.cancel_record_intent(a, suppress=not keep_intent)
             if a.key in self._stop_failures:
                 return False
@@ -1707,7 +1809,7 @@ class RecordManager:
                     a.elapsed = task.elapsed()
                 except Exception:
                     pass
-            if not self._stop_owned(a, task):
+            if not preparing and not self._stop_owned(a, task):
                 return False
             self._tasks.pop(a.key, None)
             self._task_info.pop(a.key, None)
@@ -1725,7 +1827,7 @@ class RecordManager:
             self.record_event(a, '停止录制', reason or '')
             self.push(a, '停止录制', text, 'notify_rec_stop')
         self.changed()
-        return task is not None
+        return task is not None or preparing
 
     def stop_all(self):
         with self._lock:
