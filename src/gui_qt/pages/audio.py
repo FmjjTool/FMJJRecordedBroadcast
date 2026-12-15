@@ -4,7 +4,7 @@
 - 目录栏：工作目录 + 日期文件夹计数（随全局工作目录变化）
 - 扫描视频/音频 → 复选框文件列表（默认勾选当天 = 北京 UTC+8，按 mtime 判断）
 - 全选 / 全不选 / 仅当天；开始按钮随勾选数联动
-- 开始提取（后台线程，可停止）/ 停止；进度条 + 日志
+- 开始提取 / 停止共用一个按钮，后台线程执行，进度条 + 日志
 - 音频文件不需要再提取：直接作为转字幕输入（勾选「提取后自动转字幕」即可）
 - 回车快捷：第一次回车=扫描，第二次回车=开始提取
 - 删除日期内音频：弹复选框对话框（默认全选、全选/全不选/取消），后台移入回收站
@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from toolbox.asr_engine import (
-    ASR_ENGINES, ENGINE_LABELS, ENGINE_LOCAL, ENGINE_WHISPER_API, LOCAL_MODELS,
+    ASR_ENGINES, ENGINE_LABELS, ENGINE_LOCAL, ENGINE_WHISPER_API,
     AsrCancelled, local_model_ready, local_program_ready, transcribe_audio,
     validate_engine, write_subtitles,
 )
@@ -36,8 +36,8 @@ from toolbox.config_manager import load_convert_config, save_convert_config
 from toolbox.utils import format_size, is_audio_file, is_media_file
 
 from gui_qt import theme
-from gui_qt.asr_settings_dialog import AsrSettingsDialog
-from gui_qt.common import FlowLayout, post_to_main, run_bg, start_page_thread
+from gui_qt.asr_settings_dialog import AsrSettingsDialog, configured_local_model
+from gui_qt.common import FlowLayout, post_to_main, run_bg
 from gui_qt.gui_text import strip_emoji
 from gui_qt.pages.base import BasePage
 from gui_qt.row_widgets import RowCheckList
@@ -79,14 +79,10 @@ class AudioPage(BasePage):
         controls.addWidget(self.scan_btn)
         self.start_btn = QPushButton("开始提取")
         self.start_btn.setProperty("variant", "primary")
-        self.start_btn.clicked.connect(self._start)
+        self.start_btn.setMinimumSize(self.start_btn.sizeHint())  # 切换为「停止」时保持原位
+        self.start_btn.clicked.connect(self._toggle_extraction)
         self.start_btn.setEnabled(False)
         controls.addWidget(self.start_btn)
-        self.stop_btn = QPushButton("停止")
-        self.stop_btn.setProperty("variant", "danger")
-        self.stop_btn.clicked.connect(self._stop)
-        self.stop_btn.setEnabled(False)
-        controls.addWidget(self.stop_btn)
 
         def add_group(left, right):
             group = QWidget()
@@ -126,13 +122,6 @@ class AudioPage(BasePage):
         self.audio_mode_combo.setToolTip("多音轨录制（如游戏+麦克风）可选「全部音轨」分别提取")
         self.audio_mode_combo.currentIndexChanged.connect(self._on_asr_changed)
         option_group("提取内容:", self.audio_mode_combo)
-        self.local_model_combo = QComboBox()
-        for key, label, _size in LOCAL_MODELS:
-            self.local_model_combo.addItem(label.split("（")[0], key)
-        idx = self.local_model_combo.findData(cfg.get("asr_local_model", "base"))
-        self.local_model_combo.setCurrentIndex(idx if idx >= 0 else 1)
-        self.local_model_combo.currentIndexChanged.connect(self._on_asr_changed)
-        option_group("本地模型:", self.local_model_combo)
         run_card.content_layout.addLayout(controls)
 
         # 五个字幕选项另起一行，日期清理紧随其后。
@@ -208,6 +197,8 @@ class AudioPage(BasePage):
     # ==================== 回车快捷 ====================
 
     def on_return_press(self):
+        if self._batch_active:
+            return
         if self._enter_stage == 0:
             self._enter_stage = 1
             self._scan()
@@ -360,15 +351,14 @@ class AudioPage(BasePage):
     # ==================== 字幕设置 ====================
 
     def on_show(self):
-        """切回本页：模型可能在设置弹窗里刚下载完，刷新状态。"""
+        """切回本页时刷新本地组件和识别配置状态。"""
         self._refresh_asr_state()
 
     def _on_asr_changed(self, *_args):
-        """开关/引擎/模型变化：立即持久化并刷新状态提示。"""
+        """保存本页的字幕选项与提取内容，刷新识别状态。"""
         cfg = load_convert_config()
         cfg["asr_enabled"] = self.asr_check.isChecked()
         cfg["asr_engine"] = self.engine_combo.currentData() or "bijian"
-        cfg["asr_local_model"] = self.local_model_combo.currentData() or "base"
         cfg["asr_skip_existing"] = self.skip_sub_check.isChecked()
         cfg["asr_output_txt"] = self.output_txt_check.isChecked()
         cfg["asr_delete_audio"] = self.delete_audio_check.isChecked()
@@ -378,8 +368,6 @@ class AudioPage(BasePage):
 
     def _refresh_asr_state(self):
         engine = self.engine_combo.currentData()
-        model = self.local_model_combo.currentData()
-        self.local_model_combo.setEnabled(engine == ENGINE_LOCAL)
         enabled = self.asr_check.isChecked()
         self.auto_summary_check.setEnabled(enabled)
         self.skip_sub_check.setEnabled(enabled)
@@ -389,6 +377,7 @@ class AudioPage(BasePage):
         if not enabled:
             text, color = "未启用", "palette(placeholder-text)"
         elif engine == ENGINE_LOCAL:
+            model = configured_local_model(load_convert_config())
             if not local_program_ready():
                 text, color = "本地程序未下载（点 语音设置）", "palette(bright-text)"
             elif not local_model_ready(model):
@@ -402,8 +391,11 @@ class AudioPage(BasePage):
             else:
                 text, color = "未填 API Key（点 语音设置）", "palette(bright-text)"
         else:
-            text, color = "免费在线识别", "palette(link-visited)"
+            self.asr_status.clear()
+            self.asr_status.hide()
+            return
         self.asr_status.setText(text)
+        self.asr_status.show()
         self.asr_status.setStyleSheet(f"font-size: 11px; color: {color};")
 
     def _open_asr_settings(self):
@@ -416,7 +408,7 @@ class AudioPage(BasePage):
         cfg = load_convert_config()
         return {
             "engine": self.engine_combo.currentData() or "bijian",
-            "local_model": self.local_model_combo.currentData() or "base",
+            "local_model": configured_local_model(cfg),
             "language": cfg.get("asr_language", "zh"),
             "chunk_sec": int(float(cfg.get("asr_chunk_minutes", 10)) * 60),
             "concurrency": int(cfg.get("asr_concurrency", 3)),
@@ -492,10 +484,30 @@ class AudioPage(BasePage):
 
     def _refresh_start_btn(self):
         selected = self._selected_videos()
-        self.start_btn.setEnabled(bool(selected) and not self._batch_active)
+        if self._batch_active:
+            text = "停止" if self.running else "停止中"
+            variant, enabled = "danger", self.running
+        else:
+            text, variant, enabled = "开始提取", "primary", bool(selected)
+        self.start_btn.setText(text)
+        self.start_btn.setEnabled(enabled)
+        if self.start_btn.property("variant") != variant:
+            self.start_btn.setProperty("variant", variant)
+            self.start_btn.style().unpolish(self.start_btn)
+            self.start_btn.style().polish(self.start_btn)
+            self.start_btn.update()
+        self.scan_btn.setEnabled(not self._batch_active)
         total = self.file_list.count()
         if total or self.videos:
             self.count_label.setText(f"共 {total} 个文件，已勾选 {len(selected)}")
+
+    def _toggle_extraction(self):
+        if self._batch_active:
+            # 请求停止后仍占用本批次，等工作线程结束再开放下一次提取。
+            self.running = False
+            self._refresh_start_btn()
+        else:
+            self._start()
 
     def _start(self):
         if self._batch_active:
@@ -508,8 +520,8 @@ class AudioPage(BasePage):
         if not asr_enabled and all(is_audio_file(str(p)) for p in to_process):
             self._log("勾选的均为音频文件，未开启「提取后自动转字幕」，没有可执行的提取任务")
             return
-        if asr_enabled:
-            opts = self._asr_options()
+        opts = self._asr_options() if asr_enabled else None
+        if opts:
             problem = validate_engine(opts["engine"], opts["local_model"],
                                       opts["whisper_api"])
             if problem:
@@ -520,21 +532,19 @@ class AudioPage(BasePage):
         self.running = True
         self._to_process = to_process
         self._asr_enabled = asr_enabled
-        self._asr_opts = self._asr_options() if asr_enabled else None
+        self._asr_opts = opts
         self._summary_after_transcription = (
             asr_enabled and self.auto_summary_check.isChecked())
         self._summary_transcripts = []
-        self.start_btn.setEnabled(False)
-        self.stop_btn.setEnabled(True)
-        self.scan_btn.setEnabled(False)
+        self._refresh_start_btn()
         self.progress.setValue(0)
         self.log_text.clear()
         suffix = "（含字幕）" if asr_enabled else ""
         self._log(f"开始提取音频{suffix}（{len(to_process)} 个文件）...", "link")
-        start_page_thread(self, self._extract_thread)
-
-    def _stop(self):
-        self.running = False
+        try:
+            run_bg(self._extract_thread, self._finish, owner=self)
+        except RuntimeError:
+            self._finish(None, "线程启动失败")
 
     def _relocate_source(self, src):
         """扫描后文件被移动/改名时，按文件名在工作目录内找回（同名取最新修改的）。
@@ -675,17 +685,15 @@ class AudioPage(BasePage):
         summary_role = ("danger" if has_failures else
                         "success" if self.running else "warning")
         post_to_main(self._log, summary, summary_role)
-        post_to_main(self._finish)
 
-    def _finish(self):
-        forward_summary = (self.running
+    def _finish(self, _result, error):
+        if error:
+            self._log("提取任务异常结束，请查看运行日志后重试", "danger")
+        forward_summary = (not error and self.running
                            and getattr(self, "_summary_after_transcription", False))
         transcripts = list(getattr(self, "_summary_transcripts", []))
         self.running = False
         self._batch_active = False
-        self.start_btn.setEnabled(True)
-        self.stop_btn.setEnabled(False)
-        self.scan_btn.setEnabled(True)
         self._refresh_start_btn()
         if forward_summary and transcripts:
             self._open_summary(transcripts)

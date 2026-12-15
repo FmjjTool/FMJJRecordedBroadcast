@@ -1,13 +1,13 @@
-"""语音转字幕设置弹窗：Whisper API 配置 + 本地组件状态。
+"""语音转字幕设置弹窗：Whisper API 配置 + 本地模型选择与组件状态。
 
 安装（识别程序 / 模型）统一在「全局设置 → 检测依赖」完成（约定 11），
-本弹窗只维护 API 参数、显示状态：本地组件不提供单独卸载（随软件卸载）。
+本弹窗维护 API 参数和模型选择，显示组件状态。本地组件随软件卸载。
 """
 
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import (
-    QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
+    QComboBox, QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QMessageBox, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout,
 )
 
 from toolbox.asr_engine import (
@@ -22,12 +22,19 @@ from gui_qt import table_sort, theme
 INSTALL_HINT = "「全局设置 → 检测依赖」"
 
 
+def configured_local_model(cfg):
+    """沿用原下拉框的选择范围，旧配置中的未知项回到 Base。"""
+    model = cfg.get("asr_local_model")
+    return next((key for key, _, _ in LOCAL_MODELS if key == model), "base")
+
+
 class AsrSettingsDialog(QDialog):
     """Whisper API 参数 + 本地模型管理。"""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("语音转字幕设置")
+        self.setProperty("handlesPageReturn", True)
         self.resize(640, 560)
 
         cfg = load_convert_config()
@@ -67,7 +74,20 @@ class AsrSettingsDialog(QDialog):
 
         local_title = QLabel("本地识别（离线，faster-whisper）")
         local_title.setStyleSheet("font-weight: bold;")
-        root.addWidget(local_title)
+        local_row = QHBoxLayout()
+        local_row.addWidget(local_title)
+        local_row.addStretch(1)
+        local_row.addWidget(QLabel("本地模型"))
+        self._initial_local_model = configured_local_model(cfg)
+        self.local_model_combo = QComboBox()
+        self.local_model_combo.setAccessibleName("本地模型")
+        self.local_model_combo.setMinimumWidth(120)
+        for key, label, _size in LOCAL_MODELS:
+            self.local_model_combo.addItem(label.split("（")[0], key)
+        self.local_model_combo.setCurrentIndex(
+            self.local_model_combo.findData(self._initial_local_model))
+        local_row.addWidget(self.local_model_combo)
+        root.addLayout(local_row)
 
         self.program_label = QLabel("")
         self.program_label.setWordWrap(True)
@@ -86,19 +106,25 @@ class AsrSettingsDialog(QDialog):
 
         self.hint = QLabel(
             f"安装识别程序与模型请到{INSTALL_HINT}（可选，约 84MB + 模型）；"
-            "本地组件不提供单独卸载，这里只显示状态。长录播建议 Base 或 Small。")
+            "本地组件不提供单独卸载。长录播建议 Base 或 Small。")
         self.hint.setProperty("role", "caption")
         self.hint.setWordWrap(True)
         root.addWidget(self.hint)
 
         # ---------- 底部 ----------
         bottom = QHBoxLayout()
+        self.save_error = QLabel("未能保存本地模型，请检查配置目录权限后重试。")
+        self.save_error.setStyleSheet("color: palette(bright-text);")
+        self.save_error.setWordWrap(True)
+        self.save_error.hide()
+        bottom.addWidget(self.save_error)
         bottom.addStretch(1)
         cancel_btn = QPushButton("关闭")
         cancel_btn.clicked.connect(self.reject)
         bottom.addWidget(cancel_btn)
         ok_btn = QPushButton("保存")
         ok_btn.setProperty("variant", "primary")
+        ok_btn.setDefault(True)
         ok_btn.clicked.connect(self.accept)
         bottom.addWidget(ok_btn)
         root.addLayout(bottom)
@@ -112,8 +138,31 @@ class AsrSettingsDialog(QDialog):
         cfg["asr_whisper_base"] = self.base_edit.text().strip()
         cfg["asr_whisper_key"] = self.key_edit.text().strip()
         cfg["asr_whisper_model"] = self.model_edit.text().strip() or "whisper-1"
+        cfg["asr_local_model"] = self.local_model_combo.currentData() or "base"
         save_convert_config(cfg)
+        # 保存接口不返回写入结果，读回模型选择后再关闭。
+        if load_convert_config().get("asr_local_model") != cfg["asr_local_model"]:
+            self.save_error.show()
+            self.local_model_combo.setFocus()
+            return
         super().accept()
+
+    def reject(self):
+        if self.local_model_combo.currentData() != self._initial_local_model:
+            box = QMessageBox(self)
+            box.setProperty("handlesPageReturn", True)
+            box.setWindowTitle("放弃修改")
+            box.setText("放弃本地模型的修改？")
+            box.setInformativeText("关闭后将继续使用上次保存的语音设置。")
+            cancel = box.addButton("取消", QMessageBox.RejectRole)
+            box.addButton("放弃修改", QMessageBox.DestructiveRole)
+            box.setDefaultButton(cancel)
+            box.setEscapeButton(cancel)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is None or box.buttonRole(clicked) != QMessageBox.DestructiveRole:
+                return
+        super().reject()
 
     # ==================== 状态刷新 ====================
 
