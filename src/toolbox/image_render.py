@@ -563,9 +563,7 @@ def _ticket_blocks(sections, has_cover, check):
             tone = "muted" if (lead and n) or link else "text"
             if primary:
                 size = 44 if index == 2 else 36
-                if row == "待确认" and len(rows) > 1:
-                    tone = "warning"
-                elif index == 2 and row.startswith(("¥", "￥")):
+                if index == 2 and row.startswith(("¥", "￥")):
                     tone = "accent"
             if n and not lead:
                 y += 12

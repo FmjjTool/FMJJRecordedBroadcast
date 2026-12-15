@@ -29,8 +29,7 @@ _BEIJING = timezone(timedelta(hours=8))
 _GUEST_MAX = 10
 _SESSION_MAX = 5
 _TIER_MAX = 8
-_TITLE_YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
-_DATE = re.compile(r"(?<!\d)((?:19|20)\d{2})\s*[./年-]\s*(\d{1,2})\s*[./月-]\s*(\d{1,2})(?!\d)日?")
+_SALE_DATE = re.compile(r"(?<!\d)((?:19|20)\d{2})\s*[./年-]\s*(\d{1,2})\s*[./月-]\s*(\d{1,2})(?!\d)日?")
 _SALE_STATES = {"已结束", "已下架", "已售罄", "售罄", "售票中", "预售中", "未开售", "即将开售",
                 "在售", "可售", "可购", "不可购", "暂停销售", "缺货", "已取消", "延期"}
 
@@ -210,7 +209,7 @@ def _ticket_price(text):
     return f"¥{low} – ¥{high}" if high and high != low else f"¥{low}"
 
 
-def _ticket_date(text):
+def _sale_date(text):
     def iso(match):
         try:
             return date(*map(int, match.groups())).isoformat()
@@ -218,25 +217,24 @@ def _ticket_date(text):
             return match.group()
 
     # 只统一已有日期的写法。结束日没有年份时，不擅自补上年份。
-    text = _DATE.sub(iso, text)
+    text = _SALE_DATE.sub(iso, text)
     text = re.sub(r"(?<=\d)\s*[-~—～]\s*(?=\d{4}-\d\d-\d\d)", " 至 ", text)
     return re.sub(r"(?<=\d{4}-\d\d-\d\d)\s*[-~—～]\s*(\d{1,2})[./月-](\d{1,2})(?!\d)日?",
                   lambda m: f" 至 {m[1]:0>2}-{m[2]:0>2}", text)
 
 
-def _ticket_sessions(f, sessions, show, inconsistent, hide_sale):
-    # 大麦限购列表将 showTime 复制到每场。跳过纯编号与重复日期，保留有意义的场名和票档。
+def _ticket_sessions(f, sessions, show, hide_sale):
+    # 大麦限购列表将 showTime 复制到每场。仅按原文去重，不解析场次日期。
     groups, prices = [], []
-    partial = False
+    partial = has_caption = False
     for session in f.sequence(sessions):
-        name = f.short(_get(session, "name", _get(session, "场次")))
-        start = f.short(_get(session, "start_time", _get(session, "开始时间")))
-        if (re.fullmatch(r"场次\s*\d*|\d{5,}|售票票种", name) or inconsistent(name)
-                or _ticket_date(name) == show):
+        name = f.text(_get(session, "name", _get(session, "场次"))).strip()
+        start = f.text(_get(session, "start_time", _get(session, "开始时间"))).strip()
+        if name == show or re.fullmatch(r"场次\s*\d*|\d{5,}|售票票种", name):
             name = ""
-        if inconsistent(start) or _ticket_date(start) in (show, _ticket_date(name)):
+        if start in (show, name):
             start = ""
-        caption = "  ".join(filter(None, (_ticket_date(name), _ticket_date(start))))
+        caption = "  ".join(filter(None, (name, start)))
         tiers = []
         entries = f.sequence(_get(session, "tickets", _get(session, "票档", ())))
         if len(entries) > _TIER_MAX:
@@ -245,7 +243,7 @@ def _ticket_sessions(f, sessions, show, inconsistent, hide_sale):
             label, price, state = (f.short(_get(t, attr, _get(t, key)), 50)
                                    for attr, key in (("name", "名称"), ("price", "价格"), ("status", "状态")))
             amount = _ticket_price(price)
-            if _ticket_price(label) == amount or inconsistent(label):
+            if _ticket_price(label) == amount:
                 label = ""
             if label or amount:
                 prices.append(amount)
@@ -259,9 +257,10 @@ def _ticket_sessions(f, sessions, show, inconsistent, hide_sale):
                 partial = True
                 break
             groups.append(group)
+            has_caption = has_caption or bool(caption)
     if partial and groups:
         groups.append("仅列部分场次与票档，详见演出页面")
-    return groups, prices, partial
+    return groups, prices, partial, has_caption
 
 
 def _ticket_lineup(f, artists, guests):
@@ -299,11 +298,14 @@ _NOTICE_FIELDS = (
 )
 
 
-def _ticket_text(f, raw):
-    # 先完整检查，再选取摘要。跳过结构化原文、链接、联系方式和无实质内容的占位。
-    text = " ".join(f.text(raw).split())
-    if (text.isdigit() or text.rstrip("。.") in ("以现场为准", "以实际演出为准", "暂无", "待定", "无", "-")
-            or text.startswith(("[{", "{", "['", '["'))
+def _ticket_text(f, raw, *, event_time=False):
+    # 时间须知保留平台的空白、纯数字和「待定」等写法，同样过滤链接和联系方式。
+    text = f.text(raw).strip()
+    if not event_time:
+        text = " ".join(text.split())
+        if text.isdigit() or text.rstrip("。.") in ("以现场为准", "以实际演出为准", "暂无", "待定", "无", "-"):
+            return ""
+    if (text.startswith(("[{", "{", "['", '["'))
             or re.search(r"[<>]|https?://|\[(?:已隐藏敏感信息|本地路径已隐藏|链接已省略)\]|"
                          r"联系方式|联系电话|客服热线|微信号|\d{11,}|@\S{1,80}\.", text, re.I)):
         return ""
@@ -365,11 +367,9 @@ def _ticket_overview(f, detail, title, facts):
     f.add("演出概况", overview)
 
 
-def _ticket_details(f, value, title, notices, inconsistent, state, hide_sale, conflict):
+def _ticket_details(f, value, title, notices, state, hide_sale):
     def omit(text):
-        # 有日期争议时不让简介或须知重新给出未经确认的日期和在售提示。
-        return (inconsistent(text) or conflict and _DATE.search(text)
-                or hide_sale and any(k in text for k in ("正在售票", "售票中", "预售中", "立即购票", "即将开售")))
+        return hide_sale and any(k in text for k in ("正在售票", "售票中", "预售中", "立即购票", "即将开售"))
 
     def detail(attr):
         text = _ticket_text(f, value(attr))
@@ -380,7 +380,7 @@ def _ticket_details(f, value, title, notices, inconsistent, state, hide_sale, co
     if state in _SALE_STATES:
         facts["售票状态"] = state
     if not hide_sale:
-        facts["开售时间"] = _ticket_date(_ticket_text(f, value("sale_start")))
+        facts["开售时间"] = _sale_date(_ticket_text(f, value("sale_start")))
 
     # 按用途归类，避免售票信息挤掉靠后的限购、退换与入场条件。
     seen = set()
@@ -399,29 +399,23 @@ def _ticket_details(f, value, title, notices, inconsistent, state, hide_sale, co
 def _ticket_sections(f, value):
     """Project a public event snapshot into three lead fields and grouped detail rows."""
     title = f.short(value("title"), 32768) or "未命名演出"
-    show = _ticket_date(f.short(value("show_time")))
-    notices = [(f.short(n.get("标题", ""), 24), _ticket_text(f, n.get("内容", "")))
-               for n in f.sequence(value("notice_items")) if type(n) is dict]
-    for label, content in notices:
-        if label == "演出时间" and len(content) <= 96 and _DATE.search(content):
-            precise = _ticket_date(content)
-            if not show or (re.fullmatch(r"\d{4}-\d\d-\d\d", show) and precise.startswith(show + " ")):
-                show = precise
-            break
-    years = set(_TITLE_YEAR.findall(title))
-    show_years = {m[1] for m in _DATE.finditer(show)}
-    conflict = len(years) == 1 and bool(show_years) and years.isdisjoint(show_years)
-    expected = show_years if show_years and not conflict else years
-
-    def inconsistent(line):
-        return bool(expected) and any(m[1] not in expected for m in _DATE.finditer(line))
-
+    # 以平台给出的演出时间为准。仅在字段为空时从时间须知补充，不按标题或年份纠正。
+    show = f.text(value("show_time")).strip()
+    notices = []
+    for notice in f.sequence(value("notice_items")):
+        if type(notice) is not dict:
+            continue
+        label = f.short(notice.get("标题", ""), 24)
+        is_time = label.removeprefix("基本信息·") in ("演出时间", "活动日期")
+        content = _ticket_text(f, notice.get("内容", ""), event_time=is_time)
+        if is_time:
+            show = show or content
+        else:
+            notices.append((label, content))
     raw_state = value("status")
     state = f.short(raw_state.get("display_name", "") if type(raw_state) is dict else raw_state)
-    if conflict:
-        state = ""
-    hide_sale = conflict or state in ("已结束", "已下架", "已取消", "延期", "已售罄", "售罄", "暂停销售")
-    groups, prices, partial = _ticket_sessions(f, value("sessions"), show, inconsistent, hide_sale)
+    hide_sale = state in ("已结束", "已下架", "已取消", "延期", "已售罄", "售罄", "暂停销售")
+    groups, prices, partial, has_caption = _ticket_sessions(f, value("sessions"), show, hide_sale)
     city = f.short(value("city"))
     venue, address = f.short(value("venue")), f.short(value("address"))
     if city and city.removesuffix("市") not in title + venue + address:
@@ -436,17 +430,12 @@ def _ticket_sections(f, value):
             price = amounts[0] if len(amounts) == 1 else f"{amounts[0]} – {amounts[-1]}"
         else:
             price = "见下方票档"
-    if conflict:
-        f.add("演出时间", ("待确认", "标题年份与演出日期不符"))
-    else:
-        if not show and any(_DATE.search(g) for g in groups):
-            show = "见下方场次"
-        f.add("演出时间", (show or "待确认",))
+    f.add("演出时间", (show or ("见下方场次" if has_caption else "暂无数据"),))
     f.add("演出地点", (venue or "待确认", address if address != venue else ""))
     f.add("参考票价", (price or "暂无数据",))
     _ticket_lineup(f, value("artists"), value("guests_detail"))
     f.add("场次与票档", groups)
-    _ticket_details(f, value, title, notices, inconsistent, state, hide_sale, conflict)
+    _ticket_details(f, value, title, notices, state, hide_sale)
     return title
 
 
