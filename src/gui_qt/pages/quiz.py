@@ -91,22 +91,17 @@ class QuizPage(BasePage):
         root.setContentsMargins(12, 10, 12, 12)
         root.setSpacing(8)
 
-        # 右上角紧凑操作：刷题设置（快捷键 / 练习历史）
-        top = QHBoxLayout()
-        top.setContentsMargins(0, 0, 0, 0)
-        top.addStretch(1)
+        # 刷题设置（快捷键 / 练习历史）：作为二级页签栏右侧角落按钮，与页签栏持平。
         self.settings_btn = QPushButton()
-        self.settings_btn.setObjectName("CardButton")
-        self.settings_btn.setFixedSize(30, 26)
+        self.settings_btn.setFixedSize(28, 30)
         self.settings_btn.setIcon(line_icon("sliders", "muted", 16))
+        self.settings_btn.setProperty("variant", "ghost")
         self.settings_btn.setProperty("icon_name", "sliders")
         self.settings_btn.setProperty("icon_role", "muted")
         self.settings_btn.setProperty("icon_size", 16)
         self.settings_btn.setToolTip("刷题设置：快捷键 / 练习历史")
         self.settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.settings_btn.clicked.connect(self.open_settings_dialog)
-        top.addWidget(self.settings_btn)
-        root.addLayout(top)
 
         self.bank_panel = BankPanel(self.bank_service, self)
         self.practice_panel = PracticePanel(self)
@@ -138,6 +133,7 @@ class QuizPage(BasePage):
         self.content_stack.addTab(self.home_page, "练习")
         self.content_stack.addTab(self.subset_page, "题目子集")
         self.content_stack.addTab(self.practice_panel, "答题")
+        self.content_stack.setCornerWidget(self.settings_btn, Qt.Corner.TopRightCorner)
         ql.addWidget(self.content_stack, 1)
         root.addWidget(self.quiz_page, 1)
 

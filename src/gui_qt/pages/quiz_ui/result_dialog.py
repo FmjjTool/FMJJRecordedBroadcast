@@ -9,7 +9,7 @@ import os
 from datetime import datetime
 from toolbox.quiz.result_export import export_result
 from toolbox.quiz.exchange import output_file, suggested_path
-from .style import apply_style, BrandMark, color
+from .style import apply_style, color
 
 
 class ResultDialog(QDialog):
@@ -50,9 +50,6 @@ class ResultDialog(QDialog):
         rate = stats.get('score_rate', 0.0)
         wrong_count = stats['answered'] - stats['correct']
 
-        head_row = QHBoxLayout()
-        head_row.setSpacing(12)
-        head_row.addWidget(BrandMark(42))
         head_col = QVBoxLayout()
         head_col.setSpacing(2)
         title_label = QLabel("练习完成")
@@ -61,8 +58,7 @@ class ResultDialog(QDialog):
         sub_label = QLabel(f"共 {stats['total']} 题 · 已答 {stats['answered']} 题")
         sub_label.setProperty("role", "muted")
         head_col.addWidget(sub_label)
-        head_row.addLayout(head_col, 1)
-        layout.addLayout(head_row)
+        layout.addLayout(head_col)
 
         def _card(kind, caption, value_html):
             card = QFrame()
