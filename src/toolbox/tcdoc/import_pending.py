@@ -1600,8 +1600,8 @@ def make_plan(record: dict, fields: list[dict], available_only=False,
         title = field_maps.target(doc_key, tab_id, required)
         if not title or title not in values:
             raise ImportErrorDetail(f"必需字段无法写入：{required}")
-    link_titles = [field_maps.target(doc_key, tab_id, name)
-                   for name in ("作品链接", "动态链接(b站)")]
+    # 沿用本次已校验的字段别名，旧表中的「链接」也是作品链接。
+    link_titles = [title for name in bridge.LINK_COLUMNS for title in aliases.get(name, ())]
     if not any(title and kinds.get(title) == 8 for title in link_titles):
         raise ImportErrorDetail("没有可写的原帖链接字段")
     if record.get("_images") and not any(kind == 5 for kind in kinds.values()):
@@ -1643,7 +1643,7 @@ def count_remote_keys(rows: list[dict], doc_key="", tab_id="") -> dict[str, int]
     return counts
 
 
-def remote_keys(rows: list[dict], doc_key="", tab_id=""):
+def remote_keys(rows: list[dict], doc_key="", tab_id="", *, cell_keys=None):
     keys = {}
     titles = []
     link_title = field_maps.target(doc_key, tab_id, "作品链接")
@@ -1657,8 +1657,10 @@ def remote_keys(rows: list[dict], doc_key="", tab_id=""):
     for row in rows:
         values = row.get("values") or {}
         for title in titles:
-            for part in values.get(title) or []:
-                key = link_key(part.get("link", "")) if isinstance(part, dict) else None
+            cell = values.get(title)
+            matches = (cell_keys(cell) if cell_keys else
+                       (link_key(part.get("link", "")) for part in cell or [] if isinstance(part, dict)))
+            for key in matches:
                 if key:
                     keys.setdefault(key, []).append(row["recordID"])
     return keys
@@ -1998,7 +2000,7 @@ def append_candidates(records: list[dict], live: dict, doc_key="",
 @_serialized_write
 def run(client, records, *, apply=False, available_only=False, verify_each=True,
         emit=lambda event: None, profile="posts", allow_new_options=False,
-        source="上传", approved_options=None):
+        source="上传", approved_options=None, post_review=None):
     """预览并导入记录。
 
     verify_each=True（命令行默认）逐条新增后立刻读回，异常即停；
@@ -2006,7 +2008,12 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
     profile="songs" 仅用于完整歌曲：按歌曲名去重，只新增。
     新增下拉选项须通过 approved_options 精确批准；旧布尔参数本身不授予新增权限。
     source 只用于推送历史（批量上传 / 单行上传等）。
+    post_review 仅供资产页在同一写入锁内复核已确认的作品、刷新状态及取消请求。
     """
+    if post_review is not None:
+        if profile != "posts" or not apply or not verify_each or available_only:
+            raise ImportErrorDetail("资产上传须逐条新增并读回核验")
+        post_review.check_target(client, records)
     if profile == "merch":
         verify_each = True
         validate_target(client.doc_key, client.tab_id)
@@ -2041,6 +2048,8 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
         known = event_remote_keys(before, doc_key, tab_id)
     elif profile == "merch":
         known = merch_remote_keys(before, doc_key, tab_id)
+    elif post_review is not None:
+        known = post_review.known_keys(fields, before)
     else:
         known = set(remote_keys(before, doc_key, tab_id))
     live_events = (_event_live_index(before, doc_key, tab_id)
@@ -2074,6 +2083,8 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
     if profile == "posts":
         needed = new_choice_options([record for record, _, _ in writing], fields, doc_key, tab_id)
         approved = approved_options if approved_options is not None else {}
+        if post_review is not None and not writing:
+            approved = {}  # 确认期间全部已上传，本次不会写记录或新增选项。
         if (type(approved) is not dict
                 or any(type(title) is not str or type(names) is not list
                        or any(type(name) is not str for name in names)
@@ -2085,6 +2096,8 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
     if writing:
         data_protection.validate_batch_count(len(writing))
         for record, values, kinds in writing:
+            if post_review is not None:
+                post_review.check_choices(values, kinds)
             if profile == "posts" and not record.get("_comment_images_prepared"):
                 emit({"phase": "comment_prepare", "key": record["key"],
                       "title": _record_title(record)})
@@ -2150,8 +2163,12 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
     try:
         pending_verify = []
         pending_append_verify = []
+        if post_review is not None and writing:
+            post_review.begin_write()
         for record, values, kinds, skipped in plans:
             try:
+                if post_review is not None:
+                    post_review.check_cancelled()
                 if record.get("_existing"):
                     live = live_events.get(record["key"])
                     if live is None:
@@ -2301,6 +2318,13 @@ def run(client, records, *, apply=False, available_only=False, verify_each=True,
                                     match_image_ids=profile == "merch")
                     added.update({"verified": all(checks.values()), "checks": checks})
                     receipt["rows_after"] = len(fresh)
+                    if post_review is not None and added["verified"]:
+                        # 复用逐条读回的最新清单，不再给刚被其他端上传的后续作品传图。
+                        try:
+                            known.update(post_review.known_keys(fields, fresh, saved_key=record["key"]))
+                        except ImportErrorDetail:
+                            added["verified"] = False
+                            raise
                     emit({"phase": "readback", **added})
                     if not added["verified"]:
                         raise ImportErrorDetail("读回不一致，停止后续条目")

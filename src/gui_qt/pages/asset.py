@@ -17,6 +17,7 @@ import os
 import re
 import threading
 import time
+from collections import Counter
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
@@ -26,7 +27,8 @@ from PySide6.QtCore import (QEvent, QItemSelectionModel, QMimeData, QObject, QPo
 from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QImage, QPainter,
                            QPalette, QPen, QPixmap, QPolygonF, QTextCursor, QTextFormat)
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QComboBox, QCompleter, QDialog,
+    QAbstractItemView, QApplication, QBoxLayout, QCheckBox, QComboBox, QCompleter, QDialog,
+    QDialogButtonBox, QPlainTextEdit,
     QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMenu, QMessageBox, QProgressBar, QProgressDialog,
     QPushButton, QScrollArea, QSizePolicy, QSpinBox, QStackedWidget, QTabWidget,
@@ -164,6 +166,7 @@ def _asset_styles() -> str:
     QPushButton#assetPrimary:hover { background: palette(link); }
     QPushButton#assetPrimary:disabled { background: palette(alternate-base); color: palette(placeholder-text); border-color: palette(shadow); }
     QPushButton#assetAction { background: transparent; color: palette(link); border: 1px solid palette(mid); border-radius: 7px; padding: 4px 9px; }
+    QWidget#assetBatchBar QPushButton#assetAction { padding: 6px 9px; }
     QPushButton#assetAction:hover { background: palette(midlight); border-color: palette(highlight); }
     QPushButton#assetAction:disabled { color: palette(placeholder-text); border-color: palette(shadow); }
     QWidget[assetTone="danger"], QLabel#assetMeta[assetTone="danger"] { color: theme(danger); }
@@ -215,6 +218,100 @@ def _asset_action(text, callback, *, primary=False, danger=False, tip=""):
     button.setToolTip(tip)
     button.clicked.connect(callback)
     return button
+
+
+class _AssetBatchBar(QWidget):
+    """筛选与勾选操作按组换行，窄窗口也保留下载和上传入口。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.box = QHBoxLayout(self)
+        self.box.setContentsMargins(0, 0, 0, 0)
+        self.box.setSpacing(12)
+        self.filters = QHBoxLayout()
+        self.actions = QHBoxLayout()
+        for group in (self.filters, self.actions):
+            group.setSpacing(8)
+            self.box.addLayout(group)
+
+    def resizeEvent(self, event):
+        required = self.filters.minimumSize().width() + self.actions.minimumSize().width() + 12
+        self.box.setDirection(QBoxLayout.TopToBottom if self.width() < required else QBoxLayout.LeftToRight)
+        super().resizeEvent(event)
+
+
+def _upload_error(error):
+    """只显示面向用户的操作提示，网络或本地异常不直接回显。"""
+    text = str(error or "")
+    if text.startswith(("请一次选择", "本批记录", "数据防护已阻止写入：本批记录数", "另一个上传任务",
+                        "同步前刷新", "刷新状态", "信息获取失败", "网媒账号追踪失败", "拉取腾讯文档失败",
+                        "本批新增下拉选项", "新增选项不在", "字段映射已变化", "无法唯一核对作品链接",
+                        "读回时原帖链接", "新增记录未查回", "读回不一致", "免校对状态", "下拉选项未唯一匹配",
+                        "官方动态记录或链接列异常", "上传任务未启动", "核验任务未启动", "已停止，")):
+        return text
+    if "原帖链接查回" in text or "写入结果" in text:
+        return "写入结果未知，已停止。"
+    if "字段" in text or "发布时间" in text:
+        return "请检查作品的发布时间、必填内容和官方动态表的字段映射。"
+    return "请检查腾讯文档服务状态和官方动态表的访问权限。"
+
+
+class _UploadReviewDialog(QDialog):
+    def __init__(self, parent, review):
+        super().__init__(parent)
+        self.setWindowTitle("确认上传选中作品" if review.count else "作品核验结果")
+        self.setMinimumSize(420, 300)
+        area = self.screen().availableGeometry()
+        self.resize(min(900, area.width() - 48, parent.window().width()),
+                    min(640, area.height() - 80, parent.window().height()))
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+        layout.addWidget(_asset_label("《封茗囧菌数据汇总库》 · 官方动态", "assetSectionTitle"))
+        counts = Counter(row["status"] for row in review.rows)
+        summary = "    ".join(f"{name} {counts[name]} 条" for name in
+                            ("待上传", "未查到", "已上传", "本批重复", "无法核验", "无法上传") if counts[name])
+        layout.addWidget(_asset_label(summary, "assetRowTitle", wrap=True))
+        listing = QListWidget()
+        listing.setWordWrap(True)
+        listing.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        listing.setSpacing(4)
+        for number, row in enumerate(review.rows, 1):
+            title = " ".join(row["title"].split())[:120]
+            identity = "ID " + row["key"].rsplit(":", 1)[-1] if row["key"] else ""
+            label = "  ·  ".join(filter(None, (platform_cn(row["platform"]), identity, row["detail"])))
+            listing.addItem(f"{number}.  {row['status']}    {title}\n      {label}")
+        layout.addWidget(listing, 1)
+        self.allow_options = None
+        if review.new_options:
+            values = QPlainTextEdit()
+            values.setReadOnly(True)
+            values.setMaximumHeight(100)
+            values.setPlainText("\n".join(f"{title}    {'、'.join(names)}"
+                                           for title, names in review.new_options.items()))
+            layout.addWidget(values)
+            self.allow_options = QCheckBox("允许新建以上下拉选项（仅本次）")
+            layout.addWidget(self.allow_options)
+        note = ("仅新增标为「待上传」的作品，已有记录保持不变。" if review.count else
+                "按平台和作品 ID 核验。未查到表示云端没有匹配的记录，本次未上传作品。")
+        if review.bypass:
+            note += "本次使用已有快照，请核对云端记录。"
+        layout.addWidget(_asset_label(note, wrap=True))
+        buttons = QDialogButtonBox()
+        cancel = buttons.addButton("取消" if review.count else "关闭", QDialogButtonBox.ActionRole)
+        cancel.clicked.connect(self.reject)
+        cancel.setDefault(True)
+        cancel.setFocus()
+        if review.count:
+            upload = buttons.addButton(f"上传 {review.count} 条", QDialogButtonBox.ActionRole)
+            upload.setProperty("variant", "primary")
+            upload.setAutoDefault(False)
+            upload.clicked.connect(self.accept)
+            if self.allow_options is not None:
+                upload.setEnabled(False)
+                self.allow_options.toggled.connect(upload.setEnabled)
+        layout.addWidget(buttons)
 
 
 def _no_dl_store_path() -> Path:
@@ -600,7 +697,8 @@ class AssetPage(BasePage):
         self._dl_state = {}             # 条目下载状态：'downloading' / 'done'
         self._no_dl = _load_no_dl()     # 不可下载标记（auto/manual/allow，持久化）
         self._search_var = ""           # 搜索关键词
-        self._checked_keys = set()      # 勾选条目键（批量下载用）
+        self._checked_keys = set()      # 只对当前筛选范围执行勾选操作
+        self._tcdoc_preparing = False
         self._reload_gen = 0            # 骨架加载代数守卫（中途刷新作废旧轮）
         self._view_mode = "entries"     # entries=已获取条目 / files=下载目录文件清单
         self._plain_groups = []         # files 视图的数据源（按一次导出的产物聚合）
@@ -1844,8 +1942,9 @@ class AssetPage(BasePage):
         filters.addWidget(self.search_entry, 2)
         toolbar.addLayout(filters)
 
-        actions = QHBoxLayout()
-        actions.setSpacing(8)
+        batch_bar = _AssetBatchBar()
+        batch_bar.setObjectName("assetBatchBar")
+        actions = batch_bar.filters
         self.status_sel = QComboBox()
         self.status_sel.addItems(["全部状态", "未下载", "已下载", "下载不完整"])
         self.status_sel.setToolTip(
@@ -1864,6 +1963,8 @@ class AssetPage(BasePage):
             "图识别", self._open_image_search,
             tip="用一张图片在资源归档中查找视觉最接近的图片与对应条目"))
         actions.addStretch(1)
+        actions = batch_bar.actions
+        actions.addStretch(1)
         self.select_all_cb = QCheckBox("全选")
         self.select_all_cb.stateChanged.connect(self._toggle_select_all)
         actions.addWidget(self.select_all_cb)
@@ -1874,9 +1975,16 @@ class AssetPage(BasePage):
         self.batch_thread_sel.setFixedWidth(64)
         self.batch_thread_sel.setToolTip("批量下载同时进行的条目数")
         actions.addWidget(self.batch_thread_sel)
+        self.batch_check_btn = _asset_action(
+            "核验选中", lambda: self._batch_tcdoc_checked(check_only=True),
+            tip="只读核对官方动态表，查看勾选作品是否已上传")
+        self.batch_upload_btn = _asset_action(
+            "上传选中", self._batch_tcdoc_checked,
+            tip="核验当前筛选下的勾选作品，确认后只新增尚未上传的作品")
         self.batch_dl_btn = _asset_action("下载所选", self._batch_download_checked, primary=True)
-        actions.addWidget(self.batch_dl_btn)
-        toolbar.addLayout(actions)
+        for button in (self.batch_check_btn, self.batch_upload_btn, self.batch_dl_btn):
+            actions.addWidget(button)
+        toolbar.addWidget(batch_bar)
 
         self.collected_scroll, _, self.collected_layout = self._make_scroll()
         v.addWidget(self.collected_scroll, 1)
@@ -2787,6 +2895,7 @@ class AssetPage(BasePage):
         if getattr(self, "_view_mode", "entries") == "files":
             return self._render_files_batch(lay)
         items = self._collected_all_items
+        self._sync_select_all()
         if not items:
             if not self._disk_items:
                 tip = "（download/已获取数据/ 目录为空）"
@@ -3244,8 +3353,10 @@ class AssetPage(BasePage):
                   getattr(self, "batch_dl_btn", None)):
             if w is not None:
                 w.setEnabled(enabled)
+        for button in (self.batch_check_btn, self.batch_upload_btn):
+            button.setEnabled(enabled and not self._tcdoc_preparing)
         if not enabled and getattr(self, "select_all_cb", None) is not None:
-            self.select_all_cb.setToolTip("当前是「下载目录」文件清单视图，批量下载只对条目视图有效")
+            self.select_all_cb.setToolTip("请切到作品清单后再勾选、核验、上传或下载")
         elif getattr(self, "select_all_cb", None) is not None:
             self.select_all_cb.setToolTip("")
 
@@ -3315,10 +3426,10 @@ class AssetPage(BasePage):
         no_dl = self._no_dl_flagged(key)
         cb = QCheckBox()
         row._asset_check = cb
-        cb.setChecked(key in self._checked_keys)
-        cb.stateChanged.connect(
-            lambda st, k=key: (self._checked_keys.add(k) if st else self._checked_keys.discard(k)))
-        cb.setToolTip("勾选后可批量下载")
+        selection = row._selection_key = self._selection_key(it)
+        cb.setChecked(selection in self._checked_keys)
+        cb.toggled.connect(lambda checked: self._set_checked(selection, checked))
+        cb.setToolTip("勾选后可核验、上传或下载")
         h.addWidget(cb)
         thumb = _ThumbLabel(lambda it=it: self._open_media_video(it))
         thumb.setFixedSize(96, 64)
@@ -3385,7 +3496,7 @@ class AssetPage(BasePage):
         secondary_actions.setSpacing(12)
         secondary_actions.addWidget(_asset_action(
             "上传腾讯文档", lambda _=False, e=it: self._upload_item_to_tcdoc(e),
-            tip="将该条目上传到官方动态并读回校验"))
+            tip="核验官方动态，确认后上传并读回校验"))
         secondary_actions.addWidget(_asset_action("删除", lambda _=False, e=it: self._delete_item(e),
                                                   danger=True, tip="选择要删除的关联文件"))
         actions.addLayout(secondary_actions)
@@ -3470,76 +3581,134 @@ class AssetPage(BasePage):
         menu.exec(global_pos)
 
     def _upload_item_to_tcdoc(self, it):
-        """单条直传官方动态；仅新下拉选项需要本次明确确认。"""
-        from toolbox import sync_refresh
-        from toolbox.tcdoc import single_upload
-        if getattr(self, "_tcdoc_preparing", False):
-            self.app.toast("正在上传，请等待本次任务结束", "info")
+        self._review_tcdoc([it], single=True)
+
+    def _batch_tcdoc_checked(self, *, check_only=False):
+        if self._view_mode != "entries":
             return
+        if self._search_timer.isActive():
+            self._search_timer.stop()
+            self._apply_search()
+        if getattr(self, "_collected_loading", False) and (
+                self._collected_pending or self._loaded_view_scope != self._collected_request_scope):
+            self.app.toast("正在更新筛选结果，请等列表刷新后再操作", "info")
+            return
+        items = [it for it in self._collected_all_items if self._selection_key(it) in self._checked_keys]
+        if not items:
+            self.app.toast("请先勾选当前列表里的作品", "info")
+            return
+        self._review_tcdoc(items, check_only=check_only)
+
+    def _review_tcdoc(self, items, *, check_only=False, single=False):
+        from toolbox.tcdoc import single_upload
+        if self._tcdoc_preparing:
+            self.app.toast("正在核验或上传，请等待本次任务结束", "info")
+            return
+        if self._view_mode != "entries":
+            return
+        if len(items) > single_upload.MAX_SELECTION:
+            self.app.toast(f"请分批勾选，每次最多核验 {single_upload.MAX_SELECTION} 条作品", "info")
+            return
+        # 固定点击时的筛选结果与媒体清单，后续切页、刷新或重新勾选都不扩大提交范围。
+        entries = [dict(it) for it in items]
+        for entry in entries:
+            if isinstance(entry.get("media_files"), list):
+                entry["media_files"] = [dict(m) if isinstance(m, dict) else m for m in entry["media_files"]]
         self._tcdoc_preparing = True
-        entry = dict(it or {})
-        bypass = sync_refresh.bypass_enabled()
-        dialog = QProgressDialog("正在准备上传…" if bypass else "正在刷新并准备上传…", "", 0, 0, self)
-        dialog.setWindowTitle("上传到腾讯文档")
-        dialog.setCancelButton(None)
-        dialog.setWindowModality(Qt.WindowModal)
+        self._set_batch_enabled(True)
+        stop = threading.Event()
+        dialog = QProgressDialog("正在核验官方动态…", "停止", 0, 0, self)
+        dialog.setWindowTitle("核验选中" if check_only else "上传到腾讯文档")
+        dialog.setMinimumWidth(420)
         dialog.setMinimumDuration(0)
+        dialog.canceled.connect(stop.set)
         dialog.show()
+        verified = 0
+        finished = False
+
+        def finish():
+            nonlocal finished
+            finished = True
+            dialog.hide()
+            dialog.deleteLater()
+            self._tcdoc_preparing = False
+            self._set_batch_enabled(self._view_mode == "entries")
+
+        def update(text):
+            if not finished and not stop.is_set():
+                dialog.setLabelText(text)
 
         def emit(event):
+            nonlocal verified
             phase = event.get("phase")
-            if phase == "refresh_status":
-                common.post_to_main(dialog.setLabelText, str(event.get("text") or ""))
-            elif phase == "image_uploaded":
-                common.post_to_main(dialog.setLabelText, "正在上传图片…")
-            elif phase == "record_created":
-                common.post_to_main(dialog.setLabelText, "已写入，正在读回校验…")
+            if phase == "readback" and event.get("verified"):
+                verified += 1
+            messages = {"refresh": "正在执行同步前刷新…", "checking": "正在核验官方动态…",
+                        "preview": "正在复核云端记录…", "image_uploaded": "正在上传图片…",
+                        "record_created": "已写入，正在读回核验…", "readback": f"已核验新增 {verified} 条"}
+            if phase == "refresh" and event.get("step"):
+                messages[phase] = f"同步前刷新 · {event['step']}…"
+            if phase == "preparing":
+                messages[phase] = f"正在检查作品和图片 {event['current']} / {event['total']}…"
+            if phase in messages:
+                common.post_to_main(update, messages[phase])
 
         def prepare():
-            return single_upload.prepare_direct(entry, doc_key=single_upload.OFFICIAL_DOC,
-                tab_id=single_upload.OFFICIAL_POSTS_TAB, refresh=not bypass, emit=emit)
+            return single_upload.review_entries(entries, check_only=check_only, single=single,
+                                                cancel=stop.is_set, emit=emit)
 
         def done(receipt, err):
-            self._tcdoc_preparing = False
-            dialog.close()
-            if err:
-                QMessageBox.warning(self, "上传未完成", str(err))
+            finish()
+            if err or not receipt:
+                title = "已停止上传" if stop.is_set() else "上传未完成"
+                QMessageBox.warning(self, title, f"已读回核验 {verified} 条。{_upload_error(err)}\n"
+                                    "请先核验选中作品，确认云端结果后再操作。")
                 return
-            added = (receipt or {}).get("added") or []
-            failed = [item for item in added if not item.get("verified")]
-            if failed:
-                QMessageBox.warning(self, "读回未通过", "本次已提交，但读回校验未通过，请核对云端记录。")
+            added = receipt["added"]
+            if any(not item.get("verified") for item in added):
+                QMessageBox.warning(self, "读回未通过", "请先核对官方动态表，再决定是否重新上传。")
                 return
-            if added:
-                self.app.toast("单条上传完成，读回校验通过", "success")
-            elif (receipt or {}).get("skipped"):
-                self.app.toast("该作品已存在，已跳过", "info")
-            else:
-                self.app.toast("本次没有新增记录", "info")
+            summary = f"新增并核验 {len(added)} 条，跳过 {len(entries) - len(added)} 条"
+            if receipt.get("created_options"):
+                summary += f"，新增 {sum(map(len, receipt['created_options'].values()))} 个下拉选项"
+            if receipt.get("comment_image_failures"):
+                summary += f"，{receipt['comment_image_failures']} 张评论区图片未上传"
+            if receipt.get("bypass"):
+                summary += "。本次使用已有快照，请核对云端记录"
+            self.app.toast(summary, "success" if added else "info")
 
-        def prepared(result, err):
-            if err:
-                done(None, err)
+        def prepared(review, err):
+            if err or not review or stop.is_set():
+                finish()
+                if stop.is_set():
+                    self.app.toast("已停止核验，未上传作品", "info")
+                else:
+                    QMessageBox.warning(self, "核验未完成", _upload_error(err) + "\n本次未上传作品。")
                 return
-            approved = result.get("new_options") or {}
-            if approved:
-                details = "\n".join(f"{title}：{'、'.join(names)}" for title, names in approved.items())
-                if QMessageBox.question(self, "确认新增下拉选项",
-                        f"仅为本条记录新增以下选项：\n{details}\n\n是否同意并上传？",
-                        QMessageBox.Yes | QMessageBox.No) != QMessageBox.Yes:
-                    self._tcdoc_preparing = False
-                    dialog.close()
-                    return
-            dialog.setLabelText("正在上传并读回校验…")
+            dialog.hide()
+            window = _UploadReviewDialog(self, review)
+            if not review.count:
+                finish()
+                window.setAttribute(Qt.WA_DeleteOnClose)
+                window.show()
+                return
+            accepted = window.exec() == QDialog.Accepted
+            approved = window.allow_options is not None and window.allow_options.isChecked()
+            window.deleteLater()
+            if not accepted:
+                finish()
+                return
+            dialog.setLabelText("正在复核并上传，停止后会先核验当前记录…")
+            dialog.show()
+
             def work():
-                return single_upload.upload_entry(entry, doc_key=single_upload.OFFICIAL_DOC,
-                    tab_id=single_upload.OFFICIAL_POSTS_TAB, refresh=False, emit=emit,
-                    approved_options=approved)
+                return review.submit(confirmed=True, allow_new_options=approved, emit=emit)
+
             if run_bg(work, done, owner=self) is None:
                 done(None, "上传任务未启动，请重试")
 
         if run_bg(prepare, prepared, owner=self) is None:
-            done(None, "上传准备任务未启动，请重试")
+            prepared(None, "核验任务未启动，请重试")
 
     def _set_no_dl_manual(self, key):
         """用户手动标记某条目不可下载（持久化 + 行级刷新）。"""
@@ -3826,8 +3995,9 @@ class AssetPage(BasePage):
         page = min(max(1, self._collected_page), total_pages)
         self._collected_page = page
         start = (page - 1) * BATCH
+        self._sync_select_all()
         desired = self._collected_all_items[start:start + BATCH]
-        keys = {self._dl_key(it) for it in desired}
+        keys = {self._selection_key(it) for it in desired}
         changed_keys = set(changed_keys)
         bar = self.collected_scroll.verticalScrollBar()
         bar_pos = bar.value()
@@ -3846,15 +4016,16 @@ class AssetPage(BasePage):
                 widget = layout_item.widget()
                 if widget is None:
                     continue
-                key = getattr(widget, "_asset_key", None)
-                if isinstance(widget, _RowWidget) and key in keys and key not in changed_keys:
+                key = getattr(widget, "_selection_key", None)
+                if (isinstance(widget, _RowWidget) and key in keys
+                        and widget._asset_key not in changed_keys):
                     reusable[key] = widget
                 else:
                     widget.hide()
                     widget.setParent(None)
                     widget.deleteLater()
             for index, it in enumerate(desired, start + 1):
-                widget = reusable.get(self._dl_key(it))
+                widget = reusable.get(self._selection_key(it))
                 if widget is None:
                     widget = self._make_collected_row(it, index)
                 else:
@@ -3885,18 +4056,41 @@ class AssetPage(BasePage):
         old.deleteLater()
         QTimer.singleShot(0, lambda: self._restore_scroll_pos(bar_pos))
 
+    @staticmethod
+    def _selection_key(it):
+        # 无本地路径时也不能让不同平台的同名作品或相同数字 ID 互相勾选。
+        return it.get("file_path") or (it.get("platform"), it.get("video_id"),
+                                       it.get("raw_url") or it.get("video_url"),
+                                       it.get("publish_time"), it.get("title"))
+
+    def _sync_select_all(self):
+        items = self._collected_all_items
+        checked = (bool(items) and len(self._checked_keys) >= len(items)
+                   and all(self._selection_key(it) in self._checked_keys for it in items))
+        blocked = self.select_all_cb.blockSignals(True)
+        self.select_all_cb.setChecked(checked)
+        self.select_all_cb.blockSignals(blocked)
+
+    def _set_checked(self, key, checked):
+        if checked:
+            self._checked_keys.add(key)
+        else:
+            self._checked_keys.discard(key)
+        self._sync_select_all()
+
     def _toggle_select_all(self, state):
         """全选/取消：对所有筛选后的条目生效（含懒加载未渲染的）。"""
         if bool(state):
-            self._checked_keys = {self._dl_key(it) for it in self._collected_all_items}
+            self._checked_keys = {self._selection_key(it) for it in self._collected_all_items}
         else:
             self._checked_keys.clear()
+        self._sync_select_all()
         for index in range(self.collected_layout.count()):
             row = self.collected_layout.itemAt(index).widget()
             check = getattr(row, "_asset_check", None)
             if check is not None:
                 blocked = check.blockSignals(True)
-                check.setChecked(getattr(row, "_asset_key", None) in self._checked_keys)
+                check.setChecked(row._selection_key in self._checked_keys)
                 check.blockSignals(blocked)
 
     def _batch_download_checked(self):
@@ -3904,7 +4098,7 @@ class AssetPage(BasePage):
         媒体不完整的才下载；已完整的直接跳过；部分图片缺失时下载内部会自动
         跳过已存在文件只补缺。进度走全局下载浮窗（每条目一个进度槽）。"""
         items = [it for it in self._collected_all_items
-                 if self._dl_key(it) in self._checked_keys]
+                 if self._selection_key(it) in self._checked_keys]
         if not items:
             self.app.toast("请先勾选要下载的条目", "info")
             return
@@ -4328,20 +4522,21 @@ class AssetPage(BasePage):
                        for path in paths):
                 continue
             old_key = self._dl_key(item)
+            old_selection = self._selection_key(item)
             updated = entry_after_file_deletion(item, deleted_paths)
             if updated is None:
                 removed.add(id(item))
-                self._checked_keys.discard(old_key)
+                self._checked_keys.discard(old_selection)
                 self._dl_state.pop(old_key, None)
             else:
                 item.clear()
                 item.update(updated)
                 key = self._dl_key(item)
                 changed.add(key)
+                if old_selection in self._checked_keys:
+                    self._checked_keys.discard(old_selection)
+                    self._checked_keys.add(self._selection_key(item))
                 if old_key != key:
-                    if old_key in self._checked_keys:
-                        self._checked_keys.discard(old_key)
-                        self._checked_keys.add(key)
                     self._dl_state.pop(old_key, None)
         if removed:
             self._disk_items = [it for it in self._disk_items if id(it) not in removed]
