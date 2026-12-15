@@ -21,6 +21,20 @@ from .style import repolish, set_variant
 logger = logging.getLogger("quiz.practice_panel")
 
 
+class _CardRadio(QRadioButton):
+    """选项整行卡片都是原生单选命中区（绘制与命中同源，仍由 Qt 原生切换）。"""
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
+
+
+class _CardCheckBox(QCheckBox):
+    """选项整行卡片都是原生复选命中区（绘制与命中同源，仍由 Qt 原生切换）。"""
+
+    def hitButton(self, pos):
+        return self.rect().contains(pos)
+
+
 class PracticePanel(QWidget):
     """中面板（题目 + 答题）与右面板（答题卡）的组合"""
 
@@ -342,7 +356,7 @@ class PracticePanel(QWidget):
             self.options_widget.show()
             self.button_group = QButtonGroup()
             for option in question.options:
-                radio = self._style_option(QRadioButton(option))
+                radio = self._style_option(_CardRadio(option))
                 if study_mode != StudyMode.MEMORIZE:
                     radio.toggled.connect(self.on_answer_changed)
                 self.button_group.addButton(radio)
@@ -355,7 +369,7 @@ class PracticePanel(QWidget):
             self.options_widget.show()
             self.checkboxes = []
             for option in question.options:
-                cb = self._style_option(QCheckBox(option))
+                cb = self._style_option(_CardCheckBox(option))
                 if study_mode != StudyMode.MEMORIZE:
                     cb.toggled.connect(self.on_answer_changed)
                 self.checkboxes.append(cb)
@@ -368,7 +382,7 @@ class PracticePanel(QWidget):
             self.options_widget.show()
             self.button_group = QButtonGroup()
             for option in ["对", "错"]:
-                radio = self._style_option(QRadioButton(option))
+                radio = self._style_option(_CardRadio(option))
                 if study_mode != StudyMode.MEMORIZE:
                     radio.toggled.connect(self.on_answer_changed)
                 self.button_group.addButton(radio)
