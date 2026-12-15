@@ -33,6 +33,7 @@ from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
 from gui_qt.row_widgets import ElidedLabel
 from gui_qt.theme import color as theme_color
+from toolbox.danmaku_recorder import make_danmaku_record, replay_danmaku_fields, short_count_text
 from toolbox.replay_bundle import (
     merge_replay_zips, parse_replay_file, remove_tmp_dir, replay_export_path, write_replay_zip,
 )
@@ -1079,17 +1080,12 @@ class DouyinDanmakuPage(BasePage):
         }
         if user.get("avatar"):
             m["avatar"] = user["avatar"]
-        for key in ("roomTotal", "memberCount"):
-            if type(c.get(key)) is int:
-                m[key] = c[key]
-                break
+        m.update(replay_danmaku_fields(c))
         if gift:
             m["giftName"] = gift.get("name")
             m["giftCount"] = gift.get("count") or 1
             m["giftPrice"] = gift.get("price") or 0
             m["giftIcon"] = gift.get("icon") or ""
-            if gift.get("repeatEnd"):
-                m["repeatEnd"] = 1
         if m["type"] in ("WebcastGiftMessage", "WebcastBindingGiftMessage") and not m["content"]:
             m["content"] = f"送出 {m.get('giftName') or '礼物'} x{m.get('giftCount') or 1}"
         return m
@@ -1777,6 +1773,7 @@ class DouyinDanmakuPage(BasePage):
                       and room == str(self.settings.get("last_room") or room))
         self._resume_keep = False
         self._manual_stop = False   # 发起新连接：清除手动停止标记
+        self._invalid_cast_reported = False
         self.connected = True
         if not resume:
             self._start_ts = time.time()
@@ -2051,30 +2048,15 @@ class DouyinDanmakuPage(BasePage):
 
     def _record_cast(self, name, text, m):
         """记录本场消息快照（dycast DyMessage 格式，供导出回放包）。"""
+        try:
+            c, _ = make_danmaku_record(name, text, m)
+        except (TypeError, ValueError, OverflowError):
+            if not getattr(self, "_invalid_cast_reported", False):
+                self._invalid_cast_reported = True
+                post_to_main(lambda: self._log_event("已跳过格式无效或超出限额的弹幕消息"))
+            return
         if len(self._session_casts) >= 50000:
             self._session_casts = self._session_casts[-25000:]
-        c = {
-            "method": m.get("type", ""),
-            "timestamp": m.get("ts") or int(time.time() * 1000),
-            "content": m.get("content") or text,
-            "rtfContent": m.get("rtf") or [],
-        }
-        if m.get("nickname"):
-            c["user"] = {"name": m["nickname"]}
-            if m.get("avatar"):
-                c["user"]["avatar"] = m["avatar"]
-        # 在线观众：房间人数消息带真实人数，随包保存，成片顶部才能显示人数
-        for key in ("roomTotal", "memberCount"):
-            value = m.get(key)
-            if type(value) is int and 0 <= value <= 1000000000:
-                c[key] = value
-                break
-        if m.get("giftName"):
-            g = {"name": m.get("giftName"), "count": m.get("giftCount") or 1,
-                 "price": m.get("giftPrice") or 0, "icon": m.get("giftIcon") or ""}
-            if m.get("repeatEnd"):
-                g["repeatEnd"] = 1
-            c["gift"] = g
         self._session_casts.append(c)
         self._rt_write(c)
 
@@ -2159,13 +2141,8 @@ class DouyinDanmakuPage(BasePage):
             except Exception:
                 ts = "--:--:--.---"
             g = c.get("gift") or {}
-            m = {"nickname": (c.get("user") or {}).get("name") or "",
-                 "content": c.get("content") or "",
-                 "rtf": c.get("rtfContent") or None}
+            m = self._norm_cast(c)
             if g:
-                m.update({"giftName": g.get("name"), "giftCount": g.get("count") or 1,
-                          "giftPrice": g.get("price") or 0,
-                          "giftIcon": g.get("icon") or ""})
                 chat.append({"ts": ts, "kind": "礼物", "m": m, "text": ""})
             else:
                 chat.append({"ts": ts, "kind": "弹幕", "m": m, "text": ""})
@@ -2235,36 +2212,34 @@ class DouyinDanmakuPage(BasePage):
             else:
                 self._log_event(f"{ts} [{name}] {text}")
         elif name == "进场":
-            if m.get("memberCount"):
+            if m.get("memberCount") is not None:
                 set_field("online_count", m["memberCount"])
             self._log_event(f"{ts} [进场] {text}")
         elif name == "点赞":
-            # likeTotal 为本场累计点赞总数（弹幕姬行为），缺失时退化为 +1
-            if m.get("likeTotal"):
+            if m.get("likeTotal") is not None:
                 self._like_count = int(m["likeTotal"])
             else:
-                self._like_count += 1
+                self._like_count += m["likeCount"] if type(m.get("likeCount")) is int else 1
             self.like_label.setText(f"{self._like_count:,}")
             self.anchor_fields["like_count"].setText(f"{self._like_count:,}")
             self._log_event(f"{ts} [点赞] {text}")
         elif name == "关注":
-            if m.get("followCount"):
+            if m.get("followCount") is not None:
                 set_field("anchor_fans", m["followCount"])
             self._log_event(f"{ts} {text}")
-        elif name == "在线人数":
-            # WebcastRoomUserSeqMessage：静默更新左栏统计（真实数字，非"3万"文本）
-            # 注意 set_field 内部自行格式化，必须传原始 int（传 "36,680" 字符串
-            # 会 int() 抛异常，导致同分支的累计观看更新永远不执行——曾致"10万+"不变）
-            if m.get("roomTotal"):
-                set_field("online_count", m["roomTotal"])
-            if m.get("roomTotalUser"):
-                # 真实累计观看（varint），完整数字展示
-                self.anchor_fields["total_viewers"].setText(f"{int(m['roomTotalUser']):,}")
-        elif name == "直播数据":
-            # WebcastRoomStatsMessage：优先真实在线人数（varint），
-            # 避免高频的 display 文本（如"3万"）把真实数字冲掉
-            if m.get("roomTotal"):
-                self.anchor_fields["online_count"].setText(f"{int(m['roomTotal']):,}")
+        elif name in ("在线人数", "直播数据", "房间快照"):
+            # 全部按独立计数显示，0 也是有效值，缩略展示文本不能覆盖准确计数。
+            for field, key in (("online_count", "roomTotal"), ("total_viewers", "roomTotalUser"),
+                               ("anchor_fans", "followCount"), ("like_count", "likeTotal")):
+                if m.get(key) is not None:
+                    set_field(field, m[key])
+                elif name == "房间快照":
+                    display = short_count_text(m.get(key + "Str"))
+                    if display:
+                        self.anchor_fields[field].setText(display)
+            if m.get("likeTotal") is not None:
+                self._like_count = int(m["likeTotal"])
+                self.like_label.setText(f"{self._like_count:,}")
         elif name == "横幅":
             # WebcastInRoomBannerMessage：完整显示（活动名/规则/状态/任务进度，来自
             # f2 JSON 解析）。服务器同内容连发（实测 90 秒 176 条）只记录首条防刷屏，

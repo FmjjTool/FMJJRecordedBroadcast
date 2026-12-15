@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import threading
 import time
 from xml.sax.saxutils import escape
@@ -87,6 +88,105 @@ def _checked_message(name, text, metadata):
     return meta, stamp or int(time.time() * 1000)
 
 
+def _record_id(value):
+    if type(value) is str and re.fullmatch(r"[1-9][0-9]{0,19}", value) and int(value) < 2**64:
+        return value
+    return None
+
+
+def short_count_text(value):
+    """仅保留平台的数字缩写，不接受任意文本或把缩写换算成精确数。"""
+    if (type(value) is str and len(value) <= 16
+            and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:[万亿]\+?|\+)", value)):
+        return value
+    return None
+
+
+def _record_fields(m):
+    """录制与回放共用的业务字段白名单。0 和缺省分开，累计观看不代替在线人数。"""
+    fields = {}
+    for key in ("roomTotal", "memberCount", "roomTotalUser", "likeCount", "likeTotal", "followCount"):
+        value = m.get(key)
+        limit = 1_000_000_000 if key in ("roomTotal", "memberCount") else 2**63 - 1
+        if type(value) is int and 0 <= value <= limit:
+            fields[key] = value
+    for key in ("roomTotalStr", "roomTotalUserStr", "likeTotalStr", "followCountStr"):
+        value = m.get(key)
+        if short_count_text(value) or (key == "roomTotalUserStr" and type(value) is str
+                                      and re.fullmatch(r"[0-9]{1,19}|[0-9]{1,3}(?:,[0-9]{3}){1,6}", value)):
+            fields[key] = value
+    if m.get("source") in ("im", "ws", "room"):
+        fields["source"] = m["source"]
+    if _record_id(m.get("messageId")):
+        fields["messageId"] = m["messageId"]
+    stamp = m.get("serverTimestamp")
+    if type(stamp) is int and 1_000_000_000_000 <= stamp < 10_000_000_000_000:
+        fields["serverTimestamp"] = stamp
+    return fields
+
+
+def _combo_fields(m):
+    fields = {}
+    for key in ("repeatEnd", "repeatCount", "comboCount"):
+        value = m.get(key)
+        if type(value) is int and 0 <= value <= (1 if key == "repeatEnd" else 2**63 - 1):
+            fields[key] = value
+    return fields
+
+
+def _record_pieces(pieces):
+    if type(pieces) is not list:
+        return []
+    result = []
+    for part in pieces:
+        if type(part) is not dict:
+            continue
+        text = part.get("text") if type(part.get("text")) is str else ""
+        url = recordable_url(part.get("url"))
+        if text or url:
+            piece = {"type": 2 if url else 1, "text": text}
+            if url:
+                piece["url"] = url
+            result.append(piece)
+    return result
+
+
+def make_danmaku_record(name, text, metadata):
+    """同步录制、弹幕姬实时记录和回放包使用相同的有界快照，不透传协议包。"""
+    m, ts = _checked_message(name, text, metadata)
+    rec = {"method": m.get("type") or "", "timestamp": int(ts),
+           "content": m.get("content") or text or "",
+           "user": {"name": m.get("nickname") or ""}, **_record_fields(m)}
+    avatar = recordable_url(m.get("avatar"))
+    if avatar:
+        rec["user"]["avatar"] = avatar
+    if m.get("giftName") or rec["method"] in ("WebcastGiftMessage", "WebcastBindingGiftMessage"):
+        gift = {"name": m.get("giftName") or "礼物", "count": m.get("giftCount") or 1,
+                "price": m.get("giftPrice") or 0, "icon": recordable_url(m.get("giftIcon")),
+                **_combo_fields(m)}
+        if _record_id(m.get("giftId")):
+            gift["id"] = m["giftId"]
+        rec["gift"] = gift
+    pieces = _record_pieces(m.get("rtf"))
+    if pieces:
+        rec["rtfContent"] = pieces
+    # 输出字段名和换行也计入单条限额，不能让一条过长消息中断后续录制。
+    if len(json.dumps(rec, ensure_ascii=False, allow_nan=False).encode("utf-8")) >= 65536:
+        raise ValueError
+    return rec, m
+
+
+def replay_danmaku_fields(record):
+    """恢复可选的统计、时钟和连击信息，兼容没有这些字段的旧记录。"""
+    fields = _record_fields(record)
+    gift = record.get("gift")
+    if type(gift) is dict:
+        fields.update(_combo_fields(gift))
+        if _record_id(gift.get("id")):
+            fields["giftId"] = gift["id"]
+    return fields
+
+
 def _xml_text(value):
     """Replace XML 1.0 forbidden code points; keep original text in JSONL."""
     return escape("".join(char if (char in "\t\n\r" or 0x20 <= ord(char) <= 0xD7FF
@@ -119,6 +219,7 @@ class DanmakuRecorder:
         self._lock = threading.RLock()
         self._fetcher = None
         self._count = 0
+        self._received_push = False
         self._start_ms = int(time.time() * 1000)
 
     # ---------- 生命周期 ----------
@@ -214,8 +315,11 @@ class DanmakuRecorder:
                 self._log("弹幕连接尚未完整收尾（不影响视频录制）", "warn")
         self._close_files(journal, xml)
         if self.path and self.cleanup_ok and not self._write_failed:
-            self._log("弹幕录制已结束（%d 条）：%s"
-                      % (count, os.path.basename(self.path)), "info")
+            if self.platform == "douyin" and not self._received_push:
+                self._log("仅收到房间统计，未录到弹幕推送" if count else "本次未收到弹幕数据", "warn")
+            else:
+                self._log("弹幕录制已结束（%d 条）：%s"
+                          % (count, os.path.basename(self.path)), "info")
         return count
 
     def _close_files(self, journal, xml):
@@ -246,32 +350,13 @@ class DanmakuRecorder:
         if self._stopped:
             return
         try:
-            m, ts = _checked_message(name, text, m)
-            rec = {"method": m.get("type") or "", "timestamp": int(ts),
-                   "content": m.get("content") or text or "",
-                   "user": {"name": m.get("nickname") or ""}}
-            avatar = recordable_url(m.get("avatar"))
-            if avatar and rec["user"]["name"]:
-                rec["user"]["avatar"] = avatar
-            # 与弹幕姬回放包一致。零人也有效，累计观看量不能代替在线人数。
-            for key in ("roomTotal", "memberCount"):
-                value = m.get(key)
-                if type(value) is int and 0 <= value <= 1_000_000_000:
-                    rec[key] = value
-                    break
-            if m.get("giftName"):
-                rec["gift"] = {"name": m["giftName"], "count": m.get("giftCount") or 1,
-                               "price": m.get("giftPrice") or 0, "icon": m.get("giftIcon") or ""}
-            if m.get("rtf"):
-                rec["rtfContent"] = m["rtf"]
-            # 输出字段名和换行也计入单条限额，不能让一条过长消息中断后续录制。
-            if len(json.dumps(rec, ensure_ascii=False, allow_nan=False).encode("utf-8")) >= 65536:
-                raise ValueError
+            rec, m = make_danmaku_record(name, text, m)
+            ts = rec["timestamp"]
         except Exception:
             with self._lock:
                 if not self._stopped and not self._invalid_reported:
                     self._invalid_reported = True
-                    self._log("已忽略格式异常或超出限额的弹幕消息", "warn")
+                    self._log("已跳过格式无效或超出限额的弹幕消息", "warn")
             return
         with self._lock:
             if self._stopped:
@@ -290,7 +375,10 @@ class DanmakuRecorder:
                     encoded = line.encode("utf-8")
                     self._f.write_tail(self._xml_end, encoded + b"</i>")
                     self._xml_end += len(encoded)
-                self._count += 1
+                if not self._write_failed:
+                    self._count += 1
+                    if rec["method"] != "RoomSnapshot":
+                        self._received_push = True
             except Exception:
                 self._write_failed = True
                 journal, self._journal = self._journal, None

@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """抖音直播真实数据抓取器（供 GUI 调用的后台模块）。
 
-技术链路（已验证打通）：
+弹幕接入链路：
   1. room/enter 接口（web_rid 短号换 roomId）+ 主播信息
   2. im/fetch 接口（带 ttwid cookie）→ cursor / internalExt / pushServer
   3. Playwright 真实浏览器（真实指纹 + 真实 mssdk.js）→ frontierSign 生成有效签名
@@ -21,10 +21,13 @@ import time
 import json
 import threading
 import hashlib
+from collections import deque
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
 from toolbox import live_config_store
+from toolbox.avatar_cache import checked_url
 from toolbox.browser import launch as pw_launch
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
@@ -40,6 +43,7 @@ KNOWN_ROOM_IDS = {
 # Webcast 消息类型 → (中文名, 分类)
 # 分类：chat 弹幕 / gift 礼物 / member 进场 / like 点赞 / social 关注 / other 日志
 MSG_TYPES = {
+    "RoomSnapshot": ("房间快照", "other"),
     "WebcastChatMessage": ("弹幕", "chat"),
     "WebcastGiftMessage": ("礼物", "gift"),
     "WebcastBindingGiftMessage": ("礼物", "gift"),
@@ -93,16 +97,14 @@ def _query_enter(info, c, web_rid, cookie_str, cache, cache_key, *,
     room = (d.get("data", {}).get("data") or [{}])[0]
     if room.get("id_str"):
         info["roomId"] = room["id_str"]
-    owner = room.get("owner") or {}
+    owner = room.get("owner") if isinstance(room.get("owner"), dict) else {}
     if owner.get("nickname"):
         info["anchor"] = owner["nickname"]
     if room.get("title"):
         info["title"] = room["title"]
     if room.get("status") is not None:
         info["status"] = int(room["status"])
-    stats = room.get("stats") or {}
-    if stats.get("user_count_str"):
-        info["online"] = stats["user_count_str"]
+    _read_room_counts(info, room)
     # 封面 / 主播头像（弹幕姬左栏展示；web 端字段为 cover，兼容 cover_url）
     cover = room.get("cover") or room.get("cover_url") or {}
     if isinstance(cover, dict):
@@ -115,16 +117,6 @@ def _query_enter(info, c, web_rid, cookie_str, cache, cache_key, *,
         av_list = avatar.get("url_list") or []
         if av_list:
             info["avatar"] = av_list[0]
-    # 粉丝数 / 累计观看（字段名兼容多种）
-    fans = _pick(owner, "follower_count", "followers") or _pick(stats, "follower_count")
-    if fans is not None:
-        info["fans"] = _fmt_count(fans)
-    total = _pick(stats, "total_user", "total_user_str", "total_user_count")
-    if total is not None:
-        info["total_viewers"] = _fmt_count(total)
-    like = _pick(stats, "like_count", "like_count_str")
-    if like is not None:
-        info["like_count"] = _fmt_count(like)
     # 直播流（清晰度 → FLV 拉流地址），供预览播放 / 录制
     _set_room_streams(info, room.get("stream_url"))
     # 更新缓存（roomId 是稳定标识，缓存起来供风控时兜底）
@@ -322,9 +314,7 @@ def _page_room_state(room_num, cookie_str="", *, timeout=15):
     owner = room.get("owner") or {}
     if isinstance(owner, dict) and owner.get("nickname"):
         out["anchor"] = owner["nickname"]
-    stats = room.get("stats") or {}
-    if isinstance(stats, dict) and stats.get("user_count_str"):
-        out["online"] = stats["user_count_str"]
+    _read_room_counts(out, room)
     _set_room_streams(out, room.get("stream_url"))
     return out
 
@@ -377,8 +367,7 @@ def _fetch_by_room_id(room_id):
     owner = room.get("owner") or {}
     if isinstance(owner, dict) and owner.get("nickname"):
         out["anchor"] = owner["nickname"]
-    if room.get("user_count") not in (None, ""):
-        out["online"] = _fmt_count(room["user_count"])
+    _read_room_counts(out, room)
     cover = room.get("cover") or {}
     if isinstance(cover, dict):
         urls = cover.get("url_list") or []
@@ -597,19 +586,6 @@ def _load_room_cache():
 
 def _save_room_cache(entries):
     return live_config_store.update_rooms("douyin", entries)
-
-
-def _pick(d, *keys):
-    for k in keys:
-        if isinstance(d, dict) and d.get(k) is not None:
-            return d[k]
-    return None
-
-
-def _fmt_count(v):
-    if isinstance(v, (int, float)):
-        return f"{int(v):,}"
-    return str(v)
 
 
 # ==================== 设置存储 ====================
@@ -961,17 +937,17 @@ class _Reader:
                 raise ValueError("弹幕字段长度无效")
         return r
 
-    def str_(self, l):
-        v = bytes(self.b[self.p:self.p + l]).decode("utf-8", errors="replace")
-        self.p += l
-        return v
+    def str_(self, length):
+        return self.take(length).decode("utf-8", errors="replace")
 
-    def take(self, l):
-        v = bytes(self.b[self.p:self.p + l])
-        self.p += l
-        return v
+    def take(self, length):
+        start = self.p
+        self.skip(length)
+        return bytes(self.b[start:self.p])
 
     def skip(self, n):
+        if n < 0 or n > len(self.b) - self.p:
+            raise ValueError("弹幕字段不完整")
         self.p += n
 
     @property
@@ -1027,13 +1003,17 @@ def decode_push_frame(b):
             l = r.varint()
             if f == 5:  # headers map<str,str>
                 end = r.pos + l
+                if end > len(b):
+                    raise ValueError("弹幕帧头不完整")
                 key = val = None
                 while r.pos < end:
                     t2 = r.varint()
                     f2, w2 = t2 >> 3, t2 & 7
                     if w2 != 2:
-                        break
+                        raise ValueError("弹幕帧头字段无效")
                     l2 = r.varint()
+                    if l2 > end - r.pos:
+                        raise ValueError("弹幕帧头字段不完整")
                     if f2 == 1:
                         key = r.str_(l2)
                     elif f2 == 2:
@@ -1058,11 +1038,12 @@ def decode_push_frame(b):
 
 
 def decode_response(b):
-    """解码 Response → {needAck, cursor, internalExt, messages}。"""
+    """进房响应和推送共用同一套长度、条数和完整性检查。"""
+    if not isinstance(b, bytes) or not b or len(b) > _MAX_PUSH_PAYLOAD:
+        raise ValueError("弹幕响应无效或过大")
     r = _Reader(b)
     need_ack = False
-    cursor = None
-    internal_ext = None
+    cursor = internal_ext = push_server = None
     messages = []
     while r.pos < len(b):
         tag = r.varint()
@@ -1074,13 +1055,15 @@ def decode_response(b):
         elif w == 2:
             l = r.varint()
             if f == 1:
-                if len(messages) >= 4096 or l > len(b) - r.pos:
+                if len(messages) >= 4096:
                     raise ValueError("弹幕推送消息过多或不完整")
                 messages.append(r.take(l))
             elif f == 2:
                 cursor = r.str_(l)
             elif f == 5:
                 internal_ext = r.str_(l)
+            elif f == 10:
+                push_server = r.str_(l)
             else:
                 r.skip(l)
         elif w == 1:
@@ -1088,8 +1071,11 @@ def decode_response(b):
         elif w == 5:
             r.skip(4)
         else:
-            break
-    return {"needAck": need_ack, "cursor": cursor, "internalExt": internal_ext, "messages": messages}
+            raise ValueError("弹幕响应字段无效")
+        if not f:
+            raise ValueError("弹幕响应字段无效")
+    return {"needAck": need_ack, "cursor": cursor, "internalExt": internal_ext,
+            "pushServer": push_server, "messages": messages}
 
 
 def _parse_user(b, *, with_avatar=False):
@@ -1106,11 +1092,13 @@ def _parse_user(b, *, with_avatar=False):
                 if not with_avatar:
                     return nickname
             elif f == 9 and with_avatar and not avatar:
-                url = _parse_image_url(r.take(min(l, 8192))) or ""
+                data = r.take(min(l, 8192))
                 if l > 8192:
                     r.skip(l - 8192)
-                if url.startswith("https://") and len(url) <= 512:
-                    avatar = url
+                try:
+                    avatar = _parse_image_url(data, allowed=checked_url) or ""
+                except (IndexError, ValueError):
+                    pass  # 可选头像损坏仍保留昵称和消息
             else:
                 r.skip(l)
         elif w == 0:
@@ -1208,7 +1196,7 @@ def _scan_image_urls(b, depth=0):
     return urls
 
 
-def _parse_image_url(b):
+def _parse_image_url(b, *, allowed=None):
     """Image 结构 → URL。兼容两种布局：
     f1=纯 URL 字符串（ChatMessage 表情片段）；f1=嵌套消息{repeated f1=url_list
     双镜像, f2=uri, f5=颜色}（EmojiChat/VIP 表情）。返回首个 http URL 或 None。"""
@@ -1229,7 +1217,9 @@ def _parse_image_url(b):
                 continue
             s = d.decode("utf-8", errors="replace")
             if s.startswith("http"):
-                return s
+                if allowed is None or allowed(s):
+                    return s
+                continue  # 首个镜像不可用时尝试同一图片的下一地址
             # f1 是嵌套 Image（url_list）：再进一层取 repeated f1
             r2 = _Reader(d)
             while r2.pos < len(d):
@@ -1246,7 +1236,7 @@ def _parse_image_url(b):
                         break
                     if f2 == 1:
                         s2 = d2.decode("utf-8", errors="replace")
-                        if s2.startswith("http"):
+                        if s2.startswith("http") and (allowed is None or allowed(s2)):
                             return s2
                 elif w2 == 0:
                     r2.varint()
@@ -1547,14 +1537,101 @@ def _parse_banner_json(raw):
     return "；".join(outs) if outs else None
 
 
+def _exact_room_count(key, value):
+    if type(value) is str and _re.fullmatch(r"[0-9]{1,19}|[0-9]{1,3}(?:,[0-9]{3}){1,6}", value):
+        value = int(value.replace(",", ""))
+    limit = 1_000_000_000 if key == "online" else 2**63 - 1
+    return value if type(value) is int and 0 <= value <= limit else None
+
+
+def _short_count(value):
+    return (type(value) is str and len(value) <= 16
+            and _re.fullmatch(r"[0-9]+(?:\.[0-9]+)?(?:[万亿]\+?|\+)", value))
+
+
+def _read_room_counts(info, room):
+    """三种进房路径优先采用精确计数。缩略值只用于显示，不挡住其它有效字段。"""
+    stats = room.get("stats") if isinstance(room.get("stats"), dict) else {}
+    owner = room.get("owner") if isinstance(room.get("owner"), dict) else {}
+    candidates = {
+        "online": (room.get("user_count"), stats.get("user_count"), stats.get("user_count_str")),
+        "fans": (owner.get("follower_count"), owner.get("followers"), stats.get("follower_count")),
+        "total_viewers": (stats.get("total_user"), stats.get("total_user_count"), stats.get("total_user_str")),
+        "like_count": (stats.get("like_count"), stats.get("like_count_str")),
+    }
+    for key, values in candidates.items():
+        display = None
+        for value in values:
+            count = _exact_room_count(key, value)
+            if count is not None:
+                info[key] = f"{count:,}"
+                break
+            if not display and _short_count(value):
+                display = value
+        else:
+            if display:
+                info[key] = display
+
+
+def _room_snapshot(info):
+    """只取本次直播的计数，缩略显示值独立保存，不用缓存补人数。"""
+    if info.get("status") != 2 or info.get("from_cache"):
+        return {}
+    counts = {}
+    for key, field in (("online", "roomTotal"), ("total_viewers", "roomTotalUser"),
+                       ("like_count", "likeTotal"), ("fans", "followCount")):
+        value = info.get(key)
+        count = _exact_room_count(key, value)
+        if count is not None:
+            counts[field] = count
+        elif _short_count(value):
+            counts[field + "Str"] = value
+    return {"type": "RoomSnapshot", "source": "room", **counts} if counts else {}
+
+
+def _common_clock(data):
+    """只取 Common 的消息号和生成时间。可选字段异常不影响正文。"""
+    r = _Reader(data)
+    msg_id = stamp = None
+    try:
+        while r.pos < len(data):
+            tag = r.varint()
+            f, w = tag >> 3, tag & 7
+            if w == 0:
+                v = r.varint()
+                if f == 2 and 0 < v < 2**64:
+                    msg_id = str(v)
+                elif f == 4:
+                    if 1_000_000_000 <= v < 10_000_000_000:
+                        v *= 1000
+                    if 1_000_000_000_000 <= v < 10_000_000_000_000:
+                        stamp = v
+            elif w == 2:
+                r.skip(r.varint())
+            elif w in (1, 5):
+                r.skip(8 if w == 1 else 4)
+            else:
+                return None, None
+            if not f:
+                return None, None
+            if msg_id and stamp:
+                break
+    except (IndexError, ValueError):
+        return None, None
+    return msg_id, stamp
+
+
 def extract_msg(m):
-    """解码单条 Message（对应 JS extractMsg），返回与旧版相同结构的 dict。"""
+    """解码单条业务消息。长 ID 用十进制字符串，时间统一为毫秒。"""
     r0 = _Reader(m)
+    message_id = server_ts = None
     method = None
     payload = None
     while r0.pos < len(m):
         tag = r0.varint()
         f, w = tag >> 3, tag & 7
+        if not f:
+            raise ValueError("弹幕消息字段无效")
         if w == 2:
             l = r0.varint()
             d = r0.take(l)
@@ -1563,16 +1640,18 @@ def extract_msg(m):
             elif f == 2:
                 payload = d
         elif w == 0:
-            r0.varint()
+            v = r0.varint()
+            if f == 3 and 0 < v < 2**64:
+                message_id = str(v)
         elif w == 1:
             r0.skip(8)
         elif w == 5:
             r0.skip(4)
         else:
-            break
-    if payload is None:
-        payload = m
-    mtype = method or ""
+            raise ValueError("弹幕消息字段无效")
+    if not payload or not method or not _re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,255}", method):
+        raise ValueError("弹幕消息类型或正文无效")
+    mtype = method
     if mtype == "WebcastBindingGiftMessage":
         # 实测 payload 多包一层：{f1: 真正 body, f2: Common}，剥壳后与 GiftMessage 同构
         rb = _Reader(payload)
@@ -1595,16 +1674,19 @@ def extract_msg(m):
                 break
 
     user_field = _USER_FIELD_MAP.get(mtype)
-    r = _Reader(payload)
+    # 未识别的业务类型保留外层类型、编号和已有的文本摘要，不套用已知字段布局。
+    r = _Reader(payload if mtype in MSG_TYPES else b"")
     nickname = content = gift_name = gift_price = gift_icon = None
     avatar = ""
     combo_count = repeat_count = action = tray_text = None
-    repeat_end = gift_count = like_total = like_count = follow_count = None
+    repeat_end = gift_id = like_total = like_count = follow_count = None
     room_total = room_total_user = room_total_user_str = member_count = rtf = None
     banner_json = hot_label = lottery_json = None
-    while r.pos < len(payload):
+    while r.pos < len(r.b):
         tag = r.varint()
         f, w = tag >> 3, tag & 7
+        if not f:
+            raise ValueError("弹幕正文字段无效")
         if w == 0:
             v = r.varint()
             if f == 5:
@@ -1619,7 +1701,7 @@ def extract_msg(m):
                     follow_count = v
             elif f == 2:
                 if mtype in _GIFT_TYPES:
-                    gift_count = v
+                    gift_id = str(v) if 0 < v < 2**64 else None
                 elif mtype == "WebcastLikeMessage":
                     like_count = v
             elif f == 3:
@@ -1638,7 +1720,10 @@ def extract_msg(m):
         elif w == 2:
             l = r.varint()
             d = r.take(l)
-            if f == user_field:
+            if f == 1:
+                inner_id, server_ts = _common_clock(d)
+                message_id = message_id or inner_id
+            elif f == user_field:
                 nickname, avatar = _parse_user(d, with_avatar=True)
             elif f == 3 and mtype not in ("WebcastLikeMessage", "WebcastRoomUserSeqMessage"):
                 content = d.decode("utf-8", errors="replace")
@@ -1671,16 +1756,18 @@ def extract_msg(m):
                 t = _parse_tray_info(d)
                 if t:
                     tray_text = t
-            elif f == 41 and mtype == "WebcastChatMessage":
-                rtf = _parse_pieces(d)
-            elif f == 4 and mtype == "WebcastEmojiChatMessage":
-                rtf = _parse_pieces(d)
+            elif ((f == 41 and mtype == "WebcastChatMessage")
+                  or (f == 4 and mtype == "WebcastEmojiChatMessage")):
+                try:
+                    rtf = _parse_pieces(d)
+                except (IndexError, ValueError):
+                    pass  # 可选富文本损坏时保留原始文字。
         elif w == 1:
             r.skip(8)
         elif w == 5:
             r.skip(4)
         else:
-            break
+            raise ValueError("弹幕正文字段无效")
 
     out_content = ""
     if mtype in _GIFT_TYPES:
@@ -1741,8 +1828,9 @@ def extract_msg(m):
 
     return {
         "type": mtype, "nickname": nickname, "content": out_content,
-        "avatar": avatar,
+        "avatar": avatar, "messageId": message_id, "serverTimestamp": server_ts,
         "giftName": gift_name, "giftPrice": gift_price, "giftIcon": gift_icon,
+        "giftId": gift_id, "repeatCount": repeat_count, "comboCount": combo_count,
         "repeatEnd": repeat_end,
         "giftCount": repeat_count if repeat_count is not None else (combo_count if combo_count is not None else 1),
         "likeTotal": like_total, "likeCount": like_count, "followCount": follow_count,
@@ -1778,7 +1866,7 @@ class DouyinLiveFetcher:
 
     def __init__(self, room_num, on_message=None, on_room_info=None, on_status=None):
         """
-        on_message(name, text): 收到一条消息。name 为中文类型（弹幕/礼物/进场/点赞/关注...），text 为内容。
+        on_message(name, text, fields): 收到一条消息。name 为中文类型（弹幕/礼物/进场/点赞/关注...），text 为内容。
         on_room_info(info): 房间信息 dict（anchor/title/online/status...）。
         on_status(status, msg): 状态变化（connecting/connected/disconnected/error）。
         """
@@ -1789,11 +1877,13 @@ class DouyinLiveFetcher:
         self._stop = threading.Event()
         self._captcha_event = threading.Event()
         self._thread = None
+        self._initial_messages = set()
 
     def start(self):
         if self._thread and self._thread.is_alive():
             return
         self._stop.clear()
+        self._initial_messages.clear()
         self._captcha_event.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
@@ -1843,14 +1933,18 @@ class DouyinLiveFetcher:
         """在页面发请求前布好 im/fetch 响应捕获，返回收集列表。
 
         注意：handler 里只存 response 对象，**不读 body**（sync API 在事件
-        回调里读 body 会重入报错）；body 由 _prep_from_capture 延后读取。
+        回调里读 body 会重入报错），业务处理时再读取并使用响应到达时间。
         """
-        holder = []
+        holder = deque(maxlen=64)
 
         def _on_resp(resp):
             try:
-                if "/webcast/im/fetch/" in resp.url and resp.status == 200:
-                    holder.append(resp)
+                url = urlsplit(resp.url)
+                if (resp.status == 200 and url.scheme == "https" and url.port in (None, 443)
+                        and url.username is None and url.password is None
+                        and (url.hostname or "").endswith(".douyin.com")
+                        and url.path.rstrip("/") == "/webcast/im/fetch"):
+                    holder.append((resp, int(time.time() * 1000)))
             except Exception:
                 pass
 
@@ -1862,78 +1956,75 @@ class DouyinLiveFetcher:
 
     @staticmethod
     def _parse_im_body(body):
-        """从 im/fetch 响应体（Response protobuf）取 cursor/internalExt/pushServer。
-
-        字段号与 _PREP_JS 里一致：2=cursor 5=internalExt 10=pushServer。
-        """
-        out = {}
-        r = _Reader(body)
-        try:
-            while r.pos < len(body):
-                tag = r.varint()
-                f, w = tag >> 3, tag & 7
-                if w == 2:
-                    ln = r.varint()
-                    if f == 2:
-                        out["cursor"] = r.str_(ln)
-                    elif f == 5:
-                        out["internalExt"] = r.str_(ln)
-                    elif f == 10:
-                        out["pushServer"] = r.str_(ln)
-                    else:
-                        r.skip(ln)
-                elif w == 0:
-                    r.varint()
-                elif w == 1:
-                    r.skip(8)
-                elif w == 5:
-                    r.skip(4)
-                else:
-                    break
-        except Exception:
+        if not isinstance(body, bytes) or not body or body[:1] in (b"{", b"["):
             return {}
-        return out
+        try:
+            return decode_response(body)
+        except (IndexError, ValueError):
+            return {}
 
-    @classmethod
-    def _prep_from_capture(cls, page, holder, info, wait=12.0):
-        """截页面自身 im/fetch 的响应，解析出 WS 连接参数（含 did）。
-
-        为什么不再自己 fetch：2026-10 起抖音对 im/fetch 的 a_bogus 与
-        user_unique_id 校验收紧——自己拼参数（a_bogus 占位 '00000000'、
-        user_unique_id 用固定值）只会拿到 200 + application/json + **空体**，
-        cursor/internalExt/pushServer 全缺，于是旧路径直接报
-        「连接参数不完整（可能被抖音风控拦截）」。而页面自己发的那条请求
-        签名与 did 都是真的，直接截它的响应体解析即可。
-        """
-        want = str(info.get("roomId") or "")
-        deadline = time.time() + wait
-        resp = None
-        while time.time() < deadline:
-            for r in list(holder):
-                try:
-                    if want and f"room_id={want}" not in r.url:
-                        continue
-                except Exception:
-                    continue
-                resp = r
-                break
-            if resp is not None:
+    def _dispatch_messages(self, messages, received_ms, source):
+        """进房、首帧和后续推送共用回调。只消除有 ID 且内容完全一致的进房重叠。"""
+        received = False
+        for raw in messages:
+            if self._stop.is_set():
                 break
             try:
-                page.wait_for_timeout(200)
+                event = extract_msg(raw)
             except Exception:
-                break
-        if resp is None:
+                # 一个未知消息体不能中断同批后续消息和 WS 应答。
+                continue
+            method = event.get("type")
+            if not method or method == "RoomSnapshot":
+                continue
+            received = True  # 首个 WS 消息即使与进房批次重复，也能证明收到业务推送。
+            if event.get("messageId") and (source == "im" or self._initial_messages):
+                digest = hashlib.sha256(raw).digest()
+                if digest in self._initial_messages:
+                    continue
+                if source == "im" and len(self._initial_messages) < 4096:
+                    self._initial_messages.add(digest)
+            event.update(ts=received_ms, source=source)
+            name = MSG_TYPES.get(method, (method if len(method) <= 64 else "其他消息", "other"))[0]
+            line = self._format_line(name, event.get("nickname"), event.get("content"))
+            self._emit(self.on_message, name, line or "", event)
+        return received
+
+    def _prep_from_capture(self, page, holder, info, wait=12.0):
+        """依次消费本房间进房响应。空响应不抢占后续有效批次，消息先于 WS 交付。"""
+        want = str(info.get("roomId") or "")
+        if not want:
             return {}
+        deadline = time.monotonic() + wait
+        while not self._stop.is_set() and time.monotonic() < deadline:
+            if not holder:
+                try:
+                    page.wait_for_timeout(200)
+                except Exception:
+                    return {}
+                continue
+            parsed = self._consume_im_response(holder.popleft(), want)
+            if parsed:
+                return parsed
+        return {}
+
+    def _consume_im_response(self, captured, want):
+        """消费一批本房间的消息，连接信息缺失时仍交付该批业务数据。"""
+        resp, received_ms = captured
         try:
-            body = resp.body()
+            query = parse_qs(urlsplit(resp.url).query, keep_blank_values=True, max_num_fields=256)
+            if not want or query.get("room_id") != [want]:
+                return {}
+            size = resp.headers.get("content-length")
+            if size is not None and not 0 < int(size) <= _MAX_PUSH_PAYLOAD:
+                return {}
+            parsed = self._parse_im_body(resp.body())
         except Exception:
             return {}
-        if not body or len(body) < 32:
+        if not parsed:
             return {}
-        parsed = cls._parse_im_body(body)
-        if not (parsed.get("cursor") and parsed.get("internalExt")
-                and parsed.get("pushServer")):
+        self._dispatch_messages(parsed.pop("messages"), received_ms, "im")
+        if not (parsed.get("cursor") and parsed.get("internalExt") and parsed.get("pushServer")):
             return {}
         # did：页面自己的 user_unique_id（internalExt 的 wss_push_did 最可靠，
         # 退而求其次从请求 URL 取）——WS 的 user_unique_id 必须与 fetch 时一致
@@ -1942,23 +2033,30 @@ class DouyinLiveFetcher:
         if m:
             did = m.group(1)
         if not did:
-            try:
-                import urllib.parse as _up
-                q = _up.parse_qs(resp.url.split("?", 1)[1])
-                did = (q.get("user_unique_id") or [""])[0]
-            except Exception:
-                did = ""
+            did = (query.get("user_unique_id") or [""])[0]
         parsed["did"] = did
         return parsed
 
-    @classmethod
-    def _prep_ws_params(cls, page, holder, info, md5hex):
+    def _prep_ws_params(self, page, holder, info, md5hex):
         """拿 WS 连接参数：优先截页面自身的 im/fetch 响应，失败回退旧的自造请求。
 
         返回 cursor/internalExt/pushServer/signature/uniqueId/screenW/H；
         失败时带 result='missing'（或 error），由调用方统一报错。
         """
-        cap = cls._prep_from_capture(page, holder, info)
+        cap = self._prep_from_capture(page, holder, info)
+        try:
+            return self._resolve_ws_params(page, cap, info, md5hex)
+        finally:
+            # 切换到推送前，处理准备期间已到达的批次。只消费现有队列，不额外等包。
+            want = str(info.get("roomId") or "")
+            for _ in range(len(holder)):
+                if self._stop.is_set():
+                    break
+                self._consume_im_response(holder.popleft(), want)
+
+    def _resolve_ws_params(self, page, cap, info, md5hex):
+        if self._stop.is_set():
+            return {"result": "missing"}
         if cap:
             did = cap.get("did") or info["uniqueId"]
             # 握手签名与 user_unique_id 必须同源：用同一个 did 重算 stub md5
@@ -1969,8 +2067,8 @@ class DouyinLiveFetcher:
                     """m => { const s = window.byted_acrawler.frontierSign({'X-MS-STUB': m});
                               return [s['X-Bogus'], screen.width, screen.height]; }""",
                     md5hex2)
-            except Exception as e:
-                print(f"[抖音直播] 握手签名生成失败: {e}")
+            except Exception:
+                pass
             if sig:
                 return {"cursor": cap["cursor"], "internalExt": cap["internalExt"],
                         "pushServer": cap["pushServer"], "signature": sig,
@@ -1980,8 +2078,8 @@ class DouyinLiveFetcher:
             return page.evaluate(_PREP_JS, {"roomId": info["roomId"],
                                             "uniqueId": info["uniqueId"],
                                             "md5hex": md5hex})
-        except Exception as e:
-            return {"error": f"参数获取异常: {e}"}
+        except Exception:
+            return {"error": "弹幕连接参数获取异常"}
 
     @staticmethod
     def _format_line(name, nickname, content):
@@ -2011,6 +2109,7 @@ class DouyinLiveFetcher:
         try:
             self._emit(self.on_status, "connecting", "正在获取房间信息...")
             info = fetch_room_info(self.room_num)
+            received_ms = int(time.time() * 1000)
             self._emit(self.on_room_info, info)
             if not info.get("roomId"):
                 self._emit(self.on_status, "error", info.get("error") or "未获取到房间信息（直播间可能不存在或已结束）")
@@ -2021,8 +2120,14 @@ class DouyinLiveFetcher:
                            f"主播当前未开播（房间 {self.room_num}）")
                 return
 
+            if self._stop.is_set():
+                return
+            snapshot = _room_snapshot(info)
+            if snapshot:
+                self._emit(self.on_message, "房间快照", "", dict(snapshot, ts=received_ms))
+
             md5hex = stub_md5(info["roomId"], info["uniqueId"])
-            self._emit(self.on_status, "connecting", "正在建立弹幕通道（过风控，确认收流后释放 Cookie）...")
+            self._emit(self.on_status, "connecting", "正在连接弹幕，等待平台推送…")
 
             from toolbox.browser_process import sync_playwright
             with sync_playwright() as p:
@@ -2041,7 +2146,7 @@ class DouyinLiveFetcher:
                         except Exception:
                             pass
 
-                browser = pw_launch(p, headless=True)
+                browser = pw_launch(p, headless=True, args=["--mute-audio"])
                 ctx = browser.new_context(**ctx_kwargs)
                 _inject_cookie(ctx)
                 page = ctx.new_page()
@@ -2063,7 +2168,7 @@ class DouyinLiveFetcher:
                     self._emit(self.on_status, "captcha", "检测到抖音风控，请在弹出的浏览器窗口手动完成验证码...")
                     # 切换有头浏览器，弹出验证窗口，等待用户手动过验证码
                     # 可见窗口（验证码弹窗）走统一浏览器层（Edge → Chrome → 默认）
-                    browser = pw_launch(p, headless=False)
+                    browser = pw_launch(p, headless=False, args=["--mute-audio"])
                     ctx = browser.new_context(**ctx_kwargs)
                     _inject_cookie(ctx)
                     page = ctx.new_page()
@@ -2085,9 +2190,12 @@ class DouyinLiveFetcher:
                     self._emit(self.on_status, "connecting", "验证通过，继续连接...")
 
                 result = self._prep_ws_params(page, cap, info, md5hex)
+                if self._stop.is_set():
+                    browser.close()
+                    return
                 if result.get("error"):
                     browser.close()
-                    self._emit(self.on_status, "error", f"连接失败: {result['error']}")
+                    self._emit(self.on_status, "error", "连接弹幕失败，房间信息不完整，请稍后重试")
                     return
                 if result.get("result") == "missing":
                     browser.close()
@@ -2129,8 +2237,8 @@ class DouyinLiveFetcher:
 
                 try:
                     self._ws_loop(result, info, release=_release_browser)
-                except Exception as e:
-                    self._emit(self.on_status, "error", f"弹幕连接异常: {e}")
+                except Exception:
+                    self._emit(self.on_status, "error", "连接弹幕失败，未能持续接收推送，请稍后重试")
                 finally:
                     _release_browser()
                     # 终态统一在此上报一次（覆盖握手失败/心跳失败/recv 断开/空帧/手动停止全部路径），
@@ -2138,15 +2246,12 @@ class DouyinLiveFetcher:
                     self._emit(self.on_status, "disconnected",
                                "已停止" if self._stop.is_set() else "直播已结束 / 连接断开")
                 return
-        except Exception as e:
-            self._emit(self.on_status, "error", f"抓取异常: {e}")
+        except Exception:
+            self._emit(self.on_status, "error", "连接弹幕失败，未能完成进房，请稍后重试")
             return
 
     def _ws_loop(self, params, info, release=None):
-        """Python 原生 WebSocket 弹幕循环（仅带 ttwid 匿名凭证，不占用账号 Cookie）。
-
-        release: 确认收流后的回调（关浏览器释放登录 Cookie）；未确认前绝不调用。
-        """
+        """首个有效业务推送确认连接。空包和心跳不确认，失败或停止时释放资源。"""
         import websocket
         ws_url = build_ws_url(
             params["pushServer"], info["roomId"],
@@ -2158,128 +2263,62 @@ class DouyinLiveFetcher:
         if params.get("wsCookie"):
             headers.append("Cookie: " + params["wsCookie"])
         ws = websocket.WebSocket()
-        ws.connect(ws_url, header=headers, timeout=10)
-        ws.settimeout(2)
-        ws.send(_heartbeat())
-
-        # 首帧确认：握手通过且收到服务端推送（出弹幕/在线人数等）才算连通。
-        # 确认前保持浏览器（Cookie 链接）不释放；超时/断开则明确报错。
-        confirm_deadline = time.time() + 20
-        first_frame = None
-        last_hb = time.time()
-        while not self._stop.is_set() and time.time() < confirm_deadline:
-            if time.time() - last_hb >= 10:
-                try:
-                    ws.send(_heartbeat())
-                    last_hb = time.time()
-                except Exception:
+        confirmed = False
+        try:
+            ws.connect(ws_url, header=headers, timeout=10)
+            ws.settimeout(2)
+            ws.send(_heartbeat())
+            last_hb = time.monotonic()
+            confirm_deadline = last_hb + 20
+            while not self._stop.is_set():
+                now = time.monotonic()
+                if not confirmed and now >= confirm_deadline:
                     break
-            try:
-                raw = ws.recv()
-            except websocket.WebSocketTimeoutException:
-                continue
-            except Exception:
-                break
-            if isinstance(raw, bytes) and 0 < len(raw) <= _MAX_PUSH_BYTES:
-                # 首包也可能含礼物、弹幕和人数。记下收包时刻，避免释放浏览器耗时影响对齐。
-                first_frame = (raw, int(time.time() * 1000))
-                break
-        if first_frame is None:
-            try:
-                ws.close()
-            except Exception:
-                pass
-            if release:
-                release()
-            if self._stop.is_set():
-                return
-            raise RuntimeError("弹幕通道未确认收流（20 秒内无服务端推送，可能被风控）")
-
-        # 弹幕已确认推送：此刻释放登录 Cookie（关浏览器），WS 靠握手凭证维持
-        if release:
-            release()
-        if params.get("guest"):
-            self._emit(self.on_status, "connected",
-                       f"已连接 · 房间 {self.room_num}（游客态：无登录凭证，礼物消息收不到）")
-        else:
-            self._emit(self.on_status, "connected",
-                       f"已连接 · 房间 {self.room_num}（已确认收流，Cookie 已释放）")
-        last_hb = time.time()
-        while not self._stop.is_set():
-            # 心跳：每 10 秒
-            if time.time() - last_hb >= 10:
-                try:
+                if now - last_hb >= 10:
                     ws.send(_heartbeat())
-                except Exception:
-                    break
-                last_hb = time.time()
-            if first_frame is not None:
-                raw, now_ms = first_frame
-                first_frame = None
-            else:
+                    last_hb = now
                 try:
                     raw = ws.recv()
                 except websocket.WebSocketTimeoutException:
                     continue
-                except Exception:
+                except websocket.WebSocketConnectionClosedException:
                     break
                 if not raw:
                     break
                 if not isinstance(raw, bytes) or len(raw) > _MAX_PUSH_BYTES:
                     continue
-                now_ms = int(time.time() * 1000)
-            try:
-                frame = decode_push_frame(raw)
-            except Exception:
-                continue
-            payload = frame.get("payload")
-            headers = frame.get("headers") or {}
-            if payload and headers.get("compress_type") == "gzip":
+                received_ms = int(time.time() * 1000)
                 try:
-                    with _gzip.GzipFile(fileobj=_io.BytesIO(payload)) as stream:
-                        payload = stream.read(_MAX_PUSH_PAYLOAD + 1)
-                    if len(payload) > _MAX_PUSH_PAYLOAD:
+                    frame = decode_push_frame(raw)
+                    payload = frame.get("payload")
+                    if not payload:
                         continue
+                    frame_headers = frame.get("headers") or {}
+                    if frame_headers.get("compress_type") == "gzip":
+                        with _gzip.GzipFile(fileobj=_io.BytesIO(payload)) as stream:
+                            payload = stream.read(_MAX_PUSH_PAYLOAD + 1)
+                    response = decode_response(payload)
                 except Exception:
-                    continue
-            if not payload:
-                continue
-            need_ack = False
-            ext = headers.get("im-internal_ext", "")
-            try:
-                res = decode_response(payload)
-                if res["needAck"]:
-                    need_ack = True
-                if res["internalExt"]:
-                    ext = res["internalExt"]
-            except Exception:
-                res = None
-            if res:
-                for m in res["messages"]:
-                    if self._stop.is_set():
-                        break
-                    try:
-                        e = extract_msg(m)
-                    except Exception:
-                        continue
-                    if not e.get("type"):
-                        continue
-                    e["ts"] = now_ms
-                    name, _cat = MSG_TYPES.get(e["type"], (e["type"], "other"))
-                    line = self._format_line(name, e.get("nickname", ""), e.get("content", ""))
-                    if line:
-                        self._emit(self.on_message, name, line, e)
-                    else:
-                        self._emit(self.on_message, name, "", e)
-            if need_ack:
-                try:
+                    continue  # 不能让一个损坏的帧打断后续接收。
+                received = self._dispatch_messages(response["messages"], received_ms, "ws")
+                if response["needAck"]:
+                    ext = response["internalExt"] or frame_headers.get("im-internal_ext", "")
                     ws.send(_ack_msg(ext, frame.get("logId")))
-                except Exception:
-                    break
-        try:
-            ws.close()
-        except Exception:
-            pass
+                if received and not confirmed and not self._stop.is_set():
+                    confirmed = True
+                    if release:
+                        release()
+                    note = "游客模式，部分礼物消息可能缺失" if params.get("guest") else "已收到推送"
+                    self._emit(self.on_status, "connected", f"已连接 · 房间 {self.room_num}（{note}）")
+            if not confirmed and not self._stop.is_set():
+                raise RuntimeError("未收到有效的弹幕推送")
+        finally:
+            try:
+                ws.close()
+            except Exception:
+                pass
+            if release and not confirmed:
+                release()
 
 
 # 弹幕姬页统一抓取器入口（bili_live.LiveFetcher 同名同构）

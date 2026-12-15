@@ -35,6 +35,7 @@ from typing import Callable, Optional
 from PIL import Image, ImageDraw
 
 from . import avatar_cache, image_render
+from .danmaku_recorder import short_count_text
 from . import timeline as TL
 from . import timecode as TC
 from .media_runtime import media_process_environment
@@ -50,7 +51,7 @@ CHAT_TYPES = {"WebcastChatMessage": "chat", "WebcastEmojiChatMessage": "chat",
               "WebcastGiftMessage": "gift", "WebcastBindingGiftMessage": "gift",
               "DANMU_MSG": "chat", "SEND_GIFT": "gift"}
 # 在线观众：房间人数序列 / 房间统计消息带真实人数，只用于顶部「在线观众」
-STAT_TYPES = {"WebcastRoomUserSeqMessage", "WebcastRoomStatsMessage",
+STAT_TYPES = {"RoomSnapshot", "WebcastRoomUserSeqMessage", "WebcastRoomStatsMessage",
               "WebcastMemberMessage", "ONLINE_RANK_COUNT"}
 _MAX_EVENT_BYTES = 16 * 1024 * 1024
 _MAX_EVENTS = 50000
@@ -278,6 +279,8 @@ def load_events(path, *, checkpoint=None) -> list[dict]:
             continue
         if method in STAT_TYPES:
             online = _online_number(m)
+            if online is None and method == "RoomSnapshot":
+                online = short_count_text(m.get("roomTotalStr"))
             if online is not None:
                 events.append({"ts": ts, "kind": "stats", "online": online})
             continue
@@ -301,6 +304,7 @@ def load_events(path, *, checkpoint=None) -> list[dict]:
         events.append({"ts": ts, "kind": kind, "nick": nick, "body": body,
                        "gift_name": str(gift.get("name") or "")[:80],
                        "gift_count": count, "gift_price": price,
+                       "repeat_end": type(gift.get("repeatEnd")) is int and gift["repeatEnd"] == 1,
                        "avatar": avatar_cache.checked_url(user.get("avatar")) or ""})
     events.sort(key=lambda e: e["ts"])
     return events
@@ -539,7 +543,10 @@ def _gift_ledger_add(sessions, rank, e, wall_s):
     delta = max(0, e["gift_count"] - settled)
     if e["gift_count"] == 1 and sess:
         delta = 1
-    sessions[key] = {"count": max(e["gift_count"], settled), "time": wall_s}
+    if e.get("repeat_end"):
+        sessions.pop(key, None)
+    else:
+        sessions[key] = {"count": max(e["gift_count"], settled), "time": wall_s}
     if delta:
         row = rank.setdefault(e["nick"], {"giftCount": 0, "totalValue": 0})
         row["giftCount"] += delta
@@ -552,7 +559,7 @@ def _clock_text(wall_ms) -> str:
     return datetime.fromtimestamp(wall_ms / 1000, BEIJING).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _online_at(stat_ts, stat_val, wall_ms) -> Optional[int]:
+def _online_at(stat_ts, stat_val, wall_ms) -> Optional[int | str]:
     """取 wall_ms 时刻最近一次上报的在线人数。"""
     if not stat_ts:
         return None
@@ -680,7 +687,7 @@ class _Overlay:
             return self._top
         layer = Image.new("RGBA", (lay.sidebar_w, max(1, lay.top)), (0, 0, 0, 0))
         draw = ImageDraw.Draw(layer)
-        shown = format(online, ",") if isinstance(online, int) else "—"
+        shown = format(online, ",") if isinstance(online, int) else (short_count_text(online) or "—")
         draw.text((12 * lay.scale, 6 * lay.scale), "在线观众：" + shown,
                   font=_font(14 * lay.scale), fill="#e5e7eb")
         draw.text((12 * lay.scale, 34 * lay.scale), "礼物贡献榜",
