@@ -22,14 +22,14 @@ from datetime import datetime
 
 from PySide6.QtCore import (QAbstractTableModel, QDateTime, QEvent, QModelIndex, QObject,
                             QSize, Qt, QTimer, Signal)
-from PySide6.QtGui import QAction, QBrush, QColor, QFont
+from PySide6.QtGui import QAction, QBrush, QColor, QFont, QPalette, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDateTimeEdit, QDialog,
     QDialogButtonBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout,
     QHeaderView, QInputDialog, QLabel, QLineEdit, QMainWindow, QMenu,
     QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton, QSpinBox, QSplitter,
-    QSizePolicy, QStackedWidget, QStatusBar, QTableView,
-    QVBoxLayout, QWidget,
+    QSizePolicy, QStackedWidget, QStatusBar, QStyledItemDelegate, QStyle,
+    QStyleOptionViewItem, QTableView, QVBoxLayout, QWidget,
 )
 
 from toolbox import live_record as LR
@@ -95,6 +95,28 @@ def _open_dir(path):
         os.startfile(path)  # noqa: S606
     except Exception:
         pass
+
+
+class _AnchorItemDelegate(QStyledItemDelegate):
+    """沿用原生 delegate 绘制内容，只把焦点格换成整格 1px 高亮边框。
+
+    带勾选指示器的焦点项交给基础样式绘制时，会在勾选框右侧文本区单独画
+    一块渐变焦点框；去掉焦点状态再统一描边，勾选、文字与选中态仍由原生绘制。
+    """
+
+    def paint(self, painter, option, index):
+        focused = bool(option.state & QStyle.StateFlag.State_HasFocus)
+        if focused:
+            option = QStyleOptionViewItem(option)
+            option.state &= ~QStyle.StateFlag.State_HasFocus
+        super().paint(painter, option, index)
+        if not focused:
+            return
+        painter.save()
+        painter.setPen(QPen(option.palette.color(QPalette.ColorRole.Highlight), 1))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(option.rect.adjusted(0, 0, -1, -1))
+        painter.restore()
 
 
 class AnchorModel(QAbstractTableModel):
@@ -358,8 +380,8 @@ class PlatformPane(QWidget):
         split = QSplitter(Qt.Orientation.Vertical)
         self.model = AnchorModel(self.manager, self)
         self.table = QTableView()
-        self.table.setObjectName("liveRecordAnchorTable")
         self.table.setModel(self.model)
+        self.table.setItemDelegate(_AnchorItemDelegate(self.table))
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -387,11 +409,6 @@ class PlatformPane(QWidget):
         self.table.customContextMenuRequested.connect(self._on_menu)
         self.table.doubleClicked.connect(self._on_double)
         # 勾选由原生 delegate 经 CheckStateRole 处理，clicked 中再次反转会抵消点击。
-        # Fusion 把带勾选指示器的焦点单元格框画在文本区，呈现为一块半透明色块；
-        # 按主题规范把焦点态统一成整格 1px 高亮边框，不改勾选绘制与命中。
-        self.table.setStyleSheet(
-            "QTableView#liveRecordAnchorTable::item:focus {"
-            " border: 1px solid palette(highlight); }")
 
         logbox = QWidget()
         lv = QVBoxLayout(logbox)
