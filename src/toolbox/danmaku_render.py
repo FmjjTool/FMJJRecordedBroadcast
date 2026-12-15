@@ -34,22 +34,24 @@ from typing import Callable, Optional
 
 from PIL import Image, ImageDraw
 
-from . import image_render
+from . import avatar_cache, image_render
 from . import timeline as TL
 from . import timecode as TC
 from .media_runtime import media_process_environment
 from .media_stream_process import pinned_media_executable, spawn_media_stream
 from .recording_cover_storage import _local_path as _checked_local_path
 from .recording_file_guard import locked_directory
+from .recording_sidecar_output import locked_recording_directory
 from .subprocess_guard import ProcessError, run as run_process
 
 BEIJING = timezone(timedelta(hours=8))
 CHAT_COLORS = ("#7dd3fc", "#c4b5fd", "#f9a8d4", "#86efac", "#fde68a")
-CHAT_TYPES = {"WebcastChatMessage": "chat", "WebcastGiftMessage": "gift",
+CHAT_TYPES = {"WebcastChatMessage": "chat", "WebcastEmojiChatMessage": "chat",
+              "WebcastGiftMessage": "gift", "WebcastBindingGiftMessage": "gift",
               "DANMU_MSG": "chat", "SEND_GIFT": "gift"}
 # 在线观众：房间人数序列 / 房间统计消息带真实人数，只用于顶部「在线观众」
 STAT_TYPES = {"WebcastRoomUserSeqMessage", "WebcastRoomStatsMessage",
-              "ONLINE_RANK_COUNT"}
+              "WebcastMemberMessage", "ONLINE_RANK_COUNT"}
 _MAX_EVENT_BYTES = 16 * 1024 * 1024
 _MAX_EVENTS = 50000
 _MAX_RENDER_SECONDS = 1800
@@ -88,6 +90,7 @@ class RenderOptions:
     footer: str = "使用信息请标明来源"
     encoder: str = "auto"          # auto / nvenc / x264
     audio: bool = True
+    align_first: bool = False      # 只按用户选择将整场弹幕提前到片头
 
 
 def _ffmpeg() -> str:
@@ -163,15 +166,15 @@ def _online_number(m: dict) -> Optional[int]:
         value = m.get(key)
         if type(value) is int and 0 <= value <= 1000000000:
             return value
+    # 旧版同步录制只保存房间统计的展示文本。只接受完整十进制人数，
+    # 不能从其他消息或“万+”、累计观看等文案中猜测在线人数。
+    if m.get("method") == "WebcastRoomStatsMessage":
+        content = m.get("content")
+        if type(content) is str and re.fullmatch(r"[0-9]{1,10}", content):
+            value = int(content)
+            if value <= 1_000_000_000:
+                return value
     return None
-
-
-def _avatar_url(user) -> str:
-    """用户头像地址（只接受 https 短链接，下载前还会核对主机白名单）。"""
-    value = user.get("avatar") if isinstance(user, dict) else None
-    if type(value) is not str or len(value) > 512 or not value.startswith("https://"):
-        return ""
-    return value
 
 
 def _bundle_casts(path, checkpoint):
@@ -298,7 +301,7 @@ def load_events(path, *, checkpoint=None) -> list[dict]:
         events.append({"ts": ts, "kind": kind, "nick": nick, "body": body,
                        "gift_name": str(gift.get("name") or "")[:80],
                        "gift_count": count, "gift_price": price,
-                       "avatar": _avatar_url(user)})
+                       "avatar": avatar_cache.checked_url(user.get("avatar")) or ""})
     events.sort(key=lambda e: e["ts"])
     return events
 
@@ -378,10 +381,19 @@ def _video_to_wall_ms(mapping, video_ms, video) -> int:
     return int(mapping["base_wall"] + video_ms)
 
 
-def pick_window(events, mapping, video, seconds: float) -> tuple[int, int]:
+def _event_timing(events, mapping, video, total_ms, opt):
+    """始终以整段视频为准，分片不能各自消除开头的空档。"""
+    first = next(e for e in events if e["kind"] in ("chat", "gift"))
+    first_ms = _wall_to_video_ms(mapping, first["ts"], video)
+    if opt.align_first and first_ms >= total_ms:
+        raise DanmakuRenderError("首条弹幕超出视频时长，请检查是否选了同场弹幕文件")
+    return first_ms, max(0, first_ms) if opt.align_first else 0
+
+
+def pick_window(events, mapping, video, seconds: float, *, advance_ms=0) -> tuple[int, int]:
     """没有指定起点时，挑弹幕最密集的一段（chat 权重 2、礼物 1）。"""
     shown = [e for e in events if e["kind"] in ("chat", "gift")]
-    times = [_wall_to_video_ms(mapping, e["ts"], video) for e in shown]
+    times = [_wall_to_video_ms(mapping, e["ts"], video) - advance_ms for e in shown]
     weights = [0]
     for event in shown:
         weights.append(weights[-1] + (2 if event["kind"] == "chat" else 1))
@@ -553,7 +565,14 @@ def _avatar_thumb(path, size: int):
     if not path:
         return None
     try:
-        raw = Path(path).read_bytes()
+        path = Path(path)
+        with locked_recording_directory(path.parent) as folder, folder.file(path.name) as pinned:
+            if not 0 < pinned.size <= _MAX_AVATAR_BYTES:
+                return None
+            with path.open("rb") as stream:
+                raw = stream.read(pinned.size + 1)
+            if len(raw) != pinned.size:
+                return None
         from archive_safety import decode_image
         with decode_image(raw, max_bytes=_MAX_AVATAR_BYTES,
                           max_pixels=_MAX_AVATAR_PIXELS) as opened:
@@ -576,24 +595,41 @@ def _avatar_thumb(path, size: int):
         return None
 
 
-def _rank_avatars(events, lay: _Layout, check) -> dict:
-    """榜单前几名的圆形头像（只读本地缓存；渲染阶段不发网络请求）。"""
-    totals, urls = {}, {}
+def _rank_key(item):
+    nick, row = item
+    return -row["totalValue"], -row["giftCount"], nick
+
+
+def _rank_avatar_urls(events):
+    """预取和绘制共用榜单口径。优先最终前三和开场前三，其余按贡献补齐。"""
+    if not any(e["kind"] == "gift" and e.get("avatar") for e in events):
+        return {}
+    sessions, rank = {}, {}
+    opening, last_ts = [], None
     for e in events:
         if e["kind"] != "gift":
             continue
-        totals[e["nick"]] = totals.get(e["nick"], 0) + e["gift_price"] * e["gift_count"]
-        if e.get("avatar"):
-            urls[e["nick"]] = e["avatar"]
-    if not urls:
-        return {}
-    from . import avatar_cache
-    rows = sorted(totals.items(), key=lambda kv: (-kv[1], kv[0]))[:8]
+        # 同一推送包内的礼物时间相同，等整批入榜再取开场前三。
+        if not opening and len(rank) >= 3 and e["ts"] != last_ts:
+            opening = sorted(rank.items(), key=_rank_key)[:3]
+        last_ts = e["ts"]
+        _gift_ledger_add(sessions, rank, e, last_ts / 1000)
+    ranked = sorted(rank.items(), key=_rank_key)
+    urls = {}
+    for nick, row in ranked[:3] + opening + ranked:
+        if row.get("avatar"):
+            urls[nick] = row["avatar"]
+            if len(urls) == 8:
+                break
+    return urls
+
+
+def _rank_avatars(events, lay: _Layout, check) -> dict:
+    """榜单前几名的圆形头像（只读本地缓存；渲染阶段不发网络请求）。"""
     thumbs = {}
-    for nick, _value in rows:
+    for nick, url in _rank_avatar_urls(events).items():
         check()
-        url = urls.get(nick)
-        path = avatar_cache.lookup(url) if url else None
+        path = avatar_cache.lookup(url)
         thumb = _avatar_thumb(path, lay.avatar) if path else None
         if thumb is not None:
             thumbs[nick] = thumb
@@ -756,10 +792,11 @@ def _render(video, danmaku, out, *, start_ms: Optional[int] = None,
     info = _probe_video(video, cancel=lambda: (check() or False))
     total_ms = int(info["duration"] * 1000)
     mapping = resolve_mapping(video, events)
+    first_ms, advance_ms = _event_timing(events, mapping, video, total_ms, opt)
 
     if start_ms is None:
         start_ms, end_ms = pick_window(events, mapping, video,
-                                      (duration_ms or 60_000) / 1000)
+                                      (duration_ms or 60_000) / 1000, advance_ms=advance_ms)
         if duration_ms:
             end_ms = start_ms + duration_ms
     else:
@@ -779,7 +816,7 @@ def _render(video, danmaku, out, *, start_ms: Optional[int] = None,
             stat_ts.append(e["ts"])
             stat_val.append(e["online"])
             continue
-        at = _wall_to_video_ms(mapping, e["ts"], video)
+        at = _wall_to_video_ms(mapping, e["ts"], video) - advance_ms
         if at < start_ms - 2000:
             # 起点之前的礼物仍要进榜
             prepared.append({"event": e, "at": at, "before": True})
@@ -886,17 +923,17 @@ def _render(video, danmaku, out, *, start_ms: Optional[int] = None,
                 e = p["event"]
                 cursor += 1
                 if e["kind"] == "gift":
-                    _gift_ledger_add(sessions, rank, e,
-                                     _video_to_wall_ms(mapping, p["at"], video) / 1000)
+                    _gift_ledger_add(sessions, rank, e, e["ts"] / 1000)
                 key = cursor - 1
                 _cache_block(block_cache, key, e["nick"], e["body"], e["kind"] == "gift", lay)
             blocks = [block_cache[k] for k in sorted(block_cache)[-lay.rows * 3:]]
             wall_ms = _video_to_wall_ms(mapping, now_ms, video)
+            # 北京时间仍跟视频走，只有弹幕、礼物和在线人数使用提前后的时间。
+            stats_wall = (_video_to_wall_ms(mapping, now_ms + advance_ms, video)
+                          if advance_ms else wall_ms)
             frame = overlay.draw(
-                base, wall_ms, blocks,
-                sorted(rank.items(), key=lambda kv: (-kv[1]["totalValue"],
-                                                     -kv[1]["giftCount"], kv[0])),
-                online=_online_at(stat_ts, stat_val, wall_ms),
+                base, wall_ms, blocks, sorted(rank.items(), key=_rank_key),
+                online=_online_at(stat_ts, stat_val, stats_wall),
                 avatars=avatars)
             try:
                 data = memoryview(frame.tobytes())
@@ -967,6 +1004,7 @@ def _render(video, danmaku, out, *, start_ms: Optional[int] = None,
         raise DanmakuRenderError("没有生成有效输出：%s" % out)
     return {"ok": True, "out": out, "start_ms": start_ms, "end_ms": end_ms,
             "frames": frames, "events": len(upcoming),
+            "first_event_ms": first_ms, "advance_ms": advance_ms,
             "timeline": bool(mapping["timeline"])}
 
 
@@ -979,6 +1017,7 @@ def _validate_options(opt: RenderOptions):
             or not math.isfinite(opt.font_size) or not 8 <= opt.font_size <= 72
             or not math.isfinite(opt.sidebar_ratio) or not 0.1 <= opt.sidebar_ratio <= 0.5
             or type(opt.footer) is not str or len(opt.footer) > 600
+            or type(opt.align_first) is not bool
             or opt.encoder not in {"auto", "nvenc", "x264"}):
         raise DanmakuRenderError("弹幕渲染参数超过安全范围")
 
@@ -1070,12 +1109,9 @@ def _job_digest(video: Path, danmaku: Path, opt: RenderOptions, total_ms: int,
                 segment_ms: int) -> str:
     """任务签名：视频、弹幕、渲染参数或分片方案任一变化都会换新缓存目录，不混用旧分片。"""
     signature = {
-        "version": 1, "video": _file_stamp(video), "danmaku": _file_stamp(danmaku),
-        "width": opt.width, "height": opt.height, "fps": opt.fps,
-        "font_size": float(opt.font_size), "rows": opt.rows,
-        "sidebar_ratio": float(opt.sidebar_ratio),
-        "background_alpha": opt.background_alpha, "footer": opt.footer,
-        "encoder": opt.encoder, "audio": bool(opt.audio),
+        # 旧分片可能缺失在线人数和榜单头像，不能与新渲染混用。
+        "version": 2, "video": _file_stamp(video), "danmaku": _file_stamp(danmaku),
+        **_options_dict(opt),
         "total_ms": total_ms, "segment_seconds": segment_ms,
     }
     raw = json.dumps(signature, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -1252,7 +1288,7 @@ def _options_dict(opt: RenderOptions) -> dict:
             "font_size": float(opt.font_size), "rows": opt.rows,
             "sidebar_ratio": float(opt.sidebar_ratio),
             "background_alpha": opt.background_alpha, "footer": opt.footer,
-            "encoder": opt.encoder, "audio": bool(opt.audio)}
+            "encoder": opt.encoder, "audio": bool(opt.audio), "align_first": opt.align_first}
 
 
 def _options_from_dict(value) -> Optional[RenderOptions]:
@@ -1266,7 +1302,8 @@ def _options_from_dict(value) -> Optional[RenderOptions]:
             font_size=float(value["font_size"]), rows=value["rows"],
             sidebar_ratio=float(value["sidebar_ratio"]),
             background_alpha=value["background_alpha"], footer=value["footer"],
-            encoder=value["encoder"], audio=bool(value["audio"]))
+            encoder=value["encoder"], audio=bool(value["audio"]),
+            align_first=value.get("align_first", False))
         if type(opt.background_alpha) is not int or not 0 <= opt.background_alpha <= 255:
             return None
         _validate_options(opt)
@@ -1300,7 +1337,9 @@ def load_resume_state() -> dict:
                                      and _MIN_FULL_SEGMENT_SECONDS <= seconds <= _MAX_FULL_SEGMENT_SECONDS
                                      else _FULL_SEGMENT_SECONDS)
         options = _options_from_dict(data.get("options"))
-        fields["options"] = options if options is not None else RenderOptions()
+        if options is None:
+            return {}
+        fields["options"] = options
         return fields
     except Exception:
         return {}
@@ -1438,6 +1477,10 @@ def render_full(video, danmaku, out, *, cache_root,
         events = load_events(danmaku, checkpoint=check)
         if not any(e["kind"] in ("chat", "gift") for e in events):
             raise DanmakuRenderError("弹幕包里没有可渲染的弹幕/礼物")
+        first_ms, advance_ms = _event_timing(
+            events, resolve_mapping(video, events), video, total_ms, opt)
+        missing_avatars = (any(e["kind"] == "gift" for e in events)
+                           and not any(e["kind"] == "gift" and e.get("avatar") for e in events))
         del events
         segments = _segment_plan(total_ms, segment_seconds * 1000)
         if len(segments) > _MAX_FULL_SEGMENTS:
@@ -1585,7 +1628,8 @@ def render_full(video, danmaku, out, *, cache_root,
         return {"ok": True, "out": str(published), "start_ms": 0, "end_ms": total_ms,
                 "frames": total_frames, "segments": len(segments),
                 "reused_segments": reused, "cache_dir": str(job_dir),
-                "cache_cleaned": cleaned}
+                "first_event_ms": first_ms, "advance_ms": advance_ms,
+                "missing_avatars": missing_avatars, "cache_cleaned": cleaned}
     except DanmakuRenderError:
         raise
     except Exception:
@@ -1599,27 +1643,19 @@ def prefetch_avatars(danmaku, *, cancel=None, limit=8, budget_seconds=20.0) -> d
 
     失败、越界或超预算都只是少一张头像（回退首字圆形），不阻断渲染。
     """
+    def check():
+        if _is_cancelled(cancel):
+            raise DanmakuRenderError("弹幕渲染已取消")
+
     try:
-        events = load_events(danmaku, checkpoint=lambda: _is_cancelled(cancel))
-    except DanmakuRenderError:
-        return {}
-    totals, urls = {}, {}
-    for e in events:
-        if e["kind"] != "gift" or not e.get("avatar"):
-            continue
-        totals[e["nick"]] = totals.get(e["nick"], 0) + e["gift_price"] * e["gift_count"]
-        urls[e["nick"]] = e["avatar"]
-    if not urls:
-        return {}
-    ordered = []
-    for nick, _value in sorted(totals.items(), key=lambda kv: (-kv[1], kv[0])):
-        url = urls.get(nick)
-        if url and url not in ordered:
-            ordered.append(url)
-    from . import avatar_cache
-    try:
+        check()
+        events = load_events(danmaku, checkpoint=check)
+        ordered = list(dict.fromkeys(_rank_avatar_urls(events).values()))
+        if not ordered:
+            return {}
+        check()
         return avatar_cache.prepare(ordered, cancel=cancel, limit=max(0, int(limit)),
-                                    deadline=time.monotonic() + max(0.0, budget_seconds))
+                                    deadline=time.monotonic() + min(20.0, max(0.0, budget_seconds)))
     except Exception:
         return {}
 

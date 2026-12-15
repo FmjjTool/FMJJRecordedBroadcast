@@ -10,7 +10,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout,
     QHBoxLayout, QLabel, QLineEdit, QProgressBar, QPushButton, QSpinBox,
     QVBoxLayout, QWidget,
 )
@@ -95,6 +95,14 @@ class DanmakuRenderDialog(QDialog):
         self.duration.setValue(60)
         self.duration.setSuffix(" 秒")
         form.addRow("片段时长", self.duration)
+        self.align_first = QCheckBox("首条弹幕对齐片头（整场弹幕会提前）")
+        self.align_first.setToolTip(
+            "以首条聊天或礼物为准，整场聊天、礼物与在线人数一起提前。"
+            "视频、音轨和北京时间保持原样。未勾选时按原时间显示。")
+        self.align_first.clicked.connect(self._refresh_cache_hint)
+        self.video.textChanged.connect(lambda: self.align_first.setChecked(False))
+        self.danmaku.textChanged.connect(lambda: self.align_first.setChecked(False))
+        form.addRow("弹幕时间", self.align_first)
         self.cache_dir, self._cache_btn, self.cache_row = self._folder_row(
             form, "缓存位置 *", "选择存放分片缓存的文件夹（自动按录制日期建子文件夹）",
             self._pick_cache_dir, "分片缓存在该文件夹下的「录制日期」缓存文件夹里，中断后再开始可续载")
@@ -266,8 +274,9 @@ class DanmakuRenderDialog(QDialog):
         if not (video and danmaku and cache):
             return
         try:
-            from toolbox.danmaku_render import inspect_full_job
-            info = inspect_full_job(video, danmaku, cache_root=cache)
+            from toolbox.danmaku_render import RenderOptions, inspect_full_job
+            info = inspect_full_job(video, danmaku, cache_root=cache,
+                                    options=RenderOptions(align_first=self.align_first.isChecked()))
         except Exception:
             info = {}
         done, total = int(info.get("done", 0)), int(info.get("segments", 0))
@@ -277,7 +286,8 @@ class DanmakuRenderDialog(QDialog):
             self.status.setText(
                 "发现未完成的分片缓存（已完成 %d/%d 片），开始渲染将从断点续载。" % (done, total))
         elif self.status.text().startswith(
-                ("发现未完成的分片缓存", "渲染全片：", "选一个文件夹即可自动匹配")):
+                ("发现未完成的分片缓存", "已找回上次未完成", "渲染全片：", "选一个文件夹即可自动匹配")):
+            self.progress.setValue(0)
             self.status.setText(
                 "渲染全片：按每 3 分钟一片烧录到「缓存位置/录制日期」缓存文件夹，完成后自动合成。")
 
@@ -288,8 +298,9 @@ class DanmakuRenderDialog(QDialog):
         state = load_resume_state()
         if not state:
             return
-        if state["options"] != RenderOptions():
-            return                          # 非默认渲染参数的现场不由本窗口接管
+        options = state["options"]
+        if options != RenderOptions(align_first=options.align_first):
+            return                          # 未在本窗口开放的渲染参数不接管
         video, danmaku, output = state["video"], state["danmaku"], state["out"]
         cache = state["cache_root"]
         if os.path.lexists(output):
@@ -309,6 +320,7 @@ class DanmakuRenderDialog(QDialog):
             self._set_path(self.danmaku, danmaku)
             self._set_path(self.output, output)
             self._set_path(self.cache_dir, cache)
+            self.align_first.setChecked(options.align_first)
             self.mode.setCurrentIndex(2)
         finally:
             self._restoring = False
@@ -324,12 +336,14 @@ class DanmakuRenderDialog(QDialog):
         self._set_path(self.video, value)
         self.pair_row.setVisible(False)
         self._fill_output(value)
+        self._refresh_cache_hint()
 
     def _pick_danmaku(self):
         start_dir = os.path.dirname(self.video.text().strip()) or ""
         value, _ = QFileDialog.getOpenFileName(
             self, "选择弹幕", start_dir, "弹幕 (*.jsonl *.json *.zip *.txt)")
         self._set_path(self.danmaku, value)
+        self._refresh_cache_hint()
 
     def _pick_output(self):
         value, _ = QFileDialog.getSaveFileName(
@@ -364,10 +378,16 @@ class DanmakuRenderDialog(QDialog):
         self.start.setEnabled(idle and mode == 1)
         self.duration.setEnabled(idle and mode != 2)
         self._cache_btn.setEnabled(idle and mode == 2)
+        self.align_first.setEnabled(idle and mode == 2)
+        self._form.setRowVisible(self.start, mode != 2)
+        self._form.setRowVisible(self.duration, mode != 2)
+        self._form.setRowVisible(self.align_first, mode == 2)
         self._form.setRowVisible(self.cache_row, mode == 2)
         if not idle or self._restoring:
             return
         if mode == 2:
+            if self.status.text().startswith("选一个文件夹即可自动匹配"):
+                self.status.setText("渲染全片：默认按录制时间显示弹幕。勾选对齐片头会将整场弹幕提前。")
             if not self.cache_dir.text().strip():
                 self._default_cache_dir()
             self._refresh_cache_hint()
@@ -397,6 +417,7 @@ class DanmakuRenderDialog(QDialog):
             return
         start = None if mode == 0 else self.start.value() * 1000
         duration = self.duration.value() * 1000
+        align_first = mode == 2 and self.align_first.isChecked()
         self._serial += 1
         serial = self._serial
         self._cancel.clear()
@@ -411,7 +432,7 @@ class DanmakuRenderDialog(QDialog):
 
         def work():
             try:
-                from toolbox.danmaku_render import prefetch_avatars, render, render_full
+                from toolbox.danmaku_render import RenderOptions, prefetch_avatars, render, render_full
                 # 榜单头像在渲染前预取到本地缓存；渲染阶段只读本地文件
                 prefetch_avatars(danmaku, cancel=self._cancel)
 
@@ -421,13 +442,19 @@ class DanmakuRenderDialog(QDialog):
                 if mode == 2:
                     result = render_full(
                         video, danmaku, output, cache_root=cache,
-                        on_progress=report,
+                        options=RenderOptions(align_first=align_first), on_progress=report,
                         on_status=lambda text: self.status_changed.emit(serial, text),
                         cancel=self._cancel)
                     if isinstance(result, dict) and result.get("ok") is True:
                         summary = "全片 %s 片" % result.get("segments", 0)
                         if result.get("reused_segments"):
                             summary += "，续载 %s 片" % result["reused_segments"]
+                        if result.get("advance_ms"):
+                            summary += "，弹幕已提前 %.3f 秒" % (result["advance_ms"] / 1000)
+                        elif result.get("first_event_ms", 0) >= 1000:
+                            summary += "，首条弹幕在 %.3f 秒" % (result["first_event_ms"] / 1000)
+                        if result.get("missing_avatars"):
+                            summary += "，礼物记录缺少可用头像，榜单显示昵称首字"
                         self._summary = summary
                 else:
                     result = render(video, danmaku, output, start_ms=start, duration_ms=duration,

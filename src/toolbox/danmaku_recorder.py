@@ -21,6 +21,7 @@ import os
 import threading
 import time
 from xml.sax.saxutils import escape
+from .avatar_cache import recordable_url
 from .recording_sidecar_output import SidecarFile, SidecarJsonl
 from .recording_cover_storage import _valid_component
 
@@ -249,11 +250,23 @@ class DanmakuRecorder:
             rec = {"method": m.get("type") or "", "timestamp": int(ts),
                    "content": m.get("content") or text or "",
                    "user": {"name": m.get("nickname") or ""}}
+            avatar = recordable_url(m.get("avatar"))
+            if avatar and rec["user"]["name"]:
+                rec["user"]["avatar"] = avatar
+            # 与弹幕姬回放包一致。零人也有效，累计观看量不能代替在线人数。
+            for key in ("roomTotal", "memberCount"):
+                value = m.get(key)
+                if type(value) is int and 0 <= value <= 1_000_000_000:
+                    rec[key] = value
+                    break
             if m.get("giftName"):
                 rec["gift"] = {"name": m["giftName"], "count": m.get("giftCount") or 1,
                                "price": m.get("giftPrice") or 0, "icon": m.get("giftIcon") or ""}
             if m.get("rtf"):
                 rec["rtfContent"] = m["rtf"]
+            # 输出字段名和换行也计入单条限额，不能让一条过长消息中断后续录制。
+            if len(json.dumps(rec, ensure_ascii=False, allow_nan=False).encode("utf-8")) >= 65536:
+                raise ValueError
         except Exception:
             with self._lock:
                 if not self._stopped and not self._invalid_reported:

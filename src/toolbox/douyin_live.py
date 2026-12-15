@@ -930,7 +930,12 @@ async (args) => {
 # 由 Python 直连，握手仅带 ttwid+sessionid（会话凭证，连接保持期不占浏览器登录态）。
 
 import gzip as _gzip
+import io as _io
 import re as _re
+
+
+_MAX_PUSH_BYTES = 4 * 1024 * 1024
+_MAX_PUSH_PAYLOAD = 8 * 1024 * 1024
 
 
 class _Reader:
@@ -952,6 +957,8 @@ class _Reader:
             if not (x & 0x80):
                 break
             s += 7
+            if s >= 70:
+                raise ValueError("弹幕字段长度无效")
         return r
 
     def str_(self, l):
@@ -1067,6 +1074,8 @@ def decode_response(b):
         elif w == 2:
             l = r.varint()
             if f == 1:
+                if len(messages) >= 4096 or l > len(b) - r.pos:
+                    raise ValueError("弹幕推送消息过多或不完整")
                 messages.append(r.take(l))
             elif f == 2:
                 cursor = r.str_(l)
@@ -2156,7 +2165,7 @@ class DouyinLiveFetcher:
         # 首帧确认：握手通过且收到服务端推送（出弹幕/在线人数等）才算连通。
         # 确认前保持浏览器（Cookie 链接）不释放；超时/断开则明确报错。
         confirm_deadline = time.time() + 20
-        confirmed = False
+        first_frame = None
         last_hb = time.time()
         while not self._stop.is_set() and time.time() < confirm_deadline:
             if time.time() - last_hb >= 10:
@@ -2171,10 +2180,11 @@ class DouyinLiveFetcher:
                 continue
             except Exception:
                 break
-            if raw:
-                confirmed = True
+            if isinstance(raw, bytes) and 0 < len(raw) <= _MAX_PUSH_BYTES:
+                # 首包也可能含礼物、弹幕和人数。记下收包时刻，避免释放浏览器耗时影响对齐。
+                first_frame = (raw, int(time.time() * 1000))
                 break
-        if not confirmed:
+        if first_frame is None:
             try:
                 ws.close()
             except Exception:
@@ -2203,14 +2213,21 @@ class DouyinLiveFetcher:
                 except Exception:
                     break
                 last_hb = time.time()
-            try:
-                raw = ws.recv()
-            except websocket.WebSocketTimeoutException:
-                continue
-            except Exception:
-                break
-            if not raw:
-                break
+            if first_frame is not None:
+                raw, now_ms = first_frame
+                first_frame = None
+            else:
+                try:
+                    raw = ws.recv()
+                except websocket.WebSocketTimeoutException:
+                    continue
+                except Exception:
+                    break
+                if not raw:
+                    break
+                if not isinstance(raw, bytes) or len(raw) > _MAX_PUSH_BYTES:
+                    continue
+                now_ms = int(time.time() * 1000)
             try:
                 frame = decode_push_frame(raw)
             except Exception:
@@ -2219,9 +2236,12 @@ class DouyinLiveFetcher:
             headers = frame.get("headers") or {}
             if payload and headers.get("compress_type") == "gzip":
                 try:
-                    payload = _gzip.decompress(payload)
+                    with _gzip.GzipFile(fileobj=_io.BytesIO(payload)) as stream:
+                        payload = stream.read(_MAX_PUSH_PAYLOAD + 1)
+                    if len(payload) > _MAX_PUSH_PAYLOAD:
+                        continue
                 except Exception:
-                    pass
+                    continue
             if not payload:
                 continue
             need_ack = False
@@ -2235,8 +2255,9 @@ class DouyinLiveFetcher:
             except Exception:
                 res = None
             if res:
-                now_ms = int(time.time() * 1000)
                 for m in res["messages"]:
+                    if self._stop.is_set():
+                        break
                     try:
                         e = extract_msg(m)
                     except Exception:
