@@ -9,9 +9,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
+import time
 from .media_process import run_media
 from .subprocess_guard import ProcessError
 import tempfile
@@ -22,7 +24,7 @@ from .concat_engine import (
     ConcatCancelled, ConcatError, _ffmpeg_progress_stream, _no_window,
     concat_media, media_duration, probe_media, unique_output_path,
 )
-from .utils import find_ffmpeg_exe
+from .utils import find_ffmpeg_exe, find_ffprobe_exe
 from .image_safety import ImageSafetyError, image_metadata
 
 ProgressCb = Optional[Callable[[int, str], None]]
@@ -154,10 +156,20 @@ def cut_one(src: Path, out: Path, start_ms: int, end_ms: int,
     start_ms = max(0, int(start_ms))
     duration_sec = max(0.05, (int(end_ms) - start_ms) / 1000)
     out.parent.mkdir(parents=True, exist_ok=True)
+    _render_cut(src, out, start_ms, duration_sec, mode, progress, cancel, base, span)
+    if not out.exists() or out.stat().st_size == 0:
+        raise EditError(f"切割输出为空: {out.name}")
+    return out
+
+
+def _render_cut(src, out, start_ms, duration_sec, mode, progress, cancel, base, span,
+                *, limit_formats=False):
+    """调用已有切割编码器，目标由调用方创建或校验。"""
     cmd = [find_ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
-           "-progress", "pipe:1", "-nostats",
-           "-ss", f"{start_ms / 1000:.3f}", "-i", str(src),
-           "-t", f"{duration_sec:.3f}"]
+           "-progress", "pipe:1", "-nostats"]
+    if limit_formats:
+        cmd += ["-format_whitelist", _CLIP_FORMATS]
+    cmd += ["-ss", f"{start_ms / 1000:.3f}", "-i", str(src), "-t", f"{duration_sec:.3f}"]
     if mode == "precise":
         cmd += ["-map", "0:v:0", "-map", "0:a:0?",
                 "-c:v", "libx264", "-crf", "18", "-preset", "veryfast",
@@ -191,9 +203,109 @@ def cut_one(src: Path, out: Path, start_ms: int, end_ms: int,
         raise EditCancelled(str(exc)) from exc
     except ConcatError as exc:
         raise EditError(str(exc)) from exc
-    if not out.exists() or out.stat().st_size == 0:
-        raise EditError(f"切割输出为空: {out.name}")
-    return out
+
+
+MAX_SUBTITLE_CLIPS = 200
+_CLIP_BYTES = 64 * 1024 ** 3
+_CLIP_FORMATS = "mov,matroska,webm,flv,mpegts,avi,asf,rm,ogg"
+
+
+def _clip_duration_ms(path, cancel):
+    """只探测首条视频流及容器时长，拒绝播放列表、纯音频和无有效画面的输出。"""
+    cmd = [find_ffprobe_exe(), "-v", "error", "-format_whitelist", _CLIP_FORMATS,
+           "-select_streams", "v:0", "-show_entries", "stream=width,height:format=duration",
+           "-of", "json", str(path)]
+    try:
+        result = run_media(cmd, probe=True, check=True, capture_output=True, timeout=30,
+                           cancel=cancel, max_output_bytes=64 * 1024, creationflags=_no_window())
+        data = json.loads(result.stdout)
+        video = data["streams"][0]
+        width, height = int(video["width"]), int(video["height"])
+        duration = round(float(data["format"]["duration"]) * 1000)
+    except (ProcessError, OSError, KeyError, IndexError, TypeError, ValueError, OverflowError):
+        raise EditError("读取视频信息失败，请检查视频和 FFmpeg 后重试") from None
+    if not (0 < width <= 8192 and 0 < height <= 8192 and width * height <= 40_000_000):
+        raise EditError("视频画面尺寸超出限制，请更换视频")
+    if duration <= 0:
+        raise EditError("没有可用的视频时长")
+    return duration
+
+
+def cut_subtitle_clips(src: Path, segments: list[tuple[int, int]], out_dir: Path,
+                       progress: ProgressCb = None, cancel: CancelCb = None) -> list[Path]:
+    """精确逐段导出。锁定输入及输出目录，逐段核验后发布，保留已完成的文件。"""
+    from .media_file_guard import valid_name
+    from .native_media_directory import locked_directory
+    from .utils import is_video_file
+
+    src, out_dir = Path(src), Path(out_dir)
+    if not valid_name(src.name) or not is_video_file(str(src)):
+        raise EditError("请选择有效的本地视频")
+    if not isinstance(segments, (list, tuple)) or not 1 <= len(segments) <= MAX_SUBTITLE_CLIPS:
+        raise EditError(f"每次可导出 1–{MAX_SUBTITLE_CLIPS} 段字幕")
+    parts = []
+    for pair in segments:
+        if (not isinstance(pair, (tuple, list)) or len(pair) != 2
+                or any(type(n) is not int for n in pair) or not 0 <= pair[0] < pair[1]):
+            raise EditError("字幕区间无效，请重新选择")
+        parts.append(tuple(pair))
+    if sum(b - a for a, b in parts) > 86_400_000:
+        raise EditError("片段总时长超过 24 小时，请分批导出")
+    deadline = time.monotonic() + 86400
+    outputs = []
+    total = len(parts)
+    written = 0
+
+    def check():
+        if cancel and cancel():
+            raise EditCancelled(f"已取消（完成 {len(outputs)}/{total}）")
+        if time.monotonic() >= deadline:
+            raise EditError("字幕导出超时，请分批导出")
+
+    check()
+    with (locked_directory(src.parent) as source, source.file(src.name) as reader,
+          locked_directory(out_dir) as target):
+        if not 0 < os.fstat(reader.fileno()).st_size <= _CLIP_BYTES:
+            raise EditError("视频为空或超过 64 GiB，请更换视频")
+        duration = _clip_duration_ms(src, check)
+        if any(end > duration for _, end in parts):
+            raise EditError("字幕区间超出视频时长，请重新载入视频和字幕")
+        for i, (start, end) in enumerate(parts):
+            check()
+            stem = f"{src.stem}_字幕片段{i + 1:02d}"
+            for n in range(1, 1001):
+                name = (stem if n == 1 else f"{stem}_{n}") + ".mp4"
+                if not target.check(name, missing_ok=True):
+                    break
+            else:
+                raise EditError("同名文件过多，请更换输出目录")
+            with target.temporary(".mp4") as stage:
+                def poll():
+                    check()
+                    stat, _ = target.native.info(stage.handle)
+                    size = (stat.size_high << 32) | stat.size_low
+                    if size > _CLIP_BYTES or written + size > 2 * _CLIP_BYTES:
+                        raise EditError("片段超过输出大小限制，请缩短选区或分批导出")
+                    return False
+
+                def report(percent, _message):
+                    if progress:
+                        progress((100 * i + percent) // total, f"导出字幕片段 {i + 1}/{total}")
+
+                report(0, "")
+                _render_cut(src, stage.path, start, (end - start) / 1000,
+                            "precise", report, poll, 0, 100, limit_formats=True)
+                with target.file(stage.name) as sealed:
+                    poll()
+                    size = os.fstat(sealed.fileno()).st_size
+                    try:
+                        _clip_duration_ms(stage.path, check)
+                    except EditError:
+                        raise EditError(f"第 {i + 1} 段无法读取，请检查视频或扩大选区") from None
+                    check()
+                    outputs.append(stage.publish(name))
+                    written += size
+    return outputs
 
 
 def complement_segments(segments: List[Tuple[int, int]],

@@ -53,6 +53,7 @@ from toolbox.edit_engine import (
 )
 from toolbox.utils import format_size, is_video_file
 from toolbox.video_details import read_video_details
+from toolbox.video_subtitles import append_subtitle_parts
 from toolbox.image_safety import image_raster
 
 from gui_qt import table_sort, theme
@@ -61,6 +62,7 @@ from gui_qt.navigation import line_icon
 from gui_qt.pages.base import BasePage
 from gui_qt.row_widgets import ElidedLabel
 from gui_qt.safe_image import qimage_from_raster
+from gui_qt.subtitle_cut_dialog import SubtitleCutDialog
 
 COMPRESS_PRESETS = {
     "light": ("轻度（画质优先）", 88, 12),
@@ -355,6 +357,7 @@ class EditorPage(BasePage):
 
     def _release_preview(self):
         """停播并清空媒体源：QMediaPlayer 暂停时仍持有文件句柄，Windows 上会挡住改名。"""
+        self._close_subtitles()
         position = self.player.position()
         if position > 0:
             self._resume_ms = position  # 回来时接着看，不因松开句柄丢进度
@@ -417,6 +420,7 @@ class EditorPage(BasePage):
         self._compress_thread = None
         self._folder_request_serial = 0
         self._media_request_serial = 0
+        self._subtitle_dialog = None
         # 当前自动点入的日期文件夹；None 表示队列是手动添加/扫描得到的，自动识别不再覆盖
         self._auto_folder: Optional[str] = None
 
@@ -1116,6 +1120,7 @@ class EditorPage(BasePage):
         self._refresh_action_buttons()
 
     def _on_current_changed(self, row: int):
+        self._close_subtitles()
         self._pending_start = None
         self.segments = []
         self.detect_points = []
@@ -1303,6 +1308,9 @@ class EditorPage(BasePage):
         self.merge_btn.setToolTip("按左侧顺序合并已勾选视频" if merge_valid
                                   else f"请在左侧勾选 2–{MAX_MERGE_FILES} 个视频")
         self.cut_btn.setEnabled(has_file and bool(self.segments) and idle)
+        self.subtitle_btn.setEnabled(has_file and idle)
+        if self._subtitle_dialog is not None:
+            self._subtitle_dialog.setEnabled(idle)
         self.cmp_btn.setEnabled(bool(self.files) and idle)
         self.convert_btn.setEnabled(bool(self.files) and idle)
         self.convert_scan_btn.setEnabled(idle)
@@ -1880,6 +1888,9 @@ class EditorPage(BasePage):
         self.cut_name.setAccessibleName("切割后合并文件名")
         self.cut_name.setToolTip("切割后合并文件名；留空使用 原文件名_片段合并")
         row2.addWidget(self.cut_name, 1)
+        self.subtitle_btn = self._btn("字幕选段", self._open_subtitles)
+        self.subtitle_btn.setToolTip("从当前视频的字幕选择区间，添加到切割或精确逐段导出")
+        row2.addWidget(self.subtitle_btn)
         self.cut_btn = QPushButton("开始切割")
         self.cut_btn.setProperty("variant", "primary")
         self.cut_btn.clicked.connect(self._start_cut)
@@ -2177,6 +2188,52 @@ class EditorPage(BasePage):
         )
 
     # ==================== 切割执行 ====================
+
+    def _close_subtitles(self):
+        if self._subtitle_dialog is not None:
+            self._subtitle_dialog.reject()
+
+    def _open_subtitles(self):
+        if self.running or not self.current_path:
+            return
+        if self._duration_ms <= 0:
+            self.app.toast("尚未读取到视频时长，请稍后重试或重新选择视频", "warning")
+            return
+        if self._subtitle_dialog is not None:
+            self._subtitle_dialog.raise_()
+            self._subtitle_dialog.activateWindow()
+            return
+        dialog = SubtitleCutDialog(self, self.current_path, self._duration_ms, self._output_dir())
+        self._subtitle_dialog = dialog
+        dialog.finished.connect(lambda _: setattr(self, "_subtitle_dialog", None))
+        dialog.seekRequested.connect(self._seek_to)
+        dialog.addRequested.connect(self._add_subtitle_parts)
+        dialog.exportRequested.connect(self._export_subtitles)
+        dialog.show()
+
+    def _add_subtitle_parts(self, parts):
+        if self.running or not self.current_path:
+            return
+        self.segments, added = append_subtitle_parts(self.segments, parts)
+        if not added:
+            self.app.toast("选中的字幕区间已在切割列表中", "info")
+            return
+        self._refresh_segments({"kind": "segment", "range": added[0]})
+        self._log(f"已从字幕添加 {len(added)} 段，切割列表共 {len(self.segments)} 段")
+
+    def _export_subtitles(self, track, rows, separate):
+        dialog = self._subtitle_dialog
+        if self.running or not dialog or not self.current_path or Path(self.current_path) != track.video:
+            return
+        out_dir = dialog.out_dir
+        self._begin(f"精确导出 {len(dialog.parts)} 段字幕选区", f"输出目录  {out_dir}")
+        cancel = self._cancel.is_set
+
+        def work():
+            return track.export(rows, out_dir, separate=separate, cancel=cancel,
+                                progress=lambda p, m: post_to_main(self._on_progress, p, m))
+
+        self._run(work, lambda result: f"已导出 {len(result)} 个 MP4 文件，保存在 {out_dir}")
 
     def _start_cut(self):
         if self.running:
@@ -2781,6 +2838,8 @@ class EditorPage(BasePage):
                 if partial_error and error_text.startswith("合并输出已发布，但收尾未确认；"):
                     self._log(f"部分完成：{error_text[:200]}")
                     self.app.toast(partial_error, "warning")
+                elif error_text.startswith("已取消（完成"):
+                    self._log(error_text)
                 elif "已停止" in error_text:
                     self._log("已停止")
                 else:

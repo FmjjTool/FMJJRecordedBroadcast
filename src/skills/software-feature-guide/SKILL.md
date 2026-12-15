@@ -58,7 +58,7 @@ description: "软件页面功能与使用说明。用于功能介绍、页面说
 | [音乐标签](references/music-tags.md) | `src/gui_qt/pages/music_tag.py` | 音频标签/封面/歌词编辑，四平台网络匹配 |
 | [歌单制作](references/music-playlist.md) | `src/gui_qt/pages/music_playlist.py` | 桌面 / WebUI 仅从线下活动曲目编排跨平台歌单，默认最新活动，完整歌单名可编辑，确认后制作并向所选已有活动行的网易云 / 酷狗 / QQ 三列回填成功公开链接，保留不同旧链接 |
 | [自动整理](references/organize.md) | `src/gui_qt/pages/organize.py` | 来源视频按日期迁移到工作目录 |
-| [视频操作](references/video-editor.md) | `src/gui_qt/pages/editor.py` | 视频预览与彩色片段标记、转换、合并、切割、压缩、轨道、截图与元数据 |
+| [视频操作](references/video-editor.md) | `src/gui_qt/pages/editor.py` | 视频预览与彩色片段标记、转换、合并、切割与字幕选段、压缩、轨道、截图与元数据 |
 | [命名投稿](references/naming-upload.md) | `src/gui_qt/pages/rename.py` | 直播录屏逐条标准命名 |
 | [音频提取](references/audio-extraction.md) | `src/gui_qt/pages/audio.py` | 视频音轨提取、音频转字幕与转录选项 |
 | [字幕转换](references/subtitle-conversion.md) | `src/gui_qt/pages/subtitle.py` | 字幕格式批量转换与运行日志 |
